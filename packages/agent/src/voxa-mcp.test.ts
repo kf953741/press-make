@@ -91,6 +91,8 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     expect(builtinVoxa?.model3dModels).toEqual(["textured", "mesh", "lowpoly"]);
     expect(builtinVoxa?.model3dModels).not.toContain("lowpoly_textured");
     expect(normalizeVoxa3dModelId("lowpoly_textured")).toBe("textured");
+    expect(normalizeVoxa3dModelId("__proto__")).toBe("__proto__");
+    expect(normalizeVoxa3dModelId("constructor")).toBe("constructor");
 
     const caps = resolveMediaCapabilitiesStatus({
       settings: AiSettingsSchema.parse({
@@ -307,6 +309,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
 
   it("uploads reference image via upload_image then calls image_to_3d, supports lowpoly face_count, and falls back legacy lowpoly_textured to textured", async () => {
     const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let taskMode = "lowpoly";
     const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as {
         id: number;
@@ -324,7 +327,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           body.id,
           mcpToolResult({
             id: "task_img_009",
-            mode: "lowpoly",
+            mode: taskMode,
             status: "SUCCEEDED",
             progress: 100,
             model_urls: { glb: "https://cdn.voxa3d.ai/lowpoly.glb" },
@@ -367,6 +370,9 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     // lowpoly skips create_export and returns model_urls.glb directly
     const polled = await pollVoxaMcpModel3dJob(cfg, "task_img_009", { model: "lowpoly", targetPolycount: 6000 });
     expect(polled).toMatchObject({ status: "completed", downloadUrl: "https://cdn.voxa3d.ai/lowpoly.glb" });
+    taskMode = "lowpoly_textured";
+    await expect(pollVoxaMcpModel3dJob(cfg, "task_img_009", { model: "lowpoly_textured" }))
+      .resolves.toMatchObject({ status: "completed", downloadUrl: "https://cdn.voxa3d.ai/lowpoly.glb" });
     expect(rpcCalls.some((c) => c.name === "create_export")).toBe(false);
 
     // Legacy lowpoly_textured request falls back cleanly to textured (without sending lowpoly_textured!)
@@ -502,6 +508,8 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       phase: "queued",
       label: "排队等待空位",
     });
+    expect(resolveVoxa3dFriendlyStatus({ status: "pending", warning: VOXA_3D_PHASE_MESSAGES.queued }).hint)
+      .toBe(VOXA_3D_PHASE_MESSAGES.queued);
     expect(resolveVoxa3dFriendlyStatus({ status: "running", hasExportStarted: true, progressPct: 60 })).toMatchObject({
       phase: "exporting",
       label: "正在导出模型",

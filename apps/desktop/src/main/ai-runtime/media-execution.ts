@@ -1,7 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
-  DEFAULT_VOXA_EXPORT_POLYCOUNT,
   DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
   MediaGenerationHttpError,
@@ -123,6 +122,7 @@ export class DesktopMediaExecutor {
     }
     try {
       const job = this.host.getOrOpenMediaJobJournal().getJob(snapshot.jobId);
+      if (job?.model3dResume?.protocol !== "voxa-3d-mcp" && job?.providerId !== "voxa3d") return base;
       const hasExportStarted = Boolean(job?.checkpoint?.voxaExportId || job?.checkpoint?.voxaExportStarted);
       const inferred = resolveVoxa3dFriendlyStatus({
         status: job?.status === "queued" ? "queued" : snapshot.providerJobId ? "running" : "pending",
@@ -142,6 +142,7 @@ export class DesktopMediaExecutor {
     job: MediaJobRecord,
     poll: { status: string; progressPct?: number | undefined; warning?: string | undefined },
   ): void {
+    if (job.model3dResume?.protocol !== "voxa-3d-mcp" && job.providerId !== "voxa3d") return;
     const friendly = resolveVoxa3dFriendlyStatus({
       status: poll.status,
       ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
@@ -1256,9 +1257,6 @@ export class DesktopMediaExecutor {
         const config = await this.model3dProviderConfig(provider, modelId);
         if (!config) throw new Error(`服务商「${provider.displayName}」尚未保存 API Key。`);
         const idempotencyKey = MediaOperationIdSchema.parse(params.idempotencyKey);
-        const effectiveTargetPolycount =
-          params.targetPolycount ??
-          (provider.model3dProtocol === "voxa-3d-mcp" ? DEFAULT_VOXA_EXPORT_POLYCOUNT : undefined);
         const request = Model3dGenerationRequestSchema.parse({
           idempotencyKey,
           providerAccountId: provider.id,
@@ -1273,7 +1271,7 @@ export class DesktopMediaExecutor {
               role: "concept-mockup" as const,
             },
           } : {}),
-          ...(effectiveTargetPolycount !== undefined ? { targetPolycount: effectiveTargetPolycount } : {}),
+          ...(params.targetPolycount !== undefined ? { targetPolycount: params.targetPolycount } : {}),
           texture: params.texture ?? true,
           pbr: params.pbr ?? true,
           rig: params.rig ?? false,

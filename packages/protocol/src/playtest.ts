@@ -23,6 +23,7 @@ import {
   SceneAuditSummarySchema,
   SceneAuditViewportReportSchema,
   evaluateSceneAuditFindings,
+  sceneAuditCameraContextForProfile,
   sceneAuditMatchesFrame,
   type SceneAuditViewportReport,
 } from "./scene-audit.js";
@@ -766,9 +767,10 @@ export function evaluatePromotionGate(
   }
 
   const seenSceneAuditReasons = new Set<string>();
+  const cameraContext = sceneAuditCameraContextForProfile(profile);
   const enforceSceneAuditReport = (report: SceneAuditViewportReport | undefined, fallbackViewport?: string) => {
     if (!report?.probeDetected) return;
-    const findings = evaluateSceneAuditFindings(report, profile.lookPreset, profile.sceneAuditPolicy);
+    const findings = evaluateSceneAuditFindings(report, profile.lookPreset, profile.sceneAuditPolicy, cameraContext);
     const vpLabel = report.viewportId ?? fallbackViewport ?? "scene";
     for (const finding of findings) {
       if (finding.severity !== "blocking") continue;

@@ -151,6 +151,7 @@ describe("scene-audit HERO_FRAMING_OFF thresholds for third-person vs top-down-a
       { ...BASE_LIT_AUDIT, cameraPitchDeg: 55, heroViewportWidthRatio: 0.078 },
       "stylized-cel",
       legacyPolicy,
+      { sceneId: "starfall-rift-moba" },
     );
     expect(overheadMoba.cameraPitchDeg).toBe(55);
     expect(overheadMoba.defects).toEqual([]);
@@ -184,7 +185,10 @@ describe("scene-audit HERO_FRAMING_OFF thresholds for third-person vs top-down-a
     );
 
     // 5. Context helper infers top-down-arena from lookSpec / prompt / sceneId cues while defaulting others to third-person.
-    expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { sceneId: "starfall-rift-moba" })).toBe("top-down-arena");
+    expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { sceneId: "starfall-rift-moba" })).toBe("third-person");
+    expect(resolveEffectiveSceneAuditCameraStyle({ cameraStyle: "third-person", cameraPitchDeg: 59 }, legacyPolicy,
+      { sceneId: "starfall-rift-moba" })).toBe("third-person");
+    expect(resolveEffectiveSceneAuditCameraStyle({ cameraStyle: "top-down-arena", cameraPitchDeg: 31.999 }, legacyPolicy)).toBe("third-person");
     expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { lookSpecCameraStyle: "top-down-arena" })).toBe("top-down-arena");
     expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { sceneId: "coastal-drift" })).toBe("third-person");
   });

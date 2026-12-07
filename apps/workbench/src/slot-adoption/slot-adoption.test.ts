@@ -549,7 +549,7 @@ describe("P1-7: model3d Slot Adoption Popover Preview, Summary Card & AI 3D Repl
     // 2) AI 3D regeneration button exists alongside local model import, and triggers callback with slot context
     const aiBtn = popoverEl.findFirst((el) => el.dataset.slotAction === "ai-generate-3d")!;
     expect(aiBtn).toBeTruthy();
-    expect(aiBtn.collectAllText().join("")).toContain("用 AI 重新生成 3D 替换");
+    expect(aiBtn.collectAllText().join("")).toContain("用 AI 生成备选模型");
     const localBtn = popoverEl.findFirst((el) => el.dataset.slotAction === "pick-local")!;
     expect(localBtn).toBeTruthy();
     expect(localBtn.textContent).toBe("导入本地 3D 模型…");

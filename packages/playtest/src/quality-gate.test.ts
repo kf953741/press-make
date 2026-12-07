@@ -1865,29 +1865,33 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       const overheadEv = await makeEvidence(
         "ev-legacy-overhead",
         { defaultSceneId: "main" },
-        buildRuns({ cameraPitchDeg: 55 }),
+        buildRuns({ cameraPitchDeg: 55, cameraStyle: "top-down-arena" }),
       );
       expect(overheadEv.promotable).toBe(true);
       expect(overheadEv.visualAssessment?.verdict).toBe("ship");
       expect(overheadEv.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
       expect(overheadEv.visualAssessment?.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
 
-      // 2. Legacy MOBA sceneId cue without cameraStyle or cameraPitchDeg -> 0 HERO_FRAMING_OFF warnings!
+      // 2. A legacy MOBA scene cue corroborated by an overhead angle can pass.
       const mobaCueEv = await makeEvidence(
         "ev-legacy-moba-cue",
         { defaultSceneId: "starfall-rift-moba" },
-        buildRuns({}),
+        buildRuns({ cameraPitchDeg: 55 }),
       );
       expect(mobaCueEv.promotable).toBe(true);
       expect(mobaCueEv.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
 
-      // 3. Ordinary third-person project (18 deg camera pitch, generic sceneId) STILL warns HERO_FRAMING_OFF at 0.078!
+      // 3. A steep third-person view keeps its own gate even when the other viewport is an arena camera.
+      const mixedRuns = [buildRuns({ cameraPitchDeg: 55, cameraStyle: "top-down-arena" })[0]!,
+        buildRuns({ cameraPitchDeg: 55, cameraStyle: "third-person" })[1]!];
       const thirdPersonEv = await makeEvidence(
         "ev-third-person-small",
         { defaultSceneId: "main" },
-        buildRuns({ cameraPitchDeg: 18 }),
+        mixedRuns,
       );
       expect(thirdPersonEv.sceneAudit?.warningDefectCodes).toContain("HERO_FRAMING_OFF");
+      expect(thirdPersonEv.sceneAudit?.viewports.map((report) => report.defects.some((finding) => finding.code === "HERO_FRAMING_OFF")))
+        .toEqual([false, true]);
       expect(thirdPersonEv.visualAssessment?.sceneAudit?.warningDefectCodes).toContain("HERO_FRAMING_OFF");
 
       // 4. Direct evaluateDeliverableQuality with lookSpecCameraStyle / prompt cues also suppresses false warning.

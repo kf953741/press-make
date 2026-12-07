@@ -15,6 +15,8 @@ import {
   createRestrictedWorkspaceOps,
   importAssetToUserLibrary,
   isOutsideRoot,
+  probeImageBytes,
+  readRegularFileBounded,
   searchAssetLibrary,
   withExclusiveWorkspaceLock,
 } from "@pressmake/core";
@@ -127,6 +129,7 @@ import {
   EnhancePromptRequestSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
+  MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MediaOperationIdSchema,
   GLB_RUNTIME_PROFILES,
   type GlbRuntimeProfile,
@@ -369,51 +372,13 @@ async function assertSafeRegularFileInsideRoot(
 
 export const MAX_MODEL3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB (Voxa3D upload_image ceiling)
 
+const MAX_REFERENCE_BASE64_CHARS = Math.ceil(MAX_MODEL3D_REFERENCE_IMAGE_BYTES / 3) * 4;
+const MAX_REFERENCE_DATA_URL_CHARS = MAX_REFERENCE_BASE64_CHARS + 64;
 const MODEL3D_REF_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
 const MODEL3D_REF_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
-const MODEL3D_DISGUISED_MARKUP_RE = /^(?:<!doctype\b|<svg\b|<\?xml\b|<html\b|<script\b|<iframe\b|javascript:|data:image\/svg\+xml|#!\/)/i;
-
-function sniffStaticRasterImageType(bytes: Uint8Array): "image/png" | "image/jpeg" | "image/webp" | null {
-  if (bytes.byteLength < 12) return null;
-  let start = 0;
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) start = 3;
-  while (
-    start < bytes.byteLength &&
-    (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0a || bytes[start] === 0x0d)
-  ) {
-    start += 1;
-  }
-  const headAscii = Buffer.from(bytes.subarray(start, Math.min(bytes.byteLength, start + 64))).toString("ascii");
-  if (MODEL3D_DISGUISED_MARKUP_RE.test(headAscii)) return null;
-  if (
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return null;
-}
+type Model3dRasterMediaType = "image/png" | "image/jpeg" | "image/webp";
+type Model3dRasterImage = { dataBase64: string; mediaType: Model3dRasterMediaType };
+const MODEL3D_REFERENCE_FORMAT_ERROR = "请重新选择有效的 PNG、JPG 或 WebP 图片，大小须在 10 MB 以内";
 
 function validateSafeWorkspaceImageRelPath(rawPath: string): string | null {
   const trimmed = rawPath.trim();
@@ -442,103 +407,72 @@ function validateSafeWorkspaceImageRelPath(rawPath: string): string | null {
   return safe;
 }
 
+function parseModel3dRasterImage(
+  bytes: Buffer,
+  expectedMediaType?: Model3dRasterMediaType,
+): Model3dRasterImage | null {
+  if (bytes.byteLength > MAX_MODEL3D_REFERENCE_IMAGE_BYTES) return null;
+  try {
+    const { mediaType } = probeImageBytes(bytes, { stillOnly: true });
+    return expectedMediaType && mediaType !== expectedMediaType ? null : { dataBase64: bytes.toString("base64"), mediaType };
+  } catch {
+    return null;
+  }
+}
+
 function parseValidatedBase64RasterImage(
   rawBase64: string,
-  expectedMediaType?: "image/png" | "image/jpeg" | "image/webp",
-): { dataBase64: string; mediaType: "image/png" | "image/jpeg" | "image/webp" } | null {
+  expectedMediaType: Model3dRasterMediaType,
+): Model3dRasterImage | null {
   const clean = rawBase64.replace(/\s+/g, "");
   if (!clean || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) return null;
   const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
   const estimatedBytes = Math.floor((clean.length * 3) / 4) - padding;
   if (estimatedBytes <= 0 || estimatedBytes > MAX_MODEL3D_REFERENCE_IMAGE_BYTES) return null;
-  const bytes = Buffer.from(clean, "base64");
-  if (bytes.byteLength === 0 || bytes.byteLength > MAX_MODEL3D_REFERENCE_IMAGE_BYTES) return null;
-  const sniffed = sniffStaticRasterImageType(bytes);
-  if (!sniffed) return null;
-  if (expectedMediaType && sniffed !== expectedMediaType) return null;
-  return { dataBase64: bytes.toString("base64"), mediaType: sniffed };
+  return parseModel3dRasterImage(Buffer.from(clean, "base64"), expectedMediaType);
 }
 
-function parseValidatedRasterDataUrl(
-  rawDataUrl: string,
-): { dataBase64: string; mediaType: "image/png" | "image/jpeg" | "image/webp" } | null {
-  const match = MODEL3D_REF_DATA_URL_RE.exec(rawDataUrl.trim());
+function parseValidatedRasterDataUrl(dataUrl: string): Model3dRasterImage | null {
+  const match = MODEL3D_REF_DATA_URL_RE.exec(dataUrl);
   if (!match) return null;
-  const declared = match[1]!.toLowerCase() as "image/png" | "image/jpeg" | "image/webp";
+  const declared = match[1]!.toLowerCase() as Model3dRasterMediaType;
   return parseValidatedBase64RasterImage(match[2]!, declared);
 }
 
-const safeWorkspaceImageRelPathSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .max(256)
-  .refine((val) => validateSafeWorkspaceImageRelPath(val) !== null, {
-    message: "Reference image must be a safe workspace-relative PNG, JPEG, or WebP path",
-  });
-
-const safeRasterDataUrlSchema = z
-  .string()
-  .trim()
-  .min(1)
-  .refine((val) => parseValidatedRasterDataUrl(val) !== null, {
-    message: "Reference image data URL must be a valid static PNG, JPEG, or WebP within 10 MiB",
-  });
-
-const safeBase64ReferenceImageSchema = z
-  .object({
-    dataBase64: z.string().min(1),
-    mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
-  })
-  .strict()
-  .superRefine((img, ctx) => {
-    if (!parseValidatedBase64RasterImage(img.dataBase64, img.mediaType)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Reference image payload must be a valid static PNG, JPEG, or WebP within 10 MiB",
-      });
-    }
-  });
-
 export const Model3dReferenceImageIpcSchema = z.union([
-  z
-    .string()
-    .trim()
-    .min(1)
-    .superRefine((val, ctx) => {
-      if (/^data:/i.test(val)) {
-        if (!parseValidatedRasterDataUrl(val)) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            message: "Reference image data URL must be a valid static PNG, JPEG, or WebP within 10 MiB",
-          });
-        }
-        return;
-      }
-      if (!validateSafeWorkspaceImageRelPath(val)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: "Reference image path must be a safe workspace-relative PNG, JPEG, or WebP path",
-        });
-      }
-    }),
-  z.object({ workspaceRelPath: safeWorkspaceImageRelPathSchema }).strict(),
-  z.object({ dataUrl: safeRasterDataUrlSchema }).strict(),
-  safeBase64ReferenceImageSchema,
+  z.string().min(1).max(MAX_REFERENCE_DATA_URL_CHARS),
+  z.object({ workspaceRelPath: z.string().min(1).max(256) }).strict(),
+  z.object({ dataUrl: z.string().min(1).max(MAX_REFERENCE_DATA_URL_CHARS) }).strict(),
+  z.object({
+    dataBase64: z.string().min(1).max(MAX_REFERENCE_BASE64_CHARS),
+    mediaType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  }).strict(),
   z
     .object({
       sourceFilePath: z
         .string()
-        .trim()
-        .min(1)
         .max(1024)
-        .refine(
-          (val) => !val.includes("\0") && !/(?:^|[\\/])\.\.(?:$|[\\/])/.test(val),
-          "Reference image file path cannot contain path traversal segments",
-        ),
+        .pipe(z.string().refine((val) => path.isAbsolute(val) && !val.includes("\0") &&
+          !/(?:^|[\\/])\.\.(?:$|[\\/])/.test(val), "请选择本地图片文件")),
     })
     .strict(),
-]);
+]).transform((input, ctx) => {
+  if (typeof input === "object" && "sourceFilePath" in input) return input;
+  let resolved: Model3dRasterImage | { workspaceRelPath: string } | null = null;
+  if (typeof input === "object" && "dataBase64" in input) {
+    resolved = parseValidatedBase64RasterImage(input.dataBase64, input.mediaType);
+  } else if (typeof input === "object" && "dataUrl" in input) {
+    resolved = parseValidatedRasterDataUrl(input.dataUrl.trim());
+  } else if (typeof input === "string" && /^data:/i.test(input.trimStart())) {
+    resolved = parseValidatedRasterDataUrl(input.trim());
+  } else {
+    const relPath = validateSafeWorkspaceImageRelPath(typeof input === "string" ? input : input.workspaceRelPath);
+    if (relPath) resolved = { workspaceRelPath: relPath };
+  }
+  if (resolved) return resolved;
+  ctx.addIssue({ code: z.ZodIssueCode.custom, message: MODEL3D_REFERENCE_FORMAT_ERROR });
+  return z.NEVER;
+});
 
 export type Model3dReferenceImageIpc = z.infer<typeof Model3dReferenceImageIpcSchema>;
 
@@ -552,7 +486,7 @@ const ipcMediaWaitSeconds = z.number().finite().min(0).max(90).optional();
 export const model3dRequestSchema = z
   .object({
     ...ipcAssetOperationFields,
-    prompt: z.string().trim().max(1024).optional(),
+    prompt: z.string().trim().max(MAX_WORKBENCH_MODEL3D_PROMPT_CHARS).optional(),
     providerId: z.string().trim().min(1).max(64).optional(),
     modelId: z.string().trim().min(1).max(160).optional(),
     mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
@@ -1459,56 +1393,26 @@ export function registerDesktopIpc(params: {
   const resolveModel3dReferenceImage = async (
     referenceImage: Model3dReferenceImageIpc | undefined,
     workspaceDir: string,
-  ): Promise<{ dataBase64: string; mediaType: "image/png" | "image/jpeg" | "image/webp" } | undefined> => {
+  ): Promise<Model3dRasterImage | undefined> => {
     if (!referenceImage) return undefined;
-    if (typeof referenceImage === "string") {
-      if (/^data:/i.test(referenceImage)) {
-        const parsed = parseValidatedRasterDataUrl(referenceImage);
-        if (!parsed) throw new Error("参考图格式无效或超过 10 MB 限制，请重新选择 PNG、JPG 或 WebP 图片");
-        return parsed;
+    if ("dataBase64" in referenceImage) return referenceImage;
+    let bytes: Buffer;
+    try {
+      if ("workspaceRelPath" in referenceImage) {
+        bytes = await createRestrictedWorkspaceOps(workspaceDir).readBytes(referenceImage.workspaceRelPath, {
+          maxFileBytes: MAX_MODEL3D_REFERENCE_IMAGE_BYTES,
+        });
+      } else {
+        const canonicalFile = await canonicalizeRealFs(referenceImage.sourceFilePath);
+        if (!authorizedImportFiles.has(normalizePathKey(canonicalFile))) throw new Error("Missing import grant");
+        bytes = await readRegularFileBounded(canonicalFile, MAX_MODEL3D_REFERENCE_IMAGE_BYTES);
       }
-      const safeRel = validateSafeWorkspaceImageRelPath(referenceImage);
-      if (!safeRel) throw new Error("参考图路径无效，请选择当前项目内的图片文件");
-      const bytes = await createRestrictedWorkspaceOps(workspaceDir).readBytes(safeRel, {
-        maxFileBytes: MAX_MODEL3D_REFERENCE_IMAGE_BYTES,
-      });
-      const mediaType = sniffStaticRasterImageType(bytes);
-      if (!mediaType) throw new Error("项目参考图不是有效的 PNG、JPG 或 WebP 图片");
-      return { dataBase64: bytes.toString("base64"), mediaType };
+    } catch {
+      throw new Error("无法读取参考图，请重新选择当前项目中的图片或从本地选图（最大 10 MB）");
     }
-    if ("dataUrl" in referenceImage) {
-      const parsed = parseValidatedRasterDataUrl(referenceImage.dataUrl);
-      if (!parsed) throw new Error("参考图格式无效或超过 10 MB 限制，请重新选择 PNG、JPG 或 WebP 图片");
-      return parsed;
-    }
-    if ("dataBase64" in referenceImage) {
-      const parsed = parseValidatedBase64RasterImage(referenceImage.dataBase64, referenceImage.mediaType);
-      if (!parsed) throw new Error("参考图数据无效或超过 10 MB 限制");
-      return parsed;
-    }
-    if ("workspaceRelPath" in referenceImage) {
-      const safeRel = validateSafeWorkspaceImageRelPath(referenceImage.workspaceRelPath);
-      if (!safeRel) throw new Error("参考图路径无效，请选择当前项目内的图片文件");
-      const bytes = await createRestrictedWorkspaceOps(workspaceDir).readBytes(safeRel, {
-        maxFileBytes: MAX_MODEL3D_REFERENCE_IMAGE_BYTES,
-      });
-      const mediaType = sniffStaticRasterImageType(bytes);
-      if (!mediaType) throw new Error("项目参考图不是有效的 PNG、JPG 或 WebP 图片");
-      return { dataBase64: bytes.toString("base64"), mediaType };
-    }
-    const canonicalFile = await canonicalize(referenceImage.sourceFilePath);
-    if (!authorizedImportFiles.has(canonicalFile)) {
-      throw new Error("Reference image file path was not authorized via native file picker");
-    }
-    await assertNoSymlinkPath(canonicalFile, { leaf: "file" });
-    const st = await lstat(canonicalFile);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_MODEL3D_REFERENCE_IMAGE_BYTES) {
-      throw new Error("本地参考图大小超出限制（最大 10 MB）");
-    }
-    const bytes = await readFile(canonicalFile);
-    const mediaType = sniffStaticRasterImageType(bytes);
-    if (!mediaType) throw new Error("本地参考图不是有效的 PNG、JPG 或 WebP 图片");
-    return { dataBase64: bytes.toString("base64"), mediaType };
+    const parsed = parseModel3dRasterImage(bytes);
+    if (!parsed) throw new Error(MODEL3D_REFERENCE_FORMAT_ERROR);
+    return parsed;
   };
 
   const requireAiRuntime = () => {
@@ -1541,9 +1445,17 @@ export function registerDesktopIpc(params: {
   });
 
   handle(IPC_CHANNELS.generateModel3dAsset, async (_ev, rawReq) => {
-    const { projectSessionId, assetProfile, waitSeconds, referenceImage, ...req } = model3dRequestSchema.parse(rawReq);
+    const parsed = model3dRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      if (parsed.error.issues.some((issue) => issue.path[0] === "idempotencyKey")) {
+        throw new Error("3D 任务编号无效（idempotencyKey）");
+      }
+      throw new Error("3D 生成请求无效，请检查模型描述和参考图格式（PNG、JPG 或 WebP，最大 10 MB）");
+    }
+    const { projectSessionId, assetProfile, waitSeconds, referenceImage, ...req } = parsed.data;
     const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, async () => {
       const resolvedReferenceImage = await resolveModel3dReferenceImage(referenceImage, activeProject!.workspaceDir);
+      currentSessionFor({ projectId: req.projectId, projectSessionId });
       const effectiveMode = resolvedReferenceImage ? "image-to-3d" : req.mode;
       const effectivePrompt = req.prompt?.trim() || "Generate a clean game-ready 3D model matching the reference image";
       return requireAiRuntime().generateModel3d(

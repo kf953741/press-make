@@ -3,6 +3,7 @@ import {
   normalizeSceneAuditViewportReport,
   type LookPresetId,
   type SceneAuditPolicy,
+  type SceneAuditCameraContext,
   type SceneAuditViewportReport,
   type ViewportId,
 } from "@pressmake/protocol";
@@ -37,6 +38,7 @@ export function parseSceneAuditViewportReport(
   viewportId?: ViewportId,
   lookPreset?: LookPresetId,
   policy?: SceneAuditPolicy,
+  cameraContext?: SceneAuditCameraContext,
 ): SceneAuditViewportReport | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
@@ -103,13 +105,13 @@ export function parseSceneAuditViewportReport(
     ...(record.cameraStyle === "top-down-arena" || record.cameraStyle === "third-person"
       ? { cameraStyle: record.cameraStyle }
       : {}),
-    ...(typeof record.cameraPitchDeg === "number" && Number.isFinite(record.cameraPitchDeg)
-      ? { cameraPitchDeg: Math.max(-90, Math.min(90, record.cameraPitchDeg)) }
+    ...(typeof record.cameraPitchDeg === "number" && record.cameraPitchDeg >= -90 && record.cameraPitchDeg <= 90
+      ? { cameraPitchDeg: record.cameraPitchDeg }
       : {}),
     defects: [],
   });
   if (!parsed.success) return undefined;
-  return normalizeSceneAuditViewportReport(parsed.data, lookPreset, policy);
+  return normalizeSceneAuditViewportReport(parsed.data, lookPreset, policy, cameraContext);
 }
 
 /**
@@ -339,7 +341,6 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   const SKY_ROLE_SET = new Set(["sky", "skydome", "skybox", "cloud", "clouds", "backdrop", "backdrop-sky"]);
   const VFX_ROLE_SET = new Set(["hud", "ui", "overlay", "vfx", "effect", "contact-shadow", "particle", "smoke", "flame", "spark", "trail", "decal", "beam", "sprite", "onomatopoeia", "comic-popup"]);
   const isVfx = (obj) =>
-    Boolean(obj.userData && obj.userData.ignoreBounds === true) ||
     VFX_ROLE_SET.has(getRoleTag(obj)) ||
     /\b(?:hud|ui|vfx|particle|smoke|spark|flame|beam|haze|glow|aura|trail|skid|plume|graffiti|onomatopoeia|comic[_-]?popup)\b/i.test(obj.name || "");
   const isOutline = (obj) =>
@@ -935,7 +936,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         const flen = Math.hypot(fx, fy, fz);
         if (Number.isFinite(flen) && flen > 1e-6) {
           const sinPitch = Math.max(-1, Math.min(1, -fy / flen));
-          cameraPitchDeg = Number(((Math.asin(sinPitch) * 180) / Math.PI).toFixed(2));
+          cameraPitchDeg = (Math.asin(sinPitch) * 180) / Math.PI;
         }
       }
     } catch {}
@@ -948,8 +949,6 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
           : undefined;
     if (declaredStyle === "top-down-arena" || declaredStyle === "third-person") {
       cameraStyle = declaredStyle;
-    } else if (cameraPitchDeg !== undefined && cameraPitchDeg >= 38) {
-      cameraStyle = "top-down-arena";
     }
   }
 
@@ -998,7 +997,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
           minNdcY = Math.min(minNdcY, ny); maxNdcY = Math.max(maxNdcY, ny);
         };
         const visitHero = (node) => {
-          if (!node || !isVisible(node) || isVfx(node) || isOutline(node)) return;
+          if (!node || !isVisible(node) || node.userData?.ignoreBounds === true || isVfx(node) || isOutline(node)) return;
           const isM = node.isMesh === true || node.isInstancedMesh === true || node.isSkinnedMesh === true || /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "");
           if (isM && node.geometry) {
             const lb = getLocalBox(node.geometry);

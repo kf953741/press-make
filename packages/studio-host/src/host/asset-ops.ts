@@ -1,8 +1,10 @@
 import path from "node:path";
-import { rm } from "node:fs/promises";
+import os from "node:os";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   ModelSlotFitError,
+  MAX_SLOT_MODEL_TRIANGLES,
   assertModelSlotFit,
   evaluateModelSlotFit,
   type ModelSlotFitOptions,
@@ -50,6 +52,8 @@ import {
   synthesizeProceduralWavBuffer,
   useAssetFromLibrary,
   upsertCreditsMarkdown,
+  validateActorContractFile,
+  type ActorContractFile,
   type AssetGenerationInput,
   type ConvertBlendToGlbResult,
   type TurnExecutionResult,
@@ -328,62 +332,104 @@ export async function runVerifiedAssetWriteOp<T>(
 }
 
 async function adaptLocalModelForSlotIfNeeded(params: {
-  workspaceDir: string;
-  ops: ReturnType<typeof createRestrictedWorkspaceOps>;
   slot: { slotId: string; label?: string; adoptedPath: string };
   beforeBytes: Buffer;
   afterBytes: Buffer;
   maxFileBytes: number;
-  signal: AbortSignal;
-}): Promise<{ bytes: Buffer; adapted: boolean }> {
-  const { workspaceDir, ops, slot, beforeBytes, afterBytes, maxFileBytes, signal } = params;
-  const beforeInspection = inspectGlbBuffer(beforeBytes, { maxFileBytes, signal });
-  const afterInspection = inspectGlbBuffer(afterBytes, { maxFileBytes, signal });
+  signal?: AbortSignal | undefined;
+  previousContract?: ActorContractFile | null | undefined;
+}): Promise<{ bytes: Buffer; contract: ActorContractFile | null }> {
+  const { slot, beforeBytes, afterBytes, maxFileBytes, signal, previousContract } = params;
+  const beforeInspection = inspectGlbBuffer(beforeBytes, signal ? { signal } : {});
+  const inspectionOpts = {
+    maxFileBytes,
+    ...(signal ? { signal } : {}),
+    strictGeometry: { maxTriangles: MAX_SLOT_MODEL_TRIANGLES, maxVertices: MAX_SLOT_MODEL_TRIANGLES * 3 },
+  };
+  let afterInspection;
+  try {
+    afterInspection = inspectGlbBuffer(afterBytes, inspectionOpts);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof Error && /budget/.test(error.message)) {
+      throw new Error("新模型面数或顶点数过多，请简化后再使用");
+    }
+    throw new Error("无法读取新模型的网格、骨骼或尺寸，请重新导出为自包含的 GLB 文件");
+  }
   const fitOpts: ModelSlotFitOptions = {
     slotId: slot.slotId,
     ...(slot.label ? { slotLabel: slot.label } : {}),
     adoptedPath: slot.adoptedPath,
   };
   const fit = evaluateModelSlotFit(beforeInspection, afterInspection, fitOpts);
-  if (fit.status === "rejected") {
+  if (fit.status === "rejected" || (fit.category === "static-prop" && fit.status !== "ok")) {
     throw new ModelSlotFitError(fit);
   }
-  if (fit.status === "ok") {
-    return { bytes: afterBytes, adapted: false };
+  if (fit.status === "ok" && !previousContract) {
+    return { bytes: afterBytes, contract: null };
   }
-
-  // Adaptable raw AI GLB or rigged actor GLB: run processActorGlbInWorkspace to normalize height/grounding
-  // and generate/refresh the .actor.json sidecar instead of hard-blocking the creator.
-  const stagedRelPath = `art-source/slot-adapt-${randomUUID().slice(0, 12)}.glb`;
-  const stagedAbsPath = path.join(workspaceDir, stagedRelPath);
-  await ops.writeBytes(stagedRelPath, afterBytes, { maxFileBytes, signal });
+  if (afterInspection.animationCount < beforeInspection.animationCount) {
+    throw new Error("新角色缺少原模型所需的动画，请选择带有对应动画的模型");
+  }
+  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
+  const mustPreserveRig = beforeInspection.hasSkinningAttributes || previousContract?.readyForAnimation === true &&
+    previousContract.hasSkinningAttributes;
+  const autoRig = mustPreserveRig && role === "humanoid_actor" && !afterInspection.hasSkinningAttributes;
+  if (mustPreserveRig && !autoRig && !afterInspection.hasSkinningAttributes) {
+    throw new Error("新角色缺少原模型所需的骨骼，请选择已绑定骨骼的模型");
+  }
+  // Preparing a live preview must never publish model, manifest, or sidecar bytes in the project.
+  const workspaceDir = await mkdtemp(path.join(await realpath(os.tmpdir()), "pm-slot-model-"));
+  const stagedRelPath = "art-source/replacement.glb";
+  const ops = createRestrictedWorkspaceOps(workspaceDir);
   try {
+    await ops.writeBytes(stagedRelPath, afterBytes, { maxFileBytes, ...(signal ? { signal } : {}) });
     const processed = await processActorGlbInWorkspace({
       workspaceDir,
       inputRelPath: stagedRelPath,
       outputRelPath: slot.adoptedPath,
       actorId: slot.slotId,
-      role: fit.recommendedActorRole ?? "humanoid_actor",
+      role,
       targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
-      autoRig: false,
+      autoRig,
       preserveOriginalGeometry: true,
       textureEncoding: "preserve",
-      signal,
+      ...(signal ? { signal } : {}),
     });
     if (fit.needsNormalization && processed.mode !== "blender-normalized") {
       throw new ModelSlotFitError(
         fit,
-        `${fit.reason ?? "模型需要自动归一化"}（当前环境缺少 Blender 4.0+，无法在本地自动改写 GLB 尺寸与接地原点）`,
+        "新模型需要调整尺寸和原点。安装 Blender 4.0 或更高版本后，可以在这里自动调整",
       );
     }
-    const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, signal });
-    const recheck = evaluateModelSlotFit(beforeInspection, processed.inspection, fitOpts);
+    const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, ...(signal ? { signal } : {}) });
+    const adapted = inspectGlbBuffer(adaptedBytes, inspectionOpts);
+    if (adapted.animationCount < beforeInspection.animationCount ||
+        (mustPreserveRig && !adapted.hasSkinningAttributes) ||
+        (previousContract?.readyForAnimation && !processed.readyForAnimation)) {
+      throw new Error("调整后的角色无法保留原槽位所需的骨骼或动画");
+    }
+    const recheck = evaluateModelSlotFit(beforeInspection, adapted, fitOpts);
     if (recheck.status === "rejected" || recheck.needsNormalization) {
       throw new ModelSlotFitError(recheck);
     }
-    return { bytes: adaptedBytes, adapted: true };
+    return { bytes: adaptedBytes, contract: processed.contract };
   } finally {
-    await rm(stagedAbsPath, { force: true }).catch(() => {});
+    await rm(workspaceDir, { recursive: true, force: true });
+  }
+}
+
+async function readSlotActorContract(ops: ReturnType<typeof createRestrictedWorkspaceOps>, modelPath: string, hash: string) {
+  try {
+    const raw = await ops.readText(modelPath.replace(/\.glb$/i, ".actor.json"));
+    const contract = validateActorContractFile(JSON.parse(raw));
+    if (contract.sourceGlbPath !== modelPath || contract.sourceGlbSha256.toLowerCase() !== hash.toLowerCase()) {
+      throw new Error("原角色资料与模型文件不匹配，请先同步项目文件");
+    }
+    return contract;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 }
 
@@ -418,19 +464,19 @@ async function importLocalModelForSlotOp(
       const old = await ops.readBytes(targetPath, { maxFileBytes, signal });
       if (sha256Hex(old) !== slot.adoptedHash) throw new Error("原模型与槽位记录不一致，请先同步模型文件和素材清单");
       const prepared = await adaptLocalModelForSlotIfNeeded({
-        workspaceDir,
-        ops,
         slot,
         beforeBytes: old,
         afterBytes: bytes,
         maxFileBytes,
         signal,
+        previousContract: await readSlotActorContract(ops, targetPath, slot.adoptedHash),
       });
       const finalBytes = prepared.bytes;
       const sha256 = sha256Hex(finalBytes);
       const license = "Unspecified; user-supplied model";
-      if (!prepared.adapted) {
-        await ops.writeBytes(targetPath, finalBytes, { maxFileBytes, signal });
+      await ops.writeBytes(targetPath, finalBytes, { maxFileBytes, signal });
+      if (prepared.contract) {
+        await ops.writeText(targetPath.replace(/\.glb$/i, ".actor.json"), `${JSON.stringify(prepared.contract, null, 2)}\n`);
       }
       const slots = manifest.slots.map((s) => s.slotId === req.slotId
         ? { ...s, adoptedHash: sha256, provenance: { source: "user-upload" as const, license } } : s);
@@ -612,6 +658,10 @@ export async function readWorkspaceMediaAssetOp(
   const rel = req.relPath;
   const ext = path.posix.extname(rel).toLowerCase();
   if (ext === ".glb") {
+    if (req.metadataOnly) {
+      const glb = await inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, rel);
+      return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
+    }
     const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
     let buf: Buffer | null = null;
     try {
@@ -2271,17 +2321,24 @@ export async function adoptVerifiedAssetToSessionOp(
     }
   };
   checkDestination(defaultTargetPath);
-  const checkBytes = async (bytes: Buffer, targetPath: string) => {
+  const prepareBytes = async (bytes: Buffer, targetPath: string): Promise<{
+    bytes: Buffer;
+    contract?: ActorContractFile | null;
+  }> => {
     signal?.throwIfAborted();
-    if (!declaredSlot) return;
+    if (!declaredSlot) return { bytes };
     checkDestination(targetPath);
     if (declaredSlot.kind === "model3d") {
       if (!/\.glb$/i.test(targetPath)) throw new Error("A 3D asset slot requires a GLB destination");
       const old = await mediaContext.readVerifiedSlotBytes(declaredSlot.adoptedPath, declaredSlot.adoptedHash);
-      assertModelSlotFit(inspectGlbBuffer(old), inspectGlbBuffer(bytes), {
-        slotId: declaredSlot.slotId,
-        ...(declaredSlot.label ? { slotLabel: declaredSlot.label } : {}),
-        adoptedPath: targetPath,
+      const previousContract = await mediaContext.getStagedActorContract(declaredSlot.adoptedPath, declaredSlot.adoptedHash);
+      return adaptLocalModelForSlotIfNeeded({
+        slot: { ...declaredSlot, adoptedPath: targetPath },
+        beforeBytes: old,
+        afterBytes: bytes,
+        maxFileBytes: MAX_LOCAL_IMPORT_BYTES,
+        previousContract,
+        signal,
       });
     } else if (["sprite", "spritesheet", "background", "poster"].includes(declaredSlot.kind)) {
       if (probeImageBytes(bytes).mediaType !== inferMediaTypeFromPath(targetPath)) {
@@ -2295,6 +2352,7 @@ export async function adoptVerifiedAssetToSessionOp(
       throw new Error(`Verified adoption is unsupported for slot kind or media format: ${declaredSlot.kind}`);
     }
     signal?.throwIfAborted();
+    return { bytes };
   };
 
   if (req.mediaJobId) {
@@ -2303,6 +2361,9 @@ export async function adoptVerifiedAssetToSessionOp(
       ? assertSafeRelativePosixPath(job.collectionOptions.outputPath.replace(/^\.\//, ""))
       : defaultTargetPath;
     const expectedHash = job?.contentHash?.toLowerCase() ?? "0".repeat(64);
+    let contentHash = expectedHash;
+    let assetId = req.mediaJobId;
+    let verificationSource: "media_job_journal" | "asset_service_intake" = "media_job_journal";
     checkDestination(effectivePath);
     if (declaredSlot && job && job.projectId === ctx.project.projectId && job.status === "completed" && job.contentHash) {
       const bytes = await mediaContext.readVerifiedSlotBytes(effectivePath, expectedHash).catch(async (error) => {
@@ -2310,13 +2371,22 @@ export async function adoptVerifiedAssetToSessionOp(
         return readRegularFileBounded(path.resolve(job.localPath), MAX_LOCAL_IMPORT_BYTES, signal);
       });
       if (sha256Hex(bytes) !== expectedHash) throw new Error("Media job asset SHA-256 does not match its receipt");
-      await checkBytes(bytes, effectivePath);
-      if (job.localPath) {
-        await mediaContext.stageVerifiedAssetBytes(effectivePath, bytes, {
+      if (declaredSlot.kind === "model3d" && job.kind !== "model3d") throw new Error("请选择一个已生成的 3D 模型");
+      const prepared = await prepareBytes(bytes, effectivePath);
+      contentHash = sha256Hex(prepared.bytes);
+      if (job.localPath || prepared.contract !== undefined) {
+        await mediaContext.stageVerifiedAssetBytes(effectivePath, prepared.bytes, {
           source: "generated",
           provider: job.providerId,
           model: job.model,
-        });
+        }, prepared.contract);
+      }
+      if (contentHash !== expectedHash) {
+        // The provider receipt identifies the original bytes. Register the verified local derivative on its own.
+        assetId = `intake-model-${randomUUID().slice(0, 12)}`;
+        verificationSource = "asset_service_intake";
+        mediaContext.registerIntakeRecord({ assetId, projectId: ctx.project.projectId, slotId: req.slotId,
+          adoptedPath: effectivePath, contentHash });
       }
     }
     signal?.throwIfAborted();
@@ -2326,27 +2396,27 @@ export async function adoptVerifiedAssetToSessionOp(
       expectedDocumentRevision,
       slotId: req.slotId,
       ...(req.entityId ? { entityId: req.entityId } : {}),
-      assetId: req.mediaJobId,
+      assetId,
       adoptedPath: effectivePath,
-      contentHash: expectedHash,
-      verificationSource: "media_job_journal",
+      contentHash,
+      verificationSource,
       applyPolicy,
       source,
       ...(req.label ? { label: req.label } : {}),
     });
-    return { ...response, assetId: req.mediaJobId, adoptedPath: effectivePath, contentHash: expectedHash };
+    return { ...response, assetId, adoptedPath: effectivePath, contentHash };
   }
 
   if (req.sourceFilePath) {
-    const bytes = declaredSlot ? await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES, signal) : Buffer.alloc(0);
+    const rawBytes = declaredSlot ? await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES, signal) : Buffer.alloc(0);
+    const { bytes, contract } = await prepareBytes(rawBytes, defaultTargetPath);
     const contentHash = sha256Hex(bytes);
     const assetId = `intake-local-${randomUUID().slice(0, 12)}`;
     if (declaredSlot) {
-      await checkBytes(bytes, defaultTargetPath);
       await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
         source: "user-upload",
         license: declaredSlot.kind === "model3d" ? "Unspecified; user-supplied model" : "user-supplied",
-      });
+      }, contract);
       mediaContext.registerIntakeRecord({
         assetId,
         projectId: ctx.project.projectId,
@@ -2386,26 +2456,26 @@ export async function adoptVerifiedAssetToSessionOp(
   ) {
     throw new Error(`Verified asset candidate "${candidateId}" is unavailable for slot "${req.slotId}"`);
   }
-  const bytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(
+  const originalBytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(
     path.basename(candidate.localPath),
     { maxFileBytes: MAX_LOCAL_IMPORT_BYTES, ...(signal ? { signal } : {}) },
   );
-  const contentHash = sha256Hex(bytes);
-  if (contentHash !== candidate.contentHash.toLowerCase()) {
+  if (sha256Hex(originalBytes) !== candidate.contentHash.toLowerCase()) {
     throw new Error(`Candidate "${candidateId}" SHA-256 verification failed on disk`);
   }
+  const { bytes, contract } = await prepareBytes(originalBytes, defaultTargetPath);
+  const contentHash = sha256Hex(bytes);
   let assetId = candidate.candidateId;
   let verificationSource: "media_job_journal" | "asset_service_intake" = "asset_service_intake";
   if (declaredSlot) {
-    await checkBytes(bytes, defaultTargetPath);
     const isGenerated = candidate.provider !== "local-upload" && candidate.provider !== "local-import";
     await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
       source: isGenerated ? "generated" : "user-upload",
       ...(isGenerated
         ? { license: "ai-generated", provider: candidate.provider, model: candidate.model }
         : { license: "user-supplied" }),
-    });
-    if (isGenerated) {
+    }, contract);
+    if (isGenerated && contentHash === candidate.contentHash.toLowerCase()) {
       assetId = mediaContext.recordCompletedMediaJob({
         kind: declaredSlot.kind === "model3d" ? "model3d" : declaredSlot.kind === "audio" ? "sfx" : "image",
         providerId: candidate.provider,

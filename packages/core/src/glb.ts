@@ -172,6 +172,7 @@ function parseGlbJsonChunk(
   signal?: AbortSignal,
   binary?: Buffer,
   root = parseGlbDocumentJson(json),
+  strictGeometry?: { maxTriangles: number; maxVertices: number },
 ): GlbInspectionReport {
   const asset = asRecord(root.asset);
   const assetVersion = typeof asset?.version === "string" ? asset.version : "";
@@ -280,6 +281,8 @@ function parseGlbJsonChunk(
   let primitiveCount = 0;
   let vertexCount = 0;
   let triangleCount = 0;
+  let checkedVertices = 0;
+  let checkedElements = 0;
   let hasSkinningAttributes = false;
   let hasMorphTargets = false;
   let minX = Infinity;
@@ -309,9 +312,18 @@ function parseGlbJsonChunk(
     signal?.throwIfAborted();
     const mesh = asRecord(rawMesh);
     const prims = asArray(mesh?.primitives);
+    if (strictGeometry && (!Number.isSafeInteger(node.mesh) || prims.length === 0)) {
+      throw new Error("Invalid or missing glTF mesh primitives");
+    }
+    if (strictGeometry && asRecord(node.extensions)?.EXT_mesh_gpu_instancing !== undefined) {
+      throw new Error("Cannot verify instanced glTF bounds for slot intake");
+    }
     for (const rawPrim of prims) {
       const prim = asRecord(rawPrim);
-      if (!prim) continue;
+      if (!prim) {
+        if (strictGeometry) throw new Error("Invalid glTF mesh primitive");
+        continue;
+      }
       primitiveCount++;
       if (asArray(prim.targets).length > 0) hasMorphTargets = true;
       const attrs = asRecord(prim.attributes);
@@ -322,8 +334,67 @@ function parseGlbJsonChunk(
 
       const hasDraco = asRecord(prim.extensions)?.[DRACO_EXTENSION] !== undefined;
       if (hasDraco) compressedExtensionsFound.add(DRACO_EXTENSION);
+      const mode = typeof prim.mode === "number" ? prim.mode : 4; // 4 = TRIANGLES
+      const idxAccIdx = typeof prim.indices === "number" ? prim.indices : -1;
+      const idxAcc = idxAccIdx >= 0 ? accessors[idxAccIdx] : undefined;
+      const elemCount =
+        typeof idxAcc?.count === "number" && idxAcc.count >= 0 ? Math.floor(idxAcc.count) : posCount;
+
+      if (mode === 4) {
+        triangleCount += Math.floor(elemCount / 3);
+      } else if (mode === 5 || mode === 6) {
+        triangleCount += Math.max(0, elemCount - 2);
+      }
+
+      if (strictGeometry) {
+        if (compressedExtensionsFound.size > 0) throw new Error("Cannot verify compressed glTF geometry");
+        if (triangleCount > strictGeometry.maxTriangles) throw new Error("glTF geometry exceeds its triangle budget");
+        checkedElements += elemCount;
+        if (checkedElements > strictGeometry.maxVertices || checkedVertices + posCount > strictGeometry.maxVertices) {
+          throw new Error("glTF geometry exceeds its vertex budget");
+        }
+      }
+      const positions = hasDraco || (!strictGeometry && node.skin === undefined)
+        ? undefined
+        : readAccessor(posIdx, "VEC3");
+      if (strictGeometry) {
+        if (!positions || (!posAcc?.sparse && posAcc?.bufferView === undefined) || ![0, 1, 2, 3, 4, 5, 6].includes(mode)) {
+          throw new Error("Invalid or missing glTF mesh positions");
+        }
+        const validatePositions = (accessor: NonNullable<typeof positions>, visit?: typeof extendBounds) => {
+          checkedVertices += accessor.count;
+          if (checkedVertices > strictGeometry.maxVertices) throw new Error("glTF geometry exceeds its vertex budget");
+          for (let v = 0; v < accessor.count; v++) {
+            if (v % 4096 === 0) signal?.throwIfAborted();
+            const x = accessor.read(v, 0), y = accessor.read(v, 1), z = accessor.read(v, 2);
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new Error("Non-finite glTF vertex position");
+            visit?.(transform(matrix, x, y, z, 0), transform(matrix, x, y, z, 1), transform(matrix, x, y, z, 2));
+          }
+        };
+        validatePositions(positions, node.skin === undefined ? extendBounds : undefined);
+        for (const target of asArray(prim.targets)) {
+          const positionIndex = asRecord(target)?.POSITION;
+          if (positionIndex === undefined) continue;
+          if (accessors[Number(positionIndex)]?.count !== positions.count || checkedVertices + positions.count > strictGeometry.maxVertices) {
+            throw new Error("Invalid or oversized glTF morph positions");
+          }
+          const morph = readAccessor(positionIndex, "VEC3");
+          if (morph?.count !== positions.count) throw new Error("Invalid glTF morph positions");
+          validatePositions(morph);
+        }
+        if (prim.indices !== undefined) {
+          const indices = readAccessor(idxAccIdx, "SCALAR");
+          if (!indices || !idxAcc || ![5121, 5123, 5125].includes(Number(idxAcc.componentType)) || idxAcc.normalized ||
+              (!idxAcc.sparse && idxAcc.bufferView === undefined) || indices.count > strictGeometry.maxVertices) {
+            throw new Error("Invalid or oversized glTF mesh indices");
+          }
+          for (let i = 0; i < indices.count; i++) {
+            if (i % 4096 === 0) signal?.throwIfAborted();
+            if (indices.read(i, 0) >= positions.count) throw new Error("glTF mesh index references a missing vertex");
+          }
+        }
+      }
       if (node.skin !== undefined) {
-        const positions = hasDraco ? undefined : readAccessor(posIdx, "VEC3");
         if (!positions) {
           invalidSkin = true;
         } else {
@@ -365,23 +436,12 @@ function parseGlbJsonChunk(
             for (const j of joints) jointIndices.add(j as number);
           } else invalidSkin = true;
         }
-      } else {
+      } else if (!strictGeometry) {
         visitGltfPositionBounds(posAcc, matrix, () => hasDraco ? undefined : readAccessor(posIdx, "VEC3"), extendBounds);
-      }
-
-      const mode = typeof prim.mode === "number" ? prim.mode : 4; // 4 = TRIANGLES
-      const idxAccIdx = typeof prim.indices === "number" ? prim.indices : -1;
-      const idxAcc = idxAccIdx >= 0 ? accessors[idxAccIdx] : undefined;
-      const elemCount =
-        typeof idxAcc?.count === "number" && idxAcc.count >= 0 ? Math.floor(idxAcc.count) : posCount;
-
-      if (mode === 4) {
-        triangleCount += Math.floor(elemCount / 3);
-      } else if (mode === 5 || mode === 6) {
-        triangleCount += Math.max(0, elemCount - 2);
       }
     }
   }
+  if (strictGeometry && invalidSkin) throw new Error("Invalid glTF skinning attributes");
 
   const bounds: GlbBounds | null =
     Number.isFinite(minX) && Number.isFinite(maxX)
@@ -445,8 +505,10 @@ function parseGlbJsonChunk(
   }
   const humanoidRigCoverage = Number((matchedCore / CORE_HUMANOID_TOKENS.length).toFixed(3));
   const heightMeters = bounds ? Number(bounds.size[1].toFixed(4)) : null;
-  const groundTolerance = bounds ? Math.min(0.08, Math.max(0.005, bounds.size[1] * 0.03)) : 0;
-  const pivotGrounded = Boolean(bounds && Math.abs(bounds.min[1]) <= groundTolerance);
+  const rawHeight = maxY - minY;
+  const groundTolerance = Math.min(0.08, rawHeight * 0.03);
+  const pivotGrounded = Boolean(bounds && Number.isFinite(rawHeight) && rawHeight > 0 &&
+    Math.abs(minY) <= groundTolerance);
   const pressmakeExtras = asRecord(asRecord(asset?.extras)?.pressmake);
   const autoRigWarning =
     typeof pressmakeExtras?.autoRigWarning === "string" && pressmakeExtras.autoRigWarning.trim()
@@ -512,6 +574,8 @@ function nonnegativeInteger(value: unknown, label: string, min = 0): number {
 interface GlbReadOptions {
   maxFileBytes?: number;
   signal?: AbortSignal;
+  /** Verify real vertex/index buffers and cap geometry before runtime adoption. */
+  strictGeometry?: { maxTriangles: number; maxVertices: number };
 }
 
 function checkGlbSize(bytes: number, max = DEFAULT_MAX_GLB_FILE_BYTES): void {
@@ -544,7 +608,7 @@ export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbIns
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   checkGlbSize(buf.length, opts?.maxFileBytes);
   const { json, binBytes, binary } = readGlbChunks(buf, signal);
-  return parseGlbJsonChunk(json, buf.length, binBytes, signal, binary);
+  return parseGlbJsonChunk(json, buf.length, binBytes, signal, binary, undefined, opts?.strictGeometry);
 }
 
 function getEmbeddedImageBytes(

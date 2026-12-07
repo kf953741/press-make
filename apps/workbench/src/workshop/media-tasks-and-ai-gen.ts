@@ -1,5 +1,6 @@
 import {
   MAX_VOXA_PROMPT_CHARS,
+  MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MediaOperationIdSchema,
   type GlbRuntimeProfile,
   type MediaOperationKind,
@@ -38,6 +39,7 @@ import {
 
 export const OPEN_3D_AI_GENERATOR_EVENT = "pressmake:open-3d-ai-generator";
 export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
+const RASTER_PREVIEW_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
 
 export interface Open3dAiGeneratorEventDetail {
   readonly slotId?: string;
@@ -144,7 +146,7 @@ export function buildAi3dGeneratePayload(params: {
   const effectivePrompt =
     composedPrompt ||
     (params.referenceImage
-      ? composeAi3dPrompt(`参考图「${params.referenceImage.label}」的 3D 模型`, params.activePresets)
+      ? composeAi3dPrompt("根据参考图生成 3D 模型", params.activePresets)
       : "");
 
   return {
@@ -221,6 +223,8 @@ export function createMediaTasksAndAiGenController(
   const { project: projectState, turn: turnState } = state;
 
   let selectedRefImage: Ai3dReferenceImageSelection | null = null;
+  let referenceSelectionRevision = 0;
+  let referenceThumbObserver: IntersectionObserver | undefined;
   let activeSlotContext: { slotId: string; label: string } | null = null;
   let boundSessionIdFor3dUi: string | null = projectState.snapshot?.projectSessionId ?? null;
   const activePresetIds = new Set<Ai3dPromptPresetId>(DEFAULT_AI3D_PRESET_IDS);
@@ -229,8 +233,15 @@ export function createMediaTasksAndAiGenController(
     const nextSessionId = projectState.snapshot?.projectSessionId ?? null;
     if (nextSessionId === boundSessionIdFor3dUi) return;
     boundSessionIdFor3dUi = nextSessionId;
+    referenceSelectionRevision++;
     selectedRefImage = null;
+    if (activeSlotContext) dom.ai3dPromptInput.value = "";
     activeSlotContext = null;
+    localState.ai3dBusy = false;
+    dom.ai3dOperationId.disabled = false;
+    dom.ai3dProfileSelect.disabled = false;
+    dom.btnAi3dResume.disabled = false;
+    renderPresetChipsState();
     renderReferenceImageUi();
     renderSlotContextBanner();
     setRefPickerOpen(false);
@@ -245,7 +256,7 @@ export function createMediaTasksAndAiGenController(
       textEl.textContent = "";
       return;
     }
-    textEl.textContent = `正在为「${activeSlotContext.label}」生成新的 3D 替换模型`;
+    textEl.textContent = `为「${activeSlotContext.label}」生成备选模型，预览后再决定是否替换`;
     banner.classList.remove("hidden");
   }
 
@@ -254,6 +265,11 @@ export function createMediaTasksAndAiGenController(
     if (!picker) return;
     picker.classList.toggle("hidden", !open);
     if (open) renderProjectRefPickerGrid();
+    else {
+      referenceThumbObserver?.disconnect();
+      referenceThumbObserver = undefined;
+      document.getElementById("ai-3d-ref-picker-grid")?.replaceChildren();
+    }
   }
 
   function collectProject2dImages(): Array<{ relPath: string; label: string }> {
@@ -280,6 +296,7 @@ export function createMediaTasksAndAiGenController(
   function renderProjectRefPickerGrid(): void {
     const grid = document.getElementById("ai-3d-ref-picker-grid");
     if (!grid) return;
+    referenceThumbObserver?.disconnect();
     grid.replaceChildren();
     const snap = projectState.snapshot;
     const images = collectProject2dImages();
@@ -290,6 +307,15 @@ export function createMediaTasksAndAiGenController(
       grid.appendChild(empty);
       return;
     }
+    const thumbRequests = new Map<Element, () => void>();
+    referenceThumbObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries, observer) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        thumbRequests.get(entry.target)?.();
+        thumbRequests.delete(entry.target);
+      }
+    }, { root: grid }) : undefined;
     for (const item of images) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -307,8 +333,9 @@ export function createMediaTasksAndAiGenController(
 
       const cacheKey = mediaCacheKey(snap, item.relPath);
       const cached = localState.mediaPreviewCache.get(cacheKey);
-      let loadedPreviewUrl = cached?.kind === "image" && cached.dataUrl ? cached.dataUrl : "";
+      let loadedPreviewUrl = "";
       const mountThumb = (url: string) => {
+        if (!RASTER_PREVIEW_URL_RE.test(url)) return;
         loadedPreviewUrl = url;
         const imgEl = document.createElement("img");
         imgEl.className = "studio3d-ref-picker-thumb";
@@ -318,10 +345,10 @@ export function createMediaTasksAndAiGenController(
           btn.replaceChild(imgEl, thumbHolder);
         }
       };
-      if (loadedPreviewUrl) {
-        mountThumb(loadedPreviewUrl);
-      } else if (typeof desktop.readWorkspaceMediaAsset === "function") {
-        void desktop
+      if (cached?.kind === "image" && cached.dataUrl) {
+        mountThumb(cached.dataUrl);
+      } else if (typeof desktop.readWorkspaceMediaAsset === "function" && referenceThumbObserver) {
+        thumbRequests.set(btn, () => void desktop
           .readWorkspaceMediaAsset({
             projectId: snap.project.projectId,
             projectSessionId: snap.projectSessionId,
@@ -329,15 +356,16 @@ export function createMediaTasksAndAiGenController(
           })
           .then((payload) => {
             if (!btn.isConnected || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
-            localState.mediaPreviewCache.set(cacheKey, payload);
-            if (payload.kind === "image" && payload.dataUrl) {
+            if (payload.kind === "image" && payload.dataUrl && payload.bytes <= 2 * 1024 * 1024) {
               mountThumb(payload.dataUrl);
             }
           })
-          .catch(() => {});
+          .catch(() => {}));
+        referenceThumbObserver.observe(btn);
       }
 
       btn.addEventListener("click", () => {
+        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || projectState.projectSwitching || localState.ai3dBusy) return;
         setSelectedReferenceImage({
           source: "workspace",
           label: item.label,
@@ -365,7 +393,8 @@ export function createMediaTasksAndAiGenController(
     if (clearBtn) clearBtn.disabled = localState.ai3dBusy;
 
     if (!emptyEl || !selectedEl) return;
-    if (!selectedRefImage) {
+    const selected = selectedRefImage;
+    if (!selected) {
       emptyEl.classList.remove("hidden");
       selectedEl.classList.add("hidden");
       if (thumbEl) thumbEl.removeAttribute("src");
@@ -375,17 +404,17 @@ export function createMediaTasksAndAiGenController(
     }
     emptyEl.classList.add("hidden");
     selectedEl.classList.remove("hidden");
-    if (nameEl) nameEl.textContent = selectedRefImage.label;
+    if (nameEl) nameEl.textContent = selected.label;
     if (modeTagEl) modeTagEl.textContent = "用参考图生成 3D";
     if (thumbEl) {
-      if (selectedRefImage.previewUrl) {
-        thumbEl.src = selectedRefImage.previewUrl;
+      if (RASTER_PREVIEW_URL_RE.test(selected.previewUrl)) {
+        thumbEl.src = selected.previewUrl;
         thumbEl.classList.remove("hidden");
       } else {
         thumbEl.removeAttribute("src");
         thumbEl.classList.add("hidden");
         const snap = projectState.snapshot;
-        const relPath = selectedRefImage.workspaceRelPath;
+        const relPath = selected.workspaceRelPath;
         if (snap && relPath && typeof desktop.readWorkspaceMediaAsset === "function") {
           void desktop
             .readWorkspaceMediaAsset({
@@ -396,8 +425,9 @@ export function createMediaTasksAndAiGenController(
             .then((payload) => {
               if (
                 payload.kind === "image" &&
-                payload.dataUrl &&
-                selectedRefImage?.workspaceRelPath === relPath
+                payload.dataUrl && RASTER_PREVIEW_URL_RE.test(payload.dataUrl) &&
+                selectedRefImage === selected && !projectState.projectSwitching &&
+                projectState.snapshot?.projectSessionId === snap.projectSessionId
               ) {
                 selectedRefImage = { ...selectedRefImage, previewUrl: payload.dataUrl };
                 thumbEl.src = payload.dataUrl;
@@ -412,12 +442,15 @@ export function createMediaTasksAndAiGenController(
   }
 
   function setSelectedReferenceImage(selection: Ai3dReferenceImageSelection | null): void {
+    syncSessionScoped3dUi();
+    referenceSelectionRevision++;
     selectedRefImage = selection;
     renderReferenceImageUi();
     syncAi3dPromptLimit();
   }
 
   function clearSelectedReferenceImage(): void {
+    referenceSelectionRevision++;
     selectedRefImage = null;
     const fileInput = document.getElementById("ai-3d-ref-file-input") as HTMLInputElement | null;
     if (fileInput) fileInput.value = "";
@@ -499,6 +532,7 @@ export function createMediaTasksAndAiGenController(
       btn.title = `以「${label}」为参考图生成 3D 模型`;
       btn.addEventListener("click", () => {
         const currentSnap = projectState.snapshot;
+        if (currentSnap?.projectSessionId !== snap.projectSessionId || projectState.projectSwitching || localState.ai3dBusy) return;
         const cached = currentSnap ? localState.mediaPreviewCache.get(mediaCacheKey(currentSnap, relPath)) : undefined;
         setSelectedReferenceImage({
           source: "workspace",
@@ -551,23 +585,28 @@ export function createMediaTasksAndAiGenController(
       fileInput?.click();
     });
     fileInput?.addEventListener("change", () => {
+      syncSessionScoped3dUi();
       const file = fileInput.files?.[0];
-      if (!file) return;
+      if (!file || projectState.projectSwitching || localState.ai3dBusy) return;
+      fileInput.value = "";
       const mime = file.type.toLowerCase();
       if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") {
         shell.showToast("仅支持 PNG、JPG 或 WebP 格式的参考图");
-        fileInput.value = "";
         return;
       }
       if (file.size <= 0 || file.size > MAX_AI3D_REFERENCE_IMAGE_BYTES) {
         shell.showToast("参考图文件过大，请选择 10 MB 以内的图片");
-        fileInput.value = "";
         return;
       }
       const reader = new FileReader();
+      const selectionRevision = ++referenceSelectionRevision;
+      const sessionId = projectState.snapshot?.projectSessionId;
+      const isCurrentSelection = () => selectionRevision === referenceSelectionRevision &&
+        sessionId === projectState.snapshot?.projectSessionId && !projectState.projectSwitching && !localState.ai3dBusy;
       reader.onload = () => {
+        if (!isCurrentSelection()) return;
         const dataUrl = typeof reader.result === "string" ? reader.result : "";
-        if (!dataUrl.startsWith("data:image/")) {
+        if (!RASTER_PREVIEW_URL_RE.test(dataUrl)) {
           shell.showToast("读取参考图失败，请重新选择");
           return;
         }
@@ -579,7 +618,7 @@ export function createMediaTasksAndAiGenController(
         });
       };
       reader.onerror = () => {
-        shell.showToast("读取参考图失败，请重新选择");
+        if (isCurrentSelection()) shell.showToast("读取参考图失败，请重新选择");
       };
       reader.readAsDataURL(file);
     });
@@ -592,8 +631,13 @@ export function createMediaTasksAndAiGenController(
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener(OPEN_3D_AI_GENERATOR_EVENT, (ev: Event) => {
         const detail = (ev as CustomEvent<Open3dAiGeneratorEventDetail>).detail ?? {};
+        syncSessionScoped3dUi();
         switchTo3dAiWorkshop();
-        if (detail.switchOnly) return;
+        if (detail.switchOnly) {
+          activeSlotContext = null;
+          renderSlotContextBanner();
+          return;
+        }
         if (detail.slotId && detail.label) {
           activeSlotContext = { slotId: detail.slotId, label: detail.label };
           renderSlotContextBanner();
@@ -814,7 +858,7 @@ export function createMediaTasksAndAiGenController(
         row.append(info, actions);
       } else {
         const isConcurrencyBusy = Boolean(
-          task.detail && /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(task.detail),
+          task.detail && /no_more_concurrent_tasks|active-task limit|排队等待空位|生成通道仍然繁忙/i.test(task.detail),
         );
         const badge = document.createElement("span");
         badge.className = "secret-badge warn";
@@ -827,7 +871,7 @@ export function createMediaTasksAndAiGenController(
           : (cleanLabel ? `${kindWord}「${cleanLabel}」生成未完成` : `${kindWord}生成未完成`);
         if (task.detail) {
           text.title = isConcurrencyBusy
-            ? "同时最多处理 2 个 3D 任务，前序完成后点击重新检查即可"
+            ? "本次任务已结束，请稍后重新生成"
             : task.detail;
         }
 
@@ -1095,21 +1139,33 @@ export function createMediaTasksAndAiGenController(
     }
   }
 
+  function isVoxaSelected(): boolean {
+    const caps = context.settings.getEffectiveMediaCapabilities();
+    const selection = decodeMediaModelRef(localState.ai3dModelOverride);
+    const selected = selection ? caps.availableModels.model3d.find(
+      (option) => option.providerId === selection.providerId && option.modelId === selection.modelId)
+      ?? caps.availableModels.model3d.find((option) => option.providerId === selection.providerId) : undefined;
+    const model = selected ?? caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
+    return model?.protocol === "voxa-3d-mcp";
+  }
+
   function syncAi3dPromptLimit(): boolean {
     syncSessionScoped3dUi();
     autoGrowAi3dTextarea(dom.ai3dPromptInput);
-    const caps = context.settings.getEffectiveMediaCapabilities();
-    const selection = decodeMediaModelRef(localState.ai3dModelOverride);
-    const selected = selection && caps.availableModels.model3d.find(
-      (option) => option.providerId === selection.providerId && option.modelId === selection.modelId);
-    const model = selected ?? caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
-    const isVoxaTextMode = model?.protocol === "voxa-3d-mcp" && !selectedRefImage;
-    const effectiveLength = composeAi3dPrompt(dom.ai3dPromptInput.value, activePresetIds).length;
-    const tooLong = isVoxaTextMode && effectiveLength > MAX_VOXA_PROMPT_CHARS;
-    dom.ai3dPromptLimit.hidden = !isVoxaTextMode;
-    dom.ai3dPromptLimit.textContent = isVoxaTextMode
-      ? `${effectiveLength}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 字数超出上限" : ""}`
-      : "";
+    const isVoxa = isVoxaSelected();
+    const imageOnly = isVoxa && Boolean(selectedRefImage);
+    const limit = isVoxa ? MAX_VOXA_PROMPT_CHARS : MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
+    const rawPrompt = dom.ai3dPromptInput.value.trim();
+    const effectiveLength = composeAi3dPrompt(rawPrompt, activePresetIds).length;
+    const extraChars = effectiveLength - rawPrompt.length;
+    const presetHint = extraChars > 0 ? ` · 预设另占 ${extraChars} 字` : "";
+    const tooLong = !imageOnly && effectiveLength > limit;
+    dom.ai3dPromptInput.disabled = imageOnly || localState.ai3dBusy;
+    document.getElementById("ai-3d-preset-chips")?.classList.toggle("hidden", imageOnly);
+    dom.ai3dPromptLimit.hidden = !(isVoxa || tooLong);
+    dom.ai3dPromptLimit.textContent = imageOnly
+      ? "Voxa 3D 会根据参考图生成模型"
+      : `${rawPrompt.length}/${limit}${presetHint}${tooLong ? " · 字数超出上限" : ""}`;
     if (tooLong) dom.ai3dPromptInput.setAttribute("aria-invalid", "true");
     else dom.ai3dPromptInput.removeAttribute("aria-invalid");
     dom.btnAi3dGenerate.disabled = localState.ai3dBusy || tooLong;
@@ -1117,8 +1173,8 @@ export function createMediaTasksAndAiGenController(
   }
 
   function setAi3dBusy(busy: boolean): void {
-    localState.ai3dBusy = busy;
     syncSessionScoped3dUi();
+    localState.ai3dBusy = busy;
     dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
     dom.ai3dProfileSelect.disabled = busy;
@@ -1129,16 +1185,19 @@ export function createMediaTasksAndAiGenController(
   }
 
   async function handleAi3d(resume: boolean, taskLabelOverride?: string): Promise<void> {
+    syncSessionScoped3dUi();
     const snap = projectState.snapshot;
-    if (!snap || localState.ai3dBusy) return;
+    if (!snap || projectState.projectSwitching || localState.ai3dBusy) return;
     const generate = desktop.generateModel3dAsset;
     const recover = desktop.resumeMediaOperation;
     if ((resume && !recover) || (!resume && !generate)) {
       shell.showToast("当前宿主不支持此 3D 操作");
       return;
     }
-    const rawPrompt = dom.ai3dPromptInput.value.trim();
-    const hasRefImage = Boolean(selectedRefImage);
+    const reference = selectedRefImage;
+    const hasRefImage = Boolean(reference);
+    const imageOnly = hasRefImage && isVoxaSelected();
+    const rawPrompt = imageOnly ? "" : dom.ai3dPromptInput.value.trim();
     if (!resume && !context.settings.getEffectiveMediaCapabilities().model3dAvailable) {
       shell.showToast("请先连接 AI 3D 服务商，或切换到「免费程序化 3D」", 3400);
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "model3d" });
@@ -1191,8 +1250,8 @@ export function createMediaTasksAndAiGenController(
         projectSessionId,
         idempotencyKey: operationId,
         rawPrompt,
-        activePresets: activePresetIds,
-        referenceImage: selectedRefImage,
+        activePresets: imageOnly ? [] : activePresetIds,
+        referenceImage: reference,
         assetProfile,
         ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
         targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
@@ -1236,7 +1295,7 @@ export function createMediaTasksAndAiGenController(
         const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 面 · ${formatBytes(r.actual.bytes)}`;
         dom.ai3dStatusHint.textContent = r.status === "source-only"
           ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue] ?? issue).join("、")}） · ${stats}`
-          : `模型已生成，可直接预览并用到游戏里 · ${stats}`;
+          : `模型已生成，可以先预览效果 · ${stats}`;
       } else {
         dom.ai3dStatusHint.textContent = res.readinessUnavailable
           ? `模型已生成（${meta}），暂时无法确认是否适合放进游戏`

@@ -381,6 +381,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
             projectId: fixedProjectId,
             projectSessionId: fixedSessionId,
             relPath: slot.adoptedPath,
+            metadataOnly: true,
           });
           if (typeof modelMeta?.bytes === "number" && Number.isFinite(modelMeta.bytes)) {
             modelBytes = modelMeta.bytes;
@@ -577,7 +578,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
 
   function formatSpecSubtitle(slot: AssetSlotEntry): string {
     if (slot.kind === "model3d") {
-      return `3D 模型槽位 · ${slot.slotId}`;
+      return "当前游戏中的 3D 模型";
     }
     if (slot.expectedWidth && slot.expectedHeight) {
       return t("slotAdopt.specSummary", {
@@ -870,7 +871,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
         ai3dBtn.className = "pm-slot-btn-primary";
         ai3dBtn.dataset.slotAction = "ai-generate-3d";
         const ai3dLabel = document.createElement("span");
-        ai3dLabel.textContent = "用 AI 重新生成 3D 替换";
+        ai3dLabel.textContent = "用 AI 生成备选模型";
         ai3dBtn.append(createSparkIconSvg(), ai3dLabel);
         ai3dBtn.disabled = isBusy;
         ai3dBtn.addEventListener("click", () => open3dAiGeneratorForSlot(slot, false));

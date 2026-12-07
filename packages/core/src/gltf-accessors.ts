@@ -92,12 +92,12 @@ export function createAccessorReader(accessors: (JsonObject | undefined)[], view
 
   return function accessor(
     index: unknown,
-    type: "VEC3" | "VEC4" | "MAT4",
+    type: "SCALAR" | "VEC3" | "VEC4" | "MAT4",
   ) {
     const acc = typeof index === "number" ? accessors[index] : undefined;
     if (!acc || acc.type !== type) return;
     const count = Number(acc.count), component = Number(acc.componentType);
-    const components = type === "MAT4" ? 16 : type === "VEC4" ? 4 : 3;
+    const components = type === "MAT4" ? 16 : type === "VEC4" ? 4 : type === "VEC3" ? 3 : 1;
     if (!Number.isSafeInteger(count) || count <= 0 || count > 16_777_216 ||
         ![5120, 5121, 5122, 5123, 5125, 5126].includes(component)) return;
     const base = layout(acc.bufferView, acc.byteOffset, count, components, component);

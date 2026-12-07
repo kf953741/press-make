@@ -47,7 +47,7 @@ it("waitForPlaytestBootReady respects both sync and async isReady() before allow
         polls += 1;
         if (polls === 3) readyFlag = true;
         const ok = await evalPredicate(fn, arg);
-        if (ok) return ok as never;
+        if (ok) return { dispose: () => Promise.resolve() };
       }
       throw new Error("timeout");
     },
@@ -56,4 +56,13 @@ it("waitForPlaytestBootReady respects both sync and async isReady() before allow
   await waitForPlaytestBootReady(fakePage as unknown as Parameters<typeof waitForPlaytestBootReady>[0], true, 2000);
   expect(polls).toBe(3);
   expect(readyFlag).toBe(true);
+});
+
+it("fails the readiness check when the boot budget expires", async () => {
+  const cause = new Error("timeout");
+  const page = { waitForFunction: async () => { throw cause; } };
+  await expect(waitForPlaytestBootReady(page, true, 8000)).rejects.toMatchObject({
+    message: "Game did not become ready within the 8000 ms boot budget",
+    cause,
+  });
 });

@@ -324,10 +324,11 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
 
   try {
     await copyStaticFiles(outDir);
-    staticWatcher = watchDirectory(srcDir, (_event, filename) => {
-      // Watch the directory so editors can replace either file by renaming it into place.
-      if (filename && !staticFiles.includes(filename)) return;
-      scheduleStaticCopy(filename ? [filename] : staticFiles);
+    staticWatcher = watchDirectory(srcDir, { recursive: true }, (_event, filename) => {
+      // Nested stylesheets are separate static assets and may be replaced via rename.
+      const relPath = filename?.replaceAll("\\", "/");
+      if (relPath && !staticFiles.includes(relPath)) return;
+      scheduleStaticCopy(relPath ? [relPath] : staticFiles);
     });
     staticWatcher.on("error", (error) => {
       console.error("[workbench] static file watch stopped:", error);

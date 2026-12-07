@@ -18,6 +18,8 @@ import {
   MAX_IMAGE_BYTES,
   createRestrictedWorkspaceOps,
   probeImageBytes,
+  validateActorContractFile,
+  type ActorContractFile,
   type ProbedImageInfo,
   type TurnExecutionResult,
 } from "@pressmake/core";
@@ -361,8 +363,14 @@ export async function stageBaselineSlotBytesForUndo(params: {
   const manifest = await readManifestFromBaselineOrWorkspace(ctx, baselineSourceRev);
   const sealedSlot = manifest?.slots.find((slot) => slot.slotId === declaredSlot.slotId && slot.adoptedHash === expectedHash);
   const provenance: StagedSlotProvenance | undefined = sealedSlot?.provenance;
+  let contract: ActorContractFile | null | undefined;
+  if (declaredSlot.kind === "model3d" && await mediaContext.getStagedActorContract(safePrevPath, expectedHash) === undefined) {
+    const source = await ctx.store.openSourceSnapshot(baselineSourceRev);
+    const raw = await source.readFile(safePrevPath.replace(/\.glb$/i, ".actor.json"), 256 * 1024);
+    contract = raw ? validateActorContractFile(JSON.parse(raw.toString("utf8"))) : null;
+  }
   signal?.throwIfAborted();
-  await mediaContext.stageVerifiedAssetBytes(safePrevPath, bytes, provenance);
+  await mediaContext.stageVerifiedAssetBytes(safePrevPath, bytes, provenance, contract);
 }
 
 /**

@@ -269,7 +269,7 @@ export interface OriginalThreeGameOptions<
    * While pending, `window.__PRESSMAKE__.isReady()` returns `false` until this settles or
    * `assetsReadyTimeoutMs` elapses, preventing cold-start playtest baselines from racing async GLB loads.
    */
-  readonly awaitAssetsReady?: (ctx: OriginalThreeGameContext<TConfig>) => Promise<unknown> | void;
+  readonly awaitAssetsReady?: (ctx: OriginalThreeGameContext<TConfig>, signal: AbortSignal) => Promise<unknown> | void;
   /** Safety timeout in milliseconds for `awaitAssetsReady` (default 8000ms) to prevent indefinite hangs. */
   readonly assetsReadyTimeoutMs?: number;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
@@ -353,6 +353,17 @@ export interface OriginalThreeGameHandle<
 }
 
 const DEFAULT_ASSETS_READY_TIMEOUT_MS = 8_000;
+
+function observeAssetReadiness(
+  pending: Promise<unknown> | void,
+  onSettled: () => void,
+): () => void {
+  let listener: (() => void) | undefined = onSettled;
+  const settle = () => listener?.();
+  // Promise assimilation also handles a throwing then getter and a rejecting thenable.
+  void Promise.resolve(pending).then(settle, settle);
+  return () => { listener = undefined; };
+}
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const STYLE_ELEMENT_ID = "pm-original-game-styles";
@@ -670,6 +681,8 @@ function projectVisibleBoxToNormalizedRect(
     });
   }
 
+  if (![...box.min, ...box.max].every(Number.isFinite)) return undefined;
+
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -728,7 +741,6 @@ export function computeScreenBounds(
   scene?: THREE.Scene,
 ): OriginalGameNormalizedRect | undefined {
   camera.updateWorldMatrix(true, false);
-  object3d.updateWorldMatrix(true, true);
   if (scene && !isTreeVisible(object3d, scene)) return undefined;
   for (let cur: THREE.Object3D | null = object3d; cur; cur = cur.parent) {
     if (!cur.visible || cur.userData?.ignoreBounds === true) return undefined;
@@ -749,7 +761,6 @@ function projectObject3d(
   readonly visible: boolean;
 } {
   camera.updateWorldMatrix(true, false);
-  object3d.updateWorldMatrix(true, true);
   object3d.getWorldPosition(projWorldPos);
   camera.getWorldPosition(projCamPos);
   const worldPos = {
@@ -761,8 +772,7 @@ function projectObject3d(
   const visible = isTreeVisible(object3d, scene);
   if (!visible) return { worldPos, depth, visible: false };
 
-  computeVisibleObjectBounds(object3d, projBox);
-  const bounds = projectVisibleBoxToNormalizedRect(projBox, projWorldPos, camera);
+  const bounds = computeScreenBounds(object3d, camera, scene);
   return { ...(bounds ? { screenBounds: bounds } : {}), worldPos, depth, visible: true };
 }
 
@@ -849,8 +859,7 @@ export function createOriginalThreeGame<
   let disposed = false;
   let ready = false;
   let assetsReadyFlag = !options.awaitAssetsReady;
-  let assetsReadyTimer: ReturnType<typeof setTimeout> | null = null;
-  let resolveAssetsReadyPromise: (() => void) | null = null;
+  let stopWaitingForAssets: (() => void) | undefined;
   let assetsReadyPromise: Promise<void> = Promise.resolve();
   let statusText = "";
   let outcomeDetail: OriginalGameOutcomeDetail | null = null;
@@ -2151,15 +2160,7 @@ export function createOriginalThreeGame<
     disposed = true;
     runtimeInput?.dispose();
     ready = false;
-    if (assetsReadyTimer !== null) {
-      clearTimeout(assetsReadyTimer);
-      assetsReadyTimer = null;
-    }
-    if (resolveAssetsReadyPromise) {
-      const done = resolveAssetsReadyPromise;
-      resolveAssetsReadyPromise = null;
-      done();
-    }
+    stopWaitingForAssets?.();
     touchPointerById.clear();
     for (const id of activeTouchActions) {
       try { setTouchActionState(id, false); } catch { /* A game callback cannot interrupt teardown. */ }
@@ -2231,62 +2232,46 @@ export function createOriginalThreeGame<
         options.assetsReadyTimeoutMs >= 0
           ? options.assetsReadyTimeoutMs
           : DEFAULT_ASSETS_READY_TIMEOUT_MS;
-      let settled = false;
-      const finishAssetsReady = (refreshFrame: boolean): void => {
-        if (settled) return;
-        settled = true;
-        if (assetsReadyTimer !== null) {
-          clearTimeout(assetsReadyTimer);
-          assetsReadyTimer = null;
-        }
-        if (!disposed) {
-          assetsReadyFlag = true;
-          if (refreshFrame) {
+      const controller = new AbortController();
+      const awaitAssetsReady = options.awaitAssetsReady;
+      assetsReadyPromise = new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let detach: (() => void) | undefined;
+        const finish = (refreshFrame: boolean, abort: boolean) => {
+          stopWaitingForAssets = undefined;
+          clearTimeout(timer);
+          detach?.();
+          if (abort) controller.abort();
+          if (!disposed && refreshFrame) {
             try {
               applyPersistedOverridesToScene();
               options.onFrame?.(ctx, 0, frameElapsed);
               shell.render(0);
             } catch {
-              // Keep readiness transition resilient even if a custom frame hook throws after async settle.
+              // Keep the fallback frame available if scene hooks fail on a half-loaded asset.
             }
           }
+          assetsReadyFlag = !disposed;
+          resolve();
+        };
+        stopWaitingForAssets = () => finish(false, true);
+        try {
+          const pending = awaitAssetsReady(ctx, controller.signal);
+          if (pending === undefined) {
+            finish(true, false);
+          } else {
+            detach = observeAssetReadiness(pending, () => finish(true, false));
+            timer = setTimeout(() => finish(true, true), Math.min(timeoutMs, 2_147_483_647));
+          }
+        } catch {
+          finish(true, true);
         }
-        if (resolveAssetsReadyPromise) {
-          const done = resolveAssetsReadyPromise;
-          resolveAssetsReadyPromise = null;
-          done();
-        }
-      };
-
-      assetsReadyPromise = new Promise<void>((resolve) => {
-        resolveAssetsReadyPromise = resolve;
       });
-
-      let pending: unknown;
-      try {
-        pending = options.awaitAssetsReady(ctx);
-      } catch {
-        finishAssetsReady(false);
-      }
-
-      if (!settled) {
-        if (pending && typeof (pending as PromiseLike<unknown>).then === "function") {
-          assetsReadyTimer = setTimeout(() => {
-            finishAssetsReady(true);
-          }, timeoutMs);
-          Promise.resolve(pending).then(
-            () => finishAssetsReady(true),
-            () => finishAssetsReady(true),
-          );
-        } else {
-          finishAssetsReady(false);
-        }
-      }
     }
 
     shell.start((dt) => {
       if (disposed) return false;
-      if (manualVerificationClock) return undefined;
+      if (manualVerificationClock || !assetsReadyFlag) return undefined;
       frameElapsed += dt;
       if (phase === "playing") {
         accumSec += Math.min(0.1, Math.max(0, dt));

@@ -116,6 +116,16 @@ export function createConfiguredGltfLoader(options: ConfiguredGltfLoaderOptions 
   return loader;
 }
 
+export async function loadConfiguredGlb(
+  loader: GLTFLoader, url: string, signal: AbortSignal,
+): ReturnType<GLTFLoader["loadAsync"]> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) throw new Error(`Model request failed (${response.status})`);
+  const bytes = await response.arrayBuffer();
+  signal.throwIfAborted();
+  return loader.parseAsync(bytes, THREE.LoaderUtils.extractUrlBase(url));
+}
+
 export interface LoadActorWithContractOptions {
   readonly glbUrl: string;
   readonly contractUrl?: string;
@@ -133,6 +143,8 @@ export interface LoadActorWithContractOptions {
   readonly receiveShadow?: boolean;
   readonly bindHumanoidPose?: boolean;
   readonly onReady?: (asset: LoadedGlbAsset) => void;
+  readonly signal?: AbortSignal;
+  readonly loadTimeoutMs?: number;
 }
 
 function collectNamedSockets(root: THREE.Object3D): Record<string, THREE.Object3D> {
@@ -243,6 +255,7 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
 } {
   const container = new THREE.Group();
   let disposed = false;
+  const controller = new AbortController();
   let suppliedContract: ActorContract | null = null;
   let invalidContract = false;
   if (opts.contract !== undefined) {
@@ -265,33 +278,59 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
     dispose: disposeOnce([fallbackRoot]),
   };
 
-  const ready = (async (): Promise<LoadedGlbAsset> => {
-    if (invalidContract || typeof fetch !== "function" || typeof window === "undefined") {
-      activeState = { ...activeState, status: "fallback" };
-      opts.onReady?.(activeState);
-      return activeState;
+  let resolveReady!: (asset: LoadedGlbAsset) => void;
+  const ready = new Promise<LoadedGlbAsset>((resolve) => { resolveReady = resolve; });
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", abortLoad);
+    if (activeState.status === "loading") activeState = { ...activeState, status: "fallback" };
+    resolveReady(activeState);
+    if (!disposed) {
+      try { void Promise.resolve(opts.onReady?.(activeState)).catch(() => {}); }
+      catch { /* Notification code cannot change the load result. */ }
     }
+  };
+  const abortLoad = () => {
+    controller.abort();
+    settle();
+  };
+  void (async () => {
+    if (invalidContract || typeof fetch !== "function" || typeof window === "undefined") {
+      settle();
+      return;
+    }
+    if (opts.signal?.aborted) {
+      abortLoad();
+      return;
+    }
+    opts.signal?.addEventListener("abort", abortLoad, { once: true });
+    const timeout = opts.loadTimeoutMs;
+    timer = setTimeout(abortLoad, timeout !== undefined && Number.isFinite(timeout) && timeout >= 0
+      ? Math.min(timeout, 2_147_483_647)
+      : 8_000);
 
     let preparedScenes: readonly THREE.Object3D[] = [];
     try {
       let contract = suppliedContract;
       if (!contract && opts.contractUrl) {
-        const cRes = await fetch(opts.contractUrl, { credentials: "omit" });
+        const cRes = await fetch(opts.contractUrl, { credentials: "omit", signal: controller.signal });
         if (!cRes.ok) throw new Error(`Actor contract request failed (${cRes.status})`);
         contract = validateActorContract(await cRes.json());
       }
 
-      if (disposed) return activeState;
+      if (controller.signal.aborted) return;
       const loader = createConfiguredGltfLoader({ meshopt: opts.meshopt ?? true });
-      const gltf = await loader.loadAsync(opts.glbUrl);
+      const gltf = await loadConfiguredGlb(loader, opts.glbUrl, controller.signal);
       preparedScenes = [...new Set([gltf.scene, ...gltf.scenes])];
-      if (disposed) {
-        disposeObjectTrees(preparedScenes);
-        return activeState;
-      }
+      if (controller.signal.aborted) return;
 
       const modelRoot = new THREE.Group();
       modelRoot.name = "pressmake_actor_root";
+      modelRoot.rotation.y = THREE.MathUtils.degToRad((contract?.facingYawDeg ?? 0) % 360);
       const inner = gltf.scene;
       inner.traverse((obj) => {
         const nodeIndex = gltf.parser.associations?.get(obj)?.nodes;
@@ -317,9 +356,6 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
         modelRoot.scale.setScalar(contract.recommendedScale);
         modelRoot.position.y = contract.pivotOffsetY;
       }
-      if (contract && typeof contract.facingYawDeg === "number" && Number.isFinite(contract.facingYawDeg) && contract.facingYawDeg !== 0) {
-        inner.rotation.y += THREE.MathUtils.degToRad(contract.facingYawDeg);
-      }
       const root = poseController?.root ?? modelRoot;
       const nextState: LoadedGlbAsset = {
         root,
@@ -338,21 +374,20 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
       preparedScenes = [];
       previous.dispose();
     } catch {
-      disposeObjectTrees(preparedScenes);
-      if (!disposed && activeState.status !== "loaded") {
-        activeState = { ...activeState, status: "fallback" };
-      }
+      // Keep the fallback mounted when a remote asset or its contract cannot be loaded.
+    } finally {
+      try { disposeObjectTrees(preparedScenes); } finally { settle(); }
     }
-    if (!disposed) opts.onReady?.(activeState);
-    return activeState;
-  })();
+  })().catch(settle);
 
   return {
     container,
     getState: () => activeState,
     ready,
     dispose() {
+      if (disposed) return;
       disposed = true;
+      abortLoad();
       activeState.dispose();
       container.clear();
     },

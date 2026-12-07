@@ -17,8 +17,8 @@ export function watchWorkbenchDevReload({
   if (isPackaged || envFlag !== "1") return undefined;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const watcher = watch(rendererDir, (_event, filename) => {
-    if (filename && !RENDERER_FILES.has(filename)) return;
+  const watcher = watch(rendererDir, { recursive: true }, (_event, filename) => {
+    if (filename && !RENDERER_FILES.has(filename) && !filename.endsWith(".css")) return;
     clearTimeout(timer);
     timer = setTimeout(onReload, RELOAD_DEBOUNCE_MS);
   });

@@ -51,6 +51,26 @@ function viewBytes(bytes: Buffer, viewIndex: number): Buffer {
   return binary!.subarray(view.byteOffset ?? 0, (view.byteOffset ?? 0) + view.byteLength);
 }
 
+it("verifies stored geometry before slot intake and measures grounding before display rounding", () => {
+  const bytes = buildMinimalValidGlb();
+  const geometry = { strictGeometry: { maxTriangles: 4, maxVertices: 12 } };
+  const withFloat = (y: number) => editGlb(bytes, (doc) => { doc.nodes[0].translation = [0, y, 0]; });
+  expect(inspectGlbBuffer(withFloat(0.03), geometry).pivotGrounded).toBe(true);
+  const justAbove = inspectGlbBuffer(withFloat(0.03004), geometry);
+  expect(justAbove.bounds?.min[1]).toBe(0.03);
+  expect(justAbove.pivotGrounded).toBe(false);
+
+  const badVertices = editGlb(bytes, (_doc, bin) => { bin.writeFloatLE(NaN, 0); });
+  expect(() => inspectGlbBuffer(badVertices, geometry)).toThrow(/non-finite/i);
+  const unbacked = editGlb(bytes, (doc) => { delete doc.accessors[0].bufferView; });
+  expect(() => inspectGlbBuffer(unbacked, geometry)).toThrow(/positions/i);
+  const missingMesh = editGlb(bytes, (doc) => { doc.nodes[0].mesh = 5; });
+  expect(() => inspectGlbBuffer(missingMesh, geometry)).toThrow(/mesh/i);
+  expect(() => inspectGlbBuffer(buildMinimalValidGlb({ triangles: 5 }), geometry)).toThrow(/triangle budget/i);
+  const flat = editGlb(bytes, (_doc, bin) => { bin.writeFloatLE(0, 28); });
+  expect(inspectGlbBuffer(flat, geometry)).toMatchObject({ pivotGrounded: false, bounds: { size: [1, 0, 0] } });
+});
+
 function makeQuantizedNormalizedShortGlb(): Buffer {
   // 1-meter triangle stored as KHR_mesh_quantization normalized SHORT (componentType 5122, max = 32767 -> 1.0m)
   const verts = Buffer.alloc(3 * 8);
@@ -745,9 +765,10 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
     expect(rawVoxa.heightMeters).toBeCloseTo(0.1497, 3);
     expect(rawVoxa.pivotGrounded).toBe(false);
 
-    // Small 0.15m asset properly grounded within 0.005m floor -> true.
+    // Small 0.15m asset with 2% penetration is still grounded.
     const smallGrounded = inspectGlbBuffer(makeBoxAtY(-0.003, 0.147));
     expect(smallGrounded.pivotGrounded).toBe(true);
+    expect(inspectGlbBuffer(makeBoxAtY(0.004, 0.014)).pivotGrounded).toBe(false);
 
     // Standard 2.0m character with -0.02m heel sink (within 2.0 * 0.03 = 0.06m) -> true.
     const standardGrounded = inspectGlbBuffer(makeBoxAtY(-0.02, 1.98, 0.8, 0.5));

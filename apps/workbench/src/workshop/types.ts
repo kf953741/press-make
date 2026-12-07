@@ -172,7 +172,9 @@ export function mediaOperationStatus(result: {
     typeof result.errorMessage === "string" &&
     /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(result.errorMessage)
   ) {
-    return "当前 3D 生成通道已满（最多同时处理 2 个任务），正在排队等待空位，请稍候，无需重复提交";
+    return result.outcome === "pending"
+      ? "当前 3D 生成通道已满（最多同时处理 2 个任务），正在排队等待空位，请稍候，无需重复提交"
+      : "3D 生成通道仍然繁忙，本次任务已结束，请稍后重新生成";
   }
   if (result.outcome === "pending") {
     const stats: string[] = [];

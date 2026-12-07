@@ -1,9 +1,10 @@
 import * as THREE from "three";
-import { createConfiguredGltfLoader } from "./actor-loader.js";
+import { createConfiguredGltfLoader, loadConfiguredGlb } from "./actor-loader.js";
 
 const boundsTempBox = new THREE.Box3();
 const boundsTempMatrix = new THREE.Matrix4();
 const boundsInstanceMatrix = new THREE.Matrix4();
+const slotYawAxis = new THREE.Vector3(0, 1, 0);
 const boundsSpriteLocal = new THREE.Box3(
   new THREE.Vector3(-0.5, -0.5, 0),
   new THREE.Vector3(0.5, 0.5, 0),
@@ -21,7 +22,7 @@ function hasVisibleBoundsAncestry(object3d: THREE.Object3D): boolean {
 }
 
 /**
- * Computes an exact world-space `THREE.Box3` across renderable meshes/lines/points/sprites under
+ * Computes a world-space `THREE.Box3` across renderable meshes/lines/points/sprites under
  * `object3d`, strictly skipping any node with `visible === false` (including descendants of an
  * invisible ancestor) or `userData.ignoreBounds === true`.
  */
@@ -32,7 +33,9 @@ export function computeVisibleObjectBounds(
   target.makeEmpty();
   if (!hasVisibleBoundsAncestry(object3d)) return target;
 
-  object3d.updateWorldMatrix(true, true);
+  object3d.parent?.updateWorldMatrix(true, false);
+  // Three updates a SkinnedMesh's bindMatrixInverse in updateMatrixWorld, not updateWorldMatrix.
+  object3d.updateMatrixWorld(true);
 
   const visit = (node: THREE.Object3D): void => {
     if (isBoundsIgnored(node)) return;
@@ -43,10 +46,14 @@ export function computeVisibleObjectBounds(
     const line = node as THREE.Line;
     const points = node as THREE.Points;
     const sprite = node as THREE.Sprite;
+    const material = mesh.material;
+    const drawsGeometry = Array.isArray(material)
+      ? material.some((item) => item?.visible === true)
+      : material?.visible !== false;
 
-    if (instanced.isInstancedMesh) {
+    if (drawsGeometry && instanced.isInstancedMesh) {
       const geom = instanced.geometry;
-      const count = typeof instanced.count === "number" ? Math.max(0, Math.floor(instanced.count)) : 0;
+      const count = Math.min(instanced.instanceMatrix.count, Math.max(0, Math.floor(instanced.count)));
       if (geom && count > 0) {
         if (!geom.boundingBox) geom.computeBoundingBox();
         if (geom.boundingBox && !geom.boundingBox.isEmpty()) {
@@ -58,9 +65,9 @@ export function computeVisibleObjectBounds(
           }
         }
       }
-    } else if (skinned.isSkinnedMesh) {
+    } else if (drawsGeometry && skinned.isSkinnedMesh) {
       const geom = skinned.geometry;
-      if (skinned.skeleton && typeof skinned.computeBoundingBox === "function") {
+      if (skinned.skeleton && geom?.getAttribute("position")) {
         skinned.computeBoundingBox();
         if (skinned.boundingBox && !skinned.boundingBox.isEmpty()) {
           boundsTempBox.copy(skinned.boundingBox).applyMatrix4(skinned.matrixWorld);
@@ -73,7 +80,7 @@ export function computeVisibleObjectBounds(
           target.union(boundsTempBox);
         }
       }
-    } else if (mesh.isMesh || line.isLine || points.isPoints) {
+    } else if (drawsGeometry && (mesh.isMesh || line.isLine || points.isPoints)) {
       const geom = (mesh as { geometry?: THREE.BufferGeometry }).geometry;
       if (geom) {
         if (!geom.boundingBox) geom.computeBoundingBox();
@@ -82,7 +89,7 @@ export function computeVisibleObjectBounds(
           target.union(boundsTempBox);
         }
       }
-    } else if (sprite.isSprite) {
+    } else if (drawsGeometry && sprite.isSprite) {
       boundsTempBox.copy(boundsSpriteLocal).applyMatrix4(sprite.matrixWorld);
       target.union(boundsTempBox);
     }
@@ -168,6 +175,7 @@ function serializeBox3(box: THREE.Box3): FitGlbToSlotBounds {
     };
   }
   const size = box.getSize(new THREE.Vector3());
+  if (![...box.min, ...box.max, ...size].every(Number.isFinite)) throw new Error("Model bounds must be finite");
   const round = (v: number): number => Number(v.toFixed(6));
   return {
     min: [round(box.min.x), round(box.min.y), round(box.min.z)],
@@ -234,76 +242,92 @@ export function fitGlbToSlot(
   const previousParent = object.parent;
   const root = new THREE.Group();
   root.name = "pressmake_fitted_slot_root";
+  const previousPosition = object.position.clone();
+  const previousScale = object.scale.clone();
+  const previousRotation = object.quaternion.clone();
+  const previousIndex = previousParent?.children.indexOf(object) ?? -1;
   // Detach into an isolated identity root so fitting math is invariant to any parent world transform.
   root.add(object);
 
-  let meshCount = 0;
-  let boneCount = 0;
-  object.traverse((node) => {
-    if ((node as THREE.Bone).isBone) boneCount += 1;
-    const mesh = node as THREE.Mesh;
-    if (mesh.isMesh) {
-      meshCount += 1;
-      mesh.castShadow = castShadow;
-      mesh.receiveShadow = receiveShadow;
-      if (calibratePbr) {
-        calibrateMeshMaterials(mesh, options.pbrCalibration);
-      }
+  try {
+    const originalBox = computeVisibleObjectBounds(object, new THREE.Box3());
+    const originalBounds = serializeBox3(originalBox);
+    const originalHeight = originalBox.isEmpty() ? 0 : originalBox.max.y - originalBox.min.y;
+
+    const targetHeight =
+      typeof options.targetHeight === "number" && Number.isFinite(options.targetHeight) && options.targetHeight > 0
+        ? options.targetHeight
+        : undefined;
+    const scaleFactor =
+      targetHeight !== undefined && originalHeight > 1e-6 ? targetHeight / originalHeight : 1;
+    if (!Number.isFinite(scaleFactor)) throw new Error("Model scale must be finite");
+
+    if (rawYaw !== 0) {
+      object.rotateOnWorldAxis(slotYawAxis, rawYaw);
     }
-  });
+    if (scaleFactor !== 1) {
+      object.scale.multiplyScalar(scaleFactor);
+    }
 
-  const originalBox = computeVisibleObjectBounds(object, new THREE.Box3());
-  const originalBounds = serializeBox3(originalBox);
-  const originalHeight = originalBox.isEmpty() ? 0 : originalBox.max.y - originalBox.min.y;
+    const transformedBox = computeVisibleObjectBounds(object, new THREE.Box3());
+    if (!transformedBox.isEmpty()) {
+      const dx = centerXZ ? -transformedBox.min.x * 0.5 - transformedBox.max.x * 0.5 : 0;
+      const dy = groundMinY - transformedBox.min.y;
+      const dz = centerXZ ? -transformedBox.min.z * 0.5 - transformedBox.max.z * 0.5 : 0;
+      object.position.x += dx;
+      object.position.y += dy;
+      object.position.z += dz;
+    }
 
-  const targetHeight =
-    typeof options.targetHeight === "number" && Number.isFinite(options.targetHeight) && options.targetHeight > 0
-      ? options.targetHeight
-      : undefined;
-  const scaleFactor =
-    targetHeight !== undefined && originalHeight > 1e-6 ? targetHeight / originalHeight : 1;
+    const fittedBox = computeVisibleObjectBounds(root, new THREE.Box3());
+    const fittedBounds = serializeBox3(fittedBox);
 
-  if (rawYaw !== 0) {
-    object.rotation.y += rawYaw;
+    let meshCount = 0;
+    let boneCount = 0;
+    object.traverse((node) => {
+      if ((node as THREE.Bone).isBone) boneCount += 1;
+      const mesh = node as THREE.Mesh;
+      if (mesh.isMesh) {
+        meshCount += 1;
+        mesh.castShadow = castShadow;
+        mesh.receiveShadow = receiveShadow;
+        if (calibratePbr) calibrateMeshMaterials(mesh, options.pbrCalibration);
+      }
+    });
+
+    if (previousParent) {
+      previousParent.add(root);
+      previousParent.children.splice(previousIndex, 0, previousParent.children.pop()!);
+    }
+
+    const embeddedAnimations = Array.isArray((object as { animations?: unknown }).animations)
+      ? ((object as { animations: readonly THREE.AnimationClip[] }).animations)
+      : [];
+    const animations = options.animations ? [...options.animations] : [...embeddedAnimations];
+
+    return {
+      root,
+      content: object,
+      originalBounds,
+      fittedBounds,
+      scaleFactor: Number(scaleFactor.toFixed(6)),
+      facingYawOffset: rawYaw,
+      meshCount,
+      boneCount,
+      hasAnimations: animations.length > 0,
+      animations,
+    };
+  } catch (error) {
+    object.position.copy(previousPosition);
+    object.quaternion.copy(previousRotation);
+    object.scale.copy(previousScale);
+    object.removeFromParent();
+    if (previousParent) {
+      previousParent.add(object);
+      previousParent.children.splice(previousIndex, 0, previousParent.children.pop()!);
+    }
+    throw error;
   }
-  if (scaleFactor !== 1) {
-    object.scale.multiplyScalar(scaleFactor);
-  }
-
-  const transformedBox = computeVisibleObjectBounds(object, new THREE.Box3());
-  if (!transformedBox.isEmpty()) {
-    const dx = centerXZ ? -(transformedBox.min.x + transformedBox.max.x) * 0.5 : 0;
-    const dy = groundMinY - transformedBox.min.y;
-    const dz = centerXZ ? -(transformedBox.min.z + transformedBox.max.z) * 0.5 : 0;
-    object.position.x += dx;
-    object.position.y += dy;
-    object.position.z += dz;
-  }
-
-  const fittedBox = computeVisibleObjectBounds(root, new THREE.Box3());
-  const fittedBounds = serializeBox3(fittedBox);
-
-  if (previousParent) {
-    previousParent.add(root);
-  }
-
-  const embeddedAnimations = Array.isArray((object as { animations?: unknown }).animations)
-    ? ((object as { animations: readonly THREE.AnimationClip[] }).animations)
-    : [];
-  const animations = options.animations ? [...options.animations] : [...embeddedAnimations];
-
-  return {
-    root,
-    content: object,
-    originalBounds,
-    fittedBounds,
-    scaleFactor: Number(scaleFactor.toFixed(6)),
-    facingYawOffset: rawYaw,
-    meshCount,
-    boneCount,
-    hasAnimations: animations.length > 0,
-    animations,
-  };
 }
 
 export interface ManifestModelSlotLike {
@@ -327,6 +351,7 @@ export interface GltfLikeResult {
 
 export interface ManifestGltfLoaderLike {
   loadAsync(url: string): Promise<GltfLikeResult>;
+  loadWithSignal?(url: string, signal: AbortSignal): Promise<GltfLikeResult>;
 }
 
 export interface PreloadManifestModelsOptions {
@@ -342,6 +367,8 @@ export interface PreloadManifestModelsOptions {
   readonly timeoutMs?: number;
   /** Maximum concurrent loads (default 4). */
   readonly concurrency?: number;
+  /** Cancel outstanding loads when a game times out or is disposed. */
+  readonly signal?: AbortSignal;
   /** Optional per-slot `fitGlbToSlot` options applied automatically upon load. */
   readonly fitOptionsBySlot?: Readonly<Record<string, FitGlbToSlotOptions>>;
   /** Optional callback fired as each slot settles (`loaded`, `timeout`, or `error`). */
@@ -383,19 +410,23 @@ function resolveSlotUrl(slot: ManifestModelSlotLike, opts: PreloadManifestModels
   return base.endsWith("/") ? `${base}${cleaned}` : `${base}/${cleaned}`;
 }
 
-function disposeLoadedObject(root: THREE.Object3D): void {
+function disposeLoadedObjects(roots: Iterable<THREE.Object3D>): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();
-  root.traverse((obj) => {
-    const mesh = obj as THREE.Mesh;
-    if (mesh.geometry) geometries.add(mesh.geometry);
-    if (mesh.material) {
-      for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-        if (m) materials.add(m);
+  const skeletons = new Set<THREE.Skeleton>();
+  for (const root of roots) {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.SkinnedMesh;
+      if (mesh.isSkinnedMesh && mesh.skeleton) skeletons.add(mesh.skeleton);
+      if (mesh.geometry) geometries.add(mesh.geometry);
+      if (mesh.material) {
+        for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+          if (m) materials.add(m);
+        }
       }
-    }
-  });
+    });
+  }
   for (const mat of materials) {
     for (const val of Object.values(mat)) {
       if (val instanceof THREE.Texture) textures.add(val);
@@ -404,6 +435,11 @@ function disposeLoadedObject(root: THREE.Object3D): void {
   for (const g of geometries) g.dispose();
   for (const t of textures) t.dispose();
   for (const m of materials) m.dispose();
+  for (const skeleton of skeletons) skeleton.dispose();
+}
+
+function gltfScenes(gltf: GltfLikeResult): THREE.Object3D[] {
+  return [gltf.scene, ...(gltf.scenes ?? [])].filter((scene) => scene?.isObject3D);
 }
 
 /**
@@ -417,12 +453,9 @@ export async function preloadManifestModels(
   options: PreloadManifestModelsOptions = {},
 ): Promise<PreloadManifestModelsResult> {
   const models = new Map<string, PreloadedManifestModelEntry>();
-  const loadedSlotIds: string[] = [];
-  const failedSlotIds: string[] = [];
-  const timedOutSlotIds: string[] = [];
-
   const allowSet = options.slotIds ? new Set(options.slotIds) : null;
-  const targetSlots = (manifest?.slots ?? []).filter(
+  const seenSlots = new Set<string>();
+  const targetSlots = (Array.isArray(manifest?.slots) ? manifest.slots : []).filter(
     (slot) =>
       slot &&
       slot.kind === "model3d" &&
@@ -430,15 +463,16 @@ export async function preloadManifestModels(
       slot.slotId.trim().length > 0 &&
       typeof slot.adoptedPath === "string" &&
       slot.adoptedPath.trim().length > 0 &&
-      (!allowSet || allowSet.has(slot.slotId)),
+      (!allowSet || allowSet.has(slot.slotId)) &&
+      !seenSlots.has(slot.slotId) && Boolean(seenSlots.add(slot.slotId)),
   );
 
   if (targetSlots.length === 0) {
     return {
       models,
-      loadedSlotIds,
-      failedSlotIds,
-      timedOutSlotIds,
+      loadedSlotIds: [],
+      failedSlotIds: [],
+      timedOutSlotIds: [],
       allLoaded: true,
       get: (slotId) => models.get(slotId),
       getScene: (slotId) => models.get(slotId)?.scene ?? null,
@@ -446,7 +480,10 @@ export async function preloadManifestModels(
     };
   }
 
-  const effectiveLoader: ManifestGltfLoaderLike = loader ?? createConfiguredGltfLoader();
+  const effectiveLoader = loader ?? createConfiguredGltfLoader();
+  const load = (url: string, signal: AbortSignal) => loader
+    ? loader.loadWithSignal?.(url, signal) ?? loader.loadAsync(url)
+    : loadConfiguredGlb(effectiveLoader as ReturnType<typeof createConfiguredGltfLoader>, url, signal);
   const slotTimeoutMs =
     typeof options.slotTimeoutMs === "number" && Number.isFinite(options.slotTimeoutMs) && options.slotTimeoutMs > 0
       ? options.slotTimeoutMs
@@ -465,41 +502,49 @@ export async function preloadManifestModels(
 
   const loadSlot = async (slot: ManifestModelSlotLike): Promise<void> => {
     const startMs = Date.now();
-    const url = resolveSlotUrl(slot, options);
-    const remainingBatchMs = batchDeadline - Date.now();
-    if (remainingBatchMs <= 0) {
-      const entry: PreloadedManifestModelEntry = {
-        slotId: slot.slotId,
-        url,
-        status: "timeout",
-        gltf: null,
-        scene: null,
-        animations: [],
-        fitted: null,
-        error: `Preload batch timeout (${batchTimeoutMs}ms) reached before starting slot "${slot.slotId}"`,
-        durationMs: 0,
-      };
-      models.set(slot.slotId, entry);
-      timedOutSlotIds.push(slot.slotId);
-      options.onSlotSettled?.(entry);
-      return;
-    }
-
-    const effectiveTimeoutMs = Math.min(slotTimeoutMs, remainingBatchMs);
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    let url = "";
+    let gltf: GltfLikeResult | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     let timedOut = false;
+    let entry: PreloadedManifestModelEntry;
 
     try {
-      const gltf = await new Promise<GltfLikeResult>((resolve, reject) => {
+      options.signal?.throwIfAborted();
+      url = resolveSlotUrl(slot, options);
+      const remainingBatchMs = batchDeadline - Date.now();
+      if (remainingBatchMs <= 0) {
+        timedOut = true;
+        throw new Error(`Preload batch timeout (${batchTimeoutMs}ms) reached before starting slot "${slot.slotId}"`);
+      }
+      const effectiveTimeoutMs = Math.min(slotTimeoutMs, remainingBatchMs, 2_147_483_647);
+      const controller = new AbortController();
+      gltf = await new Promise<GltfLikeResult>((resolve, reject) => {
+        onAbort = () => {
+          reject(options.signal?.reason ?? new Error("Model preload cancelled"));
+          controller.abort();
+        };
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
         timer = setTimeout(() => {
           timedOut = true;
           reject(new Error(`Timed out after ${effectiveTimeoutMs}ms loading model slot "${slot.slotId}"`));
+          controller.abort();
         }, effectiveTimeoutMs);
-        Promise.resolve()
-          .then(() => effectiveLoader.loadAsync(url))
-          .then(resolve, reject);
+        void Promise.resolve().then(() => {
+          controller.signal.throwIfAborted();
+          return load(url, controller.signal);
+        }).then((result) => {
+          if (controller.signal.aborted) disposeLoadedObjects(gltfScenes(result));
+          else resolve(result);
+        }).catch(reject);
       });
 
+      options.signal?.throwIfAborted();
+      if (!gltf.scene?.isObject3D) throw new Error("Model load did not return a scene");
       const animations = Array.isArray(gltf.animations) ? [...gltf.animations] : [];
       const fitOpts = options.fitOptionsBySlot?.[slot.slotId];
       const fitted = fitOpts
@@ -510,7 +555,7 @@ export async function preloadManifestModels(
         scene.userData.assetSlotId = slot.slotId;
       }
 
-      const entry: PreloadedManifestModelEntry = {
+      entry = {
         slotId: slot.slotId,
         url,
         status: "loaded",
@@ -520,13 +565,11 @@ export async function preloadManifestModels(
         fitted,
         durationMs: Math.max(0, Date.now() - startMs),
       };
-      models.set(slot.slotId, entry);
-      loadedSlotIds.push(slot.slotId);
-      options.onSlotSettled?.(entry);
     } catch (err) {
+      if (gltf) disposeLoadedObjects(gltfScenes(gltf));
       const status: PreloadedManifestModelStatus = timedOut ? "timeout" : "error";
       const message = err instanceof Error ? err.message : String(err);
-      const entry: PreloadedManifestModelEntry = {
+      entry = {
         slotId: slot.slotId,
         url,
         status,
@@ -537,12 +580,15 @@ export async function preloadManifestModels(
         error: message,
         durationMs: Math.max(0, Date.now() - startMs),
       };
-      models.set(slot.slotId, entry);
-      if (status === "timeout") timedOutSlotIds.push(slot.slotId);
-      else failedSlotIds.push(slot.slotId);
-      options.onSlotSettled?.(entry);
     } finally {
-      if (timer !== null) clearTimeout(timer);
+      clearTimeout(timer);
+      if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+    }
+    models.set(slot.slotId, entry);
+    try {
+      void Promise.resolve(options.onSlotSettled?.(entry)).catch(() => {});
+    } catch {
+      // A notification callback cannot change the result of a successful load or stop the batch.
     }
   };
 
@@ -556,9 +602,15 @@ export async function preloadManifestModels(
     }),
   );
 
+  const orderedModels = new Map(targetSlots.map(({ slotId }) => [slotId, models.get(slotId)!]));
+  const byStatus = (status: PreloadedManifestModelStatus) => [...orderedModels.values()]
+    .filter((entry) => entry.status === status).map(({ slotId }) => slotId);
+  const loadedSlotIds = byStatus("loaded");
+  const failedSlotIds = byStatus("error");
+  const timedOutSlotIds = byStatus("timeout");
   let disposed = false;
   return {
-    models,
+    models: orderedModels,
     loadedSlotIds,
     failedSlotIds,
     timedOutSlotIds,
@@ -568,9 +620,7 @@ export async function preloadManifestModels(
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      for (const entry of models.values()) {
-        if (entry.scene) disposeLoadedObject(entry.scene);
-      }
+      disposeLoadedObjects([...orderedModels.values()].flatMap((entry) => entry.gltf ? gltfScenes(entry.gltf) : []));
     },
   };
 }

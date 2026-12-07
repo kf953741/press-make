@@ -1,4 +1,4 @@
-import type { AssetSlotEntry, EditableAssetSlotBinding } from "@pressmake/protocol";
+import { assertSafeRelativePosixPath, type AssetSlotEntry, type EditableAssetSlotBinding } from "@pressmake/protocol";
 import type {
   ProjectedStageObject,
   StudioProjectSnapshot,
@@ -446,8 +446,14 @@ export function resolveModel3dPreviewCandidatePaths(
   const candidates: string[] = [];
   const seen = new Set<string>();
   const pushCandidate = (rawPath: string | undefined) => {
-    const clean = (rawPath ?? "").replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
-    if (!clean || clean.includes("..") || seen.has(clean)) return;
+    if (!rawPath) return;
+    let clean: string;
+    try {
+      clean = assertSafeRelativePosixPath(rawPath.replace(/^\.\//, ""));
+    } catch {
+      return;
+    }
+    if (seen.has(clean)) return;
     if (!/\.(?:png|jpe?g|webp)$/i.test(clean)) return;
     seen.add(clean);
     candidates.push(clean);
@@ -464,7 +470,7 @@ export function resolveModel3dPreviewCandidatePaths(
   }
 
   // 2. Sibling preview/thumbnail next to the adopted 3D asset
-  const normalizedPath = slot.adoptedPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
+  const normalizedPath = slot.adoptedPath.replace(/^\.\//, "");
   const stem = normalizedPath.replace(/\.(?:glb|gltf)$/i, "");
   if (stem && stem !== normalizedPath) {
     pushCandidate(`${stem}.preview.webp`);

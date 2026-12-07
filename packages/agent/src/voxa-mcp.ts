@@ -44,7 +44,7 @@ export function isVoxaConcurrencyLimitError(input: unknown): boolean {
     return input.waitingForCapacity || (input.httpStatus === 429 && /no_more_concurrent_tasks/i.test(input.message));
   }
   const text = typeof input === "string" ? input : input instanceof Error ? input.message : "";
-  return /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(text);
+  return /no_more_concurrent_tasks|active-task limit|当前 3D 生成通道已满/i.test(text);
 }
 
 export function resolveVoxa3dFriendlyStatus(params: {
@@ -669,8 +669,8 @@ export async function submitVoxaMcpModel3dJob(
   const provider = cfg.providerId ?? "voxa3d";
   const mode = resolveVoxaMode(req.modelId ?? cfg.model, req.texture);
   const faceCount =
-    mode === "lowpoly" && req.targetPolycount !== undefined
-      ? Math.max(48, Math.min(20_000, Math.round(req.targetPolycount)))
+    mode === "lowpoly"
+      ? Math.max(48, Math.min(20_000, Math.round(req.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT)))
       : undefined;
 
   if (req.mode === "image-to-3d") {
@@ -1021,7 +1021,8 @@ export async function pollVoxaMcpModel3dJob(
     const modeLower = (
       typeof task.mode === "string" ? task.mode : (opts?.model ?? cfg.model ?? "")
     ).trim().toLowerCase();
-    const isLowpolyMode = modeLower === "lowpoly";
+    // Already-submitted jobs can still use the retired mode and have a native low-poly artifact.
+    const isLowpolyMode = modeLower === "lowpoly" || modeLower === "lowpoly_textured";
     const exportPolycount = isLowpolyMode ? undefined : (opts?.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT);
 
     if (exportPolycount !== undefined && !fallbackReason) {

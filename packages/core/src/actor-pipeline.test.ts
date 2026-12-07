@@ -264,8 +264,8 @@ function buildFighterWithGearGlb(): Buffer {
   };
   const parts = [
     { name: "HeroBody", ...makeBox([-0.2, 0, -0.12], [0.2, 1.75, 0.12]) },
-    { name: "IronSword", ...makeBox([0.60, 0.92, -0.03], [0.76, 1.55, 0.03]) },
-    { name: "OakShield", ...makeBox([-0.74, 0.85, -0.04], [-0.58, 1.28, 0.04]) },
+    { name: "IronSword", ...makeBox([-0.76, 0.92, -0.03], [-0.60, 1.55, 0.03]) },
+    { name: "OakShield", ...makeBox([0.58, 0.85, -0.04], [0.74, 1.28, 0.04]) },
   ];
   const chunks: Buffer[] = [];
   const bufferViews: any[] = [];
@@ -857,6 +857,12 @@ it("maps +X to left ('l') and -X to right ('r') in Blender -Y-forward space and 
     "fused_pts = list(clean_pts) + [(rx - 0.10, -0.04, 0.08 + i * 0.05) for i in range(24)]",
     "clean_res = pag.classify_fused_hand_protrusions(clean_pts, bones, h, proportions=p)",
     "fused_res = pag.classify_fused_hand_protrusions(fused_pts, bones, h, proportions=p)",
+    "no_bind_res = pag.classify_fused_hand_protrusions(fused_pts, bones, h, proportions=p, bind_rigid=False)",
+    "wide_bones = dict(bones, foot_l=((0.35, 0.0, 0.1), (0.35, -0.2, 0.05)))",
+    "leg_res = pag.classify_fused_hand_protrusions([(0.468, -0.1, 0.075)] * 24, wide_bones, h, proportions=p)",
+    "from types import SimpleNamespace as Obj",
+    "mesh = Obj(data=Obj(vertices=[None, None], edges=[Obj(vertices=(0, 1))]))",
+    "smoothed = pag.smooth_vertex_weights(mesh, {0: {'hand_l': 1}, 1: {'calf_l': 1}}, set(), lambda i, name: i != 0 or name != 'calf_l')",
     "sword_indices = list(range(len(clean_pts), len(fused_pts)))",
     "pag.update_actor_sidecar(sidecar_path, {",
     "    'wheelNodes': [], 'wheelNodeIndices': [], 'meshCount': 1, 'materialCount': 1,",
@@ -876,7 +882,11 @@ it("maps +X to left ('l') and -X to right ('r') in Blender -Y-forward space and 
     "    'det_right': det_right,",
     "    'det_left': det_left,",
     "    'clean_warning': clean_res['auto_rig_warning'],",
+    "    'wide_foot_excluded': len(leg_res['leg_excluded_indices']),",
+    "    'smoothed_protrusion': smoothed[0],",
+    "    'named_left_sword': pag.classify_rigid_attachment_bone('LeftSword', bones),",
     "    'fused_warning': fused_res['auto_rig_warning'],",
+    "    'rigid_opt_out_preserved': not no_bind_res['rigid_protrusion_bone'] and no_bind_res['leg_excluded_indices'] == fused_res['leg_excluded_indices'],",
     "    'all_sword_excluded_from_legs': all(i in fused_res['leg_excluded_indices'] for i in sword_indices),",
     "    'low_sword_bound_to_hand_r': all(fused_res['rigid_protrusion_bone'].get(i) == 'hand_item_r' for i in sword_indices[:10]),",
     "}))",
@@ -897,9 +907,13 @@ it("maps +X to left ('l') and -X to right ('r') in Blender -Y-forward space and 
   expect(res.det_right).toBe("hand_item_r");
   expect(res.det_left).toBe("hand_item_l");
   expect(res.clean_warning).toBeNull();
+  expect(res.wide_foot_excluded).toBe(0);
+  expect(res.smoothed_protrusion).toEqual({ hand_l: 1 });
+  expect(res.named_left_sword).toBe("hand_item_l");
   expect(typeof res.fused_warning).toBe("string");
   expect(res.fused_warning).toMatch(/knee\/ankle/i);
   expect(res.fused_warning).toMatch(/autoRig=false/i);
+  expect(res.rigid_opt_out_preserved).toBe(true);
   expect(res.all_sword_excluded_from_legs).toBe(true);
   expect(res.low_sword_bound_to_hand_r).toBe(true);
 

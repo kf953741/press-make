@@ -959,13 +959,13 @@ export function createPlaywrightVerificationDriver(
               const navUrl = `${server!.baseUrl}/?seed=${seed}&scene=${encodeURIComponent(scene)}`;
               await page.goto(navUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
               await page.waitForFunction(
-                () => {
+                async () => {
                   const win = globalThis as unknown as {
-                    __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: () => unknown };
+                    __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: () => unknown };
                   };
                   const hook = win.__PRESSMAKE__;
                   if (!hook || typeof hook.getSnapshot !== "function") return false;
-                  if (typeof hook.isReady === "function" && !hook.isReady()) return false;
+                  if (typeof hook.isReady === "function" && !(await hook.isReady())) return false;
                   return true;
                 },
                 undefined,

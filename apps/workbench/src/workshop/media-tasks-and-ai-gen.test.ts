@@ -213,7 +213,8 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     });
     expect(withLocalRef.mode).toBe("image-to-3d");
     expect(withLocalRef.referenceImage).toEqual({ dataUrl: VALID_PNG_DATA_URL });
-    expect(withLocalRef.prompt).toContain("valkyrie.png");
+    expect(withLocalRef.prompt).toContain("根据参考图生成 3D 模型");
+    expect(withLocalRef.prompt).not.toContain("valkyrie.png");
 
     const textOnly = buildAi3dGeneratePayload({
       projectId: "proj-1",
@@ -395,7 +396,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     autoGrowAi3dTextarea(promptTextarea as unknown as HTMLTextAreaElement);
     expect(promptTextarea.style.height).toBe("108px");
 
-    // 2) Select reference image -> UI reflects image-to-3d, submit sends mode="image-to-3d" + referenceImage + default chips
+    // Voxa's image-only endpoint takes the selected picture and ignores prompt presets.
     promptTextarea.value = "绯红战姬双刃角色";
     ctrl.setSelectedReferenceImage({
       source: "workspace",
@@ -409,16 +410,15 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(refThumb.src).toBe(VALID_PNG_DATA_URL);
     expect(refModeTag.textContent).toBe("用参考图生成 3D");
     expect(genBtn.textContent).toBe("用参考图生成 3D");
+    expect(promptTextarea.disabled).toBe(true);
+    expect(promptLimit.textContent).toBe("Voxa 3D 会根据参考图生成模型");
 
     await ctrl.handleAi3d(false);
     expect(generateModel3dAsset).toHaveBeenCalledTimes(1);
     const firstCall = (generateModel3dAsset.mock.calls[0] as unknown as [Record<string, unknown>])[0];
     expect(firstCall.mode).toBe("image-to-3d");
     expect(firstCall.referenceImage).toEqual({ workspaceRelPath: "assets/valkyrie-concept.png" });
-    expect(firstCall.prompt).toContain("绯红战姬双刃角色");
-    expect(firstCall.prompt).toContain("no base");
-    expect(firstCall.prompt).toContain("game-ready");
-    expect(firstCall.prompt).not.toContain("A-pose");
+    expect(firstCall.prompt).toBe("根据参考图生成 3D 模型");
     // Visible textarea MUST remain clean (unpolluted by preset English clauses!)
     expect(promptTextarea.value).toBe("绯红战姬双刃角色");
     // Status hint reflects friendly stage message
@@ -430,6 +430,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     ctrl.togglePromptPreset("natural-pose");
     ctrl.clearSelectedReferenceImage();
     expect(genBtn.textContent).toBe("生成 3D");
+    expect(promptTextarea.disabled).toBe(false);
 
     await ctrl.handleAi3d(false);
     expect(generateModel3dAsset).toHaveBeenCalledTimes(2);
@@ -450,7 +451,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
       outcome: "failed",
       errorMessage: "Voxa3D MCP text_to_3d rate-limited (429): no_more_concurrent_tasks: limit reached",
     });
-    expect(queueErr).toContain("排队等待空位");
+    expect(queueErr).toContain("本次任务已结束");
     expect(queueErr).not.toMatch(/429|no_more_concurrent_tasks/i);
 
     expect(formatModel3dPendingTaskTitle("3D 模型", "星刃剑豪", "排队等待空位，请稍候", null)).toBe("排队等待空位「星刃剑豪」…");

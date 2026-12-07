@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildMinimalValidGlb,
+  discoverBlenderCli,
   encodePngRgba,
   generateProceduralGlbBuffer,
   inspectGlbBuffer,
@@ -405,6 +407,90 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
       await host.closeProject();
     }
   });
+
+  it("validates and adapts a character slot in CreatorSession, committing its GLB and sidecar together", async (ctx) => {
+    if (!(await discoverBlenderCli()).compatible) ctx.skip();
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-m11-adapt-slot-"));
+    dirs.push(root);
+    const projectDir = path.join(root, "game");
+    const modelPath = "assets/models/hero.glb";
+    const contractPath = "assets/models/hero.actor.json";
+    const original = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+    const originalHash = sha256Hex(original);
+    const scaffold = Three3DEngineAdapter.prototype.scaffold;
+    const seedSlot = vi.spyOn(Three3DEngineAdapter.prototype, "scaffold").mockImplementationOnce(async function (
+      this: Three3DEngineAdapter, dir, skeleton, name, options,
+    ) {
+      await scaffold.call(this, dir, skeleton, name, options);
+      const manifestPath = path.join(dir, "src/assets.manifest.json");
+      const manifest = AssetsManifestSchema.parse(JSON.parse(await readFile(manifestPath, "utf8")));
+      manifest.slots.push({ slotId: "hero-model", kind: "model3d", label: "Hero model", maxAspectDelta: 0.15,
+        adoptedPath: modelPath, adoptedHash: originalHash, provenance: { source: "procedural", license: "CC0" } });
+      await mkdir(path.join(dir, "assets/models"), { recursive: true });
+      await writeFile(path.join(dir, modelPath), original);
+      await writeFile(manifestPath, JSON.stringify(manifest));
+    });
+    const host = new StudioHost({ playtest: makePassingPlaytest() });
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir, name: "Character slot", engineId: "three-3d", skeletonId: "voxel-arena", autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+      const baseline = await host.getProjectState();
+      const sourceFilePath = path.join(root, "replacement.glb");
+      const local = { ...ids, sourceFilePath, slotId: "hero-model", expectedRevision: 1,
+        expectedCasVersion: baseline.pointers.casVersion, promoteToRevision: false };
+
+      const malformed = buildMinimalValidGlb();
+      malformed.writeFloatLE(NaN, 28 + malformed.readUInt32LE(12));
+      await writeFile(sourceFilePath, malformed);
+      await expect(host.importAndAdoptLocalAsset(local)).rejects.toThrow(/无法读取新模型/);
+      expect((await host.getCreatorSessionState(ids)).documentView.assetSlots.find(s => s.slotId === "hero-model")?.adoptedHash)
+        .toBe(originalHash);
+
+      const replacement = generateProceduralGlbBuffer({ preset: "crate", scale: 0.4, primaryHex: "#F99A2C" }).glbBuffer;
+      await writeFile(sourceFilePath, replacement);
+      const preview = await host.importAndAdoptLocalAsset(local);
+      expect(preview.sessionAdoption?.result.status).toBe("accepted");
+      const previewHash = preview.sessionAdoption!.contentHash;
+      expect(previewHash).not.toBe(sha256Hex(replacement));
+      expect(await readFile(path.join(projectDir, modelPath))).toEqual(original);
+      await expect(stat(path.join(projectDir, contractPath))).rejects.toMatchObject({ code: "ENOENT" });
+
+      const save = { ...ids, promoteToRevision: true, expectedSlotPreview: {
+        revision: 1, casVersion: baseline.pointers.casVersion, slotId: "hero-model", adoptedHash: previewHash, adoptedPath: modelPath,
+      } };
+      const failBuild = vi.spyOn(Three3DEngineAdapter.prototype, "build").mockRejectedValueOnce(new Error("fixture build rejection"));
+      try {
+        expect(await host.createCreatorCheckpoint(save)).toMatchObject({ ok: false, committedRevision: null });
+      } finally {
+        failBuild.mockRestore();
+      }
+      expect(await readFile(path.join(projectDir, modelPath))).toEqual(original);
+      await expect(stat(path.join(projectDir, contractPath))).rejects.toMatchObject({ code: "ENOENT" });
+
+      expect(await host.createCreatorCheckpoint(save)).toMatchObject({ ok: true, committedRevision: 2 });
+      const finalBytes = await readFile(path.join(projectDir, modelPath));
+      expect(sha256Hex(finalBytes)).toBe(previewHash);
+      expect(inspectGlbBuffer(finalBytes).heightMeters).toBeCloseTo(inspectGlbBuffer(original).heightMeters!, 3);
+      expect(JSON.parse(await readFile(path.join(projectDir, contractPath), "utf8"))).toMatchObject({
+        sourceGlbPath: modelPath, sourceGlbSha256: previewHash,
+      });
+      expect((await host.getProjectState()).assetsManifest?.slots.find(s => s.slotId === "hero-model")).toMatchObject({
+        adoptedHash: previewHash, provenance: { source: "user-upload" },
+      });
+      expect(await host.readWorkspaceMediaAsset({ ...ids, relPath: modelPath, metadataOnly: true })).not.toHaveProperty("dataUrl");
+      const undone = await host.undoEditCommand(ids);
+      expect(undone.result.status).toBe("accepted");
+      expect(await host.createCreatorCheckpoint({ ...ids, promoteToRevision: true })).toMatchObject({ ok: true, committedRevision: 3 });
+      expect(await readFile(path.join(projectDir, modelPath))).toEqual(original);
+      await expect(stat(path.join(projectDir, contractPath))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      seedSlot.mockRestore();
+      await host.closeProject();
+    }
+  }, 60_000);
 
   it("exports standard and MRAID playable ad single-file HTML with gzip budget classification and strict CTA URL validation", async () => {
     expect(classifyPlayableAdBudget(PLAYABLE_AD_STRICT_GZIP_BYTES)).toBe("ad_ready_2mb");

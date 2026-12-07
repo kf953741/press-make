@@ -562,6 +562,7 @@ export const ReadWorkspaceMediaAssetRequestSchema = z
     ...ProjectSessionFields,
     relPath: z.string().trim().min(1).max(512),
     allowLargeGlb: z.boolean().optional(),
+    metadataOnly: z.boolean().optional(),
   })
   .strict();
 export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;

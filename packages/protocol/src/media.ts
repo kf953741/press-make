@@ -4,6 +4,7 @@ import { decodedBase64ByteLength, isValidSha256Hex } from "./codec.js";
 
 /** PressMake's text-to-3D Voxa submission budget. Image input is a separate route. */
 export const MAX_VOXA_PROMPT_CHARS = 600;
+export const MAX_WORKBENCH_MODEL3D_PROMPT_CHARS = 1024;
 
 const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 

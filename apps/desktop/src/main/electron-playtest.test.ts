@@ -27,6 +27,7 @@ const browserWindowInstances = vi.hoisted(() => ({
 }));
 const mockBehavior = vi.hoisted(() => ({
   phase: "playing" as "menu" | "playing",
+  bootReady: true,
   startVisible: false,
   webglContextLost: false,
   completedRequests: [] as Array<{ url: string; statusCode: number; contentType?: string }>,
@@ -88,6 +89,7 @@ vi.mock("electron", async () => {
             },
           };
         }
+        if (expr.includes("await h.isReady()")) return { result: { value: mockBehavior.bootReady } };
         if (expr.includes("getSnapshot")) {
           return {
             result: {
@@ -530,6 +532,15 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(darkEv.promotable).toBe(true);
       expect(darkEv.assertions.find((a) => a.id === "fast_smoke_render")?.message).toContain("valid dark scene");
 
+      mockBehavior.bootReady = false;
+      const unready = await runner.run({
+        artifact, profile: { ...profile, bootTimeoutMs: 80 }, seed: 42, startSceneId: "main",
+        evidenceOutputDir: path.join(root, "ev-unready"), evidenceBaseDir: root, fastSmoke: true,
+      });
+      expect(unready.promotable).toBe(false);
+      expect(unready.pageErrors.join("\n")).toContain("Game did not become ready");
+      mockBehavior.bootReady = true;
+
       // 2. Pure white blank canvas -> REJECTED!
       mockPngBytes.bytes = makeSolidPng(64, 64, 255, 255, 255);
       mockBehavior.completedRequests = [];
@@ -560,6 +571,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(missingEv.promotable).toBe(false);
       expect(missingEv.consoleErrors.join("\n")).toContain("/assets/hero-atlas.png");
     } finally {
+      mockBehavior.bootReady = true;
       mockBehavior.webglContextLost = false;
       mockBehavior.completedRequests = [];
       mockBehavior.cdpException = null;

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -2464,8 +2464,12 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
     "assets/notes.txt",
     { workspaceRelPath: "../escape.png" },
     { sourceFilePath: "/tmp/../etc/passwd" },
+    { sourceFilePath: "assets/hero.png" },
     `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`,
     `data:image/png;base64,${Buffer.from("<svg><script>alert(1)</script></svg>").toString("base64")}`,
+    { dataBase64: Buffer.concat([validPngBuf, Buffer.from("<html>fixture</html>")]).toString("base64"), mediaType: "image/png" },
+    { dataBase64: validPngBase64, mediaType: "image/webp" },
+    { dataUrl: validDataUrl + " ".repeat(Math.ceil(MAX_MODEL3D_REFERENCE_IMAGE_BYTES * 4 / 3)) },
     `data:image/png;base64,${"A".repeat(Math.ceil(((MAX_MODEL3D_REFERENCE_IMAGE_BYTES + 1024) * 4) / 3))}`,
   ]) {
     expect(
@@ -2527,6 +2531,28 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
 
   try {
     await invoke(IPC_CHANNELS.openProject, { projectDir: workspaceDir });
+    const externalImage = path.join(await realpath(root), "local.png");
+    await writeFile(externalImage, validPngBuf);
+    const rejectedRead = async (referenceImage: unknown) => {
+      await expect(invoke(IPC_CHANNELS.generateModel3dAsset, { ...baseReq, referenceImage }))
+        .rejects.toThrow(/^无法读取参考图，请重新选择当前项目中的图片或从本地选图（最大 10 MB）$/);
+      expect(generateModel3d).not.toHaveBeenCalled();
+    };
+    await rejectedRead({ sourceFilePath: externalImage });
+    await rejectedRead("assets/missing.png");
+    if (process.platform !== "win32") {
+      await symlink(externalImage, path.join(workspaceDir, "assets", "linked.png"));
+      await rejectedRead({ workspaceRelPath: "assets/linked.png" });
+    }
+    await controller.authorizeImportFile(externalImage);
+    await truncate(externalImage, MAX_MODEL3D_REFERENCE_IMAGE_BYTES + 1);
+    await rejectedRead({ sourceFilePath: externalImage });
+    await writeFile(externalImage, validPngBuf);
+    await invoke(IPC_CHANNELS.generateModel3dAsset, { ...baseReq, referenceImage: { sourceFilePath: externalImage } });
+    expect(generateModel3d).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "image-to-3d",
+      referenceImage: { dataBase64: validPngBase64, mediaType: "image/png" },
+    }), expect.any(AbortSignal));
     await invoke(IPC_CHANNELS.generateModel3dAsset, {
       ...baseReq,
       mode: "image-to-3d",

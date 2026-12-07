@@ -490,12 +490,14 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError) {
-        await waitForPlaytestBootReady(
-          page,
-          params.profile.requiresPressMakeHook,
-          Math.min(params.profile.bootTimeoutMs, 6000),
-        );
-        await page.waitForTimeout(140);
+        try {
+          await waitForPlaytestBootReady(page, params.profile.requiresPressMakeHook, params.profile.bootTimeoutMs);
+          await page.waitForTimeout(140);
+        } catch (err) {
+          if (params.signal?.aborted) throw err;
+          navigationError = String(err);
+          pageErrors.push(`[${vp.id}] ${navigationError}`);
+        }
       }
 
       const probe = await page
@@ -783,12 +785,7 @@ export class PlaywrightPlaytestRunner {
       });
       const url = `${baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
-      await page.waitForFunction(async () => {
-        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: () => unknown } }).__PRESSMAKE__;
-        if (!hook) return false;
-        if (typeof hook.isReady === "function") return Boolean(await hook.isReady());
-        return typeof hook.getSnapshot === "function" && hook.getSnapshot() !== null && hook.getSnapshot() !== undefined;
-      }, undefined, { timeout: params.profile.bootTimeoutMs });
+      await waitForPlaytestBootReady(page, true, params.profile.bootTimeoutMs);
       const beforeStart = await readSnapshotSafe(page);
       if (!beforeStart.ok || beforeStart.snapshot.phase !== "playing") {
         await triggerRealStart(context, page, viewport, []);
@@ -1112,8 +1109,14 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError) {
-        await waitForPlaytestBootReady(page, params.profile.requiresPressMakeHook, effectiveBootTimeoutMs);
-        await page.waitForTimeout(180);
+        try {
+          await waitForPlaytestBootReady(page, params.profile.requiresPressMakeHook, effectiveBootTimeoutMs);
+          await page.waitForTimeout(180);
+        } catch (err) {
+          if (params.signal?.aborted) throw err;
+          navigationError = String(err);
+          pageErrors.push(`[${vp.id}] ${navigationError}`);
+        }
       }
 
       const probe = await page
@@ -1225,10 +1228,10 @@ export class PlaywrightPlaytestRunner {
             }),
       });
 
-      const menuSnapRes = probe.hasHook
+      const menuSnapRes = !navigationError && probe.hasHook
         ? await readSnapshotSafe(page)
         : { ok: false as const, error: "Hook missing" };
-      if (!menuSnapRes.ok && probe.hasHook) {
+      if (!menuSnapRes.ok && !navigationError && probe.hasHook) {
         pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
       } else if (menuSnapRes.ok) {
         const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot, gameplayMode);
@@ -1238,7 +1241,6 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError && probe.hasHook) {
-        await waitForPlaytestBootReady(page, true, effectiveBootTimeoutMs);
         await page.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes));
       }
 
@@ -1252,7 +1254,7 @@ export class PlaywrightPlaytestRunner {
         }
       }
 
-      const snapCtrlStartRes = probe.hasHook ? await readSnapshotSafe(page) : null;
+      const snapCtrlStartRes = !navigationError && probe.hasHook ? await readSnapshotSafe(page) : null;
       snapCtrlStart = snapCtrlStartRes?.ok ? snapCtrlStartRes.snapshot : null;
       if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
         ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
@@ -1743,7 +1745,7 @@ export class PlaywrightPlaytestRunner {
               break;
             }
           }
-          await waitForPlaytestBootReady(page, true, Math.min(effectiveBootTimeoutMs, 5000));
+          await waitForPlaytestBootReady(page, true, effectiveBootTimeoutMs);
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await page.waitForTimeout(80);
           const snapAfterRes = await readSnapshotSafe(page);
@@ -1916,13 +1918,7 @@ export class PlaywrightPlaytestRunner {
                 context, viewport: vp, allowedOrigin, profile: params.profile, consoleErrors, waivedConsoleErrors, pageErrors,
               });
               await idlePage.goto(url, { waitUntil: "domcontentloaded", timeout });
-              await idlePage.waitForFunction(
-                async () => {
-                  const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean | Promise<boolean> } }).__PRESSMAKE__;
-                  return typeof hook?.getSnapshot === "function" && (typeof hook.isReady !== "function" || Boolean(await hook.isReady()));
-                },
-                undefined, { timeout },
-              );
+              await waitForPlaytestBootReady(idlePage, true, timeout);
               await idlePage.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes || Boolean(params.softwareWebgl)));
               await triggerRealStart(context, idlePage, vp, []);
               await idlePage.waitForTimeout(80);
@@ -2365,16 +2361,7 @@ export class PlaywrightPlaytestRunner {
         pageErrors: params.pageErrors,
       });
       await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
-      await page
-        .waitForFunction(
-          async () => {
-            const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean | Promise<boolean> } }).__PRESSMAKE__;
-            return typeof hook?.getSnapshot === "function" && (typeof hook.isReady !== "function" || Boolean(await hook.isReady()));
-          },
-          undefined,
-          { timeout: params.profile.bootTimeoutMs },
-        )
-        .catch(() => {});
+      await waitForPlaytestBootReady(page, true, params.profile.bootTimeoutMs);
       await page.waitForTimeout(160);
       await page.evaluate(inPageInstallRecorder(params.gameplayMode, true));
       await triggerRealStart(context, page, params.viewport, []);
@@ -2666,8 +2653,8 @@ export async function waitForPlaytestBootReady(
   requireHook: boolean,
   timeoutMs: number,
 ): Promise<void> {
-  await page
-    .waitForFunction(
+  try {
+    const handle = await page.waitForFunction(
       async (needsHook: boolean) => {
         const hook = (window as unknown as {
           __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: unknown };
@@ -2678,8 +2665,11 @@ export async function waitForPlaytestBootReady(
       },
       requireHook,
       { timeout: timeoutMs },
-    )
-    .catch(() => {});
+    );
+    await handle.dispose();
+  } catch (cause) {
+    throw new Error(`Game did not become ready within the ${timeoutMs} ms boot budget`, { cause });
+  }
 }
 
 async function waitForRecordedTick(

@@ -330,14 +330,9 @@ function uniqueModels(...lists: Array<readonly string[] | undefined>): string[] 
   return out;
 }
 
-const DEPRECATED_VOXA_3D_MODELS: Readonly<Record<string, string>> = {
-  lowpoly_textured: "textured",
-};
-
 export function normalizeVoxa3dModelId(modelId: string): string {
   const trimmed = modelId.trim();
-  const mapped = DEPRECATED_VOXA_3D_MODELS[trimmed.toLowerCase()];
-  return mapped ?? trimmed;
+  return trimmed.toLowerCase() === "lowpoly_textured" ? "textured" : trimmed;
 }
 
 function sanitizeModel3dModelsForProtocol(

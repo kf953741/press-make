@@ -167,6 +167,7 @@ export interface MediaJobJournalLike {
     },
   ): MediaJobRecord;
   getJob(jobId: string): MediaJobRecord | null;
+  getJobByOperationId?(projectId: string, kind: MediaJobKind, operationId: string): MediaJobRecord | null;
   getJobByKey(key: {
     projectId: string;
     kind: MediaJobKind;
@@ -2081,7 +2082,9 @@ async function continueModel3dJob(
   }
   const now = opts.nowImpl ?? Date.now;
   const buildPollOptions = () => {
-    const targetPolycount = job.checkpoint?.voxaExportPolycount ?? settings.targetPolycount;
+    // Persisted pre-default Voxa jobs used the 20k export tier.
+    const targetPolycount = job.checkpoint?.voxaExportPolycount ?? settings.targetPolycount ??
+      (config.protocol === "voxa-3d-mcp" ? 20_000 : undefined);
     const parsedExportStartedAt = job.checkpoint?.voxaExportStartedAt
       ? Date.parse(job.checkpoint.voxaExportStartedAt)
       : Number.NaN;
@@ -2418,7 +2421,14 @@ export function claimModel3dSubmission(
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
   };
-  const legacyRequestFingerprint = computeModel3dRequestFingerprint({ protocol: config.protocol, providerId, model, request: req });
+  const existing = config.protocol === "voxa-3d-mcp"
+    ? journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey)
+    : null;
+  // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.
+  const fingerprintModel = existing && resolveVoxaMode(existing.model, req.texture) === model ? existing.model : model;
+  const legacyRequestFingerprint = computeModel3dRequestFingerprint({
+    protocol: config.protocol, providerId, model: fingerprintModel, request: req,
+  });
   const secrets = [...(config.apiKey ? [config.apiKey] : []), ...(config.diagnosticSecrets ?? [])];
   const requestFingerprint = computeCanonicalFingerprint({
     request: legacyRequestFingerprint,
@@ -2440,7 +2450,7 @@ export function claimModel3dSubmission(
     ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
     ...(params.ownerPid !== undefined ? { ownerPid: params.ownerPid } : {}),
   });
-  return { claim, request: req, model3dResume };
+  return { claim, request: req, model3dResume: claim.job.model3dResume ?? model3dResume };
 }
 
 /**
@@ -2471,7 +2481,11 @@ export async function executeClaimedModel3dSubmission(
     }
     try {
       // Provider idempotency is account-wide, whereas operation IDs are project-scoped.
-      const submission = config.protocol === "voxa-3d-mcp" ? { ...req, idempotencyKey: job.jobId } : req;
+      const submission = config.protocol === "voxa-3d-mcp" ? {
+        ...req,
+        idempotencyKey: job.jobId,
+        ...(model3dResume.targetPolycount !== undefined ? { targetPolycount: model3dResume.targetPolycount } : {}),
+      } : req;
       const wait = params.sleepImpl ?? defaultSleep;
       let submitted: Model3dSubmitResult;
       for (let retries = 0; ; retries++) {

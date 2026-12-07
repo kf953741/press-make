@@ -1392,6 +1392,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectSessionId: string;
     relPath: string;
     allowLargeGlb?: boolean;
+    metadataOnly?: boolean;
   }): Promise<WorkspaceMediaAssetPreview>;
   submitManualFileEdit(req: {
     projectId: string;

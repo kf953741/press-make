@@ -74,6 +74,7 @@ export interface ActorContractFile {
   recommendedScale: number;
   pivotOffsetY: number;
   pivotGrounded: boolean;
+  facingYawDeg?: number;
   skinCount: number;
   jointCount: number;
   hasSkinningAttributes: boolean;
@@ -117,6 +118,7 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
   }
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   if (!finite(c.recommendedScale) || c.recommendedScale <= 0 || !finite(c.pivotOffsetY)) throw new Error("Invalid actor scale or pivot");
+  if (c.facingYawDeg !== undefined && !finite(c.facingYawDeg)) throw new Error("Invalid actor facingYawDeg");
   const sockets = c.sockets as Record<string, unknown> | undefined;
   for (const key of ["footLeft", "footRight", "backpack", "handRight", "head"]) {
     const v = sockets?.[key];

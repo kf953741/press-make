@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { PlaytestProfile } from "./engine.js";
 import {
   SceneAuditCameraStyleSchema,
   resolveCameraStyleForPrompt,
@@ -7,7 +8,7 @@ import {
   type SceneAuditPolicy,
 } from "./look-spec.js";
 
-/** Minimum downward camera pitch (deg) measured from `camera.matrixWorld` to auto-identify an overhead top-down arena camera. */
+/** Minimum downward pitch (degrees) to corroborate legacy top-down arena scene cues. */
 export const TOP_DOWN_ARENA_MEASURED_PITCH_MIN_DEG = 38;
 /** Minimum downward camera pitch (deg) required when a live scene/camera explicitly declares `"top-down-arena"` (covers classic 35.264° isometric). */
 export const TOP_DOWN_ARENA_DECLARED_PITCH_MIN_DEG = 32;
@@ -144,21 +145,25 @@ export function sceneAuditContrast(audit: SceneAuditMetricsInput, policy?: Scene
 }
 
 export interface SceneAuditCameraContext {
-  readonly prompt?: string;
-  readonly artDirectionHint?: string;
-  readonly sceneId?: string;
-  readonly lookSpecCameraStyle?: SceneAuditCameraStyle;
+  readonly prompt?: string | undefined;
+  readonly artDirectionHint?: string | undefined;
+  readonly sceneId?: string | undefined;
+  readonly lookSpecCameraStyle?: SceneAuditCameraStyle | undefined;
+}
+
+export function sceneAuditCameraContextForProfile(profile: PlaytestProfile): SceneAuditCameraContext {
+  return {
+    sceneId: profile.defaultSceneId,
+    artDirectionHint: [profile.archetypeId, profile.skeletonId].filter(Boolean).join(" "),
+  };
 }
 
 /**
  * Resolves the effective camera framing style for scene-audit hero-width checks:
  * 1. Explicit `policy.cameraStyle` always wins (including explicit `"third-person"` override).
  * 2. Trusted `lookSpecCameraStyle` when policy omits `cameraStyle`.
- * 3. Measured overhead camera geometry (`cameraPitchDeg >= 38°`, or `>= 32°` alongside declared
- *    `"top-down-arena"` metadata such as `createTopDownCamera` isometric `35.264°`), preventing
- *    flat third-person games from spoofing `cameraStyle` alone.
- * 4. Prompt / sceneId / artDirectionHint cues matching MOBA / top-down arena when policy omits `cameraStyle`.
- * 5. Otherwise defaults strictly to `"third-person"` (preserving the `0.08` lower bound).
+ * 3. A measured downward angle must corroborate an arena camera declaration or legacy scene cue.
+ *    Each viewport is evaluated independently. Third-person orbit cameras can also look steeply down.
  */
 export function resolveEffectiveSceneAuditCameraStyle(
   audit: Pick<SceneAuditMetricsInput, "cameraStyle" | "cameraPitchDeg"> | undefined,
@@ -169,19 +174,12 @@ export function resolveEffectiveSceneAuditCameraStyle(
   if (context?.lookSpecCameraStyle) return context.lookSpecCameraStyle;
 
   const pitch = audit?.cameraPitchDeg;
-  if (typeof pitch === "number" && Number.isFinite(pitch)) {
-    if (pitch >= TOP_DOWN_ARENA_MEASURED_PITCH_MIN_DEG) return "top-down-arena";
-    if (audit?.cameraStyle === "top-down-arena" && pitch >= TOP_DOWN_ARENA_DECLARED_PITCH_MIN_DEG) {
-      return "top-down-arena";
-    }
+  if (audit?.cameraStyle === "third-person" || pitch === undefined || !Number.isFinite(pitch) || pitch > 90) return "third-person";
+  if (audit?.cameraStyle === "top-down-arena" && pitch >= TOP_DOWN_ARENA_DECLARED_PITCH_MIN_DEG) return "top-down-arena";
+  if (context && pitch >= TOP_DOWN_ARENA_MEASURED_PITCH_MIN_DEG) {
+    const combinedPrompt = [context.prompt, context.sceneId].filter(Boolean).join("\n");
+    return resolveCameraStyleForPrompt(combinedPrompt, context.artDirectionHint) ?? "third-person";
   }
-
-  if (context) {
-    const combinedPrompt = [context.prompt, context.sceneId].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join("\n");
-    const inferred = resolveCameraStyleForPrompt(combinedPrompt, context.artDirectionHint);
-    if (inferred) return inferred;
-  }
-
   return "third-person";
 }
 
@@ -193,6 +191,7 @@ export function evaluateSceneAuditFindings(
   audit: SceneAuditMetricsInput,
   lookPreset?: LookPresetId | string,
   policy?: SceneAuditPolicy,
+  cameraContext?: SceneAuditCameraContext,
 ): SceneAuditFinding[] {
   if (!audit.probeDetected) return [];
 
@@ -291,7 +290,7 @@ export function evaluateSceneAuditFindings(
   }
 
   // 5. Hero framing check (clipped hero or tiny/oversized hero silhouette in camera frustum).
-  const isTopDownArena = resolveEffectiveSceneAuditCameraStyle(audit, policy) === "top-down-arena";
+  const isTopDownArena = resolveEffectiveSceneAuditCameraStyle(audit, policy, cameraContext) === "top-down-arena";
   const minHeroWidth = openWater
     ? 0.05
     : isTopDownArena
@@ -417,8 +416,9 @@ export function normalizeSceneAuditViewportReport(
   audit: SceneAuditMetricsInput,
   lookPreset?: LookPresetId | string,
   policy?: SceneAuditPolicy,
+  cameraContext?: SceneAuditCameraContext,
 ): SceneAuditViewportReport {
-  const defects = evaluateSceneAuditFindings(audit, lookPreset, policy);
+  const defects = evaluateSceneAuditFindings(audit, lookPreset, policy, cameraContext);
   return SceneAuditViewportReportSchema.parse({
     schemaVersion: 2,
     ...(audit.viewportId !== undefined ? { viewportId: audit.viewportId } : {}),
@@ -475,8 +475,9 @@ export function summarizeSceneAudits(
   reports: readonly SceneAuditMetricsInput[],
   lookPreset?: LookPresetId | string,
   policy?: SceneAuditPolicy,
+  cameraContext?: SceneAuditCameraContext,
 ): SceneAuditSummary {
-  const viewports = reports.slice(0, 2).map((report) => normalizeSceneAuditViewportReport(report, lookPreset, policy));
+  const viewports = reports.slice(0, 2).map((report) => normalizeSceneAuditViewportReport(report, lookPreset, policy, cameraContext));
   const probeDetected = viewports.some((vp) => vp.probeDetected);
   const blockingCodes = new Set<SceneAuditDefectCode>();
   const warningCodes = new Set<SceneAuditDefectCode>();

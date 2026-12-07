@@ -4,6 +4,8 @@ export type ModelSlotFitCategory = "character" | "static-prop";
 export type ModelSlotFitStatus = "ok" | "adaptable" | "rejected";
 export type RecommendedActorRole = "humanoid_actor" | "creature_actor" | "environment_prop";
 
+export const MAX_SLOT_MODEL_TRIANGLES = 300_000;
+
 export interface ModelSlotFitOptions {
   /** Optional slot ID (e.g. `"hero-astral-blade"`, `"enemy-crimson-valkyrie"`, `"boss-guardian"`). */
   readonly slotId?: string;
@@ -116,7 +118,8 @@ export function evaluateModelSlotFit(
   if (
     !before.valid || !after.valid ||
     !before.selfContained || !after.selfContained ||
-    !before.bounds || !after.bounds ||
+    !before.bounds || !after.bounds || before.geometryVerified === false || after.geometryVerified === false ||
+    !Number.isSafeInteger(before.triangleCount) || !Number.isSafeInteger(after.triangleCount) ||
     before.triangleCount <= 0 || after.triangleCount <= 0
   ) {
     return {
@@ -127,6 +130,18 @@ export function evaluateModelSlotFit(
       needsActorRigAdapt: false,
       reason: "模型替换需要两个自包含、有可见网格且可测量边界的 GLB 文件",
       reasons: ["invalid_or_empty_glb"],
+    };
+  }
+
+  if (after.triangleCount > MAX_SLOT_MODEL_TRIANGLES) {
+    return {
+      ok: false,
+      status: "rejected",
+      category,
+      needsNormalization: false,
+      needsActorRigAdapt: false,
+      reason: "新模型超过 30 万个三角面，请简化后再用于游戏",
+      reasons: ["triangle_budget"],
     };
   }
 
@@ -149,6 +164,8 @@ export function evaluateModelSlotFit(
   if (
     !before.bounds.min.every(Number.isFinite) || !before.bounds.max.every(Number.isFinite) ||
     !after.bounds.min.every(Number.isFinite) || !after.bounds.max.every(Number.isFinite) ||
+    before.bounds.size.some((size) => !Number.isFinite(size) || size < 0) ||
+    after.bounds.size.some((size) => !Number.isFinite(size) || size < 0) ||
     !Number.isFinite(afterMax) || afterMax <= 1e-5 ||
     !Number.isFinite(afterH) || afterH <= 1e-5
   ) {
@@ -295,14 +312,12 @@ export function evaluateModelSlotFit(
   let reason: string;
   if (needsActorRigAdapt && needsNormalization) {
     reason =
-      `此槽位或新模型包含骨骼／动画且尺寸或原点尚未归一化（目标高度 ${targetHeightMeters}m）；` +
-      `请通过角色模型适配流程（processActorGlbInWorkspace）自动归一化高度并生成 .actor.json 契约`;
+      `此槽位或新模型包含骨骼或动画，而且新模型的尺寸或原点不匹配（目标高度 ${targetHeightMeters} 米）`;
   } else if (needsActorRigAdapt) {
-    reason =
-      `此槽位或新模型包含骨骼／动画，请走角色模型适配流程（processActorGlbInWorkspace，role=${recommendedActorRole}, targetHeightMeters=${targetHeightMeters}）完成契约适配`;
+    reason = "此槽位或新模型包含骨骼或动画，需要先适配角色";
   } else {
     reason =
-      `新模型与原模型的尺寸或原点偏移差异过大（目标高度 ${targetHeightMeters}m，可自动按槽位高度归一化并接地，或通过 processActorGlbInWorkspace / fitGlbToSlot 适配）`;
+      `新模型与原模型的尺寸或原点偏移差异过大（目标高度 ${targetHeightMeters} 米）`;
   }
 
   return {

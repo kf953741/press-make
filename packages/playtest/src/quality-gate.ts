@@ -4,9 +4,9 @@ import { sha256Hex } from "@pressmake/protocol/node";
 import {
   CANONICAL_TEMPLATE_CATALOG, findThreeRuntimeArchetype, GameSnapshotSchema, QualityAssessmentSchema,
   VISUAL_CRAFT_POLICY, checkVisualCraftTelemetry, evaluateSceneAuditFindings, normalizeSceneAuditViewportReport,
-  requiresVisualCraft, resolveEffectiveSceneAuditCameraStyle, sceneAuditContrast, sceneAuditMatchesFrame, summarizeSceneAudits,
+  requiresVisualCraft, sceneAuditCameraContextForProfile, sceneAuditContrast, sceneAuditMatchesFrame, summarizeSceneAudits,
   type ExperienceProbe, type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo,
-  type SceneAuditCameraStyle, type SceneAuditPolicy,
+  type SceneAuditCameraContext, type SceneAuditPolicy,
   type SceneAuditViewportReport, type ViewportId,
   type QualityAssessment,
   type QualityCheckResult,
@@ -93,8 +93,6 @@ export interface RuntimeQualitySignal {
   readonly hostAudioActiveTriggers?: number;
   readonly uiLayoutAudit?: UiLayoutAuditReport;
   readonly localizedInteractionVerified?: boolean;
-  readonly cameraStyle?: SceneAuditCameraStyle;
-  readonly cameraPitchDeg?: number;
 }
 
 interface GameplayFrames {
@@ -109,16 +107,13 @@ interface GameplayFrames {
   localizedInputExercised?: boolean;
 }
 
-export interface QualityGateInput {
+export interface QualityGateInput extends SceneAuditCameraContext {
   readonly artifactDigestHex: string;
   readonly suiteVersion: string;
   readonly archetypeId: string;
   readonly skeletonId?: string;
   readonly lookPreset?: LookPresetId;
   readonly sceneAuditPolicy?: SceneAuditPolicy;
-  readonly prompt?: string;
-  readonly sceneId?: string;
-  readonly lookSpecCameraStyle?: SceneAuditCameraStyle;
   readonly gameplayVerified?: boolean;
   readonly gameplayMode?: PlaytestProfile["gameplayMode"];
   readonly localizedInteractionVerified?: boolean;
@@ -496,61 +491,6 @@ function formatVisualCraftViolations(
   return violations.map((violation) => (violation === rawLookPresetViolation ? formattedMismatch : violation));
 }
 
-export interface EffectiveSceneAuditPolicySignals {
-  readonly audit?: SceneAuditViewportReport | undefined;
-  readonly audits?: readonly (SceneAuditViewportReport | undefined)[];
-  readonly profile?: PlaytestProfile;
-  readonly prompt?: string;
-  readonly sceneId?: string;
-  readonly lookSpecCameraStyle?: SceneAuditCameraStyle;
-  readonly runtimeCameraStyle?: SceneAuditCameraStyle;
-  readonly runtimeCameraPitchDeg?: number;
-}
-
-/**
- * Enriches a legacy `sceneAuditPolicy` that omits `cameraStyle` when overhead top-down-arena
- * signals are present (measured overhead camera pitch, `lookSpec`, or MOBA/top-down prompt/scene cues),
- * while strictly honoring an explicit `policy.cameraStyle` and keeping third-person defaults unchanged.
- */
-export function resolveEffectiveSceneAuditPolicy(
-  policy: SceneAuditPolicy | undefined,
-  signals: EffectiveSceneAuditPolicySignals = {},
-): SceneAuditPolicy | undefined {
-  if (policy?.cameraStyle) return policy;
-
-  const resolvedSceneId = signals.sceneId ?? signals.profile?.defaultSceneId;
-  const artHint = [signals.profile?.archetypeId, signals.profile?.skeletonId].filter(Boolean).join(" ");
-  const context = {
-    ...(signals.prompt ? { prompt: signals.prompt } : {}),
-    ...(resolvedSceneId ? { sceneId: resolvedSceneId } : {}),
-    ...(artHint ? { artDirectionHint: artHint } : {}),
-    ...(signals.lookSpecCameraStyle ? { lookSpecCameraStyle: signals.lookSpecCameraStyle } : {}),
-  };
-
-  const candidates: Array<Pick<SceneAuditViewportReport, "cameraStyle" | "cameraPitchDeg"> | undefined> = [
-    ...(signals.audit ? [signals.audit] : []),
-    ...(signals.audits ?? []),
-    ...(signals.runtimeCameraPitchDeg !== undefined || signals.runtimeCameraStyle !== undefined
-      ? [{
-          ...(signals.runtimeCameraStyle !== undefined ? { cameraStyle: signals.runtimeCameraStyle } : {}),
-          ...(signals.runtimeCameraPitchDeg !== undefined ? { cameraPitchDeg: signals.runtimeCameraPitchDeg } : {}),
-        }]
-      : []),
-  ];
-
-  const isTopDown =
-    candidates.some((cand) => resolveEffectiveSceneAuditCameraStyle(cand, policy, context) === "top-down-arena") ||
-    (candidates.length === 0 && resolveEffectiveSceneAuditCameraStyle(undefined, policy, context) === "top-down-arena");
-
-  if (!isTopDown) return policy;
-  return {
-    lighting: policy?.lighting ?? "daylight",
-    setting: policy?.setting ?? "land",
-    ...policy,
-    cameraStyle: "top-down-arena",
-  };
-}
-
 export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
   return evaluateQuality(input, resolveQualityRequirements(input, [input.runtime]));
 }
@@ -558,20 +498,12 @@ export function evaluateDeliverableQuality(input: QualityGateInput): QualityAsse
 function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeof resolveQualityRequirements>): QualityAssessment {
   const rt = input.runtime, frames = input.frames;
   const rawSceneAudit = rt.sceneAudit;
-  const effectiveSceneAuditPolicy = resolveEffectiveSceneAuditPolicy(input.sceneAuditPolicy, {
-    audit: rawSceneAudit,
-    ...(input.prompt ? { prompt: input.prompt } : {}),
-    ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-    ...(input.lookSpecCameraStyle ? { lookSpecCameraStyle: input.lookSpecCameraStyle } : {}),
-    ...(rt.cameraStyle ? { runtimeCameraStyle: rt.cameraStyle } : {}),
-    ...(rt.cameraPitchDeg !== undefined ? { runtimeCameraPitchDeg: rt.cameraPitchDeg } : {}),
-  });
   const sceneAuditDetected = Boolean(rawSceneAudit?.probeDetected);
   const boundSceneAudit = sceneAuditDetected && sceneAuditMatchesFrame(rawSceneAudit, frames.actionViewport,
     frames.actionPng && frames.actionTick !== undefined
       ? { tick: frames.actionTick, sha256Hex: sha256Hex(frames.actionPng) }
       : undefined);
-  const darkSubject = boundSceneAudit && readableNocturnalSubjectContrast(effectiveSceneAuditPolicy, rawSceneAudit) !== undefined;
+  const darkSubject = boundSceneAudit && readableNocturnalSubjectContrast(input.sceneAuditPolicy, rawSceneAudit) !== undefined;
   const { trustedProfile, isCustom3D, hardware } = requirements;
   const checks: QualityCheckResult[] = [];
   let incomplete = !trustedProfile;
@@ -615,7 +547,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   }
   check("visual_non_graybox_variance", "Gameplay frame richness and motion", true, frameEvidence, visual, visualDetail);
   const sceneAuditFindings = sceneAuditDetected && rawSceneAudit
-    ? evaluateSceneAuditFindings(rawSceneAudit, input.lookPreset, effectiveSceneAuditPolicy)
+    ? evaluateSceneAuditFindings(rawSceneAudit, input.lookPreset, input.sceneAuditPolicy, input)
     : [];
   const sceneAuditBlocking = sceneAuditFindings.filter(f => f.severity === "blocking");
   const sceneAuditWarnings = sceneAuditFindings.filter(f => f.severity === "warning");
@@ -755,6 +687,7 @@ function craftTelemetry(runtime: RuntimeQualitySignal): VisualCraftTelemetry {
 function scoreVisualViewport(
   run: ViewportQuality | undefined, sample: VisualViewportEvidence, lookPreset: LookPresetId, policy?: SceneAuditPolicy,
   gameplayMode?: PlaytestProfile["gameplayMode"],
+  cameraContext?: SceneAuditCameraContext,
 ): { scores: VisualAssessmentSubscores; issues: string[] } {
   const rt = sample.telemetry;
   const rawAudit = sample.sceneAudit ?? run?.runtime.sceneAudit;
@@ -821,7 +754,7 @@ function scoreVisualViewport(
   let gameplayReadability = Math.min(colorScore, coverageScore, contrastScore);
 
   if (rawAudit?.probeDetected) {
-    const audit = normalizeSceneAuditViewportReport(rawAudit, lookPreset, policy);
+    const audit = normalizeSceneAuditViewportReport(rawAudit, lookPreset, policy, cameraContext);
     const measured = sceneAuditContrast(audit, policy);
     if (measured.spread !== undefined) {
       const nocturnal = policy?.lighting === "nocturnal";
@@ -934,10 +867,8 @@ export function assessVisualCraft(
   profile: PlaytestProfile, quality: QualityAssessment, runs: readonly ViewportQuality[],
 ): VisualAssessment | undefined {
   const lookPreset = profile.lookPreset;
-  const policy = resolveEffectiveSceneAuditPolicy(profile.sceneAuditPolicy, {
-    profile,
-    audits: runs.map((run) => run.runtime.sceneAudit),
-  });
+  const policy = profile.sceneAuditPolicy;
+  const cameraContext = sceneAuditCameraContextForProfile(profile);
   if (!lookPreset || !requiresVisualCraft(profile)) return undefined;
   const viewportEvidence: VisualViewportEvidence[] = [];
   const subscores: VisualAssessmentSubscores = {
@@ -952,7 +883,7 @@ export function assessVisualCraft(
     const run = runs.find(entry => entry.viewport === vp.id);
     const audit = run?.runtime.sceneAudit;
     const normalizedSceneAudit = audit?.probeDetected && audit.viewportId === vp.id
-      ? normalizeSceneAuditViewportReport(audit, lookPreset, policy)
+      ? normalizeSceneAuditViewportReport(audit, lookPreset, policy, cameraContext)
       : undefined;
     if (normalizedSceneAudit) detectedSceneAudits.push(normalizedSceneAudit);
     const sample: VisualViewportEvidence = {
@@ -962,7 +893,7 @@ export function assessVisualCraft(
       ...(normalizedSceneAudit ? { sceneAudit: normalizedSceneAudit } : {}),
     };
     viewportEvidence.push(sample);
-    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset, policy, profile.gameplayMode);
+    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset, policy, profile.gameplayMode, cameraContext);
     for (const key of Object.keys(scores) as (keyof VisualAssessmentSubscores)[]) {
       subscores[key] = Math.min(subscores[key], scores[key]);
     }
@@ -974,7 +905,7 @@ export function assessVisualCraft(
     : 0;
   const threshold0to100 = VISUAL_CRAFT_POLICY.minimumScore;
   const sceneAuditSummary = detectedSceneAudits.length > 0
-    ? summarizeSceneAudits(detectedSceneAudits, lookPreset, policy)
+    ? summarizeSceneAudits(detectedSceneAudits, lookPreset, policy, cameraContext)
     : undefined;
   return {
     schemaVersion: 1,
@@ -1010,7 +941,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
     ...(template ? { skeletonId: template.skeletonId } : {}),
     ...(profile.lookPreset ? { lookPreset: profile.lookPreset } : {}),
     ...(profile.sceneAuditPolicy ? { sceneAuditPolicy: profile.sceneAuditPolicy } : {}),
-    ...(profile.defaultSceneId ? { sceneId: profile.defaultSceneId } : {}),
+    ...sceneAuditCameraContextForProfile(profile),
     ...(profile.gameplayMode ? { gameplayMode: profile.gameplayMode } : {}),
     ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
     ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
@@ -1289,8 +1220,8 @@ export async function collectViewportQuality(options: {
         if (motion >= bestMotion) {
           delete runtime.sceneAudit;
           if (atomic) {
-            const effectivePolicy = resolveEffectiveSceneAuditPolicy(profile.sceneAuditPolicy, { profile });
-            const audit = parseSceneAuditViewportReport(atomic.audit, viewport, profile.lookPreset, effectivePolicy);
+            const audit = parseSceneAuditViewportReport(atomic.audit, viewport, profile.lookPreset,
+              profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
             if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
               runtime.sceneAudit = { ...audit, actionFrame: { tick: atomic.tick, sha256Hex: sha256Hex(second) } };
             }
@@ -1391,8 +1322,8 @@ export async function collectViewportQuality(options: {
         await options.replayRepresentativeAction(probe);
         const action = await captureAuditFrame(true);
         if (action && action.tick > before.tick && action.seed === before.seed && action.sceneId === before.sceneId) {
-          const effectivePolicy = resolveEffectiveSceneAuditPolicy(profile.sceneAuditPolicy, { profile });
-          const audit = parseSceneAuditViewportReport(action.audit, viewport, profile.lookPreset, effectivePolicy);
+          const audit = parseSceneAuditViewportReport(action.audit, viewport, profile.lookPreset,
+            profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
           if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
             const normalMotion = hasGameplayMotion(computeViewportFrameMotionStats(before.png, action.png));
             let localizedMotion = false;

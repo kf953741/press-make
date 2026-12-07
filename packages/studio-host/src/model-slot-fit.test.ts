@@ -144,7 +144,8 @@ describe("character vs static-prop slot fit and adaptable normalization/rig rout
       targetHeightMeters: 2.35,
       recommendedActorRole: "humanoid_actor",
     });
-    expect(report.reason).toContain("processActorGlbInWorkspace");
+    expect(report.reason).toContain("包含骨骼或动画");
+    expect(report.reasons).toContain("rigged_actor_requires_adapt");
 
     expect(
       assertModelSlotFit(normBlue, riggedBlue, { slotId: "hero-astral-blade", allowAdaptable: true }),

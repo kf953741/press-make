@@ -19,6 +19,8 @@ import {
   readRegularFileBounded,
   renameWithWindowsRetry,
   upsertCreditsMarkdown,
+  validateActorContractFile,
+  type ActorContractFile,
 } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
 import {
@@ -30,6 +32,15 @@ import {
 } from "./creator-session.js";
 
 const MAX_STAGED_ASSET_BYTES = 64 * 1024 * 1024;
+const MAX_ACTOR_CONTRACT_BYTES = 256 * 1024;
+
+function boundActorContract(raw: unknown, modelPath: string, hash: string): ActorContractFile {
+  const contract = validateActorContractFile(raw);
+  if (contract.sourceGlbPath !== modelPath || contract.sourceGlbSha256.toLowerCase() !== hash.toLowerCase()) {
+    throw new Error("角色资料与模型文件不匹配");
+  }
+  return contract;
+}
 
 export type StagedSlotProvenance = Readonly<Pick<AssetProvenance, "source"> &
   Partial<Pick<AssetProvenance, "license" | "provider" | "model" | "prompt">>>;
@@ -54,6 +65,7 @@ export interface HostProjectMediaContext {
     adoptedPath: string,
     bytes: Buffer,
     provenance?: StagedSlotProvenance,
+    actorContract?: ActorContractFile | null,
   ): Promise<{ readonly safePath: string; readonly contentHash: string; readonly stagedFilePath: string }>;
   readVerifiedSlotBytes(
     adoptedPath: string,
@@ -61,6 +73,7 @@ export interface HostProjectMediaContext {
     maxBytes?: number,
   ): Promise<Buffer>;
   getStagedProvenance(adoptedPath: string, contentHash: string): Promise<StagedSlotProvenance | undefined>;
+  getStagedActorContract(adoptedPath: string, contentHash: string): Promise<ActorContractFile | null | undefined>;
   registerIntakeRecord(record: VerifiedAssetIntakeRecord): void;
   recordCompletedMediaJob(params: {
     readonly kind: MediaJobKind;
@@ -100,6 +113,8 @@ export function createHostProjectMediaContext(
 
   const provenanceFile = (safePath: string, hash: string): string =>
     path.join(stagingAssetRootDir, "provenance", `${sha256Hex(JSON.stringify([hash.toLowerCase(), safePath]))}.json`);
+  const stagedContractPath = (safePath: string, hash: string): string =>
+    `actor-contracts/${sha256Hex(JSON.stringify([hash.toLowerCase(), safePath]))}.json`;
 
   return {
     projectId,
@@ -108,13 +123,17 @@ export function createHostProjectMediaContext(
     verifiedIntakeRegistry,
     stagingAssetRootDir,
     assetAdoptionVerifier,
-    async stageVerifiedAssetBytes(adoptedPath, bytes, provenance) {
+    async stageVerifiedAssetBytes(adoptedPath, bytes, provenance, actorContract) {
       if (bytes.byteLength <= 0 || bytes.byteLength > MAX_STAGED_ASSET_BYTES) {
         throw new Error(`Asset size (${bytes.byteLength}B) exceeds allowed limit`);
       }
       const safePath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
       if (!safePath.startsWith("assets/")) throw new Error("Asset slot destinations must be under assets/");
       const contentHash = sha256Hex(bytes);
+      if (actorContract !== undefined) {
+        if (!/\.glb$/i.test(safePath)) throw new Error("Actor contracts require a GLB asset");
+        if (actorContract) boundActorContract(actorContract, safePath, contentHash);
+      }
       const destFile = path.join(stagingAssetRootDir, contentHash, safePath);
       const destDir = path.dirname(destFile);
       await assertNoSymlinkPath(destDir, { leaf: "directory", allowMissing: true });
@@ -144,6 +163,13 @@ export function createHostProjectMediaContext(
           await rm(temporary, { force: true }).catch(() => {});
         }
       }
+      if (actorContract !== undefined) {
+        await createRestrictedWorkspaceOps(stagingAssetRootDir).writeBytes(
+          stagedContractPath(safePath, contentHash),
+          Buffer.from(`${JSON.stringify(actorContract, null, 2)}\n`),
+          { maxFileBytes: MAX_ACTOR_CONTRACT_BYTES },
+        );
+      }
       return { safePath, contentHash, stagedFilePath: destFile };
     },
     async readVerifiedSlotBytes(adoptedPath, contentHash, maxBytes = MAX_STAGED_ASSET_BYTES) {
@@ -172,6 +198,18 @@ export function createHostProjectMediaContext(
       try {
         const raw = await readRegularFileBounded(provenanceFile(safePath, contentHash), 16 * 1024);
         return AssetProvenanceSchema.parse(JSON.parse(raw.toString("utf8")));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    },
+    async getStagedActorContract(adoptedPath, contentHash) {
+      const safePath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
+      try {
+        const bytes = await createRestrictedWorkspaceOps(stagingAssetRootDir)
+          .readBytes(stagedContractPath(safePath, contentHash), { maxFileBytes: MAX_ACTOR_CONTRACT_BYTES });
+        const raw: unknown = JSON.parse(bytes.toString("utf8"));
+        return raw === null ? null : boundActorContract(raw, safePath, contentHash);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
         throw error;
@@ -233,12 +271,31 @@ async function applyVerifiedAssetSlotsToWorkspaceDir(
     readonly safePath: string;
     readonly bytes: Buffer;
     readonly provenance?: StagedSlotProvenance;
+    readonly actorContract?: ActorContractFile | null;
   }[],
 ): Promise<void> {
   if (stagedUpdates.length === 0) return;
   const ops = createRestrictedWorkspaceOps(workDir);
   for (const update of stagedUpdates) {
     await ops.writeBytes(update.safePath, update.bytes, { maxFileBytes: MAX_STAGED_ASSET_BYTES });
+    if (update.slot.kind === "model3d" && update.actorContract !== undefined) {
+      const contractPath = update.safePath.replace(/\.glb$/i, ".actor.json");
+      if (contractPath === update.safePath) throw new Error("Actor contracts require a GLB asset");
+      let previous: Buffer | undefined;
+      try {
+        previous = await ops.readBytes(contractPath, { maxFileBytes: MAX_ACTOR_CONTRACT_BYTES });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (previous && validateActorContractFile(JSON.parse(previous.toString("utf8"))).sourceGlbPath !== update.safePath) {
+        throw new Error("对应的角色资料文件已被其他模型使用");
+      }
+      if (update.actorContract) {
+        await ops.writeText(contractPath, `${JSON.stringify(update.actorContract, null, 2)}\n`);
+      } else if (previous) {
+        await ops.deleteFile(contractPath, sha256Hex(previous));
+      }
+    }
   }
   let manifestText: string | null = null;
   try {
@@ -366,6 +423,7 @@ export async function preparePromotedAssetSlotSync(params: {
     readonly safePath: string;
     readonly bytes: Buffer;
     readonly provenance?: StagedSlotProvenance;
+    readonly actorContract?: ActorContractFile | null;
   }> = [];
 
   for (const slot of params.slots) {
@@ -389,11 +447,15 @@ export async function preparePromotedAssetSlotSync(params: {
       throw new Error(`Checkpoint asset "${slot.slotId}" does not match its digest`);
     }
     const provenance = await params.mediaContext.getStagedProvenance(safePath, slot.adoptedHash);
+    const actorContract = slot.kind === "model3d"
+      ? await params.mediaContext.getStagedActorContract(safePath, slot.adoptedHash)
+      : undefined;
     stagedUpdates.push({
       slot,
       safePath,
       bytes,
       ...(provenance ? { provenance } : {}),
+      ...(actorContract !== undefined ? { actorContract } : {}),
     });
   }
 
@@ -418,6 +480,7 @@ export async function syncStagedAssetsIntoCheckpointDir(params: {
     readonly safePath: string;
     readonly bytes: Buffer;
     readonly provenance?: StagedSlotProvenance;
+    readonly actorContract?: ActorContractFile | null;
   }> = [];
   for (const slot of params.slots) {
     const safePath = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
@@ -428,9 +491,14 @@ export async function syncStagedAssetsIntoCheckpointDir(params: {
       const bytes = await readRegularFileBounded(stagedPath, MAX_STAGED_ASSET_BYTES);
       if (sha256Hex(bytes) === normalizedHash) {
         const provenance = await params.mediaContext.getStagedProvenance(safePath, normalizedHash);
-        updates.push({ slot, safePath, bytes, ...(provenance ? { provenance } : {}) });
+        const actorContract = slot.kind === "model3d"
+          ? await params.mediaContext.getStagedActorContract(safePath, normalizedHash)
+          : undefined;
+        updates.push({ slot, safePath, bytes, ...(provenance ? { provenance } : {}),
+          ...(actorContract !== undefined ? { actorContract } : {}) });
       }
-    } catch {
+    } catch (error) {
+      if (slot.kind === "model3d" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       // Not staged in `.pressmake/staged-assets`; leave workspace file untouched for normal CAS verification.
     }
   }

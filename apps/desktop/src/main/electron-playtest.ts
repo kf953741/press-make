@@ -552,13 +552,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError) {
-        await waitForBootReady(
-          handle,
-          Math.min(params.profile.bootTimeoutMs, 6_000),
-          params.profile.requiresPressMakeHook,
-          signal,
-        );
-        await sleep(140, signal);
+        try {
+          await waitForBootReady(handle, params.profile.bootTimeoutMs, params.profile.requiresPressMakeHook, signal);
+          await sleep(140, signal);
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          navigationError = String(err);
+          pageErrors.push(`[${vp.id}] ${navigationError}`);
+        }
       }
 
       const probe: RuntimeProbeResult = await evalJson<RuntimeProbeResult>(
@@ -1338,9 +1339,15 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
 
       if (!navigationError) {
-        await waitForBootReady(ctrlHandle, params.profile.bootTimeoutMs, params.profile.requiresPressMakeHook, params.signal);
-        await sleep(180, params.signal);
-        tracePt(params.startMs, ctrlTag, `boot ready (paintSeq=${ctrlHandle.getPaintSeq()})`);
+        try {
+          await waitForBootReady(ctrlHandle, params.profile.bootTimeoutMs, params.profile.requiresPressMakeHook, params.signal);
+          await sleep(180, params.signal);
+          tracePt(params.startMs, ctrlTag, `boot ready (paintSeq=${ctrlHandle.getPaintSeq()})`);
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          navigationError = String(err);
+          pageErrors.push(`[${vp.id}] ${navigationError}`);
+        }
       }
 
       const probe: RuntimeProbeResult = await evalJson<RuntimeProbeResult>(
@@ -1422,10 +1429,10 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             }),
       });
 
-      const menuSnapRes = probe.hasHook
+      const menuSnapRes = !navigationError && probe.hasHook
         ? await readSnapshotSafe(ctrlHandle, params.signal)
         : { ok: false as const, error: "Hook missing" };
-      if (!menuSnapRes.ok && probe.hasHook) {
+      if (!menuSnapRes.ok && !navigationError && probe.hasHook) {
         pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${menuSnapRes.error}`);
       } else if (menuSnapRes.ok) {
         const missingMenu = missingRequiredMetrics(menuSnapRes.snapshot, gameplayMode);
@@ -1450,7 +1457,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
-      const snapCtrlStartRes = probe.hasHook ? await readSnapshotSafe(ctrlHandle, params.signal) : null;
+      const snapCtrlStartRes = !navigationError && probe.hasHook ? await readSnapshotSafe(ctrlHandle, params.signal) : null;
       snapCtrlStart = snapCtrlStartRes?.ok ? snapCtrlStartRes.snapshot : null;
       if (snapCtrlStartRes && !snapCtrlStartRes.ok) {
         ctrlDrained.violations.push(`start snapshot malformed: ${snapCtrlStartRes.error}`);
@@ -1942,6 +1949,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         try {
           await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
           await triggerRealRestart(inputHandle, vp.hasTouch, trace, snapInputEnd?.tick ?? 26, params.signal);
+          await waitForBootReady(inputHandle, params.profile.bootTimeoutMs, true, params.signal);
           await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
           await sleep(80, params.signal);
 
@@ -2680,7 +2688,7 @@ async function waitForBootReady(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw makeAbortError();
-    const remaining = Math.max(250, Math.min(3_000, deadline - Date.now()));
+    const remaining = Math.max(1, Math.min(3_000, deadline - Date.now()));
     const ready = await evalJson<boolean>(
       handle,
       inPageBootReady(requireHook),
@@ -2693,6 +2701,7 @@ async function waitForBootReady(
     if (ready) return;
     await sleep(40, signal);
   }
+  throw new Error(`Game did not become ready within the ${timeoutMs} ms boot budget`);
 }
 
 async function readSnapshotSafe(

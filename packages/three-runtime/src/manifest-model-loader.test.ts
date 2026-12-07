@@ -90,6 +90,34 @@ describe("fitGlbToSlot (P2-8)", () => {
     expect(visibleBox.min.y).toBeCloseTo(0, 4);
     expect(visibleBox.getSize(new THREE.Vector3()).y).toBeCloseTo(2.35, 4);
   });
+
+  it("fits a bound skin once, preserves finite transforms on zero height and rolls back invalid bounds", () => {
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
+    const count = geometry.getAttribute("position").count;
+    const weights = new Float32Array(count * 4);
+    for (let i = 0; i < weights.length; i += 4) weights[i] = 1;
+    geometry.setAttribute("skinWeight", new THREE.BufferAttribute(weights, 4));
+    geometry.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+    const skinned = new THREE.SkinnedMesh(geometry, new THREE.MeshStandardMaterial());
+    const joint = new THREE.Bone();
+    skinned.add(joint);
+    skinned.bind(new THREE.Skeleton([joint]));
+    const fitted = fitGlbToSlot(skinned, { targetHeight: 2.5, groundMinY: 1 });
+    expect(fitted.fittedBounds.min[1]).toBeCloseTo(1);
+    expect(fitted.fittedBounds.size[1]).toBeCloseTo(2.5);
+
+    const flat = new THREE.Mesh(new THREE.BoxGeometry(1, 0, 1));
+    expect(fitGlbToSlot(flat, { targetHeight: 2 }).scaleFactor).toBe(1);
+    expect(flat.position.toArray().every(Number.isFinite)).toBe(true);
+
+    const invalid = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    invalid.geometry.boundingBox = new THREE.Box3(new THREE.Vector3(NaN, 0, 0), new THREE.Vector3(1, 1, 1));
+    const sibling = new THREE.Object3D();
+    const parent = new THREE.Group().add(invalid, sibling);
+    expect(() => fitGlbToSlot(invalid, { targetHeight: 2 })).toThrow(/finite/i);
+    expect(parent.children).toEqual([invalid, sibling]);
+    expect(invalid.scale.toArray()).toEqual([1, 1, 1]);
+  });
 });
 
 describe("preloadManifestModels (P2-8)", () => {
@@ -190,5 +218,36 @@ describe("preloadManifestModels (P2-8)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("isolates callback failures and disposes scenes that arrive after cancellation", async () => {
+    const controller = new AbortController();
+    const scene = makeRawVoxaModel();
+    const disposed = vi.spyOn((scene.children[0] as THREE.Mesh).geometry, "dispose");
+    let finish!: (result: { scene: THREE.Object3D }) => void;
+    let loadSignal: AbortSignal | undefined;
+    const pending = preloadManifestModels(manifest, {
+      loadAsync: () => Promise.reject(new Error("Expected the cancellable path")),
+      loadWithSignal: (_url, signal) => {
+        loadSignal = signal;
+        return new Promise((resolve) => { finish = resolve; });
+      },
+    }, {
+      slotIds: ["hero-blue", "enemy-red"],
+      signal: controller.signal,
+      resolveUrl: (slot) => {
+        if (slot.slotId === "enemy-red") throw new Error("Failed to resolve path");
+        return slot.adoptedPath;
+      },
+      onSlotSettled: () => { throw new Error("Broken notification"); },
+    });
+    await Promise.resolve();
+    controller.abort();
+    const result = await pending;
+    expect(result.failedSlotIds).toEqual(["hero-blue", "enemy-red"]);
+    expect(loadSignal?.aborted).toBe(true);
+    finish({ scene });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(disposed).toHaveBeenCalledTimes(1);
   });
 });

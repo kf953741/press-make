@@ -641,11 +641,7 @@ def side_for_armature_x(x: float, margin: float = 0.0):
 
 
 def disallowed_side_for_armature_x(x: float, margin: float = 0.0):
-    if x > margin:
-        return "r"
-    if x < -margin:
-        return "l"
-    return None
+    return side_for_armature_x(-x, margin)
 
 
 def build_canonical_humanoid_armature(height, proportions=None):
@@ -799,24 +795,23 @@ def _tokenize_attachment_name(name: str):
     return [tok for tok in re.split(r"[^a-z0-9]+", spaced.lower()) if tok]
 
 
-def classify_rigid_attachment_bone(name: str, bone_names):
+def classify_rigid_attachment_bone(name: str, bone_names, geometry_side=None):
     tokens = _tokenize_attachment_name(name)
     if not tokens or any(tok in BODY_EXCLUDE_TOKENS for tok in tokens):
         return None
+    left = "left" in tokens or "l" in tokens
+    right = "right" in tokens or "r" in tokens
+    side = ("l" if left else "r") if left != right else geometry_side
     for tok in tokens:
         if tok in SHIELD_TOKENS or any(tok.endswith(sfx) and len(tok) > len(sfx) for sfx in SHIELD_SUFFIXES):
-            if "hand_item_l" in bone_names:
-                return "hand_item_l"
-            if "lowerarm_l" in bone_names:
-                return "lowerarm_l"
-            return "hand_l" if "hand_l" in bone_names else None
+            sfx = side or "l"
+            return next((bone for bone in (f"hand_item_{sfx}", f"lowerarm_{sfx}", f"hand_{sfx}") if bone in bone_names), None)
     for tok in tokens:
         if tok in WEAPON_EXCLUDE_TOKENS:
             continue
         if tok in WEAPON_TOKENS or any(tok.endswith(sfx) and len(tok) > len(sfx) for sfx in WEAPON_SUFFIXES):
-            if "hand_item_r" in bone_names:
-                return "hand_item_r"
-            return "hand_r" if "hand_r" in bone_names else None
+            sfx = side or "r"
+            return next((bone for bone in (f"hand_item_{sfx}", f"hand_{sfx}") if bone in bone_names), None)
     return None
 
 
@@ -863,10 +858,6 @@ def _detect_hand_attachment_bone_from_bones(points, bones, height):
     if abs(cx) < torso_x_limit or max_z < min(float(height) * 0.30, hips_z_limit):
         return None
 
-    right_bones = [name for name in ("hand_item_r", "hand_r") if name in bone_segs]
-    right_forearm_bones = [name for name in ("lowerarm_r",) if name in bone_segs]
-    left_hand_bones = [name for name in ("hand_item_l", "hand_l") if name in bone_segs]
-    left_forearm_bones = [name for name in ("lowerarm_l",) if name in bone_segs]
     # Compare against torso/head core rather than leg/foot bones so long handheld weapons whose tip
     # drops near the calf/ankle are never rejected in favor of foot_l/foot_r.
     torso_bones = [name for name in TORSO_HEAD_BONES if name in bone_segs]
@@ -889,23 +880,21 @@ def _detect_hand_attachment_bone_from_bones(points, bones, height):
     threshold = 0.26 * s
     # Facing -Y with +Z up: -X is character's right ("r"), +X is character's left ("l").
     side = side_for_armature_x(cx)
-    if side == "r" and (right_bones or right_forearm_bones):
-        hand_dist = min_dist_to(right_bones) if right_bones else float("inf")
-        arm_dist = min_dist_to(right_forearm_bones) if right_forearm_bones else float("inf")
-        best_right = min(hand_dist, arm_dist)
-        if best_right <= threshold and best_right < torso_dist:
-            if hand_dist <= threshold:
-                return "hand_item_r" if "hand_item_r" in bone_segs else "hand_r"
-            if "lowerarm_r" in bone_segs:
-                return "lowerarm_r"
-    if side == "l" and (left_hand_bones or left_forearm_bones):
-        hand_dist = min_dist_to(left_hand_bones) if left_hand_bones else float("inf")
-        arm_dist = min_dist_to(left_forearm_bones) if left_forearm_bones else float("inf")
-        best_left = min(hand_dist, arm_dist)
-        if best_left <= threshold and best_left < torso_dist:
-            if arm_dist < hand_dist and "lowerarm_l" in bone_segs:
-                return "lowerarm_l"
-            return "hand_item_l" if "hand_item_l" in bone_segs else "lowerarm_l"
+    if side is None:
+        return None
+    cy = sum(p[1] for p in pts) / len(pts)
+    if any(_point_segment_distance((cx, cy, cz), *bone_segs[name]) <= 0.10 * float(height)
+           for name in LEG_FOOT_BONES if name.endswith(f"_{side}") and name in bone_segs):
+        return None
+    hands = [name for name in (f"hand_item_{side}", f"hand_{side}") if name in bone_segs]
+    forearm = f"lowerarm_{side}"
+    hand_dist = min_dist_to(hands)
+    if hand_dist <= threshold and hand_dist < torso_dist:
+        return hands[0]
+    if forearm in bone_segs:
+        arm_dist = min_dist_to([forearm])
+        if arm_dist <= threshold and arm_dist < torso_dist:
+            return forearm
     return None
 
 
@@ -914,7 +903,7 @@ def _detect_hand_attachment_bone_for_points(points, arm_obj, height):
     return _detect_hand_attachment_bone_from_bones(points, bones, height)
 
 
-def classify_fused_hand_protrusions(points, bones, height, proportions=None, excluded_indices=None):
+def classify_fused_hand_protrusions(points, bones, height, proportions=None, excluded_indices=None, bind_rigid=True):
     """Identify lateral hand-extended rigid protrusions on a fused humanoid mesh.
 
     Returns a dict with:
@@ -946,24 +935,18 @@ def classify_fused_hand_protrusions(points, bones, height, proportions=None, exc
         if "calf_r" in bone_segs
         else (bone_segs["calf_l"][0][2] if "calf_l" in bone_segs else p_dict["knee_ratio"] * h)
     )
-    shoulder_z = (
-        bone_segs["upperarm_r"][0][2]
-        if "upperarm_r" in bone_segs
-        else p_dict["shoulder_ratio"] * h
-    )
-
     hand_info = {}
+    leg_segments = {side: [bone_segs[n] for n in LEG_FOOT_BONES if n.endswith(f"_{side}") and n in bone_segs]
+                    for side in ("l", "r")}
     for sfx in ("l", "r"):
         hname = f"hand_{sfx}"
         if hname in bone_segs:
             ha, hb = bone_segs[hname]
             hand_z = min(ha[2], hb[2])
-            hand_x_abs = max(abs(ha[0]), abs(hb[0]))
         else:
             hand_z = hips_z
-            hand_x_abs = leg_outer_x + 0.08 * h
         target = f"hand_item_{sfx}" if f"hand_item_{sfx}" in bone_segs else (hname if hname in bone_segs else None)
-        hand_info[sfx] = (hand_z, hand_x_abs, target)
+        hand_info[sfx] = (hand_z, target)
 
     leg_excluded_indices = set()
     rigid_protrusion_bone = {}
@@ -974,19 +957,24 @@ def classify_fused_hand_protrusions(points, bones, height, proportions=None, exc
         if idx in excluded:
             continue
         px, py, pz = _extract_xyz(raw_pt)
-        if abs(px) <= leg_outer_x:
-            continue
-        leg_excluded_indices.add(idx)
-        sfx = side_for_armature_x(px)
+        sfx = side_for_armature_x(px, leg_outer_x)
         if sfx is None:
             continue
-        hand_z, hand_x_abs, target_bone = hand_info[sfx]
+        # Preserve wide stances and boots. A vertex near an actual leg/foot segment is still limb geometry.
+        if any(_point_segment_distance((px, py, pz), *seg) <= max(leg_r * 1.8, h * 0.07)
+               for seg in leg_segments[sfx]):
+            continue
+        leg_excluded_indices.add(idx)
+        hand_z, target_bone = hand_info[sfx]
         below_hand_waist = pz < min(hips_z, hand_z - 0.04 * h)
-        beyond_hand_tip = abs(px) > max(leg_outer_x, hand_x_abs + 0.04 * h) and pz < shoulder_z
-        if target_bone and (below_hand_waist or beyond_hand_tip):
+        if target_bone and below_hand_waist:
             rigid_protrusion_bone[idx] = target_bone
-        if pz <= knee_z:
+        if target_bone and below_hand_waist and pz <= knee_z:
             deep_protrusion_by_side[sfx].append(pz)
+
+    # Only bind an extended cluster rigidly. Isolated garment/limb vertices keep deform weights.
+    rigid_protrusion_bone = {idx: target for idx, target in rigid_protrusion_bone.items()
+                             if bind_rigid and len(deep_protrusion_by_side[target[-1]]) >= 3}
 
     auto_rig_warning = None
     min_cluster_verts = max(6, int(total_verts * 0.004))
@@ -1066,7 +1054,7 @@ def assign_rigid_bone_weights(mesh_obj, arm_obj, bone_name):
     _bake_mesh_to_armature(mesh_obj, arm_obj)
 
 
-def smooth_vertex_weights(mesh_obj, vertex_weights, excluded_indices, iterations=2, factor=0.45):
+def smooth_vertex_weights(mesh_obj, vertex_weights, excluded_indices, bone_allowed, iterations=2, factor=0.45):
     n = len(mesh_obj.data.vertices)
     if n == 0 or iterations <= 0:
         return vertex_weights
@@ -1095,6 +1083,8 @@ def smooth_vertex_weights(mesh_obj, vertex_weights, excluded_indices, iterations
                 if not n_map:
                     continue
                 for bname, weight in n_map.items():
+                    if not bone_allowed(idx, bname):
+                        continue
                     accum[bname] = accum.get(bname, 0.0) + weight * factor * inv_n
             top = sorted(accum.items(), key=lambda kv: kv[1], reverse=True)[:4]
             top = [(name, w) for name, w in top if w > 1e-4]
@@ -1143,6 +1133,10 @@ def assign_segment_weights(
     deform_bones = [b for b in arm_obj.data.bones if b.name != "root" and b.name not in RIGID_SOCKET_BONES]
     if not deform_bones:
         deform_bones = [b for b in arm_obj.data.bones if b.name != "root"]
+    if not mesh_obj.data.vertices:
+        return []
+    if not deform_bones:
+        raise ValueError("Cannot weight a humanoid mesh without deform bones")
 
     p_dict = dict(default_humanoid_proportions(height))
     if proportions:
@@ -1174,6 +1168,7 @@ def assign_segment_weights(
         height=height,
         proportions=p_dict,
         excluded_indices=rigid_vertex_bone.keys(),
+        bind_rigid=detect_detached_rigid,
     )
     leg_excluded_indices = protrusion_info["leg_excluded_indices"]
     for v_idx, target_bone in protrusion_info["rigid_protrusion_bone"].items():
@@ -1190,6 +1185,11 @@ def assign_segment_weights(
         segs.append((b.name, a, b_tail, sigma, side_tag))
 
     side_margin = 0.015 * max(1e-4, float(height))
+    def bone_allowed(idx, bname):
+        disallowed_side = disallowed_side_for_armature_x(arm_points[idx].x, side_margin)
+        return (disallowed_side is None or not bname.endswith(f"_{disallowed_side}")) and (
+            idx not in leg_excluded_indices or bname not in LEG_FOOT_BONES)
+
     vertex_weights = {}
     for idx, p in enumerate(arm_points):
         if idx in rigid_vertex_bone:
@@ -1212,23 +1212,23 @@ def assign_segment_weights(
                 dist = _point_segment_distance(p, a, b_tail)
                 scored.append((dist, sigma, bname))
         if not scored:
-            for bname, a, b_tail, sigma, _ in segs:
-                dist = _point_segment_distance(p, a, b_tail)
-                scored.append((dist, sigma, bname))
+            raise ValueError("Cannot weight a protrusion without non-leg deform bones")
         scored.sort(key=lambda item: (item[0], item[2]))
         nearest_dist = scored[0][0]
         top = [
             (math.exp(-((dist - nearest_dist) / sigma) ** 2), name)
             for dist, sigma, name in scored[:4]
         ]
-        total = sum(w for w, _ in top) or 1.0
-        vertex_weights[idx] = {bname: w / total for w, bname in top if w / total > 1e-4}
+        kept = [(w, bname) for w, bname in top if w > 1e-4]
+        total = sum(w for w, _ in kept)
+        vertex_weights[idx] = {bname: w / total for w, bname in kept}
 
     if smooth_weights:
         vertex_weights = smooth_vertex_weights(
             mesh_obj,
             vertex_weights,
             set(rigid_vertex_bone.keys()),
+            bone_allowed,
             iterations=2,
             factor=0.45,
         )
@@ -2310,7 +2310,7 @@ def main():
     rigid_attachment_records = []
     auto_rig_warnings = []
     if not armatures and role == "humanoid_actor" and auto_rig:
-        canonical_hint_names = {"hand_item_l", "hand_item_r", "lowerarm_l", "hand_l", "hand_r"}
+        canonical_hint_names = set(RIGID_SOCKET_BONES) | {"lowerarm_l", "lowerarm_r", "hand_l", "hand_r"}
         body_points = []
         for m in meshes:
             if rigid_attachments and len(meshes) > 1 and (
@@ -2342,11 +2342,13 @@ def main():
                     if len(pts) >= total_scene_verts * 0.70 and span_z >= target_height * 0.80:
                         is_full_body = True
                 if not is_full_body:
-                    rigid_bone = classify_rigid_attachment_bone(m.name, bone_names) or classify_rigid_attachment_bone(
-                        m.data.name, bone_names
+                    inferred_bone = _detect_hand_attachment_bone_for_points(pts, arm_obj, target_height)
+                    side = inferred_bone[-1] if inferred_bone else None
+                    rigid_bone = classify_rigid_attachment_bone(m.name, bone_names, side) or classify_rigid_attachment_bone(
+                        m.data.name, bone_names, side
                     )
                     if rigid_bone is None and 4 <= len(pts) < total_scene_verts * 0.45:
-                        rigid_bone = _detect_hand_attachment_bone_for_points(pts, arm_obj, target_height)
+                        rigid_bone = inferred_bone
             if rigid_bone:
                 assign_rigid_bone_weights(m, arm_obj, rigid_bone)
                 rigid_attachment_records.append({"meshName": m.name, "bone": rigid_bone})

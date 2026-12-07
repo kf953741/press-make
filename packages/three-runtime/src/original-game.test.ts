@@ -10,6 +10,7 @@ import {
   createTactileMaterialCraftCapability,
   createThreeGameShell,
   getActiveSceneProbe,
+  loadActorWithContract,
   markStageSelectable,
   resolveShellOptionsFromLookSpec,
   resolveWebGlLookPreset,
@@ -1479,6 +1480,48 @@ describe("createOriginalThreeGame", () => {
       stalled.dispose();
       vi.useRealTimers();
     }
+  });
+
+  it("settles readiness after a throwing thenable and aborts outstanding assets on dispose", async () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer();
+    const options = { container: env.container, title: "Asset readiness", shellOptions: { renderer, registerProbe: false } };
+    const rejecting = createOriginalThreeGame({
+      ...options,
+      awaitAssetsReady: () => Object.defineProperty({}, "then", {
+        get() { throw new Error("Broken asset thenable"); },
+      }) as Promise<void>,
+    });
+    try {
+      await rejecting.assetsReady;
+      expect(rejecting.isReady()).toBe(true);
+    } finally {
+      rejecting.dispose();
+    }
+    let signal: AbortSignal | undefined;
+    const pending = createOriginalThreeGame({
+      ...options,
+      awaitAssetsReady: (_ctx, assetSignal) => {
+        signal = assetSignal;
+        return new Promise<void>(() => {});
+      },
+    });
+    pending.dispose();
+    await pending.assetsReady;
+    expect(signal?.aborted).toBe(true);
+    expect(pending.isReady()).toBe(false);
+  });
+
+  it("resolves a disposed actor load while its fetch is still pending", async () => {
+    createMockBrowserEnv();
+    const fetchModel = vi.fn< typeof fetch >(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", fetchModel);
+    const onReady = vi.fn();
+    const actor = loadActorWithContract({ glbUrl: "./assets/hero.glb", onReady });
+    actor.dispose();
+    expect(await actor.ready).toMatchObject({ status: "fallback" });
+    expect(fetchModel.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(onReady).not.toHaveBeenCalled();
   });
 
   it("excludes visible=false subtrees (including invisible ancestors) and userData.ignoreBounds=true VFX from Box3 and screenBounds (P0-1)", () => {

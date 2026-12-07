@@ -62,7 +62,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss] = await Promise.all([
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss, workshopCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -80,6 +80,7 @@ beforeAll(async () => {
     readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
     readFile(new URL("creator-craft/creator-craft.css", DIST)),
     readFile(new URL("slot-adoption/slot-adoption.css", DIST)),
+    readFile(new URL("workshop/workshop-3d.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -95,6 +96,7 @@ beforeAll(async () => {
     "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
     "/creator-craft/creator-craft.css": creatorCraftCss,
     "/slot-adoption/slot-adoption.css": slotAdoptionCss,
+    "/workshop/workshop-3d.css": workshopCss,
   };
 });
 
