@@ -8,6 +8,10 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { computeVisibleObjectBounds } from "../manifest-model-loader.js";
 import {
+  M_FS,
+  NOISE_TYPES,
+  R_FS,
+  R_VS,
   VFX_PALETTES,
   VFX_PALETTE_IDS,
   VFX_PRESET_IDS,
@@ -18,6 +22,7 @@ import {
   listVfxPresets,
   makeRampTexture,
   rng,
+  spikesGeo,
   type VfxPresetId,
   type VfxScreenCue,
 } from "./index.js";
@@ -500,6 +505,118 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     expect(spies.length).toBeGreaterThan(10);
     for (const spy of spies) {
       expect(spy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("supports daylight high-contrast mode (default) and dark mode with premultiplied dual-blend uniforms and pooled overrides", () => {
+    const scene = new THREE.Scene();
+    const daylightMgr = createVfxLabManager(scene, {
+      contrastBoost: 1.35,
+      darkRim: 1.2,
+    });
+    const hDay = daylightMgr.spawn("crescent-slash", { startTime: 0 });
+    daylightMgr.update(0.3);
+
+    for (const child of hDay.root.children) {
+      const mat = (child as THREE.Mesh).material as THREE.ShaderMaterial;
+      expect(mat.premultipliedAlpha).toBe(true);
+      expect(mat.blending).toBe(THREE.CustomBlending);
+      expect(mat.blendSrc).toBe(THREE.OneFactor);
+      expect(mat.blendDst).toBe(THREE.OneMinusSrcAlphaFactor);
+      expect(mat.uniforms.uDaylight?.value).toBe(1);
+      expect(mat.uniforms.uContrastBoost?.value).toBeCloseTo(1.35, 5);
+      expect(mat.uniforms.uDarkRim?.value).toBeCloseTo(1.2, 5);
+    }
+
+    // Recycle into pool and respawn with per-spawn dark override without reallocating
+    const pooledMeshRef = hDay.root.children[0]!;
+    hDay.stop();
+    const hDarkOverride = daylightMgr.spawn("crescent-slash", {
+      startTime: 0,
+      surfaceMode: "dark",
+    });
+    daylightMgr.update(0.3);
+    expect(hDarkOverride.root.children[0]).toBe(pooledMeshRef);
+    for (const child of hDarkOverride.root.children) {
+      const mat = (child as THREE.Mesh).material as THREE.ShaderMaterial;
+      expect(mat.uniforms.uDaylight?.value).toBe(0);
+      expect(mat.uniforms.uDarkRim?.value).toBe(0);
+    }
+    daylightMgr.dispose();
+
+    // Manager configured in dark mode with out-of-range contrastBoost/darkRim clamping
+    const darkMgr = createVfxLabManager(scene, {
+      surfaceMode: "dark",
+      contrastBoost: 99,
+      darkRim: -5,
+    });
+    const hDark = darkMgr.spawn("flame-pillar", { startTime: 0 });
+    darkMgr.update(0.6);
+    for (const child of hDark.root.children) {
+      const mat = (child as THREE.Mesh).material as THREE.ShaderMaterial;
+      expect(mat.uniforms.uDaylight?.value).toBe(0);
+      expect(mat.uniforms.uContrastBoost?.value).toBe(2);
+      expect(mat.uniforms.uDarkRim?.value).toBe(0);
+    }
+    darkMgr.dispose();
+  });
+
+  it("guards against solid white rectangle artifacts, uses hex honeycomb on hex-barrier, and outlines spikes cleanly", () => {
+    // 1. Travel ribbons on dash/slash presets must taper cleanly from 0 at their leading edge (no blunt rectangular slab)
+    for (const presetId of ["dash-trail", "speed-rush", "crescent-slash", "triple-slash", "ink-slash"] as const) {
+      const preset = getVfxPreset(presetId);
+      const travelRibbons = preset.layers.filter((l) => l.type === "ribbon" && l.mode === "travel");
+      expect(travelRibbons.length, `${presetId} travel ribbons`).toBeGreaterThan(0);
+      for (const r of travelRibbons) {
+        if (r.type !== "ribbon") continue;
+        expect(evalCurve(r.sizeCurve, 0), `${presetId}:${r.name} head taper`).toBeCloseTo(0, 3);
+      }
+    }
+
+    // 2. Ribbon and mesh shaders guard collapsed spans, open-ribbon caps, unmasked planes, and spike edges
+    expect(R_VS).toContain("vSpan");
+    expect(R_FS).toContain("endMask");
+    expect(M_FS).toContain("uPlaneMask");
+    expect(M_FS).toContain("uSpikeMask");
+
+    // 3. spikesGeo encodes strict interior [k+0.02, k+0.98] per-spike UVs for crisp dark contour outlines
+    const geo = spikesGeo(8, 0.1, 1, false);
+    const uvAttr = geo.getAttribute("uv") as THREE.BufferAttribute;
+    expect(uvAttr.count).toBeGreaterThan(0);
+    for (let i = 0; i < uvAttr.count; i += 3) {
+      const u0 = uvAttr.getX(i);
+      const u1 = uvAttr.getX(i + 1);
+      const u2 = uvAttr.getX(i + 2);
+      const k = Math.floor(u0);
+      expect(u0 - k).toBeCloseTo(0.02, 5);
+      expect(u1 - k).toBeCloseTo(0.98, 5);
+      expect(u2 - k).toBeCloseTo(0.5, 5);
+    }
+    geo.dispose();
+
+    // 4. hex-barrier uses seamless periodic hexagonal honeycomb noise ("hex"), not Voronoi blobs ("cells")
+    const hexPreset = getVfxPreset("hex-barrier");
+    const hexShell = hexPreset.layers.find((l) => l.type === "mesh" && l.name === "Hex shell");
+    expect(hexShell?.type).toBe("mesh");
+    if (hexShell?.type === "mesh") {
+      expect(hexShell.noise).toBe("hex");
+    }
+    expect(NOISE_TYPES.indexOf("hex")).toBe(9);
+
+    // 5. thunder-strike pairs an electric outer aura bolt with the core jagged bolt
+    const thunder = getVfxPreset("thunder-strike");
+    expect(thunder.layers.some((l) => l.type === "ribbon" && l.name === "Bolt aura")).toBe(true);
+    expect(thunder.layers.some((l) => l.type === "ribbon" && l.name === "Main bolt")).toBe(true);
+
+    // 6. Achromatic manga layers declare ink/comic daylightRole so bright scenes never wash to flat white
+    for (const presetId of ["manga-impact", "ink-slash", "speed-rush"] as const) {
+      const preset = getVfxPreset(presetId);
+      const tagged = preset.layers.filter(
+        (l) =>
+          (l.type === "mesh" || l.type === "ribbon" || l.type === "particles") &&
+          (l.daylightRole === "comic" || l.daylightRole === "ink"),
+      );
+      expect(tagged.length, `${presetId} daylightRole`).toBeGreaterThan(0);
     }
   });
 });

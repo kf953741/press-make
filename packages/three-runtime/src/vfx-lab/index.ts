@@ -29,6 +29,7 @@ export {
   VFX_PRESET_IDS,
   type VfxBaseLayerSpec,
   type VfxCurvePoint,
+  type VfxDaylightRole,
   type VfxEaseName,
   type VfxGradMapMode,
   type VfxGradientStop,
@@ -63,6 +64,7 @@ export {
   type VfxSpawnOptions,
   type VfxSpriteShape,
   type VfxSurfaceLayerProps,
+  type VfxSurfaceMode,
   type VfxVec2Tuple,
   type VfxVec3Like,
   type VfxVec3Tuple,
@@ -94,6 +96,7 @@ export { PATH_SAMPLES, PathData } from "./path-data.js";
 export { G_NOISE, G_PATH, G_SURF, G_TONE, M_FS, M_VS, P_FS, P_VS, R_FS, R_VS } from "./shaders.js";
 
 export {
+  DAYLIGHT_ROLES,
   FACES,
   GRAD_MAPS,
   MeshFX,
@@ -107,6 +110,7 @@ export {
   surfGeo,
   type SpatialFxLayer,
   type VfxLayerContext,
+  type VfxSurfaceRenderState,
 } from "./layers.js";
 
 export {

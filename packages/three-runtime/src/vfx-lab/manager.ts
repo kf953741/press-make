@@ -5,7 +5,14 @@
  */
 
 import * as THREE from "three";
-import { MeshFX, ParticleFX, RibbonFX, type SpatialFxLayer, type VfxLayerContext } from "./layers.js";
+import {
+  MeshFX,
+  ParticleFX,
+  RibbonFX,
+  type SpatialFxLayer,
+  type VfxLayerContext,
+  type VfxSurfaceRenderState,
+} from "./layers.js";
 import { clamp, evalCurve, hexToRgb, paletteCacheKey, recolorLayers } from "./math.js";
 import { PathData } from "./path-data.js";
 import { getVfxPreset } from "./presets.js";
@@ -26,6 +33,7 @@ import {
   type VfxScreenCue,
   type VfxScreenLayerSpec,
   type VfxSpawnOptions,
+  type VfxSurfaceMode,
   type VfxVec3Like,
 } from "./types.js";
 
@@ -53,6 +61,7 @@ interface ActiveVfxInstance {
   readonly durationScale: number;
   readonly loop: boolean;
   readonly intensityScale: number;
+  readonly surface: VfxSurfaceRenderState;
   resources: PooledVfxResources | undefined;
   particles: number;
   onScreenCue: ((cue: VfxScreenCue) => void) | undefined;
@@ -88,6 +97,20 @@ function applyScale(target: THREE.Object3D, scale: number | VfxVec3Like): void {
   }
 }
 
+function resolveSurfaceState(
+  mode: VfxSurfaceMode,
+  contrastBoostInput: number | undefined,
+  darkRimInput: number | undefined,
+): VfxSurfaceRenderState {
+  const daylight = mode === "dark" ? 0 : 1;
+  const rawContrast = contrastBoostInput ?? 1.0;
+  const contrastBoost = Number.isFinite(rawContrast) ? clamp(rawContrast, 0.5, 2.0) : 1.0;
+  const defaultRim = daylight > 0.5 ? 1.0 : 0.0;
+  const rawRim = darkRimInput ?? defaultRim;
+  const darkRim = Number.isFinite(rawRim) ? clamp(rawRim, 0.0, 2.0) : defaultRim;
+  return { daylight, contrastBoost, darkRim };
+}
+
 export function createVfxLabManager(
   scene: THREE.Scene,
   options?: VfxLabManagerOptions,
@@ -98,6 +121,12 @@ export function createVfxLabManager(
     : DEFAULT_MAX_ACTIVE_INSTANCES;
   const managerIntensityScale = options?.intensityScale ?? 1.0;
   const toneCompress = options?.toneCompress === false ? 0 : 1;
+  const managerSurfaceMode: VfxSurfaceMode = options?.surfaceMode === "dark" ? "dark" : "daylight";
+  const managerSurface = resolveSurfaceState(
+    managerSurfaceMode,
+    options?.contrastBoost,
+    options?.darkRim,
+  );
   const baseRenderOrder = options?.baseRenderOrder ?? DEFAULT_BASE_RENDER_ORDER;
   const managerOnScreenCue = options?.onScreenCue;
 
@@ -156,6 +185,7 @@ export function createVfxLabManager(
       up,
       qx90,
       toneCompress,
+      surface: managerSurface,
     };
 
     const spatialLayers: BoundSpatialLayer[] = [];
@@ -282,11 +312,16 @@ export function createVfxLabManager(
     let particles = 0;
     for (const bound of resources.spatialLayers) {
       if (bound.fx.type === "particles") {
-        particles += bound.fx.update(bound.layer as VfxParticleLayerSpec, localTime, inst.intensityScale);
+        particles += bound.fx.update(
+          bound.layer as VfxParticleLayerSpec,
+          localTime,
+          inst.intensityScale,
+          inst.surface,
+        );
       } else if (bound.fx.type === "ribbon") {
-        bound.fx.update(bound.layer as VfxRibbonLayerSpec, localTime, inst.intensityScale);
+        bound.fx.update(bound.layer as VfxRibbonLayerSpec, localTime, inst.intensityScale, inst.surface);
       } else {
-        bound.fx.update(bound.layer as VfxMeshLayerSpec, localTime, inst.intensityScale);
+        bound.fx.update(bound.layer as VfxMeshLayerSpec, localTime, inst.intensityScale, inst.surface);
       }
     }
     const visibleParticles = inst.root.visible ? particles : 0;
@@ -433,6 +468,17 @@ export function createVfxLabManager(
 
     const startTime = spawnOpts?.startTime ?? lastSimTime;
     const durationScale = spawnOpts?.durationScale ?? 1;
+    const spawnSurfaceMode = spawnOpts?.surfaceMode ?? managerSurfaceMode;
+    const spawnSurface =
+      spawnOpts?.surfaceMode !== undefined ||
+      spawnOpts?.contrastBoost !== undefined ||
+      spawnOpts?.darkRim !== undefined
+        ? resolveSurfaceState(
+            spawnSurfaceMode,
+            spawnOpts?.contrastBoost ?? (spawnSurfaceMode === managerSurfaceMode ? managerSurface.contrastBoost : undefined),
+            spawnOpts?.darkRim ?? (spawnSurfaceMode === managerSurfaceMode ? managerSurface.darkRim : undefined),
+          )
+        : managerSurface;
     const inst: ActiveVfxInstance = {
       root: instanceRoot,
       instanceId: ++nextInstanceId,
@@ -440,6 +486,7 @@ export function createVfxLabManager(
       durationScale: Number.isFinite(durationScale) ? Math.max(0.05, durationScale) : 1,
       loop: Boolean(spawnOpts?.loop),
       intensityScale: (spawnOpts?.intensityScale ?? 1) * managerIntensityScale,
+      surface: spawnSurface,
       resources,
       particles: 0,
       onScreenCue: spawnOpts?.onScreenCue,

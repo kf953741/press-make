@@ -55,6 +55,9 @@ import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";
 
 const vfx = createVfxLabManager(ctx.scene, {
   maxActiveInstances: 32,
+  surfaceMode: "daylight", // default: premultiplied dual-blend + dark rim for bright sunlit arenas ("dark" for night/noir)
+  contrastBoost: 1.0, // optional 0.5..2.0 daylight saturation/depth boost
+  darkRim: 1.0, // optional 0.0..2.0 daylight dark contour rim strength
   warmup: ["crescent-slash", "flame-pillar", "frost-nova"],
   onScreenCue(cue) {
     // Optional: route cue.shakeAmp / cue.flashAmount to combatJuice without hijacking the camera
@@ -72,7 +75,7 @@ vfx.dispose();
 
 - **26 built-in `VfxPresetId` recipes**: `"arcane-comet"`, `"crescent-slash"`, `"flame-pillar"`, `"thunder-strike"`, `"mending-aura"`, `"toon-blast"`, `"rift-portal"`, `"spiral-ward"`, `"frost-nova"`, `"nova-beam"`, `"meteor-strike"`, `"petal-storm"`, `"holy-smite"`, `"hex-barrier"`, `"toxic-cloud"`, `"triple-slash"`, `"level-up"`, `"black-hole"`, `"dash-trail"`, `"tidal-geyser"`, `"manga-impact"`, `"speed-rush"`, `"menace-aura"`, `"ink-slash"`, `"fury-mark"`, `"heart-flutter"`.
 - **10 one-click recolor `VfxPaletteId` palettes** (or pass a custom hex array like `["#1a0033", "#a855f7", "#fff0ff"]`): `"blood"`, `"ember"`, `"gold"`, `"toxic"`, `"jade"`, `"frost"`, `"azure"`, `"arcane"`, `"rose"`, `"ash"`.
-- Supports `attachTo?: THREE.Object3D`, `durationScale`, `loop`, and `startTime`. On overflow the oldest effect detaches and its render resources return to the pool. PressMake's bounds helpers skip VFX nodes via `userData.ignoreBounds = true`.
+- Supports `attachTo?: THREE.Object3D`, `durationScale`, `loop`, `startTime`, and per-spawn `surfaceMode` / `contrastBoost` / `darkRim` overrides. On overflow the oldest effect detaches and its render resources return to the pool. PressMake's bounds helpers skip VFX nodes via `userData.ignoreBounds = true`.
 
 ## 4. Actors, Animation Graph & Humanoid IK
 

@@ -73,15 +73,78 @@ float voroP(vec2 p, float per) {
 
 export const G_TONE = /* glsl */ `
 uniform float uToneCompress;
+uniform float uDaylight;
+uniform float uContrastBoost;
+uniform float uDarkRim;
+uniform float uDaylightRole;
 vec3 vfxToneMap(vec3 c) {
   if (uToneCompress <= 0.001) return c;
   float m = max(c.r, max(c.g, c.b));
   if (m <= 1e-4) return c;
-  const float k = 0.68;
-  float mm = m < k ? m : k + (1.0 - exp(-(m - k) / (1.0 - k))) * (1.0 - k);
+  float k = mix(0.68, 0.84, uDaylight);
+  float mm = m < k ? m : k + (1.0 - exp(-(m - k) / max(0.05, 1.0 - k))) * (1.0 - k);
   vec3 tc = c * (mm / m);
-  tc = mix(tc, vec3(mm), smoothstep(2.2, 7.5, m) * 0.38);
+  float desat = smoothstep(2.2, 7.5, m) * 0.38 * (1.0 - 0.85 * uDaylight);
+  tc = mix(tc, vec3(mm), desat);
   return mix(c, tc, uToneCompress);
+}
+vec3 vfxDaylightGrade(vec3 c, float coreMask, float role) {
+  if (uDaylight <= 0.001) return c;
+  float lum = dot(c, vec3(0.299, 0.587, 0.114));
+  float cMax = max(c.r, max(c.g, c.b));
+  float cMin = min(c.r, min(c.g, c.b));
+  float sat = (cMax - cMin) / max(cMax, 1e-4);
+
+  // Ink role: achromatic white strokes convert to rich sumi-e obsidian ink on sunlit backgrounds.
+  if (role > 1.5 && role < 2.5 && sat < 0.14 && lum > 0.55) {
+    vec3 ink = mix(vec3(0.05, 0.045, 0.09), vec3(0.16, 0.17, 0.25), coreMask);
+    return mix(c, ink, uDaylight);
+  }
+
+  // Comic-outline role: keep bright comic ivory/white core (bold dark ink rim frames it).
+  if (role > 2.5 && role < 3.5 && sat < 0.14 && lum > 0.65) {
+    vec3 comic = mix(vec3(0.94, 0.91, 0.82), vec3(1.0, 0.98, 0.92), coreMask);
+    return mix(c, comic, uDaylight);
+  }
+
+  float boost = clamp(uContrastBoost, 0.5, 2.0);
+  // 1. Deepen mid/pastel luminance so pale stops stop blending into bright stone.
+  float deepenPow = mix(1.0, 1.0 + 0.58 * boost, uDaylight * (1.0 - coreMask * 0.62));
+  vec3 graded = pow(max(c, vec3(0.0)), vec3(deepenPow));
+
+  // 2. Boost chroma around luminance to turn pastels into vivid jewel tones.
+  float gLum = dot(graded, vec3(0.299, 0.587, 0.114));
+  float satBoost = mix(1.0, 1.0 + 0.78 * boost, uDaylight * (1.0 - coreMask * 0.48));
+  graded = max(vec3(0.0), mix(vec3(gLum), graded, satBoost));
+
+  // 3. Anchor high-luminance pastels by subtracting milky white floor outside the core.
+  float pastelAmt = smoothstep(0.52, 0.92, lum) * smoothstep(0.06, 0.22, sat) * (1.0 - coreMask * 0.78);
+  float gMin = min(graded.r, min(graded.g, graded.b));
+  graded = max(vec3(0.0), graded - vec3(gMin * 0.55 * pastelAmt * uDaylight));
+
+  return mix(c, graded, uDaylight);
+}
+vec3 vfxDaylightRimColor(vec3 c, float role) {
+  // Deep saturated shadow of the layer's own hue; comic/white layers anchor to obsidian ink.
+  vec3 rim = c * c * 0.22;
+  float rLum = dot(rim, vec3(0.299, 0.587, 0.114));
+  float inkMix = (role > 2.5 && role < 3.5) ? 0.92 : smoothstep(0.07, 0.20, rLum);
+  return mix(rim, vec3(0.045, 0.042, 0.085), inkMix);
+}
+float vfxDaylightIntensity(float intensity) {
+  float safeI = max(0.0, intensity);
+  if (safeI < 0.72) return safeI * 1.15;
+  return min(1.58, 0.82 + 0.30 * log2(1.0 + safeI));
+}
+float vfxDualBlendAdditive(float baseAdd, float coreMask, float rimBand, float role) {
+  if (uDaylight <= 0.001) return baseAdd;
+  if (role > 1.5 && role < 2.5) return mix(baseAdd, 0.0, uDaylight);
+  if (role > 3.5) return mix(baseAdd, baseAdd * 0.20, uDaylight);
+  float bodyCap = (role > 0.5 && role < 1.5) ? 0.24 : 0.12;
+  float coreBoost = (role > 0.5 && role < 1.5) ? 0.50 : 0.34;
+  float dayAdd = baseAdd * mix(bodyCap, bodyCap + coreBoost, coreMask * (1.0 - rimBand));
+  dayAdd *= (1.0 - rimBand * 0.96);
+  return mix(baseAdd, clamp(dayAdd, 0.0, 0.76), uDaylight);
 }
 `;
 
@@ -125,6 +188,24 @@ float sigil(vec2 q) {
   s = max(s, (1.0 - smoothstep(0.0, 0.02, abs(th2 * r))) * step(0.2, r) * step(r, 0.47) * 0.8);
   return s;
 }
+float hexGrid(vec2 q, float per) {
+  // Seamless periodic pointy-top hexagonal honeycomb grid (horizontal period = per).
+  vec2 s = vec2(1.0, 1.7320508);
+  vec2 h = s * 0.5;
+  vec2 a = mod(q, s) - h;
+  vec2 b = mod(q - h, s) - h;
+  vec2 gv = dot(a, a) < dot(b, b) ? a : b;
+  vec2 cellId = floor((q - gv) / s + 0.5);
+  cellId.x = mod(cellId.x, max(1.0, per));
+  vec2 ap = abs(gv);
+  float hexDist = max(dot(ap, vec2(0.5, 0.8660254)), ap.x);
+  float edgeDist = max(0.0, 0.5 - hexDist);
+  float lineW = clamp(0.115 / max(0.5, uContrast * 0.55), 0.05, 0.145);
+  float border = 1.0 - smoothstep(lineW * 0.32, lineW, edgeDist);
+  float pulse = 0.5 + 0.5 * sin(uTime * 2.4 + h21(cellId + 5.1) * 6.2831853);
+  float panel = (1.0 - border) * (0.07 + 0.14 * pulse);
+  return clamp(max(border, panel), 0.0, 1.0);
+}
 float pattern(vec2 q) {
   if (uNoiseType == 0) {
     float n = fbmP(q, uPer);
@@ -161,6 +242,7 @@ float pattern(vec2 q) {
     gTexCol = t.rgb;
     return (uTexLuma > 0.5 ? dot(t.rgb, vec3(0.299, 0.587, 0.114)) : 1.0) * t.a;
   }
+  if (uNoiseType == 9) return hexGrid(q, uPer);
   return 1.0;
 }
 vec4 stylize(vec2 uv, float mask, float dissolve, float lifeCoord) {
@@ -181,13 +263,39 @@ vec4 stylize(vec2 uv, float mask, float dissolve, float lifeCoord) {
   if (uNoiseType == 8 && uTexColor > 0.5) col *= gTexCol;
   float ga = texture2D(uRamp, vec2(clamp(lifeCoord, 0.01, 0.99), 0.25)).a;
   float edge = 1.0 - smoothstep(thr + uSoft, thr + uSoft + uEdgeW + 0.0001, v);
-  col *= 1.0 + uEdgeBoost * edge;
-  float core = smoothstep(uCoreThr, uCoreThr + max(uSoft, 0.015), vr);
-  col = mix(col, vec3(1.0), core * uCore);
+  col *= 1.0 + uEdgeBoost * edge * mix(1.0, 0.45, uDaylight);
+
+  // Tight luminous core in daylight mode prevents large whitewashed patches while keeping core-role filaments electric.
+  float dayCoreFloor = (uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.46 : 0.62;
+  float dCoreThr = mix(uCoreThr, max(uCoreThr, dayCoreFloor), uDaylight);
+  float core = smoothstep(dCoreThr, min(0.995, dCoreThr + max(uSoft * 1.4, 0.06)), vr);
+  col = vfxDaylightGrade(col, core, uDaylightRole);
+  vec3 rimCol = vfxDaylightRimColor(col, uDaylightRole);
+
+  // Dark contrast/ink rim around silhouette edges (skip translucent shell glow; tighten on core filaments).
+  float rimWidth = (uDaylightRole > 2.5 && uDaylightRole < 3.5)
+    ? 0.32
+    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.16 : 0.22);
+  float rimBand = uDaylightRole > 3.5 ? 0.0 : (1.0 - smoothstep(0.01, rimWidth, vr));
+  float rimGain = (uDaylightRole > 2.5 && uDaylightRole < 3.5)
+    ? 1.12
+    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.72 : 0.85);
+  float rimAmt = clamp(rimBand * uDarkRim * rimGain * uDaylight, 0.0, 0.92);
+
+  vec3 coreTint = mix(vec3(1.0), clamp(col * 0.42 + vec3(0.75), vec3(0.0), vec3(1.0)), 0.28 * uDaylight);
+  float coreMult = mix(1.0, (uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.94 : 0.68, uDaylight);
+  if (uDaylightRole > 1.5 && uDaylightRole < 2.5) coreMult *= (1.0 - 0.75 * uDaylight);
+  col = mix(col, coreTint, core * uCore * coreMult);
+  col = mix(col, rimCol, rimAmt);
+
   a *= ga * uAlpha;
   if (a <= 0.0005) discard;
-  vec3 outCol = vfxToneMap(col * uIntensity);
-  return vec4(outCol * a, a * (1.0 - uAdditive));
+  float effInt = mix(uIntensity, vfxDaylightIntensity(uIntensity), uDaylight);
+  vec3 outCol = vfxToneMap(col * effInt);
+  float effAdditive = vfxDualBlendAdditive(uAdditive, core, rimBand, uDaylightRole);
+  float dayAlpha = clamp(a * mix(1.0, 1.0 + 0.26 * uAdditive + 0.24 * rimAmt, uDaylight), 0.0, 1.0);
+  if (uDaylightRole > 3.5) dayAlpha = clamp(a * mix(1.0, 0.82, uDaylight), 0.0, 1.0);
+  return vec4(outCol * dayAlpha, dayAlpha * (1.0 - effAdditive));
 }
 `;
 
@@ -357,7 +465,8 @@ void main() {
     float fr = uFlipFps > 0.0 ? mod(floor(uTime * uFlipFps + vSeed.x * nf), nf) : min(floor(vT * nf), nf - 1.0);
     vec2 tuv = (vec2(mod(fr, uFlip.x), uFlip.y - 1.0 - floor(fr / uFlip.x)) + (p * 0.5 + 0.5)) / uFlip;
     vec4 t = texture2D(uTex, tuv);
-    a = t.a * (uTexLuma > 0.5 ? dot(t.rgb, vec3(0.299, 0.587, 0.114)) : 1.0);
+    float imgBox = 1.0 - smoothstep(0.84, 1.0, max(abs(p.x), abs(p.y)));
+    a = t.a * imgBox * (uTexLuma > 0.5 ? dot(t.rgb, vec3(0.299, 0.587, 0.114)) : 1.0);
     tcol = t.rgb;
     d = 0.3 - a;
   }
@@ -378,13 +487,38 @@ void main() {
     float sh = smoothstep(-0.06, 0.06, dot(p, vec2(-0.45, 0.6)) + (fbmP(p * 1.8 + vSeed.xy * 31.0, 64.0) - 0.5) * 0.7 + 0.12);
     col *= mix(1.0 - uShade, 1.0, sh);
   }
-  float core = 1.0 - smoothstep(-0.03, 0.03, d + 0.38);
-  col = mix(col, vec3(1.0), core * uCore);
+
+  float dCoreOff = mix(0.38, 0.48, uDaylight);
+  float core = 1.0 - smoothstep(-0.04, 0.04, d + dCoreOff);
+  col = vfxDaylightGrade(col, core, uDaylightRole);
+  vec3 rimCol = vfxDaylightRimColor(col, uDaylightRole);
+
+  float rimBand = 0.0;
+  if (uShape == 0) {
+    rimBand = smoothstep(0.28, 0.78, r) * 0.42;
+  } else if (uShape == 5) {
+    rimBand = smoothstep(-0.14, 0.03, d) * 0.40;
+  } else {
+    float pRimW = (uDaylightRole > 2.5 && uDaylightRole < 3.5) ? 0.24 : 0.16;
+    rimBand = smoothstep(-pRimW, 0.03, d);
+  }
+  float rimGain = (uDaylightRole > 2.5 && uDaylightRole < 3.5) ? 1.15 : 0.82;
+  float rimAmt = clamp(rimBand * uDarkRim * rimGain * uDaylight, 0.0, 0.92);
+
+  vec3 coreTint = mix(vec3(1.0), clamp(col * 0.45 + vec3(0.72), vec3(0.0), vec3(1.0)), 0.32 * uDaylight);
+  float coreMult = mix(1.0, (uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.86 : 0.65, uDaylight);
+  if (uDaylightRole > 1.5 && uDaylightRole < 2.5) coreMult *= (1.0 - 0.75 * uDaylight);
+  col = mix(col, coreTint, core * uCore * coreMult);
+  col = mix(col, rimCol, rimAmt);
+
   a *= 1.0 - uFlicker * step(0.5, fract(vSeed.z * 13.0 + uTime * 17.0));
   a *= g.a * uAlpha;
   if (a <= 0.0005) discard;
-  vec3 outCol = vfxToneMap(col * uIntensity);
-  gl_FragColor = vec4(outCol * a, a * (1.0 - uAdditive));
+  float effInt = mix(uIntensity, vfxDaylightIntensity(uIntensity), uDaylight);
+  vec3 outCol = vfxToneMap(col * effInt);
+  float effAdditive = vfxDualBlendAdditive(uAdditive, core, rimBand, uDaylightRole);
+  float dayAlpha = clamp(a * mix(1.0, 1.0 + 0.25 * uAdditive + 0.22 * rimAmt, uDaylight), 0.0, 1.0);
+  gl_FragColor = vec4(outCol * dayAlpha, dayAlpha * (1.0 - effAdditive));
 }
 `;
 
@@ -399,10 +533,11 @@ uniform vec3 uOffset;
 varying vec2 vUv;
 varying float vU;
 varying float vStrand;
+varying float vSpan;
 ${G_PATH}
 float n1(float x) {
+  // Piecewise-linear vertex jitter creates sharp angular lightning zigzags instead of smooth noodles.
   float i = floor(x), f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
   return mix(fract(sin(i * 127.1) * 43758.5453), fract(sin((i + 1.0) * 127.1) * 43758.5453), f);
 }
 vec3 rpos(float u, float un) {
@@ -431,12 +566,14 @@ void main() {
   vUv = vec2(aS, aSide * 0.5 + 0.5);
   vStrand = aStrand;
   vU = 0.0;
-  if (hi <= lo + 1e-5) {
+  float span = max(1e-5, uTo - uFrom);
+  float spanFrac = clamp((hi - lo) / span, 0.0, 1.0);
+  vSpan = uClosed > 0.5 ? 1.0 : smoothstep(0.004, 0.08, spanFrac);
+  if (hi <= lo + 1e-4 || vSpan <= 0.001) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
   float u = mix(hi, lo, aS);
-  float span = max(1e-5, uTo - uFrom);
   float un = (u - uFrom) / span;
   vU = un;
   float sg = (uClosed < 0.5 && u + 0.004 > 1.0) ? -1.0 : 1.0;
@@ -460,24 +597,31 @@ void main() {
   float sl = length(side);
   side = sl > 1e-6 ? side / sl : vec3(1.0, 0.0, 0.0);
   float worldScale = (length(modelMatrix[0].xyz) + length(modelMatrix[1].xyz) + length(modelMatrix[2].xyz)) / 3.0;
-  float w = uWidth * texture2D(uRamp, vec2(clamp(aS, 0.01, 0.99), 0.75)).r * (1.0 - uStrandVar * fract(aStrand * 0.618 + 0.31)) * worldScale;
+  float w = uWidth * texture2D(uRamp, vec2(clamp(aS, 0.01, 0.99), 0.75)).r * (1.0 - uStrandVar * fract(aStrand * 0.618 + 0.31)) * worldScale * mix(0.25, 1.0, vSpan);
   wp += side * aSide * w * 0.5;
   gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
 }
 `;
 
 export const R_FS = /* glsl */ `
-uniform float uEdgePow, uBias, uTailErode, uAnchor;
+uniform float uEdgePow, uBias, uTailErode, uAnchor, uClosed, uFullMode;
 varying vec2 vUv;
 varying float vU;
 varying float vStrand;
+varying float vSpan;
 ${G_SURF}
 void main() {
   float y = pow(clamp(vUv.y, 0.0, 1.0), exp2(uBias * 1.6));
   float across = 1.0 - pow(abs(y * 2.0 - 1.0), uEdgePow);
+  float endMask = 1.0;
+  if (uClosed < 0.5) {
+    float headW = uFullMode > 0.5 ? 0.015 : 0.045;
+    float tailW = uFullMode > 0.5 ? 0.015 : 0.065;
+    endMask = smoothstep(0.0, headW, vUv.x) * smoothstep(0.0, tailW, 1.0 - vUv.x);
+  }
   vec2 uv = vec2(mix(vUv.x, vU, uAnchor) + vStrand * 0.37, vUv.y);
   float dissolve = 1.0 - texture2D(uRamp, vec2(clamp(uT, 0.01, 0.99), 0.75)).g * (1.0 - uTailErode * vUv.x);
-  gl_FragColor = stylize(uv, across, dissolve, vUv.x);
+  gl_FragColor = stylize(uv, across * endMask * vSpan, dissolve, vUv.x);
 }
 `;
 
@@ -523,7 +667,7 @@ void main() {
 `;
 
 export const M_FS = /* glsl */ `
-uniform float uFadeV0, uFadeV1, uFresnel, uFresPow;
+uniform float uFadeV0, uFadeV1, uFresnel, uFresPow, uPlaneMask, uSpikeMask;
 varying vec2 vUv;
 varying vec3 vN;
 varying vec3 vV;
@@ -532,6 +676,20 @@ void main() {
   float m = 1.0;
   if (uFadeV0 > 0.0) m *= smoothstep(0.0, uFadeV0, vUv.y);
   if (uFadeV1 > 0.0) m *= smoothstep(0.0, uFadeV1, 1.0 - vUv.y);
+  if (uPlaneMask > 0.5) {
+    float fu0 = max(uFadeV0, 0.08);
+    float fu1 = max(uFadeV1, 0.08);
+    m *= smoothstep(0.0, fu0, vUv.x) * smoothstep(0.0, fu1, 1.0 - vUv.x);
+    if (uFadeV0 <= 0.0) m *= smoothstep(0.0, 0.08, vUv.y);
+    if (uFadeV1 <= 0.0) m *= smoothstep(0.0, 0.08, 1.0 - vUv.y);
+  }
+  if (uSpikeMask > 0.5) {
+    float su = clamp((fract(vUv.x) - 0.02) / 0.96, 0.0, 1.0);
+    float halfW = max(0.04, 0.5 * (1.0 - clamp(vUv.y, 0.0, 1.0)));
+    float edgeDist = clamp(1.0 - abs(su - 0.5) / halfW, 0.0, 1.0);
+    m *= smoothstep(0.0, 0.32, edgeDist);
+    if (uFadeV1 <= 0.0) m *= smoothstep(0.0, 0.08, 1.0 - vUv.y);
+  }
   if (uFresnel != 0.0) {
     vec3 n = vN / max(length(vN), 1e-6);
     vec3 viewDir = vV / max(length(vV), 1e-6);

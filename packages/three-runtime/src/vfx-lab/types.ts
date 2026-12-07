@@ -89,6 +89,10 @@ export type VfxEaseName =
   | "expoOut"
   | "backOut";
 
+export type VfxSurfaceMode = "daylight" | "dark";
+
+export type VfxDaylightRole = "standard" | "core" | "ink" | "comic" | "shell";
+
 export type VfxNoiseType =
   | "clouds"
   | "flames"
@@ -98,7 +102,8 @@ export type VfxNoiseType =
   | "streaks"
   | "waves"
   | "dots"
-  | "image";
+  | "image"
+  | "hex";
 
 export type VfxGradMapMode = "life" | "noise" | "v";
 
@@ -170,6 +175,8 @@ export interface VfxBaseLayerSpec {
   alphaCurve: readonly VfxCurvePoint[];
   sizeCurve: readonly VfxCurvePoint[];
   visCurve: readonly VfxCurvePoint[];
+  /** Optional semantic hint for daylight high-contrast grading (default: "standard"). */
+  daylightRole?: VfxDaylightRole;
 }
 
 export interface VfxSurfaceLayerProps {
@@ -369,6 +376,12 @@ export interface VfxSpawnOptions {
   readonly startTime?: number;
   readonly attachTo?: THREE.Object3D | null;
   readonly intensityScale?: number;
+  /** Optional per-spawn override of manager surfaceMode ("daylight" | "dark"). */
+  readonly surfaceMode?: VfxSurfaceMode;
+  /** Optional per-spawn override of daylight saturation/contrast boost (0.5..2.0). */
+  readonly contrastBoost?: number;
+  /** Optional per-spawn override of daylight dark contour rim strength (0.0..2.0). */
+  readonly darkRim?: number;
   readonly onScreenCue?: (cue: VfxScreenCue) => void;
 }
 
@@ -403,6 +416,21 @@ export interface VfxLabManagerOptions {
   readonly warmup?: readonly VfxPresetId[];
   /** Base renderOrder for VFX layers (default: 10). */
   readonly baseRenderOrder?: number;
+  /**
+   * Background contrast profile (default: "daylight").
+   * - "daylight": Premultiplied dual-blend (saturated alpha-over body + dark contrast rim + selective luminous core)
+   *   so effects remain bold and crisp over bright sunlit terrain (75-85% luminance) without whitewash.
+   * - "dark": Upstream vfx.lab additive-glow profile for dark/night/noir/space backgrounds.
+   */
+  readonly surfaceMode?: VfxSurfaceMode;
+  /**
+   * Daylight color deepening & saturation boost multiplier (default: 1.0, clamped to 0.5..2.0).
+   */
+  readonly contrastBoost?: number;
+  /**
+   * Daylight dark contour/ink rim strength (default: 1.0 in daylight mode, 0.0 in dark mode; clamped to 0.0..2.0).
+   */
+  readonly darkRim?: number;
 }
 
 export interface VfxLabStats {

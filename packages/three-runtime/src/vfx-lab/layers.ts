@@ -9,6 +9,7 @@ import { bakeRampTexture, clamp, ease, evalCurve, lerp, makeRampTexture, rng } f
 import type { PathData } from "./path-data.js";
 import { M_FS, M_VS, P_FS, P_VS, R_FS, R_VS } from "./shaders.js";
 import type {
+  VfxDaylightRole,
   VfxGradMapMode,
   VfxMeshLayerSpec,
   VfxMeshPrimitive,
@@ -35,7 +36,22 @@ export const NOISE_TYPES: readonly VfxNoiseType[] = [
   "waves",
   "dots",
   "image",
+  "hex",
 ];
+
+export const DAYLIGHT_ROLES: readonly VfxDaylightRole[] = [
+  "standard",
+  "core",
+  "ink",
+  "comic",
+  "shell",
+];
+
+function daylightRoleIndex(role: VfxDaylightRole | undefined): number {
+  if (!role) return 0;
+  const idx = DAYLIGHT_ROLES.indexOf(role);
+  return idx >= 0 ? idx : 0;
+}
 
 export const GRAD_MAPS: readonly VfxGradMapMode[] = ["life", "noise", "v"];
 
@@ -74,6 +90,12 @@ const WRAPPED_PRIMS: Readonly<Record<VfxMeshPrimitive, boolean>> = {
   burst: false,
 };
 
+export interface VfxSurfaceRenderState {
+  readonly daylight: number;
+  readonly contrastBoost: number;
+  readonly darkRim: number;
+}
+
 export interface VfxLayerContext {
   readonly paths: ReadonlyMap<string, PathData>;
   readonly nullPath: PathData;
@@ -81,11 +103,13 @@ export interface VfxLayerContext {
   readonly up: THREE.Vector3;
   readonly qx90: THREE.Quaternion;
   readonly toneCompress: number;
+  readonly surface: VfxSurfaceRenderState;
 }
 
 function createFxMaterial(params: THREE.ShaderMaterialParameters): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
+    premultipliedAlpha: true,
     depthWrite: false,
     depthTest: true,
     side: THREE.DoubleSide,
@@ -97,7 +121,11 @@ function createFxMaterial(params: THREE.ShaderMaterialParameters): THREE.ShaderM
   });
 }
 
-function createSurfaceUniforms(ramp: THREE.DataTexture, blankTex: THREE.DataTexture): Record<string, THREE.IUniform> {
+function createSurfaceUniforms(
+  ramp: THREE.DataTexture,
+  blankTex: THREE.DataTexture,
+  ctx: VfxLayerContext,
+): Record<string, THREE.IUniform> {
   return {
     uRamp: { value: ramp },
     uTime: { value: 0 },
@@ -127,7 +155,11 @@ function createSurfaceUniforms(ramp: THREE.DataTexture, blankTex: THREE.DataText
     uTex: { value: blankTex },
     uTexColor: { value: 1 },
     uTexLuma: { value: 1 },
-    uToneCompress: { value: 1 },
+    uToneCompress: { value: ctx.toneCompress },
+    uDaylight: { value: ctx.surface.daylight },
+    uContrastBoost: { value: ctx.surface.contrastBoost },
+    uDarkRim: { value: ctx.surface.darkRim },
+    uDaylightRole: { value: 0 },
   };
 }
 
@@ -137,6 +169,7 @@ function applySurfaceUniforms(
     readonly additive: number;
     readonly intensity: number;
     readonly alpha: number;
+    readonly daylightRole?: VfxDaylightRole;
   },
   wrapped: boolean,
   ctx: VfxLayerContext,
@@ -169,6 +202,10 @@ function applySurfaceUniforms(
   u.uNoiseType!.value = Math.max(0, NOISE_TYPES.indexOf(layer.noise));
   u.uGradMap!.value = Math.max(0, GRAD_MAPS.indexOf(layer.gradMap));
   u.uToneCompress!.value = ctx.toneCompress;
+  u.uDaylight!.value = ctx.surface.daylight;
+  u.uContrastBoost!.value = ctx.surface.contrastBoost;
+  u.uDarkRim!.value = ctx.surface.darkRim;
+  u.uDaylightRole!.value = daylightRoleIndex(layer.daylightRole);
 }
 
 /* ───────────────────────── Procedural Geometries ───────────────────────── */
@@ -251,7 +288,8 @@ export function spikesGeo(count: number, inner: number, seed: number, flat: bool
     }
     const len = lerp(0.45, 1, R());
     const w = lerp(0.02, 0.07, R());
-    const ux = R();
+    // Consume PRNG draw to preserve deterministic spike directions across seeds.
+    R();
     up.set(0, 1, 0);
     if (Math.abs(d.y) > 0.9) up.set(1, 0, 0);
     s1.crossVectors(d, up).normalize();
@@ -274,7 +312,8 @@ export function spikesGeo(count: number, inner: number, seed: number, flat: bool
         d.z * tl,
       );
       for (let q = 0; q < 3; q++) nor.push(d.x, d.y, d.z);
-      uv.push(ux, 0, ux, 0, ux, 1);
+      // Encode per-spike interior coordinate in [k + 0.02, k + 0.98] for crisp side-edge masking & unique noise cells.
+      uv.push(k + 0.02, 0, k + 0.98, 0, k + 0.5, 1);
     }
   }
 
@@ -419,6 +458,10 @@ export class ParticleFX {
         uTexLuma: { value: 0 },
         uFlipFps: { value: 0 },
         uToneCompress: { value: ctx.toneCompress },
+        uDaylight: { value: ctx.surface.daylight },
+        uContrastBoost: { value: ctx.surface.contrastBoost },
+        uDarkRim: { value: ctx.surface.darkRim },
+        uDaylightRole: { value: 0 },
       },
     });
     this.obj = new THREE.Mesh(new THREE.BufferGeometry(), this.mat);
@@ -646,13 +689,27 @@ export class ParticleFX {
     u.uTexLuma!.value = layer.texLuma ? 1 : 0;
     u.uFlipFps!.value = layer.flipFps || 0;
     u.uToneCompress!.value = this.ctx.toneCompress;
+    u.uDaylight!.value = this.ctx.surface.daylight;
+    u.uContrastBoost!.value = this.ctx.surface.contrastBoost;
+    u.uDarkRim!.value = this.ctx.surface.darkRim;
+    u.uDaylightRole!.value = daylightRoleIndex(layer.daylightRole);
   }
 
-  update(layer: VfxParticleLayerSpec, time: number, intensityScale: number): number {
+  update(
+    layer: VfxParticleLayerSpec,
+    time: number,
+    intensityScale: number,
+    surface?: VfxSurfaceRenderState,
+  ): number {
     const t = time - layer.start;
     const u = this.mat.uniforms;
     u.uTime!.value = t;
     u.uIntensity!.value = layer.intensity * intensityScale;
+    if (surface) {
+      u.uDaylight!.value = surface.daylight;
+      u.uContrastBoost!.value = surface.contrastBoost;
+      u.uDarkRim!.value = surface.darkRim;
+    }
     const loop = (u.uLoop!.value as number) > 0.5;
     const end = (layer.emit === "burst" ? layer.burstSpread : layer.dur) + layer.life[1];
     this.obj.visible = layer.visible && t >= 0 && (loop || t <= end);
@@ -679,10 +736,11 @@ export class RibbonFX {
   constructor(ctx: VfxLayerContext) {
     this.ctx = ctx;
     this.ramp = makeRampTexture();
-    const u = createSurfaceUniforms(this.ramp, ctx.blankTex);
+    const u = createSurfaceUniforms(this.ramp, ctx.blankTex, ctx);
     Object.assign(u, {
       uPathTex: { value: ctx.nullPath.tex },
       uClosed: { value: 0 },
+      uFullMode: { value: 0 },
       uHead: { value: 0 },
       uTail: { value: 0 },
       uFrom: { value: 0 },
@@ -730,6 +788,7 @@ export class RibbonFX {
 
     u.uPathTex!.value = (pd ?? this.ctx.nullPath).tex;
     u.uClosed!.value = pd && pd.closed ? 1 : 0;
+    u.uFullMode!.value = layer.mode === "full" ? 1 : 0;
     u.uFrom!.value = Math.min(layer.pathFrom, layer.pathTo);
     u.uTo!.value = Math.max(layer.pathFrom, layer.pathTo);
     u.uLen!.value = layer.len;
@@ -753,7 +812,12 @@ export class RibbonFX {
     u.uAnchor!.value = layer.anchor ? 1 : 0;
   }
 
-  update(layer: VfxRibbonLayerSpec, time: number, intensityScale: number): number {
+  update(
+    layer: VfxRibbonLayerSpec,
+    time: number,
+    intensityScale: number,
+    surface?: VfxSurfaceRenderState,
+  ): number {
     const t = time - layer.start;
     const u = this.mat.uniforms;
     const tn = clamp(t / Math.max(1e-4, layer.dur), 0, 1);
@@ -762,6 +826,11 @@ export class RibbonFX {
     u.uTime!.value = t;
     u.uT!.value = tn;
     u.uIntensity!.value = layer.intensity * intensityScale;
+    if (surface) {
+      u.uDaylight!.value = surface.daylight;
+      u.uContrastBoost!.value = surface.contrastBoost;
+      u.uDarkRim!.value = surface.darkRim;
+    }
     const from = u.uFrom!.value as number;
     const to = u.uTo!.value as number;
     if (layer.mode === "full") {
@@ -804,7 +873,7 @@ export class MeshFX {
   constructor(ctx: VfxLayerContext) {
     this.ctx = ctx;
     this.ramp = makeRampTexture();
-    const u = createSurfaceUniforms(this.ramp, ctx.blankTex);
+    const u = createSurfaceUniforms(this.ramp, ctx.blankTex, ctx);
     Object.assign(u, {
       uTwist: { value: 0 },
       uWobble: { value: 0 },
@@ -819,6 +888,8 @@ export class MeshFX {
       uFadeV1: { value: 0 },
       uFresnel: { value: 0 },
       uFresPow: { value: 2 },
+      uPlaneMask: { value: 0 },
+      uSpikeMask: { value: 0 },
     });
     this.mat = createFxMaterial({
       name: "PressMakeVfxLabMeshMat",
@@ -862,9 +933,16 @@ export class MeshFX {
     u.uFadeV1!.value = layer.fadeV1;
     u.uFresnel!.value = layer.fresnel;
     u.uFresPow!.value = layer.fresPow;
+    u.uPlaneMask!.value = layer.prim === "plane" ? 1 : 0;
+    u.uSpikeMask!.value = layer.prim === "spikes" || layer.prim === "burst" ? 1 : 0;
   }
 
-  update(layer: VfxMeshLayerSpec, time: number, intensityScale: number): number {
+  update(
+    layer: VfxMeshLayerSpec,
+    time: number,
+    intensityScale: number,
+    surface?: VfxSurfaceRenderState,
+  ): number {
     const t = time - layer.start;
     const u = this.mat.uniforms;
     const tn = clamp(t / Math.max(1e-4, layer.dur), 0, 1);
@@ -874,6 +952,11 @@ export class MeshFX {
     u.uTimeV!.value = t;
     u.uT!.value = tn;
     u.uIntensity!.value = layer.intensity * intensityScale;
+    if (surface) {
+      u.uDaylight!.value = surface.daylight;
+      u.uContrastBoost!.value = surface.contrastBoost;
+      u.uDarkRim!.value = surface.darkRim;
+    }
     if (!o.visible) {
       o.position.set(0, 0, 0);
       o.quaternion.identity();
