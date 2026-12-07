@@ -25,9 +25,11 @@ interface ImageProbeOptions {
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_IMAGE_DIMENSION = 16_384;
 export const MAX_IMAGE_PIXELS = 67_108_864; // 64 MP
+const MAX_PNG_PIXEL_BYTES = 64 * 1024 * 1024;
+const MAX_PNG_FILTER_ALLOWANCE_DIMENSION = 4096;
 // 64 MiB decoded pixel budget + 64 KiB headroom for PNG scanline filter bytes
 // (a valid 4096x4096 8-bit RGBA PNG inflates to 67,112,960 B non-interlaced or 67,116,544 B Adam7).
-export const MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024 + 64 * 1024;
+export const MAX_DECODED_IMAGE_BYTES = MAX_PNG_PIXEL_BYTES + 64 * 1024;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -50,16 +52,16 @@ function computeCrc32(buf: Uint8Array, start: number, end: number): number {
 }
 
 function assertValidDimensions(width: number, height: number, format: string, options: ImageProbeOptions): void {
-  const maxDimension = Math.min(MAX_IMAGE_DIMENSION, options.maxDimension ?? MAX_IMAGE_DIMENSION);
-  const maxPixels = Math.min(MAX_IMAGE_PIXELS, options.maxPixels ?? MAX_IMAGE_PIXELS);
+  const maxDimension = Math.min(MAX_IMAGE_DIMENSION, options.maxDimension ?? Infinity);
+  const maxPixels = Math.min(MAX_IMAGE_PIXELS, options.maxPixels ?? Infinity);
   if (
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
     width <= 0 ||
     height <= 0 ||
-    width > maxDimension ||
-    height > maxDimension ||
-    width * height > maxPixels
+    !(width <= maxDimension) ||
+    !(height <= maxDimension) ||
+    !(width * height <= maxPixels)
   ) {
     throw new ImageProbeError(
       `${format} image dimensions (${width}x${height}) exceed allowed bounds (max ${maxDimension}px / ${maxPixels}px^2)`,
@@ -275,9 +277,15 @@ function validateAndDecodePng(bytes: Uint8Array, options: ImageProbeOptions): Pr
     }
   }
 
-  if (expectedRawBytes <= 0 || expectedRawBytes > MAX_DECODED_IMAGE_BYTES) {
+  // Preserve the previous raw-byte limit on larger source images. For up to 4K,
+  // allow only the filter bytes declared by the scanline layout above the pixel budget.
+  const filterBytes = width <= MAX_PNG_FILTER_ALLOWANCE_DIMENSION && height <= MAX_PNG_FILTER_ALLOWANCE_DIMENSION
+    ? passLayouts.reduce((rows, pass) => rows + pass.height, 0)
+    : 0;
+  const rawByteLimit = Math.min(MAX_DECODED_IMAGE_BYTES, MAX_PNG_PIXEL_BYTES + filterBytes);
+  if (expectedRawBytes <= 0 || expectedRawBytes > rawByteLimit) {
     throw new ImageProbeError(
-      `Decoded PNG raw buffer (${expectedRawBytes}B) exceeds limit (${MAX_DECODED_IMAGE_BYTES}B)`,
+      `Decoded PNG raw buffer (${expectedRawBytes}B) exceeds limit (${rawByteLimit}B)`,
     );
   }
 
@@ -291,7 +299,7 @@ function validateAndDecodePng(bytes: Uint8Array, options: ImageProbeOptions): Pr
 
   let inflated: Buffer;
   try {
-    inflated = inflateSync(merged, { maxOutputLength: expectedRawBytes + 1 });
+    inflated = inflateSync(merged, { maxOutputLength: expectedRawBytes });
   } catch (err) {
     throw new ImageProbeError(
       `Corrupted or oversized PNG IDAT zlib payload: ${err instanceof Error ? err.message : String(err)}`,

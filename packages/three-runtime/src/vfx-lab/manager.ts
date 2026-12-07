@@ -319,6 +319,10 @@ export function createVfxLabManager(
     }
     const pool = poolKind === "preset" ? presetPool : recipePool;
     const bucket = pool.get(poolKey) ?? [];
+    if (poolKind === "preset" && bucket.length >= maxActiveInstances) {
+      disposeResources(resources);
+      return;
+    }
     bucket.push(resources);
     if (poolKind !== "preset") {
       pooledRecipes += 1;
@@ -788,6 +792,7 @@ export function createVfxLabManager(
     // Validate all IDs first so invalid warmups fail closed without leaking allocations.
     const targets = ids.map((id) => resolveEffectTarget(id));
     for (const target of targets) {
+      if (target.poolKind === "preset" && (presetPool.get(target.poolKey)?.length ?? 0) >= maxActiveInstances) continue;
       poolResources(allocateResources(target.definition, target.poolKey, target.poolKind));
     }
   }

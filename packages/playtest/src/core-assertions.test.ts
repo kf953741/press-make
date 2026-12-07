@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { GameSnapshot } from "@pressmake/protocol";
 import {
   describeMetricsDiff,
+  evaluateSameTickDifferential,
   isNonDeterministicAudioAmplitudeKey,
+  parseDrainedTrajectory,
 } from "./core-assertions.js";
 import { formatHorizontalOverflowFailureMessage } from "./runner.js";
 
@@ -31,6 +33,7 @@ describe("core-assertions determinism diffing & overflow diagnostics", () => {
     const baseMetrics: GameSnapshot["metrics"] = {
       playerHp: 100,
       opponentHp: 100,
+      playerX: 5,
       score: 0,
       audioMuted: false,
       audioUnlocked: true,
@@ -67,6 +70,8 @@ describe("core-assertions determinism diffing & overflow diagnostics", () => {
         audioUnlocked: false,
         audioContextState: "suspended",
         playerHp: 82,
+        opponentHp: 74,
+        playerX: 6,
         score: 150,
       },
       8,
@@ -79,6 +84,8 @@ describe("core-assertions determinism diffing & overflow diagnostics", () => {
         expect.stringContaining("metric.audioUnlocked"),
         expect.stringContaining("metric.audioContextState"),
         expect.stringContaining("metric.playerHp"),
+        expect.stringContaining("metric.opponentHp"),
+        expect.stringContaining("metric.playerX"),
         expect.stringContaining("metric.score"),
       ]),
     );
@@ -91,6 +98,30 @@ describe("core-assertions determinism diffing & overflow diagnostics", () => {
     expect(describeMetricsDiff(ctrl, bad)).toEqual([
       'metric.audioOutputPeak (ctrl=0.12, input="broken")',
     ]);
+  });
+
+  it("requires a gameplay change after input and rejects a pre-input position mismatch alongside amplitude jitter", () => {
+    const mode = "generic-interactive";
+    const start = makeSnapshot({ playerX: 5, score: 0, audioOutputPeak: 0.12 });
+    const beforeInput = makeSnapshot({ ...start.metrics, audioOutputPeak: 0.8 });
+    const controlAfter = makeSnapshot(start.metrics, 9);
+    const inputAfter = makeSnapshot(beforeInput.metrics, 9);
+    const control = parseDrainedTrajectory([start, controlAfter], [], mode);
+    const compare = (before: GameSnapshot, after: GameSnapshot) => evaluateSameTickDifferential(
+      control,
+      parseDrainedTrajectory([before, after], [], mode),
+      start,
+      before,
+      { tick: before.tick, recentEvents: [] },
+      mode,
+    );
+
+    expect(compare(beforeInput, inputAfter)).toMatchObject({ ok: false, reason: expect.stringContaining("zero observable") });
+    expect(compare(beforeInput, makeSnapshot({ ...inputAfter.metrics, playerX: 6 }, 9)).ok).toBe(true);
+    expect(compare(makeSnapshot({ ...beforeInput.metrics, playerX: 6 }), inputAfter)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("metric.playerX"),
+    });
   });
 
   it("formats boot-failure horizontal overflow message clearly instead of reporting equal scrollWidth/clientWidth", () => {

@@ -449,7 +449,7 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
       contract.requiresSurfaceTrails ||
       (isCustom3D &&
         contract.requiresSurfaceTrails !== false &&
-        observations.some(rt => finite(rt.surfaceTrailPoints) && rt.surfaceTrailPoints >= 4)),
+        observations.some(rt => finite(rt.surfaceTrailPoints) && rt.surfaceTrailPoints > 0)),
     ),
     audio: contract.requireAudioResponse ?? true,
     controls: slope ? slopeControls() : [],
@@ -1003,7 +1003,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
     ...sceneAuditCameraContextForProfile(profile),
     ...(profile.gameplayMode ? { gameplayMode: profile.gameplayMode } : {}),
     ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
-    ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
+    ...(profile.requiresSurfaceTrails !== undefined ? { requiresSurfaceTrails: profile.requiresSurfaceTrails } : {}),
     ...(profile.actorContact ? { actorContact: profile.actorContact } : {}),
     ...(profile.requireHardware3D !== undefined ? { requireHardwareBackend: profile.requireHardware3D } : {}),
     ...(profile.requireAudioResponse !== undefined ? { requireAudioResponse: profile.requireAudioResponse } : {}),

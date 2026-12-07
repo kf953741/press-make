@@ -34,6 +34,46 @@ describe("portrait-camera horizontal framing utilities", () => {
     expect(dist).toBe(10);
   });
 
+  it("applies portrait FOV limits only below the authored reference aspect", () => {
+    const camera = new THREE.PerspectiveCamera();
+    const baseFovDeg = 57.125;
+    for (const aspect of [LANDSCAPE_ASPECT, 3]) {
+      const result = applyPortraitAwareFov(camera, {
+        baseFovDeg, aspect, minFovDeg: 65, maxFovDeg: 75,
+      });
+      expect(result.fovDeg).toBe(baseFovDeg);
+      expect(result.recommendedDistanceMultiplier).toBe(1);
+      expect(camera.fov).toBe(baseFovDeg);
+    }
+    expect(computePortraitAwareFov({ baseFovDeg, aspect: 2, minFovDeg: 30, maxFovDeg: 50 }).fovDeg)
+      .toBe(baseFovDeg);
+    expect(computePortraitAwareFov({ baseFovDeg, aspect: 0.06, referenceAspect: 0.05 }).fovDeg)
+      .toBe(baseFovDeg);
+  });
+
+  it("bounds extreme framing math and uses the camera aspect for unusable viewport sizes", () => {
+    expect(computeAspectFittedCameraDistance({
+      aspect: NaN, fovDeg: 0, baseDistance: 7, referenceAspect: 0, margin: NaN,
+    })).toBe(7);
+    expect(computeAspectFittedCameraDistance({
+      aspect: Number.MIN_VALUE, fovDeg: 0, baseDistance: 0, referenceAspect: Number.MAX_VALUE,
+    })).toBe(0);
+    const distance = computeAspectFittedCameraDistance({
+      aspect: Number.MIN_VALUE, fovDeg: 0, baseDistance: 2, targetHorizontalSpan: Number.MAX_VALUE,
+    });
+    expect(distance).toBe(Number.MAX_VALUE);
+
+    const camera = new THREE.PerspectiveCamera(45, 1.25, 0.1, 200);
+    expect(applyPortraitAwareFov(camera, { baseFovDeg: NaN, width: 390, height: 0 }).aspect).toBe(1.25);
+    expect(applyPortraitAwareFov(camera, {
+      baseFovDeg: 0, aspect: NaN, width: Number.MAX_VALUE, height: Number.MIN_VALUE,
+    })).toMatchObject({ baseFovDeg: 45, aspect: 1.25 });
+    const extreme = applyPortraitAwareFov(camera, { baseFovDeg: 45, aspect: Number.MIN_VALUE });
+    expect(extreme.fovDeg).toBeCloseTo(DEFAULT_MAX_PORTRAIT_FOV_DEG);
+    expect(Number.isFinite(extreme.recommendedDistanceMultiplier)).toBe(true);
+    expect(camera.projectionMatrix.elements.every(Number.isFinite)).toBe(true);
+  });
+
   it("expands camera distance mathematically on 390x844 portrait so horizontal arena span stays inside NDC [-1, 1]", () => {
     const targetHorizontalSpan = 8.0; // Two fighters + combat spacing
     const baseDistance = 10;

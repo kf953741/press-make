@@ -1065,4 +1065,35 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
 
     mgr.dispose();
   });
+
+  it("recycles cleared GPU layers and disposes surplus allocations after repeated preset warmups", () => {
+    const scene = new THREE.Scene();
+    const parent = new THREE.Group();
+    scene.add(parent);
+    const mgr = createVfxLabManager(scene, { maxActiveInstances: 1 });
+    mgr.update(3);
+    const first = mgr.spawn("flame-pillar", { attachTo: parent, loop: true });
+    const mesh = first.root.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    const disposals = [vi.spyOn(mesh.geometry, "dispose"), vi.spyOn(mesh.material, "dispose")];
+
+    mgr.clear();
+    expect(first.isActive()).toBe(false);
+    expect(parent.children).toEqual([]);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 0, activeParticles: 0, pooledCount: 1, lastSimTime: 3 });
+    for (const dispose of disposals) expect(dispose).not.toHaveBeenCalled();
+
+    const reused = mgr.spawn("flame-pillar");
+    expect(reused.id).toBe(first.id + 1);
+    expect(reused.root.children[0]).toBe(mesh);
+    for (let i = 0; i < 4; i++) mgr.warmup(["flame-pillar", "flame-pillar"]);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 1, pooledCount: 1, totalAllocated: 2 });
+
+    mgr.clear();
+    expect(mgr.root.children).toEqual([]);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 0, activeParticles: 0, pooledCount: 1, lastSimTime: 3 });
+    for (const dispose of disposals) expect(dispose).toHaveBeenCalledTimes(1);
+    mgr.dispose();
+    expect(mgr.getStats().pooledCount).toBe(0);
+    for (const dispose of disposals) expect(dispose).toHaveBeenCalledTimes(1);
+  });
 });

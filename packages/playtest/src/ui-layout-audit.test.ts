@@ -1241,6 +1241,40 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
       expect(report?.dimensions?.touchErgonomics).toBe("passed");
     });
 
+    it.each(["injection", "measurement"])("restores inline safe-area declarations after a %s error", (failure) => {
+      const top = "--pm-safe-area-inset-top";
+      const right = "--pm-safe-area-inset-right";
+      const bottom = "--pm-safe-area-inset-bottom";
+      const previous = new Map([
+        [top, { value: "8px", priority: "important" }],
+        [bottom, { value: "20px", priority: "" }],
+      ]);
+      const declarations = new Map(previous);
+      let measuredInjectedTop: string | undefined;
+      const documentElement = {
+        clientWidth: 390,
+        clientHeight: 844,
+        get scrollWidth() {
+          measuredInjectedTop = declarations.get(top)?.value;
+          throw new Error("measurement failed");
+        },
+        style: {
+          getPropertyValue: (name: string) => declarations.get(name)?.value ?? "",
+          getPropertyPriority: (name: string) => declarations.get(name)?.priority ?? "",
+          setProperty: (name: string, value: string, priority: string) => {
+            declarations.set(name, { value, priority });
+            if (failure === "injection" && name === right) throw new Error("injection failed");
+          },
+          removeProperty: (name: string) => declarations.delete(name),
+        },
+      };
+      const script = buildInPageUiLayoutAuditScript(UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets);
+      const document = { documentElement, querySelectorAll: () => [] };
+      expect(runInContext(script, createContext({ document }))).toMatchObject({ probeDetected: false });
+      expect(declarations).toEqual(previous);
+      if (failure === "measurement") expect(measuredInjectedTop).toBe("47px");
+    });
+
     it("does not false-flag transparent pointer-events:none HUD wrappers while still catching unsafe child HUD, opaque panels, and controls", () => {
       // 1. Transparent inset:0 pointer-events:none HUD wrapper wrapping compliant child [data-pm-hud] nodes -> PASSES!
       const cleanWrappedRaw = runMockDomAudit({
@@ -1301,7 +1335,7 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
       expect(cleanWrapped?.findings).toEqual([]);
       expect(cleanWrapped?.dimensions?.safeArea).toBe("passed");
 
-      // 2. Transparent inset:0 padded wrapper without child [data-pm-hud] uses content box -> PASSES!
+      // A padded wrapper also covers visible content that has no explicit marker.
       const paddedContentBoxRaw = runMockDomAudit({
         width: 390,
         height: 844,
@@ -1372,6 +1406,13 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
             style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
           },
           {
+            tagName: "DIV",
+            id: "unmarked-meter",
+            parentId: "hud-shell",
+            rect: { left: 136, top: 6, width: 100, height: 22 },
+            style: { pointerEvents: "none" },
+          },
+          {
             tagName: "BUTTON",
             id: "transparent-btn",
             attrs: { "data-pm-control": "transparent-btn" },
@@ -1393,7 +1434,7 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
         .filter((f) => f.code === "SAFE_AREA_VIOLATION" && f.severity === "blocking")
         .map((f) => f.target);
       expect(violationTargets).toEqual(
-        expect.arrayContaining(["unsafe-child-hud", "opaque-banner", "transparent-btn"]),
+        expect.arrayContaining(["unsafe-child-hud", "opaque-banner", "unmarked-meter", "transparent-btn"]),
       );
       expect(violationTargets).not.toContain("fighting-scoreboard");
     });
@@ -1416,6 +1457,7 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
         await page.setContent(`<!doctype html><html><head>
           <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
           <style>
+            :root { --pm-safe-area-inset-top: 8px !important; }
             * { box-sizing: border-box; margin: 0; }
             html, body { width: 100%; height: 100%; overflow: hidden; }
             .topbar {
@@ -1472,8 +1514,30 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
         const leftover = await page.evaluate(() => ({
           top: document.documentElement.style.getPropertyValue("--pm-safe-area-inset-top"),
           bottom: document.documentElement.style.getPropertyValue("--pm-safe-area-inset-bottom"),
+          hasInlineStyle: document.documentElement.hasAttribute("style"),
         }));
-        expect(leftover).toEqual({ top: "", bottom: "" });
+        expect(leftover).toEqual({ top: "", bottom: "", hasInlineStyle: false });
+
+        await page.locator(".hud-wrapper").evaluate(el => {
+          const wrapper = el as HTMLElement;
+          wrapper.style.zIndex = "10";
+          const meter = document.createElement("div");
+          meter.id = "meter";
+          meter.setAttribute("aria-hidden", "true");
+          meter.style.cssText = "position:fixed;top:4px;left:12px;width:80px;height:20px;background:#246f98";
+          const blocker = document.createElement("div");
+          blocker.id = "restart-cover";
+          blocker.style.cssText = "position:fixed;top:47px;right:12px;width:60px;height:44px;background:#246f98;pointer-events:auto";
+          wrapper.append(meter, blocker);
+        });
+        const unsafe = evaluateUiLayoutAudit(
+          await page.evaluate(buildInPageUiLayoutAuditScript(UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets)),
+          { viewport: "mobile", phase: "playing" },
+        );
+        expect(unsafe?.findings).toEqual(expect.arrayContaining([
+          expect.objectContaining({ code: "SAFE_AREA_VIOLATION", target: "meter", severity: "blocking" }),
+          expect.objectContaining({ code: "TOUCH_CONTROL_OCCLUDED", target: "hud-restart", blocker: "restart-cover", severity: "blocking" }),
+        ]));
       } finally {
         await browser.close();
       }

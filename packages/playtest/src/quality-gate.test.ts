@@ -1956,12 +1956,26 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       passed: true,
     });
 
+    const intermittentTrails = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      gameplayVerified: true,
+      frames: richFrames,
+      runtime: { ...BASE_RUNTIME, surfaceTrailPoints: 1 },
+    });
+    expect(intermittentTrails.checks.find((c) => c.id === "surface_feedback_and_trails")).toMatchObject({
+      required: true,
+      passed: false,
+    });
+
     // 3. Trail-carving archetypes (slope-glide-3d, street-racer-3d, ocean-skiff-3d) STILL strictly require surface_feedback_and_trails!
     for (const archetypeId of ["slope-glide-3d", "street-racer-3d", "ocean-skiff-3d"] as const) {
       const racingNoTrails = evaluateDeliverableQuality({
         artifactDigestHex: DIGEST,
         suiteVersion: "2.0.0",
         archetypeId,
+        requiresSurfaceTrails: false,
         gameplayVerified: true,
         frames: richFrames,
         runtime: {

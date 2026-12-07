@@ -1712,6 +1712,9 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
     issues: [],
     passed: true,
   });
+  const previousSafeAreaCssVars = [];
+  let rootStyle;
+  let initiallyUnstyledRoot;
   try {
     const doc = typeof document !== "undefined" ? document : null;
     if (!doc || typeof doc.querySelectorAll !== "function") return empty();
@@ -1728,11 +1731,6 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
     const vpRight = vpLeft + vpWidth;
     const vpBottom = vpTop + vpHeight;
 
-    const scrollWidth = Math.max(
-      0,
-      Math.round(Math.max((docEl && docEl.scrollWidth) || 0, (body && body.scrollWidth) || 0)),
-    );
-    const horizontalOverflowPx = clientWidth > 0 ? Math.max(0, scrollWidth - clientWidth) : 0;
     const issues = [];
     let horizontalOverflowConfirmed = false;
 
@@ -1754,11 +1752,6 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       const n = Number.parseFloat(String(v || "0"));
       return Number.isFinite(n) && n > 0 ? Math.min(200, Math.round(n)) : 0;
     };
-    const parseCssPx = (v) => {
-      const n = Number.parseFloat(String(v || "0"));
-      return Number.isFinite(n) && n > 0 ? n : 0;
-    };
-
     const envInsets = { top: 0, right: 0, bottom: 0, left: 0 };
     if (styleOf && body && typeof doc.createElement === "function" && typeof body.appendChild === "function") {
       let probe = null;
@@ -1808,32 +1801,26 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       Math.max(0, Math.round(safeBottom - safeTop)),
     ];
 
-    const SAFE_AREA_CSS_VARS = [
-      ["--pm-safe-area-inset-top", safeAreaInsets.top],
-      ["--pm-safe-area-inset-right", safeAreaInsets.right],
-      ["--pm-safe-area-inset-bottom", safeAreaInsets.bottom],
-      ["--pm-safe-area-inset-left", safeAreaInsets.left],
-    ];
-    const prevSafeAreaCssVars = [];
-    let appliedSafeAreaVars = false;
-    if (hasInjected && docEl && docEl.style && typeof docEl.style.setProperty === "function") {
-      for (const [prop, px] of SAFE_AREA_CSS_VARS) {
-        const prevVal = typeof docEl.style.getPropertyValue === "function" ? docEl.style.getPropertyValue(prop) : "";
-        const prevPrio = typeof docEl.style.getPropertyPriority === "function" ? docEl.style.getPropertyPriority(prop) : "";
-        prevSafeAreaCssVars.push([prop, prevVal, prevPrio]);
-        docEl.style.setProperty(prop, px + "px");
+    if (hasInjected && typeof docEl?.style?.setProperty === "function") {
+      rootStyle = docEl.style;
+      if (!hasAttr(docEl, "style")) initiallyUnstyledRoot = docEl;
+      const inlineProperties = new Set(Array.from(rootStyle));
+      for (const [edge, px] of Object.entries(safeAreaInsets)) {
+        const prop = "--pm-safe-area-inset-" + edge;
+        const value = rootStyle.getPropertyValue(prop);
+        const priority = rootStyle.getPropertyPriority(prop);
+        // CSSOM uses an empty string for both absent and empty declarations.
+        const previousValue = value || (inlineProperties.has(prop) ? " " : null);
+        previousSafeAreaCssVars.push([prop, previousValue, priority]);
+        rootStyle.setProperty(prop, px + "px", "important");
       }
-      appliedSafeAreaVars = true;
-      // Flush synchronous layout so getBoundingClientRect reflects emulated safe-area custom properties.
-      void docEl.offsetHeight;
     }
 
-    try {
-    const effectiveScrollWidth = Math.max(
+    const scrollWidth = Math.max(
       0,
       Math.round(Math.max((docEl && docEl.scrollWidth) || 0, (body && body.scrollWidth) || 0)),
     );
-    const effectiveHorizontalOverflowPx = clientWidth > 0 ? Math.max(0, effectiveScrollWidth - clientWidth) : 0;
+    const horizontalOverflowPx = clientWidth > 0 ? Math.max(0, scrollWidth - clientWidth) : 0;
 
     const expectsCanvasMotion = getAttr(docEl, "data-pm-canvas-audit") === "responsive" ||
       getAttr(body, "data-pm-canvas-audit") === "responsive";
@@ -1913,34 +1900,16 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       n?.nodeType === 3 && String(n.textContent || "").trim());
     const isTransparentWrapper = (el, st) => {
       if (!st || !/^(?:DIV|SPAN|SECTION|ASIDE|MAIN|HEADER|FOOTER)$/i.test(el.tagName || "") ||
-          hasAttr(el, "role") || hasAttr(el, "tabindex") || hasAttr(el, "data-pm-control") || hasOwnText(el)) return false;
+          hasAttr(el, "role") || hasAttr(el, "tabindex") || hasAttr(el, "data-pm-control") ||
+          el.onclick || el.shadowRoot || hasOwnText(el)) return false;
       const noBg = isTransparentColor(st.backgroundColor) && (!st.backgroundImage || st.backgroundImage === "none");
       if (!noBg || (st.boxShadow && st.boxShadow !== "none") || (st.backdropFilter && st.backdropFilter !== "none") ||
+          (st.outlineStyle && st.outlineStyle !== "none" && Number.parseFloat(st.outlineWidth) > 0) ||
           [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some(v => Number.parseFloat(v) > 0)) return false;
       return ["::before", "::after"].every(pseudo => {
         const content = styleOf?.(el, pseudo)?.content;
         return !content || content === "none" || content === "normal";
       });
-    };
-    const hasVisibleDescendantHud = (containerEl) => {
-      const queue = Array.from(containerEl.children || []);
-      let visited = 0;
-      while (queue.length > 0 && visited < 64) {
-        const child = queue.shift();
-        visited += 1;
-        if (!child || typeof child.getBoundingClientRect !== "function") continue;
-        if (!isElementVisible(child)) continue;
-        const cr = child.getBoundingClientRect();
-        if (cr && cr.width >= 1 && cr.height >= 1 && (hasAttr(child, "data-pm-hud") || hasAttr(child, "data-pm-required"))) {
-          return true;
-        }
-        if (child.children && child.children.length > 0) {
-          for (let ci = 0; ci < child.children.length && queue.length < 64; ci++) {
-            queue.push(child.children[ci]);
-          }
-        }
-      }
-      return false;
     };
 
     const closestModal = (el) => {
@@ -2044,11 +2013,18 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
     const hudRects = [];
     let hasExplicitAuditMarkers = false;
 
-    const SKIP_TAGS = new Set(["HTML", "BODY", "CANVAS", "SCRIPT", "STYLE", "LINK", "META", "NOSCRIPT", "SVG", "PATH", "BR", "HR"]);
+    const SKIP_TAGS = new Set(["HTML", "BODY", "SCRIPT", "STYLE", "LINK", "META", "NOSCRIPT", "PATH", "BR"]);
     const nodes = doc.querySelectorAll("body *");
     const limit = Math.min(nodes.length || 0, 1500);
     const viewportArea = Math.max(1, vpWidth * vpHeight);
     const seenOffscreen = new Set();
+    const transparentHudWrappers = new Set();
+    const insideTransparentHud = (el) => {
+      for (let parent = el.parentElement; parent && parent !== body; parent = parent.parentElement) {
+        if (transparentHudWrappers.has(parent)) return true;
+      }
+      return false;
+    };
 
     for (let i = 0; i < limit; i++) {
       const el = nodes[i];
@@ -2056,7 +2032,9 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       if (hasAttr(el, "data-pm-audit-probe")) continue;
       const tag = String(el.tagName || "").toUpperCase();
       if (SKIP_TAGS.has(tag)) continue;
-      if (!isElementVisible(el)) continue;
+      const inheritsHud = transparentHudWrappers.size > 0 && insideTransparentHud(el);
+      if (!inheritsHud && (tag === "CANVAS" || tag === "SVG" || tag === "HR")) continue;
+      if (!isElementVisible(el, inheritsHud)) continue;
       const rect = el.getBoundingClientRect();
       if (!rect || !(rect.width >= 1) || !(rect.height >= 1)) continue;
       const st = computed(el);
@@ -2064,7 +2042,10 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
 
       // data-pm-action predates the required-control audit. Keep its legacy touch floor.
       const explicitControl = hasAttr(el, "data-pm-control");
-      const explicitHud = hasAttr(el, "data-pm-hud") || hasAttr(el, "data-pm-required");
+      const markedHud = hasAttr(el, "data-pm-hud") || hasAttr(el, "data-pm-required");
+      const pointerEventsNone = isPointerEventsNone(el);
+      const isTransparentHudWrapper = (markedHud || inheritsHud) && pointerEventsNone && isTransparentWrapper(el, st);
+      const explicitHud = markedHud || (inheritsHud && !isTransparentHudWrapper);
       if (explicitControl || explicitHud) {
         hasExplicitAuditMarkers = true;
       }
@@ -2074,7 +2055,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       const group = groupOf(el);
       const rectCss = toRectCss(rect);
       if (isDecorative(el)) continue;
-      const active = !el.disabled && getAttr(el, "aria-disabled") !== "true" && !isPointerEventsNone(el);
+      const active = !el.disabled && getAttr(el, "aria-disabled") !== "true" && !pointerEventsNone;
       const touch = active && isTouchControl(el, st);
       const isButtonLike = tag === "BUTTON" || (tag === "A" && hasAttr(el, "href")) ||
         ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || String(getAttr(el, "role") || "").toLowerCase() === "button";
@@ -2110,36 +2091,10 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       const hasText = hasDirectText || isTextLeaf;
       const isHudCandidate = explicitHud || (hasText && rect.width >= 2 && rect.height >= 2);
       const isFullScreenBox = vpWidth > 0 && vpHeight > 0 && rect.width >= vpWidth * 0.9 && rect.height >= vpHeight * 0.9;
-      const isTransparentHudWrapper =
-        !isControl &&
-        explicitHud &&
-        isPointerEventsNone(el) &&
-        isTransparentWrapper(el, st);
-      const delegatesHudToChildren = isTransparentHudWrapper && hasVisibleDescendantHud(el);
-      let safeCheckRect = rect;
-      if (isTransparentHudWrapper && !delegatesHudToChildren && st) {
-        const padLeft = parseCssPx(st.paddingLeft);
-        const padTop = parseCssPx(st.paddingTop);
-        const padRight = parseCssPx(st.paddingRight);
-        const padBottom = parseCssPx(st.paddingBottom);
-        if (padLeft > 0 || padTop > 0 || padRight > 0 || padBottom > 0) {
-          const cLeft = rect.left + padLeft;
-          const cTop = rect.top + padTop;
-          const cWidth = Math.max(0, rect.width - padLeft - padRight);
-          const cHeight = Math.max(0, rect.height - padTop - padBottom);
-          if (cWidth >= 1 && cHeight >= 1) {
-            safeCheckRect = {
-              left: cLeft,
-              top: cTop,
-              width: cWidth,
-              height: cHeight,
-              right: cLeft + cWidth,
-              bottom: cTop + cHeight,
-            };
-          }
-        }
-      }
-      const safeCheckRectCss = safeCheckRect === rect ? rectCss : toRectCss(safeCheckRect);
+      // The DOM scan includes descendants in document order. Keep the original wrapper
+      // check if the scan is capped and may miss any of its painted or interactive children.
+      const delegatesHudToChildren = markedHud && isTransparentHudWrapper && nodes.length <= limit;
+      if (delegatesHudToChildren) transparentHudWrappers.add(el);
 
       if ((isControl || isHudCandidate) && (!isFullScreenBox || explicitControl || explicitHud) && vpWidth > 0 && vpHeight > 0) {
         const right = rect.left + rect.width;
@@ -2195,31 +2150,26 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
             }
           }
 
-          // Safe-area checks use the same visible-target rectangles as clipping,
-          // delegating transparent pointer-events:none HUD wrappers to their visible child HUD
-          // elements or padded content box so inset:0 layout shells do not false-flag.
+          // Check painted and interactive descendants of a transparent HUD wrapper individually.
           if (!delegatesHudToChildren) {
-            const safeCheckRight = safeCheckRect.left + safeCheckRect.width;
-            const safeCheckBottom = safeCheckRect.top + safeCheckRect.height;
-            if (safeAreaInsets.top > 0 && safeCheckRect.top < safeTop - 1) {
-              safeAreaViolations.push({ target, rectCss: safeCheckRectCss, edge: "top", overlapPx: Math.round(safeTop - safeCheckRect.top), isControl, explicitControl, explicitHud });
+            if (safeAreaInsets.top > 0 && rect.top < safeTop - 1) {
+              safeAreaViolations.push({ target, rectCss, edge: "top", overlapPx: Math.round(safeTop - rect.top), isControl, explicitControl, explicitHud });
             }
-            if (safeAreaInsets.bottom > 0 && safeCheckBottom > safeBottom + 1) {
-              safeAreaViolations.push({ target, rectCss: safeCheckRectCss, edge: "bottom", overlapPx: Math.round(safeCheckBottom - safeBottom), isControl, explicitControl, explicitHud });
+            if (safeAreaInsets.bottom > 0 && bottom > safeBottom + 1) {
+              safeAreaViolations.push({ target, rectCss, edge: "bottom", overlapPx: Math.round(bottom - safeBottom), isControl, explicitControl, explicitHud });
             }
-            if (safeAreaInsets.left > 0 && safeCheckRect.left < safeLeft - 1) {
-              safeAreaViolations.push({ target, rectCss: safeCheckRectCss, edge: "left", overlapPx: Math.round(safeLeft - safeCheckRect.left), isControl, explicitControl, explicitHud });
+            if (safeAreaInsets.left > 0 && rect.left < safeLeft - 1) {
+              safeAreaViolations.push({ target, rectCss, edge: "left", overlapPx: Math.round(safeLeft - rect.left), isControl, explicitControl, explicitHud });
             }
-            if (safeAreaInsets.right > 0 && safeCheckRight > safeRight + 1) {
-              safeAreaViolations.push({ target, rectCss: safeCheckRectCss, edge: "right", overlapPx: Math.round(safeCheckRight - safeRight), isControl, explicitControl, explicitHud });
+            if (safeAreaInsets.right > 0 && right > safeRight + 1) {
+              safeAreaViolations.push({ target, rectCss, edge: "right", overlapPx: Math.round(right - safeRight), isControl, explicitControl, explicitHud });
             }
           }
         }
       }
 
-      if (!isControl && isHudCandidate && !delegatesHudToChildren &&
-          safeCheckRect.width * safeCheckRect.height < viewportArea * 0.45) {
-        hudRects.push({ el, rect: safeCheckRect, rectCss: safeCheckRectCss, label, target, group, isTouch: false, isControl: false, explicitControl: false, explicitHud });
+      if (!isControl && isHudCandidate && !delegatesHudToChildren && rect.width * rect.height < viewportArea * 0.45) {
+        hudRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isControl: false, explicitControl: false, explicitHud });
       }
     }
 
@@ -2466,8 +2416,8 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       }
     }
 
-    if (horizontalOverflowConfirmed && effectiveHorizontalOverflowPx > 1) {
-      issues.push("Horizontal viewport overflow: scrollWidth=" + effectiveScrollWidth + " > clientWidth=" + clientWidth);
+    if (horizontalOverflowConfirmed && horizontalOverflowPx > 1) {
+      issues.push("Horizontal viewport overflow: scrollWidth=" + scrollWidth + " > clientWidth=" + clientWidth);
     }
     if (undersizedTouchButtons.length > 0) {
       issues.push("Undersized touch buttons (<36px): " + undersizedTouchButtons.map((b) => b.label + "(" + b.width + "x" + b.height + ")").join(", "));
@@ -2499,8 +2449,8 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       probeDetected: true,
       clientWidth,
       clientHeight,
-      scrollWidth: effectiveScrollWidth,
-      horizontalOverflowPx: effectiveHorizontalOverflowPx,
+      scrollWidth,
+      horizontalOverflowPx,
       horizontalOverflowConfirmed,
       phase: snapshot?.phase,
       tick: snapshot?.tick,
@@ -2525,21 +2475,21 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       issues,
       passed: issues.length === 0,
     };
-    } finally {
-      if (appliedSafeAreaVars && docEl && docEl.style) {
-        for (const [prop, prevVal, prevPrio] of prevSafeAreaCssVars) {
-          try {
-            if (prevVal) {
-              docEl.style.setProperty(prop, prevVal, prevPrio);
-            } else if (typeof docEl.style.removeProperty === "function") {
-              docEl.style.removeProperty(prop);
-            }
-          } catch {}
-        }
-      }
-    }
   } catch {
     return empty();
+  } finally {
+    for (const [prop, value, priority] of previousSafeAreaCssVars) {
+      try {
+        if (value === null) rootStyle.removeProperty(prop);
+        else rootStyle.setProperty(prop, value, priority);
+      } catch {}
+    }
+    if (initiallyUnstyledRoot) {
+      try {
+        // Reading the attribute materializes Chromium's pending CSSOM updates before removal.
+        if (initiallyUnstyledRoot.getAttribute("style") === "") initiallyUnstyledRoot.removeAttribute("style");
+      } catch {}
+    }
   }
 })`;
 

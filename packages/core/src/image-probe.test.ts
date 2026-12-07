@@ -1,3 +1,4 @@
+import { crc32 } from "node:zlib";
 import { Document, NodeIO } from "@gltf-transform/core";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
@@ -57,6 +58,7 @@ describe("image-probe 4K RGBA PNG scanline headroom & decompression bomb cap", (
     expect(MAX_DECODED_IMAGE_BYTES).toBeGreaterThanOrEqual(4096 * (4096 * 4 + 1));
 
     const png4k = await makeSolidPng(4096, 4096, false);
+    expect([...png4k.subarray(24, 26)]).toEqual([8, 6]);
     const probed = probeImageBytes(png4k, { stillOnly: true });
     expect(probed).toMatchObject({
       mediaType: "image/png",
@@ -66,6 +68,7 @@ describe("image-probe 4K RGBA PNG scanline headroom & decompression bomb cap", (
     });
 
     const adam7Png4k = await makeSolidPng(4096, 4096, true);
+    expect(adam7Png4k[28]).toBe(1);
     expect(probeImageBytes(adam7Png4k, { stillOnly: true })).toMatchObject({
       mediaType: "image/png",
       width: 4096,
@@ -93,9 +96,27 @@ describe("image-probe 4K RGBA PNG scanline headroom & decompression bomb cap", (
     });
   }, 30_000);
 
-  it("still rejects oversized PNG decompression bombs exceeding MAX_DECODED_IMAGE_BYTES", async () => {
-    const pngBomb = await makeSolidPng(5120, 5120, false);
-    expect(() => probeImageBytes(pngBomb, { stillOnly: true })).toThrow(ImageProbeError);
-    expect(() => probeImageBytes(pngBomb, { stillOnly: true })).toThrow(/exceeds limit/);
-  }, 15_000);
+  it("reserves the extra scanline bytes for up-to-4K images and keeps the configured dimension ceiling", async () => {
+    const overBudget = await makeSolidPng(4097, 4096);
+    expect(() => probeImageBytes(overBudget, { stillOnly: true })).toThrow(/exceeds limit/);
+
+    const wide = await makeSolidPng(4097, 16);
+    expect(probeImageBytes(wide).width).toBe(4097);
+    expect(() => probeImageBytes(wide, { maxDimension: 4096 })).toThrow(/dimensions.*exceed/);
+  });
+
+  it("rejects oversized headers and bounds inflation to the declared scanline size", async () => {
+    const png = await makeSolidPng(32, 32);
+    function setDimensions(width: number, height: number) {
+      png.writeUInt32BE(width, 16);
+      png.writeUInt32BE(height, 20);
+      png.writeUInt32BE(crc32(png.subarray(12, 29)), 29);
+    }
+
+    setDimensions(0xffffffff, 0xffffffff);
+    expect(() => probeImageBytes(png, { maxDimension: NaN })).toThrow(/dimensions.*exceed/);
+    setDimensions(1, 1);
+    expect(() => probeImageBytes(png, { stillOnly: true })).toThrow(ImageProbeError);
+    expect(() => probeImageBytes(png, { stillOnly: true })).toThrow(/oversized PNG IDAT zlib payload/);
+  });
 });

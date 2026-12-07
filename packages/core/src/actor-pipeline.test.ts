@@ -1350,6 +1350,19 @@ it("enforces zero-Blender WASM normalization when preferWasm=true is combined wi
     expect(res.blenderVersion).toBeNull();
     expect(res.inspection.bounds!.max[1]).toBeCloseTo(1.8, 2);
     expect(res.warnings.some((w) => w.includes("零 Blender WASM") && w.includes("运行时材质"))).toBe(true);
+
+    const styleOnly = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: res.outputPath,
+      role: "humanoid_actor",
+      targetHeightMeters: 1.8,
+      preferWasm: true,
+      styleMode: "stylized-cel",
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(styleOnly.mode).toBe("contract-sidecar");
+    expect(styleOnly.contract.styleMode).toBe("stylized-cel");
+    expect(styleOnly.outputSha256).toBe(res.outputSha256);
   } finally {
     discovery.mockRestore();
   }

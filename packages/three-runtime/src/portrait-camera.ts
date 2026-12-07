@@ -79,22 +79,24 @@ function finiteNonNegative(value: number | undefined, fallback: number): number 
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
+function usableAspect(value: number | undefined, fallback: number): number {
+  // Keep aspect arithmetic and the perspective matrix finite even at floating-point limits.
+  return clampValue(finitePositive(value, fallback), Number.EPSILON, 1 / Number.EPSILON);
+}
+
 /**
  * Computes a perspective camera distance that keeps horizontal framing intact on narrow/portrait
  * viewports (such as `390x844` mobile portrait) without altering landscape (`>= referenceAspect`)
  * framing.
  */
 export function computeAspectFittedCameraDistance(options: AspectFittedCameraDistanceOptions): number {
-  const refAspect = Math.max(0.1, finitePositive(options.referenceAspect, DEFAULT_PORTRAIT_REFERENCE_ASPECT));
-  const aspect = finitePositive(options.aspect, refAspect);
+  const refAspect = usableAspect(options.referenceAspect, DEFAULT_PORTRAIT_REFERENCE_ASPECT);
+  const aspect = usableAspect(options.aspect, refAspect);
   const fovDeg = clampValue(finitePositive(options.fovDeg, 45), 1, 175);
   const baseDistance = finiteNonNegative(options.baseDistance, 0);
   const margin = finitePositive(options.margin, 1);
   const minDistance = finiteNonNegative(options.minDistance, baseDistance);
-  const maxDistance =
-    typeof options.maxDistance === "number" && Number.isFinite(options.maxDistance) && options.maxDistance >= minDistance
-      ? options.maxDistance
-      : Infinity;
+  const maxDistance = Math.max(minDistance, finiteNonNegative(options.maxDistance, Number.MAX_VALUE));
 
   const tanHalfV = Math.tan(THREE.MathUtils.degToRad(fovDeg) * 0.5);
   const tanHalfH = tanHalfV * aspect;
@@ -130,8 +132,8 @@ export function computeAspectFittedCameraDistance(options: AspectFittedCameraDis
  * capped so callers can combine FOV expansion with dolly pullback without fisheye distortion).
  */
 export function computePortraitAwareFov(options: PortraitAwareFovOptions): PortraitAwareFovResult {
-  const refAspect = Math.max(0.1, finitePositive(options.referenceAspect, DEFAULT_PORTRAIT_REFERENCE_ASPECT));
-  const aspect = finitePositive(options.aspect, refAspect);
+  const refAspect = usableAspect(options.referenceAspect, DEFAULT_PORTRAIT_REFERENCE_ASPECT);
+  const aspect = usableAspect(options.aspect, refAspect);
   const baseFovDeg = clampValue(finitePositive(options.baseFovDeg, 45), 1, 170);
   const minFovDeg = clampValue(finitePositive(options.minFovDeg, baseFovDeg), 1, 170);
   const maxFovDeg = clampValue(
@@ -141,12 +143,10 @@ export function computePortraitAwareFov(options: PortraitAwareFovOptions): Portr
   );
 
   const baseTanHalfV = Math.tan(THREE.MathUtils.degToRad(baseFovDeg) * 0.5);
-  let fovDeg: number;
+  let fovDeg = baseFovDeg;
   let recommendedDistanceMultiplier = 1;
 
-  if (aspect >= refAspect) {
-    fovDeg = clampValue(baseFovDeg, minFovDeg, maxFovDeg);
-  } else {
+  if (aspect < refAspect) {
     const desiredTanHalfV = baseTanHalfV * (refAspect / aspect);
     const uncappedFovDeg = THREE.MathUtils.radToDeg(2 * Math.atan(desiredTanHalfV));
     fovDeg = clampValue(uncappedFovDeg, minFovDeg, maxFovDeg);
@@ -176,25 +176,9 @@ export function applyPortraitAwareFov(
   camera: THREE.PerspectiveCamera,
   options: ApplyPortraitAwareFovOptions,
 ): PortraitAwareFovResult {
-  const aspect =
-    typeof options.aspect === "number" && Number.isFinite(options.aspect) && options.aspect > 0
-      ? options.aspect
-      : typeof options.width === "number" &&
-          typeof options.height === "number" &&
-          Number.isFinite(options.width) &&
-          Number.isFinite(options.height) &&
-          options.width > 0 &&
-          options.height > 0
-        ? options.width / options.height
-        : finitePositive(camera.aspect, DEFAULT_PORTRAIT_REFERENCE_ASPECT);
-
-  const result = computePortraitAwareFov({
-    baseFovDeg: options.baseFovDeg,
-    aspect,
-    ...(options.referenceAspect !== undefined ? { referenceAspect: options.referenceAspect } : {}),
-    ...(options.minFovDeg !== undefined ? { minFovDeg: options.minFovDeg } : {}),
-    ...(options.maxFovDeg !== undefined ? { maxFovDeg: options.maxFovDeg } : {}),
-  });
+  const viewportAspect = finitePositive(options.width, 0) / finitePositive(options.height, 0);
+  const aspect = finitePositive(options.aspect, finitePositive(viewportAspect, camera.aspect));
+  const result = computePortraitAwareFov({ ...options, aspect });
 
   camera.aspect = result.aspect;
   camera.fov = result.fovDeg;
