@@ -1913,4 +1913,69 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("does not penalize custom 3D fighting/action games in surface_feedback_and_trails while keeping racing/skiing/surfing trail gates strict", () => {
+    const richFrames = { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) };
+
+    // 1. Custom 3D fighting game reporting ContactBus contactEventsCount=0 and surfaceTrailPoints=0 during neutral movement -> deliverable!
+    const fightingNeutral = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      gameplayVerified: true,
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        surfaceTrailPoints: 0,
+        contactEventsCount: 0,
+      },
+    });
+    expect(fightingNeutral.tier).toBe("deliverable");
+    expect(fightingNeutral.score0to10).toBe(10);
+    expect(fightingNeutral.checks.find((c) => c.id === "surface_feedback_and_trails")).toMatchObject({
+      required: false,
+      passed: true,
+    });
+
+    // 2. Custom 3D fighting game reporting combat ContactBus hits without continuous ground tracks -> deliverable!
+    const { surfaceTrailPoints: _noTrailProp, ...fightingNoTrailRuntime } = BASE_RUNTIME;
+    const fightingCombat = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      gameplayVerified: true,
+      frames: richFrames,
+      runtime: {
+        ...fightingNoTrailRuntime,
+        contactEventsCount: 5,
+      },
+    });
+    expect(fightingCombat.tier).toBe("deliverable");
+    expect(fightingCombat.checks.find((c) => c.id === "surface_feedback_and_trails")).toMatchObject({
+      required: false,
+      passed: true,
+    });
+
+    // 3. Trail-carving archetypes (slope-glide-3d, street-racer-3d, ocean-skiff-3d) STILL strictly require surface_feedback_and_trails!
+    for (const archetypeId of ["slope-glide-3d", "street-racer-3d", "ocean-skiff-3d"] as const) {
+      const racingNoTrails = evaluateDeliverableQuality({
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        archetypeId,
+        gameplayVerified: true,
+        frames: richFrames,
+        runtime: {
+          ...BASE_RUNTIME,
+          ...(archetypeId === "ocean-skiff-3d" ? { attachmentErrorMeters: 0.05 } : {}),
+          surfaceTrailPoints: 0,
+          contactEventsCount: 0,
+        },
+      });
+      expect(racingNoTrails.tier).not.toBe("deliverable");
+      expect(racingNoTrails.checks.find((c) => c.id === "surface_feedback_and_trails")).toMatchObject({
+        required: true,
+        passed: false,
+      });
+    }
+  });
 });

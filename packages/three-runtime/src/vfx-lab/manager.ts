@@ -24,6 +24,7 @@ import {
   type VfxInstanceHandle,
   type VfxLabManager,
   type VfxLabManagerOptions,
+  type VfxLabResetOptions,
   type VfxLabStats,
   type VfxLayerSpec,
   type VfxMangaLayerSpec,
@@ -791,13 +792,20 @@ export function createVfxLabManager(
     }
   }
 
-  function reset(): void {
+  function clear(): void {
     if (disposed) return;
     while (activeList.length > 0) {
       releaseInstance(activeList[activeList.length - 1]!);
     }
-    lastSimTime = 0;
     activeParticles = 0;
+  }
+
+  function reset(resetOpts?: VfxLabResetOptions): void {
+    if (disposed) return;
+    clear();
+    if (resetOpts?.resetClock !== false) {
+      lastSimTime = 0;
+    }
     nextInstanceId = 0;
     recycledOnOverflow = 0;
   }
@@ -877,6 +885,7 @@ export function createVfxLabManager(
     spawnCustom,
     update,
     warmup,
+    clear,
     reset,
     getActiveCount,
     getStats,

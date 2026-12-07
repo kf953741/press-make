@@ -760,6 +760,7 @@ export {
   type VfxInstanceHandle,
   type VfxLabManager,
   type VfxLabManagerOptions,
+  type VfxLabResetOptions,
   type VfxLabStats,
   type VfxLayerSpec,
   type VfxPaletteId,
@@ -795,3 +796,15 @@ export {
   type ThreeAudioGainNodeLike,
   type ThreeAudioParamLike,
 } from "./audio-bridge.js";
+
+export {
+  DEFAULT_MAX_PORTRAIT_FOV_DEG,
+  DEFAULT_PORTRAIT_REFERENCE_ASPECT,
+  applyPortraitAwareFov,
+  computeAspectFittedCameraDistance,
+  computePortraitAwareFov,
+  type ApplyPortraitAwareFovOptions,
+  type AspectFittedCameraDistanceOptions,
+  type PortraitAwareFovOptions,
+  type PortraitAwareFovResult,
+} from "./portrait-camera.js";

@@ -105,6 +105,17 @@ export {
   parseGameSelfTestsResult,
 } from "./game-self-tests.js";
 
+export function formatHorizontalOverflowFailureMessage(
+  navigationError: string | null | undefined,
+  scrollWidth: number,
+  clientWidth: number,
+): string {
+  if (navigationError) {
+    return `Cannot verify horizontal overflow because boot failed: ${navigationError}`;
+  }
+  return `Horizontal overflow detected: scrollWidth=${scrollWidth} > clientWidth=${clientWidth}`;
+}
+
 export async function readHostAudioObservationSafe(page: Page): Promise<HostAudioObservation | undefined> {
   try {
     const raw = await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN);
@@ -1224,7 +1235,7 @@ export class PlaywrightPlaytestRunner {
         ...(overflowOk
           ? {}
           : {
-              message: `Horizontal overflow detected: scrollWidth=${probe.scrollW} > clientWidth=${probe.clientW}`,
+              message: formatHorizontalOverflowFailureMessage(navigationError, probe.scrollW, probe.clientW),
             }),
       });
 

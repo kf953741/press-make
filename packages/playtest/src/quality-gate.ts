@@ -443,9 +443,14 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
     requiresAnimatedRig,
     requireFootSlip: slope || contract.actorContact === "grounded" || footObserved || !requireAttachment,
     requireAttachment,
-    requiresSurfaceTrails: Boolean(template?.requiresSurfaceTrails || runtimeArchetype?.requiresSurfaceTrails ||
-      contract.requiresSurfaceTrails || (isCustom3D &&
-        observations.some(rt => rt.surfaceTrailPoints !== undefined || rt.contactEventsCount !== undefined))),
+    requiresSurfaceTrails: Boolean(
+      template?.requiresSurfaceTrails ||
+      runtimeArchetype?.requiresSurfaceTrails ||
+      contract.requiresSurfaceTrails ||
+      (isCustom3D &&
+        contract.requiresSurfaceTrails !== false &&
+        observations.some(rt => finite(rt.surfaceTrailPoints) && rt.surfaceTrailPoints >= 4)),
+    ),
     audio: contract.requireAudioResponse ?? true,
     controls: slope ? slopeControls() : [],
     tuning: slope || Boolean(contract.requireTuningSensitivity),

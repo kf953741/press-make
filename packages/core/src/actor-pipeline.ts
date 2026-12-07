@@ -848,11 +848,6 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     throw new Error(`Actor optimization requires a separate output path; original source is preserved. ${separateOutputHint}`);
   }
   const inputHasDraco = inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
-  const canUseWasm =
-    !options.spawnSpec &&
-    !options.autoRig &&
-    !needsStylePass &&
-    !needsMaterialUpgrade;
   const canUseWasmFallback = !options.spawnSpec && !needsMaterialUpgrade;
   const needsWasmTransform = Boolean(
     needsBoundsNormalization ||
@@ -896,7 +891,17 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   };
 
   if (needsBlender) {
-    if (options.preferWasm && canUseWasm) {
+    if (options.preferWasm && canUseWasmFallback) {
+      if (options.autoRig && !inspection.hasSkinningAttributes) {
+        warnings.push(
+          "当前走零 Blender 纯 WASM/契约路径，未执行离线自动绑骨；如需骨骼动作，请使用云端自动绑骨（Meshy/Tripo）或导入已带骨骼的 GLB，运行时也将自动启用程序动作。",
+        );
+      }
+      if (needsStylePass) {
+        warnings.push(
+          "已通过零 Blender WASM 路径完成规范化，风格化着色与描边将由运行时材质接管。",
+        );
+      }
       await runWasmNormalization();
     } else {
       const blender = options.spawnSpec

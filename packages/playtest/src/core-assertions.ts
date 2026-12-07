@@ -217,6 +217,24 @@ export function isClockMetricKey(key: string): boolean {
   return CLOCK_METRIC_RE.test(key.replace(/[-_ ]/g, ""));
 }
 
+const AUDIO_AMPLITUDE_METRIC_KEYS = new Set([
+  "audioOutputPeak",
+  "audioPeakDelta",
+  "audioRms",
+  "audioWindLevel",
+]);
+
+/**
+ * Returns true for real-time hardware audio amplitude telemetry keys (e.g. AnalyserNode
+ * peaks/RMS from looping BGM) that depend on wall-clock audio decode/playback phase and
+ * may legitimately jitter across deterministic simulation runs.
+ * Deterministic audio state keys (`audioMuted`, `audioUnlocked`, `audioContextState`,
+ * `audioCueCount`) remain strictly diffed, while live peaks are verified by `audio_responsiveness`.
+ */
+export function isNonDeterministicAudioAmplitudeKey(key: string): boolean {
+  return AUDIO_AMPLITUDE_METRIC_KEYS.has(key);
+}
+
 function formatDiffValue(value: number | string | boolean | undefined, decimals?: number): string {
   if (typeof value === "number") {
     return Number.isFinite(value) && decimals !== undefined ? value.toFixed(decimals) : String(value);
@@ -308,14 +326,14 @@ function describeObjectsDiff(
   return diffs;
 }
 
-function isClockTelemetry(a: GameSnapshot, b: GameSnapshot, key: string): boolean {
-  if (!isClockMetricKey(key)) return false;
-  // Allow clock telemetry to be sampled sparsely, but keep string/boolean state
-  // and malformed numeric telemetry in the comparison even under a clock name.
+function isNonDeterministicTelemetry(a: GameSnapshot, b: GameSnapshot, key: string): boolean {
+  if (!isClockMetricKey(key) && !isNonDeterministicAudioAmplitudeKey(key)) return false;
+  // Allow clock and real-time hardware audio amplitude telemetry to be sampled sparsely or jitter
+  // across runs, but keep string/boolean state and malformed numeric telemetry in the comparison.
   return [a.metrics[key], b.metrics[key]].every(value => value === undefined || Number.isFinite(value));
 }
 
-function describeMetricsDiff(
+export function describeMetricsDiff(
   a: GameSnapshot,
   b: GameSnapshot,
   allowedKeys?: ReadonlySet<string>,
@@ -327,7 +345,7 @@ function describeMetricsDiff(
   for (const k of keys) {
     const va = Object.hasOwn(a.metrics, k) ? a.metrics[k] : undefined;
     const vb = Object.hasOwn(b.metrics, k) ? b.metrics[k] : undefined;
-    if (!isClockTelemetry(a, b, k) && valuesDiffer(va, vb, 0.01)) {
+    if (!isNonDeterministicTelemetry(a, b, k) && valuesDiffer(va, vb, 0.01)) {
       diffs.push(`metric.${k} (${labelA}=${formatDiffValue(va)}, ${labelB}=${formatDiffValue(vb)})`);
     }
   }

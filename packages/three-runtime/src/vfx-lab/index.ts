@@ -40,6 +40,7 @@ export {
   type VfxInstanceHandle,
   type VfxLabManager,
   type VfxLabManagerOptions,
+  type VfxLabResetOptions,
   type VfxLabStats,
   type VfxLayerSpec,
   type VfxMangaLayerSpec,

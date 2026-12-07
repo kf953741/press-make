@@ -537,6 +537,11 @@ export interface VfxLabStats {
   readonly lastSimTime: number;
 }
 
+export interface VfxLabResetOptions {
+  /** Whether to reset internal simulation clock (`lastSimTime`) to 0 (default: true). */
+  readonly resetClock?: boolean;
+}
+
 export interface VfxLabManager {
   readonly root: THREE.Group;
   registerRecipe(recipe: unknown): VfxRegisteredRecipe;
@@ -549,7 +554,10 @@ export interface VfxLabManager {
   spawnCustom(recipe: unknown, options?: VfxSpawnOptions): VfxInstanceHandle;
   update(simTime: number): void;
   warmup(presetIds?: readonly VfxEffectId[]): void;
-  reset(): void;
+  /** Clears all active instances while preserving `lastSimTime` so mid-session spawns do not expire immediately. */
+  clear(): void;
+  /** Clears all active instances and resets counters; resets `lastSimTime` to 0 unless `resetClock: false`. */
+  reset(options?: VfxLabResetOptions): void;
   getActiveCount(): number;
   getStats(): VfxLabStats;
   dispose(): void;

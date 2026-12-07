@@ -25,7 +25,9 @@ interface ImageProbeOptions {
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_IMAGE_DIMENSION = 16_384;
 export const MAX_IMAGE_PIXELS = 67_108_864; // 64 MP
-export const MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024; // 64 MiB inflate cap
+// 64 MiB decoded pixel budget + 64 KiB headroom for PNG scanline filter bytes
+// (a valid 4096x4096 8-bit RGBA PNG inflates to 67,112,960 B non-interlaced or 67,116,544 B Adam7).
+export const MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024 + 64 * 1024;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);

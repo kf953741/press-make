@@ -1615,4 +1615,45 @@ describe("createOriginalThreeGame", () => {
       game.dispose();
     }
   });
+
+  it("emits Batch 2B data-pm-control/data-pm-hud markers and emulated safe-area CSS custom properties out of the box", () => {
+    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const mock = createMockWebGL2Renderer({ width: 390, height: 844 });
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Arena Test",
+      shellOptions: {
+        renderer: mock.renderer,
+        registerProbe: false,
+      },
+      touchActions: [
+        { id: "move-left", label: "左", side: "left", kind: "hold" },
+        { id: "light-atk", label: "轻击", side: "right", kind: "button", accent: true },
+      ],
+      getState: () => ({ statusText: "HP 100 | SCORE 0" }),
+    });
+    try {
+      const startBtn = env.containerEl.findById("btn-start");
+      const hudRestartBtn = env.containerEl.findById("btn-hud-restart");
+      const replayBtn = env.containerEl.findById("btn-restart");
+      const statusEl = env.containerEl.findByAttr("data-pm-status", "true")[0];
+      const leftBtn = env.containerEl.findByAttr("data-pm-action", "move-left")[0];
+      const atkBtn = env.containerEl.findByAttr("data-pm-action", "light-atk")[0];
+
+      expect(startBtn?.getAttribute("data-pm-control")).toBe("start");
+      expect(hudRestartBtn?.getAttribute("data-pm-control")).toBe("hud-restart");
+      expect(replayBtn?.getAttribute("data-pm-control")).toBe("restart");
+      expect(statusEl?.getAttribute("data-pm-hud")).toBe("status");
+      expect(leftBtn?.getAttribute("data-pm-control")).toBe("move-left");
+      expect(atkBtn?.getAttribute("data-pm-control")).toBe("light-atk");
+
+      const styleEl = env.doc.head.findById("pm-original-game-styles");
+      expect(styleEl?.textContent).toContain("max(12px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px))");
+      expect(styleEl?.textContent).toContain("max(16px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px))");
+      expect(styleEl?.textContent).toContain("var(--pm-safe-area-inset-left, 0px)");
+      expect(styleEl?.textContent).toContain("var(--pm-safe-area-inset-right, 0px)");
+    } finally {
+      game.dispose();
+    }
+  });
 });

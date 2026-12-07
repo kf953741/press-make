@@ -400,7 +400,7 @@ const HUD_CSS = `
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
-  padding: max(64px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  padding: max(64px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
   pointer-events: none;
 }
 .pm-orig-menu[hidden], .pm-orig-outcome[hidden], .pm-orig-topbar[hidden], .pm-orig-status[hidden], .pm-orig-touchbar[hidden] {
@@ -475,7 +475,7 @@ const HUD_CSS = `
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+  padding: max(12px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
   pointer-events: none;
 }
 .pm-orig-status {
@@ -524,7 +524,7 @@ const HUD_CSS = `
   align-items: flex-end;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  padding: 0 max(12px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
   pointer-events: none;
 }
 .pm-orig-touch-group {
@@ -1123,6 +1123,7 @@ export function createOriginalThreeGame<
     startBtn.type = "button";
     startBtn.className = "pm-orig-btn-primary";
     startBtn.setAttribute("data-pressmake-start", "true");
+    startBtn.setAttribute("data-pm-control", "start");
     startBtn.textContent = options.startButtonLabel?.trim() || "开始游戏";
     startBtn.style.minHeight = "46px";
     startBtn.style.minWidth = "148px";
@@ -1145,6 +1146,7 @@ export function createOriginalThreeGame<
     statusEl = doc.createElement("div");
     statusEl.className = "pm-orig-status";
     statusEl.setAttribute("data-pm-status", "true");
+    statusEl.setAttribute("data-pm-hud", "status");
     statusEl.hidden = true;
     topBarEl.appendChild(statusEl);
 
@@ -1156,6 +1158,7 @@ export function createOriginalThreeGame<
     hudRestartBtn.id = "btn-hud-restart";
     hudRestartBtn.type = "button";
     hudRestartBtn.className = "pm-orig-btn-restart";
+    hudRestartBtn.setAttribute("data-pm-control", "hud-restart");
     hudRestartBtn.textContent = options.restartButtonLabel?.trim() || "重开";
     hudRestartBtn.style.minWidth = "60px";
     hudRestartBtn.style.minHeight = "44px";
@@ -1192,6 +1195,7 @@ export function createOriginalThreeGame<
     replayBtn.id = "btn-restart";
     replayBtn.type = "button";
     replayBtn.className = "pm-orig-btn-primary";
+    replayBtn.setAttribute("data-pm-control", "restart");
     replayBtn.textContent = options.replayButtonLabel?.trim() || "再来一局";
     replayBtn.style.minHeight = "46px";
     replayBtn.style.minWidth = "148px";
@@ -1227,6 +1231,7 @@ export function createOriginalThreeGame<
         btn.type = "button";
         btn.className = "pm-orig-touch-btn";
         btn.setAttribute("data-pm-action", action.id);
+        btn.setAttribute("data-pm-control", action.id);
         btn.setAttribute("data-pm-kind", action.kind ?? "button");
         if (action.accent) btn.setAttribute("data-accent", "true");
         btn.textContent = action.label;

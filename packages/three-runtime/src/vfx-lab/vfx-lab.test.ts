@@ -1024,4 +1024,45 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
 
     mgr.dispose();
   });
+
+  it("preserves lastSimTime across clear() and reset({ resetClock: false }) so mid-session spawns stay alive", () => {
+    const scene = new THREE.Scene();
+    const mgr = createVfxLabManager(scene);
+
+    const round1Hit = mgr.spawn("flame-pillar");
+    mgr.update(12.5);
+    expect(round1Hit.isActive()).toBe(false);
+    expect(mgr.getStats().lastSimTime).toBeCloseTo(12.5, 5);
+
+    const lingering = mgr.spawn("frost-nova", { loop: true });
+    expect(lingering.isActive()).toBe(true);
+    expect(mgr.getActiveCount()).toBe(1);
+
+    // Mid-session round reset via clear() removes active VFX while preserving lastSimTime=12.5!
+    mgr.clear();
+    expect(lingering.isActive()).toBe(false);
+    expect(mgr.getActiveCount()).toBe(0);
+    expect(mgr.getStats().lastSimTime).toBeCloseTo(12.5, 5);
+
+    const round2Hit = mgr.spawn("flame-pillar");
+    mgr.update(12.6);
+    expect(round2Hit.isActive()).toBe(true);
+    expect(mgr.getActiveCount()).toBe(1);
+
+    // reset({ resetClock: false }) also preserves lastSimTime while resetting instance counters
+    mgr.reset({ resetClock: false });
+    expect(round2Hit.isActive()).toBe(false);
+    expect(mgr.getStats().lastSimTime).toBeCloseTo(12.6, 5);
+    const round3Hit = mgr.spawn("flame-pillar");
+    expect(round3Hit.id).toBe(1);
+    mgr.update(12.7);
+    expect(round3Hit.isActive()).toBe(true);
+
+    // Default reset() keeps backward-compatible clock reset to 0
+    mgr.reset();
+    expect(mgr.getActiveCount()).toBe(0);
+    expect(mgr.getStats().lastSimTime).toBe(0);
+
+    mgr.dispose();
+  });
 });

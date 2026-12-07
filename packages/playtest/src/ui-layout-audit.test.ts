@@ -1091,5 +1091,392 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
       };
       expect(PlaytestEvidenceSchema.safeParse(legacySaved).success).toBe(true);
     });
+
+    it("propagates emulated --pm-safe-area-inset-* CSS custom properties during audit and restores documentElement styles afterward", () => {
+      const styleMap = new Map<string, { value: string; priority: string }>([
+        ["--pm-safe-area-inset-top", { value: "8px", priority: "important" }],
+      ]);
+      const observedDuringAudit: Record<string, string> = {};
+      const docEl = {
+        tagName: "HTML",
+        clientWidth: 390,
+        clientHeight: 844,
+        scrollWidth: 390,
+        offsetHeight: 844,
+        getAttribute: () => null,
+        hasAttribute: () => false,
+        style: {
+          getPropertyValue: (prop: string) => styleMap.get(prop)?.value ?? "",
+          getPropertyPriority: (prop: string) => styleMap.get(prop)?.priority ?? "",
+          setProperty: (prop: string, value: string, priority = "") => {
+            styleMap.set(prop, { value, priority });
+          },
+          removeProperty: (prop: string) => {
+            const prev = styleMap.get(prop)?.value ?? "";
+            styleMap.delete(prop);
+            return prev;
+          },
+        },
+      };
+
+      const makeDynamicNode = (
+        id: string,
+        tagName: string,
+        attrs: Record<string, string>,
+        getRect: () => { left: number; top: number; width: number; height: number },
+        style: Record<string, string>,
+      ): MockDomNode => ({
+        tagName,
+        id,
+        className: "",
+        hidden: false,
+        inert: false,
+        parentElement: null,
+        children: [],
+        childNodes: [{ nodeType: 3, textContent: id }],
+        textContent: id,
+        clientWidth: 80,
+        scrollWidth: 80,
+        clientHeight: 48,
+        scrollHeight: 48,
+        getBoundingClientRect: () => {
+          observedDuringAudit.top = docEl.style.getPropertyValue("--pm-safe-area-inset-top");
+          observedDuringAudit.bottom = docEl.style.getPropertyValue("--pm-safe-area-inset-bottom");
+          observedDuringAudit.left = docEl.style.getPropertyValue("--pm-safe-area-inset-left");
+          observedDuringAudit.right = docEl.style.getPropertyValue("--pm-safe-area-inset-right");
+          const r = getRect();
+          return { ...r, right: r.left + r.width, bottom: r.top + r.height };
+        },
+        hasAttribute: (name: string) => name in attrs,
+        getAttribute: (name: string) => attrs[name] ?? null,
+        closest: () => null,
+        contains: (other: MockDomNode) => other.id === id,
+        _style: {
+          display: "block",
+          visibility: "visible",
+          opacity: "1",
+          overflowX: "visible",
+          overflowY: "visible",
+          textOverflow: "clip",
+          touchAction: "none",
+          pointerEvents: "auto",
+          backgroundColor: "rgba(15, 23, 42, 0.85)",
+          backgroundImage: "none",
+          borderTopWidth: "0px",
+          borderRightWidth: "0px",
+          borderBottomWidth: "0px",
+          borderLeftWidth: "0px",
+          ...style,
+        },
+        _zIndex: 10,
+        _order: 0,
+      });
+
+      const parseInset = (prop: string, minPx: number) => {
+        const parsed = Number.parseFloat(docEl.style.getPropertyValue(prop) || "0");
+        return Math.max(minPx, Number.isFinite(parsed) ? parsed : 0);
+      };
+
+      const topRestart = makeDynamicNode(
+        "btn-hud-restart",
+        "BUTTON",
+        { "data-pm-control": "hud-restart" },
+        () => ({ left: 318, top: parseInset("--pm-safe-area-inset-top", 12), width: 60, height: 44 }),
+        {},
+      );
+      const bottomAction = makeDynamicNode(
+        "touch-attack",
+        "BUTTON",
+        { "data-pm-control": "attack" },
+        () => {
+          const padBottom = parseInset("--pm-safe-area-inset-bottom", 16);
+          return { left: 310, top: 844 - padBottom - 48, width: 64, height: 48 };
+        },
+        {},
+      );
+      const nodes = [topRestart, bottomAction];
+      const ctxObj: Record<string, unknown> = {
+        innerWidth: 390,
+        innerHeight: 844,
+        visualViewport: { width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1 },
+        document: {
+          documentElement: docEl,
+          body: { scrollWidth: 390 },
+          fonts: { status: "loaded" },
+          querySelectorAll: (sel: string) => (sel.includes("meta[name='viewport']") ? [] : nodes),
+          elementsFromPoint: (px: number, py: number) =>
+            nodes.filter((n) => {
+              const r = n.getBoundingClientRect();
+              return px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+            }),
+        },
+        getComputedStyle: (el: MockDomNode) => el._style,
+      };
+      ctxObj.globalThis = ctxObj;
+
+      const script = buildInPageUiLayoutAuditScript(UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets);
+      const raw = runInContext(script, createContext(ctxObj));
+      const report = evaluateUiLayoutAudit(raw, {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 18,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      });
+
+      expect(observedDuringAudit).toEqual({
+        top: "47px",
+        bottom: "34px",
+        left: "0px",
+        right: "0px",
+      });
+      // Prior inline custom property + priority restored; previously unset vars removed cleanly!
+      expect(styleMap.get("--pm-safe-area-inset-top")).toEqual({ value: "8px", priority: "important" });
+      expect(styleMap.has("--pm-safe-area-inset-bottom")).toBe(false);
+      expect(styleMap.has("--pm-safe-area-inset-left")).toBe(false);
+      expect(styleMap.has("--pm-safe-area-inset-right")).toBe(false);
+
+      expect(report?.passed).toBe(true);
+      expect(report?.findings).toEqual([]);
+      expect(report?.dimensions?.safeArea).toBe("passed");
+      expect(report?.dimensions?.touchErgonomics).toBe("passed");
+    });
+
+    it("does not false-flag transparent pointer-events:none HUD wrappers while still catching unsafe child HUD, opaque panels, and controls", () => {
+      // 1. Transparent inset:0 pointer-events:none HUD wrapper wrapping compliant child [data-pm-hud] nodes -> PASSES!
+      const cleanWrappedRaw = runMockDomAudit({
+        width: 390,
+        height: 844,
+        viewportFit: "cover",
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        elements: [
+          {
+            tagName: "DIV",
+            id: "hud-shell",
+            attrs: { "data-pm-hud": "fighting-scoreboard" },
+            rect: { left: 0, top: 0, width: 390, height: 844 },
+            style: {
+              pointerEvents: "none",
+              backgroundColor: "rgba(0, 0, 0, 0)",
+              paddingTop: "102px",
+              paddingRight: "10px",
+              paddingBottom: "116px",
+              paddingLeft: "10px",
+            },
+          },
+          {
+            tagName: "DIV",
+            id: "p1-hp",
+            parentId: "hud-shell",
+            attrs: { "data-pm-hud": "p1-hp" },
+            text: "P1 100",
+            rect: { left: 10, top: 102, width: 150, height: 34 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
+          },
+          {
+            tagName: "DIV",
+            id: "p2-hp",
+            parentId: "hud-shell",
+            attrs: { "data-pm-hud": "p2-hp" },
+            text: "P2 100",
+            rect: { left: 230, top: 102, width: 150, height: 34 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
+          },
+          {
+            tagName: "BUTTON",
+            id: "touch-atk",
+            attrs: { "data-pm-control": "light-atk" },
+            text: "ATK",
+            rect: { left: 326, top: 754, width: 48, height: 48 },
+            style: { touchAction: "none" },
+          },
+        ],
+      });
+      const cleanWrapped = evaluateUiLayoutAudit(cleanWrappedRaw, {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 24,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      });
+      expect(cleanWrapped?.passed).toBe(true);
+      expect(cleanWrapped?.findings).toEqual([]);
+      expect(cleanWrapped?.dimensions?.safeArea).toBe("passed");
+
+      // 2. Transparent inset:0 padded wrapper without child [data-pm-hud] uses content box -> PASSES!
+      const paddedContentBoxRaw = runMockDomAudit({
+        width: 390,
+        height: 844,
+        viewportFit: "cover",
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        elements: [
+          {
+            tagName: "DIV",
+            id: "padded-shell",
+            attrs: { "data-pm-hud": "padded-shell" },
+            rect: { left: 0, top: 0, width: 390, height: 844 },
+            style: {
+              pointerEvents: "none",
+              backgroundColor: "transparent",
+              paddingTop: "60px",
+              paddingRight: "12px",
+              paddingBottom: "48px",
+              paddingLeft: "12px",
+            },
+          },
+          {
+            tagName: "SPAN",
+            id: "plain-score",
+            parentId: "padded-shell",
+            text: "SCORE 500",
+            rect: { left: 12, top: 60, width: 120, height: 24 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
+          },
+        ],
+      });
+      const paddedContentBox = evaluateUiLayoutAudit(paddedContentBoxRaw, {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 25,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      });
+      expect(paddedContentBox?.passed).toBe(true);
+      expect(paddedContentBox?.findings).toEqual([]);
+
+      // 3. Negative controls: unsafe child HUD, opaque banner, and transparent interactive button MUST STILL FAIL!
+      const unsafeViolationsRaw = runMockDomAudit({
+        width: 390,
+        height: 844,
+        viewportFit: "cover",
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        elements: [
+          {
+            tagName: "DIV",
+            id: "hud-shell",
+            attrs: { "data-pm-hud": "fighting-scoreboard" },
+            rect: { left: 0, top: 0, width: 390, height: 844 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(0, 0, 0, 0)" },
+          },
+          {
+            tagName: "DIV",
+            id: "unsafe-child-hud",
+            parentId: "hud-shell",
+            attrs: { "data-pm-hud": "unsafe-child-hud" },
+            text: "HP 100",
+            rect: { left: 12, top: 8, width: 120, height: 30 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
+          },
+          {
+            tagName: "DIV",
+            id: "opaque-banner",
+            attrs: { "data-pm-hud": "opaque-banner" },
+            rect: { left: 0, top: 0, width: 390, height: 40 },
+            style: { pointerEvents: "none", backgroundColor: "rgba(15, 23, 42, 0.85)" },
+          },
+          {
+            tagName: "BUTTON",
+            id: "transparent-btn",
+            attrs: { "data-pm-control": "transparent-btn" },
+            text: "BTN",
+            rect: { left: 320, top: 10, width: 48, height: 48 },
+            style: { backgroundColor: "rgba(0, 0, 0, 0)", touchAction: "none" },
+          },
+        ],
+      });
+      const unsafeViolations = evaluateUiLayoutAudit(unsafeViolationsRaw, {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 26,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      });
+      expect(unsafeViolations?.passed).toBe(false);
+      expect(unsafeViolations?.dimensions?.safeArea).toBe("failed");
+      const violationTargets = (unsafeViolations?.findings ?? [])
+        .filter((f) => f.code === "SAFE_AREA_VIOLATION" && f.severity === "blocking")
+        .map((f) => f.target);
+      expect(violationTargets).toEqual(
+        expect.arrayContaining(["unsafe-child-hud", "opaque-banner", "transparent-btn"]),
+      );
+      expect(violationTargets).not.toContain("fighting-scoreboard");
+    });
+
+    it("applies emulated --pm-safe-area-inset-* CSS variables in real Chromium layout and cleans them up afterward", async () => {
+      const { executablePath } = await resolveChromiumBinary();
+      const browser = await chromium.launch({
+        headless: true,
+        chromiumSandbox: true,
+        ...(executablePath ? { executablePath } : {}),
+        args: chromiumRenderingArgs(true, false),
+      });
+      try {
+        const page = await browser.newPage({
+          viewport: { width: 390, height: 844 },
+          deviceScaleFactor: 2,
+          isMobile: true,
+          hasTouch: true,
+        });
+        await page.setContent(`<!doctype html><html><head>
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <style>
+            * { box-sizing: border-box; margin: 0; }
+            html, body { width: 100%; height: 100%; overflow: hidden; }
+            .topbar {
+              position: fixed; top: 0; left: 0; right: 0; display: flex; justify-content: space-between;
+              padding: max(12px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) 12px 0 12px;
+              pointer-events: none;
+            }
+            .status {
+              pointer-events: none; background: rgba(11, 18, 34, 0.78); color: #fff; padding: 8px 14px; border-radius: 999px;
+            }
+            .restart { pointer-events: auto; min-width: 60px; min-height: 44px; }
+            .touchbar {
+              position: fixed; left: 0; right: 0; bottom: 0; display: flex; justify-content: flex-end;
+              padding: 0 12px max(16px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) 12px;
+              pointer-events: none;
+            }
+            .touch-btn { pointer-events: auto; min-width: 52px; min-height: 48px; touch-action: none; }
+            .hud-wrapper {
+              position: fixed; inset: 0; pointer-events: none; background: transparent;
+              padding: max(100px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) 12px max(96px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) 12px;
+            }
+            .hud-chip {
+              display: inline-block; pointer-events: none; background: rgba(15, 23, 42, 0.85); color: #fff; padding: 6px 12px;
+            }
+          </style>
+        </head><body>
+          <div class="topbar">
+            <div class="status" data-pm-hud="status">ROUND 1</div>
+            <button id="btn-hud-restart" class="restart" data-pm-control="hud-restart">重开</button>
+          </div>
+          <div class="hud-wrapper" data-pm-hud="fighting-scoreboard">
+            <div class="hud-chip" data-pm-hud="p1-hp">P1 100</div>
+          </div>
+          <div class="touchbar">
+            <button class="touch-btn" data-pm-control="light-atk">轻击</button>
+          </div>
+        </body></html>`);
+
+        const raw = await page.evaluate(
+          buildInPageUiLayoutAuditScript(UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets),
+        );
+        const report = evaluateUiLayoutAudit(raw, {
+          viewport: "mobile",
+          phase: "playing",
+          tick: 30,
+          injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        });
+        expect(report?.passed).toBe(true);
+        expect(report?.findings).toEqual([]);
+        expect(report?.dimensions?.safeArea).toBe("passed");
+        expect(report?.dimensions?.touchErgonomics).toBe("passed");
+
+        // Confirm inline CSS custom properties were cleaned up cleanly after the audit.
+        const leftover = await page.evaluate(() => ({
+          top: document.documentElement.style.getPropertyValue("--pm-safe-area-inset-top"),
+          bottom: document.documentElement.style.getPropertyValue("--pm-safe-area-inset-bottom"),
+        }));
+        expect(leftover).toEqual({ top: "", bottom: "" });
+      } finally {
+        await browser.close();
+      }
+    });
   });
 });

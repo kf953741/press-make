@@ -1314,3 +1314,43 @@ it("never shows install-Blender errors on standard zero-Blender actor intake whe
     discovery.mockRestore();
   }
 });
+
+it("enforces zero-Blender WASM normalization when preferWasm=true is combined with styleMode=stylized-cel", async () => {
+  const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
+    found: true,
+    compatible: true,
+    version: "4.3.0",
+    binaryPath: "/fake/blender-should-not-run",
+    realPath: "/fake/blender-should-not-run",
+    source: "configured",
+    diagnostic: null,
+  });
+  try {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-prefer-wasm-cel-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+    await writeFile(
+      path.join(ws, "art-source", "fighter_raw.glb"),
+      generateProceduralGlbBuffer({ preset: "crate", scale: 0.6 }).glbBuffer,
+    );
+
+    const res = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/fighter_raw.glb",
+      outputRelPath: "assets/models/fighter.glb",
+      role: "humanoid_actor",
+      targetHeightMeters: 1.8,
+      preferWasm: true,
+      styleMode: "stylized-cel",
+    });
+
+    expect(discovery).not.toHaveBeenCalled();
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe("wasm-normalized");
+    expect(res.blenderVersion).toBeNull();
+    expect(res.inspection.bounds!.max[1]).toBeCloseTo(1.8, 2);
+    expect(res.warnings.some((w) => w.includes("零 Blender WASM") && w.includes("运行时材质"))).toBe(true);
+  } finally {
+    discovery.mockRestore();
+  }
+});
