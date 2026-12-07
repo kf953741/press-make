@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   formatDirectorSpecPromptBlock,
   formatQuestionnaireAnswers,
+  type CodingSession,
 } from "@pressmake/protocol";
 import {
   LedgerConflictError,
@@ -33,6 +34,7 @@ import {
   createInTurnEvidenceCache,
   recordVerifiedInlineImages,
 } from "./director-and-media.js";
+import { LiveGrowthWatcher } from "./live-growth-watcher.js";
 import { playtestCandidateWorkspaceOp } from "./playtest-evidence.js";
 import {
   resolveHostToolSurface,
@@ -156,7 +158,7 @@ export async function submitAgentTurnOp(
     const playSessionLifetime = new AbortController();
     let interactiveOrder = 0;
     const retainCandidate = (workspaceDir: string | undefined) => {
-      if (!turnToken || !sync || req.expectedRevision !== 0 || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
+      if (!turnToken || !sync || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
         return undefined;
       }
       const order = ++interactiveOrder;
@@ -164,6 +166,9 @@ export async function submitAgentTurnOp(
         ...candidate, order, turnToken, casVersion: currentBase.casVersion, workerEpoch: sync.workerEpoch,
       });
     };
+    let activeWatcher: LiveGrowthWatcher | null = null;
+    const milestoneCounter = { value: 0 };
+    const lastGoodDigestRef = { value: null as string | null };
     const pendingPlaySessionActions = new Set<Promise<StudioPlaySessionActionResult>>();
     const cleanupTurnPlaySessions = async () => {
       playSessionLifetime.abort();
@@ -202,9 +207,9 @@ export async function submitAgentTurnOp(
             signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
           }),
         } : {}),
-        playtestCandidate: (opts) => {
+        playtestCandidate: async (opts) => {
           const retainBootedCandidate = retainCandidate(opts?.candidateWorkspaceDir);
-          return playtestCandidateWorkspaceOp(host, {
+          const result = await playtestCandidateWorkspaceOp(host, {
             candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
             ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
@@ -219,6 +224,19 @@ export async function submitAgentTurnOp(
             ...(retainBootedCandidate ? { retainBootedCandidate } : {}),
             onVerifiedEvidence: (verified) => evidenceCache.recordVerifiedEvidence(verified),
           });
+          if (result.ok && result.promotable) {
+            activeWatcher?.markPlaytestPassed();
+          }
+          if (result.screenshotDataUrls.length > 0) {
+            activeWatcher?.recordPlaytestScreenshots({
+              source: "playtest_candidate",
+              screenshotDataUrls: result.screenshotDataUrls,
+              passed: result.ok && result.promotable,
+              passedCount: result.passedCount,
+              totalCount: result.totalCount,
+            });
+          }
+          return result;
         },
         playSession: (args) => {
           const onCandidate = args.action === "open" ? retainCandidate(args.candidateWorkspaceDir) : undefined;
@@ -235,11 +253,95 @@ export async function submitAgentTurnOp(
               ...(preparePreviewSnapshot ? { beforeBuild: preparePreviewSnapshot } : {}),
               ...(onCandidate ? { onCandidate } : {}),
             },
-          );
+          ).then((result) => {
+            if (
+              result.ok &&
+              (args.action === "open" || args.action === "capture" || args.action === "inspect" || args.action === "act") &&
+              !result.consoleErrors?.length &&
+              !result.pageErrors?.length
+            ) {
+              activeWatcher?.markPlaytestPassed();
+            }
+            if (
+              result.ok &&
+              (args.action === "open" || args.action === "capture") &&
+              result.screenshotDataUrls &&
+              result.screenshotDataUrls.length > 0
+            ) {
+              activeWatcher?.recordPlaytestScreenshots({
+                source: "play_session",
+                screenshotDataUrls: result.screenshotDataUrls,
+                passed: !result.consoleErrors?.length && !result.pageErrors?.length,
+                ...(result.viewport ? { viewport: result.viewport } : {}),
+              });
+            }
+            return result;
+          });
           pendingPlaySessionActions.add(pending);
           return pending.finally(() => { pendingPlaySessionActions.delete(pending); });
         },
       });
+      const wrappedSession: CodingSession = {
+        adapterKind: session.adapterKind,
+        async run(input, onEvent) {
+          const attemptWorkDir = input.workspaceDir;
+          const liveCandidateKey = turnToken ?? input.attemptId;
+          const canTrackAttemptWork =
+            Boolean(attemptWorkDir) && attemptWorkDir !== ctx.canonicalWorkspaceDir;
+          if (turnToken && canTrackAttemptWork) {
+            host.registerActiveTurnWorkspace(ctx, turnToken, attemptWorkDir);
+          }
+          const watcher = canTrackAttemptWork
+            ? new LiveGrowthWatcher({
+                host,
+                ctx,
+                workspaceDir: attemptWorkDir,
+                attemptId: input.attemptId,
+                expectedRevision: req.expectedRevision,
+                ...(turnToken ? { turnToken } : {}),
+                ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
+                ...(sync
+                  ? {
+                      retainCandidate: (candidate) => {
+                        const order = ++interactiveOrder;
+                        return host.retainInteractiveCandidate(ctx, {
+                          ...candidate,
+                          order,
+                          turnToken: liveCandidateKey,
+                          casVersion: currentBase.casVersion,
+                          workerEpoch: sync.workerEpoch,
+                          emitPreviewReady: false,
+                        });
+                      },
+                    }
+                  : {}),
+                signal: input.signal
+                  ? AbortSignal.any([input.signal, abortController.signal])
+                  : abortController.signal,
+                milestoneCounter,
+                lastGoodDigestRef,
+              })
+            : null;
+          activeWatcher = watcher;
+          await watcher?.start();
+          try {
+            return await session.run(input, (event) => {
+              onEvent?.(event);
+              watcher?.handleRuntimeEvent(event);
+            });
+          } finally {
+            if (activeWatcher === watcher) activeWatcher = null;
+            await watcher?.stop();
+            if (turnToken && canTrackAttemptWork) {
+              host.unregisterActiveTurnWorkspace(turnToken, attemptWorkDir);
+            }
+          }
+        },
+        cancel: (attemptId) => session.cancel(attemptId),
+        awaitSettled: (attemptId) => session.awaitSettled(attemptId),
+        exportSnapshot: () => session.exportSnapshot(),
+        restore: (snapshot) => session.restore(snapshot),
+      };
       if (initialApproved) {
         skills = await host.listSkillsForProject(ctx);
         const rechecked = resolveInvokedSkills(
@@ -272,7 +374,7 @@ export async function submitAgentTurnOp(
         kind: isInitialCreate ? "create" : "edit",
         turnToken,
         abortController,
-        sessionOverride: session,
+        sessionOverride: wrappedSession,
         recordVisibleChat: true,
         ...(req.originalPrompt ? { visibleUserPrompt: req.originalPrompt } : {}),
         ...(req.effortMode ? { effortMode: req.effortMode } : {}),

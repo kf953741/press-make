@@ -14,3 +14,4 @@ export * from "./runtime-module.js";
 export * from "./art-recipe.js";
 export * from "./device-and-feedback.js";
 export * from "./vfx-recipe.js";
+export * from "./live-growth.js";

@@ -1,0 +1,795 @@
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  encodePngRgba,
+  generateProceduralGlbBuffer,
+  synthesizeProceduralWavBuffer,
+  type PlaytestExecutor,
+} from "@pressmake/core";
+import {
+  LiveGrowthEventSchema,
+  PlaytestEvidenceSchema,
+  type CodingRunRequest,
+  type LiveGrowthEvent,
+  type RuntimeEvent,
+  type SessionSnapshot,
+} from "@pressmake/protocol";
+import { MAX_IN_TURN_CANDIDATES, StudioHost, type SequencedStudioEvent } from "../../host.js";
+import { classifyLiveGrowthChange, LiveGrowthWatcher } from "./live-growth-watcher.js";
+
+const tempDirs: string[] = [];
+const hosts: StudioHost[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeMockSnapshot(): SessionSnapshot {
+  return {
+    formatVersion: 1,
+    adapterKind: "mock",
+    provider: "mock",
+    modelId: "mock-lg",
+    headerJson: "{}",
+    entriesJson: "[]",
+    activeLeafId: null,
+    savedAt: new Date().toISOString(),
+  };
+}
+
+function makePassingPlaytestExecutor(): PlaytestExecutor {
+  const png1x1 = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([40, 180, 250, 255]) });
+  return {
+    suiteVersion: "2.0.0",
+    async run(params) {
+      await mkdir(params.evidenceOutputDir, { recursive: true });
+      const rel = (abs: string) =>
+        params.evidenceBaseDir
+          ? path.relative(path.resolve(params.evidenceBaseDir), path.resolve(abs)).split(path.sep).join("/")
+          : abs;
+      const pathsByVp = new Map<string, string>();
+      for (const vp of params.profile.viewports) {
+        const abs = path.join(params.evidenceOutputDir, `${vp.id}.png`);
+        await writeFile(abs, png1x1);
+        pathsByVp.set(vp.id, rel(abs));
+      }
+      const traceAbs = path.join(params.evidenceOutputDir, "trace.json");
+      await writeFile(traceAbs, "{}");
+      return PlaytestEvidenceSchema.parse({
+        evidenceId: `ev-lg-${Math.random().toString(36).slice(2, 8)}`,
+        artifactDigestHex: params.artifact.artifactDigestHex,
+        testSuiteVersion: "2.0.0",
+        seed: params.seed,
+        startSceneId: params.startSceneId,
+        gameplayMode: params.profile.gameplayMode ?? "action",
+        hookDetected: true,
+        smokePromotionAuthorized: false,
+        verificationLevel: "gameplay_verified",
+        promotable: true,
+        environments: params.profile.viewports.map((vp) => ({
+          browserName: "chromium",
+          browserVersion: "136.0.0.0",
+          gpuBackend: "angle-metal",
+          renderMode: "hardware",
+          webgl2Available: true,
+          viewportId: vp.id,
+          viewportWidth: vp.width,
+          viewportHeight: vp.height,
+        })),
+        assertions: params.profile.viewports.flatMap((vp) =>
+          params.profile.mandatoryAssertions.map((id) => ({
+            id,
+            viewportId: vp.id,
+            name: id,
+            mandatory: true,
+            passed: true,
+            screenshotPath: pathsByVp.get(vp.id)!,
+          })),
+        ),
+        contactSheetPaths: params.profile.viewports.map((vp) => pathsByVp.get(vp.id)!),
+        tracePath: rel(traceAbs),
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        durationMs: 10,
+        createdAt: new Date().toISOString(),
+      });
+    },
+  };
+}
+
+function makeToolFinishedEvent(attemptId: string, toolName = "write_file"): RuntimeEvent {
+  return {
+    type: "tool_finished",
+    attemptId,
+    callId: `call-${Math.random().toString(36).slice(2, 8)}`,
+    toolName,
+    ok: true,
+    durationMs: 12,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function waitForCondition<T>(
+  predicate: () => T | undefined,
+  timeoutMs = 15_000,
+  label = "condition",
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = predicate();
+    if (val !== undefined) return val;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+}
+
+afterEach(async () => {
+  while (hosts.length > 0) {
+    await hosts.pop()!.closeProject().catch(() => {});
+  }
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+describe("classifyLiveGrowthChange", () => {
+  it("classifies every frozen milestone tier in exact priority order", () => {
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 0,
+        milestoneIndex: 1,
+        changedFiles: ["assets/models/hero.glb", "src/main.ts"],
+      }),
+    ).toEqual({
+      stageKind: "graybox",
+      badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+      milestoneLabel: "亮屏骨架",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 0,
+        milestoneIndex: 2,
+        changedFiles: ["assets/models/hero.glb", "assets/sprites/ui.png"],
+      }),
+    ).toEqual({
+      stageKind: "model3d",
+      badgeLabel: "✨ 3D 模型已上线 · 实时换装",
+      milestoneLabel: "换上3D角色",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 1,
+        milestoneIndex: 1,
+        changedFiles: ["assets/sprites/hero.png"],
+      }),
+    ).toEqual({
+      stageKind: "model3d",
+      badgeLabel: "✨ 新贴图/精灵已接入",
+      milestoneLabel: "换上美术素材",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 1,
+        milestoneIndex: 2,
+        changedFiles: ["src/vfx/arc-slash.vfx.json"],
+      }),
+    ).toEqual({
+      stageKind: "vfx_audio",
+      badgeLabel: "✨ 技能特效已接入",
+      milestoneLabel: "接入技能特效",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 1,
+        milestoneIndex: 2,
+        changedFiles: ["assets/audio/boss_bgm.mp3"],
+      }),
+    ).toEqual({
+      stageKind: "vfx_audio",
+      badgeLabel: "✨ 背景音乐已就绪",
+      milestoneLabel: "接入特效音效",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 1,
+        milestoneIndex: 2,
+        changedFiles: ["assets/audio/jump_sfx.wav"],
+      }),
+    ).toEqual({
+      stageKind: "vfx_audio",
+      badgeLabel: "✨ 交互音效已接入",
+      milestoneLabel: "接入特效音效",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 0,
+        milestoneIndex: 3,
+        changedFiles: ["src/main.ts"],
+        afterPlaytestPass: true,
+      }),
+    ).toEqual({
+      stageKind: "polish",
+      badgeLabel: "✨ 实机试玩通过 · 画面已打磨",
+      milestoneLabel: "成品打磨",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 0,
+        milestoneIndex: 2,
+        changedFiles: ["src/main.ts"],
+      }),
+    ).toEqual({
+      stageKind: "gameplay",
+      badgeLabel: "✨ 画面已更新 · 接入核心玩法",
+      milestoneLabel: "核心玩法",
+    });
+
+    expect(
+      classifyLiveGrowthChange({
+        expectedRevision: 1,
+        milestoneIndex: 1,
+        changedFiles: ["src/main.ts"],
+      }),
+    ).toEqual({
+      stageKind: "update",
+      badgeLabel: "✨ 画面已更新 · 接入新脚本",
+      milestoneLabel: "增量更新",
+    });
+  });
+});
+
+describe("LiveGrowthWatcher & StudioHost integration", () => {
+  it("probes valid edits, preserves last-known-good across broken multi-file edits, emits all bubble types, and supports turnToken media reads", async () => {
+    const projectDir = await makeTempDir("pm-lg-create-");
+    const turnToken = "live-growth-turn-1";
+    const events: SequencedStudioEvent[] = [];
+    const liveEvents = (): LiveGrowthEvent[] =>
+      events
+        .map((e) => e.event)
+        .filter(
+          (ev): ev is LiveGrowthEvent =>
+            ev.type === "live_preview_building" ||
+            ev.type === "live_preview_updated" ||
+            ev.type === "live_growth_bubble",
+        );
+
+    let stepLatchResolve: (() => void) | null = null;
+    const waitForStepRelease = (signal?: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        stepLatchResolve = resolve;
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    let sessionWorkspaceDir = "";
+    let emitRuntimeEvent: ((ev: RuntimeEvent) => void) | undefined;
+    let currentAttemptId = "";
+    let playtestFn:
+      | ((opts?: { candidateWorkspaceDir?: string }) => Promise<unknown>)
+      | undefined;
+    let readyResolve!: () => void;
+    const readyPromise = new Promise<void>((r) => {
+      readyResolve = r;
+    });
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ playtestCandidate }) => {
+        playtestFn = playtestCandidate;
+        return {
+          adapterKind: "mock",
+          async run(req: CodingRunRequest, onEvent?: (ev: RuntimeEvent) => void) {
+            sessionWorkspaceDir = req.workspaceDir;
+            emitRuntimeEvent = onEvent;
+            currentAttemptId = req.attemptId;
+            readyResolve();
+            await waitForStepRelease(req.signal);
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: "Built playable game progressively.",
+              inputTokens: 120,
+              outputTokens: 60,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock-lg",
+              snapshot: makeMockSnapshot(),
+            };
+          },
+          async cancel() {
+            stepLatchResolve?.();
+          },
+          async awaitSettled() {},
+          async exportSnapshot() {
+            return makeMockSnapshot();
+          },
+          async restore() {},
+        };
+      },
+    });
+    hosts.push(host);
+
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Live Growth Demo",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    const snap = await host.getProjectState();
+    const canonicalMainBefore = await readFile(path.join(projectDir, "src", "main.ts"), "utf8");
+    const tmpDirsBefore = (await readdir(os.tmpdir())).filter((n) => n.startsWith("pm-live-growth-"));
+
+    host.subscribe((ev) => events.push(ev));
+
+    const turnPromise = host.submitAgentTurn({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedRevision: 0,
+      expectedCasVersion: snap.pointers.casVersion,
+      prompt: "Make a sunlit adventure",
+      turnToken,
+    });
+    await readyPromise;
+
+    // 1. Write first valid edit -> graybox live_preview_updated
+    const mainPath = path.join(sessionWorkspaceDir, "src", "main.ts");
+    const origMain = await readFile(mainPath, "utf8");
+    const edit1 = `${origMain}\nexport const __liveGrowthStep = "step-1-graybox";\n`;
+    await writeFile(mainPath, edit1, "utf8");
+    emitRuntimeEvent?.(makeToolFinishedEvent(currentAttemptId));
+
+    const updated1 = await waitForCondition(() =>
+      liveEvents().find(
+        (ev): ev is Extract<LiveGrowthEvent, { type: "live_preview_updated" }> =>
+          ev.type === "live_preview_updated" && ev.milestoneIndex === 1,
+      ),
+    );
+    expect(LiveGrowthEventSchema.parse(updated1)).toEqual(updated1);
+    expect(updated1.stageKind).toBe("graybox");
+    expect(updated1.badgeLabel).toBe("✨ 亮屏骨架已就绪 · 可直接试玩");
+    expect(updated1.milestoneLabel).toBe("亮屏骨架");
+    expect(updated1.muteByDefault).toBe(true);
+    expect(updated1.changedFiles).toContain("src/main.ts");
+
+    // Mount candidate #1 via explicit candidateId AND verify default latest works when candidateId is omitted
+    const draft1 = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 0,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+      candidateId: updated1.candidateId,
+    });
+    expect(draft1.superseded).toBeUndefined();
+    if (draft1.superseded) throw new Error("Expected draft1");
+    expect((await fetch(`${draft1.baseUrl}/`)).status).toBe(200);
+
+    const draftDefault = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 0,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+    });
+    expect(draftDefault.superseded).toBeUndefined();
+    if (draftDefault.superseded) throw new Error("Expected default draft");
+    expect(draftDefault.candidateId).toBe(updated1.candidateId);
+
+    // Canonical workspace MUST remain 100% untouched mid-turn
+    expect(await readFile(path.join(projectDir, "src", "main.ts"), "utf8")).toBe(canonicalMainBefore);
+
+    // 2. Write a broken syntax edit -> emits non-alarming editing_in_progress while keeping candidate #1 servable!
+    await writeFile(mainPath, `${origMain}\nexport const broken = (((;\n`, "utf8");
+    emitRuntimeEvent?.(makeToolFinishedEvent(currentAttemptId));
+
+    const editingInProgress = await waitForCondition(() =>
+      liveEvents().find(
+        (ev): ev is Extract<LiveGrowthEvent, { type: "live_preview_building" }> =>
+          ev.type === "live_preview_building" && ev.probeState === "editing_in_progress",
+      ),
+    );
+    expect(editingInProgress.message).toBe("正在编写多文件改动...");
+    expect(editingInProgress.keepingLastGood).toBe(true);
+
+    // Previous good candidate #1 MUST still be mountable & servable!
+    const stillGood = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 0,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+      candidateId: updated1.candidateId,
+    });
+    expect(stillGood.superseded).toBeUndefined();
+    if (!stillGood.superseded) {
+      expect((await fetch(`${stillGood.baseUrl}/`)).status).toBe(200);
+    }
+
+    // 3. Write newly generated assets into attemptWork (small PNG, oversized PNG, GLB, VFX recipe, small SFX, large BGM)
+    await mkdir(path.join(sessionWorkspaceDir, "assets", "sprites"), { recursive: true });
+    await mkdir(path.join(sessionWorkspaceDir, "assets", "models"), { recursive: true });
+    await mkdir(path.join(sessionWorkspaceDir, "assets", "audio"), { recursive: true });
+    await mkdir(path.join(sessionWorkspaceDir, "src", "vfx"), { recursive: true });
+
+    const smallPng = encodePngRgba({ width: 8, height: 8, rgba: new Uint8Array(8 * 8 * 4).fill(200) });
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "sprites", "hero.png"), smallPng);
+
+    // Oversized incompressible PNG (> 220 KB) -> bubble must omit thumbnailDataUrl
+    const bigRgba = new Uint8Array(randomBytes(300 * 300 * 4));
+    const bigPng = encodePngRgba({ width: 300, height: 300, rgba: bigRgba });
+    expect(bigPng.byteLength).toBeGreaterThan(220 * 1024);
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "sprites", "backdrop.png"), bigPng);
+
+    const glbBuf = generateProceduralGlbBuffer({ preset: "crystal", seed: 7 }).glbBuffer;
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "models", "hero.glb"), glbBuf);
+
+    await writeFile(
+      path.join(sessionWorkspaceDir, "src", "vfx", "arc-slash.vfx.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "arc-slash",
+        name: "Arcane Slash",
+        surfaceMode: "daylight",
+        palette: ["#1e1b4b", "#8b5cf6", "#e0e7ff"],
+        paths: [],
+        layers: [
+          {
+            id: "l1",
+            name: "ring",
+            type: "mesh",
+            prim: "ring",
+            grad: [{ t: 0, c: "#8b5cf6" }, { t: 1, c: "#e0e7ff" }],
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const smallSfx = synthesizeProceduralWavBuffer({ preset: "jump", durationSec: 0.25, seed: 1 });
+    expect(smallSfx.wavBuffer.byteLength).toBeLessThanOrEqual(384 * 1024);
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "audio", "jump.wav"), smallSfx.wavBuffer);
+
+    const largeBgm = synthesizeProceduralWavBuffer({ preset: "bgm_chiptune", durationSec: 5.5, seed: 2 });
+    expect(largeBgm.wavBuffer.byteLength).toBeGreaterThan(384 * 1024);
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "audio", "battle_bgm.wav"), largeBgm.wavBuffer);
+
+    // Fix src/main.ts so milestone 2 compiles cleanly
+    await writeFile(mainPath, `${origMain}\nexport const __liveGrowthStep = "step-2-assets";\n`, "utf8");
+    emitRuntimeEvent?.(makeToolFinishedEvent(currentAttemptId));
+
+    const bubbles = await waitForCondition(() => {
+      const list = liveEvents().filter(
+        (ev): ev is Extract<LiveGrowthEvent, { type: "live_growth_bubble" }> =>
+          ev.type === "live_growth_bubble",
+      );
+      return list.length >= 6 ? list : undefined;
+    });
+
+    const byPath = new Map(bubbles.map((b) => [b.bubble.relPath, b.bubble]));
+    const smallImgBubble = byPath.get("assets/sprites/hero.png");
+    expect(smallImgBubble?.kind).toBe("image");
+    expect(smallImgBubble?.thumbnailDataUrl).toMatch(/^data:image\/png;base64,/);
+
+    const bigImgBubble = byPath.get("assets/sprites/backdrop.png");
+    expect(bigImgBubble?.kind).toBe("image");
+    expect(bigImgBubble?.thumbnailDataUrl).toBeUndefined();
+
+    const glbBubble = byPath.get("assets/models/hero.glb");
+    expect(glbBubble?.kind).toBe("model3d");
+    expect(glbBubble?.model3dSummary?.triangles).toBeGreaterThan(0);
+    expect(glbBubble?.model3dSummary?.meshes).toBeGreaterThan(0);
+    expect(glbBubble?.model3dSummary?.bytes).toBe(glbBuf.byteLength);
+
+    const vfxBubble = byPath.get("src/vfx/arc-slash.vfx.json");
+    expect(vfxBubble?.kind).toBe("vfx");
+    expect(vfxBubble?.vfxSummary?.recipeId).toBe("arc-slash");
+    expect(vfxBubble?.vfxSummary?.surfaceMode).toBe("daylight");
+    expect(vfxBubble?.vfxSummary?.layerCount).toBe(1);
+    expect(vfxBubble?.vfxSummary?.palette).toContain("#8b5cf6");
+
+    const sfxBubble = byPath.get("assets/audio/jump.wav");
+    expect(sfxBubble?.kind).toBe("audio_sfx");
+    expect(sfxBubble?.audioDataUrl).toMatch(/^data:audio\/wav;base64,/);
+    expect(sfxBubble?.durationSec).toBeGreaterThan(0);
+
+    const bgmBubble = byPath.get("assets/audio/battle_bgm.wav");
+    expect(bgmBubble?.kind).toBe("audio_music");
+    expect(bgmBubble?.audioDataUrl).toBeUndefined();
+
+    // Verify mid-turn readWorkspaceMediaAsset({ ..., turnToken }) reads uncommitted attemptWork safely!
+    const bgmAsset = await host.readWorkspaceMediaAsset({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      relPath: "assets/audio/battle_bgm.wav",
+      turnToken,
+    });
+    expect(bgmAsset.kind).toBe("audio");
+    expect(bgmAsset.dataUrl).toMatch(/^data:audio\/wav;base64,/);
+    expect(bgmAsset.bytes).toBe(largeBgm.wavBuffer.byteLength);
+
+    const vfxAsset = await host.readWorkspaceMediaAsset({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      relPath: "src/vfx/arc-slash.vfx.json",
+      turnToken,
+    });
+    expect(vfxAsset.kind).toBe("vfx");
+    expect(vfxAsset.vfxSummary?.recipeId).toBe("arc-slash");
+    expect(vfxAsset.vfxSummary?.palette).toContain("#8b5cf6");
+
+    // Wrong turnToken must NOT access active attemptWork
+    await expect(
+      host.readWorkspaceMediaAsset({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        relPath: "assets/audio/battle_bgm.wav",
+        turnToken: "wrong-turn-token",
+      }),
+    ).rejects.toThrow();
+
+    // Path traversal must be rejected even with valid turnToken
+    await expect(
+      host.readWorkspaceMediaAsset({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        relPath: "../escape.png",
+        turnToken,
+      }),
+    ).rejects.toThrow();
+
+    // Canonical workspace still has none of the uncommitted files!
+    expect(existsSync(path.join(projectDir, "assets", "audio", "battle_bgm.wav"))).toBe(false);
+
+    // 4. Invoke playtestCandidate -> emits playtest_screenshot bubble!
+    await playtestFn!({ candidateWorkspaceDir: sessionWorkspaceDir });
+    const shotBubble = await waitForCondition(() =>
+      liveEvents().find(
+        (ev): ev is Extract<LiveGrowthEvent, { type: "live_growth_bubble" }> =>
+          ev.type === "live_growth_bubble" && ev.bubble.kind === "playtest_screenshot",
+      ),
+    );
+    expect(shotBubble.bubble.thumbnailDataUrl).toMatch(/^data:image\/png;base64,/);
+
+    // Release turn and confirm commit + clean teardown of all candidates & temp dirs
+    stepLatchResolve!();
+    const res = await turnPromise;
+    expect(res.committed).toBe(true);
+
+    await expect(
+      host.startDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        expectedBaseRevision: 1,
+        expectedBaseCasVersion: (await host.getProjectState()).pointers.casVersion,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: updated1.candidateId,
+      }),
+    ).rejects.toThrow(/不可用/);
+
+    const leakedLiveDirs = (await readdir(os.tmpdir())).filter(
+      (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.includes(n),
+    );
+    expect(leakedLiveDirs).toEqual([]);
+  }, 45_000);
+
+  it("retains a bounded ring buffer of 6 candidates for expectedRevision > 0 edit turns and evicts oldest cleanly", async () => {
+    const projectDir = await makeTempDir("pm-lg-ring-");
+    const turnToken = "live-growth-ring-turn";
+    const updatedEvents: Array<Extract<LiveGrowthEvent, { type: "live_preview_updated" }>> = [];
+
+    let releaseTurn!: () => void;
+    const waitTurn = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    let readyResolve!: () => void;
+    const readyPromise = new Promise<void>((r) => {
+      readyResolve = r;
+    });
+    let sessionWorkspaceDir = "";
+    let emitRuntimeEvent: ((ev: RuntimeEvent) => void) | undefined;
+    let attemptId = "";
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: () => ({
+        adapterKind: "mock",
+        async run(req: CodingRunRequest, onEvent?: (ev: RuntimeEvent) => void) {
+          sessionWorkspaceDir = req.workspaceDir;
+          emitRuntimeEvent = onEvent;
+          attemptId = req.attemptId;
+          readyResolve();
+          await waitTurn;
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Ring buffer milestones done.",
+            inputTokens: 80,
+            outputTokens: 30,
+            costUsd: 0,
+            provider: "mock",
+            modelId: "mock-lg",
+            snapshot: makeMockSnapshot(),
+          };
+        },
+        async cancel() {
+          releaseTurn();
+        },
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return makeMockSnapshot();
+        },
+        async restore() {},
+      }),
+    });
+    hosts.push(host);
+
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Ring Buffer Demo",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    await host.ensureV1Bootstrapped({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+    });
+    const snap = await host.getProjectState();
+    expect(snap.pointers.previewRev).toBe(1);
+
+    const tmpDirsBefore = (await readdir(os.tmpdir())).filter((n) => n.startsWith("pm-live-growth-"));
+    host.subscribe(({ event }) => {
+      if (event.type === "live_preview_updated") updatedEvents.push(event);
+    });
+
+    const turnPromise = host.submitAgentTurn({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedRevision: 1,
+      expectedCasVersion: snap.pointers.casVersion,
+      prompt: "Iterate 7 times",
+      turnToken,
+    });
+    await readyPromise;
+
+    const mainPath = path.join(sessionWorkspaceDir, "src", "main.ts");
+    const baseMain = await readFile(mainPath, "utf8");
+
+    const totalEdits = MAX_IN_TURN_CANDIDATES + 1;
+    for (let i = 1; i <= totalEdits; i++) {
+      await writeFile(mainPath, `${baseMain}\nexport const __ringStep = ${i};\n`, "utf8");
+      emitRuntimeEvent?.(makeToolFinishedEvent(attemptId));
+      await waitForCondition(
+        () => updatedEvents.find((ev) => ev.milestoneIndex === i),
+        15_000,
+        `milestone ${i}`,
+      );
+    }
+
+    expect(updatedEvents).toHaveLength(totalEdits);
+    expect(updatedEvents[0]!.stageKind).toBe("update");
+    expect(updatedEvents[1]!.stageKind).toBe("gameplay");
+
+    // Candidate #1 was evicted when candidate #7 arrived
+    await expect(
+      host.startDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        expectedBaseRevision: 1,
+        expectedBaseCasVersion: snap.pointers.casVersion,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: updatedEvents[0]!.candidateId,
+      }),
+    ).rejects.toThrow(/不可用/);
+
+    // Earlier retained candidate (#2) and latest candidate (#7) are both servable during expectedRevision > 0!
+    for (const retained of [updatedEvents[1]!, updatedEvents[totalEdits - 1]!]) {
+      const preview = await host.startDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        expectedBaseRevision: 1,
+        expectedBaseCasVersion: snap.pointers.casVersion,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: retained.candidateId,
+      });
+      expect(preview.superseded).toBeUndefined();
+      if (preview.superseded) throw new Error("Expected retained candidate preview");
+      expect(preview.baseRevision).toBe(1);
+      expect(preview.candidateId).toBe(retained.candidateId);
+      expect((await fetch(`${preview.baseUrl}/`)).status).toBe(200);
+    }
+
+    releaseTurn();
+    const res = await turnPromise;
+    expect(res.committed).toBe(true);
+
+    const leakedLiveDirs = (await readdir(os.tmpdir())).filter(
+      (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.includes(n),
+    );
+    expect(leakedLiveDirs).toEqual([]);
+  }, 60_000);
+
+  it("skips debounced background compile probes for godot-4 while still emitting asset bubbles", async () => {
+    const workDir = await makeTempDir("pm-lg-godot-");
+    await mkdir(path.join(workDir, "assets", "sprites"), { recursive: true });
+    await writeFile(path.join(workDir, "project.godot"), "[application]\n", "utf8");
+
+    const emitted: Array<SequencedStudioEvent["event"]> = [];
+    const fakeHost = {
+      compilationCache: {
+        validateAndBuildWithReceipt: () => {
+          throw new Error("godot-4 must never trigger background auto-probe compilation");
+        },
+      },
+      emit: (event: SequencedStudioEvent["event"]) => {
+        emitted.push(event);
+        return {
+          seq: emitted.length,
+          projectId: "proj-godot",
+          projectSessionId: "sess-godot",
+          timestamp: new Date().toISOString(),
+          event,
+        };
+      },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["host"];
+
+    const fakeCtx = {
+      project: { projectId: "proj-godot", engineId: "godot-4" },
+      engine: { id: "godot-4" },
+      ledger: { getProjectPolicy: () => null },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["ctx"];
+
+    const watcher = new LiveGrowthWatcher({
+      host: fakeHost,
+      ctx: fakeCtx,
+      workspaceDir: workDir,
+      attemptId: "att-godot",
+      expectedRevision: 0,
+      turnToken: "tok-godot",
+      debounceMs: 25,
+      pollIntervalMs: 0,
+    });
+
+    await watcher.start();
+    try {
+      const png = encodePngRgba({ width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(120) });
+      await writeFile(path.join(workDir, "assets", "sprites", "icon.png"), png);
+      await writeFile(path.join(workDir, "main.gd"), "extends Node\n", "utf8");
+      watcher.handleRuntimeEvent(makeToolFinishedEvent("att-godot"));
+
+      await waitForCondition(
+        () => emitted.find((e) => e.type === "live_growth_bubble"),
+        5_000,
+        "godot asset bubble",
+      );
+      await new Promise((r) => setTimeout(r, 120));
+
+      expect(emitted.some((e) => e.type === "live_preview_building")).toBe(false);
+      expect(emitted.some((e) => e.type === "live_preview_updated")).toBe(false);
+      expect(emitted.some((e) => e.type === "live_growth_bubble")).toBe(true);
+    } finally {
+      await watcher.stop();
+    }
+  });
+});

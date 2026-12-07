@@ -446,6 +446,303 @@ export async function startSealedArtifactServer(
       } catch {}
     });
   } catch {}
+
+  let pmMuted = false;
+  try {
+    const searchParams = new URLSearchParams(window.location.search || "");
+    pmMuted = searchParams.get("pm_muted") === "1";
+  } catch {}
+
+  const trackedAudioContexts = new Set();
+  const explicitlySuspendedContexts = new WeakSet();
+  const hookedAudioPrototypes = new WeakSet();
+  const origAudioMethods = new WeakMap();
+  const trackedMediaElements = new Set();
+  const desiredMediaMuted = new WeakMap();
+
+  const mediaMutedDesc = (() => {
+    try {
+      return typeof HTMLMediaElement === "function"
+        ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "muted")
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  function getNativeMediaMuted(el) {
+    try {
+      if (mediaMutedDesc && typeof mediaMutedDesc.get === "function") {
+        return Boolean(mediaMutedDesc.get.call(el));
+      }
+      return Boolean(el.muted);
+    } catch {
+      return false;
+    }
+  }
+
+  function setNativeMediaMuted(el, muted) {
+    try {
+      if (mediaMutedDesc && typeof mediaMutedDesc.set === "function") {
+        mediaMutedDesc.set.call(el, Boolean(muted));
+      } else {
+        el.muted = Boolean(muted);
+      }
+    } catch {}
+  }
+
+  function applyMediaMute(el) {
+    if (!el || typeof el !== "object") return;
+    trackedMediaElements.add(el);
+    if (!desiredMediaMuted.has(el)) {
+      desiredMediaMuted.set(el, getNativeMediaMuted(el));
+    }
+    setNativeMediaMuted(el, pmMuted ? true : Boolean(desiredMediaMuted.get(el)));
+  }
+
+  function scanMediaElements(root) {
+    try {
+      if (!root) return;
+      if (typeof HTMLMediaElement === "function" && root instanceof HTMLMediaElement) {
+        applyMediaMute(root);
+      }
+      if (typeof root.querySelectorAll === "function") {
+        const list = root.querySelectorAll("audio, video");
+        for (let i = 0; i < list.length; i++) applyMediaMute(list[i]);
+      }
+    } catch {}
+  }
+
+  try {
+    if (mediaMutedDesc && mediaMutedDesc.configurable && typeof mediaMutedDesc.get === "function" && typeof mediaMutedDesc.set === "function") {
+      Object.defineProperty(HTMLMediaElement.prototype, "muted", {
+        configurable: true,
+        enumerable: mediaMutedDesc.enumerable !== false,
+        get() {
+          return mediaMutedDesc.get.call(this);
+        },
+        set(val) {
+          trackedMediaElements.add(this);
+          desiredMediaMuted.set(this, Boolean(val));
+          mediaMutedDesc.set.call(this, pmMuted ? true : Boolean(val));
+        },
+      });
+    }
+  } catch {}
+
+  try {
+    if (typeof HTMLMediaElement === "function" && typeof HTMLMediaElement.prototype.play === "function") {
+      const origMediaPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function (...args) {
+        try { applyMediaMute(this); } catch {}
+        return origMediaPlay.apply(this, args);
+      };
+    }
+  } catch {}
+
+  try {
+    if (typeof window.Audio === "function") {
+      const OrigAudio = window.Audio;
+      const WrappedAudio = new Proxy(OrigAudio, {
+        construct(target, args, newTarget) {
+          const el = Reflect.construct(target, args, newTarget);
+          try { applyMediaMute(el); } catch {}
+          return el;
+        },
+      });
+      try {
+        Object.defineProperty(window, "Audio", { value: WrappedAudio, writable: true, configurable: true });
+      } catch {
+        window.Audio = WrappedAudio;
+      }
+    }
+  } catch {}
+
+  function findOrigAudioMethods(ctx) {
+    let proto = ctx && Object.getPrototypeOf(ctx);
+    while (proto) {
+      const methods = origAudioMethods.get(proto);
+      if (methods) return methods;
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  }
+
+  function suspendTrackedContext(ctx) {
+    try {
+      if (!ctx || ctx.state === "closed") {
+        trackedAudioContexts.delete(ctx);
+        return;
+      }
+      const methods = findOrigAudioMethods(ctx);
+      const origSuspend = methods && methods.suspend;
+      if (typeof origSuspend === "function") {
+        const p = origSuspend.call(ctx);
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+    } catch {}
+  }
+
+  function resumeTrackedContext(ctx) {
+    try {
+      if (!ctx || ctx.state === "closed") {
+        trackedAudioContexts.delete(ctx);
+        return;
+      }
+      if (explicitlySuspendedContexts.has(ctx)) return;
+      const methods = findOrigAudioMethods(ctx);
+      const origResume = methods && methods.resume;
+      if (typeof origResume === "function") {
+        const p = origResume.call(ctx);
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+    } catch {}
+  }
+
+  function hookAudioContextPrototype(proto) {
+    if (!proto || hookedAudioPrototypes.has(proto)) return;
+    hookedAudioPrototypes.add(proto);
+    const origResume = typeof proto.resume === "function" ? proto.resume : null;
+    const origSuspend = typeof proto.suspend === "function" ? proto.suspend : null;
+    const origClose = typeof proto.close === "function" ? proto.close : null;
+    origAudioMethods.set(proto, { resume: origResume, suspend: origSuspend, close: origClose });
+
+    if (origResume) {
+      try {
+        proto.resume = function (...args) {
+          trackedAudioContexts.add(this);
+          explicitlySuspendedContexts.delete(this);
+          if (pmMuted) {
+            if (this.state !== "closed" && this.state !== "suspended") {
+              suspendTrackedContext(this);
+            }
+            return Promise.resolve();
+          }
+          return origResume.apply(this, args);
+        };
+      } catch {}
+    }
+
+    if (origSuspend) {
+      try {
+        proto.suspend = function (...args) {
+          trackedAudioContexts.add(this);
+          explicitlySuspendedContexts.add(this);
+          return origSuspend.apply(this, args);
+        };
+      } catch {}
+    }
+
+    if (origClose) {
+      try {
+        proto.close = function (...args) {
+          trackedAudioContexts.delete(this);
+          explicitlySuspendedContexts.delete(this);
+          return origClose.apply(this, args);
+        };
+      } catch {}
+    }
+  }
+
+  function trackAudioContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (!findOrigAudioMethods(ctx)) {
+      const proto = Object.getPrototypeOf(ctx);
+      if (proto) hookAudioContextPrototype(proto);
+    }
+    trackedAudioContexts.add(ctx);
+    try {
+      if (typeof ctx.addEventListener === "function") {
+        ctx.addEventListener("statechange", () => {
+          if (ctx.state === "closed") {
+            trackedAudioContexts.delete(ctx);
+          } else if (pmMuted && ctx.state === "running") {
+            suspendTrackedContext(ctx);
+          }
+        });
+      }
+    } catch {}
+    if (pmMuted) {
+      suspendTrackedContext(ctx);
+    }
+  }
+
+  const wrappedAudioCtors = new WeakMap();
+  for (const name of ["AudioContext", "webkitAudioContext"]) {
+    try {
+      const OrigCtor = window[name];
+      if (typeof OrigCtor !== "function") continue;
+      hookAudioContextPrototype(OrigCtor.prototype);
+      let WrappedCtor = wrappedAudioCtors.get(OrigCtor);
+      if (!WrappedCtor) {
+        WrappedCtor = new Proxy(OrigCtor, {
+          construct(target, args, newTarget) {
+            const ctx = Reflect.construct(target, args, newTarget);
+            trackAudioContext(ctx);
+            return ctx;
+          },
+        });
+        wrappedAudioCtors.set(OrigCtor, WrappedCtor);
+      }
+      try {
+        Object.defineProperty(window, name, { value: WrappedCtor, writable: true, configurable: true });
+      } catch {
+        window[name] = WrappedCtor;
+      }
+    } catch {}
+  }
+
+  function setPreviewMuted(muted) {
+    pmMuted = Boolean(muted);
+    scanMediaElements(document);
+    for (const el of Array.from(trackedMediaElements)) {
+      try {
+        setNativeMediaMuted(el, pmMuted ? true : Boolean(desiredMediaMuted.get(el)));
+      } catch {}
+    }
+    for (const ctx of Array.from(trackedAudioContexts)) {
+      if (!ctx || ctx.state === "closed") {
+        trackedAudioContexts.delete(ctx);
+        continue;
+      }
+      if (pmMuted) {
+        suspendTrackedContext(ctx);
+      } else {
+        resumeTrackedContext(ctx);
+      }
+    }
+  }
+
+  try {
+    if (typeof MutationObserver === "function") {
+      const mediaObserver = new MutationObserver((records) => {
+        for (let i = 0; i < records.length; i++) {
+          const added = records[i].addedNodes;
+          for (let j = 0; j < added.length; j++) {
+            scanMediaElements(added[j]);
+          }
+        }
+      });
+      mediaObserver.observe(document, { childList: true, subtree: true });
+    }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => scanMediaElements(document), { once: true });
+    } else {
+      scanMediaElements(document);
+    }
+  } catch {}
+
+  try {
+    window.addEventListener("message", (ev) => {
+      try {
+        if (!ev || ev.origin !== SAFE_PARENT_ORIGIN || ev.source !== window.parent) return;
+        const data = ev.data;
+        if (!data || typeof data !== "object") return;
+        if (data.type !== "pm:preview:setMuted" || data.protocolVersion !== 1 || typeof data.muted !== "boolean") return;
+        setPreviewMuted(data.muted);
+      } catch {}
+    });
+  } catch {}
 })();
 `,
     "utf8",

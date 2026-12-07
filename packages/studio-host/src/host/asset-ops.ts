@@ -14,10 +14,12 @@ import {
   AssetsManifestSchema,
   MAX_MODEL3D_FILE_BYTES,
   TtsGenerationResultSchema,
+  VFX_RECIPE_LIMITS,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   buildSlotImagePrompt,
   inferSlotAspectRatio,
+  sanitizeVfxRecipe,
   type AssetCandidate,
   type AssetsManifest,
   type AudioPresetId,
@@ -29,6 +31,7 @@ import {
   type Prop3DPresetId,
   type TtsGenerationRequest,
   type TtsGenerationResult,
+  type VfxPaletteId,
 } from "@pressmake/protocol";
 import {
   CommandPayloadMismatchError,
@@ -121,7 +124,121 @@ import {
   type StudioTtsAssetResult,
   type WorkspaceFileKind,
   type WorkspaceMediaAssetPreview,
+  type WorkspaceMediaAssetVfxSummary,
 } from "./types.js";
+
+const NAMED_VFX_PALETTE_SWATCHES: Readonly<Record<VfxPaletteId, readonly string[]>> = {
+  blood: ["#4a0410", "#d91c36", "#ff99a8"],
+  ember: ["#4d1204", "#ff621f", "#ffe39c"],
+  gold: ["#4d3200", "#f5b81d", "#fff5b8"],
+  toxic: ["#1c3d05", "#76e026", "#d9ff99"],
+  jade: ["#063b29", "#1cd995", "#a8ffe0"],
+  frost: ["#0c3147", "#38bdf8", "#d6f5ff"],
+  azure: ["#0b2259", "#2575ff", "#a8d4ff"],
+  arcane: ["#2b0d59", "#9b4dff", "#e8c7ff"],
+  rose: ["#4d0b30", "#f43f8e", "#ffc2df"],
+  ash: ["#2b303a", "#8d96a8", "#e2e6ef"],
+};
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function pushUniqueHexColors(target: string[], seen: Set<string>, candidates: readonly unknown[]): void {
+  for (const item of candidates) {
+    if (target.length >= 6) return;
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!HEX_COLOR_RE.test(trimmed) || trimmed.length > 16) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    target.push(trimmed);
+  }
+}
+
+export function summarizeVfxRecipeJson(
+  relPath: string,
+  rawText: string,
+): WorkspaceMediaAssetVfxSummary | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const fallbackId = path.posix.basename(relPath).replace(/\.vfx\.json$/i, "") || "vfx";
+  const parsed = sanitizeVfxRecipe(raw);
+  const record = raw as Record<string, unknown>;
+  const palette: string[] = [];
+  const seen = new Set<string>();
+
+  if (parsed.ok) {
+    const { recipe, budget } = parsed;
+    if (Array.isArray(recipe.palette)) {
+      pushUniqueHexColors(palette, seen, recipe.palette);
+    } else if (typeof recipe.palette === "string" && Object.hasOwn(NAMED_VFX_PALETTE_SWATCHES, recipe.palette)) {
+      pushUniqueHexColors(palette, seen, NAMED_VFX_PALETTE_SWATCHES[recipe.palette as VfxPaletteId]);
+    }
+    if (recipe.swatch) {
+      pushUniqueHexColors(palette, seen, recipe.swatch);
+    }
+    for (const layer of recipe.layers) {
+      if (palette.length >= 6) break;
+      if ("grad" in layer && Array.isArray(layer.grad)) {
+        pushUniqueHexColors(
+          palette,
+          seen,
+          layer.grad.map((stop) => stop.c),
+        );
+      }
+    }
+    const recipeId = (recipe.id || fallbackId).slice(0, 64);
+    const name = typeof recipe.name === "string" && recipe.name.trim()
+      ? recipe.name.trim().slice(0, 80)
+      : undefined;
+    return {
+      recipeId,
+      ...(name ? { name } : {}),
+      surfaceMode: recipe.surfaceMode ?? budget.effectiveSurfaceMode,
+      layerCount: recipe.layers.length,
+      palette,
+    };
+  }
+
+  const rawId = typeof record.id === "string" && record.id.trim() ? record.id.trim() : fallbackId;
+  const rawName = typeof record.name === "string" && record.name.trim()
+    ? record.name.trim().slice(0, 80)
+    : undefined;
+  const rawSurfaceMode =
+    record.surfaceMode === "daylight" || record.surfaceMode === "dark" ? record.surfaceMode : undefined;
+  const rawLayers = Array.isArray(record.layers) ? record.layers : [];
+  if (Array.isArray(record.palette)) {
+    pushUniqueHexColors(palette, seen, record.palette);
+  } else if (typeof record.palette === "string" && Object.hasOwn(NAMED_VFX_PALETTE_SWATCHES, record.palette)) {
+    pushUniqueHexColors(palette, seen, NAMED_VFX_PALETTE_SWATCHES[record.palette as VfxPaletteId]);
+  }
+  if (Array.isArray(record.swatch)) {
+    pushUniqueHexColors(palette, seen, record.swatch);
+  }
+  for (const layer of rawLayers) {
+    if (palette.length >= 6) break;
+    if (layer && typeof layer === "object" && Array.isArray((layer as { grad?: unknown }).grad)) {
+      const stops = (layer as { grad: Array<{ c?: unknown }> }).grad;
+      pushUniqueHexColors(
+        palette,
+        seen,
+        stops.map((stop) => stop?.c),
+      );
+    }
+  }
+  return {
+    recipeId: rawId.slice(0, 64),
+    ...(rawName ? { name: rawName } : {}),
+    ...(rawSurfaceMode ? { surfaceMode: rawSurfaceMode } : {}),
+    layerCount: rawLayers.length,
+    palette,
+  };
+}
 
 export function classifyWorkspaceFileKind(relPath: string): WorkspaceFileKind {
   const ext = path.posix.extname(relPath).toLowerCase();
@@ -664,14 +781,21 @@ export async function readWorkspaceMediaAssetOp(
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  let workspaceDir = ctx.canonicalWorkspaceDir;
+  if (req.turnToken) {
+    const activeTurnDir = host.getActiveTurnWorkspace(ctx, req.turnToken);
+    if (activeTurnDir) {
+      workspaceDir = activeTurnDir;
+    }
+  }
   const rel = req.relPath;
   const ext = path.posix.extname(rel).toLowerCase();
   if (ext === ".glb") {
     if (req.metadataOnly) {
-      const glb = await inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, rel);
+      const glb = await inspectGlbInWorkspace(workspaceDir, rel);
       return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
     }
-    const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
     let buf: Buffer | null = null;
     try {
       buf = await ops.readBytes(rel, {
@@ -693,11 +817,11 @@ export async function readWorkspaceMediaAssetOp(
         glb,
       };
     }
-    const glb = await inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, rel);
+    const glb = await inspectGlbInWorkspace(workspaceDir, rel);
     return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
   }
 
-  const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+  const ops = createRestrictedWorkspaceOps(workspaceDir);
   if (AUDIO_EXTS.has(ext)) {
     const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
     const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
@@ -729,6 +853,21 @@ export async function readWorkspaceMediaAssetOp(
       dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
       width: probed.width,
       height: probed.height,
+    };
+  }
+
+  if (rel.toLowerCase().endsWith(".vfx.json")) {
+    const buf = await ops.readBytes(rel, { maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes });
+    const vfxSummary = summarizeVfxRecipeJson(rel, buf.toString("utf8"));
+    if (!vfxSummary) {
+      throw new Error(`Invalid VFX recipe JSON in "${rel}"`);
+    }
+    return {
+      path: rel,
+      kind: "vfx",
+      bytes: buf.byteLength,
+      mimeType: "application/json",
+      vfxSummary,
     };
   }
   throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);

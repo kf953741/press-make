@@ -10,6 +10,7 @@ import type {
   ExecutionPlanProposal,
   FailedCandidateBaseline,
   GameConfig,
+  LiveGrowthEvent,
   MediaProvider,
   MultiSeedSimulationReport,
   PlaytestEvidence,
@@ -64,6 +65,7 @@ import type {
 } from "../rpc.js";
 
 export const DEFAULT_PLAY_SESSION_MAX_CONCURRENT = 2;
+export const MAX_IN_TURN_CANDIDATES = 6;
 
 export const EDITABLE_TEXT_EXTS = new Set([
   ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".html", ".css", ".gd", ".tscn",
@@ -163,7 +165,8 @@ export interface SequencedStudioEvent {
         type: "candidate_preview_ready";
         candidateId: string;
         artifactDigestHex: string;
-      };
+      }
+    | LiveGrowthEvent;
 }
 
 export interface StudioCandidatePlaytestResult {
@@ -437,9 +440,17 @@ export interface WorkspaceFileContent {
   sha256Hex: string;
 }
 
+export interface WorkspaceMediaAssetVfxSummary {
+  recipeId: string;
+  name?: string;
+  surfaceMode?: "daylight" | "dark";
+  layerCount: number;
+  palette: string[];
+}
+
 export interface WorkspaceMediaAssetPreview {
   path: string;
-  kind: "audio" | "image" | "model3d";
+  kind: "audio" | "image" | "model3d" | "vfx";
   bytes: number;
   mimeType?: string;
   dataUrl?: string;
@@ -447,6 +458,7 @@ export interface WorkspaceMediaAssetPreview {
   height?: number;
   durationSec?: number;
   glb?: GlbInspectionReport;
+  vfxSummary?: WorkspaceMediaAssetVfxSummary;
 }
 
 export interface ExportSourceZipResult {
@@ -602,11 +614,24 @@ export interface StudioHostOpsContext {
     params: StudioPlaySessionActionRequest,
     turnContext?: InteractiveTurnContext,
   ): Promise<StudioPlaySessionActionResult>;
+  retainInteractiveCandidate(
+    ctx: OpenProjectSession,
+    candidate: BuiltInteractiveCandidate & {
+      turnToken: string;
+      order: number;
+      casVersion: number;
+      workerEpoch: number;
+      emitPreviewReady?: boolean;
+    },
+  ): string | null;
   offerInteractiveCandidate(
     ctx: OpenProjectSession,
     candidate: BuiltInteractiveCandidate & { turnToken: string; order: number; casVersion: number; workerEpoch: number },
   ): boolean;
   discardInteractiveCandidate(turnToken: string): void;
+  registerActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string, workspaceDir: string): void;
+  unregisterActiveTurnWorkspace(turnToken: string, workspaceDir?: string): void;
+  getActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string): string | null;
   requireProject(): OpenProjectSession;
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(

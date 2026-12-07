@@ -2799,3 +2799,172 @@ it("opens a previously chosen external project before listing projects and check
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("forwards live-growth studio events, turnToken media asset reads, and candidate draft preview requests over IPC", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-live-growth-ipc-"));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    send: vi.fn(),
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
+  });
+  const projectSessionId = "33333333-3333-4333-8333-333333333333";
+  const candidateId = "44444444-4444-4444-8444-444444444444";
+  const projectId = "proj-live-growth";
+  let emitWorkerEvent: ((ev: unknown) => void) | null = null;
+  const call = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+    if (method === "openProject") {
+      return {
+        project: {
+          projectId,
+          name: "Live Growth",
+          engineId: "three-3d",
+          skeletonId: "blank",
+          createdAt: "2026-12-08T00:00:00.000Z",
+        },
+        projectSessionId,
+        workspaceDir: root,
+      };
+    }
+    if (method === "readWorkspaceMediaAsset") {
+      return {
+        path: params?.relPath,
+        kind: "audio",
+        bytes: 44,
+        mimeType: "audio/wav",
+        dataUrl: "data:audio/wav;base64,UklGRg==",
+      };
+    }
+    if (method === "startDraftPreview") {
+      return {
+        projectId,
+        projectSessionId,
+        isDraft: true,
+        draftId: candidateId,
+        candidateId,
+        baseUrl: "http://127.0.0.1:41234",
+        origin: "http://127.0.0.1:41234",
+        frameAncestorsOrigin: WORKBENCH_ORIGIN,
+      };
+    }
+    throw new Error(`Unexpected worker method ${method}`);
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: {
+      call,
+      onEvent: (listener: (ev: unknown) => void) => {
+        emitWorkerEvent = listener;
+        return () => {
+          emitWorkerEvent = null;
+        };
+      },
+    } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+  const invoke = (channel: string, args: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  try {
+    await controller.authorizeProjectDir(root);
+    await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+
+    // 1. Live-growth SequencedStudioEvents forward verbatim via studioEventPush
+    const liveEvents = [
+      {
+        seq: 1,
+        projectId,
+        projectSessionId,
+        turnToken: "turn-lg-1",
+        timestamp: "2026-12-08T02:00:00.000Z",
+        event: {
+          type: "live_preview_building",
+          probeState: "probing",
+          message: "正在刷新实时画面...",
+          keepingLastGood: false,
+          timestamp: "2026-12-08T02:00:00.000Z",
+        },
+      },
+      {
+        seq: 2,
+        projectId,
+        projectSessionId,
+        turnToken: "turn-lg-1",
+        timestamp: "2026-12-08T02:00:01.000Z",
+        event: {
+          type: "live_preview_updated",
+          candidateId,
+          artifactDigestHex: "b".repeat(64),
+          milestoneIndex: 1,
+          stageKind: "graybox",
+          badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+          milestoneLabel: "亮屏骨架",
+          changedFiles: ["src/main.ts"],
+          buildDurationMs: 120,
+          muteByDefault: true,
+          timestamp: "2026-12-08T02:00:01.000Z",
+        },
+      },
+      {
+        seq: 3,
+        projectId,
+        projectSessionId,
+        turnToken: "turn-lg-1",
+        timestamp: "2026-12-08T02:00:02.000Z",
+        event: {
+          type: "live_growth_bubble",
+          bubble: {
+            bubbleId: "b-1",
+            kind: "audio_music",
+            title: "背景音乐已就绪",
+            relPath: "assets/audio/theme_bgm.wav",
+            mimeType: "audio/wav",
+            timestamp: "2026-12-08T02:00:02.000Z",
+          },
+        },
+      },
+    ];
+    for (const ev of liveEvents) {
+      emitWorkerEvent?.(ev);
+      expect(sender.send).toHaveBeenCalledWith(IPC_CHANNELS.studioEventPush, ev);
+    }
+
+    // 2. readWorkspaceMediaAsset forwards optional turnToken to worker
+    await expect(
+      invoke(IPC_CHANNELS.readWorkspaceMediaAsset, {
+        projectId,
+        projectSessionId,
+        relPath: "assets/audio/theme_bgm.wav",
+        turnToken: "turn-lg-1",
+      }),
+    ).resolves.toMatchObject({ path: "assets/audio/theme_bgm.wav", kind: "audio" });
+    expect(call).toHaveBeenCalledWith("readWorkspaceMediaAsset", {
+      projectId,
+      projectSessionId,
+      relPath: "assets/audio/theme_bgm.wav",
+      turnToken: "turn-lg-1",
+    });
+
+    // 3. startDraftPreview forwards candidateId cleanly
+    await expect(
+      invoke(IPC_CHANNELS.startDraftPreview, {
+        projectId,
+        projectSessionId,
+        candidateId,
+      }),
+    ).resolves.toMatchObject({ candidateId, isDraft: true });
+    expect(call).toHaveBeenCalledWith("startDraftPreview", {
+      projectId,
+      projectSessionId,
+      candidateId,
+      frameAncestorsOrigin: WORKBENCH_ORIGIN,
+    });
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
