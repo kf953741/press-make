@@ -245,6 +245,21 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(DEFAULT_AI3D_TARGET_POLYCOUNT).toBe(50_000);
     expect(HERO_AI3D_TARGET_POLYCOUNT).toBe(100_000);
     expect(textOnly.targetPolycount).toBe(50_000);
+    expect(textOnly.assetTier).toBe("standard");
+
+    const heroPayload = buildAi3dGeneratePayload({
+      projectId: "proj-1",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      idempotencyKey: "op-hero",
+      rawPrompt: "极光赛车",
+      activePresets: [],
+      referenceImage: null,
+      assetProfile: "static",
+      targetPolycount: HERO_AI3D_TARGET_POLYCOUNT,
+      pbr: true,
+    });
+    expect(heroPayload.targetPolycount).toBe(100_000);
+    expect(heroPayload.assetTier).toBe("hero");
   });
 
   it("P0-3 & P2-10: controller submits mode=image-to-3d + referenceImage, applies preset chips without polluting visible textarea, and auto-grows textarea", async () => {
@@ -442,6 +457,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(firstCall.referenceImage).toEqual({ workspaceRelPath: "assets/valkyrie-concept.png" });
     expect(firstCall.prompt).toBe("根据参考图生成 3D 模型");
     expect(firstCall.targetPolycount).toBe(50_000);
+    expect(firstCall.assetTier).toBe("standard");
     expect(stdTierBtn.classList.contains("is-active")).toBe(true);
     expect(heroTierBtn.classList.contains("is-active")).toBe(false);
     // Visible textarea MUST remain clean (unpolluted by preset English clauses!)
@@ -470,6 +486,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(secondCall.mode).toBe("text-to-3d");
     expect(secondCall.referenceImage).toBeUndefined();
     expect(secondCall.targetPolycount).toBe(100_000);
+    expect(secondCall.assetTier).toBe("hero");
     expect(secondCall.prompt).toContain("A-pose");
     expect(secondCall.prompt).not.toContain("no base");
     expect(secondCall.prompt).not.toContain("game-ready");

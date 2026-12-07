@@ -1,9 +1,12 @@
 import {
   MAX_VOXA_PROMPT_CHARS,
   MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
+  MODEL3D_HERO_POLYCOUNT,
+  MODEL3D_STANDARD_POLYCOUNT,
   MediaOperationIdSchema,
   type GlbRuntimeProfile,
   type MediaOperationKind,
+  type Model3dAssetTier,
 } from "@pressmake/protocol";
 import { decodeMediaModelRef } from "../ai-config.js";
 import { formatBytes, makeTurnToken } from "../state.js";
@@ -39,8 +42,12 @@ import {
 
 export const OPEN_3D_AI_GENERATOR_EVENT = "pressmake:open-3d-ai-generator";
 export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
-export const DEFAULT_AI3D_TARGET_POLYCOUNT = 50_000;
-export const HERO_AI3D_TARGET_POLYCOUNT = 100_000;
+export const DEFAULT_AI3D_TARGET_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
+export const HERO_AI3D_TARGET_POLYCOUNT = MODEL3D_HERO_POLYCOUNT;
+
+export function resolveAi3dAssetTier(targetPolycount: number): Model3dAssetTier {
+  return targetPolycount >= HERO_AI3D_TARGET_POLYCOUNT ? "hero" : "standard";
+}
 const RASTER_PREVIEW_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
 
 export interface Open3dAiGeneratorEventDetail {
@@ -138,6 +145,7 @@ export function buildAi3dGeneratePayload(params: {
   readonly providerId?: string;
   readonly modelId?: string;
   readonly targetPolycount?: number;
+  readonly assetTier?: Model3dAssetTier;
   readonly pbr: boolean;
   readonly waitSeconds?: number;
 }) {
@@ -145,6 +153,7 @@ export function buildAi3dGeneratePayload(params: {
     typeof params.targetPolycount === "number" && Number.isFinite(params.targetPolycount) && params.targetPolycount >= 100
       ? Math.round(params.targetPolycount)
       : DEFAULT_AI3D_TARGET_POLYCOUNT;
+  const assetTier: Model3dAssetTier = params.assetTier ?? resolveAi3dAssetTier(targetPolycount);
   const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets, params.maxPromptChars);
   const referencePayload = params.referenceImage
     ? params.referenceImage.workspaceRelPath
@@ -172,6 +181,7 @@ export function buildAi3dGeneratePayload(params: {
     ...(params.providerId ? { providerId: params.providerId } : {}),
     ...(params.modelId ? { modelId: params.modelId } : {}),
     targetPolycount,
+    assetTier,
     texture: true,
     pbr: params.pbr,
   };

@@ -2606,6 +2606,22 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
       expect.any(AbortSignal),
     );
 
+    await invoke(IPC_CHANNELS.generateModel3dAsset, {
+      ...baseReq,
+      idempotencyKey: "op-standard-override",
+      prompt: "Hero racing car prop",
+      assetTier: "standard",
+      targetPolycount: 50_000,
+    });
+    expect(generateModel3d).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        projectId: "proj-i23d",
+        targetPolycount: 50_000,
+        collectionOptions: expect.objectContaining({ assetTier: "standard" }),
+      }),
+      expect.any(AbortSignal),
+    );
+
     // 6) Completed real Draco GLB over IPC evaluates readiness via assessGlbRuntimeIntakeAsync as eligible-for-scene-review
     const dracoCrate = await optimizeGlbZeroBlender(
       generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer,

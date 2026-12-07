@@ -184,6 +184,7 @@ function resolveSharpModuleCandidates(): string[] {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
     candidates.push(path.resolve(here, "../sharp/node_modules", SHARP_PACKAGE_NAME));
+    candidates.push(path.resolve(here, "../extra-runtime/sharp/node_modules", SHARP_PACKAGE_NAME));
     candidates.push(path.resolve(here, "../../extra-runtime/sharp/node_modules", SHARP_PACKAGE_NAME));
   } catch {
     // ignore

@@ -94,6 +94,7 @@ const stagedSharpPlugin = {
           try {
             const here = path.dirname(fileURLToPath(import.meta.url));
             candidates.push(path.resolve(here, "../sharp/node_modules/sharp"));
+            candidates.push(path.resolve(here, "../extra-runtime/sharp/node_modules/sharp"));
             candidates.push(path.resolve(here, "../../extra-runtime/sharp/node_modules/sharp"));
           } catch {}
           candidates.push("sharp");
@@ -325,16 +326,18 @@ try {
   const sharpPkgDir = await resolvePackageRootFromEntry(coreRequire, "sharp");
   const sharpRequire = createRequire(path.join(sharpPkgDir, "package.json"));
   await mkdir(path.join(sharpStageNodeModules, "@img"), { recursive: true });
+  const skipNestedNodeModules = (src) => path.basename(src) !== "node_modules";
   await cp(sharpPkgDir, path.join(sharpStageNodeModules, "sharp"), {
     recursive: true,
     dereference: true,
-    filter: (src) => path.basename(src) !== "node_modules",
+    filter: skipNestedNodeModules,
   });
   for (const dep of ["detect-libc", "semver", "@img/colour"]) {
     const depDir = await resolvePackageRootFromEntry(sharpRequire, dep);
     await cp(depDir, path.join(sharpStageNodeModules, dep), {
       recursive: true,
       dereference: true,
+      filter: skipNestedNodeModules,
     });
   }
   if (sharpTarget) {
@@ -342,6 +345,7 @@ try {
     await cp(nativeDir, path.join(sharpStageNodeModules, sharpTarget.native), {
       recursive: true,
       dereference: true,
+      filter: skipNestedNodeModules,
     });
     stagedSharpNativePkg = sharpTarget.native;
     if (sharpTarget.libvips) {
@@ -365,6 +369,7 @@ try {
         await cp(libvipsDir, path.join(sharpStageNodeModules, sharpTarget.libvips), {
           recursive: true,
           dereference: true,
+          filter: skipNestedNodeModules,
         });
       } else if (targetPlatform === process.platform && targetArch === process.arch) {
         throw new Error(`Missing required sharp libvips package ${sharpTarget.libvips} for ${targetPlatform}-${targetArch}`);
