@@ -102,6 +102,82 @@ function formatSafeCloudIpcError(
   return new Error(safeMessage);
 }
 
+export interface ValidatedCloudQrBinding {
+  readonly canonicalUrl: string;
+  readonly qrSvg: string;
+}
+
+export interface CloudPublishQrFieldsResult {
+  readonly playQr?: ValidatedCloudQrBinding;
+  readonly projectQr?: ValidatedCloudQrBinding;
+  readonly warnings: readonly string[];
+}
+
+function canonicalizeQrTargetUrl(rawUrl: string | undefined): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return undefined;
+  try {
+    return new URL(trimmed).toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Generates strictly URL-bound `(canonicalUrl, qrSvg)` pairs for a cloud publish result.
+ * NEVER falls back from `projectUrl` (`/p/<slug>`) to `playUrl` (`/g/<releaseId>`).
+ */
+export function buildValidatedCloudQrFields(params: {
+  readonly playUrl: string;
+  readonly projectUrl?: string;
+  readonly secrets?: readonly (string | undefined)[];
+  readonly renderQrSvg?: (url: string) => string;
+}): CloudPublishQrFieldsResult {
+  const render = params.renderQrSvg ?? renderCloudPlayQrSvg;
+  const secrets = params.secrets ?? [];
+  const warnings: string[] = [];
+
+  const canonicalPlayUrl = canonicalizeQrTargetUrl(params.playUrl) ?? params.playUrl;
+  let playQr: ValidatedCloudQrBinding | undefined;
+  try {
+    const svg = render(canonicalPlayUrl);
+    if (typeof svg === "string" && svg.trim().startsWith("<svg")) {
+      playQr = { canonicalUrl: canonicalPlayUrl, qrSvg: svg };
+    } else {
+      warnings.push("Release published, but QR code generation returned invalid SVG");
+    }
+  } catch (err) {
+    warnings.push(
+      `Release published, but QR code generation failed: ${redactSecrets(String(err), secrets)}`,
+    );
+  }
+
+  const canonicalProjectUrl = canonicalizeQrTargetUrl(params.projectUrl);
+  let projectQr: ValidatedCloudQrBinding | undefined;
+  if (canonicalProjectUrl) {
+    try {
+      const svg = render(canonicalProjectUrl);
+      const isDistinctWhenUrlsDiffer =
+        canonicalProjectUrl === canonicalPlayUrl || !playQr || svg !== playQr.qrSvg;
+      if (typeof svg === "string" && svg.trim().startsWith("<svg") && isDistinctWhenUrlsDiffer) {
+        projectQr = { canonicalUrl: canonicalProjectUrl, qrSvg: svg };
+      } else {
+        warnings.push("Release published, but stable project QR code validation failed");
+      }
+    } catch (err) {
+      warnings.push(
+        `Release published, but stable project QR code generation failed: ${redactSecrets(String(err), secrets)}`,
+      );
+    }
+  }
+
+  return {
+    ...(playQr ? { playQr } : {}),
+    ...(projectQr ? { projectQr } : {}),
+    warnings,
+  };
+}
+
 function isValidIsoTimestamp(raw: unknown): raw is string {
   if (typeof raw !== "string" || !raw.trim()) return false;
   const ms = Date.parse(raw);
@@ -439,32 +515,21 @@ export function registerCloudPublishIpc(
           ...(req.includeCover !== false && prepared.coverImagePath
             ? { coverImagePath: prepared.coverImagePath }
             : {}),
+          ...(req.expectedLatestReleaseId === undefined ? { expectProjectAbsent: true } : {}),
           signal: ac.signal,
           ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
           onProgress: pushProgress,
         });
 
-        const warnings = [...published.warnings];
-        let qrSvg: string | undefined;
-        try {
-          qrSvg = renderCloudPlayQrSvg(published.release.playUrl);
-        } catch (err) {
-          warnings.push(
-            `Release published, but QR code generation failed: ${redactSecrets(String(err), secrets)}`,
-          );
-        }
-
         const projectUrl = published.release.projectUrl?.trim() || undefined;
-        let projectQrSvg: string | undefined;
-        if (projectUrl) {
-          try {
-            projectQrSvg = renderCloudPlayQrSvg(projectUrl);
-          } catch (err) {
-            warnings.push(
-              `Release published, but stable project QR code generation failed: ${redactSecrets(String(err), secrets)}`,
-            );
-          }
-        }
+        const qrFields = buildValidatedCloudQrFields({
+          playUrl: published.release.playUrl,
+          ...(projectUrl ? { projectUrl } : {}),
+          secrets,
+        });
+        const warnings = [...published.warnings, ...qrFields.warnings];
+        const qrSvg = qrFields.playQr?.qrSvg;
+        const projectQrSvg = qrFields.projectQr?.qrSvg;
 
         const receipt: CloudLocalReleaseReceipt = {
           schemaVersion: 1,

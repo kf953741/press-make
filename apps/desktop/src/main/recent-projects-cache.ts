@@ -41,12 +41,27 @@ export interface DirectoryRegularFiles {
 
 export const DEFAULT_COVER_MEM_CACHE_MAX_ENTRIES = 128;
 export const DEFAULT_LEDGER_MEM_CACHE_MAX_ENTRIES = 256;
+export const DEFAULT_DISK_BYTES_MEM_CACHE_MAX_ENTRIES = 256;
+export const DEFAULT_DISK_BYTES_TTL_MS = 30_000;
 export const DEFAULT_DISK_CACHE_MAX_FILES = 128;
 export const DEFAULT_DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+export const MAX_DISK_BYTES_WATCHED_FILES = 16;
+
+export interface MeasuredProjectDiskBytes {
+  readonly bytes: number;
+  readonly watchedFiles?: readonly string[];
+}
 
 interface CachedLedgerEntry {
   signature: string;
   stats: LedgerQuickStats;
+}
+
+interface CachedDiskBytesEntry {
+  fingerprint: string;
+  watchedFiles: readonly string[];
+  bytes: number;
+  cachedAtMs: number;
 }
 
 export const COVER_THUMBNAIL_CACHE_DIRNAME = "cover-thumb-cache";
@@ -55,6 +70,50 @@ const THUMBNAIL_TEMP_FILENAME = /^[a-f0-9]{64}\.png\.tmp-[a-f0-9-]{36}$/;
 
 function fileSignature(st: BigIntStats): string {
   return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+}
+
+async function optionalPathSignature(targetPath: string): Promise<string> {
+  try {
+    const st = await lstat(targetPath, { bigint: true });
+    if (st.isSymbolicLink()) return "S";
+    const kind = st.isDirectory() ? "D" : st.isFile() ? "F" : "O";
+    return `${kind}:${fileSignature(st)}`;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "-";
+    return `E:${code ?? "unknown"}`;
+  }
+}
+
+/**
+ * Computes a fast O(1) metadata fingerprint for a project directory's disk usage:
+ * project root, `.pressmake/`, `project.json`, `ledger.sqlite` + WAL, `assets/`, `src/`,
+ * CAS subdirs, plus a small bounded sample of observed non-CAS regular files (to catch
+ * in-place file overwrites without walking thousands of files).
+ */
+export async function computeProjectDiskBytesFingerprint(
+  projectDir: string,
+  watchedFiles: readonly string[] = [],
+): Promise<string> {
+  const metaDir = path.join(projectDir, ".pressmake");
+  const casDir = path.join(metaDir, "cas");
+  const basePaths = [
+    projectDir,
+    metaDir,
+    path.join(metaDir, "project.json"),
+    path.join(metaDir, "ledger.sqlite"),
+    path.join(metaDir, "ledger.sqlite-wal"),
+    path.join(projectDir, "assets"),
+    path.join(projectDir, "src"),
+    casDir,
+    path.join(casDir, "blobs"),
+    path.join(casDir, "artifacts"),
+    path.join(casDir, "sources"),
+  ];
+  const boundedWatched = watchedFiles.slice(0, MAX_DISK_BYTES_WATCHED_FILES);
+  const allTargets = [...basePaths, ...boundedWatched];
+  const sigs = await Promise.all(allTargets.map((p) => optionalPathSignature(p)));
+  return sigs.join("\0");
 }
 
 function ledgerSignature(ledgerPath: string): string {
@@ -93,6 +152,10 @@ class BoundedLruCache<K, V> {
       }
     }
     this.map.set(key, value);
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key);
   }
 
   clear(): void {
@@ -153,6 +216,9 @@ export function resolveExistingFilename(
 export class RecentProjectsCache {
   private readonly coverMemCache: BoundedLruCache<string, CachedCoverEntry>;
   private readonly ledgerMemCache: BoundedLruCache<string, CachedLedgerEntry>;
+  private readonly diskBytesMemCache: BoundedLruCache<string, CachedDiskBytesEntry>;
+  private readonly diskBytesTtlMs: number;
+  private readonly now: () => number;
   private readonly maxDiskFiles: number;
   private readonly maxDiskBytes: number;
   private diskWrites: Promise<void> = Promise.resolve();
@@ -160,6 +226,9 @@ export class RecentProjectsCache {
   constructor(opts?: {
     maxCoverEntries?: number;
     maxLedgerEntries?: number;
+    maxDiskBytesEntries?: number;
+    diskBytesTtlMs?: number;
+    now?: () => number;
     maxDiskFiles?: number;
     maxDiskBytes?: number;
   }) {
@@ -169,6 +238,11 @@ export class RecentProjectsCache {
     this.ledgerMemCache = new BoundedLruCache(
       opts?.maxLedgerEntries ?? DEFAULT_LEDGER_MEM_CACHE_MAX_ENTRIES,
     );
+    this.diskBytesMemCache = new BoundedLruCache(
+      opts?.maxDiskBytesEntries ?? DEFAULT_DISK_BYTES_MEM_CACHE_MAX_ENTRIES,
+    );
+    this.diskBytesTtlMs = Math.max(0, opts?.diskBytesTtlMs ?? DEFAULT_DISK_BYTES_TTL_MS);
+    this.now = opts?.now ?? (() => Date.now());
     this.maxDiskFiles = opts?.maxDiskFiles ?? DEFAULT_DISK_CACHE_MAX_FILES;
     this.maxDiskBytes = opts?.maxDiskBytes ?? DEFAULT_DISK_CACHE_MAX_BYTES;
   }
@@ -176,6 +250,7 @@ export class RecentProjectsCache {
   clear(): void {
     this.coverMemCache.clear();
     this.ledgerMemCache.clear();
+    this.diskBytesMemCache.clear();
   }
 
   get coverMemorySize(): number {
@@ -184,6 +259,64 @@ export class RecentProjectsCache {
 
   get ledgerMemorySize(): number {
     return this.ledgerMemCache.size;
+  }
+
+  get diskBytesMemorySize(): number {
+    return this.diskBytesMemCache.size;
+  }
+
+  invalidateDiskBytes(projectDir?: string): void {
+    if (projectDir === undefined) {
+      this.diskBytesMemCache.clear();
+      return;
+    }
+    this.diskBytesMemCache.delete(path.resolve(projectDir));
+  }
+
+  async readDiskBytesCached(
+    projectDir: string,
+    measureFresh: (projectDir: string) => Promise<number | MeasuredProjectDiskBytes>,
+    opts?: { readonly bypassCache?: boolean },
+  ): Promise<number> {
+    const cacheKey = path.resolve(projectDir);
+    const bypass = opts?.bypassCache === true || this.diskBytesTtlMs === 0;
+    const nowMs = this.now();
+
+    if (!bypass) {
+      const cached = this.diskBytesMemCache.get(cacheKey);
+      if (cached && nowMs - cached.cachedAtMs < this.diskBytesTtlMs) {
+        const currentFp = await computeProjectDiskBytesFingerprint(cacheKey, cached.watchedFiles);
+        if (currentFp === cached.fingerprint) {
+          return cached.bytes;
+        }
+      }
+    }
+
+    const preBaseFp = await computeProjectDiskBytesFingerprint(cacheKey);
+    const rawResult = await measureFresh(cacheKey);
+    const bytes = typeof rawResult === "number" ? rawResult : rawResult.bytes;
+    const watchedFiles =
+      typeof rawResult === "number"
+        ? []
+        : (rawResult.watchedFiles ?? []).slice(0, MAX_DISK_BYTES_WATCHED_FILES);
+
+    const postBaseFp = await computeProjectDiskBytesFingerprint(cacheKey);
+    if (postBaseFp === preBaseFp && this.diskBytesTtlMs > 0) {
+      const fullFp =
+        watchedFiles.length > 0
+          ? await computeProjectDiskBytesFingerprint(cacheKey, watchedFiles)
+          : postBaseFp;
+      this.diskBytesMemCache.set(cacheKey, {
+        fingerprint: fullFp,
+        watchedFiles,
+        bytes,
+        cachedAtMs: this.now(),
+      });
+    } else {
+      this.diskBytesMemCache.delete(cacheKey);
+    }
+
+    return bytes;
   }
 
   getMemoryCover(stat: CoverFileStat, bundledInAsar = false): CachedCoverEntry | undefined {

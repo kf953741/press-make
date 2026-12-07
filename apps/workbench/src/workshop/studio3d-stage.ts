@@ -24,6 +24,94 @@ import {
   type Studio3dActiveModel,
 } from "./types.js";
 
+export const STUDIO3D_MEDIA_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+export const STUDIO3D_MEDIA_CACHE_MAX_ENTRIES = 12;
+
+function revokeBlobUrlIfNeeded(url: string | null | undefined): void {
+  if (
+    typeof url === "string" &&
+    url.startsWith("blob:") &&
+    typeof URL !== "undefined" &&
+    typeof URL.revokeObjectURL === "function"
+  ) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked object URLs.
+    }
+  }
+}
+
+export function estimateMediaPreviewBytes(payload: WorkspaceMediaAssetPreview): number {
+  const stringBytes = typeof payload.dataUrl === "string" ? payload.dataUrl.length * 2 : 0;
+  const rawBytes = typeof payload.bytes === "number" && Number.isFinite(payload.bytes) && payload.bytes > 0
+    ? payload.bytes
+    : 0;
+  return 512 + Math.max(stringBytes, rawBytes);
+}
+
+export function getBoundedMediaPreviewCache(
+  cache: Map<string, WorkspaceMediaAssetPreview>,
+  key: string,
+): WorkspaceMediaAssetPreview | undefined {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  // Refresh LRU recency so actively inspected assets stay warm while old ones evict.
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+export function putBoundedMediaPreviewCache(
+  cache: Map<string, WorkspaceMediaAssetPreview>,
+  key: string,
+  payload: WorkspaceMediaAssetPreview,
+  limits?: { readonly maxBytes?: number; readonly maxEntries?: number },
+): { readonly stored: boolean; readonly evictedKeys: readonly string[]; readonly totalBytes: number } {
+  const maxBytes = limits?.maxBytes ?? STUDIO3D_MEDIA_CACHE_MAX_BYTES;
+  const maxEntries = limits?.maxEntries ?? STUDIO3D_MEDIA_CACHE_MAX_ENTRIES;
+  const entryBytes = estimateMediaPreviewBytes(payload);
+  const evictedKeys: string[] = [];
+
+  const prev = cache.get(key);
+  if (prev) {
+    cache.delete(key);
+    if (prev.dataUrl !== payload.dataUrl) {
+      revokeBlobUrlIfNeeded(prev.dataUrl);
+    }
+  }
+
+  let totalBytes = 0;
+  for (const item of cache.values()) {
+    totalBytes += estimateMediaPreviewBytes(item);
+  }
+
+  if (entryBytes > maxBytes || maxEntries <= 0) {
+    return { stored: false, evictedKeys, totalBytes };
+  }
+
+  cache.set(key, payload);
+  totalBytes += entryBytes;
+
+  for (const [oldestKey, oldestVal] of cache) {
+    if (totalBytes <= maxBytes && cache.size <= maxEntries) break;
+    if (oldestKey === key) break;
+    cache.delete(oldestKey);
+    totalBytes -= estimateMediaPreviewBytes(oldestVal);
+    revokeBlobUrlIfNeeded(oldestVal.dataUrl);
+    evictedKeys.push(oldestKey);
+  }
+
+  return { stored: true, evictedKeys, totalBytes };
+}
+
+export function clearBoundedMediaPreviewCache(cache: Map<string, WorkspaceMediaAssetPreview>): void {
+  for (const item of cache.values()) {
+    revokeBlobUrlIfNeeded(item.dataUrl);
+  }
+  cache.clear();
+}
+
 export interface Studio3dStageCallbacks {
   isDeveloperMode(): boolean;
   collectExistingWorkspacePaths(): Set<string>;
@@ -158,15 +246,18 @@ export function createStudio3dStageController(
 
   function setInlineViewerPaused(paused: boolean): void {
     if (paused) {
+      localState.studio3dLoadSeq++;
+      loadGuardedPreview = null;
       inlineGlbResizeObserver?.disconnect();
       inlineGlbResizeObserver = null;
+      inlineGlbViewer?.clear();
       inlineGlbViewer?.dispose();
       inlineGlbViewer = null;
       document.getElementById("studio3d-inline-canvas")?.classList.add("hidden");
     } else if (!inlineGlbViewer) {
       initInlineViewer();
       const active = localState.studio3dActiveModel;
-      if (active) renderInlineModel(active);
+      if (active) renderInlineModel(active, localState.studio3dLoadSeq);
     }
   }
 
@@ -240,8 +331,13 @@ export function createStudio3dStageController(
 
   function clearInlineStudio3dViewport(emptyTitle?: string, emptySub?: string): void {
     localState.studio3dLoadSeq++;
+    const prevUrl = localState.studio3dActiveModel?.glbDataUrl;
     localState.studio3dActiveModel = null;
     localState.studio3dLargeGuardFile = null;
+    if (prevUrl && prevUrl.startsWith("blob:")) {
+      const stillCached = [...localState.mediaPreviewCache.values()].some((v) => v.dataUrl === prevUrl);
+      if (!stillCached) revokeBlobUrlIfNeeded(prevUrl);
+    }
     inlineGlbViewer?.clear();
     hideLargeFileGuard();
     setViewportSizePill(undefined);
@@ -261,23 +357,28 @@ export function createStudio3dStageController(
     syncStudio3dViewportControls();
   }
 
-  function renderInlineModel(model: Studio3dActiveModel): void {
+  function renderInlineModel(model: Studio3dActiveModel, loadSeq: number): void {
     const viewer = inlineGlbViewer;
     if (!viewer) return;
     document.getElementById("studio3d-inline-canvas")?.classList.remove("hidden");
     void viewer.loadGlbDataUrl(model.glbDataUrl).then(() => {
-      if (viewer !== inlineGlbViewer) return;
+      if (viewer !== inlineGlbViewer || loadSeq !== localState.studio3dLoadSeq) return;
       syncInlineGlbCanvasClass();
       viewer.resize();
     });
   }
 
   function loadModelIntoInlineViewport(model: Studio3dActiveModel, forceLargePreview = false): void {
-    localState.studio3dLoadSeq++;
+    const loadSeq = ++localState.studio3dLoadSeq;
+    const prevUrl = localState.studio3dActiveModel?.glbDataUrl;
     inlineGlbViewer?.clear();
     localState.studio3dSelectedKey = model.key;
     localState.studio3dActiveModel = null;
     localState.studio3dLargeGuardFile = null;
+    if (prevUrl && prevUrl !== model.glbDataUrl && prevUrl.startsWith("blob:")) {
+      const stillCached = [...localState.mediaPreviewCache.values()].some((v) => v.dataUrl === prevUrl);
+      if (!stillCached) revokeBlobUrlIfNeeded(prevUrl);
+    }
     hideLargeFileGuard();
     setViewportSizePill(model.bytes);
     const titleEl = document.getElementById("studio3d-viewport-title");
@@ -296,7 +397,7 @@ export function createStudio3dStageController(
     emptyEl?.classList.add("hidden");
     renderStudio3dShelf();
     syncStudio3dViewportControls();
-    renderInlineModel(model);
+    renderInlineModel(model, loadSeq);
   }
 
   async function selectWorkspaceGlbFile(
@@ -354,7 +455,7 @@ export function createStudio3dStageController(
 
     const loadSeq = ++localState.studio3dLoadSeq;
     const cacheKey = mediaCacheKey(snap, file.path);
-    const cached = localState.mediaPreviewCache.get(cacheKey);
+    const cached = getBoundedMediaPreviewCache(localState.mediaPreviewCache, cacheKey);
     const applyPayload = (payload: WorkspaceMediaAssetPreview) => {
       if (loadSeq !== localState.studio3dLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
       if (!payload.dataUrl) {
@@ -418,7 +519,7 @@ export function createStudio3dStageController(
       });
       if (loadSeq !== localState.studio3dLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
       if (!isLargeGlbPreviewFile(payload.bytes) || !payload.dataUrl) {
-        localState.mediaPreviewCache.set(cacheKey, payload);
+        putBoundedMediaPreviewCache(localState.mediaPreviewCache, cacheKey, payload);
       }
       applyPayload(payload);
     } catch (err) {

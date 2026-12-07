@@ -2990,14 +2990,25 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       ).status,
     ).toBe(201);
 
-    // Retrying with same idempotencyKey after commit returns 409 RELEASE_IMMUTABLE
+    // Retrying with same author + same idempotencyKey + same digest/metadata after commit
+    // returns the confirmed committed receipt idempotently (ZERO duplicate releases!)
     const idem3 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
       method: "POST",
       headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
       body: idemCreateBody,
     });
-    expect(idem3.status).toBe(409);
-    expect(((await idem3.json()) as CloudApiFailure).error.code).toBe("RELEASE_IMMUTABLE");
+    expect(idem3.status).toBe(200);
+    const idem3Json = (await idem3.json()) as CloudApiSuccess<
+      CloudCreatePublishSessionResponse & { alreadyCommitted?: boolean; release?: CloudPublishedRelease }
+    >;
+    expect(idem3Json.data.alreadyCommitted).toBe(true);
+    expect(idem3Json.data.uploadFiles).toEqual([]);
+    expect(idem3Json.data.release?.releaseId).toBe(idemSess1.releaseId);
+
+    // Replaying the same idempotencyKey after commit with a different payload still returns 409 CONFLICT
+    const idem3Changed = await createIdempotentSession(JSON.stringify(changedPayload));
+    expect(idem3Changed.status).toBe(409);
+    expect(((await idem3Changed.json()) as CloudApiFailure).error.code).toBe("CONFLICT");
 
     // 7. Slug conflicts: taken by another author, attempting to rebind existing projectKey, reserved slug
     const takenSlugResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
@@ -3599,5 +3610,173 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
         })
       ).status,
     ).toBe(403);
+  });
+
+  it("Red-Team #2: disconnect-after-commit idempotent replay returns committed receipt without duplicates while rejecting mismatched digest/metadata or stale pointers with 409", async () => {
+    const h = makeHarness({ initialTimeIso: "2026-06-11T10:00:00.000Z" });
+    const alice = await signInDesktopViaEmailOtp(h, "idem-alice@example.com", "198.51.100.81");
+    const bob = await signInDesktopViaEmailOtp(h, "idem-bob@example.com", "198.51.100.82");
+
+    const htmlV1 = new TextEncoder().encode("<!doctype html><html><body>Idem Replay V1</body></html>");
+    const htmlV1Sha = await sha256Hex(htmlV1);
+    const htmlV2 = new TextEncoder().encode("<!doctype html><html><body>Idem Replay V2 Different</body></html>");
+    const htmlV2Sha = await sha256Hex(htmlV2);
+
+    const idemKey = "pmpub-disconnect-replay-0001";
+    const createBodyV1 = {
+      manifest: {
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        servingProfile: "standard-static",
+        entry: "index.html",
+        artifactDigestHex: htmlV1Sha,
+        files: [{ path: "index.html", bytes: htmlV1.byteLength, sha256Hex: htmlV1Sha, contentType: "text/html" }],
+        totalBytes: htmlV1.byteLength,
+      },
+      metadata: {
+        title: "Disconnect Recovery Game",
+        description: "First publish with expectedProjectAbsent",
+        tags: ["arcade"],
+        visibility: "public",
+        projectKey: "proj_disconnect_recovery",
+        projectSlug: "disconnect-recovery",
+        idempotencyKey: idemKey,
+      },
+      expectedProjectAbsent: true,
+    };
+
+    // 1. First publish creates session, uploads, and commits (simulate client disconnecting before reading response)
+    const createRes1 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify(createBodyV1),
+    });
+    expect(createRes1.status).toBe(201);
+    const sess1 = ((await createRes1.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+
+    expect(
+      (
+        await h.fetch(sess1.uploadFiles[0]!.uploadUrl, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "text/html; charset=utf-8" },
+          body: htmlV1,
+        })
+      ).status,
+    ).toBe(200);
+
+    const commitRes1 = await h.fetch(sess1.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ expectedProjectAbsent: true }),
+    });
+    expect(commitRes1.status).toBe(201);
+    const committed1 = ((await commitRes1.json()) as CloudApiSuccess<CloudPublishedRelease>).data;
+
+    // 2a. Replay commit endpoint directly after disconnect -> 200 OK with exact committed receipt!
+    const commitReplay = await h.fetch(sess1.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ expectedProjectAbsent: true }),
+    });
+    expect(commitReplay.status).toBe(200);
+    const committedReplay = ((await commitReplay.json()) as CloudApiSuccess<CloudPublishedRelease>).data;
+    expect(committedReplay.releaseId).toBe(committed1.releaseId);
+    expect(committedReplay.projectUrl).toBe(committed1.projectUrl);
+
+    // 2b. Replay create-session endpoint with EXACT same (author, idempotencyKey, digest, metadata)
+    // -> 200 OK with alreadyCommitted=true and exact committed release (ZERO duplicate releases!)
+    const createReplay = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify(createBodyV1),
+    });
+    expect(createReplay.status).toBe(200);
+    const replayPayload = (
+      (await createReplay.json()) as CloudApiSuccess<
+        CloudCreatePublishSessionResponse & { alreadyCommitted?: boolean; release?: CloudPublishedRelease }
+      >
+    ).data;
+    expect(replayPayload.alreadyCommitted).toBe(true);
+    expect(replayPayload.uploadFiles).toEqual([]);
+    expect(replayPayload.release?.releaseId).toBe(committed1.releaseId);
+    expect(replayPayload.release?.projectUrl).toBe(committed1.projectUrl);
+
+    // Verify ZERO duplicate releases were created in D1
+    const myReleasesRes = await h.fetch(
+      `${PORTAL}/api/v1/me/releases?projectKey=proj_disconnect_recovery`,
+      { headers: { authorization: `Bearer ${alice.accessToken}` } },
+    );
+    const myReleases = ((await myReleasesRes.json()) as CloudApiSuccess<CloudMyReleasesResponse>).data;
+    expect(myReleases.items).toHaveLength(1);
+    expect(myReleases.items[0]?.releaseId).toBe(committed1.releaseId);
+
+    // 3. Replaying same idempotencyKey with a DIFFERENT artifact digest MUST reject with 409 CONFLICT
+    const diffDigestRes = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...createBodyV1,
+        manifest: {
+          ...createBodyV1.manifest,
+          artifactDigestHex: htmlV2Sha,
+          files: [{ path: "index.html", bytes: htmlV2.byteLength, sha256Hex: htmlV2Sha, contentType: "text/html" }],
+          totalBytes: htmlV2.byteLength,
+        },
+      }),
+    });
+    expect(diffDigestRes.status).toBe(409);
+    expect(((await diffDigestRes.json()) as CloudApiFailure).error.code).toBe("CONFLICT");
+
+    // 4. Replaying same idempotencyKey with DIFFERENT metadata MUST reject with 409 CONFLICT
+    const diffMetaRes = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...createBodyV1,
+        metadata: { ...createBodyV1.metadata, title: "Tampered Title" },
+      }),
+    });
+    expect(diffMetaRes.status).toBe(409);
+    expect(((await diffMetaRes.json()) as CloudApiFailure).error.code).toBe("CONFLICT");
+
+    // 5. Fresh publish with expectedProjectAbsent: true when project ALREADY exists MUST reject with 409 REVISION_CONFLICT
+    const absentConflict = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        ...createBodyV1,
+        metadata: { ...createBodyV1.metadata, idempotencyKey: "pmpub-fresh-absent-0002" },
+        expectedProjectAbsent: true,
+      }),
+    });
+    expect(absentConflict.status).toBe(409);
+    expect(((await absentConflict.json()) as CloudApiFailure).error.code).toBe("REVISION_CONFLICT");
+
+    // 6. Fresh update with stale expectedLatestReleaseId MUST reject with 409 REVISION_CONFLICT
+    const stalePointer = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: createBodyV1.manifest,
+        metadata: {
+          title: "Stale Pointer Update",
+          description: "Should fail 409",
+          tags: ["arcade"],
+          visibility: "public",
+          projectKey: "proj_disconnect_recovery",
+          expectedLatestReleaseId: "relstale00000001",
+          idempotencyKey: "pmpub-stale-ptr-0003",
+        },
+      }),
+    });
+    expect(stalePointer.status).toBe(409);
+    expect(((await stalePointer.json()) as CloudApiFailure).error.code).toBe("REVISION_CONFLICT");
+
+    // 7. Another author cannot recover Alice's committed session via her commitUrl
+    const crossAuthorCommit = await h.fetch(sess1.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}` },
+    });
+    expect(crossAuthorCommit.status).toBe(403);
   });
 });

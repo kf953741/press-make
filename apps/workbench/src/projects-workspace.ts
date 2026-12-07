@@ -16,6 +16,7 @@ import {
 import type {
   CasStorageUsage,
   ListManagedProjectsOptions,
+  ManagedProjectSummary,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
 } from "./types.js";
@@ -87,10 +88,25 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return Boolean(context.settings.isGodotSurfaceVisible?.());
   }
 
+  interface HubCardHandle {
+    proj: ManagedProjectSummary;
+    card: HTMLDivElement;
+    cover: HTMLDivElement;
+    coverImg: HTMLImageElement | null;
+    coverSrc: string | null;
+    titleEl: HTMLDivElement | null;
+    revSpan: HTMLSpanElement;
+    sizeSpan: HTMLSpanElement;
+    modeKey: string;
+  }
+
   let managedProjectsRefreshSeq = 0;
+  let hubBackfillSeq = 0;
+  let projectSwitchGen = 0;
   let liveManagedProjectsLoaded = false;
   let fullManagedProjectsRefreshes = 0;
   let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
+  const hubCardCache = new Map<string, HubCardHandle>();
 
   function cancelWelcomePreparation(): void {
     const pending = pendingOriginalRequest;
@@ -327,10 +343,21 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.projectsHubModal.classList.add("open");
     dom.projectsHubModal.setAttribute("aria-hidden", "false");
     renderProjectsHubGrid();
-    void refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+    const myHubSeq = ++hubBackfillSeq;
+    const needsCoverStageFirst =
+      !liveManagedProjectsLoaded ||
+      projectState.managedProjects.some((p) => !p.missing && p.coverDataUrl === null);
+    void (async () => {
+      if (needsCoverStageFirst) {
+        await refreshManagedProjects({ mode: "full", includeDiskBytes: false });
+        if (myHubSeq !== hubBackfillSeq || !dom.projectsHubModal.classList.contains("open")) return;
+      }
+      await refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+    })();
   }
 
   function closeProjectsHub(): void {
+    hubBackfillSeq += 1;
     localState.hubConfirmDeleteDir = null;
     localState.hubRenamingProjectId = null;
     dom.projectsHubModal.classList.remove("open");
@@ -349,6 +376,325 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         b.classList.toggle("active", b.dataset.engineFilter === "all");
       }
     }
+  }
+
+  function formatHubRevText(proj: ManagedProjectSummary): string {
+    return proj.previewRev
+      ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
+      : "尚未生成 v1";
+  }
+
+  function formatHubSizeText(proj: ManagedProjectSummary): string {
+    const sizeLabel = proj.missing
+      ? formatBytes(proj.diskBytes ?? 0)
+      : proj.diskBytes === undefined
+        ? "统计中…"
+        : formatBytes(proj.diskBytes);
+    return `${sizeLabel} · ${formatRelativeTime(proj.updatedAt)}`;
+  }
+
+  function applyHubCardCover(handle: HubCardHandle, proj: ManagedProjectSummary, hubCoverSrc: string | null): void {
+    if (handle.coverSrc === hubCoverSrc) return;
+    if (handle.coverImg) {
+      handle.coverImg.remove?.();
+      handle.coverImg = null;
+    }
+    handle.coverSrc = hubCoverSrc;
+    if (hubCoverSrc) {
+      const img = document.createElement("img");
+      setProjectCoverImage(img, hubCoverSrc, proj.skeletonId, () => {
+        img.remove?.();
+        if (handle.coverImg === img) {
+          handle.coverImg = null;
+          handle.coverSrc = null;
+        }
+      });
+      img.alt = proj.name;
+      if (handle.cover.firstChild && typeof handle.cover.insertBefore === "function") {
+        handle.cover.insertBefore(img, handle.cover.firstChild);
+      } else {
+        handle.cover.appendChild(img);
+      }
+      handle.coverImg = img;
+    }
+  }
+
+  function buildHubProjectCard(
+    proj: ManagedProjectSummary,
+    isActive: boolean,
+    modeKey: string,
+    hubCoverSrc: string | null,
+  ): HubCardHandle {
+    const card = document.createElement("div");
+    card.className = `proj-card${isActive ? " active" : ""}`;
+    card.dataset.hubProjectDir = proj.workspaceDir;
+
+    const cover = document.createElement("div");
+    cover.className = "proj-cover";
+    cover.setAttribute("data-engine", proj.engineId);
+    const badges = document.createElement("div");
+    badges.className = "proj-cover-badges";
+    const engineBadge = document.createElement("span");
+    engineBadge.className = "proj-badge";
+    engineBadge.textContent = engineDisplayName(proj.engineId);
+    badges.appendChild(engineBadge);
+    if (proj.missing) {
+      const warn = document.createElement("span");
+      warn.className = "proj-badge warn";
+      warn.textContent = "目录已移动";
+      badges.appendChild(warn);
+    } else if (isActive) {
+      const cur = document.createElement("span");
+      cur.className = "proj-badge active";
+      cur.textContent = "当前打开";
+      badges.appendChild(cur);
+    } else if (proj.isExternal) {
+      const ext = document.createElement("span");
+      ext.className = "proj-badge";
+      ext.textContent = "外部目录";
+      badges.appendChild(ext);
+    }
+    cover.appendChild(badges);
+    card.appendChild(cover);
+
+    const body = document.createElement("div");
+    body.className = "proj-card-body";
+
+    let titleEl: HTMLDivElement | null = null;
+    const revSpan = document.createElement("span");
+    revSpan.textContent = formatHubRevText(proj);
+    const sizeSpan = document.createElement("span");
+    sizeSpan.textContent = formatHubSizeText(proj);
+
+    const handle: HubCardHandle = {
+      proj,
+      card,
+      cover,
+      coverImg: null,
+      coverSrc: null,
+      titleEl: null,
+      revSpan,
+      sizeSpan,
+      modeKey,
+    };
+
+    applyHubCardCover(handle, proj, hubCoverSrc);
+
+    if (isActive && localState.hubRenamingProjectId === proj.projectId) {
+      const renameRow = document.createElement("div");
+      renameRow.className = "proj-rename-row";
+      const inp = document.createElement("input");
+      inp.className = "text-field";
+      inp.value = proj.name;
+      inp.maxLength = 80;
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "primary-btn";
+      saveBtn.textContent = "保存";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "outline-btn";
+      cancelBtn.textContent = "取消";
+      const commitRename = async () => {
+        const nextName = inp.value.trim();
+        if (!nextName || !projectState.snapshot) return;
+        try {
+          const updated = await desktop.renameProject({
+            projectId: projectState.snapshot.project.projectId,
+            projectSessionId: projectState.snapshot.projectSessionId,
+            name: nextName,
+          });
+          if (projectState.snapshot?.projectSessionId !== updated.projectSessionId) return;
+          setProjectSnapshot(updated);
+          localState.hubRenamingProjectId = null;
+          shell.updateStatusChrome();
+          await refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+          shell.showToast(`项目已重命名为「${nextName}」`);
+        } catch (err) {
+          shell.showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      };
+      saveBtn.addEventListener("click", () => void commitRename());
+      cancelBtn.addEventListener("click", () => {
+        localState.hubRenamingProjectId = null;
+        renderProjectsHubGrid();
+      });
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") void commitRename();
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          localState.hubRenamingProjectId = null;
+          renderProjectsHubGrid();
+        }
+      });
+      renameRow.append(inp, saveBtn, cancelBtn);
+      body.appendChild(renameRow);
+    } else {
+      titleEl = document.createElement("div");
+      titleEl.className = "proj-card-title";
+      titleEl.textContent = proj.name;
+      titleEl.title = proj.name;
+      body.appendChild(titleEl);
+      handle.titleEl = titleEl;
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "proj-card-meta";
+    meta.append(revSpan, sizeSpan);
+    body.appendChild(meta);
+
+    const pathEl = document.createElement("div");
+    pathEl.className = "proj-card-path";
+    pathEl.textContent = proj.workspaceDir;
+    pathEl.title = proj.workspaceDir;
+    body.appendChild(pathEl);
+
+    if (localState.hubConfirmDeleteDir === proj.workspaceDir) {
+      const confirmRow = document.createElement("div");
+      confirmRow.className = "proj-delete-confirm";
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "danger-btn";
+      confirmBtn.textContent = proj.missing ? "确认移除记录" : "确认移入废纸篓";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "outline-btn";
+      cancelBtn.textContent = "取消";
+      confirmBtn.addEventListener("click", async () => {
+        const curProj = handle.proj;
+        const closingActive = isActive && !projectState.projectSwitching &&
+          projectState.snapshot?.project.projectId === curProj.projectId;
+        if (closingActive) {
+          projectState.projectSwitching = true;
+          resetWorkspacePanels();
+        }
+        try {
+          const res = await desktop.deleteProject({
+            workspaceDir: curProj.workspaceDir,
+            projectId: curProj.projectId,
+            mode: curProj.missing ? "remove_recent" : "trash",
+          });
+          localState.hubConfirmDeleteDir = null;
+          if (res.closedActive) {
+            await resetToNoProjectState();
+          }
+          await refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+          shell.showToast(
+            curProj.missing
+              ? `已从最近列表中移除「${curProj.name}」`
+              : `已将「${curProj.name}」安全移入系统废纸篓`,
+          );
+        } catch (err) {
+          shell.showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+        } finally {
+          if (closingActive) {
+            projectState.projectSwitching = false;
+            void context.skills.refreshProjectSkills(projectState.snapshot);
+            if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
+            if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
+            shell.updateStatusChrome();
+          }
+        }
+      });
+      cancelBtn.addEventListener("click", () => {
+        localState.hubConfirmDeleteDir = null;
+        renderProjectsHubGrid();
+      });
+      confirmRow.append(confirmBtn, cancelBtn);
+      body.appendChild(confirmRow);
+    } else {
+      const actions = document.createElement("div");
+      actions.className = "proj-card-actions";
+      if (proj.missing) {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "danger-btn";
+        removeBtn.textContent = "从列表移除";
+        removeBtn.addEventListener("click", () => {
+          localState.hubConfirmDeleteDir = handle.proj.workspaceDir;
+          renderProjectsHubGrid();
+        });
+        actions.appendChild(removeBtn);
+      } else {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = isActive ? "outline-btn" : "primary-btn";
+        openBtn.textContent = isActive ? "继续编辑" : "打开";
+        openBtn.addEventListener("click", () => {
+          closeProjectsHub();
+          if (!isActive) void openProjectByPath(handle.proj.workspaceDir);
+        });
+        actions.appendChild(openBtn);
+
+        if (isActive) {
+          const renameBtn = document.createElement("button");
+          renameBtn.type = "button";
+          renameBtn.className = "outline-btn";
+          renameBtn.textContent = "重命名";
+          renameBtn.addEventListener("click", () => {
+            localState.hubRenamingProjectId = handle.proj.projectId;
+            renderProjectsHubGrid();
+          });
+          actions.appendChild(renameBtn);
+
+          const pruneBtn = document.createElement("button");
+          pruneBtn.type = "button";
+          pruneBtn.className = "outline-btn";
+          pruneBtn.textContent = "清理缓存";
+          pruneBtn.addEventListener("click", () => void handlePruneProjectCache());
+          actions.appendChild(pruneBtn);
+        }
+
+        const dupBtn = document.createElement("button");
+        dupBtn.type = "button";
+        dupBtn.className = "outline-btn";
+        dupBtn.textContent = "克隆";
+        dupBtn.addEventListener("click", async () => {
+          const curProj = handle.proj;
+          dupBtn.disabled = true;
+          try {
+            const copyName = `${curProj.name.slice(0, 68)} 副本`;
+            await desktop.duplicateProject({
+              sourceWorkspaceDir: curProj.workspaceDir,
+              newName: copyName,
+            });
+            await refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+            shell.showToast(`已克隆为新项目「${copyName}」`);
+          } catch (err) {
+            shell.showToast(`克隆失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+          } finally {
+            dupBtn.disabled = false;
+          }
+        });
+        actions.appendChild(dupBtn);
+
+        const revealBtn = document.createElement("button");
+        revealBtn.type = "button";
+        revealBtn.className = "outline-btn";
+        revealBtn.textContent = "显示目录";
+        revealBtn.addEventListener("click", () => {
+          void desktop.revealProjectInFolder({ workspaceDir: handle.proj.workspaceDir }).catch((err) => {
+            shell.showToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
+          });
+        });
+        actions.appendChild(revealBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger-btn";
+        delBtn.textContent = "删除";
+        delBtn.addEventListener("click", () => {
+          localState.hubConfirmDeleteDir = handle.proj.workspaceDir;
+          renderProjectsHubGrid();
+        });
+        actions.appendChild(delBtn);
+      }
+      body.appendChild(actions);
+    }
+
+    card.appendChild(body);
+    return handle;
   }
 
   function renderProjectsHubGrid(): void {
@@ -374,11 +720,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       (p) => !p.missing && p.diskBytes === undefined,
     );
     const totalBytes = projectState.managedProjects.reduce((acc, p) => acc + (p.diskBytes ?? 0), 0);
-    const totalSizeLabel = hasPendingDiskBytes ? "统计中…" : formatBytes(totalBytes);
+    const totalSizeLabel = hasPendingDiskBytes
+      ? localState.hubSort === "size"
+        ? "正在计算大小以排序…"
+        : "统计中…"
+      : formatBytes(totalBytes);
     dom.hubModalSub.textContent = `共 ${projectState.managedProjects.length} 个项目 · 总占用 ${totalSizeLabel} · 删除操作安全移入系统废纸篓`;
 
-    clearElementChildren(dom.hubProjectGrid);
     if (filtered.length === 0) {
+      hubCardCache.clear();
+      clearElementChildren(dom.hubProjectGrid);
       const empty = document.createElement("div");
       empty.className = "hub-empty";
       empty.textContent =
@@ -389,276 +740,76 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
 
+    const nextKeys = new Set(filtered.map((p) => p.workspaceDir));
+    for (const [dir, existing] of hubCardCache) {
+      if (!nextKeys.has(dir)) {
+        existing.card.remove?.();
+        hubCardCache.delete(dir);
+      }
+    }
+
+    // Remove non-card placeholders (e.g. `.hub-empty`) or stale detached children without touching live cards.
+    const currentChildren = Array.from(dom.hubProjectGrid.children ?? []) as HTMLElement[];
+    for (const child of currentChildren) {
+      const key = child.dataset?.hubProjectDir;
+      if (!key || !nextKeys.has(key)) {
+        child.remove?.();
+      }
+    }
+
+    const orderedCards: HTMLDivElement[] = [];
     for (const proj of filtered) {
       const isActive = proj.workspaceDir === projectState.snapshot?.workspaceDir && !proj.missing;
-      const card = document.createElement("div");
-      card.className = `proj-card${isActive ? " active" : ""}`;
-
-      const cover = document.createElement("div");
-      cover.className = "proj-cover";
-      cover.setAttribute("data-engine", proj.engineId);
+      const isRenaming = isActive && localState.hubRenamingProjectId === proj.projectId;
+      const isConfirmingDelete = localState.hubConfirmDeleteDir === proj.workspaceDir;
+      const modeKey = `${isActive ? 1 : 0}|${proj.missing ? 1 : 0}|${proj.isExternal ? 1 : 0}|${isRenaming ? 1 : 0}|${isConfirmingDelete ? 1 : 0}|${proj.engineId}`;
       const hubCoverSrc = resolveProjectCoverUrl({
         coverDataUrl: proj.coverDataUrl,
         previewImage: (proj as { previewImage?: string | null }).previewImage,
         skeletonId: proj.skeletonId,
       });
-      if (hubCoverSrc) {
-        const img = document.createElement("img");
-        setProjectCoverImage(img, hubCoverSrc, proj.skeletonId, () => img.remove());
-        img.alt = proj.name;
-        cover.appendChild(img);
-      }
-      const badges = document.createElement("div");
-      badges.className = "proj-cover-badges";
-      const engineBadge = document.createElement("span");
-      engineBadge.className = "proj-badge";
-      engineBadge.textContent = engineDisplayName(proj.engineId);
-      badges.appendChild(engineBadge);
-      if (proj.missing) {
-        const warn = document.createElement("span");
-        warn.className = "proj-badge warn";
-        warn.textContent = "目录已移动";
-        badges.appendChild(warn);
-      } else if (isActive) {
-        const cur = document.createElement("span");
-        cur.className = "proj-badge active";
-        cur.textContent = "当前打开";
-        badges.appendChild(cur);
-      } else if (proj.isExternal) {
-        const ext = document.createElement("span");
-        ext.className = "proj-badge";
-        ext.textContent = "外部目录";
-        badges.appendChild(ext);
-      }
-      cover.appendChild(badges);
-      card.appendChild(cover);
 
-      const body = document.createElement("div");
-      body.className = "proj-card-body";
-
-      if (isActive && localState.hubRenamingProjectId === proj.projectId) {
-        const renameRow = document.createElement("div");
-        renameRow.className = "proj-rename-row";
-        const inp = document.createElement("input");
-        inp.className = "text-field";
-        inp.value = proj.name;
-        inp.maxLength = 80;
-        const saveBtn = document.createElement("button");
-        saveBtn.type = "button";
-        saveBtn.className = "primary-btn";
-        saveBtn.textContent = "保存";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "outline-btn";
-        cancelBtn.textContent = "取消";
-        const commitRename = async () => {
-          const nextName = inp.value.trim();
-          if (!nextName || !projectState.snapshot) return;
-          try {
-            const updated = await desktop.renameProject({
-              projectId: projectState.snapshot.project.projectId,
-              projectSessionId: projectState.snapshot.projectSessionId,
-              name: nextName,
-            });
-            if (projectState.snapshot?.projectSessionId !== updated.projectSessionId) return;
-            setProjectSnapshot(updated);
-            localState.hubRenamingProjectId = null;
-            shell.updateStatusChrome();
-            await refreshManagedProjects();
-            shell.showToast(`项目已重命名为「${nextName}」`);
-          } catch (err) {
-            shell.showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`);
-          }
-        };
-        saveBtn.addEventListener("click", () => void commitRename());
-        cancelBtn.addEventListener("click", () => {
-          localState.hubRenamingProjectId = null;
-          renderProjectsHubGrid();
-        });
-        inp.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter") void commitRename();
-          if (ev.key === "Escape") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            localState.hubRenamingProjectId = null;
-            renderProjectsHubGrid();
-          }
-        });
-        renameRow.append(inp, saveBtn, cancelBtn);
-        body.appendChild(renameRow);
-      } else {
-        const title = document.createElement("div");
-        title.className = "proj-card-title";
-        title.textContent = proj.name;
-        title.title = proj.name;
-        body.appendChild(title);
-      }
-
-      const meta = document.createElement("div");
-      meta.className = "proj-card-meta";
-      const revSpan = document.createElement("span");
-      revSpan.textContent = proj.previewRev
-        ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
-        : "尚未生成 v1";
-      const sizeSpan = document.createElement("span");
-      const sizeLabel = proj.missing
-        ? formatBytes(proj.diskBytes ?? 0)
-        : proj.diskBytes === undefined
-          ? "统计中…"
-          : formatBytes(proj.diskBytes);
-      sizeSpan.textContent = `${sizeLabel} · ${formatRelativeTime(proj.updatedAt)}`;
-      meta.append(revSpan, sizeSpan);
-      body.appendChild(meta);
-
-      const pathEl = document.createElement("div");
-      pathEl.className = "proj-card-path";
-      pathEl.textContent = proj.workspaceDir;
-      pathEl.title = proj.workspaceDir;
-      body.appendChild(pathEl);
-
-      if (localState.hubConfirmDeleteDir === proj.workspaceDir) {
-        const confirmRow = document.createElement("div");
-        confirmRow.className = "proj-delete-confirm";
-        const confirmBtn = document.createElement("button");
-        confirmBtn.type = "button";
-        confirmBtn.className = "danger-btn";
-        confirmBtn.textContent = proj.missing ? "确认移除记录" : "确认移入废纸篓";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "outline-btn";
-        cancelBtn.textContent = "取消";
-        confirmBtn.addEventListener("click", async () => {
-          const closingActive = isActive && !projectState.projectSwitching &&
-            projectState.snapshot?.project.projectId === proj.projectId;
-          if (closingActive) {
-            projectState.projectSwitching = true;
-            resetWorkspacePanels();
-          }
-          try {
-            const res = await desktop.deleteProject({
-              workspaceDir: proj.workspaceDir,
-              projectId: proj.projectId,
-              mode: proj.missing ? "remove_recent" : "trash",
-            });
-            localState.hubConfirmDeleteDir = null;
-            if (res.closedActive) {
-              await resetToNoProjectState();
-            }
-            await refreshManagedProjects();
-            shell.showToast(
-              proj.missing
-                ? `已从最近列表中移除「${proj.name}」`
-                : `已将「${proj.name}」安全移入系统废纸篓`,
-            );
-          } catch (err) {
-            shell.showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 4200);
-          } finally {
-            if (closingActive) {
-              projectState.projectSwitching = false;
-              void context.skills.refreshProjectSkills(projectState.snapshot);
-              if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
-              if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
-              shell.updateStatusChrome();
-            }
-          }
-        });
-        cancelBtn.addEventListener("click", () => {
-          localState.hubConfirmDeleteDir = null;
-          renderProjectsHubGrid();
-        });
-        confirmRow.append(confirmBtn, cancelBtn);
-        body.appendChild(confirmRow);
-      } else {
-        const actions = document.createElement("div");
-        actions.className = "proj-card-actions";
-        if (proj.missing) {
-          const removeBtn = document.createElement("button");
-          removeBtn.type = "button";
-          removeBtn.className = "danger-btn";
-          removeBtn.textContent = "从列表移除";
-          removeBtn.addEventListener("click", () => {
-            localState.hubConfirmDeleteDir = proj.workspaceDir;
-            renderProjectsHubGrid();
-          });
-          actions.appendChild(removeBtn);
-        } else {
-          const openBtn = document.createElement("button");
-          openBtn.type = "button";
-          openBtn.className = isActive ? "outline-btn" : "primary-btn";
-          openBtn.textContent = isActive ? "继续编辑" : "打开";
-          openBtn.addEventListener("click", () => {
-            closeProjectsHub();
-            if (!isActive) void openProjectByPath(proj.workspaceDir);
-          });
-          actions.appendChild(openBtn);
-
-          if (isActive) {
-            const renameBtn = document.createElement("button");
-            renameBtn.type = "button";
-            renameBtn.className = "outline-btn";
-            renameBtn.textContent = "重命名";
-            renameBtn.addEventListener("click", () => {
-              localState.hubRenamingProjectId = proj.projectId;
-              renderProjectsHubGrid();
-            });
-            actions.appendChild(renameBtn);
-
-            const pruneBtn = document.createElement("button");
-            pruneBtn.type = "button";
-            pruneBtn.className = "outline-btn";
-            pruneBtn.textContent = "清理缓存";
-            pruneBtn.addEventListener("click", () => void handlePruneProjectCache());
-            actions.appendChild(pruneBtn);
-          }
-
-          const dupBtn = document.createElement("button");
-          dupBtn.type = "button";
-          dupBtn.className = "outline-btn";
-          dupBtn.textContent = "克隆";
-          dupBtn.addEventListener("click", async () => {
-            dupBtn.disabled = true;
-            try {
-              const copyName = `${proj.name.slice(0, 68)} 副本`;
-              await desktop.duplicateProject({
-                sourceWorkspaceDir: proj.workspaceDir,
-                newName: copyName,
-              });
-              await refreshManagedProjects();
-              shell.showToast(`已克隆为新项目「${copyName}」`);
-            } catch (err) {
-              shell.showToast(`克隆失败：${err instanceof Error ? err.message : String(err)}`, 4200);
-            } finally {
-              dupBtn.disabled = false;
-            }
-          });
-          actions.appendChild(dupBtn);
-
-          const revealBtn = document.createElement("button");
-          revealBtn.type = "button";
-          revealBtn.className = "outline-btn";
-          revealBtn.textContent = "显示目录";
-          revealBtn.addEventListener("click", () => {
-            void desktop.revealProjectInFolder({ workspaceDir: proj.workspaceDir }).catch((err) => {
-              shell.showToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
-            });
-          });
-          actions.appendChild(revealBtn);
-
-          const delBtn = document.createElement("button");
-          delBtn.type = "button";
-          delBtn.className = "danger-btn";
-          delBtn.textContent = "删除";
-          delBtn.addEventListener("click", () => {
-            localState.hubConfirmDeleteDir = proj.workspaceDir;
-            renderProjectsHubGrid();
-          });
-          actions.appendChild(delBtn);
+      const existing = hubCardCache.get(proj.workspaceDir);
+      if (existing && existing.modeKey === modeKey) {
+        existing.proj = proj;
+        applyHubCardCover(existing, proj, hubCoverSrc);
+        if (existing.titleEl && existing.titleEl.textContent !== proj.name) {
+          existing.titleEl.textContent = proj.name;
+          existing.titleEl.title = proj.name;
         }
-        body.appendChild(actions);
+        const nextRevText = formatHubRevText(proj);
+        if (existing.revSpan.textContent !== nextRevText) {
+          existing.revSpan.textContent = nextRevText;
+        }
+        const nextSizeText = formatHubSizeText(proj);
+        if (existing.sizeSpan.textContent !== nextSizeText) {
+          existing.sizeSpan.textContent = nextSizeText;
+        }
+        orderedCards.push(existing.card);
+      } else {
+        const nextHandle = buildHubProjectCard(proj, isActive, modeKey, hubCoverSrc);
+        if (existing) {
+          if (typeof existing.card.replaceWith === "function") {
+            existing.card.replaceWith(nextHandle.card);
+          } else {
+            existing.card.remove?.();
+          }
+        }
+        hubCardCache.set(proj.workspaceDir, nextHandle);
+        orderedCards.push(nextHandle.card);
       }
+    }
 
-      card.appendChild(body);
-      dom.hubProjectGrid.appendChild(card);
+    // Reconcile child order incrementally: untouched cards in the same order are never re-inserted.
+    for (let i = 0; i < orderedCards.length; i += 1) {
+      const desired = orderedCards[i]!;
+      const currentAtI = dom.hubProjectGrid.children?.[i];
+      if (currentAtI === desired) continue;
+      if (currentAtI && typeof dom.hubProjectGrid.insertBefore === "function") {
+        dom.hubProjectGrid.insertBefore(desired, currentAtI);
+      } else {
+        dom.hubProjectGrid.appendChild(desired);
+      }
     }
   }
 
@@ -1394,6 +1545,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   async function resetToNoProjectState(): Promise<void> {
+    projectSwitchGen += 1;
     if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
     if (stageState.theatreMode) context.preview.setStageTheatreMode(false);
     setProjectSnapshot(null);
@@ -1429,24 +1581,65 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return true;
   }
 
+  function mergeManagedProjectsPreservingHydratedDetail(
+    previous: readonly ManagedProjectSummary[],
+    incoming: readonly ManagedProjectSummary[],
+    requestOptions: ListManagedProjectsOptions,
+  ): ManagedProjectSummary[] {
+    const prevByDir = new Map(previous.map((item) => [item.workspaceDir, item]));
+    const preserveDiskBytes = requestOptions.includeDiskBytes === false;
+    const coverLimit = requestOptions.coverLimit;
+    return incoming.map((proj, index) => {
+      const prev = prevByDir.get(proj.workspaceDir);
+      if (!prev) return proj;
+      let next = proj;
+      if (
+        preserveDiskBytes &&
+        next.diskBytes === undefined &&
+        prev.diskBytes !== undefined &&
+        prev.updatedAt === next.updatedAt
+      ) {
+        next = { ...next, diskBytes: prev.diskBytes };
+      }
+      if (
+        coverLimit !== undefined &&
+        index >= coverLimit &&
+        next.coverDataUrl === null &&
+        prev.coverDataUrl
+      ) {
+        next = { ...next, coverDataUrl: prev.coverDataUrl };
+      }
+      return next;
+    });
+  }
+
   async function refreshManagedProjects(options?: ListManagedProjectsOptions): Promise<void> {
     const seq = ++managedProjectsRefreshSeq;
-    // A refresh can supersede an in-flight Hub read, so it must request the same detail.
-    const requireFull = dom.projectsHubModal.classList.contains("open") || fullManagedProjectsRefreshes > 0;
-    const requestOptions: ListManagedProjectsOptions = requireFull
-      ? { mode: "full", includeDiskBytes: true }
-      : options?.mode === "full"
-        ? { includeDiskBytes: true, ...options }
-        : { mode: "rail", includeDiskBytes: false, coverLimit: 8, ...options };
-    const isFull = requestOptions.mode === "full" && requestOptions.includeDiskBytes === true &&
+    // Do NOT force background rail refreshes into `full` mode merely because Projects Hub is open.
+    // Only carry `full` detail if an explicit Hub `full` refresh is currently in flight so a concurrent
+    // refresh cannot cancel its pending diskBytes/cover backfill.
+    const requestOptions: ListManagedProjectsOptions =
+      fullManagedProjectsRefreshes > 0
+        ? { mode: "full", includeDiskBytes: true }
+        : options?.mode === "full"
+          ? { includeDiskBytes: true, ...options }
+          : { mode: "rail", includeDiskBytes: false, coverLimit: 8, ...options };
+    const isFull =
+      requestOptions.mode === "full" &&
+      requestOptions.includeDiskBytes === true &&
       requestOptions.coverLimit === undefined;
     if (isFull) fullManagedProjectsRefreshes++;
     try {
       const projects = await desktop.listManagedProjects(requestOptions).catch(() => null);
       if (seq !== managedProjectsRefreshSeq || !Array.isArray(projects)) return;
       liveManagedProjectsLoaded = true;
-      projectState.managedProjects = projects;
-      writeCachedRailProjects(projects);
+      const merged = mergeManagedProjectsPreservingHydratedDetail(
+        projectState.managedProjects,
+        projects,
+        requestOptions,
+      );
+      projectState.managedProjects = merged;
+      writeCachedRailProjects(merged);
       renderRail();
     } finally {
       if (isFull) fullManagedProjectsRefreshes--;
@@ -1554,7 +1747,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     initialPrompt?: string,
     initialComposerStyle?: ArtRecipeFamilyId | null,
   ): Promise<void> {
-    const isCurrent = () => projectState.snapshot?.projectSessionId === snap.projectSessionId;
+    const switchGen = ++projectSwitchGen;
+    const isCurrent = () =>
+      switchGen === projectSwitchGen &&
+      projectState.snapshot?.projectSessionId === snap.projectSessionId;
     setProjectSnapshot(snap);
     if (initialComposerStyle !== undefined) {
       shell.updateStatusChrome();
@@ -1577,8 +1773,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.tuning.renderTuningPanel();
     context.assets.renderAssetsPanel();
     context.stream.renderStream();
-    await refreshManagedProjects();
-    if (!isCurrent()) return;
+    void refreshManagedProjects({ mode: "rail" });
     void refreshStorageUsage();
 
     if (isBlankUninitializedProject(snap)) {
@@ -1773,37 +1968,61 @@ ${reason}`, 5400);
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     cancelWelcomePreparation();
     closeNewProjectModal();
+    const switchGen = ++projectSwitchGen;
+    const isCurrentSwitch = (sessionId: string) =>
+      switchGen === projectSwitchGen &&
+      projectState.snapshot?.projectSessionId === sessionId;
+
     projectState.projectSwitching = true;
     resetWorkspacePanels();
     try {
       const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
+      if (switchGen !== projectSwitchGen) return;
       setProjectSnapshot(snap);
       context.revisions.clearRevisionDiffs();
-      context.stream.clearHistory({ invalidateLoad: false });
+      context.stream.clearHistory();
       context.stream.clearNotes();
       tuningState.savedPreAbDraft = null;
       stage.setAbState(null);
       await stage.unmount(dom.stageFrame);
+      if (!isCurrentSwitch(snap.projectSessionId)) return;
       context.tuning.syncDraftFromSnapshot();
       context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
       shell.setActiveTab("game");
-      renderRail();
-      void refreshManagedProjects();
-      void refreshStorageUsage();
-      await context.stream.refreshChatHistory(snap);
-      context.tuning.renderTuningPanel();
-      context.assets.renderAssetsPanel();
-      context.revisions.renderVersionPopover();
-      context.stream.showWorkspaceRecoveryBackup(snap);
-      context.stream.renderStream();
+
+      // Launch chat history, lightweight rail refresh, and storage stats asynchronously in parallel
+      // under strict generation + session fencing so first-frame preview mounting is NEVER blocked.
+      const launchParallelPostSwitchTasks = (): void => {
+        void Promise.resolve()
+          .then(() => context.stream.refreshChatHistory(snap))
+          .then(() => {
+            if (!isCurrentSwitch(snap.projectSessionId)) return;
+            context.stream.renderStream();
+          })
+          .catch(() => {});
+        void refreshManagedProjects({ mode: "rail" });
+        void refreshStorageUsage();
+        renderRail();
+        context.tuning.renderTuningPanel();
+        context.stream.showWorkspaceRecoveryBackup(snap);
+        context.stream.renderStream();
+        // Defer non-visible tab & popover renders so stage mounting claims the main thread first.
+        queueMicrotask(() => {
+          if (!isCurrentSwitch(snap.projectSessionId)) return;
+          context.assets.renderAssetsPanel();
+          context.revisions.renderVersionPopover();
+        });
+      };
 
       if (isBlankUninitializedProject(snap)) {
         closeWelcome();
+        launchParallelPostSwitchTasks();
         if (snap.project.preparedOriginal && snap.constraints?.creatorRequest && !dom.composerInput.value.trim()) {
           context.turns.setComposerPromptText?.(snap.constraints.creatorRequest, true);
         }
         if (snap.project.engineId === "godot-4") {
           await context.settings.refreshGodotStatus();
+          if (!isCurrentSwitch(snap.projectSessionId)) return;
         }
         shell.updateStatusChrome();
         context.settings.renderGodotUi();
@@ -1812,18 +2031,29 @@ ${reason}`, 5400);
 
       if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
         closeWelcome();
+        launchParallelPostSwitchTasks();
         await context.settings.refreshGodotStatus();
+        if (!isCurrentSwitch(snap.projectSessionId)) return;
         shell.updateStatusChrome();
         context.settings.renderGodotUi();
         return;
       }
 
-      await context.preview.mountPreviewRevision({ captureFreeze: false });
+      // Mount the stage preview immediately once openProject returns the authoritative snapshot.
+      const mountPromise = context.preview.mountPreviewRevision({
+        projectSessionId: snap.projectSessionId,
+        captureFreeze: false,
+      });
+      launchParallelPostSwitchTasks();
+      await mountPromise;
+      if (!isCurrentSwitch(snap.projectSessionId)) return;
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
     } catch (err) {
+      if (switchGen !== projectSwitchGen) return;
       // Reconcile UI strictly with actual Host state so failed open NEVER leaves ghost UI!
       const actual = await refreshSnapshot();
+      if (switchGen !== projectSwitchGen) return;
       if (!actual) {
         await resetToNoProjectState();
       } else {
@@ -1835,13 +2065,16 @@ ${reason}`, 5400);
       }
       shell.showToast(`打开项目失败：${err instanceof Error ? err.message : String(err)}`, 4200);
     } finally {
-      projectState.projectSwitching = false;
-      void context.skills.refreshProjectSkills(projectState.snapshot);
-      context.assets.renderArtBibleCard();
-      if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
-      if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
-      context.tuning.renderGuardrailsSection();
-      shell.updateStatusChrome();
+      if (switchGen === projectSwitchGen) {
+        projectState.projectSwitching = false;
+        const activeSnap = projectState.snapshot;
+        void context.skills.refreshProjectSkills(activeSnap);
+        context.assets.renderArtBibleCard();
+        if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();
+        if (shellState.activeTab === "assets") void context.assets.refreshWorkspaceMediaSection();
+        context.tuning.renderGuardrailsSection();
+        shell.updateStatusChrome();
+      }
     }
   }
 

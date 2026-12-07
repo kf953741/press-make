@@ -1,6 +1,7 @@
 import type { RevisionEvidenceResponse } from "./types.js";
 
-const MAX_EVIDENCE_CACHE_BYTES = 32 * 1024 * 1024;
+export const MAX_EVIDENCE_CACHE_BYTES = 32 * 1024 * 1024;
+export const MAX_EVIDENCE_CACHE_ENTRIES = 16;
 const QUALITY_CHECK_LABELS: Record<NonNullable<RevisionEvidenceResponse["evidence"]["qualityAssessment"]>["checks"][number]["id"], string> = {
   visual_non_graybox_variance: "实玩画面与动作",
   visual_craft_pipeline: "3D 材质、灯光与后期",
@@ -66,6 +67,19 @@ function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   return bytes;
 }
 
+function revokeEvidenceObjectUrls(payload: RevisionEvidenceResponse): void {
+  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+  for (const frame of [...payload.frames, ...(payload.auditFrames ?? [])]) {
+    if (typeof frame.dataUrl === "string" && frame.dataUrl.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(frame.dataUrl);
+      } catch {
+        // Ignore already-revoked or invalid object URLs during cleanup.
+      }
+    }
+  }
+}
+
 interface EvidenceCacheEntry {
   sessionId: string;
   revision: number;
@@ -81,7 +95,24 @@ export class RevisionEvidenceCache {
   constructor(
     private readonly onEvicted: (entries: ReadonlyArray<Pick<EvidenceCacheEntry, "sessionId" | "revision">>) => void,
     private readonly maxBytes = MAX_EVIDENCE_CACHE_BYTES,
+    private readonly maxEntries = MAX_EVIDENCE_CACHE_ENTRIES,
   ) {}
+
+  get entryCount(): number {
+    return this.entries.size;
+  }
+
+  get currentBytes(): number {
+    return this.bytes;
+  }
+
+  get budgetBytes(): number {
+    return this.maxBytes;
+  }
+
+  get budgetEntries(): number {
+    return this.maxEntries;
+  }
 
   get(sessionId: string, revision: number): RevisionEvidenceResponse | undefined {
     return this.entries.get(`${sessionId}:${revision}`)?.payload;
@@ -101,16 +132,26 @@ export class RevisionEvidenceCache {
     const pending = Promise.resolve().then(async () => {
       if (this.inFlight.get(key) !== pending) return null;
       const payload = await read();
-      if (this.inFlight.get(key) !== pending) return null;
+      if (this.inFlight.get(key) !== pending) {
+        revokeEvidenceObjectUrls(payload);
+        return null;
+      }
       const bytes = estimateEvidenceBytes(payload);
-      if (bytes <= this.maxBytes) {
+      if (bytes <= this.maxBytes && this.maxEntries > 0) {
+        const previous = this.entries.get(key);
+        if (previous) {
+          this.entries.delete(key);
+          this.bytes -= previous.bytes;
+          revokeEvidenceObjectUrls(previous.payload);
+        }
         this.entries.set(key, { sessionId, revision, payload, bytes });
         this.bytes += bytes;
         const evicted: EvidenceCacheEntry[] = [];
         for (const [oldestKey, oldest] of this.entries) {
-          if (this.bytes <= this.maxBytes) break;
+          if (this.bytes <= this.maxBytes && this.entries.size <= this.maxEntries) break;
           this.entries.delete(oldestKey);
           this.bytes -= oldest.bytes;
+          revokeEvidenceObjectUrls(oldest.payload);
           evicted.push(oldest);
         }
         if (evicted.length > 0) this.onEvicted(evicted);
@@ -123,7 +164,28 @@ export class RevisionEvidenceCache {
     return pending;
   }
 
+  evictSession(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    const evicted: EvidenceCacheEntry[] = [];
+    for (const [key, entry] of this.entries) {
+      if (!key.startsWith(prefix)) continue;
+      this.entries.delete(key);
+      this.bytes -= entry.bytes;
+      revokeEvidenceObjectUrls(entry.payload);
+      evicted.push(entry);
+    }
+    for (const key of this.inFlight.keys()) {
+      if (key.startsWith(prefix)) {
+        this.inFlight.delete(key);
+      }
+    }
+    if (evicted.length > 0) this.onEvicted(evicted);
+  }
+
   clear(): void {
+    for (const entry of this.entries.values()) {
+      revokeEvidenceObjectUrls(entry.payload);
+    }
     this.entries.clear();
     this.inFlight.clear();
     this.bytes = 0;

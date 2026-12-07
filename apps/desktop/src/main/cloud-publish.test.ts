@@ -44,7 +44,7 @@ import {
 } from "@pressmake/studio-host/main";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { CLOUD_SESSION_STORAGE_FILENAME, CloudAuthManager } from "./cloud-auth-manager.js";
-import { CLOUD_RELEASES_RECEIPTS_FILENAME } from "./cloud-publish-ipc.js";
+import { CLOUD_RELEASES_RECEIPTS_FILENAME, buildValidatedCloudQrFields } from "./cloud-publish-ipc.js";
 import { registerDesktopIpc } from "./ipc.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -1832,5 +1832,42 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     } finally {
       controller.dispose();
     }
+  });
+
+  it("binds Desktop IPC QR SVGs strictly as validated (canonicalUrl, qrSvg) pairs and never falls back /p/ to /g/", () => {
+    const playUrl = "https://play.bigsmart.cc/g/rel0123456789ab";
+    const projectUrl = "https://play.bigsmart.cc/p/my-slug";
+
+    const okRes = buildValidatedCloudQrFields({ playUrl, projectUrl });
+    expect(okRes.warnings).toEqual([]);
+    expect(okRes.playQr?.canonicalUrl).toBe(playUrl);
+    expect(okRes.projectQr?.canonicalUrl).toBe(projectUrl);
+    expect(okRes.playQr?.qrSvg).toContain("<svg");
+    expect(okRes.projectQr?.qrSvg).toContain("<svg");
+    expect(okRes.projectQr?.qrSvg).not.toBe(okRes.playQr?.qrSvg);
+
+    // If stable project QR generation fails, projectQr MUST stay undefined (NEVER reuse playQr!)
+    const failedStable = buildValidatedCloudQrFields({
+      playUrl,
+      projectUrl,
+      renderQrSvg: (url) => {
+        if (url.includes("/p/")) throw new Error("stable QR failed");
+        return '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>';
+      },
+    });
+    expect(failedStable.playQr?.canonicalUrl).toBe(playUrl);
+    expect(failedStable.projectQr).toBeUndefined();
+    expect(failedStable.warnings.some((w) => w.includes("stable project QR"))).toBe(true);
+
+    // If a buggy renderer returns the exact same SVG for distinct /p/ and /g/ URLs, reject projectQr!
+    const sameSvg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>';
+    const collided = buildValidatedCloudQrFields({
+      playUrl,
+      projectUrl,
+      renderQrSvg: () => sameSvg,
+    });
+    expect(collided.playQr?.qrSvg).toBe(sameSvg);
+    expect(collided.projectQr).toBeUndefined();
+    expect(collided.warnings.some((w) => w.includes("validation failed"))).toBe(true);
   });
 });

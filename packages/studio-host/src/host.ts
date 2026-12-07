@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -430,7 +430,17 @@ export class StudioHost {
   private activePreview: {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
+    verifiedReceiptKey?: string;
+    verifiedMetaSig?: string;
   } | null = null;
+  private readonly verifiedSealedArtifactReceipts = new Map<
+    string,
+    {
+      readonly manifest: BuiltArtifact["manifest"];
+      readonly filesDir: string;
+      readonly metaSig: string;
+    }
+  >();
   private readonly draftPreviewManager = new DraftPreviewManager();
   private activeLanPreview: {
     context: HostLanFeedbackPreviewContext;
@@ -1042,6 +1052,7 @@ export class StudioHost {
     this.activeMediaContext = null;
     this.turnMedia = null;
     this.latestSharedVerificationByRev.clear();
+    this.verifiedSealedArtifactReceipts.clear();
 
     try {
       await Promise.allSettled([
@@ -1218,19 +1229,103 @@ export class StudioHost {
     };
   }
 
+  private async readSealedArtifactMetaSig(
+    ctx: OpenProjectSession,
+    artifactDigestHex: string,
+  ): Promise<string | null> {
+    const sealedDir = path.join(ctx.store.artifactsDir, artifactDigestHex);
+    try {
+      const [sealedSt, manifestSt, filesSt] = await Promise.all([
+        lstat(path.join(sealedDir, "sealed.json"), { bigint: true }),
+        lstat(path.join(sealedDir, "manifest.json"), { bigint: true }),
+        lstat(path.join(sealedDir, "files"), { bigint: true }),
+      ]);
+      if (
+        !sealedSt.isFile() ||
+        sealedSt.isSymbolicLink() ||
+        !manifestSt.isFile() ||
+        manifestSt.isSymbolicLink() ||
+        !filesSt.isDirectory() ||
+        filesSt.isSymbolicLink()
+      ) {
+        return null;
+      }
+      return [
+        `${sealedSt.dev}:${sealedSt.ino}:${sealedSt.mtimeNs}:${sealedSt.size}`,
+        `${manifestSt.dev}:${manifestSt.ino}:${manifestSt.mtimeNs}:${manifestSt.size}`,
+        `${filesSt.dev}:${filesSt.ino}:${filesSt.mtimeNs}`,
+      ].join("|");
+    } catch {
+      return null;
+    }
+  }
+
+  private rememberVerifiedSealedArtifact(
+    ctx: OpenProjectSession,
+    artifactDigestHex: string,
+    verified: { readonly manifest: BuiltArtifact["manifest"]; readonly filesDir: string },
+    metaSig: string | null,
+  ): void {
+    if (!metaSig) return;
+    const key = `${ctx.store.artifactsDir}\0${artifactDigestHex}`;
+    if (this.verifiedSealedArtifactReceipts.has(key)) {
+      this.verifiedSealedArtifactReceipts.delete(key);
+    } else if (this.verifiedSealedArtifactReceipts.size >= 32) {
+      const oldest = this.verifiedSealedArtifactReceipts.keys().next();
+      if (!oldest.done) this.verifiedSealedArtifactReceipts.delete(oldest.value);
+    }
+    this.verifiedSealedArtifactReceipts.set(key, {
+      manifest: verified.manifest,
+      filesDir: verified.filesDir,
+      metaSig,
+    });
+  }
+
+  private async tryReuseVerifiedArtifactReceiptForServer(
+    ctx: OpenProjectSession,
+    rev: RevisionRecord,
+  ): Promise<{ readonly artifact: BuiltArtifact; readonly receiptKey: string; readonly metaSig: string } | null> {
+    const receiptKey = `${ctx.store.artifactsDir}\0${rev.artifactDigestHex}`;
+    const cached = this.verifiedSealedArtifactReceipts.get(receiptKey);
+    if (!cached) return null;
+    const currentSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+    if (!currentSig || currentSig !== cached.metaSig) {
+      this.verifiedSealedArtifactReceipts.delete(receiptKey);
+      return null;
+    }
+    return {
+      receiptKey,
+      metaSig: currentSig,
+      artifact: {
+        manifest: cached.manifest,
+        artifactDigestHex: rev.artifactDigestHex,
+        artifactDigestLabel: rev.artifactDigestLabel,
+        outDir: cached.filesDir,
+        durationMs: 0,
+        warnings: [],
+      },
+    };
+  }
+
   private async loadVerifiedBuiltArtifact(
     ctx: OpenProjectSession,
     rev: RevisionRecord,
     opts?: { alreadyHoldingMaintenanceLease?: boolean; signal?: AbortSignal },
   ): Promise<BuiltArtifact> {
-    const toArtifact = (verified: Awaited<ReturnType<typeof ensureSealedArtifactForRevision>>): BuiltArtifact => ({
-      manifest: verified.manifest,
-      artifactDigestHex: rev.artifactDigestHex,
-      artifactDigestLabel: rev.artifactDigestLabel,
-      outDir: verified.filesDir,
-      durationMs: 0,
-      warnings: [],
-    });
+    const toArtifact = async (
+      verified: Awaited<ReturnType<typeof ensureSealedArtifactForRevision>>,
+    ): Promise<BuiltArtifact> => {
+      const metaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+      this.rememberVerifiedSealedArtifact(ctx, rev.artifactDigestHex, verified, metaSig);
+      return {
+        manifest: verified.manifest,
+        artifactDigestHex: rev.artifactDigestHex,
+        artifactDigestLabel: rev.artifactDigestLabel,
+        outDir: verified.filesDir,
+        durationMs: 0,
+        warnings: [],
+      };
+    };
     const ensureUnderLease = async (signal?: AbortSignal): Promise<BuiltArtifact> => {
       signal?.throwIfAborted();
       return toArtifact(await ensureSealedArtifactForRevision({
@@ -1246,7 +1341,7 @@ export class StudioHost {
     }
     return this.trackMaintenanceOp(ctx, async (ac) => {
       try {
-        return toArtifact(await ctx.store.verifySealedArtifact(rev.artifactDigestHex));
+        return await toArtifact(await ctx.store.verifySealedArtifact(rev.artifactDigestHex));
       } catch {
         // Corrupt warm artifact and missing cold artifact both require an exclusive lease.
       }
@@ -1276,7 +1371,15 @@ export class StudioHost {
   private async resolvePreviewArtifact(
     ctx: OpenProjectSession,
     requestedRevision?: number,
-  ): Promise<{ targetRevNum: number | null; artifact: BuiltArtifact; isPrebuiltSample: boolean }> {
+    opts?: { allowVerifiedReceiptForServer?: boolean },
+  ): Promise<{
+    targetRevNum: number | null;
+    artifact: BuiltArtifact;
+    isPrebuiltSample: boolean;
+    usedVerifiedReceipt?: boolean;
+    verifiedReceiptKey?: string;
+    verifiedMetaSig?: string;
+  }> {
     const proj = ctx.ledger.getProject(ctx.project.projectId);
     if (!proj) throw new Error("Project missing from ledger");
 
@@ -1286,8 +1389,28 @@ export class StudioHost {
       if (!rev) {
         throw new Error(`Revision v${targetRevNum} not found`);
       }
+      if (opts?.allowVerifiedReceiptForServer) {
+        const reused = await this.tryReuseVerifiedArtifactReceiptForServer(ctx, rev);
+        if (reused) {
+          return {
+            targetRevNum,
+            artifact: reused.artifact,
+            isPrebuiltSample: false,
+            usedVerifiedReceipt: true,
+            verifiedReceiptKey: reused.receiptKey,
+            verifiedMetaSig: reused.metaSig,
+          };
+        }
+      }
       const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
-      return { targetRevNum, artifact, isPrebuiltSample: false };
+      const verifiedMetaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+      return {
+        targetRevNum,
+        artifact,
+        isPrebuiltSample: false,
+        verifiedReceiptKey: `${ctx.store.artifactsDir}\0${rev.artifactDigestHex}`,
+        ...(verifiedMetaSig ? { verifiedMetaSig } : {}),
+      };
     }
     if (this.prebuiltSampleArtifact) {
       return { targetRevNum: null, artifact: this.prebuiltSampleArtifact, isPrebuiltSample: true };
@@ -1346,23 +1469,84 @@ export class StudioHost {
       myGen === this.previewGeneration && this.activeProject === ctx && !this.closingProjects.has(ctx);
     return this.withPreviewLock(async () => {
       this.assertNotClosing(ctx);
-      const { targetRevNum, artifact, isPrebuiltSample } = await this.resolvePreviewArtifact(
-        ctx,
-        req.revision,
-      );
+
+      // Fast path: reuse the already-running immutable verified preview server when the
+      // requested `(projectSessionId, revision, artifactDigestHex, frameAncestorsOrigin)` is identical.
+      const proj = ctx.ledger.getProject(ctx.project.projectId);
+      const requestedRevNum = proj ? (req.revision ?? proj.pointers.previewRev) : null;
+      if (
+        proj &&
+        requestedRevNum !== null &&
+        this.activePreview &&
+        !this.activePreview.info.isPrebuiltSample &&
+        this.activePreview.info.projectSessionId === ctx.projectSessionId &&
+        this.activePreview.info.revision === requestedRevNum &&
+        this.activePreview.info.frameAncestorsOrigin === req.frameAncestorsOrigin
+      ) {
+        const rev = ctx.ledger.getRevision(ctx.project.projectId, requestedRevNum);
+        if (rev && rev.artifactDigestHex === this.activePreview.info.artifactDigestHex) {
+          const currentMetaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+          if (
+            currentMetaSig &&
+            this.activePreview.verifiedMetaSig &&
+            currentMetaSig === this.activePreview.verifiedMetaSig
+          ) {
+            if (!canPublish()) throw new Error("Preview start was superseded");
+            await this.draftPreviewManager.closeActive();
+            if (!canPublish()) throw new Error("Preview start was superseded");
+            const profile = ctx.engine.playtestProfile(ctx.project);
+            const updatedInfo: PreviewSessionInfo = {
+              ...this.activePreview.info,
+              seed: req.seed ?? profile.defaultSeed,
+              sceneId: req.sceneId ?? profile.defaultSceneId,
+            };
+            this.activePreview = {
+              ...this.activePreview,
+              info: updatedInfo,
+            };
+            return { ...updatedInfo };
+          }
+        }
+      }
+
+      let resolved = await this.resolvePreviewArtifact(ctx, req.revision, {
+        allowVerifiedReceiptForServer: true,
+      });
 
       if (!canPublish()) throw new Error("Preview start was superseded");
       await this.closeActivePreview();
       if (!canPublish()) throw new Error("Preview start was superseded");
 
       const bridgeNonce = randomBytes(24).toString("hex");
-      const server = await startSealedArtifactServer(artifact, {
-        mode: "desktop-preview",
-        frameAncestorsOrigin: req.frameAncestorsOrigin,
-        getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
-        bridgeNonce,
-        preferredPort: deriveProjectPreviewPort(ctx.project.projectId),
-      });
+      const startServerFor = (artifact: BuiltArtifact) =>
+        startSealedArtifactServer(artifact, {
+          mode: "desktop-preview",
+          frameAncestorsOrigin: req.frameAncestorsOrigin,
+          getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
+          bridgeNonce,
+          preferredPort: deriveProjectPreviewPort(ctx.project.projectId),
+        });
+
+      let server: SealedArtifactServer;
+      try {
+        server = await startServerFor(resolved.artifact);
+      } catch (err) {
+        if (!resolved.usedVerifiedReceipt) {
+          throw err;
+        }
+        // Receipt failed server's full single-pass SHA-256 & exact-file-set verification:
+        // invalidate receipt immediately and fall back to full CAS verify/repair.
+        if (resolved.verifiedReceiptKey) {
+          this.verifiedSealedArtifactReceipts.delete(resolved.verifiedReceiptKey);
+        }
+        resolved = await this.resolvePreviewArtifact(ctx, req.revision, {
+          allowVerifiedReceiptForServer: false,
+        });
+        if (!canPublish()) throw new Error("Preview start was superseded");
+        server = await startServerFor(resolved.artifact);
+      }
+
+      const { targetRevNum, artifact, isPrebuiltSample } = resolved;
 
       if (!canPublish()) {
         await server.close().catch(() => {});
@@ -1388,7 +1572,12 @@ export class StudioHost {
         await server.close().catch(() => {});
         throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
       }
-      this.activePreview = { server, info };
+      this.activePreview = {
+        server,
+        info,
+        ...(resolved.verifiedReceiptKey ? { verifiedReceiptKey: resolved.verifiedReceiptKey } : {}),
+        ...(resolved.verifiedMetaSig ? { verifiedMetaSig: resolved.verifiedMetaSig } : {}),
+      };
       return { ...info };
     });
   }

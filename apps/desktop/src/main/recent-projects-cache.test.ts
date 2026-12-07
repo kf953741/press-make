@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalLedger, encodePngRgba } from "@pressmake/core";
 import { computeCoverDiskHash, RecentProjectsCache } from "./recent-projects-cache.js";
@@ -426,5 +427,136 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     // Missing project is #1 by updatedAt, so top 3 NON-missing projects should still receive covers!
     const nonMissingWithCover = listed.projects.filter((p) => !p.missing && p.coverDataUrl !== null);
     expect(nonMissingWithCover).toHaveLength(3);
+  });
+
+  it("Red-Team #4: caches diskBytes by fast metadata fingerprint + TTL, invalidates immediately on file/ledger modification, and honors explicit refresh bypass", async () => {
+    let clockMs = 1_000_000;
+    const cache = new RecentProjectsCache({
+      diskBytesTtlMs: 30_000,
+      now: () => clockMs,
+    });
+    const projDir = await createManagedFixtureProject(managedRoot, "disk-cache-proj", {
+      projectId: "proj-disk-cache",
+      name: "Disk Cache Project",
+      updatedAt: "2026-12-08T01:00:00.000Z",
+    });
+    await mkdir(path.join(projDir, "src"), { recursive: true });
+    await mkdir(path.join(projDir, "assets"), { recursive: true });
+    const srcFile = path.join(projDir, "src", "main.ts");
+    await writeFile(srcFile, "export const v = 1;\n");
+
+    const ledgerPath = path.join(projDir, ".pressmake", "ledger.sqlite");
+    const initDb = new DatabaseSync(ledgerPath);
+    try {
+      initDb.exec(`
+        CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, preview_rev INTEGER, updated_at TEXT);
+        CREATE TABLE revisions (project_id TEXT, revision INTEGER);
+      `);
+      initDb.prepare("INSERT INTO projects VALUES (?, ?, ?, ?)").run(
+        "proj-disk-cache",
+        "Disk Cache Project",
+        1,
+        "2026-12-08T01:00:00.000Z",
+      );
+      initDb.prepare("INSERT INTO revisions VALUES (?, ?)").run("proj-disk-cache", 1);
+    } finally {
+      initDb.close();
+    }
+
+    const recentStore = new RecentProjectsStore(path.join(root, "recent-disk-cache.json"));
+
+    // 1. Direct unit proof that second read hits cache (measureFresh invoked once) and TTL/bypass miss cleanly
+    let measureCalls = 0;
+    let fakeBytes = 10_000;
+    const measureSpy = async () => {
+      measureCalls += 1;
+      return { bytes: fakeBytes, watchedFiles: [srcFile] };
+    };
+    expect(await cache.readDiskBytesCached(projDir, measureSpy)).toBe(10_000);
+    expect(measureCalls).toBe(1);
+    expect(cache.diskBytesMemorySize).toBe(1);
+
+    // Within TTL & unchanged metadata -> cache hit (0 extra walks!)
+    clockMs += 5_000;
+    expect(await cache.readDiskBytesCached(projDir, measureSpy)).toBe(10_000);
+    expect(measureCalls).toBe(1);
+
+    // Explicit refresh bypasses cache immediately even within TTL
+    fakeBytes = 12_345;
+    expect(await cache.readDiskBytesCached(projDir, measureSpy, { bypassCache: true })).toBe(12_345);
+    expect(measureCalls).toBe(2);
+
+    // Advancing clock past TTL invalidates cache
+    clockMs += 31_000;
+    fakeBytes = 14_000;
+    expect(await cache.readDiskBytesCached(projDir, measureSpy)).toBe(14_000);
+    expect(measureCalls).toBe(3);
+
+    // 2. End-to-end listAllProjects proof: real directory size cached, then invalidated on:
+    //    (a) in-place file overwrite, (b) new file added in assets/, (c) ledger write, (d) explicit refresh
+    cache.clear();
+    const firstList = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: true,
+      cache,
+    });
+    const baseBytes = firstList.projects[0]?.diskBytes ?? 0;
+    expect(baseBytes).toBeGreaterThan(0);
+
+    // (a) Overwrite existing src/main.ts with +4096 bytes -> cache MUST invalidate and reflect real size
+    const extraSrc = Buffer.alloc(4096, 65);
+    await writeFile(srcFile, Buffer.concat([Buffer.from("export const v = 2;\n"), extraSrc]));
+    const afterSrcEdit = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: true,
+      cache,
+    });
+    const bytesAfterSrc = afterSrcEdit.projects[0]?.diskBytes ?? 0;
+    expect(bytesAfterSrc).toBeGreaterThanOrEqual(baseBytes + 4096);
+
+    // (b) Add new file inside assets/ -> assets/ dir mtime invalidates cache immediately
+    const assetPayload = Buffer.alloc(8192, 66);
+    await writeFile(path.join(projDir, "assets", "hero-mesh.bin"), assetPayload);
+    const afterAssetAdd = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: true,
+      cache,
+    });
+    const bytesAfterAsset = afterAssetAdd.projects[0]?.diskBytes ?? 0;
+    expect(bytesAfterAsset).toBe(bytesAfterSrc + 8192);
+
+    // (c) Modify ledger.sqlite -> ledger signature invalidates cache immediately
+    const updateDb = new DatabaseSync(ledgerPath);
+    try {
+      updateDb.exec("CREATE TABLE extra_blob (data BLOB);");
+      updateDb.prepare("INSERT INTO extra_blob VALUES (?)").run(Buffer.alloc(16384, 7));
+    } finally {
+      updateDb.close();
+    }
+    const afterLedgerWrite = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: true,
+      cache,
+    });
+    expect(afterLedgerWrite.projects[0]?.diskBytes ?? 0).toBeGreaterThan(bytesAfterAsset);
+
+    // (d) Explicit bypassDiskBytesCache reflects deep nested modification immediately within TTL
+    const deepDir = path.join(projDir, "nested", "a", "b");
+    await mkdir(deepDir, { recursive: true });
+    await writeFile(path.join(deepDir, "deep.dat"), Buffer.alloc(6000, 9));
+    const afterExplicitRefresh = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: true,
+      bypassDiskBytesCache: true,
+      cache,
+    });
+    expect(afterExplicitRefresh.projects[0]?.diskBytes ?? 0).toBeGreaterThanOrEqual(
+      (afterLedgerWrite.projects[0]?.diskBytes ?? 0) + 6000,
+    );
   });
 });

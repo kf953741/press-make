@@ -143,13 +143,25 @@ export function resolvePressMakeCloudPortalOrigin(opts?: {
   };
 }
 
+export interface ValidatedCloudQrPair {
+  readonly canonicalUrl: string;
+  readonly qrSvg: string;
+}
+
 /**
- * Renders a QR SVG for a published play URL.
- * Uses `renderDeployQrSvg` for strict `https://` URLs and supports local loopback `http://`
- * solely for localhost dev/E2E servers.
+ * Renders a QR SVG for a published play URL with standard 4-module quiet zone & high contrast.
+ * Supports `https://` URLs and local loopback `http://` solely for localhost dev/E2E servers.
  */
 export function renderCloudPlayQrSvg(playUrl: string): string {
-  const trimmed = playUrl.trim();
+  return renderValidatedCloudQrPair(playUrl).qrSvg;
+}
+
+/**
+ * Canonicalizes and validates a share URL and binds it explicitly to its locally rendered SVG QR
+ * so callers never mismatch `/p/<slug>` and `/g/<releaseId>` QR payloads.
+ */
+export function renderValidatedCloudQrPair(rawUrl: string): ValidatedCloudQrPair {
+  const trimmed = rawUrl.trim();
   if (!trimmed || /[\r\n\t\0]/.test(trimmed)) {
     throw new Error("QR playUrl must be a valid URL without control characters");
   }
@@ -162,11 +174,21 @@ export function renderCloudPlayQrSvg(playUrl: string): string {
   if (parsed.username || parsed.password) {
     throw new Error("QR playUrl must not contain credentials");
   }
-  if (parsed.protocol === "https:") {
-    return renderDeployQrSvg(parsed.toString());
-  }
-  if (parsed.protocol === "http:" && isLocalhostHostname(parsed.hostname)) {
-    return renderSVG(parsed.toString(), { ecc: "M", border: 2 });
+  const canonicalUrl = parsed.toString();
+  if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLocalhostHostname(parsed.hostname))) {
+    // Validate https URLs with strict deploy helper when applicable, then render standard 4-module quiet zone.
+    if (parsed.protocol === "https:") {
+      renderDeployQrSvg(canonicalUrl);
+    }
+    return {
+      canonicalUrl,
+      qrSvg: renderSVG(canonicalUrl, {
+        ecc: "M",
+        border: 4,
+        whiteColor: "#ffffff",
+        blackColor: "#000000",
+      }),
+    };
   }
   throw new Error(`QR playUrl must use https:// (received ${parsed.protocol})`);
 }
@@ -871,6 +893,8 @@ export interface PublishArtifactToPressMakeCloudParams {
   readonly metadata: CloudReleaseMetadataInput;
   readonly coverImagePath?: string;
   readonly turnstileToken?: string;
+  /** Explicitly asserts that `(author, projectKey)` has no published release yet (first publish). */
+  readonly expectProjectAbsent?: boolean;
   readonly onProgress?: (event: CloudUploadProgressEvent) => void;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
@@ -927,6 +951,7 @@ export async function publishArtifactToPressMakeCloud(
 
   let abortUrl: string | null = null;
   let committed = false;
+  let commitAttempted = false;
 
   try {
     params.signal?.throwIfAborted();
@@ -958,12 +983,21 @@ export async function publishArtifactToPressMakeCloud(
     }
 
     emitProgress("creating_session", { message: "Creating cloud publish session" });
-    const createBody: CloudCreatePublishSessionRequest = {
+    const createBody: CloudCreatePublishSessionRequest & {
+      readonly expectedProjectAbsent?: true;
+    } = {
       manifest: scanned.manifest,
       metadata: metadataCheck.value,
       ...(inspectedCover ? { cover: inspectedCover.declaration } : {}),
+      ...(params.expectProjectAbsent && metadataCheck.value.expectedLatestReleaseId === undefined
+        ? { expectedProjectAbsent: true }
+        : {}),
     };
-    const session = await cloudFetchJson<CloudCreatePublishSessionResponse>({
+    type CreatePublishSessionApiResponse = CloudCreatePublishSessionResponse & {
+      readonly alreadyCommitted?: boolean;
+      readonly release?: CloudPublishedRelease;
+    };
+    const session = await cloudFetchJson<CreatePublishSessionApiResponse>({
       portalOrigin,
       endpoint: CLOUD_API_ROUTES.publishSessions,
       method: "POST",
@@ -972,6 +1006,27 @@ export async function publishArtifactToPressMakeCloud(
       fetchImpl: fetchFn,
       ...(params.signal ? { signal: params.signal } : {}),
     });
+
+    if (session.alreadyCommitted === true && session.release) {
+      if (session.release.releaseId !== session.releaseId) {
+        throw new PressMakeCloudApiError(
+          "CONFLICT",
+          "Recovered cloud publish receipt releaseId does not match session",
+          { secretsToRedact: secrets },
+        );
+      }
+      committed = true;
+      completedFiles = totalFiles;
+      uploadedBytes = totalBytes;
+      emitProgress("done", { message: "Release published" });
+      return {
+        sessionId: session.sessionId,
+        release: session.release,
+        manifest: scanned.manifest,
+        coverUploaded: Boolean(session.release.coverUrl),
+        warnings,
+      };
+    }
 
     abortUrl = resolvePortalEndpointUrl(portalOrigin, session.abortUrl);
 
@@ -1118,15 +1173,42 @@ export async function publishArtifactToPressMakeCloud(
     params.signal?.throwIfAborted();
     emitProgress("committing", { message: "Committing immutable cloud release" });
 
-    const release = await cloudFetchJson<CloudPublishedRelease>({
-      portalOrigin,
-      endpoint: session.commitUrl,
-      method: "POST",
-      accessToken: params.accessToken,
-      body: params.turnstileToken ? { turnstileToken: params.turnstileToken } : {},
-      fetchImpl: fetchFn,
-      ...(params.signal ? { signal: params.signal } : {}),
-    });
+    const commitBody: Record<string, unknown> = {
+      ...(params.turnstileToken ? { turnstileToken: params.turnstileToken } : {}),
+      ...(params.expectProjectAbsent && metadataCheck.value.expectedLatestReleaseId === undefined
+        ? { expectedProjectAbsent: true }
+        : {}),
+    };
+    commitAttempted = true;
+    let release: CloudPublishedRelease;
+    try {
+      release = await cloudFetchJson<CloudPublishedRelease>({
+        portalOrigin,
+        endpoint: session.commitUrl,
+        method: "POST",
+        accessToken: params.accessToken,
+        body: commitBody,
+        fetchImpl: fetchFn,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+    } catch (commitErr) {
+      const canRecoverIdempotentCommit =
+        !isAbortError(commitErr, params.signal) &&
+        (!(commitErr instanceof PressMakeCloudApiError) || commitErr.retryable);
+      if (!canRecoverIdempotentCommit) {
+        throw commitErr;
+      }
+      // Recover idempotently if the server committed right before the client disconnected.
+      release = await cloudFetchJson<CloudPublishedRelease>({
+        portalOrigin,
+        endpoint: session.commitUrl,
+        method: "POST",
+        accessToken: params.accessToken,
+        body: commitBody,
+        fetchImpl: fetchFn,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+    }
     committed = true;
 
     emitProgress("done", { message: "Release published" });
@@ -1139,7 +1221,12 @@ export async function publishArtifactToPressMakeCloud(
       warnings,
     };
   } catch (err) {
-    if (abortUrl && !committed) {
+    const aborted = isAbortError(err, params.signal);
+    const keepSessionForIdempotentRetry =
+      commitAttempted &&
+      !aborted &&
+      (!(err instanceof PressMakeCloudApiError) || err.retryable);
+    if (abortUrl && !committed && !keepSessionForIdempotentRetry) {
       await fetchFn(abortUrl, {
         method: "DELETE",
         headers: {
@@ -1151,7 +1238,6 @@ export async function publishArtifactToPressMakeCloud(
       }).catch(() => {});
     }
 
-    const aborted = isAbortError(err, params.signal);
     const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
     emitProgress(aborted ? "canceled" : "error", {
       message: aborted ? "Publish canceled" : safeMsg,

@@ -32,6 +32,7 @@ import {
   isSafeExternalHttpUrl,
   type CloudPublishTargetInfo,
 } from "./index.js";
+import { encodeLocalQrMatrix, renderLocalCloudQrSvg } from "./local-qr-svg.js";
 
 // ============================================================================
 // Lightweight Safe DOM Harness (throws on any unsafe innerHTML assignment)
@@ -387,6 +388,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     onCaptureCleanCover?: CloudPublishPanelOptions["onCaptureCleanCover"];
     onRunFullShipCheck?: CloudPublishPanelOptions["onRunFullShipCheck"];
     getShipCheckState?: CloudPublishPanelOptions["getShipCheckState"];
+    renderQrSvg?: CloudPublishPanelOptions["renderQrSvg"];
   }) {
     let currentTarget: CloudPublishTargetInfo | null =
       options && "target" in options ? (options.target ?? null) : makeTarget();
@@ -461,6 +463,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       ...(options?.onCaptureCleanCover ? { onCaptureCleanCover: options.onCaptureCleanCover } : {}),
       ...(options?.onRunFullShipCheck ? { onRunFullShipCheck: options.onRunFullShipCheck } : {}),
       ...(options?.getShipCheckState ? { getShipCheckState: options.getShipCheckState } : {}),
+      ...(options?.renderQrSvg ? { renderQrSvg: options.renderQrSvg } : {}),
       onPublished,
       createPublishOpId: () => `op-${++opSeq}`,
     });
@@ -1369,6 +1372,390 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
         allowRemix: true,
         remixedFromReleaseId: "relsrc000000001",
       }),
+    );
+  });
+
+  // ============================================================================
+  // Batch 1B Red-Team Tests: QR URL Exact-Match, Reopen, Authoritative Pointer,
+  // Idempotent publishOpId Reuse, 409 Conflict Preservation, Plain-Chinese Copy
+  // ============================================================================
+
+  it("Red-Team #1: NEVER falls back to /g/ receipt.qrSvg when displaying /p/<slug>; decodes real SVG QR to exact /p/<slug> URL and supports retry on failure", async () => {
+    /**
+     * Independent ISO-18004 Byte-mode QR SVG decoder used in tests to prove
+     * the rendered `<img src="data:image/svg+xml,...">` actually decodes to
+     * the exact canonical URL string (not just any valid `<svg>`).
+     */
+    function decodeByteModeQrSvg(svgDataUrl: string): string {
+      const prefix = "data:image/svg+xml;charset=utf-8,";
+      expect(svgDataUrl.startsWith(prefix)).toBe(true);
+      const svg = decodeURIComponent(svgDataUrl.slice(prefix.length));
+      const vb = /viewBox="0 0 (\d+) (\d+)"/.exec(svg);
+      expect(vb).not.toBeNull();
+      const total = Number(vb![1]);
+      const quietZone = 4;
+      const size = total - quietZone * 2;
+      const version = (size - 17) / 4;
+      expect(Number.isInteger(version) && version >= 1 && version <= 12).toBe(true);
+
+      const grid = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+      const pathMatch = /<path d="([^"]+)"/.exec(svg);
+      expect(pathMatch).not.toBeNull();
+      for (const m of pathMatch![1]!.matchAll(/M(\d+),(\d+)h(\d+)v1h-\d+z/g)) {
+        const x = Number(m[1]) - quietZone;
+        const y = Number(m[2]) - quietZone;
+        const len = Number(m[3]);
+        for (let dx = 0; dx < len; dx += 1) {
+          grid[y]![x + dx] = true;
+        }
+      }
+
+      // Read 15-bit format info around top-left finder
+      let formatRaw = 0;
+      const fmtCoords: Array<[number, number]> = [
+        [0, 8], [1, 8], [2, 8], [3, 8], [4, 8], [5, 8], [7, 8], [8, 8],
+        [8, 7], [8, 5], [8, 4], [8, 3], [8, 2], [8, 1], [8, 0],
+      ];
+      for (let i = 0; i < 15; i += 1) {
+        const [r, c] = fmtCoords[i]!;
+        if (grid[r]![c]) formatRaw |= 1 << i;
+      }
+      const unmaskedFmt = formatRaw ^ 0x5412;
+      const eccBits = (unmaskedFmt >>> 13) & 0b11;
+      const mask = (unmaskedFmt >>> 10) & 0b111;
+      expect(eccBits).toBe(0b00); // EC Level M
+
+      // Reconstruct function-module mask for this version
+      const isFunc = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+      const mark = (r: number, c: number) => {
+        if (r >= 0 && r < size && c >= 0 && c < size) isFunc[r]![c] = true;
+      };
+      for (let i = 0; i < size; i += 1) {
+        mark(6, i);
+        mark(i, 6);
+      }
+      for (const [tr, tc] of [[0, 0], [0, size - 7], [size - 7, 0]] as const) {
+        for (let dy = -1; dy <= 7; dy += 1) {
+          for (let dx = -1; dx <= 7; dx += 1) mark(tr + dy, tc + dx);
+        }
+      }
+      const alignMap: Record<number, readonly number[]> = {
+        1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+        7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+        11: [6, 30, 54], 12: [6, 32, 58],
+      };
+      const centers = alignMap[version] ?? [];
+      for (let i = 0; i < centers.length; i += 1) {
+        for (let j = 0; j < centers.length; j += 1) {
+          if ((i === 0 && j === 0) || (i === 0 && j === centers.length - 1) || (i === centers.length - 1 && j === 0)) continue;
+          for (let dy = -2; dy <= 2; dy += 1) {
+            for (let dx = -2; dx <= 2; dx += 1) mark(centers[i]! + dy, centers[j]! + dx);
+          }
+        }
+      }
+      for (let i = 0; i <= 8; i += 1) { mark(8, i); mark(i, 8); }
+      for (let i = 0; i < 8; i += 1) { mark(8, size - 1 - i); mark(size - 1 - i, 8); }
+      mark(size - 8, 8);
+      if (version >= 7) {
+        for (let i = 0; i < 18; i += 1) {
+          const a = size - 11 + (i % 3);
+          const b = Math.floor(i / 3);
+          mark(a, b);
+          mark(b, a);
+        }
+      }
+      const applyMask = (r: number, c: number): boolean => {
+        switch (mask) {
+          case 0: return (r + c) % 2 === 0;
+          case 1: return r % 2 === 0;
+          case 2: return c % 3 === 0;
+          case 3: return (r + c) % 3 === 0;
+          case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+          case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+          case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+          case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+          default: return false;
+        }
+      };
+
+      const bits: number[] = [];
+      for (let right = size - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        const upward = ((right + 1) & 2) === 0;
+        for (let vert = 0; vert < size; vert += 1) {
+          const r = upward ? size - 1 - vert : vert;
+          for (let j = 0; j < 2; j += 1) {
+            const c = right - j;
+            if (isFunc[r]![c]) continue;
+            const raw = grid[r]![c]!;
+            bits.push((applyMask(r, c) ? !raw : raw) ? 1 : 0);
+          }
+        }
+      }
+
+      const rawCodewords: number[] = [];
+      for (let i = 0; i + 8 <= bits.length; i += 8) {
+        let byte = 0;
+        for (let b = 0; b < 8; b += 1) byte = (byte << 1) | bits[i + b]!;
+        rawCodewords.push(byte);
+      }
+
+      // De-interleave EC Level M data blocks for Versions 1–12 per ISO/IEC 18004 Table 9
+      const blockSpecs: Record<number, { g1: number; g1Data: number; g2: number; g2Data: number }> = {
+        1: { g1: 1, g1Data: 16, g2: 0, g2Data: 0 },
+        2: { g1: 1, g1Data: 28, g2: 0, g2Data: 0 },
+        3: { g1: 1, g1Data: 44, g2: 0, g2Data: 0 },
+        4: { g1: 2, g1Data: 32, g2: 0, g2Data: 0 },
+        5: { g1: 2, g1Data: 43, g2: 0, g2Data: 0 },
+        6: { g1: 4, g1Data: 27, g2: 0, g2Data: 0 },
+        7: { g1: 4, g1Data: 31, g2: 0, g2Data: 0 },
+        8: { g1: 2, g1Data: 38, g2: 2, g2Data: 39 },
+        9: { g1: 3, g1Data: 36, g2: 2, g2Data: 37 },
+        10: { g1: 4, g1Data: 43, g2: 1, g2Data: 44 },
+        11: { g1: 1, g1Data: 50, g2: 4, g2Data: 51 },
+        12: { g1: 6, g1Data: 36, g2: 2, g2Data: 37 },
+      };
+      const bs = blockSpecs[version]!;
+      const blocks: number[][] = [
+        ...Array.from({ length: bs.g1 }, () => [] as number[]),
+        ...Array.from({ length: bs.g2 }, () => [] as number[]),
+      ];
+      const blockLimits = [
+        ...Array<number>(bs.g1).fill(bs.g1Data),
+        ...Array<number>(bs.g2).fill(bs.g2Data),
+      ];
+      let cwIdx = 0;
+      const maxBlockData = Math.max(bs.g1Data, bs.g2Data);
+      for (let col = 0; col < maxBlockData; col += 1) {
+        for (let b = 0; b < blocks.length; b += 1) {
+          if (col < blockLimits[b]!) {
+            blocks[b]!.push(rawCodewords[cwIdx++]!);
+          }
+        }
+      }
+      const dataBytes = blocks.flat();
+      const dataBits: number[] = [];
+      for (const byte of dataBytes) {
+        for (let b = 7; b >= 0; b -= 1) dataBits.push((byte >>> b) & 1);
+      }
+
+      let pos = 0;
+      const readBits = (n: number) => {
+        let v = 0;
+        for (let i = 0; i < n; i += 1) v = (v << 1) | dataBits[pos++]!;
+        return v;
+      };
+      expect(readBits(4)).toBe(0b0100); // Byte mode
+      const len = readBits(version <= 9 ? 8 : 16);
+      const out = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) out[i] = readBits(8);
+      return new TextDecoder().decode(out);
+    }
+
+    const legacyReleaseQrSvg = renderLocalCloudQrSvg("https://play.bigsmart.cc/g/relold0000000001");
+    const stableUrl = "https://play.bigsmart.cc/p/my-slug";
+    const stableRelease = makeRelease({
+      releaseId: "relnew0000000002",
+      previousReleaseId: "relold0000000001",
+      projectSlug: "my-slug",
+      projectUrl: stableUrl,
+      playUrl: "https://play.bigsmart.cc/g/relnew0000000002",
+      revisionNumber: 2,
+    });
+    const legacyReceipt = makeReceipt({
+      releaseId: "relnew0000000002",
+      previousReleaseId: "relold0000000001",
+      projectSlug: "my-slug",
+      projectUrl: stableUrl,
+      playUrl: "https://play.bigsmart.cc/g/relnew0000000002",
+      qrSvg: legacyReleaseQrSvg,
+      revision: 2,
+    });
+
+    // Case A: result.projectQrSvg is missing while result.qrSvg & receipt.qrSvg encode /g/old-release!
+    // MUST NEVER fall back to /g/ QR — MUST encode & decode strictly to /p/my-slug!
+    const h = setupHarness({
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [stableRelease], nextCursor: null })),
+        cloudListLocalReceipts: vi.fn(async () => [legacyReceipt]),
+        cloudPublishRevision: vi.fn(async (): Promise<CloudDesktopPublishResult> => ({
+          ok: true,
+          release: stableRelease,
+          receipt: legacyReceipt,
+          qrSvg: legacyReleaseQrSvg,
+          projectUrl: stableUrl,
+          // Intentionally omit projectQrSvg to trigger the former bug!
+          warnings: [],
+        })),
+      },
+    });
+    await h.panel.refreshAll();
+
+    // First verify reopened publish details (before clicking publish) ALSO show exact /p/my-slug QR!
+    const reopenedShare = h.container.querySelector('[data-cloud-reopened-share="true"]')!;
+    expect(reopenedShare).not.toBeNull();
+    const reopenedQrImg = reopenedShare.querySelector(".pm-cloud-result-qr")!;
+    expect(reopenedQrImg).not.toBeNull();
+    expect(reopenedQrImg.dataset.cloudQrUrl).toBe(stableUrl);
+    expect(decodeByteModeQrSvg(reopenedQrImg.src)).toBe(stableUrl);
+    expect(reopenedQrImg.src).not.toContain(encodeURIComponent(legacyReleaseQrSvg));
+
+    // Existing published project CTA says "更新试玩"
+    expect(h.container.querySelector('[data-cloud-action="publish"]')?.textContent).toBe("更新试玩");
+
+    // Publish and inspect result card
+    await h.panel.publish();
+    const resultCard = h.container.querySelector('[data-cloud-section="result"]')!;
+    expect(resultCard.textContent).toContain("已更新，原链接可继续使用");
+    expect(resultCard.querySelector('[data-cloud-action="result-copy-link"]')?.textContent).toBe("复制试玩链接");
+    expect(resultCard.textContent).toContain("手机扫码");
+    expect(resultCard.textContent).not.toContain("#relnew0000000002");
+
+    const resultQrImg = resultCard.querySelector(".pm-cloud-result-qr")!;
+    expect(resultQrImg).not.toBeNull();
+    expect(resultQrImg.dataset.cloudQrUrl).toBe(stableUrl);
+    expect(decodeByteModeQrSvg(resultQrImg.src)).toBe(stableUrl);
+    expect(resultQrImg.src).not.toContain(encodeURIComponent(legacyReleaseQrSvg));
+
+    // Case B: If SVG generation fails AND projectQrSvg is missing (or illegally equals legacy /g/ qrSvg),
+    // MUST hide QR image completely (NEVER show mismatched /g/ QR) and render URL + retry button!
+    let shouldFailQr = true;
+    const hFail = setupHarness({
+      renderQrSvg: (url) => {
+        if (shouldFailQr) throw new Error("Simulated QR encoder failure");
+        return renderLocalCloudQrSvg(url);
+      },
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [], nextCursor: null })),
+        cloudPublishRevision: vi.fn(async (): Promise<CloudDesktopPublishResult> => ({
+          ok: true,
+          release: stableRelease,
+          receipt: legacyReceipt,
+          qrSvg: legacyReleaseQrSvg,
+          projectUrl: stableUrl,
+          // Even if a buggy caller copies /g/ qrSvg into projectQrSvg, reject it!
+          projectQrSvg: legacyReleaseQrSvg,
+          warnings: [],
+        })),
+      },
+    });
+    await hFail.panel.refreshAll();
+    expect(hFail.container.querySelector('[data-cloud-action="publish"]')?.textContent).toBe("发布试玩");
+
+    await hFail.panel.publish();
+    const failResultCard = hFail.container.querySelector('[data-cloud-section="result"]')!;
+    expect(failResultCard.querySelector(".pm-cloud-result-qr")).toBeNull();
+    expect(failResultCard.textContent).toContain(stableUrl);
+    const retryBtn = failResultCard.querySelector('[data-cloud-action="result-retry-qr"]')!;
+    expect(retryBtn).not.toBeNull();
+
+    // Recover QR encoder and click retry -> now exact /p/my-slug QR renders and decodes!
+    shouldFailQr = false;
+    retryBtn.click();
+    const recoveredQrImg = hFail.container
+      .querySelector('[data-cloud-section="result"]')!
+      .querySelector(".pm-cloud-result-qr")!;
+    expect(recoveredQrImg).not.toBeNull();
+    expect(decodeByteModeQrSvg(recoveredQrImg.src)).toBe(stableUrl);
+
+    // Sanity check long URLs across higher QR versions (Version 6+)
+    const longUrl = `https://play.bigsmart.cc/p/super-long-adventure-game-slug-${"x".repeat(70)}`;
+    expect(encodeLocalQrMatrix(longUrl).version).toBeGreaterThanOrEqual(6);
+    expect(decodeByteModeQrSvg(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderLocalCloudQrSvg(longUrl))}`)).toBe(longUrl);
+  });
+
+  it("Bug 2 Workbench: fetches authoritative server pointer before publish, reuses publishOpId on transient retry, and preserves draft on 409 conflict", async () => {
+    const remoteLatest = makeRelease({
+      releaseId: "relauth000000001",
+      projectKey: "proj-a",
+      projectSlug: "authoritative-slug",
+      projectUrl: "https://play.bigsmart.cc/p/authoritative-slug",
+      revisionNumber: 5,
+      isLatestRelease: true,
+    });
+
+    // 1. Even if refreshReleases() has NOT been called yet (unloaded local list!),
+    // clicking publish() MUST fetch authoritative pointer for (author, projectKey) and pin expectedLatestReleaseId!
+    let publishCalls = 0;
+    const capturedPublishReqs: Array<Record<string, unknown>> = [];
+    const cloudListMyReleases = vi.fn(async () => ({ items: [remoteLatest], nextCursor: null }));
+    const cloudPublishRevision = vi.fn(async (req: Record<string, unknown>) => {
+      publishCalls += 1;
+      capturedPublishReqs.push(req);
+      if (publishCalls === 1) {
+        throw new Error("[SERVICE_UNAVAILABLE] Connection reset after commit");
+      }
+      return makePublishResult({
+        release: makeRelease({
+          releaseId: "relauth000000002",
+          previousReleaseId: "relauth000000001",
+          projectKey: "proj-a",
+          projectSlug: "authoritative-slug",
+          projectUrl: "https://play.bigsmart.cc/p/authoritative-slug",
+          revisionNumber: 6,
+        }),
+      });
+    });
+
+    const h = setupHarness({
+      target: makeTarget({ revision: 6, artifactDigestHex: "f".repeat(64) }),
+      bridge: {
+        cloudListMyReleases,
+        cloudPublishRevision: cloudPublishRevision as unknown as PressMakeCloudDesktopBridge["cloudPublishRevision"],
+      },
+    });
+    // Only refresh auth, intentionally SKIP refreshReleases() so local list is empty!
+    await h.panel.refreshAuthStatus();
+
+    const titleInput = h.container.querySelector('[data-cloud-input="title"]')!;
+    titleInput.value = "My Custom Draft Title";
+    titleInput.dispatchEvent("input");
+
+    // Attempt 1: fetches authoritative pointer -> pins expectedLatestReleaseId -> fails with transient network error
+    const firstTry = await h.panel.publish();
+    expect(firstTry).toBeNull();
+    expect(cloudListMyReleases).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj-a" }));
+    expect(capturedPublishReqs[0]).toMatchObject({
+      publishOpId: "op-1",
+      projectSlug: "authoritative-slug",
+      expectedLatestReleaseId: "relauth000000001",
+    });
+
+    // Attempt 2 (retry with identical draft): MUST reuse exact same publishOpId ("op-1")!
+    const retryRes = await h.panel.publish();
+    expect(retryRes).not.toBeNull();
+    expect(capturedPublishReqs[1]).toMatchObject({
+      publishOpId: "op-1",
+      expectedLatestReleaseId: "relauth000000001",
+    });
+
+    // 2. On 409 REVISION_CONFLICT: preserve user's local edits, refresh authoritative state, and show plain Chinese message!
+    const hConflict = setupHarness({
+      target: makeTarget({ revision: 7 }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [remoteLatest], nextCursor: null })),
+        cloudPublishRevision: vi.fn(async () => {
+          throw new Error("[REVISION_CONFLICT] HTTP 409 Project latest release changed concurrently");
+        }),
+      },
+    });
+    await hConflict.panel.refreshAll();
+    const conflictTitle = hConflict.container.querySelector('[data-cloud-input="title"]')!;
+    conflictTitle.value = "Unsaved Edits Must Survive 409";
+    conflictTitle.dispatchEvent("input");
+    const conflictDesc = hConflict.container.querySelector('[data-cloud-input="description"]')!;
+    conflictDesc.value = "Keep my description intact";
+    conflictDesc.dispatchEvent("input");
+
+    await hConflict.panel.publish();
+    expect(hConflict.container.querySelector('[data-cloud-input="title"]')?.value).toBe(
+      "Unsaved Edits Must Survive 409",
+    );
+    expect(hConflict.container.querySelector('[data-cloud-input="description"]')?.value).toBe(
+      "Keep my description intact",
+    );
+    expect(hConflict.container.querySelector('[data-cloud-alert="form-error"]')?.textContent).toBe(
+      "另一台设备已更新此作品，查看最新状态后再发布",
     );
   });
 });

@@ -1313,6 +1313,183 @@ describe("deploy/pressmake-cloud streaming client", () => {
     expect(patched.allowRemix).toBe(false);
     expect(capturedPatchBody).toEqual({ allowRemix: false });
   });
+
+  it("recovers committed receipt idempotently on disconnect-after-commit without premature DELETE abort or duplicate uploads", async () => {
+    const artDir = await makeTempDir("pm-cloud-idem-recover-");
+    const html = Buffer.from("<!doctype html><html><body>Recover</body></html>");
+    await writeFile(path.join(artDir, "index.html"), html);
+
+    const committedRelease: CloudPublishedRelease = {
+      releaseId: "relrecover000001",
+      title: "Recoverable Game",
+      description: "Committed before disconnect",
+      tags: ["arcade"],
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      entry: "index.html",
+      artifactDigestHex: sha256(html),
+      requiresWasmEval: false,
+      visibility: "public",
+      status: "active",
+      fileCount: 1,
+      totalBytes: html.byteLength,
+      publishedAt: "2026-12-08T00:00:00.000Z",
+      updatedAt: "2026-12-08T00:00:00.000Z",
+      playUrl: "https://play.bigsmart.cc/g/relrecover000001",
+      sandboxOrigin: "https://g-relrecover000001.bigsmart.cc",
+      projectKey: "proj-recover",
+      projectSlug: "recoverable-game",
+      projectUrl: "https://play.bigsmart.cc/p/recoverable-game",
+      revisionNumber: 1,
+      isLatestRelease: true,
+      author: { id: "usr-1", handle: "dev", displayName: "Dev" },
+    };
+
+    // Case 1: commit drops network once, client retries POST commitUrl idempotently without DELETE abort
+    let commitAttempts = 0;
+    let abortCalls = 0;
+    let putCalls = 0;
+    const server = await startMockCloudServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
+        const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
+          manifest: { files: Array<{ path: string; bytes: number; sha256Hex: string; contentType: string }> };
+        };
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            cloudOk({
+              sessionId: "sess_rec_1",
+              releaseId: committedRelease.releaseId,
+              expiresAt: "2026-12-08T01:00:00.000Z",
+              uploadFiles: body.manifest.files.map((f) => ({
+                ...f,
+                method: "PUT",
+                uploadUrl: CLOUD_API_ROUTES.publishSessionFile("sess_rec_1", f.path),
+              })),
+              commitUrl: CLOUD_API_ROUTES.publishSessionCommit("sess_rec_1"),
+              abortUrl: CLOUD_API_ROUTES.publishSessionAbort("sess_rec_1"),
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method === "PUT" && url.pathname.startsWith("/api/v1/publish/sessions/sess_rec_1/files/")) {
+        putCalls += 1;
+        const body = await readBodyBuffer(req);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            cloudOk({
+              path: "index.html",
+              bytes: body.byteLength,
+              sha256Hex: sha256(body),
+              uploaded: true,
+              uploadedCount: 1,
+              totalCount: 1,
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessionCommit("sess_rec_1")) {
+        commitAttempts += 1;
+        await readBodyBuffer(req);
+        if (commitAttempts === 1) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify(cloudFail("SERVICE_UNAVAILABLE", "Transient disconnect after commit")));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(cloudOk(committedRelease)));
+        return;
+      }
+      if (req.method === "DELETE") {
+        abortCalls += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(cloudOk({ aborted: true, sessionId: "sess_rec_1" })));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const recovered = await publishArtifactToPressMakeCloud({
+      portalOrigin: server.origin,
+      accessToken: "pm_tok_recover",
+      publishOpId: "pmpub-recover-0001",
+      projectId: "proj-recover",
+      revision: 1,
+      filesDir: artDir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      expectProjectAbsent: true,
+      metadata: {
+        title: "Recoverable Game",
+        description: "Committed before disconnect",
+        tags: ["arcade"],
+        visibility: "public",
+        projectKey: "proj-recover",
+        idempotencyKey: "pmpub-recover-0001",
+      },
+    });
+    expect(recovered.release.releaseId).toBe(committedRelease.releaseId);
+    expect(commitAttempts).toBe(2);
+    expect(putCalls).toBe(1);
+    expect(abortCalls).toBe(0);
+
+    // Case 2: Replaying from POST /publish/sessions when alreadyCommitted=true skips all PUTs & commit!
+    let putCalls2 = 0;
+    let commitCalls2 = 0;
+    const server2 = await startMockCloudServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
+        await readBodyBuffer(req);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            cloudOk({
+              sessionId: "sess_rec_1",
+              releaseId: committedRelease.releaseId,
+              expiresAt: "2026-12-08T01:00:00.000Z",
+              uploadFiles: [],
+              commitUrl: CLOUD_API_ROUTES.publishSessionCommit("sess_rec_1"),
+              abortUrl: CLOUD_API_ROUTES.publishSessionAbort("sess_rec_1"),
+              alreadyCommitted: true,
+              release: committedRelease,
+            }),
+          ),
+        );
+        return;
+      }
+      if (req.method === "PUT") putCalls2 += 1;
+      if (req.method === "POST" && url.pathname.endsWith("/commit")) commitCalls2 += 1;
+      res.writeHead(500);
+      res.end();
+    });
+
+    const replayed = await publishArtifactToPressMakeCloud({
+      portalOrigin: server2.origin,
+      accessToken: "pm_tok_recover",
+      publishOpId: "pmpub-recover-0001",
+      projectId: "proj-recover",
+      revision: 1,
+      filesDir: artDir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      metadata: {
+        title: "Recoverable Game",
+        description: "Committed before disconnect",
+        tags: ["arcade"],
+        visibility: "public",
+        projectKey: "proj-recover",
+        idempotencyKey: "pmpub-recover-0001",
+      },
+    });
+    expect(replayed.release.releaseId).toBe(committedRelease.releaseId);
+    expect(putCalls2).toBe(0);
+    expect(commitCalls2).toBe(0);
+  });
 });
 
 describe("host/cloud-publish-ops prepareSealedArtifactForCloudPublishOp", () => {
