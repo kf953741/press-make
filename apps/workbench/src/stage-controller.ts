@@ -321,8 +321,8 @@ export class SingleStageController {
   buildPreviewUrl(preview: PreviewSessionInfo, enableBridge = true, muted = false): string {
     try {
       const url = new URL(preview.baseUrl);
-      if (!url.pathname) {
-        url.pathname = "/";
+      if (!url.pathname.endsWith("/") && !/\.html?$/i.test(url.pathname)) {
+        url.pathname = `${url.pathname}/`;
       }
       url.searchParams.set("seed", String(preview.seed));
       url.searchParams.set("scene", preview.sceneId);

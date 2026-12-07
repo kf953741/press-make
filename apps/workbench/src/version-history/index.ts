@@ -164,7 +164,7 @@ export interface VersionHistoryControllerDeps {
   rollbackLatencyBadge: HTMLElement;
   getSnapshot(): StudioProjectSnapshot | null;
   getMountedRevision(): number | null;
-  getRevisionThumbnail?(revision: number, artifactDigestHex: string): string | undefined;
+  getRevisionThumbnail?(revision: number, artifactDigestHex: string | undefined): string | undefined;
   hasUnsavedDraft(): boolean;
   isBlankPreV1(): boolean;
   isSyncPending(): boolean;

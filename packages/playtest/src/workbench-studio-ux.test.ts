@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -8,12 +7,13 @@ import {
   type EnhancePromptResult,
 } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
 const WORKBENCH_ORIGIN = "http://workbench.studio-ux.fixture";
 const GAME_ORIGIN = "http://game.studio-ux.fixture";
 const COMMUNITY_PLAY_URL = "https://play.bigsmart.cc/g/community0001";
 const SESSION = "ux-fixture-session";
-const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 interface UxQaState {
   artApplies: string[];
@@ -58,46 +58,14 @@ type UxFixtureWindow = typeof window & {
 
 let browser: Browser;
 let page: Page;
-let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss, workshopCss] = await Promise.all([
-    chromium.launch({
-      headless: true,
-      chromiumSandbox: true,
-      ...(executablePath ? { executablePath } : {}),
-    }),
-    readFile(new URL("index.html", DIST)),
-    readFile(new URL("app.js", DIST)),
-    readFile(new URL("styles.css", DIST)),
-    readFile(new URL("session/object-inspector.css", DIST)),
-    readFile(new URL("studio-ux/studio-ux.css", DIST)),
-    readFile(new URL("cloud-publish/cloud-publish.css", DIST)),
-    readFile(new URL("cloud-community/cloud-community.css", DIST)),
-    readFile(new URL("version-history/version-history-ux.css", DIST)),
-    readFile(new URL("model-switcher/model-switcher.css", DIST)),
-    readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
-    readFile(new URL("creator-craft/creator-craft.css", DIST)),
-    readFile(new URL("slot-adoption/slot-adoption.css", DIST)),
-    readFile(new URL("workshop/workshop-3d.css", DIST)),
-  ]);
-  browser = launched;
-  distFiles = {
-    "/": html,
-    "/app.js": appJs,
-    "/styles.css": stylesCss,
-    "/session/object-inspector.css": inspectorCss,
-    "/studio-ux/studio-ux.css": studioUxCss,
-    "/cloud-publish/cloud-publish.css": cloudPublishCss,
-    "/cloud-community/cloud-community.css": cloudCommunityCss,
-    "/version-history/version-history-ux.css": versionHistoryCss,
-    "/model-switcher/model-switcher.css": modelSwitcherCss,
-    "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
-    "/creator-craft/creator-craft.css": creatorCraftCss,
-    "/slot-adoption/slot-adoption.css": slotAdoptionCss,
-    "/workshop/workshop-3d.css": workshopCss,
-  };
+  browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
 });
 
 afterEach(async () => {
@@ -243,26 +211,7 @@ async function openStudioUxWorkbench(opts: {
       });
     }
     if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
-    const buf = distFiles[url.pathname];
-    if (buf) {
-      const contentType = url.pathname.endsWith(".js")
-        ? "application/javascript"
-        : url.pathname.endsWith(".css")
-          ? "text/css"
-          : "text/html";
-      return route.fulfill({ contentType, body: buf });
-    }
-    if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
-      const contentType = url.pathname.endsWith(".jpg")
-        ? "image/jpeg"
-        : url.pathname.endsWith(".webp")
-          ? "image/webp"
-          : "image/png";
-      return readFile(new URL(url.pathname.slice(1), DIST))
-        .then((body) => route.fulfill({ contentType, body }))
-        .catch(() => route.abort());
-    }
-    return route.abort();
+    return workbenchDist.fulfillRoute(route, url.pathname);
   });
 
   const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
@@ -1179,26 +1128,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
         return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<!doctype html><title>Game</title>" });
       }
       if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
-      const buf = distFiles[url.pathname];
-      if (buf) {
-        const contentType = url.pathname.endsWith(".js")
-          ? "application/javascript"
-          : url.pathname.endsWith(".css")
-            ? "text/css"
-            : "text/html";
-        return route.fulfill({ contentType, body: buf });
-      }
-      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
-        const contentType = url.pathname.endsWith(".jpg")
-          ? "image/jpeg"
-          : url.pathname.endsWith(".webp")
-            ? "image/webp"
-            : "image/png";
-        return readFile(new URL(url.pathname.slice(1), DIST))
-          .then((body) => route.fulfill({ contentType, body }))
-          .catch(() => route.abort());
-      }
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
 
     await page.addInitScript(({ gameOrigin, session }) => {
@@ -1405,26 +1335,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
-      const buf = distFiles[url.pathname];
-      if (buf) {
-        const contentType = url.pathname.endsWith(".js")
-          ? "application/javascript"
-          : url.pathname.endsWith(".css")
-            ? "text/css"
-            : "text/html";
-        return route.fulfill({ contentType, body: buf });
-      }
-      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
-        const contentType = url.pathname.endsWith(".jpg")
-          ? "image/jpeg"
-          : url.pathname.endsWith(".webp")
-            ? "image/webp"
-            : "image/png";
-        return readFile(new URL(url.pathname.slice(1), DIST))
-          .then((body) => route.fulfill({ contentType, body }))
-          .catch(() => route.abort());
-      }
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
 
     await page.addInitScript(() => {
@@ -2435,26 +2346,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
         });
       }
       if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
-      const buf = distFiles[url.pathname];
-      if (buf) {
-        const contentType = url.pathname.endsWith(".js")
-          ? "application/javascript"
-          : url.pathname.endsWith(".css")
-            ? "text/css"
-            : "text/html";
-        return route.fulfill({ contentType, body: buf });
-      }
-      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
-        const contentType = url.pathname.endsWith(".jpg")
-          ? "image/jpeg"
-          : url.pathname.endsWith(".webp")
-            ? "image/webp"
-            : "image/png";
-        return readFile(new URL(url.pathname.slice(1), DIST))
-          .then((body) => route.fulfill({ contentType, body }))
-          .catch(() => route.abort());
-      }
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
 
     await page.addInitScript(

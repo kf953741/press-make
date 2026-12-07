@@ -1,8 +1,10 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Page } from "playwright-core";
 import { expect, it } from "vitest";
 import type { AiSettings, CodexDiscoveryStatus } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
+
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 interface WorkbenchQa {
   ready: boolean;
@@ -48,8 +50,6 @@ async function sendPrompt(page: Page, value: string) {
 }
 
 it("keeps planning read-only without AI, retries questionnaires, refreshes stale plans and retains in-progress settings", async () => {
-  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -59,10 +59,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: pages[0]!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: pages[1]!, contentType: "application/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript(() => {
       const qa: WorkbenchQa = {
@@ -250,8 +247,6 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
 }, 40_000);
 
 it("auto-discovers selectable BYOK models in Settings and supports 1-click quick switching from the composer", async () => {
-  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -261,10 +256,7 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: pages[0]!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: pages[1]!, contentType: "application/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript(() => {
       const qa = {
@@ -383,8 +375,6 @@ type M6Window = Window & {
 };
 
 async function withM6Workbench(revisionCount: number, test: (page: Page) => Promise<void>): Promise<void> {
-  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const assets = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -394,10 +384,7 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: assets[0]!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: assets[1]!, contentType: "application/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: assets[2]!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript((revisionCount) => {
       const m6: M6Fixture = {
@@ -748,8 +735,6 @@ it("keeps the Diff filmstrip in sync and closes an evicted proof drawer", async 
 }, 40_000);
 
 it("keeps Workshop results scoped to the current project and revision and cleans up Lightbox loads", async () => {
-  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const pages = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -759,10 +744,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     await page.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: pages[0]!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: pages[1]!, contentType: "application/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: pages[2]!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     const nodeCount = 2_100;
     const json = Buffer.from(JSON.stringify({

@@ -1,12 +1,12 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
 const WORKBENCH = "http://localhost";
 const GAME = "http://127.0.0.1:31923";
 const FRAME = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
-const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 interface ClipFileOptions { delayedHeader?: boolean; delayedProbe?: boolean; size?: number }
 interface Fixture {
@@ -44,7 +44,6 @@ interface TestWindow extends Window {
 }
 
 let browser: Browser;
-let assets: ReadonlyMap<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
@@ -52,9 +51,6 @@ beforeAll(async () => {
     headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}),
     args: ["--autoplay-policy=no-user-gesture-required"],
   });
-  const files = await Promise.all(["index.html", "app.js", "styles.css"].map(async (name) =>
-    [name, await readFile(new URL(name, DIST))] as const));
-  assets = new Map(files);
 });
 afterAll(async () => { await browser?.close(); });
 
@@ -100,18 +96,11 @@ async function startFixture(page: Page) {
       </script>` });
     }
     if (url.origin !== WORKBENCH) return route.abort();
-    if (url.pathname === "/") {
-      return route.fulfill({
-        contentType: "text/html",
-        headers: {
-          "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data: blob:; media-src data: blob:; style-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:*",
-        },
-        body: assets.get("index.html")!,
-      });
-    }
-    if (url.pathname === "/app.js") return route.fulfill({ contentType: "text/javascript", body: assets.get("app.js")! });
-    if (url.pathname === "/styles.css") return route.fulfill({ contentType: "text/css", body: assets.get("styles.css")! });
-    return route.abort();
+    return workbenchDist.fulfillRoute(route, url.pathname, {
+      htmlHeaders: {
+        "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data: blob:; media-src data: blob:; style-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:*",
+      },
+    });
   });
   await page.addInitScript(({ png, gameOrigin }) => {
     if (window !== window.top) return;

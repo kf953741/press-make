@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { STUDIO_ENGINE_CATALOG } from "@pressmake/protocol";
 import type {
   AiSettings,
@@ -10,8 +9,9 @@ import type {
 import { chromium, type Locator, type Page } from "playwright-core";
 import { expect, it } from "vitest";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
-const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const workbenchDist = createBuiltWorkbenchDistLoader();
 const WORKBENCH_ORIGIN = "http://workbench.journey";
 const STAGE_ORIGIN = "http://127.0.0.1:43127";
 const REFERENCE_PNG = Buffer.from(
@@ -346,24 +346,10 @@ async function installFixtureHost(page: Page, activity: Activity[], waitForBoots
 }
 
 async function routeBuiltWorkbench(page: Page, activity: Activity[]): Promise<void> {
-  const assets = [
-    ["/", "index.html", "text/html"],
-    ["/app.js", "app.js", "text/javascript"],
-    ["/styles.css", "styles.css", "text/css"],
-    ["/media/home-hero-cove.jpg", "media/home-hero-cove.jpg", "image/jpeg"],
-    ["/media/tpl-sunlit-cove.png", "media/tpl-sunlit-cove.png", "image/png"],
-    ["/media/tpl-neon-survivor.png", "media/tpl-neon-survivor.png", "image/png"],
-    ["/media/tpl-voxel-arena.png", "media/tpl-voxel-arena.png", "image/png"],
-  ] as const;
-  const files = await Promise.all(assets.map(async ([url, file, contentType]) => [
-    url, { body: await readFile(new URL(file, DIST)), contentType },
-  ] as const));
-  const renderer = new Map<string, { body: Buffer; contentType: string }>(files);
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.origin === WORKBENCH_ORIGIN) {
-      const file = renderer.get(url.pathname);
-      if (file) return route.fulfill(file);
+      return workbenchDist.fulfillRoute(route, url.pathname);
     }
     if (url.origin === STAGE_ORIGIN) {
       const match = /^\/(draft|v\d+)\/(game\.js)?$/.exec(url.pathname);

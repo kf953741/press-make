@@ -269,7 +269,9 @@ export class LiveGrowthStateStore {
       const stageKind = verified ? "polish" : event.stageKind;
       const safeThumb = isSafeImageDataUrl(event.thumbnailDataUrl)
         ? event.thumbnailDataUrl.trim()
-        : existing?.artifactDigestHex === event.artifactDigestHex ? existing.thumbnailDataUrl : undefined;
+        : existing && event.artifactDigestHex && existing.artifactDigestHex === event.artifactDigestHex
+          ? existing.thumbnailDataUrl
+          : undefined;
       const effectiveTurnToken = meta.turnToken ?? this.activeTurnToken ?? undefined;
 
       const entry: GrowthMilestoneEntry = {
@@ -430,7 +432,8 @@ export class LiveGrowthStateStore {
     this.statusMessage = null;
     this.keepingLastGood = true;
     if (!alreadySeen || this.latestCandidateId === candidateId ||
-        this.inTurnMilestones.some((m) => m.candidateId === this.latestCandidateId && m.artifactDigestHex === artifactDigestHex)) {
+        (Boolean(artifactDigestHex) &&
+          this.inTurnMilestones.some((m) => m.candidateId === this.latestCandidateId && m.artifactDigestHex === artifactDigestHex))) {
       if (!alreadySeen || verified) {
         this.latestBadgeLabel = verifiedLabel;
         this.latestStageKind = stageKind;
@@ -535,9 +538,10 @@ export class LiveGrowthStateStore {
     return true;
   }
 
-  getCommittedThumbnail(revision: number, artifactDigestHex: string): string | undefined {
+  getCommittedThumbnail(revision: number, artifactDigestHex: string | undefined): string | undefined {
+    if (!artifactDigestHex) return undefined;
     const thumbnail = this.revisionThumbnails.get(revision);
-    return thumbnail?.artifactDigestHex === artifactDigestHex ? thumbnail.dataUrl : undefined;
+    return thumbnail && thumbnail.artifactDigestHex === artifactDigestHex ? thumbnail.dataUrl : undefined;
   }
 
   hasMilestoneCandidate(candidateId: string): boolean {

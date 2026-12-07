@@ -1,8 +1,10 @@
-import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { expect, it } from "vitest";
 import type { ArtDirection, ProjectSkillSummary } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
+
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 interface M10Fixture {
   session: string;
@@ -28,8 +30,6 @@ type M10Window = Window & {
 };
 
 it("binds skill drafts and Art Style Bible fields to the current project/session and completes mentions at the live caret", async () => {
-  const dir = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const [index, js, css] = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dir))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -41,10 +41,7 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
       const url = new URL(route.request().url());
       if (url.origin === previewOrigin) return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Game</title>" });
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: index!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: js!, contentType: "application/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: css!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript(({ previewOrigin }) => {
       const fixture: M10Fixture = {

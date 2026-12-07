@@ -1,11 +1,11 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { chromiumPlatformArgs, resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
 const WORKBENCH_ORIGIN = "http://workbench.lan3d.fixture";
 const GAME_ORIGIN = "http://game.lan3d.fixture";
-const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const workbenchDist = createBuiltWorkbenchDistLoader();
 const ACTION_TIMEOUT_MS = 15_000;
 const SUITE_TIMEOUT_MS = 90_000;
 
@@ -86,49 +86,15 @@ type Lan3dFixtureWindow = typeof window & {
 
 let browser: Browser;
 let page: Page;
-let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss, workshopCss] = await Promise.all([
-    chromium.launch({
-      headless: true,
-      chromiumSandbox: true,
-      args: [...chromiumPlatformArgs(), "--enable-unsafe-swiftshader"],
-      ...(executablePath ? { executablePath } : {}),
-    }),
-    readFile(new URL("index.html", DIST)),
-    readFile(new URL("app.js", DIST)),
-    readFile(new URL("glb-webgl.js", DIST)),
-    readFile(new URL("styles.css", DIST)),
-    readFile(new URL("session/object-inspector.css", DIST)),
-    readFile(new URL("studio-ux/studio-ux.css", DIST)),
-    readFile(new URL("cloud-publish/cloud-publish.css", DIST)),
-    readFile(new URL("cloud-community/cloud-community.css", DIST)),
-    readFile(new URL("version-history/version-history-ux.css", DIST)),
-    readFile(new URL("model-switcher/model-switcher.css", DIST)),
-    readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
-    readFile(new URL("creator-craft/creator-craft.css", DIST)),
-    readFile(new URL("slot-adoption/slot-adoption.css", DIST)),
-    readFile(new URL("workshop/workshop-3d.css", DIST)),
-  ]);
-  browser = launched;
-  distFiles = {
-    "/": html,
-    "/app.js": appJs,
-    "/glb-webgl.js": glbWebglJs,
-    "/styles.css": stylesCss,
-    "/session/object-inspector.css": inspectorCss,
-    "/studio-ux/studio-ux.css": studioUxCss,
-    "/cloud-publish/cloud-publish.css": cloudPublishCss,
-    "/cloud-community/cloud-community.css": cloudCommunityCss,
-    "/version-history/version-history-ux.css": versionHistoryCss,
-    "/model-switcher/model-switcher.css": modelSwitcherCss,
-    "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
-    "/creator-craft/creator-craft.css": creatorCraftCss,
-    "/slot-adoption/slot-adoption.css": slotAdoptionCss,
-    "/workshop/workshop-3d.css": workshopCss,
-  };
+  browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    args: [...chromiumPlatformArgs(), "--enable-unsafe-swiftshader"],
+    ...(executablePath ? { executablePath } : {}),
+  });
 }, SUITE_TIMEOUT_MS);
 
 afterEach(async () => {
@@ -165,14 +131,7 @@ async function openLan3dWorkbench(opts: {
     if (url.pathname.startsWith("/media/")) {
       return route.fulfill({ contentType: "image/png", body: TINY_PNG_BUF });
     }
-    const buf = distFiles[url.pathname];
-    if (!buf) return route.abort();
-    const contentType = url.pathname.endsWith(".js")
-      ? "text/javascript; charset=utf-8"
-      : url.pathname.endsWith(".css")
-        ? "text/css; charset=utf-8"
-        : "text/html; charset=utf-8";
-    return route.fulfill({ contentType, body: buf });
+    return workbenchDist.fulfillRoute(route, url.pathname);
   });
 
   await page.addInitScript(

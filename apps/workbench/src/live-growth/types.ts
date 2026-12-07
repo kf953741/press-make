@@ -52,7 +52,7 @@ export interface LiveGrowthController {
   ): boolean;
   handleMuteAck(ack: { muted: boolean; awaitingGesture: boolean }): void;
   handleCandidateEvicted(candidateId: string, turnToken: string): void;
-  getCommittedThumbnail(revision: number, artifactDigestHex: string): string | undefined;
+  getCommittedThumbnail(revision: number, artifactDigestHex: string | undefined): string | undefined;
   applyPendingCandidate(): boolean;
   fenceTurn(turnToken: string): void;
   finishTurn(

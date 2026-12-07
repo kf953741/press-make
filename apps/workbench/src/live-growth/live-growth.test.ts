@@ -388,6 +388,13 @@ describe("SingleStageController muted live-growth preview helpers", () => {
     expect(unmutedUrl).toContain("custom=keep");
     expect(unmutedUrl).not.toContain("pm_muted");
 
+    // Preserve trailing slash on subpath baseUrls so relative ./assets and ./game.js resolve inside the subpath
+    const subpathUrl = new URL(
+      stage.buildPreviewUrl(makePreview({ baseUrl: "http://127.0.0.1:4123/draft" }), true, false),
+    );
+    expect(subpathUrl.pathname).toBe("/draft/");
+    expect(subpathUrl.searchParams.get("pm_bridge")).toBe("1");
+
     // Safe no-op before mount
     expect(stage.setPreviewMuted(true)).toBe(false);
 
@@ -885,6 +892,9 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     ctrl.finishTurn("committed", matchSnap, makePreview({ revision: 2, artifactDigestHex: digest2 }));
     expect(ctrl.getCommittedThumbnail(2, digest2)).toBe(TINY_PNG_DATA_URL_2);
     expect(ctrl.getCommittedThumbnail(2, digest1)).toBeUndefined();
+    expect(ctrl.getCommittedThumbnail(2, undefined)).toBeUndefined();
+    expect(ctrl.getCommittedThumbnail(2, "")).toBeUndefined();
+    expect(ctrl.getCommittedThumbnail(99, undefined)).toBeUndefined();
 
     pointerLockElement = null;
     activeElement = null;

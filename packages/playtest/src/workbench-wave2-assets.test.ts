@@ -1,7 +1,9 @@
-import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { expect, it } from "vitest";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
+
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 type Request = {
   projectId: string; projectSessionId: string; idempotencyKey?: string; operationId?: string;
@@ -24,8 +26,6 @@ interface FixtureWindow extends Window {
 }
 
 it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to the current project", async () => {
-  const dist = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const [index, script, css] = await Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, dist))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -37,10 +37,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
       const url = new URL(route.request().url());
       if (url.origin === previewOrigin) return route.fulfill({ body: "<!doctype html><title>Fixture game</title>", contentType: "text/html" });
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ body: index!, contentType: "text/html" });
-      if (url.pathname === "/app.js") return route.fulfill({ body: script!, contentType: "text/javascript" });
-      if (url.pathname === "/styles.css") return route.fulfill({ body: css!, contentType: "text/css" });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript(({ previewOrigin }) => {
       const fixture: Fixture = { projectId: "project-a", session: "session-a", calls: [], release: {} };

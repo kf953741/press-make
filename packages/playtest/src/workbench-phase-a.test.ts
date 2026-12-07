@@ -1,14 +1,14 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { CANONICAL_TEMPLATE_CATALOG, type TuningParamSpec } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
 const WORKBENCH_ORIGIN = "http://workbench.fixture";
 const GAME_ORIGIN = "http://game.fixture";
 const SESSION = "fixture-session";
-const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 type Request = Record<string, unknown>;
 type TestTuning = { specs: TuningParamSpec[]; values: Record<string, number | boolean> };
@@ -58,14 +58,10 @@ type FixtureWindow = typeof window & {
 
 let browser: Browser;
 let page: Page;
-let assets: Buffer[];
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  [browser, assets] = await Promise.all([
-    chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) }),
-    Promise.all(["index.html", "app.js", "styles.css"].map((file) => readFile(new URL(file, DIST)))),
-  ]);
+  browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
 });
 
 afterEach(async () => { await page?.close(); });
@@ -141,16 +137,7 @@ async function openWorkbench(opts: {
       </script>` });
     }
     if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
-    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: assets[0]! });
-    if (url.pathname === "/app.js") return route.fulfill({ contentType: "application/javascript", body: assets[1]! });
-    if (url.pathname === "/styles.css") return route.fulfill({ contentType: "text/css", body: assets[2]! });
-    if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
-      const contentType = url.pathname.endsWith(".jpg") ? "image/jpeg" : "image/png";
-      return readFile(new URL(url.pathname.slice(1), DIST))
-        .then((body) => route.fulfill({ contentType, body }))
-        .catch(() => route.abort());
-    }
-    return route.abort();
+    return workbenchDist.fulfillRoute(route, url.pathname);
   });
   await page.addInitScript(({ opts, gameOrigin, session, png }) => {
     let emitToApp: ((ev: unknown) => void) | undefined;
@@ -707,7 +694,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
       "btn-stage-title", "btn-ab-toggle",
     ]);
     expect(await visibleStageHud.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
-      "btn-stage-restart", "btn-aspect-toggle", "btn-stage-fullscreen", "btn-stage-more",
+      "btn-stage-point-edit", "btn-stage-restart", "btn-aspect-toggle", "btn-stage-fullscreen", "btn-stage-more",
     ]);
     expect(await page.locator("#btn-pick-mode").isVisible()).toBe(true);
     expect(await popover.isVisible()).toBe(false);

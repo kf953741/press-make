@@ -25,6 +25,9 @@ describe("Desktop Workbench CSP & Renderer MIME hygiene", () => {
     expect(panel).toContain('VFX_WEBGL_BUNDLE_FILENAME = "vfx-webgl.js"');
     expect(panel).toContain('script.src = `./${VFX_WEBGL_BUNDLE_FILENAME}`');
     expect(index).toContain('href="./workshop/vfx-workshop.css"');
+    expect(index).toContain('href="./live-growth/live-growth.css"');
     expect(index).not.toContain("vfx-webgl.js");
+    expect(main).toContain("const candidate = path.resolve(canonicalRendererDir, rawRel);");
+    expect(main).toContain("const rel = path.relative(canonicalRendererDir, candidate);");
   });
 });

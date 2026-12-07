@@ -1,7 +1,9 @@
-import { readFile } from "node:fs/promises";
 import { chromium, type Page } from "playwright-core";
 import { expect, it } from "vitest";
 import { resolveChromiumBinary } from "./browser.js";
+import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
+
+const workbenchDist = createBuiltWorkbenchDistLoader();
 
 const FRAME = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
 
@@ -35,8 +37,6 @@ interface TestWindow extends Window {
 }
 
 it("keeps recording and saves single-owner across rapid clicks, refreshes an open Hub, and copies packaged MCP setup via IPC", async () => {
-  const dist = new URL("../../../apps/workbench/dist/", import.meta.url);
-  const [index, js, css] = await Promise.all(["index.html", "app.js", "styles.css"].map((name) => readFile(new URL(name, dist))));
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
@@ -49,10 +49,7 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
       const url = new URL(route.request().url());
       if (url.origin === playOrigin) return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Game</title>" });
       if (url.origin !== origin) return route.abort();
-      if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: index! });
-      if (url.pathname === "/app.js") return route.fulfill({ contentType: "application/javascript", body: js! });
-      if (url.pathname === "/styles.css") return route.fulfill({ contentType: "text/css", body: css! });
-      return route.abort();
+      return workbenchDist.fulfillRoute(route, url.pathname);
     });
     await page.addInitScript(({ png, playOrigin }) => {
       const qa: QaState = {
