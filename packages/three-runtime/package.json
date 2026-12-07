@@ -87,6 +87,10 @@
       "types": "./dist/combat-juice.d.ts",
       "import": "./dist/combat-juice.js"
     },
+    "./audio-bridge": {
+      "types": "./dist/audio-bridge.d.ts",
+      "import": "./dist/audio-bridge.js"
+    },
     "./skill-indicators": {
       "types": "./dist/skill-indicators.d.ts",
       "import": "./dist/skill-indicators.js"

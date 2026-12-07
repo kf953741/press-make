@@ -1,7 +1,7 @@
 ---
 name: combat-and-telemetry
 description: Character combat & locomotion (animation graph, IK, hit-stop/flinch, weapon ribbons, trauma camera) plus the full truthful telemetry, picking and audio snapshot contract for Three.js games.
-triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, shooter, shoot, hit, character, humanoid, walk, run, jump, platformer, adventure, action, rpg, souls, 战斗, 格斗, 动作, 打击, 敌人, 角色, 冒险, 射击, telemetry, custom-3d-runtime]
+triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, shooter, shoot, hit, character, humanoid, walk, run, jump, platformer, adventure, action, rpg, souls, 战斗, 格斗, 动作, 打击, 敌人, 角色, 冒险, 射击, telemetry, custom-3d-runtime, audio, bgm, sfx, sound, music, 音频, 音效, 配乐]
 ---
 
 # three-3d-creator reference — Combat, characters & telemetry
@@ -36,7 +36,58 @@ triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, sho
 1. Tag clickable objects with `userData.pressmakeObjectId` + `userData.pressmakeLabel` (and `userData.pressmakeSelectable` for the shell picker) for Raycaster picking and `initDormantPreviewBridge`.
 2. Report truthful `rendererBackend`, `degraded`, `activeBoneCount`/`animatedBoneDelta`, `footSlipMeters` (`<= 0.14`m), `attachmentErrorMeters` (`<= 0.25`m), `surfaceTrailPoints`, `contactEventsCount`; omit unmeasured metrics.
 3. With `createOriginalThreeGame`, register the rendered focal object with `ctx.setFocalObject` and report gameplay metrics. The runtime reports post-processing, IBL, LookSpec, and capability. The scene audit supplies focal-geometry and plain-box evidence. Custom shells supply live `postProcessActive`, `iblLoaded`, `lookPreset`, `renderCapabilityTier`, `heroAssetKind`, and `foregroundBoxCityRatio` telemetry.
-4. Audio: publish `audioMuted`, `audioUnlocked`, `audioContextState`, `audioCueCount`, `audioPeakDelta`, `audioOutputPeak` via `createOriginalThreeGame({ audioTelemetry: () => combatJuice.getAudioTelemetry() })` (or `createLayeredAudioEngine().getTelemetry()`) — the host measures real output and flags silent self-reports.
+4. Audio: publish `audioMuted`, `audioUnlocked`, `audioContextState`, `audioCueCount`, `audioPeakDelta`, `audioOutputPeak` via `createOriginalThreeGame({ audioTelemetry: () => audio.getAudioTelemetry() })` (using `createThreeAudioBridge` for AI BGM/SFX + fallback, `combatJuice.getAudioTelemetry()`, or `createLayeredAudioEngine().getTelemetry()`) — the host measures real output and flags silent self-reports.
 5. Flat primitive metrics only (`number | string | boolean`); terminal phases map to `"cleared"` / `"failed"`; slider labels domain-specific; subtle dark scrims behind white HUD text.
 6. Keep a graceful Canvas2D fallback when `rt.renderer === null` without spoofing hardware rendering.
 7. Optional `window.__PRESSMAKE__.runSelfTests()` (sync or Promise) returning pass/fail checks for rule invariants; the playtest runner records it as `game_self_tests`.
+
+## E. 3D Audio Workflow (`pressmake_audio` + `createThreeAudioBridge`)
+1. **Generate theme-matched BGM & SFX whenever external audio is configured**: If `pressmake_audio` exposes `"music"` and `"sfx"` actions (whether backed by ElevenLabs, MiniMax, fal.ai, or a custom audio gateway), proactively generate:
+   - **1 looping BGM track**: `pressmake_audio({ action: "music", prompt: "looping stylized fantasy arena battle theme, heroic percussion and strings, clean seamless loop", outputPath: "assets/audio/bgm-arena.mp3", durationSec: 30, instrumental: true, loop: true, waitSeconds: 0 })`
+   - **3–5 core gameplay SFX**: e.g. `assets/audio/sfx-swing.mp3`, `assets/audio/sfx-hit.mp3`, `assets/audio/sfx-ult.mp3`, `assets/audio/sfx-victory.mp3` via `pressmake_audio({ action: "sfx", prompt: "...", outputPath: "assets/audio/sfx-hit.mp3", durationSec: 1.0 })`.
+   - Collect any pending background media operations via `pressmake_asset({ action: "resume_media", ... })` before final verification.
+   - If `"music"` / `"sfx"` are not registered (offline / no API key), skip external calls and let `createThreeAudioBridge` fall back seamlessly to `combatJuice.audio` (or its built-in Web Audio synth) — or synthesize deterministic WAV files with `pressmake_audio({ action: "procedural", preset: "hit", outputPath: "assets/audio/sfx-hit.wav" })`.
+2. **Wire in one block with `createThreeAudioBridge`**:
+```ts
+import {
+  createCombatJuicePack,
+  createOriginalThreeGame,
+  createThreeAudioBridge,
+} from "@pressmake/three-runtime";
+
+const combatJuice = createCombatJuicePack();
+const audio = createThreeAudioBridge({
+  bgmUrl: "assets/audio/bgm-arena.mp3",
+  bgmVolume: 0.34,
+  sfxUrls: {
+    swing: "assets/audio/sfx-swing.mp3",
+    hit: "assets/audio/sfx-hit.mp3",
+    ult: "assets/audio/sfx-ult.mp3",
+    victory: "assets/audio/sfx-victory.mp3",
+  },
+  fallbackSynth: combatJuice.audio, // zero-error procedural fallback while loading/offline
+});
+
+const game = createOriginalThreeGame({
+  container,
+  title: "Sunlit Arena",
+  onAudioUnlock(audioCtx) {
+    void audio.unlock(audioCtx); // adopts context, loads buffers & fades in looping BGM
+    combatJuice.unlockAudio();
+  },
+  audioTelemetry: () => audio.getAudioTelemetry(), // 6-field AnalyserNode contract for playtest
+  onReset() {
+    audio.reset(); // resets cue/peak counters while preserving decoded AudioBuffer cache
+    combatJuice.reset();
+  },
+  onFixedStep(ctx, dt) {
+    // Combat feedback:
+    // audio.playSfx("swing", { pitchJitter: 0.06 });
+    // audio.playSfx("hit", { volume: 1.0 });
+    // audio.playSfx("ult", { volume: 1.15, duckBgm: true }); // ducks BGM for 0.45s then restores
+    void ctx; void dt;
+  },
+});
+// On HUD mute button: audio.setMuted(!audio.isMuted());
+// On teardown: audio.dispose(); combatJuice.dispose(); game.dispose();
+```

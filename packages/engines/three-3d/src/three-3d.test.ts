@@ -635,4 +635,91 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       remaining: 0,
     });
   });
+
+  it("packages assets/audio/*.mp3|.wav|.ogg and bundles createThreeAudioBridge via sealed esbuild", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "audio-bridge-proj");
+    await engine.scaffold(ws, "blank", "3D Audio Bridge Bundle Test");
+
+    const audioDir = path.join(ws, "assets", "audio");
+    await mkdir(audioDir, { recursive: true });
+    const bgmBytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
+    const wavBytes = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "binary");
+    const oggBytes = Buffer.from("OggS\x00\x02\x00\x00\x00\x00", "binary");
+    await writeFile(path.join(audioDir, "bgm.mp3"), bgmBytes);
+    await writeFile(path.join(audioDir, "sfx-hit.wav"), wavBytes);
+    await writeFile(path.join(audioDir, "sfx-ult.ogg"), oggBytes);
+
+    await writeFile(
+      path.join(ws, "src", "main.ts"),
+      [
+        'import { createThreeAudioBridge as createFromRoot } from "@pressmake/three-runtime";',
+        'import { createThreeAudioBridge } from "@pressmake/three-runtime/audio-bridge";',
+        'export async function runAudioBridgeCheck() {',
+        '  const sameExport = createFromRoot === createThreeAudioBridge;',
+        '  const bridge = createThreeAudioBridge({',
+        '    bgmUrl: "assets/audio/bgm.mp3",',
+        '    bgmVolume: 0.34,',
+        '    sfxUrls: {',
+        '      hit: "assets/audio/sfx-hit.wav",',
+        '      ult: "assets/audio/sfx-ult.ogg",',
+        '    },',
+        '  });',
+        '  await bridge.unlock();',
+        '  const tel = bridge.getAudioTelemetry();',
+        '  const stats = bridge.getStats();',
+        '  bridge.setMuted(true);',
+        '  const muted = bridge.isMuted();',
+        '  bridge.reset();',
+        '  bridge.dispose();',
+        '  return { sameExport, tel, bgmUrl: stats.bgmUrl, muted };',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+
+    const out = path.join(root, "audio-bridge-out");
+    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
+    expect(built.manifest.engineId).toBe("three-3d");
+
+    const fileMap = new Map(built.manifest.files.map((f) => [f.path, f]));
+    expect(fileMap.get("assets/audio/bgm.mp3")?.bytes).toBe(bgmBytes.length);
+    expect(fileMap.get("assets/audio/sfx-hit.wav")?.bytes).toBe(wavBytes.length);
+    expect(fileMap.get("assets/audio/sfx-ult.ogg")?.bytes).toBe(oggBytes.length);
+    expect(await readFile(path.join(out, "assets", "audio", "bgm.mp3"))).toEqual(bgmBytes);
+    expect(await readFile(path.join(out, "assets", "audio", "sfx-hit.wav"))).toEqual(wavBytes);
+    expect(await readFile(path.join(out, "assets", "audio", "sfx-ult.ogg"))).toEqual(oggBytes);
+
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(bundle).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
+    expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+
+    const modulePath = path.join(out, "audio-bridge-check.mjs");
+    await writeFile(modulePath, bundle, "utf8");
+    const mod = (await import(pathToFileURL(modulePath).href)) as {
+      runAudioBridgeCheck: () => Promise<{
+        sameExport: boolean;
+        tel: Record<string, unknown>;
+        bgmUrl: string | null;
+        muted: boolean;
+      }>;
+    };
+    const result = await mod.runAudioBridgeCheck();
+    expect(result).toEqual({
+      sameExport: true,
+      bgmUrl: "assets/audio/bgm.mp3",
+      muted: true,
+      tel: {
+        audioMuted: false,
+        audioUnlocked: false,
+        audioContextState: "unavailable",
+        audioCueCount: 0,
+        audioPeakDelta: 0,
+        audioOutputPeak: 0,
+      },
+    });
+  });
 });

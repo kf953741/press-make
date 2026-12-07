@@ -6,7 +6,7 @@ description: Three.js packs, ArtRecipe craft, RuntimeSession, offline assets, li
 # Three.js 3D Creator
 
 ## 1. Imports (offline only)
-Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/skill-indicators`, `/world-hud-overlay`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
+Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
 
 ## 2. ArtRecipe, Capabilities & RuntimeSession
 - **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`.
@@ -57,6 +57,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 ## 4. Assets, Batching, Clean Cover & Verification
 - `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`) → `resume_media` → `process_3d_actor` (`+Y` up, `-Z` forward).
 - Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
+- **3D Audio**: If `pressmake_audio` offers `"music"`/`"sfx"` (ElevenLabs/MiniMax/fal.ai/custom), proactively generate 1 looping BGM (`assets/audio/bgm.mp3`) + 3–5 SFX (`assets/audio/sfx-*.mp3`) and wire `createThreeAudioBridge` (`fallbackSynth` + `getAudioTelemetry()`); else use `combatJuice`/`procedural` synth cleanly.
 - **Skill / Combat GPU VFX (3-Tier Workflow)**: Always use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` (or `/vfx-presets`) instead of hand-coded particle spheres.
   1. *Tier 1 — Standard hits/spells*: Reuse the 26 built-in presets + 10 one-click palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` default for sunlit scenes; `"dark"` for night/noir/space).
   2. *Tier 2 — Signature genre ultimates* (wuxia ink, sakura cyclone, sci-fi plasma, racing boost, anime bursts): Call `pressmake_asset` (`action: "create_vfx_recipe"`) to sanitize & save `src/vfx/<slug>.vfx.json` (prefer `basePreset` remix with custom `palette`/`scale`/appended layers, or compact multi-layer original with `paths` + `ribbon`/`mesh`/`particles`), statically import (`import slashVfx from "./vfx/<slug>.vfx.json"`), and register via `vfx.registerRecipe(slashVfx)` before `vfx.spawn("<slug>", ...)`. See `references/custom-vfx-authoring.md`.

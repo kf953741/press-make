@@ -1,7 +1,7 @@
 ---
 name: three-runtime-api
 description: Concise quick reference of verified @pressmake/three-runtime public exports, lifecycle callbacks, ArtRecipe, stylized cel/outline/VFX, actor animation, and craft helpers.
-triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d, runtimesession, runtime-session, clockwork]
+triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d, runtimesession, runtime-session, clockwork, audio, audio-bridge, bgm, sfx]
 ---
 
 # `@pressmake/three-runtime` Public API Quick Reference
@@ -160,6 +160,41 @@ createContactShadowPool(scene: THREE.Scene, opts?: ContactShadowPoolOptions): Co
 createGroundingContactShadow(opts?: GroundingContactShadowOptions): GroundingContactShadowHandle
 applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: CharacterRimReadabilityOptions)
 ```
+
+## 6b. 3D Audio Bridge for AI BGM/SFX + Procedural Fallback (`@pressmake/three-runtime` / `/audio-bridge`)
+
+Whenever `pressmake_audio` provides `"music"` / `"sfx"` actions (ElevenLabs, MiniMax, fal.ai, or custom gateway), generate 1 looping BGM (`assets/audio/bgm.mp3`) + 3–5 core SFX (`assets/audio/sfx-*.mp3`) and mount `createThreeAudioBridge`:
+
+```ts
+import { createCombatJuicePack, createOriginalThreeGame } from "@pressmake/three-runtime";
+import { createThreeAudioBridge } from "@pressmake/three-runtime/audio-bridge";
+
+const combatJuice = createCombatJuicePack();
+const audio = createThreeAudioBridge({
+  bgmUrl: "assets/audio/bgm-arena.mp3", // optional looping BGM (.mp3 / .wav / .ogg)
+  bgmVolume: 0.34,
+  sfxUrls: {
+    swing: "assets/audio/sfx-swing.mp3",
+    hit: "assets/audio/sfx-hit.mp3",
+    ult: "assets/audio/sfx-ult.mp3",
+    victory: "assets/audio/sfx-victory.mp3",
+  },
+  fallbackSynth: combatJuice.audio, // optional; built-in Web Audio synth also activates automatically if omitted
+});
+
+// Wire into createOriginalThreeGame:
+// onAudioUnlock: (audioCtx) => { void audio.unlock(audioCtx); combatJuice.unlockAudio(); },
+// audioTelemetry: () => audio.getAudioTelemetry(), // 6-field AnalyserNode metrics (audioMuted, audioUnlocked, audioContextState, audioCueCount, audioPeakDelta, audioOutputPeak)
+// onReset: () => { audio.reset(); combatJuice.reset(); }, // preserves decoded AudioBuffer cache for instant restart
+//
+// In gameplay:
+// audio.playSfx("swing", { pitchJitter: 0.06 });
+// audio.playSfx("ult", { volume: 1.15, duckBgm: true, fallbackCue: "heavy_skill" }); // smoothly ducks BGM for 0.45s
+// audio.setMuted(true) / audio.isMuted() / audio.stopBgm() / audio.startBgm() / audio.getStats() / audio.dispose()
+```
+
+- `createThreeAudioBridge` handles autoplay-safe first-gesture unlock, smooth BGM fade-in, decoded `AudioBuffer` caching across `reset()`, pitch jitter, BGM ducking, global mute, automatic fallback to `fallbackSynth` or built-in procedural synthesis when files are missing/loading/corrupt, and full `AudioNode` teardown in `dispose()`.
+- `getStats()` additionally reports `bgmLoaded`, `bgmPlaying`, `loadedSfxCues`, `failedSfxCues`, `bufferPlayedCount`, `fallbackPlayedCount`, `duckCount`, `lastCue`, and `audioRms`.
 
 ## 7. Editable Props & RuntimeSession (`/editable-props`, `/runtime-session`)
 

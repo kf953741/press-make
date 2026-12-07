@@ -735,3 +735,19 @@ export {
   type VfxSurfaceMode,
   type VfxVec3Like as VfxLabVec3Like,
 } from "./vfx-lab/index.js";
+
+export {
+  createThreeAudioBridge,
+  resolveFallbackCombatCue,
+  type ThreeAudioBridge,
+  type ThreeAudioBridgeFallbackSynth,
+  type ThreeAudioBridgeFetcher,
+  type ThreeAudioBridgeOptions,
+  type ThreeAudioBridgePlaySfxOptions,
+  type ThreeAudioBridgeStats,
+  type ThreeAudioBridgeTelemetry,
+  type ThreeAudioBufferSourceLike,
+  type ThreeAudioContextLike,
+  type ThreeAudioGainNodeLike,
+  type ThreeAudioParamLike,
+} from "./audio-bridge.js";
