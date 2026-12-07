@@ -417,10 +417,13 @@ export interface GlbInspectionReport {
   materialCount: number;
   textureCount: number;
   animationCount: number;
+  playableAnimationCount?: number;
   skinCount: number;
   jointCount: number;
   jointNames: string[];
   hasSkinningAttributes: boolean;
+  invalidSkinningAttributes?: boolean;
+  unsupportedSkinningInfluences?: boolean;
   hasMorphTargets?: boolean;
   humanoidRigCoverage: number;
   pivotGrounded: boolean;
@@ -499,7 +502,7 @@ function nodeMatrix(node: Record<string, unknown>): Mat4 {
   ];
 }
 
-function multiplyMatrices(parent: Mat4, local: Mat4): Mat4 {
+export function multiplyGltfMatrices(parent: Mat4, local: Mat4): Mat4 {
   return local.map((_, i) => {
     const row = i % 4, col = i - row;
     return parent[row]! * local[col]! + parent[row+4]! * local[col+1]! +
@@ -517,7 +520,7 @@ export function collectGltfSceneNodes(root: Record<string, unknown>) {
     if (typeof index !== "number" || result.has(index)) throw new Error("Invalid glTF scene hierarchy");
     const node = asRecord(nodes[index]);
     if (!node) throw new Error("Missing glTF scene node");
-    const matrix = multiplyMatrices(parentIndex === null ? IDENTITY : result.get(parentIndex)!.matrix, nodeMatrix(node));
+    const matrix = multiplyGltfMatrices(parentIndex === null ? IDENTITY : result.get(parentIndex)!.matrix, nodeMatrix(node));
     result.set(index, { node, matrix, parentIndex });
     for (const child of asArray(node.children)) pending.push({ index: child, parentIndex: index });
   }
@@ -727,6 +730,7 @@ function parseGlbJsonChunk(
 
   const jointIndices = new Set<number>();
   let invalidSkin = false;
+  let unsupportedSkinningInfluences = false;
   const worlds = collectGltfSceneNodes(root);
   for (const { node, matrix } of worlds.values()) {
     if (node.mesh === undefined) continue;
@@ -785,11 +789,29 @@ function parseGlbJsonChunk(
         }
       }
       const dracoPos = dracoDecoded?.attributes.get("POSITION");
+      const targets = asArray(prim.targets);
+      const weights = asArray(node.weights ?? mesh?.weights);
+      const activeMorphs = targets.flatMap((target, index) => {
+        const weight = weights[index];
+        const positionIndex = asRecord(target)?.POSITION;
+        if (typeof weight !== "number" || !Number.isFinite(weight) || weight === 0 || positionIndex === undefined) return [];
+        const accessor = readAccessor(positionIndex, "VEC3");
+        return accessor?.count === posCount ? [{ accessor, weight }] : [];
+      });
       const positions = dracoPos
         ? dracoPos
-        : (hasDraco && !dracoDecoded) || (!strictGeometry && node.skin === undefined)
+        : (hasDraco && !dracoDecoded) || (!strictGeometry && node.skin === undefined && !activeMorphs.length)
           ? undefined
           : readAccessor(posIdx, "VEC3");
+      const restPosition = (v: number, axis: number) => {
+        let value = positions!.read(v, axis);
+        for (const { accessor, weight } of activeMorphs) value += accessor.read(v, axis) * weight;
+        return value;
+      };
+      const extendRestBounds = (v: number) => {
+        const x = restPosition(v, 0), y = restPosition(v, 1), z = restPosition(v, 2);
+        extendBounds(transform(matrix, x, y, z, 0), transform(matrix, x, y, z, 1), transform(matrix, x, y, z, 2));
+      };
       if (strictGeometry) {
         if (
           !positions ||
@@ -808,8 +830,9 @@ function parseGlbJsonChunk(
             visit?.(transform(matrix, x, y, z, 0), transform(matrix, x, y, z, 1), transform(matrix, x, y, z, 2));
           }
         };
-        validatePositions(positions, node.skin === undefined ? extendBounds : undefined);
-        for (const target of asArray(prim.targets)) {
+        validatePositions(positions, node.skin === undefined && !activeMorphs.length ? extendBounds : undefined);
+        if (node.skin === undefined && activeMorphs.length) for (let v = 0; v < positions.count; v++) extendRestBounds(v);
+        for (const target of targets) {
           const positionIndex = asRecord(target)?.POSITION;
           if (positionIndex === undefined) continue;
           if (accessors[Number(positionIndex)]?.count !== positions.count || checkedVertices + positions.count > strictGeometry.maxVertices) {
@@ -835,6 +858,8 @@ function parseGlbJsonChunk(
           }
         }
       }
+      const skinSemantics = Object.keys(attrs ?? {}).filter(key => /^(?:JOINTS|WEIGHTS)_/.test(key));
+      if (node.skin === undefined && skinSemantics.length) invalidSkin = true;
       if (node.skin !== undefined) {
         if (!positions) {
           invalidSkin = true;
@@ -845,33 +870,44 @@ function parseGlbJsonChunk(
           const jointMatrices = joints.map((j, i) => {
             const world = typeof j === "number" ? worlds.get(j)?.matrix : undefined;
             if (!world || !bindValid) return;
-            return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
+            return inverseBind ? multiplyGltfMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
           });
-          const influences = Object.keys(attrs ?? {}).filter(key => /^JOINTS_\d+$/.test(key)).map(key => {
+          const jointSets = skinSemantics.filter(key => key.startsWith("JOINTS_")).sort((a, b) => Number(a.slice(7)) - Number(b.slice(7)));
+          const influences = jointSets.map(key => {
             const weightsKey = "WEIGHTS_" + key.slice(7);
             const j = attrs![key], w = attrs![weightsKey];
             const jointsAcc = accessors[Number(j)], weightsAcc = accessors[Number(w)];
             if (!jointsAcc || !weightsAcc || ![5121,5123].includes(Number(jointsAcc.componentType)) || jointsAcc.normalized ||
-                !(weightsAcc.componentType === 5126 || ([5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true))) return;
+                !(weightsAcc.componentType === 5126 ? !weightsAcc.normalized
+                  : [5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true)) return;
             const indices = dracoDecoded?.attributes.get(key) ?? readAccessor(j, "VEC4");
             const weights = dracoDecoded?.attributes.get(weightsKey) ?? readAccessor(w, "VEC4");
             return indices?.count === posCount && weights?.count === posCount ? { indices, weights } : undefined;
           });
-          let usable = !!bindValid && !!positions && posCount > 0 && attrs?.JOINTS_0 !== undefined && influences.length > 0 &&
-            influences.every(Boolean) && joints.length > 0 && jointMatrices.every(Boolean);
+          let usable = !!bindValid && posCount > 0 && influences.length > 0 && jointSets.length * 2 === skinSemantics.length &&
+            skinSemantics.every(key => /^(?:JOINTS|WEIGHTS)_\d+$/.test(key)) &&
+            jointSets.every((key, i) => key === `JOINTS_${i}`) && influences.every(Boolean) && joints.length > 0 &&
+            jointMatrices.every(m => m?.every(Number.isFinite));
+          const usedJoints = new Set<number>();
           for (let v = 0; usable && v < posCount; v++) {
-            const x = positions!.read(v,0), y = positions!.read(v,1), z = positions!.read(v,2);
+            if (v % 4096 === 0) signal?.throwIfAborted();
+            const x = restPosition(v, 0), y = restPosition(v, 1), z = restPosition(v, 2);
             let tx = 0, ty = 0, tz = 0, total = 0;
-            for (const set of influences) for (let channel = 0; channel < 4; channel++) {
-              const m = jointMatrices[set!.indices.read(v,channel)], w = set!.weights.read(v,channel);
-              if (!m || !Number.isFinite(w) || w < 0) { usable = false; break; }
+            usedJoints.clear();
+            for (let setIndex = 0; setIndex < influences.length; setIndex++) for (let channel = 0; channel < 4; channel++) {
+              const set = influences[setIndex]!;
+              const joint = set.indices.read(v, channel), w = set.weights.read(v, channel);
+              const m = jointMatrices[joint];
+              if (!m || !Number.isFinite(w) || w < 0 || (w > 0 && usedJoints.has(joint))) { usable = false; break; }
               if (w === 0) continue;
+              usedJoints.add(joint);
+              if (setIndex > 0) unsupportedSkinningInfluences = true;
               total += w;
               tx += w * transform(m,x,y,z,0);
               ty += w * transform(m,x,y,z,1);
               tz += w * transform(m,x,y,z,2);
             }
-            if (total > 0 && usable) extendBounds(tx/total, ty/total, tz/total);
+            if (Math.abs(total - 1) <= 1e-3 && usable) extendBounds(tx/total, ty/total, tz/total);
             else usable = false;
           }
           if (usable) {
@@ -880,11 +916,10 @@ function parseGlbJsonChunk(
           } else invalidSkin = true;
         }
       } else if (!strictGeometry) {
-        if (dracoPos) {
-          for (let v = 0; v < dracoPos.count; v++) {
+        if (positions) {
+          for (let v = 0; v < positions.count; v++) {
             if (v % 4096 === 0) signal?.throwIfAborted();
-            const x = dracoPos.read(v, 0), y = dracoPos.read(v, 1), z = dracoPos.read(v, 2);
-            extendBounds(transform(matrix, x, y, z, 0), transform(matrix, x, y, z, 1), transform(matrix, x, y, z, 2));
+            extendRestBounds(v);
           }
         } else {
           visitGltfPositionBounds(posAcc, matrix, () => hasDraco && !dracoDecoded ? undefined : readAccessor(posIdx, "VEC3"), extendBounds);
@@ -893,6 +928,64 @@ function parseGlbJsonChunk(
     }
   }
   if (strictGeometry && invalidSkin) throw new Error("Invalid glTF skinning attributes");
+  if (strictGeometry && unsupportedSkinningInfluences) throw new Error("The runtime only supports skin weights in JOINTS_0/WEIGHTS_0");
+
+  // Clip counts alone include empty and unbindable channels. Check playable clip data
+  // under a shared budget so repeated references cannot make intake unbounded.
+  let animationValuesRemaining = 8_000_000;
+  const playableAnimationCount = animations.filter((rawAnimation) => {
+    const animation = asRecord(rawAnimation);
+    const channels = asArray(animation?.channels);
+    const samplers = asArray(animation?.samplers);
+    const targets = new Set<string>();
+    let bindsScene = false;
+    let positiveDuration = false;
+    const valid = channels.length > 0 && channels.every((rawChannel) => {
+      const channel = asRecord(rawChannel);
+      const target = asRecord(channel?.target);
+      const path = target?.path;
+      const nodeId = target?.node;
+      if (typeof nodeId !== "number" || !Number.isSafeInteger(nodeId) ||
+          (path !== "rotation" && path !== "translation" && path !== "scale" && path !== "weights")) return false;
+      const node = asRecord(nodes[nodeId]);
+      const key = `${nodeId}:${path}`;
+      if (!node || targets.has(key)) return false;
+      targets.add(key);
+      bindsScene ||= worlds.has(nodeId);
+      const sampler = asRecord(samplers[Number(channel?.sampler)]);
+      const interpolation = sampler?.interpolation ?? "LINEAR";
+      if (interpolation !== "LINEAR" && interpolation !== "STEP" && interpolation !== "CUBICSPLINE") return false;
+      const input = readAccessor(sampler?.input, "SCALAR");
+      const output = readAccessor(sampler?.output, path === "rotation" ? "VEC4" : path === "weights" ? "SCALAR" : "VEC3");
+      const inputDef = accessors[Number(sampler?.input)];
+      const outputDef = accessors[Number(sampler?.output)];
+      if (!input || !output || inputDef?.componentType !== 5126 || inputDef.normalized ||
+          (!inputDef.sparse && inputDef.bufferView === undefined) ||
+          (!outputDef?.sparse && outputDef?.bufferView === undefined)) return false;
+      const prim = asRecord(asArray(asRecord(meshes[Number(node.mesh)])?.primitives)[0]);
+      const morphCount = path === "weights" ? asArray(prim?.targets).length : 1;
+      const components = path === "rotation" ? 4 : path === "weights" ? 1 : 3;
+      if (!morphCount || output.count !== input.count * morphCount * (interpolation === "CUBICSPLINE" ? 3 : 1)) return false;
+      animationValuesRemaining -= input.count + output.count * components;
+      if (animationValuesRemaining < 0) return false;
+      let lastTime = -1;
+      for (let i = 0; i < input.count; i++) {
+        if (i % 4096 === 0) signal?.throwIfAborted();
+        const time = input.read(i, 0);
+        if (!Number.isFinite(time) || time < 0 || time <= lastTime) return false;
+        lastTime = time;
+      }
+      positiveDuration ||= lastTime > 0;
+      for (let i = 0; i < output.count; i++) {
+        if (i % 4096 === 0) signal?.throwIfAborted();
+        for (let component = 0; component < components; component++) {
+          if (!Number.isFinite(output.read(i, component))) return false;
+        }
+      }
+      return true;
+    });
+    return valid && bindsScene && positiveDuration;
+  }).length;
 
   const bounds: GlbBounds | null =
     Number.isFinite(minX) && Number.isFinite(maxX)
@@ -983,10 +1076,13 @@ function parseGlbJsonChunk(
     materialCount: materials.length,
     textureCount: textures.length,
     animationCount: animations.length,
+    ...(animations.length ? { playableAnimationCount } : {}),
     skinCount: skins.length,
     jointCount: jointIndices.size,
     jointNames,
     hasSkinningAttributes: hasSkinningAttributes && !invalidSkin,
+    ...(invalidSkin ? { invalidSkinningAttributes: true } : {}),
+    ...(unsupportedSkinningInfluences ? { unsupportedSkinningInfluences: true } : {}),
     ...(hasMorphTargets ? { hasMorphTargets } : {}),
     humanoidRigCoverage,
     pivotGrounded,

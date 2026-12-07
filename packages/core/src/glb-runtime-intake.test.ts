@@ -1,4 +1,5 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
+import { NodeIO } from "@gltf-transform/core";
 import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
@@ -138,4 +139,35 @@ it("reports animationReadiness diagnostics distinguishing static, rigged-no-clip
       animationReadiness: "clips",
     },
   });
+});
+
+it("does not advertise empty clips or accept skin weights the renderer would silently ignore", async () => {
+  const io = new NodeIO();
+  const source = buildAnimatedSkinnedHumanoidGlb();
+  const withoutClips = await io.readBinary(source);
+  for (const animation of withoutClips.getRoot().listAnimations()) {
+    for (const channel of animation.listChannels()) channel.getSampler()!.getInput()!.setArray(new Float32Array([0]));
+  }
+  const invalidClips = assessGlbRuntimeIntake(Buffer.from(await io.writeBinary(withoutClips)), { profile: "animated-humanoid" });
+  expect(invalidClips.actual.animationReadiness).toBe("rigged-no-clips");
+
+  const doc = await io.readBinary(source);
+  const primitive = doc.getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+  const weights = primitive.getAttribute("WEIGHTS_0")!;
+  const extraWeights = new Float32Array(weights.getCount() * 4);
+  for (let i = 0; i < weights.getCount(); i++) {
+    weights.setElement(i, weights.getElement(i, []).map((value) => value * 0.8));
+    extraWeights[4 * i] = 0.2;
+  }
+  const buffer = doc.getRoot().listBuffers()[0]!;
+  primitive.setAttribute("JOINTS_1", doc.createAccessor("extra joints", buffer).setType("VEC4").setArray(new Uint16Array(extraWeights.length)));
+  primitive.setAttribute("WEIGHTS_1", doc.createAccessor("extra weights", buffer).setType("VEC4").setArray(extraWeights));
+  const result = assessGlbRuntimeIntake(Buffer.from(await io.writeBinary(doc)), { profile: "animated-humanoid" });
+  expect(result.status).toBe("source-only");
+  expect(result.issues).toContain("unsupported-skinning-influences");
+
+  for (const node of doc.getRoot().listNodes()) node.setSkin(null);
+  const unbound = assessGlbRuntimeIntake(Buffer.from(await io.writeBinary(doc)));
+  expect(unbound.status).toBe("source-only");
+  expect(unbound.issues).toContain("invalid-skinning");
 });

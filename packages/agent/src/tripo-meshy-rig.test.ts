@@ -370,9 +370,8 @@ describe("Cloud 3D auto-rigging & motion retargeting (Meshy & Tripo)", () => {
       if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/retarget`) {
         expect(body).toEqual({
           input: "tripo-rig-1",
-          animations: ["preset:walk"],
+          animation: "preset:walk",
           out_format: "glb",
-          bake_animation: true,
           export_with_geometry: true,
         });
         return jsonResponse({ code: 0, data: { task_id: "tripo-ret-1" } });

@@ -1371,6 +1371,8 @@ export function createMediaTasksAndAiGenController(
           "missing-humanoid-rig": "未检测到可用人体骨骼",
           "missing-independent-wheels": "未检测到独立车轮结构",
           "unverified-compressed-geometry": "包含压缩网格，需要进一步转换",
+          "invalid-skinning": "骨骼绑定或权重有误",
+          "unsupported-skinning-influences": "请将每个顶点限制为最多四个骨骼权重后重新导出",
         };
         const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 面 · ${formatBytes(r.actual.bytes)}`;
         dom.ai3dStatusHint.textContent = r.status === "source-only"

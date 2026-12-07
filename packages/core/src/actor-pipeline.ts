@@ -76,12 +76,14 @@ export interface ActorContractFile {
   pivotOffsetY: number;
   pivotGrounded: boolean;
   facingYawDeg?: number;
+  localLeftAxis?: [number, number, number];
   skinCount: number;
   jointCount: number;
   hasSkinningAttributes: boolean;
   humanoidRigCoverage: number;
   readyForAnimation: boolean;
   boneMap: Record<string, string>;
+  socketMap?: Record<string, string>;
   sockets: {
     footLeft: [number, number, number];
     footRight: [number, number, number];
@@ -120,6 +122,12 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   if (!finite(c.recommendedScale) || c.recommendedScale <= 0 || !finite(c.pivotOffsetY)) throw new Error("Invalid actor scale or pivot");
   if (c.facingYawDeg !== undefined && !finite(c.facingYawDeg)) throw new Error("Invalid actor facingYawDeg");
+  if (c.localLeftAxis !== undefined && (!Array.isArray(c.localLeftAxis) || c.localLeftAxis.length !== 3 ||
+      !c.localLeftAxis.every(finite) || Math.hypot(...c.localLeftAxis) < 1e-4)) throw new Error("Invalid actor localLeftAxis");
+  if (c.socketMap !== undefined && (!c.socketMap || typeof c.socketMap !== "object" || Array.isArray(c.socketMap) ||
+      !Object.entries(c.socketMap).every(([key, value]) => key.trim() && typeof value === "string" && value.trim()))) {
+    throw new Error("Invalid actor socketMap");
+  }
   const sockets = c.sockets as Record<string, unknown> | undefined;
   for (const key of ["footLeft", "footRight", "backpack", "handRight", "head"]) {
     const v = sockets?.[key];
@@ -683,6 +691,8 @@ async function publishActorFiles(root: string, files: Map<string, Buffer>, signa
 async function inspectActorAsync(bytes: Buffer, signal?: AbortSignal): Promise<GlbInspectionReport> {
   const report = await inspectGlbBufferAsync(bytes, signal ? { signal } : {});
   if (!report.selfContained) throw new Error("Actor requires a self-contained GLB with embedded buffers and images");
+  if (report.geometryVerified !== false && report.invalidSkinningAttributes) throw new Error("Invalid GLB skinning attributes");
+  if (report.unsupportedSkinningInfluences) throw new Error("The runtime only supports skin weights in JOINTS_0/WEIGHTS_0");
   return report;
 }
 

@@ -232,7 +232,34 @@ describe("Unified Actor SocketResolver", () => {
     weaponMat.dispose();
   });
 
-  it("returns an Object3D from getSocket() directly usable as VfxLabManager.spawn({ attachTo })", () => {
+  it("reuses root-based socket lookups, fits all vertices along the contract axis and retires stale attachments", () => {
+    const actor = buildStaticActorMesh();
+    const positions = new Float32Array(20_001 * 3);
+    positions.set([0, 2, 0], 3);
+    positions.set([0, 0, 1], 6);
+    positions.set([0, 0, -1], 9);
+    (actor.children[0] as THREE.Mesh).geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const options = { contract: { localLeftAxis: [0, 0, -1] as const } };
+    const hand = getSocket(actor, "handRight", options)!;
+    expect(hand.position.y).toBeCloseTo(1.04);
+    expect(hand.position.z).toBeCloseTo(0.86);
+    expect(getSocket(actor, "rightHand")).toBe(hand);
+    expect(actor.children.filter((child) => child.userData.pmResolverSocket)).toHaveLength(6);
+    expect(normalizeActorSocketName("constructor")).toBeNull();
+
+    const sword = new THREE.Group();
+    const old = attachToSocket(actor, "rightHand", sword);
+    const next = attachToSocket(actor, "handRight", sword);
+    old.detach();
+    expect(next.attached).toBe(true);
+    expect(() => attachToSocket(actor, "head", actor)).toThrow(/cycle/);
+    resolveActorSockets(actor).dispose();
+    expect(next.attached).toBe(false);
+    expect(hand.parent).toBeNull();
+    expect(actor.children).toHaveLength(1);
+  });
+
+  it("returns an Object3D from getSocket() directly usable as VfxLabManager.spawnCustom({ attachTo })", () => {
     const scene = new THREE.Scene();
     const actor = buildStaticActorMesh(0.7, 1.8, 0.4);
     actor.position.set(2, 0, -1);
@@ -243,7 +270,12 @@ describe("Unified Actor SocketResolver", () => {
     expect(rightHandSocket).not.toBeNull();
 
     const vfx = createVfxLabManager(scene, { maxActiveInstances: 8 });
-    const inst = vfx.spawn("crescent-slash", {
+    const inst = vfx.spawnCustom({
+      schemaVersion: 1,
+      id: "socket-glow",
+      name: "Socket glow",
+      layers: [{ type: "mesh", prim: "sphere", noise: "hex", grad: ["#1b0b4d", "#7c3aed", "#38bdf8"] }],
+    }, {
       attachTo: rightHandSocket!,
       scale: 0.9,
       palette: "ember",
@@ -252,7 +284,8 @@ describe("Unified Actor SocketResolver", () => {
     expect(rightHandSocket!.children.length).toBeGreaterThanOrEqual(1);
 
     vfx.update(0.1);
-    vfx.dispose();
     resolver.dispose();
+    expect(inst.root.parent).toBeNull();
+    vfx.dispose();
   });
 });

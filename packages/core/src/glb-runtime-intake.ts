@@ -36,6 +36,8 @@ export function assessGlbRuntimeIntake(
   const issues: GlbRuntimeIntake["issues"][number][] = [];
   if (!report.valid || !report.selfContained) issues.push("not-self-contained");
   if (report.geometryVerified === false) issues.push("unverified-compressed-geometry");
+  if (report.geometryVerified !== false && report.invalidSkinningAttributes) issues.push("invalid-skinning");
+  if (report.unsupportedSkinningInfluences) issues.push("unsupported-skinning-influences");
   if (report.triangleCount < 1) issues.push("no-drawable-geometry");
   if (report.triangleCount > limit) issues.push("triangle-budget");
   if (bytes.byteLength > maxBytes) issues.push("byte-budget");
@@ -44,7 +46,8 @@ export function assessGlbRuntimeIntake(
     issues.push("texture-dimension-budget");
   }
 
-  const hasUsableHumanoidRig = report.geometryVerified !== false && report.hasSkinningAttributes && report.skinCount > 0 &&
+  const hasUsableHumanoidRig = report.geometryVerified !== false && !report.unsupportedSkinningInfluences &&
+    report.hasSkinningAttributes && report.skinCount > 0 &&
     report.jointCount >= 12 && report.humanoidRigCoverage >= .65 && (report.heightMeters ?? 0) > 0;
   const wheels = profile === "articulated-vehicle"
     ? inspectGlbRigMetadata(bytes, "vehicle_prop", report).wheelNodes.length : 0;
@@ -52,7 +55,7 @@ export function assessGlbRuntimeIntake(
   if (profile === "articulated-vehicle" && (wheels < 2 || wheels > 8 || wheels % 2 !== 0)) issues.push("missing-independent-wheels");
 
   const animationReadiness: "clips" | "rigged-no-clips" | "static" =
-    hasUsableHumanoidRig && report.animationCount > 0
+    hasUsableHumanoidRig && (report.playableAnimationCount ?? report.animationCount) > 0
       ? "clips"
       : hasUsableHumanoidRig
         ? "rigged-no-clips"

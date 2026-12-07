@@ -14,7 +14,6 @@ import {
   type Node as GltfNode,
   type Primitive,
   type Scene,
-  type Skin,
   type Texture,
   type GLTF,
   type ReaderContext,
@@ -24,7 +23,7 @@ import {
   EXTTextureWebP,
   KHRDracoMeshCompression,
 } from "@gltf-transform/extensions";
-import { draco, prune, simplify, unpartition, weld } from "@gltf-transform/functions";
+import { cloneDocument, draco, prune, simplify, unpartition, weld } from "@gltf-transform/functions";
 import { MeshoptDecoder, MeshoptSimplifier } from "meshoptimizer";
 import {
   MODEL3D_DRACO_DEFAULT,
@@ -35,9 +34,13 @@ import {
   type Model3dAssetTier,
 } from "@pressmake/protocol";
 import { MAX_DRACO_OUTPUT_BYTES, MAX_DRACO_TRIANGLES, MAX_DRACO_VERTICES } from "@pressmake/three-runtime/draco-wasm";
-import { decodeDracoPrimitive, DRACO_EXTENSION, getDracoDecoderModule, getDracoEncoderModule, inspectGlbBuffer, readGlbDocument, type GlbBounds } from "./glb.js";
+import { decodeDracoPrimitive, DRACO_EXTENSION, getDracoDecoderModule, getDracoEncoderModule, inspectGlbBuffer,
+  multiplyGltfMatrices, readGlbDocument, transformGltfCoordinate } from "./glb.js";
 import { MESHOPT_EXTENSIONS } from "./gltf-accessors.js";
 import { MAX_IMAGE_PIXELS, probeImageBytes } from "./image-probe.js";
+import { validatePrimitiveSkinning, verifyRiggedGlbEquivalence, type RiggedGlbEquivalenceResult } from "./glb-deformation-equivalence.js";
+
+export { verifyRiggedGlbEquivalence, type RiggedGlbEquivalenceOptions, type RiggedGlbEquivalenceResult } from "./glb-deformation-equivalence.js";
 
 const MAX_EXPANDED_GLTF_BYTES = 128 * 1024 * 1024;
 
@@ -431,19 +434,21 @@ async function readOptimizationDocument(io: NodeIO, bytes: Uint8Array): Promise<
 function validateOptimizationGeometry(doc: Document): void {
   let vertices = 0;
   let elements = 0;
-  const skinsByMesh = new Map<Mesh, Skin[]>();
+  const smallestPalette = new Map<Mesh, number>();
+  const unskinnedMeshes = new Set<Mesh>();
   for (const node of doc.getRoot().listNodes()) {
     const mesh = node.getMesh();
     const skin = node.getSkin();
-    if (mesh && skin) {
-      const list = skinsByMesh.get(mesh);
-      if (list) list.push(skin);
-      else skinsByMesh.set(mesh, [skin]);
-    }
+    if (skin && (!mesh || !skin.listJoints().length)) throw new Error("Malformed GLB: invalid skin attachment");
+    if (!mesh) continue;
+    if (!skin) unskinnedMeshes.add(mesh);
+    else smallestPalette.set(mesh, Math.min(smallestPalette.get(mesh) ?? Infinity, skin.listJoints().length));
   }
   for (const mesh of doc.getRoot().listMeshes()) {
-    const boundSkins = skinsByMesh.get(mesh) ?? [];
-    let meshHasSkinningPrims = false;
+    const jointCount = smallestPalette.get(mesh) ?? 0;
+    if (jointCount && unskinnedMeshes.has(mesh)) {
+      throw new Error("Malformed GLB: mesh primitive has JOINTS/WEIGHTS attributes unbound to any skin on a mesh instance");
+    }
     for (const prim of mesh.listPrimitives()) {
       const position = prim.getAttribute("POSITION");
       const count = position?.getCount() ?? 0;
@@ -465,70 +470,7 @@ function validateOptimizationGeometry(doc: Document): void {
           throw new Error("Invalid GLB vertex attribute");
         }
       }
-      const semantics = prim.listSemantics();
-      const jointSets = new Set<string>();
-      const weightSets = new Set<string>();
-      for (const semantic of semantics) {
-        if (/^JOINTS_\d+$/.test(semantic)) jointSets.add(semantic.slice(7));
-        else if (/^WEIGHTS_\d+$/.test(semantic)) weightSets.add(semantic.slice(8));
-      }
-      for (const idx of jointSets) {
-        if (!weightSets.has(idx)) {
-          throw new Error(`Malformed GLB: JOINTS_${idx} has no paired WEIGHTS_${idx} attribute`);
-        }
-      }
-      for (const idx of weightSets) {
-        if (!jointSets.has(idx)) {
-          throw new Error(`Malformed GLB: WEIGHTS_${idx} has no paired JOINTS_${idx} attribute`);
-        }
-      }
-      if (jointSets.size > 0) {
-        meshHasSkinningPrims = true;
-        if (boundSkins.length === 0) {
-          throw new Error("Malformed GLB: mesh primitive has JOINTS/WEIGHTS attributes unbound to any skin");
-        }
-        const sortedSets = [...jointSets].sort((a, b) => Number(a) - Number(b));
-        const pairs = sortedSets.map((idx) => {
-          const jAcc = prim.getAttribute(`JOINTS_${idx}`);
-          const wAcc = prim.getAttribute(`WEIGHTS_${idx}`);
-          if (!jAcc || !wAcc || jAcc.getType() !== "VEC4" || wAcc.getType() !== "VEC4") {
-            throw new Error(`Malformed GLB: invalid JOINTS_${idx}/WEIGHTS_${idx} accessor type`);
-          }
-          return { jAcc, wAcc };
-        });
-        const minJointCount = Math.min(...boundSkins.map((s) => s.listJoints().length));
-        if (minJointCount < 1) {
-          throw new Error("Malformed GLB: bound skin has zero joints");
-        }
-        const jElem: [number, number, number, number] = [0, 0, 0, 0];
-        const wElem: [number, number, number, number] = [0, 0, 0, 0];
-        for (let v = 0; v < count; v++) {
-          let sum = 0;
-          for (const { jAcc, wAcc } of pairs) {
-            jAcc.getElement(v, jElem);
-            wAcc.getElement(v, wElem);
-            for (let c = 0; c < 4; c++) {
-              const w = wElem[c]!;
-              const j = jElem[c]!;
-              if (!Number.isFinite(w) || w < -1e-6) {
-                throw new Error("Malformed GLB: negative or non-finite skinning weight");
-              }
-              if (w > 1e-6) {
-                if (!Number.isInteger(j) || j < 0 || j >= minJointCount) {
-                  throw new Error(`Malformed GLB: skin joint index ${j} out of bounds (joints=${minJointCount})`);
-                }
-                sum += w;
-              }
-            }
-          }
-          if (sum <= 1e-4) {
-            throw new Error("Malformed GLB: skinned vertex has zero total bone weight");
-          }
-        }
-      }
-    }
-    if (boundSkins.length > 0 && !meshHasSkinningPrims) {
-      throw new Error("Malformed GLB: skinned mesh is missing JOINTS_0/WEIGHTS_0 attributes");
+      validatePrimitiveSkinning(prim, jointCount, count);
     }
   }
 }
@@ -573,26 +515,77 @@ function computeSceneWorldBounds(scene: Scene): {
   let maxY = -Infinity;
   let maxZ = -Infinity;
   let checkedPositions = 0;
+  const sceneNodes = new Set<GltfNode>();
+  scene.traverse((node) => sceneNodes.add(node));
 
   const visitNode = (node: GltfNode) => {
     const mesh = node.getMesh();
     if (mesh) {
       const m = node.getWorldMatrix();
+      const skin = node.getSkin();
+      const inverseBind = skin?.getInverseBindMatrices();
+      const skinTransforms = skin?.listJoints().map((joint, i) => {
+        if (!sceneNodes.has(joint)) throw new Error("GLB normalization requires skin joints in the mesh scene");
+        const world = joint.getWorldMatrix();
+        if (!inverseBind) return world;
+        const bind = inverseBind.getElement(i, []);
+        if (bind.length !== 16 || !bind.every(Number.isFinite)) throw new Error("GLB has invalid inverseBindMatrices");
+        return multiplyGltfMatrices(world, bind);
+      });
       for (const prim of mesh.listPrimitives()) {
         const pos = prim.getAttribute("POSITION");
         if (!pos) continue;
+        const weights = node.getWeights().length ? node.getWeights() : mesh.getWeights();
+        const morphs = prim.listTargets().flatMap((target, index) => {
+          const accessor = target.getAttribute("POSITION");
+          const weight = weights[index] ?? 0;
+          return accessor && weight !== 0 ? [{ accessor, weight }] : [];
+        });
         const count = pos.getCount();
         checkedPositions += count;
         if (checkedPositions > MAX_DRACO_VERTICES) throw new Error("GLB scene exceeds its position budget");
         const elem: [number, number, number] = [0, 0, 0];
+        const delta: [number, number, number] = [0, 0, 0];
+        const influences = skinTransforms ? prim.listSemantics().filter((name) => name.startsWith("JOINTS_")).map((name) => ({
+          joints: prim.getAttribute(name)!, weights: prim.getAttribute("WEIGHTS_" + name.slice(7))!,
+        })) : [];
+        const joints = [0, 0, 0, 0];
+        const weights4 = [0, 0, 0, 0];
         for (let i = 0; i < count; i++) {
           pos.getElement(i, elem);
+          for (const { accessor, weight } of morphs) {
+            accessor.getElement(i, delta);
+            elem[0] += delta[0] * weight;
+            elem[1] += delta[1] * weight;
+            elem[2] += delta[2] * weight;
+          }
           const x = elem[0];
           const y = elem[1];
           const z = elem[2];
-          const wx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
-          const wy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
-          const wz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+          let wx = 0, wy = 0, wz = 0;
+          if (skinTransforms) {
+            let sum = 0;
+            for (const jointSet of influences) {
+              jointSet.joints.getElement(i, joints);
+              jointSet.weights.getElement(i, weights4);
+              for (let j = 0; j < 4; j++) {
+                const weight = weights4[j]!;
+                if (!weight) continue;
+                const joint = skinTransforms[joints[j]!]!;
+                wx += weight * transformGltfCoordinate(joint, x, y, z, 0);
+                wy += weight * transformGltfCoordinate(joint, x, y, z, 1);
+                wz += weight * transformGltfCoordinate(joint, x, y, z, 2);
+                sum += weight;
+              }
+            }
+            wx /= sum;
+            wy /= sum;
+            wz /= sum;
+          } else {
+            wx = transformGltfCoordinate(m, x, y, z, 0);
+            wy = transformGltfCoordinate(m, x, y, z, 1);
+            wz = transformGltfCoordinate(m, x, y, z, 2);
+          }
           if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
             throw new Error("GLB has non-finite world positions");
           }
@@ -626,15 +619,15 @@ interface NormalizationTransformApplied {
   readonly translation: readonly [number, number, number];
 }
 
-function normalizeSceneHeightAndOrigin(
+function computeSceneNormalization(
   doc: Document,
-  opts: { targetHeightMeters?: number; groundAndCenter: boolean; skinnedBounds?: GlbBounds },
+  opts: { targetHeightMeters?: number; groundAndCenter: boolean },
 ): NormalizationTransformApplied | null {
   const root = doc.getRoot();
   const scene = root.getDefaultScene() ?? root.listScenes()[0];
   if (!scene) throw new Error("GLB normalization requires a scene with geometry");
 
-  const bounds = opts.skinnedBounds ?? computeSceneWorldBounds(scene);
+  const bounds = computeSceneWorldBounds(scene);
   if (!bounds) throw new Error("GLB normalization requires finite world bounds");
   const curHeight = bounds.max[1] - bounds.min[1];
   if (opts.targetHeightMeters !== undefined && (!Number.isFinite(curHeight) || curHeight <= 0)) {
@@ -660,6 +653,12 @@ function normalizeSceneHeightAndOrigin(
     return null;
   }
 
+  return { scale, translation: [tx, ty, tz] };
+}
+
+function applySceneNormalization(doc: Document, transform: NormalizationTransformApplied): void {
+  const { scale, translation } = transform;
+  const root = doc.getRoot();
   // A root can belong to several scenes. Capture those links before reparenting it.
   const sceneRoots = root.listScenes().map((item) => ({ scene: item, children: item.listChildren() }));
   const firstChildren = sceneRoots[0]?.children ?? [];
@@ -677,14 +676,14 @@ function normalizeSceneHeightAndOrigin(
     const sharedWrapper = doc
       .createNode("pm_normalized_root")
       .setScale([scale, scale, scale])
-      .setTranslation([tx, ty, tz]);
+      .setTranslation([...translation]);
     for (const child of firstChildren) {
       sharedWrapper.addChild(child);
     }
     for (const { scene: item } of sceneRoots) {
       item.addChild(sharedWrapper);
     }
-    return { scale, translation: [tx, ty, tz] };
+    return;
   }
 
   const wrappers = new Map<GltfNode, GltfNode>();
@@ -692,771 +691,13 @@ function normalizeSceneHeightAndOrigin(
     for (const child of children) {
       let wrapper = wrappers.get(child);
       if (!wrapper) {
-        wrapper = doc.createNode("pm_normalized_root").setScale([scale, scale, scale]).setTranslation([tx, ty, tz]);
+        wrapper = doc.createNode("pm_normalized_root").setScale([scale, scale, scale]).setTranslation([...translation]);
         wrapper.addChild(child);
         wrappers.set(child, wrapper);
       }
       item.addChild(wrapper);
     }
   }
-  return { scale, translation: [tx, ty, tz] };
-}
-
-export interface RiggedGlbEquivalenceOptions {
-  /** Tolerance for inverse-bind matrices and joint rest transforms (default 1e-4). */
-  readonly matrixTolerance?: number;
-  /** Tolerance for per-vertex weight sums & attribute comparisons (default 1e-4 uncompressed, 1e-2 Draco). */
-  readonly attributeTolerance?: number;
-  /** Tolerance for animation keyframe times and values (default 1e-4). */
-  readonly animationTolerance?: number;
-  /** True when `derivedDoc` was decoded from Draco (vertex/index ordering may be permuted). */
-  readonly dracoCompressed?: boolean;
-}
-
-export interface RiggedGlbEquivalenceResult {
-  readonly equivalent: boolean;
-  readonly reasons: readonly string[];
-  readonly summary: {
-    readonly skinCount: number;
-    readonly totalJoints: number;
-    readonly animationCount: number;
-    readonly channelCount: number;
-    readonly morphTargetCount: number;
-    readonly maxIbmError: number;
-    readonly maxWeightSumError: number;
-    readonly maxVertexPositionError: number;
-    readonly maxAnimationValueError: number;
-  };
-}
-
-function buildLogicalNodeIds(doc: Document): Map<GltfNode, string> {
-  const ids = new Map<GltfNode, string>();
-  const root = doc.getRoot();
-  const visit = (node: GltfNode, parentPath: string, siblingOrdinal: number): void => {
-    const isWrapper = node.getName() === "pm_normalized_root";
-    const children = node.listChildren();
-    if (isWrapper) {
-      const nameCounts = new Map<string, number>();
-      for (const child of children) {
-        const key = child.getName() || "__unnamed__";
-        const ord = nameCounts.get(key) ?? 0;
-        nameCounts.set(key, ord + 1);
-        visit(child, parentPath, ord);
-      }
-      return;
-    }
-    const label = `${node.getName() || "__unnamed__"}#${siblingOrdinal}`;
-    const full = parentPath ? `${parentPath}/${label}` : label;
-    if (!ids.has(node)) ids.set(node, full);
-    const nameCounts = new Map<string, number>();
-    for (const child of children) {
-      const key = child.getName() || "__unnamed__";
-      const ord = nameCounts.get(key) ?? 0;
-      nameCounts.set(key, ord + 1);
-      visit(child, full, ord);
-    }
-  };
-  for (const scene of root.listScenes()) {
-    const nameCounts = new Map<string, number>();
-    for (const child of scene.listChildren()) {
-      const key = child.getName() || "__unnamed__";
-      const ord = nameCounts.get(key) ?? 0;
-      nameCounts.set(key, ord + 1);
-      visit(child, "", ord);
-    }
-  }
-  for (const node of root.listNodes()) {
-    if (!ids.has(node) && node.getName() !== "pm_normalized_root") {
-      ids.set(node, `__orphan__/${node.getName() || "__unnamed__"}`);
-    }
-  }
-  return ids;
-}
-
-function readPrimitiveSkinSets(prim: Primitive): Array<{
-  readonly suffix: string;
-  readonly joints: Accessor;
-  readonly weights: Accessor;
-}> {
-  const suffixes = prim
-    .listSemantics()
-    .filter((s) => /^JOINTS_\d+$/.test(s))
-    .map((s) => s.slice(7))
-    .sort((a, b) => Number(a) - Number(b));
-  const sets: Array<{ suffix: string; joints: Accessor; weights: Accessor }> = [];
-  for (const suffix of suffixes) {
-    const joints = prim.getAttribute(`JOINTS_${suffix}`);
-    const weights = prim.getAttribute(`WEIGHTS_${suffix}`);
-    if (joints && weights) sets.push({ suffix, joints, weights });
-  }
-  return sets;
-}
-
-function collectVertexJointWeightMap(
-  sets: ReturnType<typeof readPrimitiveSkinSets>,
-  vertexIndex: number,
-): Map<number, number> {
-  const map = new Map<number, number>();
-  const jElem: [number, number, number, number] = [0, 0, 0, 0];
-  const wElem: [number, number, number, number] = [0, 0, 0, 0];
-  for (const { joints, weights } of sets) {
-    joints.getElement(vertexIndex, jElem);
-    weights.getElement(vertexIndex, wElem);
-    for (let c = 0; c < 4; c++) {
-      const w = wElem[c]!;
-      if (w > 1e-6) {
-        const j = Math.round(jElem[c]!);
-        map.set(j, (map.get(j) ?? 0) + w);
-      }
-    }
-  }
-  return map;
-}
-
-function computeJointWeightL1Distance(a: Map<number, number>, b: Map<number, number>): number {
-  let diff = 0;
-  const seen = new Set<number>();
-  for (const [j, wa] of a.entries()) {
-    seen.add(j);
-    diff += Math.abs(wa - (b.get(j) ?? 0));
-  }
-  for (const [j, wb] of b.entries()) {
-    if (!seen.has(j)) diff += Math.abs(wb);
-  }
-  return diff;
-}
-
-function computePrimitiveSkinStats(
-  prim: Primitive,
-  jointCount: number,
-): {
-  readonly triangles: number;
-  readonly surfaceArea: number;
-  readonly jointMass: Float64Array;
-  readonly min: [number, number, number];
-  readonly max: [number, number, number];
-  readonly maxWeightSumError: number;
-  readonly outOfRangeJoint: boolean;
-} {
-  const pos = prim.getAttribute("POSITION")!;
-  const vCount = pos.getCount();
-  const sets = readPrimitiveSkinSets(prim);
-  const jointMass = new Float64Array(Math.max(1, jointCount));
-  const min: [number, number, number] = [Infinity, Infinity, Infinity];
-  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  const p: [number, number, number] = [0, 0, 0];
-  const jElem: [number, number, number, number] = [0, 0, 0, 0];
-  const wElem: [number, number, number, number] = [0, 0, 0, 0];
-  let maxWeightSumError = 0;
-  let outOfRangeJoint = false;
-
-  const perVertJointMaps: Array<Map<number, number>> = new Array(vCount);
-  for (let v = 0; v < vCount; v++) {
-    pos.getElement(v, p);
-    if (p[0] < min[0]) min[0] = p[0];
-    if (p[1] < min[1]) min[1] = p[1];
-    if (p[2] < min[2]) min[2] = p[2];
-    if (p[0] > max[0]) max[0] = p[0];
-    if (p[1] > max[1]) max[1] = p[1];
-    if (p[2] > max[2]) max[2] = p[2];
-
-    const map = new Map<number, number>();
-    let sum = 0;
-    for (const { joints, weights } of sets) {
-      joints.getElement(v, jElem);
-      weights.getElement(v, wElem);
-      for (let c = 0; c < 4; c++) {
-        const w = wElem[c]!;
-        const j = jElem[c]!;
-        if (w > 1e-6) {
-          if (!Number.isInteger(j) || j < 0 || j >= jointCount) {
-            outOfRangeJoint = true;
-          } else {
-            map.set(j, (map.get(j) ?? 0) + w);
-          }
-          sum += w;
-        }
-      }
-    }
-    if (sets.length > 0) {
-      maxWeightSumError = Math.max(maxWeightSumError, Math.abs(sum - 1));
-    }
-    perVertJointMaps[v] = map;
-  }
-
-  const indices = prim.getIndices();
-  const idxCount = indices ? indices.getCount() : vCount;
-  const triangles = countPrimitiveTriangles(prim);
-  let surfaceArea = 0;
-  let totalMass = 0;
-  const a: [number, number, number] = [0, 0, 0];
-  const b: [number, number, number] = [0, 0, 0];
-  const c: [number, number, number] = [0, 0, 0];
-
-  if (prim.getMode() === 4) {
-    for (let i = 0; i + 2 < idxCount; i += 3) {
-      const i0 = indices ? indices.getScalar(i) : i;
-      const i1 = indices ? indices.getScalar(i + 1) : i + 1;
-      const i2 = indices ? indices.getScalar(i + 2) : i + 2;
-      pos.getElement(i0, a);
-      pos.getElement(i1, b);
-      pos.getElement(i2, c);
-      const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
-      const acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
-      const cx = aby * acz - abz * acy;
-      const cy = abz * acx - abx * acz;
-      const cz = abx * acy - aby * acx;
-      const area = Math.max(1e-8, 0.5 * Math.hypot(cx, cy, cz));
-      surfaceArea += area;
-      const share = area / 3;
-      for (const vi of [i0, i1, i2]) {
-        const vm = perVertJointMaps[vi]!;
-        for (const [j, w] of vm.entries()) {
-          const m = share * w;
-          jointMass[j] = (jointMass[j] ?? 0) + m;
-          totalMass += m;
-        }
-      }
-    }
-  }
-  if (totalMass > 0) {
-    for (let j = 0; j < jointMass.length; j++) jointMass[j] = jointMass[j]! / totalMass;
-  }
-
-  return { triangles, surfaceArea, jointMass, min, max, maxWeightSumError, outOfRangeJoint };
-}
-
-/**
- * Deterministic semantic equivalence gate for rigged, morph-targeted, and animated GLBs.
- * Compares skin attachments, joint count/order/hierarchy/bind-pose/inverse-bind matrices,
- * paired `JOINTS_n`/`WEIGHTS_n` validity & triangle-weighted joint distributions (vertex-order
- * invariant for Draco round-trips), morph targets & default weights, and every `.animations`
- * clip's channels, target identities, paths, interpolation, keyframe times, and value bounds.
- */
-export function verifyRiggedGlbEquivalence(
-  sourceDoc: Document,
-  derivedDoc: Document,
-  options: RiggedGlbEquivalenceOptions = {},
-): RiggedGlbEquivalenceResult {
-  const matTol = options.matrixTolerance ?? 1e-4;
-  const animTol = options.animationTolerance ?? 1e-4;
-  const isDraco = options.dracoCompressed === true;
-  const attrTol = options.attributeTolerance ?? (isDraco ? 1.5e-2 : 1e-4);
-  const reasons: string[] = [];
-
-  const srcNodeIds = buildLogicalNodeIds(sourceDoc);
-  const dstNodeIds = buildLogicalNodeIds(derivedDoc);
-
-  const srcSkins = sourceDoc.getRoot().listSkins();
-  const dstSkins = derivedDoc.getRoot().listSkins();
-  let totalJoints = 0;
-  let maxIbmError = 0;
-  let maxWeightSumError = 0;
-  let maxVertexPositionError = 0;
-  let maxAnimationValueError = 0;
-  let totalMorphTargets = 0;
-  let totalChannels = 0;
-
-  if (srcSkins.length !== dstSkins.length) {
-    reasons.push(`Skin count mismatch: source=${srcSkins.length}, derived=${dstSkins.length}`);
-  } else {
-    for (let si = 0; si < srcSkins.length; si++) {
-      const srcSkin = srcSkins[si]!;
-      const dstSkin = dstSkins[si]!;
-      const srcJoints = srcSkin.listJoints();
-      const dstJoints = dstSkin.listJoints();
-      totalJoints += srcJoints.length;
-
-      if (srcJoints.length !== dstJoints.length) {
-        reasons.push(`Skin[${si}] joint count mismatch: source=${srcJoints.length}, derived=${dstJoints.length}`);
-        continue;
-      }
-
-      const srcSkelName = srcSkin.getSkeleton()?.getName() ?? null;
-      const dstSkelName = dstSkin.getSkeleton()?.getName() ?? null;
-      if (srcSkelName !== dstSkelName) {
-        reasons.push(`Skin[${si}] skeleton root mismatch: source=${String(srcSkelName)}, derived=${String(dstSkelName)}`);
-      }
-
-      const srcJointIndex = new Map<GltfNode, number>();
-      const dstJointIndex = new Map<GltfNode, number>();
-      srcJoints.forEach((n, idx) => srcJointIndex.set(n, idx));
-      dstJoints.forEach((n, idx) => dstJointIndex.set(n, idx));
-
-      for (let ji = 0; ji < srcJoints.length; ji++) {
-        const sj = srcJoints[ji]!;
-        const dj = dstJoints[ji]!;
-        if (sj.getName() !== dj.getName()) {
-          reasons.push(`Skin[${si}].joints[${ji}] name/order mismatch: source="${sj.getName()}", derived="${dj.getName()}"`);
-          break;
-        }
-        const sParent = sj.getParentNode();
-        const dParent = dj.getParentNode();
-        const sParentJointIdx = sParent ? (srcJointIndex.get(sParent) ?? -1) : -1;
-        const dParentJointIdx = dParent ? (dstJointIndex.get(dParent) ?? -1) : -1;
-        if (sParentJointIdx !== dParentJointIdx) {
-          reasons.push(`Skin[${si}].joints[${ji}] ("${sj.getName()}") parent hierarchy changed`);
-          break;
-        }
-        // Compare local bind pose TRS within tolerance
-        const sT = sj.getTranslation(), dT = dj.getTranslation();
-        const sR = sj.getRotation(), dR = dj.getRotation();
-        const sS = sj.getScale(), dS = dj.getScale();
-        for (let k = 0; k < 3; k++) {
-          if (Math.abs(sT[k]! - dT[k]!) > matTol || Math.abs(sS[k]! - dS[k]!) > matTol) {
-            reasons.push(`Skin[${si}].joints[${ji}] ("${sj.getName()}") local bind TRS drifted`);
-            break;
-          }
-        }
-        // Quaternions q and -q represent the same rotation
-        let dot = 0;
-        for (let k = 0; k < 4; k++) dot += sR[k]! * dR[k]!;
-        const sign = dot < 0 ? -1 : 1;
-        for (let k = 0; k < 4; k++) {
-          if (Math.abs(sR[k]! - sign * dR[k]!) > matTol) {
-            reasons.push(`Skin[${si}].joints[${ji}] ("${sj.getName()}") local bind rotation drifted`);
-            break;
-          }
-        }
-      }
-
-      const srcIbm = srcSkin.getInverseBindMatrices();
-      const dstIbm = dstSkin.getInverseBindMatrices();
-      if (Boolean(srcIbm) !== Boolean(dstIbm)) {
-        reasons.push(`Skin[${si}] inverseBindMatrices presence mismatch`);
-      } else if (srcIbm && dstIbm) {
-        if (srcIbm.getCount() !== dstIbm.getCount() || srcIbm.getCount() < srcJoints.length) {
-          reasons.push(`Skin[${si}] inverseBindMatrices count mismatch: source=${srcIbm.getCount()}, derived=${dstIbm.getCount()}`);
-        } else {
-          const sMat = new Array<number>(16).fill(0);
-          const dMat = new Array<number>(16).fill(0);
-          for (let ji = 0; ji < srcJoints.length; ji++) {
-            srcIbm.getElement(ji, sMat);
-            dstIbm.getElement(ji, dMat);
-            for (let k = 0; k < 16; k++) {
-              const err = Math.abs(sMat[k]! - dMat[k]!);
-              if (err > maxIbmError) maxIbmError = err;
-            }
-          }
-          if (maxIbmError > matTol) {
-            reasons.push(`Skin[${si}] inverseBindMatrices error ${maxIbmError.toExponential(2)} exceeds tolerance ${matTol}`);
-          }
-        }
-      }
-    }
-  }
-
-  // Verify mesh-to-skin attachments
-  const srcSkinIdxMap = new Map<Skin, number>(srcSkins.map((s, i) => [s, i]));
-  const dstSkinIdxMap = new Map<Skin, number>(dstSkins.map((s, i) => [s, i]));
-  const srcSkinnedNodes = sourceDoc.getRoot().listNodes().filter((n) => n.getSkin() && n.getMesh());
-  const dstSkinnedNodes = derivedDoc.getRoot().listNodes().filter((n) => n.getSkin() && n.getMesh());
-  if (srcSkinnedNodes.length !== dstSkinnedNodes.length) {
-    reasons.push(`Skinned mesh attachment count mismatch: source=${srcSkinnedNodes.length}, derived=${dstSkinnedNodes.length}`);
-  } else {
-    const dstByLogicalId = new Map<string, GltfNode>();
-    for (const dn of dstSkinnedNodes) {
-      const id = dstNodeIds.get(dn) ?? dn.getName();
-      dstByLogicalId.set(id, dn);
-    }
-    for (let i = 0; i < srcSkinnedNodes.length; i++) {
-      const sn = srcSkinnedNodes[i]!;
-      const sid = srcNodeIds.get(sn) ?? sn.getName();
-      const dn = dstByLogicalId.get(sid) ?? dstSkinnedNodes[i]!;
-      if (srcSkinIdxMap.get(sn.getSkin()!) !== dstSkinIdxMap.get(dn.getSkin()!)) {
-        reasons.push(`Node "${sn.getName()}" skin attachment index changed`);
-      }
-      if (sn.getMesh()!.listPrimitives().length !== dn.getMesh()!.listPrimitives().length) {
-        reasons.push(`Skinned mesh "${sn.getMesh()!.getName()}" primitive count changed`);
-      }
-    }
-  }
-
-  // Verify skinned and morph-target meshes & primitives
-  const srcMeshes = sourceDoc.getRoot().listMeshes();
-  const dstMeshes = derivedDoc.getRoot().listMeshes();
-  const meshToJointCount = new Map<Mesh, number>();
-  for (const n of srcSkinnedNodes) {
-    meshToJointCount.set(n.getMesh()!, n.getSkin()!.listJoints().length);
-  }
-
-  for (let mi = 0; mi < srcMeshes.length; mi++) {
-    const srcMesh = srcMeshes[mi]!;
-    const srcPrims = srcMesh.listPrimitives();
-    const isDeformMesh =
-      meshToJointCount.has(srcMesh) ||
-      srcPrims.some(
-        (p) =>
-          p.listTargets().length > 0 ||
-          p.listSemantics().some((s) => /^(?:JOINTS|WEIGHTS)_\d+$/.test(s)),
-      );
-    if (!isDeformMesh) continue;
-
-    const dstMesh = dstMeshes[mi];
-    if (!dstMesh) {
-      reasons.push(`Missing derived deformed mesh[${mi}] ("${srcMesh.getName()}")`);
-      continue;
-    }
-
-    // Default morph weights
-    const srcDefaultWeights = srcMesh.getWeights();
-    const dstDefaultWeights = dstMesh.getWeights();
-    if (srcDefaultWeights.length !== dstDefaultWeights.length) {
-      reasons.push(`Mesh[${mi}] default morph weights count mismatch: source=${srcDefaultWeights.length}, derived=${dstDefaultWeights.length}`);
-    } else {
-      for (let wi = 0; wi < srcDefaultWeights.length; wi++) {
-        if (Math.abs(srcDefaultWeights[wi]! - dstDefaultWeights[wi]!) > matTol) {
-          reasons.push(`Mesh[${mi}] default morph weight[${wi}] changed`);
-          break;
-        }
-      }
-    }
-
-    const dstPrims = dstMesh.listPrimitives();
-    if (srcPrims.length !== dstPrims.length) {
-      reasons.push(`Mesh[${mi}] primitive count mismatch: source=${srcPrims.length}, derived=${dstPrims.length}`);
-      continue;
-    }
-
-    const jointCount = meshToJointCount.get(srcMesh) ?? 0;
-
-    for (let pi = 0; pi < srcPrims.length; pi++) {
-      const sp = srcPrims[pi]!;
-      const dp = dstPrims[pi]!;
-      if (sp.getMode() !== dp.getMode()) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] mode mismatch`);
-        continue;
-      }
-
-      const sPos = sp.getAttribute("POSITION");
-      const dPos = dp.getAttribute("POSITION");
-      if (!sPos || !dPos) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] missing POSITION attribute`);
-        continue;
-      }
-
-      const srcSets = readPrimitiveSkinSets(sp);
-      const dstSets = readPrimitiveSkinSets(dp);
-      if (
-        srcSets.length !== dstSets.length ||
-        srcSets.some((s, idx) => s.suffix !== dstSets[idx]?.suffix)
-      ) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] JOINTS/WEIGHTS attribute sets mismatch`);
-        continue;
-      }
-      for (const ds of dstSets) {
-        if (ds.joints.getCount() !== dPos.getCount() || ds.weights.getCount() !== dPos.getCount()) {
-          reasons.push(`Mesh[${mi}].prim[${pi}] JOINTS_${ds.suffix}/WEIGHTS_${ds.suffix} count misaligned with POSITION`);
-        }
-      }
-
-      const srcTargets = sp.listTargets();
-      const dstTargets = dp.listTargets();
-      totalMorphTargets += srcTargets.length;
-      if (srcTargets.length !== dstTargets.length) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] morph target count mismatch: source=${srcTargets.length}, derived=${dstTargets.length}`);
-      } else {
-        for (let ti = 0; ti < srcTargets.length; ti++) {
-          const sKeys = srcTargets[ti]!.listSemantics().slice().sort();
-          const dKeys = dstTargets[ti]!.listSemantics().slice().sort();
-          if (sKeys.join(",") !== dKeys.join(",")) {
-            reasons.push(`Mesh[${mi}].prim[${pi}] morph target[${ti}] semantics changed`);
-          }
-          for (const key of dKeys) {
-            if (dstTargets[ti]!.getAttribute(key)?.getCount() !== dPos.getCount()) {
-              reasons.push(`Mesh[${mi}].prim[${pi}] morph target[${ti}].${key} count misaligned with POSITION`);
-            }
-          }
-        }
-      }
-
-      const sStats = computePrimitiveSkinStats(sp, Math.max(1, jointCount));
-      const dStats = computePrimitiveSkinStats(dp, Math.max(1, jointCount));
-      if (dStats.outOfRangeJoint) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] derived joint index out of bounds`);
-      }
-      maxWeightSumError = Math.max(maxWeightSumError, dStats.maxWeightSumError);
-      const weightSumLimit = isDraco ? Math.max(0.02, attrTol) : Math.max(1e-3, attrTol);
-      if (srcSets.length > 0 && dStats.maxWeightSumError > weightSumLimit) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] derived weight sum error ${dStats.maxWeightSumError.toFixed(4)} exceeds ${weightSumLimit}`);
-      }
-      if (sStats.triangles !== dStats.triangles) {
-        reasons.push(`Mesh[${mi}].prim[${pi}] triangle count mismatch: source=${sStats.triangles}, derived=${dStats.triangles}`);
-      }
-
-      const diag = Math.max(
-        1e-3,
-        Math.hypot(
-          sStats.max[0] - sStats.min[0],
-          sStats.max[1] - sStats.min[1],
-          sStats.max[2] - sStats.min[2],
-        ),
-      );
-      const posTol = isDraco ? Math.max(5e-3, diag * 5e-3) : matTol;
-      const areaTol = isDraco ? 1e-2 : 1e-4;
-      if (sStats.surfaceArea > 1e-6) {
-        const relAreaErr = Math.abs(sStats.surfaceArea - dStats.surfaceArea) / sStats.surfaceArea;
-        if (relAreaErr > areaTol) {
-          reasons.push(`Mesh[${mi}].prim[${pi}] triangle surface area drifted by ${(relAreaErr * 100).toFixed(2)}%`);
-        }
-      }
-      for (let axis = 0; axis < 3; axis++) {
-        if (
-          Math.abs(sStats.min[axis]! - dStats.min[axis]!) > posTol ||
-          Math.abs(sStats.max[axis]! - dStats.max[axis]!) > posTol
-        ) {
-          reasons.push(`Mesh[${mi}].prim[${pi}] local bounds drifted beyond ${posTol.toFixed(4)}`);
-          break;
-        }
-      }
-      if (srcSets.length > 0) {
-        let maxMassErr = 0;
-        for (let j = 0; j < sStats.jointMass.length; j++) {
-          const err = Math.abs(sStats.jointMass[j]! - dStats.jointMass[j]!);
-          if (err > maxMassErr) maxMassErr = err;
-        }
-        if (maxMassErr > attrTol) {
-          reasons.push(`Mesh[${mi}].prim[${pi}] joint-weight distribution drifted (maxDiff=${maxMassErr.toFixed(4)} > ${attrTol})`);
-        }
-      }
-
-      // Per-vertex correspondence (exact order for uncompressed; spatial+attribute+morph match for Draco)
-      if (!isDraco) {
-        if (sPos.getCount() !== dPos.getCount()) {
-          reasons.push(`Mesh[${mi}].prim[${pi}] uncompressed vertex count changed: source=${sPos.getCount()}, derived=${dPos.getCount()}`);
-        } else {
-          const spv: [number, number, number] = [0, 0, 0];
-          const dpv: [number, number, number] = [0, 0, 0];
-          for (let v = 0; v < sPos.getCount(); v++) {
-            sPos.getElement(v, spv);
-            dPos.getElement(v, dpv);
-            const dist = Math.hypot(spv[0] - dpv[0], spv[1] - dpv[1], spv[2] - dpv[2]);
-            if (dist > maxVertexPositionError) maxVertexPositionError = dist;
-            if (dist > posTol) {
-              reasons.push(`Mesh[${mi}].prim[${pi}] vertex[${v}] position drifted (${dist.toFixed(5)})`);
-              break;
-            }
-            if (srcSets.length > 0) {
-              const sMap = collectVertexJointWeightMap(srcSets, v);
-              const dMap = collectVertexJointWeightMap(dstSets, v);
-              if (computeJointWeightL1Distance(sMap, dMap) > attrTol * 4) {
-                reasons.push(`Mesh[${mi}].prim[${pi}] vertex[${v}] skin weights drifted`);
-                break;
-              }
-            }
-          }
-          // Check morph target deltas 1:1
-          for (let ti = 0; ti < Math.min(srcTargets.length, dstTargets.length); ti++) {
-            const sMorphPos = srcTargets[ti]!.getAttribute("POSITION");
-            const dMorphPos = dstTargets[ti]!.getAttribute("POSITION");
-            if (sMorphPos && dMorphPos && sMorphPos.getCount() === dMorphPos.getCount()) {
-              for (let v = 0; v < sMorphPos.getCount(); v++) {
-                sMorphPos.getElement(v, spv);
-                dMorphPos.getElement(v, dpv);
-                if (Math.hypot(spv[0] - dpv[0], spv[1] - dpv[1], spv[2] - dpv[2]) > posTol) {
-                  reasons.push(`Mesh[${mi}].prim[${pi}] morph target[${ti}] delta[${v}] drifted`);
-                  break;
-                }
-              }
-            }
-          }
-        }
-      } else {
-        // Draco may permute vertex order. Build spatial buckets of source vertices and verify every derived
-        // vertex matches a source vertex in position, joint-weight vector, AND morph target deltas!
-        const bucketSize = Math.max(2e-3, posTol * 1.5);
-        const invBucket = 1 / bucketSize;
-        const buckets = new Map<string, number[]>();
-        const sCount = sPos.getCount();
-        const sPositions = new Float32Array(sCount * 3);
-        const spv: [number, number, number] = [0, 0, 0];
-        for (let v = 0; v < sCount; v++) {
-          sPos.getElement(v, spv);
-          sPositions[v * 3] = spv[0];
-          sPositions[v * 3 + 1] = spv[1];
-          sPositions[v * 3 + 2] = spv[2];
-          const key = `${Math.floor(spv[0] * invBucket)},${Math.floor(spv[1] * invBucket)},${Math.floor(spv[2] * invBucket)}`;
-          const arr = buckets.get(key);
-          if (arr) arr.push(v);
-          else buckets.set(key, [v]);
-        }
-        const dpv: [number, number, number] = [0, 0, 0];
-        const smv: [number, number, number] = [0, 0, 0];
-        const dmv: [number, number, number] = [0, 0, 0];
-        const weightL1Limit = Math.max(0.03, attrTol * 4);
-        const dCount = dPos.getCount();
-        const sampleStep = dCount > 10_000 ? Math.ceil(dCount / 5_000) : 1;
-        let vertexMismatchReason: string | null = null;
-
-        for (let dv = 0; dv < dCount && !vertexMismatchReason; dv += sampleStep) {
-          dPos.getElement(dv, dpv);
-          const bx = Math.floor(dpv[0] * invBucket);
-          const by = Math.floor(dpv[1] * invBucket);
-          const bz = Math.floor(dpv[2] * invBucket);
-          const dWeightMap = srcSets.length > 0 ? collectVertexJointWeightMap(dstSets, dv) : null;
-          let matched = false;
-          let bestDist = Infinity;
-
-          for (let dx = -1; dx <= 1 && !matched; dx++) {
-            for (let dy = -1; dy <= 1 && !matched; dy++) {
-              for (let dz = -1; dz <= 1 && !matched; dz++) {
-                const candidates = buckets.get(`${bx + dx},${by + dy},${bz + dz}`);
-                if (!candidates) continue;
-                for (const sv of candidates) {
-                  const dist = Math.hypot(
-                    sPositions[sv * 3]! - dpv[0],
-                    sPositions[sv * 3 + 1]! - dpv[1],
-                    sPositions[sv * 3 + 2]! - dpv[2],
-                  );
-                  if (dist < bestDist) bestDist = dist;
-                  if (dist > posTol) continue;
-
-                  if (dWeightMap) {
-                    const sWeightMap = collectVertexJointWeightMap(srcSets, sv);
-                    if (computeJointWeightL1Distance(sWeightMap, dWeightMap) > weightL1Limit) {
-                      continue;
-                    }
-                  }
-                  let morphOk = true;
-                  for (let ti = 0; ti < Math.min(srcTargets.length, dstTargets.length); ti++) {
-                    const sMorphPos = srcTargets[ti]!.getAttribute("POSITION");
-                    const dMorphPos = dstTargets[ti]!.getAttribute("POSITION");
-                    if (sMorphPos && dMorphPos) {
-                      sMorphPos.getElement(sv, smv);
-                      dMorphPos.getElement(dv, dmv);
-                      if (Math.hypot(smv[0] - dmv[0], smv[1] - dmv[1], smv[2] - dmv[2]) > posTol) {
-                        morphOk = false;
-                        break;
-                      }
-                    }
-                  }
-                  if (morphOk) {
-                    matched = true;
-                    break;
-                  }
-                }
-              }
-            }
-          }
-          if (Number.isFinite(bestDist) && bestDist > maxVertexPositionError) {
-            maxVertexPositionError = bestDist;
-          }
-          if (!matched) {
-            vertexMismatchReason =
-              srcTargets.length > 0
-                ? `Mesh[${mi}].prim[${pi}] Draco vertex[${dv}] lost skin/morph target correspondence`
-                : `Mesh[${mi}].prim[${pi}] Draco vertex[${dv}] lost skinning weight/position correspondence`;
-          }
-        }
-        if (vertexMismatchReason) reasons.push(vertexMismatchReason);
-      }
-    }
-  }
-
-  // Verify animations (.animations)
-  const srcAnims = sourceDoc.getRoot().listAnimations();
-  const dstAnims = derivedDoc.getRoot().listAnimations();
-  if (srcAnims.length !== dstAnims.length) {
-    reasons.push(`Animation clip count mismatch: source=${srcAnims.length}, derived=${dstAnims.length}`);
-  } else {
-    for (let ai = 0; ai < srcAnims.length; ai++) {
-      const sa = srcAnims[ai]!;
-      const da = dstAnims[ai]!;
-      if (sa.getName() !== da.getName()) {
-        reasons.push(`Animation[${ai}] name mismatch: source="${sa.getName()}", derived="${da.getName()}"`);
-      }
-      const sChans = sa.listChannels();
-      const dChans = da.listChannels();
-      totalChannels += sChans.length;
-      if (sChans.length !== dChans.length) {
-        reasons.push(`Animation[${ai}] ("${sa.getName()}") channel count mismatch: source=${sChans.length}, derived=${dChans.length}`);
-        continue;
-      }
-
-      const dChanByKey = new Map<string, typeof dChans[number]>();
-      for (const dc of dChans) {
-        const target = dc.getTargetNode();
-        const key = `${target ? (dstNodeIds.get(target) ?? target.getName()) : "__null__"}::${dc.getTargetPath() ?? ""}`;
-        dChanByKey.set(key, dc);
-      }
-
-      for (let ci = 0; ci < sChans.length; ci++) {
-        const sc = sChans[ci]!;
-        const sTarget = sc.getTargetNode();
-        const sPath = sc.getTargetPath();
-        const key = `${sTarget ? (srcNodeIds.get(sTarget) ?? sTarget.getName()) : "__null__"}::${sPath ?? ""}`;
-        const dc = dChanByKey.get(key);
-        if (!dc) {
-          reasons.push(`Animation[${ai}] ("${sa.getName()}") lost channel target "${key}"`);
-          continue;
-        }
-        const ss = sc.getSampler();
-        const ds = dc.getSampler();
-        if (!ss || !ds) {
-          reasons.push(`Animation[${ai}] ("${sa.getName()}") channel "${key}" missing sampler`);
-          continue;
-        }
-        if (ss.getInterpolation() !== ds.getInterpolation()) {
-          reasons.push(`Animation[${ai}] channel "${key}" interpolation mismatch: source=${ss.getInterpolation()}, derived=${ds.getInterpolation()}`);
-        }
-        const sIn = ss.getInput();
-        const dIn = ds.getInput();
-        const sOut = ss.getOutput();
-        const dOut = ds.getOutput();
-        if (!sIn || !dIn || !sOut || !dOut) {
-          reasons.push(`Animation[${ai}] channel "${key}" missing input/output keyframe accessor`);
-          continue;
-        }
-        if (sIn.getCount() !== dIn.getCount() || sOut.getCount() !== dOut.getCount() || sOut.getElementSize() !== dOut.getElementSize()) {
-          reasons.push(`Animation[${ai}] channel "${key}" keyframe count/type mismatch`);
-          continue;
-        }
-        for (let k = 0; k < sIn.getCount(); k++) {
-          const dt = Math.abs(sIn.getScalar(k) - dIn.getScalar(k));
-          if (dt > animTol) {
-            reasons.push(`Animation[${ai}] channel "${key}" keyframe time[${k}] drifted (${dt.toExponential(2)})`);
-            break;
-          }
-        }
-        const elemSize = sOut.getElementSize();
-        const sElem = new Array<number>(elemSize).fill(0);
-        const dElem = new Array<number>(elemSize).fill(0);
-        for (let k = 0; k < sOut.getCount(); k++) {
-          sOut.getElement(k, sElem);
-          dOut.getElement(k, dElem);
-          // For rotation quaternions, allow antipodal equivalence (q == -q)
-          let sign = 1;
-          if (sPath === "rotation" && elemSize === 4) {
-            const dot = sElem[0]! * dElem[0]! + sElem[1]! * dElem[1]! + sElem[2]! * dElem[2]! + sElem[3]! * dElem[3]!;
-            if (dot < 0) sign = -1;
-          }
-          for (let e = 0; e < elemSize; e++) {
-            const err = Math.abs(sElem[e]! - sign * dElem[e]!);
-            if (err > maxAnimationValueError) maxAnimationValueError = err;
-          }
-        }
-        if (maxAnimationValueError > animTol) {
-          reasons.push(`Animation[${ai}] channel "${key}" keyframe value error ${maxAnimationValueError.toExponential(2)} exceeds ${animTol}`);
-        }
-      }
-    }
-  }
-
-  return {
-    equivalent: reasons.length === 0,
-    reasons,
-    summary: {
-      skinCount: srcSkins.length,
-      totalJoints,
-      animationCount: srcAnims.length,
-      channelCount: totalChannels,
-      morphTargetCount: totalMorphTargets,
-      maxIbmError,
-      maxWeightSumError,
-      maxVertexPositionError,
-      maxAnimationValueError,
-    },
-  };
 }
 
 function listDataTextures(doc: Document): Set<Texture> {
@@ -1651,17 +892,16 @@ export async function optimizeGlbZeroBlender(
   const shouldNormalize =
     options.targetHeightMeters !== undefined || options.groundAndCenter === true;
   if (shouldNormalize) {
-    const skinnedInspection = hasSkin ? inspectGlbBuffer(inputUint8) : null;
-    if (skinnedInspection && (!skinnedInspection.hasSkinningAttributes || !skinnedInspection.bounds)) {
-      throw new Error("GLB normalization requires valid skinning bounds");
-    }
-    normalizeSceneHeightAndOrigin(doc, {
+    const normalization = computeSceneNormalization(doc, {
       ...(options.targetHeightMeters !== undefined
         ? { targetHeightMeters: options.targetHeightMeters }
         : {}),
       groundAndCenter: options.groundAndCenter ?? options.targetHeightMeters !== undefined,
-      ...(skinnedInspection?.bounds ? { skinnedBounds: skinnedInspection.bounds } : {}),
     });
+    if (normalization) {
+      applySceneNormalization(doc, normalization);
+      if (sourceDocForEquivalence) applySceneNormalization(sourceDocForEquivalence, normalization);
+    }
   }
 
   // Probe bytes before native decoding. The optimizer only transcodes still raster textures.
@@ -1753,14 +993,18 @@ export async function optimizeGlbZeroBlender(
       const scope = scopeDracoEncoder(dracoEncoder);
       io.registerDependencies({ "draco3d.encoder": scope.binding });
       try {
-        await doc.transform(draco({ quantizeGeneric: 16 }));
+        // The Draco transform welds/reindexes the working document before encoding.
+        // Keep the validated uncompressed candidate untouched if the encoded version fails.
+        const candidateDoc = sourceDocForEquivalence ? cloneDocument(doc) : doc;
+        await candidateDoc.transform(draco({ quantizeGeneric: 16 }));
         options.signal?.throwIfAborted();
-        const candidate = await io.writeBinary(doc);
+        const candidate = await io.writeBinary(candidateDoc);
         const report = inspectGlbBuffer(candidate);
         if (report.geometryVerified && report.extensionsUsed?.includes(DRACO_EXTENSION) &&
             report.triangleCount === outputTriangles) {
           if (sourceDocForEquivalence) {
             const decodedCandidate = await readOptimizationDocument(io, candidate);
+            validateOptimizationGeometry(decodedCandidate);
             const eq = verifyRiggedGlbEquivalence(sourceDocForEquivalence, decodedCandidate, {
               dracoCompressed: true,
             });
@@ -1774,8 +1018,9 @@ export async function optimizeGlbZeroBlender(
             outBytes = candidate;
           }
         }
-      } catch {
+      } catch (error) {
         options.signal?.throwIfAborted();
+        if (sourceDocForEquivalence && error instanceof Error) dracoFallbackReason = error.message;
       } finally {
         scope.release();
       }
@@ -1797,6 +1042,7 @@ export async function optimizeGlbZeroBlender(
     outBytes = await io.writeBinary(doc);
     if (sourceDocForEquivalence) {
       const decodedUncompressed = await readOptimizationDocument(io, outBytes);
+      validateOptimizationGeometry(decodedUncompressed);
       const eq = verifyRiggedGlbEquivalence(sourceDocForEquivalence, decodedUncompressed, {
         dracoCompressed: false,
       });

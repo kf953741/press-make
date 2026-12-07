@@ -50,9 +50,9 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       'import { createGroundSkillIndicators } from "@pressmake/three-runtime/skill-indicators";',
       'import { createWorldHudOverlay } from "@pressmake/three-runtime/world-hud-overlay";',
       'import { createArenaLightingRig, createContactShadowPool } from "@pressmake/three-runtime/render-pipeline";',
-      'import { resolveActorSockets, attachToSocket } from "@pressmake/three-runtime/socket-resolver";',
-      'import { createCharacterAnimationController, cloneCharacterVisual } from "@pressmake/three-runtime/character-controller";',
-      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, mergeStaticProps, createCombatJuicePack, createGroundSkillIndicators, createWorldHudOverlay, createArenaLightingRig, createContactShadowPool, resolveActorSockets, attachToSocket, createCharacterAnimationController, cloneCharacterVisual);',
+      'import { resolveActorSockets, attachToSocket, getSocket, cloneCharacterVisual, createCharacterAnimationController as createActorController } from "@pressmake/three-runtime/actor-loader";',
+      'import { createCharacterAnimationController } from "@pressmake/three-runtime";',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, mergeStaticProps, createCombatJuicePack, createGroundSkillIndicators, createWorldHudOverlay, createArenaLightingRig, createContactShadowPool, resolveActorSockets, attachToSocket, getSocket, createCharacterAnimationController === createActorController, cloneCharacterVisual);',
     ].join("\n"));
     const validated = await engine.validate(ws, { timeoutMs: 30_000 });
     expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);

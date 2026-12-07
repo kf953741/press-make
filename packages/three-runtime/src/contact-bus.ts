@@ -23,6 +23,10 @@ export interface ContactEvent {
   readonly intensity: number;
   readonly objectId?: string;
   readonly tag?: string;
+  /** Combat identity and authoritative simulation tick for confirmed character hits. */
+  readonly actionId?: string;
+  readonly targetId?: string;
+  readonly simTick?: number;
 }
 
 export type ContactEventListener = (event: ContactEvent) => void;

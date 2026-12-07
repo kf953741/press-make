@@ -305,7 +305,7 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
       targetPolycount: 100_000,
       draco: true,
     });
-    expect(dracoSkinned.dracoEncoded).toBe(true);
+    expect(dracoSkinned.dracoEncoded, dracoSkinned.warnings.join("\n")).toBe(true);
 
     const report = await inspectGlbBufferAsync(dracoSkinned.bytes, {
       strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
@@ -420,7 +420,7 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
       draco: true,
     });
     expect(dracoAnimated.simplified).toBe(false);
-    expect(dracoAnimated.dracoEncoded).toBe(true);
+    expect(dracoAnimated.dracoEncoded, dracoAnimated.warnings.join("\n")).toBe(true);
     expect(dracoAnimated.rigEquivalence?.equivalent).toBe(true);
     expect(dracoAnimated.rigEquivalence?.summary.skinCount).toBe(1);
     expect(dracoAnimated.rigEquivalence?.summary.totalJoints).toBe(36);
@@ -539,7 +539,78 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
     jAcc.setArray(jArr);
     const weightRes = verifyRiggedGlbEquivalence(srcDoc, badWeights, { dracoCompressed: true });
     expect(weightRes.equivalent).toBe(false);
-    expect(weightRes.reasons.some((r) => /joint-weight distribution|correspondence/.test(r))).toBe(true);
+    expect(weightRes.reasons.some((r) => /joint weight|correspondence/.test(r))).toBe(true);
+  });
+
+  it("recognizes vertex and face permutations but rejects changed winding and unsampled deformation deltas", async () => {
+    const io = new NodeIO();
+    const src = await io.readBinary(buildAnimatedSkinnedHumanoidGlb({ radial: 112, rings: 100 }));
+    const sourcePrim = src.getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+    const newNormal = src.createAccessor("morph normal", src.getRoot().listBuffers()[0]!).setType("VEC3")
+      .setArray(new Float32Array(sourcePrim.getAttribute("POSITION")!.getCount() * 3));
+    sourcePrim.listTargets()[0]!.setAttribute("NORMAL", newNormal);
+    const derived = await io.readBinary(await io.writeBinary(src));
+    const primitive = derived.getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+    const count = primitive.getAttribute("POSITION")!.getCount();
+    const indices = primitive.getIndices()!;
+    // Use a correspondence with no shared vertex numbers and reverse triangle order.
+    for (const attribute of [...primitive.listAttributes(), ...primitive.listTargets()[0]!.listAttributes()]) {
+      for (let i = 0; i < count / 2; i++) {
+        const tail = count - 1 - i;
+        const a = attribute.getElement(i, []);
+        attribute.setElement(i, attribute.getElement(tail, []));
+        attribute.setElement(tail, a);
+      }
+    }
+    const oldIndices = Array.from({ length: indices.getCount() }, (_, i) => indices.getScalar(i));
+    for (let i = 0; i < indices.getCount(); i += 3) {
+      const face = oldIndices.length - 3 - i;
+      for (let corner = 0; corner < 3; corner++) indices.setScalar(i + corner, count - 1 - oldIndices[face + corner]!);
+    }
+    const compare = () => verifyRiggedGlbEquivalence(src, derived, { dracoCompressed: true });
+    expect(compare().reasons).toEqual([]);
+    const normal = primitive.listTargets()[0]!.getAttribute("NORMAL")!;
+    normal.setElement(1, [0.04, 0, 0]);
+    expect(compare().reasons).toContainEqual(expect.stringContaining("correspondence"));
+    normal.setElement(1, [0, 0, 0]);
+    const first = indices.getScalar(0);
+    indices.setScalar(0, indices.getScalar(1)).setScalar(1, first);
+    expect(compare().reasons).toContainEqual(expect.stringContaining("topology or winding"));
+  });
+
+  it("compares stable joint and animation target identities through same-name nodes and wrappers", async () => {
+    const io = new NodeIO();
+    const src = await io.readBinary(buildAnimatedSkinnedHumanoidGlb({ layout: "nested-wrappers" }));
+    const rig = src.getRoot().listSkins()[0]!;
+    const children = rig.listJoints().slice(1, 3);
+    for (const child of children) child.setName("joint");
+    const wrapper = rig.getSkeleton()!.getParentNode()!.setName("pm_normalized_root");
+    const derived = await io.readBinary(await io.writeBinary(src));
+    const [a, b] = derived.getRoot().listSkins()[0]!.listJoints().slice(1, 3);
+    const animation = derived.getRoot().listAnimations()[0]!;
+    animation.listChannels()[0]!.setTargetNode(b!);
+    derived.getRoot().listNodes().find((node) => node.getName() === wrapper.getName())!.setTranslation([0, 0.4, 0]);
+    const result = verifyRiggedGlbEquivalence(src, derived);
+    expect(result.reasons).toContainEqual(expect.stringContaining("channel target"));
+    expect(result.reasons).toContainEqual(expect.stringContaining("rest transform"));
+    animation.listChannels()[0]!.setTargetNode(a!);
+    const times = animation.listChannels()[0]!.getSampler()!.getInput()!;
+    times.setScalar(1, 0.25);
+    expect(verifyRiggedGlbEquivalence(src, derived).reasons).toContainEqual(expect.stringContaining("keyframe times"));
+  });
+
+  it("retains the pre-Draco topology when welding or encoding changes a skinned morph mesh", async () => {
+    const io = new NodeIO();
+    const doc = await io.readBinary(buildAnimatedSkinnedHumanoidGlb());
+    const prim = doc.getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+    for (const attribute of [...prim.listAttributes(), ...prim.listTargets()[0]!.listAttributes()]) {
+      attribute.setElement(1, attribute.getElement(0, []));
+    }
+    const bytes = await io.writeBinary(doc);
+    const result = await optimizeGlbZeroBlender(bytes, { draco: true });
+    expect(result.dracoEncoded).toBe(false);
+    expect(result.rigEquivalence?.equivalent).toBe(true);
+    expect(verifyRiggedGlbEquivalence(doc, await io.readBinary(result.bytes)).reasons).toEqual([]);
   });
 
   it("keeps mesh and skeleton identically aligned under normalization wrapper for sibling scene roots and nested wrappers", async () => {
@@ -569,5 +640,15 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
       expect((report.bounds!.min[0] + report.bounds!.max[0]) / 2).toBeCloseTo(0, 2);
       expect((report.bounds!.min[2] + report.bounds!.max[2]) / 2).toBeCloseTo(0, 2);
     }
+  });
+
+  it("normalizes sub-millimeter rigged geometry using full-precision skinned bounds", async () => {
+    const tiny = buildAnimatedSkinnedHumanoidGlb({ layout: "nested-wrappers", scale: 1e-5, offset: [0, -3e-5, 0] });
+    const optimized = await optimizeGlbZeroBlender(tiny, { targetHeightMeters: 1.8, draco: false });
+    const report = inspectGlbBuffer(optimized.bytes);
+    expect(report.hasSkinningAttributes).toBe(true);
+    expect(report.bounds?.min[1]).toBeCloseTo(0, 3);
+    expect(report.bounds?.max[1]).toBeCloseTo(1.8, 3);
+    expect(optimized.rigEquivalence?.equivalent).toBe(true);
   });
 });

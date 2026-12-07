@@ -1,5 +1,8 @@
 import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { describe, expect, it, vi } from "vitest";
+import { buildAnimatedSkinnedHumanoidGlb } from "../../core/src/humanoid-glb.fixture.js";
+import { optimizeGlbZeroBlender } from "../../core/src/glb-wasm-optimizer.js";
 import { ContactBus } from "./contact-bus.js";
 import {
   cloneCharacterVisual,
@@ -243,6 +246,111 @@ describe("createCharacterAnimationController", () => {
     expect(fighter.confirmHit({ actionId: "combo-1", targetId: "enemy-p2", simTick: 2 })).toBe(true);
 
     fighter.dispose();
+  });
+
+  it("uses each crossed marker's tick for callback-driven cancels and confirmed hits", () => {
+    const run = (ticks: readonly number[]) => {
+      const bus = new ContactBus();
+      const fighter = createCharacterAnimationController({
+        visualRoot: makeStaticBoxActor(), contactBus: bus,
+        moves: {
+          light: { startupTicks: 2, activeTicks: 5, recoveryTicks: 5, cancelFromTick: 3,
+            markers: [{ tickOffset: 3, name: "chain" }, { tickOffset: 4, name: "stale" }] },
+          heavy: { startupTicks: 1, activeTicks: 2, recoveryTicks: 2 },
+        },
+      });
+      const trace: Array<[string, string, number, number]> = [];
+      fighter.onMarker((event) => {
+        trace.push([event.name, event.actionId, event.simTick, event.elapsedTicks]);
+        if (event.type === "active_window_open") {
+          fighter.confirmHit({ targetId: "opponent" });
+          fighter.confirmHit({ targetId: "opponent" });
+        }
+        if (event.name === "chain") {
+          fighter.playAction({ kind: "heavy", actionId: "follow-up" });
+        }
+      });
+      fighter.stepFixed({ tick: 10, dt: 0 });
+      fighter.playAction({ kind: "light", actionId: "first" });
+      for (const tick of ticks) fighter.stepFixed({ tick, dt: 1 / 120, hitStopped: tick === 13 || tick === 14 });
+      fighter.dispose();
+      return { trace, hits: bus.recent().map(({ actionId, targetId, simTick }) => ({ actionId, targetId, simTick })) };
+    };
+    const smooth = run([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+    expect(run([12, 14, 14, 12, 21])).toEqual(smooth);
+    expect(smooth.hits).toEqual([
+      { actionId: "first", targetId: "opponent", simTick: 12 },
+      { actionId: "follow-up", targetId: "opponent", simTick: 16 },
+    ]);
+    expect(smooth.trace).toContainEqual(["active_window_close", "first", 15, 3]);
+    expect(smooth.trace).toContainEqual(["action_complete", "follow-up", 20, 5]);
+    expect(smooth.trace.some(([name]) => name === "stale")).toBe(false);
+  });
+
+  it("binds UUID tracks on cloned visuals without sharing skeletons, then holds the final KO pose", () => {
+    const { root } = makeSkinnedFighterTemplate();
+    const hand = root.getObjectByName("hand_r")!;
+    const clips = [new THREE.AnimationClip("KO", 0.25, [makeTrack(hand.uuid, [0, 0.25], [-0.35, -0.35], [0, 1])])];
+    const opts = { visualRoot: root, clips, cloneVisual: true, strictClipBinding: true, defaultFadeSec: 0 };
+    const first = createCharacterAnimationController(opts);
+    const second = createCharacterAnimationController(opts);
+    const ownedSkeleton = (first.visualRoot.getObjectByName("FighterMesh") as THREE.SkinnedMesh).skeleton;
+    const dispose = vi.spyOn(ownedSkeleton, "dispose");
+    const sourceSkeleton = (root.getObjectByName("FighterMesh") as THREE.SkinnedMesh).skeleton;
+    const sourceDispose = vi.spyOn(sourceSkeleton, "dispose");
+    first.stepFixed({ tick: 0, dt: 0 });
+    first.playAction({ kind: "ko" });
+    first.stepFixed({ tick: 15, dt: 0 });
+    expect(first.visualRoot.getObjectByName("hand_r")!.position.y).toBeCloseTo(0.5);
+    first.stepFixed({ tick: 30, dt: 0 });
+    first.stepFixed({ tick: 40, dt: 1 / 60 });
+    expect(first.getAnimationDiagnostics().actionPhase).toBe("ko-hold");
+    expect(first.visualRoot.getObjectByName("hand_r")!.position.y).toBeCloseTo(1);
+    expect(second.visualRoot.getObjectByName("hand_r")!.position.y).toBeCloseTo(0);
+    expect(clips[0]!.tracks[0]!.name).toBe(`${hand.uuid}.position`);
+    first.dispose();
+    expect(first.presentationPivot.parent).toBeNull();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(sourceDispose).not.toHaveBeenCalled();
+    second.dispose();
+  });
+
+  it("loads the normalized rig and morph animation in GLTFLoader with equivalent posed vertices and hand sockets", async () => {
+    const load = (bytes: Uint8Array) => new GLTFLoader().parseAsync(Uint8Array.from(bytes).buffer, "");
+    for (const layout of ["sibling-roots", "nested-wrappers"] as const) {
+      const bytes = buildAnimatedSkinnedHumanoidGlb({ layout, offset: [1.4, -0.45, -0.9], scale: 0.6 });
+      const normalized = await optimizeGlbZeroBlender(bytes, { targetHeightMeters: 1.9, draco: false });
+      const [raw, result] = await Promise.all([load(bytes), load(normalized.bytes)]);
+      expect(result.animations.map((clip) => clip.tracks.length)).toEqual([4, 4]);
+      const mesh = (scene: THREE.Object3D) => scene.getObjectByName("HumanoidHero") as THREE.SkinnedMesh;
+      const targetMesh = mesh(result.scene);
+      result.scene.updateMatrixWorld(true);
+      const ground = targetMesh.getVertexPosition(0, new THREE.Vector3()).applyMatrix4(targetMesh.matrixWorld);
+      expect(ground.y).toBeCloseTo(0, 3);
+      const transform = result.scene.getObjectByName("pm_normalized_root")!.matrixWorld;
+      for (const name of ["Idle", "Attack"]) {
+        const mixers = [raw, result].map(({ scene, animations }) => {
+          const mix = new THREE.AnimationMixer(scene);
+          mix.clipAction(animations.find((clip) => clip.name === name)!).play();
+          return mix;
+        });
+        for (const t of [0, 0.18, 0.36, 0.5]) {
+          mixers.forEach((mix) => mix.setTime(t));
+          raw.scene.updateMatrixWorld(true);
+          result.scene.updateMatrixWorld(true);
+          const sourceMesh = mesh(raw.scene);
+          for (const vertex of [0, 49, 106, 171]) {
+            const before = sourceMesh.getVertexPosition(vertex, new THREE.Vector3()).applyMatrix4(sourceMesh.matrixWorld).applyMatrix4(transform);
+            const after = targetMesh.getVertexPosition(vertex, new THREE.Vector3()).applyMatrix4(targetMesh.matrixWorld);
+            expect(before.distanceTo(after)).toBeLessThan(0.001);
+          }
+          const sourceHand = raw.scene.getObjectByName("hand_item_r")!.getWorldPosition(new THREE.Vector3()).applyMatrix4(transform);
+          const targetHand = result.scene.getObjectByName("hand_item_r")!.getWorldPosition(new THREE.Vector3());
+          expect(sourceHand.distanceTo(targetHand)).toBeLessThan(0.001);
+        }
+        mixers.forEach((mix) => mix.stopAllAction());
+      }
+    }
   });
 
   it("strictClipBinding NEVER guesses an unrelated single clip as idle, and falls back to procedural-rig cleanly without overwriting active clips", () => {

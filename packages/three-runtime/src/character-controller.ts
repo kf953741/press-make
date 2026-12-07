@@ -286,17 +286,48 @@ const PROCEDURAL_BONE_ALIASES: Readonly<Record<string, HumanoidBoneName>> = {
 };
 
 const ROOT_MOTION_NODE_RE = /(?:^|[._:/| -])(hips?|pelvis|root|armature|bip01|mixamorighips)$/i;
+const clonedNodeIds = new WeakMap<THREE.Object3D, ReadonlyMap<string, string>>();
+const controlledVisuals = new WeakSet<THREE.Object3D>();
 
 /**
  * Safely clone a visual actor hierarchy using `SkeletonUtils.clone` when skinned meshes are present
  * so multiple fighters sharing the same loaded GLB template and `AnimationClip[]` own independent skeletons.
  */
 export function cloneCharacterVisual(source: THREE.Object3D): THREE.Object3D {
-  let hasSkinned = false;
+  const originals: THREE.Object3D[] = [];
   source.traverse((obj) => {
-    if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinned = true;
+    originals.push(obj);
   });
-  return hasSkinned ? SkeletonUtils.clone(source) : source.clone(true);
+  const members = new Set(originals);
+  const meshes = originals.filter((obj): obj is THREE.SkinnedMesh => (obj as THREE.SkinnedMesh).isSkinnedMesh === true);
+  if (meshes.some((mesh) => !mesh.skeleton || mesh.skeleton.bones.some((bone) => !members.has(bone)))) {
+    throw new Error("Clone the visual hierarchy containing both the skinned mesh and its skeleton");
+  }
+  const copy = meshes.length ? SkeletonUtils.clone(source) : source.clone(true);
+  const ids = new Map<string, string>();
+  let index = 0;
+  copy.traverse((node) => ids.set(originals[index++]!.uuid, node.uuid));
+  for (const [original, intermediate] of clonedNodeIds.get(source) ?? []) {
+    const uuid = ids.get(intermediate);
+    if (uuid) ids.set(original, uuid);
+  }
+  clonedNodeIds.set(copy, ids);
+  return copy;
+}
+
+function releaseClonedSkeletons(root: THREE.Object3D): void {
+  const skeletons = new Set<THREE.Skeleton>();
+  root.traverse((node) => {
+    if ((node as THREE.SkinnedMesh).isSkinnedMesh) skeletons.add((node as THREE.SkinnedMesh).skeleton);
+  });
+  for (const skeleton of skeletons) skeleton.dispose();
+}
+
+function isAncestorOf(ancestor: THREE.Object3D, node: THREE.Object3D): boolean {
+  for (let current: THREE.Object3D | null = node; current; current = current.parent) {
+    if (current === ancestor) return true;
+  }
+  return false;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -318,7 +349,7 @@ function tokenizeClipName(name: string): string[] {
     .filter(Boolean);
 }
 
-function scoreClipForCharacterSlot(clipName: string, slot: CharacterStateName): number {
+function scoreClipForCharacterSlot(clipName: string, slot: CharacterStateName, strict: boolean): number {
   const tokens = tokenizeClipName(clipName);
   if (tokens.length === 0) return 0;
   const keywords = SLOT_KEYWORDS[slot];
@@ -328,9 +359,9 @@ function scoreClipForCharacterSlot(clipName: string, slot: CharacterStateName): 
     const rankBonus = Math.max(0, 12 - index);
     for (const token of tokens) {
       if (token === keyword) best = Math.max(best, 100 + rankBonus);
-      else if (token.startsWith(keyword) && keyword.length >= 3) best = Math.max(best, 72 + rankBonus);
+      else if (!strict && token.startsWith(keyword) && keyword.length >= 3) best = Math.max(best, 72 + rankBonus);
     }
-    if (best < 50 && keyword.length >= 4 && joined.includes(keyword)) {
+    if (!strict && best < 50 && keyword.length >= 4 && joined.includes(keyword)) {
       best = Math.max(best, 46 + rankBonus);
     }
   });
@@ -344,53 +375,77 @@ function scoreClipForCharacterSlot(clipName: string, slot: CharacterStateName): 
   return Math.max(1, best - penalty);
 }
 
-function prepareInPlaceClips(
+function bindVisualClips(
   clips: readonly THREE.AnimationClip[],
-  stripRootMotion: boolean,
+  visual: THREE.Object3D,
+  mixerRoot: THREE.Object3D,
 ): THREE.AnimationClip[] {
-  const usable = clips.filter(
-    (clip): clip is THREE.AnimationClip =>
-      Boolean(clip) && clip.tracks.length > 0 && Number.isFinite(clip.duration) && clip.duration > 0,
-  );
-  if (!stripRootMotion) return usable;
-
-  return usable.map((clip) => {
-    let needsClone = false;
+  const ids = clonedNodeIds.get(visual);
+  const result: THREE.AnimationClip[] = [];
+  for (const clip of clips) {
+    if (!clip?.tracks.length || !Number.isFinite(clip.duration) || clip.duration <= 0) continue;
+    const trackNames: string[] = [];
     for (const track of clip.tracks) {
-      if (!track.name.endsWith(".position") || track.getValueSize() !== 3) continue;
-      const nodeName = track.name.slice(0, -".position".length);
-      if (!ROOT_MOTION_NODE_RE.test(nodeName)) continue;
-      const vals = track.values;
-      if (vals.length < 6) continue;
-      const x0 = vals[0]!;
-      const z0 = vals[2]!;
-      for (let i = 3; i + 2 < vals.length; i += 3) {
-        if (Math.abs(vals[i]! - x0) > 0.05 || Math.abs(vals[i + 2]! - z0) > 0.05) {
-          needsClone = true;
-          break;
+      try {
+        const { nodeName, propertyName, propertyIndex, objectName, objectIndex } = THREE.PropertyBinding.parseTrackName(track.name);
+        const name = ids?.get(nodeName) ?? nodeName;
+        const targetsVisual = name === visual.name || name === visual.uuid;
+        const remapped = targetsVisual && visual !== mixerRoot ? mixerRoot.uuid : name;
+        if (!THREE.PropertyBinding.findNode(mixerRoot, remapped)) break;
+        if (remapped === nodeName) {
+          trackNames.push(track.name);
+        } else {
+          const key = (index: string | undefined) => index === undefined ? "" : "[" + index + "]";
+          const objectPath = objectName ? "." + objectName + key(objectIndex) : "";
+          trackNames.push(remapped + objectPath + "." + propertyName + key(propertyIndex));
         }
+      } catch {
+        break;
       }
-      if (needsClone) break;
     }
-    if (!needsClone) return clip;
+    if (trackNames.length !== clip.tracks.length) continue;
+    if (trackNames.every((name, i) => name === clip.tracks[i]!.name)) {
+      result.push(clip);
+    } else {
+      const copy = clip.clone();
+      copy.tracks.forEach((track, i) => { track.name = trackNames[i]!; });
+      result.push(copy);
+    }
+  }
+  return result;
+}
 
-    const cloned = clip.clone();
-    for (const track of cloned.tracks) {
-      if (!track.name.endsWith(".position") || track.getValueSize() !== 3) continue;
-      const nodeName = track.name.slice(0, -".position".length);
-      if (!ROOT_MOTION_NODE_RE.test(nodeName)) continue;
-      const vals = track.values;
-      if (vals.length < 6) continue;
-      const x0 = vals[0]!;
-      const z0 = vals[2]!;
-      for (let i = 3; i + 2 < vals.length; i += 3) {
-        vals[i] = x0;
-        // Preserve vals[i + 1] (vertical pelvis bob / jump height)!
-        vals[i + 2] = z0;
+function makeLocomotionInPlace(
+  clip: THREE.AnimationClip,
+  root: THREE.Object3D,
+): THREE.AnimationClip {
+  let copy: THREE.AnimationClip | undefined;
+  for (const [index, track] of clip.tracks.entries()) {
+    const { nodeName, objectName, propertyName } = THREE.PropertyBinding.parseTrackName(track.name);
+    if (objectName || propertyName !== "position") continue;
+    const node = THREE.PropertyBinding.findNode(root, nodeName);
+    if (!node || (node !== root && !ROOT_MOTION_NODE_RE.test(node.name))) continue;
+    const factory = track.createInterpolant as typeof track.createInterpolant & { isInterpolantFactoryMethodGLTFCubicSpline?: boolean };
+    const cubic = factory.isInterpolantFactoryMethodGLTFCubicSpline === true;
+    const stride = cubic ? 9 : 3;
+    if (track.getValueSize() !== stride || track.times.length < 2) continue;
+    const first = cubic ? 3 : 0;
+    const x = track.values[first]!;
+    const z = track.values[first + 2]!;
+    if (!track.times.some((_, i) => Math.abs(track.values[i * stride + first]! - x) > 0.05 ||
+        Math.abs(track.values[i * stride + first + 2]! - z) > 0.05)) continue;
+
+    copy ??= clip.clone();
+    const values = copy.tracks[index]!.values;
+    for (let i = 0; i < values.length; i += stride) {
+      values[i + first] = x;
+      values[i + first + 2] = z;
+      if (cubic) {
+        values[i] = values[i + 2] = values[i + 6] = values[i + 8] = 0;
       }
     }
-    return cloned;
-  });
+  }
+  return copy ?? clip;
 }
 
 function sanitizeTiming(
@@ -427,13 +482,32 @@ interface ActiveActionState {
   readonly kind: CharacterActionKind;
   readonly actionId: string;
   readonly timing: CharacterMoveTiming;
-  startTick: number | null;
+  readonly startTick: number;
   hitStopOffsetTicks: number;
   elapsedTicks: number;
   windowOpened: boolean;
   windowClosed: boolean;
-  completed: boolean;
-  readonly firedCustomMarkers: Set<number>;
+  readonly markers: readonly ActionTimelineMarker[];
+  nextMarker: number;
+}
+
+interface ActionTimelineMarker {
+  readonly offset: number;
+  readonly type: "active_window_open" | "custom" | "active_window_close" | "action_complete";
+  readonly name: string;
+}
+
+function actionTimeline(timing: CharacterMoveTiming): ActionTimelineMarker[] {
+  const marker = (offset: number, type: ActionTimelineMarker["type"], name = type as string): ActionTimelineMarker =>
+    ({ offset, type, name });
+  const activeEnd = timing.startupTicks + timing.activeTicks;
+  const end = activeEnd + timing.recoveryTicks;
+  return [
+    ...(timing.activeTicks ? [marker(timing.startupTicks, "active_window_open")] : []),
+    ...(timing.markers ?? []).filter((item) => item.tickOffset <= end).map((item) => marker(item.tickOffset, "custom", item.name)),
+    ...(timing.activeTicks ? [marker(activeEnd, "active_window_close")] : []),
+    marker(end, "action_complete"),
+  ].sort((a, b) => a.offset - b.offset);
 }
 
 interface MappedBonesState {
@@ -522,7 +596,7 @@ function resolveClipBindings(params: {
     let best: THREE.AnimationClip | null = null;
     let bestScore = 0;
     for (const clip of params.usableClips) {
-      const score = scoreClipForCharacterSlot(clip.name, slot);
+      const score = scoreClipForCharacterSlot(clip.name, slot, params.strictClipBinding);
       if (score > bestScore || (score === bestScore && score > 0 && best && clip.name.length < best.name.length)) {
         best = clip;
         bestScore = score;
@@ -582,14 +656,20 @@ export function createCharacterAnimationController(
   };
 
   // Mount `presentationPivot` cleanly under `simulationRoot` so procedural-root motion NEVER mutates simulationRoot!
-  let activeVisualRoot = options.cloneVisual ? cloneCharacterVisual(options.visualRoot) : options.visualRoot;
+  let ownsVisualClone = options.cloneVisual === true;
+  let activeVisualRoot = ownsVisualClone ? cloneCharacterVisual(options.visualRoot) : options.visualRoot;
+  let originalVisualParent = activeVisualRoot.parent;
+  if (controlledVisuals.has(activeVisualRoot)) throw new Error("This visual already has a character controller. Clone it to create another fighter.");
+  if (options.simulationRoot && isAncestorOf(activeVisualRoot, options.simulationRoot)) {
+    throw new Error("The simulation root must sit outside the visual hierarchy");
+  }
+  controlledVisuals.add(activeVisualRoot);
   const presentationPivot = new THREE.Group();
   presentationPivot.name = "pm_presentation_pivot";
 
   let simulationRoot: THREE.Object3D;
   let wrappedChildrenMode = false;
   let wrappedChildrenList: THREE.Object3D[] = [];
-  let createdWrapperSimRoot = false;
 
   if (options.simulationRoot) {
     simulationRoot = options.simulationRoot;
@@ -615,7 +695,6 @@ export function createCharacterAnimationController(
     // Bare unparented Mesh: create a simulationRoot wrapper.
     simulationRoot = new THREE.Group();
     simulationRoot.name = "pm_simulation_root";
-    createdWrapperSimRoot = true;
     presentationPivot.add(activeVisualRoot);
     simulationRoot.add(presentationPivot);
   }
@@ -650,14 +729,15 @@ export function createCharacterAnimationController(
     explicitClipMap?: Readonly<Partial<Record<string, string>>>,
     socketOpts?: ResolveActorSocketsOptions,
   ): void => {
-    const preparedClips = prepareInPlaceClips(rawClips, stripLocomotionRootMotion);
-    currentClipCount = preparedClips.length;
+    const mixerRoot = wrappedChildrenMode ? targetRoot : activeVisualRoot;
+    const boundClips = bindVisualClips(rawClips, activeVisualRoot, mixerRoot);
+    currentClipCount = boundClips.length;
 
-    rigState = collectRigBones(targetRoot, contract);
+    rigState = collectRigBones(mixerRoot, contract);
     hasRiggedBones = rigState.bones.size >= 2;
 
     clipBindings = resolveClipBindings({
-      usableClips: preparedClips,
+      usableClips: boundClips,
       ...(explicitClipMap ? { clipMap: explicitClipMap } : {}),
       moves,
       strictClipBinding,
@@ -675,8 +755,12 @@ export function createCharacterAnimationController(
     for (const [slot, clipName] of Object.entries(clipBindings)) {
       if (clipName) graphClipMap[slot] = clipName;
     }
+    const locomotionClips = new Set([clipBindings.move, clipBindings.run]);
+    const preparedClips = stripLocomotionRootMotion
+      ? boundClips.map((clip) => locomotionClips.has(clip.name) ? makeLocomotionInPlace(clip, mixerRoot) : clip)
+      : boundClips;
     graph = preparedClips.length > 0
-      ? createActorAnimationGraph(targetRoot, preparedClips, {
+      ? createActorAnimationGraph(mixerRoot, preparedClips, {
           clipMap: graphClipMap,
           initialState: null,
           defaultFadeSec,
@@ -684,9 +768,17 @@ export function createCharacterAnimationController(
         })
       : null;
 
+    const cloneIds = clonedNodeIds.get(activeVisualRoot);
+    const explicitSockets = socketOpts?.explicitSockets;
+    const mountedSockets = cloneIds && explicitSockets ? Object.fromEntries(Object.entries(explicitSockets).map(([name, node]) => {
+      const id = node && cloneIds.get(node.uuid);
+      const clone = id && activeVisualRoot.getObjectByProperty("uuid", id);
+      return [name, clone || node];
+    })) : explicitSockets;
     socketResolver = resolveActorSockets(targetRoot, {
       ...(socketOpts ?? {}),
       contract: socketOpts?.contract ?? contract ?? null,
+      ...(mountedSockets ? { explicitSockets: mountedSockets } : {}),
     });
   };
 
@@ -706,6 +798,10 @@ export function createCharacterAnimationController(
   let koHeld = false;
   let koActionId: string | null = null;
   let lastSimTick: number | null = null;
+  let markerTick: number | null = null;
+  let stepping = false;
+  let resetting = false;
+  let transitionPriority = 0;
   let lastHitStopped = false;
   let actionSequence = 0;
   let actionGeneration = 0;
@@ -745,12 +841,49 @@ export function createCharacterAnimationController(
 
   const emitMarker = (event: CharacterAnimationMarkerEvent): void => {
     firedMarkerCount += 1;
-    for (const listener of Array.from(markerListeners)) {
-      try {
-        listener(event);
-      } catch {
-        // Listener errors must never corrupt deterministic state advancement.
+    const previous = markerTick;
+    markerTick = event.simTick;
+    try {
+      for (const listener of Array.from(markerListeners)) {
+        try {
+          listener(event);
+        } catch {
+          // Listener errors must never corrupt deterministic state advancement.
+        }
       }
+    } finally {
+      markerTick = previous;
+    }
+  };
+
+  const currentSimTick = () => markerTick ?? lastSimTick ?? 0;
+
+  const advanceActionTimeline = (tick: number): void => {
+    while (activeAction && !disposed) {
+      const act = activeAction;
+      const baseTick = act.startTick + act.hitStopOffsetTicks;
+      const item = act.markers[act.nextMarker];
+      if (!item || baseTick + item.offset > tick) {
+        act.elapsedTicks = Math.max(act.elapsedTicks, tick - baseTick);
+        break;
+      }
+      act.nextMarker += 1;
+      act.elapsedTicks = item.offset;
+      if (item.type === "active_window_open") act.windowOpened = true;
+      if (item.type === "active_window_close") act.windowClosed = true;
+      if (item.type === "action_complete") {
+        koHeld = act.kind === "ko";
+        activeAction = null;
+      }
+      emitMarker({
+        type: item.type,
+        name: item.name,
+        kind: act.kind,
+        actionId: act.actionId,
+        simTick: baseTick + item.offset,
+        elapsedTicks: item.offset,
+        ...(item.type === "action_complete" || item.type === "active_window_close" ? { reason: "natural" } : {}),
+      });
     }
   };
 
@@ -1055,7 +1188,7 @@ export function createCharacterAnimationController(
   const syncVisualPresentation = (dt: number, hitStopped: boolean): void => {
     const state = getActiveState();
     const source = slotSources[state];
-    const currentGen = activeAction?.generation ?? (koHeld ? -2 : -1);
+    const currentGen = koHeld ? actionGeneration : activeAction?.generation ?? -1;
     const stateChanged = state !== lastVisualState || currentGen !== lastVisualActionGen;
     const sourceChanged = source !== lastVisualSource;
 
@@ -1066,15 +1199,12 @@ export function createCharacterAnimationController(
       if (sourceChanged && lastVisualSource === "procedural-root") {
         resetPresentationPivot();
       }
+      const isAction = !!activeAction || koHeld;
       if (stateChanged || sourceChanged) {
-        const isAction = state === "light" || state === "heavy" || state === "special" || state === "hit" || state === "ko";
         if (isAction) {
-          const baseState = computeBaseLocomotionState();
-          const returnTo = state === "ko" ? null : (slotSources[baseState] === "clip" ? baseState : null);
           graph.playOneShot(state, {
-            fadeIn: state === "hit" || state === "ko" ? 0.04 : Math.min(defaultFadeSec, 0.08),
-            fadeOut: Math.min(defaultFadeSec, 0.12),
-            returnTo,
+            fadeIn: sourceChanged ? 0 : Math.min(defaultFadeSec, state === "hit" || state === "ko" ? 0.04 : 0.08),
+            returnTo: null,
           });
         } else {
           graph.transitionTo(state, {
@@ -1084,9 +1214,17 @@ export function createCharacterAnimationController(
           });
         }
       }
-      if (!hitStopped) {
-        graph.update(dt);
+      if (isAction) {
+        const action = graph.getAction(state);
+        if (action) {
+          const timing = activeAction?.timing;
+          const elapsed = activeAction?.elapsedTicks ?? 0;
+          const phase = timing ? elapsed / (timing.startupTicks + timing.activeTicks + timing.recoveryTicks) : 1;
+          action.paused = true;
+          action.time = action.getClip().duration * phase;
+        }
       }
+      graph.update(hitStopped ? 0 : dt);
     } else if (source === "procedural-rig") {
       if (sourceChanged && lastVisualSource === "clip" && graph) {
         graph.stopAll();
@@ -1152,31 +1290,31 @@ export function createCharacterAnimationController(
   };
 
   const playAction = (input: CharacterPlayActionInput): boolean => {
-    if (disposed) return false;
-    if (koHeld || activeAction?.kind === "ko") return false;
-
-    const kind = input.kind;
+    if (disposed || resetting || koHeld || activeAction?.kind === "ko") return false;
+    const { kind } = input;
+    if (!Object.hasOwn(moves, kind)) return false;
     const timing = moves[kind];
-    if (!timing) return false;
+    const priority = kind === "ko" ? 3 : kind === "hit" ? 2 : 1;
+    if (priority <= transitionPriority) return false;
 
-    const currentTick = lastSimTick ?? 0;
-
-    if (kind === "ko") {
-      closeCurrentActionIfActive("interrupted", currentTick);
-      koHeld = false;
-    } else if (kind === "hit") {
-      closeCurrentActionIfActive("interrupted", currentTick);
-    } else {
-      // light | heavy | special
-      if (activeAction) {
-        if (activeAction.kind === "hit") return false;
-        const canCancel =
-          input.force === true ||
-          (activeAction.timing.cancelFromTick !== undefined &&
-            activeAction.elapsedTicks >= activeAction.timing.cancelFromTick);
-        if (!canCancel) return false;
-        closeCurrentActionIfActive("cancelled", currentTick);
+    const currentTick = currentSimTick();
+    const previous = activeAction;
+    if (previous) {
+      if (input.actionId?.trim() === previous.actionId) return false;
+      const attack = priority === 1;
+      if (attack && (previous.kind === "hit" || (!input.force &&
+          (previous.timing.cancelFromTick === undefined || previous.elapsedTicks < previous.timing.cancelFromTick)))) {
+        return false;
       }
+      const generation = actionGeneration;
+      const outerPriority = transitionPriority;
+      transitionPriority = priority;
+      try {
+        closeCurrentActionIfActive(attack ? "cancelled" : "interrupted", currentTick);
+      } finally {
+        transitionPriority = outerPriority;
+      }
+      if (disposed || generation !== actionGeneration) return false;
     }
 
     actionSequence += 1;
@@ -1188,13 +1326,13 @@ export function createCharacterAnimationController(
       kind,
       actionId,
       timing,
-      startTick: lastSimTick,
+      startTick: currentTick,
       hitStopOffsetTicks: 0,
       elapsedTicks: 0,
       windowOpened: false,
       windowClosed: false,
-      completed: false,
-      firedCustomMarkers: new Set(),
+      markers: actionTimeline(timing),
+      nextMarker: 0,
     };
     activeAction = nextAction;
     if (kind === "ko") koActionId = actionId;
@@ -1208,162 +1346,34 @@ export function createCharacterAnimationController(
       elapsedTicks: 0,
     });
 
-    // If a listener triggered reset/cancel/KO inside action_start, honor it immediately.
-    if (activeAction !== nextAction) return true;
-
-    // Immediately open active window if startupTicks === 0 && activeTicks > 0
-    if (timing.startupTicks === 0 && timing.activeTicks > 0 && !nextAction.windowOpened) {
-      nextAction.windowOpened = true;
-      emitMarker({
-        type: "active_window_open",
-        name: "active_window_open",
-        kind,
-        actionId,
-        simTick: currentTick,
-        elapsedTicks: 0,
-      });
-    }
-
+    if (activeAction === nextAction) advanceActionTimeline(currentTick);
     return true;
   };
 
   const stepFixed = (input: CharacterStepFixedInput): CharacterAnimationDiagnostics => {
-    if (disposed) return getAnimationDiagnostics();
+    if (disposed || stepping || resetting || !Number.isSafeInteger(input.tick) || input.tick < 0 ||
+        (lastSimTick !== null && input.tick <= lastSimTick)) return getAnimationDiagnostics();
+
     const safeDt = typeof input.dt === "number" && Number.isFinite(input.dt) && input.dt >= 0
       ? Math.min(0.5, input.dt)
       : 1 / 60;
-    const simTick = typeof input.tick === "number" && Number.isFinite(input.tick)
-      ? Math.floor(input.tick)
-      : (lastSimTick !== null ? lastSimTick + 1 : 0);
     const hitStopped = input.hitStopped === true;
+    const tickDelta = input.tick - (lastSimTick ?? 0);
+    lastSimTick = input.tick;
     lastHitStopped = hitStopped;
 
-    const tickDelta = lastSimTick === null ? 1 : Math.max(0, simTick - lastSimTick);
-    lastSimTick = simTick;
-
-    if (activeAction) {
-      if (activeAction.startTick === null) {
-        activeAction.startTick = simTick - tickDelta;
+    stepping = true;
+    try {
+      if (hitStopped && activeAction) activeAction.hitStopOffsetTicks += tickDelta;
+      if (!hitStopped) advanceActionTimeline(input.tick);
+      if (!disposed && lastSimTick === input.tick) {
+        syncVisualPresentation(safeDt, hitStopped);
+        simulationRoot.updateWorldMatrix(true, true);
       }
-      const actionStartTick = activeAction.startTick;
-      if (hitStopped) {
-        // Freeze combat progression and shift deterministic base tick by exact hit-stop duration.
-        activeAction.hitStopOffsetTicks += tickDelta;
-      } else if (tickDelta > 0) {
-        const act = activeAction;
-        const gen = act.generation;
-        const prevElapsed = act.elapsedTicks;
-        const nextElapsed = prevElapsed + tickDelta;
-        act.elapsedTicks = nextElapsed;
-
-        const baseTick = actionStartTick + act.hitStopOffsetTicks;
-        const { startupTicks, activeTicks, recoveryTicks, markers } = act.timing;
-        const activeEndTick = startupTicks + activeTicks;
-        const totalTicks = startupTicks + activeTicks + recoveryTicks;
-
-        // Collect all tick-interval events crossed in (prevElapsed, nextElapsed] in exact chronological order.
-        type ScheduledMarker = { offset: number; order: number; fire: () => void };
-        const crossed: ScheduledMarker[] = [];
-
-        if (activeTicks > 0 && !act.windowOpened && startupTicks > prevElapsed && startupTicks <= nextElapsed) {
-          crossed.push({
-            offset: startupTicks,
-            order: 0,
-            fire: () => {
-              act.windowOpened = true;
-              emitMarker({
-                type: "active_window_open",
-                name: "active_window_open",
-                kind: act.kind,
-                actionId: act.actionId,
-                simTick: baseTick + startupTicks,
-                elapsedTicks: startupTicks,
-              });
-            },
-          });
-        }
-
-        if (markers) {
-          markers.forEach((m, idx) => {
-            if (act.firedCustomMarkers.has(idx)) return;
-            const crossedNow =
-              (m.tickOffset > prevElapsed && m.tickOffset <= nextElapsed) ||
-              (prevElapsed === 0 && m.tickOffset === 0);
-            if (crossedNow) {
-              crossed.push({
-                offset: m.tickOffset,
-                order: 1,
-                fire: () => {
-                  act.firedCustomMarkers.add(idx);
-                  emitMarker({
-                    type: "custom",
-                    name: m.name,
-                    kind: act.kind,
-                    actionId: act.actionId,
-                    simTick: baseTick + m.tickOffset,
-                    elapsedTicks: m.tickOffset,
-                  });
-                },
-              });
-            }
-          });
-        }
-
-        if (activeTicks > 0 && !act.windowClosed && activeEndTick > prevElapsed && activeEndTick <= nextElapsed) {
-          crossed.push({
-            offset: activeEndTick,
-            order: 2,
-            fire: () => {
-              act.windowClosed = true;
-              emitMarker({
-                type: "active_window_close",
-                name: "active_window_close",
-                kind: act.kind,
-                actionId: act.actionId,
-                simTick: baseTick + activeEndTick,
-                elapsedTicks: activeEndTick,
-                reason: "natural",
-              });
-            },
-          });
-        }
-
-        if (!act.completed && totalTicks <= nextElapsed) {
-          crossed.push({
-            offset: totalTicks,
-            order: 3,
-            fire: () => {
-              act.completed = true;
-              if (act.kind === "ko") {
-                koHeld = true;
-                koActionId = act.actionId;
-              }
-              activeAction = null;
-              emitMarker({
-                type: "action_complete",
-                name: "action_complete",
-                kind: act.kind,
-                actionId: act.actionId,
-                simTick: baseTick + totalTicks,
-                elapsedTicks: totalTicks,
-                reason: "natural",
-              });
-            },
-          });
-        }
-
-        crossed.sort((a, b) => a.offset - b.offset || a.order - b.order);
-        for (const item of crossed) {
-          // Guard against re-entrancy: if a listener cancelled/reset/triggered KO, abort stale markers!
-          if (disposed || activeAction?.generation !== gen) break;
-          item.fire();
-        }
-      }
+      return getAnimationDiagnostics();
+    } finally {
+      stepping = false;
     }
-
-    syncVisualPresentation(safeDt, hitStopped);
-    simulationRoot.updateWorldMatrix(true, true);
-    return getAnimationDiagnostics();
   };
 
   const confirmHit = (input: CharacterConfirmHitInput): boolean => {
@@ -1372,15 +1382,15 @@ export function createCharacterAnimationController(
     const targetId = input.targetId.trim();
     if (!actionId || !targetId) return false;
 
-    const dedupeKey = `${actionId}\u0000${targetId}`;
+    const dedupeKey = JSON.stringify([actionId, targetId]);
     if (confirmedHits.has(dedupeKey)) return false;
     confirmedHits.add(dedupeKey);
     confirmedHitCount += 1;
 
-    const simTick =
-      typeof input.simTick === "number" && Number.isFinite(input.simTick)
-        ? Math.floor(input.simTick)
-        : (lastSimTick ?? 0);
+    const simTick = typeof input.simTick === "number" && Number.isSafeInteger(input.simTick) && input.simTick >= 0
+      ? input.simTick : currentSimTick();
+    const kind = activeAction?.kind ?? "light";
+    const elapsedTicks = activeAction?.elapsedTicks ?? 0;
 
     let position: Vec3Tuple = input.position ?? [0, 0, 0];
     if (!input.position) {
@@ -1405,6 +1415,9 @@ export function createCharacterAnimationController(
         surface: input.surface ?? "stone",
         intensity: input.intensity ?? 1,
         objectId: targetId,
+        actionId,
+        targetId,
+        simTick,
         tag: input.tag ?? `${actionId}:${targetId}`,
       };
       options.contactBus.emit(event);
@@ -1413,10 +1426,10 @@ export function createCharacterAnimationController(
     emitMarker({
       type: "hit_confirmed",
       name: "hit_confirmed",
-      kind: activeAction?.kind ?? "light",
+      kind,
       actionId,
       simTick,
-      elapsedTicks: activeAction?.elapsedTicks ?? 0,
+      elapsedTicks,
       targetId,
     });
 
@@ -1424,6 +1437,7 @@ export function createCharacterAnimationController(
   };
 
   const onMarker = (listener: CharacterMarkerListener): (() => void) => {
+    if (disposed) return () => {};
     markerListeners.add(listener);
     return () => {
       markerListeners.delete(listener);
@@ -1481,6 +1495,12 @@ export function createCharacterAnimationController(
     rebindOpts: CharacterRebindVisualOptions = {},
   ): void => {
     if (disposed) return;
+    const useClone = rebindOpts.cloneVisual ?? options.cloneVisual ?? false;
+    const nextVisual = useClone ? cloneCharacterVisual(nextVisualRoot) : nextVisualRoot;
+    if (isAncestorOf(nextVisual, presentationPivot) ||
+        (nextVisual !== activeVisualRoot && controlledVisuals.has(nextVisual))) {
+      throw new Error("The replacement visual must be independent of the simulation root and other controllers");
+    }
 
     // Preserve currently attached weapons/objects before disposing old sockets.
     const preserved = Array.from(trackedAttachments.entries())
@@ -1490,27 +1510,32 @@ export function createCharacterAnimationController(
     graph?.dispose();
     graph = null;
     socketResolver.dispose();
+    restoreProceduralRigBones();
+    resetPresentationPivot();
+    controlledVisuals.delete(activeVisualRoot);
+    if (ownsVisualClone && nextVisual !== activeVisualRoot) releaseClonedSkeletons(activeVisualRoot);
 
     // Swap visual nodes inside presentationPivot cleanly without losing active combat tick/state.
     if (wrappedChildrenMode) {
       for (const child of wrappedChildrenList) {
         child.removeFromParent();
       }
-      wrappedChildrenList = [];
       wrappedChildrenMode = false;
     } else {
       activeVisualRoot.removeFromParent();
     }
 
-    activeVisualRoot = rebindOpts.cloneVisual ? cloneCharacterVisual(nextVisualRoot) : nextVisualRoot;
-    activeVisualRoot.removeFromParent();
-    presentationPivot.clear();
+    if (nextVisual !== activeVisualRoot) originalVisualParent = nextVisual.parent;
+    activeVisualRoot = nextVisual;
+    ownsVisualClone = useClone;
+    controlledVisuals.add(activeVisualRoot);
     presentationPivot.add(activeVisualRoot);
+    trackedAttachments.clear();
 
     setupVisualBindings(
       presentationPivot,
       rebindOpts.clips ?? [],
-      rebindOpts.contract ?? options.contract,
+      rebindOpts.contract === undefined ? options.contract : rebindOpts.contract,
       rebindOpts.clipMap ?? options.clipMap,
       rebindOpts.socketOptions ?? options.socketOptions,
     );
@@ -1519,8 +1544,7 @@ export function createCharacterAnimationController(
     for (const { wrapped, entry } of preserved) {
       if (socketResolver.getSocket(entry.socketName)) {
         entry.inner = socketResolver.attachToSocket(entry.socketName, entry.object, entry.localGrip);
-      } else {
-        trackedAttachments.delete(wrapped);
+        trackedAttachments.set(wrapped, entry);
       }
     }
 
@@ -1532,9 +1556,15 @@ export function createCharacterAnimationController(
   };
 
   const reset = (): void => {
+    if (disposed || resetting) return;
+    resetting = true;
+    actionGeneration += 1;
+    try {
+      closeCurrentActionIfActive("reset", currentSimTick());
+    } finally {
+      resetting = false;
+    }
     if (disposed) return;
-    const currentTick = lastSimTick ?? 0;
-    closeCurrentActionIfActive("reset", currentTick);
     koHeld = false;
     koActionId = null;
     locomotionSpeed = 0;
@@ -1573,18 +1603,17 @@ export function createCharacterAnimationController(
     restoreProceduralRigBones();
     resetPresentationPivot();
 
-    if (wrappedChildrenMode) {
-      for (const child of wrappedChildrenList) {
-        if (child.parent === presentationPivot) {
-          simulationRoot.add(child);
-        }
-      }
-      presentationPivot.removeFromParent();
-      wrappedChildrenList = [];
-    } else if (!createdWrapperSimRoot && activeVisualRoot.parent === presentationPivot) {
-      simulationRoot.add(activeVisualRoot);
-      presentationPivot.removeFromParent();
+    controlledVisuals.delete(activeVisualRoot);
+    if (ownsVisualClone) releaseClonedSkeletons(activeVisualRoot);
+    if (!wrappedChildrenMode && activeVisualRoot.parent === presentationPivot) {
+      if (originalVisualParent && !ownsVisualClone) originalVisualParent.add(activeVisualRoot);
+      else activeVisualRoot.removeFromParent();
     }
+    for (const child of wrappedChildrenList) {
+      if (!child.parent || child.parent === presentationPivot) simulationRoot.add(child);
+    }
+    wrappedChildrenList = [];
+    presentationPivot.removeFromParent();
   };
 
   // Initialize neutral presentation cleanly

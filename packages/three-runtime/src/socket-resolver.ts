@@ -100,6 +100,8 @@ export interface ActorSocketResolver {
 }
 
 const AUTHOR_SOCKET_PREFIX_RE = /^(?:Socket|Mount|Anchor)[_.-]+/i;
+const actorResolvers = new WeakMap<THREE.Object3D, ActorSocketResolver>();
+const attachmentOwners = new WeakMap<THREE.Object3D, SocketAttachmentHandle>();
 
 const SOCKET_ALIAS_TO_STANDARD: Readonly<Record<string, StandardActorSocketName>> = {
   // rightHand
@@ -268,10 +270,10 @@ export function normalizeActorSocketName(name: string): StandardActorSocketName 
   if ((STANDARD_ACTOR_SOCKETS as readonly string[]).includes(trimmed)) {
     return trimmed as StandardActorSocketName;
   }
-  const direct = SOCKET_ALIAS_TO_STANDARD[trimmed.toLowerCase().replace(/[^a-z0-9]+/g, "")];
-  if (direct) return direct;
+  const token = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (Object.hasOwn(SOCKET_ALIAS_TO_STANDARD, token)) return SOCKET_ALIAS_TO_STANDARD[token]!;
   const cleaned = cleanToken(trimmed);
-  return SOCKET_ALIAS_TO_STANDARD[cleaned] ?? null;
+  return Object.hasOwn(SOCKET_ALIAS_TO_STANDARD, cleaned) ? SOCKET_ALIAS_TO_STANDARD[cleaned]! : null;
 }
 
 function applyGripTransform(target: THREE.Object3D, grip?: SocketGripTransform): void {
@@ -308,12 +310,12 @@ function applyGripTransform(target: THREE.Object3D, grip?: SocketGripTransform):
 }
 
 function resolveLocalLeftAxis(options: ResolveActorSocketsOptions): THREE.Vector3 {
-  if (options.localLeftAxis) {
+  const axis = options.localLeftAxis ?? options.contract?.localLeftAxis;
+  if (axis) {
     const v =
-      options.localLeftAxis instanceof THREE.Vector3
-        ? options.localLeftAxis.clone()
-        : new THREE.Vector3(options.localLeftAxis[0], options.localLeftAxis[1], options.localLeftAxis[2]);
-    if (v.lengthSq() > 1e-8) return v.normalize();
+      axis instanceof THREE.Vector3 ? axis.clone() : new THREE.Vector3(...axis);
+    const lengthSq = v.lengthSq();
+    if (Number.isFinite(lengthSq) && lengthSq > 1e-8) return v.normalize();
   }
   // glTF + Three.js right-handed Y-up, +Z forward => up(0,1,0) x forward(0,0,1) = (+1,0,0) character LEFT.
   const left = new THREE.Vector3(1, 0, 0);
@@ -324,15 +326,6 @@ function resolveLocalLeftAxis(options: ResolveActorSocketsOptions): THREE.Vector
   return left;
 }
 
-function shouldIgnoreForRestBounds(obj: THREE.Object3D): boolean {
-  let cur: THREE.Object3D | null = obj;
-  while (cur) {
-    if (cur.userData?.ignoreBounds === true || cur.visible === false) return true;
-    cur = cur.parent;
-  }
-  return false;
-}
-
 /**
  * Compute normalized rest/fitted AABB in `root`'s local coordinate space ONCE (never per-frame,
  * never calling SkinnedMesh.computeBoundingBox on animated bone poses).
@@ -341,33 +334,31 @@ function computeRestLocalBounds(
   root: THREE.Object3D,
   contract?: ActorContractWithSocketMap | null,
 ): ResolvedSocketBounds {
-  root.updateWorldMatrix(true, true);
-  const rootInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
-  const toLocal = new THREE.Matrix4();
   const v = new THREE.Vector3();
   const min = new THREE.Vector3(Infinity, Infinity, Infinity);
   const max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
   let found = false;
 
-  root.traverse((obj) => {
+  const visit = (obj: THREE.Object3D, toLocal: THREE.Matrix4): void => {
+    if (obj.userData.ignoreBounds === true || !obj.visible) return;
     const mesh = obj as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.geometry) return;
-    if (shouldIgnoreForRestBounds(obj)) return;
-    const pos = mesh.geometry.getAttribute("position");
-    if (!pos || pos.count === 0) return;
-
-    toLocal.multiplyMatrices(rootInv, mesh.matrixWorld);
-    const step = pos.count > 20_000 ? Math.ceil(pos.count / 10_000) : 1;
-    for (let i = 0; i < pos.count; i += step) {
-      v.fromBufferAttribute(pos, i);
-      if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) continue;
-      v.applyMatrix4(toLocal);
-      if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) continue;
-      min.min(v);
-      max.max(v);
-      found = true;
+    const pos = mesh.isMesh ? mesh.geometry.getAttribute("position") : undefined;
+    if (pos) {
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(toLocal);
+        if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) continue;
+        min.min(v);
+        max.max(v);
+        found = true;
+      }
     }
-  });
+    const childToLocal = new THREE.Matrix4();
+    for (const child of obj.children) {
+      if (child.matrixAutoUpdate) child.updateMatrix();
+      visit(child, childToLocal.multiplyMatrices(toLocal, child.matrix));
+    }
+  };
+  visit(root, new THREE.Matrix4());
 
   if (found && Number.isFinite(min.x) && Number.isFinite(max.x)) {
     const sx = Math.max(0.15, max.x - min.x);
@@ -393,25 +384,23 @@ function computeRestLocalBounds(
 }
 
 function collectNodes(root: THREE.Object3D): {
-  all: THREE.Object3D[];
   byExactName: Map<string, THREE.Object3D[]>;
   authorNodes: THREE.Object3D[];
   bones: THREE.Object3D[];
   nonMeshRigNodes: THREE.Object3D[];
 } {
-  const all: THREE.Object3D[] = [];
   const byExactName = new Map<string, THREE.Object3D[]>();
   const authorNodes: THREE.Object3D[] = [];
   const bones: THREE.Object3D[] = [];
   const nonMeshRigNodes: THREE.Object3D[] = [];
 
-  root.traverse((obj) => {
-    all.push(obj);
+  function visit(obj: THREE.Object3D): void {
+    if (obj.userData.pmResolverSocket || (obj !== root && attachmentOwners.has(obj))) return;
     if (obj.name) {
       const list = byExactName.get(obj.name);
       if (list) list.push(obj);
       else byExactName.set(obj.name, [obj]);
-      if (AUTHOR_SOCKET_PREFIX_RE.test(obj.name)) {
+      if (AUTHOR_SOCKET_PREFIX_RE.test(obj.name.slice(obj.name.lastIndexOf(":") + 1))) {
         authorNodes.push(obj);
       }
     }
@@ -420,9 +409,11 @@ function collectNodes(root: THREE.Object3D): {
     } else if (obj !== root && !(obj as THREE.Mesh).isMesh && obj.name && !obj.userData?.pmResolverSocket) {
       nonMeshRigNodes.push(obj);
     }
-  });
+    for (const child of obj.children) visit(child);
+  }
+  visit(root);
 
-  return { all, byExactName, authorNodes, bones, nonMeshRigNodes };
+  return { byExactName, authorNodes, bones, nonMeshRigNodes };
 }
 
 function findUniqueByExactName(
@@ -523,7 +514,8 @@ function createOwnedAnchor(name: string, parent: THREE.Object3D, localPos?: THRE
 }
 
 /**
- * Unified bone & anchor socket resolver for any 3D actor (rigged GLB, articulated procedural rig, or static mesh).
+ * Unified bone and anchor socket resolver for a rigged or static actor. Each root reuses its resolved
+ * sockets until disposal. Dispose the existing resolver before recalibrating the root with new options.
  *
  * Resolution priority per canonical socket (`rightHand`, `leftHand`, `chest`, `head`, `leftFoot`, `rightFoot`):
  *   1. Explicit `options.explicitSockets` / `options.socketMap` / `contract.socketMap` or author `Socket_*` / `Mount_*` / `Anchor_*` nodes;
@@ -534,264 +526,67 @@ export function resolveActorSockets(
   root: THREE.Object3D,
   options: ResolveActorSocketsOptions = {},
 ): ActorSocketResolver {
+  const previous = actorResolvers.get(root);
+  if (previous) return previous;
   const restBounds = computeRestLocalBounds(root, options.contract);
   const leftAxis = resolveLocalLeftAxis(options);
   const nodes = collectNodes(root);
-
-  // Merge explicit socketMap (options overrides contract).
-  const mergedSocketMap = new Map<StandardActorSocketName | string, string>();
-  for (const sourceMap of [options.contract?.socketMap, options.socketMap]) {
-    if (!sourceMap) continue;
-    for (const [rawKey, rawNodeName] of Object.entries(sourceMap)) {
-      if (typeof rawNodeName !== "string" || !rawNodeName.trim()) continue;
-      const canonical = normalizeActorSocketName(rawKey) ?? rawKey.trim();
-      mergedSocketMap.set(canonical, rawNodeName.trim());
+  const socketKey = (raw: string) => normalizeActorSocketName(raw) ?? raw.trim();
+  const mappedNames = new Map<string, string>();
+  for (const map of [options.contract?.socketMap, options.socketMap]) {
+    for (const [key, name] of Object.entries(map ?? {})) {
+      if (typeof name === "string" && name.trim()) mappedNames.set(socketKey(key), name.trim());
     }
   }
-
-  const explicitObjMap = new Map<StandardActorSocketName | string, THREE.Object3D>();
-  if (options.explicitSockets) {
-    for (const [rawKey, obj] of Object.entries(options.explicitSockets)) {
-      if (!obj) continue;
-      const canonical = normalizeActorSocketName(rawKey) ?? rawKey.trim();
-      explicitObjMap.set(canonical, obj);
-    }
-  }
-
-  // Group author Socket_/Mount_/Anchor_ nodes by normalized standard socket + exact name.
-  const authorByStandard = new Map<StandardActorSocketName, THREE.Object3D[]>();
-  const customAuthorNodes = new Map<string, THREE.Object3D>();
-  for (const node of nodes.authorNodes) {
-    customAuthorNodes.set(node.name, node);
-    const std = normalizeActorSocketName(node.name);
-    if (std) {
-      const list = authorByStandard.get(std);
-      if (list) list.push(node);
-      else authorByStandard.set(std, [node]);
-    }
-  }
-
-  const offsetMap = new Map<string, SocketGripTransform>();
-  if (options.socketOffsets) {
-    for (const [rawKey, grip] of Object.entries(options.socketOffsets)) {
-      if (!grip) continue;
-      const canonical = normalizeActorSocketName(rawKey) ?? rawKey.trim();
-      offsetMap.set(canonical, grip);
-    }
-  }
-
+  const explicit = new Map(Object.entries(options.explicitSockets ?? {}).map(([key, node]) => [socketKey(key), node]));
+  const offsets = new Map(Object.entries(options.socketOffsets ?? {}).map(([key, transform]) => [socketKey(key), transform]));
   const entries = new Map<string, ResolvedSocketEntry>();
-  const standardSockets = {} as Record<StandardActorSocketName, THREE.Object3D>;
-  const ownedAnchors: THREE.Object3D[] = [];
-
-  for (const socketName of STANDARD_ACTOR_SOCKETS) {
-    let resolved: ResolvedSocketEntry | null = null;
-
-    // Priority 1a: explicit Object3D override
-    const directObj = explicitObjMap.get(socketName);
-    if (directObj) {
-      const grip = offsetMap.get(socketName);
-      if (grip) {
-        const anchor = createOwnedAnchor(socketName, directObj);
-        applyGripTransform(anchor, grip);
-        ownedAnchors.push(anchor);
-        resolved = {
-          name: socketName,
-          node: anchor,
-          parentNode: directObj,
-          source: "socket-map",
-          matchedNodeName: directObj.name || null,
-          ownedByResolver: true,
-        };
-      } else {
-        resolved = {
-          name: socketName,
-          node: directObj,
-          parentNode: directObj.parent ?? root,
-          source: "socket-map",
-          matchedNodeName: directObj.name || null,
-          ownedByResolver: false,
-        };
-      }
+  const ownedAnchors: THREE.Group[] = [];
+  const register = (name: string, target: THREE.Object3D, source: SocketResolutionSource, position?: THREE.Vector3): THREE.Object3D => {
+    const grip = offsets.get(name);
+    const ownedByResolver = source === "bone" || source === "aabb-anchor" || !!grip;
+    const node = ownedByResolver ? createOwnedAnchor(name, target) : target;
+    if (ownedByResolver) {
+      applyGripTransform(node, grip);
+      if (position) node.position.add(position);
+      ownedAnchors.push(node as THREE.Group);
     }
-
-    // Priority 1b: explicit socketMap node name
-    if (!resolved) {
-      const mappedNodeName = mergedSocketMap.get(socketName);
-      if (mappedNodeName) {
-        const matched = findUniqueByExactName(nodes.byExactName, mappedNodeName);
-        if (matched) {
-          const grip = offsetMap.get(socketName);
-          if (grip) {
-            const anchor = createOwnedAnchor(socketName, matched);
-            applyGripTransform(anchor, grip);
-            ownedAnchors.push(anchor);
-            resolved = {
-              name: socketName,
-              node: anchor,
-              parentNode: matched,
-              source: "socket-map",
-              matchedNodeName: matched.name,
-              ownedByResolver: true,
-            };
-          } else {
-            resolved = {
-              name: socketName,
-              node: matched,
-              parentNode: matched.parent ?? root,
-              source: "socket-map",
-              matchedNodeName: matched.name,
-              ownedByResolver: false,
-            };
-          }
-        }
-      }
-    }
-
-    // Priority 1c: explicit author Socket_ / Mount_ / Anchor_ nodes
-    if (!resolved) {
-      const authorCandidates = authorByStandard.get(socketName);
-      if (authorCandidates && authorCandidates.length > 0) {
-        // Prefer exact canonical suffix (e.g., Socket_RightHand) before alias (e.g., Anchor_Hand_R).
-        const preferred =
-          authorCandidates.length === 1
-            ? authorCandidates[0]!
-            : authorCandidates.find((n) => cleanToken(n.name) === socketName.toLowerCase()) ??
-              authorCandidates.find((n) => /^Socket_/i.test(n.name)) ??
-              authorCandidates[0]!;
-        const grip = offsetMap.get(socketName);
-        if (grip) {
-          const anchor = createOwnedAnchor(socketName, preferred);
-          applyGripTransform(anchor, grip);
-          ownedAnchors.push(anchor);
-          resolved = {
-            name: socketName,
-            node: anchor,
-            parentNode: preferred,
-            source: "author-node",
-            matchedNodeName: preferred.name,
-            ownedByResolver: true,
-          };
-        } else {
-          resolved = {
-            name: socketName,
-            node: preferred,
-            parentNode: preferred.parent ?? root,
-            source: "author-node",
-            matchedNodeName: preferred.name,
-            ownedByResolver: false,
-          };
-        }
-      }
-    }
-
-    // Priority 2: Unique bone node matched from contract.boneMap or standard humanoid bone aliases
-    if (!resolved) {
-      let matchedBone: THREE.Object3D | null = null;
-      const boneMap = options.contract?.boneMap;
-      if (boneMap) {
-        for (const key of CONTRACT_BONE_KEYS[socketName]) {
-          const rawName = (boneMap as Record<string, string | undefined>)[key];
-          if (!rawName) continue;
-          const unique = findUniqueByExactName(nodes.byExactName, rawName);
-          if (unique) {
-            matchedBone = unique;
-            break;
-          }
-        }
-      }
-      if (!matchedBone) {
-        const tiers = BONE_ALIAS_TIERS[socketName];
-        matchedBone =
-          findUniqueBoneByAliases(nodes.bones, tiers) ??
-          findUniqueBoneByAliases(nodes.nonMeshRigNodes, tiers);
-      }
-      if (matchedBone) {
-        const anchor = createOwnedAnchor(socketName, matchedBone);
-        applyGripTransform(anchor, offsetMap.get(socketName));
-        ownedAnchors.push(anchor);
-        resolved = {
-          name: socketName,
-          node: anchor,
-          parentNode: matchedBone,
-          source: "bone",
-          matchedNodeName: matchedBone.name || null,
-          ownedByResolver: true,
-        };
-      }
-    }
-
-    // Priority 3: Computed fixed anchor node placed ONCE from normalized rest/fitted local AABB
-    if (!resolved) {
-      const localPos = computeAabbAnchorPosition(socketName, restBounds, leftAxis);
-      const anchor = createOwnedAnchor(socketName, root, localPos);
-      const grip = offsetMap.get(socketName);
-      if (grip) {
-        if (grip.position) {
-          const offsetVec =
-            grip.position instanceof THREE.Vector3
-              ? grip.position
-              : new THREE.Vector3(grip.position[0], grip.position[1], grip.position[2]);
-          anchor.position.add(offsetVec);
-        }
-        applyGripTransform(anchor, {
-          ...(grip.rotation ? { rotation: grip.rotation } : {}),
-          ...(grip.quaternion ? { quaternion: grip.quaternion } : {}),
-          ...(grip.scale !== undefined ? { scale: grip.scale } : {}),
-        });
-      }
-      ownedAnchors.push(anchor);
-      resolved = {
-        name: socketName,
-        node: anchor,
-        parentNode: root,
-        source: "aabb-anchor",
-        matchedNodeName: null,
-        ownedByResolver: true,
-      };
-    }
-
-    entries.set(socketName, resolved);
-    standardSockets[socketName] = resolved.node;
-  }
-
-  // Also register any non-standard custom author sockets or custom socketMap entries.
-  for (const [name, node] of customAuthorNodes.entries()) {
-    if (!entries.has(name)) {
-      entries.set(name, {
-        name,
-        node,
-        parentNode: node.parent ?? root,
-        source: "author-node",
-        matchedNodeName: node.name,
-        ownedByResolver: false,
-      });
-    }
-  }
-  for (const [key, nodeName] of mergedSocketMap.entries()) {
-    if (entries.has(key)) continue;
-    const matched = findUniqueByExactName(nodes.byExactName, nodeName);
-    if (matched) {
-      entries.set(key, {
-        name: key,
-        node: matched,
-        parentNode: matched.parent ?? root,
-        source: "socket-map",
-        matchedNodeName: matched.name,
-        ownedByResolver: false,
-      });
-    }
-  }
-  for (const [key, obj] of explicitObjMap.entries()) {
-    if (entries.has(key)) continue;
-    entries.set(key, {
-      name: key,
-      node: obj,
-      parentNode: obj.parent ?? root,
-      source: "socket-map",
-      matchedNodeName: obj.name || null,
-      ownedByResolver: false,
+    entries.set(name, {
+      name, node, source, ownedByResolver,
+      parentNode: ownedByResolver ? target : (target.parent ?? root),
+      matchedNodeName: source !== "aabb-anchor" ? target.name || null : null,
     });
+    return node;
+  };
+  const mappedSocket = (name: string) => explicit.get(name) ??
+    findUniqueByExactName(nodes.byExactName, mappedNames.get(name) ?? "");
+  const findBone = (name: StandardActorSocketName): THREE.Object3D | null => {
+    const map = options.contract?.boneMap as Record<string, string | undefined> | undefined;
+    for (const key of CONTRACT_BONE_KEYS[name]) {
+      const match = findUniqueByExactName(nodes.byExactName, map?.[key] ?? "");
+      if (match) return match;
+    }
+    return findUniqueBoneByAliases(nodes.bones.length ? nodes.bones : nodes.nonMeshRigNodes, BONE_ALIAS_TIERS[name]);
+  };
+  const standardSockets = {} as Record<StandardActorSocketName, THREE.Object3D>;
+  for (const name of STANDARD_ACTOR_SOCKETS) {
+    const mapped = mappedSocket(name);
+    const authors = nodes.authorNodes.filter((node) => normalizeActorSocketName(node.name) === name);
+    const canonical = authors.filter((node) => cleanToken(node.name) === name.toLowerCase());
+    const preferred = canonical.length ? canonical : authors;
+    const author = preferred.length === 1 ? preferred[0] : undefined;
+    const bone = mapped || author ? null : findBone(name);
+    standardSockets[name] = mapped ? register(name, mapped, "socket-map")
+      : author ? register(name, author, "author-node")
+      : bone ? register(name, bone, "bone")
+      : register(name, root, "aabb-anchor", computeAabbAnchorPosition(name, restBounds, leftAxis));
+  }
+  for (const name of new Set([...mappedNames.keys(), ...explicit.keys(), ...nodes.authorNodes.map((node) => node.name)])) {
+    if (!name || entries.has(name)) continue;
+    const mapped = mappedSocket(name);
+    const author = findUniqueByExactName(nodes.byExactName, name);
+    if (mapped) register(name, mapped, "socket-map");
+    else if (author && nodes.authorNodes.includes(author)) register(name, author, "author-node");
   }
 
   root.updateWorldMatrix(true, true);
@@ -801,10 +596,7 @@ export function resolveActorSockets(
 
   const lookupEntry = (name: ActorSocketName): ResolvedSocketEntry | null => {
     if (disposed || typeof name !== "string") return null;
-    const direct = entries.get(name);
-    if (direct) return direct;
-    const canonical = normalizeActorSocketName(name);
-    return canonical ? (entries.get(canonical) ?? null) : null;
+    return entries.get(socketKey(name)) ?? null;
   };
 
   const getSocket = (name: ActorSocketName): THREE.Object3D | null => lookupEntry(name)?.node ?? null;
@@ -824,13 +616,17 @@ export function resolveActorSockets(
       throw new Error(`Unknown actor socket: "${String(name)}"`);
     }
     const socket = entry.node;
+    for (let ancestor: THREE.Object3D | null = socket; ancestor; ancestor = ancestor.parent) {
+      if (ancestor === object) throw new Error("Socket attachment would create a scene hierarchy cycle");
+    }
+    attachmentOwners.get(object)?.detach();
     object.removeFromParent();
     object.position.set(0, 0, 0);
     object.rotation.set(0, 0, 0);
     object.scale.set(1, 1, 1);
     applyGripTransform(object, localGrip);
     socket.add(object);
-    root.updateWorldMatrix(true, true);
+    object.updateWorldMatrix(true, true);
 
     let isAttached = true;
     const handle: SocketAttachmentHandle = {
@@ -844,12 +640,15 @@ export function resolveActorSockets(
         if (!isAttached) return;
         isAttached = false;
         activeAttachments.delete(handle);
+        if (attachmentOwners.get(object) !== handle) return;
+        attachmentOwners.delete(object);
         if (object.parent === socket) {
           socket.remove(object);
         }
       },
     };
     activeAttachments.add(handle);
+    attachmentOwners.set(object, handle);
     return handle;
   };
 
@@ -885,15 +684,17 @@ export function resolveActorSockets(
     if (disposed) return;
     detachAll();
     disposed = true;
+    actorResolvers.delete(root);
     for (const anchor of ownedAnchors) {
-      anchor.removeFromParent();
+      anchor.clear().removeFromParent();
     }
     ownedAnchors.length = 0;
+    entries.clear();
   };
 
-  return {
+  const resolver: ActorSocketResolver = {
     root,
-    sockets: Object.freeze({ ...standardSockets }),
+    sockets: Object.freeze(standardSockets),
     entries,
     restBounds,
     getSocket,
@@ -904,6 +705,8 @@ export function resolveActorSockets(
     detachAll,
     dispose,
   };
+  actorResolvers.set(root, resolver);
+  return resolver;
 }
 
 function isActorSocketResolver(value: ActorSocketResolver | THREE.Object3D): value is ActorSocketResolver {

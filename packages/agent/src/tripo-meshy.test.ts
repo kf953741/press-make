@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
+import { encodePngRgba, MediaJobJournal, readGlbDocument } from "@pressmake/core";
+import { buildAnimatedSkinnedHumanoidGlb } from "../../core/dist/humanoid-glb.fixture.js";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   DEFAULT_MESHY_BASE_URL,
@@ -36,6 +37,20 @@ function makeTinyGlb(payloadBytes = 32): Buffer {
   header.writeUInt32LE(12 + payloadBytes, 8);
   const body = Buffer.alloc(payloadBytes, 0x20);
   return Buffer.concat([header, body]);
+}
+
+function makeAnimatedGlb(names: readonly string[]): Buffer {
+  const source = buildAnimatedSkinnedHumanoidGlb();
+  const { doc } = readGlbDocument(source);
+  const clips = doc.animations as Array<Record<string, unknown>>;
+  doc.animations = names.map((name, i) => ({ ...clips[i % clips.length], name }));
+  const json = Buffer.from(JSON.stringify(doc));
+  const padding = Buffer.alloc((4 - json.length % 4) % 4, 0x20);
+  const binChunk = source.subarray(20 + source.readUInt32LE(12));
+  const header = Buffer.from(source.subarray(0, 20));
+  header.writeUInt32LE(json.length + padding.length, 12);
+  header.writeUInt32LE(20 + json.length + padding.length + binChunk.length, 8);
+  return Buffer.concat([header, json, padding, binChunk]);
 }
 
 function makeTinyPngBase64(): string {
@@ -463,6 +478,15 @@ describe("downloadModel3dArtifact security & validation", () => {
         "http://cdn.evil.example/model.glb",
       ),
     ).rejects.toThrow(/HTTPS/i);
+  });
+
+  it("refuses an artifact URL that contains the configured API key", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const apiKey = "fixture-account-key-not-a-credential";
+    const url = new URL("https://cdn.example.com/character.glb");
+    url.searchParams.set("credential", apiKey);
+    await expect(downloadModel3dArtifact({ apiKey, fetchImpl }, url.href)).rejects.toThrow(/provider credentials/);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("rejects non-GLB payloads and enforces maxBytes cap", async () => {
@@ -1054,43 +1078,34 @@ it("allows raw 3D GLB downloads up to 100 MiB and rejects responses above 100 Mi
 describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID recovery", () => {
   it("runs Meshy v2 multi-clip rigging + animation (up to 10 action_ids -> single animation_glb_url + explicit slot->clip map) and rejects >10 actions", async () => {
     expect(MESHY_V2_MAX_ANIMATION_ACTIONS).toBe(10);
-    const multiClipGlb = makeTinyGlb(64);
+    const multiClipGlb = makeAnimatedGlb([
+      "Idle_Combat", "Walk_Fwd", "Run_Sprint", "Light_Jab", "Heavy_Cleave", "Special_Spin", "Hit_React", "KO_Knockdown",
+    ]);
     const submittedAnimationBodies: unknown[] = [];
+    let download = multiClipGlb;
 
     const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
       const url = String(input);
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
       if (url === "https://api.meshy.ai/openapi/v2/rigging" && init?.method === "POST") {
         expect(body).toEqual({ input_task_id: "m-ref-100" });
-        return jsonResponse({ result: "m-v2-rig-100" });
+        return jsonResponse({ id: "m-v2-rig-100", type: "rig", status: "PENDING" });
       }
-      if (url === "https://api.meshy.ai/openapi/v2/rigging/m-v2-rig-100") {
-        return jsonResponse({ status: "SUCCEEDED", result: { rigged_character_glb_url: "https://cdn.meshy.ai/tpose.glb" } });
+      if (url === "https://api.meshy.ai/openapi/v2/tasks/m-v2-rig-100") {
+        return jsonResponse({ status: "SUCCEEDED", output: { rigged_character_glb_url: "https://cdn.meshy.ai/tpose.glb" } });
       }
       if (url === "https://api.meshy.ai/openapi/v2/animations" && init?.method === "POST") {
         submittedAnimationBodies.push(body);
-        return jsonResponse({ result: "m-v2-anim-100" });
+        return jsonResponse({ id: "m-v2-anim-100", type: "animate", status: "PENDING" });
       }
-      if (url === "https://api.meshy.ai/openapi/v2/animations/m-v2-anim-100") {
+      if (url === "https://api.meshy.ai/openapi/v2/tasks/m-v2-anim-100") {
         return jsonResponse({
           status: "SUCCEEDED",
-          result: {
-            animation_glb_url: "https://cdn.meshy.ai/fighter-multi-clip.glb",
-            clip_names: {
-              "0": "Idle_Combat",
-              "30": "Walk_Fwd",
-              "16": "Run_Sprint",
-              "4": "Light_Jab",
-              "92": "Heavy_Cleave",
-              "106": "Special_Spin",
-              "7": "Hit_React",
-              "8": "KO_Knockdown",
-            },
-          },
+          output: { animation_glb_url: "https://cdn.meshy.ai/fighter-multi-clip.glb" },
         });
       }
       if (url === "https://cdn.meshy.ai/fighter-multi-clip.glb") {
-        return new Response(new Uint8Array(multiClipGlb), { status: 200 });
+        return new Response(new Uint8Array(download), { status: 200 });
       }
       throw new Error(`Unexpected Meshy v2 URL: ${url}`);
     });
@@ -1130,6 +1145,14 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
     });
     expect(Buffer.from(res.artifact!.bytes)).toEqual(multiClipGlb);
 
+    download = makeAnimatedGlb(["Idle_Combat"]);
+    const missingClips = await rigMeshyModel3dTask(
+      { protocol: "meshy-3d", apiKey: "msy_v2_key", fetchImpl },
+      "refine:m-ref-100",
+      { animationActions: fighterActions, sleepImpl: async () => {} },
+    );
+    expect(missingClips).toMatchObject({ rigged: false, rigFallbackReason: expect.stringContaining("requested clips") });
+
     // >10 unique action_ids rejected BEFORE making any remote POST
     const overLimitFetch = vi.fn<typeof fetch>();
     const tooMany = await rigMeshyModel3dTask(
@@ -1148,7 +1171,7 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
 
   it("runs Tripo v3 multi-animations in-place batch (max 5 clips, single GLB, no separate mesh stitching)", async () => {
     expect(TRIPO_V3_MAX_ANIMATION_ACTIONS).toBe(5);
-    const tripoBatchGlb = makeTinyGlb(72);
+    const tripoBatchGlb = makeAnimatedGlb(["Tripo_Idle", "Tripo_Walk", "Tripo_Run", "Tripo_Slash", "Tripo_KO"]);
     const retargetBodies: unknown[] = [];
 
     const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
@@ -1239,7 +1262,7 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
   it("persists checkTaskId, rigTaskId, animationTaskId, hashes, and resumes by task ID without double charges after disconnects", async () => {
     const journal = new MediaJobJournal(":memory:");
     const baseGlb = makeTinyGlb(40);
-    const animGlb = makeTinyGlb(80);
+    const animGlb = makeAnimatedGlb(["Idle_Dur", "Jab_Dur"]);
     const baseHash = sha256Hex(baseGlb);
     const animHash = sha256Hex(animGlb);
     const saved = new Map<string, Uint8Array>();
@@ -1264,21 +1287,21 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
         rigPostCount += 1;
         return jsonResponse({ result: "m-rig-dur" });
       }
-      if (url === "https://api.meshy.ai/openapi/v2/rigging/m-rig-dur") {
-        return jsonResponse({ status: "SUCCEEDED", result: { rigged_character_glb_url: "https://cdn.meshy.ai/rig-dur.glb" } });
+      if (url === "https://api.meshy.ai/openapi/v2/tasks/m-rig-dur") {
+        return jsonResponse({ status: "SUCCEEDED", output: { rigged_character_glb_url: "https://cdn.meshy.ai/rig-dur.glb" } });
       }
       if (url === "https://api.meshy.ai/openapi/v2/animations" && method === "POST") {
         animPostCount += 1;
         return jsonResponse({ result: "m-anim-dur" });
       }
-      if (url === "https://api.meshy.ai/openapi/v2/animations/m-anim-dur") {
+      if (url === "https://api.meshy.ai/openapi/v2/tasks/m-anim-dur") {
         if (failFirstAnimPoll) {
           failFirstAnimPoll = false;
           throw new Error("socket hang up network timeout");
         }
         return jsonResponse({
           status: "SUCCEEDED",
-          result: {
+          output: {
             animation_glb_url: "https://cdn.meshy.ai/anim-dur.glb",
             clip_names: { "0": "Idle_Dur", "4": "Jab_Dur" },
           },
@@ -1382,7 +1405,7 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
   it("resumes Tripo v3 multi-stage checkTaskId -> rigTaskId -> animationTaskId across disconnects with 1 POST per stage", async () => {
     const journal = new MediaJobJournal(":memory:");
     const baseGlb = makeTinyGlb(36);
-    const animGlb = makeTinyGlb(88);
+    const animGlb = makeAnimatedGlb(["Idle_Clip", "Slash_Clip"]);
     const baseHash = sha256Hex(baseGlb);
     const animHash = sha256Hex(animGlb);
 
@@ -1490,8 +1513,68 @@ describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID rec
         expect(resumed.outcome.rigSettledResultHash).toBe(animHash);
         expect(resumed.outcome.animationClipMap).toEqual({ idle: "Idle_Clip", light: "Slash_Clip" });
       }
+
+      const persistArtifact = vi.fn(async () => "assets/models/recovered.glb");
+      const recovered = await resumeModel3dWithJournal({ journal, persistArtifact }, first.job.jobId, config);
+      expect(recovered.reused).toBe(true);
+      expect(recovered.contentHash).toBe(animHash);
+      expect(persistArtifact).toHaveBeenCalledTimes(1);
+      expect([checkPosts, rigPosts, retargetPosts]).toEqual([1, 1, 1]);
     } finally {
       journal.close();
     }
+  });
+
+  it.each(["meshy-animation", "tripo-rig"] as const)("preserves the base GLB when the %s POST response is lost", async (scenario) => {
+    const journal = new InMemoryMediaJobJournal();
+    const base = makeTinyGlb();
+    const posts: string[] = [];
+    const secret = "opaque-diagnostic-fixture";
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "POST") posts.push(url.pathname);
+      if (url.hostname === "cdn.example.com") {
+        expect(new Headers(init?.headers).has("authorization")).toBe(false);
+        return new Response(new Uint8Array(base));
+      }
+      if (scenario === "meshy-animation") {
+        if (url.pathname === "/openapi/v2/text-to-3d") return jsonResponse({ result: "mesh-base" });
+        if (url.pathname === "/openapi/v2/text-to-3d/mesh-base") {
+          return jsonResponse({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.example.com/base.glb" } });
+        }
+        if (url.pathname === "/openapi/v2/rigging") return jsonResponse({ id: "rig-known" });
+        if (url.pathname === "/openapi/v2/tasks/rig-known") return jsonResponse({ status: "SUCCEEDED" });
+        if (url.pathname === "/openapi/v2/animations") throw new Error("network disconnected " + secret);
+      } else {
+        if (url.pathname === "/v3/generation/text-to-model") return jsonResponse({ code: 0, data: { task_id: "tripo-base" } });
+        if (url.pathname === "/v3/tasks/tripo-base") {
+          return jsonResponse({ code: 0, data: { status: "success", output: { model_url: "https://cdn.example.com/base.glb" } } });
+        }
+        if (url.pathname === "/v3/animations/rig-check") return jsonResponse({ code: 0, data: { task_id: "check-known" } });
+        if (url.pathname === "/v3/tasks/check-known") {
+          return jsonResponse({ code: 0, data: { status: "success", output: { rig_type: "biped", riggable: true } } });
+        }
+        if (url.pathname === "/v3/animations/rig") throw new Error("network disconnected " + secret);
+      }
+      throw new Error("Unexpected mocked provider request");
+    });
+    const config = {
+      protocol: scenario === "meshy-animation" ? "meshy-3d" as const : "tripo-3d" as const,
+      apiKey: "provider-fixture-key", diagnosticSecrets: [secret], fetchImpl,
+    };
+    const first = await generateModel3dWithJournal({
+      projectId: "rig-lost-response", config, journal, meshyRefine: false, skipLocalOptimization: true,
+      request: { idempotencyKey: "fighter", providerAccountId: "default", prompt: "fighter", mode: "text-to-3d",
+        texture: true, pbr: true, rig: true, animationActions: { idle: scenario === "meshy-animation" ? 0 : "preset:idle" } },
+    });
+    expect(first.outcome.outcome).toBe("unknown_outcome");
+    expect(first.job.checkpoint?.rigStage).toBe(scenario === "meshy-animation" ? "animation_submitting" : "rig_submitting");
+    expect(JSON.stringify(first.job)).not.toContain(secret);
+    const initialPosts = [...posts];
+    const resumed = await resumeModel3dWithJournal({ journal, skipLocalOptimization: true }, first.job.jobId, config);
+    expect(resumed.outcome).toMatchObject({ outcome: "completed", rigged: false, rigFallbackReason: expect.stringContaining("interrupted") });
+    expect(resumed.contentHash).toBe(sha256Hex(base));
+    expect(posts).toEqual(initialPosts);
+    expect(posts).toHaveLength(3);
   });
 });

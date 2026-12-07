@@ -7,6 +7,14 @@ import {
   type HumanoidPoseController,
 } from "./rig-ik.js";
 
+export {
+  cloneCharacterVisual,
+  createCharacterAnimationController,
+  type CharacterAnimationController,
+  type CharacterAnimationControllerOptions,
+} from "./character-controller.js";
+export { attachToSocket, getSocket, resolveActorSockets, type ActorSocketResolver } from "./socket-resolver.js";
+
 export type ActorLoadStatus = "loading" | "loaded" | "fallback";
 
 export interface LoadedGlbAsset {
@@ -250,6 +258,14 @@ function validateActorContract(value: unknown): ActorContract {
   }
   if (value.facingYawDeg !== undefined && !finite(value.facingYawDeg)) {
     throw new Error("Invalid actor contract facingYawDeg");
+  }
+  if (value.localLeftAxis !== undefined && (!Array.isArray(value.localLeftAxis) || value.localLeftAxis.length !== 3 ||
+      !value.localLeftAxis.every(finite) || Math.hypot(...value.localLeftAxis) < 1e-4)) {
+    throw new Error("Invalid actor contract localLeftAxis");
+  }
+  if (value.socketMap !== undefined && (!record(value.socketMap) ||
+      !Object.entries(value.socketMap).every(([key, name]) => key.trim() && typeof name === "string" && name.trim()))) {
+    throw new Error("Invalid actor contract socketMap");
   }
   if (value.wheelNodeIndices !== undefined && (!Array.isArray(value.wheelNodeIndices) ||
       !value.wheelNodeIndices.every(index => Number.isSafeInteger(index) && index >= 0) ||

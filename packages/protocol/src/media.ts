@@ -424,7 +424,8 @@ export interface GlbRuntimeIntake {
   readonly profile: GlbRuntimeProfile;
   readonly status: "eligible-for-scene-review" | "source-only";
   readonly issues: readonly ("not-self-contained" | "no-drawable-geometry" | "triangle-budget" | "byte-budget" |
-    "texture-dimension-budget" | "missing-humanoid-rig" | "missing-independent-wheels" | "unverified-compressed-geometry")[];
+    "texture-dimension-budget" | "missing-humanoid-rig" | "missing-independent-wheels" | "unverified-compressed-geometry" |
+    "invalid-skinning" | "unsupported-skinning-influences")[];
   readonly actual: {
     readonly triangles: number;
     readonly bytes: number;
@@ -598,10 +599,13 @@ export const MediaJobCheckpointSchema = z
     rigSettledResultHash: z.string().refine(isValidSha256Hex).optional(),
     rigStage: z
       .enum([
+        "check_submitting",
         "check_submitted",
         "check_completed",
+        "rig_submitting",
         "rig_submitted",
         "rig_completed",
+        "animation_submitting",
         "animation_submitted",
         "animation_completed",
         "settled",

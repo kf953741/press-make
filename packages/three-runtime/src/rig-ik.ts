@@ -72,6 +72,8 @@ export interface ActorContract {
   readonly pivotGrounded: boolean;
   /** Optional yaw rotation in degrees to align the asset's front with local +Z forward. */
   readonly facingYawDeg?: number;
+  /** Leftward axis in the actor's local fitting space. */
+  readonly localLeftAxis?: readonly [number, number, number];
   readonly jointCount: number;
   readonly boneMap: Partial<Record<HumanoidBoneName, string>>;
   readonly socketMap?: Readonly<Partial<Record<string, string>>>;

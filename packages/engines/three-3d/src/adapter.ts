@@ -126,8 +126,6 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/ocean-physics`,
   `${THREE_RUNTIME_PACKAGE}/ocean-surface`,
   `${THREE_RUNTIME_PACKAGE}/actor-loader`,
-  `${THREE_RUNTIME_PACKAGE}/socket-resolver`,
-  `${THREE_RUNTIME_PACKAGE}/character-controller`,
   `${THREE_RUNTIME_PACKAGE}/scene-dressing`,
   `${THREE_RUNTIME_PACKAGE}/arcade-car-physics`,
   `${THREE_RUNTIME_PACKAGE}/street-track`,

@@ -80,7 +80,7 @@ vfx.dispose();
 
 ## 4. Actors, Character Animation Controller, Unified Bone Sockets & Humanoid IK
 
-Import `loadActorWithContract` from the root or `/actor-loader`, `createCharacterAnimationController` / `cloneCharacterVisual` from the root or `/character-controller`, `resolveActorSockets` / `attachToSocket` / `getSocket` from the root or `/socket-resolver`, `createActorAnimationGraph` from the root, and the IK helpers from the root or `/rig`.
+Import `loadActorWithContract`, `createCharacterAnimationController`, `cloneCharacterVisual`, `resolveActorSockets`, `attachToSocket` and `getSocket` from the root or `/actor-loader`. Import `createActorAnimationGraph` from the root and the IK helpers from the root or `/rig`.
 
 ```ts
 loadActorWithContract(opts: LoadActorWithContractOptions): {
