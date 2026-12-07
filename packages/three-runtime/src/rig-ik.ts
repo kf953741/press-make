@@ -74,6 +74,7 @@ export interface ActorContract {
   readonly facingYawDeg?: number;
   readonly jointCount: number;
   readonly boneMap: Partial<Record<HumanoidBoneName, string>>;
+  readonly socketMap?: Readonly<Partial<Record<string, string>>>;
   readonly rigidAttachments?: ReadonlyArray<{ readonly meshName: string; readonly bone: string }>;
   readonly sockets: {
     readonly footLeft: readonly [number, number, number];

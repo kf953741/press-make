@@ -51,6 +51,13 @@ export function assessGlbRuntimeIntake(
   if (profile === "animated-humanoid" && !hasUsableHumanoidRig) issues.push("missing-humanoid-rig");
   if (profile === "articulated-vehicle" && (wheels < 2 || wheels > 8 || wheels % 2 !== 0)) issues.push("missing-independent-wheels");
 
+  const animationReadiness: "clips" | "rigged-no-clips" | "static" =
+    hasUsableHumanoidRig && report.animationCount > 0
+      ? "clips"
+      : hasUsableHumanoidRig
+        ? "rigged-no-clips"
+        : "static";
+
   return {
     profile,
     status: issues.length ? "source-only" : "eligible-for-scene-review",
@@ -60,6 +67,7 @@ export function assessGlbRuntimeIntake(
       mappedHumanoidCoverage: report.humanoidRigCoverage, jointCount: report.jointCount,
       animationClips: report.animationCount, wheelNodes: wheels,
       hasUsableHumanoidRig,
+      animationReadiness,
     },
     budget: { triangles: limit, bytes: maxBytes, ...(tierBudget ? { maxTextureDimension: tierBudget.maxTextureDimension } : {}) },
     sceneReviewRequired: true,

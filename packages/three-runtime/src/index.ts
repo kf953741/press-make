@@ -156,6 +156,50 @@ export {
 } from "./animation-graph.js";
 
 export {
+  STANDARD_ACTOR_SOCKETS,
+  attachToSocket,
+  getSocket,
+  normalizeActorSocketName,
+  resolveActorSockets,
+  type ActorContractWithSocketMap,
+  type ActorSocketName,
+  type ActorSocketResolver,
+  type ResolveActorSocketsOptions,
+  type ResolvedSocketBounds,
+  type ResolvedSocketEntry,
+  type SocketAttachmentHandle,
+  type SocketGripTransform,
+  type SocketResolutionSource,
+  type SocketVec3Like,
+  type StandardActorSocketName,
+} from "./socket-resolver.js";
+
+export {
+  CHARACTER_ANIMATION_SLOTS,
+  DEFAULT_CHARACTER_MOVES,
+  cloneCharacterVisual,
+  createCharacterAnimationController,
+  type CharacterActionKind,
+  type CharacterActionPhase,
+  type CharacterAnimationController,
+  type CharacterAnimationControllerOptions,
+  type CharacterAnimationDiagnostics,
+  type CharacterAnimationMarkerEvent,
+  type CharacterAnimationSource,
+  type CharacterConfirmHitInput,
+  type CharacterLocomotionInput,
+  type CharacterLocomotionState,
+  type CharacterMarkerListener,
+  type CharacterMarkerType,
+  type CharacterMoveMarkerSpec,
+  type CharacterMoveTiming,
+  type CharacterPlayActionInput,
+  type CharacterRebindVisualOptions,
+  type CharacterStateName,
+  type CharacterStepFixedInput,
+} from "./character-controller.js";
+
+export {
   blendAtmosphereStormMood,
   createKitbashDressing,
   createProceduralTextureSet,

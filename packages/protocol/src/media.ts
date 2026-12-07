@@ -366,6 +366,16 @@ export const MusicGenerationResultSchema = z
   .strict();
 export type MusicGenerationResult = z.infer<typeof MusicGenerationResultSchema>;
 
+export const Model3dAnimationActionsSchema = z
+  .record(
+    z.string().trim().min(1).max(64),
+    z.union([z.number().int().min(0).max(100_000), z.string().trim().min(1).max(128)]),
+  )
+  .refine((rec) => Object.keys(rec).length >= 1 && Object.keys(rec).length <= 10, {
+    message: "animationActions must define between 1 and 10 semantic slots",
+  });
+export type Model3dAnimationActions = z.infer<typeof Model3dAnimationActionsSchema>;
+
 export const Model3dGenerationRequestSchema = z
   .object({
     idempotencyKey: z.string().trim().min(1).max(128),
@@ -381,6 +391,9 @@ export const Model3dGenerationRequestSchema = z
     pbr: z.boolean().default(true),
     rig: z.boolean().default(false),
     animationPreset: z.string().trim().min(1).max(128).optional(),
+    animationPresets: z.array(z.string().trim().min(1).max(128)).min(1).max(10).optional(),
+    animationActions: Model3dAnimationActionsSchema.optional(),
+    animationInPlace: z.boolean().optional(),
   })
   .strict();
 export type Model3dGenerationRequest = z.infer<typeof Model3dGenerationRequestSchema>;
@@ -421,6 +434,7 @@ export interface GlbRuntimeIntake {
     readonly animationClips: number;
     readonly wheelNodes: number;
     readonly hasUsableHumanoidRig: boolean;
+    readonly animationReadiness?: "clips" | "rigged-no-clips" | "static";
   };
   readonly budget: { readonly triangles: number; readonly bytes: number; readonly maxTextureDimension?: number };
   /** Import checks do not establish pose, animation quality, camera readability, or achieved FPS. */
@@ -439,6 +453,13 @@ export type Model3dGenerationOutcome =
       rigged?: boolean;
       rigFallbackReason?: string;
       animationPresetApplied?: string;
+      animationClipMap?: Record<string, string>;
+      checkTaskId?: string;
+      rigTaskId?: string;
+      animationTaskId?: string;
+      rigInputGlbHash?: string;
+      rigActionSetFingerprint?: string;
+      rigSettledResultHash?: string;
       exportFallbackReason?: string;
       warning?: string;
     }
@@ -569,6 +590,25 @@ export const MediaJobCheckpointSchema = z
     voxaExportStartedAt: z.string().datetime().optional(),
     voxaExportFallbackReason: z.string().min(1).max(500).optional(),
     falQueueEndpointFingerprint: z.string().refine(isValidSha256Hex).optional(),
+    rigCheckTaskId: z.string().trim().min(1).max(160).optional(),
+    rigTaskId: z.string().trim().min(1).max(160).optional(),
+    animationTaskId: z.string().trim().min(1).max(160).optional(),
+    rigInputGlbHash: z.string().refine(isValidSha256Hex).optional(),
+    rigActionSetFingerprint: z.string().refine(isValidSha256Hex).optional(),
+    rigSettledResultHash: z.string().refine(isValidSha256Hex).optional(),
+    rigStage: z
+      .enum([
+        "check_submitted",
+        "check_completed",
+        "rig_submitted",
+        "rig_completed",
+        "animation_submitted",
+        "animation_completed",
+        "settled",
+        "fallback_base",
+      ])
+      .optional(),
+    rigType: z.string().trim().min(1).max(64).optional(),
   })
   .strict();
 export type MediaJobCheckpoint = z.infer<typeof MediaJobCheckpointSchema>;
@@ -610,6 +650,9 @@ export const Model3dResumeSettingsSchema = z.object({
   rig: z.boolean().optional(),
   rigAttemptStarted: z.literal(true).optional(),
   animationPreset: z.string().trim().min(1).max(128).optional(),
+  animationPresets: z.array(z.string().trim().min(1).max(128)).min(1).max(10).optional(),
+  animationActions: Model3dAnimationActionsSchema.optional(),
+  animationInPlace: z.boolean().optional(),
 }).strict();
 export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;
 

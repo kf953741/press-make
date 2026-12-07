@@ -1,5 +1,5 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
-import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
 import { buildMinimalValidGlb, readGlbDocument } from "./glb.js";
@@ -114,5 +114,28 @@ it("accepts 2-wheel motorcycles and 6/8-wheel trucks while rejecting 1-wheel and
   expect(assessGlbRuntimeIntake(threeWheels, { profile: "articulated-vehicle" })).toMatchObject({
     status: "source-only",
     issues: ["missing-independent-wheels"],
+  });
+});
+
+it("reports animationReadiness diagnostics distinguishing static, rigged-no-clips, and clips-ready GLBs", () => {
+  const staticGlb = buildMinimalValidGlb({ triangles: 120 });
+  expect(assessGlbRuntimeIntake(staticGlb).actual.animationReadiness).toBe("static");
+
+  const riggedNoClips = buildSkinnedHumanoidGlb();
+  expect(assessGlbRuntimeIntake(riggedNoClips, { profile: "animated-humanoid" }).actual).toMatchObject({
+    hasUsableHumanoidRig: true,
+    animationClips: 0,
+    animationReadiness: "rigged-no-clips",
+  });
+
+  const animatedHumanoid = buildAnimatedSkinnedHumanoidGlb();
+  expect(assessGlbRuntimeIntake(animatedHumanoid, { profile: "animated-humanoid" })).toMatchObject({
+    status: "eligible-for-scene-review",
+    issues: [],
+    actual: {
+      hasUsableHumanoidRig: true,
+      animationClips: 2,
+      animationReadiness: "clips",
+    },
   });
 });

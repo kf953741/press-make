@@ -9,12 +9,17 @@ import {
   DEFAULT_MESHY_MODEL,
   DEFAULT_TRIPO_BASE_URL,
   DEFAULT_TRIPO_MODEL,
+  MESHY_V2_MAX_ANIMATION_ACTIONS,
+  TRIPO_V3_MAX_ANIMATION_ACTIONS,
   Model3dProviderError,
   claimModel3dSubmission,
+  computeAnimationActionSetFingerprint,
   downloadModel3dArtifact,
   generateModel3dWithJournal,
   pollMeshyModel3dJob,
   pollTripoModel3dJob,
+  rigMeshyModel3dTask,
+  rigTripoModel3dTask,
   submitMeshyModel3dJob,
   submitTripoModel3dJob,
   resumeModel3dWithJournal,
@@ -1044,4 +1049,449 @@ it("allows raw 3D GLB downloads up to 100 MiB and rejects responses above 100 Mi
   await expect(
     downloadModel3dArtifact({ apiKey: "mock-key", fetchImpl }, "https://cdn.example.test/hero-101mb.glb"),
   ).rejects.toThrow(`exceeds maximum allowed limit (${100 * 1024 * 1024}B)`);
+});
+
+describe("Multi-clip cloud animation (Meshy v2 / Tripo v3) & durable task-ID recovery", () => {
+  it("runs Meshy v2 multi-clip rigging + animation (up to 10 action_ids -> single animation_glb_url + explicit slot->clip map) and rejects >10 actions", async () => {
+    expect(MESHY_V2_MAX_ANIMATION_ACTIONS).toBe(10);
+    const multiClipGlb = makeTinyGlb(64);
+    const submittedAnimationBodies: unknown[] = [];
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      if (url === "https://api.meshy.ai/openapi/v2/rigging" && init?.method === "POST") {
+        expect(body).toEqual({ input_task_id: "m-ref-100" });
+        return jsonResponse({ result: "m-v2-rig-100" });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/rigging/m-v2-rig-100") {
+        return jsonResponse({ status: "SUCCEEDED", result: { rigged_character_glb_url: "https://cdn.meshy.ai/tpose.glb" } });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/animations" && init?.method === "POST") {
+        submittedAnimationBodies.push(body);
+        return jsonResponse({ result: "m-v2-anim-100" });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/animations/m-v2-anim-100") {
+        return jsonResponse({
+          status: "SUCCEEDED",
+          result: {
+            animation_glb_url: "https://cdn.meshy.ai/fighter-multi-clip.glb",
+            clip_names: {
+              "0": "Idle_Combat",
+              "30": "Walk_Fwd",
+              "16": "Run_Sprint",
+              "4": "Light_Jab",
+              "92": "Heavy_Cleave",
+              "106": "Special_Spin",
+              "7": "Hit_React",
+              "8": "KO_Knockdown",
+            },
+          },
+        });
+      }
+      if (url === "https://cdn.meshy.ai/fighter-multi-clip.glb") {
+        return new Response(new Uint8Array(multiClipGlb), { status: 200 });
+      }
+      throw new Error(`Unexpected Meshy v2 URL: ${url}`);
+    });
+
+    const fighterActions = {
+      idle: 0,
+      move: 30,
+      run: 16,
+      light: 4,
+      heavy: 92,
+      special: 106,
+      hit: 7,
+      ko: 8,
+    };
+
+    const res = await rigMeshyModel3dTask(
+      { protocol: "meshy-3d", apiKey: "msy_v2_key", fetchImpl },
+      "refine:m-ref-100",
+      { animationActions: fighterActions, sleepImpl: async () => {} },
+    );
+
+    expect(res.rigged).toBe(true);
+    expect(res.rigTaskId).toBe("m-v2-rig-100");
+    expect(res.animationTaskId).toBe("m-v2-anim-100");
+    expect(submittedAnimationBodies).toEqual([
+      { rig_task_id: "m-v2-rig-100", action_ids: [0, 30, 16, 4, 92, 106, 7, 8] },
+    ]);
+    expect(res.animationClipMap).toEqual({
+      idle: "Idle_Combat",
+      move: "Walk_Fwd",
+      run: "Run_Sprint",
+      light: "Light_Jab",
+      heavy: "Heavy_Cleave",
+      special: "Special_Spin",
+      hit: "Hit_React",
+      ko: "KO_Knockdown",
+    });
+    expect(Buffer.from(res.artifact!.bytes)).toEqual(multiClipGlb);
+
+    // >10 unique action_ids rejected BEFORE making any remote POST
+    const overLimitFetch = vi.fn<typeof fetch>();
+    const tooMany = await rigMeshyModel3dTask(
+      { protocol: "meshy-3d", apiKey: "msy_v2_key", fetchImpl: overLimitFetch },
+      "refine:m-ref-100",
+      {
+        animationActions: {
+          a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7, a8: 8, a9: 9, a10: 10, a11: 11,
+        },
+      },
+    );
+    expect(tooMany.rigged).toBe(false);
+    expect(tooMany.rigFallbackReason).toMatch(/at most 10/);
+    expect(overLimitFetch).not.toHaveBeenCalled();
+  });
+
+  it("runs Tripo v3 multi-animations in-place batch (max 5 clips, single GLB, no separate mesh stitching)", async () => {
+    expect(TRIPO_V3_MAX_ANIMATION_ACTIONS).toBe(5);
+    const tripoBatchGlb = makeTinyGlb(72);
+    const retargetBodies: unknown[] = [];
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/rig-check`) {
+        return jsonResponse({ code: 0, data: { task_id: "t-chk-5" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-chk-5`) {
+        return jsonResponse({ code: 0, data: { status: "success", output: { riggable: true, rig_type: "biped" } } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/rig`) {
+        return jsonResponse({ code: 0, data: { task_id: "t-rig-5" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-rig-5`) {
+        return jsonResponse({ code: 0, data: { status: "success", output: { model_url: "https://cdn.tripo3d.ai/rigged.glb" } } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/retarget`) {
+        retargetBodies.push(body);
+        return jsonResponse({ code: 0, data: { task_id: "t-anim-5" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-anim-5`) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            status: "success",
+            output: {
+              model_url: "https://cdn.tripo3d.ai/multi-5.glb",
+              animations: [
+                { preset: "preset:idle", clip_name: "Tripo_Idle" },
+                { preset: "preset:walk", clip_name: "Tripo_Walk" },
+                { preset: "preset:run", clip_name: "Tripo_Run" },
+                { preset: "preset:slash", clip_name: "Tripo_Slash" },
+                { preset: "preset:fall", clip_name: "Tripo_KO" },
+              ],
+            },
+          },
+        });
+      }
+      if (url === "https://cdn.tripo3d.ai/multi-5.glb") {
+        return new Response(new Uint8Array(tripoBatchGlb), { status: 200 });
+      }
+      throw new Error(`Unexpected Tripo v3 URL: ${url}`);
+    });
+
+    // Pass 6 slots -> trims cleanly to top 5 in-place clips in ONE retarget batch + emits warning for deferred slot!
+    const res = await rigTripoModel3dTask(
+      { protocol: "tripo-3d", apiKey: "tsk_multi", fetchImpl },
+      "t-base-5",
+      {
+        animationActions: {
+          idle: "preset:idle",
+          move: "preset:walk",
+          run: "preset:run",
+          light: "preset:slash",
+          ko: "preset:fall",
+          special: "preset:cheer",
+        },
+        animationInPlace: true,
+        sleepImpl: async () => {},
+      },
+    );
+
+    expect(res.rigged).toBe(true);
+    expect(res.checkTaskId).toBe("t-chk-5");
+    expect(res.rigTaskId).toBe("t-rig-5");
+    expect(res.animationTaskId).toBe("t-anim-5");
+    expect(res.warning).toMatch(/at most 5 clips.*special/);
+    expect(retargetBodies).toEqual([
+      {
+        input: "t-rig-5",
+        animations: ["preset:idle", "preset:walk", "preset:run", "preset:slash", "preset:fall"],
+        out_format: "glb",
+        animate_in_place: true,
+        export_with_geometry: true,
+      },
+    ]);
+    expect(res.animationClipMap).toEqual({
+      idle: "Tripo_Idle",
+      move: "Tripo_Walk",
+      run: "Tripo_Run",
+      light: "Tripo_Slash",
+      ko: "Tripo_KO",
+    });
+    expect(Buffer.from(res.artifact!.bytes)).toEqual(tripoBatchGlb);
+  });
+
+  it("persists checkTaskId, rigTaskId, animationTaskId, hashes, and resumes by task ID without double charges after disconnects", async () => {
+    const journal = new MediaJobJournal(":memory:");
+    const baseGlb = makeTinyGlb(40);
+    const animGlb = makeTinyGlb(80);
+    const baseHash = sha256Hex(baseGlb);
+    const animHash = sha256Hex(animGlb);
+    const saved = new Map<string, Uint8Array>();
+
+    let rigPostCount = 0;
+    let animPostCount = 0;
+    let failFirstAnimPoll = true;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "https://api.meshy.ai/openapi/v2/text-to-3d" && method === "POST") {
+        return jsonResponse({ result: "m-gen-dur" });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/text-to-3d/m-gen-dur") {
+        return jsonResponse({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.meshy.ai/base-dur.glb" } });
+      }
+      if (url === "https://cdn.meshy.ai/base-dur.glb") {
+        return new Response(new Uint8Array(baseGlb), { status: 200 });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/rigging" && method === "POST") {
+        rigPostCount += 1;
+        return jsonResponse({ result: "m-rig-dur" });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/rigging/m-rig-dur") {
+        return jsonResponse({ status: "SUCCEEDED", result: { rigged_character_glb_url: "https://cdn.meshy.ai/rig-dur.glb" } });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/animations" && method === "POST") {
+        animPostCount += 1;
+        return jsonResponse({ result: "m-anim-dur" });
+      }
+      if (url === "https://api.meshy.ai/openapi/v2/animations/m-anim-dur") {
+        if (failFirstAnimPoll) {
+          failFirstAnimPoll = false;
+          throw new Error("socket hang up network timeout");
+        }
+        return jsonResponse({
+          status: "SUCCEEDED",
+          result: {
+            animation_glb_url: "https://cdn.meshy.ai/anim-dur.glb",
+            clip_names: { "0": "Idle_Dur", "4": "Jab_Dur" },
+          },
+        });
+      }
+      if (url === "https://cdn.meshy.ai/anim-dur.glb") {
+        return new Response(new Uint8Array(animGlb), { status: 200 });
+      }
+      throw new Error(`Unexpected durable recovery URL: ${url}`);
+    });
+
+    const config = { protocol: "meshy-3d" as const, apiKey: "msy_dur_key", fetchImpl };
+    const animationActions = { idle: 0, light: 4 };
+    const expectedActionFp = computeAnimationActionSetFingerprint({ animationActions });
+
+    try {
+      // First run: base completes, rig POST & anim POST succeed and checkpoint task IDs, then network disconnects during anim poll!
+      const first = await generateModel3dWithJournal({
+        projectId: "proj-durable-rig",
+        config,
+        journal,
+        meshyRefine: false,
+        skipLocalOptimization: true,
+        sleepImpl: async () => {},
+        request: {
+          idempotencyKey: "durable-fighter-1",
+          providerAccountId: "default",
+          prompt: "cyber ninja fighter",
+          mode: "text-to-3d",
+          texture: true,
+          pbr: true,
+          rig: true,
+          animationActions,
+        },
+        persistArtifact: async ({ job, bytes }) => {
+          const p = `assets/models/${job.jobId}.glb`;
+          saved.set(p, bytes);
+          return p;
+        },
+      });
+      expect(first.outcome.outcome).toBe("unknown_outcome");
+      expect(rigPostCount).toBe(1);
+      expect(animPostCount).toBe(1);
+
+      const persisted = journal.getJob(first.job.jobId)!;
+      expect(persisted.checkpoint).toMatchObject({
+        rigTaskId: "m-rig-dur",
+        animationTaskId: "m-anim-dur",
+        rigInputGlbHash: baseHash,
+        rigActionSetFingerprint: expectedActionFp,
+        rigStage: "animation_submitted",
+      });
+
+      // Resume after reconnect: MUST poll persisted animationTaskId directly with ZERO extra rig/animation POSTs!
+      const resumed = await resumeModel3dWithJournal(
+        {
+          journal,
+          skipLocalOptimization: true,
+          sleepImpl: async () => {},
+          persistArtifact: async ({ job, bytes }) => {
+            const p = `assets/models/${job.jobId}.glb`;
+            saved.set(p, bytes);
+            return p;
+          },
+        },
+        first.job.jobId,
+        config,
+      );
+      expect(rigPostCount).toBe(1);
+      expect(animPostCount).toBe(1);
+      expect(resumed.outcome.outcome).toBe("completed");
+      if (resumed.outcome.outcome === "completed") {
+        expect(resumed.outcome.rigged).toBe(true);
+        expect(resumed.outcome.rigTaskId).toBe("m-rig-dur");
+        expect(resumed.outcome.animationTaskId).toBe("m-anim-dur");
+        expect(resumed.outcome.rigInputGlbHash).toBe(baseHash);
+        expect(resumed.outcome.rigActionSetFingerprint).toBe(expectedActionFp);
+        expect(resumed.outcome.rigSettledResultHash).toBe(animHash);
+        expect(resumed.outcome.animationClipMap).toEqual({ idle: "Idle_Dur", light: "Jab_Dur" });
+        expect(Buffer.from(resumed.outcome.bytes)).toEqual(animGlb);
+      }
+
+      // Completed replay returns identical metadata with zero additional network calls
+      const callsBeforeReplay = (fetchImpl as ReturnType<typeof vi.fn>).mock.calls.length;
+      const replayed = await resumeModel3dWithJournal(
+        { journal, readPersistedArtifact: async (job) => saved.get(job.localPath!)! },
+        first.job.jobId,
+        config,
+      );
+      expect((fetchImpl as ReturnType<typeof vi.fn>).mock.calls.length).toBe(callsBeforeReplay);
+      expect(replayed.reused).toBe(true);
+      if (replayed.outcome.outcome === "completed") {
+        expect(replayed.outcome.animationClipMap).toEqual({ idle: "Idle_Dur", light: "Jab_Dur" });
+        expect(replayed.outcome.rigSettledResultHash).toBe(animHash);
+      }
+    } finally {
+      journal.close();
+    }
+  });
+
+  it("resumes Tripo v3 multi-stage checkTaskId -> rigTaskId -> animationTaskId across disconnects with 1 POST per stage", async () => {
+    const journal = new MediaJobJournal(":memory:");
+    const baseGlb = makeTinyGlb(36);
+    const animGlb = makeTinyGlb(88);
+    const baseHash = sha256Hex(baseGlb);
+    const animHash = sha256Hex(animGlb);
+
+    let checkPosts = 0;
+    let rigPosts = 0;
+    let retargetPosts = 0;
+    let failRigPollOnce = true;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/generation/text-to-model` && method === "POST") {
+        return jsonResponse({ code: 0, data: { task_id: "t-gen-rec" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-gen-rec`) {
+        return jsonResponse({ code: 0, data: { status: "success", output: { pbr_model: "https://cdn.tripo3d.ai/base-rec.glb" } } });
+      }
+      if (url === "https://cdn.tripo3d.ai/base-rec.glb") {
+        return new Response(new Uint8Array(baseGlb), { status: 200 });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/rig-check` && method === "POST") {
+        checkPosts += 1;
+        return jsonResponse({ code: 0, data: { task_id: "t-chk-rec" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-chk-rec`) {
+        return jsonResponse({ code: 0, data: { status: "success", output: { riggable: true, rig_type: "biped" } } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/rig` && method === "POST") {
+        rigPosts += 1;
+        return jsonResponse({ code: 0, data: { task_id: "t-rig-rec" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-rig-rec`) {
+        if (failRigPollOnce) {
+          failRigPollOnce = false;
+          throw new Error("ECONNRESET network disconnect");
+        }
+        return jsonResponse({ code: 0, data: { status: "success", output: { model_url: "https://cdn.tripo3d.ai/rigged-rec.glb" } } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/animations/retarget` && method === "POST") {
+        retargetPosts += 1;
+        return jsonResponse({ code: 0, data: { task_id: "t-anim-rec" } });
+      }
+      if (url === `${DEFAULT_TRIPO_BASE_URL}/tasks/t-anim-rec`) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            status: "success",
+            output: {
+              model_url: "https://cdn.tripo3d.ai/anim-rec.glb",
+              clip_names: ["Idle_Clip", "Slash_Clip"],
+            },
+          },
+        });
+      }
+      if (url === "https://cdn.tripo3d.ai/anim-rec.glb") {
+        return new Response(new Uint8Array(animGlb), { status: 200 });
+      }
+      throw new Error(`Unexpected Tripo recovery URL: ${url}`);
+    });
+
+    const config = { protocol: "tripo-3d" as const, apiKey: "tsk_rec_key", fetchImpl };
+    try {
+      const first = await generateModel3dWithJournal({
+        projectId: "proj-tripo-dur",
+        config,
+        journal,
+        skipLocalOptimization: true,
+        sleepImpl: async () => {},
+        request: {
+          idempotencyKey: "tripo-dur-1",
+          providerAccountId: "default",
+          prompt: "heroic brawler",
+          mode: "text-to-3d",
+          texture: true,
+          pbr: true,
+          rig: true,
+          animationActions: { idle: "preset:idle", light: "preset:slash" },
+        },
+      });
+      expect(first.outcome.outcome).toBe("unknown_outcome");
+      expect(checkPosts).toBe(1);
+      expect(rigPosts).toBe(1);
+      expect(retargetPosts).toBe(0);
+
+      const cp = journal.getJob(first.job.jobId)!.checkpoint!;
+      expect(cp.rigCheckTaskId).toBe("t-chk-rec");
+      expect(cp.rigTaskId).toBe("t-rig-rec");
+      expect(cp.rigInputGlbHash).toBe(baseHash);
+      expect(cp.rigStage).toBe("rig_submitted");
+
+      const resumed = await resumeModel3dWithJournal(
+        { journal, skipLocalOptimization: true, sleepImpl: async () => {} },
+        first.job.jobId,
+        config,
+      );
+      expect(checkPosts).toBe(1);
+      expect(rigPosts).toBe(1);
+      expect(retargetPosts).toBe(1);
+      expect(resumed.outcome.outcome).toBe("completed");
+      if (resumed.outcome.outcome === "completed") {
+        expect(resumed.outcome.rigged).toBe(true);
+        expect(resumed.outcome.checkTaskId).toBe("t-chk-rec");
+        expect(resumed.outcome.rigTaskId).toBe("t-rig-rec");
+        expect(resumed.outcome.animationTaskId).toBe("t-anim-rec");
+        expect(resumed.outcome.rigSettledResultHash).toBe(animHash);
+        expect(resumed.outcome.animationClipMap).toEqual({ idle: "Idle_Clip", light: "Slash_Clip" });
+      }
+    } finally {
+      journal.close();
+    }
+  });
 });

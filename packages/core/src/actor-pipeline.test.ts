@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as blenderTools from "./blender-tools.js";
 import { discoverBlenderCli } from "./blender-tools.js";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { generateProceduralGlbBuffer } from "./glb-generator.js";
@@ -1259,3 +1260,57 @@ it("accepts a 7.24 MiB 50k Draco + 2K WebP creature_actor and still rejects file
   ).rejects.toThrow(/file byte budget/);
   expect(await readdir(path.join(ws, "assets", "models"))).not.toContain("boss-oversized.glb");
 }, 30_000);
+
+it("never shows install-Blender errors on standard zero-Blender actor intake when Blender is unavailable", async () => {
+  const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
+    found: false,
+    compatible: false,
+    version: null,
+    binaryPath: null,
+    realPath: null,
+    source: "none",
+    diagnostic: null,
+  });
+  try {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-zero-blender-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+    await writeFile(
+      path.join(ws, "art-source", "hero_raw.glb"),
+      generateProceduralGlbBuffer({ preset: "crate", scale: 0.5 }).glbBuffer,
+    );
+
+    // Even with autoRig=true and styleMode="stylized-cel", zero-Blender WASM normalization succeeds cleanly!
+    const res = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/hero_raw.glb",
+      outputRelPath: "assets/models/hero.glb",
+      role: "humanoid_actor",
+      targetHeightMeters: 1.75,
+      autoRig: true,
+      styleMode: "stylized-cel",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.mode).toBe("wasm-normalized");
+    expect(res.blenderVersion).toBeNull();
+    expect(res.inspection.bounds!.max[1]).toBeCloseTo(1.75, 2);
+    expect(res.warnings.every((w) => !/install blender|Blender 4\.\d\+ is required/i.test(w))).toBe(true);
+
+    // Legacy KHR_materials_pbrSpecularGlossiness yields actionable Chinese glTF 2.0 guidance (never "Blender 4.1+ is required")
+    const legacySpecGloss = withDocument(buildMinimalValidGlb(), (doc) => {
+      doc.extensionsUsed = ["KHR_materials_pbrSpecularGlossiness"];
+      doc.materials = [{ name: "legacy", extensions: { KHR_materials_pbrSpecularGlossiness: {} } }];
+    });
+    await writeFile(path.join(ws, "art-source", "legacy_raw.glb"), legacySpecGloss);
+    await expect(
+      processActorGlbInWorkspace({
+        workspaceDir: ws,
+        inputRelPath: "art-source/legacy_raw.glb",
+        outputRelPath: "assets/models/legacy.glb",
+        role: "environment_prop",
+      }),
+    ).rejects.toThrow(/PBR Metallic-Roughness/);
+  } finally {
+    discovery.mockRestore();
+  }
+});

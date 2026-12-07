@@ -55,6 +55,14 @@
       "types": "./dist/actor-loader.d.ts",
       "import": "./dist/actor-loader.js"
     },
+    "./socket-resolver": {
+      "types": "./dist/socket-resolver.d.ts",
+      "import": "./dist/socket-resolver.js"
+    },
+    "./character-controller": {
+      "types": "./dist/character-controller.d.ts",
+      "import": "./dist/character-controller.js"
+    },
     "./draco-decoder": {
       "types": "./dist/draco-decoder.d.ts",
       "import": "./dist/draco-decoder.js"

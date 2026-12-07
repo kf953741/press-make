@@ -25,6 +25,7 @@ import {
   inspectGlbBufferAsync,
   inspectGlbTextures,
   optimizeGlbZeroBlender,
+  readGlbDocument,
   resolveModel3dTargetPolycount,
 } from "@pressmake/core";
 import { sniffImageMediaType } from "./codex/images.js";
@@ -598,6 +599,31 @@ function resolveMeshyV1Base(baseUrl: string): string {
   return baseUrl.replace(/\/v2$/i, "/v1");
 }
 
+export const MESHY_V2_MAX_ANIMATION_ACTIONS = 10;
+export const TRIPO_V3_MAX_ANIMATION_ACTIONS = 5;
+
+export function computeAnimationActionSetFingerprint(params: {
+  animationPreset?: string | undefined;
+  animationPresets?: readonly string[] | undefined;
+  animationActions?: Readonly<Record<string, string | number>> | undefined;
+  animationInPlace?: boolean | undefined;
+}): string {
+  const normalizedActions = params.animationActions
+    ? Object.fromEntries(
+        Object.entries(params.animationActions)
+          .map(([k, v]) => [k.trim(), typeof v === "string" ? v.trim() : v] as const)
+          .sort(([a], [b]) => a.localeCompare(b)),
+      )
+    : undefined;
+  const normalizedPresets = params.animationPresets?.map((p) => p.trim()).filter(Boolean);
+  return computeCanonicalFingerprint({
+    animationPreset: params.animationPreset?.trim() ?? null,
+    animationPresets: normalizedPresets && normalizedPresets.length > 0 ? normalizedPresets : null,
+    animationActions: normalizedActions && Object.keys(normalizedActions).length > 0 ? normalizedActions : null,
+    animationInPlace: params.animationInPlace ?? null,
+  });
+}
+
 export function computeModel3dRequestFingerprint(params: {
   protocol: Model3dAdapterProtocol;
   providerId: string;
@@ -620,6 +646,15 @@ export function computeModel3dRequestFingerprint(params: {
   }
   if (req.animationPreset !== undefined) {
     semantic.animationPreset = req.animationPreset;
+  }
+  if (req.animationPresets !== undefined) {
+    semantic.animationPresets = req.animationPresets;
+  }
+  if (req.animationActions !== undefined) {
+    semantic.animationActions = req.animationActions;
+  }
+  if (req.animationInPlace !== undefined) {
+    semantic.animationInPlace = req.animationInPlace;
   }
   if (req.referenceImage !== undefined) {
     const cleanB64 = req.referenceImage.bytesBase64.trim().replace(/\s+/g, "");
@@ -1177,8 +1212,32 @@ export async function pollMeshyModel3dJob(
   });
 }
 
+export interface RigResumeState {
+  readonly checkTaskId?: string | undefined;
+  readonly rigTaskId?: string | undefined;
+  readonly animationTaskId?: string | undefined;
+  readonly rigType?: string | undefined;
+  readonly rigStage?: MediaJobCheckpoint["rigStage"] | undefined;
+}
+
 export interface RigModel3dOptions {
   animationPreset?: string;
+  /** Multi-clip batch list (Meshy v2 up to 10 action IDs; Tripo v3 up to 5 presets). */
+  animationPresets?: readonly string[];
+  /** Explicit semantic slot -> provider action ID / preset map for single multi-clip GLB output. */
+  animationActions?: Readonly<Record<string, string | number>>;
+  /** Request in-place locomotion animations when supported (default true on multi-clip batches). */
+  animationInPlace?: boolean;
+  /** Optional external HTTPS GLB URL for Meshy v2 rigging without an input_task_id. */
+  inputGlbUrl?: string;
+  /** Select Meshy v2 multi-clip rigging/animation endpoints (auto-enabled when multi-clip actions or inputGlbUrl are set). */
+  meshyRigVersion?: "v1" | "v2";
+  /** Persisted remote task IDs for durable resume without duplicating paid POST submissions. */
+  resumeState?: RigResumeState;
+  /** Invoked immediately as remote task IDs and settled hashes are obtained. */
+  onCheckpoint?: (patch: Partial<MediaJobCheckpoint>) => void;
+  /** When true, transient network/timeout errors AFTER a task ID is persisted are rethrown so the journal can resume polling. */
+  rethrowTransientAfterSubmit?: boolean;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
   maxWaitMs?: number;
@@ -1190,13 +1249,182 @@ export interface RigModel3dOptions {
 export interface RigModel3dResult {
   rigged: boolean;
   artifact?: DownloadedModel3dArtifact;
+  checkTaskId?: string;
   rigTaskId?: string;
+  animationTaskId?: string;
   rigFallbackReason?: string;
   animationPresetApplied?: string;
+  animationClipMap?: Record<string, string>;
+  appliedActions?: readonly (string | number)[];
+  warning?: string;
 }
 
 function stripMeshyTaskPrefix(taskId: string): string {
   return taskId.replace(/^(?:preview|refine|image):/, "");
+}
+
+function isRetryableRigTransportError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (err instanceof Model3dProviderError) {
+    if (err.retryable) return true;
+    return err.category === "network" || err.category === "server" || err.category === "rate_limit";
+  }
+  if (err instanceof Error) {
+    if (err.name === "AbortError") return false;
+    return /timeout|timed out|econnreset|etimedout|eai_again|enotfound|fetch failed|network|socket|502|503|504|429/i.test(
+      `${err.name} ${err.message}`,
+    );
+  }
+  return false;
+}
+
+function extractGlbAnimationClipNames(bytes: Uint8Array): string[] {
+  if (!isFullGlbDocument(bytes)) return [];
+  try {
+    const { doc } = readGlbDocument(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    const anims = Array.isArray(doc.animations) ? doc.animations : [];
+    return anims.map((a) => {
+      const rec = asRecord(a);
+      return typeof rec?.name === "string" && rec.name.trim() ? rec.name.trim() : "";
+    });
+  } catch {
+    return [];
+  }
+}
+
+function extractClipMetadataFromProviderResponse(
+  rec: Record<string, unknown>,
+  result: Record<string, unknown>,
+): { byKey: Map<string, string>; ordered: string[] } {
+  const byKey = new Map<string, string>();
+  const ordered: string[] = [];
+
+  const clipNamesRaw = result.clip_names ?? rec.clip_names;
+  if (Array.isArray(clipNamesRaw)) {
+    for (const item of clipNamesRaw) {
+      if (typeof item === "string" && item.trim()) ordered.push(item.trim());
+    }
+  } else {
+    const mapRec = asRecord(clipNamesRaw);
+    if (mapRec) {
+      for (const [k, v] of Object.entries(mapRec)) {
+        if (typeof v === "string" && v.trim()) byKey.set(k.trim(), v.trim());
+      }
+    }
+  }
+
+  for (const field of [result.animations, rec.animations, result.clips, rec.clips]) {
+    if (!Array.isArray(field)) continue;
+    for (const item of field) {
+      if (typeof item === "string" && item.trim()) {
+        ordered.push(item.trim());
+        continue;
+      }
+      const itemRec = asRecord(item);
+      if (!itemRec) continue;
+      const clipName =
+        (typeof itemRec.clip_name === "string" && itemRec.clip_name.trim()) ||
+        (typeof itemRec.name === "string" && itemRec.name.trim()) ||
+        "";
+      if (!clipName) continue;
+      ordered.push(clipName);
+      if (typeof itemRec.action_id === "number" || typeof itemRec.action_id === "string") {
+        byKey.set(String(itemRec.action_id), clipName);
+      }
+      if (typeof itemRec.preset === "string" && itemRec.preset.trim()) {
+        byKey.set(itemRec.preset.trim(), clipName);
+      }
+      if (typeof itemRec.slot === "string" && itemRec.slot.trim()) {
+        byKey.set(itemRec.slot.trim(), clipName);
+      }
+    }
+  }
+
+  return { byKey, ordered };
+}
+
+function parseMeshyActionId(value: string | number): number | null {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  }
+  const trimmed = value.trim();
+  const match = /^(?:action[_:-]?)?(\d+)$/i.exec(trimmed);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1]!, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function resolveMeshyRequestedActions(opts?: RigModel3dOptions): {
+  entries: Array<{ slot: string; actionId: number }>;
+  uniqueActionIds: number[];
+  error?: string;
+} {
+  const entries: Array<{ slot: string; actionId: number }> = [];
+  if (opts?.animationActions) {
+    for (const [slot, rawVal] of Object.entries(opts.animationActions)) {
+      const trimmedSlot = slot.trim();
+      if (!trimmedSlot) continue;
+      const parsed = parseMeshyActionId(rawVal);
+      if (parsed === null) {
+        return {
+          entries: [],
+          uniqueActionIds: [],
+          error: `Invalid Meshy v2 action_id "${String(rawVal)}" for slot "${trimmedSlot}"`,
+        };
+      }
+      entries.push({ slot: trimmedSlot, actionId: parsed });
+    }
+  } else if (opts?.animationPresets && opts.animationPresets.length > 0) {
+    opts.animationPresets.forEach((rawVal, idx) => {
+      const parsed = parseMeshyActionId(rawVal);
+      if (parsed !== null) {
+        entries.push({ slot: `clip_${idx}`, actionId: parsed });
+      }
+    });
+    if (entries.length !== opts.animationPresets.length) {
+      return {
+        entries: [],
+        uniqueActionIds: [],
+        error: "Meshy v2 animationPresets must contain integer action_ids (e.g. '0', 'action:30')",
+      };
+    }
+  }
+
+  const uniqueActionIds: number[] = [];
+  const seen = new Set<number>();
+  for (const e of entries) {
+    if (!seen.has(e.actionId)) {
+      seen.add(e.actionId);
+      uniqueActionIds.push(e.actionId);
+    }
+  }
+  if (uniqueActionIds.length > MESHY_V2_MAX_ANIMATION_ACTIONS) {
+    return {
+      entries: [],
+      uniqueActionIds: [],
+      error: `Meshy v2 multi-clip animation supports at most ${MESHY_V2_MAX_ANIMATION_ACTIONS} action_ids per batch (requested ${uniqueActionIds.length})`,
+    };
+  }
+  return { entries, uniqueActionIds };
+}
+
+function buildSlotToClipMap(params: {
+  entries: ReadonlyArray<{ readonly slot: string; readonly key: string; readonly uniqueIndex: number }>;
+  providerMeta: { byKey: Map<string, string>; ordered: string[] };
+  glbClipNames: readonly string[];
+  defaultName: (key: string) => string;
+}): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const entry of params.entries) {
+    const resolved =
+      params.providerMeta.byKey.get(entry.slot) ??
+      params.providerMeta.byKey.get(entry.key) ??
+      params.providerMeta.ordered[entry.uniqueIndex] ??
+      (params.glbClipNames[entry.uniqueIndex] || undefined) ??
+      params.defaultName(entry.key);
+    map[entry.slot] = resolved;
+  }
+  return map;
 }
 
 function resolveMeshyRigDownload(
@@ -1231,118 +1459,339 @@ function resolveMeshyRigDownload(
   return preferred ? { url: preferred } : {};
 }
 
+async function pollMeshyJsonTask(
+  cfg: Model3dProviderConfig,
+  pollUrl: string,
+  actionLabel: string,
+  opts: {
+    authHeaders: Record<string, string>;
+    timeoutMs: number;
+    maxPollAttempts: number;
+    pollIntervalMs: number;
+    deadline: number;
+    sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+    signal?: AbortSignal;
+  },
+): Promise<{ ok: true; rec: Record<string, unknown> } | { ok: false; reason: string; transient: boolean }> {
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const secrets = [...(cfg.apiKey ? [cfg.apiKey] : []), ...(cfg.diagnosticSecrets ?? [])];
+
+  for (let attempt = 0; attempt < opts.maxPollAttempts && Date.now() <= opts.deadline; attempt++) {
+    opts.signal?.throwIfAborted();
+    const pollRes = await fetchJsonSafe(
+      fetchFn,
+      pollUrl,
+      {
+        method: "GET",
+        headers: { ...opts.authHeaders, Accept: "application/json" },
+        signal: combineSignal(opts.signal, opts.timeoutMs),
+      },
+      cfg.apiKey,
+      actionLabel,
+    );
+    if (!pollRes.ok) {
+      throwMeshyHttpError(pollRes, cfg.apiKey, actionLabel);
+    }
+    const rec = asRecord(pollRes.parsed);
+    if (!rec) {
+      return { ok: false, reason: `${actionLabel} response was not a JSON object`, transient: false };
+    }
+    const statusUpper = typeof rec.status === "string" ? rec.status.trim().toUpperCase() : "";
+    if (statusUpper === "SUCCEEDED" || statusUpper === "COMPLETED") {
+      return { ok: true, rec };
+    }
+    if (
+      statusUpper === "FAILED" ||
+      statusUpper === "CANCELED" ||
+      statusUpper === "CANCELLED" ||
+      statusUpper === "EXPIRED"
+    ) {
+      const detail = extractErrorDetail("", rec, cfg.apiKey);
+      return {
+        ok: false,
+        reason: redactMediaProviderText(
+          detail === "empty response body" ? `${actionLabel} task ${statusUpper}` : detail,
+          secrets,
+        ),
+        transient: false,
+      };
+    }
+    if (attempt + 1 < opts.maxPollAttempts && Date.now() < opts.deadline) {
+      await opts.sleep(opts.pollIntervalMs, opts.signal);
+    }
+  }
+  return { ok: false, reason: `Timed out waiting for ${actionLabel}`, transient: true };
+}
+
 export async function rigMeshyModel3dTask(
   cfg: Model3dProviderConfig,
   inputTaskId: string,
   opts?: RigModel3dOptions,
 ): Promise<RigModel3dResult> {
-  const rawTaskId = safeTaskId(stripMeshyTaskPrefix(inputTaskId), cfg.apiKey, cfg.diagnosticSecrets);
-  if (!rawTaskId) {
+  const useV2 =
+    opts?.meshyRigVersion === "v2" ||
+    Boolean(opts?.inputGlbUrl) ||
+    Boolean(opts?.resumeState?.animationTaskId) ||
+    Boolean(opts?.animationActions && Object.keys(opts.animationActions).length > 0) ||
+    Boolean(opts?.animationPresets && opts.animationPresets.length > 0);
+
+  const rawTaskId = opts?.inputGlbUrl
+    ? undefined
+    : safeTaskId(stripMeshyTaskPrefix(inputTaskId), cfg.apiKey, cfg.diagnosticSecrets);
+  if (!opts?.inputGlbUrl && !rawTaskId && !opts?.resumeState?.rigTaskId && !opts?.resumeState?.animationTaskId) {
     return { rigged: false, rigFallbackReason: "Invalid Meshy task ID for cloud rigging" };
   }
-  const secrets = [...(cfg.apiKey ? [cfg.apiKey] : []), ...(cfg.diagnosticSecrets ?? [])];
+
   const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_MESHY_BASE_URL);
   const v1Base = resolveMeshyV1Base(baseUrl);
+  const v2Base = resolveMeshyV2Base(baseUrl);
   const fetchFn = cfg.fetchImpl ?? fetch;
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
   const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Meshy");
   const sleep = opts?.sleepImpl ?? defaultSleep;
+  const pollIntervalMs = opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const maxPollAttempts = opts?.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS;
   const deadline = Date.now() + (opts?.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
-  let rigTaskId: string | undefined;
+
+  let rigTaskId: string | undefined = opts?.resumeState?.rigTaskId;
+  let animationTaskId: string | undefined = opts?.resumeState?.animationTaskId;
+
+  const parsedActions = useV2 ? resolveMeshyRequestedActions(opts) : { entries: [], uniqueActionIds: [] };
+  if (parsedActions.error) {
+    return { rigged: false, rigFallbackReason: parsedActions.error };
+  }
+
+  const rigEndpointBase = useV2 ? v2Base : v1Base;
 
   try {
     opts?.signal?.throwIfAborted();
-    const submitRes = await fetchJsonSafe(
-      fetchFn,
-      `${v1Base}/rigging`,
-      {
-        method: "POST",
-        headers: {
-          ...authHeaders,
-          "Content-Type": "application/json",
-          Accept: "application/json",
+    let rigPollRec: Record<string, unknown> | undefined;
+
+    // Stage 1: Rigging (skip if we already have a persisted animationTaskId to resume!)
+    if (!animationTaskId) {
+      if (!rigTaskId) {
+        const rigBody = opts?.inputGlbUrl
+          ? { model_url: opts.inputGlbUrl }
+          : { input_task_id: rawTaskId };
+        const submitRes = await fetchJsonSafe(
+          fetchFn,
+          `${rigEndpointBase}/rigging`,
+          {
+            method: "POST",
+            headers: {
+              ...authHeaders,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify(rigBody),
+            signal: combineSignal(opts?.signal, timeoutMs),
+          },
+          cfg.apiKey,
+          "Meshy rigging submit",
+        );
+        if (!submitRes.ok) {
+          throwMeshyHttpError(submitRes, cfg.apiKey, "rigging");
+        }
+        rigTaskId = safeTaskId(extractMeshyTaskId(submitRes.parsed), cfg.apiKey, cfg.diagnosticSecrets);
+        if (!rigTaskId) {
+          return { rigged: false, rigFallbackReason: "Meshy rigging response missing task ID" };
+        }
+        opts?.onCheckpoint?.({ rigTaskId, rigStage: "rig_submitted" });
+      }
+
+      const rigPoll = await pollMeshyJsonTask(
+        cfg,
+        `${rigEndpointBase}/rigging/${encodeURIComponent(rigTaskId)}`,
+        "Meshy rigging poll",
+        {
+          authHeaders,
+          timeoutMs,
+          maxPollAttempts,
+          pollIntervalMs,
+          deadline,
+          sleep,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         },
-        body: JSON.stringify({ input_task_id: rawTaskId }),
-        signal: combineSignal(opts?.signal, timeoutMs),
-      },
-      cfg.apiKey,
-      "Meshy rigging submit",
-    );
-    if (!submitRes.ok) {
-      throwMeshyHttpError(submitRes, cfg.apiKey, "rigging");
-    }
-    rigTaskId = safeTaskId(extractMeshyTaskId(submitRes.parsed), cfg.apiKey, cfg.diagnosticSecrets);
-    if (!rigTaskId) {
-      return { rigged: false, rigFallbackReason: "Meshy rigging response missing task ID" };
+      );
+      if (!rigPoll.ok) {
+        if (rigPoll.transient && opts?.rethrowTransientAfterSubmit && rigTaskId) {
+          throw new Model3dProviderError(rigPoll.reason, {
+            category: "network",
+            confirmedNotExecuted: false,
+            retryable: true,
+            ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+          });
+        }
+        return { rigged: false, rigTaskId, rigFallbackReason: rigPoll.reason };
+      }
+      rigPollRec = rigPoll.rec;
+      opts?.onCheckpoint?.({ rigTaskId, rigStage: "rig_completed" });
     }
 
-    for (let attempt = 0; attempt < maxPollAttempts && Date.now() <= deadline; attempt++) {
-      opts?.signal?.throwIfAborted();
-      const pollRes = await fetchJsonSafe(
-        fetchFn,
-        `${v1Base}/rigging/${encodeURIComponent(rigTaskId)}`,
-        {
-          method: "GET",
-          headers: { ...authHeaders, Accept: "application/json" },
-          signal: combineSignal(opts?.signal, timeoutMs),
-        },
-        cfg.apiKey,
-        "Meshy rigging poll",
-      );
-      if (!pollRes.ok) {
-        throwMeshyHttpError(pollRes, cfg.apiKey, "rigging poll");
-      }
-      const rec = asRecord(pollRes.parsed);
-      if (!rec) {
-        return { rigged: false, rigTaskId, rigFallbackReason: "Meshy rigging poll response was not a JSON object" };
-      }
-      const statusUpper = typeof rec.status === "string" ? rec.status.trim().toUpperCase() : "";
-      if (statusUpper === "SUCCEEDED" || statusUpper === "COMPLETED") {
-        const resolved = resolveMeshyRigDownload(rec, opts?.animationPreset);
-        if (!resolved.url) {
-          return { rigged: false, rigTaskId, rigFallbackReason: "Meshy rigging succeeded without a rigged GLB URL" };
+    // Stage 2: Meshy v2 multi-clip animation (`action_ids` up to 10 -> single multi-clip animation_glb_url)
+    if (useV2 && (parsedActions.uniqueActionIds.length > 0 || animationTaskId)) {
+      if (!animationTaskId) {
+        if (!rigTaskId) {
+          return { rigged: false, rigFallbackReason: "Meshy v2 animation requires a completed rigTaskId" };
         }
-        const artifact = await downloadModel3dArtifact(cfg, resolved.url, {
-          maxBytes,
-          ...(opts?.signal ? { signal: opts.signal } : {}),
+        const animSubmit = await fetchJsonSafe(
+          fetchFn,
+          `${v2Base}/animations`,
+          {
+            method: "POST",
+            headers: {
+              ...authHeaders,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              rig_task_id: rigTaskId,
+              action_ids: parsedActions.uniqueActionIds,
+            }),
+            signal: combineSignal(opts?.signal, timeoutMs),
+          },
+          cfg.apiKey,
+          "Meshy v2 animation submit",
+        );
+        if (!animSubmit.ok) {
+          throwMeshyHttpError(animSubmit, cfg.apiKey, "v2 animation");
+        }
+        animationTaskId = safeTaskId(extractMeshyTaskId(animSubmit.parsed), cfg.apiKey, cfg.diagnosticSecrets);
+        if (!animationTaskId) {
+          return {
+            rigged: false,
+            ...(rigTaskId ? { rigTaskId } : {}),
+            rigFallbackReason: "Meshy v2 animation response missing task ID",
+          };
+        }
+        opts?.onCheckpoint?.({
+          ...(rigTaskId ? { rigTaskId } : {}),
+          animationTaskId,
+          rigStage: "animation_submitted",
         });
-        return {
-          rigged: true,
-          artifact,
-          rigTaskId,
-          ...(resolved.presetApplied ? { animationPresetApplied: resolved.presetApplied } : {}),
-        };
       }
-      if (
-        statusUpper === "FAILED" ||
-        statusUpper === "CANCELED" ||
-        statusUpper === "CANCELLED" ||
-        statusUpper === "EXPIRED"
-      ) {
-        const detail = extractErrorDetail("", rec, cfg.apiKey);
+
+      const animPoll = await pollMeshyJsonTask(
+        cfg,
+        `${v2Base}/animations/${encodeURIComponent(animationTaskId)}`,
+        "Meshy v2 animation poll",
+        {
+          authHeaders,
+          timeoutMs,
+          maxPollAttempts,
+          pollIntervalMs,
+          deadline,
+          sleep,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        },
+      );
+      if (!animPoll.ok) {
+        if (animPoll.transient && opts?.rethrowTransientAfterSubmit && animationTaskId) {
+          throw new Model3dProviderError(animPoll.reason, {
+            category: "network",
+            confirmedNotExecuted: false,
+            retryable: true,
+            ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+          });
+        }
         return {
           rigged: false,
-          rigTaskId,
-          rigFallbackReason: redactMediaProviderText(
-            detail === "empty response body" ? `Meshy rigging task ${statusUpper}` : detail,
-            secrets,
-          ),
+          ...(rigTaskId ? { rigTaskId } : {}),
+          animationTaskId,
+          rigFallbackReason: animPoll.reason,
         };
       }
-      if (attempt + 1 < maxPollAttempts && Date.now() < deadline) {
-        await sleep(opts?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS, opts?.signal);
+
+      const animRec = animPoll.rec;
+      const animResult = asRecord(animRec.result) ?? animRec;
+      const animGlbUrl =
+        pickUrlString(animResult.animation_glb_url) ??
+        pickUrlString(animRec.animation_glb_url) ??
+        pickUrlString(animResult.glb_url) ??
+        pickUrlString(asRecord(animRec.model_urls)?.glb);
+      if (!animGlbUrl) {
+        return {
+          rigged: false,
+          ...(rigTaskId ? { rigTaskId } : {}),
+          animationTaskId,
+          rigFallbackReason: "Meshy v2 animation succeeded without an animation_glb_url",
+        };
       }
+
+      const artifact = await downloadModel3dArtifact(cfg, animGlbUrl, {
+        maxBytes,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+      const providerMeta = extractClipMetadataFromProviderResponse(animRec, animResult);
+      const glbClipNames = extractGlbAnimationClipNames(artifact.bytes);
+      const uniqueIndexByActionId = new Map<number, number>(
+        parsedActions.uniqueActionIds.map((id, idx) => [id, idx]),
+      );
+      const animationClipMap = buildSlotToClipMap({
+        entries: parsedActions.entries.map((e) => ({
+          slot: e.slot,
+          key: String(e.actionId),
+          uniqueIndex: uniqueIndexByActionId.get(e.actionId) ?? 0,
+        })),
+        providerMeta,
+        glbClipNames,
+        defaultName: (key) => `action_${key}`,
+      });
+
+      opts?.onCheckpoint?.({
+        ...(rigTaskId ? { rigTaskId } : {}),
+        animationTaskId,
+        rigStage: "animation_completed",
+        rigSettledResultHash: artifact.contentHash,
+      });
+
+      return {
+        rigged: true,
+        artifact,
+        ...(rigTaskId ? { rigTaskId } : {}),
+        animationTaskId,
+        animationClipMap,
+        appliedActions: parsedActions.uniqueActionIds,
+        animationPresetApplied: `meshy-v2:${parsedActions.uniqueActionIds.join(",")}`,
+      };
     }
-    return { rigged: false, rigTaskId, rigFallbackReason: "Timed out waiting for Meshy rigging task" };
+
+    // Rig-only (v1 or v2 without multi-clip action_ids)
+    const resolved = resolveMeshyRigDownload(rigPollRec ?? {}, opts?.animationPreset);
+    if (!resolved.url) {
+      return {
+        rigged: false,
+        ...(rigTaskId ? { rigTaskId } : {}),
+        rigFallbackReason: "Meshy rigging succeeded without a rigged GLB URL",
+      };
+    }
+    const artifact = await downloadModel3dArtifact(cfg, resolved.url, {
+      maxBytes,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    opts?.onCheckpoint?.({
+      ...(rigTaskId ? { rigTaskId } : {}),
+      rigStage: "settled",
+      rigSettledResultHash: artifact.contentHash,
+    });
+    return {
+      rigged: true,
+      artifact,
+      ...(rigTaskId ? { rigTaskId } : {}),
+      ...(resolved.presetApplied ? { animationPresetApplied: resolved.presetApplied } : {}),
+    };
   } catch (err) {
     if (opts?.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+      throw err;
+    }
+    if (opts?.rethrowTransientAfterSubmit && (rigTaskId || animationTaskId) && isRetryableRigTransportError(err, opts.signal)) {
       throw err;
     }
     return {
       rigged: false,
       ...(rigTaskId ? { rigTaskId } : {}),
+      ...(animationTaskId ? { animationTaskId } : {}),
       rigFallbackReason: safeErrorMessage(err, cfg.apiKey, cfg.diagnosticSecrets),
     };
   }
@@ -1368,12 +1817,11 @@ function resolveTripoRigModelAndPreset(rigType: string, animationPreset?: string
   return { rigModel: "v2.5-20260210", preset: normalizedPreset };
 }
 
-async function submitAndPollTripoSubtask(
+async function pollTripoSubtaskById(
   cfg: Model3dProviderConfig,
   params: {
-    submitUrl: string;
+    taskId: string;
     pollUrlBase: string;
-    body: Record<string, unknown>;
     actionLabel: string;
     pollIntervalMs: number;
     maxPollAttempts: number;
@@ -1387,38 +1835,11 @@ async function submitAndPollTripoSubtask(
   const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_TRIPO_BASE_URL);
   const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Tripo 3D");
 
-  const submitRes = await fetchJsonSafe(
-    fetchFn,
-    params.submitUrl,
-    {
-      method: "POST",
-      headers: {
-        ...authHeaders,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify(params.body),
-      signal: combineSignal(params.signal, timeoutMs),
-    },
-    cfg.apiKey,
-    `Tripo 3D ${params.actionLabel}`,
-  );
-  const submitData = parseTripoEnvelope(submitRes, cfg.apiKey, params.actionLabel);
-  const taskId = safeTaskId(submitData.task_id, cfg.apiKey, cfg.diagnosticSecrets);
-  if (!taskId) {
-    throw new Model3dProviderError(`Tripo 3D ${params.actionLabel} response missing data.task_id`, {
-      category: "protocol",
-      confirmedNotExecuted: false,
-      retryable: false,
-      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
-    });
-  }
-
   for (let attempt = 0; attempt < params.maxPollAttempts && Date.now() <= params.deadline; attempt++) {
     params.signal?.throwIfAborted();
     const pollRes = await fetchJsonSafe(
       fetchFn,
-      `${params.pollUrlBase}/${encodeURIComponent(taskId)}`,
+      `${params.pollUrlBase}/${encodeURIComponent(params.taskId)}`,
       {
         method: "GET",
         headers: { ...authHeaders, Accept: "application/json" },
@@ -1430,7 +1851,7 @@ async function submitAndPollTripoSubtask(
     const data = parseTripoEnvelope(pollRes, cfg.apiKey, `poll ${params.actionLabel}`);
     const rawStatus = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
     if (rawStatus === "success" || rawStatus === "succeeded" || rawStatus === "completed") {
-      return { taskId, data, output: asRecord(data.output) ?? asRecord(data.result) };
+      return { taskId: params.taskId, data, output: asRecord(data.output) ?? asRecord(data.result) };
     }
     if (
       rawStatus === "failed" ||
@@ -1478,13 +1899,148 @@ async function submitAndPollTripoSubtask(
   });
 }
 
+async function submitAndPollTripoSubtask(
+  cfg: Model3dProviderConfig,
+  params: {
+    submitUrl: string;
+    pollUrlBase: string;
+    body: Record<string, unknown>;
+    actionLabel: string;
+    existingTaskId?: string;
+    onSubmitted?: (taskId: string) => void;
+    pollIntervalMs: number;
+    maxPollAttempts: number;
+    deadline: number;
+    sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+    signal?: AbortSignal;
+  },
+): Promise<{ taskId: string; data: Record<string, unknown>; output: Record<string, unknown> | undefined }> {
+  let taskId = params.existingTaskId;
+  if (!taskId) {
+    const fetchFn = cfg.fetchImpl ?? fetch;
+    const timeoutMs = cfg.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+    const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_TRIPO_BASE_URL);
+    const authHeaders = resolveAuthHeader(baseUrl, cfg.apiKey, "Tripo 3D");
+
+    const submitRes = await fetchJsonSafe(
+      fetchFn,
+      params.submitUrl,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(params.body),
+        signal: combineSignal(params.signal, timeoutMs),
+      },
+      cfg.apiKey,
+      `Tripo 3D ${params.actionLabel}`,
+    );
+    const submitData = parseTripoEnvelope(submitRes, cfg.apiKey, params.actionLabel);
+    taskId = safeTaskId(submitData.task_id, cfg.apiKey, cfg.diagnosticSecrets);
+    if (!taskId) {
+      throw new Model3dProviderError(`Tripo 3D ${params.actionLabel} response missing data.task_id`, {
+        category: "protocol",
+        confirmedNotExecuted: false,
+        retryable: false,
+        ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+      });
+    }
+    params.onSubmitted?.(taskId);
+  }
+
+  return pollTripoSubtaskById(cfg, {
+    taskId,
+    pollUrlBase: params.pollUrlBase,
+    actionLabel: params.actionLabel,
+    pollIntervalMs: params.pollIntervalMs,
+    maxPollAttempts: params.maxPollAttempts,
+    deadline: params.deadline,
+    sleep: params.sleep,
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+}
+
+function resolveTripoMultiClipBatch(
+  rigType: string,
+  opts?: RigModel3dOptions,
+): {
+  isMultiClip: boolean;
+  entries: Array<{ slot: string; preset: string }>;
+  uniquePresets: string[];
+  rigModel: string;
+  warning?: string;
+} {
+  const rawEntries: Array<{ slot: string; rawPreset: string }> = [];
+  if (opts?.animationActions && Object.keys(opts.animationActions).length > 0) {
+    for (const [slot, val] of Object.entries(opts.animationActions)) {
+      const s = slot.trim();
+      const p = String(val).trim();
+      if (s && p) rawEntries.push({ slot: s, rawPreset: p });
+    }
+  } else if (opts?.animationPresets && opts.animationPresets.length > 0) {
+    opts.animationPresets.forEach((rawPreset, idx) => {
+      const p = rawPreset.trim();
+      if (!p) return;
+      const tail = p.includes(":") ? p.slice(p.lastIndexOf(":") + 1) : p;
+      rawEntries.push({ slot: tail || `clip_${idx}`, rawPreset: p });
+    });
+  }
+
+  if (rawEntries.length === 0) {
+    const single = resolveTripoRigModelAndPreset(rigType, opts?.animationPreset);
+    return {
+      isMultiClip: false,
+      entries: single.preset ? [{ slot: single.preset, preset: single.preset }] : [],
+      uniquePresets: single.preset ? [single.preset] : [],
+      rigModel: single.rigModel,
+    };
+  }
+
+  const normalizedEntries: Array<{ slot: string; preset: string }> = [];
+  let rigModel = rigType === "biped" ? "v3.0-20260909" : "v2.5-20260210";
+  const uniquePresets: string[] = [];
+  const seenPresets = new Set<string>();
+  const trimmedSlots: string[] = [];
+
+  for (const item of rawEntries) {
+    const resolved = resolveTripoRigModelAndPreset(rigType, item.rawPreset);
+    const preset = resolved.preset ?? item.rawPreset;
+    if (resolved.rigModel === "v1.0-20240301") rigModel = resolved.rigModel;
+    if (!seenPresets.has(preset)) {
+      if (uniquePresets.length >= TRIPO_V3_MAX_ANIMATION_ACTIONS) {
+        trimmedSlots.push(item.slot);
+        continue;
+      }
+      seenPresets.add(preset);
+      uniquePresets.push(preset);
+    }
+    normalizedEntries.push({ slot: item.slot, preset });
+  }
+
+  const warning =
+    trimmedSlots.length > 0
+      ? `Tripo v3 retarget supports at most ${TRIPO_V3_MAX_ANIMATION_ACTIONS} clips per single GLB batch; kept first ${uniquePresets.length} clips and deferred slots [${trimmedSlots.join(", ")}] to procedural fallback without stitching separate meshes.`
+      : undefined;
+
+  return {
+    isMultiClip: true,
+    entries: normalizedEntries,
+    uniquePresets,
+    rigModel,
+    ...(warning ? { warning } : {}),
+  };
+}
+
 export async function rigTripoModel3dTask(
   cfg: Model3dProviderConfig,
   originalModelTaskId: string,
   opts?: RigModel3dOptions,
 ): Promise<RigModel3dResult> {
   const taskId = safeTaskId(originalModelTaskId, cfg.apiKey, cfg.diagnosticSecrets);
-  if (!taskId) {
+  if (!taskId && !opts?.resumeState?.checkTaskId && !opts?.resumeState?.rigTaskId && !opts?.resumeState?.animationTaskId) {
     return { rigged: false, rigFallbackReason: "Invalid Tripo task ID for cloud rigging" };
   }
   const baseUrl = normalizeBaseUrl(cfg.baseUrl ?? DEFAULT_TRIPO_BASE_URL);
@@ -1495,88 +2051,153 @@ export async function rigTripoModel3dTask(
   const deadline = Date.now() + (opts?.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
   const sleep = opts?.sleepImpl ?? defaultSleep;
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
-  let activeRigTaskId: string | undefined;
+
+  let checkTaskId: string | undefined = opts?.resumeState?.checkTaskId;
+  let rigTaskId: string | undefined = opts?.resumeState?.rigTaskId;
+  let animationTaskId: string | undefined = opts?.resumeState?.animationTaskId;
+  let rigType: string = opts?.resumeState?.rigType?.trim() || "biped";
 
   try {
-    const checkResult = await submitAndPollTripoSubtask(cfg, {
-      submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/rig-check`,
-      pollUrlBase,
-      body: useV2
-        ? { type: "animate_prerigcheck", original_model_task_id: taskId }
-        : { input: taskId },
-      actionLabel: "animate_prerigcheck",
-      pollIntervalMs,
-      maxPollAttempts,
-      deadline,
-      sleep,
-      ...(opts?.signal ? { signal: opts.signal } : {}),
-    });
-    activeRigTaskId = checkResult.taskId;
-    const riggable = checkResult.output?.riggable === true || checkResult.data.riggable === true;
-    if (!riggable) {
-      const reason =
-        typeof checkResult.output?.reason === "string" && checkResult.output.reason.trim()
-          ? checkResult.output.reason.trim()
-          : "Tripo prerigcheck reported model is not riggable";
-      return {
-        rigged: false,
-        rigTaskId: checkResult.taskId,
-        rigFallbackReason: redactMediaProviderText(reason, cfg.apiKey ? [cfg.apiKey, ...(cfg.diagnosticSecrets ?? [])] : (cfg.diagnosticSecrets ?? [])),
-      };
-    }
-    const rawRigType = checkResult.output?.topology ?? checkResult.output?.rig_type;
-    const rigType = typeof rawRigType === "string" && rawRigType.trim() ? rawRigType.trim() : "biped";
-    const { rigModel, preset } = resolveTripoRigModelAndPreset(rigType, opts?.animationPreset);
-
-    const rigResult = await submitAndPollTripoSubtask(cfg, {
-      submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/rig`,
-      pollUrlBase,
-      body: useV2
-        ? { type: "animate_rig", original_model_task_id: taskId, out_format: "glb" }
-        : {
-            input: taskId,
-            model: rigModel,
-            rig_type: rigType,
-            spec: "tripo",
-            out_format: "glb",
-          },
-      actionLabel: "animate_rig",
-      pollIntervalMs,
-      maxPollAttempts,
-      deadline,
-      sleep,
-      ...(opts?.signal ? { signal: opts.signal } : {}),
-    });
-    activeRigTaskId = rigResult.taskId;
-
-    let finalTaskId = rigResult.taskId;
-    let finalOutput = rigResult.output;
-    let presetApplied: string | undefined;
-
-    if (preset) {
-      const retargetResult = await submitAndPollTripoSubtask(cfg, {
-        submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/retarget`,
+    // Stage 1: Rig check (skipped when resuming a persisted rigTaskId or animationTaskId)
+    if (!rigTaskId && !animationTaskId) {
+      const checkResult = await submitAndPollTripoSubtask(cfg, {
+        submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/rig-check`,
         pollUrlBase,
         body: useV2
-          ? { type: "animate_retarget", original_model_task_id: rigResult.taskId, animation: preset, out_format: "glb" }
-          : {
-              input: rigResult.taskId,
-              animations: [preset],
-              out_format: "glb",
-              bake_animation: true,
-              export_with_geometry: true,
-            },
-        actionLabel: "animate_retarget",
+          ? { type: "animate_prerigcheck", original_model_task_id: taskId }
+          : { input: taskId },
+        actionLabel: "animate_prerigcheck",
+        ...(checkTaskId ? { existingTaskId: checkTaskId } : {}),
+        onSubmitted: (id) => {
+          checkTaskId = id;
+          opts?.onCheckpoint?.({ rigCheckTaskId: id, rigStage: "check_submitted" });
+        },
         pollIntervalMs,
         maxPollAttempts,
         deadline,
         sleep,
         ...(opts?.signal ? { signal: opts.signal } : {}),
       });
-      finalTaskId = retargetResult.taskId;
+      checkTaskId = checkResult.taskId;
+      const riggable = checkResult.output?.riggable === true || checkResult.data.riggable === true;
+      if (!riggable) {
+        const reason =
+          typeof checkResult.output?.reason === "string" && checkResult.output.reason.trim()
+            ? checkResult.output.reason.trim()
+            : "Tripo prerigcheck reported model is not riggable";
+        return {
+          rigged: false,
+          checkTaskId,
+          rigTaskId: checkResult.taskId,
+          rigFallbackReason: redactMediaProviderText(reason, cfg.apiKey ? [cfg.apiKey, ...(cfg.diagnosticSecrets ?? [])] : (cfg.diagnosticSecrets ?? [])),
+        };
+      }
+      const rawRigType = checkResult.output?.topology ?? checkResult.output?.rig_type;
+      rigType = typeof rawRigType === "string" && rawRigType.trim() ? rawRigType.trim() : "biped";
+      opts?.onCheckpoint?.({ rigCheckTaskId: checkTaskId, rigType, rigStage: "check_completed" });
+    }
+
+    const batch = resolveTripoMultiClipBatch(rigType, opts);
+
+    // Stage 2: Auto-rig (skipped when resuming a persisted animationTaskId)
+    let finalTaskId: string | undefined = animationTaskId ?? rigTaskId;
+    let finalOutput: Record<string, unknown> | undefined;
+    let finalData: Record<string, unknown> = {};
+
+    if (!animationTaskId) {
+      const rigResult = await submitAndPollTripoSubtask(cfg, {
+        submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/rig`,
+        pollUrlBase,
+        body: useV2
+          ? { type: "animate_rig", original_model_task_id: taskId, out_format: "glb" }
+          : {
+              input: taskId,
+              model: batch.rigModel,
+              rig_type: rigType,
+              spec: "tripo",
+              out_format: "glb",
+            },
+        actionLabel: "animate_rig",
+        ...(rigTaskId ? { existingTaskId: rigTaskId } : {}),
+        onSubmitted: (id) => {
+          rigTaskId = id;
+          opts?.onCheckpoint?.({
+            ...(checkTaskId ? { rigCheckTaskId: checkTaskId } : {}),
+            rigTaskId: id,
+            rigStage: "rig_submitted",
+          });
+        },
+        pollIntervalMs,
+        maxPollAttempts,
+        deadline,
+        sleep,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+      rigTaskId = rigResult.taskId;
+      finalTaskId = rigTaskId;
+      finalOutput = rigResult.output;
+      finalData = rigResult.data;
+      opts?.onCheckpoint?.({
+        ...(checkTaskId ? { rigCheckTaskId: checkTaskId } : {}),
+        rigTaskId,
+        rigStage: "rig_completed",
+      });
+    }
+
+    // Stage 3: Retarget (legacy single preset OR Tripo v3 multi-`animations` in-place batch up to 5 clips)
+    let presetApplied: string | undefined;
+    if (batch.uniquePresets.length > 0 || animationTaskId) {
+      const retargetBody = useV2
+        ? {
+            type: "animate_retarget",
+            original_model_task_id: rigTaskId,
+            animation: batch.uniquePresets[0],
+            out_format: "glb",
+          }
+        : batch.isMultiClip
+          ? {
+              input: rigTaskId,
+              animations: batch.uniquePresets,
+              out_format: "glb",
+              animate_in_place: opts?.animationInPlace !== false,
+              export_with_geometry: true,
+            }
+          : {
+              input: rigTaskId,
+              animations: [batch.uniquePresets[0]!],
+              out_format: "glb",
+              bake_animation: true,
+              export_with_geometry: true,
+            };
+
+      const retargetResult = await submitAndPollTripoSubtask(cfg, {
+        submitUrl: useV2 ? `${baseUrl}/task` : `${baseUrl}/animations/retarget`,
+        pollUrlBase,
+        body: retargetBody,
+        actionLabel: "animate_retarget",
+        ...(animationTaskId ? { existingTaskId: animationTaskId } : {}),
+        onSubmitted: (id) => {
+          animationTaskId = id;
+          opts?.onCheckpoint?.({
+            ...(checkTaskId ? { rigCheckTaskId: checkTaskId } : {}),
+            ...(rigTaskId ? { rigTaskId } : {}),
+            animationTaskId: id,
+            rigStage: "animation_submitted",
+          });
+        },
+        pollIntervalMs,
+        maxPollAttempts,
+        deadline,
+        sleep,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      });
+      animationTaskId = retargetResult.taskId;
+      finalTaskId = animationTaskId;
       finalOutput = retargetResult.output;
-      presetApplied = preset;
-      activeRigTaskId = finalTaskId;
+      finalData = retargetResult.data;
+      presetApplied = batch.isMultiClip
+        ? batch.uniquePresets.join(",")
+        : batch.uniquePresets[0];
     }
 
     const downloadUrl =
@@ -1587,7 +2208,9 @@ export async function rigTripoModel3dTask(
     if (!downloadUrl) {
       return {
         rigged: false,
-        rigTaskId: finalTaskId,
+        ...(checkTaskId ? { checkTaskId } : {}),
+        ...(finalTaskId ? { rigTaskId: finalTaskId } : {}),
+        ...(animationTaskId ? { animationTaskId } : {}),
         rigFallbackReason: "Tripo rigging succeeded without a GLB URL",
       };
     }
@@ -1595,19 +2218,61 @@ export async function rigTripoModel3dTask(
       maxBytes,
       ...(opts?.signal ? { signal: opts.signal } : {}),
     });
+
+    let animationClipMap: Record<string, string> | undefined;
+    if (batch.isMultiClip && batch.entries.length > 0) {
+      const providerMeta = extractClipMetadataFromProviderResponse(finalData, finalOutput ?? {});
+      const glbClipNames = extractGlbAnimationClipNames(artifact.bytes);
+      const uniqueIdxByPreset = new Map<string, number>(
+        batch.uniquePresets.map((p, idx) => [p, idx]),
+      );
+      animationClipMap = buildSlotToClipMap({
+        entries: batch.entries.map((e) => ({
+          slot: e.slot,
+          key: e.preset,
+          uniqueIndex: uniqueIdxByPreset.get(e.preset) ?? 0,
+        })),
+        providerMeta,
+        glbClipNames,
+        defaultName: (key) => key,
+      });
+    }
+
+    opts?.onCheckpoint?.({
+      ...(checkTaskId ? { rigCheckTaskId: checkTaskId } : {}),
+      ...(rigTaskId ? { rigTaskId } : {}),
+      ...(animationTaskId ? { animationTaskId } : {}),
+      rigStage: animationTaskId ? "animation_completed" : "settled",
+      rigSettledResultHash: artifact.contentHash,
+    });
+
     return {
       rigged: true,
       artifact,
-      rigTaskId: finalTaskId,
+      ...(checkTaskId ? { checkTaskId } : {}),
+      ...(rigTaskId ? { rigTaskId } : finalTaskId ? { rigTaskId: finalTaskId } : {}),
+      ...(animationTaskId ? { animationTaskId } : {}),
       ...(presetApplied ? { animationPresetApplied: presetApplied } : {}),
+      ...(animationClipMap ? { animationClipMap } : {}),
+      ...(batch.isMultiClip ? { appliedActions: batch.uniquePresets } : {}),
+      ...(batch.warning ? { warning: batch.warning } : {}),
     };
   } catch (err) {
     if (opts?.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
       throw err;
     }
+    if (
+      opts?.rethrowTransientAfterSubmit &&
+      (checkTaskId || rigTaskId || animationTaskId) &&
+      isRetryableRigTransportError(err, opts.signal)
+    ) {
+      throw err;
+    }
     return {
       rigged: false,
-      ...(activeRigTaskId ? { rigTaskId: activeRigTaskId } : {}),
+      ...(checkTaskId ? { checkTaskId } : {}),
+      ...(rigTaskId ? { rigTaskId } : checkTaskId ? { rigTaskId: checkTaskId } : {}),
+      ...(animationTaskId ? { animationTaskId } : {}),
       rigFallbackReason: safeErrorMessage(err, cfg.apiKey, cfg.diagnosticSecrets),
     };
   }
@@ -2118,6 +2783,13 @@ function extractPersistedRigMeta(
   rigged?: boolean;
   rigFallbackReason?: string;
   animationPresetApplied?: string;
+  animationClipMap?: Record<string, string>;
+  checkTaskId?: string;
+  rigTaskId?: string;
+  animationTaskId?: string;
+  rigInputGlbHash?: string;
+  rigActionSetFingerprint?: string;
+  rigSettledResultHash?: string;
   exportFallbackReason?: string;
   warning?: string;
 } {
@@ -2129,6 +2801,13 @@ function extractPersistedRigMeta(
       rigged?: boolean;
       rigFallbackReason?: string;
       animationPresetApplied?: string;
+      animationClipMap?: Record<string, string>;
+      checkTaskId?: string;
+      rigTaskId?: string;
+      animationTaskId?: string;
+      rigInputGlbHash?: string;
+      rigActionSetFingerprint?: string;
+      rigSettledResultHash?: string;
       exportFallbackReason?: string;
       warning?: string;
     } = {};
@@ -2138,6 +2817,24 @@ function extractPersistedRigMeta(
     }
     if (typeof parsed.animationPresetApplied === "string" && parsed.animationPresetApplied.trim()) {
       out.animationPresetApplied = parsed.animationPresetApplied;
+    }
+    const rawClipMap = asRecord(parsed.animationClipMap);
+    if (rawClipMap) {
+      const cleanMap: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawClipMap)) {
+        if (typeof v === "string" && v.trim()) cleanMap[k] = v.trim();
+      }
+      if (Object.keys(cleanMap).length > 0) out.animationClipMap = cleanMap;
+    }
+    if (typeof parsed.checkTaskId === "string" && parsed.checkTaskId.trim()) out.checkTaskId = parsed.checkTaskId;
+    if (typeof parsed.rigTaskId === "string" && parsed.rigTaskId.trim()) out.rigTaskId = parsed.rigTaskId;
+    if (typeof parsed.animationTaskId === "string" && parsed.animationTaskId.trim()) out.animationTaskId = parsed.animationTaskId;
+    if (typeof parsed.rigInputGlbHash === "string" && parsed.rigInputGlbHash.trim()) out.rigInputGlbHash = parsed.rigInputGlbHash;
+    if (typeof parsed.rigActionSetFingerprint === "string" && parsed.rigActionSetFingerprint.trim()) {
+      out.rigActionSetFingerprint = parsed.rigActionSetFingerprint;
+    }
+    if (typeof parsed.rigSettledResultHash === "string" && parsed.rigSettledResultHash.trim()) {
+      out.rigSettledResultHash = parsed.rigSettledResultHash;
     }
     if (typeof parsed.exportFallbackReason === "string" && parsed.exportFallbackReason.trim()) {
       out.exportFallbackReason = safeErrorMessage(parsed.exportFallbackReason, config?.apiKey, config?.diagnosticSecrets);
@@ -2218,7 +2915,19 @@ async function continueModel3dJob(
   opts: Model3dExecutionOptions,
   initialJob: MediaJobRecord,
   config: Model3dProviderConfig,
-  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "assetTier" | "rig" | "animationPreset">,
+  settings: Pick<
+    Model3dResumeSettings,
+    | "mode"
+    | "refine"
+    | "pbr"
+    | "targetPolycount"
+    | "assetTier"
+    | "rig"
+    | "animationPreset"
+    | "animationPresets"
+    | "animationActions"
+    | "animationInPlace"
+  >,
 ): Promise<GenerateModel3dWithJournalResult> {
   const { journal, signal } = opts;
   const processing = journal.claimRemoteProcessing(initialJob.jobId, initialJob.version, opts.ownerPid);
@@ -2420,40 +3129,124 @@ async function continueModel3dJob(
         rigged?: boolean;
         rigFallbackReason?: string;
         animationPresetApplied?: string;
+        animationClipMap?: Record<string, string>;
+        checkTaskId?: string;
+        rigTaskId?: string;
+        animationTaskId?: string;
+        rigInputGlbHash?: string;
+        rigActionSetFingerprint?: string;
+        rigSettledResultHash?: string;
       } = {};
-      if (settings.rig && job.model3dResume?.rigAttemptStarted) {
-        rigMeta = {
-          rigged: false,
-          rigFallbackReason: "An earlier cloud rigging attempt was interrupted; recovered the original GLB without resubmitting it",
-        };
-      } else if (settings.rig) {
-        signal?.throwIfAborted();
-        const claim = journal.claimModel3dRig(job.jobId, job.version, opts.ownerPid);
-        job = claim.job;
-        if (!claim.claimed) {
-          return job.status === "completed" ? await completedModel3d(opts, job, config) : currentJobResult(job, config);
-        }
-        const rigResult = await rigCloudModel3dTask(config, {
-          baseTaskId: providerJobId,
-          ...(settings.animationPreset !== undefined ? { animationPreset: settings.animationPreset } : {}),
-          ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
-          ...(opts.maxPollAttempts !== undefined ? { maxPollAttempts: opts.maxPollAttempts } : {}),
-          ...(opts.maxWaitMs !== undefined ? { maxWaitMs: opts.maxWaitMs } : {}),
-          ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
-          ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
-          ...(signal ? { signal } : {}),
+      let rigWarning: string | undefined;
+      if (settings.rig) {
+        const inputGlbHash = finalArtifact.contentHash;
+        const actionSetFingerprint = computeAnimationActionSetFingerprint({
+          animationPreset: settings.animationPreset,
+          animationPresets: settings.animationPresets,
+          animationActions: settings.animationActions,
+          animationInPlace: settings.animationInPlace,
         });
-        if (rigResult.rigged && rigResult.artifact) {
-          finalArtifact = rigResult.artifact;
-          rigMeta = {
-            rigged: true,
-            ...(rigResult.animationPresetApplied ? { animationPresetApplied: rigResult.animationPresetApplied } : {}),
-          };
-        } else {
+        const checkpoint = job.checkpoint;
+        const persistedTaskIdPresent = Boolean(
+          checkpoint?.rigCheckTaskId || checkpoint?.rigTaskId || checkpoint?.animationTaskId,
+        );
+        const fingerprintMatches =
+          !checkpoint?.rigActionSetFingerprint || checkpoint.rigActionSetFingerprint === actionSetFingerprint;
+        const inputHashMatches =
+          !checkpoint?.rigInputGlbHash || checkpoint.rigInputGlbHash === inputGlbHash;
+
+        const recordRigCheckpoint = (patch: Partial<MediaJobCheckpoint>): void => {
+          const cleanPatch: MediaJobCheckpoint = {};
+          if (patch.rigCheckTaskId !== undefined) cleanPatch.rigCheckTaskId = patch.rigCheckTaskId;
+          if (patch.rigTaskId !== undefined) cleanPatch.rigTaskId = patch.rigTaskId;
+          if (patch.animationTaskId !== undefined) cleanPatch.animationTaskId = patch.animationTaskId;
+          if (patch.rigInputGlbHash !== undefined) cleanPatch.rigInputGlbHash = patch.rigInputGlbHash;
+          if (patch.rigActionSetFingerprint !== undefined) cleanPatch.rigActionSetFingerprint = patch.rigActionSetFingerprint;
+          if (patch.rigSettledResultHash !== undefined) cleanPatch.rigSettledResultHash = patch.rigSettledResultHash;
+          if (patch.rigStage !== undefined) cleanPatch.rigStage = patch.rigStage;
+          if (patch.rigType !== undefined) cleanPatch.rigType = patch.rigType;
+          if (Object.keys(cleanPatch).length === 0) return;
+          job = journal.recordCheckpoint(job.jobId, {
+            checkpoint: cleanPatch,
+            expectedVersion: job.version,
+          });
+        };
+
+        if (job.model3dResume?.rigAttemptStarted && (!persistedTaskIdPresent || !fingerprintMatches || !inputHashMatches)) {
           rigMeta = {
             rigged: false,
-            rigFallbackReason: rigResult.rigFallbackReason ?? "Cloud rigging unavailable; preserved textured base GLB",
+            rigFallbackReason: !persistedTaskIdPresent
+              ? "An earlier cloud rigging attempt was interrupted before a provider task ID was recorded; recovered the original GLB without resubmitting it"
+              : "Persisted rigging checkpoint did not match the requested GLB or action set; recovered the original GLB without resubmitting it",
+            rigInputGlbHash: checkpoint?.rigInputGlbHash ?? inputGlbHash,
+            rigActionSetFingerprint: checkpoint?.rigActionSetFingerprint ?? actionSetFingerprint,
           };
+          recordRigCheckpoint({ rigStage: "fallback_base" });
+        } else {
+          signal?.throwIfAborted();
+          let resumeState: RigResumeState | undefined;
+          if (job.model3dResume?.rigAttemptStarted) {
+            resumeState = {
+              ...(checkpoint?.rigCheckTaskId ? { checkTaskId: checkpoint.rigCheckTaskId } : {}),
+              ...(checkpoint?.rigTaskId ? { rigTaskId: checkpoint.rigTaskId } : {}),
+              ...(checkpoint?.animationTaskId ? { animationTaskId: checkpoint.animationTaskId } : {}),
+              ...(checkpoint?.rigType ? { rigType: checkpoint.rigType } : {}),
+              ...(checkpoint?.rigStage ? { rigStage: checkpoint.rigStage } : {}),
+            };
+          } else {
+            const claim = journal.claimModel3dRig(job.jobId, job.version, opts.ownerPid);
+            job = claim.job;
+            if (!claim.claimed) {
+              return job.status === "completed" ? await completedModel3d(opts, job, config) : currentJobResult(job, config);
+            }
+            recordRigCheckpoint({
+              rigInputGlbHash: inputGlbHash,
+              rigActionSetFingerprint: actionSetFingerprint,
+            });
+          }
+
+          const rigResult = await rigCloudModel3dTask(config, {
+            baseTaskId: providerJobId,
+            ...(settings.animationPreset !== undefined ? { animationPreset: settings.animationPreset } : {}),
+            ...(settings.animationPresets !== undefined ? { animationPresets: settings.animationPresets } : {}),
+            ...(settings.animationActions !== undefined ? { animationActions: settings.animationActions } : {}),
+            ...(settings.animationInPlace !== undefined ? { animationInPlace: settings.animationInPlace } : {}),
+            ...(resumeState ? { resumeState } : {}),
+            onCheckpoint: recordRigCheckpoint,
+            rethrowTransientAfterSubmit: true,
+            ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
+            ...(opts.maxPollAttempts !== undefined ? { maxPollAttempts: opts.maxPollAttempts } : {}),
+            ...(opts.maxWaitMs !== undefined ? { maxWaitMs: opts.maxWaitMs } : {}),
+            ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+            ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          if (rigResult.warning) rigWarning = rigResult.warning;
+          if (rigResult.rigged && rigResult.artifact) {
+            finalArtifact = rigResult.artifact;
+            rigMeta = {
+              rigged: true,
+              ...(rigResult.animationPresetApplied ? { animationPresetApplied: rigResult.animationPresetApplied } : {}),
+              ...(rigResult.animationClipMap ? { animationClipMap: rigResult.animationClipMap } : {}),
+              ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
+              ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
+              ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+              rigInputGlbHash: inputGlbHash,
+              rigActionSetFingerprint: actionSetFingerprint,
+              rigSettledResultHash: rigResult.artifact.contentHash,
+            };
+          } else {
+            rigMeta = {
+              rigged: false,
+              rigFallbackReason: rigResult.rigFallbackReason ?? "Cloud rigging unavailable; preserved textured base GLB",
+              ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
+              ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
+              ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+              rigInputGlbHash: inputGlbHash,
+              rigActionSetFingerprint: actionSetFingerprint,
+            };
+            recordRigCheckpoint({ rigStage: "fallback_base" });
+          }
         }
       }
       const optimized = await optimizeDownloadedModel3dArtifact(finalArtifact, {
@@ -2463,12 +3256,15 @@ async function continueModel3dJob(
         ...(signal ? { signal } : {}),
       });
       finalArtifact = optimized.artifact;
+      if (rigMeta.rigged && finalArtifact.contentHash !== rigMeta.rigSettledResultHash) {
+        rigMeta.rigSettledResultHash = finalArtifact.contentHash;
+      }
       let localPath: string | undefined;
       if (opts.persistArtifact) {
         const persisted = await opts.persistArtifact({ ...finalArtifact, job, providerJobId });
         localPath = typeof persisted === "string" ? persisted : persisted.localPath;
       }
-      const combinedWarning = [poll.warning, optimized.warning]
+      const combinedWarning = [poll.warning, rigWarning, optimized.warning]
         .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
         .join(" ");
       const exportWarningMeta: { exportFallbackReason?: string; warning?: string } = {
@@ -2594,6 +3390,9 @@ export function claimModel3dSubmission(
     assetTier: resolvedAssetTier,
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
+    ...(req.animationPresets !== undefined ? { animationPresets: req.animationPresets } : {}),
+    ...(req.animationActions !== undefined ? { animationActions: req.animationActions } : {}),
+    ...(req.animationInPlace !== undefined ? { animationInPlace: req.animationInPlace } : {}),
   };
   const existing = journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey);
   // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.

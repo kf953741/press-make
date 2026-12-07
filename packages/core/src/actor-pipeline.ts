@@ -493,7 +493,7 @@ export function buildActorContractFromInspection(params: {
 
   if (role === "humanoid_actor" && !readyForAnimation) {
     warnings.push(
-      `Humanoid actor lacks animation-ready skinning (skins=${inspection.skinCount}, joints=${inspection.jointCount}, coverage=${Math.round(inspection.humanoidRigCoverage * 100)}%). Run with Blender autoRig=true or pair with a verified articulated rig.`,
+      `Humanoid actor lacks animation-ready skinning (skins=${inspection.skinCount}, joints=${inspection.jointCount}, coverage=${Math.round(inspection.humanoidRigCoverage * 100)}%). Use cloud auto-rigging (Meshy/Tripo), import a rigged GLB, or drive with the zero-Blender runtime character controller.`,
     );
   }
   const wheelNodes = params.wheelNodes ? [...params.wheelNodes] : [];
@@ -503,7 +503,7 @@ export function buildActorContractFromInspection(params: {
 
   if (!inspection.pivotGrounded) {
     warnings.push(
-      `Actor pivot is not grounded (minY=${minY.toFixed(3)}m); apply pivotOffsetY=${pivotOffsetY}m at runtime or normalize in Blender.`,
+      `Actor pivot is not grounded (minY=${minY.toFixed(3)}m); apply pivotOffsetY=${pivotOffsetY}m at runtime or normalize with zero-Blender WASM optimization.`,
     );
   }
   if (role === "vehicle_prop" && rigStatus === "fused-single-mesh") {
@@ -782,7 +782,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     "Use an offline master such as art-source/<name>_raw.glb as inputPath and write the normalized runtime output to a separate path under assets/models/<name>.glb.";
   if (needsSimplify && hasDeformation) {
     throw new Error(
-      "Cannot simplify a skinned actor or morph-target geometry automatically. Keep an unrigged raw master under art-source/<name>_raw.glb as inputPath, simplify/normalize it to assets/models/<name>.glb (with autoRig: true if needed), or omit explicit maxTriangles to preserve the existing rig.",
+      "Cannot simplify a skinned actor or morph-target geometry automatically. Keep an unrigged raw master under art-source/<name>_raw.glb as inputPath, simplify/normalize it to assets/models/<name>.glb before rigging, or omit explicit maxTriangles to preserve the existing rig.",
     );
   }
   const textureLimit = options.maxTextureDimension ?? defaultBudget?.maxTextureDimension;
@@ -823,9 +823,14 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   );
   const needsCentering = options.centerOnOrigin && inspection.bounds && [0, 2].some((axis) =>
     Math.abs(inspection.bounds!.min[axis]! * 0.5 + inspection.bounds!.max[axis]! * 0.5) > 0.002);
+  const needsBoundsNormalization = Boolean(
+    needsCentering ||
+    !inspection.bounds ||
+    Math.abs(inspection.bounds.min[1]) > 0.002 ||
+    Math.abs(inspection.bounds.max[1] - targetHeight) > 0.002,
+  );
   const needsGeometryPass = needsDecompress || needsSimplify || needsMaterialUpgrade || options.autoRig ||
-    needsCentering || !inspection.bounds || Math.abs(inspection.bounds.min[1]) > 0.002 ||
-    Math.abs(inspection.bounds.max[1] - targetHeight) > 0.002 ||
+    needsBoundsNormalization ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
   const needsBlender = needsGeometryPass || needsTextureResize || needsTextureEncode;
@@ -837,8 +842,15 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     !options.spawnSpec &&
     !options.autoRig &&
     !needsStylePass &&
-    !needsMaterialUpgrade &&
-    !needsDecompress;
+    !needsMaterialUpgrade;
+  const canUseWasmFallback = !options.spawnSpec && !needsMaterialUpgrade;
+  const needsWasmTransform = Boolean(
+    needsBoundsNormalization ||
+    needsSimplify ||
+    needsDecompress ||
+    needsTextureResize ||
+    needsTextureEncode,
+  );
 
   const runWasmNormalization = async (): Promise<void> => {
     const wasmDraco =
@@ -850,10 +862,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
       targetPolycount: wasmTargetPolycount,
       maxTextureDimension: textureLimit ?? 4096,
       draco: wasmDraco,
-      ...(needsGeometryPass ? { targetHeightMeters: targetHeight, groundAndCenter: true } : {}),
+      ...(needsBoundsNormalization ? { targetHeightMeters: targetHeight, groundAndCenter: true } : {}),
       textureEncoding,
       skipSimplify: !needsSimplify,
-      preserveDeformationGeometry: !explicitMaxTriangles,
+      preserveDeformationGeometry: true,
       ...(signal ? { signal } : {}),
     });
     bytes = Buffer.from(wasmRes.bytes.buffer, wasmRes.bytes.byteOffset, wasmRes.bytes.byteLength);
@@ -862,7 +874,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
       throw new Error("WASM actor normalization did not produce verified runtime geometry");
     }
     hasSmoothNormals = inspectGlbSmoothNormals(bytes);
-    if (needsGeometryPass) {
+    if (needsBoundsNormalization) {
       const tolerance = Math.max(0.002, targetHeight * 0.005);
       if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1] - targetHeight) > tolerance) {
         throw new Error("Exported actor world bounds do not match the requested ground and height");
@@ -923,14 +935,26 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           mode = "blender-normalized";
           blenderVersion = blender.version;
         } finally { await rm(temp, { recursive: true, force: true }); }
-      } else if (canUseWasm) {
-        await runWasmNormalization();
       } else if (needsMaterialUpgrade) {
-        throw new Error("Blender 4.1+ is required to convert legacy KHR_materials_pbrSpecularGlossiness materials");
-      } else if (needsDecompress || needsSimplify || needsTextureResize || needsTextureEncode) {
-        throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
+        throw new Error(
+          "该 GLB 使用了已废弃的旧版 KHR_materials_pbrSpecularGlossiness 材质扩展，请重新导出为标准 glTF 2.0 PBR Metallic-Roughness 格式的 GLB 后导入。",
+        );
+      } else if (canUseWasmFallback) {
+        if (options.autoRig && !inspection.hasSkinningAttributes) {
+          warnings.push(
+            "当前走零 Blender 纯 WASM/契约路径，未执行离线自动绑骨；如需骨骼动作，请使用云端自动绑骨（Meshy/Tripo）或导入已带骨骼的 GLB，运行时也将自动启用程序动作。",
+          );
+        }
+        if (needsStylePass) {
+          warnings.push(
+            "已通过零 Blender WASM 路径完成规范化，风格化着色与描边将由运行时材质接管。",
+          );
+        }
+        if (needsWasmTransform) {
+          await runWasmNormalization();
+        }
       } else {
-        warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+        warnings.push("已生成角色契约并在运行时进行尺寸与朝向规范化（无需安装外部 3D 软件）。");
       }
     }
   }

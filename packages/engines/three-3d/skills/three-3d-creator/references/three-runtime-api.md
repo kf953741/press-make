@@ -78,9 +78,9 @@ vfx.dispose();
 - **Custom AI `.vfx.json` recipes**: Author via `pressmake_asset(action="create_vfx_recipe")` into `src/vfx/<slug>.vfx.json`, import statically (`import customVfx from "./vfx/<slug>.vfx.json"`), and register via `vfx.registerRecipe(customVfx)` (or `vfx.registerRecipe(id, doc)` / `vfx.registerRecipes(listOrRecord)`), then spawn with `vfx.spawn("<slug>", opts)`. Also supports ad-hoc pooled `vfx.spawnCustom(doc, opts)`, `vfx.hasRecipe(id)`, `vfx.listRecipes()`, `vfx.unregisterRecipe(id)` (zero-leak disposal), and `sanitizeVfxRecipe` / `parseVfxRecipe`. Full schema & verified examples in `references/custom-vfx-authoring.md`.
 - Supports `attachTo?: THREE.Object3D`, `durationScale`, `loop`, `startTime`, and per-spawn `surfaceMode` / `contrastBoost` / `darkRim` overrides. On overflow the oldest effect detaches and its render resources return to the pool. PressMake's bounds helpers skip VFX nodes via `userData.ignoreBounds = true`.
 
-## 4. Actors, Animation Graph & Humanoid IK
+## 4. Actors, Character Animation Controller, Unified Bone Sockets & Humanoid IK
 
-Import `loadActorWithContract` from the root or `/actor-loader`, `createActorAnimationGraph` from the root, and the IK helpers from the root or `/rig`.
+Import `loadActorWithContract` from the root or `/actor-loader`, `createCharacterAnimationController` / `cloneCharacterVisual` from the root or `/character-controller`, `resolveActorSockets` / `attachToSocket` / `getSocket` from the root or `/socket-resolver`, `createActorAnimationGraph` from the root, and the IK helpers from the root or `/rig`.
 
 ```ts
 loadActorWithContract(opts: LoadActorWithContractOptions): {
@@ -89,6 +89,18 @@ loadActorWithContract(opts: LoadActorWithContractOptions): {
   readonly ready: Promise<LoadedGlbAsset>;
   dispose(): void;
 }
+
+createCharacterAnimationController(opts: CharacterAnimationControllerOptions): CharacterAnimationController
+// opts: { visualRoot, simulationRoot?, clips?, contract?, clipMap?, moves?, contactBus?, strictClipBinding?, cloneVisual? }
+// methods: setLocomotion({ speed, guarding }), playAction({ kind: "light"|"heavy"|"special"|"hit"|"ko", actionId }),
+//          stepFixed({ tick, dt, hitStopped }), onMarker(listener), confirmHit({ actionId, targetId, simTick }),
+//          attachToSocket(socket, obj, localGrip?), getSocket(socket), getAnimationDiagnostics(), rebindVisual(...), reset(), dispose()
+
+resolveActorSockets(root: THREE.Object3D, opts?: ResolveActorSocketsOptions): ActorSocketResolver
+// Canonical sockets: "rightHand" | "leftHand" | "chest" | "head" | "leftFoot" | "rightFoot" (maps legacy handRight/footLeft/etc.)
+// Priority: explicit socketMap / Socket_*|Mount_*|Anchor_* -> unique boneMap/humanoid bone alias -> fixed rest local AABB anchor
+attachToSocket(resolverOrRoot, socketName, object3D, localGrip?): SocketAttachmentHandle // idempotent detach(); caller owns asset disposal
+getSocket(resolverOrRoot, socketName): THREE.Object3D | null // pass directly to vfx.spawn / vfx.spawnCustom({ attachTo })
 
 createActorAnimationGraph(
   root: THREE.Object3D,

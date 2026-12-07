@@ -21,8 +21,9 @@ import {
   countGlbGeoOpenEdges,
   optimizeGlbZeroBlender,
   resolveModel3dTargetPolycount,
+  verifyRiggedGlbEquivalence,
 } from "./glb-wasm-optimizer.js";
-import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 
 function editGlbJson(bytes: Uint8Array, edit: (json: GLTF.IGLTF) => void): Buffer {
   const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -409,5 +410,164 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
     expect(inspectGlbBuffer(ok100k).warnings.some((w) => /High polygon count/i.test(w))).toBe(false);
     const warn125k = buildMinimalValidGlb({ triangles: 125_000 });
     expect(inspectGlbBuffer(warn125k).warnings.some((w) => /High polygon count/i.test(w))).toBe(true);
+  });
+
+  it("enforces semantic skin, multi-joint weight, morph target, and multi-clip TRS animation equivalence through WASM & Draco", async () => {
+    // 1. Multi-joint (>=2 influences/vertex) + 2 real TRS AnimationClips (Idle + Attack) without morph: Draco succeeds & passes equivalence!
+    const animatedNoMorph = buildAnimatedSkinnedHumanoidGlb({ includeMorphTarget: false });
+    const dracoAnimated = await optimizeGlbZeroBlender(animatedNoMorph, {
+      targetPolycount: 100, // deliberately below mesh tri count to verify deformation preservation skips decimation!
+      draco: true,
+    });
+    expect(dracoAnimated.simplified).toBe(false);
+    expect(dracoAnimated.dracoEncoded).toBe(true);
+    expect(dracoAnimated.rigEquivalence?.equivalent).toBe(true);
+    expect(dracoAnimated.rigEquivalence?.summary.skinCount).toBe(1);
+    expect(dracoAnimated.rigEquivalence?.summary.totalJoints).toBe(36);
+    expect(dracoAnimated.rigEquivalence?.summary.animationCount).toBe(2);
+    expect(dracoAnimated.rigEquivalence?.summary.channelCount).toBe(7);
+    expect(dracoAnimated.rigEquivalence?.summary.maxIbmError).toBeLessThanOrEqual(1e-4);
+    expect(dracoAnimated.rigEquivalence?.summary.maxAnimationValueError).toBeLessThanOrEqual(1e-4);
+
+    const reportDraco = await inspectGlbBufferAsync(dracoAnimated.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(reportDraco.geometryVerified).toBe(true);
+    expect(reportDraco.hasSkinningAttributes).toBe(true);
+    expect(reportDraco.animationCount).toBe(2);
+
+    // 2. Multi-joint + 2 real TRS clips + morph target + weights channel:
+    // If Draco breaks morph correspondence it MUST fall back cleanly to verified uncompressed output (NEVER ship broken morph/rig!).
+    const animatedWithMorph = buildAnimatedSkinnedHumanoidGlb({ includeMorphTarget: true });
+    const morphResult = await optimizeGlbZeroBlender(animatedWithMorph, {
+      targetPolycount: 100_000,
+      draco: true,
+    });
+    expect(morphResult.rigEquivalence?.equivalent).toBe(true);
+    expect(morphResult.rigEquivalence?.summary.morphTargetCount).toBe(1);
+    expect(morphResult.rigEquivalence?.summary.animationCount).toBe(2);
+    expect(morphResult.rigEquivalence?.summary.channelCount).toBe(8);
+    const morphReport = await inspectGlbBufferAsync(morphResult.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(morphReport.geometryVerified).toBe(true);
+    expect(morphReport.hasMorphTargets).toBe(true);
+    expect(morphReport.hasSkinningAttributes).toBe(true);
+    expect(morphReport.animationCount).toBe(2);
+  });
+
+  it("disallows bypassing deformation protection and rejects unbound or unpaired JOINTS/WEIGHTS attributes", async () => {
+    const animated = buildAnimatedSkinnedHumanoidGlb({ includeMorphTarget: true });
+
+    // Bypassing preserveDeformationGeometry on skinned/morph GLB MUST fail hard!
+    await expect(
+      optimizeGlbZeroBlender(animated, { preserveDeformationGeometry: false, draco: false }),
+    ).rejects.toThrow(/Cannot disable deformation geometry protection/);
+
+    // Morph-only (unskinned) GLB also disallows preserveDeformationGeometry: false
+    const morphOnly = editGlbJson(animated, (json) => {
+      delete json.skins;
+      delete json.animations;
+      for (const n of json.nodes ?? []) delete n.skin;
+      for (const p of json.meshes?.[0]?.primitives ?? []) {
+        delete p.attributes.JOINTS_0;
+        delete p.attributes.WEIGHTS_0;
+      }
+    });
+    await expect(
+      optimizeGlbZeroBlender(morphOnly, { preserveDeformationGeometry: false, draco: false }),
+    ).rejects.toThrow(/Cannot disable deformation geometry protection/);
+
+    // Unbound JOINTS_0/WEIGHTS_0 without any bound skin MUST be rejected!
+    const unbound = editGlbJson(animated, (json) => {
+      for (const n of json.nodes ?? []) delete n.skin;
+    });
+    await expect(optimizeGlbZeroBlender(unbound, { draco: false })).rejects.toThrow(/unbound to any skin/);
+
+    // Unpaired JOINTS_0 without WEIGHTS_0 MUST be rejected!
+    const unpaired = editGlbJson(animated, (json) => {
+      delete json.meshes![0]!.primitives[0]!.attributes.WEIGHTS_0;
+    });
+    await expect(optimizeGlbZeroBlender(unpaired, { draco: false })).rejects.toThrow(/no paired WEIGHTS_0/);
+  });
+
+  it("detects corrupted IBMs, joint order, animation tracks, morph weights, and skin weights in verifyRiggedGlbEquivalence", async () => {
+    const io = new NodeIO();
+    const baseBytes = buildAnimatedSkinnedHumanoidGlb({ includeMorphTarget: true });
+    const srcDoc = await io.readBinary(baseBytes);
+
+    // Identical clone passes
+    expect(verifyRiggedGlbEquivalence(srcDoc, await io.readBinary(baseBytes)).equivalent).toBe(true);
+
+    // 1. Mutated inverse-bind matrix (> 1e-4) fails
+    const badIbm = await io.readBinary(baseBytes);
+    const ibmAcc = badIbm.getRoot().listSkins()[0]!.getInverseBindMatrices()!;
+    const ibmArr = new Float32Array(ibmAcc.getArray() as Float32Array);
+    ibmArr[13] = ibmArr[13]! + 0.02;
+    ibmAcc.setArray(ibmArr);
+    const ibmRes = verifyRiggedGlbEquivalence(srcDoc, badIbm);
+    expect(ibmRes.equivalent).toBe(false);
+    expect(ibmRes.reasons.some((r) => /inverseBindMatrices/.test(r))).toBe(true);
+
+    // 2. Renamed/reordered joint fails
+    const badJoint = await io.readBinary(baseBytes);
+    badJoint.getRoot().listSkins()[0]!.listJoints()[4]!.setName("corrupted_spine");
+    const jointRes = verifyRiggedGlbEquivalence(srcDoc, badJoint);
+    expect(jointRes.equivalent).toBe(false);
+    expect(jointRes.reasons.some((r) => /name\/order mismatch/.test(r))).toBe(true);
+
+    // 3. Dropped animation channel or changed interpolation fails
+    const badAnim = await io.readBinary(baseBytes);
+    const atk = badAnim.getRoot().listAnimations().find((a) => a.getName() === "Attack")!;
+    atk.listChannels()[0]!.getSampler()!.setInterpolation("STEP");
+    const animRes = verifyRiggedGlbEquivalence(srcDoc, badAnim);
+    expect(animRes.equivalent).toBe(false);
+    expect(animRes.reasons.some((r) => /interpolation mismatch/.test(r))).toBe(true);
+
+    // 4. Corrupted morph default weights fails
+    const badMorph = await io.readBinary(baseBytes);
+    badMorph.getRoot().listMeshes()[0]!.setWeights([0.9]);
+    const morphRes = verifyRiggedGlbEquivalence(srcDoc, badMorph);
+    expect(morphRes.equivalent).toBe(false);
+    expect(morphRes.reasons.some((r) => /default morph weight/.test(r))).toBe(true);
+
+    // 5. Corrupted vertex skinning weights fails (both uncompressed and Draco checks)
+    const badWeights = await io.readBinary(baseBytes);
+    const jAcc = badWeights.getRoot().listMeshes()[0]!.listPrimitives()[0]!.getAttribute("JOINTS_0")!;
+    const jArr = new Uint16Array(jAcc.getArray() as Uint16Array);
+    jArr.fill(1); // force all vertices to joint 1 (destroys multi-joint distribution!)
+    jAcc.setArray(jArr);
+    const weightRes = verifyRiggedGlbEquivalence(srcDoc, badWeights, { dracoCompressed: true });
+    expect(weightRes.equivalent).toBe(false);
+    expect(weightRes.reasons.some((r) => /joint-weight distribution|correspondence/.test(r))).toBe(true);
+  });
+
+  it("keeps mesh and skeleton identically aligned under normalization wrapper for sibling scene roots and nested wrappers", async () => {
+    for (const layout of ["sibling-roots", "nested-wrappers"] as const) {
+      const shifted = buildAnimatedSkinnedHumanoidGlb({
+        includeMorphTarget: false,
+        layout,
+        offset: [1.8, -0.45, -0.9],
+        scale: 0.5,
+      });
+      const opt = await optimizeGlbZeroBlender(shifted, {
+        targetHeightMeters: 1.9,
+        groundAndCenter: true,
+        draco: true,
+      });
+      expect(opt.rigEquivalence?.equivalent).toBe(true);
+
+      const report = await inspectGlbBufferAsync(opt.bytes, {
+        strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+      });
+      expect(report.geometryVerified).toBe(true);
+      expect(report.hasSkinningAttributes).toBe(true);
+      expect(report.pivotGrounded).toBe(true);
+      expect(report.bounds).not.toBeNull();
+      expect(report.bounds!.min[1]).toBeCloseTo(0, 2);
+      expect(report.bounds!.max[1]).toBeCloseTo(1.9, 2);
+      expect((report.bounds!.min[0] + report.bounds!.max[0]) / 2).toBeCloseTo(0, 2);
+      expect((report.bounds!.min[2] + report.bounds!.max[2]) / 2).toBeCloseTo(0, 2);
+    }
   });
 });
