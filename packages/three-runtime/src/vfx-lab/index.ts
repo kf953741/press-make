@@ -1,0 +1,100 @@
+/*
+ * Adapted from spellbound-labs/vfx.lab (https://github.com/spellbound-labs/vfx.lab)
+ * Copyright (c) 2026 Spellbound Labs
+ * Licensed under the MIT License. See THIRD_PARTY_NOTICES.md in the repository root.
+ */
+
+export {
+  VFX_PALETTE_IDS,
+  VFX_PRESET_IDS,
+  type VfxBaseLayerSpec,
+  type VfxCurvePoint,
+  type VfxEaseName,
+  type VfxGradMapMode,
+  type VfxGradientStop,
+  type VfxInstanceHandle,
+  type VfxLabManager,
+  type VfxLabManagerOptions,
+  type VfxLabStats,
+  type VfxLayerSpec,
+  type VfxMangaLayerSpec,
+  type VfxMangaMode,
+  type VfxMeshFacing,
+  type VfxMeshLayerSpec,
+  type VfxMeshPrimitive,
+  type VfxNoiseType,
+  type VfxPaletteId,
+  type VfxPaletteInput,
+  type VfxPaletteSpec,
+  type VfxParticleEmitMode,
+  type VfxParticleEmitterShape,
+  type VfxParticleLayerSpec,
+  type VfxParticleMotionMode,
+  type VfxParticlePathEmitMode,
+  type VfxPathSpec,
+  type VfxPresetDefinition,
+  type VfxPresetId,
+  type VfxPresetMetadata,
+  type VfxRibbonFace,
+  type VfxRibbonLayerSpec,
+  type VfxRibbonMode,
+  type VfxScreenCue,
+  type VfxScreenLayerSpec,
+  type VfxSpawnOptions,
+  type VfxSpriteShape,
+  type VfxSurfaceLayerProps,
+  type VfxVec2Tuple,
+  type VfxVec3Like,
+  type VfxVec3Tuple,
+} from "./types.js";
+
+export {
+  EASE,
+  RAMP_WIDTH,
+  VFX_PALETTES,
+  bakeRampTexture,
+  clamp,
+  ease,
+  evalCurve,
+  evalGradient,
+  hexToHsl,
+  hexToRgb,
+  hslToHex,
+  lerp,
+  makeRampTexture,
+  paletteCacheKey,
+  recolorLayers,
+  rgbToHex,
+  rng,
+  type VfxRampSource,
+} from "./math.js";
+
+export { PATH_SAMPLES, PathData } from "./path-data.js";
+
+export { G_NOISE, G_PATH, G_SURF, G_TONE, M_FS, M_VS, P_FS, P_VS, R_FS, R_VS } from "./shaders.js";
+
+export {
+  FACES,
+  GRAD_MAPS,
+  MeshFX,
+  NOISE_TYPES,
+  ParticleFX,
+  RibbonFX,
+  SPRITES,
+  primGeometry,
+  ribbonGeometry,
+  spikesGeo,
+  surfGeo,
+  type SpatialFxLayer,
+  type VfxLayerContext,
+} from "./layers.js";
+
+export {
+  VFX_CURVES,
+  VFX_PRESET_METADATA,
+  VFX_PRESET_REGISTRY,
+  getVfxPreset,
+  listVfxPresets,
+} from "./presets.js";
+
+export { createVfxLabManager } from "./manager.js";

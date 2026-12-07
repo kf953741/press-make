@@ -103,6 +103,10 @@
       "types": "./dist/stylized-vfx.d.ts",
       "import": "./dist/stylized-vfx.js"
     },
+    "./vfx-presets": {
+      "types": "./dist/vfx-lab/index.d.ts",
+      "import": "./dist/vfx-lab/index.js"
+    },
     "./scene-probe": {
       "types": "./dist/scene-probe.d.ts",
       "import": "./dist/scene-probe.js"

@@ -57,6 +57,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 ## 4. Assets, Batching, Clean Cover & Verification
 - `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`) → `resume_media` → `process_3d_actor` (`+Y` up, `-Z` forward).
 - Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
+- **Skill / Combat GPU VFX**: Use `createVfxLabManager(ctx.scene, { onScreenCue })` from `@pressmake/three-runtime` instead of hand-coding crude particle bursts — 1-line `vfx.spawn("crescent-slash" | "flame-pillar" | "frost-nova" | "thunder-strike" | "rift-portal" | "level-up" | ...26 presets, { position, rotationY, palette })`, drive deterministically with `vfx.update(ctx.tick / 60)`, call `vfx.reset()` in `onReset`. Full 26-preset & 10-palette catalog in `references/three-runtime-api.md`.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";
