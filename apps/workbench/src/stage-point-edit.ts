@@ -1,7 +1,7 @@
-import type { StableObjectRef } from "@pressmake/protocol";
+import { StableObjectRefSchema, type StableObjectRef } from "@pressmake/protocol";
+import { matchesPointEditFrame, type PointEditFrameIdentity } from "./bridge-client.js";
 import {
   computeScaledDimensions,
-  resolveContainedDisplayRect,
   resolveImageDimensions,
   validateAnnotatedPngDataUrl,
   type AnnotatorImageSource,
@@ -140,19 +140,20 @@ export interface StagePointEditControllerDeps {
   readonly getActiveTab: () => string;
   readonly getMountGeneration: () => number;
   readonly getCurrentPreview: () => PreviewSessionInfo | null;
-  readonly getLastProjection: () => StageProjectionSnapshot | null;
-  readonly getBridgeMode: () => string;
-  readonly pickBridgeObject: (normX: number, normY: number) => Promise<ProjectedStageObject | null>;
-  readonly captureStageFrame: (rect: { x: number; y: number; width: number; height: number }) => Promise<string | null>;
+  readonly readBridgeFrame: () => Promise<StageProjectionSnapshot | null>;
+  readonly pickBridgeObject: (normX: number, normY: number, frame: PointEditFrameIdentity) => Promise<ProjectedStageObject | null>;
+  readonly captureStageFrame: (rect: { x: number; y: number; width: number; height: number }) => Promise<{
+    dataUrl: string | null;
+    boundsCss?: { x: number; y: number; width: number; height: number };
+    pageZoom?: number;
+  }>;
   readonly onBeforeOpen?: () => void;
   readonly onActiveChange?: (active: boolean) => void;
-  readonly onAttachSample: (result: StagePointEditAttachmentResult) => boolean | Promise<boolean>;
+  readonly onAttachSample: (result: StagePointEditAttachmentResult) => boolean;
   readonly showToast: (message: string, durationMs?: number) => void;
   readonly loadImage?: (dataUrl: string) => Promise<CanvasImageSource | AnnotatorImageSource>;
   readonly createCanvas?: (width: number, height: number) => PointEditCropCanvasLike;
   readonly getDevicePixelRatio?: () => number;
-  readonly getPageZoom?: () => number;
-  readonly getWindowViewport?: () => { width: number; height: number };
 }
 
 export interface StagePointEditController {
@@ -182,16 +183,24 @@ function finiteNonNegative(val: number | undefined, fallback = 0): number {
   return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : fallback;
 }
 
+function containsRect(outer: DisplayRectLike, inner: DisplayRectLike): boolean {
+  return inner.left >= outer.left && inner.top >= outer.top &&
+    inner.left + inner.width <= outer.left + outer.width &&
+    inner.top + inner.height <= outer.top + outer.height;
+}
+
+function sameRect(left: DisplayRectLike, right: DisplayRectLike): boolean {
+  return left.left === right.left && left.top === right.top && left.width === right.width && left.height === right.height;
+}
+
 /**
- * Strips iframe borders and optional letterbox bars to determine the true
- * game content rect. Explicitly falls back to `coordSpace: "iframe"` when no
- * internal game content rect or projection viewport is available.
+ * Resolve a reported game rectangle relative to the iframe inner viewport.
+ * Projection dimensions alone cannot locate an offset or a letterbox bar.
  */
 export function resolveGameContentRect(params: {
   readonly iframeRect: DisplayRectLike;
   readonly iframeBorder?: PointEditBorderInsets;
   readonly reportedContentRect?: DisplayRectLike | null;
-  readonly projectionViewport?: { readonly cssWidth: number; readonly cssHeight: number; readonly dpr?: number } | null;
 }): ResolvedGameContentRect {
   const borderLeft = finiteNonNegative(params.iframeBorder?.left, 0);
   const borderTop = finiteNonNegative(params.iframeBorder?.top, 0);
@@ -213,49 +222,15 @@ export function resolveGameContentRect(params: {
   };
 
   const reported = params.reportedContentRect;
-  if (
-    reported &&
-    Number.isFinite(reported.left) &&
-    Number.isFinite(reported.top) &&
-    Number.isFinite(reported.width) &&
-    Number.isFinite(reported.height) &&
-    reported.width > 1 &&
-    reported.height > 1
-  ) {
-    const clampedLeft = clamp(reported.left, innerIframeRect.left, innerIframeRect.left + innerIframeRect.width - 1);
-    const clampedTop = clamp(reported.top, innerIframeRect.top, innerIframeRect.top + innerIframeRect.height - 1);
-    const maxW = Math.max(1, innerIframeRect.left + innerIframeRect.width - clampedLeft);
-    const maxH = Math.max(1, innerIframeRect.top + innerIframeRect.height - clampedTop);
-    return {
-      contentRect: {
-        left: clampedLeft,
-        top: clampedTop,
-        width: clamp(reported.width, 1, maxW),
-        height: clamp(reported.height, 1, maxH),
-      },
-      coordSpace: "game-content",
+  if (reported && [reported.left, reported.top, reported.width, reported.height].every(Number.isFinite) &&
+      reported.width > 1 && reported.height > 1) {
+    const contentRect = {
+      left: innerIframeRect.left + reported.left,
+      top: innerIframeRect.top + reported.top,
+      width: reported.width,
+      height: reported.height,
     };
-  }
-
-  const vp = params.projectionViewport;
-  if (
-    vp &&
-    Number.isFinite(vp.cssWidth) &&
-    Number.isFinite(vp.cssHeight) &&
-    vp.cssWidth > 1 &&
-    vp.cssHeight > 1
-  ) {
-    const vpAspect = vp.cssWidth / vp.cssHeight;
-    const iframeAspect = innerIframeRect.width / innerIframeRect.height;
-    const aspectDiff = Math.abs(vpAspect - iframeAspect) / Math.max(vpAspect, iframeAspect);
-    const contentRect =
-      aspectDiff > 0.01
-        ? resolveContainedDisplayRect(innerIframeRect, vp.cssWidth, vp.cssHeight)
-        : innerIframeRect;
-    return {
-      contentRect,
-      coordSpace: "game-content",
-    };
+    if (containsRect(innerIframeRect, contentRect)) return { contentRect, coordSpace: "game-content" };
   }
 
   return {
@@ -284,8 +259,8 @@ export function computeNormalizedPointEditSelection(params: {
   readonly normalizedPoint?: { readonly x: number; readonly y: number };
 } {
   const threshold = finitePositive(params.dragThresholdPx, POINT_EDIT_DRAG_THRESHOLD_PX);
-  const pointBox = clamp(finitePositive(params.pointBoxFraction, POINT_EDIT_DEFAULT_POINT_BOX), 0.01, 0.5);
   const minSize = clamp(finitePositive(params.minSize, POINT_EDIT_MIN_NORMALIZED_SIZE), 0.001, 0.25);
+  const pointBox = clamp(finitePositive(params.pointBoxFraction, POINT_EDIT_DEFAULT_POINT_BOX), Math.max(0.01, minSize), 0.5);
 
   const w = finitePositive(params.contentRect.width, 1);
   const h = finitePositive(params.contentRect.height, 1);
@@ -349,9 +324,8 @@ export function computeNormalizedPointEditSelection(params: {
 }
 
 /**
- * Computes the clipped CSS rectangle matching Electron's `captureStageFrame`
- * zoom + content-size boundary clamping, then maps the normalized game-content
- * selection into exact PNG crop & indicator pixel coordinates.
+ * Map the selection using the CSS bounds returned by the native capture and
+ * the decoded PNG dimensions, which already account for clipping and zoom.
  */
 export function mapNormalizedRectToImageCrop(params: {
   readonly normalizedRect: StagePointEditNormalizedRect;
@@ -359,56 +333,23 @@ export function mapNormalizedRectToImageCrop(params: {
   readonly contentRect: DisplayRectLike;
   readonly captureRect: DisplayRectLike;
   readonly imagePx: StagePointEditImagePx;
-  readonly pageZoom?: number;
-  readonly windowViewport?: { readonly width: number; readonly height: number };
   readonly contextPaddingRatio?: number;
   readonly minPaddingPx?: number;
   readonly maxOutputEdgePx?: number;
 }): ImageCropLayout {
   const imgW = Math.max(1, Math.round(finitePositive(params.imagePx.width, 1)));
   const imgH = Math.max(1, Math.round(finitePositive(params.imagePx.height, 1)));
-  const zoom = finitePositive(params.pageZoom, 1);
-
-  let capLeft = Number.isFinite(params.captureRect.left) ? params.captureRect.left : 0;
-  let capTop = Number.isFinite(params.captureRect.top) ? params.captureRect.top : 0;
-  let capRight = capLeft + finitePositive(params.captureRect.width, 1);
-  let capBottom = capTop + finitePositive(params.captureRect.height, 1);
-
-  if (
-    params.windowViewport &&
-    Number.isFinite(params.windowViewport.width) &&
-    Number.isFinite(params.windowViewport.height) &&
-    params.windowViewport.width > 0 &&
-    params.windowViewport.height > 0
-  ) {
-    // Mirror Electron captureStageFrame clamping in CSS space.
-    const maxCssW = params.windowViewport.width / zoom;
-    const maxCssH = params.windowViewport.height / zoom;
-    capLeft = Math.max(0, capLeft);
-    capTop = Math.max(0, capTop);
-    capRight = Math.min(maxCssW, capRight);
-    capBottom = Math.min(maxCssH, capBottom);
-  }
-  const capW = Math.max(1, capRight - capLeft);
-  const capH = Math.max(1, capBottom - capTop);
-
-  const scaleX = imgW / capW;
-  const scaleY = imgH / capH;
-
-  const contentLeftPx = clamp((params.contentRect.left - capLeft) * scaleX, 0, imgW);
-  const contentTopPx = clamp((params.contentRect.top - capTop) * scaleY, 0, imgH);
-  const contentRightPx = clamp(
-    (params.contentRect.left + params.contentRect.width - capLeft) * scaleX,
-    contentLeftPx + 1,
-    imgW,
-  );
-  const contentBottomPx = clamp(
-    (params.contentRect.top + params.contentRect.height - capTop) * scaleY,
-    contentTopPx + 1,
-    imgH,
-  );
-  const contentPxW = Math.max(1, contentRightPx - contentLeftPx);
-  const contentPxH = Math.max(1, contentBottomPx - contentTopPx);
+  const scaleX = imgW / params.captureRect.width;
+  const scaleY = imgH / params.captureRect.height;
+  const contentLeftPx = (params.contentRect.left - params.captureRect.left) * scaleX;
+  const contentTopPx = (params.contentRect.top - params.captureRect.top) * scaleY;
+  const contentPxW = params.contentRect.width * scaleX;
+  const contentPxH = params.contentRect.height * scaleY;
+  const minX = Math.max(0, Math.ceil(contentLeftPx));
+  const minY = Math.max(0, Math.ceil(contentTopPx));
+  const maxX = Math.min(imgW, Math.floor(contentLeftPx + contentPxW));
+  const maxY = Math.min(imgH, Math.floor(contentTopPx + contentPxH));
+  if (maxX <= minX || maxY <= minY) throw new Error("选中的画面不在截图范围内");
 
   const selLeftPx = contentLeftPx + clamp(params.normalizedRect.x, 0, 1) * contentPxW;
   const selTopPx = contentTopPx + clamp(params.normalizedRect.y, 0, 1) * contentPxH;
@@ -423,10 +364,10 @@ export function mapNormalizedRectToImageCrop(params: {
   const padY = Math.max(minPad, selH * padRatio);
 
   // Never leak pixels outside the actual game content rect (prevents Workbench chrome leakage).
-  const cropX0 = Math.floor(clamp(selLeftPx - padX, contentLeftPx, contentRightPx - 1));
-  const cropY0 = Math.floor(clamp(selTopPx - padY, contentTopPx, contentBottomPx - 1));
-  const cropX1 = Math.ceil(clamp(selRightPx + padX, cropX0 + 1, contentRightPx));
-  const cropY1 = Math.ceil(clamp(selBottomPx + padY, cropY0 + 1, contentBottomPx));
+  const cropX0 = Math.floor(clamp(selLeftPx - padX, minX, maxX - 1));
+  const cropY0 = Math.floor(clamp(selTopPx - padY, minY, maxY - 1));
+  const cropX1 = Math.ceil(clamp(selRightPx + padX, cropX0 + 1, maxX));
+  const cropY1 = Math.ceil(clamp(selBottomPx + padY, cropY0 + 1, maxY));
   const cropW = Math.max(1, cropX1 - cropX0);
   const cropH = Math.max(1, cropY1 - cropY0);
 
@@ -448,8 +389,8 @@ export function mapNormalizedRectToImageCrop(params: {
     const px = contentLeftPx + clamp(params.normalizedPoint.x, 0, 1) * contentPxW;
     const py = contentTopPx + clamp(params.normalizedPoint.y, 0, 1) * contentPxH;
     pointInCropPx = {
-      x: (px - cropX0) * outputPx.scale,
-      y: (py - cropY0) * outputPx.scale,
+      x: clamp((px - cropX0) * outputPx.scale, 1, outputPx.width - 1),
+      y: clamp((py - cropY0) * outputPx.scale, 1, outputPx.height - 1),
     };
   }
 
@@ -545,11 +486,7 @@ export function buildVerifiedSelectedObject(
   normalizedRect: StagePointEditNormalizedRect,
   interactionKind: PointEditInteractionKind,
 ): { selectedObject: StagePointEditSelectedObject; stableObjectRef: StableObjectRef } | null {
-  if (!hit || !hit.objectId?.trim()) return null;
-  const hitSceneId = hit.sceneId?.trim() || expectedSceneId?.trim() || "";
-  if (expectedSceneId && hit.sceneId && hit.sceneId !== expectedSceneId) {
-    return null;
-  }
+  if (!hit || !expectedSceneId || (hit.sceneId !== undefined && hit.sceneId !== expectedSceneId)) return null;
 
   // For region drag, verify hit bounds overlap the drawn region so we never misbind a moving object.
   if (interactionKind === "region" && hit.screenBounds) {
@@ -562,99 +499,41 @@ export function buildVerifiedSelectedObject(
   }
 
   const assetSlotId = typeof hit.assetSlotId === "string" && hit.assetSlotId.trim() ? hit.assetSlotId.trim() : undefined;
-  const sceneId = hitSceneId || "main";
+  const sceneId = expectedSceneId;
   const selectedObject: StagePointEditSelectedObject = {
-    stableObjectId: hit.objectId.trim(),
+    stableObjectId: hit.objectId,
     ...(assetSlotId ? { assetSlotId } : {}),
     label: hit.label,
     kind: hit.kind,
     sceneId,
     ...(hit.screenBounds ? { screenBounds: { ...hit.screenBounds } } : {}),
   };
-  const stableObjectRef: StableObjectRef = {
-    sceneId,
-    objectId: selectedObject.stableObjectId,
-    kind: hit.kind || "prop",
-    label: hit.label,
-    ...(hit.screenBounds ? { screenBounds: { ...hit.screenBounds } } : {}),
-  };
-  return { selectedObject, stableObjectRef };
+  const ref = StableObjectRefSchema.safeParse({
+    sceneId, objectId: selectedObject.stableObjectId, kind: hit.kind, label: hit.label,
+    ...(hit.screenBounds ? { screenBounds: hit.screenBounds } : {}),
+  });
+  return ref.success ? { selectedObject, stableObjectRef: ref.data } : null;
 }
 
 export function formatPointEditSummaryLine(sample: StagePointEditSample): string {
-  const r = sample.normalizedRect;
-  const rectStr = `x=${r.x.toFixed(3)}, y=${r.y.toFixed(3)}, w=${r.w.toFixed(3)}, h=${r.h.toFixed(3)}`;
-  const ptStr = sample.normalizedPoint
-    ? ` pt=(${sample.normalizedPoint.x.toFixed(3)}, ${sample.normalizedPoint.y.toFixed(3)})`
-    : "";
-  const revPart = sample.candidateId
-    ? `candidate=${sample.candidateId}`
-    : sample.revision !== undefined
-      ? `v${sample.revision}`
-      : "draft";
-  const digestShort = sample.artifactDigestHex ? sample.artifactDigestHex.slice(0, 12) : "unknown";
-  const parts = [
-    `${POINT_EDIT_DRAFT_PREFIX} 坐标(${sample.coordSpace}): ${rectStr}${ptStr}`,
-    `画面:${sample.imagePx.width}x${sample.imagePx.height} (CSS ${Math.round(sample.viewportCss.width)}x${Math.round(sample.viewportCss.height)} @${sample.viewportCss.dpr}x)`,
-    `版本:${revPart} · 摘要:${digestShort}`,
-  ];
-  if (sample.sceneId) {
-    parts.push(`场景:${sample.sceneId}${sample.seed !== undefined ? ` · seed:${sample.seed}` : ""}`);
-  }
-  if (sample.selectedObject) {
-    const slotNote = sample.selectedObject.assetSlotId ? `, slot:${sample.selectedObject.assetSlotId}` : "";
-    parts.push(`对象:${sample.selectedObject.label} (${sample.selectedObject.stableObjectId}${slotNote})`);
-  }
-  return parts.join(" | ");
-}
-
-export function prependPointEditDraft(existingDraft: string, sample: StagePointEditSample): string {
-  const summaryLine = formatPointEditSummaryLine(sample);
-  const cleanedExisting = existingDraft
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith(POINT_EDIT_DRAFT_PREFIX))
-    .join("\n")
-    .trim();
-  if (!cleanedExisting) {
-    return `${summaryLine}\n`;
-  }
-  return `${summaryLine}\n${cleanedExisting}`;
+  return `${POINT_EDIT_DRAFT_PREFIX} ${JSON.stringify({
+    coordSpace: sample.coordSpace, normalizedRect: sample.normalizedRect, normalizedPoint: sample.normalizedPoint,
+    revision: sample.revision, candidateId: sample.candidateId, artifactDigestHex: sample.artifactDigestHex,
+    sceneId: sample.sceneId, seed: sample.seed, snapshotTick: sample.snapshotTick,
+    viewportCss: sample.viewportCss, imagePx: sample.imagePx,
+    objectId: sample.selectedObject?.stableObjectId, assetSlotId: sample.selectedObject?.assetSlotId,
+  })}`;
 }
 
 export function isPointEditSampleStale(
-  sample: Pick<StagePointEditSample, "projectSessionId" | "artifactDigestHex" | "candidateId">,
-  current: {
-    readonly projectSessionId: string | null;
-    readonly currentDigestHex: string | null;
-    readonly currentCandidateId?: string | null;
-  },
+  sample: Pick<StagePointEditSample, "projectSessionId" | "artifactDigestHex">,
+  current: { readonly projectSessionId: string | null; readonly currentDigestHex: string | null },
 ): { stale: false } | { stale: true; reason: string } {
-  if (!current.projectSessionId || current.projectSessionId !== sample.projectSessionId) {
-    return {
-      stale: true,
-      reason: "之前圈选的区域属于其他项目会话，请重新用「指哪改哪」框选当前画面。",
-    };
+  if (current.projectSessionId !== sample.projectSessionId) {
+    return { stale: true, reason: "圈选的区域属于其他项目，请重新选取。" };
   }
-  if (
-    sample.artifactDigestHex &&
-    current.currentDigestHex &&
-    sample.artifactDigestHex !== current.currentDigestHex
-  ) {
-    return {
-      stale: true,
-      reason: "当前预览画面已更新，之前圈选的位置已过期，请重新用「指哪改哪」框选当前画面。",
-    };
-  }
-  if (
-    sample.candidateId &&
-    current.currentCandidateId !== undefined &&
-    current.currentCandidateId !== sample.candidateId &&
-    sample.artifactDigestHex !== current.currentDigestHex
-  ) {
-    return {
-      stale: true,
-      reason: "之前圈选的候选预览已结束，请重新用「指哪改哪」框选当前画面。",
-    };
+  if (!sample.artifactDigestHex || sample.artifactDigestHex !== current.currentDigestHex) {
+    return { stale: true, reason: "圈选的画面已更新或尚未保存，请在当前版本重新选取。" };
   }
   return { stale: false };
 }
@@ -671,7 +550,10 @@ interface ActivePointEditSession {
   readonly imagePx: StagePointEditImagePx;
   readonly viewportCss: StagePointEditViewportCss;
   readonly baseImage: CanvasImageSource | AnnotatorImageSource;
-  readonly previousFocusEl: HTMLElement | null;
+  readonly iframeRect: DisplayRectLike;
+  readonly overlayRect: DisplayRectLike;
+  readonly devicePixelRatio: number;
+  readonly visibleContentRect: DisplayRectLike;
 }
 
 export function createStagePointEditController(
@@ -680,13 +562,6 @@ export function createStagePointEditController(
   const loadImageFn = deps.loadImage ?? defaultLoadPointEditImage;
   const createCanvasFn = deps.createCanvas ?? defaultCreatePointEditCanvas;
   const getDpr = deps.getDevicePixelRatio ?? (() => (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1));
-  const getZoom = deps.getPageZoom ?? (() => 1);
-  const getWindowViewport =
-    deps.getWindowViewport ??
-    (() => ({
-      width: typeof window !== "undefined" ? window.innerWidth : 0,
-      height: typeof window !== "undefined" ? window.innerHeight : 0,
-    }));
 
   let active = false;
   let opening = false;
@@ -696,29 +571,33 @@ export function createStagePointEditController(
   let dragStart: { x: number; y: number } | null = null;
   let dragCurrent: { x: number; y: number } | null = null;
   let disposed = false;
+  let finalizing = false;
+  let previousFocusEl: HTMLElement | null = null;
+  let resizeObserver: ResizeObserver | null = null;
 
   function isSessionStillValid(expected: {
     readonly sessionSeq: number;
     readonly projectSessionId: string;
     readonly mountGeneration: number;
+    readonly preview: PreviewSessionInfo;
   }): boolean {
     if (disposed || expected.sessionSeq !== sessionSeq) return false;
     if (deps.isProjectSwitching() || deps.getActiveTab() !== "game") return false;
     if (deps.getProjectSessionId() !== expected.projectSessionId) return false;
     if (deps.getMountGeneration() !== expected.mountGeneration) return false;
     const preview = deps.getCurrentPreview();
-    if (!preview || preview.projectSessionId !== expected.projectSessionId) return false;
-    return true;
+    return preview === expected.preview && preview.projectSessionId === expected.projectSessionId;
   }
 
   function clearPointerDrag(): void {
     if (activePointerId !== null) {
+      const pointerId = activePointerId;
+      activePointerId = null;
       try {
-        deps.overlay.releasePointerCapture?.(activePointerId);
+        deps.overlay.releasePointerCapture?.(pointerId);
       } catch {
         // Ignore if capture was already released.
       }
-      activePointerId = null;
     }
     dragStart = null;
     dragCurrent = null;
@@ -753,11 +632,16 @@ export function createStagePointEditController(
   }
 
   function closeInternal(restoreFocus: boolean): void {
-    const prevFocus = session?.previousFocusEl ?? null;
+    const prevFocus = previousFocusEl;
+    previousFocusEl = null;
     const wasActive = active || opening;
     sessionSeq++;
     opening = false;
     active = false;
+    finalizing = false;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    deps.stageFrameBox.classList.remove("point-edit-capturing");
     session = null;
     clearPointerDrag();
     deps.overlay.classList.add("hidden");
@@ -768,7 +652,7 @@ export function createStagePointEditController(
     if (wasActive) {
       deps.onActiveChange?.(false);
     }
-    if (restoreFocus) {
+    if (wasActive && restoreFocus) {
       if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") {
         prevFocus.focus({ preventScroll: true });
       } else if (deps.getActiveTab() === "game") {
@@ -802,6 +686,18 @@ export function createStagePointEditController(
     }
   }
 
+  function rejectStale(expectedSeq: number): void {
+    if (expectedSeq !== sessionSeq) return;
+    cancel({ toastMessage: "画面或项目已变化，请重新选取。" });
+  }
+
+  function isSelectionCurrent(current: ActivePointEditSession): boolean {
+    return isSessionStillValid(current) &&
+      current.devicePixelRatio === getDpr() &&
+      sameRect(current.iframeRect, deps.stageFrame.getBoundingClientRect()) &&
+      sameRect(current.overlayRect, deps.overlay.getBoundingClientRect());
+  }
+
   async function open(): Promise<boolean> {
     if (disposed) return false;
     if (active || opening) {
@@ -810,130 +706,106 @@ export function createStagePointEditController(
     }
     const projectSessionId = deps.getProjectSessionId();
     const preview = deps.getCurrentPreview();
-    if (!projectSessionId || !preview || deps.isProjectSwitching() || deps.getActiveTab() !== "game") {
-      return false;
-    }
+    if (!projectSessionId || preview?.projectSessionId !== projectSessionId ||
+        deps.isProjectSwitching() || deps.getActiveTab() !== "game") return false;
 
-    const mountGeneration = deps.getMountGeneration();
-    const projection = deps.getLastProjection();
-    const previousFocusEl =
-      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-
-    deps.onBeforeOpen?.();
+    previousFocusEl = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement : null;
     const seq = ++sessionSeq;
+    const expected = { sessionSeq: seq, projectSessionId, mountGeneration: deps.getMountGeneration(), preview };
     opening = true;
+    deps.onBeforeOpen?.();
     deps.toggleButton.classList.add("active");
     deps.toggleButton.setAttribute("aria-pressed", "true");
     deps.onActiveChange?.(true);
+    deps.hintText.textContent = "正在截取游戏画面…";
+    deps.overlay.classList.remove("hidden");
+    deps.overlay.focus({ preventScroll: true });
 
-    const frameBoxRect = deps.stageFrameBox.getBoundingClientRect();
     const iframeRect = deps.stageFrame.getBoundingClientRect();
-    const captureRect: DisplayRectLike = {
-      left: frameBoxRect.left,
-      top: frameBoxRect.top,
-      width: frameBoxRect.width,
-      height: frameBoxRect.height,
-    };
-    if (captureRect.width <= 1 || captureRect.height <= 1) {
-      closeInternal(true);
-      return false;
-    }
-
-    const { contentRect, coordSpace } = resolveGameContentRect({
-      iframeRect: {
-        left: iframeRect.width > 1 ? iframeRect.left : captureRect.left,
-        top: iframeRect.height > 1 ? iframeRect.top : captureRect.top,
-        width: iframeRect.width > 1 ? iframeRect.width : captureRect.width,
-        height: iframeRect.height > 1 ? iframeRect.height : captureRect.height,
-      },
-      iframeBorder: readIframeBorders(),
-      projectionViewport: projection?.viewport ?? null,
-    });
+    const overlayRect = deps.overlay.getBoundingClientRect();
+    const devicePixelRatio = getDpr();
+    const frameGeometryMatches = () => devicePixelRatio === getDpr() &&
+      sameRect(iframeRect, deps.stageFrame.getBoundingClientRect()) &&
+      sameRect(overlayRect, deps.overlay.getBoundingClientRect());
 
     try {
-      const dataUrl = await deps.captureStageFrame({
-        x: captureRect.left,
-        y: captureRect.top,
-        width: captureRect.width,
-        height: captureRect.height,
+      const before = await deps.readBridgeFrame();
+      if (!isSessionStillValid(expected) || !frameGeometryMatches()) {
+        rejectStale(seq);
+        return false;
+      }
+      const reported = before?.viewport.contentRect;
+      const { contentRect, coordSpace } = resolveGameContentRect({
+        iframeRect,
+        iframeBorder: readIframeBorders(),
+        ...(reported ? { reportedContentRect: { ...reported, left: reported.x, top: reported.y } } : {}),
       });
-      if (!isSessionStillValid({ sessionSeq: seq, projectSessionId, mountGeneration })) {
-        cancel({
-          restoreFocus: false,
-          toastMessage: "画面已更新或切换了项目，请重新点击「指哪改哪」选取。",
-        });
-        return false;
-      }
-      if (!dataUrl) {
-        cancel({
-          restoreFocus: true,
-          toastMessage: "未能截取当前舞台画面，请确保游戏正在试玩页运行。",
-        });
-        return false;
-      }
+      const x = Math.max(contentRect.left, overlayRect.left);
+      const y = Math.max(contentRect.top, overlayRect.top);
+      const width = Math.min(contentRect.left + contentRect.width, overlayRect.left + overlayRect.width) - x;
+      const height = Math.min(contentRect.top + contentRect.height, overlayRect.top + overlayRect.height) - y;
+      if (width < 2 || height < 2) throw new Error("游戏画面不可见");
 
-      const baseImage = await loadImageFn(dataUrl);
-      if (!isSessionStillValid({ sessionSeq: seq, projectSessionId, mountGeneration })) {
-        cancel({
-          restoreFocus: false,
-          toastMessage: "画面已更新或切换了项目，请重新点击「指哪改哪」选取。",
-        });
+      // Hide only Workbench elements in the stage while the compositor takes its snapshot.
+      deps.stageFrameBox.classList.add("point-edit-capturing");
+      const capture = await deps.captureStageFrame({ x, y, width, height });
+      if (!isSessionStillValid(expected) || !frameGeometryMatches()) {
+        rejectStale(seq);
         return false;
       }
-
+      const after = before ? await deps.readBridgeFrame() : null;
+      if (!isSessionStillValid(expected) || !frameGeometryMatches() ||
+          (reported && JSON.stringify(reported) !== JSON.stringify(after?.viewport.contentRect))) {
+        rejectStale(seq);
+        return false;
+      }
+      deps.stageFrameBox.classList.remove("point-edit-capturing");
+      const projection = before && matchesPointEditFrame(after, before) &&
+        JSON.stringify(before.objects) === JSON.stringify(after?.objects) ? before : null;
+      if (!capture.dataUrl || !capture.boundsCss) throw new Error("无法截取当前游戏画面");
+      const bounds = capture.boundsCss;
+      const captureRect = { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height };
+      const baseImage = await loadImageFn(capture.dataUrl);
+      if (!isSessionStillValid(expected) || !frameGeometryMatches()) {
+        rejectStale(seq);
+        return false;
+      }
       const imagePx = resolveImageDimensions(baseImage as AnnotatorImageSource);
-      if (imagePx.width <= 0 || imagePx.height <= 0) {
-        cancel({ restoreFocus: true, toastMessage: "舞台截图尺寸无效，请重试。" });
-        return false;
-      }
+      if (imagePx.width <= 0 || imagePx.height <= 0) throw new Error("游戏截图尺寸无效");
 
-      const dpr = finitePositive(projection?.viewport.dpr, getDpr());
-      const pageZoom = getZoom();
-      const viewportCss: StagePointEditViewportCss = {
-        width: contentRect.width,
-        height: contentRect.height,
-        dpr,
-        pageZoom,
-      };
-
-      // Draw frozen frame snapshot onto overlay canvas for crisp visual alignment
       deps.frameCanvas.width = imagePx.width;
       deps.frameCanvas.height = imagePx.height;
-      const ctx = deps.frameCanvas.getContext?.("2d");
-      if (ctx) {
-        ctx.clearRect(0, 0, imagePx.width, imagePx.height);
-        ctx.drawImage(baseImage as CanvasImageSource, 0, 0, imagePx.width, imagePx.height);
-      }
+      deps.frameCanvas.style.left = `${captureRect.left - overlayRect.left}px`;
+      deps.frameCanvas.style.top = `${captureRect.top - overlayRect.top}px`;
+      deps.frameCanvas.style.width = `${captureRect.width}px`;
+      deps.frameCanvas.style.height = `${captureRect.height}px`;
+      const ctx = deps.frameCanvas.getContext("2d");
+      if (!ctx) throw new Error("无法显示游戏截图");
+      ctx.drawImage(baseImage as CanvasImageSource, 0, 0, imagePx.width, imagePx.height);
 
       session = {
-        sessionSeq: seq,
-        projectSessionId,
-        mountGeneration,
-        preview,
-        projection,
-        captureRect,
-        contentRect,
-        coordSpace,
-        imagePx,
-        viewportCss,
-        baseImage,
-        previousFocusEl,
+        ...expected, projection, captureRect, contentRect, coordSpace, imagePx, baseImage,
+        overlayRect, iframeRect, devicePixelRatio, visibleContentRect: captureRect,
+        viewportCss: {
+          width: contentRect.width,
+          height: contentRect.height,
+          dpr: finitePositive(before?.viewport.dpr, devicePixelRatio),
+          pageZoom: finitePositive(capture.pageZoom, 1),
+        },
       };
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => {
+          if (session && !isSelectionCurrent(session)) rejectStale(seq);
+        });
+        resizeObserver.observe(deps.stageFrame);
+      }
       opening = false;
       active = true;
-      deps.hintText.textContent = "点一下或拖一个框，选中想改的位置 · Esc 取消";
-      deps.overlay.classList.remove("hidden");
-      deps.overlay.focus?.({ preventScroll: true });
+      deps.hintText.textContent = "单击或框选要改的位置，按 Esc 取消";
       return true;
     } catch {
-      if (seq === sessionSeq) {
-        cancel({
-          restoreFocus: true,
-          toastMessage: "启动「指哪改哪」失败，请稍后重试。",
-        });
-      }
+      if (seq === sessionSeq) cancel({ toastMessage: "未能截取当前游戏画面，请重试。" });
       return false;
     }
   }
@@ -943,17 +815,8 @@ export function createStagePointEditController(
     start: { x: number; y: number },
     end: { x: number; y: number },
   ): Promise<void> {
-    if (
-      !isSessionStillValid({
-        sessionSeq: activeSession.sessionSeq,
-        projectSessionId: activeSession.projectSessionId,
-        mountGeneration: activeSession.mountGeneration,
-      })
-    ) {
-      cancel({
-        restoreFocus: false,
-        toastMessage: "选取期间画面已更新或切换了项目，已丢弃旧截图，请重新「指哪改哪」。",
-      });
+    if (!isSelectionCurrent(activeSession)) {
+      rejectStale(activeSession.sessionSeq);
       return;
     }
 
@@ -965,53 +828,38 @@ export function createStagePointEditController(
       contentRect: activeSession.contentRect,
     });
 
-    const centerX = selection.normalizedPoint
-      ? selection.normalizedPoint.x
-      : selection.normalizedRect.x + selection.normalizedRect.w / 2;
-    const centerY = selection.normalizedPoint
-      ? selection.normalizedPoint.y
-      : selection.normalizedRect.y + selection.normalizedRect.h / 2;
-
-    let selectedMatch: { selectedObject: StagePointEditSelectedObject; stableObjectRef: StableObjectRef } | null = null;
-    if (deps.getBridgeMode() === "connected") {
+    let selectedMatch: ReturnType<typeof buildVerifiedSelectedObject> = null;
+    const projection = activeSession.projection;
+    const point = selection.normalizedPoint;
+    if (point && projection && activeSession.coordSpace === "game-content") {
       try {
-        const hit = await deps.pickBridgeObject(centerX, centerY);
-        if (
-          !isSessionStillValid({
-            sessionSeq: activeSession.sessionSeq,
-            projectSessionId: activeSession.projectSessionId,
-            mountGeneration: activeSession.mountGeneration,
-          })
-        ) {
-          cancel({
-            restoreFocus: false,
-            toastMessage: "选取期间画面已更新或切换了项目，已丢弃旧截图，请重新「指哪改哪」。",
-          });
-          return;
+        const { sceneId, seed, tick, phase, appliedRevision } = projection;
+        const hit = await deps.pickBridgeObject(point.x, point.y, {
+          sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
+        });
+        const frozen = hit && projection.objects.find((object) => object.objectId === hit.objectId);
+        if (frozen && hit && frozen.assetSlotId === hit.assetSlotId &&
+            JSON.stringify(frozen.screenBounds) === JSON.stringify(hit.screenBounds)) {
+          selectedMatch = buildVerifiedSelectedObject(hit, sceneId, selection.normalizedRect, selection.interactionKind);
         }
-        selectedMatch = buildVerifiedSelectedObject(
-          hit,
-          activeSession.projection?.sceneId ?? activeSession.preview.sceneId,
-          selection.normalizedRect,
-          selection.interactionKind,
-        );
       } catch {
-        // Non-fatal: fall back cleanly to image-region only.
+        // The crop remains useful when the frame-qualified bridge pick is unavailable.
       }
     }
-
-    const layout = mapNormalizedRectToImageCrop({
-      normalizedRect: selection.normalizedRect,
-      ...(selection.normalizedPoint ? { normalizedPoint: selection.normalizedPoint } : {}),
-      contentRect: activeSession.contentRect,
-      captureRect: activeSession.captureRect,
-      imagePx: activeSession.imagePx,
-      pageZoom: activeSession.viewportCss.pageZoom,
-      windowViewport: getWindowViewport(),
-    });
+    if (!isSelectionCurrent(activeSession)) {
+      rejectStale(activeSession.sessionSeq);
+      return;
+    }
 
     let croppedPngDataUrl: string;
     try {
+      const layout = mapNormalizedRectToImageCrop({
+        normalizedRect: selection.normalizedRect,
+        ...(point ? { normalizedPoint: point } : {}),
+        contentRect: activeSession.contentRect,
+        captureRect: activeSession.captureRect,
+        imagePx: activeSession.imagePx,
+      });
       croppedPngDataUrl = renderPointEditCroppedPng({
         baseImage: activeSession.baseImage,
         layout,
@@ -1026,20 +874,6 @@ export function createStagePointEditController(
       return;
     }
 
-    if (
-      !isSessionStillValid({
-        sessionSeq: activeSession.sessionSeq,
-        projectSessionId: activeSession.projectSessionId,
-        mountGeneration: activeSession.mountGeneration,
-      })
-    ) {
-      cancel({
-        restoreFocus: false,
-        toastMessage: "选取期间画面已更新或切换了项目，已丢弃旧截图，请重新「指哪改哪」。",
-      });
-      return;
-    }
-
     const sample: StagePointEditSample = {
       projectSessionId: activeSession.projectSessionId,
       mountGeneration: activeSession.mountGeneration,
@@ -1049,9 +883,7 @@ export function createStagePointEditController(
       ...(activeSession.projection?.sceneId ?? activeSession.preview.sceneId
         ? { sceneId: activeSession.projection?.sceneId ?? activeSession.preview.sceneId }
         : {}),
-      ...(activeSession.projection?.seed ?? activeSession.preview.seed !== undefined
-        ? { seed: activeSession.projection?.seed ?? activeSession.preview.seed }
-        : {}),
+      seed: activeSession.projection?.seed ?? activeSession.preview.seed,
       ...(activeSession.projection?.tick !== undefined ? { snapshotTick: activeSession.projection.tick } : {}),
       coordSpace: activeSession.coordSpace,
       interactionKind: selection.interactionKind,
@@ -1062,19 +894,23 @@ export function createStagePointEditController(
       ...(selectedMatch ? { selectedObject: selectedMatch.selectedObject } : {}),
     };
 
-    // Close overlay cleanly WITHOUT stealing focus back to iframe (composer receives focus on attach).
-    closeInternal(false);
-    await deps.onAttachSample({
+    const attached = deps.onAttachSample({
       sample,
       croppedPngDataUrl,
       ...(selectedMatch ? { stableObjectRef: selectedMatch.stableObjectRef } : {}),
     });
+    closeInternal(!attached);
   }
 
   const onOverlayPointerDown = (ev: PointerEvent) => {
-    if (!active || !session) return;
+    if (!active || !session || finalizing || activePointerId !== null || ev.isPrimary === false) return;
     if (typeof Element !== "undefined" && ev.target instanceof Element && ev.target.closest("#btn-point-edit-cancel")) return;
-    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    if (ev.button !== 0) return;
+    if (!isSelectionCurrent(session)) {
+      rejectStale(session.sessionSeq);
+      return;
+    }
+    if (!containsRect(session.visibleContentRect, { left: ev.clientX, top: ev.clientY, width: 0, height: 0 })) return;
     ev.preventDefault();
     activePointerId = ev.pointerId;
     dragStart = { x: ev.clientX, y: ev.clientY };
@@ -1098,8 +934,13 @@ export function createStagePointEditController(
     if (!active || !session || activePointerId !== ev.pointerId || !dragStart) return;
     ev.preventDefault();
     const start = dragStart;
-    const end = { x: ev.clientX, y: ev.clientY };
+    const visible = session.visibleContentRect;
+    const end = {
+      x: clamp(ev.clientX, visible.left, visible.left + visible.width),
+      y: clamp(ev.clientY, visible.top, visible.top + visible.height),
+    };
     const capturedSession = session;
+    finalizing = true;
     clearPointerDrag();
     void finalizeSelection(capturedSession, start, end);
   };
@@ -1137,6 +978,7 @@ export function createStagePointEditController(
     deps.overlay.addEventListener("pointermove", onOverlayPointerMove);
     deps.overlay.addEventListener("pointerup", onOverlayPointerUp);
     deps.overlay.addEventListener("pointercancel", onOverlayPointerCancel);
+    deps.overlay.addEventListener("lostpointercapture", onOverlayPointerCancel);
     deps.overlay.addEventListener("keydown", onOverlayKeyDown);
   }
 
@@ -1160,6 +1002,7 @@ export function createStagePointEditController(
       deps.overlay.removeEventListener("pointermove", onOverlayPointerMove);
       deps.overlay.removeEventListener("pointerup", onOverlayPointerUp);
       deps.overlay.removeEventListener("pointercancel", onOverlayPointerCancel);
+      deps.overlay.removeEventListener("lostpointercapture", onOverlayPointerCancel);
       deps.overlay.removeEventListener("keydown", onOverlayKeyDown);
     }
   }

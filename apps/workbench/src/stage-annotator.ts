@@ -228,46 +228,6 @@ export function validateAnnotatedPngDataUrl(
   return { ok: true, dataUrl: trimmed };
 }
 
-export function resolveContainedDisplayRect(
-  displayRect: DisplayRectLike,
-  contentWidth: number,
-  contentHeight: number,
-): DisplayRectLike {
-  if (
-    !Number.isFinite(displayRect.left) ||
-    !Number.isFinite(displayRect.top) ||
-    !Number.isFinite(displayRect.width) ||
-    !Number.isFinite(displayRect.height) ||
-    displayRect.width <= 0 ||
-    displayRect.height <= 0 ||
-    !Number.isFinite(contentWidth) ||
-    !Number.isFinite(contentHeight) ||
-    contentWidth <= 0 ||
-    contentHeight <= 0
-  ) {
-    return {
-      left: Number.isFinite(displayRect.left) ? displayRect.left : 0,
-      top: Number.isFinite(displayRect.top) ? displayRect.top : 0,
-      width: Math.max(0, Number.isFinite(displayRect.width) ? displayRect.width : 0),
-      height: Math.max(0, Number.isFinite(displayRect.height) ? displayRect.height : 0),
-    };
-  }
-  const contentAspect = contentWidth / contentHeight;
-  const rectAspect = displayRect.width / displayRect.height;
-  let width = displayRect.width;
-  let height = displayRect.height;
-  let left = displayRect.left;
-  let top = displayRect.top;
-  if (rectAspect > contentAspect) {
-    width = displayRect.height * contentAspect;
-    left = displayRect.left + (displayRect.width - width) / 2;
-  } else if (rectAspect < contentAspect) {
-    height = displayRect.width / contentAspect;
-    top = displayRect.top + (displayRect.height - height) / 2;
-  }
-  return { left, top, width, height };
-}
-
 export function mapClientPointToImagePoint(
   clientX: number,
   clientY: number,
@@ -293,13 +253,25 @@ export function mapClientPointToImagePoint(
     return { x: 0, y: 0, inside: false };
   }
 
-  const effective =
-    opts?.fitMode === "contain"
-      ? resolveContainedDisplayRect(displayRect, imageWidth, imageHeight)
-      : displayRect;
+  let effectiveLeft = displayRect.left;
+  let effectiveTop = displayRect.top;
+  let effectiveWidth = displayRect.width;
+  let effectiveHeight = displayRect.height;
 
-  const normX = (clientX - effective.left) / effective.width;
-  const normY = (clientY - effective.top) / effective.height;
+  if (opts?.fitMode === "contain") {
+    const imageAspect = imageWidth / imageHeight;
+    const rectAspect = displayRect.width / displayRect.height;
+    if (rectAspect > imageAspect) {
+      effectiveWidth = displayRect.height * imageAspect;
+      effectiveLeft = displayRect.left + (displayRect.width - effectiveWidth) / 2;
+    } else if (rectAspect < imageAspect) {
+      effectiveHeight = displayRect.width / imageAspect;
+      effectiveTop = displayRect.top + (displayRect.height - effectiveHeight) / 2;
+    }
+  }
+
+  const normX = (clientX - effectiveLeft) / effectiveWidth;
+  const normY = (clientY - effectiveTop) / effectiveHeight;
   const inside = normX >= 0 && normX <= 1 && normY >= 0 && normY <= 1;
   return {
     x: clamp(normX, 0, 1) * imageWidth,

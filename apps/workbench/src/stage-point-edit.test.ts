@@ -7,13 +7,14 @@ import {
   formatPointEditSummaryLine,
   isPointEditSampleStale,
   mapNormalizedRectToImageCrop,
-  prependPointEditDraft,
   renderPointEditCroppedPng,
   resolveGameContentRect,
   type PointEditCropCanvasLike,
   type StagePointEditAttachmentResult,
 } from "./stage-point-edit.js";
 import type { PreviewSessionInfo, ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
+import { createWorkbenchState } from "./state.js";
+import { createTurnController } from "./turns.js";
 
 const VALID_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
@@ -49,11 +50,13 @@ class FakeElement {
   classList = new FakeClassList();
   style: Record<string, string> = {};
   textContent = "";
+  value = "";
   disabled = false;
   width = 0;
   height = 0;
   isConnected = true;
   attrs = new Map<string, string>();
+  dataset: Record<string, string> = {};
   listeners = new Map<string, Set<(ev: unknown) => void>>();
   focused = 0;
   capturedPointers = new Set<number>();
@@ -90,6 +93,10 @@ class FakeElement {
   focus(): void {
     this.focused++;
   }
+  setSelectionRange(): void {}
+  append(): void {}
+  appendChild(): void {}
+  replaceChildren(): void {}
   setPointerCapture(pointerId: number): void {
     this.capturedPointers.add(pointerId);
   }
@@ -197,7 +204,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       const letterboxed = resolveGameContentRect({
         iframeRect: { left: 100, top: 50, width: 804, height: 604 },
         iframeBorder: { left: 2, top: 2, right: 2, bottom: 2 },
-        projectionViewport: { cssWidth: 1280, cssHeight: 720, dpr: 2 },
+        reportedContentRect: { left: 0, top: 75, width: 800, height: 450 },
       });
       expect(letterboxed.coordSpace).toBe("game-content");
       expect(letterboxed.contentRect.width).toBeCloseTo(800, 1);
@@ -209,7 +216,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       const legacy = resolveGameContentRect({
         iframeRect: { left: 20, top: 40, width: 644, height: 364 },
         iframeBorder: { left: 2, top: 2, right: 2, bottom: 2 },
-        projectionViewport: null,
+        reportedContentRect: null,
       });
       expect(legacy.coordSpace).toBe("iframe");
       expect(legacy.contentRect).toEqual({ left: 22, top: 42, width: 640, height: 360 });
@@ -275,15 +282,13 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         contentRect,
         captureRect,
         imagePx,
-        pageZoom: 1.25,
-        windowViewport: { width: 2400, height: 1600 },
       });
 
       // Content in imagePx spans y = 187.5 .. 1312.5, x = 0 .. 2000
       expect(layout.cropPx.x).toBeGreaterThanOrEqual(0);
-      expect(layout.cropPx.y).toBeGreaterThanOrEqual(187);
+      expect(layout.cropPx.y).toBeGreaterThanOrEqual(188);
       expect(layout.cropPx.x + layout.cropPx.width).toBeLessThanOrEqual(2000);
-      expect(layout.cropPx.y + layout.cropPx.height).toBeLessThanOrEqual(1313);
+      expect(layout.cropPx.y + layout.cropPx.height).toBeLessThanOrEqual(1312);
       expect(layout.outputPx.width).toBeGreaterThan(0);
       expect(layout.outputPx.height).toBeGreaterThan(0);
 
@@ -297,7 +302,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       });
       expect(png).toBe(VALID_PNG_DATA_URL);
       expect(drawCalls).toHaveLength(1);
-      expect(drawCalls[0]!.sy).toBeGreaterThanOrEqual(187);
+      expect(drawCalls[0]!.sy).toBeGreaterThanOrEqual(188);
     });
   });
 
@@ -322,15 +327,19 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       let activeTab = "game";
       let mountGeneration = 10;
       let currentPreview: PreviewSessionInfo | null = makePreview();
-      let currentProjection: StageProjectionSnapshot | null = makeProjection();
-      let bridgeMode = "connected";
+      let currentProjection: StageProjectionSnapshot | null = makeProjection({
+        viewport: { cssWidth: 800, cssHeight: 450, dpr: 2, contentRect: { x: 0, y: 0, width: 800, height: 450 } },
+        objects: [{
+          objectId: "hero_mech", assetSlotId: "slot_hero_mech", label: "机甲主角", kind: "player",
+          sceneId: "arena-main", screenBounds: { x: 0.45, y: 0.45, w: 0.12, h: 0.16 },
+        }],
+      });
 
-      let resolveCapture: ((val: string | null) => void) | null = null;
-      const captureStageFrame = vi.fn(
-        () =>
-          new Promise<string | null>((resolve) => {
-            resolveCapture = resolve;
-          }),
+      const pendingCaptures: Array<(val: string | null) => void> = [];
+      const captureStageFrame = vi.fn(({ x, y, width, height }: { x: number; y: number; width: number; height: number }) =>
+        new Promise<{ dataUrl: string | null; boundsCss: { x: number; y: number; width: number; height: number }; pageZoom: number }>((resolve) => {
+          pendingCaptures.push((dataUrl) => resolve({ dataUrl, boundsCss: { x, y, width, height }, pageZoom: 1.25 }));
+        }),
       );
       let resolvePick: ((val: ProjectedStageObject | null) => void) | null = null;
       const pickBridgeObject = vi.fn(
@@ -339,7 +348,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
             resolvePick = resolve;
           }),
       );
-      const onAttachSample = vi.fn(() => true);
+      const onAttachSample = vi.fn((_result: StagePointEditAttachmentResult) => true);
       const showToast = vi.fn();
       const { createCanvas } = makeFakeCropCanvasFactory();
 
@@ -357,8 +366,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         getActiveTab: () => activeTab,
         getMountGeneration: () => mountGeneration,
         getCurrentPreview: () => currentPreview,
-        getLastProjection: () => currentProjection,
-        getBridgeMode: () => bridgeMode,
+        readBridgeFrame: async () => currentProjection,
         pickBridgeObject,
         captureStageFrame,
         onAttachSample,
@@ -366,8 +374,6 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         loadImage: async () => ({ width: 1600, height: 900 }),
         createCanvas,
         getDevicePixelRatio: () => 2,
-        getPageZoom: () => 1,
-        getWindowViewport: () => ({ width: 1440, height: 900 }),
       });
       controller.bindEvents();
 
@@ -381,7 +387,10 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         showToast,
         captureStageFrame,
         pickBridgeObject,
-        resolveCapture: (v: string | null) => resolveCapture?.(v),
+        resolveCapture: async (v: string | null) => {
+          await vi.waitFor(() => expect(pendingCaptures.length).toBeGreaterThan(0));
+          pendingCaptures.shift()!(v);
+        },
         resolvePick: (v: ProjectedStageObject | null) => resolvePick?.(v),
         setSession: (id: string | null) => {
           projectSessionId = id;
@@ -398,8 +407,8 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         setPreview: (p: PreviewSessionInfo | null) => {
           currentPreview = p;
         },
-        setBridgeMode: (m: string) => {
-          bridgeMode = m;
+        advanceProjection: () => {
+          currentProjection = { ...currentProjection!, tick: currentProjection!.tick + 1 };
         },
       };
     }
@@ -410,8 +419,9 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(h.controller.isActive()).toBe(true);
 
       // Stage mounts a newer candidate while captureStageFrame is still in flight
+      await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalled());
       h.setMountGeneration(11);
-      h.resolveCapture(VALID_PNG_DATA_URL);
+      await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await openPromise).toBe(false);
 
       expect(h.controller.isActive()).toBe(false);
@@ -424,15 +434,16 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
     it("discards selection cleanly if projectSessionId changes mid-drag or during bridge pick", async () => {
       const h = buildControllerHarness();
       const openPromise = h.controller.open();
-      h.resolveCapture(VALID_PNG_DATA_URL);
+      await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await openPromise).toBe(true);
 
       // Start drag in sess-alpha
       h.overlay.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 160 });
-      h.overlay.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 400, clientY: 280 });
-      h.overlay.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 400, clientY: 280 });
+      h.overlay.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 203, clientY: 160 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 203, clientY: 160 });
+      expect(h.pickBridgeObject).toHaveBeenCalledTimes(1);
 
-      // Switch project while bridge.pick is in flight!
+      // Switch the active project before the frame-qualified response arrives.
       h.setSession("sess-beta");
       h.setPreview(makePreview({ projectSessionId: "sess-beta" }));
       h.resolvePick({
@@ -445,14 +456,45 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
 
       expect(h.onAttachSample).not.toHaveBeenCalled();
       expect(h.controller.isActive()).toBe(false);
-      expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining("已丢弃"), 3200);
+      expect(h.showToast).toHaveBeenCalledWith(expect.stringContaining("重新选取"), 3200);
+      h.controller.dispose();
+    });
+
+    it("keeps a newer selection after an older capture returns and falls back to pixels if the game advances", async () => {
+      const h = buildControllerHarness();
+      const old = h.controller.open();
+      await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalledTimes(1));
+      h.controller.cancel();
+      const newer = h.controller.open();
+      await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalledTimes(2));
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await old).toBe(false);
+      expect(h.controller.isActive()).toBe(true);
+
+      h.advanceProjection();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await newer).toBe(true);
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 300, clientY: 200 });
+      h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 300, clientY: 200 });
+      expect(h.onAttachSample).not.toHaveBeenCalled();
+      h.overlay.dispatch("pointercancel", { pointerId: 1 });
+      expect(h.overlay.capturedPointers.size).toBe(0);
+      h.overlay.dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 3, clientX: 500, clientY: 285 });
+      expect(h.pickBridgeObject).not.toHaveBeenCalled();
+      expect(h.onAttachSample).toHaveBeenCalledTimes(1);
+      const { sample, stableObjectRef } = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
+      expect(sample.snapshotTick).toBeUndefined();
+      expect(stableObjectRef).toBeUndefined();
+      expect(isPointEditSampleStale(sample, { projectSessionId: sample.projectSessionId, currentDigestHex: null }).stale).toBe(true);
       h.controller.dispose();
     });
 
     it("attaches exact normalized sample, cropped PNG, and verified StableObjectRef on clean point click and supports Esc focus restore", async () => {
       const h = buildControllerHarness();
       const openPromise = h.controller.open();
-      h.resolveCapture(VALID_PNG_DATA_URL);
+      await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await openPromise).toBe(true);
 
       // Press Escape cancels cleanly and restores focus to stageFrame
@@ -463,7 +505,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
 
       // Re-open and perform single point click (3px jitter < 8px threshold)
       const open2 = h.controller.open();
-      h.resolveCapture(VALID_PNG_DATA_URL);
+      await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await open2).toBe(true);
 
       h.overlay.dispatch("pointerdown", { pointerId: 2, pointerType: "touch", button: 0, clientX: 500, clientY: 285 });
@@ -508,11 +550,8 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       const summary = formatPointEditSummaryLine(attached.sample);
       expect(summary).toContain(POINT_EDIT_DRAFT_PREFIX);
       expect(summary).toContain("hero_mech");
-      expect(summary).toContain("slot:slot_hero_mech");
-
-      const draft = prependPointEditDraft("把这个机甲涂装改成红金色", attached.sample);
-      expect(draft.startsWith(POINT_EDIT_DRAFT_PREFIX)).toBe(true);
-      expect(draft).toContain("把这个机甲涂装改成红金色");
+      const location = JSON.parse(summary.slice(POINT_EDIT_DRAFT_PREFIX.length));
+      expect(location).toMatchObject({ assetSlotId: "slot_hero_mech", snapshotTick: 180, viewportCss: { pageZoom: 1.25 } });
 
       // Stale digest guard detects updated preview or project switch before submit
       expect(
@@ -554,5 +593,103 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
 
       h.controller.dispose();
     });
+  });
+
+  it("submits the crop and structured location through the real composer, queue, Plan and Execute retry entry points", async () => {
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", { createElement: () => new FakeElement() });
+    const elements = new Map<string, FakeElement>();
+    const dom = new Proxy({}, {
+      get(_target, key: string) {
+        if (!elements.has(key)) elements.set(key, new FakeElement());
+        return elements.get(key);
+      },
+    }) as Record<string, FakeElement>;
+    const state = createWorkbenchState();
+    let preview = makePreview();
+    let digest = preview.artifactDigestHex;
+    state.project.snapshot = {
+      projectSessionId: preview.projectSessionId,
+      project: { projectId: "fixture", skeletonId: "arena" },
+      pointers: { previewRev: 4, casVersion: 6 },
+      revisions: [{ revision: 4, artifactDigestHex: digest }],
+    } as NonNullable<typeof state.project.snapshot>;
+
+    let busy = false;
+    const captureStageFreezeUrl = vi.fn();
+    const submitPlanTurn = vi.fn(async (_request: Record<string, unknown>) => ({ ok: true }));
+    const submitAgentTurn = vi.fn(async (_request: Record<string, unknown>) => ({ workspaceConflict: true }));
+    const showToast = vi.fn();
+    const controller = createTurnController({
+      dom, state,
+      desktop: { submitPlanTurn, submitAgentTurn },
+      stage: { getCurrentPreview: () => preview, getMountGeneration: () => 10, getAbState: () => null },
+      shell: { isAnyWriteRunning: () => busy, isSyncPendingSnapshot: () => false,
+        isCurrentWorkspaceRevision: () => true, showToast, updateStatusChrome: vi.fn() },
+      settings: { t: (key: string) => key, isAiReady: () => true },
+      skills: { closeSkillMentionPopover: vi.fn() },
+      assets: { renderAssetsPanel: vi.fn() },
+      tuning: { renderTuningPanel: vi.fn() },
+      preview: { hasUsableStageBox: () => true, captureStageFreezeUrl },
+      stream: { expandLiveTimeline: vi.fn(), renderStream: vi.fn(), addNote: vi.fn() },
+      liveGrowth: { hasMilestoneCandidate: () => true, beginTurn: vi.fn(), finishTurn: vi.fn() },
+    } as unknown as Parameters<typeof createTurnController>[0]);
+    const attach = (candidateId?: string) => controller.attachPointEditSample({
+      croppedPngDataUrl: VALID_PNG_DATA_URL,
+      sample: {
+        projectSessionId: preview.projectSessionId, mountGeneration: 10,
+        artifactDigestHex: digest, ...(candidateId ? { candidateId } : { revision: 4 }),
+        coordSpace: "game-content", interactionKind: "point",
+        viewportCss: { width: 800, height: 450, dpr: 2, pageZoom: 1.25 },
+        imagePx: { width: 1600, height: 900 }, normalizedRect: { x: 0.2, y: 0.3, w: 0.08, h: 0.08 },
+        normalizedPoint: { x: 0.24, y: 0.34 },
+      },
+      stableObjectRef: { sceneId: "arena-main", objectId: "hero_mech", label: "Hero", kind: "player" },
+    });
+
+    try {
+      controller.setComposerMode("plan");
+      expect(attach()).toEqual({ ok: true });
+      expect(dom.composerInput!.focused).toBe(1);
+      dom.composerInput!.value = "Change the hero color";
+      busy = true;
+      await controller.handleComposerSubmit();
+      expect(submitPlanTurn).not.toHaveBeenCalled();
+      busy = false;
+      controller.drainPromptQueueIfIdle();
+      await vi.waitFor(() => expect(submitPlanTurn).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(state.turn.isMutatingTurn).toBe(false));
+
+      controller.setComposerMode("execute");
+      expect(attach()).toEqual({ ok: true });
+      dom.composerInput!.value = "Change the hero color";
+      await controller.handleComposerSubmit();
+      state.turn.pendingConflictRetry?.retry();
+      await vi.waitFor(() => expect(submitAgentTurn).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(state.turn.isMutatingTurn).toBe(false));
+      for (const [request] of [...submitPlanTurn.mock.calls, ...submitAgentTurn.mock.calls]) {
+        expect(request).toMatchObject({
+          prompt: expect.stringMatching(/^\[指哪改哪定位\] .*"x":0\.24/),
+          userAttachments: [expect.objectContaining({ dataUrl: VALID_PNG_DATA_URL })],
+          selectedObject: { sceneId: "arena-main", objectId: "hero_mech" },
+        });
+        expect(request).not.toHaveProperty("stageScreenshotDataUrl");
+      }
+      expect(captureStageFreezeUrl).not.toHaveBeenCalled();
+      controller.resetComposerAttachments();
+
+      digest = "b".repeat(64);
+      preview = makePreview({ revision: null, candidateId: "unsaved", artifactDigestHex: digest });
+      expect(attach("unsaved")).toEqual({ ok: true });
+      dom.composerInput!.value = "Keep my requested edit";
+      busy = true;
+      await controller.handleComposerSubmit();
+      busy = false;
+      controller.drainPromptQueueIfIdle();
+      await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringContaining("尚未保存"), 4200));
+      expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+    } finally {
+      controller.disposePromptQueueAndRetry();
+    }
   });
 });

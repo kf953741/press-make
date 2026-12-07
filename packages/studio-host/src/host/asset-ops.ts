@@ -911,10 +911,10 @@ export async function generateTtsAssetOp(
     ...(req.model ? { model: req.model } : {}),
     ...(req.speakers?.length ? { speakers: req.speakers } : {}),
   };
-  const requestKey = sha256Hex(JSON.stringify(ttsRequest));
+  const requestKey = sha256Hex(JSON.stringify([ttsRequest, req.idempotencyKey ?? null]));
   const journaledTtsRequest: TtsGenerationRequest = {
     ...ttsRequest,
-    idempotencyKey: `tts-${requestKey.slice(0, 48)}`,
+    idempotencyKey: req.idempotencyKey ?? `tts-${sha256Hex(JSON.stringify(ttsRequest)).slice(0, 48)}`,
   };
 
   if (!req.adoptIntoProject) {
@@ -966,6 +966,9 @@ export async function generateTtsAssetOp(
     const cached = id ? host.ttsPreviewCandidates.get(id) : undefined;
     const reusePreview = id !== undefined && cached !== undefined &&
       cached.projectSessionId === ctx.projectSessionId && cached.requestKey === requestKey;
+    if (req.idempotencyKey && id && !reusePreview) {
+      throw new Error("The selected speech preview has expired");
+    }
     if (reusePreview) {
       host.ttsPreviewCandidates.delete(id);
       host.ttsPreviewCandidates.set(id, cached);

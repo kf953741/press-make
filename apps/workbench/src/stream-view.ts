@@ -6,6 +6,7 @@ import {
   type FailedPlaytestDiagnosis,
   type InterruptedTurnSummary,
   type StableObjectRef,
+  type UserPromptImageAttachment,
   type WorkspaceEditConflict,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
@@ -553,7 +554,7 @@ export function createStreamView(context: StreamViewContext) {
 
   function createFailureDiagnosisCardElement(
     diagnosis: FailedPlaytestDiagnosis,
-    opts?: { selectedObject?: StableObjectRef; originalIntent?: string },
+    opts?: { selectedObject?: StableObjectRef; originalIntent?: string; userAttachments?: UserPromptImageAttachment[] },
   ): HTMLDivElement {
     const card = document.createElement("div");
     card.className = "failure-diagnosis-card";
@@ -704,6 +705,7 @@ export function createStreamView(context: StreamViewContext) {
       void context.turns.runAiAgentTurn(prompt, {
         ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
         ...(opts?.originalIntent ? { originalIntent: opts.originalIntent } : {}),
+        ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
         ...resume,
       });
     });
@@ -1787,6 +1789,7 @@ export function createStreamView(context: StreamViewContext) {
             createFailureDiagnosisCardElement(note.failedDiagnosis, {
               ...(note.planSelectedObject ? { selectedObject: note.planSelectedObject } : {}),
               ...(note.failedIntent ? { originalIntent: note.failedIntent } : {}),
+              ...(note.planUserAttachments?.length ? { userAttachments: note.planUserAttachments } : {}),
             }),
           );
         }

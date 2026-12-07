@@ -1007,3 +1007,21 @@ it("keeps free procedural SFX and music out of the paid-job journal", async () =
   expect(job("music", "free-music")).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it("retains regenerated procedural audio for verification and returns its journal job ID on recovery", async () => {
+  const { openRuntime, job } = await fixture();
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const runtime = openRuntime(fetch);
+  const request = {
+    projectId, providerId: "pressmake-procedural", prompt: "game audio",
+    idempotencyKey: "fresh-sfx-operation", retainForAdoption: true,
+  };
+  const generated = await runtime.generateSfx(request, signal);
+  const receipt = job("sfx", request.idempotencyKey);
+  expect(receipt).toMatchObject({ status: "completed", contentHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(generated).toMatchObject({ outcome: "completed", jobId: receipt?.jobId });
+  expect(receipt?.jobId).not.toBe(request.idempotencyKey);
+  const recovered = await runtime.resumeMediaOperation(projectId, "sfx", request.idempotencyKey, signal);
+  expect(recovered).toMatchObject({ kind: "sfx", operationId: request.idempotencyKey, result: generated });
+  expect(fetch).not.toHaveBeenCalled();
+});

@@ -1,15 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   VFX_RECIPE_LIMITS,
+  sanitizeVfxRecipe,
   type VfxRecipeDocument,
 } from "@pressmake/protocol";
 import {
   WORKSHOP_AUDIO_PAUSE_EVENT,
-  buildVfxComposerDraftPrompt,
   createVfxPreviewStageController,
   isSafeVfxRecipePath,
-  parseAndValidateVfxRecipeFile,
-  parseDeclaredVfxCueManifest,
+  parseAndValidateVfxRecipeFile as validateVfxFile,
   type VfxWebGlBundleApi,
 } from "./vfx-preview-stage.js";
 import { createAudioWaveformStageController } from "./audio-waveform-stage.js";
@@ -19,7 +18,10 @@ import {
   rememberAudioRegenMeta,
 } from "./media-tasks-and-ai-gen.js";
 import type { AssetsWorkshopContext, AssetsWorkshopLocalState, AudioStageItem } from "./types.js";
-import type { StudioProjectSnapshot } from "../types.js";
+import type { StudioProjectSnapshot, WorkbenchAudioAssetOutcome } from "../types.js";
+
+const parseAndValidateVfxRecipeFile = (file: Parameters<typeof validateVfxFile>[0]) =>
+  validateVfxFile(file, sanitizeVfxRecipe);
 
 // ---------------------------------------------------------------------------
 // Minimal Fake DOM for deterministic Node/Vitest execution
@@ -268,7 +270,7 @@ function makeSnapshot(overrides: Partial<StudioProjectSnapshot> = {}): StudioPro
 function createFakeThreeBundle() {
   const counts = {
     rendererDisposes: 0,
-    renderListDisposes: 0,
+    contextReleases: 0,
     managerDisposes: 0,
     textureDisposes: 0,
     geometryDisposes: 0,
@@ -289,6 +291,7 @@ function createFakeThreeBundle() {
   });
 
   const bundle: VfxWebGlBundleApi = {
+    sanitizeVfxRecipe,
     THREE: {
       SRGBColorSpace: "srgb",
       RepeatWrapping: 1000,
@@ -349,11 +352,9 @@ function createFakeThreeBundle() {
       },
       WebGLRenderer: class {
         outputColorSpace = "";
-        renderLists = {
-          dispose: vi.fn(() => {
-            counts.renderListDisposes++;
-          }),
-        };
+        forceContextLoss = vi.fn(() => {
+          counts.contextReleases++;
+        });
         constructor() {
           counts.createdRenderers++;
         }
@@ -381,7 +382,7 @@ function createFakeThreeBundle() {
         hasRecipe: vi.fn(() => true),
         listRecipes: vi.fn(() => []),
         unregisterRecipe: vi.fn(() => true),
-        spawn: vi.fn(() => {
+        spawnCustom: vi.fn(() => {
           counts.spawns++;
           active = true;
           return {
@@ -399,7 +400,6 @@ function createFakeThreeBundle() {
             }),
           };
         }),
-        spawnCustom: vi.fn(),
         update: vi.fn((t: number) => {
           counts.updates.push(t);
           if (t >= dur) active = false;
@@ -658,13 +658,10 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
               sha256Hex: "b".repeat(64),
             };
           }),
-          submitManualFileEdit: vi.fn(),
         },
         getSnapshot: () => snap,
         isProjectSwitching: () => false,
-        isAnyWriteRunning: () => false,
         isSyncPendingSnapshot: () => false,
-        isInAbCompare: () => false,
         isCurrentWorkspaceRevision: () => true,
         onPauseSiblingStudios: vi.fn(),
         onResumeSiblingStudios: vi.fn(),
@@ -727,13 +724,10 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
             bytes: 400,
             sha256Hex: "c".repeat(64),
           })),
-          submitManualFileEdit: vi.fn(),
         },
         getSnapshot: () => snap,
         isProjectSwitching: () => false,
-        isAnyWriteRunning: () => false,
         isSyncPendingSnapshot: () => false,
-        isInAbCompare: () => false,
         isCurrentWorkspaceRevision: () => true,
         onPauseSiblingStudios: vi.fn(),
         onResumeSiblingStudios: vi.fn(),
@@ -808,6 +802,7 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
       expect(ctrl.getDebugState().recipeCount).toBe(0);
       expect(rafCallbacks.size).toBe(0);
       expect(counts.rendererDisposes).toBe(4);
+      expect(counts.contextReleases).toBe(4);
       expect(counts.geometryDisposes).toBeGreaterThanOrEqual(8);
       expect(counts.materialDisposes).toBeGreaterThanOrEqual(8);
 
@@ -827,125 +822,48 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
       ctrl.dispose();
     });
 
-    it("supports honest VFX adoption: composer draft when no cues declared, atomic replace when declared cues exist", async () => {
+    it("drafts a game integration even when an unverified cue manifest claims an existing consumer", async () => {
       setupVfxDom();
       const { bundle } = createFakeThreeBundle();
-      const insertDraft = vi.fn();
-      const submitEdit = vi.fn(async () => ({ committed: true }));
+      const onInsertComposerDraft = vi.fn();
       const snap = makeSnapshot();
-
-      // Case A: no src/vfx/cues.json -> "用于当前游戏" composer draft
-      const ctrlDraft = createVfxPreviewStageController({
-        desktop: {
-          listWorkspaceFiles: vi.fn(async () => [
-            { path: "src/vfx/azure-dragon-slash.vfx.json", bytes: 320, kind: "json" as const, editable: true },
-          ]),
-          readWorkspaceFile: vi.fn(async ({ relPath }) => ({
-            path: relPath,
-            content: JSON.stringify(makeValidVfxRecipe()),
-            bytes: 320,
-            sha256Hex: "d".repeat(64),
-          })),
-          submitManualFileEdit: submitEdit as never,
-        },
-        getSnapshot: () => snap,
+      let active = snap;
+      const path = "src/vfx/azure-dragon-slash.vfx.json";
+      const listWorkspaceFiles = vi.fn(async () => [
+        { path, bytes: 320, kind: "json" as const, editable: true },
+        { path: "src/vfx/cues.json", bytes: 38, kind: "json" as const, editable: true },
+        { path: "src/game.ts", bytes: 120, kind: "code" as const, editable: true },
+      ]);
+      const readWorkspaceFile = vi.fn(async ({ relPath }: { relPath: string }) => ({
+        path: relPath,
+        content: relPath === path ? JSON.stringify(makeValidVfxRecipe()) : JSON.stringify({
+          schemaVersion: 1, cues: [{ cueId: "hero_slash", consumedBy: "src/game.ts", recipePath: path }],
+        }),
+        bytes: 320, sha256Hex: "d".repeat(64),
+      }));
+      const controller = createVfxPreviewStageController({
+        desktop: { listWorkspaceFiles, readWorkspaceFile },
+        getSnapshot: () => active,
         isProjectSwitching: () => false,
-        isAnyWriteRunning: () => false,
         isSyncPendingSnapshot: () => false,
-        isInAbCompare: () => false,
-        isCurrentWorkspaceRevision: () => true,
+        isCurrentWorkspaceRevision: (candidate) => candidate === active,
         onPauseSiblingStudios: vi.fn(),
         onResumeSiblingStudios: vi.fn(),
-        onInsertComposerDraft: insertDraft,
+        onInsertComposerDraft,
         showToast: vi.fn(),
         loadBundle: async () => bundle,
       });
 
-      ctrlDraft.setWorkshopTabActive(true);
-      ctrlDraft.openPanel();
-      await ctrlDraft.refreshRecipes();
-      expect(await ctrlDraft.adoptOrDraftSelected()).toBe(true);
-      expect(insertDraft).toHaveBeenCalledTimes(1);
-      expect(insertDraft.mock.calls[0]![0]).toContain("src/vfx/azure-dragon-slash.vfx.json");
-      expect(submitEdit).not.toHaveBeenCalled();
-      ctrlDraft.dispose();
-
-      // Case B: valid src/vfx/cues.json + existing consumer -> atomic cue replacement
-      const cueManifest = {
-        schemaVersion: 1,
-        cues: [
-          {
-            cueId: "hero_slash",
-            label: "主角斩击",
-            recipePath: "src/vfx/old-slash.vfx.json",
-            consumedBy: "src/game.ts",
-          },
-        ],
-      };
-      const parsedManifest = parseDeclaredVfxCueManifest({
-        manifestPath: "src/vfx/cues.json",
-        content: JSON.stringify(cueManifest),
-        sha256Hex: "e".repeat(64),
-        workspacePaths: new Set(["src/game.ts", "src/vfx/cues.json", "src/vfx/azure-dragon-slash.vfx.json"]),
-      });
-      expect(parsedManifest?.cues).toHaveLength(1);
-
-      const ctrlAtomic = createVfxPreviewStageController({
-        desktop: {
-          listWorkspaceFiles: vi.fn(async () => [
-            { path: "src/game.ts", bytes: 1000, kind: "code" as const, editable: true },
-            { path: "src/vfx/cues.json", bytes: 200, kind: "json" as const, editable: true },
-            { path: "src/vfx/azure-dragon-slash.vfx.json", bytes: 320, kind: "json" as const, editable: true },
-          ]),
-          readWorkspaceFile: vi.fn(async ({ relPath }) => {
-            if (relPath === "src/vfx/cues.json") {
-              return { path: relPath, content: JSON.stringify(cueManifest), bytes: 200, sha256Hex: "e".repeat(64) };
-            }
-            return { path: relPath, content: JSON.stringify(makeValidVfxRecipe()), bytes: 320, sha256Hex: "d".repeat(64) };
-          }),
-          submitManualFileEdit: submitEdit as never,
-        },
-        getSnapshot: () => snap,
-        isProjectSwitching: () => false,
-        isAnyWriteRunning: () => false,
-        isSyncPendingSnapshot: () => false,
-        isInAbCompare: () => false,
-        isCurrentWorkspaceRevision: () => true,
-        onPauseSiblingStudios: vi.fn(),
-        onResumeSiblingStudios: vi.fn(),
-        onInsertComposerDraft: insertDraft,
-        showToast: vi.fn(),
-        loadBundle: async () => bundle,
-      });
-      ctrlAtomic.setWorkshopTabActive(true);
-      ctrlAtomic.openPanel();
-      await ctrlAtomic.refreshRecipes();
-      expect(ctrlAtomic.getDebugState().declaredCueCount).toBe(1);
-      expect(await ctrlAtomic.adoptOrDraftSelected()).toBe(true);
-      expect(submitEdit).toHaveBeenCalledTimes(1);
-      expect((submitEdit.mock.calls[0] as unknown[])[0]).toMatchObject({
-        expectedRevision: 3,
-        expectedCasVersion: 7,
-        edits: [
-          expect.objectContaining({
-            path: "src/vfx/cues.json",
-            expectedSha256Hex: "e".repeat(64),
-          }),
-        ],
-      });
-      ctrlAtomic.dispose();
-
-      // Verify helper format
-      const validated = parseAndValidateVfxRecipeFile({
-        relPath: "src/vfx/azure-dragon-slash.vfx.json",
-        content: JSON.stringify(makeValidVfxRecipe()),
-        bytes: 320,
-        sha256Hex: "d".repeat(64),
-      });
-      expect(validated.valid).toBe(true);
-      if (validated.valid) {
-        expect(buildVfxComposerDraftPrompt(validated)).toContain("azure-dragon-slash");
-      }
+      controller.setWorkshopTabActive(true);
+      controller.openPanel();
+      await controller.refreshRecipes();
+      expect(await controller.adoptOrDraftSelected()).toBe(true);
+      expect(onInsertComposerDraft).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(path), path);
+      expect(readWorkspaceFile).not.toHaveBeenCalledWith(expect.objectContaining({ relPath: "src/vfx/cues.json" }));
+      active = makeSnapshot({ projectSessionId: "switched" });
+      expect(await controller.adoptOrDraftSelected()).toBe(false);
+      expect(onInsertComposerDraft).toHaveBeenCalledTimes(1);
+      controller.dispose();
     });
   });
 
@@ -962,6 +880,7 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
       const fresh = allocateFreshAudioOperationId("op-prior-123", collidingGenerator);
       expect(fresh).toBe("op-fresh-456");
       expect(fresh).not.toBe("op-prior-123");
+      expect(allocateFreshAudioOperationId("some-other-job", () => fresh)).not.toBe(fresh);
     });
 
     it("regenerating audio allocates a brand-new operationId, preserves currently playing buffer intact, and cleans up RAF/listeners on pause/dispose", async () => {
@@ -1028,11 +947,14 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
         },
       });
 
-      const generateSfxAsset = vi.fn(async () => ({
+      const generateSfxAsset = vi.fn(async (): Promise<WorkbenchAudioAssetOutcome> => ({
         outcome: "completed" as const,
         mediaType: "audio/wav" as const,
         bytesBase64: Buffer.from("RIFFnewaudio").toString("base64"),
         durationSec: 1.8,
+        jobId: "journal-audio-job",
+        sampleRate: 44100,
+        costUsd: 0,
         provider: "elevenlabs",
         model: "sound-effects-v2",
       }));
@@ -1138,6 +1060,7 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
           turn: {},
         },
         creatorSession: {
+          isSupported: () => true,
           adoptVerifiedAsset,
         },
       } as unknown as AssetsWorkshopContext;
@@ -1167,7 +1090,7 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
         durationSec: 2.0,
         sourceKind: "workspace",
       };
-      rememberAudioRegenMeta(localState, oldItem.key, {
+      rememberAudioRegenMeta(localState, oldItem.operationId!, {
         sourceKind: "ai-audio",
         kind: "sfx",
         prompt: "清脆金属金币声",
@@ -1176,8 +1099,6 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
         providerId: "elevenlabs",
         model: "sound-effects-v2",
         outputPath: "assets/audio/coin.wav",
-        slotId: "sfx_coin",
-        operationId: "op-old-audio-001",
       });
 
       await audioStage.loadAudioIntoWaveformStage(oldItem, { autoPlay: true });
@@ -1216,7 +1137,7 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
       expect(adoptVerifiedAsset).toHaveBeenCalledWith(
         expect.objectContaining({
           slotId: "sfx_coin",
-          mediaJobId: regenResult.operationId,
+          mediaJobId: "journal-audio-job",
           adoptedPath: "assets/audio/coin.wav",
         }),
       );
@@ -1231,6 +1152,40 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
         renderAssetsPanel: vi.fn(),
         refreshWorkspaceMediaSection: vi.fn(async () => {}),
       });
+
+      // A background regeneration keeps the old sample current while the existing
+      // recovery action reads only that job. It must not start a second provider job.
+      await audioStage.loadAudioIntoWaveformStage(oldItem, { autoPlay: true });
+      generateSfxAsset.mockResolvedValueOnce({ outcome: "pending", provider: "elevenlabs", model: "sound-effects-v2" });
+      const pending = audioStage.handleRegenerateCurrentAudio();
+      expect(await audioStage.handleRegenerateCurrentAudio()).toEqual({ ok: false });
+      const timedOut = await pending;
+      const timedOutId = timedOut.operationId!;
+      expect(timedOutId).not.toBe(regenResult.operationId);
+      expect(generateSfxAsset).toHaveBeenCalledTimes(2);
+      vi.mocked(context.desktop.resumeMediaOperation!).mockResolvedValueOnce({
+        kind: "sfx",
+        operationId: timedOutId,
+        result: {
+          outcome: "completed",
+          jobId: "journal-resumed",
+          mediaType: "audio/wav",
+          sampleRate: 44100,
+          costUsd: 0,
+          bytesBase64: Buffer.from("RIFFresumed").toString("base64"),
+          durationSec: 2,
+          provider: "elevenlabs",
+          model: "sound-effects-v2",
+        },
+      });
+      aiAudioOperationId.value = timedOutId;
+      await mediaTasks.handleAiAudio(true);
+      expect(context.desktop.resumeMediaOperation).toHaveBeenCalledWith(expect.objectContaining({ operationId: timedOutId }));
+      expect(audioStage.getAudioStageDebugState()).toMatchObject({
+        playing: true, currentItemKey: oldItem.key, pendingCandidateOperationId: timedOutId,
+      });
+      expect(generateSfxAsset).toHaveBeenCalledTimes(2);
+
       aiAudioOperationId.value = "op-old-audio-001";
       await mediaTasks.handleAiAudio(true);
       expect(context.desktop.resumeMediaOperation).toHaveBeenCalledWith(
@@ -1239,6 +1194,18 @@ describe("Batch 1A VFX Live Preview & Audio Regenerate", () => {
           kind: "sfx",
         }),
       );
+
+      // No completion from the previous session can replace the next project's waveform.
+      let finishGeneration!: (value: WorkbenchAudioAssetOutcome) => void;
+      generateSfxAsset.mockImplementationOnce(() => new Promise((resolve) => { finishGeneration = resolve; }));
+      const late = audioStage.handleRegenerateCurrentAudio();
+      context.state.project.projectSwitching = true;
+      audioStage.clearAudioWaveformStage();
+      context.state.project.snapshot = makeSnapshot({ projectSessionId: "next-session" });
+      context.state.project.projectSwitching = false;
+      finishGeneration({ outcome: "pending", provider: "elevenlabs", model: "sound-effects-v2" });
+      expect(await late).toEqual({ ok: false });
+      expect(audioStage.getAudioStageDebugState()).toMatchObject({ currentItemKey: null, regenBusy: false, hasPendingCandidate: false });
 
       // Audio lifecycle cleanup: WORKSHOP_AUDIO_PAUSE_EVENT stops playback & RAF; dispose removes listeners & closes AudioContext
       await audioStage.loadAudioIntoWaveformStage(oldItem, { autoPlay: true });

@@ -94,6 +94,14 @@ export interface StageLivePatchEvent {
   readonly props?: Readonly<Record<string, StageEditablePropValue>>;
 }
 
+interface StageViewport {
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+  readonly dpr: number;
+  /** Game pixels, in iframe client CSS coordinates. */
+  readonly contentRect?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+}
+
 export interface StageStateSummary {
   readonly sceneId: string;
   readonly seed: number;
@@ -105,7 +113,7 @@ export interface StageStateSummary {
   readonly hull?: number;
   readonly maxHull?: number;
   readonly boostCharge?: number;
-  readonly viewport?: { readonly cssWidth: number; readonly cssHeight: number; readonly dpr: number };
+  readonly viewport?: StageViewport;
 }
 
 export interface StageObjectInspection {
@@ -236,6 +244,22 @@ export interface StageDirectEditBridgeOptions {
   trustedOrigins?: readonly string[];
 }
 
+function readGameCanvasRect(viewport: StageViewport): StageViewport["contentRect"] {
+  if (viewport.contentRect || typeof document === "undefined") return viewport.contentRect;
+  const canvases = Array.from(document.querySelectorAll("canvas")).filter((canvas) => {
+    const style = window.getComputedStyle(canvas);
+    const rect = canvas.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1 && style.visibility === "visible" && Number(style.opacity) > 0;
+  });
+  if (canvases.length !== 1) return undefined;
+  const canvas = canvases[0]!;
+  const style = window.getComputedStyle(canvas);
+  const { left, top, width, height } = canvas.getBoundingClientRect();
+  if (style.objectFit !== "fill" || canvas.clientLeft || canvas.clientTop ||
+      Math.abs(canvas.clientWidth - width) > 1 || Math.abs(canvas.clientHeight - height) > 1) return undefined;
+  return { x: left, y: top, width, height };
+}
+
 export interface StageProjectionPayload {
   readonly type: "pm:bridge:projection";
   readonly protocolVersion: 1;
@@ -251,7 +275,7 @@ export interface StageProjectionPayload {
   readonly boostCharge: number;
   readonly selectedObjectId: string | null;
   readonly appliedRevision: number;
-  readonly viewport: { readonly cssWidth: number; readonly cssHeight: number; readonly dpr: number };
+  readonly viewport: StageViewport;
   readonly objects: StageDirectEditObject[];
 }
 
@@ -1076,16 +1100,37 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         if (msg.type === "pm:bridge:pick") {
           const normX = typeof msg.normX === "number" ? msg.normX : -1;
           const normY = typeof msg.normY === "number" ? msg.normY : -1;
-          const hit = api.pickAt(normX, normY);
-          api.selectObject(hit?.objectId ?? null);
+          const expected = msg.expectedFrame as Partial<StageProjectionPayload> | undefined;
+          const projection = expected ? api.buildProjection() : undefined;
+          const frame = projection && {
+            sceneId: projection.sceneId, seed: projection.seed, tick: projection.tick,
+            phase: projection.phase, appliedRevision: projection.appliedRevision,
+          };
+          const sameFrame = !expected || (frame &&
+            frame.sceneId === expected.sceneId && frame.seed === expected.seed && frame.tick === expected.tick &&
+            frame.phase === expected.phase && frame.appliedRevision === expected.appliedRevision);
+          const hit = sameFrame ? api.pickAt(normX, normY) : null;
+          if (!expected) api.selectObject(hit?.objectId ?? null);
           port.postMessage({
             type: "pm:bridge:picked",
             ...withReq,
             normX,
             normY,
             object: hit,
+            ...(frame ? { frame } : {}),
           });
-          emitProjection();
+          if (!expected) emitProjection();
+          return;
+        }
+        if (msg.type === "pm:bridge:point_edit_frame") {
+          const projection = api.buildProjection();
+          const contentRect = readGameCanvasRect(projection.viewport);
+          port.postMessage({
+            ...projection,
+            viewport: { ...projection.viewport, ...(contentRect ? { contentRect } : {}) },
+            type: "pm:bridge:point_edit_frame",
+            ...withReq,
+          });
           return;
         }
         if (msg.type === "pm:bridge:select") {
@@ -1250,6 +1295,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
                 sceneId: summary.sceneId,
                 seed: summary.seed,
                 phase: summary.phase,
+                pointEditFrame: Boolean(options.getStateSummary),
                 tuning: options.getTuning?.() ?? {},
               });
               emitIfChanged(true);

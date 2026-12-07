@@ -197,7 +197,6 @@ function startWorkbench(): void {
     get creatorSession() { return creatorSession; },
     get objectInspector() { return objectInspector; },
     get liveGrowth() { return liveGrowth; },
-    get vfxWorkshop() { return vfxWorkshop; },
   };
 
   const creatorSession = new CreatorSessionClient({
@@ -246,9 +245,7 @@ function startWorkbench(): void {
     desktop,
     getSnapshot: () => projectState.snapshot,
     isProjectSwitching: () => projectState.projectSwitching,
-    isAnyWriteRunning,
     isSyncPendingSnapshot,
-    isInAbCompare: () => Boolean(stage.getAbState()?.active),
     isCurrentWorkspaceRevision,
     onPauseSiblingStudios: () => {
       rawAssets.setTabActive(false);
@@ -269,16 +266,6 @@ function startWorkbench(): void {
       dom.composerInput.focus();
       dom.composerInput.setSelectionRange(dom.composerInput.value.length, dom.composerInput.value.length);
       dom.composerInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    },
-    onAfterAtomicCueReplace: async (projectSessionId) => {
-      await projects.refreshSnapshot(projectSessionId);
-      if (projectState.snapshot?.projectSessionId !== projectSessionId || projectState.projectSwitching) return;
-      revisions.renderVersionPopover();
-      updateStatusChrome();
-      const rev = projectState.snapshot.pointers.previewRev;
-      if (rev !== null) {
-        await preview.mountPreviewRevision({ projectSessionId, revision: rev, captureFreeze: true });
-      }
     },
     showToast,
   });
@@ -853,6 +840,7 @@ function startWorkbench(): void {
 
   let promptDispatchWasBusy = false;
   function updateStatusChrome(): void {
+    if (controllersReady && projectState.projectSwitching && vfxWorkshop.isOpen()) vfxWorkshop.handleProjectReset();
     if (controllersReady) studioUx.syncEditAvailability();
     syncRedoStackWithSnapshot();
     const promptDispatchBusy = isAnyWriteRunning() || projectState.projectSwitching ||

@@ -17,6 +17,10 @@
     "./node": {
       "types": "./dist/node-hash.d.ts",
       "import": "./dist/node-hash.js"
+    },
+    "./vfx-recipe": {
+      "types": "./dist/vfx-recipe.d.ts",
+      "import": "./dist/vfx-recipe.js"
     }
   },
   "scripts": {

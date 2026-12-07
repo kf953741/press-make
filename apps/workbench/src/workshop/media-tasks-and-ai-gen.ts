@@ -4,6 +4,7 @@ import {
   MODEL3D_HERO_POLYCOUNT,
   MODEL3D_STANDARD_POLYCOUNT,
   MediaOperationIdSchema,
+  type AudioPresetId,
   type GlbRuntimeProfile,
   type MediaOperationKind,
   type Model3dAssetTier,
@@ -24,6 +25,7 @@ import {
   upsertMediaTask,
   writeMediaTaskQueue,
   type PersistedMediaTask,
+  type AudioGenerationSettings,
 } from "../workshop-helpers.js";
 import {
   filterVisibleMediaTasks,
@@ -45,27 +47,47 @@ export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_AI3D_TARGET_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const HERO_AI3D_TARGET_POLYCOUNT = MODEL3D_HERO_POLYCOUNT;
 
-export interface AudioRegenSourceMeta {
-  readonly sourceKind: "ai-audio" | "sfx" | "tts" | "workspace";
-  readonly kind?: "sfx" | "music";
-  readonly prompt?: string;
-  readonly durationSec?: number;
-  readonly loop?: boolean;
-  readonly providerId?: string;
-  readonly model?: string;
+export type AudioRegenSourceMeta = {
   readonly outputPath?: string;
-  readonly slotId?: string;
-  readonly operationId?: string;
-  readonly jobId?: string;
-  readonly preset?: string;
-  readonly frequencyHz?: number;
-  readonly volume?: number;
-  readonly seed?: number;
-  readonly voice?: string;
-  readonly stylePrompt?: string;
-}
+} & (
+  | (AudioGenerationSettings & {
+      readonly sourceKind: "ai-audio";
+      readonly kind: "sfx" | "music";
+      readonly providerId: string;
+      readonly model: string;
+    })
+  | {
+      readonly sourceKind: "sfx";
+      readonly preset: AudioPresetId;
+      readonly durationSec: number;
+      readonly frequencyHz: number;
+      readonly volume: number;
+      readonly seed: number;
+    }
+  | {
+      readonly sourceKind: "tts";
+      readonly prompt: string;
+      readonly providerId: string;
+      readonly model: string;
+      readonly voice?: string;
+      readonly stylePrompt?: string;
+    }
+);
 
 const audioRegenMetaByState = new WeakMap<AssetsWorkshopLocalState, Map<string, AudioRegenSourceMeta>>();
+const audioRegenResumes = new WeakMap<AssetsWorkshopLocalState, {
+  operationId: string;
+  kind: "sfx" | "music";
+  resume(): Promise<unknown>;
+}>();
+
+export function setAudioRegenResume(
+  localState: AssetsWorkshopLocalState,
+  entry?: { operationId: string; kind: "sfx" | "music"; resume(): Promise<unknown> },
+): void {
+  if (entry) audioRegenResumes.set(localState, entry);
+  else audioRegenResumes.delete(localState);
+}
 
 function getAudioRegenMetaStore(localState: AssetsWorkshopLocalState): Map<string, AudioRegenSourceMeta> {
   let store = audioRegenMetaByState.get(localState);
@@ -97,24 +119,28 @@ export function clearAudioRegenMeta(localState: AssetsWorkshopLocalState): void 
   audioRegenMetaByState.get(localState)?.clear();
 }
 
+const issuedAudioOperationIds = new Set<string>();
+let audioOperationSequence = 0;
+
 export function allocateFreshAudioOperationId(
   previousOperationId?: string | null,
-  randomUuidFn: () => string = () => crypto.randomUUID(),
+  randomUuidFn: () => string = () => globalThis.crypto?.randomUUID?.() ?? "",
 ): string {
   const prev = (previousOperationId ?? "").trim();
   for (let attempt = 0; attempt < 6; attempt++) {
     const raw = randomUuidFn().trim();
     const parsed = MediaOperationIdSchema.safeParse(raw);
-    if (parsed.success && parsed.data !== prev) {
+    if (parsed.success && parsed.data !== prev && !issuedAudioOperationIds.has(parsed.data)) {
+      issuedAudioOperationIds.add(parsed.data);
       return parsed.data;
     }
   }
-  const fallback = `regen-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const parsedFallback = MediaOperationIdSchema.parse(fallback);
-  if (parsedFallback === prev) {
-    return MediaOperationIdSchema.parse(`${parsedFallback}-1`);
-  }
-  return parsedFallback;
+  let fallback: string;
+  do {
+    fallback = `regen-${Date.now().toString(36)}-${++audioOperationSequence}`;
+  } while (fallback === prev || issuedAudioOperationIds.has(fallback));
+  issuedAudioOperationIds.add(fallback);
+  return fallback;
 }
 
 export function resolveAi3dAssetTier(targetPolycount: number): Model3dAssetTier {
@@ -887,11 +913,11 @@ export function createMediaTasksAndAiGenController(
     projectId: string,
     entry: Omit<PersistedMediaTask, "createdAt" | "updatedAt">,
   ): void {
-    if (entry.status === "pending" && localState.mediaNotices.get(entry.kind)?.operationId === entry.operationId) {
-      return;
-    }
-    const current = readProjectMediaTasks(projectId);
-    const next = upsertMediaTask(current, entry);
+    const notice = localState.mediaNotices.get(entry.kind);
+    const reconciled = entry.status === "pending" && notice?.operationId === entry.operationId
+      ? { ...entry, status: notice.outcome === "completed" ? "ready" as const : "failed" as const }
+      : entry;
+    const next = upsertMediaTask(readProjectMediaTasks(projectId), reconciled);
     writeMediaTaskQueue(window.localStorage, projectId, next);
     renderMediaTaskStrips();
   }
@@ -1126,6 +1152,11 @@ export function createMediaTasksAndAiGenController(
     ) {
       return;
     }
+    const regeneration = audioRegenResumes.get(localState);
+    if (notice.operationId === regeneration?.operationId && notice.kind === regeneration.kind) {
+      void regeneration.resume();
+      return;
+    }
     if (notice.kind === "model3d" || notice.kind === "sfx" || notice.kind === "music") {
       const normalizedOutput = notice.outputPath ? normalizeWorkshopRelPath(notice.outputPath) : "";
       const input = notice.kind === "model3d" ? dom.ai3dOperationId : dom.aiAudioOperationId;
@@ -1170,7 +1201,7 @@ export function createMediaTasksAndAiGenController(
 
   async function handleAiAudio(resume: boolean, taskLabelOverride?: string): Promise<void> {
     const snap = projectState.snapshot;
-    if (!snap || localState.aiAudioBusy) return;
+    if (!snap || projectState.projectSwitching || localState.aiAudioBusy) return;
     const kind = aiAudioKind();
     const generate = kind === "music" ? desktop.generateMusicAsset : desktop.generateSfxAsset;
     const recover = desktop.resumeMediaOperation;
@@ -1200,7 +1231,15 @@ export function createMediaTasksAndAiGenController(
     const projectSessionId = snap.projectSessionId;
     const isCurrent = workshopRequest("audio", projectSessionId);
     const operationId = id.data;
+    const regeneration = audioRegenResumes.get(localState);
+    if (resume && operationId === regeneration?.operationId && kind === regeneration.kind) {
+      await regeneration.resume();
+      return;
+    }
     const taskLabel = taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效");
+    const audioSettings: AudioGenerationSettings | undefined = resume
+      ? readProjectMediaTasks(projectId).find((task) => task.kind === kind && task.operationId === operationId)?.audioSettings
+      : { prompt, durationSec, loop: dom.aiAudioLoopCheck.checked };
     rememberMediaOperationId(projectId, kind, operationId);
     dom.aiAudioOperationId.value = operationId;
     localState.mediaNotices.delete(kind);
@@ -1214,6 +1253,7 @@ export function createMediaTasksAndAiGenController(
       kind,
       label: taskLabel,
       status: "pending",
+      ...(audioSettings ? { audioSettings } : {}),
     });
     dom.aiAudioStatusHint.textContent = resume ? "正在读取任务结果…" : kind === "music" ? "正在生成 AI 背景音乐…" : "正在生成 AI 音效…";
     try {
@@ -1224,6 +1264,7 @@ export function createMediaTasksAndAiGenController(
         ? (recovered.kind === kind ? recovered.result : null)
         : await generate!({ ...session, idempotencyKey: operationId, prompt, durationSec, loop, waitSeconds: 0, ...(kind === "music" ? { instrumental: loop } : {}) });
       if (!isCurrent() || !res) return;
+      const original = audioSettings && { ...audioSettings, providerId: res.provider, model: res.model };
       if (res.outcome !== "completed") {
         recordMediaTask(projectId, {
           operationId,
@@ -1231,6 +1272,7 @@ export function createMediaTasksAndAiGenController(
           label: taskLabel,
           status: res.outcome === "pending" ? "pending" : "failed",
           detail: mediaOperationStatus(res),
+          ...(original ? { audioSettings: original } : {}),
         });
         showPendingMediaStatus(kind, operationId, res);
         return;
@@ -1252,15 +1294,8 @@ export function createMediaTasksAndAiGenController(
         meta: aiAudioMetaText,
         sourceKind: "ai-audio",
       };
-      rememberAudioRegenMeta(localState, aiAudioStageItem.key, {
-        sourceKind: "ai-audio",
-        kind,
-        prompt: prompt || taskLabel,
-        durationSec: res.durationSec || durationSec,
-        loop,
-        ...(res.provider ? { providerId: res.provider } : {}),
-        ...(res.model ? { model: res.model } : {}),
-        operationId,
+      if (original) rememberAudioRegenMeta(localState, operationId, {
+        ...original, sourceKind: "ai-audio", kind,
       });
       localState.aiAudioLastPreview = aiAudioStageItem;
       void callbacks.loadAudioIntoWaveformStage(aiAudioStageItem, { autoPlay: false, fallbackAudioEl: dom.aiAudioPreviewAudio });
@@ -1270,6 +1305,7 @@ export function createMediaTasksAndAiGenController(
         label: taskLabel,
         status: "ready",
         detail: `${res.durationSec.toFixed(1)}s`,
+        ...(original ? { audioSettings: original } : {}),
       });
     } catch (err) {
       if (isCurrent()) {

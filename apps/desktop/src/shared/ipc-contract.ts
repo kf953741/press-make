@@ -296,6 +296,7 @@ export type SetWindowThemeRequest = z.infer<typeof SetWindowThemeRequestSchema>;
 
 export const CaptureStageFrameRequestSchema = z
   .object({
+    clipInside: z.boolean().optional(),
     rect: z
       .object({
         x: z.number().finite(),

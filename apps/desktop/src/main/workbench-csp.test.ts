@@ -12,4 +12,19 @@ describe("Desktop Workbench CSP & Renderer MIME hygiene", () => {
     const mimeBlock = src.match(/const RENDERER_MIME:[\s\S]*?\n\};/)?.[0] ?? "";
     expect(mimeBlock).toContain(`".wasm": "application/wasm"`);
   });
+
+  it("serves the on-demand VFX script and stylesheet under the Workbench origin", async () => {
+    const [main, panel, index] = await Promise.all([
+      readFile(new URL("./index.ts", import.meta.url), "utf8"),
+      readFile(new URL("../../../workbench/src/workshop/vfx-preview-stage.ts", import.meta.url), "utf8"),
+      readFile(new URL("../../../workbench/src/index.html", import.meta.url), "utf8"),
+    ]);
+    expect(main).toContain('".js": "text/javascript; charset=utf-8"');
+    expect(main).toContain('".css": "text/css; charset=utf-8"');
+    expect(main).toContain('"x-content-type-options": "nosniff"');
+    expect(panel).toContain('VFX_WEBGL_BUNDLE_FILENAME = "vfx-webgl.js"');
+    expect(panel).toContain('script.src = `./${VFX_WEBGL_BUNDLE_FILENAME}`');
+    expect(index).toContain('href="./workshop/vfx-workshop.css"');
+    expect(index).not.toContain("vfx-webgl.js");
+  });
 });

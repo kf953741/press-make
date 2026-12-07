@@ -101,8 +101,12 @@ export interface MainMediaOperation {
   collectionOptions?: MediaJobCollectionOptions;
 }
 
-export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainMediaOperation;
-export type MainMusicGenRequest = Omit<MusicGenerationRequest, "idempotencyKey"> & MainMediaOperation;
+export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
+  retainForAdoption?: boolean | undefined;
+};
+export type MainMusicGenRequest = Omit<MusicGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
+  retainForAdoption?: boolean | undefined;
+};
 
 export interface MainModel3dGenRequest extends MainMediaOperation {
   prompt: string;

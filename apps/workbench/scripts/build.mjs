@@ -281,11 +281,13 @@ function vfxWebGlBuildOptions(outDir, sourcemap) {
     ...rest,
     stdin: {
       contents: [
-        'import * as THREE from "three";',
+        'import { CanvasTexture, Color, DoubleSide, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry, RepeatWrapping, RingGeometry, Scene, SRGBColorSpace, WebGLRenderer } from "three";',
+        'import { sanitizeVfxRecipe } from "@pressmake/protocol/vfx-recipe";',
         'import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";',
-        'if (typeof globalThis !== "undefined") {',
-        '  globalThis.__PRESSMAKE_VFX_WEBGL__ = { THREE, createVfxLabManager };',
-        "}",
+        'globalThis.__PRESSMAKE_VFX_WEBGL__ = {',
+        '  THREE: { CanvasTexture, Color, DoubleSide, Mesh, MeshBasicMaterial, PerspectiveCamera, PlaneGeometry, RepeatWrapping, RingGeometry, Scene, SRGBColorSpace, WebGLRenderer },',
+        '  createVfxLabManager, sanitizeVfxRecipe,',
+        '};',
       ].join("\n"),
       resolveDir: srcDir,
       loader: "ts",

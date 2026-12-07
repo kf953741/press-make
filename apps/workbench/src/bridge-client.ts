@@ -205,6 +205,11 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
       ? m.appliedRevision
       : undefined;
   const perf = parseStageProjectionPerf(m.perf);
+  const rect = vp.contentRect as Record<string, unknown> | undefined;
+  const contentRect = rect && typeof rect.x === "number" && Number.isFinite(rect.x) &&
+    typeof rect.y === "number" && Number.isFinite(rect.y) && typeof rect.width === "number" &&
+    typeof rect.height === "number" && rect.width > 1 && rect.width <= 8192 && rect.height > 1 && rect.height <= 8192
+    ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : undefined;
   return {
     sceneId: m.sceneId.slice(0, MAX_INSPECT_ID_LENGTH),
     seed: m.seed,
@@ -218,7 +223,7 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     boostCharge: m.boostCharge,
     selectedObjectId: parseStageObjectId(m.selectedObjectId) ?? null,
     ...(appliedRevision !== undefined ? { appliedRevision } : {}),
-    viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr },
+    viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr, ...(contentRect ? { contentRect } : {}) },
     objects,
     ...(perf ? { perf } : {}),
   };
@@ -358,6 +363,13 @@ export interface BridgeConnectResult {
   phase?: string;
 }
 
+export type PointEditFrameIdentity = Pick<StageProjectionSnapshot, "sceneId" | "seed" | "tick" | "phase" | "appliedRevision">;
+
+export function matchesPointEditFrame(left: Partial<PointEditFrameIdentity> | null, expected: PointEditFrameIdentity): boolean {
+  return Boolean(left && left.sceneId === expected.sceneId && left.seed === expected.seed &&
+    left.tick === expected.tick && left.phase === expected.phase && left.appliedRevision === expected.appliedRevision);
+}
+
 /**
  * Typed Workbench-side `MessageChannel` + Nonce client with strict generation fencing.
  * Stale/timed-out handshake attempts NEVER disconnect or overwrite a newer connection!
@@ -366,6 +378,7 @@ export class PreviewBridgeClient {
   private port: MessagePort | null = null;
   private mode: BridgeMode = "disconnected";
   private lastProjection: StageProjectionSnapshot | null = null;
+  private supportsPointEditFrame = false;
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
   private connectSeq = 0;
@@ -487,6 +500,7 @@ export class PreviewBridgeClient {
           settled = true;
           clearTimeout(timer);
           this.port = channel.port1;
+          this.supportsPointEditFrame = msg.pointEditFrame === true;
           channel.port1.onmessage = (portEv: MessageEvent) => {
             if (mySeq !== this.connectSeq) {
               closeChannel();
@@ -695,20 +709,31 @@ export class PreviewBridgeClient {
     };
   }
 
-  async pick(normX: number, normY: number): Promise<ProjectedStageObject | null> {
+  async pick(normX: number, normY: number, expectedFrame?: PointEditFrameIdentity): Promise<ProjectedStageObject | null> {
     if (!isNormalizedCoordinate(normX) || !isNormalizedCoordinate(normY)) return null;
-    const res = await this.callPort({ type: "pm:bridge:pick", normX, normY });
+    if (expectedFrame && !this.supportsPointEditFrame) return null;
+    const res = await this.callPort({
+      type: "pm:bridge:pick", normX, normY,
+      ...(expectedFrame ? { expectedFrame } : {}),
+    }, expectedFrame ? 250 : undefined);
     if (
       !res ||
       res.type !== "pm:bridge:picked" ||
       res.normX !== normX ||
       res.normY !== normY ||
-      !("object" in res)
+      !("object" in res) ||
+      (expectedFrame && !matchesPointEditFrame(res.frame as Partial<PointEditFrameIdentity> | null, expectedFrame))
     ) {
       return null;
     }
     if (res.object === null) return null;
     return parseProjectedStageObject(res.object);
+  }
+
+  async readPointEditFrame(): Promise<StageProjectionSnapshot | null> {
+    if (!this.supportsPointEditFrame) return null;
+    const result = await this.callPort({ type: "pm:bridge:point_edit_frame" }, 250);
+    return result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
   }
 
   async select(objectId: string | null): Promise<string | null> {
@@ -769,6 +794,7 @@ export class PreviewBridgeClient {
   }
 
   private clearActivePort(): void {
+    this.supportsPointEditFrame = false;
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error("Bridge disconnected"));

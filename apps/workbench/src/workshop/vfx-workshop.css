@@ -241,20 +241,9 @@
   flex-shrink: 0;
 }
 
-.vfx-cue-select {
-  height: 28px;
-  max-width: 170px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.07);
-  color: rgba(255, 255, 255, 0.88);
-  font-size: 12px;
-  outline: none;
-}
-
-.vfx-cue-select.hidden {
-  display: none;
+.vfx-workshop-shell button:focus-visible {
+  outline: 2px solid var(--pm-text-1, currentColor);
+  outline-offset: -2px;
 }
 
 .vfx-quiet-btn {
@@ -482,11 +471,21 @@
   pointer-events: none;
 }
 
+.point-edit-active .stage-floating-hud {
+  visibility: hidden;
+}
+
+#stage-frame-box.point-edit-capturing {
+  border-radius: 0;
+}
+
+.point-edit-capturing > :not(#stage-frame),
+#stage-canvas-shell:has(.point-edit-capturing) > :not(#stage-frame-box) {
+  visibility: hidden !important;
+}
+
 .point-edit-frame-canvas {
   position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
   display: block;
   pointer-events: none;
 }
@@ -531,7 +530,6 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   pointer-events: auto;
-  white-space: nowrap;
 }
 
 .point-edit-cancel-btn {
@@ -603,7 +601,6 @@
   color: rgba(15, 23, 42, 0.56);
 }
 
-[data-theme="light"] .vfx-cue-select,
 [data-theme="light"] .vfx-quiet-btn,
 [data-theme="light"] .audio-wave-regen-btn {
   background: rgba(15, 23, 42, 0.07);
@@ -619,6 +616,10 @@
 [data-theme="light"] .vfx-primary-btn {
   background: #111318;
   color: #ffffff;
+}
+
+[data-theme="light"] .vfx-primary-btn:hover:not(:disabled) {
+  background: #252931;
 }
 
 [data-theme="light"] .vfx-viewport-empty {

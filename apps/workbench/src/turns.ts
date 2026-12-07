@@ -34,7 +34,7 @@ import type { UiModeController } from "./ui-mode.js";
 import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/ai-settings-sync.js";
 import {
   isPointEditSampleStale,
-  prependPointEditDraft,
+  formatPointEditSummaryLine,
   type StagePointEditAttachmentResult,
   type StagePointEditSample,
 } from "./stage-point-edit.js";
@@ -335,6 +335,12 @@ export function createTurnController(context: TurnControllerContext) {
     }
     let accepted = false;
     const attachments = [...item.attachments];
+    if (!validatePointEditAttachments(attachments, snap)) {
+      promptQueue.remove(item.id);
+      context.stream.addNote("user", item.prompt);
+      context.stream.addNote("agent", "排队时选取的画面已失效。请按上面的修改要求重新选区后发送。");
+      return;
+    }
     const onStarted = () => {
       if (accepted || projectState.snapshot?.projectSessionId !== item.projectSessionId) return;
       accepted = true;
@@ -660,10 +666,7 @@ export function createTurnController(context: TurnControllerContext) {
     dom.btnModeExecute.classList.toggle("active", mode === "execute");
     dom.btnModePlan.classList.toggle("active", mode === "plan");
     dom.composerPlanBanner.classList.toggle("hidden", mode !== "plan");
-    dom.composerInput.placeholder =
-      mode === "plan"
-        ? context.settings.t("composer.placeholderPlan")
-        : context.settings.t("composer.placeholderExecute");
+    syncComposerPlaceholder();
   }
 
   function showPlanConnectionPrompt(): void {
@@ -676,7 +679,7 @@ export function createTurnController(context: TurnControllerContext) {
   async function showStalePlan(
     prompt: string,
     projectSessionId: string,
-    opts?: { selectedObject?: StableObjectRef },
+    opts?: { selectedObject?: StableObjectRef; userAttachments?: UserPromptImageAttachment[] },
   ): Promise<void> {
     if (projectState.snapshot?.projectSessionId !== projectSessionId) return;
     const latest = await context.projects.refreshSnapshot(projectSessionId);
@@ -688,7 +691,10 @@ export function createTurnController(context: TurnControllerContext) {
         setComposerMode("plan");
         void context.projects.refreshSnapshot(projectSessionId).then((fresh) => {
           if (fresh?.projectSessionId === projectSessionId) {
-            void runAiPlanTurn(prompt, opts?.selectedObject ? { selectedObject: opts.selectedObject } : undefined);
+            void runAiPlanTurn(prompt, {
+              ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
+              ...(opts?.userAttachments?.length ? { userAttachments: opts.userAttachments } : {}),
+            });
           }
         });
       },
@@ -703,17 +709,57 @@ export function createTurnController(context: TurnControllerContext) {
     context.stream.addNote("agent", "无法载入旧候选。原诊断仍可查看，请在诊断卡片上选择「基于当前版本重新修改」。");
   }
 
-  const pendingPointEditSamples = new Map<string, { sample: StagePointEditSample; stableObjectRef?: StableObjectRef }>();
-  let savedComposerPlaceholder: string | null = null;
+  // Attachment IDs survive queue cloning, Plan cards and retry closures. Keep only
+  // the small location record here, scoped to the active project session.
+  const pointEditSamples = new Map<string, { sample: StagePointEditSample; stableObjectRef?: StableObjectRef }>();
+  const pointEditAttachmentPrefix = "point-edit-att-";
 
-  function restoreComposerPlaceholderIfSaved(): void {
-    if (savedComposerPlaceholder !== null && pendingPointEditSamples.size === 0) {
-      dom.composerInput.placeholder = savedComposerPlaceholder;
-      savedComposerPlaceholder = null;
+  function hasPointEditAttachments(attachments?: readonly UserPromptImageAttachment[]): boolean {
+    return Boolean(attachments?.some((attachment) => attachment.id.startsWith(pointEditAttachmentPrefix)));
+  }
+
+  function validatePointEditAttachments(
+    attachments: readonly UserPromptImageAttachment[] | undefined,
+    snap: StudioProjectSnapshot,
+    allowPendingPreview = false,
+  ): boolean {
+    if (!attachments || !hasPointEditAttachments(attachments)) return true;
+    const committedDigest = snap.revisions.find((r) => r.revision === snap.pointers.previewRev)?.artifactDigestHex ?? null;
+    const mounted = stage.getCurrentPreview();
+    for (const attachment of attachments) {
+      if (!attachment.id.startsWith(pointEditAttachmentPrefix)) continue;
+      const bound = pointEditSamples.get(attachment.id);
+      const canQueueFromCandidate = allowPendingPreview && bound?.sample.candidateId &&
+        mounted?.projectSessionId === snap.projectSessionId && mounted.candidateId === bound.sample.candidateId &&
+        context.liveGrowth?.hasMilestoneCandidate(mounted.candidateId);
+      const currentDigestHex = canQueueFromCandidate ? mounted.artifactDigestHex : committedDigest;
+      const stale = bound && isPointEditSampleStale(bound.sample, { projectSessionId: snap.projectSessionId, currentDigestHex });
+      if (projectState.projectSwitching || !bound || stale?.stale) {
+        shell.showToast(stale?.stale ? stale.reason : "圈选的画面已失效，请重新选取。", 4200);
+        return false;
+      }
     }
+    return true;
+  }
+
+  function pointEditPrompt(prompt: string, attachments?: readonly UserPromptImageAttachment[]): string {
+    if (!attachments || !hasPointEditAttachments(attachments)) return prompt;
+    const locations = attachments.flatMap(({ id }) => {
+      const location = pointEditSamples.get(id)?.sample;
+      return location ? [formatPointEditSummaryLine(location)] : [];
+    });
+    const promptLines = prompt.split("\n");
+    return [...locations, ...promptLines.filter((line) => !locations.includes(line))].join("\n");
+  }
+
+  function syncComposerPlaceholder(): void {
+    dom.composerInput.placeholder = hasPointEditAttachments(localState.composerAttachments)
+      ? "想改哪里？"
+      : context.settings.t(localState.composerMode === "plan" ? "composer.placeholderPlan" : "composer.placeholderExecute");
   }
 
   function renderComposerAttachments(): void {
+    syncComposerPlaceholder();
     dom.composerAttachmentsRow.innerHTML = "";
     const items = localState.composerAttachments;
     dom.composerAttachmentsRow.classList.toggle("hidden", items.length === 0);
@@ -742,8 +788,7 @@ export function createTurnController(context: TurnControllerContext) {
       rm.textContent = "×";
       rm.addEventListener("click", () => {
         localState.composerAttachments = localState.composerAttachments.filter((item) => item.id !== att.id);
-        pendingPointEditSamples.delete(att.id);
-        restoreComposerPlaceholderIfSaved();
+        pointEditSamples.delete(att.id);
         renderComposerAttachments();
       });
 
@@ -1017,7 +1062,7 @@ export function createTurnController(context: TurnControllerContext) {
   ): Promise<boolean> {
     if (opts?.retryAttempt === undefined) retryAfter.cancel("manual_dispatch");
     const snap = getTurnReadyProject();
-    if (!snap) return false;
+    if (!snap || !validatePointEditAttachments(opts?.userAttachments, snap)) return false;
     if (!context.settings.isAiReady()) {
       showPlanConnectionPrompt();
       return false;
@@ -1041,7 +1086,7 @@ export function createTurnController(context: TurnControllerContext) {
 
     try {
       const screenshot =
-        context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+        !hasPointEditAttachments(opts?.userAttachments) && context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
           ? await context.preview.captureStageFreezeUrl().catch(() => null)
           : null;
       if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
@@ -1057,11 +1102,14 @@ export function createTurnController(context: TurnControllerContext) {
         shell.showToast("项目或 AI 连接状态已变更，请重试。");
         return false;
       }
+      const latestSnapshot = projectState.snapshot;
+      if (!latestSnapshot || latestSnapshot.projectSessionId !== origSessionId || projectState.projectSwitching ||
+          !validatePointEditAttachments(opts?.userAttachments, latestSnapshot)) return false;
       if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
       const res = await desktop.submitPlanTurn({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
-        prompt,
+        prompt: pointEditPrompt(prompt, opts?.userAttachments),
         expectedRevision: snap.pointers.previewRev ?? 0,
         expectedCasVersion: snap.pointers.casVersion,
         ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
@@ -1203,7 +1251,7 @@ export function createTurnController(context: TurnControllerContext) {
   ): Promise<void> {
     if (opts?.retryAttempt === undefined) retryAfter.cancel("manual_dispatch");
     const snap = getTurnReadyProject();
-    if (!snap) return;
+    if (!snap || !validatePointEditAttachments(opts?.userAttachments, snap)) return;
     const approvingLockedRules = Boolean(opts?.resumeFromCandidateSourceRev && opts?.authorizedRuleChangeIds?.length);
     if (!approvingLockedRules && !context.settings.isAiReady()) {
       shell.showToast("请先连接 AI 引擎。");
@@ -1237,7 +1285,7 @@ export function createTurnController(context: TurnControllerContext) {
     try {
       // Capture current stage screenshot so multimodal models & Codex can visually inspect the game!
       const screenshot =
-        !approvingLockedRules && context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+        !hasPointEditAttachments(opts?.userAttachments) && !approvingLockedRules && context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
           ? await context.preview.captureStageFreezeUrl().catch(() => null)
           : null;
       if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
@@ -1284,12 +1332,15 @@ export function createTurnController(context: TurnControllerContext) {
           return;
         }
       }
+      const latestSnapshot = projectState.snapshot;
+      if (!latestSnapshot || latestSnapshot.projectSessionId !== origSessionId || projectState.projectSwitching ||
+          !validatePointEditAttachments(opts?.userAttachments, latestSnapshot)) return;
       if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
       const effectiveEffortMode: TurnEffortMode = creatorPolicies?.autoEffortMode ? "auto" : localState.composerEffortMode;
       const res = await desktop.submitAgentTurn({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
-        prompt,
+        prompt: pointEditPrompt(prompt, opts?.userAttachments),
         ...(opts?.originalIntent ? { originalPrompt: opts.originalIntent } : {}),
         expectedRevision: snap.pointers.previewRev ?? 0,
         expectedCasVersion: snap.pointers.casVersion,
@@ -1516,6 +1567,7 @@ export function createTurnController(context: TurnControllerContext) {
             failedDiagnosis: diagnosis,
             failedIntent: opts?.originalIntent ?? prompt,
             ...(opts?.selectedObject ? { planSelectedObject: opts.selectedObject } : {}),
+            ...(opts?.userAttachments?.length ? { planUserAttachments: opts.userAttachments } : {}),
           });
         } else {
           const aiDiag = classifyAiRequestError(errText, context.stream.getCurrentAiErrorContext());
@@ -1632,6 +1684,12 @@ export function createTurnController(context: TurnControllerContext) {
       }
       if (sessionId !== projectState.snapshot?.projectSessionId || projectState.projectSwitching) return;
     }
+    const hasPointEdit = hasPointEditAttachments(attachments);
+    if (hasPointEdit && !rawInput) {
+      shell.showToast("请先描述想改的内容。");
+      dom.composerInput.focus();
+      return;
+    }
     const basePrompt = rawInput || "请参考我附上的参考图片来调整当前游戏。";
     const decorate = () => shell.decorateComposerPrompt?.(basePrompt) ?? basePrompt;
     const raw = decorate();
@@ -1643,26 +1701,10 @@ export function createTurnController(context: TurnControllerContext) {
     // If a write/turn is currently running for the active project, enqueue into PromptQueueController
     // instead of dropping or blocking the creator's follow-up instruction.
     const activeSnap = projectState.snapshot;
-    const currentPreview = stage.getCurrentPreview();
-    const currentRevRecord = activeSnap?.revisions.find((r) => r.revision === activeSnap.pointers.previewRev);
-    const currentDigestHex = currentPreview?.artifactDigestHex ?? currentRevRecord?.artifactDigestHex ?? null;
-    let pointEditSelectedRef: StableObjectRef | undefined;
-    for (const att of attachments) {
-      const bound = pendingPointEditSamples.get(att.id);
-      if (!bound) continue;
-      const staleCheck = isPointEditSampleStale(bound.sample, {
-        projectSessionId: activeSnap?.projectSessionId ?? null,
-        currentDigestHex,
-        currentCandidateId: currentPreview?.candidateId ?? null,
-      });
-      if (staleCheck.stale) {
-        shell.showToast(staleCheck.reason, 4200);
-        return;
-      }
-      if (!pointEditSelectedRef && bound.stableObjectRef) {
-        pointEditSelectedRef = bound.stableObjectRef;
-      }
-    }
+    if (hasPointEdit && (!activeSnap || !validatePointEditAttachments(attachments, activeSnap, shell.isAnyWriteRunning()))) return;
+    const pointEditAttachments = attachments.filter(({ id }) => pointEditSamples.has(id));
+    const pointEditSelectedRef = pointEditAttachments.length === 1
+      ? pointEditSamples.get(pointEditAttachments[0]!.id)?.stableObjectRef : undefined;
 
     if (
       activeSnap &&
@@ -1673,7 +1715,7 @@ export function createTurnController(context: TurnControllerContext) {
       !activeSnap.needsRepair
     ) {
       const selectedObj = stageState.selectedObject;
-      const selectedRef = toStableSelectedObject(selectedObj) ?? pointEditSelectedRef;
+      const selectedRef = hasPointEdit ? pointEditSelectedRef : toStableSelectedObject(selectedObj);
       try {
         promptQueue.enqueue({
           projectSessionId: activeSnap.projectSessionId,
@@ -1694,8 +1736,6 @@ export function createTurnController(context: TurnControllerContext) {
         clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
-      for (const att of attachments) pendingPointEditSamples.delete(att.id);
-      restoreComposerPlaceholderIfSaved();
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       shell.showToast(context.settings.t("composer.queueAdded", { count: promptQueue.size(activeSnap.projectSessionId) }));
@@ -1723,7 +1763,7 @@ export function createTurnController(context: TurnControllerContext) {
       isBlankUninitializedProject(snap) ||
       (snap.project.skeletonId === "blank" && (snap.pointers.previewRev ?? 0) === 0);
     const shouldAutoEnhance =
-      (localState.autoEnhanceFirstTurn || silentEnhance) &&
+      !hasPointEdit && (localState.autoEnhanceFirstTurn || silentEnhance) &&
       isBlankFirstTurn &&
       !preparedPrompt &&
       context.settings.isAiReady() &&
@@ -1808,8 +1848,6 @@ export function createTurnController(context: TurnControllerContext) {
         clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
-      for (const att of attachments) pendingPointEditSamples.delete(att.id);
-      restoreComposerPlaceholderIfSaved();
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
@@ -1850,7 +1888,7 @@ export function createTurnController(context: TurnControllerContext) {
       ? parseDirectTuning(raw, snap.config.specs, tuningState.draftValues)
       : undefined;
     if (context.settings.isAiReady() && !directTuning) {
-      const selectedRef = toStableSelectedObject(selectedObj) ?? pointEditSelectedRef;
+      const selectedRef = hasPointEdit ? pointEditSelectedRef : toStableSelectedObject(selectedObj);
       const turnOpts = {
         ...(selectedRef ? { selectedObject: selectedRef } : {}),
         ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
@@ -2583,11 +2621,12 @@ export function createTurnController(context: TurnControllerContext) {
   function addComposerDataUrlAttachmentInternal(
     dataUrl: string,
     name = "stage-annotation.png",
+    id = makeTurnToken("att"),
   ): { ok: true; attachmentId: string } | { ok: false; reason: string } {
     const mediaMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(dataUrl.trim());
     const mediaType = (mediaMatch?.[1]?.toLowerCase() ?? "image/png") as UserPromptImageAttachment["mediaType"];
     const att: UserPromptImageAttachment = {
-      id: makeTurnToken("att"),
+      id,
       name,
       mediaType,
       dataUrl: dataUrl.trim(),
@@ -2612,20 +2651,24 @@ export function createTurnController(context: TurnControllerContext) {
   function attachPointEditSample(
     result: StagePointEditAttachmentResult,
   ): { ok: true } | { ok: false; reason: string } {
-    const attached = addComposerDataUrlAttachmentInternal(result.croppedPngDataUrl, "stage-point-edit.png");
+    const { sample } = result;
+    const preview = stage.getCurrentPreview();
+    if (projectState.projectSwitching || sample.projectSessionId !== projectState.snapshot?.projectSessionId ||
+        preview?.artifactDigestHex !== sample.artifactDigestHex || stage.getMountGeneration() !== sample.mountGeneration ||
+        (sample.candidateId && !context.liveGrowth?.hasMilestoneCandidate(sample.candidateId))) {
+      return { ok: false, reason: "圈选的预览已变化，请重新选取。" };
+    }
+    const attached = addComposerDataUrlAttachmentInternal(
+      result.croppedPngDataUrl, "舞台选区.png", makeTurnToken("point-edit-att"),
+    );
     if (!attached.ok) {
       return attached;
     }
-    pendingPointEditSamples.set(attached.attachmentId, {
+    pointEditSamples.set(attached.attachmentId, {
       sample: result.sample,
       ...(result.stableObjectRef ? { stableObjectRef: result.stableObjectRef } : {}),
     });
-    if (savedComposerPlaceholder === null) {
-      savedComposerPlaceholder = dom.composerInput.placeholder;
-    }
-    dom.composerInput.placeholder = "想改哪里？输入你的修改要求，确认后发送…";
-    const nextDraft = prependPointEditDraft(dom.composerInput.value, result.sample);
-    setComposerPromptText(nextDraft, true);
+    setComposerPromptText(dom.composerInput.value, true);
     return { ok: true };
   }
 
@@ -2640,8 +2683,7 @@ export function createTurnController(context: TurnControllerContext) {
 
   function resetComposerAttachments(): void {
     localState.composerAttachments = [];
-    pendingPointEditSamples.clear();
-    restoreComposerPlaceholderIfSaved();
+    pointEditSamples.clear();
     renderComposerAttachments();
   }
 

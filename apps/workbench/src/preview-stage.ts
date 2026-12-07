@@ -207,12 +207,13 @@ export function createPreviewStage(context: PreviewStageContext) {
     getActiveTab: () => shellState.activeTab,
     getMountGeneration: () => stage.getMountGeneration(),
     getCurrentPreview: () => stage.getCurrentPreview(),
-    getLastProjection: () => stage.getLastProjection(),
-    getBridgeMode: () => stage.getBridgeMode(),
-    pickBridgeObject: (normX, normY) => stage.bridge.pick(normX, normY),
+    readBridgeFrame: () => stage.bridge.readPointEditFrame(),
+    pickBridgeObject: (normX, normY, frame) => stage.bridge.pick(normX, normY, frame),
     captureStageFrame: async (rect) => {
-      const res = await desktop.captureStageFrame({ rect });
-      return res.dataUrl;
+      // Allow the stage-only visibility change to reach the compositor.
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      if (!dom.stageFrameBox.classList.contains("point-edit-capturing")) return { dataUrl: null };
+      return desktop.captureStageFrame({ rect, clipInside: true });
     },
     onBeforeOpen: () => {
       closeStageAnnotator();
@@ -220,8 +221,8 @@ export function createPreviewStage(context: PreviewStageContext) {
       slotAdoption.closePopover();
       setStageMoreOpen(false);
     },
-    onActiveChange: () => {
-      syncStageFloatingHud();
+    onActiveChange: (active) => {
+      dom.stagePane.classList.toggle("point-edit-active", active);
     },
     onAttachSample: (result) => {
       const attached = context.turns.attachPointEditSample(result);
@@ -229,11 +230,8 @@ export function createPreviewStage(context: PreviewStageContext) {
         shell.showToast(attached.reason, 3200);
         return false;
       }
-      if (result.stableObjectRef) {
-        const matched = stage.getLastProjection()?.objects.find((o) => o.objectId === result.stableObjectRef?.objectId);
-        if (matched) renderSelectedObjectUi(matched);
-      }
-      shell.showToast("已附上区域截图与精准位置，输入「想改哪里？」后发送", 3200);
+      clearSelectionUi();
+      shell.showToast("已附上选区。请在对话中描述想改的内容。", 3200);
       return true;
     },
     showToast: (msg, durationMs) => shell.showToast(msg, durationMs),
@@ -368,7 +366,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   function syncStageFloatingHud(): void {
     const hud = document.getElementById("stage-floating-hud");
     if (!hud) return;
-    hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode || pointEdit.isActive());
+    hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode);
     const width = hud.clientWidth || dom.stagePane.clientWidth;
     if (width > 0) {
       hud.dataset.hudDensity = resolveStageHudDensity(width);

@@ -676,7 +676,7 @@ export class DesktopMediaExecutor {
       bytesBase64: bytes.toString("base64"),
       sampleRate: metadata.sampleRate, durationSec: metadata.durationSec,
     });
-    return audioWithBudget({ outcome: "completed", ...result }, bytes);
+    return audioWithBudget({ outcome: "completed", ...result, jobId: job.jobId }, bytes);
   }
 
   private async model3dProviderConfig(provider: ProviderCatalogEntry, model: string): Promise<Model3dProviderConfig | undefined> {
@@ -1180,7 +1180,7 @@ export class DesktopMediaExecutor {
       resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
       expectedVersion: job.version,
     });
-    return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" }, bytes);
+    return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed", jobId: job.jobId }, bytes);
   }
 
   private async recoverFalAudioJob(
@@ -1255,7 +1255,7 @@ export class DesktopMediaExecutor {
       err.name = "AbortError";
       throw err;
     }
-    const { projectId, collectionOptions, ...rawRequest } = params;
+    const { projectId, collectionOptions, retainForAdoption, ...rawRequest } = params;
     const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
     const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
     const configuredProviders = await this.host.listAiCredentialIds();
@@ -1290,7 +1290,7 @@ export class DesktopMediaExecutor {
       if (kind === "music" && musicProtocol) return generateMusicViaProtocol({ ...args, protocol: musicProtocol });
       throw new AudioProviderPreExecutionError("No audio protocol is configured for this operation");
     };
-    if (protocol === "procedural-wav") {
+    if (protocol === "procedural-wav" && !retainForAdoption) {
       return audioWithBudget({ ...await generate(signal), outcome: "completed", journaled: false });
     }
     const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";

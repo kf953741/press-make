@@ -1,10 +1,10 @@
 import {
   VFX_RECIPE_LIMITS,
-  sanitizeVfxRecipe,
+  type sanitizeVfxRecipe,
   type VfxRecipeBudgetSummary,
   type VfxRecipeDocument,
   type VfxSurfaceMode,
-} from "@pressmake/protocol";
+} from "@pressmake/protocol/vfx-recipe";
 import type * as THREE_NS from "three";
 import type {
   VfxInstanceHandle,
@@ -19,18 +19,18 @@ import type {
 
 export const VFX_WEBGL_BUNDLE_FILENAME = "vfx-webgl.js";
 export const VFX_WEBGL_GLOBAL_KEY = "__PRESSMAKE_VFX_WEBGL__";
-export const VFX_PREVIEW_DETERMINISTIC_SEED = 1337;
 export const WORKSHOP_AUDIO_PAUSE_EVENT = "pressmake:workshop-audio-pause";
 
 const SAFE_VFX_RECIPE_PATH_RE = /^src\/vfx\/[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.vfx\.json$/i;
-const SAFE_CUE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
-const VFX_CUE_MANIFEST_PATHS = new Set(["src/vfx/cues.json", "src/vfx/vfx-cues.json"]);
 const MAX_VFX_RECIPES_LISTED = 48;
-const MAX_CUE_MANIFEST_BYTES = 32 * 1024;
 
 export interface VfxWebGlBundleApi {
-  readonly THREE: typeof THREE_NS;
+  readonly THREE: Pick<typeof THREE_NS,
+    "CanvasTexture" | "Color" | "DoubleSide" | "Mesh" | "MeshBasicMaterial" |
+    "PerspectiveCamera" | "PlaneGeometry" | "RepeatWrapping" | "RingGeometry" |
+    "Scene" | "SRGBColorSpace" | "WebGLRenderer">;
+  readonly sanitizeVfxRecipe: typeof sanitizeVfxRecipe;
   readonly createVfxLabManager: (
     scene: THREE_NS.Scene,
     options?: VfxLabManagerOptions,
@@ -38,7 +38,6 @@ export interface VfxWebGlBundleApi {
 }
 
 export interface LoadVfxWebGlBundleOptions {
-  readonly scriptUrl?: string;
   readonly timeoutMs?: number;
 }
 
@@ -67,20 +66,6 @@ export interface InvalidVfxRecipeEntry {
 
 export type WorkspaceVfxRecipeItem = ValidatedVfxRecipeEntry | InvalidVfxRecipeEntry;
 
-export interface DeclaredVfxCueEntry {
-  readonly cueId: string;
-  readonly label: string;
-  readonly recipePath: string;
-  readonly consumedBy: string;
-}
-
-export interface DeclaredVfxCueManifest {
-  readonly manifestPath: string;
-  readonly sha256Hex: string;
-  readonly cues: readonly DeclaredVfxCueEntry[];
-  readonly rawCues: readonly Record<string, unknown>[];
-}
-
 export interface VfxPreviewStageDebugState {
   readonly isOpen: boolean;
   readonly workshopTabActive: boolean;
@@ -94,24 +79,20 @@ export interface VfxPreviewStageDebugState {
   readonly disposalCount: number;
   readonly recipeCount: number;
   readonly validRecipeCount: number;
-  readonly declaredCueCount: number;
 }
 
 export interface VfxPreviewStageOptions {
   readonly desktop: Pick<
     PressMakeDesktopBridge,
-    "listWorkspaceFiles" | "readWorkspaceFile" | "submitManualFileEdit"
+    "listWorkspaceFiles" | "readWorkspaceFile"
   >;
   readonly getSnapshot: () => StudioProjectSnapshot | null;
   readonly isProjectSwitching: () => boolean;
-  readonly isAnyWriteRunning: () => boolean;
   readonly isSyncPendingSnapshot: (snap: StudioProjectSnapshot | null) => boolean;
-  readonly isInAbCompare: () => boolean;
   readonly isCurrentWorkspaceRevision: (snap: StudioProjectSnapshot) => boolean;
   readonly onPauseSiblingStudios: () => void;
   readonly onResumeSiblingStudios: () => void;
   readonly onInsertComposerDraft: (instruction: string, dedupeToken?: string | null) => void;
-  readonly onAfterAtomicCueReplace?: (projectSessionId: string) => Promise<void> | void;
   readonly showToast: (message: string, durationMs?: number) => void;
   readonly loadBundle?: (options?: LoadVfxWebGlBundleOptions) => Promise<VfxWebGlBundleApi | null>;
   readonly requestAnimationFrameFn?: (cb: FrameRequestCallback) => number;
@@ -148,7 +129,8 @@ function readGlobalVfxWebGlBundle(): VfxWebGlBundleApi | null {
     typeof candidate === "object" &&
     "THREE" in candidate &&
     "createVfxLabManager" in candidate &&
-    typeof (candidate as VfxWebGlBundleApi).createVfxLabManager === "function"
+    typeof (candidate as VfxWebGlBundleApi).createVfxLabManager === "function" &&
+    typeof (candidate as VfxWebGlBundleApi).sanitizeVfxRecipe === "function"
   ) {
     return candidate as VfxWebGlBundleApi;
   }
@@ -165,12 +147,8 @@ export function loadVfxWebGlBundle(
     return Promise.resolve(null);
   }
 
-  const defaultUrl = `./${VFX_WEBGL_BUNDLE_FILENAME}`;
-  const scriptUrl = options.scriptUrl ?? defaultUrl;
   const timeoutMs = options.timeoutMs ?? 8_000;
-  const useDefaultCache = scriptUrl === defaultUrl;
-
-  if (useDefaultCache && cachedVfxWebGlBundlePromise) {
+  if (cachedVfxWebGlBundlePromise) {
     return cachedVfxWebGlBundlePromise;
   }
 
@@ -189,9 +167,6 @@ export function loadVfxWebGlBundle(
       script.removeEventListener("load", onLoad);
       script.removeEventListener("error", onError);
       if (removeScript) script.remove();
-      if (!api && useDefaultCache && cachedVfxWebGlBundlePromise === promise) {
-        cachedVfxWebGlBundlePromise = null;
-      }
       resolve(api);
     };
 
@@ -201,7 +176,7 @@ export function loadVfxWebGlBundle(
     };
     const onError = () => finish(null, true);
 
-    script.src = scriptUrl;
+    script.src = `./${VFX_WEBGL_BUNDLE_FILENAME}`;
     script.async = true;
     script.dataset.pressmakeVfxWebgl = "1";
     script.addEventListener("load", onLoad);
@@ -214,14 +189,11 @@ export function loadVfxWebGlBundle(
     document.head.appendChild(script);
   });
 
-  if (useDefaultCache) {
-    cachedVfxWebGlBundlePromise = promise;
-  }
+  cachedVfxWebGlBundlePromise = promise;
+  void promise.then((api) => {
+    if (!api && cachedVfxWebGlBundlePromise === promise) cachedVfxWebGlBundlePromise = null;
+  });
   return promise;
-}
-
-export function resetVfxWebGlBundleCacheForTest(): void {
-  cachedVfxWebGlBundlePromise = null;
 }
 
 export function sanitizeDisplayText(raw: string, maxLen = 80): string {
@@ -274,7 +246,7 @@ export function parseAndValidateVfxRecipeFile(params: {
   readonly content: string;
   readonly bytes: number;
   readonly sha256Hex: string;
-}): WorkspaceVfxRecipeItem {
+}, validate: typeof sanitizeVfxRecipe): WorkspaceVfxRecipeItem {
   const fallbackName = sanitizeDisplayText(
     params.relPath.split("/").pop()?.replace(/\.vfx\.json$/i, "") || params.relPath,
   );
@@ -288,7 +260,8 @@ export function parseAndValidateVfxRecipeFile(params: {
       errors: ["特效路径不合法，仅允许 src/vfx/*.vfx.json 内的声明式配方"],
     };
   }
-  const utf8Bytes = new TextEncoder().encode(params.content).byteLength;
+  const utf8Bytes = params.content.length > VFX_RECIPE_LIMITS.maxJsonBytes
+    ? params.content.length : new TextEncoder().encode(params.content).byteLength;
   if (params.bytes > VFX_RECIPE_LIMITS.maxJsonBytes || utf8Bytes > VFX_RECIPE_LIMITS.maxJsonBytes) {
     return {
       relPath: params.relPath,
@@ -314,7 +287,7 @@ export function parseAndValidateVfxRecipeFile(params: {
     };
   }
 
-  const result = sanitizeVfxRecipe(parsed);
+  const result = validate(parsed);
   if (!result.ok) {
     return {
       relPath: params.relPath,
@@ -345,57 +318,12 @@ export function parseAndValidateVfxRecipeFile(params: {
   };
 }
 
-export function parseDeclaredVfxCueManifest(params: {
-  readonly manifestPath: string;
-  readonly content: string;
-  readonly sha256Hex: string;
-  readonly workspacePaths: ReadonlySet<string>;
-}): DeclaredVfxCueManifest | null {
-  if (!VFX_CUE_MANIFEST_PATHS.has(params.manifestPath)) return null;
-  if (new TextEncoder().encode(params.content).byteLength > MAX_CUE_MANIFEST_BYTES) return null;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(params.content);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const doc = parsed as Record<string, unknown>;
-  if (doc.schemaVersion !== 1 || !Array.isArray(doc.cues)) return null;
-
-  const cues: DeclaredVfxCueEntry[] = [];
-  const rawCues: Record<string, unknown>[] = [];
-  const seen = new Set<string>();
-  for (const raw of doc.cues) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const entry = raw as Record<string, unknown>;
-    const cueId = typeof entry.cueId === "string" ? entry.cueId.trim() : "";
-    const recipePath = typeof entry.recipePath === "string" ? entry.recipePath.trim().replace(/^\.\//, "") : "";
-    const consumedBy = typeof entry.consumedBy === "string" ? entry.consumedBy.trim().replace(/^\.\//, "") : "";
-    if (!SAFE_CUE_ID_RE.test(cueId) || seen.has(cueId)) continue;
-    if (!isSafeVfxRecipePath(recipePath)) continue;
-    if (!consumedBy || !params.workspacePaths.has(consumedBy)) continue;
-    const label = sanitizeDisplayText(typeof entry.label === "string" ? entry.label : cueId, 48) || cueId;
-    seen.add(cueId);
-    cues.push({ cueId, label, recipePath, consumedBy });
-    rawCues.push({ ...entry, cueId, label, recipePath, consumedBy });
-  }
-  if (cues.length === 0) return null;
-  return {
-    manifestPath: params.manifestPath,
-    sha256Hex: params.sha256Hex,
-    cues,
-    rawCues,
-  };
-}
-
 export function buildVfxComposerDraftPrompt(item: ValidatedVfxRecipeEntry): string {
-  return `请将已验证的特效配方 ${item.relPath}（${item.displayName}，id: ${item.recipe.id}）接入当前游戏的对应触发时机。`;
+  return `请将已验证的特效配方 ${item.relPath}接入当前游戏的对应触发时机。`;
 }
 
 function createStoneTileCanvasTexture(
-  THREE: typeof THREE_NS,
+  THREE: VfxWebGlBundleApi["THREE"],
   surfaceMode: VfxSurfaceMode,
 ): THREE_NS.Texture | null {
   if (typeof document === "undefined") return null;
@@ -474,8 +402,7 @@ export function createVfxPreviewStageController(
   let surfaceMode: VfxSurfaceMode = "daylight";
   let recipes: WorkspaceVfxRecipeItem[] = [];
   let selectedRelPath: string | null = null;
-  let declaredManifest: DeclaredVfxCueManifest | null = null;
-  let selectedCueId = "";
+  let recipeSnapshot: StudioProjectSnapshot | null = null;
   let refreshSeq = 0;
   let renderInitSeq = 0;
   let gpuRuntime: ActiveVfxGpuRuntime | null = null;
@@ -487,7 +414,8 @@ export function createVfxPreviewStageController(
   let disposalCount = 0;
   let disposed = false;
   let contextLostNotice = false;
-  let adoptBusy = false;
+  let playbackSeq = 0;
+  const eventCleanup = new AbortController();
 
   const getViewAssets = () => document.getElementById("view-assets");
   const getShellEl = () => document.getElementById("vfx-workshop-shell");
@@ -506,7 +434,6 @@ export function createVfxPreviewStageController(
   const getBgToggleBtn = () => document.getElementById("btn-vfx-bg-toggle") as HTMLButtonElement | null;
   const getPlayBtn = () => document.getElementById("btn-vfx-play") as HTMLButtonElement | null;
   const getAdoptBtn = () => document.getElementById("btn-vfx-adopt") as HTMLButtonElement | null;
-  const getCueSelectEl = () => document.getElementById("vfx-cue-select") as HTMLSelectElement | null;
 
   function getSelectedItem(): WorkspaceVfxRecipeItem | null {
     if (!selectedRelPath) return null;
@@ -514,6 +441,7 @@ export function createVfxPreviewStageController(
   }
 
   function stopPlaybackLoop(): void {
+    playbackSeq++;
     if (rafId !== null) {
       cancelRafFn(rafId);
       rafId = null;
@@ -567,10 +495,21 @@ export function createVfxPreviewStageController(
       // Ignore geometry/material disposal errors.
     }
     try {
-      rt.renderer.renderLists?.dispose?.();
       rt.renderer.dispose();
-    } catch {
-      // Ignore renderer disposal errors.
+    } finally {
+      releaseCanvas(rt.renderer, rt.canvas);
+    }
+  }
+
+  function releaseCanvas(renderer: THREE_NS.WebGLRenderer, canvas: HTMLCanvasElement): void {
+    // Three disposes renderer allocations but leaves the actual browser context alive.
+    renderer.forceContextLoss();
+    if (canvas.parentNode) {
+      const replacement = canvas.cloneNode(false) as HTMLCanvasElement;
+      replacement.width = 1;
+      replacement.height = 1;
+      replacement.classList.add("hidden");
+      canvas.replaceWith(replacement);
     }
   }
 
@@ -605,7 +544,7 @@ export function createVfxPreviewStageController(
   function syncToolbarAndActions(): void {
     const snap = options.getSnapshot();
     const selected = getSelectedItem();
-    const validSelected = selected && selected.valid ? selected : null;
+    const validSelected = selected && selected.valid && canUseScannedRecipe() ? selected : null;
     const viewportWrap = getViewportWrap();
     if (viewportWrap) {
       viewportWrap.dataset.surfaceMode = surfaceMode;
@@ -623,54 +562,13 @@ export function createVfxPreviewStageController(
     const playBtn = getPlayBtn();
     if (playBtn) {
       playBtn.disabled = !validSelected;
-      playBtn.setAttribute("aria-label", "播放特效");
       playBtn.textContent = playing ? "重播特效" : "播放特效";
-    }
-
-    const cueSelect = getCueSelectEl();
-    const hasDeclaredCues = Boolean(declaredManifest && declaredManifest.cues.length > 0);
-    if (cueSelect) {
-      cueSelect.replaceChildren();
-      if (hasDeclaredCues && declaredManifest) {
-        for (const cue of declaredManifest.cues) {
-          const opt = document.createElement("option");
-          opt.value = cue.cueId;
-          opt.textContent = `${cue.label} (${cue.cueId})`;
-          cueSelect.appendChild(opt);
-        }
-        if (!declaredManifest.cues.some((c) => c.cueId === selectedCueId)) {
-          selectedCueId = declaredManifest.cues[0]!.cueId;
-        }
-        cueSelect.value = selectedCueId;
-        cueSelect.classList.remove("hidden");
-        cueSelect.disabled = !validSelected || adoptBusy;
-      } else {
-        selectedCueId = "";
-        cueSelect.classList.add("hidden");
-      }
+      playBtn.setAttribute("aria-label", playBtn.textContent);
     }
 
     const adoptBtn = getAdoptBtn();
     if (adoptBtn) {
-      if (hasDeclaredCues) {
-        const writeBlocked =
-          !snap ||
-          snap.pointers.previewRev === null ||
-          snap.needsRepair ||
-          options.isAnyWriteRunning() ||
-          options.isProjectSwitching() ||
-          options.isInAbCompare() ||
-          options.isSyncPendingSnapshot(snap);
-        adoptBtn.textContent = adoptBusy ? "正在替换…" : "使用此特效";
-        adoptBtn.setAttribute("aria-label", "使用此特效");
-        adoptBtn.title = "原子替换当前项目已声明并消费的特效槽位";
-        adoptBtn.disabled = !validSelected || adoptBusy || writeBlocked;
-      } else {
-        adoptBtn.textContent = "用于当前游戏";
-        adoptBtn.setAttribute("aria-label", "用于当前游戏");
-        adoptBtn.title = "将已验证的特效配方路径带入对话输入框，由创作回合安全接入游戏";
-        adoptBtn.disabled = !validSelected || !snap;
-      }
+      adoptBtn.disabled = !validSelected;
     }
 
     const titleEl = getTitleEl();
@@ -679,8 +577,8 @@ export function createVfxPreviewStageController(
       if (titleEl) titleEl.textContent = "特效实时预览";
       if (metaEl) {
         metaEl.textContent = snap
-          ? "点选左侧已验证的 src/vfx/*.vfx.json 特效配方查看效果"
-          : "打开项目后自动扫描声明式特效配方";
+          ? "选择一个特效"
+          : "打开项目后可查看特效";
       }
     } else if (!selected.valid) {
       if (titleEl) titleEl.textContent = selected.displayName;
@@ -689,7 +587,8 @@ export function createVfxPreviewStageController(
       if (titleEl) titleEl.textContent = selected.displayName;
       const warnSuffix = selected.warnings.length > 0 ? ` · ${selected.warnings.length} 条提示` : "";
       if (metaEl) {
-        metaEl.textContent = `${selected.durationSec.toFixed(2)}s · ${selected.layerCount} 层 · ${selected.relPath}${warnSuffix}`;
+        metaEl.textContent = `${selected.durationSec.toFixed(2)} 秒 · ${selected.layerCount} 层${warnSuffix}`;
+        metaEl.title = selected.relPath;
       }
     }
   }
@@ -698,6 +597,7 @@ export function createVfxPreviewStageController(
     const list = getShelfList();
     const countEl = getShelfCount();
     if (!list) return;
+    const focusedPath = (document.activeElement as HTMLElement | null)?.dataset.vfxPath;
     list.replaceChildren();
     if (countEl) {
       countEl.textContent = recipes.length > 0 ? String(recipes.length) : "";
@@ -708,8 +608,8 @@ export function createVfxPreviewStageController(
       const empty = document.createElement("div");
       empty.className = "vfx-shelf-empty";
       empty.textContent = snap
-        ? "当前项目还没有 src/vfx/*.vfx.json 特效配方。可以在对话里让 AI 生成自定义 3D 特效。"
-        : "打开项目后自动扫描特效配方";
+        ? "这个项目还没有特效。可以在对话里描述你想要的效果。"
+        : "打开项目后可查看特效";
       list.appendChild(empty);
       return;
     }
@@ -719,6 +619,7 @@ export function createVfxPreviewStageController(
       btn.type = "button";
       btn.className = `vfx-shelf-item${item.relPath === selectedRelPath ? " active" : ""}${item.valid ? "" : " is-invalid"}`;
       btn.dataset.vfxPath = item.relPath;
+      btn.setAttribute("aria-pressed", String(item.relPath === selectedRelPath));
       btn.title = item.relPath;
 
       const top = document.createElement("div");
@@ -745,14 +646,15 @@ export function createVfxPreviewStageController(
       const meta = document.createElement("span");
       meta.className = "vfx-shelf-item-meta";
       meta.textContent = item.valid
-        ? `${item.durationSec.toFixed(2)}s · ${item.layerCount} 层`
-        : "配方未就绪 · 未通过校验";
+        ? `${item.durationSec.toFixed(2)} 秒 · ${item.layerCount} 层`
+        : "无法预览";
 
       btn.append(top, meta);
       btn.addEventListener("click", () => {
         void selectRecipe(item.relPath);
       });
       list.appendChild(btn);
+      if (focusedPath === item.relPath) btn.focus({ preventScroll: true });
     }
   }
 
@@ -769,6 +671,7 @@ export function createVfxPreviewStageController(
   }
 
   function applySurfaceModeToRuntime(rt: ActiveVfxGpuRuntime, nextMode: VfxSurfaceMode): void {
+    if (rt.surfaceMode === nextMode) return;
     const { THREE } = rt.bundle;
     const isDay = nextMode !== "dark";
     rt.scene.background = new THREE.Color(isDay ? "#d9dee3" : "#0b101c");
@@ -785,29 +688,23 @@ export function createVfxPreviewStageController(
     rt.ringMat.opacity = isDay ? 0.55 : 0.45;
     rt.ringMat.needsUpdate = true;
 
-    if (rt.surfaceMode !== nextMode) {
-      try {
-        rt.vfxManager.dispose();
-      } catch {
-        // Ignore disposal errors when switching surface modes.
-      }
-      rt.vfxManager = rt.bundle.createVfxLabManager(rt.scene, {
-        surfaceMode: nextMode,
-        maxActiveInstances: 4,
-      });
-      rt.surfaceMode = nextMode;
-    }
+    rt.vfxManager.dispose();
+    rt.vfxManager = rt.bundle.createVfxLabManager(rt.scene, {
+      surfaceMode: nextMode,
+      maxActiveInstances: 1,
+    });
+    rt.surfaceMode = nextMode;
   }
 
   async function ensureGpuRuntime(): Promise<ActiveVfxGpuRuntime | null> {
-    if (disposed || !panelOpen || !workshopTabActive) return null;
+    if (!canUseScannedRecipe()) return null;
     if (gpuRuntime) return gpuRuntime;
 
     const canvas = getCanvas();
     if (!canvas) return null;
     const seq = ++renderInitSeq;
     const bundle = await loadBundleFn();
-    if (disposed || !panelOpen || !workshopTabActive || seq !== renderInitSeq) {
+    if (!canUseScannedRecipe() || seq !== renderInitSeq) {
       return null;
     }
     if (!bundle) {
@@ -867,7 +764,7 @@ export function createVfxPreviewStageController(
     try {
       vfxManager = createVfxLabManager(scene, {
         surfaceMode,
-        maxActiveInstances: 4,
+        maxActiveInstances: 1,
       });
     } catch {
       groundTex?.dispose();
@@ -876,6 +773,7 @@ export function createVfxPreviewStageController(
       ringGeo.dispose();
       ringMat.dispose();
       renderer.dispose();
+      releaseCanvas(renderer, canvas);
       showViewportOverlay("特效运行时初始化失败", "无法初始化声明式特效管理器，请刷新重试。");
       setStatusPill(null);
       return null;
@@ -889,18 +787,15 @@ export function createVfxPreviewStageController(
       setStatusPill(null);
       syncToolbarAndActions();
     };
-    canvas.addEventListener("webglcontextlost", onContextLost);
-
     const wrap = getViewportWrap();
     const resizeObserver =
       wrap && typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => {
-            if (!gpuRuntime || !panelOpen || !workshopTabActive) return;
-            resizeGpuRuntime(gpuRuntime);
-            gpuRuntime.renderer.render(gpuRuntime.scene, gpuRuntime.camera);
+            if (gpuRuntime !== runtime) return;
+            resizeGpuRuntime(runtime);
+            runtime.renderer.render(runtime.scene, runtime.camera);
           })
         : null;
-    if (wrap) resizeObserver?.observe(wrap);
 
     const runtime: ActiveVfxGpuRuntime = {
       bundle,
@@ -919,6 +814,8 @@ export function createVfxPreviewStageController(
       resizeObserver,
     };
     gpuRuntime = runtime;
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    if (wrap) resizeObserver?.observe(wrap);
     contextLostNotice = false;
     resizeGpuRuntime(runtime);
     hideViewportOverlay();
@@ -931,10 +828,10 @@ export function createVfxPreviewStageController(
     if (!selected) {
       teardownGpuRuntime();
       showViewportOverlay(
-        "声明式 3D 特效预览台",
+        "特效预览",
         options.getSnapshot()
-          ? "当前项目暂无已验证的 src/vfx/*.vfx.json 配方"
-          : "打开项目后自动扫描声明式特效配方",
+          ? "这个项目还没有可预览的特效"
+          : "打开项目后可查看特效",
       );
       setStatusPill(null);
       return;
@@ -956,6 +853,7 @@ export function createVfxPreviewStageController(
 
   async function selectRecipe(relPath: string): Promise<void> {
     stopPlaybackLoop();
+    const seq = playbackSeq;
     selectedRelPath = relPath;
     contextLostNotice = false;
     renderShelf();
@@ -966,23 +864,8 @@ export function createVfxPreviewStageController(
       renderIdleStageForSelected();
       return;
     }
-    if (!panelOpen || !workshopTabActive) return;
-
     const rt = await ensureGpuRuntime();
-    if (!rt || selectedRelPath !== relPath || !panelOpen || !workshopTabActive) return;
-    applySurfaceModeToRuntime(rt, surfaceMode);
-    rt.vfxManager.reset();
-    try {
-      rt.vfxManager.registerRecipe(item.recipe);
-    } catch (err) {
-      teardownGpuRuntime();
-      showViewportOverlay(
-        "配方加载失败",
-        err instanceof Error ? err.message : "声明式特效注册失败",
-      );
-      setStatusPill(null);
-      return;
-    }
+    if (!rt || rt !== gpuRuntime || seq !== playbackSeq || !canUseScannedRecipe()) return;
     hideViewportOverlay();
     rt.renderer.render(rt.scene, rt.camera);
     setStatusPill("点击「播放特效」查看一次完整演出");
@@ -990,7 +873,7 @@ export function createVfxPreviewStageController(
   }
 
   async function playSelectedOnce(): Promise<boolean> {
-    if (disposed || !panelOpen || !workshopTabActive) return false;
+    if (!canUseScannedRecipe()) return false;
     const item = getSelectedItem();
     if (!item || !item.valid) {
       renderIdleStageForSelected();
@@ -998,18 +881,18 @@ export function createVfxPreviewStageController(
     }
 
     stopPlaybackLoop();
+    const seq = playbackSeq;
     contextLostNotice = false;
     const rt = await ensureGpuRuntime();
-    if (!rt || !panelOpen || !workshopTabActive || selectedRelPath !== item.relPath) {
+    if (!rt || rt !== gpuRuntime || seq !== playbackSeq || !canUseScannedRecipe()) {
       return false;
     }
 
-    applySurfaceModeToRuntime(rt, surfaceMode);
     rt.vfxManager.reset();
     let handle: VfxInstanceHandle;
     try {
-      rt.vfxManager.registerRecipe(item.recipe);
-      handle = rt.vfxManager.spawn(item.recipe.id, {
+      // Spawn only the validated data. Custom ids must not resolve to a built-in preset.
+      handle = rt.vfxManager.spawnCustom(item.recipe, {
         position: [0, 0, 0],
         scale: 1,
         loop: false,
@@ -1035,12 +918,14 @@ export function createVfxPreviewStageController(
     hideViewportOverlay();
     rt.vfxManager.update(0);
     rt.renderer.render(rt.scene, rt.camera);
-    setStatusPill(`播放中 · 0.00s / ${totalDuration.toFixed(2)}s · Seed ${VFX_PREVIEW_DETERMINISTIC_SEED}`);
+    setStatusPill("正在播放");
     syncToolbarAndActions();
 
     const step = () => {
+      if (!playing || seq !== playbackSeq || gpuRuntime !== rt) return;
       rafId = null;
-      if (disposed || !playing || !gpuRuntime || gpuRuntime !== rt || !panelOpen || !workshopTabActive) {
+      if (!canUseScannedRecipe()) {
+        teardownGpuRuntime();
         return;
       }
       const now = nowFn();
@@ -1056,12 +941,11 @@ export function createVfxPreviewStageController(
         stopPlaybackLoop();
         rt.vfxManager.reset();
         rt.renderer.render(rt.scene, rt.camera);
-        setStatusPill(`播放完成（${totalDuration.toFixed(2)}s）· 点击「播放特效」再次预览`);
+        setStatusPill("播放结束");
         syncToolbarAndActions();
         return;
       }
 
-      setStatusPill(`播放中 · ${simTimeSec.toFixed(2)}s / ${totalDuration.toFixed(2)}s · Seed ${VFX_PREVIEW_DETERMINISTIC_SEED}`);
       rafId = rafFn(step);
     };
 
@@ -1091,89 +975,31 @@ export function createVfxPreviewStageController(
     await setSurfaceMode(surfaceMode === "daylight" ? "dark" : "daylight");
   }
 
+  function canUseScannedRecipe(): boolean {
+    return Boolean(recipeSnapshot && panelOpen && workshopTabActive && !disposed &&
+      !options.isProjectSwitching() && options.isCurrentWorkspaceRevision(recipeSnapshot) &&
+      !options.isSyncPendingSnapshot(options.getSnapshot()));
+  }
+
   async function adoptOrDraftSelected(): Promise<boolean> {
-    const snap = options.getSnapshot();
     const item = getSelectedItem();
-    if (!snap || !item || !item.valid) return false;
+    if (!item?.valid || !canUseScannedRecipe()) return false;
 
-    if (declaredManifest && declaredManifest.cues.length > 0) {
-      const targetCueId = selectedCueId || declaredManifest.cues[0]!.cueId;
-      const cueIndex = declaredManifest.rawCues.findIndex((c) => c.cueId === targetCueId);
-      if (cueIndex < 0) return false;
-      if (
-        adoptBusy ||
-        snap.pointers.previewRev === null ||
-        snap.needsRepair ||
-        options.isAnyWriteRunning() ||
-        options.isProjectSwitching() ||
-        options.isInAbCompare() ||
-        options.isSyncPendingSnapshot(snap)
-      ) {
-        return false;
-      }
-
-      adoptBusy = true;
-      syncToolbarAndActions();
-      const origSessionId = snap.projectSessionId;
-      try {
-        const updatedCues = declaredManifest.rawCues.map((entry, idx) =>
-          idx === cueIndex ? { ...entry, recipePath: item.relPath } : entry,
-        );
-        const nextContent = `${JSON.stringify({ schemaVersion: 1, cues: updatedCues }, null, 2)}\n`;
-        const res = await options.desktop.submitManualFileEdit({
-          projectId: snap.project.projectId,
-          projectSessionId: origSessionId,
-          expectedRevision: snap.pointers.previewRev,
-          expectedCasVersion: snap.pointers.casVersion,
-          edits: [
-            {
-              path: declaredManifest.manifestPath,
-              content: nextContent,
-              expectedSha256Hex: declaredManifest.sha256Hex,
-            },
-          ],
-          summary: `替换特效槽位 ${targetCueId} -> ${item.relPath}`,
-        });
-        if (options.getSnapshot()?.projectSessionId !== origSessionId || options.isProjectSwitching()) {
-          return false;
-        }
-        if (res.committed) {
-          options.showToast(`已将特效槽位「${targetCueId}」替换为 ${item.displayName}`);
-          await options.onAfterAtomicCueReplace?.(origSessionId);
-          await refreshRecipes();
-          return true;
-        }
-        options.showToast(
-          `未能应用特效替换：${res.errorMessage ?? "工作区版本已变化，请刷新后重试"}`,
-          3600,
-        );
-        return false;
-      } catch (err) {
-        options.showToast(
-          `特效替换失败：${err instanceof Error ? err.message : String(err)}`,
-          3600,
-        );
-        return false;
-      } finally {
-        adoptBusy = false;
-        syncToolbarAndActions();
-      }
-    }
-
-    // Honest non-claimed fallback: targeted composer draft referencing verified recipe path.
-    const prompt = buildVfxComposerDraftPrompt(item);
-    options.onInsertComposerDraft(prompt, item.relPath);
-    options.showToast(`已将已验证特效「${item.displayName}」带入对话，发送后接入游戏`, 3200);
+    // Recipe files can be previewed without a gameplay integration contract.
+    // The current verified slot API has no VFX kind or cue consumer.
+    options.onInsertComposerDraft(buildVfxComposerDraftPrompt(item), item.relPath);
+    options.showToast(`已把「${item.displayName}」加入对话草稿。请补充触发时机后发送。`, 3200);
     return true;
   }
 
   async function refreshRecipes(): Promise<void> {
+    if (disposed || !panelOpen || !workshopTabActive) return;
     const snap = options.getSnapshot();
     const seq = ++refreshSeq;
     if (!snap || options.isProjectSwitching() || options.isSyncPendingSnapshot(snap)) {
       recipes = [];
       selectedRelPath = null;
-      declaredManifest = null;
+      recipeSnapshot = null;
       teardownGpuRuntime();
       renderShelf();
       syncToolbarAndActions();
@@ -1183,6 +1009,7 @@ export function createVfxPreviewStageController(
 
     const isStillCurrent = () =>
       !disposed &&
+      panelOpen && workshopTabActive &&
       seq === refreshSeq &&
       !options.isProjectSwitching() &&
       options.isCurrentWorkspaceRevision(snap);
@@ -1194,15 +1021,28 @@ export function createVfxPreviewStageController(
       });
       if (!isStillCurrent()) return;
 
-      const workspacePaths = new Set(files.map((f) => f.path.replace(/^\.\//, "")));
       const vfxFiles = files
         .filter((f) => isSafeVfxRecipePath(f.path))
         .sort((a, b) => a.path.localeCompare(b.path))
         .slice(0, MAX_VFX_RECIPES_LISTED);
+      const bundle = vfxFiles.some((file) => file.bytes <= VFX_RECIPE_LIMITS.maxJsonBytes) ? await loadBundleFn() : null;
+      if (!isStillCurrent()) return;
 
       const loadedRecipes: WorkspaceVfxRecipeItem[] = [];
       for (const file of vfxFiles) {
         if (!isStillCurrent()) return;
+        if (file.bytes > VFX_RECIPE_LIMITS.maxJsonBytes) {
+          loadedRecipes.push({
+            relPath: file.path, bytes: file.bytes, sha256Hex: "", valid: false,
+            displayName: file.path.split("/").at(-1) ?? file.path,
+            errors: ["特效文件过大，无法预览"],
+          });
+          continue;
+        }
+        if (!bundle) {
+          showViewportOverlay("特效预览暂时无法使用", "请点击刷新重试。");
+          return;
+        }
         try {
           const contentRes = await options.desktop.readWorkspaceFile({
             projectId: snap.project.projectId,
@@ -1216,7 +1056,7 @@ export function createVfxPreviewStageController(
               content: contentRes.content,
               bytes: contentRes.bytes,
               sha256Hex: contentRes.sha256Hex,
-            }),
+            }, bundle.sanitizeVfxRecipe),
           );
         } catch (err) {
           loadedRecipes.push({
@@ -1230,31 +1070,9 @@ export function createVfxPreviewStageController(
         }
       }
 
-      let foundManifest: DeclaredVfxCueManifest | null = null;
-      for (const manifestPath of VFX_CUE_MANIFEST_PATHS) {
-        if (!workspacePaths.has(manifestPath)) continue;
-        try {
-          const mRes = await options.desktop.readWorkspaceFile({
-            projectId: snap.project.projectId,
-            projectSessionId: snap.projectSessionId,
-            relPath: manifestPath,
-          });
-          if (!isStillCurrent()) return;
-          foundManifest = parseDeclaredVfxCueManifest({
-            manifestPath,
-            content: mRes.content,
-            sha256Hex: mRes.sha256Hex,
-            workspacePaths,
-          });
-          if (foundManifest) break;
-        } catch {
-          // Ignore unreadable cue manifest and stay on honest composer draft flow.
-        }
-      }
-
       if (!isStillCurrent()) return;
       recipes = loadedRecipes;
-      declaredManifest = foundManifest;
+      recipeSnapshot = snap;
 
       const stillExists = selectedRelPath && recipes.some((r) => r.relPath === selectedRelPath);
       if (!stillExists) {
@@ -1273,7 +1091,7 @@ export function createVfxPreviewStageController(
       if (!isStillCurrent()) return;
       recipes = [];
       selectedRelPath = null;
-      declaredManifest = null;
+      recipeSnapshot = null;
       teardownGpuRuntime();
       renderShelf();
       syncToolbarAndActions();
@@ -1322,6 +1140,7 @@ export function createVfxPreviewStageController(
   function closePanel(): void {
     const wasOpen = panelOpen;
     panelOpen = false;
+    refreshSeq++;
     teardownGpuRuntime();
     applyPillSelectionVisuals();
     if (wasOpen && workshopTabActive) {
@@ -1332,6 +1151,7 @@ export function createVfxPreviewStageController(
   function setWorkshopTabActive(active: boolean): void {
     workshopTabActive = active;
     if (!active) {
+      refreshSeq++;
       teardownGpuRuntime();
       if (typeof window !== "undefined" && typeof Event === "function") {
         window.dispatchEvent(new Event(WORKSHOP_AUDIO_PAUSE_EVENT));
@@ -1349,8 +1169,7 @@ export function createVfxPreviewStageController(
     panelOpen = false;
     recipes = [];
     selectedRelPath = null;
-    declaredManifest = null;
-    selectedCueId = "";
+    recipeSnapshot = null;
     contextLostNotice = false;
     teardownGpuRuntime();
     applyPillSelectionVisuals();
@@ -1372,10 +1191,11 @@ export function createVfxPreviewStageController(
   }
 
   function bindEvents(): void {
+    const listenerOptions = { signal: eventCleanup.signal };
     const vfxPill = getVfxPillBtn();
     vfxPill?.addEventListener("click", () => {
       openPanel();
-    });
+    }, listenerOptions);
     const pillsWrap = getCatPillsWrap();
     if (pillsWrap) {
       for (const btn of pillsWrap.querySelectorAll<HTMLButtonElement>("[data-assets-cat]")) {
@@ -1383,28 +1203,26 @@ export function createVfxPreviewStageController(
           if (panelOpen) {
             closePanel();
           }
-        });
+        }, listenerOptions);
       }
     }
     document.getElementById("btn-vfx-refresh")?.addEventListener("click", () => {
       void refreshRecipes();
-    });
+    }, listenerOptions);
     getBgToggleBtn()?.addEventListener("click", () => {
       void toggleSurfaceMode();
-    });
+    }, listenerOptions);
     getPlayBtn()?.addEventListener("click", () => {
       void playSelectedOnce();
-    });
+    }, listenerOptions);
     getAdoptBtn()?.addEventListener("click", () => {
       void adoptOrDraftSelected();
-    });
-    getCueSelectEl()?.addEventListener("change", () => {
-      selectedCueId = getCueSelectEl()?.value ?? "";
-    });
+    }, listenerOptions);
   }
 
   function dispose(): void {
     disposed = true;
+    eventCleanup.abort();
     refreshSeq++;
     teardownGpuRuntime();
   }
@@ -1423,7 +1241,6 @@ export function createVfxPreviewStageController(
       disposalCount,
       recipeCount: recipes.length,
       validRecipeCount: recipes.filter((r) => r.valid).length,
-      declaredCueCount: declaredManifest?.cues.length ?? 0,
     };
   }
 

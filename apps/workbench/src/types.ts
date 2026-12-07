@@ -167,13 +167,6 @@ export interface WorkspaceMediaAssetPreview {
   height?: number;
   durationSec?: number;
   glb?: GlbInspectionReport;
-  vfxSummary?: {
-    readonly recipeId: string;
-    readonly name: string;
-    readonly durationSec: number;
-    readonly layerCount: number;
-    readonly paletteSwatches?: readonly string[];
-  };
 }
 
 export interface ByokPresetDefinition {
@@ -688,7 +681,12 @@ export interface StageProjectionSnapshot {
   boostCharge: number;
   selectedObjectId: string | null;
   appliedRevision?: number;
-  viewport: { cssWidth: number; cssHeight: number; dpr: number };
+  viewport: {
+    cssWidth: number;
+    cssHeight: number;
+    dpr: number;
+    contentRect?: { x: number; y: number; width: number; height: number };
+  };
   objects: ProjectedStageObject[];
   perf?: StageProjectionPerf;
 }
@@ -1042,6 +1040,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     stylePrompt?: string;
     model?: string;
     speakers?: TtsSpeakerSpec[];
+    idempotencyKey?: string;
     previewCandidateId?: string;
     slotId?: string;
     outputPath?: string;
@@ -1129,6 +1128,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     loop?: boolean;
     idempotencyKey: string;
     waitSeconds?: number;
+    retainForAdoption?: boolean;
   }): Promise<WorkbenchAudioAssetOutcome>;
   generateMusicAsset?(req: WorkshopProjectSession & {
     prompt: string;
@@ -1139,6 +1139,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     loop?: boolean;
     idempotencyKey: string;
     waitSeconds?: number;
+    retainForAdoption?: boolean;
   }): Promise<WorkbenchAudioAssetOutcome>;
   generateModel3dAsset?(req: WorkshopProjectSession & {
     prompt?: string;
@@ -1478,7 +1479,12 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
   notifyTurnFinished?(req: { title: string; body: string; ok?: boolean }): Promise<{ delivered: boolean }>;
   captureStageFrame(req: {
     rect: { x: number; y: number; width: number; height: number };
-  }): Promise<{ dataUrl: string | null }>;
+    clipInside?: boolean;
+  }): Promise<{
+    dataUrl: string | null;
+    boundsCss?: { x: number; y: number; width: number; height: number };
+    pageZoom?: number;
+  }>;
   startStageFrameCapture?(req: {
     captureId: string;
     projectId: string;

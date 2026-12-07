@@ -62,14 +62,19 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect(appBundle).not.toContain("DracoDecoderModule");
   expect(appBundle).not.toContain("draco_decoder");
   expect(appBundle).not.toContain("PressMakeVfxLabRoot");
+  expect(appBundle).not.toContain("VFX recipe must be a JSON object.");
   expect(webglBundle).toContain("__PRESSMAKE_GLB_WEBGL__");
   expect(vfxWebglBundle).toContain("__PRESSMAKE_VFX_WEBGL__");
   expect(vfxWebglBundle).toContain("PressMakeVfxLabRoot");
+  expect(vfxWebglBundle).toContain("VFX recipe must be a JSON object.");
   expect(webglBundle).toContain("DracoDecoderModule");
   expect(webglBundle).not.toMatch(/require\s*\(\s*["'](?:fs|path)["']\s*\)/);
   expect(webglBundle).not.toContain("DRACOWorker");
   expect((await readdir(outDir)).some((name) => name.endsWith(".wasm"))).toBe(false);
   await assertBuiltWorkbenchAssets(outDir);
+  await rm(path.join(outDir, "vfx-webgl.js"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/vfx-webgl\.js/);
+  await writeFile(path.join(outDir, "vfx-webgl.js"), vfxWebglBundle);
   await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
   await rm(path.join(outDir, "live-growth", "live-growth.css"));
@@ -84,7 +89,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/creator-craft\.css/);
 });
 
-it("builds the dev Workbench with linked external sourcemaps for both bundles", async () => {
+it("builds the dev Workbench with linked external sourcemaps for its three bundles", async () => {
   await exec(process.execPath, [script, "--sourcemap", "--outdir", outDir]);
 
   expect(await readFile(path.join(outDir, "app.js"), "utf8")).toContain("//# sourceMappingURL=app.js.map");

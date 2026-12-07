@@ -641,7 +641,7 @@ export type DuplicateProjectRequest = z.infer<typeof DuplicateProjectRequestSche
 export const GenerateTtsAssetRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    ...TtsGenerationRequestSchema.omit({ idempotencyKey: true }).shape,
+    ...TtsGenerationRequestSchema.shape,
     previewCandidateId: TtsPreviewCandidateIdSchema.optional(),
     slotId: z.string().trim().min(1).max(128).optional(),
     outputPath: z.string().trim().min(1).max(256).optional(),

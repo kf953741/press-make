@@ -1424,8 +1424,9 @@ export function registerDesktopIpc(params: {
   const mediaWaitSeconds = ipcMediaWaitSeconds;
   const mediaWait = (seconds: number | undefined): [] | [{ waitBudgetMs: number }] =>
     seconds === undefined ? [] : [{ waitBudgetMs: Math.round(seconds * 1000) }];
-  const sfxRequestSchema = SfxGenerationRequestSchema.extend({ ...assetOperationFields, waitSeconds: mediaWaitSeconds }).strict();
-  const musicRequestSchema = MusicGenerationRequestSchema.extend({ ...assetOperationFields, waitSeconds: mediaWaitSeconds }).strict();
+  const audioJobFields = { ...assetOperationFields, waitSeconds: mediaWaitSeconds, retainForAdoption: z.boolean().optional() };
+  const sfxRequestSchema = SfxGenerationRequestSchema.extend(audioJobFields).strict();
+  const musicRequestSchema = MusicGenerationRequestSchema.extend(audioJobFields).strict();
 
   const resolveModel3dReferenceImage = async (
     referenceImage: Model3dReferenceImageIpc | undefined,
@@ -2872,10 +2873,12 @@ export function registerDesktopIpc(params: {
       const [winW = 0, winH = 0] = params.mainWindow.getContentSize();
       const zoom = params.mainWindow.webContents.getZoomFactor();
       const { x: cssX, y: cssY, width: cssW, height: cssH } = req.rect;
-      const x = Math.max(0, Math.floor(cssX * zoom));
-      const y = Math.max(0, Math.floor(cssY * zoom));
-      const width = Math.min(winW, Math.ceil((cssX + cssW) * zoom)) - x;
-      const height = Math.min(winH, Math.ceil((cssY + cssH) * zoom)) - y;
+      const roundStart = req.clipInside ? Math.ceil : Math.floor;
+      const roundEnd = req.clipInside ? Math.floor : Math.ceil;
+      const x = Math.max(0, roundStart(cssX * zoom));
+      const y = Math.max(0, roundStart(cssY * zoom));
+      const width = Math.min(winW, roundEnd((cssX + cssW) * zoom)) - x;
+      const height = Math.min(winH, roundEnd((cssY + cssH) * zoom)) - y;
       if (width <= 0 || height <= 0) return { dataUrl: null };
       const img = await Promise.race([
         params.mainWindow.webContents.capturePage({ x, y, width, height }),
@@ -2883,7 +2886,10 @@ export function registerDesktopIpc(params: {
       ]);
       if (!img || img.isEmpty()) return { dataUrl: null };
       const png = img.toPNG();
-      return { dataUrl: png.byteLength > 0 ? `data:image/png;base64,${png.toString("base64")}` : null };
+      const dataUrl = png.byteLength > 0 ? `data:image/png;base64,${png.toString("base64")}` : null;
+      return req.clipInside
+        ? { dataUrl, boundsCss: { x: x / zoom, y: y / zoom, width: width / zoom, height: height / zoom }, pageZoom: zoom }
+        : { dataUrl };
     } catch {
       return { dataUrl: null };
     }

@@ -185,6 +185,42 @@ describe("createStageDirectEditBridge", () => {
     }
   });
 
+  it("answers a frame-qualified pick without changing gameplay selection", () => {
+    let tick = 0;
+    const bridge = createStageDirectEditBridge({
+      getObjects: makeObjects,
+      getStateSummary: () => ({
+        sceneId: "main", seed: 0, phase: "menu", tick,
+        viewport: {
+          cssWidth: 640, cssHeight: 360, dpr: 2,
+          contentRect: { x: 40, y: 22, width: 640, height: 360 },
+        },
+      }),
+    });
+    const { hostPort, clientMessages, sendToHost: send } = createPortPair();
+    const detach = bridge.attachPort(hostPort);
+    try {
+      send({ type: "pm:bridge:point_edit_frame", reqId: "frame" });
+      expect(clientMessages.at(-1)).toMatchObject({
+        type: "pm:bridge:point_edit_frame", reqId: "frame",
+        viewport: { contentRect: { x: 40, y: 22, width: 640, height: 360 } },
+      });
+      const expectedFrame = { sceneId: "main", seed: 0, phase: "menu", tick: 0, appliedRevision: 0 };
+      const pick = { type: "pm:bridge:pick", normX: 0.45, normY: 0.45, expectedFrame };
+      send(pick);
+      expect(clientMessages.at(-1)).toMatchObject({
+        type: "pm:bridge:picked", frame: expectedFrame, object: { objectId: "foreground-gate" },
+      });
+      expect(bridge.getSelectedObjectId()).toBeNull();
+      tick++;
+      send(pick);
+      expect(clientMessages.at(-1)).toMatchObject({ type: "pm:bridge:picked", frame: { tick: 1 }, object: null });
+    } finally {
+      detach();
+      bridge.dispose();
+    }
+  });
+
   it("exposes explicit tuningKeys, assetSlotId, and editableProps metadata via inspectObject", () => {
     const tuning = { moveSpeed: 240, gravity: 980, gateWidth: 120 };
     const bridge = createStageDirectEditBridge({

@@ -554,7 +554,7 @@ export type SpeechAssetGenerationOutcome =
     };
 
 export type AudioAssetGenerationOutcome =
-  | ({ outcome: "completed"; journaled?: false } & SfxGenerationResult)
+  | ({ outcome: "completed"; journaled?: false; jobId?: string } & SfxGenerationResult)
   | {
       outcome: "pending" | "failed" | "unknown_outcome";
       provider: string;

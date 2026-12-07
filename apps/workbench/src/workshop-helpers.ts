@@ -371,6 +371,14 @@ export function buildUniqueMediaAssetPath(params: {
   return `${cleanDir}/${slug}-${Date.now().toString(36)}.${cleanExt}`;
 }
 
+export interface AudioGenerationSettings {
+  prompt: string;
+  durationSec: number;
+  loop: boolean;
+  providerId?: string;
+  model?: string;
+}
+
 export interface PersistedMediaTask {
   operationId: string;
   kind: "model3d" | "sfx" | "music";
@@ -381,6 +389,7 @@ export interface PersistedMediaTask {
   assetProfile?: string;
   progressPct?: number;
   providerLabel?: string;
+  audioSettings?: AudioGenerationSettings;
   createdAt: number;
   updatedAt: number;
 }
@@ -395,6 +404,19 @@ const MAX_PERSISTED_MEDIA_TASKS = 12;
 
 export function mediaTaskQueueStorageKey(projectId: string): string {
   return `${MEDIA_TASK_QUEUE_PREFIX}${projectId}`;
+}
+
+function parseAudioGenerationSettings(raw: unknown): AudioGenerationSettings | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const settings = raw as Partial<AudioGenerationSettings>;
+  if (typeof settings.prompt !== "string" || !settings.prompt.trim() || settings.prompt.length > 2000 ||
+      typeof settings.durationSec !== "number" || !Number.isFinite(settings.durationSec) ||
+      settings.durationSec < 0.5 || settings.durationSec > 180 || typeof settings.loop !== "boolean") return undefined;
+  return {
+    prompt: settings.prompt, durationSec: settings.durationSec, loop: settings.loop,
+    ...(typeof settings.providerId === "string" && settings.providerId.length <= 64 ? { providerId: settings.providerId } : {}),
+    ...(typeof settings.model === "string" && settings.model.length <= 160 ? { model: settings.model } : {}),
+  };
 }
 
 export function readMediaTaskQueue(
@@ -419,6 +441,7 @@ export function readMediaTaskQueue(
         (kind === "model3d" || kind === "sfx" || kind === "music") &&
         (status === "pending" || status === "ready" || status === "completed" || status === "failed")
       ) {
+        const audioSettings = kind !== "model3d" ? parseAudioGenerationSettings(rec.audioSettings) : undefined;
         out.push({
           operationId: rec.operationId.trim(),
           kind,
@@ -427,6 +450,7 @@ export function readMediaTaskQueue(
               ? rec.label.trim().slice(0, 80)
               : rec.operationId.trim().slice(0, 16),
           status,
+          ...(audioSettings ? { audioSettings } : {}),
           ...(typeof rec.detail === "string" && rec.detail.trim()
             ? { detail: rec.detail.trim().slice(0, 160) }
             : {}),
@@ -498,6 +522,7 @@ export function upsertMediaTask(
       : existing?.progressPct;
   const nextProvider =
     entry.providerLabel !== undefined ? entry.providerLabel.trim().slice(0, 48) : existing?.providerLabel;
+  const audioSettings = entry.audioSettings ?? existing?.audioSettings;
   const merged: PersistedMediaTask = {
     operationId: entry.operationId,
     kind: entry.kind,
@@ -508,6 +533,7 @@ export function upsertMediaTask(
     ...(nextProfile ? { assetProfile: nextProfile } : {}),
     ...(nextProgress !== undefined ? { progressPct: nextProgress } : {}),
     ...(nextProvider ? { providerLabel: nextProvider } : {}),
+    ...(audioSettings ? { audioSettings } : {}),
     createdAt: existing?.createdAt ?? entry.createdAt ?? now,
     updatedAt: now,
   };

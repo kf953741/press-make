@@ -3517,6 +3517,24 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(adoptedAfterReopen.turnResult?.committed, adoptedAfterReopen.turnResult?.errorMessage).toBe(true);
       expect(ttsCalls).toHaveLength(3);
+
+      const fresh = { ...synthesis, projectSessionId: reopened.projectSessionId, adoptIntoProject: false };
+      const regenerated = await host.generateTtsAsset({ ...fresh, idempotencyKey: "regen-voice-1" });
+      const second = await host.generateTtsAsset({ ...fresh, idempotencyKey: "regen-voice-2" });
+      expect(second.tts.bytesBase64).not.toBe(regenerated.tts.bytesBase64);
+      expect(ttsCalls).toHaveLength(5);
+      const latest = await host.getProjectState();
+      const saveRegeneration = {
+        ...adoption, projectSessionId: reopened.projectSessionId,
+        expectedRevision: latest.pointers.previewRev!, expectedCasVersion: latest.pointers.casVersion,
+        idempotencyKey: "regen-voice-2",
+      };
+      await expect(host.generateTtsAsset({ ...saveRegeneration, previewCandidateId: regenerated.previewCandidateId! }))
+        .rejects.toThrow(/selected speech preview has expired/);
+      const saved = await host.generateTtsAsset({ ...saveRegeneration, previewCandidateId: second.previewCandidateId! });
+      expect(saved.turnResult?.committed, saved.turnResult?.errorMessage).toBe(true);
+      expect(saved.tts.bytesBase64).toBe(second.tts.bytesBase64);
+      expect(ttsCalls).toHaveLength(5);
     } finally {
       await host.closeProject();
     }

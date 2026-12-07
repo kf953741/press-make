@@ -490,7 +490,7 @@
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 6.2h2.4L9 3.4v9.2L5.4 9.8H3V6.2z" /><path d="M11.4 5.6a3.4 3.4 0 0 1 0 4.8" /></svg>
             <span>音频</span>
           </button>
-          <button class="assets-cat-pill" id="btn-assets-cat-vfx" data-assets-brother-cat="vfx" type="button" role="tab" aria-selected="false">
+          <button class="assets-cat-pill" id="btn-assets-cat-vfx" data-assets-brother-cat="vfx" type="button" role="tab" aria-selected="false" aria-controls="vfx-workshop-shell">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l1.6 4.2 4.4 1.6-4.4 1.6L8 13.4l-1.6-4.2L2 7.6l4.4-1.6L8 1.8z" /></svg>
             <span>特效</span>
           </button>
@@ -945,6 +945,7 @@
                 <span class="audio-regen-candidate-meta" id="audio-regen-candidate-meta"></span>
               </div>
               <div class="audio-regen-candidate-actions">
+                <button class="outline-btn hidden" id="btn-audio-regen-resume" type="button">查看结果</button>
                 <button class="outline-btn" id="btn-audio-regen-audition" type="button">试听新样品</button>
                 <button class="primary-btn" id="btn-audio-regen-adopt" type="button">使用</button>
                 <button class="quiet-btn" id="btn-audio-regen-dismiss" type="button">放弃</button>
@@ -1114,9 +1115,8 @@
         </section>
       </div>
 
-      <!-- Brother Sub-Panel: Declarative 3D VFX Live Preview Workshop (.vfx-workshop-shell) -->
-      <div class="vfx-workshop-shell hidden" id="vfx-workshop-shell" role="region" aria-label="特效工坊实时预览">
-        <aside class="vfx-shelf" id="vfx-shelf" aria-label="项目特效配方列表">
+      <div class="vfx-workshop-shell hidden" id="vfx-workshop-shell" role="tabpanel" aria-labelledby="btn-assets-cat-vfx">
+        <aside class="vfx-shelf" id="vfx-shelf" aria-label="项目特效">
           <div class="vfx-shelf-head">
             <span class="vfx-shelf-title">项目特效 <span class="vfx-shelf-count" id="vfx-shelf-count"></span></span>
             <button class="vfx-shelf-refresh" id="btn-vfx-refresh" type="button" title="重新扫描项目特效配方" aria-label="刷新特效列表">
@@ -1127,7 +1127,7 @@
             </button>
           </div>
           <div class="vfx-shelf-list" id="vfx-shelf-list">
-            <div class="vfx-shelf-empty">打开项目后自动扫描声明式特效配方</div>
+            <div class="vfx-shelf-empty">打开项目后可查看特效</div>
           </div>
         </aside>
 
@@ -1135,10 +1135,9 @@
           <div class="vfx-stage-head">
             <div class="vfx-stage-info">
               <strong class="vfx-stage-title" id="vfx-stage-title">特效实时预览</strong>
-              <span class="vfx-stage-meta" id="vfx-stage-meta">点选左侧已验证的 src/vfx/*.vfx.json 特效配方查看效果</span>
+              <span class="vfx-stage-meta" id="vfx-stage-meta">选择一个特效</span>
             </div>
             <div class="vfx-stage-actions">
-              <select class="vfx-cue-select hidden" id="vfx-cue-select" aria-label="选择要替换的游戏特效槽位"></select>
               <button class="vfx-quiet-btn" id="btn-vfx-bg-toggle" type="button" aria-pressed="false" aria-label="切换为夜间背景" disabled>日间背景</button>
               <button class="vfx-quiet-btn" id="btn-vfx-play" type="button" aria-label="播放特效" disabled>播放特效</button>
               <button class="vfx-primary-btn" id="btn-vfx-adopt" type="button" aria-label="用于当前游戏" disabled>用于当前游戏</button>
@@ -1148,8 +1147,8 @@
           <div class="vfx-viewport-wrap" id="vfx-viewport-wrap" data-surface-mode="daylight">
             <canvas class="vfx-preview-canvas hidden" id="vfx-preview-canvas" width="640" height="360" aria-label="特效实时预览画布"></canvas>
             <div class="vfx-viewport-empty" id="vfx-viewport-empty">
-              <strong id="vfx-empty-title">声明式 3D 特效预览台</strong>
-              <span id="vfx-empty-sub">打开项目后自动扫描 src/vfx/*.vfx.json 特效配方，默认点击播放一次</span>
+              <strong id="vfx-empty-title">特效预览</strong>
+              <span id="vfx-empty-sub">选择一个特效，再点击播放</span>
             </div>
             <div class="vfx-stage-status-pill hidden" id="vfx-stage-status" role="status" aria-live="polite"></div>
           </div>
