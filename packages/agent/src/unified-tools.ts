@@ -80,10 +80,22 @@ export const UNIFIED_WRITE_ONLY_TOOLS: ReadonlySet<string> = new Set<UnifiedTool
 
 const UNIFIED_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(UNIFIED_TOOL_NAMES);
 
+export type UnifiedAudioProviderInfo = {
+  providerId?: string | undefined;
+  providerName?: string | undefined;
+  protocol?: string | undefined;
+};
+
 export type UnifiedToolAvailability = {
   mode: UnifiedHostToolContext["mode"];
   engineId?: string | undefined;
   toolSurface?: HostToolSurface | undefined;
+  audioProviders?:
+    | {
+        sfx?: UnifiedAudioProviderInfo | null | undefined;
+        music?: UnifiedAudioProviderInfo | null | undefined;
+      }
+    | undefined;
   callbacks?:
     | (Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & {
         godot?: { probeStatus?: unknown; runHeadless?: unknown; exportWeb?: unknown } | undefined;
@@ -127,6 +139,10 @@ export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T)
   return DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(ctx);
 }
 
+function isProceduralAudioProvider(info: UnifiedAudioProviderInfo | null | undefined): boolean {
+  return info?.protocol === "procedural-wav" || info?.providerId === "pressmake-procedural";
+}
+
 function extractRegisteredActionEnum(spec: CodexDynamicToolSpec): string[] {
   const props = spec.inputSchema.properties as Record<string, { enum?: unknown }> | undefined;
   const rawEnum = props?.action?.enum;
@@ -167,23 +183,50 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
       lines.push(`- \`pressmake_audio\`: actions = ${actionList} (requires \`outputPath\`).`);
       const hasSfx = actions.includes("sfx");
       const hasMusic = actions.includes("music");
-      if (hasSfx || hasMusic) {
+      const hasExternalSfx =
+        hasSfx &&
+        (ctx.audioProviders === undefined
+          ? true
+          : Boolean(ctx.audioProviders.sfx) && !isProceduralAudioProvider(ctx.audioProviders.sfx));
+      const hasExternalMusic =
+        hasMusic &&
+        (ctx.audioProviders === undefined
+          ? true
+          : Boolean(ctx.audioProviders.music) && !isProceduralAudioProvider(ctx.audioProviders.music));
+      if (hasExternalSfx || hasExternalMusic) {
         const activeAudioActions = [
-          ...(hasMusic ? ["`music`"] : []),
-          ...(hasSfx ? ["`sfx`"] : []),
+          ...(hasExternalMusic ? ["`music`"] : []),
+          ...(hasExternalSfx ? ["`sfx`"] : []),
         ].join(" + ");
+        const providerNames = Array.from(
+          new Set(
+            [
+              hasExternalMusic ? ctx.audioProviders?.music?.providerName?.trim() : undefined,
+              hasExternalSfx ? ctx.audioProviders?.sfx?.providerName?.trim() : undefined,
+            ].filter((name): name is string => Boolean(name)),
+          ),
+        );
+        const providerNote = providerNames.length > 0 ? `（${providerNames.join(" / ")}）` : "";
         const assetPlan =
-          hasMusic && hasSfx
+          hasExternalMusic && hasExternalSfx
             ? "生成 1 首循环 BGM 与 3–5 个核心交互/战斗音效"
-            : hasMusic
+            : hasExternalMusic
               ? "生成 1 首循环 BGM"
               : "生成 3–5 个核心交互/战斗音效";
+        const threeBridgeHint =
+          ctx.engineId === "three-3d"
+            ? "，并通过 `@pressmake/three-runtime` 的 `createThreeAudioBridge`（搭配 `fallbackSynth` 与 `getAudioTelemetry()`）统一接入"
+            : "";
         lines.push(
-          `  - 当前已接入外部音效/音乐生成服务，开发 2D 或 3D 游戏时请主动使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}落盘至 \`assets/audio/\`，而非仅用电子滴滴声敷衍。`,
+          `  - 当前已接入外部音效/音乐生成服务${providerNote}，开发 2D 或 3D 游戏时请主动使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}落盘至 \`assets/audio/\`（按返回格式使用 \`.mp3\` 或 \`.wav\`）${threeBridgeHint}，而非仅用电子滴滴声敷衍。`,
         );
       } else {
+        const threeFallbackHint =
+          ctx.engineId === "three-3d"
+            ? "（或通过 `createThreeAudioBridge` + `combatJuice` 内置程序化合成）"
+            : "";
         lines.push(
-          "  - 当前未接入外部音频生成服务，请使用 `procedural` 动作或 Web Audio 合成基础音效与循环配乐。",
+          `  - 当前未接入外部音频生成服务，请使用 \`procedural\` 动作（\`.wav\` 输出）或 Web Audio${threeFallbackHint}合成基础音效与循环配乐。`,
         );
       }
       continue;

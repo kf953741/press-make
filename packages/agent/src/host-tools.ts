@@ -947,17 +947,24 @@ async function finishMediaTool(
       };
     }
 
+    const formatAudioExtResumeHint = (ext: ".wav" | ".mp3"): string => {
+      const suggestedPath = `${outputPath.replace(/\.[^.]+$/, "")}${ext}`;
+      return ctx.toolSurface === "legacy"
+        ? `pressmake_resume_media_operation(kind: "${result.kind}", operationId: "${operationId}", outputPath: "${suggestedPath}")`
+        : `pressmake_asset(action: "resume_media", kind: "${result.kind}", operationId: "${operationId}", outputPath: "${suggestedPath}")`;
+    };
+
     if (result.kind === "speech") {
       const generated = result.result;
       const mediaType = generated.mediaType;
       if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
         throw new Error(
-          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".wav")}`,
         );
       }
       if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
         throw new Error(
-          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".mp3")}`,
         );
       }
       const audioBytes = Buffer.from(generated.bytesBase64, "base64");
@@ -986,12 +993,12 @@ async function finishMediaTool(
       const mediaType = generated.mediaType;
       if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
         throw new Error(
-          `Provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+          `Provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".wav")}`,
         );
       }
       if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
         throw new Error(
-          `Provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+          `Provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".mp3")}`,
         );
       }
       const bytes = Buffer.from(generated.bytesBase64, "base64");

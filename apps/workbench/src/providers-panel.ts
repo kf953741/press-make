@@ -941,7 +941,14 @@ export function createProvidersPanel(
         speechModelsInput.className = "text-field";
         speechModelsInput.type = "text";
         speechModelsInput.value = (override?.speechModels ?? provider.speechModels).join(", ");
-        speechModelsInput.placeholder = "例如：gpt-4o-mini-tts, tts-1";
+        speechModelsInput.placeholder =
+          provider.speechProtocol === "gemini-tts"
+            ? "例如：gemini-3.1-flash-tts-preview"
+            : provider.speechProtocol === "minimax-tts"
+              ? "例如：speech-02-hd, speech-02-turbo"
+              : provider.speechProtocol === "elevenlabs-tts"
+                ? "例如：eleven_flash_v2_5, eleven_multilingual_v2"
+                : "例如：gpt-4o-mini-tts, tts-1";
         mLbl.append(mSp, speechModelsInput);
 
         const vLbl = document.createElement("label");

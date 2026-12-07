@@ -163,7 +163,7 @@ applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: Charac
 
 ## 6b. 3D Audio Bridge for AI BGM/SFX + Procedural Fallback (`@pressmake/three-runtime` / `/audio-bridge`)
 
-Whenever `pressmake_audio` provides `"music"` / `"sfx"` actions (ElevenLabs, MiniMax, fal.ai, or custom gateway), generate 1 looping BGM (`assets/audio/bgm.mp3`) + 3–5 core SFX (`assets/audio/sfx-*.mp3`) and mount `createThreeAudioBridge`:
+Whenever external audio (`"music"` / `"sfx"` via ElevenLabs, MiniMax, fal.ai, or custom gateway) is active in `pressmake_audio` tool guidance, generate 1 looping BGM (`assets/audio/bgm*.mp3`/`.wav`) + 3–5 core SFX (`assets/audio/sfx-*.mp3`/`.wav`) and mount `createThreeAudioBridge`:
 
 ```ts
 import { createCombatJuicePack, createOriginalThreeGame } from "@pressmake/three-runtime";

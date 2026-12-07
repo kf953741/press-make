@@ -42,11 +42,11 @@ triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, sho
 7. Optional `window.__PRESSMAKE__.runSelfTests()` (sync or Promise) returning pass/fail checks for rule invariants; the playtest runner records it as `game_self_tests`.
 
 ## E. 3D Audio Workflow (`pressmake_audio` + `createThreeAudioBridge`)
-1. **Generate theme-matched BGM & SFX whenever external audio is configured**: If `pressmake_audio` exposes `"music"` and `"sfx"` actions (whether backed by ElevenLabs, MiniMax, fal.ai, or a custom audio gateway), proactively generate:
+1. **Generate theme-matched BGM & SFX whenever external audio is configured**: When the session's `pressmake_audio` tool guidance indicates active external `"music"` / `"sfx"` generation (ElevenLabs, MiniMax, fal.ai, or custom gateway), proactively generate the supported tracks (matching `.mp3` or `.wav` to the provider format):
    - **1 looping BGM track**: `pressmake_audio({ action: "music", prompt: "looping stylized fantasy arena battle theme, heroic percussion and strings, clean seamless loop", outputPath: "assets/audio/bgm-arena.mp3", durationSec: 30, instrumental: true, loop: true, waitSeconds: 0 })`
    - **3–5 core gameplay SFX**: e.g. `assets/audio/sfx-swing.mp3`, `assets/audio/sfx-hit.mp3`, `assets/audio/sfx-ult.mp3`, `assets/audio/sfx-victory.mp3` via `pressmake_audio({ action: "sfx", prompt: "...", outputPath: "assets/audio/sfx-hit.mp3", durationSec: 1.0 })`.
-   - Collect any pending background media operations via `pressmake_asset({ action: "resume_media", ... })` before final verification.
-   - If `"music"` / `"sfx"` are not registered (offline / no API key), skip external calls and let `createThreeAudioBridge` fall back seamlessly to `combatJuice.audio` (or its built-in Web Audio synth) — or synthesize deterministic WAV files with `pressmake_audio({ action: "procedural", preset: "hit", outputPath: "assets/audio/sfx-hit.wav" })`.
+   - Collect any pending background media operations via `pressmake_asset({ action: "resume_media", kind: "music", operationId, outputPath })` (or `kind: "sfx"`) before final verification.
+   - When only offline/procedural audio is active (no external API key), skip external calls and let `createThreeAudioBridge` fall back seamlessly to `combatJuice.audio` (or its built-in Web Audio synth) — or synthesize deterministic WAV files with `pressmake_audio({ action: "procedural", preset: "hit", outputPath: "assets/audio/sfx-hit.wav" })`.
 2. **Wire in one block with `createThreeAudioBridge`**:
 ```ts
 import {

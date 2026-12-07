@@ -936,6 +936,7 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(fullAudioGuidance).toContain("assets/audio/");
     expect(fullAudioGuidance).toContain("1 首循环 BGM");
     expect(fullAudioGuidance).toContain("3–5 个核心交互/战斗音效");
+    expect(fullAudioGuidance).toContain("createThreeAudioBridge");
 
     // 1c. Only SFX wired -> mentions `sfx` without leaking unregistered `music`
     const sfxOnlyGuidance = formatUnifiedToolGuidance({
@@ -946,6 +947,43 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(sfxOnlyGuidance).toContain("`sfx`");
     expect(sfxOnlyGuidance).not.toContain("`music`");
     expect(sfxOnlyGuidance).toContain("assets/audio/");
+
+    // 1d. Built-in procedural-only audio providers -> does NOT falsely claim external audio is active
+    const proceduralOnlyGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateSfx: callbacks.generateSfx,
+        generateMusic: callbacks.generateMusic,
+      },
+      audioProviders: {
+        sfx: { providerId: "pressmake-procedural", providerName: "内置程序化音频", protocol: "procedural-wav" },
+        music: { providerId: "pressmake-procedural", providerName: "内置程序化音频", protocol: "procedural-wav" },
+      },
+    });
+    expect(proceduralOnlyGuidance).toContain("当前未接入外部音频生成服务");
+    expect(proceduralOnlyGuidance).toContain("`procedural`");
+    expect(proceduralOnlyGuidance).toContain("createThreeAudioBridge");
+    expect(proceduralOnlyGuidance).not.toContain("当前已接入外部音效/音乐生成服务");
+
+    // 1e. Partial external audio (MiniMax music + procedural SFX) -> only claims external `music`
+    const minimaxMusicOnlyGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateSfx: callbacks.generateSfx,
+        generateMusic: callbacks.generateMusic,
+      },
+      audioProviders: {
+        sfx: { providerId: "pressmake-procedural", providerName: "内置程序化音频", protocol: "procedural-wav" },
+        music: { providerId: "minimax", providerName: "MiniMax 音频", protocol: "minimax-music" },
+      },
+    });
+    expect(minimaxMusicOnlyGuidance).toContain("当前已接入外部音效/音乐生成服务（MiniMax 音频）");
+    expect(minimaxMusicOnlyGuidance).toContain("`music`");
+    expect(minimaxMusicOnlyGuidance).not.toContain("`music` + `sfx`");
+    expect(minimaxMusicOnlyGuidance).toContain("1 首循环 BGM");
+    expect(minimaxMusicOnlyGuidance).not.toContain("3–5 个核心交互/战斗音效");
 
     // 2. Partial callbacks: lists ONLY wired actions
     const partialGuidance = formatUnifiedToolGuidance({
