@@ -97,6 +97,23 @@ describe("prompt-budget — KV-cache layering, turnKind scoping & unified tool s
     }
   });
 
+  it.each([
+    ["three-3d", "skyward-drift", "Three.js 3D template edit invariants"],
+    ["phaser-2d", "sunlit-cove", "Phaser 2D edit invariants"],
+    ["godot-4", "puzzle-room-3d", "JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__')"],
+  ])("keeps %s template follow-ups in place and bound to their runtime contracts", (engineId, skeletonId, invariant) => {
+    const project = makeProject({ engineId, skeletonId });
+    for (const turnKind of ["edit", "repair"] as const) {
+      const prompt = buildSystemPrompt(project, "Stored rules", [], { turnKind, toolSurface: "unified" });
+      expect(prompt).toContain(invariant);
+      expect(prompt).toContain("Preserve approved plan scope");
+      expect(prompt).toContain("lockedRules");
+      expect(prompt).toContain("directorSpec.verificationChecklist");
+      expect(prompt).toContain('pressmake_verify (action: "playtest_candidate")');
+      expect(prompt).not.toContain("Develop an original game");
+    }
+  });
+
   it("meets quantitative Wave-1 Lane-B prompt budget reductions across 3D create, 3D edit, and 2D template edit with zero silent truncation", async () => {
     const studioSkillsDir = fileURLToPath(new URL("../../agent/skills/", import.meta.url));
     const threeSkills = await listAvailableSkills({

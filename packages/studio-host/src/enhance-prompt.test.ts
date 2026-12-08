@@ -174,15 +174,16 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
   });
 
   it.each([
-    ["3D 第一人称修钟，墙上贴着卡丁车海报", "other", "custom-3d-runtime"],
-    ["3D 海底摄影，明确不要水翼竞速", "other", "custom-3d-runtime"],
-    ["制作原创3D卡丁车竞速，漂移加速后完成一圈", "kart-racing", "street-racer-3d"],
-    ["制作原创 3D 海滨卡丁车竞速，有车手，单圈计时不要车队", "kart-racing", "street-racer-3d"],
-  ])("uses actual player intent before scaffolding %s", async (prompt, gameplay, archetypeId) => {
+    ["3D 第一人称修钟，墙上贴着卡丁车海报，使用 $playable-ad-9x16", "other", "custom-3d-runtime", "unified"],
+    ["3D 海底摄影，明确不要水翼竞速", "other", "custom-3d-runtime", "legacy"],
+    ["制作原创3D卡丁车竞速，漂移加速后完成一圈", "kart-racing", "street-racer-3d", "unified"],
+    ["制作原创 3D 海滨卡丁车竞速，有车手，单圈计时不要车队", "kart-racing", "street-racer-3d", "unified"],
+  ] as const)("uses actual player intent before scaffolding %s", async (prompt, gameplay, archetypeId, toolSurface) => {
     const projectDir = await makeTempDir("pressmake-prepared-original-");
     const expandedPrompt = "让玩家早早完成一次有反馈的互动。保留开场镜头、光照、操作和结果。";
     let textRuns = 0;
     let editingPrompt = "";
+    let editingSystemPrompt = "";
     const host = new StudioHost({
       playtest: makeStubPlaytest(),
       codingSessionFactory: () => ({
@@ -190,6 +191,7 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
         async run(req) {
           if (req.mode !== "text") {
             editingPrompt = req.userPrompt;
+            editingSystemPrompt = req.systemPrompt;
             throw new Error("Inspected the resumed brief");
           }
           textRuns++;
@@ -244,8 +246,18 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     await expect(host.submitAgentTurn({
       projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId,
       expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion, prompt,
-    })).resolves.toMatchObject({ committed: false, errorMessage: "Inspected the resumed brief" });
+    }, { toolSurface })).resolves.toMatchObject({ committed: false, errorMessage: "Inspected the resumed brief" });
     expect(editingPrompt).toContain(expandedPrompt);
+    if (prompt.includes("$playable-ad-9x16")) {
+      expect(editingSystemPrompt).toContain("### $playable-ad-9x16");
+    }
+    if (toolSurface === "legacy") {
+      expect(editingSystemPrompt).toContain('pressmake_play_session (action: "open")');
+      expect(editingSystemPrompt).not.toContain('pressmake_verify (action: "play_session"');
+    } else {
+      expect(editingSystemPrompt).toContain('pressmake_verify (action: "play_session", sessionAction: "open")');
+      expect(editingSystemPrompt).not.toContain("pressmake_play_session");
+    }
     expect(textRuns).toBe(1);
   });
 

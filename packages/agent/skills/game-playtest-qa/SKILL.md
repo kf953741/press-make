@@ -7,8 +7,8 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 
 ## Choosing the Right Tool
 - **`pressmake_verify` with `action: "playtest_candidate"`**: Authoritative promotion gate. Run `viewports: ["desktop"]` during quick edit iterations, then one final `["desktop", "mobile"]` run with untouched files so promotion reuses verified evidence.
-- **`pressmake_play_session`**: Stateful multi-turn Chromium loop (`open` -> `act` -> `inspect` -> `capture` -> `close`). Use whenever short boot probes cannot reach mid/late gameplay: wave/level 2+, upgrade/shop modals, boss phases, win/fail/restart screens, viewport toggles, burst frame motion checks, or optional `window.__PRESSMAKE__.debug` (`reset`, `setSeed`, `step`, `warp`) hooks.
-- **`pressmake_simulate_game`**: Multi-seed deterministic comparison (`reference` vs `weak` vs `idle`) for balance and solvability.
+- **`pressmake_verify` with `action: "play_session"`** and a `sessionAction` for the stateful Chromium loop (`open` -> `act` -> `inspect` -> `capture` -> `close`). On the legacy surface use its dedicated Play Session tool with the lifecycle command in `action`. Use the session for mid/late gameplay, including wave/level 2+, upgrade/shop modals, boss phases, win/fail/restart screens, viewport toggles, burst frame motion checks, or optional `window.__PRESSMAKE__.debug` (`reset`, `setSeed`, `step`, `warp`) hooks.
+- **`pressmake_verify` with `action: "simulate"`** for multi-seed deterministic comparisons (`reference` vs `weak` vs `idle`) for balance and solvability.
 
 ## Deep-Play Session Protocol
 1. `open` on `desktop` or `mobile` (returns `sessionId`, `snapshot`, `interactiveElements`).

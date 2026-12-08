@@ -21,6 +21,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { resolveHealthyTempDir } from "../codex/discovery.js";
+import { formatStagedSkillsReadHint, stageCodingSkills } from "../coding-skills.js";
 import { normalizeDirectorSpecInput, type UnifiedHostToolCallbacks } from "../host-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { StreamingSecretRedactor, redactSecrets } from "../redact.js";
@@ -363,12 +364,16 @@ const CLAUDE_PLAN_MODE_INSTRUCTIONS = [
   `<pressmake_plan>{"title":"计划标题","summary":"简要总结","steps":[{"id":"s1","title":"步骤标题","detail":"具体修改细节"}]}</pressmake_plan>`,
 ].join("\n");
 
-const CLAUDE_PLAN_MODE_MCP_INSTRUCTIONS = [
-  "[Plan Mode — Strictly Read-Only]",
-  "Do NOT modify, create, or delete any files. Inspect the project using Read, Glob, Grep, and read-only Press Make MCP tools (such as pressmake_get_stage_context).",
-  "If critical gameplay, art direction, or scope choices are genuinely ambiguous, call the MCP tool pressmake_ask_questionnaire and stop.",
-  "Otherwise, call the MCP tool pressmake_submit_plan with a clear, structured step-by-step implementation plan (fallback: <pressmake_plan> JSON block).",
-].join("\n");
+function formatClaudeMcpPlanInstructions(unified: boolean): string {
+  const questionnaire = unified ? 'pressmake_plan (action: "ask_questionnaire")' : "pressmake_ask_questionnaire";
+  const submit = unified ? 'pressmake_plan (action: "submit_plan")' : "pressmake_submit_plan";
+  return [
+    "[Plan Mode — Strictly Read-Only]",
+    "Do NOT modify, create, or delete any files. Inspect the project using Read, Glob, Grep, and read-only Press Make MCP tools.",
+    `For critical gameplay, art direction, or scope questions, call ${questionnaire} and stop.`,
+    `Otherwise, submit a structured step-by-step plan via ${submit} or a single <pressmake_plan> JSON block.`,
+  ].join("\n");
+}
 
 /**
  * Press Make CodingSession adapter for local Claude Code CLI (`claude -p --output-format stream-json --verbose`).
@@ -475,6 +480,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
 
     const effectiveHostToolCallbacks = callbacksOverride ?? this.options.hostToolCallbacks;
     let turnPrivateDir: string | undefined;
+    let stagedSkills: Awaited<ReturnType<typeof stageCodingSkills>> = null;
     let mcpBridge: ClaudeHostMcpBridge | null = null;
     let planProposedEmitted = false;
     let questionnaireRequestedEmitted = false;
@@ -675,10 +681,15 @@ export class ClaudeCodeCodingSession implements CodingSession {
         };
       }
 
+      if (mode !== "text") stagedSkills = await stageCodingSkills(request.skills ?? []);
+      attemptAbort.signal.throwIfAborted();
       const effectiveSystemPrompt = [
         request.systemPrompt.trim(),
+        stagedSkills ? formatStagedSkillsReadHint(stagedSkills.root, "`Read`") : "",
         mode === "plan"
-          ? (mcpBridge ? CLAUDE_PLAN_MODE_MCP_INSTRUCTIONS : CLAUDE_PLAN_MODE_INSTRUCTIONS)
+          ? (mcpBridge
+              ? formatClaudeMcpPlanInstructions(mcpBridge.advertisedToolNames.has("pressmake_plan"))
+              : CLAUDE_PLAN_MODE_INSTRUCTIONS)
           : "",
       ]
         .filter(Boolean)
@@ -1364,6 +1375,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
       attemptAbort.abort();
       // Await pending host writes even when the child has already exited.
       await Promise.all([killActiveChild(), mcpBridge?.close()]);
+      await stagedSkills?.cleanup();
       if (turnPrivateDir) {
         await rm(turnPrivateDir, { recursive: true, force: true }).catch(() => {});
       }

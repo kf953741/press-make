@@ -44,6 +44,22 @@ vi.mock("node:fs", async (importOriginal) => {
 
 const workspaces: string[] = [];
 
+function makeSkill(slug: string, body: string): LoadedSkillEntry {
+  return {
+    slug,
+    name: slug,
+    description: slug,
+    scope: "studio",
+    editable: false,
+    disableModelInvocation: false,
+    bodyPreview: body.slice(0, 80),
+    filePath: `/tmp/${slug}/SKILL.md`,
+    content: body,
+    body,
+    sha256Hex: "0".repeat(64),
+  };
+}
+
 async function tempWorkspace() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "pm-verified-skills-"));
   workspaces.push(dir);
@@ -161,20 +177,6 @@ describe("Project skill mutation and discovery", () => {
   });
 
   it("uses fair quota allocation so oversized earlier skills never starve later skills", () => {
-    const makeSkill = (slug: string, body: string): LoadedSkillEntry => ({
-      slug,
-      name: slug,
-      description: slug,
-      scope: "studio",
-      editable: false,
-      disableModelInvocation: false,
-      bodyPreview: body.slice(0, 80),
-      filePath: `/tmp/${slug}/SKILL.md`,
-      content: body,
-      body,
-      sha256Hex: "0".repeat(64),
-    });
-
     const huge = makeSkill("giant-skill", "A".repeat(28_000));
     const small1 = makeSkill("asset-pipeline", "B".repeat(1_800));
     const small2 = makeSkill("vfx-juice", "C".repeat(1_600));
@@ -189,6 +191,7 @@ describe("Project skill mutation and discovery", () => {
     expect(formatted.truncated).toBe(true);
     expect(formatted.truncatedSlugs).toEqual(["giant-skill"]);
     expect(formatted.block).toContain("### $giant-skill");
+    expect(formatted.block).toContain("staged path `giant-skill/SKILL.md`");
     expect(formatted.block).toContain("### $asset-pipeline");
     expect(formatted.block).toContain("### $vfx-juice");
     expect(formatted.block).toContain("### $playtest-qa");
@@ -358,6 +361,10 @@ describe("Project skill mutation and discovery", () => {
       }
     }
 
+    const explicitOnly = {
+      ...makeSkill("creator-rules", "Always preserve the creator's explicit rules."),
+      disableModelInvocation: true,
+    };
     for (const [engineId, prompt, expectedEngineSkill] of [
       ["three-3d", "Build an original 3D third-person sword adventure", "three-3d-creator"],
       ["phaser-2d", "Build an original 2D pixel bakery management game", "phaser-2d"],
@@ -376,6 +383,19 @@ describe("Project skill mutation and discovery", () => {
       for (const slug of selected.skillSlugs) {
         expect(res.block, `${engineId} blank missing $${slug}`).toContain(`### $${slug}`);
       }
+      const project = {
+        projectId: "prepared-skill", name: "Prepared original", engineId, skeletonId: "blank",
+        preparedOriginal: true as const, servingProfile: "standard-static" as const, createdAt: "2026-12-08T00:00:00.000Z",
+      };
+      const candidates = [...available, explicitOnly];
+      const created = resolveInvokedSkills(prompt, candidates, project, { creatorPrompt: "Use $creator-rules" });
+      const edit = resolveInvokedSkills(`${prompt} $creator-rules`, candidates, project, { turnKind: "edit" });
+      const generated = resolveInvokedSkills(`${prompt} $creator-rules`, candidates, project, { creatorPrompt: prompt });
+      for (const result of [created, edit]) {
+        expect(result.block, engineId).toContain(explicitOnly.body);
+        expect(result.promptMeta.indexedSlugs).not.toContain(explicitOnly.slug);
+      }
+      expect(generated.block, engineId).not.toContain(explicitOnly.body);
     }
   });
 
@@ -417,15 +437,27 @@ describe("Project skill mutation and discovery", () => {
     expect(racingCreate.promptMeta.attachedReferences[0]?.truncated).toBe(false);
     expect(racingCreate.promptMeta.truncated).toBe(false);
 
-    // Real combat prompts MUST still match combat-and-telemetry as a non-truncated Reference Index.
-    const combatCreate = resolveInvokedSkills(
+    for (const prompt of [
+      "Fix the puzzle action that double-counts when I hit restart",
+      "Fix the racing checkpoint when I hit the barrier during a run",
+    ]) {
+      const edit = resolveInvokedSkills(prompt, threeSkills, threeBlank, { turnKind: "edit" });
+      expect(edit.promptMeta.attachedReferences.map((ref) => ref.refSlug), prompt).not.toContain("combat-and-telemetry");
+      expect(edit.promptMeta.truncated).toBe(false);
+    }
+    for (const prompt of [
+      "Build a 3D fighting game",
+      "Give the bosses clearer telegraphs",
       "Build a 3D sword fighting arena with parry, hit-stop, and boss phases",
-      threeSkills,
-      threeBlank,
-      { turnKind: "create" },
-    );
-    expect(combatCreate.promptMeta.attachedReferences.some((r) => r.refSlug === "combat-and-telemetry")).toBe(true);
-    expect(combatCreate.promptMeta.truncated).toBe(false);
+      "调整格斗游戏的打击感",
+    ]) {
+      const combat = resolveInvokedSkills(prompt, threeSkills, threeBlank);
+      expect(combat.promptMeta.attachedReferences, prompt).toContainEqual(expect.objectContaining({
+        refSlug: "combat-and-telemetry", mode: "indexed", truncated: false,
+      }));
+      expect(combat.block).toContain("staged path): `three-3d-creator/references/combat-and-telemetry.md`");
+      expect(combat.promptMeta.truncated).toBe(false);
+    }
 
     // 2. Honest truncation reporting: slicing an inline reference or dropping a matched reference MUST set truncated=true.
     const threeCreator = threeSkills.find((s) => s.slug === "three-3d-creator")!;
@@ -444,6 +476,16 @@ describe("Project skill mutation and discovery", () => {
     });
     expect(droppedRef.attachedReferences).toEqual([]);
     expect(droppedRef.truncated).toBe(true);
+
+    const indexAtLimit = formatInvokedSkillsPromptResult([threeCreator], {
+      matchText: "kart racing drift", referenceMode: "index",
+    });
+    const oneCharShort = formatInvokedSkillsPromptResult([threeCreator], {
+      matchText: "kart racing drift", referenceMode: "index", maxChars: indexAtLimit.totalChars - 1,
+    });
+    expect(oneCharShort.attachedReferences).toEqual([]);
+    expect(oneCharShort.truncated).toBe(true);
+    expect(oneCharShort.block).not.toContain("#### Reference Index");
 
     // 3. Narrow edit turn scopes heavy optional skills to compact staged-skill index entries while preserving plan fingerprint parity.
     const narrowEditPrompt = "Fix the puzzle tile rotation bug where clicking the corner prism increments score twice";
@@ -476,5 +518,44 @@ describe("Project skill mutation and discovery", () => {
       { turnKind: "edit" },
     );
     expect(explicitEdit.promptMeta.indexedSlugs).not.toContain("3d-asset-pipeline");
+  });
+
+  it("binds matched reference revisions across budget, turn kind, and tool surface", async () => {
+    const studioSkillsDir = fileURLToPath(new URL("../../agent/skills/", import.meta.url));
+    const skills = await listAvailableSkills({
+      studioSkillsDir,
+      engineSkillsDir: fileURLToPath(new URL("../../engines/three-3d/skills/", import.meta.url)),
+      engineId: "three-3d",
+    });
+    const project = {
+      projectId: "plan-fingerprint", name: "Drift Arena", engineId: "three-3d", skeletonId: "blank",
+      archetypeId: "custom-3d-runtime", servingProfile: "standard-static" as const, createdAt: "2026-12-08T00:00:00.000Z",
+    };
+    const prompt = "Adjust drift timing using $race-rules";
+    const withProjectSkill = [...skills, {
+      ...makeSkill("race-rules", "Race constraints.\n".repeat(1_100).trim()),
+      scope: "project" as const,
+      editable: true,
+    }];
+    const create = resolveInvokedSkills(prompt, withProjectSkill, project, { turnKind: "create", toolSurface: "unified" });
+    const edit = resolveInvokedSkills(prompt, withProjectSkill, project, { turnKind: "edit", toolSurface: "legacy" });
+    expect(create.promptMeta.attachedReferences).toEqual([]);
+    expect(create.promptMeta.truncated).toBe(true);
+    expect(edit.promptMeta.attachedReferences.map((ref) => ref.refSlug)).toEqual(["driving-presets"]);
+    expect(edit.promptMeta.truncated).toBe(false);
+    expect(edit.fingerprint).toBe(create.fingerprint);
+    expect(create.block).toContain('pressmake_asset (action: "materialize_art_kit")');
+    expect(edit.block).toContain("pressmake_materialize_art_kit");
+    const changed = withProjectSkill.map((skill) => skill.slug === "three-3d-creator"
+      ? {
+          ...skill,
+          references: skill.references?.map((ref) => ref.slug === "driving-presets"
+            ? { ...ref, body: "Updated driving guidance.", sha256Hex: "a".repeat(64) }
+            : ref) ?? [],
+        }
+      : skill);
+    const stale = resolveInvokedSkills(prompt, changed, project, { turnKind: "create" });
+    expect(stale.promptMeta.attachedReferences).toEqual([]);
+    expect(stale.fingerprint).not.toBe(create.fingerprint);
   });
 });

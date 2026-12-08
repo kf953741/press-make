@@ -676,8 +676,11 @@ export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
   return resolveThemeArtKitMaterializeIds(spec.presetId, spec.iblPreset, spec.worldTheme);
 }
 
-export function formatLookSpecPromptBlock(spec: LookSpec): string {
+export function formatLookSpecPromptBlock(spec: LookSpec, toolSurface: "unified" | "legacy" = "unified"): string {
   const materializeIds = getRecommendedArtKitMaterializeIds(spec);
+  const materializeTool = toolSurface === "legacy"
+    ? "pressmake_materialize_art_kit"
+    : 'pressmake_asset (action: "materialize_art_kit")';
   const topDownArenaModules =
     spec.cameraStyle === "top-down-arena" && spec.presetId !== "godot-forward-plus"
       ? [
@@ -723,7 +726,7 @@ export function formatLookSpecPromptBlock(spec: LookSpec): string {
       ? [`Recommended Phase 4 Runtime Modules: ${runtimeModules.join(", ")}`]
       : []),
     `Recommended Offline Art Kit: ${spec.recommendedArtKit.join(", ")}`,
-    `One-Call Materialize IDs — pressmake_asset (action: "materialize_art_kit"): ${JSON.stringify(materializeIds)}`,
+    `One-Call Materialize IDs (${materializeTool}): ${JSON.stringify(materializeIds)}`,
     `Signature VFX: ${spec.signatureVfx}`,
     `Camera Hint: ${spec.cameraHint}`,
     `Quality Gate Telemetry Required: publish postProcessActive, iblLoaded, lookPreset="${spec.presetId}", heroAssetKind ("glb" | "kitbash" | "procedural-hero"), and keep foregroundBoxCityRatio <= 0.35 in window.__PRESSMAKE__.getSnapshot().metrics.`,

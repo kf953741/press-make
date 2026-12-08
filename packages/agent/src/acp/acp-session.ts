@@ -20,7 +20,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { resolveHealthyTempDir } from "../codex/discovery.js";
-import { stageCodingSkills } from "../coding-skills.js";
+import { formatStagedSkillsReadHint, stageCodingSkills } from "../coding-skills.js";
 import { normalizeDirectorSpecInput, type UnifiedHostToolCallbacks } from "../host-tools.js";
 import {
   HostMcpBridge,
@@ -316,13 +316,25 @@ function nonNegativeInt(val: unknown): number {
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
 }
 
-const ACP_PLAN_MODE_INSTRUCTIONS = [
-  "[Plan Mode — Strictly Read-Only]",
-  "Do NOT modify, create, or delete any files or run mutating commands.",
-  "Inspect the project using read-only file/search tools and read-only Press Make MCP tools (such as pressmake_context).",
-  "If critical gameplay, art direction, or scope choices are genuinely ambiguous, call the MCP tool pressmake_plan with action=\"ask_questionnaire\" and stop.",
-  "Otherwise, call the MCP tool pressmake_plan with action=\"submit_plan\" containing a structured step-by-step plan (or fallback to a single <pressmake_plan> JSON block).",
-].join("\n");
+function formatAcpPlanModeInstructions(advertisedTools: ReadonlySet<string>): string {
+  const header = [
+    "[Plan Mode — Strictly Read-Only]",
+    "Do NOT modify, create, or delete any files or run mutating commands.",
+    "Inspect the project using read-only file/search tools.",
+  ];
+  if (advertisedTools.has("pressmake_plan")) {
+    header.push(
+      'For critical gameplay, art direction, or scope questions, call pressmake_plan (action: "ask_questionnaire").',
+      'Submit a structured step-by-step plan via pressmake_plan (action: "submit_plan").',
+    );
+  } else if (advertisedTools.has("pressmake_submit_plan")) {
+    header.push(
+      "For critical gameplay, art direction, or scope questions, call pressmake_ask_questionnaire.",
+      "Submit a structured step-by-step plan via pressmake_submit_plan.",
+    );
+  }
+  return [...header, "If the plan tool is unavailable, submit a single <pressmake_plan> JSON block."].join("\n");
+}
 
 const ACP_TEXT_MODE_INSTRUCTIONS = [
   "[Pure Text Generation Mode — Zero Tools]",
@@ -1010,7 +1022,7 @@ export class AcpCodingSession implements CodingSession {
         mode === "text"
           ? ACP_TEXT_MODE_INSTRUCTIONS
           : mode === "plan"
-            ? ACP_PLAN_MODE_INSTRUCTIONS
+            ? formatAcpPlanModeInstructions(advertisedTools)
             : "";
       const skillIndexLines =
         stagedSkills && stagedSkills.files.size > 0
@@ -1025,6 +1037,7 @@ export class AcpCodingSession implements CodingSession {
       const effectiveSystemPrompt = [
         request.systemPrompt.trim(),
         modeInstructions,
+        stagedSkills ? formatStagedSkillsReadHint(stagedSkills.root, "your filesystem read tool") : "",
         skillIndexLines,
       ]
         .filter(Boolean)

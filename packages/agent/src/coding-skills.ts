@@ -16,12 +16,10 @@ export interface StageableCodingSkill extends CodingSkill {
   readonly sourceDir?: string;
   /** Optional absolute `SKILL.md` path (e.g. from `LoadedSkillEntry`) used to locate sibling `references/`. */
   readonly filePath?: string;
-  /** Optional pre-loaded reference entries staged when no on-disk `references/` folder is available. */
-  readonly references?: ReadonlyArray<{
-    readonly slug?: string;
-    readonly filePath?: string;
-    readonly body?: string;
-  }>;
+}
+
+export function formatStagedSkillsReadHint(root: string, reader: string): string {
+  return `Staged skill directory for this turn: \`${root}\`. Resolve relative skill and reference paths against this directory and read them with ${reader}.`;
 }
 
 function isPathStrictlyInside(parentReal: string, candidateReal: string): boolean {
@@ -104,7 +102,7 @@ async function copyReferencesRecursive(params: {
     if (!realSrcPath || !isPathStrictlyInside(params.realRefsRoot, realSrcPath)) continue;
 
     const destPath = path.resolve(params.destDir, entry.name);
-    if (!isPathStrictlyInside(params.destRefsRoot, destPath)) continue;
+    if (!isPathStrictlyInside(params.destRefsRoot, destPath) || params.referenceFiles.has(destPath)) continue;
 
     if (srcLstat.isDirectory()) {
       await mkdir(destPath, { mode: 0o700, recursive: true });
@@ -134,10 +132,27 @@ async function stageSkillReferences(
   stagedSkillDir: string,
   referenceFiles: Map<string, string>,
 ): Promise<void> {
-  const sourceSkillDir = await resolveSkillSourceDir(skill);
   const destRefsRoot = path.join(stagedSkillDir, "references");
   const copiedCount = { value: 0 };
 
+  // Use the same reference snapshot that was selected and fingerprinted in the Studio.
+  if (Array.isArray(skill.references)) {
+    for (const ref of skill.references) {
+      if (copiedCount.value >= MAX_REFERENCE_FILES) break;
+      const slug = typeof ref.slug === "string" ? ref.slug.trim() : "";
+      const name = `${slug}.md`;
+      if (!SAFE_REFERENCE_SLUG_RE.test(slug) || !isSafeEntryName(name) || typeof ref.body !== "string") continue;
+      if (Buffer.byteLength(ref.body, "utf8") > MAX_REFERENCE_FILE_BYTES) continue;
+      const destPath = path.join(destRefsRoot, name);
+      await mkdir(destRefsRoot, { mode: 0o700, recursive: true });
+      await writeFile(destPath, ref.body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      copiedCount.value += 1;
+      referenceFiles.set(destPath, ref.body);
+    }
+    if (!skill.sourceDir && !skill.filePath) return;
+  }
+
+  const sourceSkillDir = await resolveSkillSourceDir(skill);
   if (sourceSkillDir && (await lstat(sourceSkillDir).catch(() => null))?.isDirectory()) {
     const realSkillDir = await realpath(sourceSkillDir).catch(() => null);
     if (realSkillDir) {
@@ -156,24 +171,9 @@ async function stageSkillReferences(
             copiedCount,
             referenceFiles,
           });
-          return;
         }
       }
     }
-  }
-
-  if (!Array.isArray(skill.references) || skill.references.length === 0) return;
-  for (const ref of skill.references) {
-    if (copiedCount.value >= MAX_REFERENCE_FILES) break;
-    const slug = typeof ref.slug === "string" ? ref.slug.trim() : "";
-    if (!SAFE_REFERENCE_SLUG_RE.test(slug) || typeof ref.body !== "string") continue;
-    if (Buffer.byteLength(ref.body, "utf8") > MAX_REFERENCE_FILE_BYTES) continue;
-    const destPath = path.resolve(destRefsRoot, `${slug}.md`);
-    if (!isPathStrictlyInside(destRefsRoot, destPath)) continue;
-    await mkdir(destRefsRoot, { mode: 0o700, recursive: true });
-    await writeFile(destPath, ref.body, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    copiedCount.value += 1;
-    referenceFiles.set(destPath, ref.body);
   }
 }
 

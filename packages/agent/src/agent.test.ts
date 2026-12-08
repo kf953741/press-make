@@ -11,7 +11,7 @@ import {
   fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { defineTool, loadSkills, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { listAvailableSkills } from "@pressmake/core";
+import { getProjectSkillsDir, listAvailableSkills, resolveInvokedSkills } from "@pressmake/core";
 import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
 import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession, resolveByokEndpointConfig } from "./index.js";
 import { stageCodingSkills } from "./coding-skills.js";
@@ -129,6 +129,57 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     });
     return { faux, runtime, model, session };
   }
+
+  it("reads the indexed project reference through Pi's read-only workspace tool", async () => {
+    const skillDir = path.join(getProjectSkillsDir(workspaceDir), "game-ui-frontend");
+    const refDir = path.join(skillDir, "references");
+    const referencePath = path.join(refDir, "mobile-control-matrix.md");
+    const body = "Use the project's single-thumb gesture layout.\n".repeat(40).trim();
+    await mkdir(refDir, { recursive: true });
+    await writeFile(path.join(skillDir, "SKILL.md"), "# Project touch instructions");
+    await writeFile(referencePath, body);
+    const skills = await listAvailableSkills({ workspaceDir });
+    const prompt = "$game-ui-frontend Use the mobile-control-matrix";
+    const { block } = resolveInvokedSkills(prompt, skills, {
+      projectId: "proj-pi-test", name: "Pi Test", engineId: "phaser-2d", skeletonId: "blank",
+      servingProfile: "standard-static", createdAt: "2026-11-28T02:30:00.000Z",
+    });
+    const indexedPath = block.match(/Read full reference \(staged path\): `([^`]+)`/)?.[1];
+    expect(indexedPath).toBe("game-ui-frontend/references/mobile-control-matrix.md");
+    await writeFile(referencePath, "A later edit that was never included in this turn's snapshot.");
+
+    const { faux, session } = await setupFauxPi();
+    let stagedPath: string | undefined;
+    faux.setResponses([
+      async ({ messages }) => {
+        const text = messages.filter((message) => message.role === "system").flatMap((message) => [
+          typeof message.content === "string" ? message.content : message.content.map((part) => part.text).join("\n"),
+          ...Object.values(message.sections ?? {}),
+        ]).join("\n");
+        const root = text.match(/Staged skill directory for this turn: `([^`]+)`/)?.[1];
+        expect(root).toBeDefined();
+        stagedPath = path.join(root!, indexedPath!);
+        await expect(readFile(stagedPath, "utf8")).resolves.toBe(body);
+        return fauxAssistantMessage(fauxToolCall("read_file", { path: `${root}/${indexedPath}` }));
+      },
+      ({ messages }) => {
+        const readResult = messages.find((message) => message.role === "toolResult" && message.toolName === "read_file");
+        expect(readResult).toMatchObject({ isError: false, content: [{ type: "text", text: body }] });
+        return fauxAssistantMessage("Reference read");
+      },
+    ]);
+    const result = await session.run({
+      attemptId: "plan-skill-reference",
+      command: makeCmd("plan-skill-reference", 1, prompt),
+      workspaceDir,
+      mode: "plan",
+      systemPrompt: block,
+      skills,
+      userPrompt: prompt,
+    });
+    expect(result.finalText, result.errorMessage).toBe("Reference read");
+    await expect(readFile(stagedPath!)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
   it("does not execute custom write tools while Pi is planning", async () => {
     const { faux, runtime, model } = await setupFauxPi();
@@ -512,6 +563,7 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     await mkdir(path.join(customRoot, "references", "nested"), { recursive: true });
     await writeFile(secretFile, "TOP_SECRET", "utf8");
     await writeFile(path.join(customRoot, "references", "nested", "guide.md"), "# Nested Guide\n", "utf8");
+    await writeFile(path.join(customRoot, "references", "captured.md"), "Updated after capture");
     const outsideDir = path.join(workspaceDir, "outside-directory");
     await mkdir(outsideDir);
     await writeFile(path.join(outsideDir, "secret.md"), "TOP_SECRET", "utf8");
@@ -532,6 +584,7 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
         body: "Use references/nested/guide.md",
         disableModelInvocation: false,
         sourceDir: customRoot,
+        references: [{ slug: "captured", body: "Captured before the update" }],
       },
       {
         slug: "linked-skill",
@@ -547,8 +600,10 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
         "utf8",
       );
       expect(nestedContent).toContain("Nested Guide");
+      const capturedPath = path.join(stagedCustom.root, "custom-skill", "references", "captured.md");
+      await expect(readFile(capturedPath, "utf8")).resolves.toBe("Captured before the update");
       const topEntries = await readdir(path.join(stagedCustom.root, "custom-skill", "references"));
-      expect(topEntries).toEqual(["nested"]);
+      expect(topEntries.sort()).toEqual(["captured.md", "nested"]);
       expect(await readdir(path.join(stagedCustom.root, "linked-skill"))).toEqual(["SKILL.md"]);
     } finally {
       await stagedCustom.cleanup();

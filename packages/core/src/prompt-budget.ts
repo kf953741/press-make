@@ -41,7 +41,8 @@ function buildStableContractLayer(project: ProjectMeta): string {
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
     "Use ONLY the provided workspace tools; edit in small coherent steps (<=1 substantial or <=2 small files per step; wait for write results) and finish in the same turn.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, deterministic restart/state-reset, and window.__PRESSMAKE__.",
-    "Preserve customInstructions, artDirection, lockedRules, and locked regressionProbes in design-constraints.json (keep empty lockedRules empty; put implementation choices in coreLoop/keyChoices/comments). Never weaken external tests.",
+    "Preserve customInstructions, artDirection, lockedRules, locked regressionProbes, and creatorRequest in design-constraints.json (keep empty lockedRules empty; put implementation choices in coreLoop/keyChoices/comments). Never weaken external tests.",
+    "Follow explicit creator requirements and approved plan scope, including any limits on media generation.",
     project.sceneAuditPolicy
       ? `Live scene audit required on both viewports (${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting}): register gameplay renderer/scene/camera and keep the playable subject readable.`
       : "",
@@ -51,7 +52,7 @@ function buildStableContractLayer(project: ProjectMeta): string {
 }
 
 function hasInlineSkill(blocks: readonly string[], slug: string): boolean {
-  const prefix = `### $${slug}`;
+  const prefix = `### $${slug} (`;
   return blocks.some((block) =>
     block.split("\n").some((line) => line.startsWith(prefix) && !line.includes("· indexed)")),
   );
@@ -161,12 +162,12 @@ function buildBlankGuidance(
   playtestCandTool: string,
   turnKind: PromptTurnKind,
 ): string {
-  if (project.skeletonId !== "blank") return "";
+  const isBlank = project.skeletonId === "blank";
   const isThree3d = project.engineId === "three-3d";
   if (turnKind !== "create") {
     return [
       "Edit-mode invariants (edit existing playable project in place; do not rewrite working systems):",
-      `- Preserve native entry point, ${isThree3d ? "`createOriginalThreeGame`, `src/look-spec.json`, " : ""}\`#btn-start\`, \`#btn-hud-restart\`, \`window.__PRESSMAKE__\`, \`src/config.json\` (\`playtestMode\`), and \`assets/\` paths.`,
+      `- Preserve the native entry point, ${isBlank && isThree3d ? "`createOriginalThreeGame`, `src/look-spec.json`, " : ""}existing Start/Restart controls, \`window.__PRESSMAKE__\`, \`src/config.json\` (\`playtestMode\`), and \`assets/\` paths.`,
       project.engineId === "godot-4"
         ? "- Keep `JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__')` snapshot/command wiring authoritative."
         : "",
@@ -175,6 +176,7 @@ function buildBlankGuidance(
       .filter(Boolean)
       .join("\n");
   }
+  if (!isBlank) return "";
   return [
     "Develop an original game around the creator's idea. Lock genre-native verbs, `genreAnchor`, `progressionArc`, and `assetPlan` in design-constraints.json (never force a stock 30s timer/racing loop on other genres); use visualDirection for art choices.",
     "First-2-seconds opening shot & live world menu: frame desktop and 9:16 mobile for the genre, floating a crisp title over a live moving attract-mode scene while keeping post-Start play strictly player-controlled with zero auto-driving. Prioritize camera-facing silhouettes/motion (e.g. third-person hero back, shoulders, tail).",

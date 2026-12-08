@@ -278,6 +278,8 @@ export interface CodingSkill {
   description: string;
   body: string;
   disableModelInvocation: boolean;
+  /** References captured with the skill for this turn. An empty list means the skill has none. */
+  references?: readonly { slug: string; body: string }[];
 }
 
 const SKILL_MENTION_REGEX =

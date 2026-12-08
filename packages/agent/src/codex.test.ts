@@ -1630,6 +1630,7 @@ rl.on("line", (line) => {
         generateMemories: false,
       });
       expect(m1.extraRoots).toHaveLength(1);
+      expect(m1.prompt).toContain(`Staged skill directory for this turn: \`${m1.extraRoots[0]}\``);
       expect(m1.skillsList).toEqual({ cwds: [cand1.workspaceDir], forceReload: true });
       expect(m1.stagedSkillFiles).toEqual([
         { slug: "engine-skill", entries: ["SKILL.md"], content: expect.stringContaining("Use the engine skill.") },

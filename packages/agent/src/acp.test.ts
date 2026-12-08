@@ -1349,6 +1349,10 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
     expect(capturedPlan?.directorSpec?.feelAndSecondaryMotion).toBe("120ms 土狼时间与落地挤压");
 
     const log = JSON.parse(await readFile(logPath, "utf8")) as Array<Record<string, unknown>>;
+    const newRpc = log.find((e) => e.event === "rpc" && e.method === "session/new") as {
+      params: { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } };
+    };
+    expect(newRpc.params._meta?.antigravity?.systemPrompt?.append).toContain('pressmake_plan (action: "submit_plan")');
     const perm = log.find((e) => e.event === "plan-edit-perm") as {
       editPerm: { outcome: { optionId?: string } };
     };

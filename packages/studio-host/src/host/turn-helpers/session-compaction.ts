@@ -6,13 +6,11 @@ import {
   type ProjectSkillSummary,
   type SessionSnapshot,
 } from "@pressmake/protocol";
-import type { LoadedSkillEntry } from "@pressmake/core";
+import { resolvePromptToolSurface, type LoadedSkillEntry } from "@pressmake/core";
 import type { CompactChatSessionResult } from "../../rpc.js";
 
 export function resolveHostToolSurface(explicit?: "unified" | "legacy"): "unified" | "legacy" {
-  if (explicit === "unified" || explicit === "legacy") return explicit;
-  const envVal = process.env.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase();
-  return envVal === "legacy" ? "legacy" : "unified";
+  return resolvePromptToolSurface(explicit);
 }
 
 export function stripOuterMarkdownFence(raw: string): string {
@@ -25,8 +23,9 @@ export function stripOuterMarkdownFence(raw: string): string {
 }
 
 export function toCodingSkills(skills: readonly LoadedSkillEntry[]): CodingSkill[] {
-  return skills.map(({ slug, description, body, disableModelInvocation }) => ({
+  return skills.map(({ slug, description, body, disableModelInvocation, references = [] }) => ({
     slug, description, body, disableModelInvocation,
+    references: references.map(({ slug, body }) => ({ slug, body })),
   }));
 }
 

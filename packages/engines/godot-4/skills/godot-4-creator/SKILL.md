@@ -35,6 +35,6 @@ Never `JavaScriptBridge.eval(...)`. Use `var bridge = JavaScriptBridge.get_inter
 - Juice: hit-stop via `Engine.time_scale` is global — prefer pausing only combatants (`process_mode`) for 45–120 ms; camera shake on `Camera2D.offset` / `Camera3D.h_offset` with trauma decay.
 
 ## 6. Verify
-- Run checks/exports through `pressmake_godot` (`action: "run_headless"` and `action: "export_web"`) (never the raw `godot` binary without redirecting `HOME`/`XDG_DATA_HOME` to `$TMPDIR`); fix every `SCRIPT ERROR` / `Parse Error`.
+- Run checks and exports through `pressmake_godot` (`action: "run_headless"` and `action: "export_web"`). On the legacy surface use `godot_run_headless` and `godot_export_web`. Never call raw `godot` without redirecting `HOME`/`XDG_DATA_HOME` to `$TMPDIR`. Fix every `SCRIPT ERROR` / `Parse Error`.
 - Native frames: `-- --capture-native-frames <outDir>` reports `[PRESSMAKE_GPU]`; host side `runGodotNativeGpuCapture` from `@pressmake/engine-godot-4` with `{ godotPath, projectDir, outputDir }` outside the project.
 - `experienceProbe` coordinates are viewport-relative; supply a separate portrait touch sequence. Compare the Web frame against the Forward+ intent and fix fallbacks that lose the focal read.

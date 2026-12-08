@@ -1,3 +1,4 @@
+import path from "node:path";
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
@@ -44,7 +45,8 @@ export function createStage1WorkspaceTools(
       path: Type.String({ description: "Workspace-relative POSIX file path or listed skill path" }),
     }),
     async execute(_id, params) {
-      const content = skillFiles?.get(params.path) ?? await ops.readText(params.path);
+      const stagedPath = path.isAbsolute(params.path) ? path.normalize(params.path) : params.path;
+      const content = skillFiles?.get(stagedPath) ?? await ops.readText(params.path);
       return textResult(content, { path: params.path, bytes: Buffer.byteLength(content, "utf8") });
     },
   });

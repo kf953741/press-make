@@ -25,7 +25,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { listTrackedSourceFiles, sha256FileStreaming } from "@pressmake/protocol/node";
-import { stageCodingSkills } from "../coding-skills.js";
+import { formatStagedSkillsReadHint, stageCodingSkills } from "../coding-skills.js";
 import {
   DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
   buildCodexDynamicToolSpecs,
@@ -1438,6 +1438,8 @@ export class CodexCodingSession implements CodingSession {
         `${usedThreadContinuation ? "" : buildHandoffPrefix(this.transcript, { userOnly: stripLegacyAssistantReplies })}${request.userPrompt}`,
         attachmentCaption,
         answersBlock,
+        // Repair rounds can reuse the thread while staging a fresh directory for each run.
+        stagedSkills ? formatStagedSkillsReadHint(stagedSkills.root, "your filesystem tools") : "",
       ].filter(Boolean).join("\n\n");
       const inputItems: Array<Record<string, unknown>> = [
         { type: "text", text: fullPrompt, text_elements: [] },

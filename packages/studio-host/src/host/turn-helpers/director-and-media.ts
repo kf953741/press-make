@@ -381,7 +381,11 @@ export async function submitPlanTurnOp(
       req.prompt,
       skills,
       planProject,
-      artDirectionHint ? { artDirectionHint } : undefined,
+      {
+        ...(artDirectionHint ? { artDirectionHint } : {}),
+        turnKind: baseRevision === 0 ? "create" : "edit",
+        toolSurface,
+      },
     );
 
     const staging = await ctx.store.createIsolatedStagingFromSourceRev(

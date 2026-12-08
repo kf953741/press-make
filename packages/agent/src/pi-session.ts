@@ -36,7 +36,7 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime, type ByokModelCapabilitiesMetadata } from "./byok-presets.js";
-import { stageCodingSkills } from "./coding-skills.js";
+import { formatStagedSkillsReadHint, stageCodingSkills } from "./coding-skills.js";
 import { AgentWaitStateTracker } from "./wait-state-tracker.js";
 import {
   DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
@@ -311,7 +311,10 @@ export class PiCodingSession implements CodingSession {
       });
 
       stagedSkills = await stageCodingSkills(request.skills ?? this.options.skills ?? []);
-      const resourceLoader = new IsolatedPressMakeResourceLoader(request.systemPrompt, stagedSkills?.files);
+      const systemPrompt = stagedSkills
+        ? `${request.systemPrompt}\n\n${formatStagedSkillsReadHint(stagedSkills.root, "`read_file`")}`
+        : request.systemPrompt;
+      const resourceLoader = new IsolatedPressMakeResourceLoader(systemPrompt, stagedSkills?.files);
       await resourceLoader.reload();
 
       if (attemptState.aborted) {
@@ -335,8 +338,9 @@ export class PiCodingSession implements CodingSession {
       let proposedPlan: ExecutionPlanProposal | undefined;
       let requestedQuestionnaire: TurnQuestionnaire | undefined;
 
+      const skillReadFiles = stagedSkills && new Map([...stagedSkills.files, ...stagedSkills.referenceFiles]);
       const stage1Tools =
-        mode === "text" ? [] : createStage1WorkspaceTools(request.workspaceDir, stagedSkills?.files);
+        mode === "text" ? [] : createStage1WorkspaceTools(request.workspaceDir, skillReadFiles ?? undefined);
       const filteredStage1Tools =
         mode === "plan"
           ? stage1Tools.filter((t) => READ_ONLY_TOOLS.has(t.name))

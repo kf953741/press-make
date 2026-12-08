@@ -357,7 +357,6 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       expect(capturedCalls[1]?.systemPrompt).toContain("Art Style Bible (MUST FOLLOW");
       expect(capturedCalls[1]?.systemPrompt).toContain("Phaser 2D edit invariants:");
       expect(capturedCalls[1]?.systemPrompt).toContain("· indexed)");
-      expect(capturedCalls[1]?.systemPrompt).not.toContain("(or pressmake_play_session");
       expect(capturedCalls[1]?.skills).toEqual(capturedCalls[0]?.skills);
       expect(capturedCalls[1]?.style).toBe(capturedCalls[0]?.style);
       shouldTamperArtDirection = false;
@@ -580,12 +579,28 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     await expect(approve(raced, "change-skill")).rejects.toMatchObject({ code: "PLAN_STALE" });
     expect(execute).not.toHaveBeenCalled();
 
-    const valid = await plan();
+    const referenceDir = path.join(getProjectSkillsDir(snap.workspaceDir), "hud-style", "references");
+    await mkdir(referenceDir, { recursive: true });
+    const referencePath = path.join(referenceDir, "plan-check.md");
+    const referenceBody = "Keep the approved colors legible.\n".repeat(80).trim();
+    await writeFile(referencePath, referenceBody);
+    const staleReference = await plan("Use $hud-style and its plan-check reference");
+    const updatedReference = referenceBody.replace("colors", "labels");
+    await writeFile(referencePath, updatedReference);
+    await expect(approve(staleReference)).rejects.toMatchObject({ code: "PLAN_STALE" });
+    expect(execute).not.toHaveBeenCalled();
+
+    const valid = await plan("Use $hud-style and its plan-check reference");
     await host.saveProjectSkill({ ...projectScope(snap), slug: "different-skill", body: "unrelated instructions" });
     await approve(valid);
     expect(execute).toHaveBeenCalledOnce();
     expect(execute.mock.calls[0]![0].systemPrompt).toContain("v4 guidelines");
     expect(execute.mock.calls[0]![0].systemPrompt).not.toContain("unrelated instructions");
+    expect(execute.mock.calls[0]![0].systemPrompt).toContain("staged path): `hud-style/references/plan-check.md`");
+    expect(execute.mock.calls[0]![0].skills).toContainEqual(expect.objectContaining({
+      slug: "hud-style",
+      references: [{ slug: "plan-check", body: updatedReference }],
+    }));
   });
 
   it("round-trips a discoverable 32 KiB YAML skill through RPC and rejects competing edits", async () => {

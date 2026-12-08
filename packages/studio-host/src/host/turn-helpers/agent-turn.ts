@@ -9,6 +9,7 @@ import {
   readDesignConstraintsFromSourceRev,
   removeUnapprovedInitialLocks,
   resolveInvokedSkills,
+  type ResolveInvokedSkillsOptions,
   type TurnExecutionResult,
 } from "@pressmake/core";
 import { startDirectorArtwork } from "../director-artwork.js";
@@ -115,10 +116,11 @@ export async function submitAgentTurnOp(
     const turnPrompt = initialApproved?.plan.prompt ?? preparedPrompt ?? req.prompt;
     const artDirectionHint = formatArtDirectionHint(sealedConstraints?.artDirection);
     const isInitialCreate = req.expectedRevision === 0;
-    const skillTurnKind = isInitialCreate ? ("create" as const) : ("edit" as const);
-    const skillResolveOpts = {
+    const skillResolveOpts: ResolveInvokedSkillsOptions = {
       ...(artDirectionHint ? { artDirectionHint } : {}),
-      turnKind: skillTurnKind,
+      ...(preparedPrompt && !initialApproved ? { creatorPrompt: originalCreateRequest } : {}),
+      turnKind: req.resumeFailureContext ? "repair" : isInitialCreate ? "create" : "edit",
+      toolSurface,
     };
     let skills = await host.listSkillsForProject(ctx);
     let invoked = resolveInvokedSkills(
