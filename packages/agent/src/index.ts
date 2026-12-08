@@ -1,5 +1,6 @@
 export * from "./byok-presets.js";
 export * from "./audio-intent-policy.js";
+export * from "./ui-image-models.js";
 export * from "./provider-registry.js";
 export * from "./media-adapters.js";
 export * from "./media-background-jobs.js";

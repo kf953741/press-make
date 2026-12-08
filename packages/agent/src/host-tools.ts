@@ -6,8 +6,6 @@ import {
   assessGlbRuntimeIntake,
   buildActorContractFromInspection,
   classifyModel3dAssetTier,
-  decodeImageRgba,
-  encodePngRgba,
   MAX_MEDIA_FILE_BYTES,
   MODEL3D_MAX_TARGET_POLYCOUNT,
   MAX_MODEL3D_FILE_BYTES,
@@ -20,11 +18,11 @@ import {
   loadOfflineArtKitManifest,
   materializeArtKitFiles,
   optimizeGlbZeroBlender,
+  prepareTransparentUiAsset,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
   publishCollectedActor,
   reconcileWrittenImages,
-  removeBackgroundRgba,
   resolveModel3dTargetPolycount,
   runLocalHumanoidAutoRigInWorker,
   WorkspaceFileHashConflictError,
@@ -379,6 +377,7 @@ export interface UnifiedHostToolCallbacks {
   ) => Promise<TtsGenerationResult | SpeechAssetGenerationOutcome>;
   generateSfx?: (args: UnifiedHostGenerateSfxArgs) => Promise<AudioAssetGenerationOutcome>;
   generateMusic?: (args: UnifiedHostGenerateMusicArgs) => Promise<AudioAssetGenerationOutcome>;
+  authorizeProceduralAudio?: (capability: "sfx" | "music") => void;
   generateModel3d?: (args: UnifiedHostGenerateModel3dArgs) => Promise<Model3dGenerationOutcome>;
   mediaOperationScope?: string;
   /** Read the original destination and intake options after the durable operation has resolved. */
@@ -921,15 +920,15 @@ async function finishMediaTool(
       let finalBuf: Buffer = rawBytes;
       let backgroundRemoved = false;
       if (transparentBackground === true && generated.mediaType === "image/png") {
-        // Process alpha removal in memory before publishing so raw un-removed bytes never land in workspace.
-        // Fall back to raw provider PNG if an exotic PNG color encoding cannot be decoded locally.
-        try {
-          const decoded = decodeImageRgba(rawBytes);
-          finalBuf = Buffer.from(encodePngRgba(removeBackgroundRgba(decoded, {})));
-          backgroundRemoved = true;
-        } catch {
-          finalBuf = rawBytes;
-          backgroundRemoved = false;
+        // Preserve native-alpha PNGs untouched while keying & despilling opaque chroma-backdrop PNGs.
+        const prepared = prepareTransparentUiAsset(rawBytes, {
+          trimChroma: false,
+          rejectClippedSubject: false,
+          requireUniformChromaBackdrop: false,
+        });
+        if (prepared.ok) {
+          finalBuf = prepared.pngBuffer;
+          backgroundRemoved = prepared.backgroundRemoved;
         }
       }
       await writeMediaBytes(finalBuf);
@@ -1488,6 +1487,11 @@ async function executeHostOperation(
       const preset = String(rawArgs.preset ?? "") as AudioPresetId;
       const outputPath = String(rawArgs.outputPath ?? "").trim();
       if (!preset || !outputPath) throw new Error("preset and outputPath are required");
+      const audioCapability = preset.startsWith("bgm_") ? "music" : "sfx";
+      const authorize = ctx.callbacks?.authorizeProceduralAudio;
+      if (authorize) {
+        authorize(audioCapability);
+      }
       const res = await generateProceduralWavAudio(ctx.ops, {
         preset,
         outputPath,

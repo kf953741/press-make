@@ -1476,13 +1476,13 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.generateSfxAsset, (_ev, rawReq) => {
     const { projectSessionId, waitSeconds, ...req } = sfxRequestSchema.parse(rawReq);
     return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
-      requireAiRuntime().generateSfx(req, new AbortController().signal, ...mediaWait(waitSeconds)));
+      requireAiRuntime().generateSfx({ ...req, sessionId: projectSessionId }, new AbortController().signal, ...mediaWait(waitSeconds)));
   });
 
   handle(IPC_CHANNELS.generateMusicAsset, (_ev, rawReq) => {
     const { projectSessionId, waitSeconds, ...req } = musicRequestSchema.parse(rawReq);
     return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
-      requireAiRuntime().generateMusic(req, new AbortController().signal, ...mediaWait(waitSeconds)));
+      requireAiRuntime().generateMusic({ ...req, sessionId: projectSessionId }, new AbortController().signal, ...mediaWait(waitSeconds)));
   });
 
   handle(IPC_CHANNELS.generateModel3dAsset, async (_ev, rawReq) => {

@@ -30,6 +30,7 @@ import {
   isProceduralAudioProviderId,
   type AudioCapability,
 } from "./audio-intent-policy.js";
+import { REFRESHED_PROVIDER_IMAGE_MODEL_LISTS } from "./ui-image-models.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -69,7 +70,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     imageProtocol: "openai-images",
     speechProtocol: "openai-speech",
     llmModels: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-5.4-mini"],
-    imageModels: ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.openai],
     speechModels: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
     defaultSpeechVoice: "coral",
   },
@@ -86,7 +87,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     imageProtocol: "gemini-image",
     speechProtocol: "gemini-tts",
     llmModels: ["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "gemini-4-argon"],
-    imageModels: ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.google],
     speechModels: ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"],
     defaultSpeechVoice: "Sadaltager",
   },
@@ -130,7 +131,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     llmProtocol: "openai-completions",
     imageProtocol: "openrouter-chat-image",
     llmModels: ["anthropic/claude-sonnet-5.5", "google/gemini-4-hydrogen", "openai/gpt-6.2-sol"],
-    imageModels: ["google/gemini-2.5-flash-image-preview", "openai/gpt-5-image-mini"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.openrouter],
     speechModels: [],
   },
   {

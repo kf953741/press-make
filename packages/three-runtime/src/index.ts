@@ -808,3 +808,5 @@ export {
   type PortraitAwareFovOptions,
   type PortraitAwareFovResult,
 } from "./portrait-camera.js";
+
+export * from "./ui-kits/portrait-capture.js";

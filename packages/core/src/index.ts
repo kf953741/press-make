@@ -23,3 +23,4 @@ export * from "./blender-tools.js";
 export * from "./kitbash-pipeline.js";
 export { assertBlendHasNoLinkedLibraries } from "./blend-preflight.js";
 export * from "./plugin-manifest.js";
+export * from "./ui-skin-processor.js";

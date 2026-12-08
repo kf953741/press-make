@@ -7,6 +7,7 @@ import {
   createPortraitCaptureCache,
   validatePortraitOverrideUrl,
 } from "./portrait-capture.js";
+import * as threeRuntimeRoot from "../index.js";
 
 function makeMockRenderer(opts: { throwOnRender?: boolean; contextLost?: boolean } = {}) {
   let target: THREE.WebGLRenderTarget | null = new THREE.WebGLRenderTarget(16, 16);
@@ -247,5 +248,11 @@ describe("three-runtime — Portrait Auto-Capture & Shell Gesture Input Adversar
     expect(sampled.some((f) => f.actionId === "dash-heavy" && f.x === 0.96 && f.pressed)).toBe(true);
     expect(sampled.some((f) => f.actionId === "guard" && f.value === 1)).toBe(true);
     shellInput.dispose();
+  });
+
+  it("re-exports portrait capture utilities from @pressmake/three-runtime root barrel", () => {
+    expect(threeRuntimeRoot.captureActorPortrait).toBe(captureActorPortrait);
+    expect(threeRuntimeRoot.createPortraitCaptureCache).toBe(createPortraitCaptureCache);
+    expect(threeRuntimeRoot.validatePortraitOverrideUrl).toBe(validatePortraitOverrideUrl);
   });
 });

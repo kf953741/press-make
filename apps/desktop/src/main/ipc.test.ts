@@ -1697,7 +1697,14 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
       pending.push(expect(invoke(channel, { ...ids, prompt: "fixture", idempotencyKey: "operation-1" }))
         .rejects.toThrow(/Project session has changed/));
     }
-    expect(generateSfx).toHaveBeenCalledWith({ projectId, prompt: "fixture", idempotencyKey: "operation-1" }, expect.any(AbortSignal));
+    expect(generateSfx).toHaveBeenCalledWith(
+      { projectId, sessionId: firstSession, prompt: "fixture", idempotencyKey: "operation-1" },
+      expect.any(AbortSignal),
+    );
+    expect(generateMusic).toHaveBeenCalledWith(
+      { projectId, sessionId: firstSession, prompt: "fixture", idempotencyKey: "operation-1" },
+      expect.any(AbortSignal),
+    );
     await invoke(IPC_CHANNELS.openProject, { projectDir: secondDir });
     delayed.release();
     await Promise.all(pending);

@@ -168,9 +168,8 @@ describe("Provider Registry (provider-registry.ts)", () => {
     expect(withOpenAi.speechAvailable).toBe(true);
     expect(withOpenAi.activeImageProvider).toBe("openai");
     expect(withOpenAi.availableModels.image.map((m) => m.modelId)).toEqual([
-      "gpt-image-1",
-      "gpt-image-1-mini",
-      "dall-e-3",
+      "gpt-image-2.6",
+      "gpt-image-1.5",
       "gpt-image-2-custom",
     ]);
     expect(withOpenAi.availableModels.speech.map((m) => m.modelId)).toEqual([
