@@ -163,6 +163,10 @@
       "types": "./dist/mirror-water.d.ts",
       "import": "./dist/mirror-water.js"
     },
+    "./reactive-water": {
+      "types": "./dist/reactive-water.d.ts",
+      "import": "./dist/reactive-water.js"
+    },
     "./look-spec-adapter": {
       "types": "./dist/look-spec-adapter.d.ts",
       "import": "./dist/look-spec-adapter.js"

@@ -13,7 +13,7 @@ Aim for playable `src/main.ts` in ~60s before waiting on slow 3D/audio jobs (`re
 4. **VFX/Audio (`接入特效音效`)** → **5. Playtest Seal (`成品打磨`)**.
 
 ## 1. Imports (offline only)
-Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
+Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/reactive-water`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
 
 ## 2. ArtRecipe, Capabilities & RuntimeSession
 - **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`.

@@ -149,6 +149,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/kart-drift-physics`,
   `${THREE_RUNTIME_PACKAGE}/pixel-diorama`,
   `${THREE_RUNTIME_PACKAGE}/mirror-water`,
+  `${THREE_RUNTIME_PACKAGE}/reactive-water`,
   `${THREE_RUNTIME_PACKAGE}/look-spec-adapter`,
   `${THREE_RUNTIME_PACKAGE}/live-art-recipe`,
   `${THREE_RUNTIME_PACKAGE}/original-game`,

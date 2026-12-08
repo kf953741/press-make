@@ -297,6 +297,19 @@ describe("Project skill mutation and discovery", () => {
     expect(liveGrowth3dInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "live-growth-workflow")).toBe(true);
     expect(liveGrowth3dInvoked.promptMeta.truncated).toBe(false);
 
+    const waterCausticsInvoked = resolveInvokedSkills("Build a cozy 3D boat river game with reactive-water, bathymetry and shallow-water caustics", threeSkills, {
+      projectId: "p-water-3d",
+      name: "Cozy River",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-08T00:00:00.000Z",
+    });
+    expect(waterCausticsInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "three-runtime-api")).toBe(true);
+    expect(waterCausticsInvoked.block).toContain("@pressmake/three-runtime/reactive-water");
+    expect(waterCausticsInvoked.promptMeta.truncated).toBe(false);
+
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.references?.map((r) => r.slug).sort()).toEqual([
       "live-growth-workflow",

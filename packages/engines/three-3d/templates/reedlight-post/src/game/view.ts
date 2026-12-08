@@ -50,9 +50,11 @@ function isSoftwareWebGlContext(context: WebGL2RenderingContext): boolean {
 
 function spray(scene:T.Scene,water:RiverSurface | SoftwareRiverSurface) {
   const size=76;
-  const drops=new T.InstancedMesh(new T.SphereGeometry(1,8,6),new T.MeshPhysicalMaterial({
+  const sphereGeometry = new T.SphereGeometry(1,8,6);
+  const dropMaterial = new T.MeshPhysicalMaterial({
     color:"#def4ef",roughness:.22,metalness:.09,clearcoat:.85,clearcoatRoughness:.17,
-  }),size);
+  });
+  const drops=new T.InstancedMesh(sphereGeometry,dropMaterial,size);
   drops.frustumCulled=false;
   drops.instanceMatrix.setUsage(T.DynamicDrawUsage);
   scene.add(drops);
@@ -63,6 +65,11 @@ function spray(scene:T.Scene,water:RiverSurface | SoftwareRiverSurface) {
   let cursor=0;
   let pattern=0;
   return {
+    dispose() {
+      drops.removeFromParent();
+      sphereGeometry.dispose();
+      dropMaterial.dispose();
+    },
     reset() { particles.forEach(point=>{point.time=0;}); },
     emit(at:T.Vector3,yaw:number,side:number,energy:number,count:number) {
       if(!inWater(at.x,at.z)) return;
@@ -270,6 +277,7 @@ export function createView(stage: HTMLElement): View {
     dispose(){
       window.removeEventListener("resize",resize);
       liveArt.dispose();
+      splashes.dispose();
       water.dispose();
       reflection?.dispose();
       renderer.dispose();

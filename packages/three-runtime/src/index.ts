@@ -544,6 +544,28 @@ export {
   type MirrorWaterSurfaceOptions,
 } from "./mirror-water.js";
 
+export {
+  createReactiveWater,
+  type ReactiveWaterBackend,
+  type ReactiveWaterCausticsOptions,
+  type ReactiveWaterContactsOptions,
+  type ReactiveWaterFrameOptions,
+  type ReactiveWaterHandle,
+  type ReactiveWaterImpulseOptions,
+  type ReactiveWaterOpticsOptions,
+  type ReactiveWaterOptions,
+  type ReactiveWaterReflectionOptions,
+  type ReactiveWaterStatus,
+  type ReactiveWaterSurfaceOptions,
+  type ReactiveWaterWakeOptions,
+  type ReactiveWaterWaveOptions,
+  type WaterBounds,
+  type WaterDepth,
+  type WaterGrid,
+  type WaterPalette,
+  type WaterStyle,
+} from "./reactive-water.js";
+
 export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";
 
 export {

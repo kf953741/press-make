@@ -50,9 +50,10 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       'import { createGroundSkillIndicators } from "@pressmake/three-runtime/skill-indicators";',
       'import { createWorldHudOverlay } from "@pressmake/three-runtime/world-hud-overlay";',
       'import { createArenaLightingRig, createContactShadowPool } from "@pressmake/three-runtime/render-pipeline";',
+      'import { createReactiveWater } from "@pressmake/three-runtime/reactive-water";',
       'import { resolveActorSockets, attachToSocket, getSocket, cloneCharacterVisual, createCharacterAnimationController as createActorController } from "@pressmake/three-runtime/actor-loader";',
       'import { createCharacterAnimationController } from "@pressmake/three-runtime";',
-      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, mergeStaticProps, createCombatJuicePack, createGroundSkillIndicators, createWorldHudOverlay, createArenaLightingRig, createContactShadowPool, resolveActorSockets, attachToSocket, getSocket, createCharacterAnimationController === createActorController, cloneCharacterVisual);',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, mergeStaticProps, createCombatJuicePack, createGroundSkillIndicators, createWorldHudOverlay, createArenaLightingRig, createContactShadowPool, createReactiveWater, resolveActorSockets, attachToSocket, getSocket, createCharacterAnimationController === createActorController, cloneCharacterVisual);',
     ].join("\n"));
     const validated = await engine.validate(ws, { timeoutMs: 30_000 });
     expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
@@ -68,6 +69,8 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(js).toContain("pm-world-hud-overlay");
     expect(js).toContain("PressMakeMergedStaticProps");
     expect(js).toContain("PressMakeArenaKeyLight");
+    expect(js).toContain("PressMakeReactiveWater");
+    expect(js).not.toContain("playwright-core");
     expect(js).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
     expect(js).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
   });

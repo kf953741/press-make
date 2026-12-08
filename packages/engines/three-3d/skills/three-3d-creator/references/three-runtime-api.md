@@ -1,7 +1,7 @@
 ---
 name: three-runtime-api
 description: Concise quick reference of verified @pressmake/three-runtime public exports, lifecycle callbacks, ArtRecipe, stylized cel/outline/VFX, actor animation, and craft helpers.
-triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d, runtimesession, runtime-session, clockwork, audio, audio-bridge, bgm, sfx]
+triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d, runtimesession, runtime-session, clockwork, audio, audio-bridge, bgm, sfx, reactive-water, bathymetry, caustics]
 ---
 
 # `@pressmake/three-runtime` Public API Quick Reference
@@ -21,6 +21,36 @@ createOriginalThreeGame<
 - Use `onInit(ctx)` to create the scene, `onReset(ctx, seed)` to reset simulation and entities from the seed or `ctx.rng()`, and `onFixedStep(ctx, dt, elapsed)` for physics, AI, timers and gameplay transforms at 60 Hz. `onFrame(ctx, dt, elapsed)` handles camera and presentation updates.
 - `getState(ctx)` can return metrics, recent events and objects. `onTuningChange(values, changedKeys)` receives live tuning edits. Read local tuning values through `ctx.tuning`.
 - `markStageSelectable(object, { objectId, kind, label })` is exported from the package root and returns the tagged object.
+
+## 1b. Bounded Reactive Water & Analytical Caustics (`@pressmake/three-runtime/reactive-water`)
+
+Use `createReactiveWater` for rivers, ponds, pools, and coves with live wave-field ripples, wakes, bathymetry damping, optional refracted bed capture, planar reflection, and opt-in zero-extra-pass analytical shallow-water caustics:
+
+```ts
+import { createReactiveWater } from "@pressmake/three-runtime/reactive-water";
+
+const water = createReactiveWater(scene, {
+  renderer,
+  bounds: [-8, -6, 8, 6], // [minX, minZ, maxX, maxZ] in metres (+Z -> +V)
+  y: 0,
+  depth: 1.2, // uniform number, (x, z) => level - bedHeight(x, z), or { texture, ownership?: "borrow" | "transfer" }
+  contacts: { bus }, // default consumes water land/takeoff/carve events within 0.35 m of y
+  optics: { bedScene }, // optional separate underwater bed scene; omit for tint-only ponds
+  caustics: { intensity: 0.35, turbidity: 0.08 }, // opt-in analytical wave-curvature caustics (false/omit = compiled out)
+});
+
+// In 60 Hz fixed tick (before stepFixed):
+water.recordWakePoint(boat.x, boat.z, boat.speed);
+water.stepFixed(tick);
+// Manual splashes: water.addImpulse(x, z, 0.3, 0.4, { ring: true });
+// In render frame (after camera/transform updates, before renderer.render):
+water.prepare(camera, { time, reducedMotion });
+renderer.render(scene, camera);
+// Wire water.resize(w, h, dpr), water.setPalette(palette), water.reset(), water.dispose() to lifecycle.
+```
+
+- **Automatic 3-tier fallback**: `gpu-full` (HalfFloat ping-pong waves + optional bed refraction + planar `Reflector`), `gpu-lite` (balanced/mobile, cheap Fresnel + procedural floor, zero extra optics FBOs), and `software` (SwiftShader/`low-capability`, zero persistent water FBOs, single scene mesh). Inspect via `water.getStatus()`.
+- **Bathymetry & styling**: Positive depth is submerged, `0` is shoreline, negative is dry (`surface.clipDry` defaults `true`). Optional `style` hooks (`cutout`, `gpu`, `software`) compile out completely when omitted.
 
 ## 2. Live ArtRecipe (`@pressmake/three-runtime` / `/live-art-recipe`)
 
