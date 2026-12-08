@@ -24,6 +24,7 @@ import {
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 import { getAcpAgentProfileByProviderId } from "./acp/profiles/index.js";
+import { findBrokenIntendedExternalAudioProvider } from "./audio-intent-policy.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -460,8 +461,9 @@ function matchConfiguredModelOption(
 export function resolveMediaCapabilitiesStatus(params: {
   settings: AiSettings;
   configuredProviders: ReadonlySet<string> | readonly string[];
+  credentialsUnreadable?: boolean;
 }): MediaCapabilitiesStatus {
-  const { settings } = params;
+  const { settings, credentialsUnreadable = false } = params;
   const configuredSet =
     params.configuredProviders instanceof Set
       ? params.configuredProviders
@@ -908,16 +910,27 @@ export function resolveMediaCapabilitiesStatus(params: {
     if (legacyTtsMatch) resolvedSpeech = legacyTtsMatch;
   }
 
-  const defaultAutoSfx =
-    availableSfx.find((opt) => opt.protocol !== "procedural-wav") ?? availableSfx[0] ?? null;
+  const externalSfxAuto = availableSfx.find((opt) => opt.protocol !== "procedural-wav") ?? null;
+  const brokenIntendedSfx =
+    !externalSfxAuto &&
+    (credentialsUnreadable || Boolean(findBrokenIntendedExternalAudioProvider(settings, providers, "sfx")));
+  const defaultAutoSfx = externalSfxAuto ?? (brokenIntendedSfx ? null : (availableSfx[0] ?? null));
+  // Retain configured explicit defaults separately from effective availability:
+  // an unresolved explicit audio default NEVER silently falls through to pressmake-procedural.
   const resolvedSfx =
-    matchConfiguredModelOption(availableSfx, rawDefaults?.sfx, providersById, "sfx") ??
-    defaultAutoSfx;
-  const defaultAutoMusic =
-    availableMusic.find((opt) => opt.protocol !== "procedural-wav") ?? availableMusic[0] ?? null;
+    rawDefaults?.sfx !== undefined && rawDefaults?.sfx !== null
+      ? matchConfiguredModelOption(availableSfx, rawDefaults.sfx, providersById, "sfx")
+      : defaultAutoSfx;
+
+  const externalMusicAuto = availableMusic.find((opt) => opt.protocol !== "procedural-wav") ?? null;
+  const brokenIntendedMusic =
+    !externalMusicAuto &&
+    (credentialsUnreadable || Boolean(findBrokenIntendedExternalAudioProvider(settings, providers, "music")));
+  const defaultAutoMusic = externalMusicAuto ?? (brokenIntendedMusic ? null : (availableMusic[0] ?? null));
   const resolvedMusic =
-    matchConfiguredModelOption(availableMusic, rawDefaults?.music, providersById, "music") ??
-    defaultAutoMusic;
+    rawDefaults?.music !== undefined && rawDefaults?.music !== null
+      ? matchConfiguredModelOption(availableMusic, rawDefaults.music, providersById, "music")
+      : defaultAutoMusic;
 
   const googleEntry = providersById.get("google");
   const codexEntry = providersById.get("codex-cli");

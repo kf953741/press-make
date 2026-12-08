@@ -1,4 +1,6 @@
 import type {
+  AudioIntentReasonCode,
+  AudioProvenanceReceipt,
   BackgroundMediaJobManager,
   ByokModelDiscoveryResult,
   CodexCodingSession,
@@ -6,6 +8,7 @@ import type {
   estimateAudioBudgetSummary,
   GodotControlledToolsCallbacks,
   HostToolSurface,
+  ProceduralAudioConsent,
 } from "@pressmake/agent";
 import type { MediaJobJournal } from "@pressmake/core";
 import type {
@@ -103,9 +106,17 @@ export interface MainMediaOperation {
 
 export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
   retainForAdoption?: boolean | undefined;
+  caller?: "agent" | "workbench" | "system" | undefined;
+  sessionId?: string | undefined;
+  attemptId?: string | undefined;
+  proceduralConsent?: ProceduralAudioConsent | undefined;
 };
 export type MainMusicGenRequest = Omit<MusicGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
   retainForAdoption?: boolean | undefined;
+  caller?: "agent" | "workbench" | "system" | undefined;
+  sessionId?: string | undefined;
+  attemptId?: string | undefined;
+  proceduralConsent?: ProceduralAudioConsent | undefined;
 };
 
 export interface MainModel3dGenRequest extends MainMediaOperation {
@@ -125,6 +136,10 @@ export interface MainModel3dGenRequest extends MainMediaOperation {
 
 export type MainAudioGenerationOutcome = AudioAssetGenerationOutcome & {
   budget?: ReturnType<typeof estimateAudioBudgetSummary>;
+  provenance?: AudioProvenanceReceipt;
+  userNotice?: string;
+  reasonCode?: AudioIntentReasonCode;
+  canOfferBuiltinPreview?: boolean;
 };
 
 export interface ResolvedDesktopLlmEndpoint {

@@ -1,5 +1,7 @@
 import {
   classifyAiRequestError,
+  scrubCredentialPatterns,
+  scrubMediaProviderText,
   shouldAutoEnhancePrompt,
   WorkspaceEditConflictSchema,
   type FailedCandidateBaseline,
@@ -45,6 +47,65 @@ type TurnControllerContext = Pick<WorkbenchAppContext,
 > & Partial<Pick<WorkbenchAppContext, "creatorSession" | "liveGrowth">> & {
   readonly uiMode?: UiModeController;
 };
+
+export interface WorkbenchTurnAudioNotice {
+  readonly dedupeKey: string;
+  readonly message: string;
+  readonly subtext?: string;
+  readonly showProviderAction: boolean;
+  readonly showWorkshopAction: boolean;
+}
+
+const TURN_AUDIO_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  elevenlabs: "ElevenLabs",
+  minimax: "MiniMax 音频",
+  fal: "fal.ai 音效与音乐",
+  "pressmake-procedural": "内置音频",
+};
+
+function sanitizeTurnAudioCopy(text: string): string {
+  return scrubCredentialPatterns(scrubMediaProviderText(text))
+    .replace(/([?&](?:token|access_token|api_key|apikey|key|secret|sig|signature|auth|credential|xi-api-key)=)[^&\s"'<>)}\]]+/gi, "$1[REDACTED_SECRET]")
+    .replace(/(\b(?:xi-api-key|x-api-key|authorization|proxy-authorization|api[_-]?key)["']?\s*[:=]\s*["']?(?:(?:Bearer|Key|Basic)\s+)?)[^\s,"';}\]>]+/gi, "$1[REDACTED_SECRET]")
+    .replace(/(\b(?:Bearer|Key)\s+)(?:\[REDACTED_SECRET\]|[A-Za-z0-9._~+/=-]{4,})/gi, "$1[REDACTED_SECRET]")
+    .replace(/\b(?:(?:sk|tsk|msy)[_-]|xi_|xi-(?!api-key\b))[A-Za-z0-9._-]{6,}\b/gi, "[REDACTED_SECRET]")
+    .trim();
+}
+
+export function projectWorkbenchTurnAudioNotice(input: {
+  readonly projectSessionId: string;
+  readonly kind: "sfx" | "music";
+  readonly operationId: string;
+  readonly outcome: "completed" | "pending" | "unknown_outcome" | "failed";
+  readonly provider?: string;
+  readonly model?: string;
+  readonly errorMessage?: string;
+}): WorkbenchTurnAudioNotice {
+  const providerId = input.provider?.trim() || "external-audio";
+  const isBuiltin = providerId === "pressmake-procedural";
+  const providerName = TURN_AUDIO_PROVIDER_LABELS[providerId] ?? sanitizeTurnAudioCopy(providerId);
+  const capLabel = input.kind === "music" ? "音乐" : "音效";
+  let message: string;
+  if (input.outcome === "completed") {
+    message = isBuiltin ? "内置音频 · 已生成" : `${providerName} · 已生成`;
+  } else if (input.outcome === "pending") {
+    message = isBuiltin ? `正在生成内置试听${capLabel}。` : `${providerName} 已收到请求。可在音频任务中查看进度。`;
+  } else if (input.outcome === "unknown_outcome") {
+    message = `${providerName} 任务状态暂无法确认。请先查看原任务结果。`;
+  } else {
+    message = `${providerName} ${capLabel}暂不可用。请检查服务商连接，或选择「试用内置${capLabel}」。`;
+  }
+  const safeSubtext = input.model?.trim()
+    ? `${providerName} · ${sanitizeTurnAudioCopy(input.model.trim())}`
+    : undefined;
+  return {
+    dedupeKey: [input.projectSessionId, input.kind, input.operationId, input.outcome, providerId].join("::"),
+    message: sanitizeTurnAudioCopy(message),
+    ...(safeSubtext ? { subtext: safeSubtext } : {}),
+    showProviderAction: !isBuiltin && input.outcome !== "completed",
+    showWorkshopAction: true,
+  };
+}
 
 export function createTurnController(context: TurnControllerContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -2227,22 +2288,76 @@ export function createTurnController(context: TurnControllerContext) {
       })();
       return { label: legacyLabel, ...(rawTarget ? { displayTarget: rawTarget } : {}) };
     };
+    let emittedAudioNoticeSessionId: string | null = null;
+    const emittedAudioNoticeKeys = new Set<string>();
+    const emitDeduplicatedAudioTurnNotice = (
+      projectSessionId: string,
+      projected: WorkbenchTurnAudioNotice,
+    ) => {
+      if (emittedAudioNoticeSessionId !== projectSessionId) {
+        emittedAudioNoticeSessionId = projectSessionId;
+        emittedAudioNoticeKeys.clear();
+      }
+      if (emittedAudioNoticeKeys.has(projected.dedupeKey)) return;
+      emittedAudioNoticeKeys.add(projected.dedupeKey);
+      if (emittedAudioNoticeKeys.size > 64) {
+        const first = emittedAudioNoticeKeys.values().next().value;
+        if (first) emittedAudioNoticeKeys.delete(first);
+      }
+      context.stream.addNote("agent", projected.message, {
+        ...(projected.subtext ? { subtext: projected.subtext } : {}),
+        ...(projected.showProviderAction
+          ? {
+              actionLabel: "检查服务商连接",
+              onAction: () => {
+                void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+              },
+              secondaryActionLabel: "前往音频工坊",
+              onSecondaryAction: () => {
+                shell.setActiveTab("assets");
+              },
+            }
+          : projected.showWorkshopAction
+            ? {
+                actionLabel: "查看音频任务",
+                onAction: () => {
+                  shell.setActiveTab("assets");
+                },
+              }
+            : {}),
+      });
+    };
+
     desktop.onMediaJobReady?.((notice) => {
       const snap = projectState.snapshot;
       if (!snap || projectState.projectSwitching || notice.projectId !== snap.project.projectId ||
           notice.projectSessionId !== snap.projectSessionId) return;
+      if (notice.kind === "sfx" || notice.kind === "music") {
+        const projected = projectWorkbenchTurnAudioNotice({
+          projectSessionId: snap.projectSessionId,
+          kind: notice.kind,
+          operationId: notice.operationId,
+          outcome: notice.outcome,
+          provider: notice.provider,
+          model: notice.model,
+          ...(notice.errorMessage ? { errorMessage: notice.errorMessage } : {}),
+        });
+        if (notice.outcome !== "completed") {
+          emitDeduplicatedAudioTurnNotice(snap.projectSessionId, projected);
+        }
+        shell.showToast(projected.message);
+        return;
+      }
       const kindLabel =
         notice.kind === "model3d" ? "3D 模型"
         : notice.kind === "image" ? "贴图"
-        : notice.kind === "speech" ? "语音"
-        : notice.kind === "music" ? "背景音乐"
-        : "音效";
+        : "语音";
       if (notice.outcome === "completed") {
         if (notice.kind === "image" || notice.kind === "speech") {
           shell.showToast(`新${kindLabel}已生成好，可在对话中取用`);
         }
       } else if (notice.outcome === "failed") {
-        shell.showToast(`${kindLabel}生成未完成${notice.errorMessage ? `：${notice.errorMessage}` : ""}`);
+        shell.showToast(`${kindLabel}生成未完成${notice.errorMessage ? `：${sanitizeTurnAudioCopy(notice.errorMessage)}` : ""}`);
       } else {
         shell.showToast(`${kindLabel}状态待确认，稍后可在素材页查看`);
       }
@@ -2532,12 +2647,29 @@ export function createTurnController(context: TurnControllerContext) {
         const ok = Boolean(ev.ok);
         const callId = typeof ev.callId === "string" && ev.callId.trim() ? ev.callId.trim() : undefined;
         const durationMs = typeof ev.durationMs === "number" ? ev.durationMs : undefined;
-        const summary =
+        const rawSummary =
           typeof ev.summary === "string" && ev.summary.trim()
             ? ev.summary.trim()
             : typeof ev.errorMessage === "string" && ev.errorMessage.trim()
               ? ev.errorMessage.trim()
               : undefined;
+        const summary = rawSummary ? sanitizeTurnAudioCopy(rawSummary) : undefined;
+        const isAudioTool =
+          ev.toolName === "pressmake_audio" ||
+          ev.toolName === "pressmake_generate_sfx" ||
+          ev.toolName === "pressmake_generate_music";
+        if (
+          isAudioTool &&
+          summary &&
+          (!ok || /暂不可用|已收到请求|任务状态暂无法确认|内置试听|读取失败，暂用内置音效/.test(summary))
+        ) {
+          emitDeduplicatedAudioTurnNotice(snap.projectSessionId, {
+            dedupeKey: `${snap.projectSessionId}::tool::${callId ?? ev.toolName}::${summary}`,
+            message: summary,
+            showProviderAction: /暂不可用|任务状态暂无法确认/.test(summary),
+            showWorkshopAction: true,
+          });
+        }
         const matched =
           (callId ? [...turnState.liveTimeline].reverse().find((s) => s.callId === callId && s.status === "running") : undefined) ??
           (callId ? [...turnState.liveTimeline].reverse().find((s) => s.callId === callId) : undefined) ??

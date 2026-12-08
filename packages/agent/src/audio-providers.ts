@@ -10,7 +10,11 @@ import {
 import { probeAudioAsset, sha256Hex, type DecodedAudioPayload } from "@pressmake/protocol/node";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
-import { redactMediaProviderText } from "./media-network.js";
+import {
+  classifyAudioHttpStatus,
+  redactAudioDiagnostics,
+  tagAudioProviderError,
+} from "./audio-intent-policy.js";
 
 import {
   MAX_EXTERNAL_AUDIO_BYTES,
@@ -138,11 +142,26 @@ function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
 }
 
 function inspectAudioPayload(bytes: Buffer, operation: string, apiKey?: string): DecodedAudioPayload {
+  if (bytes.byteLength === 0) {
+    throw tagAudioProviderError(
+      makeRedactedError(operation + " returned empty audio payload", apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
+  if (bytes.byteLength > MAX_EXTERNAL_AUDIO_BYTES) {
+    throw tagAudioProviderError(
+      makeRedactedError(operation + " audio payload exceeds maximum allowed limit", apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
   const audio = probeAudioAsset(bytes);
-  if (audio) return audio;
-  throw makeRedactedError(
-    operation + " returned invalid audio payload (expected MP3, WAV, Ogg, FLAC, or M4A)",
-    apiKey,
+  if (audio && Number.isFinite(audio.durationSec) && audio.durationSec > 0) return audio;
+  throw tagAudioProviderError(
+    makeRedactedError(
+      operation + " returned invalid audio payload (expected MP3, WAV, Ogg, FLAC, or M4A with positive duration)",
+      apiKey,
+    ),
+    { reasonCode: "invalid_payload", confirmedNotExecuted: false },
   );
 }
 
@@ -217,23 +236,37 @@ async function downloadBoundedAudio(params: {
   }
 
   const contentType = response.headers.get("content-type") ?? "";
-  if (/^\s*(?:text\/html|application\/xhtml\+xml|application\/json)/i.test(contentType)) {
+  if (/^\s*(?:text\/|application\/(?:xhtml\+xml|json|xml|javascript)|image\/|video\/)/i.test(contentType)) {
     cancelAudioBody(response);
-    throw makeRedactedError(
-      `${operation} download URL returned non-audio content-type "${contentType.trim()}"`,
-      apiKey,
+    throw tagAudioProviderError(
+      makeRedactedError(
+        `${operation} download URL returned non-audio content-type "${contentType.trim()}"`,
+        apiKey,
+      ),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
     );
   }
 
-  const bytes = await readBoundedAudioBody(response, {
-    maxBytes: MAX_EXTERNAL_AUDIO_BYTES, signal, label: operation + " downloaded audio",
-  });
+  let bytes: Buffer;
+  try {
+    bytes = await readBoundedAudioBody(response, {
+      maxBytes: MAX_EXTERNAL_AUDIO_BYTES, signal, label: operation + " downloaded audio",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isSize = /exceeds maximum allowed limit/i.test(msg);
+    const isTimeout = (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) || signal.aborted;
+    throw tagAudioProviderError(makeRedactedError(msg, apiKey, err), {
+      reasonCode: isSize ? "invalid_payload" : isTimeout ? "timeout" : "network_error",
+      confirmedNotExecuted: false,
+    });
+  }
   return inspectAudioPayload(bytes, operation, apiKey);
 }
 
 function extractErrorDetail(rawBody: string, parsed: unknown, apiKey?: string): string {
   const secrets = apiKey ? [apiKey] : [];
-  const safe = (text: string) => redactMediaProviderText(text.trim(), secrets).slice(0, 400);
+  const safe = (text: string) => redactAudioDiagnostics(text.trim(), secrets).slice(0, 400);
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
     const baseResp = rec.base_resp;
@@ -336,15 +369,24 @@ async function requestAudioProvider(params: {
       signal: params.signal,
     }, params.loopbackOrigin, params.fetchImpl);
   } catch (err) {
+    const isTimeout =
+      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+      params.signal.aborted;
     const msg = err instanceof Error ? err.message : String(err);
-    throw makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, params.apiKey, err);
+    throw tagAudioProviderError(
+      makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, params.apiKey, err),
+      { reasonCode: isTimeout ? "timeout" : "network_error", confirmedNotExecuted: false },
+    );
   }
 
   if ((response.status >= 300 && response.status < 400) || response.redirected) {
     cancelAudioBody(response);
-    throw makeRedactedError(
-      `${params.operation} refused an API redirect (HTTP ${response.status})`,
-      params.apiKey,
+    throw tagAudioProviderError(
+      makeRedactedError(
+        `${params.operation} refused an API redirect (HTTP ${response.status})`,
+        params.apiKey,
+      ),
+      { reasonCode: "network_error", httpStatus: response.status, confirmedNotExecuted: false },
     );
   }
 
@@ -359,12 +401,29 @@ async function requestAudioProvider(params: {
       parsed = null;
     }
     const detail = extractErrorDetail(rawText, parsed, params.apiKey);
-    const message = `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`;
-    if (params.body && ([401, 403].includes(response.status) ||
-        (params.inputRejectionConfirmed && [400, 422].includes(response.status)))) {
-      throw makePreExecutionError(message, params.apiKey);
+    const classified = classifyAudioHttpStatus(response.status);
+    const message = redactAudioDiagnostics(
+      `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`,
+      params.apiKey ? [params.apiKey] : [],
+    );
+    const isPreExec = Boolean(
+      params.body && (
+        [401, 402, 403, 429].includes(response.status) ||
+        (params.inputRejectionConfirmed && [400, 422].includes(response.status))
+      ),
+    );
+    if (isPreExec) {
+      throw tagAudioProviderError(makePreExecutionError(message, params.apiKey), {
+        reasonCode: classified.reasonCode,
+        httpStatus: response.status,
+        confirmedNotExecuted: true,
+      });
     }
-    throw makeRedactedError(message, params.apiKey);
+    throw tagAudioProviderError(makeRedactedError(message, params.apiKey), {
+      reasonCode: classified.reasonCode,
+      httpStatus: response.status,
+      confirmedNotExecuted: false,
+    });
   }
 
   return response;
@@ -385,23 +444,44 @@ async function readAudioEnvelope(
   maxJsonBytes = MAX_BASE64_AUDIO_JSON_BYTES,
 ): Promise<{ audio: DecodedAudioPayload } | { json: Record<string, unknown> }> {
   const contentType = response.headers.get("content-type") ?? "";
-  if (/^\s*(?:text\/html|application\/xhtml\+xml)/i.test(contentType)) {
+  if (/^\s*(?:text\/|application\/(?:xhtml\+xml|xml|javascript)|image\/|video\/)/i.test(contentType)) {
     cancelAudioBody(response);
-    throw makeRedactedError(operation + " returned unexpected HTML response", apiKey);
+    throw tagAudioProviderError(
+      makeRedactedError(operation + " returned unexpected HTML or non-audio response", apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
   }
   const raw = await readBoundedAudioBody(response, {
     maxBytes, maxJsonBytes: /^audio\//i.test(contentType.trim()) ? maxBytes : maxJsonBytes, signal, label: operation,
   });
-  if (raw.byteLength === 0) throw makeRedactedError(operation + " returned empty response body", apiKey);
+  if (raw.byteLength === 0) {
+    throw tagAudioProviderError(
+      makeRedactedError(operation + " returned empty response body", apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
   const audio = probeAudioAsset(raw);
-  if (audio) return { audio };
+  if (audio) {
+    if (!(audio.durationSec > 0)) {
+      throw tagAudioProviderError(
+        makeRedactedError(operation + " returned zero duration audio payload", apiKey),
+        { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+      );
+    }
+    return { audio };
+  }
   let json: Record<string, unknown> | null = null;
   try {
     json = asRecord(JSON.parse(raw.toString("utf8")));
   } catch {
     // Gateways may omit Content-Type or return a generic binary type for valid audio.
   }
-  if (!json) throw makeRedactedError(operation + " returned invalid audio or JSON payload", apiKey);
+  if (!json) {
+    throw tagAudioProviderError(
+      makeRedactedError(operation + " returned invalid audio or JSON payload", apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
   return { json };
 }
 
@@ -478,10 +558,17 @@ async function decodeMiniMaxResponse(params: {
         ? extra.audio_length
         : undefined;
 
+  const durationSec = decoded.durationSec > 0 ? decoded.durationSec : extraDurationMs ? extraDurationMs / 1000 : 0;
+  if (!(durationSec > 0)) {
+    throw tagAudioProviderError(
+      makeRedactedError(`${operation} (${provider}) returned zero duration audio`, apiKey),
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
   return {
     ...decoded,
     sampleRate: decoded.sampleRate || extraRate || 44100,
-    durationSec: decoded.durationSec > 0 ? decoded.durationSec : extraDurationMs ? extraDurationMs / 1000 : 0,
+    durationSec,
   };
 }
 
@@ -577,8 +664,8 @@ export async function generateMusicWithMiniMax(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, apiKey ? [apiKey] : []),
-    model: redactMediaProviderText(model, apiKey ? [apiKey] : []),
+    provider: redactAudioDiagnostics(provider, apiKey ? [apiKey] : []),
+    model: redactAudioDiagnostics(model, apiKey ? [apiKey] : []),
     costUsd: 0,
   });
 }
@@ -676,9 +763,9 @@ export async function generateTtsWithMiniMax(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, apiKey ? [apiKey] : []),
-    model: redactMediaProviderText(model, apiKey ? [apiKey] : []),
-    voice: redactMediaProviderText(voice, apiKey ? [apiKey] : []),
+    provider: redactAudioDiagnostics(provider, apiKey ? [apiKey] : []),
+    model: redactAudioDiagnostics(model, apiKey ? [apiKey] : []),
+    voice: redactAudioDiagnostics(voice, apiKey ? [apiKey] : []),
     costUsd: 0,
   });
 }
@@ -920,8 +1007,8 @@ export async function generateSfxWithFal(req: FalSfxRequest): Promise<SfxGenerat
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, apiKey ? [apiKey] : []),
-    model: redactMediaProviderText(model, apiKey ? [apiKey] : []),
+    provider: redactAudioDiagnostics(provider, apiKey ? [apiKey] : []),
+    model: redactAudioDiagnostics(model, apiKey ? [apiKey] : []),
     costUsd: 0,
   });
 }
@@ -966,8 +1053,8 @@ export async function generateMusicWithFal(req: FalMusicRequest): Promise<MusicG
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, apiKey ? [apiKey] : []),
-    model: redactMediaProviderText(model, apiKey ? [apiKey] : []),
+    provider: redactAudioDiagnostics(provider, apiKey ? [apiKey] : []),
+    model: redactAudioDiagnostics(model, apiKey ? [apiKey] : []),
     costUsd: 0,
   });
 }
@@ -1005,8 +1092,8 @@ export async function resumeFalAudioQueue(req: {
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(req.providerId, [apiKey]),
-    model: redactMediaProviderText(req.model, [apiKey]),
+    provider: redactAudioDiagnostics(req.providerId, [apiKey]),
+    model: redactAudioDiagnostics(req.model, [apiKey]),
     costUsd: 0,
   });
 }
@@ -1172,8 +1259,8 @@ export async function generateAudioWithOpenAiCompat(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, apiKey ? [apiKey] : []),
-    model: redactMediaProviderText(model, apiKey ? [apiKey] : []),
+    provider: redactAudioDiagnostics(provider, apiKey ? [apiKey] : []),
+    model: redactAudioDiagnostics(model, apiKey ? [apiKey] : []),
     costUsd: 0,
   };
   return req.kind === "sfx"

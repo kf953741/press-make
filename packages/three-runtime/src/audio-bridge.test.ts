@@ -816,4 +816,119 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
       vi.unstubAllGlobals();
     }
   });
+
+  it("tracks per-cue playback provenance (asset/fallback/muted/blocked), separates loaded vs unlocked, verifies SHA-256 bit-for-bit, and emits fallback warnings", async () => {
+    const { createHash } = await import("node:crypto");
+    const mock = createMockThreeAudioContext("suspended");
+    const hitBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x01, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20]);
+    const expectedHitSha256 = createHash("sha256").update(hitBytes).digest("hex");
+    const bgmBytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x00, 0x00, 0x00]);
+    const expectedBgmSha256 = createHash("sha256").update(bgmBytes).digest("hex");
+    const corruptBytes = new Uint8Array([0xff, 0x00, 0x01, 0x02]); // 0xff triggers mock decode failure
+
+    const fallbackEvents: Array<{ cueId: string; label: string; fallbackReason: string; warningMessage: string }> = [];
+    const fetcher = vi.fn(async (url: string) => {
+      if (url.includes("heavy_hit")) return hitBytes.slice().buffer;
+      if (url.includes("bgm_arena")) return bgmBytes.slice().buffer;
+      if (url.includes("corrupt_slash")) return corruptBytes.slice().buffer;
+      throw new Error("HTTP 404");
+    });
+
+    const audio = createThreeAudioBridge({
+      audioContext: mock.ctx,
+      bgmUrl: "assets/audio/bgm_arena.mp3",
+      sfxUrls: {
+        heavy_hit: "assets/audio/heavy_hit.wav",
+        corrupt_slash: "assets/audio/corrupt_slash.mp3",
+        missing_guard: "assets/audio/missing_guard.mp3",
+      },
+      cueLabels: {
+        heavy_hit: "重击",
+        corrupt_slash: "挥砍",
+        missing_guard: "格挡",
+        bgm: "竞技场配乐",
+      },
+      fetcher,
+      onPlaybackFallback: (event) => {
+        fallbackEvents.push({
+          cueId: event.cueId,
+          label: event.label,
+          fallbackReason: event.fallbackReason,
+          warningMessage: event.warningMessage,
+        });
+      },
+    });
+
+    // Separate loaded vs unlocked before unlock
+    await audio.preload();
+    const preUnlockSnap = audio.getAudioProvenanceSnapshot();
+    expect(preUnlockSnap.unlocked).toBe(false);
+    expect(preUnlockSnap.cues.heavy_hit).toMatchObject({
+      cueId: "heavy_hit",
+      label: "重击",
+      loaded: true,
+      unlocked: false,
+      assetPath: "assets/audio/heavy_hit.wav",
+      assetSha256: expectedHitSha256,
+    });
+    expect(preUnlockSnap.cues.bgm).toMatchObject({
+      cueId: "bgm",
+      loaded: true,
+      unlocked: false,
+      assetPath: "assets/audio/bgm_arena.mp3",
+      assetSha256: expectedBgmSha256,
+    });
+
+    // Corrupt decode & fetch failures emit immediate plain-Chinese warnings
+    expect(fallbackEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          cueId: "corrupt_slash",
+          label: "挥砍",
+          fallbackReason: "asset_decode_failed",
+          warningMessage: "本局的「挥砍」音效读取失败，暂用内置音效。",
+        }),
+        expect.objectContaining({
+          cueId: "missing_guard",
+          label: "格挡",
+          fallbackReason: "asset_fetch_failed",
+          warningMessage: "本局的「格挡」音效读取失败，暂用内置音效。",
+        }),
+      ]),
+    );
+
+    // Playing while suspended records "blocked"
+    audio.playSfx("heavy_hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.heavy_hit?.source).toBe("blocked");
+
+    // Unlock and play verified asset -> source becomes "asset" with bit-exact SHA-256
+    await audio.unlock();
+    audio.playSfx("heavy_hit");
+    expect(audio.getAudioProvenanceSnapshot().unlocked).toBe(true);
+    expect(audio.getAudioProvenanceSnapshot().cues.heavy_hit).toMatchObject({
+      source: "asset",
+      loaded: true,
+      unlocked: true,
+      assetSha256: expectedHitSha256,
+      assetPlayCount: 1,
+    });
+
+    // Playing a cue whose external decode failed falls back visibly to synth and reports source="fallback"
+    audio.playSfx("corrupt_slash");
+    expect(audio.getAudioProvenanceSnapshot().cues.corrupt_slash).toMatchObject({
+      source: "fallback",
+      loaded: false,
+      fallbackReason: "asset_decode_failed",
+      warningMessage: "本局的「挥砍」音效读取失败，暂用内置音效。",
+    });
+    expect(audio.getAudioProvenanceSnapshot().anyFallbackTriggered).toBe(true);
+    expect(audio.getAudioProvenanceSnapshot().warnings.length).toBeGreaterThanOrEqual(2);
+
+    // Muted playback records source="muted"
+    audio.setMuted(true);
+    audio.playSfx("heavy_hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.heavy_hit?.source).toBe("muted");
+
+    audio.dispose();
+  });
 });

@@ -4,8 +4,11 @@ import {
   MODEL3D_HERO_POLYCOUNT,
   MODEL3D_STANDARD_POLYCOUNT,
   MediaOperationIdSchema,
+  scrubCredentialPatterns,
+  scrubMediaProviderText,
   type AudioPresetId,
   type GlbRuntimeProfile,
+  type MediaCapabilitiesStatus,
   type MediaOperationKind,
   type Model3dAssetTier,
 } from "@pressmake/protocol";
@@ -13,6 +16,7 @@ import { decodeMediaModelRef } from "../ai-config.js";
 import { formatBytes, makeTurnToken } from "../state.js";
 import type {
   StudioProjectSnapshot,
+  WorkbenchAudioAssetOutcome,
   WorkbenchMediaJobReadyNotice,
   WorkshopAssetWriteRequest,
   WorkshopAssetWriteResult,
@@ -33,12 +37,14 @@ import {
   normalizeWorkshopRelPath,
 } from "./studio3d-models.js";
 import {
+  formatAudioDuration,
   mediaCacheKey,
   mediaOperationStatus,
   isVisualSlotKind,
   type AssetsWorkshopContext,
   type AssetsWorkshopLocalState,
   type AudioStageItem,
+  type AudioStageProvenance,
   type Studio3dActiveModel,
 } from "./types.js";
 
@@ -46,6 +52,192 @@ export const OPEN_3D_AI_GENERATOR_EVENT = "pressmake:open-3d-ai-generator";
 export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_AI3D_TARGET_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const HERO_AI3D_TARGET_POLYCOUNT = MODEL3D_HERO_POLYCOUNT;
+
+const PROCEDURAL_PROVIDER_ID = "pressmake-procedural";
+
+const WORKSHOP_AUDIO_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  elevenlabs: "ElevenLabs",
+  minimax: "MiniMax 音频",
+  fal: "fal.ai 音效与音乐",
+  "pressmake-procedural": "内置音频",
+};
+
+type ExtendedAudioOutcome = WorkbenchAudioAssetOutcome & {
+  provenance?: AudioStageProvenance & {
+    actualSource?: "external" | "built-in";
+    actualProvider?: string;
+    actualModel?: string;
+    requestedProvider?: string;
+    state?: "verified" | "pending" | "unknown_outcome" | "failed" | "fallback_preview";
+    reasonCode?: string;
+    userNotice?: string;
+    originExternalProvider?: string;
+    originExternalOperationId?: string;
+  };
+  userNotice?: string;
+  reasonCode?: string;
+  canOfferBuiltinPreview?: boolean;
+};
+
+export interface WorkshopResolvedAudioIntent {
+  readonly providerId?: string;
+  readonly model?: string;
+  readonly providerName: string;
+  readonly isExternal: boolean;
+  readonly isUnavailable: boolean;
+  readonly unavailableNotice?: string;
+}
+
+export function resolveWorkshopAudioProviderName(
+  providerId: string | undefined,
+  caps?: Pick<MediaCapabilitiesStatus, "providers">,
+): string {
+  const clean = providerId?.trim() || "";
+  if (!clean) return "外部音频服务商";
+  if (clean === PROCEDURAL_PROVIDER_ID) return "内置音频";
+  const fromCaps = caps?.providers.find((p) => p.id === clean)?.displayName?.trim();
+  if (fromCaps) return fromCaps;
+  return WORKSHOP_AUDIO_PROVIDER_LABELS[clean] ?? clean;
+}
+
+export function sanitizeWorkshopAudioText(text: string): string {
+  return scrubCredentialPatterns(scrubMediaProviderText(text))
+    .replace(/([?&](?:token|access_token|api_key|apikey|key|secret|sig|signature|auth|credential|xi-api-key)=)[^&\s"'<>)}\]]+/gi, "$1[REDACTED_SECRET]")
+    .replace(/(\b(?:xi-api-key|x-api-key|authorization|proxy-authorization|api[_-]?key)["']?\s*[:=]\s*["']?(?:(?:Bearer|Key|Basic)\s+)?)[^\s,"';}\]>]+/gi, "$1[REDACTED_SECRET]")
+    .replace(/(\b(?:Bearer|Key)\s+)(?:\[REDACTED_SECRET\]|[A-Za-z0-9._~+/=-]{4,})/gi, "$1[REDACTED_SECRET]")
+    .replace(/\b(?:(?:sk|tsk|msy)[_-]|xi_|xi-(?!api-key\b))[A-Za-z0-9._-]{6,}\b/gi, "[REDACTED_SECRET]");
+}
+
+export function formatWorkshopAudioNoticeCopy(params: {
+  kind: "sfx" | "music";
+  outcome: "completed" | "pending" | "unknown_outcome" | "failed";
+  providerId?: string;
+  providerName?: string;
+  model?: string;
+  durationSec?: number;
+  userNotice?: string;
+  originExternalProviderName?: string;
+}): string {
+  if (params.userNotice?.trim()) {
+    return sanitizeWorkshopAudioText(params.userNotice.trim());
+  }
+  const capLabel = params.kind === "music" ? "音乐" : "音效";
+  const providerName = sanitizeWorkshopAudioText(
+    params.providerName?.trim() || resolveWorkshopAudioProviderName(params.providerId),
+  );
+  const isBuiltin = params.providerId === PROCEDURAL_PROVIDER_ID;
+  if (params.outcome === "failed" && isBuiltin) {
+    return `内置${capLabel}生成失败，请重试。`;
+  }
+  if (params.outcome === "completed") {
+    if (isBuiltin) {
+      return params.originExternalProviderName
+        ? `内置试听 · 原 ${sanitizeWorkshopAudioText(params.originExternalProviderName)} 任务未完成`
+        : "内置音频";
+    }
+    const parts = [`${providerName} · 已生成`];
+    if (params.durationSec !== undefined && Number.isFinite(params.durationSec) && params.durationSec > 0) {
+      parts.push(formatAudioDuration(params.durationSec));
+    }
+    if (params.model?.trim()) parts.push(sanitizeWorkshopAudioText(params.model.trim()));
+    return parts.join(" · ");
+  }
+  if (params.outcome === "pending") {
+    if (isBuiltin) return `正在生成内置试听${capLabel}。`;
+    return `${providerName} 已收到请求。可在音频任务中查看进度。`;
+  }
+  if (params.outcome === "unknown_outcome") {
+    return `${providerName} 任务状态暂无法确认。请先查看原任务结果。`;
+  }
+  return `${providerName} ${capLabel}暂不可用。请检查服务商连接，或选择「试用内置${capLabel}」。`;
+}
+
+/**
+ * Resolves explicit Workshop audio intent independently for SFX and BGM so initial
+ * Workshop generation always passes explicit provider/model intent rather than omitting provider.
+ */
+export function resolveWorkshopAudioIntent(
+  caps: MediaCapabilitiesStatus,
+  kind: "sfx" | "music",
+): WorkshopResolvedAudioIntent {
+  const configured = caps.configuredDefaults[kind];
+  if (configured) {
+    const providerName = resolveWorkshopAudioProviderName(configured.providerId, caps);
+    const isExternal = configured.providerId !== PROCEDURAL_PROVIDER_ID;
+    const provider = caps.providers.find((entry) => entry.id === configured.providerId);
+    const usable = Boolean(
+      provider &&
+        provider.enabled &&
+        provider.capabilities.includes(kind) &&
+        (!isExternal || provider.connected),
+    );
+    return {
+      providerId: configured.providerId,
+      ...(configured.modelId ? { model: configured.modelId } : {}),
+      providerName,
+      isExternal,
+      isUnavailable: !usable,
+      ...(!usable
+        ? {
+            unavailableNotice: formatWorkshopAudioNoticeCopy({
+              kind,
+              outcome: "failed",
+              providerId: configured.providerId,
+              providerName,
+            }),
+          }
+        : {}),
+    };
+  }
+
+  const resolved = caps.resolvedDefaults[kind];
+  if (resolved) {
+    const isExternal = resolved.providerId !== PROCEDURAL_PROVIDER_ID && resolved.protocol !== "procedural-wav";
+    return {
+      providerId: resolved.providerId,
+      model: resolved.modelId,
+      providerName: isExternal ? resolved.providerName : "内置音频",
+      isExternal,
+      isUnavailable: false,
+    };
+  }
+
+  const brokenCustomOrEnabled = caps.providers.find(
+    (entry) =>
+      entry.id !== PROCEDURAL_PROVIDER_ID &&
+      entry.enabled &&
+      entry.capabilities.includes(kind) &&
+      !entry.connected &&
+      entry.kind === "custom",
+  );
+  if (brokenCustomOrEnabled) {
+    return {
+      providerId: brokenCustomOrEnabled.id,
+      providerName: brokenCustomOrEnabled.displayName,
+      isExternal: true,
+      isUnavailable: true,
+      unavailableNotice: formatWorkshopAudioNoticeCopy({
+        kind,
+        outcome: "failed",
+        providerId: brokenCustomOrEnabled.id,
+        providerName: brokenCustomOrEnabled.displayName,
+      }),
+    };
+  }
+
+  return {
+    providerName: "内置音频",
+    isExternal: false,
+    isUnavailable: false,
+  };
+}
+
+export interface HandleAiAudioOptions {
+  readonly forceBuiltinPreview?: {
+    readonly originExternalProvider: string;
+    readonly originExternalOperationId: string;
+  };
+}
 
 export type AudioRegenSourceMeta = {
   readonly outputPath?: string;
@@ -1122,6 +1314,7 @@ export function createMediaTasksAndAiGenController(
     const projectId = projectState.snapshot?.project.projectId;
     dom.aiAudioOperationId.value = projectId ? readMediaOperationId(projectId, aiAudioKind()) : "";
     dom.aiAudioStatusHint.textContent = "";
+    clearAiAudioIntentBanner();
     dom.aiAudioPreviewBox.classList.add("hidden");
     dom.aiAudioPreviewAudio.pause();
     dom.aiAudioPreviewAudio.removeAttribute("src");
@@ -1129,14 +1322,139 @@ export function createMediaTasksAndAiGenController(
     dom.aiAudioPreviewMeta.textContent = "";
   }
 
+  function ensureAiAudioIntentBanner(): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    const existing = document.getElementById("ai-audio-intent-notice");
+    if (existing) return existing;
+    const parent =
+      document.getElementById("ai-audio-controls-box") ??
+      dom.aiAudioStatusHint.parentElement?.parentElement ??
+      dom.aiAudioStatusHint.parentElement;
+    if (!parent) return null;
+    const banner = document.createElement("div");
+    banner.id = "ai-audio-intent-notice";
+    banner.className = "studio3d-task-row hidden";
+    banner.setAttribute("role", "status");
+    banner.setAttribute("aria-live", "polite");
+    parent.appendChild(banner);
+    return banner;
+  }
+
+  function clearAiAudioIntentBanner(): void {
+    const banner = typeof document !== "undefined" ? document.getElementById("ai-audio-intent-notice") : null;
+    if (!banner) return;
+    banner.replaceChildren();
+    banner.classList.add("hidden");
+  }
+
+  function renderAiAudioIntentBanner(params: {
+    kind: "sfx" | "music";
+    operationId: string;
+    outcome: "pending" | "unknown_outcome" | "failed";
+    providerId: string;
+    providerName: string;
+    message: string;
+    taskLabel: string;
+    canOfferBuiltinPreview: boolean;
+  }): void {
+    const banner = ensureAiAudioIntentBanner();
+    if (!banner) return;
+    banner.replaceChildren();
+    banner.classList.remove("hidden");
+    banner.dataset.audioIntentOutcome = params.outcome;
+    banner.dataset.audioOperationId = params.operationId;
+
+    const info = document.createElement("div");
+    info.className = "studio3d-task-info";
+    const text = document.createElement("span");
+    text.className = "studio3d-task-title";
+    text.textContent = params.message;
+    info.appendChild(text);
+
+    const actions = document.createElement("div");
+    actions.className = "studio3d-task-actions";
+
+    const settingsBtn = document.createElement("button");
+    settingsBtn.type = "button";
+    settingsBtn.className = "outline-btn studio3d-task-btn";
+    settingsBtn.dataset.audioNoticeAction = "check-provider";
+    settingsBtn.textContent = "检查服务商连接";
+    settingsBtn.addEventListener("click", () => {
+      void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+    });
+    actions.appendChild(settingsBtn);
+
+    if (params.outcome === "unknown_outcome" || params.outcome === "pending") {
+      const checkTaskBtn = document.createElement("button");
+      checkTaskBtn.type = "button";
+      checkTaskBtn.className = "outline-btn studio3d-task-btn";
+      checkTaskBtn.dataset.audioNoticeAction = "check-original-task";
+      checkTaskBtn.textContent = "查看原任务结果";
+      checkTaskBtn.addEventListener("click", () => {
+        dom.aiAudioKindSelect.value = params.kind;
+        dom.aiAudioOperationId.value = params.operationId;
+        void handleAiAudio(true, params.taskLabel);
+      });
+      actions.appendChild(checkTaskBtn);
+    }
+
+    if (params.canOfferBuiltinPreview && params.providerId !== PROCEDURAL_PROVIDER_ID) {
+      const capLabel = params.kind === "music" ? "音乐" : "音效";
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "quiet-btn studio3d-task-btn";
+      previewBtn.dataset.audioNoticeAction = "try-builtin-preview";
+      previewBtn.textContent = `试用内置${capLabel}`;
+      previewBtn.addEventListener("click", () => {
+        dom.aiAudioKindSelect.value = params.kind;
+        void handleAiAudio(false, params.taskLabel, {
+          forceBuiltinPreview: {
+            originExternalProvider: params.providerId,
+            originExternalOperationId: params.operationId,
+          },
+        });
+      });
+      actions.appendChild(previewBtn);
+    }
+
+    banner.append(info, actions);
+  }
+
   function showPendingMediaStatus(
     kind: "model3d" | "sfx" | "music",
     operationId: string,
-    result: Parameters<typeof mediaOperationStatus>[0],
+    result: Parameters<typeof mediaOperationStatus>[0] & { provider?: string; canOfferBuiltinPreview?: boolean },
   ): void {
     const notice = localState.mediaNotices.get(kind);
     const status = notice?.operationId === operationId && result.outcome === "pending" ? notice : result;
     const element = kind === "model3d" ? dom.ai3dStatusHint : dom.aiAudioStatusHint;
+    if (kind !== "model3d" && status.outcome !== "completed") {
+      const caps = context.settings.getEffectiveMediaCapabilities();
+      const providerId = "provider" in status && typeof status.provider === "string" ? status.provider : undefined;
+      const providerName = resolveWorkshopAudioProviderName(providerId, caps);
+      const copy = formatWorkshopAudioNoticeCopy({
+        kind,
+        outcome: status.outcome === "pending" ? "pending" : status.outcome === "unknown_outcome" ? "unknown_outcome" : "failed",
+        ...(providerId ? { providerId } : {}),
+        providerName,
+        ...("userNotice" in status && typeof status.userNotice === "string" ? { userNotice: status.userNotice } : {}),
+      });
+      element.textContent = copy;
+      const canOffer =
+        ("canOfferBuiltinPreview" in status ? status.canOfferBuiltinPreview : undefined) ??
+        (providerId !== PROCEDURAL_PROVIDER_ID);
+      renderAiAudioIntentBanner({
+        kind,
+        operationId,
+        outcome: status.outcome === "pending" ? "pending" : status.outcome === "unknown_outcome" ? "unknown_outcome" : "failed",
+        providerId: providerId ?? "external-audio",
+        providerName,
+        message: copy,
+        taskLabel: dom.aiAudioPromptInput.value.trim() || (kind === "music" ? "AI 背景音乐" : "AI 音效"),
+        canOfferBuiltinPreview: Boolean(canOffer),
+      });
+      return;
+    }
     element.textContent = status.outcome === "completed"
       ? (kind === "model3d" ? "新 3D 模型已生成好，点击「放入项目」即可预览" : "新音频已生成好，点击「放入项目」即可试听")
       : mediaOperationStatus(status);
@@ -1168,13 +1486,27 @@ export function createMediaTasksAndAiGenController(
       );
       const fallbackLabel =
         notice.kind === "model3d" ? "新 3D 模型" : notice.kind === "music" ? "新背景音乐" : "新游戏音效";
+      const audioNoticeCopy =
+        notice.kind === "sfx" || notice.kind === "music"
+          ? formatWorkshopAudioNoticeCopy({
+              kind: notice.kind,
+              outcome: notice.outcome,
+              providerId: notice.provider,
+              providerName: resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities()),
+            })
+          : undefined;
       recordMediaTask(snap.project.projectId, {
         operationId: notice.operationId,
         kind: notice.kind,
         label: existingTask?.label ?? fallbackLabel,
         status: nextStatus,
         ...(normalizedOutput ? { outputPath: normalizedOutput } : {}),
-        ...(notice.errorMessage ? { detail: notice.errorMessage } : {}),
+        ...(notice.kind !== "model3d" ? { providerLabel: resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities()) } : {}),
+        ...(audioNoticeCopy
+          ? { detail: audioNoticeCopy }
+          : notice.errorMessage
+            ? { detail: sanitizeWorkshopAudioText(notice.errorMessage) }
+            : {}),
       });
       if (notice.outcome === "completed") {
         void callbacks.refreshWorkspaceMediaSection().then(() => {
@@ -1188,6 +1520,18 @@ export function createMediaTasksAndAiGenController(
             3200,
           );
         });
+      } else if (notice.kind === "sfx" || notice.kind === "music") {
+        const providerName = resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities());
+        renderAiAudioIntentBanner({
+          kind: notice.kind,
+          operationId: notice.operationId,
+          outcome: notice.outcome === "unknown_outcome" ? "unknown_outcome" : "failed",
+          providerId: notice.provider,
+          providerName,
+          message: audioNoticeCopy!,
+          taskLabel: existingTask?.label ?? fallbackLabel,
+          canOfferBuiltinPreview: notice.provider !== PROCEDURAL_PROVIDER_ID,
+        });
       }
     }
     if (
@@ -1199,7 +1543,11 @@ export function createMediaTasksAndAiGenController(
     }
   }
 
-  async function handleAiAudio(resume: boolean, taskLabelOverride?: string): Promise<void> {
+  async function handleAiAudio(
+    resume: boolean,
+    taskLabelOverride?: string,
+    opts?: HandleAiAudioOptions,
+  ): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || projectState.projectSwitching || localState.aiAudioBusy) return;
     const kind = aiAudioKind();
@@ -1209,7 +1557,8 @@ export function createMediaTasksAndAiGenController(
       shell.showToast("当前宿主不支持此音频操作");
       return;
     }
-    const prompt = dom.aiAudioPromptInput.value.trim();
+    const forcePreview = !resume ? opts?.forceBuiltinPreview : undefined;
+    const prompt = dom.aiAudioPromptInput.value.trim() || (forcePreview ? (taskLabelOverride?.trim() || (kind === "music" ? "游戏背景音乐试听" : "游戏音效试听")) : "");
     if (!resume && !prompt) {
       shell.showToast("请先输入音效或音乐提示词");
       return;
@@ -1220,9 +1569,11 @@ export function createMediaTasksAndAiGenController(
       shell.showToast(`时长须为 ${duration.min}–${duration.max} 秒`);
       return;
     }
-    const id = MediaOperationIdSchema.safeParse(
-      resume ? dom.aiAudioOperationId.value : allocateFreshAudioOperationId(dom.aiAudioOperationId.value),
-    );
+    // Separate built-in preview ALWAYS allocates a brand-new operation ID so the original external task is preserved intact.
+    const rawOperationId = resume
+      ? dom.aiAudioOperationId.value
+      : allocateFreshAudioOperationId(forcePreview?.originExternalOperationId ?? dom.aiAudioOperationId.value);
+    const id = MediaOperationIdSchema.safeParse(rawOperationId);
     if (!id.success) {
       shell.showToast("请输入有效的音频任务 ID");
       return;
@@ -1236,87 +1587,208 @@ export function createMediaTasksAndAiGenController(
       await regeneration.resume();
       return;
     }
+    const caps = context.settings.getEffectiveMediaCapabilities();
+    const intent = forcePreview
+      ? {
+          providerId: PROCEDURAL_PROVIDER_ID,
+          model: kind === "music" ? "procedural-bgm" : "procedural-sfx",
+          providerName: "内置音频",
+          isExternal: false,
+          isUnavailable: false,
+        }
+      : resolveWorkshopAudioIntent(caps, kind);
+    const originExternalProviderName = forcePreview
+      ? resolveWorkshopAudioProviderName(forcePreview.originExternalProvider, caps)
+      : undefined;
     const taskLabel = taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效");
     const audioSettings: AudioGenerationSettings | undefined = resume
       ? readProjectMediaTasks(projectId).find((task) => task.kind === kind && task.operationId === operationId)?.audioSettings
-      : { prompt, durationSec, loop: dom.aiAudioLoopCheck.checked };
-    rememberMediaOperationId(projectId, kind, operationId);
-    dom.aiAudioOperationId.value = operationId;
+      : {
+          prompt,
+          durationSec,
+          loop: dom.aiAudioLoopCheck.checked,
+          ...(intent.providerId ? { providerId: intent.providerId } : {}),
+          ...(intent.model ? { model: intent.model } : {}),
+        };
+    if (!forcePreview) {
+      rememberMediaOperationId(projectId, kind, operationId);
+      dom.aiAudioOperationId.value = operationId;
+    }
     localState.mediaNotices.delete(kind);
-    dom.aiAudioPreviewBox.classList.add("hidden");
-    dom.aiAudioPreviewAudio.pause();
-    dom.aiAudioPreviewAudio.removeAttribute("src");
-    dom.aiAudioPreviewAudio.load();
+    if (!forcePreview) {
+      clearAiAudioIntentBanner();
+    }
     setAiAudioBusy(true);
     recordMediaTask(projectId, {
       operationId,
       kind,
-      label: taskLabel,
+      label: forcePreview ? `${taskLabel}（内置试听）` : taskLabel,
       status: "pending",
+      providerLabel: intent.providerName,
       ...(audioSettings ? { audioSettings } : {}),
     });
-    dom.aiAudioStatusHint.textContent = resume ? "正在读取任务结果…" : kind === "music" ? "正在生成 AI 背景音乐…" : "正在生成 AI 音效…";
+    const capLabel = kind === "music" ? "音乐" : "音效";
+    dom.aiAudioStatusHint.textContent = resume
+      ? "正在读取任务结果…"
+      : forcePreview
+        ? `正在生成内置试听${capLabel}。`
+        : kind === "music"
+          ? "正在生成 AI 背景音乐…"
+          : "正在生成 AI 音效…";
     try {
       const loop = dom.aiAudioLoopCheck.checked;
       const session = { projectId, projectSessionId };
       const recovered = resume ? await recover!({ ...session, kind, operationId, waitSeconds: 0 }) : undefined;
-      const res = recovered
+      const res = (recovered
         ? (recovered.kind === kind ? recovered.result : null)
-        : await generate!({ ...session, idempotencyKey: operationId, prompt, durationSec, loop, waitSeconds: 0, ...(kind === "music" ? { instrumental: loop } : {}) });
+        : await generate!({
+            ...session,
+            idempotencyKey: operationId,
+            prompt,
+            durationSec,
+            loop,
+            waitSeconds: 0,
+            ...(intent.providerId ? { providerId: intent.providerId } : {}),
+            ...(intent.model ? { model: intent.model } : {}),
+            ...(kind === "music" ? { instrumental: loop } : {}),
+            ...(forcePreview ? { retainForAdoption: true } : {}),
+          })) as ExtendedAudioOutcome | null;
       if (!isCurrent() || !res) return;
-      const original = audioSettings && { ...audioSettings, providerId: res.provider, model: res.model };
+      const resolvedProviderId = res.provider || intent.providerId;
+      const resolvedModel = res.model || intent.model;
+      const resolvedProviderName = resolveWorkshopAudioProviderName(resolvedProviderId, caps);
+      const original: AudioGenerationSettings | undefined = audioSettings
+        ? {
+            ...audioSettings,
+            ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+          }
+        : undefined;
       if (res.outcome !== "completed") {
+        const noticeCopy = formatWorkshopAudioNoticeCopy({
+          kind,
+          outcome: res.outcome === "pending" ? "pending" : res.outcome === "unknown_outcome" ? "unknown_outcome" : "failed",
+          ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+          providerName: resolvedProviderName,
+          ...(res.userNotice ? { userNotice: res.userNotice } : {}),
+        });
         recordMediaTask(projectId, {
           operationId,
           kind,
           label: taskLabel,
           status: res.outcome === "pending" ? "pending" : "failed",
-          detail: mediaOperationStatus(res),
+          providerLabel: resolvedProviderName,
+          detail: noticeCopy,
           ...(original ? { audioSettings: original } : {}),
         });
-        showPendingMediaStatus(kind, operationId, res);
+        showPendingMediaStatus(kind, operationId, {
+          ...res,
+          ...(resolvedProviderId ? { provider: resolvedProviderId } : {}),
+          userNotice: noticeCopy,
+          canOfferBuiltinPreview: res.canOfferBuiltinPreview ?? (resolvedProviderId !== PROCEDURAL_PROVIDER_ID),
+        });
         return;
+      }
+      if (!forcePreview) {
+        clearAiAudioIntentBanner();
       }
       const aiAudioDataUrl = `data:${res.mediaType};base64,${res.bytesBase64}`;
       dom.aiAudioPreviewAudio.src = aiAudioDataUrl;
       dom.aiAudioPreviewAudio.classList.remove("hidden");
+      const isBuiltinResult = res.provider === PROCEDURAL_PROVIDER_ID || res.provenance?.actualSource === "built-in";
+      const badgeLabel = isBuiltinResult
+        ? forcePreview || res.provenance?.state === "fallback_preview"
+          ? `内置试听 · 原 ${originExternalProviderName ?? resolveWorkshopAudioProviderName(res.provenance?.originExternalProvider, caps)} 任务未完成`
+          : "内置音频"
+        : `${resolvedProviderName} · 已生成`;
       const budget = res.budget ? ` · ${res.budget.kb.toFixed(1)} KB (${res.budget.budgetStatus})` : "";
-      const aiAudioMetaText = `${res.provider} / ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
+      const aiAudioMetaText = `${badgeLabel} · ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
       dom.aiAudioPreviewMeta.textContent = aiAudioMetaText;
       dom.aiAudioPreviewBox.classList.remove("hidden");
-      dom.aiAudioStatusHint.textContent = "音频已就绪";
+      dom.aiAudioStatusHint.textContent = formatWorkshopAudioNoticeCopy({
+        kind,
+        outcome: "completed",
+        providerId: res.provider,
+        providerName: resolvedProviderName,
+        model: res.model,
+        durationSec: res.durationSec,
+        ...(originExternalProviderName ? { originExternalProviderName } : {}),
+      });
+      const provenance: AudioStageProvenance = {
+        capability: kind,
+        requestedProvider: res.provenance?.requestedProvider ?? intent.providerId ?? res.provider,
+        actualProvider: res.provider,
+        actualProviderName: resolvedProviderName,
+        actualModel: res.model,
+        actualSource: isBuiltinResult ? "built-in" : "external",
+        state: isBuiltinResult && (forcePreview || res.provenance?.state === "fallback_preview")
+          ? "fallback_preview"
+          : "verified",
+        ...(res.reasonCode ? { reasonCode: res.reasonCode } : {}),
+        badgeLabel,
+        ...(forcePreview ? {
+          originExternalProvider: forcePreview.originExternalProvider,
+          ...(originExternalProviderName ? { originExternalProviderName } : {}),
+          originExternalOperationId: forcePreview.originExternalOperationId,
+        } : {}),
+      };
       const aiAudioStageItem: AudioStageItem = {
-        key: "mem:ai-audio",
-        title: taskLabel.slice(0, 24) || (kind === "music" ? "AI 背景音乐" : "AI 音效"),
+        key: forcePreview ? `mem:ai-audio-preview:${operationId}` : "mem:ai-audio",
+        title: (taskLabel.slice(0, 24) || (kind === "music" ? "AI 背景音乐" : "AI 音效")),
         operationId,
         dataUrl: aiAudioDataUrl,
         durationSec: res.durationSec,
         meta: aiAudioMetaText,
         sourceKind: "ai-audio",
+        provenance,
       };
       if (original) rememberAudioRegenMeta(localState, operationId, {
-        ...original, sourceKind: "ai-audio", kind,
+        ...original,
+        providerId: res.provider,
+        model: res.model,
+        sourceKind: "ai-audio",
+        kind,
       });
       localState.aiAudioLastPreview = aiAudioStageItem;
       void callbacks.loadAudioIntoWaveformStage(aiAudioStageItem, { autoPlay: false, fallbackAudioEl: dom.aiAudioPreviewAudio });
       recordMediaTask(projectId, {
         operationId,
         kind,
-        label: taskLabel,
+        label: forcePreview ? `${taskLabel}（内置试听）` : taskLabel,
         status: "ready",
-        detail: `${res.durationSec.toFixed(1)}s`,
+        providerLabel: badgeLabel,
+        detail: `${badgeLabel} · ${res.durationSec.toFixed(1)}s`,
         ...(original ? { audioSettings: original } : {}),
       });
-    } catch (err) {
+    } catch {
       if (isCurrent()) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        dom.aiAudioStatusHint.textContent = `音频任务失败：${errMsg}`;
+        const providerId = intent.providerId ?? "external-audio";
+        const providerName = intent.providerName;
+        const noticeCopy = formatWorkshopAudioNoticeCopy({
+          kind,
+          outcome: "failed",
+          providerId,
+          providerName,
+        });
+        dom.aiAudioStatusHint.textContent = noticeCopy;
+        renderAiAudioIntentBanner({
+          kind,
+          operationId,
+          outcome: "failed",
+          providerId,
+          providerName,
+          message: noticeCopy,
+          taskLabel,
+          canOfferBuiltinPreview: providerId !== PROCEDURAL_PROVIDER_ID,
+        });
         recordMediaTask(projectId, {
           operationId,
           kind,
           label: taskLabel,
           status: "failed",
-          detail: errMsg,
+          providerLabel: providerName,
+          detail: noticeCopy,
+          ...(audioSettings ? { audioSettings } : {}),
         });
       }
     } finally {

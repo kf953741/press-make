@@ -37,6 +37,23 @@ export interface Studio3dActiveModel {
   isUnsavedProcedural?: boolean;
 }
 
+export interface AudioStageProvenance {
+  readonly capability?: "sfx" | "music" | "tts" | "procedural";
+  readonly requestedProvider?: string;
+  readonly actualProvider?: string;
+  readonly actualProviderName?: string;
+  readonly actualModel?: string;
+  readonly actualSource?: "external" | "built-in";
+  readonly state?: "verified" | "pending" | "unknown_outcome" | "failed" | "fallback_preview";
+  readonly reasonCode?: string;
+  readonly badgeLabel?: string;
+  readonly userNotice?: string;
+  readonly originExternalProvider?: string;
+  readonly originExternalProviderName?: string;
+  readonly originExternalOperationId?: string;
+  readonly playbackFallbackWarning?: string;
+}
+
 export interface AudioStageItem {
   key: string;
   title: string;
@@ -47,6 +64,7 @@ export interface AudioStageItem {
   bytes?: number;
   durationSec?: number;
   sourceKind: "workspace" | "sfx" | "ai-audio" | "tts";
+  provenance?: AudioStageProvenance;
 }
 
 export type AssetsWorkshopContext = Pick<
@@ -157,14 +175,36 @@ export function formatSlotImageErrorZh(rawMsg: string | undefined, errorCode?: s
   return "未能完成贴图操作，请确认当前版本后重试。";
 }
 
+export function formatAudioStageProvenanceBadge(item: AudioStageItem): string | null {
+  const prov = item.provenance;
+  if (prov?.badgeLabel?.trim()) return prov.badgeLabel.trim();
+  if (prov?.actualSource === "built-in" || prov?.actualProvider === "pressmake-procedural") {
+    if (prov.state === "fallback_preview" || prov.originExternalProviderName || prov.originExternalProvider) {
+      const origin = prov.originExternalProviderName || prov.originExternalProvider || "外部音频";
+      return `内置试听 · 原 ${origin} 任务未完成`;
+    }
+    return "内置音频";
+  }
+  if (prov?.actualSource === "external" && (prov.actualProviderName || prov.actualProvider)) {
+    const providerName = prov.actualProviderName || prov.actualProvider!;
+    return prov.state === "verified" ? `${providerName} · 已生成` : providerName;
+  }
+  if (item.sourceKind === "sfx") return "内置音频";
+  return null;
+}
+
 export function mediaOperationStatus(result: {
   outcome: string;
   errorMessage?: string;
+  userNotice?: string;
   progressPct?: number;
   elapsedMs?: number;
   phase?: "queued" | "generating" | "exporting";
   stageMessage?: string;
 }): string {
+  if (typeof result.userNotice === "string" && result.userNotice.trim()) {
+    return result.userNotice.trim();
+  }
   if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
     return "3D 模型生成服务暂时不可用，请稍后再试，无需重复提交。";
   }

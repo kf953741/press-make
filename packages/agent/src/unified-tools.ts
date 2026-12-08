@@ -12,6 +12,7 @@ import {
 } from "./legacy-compat-quarantine.js";
 import { DEFAULT_OPERATION_REGISTRY } from "./operation-registry.js";
 import { getBuiltinProviderDefinition } from "./provider-registry.js";
+import type { AudioIntentReasonCode } from "./audio-intent-policy.js";
 
 export { DEFAULT_TOOL_SURFACE, LEGACY_TO_UNIFIED_TOOL_MAP, resolveToolSurface, type HostToolSurface };
 
@@ -85,6 +86,9 @@ export type UnifiedAudioProviderInfo = {
   providerId?: string | undefined;
   providerName?: string | undefined;
   protocol?: string | undefined;
+  intentState?: "usable" | "unavailable" | "built-in" | undefined;
+  reasonCode?: AudioIntentReasonCode | undefined;
+  userNotice?: string | undefined;
 };
 
 export type UnifiedToolAvailability = {
@@ -137,7 +141,30 @@ export function isGodotToolEnabled(ctx: Pick<UnifiedToolAvailability, "engineId"
  * single authoritative `DEFAULT_OPERATION_REGISTRY` (zero duplicate schema catalogs!).
  */
 export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
-  return DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(ctx);
+  const specs = DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(ctx);
+  return specs.map((spec) => {
+    if (spec.name !== "pressmake_audio") return spec;
+    const actions = extractRegisteredActionEnum(spec);
+    if (!actions.includes("sfx") && !actions.includes("music")) return spec;
+    const props = (spec.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    const updatedProps = { ...props };
+    if (updatedProps.providerId) {
+      updatedProps.providerId = {
+        ...updatedProps.providerId,
+        description:
+          "Optional explicit audio provider ID. Do NOT pass \"pressmake-procedural\" to bypass a configured or unavailable external audio provider; built-in fallback requires explicit user confirmation.",
+      };
+    }
+    return {
+      ...spec,
+      description:
+        `${spec.description} Policy: never silently downgrade to procedural audio when an external audio provider is configured or fails/times out/is pending; report the failure or pending status to the user instead.`,
+      inputSchema: {
+        ...spec.inputSchema,
+        properties: updatedProps,
+      },
+    };
+  });
 }
 
 function isProceduralAudioProvider(info: UnifiedAudioProviderInfo | null | undefined): boolean {
@@ -184,16 +211,22 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
       lines.push(`- \`pressmake_audio\`: actions = ${actionList} (requires \`outputPath\`).`);
       const hasSfx = actions.includes("sfx");
       const hasMusic = actions.includes("music");
+      const sfxInfo = ctx.audioProviders?.sfx;
+      const musicInfo = ctx.audioProviders?.music;
+      const sfxUnavailable = sfxInfo?.intentState === "unavailable";
+      const musicUnavailable = musicInfo?.intentState === "unavailable";
       const hasExternalSfx =
         hasSfx &&
+        !sfxUnavailable &&
         (ctx.audioProviders === undefined
           ? true
-          : Boolean(ctx.audioProviders.sfx) && !isProceduralAudioProvider(ctx.audioProviders.sfx));
+          : Boolean(sfxInfo) && !isProceduralAudioProvider(sfxInfo));
       const hasExternalMusic =
         hasMusic &&
+        !musicUnavailable &&
         (ctx.audioProviders === undefined
           ? true
-          : Boolean(ctx.audioProviders.music) && !isProceduralAudioProvider(ctx.audioProviders.music));
+          : Boolean(musicInfo) && !isProceduralAudioProvider(musicInfo));
       if (hasExternalSfx || hasExternalMusic) {
         const activeAudioActions = [
           ...(hasExternalMusic ? ["`music`"] : []),
@@ -202,8 +235,12 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
         const providerNames = Array.from(
           new Set(
             [
-              hasExternalMusic ? getBuiltinProviderDefinition(ctx.audioProviders?.music?.providerId ?? "")?.displayName : undefined,
-              hasExternalSfx ? getBuiltinProviderDefinition(ctx.audioProviders?.sfx?.providerId ?? "")?.displayName : undefined,
+              hasExternalMusic
+                ? (musicInfo?.providerName ?? getBuiltinProviderDefinition(musicInfo?.providerId ?? "")?.displayName)
+                : undefined,
+              hasExternalSfx
+                ? (sfxInfo?.providerName ?? getBuiltinProviderDefinition(sfxInfo?.providerId ?? "")?.displayName)
+                : undefined,
             ].filter((name): name is string => Boolean(name)),
           ),
         );
@@ -221,7 +258,23 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
         lines.push(
           `  - 当前已接入外部音效/音乐生成服务${providerNote}。开发游戏时使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}，按返回格式保存至 \`assets/audio/\`${threeBridgeHint}。`,
         );
-      } else {
+        lines.push(
+          "  - 严禁静默降级：若外部音频生成失败、超时或处于等待/待确认状态，禁止自行改用 `procedural` 或 `providerId=\"pressmake-procedural\"` 替代；必须如实回报状态，等待用户检查服务商连接或明确选择「试用内置音效/音乐」。",
+        );
+      }
+      if (sfxUnavailable || musicUnavailable) {
+        const unavailableParts = [
+          ...(sfxUnavailable
+            ? [sfxInfo?.userNotice || `${sfxInfo?.providerName ?? sfxInfo?.providerId ?? "外部音频服务商"} 音效暂不可用。请检查服务商连接，或选择「试用内置音效」。`]
+            : []),
+          ...(musicUnavailable
+            ? [musicInfo?.userNotice || `${musicInfo?.providerName ?? musicInfo?.providerId ?? "外部音频服务商"} 音乐暂不可用。请检查服务商连接，或选择「试用内置音乐」。`]
+            : []),
+        ];
+        lines.push(
+          `  - 外部音频配置当前不可用：${unavailableParts.join(" ")} 严禁擅自调用 \`procedural\` 或 \`providerId="pressmake-procedural"\` 静默替代，必须停止并如实告知用户。`,
+        );
+      } else if (!hasExternalSfx && !hasExternalMusic) {
         const threeFallbackHint =
           ctx.engineId === "three-3d"
             ? "（或通过 `createThreeAudioBridge` + `combatJuice` 内置程序化合成）"

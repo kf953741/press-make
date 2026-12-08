@@ -14,7 +14,12 @@ import {
   type TtsGenerationResult,
 } from "@pressmake/protocol";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
-import { redactMediaProviderText } from "./media-network.js";
+import {
+  classifyAudioHttpStatus,
+  redactAudioDiagnostics,
+  tagAudioProviderError,
+  type AudioIntentReasonCode,
+} from "./audio-intent-policy.js";
 import {
   generateAudioWithOpenAiCompat,
   generateMusicWithFal,
@@ -127,11 +132,23 @@ export interface AudioBudgetSummary {
   recommendation?: string;
 }
 
-function makeRedactedError(message: string, apiKey?: string, cause?: unknown): Error {
-  const safeMsg = redactMediaProviderText(message, apiKey ? [apiKey] : []);
+function makeRedactedError(
+  message: string,
+  apiKey?: string,
+  cause?: unknown,
+  meta?: { reasonCode?: AudioIntentReasonCode; httpStatus?: number; confirmedNotExecuted?: boolean },
+): Error {
+  const safeMsg = redactAudioDiagnostics(message, apiKey ? [apiKey] : []);
   const err = new Error(safeMsg);
-  if (cause instanceof Error && cause.name === "AbortError") {
-    err.name = "AbortError";
+  if (cause instanceof Error && (cause.name === "AbortError" || cause.name === "TimeoutError")) {
+    err.name = cause.name;
+  }
+  if (meta?.reasonCode) {
+    tagAudioProviderError(err, {
+      reasonCode: meta.reasonCode,
+      ...(meta.httpStatus !== undefined ? { httpStatus: meta.httpStatus } : {}),
+      ...(meta.confirmedNotExecuted !== undefined ? { confirmedNotExecuted: meta.confirmedNotExecuted } : {}),
+    });
   }
   return err;
 }
@@ -141,12 +158,32 @@ function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
-export class ElevenLabsPreExecutionError extends Error {}
+export class ElevenLabsPreExecutionError extends Error {
+  audioReasonCode?: AudioIntentReasonCode;
+  httpStatus?: number;
+  confirmedNotExecuted = true;
+}
+
+function makePreExecutionError(
+  message: string,
+  apiKey: string | undefined,
+  reasonCode: AudioIntentReasonCode,
+  httpStatus?: number,
+): ElevenLabsPreExecutionError {
+  const err = new ElevenLabsPreExecutionError(redactAudioDiagnostics(message, apiKey ? [apiKey] : []));
+  err.audioReasonCode = reasonCode;
+  if (httpStatus !== undefined) err.httpStatus = httpStatus;
+  return err;
+}
 
 function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: string; headers: Record<string, string> } {
   const apiKey = rawApiKey?.trim() || "";
   if (!apiKey && !isLoopbackBaseUrl(baseUrl)) {
-    throw new ElevenLabsPreExecutionError("ElevenLabs API key (xi-api-key) is required for non-loopback endpoints");
+    throw makePreExecutionError(
+      "ElevenLabs API key (xi-api-key) is required for non-loopback endpoints",
+      apiKey,
+      "credentials_missing",
+    );
   }
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -159,7 +196,7 @@ function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: 
 }
 
 function extractElevenLabsErrorDetail(rawBody: string, parsed: unknown, apiKey: string): string {
-  const safe = (text: string) => redactMediaProviderText(text.trim(), [apiKey]).slice(0, 400);
+  const safe = (text: string) => redactAudioDiagnostics(text.trim(), [apiKey]).slice(0, 400);
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
     const detail = rec.detail;
@@ -200,6 +237,9 @@ function extractElevenLabsErrorDetail(rawBody: string, parsed: unknown, apiKey: 
   return trimmed ? safe(trimmed) : "empty response body";
 }
 
+const DISALLOWED_AUDIO_MIME_RE =
+  /^\s*(?:text\/|application\/(?:json|xml|xhtml\+xml|javascript|html)|image\/|video\/)/i;
+
 async function requestElevenLabsAudio(params: {
   operation: string;
   provider: string;
@@ -207,24 +247,28 @@ async function requestElevenLabsAudio(params: {
   path: string;
   apiKey?: string;
   body: Record<string, unknown>;
+  allowExtendedAudioFormats?: boolean;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<{
   bytesBase64: string;
-  mediaType: "audio/wav" | "audio/mpeg";
+  mediaType: AudioAssetMediaType;
   sampleRate: number;
   durationSec: number;
 }> {
   const rawApiKey = params.apiKey?.trim() || "";
   if (params.signal?.aborted) {
-    throw makeRedactedError(`${params.operation} aborted`, rawApiKey, params.signal.reason);
+    throw makeRedactedError(`${params.operation} aborted`, rawApiKey, params.signal.reason, {
+      reasonCode: "timeout",
+      confirmedNotExecuted: false,
+    });
   }
   let baseUrl: string;
   try {
     baseUrl = normalizeAudioBaseUrl(params.baseUrl?.trim() || DEFAULT_ELEVENLABS_BASE_URL, "ElevenLabs", rawApiKey);
   } catch (error) {
-    throw new ElevenLabsPreExecutionError((error as Error).message);
+    throw makePreExecutionError((error as Error).message, rawApiKey, "validation_failed");
   }
   const { apiKey, headers } = buildElevenLabsHeaders(baseUrl, rawApiKey);
   const signal = combineSignal(params.signal, params.timeoutMs ?? DEFAULT_ELEVENLABS_TIMEOUT_MS);
@@ -239,13 +283,24 @@ async function requestElevenLabsAudio(params: {
       signal,
     }, configuredAudioLoopbackOrigin(baseUrl), params.fetchImpl);
   } catch (err) {
+    const isTimeout =
+      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+      signal.aborted;
     const msg = err instanceof Error ? err.message : String(err);
-    throw makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, apiKey, err);
+    throw makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, apiKey, err, {
+      reasonCode: isTimeout ? "timeout" : "network_error",
+      confirmedNotExecuted: false,
+    });
   }
 
   if ((response.status >= 300 && response.status < 400) || response.redirected) {
     cancelAudioBody(response);
-    throw new Error(`${params.operation} refused an API redirect (HTTP ${response.status})`);
+    throw makeRedactedError(
+      `${params.operation} refused an API redirect (HTTP ${response.status})`,
+      apiKey,
+      undefined,
+      { reasonCode: "network_error", httpStatus: response.status, confirmedNotExecuted: false },
+    );
   }
   if (!response.ok) {
     const rawText = await readBoundedAudioBody(response, { maxBytes: 64 * 1024, signal, label: params.operation })
@@ -257,19 +312,57 @@ async function requestElevenLabsAudio(params: {
       parsed = null;
     }
     const detail = extractElevenLabsErrorDetail(rawText, parsed, apiKey);
-    const message = redactMediaProviderText(
-      `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`, [apiKey],
+    const classified = classifyAudioHttpStatus(response.status);
+    const message = redactAudioDiagnostics(
+      `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`,
+      [apiKey],
     );
-    if ([400, 401, 403, 422].includes(response.status)) throw new ElevenLabsPreExecutionError(message);
-    throw new Error(message);
+    if (classified.confirmedNotExecuted) {
+      throw makePreExecutionError(message, apiKey, classified.reasonCode, response.status);
+    }
+    throw makeRedactedError(message, apiKey, undefined, {
+      reasonCode: classified.reasonCode,
+      httpStatus: response.status,
+      confirmedNotExecuted: false,
+    });
   }
 
-  const audioBytes = await readBoundedAudioBody(response, { maxBytes: MAX_MEDIA_FILE_BYTES, signal, label: params.operation });
+  const contentType = (response.headers.get("content-type") ?? "").trim();
+  if (contentType && DISALLOWED_AUDIO_MIME_RE.test(contentType)) {
+    cancelAudioBody(response);
+    throw makeRedactedError(
+      `${params.operation} (${params.provider}) returned invalid binary audio payload (expected audio/*, got content-type="${contentType}")`,
+      apiKey,
+      undefined,
+      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
+    );
+  }
+
+  let audioBytes: Buffer;
+  try {
+    audioBytes = await readBoundedAudioBody(response, { maxBytes: MAX_MEDIA_FILE_BYTES, signal, label: params.operation });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isSize = /exceeds maximum allowed limit/i.test(msg);
+    const isTimeout = (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) || signal.aborted;
+    throw makeRedactedError(msg, apiKey, err, {
+      reasonCode: isSize ? "invalid_payload" : isTimeout ? "timeout" : "network_error",
+      confirmedNotExecuted: false,
+    });
+  }
   if (audioBytes.byteLength === 0) {
-    throw makeRedactedError(params.operation + " returned empty audio body", apiKey);
+    throw makeRedactedError(params.operation + " returned empty audio body", apiKey, undefined, {
+      reasonCode: "invalid_payload",
+      confirmedNotExecuted: false,
+    });
   }
   const info = probeAudioAsset(audioBytes);
-  if (info?.mediaType === "audio/mpeg" || info?.mediaType === "audio/wav") {
+  const formatAllowed = info
+    ? params.allowExtendedAudioFormats
+      ? true
+      : info.mediaType === "audio/mpeg" || info.mediaType === "audio/wav"
+    : false;
+  if (info && formatAllowed && Number.isFinite(info.durationSec) && info.durationSec > 0) {
     return {
       bytesBase64: audioBytes.toString("base64"),
       mediaType: info.mediaType,
@@ -278,10 +371,12 @@ async function requestElevenLabsAudio(params: {
     };
   }
 
-  const contentType = (response.headers.get("content-type") ?? "").trim() || "unknown";
+  const safeContentType = contentType || "unknown";
   throw makeRedactedError(
-    `${params.operation} (${params.provider}) returned invalid binary audio payload (expected MP3 or WAV header, got content-type="${contentType}")`,
+    `${params.operation} (${params.provider}) returned invalid binary audio payload (expected MP3, WAV, Ogg, FLAC, or M4A with positive duration, got content-type="${safeContentType}")`,
     apiKey,
+    undefined,
+    { reasonCode: "invalid_payload", confirmedNotExecuted: false },
   );
 }
 
@@ -294,7 +389,7 @@ export async function generateTtsWithElevenLabs(
   const apiKey = req.apiKey?.trim() || "";
   const text = req.text?.trim() ?? "";
   if (!text) {
-    throw makeRedactedError("ElevenLabs TTS text must not be empty", apiKey);
+    throw makePreExecutionError("ElevenLabs TTS text must not be empty", apiKey, "validation_failed");
   }
   const provider = req.providerId?.trim() || "elevenlabs";
   const modelId = req.model?.trim() || DEFAULT_ELEVENLABS_TTS_MODEL;
@@ -327,9 +422,9 @@ export async function generateTtsWithElevenLabs(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, [apiKey]),
-    model: redactMediaProviderText(modelId, [apiKey]),
-    voice: redactMediaProviderText(voice, [apiKey]),
+    provider: redactAudioDiagnostics(provider, [apiKey]),
+    model: redactAudioDiagnostics(modelId, [apiKey]),
+    voice: redactAudioDiagnostics(voice, [apiKey]),
     costUsd: 0,
   });
 }
@@ -343,13 +438,13 @@ export async function generateSfxWithElevenLabs(
   const apiKey = req.apiKey?.trim() || "";
   const prompt = req.prompt?.trim() ?? "";
   if (!prompt) {
-    throw makeRedactedError("ElevenLabs SFX prompt must not be empty", apiKey);
+    throw makePreExecutionError("ElevenLabs SFX prompt must not be empty", apiKey, "validation_failed");
   }
   if (req.durationSec !== undefined && (!Number.isFinite(req.durationSec) || req.durationSec < 0.5 || req.durationSec > 30)) {
-    throw makeRedactedError("ElevenLabs SFX durationSec must be between 0.5 and 30 seconds", apiKey);
+    throw makePreExecutionError("ElevenLabs SFX durationSec must be between 0.5 and 30 seconds", apiKey, "validation_failed");
   }
   if (req.promptInfluence !== undefined && (!Number.isFinite(req.promptInfluence) || req.promptInfluence < 0 || req.promptInfluence > 1)) {
-    throw makeRedactedError("ElevenLabs SFX promptInfluence must be between 0 and 1", apiKey);
+    throw makePreExecutionError("ElevenLabs SFX promptInfluence must be between 0 and 1", apiKey, "validation_failed");
   }
 
   const provider = req.providerId?.trim() || "elevenlabs";
@@ -368,6 +463,7 @@ export async function generateSfxWithElevenLabs(
     provider,
     ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
     path: "/sound-generation",
+    allowExtendedAudioFormats: true,
     ...(apiKey ? { apiKey } : {}),
     body,
     ...(req.signal ? { signal: req.signal } : {}),
@@ -380,8 +476,8 @@ export async function generateSfxWithElevenLabs(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, [apiKey]),
-    model: redactMediaProviderText(modelId, [apiKey]),
+    provider: redactAudioDiagnostics(provider, [apiKey]),
+    model: redactAudioDiagnostics(modelId, [apiKey]),
     costUsd: 0,
   });
 }
@@ -395,10 +491,10 @@ export async function generateMusicWithElevenLabs(
   const apiKey = req.apiKey?.trim() || "";
   const prompt = req.prompt?.trim() ?? "";
   if (!prompt) {
-    throw makeRedactedError("ElevenLabs Music prompt must not be empty", apiKey);
+    throw makePreExecutionError("ElevenLabs Music prompt must not be empty", apiKey, "validation_failed");
   }
   if (req.durationSec !== undefined && (!Number.isFinite(req.durationSec) || req.durationSec < 3 || req.durationSec > 600)) {
-    throw makeRedactedError("ElevenLabs Music durationSec must be between 3 and 600 seconds", apiKey);
+    throw makePreExecutionError("ElevenLabs Music durationSec must be between 3 and 600 seconds", apiKey, "validation_failed");
   }
 
   const provider = req.providerId?.trim() || "elevenlabs";
@@ -416,6 +512,7 @@ export async function generateMusicWithElevenLabs(
     provider,
     ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
     path: "/music",
+    allowExtendedAudioFormats: true,
     ...(apiKey ? { apiKey } : {}),
     body,
     ...(req.signal ? { signal: req.signal } : {}),
@@ -428,8 +525,8 @@ export async function generateMusicWithElevenLabs(
     mediaType: audio.mediaType,
     sampleRate: audio.sampleRate,
     durationSec: audio.durationSec,
-    provider: redactMediaProviderText(provider, [apiKey]),
-    model: redactMediaProviderText(modelId, [apiKey]),
+    provider: redactAudioDiagnostics(provider, [apiKey]),
+    model: redactAudioDiagnostics(modelId, [apiKey]),
     costUsd: 0,
   });
 }

@@ -10,9 +10,13 @@ import {
   formatUnifiedToolGuidance,
   getAcpAgentProfile,
   isLoopbackBaseUrl,
+  redactAudioDiagnostics,
   redactSecrets,
   redactSessionSnapshot,
+  resolveAudioIntentPolicy,
   resolveMediaCapabilitiesStatus,
+  type AudioIntentDecision,
+  type UnifiedAudioProviderInfo,
   type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
 import {
@@ -26,6 +30,11 @@ import {
   type RuntimeEvent,
 } from "@pressmake/protocol";
 import type { DesktopMediaExecutor } from "./media-execution.js";
+import {
+  projectAudioIntentNotice,
+  projectAudioNoticeToRuntimeEvent,
+  type AudioIntentNotice,
+} from "./audio-intent-notice.js";
 import {
   detectManagedCloudGateway,
   findCachedByokModelMetadata,
@@ -103,6 +112,32 @@ export async function runDesktopAgentTurn(
       });
     }
   };
+  const emittedAudioNoticeKeys = new Set<string>();
+  const latestAudioNoticeByTool = new Map<string, AudioIntentNotice>();
+
+  const projectAudioOutcomeToTurn = (
+    capability: "sfx" | "music",
+    outcome: Awaited<ReturnType<DesktopMediaExecutor["generateAudioWithSettings"]>>,
+  ) => {
+    if (!outcome.provenance) return;
+    const notice = projectAudioIntentNotice({
+      receipt: outcome.provenance,
+      ...(outcome.canOfferBuiltinPreview !== undefined
+        ? { canOfferBuiltinPreview: outcome.canOfferBuiltinPreview }
+        : {}),
+      secrets: allSecrets,
+    });
+    latestAudioNoticeByTool.set(capability === "music" ? "pressmake_generate_music" : "pressmake_generate_sfx", notice);
+    latestAudioNoticeByTool.set("pressmake_audio", notice);
+    if (
+      (notice.state === "failed" || notice.state === "unknown_outcome" || notice.state === "pending") &&
+      !emittedAudioNoticeKeys.has(notice.dedupeKey)
+    ) {
+      emittedAudioNoticeKeys.add(notice.dedupeKey);
+      safeOnEvent(projectAudioNoticeToRuntimeEvent(notice, params.request.attemptId, allSecrets));
+    }
+  };
+
   const safeOnEvent = (ev: RuntimeEvent) => {
     if (ev.type === "assistant_delta") {
       lastDeltaAttemptId = ev.attemptId;
@@ -112,13 +147,78 @@ export async function runDesktopAgentTurn(
       }
       return;
     }
+    let nextEvent = redactRuntimeEvent(ev, allSecrets);
+    if (nextEvent.type === "tool_finished") {
+      const isAudioTool =
+        nextEvent.toolName === "pressmake_audio" ||
+        nextEvent.toolName === "pressmake_generate_sfx" ||
+        nextEvent.toolName === "pressmake_generate_music";
+      const attachedNotice = isAudioTool ? latestAudioNoticeByTool.get(nextEvent.toolName) : undefined;
+      if (attachedNotice && !nextEvent.callId.startsWith("audio-notice:")) {
+        const safeNoticeMsg = redactAudioDiagnostics(attachedNotice.message, allSecrets).slice(0, 240);
+        nextEvent = {
+          ...nextEvent,
+          summary: safeNoticeMsg,
+          ...(!nextEvent.ok ? { errorMessage: safeNoticeMsg } : {}),
+        };
+        latestAudioNoticeByTool.delete(nextEvent.toolName);
+      } else {
+        nextEvent = {
+          ...nextEvent,
+          ...(nextEvent.summary ? { summary: redactAudioDiagnostics(nextEvent.summary, allSecrets).slice(0, 240) } : {}),
+          ...(nextEvent.errorMessage ? { errorMessage: redactAudioDiagnostics(nextEvent.errorMessage, allSecrets) } : {}),
+        };
+      }
+    }
     // Tool events can occur between two fragments of the same assistant credential.
-    onEvent(redactRuntimeEvent(ev, allSecrets));
+    onEvent(nextEvent);
   };
 
   try {
-    const configuredProviders = await host.listAiCredentialIds();
-    const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    let configuredProviders: string[] = [];
+    let credentialsUnreadable = false;
+    try {
+      configuredProviders = await host.listAiCredentialIds();
+    } catch {
+      credentialsUnreadable = true;
+      configuredProviders = [];
+    }
+    const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders, credentialsUnreadable });
+    const sfxIntent = resolveAudioIntentPolicy({
+      capability: "sfx",
+      settings,
+      capabilities: mediaCaps,
+      credentialsUnreadable,
+      caller: "agent",
+      scope: { projectId: params.project.projectId, ...(token ? { sessionId: token } : {}) },
+    });
+    const musicIntent = resolveAudioIntentPolicy({
+      capability: "music",
+      settings,
+      capabilities: mediaCaps,
+      credentialsUnreadable,
+      caller: "agent",
+      scope: { projectId: params.project.projectId, ...(token ? { sessionId: token } : {}) },
+    });
+    const toUnifiedAudioInfo = (decision: AudioIntentDecision): UnifiedAudioProviderInfo =>
+      decision.allowed
+        ? {
+            providerId: decision.provider.id,
+            providerName: decision.provider.displayName,
+            protocol: decision.protocol,
+            intentState: decision.source === "external" ? "usable" : "built-in",
+          }
+        : {
+            providerId: decision.requestedProvider,
+            providerName: decision.requestedProviderName,
+            intentState: "unavailable",
+            reasonCode: decision.reasonCode,
+            userNotice: decision.userNotice,
+          };
+    // Keep SFX/Music callbacks wired whenever usable OR an external intent is retained/unavailable
+    // so capability filtering never drops audio status or forces silent procedural fallback.
+    const wireSfxCallback = mediaCaps.sfxAvailable || !sfxIntent.allowed;
+    const wireMusicCallback = mediaCaps.musicAvailable || !musicIntent.allowed;
 
     const noticeScope = params.request.attemptId;
     const hostToolCallbacks: UnifiedHostToolCallbacks = {
@@ -191,16 +291,19 @@ export async function runDesktopAgentTurn(
               ),
           }
         : {}),
-      ...(mediaCaps.sfxAvailable
+      ...(wireSfxCallback
         ? {
-            generateSfx: (args) =>
-              mediaExecutor.generateAudioWithSettings(
+            generateSfx: async (args) => {
+              const outcome = await mediaExecutor.generateAudioWithSettings(
                 "sfx",
                 settings,
                 {
                   projectId: params.project.projectId,
                   prompt: args.prompt,
                   idempotencyKey: args.operationId,
+                  caller: "agent",
+                  ...(token ? { sessionId: token } : {}),
+                  attemptId: params.request.attemptId,
                   ...(args.providerId ? { providerId: args.providerId } : {}),
                   ...(args.model ? { model: args.model } : {}),
                   ...(args.durationSec !== undefined ? { durationSec: args.durationSec } : {}),
@@ -214,19 +317,25 @@ export async function runDesktopAgentTurn(
                   ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
                   noticeScope,
                 },
-              ),
+              );
+              projectAudioOutcomeToTurn("sfx", outcome);
+              return outcome;
+            },
           }
         : {}),
-      ...(mediaCaps.musicAvailable
+      ...(wireMusicCallback
         ? {
-            generateMusic: (args) =>
-              mediaExecutor.generateAudioWithSettings(
+            generateMusic: async (args) => {
+              const outcome = await mediaExecutor.generateAudioWithSettings(
                 "music",
                 settings,
                 {
                   projectId: params.project.projectId,
                   prompt: args.prompt,
                   idempotencyKey: args.operationId,
+                  caller: "agent",
+                  ...(token ? { sessionId: token } : {}),
+                  attemptId: params.request.attemptId,
                   ...(args.providerId ? { providerId: args.providerId } : {}),
                   ...(args.model ? { model: args.model } : {}),
                   ...(args.durationSec !== undefined ? { durationSec: args.durationSec } : {}),
@@ -239,7 +348,10 @@ export async function runDesktopAgentTurn(
                   ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
                   noticeScope,
                 },
-              ),
+              );
+              projectAudioOutcomeToTurn("music", outcome);
+              return outcome;
+            },
           }
         : {}),
       ...(mediaCaps.model3dAvailable
@@ -281,18 +393,8 @@ export async function runDesktopAgentTurn(
             engineId: params.project.engineId,
             toolSurface,
             audioProviders: {
-              sfx: mediaCaps.resolvedDefaults.sfx
-                ? {
-                    providerId: mediaCaps.resolvedDefaults.sfx.providerId,
-                    protocol: mediaCaps.resolvedDefaults.sfx.protocol,
-                  }
-                : null,
-              music: mediaCaps.resolvedDefaults.music
-                ? {
-                    providerId: mediaCaps.resolvedDefaults.music.providerId,
-                    protocol: mediaCaps.resolvedDefaults.music.protocol,
-                  }
-                : null,
+              sfx: toUnifiedAudioInfo(sfxIntent),
+              music: toUnifiedAudioInfo(musicIntent),
             },
             callbacks: effectiveHostToolCallbacks,
           })

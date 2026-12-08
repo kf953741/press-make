@@ -41,6 +41,64 @@ function createFastRng(initialSeed: number): LcgRng {
   };
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexBytes(input: ArrayBuffer | Uint8Array): string {
+  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const len = data.length;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const paddedLen = ((len + 9 + 63) >> 6) << 6;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[len] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15]! >>> 7) | (w[i - 15]! << 25)) ^ ((w[i - 15]! >>> 18) | (w[i - 15]! << 14)) ^ (w[i - 15]! >>> 3);
+      const s1 = ((w[i - 2]! >>> 17) | (w[i - 2]! << 15)) ^ ((w[i - 2]! >>> 19) | (w[i - 2]! << 13)) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Public Types                                                              */
 /* -------------------------------------------------------------------------- */
@@ -88,6 +146,58 @@ export type ThreeAudioBridgeFetcher = (
   signal: AbortSignal,
 ) => Promise<ArrayBuffer | { readonly ok: boolean; readonly status?: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 
+export type ThreeAudioCuePlaybackSource = "asset" | "fallback" | "muted" | "blocked";
+
+export type ThreeAudioFallbackReason =
+  | "asset_fetch_failed"
+  | "asset_decode_failed"
+  | "asset_empty"
+  | "asset_not_loaded"
+  | "asset_unconfigured"
+  | "buffer_play_failed"
+  | "autoplay_blocked"
+  | "muted";
+
+export interface ThreeAudioCueProvenance {
+  readonly cueId: string;
+  readonly label: string;
+  readonly kind: "sfx" | "bgm";
+  readonly source: ThreeAudioCuePlaybackSource;
+  readonly assetPath?: string;
+  readonly assetSha256?: string;
+  readonly loaded: boolean;
+  readonly unlocked: boolean;
+  readonly fallbackReason?: ThreeAudioFallbackReason;
+  readonly warningMessage?: string;
+  readonly playCount: number;
+  readonly assetPlayCount: number;
+  readonly fallbackPlayCount: number;
+}
+
+export interface ThreeAudioPlaybackFallbackEvent {
+  readonly cueId: string;
+  readonly label: string;
+  readonly kind: "sfx" | "bgm";
+  readonly source: "fallback" | "blocked" | "muted";
+  readonly assetPath?: string;
+  readonly assetSha256?: string;
+  readonly fallbackReason: ThreeAudioFallbackReason;
+  readonly warningMessage: string;
+  readonly loaded: boolean;
+  readonly unlocked: boolean;
+  readonly timestampMs: number;
+}
+
+export interface ThreeAudioProvenanceSnapshot {
+  readonly unlocked: boolean;
+  readonly muted: boolean;
+  readonly contextState: AudioContextState | "unavailable";
+  readonly allConfiguredAssetsLoaded: boolean;
+  readonly anyFallbackTriggered: boolean;
+  readonly cues: Readonly<Record<string, ThreeAudioCueProvenance>>;
+  readonly warnings: readonly ThreeAudioPlaybackFallbackEvent[];
+}
+
 export interface ThreeAudioBridgeOptions {
   /** Optional looping background music URL (e.g. `"assets/audio/bgm-arena.mp3"`). */
   readonly bgmUrl?: string | null;
@@ -105,6 +215,14 @@ export interface ThreeAudioBridgeOptions {
   readonly duckDurationSec?: number;
   /** Optional map of cue ID -> audio URL (e.g. `{ hit: "assets/audio/sfx-hit.mp3" }`). */
   readonly sfxUrls?: Readonly<Record<string, string>>;
+  /** Optional human-readable labels per cue ID (e.g. `{ heavy_skill: "重击", bgm: "背景音乐" }`). */
+  readonly cueLabels?: Readonly<Record<string, string>>;
+  /** Optional expected manifest SHA-256 digests per cue ID (including `"bgm"`). */
+  readonly cueAssetDigests?: Readonly<Record<string, string>>;
+  /** Optional expected SHA-256 digest for the BGM asset. */
+  readonly bgmAssetSha256?: string;
+  /** Optional listener invoked immediately whenever runtime audio fails to decode or falls back to synth. */
+  readonly onPlaybackFallback?: (event: ThreeAudioPlaybackFallbackEvent) => void;
   /** Optional procedural fallback synth (e.g. `combatJuice.audio`) used when a cue is loading/missing/failed. */
   readonly fallbackSynth?: ThreeAudioBridgeFallbackSynth | null;
   /** Maximum concurrent one-shot SFX + built-in synth voices (default `16`). */
@@ -177,6 +295,8 @@ export interface ThreeAudioBridge {
   setSfxVolume(volume: number): void;
   setMasterVolume(volume: number): void;
   getAudioTelemetry(): ThreeAudioBridgeTelemetry;
+  getAudioProvenanceSnapshot(): ThreeAudioProvenanceSnapshot;
+  onPlaybackFallback(listener: (event: ThreeAudioPlaybackFallbackEvent) => void): () => void;
   getStats(): ThreeAudioBridgeStats;
   reset(seed?: number): void;
   dispose(): void;
@@ -262,20 +382,61 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+const DEFAULT_AUDIO_CUE_LABELS: Readonly<Record<string, string>> = {
+  hit: "命中",
+  heavy_skill: "重击",
+  swing: "挥击",
+  kill_announce: "终结",
+  bgm: "背景音乐",
+};
+
+export function formatThreeAudioPlaybackFallbackWarning(cueLabel: string): string {
+  const clean = cueLabel.trim() || "音频";
+  return `本局的「${clean}」音效读取失败，暂用内置音效。`;
+}
+
+class AudioDecodeStageError extends Error {
+  constructor(readonly reason: ThreeAudioFallbackReason, message: string) {
+    super(message);
+    this.name = "AudioDecodeStageError";
+  }
+}
+
 async function decodeAudioAsset(
   audio: ThreeAudioContextLike,
   url: string,
   signal: AbortSignal,
   fetcher?: ThreeAudioBridgeFetcher,
-): Promise<AudioBuffer> {
+): Promise<{ buffer: AudioBuffer; sha256: string }> {
   signal.throwIfAborted();
-  const res = await untilAborted(fetcher ? fetcher(url, signal) : fetch(url, { signal }), signal);
+  let res: ArrayBuffer | { readonly ok: boolean; readonly status?: number; arrayBuffer(): Promise<ArrayBuffer> };
+  try {
+    res = await untilAborted(fetcher ? fetcher(url, signal) : fetch(url, { signal }), signal);
+  } catch (err) {
+    if (signal.aborted) throw err;
+    throw new AudioDecodeStageError("asset_fetch_failed", "Audio asset fetch failed");
+  }
   signal.throwIfAborted();
-  if (!(res instanceof ArrayBuffer) && !res.ok) throw new Error("Audio asset fetch failed");
-  const raw = res instanceof ArrayBuffer ? res : await untilAborted(res.arrayBuffer(), signal);
+  if (!(res instanceof ArrayBuffer) && !res.ok) {
+    throw new AudioDecodeStageError("asset_fetch_failed", "Audio asset fetch failed");
+  }
+  let raw: ArrayBuffer;
+  try {
+    raw = res instanceof ArrayBuffer ? res : await untilAborted(res.arrayBuffer(), signal);
+  } catch (err) {
+    if (signal.aborted) throw err;
+    throw new AudioDecodeStageError("asset_fetch_failed", "Audio asset body read failed");
+  }
   signal.throwIfAborted();
-  if (raw.byteLength === 0) throw new Error("Empty audio asset");
-  return untilAborted(decodeAudioBuffer(audio, raw), signal);
+  if (raw.byteLength === 0) throw new AudioDecodeStageError("asset_empty", "Empty audio asset");
+  const sha256 = sha256HexBytes(raw);
+  try {
+    const buffer = await untilAborted(decodeAudioBuffer(audio, raw), signal);
+    return { buffer, sha256 };
+  } catch (err) {
+    if (signal.aborted) throw err;
+    throw new AudioDecodeStageError("asset_decode_failed", "Audio asset decode failed");
+  }
 }
 
 function isContextClosed(audio: ThreeAudioContextLike): boolean {
@@ -355,6 +516,113 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   let bgmDuckUntilTime = 0;
   const activeVoices: ActiveVoiceRecord[] = [];
   const lastCueTime = new Map<string, number>();
+
+  // Per-cue playback provenance state
+  interface MutableCueProvenance {
+    readonly cueId: string;
+    readonly label: string;
+    readonly kind: "sfx" | "bgm";
+    assetPath?: string;
+    assetSha256?: string;
+    loaded: boolean;
+    loadErrorReason?: ThreeAudioFallbackReason;
+    lastOutcome?: ThreeAudioCuePlaybackSource;
+    fallbackReason?: ThreeAudioFallbackReason;
+    warningMessage?: string;
+    playCount: number;
+    assetPlayCount: number;
+    fallbackPlayCount: number;
+  }
+
+  const cueLabels = options.cueLabels ?? {};
+  const cueAssetDigests = options.cueAssetDigests ?? {};
+  const fallbackListeners = new Set<(event: ThreeAudioPlaybackFallbackEvent) => void>();
+  if (options.onPlaybackFallback) {
+    fallbackListeners.add(options.onPlaybackFallback);
+  }
+  const fallbackWarnings: ThreeAudioPlaybackFallbackEvent[] = [];
+  const emittedWarningKeys = new Set<string>();
+  const cueProvenanceMap = new Map<string, MutableCueProvenance>();
+
+  function resolveCueLabel(cueId: string): string {
+    return cueLabels[cueId]?.trim() || DEFAULT_AUDIO_CUE_LABELS[cueId] || cueId;
+  }
+
+  function getOrCreateCueProvenance(
+    cueId: string,
+    kind: "sfx" | "bgm",
+    assetPath?: string,
+  ): MutableCueProvenance {
+    const existing = cueProvenanceMap.get(cueId);
+    if (existing) {
+      if (assetPath !== undefined) existing.assetPath = assetPath;
+      return existing;
+    }
+    const configuredDigest =
+      kind === "bgm"
+        ? (options.bgmAssetSha256?.trim() || cueAssetDigests.bgm?.trim() || undefined)
+        : cueAssetDigests[cueId]?.trim() || undefined;
+    const created: MutableCueProvenance = {
+      cueId,
+      label: resolveCueLabel(cueId),
+      kind,
+      ...(assetPath ? { assetPath } : {}),
+      ...(configuredDigest ? { assetSha256: configuredDigest.toLowerCase() } : {}),
+      loaded: false,
+      playCount: 0,
+      assetPlayCount: 0,
+      fallbackPlayCount: 0,
+    };
+    cueProvenanceMap.set(cueId, created);
+    return created;
+  }
+
+  if (bgmUrl) {
+    getOrCreateCueProvenance("bgm", "bgm", bgmUrl);
+  }
+  for (const [cueId, url] of sfxUrlMap.entries()) {
+    getOrCreateCueProvenance(cueId, "sfx", url);
+  }
+
+  function isAudioUnlockedNow(): boolean {
+    return !disposed && wantsAudio && (ctx?.state === "running" || isFallbackUnlocked());
+  }
+
+  function emitPlaybackFallback(
+    record: MutableCueProvenance,
+    reason: ThreeAudioFallbackReason,
+    source: "fallback" | "blocked" | "muted" = "fallback",
+  ): void {
+    const warningMessage = formatThreeAudioPlaybackFallbackWarning(record.label);
+    record.fallbackReason = reason;
+    record.warningMessage = warningMessage;
+    const dedupeKey = `${record.cueId}::${source}::${reason}`;
+    const event: ThreeAudioPlaybackFallbackEvent = {
+      cueId: record.cueId,
+      label: record.label,
+      kind: record.kind,
+      source,
+      ...(record.assetPath ? { assetPath: record.assetPath } : {}),
+      ...(record.assetSha256 ? { assetSha256: record.assetSha256 } : {}),
+      fallbackReason: reason,
+      warningMessage,
+      loaded: record.loaded,
+      unlocked: isAudioUnlockedNow(),
+      timestampMs: Date.now(),
+    };
+    if (!emittedWarningKeys.has(dedupeKey)) {
+      emittedWarningKeys.add(dedupeKey);
+      fallbackWarnings.push(event);
+      if (fallbackWarnings.length > 64) fallbackWarnings.shift();
+    }
+    for (const listener of fallbackListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate caller callback failures from audio playback resilience.
+      }
+    }
+  }
 
   // Telemetry & stats state
   let cueCount = 0;
@@ -552,6 +820,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       src.start(now);
       bgmDuckUntilTime = 0;
       resetQuietUntilAudioTime = 0;
+      const bgmRec = getOrCreateCueProvenance("bgm", "bgm", bgmUrl ?? undefined);
+      bgmRec.loaded = true;
+      bgmRec.lastOutcome = "asset";
+      delete bgmRec.fallbackReason;
+      delete bgmRec.warningMessage;
+      bgmRec.playCount += 1;
+      bgmRec.assetPlayCount += 1;
       return true;
     } catch {
       stopBgmSource();
@@ -598,14 +873,26 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     if (bgmLoad) return bgmLoad.promise;
     const controller = new AbortController();
     const url = bgmUrl;
+    const bgmRec = getOrCreateCueProvenance("bgm", "bgm", url);
     const promise = (async () => {
       try {
         const decoded = await decodeAudioAsset(audio, url, controller.signal, options.fetcher);
         if (controller.signal.aborted || disposed || isContextClosed(audio)) return;
-        bgmBuffer = decoded;
+        bgmBuffer = decoded.buffer;
+        bgmRec.loaded = true;
+        bgmRec.assetSha256 = decoded.sha256;
+        delete bgmRec.loadErrorReason;
         if (ctx === audio) startBgmInternal();
-      } catch {
-        if (!disposed && !controller.signal.aborted) bgmFailed = true;
+      } catch (err) {
+        if (!disposed && !controller.signal.aborted) {
+          bgmFailed = true;
+          const reason: ThreeAudioFallbackReason =
+            err instanceof AudioDecodeStageError ? err.reason : "asset_decode_failed";
+          bgmRec.loaded = false;
+          bgmRec.loadErrorReason = reason;
+          bgmRec.lastOutcome = "fallback";
+          emitPlaybackFallback(bgmRec, reason, "fallback");
+        }
       } finally {
         if (!controller.signal.aborted) bgmLoad = null;
       }
@@ -618,13 +905,25 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     if (sfxBuffers.has(cueId) || failedSfx.has(cueId)) return Promise.resolve();
     const inflight = sfxLoadPromises.get(cueId);
     if (inflight) return inflight;
+    const rec = getOrCreateCueProvenance(cueId, "sfx", url);
     const p = (async () => {
       try {
         const decoded = await decodeAudioAsset(audio, url, sfxLoadController.signal, options.fetcher);
         if (disposed || isContextClosed(audio)) return;
-        sfxBuffers.set(cueId, decoded);
-      } catch {
-        if (!disposed) failedSfx.add(cueId);
+        sfxBuffers.set(cueId, decoded.buffer);
+        rec.loaded = true;
+        rec.assetSha256 = decoded.sha256;
+        delete rec.loadErrorReason;
+      } catch (err) {
+        if (!disposed) {
+          failedSfx.add(cueId);
+          const reason: ThreeAudioFallbackReason =
+            err instanceof AudioDecodeStageError ? err.reason : "asset_decode_failed";
+          rec.loaded = false;
+          rec.loadErrorReason = reason;
+          rec.lastOutcome = "fallback";
+          emitPlaybackFallback(rec, reason, "fallback");
+        }
       } finally {
         sfxLoadPromises.delete(cueId);
       }
@@ -924,13 +1223,24 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
     cueCount += 1;
     lastCue = normalizedCue;
+    const rec = getOrCreateCueProvenance(normalizedCue, "sfx", sfxUrlMap.get(normalizedCue));
 
     const volumeScale = clamp(finiteOr(opts.volume, 1.0), 0, 2.0);
-    if (muted || !wantsAudio || volumeScale === 0) return false;
+    if (muted || !wantsAudio || volumeScale === 0) {
+      if (muted) {
+        rec.lastOutcome = "muted";
+        rec.fallbackReason = "muted";
+      }
+      return false;
+    }
 
     const audio = ctx;
     const bridgeRunning = Boolean(audio && audio.state === "running");
-    if (!bridgeRunning && !isFallbackUnlocked()) return false;
+    if (!bridgeRunning && !isFallbackUnlocked()) {
+      rec.lastOutcome = "blocked";
+      rec.fallbackReason = "autoplay_blocked";
+      return false;
+    }
 
     const now = bridgeRunning && audio && Number.isFinite(audio.currentTime) ? audio.currentTime : NaN;
     if (minCueIntervalSec > 0 && Number.isFinite(now)) {
@@ -946,20 +1256,35 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
     // 1. Decoded AudioBuffer fast path
     const decoded = sfxBuffers.get(normalizedCue);
+    let bufferPlayFailed = false;
     if (decoded && bridgeRunning && audio) {
       if (playDecodedBuffer(audio, decoded, volumeScale, pitch)) {
         playedCount += 1;
         bufferPlayedCount += 1;
+        rec.loaded = true;
+        rec.lastOutcome = "asset";
+        delete rec.fallbackReason;
+        delete rec.warningMessage;
+        rec.playCount += 1;
+        rec.assetPlayCount += 1;
         resetQuietUntilAudioTime = 0;
         applyBgmDuck(opts);
         return true;
       }
+      bufferPlayFailed = true;
     } else if (bridgeRunning && audio && sfxUrlMap.has(normalizedCue) && !failedSfx.has(normalizedCue)) {
       // Opportunistically kick off lazy decode if preload wasn't triggered yet
       void loadSfxAsset(audio, normalizedCue, sfxUrlMap.get(normalizedCue)!);
     }
 
     // 2. Seamless fallback path (external fallbackSynth -> built-in lightweight synth)
+    const fallbackReason: ThreeAudioFallbackReason = bufferPlayFailed
+      ? "buffer_play_failed"
+      : rec.loadErrorReason
+        ? rec.loadErrorReason
+        : sfxUrlMap.has(normalizedCue)
+          ? "asset_not_loaded"
+          : "asset_unconfigured";
     const fallbackCue = resolveFallbackCombatCue(normalizedCue, opts.fallbackCue);
     if (fallbackSynth) {
       try {
@@ -981,6 +1306,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
           }
           playedCount += 1;
           fallbackPlayedCount += 1;
+          rec.lastOutcome = "fallback";
+          rec.playCount += 1;
+          rec.fallbackPlayCount += 1;
+          emitPlaybackFallback(rec, fallbackReason, "fallback");
           resetQuietUntilAudioTime = 0;
           applyBgmDuck(opts);
           return true;
@@ -995,6 +1324,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       if (playBuiltinSynth(audio, fallbackCue, clamp(volumeScale, 0.1, 1.5), pitch)) {
         playedCount += 1;
         fallbackPlayedCount += 1;
+        rec.lastOutcome = "fallback";
+        rec.playCount += 1;
+        rec.fallbackPlayCount += 1;
+        emitPlaybackFallback(rec, fallbackReason, "fallback");
         resetQuietUntilAudioTime = 0;
         applyBgmDuck(opts);
         return true;
@@ -1021,6 +1354,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         bgmLoad = null;
         bgmBuffer = null;
         bgmUrl = nextUrl;
+        const bgmRec = getOrCreateCueProvenance("bgm", "bgm", nextUrl);
+        bgmRec.loaded = false;
+        delete bgmRec.assetSha256;
+        delete bgmRec.loadErrorReason;
       }
       bgmFailed = false;
       return startBgm(opts);
@@ -1165,6 +1502,68 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       };
     },
 
+    getAudioProvenanceSnapshot(): ThreeAudioProvenanceSnapshot {
+      const audio = ctx;
+      const unlocked = isAudioUnlockedNow();
+      const contextState: AudioContextState | "unavailable" =
+        audio?.state ?? readFallbackTelemetry()?.audioContextState ?? "unavailable";
+      const cues: Record<string, ThreeAudioCueProvenance> = {};
+      for (const [cueId, rec] of cueProvenanceMap.entries()) {
+        const loaded = rec.kind === "bgm" ? bgmBuffer !== null : sfxBuffers.has(cueId);
+        let source: ThreeAudioCuePlaybackSource;
+        let fallbackReason: ThreeAudioFallbackReason | undefined = rec.fallbackReason ?? rec.loadErrorReason;
+        if (muted) {
+          source = "muted";
+          fallbackReason = "muted";
+        } else if (rec.loadErrorReason || rec.fallbackPlayCount > 0 || rec.lastOutcome === "fallback") {
+          source = "fallback";
+          fallbackReason = rec.fallbackReason ?? rec.loadErrorReason ?? "asset_not_loaded";
+        } else if (!unlocked) {
+          source = "blocked";
+          fallbackReason = "autoplay_blocked";
+        } else if (loaded) {
+          source = "asset";
+          fallbackReason = undefined;
+        } else {
+          source = "fallback";
+          fallbackReason = rec.assetPath ? "asset_not_loaded" : "asset_unconfigured";
+        }
+        cues[cueId] = {
+          cueId: rec.cueId,
+          label: rec.label,
+          kind: rec.kind,
+          source,
+          ...(rec.assetPath ? { assetPath: rec.assetPath } : {}),
+          ...(rec.assetSha256 ? { assetSha256: rec.assetSha256 } : {}),
+          loaded,
+          unlocked,
+          ...(fallbackReason ? { fallbackReason } : {}),
+          ...(rec.warningMessage && source === "fallback" ? { warningMessage: rec.warningMessage } : {}),
+          playCount: rec.playCount,
+          assetPlayCount: rec.assetPlayCount,
+          fallbackPlayCount: rec.fallbackPlayCount,
+        };
+      }
+      const allSfxLoaded = [...sfxUrlMap.keys()].every((cueId) => sfxBuffers.has(cueId));
+      const allConfiguredAssetsLoaded = (bgmUrl ? bgmBuffer !== null : true) && allSfxLoaded;
+      return {
+        unlocked,
+        muted,
+        contextState,
+        allConfiguredAssetsLoaded,
+        anyFallbackTriggered: fallbackPlayedCount > 0 || bgmFailed || failedSfx.size > 0 || fallbackWarnings.length > 0,
+        cues,
+        warnings: [...fallbackWarnings],
+      };
+    },
+
+    onPlaybackFallback(listener: (event: ThreeAudioPlaybackFallbackEvent) => void): () => void {
+      fallbackListeners.add(listener);
+      return () => {
+        fallbackListeners.delete(listener);
+      };
+    },
+
     getStats(): ThreeAudioBridgeStats {
       const audio = ctx;
       const unlocked = !disposed && wantsAudio && (audio?.state === "running" || isFallbackUnlocked());
@@ -1224,6 +1623,18 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       fallbackCueBaseline = currentFallbackCues;
       fallbackCuesTriggeredByBridge = 0;
       lastSeenFallbackCueCount = currentFallbackCues;
+      fallbackWarnings.length = 0;
+      emittedWarningKeys.clear();
+      for (const rec of cueProvenanceMap.values()) {
+        rec.playCount = 0;
+        rec.assetPlayCount = 0;
+        rec.fallbackPlayCount = 0;
+        if (!rec.loadErrorReason) {
+          delete rec.lastOutcome;
+          delete rec.fallbackReason;
+          delete rec.warningMessage;
+        }
+      }
     },
 
     dispose(): void {
@@ -1257,6 +1668,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       peakDelta = 0;
       previousPeak = 0;
       lastRms = 0;
+      fallbackListeners.clear();
+      fallbackWarnings.length = 0;
+      emittedWarningKeys.clear();
+      cueProvenanceMap.clear();
       if (ctx && ownsContext) {
         try {
           void ctx.close().catch(() => {});

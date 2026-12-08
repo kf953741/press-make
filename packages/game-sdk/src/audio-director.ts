@@ -107,6 +107,39 @@ export interface AudioFetchLike {
 
 /* ---------- Public API ---------- */
 
+export type AudioDirectorCueSource = "asset" | "fallback" | "muted" | "blocked";
+
+export interface AudioDirectorCueProvenance {
+  readonly cueId: string;
+  readonly label: string;
+  readonly source: AudioDirectorCueSource;
+  readonly assetPath?: string;
+  readonly loaded: boolean;
+  readonly unlocked: boolean;
+  readonly fallbackReason?: string;
+  readonly warningMessage?: string;
+}
+
+export interface AudioDirectorPlaybackFallbackEvent {
+  readonly cueId: string;
+  readonly label: string;
+  readonly source: "fallback";
+  readonly assetPath?: string;
+  readonly fallbackReason: string;
+  readonly warningMessage: string;
+  readonly loaded: boolean;
+  readonly unlocked: boolean;
+}
+
+export interface AudioDirectorProvenanceSnapshot {
+  readonly unlocked: boolean;
+  readonly muted: boolean;
+  readonly contextState: string;
+  readonly anyFallbackTriggered: boolean;
+  readonly cues: Readonly<Record<string, AudioDirectorCueProvenance>>;
+  readonly warnings: readonly AudioDirectorPlaybackFallbackEvent[];
+}
+
 export interface AudioDirectorOptions {
   /** Borrow a context (e.g. a shared engine context). `null` forces silent mode. */
   context?: AudioContextLike | null;
@@ -123,6 +156,8 @@ export interface AudioDirectorOptions {
   autoDuckOnVoiceDb?: number | false;
   random?: () => number;
   fetch?: AudioFetchLike;
+  cueLabels?: Readonly<Record<string, string>>;
+  onPlaybackFallback?: (event: AudioDirectorPlaybackFallbackEvent) => void;
 }
 
 export interface RegisterBufferOptions {
@@ -196,6 +231,8 @@ export interface AudioDirector {
   isMuted(): boolean;
   stopAll(): void;
   getAudioMetrics(): AudioMetrics;
+  getAudioProvenanceSnapshot(): AudioDirectorProvenanceSnapshot;
+  onPlaybackFallback(listener: (event: AudioDirectorPlaybackFallbackEvent) => void): () => void;
   dispose(): Promise<void>;
 }
 
@@ -292,6 +329,44 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
   let duckReleaseEnd = 0;
   let graph: Graph | null | undefined;
   let noiseBuffer: AudioBufferLike | null = null;
+  const cueLabels = options.cueLabels ?? {};
+  const fallbackListeners = new Set<(event: AudioDirectorPlaybackFallbackEvent) => void>();
+  if (options.onPlaybackFallback) fallbackListeners.add(options.onPlaybackFallback);
+  const cueMeta = new Map<string, { assetPath?: string; loaded: boolean; failedReason?: string; lastSource?: AudioDirectorCueSource; warningMessage?: string }>();
+  const fallbackWarnings: AudioDirectorPlaybackFallbackEvent[] = [];
+
+  const labelForCue = (id: string): string => cueLabels[id]?.trim() || id;
+  const emitFallback = (cueId: string, fallbackReason: string, assetPath?: string) => {
+    const label = labelForCue(cueId);
+    const warningMessage = `本局的「${label}」音效读取失败，暂用内置音效。`;
+    const prev = cueMeta.get(cueId) ?? { loaded: false };
+    cueMeta.set(cueId, {
+      ...prev,
+      ...(assetPath ? { assetPath } : {}),
+      failedReason: fallbackReason,
+      lastSource: "fallback",
+      warningMessage,
+    });
+    const event: AudioDirectorPlaybackFallbackEvent = {
+      cueId,
+      label,
+      source: "fallback",
+      ...(assetPath ?? prev.assetPath ? { assetPath: assetPath ?? prev.assetPath } : {}),
+      fallbackReason,
+      warningMessage,
+      loaded: clips.has(cueId),
+      unlocked: unlocked && graph?.ctx.state === "running",
+    };
+    fallbackWarnings.push(event);
+    if (fallbackWarnings.length > 64) fallbackWarnings.shift();
+    for (const listener of fallbackListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore callback errors
+      }
+    }
+  };
 
   const createContext = (): AudioContextLike | null => {
     if (options.context !== undefined) return options.context;
@@ -623,21 +698,43 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
         loop: opts.loop === true,
         lastIndex: -1,
       });
+      const prev = cueMeta.get(key);
+      cueMeta.set(key, { ...(prev ?? {}), loaded: true });
     },
 
     async loadUrl(id, url, opts) {
+      const key = String(id).trim();
+      const prev = cueMeta.get(key);
+      cueMeta.set(key, { ...(prev ?? {}), assetPath: url, loaded: clips.has(key) });
       const g = ensureGraph();
-      if (!g) return false;
+      if (!g) {
+        emitFallback(key, "audio_unavailable", url);
+        return false;
+      }
       const fetcher = options.fetch ?? (globalThis as { fetch?: AudioFetchLike }).fetch;
-      if (typeof fetcher !== "function") return false;
+      if (typeof fetcher !== "function") {
+        emitFallback(key, "fetch_unavailable", url);
+        return false;
+      }
       try {
         const res = await fetcher(url);
-        if (!res.ok) return false;
-        const decoded = await g.ctx.decodeAudioData(await res.arrayBuffer());
+        if (!res.ok) {
+          emitFallback(key, "asset_fetch_failed", url);
+          return false;
+        }
+        const raw = await res.arrayBuffer();
+        if (raw.byteLength === 0) {
+          emitFallback(key, "asset_empty", url);
+          return false;
+        }
+        const decoded = await g.ctx.decodeAudioData(raw);
         if (disposed) return false;
-        api.registerBuffer(id, decoded, opts);
+        api.registerBuffer(key, decoded, opts);
+        const cur = cueMeta.get(key);
+        cueMeta.set(key, { ...(cur ?? {}), assetPath: url, loaded: true });
         return true;
       } catch {
+        emitFallback(key, "asset_decode_failed", url);
         return false;
       }
     },
@@ -650,16 +747,27 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       const clip = clips.get(id);
       if (!clip) {
         if (isSynthCue(id)) {
-          return api.playSynthCue(id, 0.6, {
+          const handle = api.playSynthCue(id, 0.6, {
             ...(opts.bus !== undefined ? { bus: opts.bus } : {}),
             ...(opts.gainDb !== undefined ? { gainDb: opts.gainDb } : {}),
             ...(opts.pitchJitter !== undefined ? { pitchJitter: opts.pitchJitter } : {}),
           });
+          if (handle) {
+            const meta = cueMeta.get(id);
+            emitFallback(id, meta?.failedReason ?? "asset_not_loaded", meta?.assetPath);
+          }
+          return handle;
         }
         return null;
       }
       const g = ensureGraph();
       if (!g) return null;
+      const meta = cueMeta.get(id);
+      cueMeta.set(id, {
+        ...(meta ?? {}),
+        loaded: true,
+        lastSource: muted ? "muted" : (unlocked && g.ctx.state === "running") ? "asset" : "blocked",
+      });
       const bus = opts.bus !== undefined && isBus(opts.bus) ? opts.bus : clip.bus;
       let index = 0;
       if (clip.buffers.length > 1) {
@@ -695,6 +803,13 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       const rate = jitterRate(clamp(finiteOr(opts.pitchJitter, 0.4), 0, 12));
       const handle = startVoice(g, `synth:${cue}`, bus, finiteOr(opts.gainDb, 0), synthRecipe(g, cue, k, rate));
       if (handle) synthCueCount++;
+      const existing = cueMeta.get(cue);
+      cueMeta.set(cue, {
+        ...(existing ?? {}),
+        loaded: existing?.loaded ?? false,
+        lastSource: muted ? "muted" : (unlocked && g.ctx.state === "running") ? "fallback" : "blocked",
+        failedReason: existing?.failedReason ?? "synth_fallback",
+      });
       return handle;
     },
 
@@ -788,6 +903,59 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       };
     },
 
+    getAudioProvenanceSnapshot() {
+      const g = graph;
+      const isUnlocked = unlocked && g?.ctx.state === "running";
+      const cues: Record<string, AudioDirectorCueProvenance> = {};
+      const ids = new Set<string>([...clips.keys(), ...cueMeta.keys()]);
+      for (const id of ids) {
+        const meta = cueMeta.get(id);
+        const loaded = clips.has(id);
+        let source: AudioDirectorCueSource;
+        let fallbackReason = meta?.failedReason;
+        if (muted) {
+          source = "muted";
+          fallbackReason = "muted";
+        } else if (meta?.lastSource === "fallback" || meta?.failedReason) {
+          source = "fallback";
+        } else if (!isUnlocked) {
+          source = "blocked";
+          fallbackReason = "autoplay_blocked";
+        } else if (loaded) {
+          source = "asset";
+          fallbackReason = undefined;
+        } else {
+          source = "fallback";
+          fallbackReason = "asset_not_loaded";
+        }
+        cues[id] = {
+          cueId: id,
+          label: labelForCue(id),
+          source,
+          ...(meta?.assetPath ? { assetPath: meta.assetPath } : {}),
+          loaded,
+          unlocked: Boolean(isUnlocked),
+          ...(fallbackReason ? { fallbackReason } : {}),
+          ...(meta?.warningMessage && source === "fallback" ? { warningMessage: meta.warningMessage } : {}),
+        };
+      }
+      return {
+        unlocked: Boolean(isUnlocked),
+        muted,
+        contextState: g ? g.ctx.state : disposed ? "closed" : "unavailable",
+        anyFallbackTriggered: fallbackWarnings.length > 0 || synthCueCount > 0,
+        cues,
+        warnings: [...fallbackWarnings],
+      };
+    },
+
+    onPlaybackFallback(listener) {
+      fallbackListeners.add(listener);
+      return () => {
+        fallbackListeners.delete(listener);
+      };
+    },
+
     async dispose() {
       if (disposed) return;
       api.stopAll();
@@ -795,6 +963,9 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       disposed = true;
       graph = null;
       clips.clear();
+      cueMeta.clear();
+      fallbackWarnings.length = 0;
+      fallbackListeners.clear();
       noiseBuffer = null;
       if (g) {
         for (const node of [...Object.values(g.buses), g.musicDuck, g.master, g.limiter]) {
