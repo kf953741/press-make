@@ -756,4 +756,45 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       await cache.dispose();
     }
   }, 60_000);
+
+  it("keeps a replacement receipt when a concurrent reader finishes verifying the old corrupt entry", async () => {
+    const root = await makeTempDir("pm-cache-concurrent-corruption-");
+    const workspace = path.join(root, "work");
+    const engine = new Three3DEngineAdapter();
+    await engine.scaffold(workspace, "blank", "Concurrent cache validation");
+    const build = vi.spyOn(engine, "validateAndBuild");
+    const cache = new CompilationReceiptCache();
+    const limits = { timeoutMs: 60_000 };
+    let startChecking!: () => void;
+    let finishChecking!: () => void;
+    const checking = new Promise<void>((resolve) => { startChecking = resolve; });
+    const resume = new Promise<void>((resolve) => { finishChecking = resolve; });
+    const verify = vi.mocked(verifyBuiltArtifactOnDisk);
+    const actual = await vi.importActual<typeof import("@pressmake/protocol/node")>("@pressmake/protocol/node");
+    try {
+      const cold = await cache.buildWithReceipt(engine, workspace, path.join(root, "cold"), limits);
+      const cachedDir = build.mock.calls[0]![1];
+      await writeFile(path.join(cachedDir, cold.artifact.manifest.entry), "corrupt cached output");
+      verify.mockImplementationOnce(async (artifact, signal) => {
+        startChecking();
+        await resume;
+        return actual.verifyBuiltArtifactOnDisk(artifact, signal);
+      });
+
+      const slow = cache.buildWithReceipt(engine, workspace, path.join(root, "slow"), limits);
+      await checking;
+      const replacement = await cache.buildWithReceipt(engine, workspace, path.join(root, "replacement"), limits);
+      finishChecking();
+      const result = await slow;
+
+      expect(replacement.cacheHit).toBe(false);
+      expect(result.cacheHit).toBe(true);
+      expect(result.artifact.artifactDigestHex).toBe(replacement.artifact.artifactDigestHex);
+      expect(build).toHaveBeenCalledTimes(2);
+      await expect(access(cachedDir)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      finishChecking();
+      await cache.dispose();
+    }
+  }, 60_000);
 });

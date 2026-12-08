@@ -116,6 +116,8 @@ export function formatDeferredPreviewFailureMessage(
     detail = "预览页面加载超时";
   } else if (/iframe failed to load/i.test(raw)) {
     detail = "预览页面加载失败";
+  } else if (/mount confirmation was rejected/i.test(raw)) {
+    detail = "预览已过期或被替换，请重新试用";
   }
   const prefix = isCandidate ? "候选预览切换失败" : "草稿预览失败";
   return restoredPrevious
@@ -154,6 +156,8 @@ interface PreviewMountOptions {
 interface DeferredMountRequest extends PreviewMountOptions {
   requestSeq: number;
   projectSessionId: string;
+  deferredHostLease?: boolean;
+  cancelled?: boolean;
 }
 
 interface ActiveStageRecording {
@@ -952,6 +956,8 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function disposeWave3Tools(): void {
+    discardDeferredMount();
+    stage.dispose();
     resetWave3Tools();
     pointEdit.dispose();
     slotAdoption.dispose();
@@ -979,6 +985,10 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function releasePendingMount(): void {
+    if (deferredMountFrame !== null) {
+      window.cancelAnimationFrame(deferredMountFrame);
+      deferredMountFrame = null;
+    }
     const deferred = localState.pendingMount;
     if (!deferred) return;
     localState.pendingMount = null;
@@ -986,21 +996,26 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function resumeDeferredMount(): void {
-    if (localState.pendingMount) {
-      const deferred = localState.pendingMount;
-      window.requestAnimationFrame(() => {
-        if (localState.pendingMount !== deferred || !hasUsableStageBox()) return;
-        localState.pendingMount = null;
-        const run = deferred.resumeDraft
-          ? deferred.resumeDraft()
-          : mountPreviewRequest(deferred);
-        void run.catch((err) => {
-          if (isCurrentMount(deferred) && !/superseded/i.test(String(err))) {
-            shell.showToast(`预览启动失败：${err instanceof Error ? err.message : String(err)}`, 3600);
-          }
-        });
+    const deferred = localState.pendingMount;
+    if (!deferred || deferredMountFrame !== null) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (deferredMountFrame !== frame) return;
+      deferredMountFrame = null;
+      if (localState.pendingMount !== deferred) return;
+      if (!isCurrentMount(deferred) || deferred.cancelled || deferred.signal?.aborted) {
+        releasePendingMount();
+        return;
+      }
+      if (!hasUsableStageBox()) return;
+      localState.pendingMount = null;
+      const run = deferred.resumeDraft ? deferred.resumeDraft() : mountPreviewRequest(deferred);
+      void run.catch((err) => {
+        if (isCurrentMount(deferred) && !/superseded/i.test(String(err))) {
+          shell.showToast(`预览启动失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+        }
       });
-    }
+    });
+    deferredMountFrame = frame;
   }
 
   function isLiveStageUnderlayVisible(): boolean {
@@ -1016,14 +1031,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (isLiveStageUnderlayVisible()) return;
     if (mountingStage) {
       const { request, controller } = mountingStage;
+      if (settlingDraft?.request === request) return;
       if (!request.isLiveGrowth && isCurrentMount(request)) {
-        localState.pendingMount = request.resumeDraft
-          ? {
-              requestSeq: request.requestSeq,
-              projectSessionId: request.projectSessionId,
-              resumeDraft: request.resumeDraft,
-            }
-          : request;
+        localState.pendingMount = request;
       }
       controller.abort();
     }
@@ -1031,7 +1041,13 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   let stageRecording: ActiveStageRecording | null = null;
 
-  let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
+  let deferredMountFrame: number | null = null;
+  let mountingStage: {
+    request: DeferredMountRequest;
+    controller: AbortController;
+    result?: ReturnType<SingleStageController["mount"]>;
+  } | null = null;
+  let settlingDraft: { request: DeferredMountRequest; done: Promise<void> } | null = null;
 
   function hasUsableStageBox(): boolean {
     if (!isLiveStageUnderlayVisible()) return false;
@@ -1531,16 +1547,22 @@ export function createPreviewStage(context: PreviewStageContext) {
   async function mountPreviewRevision(opts: PreviewMountOptions = {}): Promise<PreviewSessionInfo | null> {
     const snap = projectState.snapshot;
     if (!snap) return null;
+    if (settlingDraft?.request.projectSessionId === snap.projectSessionId) {
+      await settlingDraft.done;
+      if (projectState.projectSwitching || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return null;
+    }
     if (opts.projectSessionId && opts.projectSessionId !== snap.projectSessionId) {
       return null;
     }
     if (opts.abCommit && opts.abCommit.reqSeq !== localState.abRequestSeq) {
       return null;
     }
+    const requestSeq = ++localState.mountRequestSeq;
     releasePendingMount();
+    mountingStage?.controller.abort();
     return mountPreviewRequest({
       ...opts,
-      requestSeq: ++localState.mountRequestSeq,
+      requestSeq,
       projectSessionId: snap.projectSessionId,
     });
   }
@@ -1554,8 +1576,9 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function renderDraftPreviewBar(): void {
     const sessionId = projectState.snapshot?.projectSessionId;
-    const pending = Boolean(localState.draftRequest && isCurrentMount(localState.draftRequest));
-    const pendingLiveGrowth = Boolean(pending && localState.draftRequest?.isLiveGrowth);
+    const request = localState.draftRequest ?? (localState.pendingMount?.resumeDraft ? localState.pendingMount : null);
+    const pending = Boolean(request && isCurrentMount(request) && !request.cancelled);
+    const pendingLiveGrowth = Boolean(pending && request?.isLiveGrowth);
     const mounted = stage.getCurrentPreview();
     const showingDraft = Boolean(mounted?.isDraft && mounted.projectSessionId === sessionId);
     const suppressForLiveGrowth = Boolean(
@@ -1656,7 +1679,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     ) {
       return null;
     }
-    const restoreTarget = previous.isDraft
+    const restoreTarget = request.deferredHostLease || previous.isDraft
       ? previous
       : await resolveRestorablePreview(snap, previous, request).catch(() => previous);
     if (!restoreTarget || !isCurrentMount(request) || projectState.projectSwitching) return null;
@@ -1669,26 +1692,34 @@ export function createPreviewStage(context: PreviewStageContext) {
       enableBridge: true,
       muted,
       onFreezeFrame: setFreezeFrame,
+      canMount: () => isCurrentMount(request) && !projectState.projectSwitching,
       ...(tuningSpecs ? { tuningSpecs } : {}),
     }).catch(() => null);
     if (!restored?.mounted || !isCurrentMount(request)) return null;
-    if (previousSelection && stage.getBridgeMode() === "connected") {
-      void stage.bridge.select(previousSelection);
+    await restorePreviewEditsAndSelection(snap, restored.preview, previousSelection, request);
+    return restored.preview;
+  }
+
+  async function restorePreviewEditsAndSelection(
+    snap: StudioProjectSnapshot,
+    restored: PreviewSessionInfo,
+    previousSelection: string | undefined,
+    request: DeferredMountRequest,
+  ): Promise<void> {
+    const bridgeConnected = stage.getBridgeMode() === "connected";
+    if (shouldReplayCommittedDraftPatches({
+      abActive: Boolean(stage.getAbState()?.active),
+      isCandidatePreview: Boolean(restored.candidateId),
+      bridgeConnected,
+      viewingWorkspaceRevision: !restored.isDraft && restored.revision === snap.pointers.previewRev,
+      aiPreviewPending: stageState.aiPreviewPending,
+    })) {
+      await replayEditableDraftState(snap, request).catch(() => false);
     }
-    if (
-      shouldReplayCommittedDraftPatches({
-        abActive: Boolean(stage.getAbState()?.active),
-        isCandidatePreview: isCandidate,
-        bridgeConnected: restored.bridge.mode === "connected",
-        viewingWorkspaceRevision: viewingWorkspace,
-        aiPreviewPending: stageState.aiPreviewPending,
-      })
-    ) {
-      await replayEditableDraftState(snap, request);
-    }
+    if (!isCurrentMount(request) || stage.getCurrentPreview() !== restored) return;
+    if (previousSelection && bridgeConnected) void stage.bridge.select(previousSelection);
     shell.updateStatusChrome();
     renderDraftPreviewBar();
-    return restored.preview;
   }
 
   async function startDraftPreview(
@@ -1697,9 +1728,14 @@ export function createPreviewStage(context: PreviewStageContext) {
     opts?: StartDraftPreviewOptions,
   ): Promise<PreviewSessionInfo | null> {
     const snap = projectState.snapshot;
-    if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return null;
+    if (!snap || projectState.projectSwitching || !desktop.startDraftPreview || !desktop.stopDraftPreview) return null;
+    if (settlingDraft?.request.projectSessionId === snap.projectSessionId) {
+      await settlingDraft.done;
+      if (projectState.projectSwitching || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return null;
+    }
     const isLiveGrowth = Boolean(opts?.isLiveGrowth);
-    if (isLiveGrowth && (!desktop.settleDraftPreview || opts?.signal?.aborted || opts?.canSwap?.() === false || !hasUsableStageBox())) return null;
+    if (opts?.signal?.aborted) return null;
+    if (isLiveGrowth && (!desktop.settleDraftPreview || opts?.canSwap?.() === false || !hasUsableStageBox())) return null;
     const useDeferredHostLease = Boolean(candidateId && desktop.settleDraftPreview);
     const previousBeforeStart = stage.getRollbackPreview();
     const previousSelectionBeforeStart = stageState.selectedObject?.objectId;
@@ -1709,6 +1745,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       projectSessionId: snap.projectSessionId,
       captureFreeze: opts?.captureFreeze ?? Boolean(previousBeforeStart),
       deferStageCommit: true,
+      deferredHostLease: useDeferredHostLease,
       requireFreezeFrame: isLiveGrowth,
       ...(candidateId ? { candidateId } : {}),
       ...(opts?.muted !== undefined
@@ -1728,7 +1765,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     renderDraftPreviewBar();
     let candidateAccepted = false;
-    let candidateRejected = false;
+    let confirmationRejected = false;
+    let rejectLease: Promise<boolean> | undefined;
+    let finishSettlement: (() => void) | undefined;
     try {
       const info = await desktop.startDraftPreview({
         projectId: snap.project.projectId,
@@ -1740,6 +1779,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       });
       if (info.superseded) {
         if (
+          !request.cancelled &&
           isCurrentMount(request) &&
           !stage.getCurrentPreview() &&
           previousBeforeStart &&
@@ -1759,6 +1799,12 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (useDeferredHostLease) {
         request.settleCandidate = async (accept) => {
           if (accept) {
+            if (request.cancelled || request.signal?.aborted || projectState.projectSwitching ||
+                !isCurrentMount(request) || request.canSwap?.() === false) return false;
+            // A positive ACK may retire the previous server immediately. Finish publishing the
+            // verified frame before another preview request can change host or renderer state.
+            const done = new Promise<void>((resolve) => { finishSettlement = resolve; });
+            settlingDraft = { request, done };
             const result = await desktop.settleDraftPreview!({
               projectId: snap.project.projectId,
               projectSessionId: snap.projectSessionId,
@@ -1766,11 +1812,11 @@ export function createPreviewStage(context: PreviewStageContext) {
               accept: true,
             });
             candidateAccepted ||= result;
+            confirmationRejected = !result;
             return result;
           }
-          if (candidateAccepted || candidateRejected) return false;
-          candidateRejected = true;
-          return desktop.settleDraftPreview!({
+          if (candidateAccepted) return false;
+          return rejectLease ??= desktop.settleDraftPreview!({
             projectId: snap.project.projectId,
             projectSessionId: snap.projectSessionId,
             draftGeneration: info.draftGeneration,
@@ -1783,38 +1829,37 @@ export function createPreviewStage(context: PreviewStageContext) {
             candidateAccepted = true;
             return true;
           }
-          if (candidateAccepted || candidateRejected) return false;
-          candidateRejected = true;
-          if (isCurrentMount(request) && !projectState.projectSwitching) {
-            await desktop.stopDraftPreview?.({
+          if (candidateAccepted) return false;
+          return rejectLease ??= (async () => {
+            if (isCurrentMount(request) && !projectState.projectSwitching) await desktop.stopDraftPreview?.({
               projectId: snap.project.projectId,
               projectSessionId: snap.projectSessionId,
             }).catch(() => {});
-          }
-          return false;
+            return false;
+          })();
         };
         request.restorePreviousPreview = async (previous) =>
           resolveRestorablePreview(snap, previous, request);
       }
-      if (!isCurrentMount(request) || request.signal?.aborted) return null;
+      if (!isCurrentMount(request) || request.cancelled || request.signal?.aborted || projectState.projectSwitching) return null;
       request.preview = { ...info, revision: info.baseRevision, isPrebuiltSample: false };
-      if (!isLiveGrowth) {
-        shell.setActiveTab("game");
-        if (!hasUsableStageBox() && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-          await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
-          if (!isCurrentMount(request) || request.signal?.aborted) return null;
-        }
-      }
-      return await mountPreviewRequest(request);
+      if (!isLiveGrowth) shell.setActiveTab("game");
+      const mounted = await mountPreviewRequest(request);
+      if (confirmationRejected) throw new Error("Candidate mount confirmation was rejected");
+      return mounted;
     } catch (err) {
+      const current = stage.getCurrentPreview();
       let restoredPrevious = Boolean(
         previousBeforeStart &&
-        stage.getCurrentPreview()?.artifactDigestHex === previousBeforeStart.artifactDigestHex,
+        current &&
+        current.origin === previousBeforeStart.origin &&
+        current.artifactDigestHex === previousBeforeStart.artifactDigestHex,
       );
       if (
         !restoredPrevious &&
+        !request.cancelled &&
         isCurrentMount(request) &&
-        !stage.getCurrentPreview() &&
+        !current &&
         previousBeforeStart &&
         previousBeforeStart.projectSessionId === snap.projectSessionId &&
         !projectState.projectSwitching
@@ -1828,7 +1873,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         );
         restoredPrevious = Boolean(restored);
       }
-      if (!isLiveGrowth && isCurrentMount(request) && !/superseded/i.test(String(err))) {
+      if (!isLiveGrowth && !request.cancelled && isCurrentMount(request) && !/superseded/i.test(String(err))) {
         shell.showToast(
           formatDeferredPreviewFailureMessage(err, Boolean(candidateId), restoredPrevious),
           4200,
@@ -1836,15 +1881,43 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
       return null;
     } finally {
-      if (!candidateAccepted) await request.settleCandidate?.(false).catch(() => false);
-      if (localState.draftRequest === request) localState.draftRequest = null;
-      renderDraftPreviewBar();
+      try {
+        if (!candidateAccepted) await request.settleCandidate?.(false).catch(() => false);
+        if (localState.draftRequest === request) localState.draftRequest = null;
+        if (localState.pendingMount === request) resumeDeferredMount();
+        renderDraftPreviewBar();
+      } finally {
+        if (settlingDraft?.request === request) settlingDraft = null;
+        finishSettlement?.();
+      }
     }
   }
 
   async function stopDraftPreview(): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || !desktop.stopDraftPreview) return;
+    const pending = localState.draftRequest ?? localState.pendingMount;
+    if (pending?.deferredHostLease && isCurrentMount(pending)) {
+      if (settlingDraft?.request === pending) {
+        await settlingDraft.done;
+        return;
+      }
+      pending.cancelled = true;
+      localState.draftRequest = null;
+      releasePendingMount();
+      renderDraftPreviewBar();
+      if (mountingStage?.request === pending) {
+        const { controller, result } = mountingStage;
+        controller.abort();
+        await result?.catch(() => null);
+      } else {
+        const previous = stage.getRollbackPreview();
+        if (!stage.getCurrentPreview() && previous) {
+          await restoreVerifiedFallbackPreview(snap, previous, stage.isPreviewMuted(), stageState.selectedObject?.objectId, pending);
+        }
+      }
+      return;
+    }
     const restorePreview = Boolean(
       stage.getCurrentPreview()?.isDraft ||
       (!stage.getCurrentPreview() && stage.getRollbackPreview()) ||
@@ -1899,17 +1972,9 @@ export function createPreviewStage(context: PreviewStageContext) {
   async function mountPreviewRequest(request: DeferredMountRequest): Promise<PreviewSessionInfo | null> {
     const snap = projectState.snapshot;
     const canMount = () => {
-      if (!isCurrentMount(request) || request.signal?.aborted) return false;
+      if (!isCurrentMount(request) || request.cancelled || request.signal?.aborted) return false;
       if (hasUsableStageBox() && (!request.isLiveGrowth || shellState.activeTab === "game")) return true;
-      if (!request.isLiveGrowth) {
-        localState.pendingMount = request.resumeDraft
-          ? {
-              requestSeq: request.requestSeq,
-              projectSessionId: request.projectSessionId,
-              resumeDraft: request.resumeDraft,
-            }
-          : request;
-      }
+      if (!request.isLiveGrowth) localState.pendingMount = request;
       return false;
     };
     if (!snap || !canMount()) return null;
@@ -1934,16 +1999,17 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
 
     const controller = new AbortController();
-    mountingStage = { request, controller };
+    const mounting: NonNullable<typeof mountingStage> = { request, controller };
+    mountingStage = mounting;
     const ab = request.abCommit;
-    const previous = stage.getRollbackPreview();
     const previousSelection = stageState.selectedObject?.objectId;
     const isCandidatePreview = Boolean(preview.candidateId || request.candidateId || request.isLiveGrowth);
     const viewingWorkspaceRevision = !isCandidatePreview && preview.revision === snap.pointers.previewRev;
     const tuningSpecs = viewingWorkspaceRevision ? snap.config?.specs : undefined;
     let mounted: Awaited<ReturnType<SingleStageController["mount"]>>;
+    let restored: PreviewSessionInfo | undefined;
     try {
-      mounted = await stage.mount(dom.stageFrame, {
+      mounting.result = stage.mount(dom.stageFrame, {
         preview,
         enableBridge: true,
         muted: Boolean(request.muted),
@@ -1962,6 +2028,7 @@ export function createPreviewStage(context: PreviewStageContext) {
             !projectState.projectSwitching &&
             projectState.snapshot?.projectSessionId === request.projectSessionId,
           settle: request.settleCandidate,
+          onRestored: (preview) => { restored = preview; },
           ...(request.requireFreezeFrame !== undefined
             ? { requireFreezeFrame: request.requireFreezeFrame }
             : {}),
@@ -1982,36 +2049,11 @@ export function createPreviewStage(context: PreviewStageContext) {
           },
         } : {}),
       });
+      mounted = await mounting.result;
     } finally {
-      if (mountingStage?.controller === controller) mountingStage = null;
-      const restored = stage.getCurrentPreview();
-      const restoredPrevious = Boolean(
-        deferStageCommit &&
-        previous &&
-        restored &&
-        isCurrentMount(request) &&
-        (restored === previous || restored.artifactDigestHex === previous.artifactDigestHex),
-      );
-      if (restoredPrevious && restored && previous) {
-        if (previousSelection && stage.getBridgeMode() === "connected") {
-          void stage.bridge.select(previousSelection);
-        }
-        const previousIsCandidate = Boolean(restored.candidateId);
-        const previousViewingWorkspace = !previousIsCandidate && !restored.isDraft &&
-          restored.revision === snap.pointers.previewRev;
-        if (
-          shouldReplayCommittedDraftPatches({
-            abActive: Boolean(stage.getAbState()?.active),
-            isCandidatePreview: previousIsCandidate,
-            bridgeConnected: stage.getBridgeMode() === "connected",
-            viewingWorkspaceRevision: previousViewingWorkspace,
-            aiPreviewPending: stageState.aiPreviewPending,
-          })
-        ) {
-          void replayEditableDraftState(snap, request);
-        }
-        shell.updateStatusChrome();
-        renderDraftPreviewBar();
+      if (mountingStage === mounting) mountingStage = null;
+      if (restored && isCurrentMount(request)) {
+        await restorePreviewEditsAndSelection(snap, restored, previousSelection, request);
       }
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
@@ -2779,6 +2821,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       syncSceneInspectorVisibility();
     });
     stage.bridge.onProjection((proj) => {
+      if (localState.stageTransitioning) return;
       const sessionId = projectState.snapshot?.projectSessionId ?? null;
       if (sessionId !== localState.profilerProjectSessionId) {
         localState.profilerProjectSessionId = sessionId;
@@ -2830,6 +2873,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     ++localState.mountRequestSeq;
     releasePendingMount();
     localState.draftRequest = null;
+    settlingDraft = null;
     if (mountingStage) {
       mountingStage.controller.abort();
       mountingStage = null;

@@ -143,13 +143,20 @@ function makePreview(overrides: Partial<PreviewSessionInfo> = {}): PreviewSessio
 }
 
 function createPreviewStageHarness() {
+  let nextFrame = 0;
+  const animationFrames = new Set<number>();
   const fakeWindow = Object.assign(new EventTarget(), {
     innerWidth: 1280,
     innerHeight: 800,
     requestAnimationFrame: (cb: FrameRequestCallback) => {
-      queueMicrotask(() => cb(performance.now()));
-      return 1;
+      const frame = ++nextFrame;
+      animationFrames.add(frame);
+      queueMicrotask(() => {
+        if (animationFrames.delete(frame)) cb(performance.now());
+      });
+      return frame;
     },
+    cancelAnimationFrame: (frame: number) => animationFrames.delete(frame),
     clearTimeout: (id: number) => clearTimeout(id),
     setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
   });
@@ -211,7 +218,7 @@ function createPreviewStageHarness() {
   });
 
   const domMap = new Map<string, FakeElement>();
-  const dom = new Proxy({ stageFrame }, {
+  const dom = new Proxy({ stageFrame, stageFrameBox: new FakeElement() }, {
     get(obj, prop: string) {
       if (prop in obj) return obj[prop as keyof typeof obj];
       let found = domMap.get(prop);
@@ -358,6 +365,25 @@ function createPreviewStageHarness() {
     selectSpy,
     tuneSpy,
     setActiveTab: context.shell.setActiveTab,
+  };
+}
+
+function draftCandidate(base: PreviewSessionInfo, candidateId: string, draftGeneration: number) {
+  const origin = `http://127.0.0.1:${44120 + draftGeneration}`;
+  return {
+    ...base,
+    draftId: candidateId,
+    candidateId,
+    draftGeneration,
+    isDraft: true as const,
+    projectId: "proj-test",
+    baseRevision: base.revision,
+    baseSourceRev: "rev-1",
+    baseUrl: origin,
+    origin,
+    bridgeNonce: `nonce-${draftGeneration}`,
+    buildDurationMs: 15,
+    warnings: [],
   };
 }
 
@@ -663,6 +689,7 @@ describe("createPreviewStage unified deferred prepare/settle handoff", () => {
         draftGeneration: 10,
         accept: false,
       });
+      expect(h.startPreview).not.toHaveBeenCalled();
       // Original verified preview was restored (not left at about:blank!) with mute + selection + editable state intact
       expect(h.stage.getCurrentPreview()?.origin).toBe(h.formalPreview.origin);
       expect(h.stage.isPreviewMuted()).toBe(true);
@@ -671,6 +698,112 @@ describe("createPreviewStage unified deferred prepare/settle handoff", () => {
       expect(h.replayDraftStateToStage).toHaveBeenCalled();
       expect(h.toasts.at(-1)).toContain("候选预览切换失败");
       expect(h.toasts.at(-1)).toContain("已保留上一个可用预览");
+    } finally {
+      h.stage.dispose();
+    }
+  });
+
+  it("cancels only the pending lease when a verified draft is already playing", async () => {
+    const h = createPreviewStageHarness();
+    const previous = draftCandidate(h.formalPreview, CAND_A, 1);
+    const next = draftCandidate(h.formalPreview, CAND_B, 2);
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: previous, muted: true });
+      h.state.stage.selectedObject = h.selectedObj;
+      h.frameReadyByOrigin.set(next.origin, "stall");
+      h.startDraftPreview.mockResolvedValueOnce(next);
+
+      const mounting = h.previewStage.startDraftPreview([], CAND_B);
+      await vi.waitFor(() => expect(h.navigations.at(-1)).toContain(next.origin));
+      await h.previewStage.stopDraftPreview();
+
+      expect(await mounting).toBeNull();
+      expect(h.settleDraftPreview.mock.calls).toEqual([[expect.objectContaining({
+        draftGeneration: next.draftGeneration,
+        accept: false,
+      })]]);
+      expect(h.stopDraftPreview).not.toHaveBeenCalled();
+      expect(h.startPreview).not.toHaveBeenCalled();
+      expect(h.stage.getCurrentPreview()).toBe(previous);
+      expect(h.stage.isPreviewMuted()).toBe(true);
+      expect(h.state.stage.selectedObject).toBe(h.selectedObj);
+    } finally {
+      h.stage.dispose();
+    }
+  });
+
+  it("rejects a lease that arrives after the user cancels preparation without navigating", async () => {
+    const h = createPreviewStageHarness();
+    const candidate = draftCandidate(h.formalPreview, CAND_A, 1);
+    let finishPrepare!: (value: typeof candidate) => void;
+    h.startDraftPreview.mockImplementationOnce(() => new Promise((resolve) => { finishPrepare = resolve; }));
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.formalPreview, muted: true });
+      h.state.stage.selectedObject = h.selectedObj;
+      const verifiedNavigations = [...h.navigations];
+      const preparing = h.previewStage.startDraftPreview([], CAND_A);
+      await h.previewStage.stopDraftPreview();
+      finishPrepare(candidate);
+
+      expect(await preparing).toBeNull();
+      expect(h.settleDraftPreview.mock.calls).toEqual([[expect.objectContaining({ draftGeneration: 1, accept: false })]]);
+      expect(h.navigations).toEqual(verifiedNavigations);
+      expect(h.stopDraftPreview).not.toHaveBeenCalled();
+      expect(h.stage.getCurrentPreview()).toBe(h.formalPreview);
+      expect(h.stage.isPreviewMuted()).toBe(true);
+      expect(h.state.stage.selectedObject).toBe(h.selectedObj);
+    } finally {
+      h.stage.dispose();
+    }
+  });
+
+  it("reclaims an offscreen lease and cancels its scheduled resume without affecting the formal preview", async () => {
+    const h = createPreviewStageHarness();
+    const candidate = draftCandidate(h.formalPreview, CAND_A, 1);
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.formalPreview, muted: true });
+      const verifiedNavigations = [...h.navigations];
+      h.dom.stageFrameBox.rect.width = 0;
+      h.startDraftPreview.mockResolvedValueOnce(candidate);
+      expect(await h.previewStage.startDraftPreview([], CAND_A)).toBeNull();
+      expect(h.settleDraftPreview).toHaveBeenCalledTimes(1);
+
+      h.dom.stageFrameBox.rect.width = 800;
+      h.previewStage.resumeDeferredMount();
+      await h.previewStage.stopDraftPreview();
+
+      expect(h.startDraftPreview).toHaveBeenCalledTimes(1);
+      expect(h.settleDraftPreview.mock.calls).toEqual([[expect.objectContaining({ draftGeneration: 1, accept: false })]]);
+      expect(h.stopDraftPreview).not.toHaveBeenCalled();
+      expect(h.navigations).toEqual(verifiedNavigations);
+      expect(h.stage.getCurrentPreview()).toBe(h.formalPreview);
+    } finally {
+      h.stage.dispose();
+    }
+  });
+
+  it("keeps the verified draft if a newer click fails while a ready candidate is committing", async () => {
+    const h = createPreviewStageHarness();
+    const candidate = draftCandidate(h.formalPreview, CAND_A, 1);
+    let finishSettlement!: (accepted: boolean) => void;
+    h.settleDraftPreview.mockImplementationOnce(() => new Promise((resolve) => { finishSettlement = resolve; }));
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.formalPreview, muted: true });
+      h.frameReadyByOrigin.set(candidate.origin, candidate);
+      h.startDraftPreview.mockResolvedValueOnce(candidate);
+      h.startDraftPreview.mockRejectedValueOnce(new Error("这个试玩候选已不可用。"));
+
+      const first = h.previewStage.startDraftPreview([], CAND_A);
+      await vi.waitFor(() => expect(h.settleDraftPreview).toHaveBeenCalledWith(expect.objectContaining({ accept: true })));
+      const second = h.previewStage.startDraftPreview([], CAND_B);
+      const startsBeforeSettlement = h.startDraftPreview.mock.calls.length;
+      finishSettlement(true);
+
+      expect(await first).toMatchObject({ candidateId: CAND_A });
+      expect(await second).toBeNull();
+      expect(startsBeforeSettlement).toBe(1);
+      expect(h.stage.getCurrentPreview()?.candidateId).toBe(CAND_A);
+      expect(h.startPreview).not.toHaveBeenCalled();
     } finally {
       h.stage.dispose();
     }

@@ -362,4 +362,96 @@ describe("SingleStageController deferred candidate/draft swap lifecycle", () => 
       stage.dispose();
     }
   });
+
+  it("rejects an aborted candidate while freeze capture is still pending", async () => {
+    const stage = new SingleStageController();
+    const { frame } = createFakeIframeHarness(fakeWindow);
+    const previous = makePreview();
+    const controller = new AbortController();
+    const settle = vi.fn(async (_accept: boolean) => false);
+    let finishCapture!: (capture: string | null) => void;
+    try {
+      await stage.mount(frame, { preview: previous, enableBridge: false });
+      const mounting = stage.mount(frame, {
+        preview: makePreview({ isDraft: true, bridgeNonce: "nonce-candidate" }),
+        enableBridge: false,
+        captureFreezeFrame: true,
+        captureRect: () => new Promise((resolve) => { finishCapture = resolve; }),
+        onFreezeFrame: vi.fn(),
+        signal: controller.signal,
+        candidateSwap: { canLeaveCurrentFrame: () => true, canRestore: () => true, settle },
+      });
+      controller.abort();
+      await Promise.resolve();
+      await Promise.resolve();
+      const settlementsBeforeCaptureFinished = [...settle.mock.calls];
+      finishCapture(TINY_PNG_DATA_URL);
+
+      await expect(mounting).resolves.toMatchObject({ mounted: false });
+      expect(settlementsBeforeCaptureFinished).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(previous);
+    } finally {
+      stage.dispose();
+    }
+  });
+
+  it("cancels the pending bridge handshake when a candidate is discarded after its first frame", async () => {
+    vi.useFakeTimers();
+    const stage = new SingleStageController();
+    const harness = createFakeIframeHarness(fakeWindow);
+    const previous = makePreview();
+    const candidate = makePreview({
+      isDraft: true,
+      baseUrl: "http://127.0.0.1:4150",
+      origin: "http://127.0.0.1:4150",
+      bridgeNonce: "nonce-candidate",
+    });
+    const controller = new AbortController();
+    const settle = vi.fn(async (_accept: boolean) => false);
+    const addMessage = vi.spyOn(fakeWindow, "addEventListener");
+    const removeMessage = vi.spyOn(fakeWindow, "removeEventListener");
+    try {
+      await stage.mount(harness.frame, { preview: previous, enableBridge: false });
+      harness.setAutoFrameReady(() => candidate);
+      const mounting = stage.mount(harness.frame, {
+        preview: candidate,
+        signal: controller.signal,
+        candidateSwap: { canLeaveCurrentFrame: () => true, canRestore: () => true, requireFreezeFrame: false, settle },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stage.getBridgeMode()).toBe("connecting");
+      const messageHandler = addMessage.mock.calls.filter(([type]) => type === "message").at(-1)![1];
+      expect(removeMessage).toHaveBeenCalledWith("message", messageHandler);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const settlementsBeforeHandshakeTimeout = [...settle.mock.calls];
+      expect(vi.getTimerCount()).toBe(0);
+      await expect(mounting).resolves.toMatchObject({ mounted: false });
+      expect(settlementsBeforeHandshakeTimeout).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(previous);
+    } finally {
+      stage.dispose();
+    }
+  });
+
+  it("leaves a newer mount on the iframe when an older unmount's teardown completes late", async () => {
+    const stage = new SingleStageController();
+    const { frame, navigations } = createFakeIframeHarness(fakeWindow);
+    const previous = makePreview();
+    const next = makePreview({ revision: 2 });
+    try {
+      await stage.mount(frame, { preview: previous, enableBridge: false });
+      let finishTeardown!: () => void;
+      vi.spyOn(stage.bridge, "teardown").mockImplementationOnce(() => new Promise((resolve) => { finishTeardown = resolve; }));
+      const unmounting = stage.unmount(frame);
+      expect((await stage.mount(frame, { preview: next, enableBridge: false })).mounted).toBe(true);
+      finishTeardown();
+      await unmounting;
+
+      expect(stage.getCurrentPreview()).toBe(next);
+      expect(navigations.at(-1)).toContain("pm_rev=2");
+    } finally {
+      stage.dispose();
+    }
+  });
 });

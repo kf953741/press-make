@@ -74,6 +74,7 @@ export interface StageCandidateSwapOptions {
   requireFreezeFrame?: boolean;
   preserveRollback?: () => boolean;
   restorePreview?: (previous: PreviewSessionInfo) => Promise<PreviewSessionInfo | null>;
+  onRestored?: (preview: PreviewSessionInfo) => void;
   frameReadyTimeoutMs?: number;
 }
 
@@ -119,9 +120,12 @@ export class SingleStageController {
   private muteRequestSeq = 0;
   private mountSeq = 0;
   private activeMountAbort: AbortController | null = null;
-  private freezeOverlayActive = false;
+  private freezeFrameListener: StageMountOptions["onFreezeFrame"];
+  private transitioning = false;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
+  private cancelUnload: (() => void) | undefined;
+  private loadingRuntimeError: StageConsoleEntry | null = null;
   private consoleEntries: StageConsoleEntry[] = [];
   private consoleSeq = 0;
   private readonly consoleListeners = new Set<(entry: StageConsoleEntry) => void>();
@@ -174,6 +178,18 @@ export class SingleStageController {
 
   onPreviewTransition(cb: (changing: boolean) => void): void {
     this.previewTransitionListeners.add(cb);
+  }
+
+  private setTransitioning(changing: boolean): void {
+    if (this.transitioning === changing) return;
+    this.transitioning = changing;
+    for (const cb of this.previewTransitionListeners) cb(changing);
+  }
+
+  private clearFreezeFrame(fallback?: StageMountOptions["onFreezeFrame"]): void {
+    const listener = this.freezeFrameListener ?? fallback;
+    this.freezeFrameListener = undefined;
+    listener?.(null);
   }
 
   onMuteAck(cb: (ack: PreviewMuteAck) => void): () => void {
@@ -247,6 +263,7 @@ export class SingleStageController {
     const entry = normalizeConsoleMessagePayload(ev.data, ++this.consoleSeq);
     if (!entry) return null;
 
+    if (this.loadingPreview && entry.source !== "console") this.loadingRuntimeError ??= entry;
     this.consoleEntries.push(entry);
     if (this.consoleEntries.length > MAX_STAGE_CONSOLE_ENTRIES) {
       this.consoleEntries.splice(0, this.consoleEntries.length - MAX_STAGE_CONSOLE_ENTRIES);
@@ -258,6 +275,12 @@ export class SingleStageController {
   }
 
   dispose(): void {
+    ++this.mountSeq;
+    this.activeMountAbort?.abort(new Error("Stage disposed"));
+    this.activeMountAbort = null;
+    this.cancelUnload?.();
+    this.clearFreezeFrame();
+    this.bridge.disconnectImmediate();
     if (this.messageListenerAttached && typeof window !== "undefined") {
       window.removeEventListener("message", this.handleWindowMessage);
       this.messageListenerAttached = false;
@@ -392,16 +415,41 @@ export class SingleStageController {
         clearTimeout(unloadTimer);
         if (this.pendingUnload === p) {
           this.pendingUnload = null;
+          this.cancelUnload = undefined;
         }
         resolve(ok);
       };
       const onLoad = () => finish(true);
       const unloadTimer = setTimeout(() => finish(false), 1500);
+      this.cancelUnload = () => finish(false);
       iframe.addEventListener("load", onLoad, { once: true });
-      iframe.src = "about:blank";
     });
     this.pendingUnload = p;
+    iframe.src = "about:blank";
     return p;
+  }
+
+  private captureFreezeFrame(capture: () => Promise<string | null>, signal: AbortSignal): Promise<string | null> {
+    return new Promise((resolve) => {
+      const finish = (frame: string | null) => {
+        signal.removeEventListener("abort", abort);
+        resolve(frame);
+      };
+      const abort = () => finish(null);
+      if (signal.aborted) return abort();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        void capture().then(finish, abort);
+      } catch {
+        abort();
+      }
+    });
+  }
+
+  private candidateRuntimeError(): Error | undefined {
+    if (this.loadingRuntimeError) {
+      return new Error(`Candidate encountered a runtime error: ${this.loadingRuntimeError.message}`);
+    }
   }
 
   private waitForCandidateFrame(
@@ -410,12 +458,8 @@ export class SingleStageController {
     signal?: AbortSignal,
     timeoutMs = 9_000,
   ): Promise<void> {
-    const existingRuntimeError = this.consoleEntries.find((entry) => entry.source !== "console");
-    if (existingRuntimeError) {
-      return Promise.reject(
-        new Error(`Candidate encountered a runtime error: ${existingRuntimeError.message}`),
-      );
-    }
+    const existingRuntimeError = this.candidateRuntimeError();
+    if (existingRuntimeError) return Promise.reject(existingRuntimeError);
     const target = iframe.contentWindow;
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -464,8 +508,15 @@ export class SingleStageController {
     iframe: HTMLIFrameElement,
     opts: StageMountOptions,
   ): Promise<{ preview: PreviewSessionInfo; bridge: BridgeConnectResult; mounted: boolean }> {
+    const superseded = { preview: opts.preview, bridge: { mode: "superseded" as const }, mounted: false };
+    const swap = opts.candidateSwap;
+    if (opts.signal?.aborted || opts.canMount?.() === false) {
+      await swap?.settle(false).catch(() => false);
+      return superseded;
+    }
     const seq = ++this.mountSeq;
     this.activeMountAbort?.abort(new Error("Superseded by newer mount"));
+    if (this.loadingPreview) this.bridge.disconnectImmediate();
     const mountAbort = new AbortController();
     this.activeMountAbort = mountAbort;
     const onExternalAbort = () => {
@@ -477,23 +528,21 @@ export class SingleStageController {
     }
     const canContinue = () =>
       seq === this.mountSeq && !mountAbort.signal.aborted && (opts.canMount?.() ?? true);
-    const superseded = { preview: opts.preview, bridge: { mode: "superseded" as const }, mounted: false };
-    const swap = opts.candidateSwap;
     const previous = this.currentPreview ?? (swap ? this.rollbackPreview : null);
     const previousMuted = this.currentMuted;
     const previousBridgeEnabled = this.currentBridgeEnabled;
     const previousTuningSpecs = this.currentTuningSpecs;
-    let leftPreviousFrame = false;
+    let leftPreviousFrame = !this.currentPreview && Boolean(this.rollbackPreview || this.loadingPreview);
     let accepted = false;
-    let transitioning = false;
+    let confirming = false;
     let keepFreezeOverlay = false;
 
     let cancelLoad: (() => void) | undefined;
     const cancelNavigation = () => {
       cancelLoad?.();
-      if (seq !== this.mountSeq) return;
-      if (swap) return;
+      if (seq !== this.mountSeq || confirming) return;
       this.bridge.disconnectImmediate();
+      if (swap) return;
       this.currentPreview = null;
       this.loadingPreview = null;
       this.activeIframe = null;
@@ -505,26 +554,23 @@ export class SingleStageController {
 
       // Capture the outgoing revision before tearing it down.
       let frozen: string | null = null;
-      if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
-        if (this.currentPreview || !this.freezeOverlayActive) {
-          frozen = await opts.captureRect().catch(() => null);
-          if (!canContinue()) return superseded;
-        }
+      if (this.currentPreview && opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
+        frozen = await this.captureFreezeFrame(opts.captureRect, mountAbort.signal);
+        if (!canContinue()) return superseded;
       }
       const requireFreeze = swap ? swap.requireFreezeFrame !== false : false;
       if (
         swap &&
         (!swap.canLeaveCurrentFrame() ||
-          (requireFreeze && previous && !this.freezeOverlayActive && !isSafeImageDataUrl(frozen, 16_000_000)))
+          (requireFreeze && previous && !this.freezeFrameListener && !isSafeImageDataUrl(frozen, 16_000_000)))
       ) {
         return superseded;
       }
-      if (frozen) {
-        opts.onFreezeFrame?.(frozen);
-        this.freezeOverlayActive = true;
+      if (frozen && opts.onFreezeFrame) {
+        this.freezeFrameListener = opts.onFreezeFrame;
+        opts.onFreezeFrame(frozen);
       }
-      transitioning = true;
-      for (const cb of this.previewTransitionListeners) cb(true);
+      this.setTransitioning(true);
 
       if (swap && previous) {
         this.rollbackPreview = previous;
@@ -547,6 +593,7 @@ export class SingleStageController {
       // Reset runtime console buffer for the incoming preview and arm strict origin/source listener
       this.ensureConsoleMessageListener();
       this.resetConsoleBuffer();
+      this.loadingRuntimeError = null;
       this.activeIframe = iframe;
       this.loadingPreview = opts.preview;
 
@@ -576,7 +623,7 @@ export class SingleStageController {
         cancelLoad = onLoad;
         iframe.addEventListener("load", onLoad);
         iframe.addEventListener("error", onError);
-        iframe.src = this.buildPreviewUrl(opts.preview, enableBridge, Boolean(opts.muted));
+        iframe.src = this.buildPreviewUrl(opts.preview, enableBridge, Boolean(swap || opts.muted));
       });
 
       if (!canContinue()) {
@@ -610,10 +657,9 @@ export class SingleStageController {
         return superseded;
       }
       if (swap) {
-        const runtimeError = this.consoleEntries.find((entry) => entry.source !== "console");
-        if (runtimeError) {
-          throw new Error(`Candidate encountered a runtime error: ${runtimeError.message}`);
-        }
+        const runtimeError = this.candidateRuntimeError();
+        if (runtimeError) throw runtimeError;
+        confirming = true;
         accepted = await swap.settle(true);
         if (!accepted || seq !== this.mountSeq) return superseded;
       }
@@ -650,13 +696,14 @@ export class SingleStageController {
               ? await swap.restorePreview(previous).catch(() => null)
               : previous;
             if (restoreTarget && seq === this.mountSeq && swap.canRestore()) {
-              await this.mount(iframe, {
+              const restored = await this.mount(iframe, {
                 preview: restoreTarget,
                 muted: previousMuted,
                 enableBridge: previousBridgeEnabled,
+                canMount: swap.canRestore,
                 ...(previousTuningSpecs ? { tuningSpecs: previousTuningSpecs } : {}),
-                ...(opts.onFreezeFrame ? { onFreezeFrame: opts.onFreezeFrame } : {}),
-              }).catch(() => undefined);
+              }).catch(() => null);
+              if (restored?.mounted) swap.onRestored?.(restored.preview);
             } else if (seq === this.mountSeq) {
               this.currentPreview = null;
               this.rollbackPreview = null;
@@ -671,18 +718,13 @@ export class SingleStageController {
             this.loadingPreview = null;
             this.activeIframe = null;
             await this.unloadIframeToBlank(iframe);
-            if (preserve && this.freezeOverlayActive) {
-              keepFreezeOverlay = true;
-            }
+            keepFreezeOverlay = preserve;
           }
         }
       }
       if (seq === this.mountSeq) {
-        if (!keepFreezeOverlay) {
-          this.freezeOverlayActive = false;
-          opts.onFreezeFrame?.(null);
-        }
-        if (transitioning) for (const cb of this.previewTransitionListeners) cb(false);
+        if (!keepFreezeOverlay) this.clearFreezeFrame(opts.onFreezeFrame);
+        this.setTransitioning(false);
       }
     }
   }
@@ -695,20 +737,20 @@ export class SingleStageController {
     this.rollbackPreview = null;
     this.loadingPreview = null;
     this.activeIframe = null;
-    this.freezeOverlayActive = false;
+    this.clearFreezeFrame();
     this.currentMuted = false;
     this.currentBridgeEnabled = true;
     this.currentTuningSpecs = undefined;
     this.muteAwaitingGesture = false;
     this.abState = null;
     try {
-      for (const cb of this.previewTransitionListeners) cb(true);
+      this.setTransitioning(true);
       this.resetConsoleBuffer();
       await this.bridge.teardown();
-      await this.unloadIframeToBlank(iframe);
+      if (seq === this.mountSeq) await this.unloadIframeToBlank(iframe);
     } finally {
       if (seq === this.mountSeq) {
-        for (const cb of this.previewTransitionListeners) cb(false);
+        this.setTransitioning(false);
       }
     }
   }

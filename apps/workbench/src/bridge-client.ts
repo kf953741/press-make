@@ -382,6 +382,7 @@ export class PreviewBridgeClient {
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
   private connectSeq = 0;
+  private cancelConnectWait: (() => void) | undefined;
   private tuningSpecs: ReadonlyMap<string, TuningParamSpec> | undefined;
   private onProjectionListeners = new Set<(snap: StageProjectionSnapshot) => void>();
   private onModeListeners = new Set<(mode: BridgeMode) => void>();
@@ -446,7 +447,16 @@ export class PreviewBridgeClient {
         this.setMode("connected");
         return result;
       }
-      await new Promise((r) => setTimeout(r, attemptIntervalMs));
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          if (this.cancelConnectWait !== finish) return;
+          clearTimeout(timer);
+          this.cancelConnectWait = undefined;
+          resolve();
+        };
+        const timer = setTimeout(finish, attemptIntervalMs);
+        this.cancelConnectWait = finish;
+      });
     }
 
     if (mySeq !== this.connectSeq) return { mode: "superseded" };
@@ -474,21 +484,21 @@ export class PreviewBridgeClient {
           // ignore
         }
       };
-      const timer = setTimeout(() => {
+      const finish = (result: BridgeConnectResult | null) => {
         if (settled) return;
         settled = true;
-        closeChannel();
-        resolve(null);
-      }, waitMs);
+        clearTimeout(timer);
+        this.cancelConnectWait = undefined;
+        if (!result) closeChannel();
+        resolve(result);
+      };
+      const cancel = () => finish(null);
+      const timer = setTimeout(cancel, waitMs);
+      this.cancelConnectWait = cancel;
 
       channel.port1.onmessage = (ev: MessageEvent) => {
         if (mySeq !== this.connectSeq) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve(null);
-          }
-          closeChannel();
+          cancel();
           return;
         }
         const msg = ev.data as Record<string, unknown> | null;
@@ -497,8 +507,6 @@ export class PreviewBridgeClient {
           if (msg.protocolVersion !== 1 || msg.nonce !== nonce) {
             return;
           }
-          settled = true;
-          clearTimeout(timer);
           this.port = channel.port1;
           this.supportsPointEditFrame = msg.pointEditFrame === true;
           channel.port1.onmessage = (portEv: MessageEvent) => {
@@ -509,7 +517,7 @@ export class PreviewBridgeClient {
             this.handlePortMessage(portEv);
           };
           const tuning = parseTuningRecord(msg.tuning, this.tuningSpecs, true);
-          resolve({
+          finish({
             mode: "connected",
             ...(tuning ? { tuning } : {}),
             ...(typeof msg.sceneId === "string" ? { sceneId: msg.sceneId } : {}),
@@ -537,10 +545,8 @@ export class PreviewBridgeClient {
           [channel.port2],
         );
       } catch {
-        settled = true;
-        clearTimeout(timer);
-        closeChannel();
-        resolve(null);
+        channel.port2.close();
+        cancel();
       }
     });
   }
@@ -794,6 +800,7 @@ export class PreviewBridgeClient {
   }
 
   private clearActivePort(): void {
+    this.cancelConnectWait?.();
     this.supportsPointEditFrame = false;
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);

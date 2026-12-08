@@ -7,6 +7,7 @@ import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { LocalCasStore, LocalLedger, SandboxViolationError } from "@pressmake/core";
 import { DraftPreviewManager } from "./dev-preview.js";
 import { STUDIO_TEMPLATE_CATALOG } from "./engine-catalog.js";
+import { deriveProjectPreviewPort } from "./host/project-helpers.js";
 import { StudioHost } from "./host.js";
 import { createStudioEngineAdapter } from "./project-lifecycle.js";
 
@@ -711,6 +712,47 @@ describe("DraftPreviewManager", () => {
       await expect(fetch(`${timedOutCand.baseUrl}/`)).rejects.toThrow();
       expect(manager.getActiveDraft()?.draftId).toBe(pending4.draftId);
       expect((await fetch(`${pending4.baseUrl}/`)).status).toBe(200);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("releases an aborted prepared draft and prevents a cancelled lease from winning a queued confirmation", async () => {
+    const { store, ledger, engine, baseSourceRev } = await setupFixture();
+    const manager = new DraftPreviewManager();
+    managers.push(manager);
+    const params = {
+      projectId: "proj-draft",
+      projectSessionId: "sess-defer",
+      baseRevision: 1,
+      baseSourceRev,
+      store,
+      engine,
+      profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+      frameAncestorsOrigin: "pressmake://workbench",
+    };
+    try {
+      const formalPort = deriveProjectPreviewPort(params.projectId);
+      const active = await manager.buildAndStartDraftPreview({ ...params, preferredPort: formalPort });
+      if (active.superseded) throw new Error("Expected active draft");
+      expect(new URL(active.baseUrl).port).not.toBe(String(formalPort));
+
+      const controller = new AbortController();
+      const aborted = await manager.buildAndStartDraftPreview({ ...params, deferActivation: true, signal: controller.signal });
+      if (aborted.superseded) throw new Error("Expected prepared draft");
+      controller.abort();
+      await vi.waitFor(() => expect(manager.getPendingDraft()).toBeNull());
+      await expect(fetch(aborted.baseUrl)).rejects.toThrow();
+      expect((await fetch(active.baseUrl)).status).toBe(200);
+
+      const queued = await manager.buildAndStartDraftPreview({ ...params, deferActivation: true });
+      if (queued.superseded) throw new Error("Expected prepared draft");
+      const confirmation = manager.settleCandidate(params.projectSessionId, queued.draftGeneration, true);
+      manager.cancelPending(params.projectSessionId);
+      await expect(confirmation).resolves.toBe(false);
+      await expect(fetch(queued.baseUrl)).rejects.toThrow();
+      expect(manager.getActiveDraft()?.draftId).toBe(active.draftId);
+      expect((await fetch(active.baseUrl)).status).toBe(200);
     } finally {
       ledger.close();
     }

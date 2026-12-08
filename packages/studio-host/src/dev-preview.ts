@@ -21,7 +21,12 @@ import {
   type LocalCasStore,
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
-import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
+import {
+  startSealedArtifactServer,
+  type SealedArtifactServer,
+  type SealedArtifactServerOptions,
+} from "@pressmake/playtest/kernel";
+import { deriveProjectPreviewPort } from "./host/project-helpers.js";
 import type { CompilationReceiptCache } from "./session/compilation-receipt-cache.js";
 
 export interface DraftPreviewEdit {
@@ -105,7 +110,8 @@ interface PendingDraftCandidate {
   draft: ActiveDraftPreview;
   canPublish: () => boolean;
   onPublish?: () => void;
-  expiry: ReturnType<typeof setTimeout>;
+  releaseListeners: () => void;
+  cancelled: boolean;
 }
 
 const DRAFT_MOUNT_CONFIRMATION_MS = 30_000;
@@ -118,6 +124,23 @@ function makeAbortError(message: string): Error {
   err.name = "AbortError";
   (err as { code?: string }).code = "ABORT_ERR";
   return err;
+}
+
+async function startDraftArtifactServer(
+  projectId: string,
+  artifact: BuiltArtifact,
+  options: SealedArtifactServerOptions,
+): Promise<SealedArtifactServer> {
+  const formalPort = deriveProjectPreviewPort(projectId);
+  let preferredPort = options.preferredPort === formalPort ? 0 : (options.preferredPort ?? 0);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const server = await startSealedArtifactServer(artifact, { ...options, preferredPort });
+    if (Number(new URL(server.baseUrl).port) !== formalPort) return server;
+    // The OS can assign the formal origin as an ephemeral port while the project is showing a draft.
+    await server.close();
+    preferredPort = 0;
+  }
+  throw new Error("Could not bind a draft port distinct from the formal preview origin");
 }
 
 async function applyValidatedTuningPatch(
@@ -207,20 +230,31 @@ export class DraftPreviewManager {
   private stagePendingCandidateLocked(
     draft: ActiveDraftPreview,
     canPublish: () => boolean,
-    opts?: { onPublish?: () => void; timeoutMs?: number },
+    opts?: { onPublish?: () => void; timeoutMs?: number; signal?: AbortSignal },
   ): void {
     const timeoutMs = Math.max(1, opts?.timeoutMs ?? this.mountConfirmationTimeoutMs);
+    const deadline = Date.now() + timeoutMs;
     const { projectSessionId, draftGeneration } = draft.info;
-    const expiry = setTimeout(() => {
+    const discard = () => {
+      if (this.pendingCandidate !== pending) return;
+      pending.cancelled = true;
       void this.settleCandidate(projectSessionId, draftGeneration, false);
-    }, timeoutMs);
-    expiry.unref?.();
-    this.pendingCandidate = {
-      draft,
-      canPublish,
-      ...(opts?.onPublish ? { onPublish: opts.onPublish } : {}),
-      expiry,
     };
+    const expiry = setTimeout(discard, timeoutMs);
+    expiry.unref?.();
+    const pending: PendingDraftCandidate = {
+      draft,
+      canPublish: () => Date.now() < deadline && canPublish(),
+      ...(opts?.onPublish ? { onPublish: opts.onPublish } : {}),
+      releaseListeners: () => {
+        clearTimeout(expiry);
+        opts?.signal?.removeEventListener("abort", discard);
+      },
+      cancelled: false,
+    };
+    this.pendingCandidate = pending;
+    opts?.signal?.addEventListener("abort", discard, { once: true });
+    if (opts?.signal?.aborted) discard();
   }
 
   async startBuiltCandidate(params: Pick<BuildDraftPreviewParams,
@@ -246,7 +280,7 @@ export class DraftPreviewManager {
       if (!canPublish()) return superseded;
       const { artifact } = params;
       const bridgeNonce = randomBytes(24).toString("hex");
-      const server = await startSealedArtifactServer(artifact, {
+      const server = await startDraftArtifactServer(params.projectId, artifact, {
         mode: "desktop-preview",
         frameAncestorsOrigin: params.frameAncestorsOrigin,
         bridgeNonce,
@@ -276,7 +310,13 @@ export class DraftPreviewManager {
         buildDurationMs: artifact.durationMs,
         warnings: [...artifact.warnings],
       };
-      const onClose = params.onActivated?.() ?? undefined;
+      let onClose: (() => void) | undefined;
+      try {
+        onClose = params.onActivated?.() ?? undefined;
+      } catch (err) {
+        await server.close().catch(() => {});
+        throw err;
+      }
       const draft = { server, info, ...(onClose ? { onClose } : {}) };
       if (params.deferActivation) {
         this.stagePendingCandidateLocked(draft, canPublish, {
@@ -308,6 +348,7 @@ export class DraftPreviewManager {
           pending.draft.info.draftGeneration !== draftGeneration) return false;
       if (
         !accept ||
+        pending.cancelled ||
         !pending.canPublish() ||
         (expectedArtifactDigestHex !== undefined &&
           pending.draft.info.artifactDigestHex !== expectedArtifactDigestHex)
@@ -316,7 +357,7 @@ export class DraftPreviewManager {
         return false;
       }
       this.pendingCandidate = null;
-      clearTimeout(pending.expiry);
+      pending.releaseListeners();
       const previous = this.activeDraft;
       this.activeDraft = { ...pending.draft, rendererConfirmed: true };
       try {
@@ -339,7 +380,7 @@ export class DraftPreviewManager {
       return;
     }
     this.pendingCandidate = null;
-    clearTimeout(pending.expiry);
+    pending.releaseListeners();
     await this.closeDraft(pending.draft);
   }
 
@@ -543,7 +584,7 @@ export class DraftPreviewManager {
           throw makeAbortError("Draft preview build aborted before server start");
         }
 
-        const server = await startSealedArtifactServer(sealedDraftArtifact, {
+        const server = await startDraftArtifactServer(params.projectId, sealedDraftArtifact, {
           mode: "desktop-preview",
           frameAncestorsOrigin: params.frameAncestorsOrigin,
           ...(params.getGameServicesOrigin ? { getGameServicesOrigin: params.getGameServicesOrigin } : {}),
@@ -599,6 +640,7 @@ export class DraftPreviewManager {
               ...(params.mountConfirmationTimeoutMs !== undefined
                 ? { timeoutMs: params.mountConfirmationTimeoutMs }
                 : {}),
+              ...(params.signal ? { signal: params.signal } : {}),
             },
           );
           return { ...info, warnings: [...info.warnings] };
@@ -626,8 +668,9 @@ export class DraftPreviewManager {
   }
 
   cancelPending(projectSessionId?: string, maxDraftGeneration?: number): void {
-    for (const entry of this.inFlightBuilds.values()) {
-      if (projectSessionId === undefined || entry.projectSessionId === projectSessionId) {
+    for (const [generation, entry] of this.inFlightBuilds) {
+      if ((projectSessionId === undefined || entry.projectSessionId === projectSessionId) &&
+          (maxDraftGeneration === undefined || generation <= maxDraftGeneration)) {
         entry.superseded = true;
         entry.controller.abort(makeAbortError("Draft preview superseded"));
       }
@@ -638,15 +681,19 @@ export class DraftPreviewManager {
       (projectSessionId === undefined || pending.draft.info.projectSessionId === projectSessionId) &&
       (maxDraftGeneration === undefined || pending.draft.info.draftGeneration <= maxDraftGeneration)
     ) {
+      pending.cancelled = true;
       const boundGen = maxDraftGeneration ?? pending.draft.info.draftGeneration;
       void this.withServerLock(() => this.closePendingLocked(projectSessionId, boundGen));
     }
   }
 
   async invalidate(projectSessionId?: string): Promise<boolean> {
-    ++this.draftGeneration;
-    this.cancelPending(projectSessionId);
-    return this.closeActive(projectSessionId);
+    const previousGeneration = this.draftGeneration++;
+    this.cancelPending(projectSessionId, previousGeneration);
+    return this.withServerLock(async () => {
+      await this.closePendingLocked(projectSessionId, previousGeneration);
+      return this.closeActiveLocked(projectSessionId, previousGeneration);
+    });
   }
 
   async stop(): Promise<void> {
@@ -676,9 +723,11 @@ export class DraftPreviewManager {
     });
   }
 
-  private async closeActiveLocked(projectSessionId?: string): Promise<boolean> {
+  private async closeActiveLocked(projectSessionId?: string, maxDraftGeneration?: number): Promise<boolean> {
     const prev = this.activeDraft;
-    if (!prev || (projectSessionId !== undefined && prev.info.projectSessionId !== projectSessionId)) return false;
+    if (!prev ||
+        (projectSessionId !== undefined && prev.info.projectSessionId !== projectSessionId) ||
+        (maxDraftGeneration !== undefined && prev.info.draftGeneration > maxDraftGeneration)) return false;
     this.activeDraft = null;
     await this.closeDraft(prev);
     return true;

@@ -34,7 +34,6 @@ const ASSET_EXT_RE = /\.(?:png|jpg|jpeg|webp|avif|svg|glb|gltf|bin|wav|ogg|mp3|m
 interface VerifiedCachedSource {
   readonly receiptId: string;
   readonly artifact: BuiltArtifact;
-  readonly artifactDigestHex: string;
   readonly canonicalOutDir: string;
   readonly totalBytes: number;
 }
@@ -150,10 +149,6 @@ function snapshotIoTelemetry(io: MutableIoTelemetry): CompilationCacheIoTelemetr
   };
 }
 
-function computeArtifactManifestBytes(artifact: Pick<BuiltArtifact, "manifest">): number {
-  return artifact.manifest.files.reduce((sum, file) => sum + file.bytes, 0);
-}
-
 async function computeWorkspaceCompilationIdentityWithMetrics(
   workspaceDir: string,
   engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion" | "getCompilationFingerprint">,
@@ -189,6 +184,7 @@ async function computeWorkspaceCompilationIdentityWithMetrics(
   const documentHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "document", files: docEntries }));
   const assetSetHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "assets", files: assetEntries }));
   const dependencyFingerprint = await engine.getCompilationFingerprint?.();
+  signal?.throwIfAborted();
   const codeHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "code", files: codeEntries,
     ...(dependencyFingerprint ? { dependencyFingerprint } : {}) }));
   const sourceRev = sha256Hex(canonicalJson({ schemaVersion: 1, files: allEntries }));
@@ -231,6 +227,7 @@ export async function computeWorkspaceCompilationIdentity(
  */
 export class CompilationReceiptCache {
   private readonly entries = new Map<string, CachedCompilationEntry>();
+  private readonly retiredArtifactDirs = new Set<string>();
   private readonly maxEntries: number;
   private cacheRootDir: string | null = null;
   private cacheRootPromise: Promise<string> | null = null;
@@ -323,49 +320,53 @@ export class CompilationReceiptCache {
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (!oldestKey) break;
-      const evicted = this.entries.get(oldestKey);
-      this.entries.delete(oldestKey);
-      if (evicted?.cachedArtifactDir) {
-        await rm(evicted.cachedArtifactDir, { recursive: true, force: true }).catch(() => {});
-      }
+      this.discardEntry(oldestKey, this.entries.get(oldestKey)!);
+    }
+    if (!this.retiredArtifactDirs.size) return;
+    const retired = [...this.retiredArtifactDirs];
+    this.retiredArtifactDirs.clear();
+    await Promise.allSettled(retired.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 3 })));
+  }
+
+  private discardEntry(key: string, entry: CachedCompilationEntry): void {
+    if (this.entries.get(key) !== entry) return;
+    this.entries.delete(key);
+    if (entry.cachedArtifactDir) this.retiredArtifactDirs.add(entry.cachedArtifactDir);
+  }
+
+  private async verifyCacheSource(
+    receiptId: string,
+    artifact: BuiltArtifact,
+    signal?: AbortSignal,
+    callIo?: MutableIoTelemetry,
+  ): Promise<VerifiedCachedSource> {
+    const started = performance.now();
+    let verifiedBytes = 0;
+    try {
+      const verified = await verifyBuiltArtifactOnDisk(artifact, signal);
+      verifiedBytes = verified.canonicalManifest.totalBytes;
+      return { receiptId, artifact, canonicalOutDir: verified.canonicalOutDir, totalBytes: verifiedBytes };
+    } finally {
+      this.recordIoPhase("cacheValidation", performance.now() - started, verifiedBytes, callIo);
     }
   }
 
   private async materializeCachedArtifact(
-    cached: BuiltArtifact,
+    source: VerifiedCachedSource,
     outDir: string,
     signal?: AbortSignal,
-    verifiedSource?: VerifiedCachedSource,
     callIo?: MutableIoTelemetry,
   ): Promise<BuiltArtifact> {
     signal?.throwIfAborted();
-    const manifestBytes = computeArtifactManifestBytes(cached);
-    const canReuseVerifiedSource = Boolean(
-      verifiedSource &&
-      verifiedSource.artifact === cached &&
-      verifiedSource.artifactDigestHex === cached.artifactDigestHex &&
-      verifiedSource.canonicalOutDir,
-    );
-    let sourceDir: string;
-    let sourceBytes: number;
-    if (canReuseVerifiedSource && verifiedSource) {
-      this.recordDedupedCacheValidation(verifiedSource.totalBytes, callIo);
-      sourceDir = verifiedSource.canonicalOutDir;
-      sourceBytes = verifiedSource.totalBytes;
-    } else {
-      const validateStarted = performance.now();
-      const verified = await verifyBuiltArtifactOnDisk(cached, signal);
-      sourceBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
-      this.recordIoPhase("cacheValidation", performance.now() - validateStarted, sourceBytes, callIo);
-      sourceDir = verified.canonicalOutDir;
-    }
-
+    const { artifact: cached, canonicalOutDir, totalBytes } = source;
+    this.recordDedupedCacheValidation(totalBytes, callIo);
     const copyStarted = performance.now();
-    await rm(outDir, { recursive: true, force: true }).catch(() => {});
-    await mkdir(outDir, { recursive: true });
     try {
-      await cp(sourceDir, outDir, { recursive: true, verbatimSymlinks: true });
-      this.recordIoPhase("materializeCopy", performance.now() - copyStarted, sourceBytes || manifestBytes, callIo);
+      await rm(outDir, { recursive: true, force: true });
+      await mkdir(outDir, { recursive: true });
+      signal?.throwIfAborted();
+      await cp(canonicalOutDir, outDir, { recursive: true, verbatimSymlinks: true });
+      this.recordIoPhase("materializeCopy", performance.now() - copyStarted, totalBytes, callIo);
       const materialized: BuiltArtifact = {
         ...cached,
         manifest: structuredClone(cached.manifest),
@@ -378,19 +379,14 @@ export class CompilationReceiptCache {
       this.recordIoPhase(
         "destinationVerification",
         performance.now() - destVerifyStarted,
-        computeArtifactManifestBytes({ manifest: verifiedDest.canonicalManifest }),
+        verifiedDest.canonicalManifest.totalBytes,
         callIo,
       );
       return materialized;
     } catch (err) {
       await rm(outDir, { recursive: true, force: true }).catch(() => {});
-      if (
-        !signal?.aborted &&
-        verifiedSource &&
-        this.entries.get(verifiedSource.receiptId)?.cachedArtifact === cached
-      ) {
-        this.entries.delete(verifiedSource.receiptId);
-      }
+      const current = this.entries.get(source.receiptId);
+      if (!signal?.aborted && current?.cachedArtifact === cached) this.discardEntry(source.receiptId, current);
       throw err;
     }
   }
@@ -410,29 +406,21 @@ export class CompilationReceiptCache {
     let entry = this.entries.get(key);
     let cacheHit = Boolean(entry);
     let verifiedSource: VerifiedCachedSource | undefined;
-    if (entry?.cachedArtifact) {
-      const validateStarted = performance.now();
-      const expectedBytes = computeArtifactManifestBytes(entry.cachedArtifact);
+    while (entry?.cachedArtifact) {
       try {
-        const verified = await verifyBuiltArtifactOnDisk(entry.cachedArtifact, limits.signal);
-        const verifiedBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
-        this.recordIoPhase("cacheValidation", performance.now() - validateStarted, verifiedBytes, callIo);
-        verifiedSource = {
-          receiptId: key,
-          artifact: entry.cachedArtifact,
-          artifactDigestHex: verified.artifactDigestHex,
-          canonicalOutDir: verified.canonicalOutDir,
-          totalBytes: verifiedBytes,
-        };
+        const verified = await this.verifyCacheSource(key, entry.cachedArtifact, limits.signal, callIo);
+        if (this.entries.get(key) === entry) {
+          verifiedSource = verified;
+          break;
+        }
       } catch {
-        this.recordIoPhase("cacheValidation", performance.now() - validateStarted, expectedBytes, callIo);
         limits.signal?.throwIfAborted();
-        this.entries.delete(key);
-        entry = undefined;
-        verifiedSource = undefined;
-        cacheHit = false;
+        this.discardEntry(key, entry);
       }
+      // Another reader may already have replaced the invalid entry.
+      entry = this.entries.get(key);
     }
+    if (generation !== this.generation) throw new Error("Compilation cache closed while verifying inputs");
     if (!entry) {
       let job = this.inFlight.get(key);
       if (job?.controller.signal.aborted) {
@@ -485,22 +473,11 @@ export class CompilationReceiptCache {
           }
           if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
           progress.stage = "verifying the built artifact";
-          let builtVerifiedSource: VerifiedCachedSource | undefined;
-          if (artifact) {
-            const verifyStarted = performance.now();
-            const verified = await verifyBuiltArtifactOnDisk(artifact, controller.signal);
-            const verifiedBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
-            this.recordIoPhase("cacheValidation", performance.now() - verifyStarted, verifiedBytes, callIo);
-            if (validation.ok) {
-              builtVerifiedSource = {
-                receiptId: key,
-                artifact,
-                artifactDigestHex: verified.artifactDigestHex,
-                canonicalOutDir: verified.canonicalOutDir,
-                totalBytes: verifiedBytes,
-              };
-            }
-          }
+          // Keep the cache's verified manifest and metadata independent of the engine's copy.
+          if (artifact) artifact = structuredClone(artifact);
+          const builtVerifiedSource = artifact
+            ? await this.verifyCacheSource(key, artifact, controller.signal, callIo)
+            : undefined;
           controller.signal.throwIfAborted();
           const receipt = CompilationReceiptSchema.parse({
             schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
@@ -520,7 +497,7 @@ export class CompilationReceiptCache {
           }
           return {
             entry: compiled,
-            ...(builtVerifiedSource ? { verifiedSource: builtVerifiedSource } : {}),
+            ...(validation.ok && builtVerifiedSource ? { verifiedSource: builtVerifiedSource } : {}),
           };
         })();
         const cleanup = async () => {
@@ -592,8 +569,7 @@ export class CompilationReceiptCache {
       verifiedSource = outcome.verifiedSource;
     }
     limits.signal?.throwIfAborted();
-    if (entry.cachedArtifact && limits.maxOutputBytes !== undefined &&
-        entry.cachedArtifact.manifest.files.reduce((sum, file) => sum + file.bytes, 0) > limits.maxOutputBytes) {
+    if (verifiedSource && limits.maxOutputBytes !== undefined && verifiedSource.totalBytes > limits.maxOutputBytes) {
       throw new Error("Compiled artifact exceeds maxOutputBytes");
     }
     return { entry, cacheHit, ...(verifiedSource ? { verifiedSource } : {}) };
@@ -621,8 +597,8 @@ export class CompilationReceiptCache {
     this.buildCalls++;
     const callIo = createMutableIoTelemetry();
     const { entry, cacheHit, verifiedSource } = await this.compile(engine, workspaceDir, limits, callIo);
-    if (!entry.cachedArtifact || !entry.receipt.validation.ok) throw new Error("Cannot build invalid workspace");
-    const artifact = await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal, verifiedSource, callIo);
+    if (!verifiedSource) throw new Error("Cannot build invalid workspace");
+    const artifact = await this.materializeCachedArtifact(verifiedSource, outDir, limits.signal, callIo);
     if (cacheHit) this.buildCacheHits++;
     return { artifact, receipt: structuredClone(entry.receipt), cacheHit, io: snapshotIoTelemetry(callIo) };
     });
@@ -635,8 +611,8 @@ export class CompilationReceiptCache {
     const callIo = createMutableIoTelemetry();
     const { entry, cacheHit, verifiedSource } = await this.compile(engine, workspaceDir, limits, callIo);
     const materializeStarted = performance.now();
-    const artifact = entry.cachedArtifact
-      ? await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal, verifiedSource, callIo) : undefined;
+    const artifact = verifiedSource
+      ? await this.materializeCachedArtifact(verifiedSource, outDir, limits.signal, callIo) : undefined;
     const materializeDurationMs = artifact ? Math.round(performance.now() - materializeStarted) : 0;
     if (cacheHit) this.combinedCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
@@ -691,6 +667,7 @@ export class CompilationReceiptCache {
     if (this.activeConsumers) await new Promise<void>(resolve => { this.idle = resolve; });
     this.inFlight.clear();
     this.entries.clear();
+    this.retiredArtifactDirs.clear();
     if (this.cacheRootPromise) await this.cacheRootPromise;
     if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true, maxRetries: 3 });
     this.cacheRootDir = null;
