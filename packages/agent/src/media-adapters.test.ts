@@ -312,7 +312,7 @@ describe("Provider Registry (provider-registry.ts)", () => {
     });
     expect(legacyGemini.resolvedDefaults.image).toMatchObject({
       providerId: "google",
-      modelId: "gemini-3.1-flash-image-preview",
+      modelId: "nano-banana-2.1",
     });
     expect(legacyGemini.activeImageProvider).toBe("gemini");
   });
@@ -386,9 +386,9 @@ describe("Provider Registry (provider-registry.ts)", () => {
     expect(
       emptyModelCustoms.availableModels.image.map((m) => `${m.providerId}:${m.modelId}`),
     ).toEqual([
-      "local-openai-img:gpt-image-1",
-      "local-gemini-mirror:gemini-2.5-flash-image",
-      "local-or-img:default-image",
+      "local-openai-img:gpt-image-2.6",
+      "local-gemini-mirror:nano-banana-2.1",
+      "local-or-img:google/gemini-2.5-flash-image-preview",
     ]);
     expect(
       emptyModelCustoms.availableModels.speech.map((m) => `${m.providerId}:${m.modelId}`),

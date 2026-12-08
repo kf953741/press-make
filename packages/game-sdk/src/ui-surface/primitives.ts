@@ -10,6 +10,7 @@ import type { FirstActionHintController } from "./first-action-hint.js";
 import {
   mountNineSliceSkinLayer,
   type MountedNineSliceHandle,
+  type UiSkinBundleDescriptorLike,
   type UiSkinDescriptorLike,
 } from "./nine-slice.js";
 import { createProceduralSurfaceTexture } from "./procedural-texture.js";
@@ -184,6 +185,7 @@ export interface UniversalUiSurfaceOptions {
   readonly titleLayout?: "open-left" | "bottom-left" | "minimal-top";
   readonly direction?: GameVisualDirectionInput;
   readonly textureSeed?: number;
+  readonly skinBundle?: UiSkinBundleDescriptorLike;
   readonly emblemSkin?: UiSkinDescriptorLike;
   readonly frameSkin?: UiSkinDescriptorLike;
   readonly buttonSkin?: UiSkinDescriptorLike;
@@ -335,7 +337,7 @@ const UNIVERSAL_SURFACE_CSS = `
   touch-action: manipulation;
   transition: transform 90ms ease, filter 120ms ease;
 }
-.pm-ui-btn > * {
+.pm-ui-btn > :not(.pm-ui-skin-layer) {
   position: relative;
   z-index: 1;
 }
@@ -619,10 +621,14 @@ export function mountUniversalUiSurface(
   const titleHead = doc.createElement("div");
   titleHead.className = "pm-ui-title-head";
 
-  if (options.emblemSkin) {
+  const effectiveEmblemSkin = options.emblemSkin ?? options.skinBundle?.emblem;
+  const effectiveFrameSkin = options.frameSkin ?? options.skinBundle?.frame;
+  const effectiveButtonSkin = options.buttonSkin ?? options.skinBundle?.button;
+
+  if (effectiveEmblemSkin) {
     const emblemBox = doc.createElement("div");
     emblemBox.className = "pm-ui-emblem";
-    mountedSkins.push(mountNineSliceSkinLayer(emblemBox, options.emblemSkin));
+    mountedSkins.push(mountNineSliceSkinLayer(emblemBox, effectiveEmblemSkin));
     titleHead.appendChild(emblemBox);
   }
 
@@ -652,8 +658,8 @@ export function mountUniversalUiSurface(
   const startLabelSpan = doc.createElement("span");
   startLabelSpan.textContent = options.startLabel ?? "开始游戏";
   startBtn.appendChild(startLabelSpan);
-  if (options.buttonSkin) {
-    mountedSkins.push(mountNineSliceSkinLayer(startBtn, options.buttonSkin));
+  if (effectiveButtonSkin) {
+    mountedSkins.push(mountNineSliceSkinLayer(startBtn, effectiveButtonSkin));
   }
   const handleStart = () => options.onStart?.();
   startBtn.addEventListener("click", handleStart);
@@ -818,8 +824,8 @@ export function mountUniversalUiSurface(
 
   const pausePanel = doc.createElement("div");
   pausePanel.className = "pm-ui-panel";
-  if (options.frameSkin) {
-    mountedSkins.push(mountNineSliceSkinLayer(pausePanel, options.frameSkin));
+  if (effectiveFrameSkin) {
+    mountedSkins.push(mountNineSliceSkinLayer(pausePanel, effectiveFrameSkin));
   }
   const pauseHeading = doc.createElement("h2");
   pauseHeading.className = "pm-ui-title-heading";
@@ -874,8 +880,8 @@ export function mountUniversalUiSurface(
 
   const outcomePanel = doc.createElement("div");
   outcomePanel.className = "pm-ui-panel";
-  if (options.frameSkin) {
-    mountedSkins.push(mountNineSliceSkinLayer(outcomePanel, options.frameSkin));
+  if (effectiveFrameSkin) {
+    mountedSkins.push(mountNineSliceSkinLayer(outcomePanel, effectiveFrameSkin));
   }
   const outcomeTitle = doc.createElement("h2");
   outcomeTitle.id = "pm-ui-outcome-heading";

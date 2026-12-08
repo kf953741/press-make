@@ -6,6 +6,7 @@ import type {
   BuiltArtifact,
   CodingSession,
   CodingSkill,
+  CreatorSessionSnapshot,
   DesignConstraints,
   ExecutionPlanProposal,
   FailedCandidateBaseline,
@@ -40,10 +41,12 @@ import type {
   ExecuteTurnOptions,
   GlbInspectionReport,
   LoadedSkillEntry,
+  NineSliceAnalysisResult,
   PlaytestExecutor,
   ProjectSyncState,
   TurnExecutionResult,
   TurnOrchestrator,
+  UiSkinBundleDescriptor,
 } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import type { PlaySessionAction, PlaySessionBackend } from "@pressmake/playtest/kernel";
@@ -516,6 +519,64 @@ export interface ImagePreviewCandidateRecord {
   expiresAt: number;
 }
 
+export interface UiSkinPreviewCandidateRecord {
+  readonly candidateId: string;
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly idempotencyKey: string;
+  readonly expectedRevision: number;
+  readonly expectedCasVersion: number;
+  readonly expiresAt: number;
+  readonly emblemFileName: string;
+  readonly frameFileName: string;
+  readonly descriptorFileName: string;
+  readonly bundleMetaFileName: string;
+  readonly emblemSha256: string;
+  readonly frameSha256: string;
+  readonly descriptorSha256: string;
+  readonly emblemAlphaMode: "native-alpha" | "chroma-keyed";
+  readonly frameAlphaMode: "native-alpha" | "chroma-keyed";
+  readonly emblemBackgroundRemoved: boolean;
+  readonly frameBackgroundRemoved: boolean;
+  readonly provider: string;
+  readonly model: string;
+  readonly costUsd: number;
+  readonly descriptor: UiSkinBundleDescriptor;
+  readonly frameAnalysis: NineSliceAnalysisResult;
+}
+
+export interface UiSkinAdoptedRollbackRecord {
+  readonly candidateId: string;
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly adoptedVia: "creator-session" | "workspace-turn";
+  readonly promoted: boolean;
+  readonly rollbackTargetRevision: number;
+  readonly committedRevision?: number;
+  readonly sessionUndoSteps?: readonly { readonly operationId: string; readonly documentRevision: number }[];
+}
+
+export interface StudioUiSkinProduceResult extends TurnExecutionResult {
+  readonly candidateId?: string;
+  readonly idempotencyKey?: string;
+  readonly emblemPreviewDataUrl?: string;
+  readonly framePreviewDataUrl?: string;
+  readonly emblemAlphaMode?: "native-alpha" | "chroma-keyed";
+  readonly frameAlphaMode?: "native-alpha" | "chroma-keyed";
+  readonly emblemBackgroundRemoved?: boolean;
+  readonly frameBackgroundRemoved?: boolean;
+  readonly descriptor?: UiSkinBundleDescriptor;
+  readonly frameAnalysis?: NineSliceAnalysisResult;
+  readonly adopted?: boolean;
+  readonly adoptedVia?: "creator-session" | "workspace-turn";
+  readonly discarded?: boolean;
+  readonly rolledBack?: boolean;
+  readonly restoredRevision?: number;
+  readonly restoredVia?: "creator-session-undo" | "revision-rollback";
+  readonly rollbackTargetRevision?: number;
+  readonly sessionSnapshot?: CreatorSessionSnapshot;
+}
+
 export interface TtsPreviewCandidateRecord {
   projectSessionId: string;
   requestKey: string;
@@ -591,6 +652,8 @@ export interface StudioHostOpsContext {
   readonly pendingWrites: Set<PendingProjectWrite>;
   readonly closingProjects: WeakSet<OpenProjectSession>;
   readonly imagePreviewCandidates: Map<string, ImagePreviewCandidateRecord>;
+  readonly uiSkinPreviewCandidates: Map<string, UiSkinPreviewCandidateRecord>;
+  readonly uiSkinRollbackRecords: Map<string, UiSkinAdoptedRollbackRecord>;
   readonly ttsPreviewCandidates: Map<string, TtsPreviewCandidateRecord>;
   readonly verifiedInlineImages: Map<string, VerifiedInlineImageRecord>;
   readonly playSessionTmpDirs: Map<string, string>;

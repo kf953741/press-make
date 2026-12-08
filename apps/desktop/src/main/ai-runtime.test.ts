@@ -429,13 +429,13 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     const caps = await runtime.getMediaCapabilities();
     expect(caps.imageAvailable).toBe(true);
     expect(caps.speechAvailable).toBe(true);
-    expect(caps.resolvedDefaults.image).toMatchObject({ providerId: "openai", modelId: "gpt-image-1" });
+    expect(caps.resolvedDefaults.image).toMatchObject({ providerId: "openai", modelId: "gpt-image-2.6" });
     expect(caps.resolvedDefaults.speech).toMatchObject({ providerId: "openai", modelId: "gpt-4o-mini-tts" });
 
-    // 1. Default image -> OpenAI gpt-image-1; per-request override -> OpenRouter & keyless localhost Flux
+    // 1. Default image (retired gpt-image-1 auto-migrates to gpt-image-2.6); per-request override -> OpenRouter & keyless localhost Flux
     const openAiImg = await runtime.generateImage({ prompt: "coin", transparentBackground: true }, new AbortController().signal);
     expect(openAiImg.provider).toBe("openai");
-    expect(openAiImg.model).toBe("gpt-image-1");
+    expect(openAiImg.model).toBe("gpt-image-2.6");
 
     const orImg = await runtime.generateImage(
       { prompt: "dragon", providerId: "openrouter", modelId: "openai/gpt-5-image-mini" },

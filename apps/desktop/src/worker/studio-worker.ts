@@ -755,6 +755,11 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["generateAndAdoptAsset"]>[0],
           { turnToken: req.id },
         );
+      case "produceUiSkin":
+        return host.produceUiSkin(
+          req.params as Parameters<StudioHost["produceUiSkin"]>[0],
+          { turnToken: req.id },
+        );
       case "generateTtsAsset":
         return host.generateTtsAsset(
           req.params as Parameters<StudioHost["generateTtsAsset"]>[0],

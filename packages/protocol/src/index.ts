@@ -15,3 +15,4 @@ export * from "./art-recipe.js";
 export * from "./device-and-feedback.js";
 export * from "./vfx-recipe.js";
 export * from "./live-growth.js";
+export * from "./ui-image-models.js";

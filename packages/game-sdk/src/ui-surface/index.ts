@@ -28,8 +28,11 @@ export {
   computeNineSliceRegions,
   createCanvasNineSliceCache,
   mountNineSliceSkinLayer,
+  mountUiSkinBundle,
   type MountedNineSliceHandle,
+  type MountedUiSkinBundleHandle,
   type NineSliceRegionRect,
+  type UiSkinBundleDescriptorLike,
   type UiSkinDescriptorLike,
   type UiSkinInsetsLike,
 } from "./nine-slice.js";

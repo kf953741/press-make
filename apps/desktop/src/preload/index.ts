@@ -71,6 +71,8 @@ const api = {
   getChatHistory: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getChatHistory, req),
   generateAndAdoptAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.generateAndAdoptAsset, req),
+  produceUiSkin: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.produceUiSkin, req),
   generateTtsAsset: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.generateTtsAsset, req),
   processWorkspaceImage: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.processWorkspaceImage, req),

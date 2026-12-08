@@ -20,6 +20,7 @@ import { createAudioWaveformStageController } from "./workshop/audio-waveform-st
 import { createLightboxAndArtBibleController } from "./workshop/lightbox-and-art-bible.js";
 import { createMediaTasksAndAiGenController } from "./workshop/media-tasks-and-ai-gen.js";
 import { createStudio3dStageController } from "./workshop/studio3d-stage.js";
+import { createUiSkinWorkshopController } from "./ui-skin-workshop.js";
 import {
   formatPlain3dModelOptionLabels,
   partitionStudio3dFiles,
@@ -177,6 +178,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   });
 
   const lightboxAndArtBible = createLightboxAndArtBibleController(context, localState, {
+    resetWorkspaceMedia,
+    renderAssetsPanel,
+    refreshWorkspaceMediaSection,
+  });
+
+  const uiSkinWorkshop = createUiSkinWorkshopController(context, {
     resetWorkspaceMedia,
     renderAssetsPanel,
     refreshWorkspaceMediaSection,
@@ -512,6 +519,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       }
 
       dom.assetSlotGrid.appendChild(emptyCard);
+      uiSkinWorkshop.renderEmptySkinEntry(emptyCard, dom.assetSlotGrid, snap, actionsDisabled);
       return;
     }
 
@@ -793,6 +801,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       }
       dom.assetSlotGrid.appendChild(wrap);
     }
+    uiSkinWorkshop.renderSkinSection(dom.assetSlotGrid, snap, actionsDisabled);
   }
 
   function showWorkspaceMediaMessage(container: HTMLElement, text: string): void {

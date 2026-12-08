@@ -82,6 +82,7 @@ import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import type { MediaJobReadyNotice } from "./media-background-jobs.js";
 import { redactMediaProviderText } from "./media-network.js";
+import { executeGenerateUiSkinOperation } from "./ui-skin-tool.js";
 import {
   AUDIO_PRESETS,
   checkPixelArtInWorkspace,
@@ -1630,6 +1631,17 @@ async function executeHostOperation(
           },
         },
       );
+    }
+
+    if (canonicalOperationId === "asset.generate_ui_skin") {
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS.image,
+      );
+      return executeGenerateUiSkinOperation(ctx, rawArgs, {
+        ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+      });
     }
 
     if (canonicalOperationId === "audio.tts") {

@@ -27,6 +27,7 @@ export type AssetWriteAction =
   | "library_use"
   | "library_import"
   | "generate_image"
+  | "generate_ui_skin"
   | "process_image"
   | "generate_3d_model"
   | "generate_3d_prop"

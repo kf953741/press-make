@@ -48,7 +48,28 @@ export interface NineSliceRegionRect {
 export interface MountedNineSliceHandle {
   readonly layer: HTMLElement;
   readonly mode: "nine-slice" | "ornament-only";
+  /** True when the verified stretchable offline base frame on the host element is preserved intact. */
+  readonly preservesOfflineBaseFrame: boolean;
   update(nextSkin: UiSkinDescriptorLike, assetUrl?: string): void;
+  dispose(): void;
+}
+
+export interface UiSkinBundleDescriptorLike {
+  readonly schemaVersion?: 1;
+  readonly kind?: "pressmake.ui-skin.bundle";
+  readonly bundleId?: string;
+  readonly emblem?: UiSkinDescriptorLike;
+  readonly frame?: UiSkinDescriptorLike;
+  readonly button?: UiSkinDescriptorLike;
+  readonly frameRenderMode?: "nine-slice" | "ornament-only";
+}
+
+export interface MountedUiSkinBundleHandle {
+  readonly emblem?: MountedNineSliceHandle;
+  readonly frame?: MountedNineSliceHandle;
+  readonly button?: MountedNineSliceHandle;
+  readonly frameMode: "nine-slice" | "ornament-only" | "none";
+  readonly preservesOfflineBaseFrame: boolean;
   dispose(): void;
 }
 
@@ -122,7 +143,9 @@ export function mountNineSliceSkinLayer(
   layer.style.zIndex = "0";
 
   let currentMode: "nine-slice" | "ornament-only" = "ornament-only";
+  let preservesOfflineBaseFrame = true;
   const previousPosition = host.style.position;
+  const previousBaseFrameAttr = host.getAttribute("data-pm-base-frame-preserved");
   const needsPosition = (doc.defaultView?.getComputedStyle(host).position || previousPosition || "static") === "static";
   const edges = ["top", "right", "bottom", "left"] as const;
   const previousPadding = edges.map((edge) => {
@@ -139,9 +162,10 @@ export function mountNineSliceSkinLayer(
   const applySkin = (next: UiSkinDescriptorLike, assetUrl?: string) => {
     const srcUrl = (assetUrl ?? next.path).replace(/["\\]/g, "\\$&");
     const dpr = Math.max(1, Number.isFinite(next.dpr) ? Number(next.dpr) : 1);
+    const isStretchableRole = next.role === "frame" || next.role === "button";
     const isValidatedSlice =
       next.confidence === "validated" &&
-      (next.role === "frame" || next.role === "button") &&
+      isStretchableRole &&
       edges.every((edge) => Number.isFinite(next.insets[edge]) && next.insets[edge] >= 1) &&
       next.insets.top + next.insets.bottom < next.height &&
       next.insets.left + next.insets.right < next.width;
@@ -150,7 +174,18 @@ export function mountNineSliceSkinLayer(
     restorePadding();
     if (isValidatedSlice) {
       currentMode = "nine-slice";
+      preservesOfflineBaseFrame = false;
+      host.setAttribute("data-pm-base-frame-preserved", "false");
       layer.setAttribute("data-pm-skin-mode", "nine-slice");
+      layer.removeAttribute("data-pm-ornament-safe-contrast");
+      layer.removeAttribute("data-pm-fallback-reason");
+      layer.style.inset = "0";
+      layer.style.top = "0";
+      layer.style.right = "0";
+      layer.style.bottom = "0";
+      layer.style.left = "0";
+      layer.style.height = "";
+      layer.style.opacity = "1";
       layer.style.backgroundImage = "none";
       layer.style.borderStyle = "solid";
       layer.style.borderColor = "transparent";
@@ -166,13 +201,53 @@ export function mountNineSliceSkinLayer(
       }
     } else {
       currentMode = "ornament-only";
+      preservesOfflineBaseFrame = true;
       layer.setAttribute("data-pm-skin-mode", "ornament-only");
       layer.style.borderWidth = "0px";
       layer.style.borderImageSource = "none";
       layer.style.backgroundImage = `url("${srcUrl}")`;
       layer.style.backgroundRepeat = "no-repeat";
-      layer.style.backgroundPosition = "center";
-      layer.style.backgroundSize = `min(100%, ${Math.max(1, next.width / dpr)}px) auto`;
+      if (isStretchableRole) {
+        // Safe ornament-only fallback: keep the verified stretchable offline base frame,
+        // live text contrast, keyboard focus rings, and >=44x44 touch hitboxes untouched.
+        host.setAttribute("data-pm-base-frame-preserved", "true");
+        layer.setAttribute("data-pm-ornament-safe-contrast", "true");
+        layer.setAttribute("data-pm-fallback-reason", "ornament-only");
+        if (next.role === "frame") {
+          layer.style.top = "4px";
+          layer.style.left = "12px";
+          layer.style.right = "12px";
+          layer.style.bottom = "auto";
+          layer.style.height = "28px";
+          layer.style.backgroundPosition = "top center";
+          layer.style.backgroundSize = "contain";
+          layer.style.opacity = "0.28";
+        } else {
+          layer.style.inset = "0";
+          layer.style.top = "0";
+          layer.style.right = "0";
+          layer.style.bottom = "0";
+          layer.style.left = "0";
+          layer.style.height = "";
+          layer.style.backgroundPosition = "right 8px center";
+          layer.style.backgroundSize = "auto 70%";
+          layer.style.opacity = "0.22";
+        }
+      } else {
+        // Dedicated emblem / icon box renders centered at full clarity.
+        host.removeAttribute("data-pm-base-frame-preserved");
+        layer.removeAttribute("data-pm-ornament-safe-contrast");
+        layer.removeAttribute("data-pm-fallback-reason");
+        layer.style.inset = "0";
+        layer.style.top = "0";
+        layer.style.right = "0";
+        layer.style.bottom = "0";
+        layer.style.left = "0";
+        layer.style.height = "";
+        layer.style.opacity = "1";
+        layer.style.backgroundPosition = "center";
+        layer.style.backgroundSize = `min(100%, ${Math.max(1, next.width / dpr)}px) auto`;
+      }
     }
   };
 
@@ -189,13 +264,76 @@ export function mountNineSliceSkinLayer(
     get mode() {
       return currentMode;
     },
+    get preservesOfflineBaseFrame() {
+      return preservesOfflineBaseFrame;
+    },
     update(nextSkin, assetUrl) {
       applySkin(nextSkin, assetUrl);
     },
     dispose() {
       layer.parentNode?.removeChild(layer);
       restorePadding();
+      if (previousBaseFrameAttr === null) host.removeAttribute("data-pm-base-frame-preserved");
+      else host.setAttribute("data-pm-base-frame-preserved", previousBaseFrameAttr);
       if (needsPosition && host.style.position === "relative") host.style.position = previousPosition;
+    },
+  };
+}
+
+/**
+ * Mounts a 2-asset UI skin bundle (emblem + frame, plus optional button skin) onto host elements.
+ * When `bundle.frame` is classified `ornament-only`, the frame host's verified stretchable offline
+ * base frame, text contrast, focus rings, and touch hitboxes remain strictly preserved.
+ */
+export function mountUiSkinBundle(
+  hosts: {
+    readonly emblemHost?: HTMLElement | null;
+    readonly frameHost?: HTMLElement | null;
+    readonly buttonHost?: HTMLElement | null;
+  },
+  bundle: UiSkinBundleDescriptorLike,
+  opts: {
+    readonly emblemUrl?: string;
+    readonly frameUrl?: string;
+    readonly buttonUrl?: string;
+    readonly fillCenter?: boolean;
+  } = {},
+): MountedUiSkinBundleHandle {
+  const emblem =
+    hosts.emblemHost && bundle.emblem
+      ? mountNineSliceSkinLayer(hosts.emblemHost, bundle.emblem, {
+          ...(opts.emblemUrl ? { assetUrl: opts.emblemUrl } : {}),
+        })
+      : undefined;
+  const frame =
+    hosts.frameHost && bundle.frame
+      ? mountNineSliceSkinLayer(hosts.frameHost, bundle.frame, {
+          ...(opts.frameUrl ? { assetUrl: opts.frameUrl } : {}),
+          ...(opts.fillCenter !== undefined ? { fillCenter: opts.fillCenter } : {}),
+        })
+      : undefined;
+  const button =
+    hosts.buttonHost && bundle.button
+      ? mountNineSliceSkinLayer(hosts.buttonHost, bundle.button, {
+          ...(opts.buttonUrl ? { assetUrl: opts.buttonUrl } : {}),
+          ...(opts.fillCenter !== undefined ? { fillCenter: opts.fillCenter } : {}),
+        })
+      : undefined;
+
+  return {
+    ...(emblem ? { emblem } : {}),
+    ...(frame ? { frame } : {}),
+    ...(button ? { button } : {}),
+    get frameMode() {
+      return frame ? frame.mode : "none";
+    },
+    get preservesOfflineBaseFrame() {
+      return frame ? frame.preservesOfflineBaseFrame : true;
+    },
+    dispose() {
+      emblem?.dispose();
+      frame?.dispose();
+      button?.dispose();
     },
   };
 }

@@ -1620,6 +1620,79 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     }),
   },
   {
+    operationId: "asset.generate_ui_skin",
+    unifiedTool: "pressmake_asset",
+    action: "generate_ui_skin",
+    permission: "external_media",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: true,
+    requiredCallback: "generateImage",
+    description:
+      "Generate a cohesive 2-asset Game UI skin (transparent Crest/Emblem PNG + 9-slice validated Panel/Frame PNG + descriptor JSON) with safe ornament-only fallback.",
+    unifiedActionDoc:
+      "`generate_ui_skin` (generate 2-asset UI skin pair: alpha-cleaned emblem + 9-slice validated frame + descriptor JSON; safe ornament-only fallback when frame fails 9-slice checks)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "generate_ui_skin: visual theme, material, and mood description for the 2-asset UI skin.",
+        },
+        palette: { type: "string", description: "generate_ui_skin: optional palette summary." },
+        motif: {
+          type: "string",
+          description: "generate_ui_skin: optional shape motif (chamfer, ink-seal, tactical-bracket, rounded-craft, editorial).",
+        },
+        emblemPath: {
+          type: "string",
+          description: 'generate_ui_skin: workspace-relative PNG output path for emblem (default: "assets/ui/skin-emblem.png").',
+        },
+        framePath: {
+          type: "string",
+          description: 'generate_ui_skin: workspace-relative PNG output path for 9-slice frame (default: "assets/ui/skin-frame.png").',
+        },
+        descriptorPath: {
+          type: "string",
+          description: 'generate_ui_skin: workspace-relative JSON output path for validated bundle descriptor (default: "assets/ui/ui-skin.descriptor.json").',
+        },
+        emblemSlotId: { type: "string", description: 'generate_ui_skin: manifest slot ID for emblem (default: "ui-skin-emblem").' },
+        frameSlotId: { type: "string", description: 'generate_ui_skin: manifest slot ID for frame (default: "ui-skin-frame").' },
+        dpr: { type: "number", minimum: 1, maximum: 4, description: "generate_ui_skin: authoring device pixel ratio (default: 2)." },
+        insets: {
+          type: "object",
+          description: "generate_ui_skin: optional explicit 9-slice insets { top, right, bottom, left } in source pixels.",
+          properties: {
+            top: { type: "integer", minimum: 1 },
+            right: { type: "integer", minimum: 1 },
+            bottom: { type: "integer", minimum: 1 },
+            left: { type: "integer", minimum: 1 },
+          },
+          required: ["top", "right", "bottom", "left"],
+        },
+        edgeMode: { type: "string", enum: ["stretch", "repeat", "round"] },
+        updateManifest: { type: "boolean", description: "generate_ui_skin: upsert emblem & frame slots in src/assets.manifest.json (default: true)." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        ignoreArtDirection: { type: "boolean" },
+      },
+      required: ["prompt"],
+    },
+    resultSchema: makeResultSchema(
+      "JSON 2-asset UI skin result with final-PNG SHA-256 digests, validated descriptor, and frameRenderMode (nine-slice or ornament-only).",
+      {
+        operationId: { type: "string" },
+        outcome: { type: "string" },
+        frameRenderMode: { type: "string", enum: ["nine-slice", "ornament-only"] },
+      },
+    ),
+  },
+  {
     operationId: "asset.generate_3d_model",
     unifiedTool: "pressmake_asset",
     action: "generate_3d_model",

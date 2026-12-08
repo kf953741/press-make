@@ -691,6 +691,7 @@ export class StudioWorkerBridge {
       "submitManualFileEdit",
       "submitPlanTurn",
       "generateAndAdoptAsset",
+      "produceUiSkin",
       "generateTtsAsset",
       "processWorkspaceImage",
       "convertBlendToGlb",

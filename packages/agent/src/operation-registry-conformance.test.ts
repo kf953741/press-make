@@ -125,7 +125,7 @@ function makeAllCallbacks(): UnifiedHostToolCallbacks {
 describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Conformance", () => {
   it("declares authoritative frozen inputSchema and resultSchema for ALL canonical operations", () => {
     const allOps = DEFAULT_OPERATION_REGISTRY.listAll();
-    expect(allOps).toHaveLength(31);
+    expect(allOps).toHaveLength(32);
 
     for (const op of allOps) {
       expect(op.inputSchema.type).toBe("object");

@@ -30,7 +30,11 @@ import {
   isProceduralAudioProviderId,
   type AudioCapability,
 } from "./audio-intent-policy.js";
-import { REFRESHED_PROVIDER_IMAGE_MODEL_LISTS } from "./ui-image-models.js";
+import {
+  REFRESHED_PROVIDER_IMAGE_MODEL_LISTS,
+  getDefaultCustomImageModelsForProtocol,
+  migrateDeprecatedBuiltinImageSettings,
+} from "./ui-image-models.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -469,7 +473,8 @@ export function resolveMediaCapabilitiesStatus(params: {
   configuredProviders: ReadonlySet<string> | readonly string[];
   credentialsUnreadable?: boolean;
 }): MediaCapabilitiesStatus {
-  const { settings, credentialsUnreadable = false } = params;
+  const { credentialsUnreadable = false } = params;
+  const settings = migrateDeprecatedBuiltinImageSettings(params.settings).settings;
   const configuredSet =
     params.configuredProviders instanceof Set
       ? params.configuredProviders
@@ -683,11 +688,7 @@ export function resolveMediaCapabilitiesStatus(params: {
     const rawImageModels = uniqueModels(custom.imageModels);
     const imageModels =
       effectiveCapabilities.includes("image") && rawImageModels.length === 0
-        ? imageProtocol === "gemini-image"
-          ? ["gemini-2.5-flash-image"]
-          : imageProtocol === "openai-images"
-            ? ["gpt-image-1"]
-            : ["default-image"]
+        ? getDefaultCustomImageModelsForProtocol(imageProtocol ?? "openai-images")
         : rawImageModels;
     const rawSpeechModels = uniqueModels(custom.speechModels);
     const speechModels =

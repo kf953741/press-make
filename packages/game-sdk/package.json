@@ -23,6 +23,10 @@
       "types": "./dist/testing.d.ts",
       "import": "./dist/testing.js"
     },
+    "./ui-surface": {
+      "types": "./dist/ui-surface/index.d.ts",
+      "import": "./dist/ui-surface/index.js"
+    },
     "./AGENT_GUIDE.md": "./AGENT_GUIDE.md"
   },
   "scripts": {

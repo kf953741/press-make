@@ -46,6 +46,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect((await readdir(path.join(outDir, "slot-adoption"))).sort()).toContain("slot-adoption.css");
   expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("workshop-3d.css");
   expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("vfx-workshop.css");
+  expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("ui-skin-workshop.css");
   expect((await readdir(path.join(outDir, "live-growth"))).sort()).toContain("live-growth.css");
   const builtIndexHtml = await readFile(path.join(outDir, "index.html"), "utf8");
   expect(builtIndexHtml).toContain("./live-growth/live-growth.css");

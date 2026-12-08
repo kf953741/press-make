@@ -26,6 +26,7 @@ const staticFiles = [
   "slot-adoption/slot-adoption.css",
   "workshop/workshop-3d.css",
   "workshop/vfx-workshop.css",
+  "workshop/ui-skin-workshop.css",
   "live-growth/live-growth.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js", "vfx-webgl.js"];

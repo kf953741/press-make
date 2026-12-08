@@ -7,6 +7,13 @@ import {
   GEMINI_TTS_VOICES,
   MINIMAX_SPEECH_VOICES,
   OPENAI_SPEECH_VOICES,
+  REFRESHED_PROVIDER_IMAGE_MODEL_LISTS,
+  STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS,
+  getDefaultCustomImageModelsForProtocol,
+  getReplacementImageModel,
+  isRetiredImageModel,
+  migrateBuiltinImageModelRef,
+  migrateDeprecatedBuiltinImageSettings,
   type AcpDiscoveryStatus,
   type AiSettings,
   type ByokApiProtocol,
@@ -18,6 +25,7 @@ import {
   type ClaudeCodeDiscoveryStatus,
   type CodexDiscoveryStatus,
   type CustomProviderConfig,
+  type DeprecatedImageModelMigration,
   type ImageAdapterProtocol,
   type MediaCapabilitiesStatus,
   type MediaDefaults,
@@ -30,6 +38,14 @@ import {
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 import type { ByokPresetDefinition } from "./types.js";
+
+export {
+  getReplacementImageModel,
+  isRetiredImageModel,
+  migrateBuiltinImageModelRef,
+  migrateDeprecatedBuiltinImageSettings,
+  type DeprecatedImageModelMigration,
+};
 
 export type ProviderCapabilityFilter = "all" | "llm" | "image" | "video" | "model3d" | "audio";
 
@@ -428,6 +444,23 @@ export function resolveEffectiveImageModel(
   if (ref) {
     const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
     if (matched) return matched;
+    const providerEntry = caps.providers.find((p) => p.id === ref.providerId);
+    const stockUrl = STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS[ref.providerId.toLowerCase()];
+    const entryBaseUrl = providerEntry?.baseUrl?.trim().replace(/\/+$/, "").toLowerCase();
+    const isStockBuiltin = Boolean(
+      providerEntry?.builtIn &&
+      stockUrl &&
+      (!entryBaseUrl || entryBaseUrl === stockUrl.replace(/\/+$/, "").toLowerCase()),
+    );
+    if (isStockBuiltin) {
+      const migrated = migrateBuiltinImageModelRef(ref);
+      if (migrated.migrated) {
+        const migratedMatch = list.find(
+          (m) => m.providerId === migrated.ref.providerId && m.modelId === migrated.ref.modelId,
+        );
+        if (migratedMatch) return migratedMatch;
+      }
+    }
   }
   return caps.resolvedDefaults.image ?? list[0] ?? null;
 }
@@ -526,10 +559,8 @@ export function resolveTtsVoiceUiSelection(opts: {
   return { selectValue: voiceSpec.voices[0]!.id, useCustomInput: false };
 }
 
-function getDefaultCustomImageModels(proto: ImageAdapterProtocol): string[] {
-  if (proto === "gemini-image") return ["gemini-2.5-flash-image"];
-  if (proto === "openai-images") return ["gpt-image-1"];
-  return ["default-image"];
+export function getDefaultCustomImageModels(proto: ImageAdapterProtocol): string[] {
+  return getDefaultCustomImageModelsForProtocol(proto);
 }
 
 function getDefaultCustomSpeechModels(proto: SpeechAdapterProtocol): string[] {
@@ -596,7 +627,7 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     imageProtocol: "openai-images",
     speechProtocol: "openai-speech",
     llmModels: ["gpt-4.1", "gpt-4.1-mini", "o3"],
-    imageModels: ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.openai],
     speechModels: ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
     defaultSpeechVoice: "coral",
   },
@@ -612,7 +643,7 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     imageProtocol: "gemini-image",
     speechProtocol: "gemini-tts",
     llmModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
-    imageModels: ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.google],
     speechModels: ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"],
     defaultSpeechVoice: "Sadaltager",
   },
@@ -653,7 +684,7 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     llmProtocol: "openai-completions",
     imageProtocol: "openrouter-chat-image",
     llmModels: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro"],
-    imageModels: ["google/gemini-2.5-flash-image-preview", "openai/gpt-5-image-mini"],
+    imageModels: [...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.openrouter],
     speechModels: [],
   },
   {
@@ -806,12 +837,13 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
 ];
 
 export function buildFallbackMediaCapabilities(
-  settings: AiSettings,
+  rawSettings: AiSettings,
   configuredProviders: readonly string[],
   codexStatus?: CodexDiscoveryStatus | null,
   claudeStatus?: ClaudeCodeDiscoveryStatus | null,
   antigravityStatus?: AcpDiscoveryStatus | null,
 ): MediaCapabilitiesStatus {
+  const settings = migrateDeprecatedBuiltinImageSettings(rawSettings).settings;
   const configuredSet = new Set(configuredProviders);
   const providers: ProviderCatalogEntry[] = [];
   const availableImage: CapabilityModelOption[] = [];
@@ -1136,10 +1168,8 @@ export function buildFallbackMediaCapabilities(
         (m) => m.providerId === configured.providerId && m.modelId === configured.modelId,
       );
       if (found) return found;
-      if (preferNonProcedural) {
-        const provider = list.find((m) => m.providerId === configured.providerId);
-        if (provider) return { ...provider, modelId: configured.modelId, displayName: configured.modelId };
-      }
+      const provider = list.find((m) => m.providerId === configured.providerId);
+      if (provider) return { ...provider, modelId: configured.modelId, displayName: configured.modelId };
     }
     if (preferNonProcedural) {
       const external = list.find((m) => m.protocol !== "procedural-wav");
@@ -1149,7 +1179,15 @@ export function buildFallbackMediaCapabilities(
   };
 
   const defaults = settings.mediaDefaults ?? {};
-  const resolvedImage = pickDefault(availableImage, defaults.image);
+  const configuredImage: MediaModelRef | null | undefined =
+    defaults.image !== undefined
+      ? defaults.image
+      : settings.media?.imageProvider === "codex"
+        ? { providerId: "codex-cli", modelId: "codex-image" }
+        : settings.media?.imageProvider === "gemini" && settings.media.geminiImageModel
+          ? { providerId: "google", modelId: settings.media.geminiImageModel }
+          : undefined;
+  const resolvedImage = pickDefault(availableImage, configuredImage);
   const resolvedSpeech = pickDefault(availableSpeech, defaults.speech);
   const resolvedSfx = pickDefault(availableSfx, defaults.sfx, true);
   const resolvedMusic = pickDefault(availableMusic, defaults.music, true);

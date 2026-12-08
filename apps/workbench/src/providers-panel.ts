@@ -923,7 +923,7 @@ export function createProvidersPanel(
         imgModelsInput.className = "text-field";
         imgModelsInput.type = "text";
         imgModelsInput.value = (override?.imageModels ?? provider.imageModels).join(", ");
-        imgModelsInput.placeholder = "例如：gpt-image-1, dall-e-3";
+        imgModelsInput.placeholder = "例如：gpt-image-2.6, gpt-image-1.5";
         lbl.append(sp, imgModelsInput);
         drawer.appendChild(lbl);
       }

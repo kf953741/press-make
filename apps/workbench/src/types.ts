@@ -1032,6 +1032,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
   } | {
     previewCandidateId: string;
   })): Promise<TurnExecutionResult & { candidateId?: string; idempotencyKey?: string; previewDataUrl?: string }>;
+  produceUiSkin?(req: WorkbenchProduceUiSkinRequest): Promise<WorkbenchUiSkinProduceResult>;
   generateTtsAsset(req: {
     projectId: string;
     projectSessionId: string;
@@ -1935,6 +1936,118 @@ export interface ImportShareFeedbackResponse {
   telemetryEvaluation?: DevicePerformanceBudgetEvaluation;
   sessionSnapshot: CreatorSessionSnapshot;
   allFeedbacks: readonly StoredShareFeedbackEntry[];
+}
+
+export interface WorkbenchUiSkinDescriptor {
+  readonly schemaVersion: 1;
+  readonly role: "emblem" | "frame" | "button" | "icon";
+  readonly path: string;
+  readonly sha256: string;
+  readonly width: number;
+  readonly height: number;
+  readonly dpr: number;
+  readonly insets: { readonly top: number; readonly right: number; readonly bottom: number; readonly left: number };
+  readonly contentPadding: { readonly top: number; readonly right: number; readonly bottom: number; readonly left: number };
+  readonly edgeMode: "stretch" | "repeat" | "round";
+  readonly confidence: "validated" | "ornament-only";
+  readonly alphaMode: "native-alpha" | "chroma-keyed" | "opaque";
+  readonly warnings?: readonly string[];
+}
+
+export interface WorkbenchUiSkinBundleDescriptor {
+  readonly schemaVersion: 1;
+  readonly kind: "pressmake.ui-skin.bundle";
+  readonly bundleId: string;
+  readonly createdAt: string;
+  readonly themePrompt?: string;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly descriptorPath: string;
+  readonly emblemSlotId: string;
+  readonly frameSlotId: string;
+  readonly emblem: WorkbenchUiSkinDescriptor;
+  readonly frame: WorkbenchUiSkinDescriptor;
+  readonly frameRenderMode: "nine-slice" | "ornament-only";
+  readonly fallbackContract: {
+    readonly preserveOfflineBaseFrame: boolean;
+    readonly ornamentPlacement: "header-crest" | "none";
+    readonly minTouchHitboxPx: 44;
+    readonly preserveLiveTextContrast: true;
+    readonly preserveFocusRings: true;
+    readonly reasons: readonly string[];
+  };
+  readonly bundleSha256: string;
+}
+
+export type WorkbenchProduceUiSkinRequest =
+  | {
+      projectId: string;
+      projectSessionId: string;
+      action: "preview" | "generate_and_adopt";
+      themePrompt: string;
+      palette?: string;
+      motif?: string;
+      providerId?: string;
+      modelId?: string;
+      emblemSlotId?: string;
+      frameSlotId?: string;
+      emblemPath?: string;
+      framePath?: string;
+      descriptorPath?: string;
+      dpr?: number;
+      insets?: { top: number; right: number; bottom: number; left: number };
+      edgeMode?: "stretch" | "repeat" | "round";
+      idempotencyKey?: string;
+      expectedRevision: number;
+      expectedCasVersion: number;
+      promoteToRevision?: boolean;
+      turnToken?: string;
+    }
+  | {
+      projectId: string;
+      projectSessionId: string;
+      action: "adopt";
+      previewCandidateId: string;
+      expectedRevision: number;
+      expectedCasVersion: number;
+      promoteToRevision?: boolean;
+      turnToken?: string;
+    }
+  | {
+      projectId: string;
+      projectSessionId: string;
+      action: "discard";
+      previewCandidateId: string;
+    }
+  | {
+      projectId: string;
+      projectSessionId: string;
+      action: "rollback";
+      candidateId?: string;
+      targetRevision?: number;
+      expectedRevision: number;
+      expectedCasVersion: number;
+      turnToken?: string;
+    };
+
+export interface WorkbenchUiSkinProduceResult extends TurnExecutionResult {
+  readonly candidateId?: string;
+  readonly idempotencyKey?: string;
+  readonly emblemPreviewDataUrl?: string;
+  readonly framePreviewDataUrl?: string;
+  readonly emblemAlphaMode?: "native-alpha" | "chroma-keyed";
+  readonly frameAlphaMode?: "native-alpha" | "chroma-keyed";
+  readonly emblemBackgroundRemoved?: boolean;
+  readonly frameBackgroundRemoved?: boolean;
+  readonly descriptor?: WorkbenchUiSkinBundleDescriptor;
+  readonly adopted?: boolean;
+  readonly adoptedVia?: "creator-session" | "workspace-turn";
+  readonly discarded?: boolean;
+  readonly rolledBack?: boolean;
+  readonly restoredRevision?: number;
+  readonly restoredVia?: "creator-session-undo" | "revision-rollback";
+  readonly rollbackTargetRevision?: number;
+  readonly sessionSnapshot?: CreatorSessionSnapshot;
 }
 
 export type PressMakeDesktopApi = PressMakeDesktopBridge;

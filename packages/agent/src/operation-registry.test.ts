@@ -17,8 +17,17 @@ import {
 describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
   it("registers all canonical operations once with permission, impactScope, idempotency, and longRunning metadata", () => {
     const all = DEFAULT_OPERATION_REGISTRY.listAll();
-    expect(all).toHaveLength(31);
+    expect(all).toHaveLength(32);
     expect(QUARANTINED_LEGACY_TOOL_NAMES).toHaveLength(30);
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.generate_ui_skin")).toMatchObject({
+      unifiedTool: "pressmake_asset",
+      action: "generate_ui_skin",
+      permission: "external_media",
+      engineConstraint: "all",
+      readOnly: false,
+      idempotent: true,
+    });
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.generate_ui_skin")?.legacyAlias).toBeUndefined();
     expect(DEFAULT_OPERATION_REGISTRY.get("asset.create_vfx_recipe")).toMatchObject({
       unifiedTool: "pressmake_asset",
       action: "create_vfx_recipe",

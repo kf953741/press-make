@@ -46,6 +46,7 @@ import {
   ExportSingleFileHtmlRequestSchema,
   ExportSourceZipRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
+  ProduceUiSkinRequestSchema,
   GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
   GetChatHistoryRequestSchema,
@@ -1378,6 +1379,16 @@ export function registerDesktopIpc(params: {
     const req = GenerateAndAdoptAssetRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("generateAndAdoptAsset", { ...req, projectSessionId }, 300_000);
+  });
+
+  handle(IPC_CHANNELS.produceUiSkin, (_ev, rawReq) => {
+    const req = ProduceUiSkinRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    if (req.action === "discard") {
+      return params.worker.call("produceUiSkin", { ...req, projectSessionId }, 30_000);
+    }
+    const turnToken = req.turnToken ?? randomUUID();
+    return params.worker.call("produceUiSkin", { ...req, projectSessionId, turnToken }, 300_000);
   });
 
   handle(IPC_CHANNELS.generateTtsAsset, (_ev, rawReq) => {

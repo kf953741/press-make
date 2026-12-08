@@ -1043,7 +1043,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     // Update mediaDefaults.image & mediaDefaults.speech
     const withImageDefault = applyMediaDefaultChange(baseSettings, "image", {
       providerId: "openai",
-      modelId: "dall-e-3",
+      modelId: "gpt-image-1.5",
     });
     const withBothDefaults = applyMediaDefaultChange(withImageDefault, "speech", {
       providerId: "local-kokoro",
@@ -1052,7 +1052,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const caps = buildFallbackMediaCapabilities(withBothDefaults, ["openai", "google"]);
 
     expect(caps.resolvedDefaults.image?.providerId).toBe("openai");
-    expect(caps.resolvedDefaults.image?.modelId).toBe("dall-e-3");
+    expect(caps.resolvedDefaults.image?.modelId).toBe("gpt-image-1.5");
     expect(caps.resolvedDefaults.speech?.providerId).toBe("local-kokoro");
     expect(caps.resolvedDefaults.speech?.modelId).toBe("kokoro-v1");
 
@@ -1060,8 +1060,8 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const imgOverride = resolveEffectiveImageModel(caps, "google::gemini-2.5-flash-image");
     expect(imgOverride?.providerId).toBe("google");
     expect(imgOverride?.modelId).toBe("gemini-2.5-flash-image");
-    expect(resolveEffectiveImageModel(caps, "missing::model")?.modelId).toBe("dall-e-3");
-    expect(resolveEffectiveImageModel(caps, "")?.modelId).toBe("dall-e-3");
+    expect(resolveEffectiveImageModel(caps, "missing::model")?.modelId).toBe("gpt-image-1.5");
+    expect(resolveEffectiveImageModel(caps, "")?.modelId).toBe("gpt-image-1.5");
 
     const speechOverride = resolveEffectiveSpeechModel(caps, "google::gemini-3.1-flash-tts-preview");
     expect(speechOverride?.providerId).toBe("google");
@@ -1079,7 +1079,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const cleaned = removeCustomProviderFromSettings(activeOnCustom, "local-kokoro");
     expect(cleaned.customProviders?.some((c) => c.id === "local-kokoro")).toBe(false);
     expect(cleaned.mediaDefaults?.speech).toBeNull();
-    expect(cleaned.mediaDefaults?.image).toEqual({ providerId: "openai", modelId: "dall-e-3" });
+    expect(cleaned.mediaDefaults?.image).toEqual({ providerId: "openai", modelId: "gpt-image-1.5" });
     expect(cleaned.byok.providerId).toBe("openai");
   });
 
@@ -1448,9 +1448,9 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(
       fallbackCaps.availableModels.image.map((m) => `${m.providerId}:${m.modelId}`),
     ).toEqual([
-      "local-gemini-mirror:gemini-2.5-flash-image",
-      "local-openai-mirror:gpt-image-1",
-      "local-or-mirror:default-image",
+      "local-gemini-mirror:nano-banana-2.1",
+      "local-openai-mirror:gpt-image-2.6",
+      "local-or-mirror:google/gemini-2.5-flash-image-preview",
     ]);
     expect(
       fallbackCaps.availableModels.speech.map((m) => `${m.providerId}:${m.modelId}`),

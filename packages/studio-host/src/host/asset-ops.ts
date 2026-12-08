@@ -2458,6 +2458,7 @@ async function recordCommittedSlotIntoMediaContext(
   }
 }
 
+export { produceUiSkinOp } from "./ui-skin-ops.js";
 export type { AdoptVerifiedAssetToSessionRequest } from "../rpc.js";
 
 /**

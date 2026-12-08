@@ -252,6 +252,7 @@ import {
   generateTtsAssetOp,
   importAndAdoptLocalAssetOp,
   processWorkspaceImageOp,
+  produceUiSkinOp,
   readWorkspaceMediaAssetOp,
   synthesizeProceduralAudioOp,
   useAssetFromLibraryOp,
@@ -322,7 +323,10 @@ import type {
   StudioRollbackResult,
   StudioTtsAssetResult,
   StudioTtsProvider,
+  StudioUiSkinProduceResult,
   TtsPreviewCandidateRecord,
+  UiSkinAdoptedRollbackRecord,
+  UiSkinPreviewCandidateRecord,
   VerifiedInlineImageRecord,
   WorkspaceFileContent,
   WorkspaceFileEntry,
@@ -352,6 +356,7 @@ export type {
   StudioProcedural3DPropResult,
   StudioHostOptions,
   StudioRollbackResult,
+  StudioUiSkinProduceResult,
   RevisionDiffSummary,
   WorkspaceFileKind,
   WorkspaceFileEntry,
@@ -421,6 +426,8 @@ export class StudioHost {
   private readonly studioSkillsDir?: string;
   private readonly pendingPlans = new Map<string, PendingPlan>();
   private readonly imagePreviewCandidates = new Map<string, ImagePreviewCandidateRecord>();
+  private readonly uiSkinPreviewCandidates = new Map<string, UiSkinPreviewCandidateRecord>();
+  private readonly uiSkinRollbackRecords = new Map<string, UiSkinAdoptedRollbackRecord>();
   private readonly ttsPreviewCandidates = new Map<string, TtsPreviewCandidateRecord>();
 
   private activeProject: OpenProjectSession | null = null;
@@ -522,6 +529,8 @@ export class StudioHost {
       pendingWrites: this.pendingWrites,
       closingProjects: this.closingProjects,
       imagePreviewCandidates: this.imagePreviewCandidates,
+      uiSkinPreviewCandidates: this.uiSkinPreviewCandidates,
+      uiSkinRollbackRecords: this.uiSkinRollbackRecords,
       ttsPreviewCandidates: this.ttsPreviewCandidates,
       verifiedInlineImages: this.verifiedInlineImages,
       playSessionTmpDirs: this.playSessionTmpDirs,
@@ -1030,6 +1039,8 @@ export class StudioHost {
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
+    this.uiSkinPreviewCandidates.clear();
+    this.uiSkinRollbackRecords.clear();
     this.activeCreatorSession?.close();
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
@@ -2697,6 +2708,13 @@ export class StudioHost {
     turnOpts?: { turnToken?: string },
   ): Promise<TurnExecutionResult & { candidateId: string; idempotencyKey: string; previewDataUrl?: string }> {
     return generateAndAdoptAssetOp(this.opsCtx, rawReq, turnOpts);
+  }
+
+  produceUiSkin(
+    rawReq: import("./rpc.js").ProduceUiSkinRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioUiSkinProduceResult> {
+    return produceUiSkinOp(this.opsCtx, rawReq, turnOpts);
   }
 
   adoptInlineGeneratedImage(
