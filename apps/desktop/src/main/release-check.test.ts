@@ -11,6 +11,9 @@ import {
   compareSemver,
   DEFAULT_GITHUB_REPO_SLUG,
   MAX_STAGED_ART_KIT_BYTES,
+  MAX_STAGED_ENGINE_LIBS_BYTES,
+  MAX_STAGED_PHASER_BYTES,
+  MAX_STAGED_THREE_BYTES,
   runDesktopReleaseCheck,
 } from "./release-check.js";
 import { closeSmokeHttpServer, listenSmokeHttpServer } from "./smoke-http-server.js";
@@ -260,7 +263,16 @@ describe("runDesktopReleaseCheck", () => {
     await mkdir(path.join(stageDir, "renderer"), { recursive: true });
     await mkdir(path.join(stageDir, "dist"), { recursive: true });
     const sdkDir = path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist");
-    for (const relative of ["extra-runtime/scripts/process_actor_glb.py", "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js"]) {
+    for (const relative of [
+      "extra-runtime/scripts/process_actor_glb.py",
+      "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
+      "extra-runtime/engine-libs/phaser/package.json",
+      "extra-runtime/engine-libs/phaser/dist/phaser.js",
+      "extra-runtime/engine-libs/three/package.json",
+      "extra-runtime/engine-libs/three/build/three.module.js",
+      "extra-runtime/engine-libs/three/build/three.core.js",
+      "extra-runtime/worker/behavior-module-quickjs.wasm",
+    ]) {
       const staged = path.join(stageDir, relative);
       await mkdir(path.dirname(staged), { recursive: true });
       await writeFile(staged, "fixture");
@@ -289,6 +301,7 @@ describe("runDesktopReleaseCheck", () => {
     await mkdir(sdkDir, { recursive: true });
     await writeFile(path.join(sdkDir, "index.js"), "// SDK");
     await writeFile(path.join(stageDir, "dist", "main.mjs"), "// staged main");
+    await writeFile(path.join(stageDir, "dist", "packaged-smoke.mjs"), "// staged smoke");
     await writeFile(path.join(stageDir, "dist", "preload.cjs"), "// staged preload");
     await mkdir(path.join(stageDir, "extra-runtime", "worker"), { recursive: true });
 
@@ -313,6 +326,16 @@ describe("runDesktopReleaseCheck", () => {
     expect(okReport.ok, JSON.stringify(okReport.errors)).toBe(true);
     expect(okReport.errors).toEqual([]);
     expect(okReport.warnings.length).toBeGreaterThan(0); // missing signing creds advisory
+    expect(okReport.engineLibsBreakdown).toBeDefined();
+    expect(okReport.engineLibsBreakdown?.phaser.files).toBe(2);
+    expect(okReport.engineLibsBreakdown?.three.files).toBe(3);
+    expect(okReport.engineLibsBreakdown?.gameSdk.files).toBe(1);
+    expect(okReport.engineLibsBreakdown?.threeRuntime.files).toBe(1);
+    expect(okReport.engineLibsBreakdown?.total.files).toBe(7);
+    expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs")?.status).toBe("pass");
+    expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs/phaser")?.status).toBe("pass");
+    expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs/three")?.status).toBe("pass");
+    expect(okReport.checks.find((c) => c.id === "staged_hygiene:no_duplicate_main_quickjs_wasm")?.status).toBe("pass");
 
     const stagedPayload = path.join(stagedArtKit, relativePath);
     async function auditPayloadFailure(message: RegExp) {
@@ -375,6 +398,8 @@ describe("runDesktopReleaseCheck", () => {
     await mkdir(path.join(stageDir, "extra-runtime", "worker"), { recursive: true });
     await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist"), { recursive: true });
     await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "three-runtime", "dist"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "phaser", "dist"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "three", "build"), { recursive: true });
     await mkdir(path.join(stageDir, "extra-runtime", "scripts"), { recursive: true });
     await mkdir(path.join(root, "packages", "core", "assets", "art-kit", "hdri"), { recursive: true });
     await mkdir(path.join(stageDir, "extra-runtime", "art-kit", "hdri"), { recursive: true });
@@ -407,10 +432,17 @@ describe("runDesktopReleaseCheck", () => {
     await writeFile(path.join(stageDir, "renderer", "glb-webgl.js"), "// webgl");
     await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist", "index.js"), "// sdk");
     await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "three-runtime", "dist", "index.js"), "// 3d");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "phaser", "package.json"), "{}");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "phaser", "dist", "phaser.js"), "// phaser");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "three", "package.json"), "{}");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "three", "build", "three.module.js"), "// three");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "three", "build", "three.core.js"), "// core");
     await writeFile(path.join(stageDir, "extra-runtime", "scripts", "process_actor_glb.py"), "# py");
     await writeFile(path.join(stageDir, "extra-runtime", "worker", "pressmake-mcp.mjs"), "// mcp");
     await writeFile(path.join(stageDir, "extra-runtime", "worker", "acp-stdio-relay.mjs"), "// acp");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "behavior-module-quickjs.wasm"), "wasm");
     await writeFile(path.join(stageDir, "dist", "main.mjs"), 'const DRIVER = "electron-shared-verification@1.0.0";');
+    await writeFile(path.join(stageDir, "dist", "packaged-smoke.mjs"), "// smoke");
     await writeFile(path.join(stageDir, "dist", "preload.cjs"), "// preload");
     await writeFile(path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"), 'const MSG = "run_shared_verification";');
 
@@ -456,5 +488,126 @@ describe("runDesktopReleaseCheck", () => {
     });
     expect(missingMarker.ok).toBe(false);
     expect(missingMarker.errors.join(" ")).toContain("electron-shared-verification@");
+
+    // Embedding smoke harness marker in dist/main.mjs MUST fail release check
+    await writeFile(
+      path.join(stageDir, "dist", "main.mjs"),
+      'const DRIVER = "electron-shared-verification@1.0.0"; const LEAK = "safe_storage_byok_canary_zero_leak";',
+    );
+    const embeddedSmoke = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      repoRoot: root,
+      stageDir,
+      platform: "darwin",
+      env: {},
+      verifySharedVerificationBundle: true,
+    });
+    expect(embeddedSmoke.ok).toBe(false);
+    expect(embeddedSmoke.errors.join(" ")).toContain("safe_storage_byok_canary_zero_leak");
+  });
+
+  it("enforces engine-libs size ceilings, breakdown telemetry, symlink protection, and deduplicated QuickJS WASM", async () => {
+    const root = await makeTempDir();
+    const desktopDir = path.join(root, "apps", "desktop");
+    const stageDir = path.join(root, "stage");
+
+    const requiredStagedFiles = [
+      "dist/main.mjs",
+      "dist/packaged-smoke.mjs",
+      "dist/preload.cjs",
+      "renderer/index.html",
+      "renderer/app.js",
+      "renderer/glb-webgl.js",
+      "extra-runtime/worker/studio-worker.mjs",
+      "extra-runtime/worker/pressmake-mcp.mjs",
+      "extra-runtime/worker/acp-stdio-relay.mjs",
+      "extra-runtime/worker/behavior-module-quickjs.wasm",
+      "extra-runtime/engine-libs/phaser/package.json",
+      "extra-runtime/engine-libs/phaser/dist/phaser.js",
+      "extra-runtime/engine-libs/three/package.json",
+      "extra-runtime/engine-libs/three/build/three.module.js",
+      "extra-runtime/engine-libs/three/build/three.core.js",
+      "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
+      "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
+      "extra-runtime/scripts/process_actor_glb.py",
+    ];
+    for (const rel of requiredStagedFiles) {
+      const abs = path.join(stageDir, rel);
+      await mkdir(path.dirname(abs), { recursive: true });
+      await writeFile(abs, "ok");
+    }
+    await mkdir(path.join(desktopDir, "dist", "main"), { recursive: true });
+    await mkdir(path.join(desktopDir, "dist", "preload"), { recursive: true });
+    await writeFile(path.join(desktopDir, "package.json"), JSON.stringify({ version: "1.0.0" }));
+    await writeFile(path.join(desktopDir, "dist", "main", "index.js"), "// main");
+    await writeFile(path.join(desktopDir, "dist", "preload", "index.cjs"), "// preload");
+
+    const payloadBytes = Buffer.from("art-kit-fixture");
+    const manifest = JSON.stringify({
+      schemaVersion: 1,
+      generator: "fixture",
+      totalBytes: payloadBytes.length,
+      maxBudgetBytes: 1024,
+      entries: [{ id: "h", kind: "hdri", relativePath: "hdri/a.hdr", bytes: payloadBytes.length, sha256: sha256Hex(payloadBytes), format: "hdr" }],
+    });
+    for (const dir of [path.join(root, "packages", "core", "assets", "art-kit"), path.join(stageDir, "extra-runtime", "art-kit")]) {
+      await mkdir(path.join(dir, "hdri"), { recursive: true });
+      await writeFile(path.join(dir, "manifest.json"), manifest);
+      await writeFile(path.join(dir, "hdri", "a.hdr"), payloadBytes);
+    }
+    for (const f of [
+      path.join(root, "packages", "core", "scripts", "kitbash", "build_kitbash.py"),
+      path.join(stageDir, "extra-runtime", "kitbash", "build_kitbash.py"),
+    ]) {
+      await mkdir(path.dirname(f), { recursive: true });
+      await writeFile(f, "print('ok')\n");
+    }
+
+    expect(MAX_STAGED_ENGINE_LIBS_BYTES).toBe(40 * 1024 * 1024);
+    expect(MAX_STAGED_PHASER_BYTES).toBe(16 * 1024 * 1024);
+    expect(MAX_STAGED_THREE_BYTES).toBe(20 * 1024 * 1024);
+
+    // Over-budget phaser, three, total engine-libs, and redundant dist WASM must all fail cleanly
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "phaser", "dist", "phaser.js"), Buffer.alloc(1024));
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "three", "build", "three.core.js"), Buffer.alloc(2048));
+    await writeFile(path.join(stageDir, "dist", "behavior-module-quickjs.wasm"), "duplicate-wasm");
+
+    const overBudget = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      repoRoot: root,
+      stageDir,
+      platform: "darwin",
+      env: {},
+      maxPhaserBytes: 512,
+      maxThreeBytes: 1024,
+      maxEngineLibsBytes: 2048,
+    });
+    expect(overBudget.ok).toBe(false);
+    expect(overBudget.checks.find((c) => c.id === "staged_budget:engine-libs/phaser")?.status).toBe("fail");
+    expect(overBudget.checks.find((c) => c.id === "staged_budget:engine-libs/three")?.status).toBe("fail");
+    expect(overBudget.checks.find((c) => c.id === "staged_budget:engine-libs")?.status).toBe("fail");
+    expect(overBudget.checks.find((c) => c.id === "staged_hygiene:no_duplicate_main_quickjs_wasm")?.status).toBe("fail");
+    expect(overBudget.engineLibsBreakdown?.phaser.bytes).toBeGreaterThanOrEqual(1024);
+    expect(overBudget.engineLibsBreakdown?.three.bytes).toBeGreaterThanOrEqual(2048);
+
+    // Symlink inside engine-libs must be rejected
+    await rm(path.join(stageDir, "dist", "behavior-module-quickjs.wasm"));
+    if (process.platform !== "win32") {
+      const symlinkPath = path.join(stageDir, "extra-runtime", "engine-libs", "phaser", "evil-link");
+      await symlink(path.join(desktopDir, "package.json"), symlinkPath);
+      const symReport = await runDesktopReleaseCheck({
+        appVersion: "1.0.0",
+        desktopDir,
+        repoRoot: root,
+        stageDir,
+        platform: "darwin",
+        env: {},
+      });
+      expect(symReport.ok).toBe(false);
+      expect(symReport.checks.find((c) => c.id === "staged_budget:engine-libs/phaser")?.message).toMatch(/symlink/i);
+      expect(symReport.checks.find((c) => c.id === "staged_budget:engine-libs")?.message).toMatch(/symlink/i);
+    }
   });
 });

@@ -7,6 +7,9 @@ export const DEFAULT_GITHUB_REPO_SLUG = "kf953741/press-make";
 export const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_UPDATE_TIMEOUT_MS = 8_000;
 export const MAX_STAGED_ART_KIT_BYTES = 12 * 1024 * 1024;
+export const MAX_STAGED_ENGINE_LIBS_BYTES = 40 * 1024 * 1024;
+export const MAX_STAGED_PHASER_BYTES = 16 * 1024 * 1024;
+export const MAX_STAGED_THREE_BYTES = 20 * 1024 * 1024;
 
 const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,38}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
 
@@ -420,6 +423,20 @@ export interface ReleaseReadinessCheck {
   message: string;
 }
 
+export interface StagedDirectoryMetrics {
+  bytes: number;
+  files: number;
+}
+
+export interface StagedEngineLibsBreakdown {
+  total: StagedDirectoryMetrics;
+  phaser: StagedDirectoryMetrics;
+  three: StagedDirectoryMetrics;
+  gameSdk: StagedDirectoryMetrics;
+  threeRuntime: StagedDirectoryMetrics;
+  other: StagedDirectoryMetrics;
+}
+
 export interface DesktopReleaseCheckOptions {
   appVersion: string;
   desktopDir: string;
@@ -427,6 +444,9 @@ export interface DesktopReleaseCheckOptions {
   stageDir?: string;
   verifySharedVerificationBundle?: boolean;
   maxArtKitBytes?: number;
+  maxEngineLibsBytes?: number;
+  maxPhaserBytes?: number;
+  maxThreeBytes?: number;
   requiredFiles?: readonly string[];
   platform?: NodeJS.Platform;
   env?: Readonly<Record<string, string | undefined>>;
@@ -439,6 +459,11 @@ export interface DesktopReleaseCheckReport {
   checks: ReleaseReadinessCheck[];
   errors: string[];
   warnings: string[];
+  engineLibsBreakdown?: StagedEngineLibsBreakdown;
+}
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -450,8 +475,12 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function measureDirectoryBytesNoSymlinks(rootDir: string): Promise<{ ok: true; totalBytes: number } | { ok: false; error: string }> {
+async function measureDirectoryNoSymlinks(
+  rootDir: string,
+  label: string,
+): Promise<{ ok: true; totalBytes: number; fileCount: number } | { ok: false; error: string }> {
   let totalBytes = 0;
+  let fileCount = 0;
   async function walk(dir: string): Promise<string | null> {
     let entries;
     try {
@@ -463,24 +492,27 @@ async function measureDirectoryBytesNoSymlinks(rootDir: string): Promise<{ ok: t
       const full = path.join(dir, entry.name);
       const st = await lstat(full);
       if (st.isSymbolicLink()) {
-        return `Symlink forbidden inside staged art-kit: ${full}`;
+        return `Symlink forbidden inside staged ${label}: ${full}`;
       }
       if (st.isDirectory()) {
         const err = await walk(full);
         if (err) return err;
       } else if (st.isFile()) {
         totalBytes += st.size;
+        fileCount += 1;
+      } else {
+        return `Unexpected non-regular file inside staged ${label}: ${full}`;
       }
     }
     return null;
   }
   const rootStat = await lstat(rootDir).catch(() => null);
   if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return { ok: false, error: `Missing staged directory: ${rootDir}` };
+    return { ok: false, error: `Missing staged ${label} directory: ${rootDir}` };
   }
   const walkErr = await walk(rootDir);
   if (walkErr) return { ok: false, error: walkErr };
-  return { ok: true, totalBytes };
+  return { ok: true, totalBytes, fileCount };
 }
 
 /**
@@ -493,6 +525,7 @@ export async function runDesktopReleaseCheck(
   const checks: ReleaseReadinessCheck[] = [];
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
+  let engineLibsBreakdown: StagedEngineLibsBreakdown | undefined;
 
   if (isValidSemver(options.appVersion)) {
     checks.push({
@@ -565,6 +598,7 @@ export async function runDesktopReleaseCheck(
     const repoRoot = options.repoRoot ?? path.resolve(options.desktopDir, "../..");
     const stagedRequired = [
       "dist/main.mjs",
+      "dist/packaged-smoke.mjs",
       "dist/preload.cjs",
       "renderer/index.html",
       "renderer/app.js",
@@ -572,6 +606,11 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/worker/studio-worker.mjs",
       "extra-runtime/worker/pressmake-mcp.mjs",
       "extra-runtime/worker/acp-stdio-relay.mjs",
+      "extra-runtime/worker/behavior-module-quickjs.wasm",
+      "extra-runtime/engine-libs/phaser/package.json",
+      "extra-runtime/engine-libs/three/package.json",
+      "extra-runtime/engine-libs/three/build/three.module.js",
+      "extra-runtime/engine-libs/three/build/three.core.js",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
       "extra-runtime/scripts/process_actor_glb.py",
@@ -588,12 +627,28 @@ export async function runDesktopReleaseCheck(
       });
     }
 
+    const duplicateMainWasm = await lstat(
+      path.join(options.stageDir, "dist", "behavior-module-quickjs.wasm"),
+    ).then(() => true, () => false);
+    checks.push({
+      id: "staged_hygiene:no_duplicate_main_quickjs_wasm",
+      status: duplicateMainWasm ? "fail" : "pass",
+      message: duplicateMainWasm
+        ? "Redundant dist/behavior-module-quickjs.wasm found in staged app.asar payload (only extra-runtime/worker/behavior-module-quickjs.wasm is needed)"
+        : "No redundant dist/behavior-module-quickjs.wasm in staged app.asar payload",
+    });
+
     if (options.verifySharedVerificationBundle) {
       const bundleSpecs: ReadonlyArray<{
         readonly rel: string;
         readonly requiredMarker: string;
+        readonly forbiddenMarker?: string;
       }> = [
-        { rel: "dist/main.mjs", requiredMarker: "electron-shared-verification@" },
+        {
+          rel: "dist/main.mjs",
+          requiredMarker: "electron-shared-verification@",
+          forbiddenMarker: "safe_storage_byok_canary_zero_leak",
+        },
         { rel: "extra-runtime/worker/studio-worker.mjs", requiredMarker: "run_shared_verification" },
       ];
       for (const spec of bundleSpecs) {
@@ -609,14 +664,17 @@ export async function runDesktopReleaseCheck(
         const source = await readFile(abs, "utf8");
         const hasPlaywrightImport = /(?:from|require\s*\(|import\s*\()\s*["']playwright(?:-core)?["']/.test(source);
         const hasRequiredMarker = source.includes(spec.requiredMarker);
+        const hasForbiddenMarker = spec.forbiddenMarker ? source.includes(spec.forbiddenMarker) : false;
         checks.push({
           id: `staged_shared_verification:${spec.rel}`,
-          status: !hasPlaywrightImport && hasRequiredMarker ? "pass" : "fail",
+          status: !hasPlaywrightImport && hasRequiredMarker && !hasForbiddenMarker ? "pass" : "fail",
           message: hasPlaywrightImport
             ? `Staged ${spec.rel} illegally imports playwright-core`
             : !hasRequiredMarker
               ? `Staged ${spec.rel} is missing required shared verification marker "${spec.requiredMarker}"`
-              : `Staged ${spec.rel} bundles shared verification transport with zero playwright-core imports`,
+              : hasForbiddenMarker
+                ? `Staged ${spec.rel} illegally embeds extracted smoke harness marker "${spec.forbiddenMarker}"`
+                : `Staged ${spec.rel} bundles shared verification transport with zero playwright-core imports`,
         });
       }
     }
@@ -676,7 +734,7 @@ export async function runDesktopReleaseCheck(
         message: `Staged art-kit manifest or payload verification failed: ${String(error)}`,
       });
     }
-    const measured = await measureDirectoryBytesNoSymlinks(artKitDir);
+    const measured = await measureDirectoryNoSymlinks(artKitDir, "art-kit");
     if (!measured.ok) {
       checks.push({
         id: "staged_budget:art-kit",
@@ -687,14 +745,132 @@ export async function runDesktopReleaseCheck(
       checks.push({
         id: "staged_budget:art-kit",
         status: "fail",
-        message: `Staged art-kit size (${(measured.totalBytes / (1024 * 1024)).toFixed(2)} MB) exceeds ${(maxArtKitBytes / (1024 * 1024)).toFixed(2)} MB budget`,
+        message: `Staged art-kit size (${formatMb(measured.totalBytes)}) exceeds ${formatMb(maxArtKitBytes)} budget`,
       });
     } else {
       checks.push({
         id: "staged_budget:art-kit",
         status: "pass",
-        message: `Staged art-kit size (${(measured.totalBytes / (1024 * 1024)).toFixed(2)} MB) is within ${(maxArtKitBytes / (1024 * 1024)).toFixed(2)} MB budget`,
+        message: `Staged art-kit size (${formatMb(measured.totalBytes)}) is within ${formatMb(maxArtKitBytes)} budget`,
       });
+    }
+
+    // Enforce strict engine-libs size ceilings and emit size/file-count breakdown telemetry
+    const maxEngineLibsBytes = options.maxEngineLibsBytes ?? MAX_STAGED_ENGINE_LIBS_BYTES;
+    const maxPhaserBytes = options.maxPhaserBytes ?? MAX_STAGED_PHASER_BYTES;
+    const maxThreeBytes = options.maxThreeBytes ?? MAX_STAGED_THREE_BYTES;
+    const engineLibsDir = path.join(options.stageDir, "extra-runtime", "engine-libs");
+    const [
+      engineLibsMeasured,
+      phaserMeasured,
+      threeMeasured,
+      gameSdkMeasured,
+      threeRuntimeMeasured,
+    ] = await Promise.all([
+      measureDirectoryNoSymlinks(engineLibsDir, "engine-libs"),
+      measureDirectoryNoSymlinks(path.join(engineLibsDir, "phaser"), "engine-libs/phaser"),
+      measureDirectoryNoSymlinks(path.join(engineLibsDir, "three"), "engine-libs/three"),
+      measureDirectoryNoSymlinks(path.join(engineLibsDir, "@pressmake", "game-sdk"), "engine-libs/@pressmake/game-sdk"),
+      measureDirectoryNoSymlinks(path.join(engineLibsDir, "@pressmake", "three-runtime"), "engine-libs/@pressmake/three-runtime"),
+    ]);
+
+    if (!phaserMeasured.ok) {
+      checks.push({
+        id: "staged_budget:engine-libs/phaser",
+        status: "fail",
+        message: phaserMeasured.error,
+      });
+    } else if (phaserMeasured.totalBytes > maxPhaserBytes) {
+      checks.push({
+        id: "staged_budget:engine-libs/phaser",
+        status: "fail",
+        message: `Staged engine-libs/phaser size (${formatMb(phaserMeasured.totalBytes)}, ${phaserMeasured.fileCount} files) exceeds ${formatMb(maxPhaserBytes)} budget`,
+      });
+    } else {
+      checks.push({
+        id: "staged_budget:engine-libs/phaser",
+        status: "pass",
+        message: `Staged engine-libs/phaser size (${formatMb(phaserMeasured.totalBytes)}, ${phaserMeasured.fileCount} files) is within ${formatMb(maxPhaserBytes)} budget`,
+      });
+    }
+
+    if (!threeMeasured.ok) {
+      checks.push({
+        id: "staged_budget:engine-libs/three",
+        status: "fail",
+        message: threeMeasured.error,
+      });
+    } else if (threeMeasured.totalBytes > maxThreeBytes) {
+      checks.push({
+        id: "staged_budget:engine-libs/three",
+        status: "fail",
+        message: `Staged engine-libs/three size (${formatMb(threeMeasured.totalBytes)}, ${threeMeasured.fileCount} files) exceeds ${formatMb(maxThreeBytes)} budget`,
+      });
+    } else {
+      checks.push({
+        id: "staged_budget:engine-libs/three",
+        status: "pass",
+        message: `Staged engine-libs/three size (${formatMb(threeMeasured.totalBytes)}, ${threeMeasured.fileCount} files) is within ${formatMb(maxThreeBytes)} budget`,
+      });
+    }
+
+    if (!engineLibsMeasured.ok) {
+      checks.push({
+        id: "staged_budget:engine-libs",
+        status: "fail",
+        message: engineLibsMeasured.error,
+      });
+    } else {
+      const phaserMetrics: StagedDirectoryMetrics = phaserMeasured.ok
+        ? { bytes: phaserMeasured.totalBytes, files: phaserMeasured.fileCount }
+        : { bytes: 0, files: 0 };
+      const threeMetrics: StagedDirectoryMetrics = threeMeasured.ok
+        ? { bytes: threeMeasured.totalBytes, files: threeMeasured.fileCount }
+        : { bytes: 0, files: 0 };
+      const gameSdkMetrics: StagedDirectoryMetrics = gameSdkMeasured.ok
+        ? { bytes: gameSdkMeasured.totalBytes, files: gameSdkMeasured.fileCount }
+        : { bytes: 0, files: 0 };
+      const threeRuntimeMetrics: StagedDirectoryMetrics = threeRuntimeMeasured.ok
+        ? { bytes: threeRuntimeMeasured.totalBytes, files: threeRuntimeMeasured.fileCount }
+        : { bytes: 0, files: 0 };
+      const accountedBytes =
+        phaserMetrics.bytes + threeMetrics.bytes + gameSdkMetrics.bytes + threeRuntimeMetrics.bytes;
+      const accountedFiles =
+        phaserMetrics.files + threeMetrics.files + gameSdkMetrics.files + threeRuntimeMetrics.files;
+      const otherMetrics: StagedDirectoryMetrics = {
+        bytes: Math.max(0, engineLibsMeasured.totalBytes - accountedBytes),
+        files: Math.max(0, engineLibsMeasured.fileCount - accountedFiles),
+      };
+      engineLibsBreakdown = {
+        total: { bytes: engineLibsMeasured.totalBytes, files: engineLibsMeasured.fileCount },
+        phaser: phaserMetrics,
+        three: threeMetrics,
+        gameSdk: gameSdkMetrics,
+        threeRuntime: threeRuntimeMetrics,
+        other: otherMetrics,
+      };
+      const breakdownDetail =
+        `[phaser=${formatMb(phaserMetrics.bytes)}/${phaserMetrics.files} files, ` +
+        `three=${formatMb(threeMetrics.bytes)}/${threeMetrics.files} files, ` +
+        `game-sdk=${formatMb(gameSdkMetrics.bytes)}/${gameSdkMetrics.files} files, ` +
+        `three-runtime=${formatMb(threeRuntimeMetrics.bytes)}/${threeRuntimeMetrics.files} files` +
+        (otherMetrics.files > 0 || otherMetrics.bytes > 0
+          ? `, other=${formatMb(otherMetrics.bytes)}/${otherMetrics.files} files`
+          : "") +
+        "]";
+      if (engineLibsMeasured.totalBytes > maxEngineLibsBytes) {
+        checks.push({
+          id: "staged_budget:engine-libs",
+          status: "fail",
+          message: `Staged engine-libs size (${formatMb(engineLibsMeasured.totalBytes)}, ${engineLibsMeasured.fileCount} files) exceeds ${formatMb(maxEngineLibsBytes)} budget ${breakdownDetail}`,
+        });
+      } else {
+        checks.push({
+          id: "staged_budget:engine-libs",
+          status: "pass",
+          message: `Staged engine-libs size (${formatMb(engineLibsMeasured.totalBytes)}, ${engineLibsMeasured.fileCount} files) is within ${formatMb(maxEngineLibsBytes)} budget ${breakdownDetail}`,
+        });
+      }
     }
   }
 
@@ -728,5 +904,6 @@ export async function runDesktopReleaseCheck(
     checks,
     errors,
     warnings,
+    ...(engineLibsBreakdown ? { engineLibsBreakdown } : {}),
   };
 }

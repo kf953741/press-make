@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire, isBuiltin } from "node:module";
 import { build } from "esbuild";
-import { runDesktopReleaseCheck } from "../dist/main/release-check.js";
 import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
 import { buildWindowsGodotSandbox } from "../../../packages/engines/godot-4/scripts/build-win-godot-sandbox.mjs";
 import { assertBuiltWorkbenchAssets } from "../../workbench/scripts/build.mjs";
@@ -16,6 +15,222 @@ const stageDir = path.join(desktopDir, "build-stage");
 const extraRuntimeDir = path.join(stageDir, "extra-runtime");
 const workerStageDir = path.join(extraRuntimeDir, "worker");
 
+const LICENSE_FILE_RE = /^LICENSE(?:\.[A-Za-z0-9_-]+)?$/i;
+const FORBIDDEN_THREE_BUILD_RE = /(?:^|\/)(?:three\.cjs|three\.webgpu(?:\..*)?\.js|three\.tsl(?:\..*)?\.js)$/i;
+
+export function isInsideDir(targetPath, rootDir) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+export async function assertRegularPayloadTree(root) {
+  const entry = await lstat(root);
+  if (entry.isSymbolicLink()) throw new Error(`Symlink forbidden in staged runtime payload: ${root}`);
+  if (entry.isDirectory()) {
+    for (const name of await readdir(root)) await assertRegularPayloadTree(path.join(root, name));
+  } else if (!entry.isFile()) {
+    throw new Error(`Expected a regular runtime payload file: ${root}`);
+  }
+}
+
+export async function stageRegularFile(source, destination, canonicalSourceRoot) {
+  const st = await lstat(source);
+  if (st.isSymbolicLink()) throw new Error(`Symlink forbidden in staged runtime payload: ${source}`);
+  if (!st.isFile()) throw new Error(`Expected a regular runtime payload file: ${source}`);
+  if (canonicalSourceRoot) {
+    const [realSrc, realRoot] = await Promise.all([realpath(source), realpath(canonicalSourceRoot)]);
+    if (!isInsideDir(realSrc, realRoot)) {
+      throw new Error(`Staged runtime payload escapes source root: ${source}`);
+    }
+  }
+  await mkdir(path.dirname(destination), { recursive: true });
+  await cp(source, destination, { dereference: false });
+  const dstStat = await lstat(destination);
+  if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+    throw new Error(`Expected staged regular runtime payload file: ${destination}`);
+  }
+}
+
+export async function stagePayloadTree(source, destination, canonicalSourceRoot) {
+  await assertRegularPayloadTree(source);
+  if (canonicalSourceRoot) {
+    const [realSrc, realRoot] = await Promise.all([realpath(source), realpath(canonicalSourceRoot)]);
+    if (!isInsideDir(realSrc, realRoot)) {
+      throw new Error(`Staged runtime payload escapes source root: ${source}`);
+    }
+  }
+  await mkdir(path.dirname(destination), { recursive: true });
+  await cp(source, destination, {
+    recursive: true,
+    dereference: false,
+    filter: async (file) => {
+      if ((await lstat(file)).isSymbolicLink()) {
+        throw new Error(`Symlink forbidden in staged runtime payload: ${file}`);
+      }
+      return true;
+    },
+  });
+  await assertRegularPayloadTree(destination);
+}
+
+function collectExportStringTargets(value, out) {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectExportStringTargets(item, out);
+  } else if (value && typeof value === "object") {
+    for (const nested of Object.values(value)) collectExportStringTargets(nested, out);
+  }
+}
+
+function normalizePackageRelativePath(rawTarget) {
+  const normalized = path.posix.normalize(rawTarget.replace(/\\/g, "/")).replace(/^\.\//, "");
+  if (!normalized || normalized === "." || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) {
+    throw new Error(`Invalid package relative entry path: ${rawTarget}`);
+  }
+  return normalized;
+}
+
+export function resolvePhaserRuntimeEntries(pkgJson) {
+  const rawTargets = [];
+  for (const field of ["browser", "module", "main"]) {
+    const value = pkgJson?.[field];
+    if (typeof value === "string") rawTargets.push(value);
+  }
+  if (pkgJson?.exports) {
+    collectExportStringTargets(pkgJson.exports, rawTargets);
+  }
+  const distEntries = new Set();
+  for (const rawTarget of rawTargets) {
+    if (rawTarget.includes("*")) continue;
+    const rel = normalizePackageRelativePath(rawTarget);
+    if (!rel.startsWith("dist/")) continue;
+    distEntries.add(rel);
+  }
+  if (distEntries.size === 0) {
+    throw new Error("Could not resolve any runtime dist/ entry from phaser/package.json");
+  }
+  return [...distEntries].sort();
+}
+
+export async function stagePhaserPackage(sourceDir, destinationDir) {
+  const canonicalRoot = await realpath(sourceDir);
+  const pkgPath = path.join(canonicalRoot, "package.json");
+  await stageRegularFile(pkgPath, path.join(destinationDir, "package.json"), canonicalRoot);
+  const pkgJson = JSON.parse(await readFile(pkgPath, "utf8"));
+  const stagedFiles = ["package.json"];
+
+  for (const entry of await readdir(canonicalRoot)) {
+    if (!LICENSE_FILE_RE.test(entry)) continue;
+    await stageRegularFile(
+      path.join(canonicalRoot, entry),
+      path.join(destinationDir, entry),
+      canonicalRoot,
+    );
+    stagedFiles.push(entry);
+  }
+
+  const distEntries = resolvePhaserRuntimeEntries(pkgJson);
+  for (const rel of distEntries) {
+    await stageRegularFile(
+      path.join(canonicalRoot, rel),
+      path.join(destinationDir, rel),
+      canonicalRoot,
+    );
+    stagedFiles.push(rel);
+  }
+
+  await assertRegularPayloadTree(destinationDir);
+  return { stagedFiles: stagedFiles.sort() };
+}
+
+export async function resolveThreeBuildEntries(pkgJson, canonicalRoot) {
+  const rootExport = pkgJson?.exports?.["."];
+  const importTarget =
+    typeof rootExport === "string"
+      ? rootExport
+      : typeof rootExport?.import === "string"
+        ? rootExport.import
+        : typeof pkgJson?.module === "string"
+          ? pkgJson.module
+          : null;
+  if (!importTarget) {
+    throw new Error("Could not resolve ESM entry point from three/package.json");
+  }
+  const normalizedImport = normalizePackageRelativePath(importTarget);
+  if (!normalizedImport.startsWith("build/") || FORBIDDEN_THREE_BUILD_RE.test(normalizedImport)) {
+    throw new Error(`Unexpected three ESM entry target: ${importTarget}`);
+  }
+
+  const buildEntries = new Set([normalizedImport]);
+  const coreRel = "build/three.core.js";
+  if (existsSync(path.join(canonicalRoot, coreRel))) {
+    buildEntries.add(coreRel);
+  }
+
+  // Only include minified module if explicitly referenced in package.json exports.
+  const allExportTargets = [];
+  if (pkgJson?.exports) collectExportStringTargets(pkgJson.exports, allExportTargets);
+  for (const rawTarget of allExportTargets) {
+    if (rawTarget.includes("*")) continue;
+    const rel = normalizePackageRelativePath(rawTarget);
+    if (rel === "build/three.module.min.js") {
+      buildEntries.add(rel);
+    }
+  }
+
+  // Follow any relative static imports/re-exports inside the ESM entry (e.g. `./three.core.js`).
+  const entrySource = await readFile(path.join(canonicalRoot, normalizedImport), "utf8");
+  const entryDirPosix = path.posix.dirname(normalizedImport);
+  for (const match of entrySource.matchAll(/(?:import|export)\b[^"']*?\bfrom\s*["'](\.[^"']+)["']/g)) {
+    const depRel = normalizePackageRelativePath(path.posix.join(entryDirPosix, match[1]));
+    if (!depRel.startsWith("build/") || FORBIDDEN_THREE_BUILD_RE.test(depRel)) {
+      throw new Error(`Unexpected relative dependency from ${normalizedImport}: ${match[1]}`);
+    }
+    buildEntries.add(depRel);
+  }
+
+  return [...buildEntries].sort();
+}
+
+export async function stageThreePackage(sourceDir, destinationDir) {
+  const canonicalRoot = await realpath(sourceDir);
+  const pkgPath = path.join(canonicalRoot, "package.json");
+  await stageRegularFile(pkgPath, path.join(destinationDir, "package.json"), canonicalRoot);
+  const pkgJson = JSON.parse(await readFile(pkgPath, "utf8"));
+  const stagedFiles = ["package.json"];
+
+  for (const entry of await readdir(canonicalRoot)) {
+    if (!LICENSE_FILE_RE.test(entry)) continue;
+    await stageRegularFile(
+      path.join(canonicalRoot, entry),
+      path.join(destinationDir, entry),
+      canonicalRoot,
+    );
+    stagedFiles.push(entry);
+  }
+
+  const buildEntries = await resolveThreeBuildEntries(pkgJson, canonicalRoot);
+  for (const rel of buildEntries) {
+    await stageRegularFile(
+      path.join(canonicalRoot, rel),
+      path.join(destinationDir, rel),
+      canonicalRoot,
+    );
+    stagedFiles.push(rel);
+  }
+
+  const jsmSrc = path.join(canonicalRoot, "examples", "jsm");
+  if (!existsSync(jsmSrc)) {
+    throw new Error(`Missing Three.js examples/jsm directory at ${jsmSrc}`);
+  }
+  await stagePayloadTree(jsmSrc, path.join(destinationDir, "examples", "jsm"), canonicalRoot);
+
+  await assertRegularPayloadTree(destinationDir);
+  return { stagedBuildFiles: buildEntries, stagedFiles: stagedFiles.sort() };
+}
+
+async function runStageApp() {
 const cliArgs = process.argv.slice(2);
 const readArg = (flag) => {
   const idx = cliArgs.indexOf(flag);
@@ -133,12 +348,37 @@ const stagedSharpPlugin = {
   },
 };
 
-// 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
-//    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
-const [mainBuild, preloadBuild, workerBuild, rigWorkerBuild, mcpBuild, acpRelayBuild] = await Promise.all([
+const externalizePackagedSmokePlugin = {
+  name: "pressmake-externalize-packaged-smoke",
+  setup(build) {
+    build.onResolve({ filter: /^\.\/packaged-smoke\.js$/ }, () => ({
+      path: "./packaged-smoke.mjs",
+      external: true,
+    }));
+  },
+};
+
+// 1. Bundle Main (ESM), lazy Packaged Smoke harness (ESM), & Preload (CJS) into ASAR app, and
+//    Studio UtilityProcess Worker (ESM) into unpacked `extra-runtime/worker/` so esbuild's native
+//    binary NEVER lives inside `app.asar`!
+const [mainBuild, packagedSmokeBuild, preloadBuild, workerBuild, rigWorkerBuild, mcpBuild, acpRelayBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "main", "index.ts")],
     outfile: path.join(stageDir, "dist", "main.mjs"),
+    bundle: true,
+    metafile: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    external: ["electron", "bufferutil", "utf-8-validate"],
+    plugins: [stagedSharpPlugin, externalizePackagedSmokePlugin],
+    banner: {
+      js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
+    },
+  }),
+  build({
+    entryPoints: [path.join(desktopDir, "src", "main", "packaged-smoke.ts")],
+    outfile: path.join(stageDir, "dist", "packaged-smoke.mjs"),
     bundle: true,
     metafile: true,
     platform: "node",
@@ -241,7 +481,11 @@ function assertAllowedMetafileBundle(
   const inputPaths = Object.keys(metafile.inputs);
   const forbiddenInputs = inputPaths.filter((inputPath) =>
     /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath) ||
-    (bundleName === "main.mjs" && /(^|[\\/])(?:esbuild|@esbuild)([\\/]|$)/i.test(inputPath)),
+    ((bundleName === "main.mjs" || bundleName === "packaged-smoke.mjs") &&
+      /(^|[\\/])(?:esbuild|@esbuild)([\\/]|$)/i.test(inputPath)) ||
+    (options.forbiddenInputSubstrings ?? []).some((forbiddenSubstr) =>
+      inputPath.replace(/\\/g, "/").includes(forbiddenSubstr),
+    ),
   );
   if (forbiddenInputs.length > 0) {
     throw new Error(
@@ -260,8 +504,28 @@ function assertAllowedMetafileBundle(
 assertAllowedMetafileBundle(
   "main.mjs",
   mainBuild,
+  new Set(["electron", "bufferutil", "utf-8-validate", "./packaged-smoke.mjs"]),
+  {
+    requiredInputSubstrings: ["electron-shared-verification", "glb-wasm-optimizer"],
+    forbiddenInputSubstrings: [
+      "packaged-smoke.ts",
+      "m4-smoke.ts",
+      "shared-verification-smoke.ts",
+      "smoke-http-server.ts",
+    ],
+  },
+);
+assertAllowedMetafileBundle(
+  "packaged-smoke.mjs",
+  packagedSmokeBuild,
   new Set(["electron", "bufferutil", "utf-8-validate"]),
-  { requiredInputSubstrings: ["electron-shared-verification", "glb-wasm-optimizer"] },
+  {
+    requiredInputSubstrings: [
+      "packaged-smoke.ts",
+      "m4-smoke.ts",
+      "shared-verification-smoke.ts",
+    ],
+  },
 );
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle(
@@ -311,15 +575,11 @@ await cp(subPkgDir, path.join(workerStageDir, "node_modules", subPkgName), {
   dereference: true,
 });
 
-// The isolated behavior compiler uses bundled QuickJS glue with an explicit WASM
-// resource. Keep it adjacent to either bundled host entry instead of relying on
-// repository node_modules at runtime.
+// The isolated behavior compiler runs strictly inside Studio Worker and pressmake-mcp
+// (`extra-runtime/worker/`), never in Main or Renderer. Stage one regular copy adjacent to them.
 const hostRequire = createRequire(path.join(repoRoot, "packages", "studio-host", "package.json"));
-const behaviorWasm = hostRequire.resolve("quickjs-wasi/quickjs.wasm");
-await Promise.all([
-  cp(behaviorWasm, path.join(workerStageDir, "behavior-module-quickjs.wasm")),
-  cp(behaviorWasm, path.join(stageDir, "dist", "behavior-module-quickjs.wasm")),
-]);
+const behaviorWasm = await realpath(hostRequire.resolve("quickjs-wasi/quickjs.wasm"));
+await stageRegularFile(behaviorWasm, path.join(workerStageDir, "behavior-module-quickjs.wasm"));
 
 // Ship Draco glue and WASM together. Its CommonJS factory uses __dirname while
 // initializing and must run in Node's module loader outside the ESM bundles.
@@ -398,45 +658,24 @@ await cp(workbenchDistDir, rendererDir, {
 await assertBuiltWorkbenchAssets(rendererDir);
 
 // 3. Stage unpacked `pressmake-runtime` resources (Phaser 2D, Three.js 3D, Godot 4 templates/skills/libs — ZERO symlinks!)
-await cp(path.join(phaserPkgDir, "templates"), path.join(extraRuntimeDir, "templates"), {
-  recursive: true,
-  dereference: true,
-});
+await stagePayloadTree(path.join(phaserPkgDir, "templates"), path.join(extraRuntimeDir, "templates"));
 if (existsSync(path.join(phaserPkgDir, "skills"))) {
-  await cp(path.join(phaserPkgDir, "skills"), path.join(extraRuntimeDir, "skills"), {
-    recursive: true,
-    dereference: true,
-  });
+  await stagePayloadTree(path.join(phaserPkgDir, "skills"), path.join(extraRuntimeDir, "skills"));
 }
 const threePkgDir = path.join(repoRoot, "packages", "engines", "three-3d");
 const threeRequire = createRequire(path.join(threePkgDir, "package.json"));
-await cp(path.join(threePkgDir, "templates"), path.join(extraRuntimeDir, "three-templates"), {
-  recursive: true,
-  dereference: true,
-});
+await stagePayloadTree(path.join(threePkgDir, "templates"), path.join(extraRuntimeDir, "three-templates"));
 if (existsSync(path.join(threePkgDir, "skills"))) {
-  await cp(path.join(threePkgDir, "skills"), path.join(extraRuntimeDir, "three-skills"), {
-    recursive: true,
-    dereference: true,
-  });
+  await stagePayloadTree(path.join(threePkgDir, "skills"), path.join(extraRuntimeDir, "three-skills"));
 }
 const godotPkgDir = path.join(repoRoot, "packages", "engines", "godot-4");
-await cp(path.join(godotPkgDir, "templates"), path.join(extraRuntimeDir, "godot-templates"), {
-  recursive: true,
-  dereference: true,
-});
+await stagePayloadTree(path.join(godotPkgDir, "templates"), path.join(extraRuntimeDir, "godot-templates"));
 if (existsSync(path.join(godotPkgDir, "skills"))) {
-  await cp(path.join(godotPkgDir, "skills"), path.join(extraRuntimeDir, "godot-skills"), {
-    recursive: true,
-    dereference: true,
-  });
+  await stagePayloadTree(path.join(godotPkgDir, "skills"), path.join(extraRuntimeDir, "godot-skills"));
 }
 const studioSkillsSrc = path.join(repoRoot, "packages", "agent", "skills");
 if (existsSync(studioSkillsSrc)) {
-  await cp(studioSkillsSrc, path.join(extraRuntimeDir, "studio-skills"), {
-    recursive: true,
-    dereference: true,
-  });
+  await stagePayloadTree(studioSkillsSrc, path.join(extraRuntimeDir, "studio-skills"));
 }
 
 const phaserRealDir = path.dirname(await realpath(engineRequire.resolve("phaser/package.json")));
@@ -447,15 +686,10 @@ while (threeRealDir !== path.dirname(threeRealDir) && !existsSync(path.join(thre
 if (!existsSync(path.join(threeRealDir, "package.json"))) {
   throw new Error("Could not resolve three package directory for staging");
 }
-await mkdir(path.join(extraRuntimeDir, "engine-libs"), { recursive: true });
-await cp(phaserRealDir, path.join(extraRuntimeDir, "engine-libs", "phaser"), {
-  recursive: true,
-  dereference: true,
-});
-await cp(threeRealDir, path.join(extraRuntimeDir, "engine-libs", "three"), {
-  recursive: true,
-  dereference: true,
-});
+const engineLibsStageDir = path.join(extraRuntimeDir, "engine-libs");
+await mkdir(engineLibsStageDir, { recursive: true });
+await stagePhaserPackage(phaserRealDir, path.join(engineLibsStageDir, "phaser"));
+await stageThreePackage(threeRealDir, path.join(engineLibsStageDir, "three"));
 const gameSdkDir = path.join(repoRoot, "packages", "game-sdk");
 const gameSdkDistDir = path.join(gameSdkDir, "dist");
 const gameSdkEntry = path.join(gameSdkDistDir, "index.js");
@@ -464,18 +698,11 @@ if (!existsSync(gameSdkEntry)) {
     `Missing built @pressmake/game-sdk dist/index.js at ${gameSdkEntry}; run pnpm --filter @pressmake/game-sdk build first`,
   );
 }
-const gameSdkStageDir = path.join(extraRuntimeDir, "engine-libs", "@pressmake", "game-sdk");
+const gameSdkStageDir = path.join(engineLibsStageDir, "@pressmake", "game-sdk");
 await mkdir(gameSdkStageDir, { recursive: true });
-await cp(path.join(gameSdkDir, "package.json"), path.join(gameSdkStageDir, "package.json"), {
-  dereference: true,
-});
-await cp(path.join(gameSdkDir, "AGENT_GUIDE.md"), path.join(gameSdkStageDir, "AGENT_GUIDE.md"), {
-  dereference: true,
-});
-await cp(gameSdkDistDir, path.join(gameSdkStageDir, "dist"), {
-  recursive: true,
-  dereference: true,
-});
+await stageRegularFile(path.join(gameSdkDir, "package.json"), path.join(gameSdkStageDir, "package.json"), gameSdkDir);
+await stageRegularFile(path.join(gameSdkDir, "AGENT_GUIDE.md"), path.join(gameSdkStageDir, "AGENT_GUIDE.md"), gameSdkDir);
+await stagePayloadTree(gameSdkDistDir, path.join(gameSdkStageDir, "dist"), gameSdkDir);
 const threeRuntimeDir = path.join(repoRoot, "packages", "three-runtime");
 const threeRuntimeDistDir = path.join(threeRuntimeDir, "dist");
 const threeRuntimeEntry = path.join(threeRuntimeDistDir, "index.js");
@@ -484,44 +711,22 @@ if (!existsSync(threeRuntimeEntry)) {
     `Missing built @pressmake/three-runtime dist/index.js at ${threeRuntimeEntry}; run pnpm --filter @pressmake/three-runtime build first`,
   );
 }
-const threeRuntimeStageDir = path.join(extraRuntimeDir, "engine-libs", "@pressmake", "three-runtime");
+const threeRuntimeStageDir = path.join(engineLibsStageDir, "@pressmake", "three-runtime");
 await mkdir(threeRuntimeStageDir, { recursive: true });
-await cp(path.join(threeRuntimeDir, "package.json"), path.join(threeRuntimeStageDir, "package.json"), {
-  dereference: true,
-});
-await cp(threeRuntimeDistDir, path.join(threeRuntimeStageDir, "dist"), {
-  recursive: true,
-  dereference: true,
-});
+await stageRegularFile(
+  path.join(threeRuntimeDir, "package.json"),
+  path.join(threeRuntimeStageDir, "package.json"),
+  threeRuntimeDir,
+);
+await stagePayloadTree(threeRuntimeDistDir, path.join(threeRuntimeStageDir, "dist"), threeRuntimeDir);
+await assertRegularPayloadTree(engineLibsStageDir);
 
 const actorScriptsDir = path.join(extraRuntimeDir, "scripts");
 await mkdir(actorScriptsDir, { recursive: true });
-await cp(path.join(repoRoot, "packages/core/scripts/process_actor_glb.py"), path.join(actorScriptsDir, "process_actor_glb.py"));
-
-async function assertRegularPayloadTree(root) {
-  const entry = await lstat(root);
-  if (entry.isSymbolicLink()) throw new Error(`Symlink forbidden in staged runtime payload: ${root}`);
-  if (entry.isDirectory()) {
-    for (const name of await readdir(root)) await assertRegularPayloadTree(path.join(root, name));
-  } else if (!entry.isFile()) {
-    throw new Error(`Expected a regular runtime payload file: ${root}`);
-  }
-}
-
-async function stagePayloadTree(source, destination) {
-  await assertRegularPayloadTree(source);
-  await cp(source, destination, {
-    recursive: true,
-    dereference: false,
-    filter: async (file) => {
-      if ((await lstat(file)).isSymbolicLink()) {
-        throw new Error(`Symlink forbidden in staged runtime payload: ${file}`);
-      }
-      return true;
-    },
-  });
-  await assertRegularPayloadTree(destination);
-}
+await stageRegularFile(
+  path.join(repoRoot, "packages/core/scripts/process_actor_glb.py"),
+  path.join(actorScriptsDir, "process_actor_glb.py"),
+);
 
 const artKitSrcDir = path.join(repoRoot, "packages", "core", "assets", "art-kit");
 const artKitManifestSrc = path.join(artKitSrcDir, "manifest.json");
@@ -584,6 +789,7 @@ await cp(
   path.join(stageDir, "scripts", "notarize-mac.mjs"),
 );
 
+const { runDesktopReleaseCheck } = await import("../dist/main/release-check.js");
 const releaseCheck = await runDesktopReleaseCheck({
   appVersion: stagedPkg.version,
   desktopDir,
@@ -596,7 +802,23 @@ if (!releaseCheck.ok) {
   throw new Error(`Desktop release check failed:\n${releaseCheck.errors.join("\n")}`);
 }
 for (const warning of releaseCheck.warnings) console.warn(warning);
+const engineLibsCheck = releaseCheck.checks.find((c) => c.id === "staged_budget:engine-libs");
+if (engineLibsCheck) console.log(engineLibsCheck.message);
 
 console.log(
   `Staged self-contained Press Make Desktop app in ${stageDir} (target=${targetPlatform}/${targetArch}, esbuild=${subPkgName})`,
 );
+}
+
+async function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return (await realpath(process.argv[1])) === (await realpath(fileURLToPath(import.meta.url)));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (await isMainModule()) {
+  await runStageApp();
+}
