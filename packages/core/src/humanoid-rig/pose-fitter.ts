@@ -831,10 +831,7 @@ export function preflightAndFitHumanoidPose(
     readonly x: number;
     readonly y: number;
     readonly z: number;
-    readonly minY: number;
-    readonly maxY: number;
     readonly spanY: number;
-    readonly cellCount: number;
   }
 
   // Compute outer lateral reach of legs below crotch (both global fallback and local-Y lookup)
@@ -869,27 +866,23 @@ export function preflightAndFitHumanoidPose(
 
   const traceArmOutward = (sideSign: 1 | -1): ArmSlicePoint[] => {
     const points: ArmSlicePoint[] = [];
-    // Never mask upper-body (`y > pelvisY`) arm scan by wide-stance legClearance:
-    // start just outside upper torso half-width and mask only below pelvisY using local thigh/hip clearance.
+    // The T-pose check traces an elevated horizontal arm. The separate horizontal-slice
+    // scan below handles lowered arms and their clearance from the thighs.
     const startOffset = upperTorsoHalfW + grid.voxelSize * 1.2;
     const startX = pelvis[0] + sideSign * startOffset;
     const startGx = clamp(Math.floor((startX - grid.originX) / grid.voxelSize), 0, grid.nx - 1);
     const endGx = sideSign > 0 ? grid.nx - 1 : 0;
-    const minArmGy = gyForFrac(grid, Math.max(0.36, (pelvisY - grid.minY) / H - 0.14));
+    const minArmY = Math.max(pelvisY, grid.minY + 0.60 * H);
+    const minArmGy = gyForFrac(grid, (minArmY - grid.minY) / H);
     const maxArmGy = gyForFrac(grid, 0.90);
-    const upperBodyMinY = pelvisY + 0.05 * H;
 
     for (let gx = startGx; sideSign > 0 ? gx <= endGx : gx >= endGx; gx += sideSign) {
       const wx = grid.originX + (gx + 0.5) * grid.voxelSize;
-      const absFromPelvis = Math.abs(wx - pelvis[0]);
       let sumY = 0, sumZ = 0, cnt = 0;
       let loY = Infinity, hiY = -Infinity;
       for (let gy = minArmGy; gy <= maxArmGy; gy++) {
         const wy = yOfGy(grid, gy);
-        if (wy < upperBodyMinY) {
-          const localLegClear = Math.max(upperTorsoHalfW, pelvisHalfW, legOuterHalfAtY(wy, sideSign)) + grid.voxelSize * 1.2;
-          if (absFromPelvis < localLegClear) continue;
-        }
+        if (wy < minArmY) continue;
         const planeOff = gy * grid.nz * grid.nx;
         for (let gz = 0; gz < grid.nz; gz++) {
           if (grid.occ[planeOff + gz * grid.nx + gx]) {
@@ -907,10 +900,7 @@ export function preflightAndFitHumanoidPose(
           x: wx,
           y: sumY / cnt,
           z: sumZ / cnt,
-          minY: loY,
-          maxY: hiY,
           spanY: hiY - loY,
-          cellCount: cnt,
         });
       } else if (points.length >= 3) {
         // Reached past fingertips
@@ -962,7 +952,7 @@ export function preflightAndFitHumanoidPose(
       // belonging to the same arm/hand cluster, and measure gap strictly to NON-ARM blobs (torso/thigh)!
       const primaryL = sideBlobsL.slice().sort((a, b) => b.cellCount - a.cellCount)[0]!;
       const clusterL = sideBlobsL.filter((b) => Math.abs(b.cx - primaryL.cx) <= 0.10 * H);
-      const nonArmBlobsL = blobs.filter((b) => !sideBlobsL.includes(b));
+      const nonArmBlobsL = blobs.filter((b) => !clusterL.includes(b));
       let gap = Infinity;
       for (const armPart of clusterL) {
         for (const other of nonArmBlobsL) {
@@ -996,7 +986,7 @@ export function preflightAndFitHumanoidPose(
     if (sideBlobsR.length >= 1) {
       const primaryR = sideBlobsR.slice().sort((a, b) => b.cellCount - a.cellCount)[0]!;
       const clusterR = sideBlobsR.filter((b) => Math.abs(b.cx - primaryR.cx) <= 0.10 * H);
-      const nonArmBlobsR = blobs.filter((b) => !sideBlobsR.includes(b));
+      const nonArmBlobsR = blobs.filter((b) => !clusterR.includes(b));
       let gap = Infinity;
       for (const armPart of clusterR) {
         for (const other of nonArmBlobsR) {
@@ -1050,19 +1040,18 @@ export function preflightAndFitHumanoidPose(
   let wristR: Vec3 = [pelvis[0] - 0.35 * H, grid.minY + 0.52 * H, neck[2]];
   let armAngleDegLeft: number | null = null;
   let armAngleDegRight: number | null = null;
+  let supportedShoulders = true;
 
-  // Check T-pose candidate: both outward arm traces extend >= 0.22 H horizontally, stay high (`minY > 0.62 H`),
-  // and remain compact vertically (`median spanY <= 0.18 H`).
+  // High T-pose traces must extend outwards on both sides while staying compact and nearly level.
   const isTPoseSide = (trace: readonly ArmSlicePoint[]): boolean => {
     if (trace.length < 5) return false;
     const horizLen = Math.abs(trace[trace.length - 1]!.x - trace[0]!.x);
     if (horizLen < 0.18 * H) return false;
-    const minY = Math.min(...trace.map((p) => p.minY));
     const sortedSpans = trace.map((p) => p.spanY).sort((a, b) => a - b);
     const medSpanY = sortedSpans[Math.floor(sortedSpans.length / 2)]!;
     const dy = trace[0]!.y - trace[trace.length - 1]!.y;
     const angleDeg = (Math.atan2(dy, horizLen) * 180) / Math.PI;
-    return minY >= grid.minY + 0.60 * H && medSpanY <= 0.19 * H && angleDeg >= -18 && angleDeg <= 22;
+    return medSpanY <= 0.19 * H && angleDeg >= -18 && angleDeg <= 22;
   };
 
   const tPoseL = isTPoseSide(armTraceL);
@@ -1114,42 +1103,45 @@ export function preflightAndFitHumanoidPose(
     const fr = fitTPoseSide(armTraceR, -1);
     shoulderL = fl.sh; elbowL = fl.el; wristL = fl.wr; armAngleDegLeft = fl.ang;
     shoulderR = fr.sh; elbowR = fr.el; wristR = fr.wr; armAngleDegRight = fr.ang;
+
+    // Check the lower scan as well, where a prop fused to an outstretched forearm can extend
+    // below the tracing band. Geometry on the hip or thigh does not reach that forearm zone.
+    const hasLowerBranch = (slices: typeof armHorizL, elbow: Vec3): boolean => {
+      const minOffset = Math.max(pelvisHalfW + 2 * grid.voxelSize, Math.abs(elbow[0] - pelvis[0]) - 0.04 * H);
+      return slices.some((slice) => slice.y < grid.minY + 0.60 * H - grid.voxelSize &&
+        Math.abs(slice.cx - pelvis[0]) > minOffset);
+    };
+    if (hasLowerBranch(armHorizL, elbowL) || hasLowerBranch(armHorizR, elbowR)) {
+      fusedWeaponDetected = true;
+    }
   } else if (armHorizL.length >= 4 && armHorizR.length >= 4) {
     // A-pose candidate: distinct separated arm blobs in horizontal Y-slices on both sides!
     // Sort top-to-bottom (shoulder/armpit down to wrist)
     const sortedL = armHorizL.slice().sort((a, b) => b.y - a.y);
     const sortedR = armHorizR.slice().sort((a, b) => b.y - a.y);
     const topL = sortedL[0]!;
-    const botL = sortedL[sortedL.length - 1]!;
     const topR = sortedR[0]!;
-    const botR = sortedR[sortedR.length - 1]!;
 
     // Anchor A-pose shoulder Y anatomically near `neck[1] - 0.055..0.08 * H`, verified inside upper-torso /
     // deltoid mesh support so joints stay strictly inside the silhouette instead of collapsing to armpit height!
-    const sampleBlobZNearX = (blob: SliceBlob, targetX: number, fallbackZ: number): number => {
-      const band = Math.max(grid.voxelSize * 2.2, 0.035 * H);
+    const sampleBlobZAtX = (blob: SliceBlob, targetX: number): number | null => {
+      const targetGx = Math.floor((targetX - grid.originX) / grid.voxelSize);
       let sumZ = 0, cnt = 0;
       for (const cell of blob.cells) {
         const cz = cell % grid.nz;
         const cx = (cell - cz) / grid.nz;
-        const wx = grid.originX + (cx + 0.5) * grid.voxelSize;
-        if (Math.abs(wx - targetX) <= band) {
+        if (cx === targetGx) {
           sumZ += grid.originZ + (cz + 0.5) * grid.voxelSize;
           cnt++;
         }
       }
-      return cnt > 0 ? sumZ / cnt : fallbackZ;
+      return cnt > 0 ? sumZ / cnt : null;
     };
 
     const armpitTopY = Math.max(topL.y, topR.y);
-    const upperCapShY = neck[1] - 0.035 * H;
-    const preferredShY = clamp(
-      Math.max(neck[1] - 0.062 * H, armpitTopY + 0.035 * H),
-      neck[1] - 0.080 * H,
-      upperCapShY,
-    );
-    const hiShY = Math.min(upperCapShY, Math.max(neck[1] - 0.052 * H, preferredShY + 0.015 * H));
-    const loShY = Math.min(hiShY, Math.max(armpitTopY + 0.02 * H, neck[1] - 0.085 * H));
+    const preferredShY = neck[1] - 0.065 * H;
+    const hiShY = neck[1] - 0.055 * H;
+    const loShY = neck[1] - 0.080 * H;
     const minAcromionHalfW = Math.max(torsoHalfW * 1.02, 0.115 * H);
     const minShOffsetX = Math.max(torsoHalfW * 0.92, 0.095 * H);
 
@@ -1171,16 +1163,9 @@ export function preflightAndFitHumanoidPose(
       const innerBound = Math.min(minShOffsetX, Math.max(0.065 * H, symExt - 0.015 * H));
       const rawAcromionX = Math.min(symExt - 0.028 * H, Math.max(torsoHalfW * 1.08, 0.125 * H));
       const candOffsetX = clamp(rawAcromionX, innerBound, 0.145 * H);
-      const candZL = sampleBlobZNearX(center, pelvis[0] + candOffsetX, 0.5 * (center.cz + topL.cz));
-      const candZR = sampleBlobZNearX(center, pelvis[0] - candOffsetX, 0.5 * (center.cz + topR.cz));
-      const candL: Vec3 = [pelvis[0] + candOffsetX, candY, candZL];
-      const candR: Vec3 = [pelvis[0] - candOffsetX, candY, candZR];
-      if (
-        !isPointSupportedByGeometry(grid, candL, grid.voxelSize * 1.5) ||
-        !isPointSupportedByGeometry(grid, candR, grid.voxelSize * 1.5)
-      ) {
-        return;
-      }
+      const candZL = sampleBlobZAtX(center, pelvis[0] + candOffsetX);
+      const candZR = sampleBlobZAtX(center, pelvis[0] - candOffsetX);
+      if (candZL === null || candZR === null) return;
       const dist = Math.abs(candY - preferredShY);
       if (dist < bestDistToPref) {
         bestDistToPref = dist;
@@ -1197,12 +1182,16 @@ export function preflightAndFitHumanoidPose(
       tryShoulderSlice(gy, true);
     }
     if (!Number.isFinite(bestDistToPref)) {
-      // Fallback for narrow-shouldered / sloping silhouettes: search downward to just above armpit
-      const fallbackLoGy = gyForFrac(grid, (Math.min(loShY, Math.max(armpitTopY + 0.02 * H, neck[1] - 0.12 * H)) - grid.minY) / H);
-      for (let gy = hiShGy; gy >= fallbackLoGy; gy--) {
+      // Allow for narrow or sloping shoulders whose connected deltoid sits a row outside the primary band.
+      const fallbackHiY = Math.max(hiShY, Math.min(armpitTopY + 0.025 * H, neck[1] - 0.035 * H));
+      const fallbackLoY = Math.min(loShY, Math.max(loShY - 0.03 * H, armpitTopY));
+      const fallbackHiGy = gyForFrac(grid, (fallbackHiY - grid.minY) / H);
+      const fallbackLoGy = gyForFrac(grid, (fallbackLoY - grid.minY) / H);
+      for (let gy = fallbackHiGy; gy >= fallbackLoGy; gy--) {
         tryShoulderSlice(gy, false);
       }
     }
+    supportedShoulders = Number.isFinite(bestDistToPref);
 
     shoulderL = [pelvis[0] + bestShOffsetX, bestShY, bestShZL];
     shoulderR = [pelvis[0] - bestShOffsetX, bestShY, bestShZR];
@@ -1274,7 +1263,10 @@ export function preflightAndFitHumanoidPose(
     const wristGapR = sortedR[wrIdxR]!.gap;
     const minWristGap = Math.min(wristGapL, wristGapR);
 
-    if (fusedHandThighDetected || minWristGap < 1.0 || worstArmGap < 1.0 ||
+    // A low armpit can hide the proximal upper arm. Separation that starts well below the elbow
+    // leaves only a forearm to trace and can conceal a second attachment to the torso.
+    const startsBelowElbow = topL.y < elbowL[1] - grid.voxelSize * 1.5 || topR.y < elbowR[1] - grid.voxelSize * 1.5;
+    if (fusedHandThighDetected || startsBelowElbow || minWristGap < 1.0 || worstArmGap < 1.0 ||
         (resolution === 96 && Math.min(minWristGap, worstArmGap) < 1.85)) {
       reasonCodes.push("fused_arm_torso");
       reasonCodes.push("fused_limb_gap");
@@ -1288,9 +1280,6 @@ export function preflightAndFitHumanoidPose(
       armAngleDegRight < 15 || armAngleDegRight > 74
     ) {
       reasonCodes.push("fused_arm_torso");
-    } else if (botL.y < grid.minY + 0.30 * H || botR.y < grid.minY + 0.30 * H) {
-      // Arm branch continues way down toward ankles -> fused sword/cape!
-      reasonCodes.push("fused_weapon_or_garment");
     } else {
       detectedPose = "a-pose";
     }
@@ -1353,6 +1342,9 @@ export function preflightAndFitHumanoidPose(
   };
 
   const pins = options.landmarkOverrides;
+  const hasShoulderPins = pins && ((pins.shoulderL && pins.shoulderR) ||
+    (pins.symmetric !== false && (pins.shoulderL || pins.shoulderR)));
+  if (!supportedShoulders && !hasShoulderPins) reasonCodes.push("unsupported_seed");
   const canAssist = pins && detectedPose !== "unknown" &&
     reasonCodes.every(code => code === "aspect_out_of_band" || code === "asymmetric_limbs");
   const uniqueReasons = canAssist ? [] : [...new Set(reasonCodes)];

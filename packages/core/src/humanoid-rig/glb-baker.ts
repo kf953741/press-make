@@ -22,10 +22,10 @@ import { ALL_EXTENSIONS, EXTTextureWebP } from "@gltf-transform/extensions";
 import { prune, unpartition } from "@gltf-transform/functions";
 import { DRACO_EXTENSION, inspectGlbBufferAsync } from "../glb.js";
 import { MESHOPT_EXTENSIONS } from "../gltf-accessors.js";
-import { CC0_PACK_REFERENCE_HEIGHT } from "./cc0-motion-pack.js";
+import { CC0_MOTION_CLIPS, CC0_PACK_REFERENCE_HEIGHT } from "./cc0-motion-pack.js";
 import type { AnalyzedActorGeometry } from "./glb-geometry.js";
 import { computeInverseBindMatrix, MAT4_IDENTITY, m4Mul, v3Dist } from "./math.js";
-import { evaluateSkeletonFK, type BakedAnimationClip } from "./retarget-ik.js";
+import { evaluateSkeletonFK, isCombatWristContactFrame, type BakedAnimationClip } from "./retarget-ik.js";
 import {
   CANONICAL_22_JOINT_INDEX,
   CANONICAL_22_JOINTS,
@@ -85,36 +85,52 @@ export async function bakeAndVerifyRiggedGlb(params: {
   const socketMap = buildSocketMap();
 
   checkRigCancelled(signal, cancelFlag);
-  const maxFootDrift = 0.02 * skeleton.heightMeters / CC0_PACK_REFERENCE_HEIGHT;
+  const toleranceScale = Math.min(1, skeleton.heightMeters / CC0_PACK_REFERENCE_HEIGHT);
+  const maxFootDrift = 0.02 * toleranceScale;
+  const maxWristError = 0.01 * toleranceScale;
+  const invalidClip = (warning: string): BakeRiggedGlbOutcome => ({
+    ok: false, reasonCodes: ["clip_validation_failed"], warnings: [warning],
+    maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
+  });
+
   const badPlant = bakedClips.find(clip => !Number.isFinite(clip.maxFootPlantDriftMeters) || clip.maxFootPlantDriftMeters > maxFootDrift);
   if (badPlant) {
-    return {
-      ok: false, reasonCodes: ["clip_validation_failed"],
-      warnings: [`Clip ${badPlant.name} exceeded its planted ankle tolerance (${badPlant.maxFootPlantDriftMeters.toFixed(4)} m).`],
-      maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
-    };
+    return invalidClip(Number.isFinite(badPlant.maxFootPlantDriftMeters)
+      ? `Clip ${badPlant.name} exceeded its planted ankle tolerance (${badPlant.maxFootPlantDriftMeters.toFixed(4)} m).`
+      : `Clip ${badPlant.name} has an unreachable planted foot pose.`);
   }
-  const maxWristError = 0.01 * skeleton.heightMeters / CC0_PACK_REFERENCE_HEIGHT;
   const badContact = bakedClips.find(clip => !Number.isFinite(clip.maxCombatWristErrorMeters) || clip.maxCombatWristErrorMeters > maxWristError);
   if (badContact) {
-    return {
-      ok: false, reasonCodes: ["clip_validation_failed"],
-      warnings: [`Clip ${badContact.name} missed its combat wrist target by ${badContact.maxCombatWristErrorMeters.toFixed(4)} m.`],
-      maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
-    };
+    return invalidClip(`Clip ${badContact.name} missed its combat wrist target by ${badContact.maxCombatWristErrorMeters.toFixed(4)} m.`);
   }
-  // Independently verify every baked combat contact frame's FK wrist position against its retargeted reachable target!
+  // Check the Float32 tracks themselves at every authored contact frame.
   for (const clip of bakedClips) {
-    if (!clip.combatWristTargets || clip.combatWristTargets.length === 0) continue;
-    for (const check of clip.combatWristTargets) {
-      const f = check.frameIndex;
-      if (f < 0 || f >= clip.times.length) {
-        return {
-          ok: false, reasonCodes: ["clip_validation_failed"],
-          warnings: [`Clip ${clip.name} has out-of-range combat wrist check frame ${f}.`],
-          maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
-        };
+    checkRigCancelled(signal, cancelFlag);
+    const definition = CC0_MOTION_CLIPS.find((candidate) => candidate.name === clip.name);
+    if (!definition || clip.contactFrames?.length !== clip.times.length || clip.times.length < 2) {
+      return invalidClip(`Clip ${clip.name} has incomplete contact frames.`);
+    }
+    for (let f = 0; f < clip.times.length; f++) {
+      const time = f === clip.times.length - 1 ? (definition.loop ? 0 : definition.durationSec) : clip.times[f]!;
+      const authored = definition.sampleFrame(time, definition.durationSec);
+      const contact = clip.contactFrames[f]!;
+      if (
+        !contact ||
+        (isCombatWristContactFrame(definition, time) && (!contact.leftWristTarget || !contact.rightWristTarget)) ||
+        (authored.plantLeftFoot && !contact.plantLeftFoot) ||
+        (authored.plantRightFoot && !contact.plantRightFoot)
+      ) {
+        return invalidClip(`Clip ${clip.name} frame ${f} is missing required contact data.`);
       }
+      const { hand_l, hand_r, foot_l, foot_r } = CANONICAL_22_JOINT_INDEX;
+      const targets = [
+        [hand_l, contact.leftWristTarget, maxWristError],
+        [hand_r, contact.rightWristTarget, maxWristError],
+        [foot_l, contact.plantLeftFoot ? skeleton.joints[foot_l]!.worldPos : undefined, maxFootDrift],
+        [foot_r, contact.plantRightFoot ? skeleton.joints[foot_r]!.worldPos : undefined, maxFootDrift],
+      ] as const;
+      if (targets.every(([, target]) => target === undefined)) continue;
+
       const frameRots: Quat[] = skeleton.joints.map((j) => j.localRotation);
       let frameHipPos: Vec3 = skeleton.joints[0]!.localTranslation;
       for (const tr of clip.tracks) {
@@ -129,14 +145,12 @@ export async function bakeAndVerifyRiggedGlb(params: {
         }
       }
       const fk = evaluateSkeletonFK(skeleton, frameRots, frameHipPos);
-      const handIdx = check.side === "l" ? CANONICAL_22_JOINT_INDEX.hand_l : CANONICAL_22_JOINT_INDEX.hand_r;
-      const err = v3Dist(fk.worldPos[handIdx]!, check.targetWorldPos);
-      if (!Number.isFinite(err) || err > maxWristError) {
-        return {
-          ok: false, reasonCodes: ["clip_validation_failed"],
-          warnings: [`Clip ${clip.name} frame ${f} missed its retargeted combat wrist target by ${err.toFixed(4)} m.`],
-          maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
-        };
+      for (const [jointIndex, target, tolerance] of targets) {
+        if (!target) continue;
+        const err = v3Dist(fk.worldPos[jointIndex]!, target);
+        if (!Number.isFinite(err) || err > tolerance) {
+          return invalidClip(`Clip ${clip.name} frame ${f} missed its ${CANONICAL_22_JOINTS[jointIndex]} contact by ${err.toFixed(4)} m.`);
+        }
       }
     }
   }

@@ -79,6 +79,7 @@ export interface MotionClipDefinition {
   readonly inPlace: boolean;
   readonly referenceSpeedMps: number;
   readonly sampleRateHz: 30 | 60;
+  readonly airbornePhases?: readonly [takeoff: number, landing: number];
   readonly markers?: {
     readonly startupTicks: number;
     readonly activeTicks: number;
@@ -317,7 +318,14 @@ const RUN_CLIP: MotionClipDefinition = {
   },
 };
 
+function isAirborne(timeSec: number, durationSec: number, [takeoff, landing]: readonly [number, number]): boolean {
+  // Compare at the stored timeline's precision so the transition keys remain planted.
+  const time = Math.fround(timeSec);
+  return time > Math.fround(takeoff * durationSec) && time < Math.fround(landing * durationSec);
+}
+
 // --- 4. JUMP (0.9s non-loop, crouch -> launch -> airborne tuck -> landing) ---
+const JUMP_AIRBORNE_PHASES = [0.22, 0.80] as const;
 const JUMP_CLIP: MotionClipDefinition = {
   name: "jump",
   runtimeSlot: "jump",
@@ -327,6 +335,7 @@ const JUMP_CLIP: MotionClipDefinition = {
   inPlace: true,
   referenceSpeedMps: 0,
   sampleRateHz: 30,
+  airbornePhases: JUMP_AIRBORNE_PHASES,
   sampleFrame(timeSec, durationSec) {
     const p = clamp(timeSec / durationSec, 0, 1);
     const hipY = evalCurve1(p, [
@@ -377,7 +386,7 @@ const JUMP_CLIP: MotionClipDefinition = {
       [0.82, 0.14],
       [1.0, 0.20],
     ]);
-    const planted = p <= 0.22 || p >= 0.80;
+    const planted = !isAirborne(timeSec, durationSec, JUMP_AIRBORNE_PHASES);
 
     return {
       timeSec,
@@ -656,6 +665,7 @@ const HEAVY_ATTACK_CLIP: MotionClipDefinition = {
 };
 
 // --- 8. SPECIAL ATTACK (12/8/18 = 38 ticks @ 60Hz = 0.6333s, coiled charge -> rising dragon uppercut burst) ---
+const SPECIAL_ATTACK_AIRBORNE_PHASES = [0.34, 0.72] as const;
 const SPECIAL_ATTACK_CLIP: MotionClipDefinition = {
   name: "special_attack",
   runtimeSlot: "special",
@@ -665,6 +675,7 @@ const SPECIAL_ATTACK_CLIP: MotionClipDefinition = {
   inPlace: true,
   referenceSpeedMps: 0,
   sampleRateHz: 60,
+  airbornePhases: SPECIAL_ATTACK_AIRBORNE_PHASES,
   markers: { startupTicks: 12, activeTicks: 8, recoveryTicks: 18 },
   sampleFrame(timeSec, durationSec) {
     const p = clamp(timeSec / durationSec, 0, 1);
@@ -707,7 +718,7 @@ const SPECIAL_ATTACK_CLIP: MotionClipDefinition = {
       [0.78, [0.16, 0.66, 0.20]],
       [1.0, [0.13, 0.70, 0.24]],
     ]);
-    const airborne = p > 0.34 && p < 0.72;
+    const airborne = isAirborne(timeSec, durationSec, SPECIAL_ATTACK_AIRBORNE_PHASES);
     const kneeFlexL = evalCurve1(p, [
       [0.0, 0.32],
       [0.28, 1.25],
@@ -910,7 +921,7 @@ export const CC0_MOTION_CLIPS: readonly MotionClipDefinition[] = [
   KO_CLIP,
 ];
 
-/** Build strictly increasing keyframe timestamps matching clip sample rate + exact combat markers. */
+/** Build keyframes at the clip sample rate, combat markers, and foot plant transitions. */
 export function buildClipSampleTimes(clip: MotionClipDefinition): Float32Array {
   const step = 1 / clip.sampleRateHz;
   const duration = Math.fround(clip.durationSec);
@@ -927,6 +938,9 @@ export function buildClipSampleTimes(clip: MotionClipDefinition): Float32Array {
     for (const t of [tStartup, tActiveEnd, tRecoveryEnd]) {
       if (t > 0 && t < clip.durationSec) times.add(Math.fround(t));
     }
+  }
+  for (const phase of clip.airbornePhases ?? []) {
+    times.add(Math.fround(phase * clip.durationSec));
   }
   return new Float32Array([...times].sort((a, b) => a - b));
 }

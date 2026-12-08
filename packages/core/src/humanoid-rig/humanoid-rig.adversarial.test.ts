@@ -30,8 +30,10 @@ import {
   CANONICAL_CLIP_NAMES,
   CANONICAL_COMBAT_CLIP_MAP,
   CC0_MOTION_CLIPS,
+  clampHipHeightForPlantedFeet,
   computeGeodesicVoxelSkinWeights,
   computeInverseBindMatrix,
+  computeRetargetedArmWristTarget,
   createCanonicalSourceSkeleton,
   decodeAndAnalyzeActorGlb,
   evaluateSkeletonFK,
@@ -47,16 +49,25 @@ import {
   qMul,
   qNormalize,
   qRotateVec3,
+  qSlerp,
   QUAT_IDENTITY,
   retargetAndBakeMotionPack,
   retargetLocalRotation,
   retargetWorldRotation,
   runLocalHumanoidAutoRig,
   runLocalHumanoidAutoRigInWorker,
+  v3Add,
   v3Dist,
+  v3Dot,
+  v3Len,
+  v3Lerp,
+  v3Scale,
+  v3Sub,
   VEC3_X,
   VEC3_Y,
   VEC3_Z,
+  type BakedAnimationClip,
+  type FittedSkeleton,
   type HumanoidLandmarks,
   type LocalRigPhase,
   type MotionClipDefinition,
@@ -75,6 +86,26 @@ function rewriteGlbJson(source: Buffer, mutate: (json: Record<string, any>) => v
   header.writeUInt32LE(header.length + json.length + padding.length + bin.length, 8);
   header.writeUInt32LE(json.length + padding.length, 12);
   return Buffer.concat([header, json, padding, bin]);
+}
+
+function evaluateBakedPose(skeleton: FittedSkeleton, clip: BakedAnimationClip, time: number) {
+  const next = clip.times.findIndex((sample) => sample >= time);
+  const end = next < 0 ? clip.times.length - 1 : next;
+  const start = Math.max(0, end - 1);
+  const blend = start === end ? 0 : Math.min(1, (time - clip.times[start]!) / (clip.times[end]! - clip.times[start]!));
+  const rotations = skeleton.joints.map((j) => j.localRotation);
+  let hipPos = skeleton.joints[0]!.localTranslation;
+  for (const track of clip.tracks) {
+    const q = track.rotations;
+    const rotAt = (f: number): Quat => [q[f * 4]!, q[f * 4 + 1]!, q[f * 4 + 2]!, q[f * 4 + 3]!];
+    rotations[track.jointIndex] = qSlerp(rotAt(start), rotAt(end), blend);
+    if (track.translations) {
+      const t = track.translations;
+      const posAt = (f: number): Vec3 => [t[f * 3]!, t[f * 3 + 1]!, t[f * 3 + 2]!];
+      hipPos = v3Lerp(posAt(start), posAt(end), blend);
+    }
+  }
+  return evaluateSkeletonFK(skeleton, rotations, hipPos);
 }
 
 describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
@@ -185,18 +216,7 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
     const evalWristAt = (skel: typeof aPoseSkel, clipName: string, frac: number): Vec3 => {
       const clip = (skel === aPoseSkel ? aBaked : tBaked).find((c) => c.name === clipName)!;
       const f = Math.min(clip.times.length - 1, Math.round(frac * (clip.times.length - 1)));
-      const localRots: Quat[] = skel.joints.map((j) => j.localRotation);
-      let hipPos = skel.joints[0]!.localTranslation;
-      for (const tr of clip.tracks) {
-        localRots[tr.jointIndex] = [
-          tr.rotations[f * 4]!, tr.rotations[f * 4 + 1]!, tr.rotations[f * 4 + 2]!, tr.rotations[f * 4 + 3]!,
-        ];
-        if (tr.translations) {
-          hipPos = [tr.translations[f * 3]!, tr.translations[f * 3 + 1]!, tr.translations[f * 3 + 2]!];
-        }
-      }
-      const fk = evaluateSkeletonFK(skel, localRots, hipPos);
-      return fk.worldPos[CANONICAL_22_JOINT_INDEX.hand_r]!;
+      return evaluateBakedPose(skel, clip, clip.times[f]!).worldPos[CANONICAL_22_JOINT_INDEX.hand_r]!;
     };
 
     // 40° A-pose shift MUST NOT misaim guard or heavy slash! Both converge to the same character-space target (<= 2.5 cm)!
@@ -281,24 +301,29 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
 
     const baked = retargetAndBakeMotionPack(shortSkel);
     expect(baked.length).toBe(10);
-    const maxAllowedWristErr = 0.01 * H / 1.75;
+    const maxAllowedWristErr = 0.01;
     for (const clip of baked) {
       expect(clip.maxCombatWristErrorMeters).toBeLessThanOrEqual(maxAllowedWristErr);
-      expect(clip.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02 * H / 1.75);
+      expect(clip.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
     }
+
+    const source = createCanonicalSourceSkeleton();
+    const sourceShoulder = source.joints[CANONICAL_22_JOINT_INDEX.upperarm_r]!.worldPos;
+    const targetShoulder = v3Add(shortArmLandmarks.shoulderR, [0.04, -0.03, 0.08]);
+    const authoredWristH: Vec3 = [-0.04, 0.78, 0.22];
+    const canonicalDelta = v3Sub(v3Scale(authoredWristH, source.heightMeters), sourceShoulder);
+    const target = computeRetargetedArmWristTarget({
+      sourceSkeleton: source, sourceShoulderWorldPos: sourceShoulder,
+      targetSkeleton: shortSkel, targetShoulderPrePos: targetShoulder, side: "r", canonicalWristPosH: authoredWristH,
+    });
+    const sourceArmLength = v3Len(source.joints[CANONICAL_22_JOINT_INDEX.lowerarm_r]!.localTranslation) +
+      v3Len(source.joints[CANONICAL_22_JOINT_INDEX.hand_r]!.localTranslation);
+    expect(v3Dist(v3Sub(target, targetShoulder), v3Scale(canonicalDelta, armLenR / sourceArmLength))).toBeLessThan(1e-9);
 
     // Verify forward jab strike plane stays in front of shoulder (+Z) rather than collapsing downward/backward
     const light = baked.find((c) => c.name === "light_attack")!;
     const activeF = Math.round(0.36 * (light.times.length - 1));
-    const rots: Quat[] = shortSkel.joints.map((j) => j.localRotation);
-    let hip = shortSkel.joints[0]!.localTranslation;
-    for (const tr of light.tracks) {
-      rots[tr.jointIndex] = [tr.rotations[activeF * 4]!, tr.rotations[activeF * 4 + 1]!, tr.rotations[activeF * 4 + 2]!, tr.rotations[activeF * 4 + 3]!];
-      if (tr.jointIndex === 0 && tr.translations) {
-        hip = [tr.translations[activeF * 3]!, tr.translations[activeF * 3 + 1]!, tr.translations[activeF * 3 + 2]!];
-      }
-    }
-    const fk = evaluateSkeletonFK(shortSkel, rots, hip);
+    const fk = evaluateBakedPose(shortSkel, light, light.times[activeF]!);
     const shR = fk.worldPos[CANONICAL_22_JOINT_INDEX.upperarm_r]!;
     const wrR = fk.worldPos[CANONICAL_22_JOINT_INDEX.hand_r]!;
     expect(wrR[2]).toBeGreaterThan(shR[2] + 0.12 * H);
@@ -309,6 +334,15 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
     if (!decoded.ok) throw new Error(decoded.detail);
     const skin = computeGeodesicVoxelSkinWeights(decoded.geometry, shortSkel);
     if (!skin.ok || !skin.joints0 || !skin.weights0) throw new Error(skin.warnings.join(", "));
+    const { joints0, weights0 } = skin;
+    const verify = (clip: BakedAnimationClip) => bakeAndVerifyRiggedGlb({
+      geo: decoded.geometry,
+      skeleton: shortSkel,
+      joints0,
+      weights0,
+      bakedClips: [clip],
+      originalSourceGlbSha256: "0".repeat(64),
+    });
 
     const guardClip = CC0_MOTION_CLIPS.find((c) => c.name === "guard")!;
     const brokenGuard: MotionClipDefinition = {
@@ -320,37 +354,45 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
     };
     const [bakedBrokenGuard] = retargetAndBakeMotionPack(shortSkel, { clips: [brokenGuard] });
     expect(bakedBrokenGuard!.maxCombatWristErrorMeters).toBeGreaterThan(maxAllowedWristErr);
-    const badBake1 = await bakeAndVerifyRiggedGlb({
-      geo: decoded.geometry,
-      skeleton: shortSkel,
-      joints0: skin.joints0,
-      weights0: skin.weights0,
-      bakedClips: [bakedBrokenGuard!],
-      originalSourceGlbSha256: "0".repeat(64),
-    });
+    const badBake1 = await verify(bakedBrokenGuard!);
     expect(badBake1.ok).toBe(false);
     expect(badBake1.reasonCodes).toContain("clip_validation_failed");
 
     // Negative gate 2: corrupted arm track even with spoofed maxCombatWristErrorMeters = 0 MUST fail baker FK verification!
     const goodGuard = baked.find((c) => c.name === "guard")!;
-    const corruptedTracks = goodGuard.tracks.map((tr) => {
-      if (tr.jointIndex !== CANONICAL_22_JOINT_INDEX.upperarm_r) return tr;
-      const badRots = new Float32Array(tr.rotations.length);
-      for (let f = 0; f < goodGuard.times.length; f++) {
-        badRots[f * 4 + 3] = 1; // reset arm to rest pose, breaking guard contact!
-      }
-      return { ...tr, rotations: badRots };
+    for (const side of ["l", "r"] as const) {
+      const corruptedTracks = goodGuard.tracks.map((track) => {
+        if (track.jointIndex !== CANONICAL_22_JOINT_INDEX[`upperarm_${side}`]) return track;
+        const rotations = new Float32Array(track.rotations.length);
+        for (let f = 0; f < goodGuard.times.length; f++) rotations[f * 4 + 3] = 1;
+        return { ...track, rotations };
+      });
+      const badBake = await verify({ ...goodGuard, tracks: corruptedTracks, maxCombatWristErrorMeters: 0 });
+      expect(badBake.reasonCodes).toContain("clip_validation_failed");
+      expect(badBake.warnings.join(", ")).toContain(`hand_${side} contact`);
+    }
+
+    const missingTargets = goodGuard.contactFrames.map(({ plantLeftFoot, plantRightFoot, rightWristTarget }) => ({
+      plantLeftFoot, plantRightFoot, ...(rightWristTarget ? { rightWristTarget } : {}),
+    }));
+    const omitted = await verify({ ...goodGuard, contactFrames: missingTargets });
+    expect(omitted.warnings.join(", ")).toContain("missing required contact data");
+
+    // At 1.78 m, an extra tenth of a millimeter already exceeds the absolute contact budgets.
+    const wristMiss = await verify({ ...goodGuard, contactFrames: goodGuard.contactFrames.map((contact) => ({
+      ...contact, rightWristTarget: v3Add(contact.rightWristTarget!, [0.0101, 0, 0]),
+    })) });
+    expect(wristMiss.warnings.join(", ")).toContain("hand_r contact");
+
+    const idle = baked.find((clip) => clip.name === "idle")!;
+    const shiftedHips = idle.tracks.map((track) => {
+      if (!track.translations) return track;
+      const translations = track.translations.slice();
+      for (let i = 0; i < translations.length; i += 3) translations[i]! += 0.0201;
+      return { ...track, translations };
     });
-    const badBake2 = await bakeAndVerifyRiggedGlb({
-      geo: decoded.geometry,
-      skeleton: shortSkel,
-      joints0: skin.joints0,
-      weights0: skin.weights0,
-      bakedClips: [{ ...goodGuard, tracks: corruptedTracks, maxCombatWristErrorMeters: 0 }],
-      originalSourceGlbSha256: "0".repeat(64),
-    });
-    expect(badBake2.ok).toBe(false);
-    expect(badBake2.reasonCodes).toContain("clip_validation_failed");
+    const footMiss = await verify({ ...idle, tracks: shiftedHips, maxFootPlantDriftMeters: 0 });
+    expect(footMiss.warnings.join(", ")).toContain("foot_l contact");
   });
 
   it("keeps planted-foot hipY <= -0.008 across all 10 CC0 clips and clamps hip height on zero-slack straight-legged wide stances", () => {
@@ -360,7 +402,7 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
       for (let f = 0; f < times.length; f++) {
         const sampleT = f === times.length - 1 ? (clip.loop ? 0 : clip.durationSec) : times[f]!;
         const frame = clip.sampleFrame(sampleT, clip.durationSec);
-        if (frame.plantLeftFoot && frame.plantRightFoot) {
+        if (frame.plantLeftFoot || frame.plantRightFoot) {
           expect(frame.hipOffsetH[1], `${clip.name} @ t=${sampleT}`).toBeLessThanOrEqual(-0.008);
         }
       }
@@ -371,7 +413,6 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
     const pelvisY = 0.47 * H;
     const thighY = pelvisY - 0.025 * H;
     const ankleY = 0.06 * H;
-    const kneeX = 0.20 * H * 0.85; // near collinear with thighX (~0.13*H) -> ankleX (0.20*H)
     const straightWideLandmarks: HumanoidLandmarks = {
       head: [0, 0.90 * H, 0],
       neck: [0, 0.80 * H, 0],
@@ -387,13 +428,12 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
       kneeR: [-0.5 * (0.14 * H + 0.20 * H), 0.5 * (thighY + ankleY), 0],
       ankleR: [-0.20 * H, ankleY, 0],
     };
-    expect(kneeX).toBeGreaterThan(0.15 * H);
     const straightSkel = buildFittedSkeletonFromLandmarks(straightWideLandmarks, H, 0, "t-pose");
 
     // Verify all 10 standard clips including heavy_attack stay strictly <= 2 cm foot drift (in fact sub-millimeter!)
     const bakedAll = retargetAndBakeMotionPack(straightSkel);
     for (const clip of bakedAll) {
-      expect(clip.maxFootPlantDriftMeters, clip.name).toBeLessThanOrEqual(0.02 * H / 1.75);
+      expect(clip.maxFootPlantDriftMeters, clip.name).toBeLessThanOrEqual(0.02);
       expect(clip.maxFootPlantDriftMeters, clip.name).toBeLessThan(0.001);
     }
 
@@ -413,8 +453,51 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
       },
     };
     const [bakedStress] = retargetAndBakeMotionPack(straightSkel, { clips: [overExtendedHeavy] });
-    expect(bakedStress!.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02 * H / 1.75);
+    expect(bakedStress!.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
     expect(bakedStress!.maxFootPlantDriftMeters).toBeLessThan(0.001);
+
+    const rightHip = straightSkel.joints[CANONICAL_22_JOINT_INDEX.thigh_r]!;
+    const rightKnee = straightSkel.joints[CANONICAL_22_JOINT_INDEX.calf_r]!;
+    const rightAnkle = straightSkel.joints[CANONICAL_22_JOINT_INDEX.foot_r]!;
+    const rightReach = v3Len(rightKnee.localTranslation) + v3Len(rightAnkle.localTranslation);
+    const impossibleHipX = rightAnkle.worldPos[0] - rightHip.localTranslation[0] + rightReach + 0.001;
+    expect(clampHipHeightForPlantedFeet(straightSkel, QUAT_IDENTITY, [impossibleHipX, pelvisY, 0], false, true)).toBeNull();
+    for (const skeleton of [createCanonicalSourceSkeleton(), straightSkel]) {
+      const stress = retargetAndBakeMotionPack(skeleton, { clips: [overExtendedHeavy] })[0]!;
+      for (const time of stress.times) {
+        const fk = evaluateBakedPose(skeleton, stress, time);
+        for (const side of ["l", "r"] as const) {
+          const thigh = fk.worldPos[CANONICAL_22_JOINT_INDEX[`thigh_${side}`]]!;
+          const knee = fk.worldPos[CANONICAL_22_JOINT_INDEX[`calf_${side}`]]!;
+          const footIndex = CANONICAL_22_JOINT_INDEX[`foot_${side}`];
+          const ankle = fk.worldPos[footIndex]!;
+          const limbAxis = v3Sub(ankle, thigh);
+          const kneeOffset = v3Sub(knee, thigh);
+          const kneeBend = v3Sub(kneeOffset, v3Scale(limbAxis, v3Dot(kneeOffset, limbAxis) / v3Dot(limbAxis, limbAxis)));
+          expect(kneeBend[2]).toBeGreaterThan(0.01);
+          expect(v3Dist(ankle, skeleton.joints[footIndex]!.worldPos)).toBeLessThan(0.001);
+        }
+      }
+
+      // Playback interpolates between keys, including 60 Hz ticks in the 30 Hz jump clip.
+      const airborneClips = CC0_MOTION_CLIPS.filter((clip) => clip.airbornePhases);
+      const airborneBakes = retargetAndBakeMotionPack(skeleton, { clips: airborneClips });
+      for (const definition of airborneClips) {
+        const clip = airborneBakes.find((candidate) => candidate.name === definition.name)!;
+        for (const phase of definition.airbornePhases!) {
+          expect(clip.times).toContain(Math.fround(phase * definition.durationSec));
+        }
+        for (let tick = 0; tick <= definition.durationSec * 120; tick++) {
+          const time = tick / 120;
+          const frame = definition.sampleFrame(time, definition.durationSec);
+          if (!frame.plantLeftFoot && !frame.plantRightFoot) continue;
+          const fk = evaluateBakedPose(skeleton, clip, time);
+          for (const foot of [CANONICAL_22_JOINT_INDEX.foot_l, CANONICAL_22_JOINT_INDEX.foot_r]) {
+            expect(v3Dist(fk.worldPos[foot]!, skeleton.joints[foot]!.worldPos), `${definition.name} at t=${time}`).toBeLessThanOrEqual(0.02);
+          }
+        }
+      }
+    }
   });
 });
 
@@ -596,6 +679,34 @@ describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolatio
     expect(rSideFixed.status).toBe("verified");
   });
 
+  it("rejects forearms fused to the torso even with detached-looking wrists and shoulder pins", async () => {
+    const H = 1.78;
+    const source = await buildStaticHumanoidGlb({ variant: "fused-forearms", targetTriangles: 2_400, heightMeters: H });
+    const decoded = await decodeAndAnalyzeActorGlb(source, { targetHeightMeters: H });
+    if (!decoded.ok) throw new Error(decoded.detail);
+    expect(decoded.geometry.components.every((part) => part.classification === "body-core")).toBe(true);
+    for (const landmarkOverrides of [undefined, { shoulderL: [0.21, 1.39, 0] as const }]) {
+      const result = await runLocalHumanoidAutoRig(source, {
+        targetHeightMeters: H,
+        posePreset: "a-pose",
+        ...(landmarkOverrides ? { landmarkOverrides } : {}),
+      });
+      expect(result.status).toBe("needs-pins");
+      expect(result.reasonCodes).toContain("fused_limb_gap");
+      expect(result.diagnosticZh).toBe(LOCAL_RIG_DIAGNOSTIC_FUSED_ZH);
+    }
+  });
+
+  it("rejects props fused to outstretched wrists below the T-pose fitting band", async () => {
+    const source = await buildStaticHumanoidGlb({ variant: "t-pose-fused-props", targetTriangles: 2_400 });
+    const result = await runLocalHumanoidAutoRig(source, {
+      posePreset: "t-pose",
+      landmarkOverrides: { pelvis: [0, 0.9, 0] },
+    });
+    expect(result.status).toBe("needs-pins");
+    expect(result.reasonCodes).toContain("fused_weapon_or_garment");
+  });
+
   it("fits anatomical shoulders/elbows and passes strict IK/foot gates on low-armpit A-pose and wide-stance T-pose humanoids", async () => {
     const H = 1.78;
     // 1. Low-armpit A-pose (reproduces real Voxa3D P2 proportions: broad chest/pauldrons, low armpit separation, wide legs)
@@ -604,17 +715,26 @@ describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolatio
     expect(rA.status, rA.warnings.join(", ")).toBe("verified");
     expect(rA.metrics?.detectedPose).toBe("a-pose");
     expect(rA.metrics?.animationClipCount).toBe(10);
-    expect(rA.metrics?.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01 * H / 1.75);
-    expect(rA.metrics?.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02 * H / 1.75);
+    expect(rA.metrics?.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01);
+    expect(rA.metrics?.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
     const lmA = rA.landmarks!;
     // Shoulder Y must stay anatomically near neck (never collapsed down to armpit ~0.69 H!)
     const neckToShA = (lmA.neck[1] - lmA.shoulderL[1]) / H;
-    expect(neckToShA).toBeGreaterThanOrEqual(0.03);
-    expect(neckToShA).toBeLessThanOrEqual(0.095);
+    expect(neckToShA).toBeGreaterThanOrEqual(0.055);
+    expect(neckToShA).toBeLessThanOrEqual(0.08);
     const aL1 = v3Dist(lmA.shoulderL, lmA.elbowL);
     const aL2 = v3Dist(lmA.elbowL, lmA.wristL);
     expect((aL1 + aL2) / H).toBeGreaterThan(0.28);
     expect(Math.abs(aL1 - aL2) / (aL1 + aL2)).toBeLessThan(0.15);
+
+    const shoulderPin = v3Add(lmA.shoulderL, [0, 0, 0.005]);
+    const assisted = await runLocalHumanoidAutoRig(lowArmpitA, {
+      targetHeightMeters: H, posePreset: "a-pose", landmarkOverrides: { shoulderL: shoulderPin },
+    });
+    expect(assisted.status).toBe("verified");
+    expect(assisted.metrics?.detectedPose).toBe("assisted");
+    expect(assisted.landmarks?.shoulderL).toEqual(shoulderPin);
+    expect(assisted.landmarks?.shoulderR).toEqual([2 * lmA.pelvis[0] - shoulderPin[0], shoulderPin[1], shoulderPin[2]]);
 
     // 2. Wide-stance straight-legged T-pose (reproduces real Voxa3D P1 proportions: wide legs must NOT clip upper-arm trace!)
     const wideT = await buildStaticHumanoidGlb({ variant: "wide-stance-t-pose", targetTriangles: 3_600, heightMeters: H });
@@ -622,8 +742,8 @@ describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolatio
     expect(rT.status, rT.warnings.join(", ")).toBe("verified");
     expect(rT.metrics?.detectedPose).toBe("t-pose");
     expect(rT.metrics?.animationClipCount).toBe(10);
-    expect(rT.metrics?.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01 * H / 1.75);
-    expect(rT.metrics?.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02 * H / 1.75);
+    expect(rT.metrics?.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01);
+    expect(rT.metrics?.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
     const lmT = rT.landmarks!;
     const tL1 = v3Dist(lmT.shoulderL, lmT.elbowL);
     const tL2 = v3Dist(lmT.elbowL, lmT.wristL);

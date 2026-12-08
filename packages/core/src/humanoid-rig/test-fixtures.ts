@@ -11,12 +11,14 @@ import { draco } from "@gltf-transform/functions";
 import { getDracoDecoderModule, getDracoEncoderModule } from "../glb.js";
 
 export interface StaticHumanoidFixtureOptions {
-  /** Target pose: "a-pose" (default, ~38°), "t-pose" (~5°), "low-armpit-a-pose", "wide-stance-t-pose", "fused-hands", "fused-weapon", "fused-legs", "asymmetric". */
+  /** Choose a supported stance or a geometry variant for rejection tests. Defaults to A-pose. */
   readonly variant?:
     | "a-pose"
     | "t-pose"
     | "low-armpit-a-pose"
     | "wide-stance-t-pose"
+    | "fused-forearms"
+    | "t-pose-fused-props"
     | "fused-hands"
     | "fused-weapon"
     | "fused-legs"
@@ -187,6 +189,8 @@ function addBoxMesh(
  */
 export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions = {}): Promise<Buffer> {
   const variant = opts.variant ?? "a-pose";
+  const lowArmpit = variant === "low-armpit-a-pose" || variant === "fused-forearms";
+  const wideStance = variant === "wide-stance-t-pose" || variant === "t-pose-fused-props";
   const H = opts.heightMeters ?? 1.75;
   const targetTris = Math.max(400, opts.targetTriangles ?? 2_400);
   // 14 capsule segments in the humanoid body; each produces `2 * radial * heightSegs` tris.
@@ -224,7 +228,7 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
     addPart(0, 0.0, 0, 0, 0.25, 0, 0.15, 0.14);
     addPart(0.05, 0.0, 0, 0.05, 0.48, 0, 0.09, 0.10);
     addPart(-0.05, 0.0, 0, -0.05, 0.48, 0, 0.09, 0.10);
-  } else if (variant === "wide-stance-t-pose" || variant === "low-armpit-a-pose") {
+  } else if (wideStance || lowArmpit) {
     // Straight-legged wide stance (ankles at ±0.19 H, virtually zero rest knee slack!)
     addPart(0.10, 0.49, 0, 0.145, 0.27, 0, 0.062, 0.050);   // left thigh
     addPart(0.145, 0.27, 0, 0.19, 0.04, 0, 0.048, 0.038);   // left calf
@@ -243,13 +247,17 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
   }
 
   // Arms according to variant
-  if (variant === "t-pose" || variant === "wide-stance-t-pose") {
+  if (variant === "t-pose" || wideStance) {
     // Symmetric T-pose (~5° below horizontal)
     addPart(0.12, 0.785, 0, 0.29, 0.775, 0, 0.050, 0.042);  // left upperarm
     addPart(0.29, 0.775, 0, 0.46, 0.76, 0, 0.040, 0.034);   // left forearm+hand
     addPart(-0.12, 0.785, 0, -0.29, 0.775, 0, 0.050, 0.042); // right upperarm
     addPart(-0.29, 0.775, 0, -0.46, 0.76, 0, 0.040, 0.034);  // right forearm+hand
-  } else if (variant === "low-armpit-a-pose") {
+    if (variant === "t-pose-fused-props") {
+      addPart(0.41, 0.758, 0, 0.425, 0.48, 0, 0.039, 0.032);
+      addPart(-0.41, 0.758, 0, -0.425, 0.48, 0, 0.039, 0.032);
+    }
+  } else if (lowArmpit) {
     // Broad shoulder armor / low-armpit A-pose (~65° below horizontal, armpit separates near 0.66 H,
     // hands descend cleanly outside thighs to 0.43 H with crisp air gap — reproduces real Voxa3D A-pose!)
     addPart(0, 0.67, 0, 0, 0.79, 0, 0.145, 0.155);          // broad chest/pauldron upper torso
@@ -257,6 +265,11 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
     addPart(0.20, 0.62, -0.01, 0.27, 0.44, 0.03, 0.042, 0.034); // left forearm+hand
     addPart(-0.125, 0.78, 0, -0.20, 0.62, -0.01, 0.056, 0.044); // right upperarm
     addPart(-0.20, 0.62, -0.01, -0.27, 0.44, 0.03, 0.042, 0.034); // right forearm+hand
+    if (variant === "fused-forearms") {
+      // Bridge elbows to the torso while leaving both wrists and fingertips visibly separate.
+      addBoxMesh(mb, 0.05 * H, 0.58 * H, -0.035 * H, 0.235 * H, 0.64 * H, 0.035 * H, 2);
+      addBoxMesh(mb, -0.235 * H, 0.58 * H, -0.035 * H, -0.05 * H, 0.64 * H, 0.035 * H, 2);
+    }
   } else if (variant === "fused-hands") {
     // Apparent A-pose upper arms, but forearms bend inward so hands FUSE solidly into thighs!
     addPart(0.12, 0.78, 0, 0.23, 0.63, 0, 0.050, 0.042);
