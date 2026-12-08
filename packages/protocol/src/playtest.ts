@@ -171,6 +171,119 @@ export const UiCraftReportSchema = z.object({
 }).strict();
 export type UiCraftReport = z.infer<typeof UiCraftReportSchema>;
 
+export interface ResolveCanonicalUiCraftOptions {
+  expectedArtifactDigestHex?: string | undefined;
+  /** When true, ignore reports that omit an explicit matching artifactDigestHex. */
+  requireExplicitDigest?: boolean | undefined;
+}
+
+/**
+ * Single canonical read path for `uiCraft` across `PlaytestEvidence`, harmonizing
+ * nested `visualAssessment.uiCraft` and top-level `uiCraft` while staying backward-compatible
+ * with older persisted evidence JSON schemas.
+ */
+export function resolveCanonicalUiCraftReport(
+  evidence:
+    | {
+        artifactDigestHex?: string | undefined;
+        uiCraft?: UiCraftReport | undefined;
+        visualAssessment?:
+          | {
+              artifactDigestHex?: string | undefined;
+              uiCraft?: UiCraftReport | undefined;
+            }
+          | undefined;
+      }
+    | undefined,
+  options?: ResolveCanonicalUiCraftOptions,
+): UiCraftReport | undefined {
+  if (!evidence) return undefined;
+  const expectedDigest = options?.expectedArtifactDigestHex ?? evidence.artifactDigestHex;
+  const requireExplicit = options?.requireExplicitDigest === true;
+  const reportMatchesDigest = (report: UiCraftReport | undefined): report is UiCraftReport => {
+    if (!report) return false;
+    if (!expectedDigest) return true;
+    if (report.artifactDigestHex !== undefined) {
+      return report.artifactDigestHex === expectedDigest;
+    }
+    return !requireExplicit;
+  };
+  const va = evidence.visualAssessment;
+  const vaDigestOk = !expectedDigest || !va?.artifactDigestHex || va.artifactDigestHex === expectedDigest;
+  if (vaDigestOk && reportMatchesDigest(va?.uiCraft)) {
+    return va.uiCraft;
+  }
+  if (reportMatchesDigest(evidence.uiCraft)) {
+    return evidence.uiCraft;
+  }
+  return undefined;
+}
+
+/** Collects deduplicated findings from both top-level `uiCraft.findings` and per-viewport `findings`. */
+export function collectUiCraftFindings(report: UiCraftReport | undefined): UiCraftFinding[] {
+  if (!report) return [];
+  const out: UiCraftFinding[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (finding: UiCraftFinding) => {
+    const key = [
+      finding.viewportId,
+      finding.phase,
+      finding.code,
+      finding.severity,
+      finding.confidence,
+      finding.target,
+      finding.tick ?? "",
+      finding.screenshotRef ?? "",
+      finding.screenshotSha256Hex ?? "",
+      finding.message,
+    ].join("\u0000");
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(finding);
+  };
+  for (const finding of report.findings) pushUnique(finding);
+  for (const vp of report.viewports) {
+    for (const finding of vp.findings) pushUnique(finding);
+  }
+  return out;
+}
+
+/** Verifies that every required viewport has measured menu + playing `fighting-ui-v1` frame tuples bound to `(seed, startSceneId)`. */
+export function hasCompleteFightingUiCraftFrames(
+  uiCraft: UiCraftReport | undefined,
+  requiredViewportIds: readonly ViewportId[],
+  expected: { seed: number; startSceneId: string },
+): boolean {
+  if (!uiCraft || requiredViewportIds.length === 0) return false;
+  const frameMatchesRun = (frame: UiCraftFrame) =>
+    frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
+  return requiredViewportIds.every((id) => {
+    const title = uiCraft.viewports.find(
+      (report) => report.viewportId === id && report.phase === "menu" && report.status === "measured",
+    );
+    const playing = uiCraft.viewports.find(
+      (report) => report.viewportId === id && report.phase === "playing" && report.status === "measured",
+    );
+    const frameFor = (report: UiCraftViewportReport | undefined, role: UiCraftFrame["role"]) =>
+      report?.frames?.find((frame) => frame.role === role && frameMatchesRun(frame));
+    const menu = frameFor(title, "title");
+    const world = frameFor(title, "title-world");
+    const before = frameFor(playing, "before-hit");
+    const hold = frameFor(playing, "hold");
+    const settled = frameFor(playing, "settled");
+    return Boolean(
+      menu &&
+        world &&
+        before &&
+        hold &&
+        settled &&
+        menu.tick === world.tick &&
+        before.tick < hold.tick &&
+        hold.tick < settled.tick,
+    );
+  });
+}
+
 export const UiAuditDimensionStatusSchema = z.enum(["passed", "failed", "unverified"]);
 export type UiAuditDimensionStatus = z.infer<typeof UiAuditDimensionStatusSchema>;
 
@@ -215,6 +328,7 @@ const UiLayoutViewportEvidenceSchema = z.object({
   phase: z.string().min(1).max(40).optional(),
   safeRectCss: CssRectTupleSchema.optional(),
   safeAreaSource: z.enum(["env", "injected", "zero-emulated"]).optional(),
+  screenshotRef: z.string().min(1).max(200).optional(),
   dimensions: UiLayoutAuditDimensionsSchema,
 });
 
@@ -989,32 +1103,32 @@ export function evaluatePromotionGate(
   }
 
   if (profile.uiCraftProfile === "fighting-ui-v1") {
-    const uiCraft = va?.uiCraft ?? ev.uiCraft;
-    const frameMatchesRun = (frame: UiCraftFrame) => frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
-    const measuredViewports = profile.viewports.every(({ id }) => {
-      const title = uiCraft?.viewports.find(report => report.viewportId === id && report.phase === "menu" && report.status === "measured");
-      const playing = uiCraft?.viewports.find(report => report.viewportId === id && report.phase === "playing" && report.status === "measured");
-      const frameFor = (report: UiCraftViewportReport | undefined, role: UiCraftFrame["role"]) => report?.frames?.find(frame => frame.role === role && frameMatchesRun(frame));
-      const menu = frameFor(title, "title");
-      const world = frameFor(title, "title-world");
-      const before = frameFor(playing, "before-hit");
-      const hold = frameFor(playing, "hold");
-      const settled = frameFor(playing, "settled");
-      return Boolean(menu && world && before && hold && settled && menu.tick === world.tick && before.tick < hold.tick && hold.tick < settled.tick);
+    const hasConflictingUiCraft = Boolean(
+      va?.uiCraft && ev.uiCraft && canonicalJson(va.uiCraft) !== canonicalJson(ev.uiCraft),
+    );
+    const uiCraft = resolveCanonicalUiCraftReport(ev, {
+      expectedArtifactDigestHex: expected.artifactDigestHex,
+      requireExplicitDigest: true,
     });
-    if (!uiCraft || uiCraft.profile !== "fighting-ui-v1" || uiCraft.artifactDigestHex !== expected.artifactDigestHex ||
+    const measuredViewports = hasCompleteFightingUiCraftFrames(
+      uiCraft,
+      profile.viewports.map((vp) => vp.id),
+      { seed: expected.seed, startSceneId: expected.startSceneId },
+    );
+    if (hasConflictingUiCraft) {
+      reasons.push("游戏界面未核验: conflicting top-level uiCraft and visualAssessment.uiCraft reports");
+    } else if (!uiCraft || uiCraft.profile !== "fighting-ui-v1" || uiCraft.artifactDigestHex !== expected.artifactDigestHex ||
       uiCraft.status !== "measured" || (uiCraft.verdict === "pass" && !measuredViewports)) {
       reasons.push("游戏界面未核验: fighting-ui-v1 profile requires measured uiCraft evidence");
-    } else if (
-      uiCraft.verdict !== "pass" ||
-      [...uiCraft.findings, ...uiCraft.viewports.flatMap(report => report.findings)].some((f) => f.severity === "blocking" && f.confidence === "confirmed")
-    ) {
-      const codes = uiCraft.findings
-        .filter((f) => f.severity === "blocking" && f.confidence === "confirmed")
-        .map((f) => f.code)
-        .slice(0, 4)
-        .join(", ");
-      reasons.push(`游戏界面待调整 (fighting-ui-v1): ${codes || "uiCraft fix_first"}`);
+    } else {
+      const allFindings = collectUiCraftFindings(uiCraft);
+      const blockingConfirmed = allFindings.filter((f) => f.severity === "blocking" && f.confidence === "confirmed");
+      if (uiCraft.verdict !== "pass" || blockingConfirmed.length > 0) {
+        const codes = [...new Set(blockingConfirmed.map((f) => f.code))]
+          .slice(0, 4)
+          .join(", ");
+        reasons.push(`游戏界面待调整 (fighting-ui-v1): ${codes || "uiCraft fix_first"}`);
+      }
     }
   }
 

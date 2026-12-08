@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RevisionEvidenceCache } from "./evidence.js";
+import {
+  RevisionEvidenceCache,
+  buildPlaytestPolishPrompt,
+  summarizeRevisionEvidence,
+} from "./evidence.js";
 import type { RevisionEvidenceResponse, WorkspaceMediaAssetPreview } from "./types.js";
 import {
   clearBoundedMediaPreviewCache,
@@ -153,5 +157,163 @@ describe("Cut #4 Long-Session Memory Hygiene — RevisionEvidenceCache & Studio3
     } finally {
       URL.revokeObjectURL = origRevoke;
     }
+  });
+});
+
+describe("Workbench evidence uiCraft canonical harmonization & summaries", () => {
+  const digest = "f".repeat(64);
+  const baseQuality = {
+    schemaVersion: 1 as const,
+    artifactDigestHex: digest,
+    suiteVersion: "2.0.0",
+    archetypeId: "custom-3d-runtime",
+    renderBackend: "webgl2",
+    tier: "deliverable" as const,
+    score0to10: 9.5,
+    createdAt: "2026-12-09T00:00:00.000Z",
+    rejectionReasons: [],
+    checks: [
+      { id: "audio_responsiveness" as const, name: "Audio", required: true, passed: true, score: 1, detail: "ok" },
+    ],
+  };
+
+  function makeEvidence(overrides?: Partial<RevisionEvidenceResponse["evidence"]>): RevisionEvidenceResponse["evidence"] {
+    return {
+      evidenceId: "ev-wb-1",
+      artifactDigestHex: digest,
+      testSuiteVersion: "2.0.0",
+      seed: 1,
+      startSceneId: "arena",
+      hookDetected: true,
+      smokePromotionAuthorized: false,
+      verificationLevel: "gameplay_verified",
+      promotable: true,
+      environments: [],
+      assertions: [],
+      contactSheetPaths: [],
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      durationMs: 50,
+      createdAt: "2026-12-09T00:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  it("preserves exact qualityAssessment summary shape when uiCraft is absent", () => {
+    expect(summarizeRevisionEvidence(makeEvidence({ qualityAssessment: baseQuality }))).toEqual({
+      label: "玩法与自动质量检查通过",
+      qualityGaps: [],
+    });
+  });
+
+  it("harmonizes uiCraft from visualAssessment.uiCraft and top-level uiCraft and reflects fix_first / missing status cleanly", () => {
+    const failingUiCraft = {
+      policyVersion: "ui-craft-v1" as const,
+      profile: "fighting-ui-v1" as const,
+      status: "measured" as const,
+      verdict: "fix_first" as const,
+      artifactDigestHex: digest,
+      noticeZh: "游戏界面待调整" as const,
+      viewports: [
+        {
+          viewportId: "mobile" as const,
+          phase: "playing",
+          status: "measured" as const,
+          findings: [
+            {
+              code: "GAME_CONTROL_EMOJI" as const,
+              severity: "blocking" as const,
+              confidence: "confirmed" as const,
+              viewportId: "mobile" as const,
+              phase: "playing",
+              target: "btn-strike",
+              message: "Emoji icon found",
+            },
+          ],
+        },
+      ],
+      findings: [],
+    };
+
+    // Nested visualAssessment.uiCraft (legacy shape) blocks "deliverable" green badge
+    const fromNested = summarizeRevisionEvidence(
+      makeEvidence({
+        qualityAssessment: baseQuality,
+        visualAssessment: {
+          schemaVersion: 1,
+          artifactDigestHex: digest,
+          rubricVersion: "visual-craft-v1",
+          score0to100: 88,
+          threshold0to100: 75,
+          verdict: "fix_first",
+          subscores: {
+            heroSilhouette: 88,
+            worldComposition: 88,
+            lightingMaterials: 88,
+            artCohesion: 88,
+            motionEffects: 88,
+            gameplayReadability: 88,
+          },
+          blockingIssues: [],
+          uiCraft: failingUiCraft,
+          createdAt: "2026-12-09T00:00:00.000Z",
+        },
+      }),
+    );
+    expect(fromNested.label).toBe("玩法通过 · 游戏界面待调整");
+    expect(fromNested.qualityGaps).toEqual(["控件使用了 Emoji 图标"]);
+    expect(fromNested.uiCraftStatus).toBe("fix_first");
+    expect(fromNested.uiCraftFindings).toEqual(["[mobile/playing] 控件使用了 Emoji 图标 (btn-strike)"]);
+
+    // Top-level uiCraft produces identical summary and feeds buildPlaytestPolishPrompt
+    const topEv = makeEvidence({
+      qualityAssessment: {
+        ...baseQuality,
+        tier: "playable_needs_polish",
+        score0to10: 7,
+        checks: [{ id: "audio_responsiveness", name: "Audio", required: true, passed: false, score: 0, detail: "No cue" }],
+      },
+      uiCraft: failingUiCraft,
+    });
+    const fromTop = summarizeRevisionEvidence(topEv);
+    expect(fromTop.label).toBe("玩法通过 · 还需打磨");
+    expect(fromTop.qualityGaps).toEqual(["交互音效", "控件使用了 Emoji 图标"]);
+    const prompt = buildPlaytestPolishPrompt(topEv, [{ name: "desktop-action.png", dataUrl: "data:image/png;base64,AA==" }]);
+    expect(prompt).toContain("自动试玩未确认：交互音效、控件使用了 Emoji 图标");
+    expect(prompt).toContain("界面工艺检查发现：[mobile/playing] 控件使用了 Emoji 图标 (btn-strike)");
+
+    // Missing fighting-ui-v1 evidence reports 游戏界面未核验
+    const missingSummary = summarizeRevisionEvidence(
+      makeEvidence({
+        qualityAssessment: baseQuality,
+        uiCraft: {
+          policyVersion: "ui-craft-v1",
+          profile: "fighting-ui-v1",
+          status: "missing",
+          verdict: "fix_first",
+          artifactDigestHex: digest,
+          noticeZh: "游戏界面未核验",
+          viewports: [],
+          findings: [],
+        },
+      }),
+    );
+    expect(missingSummary.label).toBe("玩法通过 · 游戏界面未核验");
+    expect(missingSummary.qualityGaps).toEqual(["游戏界面未核验"]);
+    expect(missingSummary.uiCraftStatus).toBe("missing");
+
+    // Wrong-artifact uiCraft digest is ignored just like wrong-artifact qualityAssessment
+    expect(
+      summarizeRevisionEvidence(
+        makeEvidence({
+          qualityAssessment: baseQuality,
+          uiCraft: { ...failingUiCraft, artifactDigestHex: "0".repeat(64) },
+        }),
+      ),
+    ).toEqual({
+      label: "玩法与自动质量检查通过",
+      qualityGaps: [],
+    });
   });
 });

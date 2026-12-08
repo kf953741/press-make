@@ -1,15 +1,23 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   PlaytestEvidenceSchema,
   canonicalJson,
+  collectUiCraftFindings,
   evaluatePromotionGate,
+  hasCompleteFightingUiCraftFrames,
+  isValidSha256Hex,
+  resolveCanonicalUiCraftReport,
   type BriefFidelityPolicy,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
+  type UiCraftFinding,
+  type UiCraftFrame,
+  type UiCraftReport,
+  type UiCraftViewportReport,
   type ViewportId,
   type WorldThemeId,
 } from "@pressmake/protocol";
@@ -101,45 +109,197 @@ export function canonicalProfileFingerprint(profile: PlaytestProfile): string {
   return canonicalJson(JSON.parse(JSON.stringify(profile)));
 }
 
+function sanitizeUiCraftPromptFragment(text: string, maxLen: number): string {
+  return text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+export function formatUiCraftFindingLine(finding: UiCraftFinding): string {
+  const target = sanitizeUiCraftPromptFragment(finding.target, 80);
+  const message = sanitizeUiCraftPromptFragment(finding.message, 220);
+  const frameRef = finding.screenshotRef
+    ? ` frame="${sanitizeUiCraftPromptFragment(finding.screenshotRef, 160)}"`
+    : "";
+  return (
+    `[${finding.viewportId}/${finding.phase}/${finding.code}/${finding.severity}] ` +
+    `target="${target}"${frameRef}: ${message}`
+  );
+}
+
+export function extractCandidatePlaytestUiCraftHints(
+  evidence: Pick<PlaytestEvidence, "artifactDigestHex" | "uiCraft" | "visualAssessment">,
+  expectedArtifactDigestHex = evidence.artifactDigestHex,
+): {
+  uiCraft?: UiCraftReport;
+  failingFindings: UiCraftFinding[];
+  checklistLines: string[];
+  summaryNote?: string;
+} {
+  const uiCraft = resolveCanonicalUiCraftReport(evidence, {
+    expectedArtifactDigestHex,
+  });
+  if (!uiCraft) {
+    return { failingFindings: [], checklistLines: [] };
+  }
+  const allFindings = collectUiCraftFindings(uiCraft);
+  const isFailingReport =
+    uiCraft.verdict === "fix_first" ||
+    (uiCraft.profile === "fighting-ui-v1" && uiCraft.status !== "measured");
+  const blockingFindings = allFindings.filter((f) => f.severity === "blocking");
+  const failingFindings = (
+    blockingFindings.length > 0
+      ? blockingFindings
+      : isFailingReport
+        ? allFindings
+        : []
+  ).slice(0, 5);
+
+  const missingViewports = isFailingReport
+    ? uiCraft.viewports
+        .filter((vp) => vp.status !== "measured")
+        .map((vp) => `${vp.viewportId}/${vp.phase}(${vp.status})`)
+    : [];
+
+  if (!isFailingReport && failingFindings.length === 0) {
+    return { uiCraft, failingFindings: [], checklistLines: [] };
+  }
+
+  const checklistLines: string[] = [];
+  for (const finding of failingFindings) {
+    checklistLines.push(`UI Craft Fix (${uiCraft.profile}): ${formatUiCraftFindingLine(finding)}`);
+  }
+  if (missingViewports.length > 0 || (isFailingReport && failingFindings.length === 0)) {
+    const notice = uiCraft.noticeZh ?? (uiCraft.status !== "measured" ? "游戏界面未核验" : "游戏界面待调整");
+    const detail =
+      missingViewports.length > 0
+        ? `missing measured capture for ${missingViewports.join(", ")}`
+        : `status=${uiCraft.status}, verdict=${uiCraft.verdict}`;
+    checklistLines.push(`UI Craft Verification (${uiCraft.profile}): ${notice} — ${detail}`);
+  }
+
+  const topSummaryParts = failingFindings.slice(0, 3).map(formatUiCraftFindingLine);
+  if (topSummaryParts.length === 0 && (missingViewports.length > 0 || isFailingReport)) {
+    const notice = uiCraft.noticeZh ?? "游戏界面未核验";
+    topSummaryParts.push(
+      missingViewports.length > 0
+        ? `${notice} (${missingViewports.join(", ")})`
+        : `${notice} (status=${uiCraft.status})`,
+    );
+  }
+  const summaryNote =
+    topSummaryParts.length > 0
+      ? `UI craft (${uiCraft.profile}/${uiCraft.verdict}): ${topSummaryParts.join("; ")}`
+      : undefined;
+
+  return {
+    uiCraft,
+    failingFindings,
+    checklistLines,
+    ...(summaryNote ? { summaryNote } : {}),
+  };
+}
+
+function parseProfileFromFingerprint(fingerprint: string | undefined): Partial<PlaytestProfile> | null {
+  if (!fingerprint || !fingerprint.trim().startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(fingerprint) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Partial<PlaytestProfile>;
+    }
+  } catch {
+    // Non-JSON fingerprint in synthetic fixtures
+  }
+  return null;
+}
+
+function isStrictSubpath(parentAbs: string, childAbs: string): string | null {
+  const rel = path.relative(parentAbs, childAbs);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return rel;
+}
+
 export async function relocateVerifiedPlaytestEvidence(
   cached: CachedVerifiedCandidatePlaytest,
   targetEvidenceOutDir: string,
   targetEvidenceBaseDir: string,
+  options?: { profile?: PlaytestProfile },
 ): Promise<PlaytestEvidence | null> {
   try {
+    const ev = structuredClone(cached.evidence);
+    if (
+      ev.artifactDigestHex !== cached.artifactDigestHex ||
+      ev.seed !== cached.seed ||
+      ev.startSceneId !== cached.startSceneId ||
+      ev.testSuiteVersion !== cached.testSuiteVersion
+    ) {
+      return null;
+    }
+
     const resolvedCacheEvDir = path.resolve(cached.evidenceDir);
     const resolvedCacheBaseDir = path.resolve(cached.evidenceBaseDir);
     const resolvedOrigEvDir = path.resolve(cached.origEvidenceDir);
     const resolvedTargetOutDir = path.resolve(targetEvidenceOutDir);
     const resolvedTargetBaseDir = path.resolve(targetEvidenceBaseDir);
 
-    await mkdir(resolvedTargetOutDir, { recursive: true });
+    const cacheEvStat = await lstat(resolvedCacheEvDir);
+    if (!cacheEvStat.isDirectory() || cacheEvStat.isSymbolicLink()) return null;
+    const realCacheEvDir = await realpath(resolvedCacheEvDir);
+    const realOrigEvDir = await realpath(resolvedOrigEvDir).catch(() => null);
 
     const copiedPaths = new Map<string, string>();
     const copiedHashes = new Map<string, string>();
+    const pendingWrites = new Map<string, Buffer>();
 
     const resolveCachedSource = (rawPath: string): { srcAbs: string; relInEvDir: string } | null => {
       if (!rawPath || typeof rawPath !== "string") return null;
-      let relInEvDir: string;
+      if (rawPath !== rawPath.trim() || /[\0\r\n]/.test(rawPath)) return null;
+      const normalizedSlashes = rawPath.replace(/\\/g, "/");
+      if (normalizedSlashes.split("/").includes("..")) return null;
+      if (!path.isAbsolute(rawPath) && /^[a-zA-Z]:/.test(rawPath)) return null;
+
+      let relInEvDir: string | null = null;
       if (path.isAbsolute(rawPath)) {
-        const fromOrig = path.relative(resolvedOrigEvDir, path.resolve(rawPath));
-        if (fromOrig && !fromOrig.startsWith("..") && !path.isAbsolute(fromOrig)) {
-          relInEvDir = fromOrig;
-        } else {
-          const fromCache = path.relative(resolvedCacheEvDir, path.resolve(rawPath));
-          if (!fromCache || fromCache.startsWith("..") || path.isAbsolute(fromCache)) return null;
-          relInEvDir = fromCache;
-        }
+        const resolvedRaw = path.resolve(rawPath);
+        relInEvDir =
+          isStrictSubpath(resolvedOrigEvDir, resolvedRaw) ??
+          (realOrigEvDir ? isStrictSubpath(realOrigEvDir, resolvedRaw) : null) ??
+          isStrictSubpath(resolvedCacheEvDir, resolvedRaw) ??
+          isStrictSubpath(realCacheEvDir, resolvedRaw);
       } else {
-        const abs = path.resolve(resolvedCacheBaseDir, rawPath);
-        const rel = path.relative(resolvedCacheEvDir, abs);
-        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
-        relInEvDir = rel;
+        if (rawPath.includes("\\")) return null;
+        const fromBase = path.resolve(resolvedCacheBaseDir, rawPath);
+        const relFromBase = isStrictSubpath(resolvedCacheEvDir, fromBase);
+        if (relFromBase) {
+          relInEvDir = relFromBase;
+        } else if (resolvedCacheBaseDir !== resolvedCacheEvDir) {
+          const fromEvDir = path.resolve(resolvedCacheEvDir, rawPath);
+          relInEvDir = isStrictSubpath(resolvedCacheEvDir, fromEvDir);
+        }
       }
+      if (!relInEvDir) return null;
       const srcAbs = path.resolve(resolvedCacheEvDir, relInEvDir);
-      const verifyRel = path.relative(resolvedCacheEvDir, srcAbs);
-      if (!verifyRel || verifyRel.startsWith("..") || path.isAbsolute(verifyRel)) return null;
+      const verifyRel = isStrictSubpath(resolvedCacheEvDir, srcAbs);
+      if (!verifyRel) return null;
       return { srcAbs, relInEvDir: verifyRel };
+    };
+
+    const hasNoSymlinkSegments = async (relInEvDir: string): Promise<boolean> => {
+      const parts = relInEvDir.split(path.sep).filter(Boolean);
+      let current = resolvedCacheEvDir;
+      for (const part of parts) {
+        current = path.join(current, part);
+        const st = await lstat(current);
+        if (st.isSymbolicLink()) return false;
+      }
+      return true;
     };
 
     const relocateFile = async (
@@ -148,6 +308,9 @@ export async function relocateVerifiedPlaytestEvidence(
     ): Promise<string | null> => {
       const located = resolveCachedSource(rawPath);
       if (!located) return null;
+      if (expectedSha256Hex !== undefined && !isValidSha256Hex(expectedSha256Hex)) {
+        return null;
+      }
       const existingStored = copiedPaths.get(located.srcAbs);
       if (existingStored !== undefined) {
         if (expectedSha256Hex && copiedHashes.get(located.srcAbs) !== expectedSha256Hex) {
@@ -155,29 +318,37 @@ export async function relocateVerifiedPlaytestEvidence(
         }
         return existingStored;
       }
-      const destAbs = path.resolve(resolvedTargetOutDir, located.relInEvDir);
-      const destRelInOut = path.relative(resolvedTargetOutDir, destAbs);
-      if (!destRelInOut || destRelInOut.startsWith("..") || path.isAbsolute(destRelInOut)) {
+      if (!(await hasNoSymlinkSegments(located.relInEvDir))) {
         return null;
       }
-      const bytes = await readFile(located.srcAbs);
+      const st = await lstat(located.srcAbs);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return null;
+      }
+      const realSrc = await realpath(located.srcAbs);
+      if (!isStrictSubpath(realCacheEvDir, realSrc)) {
+        return null;
+      }
+      const destAbs = path.resolve(resolvedTargetOutDir, located.relInEvDir);
+      if (!isStrictSubpath(resolvedTargetOutDir, destAbs)) {
+        return null;
+      }
+      const bytes = await readFile(realSrc);
       const actualHash = sha256Hex(bytes);
       if (expectedSha256Hex && actualHash !== expectedSha256Hex) {
         return null;
       }
-      await mkdir(path.dirname(destAbs), { recursive: true });
-      await writeFile(destAbs, bytes);
-      const relToBase = path.relative(resolvedTargetBaseDir, destAbs);
-      if (!relToBase || relToBase.startsWith("..") || path.isAbsolute(relToBase)) {
+      const relToBase = isStrictSubpath(resolvedTargetBaseDir, destAbs);
+      if (!relToBase) {
         return null;
       }
       const storedPosix = relToBase.split(path.sep).join("/");
+      pendingWrites.set(destAbs, bytes);
       copiedPaths.set(located.srcAbs, storedPosix);
       copiedHashes.set(located.srcAbs, actualHash);
       return storedPosix;
     };
 
-    const ev = structuredClone(cached.evidence);
     const nextContactSheets: string[] = [];
     for (const p of ev.contactSheetPaths) {
       const relocated = await relocateFile(p);
@@ -188,7 +359,7 @@ export async function relocateVerifiedPlaytestEvidence(
     const nextAssertions = [];
     for (const a of ev.assertions) {
       if (a.screenshotPath) {
-        const relocated = await relocateFile(a.screenshotPath);
+        const relocated = await relocateFile(a.screenshotPath, a.screenshotSha256Hex);
         if (!relocated) return null;
         nextAssertions.push({ ...a, screenshotPath: relocated });
       } else {
@@ -201,6 +372,39 @@ export async function relocateVerifiedPlaytestEvidence(
       const relocated = await relocateFile(ev.tracePath);
       if (!relocated) return null;
       nextTracePath = relocated;
+    }
+
+    let nextQualityAssessment = ev.qualityAssessment;
+    if (ev.qualityAssessment?.uiLayoutFixHints) {
+      const nextHints = [];
+      for (const hint of ev.qualityAssessment.uiLayoutFixHints) {
+        if (hint.screenshotRef) {
+          const relocated = await relocateFile(hint.screenshotRef);
+          if (!relocated) return null;
+          nextHints.push({ ...hint, screenshotRef: relocated });
+        } else {
+          nextHints.push(hint);
+        }
+      }
+      nextQualityAssessment = {
+        ...ev.qualityAssessment,
+        uiLayoutFixHints: nextHints,
+      };
+    }
+
+    let nextUiLayoutAudit = ev.uiLayoutAudit;
+    if (ev.uiLayoutAudit) {
+      const relocatedAudits = [];
+      for (const audit of ev.uiLayoutAudit) {
+        if (audit.screenshotRef) {
+          const relocated = await relocateFile(audit.screenshotRef);
+          if (!relocated) return null;
+          relocatedAudits.push({ ...audit, screenshotRef: relocated });
+        } else {
+          relocatedAudits.push(audit);
+        }
+      }
+      nextUiLayoutAudit = relocatedAudits;
     }
 
     let nextVisualAssessment = ev.visualAssessment;
@@ -226,15 +430,142 @@ export async function relocateVerifiedPlaytestEvidence(
       };
     }
 
+    const activeProfile = options?.profile ?? parseProfileFromFingerprint(cached.profileFingerprint);
+    const hasRawUiCraft = Boolean(ev.visualAssessment?.uiCraft || ev.uiCraft);
+    if (
+      ev.visualAssessment?.uiCraft &&
+      ev.uiCraft &&
+      canonicalJson(ev.visualAssessment.uiCraft) !== canonicalJson(ev.uiCraft)
+    ) {
+      return null;
+    }
+    const canonicalUiCraft = resolveCanonicalUiCraftReport(ev, {
+      expectedArtifactDigestHex: cached.artifactDigestHex,
+    });
+    if (hasRawUiCraft && !canonicalUiCraft) {
+      return null;
+    }
+
+    const requiresFightingUiCraft =
+      activeProfile?.uiCraftProfile === "fighting-ui-v1" ||
+      canonicalUiCraft?.profile === "fighting-ui-v1";
+
+    if (requiresFightingUiCraft) {
+      const requiredViewports =
+        activeProfile?.viewports && activeProfile.viewports.length > 0
+          ? activeProfile.viewports.map((vp) => vp.id)
+          : ev.environments.map((env) => env.viewportId);
+      const allUiCraftFindings = collectUiCraftFindings(canonicalUiCraft);
+      const hasBlockingConfirmed = allUiCraftFindings.some(
+        (f) => f.severity === "blocking" && f.confidence === "confirmed",
+      );
+      if (
+        !canonicalUiCraft ||
+        canonicalUiCraft.profile !== "fighting-ui-v1" ||
+        canonicalUiCraft.artifactDigestHex !== cached.artifactDigestHex ||
+        canonicalUiCraft.status !== "measured" ||
+        canonicalUiCraft.verdict !== "pass" ||
+        hasBlockingConfirmed ||
+        !hasCompleteFightingUiCraftFrames(canonicalUiCraft, requiredViewports, {
+          seed: cached.seed,
+          startSceneId: cached.startSceneId,
+        })
+      ) {
+        return null;
+      }
+    }
+
+    let relocatedUiCraft: UiCraftReport | undefined;
+    if (canonicalUiCraft) {
+      const relocateUiCraftFinding = async (
+        finding: UiCraftFinding,
+      ): Promise<UiCraftFinding | null> => {
+        if (!finding.screenshotRef) return finding;
+        const relocated = await relocateFile(finding.screenshotRef, finding.screenshotSha256Hex);
+        if (!relocated) return null;
+        return { ...finding, screenshotRef: relocated };
+      };
+
+      const nextViewports: UiCraftViewportReport[] = [];
+      for (const vpReport of canonicalUiCraft.viewports) {
+        let nextFrames: UiCraftFrame[] | undefined;
+        if (vpReport.frames) {
+          nextFrames = [];
+          for (const frame of vpReport.frames) {
+            const relocated = await relocateFile(frame.path, frame.sha256Hex);
+            if (!relocated) return null;
+            nextFrames.push({ ...frame, path: relocated });
+          }
+        }
+        const nextVpFindings: UiCraftFinding[] = [];
+        for (const finding of vpReport.findings) {
+          const relocated = await relocateUiCraftFinding(finding);
+          if (!relocated) return null;
+          nextVpFindings.push(relocated);
+        }
+        nextViewports.push({
+          ...vpReport,
+          findings: nextVpFindings,
+          ...(nextFrames ? { frames: nextFrames } : {}),
+        });
+      }
+
+      const nextTopFindings: UiCraftFinding[] = [];
+      for (const finding of canonicalUiCraft.findings) {
+        const relocated = await relocateUiCraftFinding(finding);
+        if (!relocated) return null;
+        nextTopFindings.push(relocated);
+      }
+
+      relocatedUiCraft = {
+        ...canonicalUiCraft,
+        viewports: nextViewports,
+        findings: nextTopFindings,
+      };
+    }
+
+    if (nextVisualAssessment) {
+      if (relocatedUiCraft) {
+        nextVisualAssessment = {
+          ...nextVisualAssessment,
+          uiCraft: structuredClone(relocatedUiCraft),
+        };
+      } else if ("uiCraft" in nextVisualAssessment) {
+        const { uiCraft: _dropped, ...restVa } = nextVisualAssessment;
+        nextVisualAssessment = restVa;
+      }
+    }
+
+    const { uiCraft: _origUiCraft, ...evRest } = ev;
     const candidate = {
-      ...ev,
+      ...evRest,
       evidenceId: `ev-${randomUUID().slice(0, 12)}`,
       assertions: nextAssertions,
       contactSheetPaths: nextContactSheets,
       ...(nextTracePath ? { tracePath: nextTracePath } : {}),
+      ...(nextQualityAssessment ? { qualityAssessment: nextQualityAssessment } : {}),
+      ...(nextUiLayoutAudit ? { uiLayoutAudit: nextUiLayoutAudit } : {}),
       ...(nextVisualAssessment ? { visualAssessment: nextVisualAssessment } : {}),
+      ...(relocatedUiCraft ? { uiCraft: relocatedUiCraft } : {}),
     };
-    return PlaytestEvidenceSchema.parse(candidate);
+    const parsed = PlaytestEvidenceSchema.parse(candidate);
+
+    await mkdir(resolvedTargetOutDir, { recursive: true });
+    const writtenDestPaths: string[] = [];
+    try {
+      for (const [destAbs, bytes] of pendingWrites) {
+        await mkdir(path.dirname(destAbs), { recursive: true });
+        await writeFile(destAbs, bytes);
+        writtenDestPaths.push(destAbs);
+      }
+    } catch {
+      for (const destAbs of writtenDestPaths) {
+        await rm(destAbs, { force: true }).catch(() => {});
+      }
+      return null;
+    }
+
+    return parsed;
   } catch {
     return null;
   }
@@ -386,10 +717,15 @@ export async function playtestCandidateWorkspaceOp(
       ...(directorVerificationChecklist.length > 0 ? { directorVerificationChecklist } : {}),
     });
     const candidateUiLayoutHints = extractCandidatePlaytestUiLayoutHints(evidence);
-    const mergedBriefFidelityChecklist = candidateUiLayoutHints.checklistLines.length > 0
+    const candidateUiCraftHints = extractCandidatePlaytestUiCraftHints(evidence, built.artifactDigestHex);
+    const extraUiChecklistLines = [
+      ...candidateUiLayoutHints.checklistLines,
+      ...candidateUiCraftHints.checklistLines,
+    ];
+    const mergedBriefFidelityChecklist = extraUiChecklistLines.length > 0
       ? [
           ...briefFidelityChecklist,
-          ...candidateUiLayoutHints.checklistLines.map(
+          ...extraUiChecklistLines.map(
             (line, idx) => `${briefFidelityChecklist.length + idx + 1}. ${line}`,
           ),
         ]
@@ -409,8 +745,12 @@ export async function playtestCandidateWorkspaceOp(
     const baseSummary = promotable
       ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
       : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`;
-    const summaryWithUiHints = candidateUiLayoutHints.summaryNote
-      ? `${baseSummary} | ${candidateUiLayoutHints.summaryNote}`
+    const uiSummaryNotes = [
+      candidateUiLayoutHints.summaryNote,
+      candidateUiCraftHints.summaryNote,
+    ].filter((note): note is string => Boolean(note));
+    const summaryWithUiHints = uiSummaryNotes.length > 0
+      ? `${baseSummary} | ${uiSummaryNotes.join(" | ")}`
       : baseSummary;
 
     return {
