@@ -42,7 +42,7 @@ import {
   isPointEditSampleStale,
   isCrossVerifiedPointEditHit,
   formatPointEditSummaryLine,
-  matchesPointEditProjection,
+  matchesStablePointEditProjection,
   normalizePointEditPrompt,
   validatePointEditResolutionScope,
   type StagePointEditAttachmentResult,
@@ -1090,8 +1090,9 @@ export function createTurnController(context: TurnControllerContext) {
     observedProjection: StageProjectionSnapshot | null | undefined,
   ): boolean {
     const latest = stage.bridge.getLastProjection?.();
-    // The bridge can broadcast the same frame again while answering a pick.
-    return latest === observedProjection || matchesPointEditProjection(latest, frame);
+    // The bridge can broadcast the same frame again while answering a pick, or advance
+    // simTick monotonically with identical scene/revision/viewport/object layout in live play.
+    return latest === observedProjection || matchesStablePointEditProjection(latest, frame);
   }
 
   async function verifyPointEditLiveFrameAndPick(
@@ -1164,7 +1165,7 @@ export function createTurnController(context: TurnControllerContext) {
         if (!isCrossVerifiedPointEditHit(hit, stageEntity, frame.sceneId, binding.normalizedPoint)) {
           return { ok: false, reason: "原位置上的对象已发生变化，请重新点选目标。" };
         }
-        if (entry.maxSeenTick === frame.tick && isPointEditPickCurrent(frame, observedProjection)) {
+        if ((entry.maxSeenTick ?? frame.tick) >= frame.tick && isPointEditPickCurrent(frame, observedProjection)) {
           return { ok: true, sessionSnap: afterPick.sessionSnap, frame, observedProjection };
         }
       }

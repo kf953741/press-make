@@ -44,9 +44,12 @@ const APP_USER_MODEL_ID = "com.pressmake.desktop";
 })();
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
+const IS_NOVICE_JOURNEY = process.env.PRESSMAKE_NOVICE_JOURNEY === "1";
+const IS_NOVICE_STARTUP_PROBE = process.env.PRESSMAKE_NOVICE_STARTUP_PROBE === "1";
+const IS_ISOLATED_SMOKE = IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE || IS_NOVICE_JOURNEY;
 const FORCE_CANVAS2D = IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
 
-if (IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
+if (IS_ISOLATED_SMOKE || IS_NOVICE_STARTUP_PROBE) {
   const reportFatalSmokeError = (label: string, err: unknown) => {
     const message = err instanceof Error ? err.stack || err.message : String(err);
     console.error(`[smoke-fatal] ${label}: ${message}`);
@@ -65,8 +68,10 @@ if (IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
   };
   process.on("uncaughtException", (err) => reportFatalSmokeError("uncaughtException", err));
   process.on("unhandledRejection", (err) => reportFatalSmokeError("unhandledRejection", err));
-  app.commandLine.appendSwitch("mute-audio");
-  app.commandLine.appendSwitch("disable-audio-output");
+  if (IS_ISOLATED_SMOKE) {
+    app.commandLine.appendSwitch("mute-audio");
+    app.commandLine.appendSwitch("disable-audio-output");
+  }
 }
 
 // Best Practice #1 (Windows): Set AppUserModelId before ready so taskbar grouping & notifications work cleanly!
@@ -94,7 +99,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 // Enforce single-instance lock in normal desktop mode (skip in isolated smoke test runs)
-if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
+if (!IS_ISOLATED_SMOKE) {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
     app.quit();
@@ -258,7 +263,7 @@ function lockWorkbenchSession(
       }
       if (!allowed) allowed = getScopedToken(details) !== null;
     }
-    if (!allowed) {
+    if (!allowed && !IS_NOVICE_JOURNEY && !IS_NOVICE_STARTUP_PROBE) {
       allowed = isAllowedDesktopCloudRequest({ ...details, workbenchOrigin: WORKBENCH_ORIGIN, config: cloudOrigins });
     }
     if (!allowed) onBlocked?.(url);
@@ -372,7 +377,7 @@ function createWorkbenchWindow(params: {
       webviewTag: false,
       allowRunningInsecureContent: false,
       spellcheck: false,
-      ...(IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE ? { backgroundThrottling: false } : {}),
+      ...(IS_ISOLATED_SMOKE ? { backgroundThrottling: false } : {}),
     },
   });
 
@@ -427,17 +432,26 @@ async function bootstrapDesktopApp(): Promise<void> {
     process.env.PRESSMAKE_KITBASH_SCRIPT = paths.kitbashScriptPath;
   }
 
-  const workbenchPartition =
-    IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE
-      ? "pressmake-workbench-smoke"
-      : "persist:pressmake-workbench";
+  const workbenchPartition = IS_ISOLATED_SMOKE
+    ? "pressmake-workbench-smoke"
+    : "persist:pressmake-workbench";
   const workbench = session.fromPartition(workbenchPartition, { cache: false });
   const cloudOrigins = resolveDesktopCloudOriginConfigFromEnv(process.env);
   const blockedWorkbenchRequests = new Set<string>();
+  const noviceHarness =
+    IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE
+      ? await import("./novice-journey-smoke.js")
+      : null;
+  const noviceOutboundGuard = noviceHarness?.installNoviceOfflineGuard(workbench) ?? null;
   lockWorkbenchSession(
     workbench,
     () => ipcController?.getActivePreviewOrigin() ?? null,
-    IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
+    IS_SMOKE_TEST || noviceOutboundGuard
+      ? (url) => {
+          blockedWorkbenchRequests.add(url);
+          noviceOutboundGuard?.recordWorkbenchBlocked(url);
+        }
+      : undefined,
     (origin) => ipcController?.getPreviewGameServicesGrant(origin) ?? null,
     cloudOrigins,
     () => ipcController?.getPendingPreviewOrigin() ?? null,
@@ -536,7 +550,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   const win = createWorkbenchWindow({
     session: workbench,
     preloadPath: paths.preloadPath,
-    showWindow: !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE,
+    showWindow: !IS_ISOLATED_SMOKE,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
     getPendingPreviewOrigin: () => ipcController?.getPendingPreviewOrigin() ?? null,
     cloudOrigins,
@@ -547,7 +561,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   // shuts down its preview server, stops any launched Godot editor, and cleans up draft staging!
   let cleaningUpClose = false;
   win.on("close", (ev) => {
-    if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
+    if (quittingAppConfirmed || IS_ISOLATED_SMOKE || IS_NOVICE_STARTUP_PROBE) return;
     ev.preventDefault();
     if (cleaningUpClose) return;
     cleaningUpClose = true;
@@ -593,11 +607,11 @@ async function bootstrapDesktopApp(): Promise<void> {
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
 
-  if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
+  if (!IS_ISOLATED_SMOKE) {
     void ipcController.probeGodotOnStartup().catch(() => {});
   }
 
-  if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
+  if (!IS_ISOLATED_SMOKE && !IS_NOVICE_STARTUP_PROBE) {
     try {
       const stopDevReload = watchWorkbenchDevReload({
         isPackaged: app.isPackaged,
@@ -613,6 +627,37 @@ async function bootstrapDesktopApp(): Promise<void> {
     } catch (error) {
       console.warn("[workbench] could not start renderer reload watch:", error);
     }
+  }
+
+  if (IS_NOVICE_STARTUP_PROBE && noviceHarness && noviceOutboundGuard) {
+    try {
+      await noviceHarness.runNoviceStartupProbe({ win, outboundGuard: noviceOutboundGuard });
+    } finally {
+      noviceOutboundGuard.dispose();
+    }
+    await stopGameServicesBroker();
+    await worker.stop();
+    app.exit(process.exitCode ? 1 : 0);
+    return;
+  }
+
+  if (IS_NOVICE_JOURNEY && noviceHarness && noviceOutboundGuard) {
+    try {
+      await noviceHarness.runNoviceJourneySmoke({
+        win,
+        worker,
+        aiRuntime,
+        managedProjectsRoot,
+        isPackaged: paths.isPackaged,
+        outboundGuard: noviceOutboundGuard,
+      });
+    } finally {
+      noviceOutboundGuard.dispose();
+    }
+    await stopGameServicesBroker();
+    await worker.stop();
+    app.exit(process.exitCode ? 1 : 0);
+    return;
   }
 
   if (IS_GPU_PROBE_SMOKE) {
@@ -662,7 +707,7 @@ app.on("second-instance", () => {
 let quittingAppConfirmed = false;
 let quittingAppInProgress = false;
 app.on("before-quit", (ev) => {
-  if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
+  if (quittingAppConfirmed || IS_ISOLATED_SMOKE || IS_NOVICE_STARTUP_PROBE) {
     ipcController?.dispose();
     void activeGodotService?.dispose().catch(() => {});
     void stopGameServicesBroker();
@@ -729,7 +774,7 @@ void app.whenReady().then(async () => {
     await bootstrapDesktopApp();
   } catch (err) {
     console.error("Press Make Desktop fatal startup error:", err);
-    if ((IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) && process.env.PRESSMAKE_SMOKE_OUT) {
+    if ((IS_ISOLATED_SMOKE || IS_NOVICE_STARTUP_PROBE) && process.env.PRESSMAKE_SMOKE_OUT) {
       await writeFile(
         process.env.PRESSMAKE_SMOKE_OUT,
         JSON.stringify({ ok: false, error: err instanceof Error ? err.stack || err.message : String(err) }, null, 2),

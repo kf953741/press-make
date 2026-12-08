@@ -251,15 +251,47 @@ export function resolveGameContentRect(params: {
   };
 
   const reported = params.reportedContentRect;
-  if (reported && [reported.left, reported.top, reported.width, reported.height].every(Number.isFinite) &&
-      reported.width > 1 && reported.height > 1) {
-    const contentRect = {
+  const subpixelTolerancePx = 1;
+  if (
+    reported &&
+    [reported.left, reported.top, reported.width, reported.height].every(Number.isFinite) &&
+    reported.width > 1 &&
+    reported.height > 1
+  ) {
+    const rawContentRect = {
       left: innerIframeRect.left + reported.left,
       top: innerIframeRect.top + reported.top,
       width: reported.width,
       height: reported.height,
     };
-    if (containsRect(innerIframeRect, contentRect)) return { contentRect, coordSpace: "game-content" };
+    const withinSubpixel =
+      rawContentRect.left >= innerIframeRect.left - subpixelTolerancePx &&
+      rawContentRect.top >= innerIframeRect.top - subpixelTolerancePx &&
+      rawContentRect.left + rawContentRect.width <= innerIframeRect.left + innerIframeRect.width + subpixelTolerancePx &&
+      rawContentRect.top + rawContentRect.height <= innerIframeRect.top + innerIframeRect.height + subpixelTolerancePx;
+    if (withinSubpixel) {
+      const clampedLeft = Math.max(innerIframeRect.left, rawContentRect.left);
+      const clampedTop = Math.max(innerIframeRect.top, rawContentRect.top);
+      const clampedRight = Math.min(
+        innerIframeRect.left + innerIframeRect.width,
+        rawContentRect.left + rawContentRect.width,
+      );
+      const clampedBottom = Math.min(
+        innerIframeRect.top + innerIframeRect.height,
+        rawContentRect.top + rawContentRect.height,
+      );
+      if (clampedRight - clampedLeft > 1 && clampedBottom - clampedTop > 1) {
+        return {
+          contentRect: {
+            left: clampedLeft,
+            top: clampedTop,
+            width: clampedRight - clampedLeft,
+            height: clampedBottom - clampedTop,
+          },
+          coordSpace: "game-content",
+        };
+      }
+    }
   }
 
   return {
@@ -571,6 +603,44 @@ export function matchesPointEditProjection(
 ): boolean {
   return Boolean(projection && matchesPointEditFrame(projection, expected) &&
     JSON.stringify(projection.objects) === JSON.stringify(expected.objects));
+}
+
+/**
+ * Verifies that a live simulation frame still preserves the exact capture-time
+ * scene identity, applied edit revision, content viewport, and object layout
+ * while allowing natural monotonic simulation tick progression.
+ */
+export function matchesStablePointEditProjection(
+  projection: StageProjectionSnapshot | null | undefined,
+  expected: StageProjectionSnapshot,
+): boolean {
+  if (!projection) return false;
+  if (
+    projection.sceneId !== expected.sceneId ||
+    projection.seed !== expected.seed ||
+    projection.phase !== expected.phase ||
+    projection.appliedRevision !== expected.appliedRevision
+  ) {
+    return false;
+  }
+  if (!Number.isFinite(projection.tick) || !Number.isFinite(expected.tick) || projection.tick < expected.tick) {
+    return false;
+  }
+  if (
+    projection.viewport.cssWidth !== expected.viewport.cssWidth ||
+    projection.viewport.cssHeight !== expected.viewport.cssHeight ||
+    projection.viewport.dpr !== expected.viewport.dpr
+  ) {
+    return false;
+  }
+  if (
+    projection.viewport.contentRect &&
+    expected.viewport.contentRect &&
+    JSON.stringify(projection.viewport.contentRect) !== JSON.stringify(expected.viewport.contentRect)
+  ) {
+    return false;
+  }
+  return JSON.stringify(projection.objects) === JSON.stringify(expected.objects);
 }
 
 export function buildVerifiedPointEditEntityBinding(params: {
@@ -1265,7 +1335,7 @@ export function createStagePointEditController(
         return false;
       }
       deps.stageFrameBox.classList.remove("point-edit-capturing");
-      const projection = before && matchesPointEditProjection(after, before) ? before : null;
+      const projection = before && after && matchesStablePointEditProjection(after, before) ? after : null;
       if (!capture.dataUrl || !capture.boundsCss) throw new Error("无法截取当前游戏画面");
       const bounds = capture.boundsCss;
       const captureRect = { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height };
@@ -1333,17 +1403,25 @@ export function createStagePointEditController(
 
     let selectedMatch: ReturnType<typeof buildVerifiedSelectedObject> = null;
     let verifiedEntityBinding: VerifiedPointEditEntityBinding | undefined;
+    let resolvedProjection = activeSession.projection;
     const projection = activeSession.projection;
     const point = selection.normalizedPoint;
     if (selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content") {
       try {
-        const { sceneId, seed, tick, phase, appliedRevision } = projection;
-        const hit = await deps.pickBridgeObject(point.x, point.y, {
-          sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
-        });
-        const selected = buildVerifiedSelectedObject(hit, sceneId, selection.normalizedRect, selection.interactionKind);
-        if (selected) {
-          verifiedEntityBinding = buildVerifiedPointEditEntityBinding({
+        const tryBind = (
+          hit: ProjectedStageObject | null,
+          frame: StageProjectionSnapshot,
+        ): {
+          readonly selected: NonNullable<ReturnType<typeof buildVerifiedSelectedObject>>;
+          readonly binding: VerifiedPointEditEntityBinding;
+          readonly frame: StageProjectionSnapshot;
+        } | null => {
+          if (!hit) return null;
+          const captured = projection.objects.find((object) => object.objectId === hit.objectId);
+          if (!isCrossVerifiedPointEditHit(hit, captured, projection.sceneId, point)) return null;
+          const selected = buildVerifiedSelectedObject(hit, frame.sceneId, selection.normalizedRect, selection.interactionKind);
+          if (!selected) return null;
+          const binding = buildVerifiedPointEditEntityBinding({
             hit,
             stableObjectRef: selected.stableObjectRef,
             projectSessionId: activeSession.projectSessionId,
@@ -1351,9 +1429,53 @@ export function createStagePointEditController(
             mountGeneration: activeSession.mountGeneration,
             coordSpace: activeSession.coordSpace,
             normalizedPoint: point,
-            projection,
-          }) ?? undefined;
-          if (verifiedEntityBinding) selectedMatch = selected;
+            projection: frame,
+          });
+          if (!binding) return null;
+          return { selected, binding, frame };
+        };
+
+        const { sceneId, seed, tick, phase, appliedRevision } = projection;
+        const initialHit = await deps.pickBridgeObject(point.x, point.y, {
+          sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
+        });
+        if (!isSelectionCurrent(activeSession)) {
+          rejectStale(activeSession.sessionSeq);
+          return;
+        }
+        let bound = tryBind(initialHit, projection);
+        if (!bound) {
+          // If the live simulation tick advanced monotonically while all projected objects stayed
+          // completely static, re-verify against the latest frame (bounded to 3 retries, fail-closed).
+          let lastAttemptedTick = projection.tick;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const live = await deps.readBridgeFrame();
+            if (!isSelectionCurrent(activeSession)) {
+              rejectStale(activeSession.sessionSeq);
+              return;
+            }
+            if (!live || !matchesStablePointEditProjection(live, projection)) break;
+            if (live.tick <= lastAttemptedTick) break;
+            lastAttemptedTick = live.tick;
+            const liveHit = await deps.pickBridgeObject(point.x, point.y, {
+              sceneId: live.sceneId,
+              seed: live.seed,
+              tick: live.tick,
+              phase: live.phase,
+              ...(live.appliedRevision !== undefined ? { appliedRevision: live.appliedRevision } : {}),
+            });
+            if (!isSelectionCurrent(activeSession)) {
+              rejectStale(activeSession.sessionSeq);
+              return;
+            }
+            bound = tryBind(liveHit, live);
+            if (bound) break;
+          }
+        }
+        if (bound) {
+          selectedMatch = bound.selected;
+          verifiedEntityBinding = bound.binding;
+          resolvedProjection = bound.frame;
         }
       } catch {
         // The crop remains useful when the frame-qualified bridge pick is unavailable.
@@ -1393,14 +1515,14 @@ export function createStagePointEditController(
       ...(activeSession.preview.revision !== null ? { revision: activeSession.preview.revision } : {}),
       ...(activeSession.preview.candidateId ? { candidateId: activeSession.preview.candidateId } : {}),
       artifactDigestHex: activeSession.preview.artifactDigestHex,
-      ...(activeSession.projection?.sceneId ?? activeSession.preview.sceneId
-        ? { sceneId: activeSession.projection?.sceneId ?? activeSession.preview.sceneId }
+      ...(resolvedProjection?.sceneId ?? activeSession.preview.sceneId
+        ? { sceneId: resolvedProjection?.sceneId ?? activeSession.preview.sceneId }
         : {}),
-      seed: activeSession.projection?.seed ?? activeSession.preview.seed,
-      ...(activeSession.projection?.tick !== undefined ? { snapshotTick: activeSession.projection.tick } : {}),
-      ...(activeSession.projection?.phase ? { phase: activeSession.projection.phase } : {}),
-      ...(activeSession.projection?.appliedRevision !== undefined
-        ? { appliedRevision: activeSession.projection.appliedRevision }
+      seed: resolvedProjection?.seed ?? activeSession.preview.seed,
+      ...(resolvedProjection?.tick !== undefined ? { snapshotTick: resolvedProjection.tick } : {}),
+      ...(resolvedProjection?.phase ? { phase: resolvedProjection.phase } : {}),
+      ...(resolvedProjection?.appliedRevision !== undefined
+        ? { appliedRevision: resolvedProjection.appliedRevision }
         : {}),
       coordSpace: activeSession.coordSpace,
       interactionKind: selection.interactionKind,

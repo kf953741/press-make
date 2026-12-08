@@ -16,6 +16,7 @@ import {
   isCrossVerifiedPointEditHit,
   isPointEditSampleStale,
   mapNormalizedRectToImageCrop,
+  matchesStablePointEditProjection,
   normalizePointEditPrompt,
   renderPointEditCroppedPng,
   resolveGameContentRect,
@@ -225,6 +226,22 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(letterboxed.contentRect.left).toBeCloseTo(102, 1);
       expect(letterboxed.contentRect.top).toBeCloseTo(52 + 75, 1);
 
+      // Sub-pixel aspect-ratio iframe rounding (e.g., 894x502.875 iframe vs 894x503 inner canvas)
+      // stays in game-content coordSpace and clamps strictly inside innerIframeRect.
+      const subpixel = resolveGameContentRect({
+        iframeRect: { left: 452, top: 162.0625, width: 894, height: 502.875 },
+        reportedContentRect: { left: 0, top: 0, width: 894, height: 503 },
+      });
+      expect(subpixel.coordSpace).toBe("game-content");
+      expect(subpixel.contentRect).toEqual({ left: 452, top: 162.0625, width: 894, height: 502.875 });
+
+      // Genuinely oversized reported content rect (> 1px outside iframe) still falls back to "iframe".
+      const oversized = resolveGameContentRect({
+        iframeRect: { left: 452, top: 162, width: 894, height: 503 },
+        reportedContentRect: { left: 0, top: 0, width: 894, height: 520 },
+      });
+      expect(oversized.coordSpace).toBe("iframe");
+
       // Legacy game with no projection viewport -> explicit "iframe" fallback
       const legacy = resolveGameContentRect({
         iframeRect: { left: 20, top: 40, width: 644, height: 364 },
@@ -422,7 +439,21 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           currentPreview = p;
         },
         advanceProjection: () => {
-          currentProjection = { ...currentProjection!, tick: currentProjection!.tick + 1 };
+          currentProjection = {
+            ...currentProjection!,
+            tick: currentProjection!.tick + 1,
+            objects: currentProjection!.objects.map((object) =>
+              object.screenBounds
+                ? {
+                    ...object,
+                    screenBounds: { ...object.screenBounds, x: Number((object.screenBounds.x + 0.04).toFixed(4)) },
+                  }
+                : object,
+            ),
+          };
+        },
+        setProjection: (next: StageProjectionSnapshot | null) => {
+          currentProjection = next;
         },
       };
     }
@@ -502,6 +533,80 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(sample.snapshotTick).toBeUndefined();
       expect(stableObjectRef).toBeUndefined();
       expect(isPointEditSampleStale(sample, { projectSessionId: sample.projectSessionId, currentDigestHex: null }).stale).toBe(true);
+      h.controller.dispose();
+    });
+
+    it("binds verified entity across monotonic live ticks when layout stays static, and rejects bounds/scene/seed/phase/revision/tick-regression drift", async () => {
+      const base = makeProjection({
+        appliedRevision: 2,
+        viewport: { cssWidth: 800, cssHeight: 450, dpr: 2, contentRect: { x: 0, y: 0, width: 800, height: 450 } },
+        objects: [{
+          objectId: "gear-a", label: "主动黄铜轮 A", kind: "prop", sceneId: "arena-main",
+          screenBounds: { x: 0.45, y: 0.45, w: 0.12, h: 0.16 },
+        }],
+      });
+      expect(matchesStablePointEditProjection({ ...base, tick: 185 }, base)).toBe(true);
+      expect(matchesStablePointEditProjection({ ...base, tick: 179 }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({ ...base, tick: 185, sceneId: "other" }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({ ...base, tick: 185, seed: 99 }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({ ...base, tick: 185, phase: "menu" }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({ ...base, tick: 185, appliedRevision: 3 }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({
+        ...base,
+        tick: 185,
+        objects: [{ ...base.objects[0]!, screenBounds: { x: 0.46, y: 0.45, w: 0.12, h: 0.16 } }],
+      }, base)).toBe(false);
+
+      // End-to-end controller check: simTick advances during capture (180 -> 183) and again before click (183 -> 196).
+      const h = buildControllerHarness();
+      h.setProjection(base);
+      const livePick = (async (...args: unknown[]) => {
+        const frame = args[2] as { tick: number } | undefined;
+        return frame?.tick === h.getProjection()?.tick ? h.getProjection()!.objects[0]! : null;
+      }) as () => Promise<ProjectedStageObject | null>;
+      h.pickBridgeObject.mockImplementation(livePick);
+
+      const opening = h.controller.open();
+      await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalledTimes(1));
+      h.setProjection({ ...base, tick: 183 });
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+
+      // Live game continues ticking to 196 before the user clicks on the static gear.
+      h.setProjection({ ...base, tick: 196 });
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, clientX: 500, clientY: 285 });
+      await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
+
+      const bound = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
+      expect(bound.sample.snapshotTick).toBe(196);
+      expect(bound.stableObjectRef?.objectId).toBe("gear-a");
+      expect(bound.verifiedEntityBinding).toMatchObject({
+        entityId: "gear-a",
+        tick: 196,
+        appliedRevision: 2,
+      });
+
+      // Moving bounds or tick regression (restart) between capture and click must fail closed to pixels-only.
+      for (const drift of [
+        { ...base, tick: 0 },
+        { ...base, tick: 210, phase: "menu" },
+        { ...base, tick: 210, appliedRevision: 3 },
+        { ...base, tick: 210, objects: [{ ...base.objects[0]!, screenBounds: { x: 0.52, y: 0.45, w: 0.12, h: 0.16 } }] },
+      ]) {
+        h.onAttachSample.mockClear();
+        h.setProjection({ ...base, tick: 200 });
+        const reopen = h.controller.open();
+        await h.resolveCapture(VALID_PNG_DATA_URL);
+        expect(await reopen).toBe(true);
+        h.setProjection(drift);
+        h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 500, clientY: 285 });
+        h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 500, clientY: 285 });
+        await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
+        const fallback = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
+        expect(fallback.verifiedEntityBinding).toBeUndefined();
+        expect(fallback.stableObjectRef).toBeUndefined();
+      }
       h.controller.dispose();
     });
 
@@ -1588,13 +1693,23 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       };
 
       try {
-        // 1. Zero-key point on gear-a + natural tick advance + Chinese pronoun -> ONLY gear-a mutates!
+        // 1. Zero-key point on gear-a + natural tick advance + live periodic projection broadcast
+        //    during pick/resolve -> ONLY gear-a mutates!
         expect(attachGear("gear-a")).toEqual({ ok: true });
         stageTick = 240; // Natural tick advance allowed!
         onPickHook = () => {
+          stageTick += 1; // Live 60Hz simTick advances while pick/resolve runs, layout stays static
           const update = buildFrame();
-          observedProjection = update;
-          for (const fn of projectionListeners) fn(update);
+          // Periodic bridge emitProjection omits viewport.contentRect
+          observedProjection = {
+            ...update,
+            viewport: {
+              cssWidth: update.viewport.cssWidth,
+              cssHeight: update.viewport.cssHeight,
+              dpr: update.viewport.dpr,
+            },
+          };
+          for (const fn of projectionListeners) fn(observedProjection);
         };
         dom.composerInput!.value = "把这个改成红色";
         await controller.handleComposerSubmit();
