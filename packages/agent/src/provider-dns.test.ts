@@ -15,6 +15,7 @@ import {
   DOH_CACHE_MAX_ENTRIES,
   ProviderDnsError,
   clearProviderDnsCache,
+  createGuardedProviderLookup,
   isAllowlistedBuiltinProviderHost,
   isLoopbackIpAddress,
   isPublicIpAddress,
@@ -123,12 +124,13 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
   it("Test 1: recovers built-in api.elevenlabs.io on 192.0.2.253 and 198.18.0.15 via DoH (including CNAME chain & Google fallback)", async () => {
     for (const fakeIp of ["192.0.2.253", "198.18.0.15"]) {
       clearProviderDnsCache();
-      const dohCalls: Array<{ url: string; accept: string | null; redirect: RequestInit["redirect"] }> = [];
+      const dohCalls: Array<{ url: string; headers: Record<string, string>; redirect: RequestInit["redirect"]; credentials: RequestInit["credentials"] }> = [];
       const dohFetchImpl = vi.fn<typeof fetch>(async (input, init) => {
         dohCalls.push({
           url: String(input),
-          accept: new Headers(init?.headers).get("accept"),
+          headers: Object.fromEntries(new Headers(init?.headers)),
           redirect: init?.redirect,
+          credentials: init?.credentials,
         });
         return makeDohJsonResponse([
           { name: "api.elevenlabs.io.", type: 5, data: "api.elevenlabs.io.cdn.cloudflare.net." },
@@ -137,7 +139,7 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       });
 
       const resolved = await resolveProviderHostAddresses({
-        url: new URL("https://api.elevenlabs.io/v1/sound-generation"),
+        url: new URL("https://API.ELEVENLABS.IO./v1/sound-generation?token=canary-never-forwarded"),
         loopback: false,
         allowedFakeIpHosts: BUILTIN_AUDIO_PROVIDER_HOSTS,
         lookupImpl: makeLookupMock(() => [{ address: fakeIp, family: 4 }]),
@@ -151,8 +153,9 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       expect(dohCalls).toEqual([
         {
           url: "https://cloudflare-dns.com/dns-query?name=api.elevenlabs.io&type=A",
-          accept: "application/dns-json",
-          redirect: "error",
+          headers: { accept: "application/dns-json" },
+          redirect: "manual",
+          credentials: "omit",
         },
       ]);
     }
@@ -186,10 +189,12 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
     ]);
   });
 
-  it("Test 1b: pins DoH-recovered public IP on requestAudioHttp with strict HTTPS TLS verification & SNI", async () => {
-    const dohFetchImpl = vi.fn<typeof fetch>(async () =>
-      makeDohJsonResponse([{ name: "api.elevenlabs.io.", type: 1, data: "34.8.184.191" }]),
-    );
+  it.each([true, false])("pins validated addresses and waits for strict HTTPS TLS verification (DoH available: %s)", async (dohAvailable) => {
+    const dohFetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      expect(Object.fromEntries(new Headers(init?.headers))).toEqual({ accept: "application/dns-json" });
+      if (!dohAvailable) throw new Error("DoH offline");
+      return makeDohJsonResponse([{ name: "api.elevenlabs.io.", type: 1, data: "34.8.184.191" }]);
+    });
     const lookupImpl = makeLookupMock(() => [{ address: "192.0.2.253", family: 4 }]);
     let pinnedAddresses: LookupAddress[] | undefined;
     let capturedOptions: https.RequestOptions | undefined;
@@ -200,7 +205,15 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       onResponse: (incoming: IncomingMessage) => void,
     ) => {
       capturedOptions = options;
-      const req = Object.assign(new EventEmitter(), { end: vi.fn() });
+      const req = Object.assign(new EventEmitter(), {
+        end: vi.fn(() => {
+          const incoming = Object.assign(Readable.from([Buffer.from("ok")]), {
+            statusCode: 200,
+            headers: { "content-type": "audio/mpeg" },
+          });
+          onResponse(incoming as unknown as IncomingMessage);
+        }),
+      });
       queueMicrotask(() => {
         options.lookup!(url.hostname, { all: true }, (err, addresses) => {
           if (err) {
@@ -208,11 +221,12 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
             return;
           }
           pinnedAddresses = addresses as LookupAddress[];
-          const incoming = Object.assign(Readable.from([Buffer.from("ok")]), {
-            statusCode: 200,
-            headers: { "content-type": "audio/mpeg" },
-          });
-          onResponse(incoming as unknown as IncomingMessage);
+          const socket = Object.assign(new EventEmitter(), { authorized: false });
+          req.emit("socket", socket);
+          expect(req.end).not.toHaveBeenCalled();
+          socket.authorized = true;
+          socket.emit("secureConnect");
+          expect(req.end).toHaveBeenCalledExactlyOnceWith("{}");
         });
       });
       return req as unknown as ClientRequest;
@@ -221,17 +235,15 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
     const ac = new AbortController();
     const res = await requestAudioHttp(
       new URL("https://api.elevenlabs.io/v1/sound-generation"),
-      { method: "POST", signal: ac.signal, body: "{}" },
-      undefined,
-      undefined,
-      { lookupImpl, dohFetchImpl },
+      { method: "POST", signal: ac.signal, body: "{}", headers: { "xi-api-key": "fixture-secret" } },
+      { dnsOptions: { lookupImpl, dohFetchImpl } },
     );
 
     expect(res.status).toBe(200);
-    expect(pinnedAddresses).toEqual([{ address: "34.8.184.191", family: 4 }]);
+    expect(pinnedAddresses).toEqual([{ address: dohAvailable ? "34.8.184.191" : "192.0.2.253", family: 4 }]);
     expect(capturedOptions?.rejectUnauthorized).toBe(true);
     expect(capturedOptions?.servername).toBe("api.elevenlabs.io");
-    expect(dohFetchImpl).toHaveBeenCalledTimes(1);
+    expect(dohFetchImpl).toHaveBeenCalledTimes(dohAvailable ? 1 : 2);
   });
 
   it("Test 2: recovers built-in api.openai.com and generativelanguage.googleapis.com Fake-IPs via DoH and caches for 60s (bounded to 64 entries)", async () => {
@@ -348,7 +360,6 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       requestAudioHttp(
         new URL("http://api.elevenlabs.io/v1/sound-generation"),
         { method: "POST", signal: new AbortController().signal, body: "{}" },
-        undefined,
       ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(AudioNetworkPreConnectError);
@@ -376,6 +387,7 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       "evil.example.com",
       "custom-proxy.internal",
       "api.elevenlabs.io.evil.com",
+      "evil-api.elevenlabs.io",
       "sub.api.elevenlabs.io",
       "fake-api.openai.com",
     ]) {
@@ -415,6 +427,7 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       [{ address: "fc00::1", family: 6 }],
       [{ address: "::ffff:127.0.0.1", family: 6 }],
       [{ address: "::ffff:192.0.2.253", family: 6 }],
+      [{ address: "2606:4700::1%en0", family: 6 }],
       // Mixed Fake-IP + loopback/metadata/LAN -> MUST hard-fail, NEVER invoke DoH or fallback!
       [
         { address: "192.0.2.1", family: 4 },
@@ -427,6 +440,14 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       [
         { address: "192.0.2.253", family: 4 },
         { address: "10.0.0.1", family: 4 },
+      ],
+      [
+        { address: "34.8.184.191", family: 4 },
+        { address: "::ffff:127.0.0.1", family: 6 },
+      ],
+      [
+        { address: "2606:4700::1", family: 6 },
+        { address: "169.254.169.254", family: 4 },
       ],
     ];
 
@@ -461,6 +482,10 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
         { name: "api.elevenlabs.io.", type: 1, data: "34.8.184.191" },
         { name: "api.elevenlabs.io.", type: 1, data: "127.0.0.1" },
       ],
+      [
+        { name: "api.elevenlabs.io.", type: 1, data: "34.8.184.191" },
+        { name: "unrelated.example.", type: 28, data: "::ffff:192.0.2.253" },
+      ],
       // CNAME chain resolving to metadata IP -> rejected!
       [
         { name: "api.elevenlabs.io.", type: 5, data: "internal.metadata.local." },
@@ -488,6 +513,133 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
     }
   });
 
+  it("rejects malformed, negative, oversized and unbound DoH replies without downgrading to Fake-IP", async () => {
+    const name = "api.elevenlabs.io.";
+    const publicAnswer = { name, type: 1, data: "34.8.184.191" };
+    const tooManyAliases = Array.from({ length: 9 }, (_, index) => ({
+      name: index === 0 ? name : `alias-${index}.example.`,
+      type: 5,
+      data: `alias-${index + 1}.example.`,
+    }));
+    const cancelled = vi.fn(() => new Promise<void>(() => {}));
+    const streamedOversize = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(16 * 1_024 + 1)); },
+      cancel: cancelled,
+    }), { headers: { "content-length": "1" } });
+
+    for (const response of [
+      new Response("not JSON"),
+      new Response("oversized", { headers: { "content-length": "16385" } }),
+      streamedOversize,
+      Response.redirect("https://untrusted.example/resolve", 302),
+      makeDohJsonResponse([], 3),
+      makeDohJsonResponse([{ ...publicAnswer, name: "unrelated.example." }]),
+      makeDohJsonResponse([...tooManyAliases, { ...publicAnswer, name: "alias-9.example." }]),
+      makeDohJsonResponse([
+        { name, type: 5, data: "alias.example." },
+        { name: "alias.example.", type: 5, data: name },
+      ]),
+      makeDohJsonResponse([
+        { name, type: 5, data: "alias.example." },
+        { name, type: 5, data: "other-alias.example." },
+        { ...publicAnswer, name: "alias.example." },
+      ]),
+      Response.json({ Status: 0, Answer: [publicAnswer], Additional: [{ name, type: 28, data: "fc00::1" }] }),
+      Response.json({ Status: 0, Answer: [publicAnswer, { name, type: 28, data: 1 }] }),
+    ]) {
+      const dohFetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
+      await expect(resolveProviderHostAddresses({
+        url: new URL(`https://${name}/v1/sound-generation`),
+        loopback: false,
+        lookupImpl: makeLookupMock(() => [{ address: "192.0.2.253", family: 4 }]),
+        dohFetchImpl,
+      })).rejects.toMatchObject({ reason: "doh_rejected" });
+      expect(dohFetchImpl).toHaveBeenCalledTimes(1);
+    }
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
+  it("bounds unresponsive DoH requests and body reads, and honors an earlier caller abort", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const stalledBody = new Response(new ReadableStream<Uint8Array>({ cancel }));
+    const dohFetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(stalledBody)
+      .mockImplementation(() => new Promise<Response>(() => {}));
+    const options = {
+      url: new URL("https://api.elevenlabs.io/v1/sound-generation"),
+      loopback: false,
+      lookupImpl: makeLookupMock(() => [{ address: "192.0.2.253", family: 4 }]),
+      dohFetchImpl,
+    };
+    await expect(resolveProviderHostAddresses({ ...options, dohTimeoutMs: 15 }))
+      .resolves.toMatchObject({ source: "fake_ip_tls_fallback" });
+    expect(dohFetchImpl).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledOnce();
+
+    const controller = new AbortController();
+    const pending = resolveProviderHostAddresses({ ...options, signal: controller.signal });
+    await Promise.resolve();
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("bounds the cache by the shortest TTL along an unordered alias chain", async () => {
+    const dohFetchImpl = vi.fn<typeof fetch>(async () => makeDohJsonResponse([
+      { name: "target.example.", type: 28, data: "2606:4700::1", TTL: 120 },
+      { name: "target.example.", type: 1, data: "34.8.184.191", TTL: 120 },
+      { name: "alias.example.", type: 5, data: "target.example.", TTL: 2 },
+      { name: "api.elevenlabs.io.", type: 5, data: "alias.example.", TTL: 120 },
+    ]));
+    let now = 123;
+    const options = {
+      url: new URL("https://api.elevenlabs.io"),
+      loopback: false,
+      dohFetchImpl,
+      lookupImpl: makeLookupMock(() => [{ address: "198.18.0.15", family: 4 }]),
+      now: () => now,
+    };
+    expect((await resolveProviderHostAddresses(options)).addresses).toEqual([
+      { family: 6, address: "2606:4700::1" }, { family: 4, address: "34.8.184.191" },
+    ]);
+    now += 1_999;
+    await resolveProviderHostAddresses(options);
+    expect(dohFetchImpl).toHaveBeenCalledOnce();
+    now += 1;
+    await resolveProviderHostAddresses(options);
+    expect(dohFetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the Node 22 lookup callback shape and validates both families before filtering", async () => {
+    const publicV4 = { address: "34.8.184.191", family: 4 };
+    const publicV6 = { address: "2606:4700::1", family: 6 };
+    const blockedV6 = { address: "::ffff:127.0.0.1", family: 6 };
+    let osAddresses = [publicV4, publicV6];
+    const lookupImpl = vi.fn<ProviderOsLookupFn>((_host, options, callback) => {
+      expect(options).toEqual({ all: true });
+      callback(null, osAddresses);
+    });
+    const dohFetchImpl = vi.fn<typeof fetch>();
+    const url = new URL("https://api.elevenlabs.io");
+    const lookup = createGuardedProviderLookup({
+      url, loopback: false, allowedFakeIpHosts: BUILTIN_AUDIO_PROVIDER_HOSTS,
+      errorLabel: "Audio host", dnsOptions: { lookupImpl, dohFetchImpl },
+    });
+    const resolveWith = (options: dns.LookupOptions) => new Promise<unknown[]>((resolve) =>
+      lookup(url.hostname, options, (...args) => resolve(args)),
+    );
+    expect(await resolveWith({ all: true })).toEqual([null, [publicV4, publicV6]]);
+    expect(await resolveWith({ family: 6, all: false })).toEqual([null, publicV6.address, 6]);
+
+    osAddresses = [publicV4, blockedV6];
+    expect(await resolveWith({ all: true })).toEqual([expect.any(ProviderDnsError), []]);
+    expect(await resolveWith({ family: 4, all: false, hints: dns.ADDRCONFIG })).toEqual([
+      expect.any(ProviderDnsError), "", 0,
+    ]);
+
+    osAddresses = [{ address: "192.0.2.253", family: 4 }];
+    expect(await resolveWith({ family: 6 })).toEqual([expect.any(ProviderDnsError), "", 0]);
+    expect(dohFetchImpl).not.toHaveBeenCalled();
+  });
+
   it("uses verified public OS IPs immediately with zero DoH calls on normal networks", async () => {
     const dohFetchImpl = vi.fn<typeof fetch>();
     const res = await resolveProviderHostAddresses({
@@ -495,7 +647,7 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       loopback: false,
       allowedFakeIpHosts: BUILTIN_AUDIO_PROVIDER_HOSTS,
       lookupImpl: makeLookupMock(() => [
-        { address: "127.0.0.1", family: 4 },
+        { address: "192.0.2.253", family: 4 },
         { address: "34.8.184.191", family: 4 },
       ]),
       dohFetchImpl,
@@ -507,7 +659,7 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
     expect(dohFetchImpl).not.toHaveBeenCalled();
   });
 
-  it("marks pre-connect socket errors (ENOTFOUND/ECONNREFUSED/DNS block) as preConnect while keeping post-connect ECONNRESET and TimeoutError non-preConnect", async () => {
+  it("marks observed DNS failure and treats opaque socket errors as unconfirmed", async () => {
     // 1. Pre-connect DNS failure via dns.lookup on requestAudioHttp -> preConnect === true
     vi.spyOn(dns, "lookup").mockImplementation(((
       _host: string,
@@ -522,7 +674,6 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
       requestAudioHttp(
         new URL("https://api.elevenlabs.io/v1/sound-generation"),
         { method: "POST", signal: new AbortController().signal, body: "{}" },
-        undefined,
       ),
     ).rejects.toSatisfy((err: unknown) => {
       expect(isAudioPreConnectError(err)).toBe(true);
@@ -545,13 +696,13 @@ describe("Shared Built-In Provider Fake-IP Split-DNS Resolver (provider-dns.ts)"
     const refusedCause = new TypeError("fetch failed", {
       cause: Object.assign(new Error("connect ECONNREFUSED 1.2.3.4:443"), { code: "ECONNREFUSED" }),
     });
-    expect(isAudioPreConnectError(refusedCause)).toBe(true);
+    expect(isAudioPreConnectError(refusedCause)).toBe(false);
 
     const aggRefused = new AggregateError([
       Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
       Object.assign(new Error("connect ENETUNREACH"), { code: "ENETUNREACH" }),
     ]);
-    expect(isAudioPreConnectError(aggRefused)).toBe(true);
+    expect(isAudioPreConnectError(aggRefused)).toBe(false);
 
     const aggMixed = new AggregateError([
       Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),

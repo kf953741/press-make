@@ -13,6 +13,14 @@ export class MediaGenerationHttpError extends Error {
   }
 }
 
+/** A credentialed generation POST stays on its original provider origin. */
+export function rejectImageApiRedirect(response: Response): void {
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error("Image generation refused an API redirect");
+  }
+}
+
 export function parseMediaTransportUrl(rawUrl: string): URL {
   const url = new URL(rawUrl);
   const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);

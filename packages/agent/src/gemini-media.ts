@@ -1,15 +1,16 @@
 import {
   cancelAudioBody,
-  isAudioPreConnectError,
-  makeAudioPreExecutionError,
+  classifyAudioRequestFailure,
   MAX_EXTERNAL_AUDIO_BYTES,
   readBoundedAudioBody,
   requestAudioHttp,
+  requestProviderHttp,
 } from "./audio-network.js";
 import { tagAudioProviderError } from "./audio-intent-policy.js";
 import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
 import { probeAudioAsset } from "@pressmake/protocol/node";
-import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
+import { MediaGenerationHttpError, redactMediaProviderText, rejectImageApiRedirect } from "./media-network.js";
+import { builtinProviderApiHosts } from "./provider-dns.js";
 import {
   TtsGenerationResultSchema,
   type TtsGenerationResult,
@@ -243,7 +244,6 @@ export async function generateImageWithGemini(
   }
 
   const model = req.model?.trim() || DEFAULT_GEMINI_IMAGE_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const refs = (req.referenceImages ?? []).slice(0, MAX_GEMINI_REFERENCE_IMAGES);
   const parts: Array<Record<string, unknown>> = [];
   for (const ref of refs) {
@@ -272,7 +272,7 @@ export async function generateImageWithGemini(
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestProviderHttp(new URL(url), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -283,12 +283,17 @@ export async function generateImageWithGemini(
         generationConfig,
       }),
       signal,
+    }, {
+      fetchImpl: req.fetchImpl,
+      label: "Image generation",
+      allowedFakeIpHosts: builtinProviderApiHosts("google"),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`Gemini image request failed: ${msg}`, apiKey, err);
   }
 
+  rejectImageApiRedirect(response);
   const rawText = await response.text().catch(() => "");
   let parsed: GeminiGenerateContentResponse | null = null;
   try {
@@ -422,7 +427,6 @@ export async function generateTtsWithGemini(
       ? [primaryModel, FALLBACK_GEMINI_TTS_MODEL]
       : [primaryModel];
 
-  let lastError: Error | null = null;
   const signal = combineSignal(req.signal, req.timeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
   for (let i = 0; i < modelsToTry.length; i++) {
     const currentModel = modelsToTry[i]!;
@@ -438,19 +442,9 @@ export async function generateTtsWithGemini(
         },
         body: payload,
         signal,
-      }, undefined, req.fetchImpl);
+      }, { fetchImpl: req.fetchImpl, allowedFakeIpHosts: builtinProviderApiHosts("google") });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout =
-        (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-        signal.aborted;
-      if (!isTimeout && isAudioPreConnectError(err)) {
-        throw tagAudioProviderError(
-          makeAudioPreExecutionError(`Gemini TTS request failed: ${msg}`, apiKey),
-          { reasonCode: "network_error", confirmedNotExecuted: true },
-        );
-      }
-      throw makeRedactedError(`Gemini TTS request failed: ${msg}`, apiKey, err);
+      throw classifyAudioRequestFailure("Gemini TTS", signal, err);
     }
 
     if (response.redirected || (response.status >= 300 && response.status < 400)) {
@@ -475,13 +469,11 @@ export async function generateTtsWithGemini(
       if (canFallback) {
         continue;
       }
-      const safeDetail = redactMediaProviderText(detail, [apiKey]).slice(0, 400);
-      lastError = new MediaGenerationHttpError(
-        `Gemini TTS failed (HTTP ${response.status}): ${safeDetail}`,
+      throw new MediaGenerationHttpError(
+        `Gemini TTS failed (HTTP ${response.status})`,
         response.status,
         apiKey,
       );
-      throw lastError;
     }
 
     if (!parsed) {
@@ -528,15 +520,10 @@ export async function generateTtsWithGemini(
       }
     }
 
-    const blockReason = parsed.promptFeedback?.blockReason;
-    const finishReason = parsed.candidates?.[0]?.finishReason;
-    const reason = blockReason
-      ? `blocked (${blockReason})`
-      : finishReason && finishReason !== "STOP"
-        ? `finishReason=${finishReason}`
-        : "no inline audio part returned";
-    throw makeRedactedError(`Gemini TTS produced no audio: ${reason}`, apiKey);
+    throw tagAudioProviderError(new Error("Gemini TTS response did not contain inline audio"), {
+      reasonCode: "invalid_payload", confirmedNotExecuted: false,
+    });
   }
 
-  throw lastError ?? makeRedactedError("Gemini TTS failed unexpectedly", apiKey);
+  throw makeRedactedError("Gemini TTS failed unexpectedly", apiKey);
 }

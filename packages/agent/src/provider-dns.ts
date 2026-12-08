@@ -7,21 +7,37 @@ export const DOH_CACHE_TTL_MS = 60_000;
 export const DOH_CACHE_MAX_ENTRIES = 64;
 const MAX_DOH_RESPONSE_BYTES = 16 * 1024;
 const MAX_DOH_CNAME_HOPS = 8;
-const MAX_DOH_CNAME_NAMES = 64;
+
+const BUILTIN_PROVIDER_API_HOSTS: Readonly<Record<
+  "elevenlabs" | "openai" | "google" | "minimax" | "fal" | "openrouter", ReadonlySet<string>
+>> = {
+  elevenlabs: new Set(["api.elevenlabs.io"]),
+  openai: new Set(["api.openai.com"]),
+  google: new Set(["generativelanguage.googleapis.com"]),
+  minimax: new Set(["api.minimax.io", "api.minimaxi.chat"]),
+  fal: new Set(["queue.fal.run", "fal.run", "rest.alpha.fal.ai"]),
+  openrouter: new Set(["openrouter.ai"]),
+};
+const NO_FAKE_IP_HOSTS: ReadonlySet<string> = new Set();
+
+export function builtinProviderApiHosts(
+  provider: keyof typeof BUILTIN_PROVIDER_API_HOSTS,
+  configuredProviderId?: string,
+): ReadonlySet<string> {
+  const configured = configuredProviderId?.trim();
+  return configured && configured !== provider ? NO_FAKE_IP_HOSTS : BUILTIN_PROVIDER_API_HOSTS[provider];
+}
 
 /**
  * Exact built-in HTTPS audio provider API and asset download hosts eligible for
  * TUN Fake-IP split-DNS recovery. Never includes wildcards or custom user hosts.
  */
 export const BUILTIN_AUDIO_PROVIDER_HOSTS: ReadonlySet<string> = new Set([
-  "api.elevenlabs.io",
-  "api.openai.com",
-  "generativelanguage.googleapis.com",
-  "api.minimax.io",
-  "api.minimaxi.chat",
-  "queue.fal.run",
-  "fal.run",
-  "rest.alpha.fal.ai",
+  ...BUILTIN_PROVIDER_API_HOSTS.elevenlabs,
+  ...BUILTIN_PROVIDER_API_HOSTS.openai,
+  ...BUILTIN_PROVIDER_API_HOSTS.google,
+  ...BUILTIN_PROVIDER_API_HOSTS.minimax,
+  ...BUILTIN_PROVIDER_API_HOSTS.fal,
   "fal.media",
   "v3.fal.media",
   "v3b.fal.media",
@@ -33,9 +49,9 @@ export const BUILTIN_AUDIO_PROVIDER_HOSTS: ReadonlySet<string> = new Set([
  * TUN Fake-IP split-DNS recovery. Never includes wildcards or custom user hosts.
  */
 export const BUILTIN_IMAGE_PROVIDER_HOSTS: ReadonlySet<string> = new Set([
-  "api.openai.com",
-  "generativelanguage.googleapis.com",
-  "openrouter.ai",
+  ...BUILTIN_PROVIDER_API_HOSTS.openai,
+  ...BUILTIN_PROVIDER_API_HOSTS.google,
+  ...BUILTIN_PROVIDER_API_HOSTS.openrouter,
   "oaidalleapiprodscus.blob.core.windows.net",
   "fal.media",
   "v3.fal.media",
@@ -129,7 +145,8 @@ export function isPublicIpAddress(address: string, family: number): boolean {
     return isIP(address) === 4 && !NON_PUBLIC_V4.check(address, "ipv4");
   }
   if (family === 6) {
-    return isIP(address) === 6 && GLOBAL_V6.check(address, "ipv6") && !SPECIAL_V6.check(address, "ipv6");
+    return !address.includes("%") && isIP(address) === 6 &&
+      GLOBAL_V6.check(address, "ipv6") && !SPECIAL_V6.check(address, "ipv6");
   }
   return false;
 }
@@ -191,7 +208,7 @@ function writeDohCache(
   nowMs: number,
   ttlMs: number,
 ): void {
-  if (ttlMs <= 0 || addresses.length === 0) return;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || addresses.length === 0) return;
   for (const [key, entry] of cache) {
     if (nowMs >= entry.expiresAt) {
       cache.delete(key);
@@ -212,61 +229,42 @@ function writeDohCache(
   });
 }
 
-function combineAbortSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(Math.max(1, Math.trunc(timeoutMs)));
-  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-}
-
 async function readBoundedDohBytes(
   response: Response,
-  maxBytes: number,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<Buffer | null> {
-  signal?.throwIfAborted();
-  const lenHeader = response.headers.get("content-length");
-  if (lenHeader) {
-    const parsed = Number.parseInt(lenHeader, 10);
-    if (Number.isFinite(parsed) && parsed > maxBytes) {
-      await response.body?.cancel().catch(() => {});
-      return null;
-    }
+  if (signal.aborted || Number(response.headers.get("content-length")) > MAX_DOH_RESPONSE_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+    return null;
   }
-  if (response.body && typeof response.body.getReader === "function") {
-    const reader = response.body.getReader();
-    const onAbort = () => {
-      void reader.cancel().catch(() => {});
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const chunks: Buffer[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        signal?.throwIfAborted();
-        const { done, value } = await reader.read();
-        signal?.throwIfAborted();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          return null;
-        }
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const bytes = Buffer.allocUnsafe(MAX_DOH_RESPONSE_BYTES);
+  let offset = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return bytes.subarray(0, offset);
+      if (offset + value.byteLength > MAX_DOH_RESPONSE_BYTES) {
+        cancel();
+        return null;
       }
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-      reader.releaseLock();
+      bytes.set(value, offset);
+      offset += value.byteLength;
     }
-    return Buffer.concat(chunks, total);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
-  const arr = await response.arrayBuffer();
-  signal?.throwIfAborted();
-  if (arr.byteLength > maxBytes) return null;
-  return Buffer.from(arr);
 }
 
 type DohQueryOutcome =
-  | { readonly status: "resolved"; readonly addresses: LookupAddress[] }
+  | { readonly status: "resolved"; readonly addresses: LookupAddress[]; readonly ttlMs: number }
   | { readonly status: "rejected" }
   | { readonly status: "unreachable" };
 
@@ -274,77 +272,124 @@ interface DohAnswerRecord {
   readonly name?: unknown;
   readonly type?: unknown;
   readonly data?: unknown;
+  readonly TTL?: unknown;
+}
+
+function parseDohName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const name = value.toLowerCase().replace(/\.$/, "");
+  if (name.length > 253 || !name.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    return undefined;
+  }
+  return name;
+}
+
+function dohRecordTtlMs(ttl: unknown): number {
+  return typeof ttl === "number" && Number.isSafeInteger(ttl) && ttl >= 0
+    ? Math.min(ttl * 1_000, DOH_CACHE_TTL_MS)
+    : ttl === undefined ? DOH_CACHE_TTL_MS : 0;
 }
 
 function parseDohResponse(normalizedHost: string, rawText: string): DohQueryOutcome {
-  let payload: { Status?: unknown; Answer?: unknown };
+  let decoded: unknown;
   try {
-    payload = JSON.parse(rawText) as { Status?: unknown; Answer?: unknown };
+    decoded = JSON.parse(rawText);
   } catch {
-    return { status: "unreachable" };
+    return { status: "rejected" };
   }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return { status: "unreachable" };
+  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+    return { status: "rejected" };
   }
-  if (typeof payload.Status === "number" && payload.Status !== 0) {
-    return { status: "unreachable" };
-  }
-  if (!Array.isArray(payload.Answer)) {
-    return { status: "unreachable" };
+  const { Status, TC, Answer = [], Authority = [], Additional = [] } = decoded as Record<string, unknown>;
+  if (typeof Status !== "number" || (TC !== undefined && TC !== false) ||
+      !Array.isArray(Answer) || !Array.isArray(Authority) || !Array.isArray(Additional)) {
+    return { status: "rejected" };
   }
 
-  const answers = payload.Answer as DohAnswerRecord[];
-  const validNames = new Set<string>([normalizedHost]);
-  for (let hop = 0; hop < MAX_DOH_CNAME_HOPS; hop++) {
-    let grew = false;
-    for (const answer of answers) {
-      if (
-        answer &&
-        answer.type === 5 &&
-        typeof answer.name === "string" &&
-        typeof answer.data === "string"
-      ) {
-        const owner = normalizeProviderHostname(answer.name);
-        const target = normalizeProviderHostname(answer.data);
-        if (owner && target && validNames.has(owner) && !validNames.has(target)) {
-          validNames.add(target);
-          grew = true;
-          if (validNames.size >= MAX_DOH_CNAME_NAMES) break;
-        }
+  const aliases = new Map<string, { target: string; ttlMs: number }>();
+  const addressRecords = new Map<string, { addresses: Map<string, LookupAddress>; ttlMs: number }>();
+  for (const section of [Answer, Authority, Additional]) {
+    for (const value of section) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return { status: "rejected" };
+      const record = value as DohAnswerRecord;
+      if (typeof record.type !== "number" || !Number.isInteger(record.type)) return { status: "rejected" };
+      if (record.type !== 1 && record.type !== 28 && record.type !== 5) continue;
+
+      const owner = parseDohName(record.name);
+      if (!owner || typeof record.data !== "string") return { status: "rejected" };
+      const ttlMs = dohRecordTtlMs(record.TTL);
+      if (record.type === 5) {
+        const target = parseDohName(record.data);
+        if (!target || isIP(target) !== 0) return { status: "rejected" };
+        if (section !== Answer) continue;
+        const existing = aliases.get(owner);
+        if (existing && existing.target !== target) return { status: "rejected" };
+        aliases.set(owner, { target, ttlMs: Math.min(existing?.ttlMs ?? ttlMs, ttlMs) });
+        continue;
       }
-    }
-    if (!grew || validNames.size >= MAX_DOH_CNAME_NAMES) break;
-  }
 
-  const seen = new Set<string>();
-  const resolved: LookupAddress[] = [];
-  for (const answer of answers) {
-    if (!answer || typeof answer.name !== "string" || typeof answer.data !== "string") continue;
-    const owner = normalizeProviderHostname(answer.name);
-    if (!validNames.has(owner)) continue;
-
-    if (answer.type === 1) {
-      const ip = answer.data.trim();
-      if (!isPublicIpAddress(ip, 4)) {
-        // Reject any private, loopback, metadata, or Fake-IP returned by a tampered DoH responder.
+      const address = record.data;
+      const family = record.type === 1 ? 4 : 6;
+      if (!isPublicIpAddress(address, family)) {
+        // Check every A/AAAA record before considering which owner may be used.
         return { status: "rejected" };
       }
-      if (!seen.has(ip)) {
-        seen.add(ip);
-        resolved.push({ address: ip, family: 4 });
+      if (section !== Answer) continue;
+      let entry = addressRecords.get(owner);
+      if (!entry) {
+        entry = { addresses: new Map(), ttlMs };
+        addressRecords.set(owner, entry);
       }
-    } else if (answer.type === 28) {
-      const ip = answer.data.trim();
-      if (!isPublicIpAddress(ip, 6)) {
-        return { status: "rejected" };
-      }
+      entry.addresses.set(address, { address, family });
+      entry.ttlMs = Math.min(entry.ttlMs, ttlMs);
     }
   }
 
-  if (resolved.length === 0) {
-    return { status: "unreachable" };
+  // An authoritative negative or malformed answer cannot enable transport fallback.
+  if (Status !== 0) {
+    return { status: Status === 2 && Answer.length === 0 ? "unreachable" : "rejected" };
   }
-  return { status: "resolved", addresses: resolved };
+
+  let owner = normalizedHost;
+  let ttlMs = DOH_CACHE_TTL_MS;
+  const visited = new Set<string>();
+  for (let alias = aliases.get(owner); alias; alias = aliases.get(owner)) {
+    if (visited.size >= MAX_DOH_CNAME_HOPS || visited.has(owner) || addressRecords.has(owner)) {
+      return { status: "rejected" };
+    }
+    visited.add(owner);
+    ttlMs = Math.min(ttlMs, alias.ttlMs);
+    owner = alias.target;
+  }
+  const endpoint = addressRecords.get(owner);
+  if (!endpoint) return { status: "rejected" };
+  return {
+    status: "resolved",
+    addresses: [...endpoint.addresses.values()],
+    ttlMs: Math.min(ttlMs, endpoint.ttlMs),
+  };
+}
+
+async function fetchDohEndpoint(
+  url: string,
+  hostname: string,
+  fetchFn: typeof fetch,
+  signal: AbortSignal,
+): Promise<DohQueryOutcome> {
+  const response = await fetchFn(url, {
+    method: "GET",
+    headers: { Accept: "application/dns-json" },
+    credentials: "omit",
+    redirect: "manual",
+    signal,
+  });
+  if (signal.aborted || !response.ok || response.redirected) {
+    void response.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+    return { status: !response.redirected && response.status >= 500 ? "unreachable" : "rejected" };
+  }
+  const bytes = await readBoundedDohBytes(response, signal);
+  return bytes ? parseDohResponse(hostname, bytes.toString("utf8")) : { status: "rejected" };
 }
 
 async function queryBuiltinHostViaDoh(params: {
@@ -362,60 +407,49 @@ async function queryBuiltinHostViaDoh(params: {
     dohFetchImpl,
     dohTimeoutMs = DOH_TIMEOUT_MS,
     dohCacheTtlMs = DOH_CACHE_TTL_MS,
-    now = Date.now,
+    now = () => performance.now(),
     bypassCache = false,
   } = params;
 
   if (!bypassCache) {
     const cached = readDohCache(defaultDohCache, normalizedHost, now());
-    if (cached && cached.length > 0 && cached.every((entry) => isPublicIpAddress(entry.address, entry.family))) {
-      return { status: "resolved", addresses: cached };
+    if (cached) {
+      return { status: "resolved", addresses: cached, ttlMs: 0 };
     }
   }
 
   const fetchFn = dohFetchImpl ?? globalThis.fetch;
+  const timeoutMs = Number.isFinite(dohTimeoutMs)
+    ? Math.min(DOH_TIMEOUT_MS, Math.max(1, Math.trunc(dohTimeoutMs)))
+    : DOH_TIMEOUT_MS;
   for (const buildUrl of DOH_ENDPOINTS) {
     signal?.throwIfAborted();
-    const endpointUrl = buildUrl(normalizedHost);
-    const dohSignal = combineAbortSignal(signal, dohTimeoutMs);
-    let response: Response;
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const dohSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let abort: () => void = () => {};
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(dohSignal.reason);
+      dohSignal.addEventListener("abort", abort, { once: true });
+    });
+    let outcome: DohQueryOutcome;
     try {
-      response = await fetchFn(endpointUrl, {
-        method: "GET",
-        headers: { Accept: "application/dns-json" },
-        redirect: "error",
-        signal: dohSignal,
-      });
-    } catch (err) {
-      if (signal?.aborted) throw signal.reason ?? err;
+      outcome = await Promise.race([
+        fetchDohEndpoint(buildUrl(normalizedHost), normalizedHost, fetchFn, dohSignal),
+        timedOut,
+      ]);
+    } catch {
+      signal?.throwIfAborted();
       continue;
+    } finally {
+      dohSignal.removeEventListener("abort", abort);
     }
 
-    if (!response.ok || response.redirected) {
-      await response.body?.cancel().catch(() => {});
-      continue;
+    signal?.throwIfAborted();
+    if (outcome.status === "unreachable") continue;
+    if (outcome.status === "resolved" && !bypassCache) {
+      writeDohCache(defaultDohCache, normalizedHost, outcome.addresses, now(), Math.min(dohCacheTtlMs, outcome.ttlMs));
     }
-
-    let bytes: Buffer | null;
-    try {
-      bytes = await readBoundedDohBytes(response, MAX_DOH_RESPONSE_BYTES, dohSignal);
-    } catch (err) {
-      if (signal?.aborted) throw signal.reason ?? err;
-      continue;
-    }
-    if (!bytes) continue;
-
-    const outcome = parseDohResponse(normalizedHost, bytes.toString("utf8"));
-    if (outcome.status === "rejected") {
-      // Fail closed immediately on detected DNS tampering (private/Fake-IP DoH answer).
-      return outcome;
-    }
-    if (outcome.status === "resolved") {
-      if (!bypassCache) {
-        writeDohCache(defaultDohCache, normalizedHost, outcome.addresses, now(), dohCacheTtlMs);
-      }
-      return outcome;
-    }
+    return outcome;
   }
 
   return { status: "unreachable" };
@@ -453,7 +487,6 @@ export interface ResolvedProviderHostResult {
 
 function runOsLookupAll(
   hostname: string,
-  lookupOptions: LookupAllOptions,
   signal: AbortSignal | undefined,
   lookupImpl: ProviderOsLookupFn,
 ): Promise<LookupAddress[]> {
@@ -467,7 +500,8 @@ function runOsLookupAll(
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      lookupImpl(hostname, { ...lookupOptions, all: true }, (err, addresses) => {
+      // Socket hints and family selection must not hide DNS answers from validation.
+      lookupImpl(hostname, { all: true }, (err, addresses) => {
         signal?.removeEventListener("abort", onAbort);
         if (settled) return;
         settled = true;
@@ -504,7 +538,7 @@ function filterByRequestedFamily(
  * Resolves a provider URL hostname with strict SSRF protection and built-in HTTPS
  * Fake-IP TUN split-DNS recovery:
  * - Step A: OS `dns.lookup(..., { all: true })`
- * - Step B: Use verified public IPs immediately (0ms overhead on normal networks)
+ * - Step B: Reject hard-blocked addresses and use any verified public IPs
  * - Step C: If zero public IPs, verify exact built-in HTTPS allowlist + default port 443 +
  *   100% TUN Fake-IP (`192.0.2.0/24` or `198.18.0.0/15`, zero private/loopback/metadata IPs)
  * - Step D: Query DoH (Cloudflare -> Google, 4s timeout, 60s/64-entry cache) and strictly verify
@@ -535,7 +569,13 @@ export async function resolveProviderHostAddresses(
   const urlHost = normalizeProviderHostname(url.hostname);
   const requestedFamily = lookupOptions.family;
 
-  const osAddresses = await runOsLookupAll(rawHostname, lookupOptions, signal, lookupImpl);
+  if (normalizedHost !== urlHost) {
+    throw new ProviderDnsError(`${errorLabel} did not match the request hostname`);
+  }
+  const osAddresses = await runOsLookupAll(rawHostname, signal, lookupImpl).catch(() => {
+    signal?.throwIfAborted();
+    throw new ProviderDnsError(`${errorLabel} lookup failed`, "lookup_failed");
+  });
 
   if (loopback) {
     const allowedLoopback = filterByRequestedFamily(
@@ -548,7 +588,12 @@ export async function resolveProviderHostAddresses(
     return { addresses: allowedLoopback, source: "loopback" };
   }
 
-  // Step B: Verified public IPs from OS DNS (zero overhead on normal networks).
+  if (osAddresses.some(({ address, family }) =>
+    !isPublicIpAddress(address, family) && !isTunFakeIpAddress(address, family))) {
+    throw new ProviderDnsError(`${errorLabel} did not resolve to an allowed address`);
+  }
+
+  // Step B: Verified public IPs from OS DNS require no extra lookups.
   const publicOs = osAddresses.filter((entry) => isPublicIpAddress(entry.address, entry.family));
   if (publicOs.length > 0) {
     const filtered = filterByRequestedFamily(publicOs, requestedFamily);
@@ -560,8 +605,7 @@ export async function resolveProviderHostAddresses(
 
   // Step C: Strict 3-gate eligibility check for TUN Fake-IP recovery.
   const isStrictHttpsDefaultPort = url.protocol === "https:" && (!url.port || url.port === "443");
-  const isExactAllowlistedHost =
-    normalizedHost === urlHost && isAllowlistedBuiltinProviderHost(normalizedHost, allowedFakeIpHosts);
+  const isExactAllowlistedHost = isAllowlistedBuiltinProviderHost(normalizedHost, allowedFakeIpHosts);
   const allOsAddressesAreFakeIp =
     osAddresses.length > 0 && osAddresses.every((entry) => isTunFakeIpAddress(entry.address, entry.family));
 
@@ -599,7 +643,7 @@ export async function resolveProviderHostAddresses(
 
   if (dohOutcome.status === "rejected") {
     throw new ProviderDnsError(
-      `${errorLabel} did not resolve to an allowed address (DoH returned a disallowed IP)`,
+      `${errorLabel} did not resolve to an allowed address (DoH response failed validation)`,
       "doh_rejected",
     );
   }
@@ -633,6 +677,10 @@ export function createGuardedProviderLookup(params: {
         ? { family: options, all: true }
         : { ...options, all: true };
     const wantAll = typeof options === "object" && options !== null && options.all === true;
+    const fail = (error: NodeJS.ErrnoException) => {
+      if (wantAll) callback(error, []);
+      else callback(error, "", 0);
+    };
 
     void resolveProviderHostAddresses({
       url,
@@ -645,24 +693,15 @@ export function createGuardedProviderLookup(params: {
       ...dnsOptions,
     }).then(
       (result) => {
-        const first = result.addresses[0];
-        if (!first) {
-          callback(
-            new ProviderDnsError(`${errorLabel} did not resolve to an allowed address`, "host_blocked"),
-            "",
-            0,
-          );
-          return;
-        }
         if (wantAll) {
           callback(null, result.addresses);
         } else {
-          callback(null, first.address, first.family);
+          const { address, family } = result.addresses[0]!;
+          callback(null, address, family);
         }
       },
       (err: unknown) => {
-        const error = err instanceof Error ? err : new Error(String(err));
-        callback(error as NodeJS.ErrnoException, "", 0);
+        fail(err instanceof Error ? err : new ProviderDnsError(`${errorLabel} lookup failed`, "lookup_failed"));
       },
     );
   };

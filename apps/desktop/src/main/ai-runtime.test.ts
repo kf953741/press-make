@@ -294,7 +294,7 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       expect(msg).not.toContain(googleSecret);
-      expect(msg).toContain("[REDACTED_SECRET]");
+      expect(msg).toBe("Gemini TTS failed (HTTP 403)");
     }
 
     // Delete Google key -> explicit providerId="google" rejects cleanly even while Codex is enabled,

@@ -3,6 +3,7 @@ import https from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
 import type tls from "node:tls";
+import { tagAudioProviderError } from "./audio-intent-policy.js";
 import { redactMediaProviderText } from "./media-network.js";
 import {
   BUILTIN_AUDIO_PROVIDER_HOSTS,
@@ -17,23 +18,6 @@ import { isLoopbackBaseUrl } from "./provider-registry.js";
 export const MAX_EXTERNAL_AUDIO_BYTES = 32 * 1024 * 1024;
 export const MAX_AUDIO_ERROR_BODY_BYTES = 64 * 1024;
 
-const PRE_CONNECT_ERROR_CODES = new Set([
-  "ENOTFOUND",
-  "EAI_AGAIN",
-  "EAI_NONAME",
-  "EAI_FAIL",
-  "ENODATA",
-  "ECONNREFUSED",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "EADDRNOTAVAIL",
-  "CERT_HAS_EXPIRED",
-  "DEPTH_ZERO_SELF_SIGNED_CERT",
-  "SELF_SIGNED_CERT_IN_CHAIN",
-  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-  "ERR_TLS_CERT_ALTNAME_INVALID",
-]);
-
 /** A generation request was rejected before any provider work could start. */
 export class AudioProviderPreExecutionError extends Error {
   constructor(message: string) {
@@ -45,70 +29,19 @@ export class AudioProviderPreExecutionError extends Error {
 /** A transport error confirmed to occur before connecting or transmitting HTTP bytes. */
 export class AudioNetworkPreConnectError extends Error {
   readonly preConnect = true;
-  readonly code?: string;
-
-  constructor(message: string, opts?: { code?: string; cause?: unknown }) {
-    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+  constructor(message: string) {
+    super(message);
     this.name = "AudioNetworkPreConnectError";
-    if (opts?.code) this.code = opts.code;
   }
 }
 
-function isAbortOrTimeoutNode(err: unknown): boolean {
-  return err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+export function isAudioRequestTimeout(signal: AbortSignal, err: unknown): boolean {
+  return signal.aborted || (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
 }
 
-function readErrorCode(err: unknown): string | undefined {
-  if (!err || typeof err !== "object") return undefined;
-  const code = (err as { code?: unknown }).code;
-  return typeof code === "string" && code.length > 0 ? code : undefined;
-}
-
-function inspectPreConnectError(err: unknown, depth: number, seen: Set<unknown>): boolean {
-  if (!err || typeof err !== "object" || depth > 4 || seen.has(err)) return false;
-  seen.add(err);
-  if (isAbortOrTimeoutNode(err)) return false;
-  const flag = (err as { preConnect?: unknown }).preConnect;
-  if (flag === false) return false;
-  if (
-    err instanceof AudioNetworkPreConnectError ||
-    err instanceof ProviderDnsError ||
-    flag === true
-  ) {
-    return true;
-  }
-  const code = readErrorCode(err);
-  if (code && PRE_CONNECT_ERROR_CODES.has(code)) {
-    return true;
-  }
-  if (err instanceof AggregateError && err.errors.length > 0) {
-    if (err.errors.every((sub) => inspectPreConnectError(sub, depth + 1, seen))) {
-      return true;
-    }
-  }
-  const cause = (err as { cause?: unknown }).cause;
-  if (cause !== undefined) {
-    return inspectPreConnectError(cause, depth + 1, seen);
-  }
-  return false;
-}
-
-/**
- * Returns true ONLY when the transport error is confirmed to have failed before
- * establishing a connection / writing HTTP bytes (SSRF block, DNS failure,
- * connection refused, or pre-handshake TLS rejection). Timeouts, aborts, and
- * post-connect resets always return false.
- */
+/** Error codes on an opaque fetch error do not establish whether a request was sent. */
 export function isAudioPreConnectError(err: unknown): boolean {
-  // Walk cause chain first to guarantee AbortError / TimeoutError never classifies as pre-connect.
-  let cur: unknown = err;
-  const visited = new Set<unknown>();
-  for (let i = 0; i <= 4 && cur && typeof cur === "object" && !visited.has(cur); i++) {
-    visited.add(cur);
-    if (isAbortOrTimeoutNode(cur)) return false;
-    cur = (cur as { cause?: unknown }).cause;
-  }
-  return inspectPreConnectError(err, 0, new Set<unknown>());
+  return err instanceof AudioNetworkPreConnectError || err instanceof ProviderDnsError;
 }
 
 export function makeRedactedAudioError(message: string, apiKey?: string, cause?: unknown): Error {
@@ -121,6 +54,18 @@ export function makeRedactedAudioError(message: string, apiKey?: string, cause?:
 
 export function makeAudioPreExecutionError(message: string, apiKey?: string): AudioProviderPreExecutionError {
   return new AudioProviderPreExecutionError(redactMediaProviderText(message, apiKey ? [apiKey] : []));
+}
+
+export function classifyAudioRequestFailure(label: string, signal: AbortSignal, err: unknown, canConfirm = true): Error {
+  const timedOut = isAudioRequestTimeout(signal, err);
+  if (canConfirm && !timedOut && isAudioPreConnectError(err)) {
+    return tagAudioProviderError(new AudioProviderPreExecutionError(`${label} request failed before sending`), {
+      reasonCode: "network_error", confirmedNotExecuted: true,
+    });
+  }
+  return tagAudioProviderError(makeRedactedAudioError(`${label} request ${timedOut ? "timed out" : "failed"}`, undefined, err), {
+    reasonCode: timedOut ? "timeout" : "network_error", confirmedNotExecuted: false,
+  });
 }
 
 export function validateAudioUrl(url: URL, loopbackOrigin?: string): void {
@@ -171,47 +116,58 @@ export function configuredAudioLoopbackOrigin(baseUrl: string): string | undefin
   return isLoopbackBaseUrl(baseUrl) ? new URL(baseUrl).origin : undefined;
 }
 
-/** The socket uses this lookup result directly, including when the system returns multiple addresses. */
-export async function requestAudioHttp(
+type ProviderHttpInit = {
+  method: "GET" | "POST";
+  signal: AbortSignal;
+  headers?: Record<string, string>;
+  body?: string;
+};
+
+type ProviderHttpOptions = {
+  loopbackOrigin?: string | undefined;
+  fetchImpl?: typeof fetch | undefined;
+  dnsOptions?: ProviderDnsOptions | undefined;
+  allowedFakeIpHosts?: ReadonlySet<string>;
+};
+
+export function requestAudioHttp(url: URL, init: ProviderHttpInit, options: ProviderHttpOptions = {}): Promise<Response> {
+  return requestProviderHttp(url, init, {
+    ...options,
+    label: "Audio",
+    allowedFakeIpHosts: options.allowedFakeIpHosts ?? BUILTIN_AUDIO_PROVIDER_HOSTS,
+  });
+}
+
+/** The socket uses the checked addresses directly and keeps the original TLS identity. */
+export async function requestProviderHttp(
   url: URL,
-  init: { method: "GET" | "POST"; signal: AbortSignal; headers?: Record<string, string>; body?: string },
-  loopbackOrigin: string | undefined,
-  fetchImpl?: typeof fetch,
-  dnsOptions?: ProviderDnsOptions,
+  init: ProviderHttpInit,
+  options: ProviderHttpOptions & { label: string; allowedFakeIpHosts: ReadonlySet<string> },
 ): Promise<Response> {
+  const { loopbackOrigin, fetchImpl, dnsOptions, label, allowedFakeIpHosts } = options;
   validateAudioUrl(url, loopbackOrigin);
   init.signal.throwIfAborted();
+  // Trusted in-process test transport. Desktop requests use the pinned socket below.
   if (fetchImpl && fetchImpl !== globalThis.fetch) {
     return fetchImpl(url.href, { ...init, redirect: "manual" });
   }
 
   const isHttps = url.protocol === "https:";
   const send = isHttps ? https.request : http.request;
-  const loopback = url.origin === loopbackOrigin;
+  const loopback = url.origin === loopbackOrigin && isLoopbackBaseUrl(url.href);
   const normalizedHost = normalizeProviderHostname(url.hostname);
   const sniServername = isHttps && isIP(normalizedHost) === 0 ? normalizedHost : undefined;
   const lookup = createGuardedProviderLookup({
     url,
     loopback,
-    allowedFakeIpHosts: BUILTIN_AUDIO_PROVIDER_HOSTS,
+    allowedFakeIpHosts,
     signal: init.signal,
-    errorLabel: "Audio host",
+    errorLabel: `${label} host`,
     ...(dnsOptions ? { dnsOptions } : {}),
   });
 
   return new Promise((resolve, reject) => {
-    let connected = false;
-    let settled = false;
-    const settleResolve = (response: Response) => {
-      if (settled) return;
-      settled = true;
-      resolve(response);
-    };
-    const settleReject = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
+    let requestStarted = false;
 
     const requestOptions: https.RequestOptions = {
       method: init.method,
@@ -231,7 +187,6 @@ export async function requestAudioHttp(
       url,
       requestOptions,
       (incoming) => {
-        connected = true;
         try {
           const status = incoming.statusCode ?? 502;
           const headers = new Headers();
@@ -239,61 +194,41 @@ export async function requestAudioHttp(
             if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
           }
           if (headers.has("content-encoding") && headers.get("content-encoding") !== "identity") {
-            throw new Error("Audio server returned an unsupported HTTP content encoding");
+            throw new Error(`${label} server returned an unsupported HTTP content encoding`);
           }
           const body =
             status === 204 || status === 205 || status === 304
               ? null
               : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
           if (!body) incoming.resume();
-          settleResolve(new Response(body, { status, headers }));
+          resolve(new Response(body, { status, headers }));
         } catch (err) {
           incoming.destroy();
-          settleReject(err);
+          reject(err);
         }
       },
     );
     request.once("socket", (socket) => {
-      const connectEvent = isHttps ? "secureConnect" : "connect";
+      const startRequest = () => {
+        if (request.destroyed || socket.destroyed || init.signal.aborted) return;
+        requestStarted = true;
+        request.end(init.body);
+      };
+      // Until TCP connects or TLS verifies the peer, leave the HTTP headers and body unwritten.
       if (isHttps ? (socket as tls.TLSSocket).authorized : !socket.connecting) {
-        connected = true;
+        startRequest();
       } else {
-        socket.once(connectEvent, () => {
-          connected = true;
-        });
+        socket.once(isHttps ? "secureConnect" : "connect", startRequest);
       }
     });
     request.once("error", (err) => {
-      if (connected) {
-        if (err instanceof Error && !isAbortOrTimeoutNode(err)) {
-          const postConnectErr = new Error(err.message);
-          (postConnectErr as Error & { preConnect?: boolean }).preConnect = false;
-          settleReject(postConnectErr);
-          return;
-        }
-        settleReject(err);
-        return;
+      if (!requestStarted && !isAudioRequestTimeout(init.signal, err)) {
+        reject(err instanceof ProviderDnsError ? err : new AudioNetworkPreConnectError(`${label} connection failed before sending`));
+      } else {
+        reject(makeRedactedAudioError(`${label} connection failed`, undefined, err));
       }
-      if (!init.signal.aborted && !isAbortOrTimeoutNode(err)) {
-        if (err instanceof AudioNetworkPreConnectError || err instanceof ProviderDnsError) {
-          settleReject(err);
-          return;
-        }
-        if (isAudioPreConnectError(err)) {
-          const code = readErrorCode(err);
-          settleReject(
-            new AudioNetworkPreConnectError(err instanceof Error ? err.message : String(err), {
-              ...(code ? { code } : {}),
-              cause: err,
-            }),
-          );
-          return;
-        }
-      }
-      settleReject(err);
     });
-    request.once("close", () => settleReject(new Error("Audio connection closed before receiving a response")));
-    request.end(init.body);
+    request.once("close", () => reject(new Error(`${label} connection closed before receiving a response`)));
   });
 }
 
@@ -301,13 +236,15 @@ export function cancelAudioBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }
 
+class AudioResponseSizeError extends Error {}
+
 /** Apply the binary cap during streaming. A JSON envelope may need room for hex or base64. */
 export async function readBoundedAudioBody(
   response: Response,
   options: { maxBytes: number; maxJsonBytes?: number; signal: AbortSignal; label: string },
 ): Promise<Buffer> {
   const { signal, label, maxBytes, maxJsonBytes = maxBytes } = options;
-  const sizeError = (limit: number) => new Error(`${label} exceeds maximum allowed limit (${limit}B)`);
+  const sizeError = (limit: number) => new AudioResponseSizeError(`${label} exceeds maximum allowed limit (${limit}B)`);
   if (Number(response.headers.get("content-length")) > maxJsonBytes) {
     cancelAudioBody(response);
     throw sizeError(maxJsonBytes);
@@ -356,13 +293,12 @@ export async function readBoundedAudioBody(
     }
   } catch (error) {
     onAbort();
-    // Cancellation reasons and transport errors can carry private URLs or caller data.
-    if (signal.aborted) {
-      const reason = signal.reason;
-      throw makeRedactedAudioError(`${label} aborted or timed out`, undefined, reason);
-    }
-    if (error instanceof Error && error.message.startsWith(`${label} exceeds maximum allowed limit`)) throw error;
-    throw new Error(`${label} response could not be read`);
+    if (error instanceof AudioResponseSizeError) throw error;
+    const timedOut = isAudioRequestTimeout(signal, error);
+    const message = timedOut ? `${label} aborted or timed out` : `${label} response could not be read`;
+    throw tagAudioProviderError(makeRedactedAudioError(message, undefined, error), {
+      reasonCode: timedOut ? "timeout" : "network_error", confirmedNotExecuted: false,
+    });
   } finally {
     signal.removeEventListener("abort", onAbort);
     reader.releaseLock();

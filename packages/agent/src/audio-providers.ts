@@ -21,8 +21,8 @@ import {
   MAX_EXTERNAL_AUDIO_BYTES,
   MAX_AUDIO_ERROR_BODY_BYTES,
   cancelAudioBody,
+  classifyAudioRequestFailure,
   configuredAudioLoopbackOrigin,
-  isAudioPreConnectError,
   makeRedactedAudioError as makeRedactedError,
   makeAudioPreExecutionError as makePreExecutionError,
   normalizeAudioBaseUrl,
@@ -35,6 +35,7 @@ import {
   MAX_BASE64_AUDIO_JSON_BYTES,
   MAX_HEX_AUDIO_JSON_BYTES,
 } from "./audio-payload.js";
+import { builtinProviderApiHosts } from "./provider-dns.js";
 
 export {
   MAX_EXTERNAL_AUDIO_BYTES,
@@ -216,7 +217,7 @@ async function downloadBoundedAudio(params: {
     }
     try {
       // Provider credentials are intentionally absent on artifact requests.
-      response = await requestAudioHttp(currentUrl, { method: "GET", signal }, loopbackOrigin, fetchOverride);
+      response = await requestAudioHttp(currentUrl, { method: "GET", signal }, { loopbackOrigin, fetchImpl: fetchOverride });
     } catch (err) {
       throw makeRedactedError(operation + (signal.aborted ? " audio download timed out" : " failed to download audio"), apiKey, err);
     }
@@ -248,9 +249,9 @@ async function downloadBoundedAudio(params: {
 
   if (!response.ok) {
     cancelAudioBody(response);
-    throw makeRedactedError(
-      `${operation} failed to download generated audio (HTTP ${response.status})`,
-      apiKey,
+    throw tagAudioProviderError(
+      makeRedactedError(`${operation} failed to download generated audio (HTTP ${response.status})`, apiKey),
+      { reasonCode: "network_error", httpStatus: response.status, confirmedNotExecuted: false },
     );
   }
 
@@ -337,6 +338,7 @@ async function requestAudioProvider(params: {
   body?: Record<string, unknown>;
   inputRejectionConfirmed?: boolean;
   loopbackOrigin?: string | undefined;
+  allowedFakeIpHosts: ReadonlySet<string>;
   apiKey?: string;
   signal: AbortSignal;
   fetchImpl?: typeof fetch;
@@ -348,21 +350,14 @@ async function requestAudioProvider(params: {
       headers: params.headers,
       ...(params.body ? { body: JSON.stringify(params.body) } : {}),
       signal: params.signal,
-    }, params.loopbackOrigin, params.fetchImpl);
+    }, {
+      loopbackOrigin: params.loopbackOrigin,
+      fetchImpl: params.fetchImpl,
+      allowedFakeIpHosts: params.allowedFakeIpHosts,
+    });
   } catch (err) {
-    const isTimeout =
-      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-      params.signal.aborted;
-    if (Boolean(params.body) && !isTimeout && isAudioPreConnectError(err)) {
-      throw tagAudioProviderError(
-        makePreExecutionError(`${params.operation} request failed before connecting`, params.apiKey),
-        { reasonCode: "network_error", confirmedNotExecuted: true },
-      );
-    }
-    throw tagAudioProviderError(
-      makeRedactedError(`${params.operation} request ${isTimeout ? "timed out" : "failed"}`, params.apiKey, err),
-      { reasonCode: isTimeout ? "timeout" : "network_error", confirmedNotExecuted: false },
-    );
+    // A lookup failure while collecting an already submitted job cannot make it safe to resubmit.
+    throw classifyAudioRequestFailure(params.operation, params.signal, err, Boolean(params.body));
   }
 
   if ((response.status >= 300 && response.status < 400) || response.redirected) {
@@ -603,6 +598,7 @@ export async function generateMusicWithMiniMax(
     provider,
     url: `${baseUrl}/music_generation`,
     inputRejectionConfirmed: baseUrl === DEFAULT_MINIMAX_BASE_URL,
+    allowedFakeIpHosts: builtinProviderApiHosts("minimax", req.providerId),
     headers,
     loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
     body,
@@ -698,6 +694,7 @@ export async function generateTtsWithMiniMax(
     provider,
     url: `${baseUrl}/t2a_v2`,
     inputRejectionConfirmed: baseUrl === DEFAULT_MINIMAX_BASE_URL,
+    allowedFakeIpHosts: builtinProviderApiHosts("minimax", req.providerId),
     headers,
     loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
     body,
@@ -782,6 +779,7 @@ async function executeFalAudioRequest(params: {
     provider: params.provider,
     url: `${baseUrl}/${modelPath}`,
     inputRejectionConfirmed: baseUrl === DEFAULT_FAL_BASE_URL,
+    allowedFakeIpHosts: builtinProviderApiHosts("fal", params.provider),
     headers,
     loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
     body: params.body,
@@ -855,6 +853,7 @@ async function collectFalAudio(root: Record<string, unknown>, params: {
     };
     const getQueue = (url: string) => requestAudioProvider({
       operation, provider, url: readQueueUrl(url), headers: { accept: AUDIO_ACCEPT, ...(apiKey ? { authorization: "Key " + apiKey } : {}) },
+      allowedFakeIpHosts: builtinProviderApiHosts("fal", provider),
       loopbackOrigin, signal, ...(apiKey ? { apiKey } : {}), ...(fetchImpl ? { fetchImpl } : {}),
     });
     let statusUrl = nonEmptyString(root.status_url);
@@ -1194,6 +1193,7 @@ export async function generateAudioWithOpenAiCompat(
     provider,
     url: `${baseUrl}${endpoint}`,
     headers,
+    allowedFakeIpHosts: builtinProviderApiHosts("openai", req.providerId),
     loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
     body,
     ...(apiKey ? { apiKey } : {}),

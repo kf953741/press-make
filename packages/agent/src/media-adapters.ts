@@ -1,26 +1,21 @@
 import {
   cancelAudioBody,
+  classifyAudioRequestFailure,
   configuredAudioLoopbackOrigin,
-  isAudioPreConnectError,
-  makeAudioPreExecutionError,
   normalizeAudioBaseUrl,
   readBoundedAudioBody,
   requestAudioHttp,
+  requestProviderHttp,
 } from "./audio-network.js";
-import { tagAudioProviderError } from "./audio-intent-policy.js";
 import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
 import { probeAudioAsset } from "@pressmake/protocol/node";
-import { get as httpGet } from "node:http";
-import https from "node:https";
 import { isIP } from "node:net";
-import { Readable } from "node:stream";
-import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
+import { MediaGenerationHttpError, redactMediaProviderText, rejectImageApiRedirect } from "./media-network.js";
 import {
   BUILTIN_IMAGE_PROVIDER_HOSTS,
-  createGuardedProviderLookup,
+  builtinProviderApiHosts,
   isPublicIpAddress,
   normalizeProviderHostname,
-  type ProviderDnsOptions,
 } from "./provider-dns.js";
 import {
   TtsGenerationResultSchema,
@@ -172,14 +167,6 @@ function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
-function normalizeBaseUrl(rawUrl: string, apiKey?: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, "");
-  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
-    throw makeRedactedError(`Invalid provider baseUrl "${rawUrl}": must start with http:// or https://`, apiKey);
-  }
-  return trimmed;
-}
-
 function normalizeDeclaredImageMime(raw?: string): MediaImageMimeType | null {
   if (!raw) return null;
   const lower = raw.trim().toLowerCase().split(";")[0]?.trim();
@@ -318,56 +305,6 @@ function assertSafeImageDownloadUrl(rawUrl: string, loopbackOrigin?: string, api
   return parsed;
 }
 
-function requestImageDownload(
-  url: URL,
-  signal: AbortSignal,
-  loopback: boolean,
-  dnsOptions?: ProviderDnsOptions,
-): Promise<Response> {
-  const isHttps = url.protocol === "https:";
-  const get = isHttps ? https.get : httpGet;
-  const normalizedHost = normalizeProviderHostname(url.hostname);
-  const sniServername = isHttps && isIP(normalizedHost) === 0 ? normalizedHost : undefined;
-  const lookup = createGuardedProviderLookup({
-    url,
-    loopback,
-    allowedFakeIpHosts: BUILTIN_IMAGE_PROVIDER_HOSTS,
-    signal,
-    errorLabel: "Image download host",
-    ...(dnsOptions ? { dnsOptions } : {}),
-  });
-
-  return new Promise((resolve, reject) => {
-    const request = get(url, {
-      agent: false,
-      signal,
-      ...(isHttps ? { rejectUnauthorized: true } : {}),
-      ...(sniServername ? { servername: sniServername } : {}),
-      headers: { "Accept-Encoding": "identity" },
-      // Return only checked addresses to the socket and keep the URL hostname for Host and TLS.
-      lookup,
-    }, (incoming) => {
-      try {
-        const status = incoming.statusCode ?? 502;
-        const headers = new Headers();
-        for (const [name, value] of Object.entries(incoming.headers)) {
-          if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
-        }
-        const body = status === 204 || status === 205 || status === 304
-          ? null
-          : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
-        if (!body) incoming.resume();
-        resolve(new Response(body, { status, headers }));
-      } catch (err) {
-        incoming.destroy();
-        reject(err);
-      }
-    });
-    request.once("error", reject);
-    request.once("close", () => reject(new Error("Image download connection closed before receiving a response")));
-  });
-}
-
 const MAX_IMAGE_REDIRECTS = 3;
 
 async function downloadBoundedImage(
@@ -385,11 +322,13 @@ async function downloadBoundedImage(
   for (let redirects = 0; ; redirects++) {
     const local = currentUrl.origin === loopbackOrigin;
     try {
-      signal.throwIfAborted();
       // Never forward provider API credentials when downloading returned artifact URLs.
-      response = fetchOverride && fetchOverride !== globalThis.fetch
-        ? await fetchOverride(currentUrl.href, { method: "GET", redirect: "manual", signal })
-        : await requestImageDownload(currentUrl, signal, local);
+      response = await requestProviderHttp(currentUrl, { method: "GET", signal }, {
+        loopbackOrigin,
+        fetchImpl: fetchOverride,
+        label: "Image download",
+        allowedFakeIpHosts: BUILTIN_IMAGE_PROVIDER_HOSTS,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw makeRedactedError(`Failed to download generated image: ${msg}`, apiKey, err);
@@ -539,7 +478,7 @@ export async function generateImageWithOpenAiCompat(
   req: OpenAiCompatImageRequest,
 ): Promise<MediaImageGenerateResult> {
   const apiKey = req.apiKey?.trim() || "";
-  const baseUrl = normalizeBaseUrl(req.baseUrl, apiKey);
+  const baseUrl = normalizeAudioBaseUrl(req.baseUrl, "Image generation", apiKey);
   const prompt = req.prompt?.trim() ?? "";
   if (!prompt) {
     throw makeRedactedError("Image generation prompt must not be empty", apiKey);
@@ -550,7 +489,6 @@ export async function generateImageWithOpenAiCompat(
 
   const provider = req.providerId?.trim() || "openai";
   const model = req.model?.trim() || DEFAULT_OPENAI_UI_IMAGE_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const aspectRatio: MediaAspectRatio = req.aspectRatio ?? "1:1";
   const size = OPENAI_ASPECT_RATIO_TO_SIZE[aspectRatio] ?? "1024x1024";
   const capability = resolveImageModelCapability(provider, model);
@@ -582,17 +520,23 @@ export async function generateImageWithOpenAiCompat(
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestProviderHttp(new URL(url), {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal,
+    }, {
+      loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
+      fetchImpl: req.fetchImpl,
+      label: "Image generation",
+      allowedFakeIpHosts: builtinProviderApiHosts("openai", req.providerId),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`Image generation request failed (${provider}): ${msg}`, apiKey, err);
   }
 
+  rejectImageApiRedirect(response);
   const rawText = await response.text().catch(() => "");
   let parsed: unknown = null;
   try {
@@ -718,7 +662,7 @@ export async function generateImageWithOpenRouterChat(
   req: OpenRouterChatImageRequest,
 ): Promise<MediaImageGenerateResult> {
   const apiKey = req.apiKey?.trim() || "";
-  const baseUrl = normalizeBaseUrl(req.baseUrl, apiKey);
+  const baseUrl = normalizeAudioBaseUrl(req.baseUrl, "Image generation", apiKey);
   const rawPrompt = req.prompt?.trim() ?? "";
   if (!rawPrompt) {
     throw makeRedactedError("Image generation prompt must not be empty", apiKey);
@@ -729,7 +673,6 @@ export async function generateImageWithOpenRouterChat(
 
   const provider = req.providerId?.trim() || "openrouter";
   const model = req.model?.trim() || DEFAULT_OPENROUTER_UI_IMAGE_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const capability = resolveImageModelCapability(provider, model);
 
   const effectivePrompt = req.transparentBackground
@@ -772,17 +715,23 @@ export async function generateImageWithOpenRouterChat(
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestProviderHttp(new URL(url), {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal,
+    }, {
+      loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
+      fetchImpl: req.fetchImpl,
+      label: "Image generation",
+      allowedFakeIpHosts: builtinProviderApiHosts("openrouter", req.providerId),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`OpenRouter image request failed (${provider}): ${msg}`, apiKey, err);
   }
 
+  rejectImageApiRedirect(response);
   const rawText = await response.text().catch(() => "");
   let parsed: unknown = null;
   try {
@@ -885,19 +834,13 @@ export async function generateSpeechWithOpenAiCompat(
       headers,
       body: JSON.stringify(body),
       signal,
-    }, configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
+    }, {
+      loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
+      fetchImpl: req.fetchImpl,
+      allowedFakeIpHosts: builtinProviderApiHosts("openai", req.providerId),
+    });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isTimeout =
-      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-      signal.aborted;
-    if (!isTimeout && isAudioPreConnectError(err)) {
-      throw tagAudioProviderError(
-        makeAudioPreExecutionError(`Speech synthesis request failed (${provider}): ${msg}`, apiKey),
-        { reasonCode: "network_error", confirmedNotExecuted: true },
-      );
-    }
-    throw makeRedactedError(`Speech synthesis request failed (${provider}): ${msg}`, apiKey, err);
+    throw classifyAudioRequestFailure("Speech synthesis", signal, err);
   }
 
   if (response.redirected || (response.status >= 300 && response.status < 400)) {
@@ -905,17 +848,9 @@ export async function generateSpeechWithOpenAiCompat(
     throw new Error("Speech synthesis refused an API redirect");
   }
   if (!response.ok) {
-    const rawText = await readBoundedAudioBody(response, { maxBytes: 64 * 1024, signal, label: "Speech synthesis error" })
-      .then((bytes) => bytes.toString("utf8"), () => "");
-    let parsed: unknown = null;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      parsed = null;
-    }
-    const detail = extractErrorDetail(rawText, parsed, apiKey);
+    cancelAudioBody(response);
     throw new MediaGenerationHttpError(
-      `Speech synthesis failed (${provider}, HTTP ${response.status}): ${detail}`,
+      `Speech synthesis failed (HTTP ${response.status})`,
       response.status,
       apiKey,
     );
@@ -945,7 +880,7 @@ async function generateImageWithGeminiCompat(
   req: ProtocolImageDispatchRequest,
 ): Promise<MediaImageGenerateResult> {
   const apiKey = req.apiKey?.trim() || "";
-  const baseUrl = normalizeBaseUrl(req.baseUrl || CANONICAL_GEMINI_BASE_URL, apiKey);
+  const baseUrl = normalizeAudioBaseUrl(req.baseUrl || CANONICAL_GEMINI_BASE_URL, "Image generation", apiKey);
   const rawPrompt = req.prompt?.trim() ?? "";
   if (!rawPrompt) {
     throw makeRedactedError("Image generation prompt must not be empty", apiKey);
@@ -956,7 +891,6 @@ async function generateImageWithGeminiCompat(
 
   const provider = req.providerId?.trim() || "google";
   const model = req.model?.trim() || DEFAULT_GEMINI_IMAGE_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
 
   const parts: Array<Record<string, unknown>> = [];
   for (const ref of (req.referenceImages ?? []).slice(0, MAX_REFERENCE_IMAGES)) {
@@ -982,7 +916,7 @@ async function generateImageWithGeminiCompat(
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestProviderHttp(new URL(url), {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -993,12 +927,18 @@ async function generateImageWithGeminiCompat(
         },
       }),
       signal,
+    }, {
+      loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
+      fetchImpl: req.fetchImpl,
+      label: "Image generation",
+      allowedFakeIpHosts: builtinProviderApiHosts("google", req.providerId),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`Gemini-protocol image request failed (${provider}): ${msg}`, apiKey, err);
   }
 
+  rejectImageApiRedirect(response);
   const rawText = await response.text().catch(() => "");
   let parsed: unknown = null;
   try {
@@ -1096,44 +1036,32 @@ async function generateSpeechWithGeminiCompat(
 
     let response: Response;
     try {
-      response = await requestAudioHttp(new URL(url), { method: "POST", headers, body: payload, signal },
-        configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
+      response = await requestAudioHttp(new URL(url), { method: "POST", headers, body: payload, signal }, {
+        loopbackOrigin: configuredAudioLoopbackOrigin(baseUrl),
+        fetchImpl: req.fetchImpl,
+        allowedFakeIpHosts: builtinProviderApiHosts("google", req.providerId),
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout =
-        (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
-        signal.aborted;
-      if (!isTimeout && isAudioPreConnectError(err)) {
-        throw tagAudioProviderError(
-          makeAudioPreExecutionError(`Gemini-protocol TTS request failed (${provider}): ${msg}`, apiKey),
-          { reasonCode: "network_error", confirmedNotExecuted: true },
-        );
-      }
-      throw makeRedactedError(`Gemini-protocol TTS request failed (${provider}): ${msg}`, apiKey, err);
+      throw classifyAudioRequestFailure("Gemini-protocol TTS", signal, err);
     }
 
     if (response.redirected || (response.status >= 300 && response.status < 400)) {
       cancelAudioBody(response);
       throw new Error("Gemini TTS refused an API redirect");
     }
+    if (!response.ok) {
+      cancelAudioBody(response);
+      if (i + 1 < modelsToTry.length && response.status === 404) continue;
+      throw new MediaGenerationHttpError(`Speech synthesis failed (HTTP ${response.status})`, response.status, apiKey);
+    }
     const rawTextBody = (await readBoundedAudioBody(response, {
-      maxBytes: response.ok ? MAX_BASE64_AUDIO_JSON_BYTES : 64 * 1024, signal, label: "Gemini TTS",
+      maxBytes: MAX_BASE64_AUDIO_JSON_BYTES, signal, label: "Gemini TTS",
     })).toString("utf8");
     let parsed: unknown = null;
     try {
       parsed = rawTextBody ? JSON.parse(rawTextBody) : null;
     } catch {
       parsed = null;
-    }
-
-    if (!response.ok) {
-      const detail = extractErrorDetail(rawTextBody, parsed, apiKey);
-      if (i + 1 < modelsToTry.length && response.status === 404) continue;
-      throw new MediaGenerationHttpError(
-        `Speech synthesis failed (${provider}, HTTP ${response.status}): ${detail}`,
-        response.status,
-        apiKey,
-      );
     }
 
     const candidates = (parsed as { candidates?: Array<{ content?: { parts?: Array<Record<string, unknown>> } }> } | null)?.candidates;

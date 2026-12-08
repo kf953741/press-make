@@ -356,21 +356,21 @@ describe("gemini-media — BYOK Gemini Image Generation & Gemini TTS", () => {
     expect(res.voice).toBe("Sadaltager,Leda");
   });
 
-  it("redacts apiKey from Gemini TTS errors and preserves already-wrapped WAV buffers", async () => {
+  it("omits upstream TTS response details and preserves already-wrapped WAV buffers", async () => {
     const secret = "AIzaSySecretTtsLeakCheck0123456789";
     try {
       await generateTtsWithGemini({
         apiKey: secret,
         text: "hello",
         fetchImpl: vi.fn<typeof fetch>(
-          async () => new Response(`Unauthorized for key ${secret}`, { status: 401 }),
+          async () => new Response(`Unauthorized for key ${secret} https://audio.example/?token=raw-canary`, { status: 401 }),
         ),
       });
       expect.unreachable("should have thrown");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       expect(msg).not.toContain(secret);
-      expect(msg).toContain("[REDACTED_SECRET]");
+      expect(msg).toBe("Gemini TTS failed (HTTP 401)");
     }
 
     const prebuiltWav = wrapPcm16LeToWav(Buffer.alloc(4800), 24000, 1);

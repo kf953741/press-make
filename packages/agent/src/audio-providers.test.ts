@@ -754,32 +754,34 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
 
   it("classifies pre-connect errors as confirmedNotExecuted=true for MiniMax, fal, and OpenAI-compat POSTs while keeping post-submission poll and ECONNRESET unknown_outcome", async () => {
     const secret = "audio-preconnect-canary-555555";
-    const dnsFailFetch = vi.fn<typeof fetch>(async () => {
-      throw new TypeError(`fetch failed ${secret}`, {
-        cause: Object.assign(new Error("getaddrinfo ENOTFOUND provider.host"), { code: "ENOTFOUND" }),
-      });
-    });
-
-    // MiniMax, fal, and OpenAI-compat initial POST pre-connect -> AudioProviderPreExecutionError + confirmedNotExecuted: true
-    for (const run of [
-      () => generateMusicWithMiniMax({ apiKey: secret, prompt: "tavern", fetchImpl: dnsFailFetch }),
-      () => generateSfxWithFal({ apiKey: secret, prompt: "click", fetchImpl: dnsFailFetch }),
-      () => generateAudioWithOpenAiCompat({
-        kind: "sfx",
-        baseUrl: "https://audio-gw.example.test/v1",
-        apiKey: secret,
-        prompt: "click",
-        fetchImpl: dnsFailFetch,
-      }),
-    ]) {
-      await expect(run()).rejects.toSatisfy((err: unknown) => {
-        expect(err).toBeInstanceOf(AudioProviderPreExecutionError);
-        const classified = classifyAudioProviderError(err, [secret]);
-        expect(classified.confirmedNotExecuted).toBe(true);
-        expect(classified.reasonCode).toBe("network_error");
-        expect((err as Error).message).not.toContain(secret);
-        return true;
-      });
+    const dnsLookup = vi.spyOn(dns, "lookup").mockImplementation(((
+      _host: string, _options: LookupAllOptions,
+      callback: (err: NodeJS.ErrnoException, addresses: LookupAddress[]) => void,
+    ) => {
+      callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${secret}`), { code: "ENOTFOUND" }), []);
+    }) as typeof dns.lookup);
+    try {
+      for (const run of [
+        () => generateMusicWithMiniMax({ apiKey: secret, prompt: "tavern" }),
+        () => generateSfxWithFal({ apiKey: secret, prompt: "click" }),
+        () => generateAudioWithOpenAiCompat({
+          kind: "sfx",
+          baseUrl: "https://audio-gw.example.test/v1",
+          apiKey: secret,
+          prompt: "click",
+        }),
+      ]) {
+        await expect(run()).rejects.toSatisfy((err: unknown) => {
+          expect(err).toBeInstanceOf(AudioProviderPreExecutionError);
+          expect(classifyAudioProviderError(err, [secret])).toMatchObject({
+            confirmedNotExecuted: true, reasonCode: "network_error",
+          });
+          expect((err as Error).message).not.toContain(secret);
+          return true;
+        });
+      }
+    } finally {
+      dnsLookup.mockRestore();
     }
 
     // Post-write ECONNRESET / TimeoutError -> confirmedNotExecuted: false (unknown_outcome)
@@ -818,6 +820,26 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       expect(classified.confirmedNotExecuted).toBe(false);
       return true;
     });
+  });
+
+  it("keeps audio artifact authorization failures separate from the paid generation request", async () => {
+    const apiKey = "fixture-provider-key";
+    const signedUrl = "https://artifacts.example/sfx.wav?token=fixture-signed-token";
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method === "POST") return Response.json({ audio_url: signedUrl });
+      expect(new Headers(init?.headers).get("authorization")).toBeNull();
+      return new Response(`fixture-response-body ${apiKey} ${signedUrl}`, { status: 401 });
+    });
+    await expect(generateAudioWithOpenAiCompat({
+      kind: "sfx", baseUrl: "https://audio.example/v1", apiKey, prompt: "Click", fetchImpl,
+    })).rejects.toSatisfy((err: Error) => {
+      expect(classifyAudioProviderError(err)).toMatchObject({
+        reasonCode: "network_error", httpStatus: 401, confirmedNotExecuted: false,
+      });
+      expect(err.message).not.toMatch(/fixture-response-body|fixture-provider-key|fixture-signed-token/);
+      return true;
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it("blocks audio download redirect from built-in Fal host to custom Fake-IP host on native transport", async () => {

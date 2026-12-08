@@ -2,6 +2,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AudioNetworkPreConnectError } from "@pressmake/agent";
 import { MediaJobJournal, synthesizeProceduralWavBuffer } from "@pressmake/core";
 import { AiSettingsSchema, type MediaOperationKind } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -584,14 +585,10 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     }
   });
 
-  it("classifies pre-connect ElevenLabs DNS/refused failures as clean failed (retryable, confirmedNotExecuted) with actionable Chinese notice instead of unknown_outcome", async () => {
+  it("makes confirmed pre-connect ElevenLabs failures retryable with an actionable Chinese notice", async () => {
     const { openRuntime, readJob } = await makeFixture();
     const fetchImpl = vi.fn<typeof fetch>(async () => {
-      throw new TypeError("fetch failed sk_canary_secret_999", {
-        cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.elevenlabs.io canary_key_123"), {
-          code: "ENOTFOUND",
-        }),
-      });
+      throw new AudioNetworkPreConnectError("DNS lookup failed sk_canary_secret_999 canary_key_123");
     });
     const rt = openRuntime(fetchImpl);
 
@@ -629,5 +626,26 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     for (const canary of CANARIES) {
       expect(serialized).not.toContain(canary);
     }
+  });
+
+  it("keeps an ambiguous wrapped error unconfirmed and prevents a duplicate ElevenLabs POST", async () => {
+    const { openRuntime, readJob } = await makeFixture();
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("fetch failed sk_canary_secret_999", {
+        cause: Object.assign(new Error("getaddrinfo ENOTFOUND canary_key_123"), { code: "ENOTFOUND" }),
+      });
+    });
+    const rt = openRuntime(fetchImpl);
+    const request = { projectId: "proj-ambiguous", idempotencyKey: "op-sfx-ambiguous", prompt: "Clang" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await rt.generateSfx(request, signal);
+      expect(result.outcome).toBe("unknown_outcome");
+      for (const canary of CANARIES) expect(JSON.stringify(result)).not.toContain(canary);
+    }
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(readJob(request.projectId, "sfx", request.idempotencyKey)).toMatchObject({
+      status: "unknown_outcome",
+      confirmedNotExecuted: false,
+    });
   });
 });

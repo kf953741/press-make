@@ -1,4 +1,7 @@
 import dns, { type LookupAddress, type LookupAllOptions } from "node:dns";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import {
   AiSettingsSchema,
@@ -508,20 +511,12 @@ it("requires HTTPS for ElevenLabs, refuses API redirects, and strips signed diag
     .resolves.toMatchObject({ mediaType: "audio/mpeg" });
 });
 
-it("classifies pre-connect lookup/DNS/connect-refused errors as confirmedNotExecuted=true while keeping post-connect timeout/reset as unknown_outcome and redacting canaries", async () => {
+it("trusts explicit pre-connect markers and leaves ambiguous socket failures unconfirmed", async () => {
   const secret = "xi-canary-preconnect-secret-777777";
 
-  // 1. Pre-connect errors via fetchImpl (ProviderDnsError, AudioNetworkPreConnectError, ENOTFOUND, EAI_AGAIN, ECONNREFUSED)
   for (const preErr of [
     new ProviderDnsError(`Audio host did not resolve to an allowed address (${secret})`, "host_blocked"),
     new AudioNetworkPreConnectError(`Audio host blocked ${secret}`),
-    Object.assign(new Error(`getaddrinfo ENOTFOUND api.elevenlabs.io ${secret}`), { code: "ENOTFOUND" }),
-    new TypeError(`fetch failed ${secret}`, {
-      cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.elevenlabs.io"), { code: "EAI_AGAIN" }),
-    }),
-    new TypeError(`fetch failed ${secret}`, {
-      cause: Object.assign(new Error("connect ECONNREFUSED 34.8.184.191:443"), { code: "ECONNREFUSED" }),
-    }),
   ]) {
     const fetchImpl = vi.fn<typeof fetch>(async () => {
       throw preErr;
@@ -538,34 +533,38 @@ it("classifies pre-connect lookup/DNS/connect-refused errors as confirmedNotExec
     });
   }
 
-  // 2. Native requestAudioHttp pre-connect DNS block (loopback returned for api.elevenlabs.io) -> confirmedNotExecuted=true
+  let lookupFailure: NodeJS.ErrnoException | null = null;
   const lookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
     _host: string,
     _options: LookupAllOptions,
     callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
   ) => {
-    callback(null, [{ address: "127.0.0.1", family: 4 }]);
+    callback(lookupFailure, lookupFailure ? [] : [{ address: "127.0.0.1", family: 4 }]);
   }) as typeof dns.lookup);
   try {
-    await expect(
-      generateSfxWithElevenLabs({ apiKey: secret, prompt: "shield clang" }),
-    ).rejects.toSatisfy((err: unknown) => {
-      expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
-      const classified = classifyAudioProviderError(err, [secret]);
-      expect(classified.confirmedNotExecuted).toBe(true);
-      expect(classified.reasonCode).toBe("network_error");
-      expect((err as Error).message).not.toContain(secret);
-      return true;
-    });
+    for (const code of [null, "ENOTFOUND", "EAI_AGAIN"]) {
+      lookupFailure = code ? Object.assign(new Error(`DNS ${secret}`), { code }) : null;
+      await expect(generateSfxWithElevenLabs({ apiKey: secret, prompt: "shield clang" }))
+        .rejects.toSatisfy((err: Error) => {
+          expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
+          expect(classifyAudioProviderError(err)).toMatchObject({
+            confirmedNotExecuted: true, reasonCode: "network_error",
+          });
+          expect(err.message).not.toContain(secret);
+          return true;
+        });
+    }
   } finally {
     lookupSpy.mockRestore();
   }
 
-  // 3. Post-connect / ambiguous transport failures (TimeoutError, ECONNRESET, mid-stream drop) -> confirmedNotExecuted=false
   for (const postErr of [
     Object.assign(new Error(`Request timed out ${secret}`), { name: "TimeoutError" }),
     Object.assign(new Error(`socket hang up ${secret}`), { code: "ECONNRESET" }),
     new TypeError(`fetch failed: ECONNRESET ${secret}`),
+    new TypeError(`fetch failed ${secret}`, {
+      cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    }),
   ]) {
     const fetchImpl = vi.fn<typeof fetch>(async () => {
       throw postErr;
@@ -581,3 +580,59 @@ it("classifies pre-connect lookup/DNS/connect-refused errors as confirmedNotExec
     });
   }
 });
+
+it("confirms a refused loopback connection before sending an ElevenLabs POST", async () => {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await expect(generateSfxWithElevenLabs({
+    baseUrl: `http://127.0.0.1:${port}/v1`, prompt: "Clang", timeoutMs: 2_000,
+  })).rejects.toSatisfy((err: Error) => {
+    expect(classifyAudioProviderError(err)).toMatchObject({ reasonCode: "network_error", confirmedNotExecuted: true });
+    return true;
+  });
+});
+
+it.each(["reset", "mid-response", "abort", "timeout"])(
+  "keeps a native %s after receiving an ElevenLabs POST unconfirmed",
+  async (failure) => {
+    const apiKey = "fixture-elevenlabs-api-key";
+    const abort = new AbortController();
+    const received: string[] = [];
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8");
+      request.on("data", (chunk) => { body += chunk; });
+      request.once("end", () => {
+        received.push(body);
+        if (failure === "reset") request.socket.destroy();
+        if (failure === "mid-response") {
+          response.writeHead(200, { "content-type": "audio/mpeg", "content-length": 100 });
+          response.write("fixture-response-canary", () => setImmediate(() => response.destroy()));
+        }
+        if (failure === "abort") abort.abort(new Error(`fixture abort ${apiKey}`));
+      });
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    try {
+      await expect(generateSfxWithElevenLabs({
+        baseUrl: `http://127.0.0.1:${port}/v1`, apiKey, prompt: "Clang", signal: abort.signal,
+        timeoutMs: failure === "timeout" ? 300 : 2_000,
+      })).rejects.toSatisfy((err: Error) => {
+        expect(classifyAudioProviderError(err)).toMatchObject({
+          reasonCode: failure === "abort" || failure === "timeout" ? "timeout" : "network_error",
+          confirmedNotExecuted: false,
+        });
+        expect(err.message).not.toMatch(/fixture-elevenlabs-api-key|fixture-response-canary/);
+        return true;
+      });
+      expect(received).toHaveLength(1);
+      expect(JSON.parse(received[0]!)).toMatchObject({ text: "Clang" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);

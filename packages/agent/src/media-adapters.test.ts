@@ -15,6 +15,7 @@ import {
 } from "@pressmake/protocol";
 import {
   BUILTIN_PROVIDER_DEFINITIONS,
+  classifyAudioProviderError,
   clearProviderDnsCache,
   encodePngRgba,
   executeUnifiedHostTool,
@@ -29,6 +30,36 @@ import {
   wrapPcm16LeToWav,
 } from "./index.js";
 import { generateImageWithGemini } from "./gemini-media.js";
+
+function mockImageTransport(respond: (url: URL, options: https.RequestOptions, addresses: LookupAddress[]) => {
+  body?: Buffer;
+  statusCode?: number;
+  headers?: IncomingMessage["headers"];
+}) {
+  return vi.spyOn(https, "request").mockImplementation(((
+    url: URL, options: https.RequestOptions, onResponse: (incoming: IncomingMessage) => void,
+  ) => {
+    let pinnedAddresses: LookupAddress[] = [];
+    const request = Object.assign(new EventEmitter(), {
+      end() {
+        const { body, statusCode = 200, headers = {} } = respond(url, options, pinnedAddresses);
+        const incoming = Object.assign(Readable.from(body ? [body] : []), { statusCode, headers });
+        onResponse(incoming as unknown as IncomingMessage);
+      },
+    });
+    queueMicrotask(() => {
+      options.lookup!(url.hostname, { all: true }, (err, addresses) => {
+        if (err) {
+          request.emit("error", err);
+          return;
+        }
+        pinnedAddresses = addresses as LookupAddress[];
+        request.emit("socket", Object.assign(new EventEmitter(), { authorized: true }));
+      });
+    });
+    return request as unknown as ClientRequest;
+  }) as typeof https.request);
+}
 
 function makeTinyPng(): Buffer {
   return encodePngRgba({
@@ -668,7 +699,7 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       expect(msg).not.toContain(secret);
-      expect(msg).toContain("[REDACTED_SECRET]");
+      expect(msg).toBe("Speech synthesis failed (HTTP 401)");
     }
   });
 
@@ -912,50 +943,34 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
       host: string, options: LookupAllOptions, callback: (err: null, addresses: LookupAddress[]) => void,
     ) => {
       expect(options.all).toBe(true);
-      callback(null, host === "cdn.example.invalid" ? [localAddress, publicAddress] : [localAddress]);
+      callback(null, host === "next.example.invalid" ? [publicAddress, localAddress] : [publicAddress]);
     }) as typeof dns.lookup);
     const attemptedConnections = vi.fn();
-    const get = vi.spyOn(https, "get").mockImplementation(((
-      url: URL, options: https.RequestOptions, onResponse: (incoming: IncomingMessage) => void,
-    ) => {
-      const request = new EventEmitter();
-      queueMicrotask(() => {
-        expect(options.agent).toBe(false);
-        expect(options.headers).toEqual({ "Accept-Encoding": "identity" });
-        options.lookup!(url.hostname, { all: true }, (err, addresses) => {
-          if (err) {
-            request.emit("error", err);
-            return;
-          }
-          attemptedConnections(url.hostname, addresses);
-          const redirect = url.pathname === "/start.png";
-          const incoming = Object.assign(Readable.from(redirect ? [] : [makeTinyPng()]), {
-            statusCode: redirect ? 302 : 200,
-            headers: redirect ? { location: "https://next.example.invalid/image.png" } : {},
-          });
-          onResponse(incoming as unknown as IncomingMessage);
-        });
-      });
-      return request as unknown as ClientRequest;
-    }) as typeof https.get);
-    const api = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
-      data: [{ url: "https://cdn.example.invalid/image.png" }],
-    }));
+    let imageUrl = "https://cdn.example.invalid/image.png";
+    const transport = mockImageTransport((url, options, addresses) => {
+      expect(options.agent).toBe(false);
+      if (options.method === "POST") {
+        return { body: Buffer.from(JSON.stringify({ data: [{ url: imageUrl }] })) };
+      }
+      expect(options.headers).toEqual({ "Accept-Encoding": "identity" });
+      attemptedConnections(url.hostname, addresses);
+      return url.pathname === "/start.png"
+        ? { statusCode: 302, headers: { location: "https://next.example.invalid/image.png" } }
+        : { body: makeTinyPng() };
+    });
     const request = { baseUrl: "https://api.openai.com/v1", apiKey: "fixture-key", prompt: "test image" };
     try {
       await expect(generateImageWithOpenAiCompat(request)).resolves.toMatchObject({ mediaType: "image/png" });
       expect(attemptedConnections).toHaveBeenCalledExactlyOnceWith("cdn.example.invalid", [publicAddress]);
-      expect(lookup).toHaveBeenCalledTimes(1);
-      api.mockResolvedValueOnce(Response.json({ data: [{ url: "https://cdn.example.invalid/start.png" }] }));
+      expect(lookup).toHaveBeenCalledTimes(2);
+      imageUrl = "https://cdn.example.invalid/start.png";
       await expect(generateImageWithOpenAiCompat(request)).rejects.toThrow(/did not resolve to an allowed address/);
       expect(attemptedConnections).toHaveBeenCalledTimes(2);
       expect(lookup.mock.calls.map(([host]) => host)).toEqual([
-        "cdn.example.invalid", "cdn.example.invalid", "next.example.invalid",
+        "api.openai.com", "cdn.example.invalid", "api.openai.com", "cdn.example.invalid", "next.example.invalid",
       ]);
-      expect(api).toHaveBeenCalledTimes(2);
     } finally {
-      api.mockRestore();
-      get.mockRestore();
+      transport.mockRestore();
       lookup.mockRestore();
     }
   });
@@ -1000,42 +1015,25 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
       else callback(null, [{ address: "192.0.2.50", family: 4 }]); // custom host on Fake-IP -> must be blocked
     }) as typeof dns.lookup);
 
-    const getSpy = vi.spyOn(https, "get").mockImplementation(((
-      url: URL,
-      options: https.RequestOptions,
-      onResponse: (incoming: IncomingMessage) => void,
-    ) => {
-      const request = new EventEmitter();
-      queueMicrotask(() => {
-        options.lookup!(url.hostname, { all: true }, (err, addresses) => {
-          if (err) {
-            request.emit("error", err);
-            return;
-          }
-          pinnedConnections.push({
-            host: url.hostname,
-            addresses: addresses as LookupAddress[],
-            servername: options.servername,
-            rejectUnauthorized: options.rejectUnauthorized,
-          });
-          const isRedirect = url.pathname === "/redirect-to-evil.png";
-          const incoming = Object.assign(Readable.from(isRedirect ? [] : [makeTinyPng()]), {
-            statusCode: isRedirect ? 302 : 200,
-            headers: isRedirect ? { location: "https://evil.example.com/payload.png" } : { "content-type": "image/png" },
-          });
-          onResponse(incoming as unknown as IncomingMessage);
-        });
-      });
-      return request as unknown as ClientRequest;
-    }) as typeof https.get);
-
     let nextImageUrl = "https://api.openai.com/files/sprite.png";
     let dohAnswerIp = "104.18.6.192";
+    const transport = mockImageTransport((url, options, addresses) => {
+      if (options.method === "POST") {
+        return { body: Buffer.from(JSON.stringify({ data: [{ url: nextImageUrl }] })) };
+      }
+      expect(options.headers).toEqual({ "Accept-Encoding": "identity" });
+      pinnedConnections.push({
+        host: url.hostname,
+        addresses,
+        servername: options.servername,
+        rejectUnauthorized: options.rejectUnauthorized,
+      });
+      return url.pathname === "/redirect-to-evil.png"
+        ? { statusCode: 302, headers: { location: "https://evil.example.com/payload.png" } }
+        : { body: makeTinyPng() };
+    });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const rawUrl = String(input);
-      if (rawUrl.endsWith("/images/generations")) {
-        return Response.json({ data: [{ url: nextImageUrl }] });
-      }
       const host = new URL(rawUrl).searchParams.get("name") ?? "";
       return new Response(
         JSON.stringify({ Status: 0, Answer: [{ name: `${host}.`, type: 1, data: dohAnswerIp }] }),
@@ -1083,9 +1081,92 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
       });
     } finally {
       fetchSpy.mockRestore();
-      getSpy.mockRestore();
+      transport.mockRestore();
       lookupSpy.mockRestore();
       clearProviderDnsCache();
     }
+  });
+
+  it("blocks Fake-IP on custom image API hosts, including a built-in host from another provider", async () => {
+    const dohFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      throw new Error("Unexpected DoH request");
+    });
+    const dnsLookup = vi.spyOn(dns, "lookup").mockImplementation(((
+      _hostname: string, _options: LookupAllOptions,
+      callback: (err: null, addresses: LookupAddress[]) => void,
+    ) => callback(null, [{ address: "198.18.0.10", family: 4 }])) as typeof dns.lookup);
+    try {
+      for (const provider of [
+        { baseUrl: "https://image-proxy.example/v1" },
+        { baseUrl: "https://openrouter.ai/api/v1" },
+        { baseUrl: "https://api.openai.com/v1", providerId: "custom-image" },
+      ]) {
+        await expect(generateImageWithOpenAiCompat({ ...provider, apiKey: "fixture-key", prompt: "Hero" }))
+          .rejects.toThrow(/did not resolve to an allowed address/);
+      }
+      expect(dohFetch).not.toHaveBeenCalled();
+    } finally {
+      dnsLookup.mockRestore();
+      dohFetch.mockRestore();
+    }
+  });
+
+  it("refuses credentialed image API redirects without forwarding the request or exposing the location", async () => {
+    const apiKey = "fixture-image-key";
+    const location = "https://artifacts.example/image.png?token=fixture-signed-token";
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      expect(init).toMatchObject({ method: "POST", redirect: "manual" });
+      const headers = new Headers(init?.headers);
+      expect(headers.get("x-goog-api-key") ?? headers.get("authorization")).toContain(apiKey);
+      return Response.redirect(location, 307);
+    });
+    const request = { apiKey, prompt: "Hero", fetchImpl };
+    for (const generate of [
+      () => generateImageWithGemini(request),
+      () => generateImageWithOpenAiCompat({ ...request, baseUrl: "https://api.openai.com/v1" }),
+      () => generateImageWithOpenRouterChat({ ...request, baseUrl: "https://openrouter.ai/api/v1" }),
+      () => generateImageViaProtocol({
+        ...request, protocol: "gemini-image", providerId: "custom-google", baseUrl: "https://gemini.example/v1beta",
+      }),
+    ]) {
+      await expect(generate()).rejects.toThrow(/^Image generation refused an API redirect$/);
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps ambiguous speech errors unconfirmed and omits foreign diagnostics", async () => {
+    const apiKey = "fixture-speech-key";
+    const diagnostic = `HTTP 401 ${apiKey} raw-body-marker https://audio.example/?token=fixture-signed-token`;
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw new TypeError(diagnostic, { cause: Object.assign(new Error("DNS failed"), { code: "ENOTFOUND" }) });
+    });
+    for (const generate of [
+      () => generateSpeechWithOpenAiCompat({ baseUrl: "https://api.openai.com/v1", apiKey, text: "Line", fetchImpl }),
+      () => generateSpeechViaProtocol({ protocol: "gemini-tts", providerId: "google", apiKey, text: "Line", fetchImpl }),
+      () => generateSpeechViaProtocol({
+        protocol: "gemini-tts", providerId: "custom-google", baseUrl: "https://gemini.example/v1beta", apiKey, text: "Line", fetchImpl,
+      }),
+    ]) {
+      await expect(generate()).rejects.toSatisfy((err: Error) => {
+        expect(classifyAudioProviderError(err)).toMatchObject({ reasonCode: "network_error", confirmedNotExecuted: false });
+        expect(err.message).not.toMatch(/fixture-speech-key|fixture-signed-token|raw-body-marker|HTTP 401/);
+        return true;
+      });
+    }
+  });
+
+  it("keeps a Gemini audio response with an untrusted failure reason unconfirmed", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      promptFeedback: { blockReason: "HTTP 401 fixture-raw-body" },
+    }));
+    await expect(generateSpeechViaProtocol({
+      protocol: "gemini-tts", providerId: "google", apiKey: "fixture-speech-key", text: "Line", fetchImpl,
+    })).rejects.toSatisfy((err: Error) => {
+      expect(classifyAudioProviderError(err)).toMatchObject({
+        reasonCode: "invalid_payload", confirmedNotExecuted: false,
+      });
+      expect(err.message).not.toMatch(/HTTP 401|fixture-raw-body/);
+      return true;
+    });
   });
 });
