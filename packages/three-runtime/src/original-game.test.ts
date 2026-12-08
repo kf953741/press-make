@@ -1745,11 +1745,19 @@ describe("createOriginalThreeGame", () => {
       expect(hook.pickAtNormalized(0.5, 0.5)).toMatchObject({ objectId: "hero-focus", sceneId: "main" });
 
       // Live world-art-recipe patch updates HUD theme & focal finish cohesively
+      expect(game.applyObjectPatch("hero-focus", { color: "#2288aa" }).ok).toBe(true);
+      expect(game.applyObjectPatch("hero-focus", { scale: 1.5 }, { applyPolicy: "next_restart" }).ok).toBe(true);
       expect(game.applyObjectPatch("world-art-recipe", { artRecipeId: "atmospheric-twilight-noir" }, { revision: 2 }).ok).toBe(true);
       expect(game.artRecipe?.family).toBe("atmospheric-twilight-noir");
       expect(hudRoot.getAttribute("data-pm-art-recipe")).toBe("atmospheric-twilight-noir");
       expect(hudRoot.getAttribute("data-pm-hud-tone")).toBe("dark");
       expect((heroMesh.material as THREE.Material).userData.pressmakeCraftFamily).toBe("atmospheric-twilight-noir");
+      expect((heroMesh.material as THREE.MeshStandardMaterial).color.getHexString()).toBe("2288aa");
+      expect(heroMesh.scale.x).toBe(1);
+      const liveMaterial = heroMesh.material;
+      game.restart(42);
+      expect(heroMesh.material).toBe(liveMaterial);
+      expect(heroMesh.scale.x).toBe(1.5);
 
       // Explicit main-camera patch takes ownership so starter stager never overwrites user camera edits
       expect(game.applyObjectPatch("main-camera", { posX: 0, posY: 3, posZ: 14 }, { revision: 3 }).ok).toBe(true);
@@ -1767,10 +1775,12 @@ describe("createOriginalThreeGame", () => {
       container: env2.container,
       title: "Override Priority",
       artRecipe: RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"],
+      lookSpec: { presetId: "unbound-neon", lighting: "nocturnal" },
       editableDocument: {
         schemaVersion: 1,
         projectId: "override-proj",
         artRecipeId: "atmospheric-twilight-noir",
+        entityPatchOverlay: { "world-art-recipe": { artRecipeId: "sunlit-craft-ceramic" } },
       },
       shellOptions: {
         renderer: mock2.renderer,
@@ -1778,6 +1788,8 @@ describe("createOriginalThreeGame", () => {
         height: 720,
         cameraPosition: [0, 2, 12],
         cameraLookAt: [0, 0, 0],
+        fov: 54,
+        world: { sunColor: "#f9aa67" },
         autoResize: false,
         registerProbe: false,
       },
@@ -1785,8 +1797,47 @@ describe("createOriginalThreeGame", () => {
     try {
       expect(overridden.artRecipe?.family).toBe("atmospheric-twilight-noir");
       expect(overridden.camera.position.z).toBeCloseTo(12, 3);
+      expect(overridden.camera.fov).toBe(54);
+      expect(overridden.shell.world.sunLight.color.getHexString()).toBe(
+        RUNTIME_ART_RECIPE_BINDINGS["atmospheric-twilight-noir"].lightingRig.sunColor.slice(1),
+      );
+      expect(overridden.applyObjectPatch("world-art-recipe", { artRecipeId: "original" }).ok).toBe(true);
+      expect(overridden.artRecipe?.family).toBe("sunlit-craft-ceramic");
+      expect(overridden.shell.world.sunLight.color.getHexString()).toBe("f9aa67");
     } finally {
       overridden.dispose();
+    }
+  });
+
+  it("leaves legacy HUD, camera and authored materials alone when no scaffold ArtRecipe is supplied", () => {
+    const env = createMockBrowserEnv({ width: 800, height: 600 });
+    const { renderer } = createMockWebGL2Renderer({ width: 800, height: 600 });
+    const material = new THREE.MeshStandardMaterial({ color: "#336699" });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material);
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Legacy LookSpec",
+      lookSpec: { presetId: "standard-pbr" },
+      editableDocument: { schemaVersion: 1, projectId: "legacy", artRecipeId: "atmospheric-twilight-noir" },
+      shellOptions: { renderer, fov: 53, autoResize: false, registerProbe: false },
+      onInit(ctx) {
+        ctx.scene.add(mesh);
+        ctx.setFocalObject(mesh);
+      },
+    });
+    try {
+      const hud = env.containerEl.findByAttr("data-pm-original-hud", "true")[0]!;
+      for (const artRecipeId of ["sunlit-craft-ceramic", "original"]) {
+        expect(game.applyObjectPatch("world-art-recipe", { artRecipeId }).ok).toBe(true);
+        expect(hud.getAttribute("data-pm-art-recipe")).toBeNull();
+        expect(env.doc.getElementById("btn-mute")).toBeNull();
+        expect(game.camera.fov).toBe(53);
+        expect(mesh.material).toBe(material);
+      }
+    } finally {
+      game.dispose();
+      mesh.geometry.dispose();
+      material.dispose();
     }
   });
 
@@ -1868,8 +1919,11 @@ describe("createOriginalThreeGame", () => {
       container: env.container,
       title: "Event Audio Test",
       artRecipe: RUNTIME_ART_RECIPE_BINDINGS["kinetic-arcade-coastal"],
-      configuredAudioTracks: { failure: "./sfx/custom-fail.ogg" },
-      touchActions: [{ id: "action", label: "脉冲", kind: "button", side: "right", accent: true }],
+      configuredAudioTracks: { failure: "./sfx/custom-fail.ogg", launch: "./sfx/custom-launch.ogg" },
+      touchActions: [
+        { id: "launch", label: "发射", kind: "button", side: "left" },
+        { id: "action", label: "脉冲", kind: "button", side: "right", accent: true },
+      ],
       shellOptions: { renderer: mock.renderer, width: 390, height: 844, autoResize: false, registerProbe: false },
     });
 
@@ -1879,6 +1933,8 @@ describe("createOriginalThreeGame", () => {
       expect(resumeSpy).toHaveBeenCalledTimes(1);
 
       // Action touch trigger fires synthesized cue and exposes live telemetry
+      env.containerEl.findByAttr("data-pm-action", "launch")[0]!.click();
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(0);
       const actionBtn = env.containerEl.findByAttr("data-pm-action", "action")[0]!;
       actionBtn.click();
       const snapAfterAction = game.getSnapshot();

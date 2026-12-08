@@ -628,33 +628,39 @@ export async function initStudioProject(
       await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
       if (engine.id === "three-3d") {
         const explicitArtPreference = prompt ? readArtRecipePromptPreference(prompt) : undefined;
-        const artRecipeHint = !explicitArtPreference
-          ? [
-              visualDirection,
-              params.lookPreset === "unbound-neon" ? "neon nocturnal" : undefined,
-              params.lookPreset === "pixel-diorama-3d" ? "diorama" : undefined,
-            ]
-              .filter((part): part is string => Boolean(part && part.trim()))
-              .join(" | ") || undefined
+        const presetFamily = params.lookPreset === "unbound-neon" ? "atmospheric-twilight-noir"
+          : params.lookPreset === "pixel-diorama-3d" ? "tactile-clockwork-diorama"
           : undefined;
-        const artRecipeSourcePrompt = explicitArtPreference
-          ? prompt!
-          : (policyCue ?? (visualDirection ? "" : (prompt ?? "")));
-        const resolvedArtRecipe = explicitArtPreference
-          ? ART_RECIPE_PRESETS[explicitArtPreference.family]
-          : resolveArtRecipeForPrompt(artRecipeSourcePrompt, artRecipeHint);
+        const selectedFamily = explicitArtPreference?.family ?? presetFamily;
+        const resolvedArtRecipe = selectedFamily ? ART_RECIPE_PRESETS[selectedFamily]
+          : resolveArtRecipeForPrompt(policyCue ?? (visualDirection ? "" : (prompt ?? "")), visualDirection);
         const runtimeArtBinding = projectArtRecipeToRuntimeBinding(resolvedArtRecipe);
 
-        const boundLookSpec =
-          explicitArtPreference && !params.lookPreset && !params.preparedOriginal
-            ? projectArtRecipeToBoundThreeLookSpec(resolvedArtRecipe)
-            : buildBoundThreeLookSpec({
-                ...(policyCue ? { prompt: policyCue } : {}),
-                ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
-                ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
-                ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
-                ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
-              });
+        let boundLookSpec = buildBoundThreeLookSpec({
+          ...(policyCue ? { prompt: policyCue } : {}),
+          ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
+          ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+          ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+          ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
+        });
+        if (explicitArtPreference && !params.lookPreset && !params.preparedOriginal) {
+          const recipeLook = projectArtRecipeToBoundThreeLookSpec(resolvedArtRecipe);
+          const { setting, cameraStyle } = boundLookSpec;
+          boundLookSpec = { ...recipeLook, setting, ...(cameraStyle ? { cameraStyle } : {}) };
+          binding.lookPreset = recipeLook.presetId;
+          binding.worldTheme = resolvedArtRecipe.worldTheme;
+          const policy = binding.sceneAuditPolicy;
+          if (policy) {
+            const { artMedium: _inferredMedium, briefFidelity, ...gameplayPolicy } = policy;
+            binding.sceneAuditPolicy = {
+              ...gameplayPolicy,
+              lighting: recipeLook.lighting,
+              worldTheme: resolvedArtRecipe.worldTheme,
+              ...(recipeLook.artMedium ? { artMedium: recipeLook.artMedium } : {}),
+              ...(briefFidelity ? { briefFidelity: { ...briefFidelity, worldTheme: resolvedArtRecipe.worldTheme } } : {}),
+            };
+          }
+        }
         await writeFile(
           path.join(scaffoldTmp, "src/look-spec.json"),
           `${JSON.stringify(boundLookSpec, null, 2)}\n`,

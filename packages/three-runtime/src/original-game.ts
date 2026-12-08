@@ -39,6 +39,7 @@ import {
   applyStarterHudTheme,
   createStarterCameraStager,
   createStarterEventAudio,
+  resolveStarterAudioCue,
   resolveStarterCraftQuality,
   resolveStarterHudStyle,
   type StarterAudioEventKind,
@@ -257,6 +258,7 @@ export interface OriginalThreeGameContext<
   readonly elapsed: number;
   readonly rng: () => number;
   readonly tuning: Readonly<TConfig>;
+  readonly reducedMotion: boolean;
   readonly audioContext: AudioContext | null;
   readonly artRecipe: BoundArtRecipe | null;
   getTuning(): TConfig;
@@ -595,7 +597,6 @@ const HUD_CSS = `
   flex: 0 1 auto;
   min-width: 0;
   min-height: 36px;
-  max-width: calc(100% - 136px);
   padding: 8px 14px;
   border-radius: var(--pm-hud-radius-pill, 999px);
   background: var(--pm-hud-surface, rgba(11, 18, 34, 0.68));
@@ -708,7 +709,12 @@ const HUD_CSS = `
 }
 .pm-orig-touch-btn[data-active="true"] {
   transform: scale(0.95);
+}
+.pm-orig-hud:not([data-pm-art-recipe]) .pm-orig-touch-btn[data-active="true"] {
   filter: brightness(1.12);
+}
+.pm-orig-hud[data-pm-art-recipe] .pm-orig-touch-btn[data-active="true"] {
+  border-color: var(--pm-hud-focus);
 }
 .pm-orig-hud[data-reduced-motion="true"] .pm-orig-btn-primary:active,
 .pm-orig-hud[data-reduced-motion="true"] .pm-orig-touch-btn[data-active="true"] {
@@ -980,13 +986,15 @@ export function createOriginalThreeGame<
   const sceneId = parseUrlSceneId(search, options.defaultSceneId ?? "main");
   const initialDoc =
     options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
+  const initialOverrides = extractInitialEntityOverrides(initialDoc);
   const scaffoldRecipe = coerceBoundArtRecipe(options.artRecipe);
-  const persistedRecipe = initialDoc?.artRecipeId ? coerceBoundArtRecipe(initialDoc.artRecipeId) : null;
-  const baseArtRecipe: BoundArtRecipe | null =
-    persistedRecipe && (!scaffoldRecipe || persistedRecipe.family !== scaffoldRecipe.family)
-      ? persistedRecipe
-      : (scaffoldRecipe ?? persistedRecipe);
-  let activeArtRecipe: BoundArtRecipe | null = baseArtRecipe;
+  const declaredRecipeId = typeof initialDoc?.artRecipeId === "string" ? initialDoc.artRecipeId.trim() : undefined;
+  const declaredRecipe = coerceBoundArtRecipe(declaredRecipeId);
+  const savedEntityRecipeId = initialOverrides.get(LIVE_ART_RECIPE_OBJECT_ID)?.artRecipeId;
+  const savedRecipeId = declaredRecipe || declaredRecipeId === "original" ? declaredRecipeId : savedEntityRecipeId;
+  const persistedRecipe = scaffoldRecipe ? coerceBoundArtRecipe(savedRecipeId) : declaredRecipe;
+  const baseArtRecipe = scaffoldRecipe ?? persistedRecipe;
+  let activeArtRecipe = persistedRecipe?.family === scaffoldRecipe?.family ? baseArtRecipe : persistedRecipe ?? scaffoldRecipe;
   if (initialDoc && (initialDoc.artRecipeId !== undefined || initialDoc.assetSlots?.length)) {
     options.runtimeSession?.hydratePersistedPresentation(initialDoc);
   }
@@ -1002,16 +1010,16 @@ export function createOriginalThreeGame<
   const container = options.shellOptions?.container === undefined
     ? options.container ?? null
     : options.shellOptions.container;
-  // Priority: saved live recipe (editableDocument.artRecipeId) > explicit shellOptions > look-spec.json > scaffold art-recipe.json.
-  const scaffoldWorldDefaults =
-    scaffoldRecipe && options.lookSpec == null
-      ? resolveShellOptionsFromArtRecipe(scaffoldRecipe)
-      : {};
+  const lookSpec = options.shellOptions?.lookSpec === undefined ? options.lookSpec : options.shellOptions.lookSpec;
+  const bindStarterLiveRecipe = Boolean(scaffoldRecipe && !options.runtimeSession);
   const shell = createThreeGameShell({
-    ...scaffoldWorldDefaults,
     ...(options.lookSpec !== undefined ? { lookSpec: options.lookSpec } : {}),
     ...(options.shellOptions ?? {}),
-    ...(persistedRecipe ? resolveShellOptionsFromArtRecipe(persistedRecipe) : {}),
+    ...(scaffoldRecipe && lookSpec == null ? {
+      world: { ...resolveShellOptionsFromArtRecipe(scaffoldRecipe), ...options.shellOptions?.world },
+    } : {}),
+    // Starter live edits start over the authored world so "original" can restore it after reopening.
+    ...(!bindStarterLiveRecipe && persistedRecipe ? resolveShellOptionsFromArtRecipe(persistedRecipe) : {}),
     container,
     auditOriginalGeometry: true,
   });
@@ -1020,7 +1028,8 @@ export function createOriginalThreeGame<
   const hasExplicitCamera = Boolean(
     options.shellOptions?.camera ||
     options.shellOptions?.cameraPosition ||
-    options.shellOptions?.cameraLookAt,
+    options.shellOptions?.cameraLookAt ||
+    options.shellOptions?.fov !== undefined,
   );
   const readViewportDims = (): { width: number; height: number } => ({
     width:
@@ -1042,13 +1051,10 @@ export function createOriginalThreeGame<
         720,
       ),
   });
-  const prefersReducedMotion =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  const effectiveReducedMotion = () => Boolean(tuningValues.reducedMotion) || prefersReducedMotion;
+  const motionPreference = typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined;
+  const effectiveReducedMotion = () => Boolean(tuningValues.reducedMotion ?? options.shellOptions?.reducedMotion) || Boolean(motionPreference?.matches);
   const starterCameraStager: CraftCameraStagerHandle | null =
-    activeArtRecipe && !hasExplicitCamera
+    scaffoldRecipe && activeArtRecipe && !hasExplicitCamera
       ? createStarterCameraStager(activeArtRecipe, {
           initialShot: "opening",
           viewport: readViewportDims(),
@@ -1058,18 +1064,27 @@ export function createOriginalThreeGame<
   let cameraOwnedByStarter = Boolean(starterCameraStager);
   let hasAppliedStarterCamera = false;
   const lastStarterCamPos = new THREE.Vector3();
+  const lastStarterCamRotation = new THREE.Quaternion();
+  let lastStarterCamFov = shell.camera.fov;
   let currentFocalObject: THREE.Object3D | null = null;
   let focalCraftFinish: CraftObjectFinishHandle | null = null;
 
+  const checkStarterCameraOwnership = (): boolean => {
+    if (hasAppliedStarterCamera && (
+      shell.camera.position.distanceToSquared(lastStarterCamPos) > 1e-3 ||
+      shell.camera.quaternion.angleTo(lastStarterCamRotation) > 1e-3 ||
+      Math.abs(shell.camera.fov - lastStarterCamFov) > 1e-3
+    )) cameraOwnedByStarter = false;
+    return cameraOwnedByStarter;
+  };
+
   const syncStarterCamera = (dt = 0): void => {
-    if (!starterCameraStager || !cameraOwnedByStarter) return;
-    if (hasAppliedStarterCamera && shell.camera.position.distanceToSquared(lastStarterCamPos) > 1e-3) {
-      cameraOwnedByStarter = false;
-      return;
-    }
+    if (!starterCameraStager || !checkStarterCameraOwnership()) return;
     const pose = dt > 0 ? starterCameraStager.step(dt) : starterCameraStager.evaluatePose();
     starterCameraStager.applyToCamera(shell.camera, pose);
     lastStarterCamPos.copy(shell.camera.position);
+    lastStarterCamRotation.copy(shell.camera.quaternion);
+    lastStarterCamFov = shell.camera.fov;
     hasAppliedStarterCamera = true;
   };
   if (cameraOwnedByStarter) {
@@ -1091,6 +1106,7 @@ export function createOriginalThreeGame<
   let outcomeDetail: OriginalGameOutcomeDetail | null = null;
   const pushedEvents: string[] = [];
   const entityPropOverrides = new Map<string, Record<string, RuntimeEditablePropValue>>();
+  const pendingEntityOverrides = new Map<string, Record<string, RuntimeEditablePropValue>>();
   let lastAppliedRevision = 0;
   const cameraEntityId = options.cameraEntityId?.trim() || "main-camera";
   const autoExposeEditableProps = options.autoExposeObjectEditableProps !== false;
@@ -1102,7 +1118,7 @@ export function createOriginalThreeGame<
       ? options.starterAudio
       : typeof options.starterAudio === "object" && options.starterAudio !== null
         ? options.starterAudio.enabled !== false
-        : Boolean(activeArtRecipe) && typeof options.audioTelemetry !== "function";
+        : Boolean(scaffoldRecipe) && typeof options.audioTelemetry !== "function";
   const starterAudio: StarterEventAudioHandle | null = starterAudioEnabled
     ? createStarterEventAudio({
         recipe: activeArtRecipe,
@@ -1120,6 +1136,13 @@ export function createOriginalThreeGame<
   let terminalAudioFired = false;
   let unsubRuntimeSessionEffects: (() => void) | undefined;
 
+  const triggerTouchActionAudio = (actionId: string): void => {
+    if (!starterAudio || starterAudio.hasExternalTrack(actionId)) return;
+    if (resolveStarterAudioCue(actionId, activeArtRecipe)) starterAudio.triggerEvent(actionId);
+    else if (!firstActionAudioFired) starterAudio.triggerEvent("first_action");
+    firstActionAudioFired = true;
+  };
+
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
   const mobileTouchActions = new Map<string, Map<number, RuntimeInputActionFrameEvent>>();
@@ -1135,13 +1158,7 @@ export function createOriginalThreeGame<
     if (active === currentlyActive) return;
     if (active) {
       activeTouchActions.add(actionId);
-      if (starterAudio) {
-        const played = starterAudio.triggerEvent(actionId);
-        if (!played && !firstActionAudioFired) {
-          starterAudio.triggerEvent("first_action");
-        }
-        firstActionAudioFired = true;
-      }
+      triggerTouchActionAudio(actionId);
     } else {
       activeTouchActions.delete(actionId);
     }
@@ -1177,7 +1194,7 @@ export function createOriginalThreeGame<
 
   const unlockAudio = (): AudioContext | null => {
     if (disposed) return audioContext;
-    if (!audioContext) {
+    if (!audioContext || audioContext.state === "closed") {
       const g = globalThis as unknown as {
         AudioContext?: new () => AudioContext;
         webkitAudioContext?: new () => AudioContext;
@@ -1299,12 +1316,7 @@ export function createOriginalThreeGame<
           if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
         }
       }
-      if (changedKeys.includes("reducedMotion")) {
-        const reduced = effectiveReducedMotion();
-        shell.setReducedMotion(reduced);
-        starterCameraStager?.setReducedMotion(reduced);
-        if (hudRoot) hudRoot.setAttribute("data-reduced-motion", String(reduced));
-      }
+      if (scaffoldRecipe && changedKeys.includes("reducedMotion")) syncReducedMotion();
       options.onTuningChange?.(getTuning(), changedKeys);
     }
     return getTuning();
@@ -1320,27 +1332,23 @@ export function createOriginalThreeGame<
     focalCraftFinish = null;
     currentFocalObject = hero;
     shell.setFocalObject(hero, focalOpts);
-    if (hero && activeArtRecipe) {
+    if (hero && scaffoldRecipe && activeArtRecipe) {
       focalCraftFinish = applyStarterFocusMaterialTuning(hero, activeArtRecipe, {
         scene: shell.scene,
         quality: starterCraftQuality,
         seed,
       });
     }
-    if (hero && starterCameraStager && cameraOwnedByStarter) {
-      if (hasAppliedStarterCamera && shell.camera.position.distanceToSquared(lastStarterCamPos) > 1e-3) {
-        cameraOwnedByStarter = false;
-      } else {
-        computeVisibleObjectBounds(hero, focalBoundsBox);
-        if (!focalBoundsBox.isEmpty()) {
-          focalBoundsBox.getBoundingSphere(focalBoundsSphere);
-          if (Number.isFinite(focalBoundsSphere.radius) && focalBoundsSphere.radius > 0) {
-            starterCameraStager.setAnchor({
-              position: [focalBoundsSphere.center.x, focalBoundsSphere.center.y, focalBoundsSphere.center.z],
-              subjectRadius: Math.max(0.55, Math.min(3.2, focalBoundsSphere.radius)),
-            });
-            syncStarterCamera(0);
-          }
+    if (hero && starterCameraStager && checkStarterCameraOwnership()) {
+      computeVisibleObjectBounds(hero, focalBoundsBox);
+      if (!focalBoundsBox.isEmpty()) {
+        focalBoundsBox.getBoundingSphere(focalBoundsSphere);
+        if (Number.isFinite(focalBoundsSphere.radius) && focalBoundsSphere.radius > 0) {
+          starterCameraStager.setAnchor({
+            position: [focalBoundsSphere.center.x, focalBoundsSphere.center.y, focalBoundsSphere.center.z],
+            subjectRadius: Math.max(0.55, Math.min(3.2, focalBoundsSphere.radius)),
+          });
+          syncStarterCamera(0);
         }
       }
     }
@@ -1358,8 +1366,15 @@ export function createOriginalThreeGame<
   let outcomeSummaryEl: HTMLParagraphElement | null = null;
   let touchBarEl: HTMLDivElement | null = null;
 
+  const syncReducedMotion = (): void => {
+    const reduced = effectiveReducedMotion();
+    shell.setReducedMotion(reduced);
+    starterCameraStager?.setReducedMotion(reduced);
+    hudRoot?.setAttribute("data-reduced-motion", String(reduced));
+  };
+
   const syncStarterHudTheme = (): void => {
-    if (!hudRoot || !activeArtRecipe) return;
+    if (!hudRoot || !scaffoldRecipe || !activeArtRecipe) return;
     applyStarterHudTheme(hudRoot, resolveStarterHudStyle(activeArtRecipe));
     hudRoot.setAttribute("data-reduced-motion", String(effectiveReducedMotion()));
   };
@@ -1789,12 +1804,14 @@ export function createOriginalThreeGame<
           ...extracted.props,
           ...(desc.props ?? {}),
           ...(entityPropOverrides.get(objectId) ?? {}),
+          ...(pendingEntityOverrides.get(objectId) ?? {}),
         };
-      } else if (desc.editableProps || desc.props || entityPropOverrides.has(objectId)) {
+      } else if (desc.editableProps || desc.props || entityPropOverrides.has(objectId) || pendingEntityOverrides.has(objectId)) {
         editableProps = desc.editableProps ? mergeEditablePropSpecs(desc.editableProps, []) : undefined;
         props = {
           ...(desc.props ?? {}),
           ...(entityPropOverrides.get(objectId) ?? {}),
+          ...(pendingEntityOverrides.get(objectId) ?? {}),
         };
       }
 
@@ -1952,14 +1969,22 @@ export function createOriginalThreeGame<
       lastAppliedRevision = outcome.ack.appliedRevision;
       Object.assign(clean, outcome.ack.appliedProps);
     }
-    const prevOverrides = entityPropOverrides.get(entityId) ?? {};
+    const overrides = applyPolicy === "live" ? entityPropOverrides : pendingEntityOverrides;
+    const prevOverrides = overrides.get(entityId) ?? {};
     const nextOverrides: Record<string, RuntimeEditablePropValue> = { ...prevOverrides, ...clean };
-    entityPropOverrides.set(entityId, nextOverrides);
+    overrides.set(entityId, nextOverrides);
+    const recipeBinding = matchedEntry?.desc === liveArtRecipe?.descriptor ? liveArtRecipe : null;
+    const switchesRecipe = recipeBinding && recipeBinding.getCurrentId() !== clean.artRecipeId;
 
     // Apply live directly to 3D scene / camera without restarting the active run!
     if (applyPolicy === "live") {
-      if (matchedEntry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) {
-        liveArtRecipe.apply(clean.artRecipeId);
+      const pending = pendingEntityOverrides.get(entityId);
+      if (pending) {
+        for (const key of appliedKeys) delete pending[key];
+        if (Object.keys(pending).length === 0) pendingEntityOverrides.delete(entityId);
+      }
+      if (recipeBinding) {
+        if (switchesRecipe) recipeBinding.apply(clean.artRecipeId);
       } else if (isSyntheticCamera || targetProjected.kind === "camera") {
         cameraOwnedByStarter = false;
         applyCameraEditablePatch(shell.camera, clean);
@@ -1994,6 +2019,18 @@ export function createOriginalThreeGame<
     }
 
     if (applyPolicy === "live") {
+      if (switchesRecipe && scaffoldRecipe) {
+        const objects = options.getState?.(ctx)?.objects ?? [];
+        for (const { objectId, object3d } of objects) {
+          const override = entityPropOverrides.get(objectId);
+          if (!object3d || !override) continue;
+          const materialPatch: Record<string, RuntimeEditablePropValue> = {};
+          for (const key of ["color", "roughness", "metalness", "opacity", "emissive"]) {
+            if (Object.hasOwn(override, key)) materialPatch[key] = override[key]!;
+          }
+          applyObject3dEditablePatch(object3d, materialPatch);
+        }
+      }
       options.onFrame?.(ctx, 0, frameElapsed);
       shell.render(0);
     }
@@ -2004,6 +2041,7 @@ export function createOriginalThreeGame<
     const finalProps: Record<string, RuntimeEditablePropValue> = {
       ...(updatedTarget?.props ?? targetProjected.props ?? {}),
       ...(entityPropOverrides.get(entityId) ?? {}),
+      ...(pendingEntityOverrides.get(entityId) ?? {}),
     };
 
     return {
@@ -2277,12 +2315,15 @@ export function createOriginalThreeGame<
     }
   };
 
-  const applyPersistedOverridesToScene = (skipWorldArtRecipe = false): void => {
+  const applyPersistedOverridesToScene = (): void => {
     if (entityPropOverrides.size === 0) return;
     const currentEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
-    for (const [entityId, rawPatch] of entityPropOverrides) {
+    const overrides = [...entityPropOverrides];
+    // Apply the world style first so authored object edits retain their priority.
+    const worldIndex = overrides.findIndex(([id]) => id === LIVE_ART_RECIPE_OBJECT_ID);
+    if (worldIndex > 0) overrides.unshift(overrides.splice(worldIndex, 1)[0]!);
+    for (const [entityId, rawPatch] of overrides) {
       const entry = currentEntries.find((item) => item.projected.objectId === entityId);
-      if (skipWorldArtRecipe && entry?.desc === liveArtRecipe?.descriptor) continue;
       const isCam = entityId === cameraEntityId || entry?.projected.kind === "camera";
       if (!isCam && !entry) continue;
       const targetProjected = isCam ? (entry?.projected ?? buildCameraProjectionObject()) : entry!.projected;
@@ -2290,8 +2331,9 @@ export function createOriginalThreeGame<
       const sanitized = sanitizeRuntimePropPatch(rawPatch, specs).clean;
       entityPropOverrides.set(entityId, { ...sanitized });
       if (Object.keys(sanitized).length === 0) continue;
-      if (entry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) liveArtRecipe.apply(sanitized.artRecipeId);
-      else if (isCam) {
+      if (entry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) {
+        if (liveArtRecipe.getCurrentId() !== sanitized.artRecipeId) liveArtRecipe.apply(sanitized.artRecipeId);
+      } else if (isCam) {
         cameraOwnedByStarter = false;
         applyCameraEditablePatch(shell.camera, sanitized);
       } else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
@@ -2338,8 +2380,13 @@ export function createOriginalThreeGame<
       const value = options.runtimeSession.getParam(key);
       if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
     }
+    if (scaffoldRecipe) syncReducedMotion();
     options.onReset?.(ctx, seed);
     // Reapply declared overrides after reset; queued patches must not affect the old run.
+    for (const [id, patch] of pendingEntityOverrides) {
+      entityPropOverrides.set(id, { ...entityPropOverrides.get(id), ...patch });
+    }
+    pendingEntityOverrides.clear();
     applyPersistedOverridesToScene();
     if (autoPlay && phase === "playing") {
       options.onStart?.(ctx);
@@ -2437,13 +2484,7 @@ export function createOriginalThreeGame<
         if (previous) previous.set(pointerId, frame);
         else {
           mobileTouchActions.set(id, new Map([[pointerId, frame]]));
-          if (starterAudio && phase === "playing") {
-            const played = starterAudio.triggerEvent(id);
-            if (!played && !firstActionAudioFired) {
-              starterAudio.triggerEvent("first_action");
-            }
-            firstActionAudioFired = true;
-          }
+          if (phase === "playing") triggerTouchActionAudio(id);
           options.onTouchAction?.(id, true);
         }
         pressedThisTick.add(id);
@@ -2601,6 +2642,9 @@ export function createOriginalThreeGame<
     get tuning() {
       return getTuning();
     },
+    get reducedMotion() {
+      return effectiveReducedMotion();
+    },
     get audioContext() {
       return audioContext;
     },
@@ -2738,6 +2782,11 @@ export function createOriginalThreeGame<
   try {
     hookHost.__PRESSMAKE__ = installedHook;
     mountHud();
+    if (scaffoldRecipe) {
+      syncReducedMotion();
+      motionPreference?.addEventListener?.("change", syncReducedMotion);
+      domCleanups.push(() => motionPreference?.removeEventListener?.("change", syncReducedMotion));
+    }
     domCleanups.push(mountCleanCoverBridge({
       container,
       getHudRoot: () => customUiSurfaceRoot ?? options.uiSurface?.getRootElement?.() ?? hudRoot,
@@ -2759,7 +2808,7 @@ export function createOriginalThreeGame<
     options.onInit?.(ctx);
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
-    if ((options.lookSpec || scaffoldRecipe) && !options.runtimeSession) {
+    if ((lookSpec || scaffoldRecipe) && !options.runtimeSession) {
       liveArtRecipe = bindSceneLiveArtRecipe({
         scene: shell.scene,
         world: shell.world,
@@ -2767,7 +2816,9 @@ export function createOriginalThreeGame<
         fogMode: "exp2",
         exactWorldRigIntensities: true,
         onApply: (nextRecipe) => {
-          activeArtRecipe = nextRecipe ?? baseArtRecipe;
+          const next = nextRecipe?.family === scaffoldRecipe?.family ? baseArtRecipe : nextRecipe ?? baseArtRecipe;
+          if (next?.family === activeArtRecipe?.family) return;
+          activeArtRecipe = next;
           syncStarterHudTheme();
           if (activeArtRecipe) {
             starterCameraStager?.setRecipe(activeArtRecipe);
@@ -2779,14 +2830,18 @@ export function createOriginalThreeGame<
                 quality: starterCraftQuality,
                 seed,
               });
-              applyPersistedOverridesToScene(true);
             }
           }
         },
       });
     }
     // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
-    const initialOverrides = extractInitialEntityOverrides(initialDoc);
+    if (bindStarterLiveRecipe && (persistedRecipe || savedRecipeId === "original")) {
+      const id = persistedRecipe?.family ?? "original";
+      if (savedEntityRecipeId !== undefined || id !== scaffoldRecipe?.family) {
+        initialOverrides.set(LIVE_ART_RECIPE_OBJECT_ID, { artRecipeId: id });
+      }
+    }
     for (const [entityId, patch] of initialOverrides) {
       entityPropOverrides.set(entityId, { ...(entityPropOverrides.get(entityId) ?? {}), ...patch });
     }

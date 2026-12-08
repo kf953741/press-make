@@ -1,28 +1,24 @@
 ---
 name: three-3d-creator
-description: Three.js packs, ArtRecipe craft, RuntimeSession, offline assets, live edits & verification.
+description: Three.js ArtRecipe, RuntimeSession, offline assets, live edits and verification.
 ---
 
 # Three.js 3D Creator
 
 ## 0. 60-Second Live-Growth Cadence
-Aim for playable `src/main.ts` in ~60s before waiting on slow 3D/audio jobs (`references/live-growth-workflow.md`):
-1. **Graybox (`亮屏骨架`)**: lit ground, camera, playable placeholder hero, HUD.
-2. **Core Loop (`核心玩法`)**: enemies, hits, score/HP, reset.
-3. **Hot-Swap (`换上3D角色`)**: `waitSeconds: 0` → `resume_media` `.glb`/textures.
-4. **VFX/Audio (`接入特效音效`)** → **5. Playtest Seal (`成品打磨`)**.
+Make `src/main.ts` playable in ~60s. Start with lit ground, camera, hero and HUD, then wire action, score/HP and reset. Adopt `.glb`/textures via `waitSeconds: 0` → `resume_media`, add VFX/audio and playtest. See `references/live-growth-workflow.md`.
 
 ## 1. Imports (offline only)
 Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/reactive-water`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
 
 ## 2. ArtRecipe, Capabilities & RuntimeSession
-- **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`. Preserve the static `import artRecipe from "./art-recipe.json"` entrypoint when scaffolded; never fetch external assets or copy clockwork gear gameplay into unrelated originals.
-- **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`; **Craft**: `createCraftMaterial`, `createCraftSkyBackdrop`, `createCraftCameraStager`, `createCraftJuiceController`, `createStarterCraftStageMaterials`, `resolveStarterHudStyle`, `createStarterEventAudio`.
+- **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`. Preserve the scaffold's static recipe import and keep gameplay original and offline.
+- **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`. Use `/craft` for materials, sky, camera and event audio.
 
 Load the declared document and behavior modules into `RuntimeSession`. Step at 60 Hz, interpolate with `present`, and include the project epoch and expected document revision in `applyEditCommand`. See the clockwork example in `references/three-runtime-api.md`.
 
 ## 3. LookSpec, `onFixedStep` / `onReset` & Schemas
-Pass `lookSpec` and `artRecipe` (`./art-recipe.json`) to `createOriginalThreeGame` to reuse its WCAG-safe HUD, safe-frame camera, and event audio hooks instead of rebuilding HUD chrome; run sim in `onFixedStep(ctx, dt)`, reset in `onReset(ctx, seed)`, render only in `onFrame(ctx, dt)`.
+Pass `lookSpec` and scaffolded `artRecipe` (`./art-recipe.json`) to `createOriginalThreeGame` for its accessible HUD, camera and audio. Simulate in `onFixedStep(ctx, dt)`, reset in `onReset(ctx, seed)` and render in `onFrame(ctx, dt)`.
 
 ```ts
 import { BoxGeometry, Group, Mesh, type AnimationClip } from "three";
@@ -64,7 +60,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 ## 4. Assets, Batching, Clean Cover & Verification
 - `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"` → A-pose + local 22-joint/10-clip rig) → `resume_media` → `process_3d_actor` (`autoRig: true`).
 - Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
-- **3D Audio** — Choose per capability: generate configured BGM/SFX via `pressmake_audio` + `resume_media` into `assets/audio/` and wire `createThreeAudioBridge` (with `configuredAudioTracks` / `audioTelemetry`); for missing tracks, keep `createOriginalThreeGame`'s real gameplay event hooks (`ctx.triggerAudioEvent("first_action"|"action"|"success"|"failure")`, `ctx.pushEvent`, `setPhase`) so procedural synth fills gaps cleanly and honors mute/reset. See `references/combat-and-telemetry.md`.
+- **3D Audio** — Generate BGM/SFX via `pressmake_audio` + `resume_media` into `assets/audio/`. Wire `createThreeAudioBridge` and telemetry. For starter cue fallback, set `starterAudio: true` when supplying `audioTelemetry`, declare `configuredAudioTracks` and call `ctx.triggerAudioEvent` on gameplay. See `references/combat-and-telemetry.md`.
 - **Skill / Combat GPU VFX (3-Tier Workflow)**: Always use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` (or `/vfx-presets`) instead of hand-coded particle spheres.
   1. *Tier 1 — Standard hits/spells*: Reuse the 26 built-in presets + 10 one-click palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` default for sunlit scenes; `"dark"` for night/noir/space).
   2. *Tier 2 — Signature genre ultimates* (wuxia ink, sakura cyclone, sci-fi plasma, racing boost, anime bursts): Call `pressmake_asset` (`action: "create_vfx_recipe"`) to sanitize & save `src/vfx/<slug>.vfx.json` (prefer `basePreset` remix with custom `palette`/`scale`/appended layers, or compact multi-layer original with `paths` + `ribbon`/`mesh`/`particles`), statically import (`import slashVfx from "./vfx/<slug>.vfx.json"`), and register via `vfx.registerRecipe(slashVfx)` before `vfx.spawn("<slug>", ...)`. See `references/custom-vfx-authoring.md`.

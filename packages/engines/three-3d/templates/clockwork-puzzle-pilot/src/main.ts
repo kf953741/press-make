@@ -251,6 +251,10 @@ function bootClockworkPilot(): void {
   const resultDetailEl = byId<HTMLElement>("result-detail");
   const btnRestart = byId<HTMLButtonElement>("btn-restart");
   const unavailableEl = byId<HTMLElement>("unavailable");
+  const feedback = document.createElement("div");
+  feedback.className = "game-feedback";
+  shellEl.insertBefore(feedback, statusBannerEl);
+  feedback.append(statusBannerEl, controlBarEl);
 
   document.title = GAME_TITLE;
   shellEl.dataset.preset = PRESET.presetId;
@@ -266,13 +270,16 @@ function bootClockworkPilot(): void {
 
   // Resolve bound ArtRecipe (saved live choice in editable-document takes precedence over scaffold art-recipe.json).
   const embeddedDoc = readInitialEditableDocument();
+  const initialOverrides = extractInitialEntityOverrides(embeddedDoc ?? editableDocData);
   const scaffoldArtRecipe =
     coerceBoundArtRecipe(artRecipeData) ?? coerceBoundArtRecipe("tactile-clockwork-diorama")!;
-  const persistedArtRecipeId =
-    typeof embeddedDoc?.artRecipeId === "string" ? embeddedDoc.artRecipeId.trim() : "";
+  const declaredRecipeId = typeof embeddedDoc?.artRecipeId === "string" ? embeddedDoc.artRecipeId.trim() : undefined;
+  const persistedArtRecipe = declaredRecipeId === "original"
+    ? null
+    : coerceBoundArtRecipe(declaredRecipeId) ?? coerceBoundArtRecipe(initialOverrides.get("world-art-recipe")?.artRecipeId);
   const activeArtRecipe =
-    persistedArtRecipeId && persistedArtRecipeId !== scaffoldArtRecipe.family
-      ? (coerceBoundArtRecipe(persistedArtRecipeId) ?? scaffoldArtRecipe)
+    persistedArtRecipe && persistedArtRecipe.family !== scaffoldArtRecipe.family
+      ? persistedArtRecipe
       : scaffoldArtRecipe;
   const hudStyle = resolveStarterHudStyle(activeArtRecipe);
   applyStarterHudTheme(shellEl, hudStyle);
@@ -280,10 +287,7 @@ function bootClockworkPilot(): void {
   const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (themeColorMeta) themeColorMeta.content = hudStyle.pageBackgroundHex;
 
-  const osReducedMotion =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const motionPreference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 
   const lowCore =
     typeof navigator !== "undefined" &&
@@ -346,7 +350,7 @@ function bootClockworkPilot(): void {
     allowUndoRecovery: Boolean(configData.values.allowUndoRecovery ?? true),
     reducedMotion: Boolean(configData.values.reducedMotion ?? false),
   };
-  const isReducedMotion = () => tuning.reducedMotion || osReducedMotion;
+  const isReducedMotion = () => tuning.reducedMotion || Boolean(motionPreference?.matches);
   shellEl.setAttribute("data-reduced-motion", String(isReducedMotion()));
 
   // --- Audio Context Tap (real WebAudio AnalyserNode + zero-asset Craft Audio Synth) ---
@@ -840,7 +844,6 @@ function bootClockworkPilot(): void {
     embeddedDoc && Array.isArray(embeddedDoc.entities) && embeddedDoc.entities.length > 0
       ? embeddedDoc
       : editableDocData;
-  const initialOverrides = extractInitialEntityOverrides(embeddedDoc ?? editableDocData);
 
   const entityMap = new Map<string, ManagedEntityRecord>();
   const rawEntities = Array.isArray(editableDocData.entities) ? editableDocData.entities : [];
@@ -1022,13 +1025,14 @@ function bootClockworkPilot(): void {
     const projections = projectMechanism3DTransforms(PRESET.nodes, mech, tuning.hintGlowEnabled);
     const byId = new Map(projections.map((p) => [p.nodeId, p]));
 
-    const blend = immediateSnap || isReducedMotion() ? 1 : Math.min(1, animDt * 18);
+    const snapMotion = immediateSnap || isReducedMotion();
+    const blend = snapMotion ? 1 : Math.min(1, animDt * 18);
 
     for (const node of PRESET.nodes) {
       const rig = gearRigs.get(node.id);
       const proj = byId.get(node.id);
       if (!rig || !proj) continue;
-      if (immediateSnap) {
+      if (snapMotion) {
         rig.currentAngleRad = proj.rotationRad;
       } else {
         // Shortest-arc angular interpolation with crisp detent feel
@@ -1073,7 +1077,7 @@ function bootClockworkPilot(): void {
 
     // Preset-specific victory payoff animations
     const targetSolved = turn.outcome === "cleared" ? 1 : 0;
-    if (immediateSnap) {
+    if (snapMotion) {
       lidOpenProgress = targetSolved;
       clockRepairProgress = targetSolved;
       pendulumPhase = 0;
@@ -1244,9 +1248,7 @@ function bootClockworkPilot(): void {
     }
     if (typeof rawPatch.reducedMotion === "boolean") {
       tuning.reducedMotion = rawPatch.reducedMotion;
-      const reduced = isReducedMotion();
-      craftSuite.setReducedMotion(reduced);
-      shellEl.setAttribute("data-reduced-motion", String(reduced));
+      syncReducedMotion();
     }
     if (Object.keys(sessionPatch).length > 0) {
       session.applyEditCommand({
@@ -1549,25 +1551,34 @@ function bootClockworkPilot(): void {
   (window as unknown as { __PRESSMAKE__?: typeof pressmakeHook }).__PRESSMAKE__ = pressmakeHook;
 
   // --- Trusted Input Bindings (Keyboard, Mouse, Touch, Direct 3D Raycast) ---
+  const inputBindings = new AbortController();
+  const listenerOptions = { signal: inputBindings.signal };
+  function syncReducedMotion(): void {
+    const reduced = isReducedMotion();
+    craftSuite.setReducedMotion(reduced);
+    shellEl.setAttribute("data-reduced-motion", String(reduced));
+  }
+  motionPreference?.addEventListener("change", syncReducedMotion, listenerOptions);
+
   btnStart.addEventListener("click", (ev) => {
     unlockAudioFromTrustedInput(ev);
     resetRun(currentSeed, true);
-  });
+  }, listenerOptions);
 
   btnRestart.addEventListener("click", (ev) => {
     unlockAudioFromTrustedInput(ev);
     resetRun(currentSeed, true);
-  });
+  }, listenerOptions);
 
   btnHudRestart.addEventListener("click", (ev) => {
     unlockAudioFromTrustedInput(ev);
     resetRun(currentSeed, true);
-  });
+  }, listenerOptions);
 
   btnMute.addEventListener("click", (ev) => {
     unlockAudioFromTrustedInput(ev);
     setMuted(!muted);
-  });
+  }, listenerOptions);
 
   const bindActionButton = (button: HTMLButtonElement, actionId: string) => {
     let lastTouchMs = -Infinity;
@@ -1576,12 +1587,12 @@ function bootClockworkPilot(): void {
       unlockAudioFromTrustedInput(ev);
       ev.preventDefault();
       queueAction(actionId);
-    });
+    }, listenerOptions);
     button.addEventListener("click", (ev) => {
       if (performance.now() - lastTouchMs < 350) return;
       unlockAudioFromTrustedInput(ev);
       queueAction(actionId);
-    });
+    }, listenerOptions);
   };
   bindActionButton(btnGearA, "actuate:gear-a");
   bindActionButton(btnGearB, "actuate:gear-b");
@@ -1608,10 +1619,14 @@ function bootClockworkPilot(): void {
     if (target) {
       queueAction(`actuate:${target.nodeId}`);
     }
-  });
+  }, listenerOptions);
 
   window.addEventListener("keydown", (ev) => {
     if (ev.repeat) return;
+    if (ev.target instanceof Element && (
+      ev.target.closest("input, textarea, select, [contenteditable]") ||
+      ((ev.code === "Space" || ev.code === "Enter") && ev.target.closest("button"))
+    )) return;
     unlockAudioFromTrustedInput(ev);
     if (ev.code === "KeyM") {
       setMuted(!muted);
@@ -1650,7 +1665,7 @@ function bootClockworkPilot(): void {
       ev.preventDefault();
       queueAction("actuate_primary");
     }
-  });
+  }, listenerOptions);
 
   function handleResize(): void {
     const w = Math.max(320, rootEl.clientWidth || window.innerWidth || 1280);
@@ -1660,7 +1675,7 @@ function bootClockworkPilot(): void {
     syncCameraToViewport();
     renderer.render(scene, camera);
   }
-  window.addEventListener("resize", handleResize);
+  window.addEventListener("resize", handleResize, listenerOptions);
 
   const detachSceneProbe = attachPressMakeSceneProbe({
     renderer,
@@ -1702,38 +1717,41 @@ function bootClockworkPilot(): void {
   }
   rafId = requestAnimationFrame(animate);
 
-  window.addEventListener("pagehide", (ev) => {
+  const dispose = (ev: PageTransitionEvent) => {
     if (ev.persisted) return;
+    window.removeEventListener("pagehide", dispose);
+    inputBindings.abort();
     cancelAnimationFrame(rafId);
-    window.removeEventListener("resize", handleResize);
     detachSceneProbe();
     cleanupStageBridge();
-    try {
-      audioTapGain?.disconnect();
-      audioAnalyser?.disconnect();
-    } catch {
-      // Ignore disconnect errors during teardown
+    const hookHost = window as unknown as { __PRESSMAKE__?: typeof pressmakeHook };
+    if (hookHost.__PRESSMAKE__ === pressmakeHook) delete hookHost.__PRESSMAKE__;
+    for (const node of [audioTapGain, audioAnalyser]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Another output node may still need cleanup.
+      }
     }
     audioTapGain = null;
     audioAnalyser = null;
     ownedAudioCtx = null;
     craftSuite.dispose();
-    deskMat.dispose();
-    caseMaterial.dispose();
-    trimBrassMaterial.dispose();
-    feltBedMat.dispose();
-    shaftMat.dispose();
-    for (const rigItem of gearRigs.values()) {
-      rigItem.brassMaterial.dispose();
-      rigItem.haloMaterial.dispose();
-      rigItem.pointerMaterial.dispose();
-    }
-    gearGeoLarge.dispose();
-    gearGeoMid.dispose();
-    lockGeo.dispose();
+    const geometries = new Set<THREE.BufferGeometry>([gearGeoLarge, gearGeoMid, lockGeo]);
+    const materials = new Set<THREE.Material>();
+    dioramaRoot.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      geometries.add(mesh.geometry);
+      for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) materials.add(material);
+    });
+    for (const geometry of geometries) geometry.dispose();
+    for (const material of materials) material.dispose();
     clockFaceTex?.dispose();
+    keyLight.shadow.dispose();
     renderer.dispose();
-  });
+  };
+  window.addEventListener("pagehide", dispose);
 }
 
 bootClockworkPilot();

@@ -1,5 +1,6 @@
 :root {
   color-scheme: light dark;
+  --clockwork-controls-bottom: max(18px, env(safe-area-inset-bottom));
   --pm-hud-font-display: "Cormorant Garamond", Georgia, "Songti SC", "STSong", serif;
   --pm-hud-font-body: "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --pm-hud-font-numeric: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -254,14 +255,23 @@ button:focus-visible {
 }
 
 .primary-btn:hover {
-  filter: brightness(1.05);
+  border-color: var(--pm-hud-focus);
+}
+
+.game-feedback {
+  position: absolute;
+  bottom: var(--clockwork-controls-bottom);
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  pointer-events: none;
+  z-index: 5;
 }
 
 .status-banner {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: calc(max(18px, env(safe-area-inset-bottom)) + 84px);
   max-width: calc(100% - 28px);
   padding: 8px 14px;
   border-radius: 999px;
@@ -276,7 +286,6 @@ button:focus-visible {
   text-overflow: ellipsis;
   pointer-events: none;
   box-shadow: var(--pm-hud-shadow);
-  z-index: 5;
 }
 
 .status-banner.is-jammed {
@@ -292,16 +301,12 @@ button:focus-visible {
 }
 
 .control-bar {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: max(18px, env(safe-area-inset-bottom));
   display: flex;
   align-items: stretch;
   justify-content: center;
   gap: 12px;
   width: min(420px, calc(100% - 24px));
-  z-index: 5;
+  pointer-events: auto;
 }
 
 .action-btn {
@@ -345,7 +350,7 @@ button:focus-visible {
 }
 
 .action-btn.is-cooldown {
-  opacity: 0.72;
+  border-bottom-style: dashed;
 }
 
 .btn-title {
@@ -376,6 +381,10 @@ button:focus-visible {
 }
 
 @media (max-width: 560px) {
+  :root {
+    --clockwork-controls-bottom: max(96px, calc(env(safe-area-inset-bottom) + 84px));
+  }
+
   .game-shell[data-phase="playing"] .brand-badge {
     display: none;
   }
@@ -399,13 +408,11 @@ button:focus-visible {
   }
 
   .control-bar {
-    bottom: max(96px, calc(env(safe-area-inset-bottom) + 84px));
     gap: 10px;
     width: min(350px, calc(100% - 20px));
   }
 
   .status-banner {
-    bottom: max(168px, calc(env(safe-area-inset-bottom) + 156px));
     font-size: 12px;
   }
 

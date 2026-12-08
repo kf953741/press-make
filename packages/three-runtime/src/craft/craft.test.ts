@@ -721,6 +721,25 @@ export const bundleSmoke = {
     expect(resolvedAdv.contrastReport.accentOnSurface).toBeGreaterThanOrEqual(4.5);
     expect(resolvedAdv.contrastReport.accentInkOnButton).toBeGreaterThanOrEqual(4.5);
     expect(computeWcagContrastRatio(ensureWcagContrastColor("#808080", "#828282", 4.5), "#828282")).toBeGreaterThanOrEqual(4.5);
+    expect(computeWcagContrastRatio("#808080", "#000000", 0.1)).toBe(1);
+    expect(computeWcagContrastRatio(ensureWcagContrastColor("#808080", "#777777"), "#777777")).toBeGreaterThanOrEqual(4.5);
+
+    const adversarialColors = ["#000000", "#777777", "#9d9d9d", "#ffffff", "#ff00ff", "#00aa00", "#0000ff"];
+    for (const hudSurface of adversarialColors) {
+      for (const primary of adversarialColors) {
+        const style = resolveStarterHudStyle({
+          ...adversarial,
+          palette: { ...adversarial.palette, hudSurface, primary, secondary: "#ffffff", shadowTint: "#000000" },
+        });
+        for (const stop of style.surfaceElevatedCss.matchAll(/rgba\((\d+), (\d+), (\d+), ([\d.]+)\)/g)) {
+          const [, r, g, b, alpha] = stop;
+          const background = "#" + [r, g, b].map((channel) => Number(channel).toString(16).padStart(2, "0")).join("");
+          for (const foreground of [style.inkHex, style.inkMutedHex, style.accentHex]) {
+            expect(computeWcagContrastRatio(foreground, background, Number(alpha))).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      }
+    }
 
     // applyStarterHudTheme supports both real DOM style.setProperty and plain Record style mocks
     const attrsA = new Map<string, string>();
@@ -791,6 +810,23 @@ export const bundleSmoke = {
     optOutMesh.userData.pmIgnoreArtRecipe = true;
     expect(applyStarterFocusMaterialTuning(optOutMesh, "sunlit-craft-ceramic")).toBeNull();
 
+    const texturedMaterial = texturedMesh.material;
+    const optOutMaterial = optOutMesh.material;
+    const optOutGroup = new THREE.Group();
+    optOutGroup.userData.pmIgnoreArtRecipe = true;
+    const optedOutChild = new THREE.Mesh(optOutMesh.geometry, optOutMaterial);
+    optOutGroup.add(optedOutChild);
+    const mixedFocus = new THREE.Group().add(plainMesh, texturedMesh, optOutMesh, optOutGroup);
+    const mixedFinish = applyStarterFocusMaterialTuning(mixedFocus, "kinetic-arcade-coastal");
+    expect(mixedFinish?.outline?.outlines).toHaveLength(1);
+    expect(plainMesh.material).not.toBe(plainOrigMat);
+    expect(texturedMesh.material).toBe(texturedMaterial);
+    expect(optOutMesh.material).toBe(optOutMaterial);
+    expect(optedOutChild.material).toBe(optOutMaterial);
+    mixedFinish?.dispose();
+    expect(plainMesh.children).toHaveLength(0);
+    expect(plainMesh.material).toBe(plainOrigMat);
+
     // Starter camera stager wrapper frames portrait & desktop cleanly
     const stager = createStarterCameraStager("sunlit-craft-ceramic", {
       viewport: { width: 390, height: 844 },
@@ -826,7 +862,7 @@ export const bundleSmoke = {
     expect(resolveStarterAudioCue("hazard_failed", "sunlit-craft-ceramic")?.cue).toBe("error_jam_buzz");
 
     const mock = createMockAudioContext("suspended");
-    let analyserPeak = 0.42;
+    const analyserPeak = 0.42;
     let analyserDisconnected = false;
     const createAnalyser = vi.fn(() => ({
       fftSize: 0,
@@ -852,6 +888,7 @@ export const bundleSmoke = {
     audio.unlock();
     expect(mock.ctx.resume).toHaveBeenCalledTimes(1);
     expect(createAnalyser).toHaveBeenCalledTimes(1);
+    expect(createAnalyser.mock.results[0]!.value.fftSize).toBe(2048);
 
     // Action triggers synthesized cue and reports live waveform peak + delta
     expect(audio.triggerEvent("action")).toBe(true);
@@ -861,6 +898,8 @@ export const bundleSmoke = {
     expect(afterAction.audioCueCount).toBe(1);
     expect(afterAction.audioOutputPeak).toBeCloseTo(0.42, 4);
     expect(afterAction.audioPeakDelta).toBeCloseTo(0.42, 4);
+    expect(audio.triggerEvent("action")).toBe(false);
+    expect(audio.getAudioTelemetry().audioCueCount).toBe(1);
 
     // External configured track suppresses synthesized fallback for that event
     expect(audio.hasExternalTrack("success")).toBe(true);
@@ -882,14 +921,13 @@ export const bundleSmoke = {
     expect(mutedSnap.audioPeakDelta).toBe(0);
     expect(mutedSnap.audioCueCount).toBe(2);
 
-    // Unmute + reset clears voices, cueCount, and peak delta with zero duplicate cues
-    analyserPeak = 0;
+    // Reset starts with a quiet run even while the analyser still holds samples from the old run.
     audio.setMuted(false);
     audio.reset(2026);
     expect(audio.getStats().activeVoiceCount).toBe(0);
     expect(audio.getAudioTelemetry().audioCueCount).toBe(0);
     expect(audio.getAudioTelemetry().audioPeakDelta).toBe(0);
-    analyserPeak = 0.42;
+    expect(audio.getAudioTelemetry().audioOutputPeak).toBe(0);
     mock.advanceTime(0.1);
     expect(audio.triggerEvent("action")).toBe(true);
     expect(audio.getAudioTelemetry().audioCueCount).toBe(1);
@@ -911,5 +949,32 @@ export const bundleSmoke = {
     ownedAudio.triggerEvent("action");
     ownedAudio.dispose();
     expect(ownedMock.isClosed()).toBe(true);
+  });
+
+  it("releases the old output graph when replacing or detaching the AudioContext", () => {
+    const owned = createMockAudioContext("running");
+    const external = createMockAudioContext("running");
+    const failingTap = vi.fn(() => { throw new Error("Analyser unavailable"); });
+    const faulty = createMockAudioContext("running");
+    const audio = createStarterEventAudio({ audioContextFactory: () => owned.ctx });
+
+    audio.unlock();
+    expect(audio.triggerEvent("action")).toBe(true);
+    audio.attachAudioContext(external.ctx);
+    expect(owned.isClosed()).toBe(true);
+    expect(owned.getCreatedVoiceAndBusNodes().every((node) => node.disconnected)).toBe(true);
+    expect(audio.triggerEvent("action")).toBe(true);
+    expect(external.sources.length).toBeGreaterThan(0);
+
+    audio.attachAudioContext(Object.assign(faulty.ctx, { createAnalyser: failingTap }));
+    expect(external.isClosed()).toBe(false);
+    expect(external.getCreatedVoiceAndBusNodes().every((node) => node.disconnected)).toBe(true);
+    expect(failingTap).toHaveBeenCalledOnce();
+    expect(faulty.getCreatedVoiceAndBusNodes().every((node) => node.disconnected)).toBe(true);
+    expect(audio.triggerEvent("action")).toBe(false);
+    audio.attachAudioContext(null);
+    expect(audio.getAudioTelemetry().audioContextState).toBe("unavailable");
+    audio.dispose();
+    expect(faulty.isClosed()).toBe(false);
   });
 });

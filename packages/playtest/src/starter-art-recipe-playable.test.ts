@@ -8,11 +8,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   BoundThreeLookSpecSchema,
   type BuiltArtifact,
+  type LookPresetId,
   type ProjectMeta,
   type RunLimits,
   type ValidationReport,
 } from "@pressmake/protocol";
-import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, resolveChromiumBinary, resolveRunnerWebglPolicy } from "./browser.js";
 import { decodeStandardPngRgba } from "./png.js";
 import {
   HOST_AUDIO_SILENCE_PEAK,
@@ -28,6 +29,7 @@ interface StudioHostModuleLike {
     engineId?: string;
     skeletonId?: string;
     initialPrompt?: string;
+    lookPreset?: LookPresetId;
     playtestSuiteVersion: string;
   }) => Promise<{ project: ProjectMeta; workspaceDir: string; canonicalWorkspaceDir: string }>;
 }
@@ -73,6 +75,14 @@ interface DomAuditResult {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const DEFAULT_LIMITS: RunLimits = { timeoutMs: 60_000, maxOutputBytes: 32 * 1024 * 1024 };
 const BINARY_ASSET_EXT_RE = /\.(?:glb|gltf|png|jpe?g|webp|gif|bmp|hdr|exr|ktx2|mp3|ogg|wav|m4a|flac|woff2?|ttf|otf|bin)$/i;
+const STARTER_WEBGL_PROFILE = { engineId: "three-3d", requiresWebGL: true } as const;
+
+function starterChromiumArgs(platform = process.platform, forceSwiftShader = false): string[] {
+  const policy = resolveRunnerWebglPolicy(STARTER_WEBGL_PROFILE, forceSwiftShader
+    ? { platform: "linux", ci: "true", requireHardware3DEnv: undefined }
+    : { platform });
+  return [...chromiumPlatformArgs(platform), ...policy.renderingArgs];
+}
 
 const tempDirs: string[] = [];
 const activeServers: Server[] = [];
@@ -226,6 +236,39 @@ async function waitForReady(page: Page): Promise<void> {
   await page.waitForTimeout(180);
 }
 
+async function readRendererName(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const probe = (window as unknown as {
+      __PRESSMAKE_SCENE_PROBE__?: { renderer: { getContext(): WebGL2RenderingContext } };
+    }).__PRESSMAKE_SCENE_PROBE__;
+    const gl = probe?.renderer.getContext();
+    if (!gl) throw new Error("Missing Three.js WebGL2 scene probe");
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    return String(gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER));
+  });
+}
+
+async function expectDisposedScene(page: Page): Promise<void> {
+  const disposed = await page.evaluate(() => {
+    const host = window as unknown as {
+      __PRESSMAKE__?: { isReady(): boolean };
+      __PRESSMAKE_SCENE_PROBE__?: { renderer: { info: { memory: { geometries: number; textures: number } } } };
+    };
+    const renderer = host.__PRESSMAKE_SCENE_PROBE__?.renderer;
+    if (!renderer) throw new Error("Missing scene probe before teardown");
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    const readyWhileCached = host.__PRESSMAKE__?.isReady();
+    window.dispatchEvent(new PageTransitionEvent("pagehide"));
+    return {
+      readyWhileCached,
+      hookRemoved: host.__PRESSMAKE__ === undefined,
+      probeRemoved: host.__PRESSMAKE_SCENE_PROBE__ === undefined,
+      ...renderer.info.memory,
+    };
+  });
+  expect(disposed).toEqual({ readyWhileCached: true, hookRemoved: true, probeRemoved: true, geometries: 0, textures: 0 });
+}
+
 /**
  * Evaluates rendered DOM WCAG 2.1 contrast, touch target minimums (>= 44 CSS px), horizontal overflow,
  * and zero overlap between visible status/hint elements and core controls.
@@ -252,7 +295,7 @@ async function auditHudDom(page: Page): Promise<DomAuditResult> {
     const luminance = (c: { r: number; g: number; b: number }): number => {
       const ch = (v: number) => {
         const s = Math.max(0, Math.min(1, v / 255));
-        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
       };
       return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
     };
@@ -275,6 +318,8 @@ async function auditHudDom(page: Page): Promise<DomAuditResult> {
         g: bg.g * bg.a + 255 * (1 - bg.a),
         b: bg.b * bg.a + 255 * (1 - bg.a),
       };
+      const ink = luminance(fg);
+      if (ink >= luminance(overBlack) && ink <= luminance(overWhite)) return 1;
       return Math.min(ratio(fg, overBlack), ratio(fg, overWhite));
     };
 
@@ -297,7 +342,18 @@ async function auditHudDom(page: Page): Promise<DomAuditResult> {
         if (gradColors.length > 0) return gradColors;
         const bgColors = parseCssColors(cs.backgroundColor);
         const bg = bgColors[0];
-        if (bg && bg.a >= 0.2) return [bg];
+        if (bg && bg.a >= 0.9) return [bg];
+        if (bg && bg.a > 0 && cur.parentElement) {
+          return resolveEffectiveBgs(cur.parentElement).map((under) => {
+            const a = bg.a + under.a * (1 - bg.a);
+            return {
+              r: (bg.r * bg.a + under.r * under.a * (1 - bg.a)) / a,
+              g: (bg.g * bg.a + under.g * under.a * (1 - bg.a)) / a,
+              b: (bg.b * bg.a + under.b * under.a * (1 - bg.a)) / a,
+              a,
+            };
+          });
+        }
         cur = cur.parentElement;
       }
       return [{ r: 15, g: 23, b: 42, a: 1 }];
@@ -320,8 +376,12 @@ async function auditHudDom(page: Page): Promise<DomAuditResult> {
       "[data-pm-status]",
       ".top-pill",
       ".hint-banner",
-      ".gear-btn strong",
-      ".gear-btn span",
+      ".rule-strip",
+      ".status-banner",
+      ".brand-badge span",
+      ".readout-cell small",
+      ".readout-cell strong",
+      ".action-btn span",
     ].join(",");
 
     for (const el of Array.from(document.querySelectorAll(textSelectors))) {
@@ -370,7 +430,7 @@ async function auditHudDom(page: Page): Promise<DomAuditResult> {
     // Verify hints/status never overlap core interactive buttons, and buttons never overlap each other
     const overlapIssues: string[] = [];
     const hintEls = Array.from(
-      document.querySelectorAll("[data-pm-status], .pm-orig-hint, .hint-banner, .top-pill"),
+      document.querySelectorAll("[data-pm-status], .pm-orig-hint, .hint-banner, .top-pill, .status-banner, .rule-strip, .dial-readout"),
     ).filter(isVisibleEl);
     const visibleButtons = Array.from(document.querySelectorAll("button")).filter(isVisibleEl);
 
@@ -544,23 +604,32 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
       await readFile(path.join(warmOverrideInit.workspaceDir, "src/art-recipe.json"), "utf8"),
     ) as { family: string };
     expect(warmRecipe.family).toBe("sunlit-craft-ceramic");
-    const warmLookSpec = JSON.parse(
+    const warmLookSpec = BoundThreeLookSpecSchema.parse(JSON.parse(
       await readFile(path.join(warmOverrideInit.workspaceDir, "src/look-spec.json"), "utf8"),
-    );
-    expect(BoundThreeLookSpecSchema.safeParse(warmLookSpec).success).toBe(true);
+    ));
+    expect(warmLookSpec).toMatchObject({ artMedium: "clay", lighting: "daylight" });
+    expect(warmOverrideInit.project).toMatchObject({
+      lookPreset: warmLookSpec.presetId,
+      worldTheme: warmLookSpec.worldTheme,
+      sceneAuditPolicy: { artMedium: "clay", lighting: "daylight" },
+    });
 
     const coolInit = await initStudioProject({
       targetDir: path.join(tmpRoot, "cool-noir"),
       name: "Cool Twilight",
       engineId: "three-3d",
       skeletonId: "blank",
-      initialPrompt: "做个午夜月光霓虹试炼小游戏；画风：暮光氛围。",
+      initialPrompt: "做个阳光陶艺庭院小游戏",
+      lookPreset: "unbound-neon",
       playtestSuiteVersion: "1.0.0",
     });
     const coolRecipe = JSON.parse(
       await readFile(path.join(coolInit.workspaceDir, "src/art-recipe.json"), "utf8"),
     ) as { family: string };
     expect(coolRecipe.family).toBe("atmospheric-twilight-noir");
+    expect(BoundThreeLookSpecSchema.parse(JSON.parse(
+      await readFile(path.join(coolInit.workspaceDir, "src/look-spec.json"), "utf8"),
+    )).presetId).toBe("unbound-neon");
 
     // Both projects validate cleanly and build with tight unpacked JS delta
     const warmValidation = await adapter.validate(warmOverrideInit.workspaceDir, DEFAULT_LIMITS);
@@ -610,10 +679,13 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
     const coolServer = await startArtifactServer(coolOut);
 
     const bin = await resolveChromiumBinary();
+    const windowsArgs = starterChromiumArgs("win32");
+    expect(windowsArgs).toEqual(expect.arrayContaining(["--enable-unsafe-swiftshader", "--use-angle=swiftshader"]));
+    expect(windowsArgs.every((arg) => !arg.startsWith("--disable-webgl"))).toBe(true);
     const browser = await chromium.launch({
       ...(bin.executablePath ? { executablePath: bin.executablePath } : {}),
       headless: true,
-      args: [...chromiumPlatformArgs(), ...chromiumRenderingArgs(true)],
+      args: starterChromiumArgs(),
     });
     activeBrowsers.push(browser);
 
@@ -635,6 +707,8 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
       try {
         await page.goto(`${url}?seed=101`, { waitUntil: "domcontentloaded" });
         await waitForReady(page);
+        const rendererName = await readRendererName(page);
+        if (starterChromiumArgs().includes("--use-angle=swiftshader")) expect(rendererName).toMatch(/SwiftShader/i);
 
         // Menu HUD audit: WCAG >= 4.5:1, >= 44px start button, zero overlaps, distinct recipe binding
         const menuAudit = await auditHudDom(page);
@@ -760,6 +834,7 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
 
         expect(blockedExternal).toEqual([]);
         expect(errors).toEqual([]);
+        await expectDisposedScene(page);
 
         return { playingPng, pngStats };
       } finally {
@@ -884,10 +959,7 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
       ...(bin.executablePath ? { executablePath: bin.executablePath } : {}),
       headless: true,
       args: [
-        ...chromiumPlatformArgs(),
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--enable-unsafe-swiftshader",
+        ...starterChromiumArgs(process.platform, true),
         "--enable-webgl",
         "--ignore-gpu-blocklist",
       ],
@@ -910,6 +982,7 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
     try {
       await ceramicPage.goto(`${ceramicServer.url}?seed=55`, { waitUntil: "domcontentloaded" });
       await waitForReady(ceramicPage);
+      expect(await readRendererName(ceramicPage)).toMatch(/SwiftShader/i);
       await ceramicPage.click("#btn-start");
       await ceramicPage.waitForTimeout(180);
       const png = await ceramicPage.screenshot({ type: "png" });
@@ -963,6 +1036,7 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         expect(playAudit.minTouchPx).toBeGreaterThanOrEqual(44);
         expect(playAudit.contrastIssues).toEqual([]);
         expect(playAudit.overlapIssues).toEqual([]);
+        const quietPeak = Number((await readSnapshot(page)).metrics.audioOutputPeak ?? 0);
 
         // Trigger real gear turn and verify SwiftShader audio headroom & strict mute silence
         if (vp.mobile) await page.tap("#btn-gear-a");
@@ -974,17 +1048,25 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
           maxPeak = Math.max(maxPeak, Number(snap.metrics.audioOutputPeak ?? 0));
         }
         const host = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
-        expect(Math.max(maxPeak, host?.peak ?? 0)).toBeGreaterThanOrEqual(0.25);
+        expect((await readSnapshot(page)).metrics.movesUsed).toBe(1);
+        expect(host?.peak ?? 0).toBeGreaterThanOrEqual(HOST_AUDIO_SILENCE_PEAK);
+        expect(Math.max(maxPeak, host?.peak ?? 0) - quietPeak).toBeGreaterThanOrEqual(0.25);
 
         if (vp.mobile) await page.tap("#btn-mute");
         else await page.click("#btn-mute");
-        await page.waitForTimeout(60);
+        if (vp.mobile) await page.tap("#btn-gear-b");
+        else await page.click("#btn-gear-b");
+        await page.waitForFunction(() => {
+          const hook = (window as unknown as { __PRESSMAKE__: { getSnapshot(): StarterSnap } }).__PRESSMAKE__;
+          return hook.getSnapshot().metrics.movesUsed === 2;
+        });
         const mutedSnap = await readSnapshot(page);
         expect(mutedSnap.metrics.audioMuted).toBe(true);
         expect(Number(mutedSnap.metrics.audioOutputPeak ?? -1)).toBe(0);
 
         expect(blockedCw).toEqual([]);
         expect(cwErrors).toEqual([]);
+        await expectDisposedScene(page);
       } finally {
         await cwCtx.close();
       }

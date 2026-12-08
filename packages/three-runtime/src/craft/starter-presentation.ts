@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { attachSmoothOutline } from "../cel-material.js";
 import { isSoftwareWebGlContext } from "../half-float-targets.js";
 import {
   RUNTIME_ART_RECIPE_BINDINGS,
@@ -23,7 +24,6 @@ import {
   type CraftJuiceCueId,
 } from "./juice-synth.js";
 import {
-  applyCraftFinishToObject,
   createCraftMaterial,
   type CraftMaterialHandle,
   type CraftObjectFinishHandle,
@@ -240,17 +240,17 @@ function compositeOver(fg: Rgb, bg: Rgb, alpha: number): Rgb {
 function relativeLuminance(rgb: Rgb): number {
   const channel = (byte: number): number => {
     const s = clamp(byte / 255, 0, 1);
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   };
   return 0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b);
 }
 
-function contrastRatioRgb(a: Rgb, b: Rgb): number {
-  const l1 = relativeLuminance(a);
-  const l2 = relativeLuminance(b);
-  const hi = Math.max(l1, l2);
-  const lo = Math.min(l1, l2);
-  return (hi + 0.05) / (lo + 0.05);
+function worstContrastRatio(fg: Rgb, bg: Rgb, alpha: number): number {
+  const ink = relativeLuminance(fg);
+  const darkest = relativeLuminance(compositeOver(bg, BLACK_RGB, alpha));
+  const lightest = relativeLuminance(compositeOver(bg, WHITE_RGB, alpha));
+  const closest = clamp(ink, darkest, lightest);
+  return (Math.max(ink, closest) + 0.05) / (Math.min(ink, closest) + 0.05);
 }
 
 /** Computes WCAG 2.1 contrast ratio between two hex colors (1.0 .. 21.0). */
@@ -261,12 +261,7 @@ export function computeWcagContrastRatio(
 ): number {
   const fg = parseHexRgb(foregroundHex, DARK_INK_FALLBACK);
   const bg = parseHexRgb(backgroundHex, WHITE_RGB);
-  if (backgroundAlpha >= 0.999) {
-    return Number(contrastRatioRgb(fg, bg).toFixed(2));
-  }
-  const overBlack = contrastRatioRgb(fg, compositeOver(bg, BLACK_RGB, backgroundAlpha));
-  const overWhite = contrastRatioRgb(fg, compositeOver(bg, WHITE_RGB, backgroundAlpha));
-  return Number(Math.min(overBlack, overWhite).toFixed(2));
+  return Number(worstContrastRatio(fg, bg, backgroundAlpha).toFixed(2));
 }
 
 function ensureContrastRgb(
@@ -275,13 +270,7 @@ function ensureContrastRgb(
   minRatio: number,
   surfaceAlpha = 1,
 ): { readonly rgb: Rgb; readonly hex: string; readonly ratio: number } {
-  const evalRatio = (candidate: Rgb): number => {
-    if (surfaceAlpha >= 0.999) return contrastRatioRgb(candidate, surface);
-    return Math.min(
-      contrastRatioRgb(candidate, compositeOver(surface, BLACK_RGB, surfaceAlpha)),
-      contrastRatioRgb(candidate, compositeOver(surface, WHITE_RGB, surfaceAlpha)),
-    );
-  };
+  const evalRatio = (candidate: Rgb) => worstContrastRatio(candidate, surface, surfaceAlpha);
 
   // Add a small headroom margin so 8-bit sRGB rounding and compositor blending never dip below minRatio.
   const targetRatio = Math.min(18, minRatio + 0.25);
@@ -290,9 +279,11 @@ function ensureContrastRgb(
     return { rgb: preferred, hex: rgbToHex(preferred), ratio: Number(initial.toFixed(2)) };
   }
 
-  const lightRatio = evalRatio(LIGHT_INK_FALLBACK);
-  const darkRatio = evalRatio(DARK_INK_FALLBACK);
-  const endpoint = lightRatio >= darkRatio ? LIGHT_INK_FALLBACK : DARK_INK_FALLBACK;
+  const useLight = evalRatio(LIGHT_INK_FALLBACK) >= evalRatio(DARK_INK_FALLBACK);
+  const neutral = useLight ? LIGHT_INK_FALLBACK : DARK_INK_FALLBACK;
+  const endpoint = evalRatio(neutral) >= targetRatio
+    ? neutral
+    : evalRatio(WHITE_RGB) >= evalRatio(BLACK_RGB) ? WHITE_RGB : BLACK_RGB;
 
   let lo = 0;
   let hi = 1;
@@ -310,7 +301,7 @@ function ensureContrastRgb(
   return { rgb: best, hex: rgbToHex(best), ratio: Number(evalRatio(best).toFixed(2)) };
 }
 
-/** Ensures a hex foreground color satisfies WCAG contrast >= minRatio against a (possibly translucent) background. */
+/** Adjusts a color toward AA contrast, up to what the supplied background permits. */
 export function ensureWcagContrastColor(
   preferredHex: string,
   backgroundHex: string,
@@ -348,11 +339,7 @@ function ensureSurfaceOutOfDeadZone(
 ): Rgb {
   const bestInk = tone === "light" ? DARK_INK_FALLBACK : LIGHT_INK_FALLBACK;
   const target = tone === "light" ? WHITE_RGB : { r: 10, g: 14, b: 22 };
-  const worstBg = tone === "light" ? BLACK_RGB : WHITE_RGB;
-  const evalSurface = (candidate: Rgb): number => {
-    const comp = surfaceAlpha >= 0.999 ? candidate : compositeOver(candidate, worstBg, surfaceAlpha);
-    return contrastRatioRgb(bestInk, comp);
-  };
+  const evalSurface = (candidate: Rgb) => worstContrastRatio(bestInk, candidate, surfaceAlpha);
   if (evalSurface(surface) >= minPeakContrast) return surface;
   let lo = 0;
   let hi = 1;
@@ -368,6 +355,16 @@ function ensureSurfaceOutOfDeadZone(
     }
   }
   return best;
+}
+
+// Bound every gradient color (and every backdrop composite) by the same safe surface.
+function keepSurfaceContrast(candidate: Rgb, baseline: Rgb, tone: "light" | "dark"): Rgb {
+  const clampChannel = tone === "light" ? Math.max : Math.min;
+  return {
+    r: clampChannel(candidate.r, baseline.r),
+    g: clampChannel(candidate.g, baseline.g),
+    b: clampChannel(candidate.b, baseline.b),
+  };
 }
 
 /**
@@ -400,23 +397,23 @@ export function resolveStarterHudStyle(
   const buttonTone: "light" | "dark" = relativeLuminance(primaryRgb) >= 0.34 ? "light" : "dark";
   const buttonSurfaceRgb = ensureSurfaceOutOfDeadZone(primaryRgb, buttonTone, 5.2, 1);
   const rawButtonEndRgb = mixRgb(buttonSurfaceRgb, buttonTone === "light" ? WHITE_RGB : shadowRgb, 0.18);
-  const buttonSurfaceEndRgb = ensureSurfaceOutOfDeadZone(rawButtonEndRgb, buttonTone, 5.2, 1);
+  const buttonSurfaceEndRgb = keepSurfaceContrast(rawButtonEndRgb, buttonSurfaceRgb, buttonTone);
   const buttonSurfaceHex = rgbToHex(buttonSurfaceRgb);
   const buttonSurfaceEndHex = rgbToHex(buttonSurfaceEndRgb);
 
-  const preferredButtonInk = buttonTone === "light" ? DARK_INK_FALLBACK : LIGHT_INK_FALLBACK;
-  const buttonInkOnStart = ensureContrastRgb(preferredButtonInk, buttonSurfaceRgb, 4.9, 1);
-  const buttonInkRatio = Math.min(
-    contrastRatioRgb(buttonInkOnStart.rgb, buttonSurfaceRgb),
-    contrastRatioRgb(buttonInkOnStart.rgb, buttonSurfaceEndRgb),
-  );
-  const buttonInk =
-    buttonInkRatio >= 4.75
-      ? buttonInkOnStart
-      : ensureContrastRgb(preferredButtonInk, mixRgb(buttonSurfaceRgb, buttonSurfaceEndRgb, 0.5), 5.2, 1);
+  const buttonInk = ensureContrastRgb(buttonTone === "light" ? DARK_INK_FALLBACK : LIGHT_INK_FALLBACK, buttonSurfaceRgb, 4.9);
 
-  const elevatedTop = mixRgb(surfaceRgb, tone === "light" ? WHITE_RGB : secondaryRgb, tone === "light" ? 0.24 : 0.22);
-  const elevatedBottom = mixRgb(surfaceRgb, shadowRgb, tone === "light" ? 0.06 : 0.26);
+  const elevatedTop = keepSurfaceContrast(
+    mixRgb(surfaceRgb, tone === "light" ? WHITE_RGB : secondaryRgb, tone === "light" ? 0.24 : 0.22),
+    surfaceRgb,
+    tone,
+  );
+  const elevatedBottom = keepSurfaceContrast(
+    mixRgb(surfaceRgb, shadowRgb, tone === "light" ? 0.06 : 0.26),
+    surfaceRgb,
+    tone,
+  );
+  const accentSoftRgb = keepSurfaceContrast(primaryRgb, surfaceRgb, tone);
   const borderBase = tone === "light" ? mixRgb(secondaryRgb, primaryRgb, 0.38) : mixRgb(primaryRgb, WHITE_RGB, 0.25);
 
   const dangerBgRgb: Rgb = tone === "light" ? { r: 153, g: 27, b: 27 } : { r: 127, g: 29, b: 29 };
@@ -473,7 +470,7 @@ export function resolveStarterHudStyle(
     inkHex: ink.hex,
     inkMutedHex: inkMuted.hex,
     accentHex: accentText.hex,
-    accentSoftBgCss: rgbToRgbaCss(primaryRgb, tone === "light" ? 0.14 : 0.18),
+    accentSoftBgCss: rgbToRgbaCss(accentSoftRgb, tone === "light" ? 0.14 : 0.18),
     accentSurfaceHex: buttonSurfaceHex,
     accentSurfaceEndHex: buttonSurfaceEndHex,
     accentInkHex: buttonInk.hex,
@@ -492,12 +489,7 @@ export function resolveStarterHudStyle(
       inkOnSurface: ink.ratio,
       mutedOnSurface: inkMuted.ratio,
       accentOnSurface: accentText.ratio,
-      accentInkOnButton: Number(
-        Math.min(
-          contrastRatioRgb(buttonInk.rgb, buttonSurfaceRgb),
-          contrastRatioRgb(buttonInk.rgb, buttonSurfaceEndRgb),
-        ).toFixed(2),
-      ),
+      accentInkOnButton: buttonInk.ratio,
       dangerInkOnDanger: dangerInk.ratio,
       successInkOnSuccess: successInk.ratio,
     },
@@ -610,25 +602,6 @@ export function createStarterCraftStageMaterials(
   };
 }
 
-function hasAnyCraftOrTexturedMaterial(object: THREE.Object3D): boolean {
-  let foundUntexturedPlain = false;
-  object.traverse((node) => {
-    const mesh = node as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    if (mesh.userData?.pmIgnoreArtRecipe === true) return;
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    const alreadyCraftedOrTextured = mats.some((mat) => {
-      if (!mat) return true;
-      if (mat.userData?.pmIgnoreArtRecipe === true || mat.userData?.pressmakeCraftFamily) return true;
-      return Object.values(mat).some((val) => val instanceof THREE.Texture);
-    });
-    if (!alreadyCraftedOrTextured) {
-      foundUntexturedPlain = true;
-    }
-  });
-  return !foundUntexturedPlain;
-}
-
 /**
  * Applies recipe-matched procedural finish to untextured placeholder focal objects while leaving
  * already-textured GLBs, explicit craft materials, and opt-out meshes completely untouched.
@@ -642,15 +615,64 @@ export function applyStarterFocusMaterialTuning(
     readonly seed?: number;
   },
 ): CraftObjectFinishHandle | null {
-  if (hasAnyCraftOrTexturedMaterial(object)) return null;
+  const originals = new Map<THREE.Mesh, {
+    material: THREE.Material | THREE.Material[];
+    castShadow: boolean;
+    receiveShadow: boolean;
+  }>();
+  const visit = (node: THREE.Object3D): void => {
+    if (node.userData.pmIgnoreArtRecipe === true || node.userData.__pressmakeOutline === true) return;
+    const mesh = node as THREE.Mesh;
+    if (mesh.isMesh && mesh.material) {
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      if (materials.length > 0 && materials.every((material) =>
+        material instanceof THREE.MeshStandardMaterial &&
+        !material.transparent &&
+        material.userData.pmIgnoreArtRecipe !== true &&
+        !material.userData.pressmakeCraftFamily &&
+        !Object.values(material).some((value) => value instanceof THREE.Texture),
+      )) {
+        originals.set(mesh, { material: mesh.material, castShadow: mesh.castShadow, receiveShadow: mesh.receiveShadow });
+      }
+    }
+    for (const child of node.children) visit(child);
+  };
+  visit(object);
+  if (originals.size === 0) return null;
+
   const recipe = resolveRecipe(recipeOrFamily);
-  return applyCraftFinishToObject(object, recipe, {
+  const quality = opts?.quality ?? "balanced";
+  const finish = createCraftMaterial({
+    recipe,
     role: "hero",
-    quality: opts?.quality ?? "balanced",
+    quality,
     seed: opts?.seed ?? 707,
-    ...(opts?.scene ? { scene: opts.scene } : {}),
-    preserveTexturedMaterials: true,
   });
+  for (const mesh of originals.keys()) {
+    mesh.material = finish.material;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+  }
+  const outline = recipe.materialRules.outlines === "hero-and-landmarks" && quality !== "low-capability"
+    ? attachSmoothOutline(object, {
+        ...(opts?.scene ? { scene: opts.scene } : {}),
+        thickness: 0.72,
+        color: recipe.palette.shadowTint,
+        filter: (mesh) => originals.has(mesh),
+      })
+    : null;
+  return {
+    materials: [finish],
+    outline,
+    dispose() {
+      outline?.dispose();
+      for (const [mesh, original] of originals) {
+        if (mesh.material === finish.material) Object.assign(mesh, original);
+      }
+      originals.clear();
+      finish.dispose();
+    },
+  };
 }
 
 /** Creates a deterministic 3-shot safe-frame camera stager bound to an `ArtRecipe`. */
@@ -714,7 +736,6 @@ export function resolveStarterAudioCue(
   eventKind: string,
   recipeOrFamily?: BoundArtRecipe | BoundArtRecipeFamilyId | Record<string, unknown> | null,
 ): { readonly cue: CraftJuiceCueId; readonly pitchScale: number; readonly category: "action" | "success" | "failure" } | null {
-  const recipe = resolveRecipe(recipeOrFamily);
   const direct = resolveJuiceCueFromEvent(eventKind);
   const category = classifyStarterEventCategory(eventKind);
 
@@ -730,6 +751,7 @@ export function resolveStarterAudioCue(
     return { cue: direct, pitchScale: 1.0, category: resolvedCategory };
   }
   if (category === "action") {
+    const recipe = resolveRecipe(recipeOrFamily);
     switch (recipe.family) {
       case "sunlit-craft-ceramic":
         // Sustained warm kiln ceramic chime (~355ms) so slow software WebGL frames hear it cleanly.
@@ -775,6 +797,7 @@ function isSynthesizableAudioContext(
 export function createStarterEventAudio(options: StarterEventAudioOptions = {}): StarterEventAudioHandle {
   let activeRecipe = resolveRecipe(options.recipe);
   const initialSeed = options.seed ?? 4201;
+  let currentSeed = initialSeed;
   let masterVolume = clamp(
     typeof options.masterVolume === "number" && Number.isFinite(options.masterVolume) ? options.masterVolume : 0.62,
     0,
@@ -797,6 +820,7 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
 
   let previousPeak = 0;
   let maxPeakDelta = 0;
+  let playedCues = 0;
 
   const syncTapGain = (): void => {
     if (!tapGain) return;
@@ -811,40 +835,32 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
     tapGain.gain.value = target;
   };
 
+  const disconnectTap = (): void => {
+    for (const node of [tapGain, analyser]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Another output node may still need cleanup.
+      }
+    }
+    tapGain = null;
+    analyser = null;
+  };
+
   const ensureTapForContext = (candidate: AudioContext | CraftAudioContextLike | null): CraftAudioContextLike | null => {
     if (!isSynthesizableAudioContext(candidate) || candidate.state === "closed") return null;
-    if (!tapGain || rawCtx !== candidate) {
-      if (tapGain) {
-        try {
-          tapGain.disconnect();
-        } catch {
-          // Ignore disconnect error on swapped context
-        }
-      }
-      if (analyser) {
-        try {
-          analyser.disconnect();
-        } catch {
-          // Ignore disconnect error on swapped context
-        }
-      }
-      tapGain = null;
-      analyser = null;
-
+    if (!tapGain) {
       try {
-        const gain = candidate.createGain() as unknown as StarterTapGainLike;
-        gain.gain.value = muted ? 0 : 1;
-        gain.connect(candidate.destination);
-        tapGain = gain;
+        tapGain = candidate.createGain() as unknown as StarterTapGainLike;
+        tapGain.gain.value = muted ? 0 : 1;
+        tapGain.connect(candidate.destination);
         if (typeof candidate.createAnalyser === "function") {
-          const meter = candidate.createAnalyser();
-          meter.fftSize = STARTER_AUDIO_ANALYSER_FFT_SIZE;
-          gain.connect(meter);
-          analyser = meter;
+          analyser = candidate.createAnalyser();
+          analyser.fftSize = STARTER_AUDIO_ANALYSER_FFT_SIZE;
+          tapGain.connect(analyser);
         }
       } catch {
-        tapGain = null;
-        analyser = null;
+        disconnectTap();
         return null;
       }
     }
@@ -900,43 +916,59 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
     }
   };
 
-  const synth: CraftAudioSynthHandle = createCraftAudioSynth({
-    seed: initialSeed,
-    masterVolume,
-    audioContextFactory: () => {
-      if (!rawCtx || rawCtx.state === "closed") {
-        rawCtx = createOwnedContext();
-      }
-      return ensureTapForContext(rawCtx);
-    },
-  });
-  synth.setMuted(muted);
+  const createSynth = (): CraftAudioSynthHandle => {
+    const next = createCraftAudioSynth({
+      seed: currentSeed,
+      masterVolume,
+      audioContextFactory: () => {
+        rawCtx ??= createOwnedContext();
+        return ensureTapForContext(rawCtx);
+      },
+    });
+    next.setMuted(muted);
+    return next;
+  };
+  let synth = createSynth();
 
-  const attachAudioContext = (ctx: AudioContext | CraftAudioContextLike | null): void => {
-    if (disposed || !ctx) return;
-    if (rawCtx === ctx && tapGain) return;
-    rawCtx = ctx;
-    ownsRawCtx = false;
-    if (isSynthesizableAudioContext(ctx)) {
-      synth.unlock();
-      syncTapGain();
+  const releaseContext = (): void => {
+    synth.dispose();
+    disconnectTap();
+    if (rawCtx && ownsRawCtx && rawCtx.state !== "closed") {
+      try {
+        void Promise.resolve(rawCtx.close()).catch(() => {});
+      } catch {
+        // The context may already be closing.
+      }
     }
+    rawCtx = null;
+    ownsRawCtx = false;
+  };
+
+  const replaceContext = (ctx: AudioContext | CraftAudioContextLike | null): void => {
+    releaseContext();
+    rawCtx = ctx;
+    synth = createSynth();
+    previousPeak = 0;
+    maxPeakDelta = 0;
+    playedCues = 0;
   };
 
   const unlock = (externalCtx?: AudioContext | CraftAudioContextLike | null): void => {
     if (disposed) return;
     if (externalCtx) {
-      attachAudioContext(externalCtx);
+      if (!isSynthesizableAudioContext(externalCtx) || externalCtx.state === "closed") return;
+      if (externalCtx !== rawCtx) replaceContext(externalCtx);
+    } else if (rawCtx?.state === "closed") {
+      replaceContext(null);
     }
     synth.unlock();
-    if (!tapGain && rawCtx && rawCtx.state === "suspended" && typeof rawCtx.resume === "function") {
-      try {
-        void Promise.resolve(rawCtx.resume()).catch(() => {});
-      } catch {
-        // Ignore resume rejection in restricted contexts
-      }
-    }
     syncTapGain();
+  };
+
+  const attachAudioContext = (ctx: AudioContext | CraftAudioContextLike | null): void => {
+    if (disposed) return;
+    if (ctx) unlock(ctx);
+    else if (rawCtx) replaceContext(null);
   };
 
   const hasExternalTrack = (eventKind: string): boolean => {
@@ -945,7 +977,7 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
     if (configuredTrackSet.has("*") || configuredTrackSet.has("all") || configuredTrackSet.has(clean)) {
       return true;
     }
-    const category = classifyStarterEventCategory(clean);
+    const category = resolveStarterAudioCue(clean, activeRecipe)?.category;
     if (category && configuredTrackSet.has(category)) return true;
     if (options.hasExternalTrack) {
       try {
@@ -960,31 +992,33 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
   };
 
   const triggerEvent: StarterEventAudioHandle["triggerEvent"] = (eventKind, opts) => {
-    if (disposed || muted) return false;
+    if (disposed || muted || rawCtx?.state !== "running") return false;
     if (!opts?.force && hasExternalTrack(eventKind)) return false;
     const resolved = resolveStarterAudioCue(eventKind, activeRecipe);
     if (!resolved) return false;
-    return synth.playCue(resolved.cue, {
+    const played = synth.playCue(resolved.cue, {
       intensity: opts?.intensity ?? 1.0,
       pitchScale: opts?.pitchScale ?? resolved.pitchScale,
     });
+    if (played) playedCues += 1;
+    return played;
   };
 
   const getAudioTelemetry = (): StarterAudioTelemetry => {
-    const stats = synth.getStats();
     const state: AudioContextState | "unavailable" = disposed
       ? "closed"
       : (rawCtx?.state ?? "unavailable");
     const unlocked = !disposed && state === "running";
 
-    if (muted || !unlocked || !analyser) {
+    // The analyser can retain samples from the previous run after its voices have stopped.
+    if (muted || !unlocked || !analyser || playedCues === 0) {
       previousPeak = 0;
       if (muted) maxPeakDelta = 0;
       return {
         audioMuted: muted,
         audioUnlocked: unlocked,
         audioContextState: state,
-        audioCueCount: stats.cueCount,
+        audioCueCount: playedCues,
         audioPeakDelta: 0,
         audioOutputPeak: 0,
       };
@@ -1012,7 +1046,7 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
       audioMuted: false,
       audioUnlocked: true,
       audioContextState: state,
-      audioCueCount: stats.cueCount,
+      audioCueCount: playedCues,
       audioPeakDelta: Number(clamp(maxPeakDelta, 0, 2).toFixed(6)),
       audioOutputPeak: Number(clampedPeak.toFixed(6)),
     };
@@ -1045,11 +1079,11 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
     triggerEvent,
     reset(seed?: number) {
       if (disposed) return;
-      synth.reset(seed);
-      synth.setVolume(masterVolume);
-      synth.setMuted(muted);
+      currentSeed = seed ?? initialSeed;
+      synth.reset(currentSeed);
       previousPeak = 0;
       maxPeakDelta = 0;
+      playedCues = 0;
       syncTapGain();
     },
     getAudioTelemetry,
@@ -1057,24 +1091,7 @@ export function createStarterEventAudio(options: StarterEventAudioOptions = {}):
     dispose() {
       if (disposed) return;
       disposed = true;
-      synth.dispose();
-      try {
-        tapGain?.disconnect();
-        analyser?.disconnect();
-      } catch {
-        // Ignore teardown disconnect errors
-      }
-      tapGain = null;
-      analyser = null;
-      if (rawCtx && ownsRawCtx && typeof rawCtx.close === "function") {
-        try {
-          void Promise.resolve(rawCtx.close()).catch(() => {});
-        } catch {
-          // Ignore teardown close errors
-        }
-      }
-      rawCtx = null;
-      ownsRawCtx = false;
+      releaseContext();
     },
   };
 }
