@@ -1859,6 +1859,7 @@ export class PlaywrightPlaytestRunner {
       quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         ...(params.artifact?.artifactDigestHex ? { artifactDigestHex: params.artifact.artifactDigestHex } : {}),
+        ...(vp.hasTouch && inputCheck.ok ? { gameplayTouchProbeVerified: true } : {}),
         representativeAudio,
         evaluate: script => page.evaluate(script),
         capture: () => page.screenshot(screenshotOpts),

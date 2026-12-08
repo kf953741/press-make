@@ -398,7 +398,13 @@ function makeRuntimeRoute(
     confidence,
     matchedCues,
     runtimePackages: ["three", "@pressmake/three-runtime"],
-    recommendedSkills: ["game-studio", "three-3d-creator", "3d-asset-pipeline", "visual-juice-vfx", "game-playtest-qa"],
+    recommendedSkills: withUniversalUiSkill([
+      "game-studio",
+      "three-3d-creator",
+      "3d-asset-pipeline",
+      "visual-juice-vfx",
+      "game-playtest-qa",
+    ]),
     directorHint: archetype.directorHint,
   };
 }
@@ -553,11 +559,11 @@ export function routePromptToArchetype(
       ...(is3d ? { lookPreset: resolveLookSpecForPrompt(text, engineId).presetId } : {}),
       confidence: 0, matchedCues: [],
       runtimePackages: engineId === "three-3d" ? ["three", "@pressmake/three-runtime"] : engineId === "phaser-2d" ? ["phaser"] : [],
-      recommendedSkills: withEngineCoreSkill(engineId, [
+      recommendedSkills: withUniversalUiSkill(withEngineCoreSkill(engineId, [
         "game-studio",
         ...(is3d ? ["3d-asset-pipeline"] : ["sprite-2d-pipeline", "game-juice-tuning"]),
         "game-playtest-qa",
-      ]),
+      ])),
       directorHint: "Derive the player interaction, camera, art and acceptance criteria from the creator’s brief.",
     };
   }
@@ -574,7 +580,7 @@ export function routePromptToArchetype(
     ...(is3dTemplate ? { lookPreset: resolveLookSpecForPrompt(text, tpl.engineId).presetId } : {}),
     confidence: Number(confidence.toFixed(2)),
     matchedCues, runtimePackages: tpl.runtimePackages,
-    recommendedSkills: tpl.recommendedSkills, directorHint: rule.directorHint,
+    recommendedSkills: withUniversalUiSkill(tpl.recommendedSkills), directorHint: rule.directorHint,
   };
 }
 
@@ -618,6 +624,19 @@ export const ENGINE_CORE_SKILL: Readonly<Record<StudioEngineId, string>> = {
   "three-3d": "three-3d-creator",
   "godot-4": "godot-4-creator",
 };
+
+/** Universal Game UI & mobile-native controls skill promoted across all creation paths. */
+export const UNIVERSAL_UI_SKILL = "game-ui-frontend";
+
+/** Returns `skills` with `game-ui-frontend` inserted right before `game-playtest-qa` (or at end) when missing. */
+export function withUniversalUiSkill(skills: readonly string[]): readonly string[] {
+  if (skills.includes(UNIVERSAL_UI_SKILL)) return skills;
+  const next = [...skills];
+  const qaIdx = next.indexOf("game-playtest-qa");
+  if (qaIdx >= 0) next.splice(qaIdx, 0, UNIVERSAL_UI_SKILL);
+  else next.push(UNIVERSAL_UI_SKILL);
+  return next;
+}
 
 /** Returns `skills` with the engine core skill inserted right after `game-studio` (or first) when missing. */
 export function withEngineCoreSkill(engineId: string | undefined, skills: readonly string[]): readonly string[] {
@@ -682,7 +701,7 @@ export function resolveArchetypeSkills(params: {
         ...(params.engineId ? { preferredEngineId: params.engineId } : {}),
       });
 
-  const recommendedSkills = withEngineCoreSkill(route.engineId, route.recommendedSkills);
+  const recommendedSkills = withUniversalUiSkill(withEngineCoreSkill(route.engineId, route.recommendedSkills));
   if (recommendedSkills !== route.recommendedSkills) route = { ...route, recommendedSkills };
 
   const merged = new Set<string>();

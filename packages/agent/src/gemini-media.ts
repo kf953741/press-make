@@ -8,6 +8,10 @@ import {
   type TtsSpeakerSpec,
 } from "@pressmake/protocol";
 import { sniffImageMediaType } from "./codex/images.js";
+import {
+  buildTransparentAssetPrompt,
+  resolveImageModelCapability,
+} from "./ui-image-models.js";
 
 export const DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image";
 export const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview";
@@ -244,8 +248,9 @@ export async function generateImageWithGemini(
     });
   }
 
+  const capability = resolveImageModelCapability("google", model);
   const effectivePrompt = req.transparentBackground
-    ? `${rawPrompt}\n\nRender the subject cleanly isolated on a single solid uniform background color with crisp edges so the background can be cleanly removed.`
+    ? buildTransparentAssetPrompt(rawPrompt, { supportsNativeAlpha: capability.supportsNativeAlpha })
     : rawPrompt;
   parts.push({ text: effectivePrompt });
 

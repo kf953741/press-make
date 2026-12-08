@@ -252,3 +252,6 @@ export {
   type TuningPatchResult,
 } from "./stage-bridge.js";
 
+export * from "./ui-surface/index.js";
+export * from "./mobile-controls/index.js";
+

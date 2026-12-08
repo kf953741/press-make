@@ -1754,6 +1754,97 @@ export interface RemoveBackgroundOptions {
   removeInteriorHoles?: boolean;
   /** Smallest enclosed hole (in pixels) that removeInteriorHoles clears, so 1-3 px eye highlights survive. Default 4. */
   minHolePixels?: number;
+  /**
+   * When true, checks if decoded pixels already have a clean native straight-alpha exterior margin
+   * and returns the pixels untouched instead of double-keying native-alpha output. Default false.
+   */
+  preserveNativeAlpha?: boolean;
+}
+
+/**
+ * Checks whether a decoded RGBA image already has a clean native-alpha exterior border
+ * (>=85% perimeter pixels transparent with alpha <= 8 and at least some visible interior subject).
+ */
+export function hasCleanNativeAlphaMargin(img: DecodedRgbaImage): boolean {
+  const { width, height, rgba } = img;
+  if (width < 2 || height < 2) return false;
+  let borderTotal = 0;
+  let borderTransparent = 0;
+  const check = (x: number, y: number) => {
+    borderTotal++;
+    if (rgba[(y * width + x) * 4 + 3]! <= 8) borderTransparent++;
+  };
+  for (let x = 0; x < width; x++) {
+    check(x, 0);
+    if (height > 1) check(x, height - 1);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    check(0, y);
+    if (width > 1) check(width - 1, y);
+  }
+  if (borderTotal === 0 || borderTransparent / borderTotal < 0.85) return false;
+  let visiblePixels = 0;
+  const total = width * height;
+  for (let i = 0; i < total; i++) {
+    if (rgba[i * 4 + 3]! > 16) visiblePixels++;
+  }
+  return visiblePixels >= Math.max(1, Math.floor(total * 0.002));
+}
+
+/**
+ * Removes isolated tiny alpha speck components (e.g. 1-3 px residual chroma dots)
+ * while preserving the main subject silhouettes.
+ */
+export function removeIsolatedAlphaSpecksRgba(
+  img: DecodedRgbaImage,
+  maxSpeckPixels = 3,
+): DecodedRgbaImage {
+  const { width, height } = img;
+  const out = new Uint8Array(img.rgba);
+  const total = width * height;
+  if (maxSpeckPixels < 1 || total === 0) return { width, height, rgba: out };
+  const visited = new Uint8Array(total);
+  const comp = new Int32Array(total);
+  let largestCompSize = 0;
+  const smallComps: number[][] = [];
+
+  for (let start = 0; start < total; start++) {
+    if (visited[start] || out[start * 4 + 3]! <= 8) continue;
+    let head = 0;
+    let tail = 0;
+    visited[start] = 1;
+    comp[tail++] = start;
+    while (head < tail) {
+      const p = comp[head++]!;
+      const x = p % width;
+      const y = (p - x) / width;
+      const push = (n: number) => {
+        if (visited[n] || out[n * 4 + 3]! <= 8) return;
+        visited[n] = 1;
+        comp[tail++] = n;
+      };
+      if (x > 0) push(p - 1);
+      if (x + 1 < width) push(p + 1);
+      if (y > 0) push(p - width);
+      if (y + 1 < height) push(p + width);
+    }
+    if (tail > largestCompSize) largestCompSize = tail;
+    if (tail <= maxSpeckPixels) {
+      const copy: number[] = [];
+      for (let i = 0; i < tail; i++) copy.push(comp[i]!);
+      smallComps.push(copy);
+    }
+  }
+
+  // Only erase tiny specks when a larger subject exists (never wipe a tiny 2x2 icon).
+  if (largestCompSize > maxSpeckPixels * 4) {
+    for (const pixels of smallComps) {
+      for (const p of pixels) {
+        out[p * 4 + 3] = 0;
+      }
+    }
+  }
+  return { width, height, rgba: out };
 }
 
 export function removeBackgroundRgba(
@@ -1762,6 +1853,9 @@ export function removeBackgroundRgba(
 ): DecodedRgbaImage {
   const { width, height } = img;
   const out = new Uint8Array(img.rgba);
+  if (opts.preserveNativeAlpha && hasCleanNativeAlphaMargin(img)) {
+    return { width, height, rgba: out };
+  }
   const tol = Math.max(0, Math.min(200, opts.tolerance ?? 28));
   const feather = Math.max(0, Math.min(64, opts.feather ?? 8));
   const seeds: Array<[number, number, number]> = [];

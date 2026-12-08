@@ -266,6 +266,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               await send("Emulation.setDeviceMetricsOverride", {
                 width: viewport.width, height: viewport.height, deviceScaleFactor: 1,
                 mobile: viewport.isMobile, screenWidth: viewport.width, screenHeight: viewport.height,
+                ...(viewport.isMobile
+                  ? {
+                      screenOrientation:
+                        viewport.width > viewport.height
+                          ? { type: "landscapePrimary", angle: 90 }
+                          : { type: "portraitPrimary", angle: 0 },
+                    }
+                  : {}),
               });
               await send("Emulation.setTouchEmulationEnabled", {
                 enabled: viewport.hasTouch, ...(viewport.hasTouch ? { maxTouchPoints: 5 } : {}),
@@ -1178,6 +1186,14 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           mobile: vp.isMobile,
           screenWidth: vp.width,
           screenHeight: vp.height,
+          ...(vp.isMobile
+            ? {
+                screenOrientation:
+                  vp.width > vp.height
+                    ? { type: "landscapePrimary", angle: 90 }
+                    : { type: "portraitPrimary", angle: 0 },
+              }
+            : {}),
         },
         8_000,
         params.signal,
@@ -2058,6 +2074,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         ...(params.artifact?.artifactDigestHex ? { artifactDigestHex: params.artifact.artifactDigestHex } : {}),
+        ...(vp.hasTouch && inputCheck.ok ? { gameplayTouchProbeVerified: true } : {}),
         representativeAudio,
         evaluate: script => evalJson(inputHandle, script, params.signal),
         ...(startOk ? { startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal) } : {}),

@@ -16,6 +16,10 @@ declare module "./engine.js" {
     regressionProbes?: readonly ExperienceProbe[];
     /** Optional explicit viewport to verify during fast_tweak smoke runs (defaults to mobile for 9:16 templates, else viewports[0]). */
     smokeViewportId?: ViewportId;
+    /** Optional host-trusted UI craft redline profile (`"fighting-ui-v1"` enforces strict redlines; `"advisory"` reports without blocking). */
+    uiCraftProfile?: UiCraftProfile;
+    /** Optional mobile control architecture profile used by layout ergonomics & gesture probes. */
+    mobileControlProfile?: MobileControlProfile;
   }
 }
 import {
@@ -46,7 +50,7 @@ export const QualityTierSchema = z.enum([
 ]);
 export type QualityTier = z.infer<typeof QualityTierSchema>;
 
-export const ViewportIdSchema = z.enum(["desktop", "mobile"]);
+export const ViewportIdSchema = z.enum(["desktop", "mobile", "mobile-landscape"]);
 export type ViewportId = z.infer<typeof ViewportIdSchema>;
 
 export const UiAuditIssueCodeSchema = z.enum([
@@ -58,8 +62,96 @@ export const UiAuditIssueCodeSchema = z.enum([
   "SAFE_AREA_VIOLATION",
   "CANVAS_BLACK_OR_FROZEN",
   "CANVAS_OVEREXPOSED",
+  "MOBILE_DUAL_PADS_IN_PORTRAIT",
+  "MOBILE_BUTTON_CAP_EXCEEDED",
+  "MOBILE_CHROME_BUDGET_EXCEEDED",
+  "TOUCH_TARGET_SPACING_TOO_TIGHT",
+  "TOUCH_REACH_ZONE_VIOLATION",
 ]);
 export type UiAuditIssueCode = z.infer<typeof UiAuditIssueCodeSchema>;
+
+export const MobileControlParadigmSchema = z.enum([
+  "direct-manipulation",
+  "one-thumb-gesture",
+  "split-gesture-fighter",
+  "one-thumb-drag-steer",
+  "floating-stick-minimal-arc",
+  "steer-zones",
+]);
+export type MobileControlParadigmId = z.infer<typeof MobileControlParadigmSchema>;
+
+export const MobileGestureProbeEvidenceSchema = z.object({
+  viewportId: ViewportIdSchema,
+  gestureType: z.enum(["tap", "hold", "swipe", "drag", "cancel"]),
+  zoneId: z.string().min(1).max(64).optional(),
+  actionId: z.string().min(1).max(64).optional(),
+  dispatched: z.boolean(),
+  stateChanged: z.boolean(),
+  committedOnBlockedOrCancelled: z.boolean().optional(),
+  durationMs: SafeNonNegativeIntSchema.optional(),
+}).strict();
+export type MobileGestureProbeEvidence = z.infer<typeof MobileGestureProbeEvidenceSchema>;
+
+export const MobileControlProfileSchema = z.object({
+  paradigm: MobileControlParadigmSchema,
+  orientation: z.enum(["portrait", "landscape"]).optional(),
+  isFighting: z.boolean().optional(),
+  maxConcurrentButtonsPortrait: z.number().int().min(0).max(2).optional(),
+  maxConcurrentButtonsLandscape: z.number().int().min(0).max(3).optional(),
+  maxChromeAreaRatio: z.number().finite().min(0.01).max(0.5).optional(),
+  enforceStrictErgonomics: z.boolean().optional(),
+}).strict();
+export type MobileControlProfile = z.infer<typeof MobileControlProfileSchema>;
+
+export const UiCraftProfileSchema = z.enum(["fighting-ui-v1", "advisory"]);
+export type UiCraftProfile = z.infer<typeof UiCraftProfileSchema>;
+
+export const UiCraftFindingCodeSchema = z.enum([
+  "GAME_CONTROL_EMOJI",
+  "GENERIC_PRIMARY_CHROME",
+  "TITLE_FIGHTER_OCCLUSION",
+  "FIGHTER_HUD_RESPONSE_MISSING",
+  "HUMANOID_ACTION_UNRIGGED",
+]);
+export type UiCraftFindingCode = z.infer<typeof UiCraftFindingCodeSchema>;
+
+export const UiCraftViewportStatusSchema = z.enum(["measured", "missing", "unsupported"]);
+export type UiCraftViewportStatus = z.infer<typeof UiCraftViewportStatusSchema>;
+
+export const UiCraftFindingSchema = z.object({
+  code: UiCraftFindingCodeSchema,
+  severity: z.enum(["blocking", "advisory"]),
+  confidence: z.enum(["confirmed", "probable"]),
+  viewportId: ViewportIdSchema,
+  phase: z.string().min(1).max(40),
+  target: z.string().min(1).max(80),
+  message: z.string().min(1).max(320),
+  measuredValue: z.number().finite().optional(),
+  threshold: z.number().finite().optional(),
+  tick: SafeNonNegativeIntSchema.optional(),
+  screenshotRef: z.string().min(1).max(200).optional(),
+  screenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+}).strict();
+export type UiCraftFinding = z.infer<typeof UiCraftFindingSchema>;
+
+export const UiCraftViewportReportSchema = z.object({
+  viewportId: ViewportIdSchema,
+  phase: z.string().min(1).max(40),
+  status: UiCraftViewportStatusSchema,
+  findings: z.array(UiCraftFindingSchema).max(16),
+}).strict();
+export type UiCraftViewportReport = z.infer<typeof UiCraftViewportReportSchema>;
+
+export const UiCraftReportSchema = z.object({
+  policyVersion: z.literal("ui-craft-v1"),
+  profile: UiCraftProfileSchema,
+  status: UiCraftViewportStatusSchema,
+  verdict: z.enum(["pass", "fix_first", "advisory"]),
+  noticeZh: z.enum(["游戏界面待调整", "游戏界面未核验"]).optional(),
+  viewports: z.array(UiCraftViewportReportSchema).max(6),
+  findings: z.array(UiCraftFindingSchema).max(24),
+}).strict();
+export type UiCraftReport = z.infer<typeof UiCraftReportSchema>;
 
 export const UiAuditDimensionStatusSchema = z.enum(["passed", "failed", "unverified"]);
 export type UiAuditDimensionStatus = z.infer<typeof UiAuditDimensionStatusSchema>;
@@ -177,7 +269,7 @@ const VisualCraftTelemetrySchema = z.object({
 export type VisualCraftTelemetry = z.infer<typeof VisualCraftTelemetrySchema>;
 
 // Mobile and balanced tiers still run the authored post-processing pipeline.
-const CRAFT_RENDER_TIERS = new Set(["high-desktop", "balanced-laptop", "mobile-portrait"]);
+const CRAFT_RENDER_TIERS = new Set(["high-desktop", "balanced-laptop", "mobile-portrait", "mobile-landscape"]);
 const CRAFT_HERO_KINDS = new Set(["glb", "kitbash", "procedural-hero"]);
 
 export function checkVisualCraftTelemetry(
@@ -252,8 +344,9 @@ export const VisualAssessmentSchema = z
     verdict: VisualAssessmentVerdictSchema,
     subscores: VisualAssessmentSubscoresSchema,
     blockingIssues: z.array(z.string()),
-    viewportEvidence: z.array(VisualViewportEvidenceSchema).max(2).optional(),
+    viewportEvidence: z.array(VisualViewportEvidenceSchema).max(3).optional(),
     sceneAudit: SceneAuditSummarySchema.optional(),
+    uiCraft: UiCraftReportSchema.optional(),
     createdAt: z.string().datetime(),
   })
   .strict();
@@ -460,7 +553,10 @@ export const PlaytestEvidenceSchema = z
     qualityAssessment: QualityAssessmentSchema.optional(),
     visualAssessment: VisualAssessmentSchema.optional(),
     sceneAudit: SceneAuditSummarySchema.optional(),
-    uiLayoutAudit: z.array(UiLayoutViewportEvidenceSchema).min(1).max(2).optional(),
+    uiLayoutAudit: z.array(UiLayoutViewportEvidenceSchema).min(1).max(3).optional(),
+    uiCraft: UiCraftReportSchema.optional(),
+    mobileControlProfile: MobileControlProfileSchema.optional(),
+    gestureProbeEvidence: z.array(MobileGestureProbeEvidenceSchema).max(24).optional(),
     /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
     experienceProbe: ExperienceProbeSchema.optional(),
     /** Locked regression probes replayed per viewport to catch regressions across turns. */
@@ -865,6 +961,23 @@ export function evaluatePromotionGate(
     }
   }
 
+  if (profile.uiCraftProfile === "fighting-ui-v1") {
+    const uiCraft = va?.uiCraft ?? ev.uiCraft;
+    if (!uiCraft || uiCraft.status !== "measured") {
+      reasons.push("游戏界面未核验: fighting-ui-v1 profile requires measured uiCraft evidence");
+    } else if (
+      uiCraft.verdict === "fix_first" ||
+      uiCraft.findings.some((f) => f.severity === "blocking" && f.confidence === "confirmed")
+    ) {
+      const codes = uiCraft.findings
+        .filter((f) => f.severity === "blocking" && f.confidence === "confirmed")
+        .map((f) => f.code)
+        .slice(0, 4)
+        .join(", ");
+      reasons.push(`游戏界面待调整 (fighting-ui-v1): ${codes || "uiCraft fix_first"}`);
+    }
+  }
+
   if (craftRequired && !va) reasons.push("Missing host visual assessment");
   if (va) {
     if (va.artifactDigestHex !== expected.artifactDigestHex) {
@@ -900,9 +1013,10 @@ export function evaluatePromotionGate(
         reasons.push("Visual assessment viewport coverage does not match the trusted profile");
       }
       for (const vp of profile.viewports) {
+        const sceneVpId: "desktop" | "mobile" = vp.id === "desktop" ? "desktop" : "mobile";
         const matches = samples.filter(sample => sample.viewportId === vp.id);
         const sample = matches[0];
-        if ((usesV2 || v2Required) && (matches.length !== 1 || !sceneAuditMatchesFrame(sample?.sceneAudit, vp.id, sample?.action))) {
+        if ((usesV2 || v2Required) && (matches.length !== 1 || !sceneAuditMatchesFrame(sample?.sceneAudit, sceneVpId, sample?.action))) {
           reasons.push(`Missing scene audit bound to the action frame for viewport ${vp.id}`);
         }
         if (matches.length !== 1 || !sample?.playing || !sample.action ||
@@ -914,7 +1028,7 @@ export function evaluatePromotionGate(
         paths.add(sample.playing.path);
         paths.add(sample.action.path);
         if (craftRequired && profile.lookPreset) {
-          const geometry = sceneAuditMatchesFrame(sample.sceneAudit, vp.id, sample.action) ? sample.sceneAudit : undefined;
+          const geometry = sceneAuditMatchesFrame(sample.sceneAudit, sceneVpId, sample.action) ? sample.sceneAudit : undefined;
           const { missing, violations } = checkVisualCraftTelemetry(profile.lookPreset, sample.telemetry, geometry);
           if (missing.length || violations.length) {
             reasons.push(`Visual assessment telemetry failed on ${vp.id}: ${[...missing.map(key => "missing " + key), ...violations].join(", ")}`);
@@ -992,7 +1106,9 @@ export const FailedPlaytestDiagnosisSchema = z
 export type FailedPlaytestDiagnosis = z.infer<typeof FailedPlaytestDiagnosisSchema>;
 
 function viewportLabelZh(vp: ViewportId): string {
-  return vp === "mobile" ? "移动端" : "桌面端";
+  if (vp === "mobile") return "移动端";
+  if (vp === "mobile-landscape") return "移动端横屏";
+  return "桌面端";
 }
 
 function explainAssertionFailureZh(a: {
@@ -1005,7 +1121,7 @@ function explainAssertionFailureZh(a: {
   const detail = a.message?.trim() ? `（${a.message.trim()}）` : "";
   switch (a.id) {
     case "real_input_moves_player":
-      return `${vp}操控未响应：真实${a.viewportId === "mobile" ? "触屏/虚拟按键" : "键盘/鼠标"}输入后主角未产生有效移动或状态推进${detail}`;
+      return `${vp}操控未响应：真实${a.viewportId !== "desktop" ? "触屏/虚拟按键" : "键盘/鼠标"}输入后主角未产生有效移动或状态推进${detail}`;
     case "restart_resets_state_cleanly":
       return `${vp}重开流程异常：游玩推进或点击重开后状态未能干净重置${detail}`;
     case "boot_no_errors":
@@ -1058,6 +1174,15 @@ function explainReasonZh(reason: string): string {
   if (/SAFE_AREA_VIOLATION/.test(reason)) return `控件侵入安全区（刘海/底部指示条）范围（SAFE_AREA_VIOLATION）：${reason}`;
   if (/CANVAS_BLACK_OR_FROZEN/.test(reason)) return `纯游戏画布持续全黑或冻结未刷新（CANVAS_BLACK_OR_FROZEN）：${reason}`;
   if (/CANVAS_OVEREXPOSED/.test(reason)) return `纯游戏画布持续过曝白屏（CANVAS_OVEREXPOSED）：${reason}`;
+  if (/MOBILE_DUAL_PADS_IN_PORTRAIT/.test(reason)) return `竖屏模式禁止同时堆叠左右双虚拟操作盘（MOBILE_DUAL_PADS_IN_PORTRAIT）：${reason}`;
+  if (/MOBILE_BUTTON_CAP_EXCEEDED/.test(reason)) return `移动端同屏玩法按钮数量超限（MOBILE_BUTTON_CAP_EXCEEDED）：${reason}`;
+  if (/MOBILE_CHROME_BUDGET_EXCEEDED/.test(reason)) return `常驻玩法界面占用超过安全视口 15%（MOBILE_CHROME_BUDGET_EXCEEDED）：${reason}`;
+  if (/TOUCH_TARGET_SPACING_TOO_TIGHT/.test(reason)) return `相邻触控按钮间距小于 8px（TOUCH_TARGET_SPACING_TOO_TIGHT）：${reason}`;
+  if (/TOUCH_REACH_ZONE_VIOLATION/.test(reason)) return `竖屏主操作目标超出舒适拇指触达区（TOUCH_REACH_ZONE_VIOLATION）：${reason}`;
+  if (/游戏界面待调整|GAME_CONTROL_EMOJI|GENERIC_PRIMARY_CHROME|TITLE_FIGHTER_OCCLUSION|FIGHTER_HUD_RESPONSE_MISSING|HUMANOID_ACTION_UNRIGGED/.test(reason)) {
+    return `游戏界面待调整：${reason}`;
+  }
+  if (/游戏界面未核验/.test(reason)) return `游戏界面未核验：${reason}`;
   if (/Visual assessment (?:verdict|score)/i.test(reason)) return `视觉美术评审未达发布门槛：${reason}`;
   return reason;
 }
@@ -1151,11 +1276,11 @@ export function formatPlaytestFailureDiagnosisZh(params: {
   let headlineZh = "自动试玩验收未通过";
   if (pageErrors.length > 0 || consoleErrors.length > 0) {
     headlineZh = "游戏运行出现 JS 异常，未通过试玩验收";
-  } else if (affectedViewports.size === 1 && affectedViewports.has("mobile")) {
+  } else if (affectedViewports.size === 1 && (affectedViewports.has("mobile") || affectedViewports.has("mobile-landscape"))) {
     headlineZh = "移动端操控或界面未通过试玩验收";
   } else if (affectedViewports.size === 1 && affectedViewports.has("desktop")) {
     headlineZh = "桌面端试玩检查未通过";
-  } else if (affectedViewports.size === 2) {
+  } else if (affectedViewports.size >= 2) {
     headlineZh = "桌面端与移动端试玩检查未通过";
   }
 

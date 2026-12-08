@@ -22,8 +22,17 @@ export function createRuntimeShellInput(session: RuntimeSession, target?: EventT
   target?.addEventListener("keyup", onKey);
   target?.addEventListener("blur", clear);
   return {
-    sample(touches: ReadonlySet<string>): RuntimeInputActionFrameEvent[] {
-      let frames = queued;
+    pushActionFrames(extraFrames: readonly RuntimeInputActionFrameEvent[]) {
+      for (const frame of extraFrames) {
+        if (!frame || typeof frame.actionId !== "string" || !frame.actionId) continue;
+        queued.push(frame);
+      }
+    },
+    sample(
+      touches: ReadonlySet<string>,
+      extraFrames?: readonly RuntimeInputActionFrameEvent[],
+    ): RuntimeInputActionFrameEvent[] {
+      let frames = extraFrames && extraFrames.length > 0 ? [...queued, ...extraFrames] : queued;
       queued = [];
       const keyboardValues = new Map<string, number>();
       for (const frame of held.values()) {

@@ -73,6 +73,52 @@ export interface OriginalGameTouchAction {
   readonly accent?: boolean;
 }
 
+export interface OriginalGameUiSurfaceCallbacks {
+  readonly start: () => void;
+  readonly pause: () => void;
+  readonly resume: () => void;
+  readonly restart: (seed?: number, autoPlay?: boolean) => void;
+}
+
+export interface OriginalGameUiSurfaceState {
+  readonly phase: OriginalGamePhase;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly statusText: string;
+  readonly outcomeTitle?: string;
+  readonly outcomeSummary?: string;
+}
+
+/** Structural opt-in UI surface adapter (compatible with `@pressmake/game-sdk` `mountUniversalUiSurface`). */
+export interface OriginalGameUiSurfaceAdapter {
+  mount(container: HTMLElement, callbacks: OriginalGameUiSurfaceCallbacks): HTMLElement | void;
+  sync(state: OriginalGameUiSurfaceState): void;
+  step?(dtMs: number): void;
+  setCleanCoverHidden?(hidden: boolean): void;
+  getRootElement?(): HTMLElement | null;
+  dispose(): void;
+}
+
+export interface OriginalGameMobileControlEvent {
+  readonly actionId: string;
+  readonly value: number;
+  readonly pressed?: boolean;
+  readonly released?: boolean;
+  readonly x?: number;
+  readonly y?: number;
+  readonly cancelled?: boolean;
+}
+
+/** Structural opt-in mobile-native control adapter (compatible with `@pressmake/game-sdk` `mountMobileControls`). */
+export interface OriginalGameMobileControlsAdapter {
+  drainTickActions(): readonly OriginalGameMobileControlEvent[];
+  setGameplayActive?(active: boolean): void;
+  setCleanCoverHidden?(hidden: boolean): void;
+  getUiLayoutEntries?(): readonly Record<string, unknown>[];
+  reset?(): void;
+  dispose(): void;
+}
+
 export interface OriginalGameNormalizedRect {
   readonly x: number;
   readonly y: number;
@@ -223,6 +269,10 @@ export interface OriginalThreeGameOptions<
   readonly defaultSeed?: number;
   readonly touchActions?: readonly OriginalGameTouchAction[];
   readonly touchActionsMobileOnly?: boolean;
+  /** Optional opt-in high-craft UI surface replacing the default legacy HUD while reusing shell callbacks. */
+  readonly uiSurface?: OriginalGameUiSurfaceAdapter;
+  /** Optional opt-in mobile-native gesture/analog controls feeding buffered actions into the fixed tick. */
+  readonly mobileControls?: OriginalGameMobileControlsAdapter;
   readonly shellOptions?: ThreeGameShellOptions;
   readonly onInit?: (ctx: OriginalThreeGameContext<TConfig>) => void;
   readonly onReset?: (ctx: OriginalThreeGameContext<TConfig>, seed: number) => void;
@@ -302,6 +352,7 @@ export interface PressMakeOriginalGameHook<
     meta?: RuntimeObjectPatchMeta,
   ): RuntimeObjectPatchAck;
   getAppliedRevision(): number;
+  getUiLayout?(): readonly Record<string, unknown>[];
   runSelfTests(): OriginalGameSelfTestResult | Promise<OriginalGameSelfTestResult>;
   isReady(): boolean;
 }
@@ -1028,8 +1079,24 @@ export function createOriginalThreeGame<
   let outcomeSummaryEl: HTMLParagraphElement | null = null;
   let touchBarEl: HTMLDivElement | null = null;
 
+  let customUiSurfaceRoot: HTMLElement | null = null;
   const syncHudDom = (): void => {
     container?.setAttribute("data-phase", phase);
+    options.mobileControls?.setGameplayActive?.(phase === "playing");
+    if (options.uiSurface) {
+      const isEnd = phase === "cleared" || phase === "failed";
+      const outTitle = isEnd ? (outcomeDetail?.title ?? (phase === "cleared" ? "挑战完成" : "本局结束")) : undefined;
+      const outSummary = isEnd ? (outcomeDetail?.summary ?? outcomeDetail?.subtitle ?? undefined) : undefined;
+      options.uiSurface.sync({
+        phase,
+        title: options.title,
+        ...(options.subtitle ? { subtitle: options.subtitle } : {}),
+        statusText: statusText.trim(),
+        ...(outTitle ? { outcomeTitle: outTitle } : {}),
+        ...(outSummary ? { outcomeSummary: outSummary } : {}),
+      });
+      return;
+    }
     if (!hudRoot) return;
     hudRoot.setAttribute("data-phase", phase);
     if (menuEl) menuEl.hidden = phase !== "menu";
@@ -1075,6 +1142,26 @@ export function createOriginalThreeGame<
       domCleanups.push(() => {
         if (container.style.position === "relative") container.style.position = "";
       });
+    }
+    if (options.uiSurface) {
+      const mountedRoot = options.uiSurface.mount(container, {
+        start: () => {
+          unlockAudio();
+          start();
+        },
+        pause,
+        resume,
+        restart: (nextSeed, autoPlay = true) => {
+          unlockAudio();
+          restart(nextSeed, autoPlay);
+        },
+      });
+      customUiSurfaceRoot = mountedRoot ?? options.uiSurface.getRootElement?.() ?? null;
+      domCleanups.push(() => {
+        options.uiSurface?.dispose();
+        customUiSurfaceRoot = null;
+      });
+      return;
     }
     domCleanups.push(mountHudStyles(doc));
 
@@ -1969,6 +2056,31 @@ export function createOriginalThreeGame<
     return out;
   };
 
+  const drainMobileControlFrames = (forTick: number): RuntimeInputActionFrameEvent[] => {
+    if (!options.mobileControls) return [];
+    const raw = options.mobileControls.drainTickActions();
+    if (!raw.length) return [];
+    const frames: RuntimeInputActionFrameEvent[] = [];
+    for (const ev of raw) {
+      if (!ev || ev.cancelled) continue;
+      if (typeof ev.actionId !== "string" || !ev.actionId.trim()) continue;
+      const frame: RuntimeInputActionFrameEvent = {
+        tick: forTick,
+        actionId: ev.actionId.trim(),
+        value: Number.isFinite(ev.value) ? ev.value : 0,
+        ...(typeof ev.pressed === "boolean" ? { pressed: ev.pressed } : {}),
+        ...(typeof ev.released === "boolean" ? { released: ev.released } : {}),
+        ...(typeof ev.x === "number" && Number.isFinite(ev.x) ? { x: ev.x } : {}),
+        ...(typeof ev.y === "number" && Number.isFinite(ev.y) ? { y: ev.y } : {}),
+        sourceDevice: "touch",
+      };
+      frames.push(frame);
+      if (ev.pressed) options.onTouchAction?.(frame.actionId, true);
+      else if (ev.released) options.onTouchAction?.(frame.actionId, false);
+    }
+    return frames;
+  };
+
   const step = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
     if (disposed) return getSnapshot();
     const count = Number.isFinite(ticks) ? Math.max(0, Math.min(600, Math.floor(ticks))) : 0;
@@ -1979,14 +2091,17 @@ export function createOriginalThreeGame<
       tick += 1;
       playElapsed += FIXED_DT;
       const tickActions = normalizedActions.filter((a) => a.tick === tick);
+      const mobileFrames = drainMobileControlFrames(tick);
       if (options.runtimeSession) {
-        const liveSample = runtimeInput?.sample(activeTouchActions) ?? [];
+        const liveSample = runtimeInput?.sample(activeTouchActions, mobileFrames) ?? mobileFrames;
         const merged = tickActions.length > 0 ? [...liveSample, ...tickActions] : liveSample;
         options.runtimeSession.step(merged, FIXED_DT);
       }
-      if (tickActions.length > 0) {
-        options.onDeterministicActions?.(tickActions, ctx);
+      const dispatchedActions = mobileFrames.length > 0 ? [...mobileFrames, ...tickActions] : tickActions;
+      if (dispatchedActions.length > 0) {
+        options.onDeterministicActions?.(dispatchedActions, ctx);
       }
+      options.uiSurface?.step?.(FIXED_DT * 1000);
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
       samplePlaytestTick();
     }
@@ -2155,6 +2270,9 @@ export function createOriginalThreeGame<
     applyConfigPatch: setTuning,
     applyObjectPatch,
     getAppliedRevision: () => lastAppliedRevision,
+    ...(options.mobileControls?.getUiLayoutEntries
+      ? { getUiLayout: () => options.mobileControls?.getUiLayoutEntries?.() ?? [] }
+      : {}),
     runSelfTests,
     isReady: () => ready && assetsReadyFlag && !disposed,
   };
@@ -2164,6 +2282,7 @@ export function createOriginalThreeGame<
     if (disposed) return;
     disposed = true;
     runtimeInput?.dispose();
+    options.mobileControls?.dispose();
     ready = false;
     stopWaitingForAssets?.();
     touchPointerById.clear();
@@ -2210,9 +2329,13 @@ export function createOriginalThreeGame<
     mountHud();
     domCleanups.push(mountCleanCoverBridge({
       container,
-      getHudRoot: () => hudRoot,
+      getHudRoot: () => customUiSurfaceRoot ?? options.uiSurface?.getRootElement?.() ?? hudRoot,
       ...(options.cleanCoverHudElements ? { getCustomHud: options.cleanCoverHudElements } : {}),
-      ...(options.onCleanCoverToggle ? { onToggle: options.onCleanCoverToggle } : {}),
+      onToggle: (hidden) => {
+        options.uiSurface?.setCleanCoverHidden?.(hidden);
+        options.mobileControls?.setCleanCoverHidden?.(hidden);
+        options.onCleanCoverToggle?.(hidden);
+      },
     }));
     attachAudioGestureListeners();
     options.onInit?.(ctx);
@@ -2285,7 +2408,13 @@ export function createOriginalThreeGame<
           accumSec -= FIXED_DT;
           tick += 1;
           playElapsed += FIXED_DT;
-          if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
+          const mobileFrames = drainMobileControlFrames(tick);
+          if (options.runtimeSession) {
+            options.runtimeSession.step(runtimeInput?.sample(activeTouchActions, mobileFrames) ?? mobileFrames, FIXED_DT);
+          } else if (mobileFrames.length > 0) {
+            options.onDeterministicActions?.(mobileFrames, ctx);
+          }
+          options.uiSurface?.step?.(FIXED_DT * 1000);
           options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
           samplePlaytestTick();
           subSteps += 1;

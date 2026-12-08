@@ -1164,6 +1164,8 @@ export function finalizeGatedEvidence(params: {
   evidenceBaseDir?: string;
   qualityRuns?: ViewportQuality[];
   visualAssessment?: VisualAssessment;
+  uiCraft?: import("@pressmake/protocol").UiCraftReport;
+  gestureProbeEvidence?: readonly import("@pressmake/protocol").MobileGestureProbeEvidence[];
 }): PlaytestEvidence {
   const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
@@ -1257,9 +1259,12 @@ export function finalizeGatedEvidence(params: {
   const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
     params.environments, qualityRuns, hookDetected && !hasErrors && !missingEvidenceFrames && gameplayAssertionsPassed);
   const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);
-  const detectedSceneAudits = qualityRuns.flatMap((run) =>
-    run.runtime.sceneAudit?.probeDetected && run.runtime.sceneAudit.viewportId === run.viewport ? [run.runtime.sceneAudit] : [],
-  );
+  const detectedSceneAudits = qualityRuns.flatMap((run) => {
+    const sceneVpId: "desktop" | "mobile" = run.viewport === "desktop" ? "desktop" : "mobile";
+    const audit = run.runtime.sceneAudit;
+    const auditVp = audit?.viewportId === undefined ? undefined : audit.viewportId === "desktop" ? "desktop" : "mobile";
+    return audit?.probeDetected && auditVp === sceneVpId ? [{ ...audit, viewportId: sceneVpId }] : [];
+  });
   const sceneAuditSummary = detectedSceneAudits.length > 0
     ? summarizeSceneAudits(detectedSceneAudits, params.profile.lookPreset, params.profile.sceneAuditPolicy,
         sceneAuditCameraContextForProfile(params.profile))
@@ -1276,6 +1281,7 @@ export function finalizeGatedEvidence(params: {
       };
     }
   }
+  const effectiveUiCraft = params.uiCraft ?? visualAssessment?.uiCraft;
   const candidateEvidence: PlaytestEvidence = {
     evidenceId: params.evidenceId,
     ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
@@ -1283,6 +1289,9 @@ export function finalizeGatedEvidence(params: {
     ...(visualAssessment ? { visualAssessment } : {}),
     ...(sceneAuditSummary ? { sceneAudit: sceneAuditSummary } : {}),
     ...(uiLayoutAudit.length ? { uiLayoutAudit } : {}),
+    ...(effectiveUiCraft ? { uiCraft: effectiveUiCraft } : {}),
+    ...(params.profile.mobileControlProfile ? { mobileControlProfile: params.profile.mobileControlProfile } : {}),
+    ...(params.gestureProbeEvidence?.length ? { gestureProbeEvidence: [...params.gestureProbeEvidence] } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
@@ -1534,6 +1543,7 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
           ["[data-pm-action=move-forward], [data-control=forward], [data-dir=up], #touch-forward", true],
           ["[data-pm-action=move-right], [data-control=right], [data-dir=right], #touch-right", true],
           ["#touch-boost, [data-control=boost], [data-pm-action=boost], #touch-dash", false],
+          ["[data-pm-gesture-zone], [data-pm-gesture-surface]", false],
           ["canvas", false],
         ]
       : [["canvas", false]])};
@@ -1579,7 +1589,7 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
 export type QualityInputCommand =
   | [method: "Input.dispatchKeyEvent", params: { type: "rawKeyDown" | "keyUp"; key: string; code: string; windowsVirtualKeyCode: number; modifiers?: number; location?: number }]
   | [method: "Input.dispatchMouseEvent", params: { type: "mousePressed" | "mouseMoved" | "mouseReleased"; x: number; y: number; button: "left"; buttons?: number; clickCount?: number }]
-  | [method: "Input.dispatchTouchEvent", params: { type: "touchStart" | "touchMove" | "touchEnd"; touchPoints: { x: number; y: number; id: number }[] }];
+  | [method: "Input.dispatchTouchEvent", params: { type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel"; touchPoints: { x: number; y: number; id: number }[] }];
 
 export async function withQualityGameplayInput(
   send: (...command: QualityInputCommand) => Promise<unknown>,

@@ -835,6 +835,14 @@ export function resolveInvokedSkills(
         : resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;
   const effectiveSkillSlugs = [...selection.skillSlugs];
+  if (bySlug.has("game-ui-frontend") && !effectiveSkillSlugs.includes("game-ui-frontend")) {
+    const qaIdx = effectiveSkillSlugs.indexOf("game-playtest-qa");
+    if (qaIdx >= 0) {
+      effectiveSkillSlugs.splice(qaIdx, 0, "game-ui-frontend");
+    } else {
+      effectiveSkillSlugs.push("game-ui-frontend");
+    }
+  }
   if (
     project.engineId === "three-3d" &&
     lookSpec?.presetId === "pixel-diorama-3d" &&
