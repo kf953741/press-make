@@ -411,7 +411,7 @@ const ZH_ENGINE_OR_3D = "(?:(?:用|使用|基于)\\s*three(?:\\.js)?\\s*)?(?:(?:
 const ZH_STYLE_MOD =
   "(?:(?:精致微缩|微缩黄铜|黄铜微缩|黄铜机械|机械黄铜|黄铜发条|发条黄铜|复古黄铜|机械机关|钟表微缩|黄铜|微缩|发条|机械)(?:风格|画风|质感)?(?:的)?\\s*)?";
 const ZH_INTRO =
-  "(?:(?:请|帮我|我想|我要|想要|给我)\\s*)?(?:(?:用|使用|基于)\\s*three(?:\\.js)?\\s*)?(?:(?:做|制作|创建|开发|造|来)\\s*(?:一款|一个|个)?)?\\s*";
+  "(?:请\\s*)?(?:(?:帮我|我想要?|我要|想要|给我)\\s*)?(?:(?:用|使用|基于)\\s*three(?:\\.js)?\\s*)?(?:(?:做|制作|创建|开发|造|来)\\s*(?:一款|一个|个)?)?\\s*";
 const ZH_GEAR_ACTION =
   "(?:旋转|转动|拨动|拧动|转)(?:耦合)?(?:黄铜|发条|机械)?齿轮(?:来|去|以|并)?\\s*";
 const ZH_PUZZLE_BOX_GOAL =
@@ -436,7 +436,7 @@ const EN_ENGINE = "(?:3d|three\\.js)";
 const EN_WRAPPER =
   `(?:(?:please\\s+)?(?:(?:make|build|create)\\s+)?(?:(?:a|an)\\s+)?(?:${EN_ENGINE}\\s+)?(?:${EN_STYLE}(?:\\s+style)?\\s+)?(?:${EN_ENGINE}\\s+)?(?:(?:rule[- ]?)?puzzle\\s+)?(?:(?:mini[- ]?)?game\\s+)?(?:(?:using|with|in)\\s+(?:three\\.js|3d|${EN_STYLE}(?:\\s+style)?)\\s+)?(?:(?:where|in\\s+which)\\s+(?:you|the\\s+player|players)\\s+|to\\s+)?)`;
 const EN_GEAR_ACTION =
-  "(?:rotate|turn|spin|twist|actuate)\\s+(?:the\\s+|coupled\\s+|brass\\s+|clockwork\\s+)?gears?\\s+(?:to|and)\\s+";
+  "(?:rotate|turn|spin|twist|actuate)\\s+(?:(?:a|the)\\s+)?(?:coupled\\s+)?(?:(?:brass|clockwork)\\s+)?gears?\\s+(?:to|and)\\s+";
 const EN_PUZZLE_BOX_GOAL =
   "(?:open|unlock|solve)\\s+(?:(?:a|an|the)\\s+)?(?:miniature\\s+)?(?:brass\\s+|clockwork\\s+|mechanical\\s+|wooden\\s+)?puzzle\\s*box";
 const EN_BRASS_CLOCK_GOAL =

@@ -268,6 +268,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     const positiveCases = [
       { prompt: "做个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
       { prompt: "做一个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
+      { prompt: "请帮我做个旋转耦合黄铜齿轮打开机关盒的游戏", presetId: "puzzle-box" },
       { prompt: "用 Three.js 做个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
       { prompt: "做个旋转齿轮打开机关盒的游戏；画风：精致微缩。", presetId: "puzzle-box" },
       { prompt: "make a game where you rotate gears to open a puzzle box", presetId: "puzzle-box" },
@@ -277,6 +278,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       { prompt: "做个转动齿轮修好黄铜座钟的游戏；画风：精致微缩。", presetId: "brass-clock" },
       { prompt: "make a game where you turn gears to repair a brass clock", presetId: "brass-clock" },
       { prompt: "Build a brass clockwork game where you rotate gears to fix a brass clock.", presetId: "brass-clock" },
+      { prompt: "Turn the coupled brass gears to repair a brass mantel clock.", presetId: "brass-clock" },
     ] as const;
 
     const durations: number[] = [];
@@ -337,6 +339,10 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       "做一个 3D 微缩黄铜座钟机关盒修复游戏，旋转啮合齿轮并检验棘轮连动",
       "机关盒",
       "黄铜座钟",
+      "gear clockwork puzzle box",
+      "turn the coupled brass gears to repair a brass mantel clock using an isometric watercolor style",
+      "做个旋转齿轮打开机关盒的游戏；画风：纸雕。；画风：精致微缩。",
+      "做个旋转齿轮打开机关盒的游戏。\n隔行写一个额外的游戏",
     ];
 
     for (const prompt of negativePrompts) {

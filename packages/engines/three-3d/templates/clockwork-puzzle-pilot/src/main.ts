@@ -79,13 +79,12 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function parseQueryStart(): { seed: number; sceneId: string; initiallyMuted: boolean } {
+function parseQueryStart(): { seed: number; sceneId: string } {
   const params = new URLSearchParams(window.location.search);
-  const rawSeed = Number(params.get("seed"));
+  const rawSeed = Number(params.get("seed")?.trim() || NaN);
   const seed = Number.isSafeInteger(rawSeed) && rawSeed >= 0 ? rawSeed : 42;
   const sceneId = params.get("scene")?.trim() || "main";
-  const initiallyMuted = params.get("pm_muted") === "1";
-  return { seed, sceneId, initiallyMuted };
+  return { seed, sceneId };
 }
 
 function createClockFaceTexture(): THREE.CanvasTexture {
@@ -288,7 +287,9 @@ function bootClockworkPilot(): void {
   let automaticStep = true;
   let accumulator = 0;
   let lastFrameMs = performance.now();
-  let muted = queryStart.initiallyMuted;
+  // The preview server owns pm_muted and can lift it with an authenticated parent message.
+  // Keep the game's mute button independent so a muted Stage load can later be unmuted.
+  let muted = false;
   let cameraZoom = 1;
   let lidOpenProgress = 0;
   let clockRepairProgress = 0;
@@ -1495,7 +1496,7 @@ function bootClockworkPilot(): void {
   });
 
   const bindActionButton = (button: HTMLButtonElement, actionId: string) => {
-    let lastTouchMs = 0;
+    let lastTouchMs = -Infinity;
     button.addEventListener("touchend", (ev) => {
       lastTouchMs = performance.now();
       unlockAudioFromTrustedInput(ev);

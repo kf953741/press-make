@@ -334,10 +334,13 @@ export async function initStudioProject(
   const isLocalRulePuzzleSkeleton = params.skeletonId === LOCAL_RULE_PUZZLE_SKELETON_ID;
   let localRulePuzzleMatch: EligibleLocalRulePuzzleResolution | null = null;
   if (isLocalRulePuzzleSkeleton) {
-    if (params.engineId && params.engineId !== "three-3d") {
+    if (params.engineId !== undefined && params.engineId !== "three-3d") {
       throw new Error(
         `Internal skeleton "${LOCAL_RULE_PUZZLE_SKELETON_ID}" requires engine "three-3d" (received "${params.engineId}")`,
       );
+    }
+    if (params.preparedOriginal || params.lookPreset) {
+      throw new Error(`Internal skeleton "${LOCAL_RULE_PUZZLE_SKELETON_ID}" requires a local prompt and its authored clockwork look`);
     }
     const rawPrompt = params.initialPrompt?.trim() ?? "";
     if (!rawPrompt) {

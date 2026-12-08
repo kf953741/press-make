@@ -505,6 +505,7 @@ function startWorkbench(): void {
     onClose: () => {
       communityPlayerModal.close();
       syncWorkspaceModeUi(false);
+      projects.resumeWorkspaceStage();
       if (document.activeElement === document.body) dom.navModeCreate.focus();
     },
     showToast,
@@ -547,6 +548,7 @@ function startWorkbench(): void {
     if (stageState.stageFullscreen) preview.setStageFullscreen(false);
     if (stageState.theatreMode) preview.setStageTheatreMode(false);
     syncWorkspaceModeUi(true);
+    projects.suspendWorkspaceStageMount();
     communityGallery.open();
   }
 
@@ -556,6 +558,7 @@ function startWorkbench(): void {
     } else {
       communityPlayerModal.close();
       syncWorkspaceModeUi(false);
+      projects.resumeWorkspaceStage();
     }
   }
 
@@ -795,6 +798,7 @@ function startWorkbench(): void {
       (dom.stagePane.classList.contains("is-tuning-floating") ||
         el("view-tuning").classList.contains("tuning-floating-drawer"));
     if (tab !== "game") {
+      projects.suspendWorkspaceStageMount();
       preview.setStageMoreOpen(false);
       preview.cancelStageRecording();
       if (!isFloatingTuning) {
@@ -817,6 +821,7 @@ function startWorkbench(): void {
     }
     preview.syncSceneInspectorVisibility();
     if (tab === "game" || isFloatingTuning) preview.resumeDeferredMount();
+    if (tab === "game") projects.resumeWorkspaceStage();
     if (tab === "assets") {
       void assets.refreshWorkspaceMediaSection();
     }
@@ -853,6 +858,7 @@ function startWorkbench(): void {
     preview.renderStageConsoleDrawer();
     const snap = projectState.snapshot;
     const currentPreview = stage.getCurrentPreview();
+    const isPilot = projects.isLocalPlayablePilot(snap);
     const ab = stage.getAbState();
     const inAb = Boolean(ab?.active);
     const bridgeMode = stage.getBridgeMode();
@@ -939,9 +945,11 @@ function startWorkbench(): void {
     } else if (isBlankPreV1 && !currentPreview) {
       dom.stageStateDot.classList.add("amber");
       dom.stageStateText.textContent = "空白项目 · 待首版构建";
-    } else if (projects.isLocalPlayablePilot(snap) && mountedRev === null && !currentPreview) {
+    } else if (isPilot && (!currentPreview || bridgeMode !== "connected")) {
       dom.stageStateDot.classList.add("amber");
-      dom.stageStateText.textContent = "待构建与验收 v1";
+      dom.stageStateText.textContent = snap.pointers.previewRev === null
+        ? "待构建与验收 v1"
+        : `v${snap.pointers.previewRev} 已封存 · 舞台待加载`;
     } else if (stageState.aiPreviewPending) {
       dom.stageStateDot.classList.add("amber");
       dom.stageStateText.textContent = `v${snap.pointers.previewRev} 可试玩${mountedRev === null ? "" : ` · 当前 v${mountedRev}`}`;
@@ -963,7 +971,7 @@ function startWorkbench(): void {
     const showProgress = isAnyWriteRunning();
     dom.turnProgressBanner.classList.toggle("open", showProgress);
     if (showProgress) {
-      dom.turnProgressLabel.textContent = !currentPreview
+      dom.turnProgressLabel.textContent = isPilot && !currentPreview
         ? (turnState.activeTurnPhase ? `${turnState.activeTurnPhase}…` : "正在构建与验收首版 v1…")
         : turnState.activeTurnPhase
           ? `${turnState.activeTurnPhase}（当前游戏仍可继续试玩）`
@@ -1035,7 +1043,13 @@ function startWorkbench(): void {
 
     projects.renderBlankStageBanner();
     if (controllersReady) liveGrowth.syncProjectSnapshot(snap, currentPreview);
+    const welcomeStyle = !dom.welcomeOverlay.classList.contains("hidden") && dom.inpWelcomeHeroIdea.value.trim()
+      ? studioUx.welcomeBrief.getSelectedRecipeFamily()
+      : null;
     studioUx.syncProjectState(snap);
+    if (welcomeStyle && studioUx.welcomeBrief.getSelectedRecipeFamily() !== welcomeStyle) {
+      studioUx.welcomeBrief.selectRecipeFamily(welcomeStyle);
+    }
     settings.updateAiFooterChrome();
   }
 
@@ -1242,9 +1256,15 @@ function startWorkbench(): void {
       const isStartupProjectCurrent = () => Boolean(existing && !projectState.projectSwitching &&
         projectState.snapshot?.projectSessionId === existing.projectSessionId);
       if (existing && isStartupProjectCurrent()) {
+        const isStartupPilot = projects.isLocalPlayablePilot(existing);
+        if (isStartupPilot && !communityGallery.isOpen()) projects.closeWelcome();
         projects.renderRail();
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
-        await stream.refreshChatHistory(existing);
+        if (isStartupPilot) {
+          void stream.refreshChatHistory(existing).catch(() => {});
+        } else {
+          await stream.refreshChatHistory(existing);
+        }
         if (!isStartupProjectCurrent()) return;
         tuning.syncDraftFromSnapshot();
         tuning.renderTuningPanel();
@@ -1268,10 +1288,8 @@ function startWorkbench(): void {
           if (!isStartupProjectCurrent()) return;
           updateStatusChrome();
           settings.renderGodotUi();
-        } else if (projects.isLocalPlayablePilot(existing)) {
-          await projects.ensureLocalPilotReady(existing, {
-            isCurrent: isStartupProjectCurrent,
-          });
+        } else if (isStartupPilot) {
+          await projects.ensureLocalPilotReady(existing);
         } else {
           await preview.mountPreviewRevision({ captureFreeze: false });
         }

@@ -126,7 +126,9 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
       { name: "poster-card", engineId: "three-3d", initialPrompt: "墙上有机关盒海报，我想做卡牌" },
       { name: "multi-stage", engineId: "three-3d", initialPrompt: "做个旋转齿轮打开机关盒的游戏，还要三关和联机" },
       { name: "unsupported-style", engineId: "three-3d", initialPrompt: "做个旋转齿轮打开机关盒的游戏；画风：温暖粘土。" },
-    ];
+      { name: "look-override", engineId: "three-3d", initialPrompt: "做个旋转齿轮打开机关盒的游戏", lookPreset: "unbound-neon" },
+      { name: "prepared-original", engineId: "three-3d", initialPrompt: "做个旋转齿轮打开机关盒的游戏", preparedOriginal: { expandedPrompt: "Adapt the clockwork game as a multiplayer boss battle" } },
+    ] as const;
 
     for (const tc of badCases) {
       const targetDir = path.join(root, tc.name);
@@ -137,6 +139,8 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
           engineId: tc.engineId,
           skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID,
           ...(tc.initialPrompt !== undefined ? { initialPrompt: tc.initialPrompt } : {}),
+          ...("lookPreset" in tc ? { lookPreset: tc.lookPreset } : {}),
+          ...("preparedOriginal" in tc ? { preparedOriginal: tc.preparedOriginal } : {}),
           playtestSuiteVersion: "test@1",
         }),
       ).rejects.toThrow();

@@ -824,12 +824,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   }
 
   const preference = readArtRecipePromptPreference(rawPrompt);
-  const localRulePuzzleMatch = matchLocalRulePuzzleGrammar({
-    prompt: rawPrompt,
-    ...(input.engineId ? { engineId: input.engineId } : {}),
-    ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
-    ...(input.preferredArtRecipeFamily ? { preferredArtRecipeFamily: input.preferredArtRecipeFamily } : {}),
-  });
+  const localRulePuzzleMatch = matchLocalRulePuzzleGrammar(input);
   const gameplayBrief = preference?.brief ?? rawPrompt;
   const preferredFamily =
     input.preferredArtRecipeFamily ??
@@ -1034,17 +1029,10 @@ export function resolveEligibleLocalRulePuzzle(
   input: FastFirstPlayableDirectorInput,
 ): EligibleLocalRulePuzzleResolution | null {
   if (!input.prompt.trim()) return null;
-  const grammarMatch = matchLocalRulePuzzleGrammar({
-    prompt: input.prompt,
-    ...(input.engineId ? { engineId: input.engineId } : {}),
-    ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
-    ...(input.preferredArtRecipeFamily ? { preferredArtRecipeFamily: input.preferredArtRecipeFamily } : {}),
-  });
-  if (!grammarMatch) return null;
   const plan = planFastFirstPlayable(input);
   if (!plan.localPlayable) return null;
   return {
-    preset: grammarMatch.preset,
+    preset: LOCAL_RULE_PUZZLE_PRESETS[plan.localPlayable.presetId],
     plan,
     localPlayable: plan.localPlayable,
   };

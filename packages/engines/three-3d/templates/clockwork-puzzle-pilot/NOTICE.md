@@ -1,12 +1,12 @@
-# Third-Party Notices & Asset Attribution
+# Clockwork Puzzle Pilot
 
-This project template (`clockwork-puzzle-pilot`) is 100% self-contained and makes zero external network requests.
+Copyright 2026 Fei Kang and PressMake Contributors.
 
-## Included Components & Assets
+The template source and original procedural assets are licensed under the Apache License, Version 2.0 (Apache-2.0).
 
-- **3D Geometry & Materials**: Procedurally generated in-browser using Three.js geometry primitives (`ExtrudeGeometry`, `CylinderGeometry`, `BoxGeometry`, `TorusGeometry`, `CanvasTexture`) and `@pressmake/three-runtime` procedural craft materials (`createClockworkPuzzleCraftSuite`). Licensed under Apache-2.0.
-- **Audio Feedback**: Procedurally synthesized in-browser via Web Audio API oscillators and noise buffers (`createClockworkPuzzleCraftSuite` / `createCraftAudioSynth`). Zero external audio files. Licensed under Apache-2.0.
-- **Typography**: Uses local operating system UI fonts only (`system-ui`, `"PingFang SC"`, `"Microsoft YaHei"`, `sans-serif`, `Georgia`, `serif`). Zero external web fonts.
-- **Third-Party Libraries**:
-  - Three.js — MIT License (bundled locally from workspace dependencies)
-  - Press Make Runtime & Game SDK (`@pressmake/three-runtime`, `@pressmake/game-sdk`) — Apache-2.0 License
+The template generates its geometry and materials in Three.js, synthesizes its sound effects through Web Audio, and uses locally installed system fonts.
+
+## Bundled libraries
+
+- Three.js is distributed under the MIT License.
+- The PressMake Three Runtime and Game SDK are distributed under Apache-2.0.

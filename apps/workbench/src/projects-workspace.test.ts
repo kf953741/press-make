@@ -606,6 +606,8 @@ function makeWelcomeDom() {
   return dom;
 }
 
+const PILOT_ARTIFACT_DIGEST = "a".repeat(64);
+
 function makePilotSnapshot(opts: {
   projectId: string;
   projectSessionId: string;
@@ -639,7 +641,7 @@ function makePilotSnapshot(opts: {
     busyByOtherProcess: false,
     needsRepair: false,
     activeTurn: null,
-    revisions: opts.previewRev ? [{ revision: opts.previewRev }] : [],
+    revisions: opts.previewRev ? [{ revision: opts.previewRev, artifactDigestHex: PILOT_ARTIFACT_DIGEST }] : [],
     config: { specs: [], values: {} },
     constraints: opts.creatorRequest ? { creatorRequest: opts.creatorRequest } : {},
     assetsManifest: { slots: [] },
@@ -654,14 +656,19 @@ function createWelcomeHarness(opts?: {
   planImpl?: (req: { prompt: string; preferredArtRecipeFamily?: ArtRecipeFamilyId }) => Promise<FastFirstPlayablePlanResponse>;
   ensureV1Impl?: (req: { projectId: string; projectSessionId: string; turnToken?: string }) => Promise<TurnExecutionResult | null>;
   initialProject?: StudioProjectSnapshot | null;
+  createGate?: Promise<void>;
+  mountGate?: Promise<void>;
 }) {
   const state = createWorkbenchState();
   const dom = makeWelcomeDom();
   let welcomeStyle: ArtRecipeFamilyId | null = opts?.initialStyle ?? null;
   let composerStyle: ArtRecipeFamilyId | null = null;
   let currentPreview: PreviewSessionInfo | null = null;
+  let bridgeMode = "connected";
   let activeSnapshot: StudioProjectSnapshot | null = opts?.initialProject ?? null;
   state.project.snapshot = activeSnapshot;
+  const projectsByPath = new Map<string, StudioProjectSnapshot>();
+  if (activeSnapshot) projectsByPath.set(activeSnapshot.workspaceDir, activeSnapshot);
 
   let projectCounter = 0;
   const createdRequests: Array<Record<string, unknown>> = [];
@@ -672,6 +679,7 @@ function createWelcomeHarness(opts?: {
   const streamNotes: Array<{ role: string; text: string; actionLabel?: string; onAction?: () => void }> = [];
   const toasts: string[] = [];
   const composerSubmitSpy = vi.fn(async () => {});
+  const openAiSettingsSpy = vi.fn(async () => {});
   const setComposerPromptTextSpy = vi.fn();
   const unmountSpy = vi.fn(async () => {
     currentPreview = null;
@@ -687,6 +695,7 @@ function createWelcomeHarness(opts?: {
     })),
     createManagedProject: vi.fn(async (req: Record<string, unknown>) => {
       createdRequests.push(req);
+      await opts?.createGate;
       projectCounter += 1;
       const snap = makePilotSnapshot({
         projectId: `proj-${projectCounter}`,
@@ -699,41 +708,37 @@ function createWelcomeHarness(opts?: {
         ...(typeof req.initialPrompt === "string" ? { creatorRequest: req.initialPrompt } : {}),
       });
       activeSnapshot = snap;
+      projectsByPath.set(snap.workspaceDir, snap);
       return snap;
     }),
     openProject: vi.fn(async ({ projectDir }: { projectDir: string }) => {
-      if (activeSnapshot && activeSnapshot.workspaceDir === projectDir) {
-        return { ...activeSnapshot, projectSessionId: `${activeSnapshot.projectSessionId}-reopen` };
-      }
-      throw new Error(`Unknown dir ${projectDir}`);
+      const project = projectsByPath.get(projectDir);
+      if (!project) throw new Error(`Unknown dir ${projectDir}`);
+      activeSnapshot = { ...project, projectSessionId: `${project.projectSessionId}-reopen` };
+      projectsByPath.set(projectDir, activeSnapshot);
+      return activeSnapshot;
+    }),
+    closeProject: vi.fn(async () => {
+      activeSnapshot = null;
+      return { ok: true };
     }),
     getProjectState: vi.fn(async () => activeSnapshot),
     ensureV1Bootstrapped: vi.fn(async (req: { projectId: string; projectSessionId: string; turnToken?: string }) => {
       ensureV1Calls.push(req);
-      if (opts?.ensureV1Impl) {
-        const res = await opts.ensureV1Impl(req);
-        if (res?.committed && res.revision && activeSnapshot) {
-          activeSnapshot = {
-            ...activeSnapshot,
-            pointers: { ...activeSnapshot.pointers, previewRev: res.revision.revision, casVersion: 2 },
-            syncState: { ...activeSnapshot.syncState, syncedCasVersion: 2 },
-            revisions: [res.revision],
-          } as StudioProjectSnapshot;
-        }
-        return res;
-      }
-      if (activeSnapshot) {
+      const res = opts?.ensureV1Impl ? await opts.ensureV1Impl(req) : {
+        committed: true,
+        revision: { revision: 1, artifactDigestHex: PILOT_ARTIFACT_DIGEST },
+      } as TurnExecutionResult;
+      if (res?.committed && res.revision && activeSnapshot) {
         activeSnapshot = {
           ...activeSnapshot,
-          pointers: { ...activeSnapshot.pointers, previewRev: 1, casVersion: 2 },
+          pointers: { ...activeSnapshot.pointers, previewRev: res.revision.revision, casVersion: 2 },
           syncState: { ...activeSnapshot.syncState, syncedCasVersion: 2 },
-          revisions: [{ revision: 1 } as never],
-        } as StudioProjectSnapshot;
+          revisions: [res.revision],
+        };
+        projectsByPath.set(activeSnapshot.workspaceDir, activeSnapshot);
       }
-      return {
-        committed: true,
-        revision: { revision: 1 },
-      } as unknown as TurnExecutionResult;
+      return res;
     }),
     enhancePrompt: vi.fn(async (req: Record<string, unknown>) => {
       enhanceCalls.push(req);
@@ -764,6 +769,7 @@ function createWelcomeHarness(opts?: {
       setAbState: vi.fn(),
       unmount: unmountSpy,
       getCurrentPreview: () => currentPreview,
+      getBridgeMode: () => bridgeMode,
       getAbState: () => null,
       getLastProjection: () => null,
     } as never,
@@ -793,10 +799,13 @@ function createWelcomeHarness(opts?: {
       renderGodotUi: vi.fn(),
       refreshGodotStatus: vi.fn(async () => null),
       refreshOnboardingCapabilities: vi.fn(async () => {}),
+      openAiSettingsModal: openAiSettingsSpy,
     } as never,
     assets: {
       syncArtBibleSnapshot: vi.fn(),
+      invalidateImageCandidates: vi.fn(),
       resetWorkspaceAssets: vi.fn(),
+      resetWorkspaceMedia: vi.fn(),
       renderAssetsPanel: vi.fn(),
       renderArtBibleCard: vi.fn(),
       refreshWorkspaceMediaSection: vi.fn(async () => {}),
@@ -815,15 +824,24 @@ function createWelcomeHarness(opts?: {
       setStageMoreOpen: vi.fn(),
       resetLanPreview: vi.fn(),
       applyStageAspectForSkeleton: vi.fn(),
-      mountPreviewRevision: vi.fn(async (mountOpts: { projectSessionId?: string; revision?: number }) => {
+      mountPreviewRevision: vi.fn(async (mountOpts: {
+        projectSessionId?: string;
+        revision?: number;
+        signal?: AbortSignal;
+        settleCandidate?: (accept: boolean) => Promise<boolean>;
+      }) => {
         mountCalls.push(mountOpts);
+        await opts?.mountGate;
+        if (mountOpts.signal?.aborted || (mountOpts.settleCandidate && !await mountOpts.settleCandidate(true))) {
+          return null;
+        }
         currentPreview = {
           projectSessionId: mountOpts.projectSessionId ?? state.project.snapshot?.projectSessionId ?? "",
           revision: mountOpts.revision ?? state.project.snapshot?.pointers.previewRev ?? null,
           isPrebuiltSample: false,
           baseUrl: "http://127.0.0.1:41234",
           origin: "http://127.0.0.1:41234",
-          artifactDigestHex: "a".repeat(64),
+          artifactDigestHex: PILOT_ARTIFACT_DIGEST,
           artifactDigestLabel: "aaaaaaaa",
           bridgeNonce: "nonce",
           frameAncestorsOrigin: "pressmake://workbench",
@@ -899,15 +917,22 @@ function createWelcomeHarness(opts?: {
     streamNotes,
     toasts,
     composerSubmitSpy,
+    openAiSettingsSpy,
     setComposerPromptTextSpy,
     unmountSpy,
     submitWelcome,
     setWelcomeStyle: (next: ArtRecipeFamilyId | null) => {
+      dom.welcomeOverlay.dispatchEvent({
+        type: "click",
+        target: { closest: () => ({ dataset: { briefRecipe: next ?? "auto" } }) },
+      });
       welcomeStyle = next;
     },
+    setBridgeMode: (next: string) => { bridgeMode = next; },
     getComposerStyle: () => composerStyle,
     setActiveSnapshot: (snap: StudioProjectSnapshot | null) => {
       activeSnapshot = snap;
+      if (snap) projectsByPath.set(snap.workspaceDir, snap);
     },
   };
 }
@@ -1006,6 +1031,8 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
       expect(h.ensureV1Calls).toHaveLength(0);
       expect(h.dom.composerInput.value).toBe(prompt);
       expect(h.getComposerStyle()).toBe("sunlit-craft-ceramic");
+      h.dom.btnBlankStartAi.dispatchEvent({ type: "click" });
+      expect(h.openAiSettingsSpy).toHaveBeenCalledWith("agent");
     }
 
     // Connected: negative prompt falls through verbatim to enhancePrompt with original text
@@ -1084,6 +1111,7 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     hStyle.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
     hStyle.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
     hStyle.setWelcomeStyle("sunlit-craft-ceramic");
+    hStyle.setWelcomeStyle("tactile-clockwork-diorama");
     latePlanStyle.resolve(await runRealFastPlanner({ prompt: "做个旋转齿轮打开机关盒的游戏" }));
     await new Promise<void>((resolve) => setTimeout(resolve, 15));
     expect(hStyle.createdRequests).toHaveLength(0);
@@ -1097,9 +1125,13 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     h3.dom.inpWelcomeHeroIdea.value = "做个转动齿轮修好黄铜座钟的游戏";
     // While IME composing -> ignored
     h3.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionstart" });
+    h3.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true });
     h3.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
     expect(h3.planCalls).toHaveLength(0);
     h3.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionend" });
+    h3.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
+    expect(h3.planCalls).toHaveLength(0);
+    h3.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "keyup", key: "Enter" });
     // Rapid double submit -> only 1 planning call, 1 project, 1 v1!
     h3.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
     h3.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
@@ -1111,6 +1143,123 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     expect(h3.mountCalls).toHaveLength(1);
   });
 
+  it("preserves rewritten text and resets the host selection when create completes after the Welcome request was cancelled", async () => {
+    const createGate = deferred<void>();
+    const h = createWelcomeHarness({ createGate: createGate.promise, initialStyle: "tactile-clockwork-diorama" });
+    h.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
+    await h.submitWelcome();
+    expect(h.createdRequests).toHaveLength(1);
+    h.dom.inpWelcomeHeroIdea.value = "做个卡牌游戏";
+    h.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "input" });
+    h.setWelcomeStyle("sunlit-craft-ceramic");
+    await h.submitWelcome();
+    expect(h.createdRequests).toHaveLength(1);
+
+    createGate.resolve();
+    await vi.waitFor(() => expect(h.state.project.projectSwitching).toBe(false));
+    expect(h.desktop.closeProject).toHaveBeenCalledOnce();
+    expect(h.state.project.snapshot).toBeNull();
+    expect(h.dom.inpWelcomeHeroIdea.value).toBe("做个卡牌游戏");
+    expect(h.dom.welcomeOverlay.classList.contains("hidden")).toBe(false);
+    expect(h.ensureV1Calls).toHaveLength(0);
+    expect(h.mountCalls).toHaveLength(0);
+  });
+
+  it("restores the previous project when create completes after navigation and mounts it on return", async () => {
+    const createGate = deferred<void>();
+    const previous = makePilotSnapshot({
+      projectId: "previous",
+      projectSessionId: "previous-session",
+      name: "Previous project",
+      workspaceDir: "/tmp/previous",
+      previewRev: 1,
+    });
+    const h = createWelcomeHarness({ createGate: createGate.promise, initialProject: previous });
+    h.dom.inpWelcomeHeroIdea.value = "做个转动齿轮修好黄铜座钟的游戏";
+    await h.submitWelcome();
+    expect(h.createdRequests).toHaveLength(1);
+    h.workspace.cancelWelcomePreparation();
+    h.dom.appWindow.classList.add("mode-community");
+    createGate.resolve();
+    await vi.waitFor(() => expect(h.state.project.projectSwitching).toBe(false));
+    expect(h.desktop.openProject).toHaveBeenCalledWith({ projectDir: previous.workspaceDir, autoBootstrapV1: false });
+    expect(h.state.project.snapshot?.project.projectId).toBe(previous.project.projectId);
+    expect(h.dom.appWindow.classList.contains("mode-community")).toBe(true);
+    expect(h.ensureV1Calls).toHaveLength(0);
+    expect(h.mountCalls).toHaveLength(0);
+
+    h.dom.appWindow.classList.remove("mode-community");
+    h.workspace.closeWelcome();
+    h.workspace.resumeWorkspaceStage();
+    await vi.waitFor(() => expect(h.mountCalls).toHaveLength(1));
+    expect(h.mountCalls[0]).toMatchObject({ projectSessionId: "previous-session-reopen", revision: 1 });
+  });
+
+  it("awaits an authenticated Stage mount and retries the sealed revision if the Stage bridge is unavailable", async () => {
+    const mountGate = deferred<void>();
+    const h = createWelcomeHarness({ mountGate: mountGate.promise });
+    h.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
+    await h.submitWelcome();
+    expect(h.state.project.snapshot?.pointers.previewRev).toBe(1);
+    expect(h.state.turn.isBootstrapping).toBe(true);
+    expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(false);
+    expect(h.mountCalls[0]).toMatchObject({ revision: 1, settleCandidate: expect.any(Function) });
+
+    h.setBridgeMode("legacy");
+    mountGate.resolve();
+    await vi.waitFor(() => expect(h.state.turn.isBootstrapping).toBe(false));
+    expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(false);
+    const retry = h.streamNotes.find((note) => note.actionLabel === "重新挂载舞台");
+    expect(retry?.onAction).toBeTypeOf("function");
+
+    h.setBridgeMode("connected");
+    retry?.onAction?.();
+    await vi.waitFor(() => expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(true));
+    expect(h.createdRequests).toHaveLength(1);
+    expect(h.ensureV1Calls).toHaveLength(1);
+    expect(h.mountCalls).toHaveLength(2);
+  });
+
+  it("waits for the ledger record before mounting a pilot when the bootstrap response reports a commit", async () => {
+    const h = createWelcomeHarness();
+    vi.mocked(h.desktop.getProjectState as () => Promise<StudioProjectSnapshot>).mockRejectedValueOnce(
+      new Error("snapshot read interrupted"),
+    );
+    h.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
+    await h.submitWelcome();
+    expect(h.createdRequests).toHaveLength(1);
+    expect(h.ensureV1Calls).toHaveLength(1);
+    expect(h.mountCalls).toHaveLength(0);
+
+    const reopen = h.streamNotes.find((note) => note.actionLabel === "重新打开项目");
+    expect(reopen?.onAction).toBeTypeOf("function");
+    reopen?.onAction?.();
+    await vi.waitFor(() => expect(h.mountCalls).toHaveLength(1));
+    expect(h.mountCalls[0]).toMatchObject({ revision: 1 });
+    expect(h.ensureV1Calls).toHaveLength(1);
+  });
+
+  it("resumes the same sealed revision after a Stage load is interrupted by navigation to Welcome", async () => {
+    const mountGate = deferred<void>();
+    const h = createWelcomeHarness({ mountGate: mountGate.promise });
+    h.dom.inpWelcomeHeroIdea.value = "做个转动齿轮修好黄铜座钟的游戏";
+    await h.submitWelcome();
+    expect(h.mountCalls).toHaveLength(1);
+    h.dom.btnRailHome.dispatchEvent({ type: "click" });
+    expect(h.mountCalls[0]!.signal).toMatchObject({ aborted: true });
+    mountGate.resolve();
+    await vi.waitFor(() => expect(h.state.turn.isBootstrapping).toBe(false));
+    expect(h.dom.welcomeOverlay.classList.contains("hidden")).toBe(false);
+    expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(false);
+
+    h.dom.btnWelcomeResume.dispatchEvent({ type: "click" });
+    h.workspace.resumeWorkspaceStage();
+    await vi.waitFor(() => expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(true));
+    expect(h.createdRequests).toHaveLength(1);
+    expect(h.ensureV1Calls).toHaveLength(1);
+    expect(h.mountCalls[1]).toMatchObject({ revision: 1, projectSessionId: "sess-1" });
+  });
+
   it("retries failed v1 bootstrap in the SAME project and shares pilot open/cold-start recovery without prebuilt fallback", async () => {
     let attempt = 0;
     const h = createWelcomeHarness({
@@ -1120,7 +1269,7 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
         if (attempt === 1) {
           return { committed: false, errorMessage: "simulated build failure" } as unknown as TurnExecutionResult;
         }
-        return { committed: true, revision: { revision: 1 } } as unknown as TurnExecutionResult;
+        return { committed: true, revision: { revision: 1, artifactDigestHex: PILOT_ARTIFACT_DIGEST } } as TurnExecutionResult;
       },
     });
     h.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
@@ -1158,6 +1307,7 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     });
     coldUnsealed.state.project.snapshot = unsealedSnap;
     coldUnsealed.setActiveSnapshot(unsealedSnap);
+    coldUnsealed.workspace.closeWelcome();
     await coldUnsealed.workspace.ensureLocalPilotReady(unsealedSnap);
     expect(coldUnsealed.ensureV1Calls).toHaveLength(1);
     expect(coldUnsealed.mountCalls).toHaveLength(1);

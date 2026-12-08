@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type Page } from "playwright-core";
@@ -62,6 +63,7 @@ interface StudioHostLike {
     revision: number | null;
     isPrebuiltSample: boolean;
     artifactDigestHex: string;
+    bridgeNonce: string;
     seed: number;
     sceneId: string;
   }>;
@@ -245,6 +247,153 @@ function readSnap(page: Page): Promise<GameSnap> {
   return page.evaluate(() =>
     (window as unknown as { __PRESSMAKE__: { getSnapshot: () => GameSnap } }).__PRESSMAKE__.getSnapshot(),
   );
+}
+
+async function verifyStageBridgeAndMute(
+  browser: Browser,
+  startPreview: (parentOrigin: string) => ReturnType<StudioHostLike["startPreview"]>,
+): Promise<{ preview: Awaited<ReturnType<StudioHostLike["startPreview"]>>; mountPreviewMs: number }> {
+  let stageUrl = "";
+  const parent = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><iframe title="Stage" src="${stageUrl}" width="1100" height="620" sandbox="allow-scripts allow-same-origin"></iframe>`);
+  });
+  await new Promise<void>((resolve, reject) => {
+    parent.once("error", reject);
+    parent.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  let page: Page | undefined;
+  try {
+    const address = parent.address();
+    if (!address || typeof address === "string") throw new Error("Missing Stage fixture address");
+    const parentOrigin = `http://127.0.0.1:${address.port}`;
+    const started = performance.now();
+    const preview = await startPreview(parentOrigin);
+    const mountPreviewMs = performance.now() - started;
+    expect(preview).toMatchObject({ revision: 1, isPrebuiltSample: false });
+    stageUrl = `${preview.baseUrl}/?pm_bridge=1&amp;pm_muted=1`;
+    page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    // Use the desktop origin envelope for the Stage SDK, as in the Wave 3
+    // fixture. The preview guard receives real messages from the HTTP parent.
+    await page.route(`${preview.origin}/__pm_bridge_nonce`, (route) => route.fulfill({
+      json: { protocolVersion: 1, nonce: preview.bridgeNonce, parentOrigin: "pressmake://workbench" },
+    }));
+    const consoleMessages: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleMessages.push(message.text());
+    });
+    await page.goto(parentOrigin, { waitUntil: "load" });
+    const frame = page.frames().find((candidate) => candidate.url().startsWith(preview.origin));
+    expect(frame, JSON.stringify({ frames: page.frames().map((candidate) => candidate.url()), consoleMessages })).toBeDefined();
+    await frame!.locator("#btn-start:enabled").waitFor();
+
+    const digest = await page.evaluate(({ origin, nonce }) => new Promise<string>((resolve, reject) => {
+      const target = document.querySelector("iframe")!.contentWindow!;
+      const timeout = window.setTimeout(() => {
+        window.removeEventListener("message", onMessage);
+        reject(new Error("Stage did not draw a verified frame"));
+      }, 9_000);
+      function onMessage(event: MessageEvent) {
+        if (event.source !== target || event.origin !== origin ||
+            event.data?.type !== "pm:preview:frameReady" || event.data?.nonce !== nonce) return;
+        window.clearTimeout(timeout);
+        window.removeEventListener("message", onMessage);
+        resolve(event.data.artifactDigestHex);
+      }
+      window.addEventListener("message", onMessage);
+      target.postMessage({ type: "pm:preview:checkFrame", protocolVersion: 1, nonce }, origin);
+    }), { origin: preview.origin, nonce: preview.bridgeNonce });
+    expect(digest).toBe(preview.artifactDigestHex);
+
+    const projection = await frame!.evaluate((nonce) => new Promise<{
+      objects: Array<{ objectId: string }>;
+    }>((resolve, reject) => {
+      let port: MessagePort | undefined;
+      const connect = () => {
+        port?.close();
+        const channel = new MessageChannel();
+        port = channel.port1;
+        port.onmessage = ({ data }) => {
+          if (data?.type === "pm:bridge:ready" && data.nonce === nonce && data.pointEditFrame) {
+            port?.postMessage({ type: "pm:bridge:point_edit_frame", reqId: "pilot-edit-frame" });
+          } else if (data?.type === "pm:bridge:point_edit_frame" && data.reqId === "pilot-edit-frame") {
+            cleanup();
+            resolve(data);
+          }
+        };
+        window.dispatchEvent(new MessageEvent("message", {
+          data: { type: "pm:bridge:connect", protocolVersion: 1, nonce },
+          origin: "pressmake://workbench", source: window.parent, ports: [channel.port2],
+        }));
+      };
+      const cleanup = () => {
+        window.clearInterval(retry);
+        window.clearTimeout(timeout);
+        port?.close();
+      };
+      const retry = window.setInterval(connect, 250);
+      const timeout = window.setTimeout(() => {
+        cleanup();
+        reject(new Error("No Stage point-edit frame"));
+      }, 10_000);
+      connect();
+    }), preview.bridgeNonce);
+    expect(projection).toMatchObject({ phase: "menu", sceneId: "main", seed: 42 });
+    for (const gearId of ["gear-a", "gear-b", "lock-l"]) {
+      expect(projection.objects.find((object) => object.objectId === gearId)).toMatchObject({
+        pickable: true,
+        screenBounds: { w: expect.any(Number), h: expect.any(Number) },
+        editableProps: expect.arrayContaining(["color", "roughness", "scale"].map((key) =>
+          expect.objectContaining({ key, applyPolicy: "live" }),
+        )),
+      });
+    }
+    expect(projection.objects.find((object) => object.objectId === "main-camera")).toMatchObject({
+      editableProps: [expect.objectContaining({ key: "zoom", applyPolicy: "live" })],
+    });
+
+    await frame!.locator("#btn-start").click();
+    await frame!.locator("#btn-gear-a").click();
+    await frame!.waitForFunction(() => {
+      const snap = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => GameSnap } }).__PRESSMAKE__.getSnapshot();
+      return snap.metrics.movesUsed === 1 && snap.metrics.cooldownTicksRemaining === 0;
+    });
+    expect(await frame!.evaluate(() => {
+      const snap = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => GameSnap } }).__PRESSMAKE__.getSnapshot();
+      return snap.metrics.audioOutputPeak;
+    })).toBe(0);
+
+    await page.evaluate(({ origin, nonce }) => new Promise<void>((resolve, reject) => {
+      const target = document.querySelector("iframe")!.contentWindow!;
+      const timeout = window.setTimeout(() => {
+        window.removeEventListener("message", onMessage);
+        reject(new Error("Stage did not acknowledge unmute"));
+      }, 5_000);
+      function onMessage(event: MessageEvent) {
+        if (event.source !== target || event.origin !== origin ||
+            event.data?.type !== "pm:preview:muteAck" || event.data?.nonce !== nonce ||
+            event.data?.requestSeq !== 1 || event.data?.muted !== false) return;
+        window.clearTimeout(timeout);
+        window.removeEventListener("message", onMessage);
+        resolve();
+      }
+      window.addEventListener("message", onMessage);
+      target.postMessage({ type: "pm:preview:setMuted", protocolVersion: 1, nonce, requestSeq: 1, muted: false }, origin);
+    }), { origin: preview.origin, nonce: preview.bridgeNonce });
+    await frame!.locator("#btn-gear-b").click();
+    await frame!.waitForFunction(() => {
+      const snap = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => GameSnap } }).__PRESSMAKE__.getSnapshot();
+      return snap.metrics.audioOutputPeak > 0.001;
+    }, undefined, { polling: 10, timeout: 5_000 });
+    return { preview, mountPreviewMs };
+  } finally {
+    await page?.close().catch(() => {});
+    await new Promise<void>((resolve) => {
+      parent.close(() => resolve());
+      parent.closeAllConnections();
+    });
+  }
 }
 
 async function waitForCooldownClear(page: Page): Promise<void> {
@@ -793,16 +942,14 @@ describe("Local Rule-Puzzle Pilot — Real Zero-Key StudioHost v1 Promotion & Du
           ).toHaveLength(2);
 
           // Mount sealed v1 via real StudioHost preview server (never prebuilt sample!)
-          const tMount = performance.now();
-          const previewInfo = await host.startPreview({
-            projectId: created.project.projectId,
-            projectSessionId: created.projectSessionId,
-            revision: 1,
-            frameAncestorsOrigin: "http://127.0.0.1",
-          });
-          const mountPreviewMs = performance.now() - tMount;
-          expect(previewInfo.isPrebuiltSample).toBe(false);
-          expect(previewInfo.revision).toBe(1);
+          const { preview: previewInfo, mountPreviewMs } = await verifyStageBridgeAndMute(browser, (frameAncestorsOrigin) =>
+            host.startPreview({
+              projectId: created.project.projectId,
+              projectSessionId: created.projectSessionId,
+              revision: 1,
+              frameAncestorsOrigin,
+            }),
+          );
 
           // Real Chromium full loop on Desktop (keyboard/mouse) AND Mobile Portrait (touch taps)
           const desktopRun = await runFullPlaythroughOnViewport({
