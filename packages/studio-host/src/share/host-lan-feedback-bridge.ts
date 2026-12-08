@@ -41,7 +41,11 @@ export interface StartHostLanFeedbackPreviewInput {
 
 export interface HostLanFeedbackPreviewContext {
   readonly handle: LanFeedbackServerHandle;
-  readonly info: LanPreviewSessionInfo;
+  readonly info: LanPreviewSessionInfo & {
+    readonly projectId: string;
+    readonly projectSessionId: string;
+    readonly artifactDigestHex: string;
+  };
   readonly runtimeSession: RuntimeSession;
   readonly baseBookmarkId: string;
   readonly allowedSceneIds: readonly string[];
@@ -349,39 +353,21 @@ export async function startHostLanFeedbackPreview(
       : undefined;
 
   const paramSpecByKey = new Map(parameters.map((spec) => [spec.key, spec] as const));
-  const isCompatibleSpecValue = (
-    spec: RuntimeDeclaredParameterSpec,
-    value: RuntimeEditablePropValue | undefined,
-  ): value is RuntimeEditablePropValue => {
-    if (value === undefined) return false;
-    if (spec.type === "boolean") return typeof value === "boolean";
-    if (spec.type === "string" || spec.type === "color") return typeof value === "string";
-    if (typeof value !== "number" || !Number.isFinite(value)) return false;
-    if (spec.min !== undefined && value < spec.min) return false;
-    if (spec.max !== undefined && value > spec.max) return false;
-    return true;
-  };
   const declaredScenes = new Set(
     entities.map((entity) => entity.sceneId).filter((s): s is string => typeof s === "string" && s.length > 0),
   );
   const sessionEntities: RuntimeEntityDocumentEntry[] = entities.map((entity) => {
-    if (!entity.tuningKeys || entity.tuningKeys.length === 0) return entity;
-    const nextProps: Record<string, RuntimeEditablePropValue> = { ...(entity.props ?? {}) };
-    const validTuningKeys: string[] = [];
-    for (const key of entity.tuningKeys) {
+    let props: Record<string, RuntimeEditablePropValue> | undefined;
+    // Templates can declare tuning bindings whose values live only in config.
+    // RuntimeSession still validates explicit props and all declared bindings.
+    for (const key of entity.tuningKeys ?? []) {
+      if (entity.props && Object.hasOwn(entity.props, key)) continue;
       const spec = paramSpecByKey.get(key);
       if (!spec) continue;
-      const baseline = key in paramValues ? paramValues[key] : (nextProps[key] ?? spec.defaultValue);
-      if (!isCompatibleSpecValue(spec, baseline)) continue;
-      nextProps[key] = baseline;
-      validTuningKeys.push(key);
+      props ??= { ...entity.props };
+      props[key] = Object.hasOwn(paramValues, key) ? paramValues[key]! : spec.defaultValue;
     }
-    const { tuningKeys: _ignored, ...rest } = entity;
-    return {
-      ...rest,
-      ...(validTuningKeys.length > 0 ? { tuningKeys: validTuningKeys } : {}),
-      ...(Object.keys(nextProps).length > 0 ? { props: nextProps } : {}),
-    };
+    return props ? { ...entity, props } : entity;
   });
   const existingEntityIds = new Set(entities.map((entity) => entity.entityId));
   for (const allowedScene of allowedSceneIds) {
@@ -472,13 +458,16 @@ export async function startHostLanFeedbackPreview(
   }
   const qrSvg = qrSvgByUrl[url]!;
 
-  const info: LanPreviewSessionInfo = {
+  const info: HostLanFeedbackPreviewContext["info"] = {
     active: true,
+    projectId: input.ctx.project.projectId,
+    projectSessionId: input.ctx.projectSessionId,
     url,
     allUrls,
     hostIp,
     port: handle.port,
     revision: input.targetRevNum,
+    artifactDigestHex: input.artifact.artifactDigestHex,
     artifactDigestLabel: input.artifact.artifactDigestLabel,
     seed: input.seed,
     sceneId: input.sceneId,

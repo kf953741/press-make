@@ -83,11 +83,8 @@ export function isLanSessionExpired(
   nowMs = Date.now(),
 ): boolean {
   if (!info || !info.active) return true;
-  if (typeof info.expiresAt === "string" && info.expiresAt.trim().length > 0) {
-    const expMs = Date.parse(info.expiresAt);
-    return !Number.isFinite(expMs) || expMs <= nowMs;
-  }
-  return false;
+  const expMs = Date.parse(info.expiresAt ?? "");
+  return !Number.isFinite(expMs) || expMs <= nowMs;
 }
 
 export function formatLanExpiryLabel(expiresAt?: string, nowMs = Date.now()): string {
@@ -1359,7 +1356,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   let inFlightLanStart: { targetKey: string; seq: number; promise: Promise<void> } | null = null;
   let lanModalMode: "idle" | "loading" | "ready" | "action" | "saving" = "idle";
   let lanCurrentActionId: LanActionId | null = null;
-  let lanSaveInFlight = false;
+  let lanSaveSeq: number | null = null;
 
   function enqueueLanOp<T>(fn: () => Promise<T>): Promise<T> {
     const result = lanOpChain.then(fn, fn);
@@ -1447,7 +1444,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnLanCloseKeep.textContent = hasActiveServer ? "后台保持" : "关闭";
     const showStop = hasActiveServer || (lanModalMode === "loading" && Boolean(inFlightLanStart));
     dom.btnLanStop.classList.toggle("hidden", !showStop);
-    dom.btnLanStop.disabled = lanSaveInFlight;
+    dom.btnLanStop.disabled = lanSaveSeq !== null;
   }
 
   function renderLanActionView(view: LanModalActionView): void {
@@ -1804,7 +1801,8 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function applyLanModalSelectedUrl(pickedUrl: string, showSwitchHint: boolean): void {
     const info = stageState.lanPreview;
-    if (!info || !info.active || isLanSessionExpired(info)) return;
+    if (lanModalMode !== "ready" || !info || isLanSessionExpired(info) ||
+        (pickedUrl !== info.url && !info.allUrls.includes(pickedUrl))) return;
     const nextQrSvg = resolveLanQrSvgForUrl(info, pickedUrl);
     if (!nextQrSvg) return;
     resetLanCopyFeedback();
@@ -1888,14 +1886,20 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function validateLanResponseForTarget(info: LanPreviewSessionInfo, target: VerifiedLanTarget): string | null {
     if (!info || !info.active) return "局域网试玩服务未处于运行状态";
-    if (!info.url || !Array.isArray(info.allUrls) || info.allUrls.length === 0) {
+    if (!info.url || !Array.isArray(info.allUrls) || !info.allUrls.includes(info.url)) {
       return "LAN preview requires a non-loopback IPv4 network interface";
     }
     if (!resolveLanQrSvgForUrl(info, info.url)) return "未能为当前局域网地址生成匹配的二维码";
+    if (!("projectId" in info) || info.projectId !== target.projectId ||
+        !("projectSessionId" in info) || info.projectSessionId !== target.projectSessionId) {
+      return "局域网服务返回的项目会话与当前舞台不一致";
+    }
     if (info.revision !== target.revision) {
       return `局域网服务返回的版本（v${info.revision ?? "?"}）与当前舞台（v${target.revision}）不一致`;
     }
-    if (info.artifactDigestLabel !== target.artifactDigestLabel) {
+    if (!("artifactDigestHex" in info) || !isValidFullSha256Hex(info.artifactDigestHex) ||
+        info.artifactDigestHex.toLowerCase() !== target.artifactDigestHex ||
+        info.artifactDigestLabel !== target.artifactDigestLabel) {
       return `局域网服务返回的 v${target.revision} 产物摘要与当前舞台不一致`;
     }
     if (info.seed !== target.seed || info.sceneId !== target.sceneId) {
@@ -1905,6 +1909,21 @@ export function createPreviewStage(context: PreviewStageContext) {
       return "局域网试玩链接已过期，请重新生成";
     }
     return null;
+  }
+
+  function renderLanTargetChanged(eligibility: LanShareEligibility): void {
+    if (eligibility.kind !== "ready") {
+      renderLanActionView(eligibility.view);
+      return;
+    }
+    const revision = eligibility.target.revision;
+    renderLanActionView({
+      tone: "info",
+      title: "舞台状态已更新",
+      description: `请重新核验当前舞台并为 v${revision} 生成二维码。`,
+      statusText: `请重新核验 v${revision} 后生成二维码`,
+      primaryAction: { id: "retry-lan", label: `核验并生成 v${revision} 二维码` },
+    });
   }
 
   function renderLanStartFailure(err: unknown): void {
@@ -1937,45 +1956,47 @@ export function createPreviewStage(context: PreviewStageContext) {
     const isCurrent = () =>
       seq === localState.lanPreviewSeq &&
       projectState.snapshot?.projectSessionId === target.projectSessionId &&
+      projectState.snapshot.project.projectId === target.projectId &&
       !projectState.projectSwitching;
-
-    if (!isSameLanTarget(activeLanBinding, target) || isLanSessionExpired(activeLanBinding?.info)) {
-      renderLanLoadingState(`正在准备 v${target.revision} 扫码试玩链接…`);
-    }
 
     const opPromise = enqueueLanOp(async () => {
       if (!isCurrent()) return;
+      const snapshot = await context.projects.refreshSnapshot(target.projectSessionId, { skipWhileSwitching: true });
+      // A slider or inspector edit may be queued while the visible draft still looks clean.
+      await context.creatorSession?.flushPendingEdits();
+      if (!isCurrent()) return;
+      if (!snapshot) {
+        if (isLanModalOpen()) renderLanStartFailure(new Error("暂时无法读取当前正式版本，请重试"));
+        return;
+      }
       const recheckBefore = evaluateLanShareEligibility();
       if (recheckBefore.kind !== "ready" || lanTargetKey(recheckBefore.target) !== targetKey) {
-        if (isLanModalOpen()) {
-          if (recheckBefore.kind !== "ready") renderLanActionView(recheckBefore.view);
-          else renderLanLoadingState(`正在同步 v${recheckBefore.target.revision}…`);
-        }
+        if (isLanModalOpen()) renderLanTargetChanged(recheckBefore);
         return;
       }
 
+      const binding = activeLanBinding;
       if (
-        isSameLanTarget(activeLanBinding, target) &&
-        activeLanBinding &&
-        !isLanSessionExpired(activeLanBinding.info) &&
+        binding && isSameLanTarget(binding, target) &&
+        !isLanSessionExpired(binding.info) &&
         typeof desktop.getLanPreviewStatus === "function"
       ) {
         const hostStatus = await desktop.getLanPreviewStatus().catch(() => null);
+        await context.creatorSession?.flushPendingEdits();
         if (!isCurrent()) return;
         const recheckReuse = evaluateLanShareEligibility();
         if (recheckReuse.kind !== "ready" || lanTargetKey(recheckReuse.target) !== targetKey) {
-          if (isLanModalOpen() && recheckReuse.kind !== "ready") {
-            renderLanActionView(recheckReuse.view);
-          }
+          if (isLanModalOpen()) renderLanTargetChanged(recheckReuse);
           return;
         }
         if (
-          hostStatus &&
-          hostStatus.url === activeLanBinding.url &&
+          activeLanBinding === binding && hostStatus &&
+          hostStatus.url === binding.url &&
           validateLanResponseForTarget(hostStatus, target) === null
         ) {
-          const nextSelected = resolveLanQrSvgForUrl(hostStatus, activeLanBinding.selectedUrl)
-            ? activeLanBinding.selectedUrl
+          const nextSelected = hostStatus.allUrls.includes(binding.selectedUrl) &&
+            resolveLanQrSvgForUrl(hostStatus, binding.selectedUrl)
+            ? binding.selectedUrl
             : hostStatus.url;
           activeLanBinding = {
             ...target,
@@ -1989,14 +2010,11 @@ export function createPreviewStage(context: PreviewStageContext) {
           shell.updateStatusChrome();
           return;
         }
-        activeLanBinding = null;
-        stageState.lanPreview = null;
-        clearLanExpiryTimer();
-        if (isLanModalOpen()) {
-          renderLanLoadingState(`正在准备 v${target.revision} 扫码试玩链接…`);
-        }
       }
 
+      activeLanBinding = null;
+      stageState.lanPreview = null;
+      clearLanExpiryTimer();
       const info = await desktop.startLanPreview({
         projectId: target.projectId,
         projectSessionId: target.projectSessionId,
@@ -2004,6 +2022,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         seed: target.seed,
         sceneId: target.sceneId,
       });
+      await context.creatorSession?.flushPendingEdits();
 
       if (!isCurrent()) {
         if (typeof desktop.stopLanPreview === "function") {
@@ -2017,12 +2036,8 @@ export function createPreviewStage(context: PreviewStageContext) {
         if (typeof desktop.stopLanPreview === "function") {
           await desktop.stopLanPreview().catch(() => {});
         }
-        activeLanBinding = null;
-        stageState.lanPreview = null;
-        clearLanExpiryTimer();
-        if (isLanModalOpen() && recheckAfter.kind !== "ready") {
-          renderLanActionView(recheckAfter.view);
-        }
+        if (!isCurrent()) return;
+        if (isLanModalOpen()) renderLanTargetChanged(evaluateLanShareEligibility());
         shell.updateStatusChrome();
         return;
       }
@@ -2032,9 +2047,6 @@ export function createPreviewStage(context: PreviewStageContext) {
         if (typeof desktop.stopLanPreview === "function") {
           await desktop.stopLanPreview().catch(() => {});
         }
-        activeLanBinding = null;
-        stageState.lanPreview = null;
-        clearLanExpiryTimer();
         throw new Error(validationErr);
       }
 
@@ -2052,6 +2064,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
     const entry = { targetKey, seq, promise: opPromise };
     inFlightLanStart = entry;
+    renderLanLoadingState(`正在准备 v${target.revision} 扫码试玩链接…`);
     try {
       await opPromise;
     } catch (err) {
@@ -2069,23 +2082,18 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   async function handleLanSaveAndGenerate(): Promise<void> {
-    if (lanSaveInFlight) return;
+    if (lanSaveSeq !== null) return;
     const snap = projectState.snapshot;
-    if (!snap) {
-      renderLanActionView(evaluateLanShareEligibility().kind !== "ready"
-        ? (evaluateLanShareEligibility() as Extract<LanShareEligibility, { view: LanModalActionView }>).view
-        : {
-            tone: "info",
-            title: "当前未打开项目",
-            description: "请先打开项目后再试。",
-            statusText: "当前未打开项目",
-          });
+    const eligibility = evaluateLanShareEligibility();
+    if (!snap || eligibility.kind !== "dirty_draft") {
+      renderLanTargetChanged(eligibility);
       return;
     }
     const origSessionId = snap.projectSessionId;
+    const expectedCasVersion = snap.pointers.casVersion + 1;
     const seq = ++localState.lanPreviewSeq;
     inFlightLanStart = null;
-    lanSaveInFlight = true;
+    lanSaveSeq = seq;
     const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
     renderLanActionView({
       tone: "info",
@@ -2111,7 +2119,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         reason: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      lanSaveInFlight = false;
+      if (lanSaveSeq === seq) lanSaveSeq = null;
     }
 
     if (
@@ -2127,9 +2135,11 @@ export function createPreviewStage(context: PreviewStageContext) {
       const latestSnap = projectState.snapshot;
       if (
         !latestSnap ||
-        latestSnap.projectSessionId !== origSessionId ||
+        receipt.projectSessionId !== origSessionId ||
+        receipt.revision !== nextRev ||
         latestSnap.pointers.previewRev !== receipt.revision ||
-        (receipt.casVersion !== null && latestSnap.pointers.casVersion !== receipt.casVersion) ||
+        receipt.casVersion !== expectedCasVersion ||
+        latestSnap.pointers.casVersion !== receipt.casVersion ||
         shell.isSyncPendingSnapshot(latestSnap)
       ) {
         const currentElig = evaluateLanShareEligibility();
@@ -2154,18 +2164,10 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
 
       const target = postSaveElig.target;
-      const mountedNow = stage.getCurrentPreview();
-      const digestMatchesReceipt =
-        (!receipt.artifactDigestHex || target.artifactDigestHex === receipt.artifactDigestHex.toLowerCase()) &&
-        (!receipt.artifactDigestLabel || target.artifactDigestLabel === receipt.artifactDigestLabel) &&
-        (!receipt.mountedPreview ||
-          (mountedNow?.artifactDigestHex?.toLowerCase() === receipt.mountedPreview.artifactDigestHex?.toLowerCase() &&
-            mountedNow?.revision === receipt.mountedPreview.revision));
-
       if (
-        target.revision !== receipt.revision ||
-        (receipt.casVersion !== null && target.casVersion !== receipt.casVersion) ||
-        !digestMatchesReceipt
+        !receipt.mountedPreview || stage.getCurrentPreview() !== receipt.mountedPreview ||
+        target.artifactDigestHex !== receipt.artifactDigestHex?.toLowerCase() ||
+        target.artifactDigestLabel !== receipt.artifactDigestLabel
       ) {
         renderLanActionView({
           tone: "error",
@@ -2181,8 +2183,8 @@ export function createPreviewStage(context: PreviewStageContext) {
       return;
     }
 
-    if (receipt.status === "noop") {
-      await openLanPreviewModal();
+    if (receipt.status === "noop" || receipt.status === "superseded") {
+      renderLanTargetChanged(evaluateLanShareEligibility());
       return;
     }
 
@@ -2208,12 +2210,6 @@ export function createPreviewStage(context: PreviewStageContext) {
       return;
     }
 
-    if (receipt.status === "superseded") {
-      const currentElig = evaluateLanShareEligibility();
-      if (currentElig.kind !== "ready") renderLanActionView(currentElig.view);
-      return;
-    }
-
     const reason = receipt.reason ?? "试玩门禁未通过";
     renderLanActionView({
       tone: "error",
@@ -2226,7 +2222,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   async function handleLanPrimaryAction(): Promise<void> {
     const actionId = lanCurrentActionId;
-    if (!actionId || lanSaveInFlight) return;
+    if (!actionId || lanSaveSeq !== null) return;
     if (actionId === "save-and-generate") {
       await handleLanSaveAndGenerate();
       return;
@@ -2363,7 +2359,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.lanPreviewModal.classList.add("open");
     dom.lanPreviewModal.setAttribute("aria-hidden", "false");
 
-    if (lanSaveInFlight) return;
+    if (lanSaveSeq !== null) return;
 
     const eligibility = evaluateLanShareEligibility();
     if (eligibility.kind !== "ready") {
@@ -2380,7 +2376,8 @@ export function createPreviewStage(context: PreviewStageContext) {
       inFlightLanStart.targetKey === targetKey &&
       inFlightLanStart.seq === localState.lanPreviewSeq
     ) {
-      await inFlightLanStart.promise;
+      // The initiating request renders failures for every joined click.
+      await inFlightLanStart.promise.catch(() => {});
       return;
     }
 
@@ -2396,7 +2393,8 @@ export function createPreviewStage(context: PreviewStageContext) {
   async function stopLanPreviewSession(): Promise<void> {
     const seq = ++localState.lanPreviewSeq;
     inFlightLanStart = null;
-    clearLanExpiryTimer();
+    renderLanLoadingState("正在停止扫码试玩…");
+    dom.btnLanStop.disabled = true;
     try {
       await enqueueLanOp(async () => {
         if (typeof desktop.stopLanPreview === "function") {
@@ -2404,6 +2402,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         }
       });
       if (seq !== localState.lanPreviewSeq) return;
+      clearLanExpiryTimer();
       activeLanBinding = null;
       stageState.lanPreview = null;
       renderLanPreviewModal();
@@ -2411,18 +2410,29 @@ export function createPreviewStage(context: PreviewStageContext) {
       shell.updateStatusChrome();
       shell.showToast("已停止局域网扫码共享");
     } catch (err) {
-      shell.showToast(`停止局域网共享失败：${err instanceof Error ? err.message : String(err)}`);
+      if (seq !== localState.lanPreviewSeq) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      renderLanActionView({
+        tone: "error",
+        title: "停止扫码试玩失败",
+        description: reason,
+        statusText: `停止扫码试玩失败：${reason}`,
+      });
     }
   }
 
   function syncLanPreviewModalWithWorkspace(): void {
     const snap = projectState.snapshot;
+    if (projectState.projectSwitching && isLanModalOpen()) {
+      resetLanPreview();
+      return;
+    }
     if (activeLanBinding) {
       if (isLanSessionExpired(activeLanBinding.info)) {
         handleLanSessionExpired();
         return;
       }
-      if (!snap || projectState.projectSwitching || snap.projectSessionId !== activeLanBinding.projectSessionId) {
+      if (!snap || snap.projectSessionId !== activeLanBinding.projectSessionId) {
         activeLanBinding = null;
         stageState.lanPreview = null;
         clearLanExpiryTimer();
@@ -2435,21 +2445,13 @@ export function createPreviewStage(context: PreviewStageContext) {
     );
     dom.btnLanPreview.classList.toggle("active", isActiveValid);
 
-    if (!isLanModalOpen() || lanModalMode === "loading" || lanModalMode === "saving" || lanSaveInFlight) {
+    if (!isLanModalOpen() || lanModalMode === "loading" || lanModalMode === "saving" || lanSaveSeq !== null) {
       return;
     }
     if (lanModalMode === "ready") {
       const eligibility = evaluateLanShareEligibility();
-      if (eligibility.kind !== "ready") {
-        renderLanActionView(eligibility.view);
-      } else if (!isSameLanTarget(activeLanBinding, eligibility.target)) {
-        renderLanActionView({
-          tone: "info",
-          title: `当前舞台已切换到 v${eligibility.target.revision}`,
-          description: `之前生成的二维码对应旧版本 v${activeLanBinding?.revision ?? "?"}。点击下方按钮为当前 v${eligibility.target.revision} 重新生成二维码。`,
-          statusText: `舞台已切换到 v${eligibility.target.revision}，请重新生成二维码`,
-          primaryAction: { id: "retry-lan", label: `生成 v${eligibility.target.revision} 二维码` },
-        });
+      if (eligibility.kind !== "ready" || !isSameLanTarget(activeLanBinding, eligibility.target)) {
+        renderLanTargetChanged(eligibility);
       } else if (stageState.lanPreview) {
         dom.lanFootStatus.textContent = formatLanExpiryLabel(stageState.lanPreview.expiresAt);
       }
@@ -3830,6 +3832,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       applyLanModalSelectedUrl(pickedUrl, true);
     });
     dom.btnLanCopyUrl.addEventListener("click", async () => {
+      if (!isLanModalOpen() || lanModalMode !== "ready") return;
       const info = stageState.lanPreview;
       if (!info || !info.active || isLanSessionExpired(info)) {
         handleLanSessionExpired();
@@ -3839,7 +3842,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (!text) return;
       try {
         await shell.writeClipboardText(text);
-        if ((dom.lanQrImg.dataset.qrUrl || dom.lanUrlInput.value).trim() !== text) return;
+        if (stageState.lanPreview !== info || !isLanModalOpen() || dom.lanQrImg.dataset.qrUrl !== text) return;
         dom.btnLanCopyUrl.textContent = "已复制 ✓";
         dom.btnLanCopyUrl.classList.add("is-copied");
         if (lanCopyFeedbackTimer !== null) window.clearTimeout(lanCopyFeedbackTimer);
@@ -3967,11 +3970,12 @@ export function createPreviewStage(context: PreviewStageContext) {
     const hadActive = Boolean(activeLanBinding || stageState.lanPreview?.active || inFlightLanStart);
     ++localState.lanPreviewSeq;
     inFlightLanStart = null;
-    lanSaveInFlight = false;
+    lanSaveSeq = null;
     activeLanBinding = null;
     clearLanExpiryTimer();
     stageState.lanPreview = null;
     renderLanPreviewModal();
+    dom.btnLanPreview.classList.remove("active");
     closeLanPreviewModal();
     if (hadActive && typeof desktop.stopLanPreview === "function") {
       void enqueueLanOp(async () => {

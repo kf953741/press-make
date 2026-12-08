@@ -1094,11 +1094,13 @@ function createLanPreviewHarness() {
   const makeLanInfo = (opts: {
     revision: number;
     digestLabel: string;
+    projectId?: string;
+    projectSessionId?: string;
     seed?: number;
     sceneId?: string;
     ips?: string[];
     ttlMs?: number;
-  }): LanPreviewSessionInfo => {
+  }) => {
     const token = `tok${String(++hostTokenCounter).padStart(29, "0")}`;
     const seed = opts.seed ?? 42;
     const sceneId = opts.sceneId ?? "sky-archipelago";
@@ -1110,11 +1112,14 @@ function createLanPreviewHarness() {
     }
     return {
       active: true,
+      projectId: opts.projectId ?? "proj-test",
+      projectSessionId: opts.projectSessionId ?? "sess-1",
       url: allUrls[0]!,
       allUrls,
       hostIp: ips[0]!,
       port: 45123,
       revision: opts.revision,
+      artifactDigestHex: opts.revision === 2 ? V2_HEX : V1_HEX,
       artifactDigestLabel: opts.digestLabel,
       seed,
       sceneId,
@@ -1132,11 +1137,13 @@ function createLanPreviewHarness() {
     revision?: number;
     seed?: number;
     sceneId?: string;
-  }) => {
+  }): Promise<LanPreviewSessionInfo> => {
     const rev = req.revision ?? 1;
     const info = makeLanInfo({
       revision: rev,
       digestLabel: rev === 2 ? V2_LABEL : V1_LABEL,
+      projectId: req.projectId,
+      projectSessionId: req.projectSessionId,
       seed: req.seed ?? 42,
       sceneId: req.sceneId ?? "sky-archipelago",
     });
@@ -1154,7 +1161,9 @@ function createLanPreviewHarness() {
   const stopDraftPreview = vi.fn(async () => ({ ok: true, stoppedActiveDraft: true }));
   const openProjectByPath = vi.fn(async () => {});
   const runBackgroundV1Bootstrap = vi.fn(async () => {});
+  const refreshSnapshot = vi.fn(async () => state.project.snapshot);
   const writeClipboardText = vi.fn(async () => {});
+  const flushPendingEdits = vi.fn(async () => {});
   const toasts: string[] = [];
 
   const handleSaveTuning = vi.fn(async (): Promise<SaveTuningReceipt> => {
@@ -1223,7 +1232,7 @@ function createLanPreviewHarness() {
     stream: { renderStream: vi.fn() },
     projects: {
       renderBlankStageBanner: vi.fn(),
-      refreshSnapshot: vi.fn(async () => state.project.snapshot),
+      refreshSnapshot,
       refreshManagedProjects: vi.fn(async () => {}),
       renderProjectsHubGrid: vi.fn(),
       openProjectByPath,
@@ -1252,6 +1261,7 @@ function createLanPreviewHarness() {
       subscribe: () => () => {},
       hasDirtyDraft: () => creatorDirty,
       hasEntityOverlayChanges: () => creatorEntityOverlay,
+      flushPendingEdits,
       getRecoveryState: () => ({ status: creatorDegraded ? "sync_failed" : "healthy", degraded: creatorDegraded, handoff: null, syncError: null }),
       replayDraftStateToStage: vi.fn(async () => ({ allAcked: true })),
       syncStageProjection: vi.fn(async () => {}),
@@ -1281,7 +1291,9 @@ function createLanPreviewHarness() {
     handleSaveTuning,
     openProjectByPath,
     runBackgroundV1Bootstrap,
+    refreshSnapshot,
     writeClipboardText,
+    flushPendingEdits,
     aiSpy,
     cloudAuthSpy,
     makeLanInfo,
@@ -1318,6 +1330,7 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
     const now = Date.parse("2026-12-09T08:00:00.000Z");
     expect(isLanSessionExpired(null, now)).toBe(true);
     expect(isLanSessionExpired({ active: false }, now)).toBe(true);
+    expect(isLanSessionExpired({ active: true }, now)).toBe(true);
     expect(isLanSessionExpired({ active: true, expiresAt: "2026-12-09T08:30:00.000Z" }, now)).toBe(false);
     expect(isLanSessionExpired({ active: true, expiresAt: "2026-12-09T07:59:59.000Z" }, now)).toBe(true);
     expect(formatLanExpiryLabel("2026-12-09T08:30:00.000Z", now)).toBe("30 分钟后自动关闭");
@@ -1418,6 +1431,117 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
         expect.objectContaining({ revision: 2, seed: 42, sceneId: "sky-archipelago" }),
       );
       expect(h.extraById.get("lan-version-badge")!.textContent).toBe("当前版本 v2");
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it.each([
+    ["project", { projectId: "other-project" }],
+    ["project session", { projectSessionId: "other-session" }],
+    ["revision", { revision: 2 }],
+    ["full artifact digest", { artifactDigestHex: "f".repeat(64) }],
+    ["seed", { seed: 99 }],
+    ["scene", { sceneId: "other-scene" }],
+    ["expiry", { expiresAt: "2000-01-01T00:00:00.000Z" }],
+  ])("renews a matching URL when the host %s is stale", async (_field, stale) => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      await h.previewStage.openLanPreviewModal();
+      const oldStatus = h.state.stage.lanPreview!;
+      h.previewStage.closeLanPreviewModal();
+      h.setHostLanStatus({ ...oldStatus, ...stale });
+
+      const reopening = h.previewStage.openLanPreviewModal();
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.dom.lanUrlInput.value).toBe("");
+      await reopening;
+      expect(h.getLanPreviewStatus).toHaveBeenCalledTimes(1);
+      expect(h.startLanPreview).toHaveBeenCalledTimes(2);
+      expect(h.dom.lanUrlInput.value).not.toBe(oldStatus.url);
+      expect(h.dom.lanQrImg.dataset.qrUrl).toBe(h.dom.lanUrlInput.value);
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("waits for a queued editor change before starting a previously clean Stage share", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      let finishEdit!: () => void;
+      h.flushPendingEdits.mockImplementationOnce(() => new Promise<void>((resolve) => { finishEdit = resolve; }));
+      const opening = h.previewStage.openLanPreviewModal();
+      await vi.waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      h.setCreatorDirty(true);
+      finishEdit();
+      await opening;
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.extraById.get("btn-lan-primary-action")!.textContent).toBe("保存并生成二维码");
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("leaves the QR empty when the ledger cannot be refreshed or points past the active mount", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      h.refreshSnapshot.mockResolvedValueOnce(null);
+      await h.previewStage.openLanPreviewModal();
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      expect(h.dom.lanQrImg.src).toBe("");
+
+      h.refreshSnapshot.mockImplementationOnce(async () => {
+        const snap = h.state.project.snapshot!;
+        snap.pointers.previewRev = 2;
+        snap.pointers.casVersion = 3;
+        snap.revisions.push(makeLanRevisionRecord(2, h.V2_HEX, h.V2_LABEL));
+        return snap;
+      });
+      await h.clickPrimaryAction();
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.stage.getCurrentPreview()).toBe(h.v1Preview);
+      expect(h.extraById.get("btn-lan-primary-action")!.textContent).toBe("挂载 v2 并生成二维码");
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("stops a superseded start when CAS changes and gives the current Stage an explicit retry", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      let finishStart!: (info: LanPreviewSessionInfo) => void;
+      h.startLanPreview.mockImplementationOnce(() => new Promise((resolve) => { finishStart = resolve; }));
+      const opening = h.previewStage.openLanPreviewModal();
+      await vi.waitFor(() => expect(finishStart).toBeTypeOf("function"));
+      h.state.project.snapshot!.pointers.casVersion++;
+      finishStart(h.makeLanInfo({ revision: 1, digestLabel: h.V1_LABEL }));
+      await opening;
+      expect(h.stopLanPreview).toHaveBeenCalledTimes(1);
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.extraById.get("btn-lan-primary-action")!.textContent).toBe("核验并生成 v1 二维码");
+      await h.clickPrimaryAction();
+      expect(h.dom.lanQrCard.classList.contains("hidden")).toBe(false);
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("reports one failure for overlapping failed starts and exposes no QR until retry", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      h.startLanPreview.mockRejectedValueOnce(new Error("LAN preview requires a non-loopback IPv4 network interface"));
+      await Promise.all([h.previewStage.openLanPreviewModal(), h.previewStage.openLanPreviewModal()]);
+      expect(h.startLanPreview).toHaveBeenCalledTimes(1);
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.extraById.get("lan-action-title")!.textContent).toContain("未检测到可用的局域网地址");
     } finally {
       h.previewStage.disposeWave3Tools();
     }
@@ -1535,6 +1659,52 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
     }
   });
 
+  it.each([
+    ["a foreign project session", { projectSessionId: "other-session" }],
+    ["a missing CAS", { casVersion: null }],
+    ["a missing mount receipt", { mountedPreview: null }],
+    ["a mismatched artifact digest", { artifactDigestHex: "f".repeat(64) }],
+  ])("keeps QR empty when the save receipt has %s", async (_reason, staleReceipt) => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      h.setCreatorDirty(true);
+      const save = h.handleSaveTuning.getMockImplementation()!;
+      h.handleSaveTuning.mockImplementationOnce(async () => ({ ...await save(), ...staleReceipt }));
+      await h.previewStage.openLanPreviewModal();
+      await h.clickPrimaryAction();
+      expect(h.stage.getCurrentPreview()?.revision).toBe(2);
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.dom.lanUrlInput.value).toBe("");
+      expect(h.extraById.get("btn-lan-primary-action")!.disabled).toBe(false);
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("keeps an empty QR when the draft is cleared as the save is being prepared", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      h.setCreatorDirty(true);
+      h.handleSaveTuning.mockImplementationOnce(async () => {
+        h.setCreatorDirty(false);
+        return {
+          status: "noop", projectSessionId: "sess-1", revision: 1, casVersion: 2,
+          artifactDigestHex: h.V1_HEX, artifactDigestLabel: h.V1_LABEL, mountedPreview: h.v1Preview,
+        };
+      });
+      await h.previewStage.openLanPreviewModal();
+      await h.clickPrimaryAction();
+      expect(h.startLanPreview).not.toHaveBeenCalled();
+      expect(h.dom.lanQrImg.src).toBe("");
+      expect(h.extraById.get("btn-lan-primary-action")!.textContent).toBe("核验并生成 v1 二维码");
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
   it("shows actionable non-QR states for digest mismatch, A/B compare, unsealed candidate, preset demo, and sync pending", async () => {
     const h = createLanPreviewHarness();
     try {
@@ -1608,8 +1778,7 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
       );
       const click1 = h.previewStage.openLanPreviewModal();
       const click2 = h.previewStage.openLanPreviewModal();
-      await Promise.resolve();
-      expect(h.startLanPreview).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(h.startLanPreview).toHaveBeenCalledTimes(1));
       const multiInfo = h.makeLanInfo({
         revision: 1,
         digestLabel: h.V1_LABEL,
@@ -1641,7 +1810,7 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
         () => new Promise<LanPreviewSessionInfo>((resolve) => { resolveStaleStart = resolve; }),
       );
       const stalePromise = h.previewStage.openLanPreviewModal();
-      await Promise.resolve();
+      await vi.waitFor(() => expect(resolveStaleStart).toBeTypeOf("function"));
       // Switch project while startLanPreview is in flight
       h.state.project.snapshot = makeSnapshot("sess-2");
       h.previewStage.resetLanPreview();
@@ -1663,7 +1832,7 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
         () => new Promise<LanPreviewSessionInfo>((resolve) => { resolveMidEditStart = resolve; }),
       );
       const midEditPromise = h.previewStage.openLanPreviewModal();
-      await Promise.resolve();
+      await vi.waitFor(() => expect(resolveMidEditStart).toBeTypeOf("function"));
       h.setCreatorDirty(true);
       resolveMidEditStart(h.makeLanInfo({ revision: 1, digestLabel: h.V1_LABEL }));
       await midEditPromise;

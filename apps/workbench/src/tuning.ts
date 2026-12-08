@@ -3,7 +3,7 @@ import type { WorkbenchAppContext } from "./app-context.js";
 import { rebaseTuningDraft } from "./creator-flow.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
 import { formatSpecValue, makeTurnToken } from "./state.js";
-import type { PreviewSessionInfo, TurnExecutionResult } from "./types.js";
+import type { PreviewSessionInfo, StudioProjectSnapshot, TurnExecutionResult } from "./types.js";
 
 export interface SaveTuningReceipt {
   readonly status:
@@ -575,7 +575,7 @@ export function createTuningPanel(context: TuningPanelContext) {
     if (snap.needsRepair) return emptyReceipt("blocked", "当前项目工作区需要修复");
     if (snap.busyByOtherProcess) return emptyReceipt("blocked", "项目正被其他进程占用");
     if (projectState.projectSwitching) return emptyReceipt("blocked", "正在切换项目");
-    if (shell.isAnyWriteRunning()) return emptyReceipt("blocked", "当前已有保存或生成任务正在进行");
+    if (snap.activeTurn || shell.isAnyWriteRunning()) return emptyReceipt("blocked", "当前已有保存或生成任务正在进行");
     if (stageState.aiPreviewPending) return emptyReceipt("blocked", "请先切换到新版本预览后再保存");
     if (stage.getAbState()?.active) return emptyReceipt("blocked", "请先退出 A/B 版本对比后再保存");
     if (shell.isSyncPendingSnapshot(snap)) return emptyReceipt("sync_pending", "工作区同步尚未完成，请先恢复工作区");
@@ -585,9 +585,10 @@ export function createTuningPanel(context: TuningPanelContext) {
     preparingSave = true;
     try { await context.creatorSession?.flushPendingEdits(); }
     finally { preparingSave = false; }
-    if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning() ||
-        projectState.projectSwitching || stageState.aiPreviewPending || stage.getAbState()?.active ||
-        shell.isSyncPendingSnapshot(projectState.snapshot)) {
+    const current = projectState.snapshot;
+    if (!current || !shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning() ||
+        projectState.projectSwitching || current.needsRepair || current.busyByOtherProcess || current.activeTurn ||
+        stageState.aiPreviewPending || stage.getAbState()?.active || shell.isSyncPendingSnapshot(current)) {
       return emptyReceipt("superseded", "保存前项目状态已变更，请重试", {
         projectSessionId: snap.projectSessionId,
       });
@@ -610,6 +611,40 @@ export function createTuningPanel(context: TuningPanelContext) {
     }
 
     const token = makeTurnToken("tune");
+    const isCurrentTurn = () => !projectState.projectSwitching &&
+      projectState.snapshot?.projectSessionId === snap.projectSessionId && turnState.activeTurnToken === token;
+    const superseded = () => emptyReceipt("superseded", "保存期间项目或版本已变更", {
+      projectSessionId: snap.projectSessionId,
+    });
+
+    async function remountCommittedRevision(
+      latest: StudioProjectSnapshot | null,
+      revision: number,
+      message: string,
+    ): Promise<SaveTuningReceipt> {
+      if (!latest || latest.pointers.previewRev !== revision ||
+          !isCurrentTurn() || !shell.isCurrentWorkspaceRevision(latest)) return superseded();
+      const record = latest.revisions.find((entry) => entry.revision === revision);
+      syncDraftFromSnapshot();
+      stage.setAbState(null);
+      shell.setActiveTab("game");
+      const mountedPreview = await context.preview.mountPreviewRevision({
+        projectSessionId: latest.projectSessionId,
+        revision,
+        captureFreeze: true,
+      }).catch(() => null);
+      if (!isCurrentTurn() || !shell.isCurrentWorkspaceRevision(latest)) return superseded();
+      shell.showToast(mountedPreview ? message : `v${revision} 已保存，请重新挂载到舞台`);
+      return emptyReceipt("committed", undefined, {
+        projectSessionId: latest.projectSessionId,
+        revision,
+        casVersion: latest.pointers.casVersion,
+        artifactDigestHex: record?.artifactDigestHex ?? null,
+        artifactDigestLabel: record?.artifactDigestLabel ?? null,
+        mountedPreview,
+      });
+    }
+
     try {
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
@@ -627,11 +662,7 @@ export function createTuningPanel(context: TuningPanelContext) {
           turnToken: token,
         });
         const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
-        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) {
-          return emptyReceipt("superseded", "保存期间项目已切换或被新操作替代", {
-            projectSessionId: snap.projectSessionId,
-          });
-        }
+        if (!isCurrentTurn()) return superseded();
         if (promoted?.ok && promoted.committedRevision !== null) {
           if (shell.isSyncPendingSnapshot(latestSnap)) {
             projectState.workspaceSyncPending = true;
@@ -643,30 +674,8 @@ export function createTuningPanel(context: TuningPanelContext) {
               casVersion: latestSnap?.pointers.casVersion ?? null,
             });
           } else {
-            syncDraftFromSnapshot();
-            stage.setAbState(null);
-            shell.setActiveTab("game");
-            const mountedPreview = await context.preview.mountPreviewRevision({
-              projectSessionId: snap.projectSessionId,
-              revision: promoted.committedRevision,
-              captureFreeze: true,
-            });
-            if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) {
-              return emptyReceipt("superseded", "挂载新版本期间项目状态已变更", {
-                projectSessionId: snap.projectSessionId,
-              });
-            }
-            const effectiveSnap = projectState.snapshot ?? latestSnap;
-            const revRecord = effectiveSnap?.revisions.find((r) => r.revision === promoted.committedRevision);
-            shell.showToast(promoted.reason ?? `已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
-            return emptyReceipt("committed", undefined, {
-              projectSessionId: snap.projectSessionId,
-              revision: promoted.committedRevision,
-              casVersion: effectiveSnap?.pointers.casVersion ?? null,
-              artifactDigestHex: revRecord?.artifactDigestHex ?? mountedPreview?.artifactDigestHex ?? null,
-              artifactDigestLabel: revRecord?.artifactDigestLabel ?? mountedPreview?.artifactDigestLabel ?? null,
-              mountedPreview,
-            });
+            return await remountCommittedRevision(latestSnap, promoted.committedRevision,
+              promoted.reason ?? `已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
           }
         } else {
           const reason = promoted?.reason ?? "验证门禁未通过";
@@ -690,11 +699,7 @@ export function createTuningPanel(context: TuningPanelContext) {
       });
 
       const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
-      if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) {
-        return emptyReceipt("superseded", "保存期间项目已切换或被新操作替代", {
-          projectSessionId: snap.projectSessionId,
-        });
-      }
+      if (!isCurrentTurn()) return superseded();
 
       if (res.committed && res.revision) {
         if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap)) {
@@ -720,38 +725,8 @@ export function createTuningPanel(context: TuningPanelContext) {
             artifactDigestLabel: res.revision.artifactDigestLabel ?? null,
           });
         } else {
-          syncDraftFromSnapshot();
-          stage.setAbState(null);
-          shell.setActiveTab("game");
-          const mountedPreview = await context.preview.mountPreviewRevision({
-            projectSessionId: snap.projectSessionId,
-            revision: res.revision.revision,
-            captureFreeze: true,
-          });
-          if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) {
-            return emptyReceipt("superseded", "挂载新版本期间项目状态已变更", {
-              projectSessionId: snap.projectSessionId,
-            });
-          }
-          const effectiveSnap = projectState.snapshot ?? latestSnap;
-          const revRecord = effectiveSnap?.revisions.find((r) => r.revision === res.revision!.revision);
-          shell.showToast(`已保存并通过试玩验收：v${res.revision.revision}`);
-          return emptyReceipt("committed", undefined, {
-            projectSessionId: snap.projectSessionId,
-            revision: res.revision.revision,
-            casVersion: effectiveSnap?.pointers.casVersion ?? null,
-            artifactDigestHex:
-              revRecord?.artifactDigestHex ??
-              res.revision.artifactDigestHex ??
-              mountedPreview?.artifactDigestHex ??
-              null,
-            artifactDigestLabel:
-              revRecord?.artifactDigestLabel ??
-              res.revision.artifactDigestLabel ??
-              mountedPreview?.artifactDigestLabel ??
-              null,
-            mountedPreview,
-          });
+          return await remountCommittedRevision(latestSnap, res.revision.revision,
+            `已保存并通过试玩验收：v${res.revision.revision}`);
         }
       } else if (res.errorCode === "TURN_CANCELLED") {
         const reason = "本次验证已取消，主舞台未受影响";

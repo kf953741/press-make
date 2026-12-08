@@ -28,6 +28,7 @@ import {
 } from "./index.js";
 import { VerificationScheduler, type SharedVerificationSuite } from "../verification/index.js";
 import { CreatorSession } from "../session/creator-session.js";
+import { startHostLanFeedbackPreview } from "./host-lan-feedback-bridge.js";
 
 const tempDirs: string[] = [];
 const activeServers: LanFeedbackServerHandle[] = [];
@@ -842,10 +843,11 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
           expect(lan.active).toBe(true);
           expect(lan.revision).toBe(1);
           expect(lan.artifactDigestLabel).toBe(v1Rec.artifactDigestLabel);
+          expect(lan).toMatchObject({ ...ids, artifactDigestHex: v1Rec.artifactDigestHex });
           expect(lan.seed).toBe(preview.seed);
           expect(lan.sceneId).toBe(preview.sceneId);
           expect(lan.qrSvg).toContain("<svg");
-          expect(host.getLanPreviewStatus()?.url).toBe(lan.url);
+          expect(host.getLanPreviewStatus()).toEqual(lan);
           await host.stopLanPreview();
           expect(host.getLanPreviewStatus()).toBeNull();
         }
@@ -971,6 +973,13 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         expect(v1?.committed).toBe(true);
         const snapV1 = await host.getProjectState();
         const v1Record = snapV1.revisions.find((r) => r.revision === 1)!;
+        const lanV1 = await host.startLanPreview({ ...ids, revision: 1 });
+        expect(lanV1).toMatchObject({ ...ids, artifactDigestHex: v1Record.artifactDigestHex });
+        const v1Runtime = host.getActiveLanFeedbackContext()!.runtimeSession;
+        expect(v1Runtime.getEntityProps("gear-a")).toMatchObject({
+          cascadeCooldownTicks: 4, hintGlowEnabled: true,
+        });
+        await host.stopLanPreview();
 
         // Live Point-to-Edit recolor on gear-a -> creator session becomes dirty
         const draftBefore = await host.getCreatorSessionState(ids);
@@ -988,6 +997,19 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         });
         expect(edited.result.status).toBe("accepted");
         expect(edited.snapshot.dirty).toBe(true);
+        const tuned = await host.dispatchEditCommand({
+          ...ids,
+          command: {
+            operationId: "op-lan-clockwork-tuning",
+            projectSessionEpoch: edited.snapshot.projectSessionEpoch,
+            expectedDocumentRevision: edited.snapshot.documentRevision,
+            target: { kind: "param" },
+            patch: { cascadeCooldownTicks: 7, hintGlowEnabled: false },
+            applyPolicy: "live",
+            source: "slider",
+          },
+        });
+        expect(tuned.result.status).toBe("accepted");
 
         // Failing playtest gate keeps v1 sealed & preserves user's red gear draft
         allowPass = false;
@@ -1032,8 +1054,10 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
 
         const fbCtx = host.getActiveLanFeedbackContext()!;
         expect(fbCtx).not.toBeNull();
-        expect(fbCtx.runtimeSession.getEntityProps("gear-a").color).toBe("#ef4444");
-        expect(fbCtx.runtimeSession.getDocumentEntityProps("gear-a").color).toBe("#ef4444");
+        const expectedProps = { color: "#ef4444", cascadeCooldownTicks: 7, hintGlowEnabled: false };
+        expect(fbCtx.runtimeSession.getEntityProps("gear-a")).toMatchObject(expectedProps);
+        expect(fbCtx.runtimeSession.getDocumentEntityProps("gear-a")).toMatchObject(expectedProps);
+        expect(fbCtx.runtimeSession.getParam("hintGlowEnabled")).toBe(false);
 
         const token = fbCtx.handle.sessionToken;
         const localEntry = `http://127.0.0.1:${lanV2.port}/s/${token}/?seed=${v2Preview.seed}&scene=${encodeURIComponent(v2Preview.sceneId)}`;
@@ -1063,4 +1087,48 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
     },
     90_000,
   );
+
+  it("hydrates missing tuning props and preserves validation of explicit sealed bindings", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pm-lan-bindings-"));
+    tempDirs.push(workspaceDir);
+    const cas = new LocalCasStore(path.join(workspaceDir, "cas"));
+    await cas.init();
+    const artifact = await createSealedMobileLanGame(cas);
+    const editableDoc = {
+      entities: [{ entityId: "kart", kind: "player", sceneId: "main", tuningKeys: ["speed", "assist"], props: { speed: 4 } }],
+      paramValues: { speed: 4 },
+    };
+    const configDoc = {
+      specs: [{ key: "speed", type: "number", min: 1, max: 10 }, { key: "assist", type: "boolean" }],
+      values: { speed: 6, assist: false },
+    };
+    const ctx = {
+      project: { projectId: "lan-bindings", name: "LAN Bindings" },
+      projectSessionId: "lan-bindings-session",
+      ledger: { getRevision: () => ({ sourceRev: "sealed", artifactDigestHex: artifact.artifactDigestHex }) },
+      store: {
+        readSourceFile: async (_sourceRev: string, file: string) => {
+          if (file === "src/config.json") return JSON.stringify(configDoc);
+          if (file === "src/editable-document.json") return JSON.stringify(editableDoc);
+          return null;
+        },
+      },
+    } as unknown as Parameters<typeof startHostLanFeedbackPreview>[0]["ctx"];
+    const openShare = () => startHostLanFeedbackPreview({
+      ctx, artifact, targetRevNum: 1, seed: 42, sceneId: "main", defaultProfileSceneId: "main",
+      lanIps: ["192.168.1.9"], creatorSession: null,
+      feedbackService: new StatefulShareFeedbackService({ workspaceDir, projectId: ctx.project.projectId }),
+    });
+    const session = await openShare();
+    activeServers.push(session.handle);
+    expect(session.runtimeSession.getEntityProps("kart")).toEqual({ speed: 4, assist: false });
+    expect(editableDoc.entities[0]!.props).toEqual({ speed: 4 });
+    expect(configDoc.values).toEqual({ speed: 6, assist: false });
+
+    editableDoc.entities[0]!.props.speed = 5;
+    await expect(openShare()).rejects.toThrow("Conflicting tuning baseline: speed");
+    editableDoc.entities[0]!.props.speed = 4;
+    editableDoc.entities[0]!.tuningKeys.push("unknown");
+    await expect(openShare()).rejects.toThrow("Invalid tuning binding: kart.unknown");
+  });
 });

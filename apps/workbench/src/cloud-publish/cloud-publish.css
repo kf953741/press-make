@@ -954,21 +954,25 @@
 }
 
 /* R4-C: Creator-visible Stage LAN QR button & draft-safe modal states (zero edits to styles.css) */
-#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions {
+[data-ui-mode="creator"] #stage-floating-hud[data-hud-density="compact"] .stage-hud-actions {
   gap: 4px;
 }
 
-#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button {
+[data-ui-mode="creator"] #stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button {
   padding: 0 7px;
   font-size: 11.5px;
 }
 
-#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button.stage-hud-icon-btn {
+[data-ui-mode="creator"] #stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button.stage-hud-icon-btn {
   padding: 0;
 }
 
-#stage-floating-hud[data-hud-density="compact"] .stage-hud-hint {
+[data-ui-mode="creator"] #stage-floating-hud[data-hud-density="compact"] .stage-hud-hint {
   max-width: 28%;
+}
+
+#stage-more-popover #btn-lan-preview > svg {
+  display: none;
 }
 
 #btn-lan-preview.active {

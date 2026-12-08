@@ -425,11 +425,14 @@ async function openLan3dWorkbench(opts: {
             if (qaLan3d.lanMode === "single") {
               activeHostLan = {
                 active: true,
+                projectId,
+                projectSessionId: sessionId,
                 url: urlA,
                 allUrls: [urlA],
                 hostIp: "192.168.31.239",
                 port: 45123,
                 revision: rev,
+                artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
                 artifactDigestLabel: digestLabel,
                 seed,
                 sceneId: scene,
@@ -441,11 +444,14 @@ async function openLan3dWorkbench(opts: {
             }
             activeHostLan = {
               active: true,
+              projectId,
+              projectSessionId: sessionId,
               url: urlA,
               allUrls: [urlA, urlB],
               hostIp: "192.168.31.239",
               port: 45123,
               revision: rev,
+              artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
               artifactDigestLabel: digestLabel,
               seed,
               sceneId: scene,
