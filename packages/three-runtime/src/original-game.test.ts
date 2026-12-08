@@ -1194,6 +1194,40 @@ describe("createOriginalThreeGame", () => {
     game.dispose();
   });
 
+  it("delivers fast native pulses to the opt-in fixed step and clears the previous run on restart", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer();
+    const pending: Array<{ actionId: string; value: number; pressed?: boolean; released?: boolean; pointerId: number }> = [];
+    const activeOnTick: boolean[] = [];
+    const handleTouch = vi.fn();
+    const zone = { id: "fighter-hand", kind: "gesture-zone" };
+    const reset = vi.fn(() => { pending.length = 0; });
+    const game = createOriginalThreeGame({
+      title: "Mobile duel", container: env.containerEl as unknown as HTMLElement, shellOptions: { renderer },
+      mobileControls: { drainTickActions: () => pending.splice(0), dispose() {}, reset, getUiLayoutEntries: () => [zone] },
+      onTouchAction: handleTouch,
+      onFixedStep: ctx => activeOnTick.push(ctx.isTouchActionActive("strike")),
+    });
+    try {
+      const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+      expect(hook.getUiLayout?.()).toEqual([zone]);
+      expect(hook.step).toBeUndefined();
+      hook.setAutomaticStep?.(false);
+      hook.start();
+      pending.push({ actionId: "strike", value: 1, pressed: true, pointerId: 1 }, { actionId: "strike", value: 0, released: true, pointerId: 1 });
+      hook.step!(1);
+      expect(activeOnTick).toEqual([true]);
+      expect(handleTouch.mock.calls).toEqual([["strike", true], ["strike", false]]);
+      pending.push({ actionId: "strike", value: 1, pressed: true, pointerId: 2 });
+      hook.restart(2, true);
+      hook.step!(1);
+      expect(activeOnTick).toEqual([true, false]);
+      expect(reset).toHaveBeenCalledTimes(2);
+      hook.setAutomaticStep?.(true);
+      expect(hook.step).toBeUndefined();
+    } finally { game.dispose(); }
+  });
+
   it("explicitly reports unsupported step() and restoreBookmark() on undeclared legacy games without faking tick advance", () => {
     const env = createMockBrowserEnv();
     const { renderer } = createMockWebGL2Renderer();

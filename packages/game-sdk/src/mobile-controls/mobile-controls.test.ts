@@ -77,7 +77,7 @@ describe("game-sdk — Mobile Controls & Universal UI Surface Adversarial Tests"
     rec.handlePointerUp({ pointerId: 1, clientX: 215, clientY: 642 });
 
     const actions = rec.drainTickActions();
-    expect(actions.map((a) => a.actionId)).toEqual(["dash-heavy"]);
+    expect(actions).toMatchObject([{ actionId: "dash-heavy", pressed: true }, { actionId: "dash-heavy", released: true }]);
     // Tap strictly suppressed after swipe!
     expect(actions.some((a) => a.actionId === "light-attack")).toBe(false);
 
@@ -86,7 +86,7 @@ describe("game-sdk — Mobile Controls & Universal UI Surface Adversarial Tests"
     rec.handlePointerMove({ pointerId: 2, clientX: 210, clientY: 640 });
     rec.handlePointerUp({ pointerId: 2, clientX: 215, clientY: 640 });
     const actions2 = rec.drainTickActions();
-    expect(actions2.map((a) => a.actionId)).toEqual(["evade"]);
+    expect(actions2).toMatchObject([{ actionId: "evade", pressed: true }, { actionId: "evade", released: true }]);
   });
 
   it("suppresses tap after hold, buffers fast down+up pulses between fixed ticks, and clears on cancel/rotation", () => {
@@ -164,6 +164,62 @@ describe("game-sdk — Mobile Controls & Universal UI Surface Adversarial Tests"
     expect(pressed?.y).toBeLessThan(-0.4);
   });
 
+  it("drops undelivered input on cancel or restart and releases only consumed holds", () => {
+    const ctrl = mountMobileControls({ genre: "fighter-duelist", publishUiLayout: false });
+    const rec = ctrl.recognizer;
+    const contact = (pointerId: number, clientX = 185, timeStamp = 0) => ({ pointerId, clientX, clientY: 650, timeStamp });
+    rec.handlePointerDown(contact(1));
+    rec.handlePointerUp(contact(1, 185, 10));
+    ctrl.reset();
+    expect(ctrl.drainTickActions()).toEqual([]);
+
+    rec.handlePointerDown(contact(1));
+    rec.handlePointerMove(contact(1, 228, 30));
+    rec.handlePointerCancel(1);
+    expect(ctrl.drainTickActions()).toEqual([]);
+
+    rec.handlePointerDown(contact(1, 185, 50));
+    rec.handlePointerDown(contact(2, 160, 50));
+    expect(rec.getActivePointerCount()).toBe(1);
+    rec.handlePointerUp(contact(2, 160, 60));
+    rec.advanceTime(160);
+    expect(ctrl.drainTickActions()).toMatchObject([{ actionId: "guard", pressed: true }]);
+    ctrl.setOrientation("landscape");
+    expect(ctrl.paradigm).toBe("split-gesture-fighter");
+    expect(rec.getUiLayoutRegions()).toHaveLength(2);
+    expect(ctrl.drainTickActions()).toMatchObject([{ actionId: "guard", released: true, cancelled: true }]);
+    expect(ctrl.drainTickActions()).toEqual([]);
+    ctrl.dispose();
+  });
+
+  it("handles movement on release, independent direct contacts, and neutral stick edge activation", () => {
+    const fighter = createMobileGestureRecognizer({ paradigm: "one-thumb-gesture" });
+    fighter.handlePointerDown({ pointerId: 1, clientX: 200, clientY: 640, timeStamp: 0 });
+    fighter.handlePointerUp({ pointerId: 1, clientX: 168, clientY: 640, timeStamp: 45 });
+    expect(fighter.drainTickActions().filter(action => action.pressed).map(action => action.actionId)).toEqual(["evade"]);
+
+    const direct = createMobileGestureRecognizer({ paradigm: "direct-manipulation" });
+    direct.handlePointerDown({ pointerId: 1, clientX: 180, clientY: 625 });
+    direct.handlePointerDown({ pointerId: 2, clientX: 230, clientY: 640 });
+    expect(direct.drainTickActions().map(action => [action.pointerId, action.clientX])).toEqual([[1, 180], [2, 230]]);
+    direct.handlePointerCancel(1);
+    expect(direct.drainTickActions()).toMatchObject([{ pointerId: 1, released: true }, { pointerId: 2, phase: "held" }]);
+
+    const stick = mountMobileControls({ paradigm: "floating-stick-minimal-arc", orientation: "landscape", publishUiLayout: false });
+    stick.recognizer.handlePointerDown({ pointerId: 1, clientX: 600, clientY: 200 });
+    stick.recognizer.handlePointerUp({ pointerId: 1, clientX: 600, clientY: 200 });
+    expect(stick.drainTickActions()).toEqual([]);
+    stick.recognizer.handlePointerDown({ pointerId: 2, clientX: 9, clientY: 280 });
+    stick.recognizer.handlePointerMove({ pointerId: 2, clientX: 10, clientY: 280 });
+    expect(stick.drainTickActions()).toEqual([]);
+    stick.recognizer.handlePointerMove({ pointerId: 2, clientX: 55, clientY: 280 });
+    expect(stick.drainTickActions()).toMatchObject([{ actionId: "move", pressed: true, pointerId: 2 }]);
+    stick.recognizer.handlePointerCancel(2);
+    expect(stick.floatingStick?.getState().active).toBe(false);
+    expect(stick.drainTickActions()).toMatchObject([{ actionId: "move", released: true, cancelled: true }]);
+    stick.dispose();
+  });
+
   it("drives FloatingThumbstick, 2-second FirstActionHint, VitalityBar 120ms/300ms trail, and procedural texture cache", () => {
     // Floating stick
     const stick = createFloatingThumbstick({ maxRadiusPx: 50, deadZoneRatio: 0.2, activationWidthFraction: 0.5 });
@@ -184,7 +240,6 @@ describe("game-sdk — Mobile Controls & Universal UI Surface Adversarial Tests"
         { id: "strike", actionId: "light-attack", label: "轻点出招", motion: "tap" },
         { id: "evade", actionId: "evade", label: "后滑闪避", motion: "swipe-left" },
       ],
-      durationMs: 1500,
       reducedMotion: true,
     });
     hint.show();
@@ -193,11 +248,12 @@ describe("game-sdk — Mobile Controls & Universal UI Surface Adversarial Tests"
     // Immediate fade on first confirmed matching input
     expect(hint.confirmAction("light-attack")).toBe(true);
     expect(hint.getState().visible).toBe(false);
-    // Replay from pause resets and shows again, then auto-fades at 1500ms
+    // Replay from pause resets the cue and timing.
     hint.replayFromPause();
     expect(hint.getState().visible).toBe(true);
     expect(hint.getState().replayCount).toBe(1);
-    hint.step(1500);
+    expect(hint.step(1999).visible).toBe(true);
+    hint.step(1);
     expect(hint.getState().visible).toBe(false);
     hint.dispose();
 

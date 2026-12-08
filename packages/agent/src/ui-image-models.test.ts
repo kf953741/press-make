@@ -126,6 +126,8 @@ describe("ui-image-models & universal game-ui-frontend skill budget", () => {
     expect(buildTransparentAssetPrompt("crest", { supportsNativeAlpha: false, chromaKeyLabel: "magenta" })).toContain(
       "magenta",
     );
+    expect(buildTransparentAssetPrompt('A lettered "North Ridge" crest', { supportsNativeAlpha: true }))
+      .toContain("Preserve lettering explicitly requested as part of the subject");
   });
 
   it("promotes game-ui-frontend across all creation routes and stays strictly within 32 KiB file and 48,000-char prompt budgets", async () => {

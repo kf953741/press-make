@@ -241,8 +241,8 @@ export interface UiLayoutAuditPolicyOptions {
   readonly enforceMobileErgonomics?: boolean;
   /** Optional mobile control profile for paradigm-aware ergonomics validation. */
   readonly mobileControlProfile?: MobileControlProfile;
-  /** True when a real native touch probe against gameplay controls or declared gesture regions caused observable gameplay state progression. */
-  readonly gameplayTouchProbeVerified?: boolean;
+  /** Trusted native touch contact that produced a same-tick gameplay differential. */
+  readonly gameplayTouchProbe?: { readonly x: number; readonly y: number; readonly gameplayTarget: boolean };
   readonly maxFixHints?: number;
 }
 
@@ -1213,7 +1213,10 @@ export function evaluateUiLayoutAudit(
   // Mobile Ergonomics Policy Evaluation (portrait & landscape mobile)
   const rawControls = parsedRaw?.controls ?? [];
   const gameplayTouchControls = rawControls.filter((c) => c.isTouch && !isShellChromeControlSummary(c));
-  const declaredGestureRegions = (parsedRaw?.declaredGestureRegions ?? []).filter((g) => g.visible !== false);
+  const declaredGestureRegions = (parsedRaw?.declaredGestureRegions ?? []).filter((g) => g.visible !== false &&
+    Boolean(g.actionIds?.length) && g.rectCss[2] >= 44 && g.rectCss[3] >= 44 &&
+    (!options.mobileControlProfile || g.paradigm === options.mobileControlProfile.paradigm ||
+      (viewport === "mobile-landscape" && options.mobileControlProfile.paradigm === "one-thumb-gesture" && g.paradigm === "split-gesture-fighter")));
 
   if (isMobileVp && parsedRaw?.probeDetected) {
     const isPortrait = viewport === "mobile";
@@ -1225,9 +1228,10 @@ export function evaluateUiLayoutAudit(
       profile?.paradigm === "split-gesture-fighter",
     );
 
-    const maxButtons = isPortrait
-      ? (profile?.maxConcurrentButtonsPortrait ?? (strictErgonomics ? (isFighting ? 1 : 2) : 4))
-      : (profile?.maxConcurrentButtonsLandscape ?? (strictErgonomics ? (isFighting ? 2 : 3) : 5));
+    const policyCap = isPortrait ? (strictErgonomics ? (isFighting ? 1 : 2) : 4)
+      : (strictErgonomics ? (isFighting ? 2 : 3) : 5);
+    const profileCap = isPortrait ? profile?.maxConcurrentButtonsPortrait : profile?.maxConcurrentButtonsLandscape;
+    const maxButtons = Math.min(policyCap, profile?.paradigm === "direct-manipulation" ? 0 : profileCap ?? policyCap);
 
     if (gameplayTouchControls.length > maxButtons) {
       findings.push({
@@ -1276,7 +1280,7 @@ export function evaluateUiLayoutAudit(
         ].filter((r) => !(r[2] >= vv.width * 0.9 && r[3] >= vv.height * 0.9));
         const unionArea = computeRectUnionArea(chromeRects);
         const chromeRatio = unionArea / safeAreaPx;
-        const maxChromeRatio = profile?.maxChromeAreaRatio ?? UI_LAYOUT_AUDIT_DEFAULTS.mobileMaxChromeAreaRatio;
+        const maxChromeRatio = Math.min(profile?.maxChromeAreaRatio ?? 1, UI_LAYOUT_AUDIT_DEFAULTS.mobileMaxChromeAreaRatio);
         if (chromeRatio > maxChromeRatio) {
           findings.push({
             ...baseIssueFields,
@@ -1301,8 +1305,7 @@ export function evaluateUiLayoutAudit(
           const [bx, by, bw, bh] = b.rectCss;
           const dxGap = Math.max(bx - (ax + aw), ax - (bx + bw));
           const dyGap = Math.max(by - (ay + ah), ay - (by + bh));
-          if (dxGap < 0 && dyGap < 0) continue;
-          const separation = dxGap >= 0 && dyGap >= 0 ? Math.hypot(dxGap, dyGap) : Math.max(dxGap, dyGap);
+          const separation = Math.hypot(Math.max(0, dxGap), Math.max(0, dyGap));
           if (separation < UI_LAYOUT_AUDIT_DEFAULTS.mobileMinAdjacentGapPx - 0.01) {
             findings.push({
               ...baseIssueFields,
@@ -1356,10 +1359,10 @@ export function evaluateUiLayoutAudit(
 
   // Per-dimension statuses ("passed" | "failed" | "unverified")
   const hasDomProbe = Boolean(parsedRaw?.probeDetected);
-  const gameplayTouchControlCount =
-    gameplayTouchControls.length + (parsedRaw?.undersizedTouchButtons.length ?? 0);
-  const hasDeclaredGestureControl =
-    declaredGestureRegions.length > 0 && options.gameplayTouchProbeVerified === true;
+  const touchProbe = options.gameplayTouchProbe;
+  const hasDeclaredGestureControl = touchProbe?.gameplayTarget === true && declaredGestureRegions.some(({ rectCss: [x, y, width, height] }) =>
+    touchProbe.x >= Math.max(x, safeRectCss[0]) && touchProbe.x < Math.min(x + width, safeRectCss[0] + safeRectCss[2]) &&
+    touchProbe.y >= Math.max(y, safeRectCss[1]) && touchProbe.y < Math.min(y + height, safeRectCss[1] + safeRectCss[3]));
 
   const geometryFailed = blockingFindings.some(
     (f) => f.code === "HUD_OFFSCREEN_CLIPPED" || f.code === "TEXT_OVERFLOW_CLIPPED",
@@ -1386,7 +1389,7 @@ export function evaluateUiLayoutAudit(
   const touchErgonomicsPassed =
     domVerified &&
     unscaledMobileViewport &&
-    (gameplayTouchControlCount > 0 || hasDeclaredGestureControl) &&
+    (gameplayTouchControls.length > 0 || hasDeclaredGestureControl) &&
     !findings.some(
       (f) =>
         f.code === "TOUCH_TARGET_TOO_SMALL" ||
@@ -2516,6 +2519,8 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
           }
           const isTouch = item.kind === "touch" || item.isTouch === true;
           const isControl = isTouch || item.kind === "control" || Boolean(item.actionId);
+          if (isControl && controlRects.some((control) => control.el && control.target === target &&
+            control.rectCss.every((value, index) => Math.abs(value - rectCss[index]) <= 1))) continue;
           const right = left + width, bottom = top + height;
           const completelyOff = right <= vpLeft + 1 || left >= vpRight - 1 || bottom <= vpTop + 1 || top >= vpBottom - 1;
           const partiallyOff = !completelyOff && (left < vpLeft - 1 || right > vpRight + 1 || top < vpTop - 1 || bottom > vpBottom + 1);

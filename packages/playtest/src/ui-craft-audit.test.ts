@@ -7,6 +7,8 @@ import {
   MOBILE_LANDSCAPE_VIEWPORT_PRESET,
   PlaytestEvidenceSchema,
   evaluatePromotionGate,
+  sceneAuditMatchesFrame,
+  summarizeSceneAudits,
   type GameSnapshot,
   type PlaytestProfile,
 } from "@pressmake/protocol";
@@ -278,7 +280,7 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       artifactDigestHex: DIGEST,
       injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
       mobileControlProfile: { paradigm: "one-thumb-gesture", isFighting: true, enforceStrictErgonomics: true },
-      gameplayTouchProbeVerified: true,
+      gameplayTouchProbe: { x: 195, y: 650, gameplayTarget: true },
     });
     expect(verified?.passed).toBe(true);
     expect(verified?.dimensions?.touchErgonomics).toBe("passed");
@@ -294,6 +296,15 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       hasTouch: true,
     });
     expect(PLAY_SESSION_VIEWPORTS["mobile-landscape"]).toEqual(MOBILE_LANDSCAPE_VIEWPORT_PRESET);
+    const frame = { tick: 32, sha256Hex: DIGEST };
+    const sceneSummary = summarizeSceneAudits((["desktop", "mobile", "mobile-landscape"] as const).map(viewportId => ({
+      viewportId, probeDetected: true, actionFrame: frame, worldLuminanceSpreadP95P10: 0.42,
+      shadowMapEnabled: false, activeShadowLightCount: 0, visibleShadowCasterCount: 0, visibleShadowReceiverCount: 0,
+      unlitOpaqueWorldMeshRatio: 0, unlitOpaqueWorldTriangleRatio: 0, repeatedPrimitiveDressingInstances: 0, texturedWorldSurfaceCount: 0,
+    })));
+    expect(sceneSummary.viewports).toHaveLength(3);
+    expect(sceneAuditMatchesFrame(sceneSummary.viewports[2], "mobile-landscape", frame)).toBe(true);
+    expect(sceneAuditMatchesFrame(sceneSummary.viewports[2], "mobile", frame)).toBe(false);
 
     // Landscape layout audit with landscape cutout safe insets { top: 0, right: 47, bottom: 21, left: 47 }
     const rawLandscape = runMockDom({
@@ -322,7 +333,7 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       artifactDigestHex: DIGEST,
       injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphoneLandscapeSafeAreaInsets,
       mobileControlProfile: { paradigm: "split-gesture-fighter", isFighting: true, enforceStrictErgonomics: true },
-      gameplayTouchProbeVerified: true,
+      gameplayTouchProbe: { x: 610, y: 265, gameplayTarget: true },
     });
     expect(landscapeAudit?.passed).toBe(true);
     expect(landscapeAudit?.viewport).toBe("mobile-landscape");
@@ -374,7 +385,11 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
 
     // Cancelled touch dispatches touchCancel and commits ZERO gameplay action!
     const cancelProbe = await runMobileGestureProbe(
-      { gestureType: "cancel", zoneId: "split-right", actionId: "heavy-attack", from: { x: 0.65, y: 0.7 }, to: { x: 0.72, y: 0.7 }, expectMetricName: "strikes", expectNoCommit: true },
+      {
+        gestureType: "cancel", zoneId: "split-right", actionId: "heavy-attack", from: { x: 0.65, y: 0.7 },
+        to: { x: 0.72, y: 0.7 }, expectMetricName: "strikes", expectNoCommit: true,
+        readIdleSnapshot: (tick) => ({ schemaVersion: 1, seed: 7, tick, sceneId: "duel", phase: "playing", metrics: { strikes: 2 }, objects: [], recentEvents: [] }),
+      },
       MOBILE_LANDSCAPE_VIEWPORT_PRESET,
       makeDriver(false),
     );

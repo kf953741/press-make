@@ -195,4 +195,38 @@ describe("ui-skin-processor — Native-Alpha Preservation, Chroma Despill & 9-Sl
     expect(skewedResult.confidence).toBe("ornament-only");
     expect(skewedResult.reasons).toContain("SKEWED_FRAME_DETECTED");
   });
+
+  it("rejects a thin clipped edge, buried checkerboard and a mismatched explicit key", () => {
+    const clipped = makeRgba(96, 96, (x, y) => (x === 48 && y < 40) || (x >= 24 && x < 72 && y >= 24 && y < 72)
+      ? [221, 88, 50, 255] : [209, 7, 221, 0]);
+    expect(prepareTransparentUiAsset(encodePngRgba(clipped))).toMatchObject({ ok: false, code: "CLIPPED_SUBJECT_REJECTED" });
+    const checker = makeRgba(104, 104, (x, y) => {
+      if (x < 4 || y < 4 || x >= 100 || y >= 100) return [0, 0, 0, 0];
+      const gray = (Math.floor((x - 4) / 12) + Math.floor((y - 4) / 12)) % 2 ? 230 : 212;
+      return [gray, gray, gray, 255];
+    });
+    expect(prepareTransparentUiAsset(encodePngRgba(checker))).toMatchObject({ ok: false, code: "PAINTED_CHECKERBOARD_REJECTED" });
+    const green = makeRgba(56, 56, (x, y) => x >= 10 && x < 46 && y >= 10 && y < 46 ? [220, 44, 50, 255] : [0, 255, 0, 255]);
+    expect(prepareTransparentUiAsset(encodePngRgba(green), { keyColor: [0, 0, 255], rejectClippedSubject: false }))
+      .toMatchObject({ ok: false, code: "UNIFORM_CHROMA_REQUIRED" });
+  });
+
+  it("ignores invisible RGB, rejects a small center ornament and checks opaque bottom-edge skew", () => {
+    const frame = makeRgba(64, 64, (x, y) => {
+      const d = Math.min(x, y, 63 - x, 63 - y);
+      return d >= 2 && d <= 6 ? [235, 172, 90, 255] : [x * 4, y * 4, (x * y) % 256, 0];
+    });
+    const insets = { top: 14, right: 14, bottom: 14, left: 14 };
+    expect(analyzeNineSliceFrame(frame, { insets }).confidence).toBe("validated");
+    for (let y = 29; y <= 32; y++) for (let x = 29; x <= 32; x++) frame.rgba.set([249, 249, 249, 255], (y * 64 + x) * 4);
+    expect(analyzeNineSliceFrame(frame, { insets }).reasons).toContain("CENTER_ORNAMENT_DETECTED");
+
+    const skewed = makeRgba(64, 64, (x, y) => {
+      const baseline = 53 + Math.floor(x / 8);
+      return (y >= baseline && y < baseline + 3) || x < 4 || x >= 60 || y < 4 ? [240, 207, 100, 255] : [12, 15, 17, 255];
+    });
+    expect(analyzeNineSliceFrame(skewed, { insets }).reasons).toContain("SKEWED_FRAME_DETECTED");
+    expect(analyzeNineSliceFrame(frame, { insets: { ...insets, left: Infinity } }).reasons).toContain("INVALID_INSETS");
+    expect(analyzeNineSliceFrame(frame, { insets: { ...insets, left: 500_000 } }).reasons).toContain("NON_POSITIVE_CENTER");
+  });
 });

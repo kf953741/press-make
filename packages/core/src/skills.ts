@@ -870,7 +870,11 @@ export function resolveInvokedSkills(
     route.directorHint,
     artDirectionHint,
   ].filter(Boolean).join(" ").toLowerCase();
-  const formattedSkills = formatInvokedSkillsPromptResult(invoked, { matchText });
+  const context = [archetypeBlock, lookSpecBlock].filter(Boolean).join("\n\n");
+  const formattedSkills = formatInvokedSkillsPromptResult(invoked, {
+    matchText,
+    maxChars: MAX_INVOKED_SKILLS_PROMPT_CHARS - (context ? context.length + 2 : 0),
+  });
   const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);
   for (const ref of formattedSkills.attachedReferences) {
     fingerprints.push([`ref:${ref.skillSlug}/${ref.refSlug}`, ref.sha256Hex]);
@@ -878,7 +882,7 @@ export function resolveInvokedSkills(
   if (archetypeBlock) fingerprints.push([archetypeBlock]);
   if (lookSpecBlock) fingerprints.push([lookSpecBlock]);
   return {
-    block: [archetypeBlock, lookSpecBlock, formattedSkills.block].filter(Boolean).join("\n\n"),
+    block: [context, formattedSkills.block].filter(Boolean).join("\n\n"),
     fingerprint: sha256Hex(JSON.stringify(fingerprints)),
     promptMeta: formattedSkills,
   };

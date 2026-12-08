@@ -19,6 +19,8 @@ export interface PortraitCaptureOptions {
   readonly size?: PortraitCaptureSize;
   readonly assetHash?: string;
   readonly poseKey?: string;
+  readonly poseClip?: THREE.AnimationClip;
+  readonly poseTimeSeconds?: number;
   readonly lightKey?: string;
   readonly version?: string;
   /** Optional local/same-origin PNG or WebP portrait override URL (cross-origin rejected). */
@@ -72,7 +74,7 @@ export function validatePortraitOverrideUrl(
   if (SAFE_DATA_IMAGE_RE.test(trimmed)) {
     return { valid: true, url: trimmed };
   }
-  if (SAFE_RELATIVE_IMAGE_RE.test(trimmed)) {
+  if (SAFE_RELATIVE_IMAGE_RE.test(trimmed) && !/[\\\u0000-\u001f\u007f]/.test(trimmed)) {
     return { valid: true, url: trimmed };
   }
   try {
@@ -98,13 +100,22 @@ export function validatePortraitOverrideUrl(
 
 export function buildPortraitCacheKey(opts: PortraitCaptureOptions): string {
   const size: PortraitCaptureSize = opts.size === 256 ? 256 : 128;
-  return [
-    opts.assetHash?.trim() || "unnamed-actor",
+  return JSON.stringify([
+    opts.assetHash?.trim() || opts.actor?.uuid || null,
     opts.poseKey?.trim() || "idle",
+    opts.poseClip?.uuid ?? null,
+    opts.poseTimeSeconds ?? 0,
     opts.lightKey?.trim() || "three-point",
-    String(size),
+    size,
     opts.version?.trim() || DEFAULT_PORTRAIT_VERSION,
-  ].join("|");
+    opts.overrideUrl?.trim() ?? null,
+    opts.allowedOrigin ?? null,
+    opts.ambiguousFacing === true,
+    opts.contract?.facingYawDeg ?? null,
+    opts.contract?.socketMap ?? null,
+    opts.silhouetteAccentRgb ?? null,
+    opts.renderer?.outputColorSpace ?? null,
+  ]);
 }
 
 /**
@@ -159,7 +170,7 @@ export function renderSilhouetteFallbackRgba(
  * Clones an actor hierarchy with independent SkinnedMesh bone bindings without cloning or ever
  * taking ownership of shared geometries, materials, or textures.
  */
-function cloneActorWithIndependentSkeleton(source: THREE.Object3D): THREE.Object3D {
+function cloneActorWithIndependentSkeleton(source: THREE.Object3D, ownedSkeletons: Set<THREE.Skeleton>): THREE.Object3D {
   const sourceBones = new Map<THREE.Object3D, THREE.Object3D>();
   const clone = source.clone(true);
 
@@ -180,24 +191,37 @@ function cloneActorWithIndependentSkeleton(source: THREE.Object3D): THREE.Object
       const dstSkinned = dstObj as THREE.SkinnedMesh;
       const srcSkeleton = srcSkinned.skeleton;
       if (srcSkeleton) {
-        const mappedBones = srcSkeleton.bones.map(
-          (b) => (sourceBones.get(b) as THREE.Bone | undefined) ?? b,
-        );
+        const mappedBones = srcSkeleton.bones.map((bone) => {
+          const cloned = sourceBones.get(bone) as THREE.Bone | undefined;
+          if (!cloned?.isBone) throw new Error("Portrait skeleton contains bones outside the actor hierarchy");
+          return cloned;
+        });
         const clonedInverses = srcSkeleton.boneInverses.map((m) => m.clone());
-        dstSkinned.bind(new THREE.Skeleton(mappedBones, clonedInverses), srcSkinned.bindMatrix.clone());
+        const skeleton = new THREE.Skeleton(mappedBones, clonedInverses);
+        ownedSkeletons.add(skeleton);
+        dstSkinned.bind(skeleton, srcSkinned.bindMatrix.clone());
       }
     }
   }
   return clone;
 }
 
-function flipRowsVerticalRgba(src: Uint8Array, width: number, height: number): Uint8Array {
+function readStraightRgba(src: Uint8Array, width: number, height: number, outputColorSpace: string): Uint8Array {
   const out = new Uint8Array(width * height * 4);
-  const rowBytes = width * 4;
+  const color = new THREE.Color();
   for (let y = 0; y < height; y++) {
-    const srcRow = (height - 1 - y) * rowBytes;
-    const dstRow = y * rowBytes;
-    out.set(src.subarray(srcRow, srcRow + rowBytes), dstRow);
+    for (let x = 0; x < width; x++) {
+      const i = ((height - 1 - y) * width + x) * 4;
+      const j = (y * width + x) * 4;
+      const alpha = src[i + 3]!;
+      if (alpha === 0) continue;
+      color.setRGB(src[i]! / alpha, src[i + 1]! / alpha, src[i + 2]! / alpha);
+      THREE.ColorManagement.fromWorkingColorSpace(color, outputColorSpace);
+      out[j] = Math.round(255 * THREE.MathUtils.clamp(color.r, 0, 1));
+      out[j + 1] = Math.round(255 * THREE.MathUtils.clamp(color.g, 0, 1));
+      out[j + 2] = Math.round(255 * THREE.MathUtils.clamp(color.b, 0, 1));
+      out[j + 3] = alpha;
+    }
   }
   return out;
 }
@@ -240,6 +264,11 @@ export function captureActorPortrait(
   const cacheKey = buildPortraitCacheKey(options);
   const elapsedMs = () =>
     Number(((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt).toFixed(2));
+  const fallback = (fallbackReason: string, ok = true): PortraitCaptureResult => ({
+    ok, source: "silhouette-fallback", width: size, height: size,
+    rgba: renderSilhouetteFallbackRgba(size, options.silhouetteAccentRgb),
+    cacheKey, durationMs: elapsedMs(), fallbackReason,
+  });
 
   if (options.signal?.aborted) {
     return {
@@ -336,25 +365,40 @@ export function captureActorPortrait(
     };
   }
 
-  const clonedActor = cloneActorWithIndependentSkeleton(actor);
+  const ownedSkeletons = new Set<THREE.Skeleton>();
+  let clonedActor: THREE.Object3D;
+  try {
+    clonedActor = cloneActorWithIndependentSkeleton(actor, ownedSkeletons);
+  } catch (error) {
+    for (const skeleton of ownedSkeletons) skeleton.dispose();
+    return fallback(`CLONE_ERROR:${String(error)}`);
+  }
+  if (options.poseClip) {
+    const mixer = new THREE.AnimationMixer(clonedActor);
+    mixer.clipAction(options.poseClip).setLoop(THREE.LoopOnce, 1).play();
+    mixer.setTime(THREE.MathUtils.clamp(options.poseTimeSeconds ?? 0, 0, Math.max(0, options.poseClip.duration - 1e-6)));
+  }
   clonedActor.position.set(0, 0, 0);
   clonedActor.rotation.set(0, 0, 0);
   clonedActor.updateMatrixWorld(true);
 
   const missingTexWarning = checkMaterialMissingTexture(clonedActor);
+  let authorAim: THREE.Object3D | undefined;
+  clonedActor.traverse((node) => {
+    if (/^(?:(?:Socket|Mount|Anchor)[_.-]+)?portrait[_.-]?aim$/i.test(node.name)) authorAim ??= node;
+  });
   const resolver = resolveActorSockets(clonedActor, {
     ...(options.contract ? { contract: options.contract } : {}),
     applyContractFacingYaw: true,
+    ...(!options.contract?.socketMap?.portraitAim && authorAim ? { explicitSockets: { portraitAim: authorAim } } : {}),
   });
 
   const portraitAimInfo = resolver.getSocketInfo("portraitAim");
   const headInfo = resolver.getSocketInfo("head");
   const chestPos = resolver.getSocketWorldPosition("chest");
   const headPos = resolver.getSocketWorldPosition("head");
-  const hasRealHeadSocket = Boolean(
-    (portraitAimInfo && portraitAimInfo.source !== "aabb-anchor") ||
-    (headInfo && headInfo.source !== "aabb-anchor"),
-  );
+  const aim = portraitAimInfo && portraitAimInfo.source !== "aabb-anchor" ? resolver.getSocketWorldTransform("portraitAim") : null;
+  const hasRealHeadSocket = headInfo && headInfo.source !== "aabb-anchor";
 
   const bounds = new THREE.Box3().setFromObject(clonedActor);
   const boxSize = new THREE.Vector3();
@@ -364,19 +408,11 @@ export function captureActorPortrait(
 
   if (!Number.isFinite(boxSize.y) || boxSize.y <= 1e-4) {
     resolver.dispose();
-    return {
-      ok: true,
-      source: "silhouette-fallback",
-      width: size,
-      height: size,
-      rgba: renderSilhouetteFallbackRgba(size, options.silhouetteAccentRgb),
-      cacheKey,
-      durationMs: elapsedMs(),
-      fallbackReason: "DEGENERATE_BOUNDS",
-    };
+    for (const skeleton of ownedSkeletons) skeleton.dispose();
+    return fallback("DEGENERATE_BOUNDS");
   }
 
-  const source: PortraitCaptureSource = hasRealHeadSocket ? "head-socket" : "aabb-upper-body";
+  const source: PortraitCaptureSource = aim || hasRealHeadSocket ? "head-socket" : "aabb-upper-body";
   const focusTarget = new THREE.Vector3();
   let bustHeight = boxSize.y * 0.34;
 
@@ -390,6 +426,7 @@ export function captureActorPortrait(
     focusTarget.set(boxCenter.x, bounds.min.y + boxSize.y * 0.8, boxCenter.z);
     bustHeight = Math.max(0.25, boxSize.y * 0.34);
   }
+  if (aim) focusTarget.copy(aim.position);
 
   const portraitScene = new THREE.Scene();
   portraitScene.add(clonedActor);
@@ -404,11 +441,10 @@ export function captureActorPortrait(
   const camera = new THREE.PerspectiveCamera(30, 1, 0.05, 50);
   const halfFovRad = THREE.MathUtils.degToRad(camera.fov * 0.5);
   const dist = Math.max(0.45, (bustHeight * 0.72) / Math.tan(halfFovRad));
-  camera.position.set(
-    focusTarget.x + dist * 0.24,
-    focusTarget.y + bustHeight * 0.06,
-    focusTarget.z + dist * 0.97,
-  );
+  const viewOffset = new THREE.Vector3(dist * 0.24, bustHeight * 0.06, dist * 0.97);
+  if (aim) viewOffset.applyQuaternion(aim.quaternion);
+  else if (options.contract?.facingYawDeg) viewOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), -THREE.MathUtils.degToRad(options.contract.facingYawDeg));
+  camera.position.copy(focusTarget).add(viewOffset);
   camera.lookAt(focusTarget);
   camera.updateMatrixWorld(true);
 
@@ -420,11 +456,11 @@ export function captureActorPortrait(
   });
 
   const prevTarget = renderer.getRenderTarget();
-  const prevViewport = new THREE.Vector4();
-  renderer.getViewport(prevViewport);
-  const prevScissor = new THREE.Vector4();
-  renderer.getScissor(prevScissor);
-  const prevScissorTest = renderer.getScissorTest();
+  const prevFace = renderer.getActiveCubeFace?.() ?? 0;
+  const prevMip = renderer.getActiveMipmapLevel?.() ?? 0;
+  const prevViewport = renderer.getCurrentViewport?.(new THREE.Vector4());
+  const actualScissor = gl?.getParameter?.(gl.SCISSOR_BOX) as Int32Array | undefined;
+  const prevScissorTest = gl?.isEnabled?.(gl.SCISSOR_TEST);
   const prevClearColor = new THREE.Color();
   renderer.getClearColor(prevClearColor);
   const prevClearAlpha = renderer.getClearAlpha();
@@ -450,8 +486,6 @@ export function captureActorPortrait(
 
     if (renderer.xr) renderer.xr.enabled = false;
     renderer.setRenderTarget(rt);
-    renderer.setScissorTest(false);
-    renderer.setViewport(0, 0, size, size);
     renderer.autoClear = true;
     renderer.setClearColor(0x000000, 0);
     renderer.clear(true, true, true);
@@ -473,7 +507,8 @@ export function captureActorPortrait(
       };
     }
 
-    const rgba = flipRowsVerticalRgba(rawPixels, size, size);
+    if (!rawPixels.some((alpha, index) => index % 4 === 3 && alpha > 8)) return fallback("EMPTY_RENDER_READBACK");
+    const rgba = readStraightRgba(rawPixels, size, size, prevOutputColorSpace);
     return {
       ok: true,
       source,
@@ -496,20 +531,36 @@ export function captureActorPortrait(
       fallbackReason: `RENDER_READBACK_ERROR:${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
-    renderer.setRenderTarget(prevTarget);
-    renderer.setViewport(prevViewport);
-    renderer.setScissor(prevScissor);
-    renderer.setScissorTest(prevScissorTest);
-    renderer.setClearColor(prevClearColor, prevClearAlpha);
-    renderer.autoClear = prevAutoClear;
-    if (renderer.xr && prevXrEnabled !== undefined) renderer.xr.enabled = prevXrEnabled;
-    renderer.toneMapping = prevToneMapping;
-    renderer.toneMappingExposure = prevToneMappingExposure;
-    renderer.outputColorSpace = prevOutputColorSpace;
-
-    rt.dispose();
-    resolver.dispose();
-    portraitScene.clear();
+    try {
+      // setRenderTarget restores the backing target's viewport and scissor without scaling them by the display DPR.
+      // Preserve caller overrides applied after binding that target, too.
+      const targetViewport = prevTarget?.viewport.clone();
+      const targetScissor = prevTarget?.scissor.clone();
+      const targetScissorTest = prevTarget?.scissorTest;
+      try {
+        if (prevTarget && prevViewport) prevTarget.viewport.copy(prevViewport);
+        if (prevTarget && actualScissor?.length === 4) prevTarget.scissor.fromArray(Array.from(actualScissor));
+        if (prevTarget && prevScissorTest !== undefined) prevTarget.scissorTest = prevScissorTest;
+        renderer.setRenderTarget(prevTarget, prevFace, prevMip);
+      } finally {
+        if (prevTarget && targetViewport && targetScissor) {
+          prevTarget.viewport.copy(targetViewport);
+          prevTarget.scissor.copy(targetScissor);
+          prevTarget.scissorTest = targetScissorTest!;
+        }
+      }
+    } finally {
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+      renderer.autoClear = prevAutoClear;
+      if (renderer.xr && prevXrEnabled !== undefined) renderer.xr.enabled = prevXrEnabled;
+      renderer.toneMapping = prevToneMapping;
+      renderer.toneMappingExposure = prevToneMappingExposure;
+      if (renderer.outputColorSpace !== prevOutputColorSpace) renderer.outputColorSpace = prevOutputColorSpace;
+      rt.dispose();
+      resolver.dispose();
+      portraitScene.clear();
+      for (const skeleton of ownedSkeletons) skeleton.dispose();
+    }
   }
 }
 
@@ -517,7 +568,7 @@ export function captureActorPortrait(
  * Bounded LRU portrait capture cache keyed by `(assetHash, poseKey, lightKey, size, version)`.
  */
 export function createPortraitCaptureCache(opts: { readonly maxEntries?: number } = {}): PortraitCaptureCache {
-  const maxEntries = Math.max(1, Math.min(64, Math.round(opts.maxEntries ?? 16)));
+  const maxEntries = Math.max(1, Math.min(64, Number.isFinite(opts.maxEntries) ? Math.round(opts.maxEntries!) : 16));
   const entries = new Map<string, PortraitCaptureResult>();
 
   return {
@@ -530,7 +581,7 @@ export function createPortraitCaptureCache(opts: { readonly maxEntries?: number 
         return cached;
       }
       const result = captureActorPortrait(captureOpts);
-      if (result.ok && !captureOpts.signal?.aborted) {
+      if (result.ok && result.source !== "silhouette-fallback" && !captureOpts.signal?.aborted) {
         if (entries.size >= maxEntries) {
           const oldest = entries.keys().next().value;
           if (oldest !== undefined) entries.delete(oldest);

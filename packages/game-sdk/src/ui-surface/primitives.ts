@@ -6,6 +6,7 @@ import {
   type GameVisualDirectionInput,
   type UiGlyphId,
 } from "./tokens.js";
+import type { FirstActionHintController } from "./first-action-hint.js";
 import {
   mountNineSliceSkinLayer,
   type MountedNineSliceHandle,
@@ -191,6 +192,7 @@ export interface UniversalUiSurfaceOptions {
   readonly onResume?: () => void;
   readonly onRestart?: () => void;
   readonly onReplayControlsHint?: () => void;
+  readonly firstActionHint?: FirstActionHintController;
 }
 
 export interface UniversalUiSurfaceHandle {
@@ -206,6 +208,39 @@ export interface UniversalUiSurfaceHandle {
   unmount(): void;
 }
 
+/** Supplies the lifecycle expected by the Three original-game shell while retaining the standalone DOM kit. */
+export function createUniversalUiSurfaceAdapter(
+  options: Omit<UniversalUiSurfaceOptions, "container" | "onStart" | "onPause" | "onResume" | "onRestart">,
+) {
+  let surface: UniversalUiSurfaceHandle | undefined;
+  return {
+    mount(container: HTMLElement, callbacks: {
+      start(): void;
+      pause(): void;
+      resume(): void;
+      restart(): void;
+    }): HTMLElement {
+      surface?.unmount();
+      surface = mountUniversalUiSurface({
+        ...options, container,
+        onStart: callbacks.start,
+        onPause: callbacks.pause,
+        onResume: callbacks.resume,
+        onRestart: callbacks.restart,
+      });
+      return surface.root;
+    },
+    sync(state: UniversalUiViewModel) { surface?.update(state); },
+    step(dtMs: number) { surface?.step(dtMs); },
+    setCleanCoverHidden(hidden: boolean) { surface?.setCleanCoverHidden(hidden); },
+    getRootElement() { return surface?.root ?? null; },
+    dispose() {
+      surface?.unmount();
+      surface = undefined;
+    },
+  };
+}
+
 const UNIVERSAL_SURFACE_STYLE_ATTR = "data-pm-universal-ui-style";
 
 const UNIVERSAL_SURFACE_CSS = `
@@ -217,6 +252,7 @@ const UNIVERSAL_SURFACE_CSS = `
   overflow: hidden;
   box-sizing: border-box;
   font-family: var(--pm-ui-font-body);
+  font-variant-numeric: tabular-nums;
   color: var(--pm-ui-ink);
   user-select: none;
   -webkit-user-select: none;
@@ -224,7 +260,7 @@ const UNIVERSAL_SURFACE_CSS = `
 .pm-ui-root *, .pm-ui-root *::before, .pm-ui-root *::after {
   box-sizing: border-box;
 }
-.pm-ui-root [hidden] {
+.pm-ui-root[hidden], .pm-ui-root [hidden] {
   display: none !important;
 }
 .pm-ui-title-layer {
@@ -244,6 +280,8 @@ const UNIVERSAL_SURFACE_CSS = `
   flex-direction: column;
   gap: 6px;
 }
+.pm-ui-root[data-title-layout="bottom-left"] .pm-ui-title-layer { justify-content: flex-end; gap: 12px; }
+.pm-ui-root[data-title-layout="minimal-top"] .pm-ui-title-layer { justify-content: flex-start; gap: 12px; }
 .pm-ui-emblem {
   width: 72px;
   height: 72px;
@@ -262,7 +300,7 @@ const UNIVERSAL_SURFACE_CSS = `
 }
 .pm-ui-title-sub {
   margin: 0;
-  font-size: clamp(14px, 1.8vw, 16px);
+  font-size: clamp(16px, 1.8vw, 18px);
   line-height: 1.35;
   color: var(--pm-ui-ink-muted);
   text-shadow: 0 1px 8px rgba(0, 0, 0, 0.42);
@@ -283,7 +321,7 @@ const UNIVERSAL_SURFACE_CSS = `
   gap: 8px;
   min-width: 48px;
   min-height: 48px;
-  padding: 11px 22px;
+  padding: max(11px, var(--pm-skin-pad-top, 0px)) max(22px, var(--pm-skin-pad-right, 0px)) max(11px, var(--pm-skin-pad-bottom, 0px)) max(22px, var(--pm-skin-pad-left, 0px));
   border: 2px solid var(--pm-ui-border);
   border-radius: var(--pm-ui-radius);
   clip-path: var(--pm-ui-clip);
@@ -309,13 +347,15 @@ const UNIVERSAL_SURFACE_CSS = `
 }
 .pm-ui-btn:focus-visible {
   outline: 3px solid var(--pm-ui-focus);
-  outline-offset: 2px;
+  outline-offset: -5px;
 }
-.pm-ui-btn:active {
+.pm-ui-btn:active:not(:disabled) {
   transform: scale(0.97);
 }
+.pm-ui-btn:disabled { opacity: 0.53; cursor: default; }
 .pm-ui-root[data-pm-reduced-motion="true"] .pm-ui-btn {
   transition: none;
+  transform: none;
 }
 .pm-ui-hud-bar {
   position: absolute;
@@ -351,7 +391,7 @@ const UNIVERSAL_SURFACE_CSS = `
   min-width: 48px;
   min-height: 44px;
   padding: 8px 14px;
-  font-size: 15px;
+  font-size: 16px;
 }
 .pm-ui-combat-hud {
   display: grid;
@@ -368,6 +408,7 @@ const UNIVERSAL_SURFACE_CSS = `
   min-width: 0;
 }
 .pm-ui-fighter-slot[data-side="right"] {
+  grid-column: 3;
   flex-direction: row-reverse;
   text-align: right;
 }
@@ -397,7 +438,7 @@ const UNIVERSAL_SURFACE_CSS = `
   gap: 4px;
 }
 .pm-ui-fighter-name {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 700;
   line-height: 1.15;
   white-space: nowrap;
@@ -485,8 +526,10 @@ const UNIVERSAL_SURFACE_CSS = `
 .pm-ui-panel {
   position: relative;
   width: min(360px, 100%);
-  padding: 20px;
+  padding: max(20px, var(--pm-skin-pad-top, 0px)) max(20px, var(--pm-skin-pad-right, 0px)) max(20px, var(--pm-skin-pad-bottom, 0px)) max(20px, var(--pm-skin-pad-left, 0px));
   background: var(--pm-ui-surface-elevated);
+  background-image: linear-gradient(135deg, var(--pm-ui-surface-elevated), transparent), var(--pm-ui-wash-image, none);
+  background-blend-mode: normal, soft-light;
   border: 2px solid var(--pm-ui-border);
   border-radius: var(--pm-ui-radius);
   clip-path: var(--pm-ui-clip);
@@ -496,16 +539,44 @@ const UNIVERSAL_SURFACE_CSS = `
   gap: 12px;
   text-align: center;
 }
-.pm-ui-panel > * {
+.pm-ui-panel > :not(.pm-ui-skin-layer) {
   position: relative;
   z-index: 1;
 }
 @media (prefers-reduced-motion: reduce) {
   .pm-ui-btn {
     transition: none !important;
+    transform: none !important;
   }
 }
+@media (max-width: 540px) {
+  .pm-ui-hud-bar:has(.pm-ui-combat-hud:not([hidden])) { flex-wrap: wrap; }
+  .pm-ui-combat-hud:not([hidden]) { flex-basis: 100%; }
+  .pm-ui-hud-bar:has(.pm-ui-combat-hud:not([hidden])) .pm-ui-hud-actions { margin-left: auto; }
+  .pm-ui-hud-bar:has(.pm-ui-combat-hud:not([hidden])) .pm-ui-hud-actions .pm-ui-btn { padding-inline: 10px; }
+}
 `;
+
+export function acquireUniversalUiStyles(doc: Document): () => void {
+  let style = doc.head?.querySelector<HTMLStyleElement>(`style[${UNIVERSAL_SURFACE_STYLE_ATTR}]`);
+  if (!style) {
+    if (!doc.head) return () => {};
+    style = doc.createElement("style");
+    style.textContent = UNIVERSAL_SURFACE_CSS;
+    doc.head.appendChild(style);
+  }
+  const element = style;
+  const count = () => Number(element.getAttribute(UNIVERSAL_SURFACE_STYLE_ATTR) ?? 0);
+  element.setAttribute(UNIVERSAL_SURFACE_STYLE_ATTR, String(count() + 1));
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = count() - 1;
+    if (next > 0) element.setAttribute(UNIVERSAL_SURFACE_STYLE_ATTR, String(next));
+    else element.remove();
+  };
+}
 
 export function mountUniversalUiSurface(
   options: UniversalUiSurfaceOptions,
@@ -516,23 +587,13 @@ export function mountUniversalUiSurface(
   const cleanups: Array<() => void> = [];
   const mountedSkins: MountedNineSliceHandle[] = [];
 
-  // Inject scoped stylesheet once per document with reference count cleanup
-  let styleEl = doc.head?.querySelector?.(`style[${UNIVERSAL_SURFACE_STYLE_ATTR}]`) as HTMLStyleElement | null;
-  let createdStyle = false;
-  if (!styleEl && doc.head) {
-    styleEl = doc.createElement("style");
-    styleEl.setAttribute(UNIVERSAL_SURFACE_STYLE_ATTR, "1");
-    styleEl.textContent = UNIVERSAL_SURFACE_CSS;
-    doc.head.appendChild(styleEl);
-    createdStyle = true;
-  } else if (styleEl) {
-    const count = Number(styleEl.getAttribute(UNIVERSAL_SURFACE_STYLE_ATTR) ?? "1") + 1;
-    styleEl.setAttribute(UNIVERSAL_SURFACE_STYLE_ATTR, String(count));
-  }
+  cleanups.push(acquireUniversalUiStyles(doc));
 
   const root = doc.createElement("div");
   root.className = "pm-ui-root";
   root.setAttribute("data-pm-ui-surface", direction.id);
+  root.setAttribute("data-title-layout", options.titleLayout ?? "open-left");
+  root.tabIndex = -1;
   applyUiSurfaceTokens(root, direction);
 
   // Optional seeded procedural wash texture applied subtly to panels
@@ -541,7 +602,7 @@ export function mountUniversalUiSurface(
       seed: options.textureSeed ?? 1337,
       width: 96,
       height: 96,
-      dpr: 1,
+      dpr: doc.defaultView?.devicePixelRatio ?? 1,
       style: direction.materialWash,
       documentRef: doc,
     });
@@ -684,7 +745,7 @@ export function mountUniversalUiSurface(
   const centerClock = doc.createElement("div");
   centerClock.className = "pm-ui-center-clock";
   centerClock.setAttribute("data-pm-hud", "round-timer");
-  centerClock.textContent = "99";
+  centerClock.hidden = true;
 
   combatHud.appendChild(p1Dom.slot);
   combatHud.appendChild(centerClock);
@@ -771,23 +832,21 @@ export function mountUniversalUiSurface(
     "resume",
     options.resumeLabel ?? "继续游玩",
     "play",
-    () => {
-      options.onResume?.();
-      lastFocusBeforePause?.focus?.();
-    },
+    () => options.onResume?.(),
     true,
   );
   pausePanel.appendChild(resumeBtn);
 
-  if (options.onReplayControlsHint) {
+  if (options.onReplayControlsHint || options.firstActionHint) {
     const hintBtn = makeActionBtn(
       "btn-replay-hint",
       "replay-hint",
       options.replayHintLabel ?? "重看操作提示",
       "steer",
       () => {
-        options.onReplayControlsHint?.();
         options.onResume?.();
+        options.firstActionHint?.replayFromPause();
+        options.onReplayControlsHint?.();
       },
     );
     pausePanel.appendChild(hintBtn);
@@ -809,6 +868,7 @@ export function mountUniversalUiSurface(
   outcomeModal.className = "pm-ui-modal-backdrop";
   outcomeModal.setAttribute("role", "dialog");
   outcomeModal.setAttribute("aria-modal", "true");
+  outcomeModal.setAttribute("aria-labelledby", "pm-ui-outcome-heading");
   outcomeModal.setAttribute("data-pm-outcome", "true");
   outcomeModal.hidden = true;
 
@@ -818,6 +878,7 @@ export function mountUniversalUiSurface(
     mountedSkins.push(mountNineSliceSkinLayer(outcomePanel, options.frameSkin));
   }
   const outcomeTitle = doc.createElement("h2");
+  outcomeTitle.id = "pm-ui-outcome-heading";
   outcomeTitle.className = "pm-ui-title-heading";
   outcomeTitle.style.fontSize = "24px";
   outcomePanel.appendChild(outcomeTitle);
@@ -845,6 +906,8 @@ export function mountUniversalUiSurface(
   let cleanCoverHidden = false;
   let p1Vitality: VitalityBarController | undefined;
   let p2Vitality: VitalityBarController | undefined;
+  let p1Id: string | undefined;
+  let p2Id: string | undefined;
 
   const syncVitalityDom = () => {
     if (p1Vitality) {
@@ -866,13 +929,26 @@ export function mountUniversalUiSurface(
   // Keyboard Escape toggle & focus restoration for Pause
   const onKeyDown = (ev: Event) => {
     const keyEv = ev as KeyboardEvent;
-    if (keyEv.key !== "Escape") return;
+    if (cleanCoverHidden || keyEv.defaultPrevented) return;
+    const modal = currentPhase === "paused" ? pauseModal : currentPhase === "cleared" || currentPhase === "failed" ? outcomeModal : null;
+    if (modal && keyEv.key === "Tab") {
+      const controls = Array.from(modal.querySelectorAll<HTMLButtonElement>("button:not(:disabled):not([hidden])"));
+      const first = controls[0];
+      const last = controls.at(-1);
+      const focus = doc.activeElement;
+      if (first && last && (!modal.contains(focus) || (keyEv.shiftKey ? focus === first : focus === last))) {
+        keyEv.preventDefault();
+        (keyEv.shiftKey ? last : first).focus();
+      }
+      return;
+    }
+    if (keyEv.key !== "Escape" || keyEv.repeat) return;
     if (currentPhase === "playing") {
-      lastFocusBeforePause = (doc.activeElement as HTMLElement | null) ?? pauseBtn;
+      const previous = doc.activeElement as HTMLElement | null;
+      lastFocusBeforePause = previous && previous !== doc.body ? previous : pauseBtn;
       options.onPause?.();
     } else if (currentPhase === "paused") {
       options.onResume?.();
-      lastFocusBeforePause?.focus?.();
     }
   };
   const win = doc.defaultView;
@@ -884,6 +960,7 @@ export function mountUniversalUiSurface(
     if (typeof custom.detail?.hidden === "boolean") {
       cleanCoverHidden = custom.detail.hidden;
       root.hidden = cleanCoverHidden;
+      options.firstActionHint?.setCleanCoverHidden(cleanCoverHidden);
     }
   };
   win?.addEventListener?.("pressmake:capture-clean-cover", onCleanCoverEvent);
@@ -909,44 +986,60 @@ export function mountUniversalUiSurface(
       hudBar.hidden = model.phase === "menu";
       pauseModal.hidden = model.phase !== "paused";
       outcomeModal.hidden = model.phase !== "cleared" && model.phase !== "failed";
+      hudBar.inert = !pauseModal.hidden || !outcomeModal.hidden;
 
       if (model.phase === "paused" && prevPhase !== "paused") {
+        lastFocusBeforePause ??= (doc.activeElement as HTMLElement | null);
         resumeBtn.focus?.();
       } else if (model.phase === "playing" && prevPhase === "paused") {
-        lastFocusBeforePause?.focus?.();
+        const previous = lastFocusBeforePause;
+        (previous?.isConnected && previous !== doc.body && !previous.closest("[hidden]") ? previous : pauseBtn).focus();
+        lastFocusBeforePause = null;
+      } else if (model.phase === "playing" && prevPhase !== "playing") {
+        if (root.contains(doc.activeElement)) root.focus({ preventScroll: true });
+        options.firstActionHint?.show();
+      } else if (model.phase === "menu" && prevPhase !== "menu") {
+        startBtn.focus({ preventScroll: true });
+      } else if (!outcomeModal.hidden && prevPhase !== model.phase) {
+        replayBtn.focus({ preventScroll: true });
       }
 
       if (model.fighters) {
         combatHud.hidden = false;
         statusReadout.hidden = true;
         const [f1, f2] = model.fighters;
-        if (!p1Vitality || p1Vitality.getSnapshot().maxHp !== f1.maxHp) {
+        if (!p1Vitality || p1Id !== f1.id || p1Vitality.getSnapshot().maxHp !== f1.maxHp) {
           p1Vitality = createVitalityBarController({ maxHp: f1.maxHp, initialHp: f1.hp });
+          p1Id = f1.id;
         } else {
           p1Vitality.setHp(f1.hp);
         }
-        if (!p2Vitality || p2Vitality.getSnapshot().maxHp !== f2.maxHp) {
+        if (!p2Vitality || p2Id !== f2.id || p2Vitality.getSnapshot().maxHp !== f2.maxHp) {
           p2Vitality = createVitalityBarController({ maxHp: f2.maxHp, initialHp: f2.hp });
+          p2Id = f2.id;
         } else {
           p2Vitality.setHp(f2.hp);
         }
         p1Dom.nameEl.textContent = f1.name;
         p2Dom.nameEl.textContent = f2.name;
+        p1Dom.hpTrack.setAttribute("aria-label", f1.name);
+        p2Dom.hpTrack.setAttribute("aria-label", f2.name);
         p1Dom.meterFill.style.width = `${Math.max(0, Math.min(100, Math.round((f1.meterRatio ?? 0) * 100)))}%`;
         p2Dom.meterFill.style.width = `${Math.max(0, Math.min(100, Math.round((f2.meterRatio ?? 0) * 100)))}%`;
         if (f1.portraitUrl) {
-          p1Dom.portraitImg.src = f1.portraitUrl;
-          p1Dom.portraitImg.hidden = false;
-        }
+          if (p1Dom.portraitImg.getAttribute("src") !== f1.portraitUrl) p1Dom.portraitImg.src = f1.portraitUrl;
+        } else p1Dom.portraitImg.removeAttribute("src");
         if (f2.portraitUrl) {
-          p2Dom.portraitImg.src = f2.portraitUrl;
-          p2Dom.portraitImg.hidden = false;
-        }
-        if (model.timerSec !== undefined) {
-          centerClock.textContent = String(Math.max(0, Math.ceil(model.timerSec)));
-        }
+          if (p2Dom.portraitImg.getAttribute("src") !== f2.portraitUrl) p2Dom.portraitImg.src = f2.portraitUrl;
+        } else p2Dom.portraitImg.removeAttribute("src");
+        p1Dom.portraitImg.hidden = !f1.portraitUrl;
+        p2Dom.portraitImg.hidden = !f2.portraitUrl;
+        centerClock.textContent = model.timerSec === undefined ? model.roundLabel ?? "" : String(Math.max(0, Math.ceil(model.timerSec)));
+        centerClock.hidden = !centerClock.textContent;
         syncVitalityDom();
       } else {
+        p1Vitality = undefined;
+        p2Vitality = undefined;
         combatHud.hidden = true;
         if (model.statusText && model.statusText.trim()) {
           statusReadout.textContent = model.statusText.trim();
@@ -974,11 +1067,13 @@ export function mountUniversalUiSurface(
         }
       }
       root.hidden = cleanCoverHidden;
+      options.firstActionHint?.setCleanCoverHidden(cleanCoverHidden || model.phase !== "playing");
     },
     step(dtMs: number) {
       p1Vitality?.step(dtMs);
       p2Vitality?.step(dtMs);
       syncVitalityDom();
+      if (currentPhase === "playing") options.firstActionHint?.step(dtMs);
     },
     getVitalitySnapshots() {
       return {
@@ -989,6 +1084,7 @@ export function mountUniversalUiSurface(
     setCleanCoverHidden(hidden: boolean) {
       cleanCoverHidden = hidden;
       root.hidden = hidden;
+      options.firstActionHint?.setCleanCoverHidden(hidden || currentPhase !== "playing");
     },
     unmount() {
       for (const s of mountedSkins) s.dispose();
@@ -996,14 +1092,6 @@ export function mountUniversalUiSurface(
       for (const fn of cleanups) fn();
       cleanups.length = 0;
       root.parentNode?.removeChild(root);
-      if (styleEl) {
-        const count = Number(styleEl.getAttribute(UNIVERSAL_SURFACE_STYLE_ATTR) ?? "1") - 1;
-        if (count <= 0 && (createdStyle || styleEl.parentNode)) {
-          styleEl.parentNode?.removeChild(styleEl);
-        } else {
-          styleEl.setAttribute(UNIVERSAL_SURFACE_STYLE_ATTR, String(Math.max(1, count)));
-        }
-      }
     },
   };
 }

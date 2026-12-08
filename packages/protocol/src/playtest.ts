@@ -18,6 +18,12 @@ declare module "./engine.js" {
     smokeViewportId?: ViewportId;
     /** Optional host-trusted UI craft redline profile (`"fighting-ui-v1"` enforces strict redlines; `"advisory"` reports without blocking). */
     uiCraftProfile?: UiCraftProfile;
+    /** Host-selected fighters and damage metric for the real combat replay. */
+    fighterUiEvidence?: {
+      readonly fighterIds: readonly [string, string];
+      readonly defenderHudId: string;
+      readonly defenderHpMetric: string;
+    };
     /** Optional mobile control architecture profile used by layout ergonomics & gesture probes. */
     mobileControlProfile?: MobileControlProfile;
   }
@@ -134,11 +140,22 @@ export const UiCraftFindingSchema = z.object({
 }).strict();
 export type UiCraftFinding = z.infer<typeof UiCraftFindingSchema>;
 
+export const UiCraftFrameSchema = z.object({
+  role: z.enum(["title", "title-world", "before-hit", "hold", "settled"]),
+  path: z.string().min(1).max(200),
+  sha256Hex: z.string().refine(isValidSha256Hex),
+  tick: SafeNonNegativeIntSchema,
+  seed: z.number().int().safe(),
+  sceneId: z.string().min(1).max(120),
+}).strict();
+export type UiCraftFrame = z.infer<typeof UiCraftFrameSchema>;
+
 export const UiCraftViewportReportSchema = z.object({
   viewportId: ViewportIdSchema,
   phase: z.string().min(1).max(40),
   status: UiCraftViewportStatusSchema,
   findings: z.array(UiCraftFindingSchema).max(16),
+  frames: z.array(UiCraftFrameSchema).max(5).optional(),
 }).strict();
 export type UiCraftViewportReport = z.infer<typeof UiCraftViewportReportSchema>;
 
@@ -147,6 +164,7 @@ export const UiCraftReportSchema = z.object({
   profile: UiCraftProfileSchema,
   status: UiCraftViewportStatusSchema,
   verdict: z.enum(["pass", "fix_first", "advisory"]),
+  artifactDigestHex: z.string().refine(isValidSha256Hex).optional(),
   noticeZh: z.enum(["游戏界面待调整", "游戏界面未核验"]).optional(),
   viewports: z.array(UiCraftViewportReportSchema).max(6),
   findings: z.array(UiCraftFindingSchema).max(24),
@@ -961,13 +979,35 @@ export function evaluatePromotionGate(
     }
   }
 
+  if (profile.mobileControlProfile) {
+    for (const view of profile.viewports.filter(view => view.hasTouch)) {
+      const audit = ev.uiLayoutAudit?.find(entry => entry.viewportId === view.id);
+      if (audit?.phase !== "playing" || audit.dimensions.touchErgonomics !== "passed") {
+        reasons.push(`Native touch ergonomics ${audit?.dimensions.touchErgonomics ?? "unverified"} (${view.id})`);
+      }
+    }
+  }
+
   if (profile.uiCraftProfile === "fighting-ui-v1") {
     const uiCraft = va?.uiCraft ?? ev.uiCraft;
-    if (!uiCraft || uiCraft.status !== "measured") {
+    const frameMatchesRun = (frame: UiCraftFrame) => frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
+    const measuredViewports = profile.viewports.every(({ id }) => {
+      const title = uiCraft?.viewports.find(report => report.viewportId === id && report.phase === "menu" && report.status === "measured");
+      const playing = uiCraft?.viewports.find(report => report.viewportId === id && report.phase === "playing" && report.status === "measured");
+      const frameFor = (report: UiCraftViewportReport | undefined, role: UiCraftFrame["role"]) => report?.frames?.find(frame => frame.role === role && frameMatchesRun(frame));
+      const menu = frameFor(title, "title");
+      const world = frameFor(title, "title-world");
+      const before = frameFor(playing, "before-hit");
+      const hold = frameFor(playing, "hold");
+      const settled = frameFor(playing, "settled");
+      return Boolean(menu && world && before && hold && settled && menu.tick === world.tick && before.tick < hold.tick && hold.tick < settled.tick);
+    });
+    if (!uiCraft || uiCraft.profile !== "fighting-ui-v1" || uiCraft.artifactDigestHex !== expected.artifactDigestHex ||
+      uiCraft.status !== "measured" || (uiCraft.verdict === "pass" && !measuredViewports)) {
       reasons.push("游戏界面未核验: fighting-ui-v1 profile requires measured uiCraft evidence");
     } else if (
-      uiCraft.verdict === "fix_first" ||
-      uiCraft.findings.some((f) => f.severity === "blocking" && f.confidence === "confirmed")
+      uiCraft.verdict !== "pass" ||
+      [...uiCraft.findings, ...uiCraft.viewports.flatMap(report => report.findings)].some((f) => f.severity === "blocking" && f.confidence === "confirmed")
     ) {
       const codes = uiCraft.findings
         .filter((f) => f.severity === "blocking" && f.confidence === "confirmed")
@@ -1013,7 +1053,7 @@ export function evaluatePromotionGate(
         reasons.push("Visual assessment viewport coverage does not match the trusted profile");
       }
       for (const vp of profile.viewports) {
-        const sceneVpId: "desktop" | "mobile" = vp.id === "desktop" ? "desktop" : "mobile";
+        const sceneVpId = vp.id;
         const matches = samples.filter(sample => sample.viewportId === vp.id);
         const sample = matches[0];
         if ((usesV2 || v2Required) && (matches.length !== 1 || !sceneAuditMatchesFrame(sample?.sceneAudit, sceneVpId, sample?.action))) {

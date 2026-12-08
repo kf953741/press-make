@@ -61,7 +61,7 @@ export type SceneAuditFinding = z.infer<typeof SceneAuditFindingSchema>;
 export const SceneAuditViewportReportSchema = z
   .object({
     schemaVersion: z.literal(2),
-    viewportId: z.enum(["desktop", "mobile"]).optional(),
+    viewportId: z.enum(["desktop", "mobile", "mobile-landscape"]).optional(),
     actionFrame: z.object({
       sha256Hex: z.string().regex(/^[a-f0-9]{64}$/),
       tick: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -120,7 +120,7 @@ export const SceneAuditSummarySchema = z
   .object({
     schemaVersion: z.literal(2),
     probeDetected: z.boolean(),
-    viewports: z.array(SceneAuditViewportReportSchema).max(2),
+    viewports: z.array(SceneAuditViewportReportSchema).max(3),
     blockingDefectCodes: z.array(SceneAuditDefectCodeSchema),
     warningDefectCodes: z.array(SceneAuditDefectCodeSchema),
     defects: z.array(SceneAuditFindingSchema),
@@ -477,7 +477,7 @@ export function summarizeSceneAudits(
   policy?: SceneAuditPolicy,
   cameraContext?: SceneAuditCameraContext,
 ): SceneAuditSummary {
-  const viewports = reports.slice(0, 2).map((report) => normalizeSceneAuditViewportReport(report, lookPreset, policy, cameraContext));
+  const viewports = reports.slice(0, 3).map((report) => normalizeSceneAuditViewportReport(report, lookPreset, policy, cameraContext));
   const probeDetected = viewports.some((vp) => vp.probeDetected);
   const blockingCodes = new Set<SceneAuditDefectCode>();
   const warningCodes = new Set<SceneAuditDefectCode>();

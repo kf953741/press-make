@@ -135,7 +135,7 @@ describe("three-runtime — Portrait Auto-Capture & Shell Gesture Input Adversar
     expect(res128.height).toBe(128);
     expect(res128.rgba.length).toBe(128 * 128 * 4);
     // Top row after vertical flip carries the painted marker from WebGL bottom-up row 127
-    expect([res128.rgba[0], res128.rgba[1], res128.rgba[2], res128.rgba[3]]).toEqual([220, 140, 60, 255]);
+    expect([res128.rgba[0], res128.rgba[1], res128.rgba[2], res128.rgba[3]]).toEqual([239, 196, 133, 255]);
 
     const res256 = captureActorPortrait({
       renderer: mock.renderer,

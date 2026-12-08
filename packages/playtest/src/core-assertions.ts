@@ -1,7 +1,7 @@
 import path from "node:path";
 export { decodeStandardPngRgba } from "./png.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
-import { assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
+import { assessUiCraftEvidence, assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
 import { rankAndCapUiLayoutFixHints } from "./ui-layout-audit.js";
 import {
   GameSnapshotSchema,
@@ -152,6 +152,7 @@ export interface InputDeliveryBoundary {
   tick: number;
   recentEvents: readonly string[];
   snapshot?: GameSnapshot;
+  nativeTouch?: { x: number; y: number; gameplayTarget: boolean };
 }
 
 // Real input can arrive several frames after the start snapshot when the browser is busy.
@@ -1259,12 +1260,9 @@ export function finalizeGatedEvidence(params: {
   const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
     params.environments, qualityRuns, hookDetected && !hasErrors && !missingEvidenceFrames && gameplayAssertionsPassed);
   const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);
-  const detectedSceneAudits = qualityRuns.flatMap((run) => {
-    const sceneVpId: "desktop" | "mobile" = run.viewport === "desktop" ? "desktop" : "mobile";
-    const audit = run.runtime.sceneAudit;
-    const auditVp = audit?.viewportId === undefined ? undefined : audit.viewportId === "desktop" ? "desktop" : "mobile";
-    return audit?.probeDetected && auditVp === sceneVpId ? [{ ...audit, viewportId: sceneVpId }] : [];
-  });
+  const detectedSceneAudits = qualityRuns.flatMap((run) =>
+    run.runtime.sceneAudit?.probeDetected && run.runtime.sceneAudit.viewportId === run.viewport ? [run.runtime.sceneAudit] : [],
+  );
   const sceneAuditSummary = detectedSceneAudits.length > 0
     ? summarizeSceneAudits(detectedSceneAudits, params.profile.lookPreset, params.profile.sceneAuditPolicy,
         sceneAuditCameraContextForProfile(params.profile))
@@ -1281,7 +1279,8 @@ export function finalizeGatedEvidence(params: {
       };
     }
   }
-  const effectiveUiCraft = params.uiCraft ?? visualAssessment?.uiCraft;
+  const effectiveUiCraft = params.uiCraft ?? visualAssessment?.uiCraft ?? assessUiCraftEvidence(params.profile, params.artifactDigestHex, qualityRuns);
+  const gestureProbeEvidence = params.gestureProbeEvidence ?? qualityRuns.flatMap((run) => run.gestureProbeEvidence ? [run.gestureProbeEvidence] : []);
   const candidateEvidence: PlaytestEvidence = {
     evidenceId: params.evidenceId,
     ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
@@ -1291,7 +1290,7 @@ export function finalizeGatedEvidence(params: {
     ...(uiLayoutAudit.length ? { uiLayoutAudit } : {}),
     ...(effectiveUiCraft ? { uiCraft: effectiveUiCraft } : {}),
     ...(params.profile.mobileControlProfile ? { mobileControlProfile: params.profile.mobileControlProfile } : {}),
-    ...(params.gestureProbeEvidence?.length ? { gestureProbeEvidence: [...params.gestureProbeEvidence] } : {}),
+    ...(gestureProbeEvidence.length ? { gestureProbeEvidence: [...gestureProbeEvidence].slice(0, 24) } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
@@ -1684,26 +1683,34 @@ export const IN_PAGE_PROBE_RUNTIME_FN = `(() => {
 
 // Take the tick and event baseline in the trusted event's capture phase, before game input handlers.
 export const IN_PAGE_ARM_INPUT_DELIVERY_FN = `(() => {
+  window.__pmDisarmInputDelivery?.();
   window.__pmInputDelivery = null;
+  const events = ["keydown", "touchstart", "pointerdown", "mousedown"];
+  const disarm = () => {
+    for (const type of events) window.removeEventListener(type, record, true);
+    delete window.__pmDisarmInputDelivery;
+  };
   const record = (event) => {
     if (!event.isTrusted) return;
-    window.removeEventListener("keydown", record, true);
-    window.removeEventListener("touchstart", record, true);
-    window.removeEventListener("pointerdown", record, true);
-    window.removeEventListener("mousedown", record, true);
+    disarm();
     const snapshot = window.__PRESSMAKE__?.getSnapshot?.();
     if (snapshot?.phase === "playing" && Array.isArray(snapshot.recentEvents)) {
+      const contact = event.pointerType === "touch" ? event : event.changedTouches?.[0];
+      const target = event.target;
+      const gameplayTarget = !!target?.closest?.("canvas, [data-pm-gesture-surface], [data-pm-gesture-zone], [data-pm-action], [data-pm-control], [data-control], button") &&
+        !target?.closest?.("[data-pressmake-start], [data-pressmake-restart], [role=dialog], [data-pm-outcome]") &&
+        !/^(?:btn-)?(?:hud-)?(?:start|restart|replay|pause|resume|mute|audio|sound|settings|menu|close|back|replay-hint)(?:-btn)?$/i.test(
+          target?.closest?.("button, [data-pm-control]")?.getAttribute("data-pm-control") || target?.closest?.("button")?.id || "");
       window.__pmInputDelivery = {
         tick: snapshot.tick,
         recentEvents: [...snapshot.recentEvents],
         snapshot: structuredClone(snapshot),
+        ...(contact ? { nativeTouch: { x: contact.clientX, y: contact.clientY, gameplayTarget } } : {}),
       };
     }
   };
-  window.addEventListener("keydown", record, true);
-  window.addEventListener("touchstart", record, true);
-  window.addEventListener("pointerdown", record, true);
-  window.addEventListener("mousedown", record, true);
+  window.__pmDisarmInputDelivery = disarm;
+  for (const type of events) window.addEventListener(type, record, true);
 })()`;
 
 export const IN_PAGE_READ_INPUT_DELIVERY_FN = "window.__pmInputDelivery ?? null";

@@ -1806,7 +1806,6 @@ export function removeIsolatedAlphaSpecksRgba(
   const visited = new Uint8Array(total);
   const comp = new Int32Array(total);
   let largestCompSize = 0;
-  const smallComps: number[][] = [];
 
   for (let start = 0; start < total; start++) {
     if (visited[start] || out[start * 4 + 3]! <= 8) continue;
@@ -1830,19 +1829,13 @@ export function removeIsolatedAlphaSpecksRgba(
     }
     if (tail > largestCompSize) largestCompSize = tail;
     if (tail <= maxSpeckPixels) {
-      const copy: number[] = [];
-      for (let i = 0; i < tail; i++) copy.push(comp[i]!);
-      smallComps.push(copy);
+      for (let i = 0; i < tail; i++) visited[comp[i]!] = 2;
     }
   }
 
   // Only erase tiny specks when a larger subject exists (never wipe a tiny 2x2 icon).
   if (largestCompSize > maxSpeckPixels * 4) {
-    for (const pixels of smallComps) {
-      for (const p of pixels) {
-        out[p * 4 + 3] = 0;
-      }
-    }
+    for (let p = 0; p < total; p++) if (visited[p] === 2) out[p * 4 + 3] = 0;
   }
   return { width, height, rgba: out };
 }

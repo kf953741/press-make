@@ -8,6 +8,7 @@ import {
   type ExperienceProbe, type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo,
   type SceneAuditCameraContext, type SceneAuditPolicy,
   type SceneAuditViewportReport, type UiCraftReport, type ViewportId,
+  type UiCraftFrame,
   type QualityAssessment,
   type QualityCheckResult,
   type QualityTier, type VisualAssessment, type VisualAssessmentSubscores, type VisualCraftTelemetry, type VisualViewportEvidence,
@@ -39,10 +40,10 @@ import {
   type ViewportUiAuditReport,
 } from "./ui-layout-audit.js";
 import {
-  IN_PAGE_COLLECT_UI_CRAFT_FN,
   evaluateUiCraftAudit,
   type UiCraftViewportInput,
 } from "./ui-craft-audit.js";
+import { collectUiCraftFrames, type CapturedUiCraftFrame } from "./ui-craft-capture.js";
 export * from "./ui-craft-audit.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport };
 export {
@@ -57,20 +58,13 @@ export {
   type ViewportUiAuditReport,
 };
 
-export function toSceneAuditViewport(vp: ViewportId | undefined): "desktop" | "mobile" | undefined {
-  if (vp === undefined) return undefined;
-  return vp === "desktop" ? "desktop" : "mobile";
-}
-
-export type RuntimeSceneAuditReport = Omit<SceneAuditViewportReport, "viewportId"> & {
-  readonly viewportId?: ViewportId | undefined;
-};
+export type RuntimeSceneAuditReport = SceneAuditViewportReport;
 
 function coerceSceneAuditReport(
   audit: RuntimeSceneAuditReport | SceneAuditViewportReport | undefined,
 ): SceneAuditViewportReport | undefined {
   if (!audit) return undefined;
-  const vp = toSceneAuditViewport(audit.viewportId);
+  const vp = audit.viewportId;
   return vp !== undefined
     ? { ...audit, viewportId: vp }
     : (({ viewportId: _ignored, ...rest }) => rest)(audit);
@@ -550,7 +544,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   const rt = input.runtime, frames = input.frames;
   const rawSceneAudit = coerceSceneAuditReport(rt.sceneAudit);
   const sceneAuditDetected = Boolean(rawSceneAudit?.probeDetected);
-  const boundSceneAudit = sceneAuditDetected && sceneAuditMatchesFrame(rawSceneAudit, toSceneAuditViewport(frames.actionViewport),
+  const boundSceneAudit = sceneAuditDetected && sceneAuditMatchesFrame(rawSceneAudit, frames.actionViewport,
     frames.actionPng && frames.actionTick !== undefined
       ? { tick: frames.actionTick, sha256Hex: sha256Hex(frames.actionPng) }
       : undefined);
@@ -720,6 +714,9 @@ export interface ViewportQuality {
   uiLayoutAudit?: UiLayoutAuditReport;
   uiLayoutFixHints?: readonly UiLayoutAuditIssue[];
   uiCraftViewport?: UiCraftViewportInput;
+  uiCraftViewports?: readonly UiCraftViewportInput[];
+  uiCraftFrames?: readonly CapturedUiCraftFrame[];
+  gestureProbeEvidence?: import("@pressmake/protocol").MobileGestureProbeEvidence;
 }
 
 /** Write the exact selected PNG bytes used for scoring, with stable paths relative to the evidence store. */
@@ -738,6 +735,27 @@ export async function persistViewportQualityFrames(
       sha256Hex: sha256Hex(png),
       tick,
     };
+  }
+  if (run.uiCraftViewports?.length && run.uiCraftFrames?.length) {
+    const references: UiCraftFrame[] = [];
+    for (const { png, ...frame } of run.uiCraftFrames) {
+      const file = path.join(framesDir, `ui-craft-${run.viewport}-${frame.role}.png`);
+      await writeFile(file, png, { signal });
+      references.push({ ...frame, path: path.relative(evidenceBaseDir, file).split(path.sep).join("/") });
+    }
+    const ref = (digest?: string) => references.find((item) => item.sha256Hex === digest)?.path;
+    run.uiCraftViewports = run.uiCraftViewports.map(input => {
+      const matching = references.filter((frame) => input.phase === "menu" ? frame.role.startsWith("title") : !frame.role.startsWith("title"));
+      const screenshotRef = ref(input.screenshotSha256Hex);
+      return {
+        ...input, frames: matching,
+        ...(screenshotRef ? { screenshotRef } : {}),
+        ...(input.titleOcclusion && screenshotRef ? { titleOcclusion: { ...input.titleOcclusion, screenshotRef } } : {}),
+        ...(input.fighterHudTrace && screenshotRef ? { fighterHudTrace: {
+          ...input.fighterHudTrace, holdFrame: { ...input.fighterHudTrace.holdFrame, screenshotRef },
+        } } : {}),
+      };
+    });
   }
   if (run.uiLayoutAudit || run.runtime.uiLayoutAudit) {
     const attachRef = (list: readonly UiLayoutAuditIssue[]): UiLayoutAuditIssue[] =>
@@ -780,7 +798,7 @@ function scoreVisualViewport(
 ): { scores: VisualAssessmentSubscores; issues: string[] } {
   const rt = sample.telemetry;
   const rawAudit = sample.sceneAudit ?? coerceSceneAuditReport(run?.runtime.sceneAudit);
-  const boundGeometry = sceneAuditMatchesFrame(rawAudit, toSceneAuditViewport(sample.viewportId), sample.action) ? rawAudit : undefined;
+  const boundGeometry = sceneAuditMatchesFrame(rawAudit, sample.viewportId, sample.action) ? rawAudit : undefined;
   const craft = checkVisualCraftTelemetry(lookPreset, rt, boundGeometry);
   const issues = [
     ...formatVisualCraftMissing(craft.missing, lookPreset),
@@ -971,7 +989,7 @@ export function assessVisualCraft(
   for (const vp of profile.viewports) {
     const run = runs.find(entry => entry.viewport === vp.id);
     const audit = coerceSceneAuditReport(run?.runtime.sceneAudit);
-    const sceneVpId = toSceneAuditViewport(vp.id);
+    const sceneVpId = vp.id;
     const normalizedSceneAudit = audit?.probeDetected && audit.viewportId === sceneVpId
       ? normalizeSceneAuditViewportReport(audit, lookPreset, policy, cameraContext)
       : undefined;
@@ -998,20 +1016,7 @@ export function assessVisualCraft(
     ? summarizeSceneAudits(detectedSceneAudits, lookPreset, policy, cameraContext)
     : undefined;
 
-  const uiCraftInputs = runs.flatMap((run) => (run.uiCraftViewport ? [run.uiCraftViewport] : []));
-  let uiCraftReport: UiCraftReport | undefined;
-  if (profile.uiCraftProfile) {
-    uiCraftReport = evaluateUiCraftAudit({
-      profile: profile.uiCraftProfile,
-      viewports: uiCraftInputs,
-      requiredViewports: profile.viewports.map((vp) => vp.id),
-    });
-  } else if (uiCraftInputs.length > 0) {
-    uiCraftReport = evaluateUiCraftAudit({
-      profile: "advisory",
-      viewports: uiCraftInputs,
-    });
-  }
+  const uiCraftReport = assessUiCraftEvidence(profile, quality.artifactDigestHex, runs);
 
   let verdict: VisualAssessment["verdict"] = blockingIssues.length
     ? "rejected"
@@ -1039,6 +1044,15 @@ export function assessVisualCraft(
     verdict,
     createdAt: quality.createdAt,
   };
+}
+
+export function assessUiCraftEvidence(profile: PlaytestProfile, artifactDigestHex: string, runs: readonly ViewportQuality[]): UiCraftReport | undefined {
+  const viewports = runs.flatMap((run) => run.uiCraftViewports ?? (run.uiCraftViewport ? [run.uiCraftViewport] : []));
+  if (!profile.uiCraftProfile && viewports.length === 0) return undefined;
+  return evaluateUiCraftAudit({
+    profile: profile.uiCraftProfile ?? "advisory", artifactDigestHex, viewports,
+    requiredViewports: profile.viewports.map((vp) => vp.id),
+  });
 }
 
 function profileTemplate(profile: PlaytestProfile) {
@@ -1235,7 +1249,9 @@ export async function collectViewportQuality(options: {
   viewport: ViewportId; profile: PlaytestProfile; seed: number;
   artifactDigestHex?: string;
   injectedSafeAreaInsets?: SafeAreaInsets;
-  gameplayTouchProbeVerified?: boolean;
+  gameplayTouchProbe?: import("./core-assertions.js").InputDeliveryBoundary["nativeTouch"];
+  gestureProbeEvidence?: import("@pressmake/protocol").MobileGestureProbeEvidence;
+  verifiedCombatInput?: boolean;
   screenshotRef?: string;
   evaluate: (script: string) => Promise<unknown>;
   capture: (label: "playing" | "action") => Promise<Buffer | undefined>;
@@ -1266,10 +1282,9 @@ export async function collectViewportQuality(options: {
   let rawUiAuditSnapshot: unknown = null;
   let uiLayoutAudit: UiLayoutAuditReport | undefined;
   let uiLayoutFixHints: UiLayoutAuditIssue[] = [];
-  let uiCraftViewport: UiCraftViewportInput | undefined;
   const effectiveInjectedSafeArea =
     options.injectedSafeAreaInsets ??
-    (profile.mobileControlProfile ? defaultSafeAreaInsetsForViewport(viewport) : undefined);
+    (profile.mobileControlProfile || viewport === "mobile-landscape" ? defaultSafeAreaInsetsForViewport(viewport) : undefined);
   const pushCanvasSample = (sample: CanvasCredibilitySample | undefined) => {
     if (!sample) return;
     if (pureCanvasSamples.length < 8) pureCanvasSamples.push(sample);
@@ -1416,7 +1431,7 @@ export async function collectViewportQuality(options: {
         if (motion >= bestMotion) {
           delete runtime.sceneAudit;
           if (canvasCapture && atomic) {
-            const audit = parseSceneAuditViewportReport(atomic.audit, toSceneAuditViewport(viewport), profile.lookPreset,
+            const audit = parseSceneAuditViewportReport(atomic.audit, viewport, profile.lookPreset,
               profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
             if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
               runtime.sceneAudit = { ...audit, actionFrame: { tick: atomic.tick, sha256Hex: sha256Hex(second) } };
@@ -1443,11 +1458,7 @@ export async function collectViewportQuality(options: {
         ...(options.screenshotRef ? { screenshotRef: options.screenshotRef } : {}),
         ...(effectiveInjectedSafeArea ? { injectedSafeAreaInsets: effectiveInjectedSafeArea } : {}),
         ...(profile.mobileControlProfile ? { mobileControlProfile: profile.mobileControlProfile, enforceMobileErgonomics: true } : {}),
-        ...(options.gameplayTouchProbeVerified !== undefined
-          ? { gameplayTouchProbeVerified: options.gameplayTouchProbeVerified }
-          : frames.inputExercised
-            ? { gameplayTouchProbeVerified: true }
-            : {}),
+        ...(options.gameplayTouchProbe ? { gameplayTouchProbe: options.gameplayTouchProbe } : {}),
         pureCanvasSamples,
         ...(runtime.sceneAudit ? { sceneAudit: coerceSceneAuditReport(runtime.sceneAudit)! } : {}),
         ...(frames.inputExercised !== undefined ? { inputExercised: frames.inputExercised } : {}),
@@ -1544,26 +1555,6 @@ export async function collectViewportQuality(options: {
         return null;
       });
       refreshUiLayoutAudit();
-      if (profile.uiCraftProfile) {
-        if (frames.actionFrameIncludesDom === false && !frames.actionDomPng) {
-          const domPng = await capture("action").catch(() => undefined);
-          if (domPng) frames.actionDomPng = domPng;
-        }
-        const rawCraft = await evaluate(IN_PAGE_COLLECT_UI_CRAFT_FN).catch(() => null) as {
-          probeDetected?: boolean;
-          textSamples?: UiCraftViewportInput["textSamples"];
-          primaryControls?: UiCraftViewportInput["primaryControls"];
-        } | null;
-        if (rawCraft?.probeDetected) {
-          uiCraftViewport = {
-            viewportId: viewport,
-            phase: lastPlaying.phase,
-            tick: lastPlaying.tick,
-            ...(rawCraft.textSamples ? { textSamples: rawCraft.textSamples } : {}),
-            ...(rawCraft.primaryControls ? { primaryControls: rawCraft.primaryControls } : {}),
-          };
-        }
-      }
     }
     const probe = profile.experienceProbe;
     if (isCustom3D && hasAuditCapturer && probe?.metric && options.replayRepresentativeAction &&
@@ -1576,7 +1567,7 @@ export async function collectViewportQuality(options: {
         await options.replayRepresentativeAction(probe);
         const action = await captureAuditFrame(true, undefined, true);
         if (action && action.tick > before.tick && action.seed === before.seed && action.sceneId === before.sceneId) {
-          const audit = parseSceneAuditViewportReport(action.audit, toSceneAuditViewport(viewport), profile.lookPreset,
+          const audit = parseSceneAuditViewportReport(action.audit, viewport, profile.lookPreset,
             profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
           if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
             const normalMotion = hasGameplayMotion(computeViewportFrameMotionStats(before.png, action.png));
@@ -1651,12 +1642,18 @@ export async function collectViewportQuality(options: {
     // Retain partial observations so missing evidence is reported as unverified.
     runtime.degradedReason = String(err);
   }
+  const craft = profile.uiCraftProfile ? await collectUiCraftFrames({
+    viewport, profile, seed: options.seed, evaluate, capture: () => capture("action"),
+    startGameplay: options.startGameplay, replayRepresentativeAction: options.replayRepresentativeAction,
+    verifiedCombatInput: options.verifiedCombatInput, signal: options.signal,
+  }) : undefined;
   return {
     viewport,
     frames,
     runtime,
     ...(uiLayoutAudit ? { uiLayoutAudit } : {}),
     ...(uiLayoutFixHints.length > 0 ? { uiLayoutFixHints } : {}),
-    ...(uiCraftViewport ? { uiCraftViewport } : {}),
+    ...(craft ? { uiCraftViewports: craft.viewports, uiCraftFrames: craft.frames } : {}),
+    ...(options.gestureProbeEvidence ? { gestureProbeEvidence: options.gestureProbeEvidence } : {}),
   };
 }

@@ -22,12 +22,6 @@ export function createRuntimeShellInput(session: RuntimeSession, target?: EventT
   target?.addEventListener("keyup", onKey);
   target?.addEventListener("blur", clear);
   return {
-    pushActionFrames(extraFrames: readonly RuntimeInputActionFrameEvent[]) {
-      for (const frame of extraFrames) {
-        if (!frame || typeof frame.actionId !== "string" || !frame.actionId) continue;
-        queued.push(frame);
-      }
-    },
     sample(
       touches: ReadonlySet<string>,
       extraFrames?: readonly RuntimeInputActionFrameEvent[],

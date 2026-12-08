@@ -22,7 +22,7 @@ export interface FirstActionHintCue {
 export interface FirstActionHintOptions {
   readonly container?: HTMLElement | null;
   readonly cues: readonly FirstActionHintCue[];
-  /** Auto-fade duration for each hint pass in ms. Default 1500ms (~1.5s). */
+  /** Visible duration for each hint pass in ms. Default 2000ms. */
   readonly durationMs?: number;
   /** Re-show current cue after this many ms of idle or mistake threshold. Default 6000ms. */
   readonly idleTriggerMs?: number;
@@ -136,14 +136,14 @@ function buildHintPathSvg(doc: Document, motion: FirstActionHintMotion): SVGSVGE
 /**
  * 2-Second Diegetic First-Action Hint controller:
  * Shows a ghost-thumb path + 2-3 localized words right beside the touch region,
- * auto-fades after ~1.5s or immediately on the first confirmed matching action,
+ * hides after 2s or on the first confirmed matching action,
  * re-triggers on idle/mistakes, replays from pause, and renders statically under reduced motion.
  */
 export function createFirstActionHint(options: FirstActionHintOptions): FirstActionHintController {
   const cues = [...options.cues];
-  const durationMs = Math.max(400, Math.min(3000, Math.round(options.durationMs ?? 1500)));
+  const durationMs = Math.max(400, Math.min(3000, Math.round(options.durationMs ?? 2000)));
   const idleTriggerMs = Math.max(1000, Math.round(options.idleTriggerMs ?? 6000));
-  const reducedMotion = options.reducedMotion ?? detectPrefersReducedMotion();
+  const reducedMotion = options.reducedMotion ?? options.container?.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? detectPrefersReducedMotion();
 
   let activeCue: FirstActionHintCue | null = null;
   let visible = false;
@@ -157,6 +157,8 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
   let rootEl: HTMLElement | null = null;
   let labelEl: HTMLElement | null = null;
   let graphicSlotEl: HTMLElement | null = null;
+  let renderedCue: FirstActionHintCue | null = null;
+  let animation: Animation | undefined;
 
   const container = options.container ?? null;
   if (container && container.ownerDocument) {
@@ -201,7 +203,13 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
     rootEl.style.display = shouldShow ? "inline-flex" : "none";
     rootEl.style.opacity = shouldShow ? "1" : "0";
     rootEl.setAttribute("data-visible", shouldShow ? "true" : "false");
-    if (!activeCue) return;
+    if (!shouldShow) {
+      animation?.cancel();
+      renderedCue = null;
+      return;
+    }
+    if (!activeCue || renderedCue === activeCue) return;
+    renderedCue = activeCue;
 
     rootEl.setAttribute("data-cue-id", activeCue.id);
     rootEl.setAttribute("data-action-id", activeCue.actionId);
@@ -216,12 +224,24 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
     if (activeCue.glyph) {
       graphicSlotEl.appendChild(createUiGlyphSvg(doc, activeCue.glyph, 18));
     }
-    graphicSlotEl.appendChild(buildHintPathSvg(doc, activeCue.motion));
+    const graphic = buildHintPathSvg(doc, activeCue.motion);
+    graphicSlotEl.appendChild(graphic);
+    if (!reducedMotion) {
+      const vector = { "swipe-right": "26px, 0", "swipe-left": "-26px, 0", "swipe-up": "0, -16px", drag: "20px, -4px" };
+      const travel = activeCue.motion in vector ? vector[activeCue.motion as keyof typeof vector] : null;
+      animation?.cancel();
+      animation = graphic.querySelector("circle")?.animate?.(
+        travel ? [{ transform: "translate(0, 0)" }, { transform: `translate(${travel})` }]
+          : [{ opacity: 0.3 }, { opacity: 1 }, { opacity: 0.3 }],
+        { duration: 620, iterations: Infinity, direction: travel ? "alternate" : "normal", easing: "ease-in-out" },
+      );
+    }
   };
 
   const showCue = (cue: FirstActionHintCue | undefined) => {
     if (disposed || !cue) return;
     activeCue = cue;
+    renderedCue = null;
     visible = true;
     elapsedMs = 0;
     idleAccumMs = 0;
@@ -238,7 +258,7 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
     },
     confirmAction(actionId: string): boolean {
       if (disposed) return false;
-      confirmed.add(actionId);
+      if (cues.some((cue) => cue.actionId === actionId)) confirmed.add(actionId);
       idleAccumMs = 0;
       if (visible && activeCue && activeCue.actionId === actionId) {
         visible = false;
@@ -269,7 +289,7 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
             visible = false;
             renderDom();
           }
-        } else if (cues.length > 0 && confirmed.size < cues.length) {
+        } else if (cues.some((cue) => !confirmed.has(cue.actionId))) {
           idleAccumMs += dt;
           if (idleAccumMs >= idleTriggerMs) {
             const nextUnconfirmed = cues.find((c) => !confirmed.has(c.actionId));
@@ -297,6 +317,7 @@ export function createFirstActionHint(options: FirstActionHintOptions): FirstAct
     dispose() {
       if (disposed) return;
       disposed = true;
+      animation?.cancel();
       visible = false;
       activeCue = null;
       rootEl?.parentNode?.removeChild(rootEl);

@@ -1,10 +1,12 @@
 import type {
   UiCraftFinding,
+  UiCraftFrame,
   UiCraftProfile,
   UiCraftReport,
   UiCraftViewportReport,
   ViewportId,
 } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { decodeStandardPngRgba } from "./png.js";
 import { computeRectUnionArea, type CssRectTuple } from "./ui-layout-audit.js";
 
@@ -41,7 +43,9 @@ export interface UiCraftPrimaryControlSample {
   readonly hasSvgPathIcon?: boolean;
   readonly solidFillRatio?: number;
   readonly hasCustomTypographyTreatment?: boolean;
+  readonly hasNativeChrome?: boolean;
   readonly rectCss?: CssRectTuple;
+  readonly labelRectsCss?: readonly CssRectTuple[];
 }
 
 export interface UiCraftFighterProjection {
@@ -65,6 +69,9 @@ export interface UiCraftTitleOcclusionInput {
   readonly tick?: number;
   readonly screenshotRef?: string;
   readonly screenshotSha256Hex?: string;
+  readonly compositedPng?: Buffer;
+  readonly worldOnlyPng?: Buffer;
+  readonly cssSize?: readonly [number, number];
 }
 
 export interface UiCraftHpFrameSample {
@@ -76,6 +83,7 @@ export interface UiCraftHpFrameSample {
   readonly measuredTrailPixelContrast?: number;
   readonly screenshotRef?: string;
   readonly screenshotSha256Hex?: string;
+  readonly fillFromRight?: boolean;
 }
 
 export interface UiCraftFighterHudTrace {
@@ -98,6 +106,7 @@ export interface UiCraftActorRigDiagnostic {
   readonly simplifiedMotion?: boolean;
   readonly maxBoneRotationDeltaDeg?: number;
   readonly wristVsRootDisplacementMeters?: number;
+  readonly maxSkinnedVertexDisplacementRatio?: number;
   readonly missingOptionalClips?: readonly string[];
 }
 
@@ -112,12 +121,15 @@ export interface UiCraftViewportInput {
   readonly titleOcclusion?: UiCraftTitleOcclusionInput;
   readonly fighterHudTrace?: UiCraftFighterHudTrace;
   readonly actorRigDiagnostics?: readonly UiCraftActorRigDiagnostic[];
+  readonly rigRequired?: boolean;
+  readonly frames?: readonly UiCraftFrame[];
 }
 
 export interface EvaluateUiCraftAuditInput {
   readonly profile: UiCraftProfile;
   readonly viewports: readonly UiCraftViewportInput[];
   readonly requiredViewports?: readonly ViewportId[];
+  readonly artifactDigestHex?: string;
 }
 
 const DEFAULT_BLUES: ReadonlyArray<readonly [number, number, number]> = [
@@ -263,7 +275,7 @@ export function evaluateGenericPrimaryChrome(
     const candidateColors: Array<readonly [number, number, number]> = [];
     if (bg && bg[3] > 0.1) candidateColors.push([bg[0], bg[1], bg[2]]);
     for (const gc of gradientColors) candidateColors.push([gc[0], gc[1], gc[2]]);
-    if (candidateColors.length === 0) continue;
+    if (candidateColors.length === 0 && !ctrl.hasNativeChrome) continue;
 
     const minBlueDist = Math.min(...candidateColors.map((c) => minDistanceToDefaultBlue(c)));
     const nearDefaultBlue = minBlueDist <= 12;
@@ -273,7 +285,7 @@ export function evaluateGenericPrimaryChrome(
     const hasSkinBorder = Boolean(ctrl.borderImageSource && ctrl.borderImageSource !== "none");
     const borderRgb = ctrl.borderColor ? parseCssRgbColor(ctrl.borderColor) : null;
     const hasDistinctEdge =
-      (ctrl.borderWidthPx ?? 0) >= 2 &&
+      !ctrl.hasNativeChrome && (ctrl.borderWidthPx ?? 0) >= 2 &&
       Boolean(borderRgb && borderRgb[3] >= 0.45 && minDistanceToDefaultBlue([borderRgb[0], borderRgb[1], borderRgb[2]]) > 24);
     const hasAuthoredTreatment =
       hasClipCraft ||
@@ -282,7 +294,7 @@ export function evaluateGenericPrimaryChrome(
       ctrl.hasSvgPathIcon === true ||
       ctrl.hasCustomTypographyTreatment === true;
 
-    if (nearDefaultBlue && solidFillRatio >= 0.9 && !hasAuthoredTreatment) {
+    if ((ctrl.hasNativeChrome || (nearDefaultBlue && solidFillRatio >= 0.9)) && !hasAuthoredTreatment) {
       findings.push({
         code: "GENERIC_PRIMARY_CHROME",
         severity,
@@ -290,8 +302,8 @@ export function evaluateGenericPrimaryChrome(
         viewportId,
         phase,
         target: ctrl.target.slice(0, 80),
-        message: `Primary action "${ctrl.target}" uses generic baseline blue chrome (RGB dist=${minBlueDist} <= 12) without authored shape, edge, skin, or SVG icon craft.`,
-        measuredValue: minBlueDist,
+        message: `Primary action "${ctrl.target.slice(0, 80)}" uses ${ctrl.hasNativeChrome ? "native default" : "generic baseline blue"} chrome without visible shape, edge, skin, or icon treatment.`,
+        ...(Number.isFinite(minBlueDist) ? { measuredValue: minBlueDist } : {}),
         threshold: 12,
         ...(meta?.tick !== undefined ? { tick: meta.tick } : {}),
         ...(meta?.screenshotRef ? { screenshotRef: meta.screenshotRef } : {}),
@@ -326,13 +338,17 @@ export function evaluateTitleFighterOcclusion(
     (o) =>
       o.isTransparentWrapper !== true &&
       o.isLetterbox !== true &&
-      (o.opacity ?? 1) > 0.12 &&
+      (o.opacity ?? 1) >= 0.8 &&
       o.rectCss[2] >= 2 &&
       o.rectCss[3] >= 2,
   );
 
   let worstFighter: UiCraftFighterProjection | null = null;
   let worstCoverage = 0;
+  const titlePair = input.compositedPng && input.worldOnlyPng && input.cssSize
+    ? matchingPngPair(input.compositedPng, input.worldOnlyPng)
+    : undefined;
+  if ((input.compositedPng || input.worldOnlyPng) && !titlePair) return { status: "missing", findings: [], worstCoverageRatio: 0 };
 
   for (const fighter of visibleFighters) {
     const fighterArea = fighter.rectCss[2] * fighter.rectCss[3];
@@ -343,7 +359,9 @@ export function evaluateTitleFighterOcclusion(
       if (inter) clipped.push(inter);
     }
     const unionArea = computeRectUnionArea(clipped);
-    const ratio = Math.min(1, unionArea / fighterArea);
+    const ratio = titlePair && input.cssSize
+      ? paintedFighterCoverage(titlePair, input.cssSize, fighter.rectCss, clipped)
+      : Math.min(1, unionArea / fighterArea);
     if (ratio > worstCoverage) {
       worstCoverage = ratio;
       worstFighter = fighter;
@@ -375,37 +393,82 @@ export function evaluateTitleFighterOcclusion(
   };
 }
 
-function measureRoiMeanPixelDelta(
-  pngA: Buffer,
-  pngB: Buffer,
-  roi?: CssRectTuple,
-): number | null {
+function matchingPngPair(a: Buffer, b: Buffer) {
   try {
-    const a = decodeStandardPngRgba(pngA);
-    const b = decodeStandardPngRgba(pngB);
-    if (!a || !b || a.width !== b.width || a.height !== b.height) return null;
-    const x0 = roi ? Math.max(0, Math.min(a.width - 1, Math.floor(roi[0]))) : 0;
-    const y0 = roi ? Math.max(0, Math.min(a.height - 1, Math.floor(roi[1]))) : 0;
-    const x1 = roi ? Math.max(x0 + 1, Math.min(a.width, Math.ceil(roi[0] + roi[2]))) : a.width;
-    const y1 = roi ? Math.max(y0 + 1, Math.min(a.height, Math.ceil(roi[1] + roi[3]))) : a.height;
-    let sum = 0;
-    let count = 0;
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const ia = (y * a.width + x) * a.channels;
-        const ib = (y * b.width + x) * b.channels;
-        sum +=
-          (Math.abs(a.pixels[ia]! - b.pixels[ib]!) +
-            Math.abs(a.pixels[ia + 1]! - b.pixels[ib + 1]!) +
-            Math.abs(a.pixels[ia + 2]! - b.pixels[ib + 2]!)) /
-          3;
-        count++;
-      }
-    }
-    return count > 0 ? sum / count : 0;
+    const first = decodeStandardPngRgba(a);
+    const second = decodeStandardPngRgba(b);
+    if (first.width === second.width && first.height === second.height) return [first, second] as const;
   } catch {
-    return null;
+    // Malformed screenshot evidence cannot confirm a finding or a pass.
   }
+  return undefined;
+}
+
+function paintedFighterCoverage(
+  [composed, world]: NonNullable<ReturnType<typeof matchingPngPair>>,
+  cssSize: readonly [number, number],
+  rect: CssRectTuple,
+  masks: readonly CssRectTuple[],
+): number {
+  const stride = Math.max(1, Math.floor(Math.max(rect[2], rect[3]) / 72));
+  let changed = 0;
+  let total = 0;
+  for (let y = rect[1] + stride / 2; y < rect[1] + rect[3]; y += stride) {
+    for (let x = rect[0] + stride / 2; x < rect[0] + rect[2]; x += stride) {
+      const px = Math.floor(x * composed.width / cssSize[0]);
+      const py = Math.floor(y * composed.height / cssSize[1]);
+      if (px < 0 || py < 0 || px >= composed.width || py >= composed.height) continue;
+      total++;
+      if (!masks.some(([mx, my, mw, mh]) => x >= mx && x < mx + mw && y >= my && y < my + mh)) continue;
+      const i = py * composed.width + px;
+      const offset = i * composed.channels;
+      const rawOffset = i * world.channels;
+      const delta = Math.max(...[0, 1, 2].map((c) => Math.abs(composed.pixels[offset + c]! - world.pixels[rawOffset + c]!)));
+      if (delta >= 12) changed++;
+    }
+  }
+  return total ? changed / total : 0;
+}
+
+function hasPaintedDamageTrail(trace: UiCraftFighterHudTrace): boolean {
+  const { beforeHit, holdFrame, settledFrame } = trace;
+  const samples = [beforeHit, holdFrame, settledFrame];
+  const roi = holdFrame.hpBarRectPx;
+  if (!roi || !samples.every((sample) => sample.pngBytes &&
+    (!sample.screenshotSha256Hex || sha256Hex(sample.pngBytes) === sample.screenshotSha256Hex) &&
+    sample.hpBarRectPx?.every((value, index) => Math.abs(value - roi[index]!) <= 1))) return false;
+  const pair = matchingPngPair(beforeHit.pngBytes!, holdFrame.pngBytes!);
+  const lastPair = matchingPngPair(holdFrame.pngBytes!, settledFrame.pngBytes!);
+  if (!pair || !lastPair) return false;
+  const [first, hold] = pair;
+  const settled = lastPair[1];
+  const [x, y, width, height] = roi;
+  if (width < 12 || height < 3 || x < 0 || y < 0 || x + width > first.width || y + height > first.height) return false;
+  const trailStart = holdFrame.currentWidthRatio;
+  const trailEnd = Math.min(holdFrame.trailWidthRatio, beforeHit.currentWidthRatio);
+  if ((trailEnd - trailStart) * width < 2 || Math.abs(settledFrame.currentWidthRatio - trailStart) > 0.03) return false;
+
+  function colorAt(png: typeof first, ratio: number, row: number) {
+    const column = holdFrame.fillFromRight ? 1 - ratio : ratio;
+    const offset = (Math.floor(y + row * height) * png.width + Math.floor(x + column * width)) * png.channels;
+    return [png.pixels[offset]!, png.pixels[offset + 1]!, png.pixels[offset + 2]!];
+  }
+  const distance = (a: number[], b: number[]) => Math.max(...a.map((value, c) => Math.abs(value - b[c]!)));
+  let confirmed = 0;
+  for (const row of [0.35, 0.5, 0.65]) {
+    for (const part of [0.25, 0.5, 0.75]) {
+      const ratio = trailStart + (trailEnd - trailStart) * part;
+      const trail = colorAt(hold, ratio, row);
+      const changesAtHit = distance(colorAt(first, ratio, row), trail) >= 18;
+      const drainsAfterHold = distance(colorAt(settled, ratio, row), trail) >= 18;
+      const fillRatio = trailStart * 0.5;
+      const liveFill = colorAt(hold, fillRatio, row);
+      const stableFill = trailStart < 0.04 || (distance(liveFill, colorAt(settled, fillRatio, row)) < 18 &&
+        distance(liveFill, trail) >= 18);
+      if (changesAtHit && drainsAfterHold && stableFill) confirmed++;
+    }
+  }
+  return confirmed >= 6;
 }
 
 export function evaluateFighterHudResponse(
@@ -474,27 +537,8 @@ export function evaluateFighterHudResponse(
     return findings;
   }
 
-  if (beforeHit.pngBytes && holdFrame.pngBytes && settledFrame.pngBytes) {
-    const roi = holdFrame.hpBarRectPx ?? beforeHit.hpBarRectPx;
-    const hitDelta = measureRoiMeanPixelDelta(beforeHit.pngBytes, holdFrame.pngBytes, roi);
-    const settleDelta = measureRoiMeanPixelDelta(holdFrame.pngBytes, settledFrame.pngBytes, roi);
-    if (hitDelta === null || settleDelta === null || hitDelta < 1.5 || settleDelta < 1.0) {
-      push(
-        `HUD HP/trail screenshot ROI pixels did not visibly update across hit/settle frames (hitDelta=${hitDelta?.toFixed(2) ?? "err"}, settleDelta=${settleDelta?.toFixed(2) ?? "err"}); spoofed or hidden marker rejected.`,
-        hitDelta ?? 0,
-        1.5,
-      );
-      return findings;
-    }
-  } else if (
-    holdFrame.measuredTrailPixelContrast !== undefined &&
-    holdFrame.measuredTrailPixelContrast < 18
-  ) {
-    push(
-      `Delayed damage trail contrast (${holdFrame.measuredTrailPixelContrast.toFixed(1)}) is too faint to read over the HP track (min 18).`,
-      holdFrame.measuredTrailPixelContrast,
-      18,
-    );
+  if (!hasPaintedDamageTrail(trace)) {
+    push("The damage trail must change the exposed HP track pixels on hit and settle while the live fill remains visible.");
   }
 
   return findings;
@@ -516,7 +560,8 @@ export function evaluateHumanoidActionRig(
     const missingSkin = !actor.hasSkinBinding || (actor.jointCount !== undefined && actor.jointCount < 12);
     const boneDelta = actor.maxBoneRotationDeltaDeg ?? 0;
     const wristDelta = actor.wristVsRootDisplacementMeters ?? 0;
-    const noDrivenDeformation = boneDelta < 2 && wristDelta < 0.02;
+    const vertexDelta = actor.maxSkinnedVertexDisplacementRatio;
+    const noDrivenDeformation = vertexDelta === undefined ? boneDelta < 2 && wristDelta < 0.02 : vertexDelta < 0.01;
 
     if (isProceduralRoot || missingSkin || noDrivenDeformation) {
       findings.push({
@@ -526,9 +571,9 @@ export function evaluateHumanoidActionRig(
         viewportId,
         phase,
         target: actor.actorId.slice(0, 80),
-        message: `Required humanoid actor "${actor.actorId}" is unrigged or rigid (source=${actor.activeSource}, skin=${actor.hasSkinBinding}, boneDelta=${boneDelta.toFixed(1)}deg, wristDelta=${wristDelta.toFixed(3)}m).`,
-        measuredValue: Number(boneDelta.toFixed(2)),
-        threshold: 2,
+        message: `Required humanoid actor "${actor.actorId.slice(0, 80)}" is unrigged or rigid (source=${actor.activeSource}, skin=${actor.hasSkinBinding}, deformation=${vertexDelta?.toFixed(4) ?? boneDelta.toFixed(1)}).`,
+        measuredValue: vertexDelta ?? Number(boneDelta.toFixed(2)),
+        threshold: vertexDelta === undefined ? 2 : 0.01,
         ...(meta?.tick !== undefined ? { tick: meta.tick } : {}),
       });
     }
@@ -544,70 +589,51 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   const allFindings: UiCraftFinding[] = [];
   let anyMissingRequired = false;
 
-  const seenViewports = new Set<ViewportId>();
+  const seenPhases = new Set<string>();
   for (const vp of input.viewports) {
-    seenViewports.add(vp.viewportId);
     const phase = vp.phase ?? "playing";
+    seenPhases.add(vp.viewportId + ":" + phase);
     const vpFindings: UiCraftFinding[] = [];
     const meta = {
       ...(vp.tick !== undefined ? { tick: vp.tick } : {}),
       ...(vp.screenshotRef ? { screenshotRef: vp.screenshotRef } : {}),
       ...(vp.screenshotSha256Hex ? { screenshotSha256Hex: vp.screenshotSha256Hex } : {}),
     };
-
-    if (vp.textSamples) {
-      vpFindings.push(...evaluateGameControlEmojis(vp.viewportId, phase, vp.textSamples, findingSeverity, meta));
-    }
-    if (vp.primaryControls) {
-      vpFindings.push(...evaluateGenericPrimaryChrome(vp.viewportId, phase, vp.primaryControls, findingSeverity, meta));
-    }
-    let vpStatus: "measured" | "missing" | "unsupported" = "measured";
-
+    if (vp.textSamples) vpFindings.push(...evaluateGameControlEmojis(vp.viewportId, phase, vp.textSamples, findingSeverity, meta));
+    if (vp.primaryControls) vpFindings.push(...evaluateGenericPrimaryChrome(vp.viewportId, phase, vp.primaryControls, findingSeverity, meta));
+    let phaseMeasured = Boolean(vp.textSamples && vp.primaryControls && vp.frames?.length);
     if (vp.titleOcclusion) {
-      const occ = evaluateTitleFighterOcclusion(vp.titleOcclusion, findingSeverity);
-      if (occ.status === "missing") {
-        vpStatus = "missing";
-        if (isStrictFighting) anyMissingRequired = true;
-      }
-      vpFindings.push(...occ.findings);
-    } else if (isStrictFighting && phase === "menu") {
-      vpStatus = "missing";
-      anyMissingRequired = true;
+      const occlusion = evaluateTitleFighterOcclusion(vp.titleOcclusion, findingSeverity);
+      vpFindings.push(...occlusion.findings);
+      phaseMeasured &&= occlusion.status === "measured" && Boolean(vp.primaryControls?.length && vp.titleOcclusion.compositedPng && vp.titleOcclusion.worldOnlyPng);
+    } else if (phase === "menu") {
+      phaseMeasured = false;
     }
-
     if (vp.fighterHudTrace) {
       vpFindings.push(...evaluateFighterHudResponse(vp.fighterHudTrace, findingSeverity));
-    } else if (isStrictFighting && phase === "playing" && !vp.titleOcclusion) {
-      if (vp.textSamples === undefined && vp.primaryControls === undefined && vp.actorRigDiagnostics === undefined) {
-        vpStatus = "missing";
-        anyMissingRequired = true;
-      }
+    } else if (phase === "playing") {
+      phaseMeasured = false;
     }
+    if (vp.actorRigDiagnostics) vpFindings.push(...evaluateHumanoidActionRig(vp.viewportId, phase, vp.actorRigDiagnostics, findingSeverity, meta));
+    if (vp.rigRequired && !vp.actorRigDiagnostics?.length) phaseMeasured = false;
 
-    if (vp.actorRigDiagnostics) {
-      vpFindings.push(...evaluateHumanoidActionRig(vp.viewportId, phase, vp.actorRigDiagnostics, findingSeverity, meta));
-    }
-
+    if (isStrictFighting && !phaseMeasured) anyMissingRequired = true;
     viewportReports.push({
-      viewportId: vp.viewportId,
-      phase,
-      status: vpStatus,
+      viewportId: vp.viewportId, phase,
+      status: isStrictFighting && !phaseMeasured ? "missing" : "measured",
       findings: vpFindings.slice(0, 16),
+      ...(vp.frames?.length ? { frames: [...vp.frames] } : {}),
     });
     allFindings.push(...vpFindings);
   }
-
-  for (const reqVp of input.requiredViewports ?? []) {
-    if (!seenViewports.has(reqVp)) {
+  for (const viewportId of input.requiredViewports ?? new Set(input.viewports.map(vp => vp.viewportId))) {
+    for (const phase of isStrictFighting ? ["menu", "playing"] : []) {
+      if (seenPhases.has(viewportId + ":" + phase)) continue;
       anyMissingRequired = true;
-      viewportReports.push({
-        viewportId: reqVp,
-        phase: "unknown",
-        status: "missing",
-        findings: [],
-      });
+      viewportReports.push({ viewportId, phase, status: "missing", findings: [] });
     }
   }
+  const artifact = input.artifactDigestHex ? { artifactDigestHex: input.artifactDigestHex } : {};
 
   const hasConfirmedBlocking = allFindings.some((f) => f.severity === "blocking" && f.confidence === "confirmed");
   const overallStatus: "measured" | "missing" | "unsupported" =
@@ -616,6 +642,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   if (!isStrictFighting) {
     return {
       policyVersion: "ui-craft-v1",
+      ...artifact,
       profile: input.profile,
       status: overallStatus,
       verdict: "advisory",
@@ -627,6 +654,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   if (hasConfirmedBlocking) {
     return {
       policyVersion: "ui-craft-v1",
+      ...artifact,
       profile: input.profile,
       status: "measured",
       verdict: "fix_first",
@@ -639,6 +667,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   if (overallStatus !== "measured") {
     return {
       policyVersion: "ui-craft-v1",
+      ...artifact,
       profile: input.profile,
       status: "missing",
       verdict: "fix_first",
@@ -650,6 +679,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
 
   return {
     policyVersion: "ui-craft-v1",
+      ...artifact,
     profile: input.profile,
     status: "measured",
     verdict: "pass",
@@ -658,104 +688,138 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   };
 }
 
+/** DOM candidates are measured by the host. Attribute names identify roles, never their visibility or paint. */
 export const IN_PAGE_COLLECT_UI_CRAFT_FN = String.raw`(() => {
-  try {
-    const doc = document;
-    const win = window;
-    const textSamples = [];
-    const primaryControls = [];
-    const opaqueOverlays = [];
-    const isVisible = (el) => {
-      if (!el || el.hidden) return false;
-      const st = win.getComputedStyle?.(el);
-      if (!st) return true;
-      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) <= 0.05) return false;
-      const r = el.getBoundingClientRect?.();
-      return Boolean(r && r.width >= 2 && r.height >= 2);
-    };
-    const isSrOnly = (el) => {
-      const r = el.getBoundingClientRect?.();
-      const st = win.getComputedStyle?.(el);
-      return Boolean(r && r.width <= 2 && r.height <= 2 && st && (st.overflow === "hidden" || st.overflowX === "hidden"));
-    };
-    const nodes = doc.querySelectorAll("button, [data-pm-control], [data-pressmake-start], [data-pm-hud], svg text");
-    const limit = Math.min(nodes.length || 0, 200);
-    for (let i = 0; i < limit; i++) {
-      const el = nodes[i];
-      if (!isVisible(el) || isSrOnly(el)) continue;
-      if (el.hasAttribute?.("data-pm-player-name") || el.closest?.("[data-pm-player-name]")) continue;
-      const target = el.getAttribute?.("data-pm-control") || el.getAttribute?.("data-pm-hud") || el.id || String(el.tagName || "el").toLowerCase();
-      const tag = String(el.tagName || "").toUpperCase();
-      const st = win.getComputedStyle?.(el);
-      const hasSvgPathIcon = Boolean(el.querySelector?.("svg path, svg polygon, svg circle, svg rect"));
-      const text = String(el.textContent || "").trim();
-      if (text) {
-        textSamples.push({
-          target,
-          text: text.slice(0, 120),
-          source: tag === "TEXT" ? "svg-text" : el.hasAttribute?.("data-pm-hud") ? "hud-badge" : "control-text",
-          hasSvgPathIcon,
-        });
-      }
+  const textSamples = [];
+  const primaryControls = [];
+  const opaqueOverlays = [];
+  const getStyle = (element, pseudo) => getComputedStyle(element, pseudo);
+  const cssSize = [document.documentElement.clientWidth, document.documentElement.clientHeight];
+  const opacityOf = (element) => {
+    let opacity = 1;
+    for (let node = element; node; node = node.parentElement) {
+      const st = getStyle(node);
+      if (node.hidden || st.display === "none" || st.visibility !== "visible" || st.contentVisibility === "hidden") return 0;
+      if (st.clipPath === "inset(50%)" || st.clip === "rect(0px, 0px, 0px, 0px)") return 0;
+      opacity *= Number(st.opacity);
+    }
+    return opacity;
+  };
+  const clippedRect = (element, r = element.getBoundingClientRect()) => {
+    let left = Math.max(0, r.left), top = Math.max(0, r.top);
+    let right = Math.min(cssSize[0], r.right), bottom = Math.min(cssSize[1], r.bottom);
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const st = getStyle(parent);
+      if (st.overflowX === "visible" && st.overflowY === "visible") continue;
+      const p = parent.getBoundingClientRect();
+      if (st.overflowX !== "visible") { left = Math.max(left, p.left); right = Math.min(right, p.right); }
+      if (st.overflowY !== "visible") { top = Math.max(top, p.top); bottom = Math.min(bottom, p.bottom); }
+    }
+    return [left, top, Math.max(0, right - left), Math.max(0, bottom - top)];
+  };
+  const visible = (el) => {
+    const rect = clippedRect(el);
+    return rect[2] >= 2 && rect[3] >= 2 && opacityOf(el) > 0.05;
+  };
+  const alpha = (color) => {
+    if (!color || color === "transparent") return 0;
+    const component = color.match(/\/\s*([\d.]+%?)\s*\)$/)?.[1] ?? color.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+%?)\)$/)?.[1];
+    if (component === undefined) return 1;
+    return parseFloat(component) / (component.endsWith("%") ? 100 : 1);
+  };
+  const marker = "button, [role=button], [data-pm-control], [data-pm-action], [data-pressmake-start], [data-pressmake-restart], [data-pm-hud], svg text";
+  const nodes = Array.from(document.querySelectorAll(marker)).slice(0, 200);
+  for (const element of nodes) {
+    if (!visible(element) || element.closest("[data-pm-player-name]")) continue;
+    const target = (element.getAttribute("data-pm-control") || element.getAttribute("data-pm-hud") ||
+      element.id || element.localName).slice(0, 80);
+    const isSvgText = element.localName === "text";
+    const labelRectsCss = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let parts = 0;
+    let node;
+    while ((node = walker.nextNode()) && parts++ < 40 && textSamples.length < 64) {
+      const parent = node.parentElement;
+      const text = node.textContent?.trim();
+      if (!text || !parent || parent.closest(marker) !== element || parent.closest("[data-pm-player-name]") || opacityOf(parent) <= 0.05) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const bounds = clippedRect(parent, range.getBoundingClientRect());
+      if (bounds[2] < 2 || bounds[3] < 2 || alpha(getStyle(parent).color) <= 0.05) continue;
+      labelRectsCss.push(bounds);
+      textSamples.push({ target, text: text.slice(0, 120),
+        source: isSvgText ? "svg-text" : element.hasAttribute("data-pm-hud") ? "hud-badge" : "control-text" });
+    }
+    for (const pseudoElement of [element, ...Array.from(element.children).slice(0, 6)]) {
+      if (pseudoElement !== element && (!visible(pseudoElement) || pseudoElement.matches(marker) || pseudoElement.closest("[data-pm-player-name]"))) continue;
       for (const pseudo of ["::before", "::after"]) {
-        try {
-          const pst = win.getComputedStyle?.(el, pseudo);
-          const content = pst?.content;
-          if (content && content !== "none" && content !== "normal" && content !== '""' && content !== "''") {
-            textSamples.push({
-              target: target + pseudo,
-              text: String(content).replace(/^["']|["']$/g, "").slice(0, 80),
-              source: "pseudo-content",
-              hasSvgPathIcon,
-            });
-          }
-        } catch {}
-      }
-      const isPrimary =
-        el.hasAttribute?.("data-pressmake-start") ||
-        el.id === "btn-start" ||
-        el.id === "btn-restart" ||
-        el.getAttribute?.("data-pm-control") === "start" ||
-        String(el.className || "").includes("btn-primary");
-      if (isPrimary && st) {
-        const r = el.getBoundingClientRect();
-        primaryControls.push({
-          target,
-          backgroundColor: st.backgroundColor || "",
-          backgroundImage: st.backgroundImage || "none",
-          borderRadius: st.borderRadius || "0px",
-          borderWidthPx: parseFloat(st.borderTopWidth || "0") || 0,
-          borderColor: st.borderTopColor || "",
-          borderImageSource: st.borderImageSource || "none",
-          clipPath: st.clipPath || "none",
-          hasSvgPathIcon,
-          rectCss: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
-        });
+        const style = getStyle(pseudoElement, pseudo);
+        if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) <= 0.05 || alpha(style.color) <= 0.05) continue;
+        const quoted = style.content.match(/^["'](.*)["']$/)?.[1];
+        if (quoted && textSamples.length < 64) textSamples.push({ target: (target + pseudo).slice(0, 80), text: quoted.slice(0, 80), source: "pseudo-content" });
       }
     }
-    const overlayNodes = doc.querySelectorAll("body *");
-    const ovLimit = Math.min(overlayNodes.length || 0, 300);
-    for (let i = 0; i < ovLimit; i++) {
-      const el = overlayNodes[i];
-      if (!isVisible(el)) continue;
-      const tag = String(el.tagName || "").toUpperCase();
-      if (tag === "CANVAS" || tag === "SCRIPT" || tag === "STYLE") continue;
-      const st = win.getComputedStyle?.(el);
-      if (!st) continue;
-      const bg = st.backgroundColor || "";
-      const hasBg = bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)";
-      const hasImg = st.backgroundImage && st.backgroundImage !== "none";
-      const hasText = String(el.textContent || "").trim().length > 0 && el.children.length === 0;
-      if (!hasBg && !hasImg && !hasText) continue;
-      const r = el.getBoundingClientRect();
-      opaqueOverlays.push({
-        target: el.id || el.getAttribute?.("data-pm-control") || el.getAttribute?.("data-pm-hud") || tag.toLowerCase(),
-        rectCss: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
-        opacity: Number(st.opacity || "1"),
-      });
-    }
-    return { probeDetected: true, textSamples: textSamples.slice(0, 64), primaryControls: primaryControls.slice(0, 16), opaqueOverlays: opaqueOverlays.slice(0, 64) };
-  } catch {
-    return { probeDetected: false, textSamples: [], primaryControls: [], opaqueOverlays: [] };
+    const isPrimary = element.matches("[data-pressmake-start], [data-pressmake-restart], #btn-start, #btn-restart, [data-pm-control=start], [data-pm-primary], .btn-primary, .pm-ui-btn-primary");
+    if (!isPrimary || primaryControls.length >= 16) continue;
+    const own = getStyle(element);
+    const backgrounds = [own, getStyle(element, "::before"), getStyle(element, "::after"), ...(element.parentElement ? [getStyle(element.parentElement)] : [])];
+    const paint = backgrounds.find((st, index) => (index !== 1 && index !== 2 || (st.content !== "none" && st.display !== "none" && Number(st.opacity) > 0.05)) &&
+      (alpha(st.backgroundColor) > 0.1 || st.backgroundImage !== "none")) ?? own;
+    const hasSvgPathIcon = Array.from(element.querySelectorAll("svg path, svg polygon, svg circle, svg rect")).slice(0, 12).some((icon) => {
+      if (!visible(icon)) return false;
+      const style = getStyle(icon);
+      return (style.fill !== "none" && Number(style.fillOpacity) > 0.05 && alpha(style.fill) > 0.05) ||
+        (style.stroke !== "none" && Number(style.strokeOpacity) > 0.05 && alpha(style.stroke) > 0.05);
+    });
+    const nativeAppearance = own.appearance !== "none" && element.localName === "button" &&
+      own.borderTopStyle === "outset" && own.backgroundImage === "none";
+    primaryControls.push({
+      target, backgroundColor: paint.backgroundColor, backgroundImage: paint.backgroundImage,
+      borderRadius: own.borderRadius, borderWidthPx: parseFloat(own.borderTopWidth) || 0,
+      borderColor: own.borderTopColor, borderImageSource: own.borderImageSource,
+      clipPath: own.clipPath, hasSvgPathIcon, hasNativeChrome: nativeAppearance, rectCss: clippedRect(element), labelRectsCss,
+    });
   }
+  for (const element of Array.from(document.querySelectorAll("body *")).slice(0, 500)) {
+    if (opaqueOverlays.length >= 64 || element.localName === "canvas" || !visible(element)) continue;
+    const st = getStyle(element);
+    let imageOpacity = st.backgroundImage === "none" ? 0 : 1;
+    if (st.backgroundImage.includes("gradient(") && !st.backgroundImage.includes("url(")) {
+      const stops = st.backgroundImage.match(/(?:rgba?|hsla?|color|lab|oklab|lch|oklch)\([^()]*\)|\btransparent\b/g) || [];
+      if (stops.length) imageOpacity = Math.max(...stops.map(alpha));
+    }
+    if (element.localName === "img" && element.complete && element.naturalWidth > 0) imageOpacity = 1;
+    const opacity = opacityOf(element) * (1 - (1 - imageOpacity) * (1 - alpha(st.backgroundColor)));
+    if (opacity < 0.8) continue;
+    opaqueOverlays.push({ target: (element.id || element.getAttribute("data-pm-hud") || element.localName).slice(0, 80),
+      rectCss: clippedRect(element), opacity });
+  }
+  return { probeDetected: true, textSamples, primaryControls, opaqueOverlays, cssSize };
 })()`;
+
+export function measurePrimaryControlPaint(
+  samples: readonly UiCraftPrimaryControlSample[], png: Buffer, cssSize: readonly [number, number],
+): UiCraftPrimaryControlSample[] {
+  const decoded = decodeStandardPngRgba(png);
+  const { width, height, channels, pixels } = decoded;
+  return samples.map((sample) => {
+    if (!sample.rectCss) return { ...sample, solidFillRatio: 0 };
+    const [x, y, w, h] = sample.rectCss;
+    let blue = 0;
+    let total = 0;
+    for (let row = 0.14; row <= 0.86; row += 0.08) {
+      for (let col = 0.08; col <= 0.92; col += 0.045) {
+        const cssX = x + w * col;
+        const cssY = y + h * row;
+        if (sample.labelRectsCss?.some(([lx, ly, lw, lh]) => cssX >= lx && cssX < lx + lw && cssY >= ly && cssY < ly + lh)) continue;
+        const px = Math.floor(cssX * width / cssSize[0]);
+        const py = Math.floor(cssY * height / cssSize[1]);
+        if (px < 0 || px >= width || py < 0 || py >= height) continue;
+        const i = (py * width + px) * channels;
+        total++;
+        if (minDistanceToDefaultBlue([pixels[i]!, pixels[i + 1]!, pixels[i + 2]!]) <= 12) blue++;
+      }
+    }
+    return { ...sample, solidFillRatio: total >= 30 ? blue / total : 0 };
+  });
+}

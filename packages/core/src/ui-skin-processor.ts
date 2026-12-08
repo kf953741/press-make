@@ -38,6 +38,8 @@ export type UiAssetRejectionCode =
 
 export type UiNineSliceRejectReason =
   | "IMAGE_TOO_SMALL"
+  | "INVALID_INSETS"
+  | "EMPTY_FRAME"
   | "NON_POSITIVE_CENTER"
   | "INSUFFICIENT_CONTENT_PADDING"
   | "CENTER_ORNAMENT_DETECTED"
@@ -194,11 +196,13 @@ function luma(r: number, g: number, b: number): number {
 }
 
 function rgbaDist(rgba: Uint8Array, i1: number, i2: number): number {
+  const a1 = rgba[i1 + 3]!;
+  const a2 = rgba[i2 + 3]!;
   return (
-    Math.abs(rgba[i1]! - rgba[i2]!) +
-    Math.abs(rgba[i1 + 1]! - rgba[i2 + 1]!) +
-    Math.abs(rgba[i1 + 2]! - rgba[i2 + 2]!) +
-    Math.abs(rgba[i1 + 3]! - rgba[i2 + 3]!)
+    Math.abs(rgba[i1]! * a1 - rgba[i2]! * a2) / 255 +
+    Math.abs(rgba[i1 + 1]! * a1 - rgba[i2 + 1]! * a2) / 255 +
+    Math.abs(rgba[i1 + 2]! * a1 - rgba[i2 + 2]! * a2) / 255 +
+    Math.abs(a1 - a2)
   ) / 4;
 }
 
@@ -206,14 +210,18 @@ function rgbaDist(rgba: Uint8Array, i1: number, i2: number): number {
  * Detects painted gray/white transparency checkerboards on opaque borders
  * (alternating low-saturation 2-tone square tiles along both axes).
  */
-function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
-  const { width, height, rgba } = img;
+function detectPaintedCheckerboard(img: DecodedRgbaImage, bounds?: { left: number; top: number; right: number; bottom: number }): boolean {
+  const { rgba } = img;
+  const { left, top, right, bottom } = bounds ?? { left: 0, top: 0, right: img.width, bottom: img.height };
+  const width = right - left;
+  const height = bottom - top;
+  const offset = (x: number, y: number) => pxOffset(img.width, x + left, y + top);
   if (width < 12 || height < 12) return false;
 
   // Collect opaque border band pixels (outer 2 rows & cols)
   const samples: Array<[number, number, number]> = [];
   const pushPx = (x: number, y: number) => {
-    const o = pxOffset(width, x, y);
+    const o = offset(x, y);
     if (rgba[o + 3]! < 230) return;
     samples.push([rgba[o]!, rgba[o + 1]!, rgba[o + 2]!]);
   };
@@ -246,7 +254,7 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
   }
   if (neutralCount / samples.length < 0.78) return false;
   const lumSpread = maxLum - minLum;
-  if (lumSpread < 18 || lumSpread > 175) return false;
+  if (lumSpread < 12 || lumSpread > 175) return false;
 
   // Split neutral pixels into 2 clusters around midpoint luminance
   const midLum = (minLum + maxLum) * 0.5;
@@ -271,11 +279,11 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
   if (lowFrac < 0.2 || highFrac < 0.2) return false;
   const cLow = lowSum / lowCount;
   const cHigh = highSum / highCount;
-  if (cHigh - cLow < 18) return false;
+  if (cHigh - cLow < 12) return false;
 
   // Verify bimodal tightness: most samples should sit close to either cLow or cHigh
   let bimodalMatch = 0;
-  const tol = Math.max(10, (cHigh - cLow) * 0.25);
+  const tol = Math.max(4, (cHigh - cLow) * 0.25);
   for (const [r, g, b] of samples) {
     if (Math.max(r, g, b) - Math.min(r, g, b) > 24) continue;
     const l = luma(r, g, b);
@@ -285,7 +293,7 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
 
   // Measure periodic run-length transitions on top/bottom rows AND left/right cols
   const classifyAt = (x: number, y: number): -1 | 0 | 1 => {
-    const o = pxOffset(width, x, y);
+    const o = offset(x, y);
     if (rgba[o + 3]! < 230) return -1;
     const r = rgba[o]!;
     const g = rgba[o + 1]!;
@@ -320,7 +328,7 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
     interior.sort((a, b) => a - b);
     const medianRun = interior[Math.floor(interior.length / 2)] ?? 0;
     const consistent = interior.filter((r) => Math.abs(r - medianRun) <= Math.max(1, Math.round(medianRun * 0.25))).length;
-    if (medianRun < 2 || medianRun > 40 || consistent / interior.length < 0.65) {
+    if (medianRun < 2 || consistent / interior.length < 0.65) {
       return { transitions: 0, medianRun: 0 };
     }
     return { transitions, medianRun };
@@ -355,7 +363,7 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
     }
     if (checked >= 4 && inverted / checked >= 0.6) return true;
   }
-  return topRuns.transitions >= 4 && leftRuns.transitions >= 4;
+  return false;
 }
 
 /**
@@ -363,18 +371,27 @@ function detectPaintedCheckerboard(img: DecodedRgbaImage): boolean {
  * preserving native alpha, rejecting painted checkerboards/degenerate masks,
  * or running border-connected chroma key removal.
  */
-export function inspectUiAssetAlpha(img: DecodedRgbaImage): UiAlphaInspection {
+export function inspectUiAssetAlpha(img: DecodedRgbaImage, explicitKey?: readonly [number, number, number], tolerance = 28): UiAlphaInspection {
   const { width, height, rgba } = img;
   const total = Math.max(1, width * height);
 
   let transparentCount = 0;
   let semitransparentCount = 0;
   let opaqueCount = 0;
+  const subjectBounds = { left: width, top: height, right: 0, bottom: 0 };
   for (let i = 0; i < total; i++) {
     const a = rgba[i * 4 + 3]!;
     if (a <= 8) transparentCount++;
-    else if (a < 248) semitransparentCount++;
-    else opaqueCount++;
+    else {
+      if (a < 248) semitransparentCount++;
+      else opaqueCount++;
+      const x = i % width;
+      const y = Math.floor(i / width);
+      subjectBounds.left = Math.min(subjectBounds.left, x);
+      subjectBounds.top = Math.min(subjectBounds.top, y);
+      subjectBounds.right = Math.max(subjectBounds.right, x + 1);
+      subjectBounds.bottom = Math.max(subjectBounds.bottom, y + 1);
+    }
   }
 
   const borderCoords: Array<{ x: number; y: number; edge: UiSkinEdgeName }> = [];
@@ -399,7 +416,7 @@ export function inspectUiAssetAlpha(img: DecodedRgbaImage): UiAlphaInspection {
     if (a <= 8) {
       borderTransparent++;
     } else {
-      edgeOpaque[edge]++;
+      if (a > 24) edgeOpaque[edge]++;
       opaqueBorderPixels.push([rgba[o]!, rgba[o + 1]!, rgba[o + 2]!, edge]);
     }
   }
@@ -407,16 +424,16 @@ export function inspectUiAssetAlpha(img: DecodedRgbaImage): UiAlphaInspection {
   const transparentBorderRatio = borderCoords.length > 0 ? borderTransparent / borderCoords.length : 0;
   const hasNativeAlpha = transparentCount > 0 || semitransparentCount > 0;
   const hasTransparentExteriorMargin = transparentBorderRatio >= 0.85;
-  const checkerboardSuspected = !hasTransparentExteriorMargin && detectPaintedCheckerboard(img);
+  const checkerboardSuspected = detectPaintedCheckerboard(img, hasTransparentExteriorMargin ? subjectBounds : undefined);
 
   // Estimate dominant border key color using quantized 8-step histogram buckets
   let detectedBorderKeyColor: readonly [number, number, number] | undefined;
   let borderColorUniformity = 0;
   const clippedSubjectEdges: UiSkinEdgeName[] = [];
 
-  if (hasTransparentExteriorMargin) {
+  if (hasTransparentExteriorMargin || (transparentBorderRatio > 0.15 && !explicitKey)) {
     for (const edge of ["top", "right", "bottom", "left"] as const) {
-      if (edgeTotals[edge] > 0 && edgeOpaque[edge] / edgeTotals[edge] >= 0.25) {
+      if (edgeOpaque[edge] > 0) {
         clippedSubjectEdges.push(edge);
       }
     }
@@ -439,14 +456,12 @@ export function inspectUiAssetAlpha(img: DecodedRgbaImage): UiAlphaInspection {
       if (!best || entry.count > best.count) best = entry;
     }
     if (best) {
-      const kr = Math.round(best.r / best.count);
-      const kg = Math.round(best.g / best.count);
-      const kb = Math.round(best.b / best.count);
+      const [kr, kg, kb] = explicitKey ?? [Math.round(best.r / best.count), Math.round(best.g / best.count), Math.round(best.b / best.count)];
       detectedBorderKeyColor = [kr, kg, kb];
       let matching = 0;
       const edgeNonKey: Record<UiSkinEdgeName, number> = { top: 0, right: 0, bottom: 0, left: 0 };
       for (const [r, g, b, edge] of opaqueBorderPixels) {
-        if (colorDistMax(r, g, b, kr, kg, kb) <= 28) {
+        if (colorDistMax(r, g, b, kr, kg, kb) <= tolerance) {
           matching++;
         } else {
           edgeNonKey[edge]++;
@@ -499,7 +514,8 @@ export function prepareTransparentUiAsset(
     };
   }
 
-  const inspection = inspectUiAssetAlpha(decoded);
+  const tolerance = Math.max(0, Math.min(200, Number.isFinite(opts.tolerance) ? opts.tolerance! : 28));
+  const inspection = inspectUiAssetAlpha(decoded, opts.keyColor, tolerance);
   if (inspection.checkerboardSuspected) {
     return {
       ok: false,
@@ -571,19 +587,6 @@ export function prepareTransparentUiAsset(
         ] as [number, number, number])
       : undefined;
 
-  if (
-    opts.requireUniformChromaBackdrop !== false &&
-    !opts.keyColor &&
-    inspection.borderColorUniformity < 0.72
-  ) {
-    return {
-      ok: false,
-      code: "UNIFORM_CHROMA_REQUIRED",
-      reason: `Backdrop border uniformity (${Math.round(inspection.borderColorUniformity * 100)}%) is too noisy for reliable UI chroma keying.`,
-      inspection,
-    };
-  }
-
   if (opts.rejectClippedSubject !== false && inspection.clippedSubjectEdges.length > 0) {
     return {
       ok: false,
@@ -593,8 +596,17 @@ export function prepareTransparentUiAsset(
     };
   }
 
+  if (opts.requireUniformChromaBackdrop !== false && inspection.borderColorUniformity < 0.72) {
+    return {
+      ok: false,
+      code: "UNIFORM_CHROMA_REQUIRED",
+      reason: `Backdrop border uniformity (${Math.round(inspection.borderColorUniformity * 100)}%) is too noisy for reliable UI chroma keying.`,
+      inspection,
+    };
+  }
+
   let keyed = removeBackgroundRgba(decoded, {
-    tolerance: opts.tolerance ?? 28,
+    tolerance,
     feather: opts.feather ?? 6,
     ...(keyColor ? { keyColor } : {}),
     despill: opts.despill ?? true,
@@ -607,8 +619,24 @@ export function prepareTransparentUiAsset(
 
   // Verify subject survived chroma removal
   let remainingVisible = 0;
+  let alphaChanged = false;
+  const clipped = new Set<UiSkinEdgeName>();
   for (let i = 0; i < keyed.width * keyed.height; i++) {
-    if (keyed.rgba[i * 4 + 3]! > 24) remainingVisible++;
+    const alpha = keyed.rgba[i * 4 + 3]!;
+    if (alpha < decoded.rgba[i * 4 + 3]!) alphaChanged = true;
+    if (alpha <= 24) continue;
+    remainingVisible++;
+    const x = i % keyed.width;
+    if (i < keyed.width) clipped.add("top");
+    if (i >= keyed.width * (keyed.height - 1)) clipped.add("bottom");
+    if (x === 0) clipped.add("left");
+    if (x === keyed.width - 1) clipped.add("right");
+  }
+  if (!alphaChanged) {
+    return { ok: false, code: "UNIFORM_CHROMA_REQUIRED", reason: "No pixels matched the border-connected key.", inspection };
+  }
+  if (opts.rejectClippedSubject !== false && clipped.size > 0) {
+    return { ok: false, code: "CLIPPED_SUBJECT_REJECTED", reason: `Keyed subject still touches ${[...clipped].join(", ")}.`, inspection };
   }
   if (remainingVisible < Math.max(4, Math.floor(totalPixels * 0.005))) {
     return {
@@ -701,6 +729,14 @@ function renderNineSliceSample(
 ): DecodedRgbaImage {
   const out = new Uint8Array(dstW * dstH * 4);
   const rects = computeNineSliceDrawRects(src.width, src.height, dstW, dstH, insets, 1);
+  const sampleAxis = (local: number, sourceSize: number, destSize: number, tiled: boolean): number => {
+    if (!tiled) return Math.min(sourceSize - 1, Math.max(0, Math.floor(local / destSize * sourceSize)));
+    const repeats = Math.max(1, Math.round(destSize / sourceSize));
+    const tileSize = edgeMode === "round" ? destSize / repeats : sourceSize;
+    const offset = edgeMode === "repeat" ? (tileSize - destSize) / 2 : 0;
+    const withinTile = (((local + offset) % tileSize) + tileSize) % tileSize;
+    return Math.min(sourceSize - 1, Math.floor(withinTile * sourceSize / tileSize));
+  };
 
   for (const r of rects) {
     const x0 = Math.max(0, Math.floor(r.dx));
@@ -712,14 +748,10 @@ function renderNineSliceSample(
 
     for (let y = y0; y < y1; y++) {
       const ly = y - r.dy;
-      const sy = repeatY
-        ? r.sy + (Math.floor(ly) % Math.max(1, r.sh))
-        : r.sy + Math.min(r.sh - 1, Math.max(0, Math.floor((ly / Math.max(1, r.dh)) * r.sh)));
+      const sy = r.sy + sampleAxis(ly, r.sh, r.dh, repeatY);
       for (let x = x0; x < x1; x++) {
         const lx = x - r.dx;
-        const sx = repeatX
-          ? r.sx + (Math.floor(lx) % Math.max(1, r.sw))
-          : r.sx + Math.min(r.sw - 1, Math.max(0, Math.floor((lx / Math.max(1, r.dw)) * r.sw)));
+        const sx = r.sx + sampleAxis(lx, r.sw, r.dw, repeatX);
         const si = pxOffset(src.width, sx, sy);
         const di = pxOffset(dstW, x, y);
         out[di] = src.rgba[si]!;
@@ -832,133 +864,85 @@ function proposeNineSliceInsets(img: DecodedRgbaImage): UiSkinInsets {
   };
 }
 
-function measureHorizontalBandUniformity(
+function measureEdgeBand(
   img: DecodedRgbaImage,
-  x0: number,
-  x1: number,
-  y0: number,
-  y1: number,
-): { meanStepDiff: number; maxSkewPx: number; periodicMatch: number } {
-  const { width, rgba } = img;
-  const spanW = x1 - x0;
-  const spanH = y1 - y0;
-  if (spanW < 3 || spanH < 1) return { meanStepDiff: 0, maxSkewPx: 0, periodicMatch: 0 };
+  start: number,
+  end: number,
+  outer: number,
+  inner: number,
+  horizontal: boolean,
+  direction: 1 | -1,
+) {
+  const span = end - start;
+  const depth = Math.abs(inner - outer);
+  const { rgba, width, height } = img;
+  const offset = (along: number, across: number) => horizontal
+    ? pxOffset(width, along, across)
+    : pxOffset(width, across, along);
+  if (span < 3 || depth < 1) return { step: 0, variation: 0, skew: 0, repeats: false };
 
-  let stepSum = 0;
-  let stepCount = 0;
+  const interior = offset(Math.floor(start + span / 2), Math.floor((horizontal ? height : width) / 2));
+  const referenceLine = start + Math.floor(span / 2);
+  let stepTotal = 0;
+  let variation = 0;
   let minCentroid = Infinity;
   let maxCentroid = -Infinity;
-
-  for (let x = x0; x < x1; x++) {
-    let wSum = 0;
-    let wySum = 0;
-    for (let y = y0; y < y1; y++) {
-      const idx = pxOffset(width, x, y);
-      const weight = rgba[idx + 3]! / 255;
-      if (weight > 0.05) {
-        wSum += weight;
-        wySum += weight * (y - y0);
-      }
-      if (x + 1 < x1) {
-        stepSum += rgbaDist(rgba, idx, pxOffset(width, x + 1, y));
-        stepCount++;
-      }
+  for (let along = start; along < end; along++) {
+    let contrast = 0;
+    let weightedDepth = 0;
+    let deltaFromReference = 0;
+    for (let d = 0; d < depth; d++) {
+      const across = outer + d * direction;
+      const pixel = offset(along, across);
+      const weight = rgbaDist(rgba, pixel, interior);
+      contrast += weight;
+      weightedDepth += d * weight;
+      deltaFromReference += rgbaDist(rgba, pixel, offset(referenceLine, across));
+      if (along + 1 < end) stepTotal += rgbaDist(rgba, pixel, offset(along + 1, across));
     }
-    if (wSum > 0.25) {
-      const cy = wySum / wSum;
-      if (cy < minCentroid) minCentroid = cy;
-      if (cy > maxCentroid) maxCentroid = cy;
+    variation = Math.max(variation, deltaFromReference / depth);
+    if (contrast > 20) {
+      const centroid = weightedDepth / contrast;
+      minCentroid = Math.min(minCentroid, centroid);
+      maxCentroid = Math.max(maxCentroid, centroid);
     }
   }
-
-  const meanStepDiff = stepCount > 0 ? stepSum / stepCount : 0;
-  const maxSkewPx = Number.isFinite(minCentroid) && Number.isFinite(maxCentroid) ? maxCentroid - minCentroid : 0;
-
-  // Check if a clean repeating tile period exists (for repeat/round edge mode)
-  let bestPeriodicMatch = 0;
-  const maxPeriod = Math.min(20, Math.floor(spanW / 3));
-  if (meanStepDiff > 8 && maxPeriod >= 2) {
-    for (let p = 2; p <= maxPeriod; p++) {
-      let diff = 0;
-      let cnt = 0;
-      for (let x = x0; x + p < x1; x++) {
-        for (let y = y0; y < y1; y++) {
-          diff += rgbaDist(rgba, pxOffset(width, x, y), pxOffset(width, x + p, y));
-          cnt++;
+  const step = stepTotal / ((span - 1) * depth);
+  const skew = Number.isFinite(minCentroid) ? maxCentroid - minCentroid : 0;
+  let repeats = false;
+  if (step > 10 || variation > 16) {
+    // The complete stretch band is one CSS tile. Accept strong repeating motifs only
+    // when the cuts contain whole repeats and therefore tile without a phase jump.
+    for (let period = 2; period <= Math.min(20, Math.floor(span / 3)); period++) {
+      if (span % period !== 0) continue;
+      let worstMismatch = 0;
+      for (let along = start; along + period < end; along++) {
+        let lineMismatch = 0;
+        for (let d = 0; d < depth; d++) {
+          const across = outer + d * direction;
+          lineMismatch += rgbaDist(rgba, offset(along, across), offset(along + period, across));
         }
+        worstMismatch = Math.max(worstMismatch, lineMismatch / depth);
+        if (worstMismatch > 9) break;
       }
-      if (cnt > 0) {
-        const score = Math.max(0, 1 - diff / cnt / 32);
-        if (score > bestPeriodicMatch) bestPeriodicMatch = score;
+      if (worstMismatch <= 9) {
+        repeats = true;
+        break;
       }
     }
   }
-
-  return { meanStepDiff, maxSkewPx, periodicMatch: bestPeriodicMatch };
+  return { step, variation, skew, repeats };
 }
 
-function measureVerticalBandUniformity(
-  img: DecodedRgbaImage,
-  x0: number,
-  x1: number,
-  y0: number,
-  y1: number,
-): { meanStepDiff: number; maxSkewPx: number; periodicMatch: number } {
-  const { width, rgba } = img;
-  const spanW = x1 - x0;
-  const spanH = y1 - y0;
-  if (spanH < 3 || spanW < 1) return { meanStepDiff: 0, maxSkewPx: 0, periodicMatch: 0 };
-
-  let stepSum = 0;
-  let stepCount = 0;
-  let minCentroid = Infinity;
-  let maxCentroid = -Infinity;
-
-  for (let y = y0; y < y1; y++) {
-    let wSum = 0;
-    let wxSum = 0;
-    for (let x = x0; x < x1; x++) {
-      const idx = pxOffset(width, x, y);
-      const weight = rgba[idx + 3]! / 255;
-      if (weight > 0.05) {
-        wSum += weight;
-        wxSum += weight * (x - x0);
-      }
-      if (y + 1 < y1) {
-        stepSum += rgbaDist(rgba, idx, pxOffset(width, x, y + 1));
-        stepCount++;
-      }
-    }
-    if (wSum > 0.25) {
-      const cx = wxSum / wSum;
-      if (cx < minCentroid) minCentroid = cx;
-      if (cx > maxCentroid) maxCentroid = cx;
-    }
-  }
-
-  const meanStepDiff = stepCount > 0 ? stepSum / stepCount : 0;
-  const maxSkewPx = Number.isFinite(minCentroid) && Number.isFinite(maxCentroid) ? maxCentroid - minCentroid : 0;
-
-  let bestPeriodicMatch = 0;
-  const maxPeriod = Math.min(20, Math.floor(spanH / 3));
-  if (meanStepDiff > 8 && maxPeriod >= 2) {
-    for (let p = 2; p <= maxPeriod; p++) {
-      let diff = 0;
-      let cnt = 0;
-      for (let y = y0; y + p < y1; y++) {
-        for (let x = x0; x < x1; x++) {
-          diff += rgbaDist(rgba, pxOffset(width, x, y), pxOffset(width, x, y + p));
-          cnt++;
-        }
-      }
-      if (cnt > 0) {
-        const score = Math.max(0, 1 - diff / cnt / 32);
-        if (score > bestPeriodicMatch) bestPeriodicMatch = score;
-      }
-    }
-  }
-
-  return { meanStepDiff, maxSkewPx, periodicMatch: bestPeriodicMatch };
+function measureFrameEdges(img: DecodedRgbaImage, insets: UiSkinInsets) {
+  const { width, height } = img;
+  const { top, right, bottom, left } = insets;
+  return [
+    measureEdgeBand(img, left, width - right, 0, top, true, 1),
+    measureEdgeBand(img, left, width - right, height - 1, height - bottom - 1, true, -1),
+    measureEdgeBand(img, top, height - bottom, 0, left, false, 1),
+    measureEdgeBand(img, top, height - bottom, width - 1, width - right - 1, false, -1),
+  ];
 }
 
 /**
@@ -993,14 +977,11 @@ export function analyzeNineSliceFrame(
     };
   }
 
-  const proposed = opts.insets
-    ? {
-        top: Math.max(0, Math.round(opts.insets.top)),
-        right: Math.max(0, Math.round(opts.insets.right)),
-        bottom: Math.max(0, Math.round(opts.insets.bottom)),
-        left: Math.max(0, Math.round(opts.insets.left)),
-      }
-    : proposeNineSliceInsets(img);
+  const supplied = opts.insets;
+  const insetKeys = ["top", "right", "bottom", "left"] as const;
+  const validInsets = !supplied || insetKeys.every((edge) => Number.isInteger(supplied[edge]) && supplied[edge] >= 1);
+  const proposed = validInsets && supplied ? supplied : proposeNineSliceInsets(img);
+  if (!validInsets) reasons.push("INVALID_INSETS");
 
   const centerWidth = width - proposed.left - proposed.right;
   const centerHeight = height - proposed.top - proposed.bottom;
@@ -1010,6 +991,13 @@ export function analyzeNineSliceFrame(
   if (centerWidth < minCenterW || centerHeight < minCenterH) {
     reasons.push("NON_POSITIVE_CENTER");
   }
+  if (centerWidth <= 0 || centerHeight <= 0) {
+    return {
+      insets: proposed, contentPadding: proposed, edgeMode: "stretch", confidence: "ornament-only", reasons, stretchSamples: [],
+      metrics: { centerWidth, centerHeight, centerVariance: 0, maxEdgeSkewPx: 0, maxCornerJoinDelta: 0, edgeStretchVariance: 0 },
+    };
+  }
+  if (!rgba.some((value, index) => index % 4 === 3 && value > 16)) reasons.push("EMPTY_FRAME");
 
   // Content padding clears border stroke plus subtle inner gutter
   const contentPadding: UiSkinContentPadding = {
@@ -1042,10 +1030,11 @@ export function analyzeNineSliceFrame(
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const o = pxOffset(width, x, y);
-        sumR += rgba[o]!;
-        sumG += rgba[o + 1]!;
-        sumB += rgba[o + 2]!;
-        sumA += rgba[o + 3]!;
+        const alpha = rgba[o + 3]!;
+        sumR += rgba[o]! * alpha / 255;
+        sumG += rgba[o + 1]! * alpha / 255;
+        sumB += rgba[o + 2]! * alpha / 255;
+        sumA += alpha;
         centerPixels++;
       }
     }
@@ -1054,109 +1043,59 @@ export function analyzeNineSliceFrame(
     const meanB = sumB / Math.max(1, centerPixels);
     const meanA = sumA / Math.max(1, centerPixels);
     let sqDistSum = 0;
+    const largeOutlier = (o: number) => {
+      const alpha = rgba[o + 3]!;
+      return (Math.abs(rgba[o]! * alpha / 255 - meanR) + Math.abs(rgba[o + 1]! * alpha / 255 - meanG) +
+        Math.abs(rgba[o + 2]! * alpha / 255 - meanB) + Math.abs(alpha - meanA)) / 4;
+    };
+    let coherentOrnament = false;
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const o = pxOffset(width, x, y);
-        const dr = rgba[o]! - meanR;
-        const dg = rgba[o + 1]! - meanG;
-        const db = rgba[o + 2]! - meanB;
-        const da = rgba[o + 3]! - meanA;
-        const dist = (Math.abs(dr) + Math.abs(dg) + Math.abs(db) + Math.abs(da)) / 4;
+        const dist = largeOutlier(o);
         sqDistSum += dist * dist;
         if (dist > 34) outlierCount++;
+        if (!coherentOrnament && dist > 48 && x + 1 < x1 && y + 1 < y1 &&
+            largeOutlier(o + 4) > 48 && largeOutlier(o + width * 4) > 48 && largeOutlier(o + width * 4 + 4) > 48) {
+          coherentOrnament = true;
+        }
       }
     }
     centerVariance = Math.sqrt(sqDistSum / Math.max(1, centerPixels));
     const outlierRatio = outlierCount / Math.max(1, centerPixels);
-    if (centerVariance > 22 || outlierRatio > 0.08) {
+    if (centerVariance > 22 || outlierRatio > 0.08 || coherentOrnament) {
       reasons.push("CENTER_ORNAMENT_DETECTED");
     }
   }
 
   // 2. Edge band uniformity, skew & periodicity
-  const topBand = measureHorizontalBandUniformity(img, proposed.left, width - proposed.right, 0, proposed.top);
-  const bottomBand = measureHorizontalBandUniformity(
-    img,
-    proposed.left,
-    width - proposed.right,
-    height - proposed.bottom,
-    height,
-  );
-  const leftBand = measureVerticalBandUniformity(img, 0, proposed.left, proposed.top, height - proposed.bottom);
-  const rightBand = measureVerticalBandUniformity(
-    img,
-    width - proposed.right,
-    width,
-    proposed.top,
-    height - proposed.bottom,
-  );
-
-  const maxEdgeSkewPx = Math.max(topBand.maxSkewPx, bottomBand.maxSkewPx, leftBand.maxSkewPx, rightBand.maxSkewPx);
+  const bands = measureFrameEdges(img, proposed);
+  const maxEdgeSkewPx = Math.max(...bands.map((band) => band.skew));
   const skewLimit = Math.max(2.2, Math.min(proposed.top, proposed.bottom, proposed.left, proposed.right) * 0.14);
-  if (maxEdgeSkewPx > skewLimit) {
-    reasons.push("SKEWED_FRAME_DETECTED");
-  }
+  if (maxEdgeSkewPx > skewLimit) reasons.push("SKEWED_FRAME_DETECTED");
 
-  const edgeStretchVariance = Math.max(
-    topBand.meanStepDiff,
-    bottomBand.meanStepDiff,
-    leftBand.meanStepDiff,
-    rightBand.meanStepDiff,
-  );
-  const bestPeriodic = Math.min(
-    topBand.periodicMatch > 0 ? topBand.periodicMatch : 1,
-    bottomBand.periodicMatch > 0 ? bottomBand.periodicMatch : 1,
-    leftBand.periodicMatch > 0 ? leftBand.periodicMatch : 1,
-    rightBand.periodicMatch > 0 ? rightBand.periodicMatch : 1,
-  );
-  const hasPeriodicEdges =
-    edgeStretchVariance > 10 &&
-    Math.max(topBand.periodicMatch, bottomBand.periodicMatch, leftBand.periodicMatch, rightBand.periodicMatch) >= 0.82 &&
-    bestPeriodic >= 0.72;
-
+  const edgeStretchVariance = Math.max(...bands.map((band) => band.step));
+  const varyingBands = bands.filter((band) => band.step > 12 || band.variation > 18);
+  const hasPeriodicEdges = varyingBands.length > 0 && varyingBands.every((band) => band.repeats);
   const edgeMode: UiSkinEdgeMode = opts.edgeMode ?? (hasPeriodicEdges ? "round" : "stretch");
-
-  if (edgeStretchVariance > 12 && !hasPeriodicEdges) {
+  if (varyingBands.length > 0 && (edgeMode === "stretch" || !hasPeriodicEdges)) {
     reasons.push("STRETCH_DISTORTION_DETECTED");
   }
 
   // 3. Corner-to-edge join continuity check
   const joinDeltas: number[] = [];
-  if (proposed.left > 0 && proposed.left < width && proposed.top > 0) {
-    let sum = 0;
-    for (let y = 0; y < proposed.top; y++) {
-      sum += rgbaDist(rgba, pxOffset(width, proposed.left - 1, y), pxOffset(width, proposed.left, y));
-    }
-    joinDeltas.push(sum / proposed.top);
+  const compareJoin = (count: number, index: (i: number, side: number) => number) => {
+    let delta = 0;
+    for (let i = 0; i < count; i++) delta += rgbaDist(rgba, index(i, 0), index(i, 1));
+    joinDeltas.push(delta / count);
+  };
+  for (const cutX of [proposed.left, width - proposed.right]) {
+    compareJoin(proposed.top, (y, side) => pxOffset(width, cutX - 1 + side, y));
+    compareJoin(proposed.bottom, (y, side) => pxOffset(width, cutX - 1 + side, height - 1 - y));
   }
-  if (proposed.right > 0 && width - proposed.right - 1 >= 0 && proposed.top > 0) {
-    let sum = 0;
-    for (let y = 0; y < proposed.top; y++) {
-      sum += rgbaDist(
-        rgba,
-        pxOffset(width, width - proposed.right - 1, y),
-        pxOffset(width, width - proposed.right, y),
-      );
-    }
-    joinDeltas.push(sum / proposed.top);
-  }
-  if (proposed.top > 0 && proposed.top < height && proposed.left > 0) {
-    let sum = 0;
-    for (let x = 0; x < proposed.left; x++) {
-      sum += rgbaDist(rgba, pxOffset(width, x, proposed.top - 1), pxOffset(width, x, proposed.top));
-    }
-    joinDeltas.push(sum / proposed.left);
-  }
-  if (proposed.bottom > 0 && height - proposed.bottom - 1 >= 0 && proposed.left > 0) {
-    let sum = 0;
-    for (let x = 0; x < proposed.left; x++) {
-      sum += rgbaDist(
-        rgba,
-        pxOffset(width, x, height - proposed.bottom - 1),
-        pxOffset(width, x, height - proposed.bottom),
-      );
-    }
-    joinDeltas.push(sum / proposed.left);
+  for (const cutY of [proposed.top, height - proposed.bottom]) {
+    compareJoin(proposed.left, (x, side) => pxOffset(width, x, cutY - 1 + side));
+    compareJoin(proposed.right, (x, side) => pxOffset(width, width - 1 - x, cutY - 1 + side));
   }
   const maxCornerJoinDelta = joinDeltas.length > 0 ? Math.max(...joinDeltas) : 0;
   if (maxCornerJoinDelta > 72) {
@@ -1169,18 +1108,16 @@ export function analyzeNineSliceFrame(
     const targets: Array<{ variant: NineSliceStretchSampleMetric["variant"]; w: number; h: number }> = [
       { variant: "narrow", w: Math.max(proposed.left + proposed.right + 4, Math.round(width * 0.65)), h: height },
       { variant: "nominal", w: width, h: height },
-      { variant: "wide2x", w: Math.min(2048, width * 2), h: height },
-      { variant: "tall", w: width, h: Math.min(2048, Math.round(height * 1.8)) },
+      { variant: "wide2x", w: Math.max(width, Math.min(2048, width * 2)), h: height },
+      { variant: "tall", w: width, h: Math.max(height, Math.min(2048, Math.round(height * 1.8))) },
     ];
     for (const t of targets) {
       const rendered = renderNineSliceSample(img, t.w, t.h, proposed, edgeMode);
-      const tTop = measureHorizontalBandUniformity(rendered, proposed.left, t.w - proposed.right, 0, proposed.top);
-      const tLeft = measureVerticalBandUniformity(rendered, 0, proposed.left, proposed.top, t.h - proposed.bottom);
-      const worstStep = Math.max(tTop.meanStepDiff, tLeft.meanStepDiff);
-      const worstSkew = Math.max(tTop.maxSkewPx, tLeft.maxSkewPx);
+      const sampledBands = measureFrameEdges(rendered, proposed);
+      const worstStep = Math.max(...sampledBands.map((band) => band.step));
+      const worstSkew = Math.max(...sampledBands.map((band) => band.skew));
       const uniformityScore = Number(Math.max(0, Math.min(1, 1 - worstStep / 48)).toFixed(3));
-      const samplePassed =
-        (worstStep <= 12 || (edgeMode !== "stretch" && Math.max(tTop.periodicMatch, tLeft.periodicMatch) >= 0.72)) &&
+      const samplePassed = (edgeMode !== "stretch" ? hasPeriodicEdges || varyingBands.length === 0 : worstStep <= 12) &&
         worstSkew <= skewLimit + 0.5;
       stretchSamples.push({
         variant: t.variant,

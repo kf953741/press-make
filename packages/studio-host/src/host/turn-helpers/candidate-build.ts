@@ -17,6 +17,7 @@ import { copyTrackedWorkspace } from "@pressmake/core";
 import {
   UI_LAYOUT_REPAIR_GUARDRAIL,
   rankAndCapUiLayoutFixHints,
+  type PlaySessionViewportId,
   type UiLayoutAuditReport,
 } from "@pressmake/playtest/kernel";
 import {
@@ -37,6 +38,10 @@ import {
   type StudioPlaySessionActionRequest,
   type StudioPlaySessionActionResult,
 } from "../types.js";
+
+function legacySessionViewport(viewport: PlaySessionViewportId): Pick<StudioPlaySessionActionResult, "viewport"> {
+  return viewport === "mobile-landscape" ? {} : { viewport };
+}
 
 export function formatUiLayoutFixHintLine(hint: UiLayoutAuditIssue): string {
   return (
@@ -268,7 +273,7 @@ export async function handlePlaySessionActionOp(
           ok: true,
           action: "open",
           sessionId: opened.sessionId,
-          viewport: opened.viewport,
+          ...legacySessionViewport(opened.viewport),
           url: opened.url,
           snapshot: opened.snapshot as Record<string, unknown> | null,
           interactiveElements: opened.interactiveElements,
@@ -355,7 +360,7 @@ export async function handlePlaySessionActionOp(
         ok: true,
         action: "act",
         sessionId: res.sessionId,
-        viewport: res.viewport,
+        ...legacySessionViewport(res.viewport),
         snapshot: res.snapshot as Record<string, unknown> | null,
         interactiveElements: res.interactiveElements,
         actionResults: res.actionResults,
@@ -376,7 +381,7 @@ export async function handlePlaySessionActionOp(
         ok: true,
         action: "inspect",
         sessionId: res.sessionId,
-        viewport: res.viewport,
+        ...legacySessionViewport(res.viewport),
         url: res.url,
         snapshot: res.snapshot as Record<string, unknown> | null,
         interactiveElements: res.interactiveElements,
@@ -401,7 +406,7 @@ export async function handlePlaySessionActionOp(
       ok: true,
       action: "capture",
       sessionId: cap.sessionId,
-      viewport: cap.viewport,
+      ...legacySessionViewport(cap.viewport),
       visualMetrics: cap.visualMetrics as unknown as Record<string, unknown>,
       motionDeltas: cap.motionDeltas,
       screenshotDataUrls: cap.frames.map((f) => f.dataUrl),

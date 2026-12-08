@@ -1,4 +1,5 @@
-import { createUiGlyphSvg, type UiGlyphId } from "../ui-surface/tokens.js";
+import { applyUiSurfaceTokens, createUiGlyphSvg, createVisualDirection, type UiGlyphId } from "../ui-surface/tokens.js";
+import { acquireUniversalUiStyles } from "../ui-surface/primitives.js";
 import type { FirstActionHintController } from "../ui-surface/first-action-hint.js";
 import {
   createFloatingThumbstick,
@@ -32,6 +33,8 @@ export interface MinimalArcButtonSpec {
 
 export interface MountMobileControlsOptions {
   readonly container?: HTMLElement | null;
+  /** Existing gameplay canvas or input element. Direct manipulation uses the first canvas by default. */
+  readonly surface?: HTMLElement;
   readonly paradigm?: MobileControlParadigm;
   readonly genre?: MobileGameGenre;
   readonly orientation?: MobileOrientation;
@@ -72,18 +75,31 @@ export interface MountedMobileControlsHandle {
 export function mountMobileControls(
   options: MountMobileControlsOptions,
 ): MountedMobileControlsHandle {
-  let orientation: MobileOrientation = options.orientation ?? "portrait";
-  const paradigm: MobileControlParadigm =
-    options.paradigm ??
-    (options.genre ? selectMobileControlParadigm(options.genre, orientation).id : "one-thumb-gesture");
-  const spec = MOBILE_CONTROL_PARADIGMS[paradigm];
+  const container = options.container ?? null;
+  const win = container?.ownerDocument.defaultView;
+  const landscapeQuery = win?.matchMedia?.("(orientation: landscape)");
+  const touchQuery = win?.matchMedia?.("(any-pointer: coarse)");
+  const resolveParadigm = (next: MobileOrientation) => options.paradigm ??
+    (options.genre ? selectMobileControlParadigm(options.genre, next).id : "one-thumb-gesture");
+  let orientation: MobileOrientation = options.orientation ?? (landscapeQuery?.matches ? "landscape" : "portrait");
+  let paradigm = resolveParadigm(orientation);
 
   let gameplayActive = true;
   let cleanCoverHidden = false;
   let disposed = false;
   const cleanups: Array<() => void> = [];
 
-  const isActive = () => !disposed && gameplayActive && (options.isGameplayActive ? options.isGameplayActive() : true);
+  const touchAvailable = () => !win || Boolean(touchQuery?.matches || win.navigator.maxTouchPoints > 0);
+  const isActive = () => !disposed && gameplayActive && (options.isGameplayActive?.() ?? true);
+
+  const floatingStick: FloatingThumbstickController | null =
+    (["portrait", "landscape"] as const).some((mode) => MOBILE_CONTROL_PARADIGMS[resolveParadigm(mode)].usesAnalogStick)
+      ? createFloatingThumbstick({
+          container,
+          reducedMotion: options.reducedMotion ?? win?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
+          isGameplayActive: isActive,
+        })
+      : null;
 
   const recognizer = createMobileGestureRecognizer({
     paradigm,
@@ -92,33 +108,41 @@ export function mountMobileControls(
     ...(options.holdDelayMs !== undefined ? { holdDelayMs: options.holdDelayMs } : {}),
     ...(options.getFacingDirection ? { getFacingDirection: options.getFacingDirection } : {}),
     isGameplayActive: isActive,
+    ...(floatingStick ? { floatingStick } : {}),
     ...(options.onAction ? { onAction: options.onAction } : {}),
     onConfirmedAction: (actionId) => {
       options.firstActionHint?.confirmAction(actionId);
     },
   });
 
-  const container = options.container ?? null;
-  const floatingStick: FloatingThumbstickController | null =
-    spec.usesAnalogStick
-      ? createFloatingThumbstick({
-          container,
-          ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
-          isGameplayActive: isActive,
-        })
-      : null;
-
   let surfaceEl: HTMLElement | null = null;
+  let attachedSurface: HTMLElement | null = null;
   let arcEl: HTMLElement | null = null;
   const buttonElements = new Map<string, HTMLElement>();
-  const buttonSpecs = new Map<string, MinimalArcButtonSpec>();
+  const readyButtons = new Map<string, boolean>();
+  const availableButtons = new Map<string, MinimalArcButtonSpec>();
+  const publisher = win ?? globalThis;
+  const page = publisher as unknown as Record<string, unknown>;
+  const priorLayout = Object.getOwnPropertyDescriptor(page, "__PRESSMAKE_UI_LAYOUT__");
 
   // Enforce strict per-paradigm button cap
-  const maxButtons = getMaxConcurrentButtonsForParadigm(paradigm, orientation);
-  const allowedButtons = (options.buttons ?? []).slice(0, maxButtons);
+  const maxButtons = Math.max(
+    getMaxConcurrentButtonsForParadigm(resolveParadigm("portrait"), "portrait"),
+    getMaxConcurrentButtonsForParadigm(resolveParadigm("landscape"), "landscape"),
+  );
+  for (const spec of options.buttons ?? []) {
+    if (availableButtons.size >= maxButtons) break;
+    if (!availableButtons.has(spec.id)) availableButtons.set(spec.id, spec);
+  }
+  const allowedButtons = () => [...availableButtons.values()].slice(0, getMaxConcurrentButtonsForParadigm(paradigm, orientation));
 
   if (container && container.ownerDocument) {
     const doc = container.ownerDocument;
+    if (win?.getComputedStyle(container).position === "static") {
+      const previous = container.style.position;
+      container.style.position = "relative";
+      cleanups.push(() => { if (container.style.position === "relative") container.style.position = previous; });
+    }
     surfaceEl = doc.createElement("div");
     surfaceEl.className = "pm-mobile-gesture-layer";
     surfaceEl.setAttribute("data-pm-mobile-paradigm", paradigm);
@@ -126,50 +150,24 @@ export function mountMobileControls(
     surfaceEl.style.position = "absolute";
     surfaceEl.style.inset = "0";
     surfaceEl.style.zIndex = "18";
-    surfaceEl.style.touchAction = "none";
     surfaceEl.style.background = "transparent";
     container.appendChild(surfaceEl);
-    recognizer.attach(surfaceEl, doc.defaultView);
 
-    if (floatingStick) {
-      const onDown = (ev: Event) => {
-        const pe = ev as PointerEvent;
-        floatingStick.handlePointerDown(pe.pointerId, pe.clientX, pe.clientY);
-      };
-      const onMove = (ev: Event) => {
-        const pe = ev as PointerEvent;
-        floatingStick.handlePointerMove(pe.pointerId, pe.clientX, pe.clientY);
-      };
-      const onEnd = (ev: Event) => {
-        const pe = ev as PointerEvent;
-        floatingStick.handlePointerEnd(pe.pointerId);
-      };
-      surfaceEl.addEventListener("pointerdown", onDown);
-      surfaceEl.addEventListener("pointermove", onMove);
-      surfaceEl.addEventListener("pointerup", onEnd);
-      surfaceEl.addEventListener("pointercancel", onEnd);
-      cleanups.push(() => {
-        surfaceEl?.removeEventListener("pointerdown", onDown);
-        surfaceEl?.removeEventListener("pointermove", onMove);
-        surfaceEl?.removeEventListener("pointerup", onEnd);
-        surfaceEl?.removeEventListener("pointercancel", onEnd);
-      });
-    }
-
-    if (allowedButtons.length > 0) {
+    if (availableButtons.size > 0) {
+      cleanups.push(acquireUniversalUiStyles(doc));
       arcEl = doc.createElement("div");
       arcEl.className = "pm-mobile-thumb-arc";
+      applyUiSurfaceTokens(arcEl, createVisualDirection());
       arcEl.setAttribute("data-pm-thumb-arc", paradigm);
       arcEl.style.position = "absolute";
       arcEl.style.right = "calc(max(env(safe-area-inset-right, 0px), var(--pm-safe-area-inset-right, 0px)) + 16px)";
-      arcEl.style.bottom = "calc(max(env(safe-area-inset-bottom, 0px), var(--pm-safe-area-inset-bottom, 0px)) + 20px)";
       arcEl.style.zIndex = "24";
       arcEl.style.display = "flex";
       arcEl.style.alignItems = "center";
       arcEl.style.gap = "12px";
       arcEl.style.pointerEvents = "none";
 
-      for (const btnSpec of allowedButtons) {
+      for (const btnSpec of availableButtons.values()) {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.id = `pm-arc-${btnSpec.id}`;
@@ -189,9 +187,7 @@ export function mountMobileControls(
         labelSpan.textContent = btnSpec.label;
         btn.appendChild(labelSpan);
 
-        if (btnSpec.contextual) {
-          btn.hidden = true;
-        }
+        readyButtons.set(btnSpec.id, !btnSpec.contextual);
 
         const unbind = recognizer.bindAimableButton(btn, {
           actionId: btnSpec.actionId,
@@ -199,24 +195,20 @@ export function mountMobileControls(
         });
         cleanups.push(unbind);
         buttonElements.set(btnSpec.id, btn);
-        buttonSpecs.set(btnSpec.id, btnSpec);
         arcEl.appendChild(btn);
       }
       container.appendChild(arcEl);
     }
-  } else {
-    for (const btnSpec of allowedButtons) {
-      buttonSpecs.set(btnSpec.id, btnSpec);
-    }
   }
 
   const getUiLayoutEntries = (): MobileGestureRegionRect[] => {
+    if (!isActive() || !touchAvailable()) return [];
     const entries: MobileGestureRegionRect[] = [...recognizer.getUiLayoutRegions()];
     for (const [id, btn] of buttonElements) {
       if (btn.hidden) continue;
       const r = btn.getBoundingClientRect?.();
       if (r && r.width > 0 && r.height > 0) {
-        const bSpec = buttonSpecs.get(id)!;
+        const bSpec = availableButtons.get(id)!;
         entries.push({
           id: bSpec.actionId,
           kind: "touch",
@@ -230,77 +222,79 @@ export function mountMobileControls(
     return entries;
   };
 
-  const syncPublishedLayout = () => {
-    if (options.publishUiLayout === false) return;
+  const sync = () => {
+    const active = isActive() && touchAvailable();
+    const nativeSurface = options.surface ?? (paradigm === "direct-manipulation" ? container?.querySelector("canvas") : null);
+    const target = active ? nativeSurface ?? surfaceEl : null;
+    if (target !== attachedSurface) {
+      if (target) recognizer.attach(target, win);
+      else recognizer.detach();
+      attachedSurface = target;
+    }
+    if (surfaceEl) surfaceEl.style.pointerEvents = target === surfaceEl ? "auto" : "none";
+    if (arcEl) {
+      arcEl.style.display = active && !cleanCoverHidden ? "flex" : "none";
+      arcEl.style.bottom = `max(${orientation === "portrait" ? 12 : 0}%, calc(max(env(safe-area-inset-bottom, 0px), var(--pm-safe-area-inset-bottom, 0px)) + 20px))`;
+    }
+    const allowedIds = new Set(allowedButtons().map((button) => button.id));
+    for (const [id, btn] of buttonElements) {
+      btn.hidden = !allowedIds.has(id) || !readyButtons.get(id);
+      btn.style.display = btn.hidden ? "none" : "";
+    }
+  };
+  const layoutGetter = () => getUiLayoutEntries();
+  if (options.publishUiLayout !== false) {
     try {
-      const g = globalThis as Record<string, unknown>;
-      g.__PRESSMAKE_UI_LAYOUT__ = getUiLayoutEntries();
+      Object.defineProperty(page, "__PRESSMAKE_UI_LAYOUT__", { configurable: true, get: layoutGetter });
+      cleanups.push(() => {
+        if (Object.getOwnPropertyDescriptor(page, "__PRESSMAKE_UI_LAYOUT__")?.get !== layoutGetter) return;
+        if (priorLayout) Object.defineProperty(page, "__PRESSMAKE_UI_LAYOUT__", priorLayout);
+        else delete page.__PRESSMAKE_UI_LAYOUT__;
+      });
     } catch {
       // Ignore read-only global environments.
     }
-  };
-  syncPublishedLayout();
+  }
 
-  return {
-    paradigm,
+  const handle: MountedMobileControlsHandle = {
+    get paradigm() { return paradigm; },
     get orientation() {
       return orientation;
     },
     recognizer,
     floatingStick,
-    mountedButtonIds: allowedButtons.map((b) => b.id),
+    get mountedButtonIds() { return allowedButtons().map((button) => button.id); },
     setOrientation(next: MobileOrientation) {
       orientation = next;
-      recognizer.setOrientation(next);
-      floatingStick?.cancel();
+      paradigm = resolveParadigm(next);
+      recognizer.setLayout(paradigm, next);
       surfaceEl?.setAttribute("data-pm-orientation", next);
-      syncPublishedLayout();
+      surfaceEl?.setAttribute("data-pm-mobile-paradigm", paradigm);
+      arcEl?.setAttribute("data-pm-thumb-arc", paradigm);
+      sync();
     },
     setGameplayActive(active: boolean) {
       gameplayActive = active;
-      if (!active) {
-        recognizer.cancelAll("phase-inactive");
-        floatingStick?.cancel();
-      }
-      if (surfaceEl) surfaceEl.style.pointerEvents = active ? "auto" : "none";
-      if (arcEl) arcEl.hidden = !active || cleanCoverHidden;
+      if (!active) recognizer.cancelAll("phase-inactive");
+      sync();
     },
     setContextualActionReady(buttonId: string, ready: boolean) {
-      const btn = buttonElements.get(buttonId);
-      if (btn) {
-        btn.hidden = !ready;
-        syncPublishedLayout();
-      }
+      readyButtons.set(buttonId, ready);
+      sync();
     },
     drainTickActions(): MobileControlActionEvent[] {
-      const events = recognizer.drainTickActions();
-      if (floatingStick) {
-        const s = floatingStick.getState();
-        if (s.active && s.pointerId !== null) {
-          events.push({
-            actionId: "move",
-            value: s.magnitude,
-            pressed: false,
-            released: false,
-            phase: "held",
-            sourceDevice: "touch",
-            pointerId: s.pointerId,
-            x: s.x,
-            y: s.y,
-          });
-        }
-      }
-      return events;
+      if (!isActive()) recognizer.cancelAll("phase-inactive");
+      return recognizer.drainTickActions();
     },
     getUiLayoutEntries,
     reset() {
       recognizer.cancelAll("reset");
-      floatingStick?.cancel();
     },
     setCleanCoverHidden(hidden: boolean) {
       cleanCoverHidden = hidden;
       floatingStick?.setCleanCoverHidden(hidden);
-      if (arcEl) arcEl.hidden = hidden || !gameplayActive;
+      options.firstActionHint?.setCleanCoverHidden(hidden || !gameplayActive);
+      sync();
     },
     dispose() {
       if (disposed) return;
@@ -316,4 +310,13 @@ export function mountMobileControls(
       buttonElements.clear();
     },
   };
+  const onOrientation = () => handle.setOrientation(landscapeQuery?.matches ? "landscape" : "portrait");
+  landscapeQuery?.addEventListener?.("change", onOrientation);
+  touchQuery?.addEventListener?.("change", sync);
+  cleanups.push(() => {
+    landscapeQuery?.removeEventListener?.("change", onOrientation);
+    touchQuery?.removeEventListener?.("change", sync);
+  });
+  sync();
+  return handle;
 }

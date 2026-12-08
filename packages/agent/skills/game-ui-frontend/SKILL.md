@@ -9,7 +9,7 @@ description: Universal high-craft Game UI, 2-asset 9-slice art skinning, offline
 Before writing UI DOM or calling image generation, define one short **Screen-Level Visual Direction Brief**: mood, 3–5 color roles (`surface`, `ink`, `accent`, `focus`, `danger`), one shape motif (`chamfer`, `ink-seal`, `tactical-bracket`, `rounded-craft`, or `editorial`), two deliberate system font roles with tabular numerals (`font-variant-numeric: tabular-nums`), light direction, and primary negative space.
 - **Start with the world**: Lead with a live playable opening shot, clear Start CTA (`data-pressmake-start="true"`, `data-pm-control="start"`), 1 short objective line, and open negative space around focal actors (keep title overlays <= 35% coverage over key fighters/heroes).
 - **Legible mobile type**: Use `16–18px` for primary phone labels, `>= 44×44` CSS px hitboxes (`48×48` preferred), `>= 8px` adjacent gaps, and `max(env(safe-area-inset-<edge>, 0px), var(--pm-safe-area-inset-<edge>, 0px))` + `>= 8px` gutter on all four edges with `viewport-fit=cover`.
-- **Use `@pressmake/game-sdk` UI Surface**: Reuse `mountUniversalUiSurface`, `createVisualDirection`, `createProceduralSurfaceTexture` (seeded Canvas wash/grain/paper/brushed-metal cache), `mountNineSliceSkinLayer`, `createVitalityBarController` (120ms hold + 300ms ease-out delayed damage drain trail), and `createFirstActionHint`.
+- **Use `@pressmake/game-sdk` UI Surface**: Use `mountUniversalUiSurface` for standalone DOM or pass `createUniversalUiSurfaceAdapter` as the Three original game's `uiSurface`. Reuse `createVisualDirection`, the seeded `createProceduralSurfaceTexture` cache, `mountNineSliceSkinLayer`, `createVitalityBarController` (120ms hold and 300ms ease-out), and `createFirstActionHint`.
 - **Banned programmer UI defaults**:
   - NEVER ship repeated dark black-glass cards (`rgba(0,0,0,0.7)` blur boxes), nested boxes-inside-boxes, or identical generic blue web pills (`#2563eb` / `#3b82f6`).
   - NEVER put Unicode emojis (`⚔️`, `🛡️`, `🔥`, `⚡`, `🔊`) inside gameplay buttons or HUD badges — always use crisp original inline SVG `<path>` icons.
@@ -39,7 +39,7 @@ Choose touch controls from the game's core verbs and orientation via `@pressmake
   - Publish declared gesture regions and action IDs through `__PRESSMAKE_UI_LAYOUT__` / `window.__PRESSMAKE__.getUiLayout()`.
 
 ## 4. Two-Second Diegetic First-Action Hint
-Immediately after Start, display a lightweight ghost-thumb / directional stroke + 2–3 localized words right beside the real gameplay touch zone (e.g., `轻点出招`, `后滑闪避`, `长按格挡`, `拖动走位`). Run once for ~1.5s, fade immediately upon the first confirmed matching action, re-trigger gently on idle or repeated mistakes, keep static under `prefers-reduced-motion`, and make controls replayable from Pause.
+Immediately after Start, display a lightweight ghost-thumb / directional stroke and 2–3 localized words beside the gameplay touch zone (e.g., `轻点出招`, `后滑闪避`, `长按格挡`, `拖动走位`). Show for up to two seconds, hide on the first confirmed matching action, keep the cue static under `prefers-reduced-motion`, and allow replay from Pause.
 
 ## 5. Multi-Viewport & Clean-Cover Verification
 Verify `desktop` (`1280×720`), `mobile` (`390×844`), and `mobile-landscape` (`844×390`) when supported. Keep `data-pm-hud`, `data-pm-control`, `data-pressmake-start`, keyboard `Escape` pause with focus return, and `pressmake:capture-clean-cover` hide/restore wired cleanly.

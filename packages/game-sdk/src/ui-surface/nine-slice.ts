@@ -122,6 +122,19 @@ export function mountNineSliceSkinLayer(
   layer.style.zIndex = "0";
 
   let currentMode: "nine-slice" | "ornament-only" = "ornament-only";
+  const previousPosition = host.style.position;
+  const needsPosition = (doc.defaultView?.getComputedStyle(host).position || previousPosition || "static") === "static";
+  const edges = ["top", "right", "bottom", "left"] as const;
+  const previousPadding = edges.map((edge) => {
+    const property = `--pm-skin-pad-${edge}`;
+    return [property, host.style.getPropertyValue(property), host.style.getPropertyPriority(property)] as const;
+  });
+  const restorePadding = () => {
+    for (const [property, value, priority] of previousPadding) {
+      if (value) host.style.setProperty(property, value, priority);
+      else host.style.removeProperty(property);
+    }
+  };
 
   const applySkin = (next: UiSkinDescriptorLike, assetUrl?: string) => {
     const srcUrl = (assetUrl ?? next.path).replace(/["\\]/g, "\\$&");
@@ -129,24 +142,27 @@ export function mountNineSliceSkinLayer(
     const isValidatedSlice =
       next.confidence === "validated" &&
       (next.role === "frame" || next.role === "button") &&
+      edges.every((edge) => Number.isFinite(next.insets[edge]) && next.insets[edge] >= 1) &&
       next.insets.top + next.insets.bottom < next.height &&
       next.insets.left + next.insets.right < next.width;
 
+    layer.setAttribute("data-pm-skin-role", next.role);
+    restorePadding();
     if (isValidatedSlice) {
       currentMode = "nine-slice";
       layer.setAttribute("data-pm-skin-mode", "nine-slice");
       layer.style.backgroundImage = "none";
       layer.style.borderStyle = "solid";
       layer.style.borderColor = "transparent";
-      layer.style.borderWidth = `${Math.round(next.insets.top / dpr)}px ${Math.round(next.insets.right / dpr)}px ${Math.round(next.insets.bottom / dpr)}px ${Math.round(next.insets.left / dpr)}px`;
+      layer.style.borderWidth = edges.map((edge) => `${next.insets[edge] / dpr}px`).join(" ");
       layer.style.borderImageSource = `url("${srcUrl}")`;
       layer.style.borderImageSlice = `${Math.round(next.insets.top)} ${Math.round(next.insets.right)} ${Math.round(next.insets.bottom)} ${Math.round(next.insets.left)}${opts.fillCenter !== false ? " fill" : ""}`;
       layer.style.borderImageRepeat = next.edgeMode;
       if (next.contentPadding) {
-        host.style.setProperty("--pm-skin-pad-top", `${Math.round(next.contentPadding.top / dpr)}px`);
-        host.style.setProperty("--pm-skin-pad-right", `${Math.round(next.contentPadding.right / dpr)}px`);
-        host.style.setProperty("--pm-skin-pad-bottom", `${Math.round(next.contentPadding.bottom / dpr)}px`);
-        host.style.setProperty("--pm-skin-pad-left", `${Math.round(next.contentPadding.left / dpr)}px`);
+        for (const edge of edges) {
+          const padding = next.contentPadding[edge];
+          if (Number.isFinite(padding) && padding >= 0) host.style.setProperty(`--pm-skin-pad-${edge}`, `${padding / dpr}px`);
+        }
       }
     } else {
       currentMode = "ornament-only";
@@ -156,13 +172,11 @@ export function mountNineSliceSkinLayer(
       layer.style.backgroundImage = `url("${srcUrl}")`;
       layer.style.backgroundRepeat = "no-repeat";
       layer.style.backgroundPosition = "center";
-      layer.style.backgroundSize = "contain";
+      layer.style.backgroundSize = `min(100%, ${Math.max(1, next.width / dpr)}px) auto`;
     }
   };
 
-  if (!host.style.position || host.style.position === "static") {
-    host.style.position = "relative";
-  }
+  if (needsPosition) host.style.position = "relative";
   applySkin(skin, opts.assetUrl);
   if (host.firstChild) {
     host.insertBefore(layer, host.firstChild);
@@ -180,6 +194,8 @@ export function mountNineSliceSkinLayer(
     },
     dispose() {
       layer.parentNode?.removeChild(layer);
+      restorePadding();
+      if (needsPosition && host.style.position === "relative") host.style.position = previousPosition;
     },
   };
 }
@@ -201,25 +217,26 @@ export function createCanvasNineSliceCache<TImage extends CanvasImageSource>(max
       insets: UiSkinInsetsLike,
       dpr = 1,
       doc: Document | null = typeof document !== "undefined" ? document : null,
+      sourceDpr = 1,
     ): HTMLCanvasElement | null {
+      if (!doc || ![srcW, srcH, dstW, dstH].every((size) => Number.isFinite(size) && size > 0)) return null;
       const rw = Math.max(1, Math.round(dstW));
       const rh = Math.max(1, Math.round(dstH));
-      const rdpr = Math.max(1, Math.min(3, dpr));
-      const cacheKey = `${key}|${rw}x${rh}@${rdpr.toFixed(2)}`;
+      const rdpr = Math.max(1, Math.min(3, Number.isFinite(dpr) ? dpr : 1));
+      const cacheKey = JSON.stringify([key, srcW, srcH, rw, rh, rdpr, sourceDpr, insets.top, insets.right, insets.bottom, insets.left]);
       const hit = cache.get(cacheKey);
-      if (hit) {
+      if (hit?.ownerDocument === doc) {
         cache.delete(cacheKey);
         cache.set(cacheKey, hit);
         return hit;
       }
-      if (!doc || typeof doc.createElement !== "function") return null;
       const canvas = doc.createElement("canvas");
       canvas.width = Math.round(rw * rdpr);
       canvas.height = Math.round(rh * rdpr);
       const ctx = canvas.getContext?.("2d");
       if (!ctx) return null;
       ctx.scale(rdpr, rdpr);
-      const rects = computeNineSliceRegions(srcW, srcH, rw, rh, insets, rdpr);
+      const rects = computeNineSliceRegions(srcW, srcH, rw, rh, insets, sourceDpr);
       for (const r of rects) {
         ctx.drawImage(image, r.sx, r.sy, r.sw, r.sh, r.dx, r.dy, r.dw, r.dh);
       }

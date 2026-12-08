@@ -14,6 +14,7 @@ import {
   type ExperienceProbe,
   type GameSnapshot,
   type InputTraceStep,
+  type MobileGestureProbeEvidence,
   type PlaytestEvidence,
   type PlaytestProfile,
   type RuntimeEnvironmentInfo,
@@ -69,7 +70,7 @@ import {
   formatStoredEvidencePath,
   executeGameSelfTests,
   IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
-  assessExperienceResult, replayControlDuration, replayExperience,
+  assessExperienceResult, findDeclaredMobileGesture, replayControlDuration, replayExperience, runMobileGestureProbe,
   observeRepresentativeAudio, type RepresentativeAudio,
   applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
   inPageInstallRecorder,
@@ -1621,6 +1622,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
+      let gestureEvidence: MobileGestureProbeEvidence | undefined;
       let snapInputEnd: GameSnapshot | null = null;
       let snapAfterRestart: GameSnapshot | null = null;
       let postRestartDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -1667,6 +1669,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           inputHandle.resetPaintCache();
           await evalVoid(inputHandle, IN_PAGE_ARM_INPUT_DELIVERY_FN, params.signal);
           const firstInputTraceIndex = trace.length;
+          const gesture = vp.hasTouch && !params.profile.experienceProbe
+            ? await findDeclaredMobileGesture(vp, { evaluate: script => evalJson(inputHandle, script, params.signal) })
+            : undefined;
           if (params.profile.experienceProbe) {
             const probe = params.profile.experienceProbe;
             const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
@@ -1689,6 +1694,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (gesture) {
+            gestureEvidence = await runMobileGestureProbe(gesture, vp, {
+              send: (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
+              evaluate: script => evalJson(inputHandle, script, params.signal),
+              readSnapshot: async () => { const result = await readSnapshotSafe(inputHandle, params.signal); return result.ok ? result.snapshot : null; },
+              pause: ms => sleep(ms, params.signal),
+            });
+            const delivery = await evalJson<InputDeliveryBoundary | null>(inputHandle, IN_PAGE_READ_INPUT_DELIVERY_FN, params.signal);
+            if (delivery?.nativeTouch) trace.push({ tick: delivery.tick, action: "pointer_tap", xRatio: delivery.nativeTouch.x / vp.width, yRatio: delivery.nativeTouch.y / vp.height });
+            await waitForRecordedTick(inputHandle, actionRecordingEndTick(snapInputStart?.tick ?? 1, delivery?.tick), 3000, params.signal);
+            inputDrained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
           } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
             const startTick = snapInputStart?.tick ?? 1;
             const drag = await cdpTouchDragHoldUntilTick(
@@ -2074,7 +2090,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         ...(params.artifact?.artifactDigestHex ? { artifactDigestHex: params.artifact.artifactDigestHex } : {}),
-        ...(vp.hasTouch && inputCheck.ok ? { gameplayTouchProbeVerified: true } : {}),
+        ...(vp.hasTouch && inputCheck.ok && inputDelivery?.nativeTouch ? { gameplayTouchProbe: inputDelivery.nativeTouch } : {}),
+        ...(gestureEvidence && inputDelivery?.nativeTouch ? { gestureProbeEvidence: { ...gestureEvidence, stateChanged: inputCheck.ok } } : {}),
+        verifiedCombatInput: inputCheck.ok && experienceAssertionIndex >= 0 && assertions[experienceAssertionIndex]?.passed === true,
         representativeAudio,
         evaluate: script => evalJson(inputHandle, script, params.signal),
         ...(startOk ? { startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal) } : {}),

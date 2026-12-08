@@ -328,6 +328,12 @@ describe("Project skill mutation and discovery", () => {
       expect(res.droppedSlugs, tpl.skeletonId).toEqual([]);
       expect(res.truncatedSlugs, tpl.skeletonId).toEqual([]);
       expect(res.totalChars, tpl.skeletonId).toBeLessThanOrEqual(MAX_INVOKED_SKILLS_PROMPT_CHARS);
+      const assembled = resolveInvokedSkills("Mobile fighting controls and a 9-slice HUD", available, {
+        projectId: "skill-budget", name: tpl.name, engineId: tpl.engineId, skeletonId: tpl.skeletonId,
+        servingProfile: "standard-static", createdAt: "2026-12-08T00:00:00.000Z",
+      });
+      expect(assembled.block.length, tpl.skeletonId).toBeLessThanOrEqual(MAX_INVOKED_SKILLS_PROMPT_CHARS);
+      expect(assembled.block, tpl.skeletonId).toContain("### $game-ui-frontend");
       expect(formatInvokedSkillsPromptBlock(invoked), tpl.skeletonId).not.toContain("...(truncated");
       for (const slug of selected.skillSlugs) {
         expect(res.block, `${tpl.skeletonId} missing $${slug}`).toContain(`### $${slug}`);

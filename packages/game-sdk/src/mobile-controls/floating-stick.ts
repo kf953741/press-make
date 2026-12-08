@@ -40,12 +40,14 @@ export function createFloatingThumbstick(
   const maxRadiusPx = Math.max(24, Math.min(96, options.maxRadiusPx ?? 52));
   const deadZoneRatio = Math.max(0.05, Math.min(0.4, options.deadZoneRatio ?? 0.15));
   const activationWidthFraction = Math.max(0.25, Math.min(1, options.activationWidthFraction ?? 0.5));
-  const reducedMotion = options.reducedMotion ?? false;
+  const reducedMotion = options.reducedMotion ?? options.container?.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 
   let active = false;
   let pointerId: number | null = null;
   let originX = 0;
   let originY = 0;
+  let contactX = 0;
+  let contactY = 0;
   let axisX = 0;
   let axisY = 0;
   let magnitude = 0;
@@ -131,13 +133,17 @@ export function createFloatingThumbstick(
       const rect = explicitRect ?? container?.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 844, height: 390 };
       const localX = clientX - rect.left;
       const localY = clientY - rect.top;
-      if (localX > rect.width * activationWidthFraction) return false;
+      if (localX < 0 || localX >= rect.width * activationWidthFraction || localY < 0 || localY >= rect.height) return false;
 
       active = true;
       pointerId = pid;
+      contactX = clientX;
+      contactY = clientY;
       // Clamp visual ring safely inside container bounds
-      originX = Math.max(maxRadiusPx + 8, Math.min(rect.width - maxRadiusPx - 8, localX));
-      originY = Math.max(maxRadiusPx + 8, Math.min(rect.height - maxRadiusPx - 8, localY));
+      const padX = Math.min(maxRadiusPx + 8, rect.width / 2);
+      const padY = Math.min(maxRadiusPx + 8, rect.height / 2);
+      originX = Math.max(padX, Math.min(rect.width - padX, localX));
+      originY = Math.max(padY, Math.min(rect.height - padY, localY));
       axisX = 0;
       axisY = 0;
       magnitude = 0;
@@ -147,11 +153,8 @@ export function createFloatingThumbstick(
     },
     handlePointerMove(pid, clientX, clientY) {
       if (!active || pointerId !== pid) return;
-      const rect = container?.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 844, height: 390 };
-      const localX = clientX - rect.left;
-      const localY = clientY - rect.top;
-      const dx = localX - originX;
-      const dy = localY - originY;
+      const dx = clientX - contactX;
+      const dy = clientY - contactY;
       const dist = Math.hypot(dx, dy);
       const rawMag = Math.min(1, dist / maxRadiusPx);
       if (rawMag <= deadZoneRatio) {

@@ -123,6 +123,9 @@ export interface RuntimeInputActionFrameEvent {
   readonly released?: boolean;
   readonly x?: number;
   readonly y?: number;
+  readonly pointerId?: number;
+  readonly clientX?: number;
+  readonly clientY?: number;
   readonly sourceDevice?: "keyboard" | "touch" | "gamepad" | "pointer" | "replay";
 }
 

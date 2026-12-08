@@ -209,9 +209,8 @@ export interface TransparentPromptOptions {
 
 /**
  * Appends clean transparency instructions tailored to model capabilities:
- * - Native-alpha models request clean true transparency with generous margin and zero baked text.
- * - Chroma-backdrop models request a single solid uniform background color while explicitly
- *   forbidding painted checkerboards and baked UI text/letters.
+ * - Native-alpha models request clean true transparency with generous margin.
+ * - Chroma-backdrop models request a single solid uniform color and reject painted checkerboards.
  */
 export function buildTransparentAssetPrompt(
   rawPrompt: string,
@@ -220,10 +219,10 @@ export function buildTransparentAssetPrompt(
   const base = rawPrompt.trim();
   if (!base) return "";
   if (opts.supportsNativeAlpha) {
-    return `${base}\n\nRender the subject isolated on a true transparent alpha background with a clean exterior margin and crisp silhouette edges. Never draw a checkerboard pattern, external drop shadows reaching the edges, or baked UI text/letters.`;
+    return `${base}\n\nRender the subject isolated on a true transparent alpha background with a clean exterior margin and crisp silhouette edges. Never draw a checkerboard pattern or external drop shadows reaching the edges. Preserve lettering explicitly requested as part of the subject and omit unrequested baked UI text.`;
   }
   const colorLabel = opts.chromaKeyLabel?.trim()
     ? `single solid uniform ${opts.chromaKeyLabel.trim()} background color`
     : "single solid uniform background color";
-  return `${base}\n\nRender the subject cleanly isolated on a ${colorLabel} with crisp edges and a clean exterior margin so the background can be cleanly removed. Never draw a painted checkerboard pattern, gradients, or baked UI text/letters.`;
+  return `${base}\n\nRender the subject cleanly isolated on a ${colorLabel} with crisp edges and a clean exterior margin so the background can be cleanly removed. Never draw a painted checkerboard pattern or backdrop gradients. Preserve lettering explicitly requested as part of the subject and omit unrequested baked UI text.`;
 }

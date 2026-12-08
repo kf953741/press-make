@@ -52,12 +52,12 @@ export function buildProceduralTextureCacheKey(opts: ProceduralSurfaceTextureOpt
   const h = Math.max(8, Math.min(512, Math.round(opts.height)));
   const base = opts.baseColor ?? [24, 28, 36];
   const tint = opts.tintColor ?? [216, 198, 162];
-  const intensity = Math.max(0, Math.min(1, opts.intensity ?? 0.35)).toFixed(2);
+  const intensity = Math.max(0, Math.min(1, opts.intensity ?? 0.35));
   return [
     Math.trunc(opts.seed),
     w,
     h,
-    dpr.toFixed(2),
+    dpr,
     opts.style,
     `${base[0]},${base[1]},${base[2]}`,
     `${tint[0]},${tint[1]},${tint[2]}`,
@@ -74,8 +74,9 @@ export function createProceduralSurfaceTexture(
   opts: ProceduralSurfaceTextureOptions,
 ): ProceduralSurfaceTextureResult {
   const cacheKey = buildProceduralTextureCacheKey(opts);
+  const doc = opts.documentRef !== undefined ? opts.documentRef : typeof document !== "undefined" ? document : null;
   const existing = textureCache.get(cacheKey);
-  if (existing) {
+  if (existing && (doc ? existing.canvas?.ownerDocument === doc : !existing.canvas)) {
     // Refresh LRU order
     textureCache.delete(cacheKey);
     textureCache.set(cacheKey, existing);
@@ -154,11 +155,6 @@ export function createProceduralSurfaceTexture(
 
   let canvas: HTMLCanvasElement | undefined;
   let dataUrl: string | undefined;
-  const doc = opts.documentRef !== undefined
-    ? opts.documentRef
-    : typeof document !== "undefined"
-      ? document
-      : null;
 
   if (doc && typeof doc.createElement === "function") {
     try {

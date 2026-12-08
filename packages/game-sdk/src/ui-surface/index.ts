@@ -44,6 +44,7 @@ export {
 } from "./first-action-hint.js";
 
 export {
+  createUniversalUiSurfaceAdapter,
   createVitalityBarController,
   mountUniversalUiSurface,
   type HudFighterViewModel,

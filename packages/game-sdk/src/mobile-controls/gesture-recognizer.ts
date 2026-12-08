@@ -3,6 +3,7 @@ import {
   type MobileControlParadigm,
   type MobileOrientation,
 } from "./taxonomy.js";
+import { createFloatingThumbstick, type FloatingThumbstickController } from "./floating-stick.js";
 
 export type MobileActionPhase = "pressed" | "held" | "released" | "aiming" | "cancelled";
 
@@ -74,6 +75,7 @@ export interface MobileGestureRecognizerOptions {
   readonly onAction?: (event: MobileControlActionEvent) => void;
   /** Optional hook to notify a 2-second first-action hint controller upon confirmed input. */
   readonly onConfirmedAction?: (actionId: string) => void;
+  readonly floatingStick?: FloatingThumbstickController;
 }
 
 interface ActivePointerRecord {
@@ -112,6 +114,7 @@ export interface MobileGestureRecognizer {
   /** Clears all active pointers/holds deterministically (blur, visibility hide, restart, orientation change). */
   cancelAll(reason?: string): void;
   setOrientation(next: MobileOrientation): void;
+  setLayout(paradigm: MobileControlParadigm, orientation: MobileOrientation): void;
   getActivePointerCount(): number;
   getUiLayoutRegions(): MobileGestureRegionRect[];
 }
@@ -119,7 +122,8 @@ export interface MobileGestureRecognizer {
 export function createMobileGestureRecognizer(
   options: MobileGestureRecognizerOptions,
 ): MobileGestureRecognizer {
-  const paradigm = options.paradigm;
+  let paradigm = options.paradigm;
+  const floatingStick = options.floatingStick ?? createFloatingThumbstick();
   let orientation: MobileOrientation = options.orientation ?? "portrait";
   const swipeThresholdPx = Math.max(12, Math.min(48, options.swipeThresholdPx ?? MOBILE_ERGONOMICS_POLICY.defaultSwipeThresholdPx));
   const holdDelayMs = Math.max(80, Math.min(350, options.holdDelayMs ?? MOBILE_ERGONOMICS_POLICY.defaultHoldDelayMs));
@@ -128,7 +132,10 @@ export function createMobileGestureRecognizer(
 
   const activePointers = new Map<number, ActivePointerRecord>();
   const bufferedEvents: MobileControlActionEvent[] = [];
-  const heldContinuous = new Map<string, { pointerId: number; value: number; x?: number; y?: number }>();
+  const eventOwners = new WeakMap<MobileControlActionEvent, ActivePointerRecord>();
+  const pendingReleases = new WeakSet<MobileControlActionEvent>();
+  const heldContinuous = new Map<number, MobileControlActionEvent>();
+  const deliveredHolds = new Set<number>();
   let surfaceEl: HTMLElement | null = null;
   let boundWin: Window | null = null;
   let virtualClockMs = 0;
@@ -147,12 +154,12 @@ export function createMobileGestureRecognizer(
       : { left: 0, top: 0, width: 390, height: 844 };
   };
 
-  const emit = (ev: MobileControlActionEvent) => {
+  const emit = (ev: MobileControlActionEvent, retainOnReset = false) => {
+    const owner = activePointers.get(ev.pointerId);
+    if (owner) eventOwners.set(ev, owner);
+    if (retainOnReset) pendingReleases.add(ev);
     bufferedEvents.push(ev);
     options.onAction?.(ev);
-    if (!ev.cancelled && ev.pressed) {
-      options.onConfirmedAction?.(ev.actionId);
-    }
   };
 
   const clearTimer = (rec: ActivePointerRecord) => {
@@ -180,8 +187,7 @@ export function createMobileGestureRecognizer(
 
     if (holdActionId) {
       rec.activeHoldActionId = holdActionId;
-      heldContinuous.set(holdActionId, { pointerId: rec.pointerId, value: 1 });
-      emit({
+      const frame: MobileControlActionEvent = {
         actionId: holdActionId,
         value: 1,
         pressed: true,
@@ -191,7 +197,9 @@ export function createMobileGestureRecognizer(
         pointerId: rec.pointerId,
         clientX: rec.lastX,
         clientY: rec.lastY,
-      });
+      };
+      heldContinuous.set(rec.pointerId, frame);
+      emit(frame);
     }
   };
 
@@ -200,22 +208,29 @@ export function createMobileGestureRecognizer(
     if (rec.activeHoldActionId) {
       const actionId = rec.activeHoldActionId;
       rec.activeHoldActionId = null;
-      const current = heldContinuous.get(actionId);
-      if (current && current.pointerId === rec.pointerId) {
-        heldContinuous.delete(actionId);
-      }
+      const hadHold = heldContinuous.delete(rec.pointerId);
+      const wasDelivered = deliveredHolds.delete(rec.pointerId);
+      if (!hadHold && !wasDelivered) return;
       emit({
         actionId,
         value: 0,
         pressed: false,
-        released: true,
+        released: !cancelled || wasDelivered,
         phase: cancelled ? "cancelled" : "released",
         sourceDevice: "touch",
         pointerId: rec.pointerId,
         clientX: rec.lastX,
         clientY: rec.lastY,
         ...(cancelled ? { cancelled: true } : {}),
-      });
+      }, wasDelivered);
+    }
+  };
+
+  const releaseCapture = (rec: ActivePointerRecord) => {
+    try {
+      if (rec.targetEl?.hasPointerCapture(rec.pointerId)) rec.targetEl.releasePointerCapture(rec.pointerId);
+    } catch {
+      // An interrupted or removed surface has already lost capture.
     }
   };
 
@@ -231,11 +246,19 @@ export function createMobileGestureRecognizer(
     const rect = getRect();
     const relX = input.clientX - rect.left;
     const half: "left" | "right" = relX < rect.width * 0.5 ? "left" : "right";
+    if (!buttonSpec) {
+      const ownsWholeSurface = paradigm === "one-thumb-gesture" || paradigm === "one-thumb-drag-steer";
+      const ownsHalf = paradigm === "split-gesture-fighter" || paradigm === "steer-zones";
+      if ([...activePointers.values()].some((p) => !p.buttonSpec && (ownsWholeSurface || (ownsHalf && p.half === half)))) return;
+      if (paradigm === "floating-stick-minimal-arc" && !floatingStick.handlePointerDown(input.pointerId, input.clientX, input.clientY, rect)) return;
+    } else if ([...activePointers.values()].some((p) => p.buttonSpec?.actionId === buttonSpec.actionId)) {
+      return;
+    }
     const lockedFacing: 1 | -1 = options.getFacingDirection?.() === -1 ? -1 : 1;
     if (input.timeStamp !== undefined && Number.isFinite(input.timeStamp) && input.timeStamp > virtualClockMs) {
       virtualClockMs = input.timeStamp;
     }
-    const now = input.timeStamp ?? virtualClockMs;
+    const now = typeof input.timeStamp === "number" && Number.isFinite(input.timeStamp) ? input.timeStamp : virtualClockMs;
 
     const rec: ActivePointerRecord = {
       pointerId: input.pointerId,
@@ -269,6 +292,12 @@ export function createMobileGestureRecognizer(
       return;
     }
 
+    if (paradigm === "floating-stick-minimal-arc") {
+      rec.state = "drag";
+      rec.activeHoldActionId = "move";
+      return;
+    }
+
     if (paradigm === "steer-zones") {
       // Steer zones engage immediately on contact in left/right halves.
       activateHoldForRecord(rec);
@@ -279,10 +308,9 @@ export function createMobileGestureRecognizer(
       rec.state = "drag";
       const actionId = paradigm === "one-thumb-drag-steer" ? "steer" : "direct-drag";
       rec.activeHoldActionId = actionId;
-      heldContinuous.set(actionId, { pointerId: rec.pointerId, value: 0, x: 0, y: 0 });
-      emit({
+      const frame: MobileControlActionEvent = {
         actionId,
-        value: 1,
+        value: paradigm === "direct-manipulation" ? 1 : 0,
         pressed: true,
         released: false,
         phase: "pressed",
@@ -292,7 +320,9 @@ export function createMobileGestureRecognizer(
         y: 0,
         clientX: input.clientX,
         clientY: input.clientY,
-      });
+      };
+      heldContinuous.set(rec.pointerId, frame);
+      emit(frame);
       return;
     }
 
@@ -308,6 +338,10 @@ export function createMobileGestureRecognizer(
   const handlePointerMove = (input: SyntheticPointerInput) => {
     const rec = activePointers.get(input.pointerId);
     if (!rec) return;
+    if (rec.buttonSpec && rec.targetEl?.hidden) {
+      handlePointerCancel(input.pointerId);
+      return;
+    }
     rec.lastX = input.clientX;
     rec.lastY = input.clientY;
     const dx = input.clientX - rec.startX;
@@ -345,28 +379,32 @@ export function createMobileGestureRecognizer(
     }
 
     if (rec.state === "drag" && rec.activeHoldActionId) {
-      const clampedX = Math.max(-1, Math.min(1, dx / dragMaxRadiusPx));
-      const clampedY = Math.max(-1, Math.min(1, dy / dragMaxRadiusPx));
-      const mag = Math.min(1, Math.hypot(dx, dy) / dragMaxRadiusPx);
-      heldContinuous.set(rec.activeHoldActionId, {
-        pointerId: rec.pointerId,
-        value: mag,
-        x: Number(clampedX.toFixed(4)),
-        y: Number(clampedY.toFixed(4)),
-      });
-      emit({
+      let magnitude = Math.min(1, dist / dragMaxRadiusPx);
+      let x = dist ? dx / dist * magnitude : 0;
+      let y = dist ? dy / dist * magnitude : 0;
+      const isStick = rec.activeHoldActionId === "move";
+      if (isStick) {
+        floatingStick.handlePointerMove(rec.pointerId, input.clientX, input.clientY);
+        ({ magnitude, x, y } = floatingStick.getState());
+      }
+      const pressed = isStick && magnitude > 0 && !heldContinuous.has(rec.pointerId);
+      const frame: MobileControlActionEvent = {
         actionId: rec.activeHoldActionId,
-        value: Number(mag.toFixed(4)),
-        pressed: false,
+        value: Number(magnitude.toFixed(4)),
+        pressed,
         released: false,
         phase: "held",
         sourceDevice: "touch",
         pointerId: rec.pointerId,
-        x: Number(clampedX.toFixed(4)),
-        y: Number(clampedY.toFixed(4)),
+        x: Number(x.toFixed(4)),
+        y: Number(y.toFixed(4)),
         clientX: input.clientX,
         clientY: input.clientY,
-      });
+      };
+      if (!isStick || magnitude > 0 || heldContinuous.has(rec.pointerId)) {
+        heldContinuous.set(rec.pointerId, frame);
+        emit(frame);
+      }
       return;
     }
 
@@ -412,24 +450,30 @@ export function createMobileGestureRecognizer(
         clientX: input.clientX,
         clientY: input.clientY,
       });
+      emit({
+        actionId, value: 0, pressed: false, released: true, phase: "released",
+        sourceDevice: "touch", pointerId: rec.pointerId,
+      });
     }
   };
 
   const handlePointerUp = (input: SyntheticPointerInput) => {
     const rec = activePointers.get(input.pointerId);
     if (!rec) return;
+    if ((options.isGameplayActive && !options.isGameplayActive()) || (rec.buttonSpec && rec.targetEl?.hidden)) {
+      handlePointerCancel(input.pointerId);
+      return;
+    }
+    if (rec.lastX !== input.clientX || rec.lastY !== input.clientY) handlePointerMove(input);
+    if (rec.state === "pending" && (input.timeStamp ?? virtualClockMs) - rec.startTimeMs >= holdDelayMs) {
+      activateHoldForRecord(rec);
+    }
     rec.lastX = input.clientX;
     rec.lastY = input.clientY;
     activePointers.delete(input.pointerId);
     clearTimer(rec);
 
-    if (rec.targetEl && typeof rec.targetEl.releasePointerCapture === "function") {
-      try {
-        rec.targetEl.releasePointerCapture(input.pointerId);
-      } catch {
-        // Ignore if capture was already lost.
-      }
-    }
+    releaseCapture(rec);
 
     if (rec.state === "button-aim" && rec.buttonSpec) {
       const dx = input.clientX - rec.startX;
@@ -482,6 +526,7 @@ export function createMobileGestureRecognizer(
     }
 
     if (rec.state === "hold" || rec.state === "drag") {
+      floatingStick.handlePointerEnd(rec.pointerId);
       releaseHoldForRecord(rec, false);
       return;
     }
@@ -528,12 +573,21 @@ export function createMobileGestureRecognizer(
     const rec = activePointers.get(pointerId);
     if (!rec) return;
     activePointers.delete(pointerId);
+    for (let i = bufferedEvents.length - 1; i >= 0; i--) {
+      if (eventOwners.get(bufferedEvents[i]!) === rec) bufferedEvents.splice(i, 1);
+    }
     rec.state = "cancelled";
     rec.tapSuppressed = true;
     releaseHoldForRecord(rec, true);
+    floatingStick.handlePointerEnd(pointerId);
+    releaseCapture(rec);
   };
 
   const cancelAll = (_reason?: string) => {
+    for (let i = bufferedEvents.length - 1; i >= 0; i--) {
+      const event = bufferedEvents[i]!;
+      if (!pendingReleases.has(event)) bufferedEvents.splice(i, 1);
+    }
     for (const pointerId of [...activePointers.keys()]) {
       handlePointerCancel(pointerId);
     }
@@ -553,11 +607,14 @@ export function createMobileGestureRecognizer(
     surfaceEl = el;
     boundWin = win ?? el.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
     // Scope touch-action strictly to gameplay surface (never menus/lists)
+    const touchAction = el.style.touchAction;
+    const priorSurface = el.getAttribute("data-pm-gesture-surface");
     el.style.touchAction = "none";
     el.setAttribute("data-pm-gesture-surface", paradigm);
 
     const onDown = (ev: Event) => {
       const pe = ev as PointerEvent;
+      if (pe.pointerType === "mouse") return;
       handlePointerDown(
         { pointerId: pe.pointerId, clientX: pe.clientX, clientY: pe.clientY, button: pe.button, timeStamp: pe.timeStamp },
         undefined,
@@ -588,6 +645,9 @@ export function createMobileGestureRecognizer(
     el.addEventListener("pointercancel", onCancel);
     el.addEventListener("lostpointercapture", onCancel);
     surfaceCleanups.push(() => {
+      el.style.touchAction = touchAction;
+      if (priorSurface === null) el.removeAttribute("data-pm-gesture-surface");
+      else el.setAttribute("data-pm-gesture-surface", priorSurface);
       el.removeEventListener("pointerdown", onDown);
       el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerup", onUp);
@@ -612,6 +672,7 @@ export function createMobileGestureRecognizer(
   };
 
   const bindAimableButton = (buttonEl: HTMLElement, spec: AimableButtonOptions): (() => void) => {
+    const priorTouchAction = buttonEl.style.touchAction;
     buttonEl.style.touchAction = "none";
     const onDown = (ev: Event) => {
       const pe = ev as PointerEvent;
@@ -637,12 +698,25 @@ export function createMobileGestureRecognizer(
       pe.stopPropagation?.();
       handlePointerCancel(pe.pointerId);
     };
+    const onClick = (ev: MouseEvent) => {
+      if (ev.detail !== 0 || (options.isGameplayActive && !options.isGameplayActive())) return;
+      const { left, top, width, height } = buttonEl.getBoundingClientRect();
+      const input = { pointerId: -1, clientX: left + width / 2, clientY: top + height / 2 };
+      handlePointerDown(input, spec);
+      handlePointerUp(input);
+    };
+    buttonEl.addEventListener("click", onClick);
     buttonEl.addEventListener("pointerdown", onDown);
     buttonEl.addEventListener("pointermove", onMove);
     buttonEl.addEventListener("pointerup", onUp);
     buttonEl.addEventListener("pointercancel", onCancel);
     buttonEl.addEventListener("lostpointercapture", onCancel);
     return () => {
+      buttonEl.style.touchAction = priorTouchAction;
+      for (const rec of activePointers.values()) {
+        if (rec.targetEl === buttonEl) handlePointerCancel(rec.pointerId);
+      }
+      buttonEl.removeEventListener("click", onClick);
       buttonEl.removeEventListener("pointerdown", onDown);
       buttonEl.removeEventListener("pointermove", onMove);
       buttonEl.removeEventListener("pointerup", onUp);
@@ -652,7 +726,7 @@ export function createMobileGestureRecognizer(
   };
 
   return {
-    paradigm,
+    get paradigm() { return paradigm; },
     get orientation() {
       return orientation;
     },
@@ -675,28 +749,28 @@ export function createMobileGestureRecognizer(
     },
     drainTickActions(): MobileControlActionEvent[] {
       const out = bufferedEvents.splice(0, bufferedEvents.length);
-      const emittedActions = new Set(out.map((e) => e.actionId));
-      for (const [actionId, held] of heldContinuous) {
-        if (emittedActions.has(actionId)) continue;
-        out.push({
-          actionId,
-          value: held.value,
-          pressed: false,
-          released: false,
-          phase: "held",
-          sourceDevice: "touch",
-          pointerId: held.pointerId,
-          ...(held.x !== undefined ? { x: held.x } : {}),
-          ...(held.y !== undefined ? { y: held.y } : {}),
-        });
+      const emittedPointers = new Set(out.map((e) => e.pointerId));
+      for (const [pointerId, held] of heldContinuous) {
+        deliveredHolds.add(pointerId);
+        if (!emittedPointers.has(pointerId)) out.push({ ...held, pressed: false, phase: "held" });
+      }
+      for (const event of out) {
+        if (!event.cancelled && (event.pressed || (event.actionId === "steer" && event.value > 0))) {
+          options.onConfirmedAction?.(event.actionId);
+        }
       }
       return out;
     },
     cancelAll,
     setOrientation(next: MobileOrientation) {
-      if (next !== orientation) {
+      this.setLayout(paradigm, next);
+    },
+    setLayout(nextParadigm, nextOrientation) {
+      if (nextParadigm !== paradigm || nextOrientation !== orientation) {
         cancelAll("orientation-change");
-        orientation = next;
+        paradigm = nextParadigm;
+        orientation = nextOrientation;
+        surfaceEl?.setAttribute("data-pm-gesture-surface", paradigm);
       }
     },
     getActivePointerCount() {
@@ -705,18 +779,18 @@ export function createMobileGestureRecognizer(
     getUiLayoutRegions(): MobileGestureRegionRect[] {
       const r = getRect();
       const padX = Math.round(r.width * 0.06);
-      const safeTop = Math.round(r.top + r.height * 0.56);
-      const safeBottom = Math.round(r.top + r.height * 0.92);
-      const bandH = Math.max(64, safeBottom - safeTop);
+      const safeTop = Math.round(r.top + r.height * 0.62);
+      const safeBottom = Math.round(r.top + r.height * 0.88);
+      const bandH = safeBottom - safeTop;
 
       if (paradigm === "split-gesture-fighter" || paradigm === "steer-zones") {
-        const halfW = Math.max(64, Math.floor((r.width - padX * 2) / 2));
+        const halfW = Math.floor((r.width - padX * 2) / 2);
         return [
           {
             id: `${paradigm}-left-zone`,
             kind: "gesture-zone",
             paradigm,
-            actionIds: paradigm === "split-gesture-fighter" ? ["guard", "evade", "dash"] : ["steer-left"],
+            actionIds: paradigm === "split-gesture-fighter" ? ["guard", "evade", "dash", "quick-step", "jump", "crouch"] : ["steer-left"],
             rectCss: [Math.round(r.left + padX), safeTop, halfW, bandH],
             visible: true,
           },
@@ -724,7 +798,7 @@ export function createMobileGestureRecognizer(
             id: `${paradigm}-right-zone`,
             kind: "gesture-zone",
             paradigm,
-            actionIds: paradigm === "split-gesture-fighter" ? ["light-attack", "heavy-attack"] : ["steer-right"],
+            actionIds: paradigm === "split-gesture-fighter" ? ["light-attack", "heavy-attack", "heavy-charge", "launcher", "sweep"] : ["steer-right"],
             rectCss: [Math.round(r.left + padX + halfW), safeTop, halfW, bandH],
             visible: true,
           },
@@ -737,8 +811,8 @@ export function createMobileGestureRecognizer(
             id: "one-thumb-gesture-surface",
             kind: "gesture-zone",
             paradigm,
-            actionIds: ["light-attack", "guard", "dash-heavy", "evade"],
-            rectCss: [Math.round(r.left + padX), safeTop, Math.max(96, Math.round(r.width - padX * 2)), bandH],
+            actionIds: ["light-attack", "guard", "dash-heavy", "evade", "jump-attack", "low-sweep"],
+            rectCss: [Math.round(r.left + padX), safeTop, Math.round(r.width - padX * 2), bandH],
             visible: true,
           },
         ];
@@ -755,7 +829,7 @@ export function createMobileGestureRecognizer(
               : paradigm === "floating-stick-minimal-arc"
                 ? ["move"]
                 : ["direct-drag"],
-          rectCss: [Math.round(r.left + padX), Math.round(r.top + r.height * 0.2), Math.max(96, Math.round(r.width - padX * 2)), Math.max(96, Math.round(r.height * 0.7))],
+          rectCss: [Math.round(r.left + padX), safeTop, Math.floor(r.width * (paradigm === "floating-stick-minimal-arc" ? 0.5 : 1) - padX * 2), bandH],
           visible: true,
         },
       ];

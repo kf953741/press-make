@@ -107,6 +107,10 @@ export interface OriginalGameMobileControlEvent {
   readonly x?: number;
   readonly y?: number;
   readonly cancelled?: boolean;
+  readonly phase?: string;
+  readonly pointerId?: number;
+  readonly clientX?: number;
+  readonly clientY?: number;
 }
 
 /** Structural opt-in mobile-native control adapter (compatible with `@pressmake/game-sdk` `mountMobileControls`). */
@@ -114,7 +118,7 @@ export interface OriginalGameMobileControlsAdapter {
   drainTickActions(): readonly OriginalGameMobileControlEvent[];
   setGameplayActive?(active: boolean): void;
   setCleanCoverHidden?(hidden: boolean): void;
-  getUiLayoutEntries?(): readonly Record<string, unknown>[];
+  getUiLayoutEntries?(): readonly object[];
   reset?(): void;
   dispose(): void;
 }
@@ -340,6 +344,7 @@ export interface PressMakeOriginalGameHook<
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
   /** Pause automatic simulation ticks for an isolated verification page. */
   beginDeterministicVerification(): void;
+  setAutomaticStep?(enabled: boolean): void;
   /** Available after selecting the controlled verification clock. */
   readonly step?: ((ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]) => OriginalGameSnapshot) | undefined;
   /** Controlled bookmark restore; returns `false` on legacy games without `runtimeSession` or `onRestoreBookmark`. */
@@ -352,7 +357,7 @@ export interface PressMakeOriginalGameHook<
     meta?: RuntimeObjectPatchMeta,
   ): RuntimeObjectPatchAck;
   getAppliedRevision(): number;
-  getUiLayout?(): readonly Record<string, unknown>[];
+  getUiLayout?(): readonly object[];
   runSelfTests(): OriginalGameSelfTestResult | Promise<OriginalGameSelfTestResult>;
   isReady(): boolean;
 }
@@ -924,6 +929,7 @@ export function createOriginalThreeGame<
 
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
+  const mobileTouchActions = new Map<string, Map<number, RuntimeInputActionFrameEvent>>();
   const runtimeInput = options.runtimeSession
     ? createRuntimeShellInput(options.runtimeSession, typeof window === "undefined" ? undefined : window)
     : null;
@@ -952,7 +958,12 @@ export function createOriginalThreeGame<
     for (const id of [...activeTouchActions]) {
       setTouchActionState(id, false);
     }
+    for (const id of mobileTouchActions.keys()) options.onTouchAction?.(id, false);
+    mobileTouchActions.clear();
+    options.mobileControls?.reset?.();
   };
+
+  const isTouchActionActive = (id: string) => activeTouchActions.has(id) || mobileTouchActions.has(id);
 
   // --- First-Gesture Web Audio Unlock ---
   let audioContext: AudioContext | null = null;
@@ -2030,7 +2041,7 @@ export function createOriginalThreeGame<
     performReset(nextSeed, autoPlay);
 
   const supportsDeterministicStep = Boolean(options.runtimeSession || options.onFixedStep &&
-    (options.onDeterministicActions || options.onRestoreBookmark));
+    (options.onDeterministicActions || options.onRestoreBookmark || options.mobileControls || options.uiSurface));
   const supportsBookmarkRestore = Boolean(options.runtimeSession || options.onRestoreBookmark);
 
   const normalizeStepActions = (
@@ -2056,13 +2067,11 @@ export function createOriginalThreeGame<
     return out;
   };
 
-  const drainMobileControlFrames = (forTick: number): RuntimeInputActionFrameEvent[] => {
-    if (!options.mobileControls) return [];
-    const raw = options.mobileControls.drainTickActions();
-    if (!raw.length) return [];
+  const drainMobileControlFrames = (forTick: number, endOfTick: Array<() => void>): RuntimeInputActionFrameEvent[] => {
     const frames: RuntimeInputActionFrameEvent[] = [];
-    for (const ev of raw) {
-      if (!ev || ev.cancelled) continue;
+    const pressedThisTick = new Set<string>();
+    for (const ev of options.mobileControls?.drainTickActions() ?? []) {
+      if (!ev || ev.phase === "aiming" || (ev.cancelled && !ev.released)) continue;
       if (typeof ev.actionId !== "string" || !ev.actionId.trim()) continue;
       const frame: RuntimeInputActionFrameEvent = {
         tick: forTick,
@@ -2072,11 +2081,36 @@ export function createOriginalThreeGame<
         ...(typeof ev.released === "boolean" ? { released: ev.released } : {}),
         ...(typeof ev.x === "number" && Number.isFinite(ev.x) ? { x: ev.x } : {}),
         ...(typeof ev.y === "number" && Number.isFinite(ev.y) ? { y: ev.y } : {}),
+        ...(Number.isSafeInteger(ev.pointerId) ? { pointerId: ev.pointerId! } : {}),
+        ...(typeof ev.clientX === "number" && Number.isFinite(ev.clientX) ? { clientX: ev.clientX } : {}),
+        ...(typeof ev.clientY === "number" && Number.isFinite(ev.clientY) ? { clientY: ev.clientY } : {}),
         sourceDevice: "touch",
       };
       frames.push(frame);
-      if (ev.pressed) options.onTouchAction?.(frame.actionId, true);
-      else if (ev.released) options.onTouchAction?.(frame.actionId, false);
+      const id = frame.actionId;
+      const pointerId = ev.pointerId ?? -1;
+      if (ev.pressed) {
+        const previous = mobileTouchActions.get(id);
+        if (previous) previous.set(pointerId, frame);
+        else {
+          mobileTouchActions.set(id, new Map([[pointerId, frame]]));
+          options.onTouchAction?.(id, true);
+        }
+        pressedThisTick.add(id);
+      } else if (ev.released) {
+        const pressed = mobileTouchActions.get(id)?.get(pointerId);
+        const release = () => {
+          const active = mobileTouchActions.get(id);
+          if (!pressed || active?.get(pointerId) !== pressed) return;
+          active.delete(pointerId);
+          if (active.size > 0) return;
+          mobileTouchActions.delete(id);
+          options.onTouchAction?.(id, false);
+        };
+        // Legacy fixed-step callbacks sample held booleans. Keep a fast pulse active for this tick.
+        if (pressedThisTick.has(id)) endOfTick.push(release);
+        else release();
+      }
     }
     return frames;
   };
@@ -2091,7 +2125,8 @@ export function createOriginalThreeGame<
       tick += 1;
       playElapsed += FIXED_DT;
       const tickActions = normalizedActions.filter((a) => a.tick === tick);
-      const mobileFrames = drainMobileControlFrames(tick);
+      const endOfTick: Array<() => void> = [];
+      const mobileFrames = drainMobileControlFrames(tick, endOfTick);
       if (options.runtimeSession) {
         const liveSample = runtimeInput?.sample(activeTouchActions, mobileFrames) ?? mobileFrames;
         const merged = tickActions.length > 0 ? [...liveSample, ...tickActions] : liveSample;
@@ -2103,6 +2138,7 @@ export function createOriginalThreeGame<
       }
       options.uiSurface?.step?.(FIXED_DT * 1000);
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
+      for (const release of endOfTick) release();
       samplePlaytestTick();
     }
     const frameDelta = advanced * FIXED_DT;
@@ -2224,7 +2260,7 @@ export function createOriginalThreeGame<
     setPhase,
     setStatusText,
     pushEvent,
-    isTouchActionActive: (actionId) => activeTouchActions.has(actionId),
+    isTouchActionActive,
     unlockAudio,
     start,
     pause,
@@ -2264,6 +2300,12 @@ export function createOriginalThreeGame<
     },
     restart,
     beginDeterministicVerification,
+    ...((options.uiSurface || options.mobileControls) && supportsDeterministicStep ? {
+      setAutomaticStep: (enabled: boolean) => {
+        manualVerificationClock = !enabled;
+        accumSec = 0;
+      },
+    } : {}),
     get step() { return manualVerificationClock ? step : undefined; },
     restoreBookmark,
     setTuning,
@@ -2282,6 +2324,10 @@ export function createOriginalThreeGame<
     if (disposed) return;
     disposed = true;
     runtimeInput?.dispose();
+    for (const id of mobileTouchActions.keys()) {
+      try { options.onTouchAction?.(id, false); } catch { /* Gameplay callbacks cannot interrupt teardown. */ }
+    }
+    mobileTouchActions.clear();
     options.mobileControls?.dispose();
     ready = false;
     stopWaitingForAssets?.();
@@ -2408,14 +2454,17 @@ export function createOriginalThreeGame<
           accumSec -= FIXED_DT;
           tick += 1;
           playElapsed += FIXED_DT;
-          const mobileFrames = drainMobileControlFrames(tick);
+          const endOfTick: Array<() => void> = [];
+          const mobileFrames = drainMobileControlFrames(tick, endOfTick);
           if (options.runtimeSession) {
             options.runtimeSession.step(runtimeInput?.sample(activeTouchActions, mobileFrames) ?? mobileFrames, FIXED_DT);
-          } else if (mobileFrames.length > 0) {
+          }
+          if (mobileFrames.length > 0) {
             options.onDeterministicActions?.(mobileFrames, ctx);
           }
           options.uiSurface?.step?.(FIXED_DT * 1000);
           options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
+          for (const release of endOfTick) release();
           samplePlaytestTick();
           subSteps += 1;
         }
@@ -2465,7 +2514,7 @@ export function createOriginalThreeGame<
     setTuning,
     applyObjectPatch,
     getAppliedRevision: () => lastAppliedRevision,
-    isTouchActionActive: (actionId) => activeTouchActions.has(actionId),
+    isTouchActionActive,
     unlockAudio,
     getSnapshot,
     getProjectionObjects,
