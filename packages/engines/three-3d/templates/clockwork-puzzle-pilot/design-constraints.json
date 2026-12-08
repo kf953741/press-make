@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "黄铜机关盒",
+  "engineId": "three-3d",
+  "creatorRequest": "做个旋转齿轮打开机关盒的游戏",
+  "coreFantasy": "做个旋转齿轮打开机关盒的游戏",
+  "coreLoop": "观察三枚联动齿轮刻度，按顺序拨动齿轮 A 与齿轮 B，在 4 步内将 (A, B, L) 对齐至 (1, 2, 1) 打开机关盒；若误触卡死可立即撤回恢复。",
+  "keyChoices": [
+    "齿轮 A 会同时带动齿轮 B；选择先拨 A 再拨 B 对齐锁栓，避免连续拨 A 触发 (2, 2) 咬死",
+    "在 4 步预算内权衡撤回恢复与重新规划，避免只拨齿轮 B 耗尽步数"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": ["#c69749", "#4a3525", "#2a9d8f", "#e9e2d4", "#fff4e0"],
+    "camera": "高可读性微缩工作台三分之四俯视镜头，竖屏自动拉远确保三枚齿轮与底栏零遮挡。",
+    "readabilityHierarchy": [
+      "三枚带刻度指针的拉丝黄铜齿轮 A / B 与锁栓 L",
+      "胡桃木鸠尾机关盒机身、目标刻线与卡死红光环",
+      "柔和钟表工坊背景与底部紧凑步数/撤回操作条"
+    ],
+    "uiSafeZones": "顶部紧凑显示步数与目标刻度，底部保留单行三键触控区，中部完整让给 3D 机关盒。",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "清脆机械棘轮咔哒声、互锁卡死低鸣与机关解锁和弦钟音",
+    "eventCues": [
+      "齿轮步进咔哒",
+      "互锁卡死警示",
+      "撤回复位轻响",
+      "机关盒解锁钟鸣"
+    ]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  },
+  "archetypeId": "rule-puzzle-mechanics",
+  "signatureMoment": "锁栓 L 在第 2 齿阈值到位弹开，胡桃木机关盒顶盖缓缓掀开并响起清脆八音盒钟鸣。",
+  "experienceProbe": {
+    "action": "旋转主动黄铜轮 A（桌面按 1 键，手机点按齿轮 A 按钮）",
+    "expected": "主动黄铜轮 A 前进至第 1 齿并带动耦合轮 B 同步前进，步数增加且触发棘轮声效",
+    "desktop": [
+      {
+        "type": "key",
+        "code": "Digit1"
+      }
+    ],
+    "mobile": [
+      {
+        "type": "tap",
+        "at": {
+          "target": "gear-a"
+        }
+      }
+    ],
+    "metric": {
+      "name": "gearAStep",
+      "equals": 1
+    },
+    "settleMs": 120
+  },
+  "regressionProbes": [
+    {
+      "action": "等待棘轮冷却后按 A → B 顺序解开机关盒",
+      "expected": "A、B、L 对齐至目标刻度 (1, 2, 1)，机关盒盖开启并进入通关结算",
+      "desktop": [
+        { "type": "key", "code": "Digit1" },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "movesUsed", "value": 1 }, "timeoutMs": 1500 } },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "cooldownTicksRemaining", "value": 0 }, "timeoutMs": 1500 } },
+        { "type": "key", "code": "Digit2" },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "solved", "value": true }, "timeoutMs": 1500 } }
+      ],
+      "mobile": [
+        { "type": "tap", "at": { "target": "gear-a" } },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "movesUsed", "value": 1 }, "timeoutMs": 1500 } },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "cooldownTicksRemaining", "value": 0 }, "timeoutMs": 1500 } },
+        { "type": "tap", "at": { "target": "gear-b" } },
+        { "type": "wait", "until": { "condition": { "operator": "eq", "metric": "solved", "value": true }, "timeoutMs": 1500 } }
+      ],
+      "metric": {
+        "name": "solved",
+        "equals": true
+      },
+      "settleMs": 120
+    }
+  ],
+  "productionStage": "vertical-slice"
+}

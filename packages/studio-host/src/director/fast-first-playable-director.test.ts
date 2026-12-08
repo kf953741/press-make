@@ -3,10 +3,12 @@ import { ART_RECIPE_FAMILY_IDS, ArtRecipeSchema, DeclaredParameterSpecSchema } f
 import {
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
   applyLightRemoteEnrichment,
   buildLightFirstPlayableEnrichmentMessages,
   planFastFirstPlayable,
   projectFastPlanToOriginalIdeaDirection,
+  resolveEligibleLocalRulePuzzle,
 } from "./fast-first-playable-director.js";
 import { prepareFastOriginalIdea } from "../host/original-idea.js";
 import { createDrivingPhysicsCapability, createFollowCamera3CCapability, createDriftFeedbackCapability } from "@pressmake/three-runtime/capabilities/action-driving";
@@ -260,5 +262,107 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(refined.intentRecord.firstPlayableScope).toEqual(plan.intentRecord.firstPlayableScope);
     expect(refined.artRecipe).toEqual(plan.artRecipe);
     expect(refined.compactDirectorSpec.paletteAndLighting).toBe(plan.compactDirectorSpec.paletteAndLighting);
+  });
+
+  it("matches ONLY the two bilingual single-session clockwork rule-puzzle intents and keeps routing p95 <= 25ms", () => {
+    const positiveCases = [
+      { prompt: "做个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
+      { prompt: "做一个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
+      { prompt: "用 Three.js 做个旋转齿轮打开机关盒的游戏", presetId: "puzzle-box" },
+      { prompt: "做个旋转齿轮打开机关盒的游戏；画风：精致微缩。", presetId: "puzzle-box" },
+      { prompt: "make a game where you rotate gears to open a puzzle box", presetId: "puzzle-box" },
+      { prompt: "Create a 3D Three.js game where you turn gears to unlock a brass puzzle box.", presetId: "puzzle-box" },
+      { prompt: "做个转动齿轮修好黄铜座钟的游戏", presetId: "brass-clock" },
+      { prompt: "做一个旋转齿轮修复黄铜座钟的 3D 小游戏", presetId: "brass-clock" },
+      { prompt: "做个转动齿轮修好黄铜座钟的游戏；画风：精致微缩。", presetId: "brass-clock" },
+      { prompt: "make a game where you turn gears to repair a brass clock", presetId: "brass-clock" },
+      { prompt: "Build a brass clockwork game where you rotate gears to fix a brass clock.", presetId: "brass-clock" },
+    ] as const;
+
+    const durations: number[] = [];
+    for (let round = 0; round < 3; round += 1) {
+      for (const sample of positiveCases) {
+        const plan = planFastFirstPlayable({ prompt: sample.prompt });
+        durations.push(plan.routingDurationMs);
+        expect(plan.engineId).toBe("three-3d");
+        expect(plan.dimension).toBe("3d");
+        expect(plan.creationLane).toBe("capability_composition");
+        expect(plan.matchedCapabilityPacks).toEqual(["rule-puzzle-mechanics"]);
+        expect(plan.customModuleBudget.requiresCustomBehaviorModule).toBe(false);
+        expect(plan.customModuleBudget.maxNewModules).toBe(0);
+        expect(plan.intentRecord.stagedDelivery.hasDeferredExplicitScope).toBe(false);
+        expect(plan.intentRecord.rawPrompt).toBe(sample.prompt);
+        expect(plan.artRecipeFamily).toBe("tactile-clockwork-diorama");
+        expect(plan.localPlayable).toMatchObject({
+          eligible: true,
+          engineId: "three-3d",
+          skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID,
+          presetId: sample.presetId,
+          artRecipeFamily: "tactile-clockwork-diorama",
+        });
+
+        const shared = resolveEligibleLocalRulePuzzle({ prompt: sample.prompt });
+        expect(shared?.localPlayable).toEqual(plan.localPlayable);
+        expect(shared?.preset.presetId).toBe(sample.presetId);
+      }
+    }
+
+    durations.sort((a, b) => a - b);
+    const p95 = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]!;
+    expect(durations.length).toBeGreaterThanOrEqual(20);
+    expect(p95).toBeLessThanOrEqual(25);
+  });
+
+  it("strictly rejects negations, poster diversions, extra scope, wrong engines, template remixes, and unsupported styles", () => {
+    const negativePrompts = [
+      "做个不要齿轮的机关盒游戏",
+      "不要齿轮，做个旋转齿轮打开机关盒的游戏",
+      "make a game without gears to open a puzzle box",
+      "墙上有机关盒海报，我想做卡牌",
+      "桌上有黄铜座钟当背景，我想做推理游戏",
+      "做个旋转齿轮打开机关盒的游戏，还要三关和联机",
+      "做个转动齿轮修好黄铜座钟的游戏，包含 3 个关卡",
+      "make a game where you rotate gears to open a puzzle box with 3 levels and multiplayer",
+      "Godot 4 齿轮机关盒",
+      "用 Phaser 做个旋转齿轮打开机关盒的游戏",
+      "做个 2D 旋转齿轮打开机关盒的游戏",
+      "make a 2d game where you turn gears to repair a brass clock",
+      "做个旋转齿轮打开机关盒的游戏；画风：温暖粘土。",
+      "做个转动齿轮修好黄铜座钟的游戏；画风：暮光氛围。",
+      "做个旋转齿轮打开机关盒的游戏；画风：明快卡通。",
+      "做个像素风旋转齿轮打开机关盒的游戏",
+      "make a pixel art game where you rotate gears to open a puzzle box",
+      "改编 voxel-arena 模板，旋转齿轮打开机关盒",
+      "做个旋转齿轮打开机关盒并加入弹幕射击的游戏",
+      "做一个 3D 微缩黄铜座钟机关盒修复游戏，旋转啮合齿轮并检验棘轮连动",
+      "机关盒",
+      "黄铜座钟",
+    ];
+
+    for (const prompt of negativePrompts) {
+      const plan = planFastFirstPlayable({ prompt });
+      expect(plan.localPlayable, `Prompt should NOT match localPlayable: ${prompt}`).toBeUndefined();
+      expect(resolveEligibleLocalRulePuzzle({ prompt }), `Shared predicate should reject: ${prompt}`).toBeNull();
+    }
+
+    // Explicit engine or style overrides that cannot be fulfilled by the pilot MUST also reject.
+    expect(
+      planFastFirstPlayable({
+        prompt: "做个旋转齿轮打开机关盒的游戏",
+        engineId: "phaser-2d",
+      }).localPlayable,
+    ).toBeUndefined();
+    expect(
+      planFastFirstPlayable({
+        prompt: "做个旋转齿轮打开机关盒的游戏",
+        preferredArtRecipeFamily: "sunlit-craft-ceramic",
+      }).localPlayable,
+    ).toBeUndefined();
+    expect(
+      planFastFirstPlayable({
+        prompt: "做个转动齿轮修好黄铜座钟的游戏",
+        artDirectionHint: "neon cyberpunk watercolor",
+      }).localPlayable,
+    ).toBeUndefined();
   });
 });

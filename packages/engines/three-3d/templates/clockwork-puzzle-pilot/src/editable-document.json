@@ -1,0 +1,235 @@
+{
+  "schemaVersion": 1,
+  "cameraEntityId": "main-camera",
+  "artRecipeId": "tactile-clockwork-diorama",
+  "entities": [
+    {
+      "entityId": "gear-a",
+      "sceneId": "main",
+      "label": "主动黄铜轮 A",
+      "kind": "prop",
+      "tuningKeys": ["cascadeCooldownTicks", "hintGlowEnabled"],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "黄铜颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#d4a24c",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "色调", "color", "tint"]
+        },
+        {
+          "key": "roughness",
+          "label": "材质粗糙度",
+          "group": "material",
+          "type": "number",
+          "min": 0.08,
+          "max": 0.96,
+          "step": 0.04,
+          "defaultValue": 0.28,
+          "applyPolicy": "live",
+          "aliases": ["粗糙度", "光泽", "磨砂", "roughness"]
+        },
+        {
+          "key": "scale",
+          "label": "齿轮缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.6,
+          "max": 1.8,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#d4a24c",
+        "roughness": 0.28,
+        "scale": 1
+      },
+      "aliases": ["齿轮A", "齿轮 A", "主动轮", "左齿轮", "gear a", "gear-a"]
+    },
+    {
+      "entityId": "gear-b",
+      "sceneId": "main",
+      "label": "耦合传动轮 B",
+      "kind": "prop",
+      "tuningKeys": ["cascadeCooldownTicks", "hintGlowEnabled"],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "黄铜颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#c58f3d",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "色调", "color", "tint"]
+        },
+        {
+          "key": "roughness",
+          "label": "材质粗糙度",
+          "group": "material",
+          "type": "number",
+          "min": 0.08,
+          "max": 0.96,
+          "step": 0.04,
+          "defaultValue": 0.32,
+          "applyPolicy": "live",
+          "aliases": ["粗糙度", "光泽", "磨砂", "roughness"]
+        },
+        {
+          "key": "scale",
+          "label": "齿轮缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.6,
+          "max": 1.8,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#c58f3d",
+        "roughness": 0.32,
+        "scale": 1
+      },
+      "aliases": ["齿轮B", "齿轮 B", "传动轮", "中齿轮", "gear b", "gear-b"]
+    },
+    {
+      "entityId": "lock-l",
+      "sceneId": "main",
+      "label": "机关盒锁栓 L",
+      "kind": "prop",
+      "tuningKeys": ["jamPenaltyEnabled", "hintGlowEnabled"],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "黄铜颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#2a9d8f",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "色调", "color", "tint"]
+        },
+        {
+          "key": "roughness",
+          "label": "材质粗糙度",
+          "group": "material",
+          "type": "number",
+          "min": 0.08,
+          "max": 0.96,
+          "step": 0.04,
+          "defaultValue": 0.24,
+          "applyPolicy": "live",
+          "aliases": ["粗糙度", "光泽", "磨砂", "roughness"]
+        },
+        {
+          "key": "scale",
+          "label": "齿轮缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.6,
+          "max": 1.8,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#2a9d8f",
+        "roughness": 0.24,
+        "scale": 1
+      },
+      "aliases": ["锁栓", "机关锁", "锁栓L", "右齿轮", "lock", "lock l", "lock-l"]
+    },
+    {
+      "entityId": "case-body",
+      "sceneId": "main",
+      "label": "胡桃木机关盒",
+      "kind": "prop",
+      "tuningKeys": [],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "外壳颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#5a3d28",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "木色", "色调", "color"]
+        },
+        {
+          "key": "roughness",
+          "label": "外壳粗糙度",
+          "group": "material",
+          "type": "number",
+          "min": 0.12,
+          "max": 0.96,
+          "step": 0.04,
+          "defaultValue": 0.56,
+          "applyPolicy": "live",
+          "aliases": ["粗糙度", "roughness"]
+        },
+        {
+          "key": "scale",
+          "label": "外壳缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.75,
+          "max": 1.4,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#5a3d28",
+        "roughness": 0.56,
+        "scale": 1
+      },
+      "aliases": ["机关盒", "木盒", "盒身", "puzzle box", "box", "case-body"]
+    },
+    {
+      "entityId": "main-camera",
+      "sceneId": "main",
+      "label": "主镜头",
+      "kind": "camera",
+      "tuningKeys": [],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "zoom",
+          "label": "镜头缩放",
+          "group": "camera",
+          "type": "number",
+          "min": 0.65,
+          "max": 1.75,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["缩放", "拉近", "拉远", "距离", "camera zoom"]
+        }
+      ],
+      "props": {
+        "zoom": 1
+      },
+      "aliases": ["镜头", "相机", "视角", "camera", "main-camera"]
+    }
+  ],
+  "entityPatchOverlay": {}
+}

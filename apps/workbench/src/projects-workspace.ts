@@ -15,6 +15,7 @@ import {
 } from "./template-catalog.js";
 import type {
   CasStorageUsage,
+  FastFirstPlayablePlanResponse,
   ListManagedProjectsOptions,
   ManagedProjectSummary,
   StudioEngineCatalogItem,
@@ -42,6 +43,13 @@ type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "exporter" | "preview" | "revisions" | "settings" | "shell" | "skills"
   | "stage" | "state" | "stream" | "tuning" | "turns"
 > & Partial<Pick<WorkbenchAppContext, "creatorSession" | "liveGrowth">>;
+
+const LOCAL_PLAYABLE_PILOT_SKELETON_ID = "clockwork-puzzle-pilot";
+const FAST_PLAN_MAX_PROMPT_CHARS = 4000;
+
+export function isLocalPlayablePilotProject(snap: StudioProjectSnapshot | null): boolean {
+  return Boolean(snap && snap.project.skeletonId === LOCAL_PLAYABLE_PILOT_SKELETON_ID);
+}
 
 export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -107,9 +115,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   let lastAppliedProjectsSeq = 0;
   let lastAppliedHubDetailSeq = 0;
   let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
+  let pendingWelcomePlanToken: { readonly prompt: string; readonly style: ArtRecipeFamilyId | null } | null = null;
   const hubCardCache = new Map<string, HubCardHandle>();
 
   function cancelWelcomePreparation(): void {
+    pendingWelcomePlanToken = null;
     const pending = pendingOriginalRequest;
     if (!pending) return;
     pendingOriginalRequest = null;
@@ -1657,12 +1667,73 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         projectState.snapshot?.projectSessionId !== snap.projectSessionId ||
         snap.pointers.previewRev !== null || snap.project.skeletonId === "blank" ||
         snap.needsRepair || snap.busyByOtherProcess || shell.isSyncPendingSnapshot(snap)) return;
+    const isPilot = isLocalPlayablePilotProject(snap);
     const token = makeTurnToken("v1");
     const origSessionId = snap.projectSessionId;
     const isCurrent = () =>
       projectState.snapshot?.projectSessionId === origSessionId &&
       !projectState.projectSwitching &&
       turnState.activeTurnToken === token;
+    const addPilotRetryNote = (headline: string, detail: string) => {
+      context.stream.addNote("agent", headline, {
+        subtext: detail,
+        actionLabel: "重试构建 v1",
+        onAction: () => {
+          const cur = projectState.snapshot;
+          if (cur && cur.projectSessionId === origSessionId && !shell.isAnyWriteRunning()) {
+            void runBackgroundV1Bootstrap(cur);
+          }
+        },
+      });
+    };
+    const mountSealedPilotRevision = async (revision: number): Promise<void> => {
+      try {
+        const mounted = await context.preview.mountPreviewRevision({
+          projectSessionId: origSessionId,
+          revision,
+          captureFreeze: Boolean(stage.getCurrentPreview()),
+        });
+        if (!isCurrent()) return;
+        const stageReady = Boolean(mounted || stage.getCurrentPreview());
+        if (!stageReady) {
+          context.stream.addNote("agent", `v${revision} 已封存，但舞台尚未就绪。`, {
+            subtext: "你可以直接在当前项目重试挂载真实舞台，无需重新创建项目。",
+            actionLabel: "重新挂载舞台",
+            onAction: () => {
+              const cur = projectState.snapshot;
+              if (cur && cur.projectSessionId === origSessionId) {
+                void context.preview.mountPreviewRevision({
+                  projectSessionId: origSessionId,
+                  revision,
+                  captureFreeze: false,
+                });
+              }
+            },
+          });
+          return;
+        }
+        context.stream.addNote("agent", `已锁定首个可回退版本 v${revision}（双视口试玩验收全部通过），舞台已就绪。`, {
+          subtext: "点击开始即可试玩；你也可以微调参数，或点中齿轮直接改色、改大小或调整镜头。",
+        });
+      } catch (mountErr) {
+        if (!isCurrent()) return;
+        const msg = mountErr instanceof Error ? mountErr.message : String(mountErr);
+        context.stream.addNote("agent", `v${revision} 已封存，但舞台加载失败：${msg}`, {
+          subtext: "项目和已封存版本完好，点击下方按钮重试挂载舞台。",
+          actionLabel: "重新挂载舞台",
+          onAction: () => {
+            const cur = projectState.snapshot;
+            if (cur && cur.projectSessionId === origSessionId) {
+              void context.preview.mountPreviewRevision({
+                projectSessionId: origSessionId,
+                revision,
+                captureFreeze: false,
+              });
+            }
+          },
+        });
+      }
+    };
     turnState.isBootstrapping = true;
     turnState.activeTurnToken = token;
     turnState.activeTurnPhase = "构建与验收 v1";
@@ -1688,6 +1759,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
               if (latestSnap) void openProjectByPath(latestSnap.workspaceDir);
             },
           });
+        } else if (isPilot) {
+          await mountSealedPilotRevision(res.revision.revision);
         } else {
           context.stream.addNote("agent", `已锁定首个可回退版本 v${res.revision.revision}（双视口试玩验收全部通过）。`, {
             subtext:
@@ -1710,17 +1783,41 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             }
           }
         }
+      } else if (res === null && isPilot && latestSnap && latestSnap.pointers.previewRev !== null) {
+        if (shell.isSyncPendingSnapshot(latestSnap)) {
+          projectState.workspaceSyncPending = true;
+        } else if (!stage.getCurrentPreview()) {
+          await mountSealedPilotRevision(latestSnap.pointers.previewRev);
+        }
       } else if (res?.errorCode === "TURN_CANCELLED") {
-        context.stream.addNote("agent", "已取消 v1 验收（草稿仍可继续试玩和实时调手感）。", {
-          actionLabel: "重新初始化 v1",
-          onAction: () => {
-            if (projectState.snapshot && !shell.isAnyWriteRunning()) {
-              void runBackgroundV1Bootstrap(projectState.snapshot);
-            }
-          },
-        });
+        if (isPilot) {
+          addPilotRetryNote(
+            "已取消首版 v1 构建与验收。",
+            "尚未生成可玩版本；你可以直接在当前项目点击重试，不会重复新建项目。",
+          );
+        } else {
+          context.stream.addNote("agent", "已取消 v1 验收（草稿仍可继续试玩和实时调手感）。", {
+            actionLabel: "重新初始化 v1",
+            onAction: () => {
+              if (projectState.snapshot && !shell.isAnyWriteRunning()) {
+                void runBackgroundV1Bootstrap(projectState.snapshot);
+              }
+            },
+          });
+        }
       } else if (res?.errorMessage) {
         shell.showToast(`v1 验证未通过：${res.errorMessage}`, 4200);
+        if (isPilot) {
+          addPilotRetryNote(
+            `首版 v1 构建或验收未通过：${res.errorMessage}`,
+            "已保留当前项目，请修复或重试构建 v1（不会重复创建新项目）。",
+          );
+        }
+      } else if (isPilot && (!latestSnap || latestSnap.pointers.previewRev === null)) {
+        addPilotRetryNote(
+          "首版 v1 尚未封存，舞台暂不可试玩。",
+          "点击下方按钮可在当前项目重新执行构建与双视口验收。",
+        );
       }
 
       if (!isCurrent()) return;
@@ -1728,7 +1825,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       void refreshManagedProjects();
     } catch (err) {
       if (projectState.snapshot?.projectSessionId === origSessionId && !projectState.projectSwitching) {
-        shell.showToast(`v1 初始化异常：${err instanceof Error ? err.message : String(err)}`, 4200);
+        const msg = err instanceof Error ? err.message : String(err);
+        shell.showToast(`v1 初始化异常：${msg}`, 4200);
+        if (isPilot) {
+          addPilotRetryNote(
+            `首版 v1 初始化异常：${msg}`,
+            "已保留当前项目，点击下方按钮可在同一项目重试构建 v1。",
+          );
+        }
       }
     } finally {
       if (turnState.activeTurnToken === token) {
@@ -1746,6 +1850,44 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         context.stream.renderStream();
       }
     }
+  }
+
+  async function ensureLocalPilotReady(
+    snap: StudioProjectSnapshot,
+    opts?: { readonly isCurrent?: () => boolean },
+  ): Promise<void> {
+    const isCurrent =
+      opts?.isCurrent ??
+      (() =>
+        !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === snap.projectSessionId);
+    closeWelcome();
+    if (!isCurrent()) return;
+
+    if (snap.needsRepair || snap.busyByOtherProcess || shell.isSyncPendingSnapshot(snap)) {
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      return;
+    }
+
+    if (snap.pointers.previewRev !== null) {
+      await context.preview.mountPreviewRevision({
+        projectSessionId: snap.projectSessionId,
+        revision: snap.pointers.previewRev,
+        captureFreeze: false,
+      });
+      if (!isCurrent()) return;
+      shell.updateStatusChrome();
+      context.settings.renderGodotUi();
+      return;
+    }
+
+    // Never mount generic prebuilt sample or claim bare directory is playable while v1 is unsealed.
+    context.stream.addNote("agent", `正在构建并验收首版机关解谜「${snap.project.name}」（v1）…`, {
+      subtext: "完成后会自动通过桌面与竖屏双视口试玩并挂载真实舞台。",
+    });
+    shell.updateStatusChrome();
+    await runBackgroundV1Bootstrap(snap);
   }
 
   async function activateNewProjectSnapshot(
@@ -1801,6 +1943,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           subtext: initialPrompt ? "创意已保存在项目中。配置好创作环境后即可发送。" : "在下方输入游戏创意，或打开代码开始制作。",
         });
       }
+      return;
+    }
+
+    if (isLocalPlayablePilotProject(snap)) {
+      // Release creation lock AFTER active snapshot is set and prior stage is unloaded,
+      // then hand off cleanly to shared CAS/ledger v1 verification + real Stage mount.
+      turnState.isBootstrapping = false;
+      turnState.activeTurnPhase = null;
+      shell.updateStatusChrome();
+      await ensureLocalPilotReady(snap, { isCurrent });
       return;
     }
 
@@ -2050,6 +2202,17 @@ ${reason}`, 5400);
         return;
       }
 
+      if (isLocalPlayablePilotProject(snap)) {
+        launchParallelPostSwitchTasks();
+        if (switchGen === projectSwitchGen) {
+          projectState.projectSwitching = false;
+        }
+        await ensureLocalPilotReady(snap, {
+          isCurrent: () => isCurrentSwitch(snap.projectSessionId),
+        });
+        return;
+      }
+
       // Mount the stage preview immediately once openProject returns the authoritative snapshot.
       const mountPromise = context.preview.mountPreviewRevision({
         projectSessionId: snap.projectSessionId,
@@ -2109,6 +2272,7 @@ ${reason}`, 5400);
         cancelWelcomePreparation();
         return;
       }
+      if (pendingWelcomePlanToken) return;
       const welcomeIsActive = () => !dom.welcomeOverlay.classList.contains("hidden") &&
         !dom.appWindow.classList.contains("mode-community");
       if (!welcomeIsActive()) return;
@@ -2122,6 +2286,92 @@ ${reason}`, 5400);
       const style = shell.getWelcomePromptStyle?.() ?? null;
       const idea = applyArtRecipePreferenceToPrompt(rawIdea, style);
       const route = resolvePromptStart(rawIdea);
+
+      // Zero-key local fast-first-playable check BEFORE isAiReady / enhancePrompt.
+      // Explicit template adaptation (route.skeletonId !== "blank") stays intact on its existing branch.
+      let localPlayable: NonNullable<FastFirstPlayablePlanResponse["localPlayable"]> | null = null;
+      if (
+        route.skeletonId === "blank" &&
+        idea.length <= FAST_PLAN_MAX_PROMPT_CHARS &&
+        typeof desktop.planFastFirstPlayable === "function"
+      ) {
+        const startingSession = projectState.snapshot?.projectSessionId;
+        const planToken = { prompt: rawIdea, style };
+        pendingWelcomePlanToken = planToken;
+        let planResult: FastFirstPlayablePlanResponse | null = null;
+        let tokenStillCurrent = false;
+        try {
+          planResult = await desktop.planFastFirstPlayable({
+            prompt: idea,
+            ...(style ? { preferredArtRecipeFamily: style } : {}),
+          });
+          tokenStillCurrent = pendingWelcomePlanToken === planToken;
+        } catch {
+          tokenStillCurrent = pendingWelcomePlanToken === planToken;
+          planResult = null;
+        } finally {
+          if (pendingWelcomePlanToken === planToken) {
+            pendingWelcomePlanToken = null;
+          }
+        }
+        if (
+          !tokenStillCurrent ||
+          !welcomeIsActive() ||
+          projectState.snapshot?.projectSessionId !== startingSession ||
+          dom.inpWelcomeHeroIdea?.value.trim() !== rawIdea ||
+          (shell.getWelcomePromptStyle?.() ?? null) !== style ||
+          shell.isAnyWriteRunning() ||
+          projectState.projectSwitching
+        ) {
+          return;
+        }
+        const candidate = planResult?.localPlayable;
+        if (
+          candidate &&
+          candidate.eligible === true &&
+          candidate.engineId === "three-3d" &&
+          candidate.skeletonId === LOCAL_PLAYABLE_PILOT_SKELETON_ID &&
+          (candidate.presetId === "puzzle-box" || candidate.presetId === "brass-clock") &&
+          candidate.artRecipeFamily === "tactile-clockwork-diorama" &&
+          typeof candidate.title === "string" &&
+          candidate.title.trim().length > 0
+        ) {
+          localPlayable = candidate;
+        }
+      }
+
+      if (localPlayable) {
+        projectState.projectSwitching = true;
+        context.turns.clearPromptQueueAndRetry("project_switch");
+        context.exporter.closeExportFactoryModal();
+        context.exporter.closeCloudPublishModal();
+        context.preview.closeClipStudioModal();
+        context.skills.resetProjectSkillContext();
+        try {
+          turnState.isBootstrapping = true;
+          turnState.activeTurnPhase = "创建项目";
+          shell.updateStatusChrome();
+          const snap = await desktop.createManagedProject({
+            name: localPlayable.title.trim(),
+            engineId: "three-3d",
+            skeletonId: LOCAL_PLAYABLE_PILOT_SKELETON_ID,
+            initialPrompt: idea,
+            autoBootstrapV1: false,
+          });
+          if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = "";
+          shell.clearWelcomePromptStyle?.();
+          projectState.projectSwitching = false;
+          await activateNewProjectSnapshot(snap);
+        } catch (err) {
+          projectState.projectSwitching = false;
+          turnState.isBootstrapping = false;
+          turnState.activeTurnPhase = null;
+          shell.updateStatusChrome();
+          shell.showToast(`创建失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+        }
+        return;
+      }
+
       let prepared: { id: string; engineId: typeof route.engineId; title?: string } | undefined;
       if (route.skeletonId === "blank" && context.settings.isAiReady() && desktop.enhancePrompt) {
         const requestId = crypto.randomUUID();
@@ -2433,5 +2683,7 @@ ${reason}`, 5400);
     renderRail,
     hideRailHoverCard: railHoverCard.hide,
     runBackgroundV1Bootstrap,
+    ensureLocalPilotReady,
+    isLocalPlayablePilot: isLocalPlayablePilotProject,
   };
 }

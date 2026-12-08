@@ -1777,6 +1777,14 @@ export interface FastFirstPlayablePlanResponse {
     plannedSections: readonly string[];
     reason: string;
   };
+  localPlayable?: {
+    eligible: true;
+    engineId: "three-3d";
+    skeletonId: "clockwork-puzzle-pilot";
+    presetId: "puzzle-box" | "brass-clock";
+    artRecipeFamily: "tactile-clockwork-diorama";
+    title: string;
+  };
 }
 
 export interface FeelMetricComparisonItem {

@@ -28,6 +28,31 @@ import {
 import { DRIVING_PHYSICS_PARAMETERS, FOLLOW_CAMERA_3C_PARAMETERS, DRIFT_FEEDBACK_PARAMETERS } from "@pressmake/three-runtime/capabilities/action-driving";
 import { ORBIT_SHOWCASE_CAMERA_PARAMETERS, TACTILE_MATERIAL_CRAFT_PARAMETERS, SURFACE_SCULPT_PAINT_PARAMETERS } from "@pressmake/three-runtime/capabilities/tactile-object-studio";
 import { MECHANISM_GRAPH_PARAMETERS, TURN_TICK_PUZZLE_PARAMETERS } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
+import {
+  LOCAL_RULE_PUZZLE_PRESETS,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+  LocalPlayablePlanMetadataSchema,
+  LocalRulePuzzlePresetIdSchema,
+  matchLocalRulePuzzleGrammar,
+  verifyLocalRulePuzzlePlanEligibility,
+  type LocalPlayablePlanMetadata,
+  type LocalRulePuzzleGrammarMatch,
+  type LocalRulePuzzlePresetId,
+  type LocalRulePuzzlePresetSpec,
+} from "./local-rule-puzzle-preset.js";
+
+export {
+  LOCAL_RULE_PUZZLE_PRESETS,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+  LocalPlayablePlanMetadataSchema,
+  LocalRulePuzzlePresetIdSchema,
+  matchLocalRulePuzzleGrammar,
+  verifyLocalRulePuzzlePlanEligibility,
+  type LocalPlayablePlanMetadata,
+  type LocalRulePuzzleGrammarMatch,
+  type LocalRulePuzzlePresetId,
+  type LocalRulePuzzlePresetSpec,
+};
 
 // --- Core Phase 2B Schemas & Types ---
 
@@ -181,6 +206,7 @@ export interface FastFirstPlayablePlan {
   readonly compactDirectorSpec: DirectorSpec;
   readonly firstPlayablePromptBlock: string;
   readonly deferredAsyncDoc: DeferredAsyncDocPlan;
+  readonly localPlayable?: LocalPlayablePlanMetadata;
 }
 
 export interface FastFirstPlayableDirectorInput {
@@ -798,22 +824,37 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   }
 
   const preference = readArtRecipePromptPreference(rawPrompt);
+  const localRulePuzzleMatch = matchLocalRulePuzzleGrammar({
+    prompt: rawPrompt,
+    ...(input.engineId ? { engineId: input.engineId } : {}),
+    ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
+    ...(input.preferredArtRecipeFamily ? { preferredArtRecipeFamily: input.preferredArtRecipeFamily } : {}),
+  });
   const gameplayBrief = preference?.brief ?? rawPrompt;
-  const preferredFamily = input.preferredArtRecipeFamily ?? preference?.family;
-  const positiveText = positiveGameplayText(gameplayBrief);
+  const preferredFamily =
+    input.preferredArtRecipeFamily ??
+    preference?.family ??
+    localRulePuzzleMatch?.explicitArtRecipeFamily;
+  const classificationBrief = localRulePuzzleMatch?.preset.canonicalPlanningBrief ?? gameplayBrief;
+  const positiveText = positiveGameplayText(classificationBrief);
   const explicitEngine = input.engineId ?? detectExplicitEngine(rawPrompt);
   const inferredDimension: "2d" | "3d" = (() => {
     if (explicitEngine === "phaser-2d") return "2d";
     if (explicitEngine === "three-3d") return "3d";
+    if (localRulePuzzleMatch) return "3d";
     if (TWO_D_EXPLICIT_CUE.test(positiveText) && !/\b3d\b|三维/iu.test(positiveText)) return "2d";
     if (THREE_D_CUE.test(positiveText)) return "3d";
     return "2d";
   })();
   const engineId: FastDirectorEngineId = explicitEngine ?? (inferredDimension === "3d" ? "three-3d" : "phaser-2d");
 
-  const normalizedTitle = deriveConciseTitle(gameplayBrief, input.projectName);
+  const normalizedTitle = localRulePuzzleMatch && !input.projectName?.trim()
+    ? (localRulePuzzleMatch.language === "en"
+        ? localRulePuzzleMatch.preset.defaultTitleEn
+        : localRulePuzzleMatch.preset.defaultTitleZh)
+    : deriveConciseTitle(gameplayBrief, input.projectName);
   const { requirements, deferredPhases } = extractExplicitRequirements(rawPrompt, explicitEngine);
-  const routing = routeCreationLane(positiveText, gameplayBrief, engineId, inferredDimension);
+  const routing = routeCreationLane(positiveText, classificationBrief, engineId, inferredDimension);
 
   const artRecipe = ArtRecipeSchema.parse(
     resolveCuratedArtRecipe({
@@ -948,7 +989,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
 
   const routingDurationMs = Number((performance.now() - started).toFixed(3));
 
-  return {
+  const basePlan: FastFirstPlayablePlan = {
     schemaVersion: 1,
     planningMode: "local_deterministic",
     routingDurationMs,
@@ -970,6 +1011,42 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     compactDirectorSpec,
     firstPlayablePromptBlock,
     deferredAsyncDoc,
+  };
+  const localPlayable = verifyLocalRulePuzzlePlanEligibility(localRulePuzzleMatch, basePlan);
+
+  return {
+    ...basePlan,
+    ...(localPlayable ? { localPlayable } : {}),
+  };
+}
+
+export interface EligibleLocalRulePuzzleResolution {
+  readonly preset: LocalRulePuzzlePresetSpec;
+  readonly plan: FastFirstPlayablePlan;
+  readonly localPlayable: LocalPlayablePlanMetadata;
+}
+
+/**
+ * Single shared eligibility predicate reused by BOTH welcome-page planning (`planFastFirstPlayable`)
+ * and managed project creation (`initStudioProject`).
+ */
+export function resolveEligibleLocalRulePuzzle(
+  input: FastFirstPlayableDirectorInput,
+): EligibleLocalRulePuzzleResolution | null {
+  if (!input.prompt.trim()) return null;
+  const grammarMatch = matchLocalRulePuzzleGrammar({
+    prompt: input.prompt,
+    ...(input.engineId ? { engineId: input.engineId } : {}),
+    ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
+    ...(input.preferredArtRecipeFamily ? { preferredArtRecipeFamily: input.preferredArtRecipeFamily } : {}),
+  });
+  if (!grammarMatch) return null;
+  const plan = planFastFirstPlayable(input);
+  if (!plan.localPlayable) return null;
+  return {
+    preset: grammarMatch.preset,
+    plan,
+    localPlayable: plan.localPlayable,
   };
 }
 

@@ -939,6 +939,9 @@ function startWorkbench(): void {
     } else if (isBlankPreV1 && !currentPreview) {
       dom.stageStateDot.classList.add("amber");
       dom.stageStateText.textContent = "空白项目 · 待首版构建";
+    } else if (projects.isLocalPlayablePilot(snap) && mountedRev === null && !currentPreview) {
+      dom.stageStateDot.classList.add("amber");
+      dom.stageStateText.textContent = "待构建与验收 v1";
     } else if (stageState.aiPreviewPending) {
       dom.stageStateDot.classList.add("amber");
       dom.stageStateText.textContent = `v${snap.pointers.previewRev} 可试玩${mountedRev === null ? "" : ` · 当前 v${mountedRev}`}`;
@@ -960,9 +963,11 @@ function startWorkbench(): void {
     const showProgress = isAnyWriteRunning();
     dom.turnProgressBanner.classList.toggle("open", showProgress);
     if (showProgress) {
-      dom.turnProgressLabel.textContent = turnState.activeTurnPhase
-        ? `${turnState.activeTurnPhase}（当前游戏仍可继续试玩）`
-        : "正在后台生成与检查，当前游戏仍可继续试玩…";
+      dom.turnProgressLabel.textContent = !currentPreview
+        ? (turnState.activeTurnPhase ? `${turnState.activeTurnPhase}…` : "正在构建与验收首版 v1…")
+        : turnState.activeTurnPhase
+          ? `${turnState.activeTurnPhase}（当前游戏仍可继续试玩）`
+          : "正在后台生成与检查，当前游戏仍可继续试玩…";
     }
 
     // Live tuning sliders stay ENABLED during background v1 bootstrap (`isBootstrapping`)!
@@ -1263,6 +1268,10 @@ function startWorkbench(): void {
           if (!isStartupProjectCurrent()) return;
           updateStatusChrome();
           settings.renderGodotUi();
+        } else if (projects.isLocalPlayablePilot(existing)) {
+          await projects.ensureLocalPilotReady(existing, {
+            isCurrent: isStartupProjectCurrent,
+          });
         } else {
           await preview.mountPreviewRevision({ captureFreeze: false });
         }

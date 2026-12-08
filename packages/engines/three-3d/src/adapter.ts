@@ -58,6 +58,7 @@ const ALLOWED_SKELETONS = new Set([
   "reedlight-post",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
+  "clockwork-puzzle-pilot",
 ]);
 
 const fingerprintFileCache = new Map<string, { sig: string; sha256Hex: string }>();
@@ -110,6 +111,7 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "reedlight-post": "main",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
+  "clockwork-puzzle-pilot": "main",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 const GAME_SDK_IMPORTS = new Set([
@@ -832,7 +834,11 @@ export class Three3DEngineAdapter implements EngineAdapter {
         "restart_resets_state_cleanly",
         "no_horizontal_overflow",
       ],
-      ...((project.skeletonId === "blank" && project.archetypeId) || project.skeletonId === "toy-warehouse-night-race" ? { gameplayMode: "generic-interactive" as const } : {}),
+      ...((project.skeletonId === "blank" && project.archetypeId) ||
+      project.skeletonId === "toy-warehouse-night-race" ||
+      project.skeletonId === "clockwork-puzzle-pilot"
+        ? { gameplayMode: "generic-interactive" as const }
+        : {}),
       ...(project.skeletonId === "toy-warehouse-night-race" ? { experienceProbe: {
         action: "踩油门从发车格出发",
         expected: "玩家的卡丁车离开发车格，比赛开始计时",

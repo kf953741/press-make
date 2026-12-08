@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "playtestMode": "generic-interactive",
+  "touchControls": "auto",
+  "specs": [
+    {
+      "key": "cascadeCooldownTicks",
+      "label": "连锁棘轮冷却帧",
+      "type": "number",
+      "unit": "ticks",
+      "min": 0,
+      "max": 12,
+      "step": 1,
+      "defaultValue": 4,
+      "category": "feel"
+    },
+    {
+      "key": "jamPenaltyEnabled",
+      "label": "启用卡死互锁检测",
+      "type": "boolean",
+      "defaultValue": true,
+      "category": "difficulty"
+    },
+    {
+      "key": "hintGlowEnabled",
+      "label": "启用对齐提示微光",
+      "type": "boolean",
+      "defaultValue": true,
+      "category": "presentation"
+    },
+    {
+      "key": "allowUndoRecovery",
+      "label": "允许一步撤销恢复",
+      "type": "boolean",
+      "defaultValue": true,
+      "category": "difficulty"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头与微粒动效",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "cascadeCooldownTicks": 4,
+    "jamPenaltyEnabled": true,
+    "hintGlowEnabled": true,
+    "allowUndoRecovery": true,
+    "reducedMotion": false
+  }
+}

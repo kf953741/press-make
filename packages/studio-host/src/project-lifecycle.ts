@@ -22,6 +22,7 @@ import {
   DesignConstraintsSchema,
   GameConfigSchema,
   LookPresetIdSchema,
+  PersistedEditableDocumentSchema,
   SceneAuditPolicySchema,
   WorldThemeIdSchema,
   buildBoundThreeLookSpec,
@@ -79,6 +80,11 @@ import {
   type StudioEnginesOptions,
   type StudioTemplateCatalogItem,
 } from "./engine-catalog.js";
+import {
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+  resolveEligibleLocalRulePuzzle,
+  type EligibleLocalRulePuzzleResolution,
+} from "./director/fast-first-playable-director.js";
 
 export {
   STUDIO_ENGINE_CATALOG,
@@ -325,6 +331,32 @@ export interface InitStudioProjectParams {
 export async function initStudioProject(
   params: InitStudioProjectParams,
 ): Promise<{ project: ProjectMeta; workspaceDir: string; canonicalWorkspaceDir: string }> {
+  const isLocalRulePuzzleSkeleton = params.skeletonId === LOCAL_RULE_PUZZLE_SKELETON_ID;
+  let localRulePuzzleMatch: EligibleLocalRulePuzzleResolution | null = null;
+  if (isLocalRulePuzzleSkeleton) {
+    if (params.engineId && params.engineId !== "three-3d") {
+      throw new Error(
+        `Internal skeleton "${LOCAL_RULE_PUZZLE_SKELETON_ID}" requires engine "three-3d" (received "${params.engineId}")`,
+      );
+    }
+    const rawPrompt = params.initialPrompt?.trim() ?? "";
+    if (!rawPrompt) {
+      throw new Error(
+        `Internal skeleton "${LOCAL_RULE_PUZZLE_SKELETON_ID}" requires an eligible initialPrompt`,
+      );
+    }
+    localRulePuzzleMatch = resolveEligibleLocalRulePuzzle({
+      prompt: rawPrompt,
+      engineId: "three-3d",
+      ...(params.name.trim() ? { projectName: params.name.trim() } : {}),
+    });
+    if (!localRulePuzzleMatch) {
+      throw new Error(
+        `Prompt is not eligible for local "${LOCAL_RULE_PUZZLE_SKELETON_ID}" creation; use the normal creation path`,
+      );
+    }
+  }
+
   const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir, {
     ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
   });
@@ -375,9 +407,11 @@ export async function initStudioProject(
   const prompt = params.initialPrompt?.trim();
   const preferred = params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
     ? params.engineId : undefined;
-  const routed = !params.preparedOriginal && prompt && (!params.skeletonId || params.skeletonId === "blank")
+  const routed = !isLocalRulePuzzleSkeleton && !params.preparedOriginal && prompt && (!params.skeletonId || params.skeletonId === "blank")
     ? resolvePromptStart(prompt, preferred) : undefined;
-  const resolvedEngineId = params.engineId ?? routed?.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
+  const resolvedEngineId = isLocalRulePuzzleSkeleton
+    ? "three-3d"
+    : (params.engineId ?? routed?.engineId ?? inferEngineIdForSkeleton(params.skeletonId));
   const resolvedSkeletonId = params.skeletonId ?? routed?.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
   const engine = createStudioEngineAdapter(resolvedEngineId, {
     ...(params.engineOptions ? { engineOptions: params.engineOptions } : {}),
@@ -435,7 +469,7 @@ export async function initStudioProject(
     const visualDirection = runtimeArchetype ? undefined : direction?.directorSpec.paletteAndLighting;
     const resolvedArchetypeId = resolvedSkeletonId === "blank"
       ? (runtimeArchetype ?? routed?.archetypeId ?? (is3d ? "custom-3d-runtime" : "custom-2d-runtime"))
-      : undefined;
+      : localRulePuzzleMatch?.preset.archetypeId;
     const binding = resolveBlank3dProjectPolicyBinding({
       project: {
         engineId: engine.id,
@@ -456,6 +490,106 @@ export async function initStudioProject(
         /车手|驾驶员|\b(?:driver|pilot)\b/i.test(explicit);
       fidelity.requiresCohesiveFleet = runtimeArchetype === "street-racer-3d" &&
         /车队|对手车|对手|\b(?:rival|opponent|fleet)s?\b/i.test(explicit);
+    }
+
+    if (localRulePuzzleMatch && resolvedSkeletonId === LOCAL_RULE_PUZZLE_SKELETON_ID) {
+      const { preset, plan, localPlayable } = localRulePuzzleMatch;
+      const rawCreatorPrompt = prompt ?? params.initialPrompt!.trim();
+      const resolvedTitle = params.name.trim() || localPlayable.title;
+
+      // 1. Stamp the matched preset ID into `src/board.ts` inside private scaffold.
+      const boardPath = path.join(scaffoldTmp, "src/board.ts");
+      const boardSource = await readFile(boardPath, "utf8");
+      const presetMarker = 'export const ACTIVE_CLOCKWORK_PRESET_ID: ClockworkPresetId = "puzzle-box";';
+      if (!boardSource.includes(presetMarker)) {
+        throw new Error(`Template "${LOCAL_RULE_PUZZLE_SKELETON_ID}" missing ACTIVE_CLOCKWORK_PRESET_ID marker`);
+      }
+      await writeFile(
+        boardPath,
+        boardSource.replace(
+          presetMarker,
+          `export const ACTIVE_CLOCKWORK_PRESET_ID: ClockworkPresetId = ${JSON.stringify(preset.presetId)};`,
+        ),
+        "utf8",
+      );
+
+      // 2. Stamp preset title, eyebrow & subtitle into `index.html` for accurate first paint.
+      const escapeHtml = (value: string): string =>
+        value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const htmlPath = path.join(scaffoldTmp, "index.html");
+      const rawHtml = await readFile(htmlPath, "utf8");
+      const stampedHtml = rawHtml
+        .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(resolvedTitle)}</title>`)
+        .replace(/data-preset="[^"]*"/, () => `data-preset="${preset.presetId}"`)
+        .replace(/(id="hud-title">)[^<]*(<\/span>)/, (_m, openTag: string, closeTag: string) => `${openTag}${escapeHtml(resolvedTitle)}${closeTag}`)
+        .replace(/(id="menu-eyebrow"[^>]*>)[^<]*(<\/p>)/, (_m, openTag: string, closeTag: string) => `${openTag}${escapeHtml(preset.eyebrow)}${closeTag}`)
+        .replace(/(id="menu-title">)[^<]*(<\/h1>)/, (_m, openTag: string, closeTag: string) => `${openTag}${escapeHtml(resolvedTitle)}${closeTag}`)
+        .replace(/(id="menu-subtitle"[^>]*>)[^<]*(<\/p>)/, (_m, openTag: string, closeTag: string) => `${openTag}${escapeHtml(preset.subtitleZh)}${closeTag}`);
+      await writeFile(htmlPath, stampedHtml, "utf8");
+
+      // 3. Populate schema-validated `design-constraints.json` with original prompt, director hints, actual look & probes.
+      const localAssetPlan = [
+        {
+          id: "procedural-clockwork-board",
+          kind: "procedural",
+          role: "自包含 Three.js 程序化黄铜齿轮与外壳几何、系统字体及程序化 Web Audio 音效",
+          targetPath: "src/board.ts",
+          fallback: "内建 @pressmake/three-runtime 钟表工艺套件与程序化几何/声效，零外部网络请求",
+        },
+      ];
+      const designPath = path.join(scaffoldTmp, "design-constraints.json");
+      const stampedDesign = DesignConstraintsSchema.parse({
+        schemaVersion: 1,
+        gameTitle: resolvedTitle,
+        engineId: "three-3d",
+        creatorRequest: rawCreatorPrompt,
+        firstPlayablePrompt: plan.firstPlayablePromptBlock,
+        coreFantasy: rawCreatorPrompt,
+        coreLoop: preset.coreLoop,
+        keyChoices: [...preset.keyChoices],
+        lockedRules: [],
+        visualDirection: {
+          palette: [...preset.palette],
+          camera: preset.cameraNote,
+          readabilityHierarchy: [...preset.readabilityHierarchy],
+          uiSafeZones: preset.uiSafeZones,
+          referenceAssetHashes: [],
+        },
+        audioDirection: {
+          mood: preset.audioMood,
+          eventCues: [...preset.audioEventCues],
+        },
+        accessibility: {
+          reducedMotionDefault: false,
+          reducedFlashDefault: false,
+        },
+        archetypeId: preset.archetypeId,
+        signatureMoment: preset.signatureMoment,
+        directorSpec: {
+          ...plan.compactDirectorSpec,
+          assetPlan: localAssetPlan,
+        },
+        experienceProbe: preset.experienceProbe,
+        regressionProbes: [...preset.regressionProbes],
+        assetPlan: localAssetPlan,
+        productionStage: "vertical-slice",
+      });
+      await writeFile(designPath, `${JSON.stringify(stampedDesign, null, 2)}\n`, "utf8");
+
+      // 4. Populate schema-validated `src/editable-document.json` for the matched preset.
+      const editableDocPath = path.join(scaffoldTmp, "src/editable-document.json");
+      const stampedEditableDoc = PersistedEditableDocumentSchema.parse(preset.editableDocument);
+      await writeFile(editableDocPath, `${JSON.stringify(stampedEditableDoc, null, 2)}\n`, "utf8");
+
+      // 5. Schema-verify `src/config.json` and `src/assets.manifest.json` inside private scaffold before promotion.
+      const configPath = path.join(scaffoldTmp, "src/config.json");
+      const validatedConfig = GameConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
+      validatedConfig.playtestMode = "generic-interactive";
+      await writeFile(configPath, `${JSON.stringify(validatedConfig, null, 2)}\n`, "utf8");
+
+      const assetsManifestPath = path.join(scaffoldTmp, "src/assets.manifest.json");
+      const validatedManifest = AssetsManifestSchema.parse(JSON.parse(await readFile(assetsManifestPath, "utf8")));
+      await writeFile(assetsManifestPath, `${JSON.stringify(validatedManifest, null, 2)}\n`, "utf8");
     }
 
     if (resolvedSkeletonId === "blank") {

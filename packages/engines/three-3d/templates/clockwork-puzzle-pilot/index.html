@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#231c17" />
+  <title>黄铜机关盒</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./assets/style.css" />
+</head>
+<body>
+  <main id="game-shell" class="game-shell" data-phase="menu" data-preset="puzzle-box">
+    <div id="three-root" class="three-root"></div>
+
+    <header class="top-bar">
+      <div class="brand-badge">
+        <span class="brand-glyph" aria-hidden="true">⚙</span>
+        <span id="hud-title">黄铜机关盒</span>
+      </div>
+
+      <div class="dial-readout" id="dial-readout" hidden>
+        <div class="readout-cell">
+          <small>步数</small>
+          <strong id="hud-moves">0/4</strong>
+        </div>
+        <div class="readout-cell">
+          <small>刻度 A·B·L</small>
+          <strong id="hud-steps">0·0·0</strong>
+        </div>
+        <div class="readout-cell target-cell">
+          <small>目标</small>
+          <strong id="hud-target">1·2·1</strong>
+        </div>
+      </div>
+
+      <div class="utility-actions">
+        <button id="btn-mute" type="button" aria-pressed="false" aria-label="静音切换" title="静音">♪</button>
+        <button id="btn-hud-restart" type="button" aria-label="重新开始" title="重新开始" hidden>↻</button>
+      </div>
+    </header>
+
+    <section id="menu" class="overlay-card menu-card">
+      <p id="menu-eyebrow" class="eyebrow">CLOCKWORK / PUZZLE BOX</p>
+      <h1 id="menu-title">黄铜机关盒</h1>
+      <p id="menu-subtitle" class="subtitle">4 步预算 · 旋转耦合齿轮对齐 (1, 2, 1) 打开胡桃木机关盒</p>
+      <div id="menu-rule-summary" class="rule-strip">A 联动 B · B 到阈值推动锁栓 L · 卡死可撤回</div>
+      <button id="btn-start" type="button" class="primary-btn">
+        <span>开始解谜</span>
+        <span aria-hidden="true">→</span>
+      </button>
+    </section>
+
+    <div id="status-banner" class="status-banner" role="status" hidden>
+      <span id="status-text"></span>
+    </div>
+
+    <div id="control-bar" class="control-bar" hidden>
+      <button
+        id="btn-gear-a"
+        type="button"
+        class="action-btn primary-gear"
+        data-pm-action="gear-a"
+        aria-label="旋转齿轮 A"
+      >
+        <span class="btn-title">转齿轮 A</span>
+        <span class="btn-sub">键 1 · 联动 B</span>
+      </button>
+      <button
+        id="btn-gear-b"
+        type="button"
+        class="action-btn secondary-gear"
+        data-pm-action="gear-b"
+        aria-label="旋转齿轮 B"
+      >
+        <span class="btn-title">转齿轮 B</span>
+        <span class="btn-sub">键 2 · 推锁栓</span>
+      </button>
+      <button
+        id="btn-undo"
+        type="button"
+        class="action-btn undo-btn"
+        data-pm-action="undo"
+        aria-label="撤回一步"
+      >
+        <span class="btn-title">撤回</span>
+        <span class="btn-sub">键 Z · 解卡死</span>
+      </button>
+    </div>
+
+    <section id="result" class="overlay-card result-card" hidden>
+      <p id="result-eyebrow" class="eyebrow">CLOCKWORK / RESULT</p>
+      <h2 id="result-title">机关盒已打开</h2>
+      <p id="result-detail" class="subtitle"></p>
+      <button id="btn-restart" type="button" class="primary-btn">
+        <span>再玩一局</span>
+        <span aria-hidden="true">↻</span>
+      </button>
+    </section>
+
+    <p id="unavailable" class="overlay-card" hidden>当前设备无法初始化 WebGL 3D 舞台，请检查显卡或浏览器设置。</p>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>
