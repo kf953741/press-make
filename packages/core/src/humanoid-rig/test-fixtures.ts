@@ -11,10 +11,12 @@ import { draco } from "@gltf-transform/functions";
 import { getDracoDecoderModule, getDracoEncoderModule } from "../glb.js";
 
 export interface StaticHumanoidFixtureOptions {
-  /** Target pose: "a-pose" (default, ~38°), "t-pose" (~5°), "fused-hands", "fused-weapon", "fused-legs", "asymmetric". */
+  /** Target pose: "a-pose" (default, ~38°), "t-pose" (~5°), "low-armpit-a-pose", "wide-stance-t-pose", "fused-hands", "fused-weapon", "fused-legs", "asymmetric". */
   readonly variant?:
     | "a-pose"
     | "t-pose"
+    | "low-armpit-a-pose"
+    | "wide-stance-t-pose"
     | "fused-hands"
     | "fused-weapon"
     | "fused-legs"
@@ -222,6 +224,14 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
     addPart(0, 0.0, 0, 0, 0.25, 0, 0.15, 0.14);
     addPart(0.05, 0.0, 0, 0.05, 0.48, 0, 0.09, 0.10);
     addPart(-0.05, 0.0, 0, -0.05, 0.48, 0, 0.09, 0.10);
+  } else if (variant === "wide-stance-t-pose" || variant === "low-armpit-a-pose") {
+    // Straight-legged wide stance (ankles at ±0.19 H, virtually zero rest knee slack!)
+    addPart(0.10, 0.49, 0, 0.145, 0.27, 0, 0.062, 0.050);   // left thigh
+    addPart(0.145, 0.27, 0, 0.19, 0.04, 0, 0.048, 0.038);   // left calf
+    addPart(0.19, 0.03, -0.01, 0.19, 0.03, 0.09, 0.034, 0.030); // left foot
+    addPart(-0.10, 0.49, 0, -0.145, 0.27, 0, 0.062, 0.050); // right thigh
+    addPart(-0.145, 0.27, 0, -0.19, 0.04, 0, 0.048, 0.038); // right calf
+    addPart(-0.19, 0.03, -0.01, -0.19, 0.03, 0.09, 0.034, 0.030); // right foot
   } else {
     // Cleanly separated standing legs (foot separation ~0.22 H)
     addPart(0.095, 0.49, 0, 0.105, 0.27, 0, 0.068, 0.055);  // left thigh
@@ -233,12 +243,20 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
   }
 
   // Arms according to variant
-  if (variant === "t-pose") {
+  if (variant === "t-pose" || variant === "wide-stance-t-pose") {
     // Symmetric T-pose (~5° below horizontal)
     addPart(0.12, 0.785, 0, 0.29, 0.775, 0, 0.050, 0.042);  // left upperarm
     addPart(0.29, 0.775, 0, 0.46, 0.76, 0, 0.040, 0.034);   // left forearm+hand
     addPart(-0.12, 0.785, 0, -0.29, 0.775, 0, 0.050, 0.042); // right upperarm
     addPart(-0.29, 0.775, 0, -0.46, 0.76, 0, 0.040, 0.034);  // right forearm+hand
+  } else if (variant === "low-armpit-a-pose") {
+    // Broad shoulder armor / low-armpit A-pose (~65° below horizontal, armpit separates near 0.66 H,
+    // hands descend cleanly outside thighs to 0.43 H with crisp air gap — reproduces real Voxa3D A-pose!)
+    addPart(0, 0.67, 0, 0, 0.79, 0, 0.145, 0.155);          // broad chest/pauldron upper torso
+    addPart(0.125, 0.78, 0, 0.20, 0.62, -0.01, 0.056, 0.044); // left upperarm
+    addPart(0.20, 0.62, -0.01, 0.27, 0.44, 0.03, 0.042, 0.034); // left forearm+hand
+    addPart(-0.125, 0.78, 0, -0.20, 0.62, -0.01, 0.056, 0.044); // right upperarm
+    addPart(-0.20, 0.62, -0.01, -0.27, 0.44, 0.03, 0.042, 0.034); // right forearm+hand
   } else if (variant === "fused-hands") {
     // Apparent A-pose upper arms, but forearms bend inward so hands FUSE solidly into thighs!
     addPart(0.12, 0.78, 0, 0.23, 0.63, 0, 0.050, 0.042);

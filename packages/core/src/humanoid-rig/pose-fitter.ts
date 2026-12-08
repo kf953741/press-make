@@ -679,17 +679,34 @@ export function preflightAndFitHumanoidPose(
   for (let gy = legStartGy; gy <= legEndGy; gy++) {
     const frac = (yOfGy(grid, gy) - grid.minY) / H;
     const blobs = extractHorizontalSliceBlobs(grid, gy);
+    const inCoreLegBand = frac >= 0.08 && frac <= 0.34;
+    if (inCoreLegBand) totalLegCheckSlices++;
+
+    // Once legs merge into a central pelvis/skirt blob straddling bodyCenterX, any remaining
+    // lateral blobs are hands/arms/props — never treat them as separated legs!
+    const hasCentralMergedBlob = blobs.some(
+      (b) => b.cellCount >= 6 && b.minX < bodyCenterX - 0.02 * H && b.maxX > bodyCenterX + 0.02 * H,
+    );
+    if (hasCentralMergedBlob) continue;
+
     // Filter out tiny speckle blobs (< 3 cells) and extreme lateral outliers (e.g. a low-hanging weapon blade)
     const legCands = blobs.filter((b) => b.cellCount >= 3 && Math.abs(b.cx - bodyCenterX) <= 0.30 * H);
     const leftBlobs = legCands.filter((b) => b.cx > bodyCenterX + 0.015 * H);
     const rightBlobs = legCands.filter((b) => b.cx < bodyCenterX - 0.015 * H);
-    const inCoreLegBand = frac >= 0.08 && frac <= 0.34;
-    if (inCoreLegBand) totalLegCheckSlices++;
 
     if (leftBlobs.length >= 1 && rightBlobs.length >= 1) {
-      // Pick closest-to-leg-track largest blob on each side
-      const bestL = leftBlobs.sort((a, b) => b.cellCount - a.cellCount)[0]!;
-      const bestR = rightBlobs.sort((a, b) => b.cellCount - a.cellCount)[0]!;
+      // Track the innermost leg column continuously so low-hanging hands outside the thighs are never picked as legs
+      const prevL = legSamplesL.length > 0 ? legSamplesL[legSamplesL.length - 1]!.cx : null;
+      const prevR = legSamplesR.length > 0 ? legSamplesR[legSamplesR.length - 1]!.cx : null;
+      const pickLeg = (cands: typeof leftBlobs, prevCx: number | null) => {
+        if (prevCx !== null) {
+          const near = cands.filter((b) => Math.abs(b.cx - prevCx) <= 0.08 * H);
+          if (near.length > 0) return near.sort((a, b) => b.cellCount - a.cellCount)[0]!;
+        }
+        return cands.sort((a, b) => Math.abs(a.cx - bodyCenterX) - Math.abs(b.cx - bodyCenterX))[0]!;
+      };
+      const bestL = pickLeg(leftBlobs, prevL);
+      const bestR = pickLeg(rightBlobs, prevR);
       if (bestL.id !== bestR.id) {
         const gap = minBlobCellGap(bestL, bestR, grid.nz);
         if (inCoreLegBand) {
@@ -800,6 +817,12 @@ export function preflightAndFitHumanoidPose(
   const torsoHalfW = torsoHalfWidths.length > 0
     ? torsoHalfWidths[Math.floor(torsoHalfWidths.length / 2)]!
     : clamp(Math.max(Math.abs(kneeL[0] - pelvis[0]), 0.11 * H), 0.09 * H, 0.16 * H);
+  const upperTorsoHalfW = torsoHalfWidths.length > 0
+    ? clamp(torsoHalfWidths[torsoHalfWidths.length - 1]!, torsoHalfW, 0.17 * H)
+    : torsoHalfW;
+  const pelvisHalfW = pelvisBlob
+    ? clamp(Math.max(pelvisBlob.maxX - pelvis[0], pelvis[0] - pelvisBlob.minX), torsoHalfW, 0.20 * H)
+    : torsoHalfW;
 
   // 6. ARM TRACING & 3D CLEARANCE CHECK (A-pose AND T-pose)
   // Step 6A: Scan vertical sagittal X-slices moving outward from torso edge on BOTH sides (`+X` left, `-X` right)
@@ -814,30 +837,62 @@ export function preflightAndFitHumanoidPose(
     readonly cellCount: number;
   }
 
-  // Compute outer lateral reach of legs below crotch so arm tracing NEVER confuses thighs with arms!
+  // Compute outer lateral reach of legs below crotch (both global fallback and local-Y lookup)
+  // so arm tracing NEVER confuses thighs with arms AND wide-stance ankles never mask upper-body arms!
   let legOuterHalfL = Math.abs(kneeL[0] - pelvis[0]) + 0.055 * H;
   let legOuterHalfR = Math.abs(kneeR[0] - pelvis[0]) + 0.055 * H;
   for (const s of legSamplesL) legOuterHalfL = Math.max(legOuterHalfL, s.maxX - pelvis[0]);
   for (const s of legSamplesR) legOuterHalfR = Math.max(legOuterHalfR, pelvis[0] - s.minX);
 
+  const legOuterHalfAtY = (wy: number, sideSign: 1 | -1): number => {
+    const samples = sideSign > 0 ? legSamplesL : legSamplesR;
+    if (samples.length === 0) return sideSign > 0 ? legOuterHalfL : legOuterHalfR;
+    const band = Math.max(grid.voxelSize * 2.5, 0.04 * H);
+    let maxOuter = 0;
+    let found = false;
+    for (const s of samples) {
+      if (Math.abs(s.y - wy) <= band) {
+        const outer = sideSign > 0 ? s.maxX - pelvis[0] : pelvis[0] - s.minX;
+        if (outer > maxOuter) maxOuter = outer;
+        found = true;
+      }
+    }
+    if (found) return maxOuter;
+    let nearest = samples[0]!;
+    let bestD = Math.abs(nearest.y - wy);
+    for (const s of samples) {
+      const d = Math.abs(s.y - wy);
+      if (d < bestD) { nearest = s; bestD = d; }
+    }
+    return sideSign > 0 ? nearest.maxX - pelvis[0] : pelvis[0] - nearest.minX;
+  };
+
   const traceArmOutward = (sideSign: 1 | -1): ArmSlicePoint[] => {
     const points: ArmSlicePoint[] = [];
-    const legClearance = sideSign > 0 ? legOuterHalfL : legOuterHalfR;
-    const startOffset = Math.max(torsoHalfW, legClearance * 0.92) + grid.voxelSize * 1.2;
+    // Never mask upper-body (`y > pelvisY`) arm scan by wide-stance legClearance:
+    // start just outside upper torso half-width and mask only below pelvisY using local thigh/hip clearance.
+    const startOffset = upperTorsoHalfW + grid.voxelSize * 1.2;
     const startX = pelvis[0] + sideSign * startOffset;
     const startGx = clamp(Math.floor((startX - grid.originX) / grid.voxelSize), 0, grid.nx - 1);
     const endGx = sideSign > 0 ? grid.nx - 1 : 0;
     const minArmGy = gyForFrac(grid, Math.max(0.36, (pelvisY - grid.minY) / H - 0.14));
     const maxArmGy = gyForFrac(grid, 0.90);
+    const upperBodyMinY = pelvisY + 0.05 * H;
 
     for (let gx = startGx; sideSign > 0 ? gx <= endGx : gx >= endGx; gx += sideSign) {
+      const wx = grid.originX + (gx + 0.5) * grid.voxelSize;
+      const absFromPelvis = Math.abs(wx - pelvis[0]);
       let sumY = 0, sumZ = 0, cnt = 0;
       let loY = Infinity, hiY = -Infinity;
       for (let gy = minArmGy; gy <= maxArmGy; gy++) {
+        const wy = yOfGy(grid, gy);
+        if (wy < upperBodyMinY) {
+          const localLegClear = Math.max(upperTorsoHalfW, pelvisHalfW, legOuterHalfAtY(wy, sideSign)) + grid.voxelSize * 1.2;
+          if (absFromPelvis < localLegClear) continue;
+        }
         const planeOff = gy * grid.nz * grid.nx;
         for (let gz = 0; gz < grid.nz; gz++) {
           if (grid.occ[planeOff + gz * grid.nx + gx]) {
-            const wy = yOfGy(grid, gy);
             const wz = grid.originZ + (gz + 0.5) * grid.voxelSize;
             sumY += wy;
             sumZ += wz;
@@ -849,7 +904,7 @@ export function preflightAndFitHumanoidPose(
       }
       if (cnt >= 2) {
         points.push({
-          x: grid.originX + (gx + 0.5) * grid.voxelSize,
+          x: wx,
           y: sumY / cnt,
           z: sumZ / cnt,
           minY: loY,
@@ -892,47 +947,81 @@ export function preflightAndFitHumanoidPose(
       .filter((b) => b.minX <= pelvis[0] + 0.08 * H && b.maxX >= pelvis[0] - 0.08 * H)
       .sort((a, b) => Math.abs(a.cx - pelvis[0]) - Math.abs(b.cx - pelvis[0]))[0];
 
-    // Below pelvis, require arm blobs to sit clearly outside the thigh column so leg blobs are never mistaken for arms!
-    const minArmOffsetL = wy < pelvisY ? Math.max(torsoHalfW * 1.05, legOuterHalfL + 0.015 * H) : torsoHalfW * 0.9;
-    const minArmOffsetR = wy < pelvisY ? Math.max(torsoHalfW * 1.05, legOuterHalfR + 0.015 * H) : torsoHalfW * 0.9;
+    // Below pelvis, require arm blobs to sit clearly outside the LOCAL thigh/pelvis column at height `wy`
+    // (never masked by wide-stance ankles far below!) so leg blobs are never mistaken for arms while
+    // cleanly separated forearms/wrists beside the thighs stay intact.
+    const localLegL = Math.min(legOuterHalfL, Math.max(legOuterHalfAtY(wy, 1), pelvisHalfW * 0.9));
+    const localLegR = Math.min(legOuterHalfR, Math.max(legOuterHalfAtY(wy, -1), pelvisHalfW * 0.9));
+    const minArmOffsetL = wy < pelvisY ? Math.max(torsoHalfW * 1.05, localLegL + 0.015 * H) : torsoHalfW * 0.9;
+    const minArmOffsetR = wy < pelvisY ? Math.max(torsoHalfW * 1.05, localLegR + 0.015 * H) : torsoHalfW * 0.9;
     const sideBlobsL = blobs.filter((b) => b !== centerBlob && b.cx > pelvis[0] + minArmOffsetL);
     const sideBlobsR = blobs.filter((b) => b !== centerBlob && b.cx < pelvis[0] - minArmOffsetR);
 
     if (sideBlobsL.length >= 1) {
-      // Pick the OUTERMOST lateral blob on the left (+X)
-      const armBlob = sideBlobsL.sort((a, b) => b.cx - a.cx)[0]!;
-      // Gap to nearest non-arm blob (torso or left thigh)
+      // Pick the largest lateral arm blob on the left (+X), plus any adjacent finger/cuff sub-blobs
+      // belonging to the same arm/hand cluster, and measure gap strictly to NON-ARM blobs (torso/thigh)!
+      const primaryL = sideBlobsL.slice().sort((a, b) => b.cellCount - a.cellCount)[0]!;
+      const clusterL = sideBlobsL.filter((b) => Math.abs(b.cx - primaryL.cx) <= 0.10 * H);
+      const nonArmBlobsL = blobs.filter((b) => !sideBlobsL.includes(b));
       let gap = Infinity;
-      for (const other of blobs) {
-        if (other === armBlob) continue;
-        if (other.cx < armBlob.cx) {
-          gap = Math.min(gap, minBlobCellGap(armBlob, other, grid.nz));
+      for (const armPart of clusterL) {
+        for (const other of nonArmBlobsL) {
+          if (other.cx < armPart.cx) {
+            gap = Math.min(gap, minBlobCellGap(armPart, other, grid.nz));
+          }
         }
       }
-      armHorizL.push({ y: wy, cx: armBlob.cx, cz: armBlob.cz, gap });
+      let sumW = 0, sumCx = 0, sumCz = 0;
+      for (const armPart of clusterL) {
+        sumW += armPart.cellCount;
+        sumCx += armPart.cx * armPart.cellCount;
+        sumCz += armPart.cz * armPart.cellCount;
+      }
+      armHorizL.push({ y: wy, cx: sumCx / sumW, cz: sumCz / sumW, gap });
       armSepSlicesL++;
       if (armSepSlicesL >= 2) hadSeparatedArmAboveL = true;
     } else if (hadSeparatedArmAboveL && wy >= grid.minY + 0.38 * H) {
-      // Check if an existing blob on the left side suddenly widened past the torso/thigh into the hand X zone!
-      const widenedL = blobs.some((b) => b.maxX > pelvis[0] + torsoHalfW + 0.07 * H && b.minX < pelvis[0] + torsoHalfW * 0.8);
+      // Check if an existing blob on the left side actually widened into the preceding arm/hand X zone
+      // (a normal wide-stance thigh well inward of where clean fingertips ended must not false-trigger!)
+      const lastArmCxL = armHorizL[armHorizL.length - 1]!.cx;
+      const widenedL = blobs.some(
+        (b) =>
+          b.maxX > pelvis[0] + torsoHalfW + 0.07 * H &&
+          b.minX < pelvis[0] + torsoHalfW * 0.8 &&
+          b.maxX >= lastArmCxL - 0.045 * H,
+      );
       if (widenedL) remergedAtBottomL++;
     }
 
     if (sideBlobsR.length >= 1) {
-      // Pick the OUTERMOST lateral blob on the right (-X)
-      const armBlob = sideBlobsR.sort((a, b) => a.cx - b.cx)[0]!;
+      const primaryR = sideBlobsR.slice().sort((a, b) => b.cellCount - a.cellCount)[0]!;
+      const clusterR = sideBlobsR.filter((b) => Math.abs(b.cx - primaryR.cx) <= 0.10 * H);
+      const nonArmBlobsR = blobs.filter((b) => !sideBlobsR.includes(b));
       let gap = Infinity;
-      for (const other of blobs) {
-        if (other === armBlob) continue;
-        if (other.cx > armBlob.cx) {
-          gap = Math.min(gap, minBlobCellGap(armBlob, other, grid.nz));
+      for (const armPart of clusterR) {
+        for (const other of nonArmBlobsR) {
+          if (other.cx > armPart.cx) {
+            gap = Math.min(gap, minBlobCellGap(armPart, other, grid.nz));
+          }
         }
       }
-      armHorizR.push({ y: wy, cx: armBlob.cx, cz: armBlob.cz, gap });
+      let sumW = 0, sumCx = 0, sumCz = 0;
+      for (const armPart of clusterR) {
+        sumW += armPart.cellCount;
+        sumCx += armPart.cx * armPart.cellCount;
+        sumCz += armPart.cz * armPart.cellCount;
+      }
+      armHorizR.push({ y: wy, cx: sumCx / sumW, cz: sumCz / sumW, gap });
       armSepSlicesR++;
       if (armSepSlicesR >= 2) hadSeparatedArmAboveR = true;
     } else if (hadSeparatedArmAboveR && wy >= grid.minY + 0.38 * H) {
-      const widenedR = blobs.some((b) => b.minX < pelvis[0] - torsoHalfW - 0.07 * H && b.maxX > pelvis[0] - torsoHalfW * 0.8);
+      const lastArmCxR = armHorizR[armHorizR.length - 1]!.cx;
+      const widenedR = blobs.some(
+        (b) =>
+          b.minX < pelvis[0] - torsoHalfW - 0.07 * H &&
+          b.maxX > pelvis[0] - torsoHalfW * 0.8 &&
+          b.minX <= lastArmCxR + 0.045 * H,
+      );
       if (widenedR) remergedAtBottomR++;
     }
   }
@@ -981,14 +1070,43 @@ export function preflightAndFitHumanoidPose(
 
   if (tPoseL && tPoseR) {
     detectedPose = "t-pose";
+    const sampleTraceAtX = (trace: readonly ArmSlicePoint[], targetX: number, fallback: Vec3): Vec3 => {
+      if (trace.length === 0) return fallback;
+      const increasing = trace[trace.length - 1]!.x >= trace[0]!.x;
+      if (increasing ? targetX <= trace[0]!.x : targetX >= trace[0]!.x) {
+        return [targetX, trace[0]!.y, trace[0]!.z];
+      }
+      if (increasing ? targetX >= trace[trace.length - 1]!.x : targetX <= trace[trace.length - 1]!.x) {
+        const last = trace[trace.length - 1]!;
+        return [targetX, last.y, last.z];
+      }
+      for (let i = 1; i < trace.length; i++) {
+        const a = trace[i - 1]!;
+        const b = trace[i]!;
+        const inSeg = increasing ? (targetX >= a.x && targetX <= b.x) : (targetX <= a.x && targetX >= b.x);
+        if (inSeg) {
+          const denom = b.x - a.x;
+          const u = Math.abs(denom) > 1e-6 ? clamp((targetX - a.x) / denom, 0, 1) : 0;
+          return [targetX, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u];
+        }
+      }
+      return fallback;
+    };
     const fitTPoseSide = (trace: readonly ArmSlicePoint[], sideSign: 1 | -1) => {
       const start = trace[0]!;
       const end = trace[trace.length - 1]!;
-      const sh: Vec3 = [pelvis[0] + sideSign * Math.max(torsoHalfW * 0.92, 0.095 * H), start.y, start.z];
-      const wrIdx = Math.max(1, Math.floor(trace.length * 0.84));
-      const elIdx = Math.max(1, Math.floor(trace.length * 0.44));
-      const wr: Vec3 = [trace[wrIdx]!.x, trace[wrIdx]!.y, trace[wrIdx]!.z];
-      const el: Vec3 = [trace[elIdx]!.x, trace[elIdx]!.y, trace[elIdx]!.z];
+      const maxShOffsetX = Math.min(0.145 * H, Math.max(0.095 * H, Math.abs(start.x - pelvis[0])));
+      const shOffsetX = clamp(Math.max(torsoHalfW * 0.92, 0.095 * H), 0.09 * H, maxShOffsetX);
+      const shY = clamp(start.y, grid.minY + 0.62 * H, neck[1] - 0.03 * H);
+      const sh: Vec3 = [pelvis[0] + sideSign * shOffsetX, shY, start.z];
+      const wrIdxFallback = Math.max(1, Math.floor(trace.length * 0.84));
+      const wrFallback: Vec3 = [trace[wrIdxFallback]!.x, trace[wrIdxFallback]!.y, trace[wrIdxFallback]!.z];
+      // Trim outer ~15% of [shoulder .. fingertip] horizontal span to locate wrist cleanly
+      const wristTargetX = sh[0] + (end.x - sh[0]) * 0.85;
+      const wr = sampleTraceAtX(trace, wristTargetX, wrFallback);
+      // Place elbow cleanly at the anatomical midpoint (~49.5%) of [shoulder .. wrist] on the 3D arm centerline
+      const elbowTargetX = sh[0] + (wr[0] - sh[0]) * 0.495;
+      const el = sampleTraceAtX(trace, elbowTargetX, v3Lerp(sh, wr, 0.495));
       const ang = (Math.atan2(sh[1] - end.y, Math.abs(end.x - sh[0])) * 180) / Math.PI;
       return { sh, el, wr, ang };
     };
@@ -1006,21 +1124,143 @@ export function preflightAndFitHumanoidPose(
     const topR = sortedR[0]!;
     const botR = sortedR[sortedR.length - 1]!;
 
-    // Verify arms descend outward (elbow/wrist further from center than shoulder, not tucked flat into ribs)
-    const shY = Math.min(neck[1] - 0.03 * H, Math.max(topL.y, topR.y) + 0.035 * H);
-    shoulderL = [pelvis[0] + Math.max(torsoHalfW * 0.92, 0.095 * H), shY, topL.cz];
-    shoulderR = [pelvis[0] - Math.max(torsoHalfW * 0.92, 0.095 * H), shY, topR.cz];
+    // Anchor A-pose shoulder Y anatomically near `neck[1] - 0.055..0.08 * H`, verified inside upper-torso /
+    // deltoid mesh support so joints stay strictly inside the silhouette instead of collapsing to armpit height!
+    const sampleBlobZNearX = (blob: SliceBlob, targetX: number, fallbackZ: number): number => {
+      const band = Math.max(grid.voxelSize * 2.2, 0.035 * H);
+      let sumZ = 0, cnt = 0;
+      for (const cell of blob.cells) {
+        const cz = cell % grid.nz;
+        const cx = (cell - cz) / grid.nz;
+        const wx = grid.originX + (cx + 0.5) * grid.voxelSize;
+        if (Math.abs(wx - targetX) <= band) {
+          sumZ += grid.originZ + (cz + 0.5) * grid.voxelSize;
+          cnt++;
+        }
+      }
+      return cnt > 0 ? sumZ / cnt : fallbackZ;
+    };
 
-    // Trim last ~15% of separated arm slices (hand/fingers) to locate wrist
+    const armpitTopY = Math.max(topL.y, topR.y);
+    const upperCapShY = neck[1] - 0.035 * H;
+    const preferredShY = clamp(
+      Math.max(neck[1] - 0.062 * H, armpitTopY + 0.035 * H),
+      neck[1] - 0.080 * H,
+      upperCapShY,
+    );
+    const hiShY = Math.min(upperCapShY, Math.max(neck[1] - 0.052 * H, preferredShY + 0.015 * H));
+    const loShY = Math.min(hiShY, Math.max(armpitTopY + 0.02 * H, neck[1] - 0.085 * H));
+    const minAcromionHalfW = Math.max(torsoHalfW * 1.02, 0.115 * H);
+    const minShOffsetX = Math.max(torsoHalfW * 0.92, 0.095 * H);
+
+    let bestShY = preferredShY;
+    let bestShOffsetX = minShOffsetX;
+    let bestShZL = topL.cz;
+    let bestShZR = topR.cz;
+    let bestDistToPref = Infinity;
+
+    const tryShoulderSlice = (gy: number, requireFullAcromion: boolean): void => {
+      const candY = yOfGy(grid, gy);
+      const blobs = extractHorizontalSliceBlobs(grid, gy);
+      const center = blobs
+        .filter((b) => b.minX <= pelvis[0] + 0.08 * H && b.maxX >= pelvis[0] - 0.08 * H)
+        .sort((a, b) => Math.abs(a.cx - pelvis[0]) - Math.abs(b.cx - pelvis[0]))[0];
+      if (!center) return;
+      const symExt = Math.min(center.maxX - pelvis[0], pelvis[0] - center.minX);
+      if (requireFullAcromion && symExt < minAcromionHalfW) return;
+      const innerBound = Math.min(minShOffsetX, Math.max(0.065 * H, symExt - 0.015 * H));
+      const rawAcromionX = Math.min(symExt - 0.028 * H, Math.max(torsoHalfW * 1.08, 0.125 * H));
+      const candOffsetX = clamp(rawAcromionX, innerBound, 0.145 * H);
+      const candZL = sampleBlobZNearX(center, pelvis[0] + candOffsetX, 0.5 * (center.cz + topL.cz));
+      const candZR = sampleBlobZNearX(center, pelvis[0] - candOffsetX, 0.5 * (center.cz + topR.cz));
+      const candL: Vec3 = [pelvis[0] + candOffsetX, candY, candZL];
+      const candR: Vec3 = [pelvis[0] - candOffsetX, candY, candZR];
+      if (
+        !isPointSupportedByGeometry(grid, candL, grid.voxelSize * 1.5) ||
+        !isPointSupportedByGeometry(grid, candR, grid.voxelSize * 1.5)
+      ) {
+        return;
+      }
+      const dist = Math.abs(candY - preferredShY);
+      if (dist < bestDistToPref) {
+        bestDistToPref = dist;
+        bestShY = candY;
+        bestShOffsetX = candOffsetX;
+        bestShZL = candZL;
+        bestShZR = candZR;
+      }
+    };
+
+    const hiShGy = gyForFrac(grid, (hiShY - grid.minY) / H);
+    const loShGy = gyForFrac(grid, (loShY - grid.minY) / H);
+    for (let gy = hiShGy; gy >= loShGy; gy--) {
+      tryShoulderSlice(gy, true);
+    }
+    if (!Number.isFinite(bestDistToPref)) {
+      // Fallback for narrow-shouldered / sloping silhouettes: search downward to just above armpit
+      const fallbackLoGy = gyForFrac(grid, (Math.min(loShY, Math.max(armpitTopY + 0.02 * H, neck[1] - 0.12 * H)) - grid.minY) / H);
+      for (let gy = hiShGy; gy >= fallbackLoGy; gy--) {
+        tryShoulderSlice(gy, false);
+      }
+    }
+
+    shoulderL = [pelvis[0] + bestShOffsetX, bestShY, bestShZL];
+    shoulderR = [pelvis[0] - bestShOffsetX, bestShY, bestShZR];
+
+    // Trim last ~18% of separated arm slices (hand/fingers) to locate wrist
     const wrIdxL = Math.min(sortedL.length - 1, Math.max(1, Math.floor(sortedL.length * 0.82)));
     const wrIdxR = Math.min(sortedR.length - 1, Math.max(1, Math.floor(sortedR.length * 0.82)));
-    const elIdxL = Math.max(0, Math.floor(wrIdxL * 0.48));
-    const elIdxR = Math.max(0, Math.floor(wrIdxR * 0.48));
-
     wristL = [sortedL[wrIdxL]!.cx, sortedL[wrIdxL]!.y, sortedL[wrIdxL]!.cz];
     wristR = [sortedR[wrIdxR]!.cx, sortedR[wrIdxR]!.y, sortedR[wrIdxR]!.cz];
-    elbowL = [sortedL[elIdxL]!.cx, sortedL[elIdxL]!.y, sortedL[elIdxL]!.cz];
-    elbowR = [sortedR[elIdxR]!.cx, sortedR[elIdxR]!.y, sortedR[elIdxR]!.cz];
+
+    // Interpolate elbow smoothly along [shoulder .. wrist] (~48.5%) projected onto the 3D arm trace
+    // so upperarm (L1) and forearm (L2) remain anatomically balanced even with low armpit separation!
+    const fitAPoseElbow = (
+      sh: Vec3,
+      wr: Vec3,
+      sorted: readonly { y: number; cx: number; cz: number; gap: number }[],
+    ): Vec3 => {
+      const midFrac = 0.485;
+      const ideal = v3Lerp(sh, wr, midFrac);
+      const targetY = ideal[1];
+      const top = sorted[0]!;
+      const bot = sorted[sorted.length - 1]!;
+      let traced: Vec3 = ideal;
+      if (targetY <= top.y && targetY >= bot.y) {
+        for (let i = 1; i < sorted.length; i++) {
+          const a = sorted[i - 1]!;
+          const b = sorted[i]!;
+          if (targetY <= a.y && targetY >= b.y) {
+            const denom = a.y - b.y;
+            const u = Math.abs(denom) > 1e-6 ? clamp((a.y - targetY) / denom, 0, 1) : 0;
+            traced = [a.cx + (b.cx - a.cx) * u, targetY, a.cz + (b.cz - a.cz) * u];
+            break;
+          }
+        }
+      } else {
+        const armVec = v3Sub(wr, sh);
+        const armLenSq = Math.max(1e-8, armVec[0] * armVec[0] + armVec[1] * armVec[1] + armVec[2] * armVec[2]);
+        const topPos: Vec3 = [top.cx, top.y, top.cz];
+        const tTop = clamp(
+          ((topPos[0] - sh[0]) * armVec[0] + (topPos[1] - sh[1]) * armVec[1] + (topPos[2] - sh[2]) * armVec[2]) / armLenSq,
+          0.15,
+          0.85,
+        );
+        const perpOffset = v3Sub(topPos, v3Lerp(sh, wr, tTop));
+        const scale = clamp(midFrac / Math.max(tTop, 0.25), 0.35, 0.85);
+        traced = v3Add(ideal, v3Scale(perpOffset, scale));
+      }
+      const armVec = v3Sub(wr, sh);
+      const armLenSq = Math.max(1e-8, armVec[0] * armVec[0] + armVec[1] * armVec[1] + armVec[2] * armVec[2]);
+      const tAlong = ((traced[0] - sh[0]) * armVec[0] + (traced[1] - sh[1]) * armVec[1] + (traced[2] - sh[2]) * armVec[2]) / armLenSq;
+      const tClamped = clamp(tAlong, 0.44, 0.54);
+      const perp = v3Sub(traced, v3Lerp(sh, wr, tAlong));
+      const candidate = v3Add(v3Lerp(sh, wr, tClamped), perp);
+      return isPointSupportedByGeometry(grid, candidate, grid.voxelSize * 2) ? candidate : ideal;
+    };
+
+    elbowL = fitAPoseElbow(shoulderL, wristL, sortedL);
+    elbowR = fitAPoseElbow(shoulderR, wristR, sortedR);
 
     armAngleDegLeft = (Math.atan2(shoulderL[1] - wristL[1], Math.max(1e-4, wristL[0] - shoulderL[0])) * 180) / Math.PI;
     armAngleDegRight = (Math.atan2(shoulderR[1] - wristR[1], Math.max(1e-4, shoulderR[0] - wristR[0])) * 180) / Math.PI;
@@ -1042,10 +1282,10 @@ export function preflightAndFitHumanoidPose(
       needsFineVoxelGrid = true;
     }
 
-    // Check arm angle band for A-pose (canonical 30–45°, allowable 18–68°)
+    // Check arm angle band for A-pose (canonical 30–45°, allowable 15–74° with strict 3D air-gap clearance)
     if (
-      armAngleDegLeft < 15 || armAngleDegLeft > 68 ||
-      armAngleDegRight < 15 || armAngleDegRight > 68
+      armAngleDegLeft < 15 || armAngleDegLeft > 74 ||
+      armAngleDegRight < 15 || armAngleDegRight > 74
     ) {
       reasonCodes.push("fused_arm_torso");
     } else if (botL.y < grid.minY + 0.30 * H || botR.y < grid.minY + 0.30 * H) {

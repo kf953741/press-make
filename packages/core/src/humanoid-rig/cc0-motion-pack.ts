@@ -587,7 +587,7 @@ const HEAVY_ATTACK_CLIP: MotionClipDefinition = {
     ]);
     const hipY = evalCurve1(p, [
       [0.0, -0.025],
-      [0.28, 0.01],
+      [0.28, -0.012], // athletic knee bend during overhead draw (both feet planted)
       [0.44, -0.085], // drop weight into impact
       [0.58, -0.075],
       [1.0, -0.025],

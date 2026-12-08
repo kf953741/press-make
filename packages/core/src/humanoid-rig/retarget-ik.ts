@@ -61,6 +61,13 @@ export interface BakedJointTrack {
   readonly translations?: Float32Array;
 }
 
+export interface CombatWristTargetCheck {
+  readonly frameIndex: number;
+  readonly side: "l" | "r";
+  /** Retargeted reachable target wrist position in canonical actor space (meters). */
+  readonly targetWorldPos: Vec3;
+}
+
 export interface BakedAnimationClip {
   readonly name: CanonicalClipName;
   readonly runtimeSlot: string;
@@ -74,6 +81,7 @@ export interface BakedAnimationClip {
   readonly tracks: readonly BakedJointTrack[];
   readonly maxFootPlantDriftMeters: number;
   readonly maxCombatWristErrorMeters: number;
+  readonly combatWristTargets?: readonly CombatWristTargetCheck[];
 }
 
 /**
@@ -251,31 +259,154 @@ export function solveTwoBoneChainLocalRotations(params: {
   return { upperLocalRot, lowerLocalRot, solvedEndWorldPos };
 }
 
+/**
+ * Retarget a canonical combat wrist target relative to the animated canonical source shoulder,
+ * scaled proportionally to the target character's arm reach and anchored at the target's animated shoulder.
+ */
+export function computeRetargetedArmWristTarget(params: {
+  readonly sourceSkeleton: FittedSkeleton;
+  readonly sourceShoulderWorldPos: Vec3;
+  readonly targetSkeleton: FittedSkeleton;
+  readonly targetShoulderPrePos: Vec3;
+  readonly side: "l" | "r";
+  readonly canonicalWristPosH: Vec3;
+}): Vec3 {
+  const lowerIdx = params.side === "l" ? CANONICAL_22_JOINT_INDEX.lowerarm_l : CANONICAL_22_JOINT_INDEX.lowerarm_r;
+  const handIdx = params.side === "l" ? CANONICAL_22_JOINT_INDEX.hand_l : CANONICAL_22_JOINT_INDEX.hand_r;
+  const Hs = params.sourceSkeleton.heightMeters;
+  const Ht = params.targetSkeleton.heightMeters;
+
+  const sourceArmLen =
+    v3Len(params.sourceSkeleton.joints[lowerIdx]!.localTranslation) +
+    v3Len(params.sourceSkeleton.joints[handIdx]!.localTranslation);
+  const targetArmLen =
+    v3Len(params.targetSkeleton.joints[lowerIdx]!.localTranslation) +
+    v3Len(params.targetSkeleton.joints[handIdx]!.localTranslation);
+
+  const sourceArmLenH = sourceArmLen / Math.max(1e-4, Hs);
+  const targetArmLenH = targetArmLen / Math.max(1e-4, Ht);
+  const reachRatio = clamp(targetArmLenH / Math.max(1e-4, sourceArmLenH), 0.50, 1.40);
+  const metricScale = (Ht / Math.max(1e-4, Hs)) * reachRatio;
+
+  const canonicalWristWorld: Vec3 = [
+    params.canonicalWristPosH[0] * Hs,
+    params.canonicalWristPosH[1] * Hs,
+    params.canonicalWristPosH[2] * Hs,
+  ];
+  const deltaSource = v3Sub(canonicalWristWorld, params.sourceShoulderWorldPos);
+  return v3Add(params.targetShoulderPrePos, v3Scale(deltaSource, metricScale));
+}
+
+/**
+ * Clamp a desired wrist world target smoothly inside the physical 2-bone arm reachable envelope
+ * around the post-clavicle animated shoulder position.
+ */
+export function clampPointToArmReachEnvelope(
+  shoulderWorldPos: Vec3,
+  desiredTargetWorldPos: Vec3,
+  L1: number,
+  L2: number,
+): Vec3 {
+  const safeL1 = Math.max(1e-4, L1);
+  const safeL2 = Math.max(1e-4, L2);
+  const reachMargin = 0.006 * Math.min(safeL1, safeL2);
+  const maxReach = Math.min((safeL1 + safeL2) * 0.985, safeL1 + safeL2 - reachMargin);
+  const minReach = Math.min(maxReach, Math.abs(safeL1 - safeL2) + 0.008 * Math.min(safeL1, safeL2));
+  const toTarget = v3Sub(desiredTargetWorldPos, shoulderWorldPos);
+  const dist = v3Len(toTarget);
+  const clampedDist = clamp(dist, minReach, maxReach);
+  if (dist <= 1e-6) {
+    return v3Add(shoulderWorldPos, [0, -clampedDist, 0]);
+  }
+  return v3Add(shoulderWorldPos, v3Scale(toTarget, clampedDist / dist));
+}
+
+/**
+ * Clamp hips Y smoothly downward whenever one or both feet are planted so each planted
+ * hip-to-ankle distance stays strictly inside physical 2-bone leg reach (`L1 + L2 - reachPadding`),
+ * accounting for hip yaw/rotation and lateral stance offset.
+ */
+export function clampHipHeightForPlantedFeet(
+  skeleton: FittedSkeleton,
+  hipsWorldRot: Quat,
+  hipPos: Vec3,
+  plantLeft: boolean,
+  plantRight: boolean,
+): Vec3 {
+  if (!plantLeft && !plantRight) return hipPos;
+  let maxAllowedHipY = hipPos[1];
+  const sides: Array<"l" | "r"> = [];
+  if (plantLeft) sides.push("l");
+  if (plantRight) sides.push("r");
+
+  for (const side of sides) {
+    const thighIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.thigh_l : CANONICAL_22_JOINT_INDEX.thigh_r;
+    const calfIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.calf_l : CANONICAL_22_JOINT_INDEX.calf_r;
+    const footIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.foot_l : CANONICAL_22_JOINT_INDEX.foot_r;
+    const thighJoint = skeleton.joints[thighIdx]!;
+    const calfJoint = skeleton.joints[calfIdx]!;
+    const footJoint = skeleton.joints[footIdx]!;
+
+    const L1 = Math.max(1e-4, v3Len(calfJoint.localTranslation));
+    const L2 = Math.max(1e-4, v3Len(footJoint.localTranslation));
+    // Strictly inside solveTwoBoneChainLocalRotations's maxDist (`L1 + L2 - 0.004 * min(L1, L2)`)
+    const legReachPadding = 0.008 * Math.min(L1, L2);
+    const maxLegReach = Math.max(1e-4, L1 + L2 - legReachPadding);
+
+    const rotOff = qRotateVec3(hipsWorldRot, thighJoint.localTranslation);
+    const anchor = footJoint.worldPos;
+    const dx = hipPos[0] + rotOff[0] - anchor[0];
+    const dz = hipPos[2] + rotOff[2] - anchor[2];
+    const horizSq = dx * dx + dz * dz;
+    const maxVert = horizSq < maxLegReach * maxLegReach
+      ? Math.sqrt(maxLegReach * maxLegReach - horizSq)
+      : 0;
+    const sideMaxHipY = anchor[1] + maxVert - rotOff[1];
+    if (sideMaxHipY < maxAllowedHipY) {
+      maxAllowedHipY = sideMaxHipY;
+    }
+  }
+  const clampedY = Math.max(0.10 * skeleton.heightMeters, maxAllowedHipY);
+  return clampedY < hipPos[1] ? [hipPos[0], clampedY, hipPos[2]] : hipPos;
+}
+
 function applyArmCombatIk(
+  sourceSkeleton: FittedSkeleton,
+  sourceShoulderWorldPos: Vec3,
   skeleton: FittedSkeleton,
   localRots: Quat[],
   hipsLocalPos: Vec3,
   side: "l" | "r",
   ik: CombatIkHandTarget,
-): number {
-  if (ik.weight <= 1e-4) return 0;
+): { readonly wristError: number; readonly targetWorld: Vec3 } {
   const clavIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.clavicle_l : CANONICAL_22_JOINT_INDEX.clavicle_r;
   const upperIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.upperarm_l : CANONICAL_22_JOINT_INDEX.upperarm_r;
   const lowerIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.lowerarm_l : CANONICAL_22_JOINT_INDEX.lowerarm_r;
   const handIdx = side === "l" ? CANONICAL_22_JOINT_INDEX.hand_l : CANONICAL_22_JOINT_INDEX.hand_r;
 
-  const H = skeleton.heightMeters;
-  const targetWorld: Vec3 = [ik.wristPosH[0] * H, ik.wristPosH[1] * H, ik.wristPosH[2] * H];
+  const fkPre = evaluateSkeletonFK(skeleton, localRots, hipsLocalPos);
+  const targetShoulderPrePos = fkPre.worldPos[upperIdx]!;
+  const desiredTargetPre = computeRetargetedArmWristTarget({
+    sourceSkeleton,
+    sourceShoulderWorldPos,
+    targetSkeleton: skeleton,
+    targetShoulderPrePos,
+    side,
+    canonicalWristPosH: ik.wristPosH,
+  });
+
+  if (ik.weight <= 1e-4) {
+    return { wristError: 0, targetWorld: desiredTargetPre };
+  }
 
   // 1. Optional clavicle assist rotating clavicle slightly toward elevated/forward combat targets
   const clavAssist = clamp(ik.clavicleAssist ?? 0.2, 0, 0.5);
   if (clavAssist > 1e-3) {
-    const fkPre = evaluateSkeletonFK(skeleton, localRots, hipsLocalPos);
     const clavPos = fkPre.worldPos[clavIdx]!;
     const spine2Rot = fkPre.worldRot[skeleton.joints[clavIdx]!.parentIndex]!;
     const clavRestWorld = qNormalize(qMul(spine2Rot, skeleton.joints[clavIdx]!.localRotation));
     const clavRestDir = v3Normalize(qRotateVec3(clavRestWorld, skeleton.joints[upperIdx]!.localTranslation));
-    const toTargetDir = v3Normalize(v3Sub(targetWorld, clavPos));
+    const toTargetDir = v3Normalize(v3Sub(desiredTargetPre, clavPos));
     const fullClavDelta = qFromTwoVectors(clavRestDir, toTargetDir);
     const partialClav = qSlerp(QUAT_IDENTITY, fullClavDelta, clavAssist * ik.weight);
     const clavWorldNew = qNormalize(qMul(partialClav, clavRestWorld));
@@ -283,13 +414,16 @@ function applyArmCombatIk(
     localRots[clavIdx] = clavLocal;
   }
 
-  // 2. Re-evaluate FK after clavicle assist to obtain exact shoulder world transform
+  // 2. Re-evaluate FK after clavicle assist to obtain exact shoulder world transform & clamp target into physical reach
   const fk = evaluateSkeletonFK(skeleton, localRots, hipsLocalPos);
   const clavWorldRot = fk.worldRot[clavIdx]!;
   const shoulderWorldPos = fk.worldPos[upperIdx]!;
   const upperJoint = skeleton.joints[upperIdx]!;
   const lowerJoint = skeleton.joints[lowerIdx]!;
   const handJoint = skeleton.joints[handIdx]!;
+  const L1 = v3Len(lowerJoint.localTranslation);
+  const L2 = v3Len(handJoint.localTranslation);
+  const targetWorld = clampPointToArmReachEnvelope(shoulderWorldPos, desiredTargetPre, L1, L2);
 
   const sol = solveTwoBoneChainLocalRotations({
     parentWorldRot: clavWorldRot,
@@ -301,7 +435,7 @@ function applyArmCombatIk(
     targetWorldPos: targetWorld,
     poleWorldDir: ik.poleDir,
     upperAnatomicalBasis: upperJoint.anatomicalBasis,
-    maxUpperSwingRad: 2.35, // allow full overhead slash & guard while staying non-singular
+    maxUpperSwingRad: 2.85, // allow full overhead uppercut & slash from steep A-poses while staying non-singular
   });
 
   localRots[upperIdx] = ik.weight >= 0.999 ? sol.upperLocalRot : qSlerp(localRots[upperIdx]!, sol.upperLocalRot, ik.weight);
@@ -323,12 +457,14 @@ function applyArmCombatIk(
     const wristDelta = qFromAxisAngle(rollAxisLocal, clamp(ik.wristRollRad, -1.45, 1.45) * ik.weight);
     localRots[handIdx] = qNormalize(qMul(localRots[handIdx]!, wristDelta));
   }
-  if (ik.weight >= 0.999) return v3Dist(sol.solvedEndWorldPos, targetWorld);
+  if (ik.weight >= 0.999) {
+    return { wristError: v3Dist(sol.solvedEndWorldPos, targetWorld), targetWorld };
+  }
   const upperWorld = qMul(clavWorldRot, localRots[upperIdx]!);
   const lowerWorld = qMul(upperWorld, localRots[lowerIdx]!);
   const elbow = v3Add(shoulderWorldPos, qRotateVec3(upperWorld, lowerJoint.localTranslation));
   const wrist = v3Add(elbow, qRotateVec3(lowerWorld, handJoint.localTranslation));
-  return v3Dist(wrist, targetWorld);
+  return { wristError: v3Dist(wrist, targetWorld), targetWorld };
 }
 
 function applyPlantedFootIk(
@@ -396,6 +532,8 @@ export function retargetAndBakeMotionPack(
   const hipScale = targetSkeleton.hipHeightMeters / Math.max(1e-4, sourceSkeleton.hipHeightMeters);
   const targetH = targetSkeleton.heightMeters;
   const targetHipsRestPos = targetSkeleton.joints[0]!.localTranslation;
+  const sourceH = sourceSkeleton.heightMeters;
+  const sourceHipsRestPos = sourceSkeleton.joints[0]!.localTranslation;
 
   const bakedClips: BakedAnimationClip[] = [];
 
@@ -405,6 +543,7 @@ export function retargetAndBakeMotionPack(
     const frameCount = times.length;
     const rotBuffers = Array.from({ length: jointCount }, () => new Float32Array(frameCount * 4));
     const hipsTransBuffer = new Float32Array(frameCount * 3);
+    const combatWristTargets: CombatWristTargetCheck[] = [];
     let maxFootPlantDriftMeters = 0;
     let maxCombatWristErrorMeters = 0;
 
@@ -415,11 +554,13 @@ export function retargetAndBakeMotionPack(
       const frame = clip.sampleFrame(sampleTime, clip.durationSec);
 
       // 1. Retarget base rotations from canonical source skeleton into target bind space
+      const sourceLocalRots: Quat[] = new Array<Quat>(jointCount);
       const localRots: Quat[] = new Array<Quat>(jointCount);
       for (let j = 0; j < jointCount; j++) {
         const sJoint = sourceSkeleton.joints[j]!;
         const tJoint = targetSkeleton.joints[j]!;
         const sourceAnimLocal = frame.jointRotations[sJoint.name] ?? sJoint.localRotation;
+        sourceLocalRots[j] = sourceAnimLocal;
         localRots[j] = retargetLocalRotation(
           sJoint.localRotation,
           sourceAnimLocal,
@@ -430,15 +571,22 @@ export function retargetAndBakeMotionPack(
       }
 
       // 2. Scale source hip displacement `d_t = k * d_s` (stripping planar XZ drift on locomotion loops)
-      const dx = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[0] * sourceSkeleton.heightMeters * hipScale;
-      const dy = frame.hipOffsetH[1] * sourceSkeleton.heightMeters * hipScale;
-      const dz = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[2] * sourceSkeleton.heightMeters * hipScale;
-      // Keep hip height above floor (`>= 0.10 H`) even on KO collapse
-      const hipPos: Vec3 = [
+      const dx = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[0] * sourceH * hipScale;
+      const dy = frame.hipOffsetH[1] * sourceH * hipScale;
+      const dz = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[2] * sourceH * hipScale;
+      // Keep hip height above floor (`>= 0.10 H`) and within physical planted-foot reach BEFORE arm/head/foot IK!
+      const rawHipPos: Vec3 = [
         targetHipsRestPos[0] + dx,
         Math.max(0.10 * targetH, targetHipsRestPos[1] + dy),
         targetHipsRestPos[2] + dz,
       ];
+      const hipPos = clampHipHeightForPlantedFeet(
+        targetSkeleton,
+        localRots[0]!,
+        rawHipPos,
+        frame.plantLeftFoot,
+        frame.plantRightFoot,
+      );
 
       // 3. Optional model-space head aim track (world-frame retargeting)
       if (frame.headWorldAim) {
@@ -453,17 +601,56 @@ export function retargetAndBakeMotionPack(
         );
       }
 
-      // 4. Solve character-space 2-bone combat IK for hands (guard / light / heavy / special / idle / walk / run / jump / hit)
-      if (frame.leftHandIk) {
-        applyArmCombatIk(targetSkeleton, localRots, hipPos, "l", frame.leftHandIk);
-      }
-      if (frame.rightHandIk) {
-        const wristError = applyArmCombatIk(targetSkeleton, localRots, hipPos, "r", frame.rightHandIk);
-        const contactStart = (clip.markers?.startupTicks ?? 0) / 60;
-        const contactEnd = ((clip.markers?.startupTicks ?? 0) + (clip.markers?.activeTicks ?? 0)) / 60;
-        const contact = clip.name === "guard" ||
-          (clip.name.endsWith("_attack") && sampleTime >= contactStart - 1e-6 && sampleTime < contactEnd - 1e-6);
-        if (contact) maxCombatWristErrorMeters = Math.max(maxCombatWristErrorMeters, wristError);
+      // 4. Solve character-space shoulder-relative 2-bone combat IK for hands
+      let contactTargetWorldR: Vec3 | null = null;
+      if (frame.leftHandIk || frame.rightHandIk) {
+        const sDx = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[0] * sourceH;
+        const sDy = frame.hipOffsetH[1] * sourceH;
+        const sDz = clip.inPlace && clip.loop ? 0 : frame.hipOffsetH[2] * sourceH;
+        const rawSourceHipPos: Vec3 = [
+          sourceHipsRestPos[0] + sDx,
+          Math.max(0.10 * sourceH, sourceHipsRestPos[1] + sDy),
+          sourceHipsRestPos[2] + sDz,
+        ];
+        const sourceHipPos = clampHipHeightForPlantedFeet(
+          sourceSkeleton,
+          sourceLocalRots[0]!,
+          rawSourceHipPos,
+          frame.plantLeftFoot,
+          frame.plantRightFoot,
+        );
+        const sourceFk = evaluateSkeletonFK(sourceSkeleton, sourceLocalRots, sourceHipPos);
+        if (frame.leftHandIk) {
+          applyArmCombatIk(
+            sourceSkeleton,
+            sourceFk.worldPos[CANONICAL_22_JOINT_INDEX.upperarm_l]!,
+            targetSkeleton,
+            localRots,
+            hipPos,
+            "l",
+            frame.leftHandIk,
+          );
+        }
+        if (frame.rightHandIk) {
+          const rightRes = applyArmCombatIk(
+            sourceSkeleton,
+            sourceFk.worldPos[CANONICAL_22_JOINT_INDEX.upperarm_r]!,
+            targetSkeleton,
+            localRots,
+            hipPos,
+            "r",
+            frame.rightHandIk,
+          );
+          const contactStart = (clip.markers?.startupTicks ?? 0) / 60;
+          const contactEnd = ((clip.markers?.startupTicks ?? 0) + (clip.markers?.activeTicks ?? 0)) / 60;
+          const contact = clip.name === "guard" ||
+            (clip.name.endsWith("_attack") && sampleTime >= contactStart - 1e-6 && sampleTime < contactEnd - 1e-6);
+          if (contact) {
+            contactTargetWorldR = rightRes.targetWorld;
+            combatWristTargets.push({ frameIndex: f, side: "r", targetWorldPos: rightRes.targetWorld });
+            maxCombatWristErrorMeters = Math.max(maxCombatWristErrorMeters, rightRes.wristError);
+          }
+        }
       }
 
       // 5. Solve planted support feet via 2-bone leg IK so feet stay anchored (`<= 2 cm` drift on 1.75m fixture!)
@@ -477,10 +664,12 @@ export function retargetAndBakeMotionPack(
       }
 
       // 6. Store normalized quaternions with strict hemisphere sign continuity (`dot(q_prev, q) >= 0`)
-      hipsTransBuffer[f * 3] = hipPos[0];
-      hipsTransBuffer[f * 3 + 1] = hipPos[1];
-      hipsTransBuffer[f * 3 + 2] = hipPos[2];
+      const qHipPos: Vec3 = [Math.fround(hipPos[0]), Math.fround(hipPos[1]), Math.fround(hipPos[2])];
+      hipsTransBuffer[f * 3] = qHipPos[0];
+      hipsTransBuffer[f * 3 + 1] = qHipPos[1];
+      hipsTransBuffer[f * 3 + 2] = qHipPos[2];
 
+      const quantizedRots: Quat[] = new Array<Quat>(jointCount);
       for (let j = 0; j < jointCount; j++) {
         const buf = rotBuffers[j]!;
         const normalized = qNormalize(localRots[j]!);
@@ -493,6 +682,30 @@ export function retargetAndBakeMotionPack(
         buf[f * 4 + 1] = q[1];
         buf[f * 4 + 2] = q[2];
         buf[f * 4 + 3] = q[3];
+        quantizedRots[j] = q;
+      }
+
+      // Verify exact post-quantization FK residuals against the retargeted wrist target and planted ankle anchors
+      if (contactTargetWorldR || frame.plantLeftFoot || frame.plantRightFoot) {
+        const fkBaked = evaluateSkeletonFK(targetSkeleton, quantizedRots, qHipPos);
+        if (contactTargetWorldR) {
+          const bakedWristErr = v3Dist(fkBaked.worldPos[CANONICAL_22_JOINT_INDEX.hand_r]!, contactTargetWorldR);
+          if (bakedWristErr > maxCombatWristErrorMeters) maxCombatWristErrorMeters = bakedWristErr;
+        }
+        if (frame.plantLeftFoot) {
+          const bakedDriftL = v3Dist(
+            fkBaked.worldPos[CANONICAL_22_JOINT_INDEX.foot_l]!,
+            targetSkeleton.joints[CANONICAL_22_JOINT_INDEX.foot_l]!.worldPos,
+          );
+          if (bakedDriftL > maxFootPlantDriftMeters) maxFootPlantDriftMeters = bakedDriftL;
+        }
+        if (frame.plantRightFoot) {
+          const bakedDriftR = v3Dist(
+            fkBaked.worldPos[CANONICAL_22_JOINT_INDEX.foot_r]!,
+            targetSkeleton.joints[CANONICAL_22_JOINT_INDEX.foot_r]!.worldPos,
+          );
+          if (bakedDriftR > maxFootPlantDriftMeters) maxFootPlantDriftMeters = bakedDriftR;
+        }
       }
     }
 
@@ -528,6 +741,7 @@ export function retargetAndBakeMotionPack(
       tracks,
       maxFootPlantDriftMeters,
       maxCombatWristErrorMeters,
+      ...(combatWristTargets.length > 0 ? { combatWristTargets } : {}),
     });
   }
 

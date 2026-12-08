@@ -24,9 +24,10 @@ import { DRACO_EXTENSION, inspectGlbBufferAsync } from "../glb.js";
 import { MESHOPT_EXTENSIONS } from "../gltf-accessors.js";
 import { CC0_PACK_REFERENCE_HEIGHT } from "./cc0-motion-pack.js";
 import type { AnalyzedActorGeometry } from "./glb-geometry.js";
-import { computeInverseBindMatrix, MAT4_IDENTITY, m4Mul } from "./math.js";
+import { computeInverseBindMatrix, MAT4_IDENTITY, m4Mul, v3Dist } from "./math.js";
 import { evaluateSkeletonFK, type BakedAnimationClip } from "./retarget-ik.js";
 import {
+  CANONICAL_22_JOINT_INDEX,
   CANONICAL_22_JOINTS,
   CANONICAL_COMBAT_CLIP_MAP,
   CANONICAL_SOCKET_NODES,
@@ -37,6 +38,8 @@ import {
   type FittedSkeleton,
   type LocalRigReasonCode,
   type Mat4,
+  type Quat,
+  type Vec3,
 } from "./types.js";
 
 export interface BakeRiggedGlbOutcome {
@@ -99,6 +102,43 @@ export async function bakeAndVerifyRiggedGlb(params: {
       warnings: [`Clip ${badContact.name} missed its combat wrist target by ${badContact.maxCombatWristErrorMeters.toFixed(4)} m.`],
       maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
     };
+  }
+  // Independently verify every baked combat contact frame's FK wrist position against its retargeted reachable target!
+  for (const clip of bakedClips) {
+    if (!clip.combatWristTargets || clip.combatWristTargets.length === 0) continue;
+    for (const check of clip.combatWristTargets) {
+      const f = check.frameIndex;
+      if (f < 0 || f >= clip.times.length) {
+        return {
+          ok: false, reasonCodes: ["clip_validation_failed"],
+          warnings: [`Clip ${clip.name} has out-of-range combat wrist check frame ${f}.`],
+          maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
+        };
+      }
+      const frameRots: Quat[] = skeleton.joints.map((j) => j.localRotation);
+      let frameHipPos: Vec3 = skeleton.joints[0]!.localTranslation;
+      for (const tr of clip.tracks) {
+        frameRots[tr.jointIndex] = [
+          tr.rotations[f * 4]!,
+          tr.rotations[f * 4 + 1]!,
+          tr.rotations[f * 4 + 2]!,
+          tr.rotations[f * 4 + 3]!,
+        ];
+        if (tr.jointIndex === 0 && tr.translations) {
+          frameHipPos = [tr.translations[f * 3]!, tr.translations[f * 3 + 1]!, tr.translations[f * 3 + 2]!];
+        }
+      }
+      const fk = evaluateSkeletonFK(skeleton, frameRots, frameHipPos);
+      const handIdx = check.side === "l" ? CANONICAL_22_JOINT_INDEX.hand_l : CANONICAL_22_JOINT_INDEX.hand_r;
+      const err = v3Dist(fk.worldPos[handIdx]!, check.targetWorldPos);
+      if (!Number.isFinite(err) || err > maxWristError) {
+        return {
+          ok: false, reasonCodes: ["clip_validation_failed"],
+          warnings: [`Clip ${clip.name} frame ${f} missed its retargeted combat wrist target by ${err.toFixed(4)} m.`],
+          maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
+        };
+      }
+    }
   }
 
   // 1. Compute exact rest joint world transforms & exact IBMs (`IBM_j = inv(M_j^0) * M_m^0`, with M_m^0 = I)
