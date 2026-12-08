@@ -1458,6 +1458,7 @@ export async function collectViewportQuality(options: {
         ...(options.screenshotRef ? { screenshotRef: options.screenshotRef } : {}),
         ...(effectiveInjectedSafeArea ? { injectedSafeAreaInsets: effectiveInjectedSafeArea } : {}),
         ...(profile.mobileControlProfile ? { mobileControlProfile: profile.mobileControlProfile, enforceMobileErgonomics: true } : {}),
+        ...(profile.uiCraftProfile ? { uiCraftProfile: profile.uiCraftProfile } : {}),
         ...(options.gameplayTouchProbe ? { gameplayTouchProbe: options.gameplayTouchProbe } : {}),
         pureCanvasSamples,
         ...(runtime.sceneAudit ? { sceneAudit: coerceSceneAuditReport(runtime.sceneAudit)! } : {}),

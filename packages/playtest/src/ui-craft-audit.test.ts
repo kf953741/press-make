@@ -233,6 +233,83 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
     const codes = (report?.findings ?? []).map((f) => f.code);
     expect(codes).toContain("MOBILE_BUTTON_CAP_EXCEEDED");
     expect(codes).toContain("MOBILE_DUAL_PADS_IN_PORTRAIT");
+    expect(report?.findings?.find((f) => f.code === "MOBILE_BUTTON_CAP_EXCEEDED")?.severity).toBe("blocking");
+
+    // Legacy untagged templates (5 buttons or 2+2 portrait dual pads) warn without breaking backward compatibility
+    const fiveLegacyButtons = Array.from({ length: 5 }, (_, i) => ({
+      tagName: "BUTTON",
+      id: `legacy-btn-${i}`,
+      text: `B${i}`,
+      attrs: { "data-pm-control": `legacy-${i}` },
+      rect: { left: 16 + i * 58, top: 720, width: 48, height: 48 },
+      style: { touchAction: "none" },
+    }));
+    const legacyFiveReport = evaluateUiLayoutAudit(
+      runMockDom({
+        width: 390,
+        height: 844,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        elements: fiveLegacyButtons,
+      }),
+      {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 45,
+        artifactDigestHex: DIGEST,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      },
+    );
+    expect(legacyFiveReport?.passed).toBe(true);
+    expect(legacyFiveReport?.findings).toContainEqual(
+      expect.objectContaining({ code: "MOBILE_BUTTON_CAP_EXCEEDED", severity: "warning" }),
+    );
+
+    const legacyDualPadElements = [
+      { tagName: "BUTTON", id: "left-a", text: "L1", attrs: { "data-pm-control": "left-a" }, rect: { left: 16, top: 710, width: 48, height: 48 }, style: { touchAction: "none" } },
+      { tagName: "BUTTON", id: "left-b", text: "L2", attrs: { "data-pm-control": "left-b" }, rect: { left: 74, top: 710, width: 48, height: 48 }, style: { touchAction: "none" } },
+      { tagName: "BUTTON", id: "right-a", text: "R1", attrs: { "data-pm-control": "right-a" }, rect: { left: 264, top: 710, width: 48, height: 48 }, style: { touchAction: "none" } },
+      { tagName: "BUTTON", id: "right-b", text: "R2", attrs: { "data-pm-control": "right-b" }, rect: { left: 322, top: 710, width: 48, height: 48 }, style: { touchAction: "none" } },
+    ];
+    const legacyDualRaw = runMockDom({
+      width: 390,
+      height: 844,
+      injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+      elements: legacyDualPadElements,
+    });
+    const legacyDualReport = evaluateUiLayoutAudit(legacyDualRaw, {
+      viewport: "mobile",
+      phase: "playing",
+      tick: 45,
+      artifactDigestHex: DIGEST,
+      injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+    });
+    expect(legacyDualReport?.passed).toBe(true);
+    expect(legacyDualReport?.findings).toContainEqual(
+      expect.objectContaining({ code: "MOBILE_DUAL_PADS_IN_PORTRAIT", severity: "warning" }),
+    );
+
+    // Modern/opted-in profiles (`mobileControlProfile` or `uiCraftProfile`) strictly BLOCK portrait dual pads and button caps!
+    for (const optIn of [
+      { mobileControlProfile: { paradigm: "one-thumb-gesture" as const, isFighting: true } },
+      { uiCraftProfile: "fighting-ui-v1" as const },
+    ]) {
+      const strictReport = evaluateUiLayoutAudit(legacyDualRaw, {
+        viewport: "mobile",
+        phase: "playing",
+        tick: 45,
+        artifactDigestHex: DIGEST,
+        injectedSafeAreaInsets: UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets,
+        ...optIn,
+      });
+      expect(strictReport?.passed).toBe(false);
+      expect(strictReport?.dimensions?.touchErgonomics).toBe("failed");
+      expect(strictReport?.findings).toContainEqual(
+        expect.objectContaining({ code: "MOBILE_DUAL_PADS_IN_PORTRAIT", severity: "blocking" }),
+      );
+      expect(strictReport?.findings).toContainEqual(
+        expect.objectContaining({ code: "MOBILE_BUTTON_CAP_EXCEEDED", severity: "blocking" }),
+      );
+    }
   });
 
   it("passes 390x844 portrait with 0 buttons + valid declared one-thumb-gesture zone + real touch probe verification", () => {

@@ -365,37 +365,57 @@ export async function runMobileGestureProbe(
   const end = spec.to ? await locate(spec.to, view, driver) : start;
   const startedAt = performance.now();
 
-  await driver.send("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [{ ...start, id: 1 }],
-  });
-
-  try {
-    if (spec.gestureType === "hold") {
-      await driver.pause(Math.min(1500, Math.max(160, spec.holdMs ?? 180)));
-    } else if (spec.gestureType === "swipe" || spec.gestureType === "cancel") {
-      const steps = Math.max(2, Math.min(32, Math.round(spec.steps ?? 8)));
-      const durationMs = Math.min(800, Math.max(32, Math.round(spec.durationMs ?? 140)));
-      const stepPause = Math.max(4, Math.round(durationMs / steps));
-      for (let i = 1; i <= steps; i++) {
-        const pos = {
-          x: start.x + ((end.x - start.x) * i) / steps,
-          y: start.y + ((end.y - start.y) * i) / steps,
-        };
-        await driver.send("Input.dispatchTouchEvent", {
-          type: "touchMove",
-          touchPoints: [{ ...pos, id: 1 }],
-        });
-        await driver.pause(stepPause);
-      }
-    } else if (spec.holdMs && spec.holdMs > 0) {
-      await driver.pause(spec.holdMs);
-    }
-  } finally {
+  const isQuickTap = spec.gestureType === "tap" && !(spec.holdMs && spec.holdMs > 0);
+  if (isQuickTap) {
+    // Pipeline touchStart + touchEnd with a deterministic 16ms CDP event delta so slow
+    // browser IPC or main-thread stalls cannot cross the 160ms hold threshold and
+    // reclassify a native tap as a hold.
+    const timestamp = Date.now() / 1000;
+    await Promise.all([
+      driver.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        timestamp,
+        touchPoints: [{ ...start, id: 1 }],
+      }),
+      driver.send("Input.dispatchTouchEvent", {
+        type: "touchEnd",
+        timestamp: timestamp + 0.016,
+        touchPoints: [],
+      }),
+    ]);
+  } else {
     await driver.send("Input.dispatchTouchEvent", {
-      type: spec.gestureType === "cancel" ? "touchCancel" : "touchEnd",
-      touchPoints: [],
+      type: "touchStart",
+      touchPoints: [{ ...start, id: 1 }],
     });
+
+    try {
+      if (spec.gestureType === "hold") {
+        await driver.pause(Math.min(1500, Math.max(160, spec.holdMs ?? 200)));
+      } else if (spec.gestureType === "swipe" || spec.gestureType === "cancel") {
+        const steps = Math.max(2, Math.min(32, Math.round(spec.steps ?? 8)));
+        const durationMs = Math.min(800, Math.max(32, Math.round(spec.durationMs ?? 140)));
+        const stepPause = Math.max(4, Math.round(durationMs / steps));
+        for (let i = 1; i <= steps; i++) {
+          const pos = {
+            x: start.x + ((end.x - start.x) * i) / steps,
+            y: start.y + ((end.y - start.y) * i) / steps,
+          };
+          await driver.send("Input.dispatchTouchEvent", {
+            type: "touchMove",
+            touchPoints: [{ ...pos, id: 1 }],
+          });
+          await driver.pause(stepPause);
+        }
+      } else if (spec.holdMs && spec.holdMs > 0) {
+        await driver.pause(spec.holdMs);
+      }
+    } finally {
+      await driver.send("Input.dispatchTouchEvent", {
+        type: spec.gestureType === "cancel" ? "touchCancel" : "touchEnd",
+        touchPoints: [],
+      });
+    }
   }
 
   await driver.pause(60);

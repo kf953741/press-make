@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encodePngRgba, MediaJobJournal, readGlbDocument } from "@pressmake/core";
-import { buildAnimatedSkinnedHumanoidGlb } from "../../core/dist/humanoid-glb.fixture.js";
+import { buildAnimatedSkinnedHumanoidGlb } from "@pressmake/core/test-fixtures";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   DEFAULT_MESHY_BASE_URL,

@@ -6,6 +6,7 @@ import {
   type SceneAuditViewportReport,
   type UiAuditDimensionStatus,
   type UiAuditIssueCode,
+  type UiCraftProfile,
   type UiLayoutAuditDimensions,
   type UiLayoutAuditIssue,
   type ViewportId,
@@ -241,6 +242,8 @@ export interface UiLayoutAuditPolicyOptions {
   readonly enforceMobileErgonomics?: boolean;
   /** Optional mobile control profile for paradigm-aware ergonomics validation. */
   readonly mobileControlProfile?: MobileControlProfile;
+  /** Optional UI craft profile (`"fighting-ui-v1"` enables strict mobile ergonomics; `"advisory"` stays non-blocking). */
+  readonly uiCraftProfile?: UiCraftProfile;
   /** Trusted native touch contact that produced a same-tick gameplay differential. */
   readonly gameplayTouchProbe?: { readonly x: number; readonly y: number; readonly gameplayTarget: boolean };
   readonly maxFixHints?: number;
@@ -1221,23 +1224,31 @@ export function evaluateUiLayoutAudit(
   if (isMobileVp && parsedRaw?.probeDetected) {
     const isPortrait = viewport === "mobile";
     const profile = options.mobileControlProfile;
-    const strictErgonomics = Boolean(options.enforceMobileErgonomics || profile);
+    const strictErgonomics = Boolean(
+      options.enforceMobileErgonomics ||
+      profile ||
+      (options.uiCraftProfile && options.uiCraftProfile !== "advisory"),
+    );
     const isFighting = Boolean(
       profile?.isFighting ||
       profile?.paradigm === "one-thumb-gesture" ||
-      profile?.paradigm === "split-gesture-fighter",
+      profile?.paradigm === "split-gesture-fighter" ||
+      options.uiCraftProfile === "fighting-ui-v1",
     );
 
     const policyCap = isPortrait ? (strictErgonomics ? (isFighting ? 1 : 2) : 4)
       : (strictErgonomics ? (isFighting ? 2 : 3) : 5);
     const profileCap = isPortrait ? profile?.maxConcurrentButtonsPortrait : profile?.maxConcurrentButtonsLandscape;
     const maxButtons = Math.min(policyCap, profile?.paradigm === "direct-manipulation" ? 0 : profileCap ?? policyCap);
+    // Preserve backward compatibility for frozen untagged legacy templates (5-6 buttons warn; >6 sprawl blocks).
+    const legacyBlockingButtonCap = 6;
 
     if (gameplayTouchControls.length > maxButtons) {
+      const blockingCapExceeded = strictErgonomics || gameplayTouchControls.length > legacyBlockingButtonCap;
       findings.push({
         ...baseIssueFields,
         code: "MOBILE_BUTTON_CAP_EXCEEDED",
-        severity: layoutStable ? "blocking" : "warning",
+        severity: blockingCapExceeded && layoutStable ? "blocking" : "warning",
         confidence: "confirmed",
         target: `${viewport}-gameplay-buttons`,
         rectCss: safeRectCss,
@@ -1247,7 +1258,7 @@ export function evaluateUiLayoutAudit(
       });
     }
 
-    // Ban dual persistent gameplay pads in Portrait
+    // Ban dual persistent gameplay pads in Portrait (blocking for modern/strict profiles; advisory warning for untagged legacy templates)
     if (isPortrait && gameplayTouchControls.length >= 2 && safeRectCss[2] > 0) {
       const midX = safeRectCss[0] + safeRectCss[2] * 0.5;
       const leftPad = gameplayTouchControls.filter((c) => c.rectCss[0] + c.rectCss[2] * 0.5 < midX - 24);
@@ -1259,7 +1270,7 @@ export function evaluateUiLayoutAudit(
         findings.push({
           ...baseIssueFields,
           code: "MOBILE_DUAL_PADS_IN_PORTRAIT",
-          severity: layoutStable ? "blocking" : "warning",
+          severity: strictErgonomics && layoutStable ? "blocking" : "warning",
           confidence: "confirmed",
           target: "portrait-dual-pads",
           rectCss: safeRectCss,

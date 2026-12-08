@@ -67,7 +67,17 @@ describe("Browser-bound game UI evidence", () => {
     };
     for (const [view, paradigm] of [[MOBILE_PORTRAIT_VIEWPORT_PRESET, "one-thumb-gesture"], [MOBILE_LANDSCAPE_VIEWPORT_PRESET, "split-gesture-fighter"]] as const) {
       await page.setViewportSize({ width: view.width, height: view.height });
-      await page.waitForFunction(expected => document.querySelector("[data-pm-mobile-paradigm]")?.getAttribute("data-pm-mobile-paradigm") === expected, paradigm);
+      await page.waitForFunction(
+        ({ expected, width, height }) => {
+          const el = document.querySelector("[data-pm-mobile-paradigm]");
+          const rect = el?.getBoundingClientRect();
+          return el?.getAttribute("data-pm-mobile-paradigm") === expected &&
+            Math.round(rect?.width ?? 0) === width &&
+            Math.round(rect?.height ?? 0) === height;
+        },
+        { expected: paradigm, width: view.width, height: view.height },
+      );
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       const gesture = await findDeclaredMobileGesture(view, driver);
       expect(gesture?.gestureType).toBe("tap");
       await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);

@@ -16,8 +16,10 @@ import {
   LOCAL_RIG_DIAGNOSTIC_FUSED_ZH,
   type ActorContractFile,
 } from "@pressmake/core";
-import { buildAnimatedSkinnedHumanoidGlb } from "../../../core/src/humanoid-glb.fixture.js";
-import { buildStaticHumanoidGlb } from "../../../core/src/humanoid-rig/test-fixtures.js";
+import {
+  buildAnimatedSkinnedHumanoidGlb,
+  buildStaticHumanoidGlb,
+} from "@pressmake/core/test-fixtures";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { adaptLocalModelForSlotIfNeeded } from "./asset-ops.js";
 
