@@ -1,5 +1,6 @@
 import {
   collectUiCraftFindings,
+  hasCompleteFightingUiCraftFrames,
   resolveCanonicalUiCraftReport,
   type UiCraftFindingCode,
 } from "@pressmake/protocol";
@@ -34,7 +35,7 @@ export interface RevisionEvidenceSummary {
 }
 
 function summarizeUiCraftForEvidence(
-  evidence: RevisionEvidenceResponse["evidence"] | undefined,
+  evidence: RevisionEvidenceResponse["evidence"],
 ): {
   status: NonNullable<RevisionEvidenceSummary["uiCraftStatus"]>;
   blocking: boolean;
@@ -42,21 +43,37 @@ function summarizeUiCraftForEvidence(
   gapLabels: string[];
   findings: string[];
 } | undefined {
-  const uiCraft = resolveCanonicalUiCraftReport(evidence, {
-    expectedArtifactDigestHex: evidence?.artifactDigestHex,
-  });
+  const uiCraft = resolveCanonicalUiCraftReport(evidence);
+  if (uiCraft === null) {
+    return {
+      status: "missing",
+      blocking: true,
+      noticeZh: "游戏界面未核验",
+      gapLabels: ["界面工艺检查报告不一致"],
+      findings: [],
+    };
+  }
   if (!uiCraft) return undefined;
   const allFindings = collectUiCraftFindings(uiCraft);
   const blockingFindings = allFindings.filter((f) => f.severity === "blocking");
-  const isMissing = uiCraft.status !== "measured";
+  const strictFighting = uiCraft.profile === "fighting-ui-v1";
+  const isMissing = uiCraft.status !== "measured" || (
+    strictFighting && uiCraft.verdict === "pass" && (
+      uiCraft.artifactDigestHex !== evidence.artifactDigestHex ||
+      !hasCompleteFightingUiCraftFrames(uiCraft, evidence.environments.map((env) => env.viewportId), {
+        seed: evidence.seed,
+        startSceneId: evidence.startSceneId,
+      })
+    )
+  );
   const blocking =
     uiCraft.verdict === "fix_first" ||
-    (uiCraft.profile === "fighting-ui-v1" && isMissing) ||
+    (strictFighting && (isMissing || uiCraft.verdict !== "pass")) ||
     blockingFindings.some((f) => f.confidence === "confirmed");
   const status: NonNullable<RevisionEvidenceSummary["uiCraftStatus"]> =
-    isMissing && (uiCraft.verdict === "fix_first" || uiCraft.profile === "fighting-ui-v1")
+    isMissing && blocking
       ? "missing"
-      : uiCraft.verdict === "fix_first" || blocking
+      : blocking
         ? "fix_first"
         : uiCraft.verdict === "pass"
           ? "pass"
@@ -90,7 +107,7 @@ export function summarizeRevisionEvidence(evidence: RevisionEvidenceResponse["ev
       }
     : {};
   if (evidence.verificationLevel === "boot_smoke_only") {
-    return { label: "只验证了能启动", qualityGaps: [], ...uiCraftExtra };
+    return { label: "只验证了能启动", qualityGaps: uiCraft?.gapLabels ?? [], ...uiCraftExtra };
   }
   if (evidence.verificationLevel !== "gameplay_verified") {
     return {

@@ -178,6 +178,35 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
     ).toEqual(report);
   });
 
+  it("reads historical JSON and compares report copies using their persisted fields", () => {
+    const legacy = makeCompleteUiCraftReport(["desktop"], { artifactDigestHex: undefined });
+    const artifactDigestHex = DIGEST;
+    const nested = { ...legacy, noticeZh: undefined };
+    expect(resolveCanonicalUiCraftReport({
+      artifactDigestHex,
+      uiCraft: legacy,
+      visualAssessment: { artifactDigestHex, uiCraft: nested },
+    })).toBe(nested);
+
+    const historical = makeBaseEvidence(makeFightingProfile(["desktop"]), { uiCraft: legacy });
+    const parsed = PlaytestEvidenceSchema.parse(JSON.parse(JSON.stringify(historical)));
+    expect(parsed.uiLayoutAudit).toBeUndefined();
+    expect(resolveCanonicalUiCraftReport(parsed)).toEqual(legacy);
+
+    expect(resolveCanonicalUiCraftReport({
+      artifactDigestHex,
+      uiCraft: legacy,
+      visualAssessment: { artifactDigestHex, uiCraft: { ...legacy, verdict: "fix_first" } },
+    })).toBeNull();
+  });
+
+  it("requires distinct frame paths for each required fighting UI Craft role", () => {
+    const report = makeCompleteUiCraftReport(["desktop"]);
+    const [title, world] = report.viewports[0]!.frames!;
+    world!.path = title!.path;
+    expect(hasCompleteFightingUiCraftFrames(report, ["desktop"], { seed: 42, startSceneId: "arena" })).toBe(false);
+  });
+
   it("deduplicates findings across top-level and per-viewport uiCraft reports", () => {
     const sharedFinding: UiCraftFinding = {
       code: "GAME_CONTROL_EMOJI",

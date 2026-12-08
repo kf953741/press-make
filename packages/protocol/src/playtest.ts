@@ -178,9 +178,8 @@ export interface ResolveCanonicalUiCraftOptions {
 }
 
 /**
- * Single canonical read path for `uiCraft` across `PlaytestEvidence`, harmonizing
- * nested `visualAssessment.uiCraft` and top-level `uiCraft` while staying backward-compatible
- * with older persisted evidence JSON schemas.
+ * Reads UI Craft from either persisted slot. Returns null for conflicting copies
+ * and undefined when there is no report for the expected artifact.
  */
 export function resolveCanonicalUiCraftReport(
   evidence:
@@ -196,25 +195,36 @@ export function resolveCanonicalUiCraftReport(
       }
     | undefined,
   options?: ResolveCanonicalUiCraftOptions,
-): UiCraftReport | undefined {
+): UiCraftReport | null | undefined {
   if (!evidence) return undefined;
   const expectedDigest = options?.expectedArtifactDigestHex ?? evidence.artifactDigestHex;
+  if (evidence.artifactDigestHex && evidence.artifactDigestHex !== expectedDigest) return undefined;
+  const va = evidence.visualAssessment;
+  const nested = va?.uiCraft;
+  const topLevel = evidence.uiCraft;
+  if (nested && topLevel && nested !== topLevel) {
+    // Schema key order and JSON serialization normalize optional undefined fields in memory.
+    const nestedResult = UiCraftReportSchema.safeParse(nested);
+    const topLevelResult = UiCraftReportSchema.safeParse(topLevel);
+    if (
+      !nestedResult.success || !topLevelResult.success ||
+      JSON.stringify(nestedResult.data) !== JSON.stringify(topLevelResult.data)
+    ) {
+      return null;
+    }
+  }
   const requireExplicit = options?.requireExplicitDigest === true;
   const reportMatchesDigest = (report: UiCraftReport | undefined): report is UiCraftReport => {
     if (!report) return false;
-    if (!expectedDigest) return true;
-    if (report.artifactDigestHex !== undefined) {
-      return report.artifactDigestHex === expectedDigest;
-    }
-    return !requireExplicit;
+    if (report.artifactDigestHex === undefined) return !requireExplicit;
+    return !expectedDigest || report.artifactDigestHex === expectedDigest;
   };
-  const va = evidence.visualAssessment;
   const vaDigestOk = !expectedDigest || !va?.artifactDigestHex || va.artifactDigestHex === expectedDigest;
-  if (vaDigestOk && reportMatchesDigest(va?.uiCraft)) {
-    return va.uiCraft;
+  if (vaDigestOk && reportMatchesDigest(nested)) {
+    return nested;
   }
-  if (reportMatchesDigest(evidence.uiCraft)) {
-    return evidence.uiCraft;
+  if (reportMatchesDigest(topLevel)) {
+    return topLevel;
   }
   return undefined;
 }
@@ -248,13 +258,14 @@ export function collectUiCraftFindings(report: UiCraftReport | undefined): UiCra
   return out;
 }
 
-/** Verifies that every required viewport has measured menu + playing `fighting-ui-v1` frame tuples bound to `(seed, startSceneId)`. */
+/** Verifies distinct measured menu and playing frames for each viewport, bound to the expected seed and scene. */
 export function hasCompleteFightingUiCraftFrames(
   uiCraft: UiCraftReport | undefined,
   requiredViewportIds: readonly ViewportId[],
   expected: { seed: number; startSceneId: string },
 ): boolean {
   if (!uiCraft || requiredViewportIds.length === 0) return false;
+  const framePaths = new Set<string>();
   const frameMatchesRun = (frame: UiCraftFrame) =>
     frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
   return requiredViewportIds.every((id) => {
@@ -271,16 +282,15 @@ export function hasCompleteFightingUiCraftFrames(
     const before = frameFor(playing, "before-hit");
     const hold = frameFor(playing, "hold");
     const settled = frameFor(playing, "settled");
-    return Boolean(
-      menu &&
-        world &&
-        before &&
-        hold &&
-        settled &&
-        menu.tick === world.tick &&
-        before.tick < hold.tick &&
-        hold.tick < settled.tick,
-    );
+    if (
+      !menu || !world || !before || !hold || !settled ||
+      menu.tick !== world.tick || before.tick >= hold.tick || hold.tick >= settled.tick
+    ) return false;
+    return [menu, world, before, hold, settled].every((frame) => {
+      if (framePaths.has(frame.path)) return false;
+      framePaths.add(frame.path);
+      return true;
+    });
   });
 }
 
@@ -1103,19 +1113,16 @@ export function evaluatePromotionGate(
   }
 
   if (profile.uiCraftProfile === "fighting-ui-v1") {
-    const hasConflictingUiCraft = Boolean(
-      va?.uiCraft && ev.uiCraft && canonicalJson(va.uiCraft) !== canonicalJson(ev.uiCraft),
-    );
     const uiCraft = resolveCanonicalUiCraftReport(ev, {
       expectedArtifactDigestHex: expected.artifactDigestHex,
       requireExplicitDigest: true,
     });
     const measuredViewports = hasCompleteFightingUiCraftFrames(
-      uiCraft,
+      uiCraft ?? undefined,
       profile.viewports.map((vp) => vp.id),
       { seed: expected.seed, startSceneId: expected.startSceneId },
     );
-    if (hasConflictingUiCraft) {
+    if (uiCraft === null) {
       reasons.push("游戏界面未核验: conflicting top-level uiCraft and visualAssessment.uiCraft reports");
     } else if (!uiCraft || uiCraft.profile !== "fighting-ui-v1" || uiCraft.artifactDigestHex !== expected.artifactDigestHex ||
       uiCraft.status !== "measured" || (uiCraft.verdict === "pass" && !measuredViewports)) {

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,6 +20,7 @@ import {
 import { sha256Hex } from "@pressmake/protocol/node";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { StudioHost } from "./host.js";
+import { createInTurnEvidenceCache } from "./host/turn-helpers/director-and-media.js";
 import {
   canonicalProfileFingerprint,
   extractCandidatePlaytestUiCraftHints,
@@ -773,15 +774,26 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
       const finalBaseDir = await makeTempDir(`pm-cas-final-${placement}-`);
       const finalOutDir = path.join(finalBaseDir, "evidence", "attempt-fight-1");
 
-      const relocated = await relocateVerifiedPlaytestEvidence(
-        fixture.cached,
-        finalOutDir,
-        finalBaseDir,
-      );
-      expect(relocated, `placement=${placement}`).not.toBeNull();
+      if (placement === "top-level-only") {
+        const legacyFrame = fixture.cached.evidence.uiCraft!.viewports[0]!.frames![0]!;
+        legacyFrame.path = path.resolve(fixture.tempBaseDir, legacyFrame.path);
+      }
 
-      // Delete the original candidate temp directory completely to prove ZERO dangling temp paths!
-      await rm(fixture.tempBaseDir, { recursive: true, force: true });
+      const cache = createInTurnEvidenceCache();
+      let relocated: PlaytestEvidence | null;
+      try {
+        await cache.recordVerifiedEvidence({ ...fixture.cached, profile: fixture.profile });
+        await rm(fixture.tempBaseDir, { recursive: true, force: true });
+        relocated = await cache.tryReuseVerifiedEvidence({
+          ...fixture.cached,
+          profile: fixture.profile,
+          evidenceOutDir: finalOutDir,
+          evidenceBaseDir: finalBaseDir,
+        });
+      } finally {
+        await cache.cleanup();
+      }
+      expect(relocated, `placement=${placement}`).not.toBeNull();
       expect(existsSync(fixture.tempBaseDir)).toBe(false);
 
       // Both top-level uiCraft and nested visualAssessment.uiCraft MUST be harmonized and identical!
@@ -851,7 +863,9 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
       // 3 viewports × 5 ui-craft frames = 15 frames in top.uiCraft (+ 15 in va.uiCraft) + contactSheets + visual + layout + finding + trace
       const uiCraftFrameCount = relocated!.uiCraft!.viewports.reduce((n, vp) => n + (vp.frames?.length ?? 0), 0);
       expect(uiCraftFrameCount).toBe(15);
+      expect(allRecordedRefs).toHaveLength(51);
 
+      const verifiedPaths = new Set<string>();
       for (const ref of allRecordedRefs) {
         expect(ref.storedPath.startsWith("evidence/attempt-fight-1/"), ref.label).toBe(true);
         expect(ref.storedPath, ref.label).not.toContain(fixture.tempBaseDir);
@@ -867,7 +881,9 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
         expect(orig, `orig lookup for ${relInAttempt}`).toBeDefined();
         expect(actualSha, ref.label).toBe(orig!.sha256);
         expect(actualBytes.equals(orig!.bytes), ref.label).toBe(true);
+        verifiedPaths.add(relInAttempt);
       }
+      expect(verifiedPaths).toEqual(new Set(fixture.expectedHashesByRelPath.keys()));
 
       // Relocated evidence preserves exact digest/suite/seed/scene and passes promotion gate cleanly!
       expect(relocated!.artifactDigestHex).toBe(fixture.cached.artifactDigestHex);
@@ -906,6 +922,31 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
     const out2 = path.join(target2, "evidence", "attempt-2");
     expect(await relocateVerifiedPlaytestEvidence(fixtureMissingMeta.cached, out2, target2)).toBeNull();
     expect(existsSync(out2)).toBe(false);
+  });
+
+  it("rejects a required frame path that is a directory", async () => {
+    const fixture = await createFighting3ViewportCandidateFixture();
+    const frame = path.join(fixture.tempEvDir, "frames", "ui-craft-mobile-landscape-settled.png");
+    await rm(frame);
+    await mkdir(frame);
+    const target = await makeTempDir("pm-cas-non-file-");
+    const out = path.join(target, "evidence", "attempt-1");
+
+    expect(await relocateVerifiedPlaytestEvidence(fixture.cached, out, target)).toBeNull();
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it("rejects two required frame roles that resolve to the same file", async () => {
+    const fixture = await createFighting3ViewportCandidateFixture({ uiCraftPlacement: "top-level-only" });
+    const [title, world] = fixture.cached.evidence.uiCraft!.viewports[0]!.frames!;
+    await rm(path.resolve(fixture.tempBaseDir, world!.path));
+    world!.path = path.resolve(fixture.tempBaseDir, title!.path);
+    world!.sha256Hex = title!.sha256Hex;
+    const target = await makeTempDir("pm-cas-repeated-frame-");
+    const out = path.join(target, "evidence", "attempt-1");
+
+    expect(await relocateVerifiedPlaytestEvidence(fixture.cached, out, target)).toBeNull();
+    expect(existsSync(out)).toBe(false);
   });
 
   it("refuses reuse (fail-closed) on SHA-256 mismatch in ui-craft frames or finding screenshotRef", async () => {
@@ -975,6 +1016,46 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
     expect(existsSync(out3)).toBe(false);
   });
 
+  const screenshotReferences: ReadonlyArray<[
+    string,
+    (evidence: PlaytestEvidence) => { screenshotRef?: string | undefined },
+  ]> = [
+    ["UI Craft report finding", (ev) => ev.uiCraft!.findings[0]!],
+    ["UI Craft viewport finding", (ev) => ev.uiCraft!.viewports[5]!.findings[0]!],
+    ["layout audit", (ev) => ev.uiLayoutAudit![0]!],
+    ["layout hint", (ev) => ev.qualityAssessment!.uiLayoutFixHints![0]!],
+  ];
+  it.each(screenshotReferences)("rejects a symlinked parent for a %s screenshot", async (_label, getReference) => {
+    const fixture = await createFighting3ViewportCandidateFixture({ uiCraftPlacement: "top-level-only" });
+    const outside = await makeTempDir("pm-cas-reference-outside-");
+    const reference = getReference(fixture.cached.evidence);
+    const bytes = await readFile(path.resolve(fixture.tempBaseDir, reference.screenshotRef!));
+    await writeFile(path.join(outside, "frame.png"), bytes);
+    await symlink(outside, path.join(fixture.tempEvDir, "linked-frames"), "junction");
+    reference.screenshotRef = "evidence/linked-frames/frame.png";
+    const target = await makeTempDir("pm-cas-reference-target-");
+    const out = path.join(target, "evidence", "attempt-1");
+
+    expect(await relocateVerifiedPlaytestEvidence(fixture.cached, out, target)).toBeNull();
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it.each(["attempt parent", "frames directory"] as const)("leaves a destination with a symlinked %s untouched", async (location) => {
+    const fixture = await createFighting3ViewportCandidateFixture();
+    const target = await makeTempDir("pm-cas-symlink-target-");
+    const outside = await makeTempDir("pm-cas-symlink-outside-");
+    const parent = path.join(target, "evidence");
+    const out = path.join(parent, "attempt-1");
+    const link = location === "attempt parent" ? parent : path.join(out, "frames");
+    await mkdir(path.dirname(link), { recursive: true });
+    await symlink(outside, link, "junction");
+
+    expect(await relocateVerifiedPlaytestEvidence(fixture.cached, out, target)).toBeNull();
+    expect(await readdir(outside)).toEqual([]);
+    expect(await readdir(parent)).toEqual(location === "attempt parent" ? [] : ["attempt-1"]);
+    if (location === "frames directory") expect(await readdir(out)).toEqual(["frames"]);
+  });
+
   it("projects concise actionable failing uiCraft findings for repair rounds from both top-level and nested visualAssessment.uiCraft", () => {
     const digest = "e".repeat(64);
     const failingReport: UiCraftReport = {
@@ -1023,7 +1104,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
     };
 
     // Nested visualAssessment.uiCraft only (harmonized canonical read path)
-    const nestedHints = extractCandidatePlaytestUiCraftHints({
+    const nestedEvidence = {
       artifactDigestHex: digest,
       visualAssessment: {
         schemaVersion: 1,
@@ -1044,7 +1125,8 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
         uiCraft: failingReport,
         createdAt: "2026-12-09T00:00:00.000Z",
       },
-    });
+    } satisfies Pick<PlaytestEvidence, "artifactDigestHex" | "visualAssessment">;
+    const nestedHints = extractCandidatePlaytestUiCraftHints(nestedEvidence);
     expect(nestedHints.failingFindings).toHaveLength(2);
     expect(nestedHints.checklistLines.join("\n")).toContain("[mobile/playing/GAME_CONTROL_EMOJI/blocking]");
     expect(nestedHints.checklistLines.join("\n")).toContain('target="btn-kick"');
@@ -1052,6 +1134,13 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
     expect(nestedHints.checklistLines.join("\n")).toContain('target="p2-hp-bar"');
     expect(nestedHints.checklistLines.join("\n")).toContain("desktop/menu(missing)");
     expect(nestedHints.summaryNote).toContain("fighting-ui-v1/fix_first");
+
+    const conflictingHints = extractCandidatePlaytestUiCraftHints({
+      ...nestedEvidence,
+      uiCraft: { ...failingReport, verdict: "pass" },
+    });
+    expect(conflictingHints.failingFindings).toEqual([]);
+    expect(conflictingHints.checklistLines.join("\n")).toContain("Rerun Playtest");
 
     // Passing uiCraft produces zero checklist noise
     const passingHints = extractCandidatePlaytestUiCraftHints({

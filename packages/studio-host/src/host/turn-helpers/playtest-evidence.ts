@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -23,6 +23,9 @@ import {
 } from "@pressmake/protocol";
 import {
   TurnOrchestrator,
+  assertNoSymlinkPath,
+  isOutsideRoot,
+  openVerifiedRegularFile,
   readDesignConstraintsFromSourceRev,
   readPlaytestFailedFrames,
   type PlaytestExecutor,
@@ -137,14 +140,20 @@ export function extractCandidatePlaytestUiCraftHints(
   const uiCraft = resolveCanonicalUiCraftReport(evidence, {
     expectedArtifactDigestHex,
   });
+  if (uiCraft === null) {
+    const summaryNote = "UI Craft reports disagree. Rerun Playtest to verify the UI Craft evidence.";
+    return { failingFindings: [], checklistLines: [summaryNote], summaryNote };
+  }
   if (!uiCraft) {
     return { failingFindings: [], checklistLines: [] };
   }
   const allFindings = collectUiCraftFindings(uiCraft);
   const isFailingReport =
     uiCraft.verdict === "fix_first" ||
-    (uiCraft.profile === "fighting-ui-v1" && uiCraft.status !== "measured");
-  const blockingFindings = allFindings.filter((f) => f.severity === "blocking");
+    (uiCraft.profile === "fighting-ui-v1" && (uiCraft.status !== "measured" || uiCraft.verdict !== "pass"));
+  const blockingFindings = allFindings.filter(
+    (f) => f.severity === "blocking" && (isFailingReport || f.confidence === "confirmed"),
+  );
   const failingFindings = (
     blockingFindings.length > 0
       ? blockingFindings
@@ -213,17 +222,7 @@ function parseProfileFromFingerprint(fingerprint: string | undefined): Partial<P
 
 function isStrictSubpath(parentAbs: string, childAbs: string): string | null {
   const rel = path.relative(parentAbs, childAbs);
-  if (
-    !rel ||
-    rel === "." ||
-    rel === ".." ||
-    rel.startsWith(`..${path.sep}`) ||
-    rel.startsWith("../") ||
-    path.isAbsolute(rel)
-  ) {
-    return null;
-  }
-  return rel;
+  return rel && !isOutsideRoot(rel) ? rel : null;
 }
 
 export async function relocateVerifiedPlaytestEvidence(
@@ -248,11 +247,13 @@ export async function relocateVerifiedPlaytestEvidence(
     const resolvedOrigEvDir = path.resolve(cached.origEvidenceDir);
     const resolvedTargetOutDir = path.resolve(targetEvidenceOutDir);
     const resolvedTargetBaseDir = path.resolve(targetEvidenceBaseDir);
+    if (!isStrictSubpath(resolvedTargetBaseDir, resolvedTargetOutDir)) return null;
 
-    const cacheEvStat = await lstat(resolvedCacheEvDir);
-    if (!cacheEvStat.isDirectory() || cacheEvStat.isSymbolicLink()) return null;
+    await assertNoSymlinkPath(resolvedCacheEvDir, { leaf: "directory" });
     const realCacheEvDir = await realpath(resolvedCacheEvDir);
-    const realOrigEvDir = await realpath(resolvedOrigEvDir).catch(() => null);
+    const realOrigEvDir = await assertNoSymlinkPath(resolvedOrigEvDir, { leaf: "directory" })
+      .then(() => realpath(resolvedOrigEvDir))
+      .catch(() => null);
 
     const copiedPaths = new Map<string, string>();
     const copiedHashes = new Map<string, string>();
@@ -262,7 +263,9 @@ export async function relocateVerifiedPlaytestEvidence(
       if (!rawPath || typeof rawPath !== "string") return null;
       if (rawPath !== rawPath.trim() || /[\0\r\n]/.test(rawPath)) return null;
       const normalizedSlashes = rawPath.replace(/\\/g, "/");
-      if (normalizedSlashes.split("/").includes("..")) return null;
+      if (normalizedSlashes.startsWith("//") || normalizedSlashes.split("/").some((part) => part.trimEnd() === "..")) {
+        return null;
+      }
       if (!path.isAbsolute(rawPath) && /^[a-zA-Z]:/.test(rawPath)) return null;
 
       let relInEvDir: string | null = null;
@@ -287,19 +290,8 @@ export async function relocateVerifiedPlaytestEvidence(
       if (!relInEvDir) return null;
       const srcAbs = path.resolve(resolvedCacheEvDir, relInEvDir);
       const verifyRel = isStrictSubpath(resolvedCacheEvDir, srcAbs);
-      if (!verifyRel) return null;
+      if (!verifyRel || verifyRel.split(path.sep).join("/").includes("\\")) return null;
       return { srcAbs, relInEvDir: verifyRel };
-    };
-
-    const hasNoSymlinkSegments = async (relInEvDir: string): Promise<boolean> => {
-      const parts = relInEvDir.split(path.sep).filter(Boolean);
-      let current = resolvedCacheEvDir;
-      for (const part of parts) {
-        current = path.join(current, part);
-        const st = await lstat(current);
-        if (st.isSymbolicLink()) return false;
-      }
-      return true;
     };
 
     const relocateFile = async (
@@ -318,22 +310,18 @@ export async function relocateVerifiedPlaytestEvidence(
         }
         return existingStored;
       }
-      if (!(await hasNoSymlinkSegments(located.relInEvDir))) {
-        return null;
-      }
-      const st = await lstat(located.srcAbs);
-      if (!st.isFile() || st.isSymbolicLink()) {
-        return null;
-      }
-      const realSrc = await realpath(located.srcAbs);
-      if (!isStrictSubpath(realCacheEvDir, realSrc)) {
-        return null;
-      }
       const destAbs = path.resolve(resolvedTargetOutDir, located.relInEvDir);
       if (!isStrictSubpath(resolvedTargetOutDir, destAbs)) {
         return null;
       }
-      const bytes = await readFile(realSrc);
+      const file = await openVerifiedRegularFile(located.srcAbs);
+      let bytes: Buffer;
+      try {
+        if (!isStrictSubpath(realCacheEvDir, await realpath(located.srcAbs))) return null;
+        bytes = await file.readFile();
+      } finally {
+        await file.close();
+      }
       const actualHash = sha256Hex(bytes);
       if (expectedSha256Hex && actualHash !== expectedSha256Hex) {
         return null;
@@ -343,7 +331,7 @@ export async function relocateVerifiedPlaytestEvidence(
         return null;
       }
       const storedPosix = relToBase.split(path.sep).join("/");
-      pendingWrites.set(destAbs, bytes);
+      pendingWrites.set(located.relInEvDir, bytes);
       copiedPaths.set(located.srcAbs, storedPosix);
       copiedHashes.set(located.srcAbs, actualHash);
       return storedPosix;
@@ -431,30 +419,16 @@ export async function relocateVerifiedPlaytestEvidence(
     }
 
     const activeProfile = options?.profile ?? parseProfileFromFingerprint(cached.profileFingerprint);
-    const hasRawUiCraft = Boolean(ev.visualAssessment?.uiCraft || ev.uiCraft);
-    if (
-      ev.visualAssessment?.uiCraft &&
-      ev.uiCraft &&
-      canonicalJson(ev.visualAssessment.uiCraft) !== canonicalJson(ev.uiCraft)
-    ) {
-      return null;
-    }
     const canonicalUiCraft = resolveCanonicalUiCraftReport(ev, {
       expectedArtifactDigestHex: cached.artifactDigestHex,
     });
-    if (hasRawUiCraft && !canonicalUiCraft) {
-      return null;
-    }
+    if (canonicalUiCraft === null || (!canonicalUiCraft && (ev.visualAssessment?.uiCraft || ev.uiCraft))) return null;
 
     const requiresFightingUiCraft =
       activeProfile?.uiCraftProfile === "fighting-ui-v1" ||
       canonicalUiCraft?.profile === "fighting-ui-v1";
 
     if (requiresFightingUiCraft) {
-      const requiredViewports =
-        activeProfile?.viewports && activeProfile.viewports.length > 0
-          ? activeProfile.viewports.map((vp) => vp.id)
-          : ev.environments.map((env) => env.viewportId);
       const allUiCraftFindings = collectUiCraftFindings(canonicalUiCraft);
       const hasBlockingConfirmed = allUiCraftFindings.some(
         (f) => f.severity === "blocking" && f.confidence === "confirmed",
@@ -465,11 +439,7 @@ export async function relocateVerifiedPlaytestEvidence(
         canonicalUiCraft.artifactDigestHex !== cached.artifactDigestHex ||
         canonicalUiCraft.status !== "measured" ||
         canonicalUiCraft.verdict !== "pass" ||
-        hasBlockingConfirmed ||
-        !hasCompleteFightingUiCraftFrames(canonicalUiCraft, requiredViewports, {
-          seed: cached.seed,
-          startSceneId: cached.startSceneId,
-        })
+        hasBlockingConfirmed
       ) {
         return null;
       }
@@ -524,21 +494,22 @@ export async function relocateVerifiedPlaytestEvidence(
       };
     }
 
-    if (nextVisualAssessment) {
-      if (relocatedUiCraft) {
-        nextVisualAssessment = {
-          ...nextVisualAssessment,
-          uiCraft: structuredClone(relocatedUiCraft),
-        };
-      } else if ("uiCraft" in nextVisualAssessment) {
-        const { uiCraft: _dropped, ...restVa } = nextVisualAssessment;
-        nextVisualAssessment = restVa;
-      }
+    if (requiresFightingUiCraft) {
+      const requiredViewports = activeProfile?.viewports?.length
+        ? activeProfile.viewports.map((vp) => vp.id)
+        : ev.environments.map((env) => env.viewportId);
+      if (!hasCompleteFightingUiCraftFrames(relocatedUiCraft, requiredViewports, {
+        seed: cached.seed,
+        startSceneId: cached.startSceneId,
+      })) return null;
     }
 
-    const { uiCraft: _origUiCraft, ...evRest } = ev;
+    if (nextVisualAssessment && relocatedUiCraft) {
+      nextVisualAssessment = { ...nextVisualAssessment, uiCraft: relocatedUiCraft };
+    }
+
     const candidate = {
-      ...evRest,
+      ...ev,
       evidenceId: `ev-${randomUUID().slice(0, 12)}`,
       assertions: nextAssertions,
       contactSheetPaths: nextContactSheets,
@@ -550,19 +521,29 @@ export async function relocateVerifiedPlaytestEvidence(
     };
     const parsed = PlaytestEvidenceSchema.parse(candidate);
 
-    await mkdir(resolvedTargetOutDir, { recursive: true });
-    const writtenDestPaths: string[] = [];
+    await assertNoSymlinkPath(resolvedTargetOutDir, { leaf: "directory", allowMissing: true });
+    const targetParent = path.dirname(resolvedTargetOutDir);
+    await mkdir(targetParent, { recursive: true });
+    await assertNoSymlinkPath(targetParent, { leaf: "directory" });
+    const realTargetParent = await realpath(targetParent);
+    const realTargetBaseDir = await realpath(resolvedTargetBaseDir);
+    if (realTargetParent !== realTargetBaseDir && !isStrictSubpath(realTargetBaseDir, realTargetParent)) return null;
+
+    // Publish the whole attempt together so a failed copy leaves the formal run a clean destination.
+    const stagedOutDir = await mkdtemp(path.join(realTargetParent, ".relocate-"));
+    let published = false;
     try {
-      for (const [destAbs, bytes] of pendingWrites) {
+      for (const [relativePath, bytes] of pendingWrites) {
+        const destAbs = path.join(stagedOutDir, relativePath);
         await mkdir(path.dirname(destAbs), { recursive: true });
-        await writeFile(destAbs, bytes);
-        writtenDestPaths.push(destAbs);
+        await writeFile(destAbs, bytes, { flag: "wx" });
       }
-    } catch {
-      for (const destAbs of writtenDestPaths) {
-        await rm(destAbs, { force: true }).catch(() => {});
-      }
-      return null;
+      await assertNoSymlinkPath(resolvedTargetOutDir, { leaf: "directory", allowMissing: true });
+      if (await realpath(targetParent) !== realTargetParent) return null;
+      await rename(stagedOutDir, path.join(realTargetParent, path.basename(resolvedTargetOutDir)));
+      published = true;
+    } finally {
+      if (!published) await rm(stagedOutDir, { recursive: true, force: true }).catch(() => {});
     }
 
     return parsed;

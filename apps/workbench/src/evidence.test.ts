@@ -237,34 +237,43 @@ describe("Workbench evidence uiCraft canonical harmonization & summaries", () =>
     };
 
     // Nested visualAssessment.uiCraft (legacy shape) blocks "deliverable" green badge
-    const fromNested = summarizeRevisionEvidence(
-      makeEvidence({
-        qualityAssessment: baseQuality,
-        visualAssessment: {
-          schemaVersion: 1,
-          artifactDigestHex: digest,
-          rubricVersion: "visual-craft-v1",
-          score0to100: 88,
-          threshold0to100: 75,
-          verdict: "fix_first",
-          subscores: {
-            heroSilhouette: 88,
-            worldComposition: 88,
-            lightingMaterials: 88,
-            artCohesion: 88,
-            motionEffects: 88,
-            gameplayReadability: 88,
-          },
-          blockingIssues: [],
-          uiCraft: failingUiCraft,
-          createdAt: "2026-12-09T00:00:00.000Z",
+    const nestedEv = makeEvidence({
+      qualityAssessment: baseQuality,
+      visualAssessment: {
+        schemaVersion: 1,
+        artifactDigestHex: digest,
+        rubricVersion: "visual-craft-v1",
+        score0to100: 88,
+        threshold0to100: 75,
+        verdict: "fix_first",
+        subscores: {
+          heroSilhouette: 88,
+          worldComposition: 88,
+          lightingMaterials: 88,
+          artCohesion: 88,
+          motionEffects: 88,
+          gameplayReadability: 88,
         },
-      }),
-    );
+        blockingIssues: [],
+        uiCraft: failingUiCraft,
+        createdAt: "2026-12-09T00:00:00.000Z",
+      },
+    });
+    const fromNested = summarizeRevisionEvidence(nestedEv);
     expect(fromNested.label).toBe("玩法通过 · 游戏界面待调整");
     expect(fromNested.qualityGaps).toEqual(["控件使用了 Emoji 图标"]);
     expect(fromNested.uiCraftStatus).toBe("fix_first");
     expect(fromNested.uiCraftFindings).toEqual(["[mobile/playing] 控件使用了 Emoji 图标 (btn-strike)"]);
+
+    const conflict = summarizeRevisionEvidence({
+      ...nestedEv,
+      uiCraft: { ...failingUiCraft, verdict: "pass" },
+    });
+    expect(conflict).toEqual({
+      label: "玩法通过 · 游戏界面未核验",
+      qualityGaps: ["界面工艺检查报告不一致"],
+      uiCraftStatus: "missing",
+    });
 
     // Top-level uiCraft produces identical summary and feeds buildPlaytestPolishPrompt
     const topEv = makeEvidence({
@@ -314,6 +323,36 @@ describe("Workbench evidence uiCraft canonical harmonization & summaries", () =>
     ).toEqual({
       label: "玩法与自动质量检查通过",
       qualityGaps: [],
+    });
+  });
+
+  it("reports missing evidence when a fighting UI Craft pass lacks required frame tuples", () => {
+    const summary = summarizeRevisionEvidence(makeEvidence({
+      qualityAssessment: baseQuality,
+      environments: [{
+        browserName: "chromium",
+        browserVersion: "136.0.0.0",
+        gpuBackend: "angle-metal",
+        renderMode: "hardware",
+        webgl2Available: true,
+        viewportId: "desktop",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+      }],
+      uiCraft: {
+        policyVersion: "ui-craft-v1",
+        profile: "fighting-ui-v1",
+        status: "measured",
+        verdict: "pass",
+        artifactDigestHex: digest,
+        viewports: [],
+        findings: [],
+      },
+    }));
+    expect(summary).toEqual({
+      label: "玩法通过 · 游戏界面未核验",
+      qualityGaps: ["游戏界面未核验"],
+      uiCraftStatus: "missing",
     });
   });
 });
