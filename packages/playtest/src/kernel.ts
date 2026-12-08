@@ -3,7 +3,7 @@ export * from "./core-assertions.js";
 export * from "./quality-gate.js";
 export * from "./ui-layout-audit.js";
 export type { MultiSeedSimulationParams } from "./simulate.js";
-export { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
+export { assessExperienceResult, findDeclaredMobileGesture, replayControlDuration, replayExperience, runMobileGestureProbe } from "./experience-replay.js";
 export { IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN, observeRepresentativeAudio, type RepresentativeAudio } from "./representative-audio.js";
 export { executeGameSelfTests } from "./game-self-tests.js";
 export * from "./delivery-health-gate.js";

@@ -10,6 +10,7 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
+  type ViewportId,
   type WorldThemeId,
 } from "@pressmake/protocol";
 import {
@@ -245,7 +246,7 @@ export async function playtestCandidateWorkspaceOp(
     candidateWorkspaceDir: string;
     seed?: number;
     sceneId?: string;
-    viewports?: Array<"desktop" | "mobile">;
+    viewports?: readonly ViewportId[];
     turnToken?: string;
     trustedCreatorRequest?: string;
     approvedDirectorChecklist?: readonly string[];

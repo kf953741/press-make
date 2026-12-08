@@ -55,6 +55,10 @@
       "types": "./dist/actor-loader.d.ts",
       "import": "./dist/actor-loader.js"
     },
+    "./portrait-capture": {
+      "types": "./dist/ui-kits/portrait-capture.d.ts",
+      "import": "./dist/ui-kits/portrait-capture.js"
+    },
     "./draco-decoder": {
       "types": "./dist/draco-decoder.d.ts",
       "import": "./dist/draco-decoder.js"

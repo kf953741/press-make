@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   UiLayoutAuditDimensionsSchema,
   UiLayoutAuditIssueSchema,
+  type MobileControlProfile,
   type SceneAuditViewportReport,
   type UiAuditDimensionStatus,
   type UiAuditIssueCode,
@@ -71,7 +72,16 @@ export interface RawAuditElementSummary {
   readonly isControl: boolean;
   readonly explicitControl: boolean;
   readonly explicitHud: boolean;
+  readonly isShellChrome?: boolean;
   readonly group?: string;
+}
+
+export interface RawDeclaredGestureRegion {
+  readonly id: string;
+  readonly rectCss: CssRectTuple;
+  readonly paradigm?: string;
+  readonly actionIds?: readonly string[];
+  readonly visible: boolean;
 }
 
 export interface RawUiLayoutOverlapRecord {
@@ -164,6 +174,7 @@ export interface RawUiLayoutAuditSnapshot {
   readonly safeAreaViolations?: readonly RawUiLayoutSafeAreaViolation[];
   readonly controls?: readonly RawAuditElementSummary[];
   readonly hudElements?: readonly RawAuditElementSummary[];
+  readonly declaredGestureRegions?: readonly RawDeclaredGestureRegion[];
   readonly issues: readonly string[];
   readonly passed: boolean;
 }
@@ -226,6 +237,12 @@ export interface UiLayoutAuditPolicyOptions {
   readonly localizedInteractionVerified?: boolean;
   readonly expectsCanvasMotion?: boolean;
   readonly strictMobileTouchTarget44?: boolean;
+  /** Enforces hard mobile ergonomics caps (portrait <=2 buttons, fighting <=1, landscape <=3, ban dual portrait pads, <=15% chrome, >=8px gaps, 65-90% thumb reach). */
+  readonly enforceMobileErgonomics?: boolean;
+  /** Optional mobile control profile for paradigm-aware ergonomics validation. */
+  readonly mobileControlProfile?: MobileControlProfile;
+  /** Trusted native touch contact that produced a same-tick gameplay differential. */
+  readonly gameplayTouchProbe?: { readonly x: number; readonly y: number; readonly gameplayTarget: boolean };
   readonly maxFixHints?: number;
 }
 
@@ -233,6 +250,10 @@ export const UI_LAYOUT_AUDIT_DEFAULTS = Object.freeze({
   mobileTouchTargetRecommendedPx: 44,
   mobileTouchTargetTolerancePx: 43.99,
   touchTargetHardFloorPx: 35.5,
+  mobileMinAdjacentGapPx: 8,
+  mobileMaxChromeAreaRatio: 0.15,
+  mobilePortraitThumbReachMin: 0.65,
+  mobilePortraitThumbReachMax: 0.9,
   maxFixHints: 5,
   maxTokenLength: 48,
   maxHintLength: 220,
@@ -243,6 +264,7 @@ export const UI_LAYOUT_AUDIT_DEFAULTS = Object.freeze({
   overexposedClippedWhiteThreshold: 0.96,
   minCanvasTickSpan: 12,
   iphonePortraitSafeAreaInsets: Object.freeze({ top: 47, right: 0, bottom: 34, left: 0 }) satisfies SafeAreaInsets,
+  iphoneLandscapeSafeAreaInsets: Object.freeze({ top: 0, right: 47, bottom: 21, left: 47 }) satisfies SafeAreaInsets,
 });
 
 export const UI_LAYOUT_REPAIR_GUARDRAIL =
@@ -262,8 +284,13 @@ const ISSUE_CODE_PRIORITY: Readonly<Record<UiAuditIssueCode, number>> = {
   CONTROL_OVERLAP_BLOCKED: 85,
   HUD_OFFSCREEN_CLIPPED: 80,
   SAFE_AREA_VIOLATION: 75,
+  MOBILE_DUAL_PADS_IN_PORTRAIT: 72,
+  MOBILE_BUTTON_CAP_EXCEEDED: 70,
+  MOBILE_CHROME_BUDGET_EXCEEDED: 68,
   TOUCH_TARGET_TOO_SMALL: 65,
+  TOUCH_TARGET_SPACING_TOO_TIGHT: 63,
   TEXT_OVERFLOW_CLIPPED: 60,
+  TOUCH_REACH_ZONE_VIOLATION: 55,
 };
 
 const UI_LAYOUT_HINTS: Readonly<Record<UiAuditIssueCode, string>> = {
@@ -273,8 +300,13 @@ const UI_LAYOUT_HINTS: Readonly<Record<UiAuditIssueCode, string>> = {
   CONTROL_OVERLAP_BLOCKED: "Give the control a clear hit target by adjusting the position or stacking order of the obstacle.",
   HUD_OFFSCREEN_CLIPPED: "Bring the required UI fully inside the visible viewport and safe area while keeping the control available.",
   SAFE_AREA_VIOLATION: "Apply the appropriate safe-area inset padding and keep the whole element within the safe rectangle.",
+  MOBILE_DUAL_PADS_IN_PORTRAIT: "Remove dual persistent left/right touch pads in portrait mode; use one-thumb gestures, drag-steer, or direct manipulation instead.",
+  MOBILE_BUTTON_CAP_EXCEEDED: "Reduce concurrent visible gameplay buttons to <=2 in portrait (<=1 for fighting) and <=3 in landscape (<=2 for split-gesture fighting).",
+  MOBILE_CHROME_BUDGET_EXCEEDED: "Shrink or streamline persistent HUD/control chrome so its combined union area stays <=15% of the safe play view.",
   TOUCH_TARGET_TOO_SMALL: "Make the mobile touch target at least 44 by 44 CSS pixels with space between neighboring controls.",
+  TOUCH_TARGET_SPACING_TOO_TIGHT: "Separate adjacent mobile gameplay touch targets by at least 8 CSS pixels to prevent accidental thumb mis-taps.",
   TEXT_OVERFLOW_CLIPPED: "Give the label enough room in its container or wrap the text while keeping the HUD visible.",
+  TOUCH_REACH_ZONE_VIOLATION: "Place primary portrait touch targets inside the lower 65%-90% comfortable thumb reach band of the safe area.",
 };
 
 const CANVAS_GRID_W = 16;
@@ -364,9 +396,75 @@ function validScreenshotRefOrUndefined(raw: unknown): string | undefined {
   return raw.split("/").every(part => part && part !== "." && part !== "..") ? raw : undefined;
 }
 
-function resolveViewportId(explicit: ViewportId | undefined, clientWidth: number): ViewportId {
-  if (explicit === "desktop" || explicit === "mobile") return explicit;
-  return clientWidth > 0 && clientWidth <= 500 ? "mobile" : "desktop";
+export function isMobileViewportId(vp: ViewportId): boolean {
+  return vp === "mobile" || vp === "mobile-landscape";
+}
+
+export function defaultSafeAreaInsetsForViewport(vp: ViewportId): SafeAreaInsets | undefined {
+  if (vp === "mobile") return UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets;
+  if (vp === "mobile-landscape") return UI_LAYOUT_AUDIT_DEFAULTS.iphoneLandscapeSafeAreaInsets;
+  return undefined;
+}
+
+const SHELL_CHROME_CONTROL_RE =
+  /^(?:btn-)?(?:hud-)?(?:start|restart|replay|pause|resume|mute|audio|sound|settings|menu|close|back|replay-hint)(?:-btn)?$/i;
+
+function isShellChromeControlSummary(entry: Pick<RawAuditElementSummary, "target" | "label" | "isShellChrome">): boolean {
+  if (entry.isShellChrome === true) return true;
+  const t = entry.target.trim().toLowerCase();
+  if (SHELL_CHROME_CONTROL_RE.test(t)) return true;
+  if (/#btn-(?:hud-restart|restart|start|pause|resume|mute|replay-hint)\b/i.test(entry.label)) return true;
+  return false;
+}
+
+/** Exact 2D union area of axis-aligned rectangles `[x, y, w, h]` via X-sweep scanlines. */
+export function computeRectUnionArea(rects: readonly CssRectTuple[]): number {
+  const valid = rects.filter((r) => r[2] > 0 && r[3] > 0);
+  if (valid.length === 0) return 0;
+  const xs = Array.from(new Set(valid.flatMap((r) => [r[0], r[0] + r[2]]))).sort((a, b) => a - b);
+  let area = 0;
+  for (let i = 0; i + 1 < xs.length; i++) {
+    const x0 = xs[i]!;
+    const x1 = xs[i + 1]!;
+    if (x1 <= x0) continue;
+    const intervals: Array<[number, number]> = [];
+    for (const r of valid) {
+      if (r[0] <= x0 && r[0] + r[2] >= x1) {
+        intervals.push([r[1], r[1] + r[3]]);
+      }
+    }
+    if (intervals.length === 0) continue;
+    intervals.sort((a, b) => a[0] - b[0]);
+    let mergedY = 0;
+    let curStart = intervals[0]![0];
+    let curEnd = intervals[0]![1];
+    for (let k = 1; k < intervals.length; k++) {
+      const [s, e] = intervals[k]!;
+      if (s <= curEnd) {
+        if (e > curEnd) curEnd = e;
+      } else {
+        mergedY += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    mergedY += curEnd - curStart;
+    area += (x1 - x0) * mergedY;
+  }
+  return area;
+}
+
+function resolveViewportId(
+  explicit: ViewportId | undefined,
+  clientWidth: number,
+  clientHeight = 0,
+): ViewportId {
+  if (explicit === "desktop" || explicit === "mobile" || explicit === "mobile-landscape") return explicit;
+  if (clientWidth > 0 && clientWidth <= 500) return "mobile";
+  if (clientWidth > 500 && clientWidth <= 960 && clientHeight > 0 && clientHeight <= 460) {
+    return "mobile-landscape";
+  }
+  return "desktop";
 }
 
 /**
@@ -814,9 +912,14 @@ export function evaluateUiLayoutAudit(
     return undefined;
   }
 
-  const clientWidth = parsedRaw?.clientWidth ?? (options.viewport === "mobile" ? 390 : 1280);
-  const clientHeight = parsedRaw?.clientHeight ?? (options.viewport === "mobile" ? 844 : 720);
-  const viewport = resolveViewportId(options.viewport, clientWidth);
+  const clientWidth =
+    parsedRaw?.clientWidth ??
+    (options.viewport === "mobile" ? 390 : options.viewport === "mobile-landscape" ? 844 : 1280);
+  const clientHeight =
+    parsedRaw?.clientHeight ??
+    (options.viewport === "mobile" ? 844 : options.viewport === "mobile-landscape" ? 390 : 720);
+  const viewport = resolveViewportId(options.viewport, clientWidth, clientHeight);
+  const isMobileVp = isMobileViewportId(viewport);
   const phase = normalizePhase(parsedRaw?.phase ?? options.phase);
   const observedTick = parsedRaw?.tick ?? options.tick;
   const tick = typeof observedTick === "number" && Number.isSafeInteger(observedTick) && observedTick >= 0
@@ -930,7 +1033,7 @@ export function evaluateUiLayoutAudit(
   for (const overlap of parsedRaw?.overlappingControls ?? []) {
     const target = sanitizeDomToken(overlap.target ?? overlap.a, "control");
     const blocker = sanitizeDomToken(overlap.blocker ?? overlap.b, "overlay");
-    const isTouchTarget = viewport === "mobile" && (overlap.isTouchTarget ?? true);
+    const isTouchTarget = isMobileVp && (overlap.isTouchTarget ?? true);
     const hitConfirmed = parsedRaw?.elementsFromPointAvailable !== false && overlap.hitConfirmed === true;
     const blocksRequiredControl = overlap.explicitControl !== false || overlap.fullyBlocked || isTouchTarget;
     const code: UiAuditIssueCode = isTouchTarget ? "TOUCH_CONTROL_OCCLUDED" : "CONTROL_OVERLAP_BLOCKED";
@@ -949,7 +1052,7 @@ export function evaluateUiLayoutAudit(
   }
 
   const reportedUndersizedTargets = new Set<string>();
-  for (const btn of viewport === "mobile" ? parsedRaw?.undersizedTouchButtons ?? [] : []) {
+  for (const btn of isMobileVp ? parsedRaw?.undersizedTouchButtons ?? [] : []) {
     const target = sanitizeDomToken(btn.target ?? btn.label, "touch-control");
     reportedUndersizedTargets.add(target);
     findings.push({
@@ -965,7 +1068,7 @@ export function evaluateUiLayoutAudit(
     });
   }
 
-  if (viewport === "mobile") {
+  if (isMobileVp) {
     const sub44Candidates = parsedRaw?.sub44TouchButtons ?? [];
     for (const btn of sub44Candidates) {
       const target = sanitizeDomToken(btn.target ?? btn.label, "touch-control");
@@ -1021,7 +1124,7 @@ export function evaluateUiLayoutAudit(
     });
   };
 
-  if (viewport === "mobile" && hasAnySafeInset(effectiveInsets) && safeRectCss[2] > 0 && safeRectCss[3] > 0) {
+  if (isMobileVp && hasAnySafeInset(effectiveInsets) && safeRectCss[2] > 0 && safeRectCss[3] > 0) {
     for (const v of parsedRaw?.safeAreaViolations ?? []) {
       addSafeViolation(v);
     }
@@ -1107,6 +1210,147 @@ export function evaluateUiLayoutAudit(
   });
   findings.push(...canvasEval.issues);
 
+  // Mobile Ergonomics Policy Evaluation (portrait & landscape mobile)
+  const rawControls = parsedRaw?.controls ?? [];
+  const gameplayTouchControls = rawControls.filter((c) => c.isTouch && !isShellChromeControlSummary(c));
+  const declaredGestureRegions = (parsedRaw?.declaredGestureRegions ?? []).filter((g) => g.visible !== false &&
+    Boolean(g.actionIds?.length) && g.rectCss[2] >= 44 && g.rectCss[3] >= 44 &&
+    (!options.mobileControlProfile || g.paradigm === options.mobileControlProfile.paradigm ||
+      (viewport === "mobile-landscape" && options.mobileControlProfile.paradigm === "one-thumb-gesture" && g.paradigm === "split-gesture-fighter")));
+
+  if (isMobileVp && parsedRaw?.probeDetected) {
+    const isPortrait = viewport === "mobile";
+    const profile = options.mobileControlProfile;
+    const strictErgonomics = Boolean(options.enforceMobileErgonomics || profile);
+    const isFighting = Boolean(
+      profile?.isFighting ||
+      profile?.paradigm === "one-thumb-gesture" ||
+      profile?.paradigm === "split-gesture-fighter",
+    );
+
+    const policyCap = isPortrait ? (strictErgonomics ? (isFighting ? 1 : 2) : 4)
+      : (strictErgonomics ? (isFighting ? 2 : 3) : 5);
+    const profileCap = isPortrait ? profile?.maxConcurrentButtonsPortrait : profile?.maxConcurrentButtonsLandscape;
+    const maxButtons = Math.min(policyCap, profile?.paradigm === "direct-manipulation" ? 0 : profileCap ?? policyCap);
+
+    if (gameplayTouchControls.length > maxButtons) {
+      findings.push({
+        ...baseIssueFields,
+        code: "MOBILE_BUTTON_CAP_EXCEEDED",
+        severity: layoutStable ? "blocking" : "warning",
+        confidence: "confirmed",
+        target: `${viewport}-gameplay-buttons`,
+        rectCss: safeRectCss,
+        hint: sanitizeDiagnosticText(
+          `Found ${gameplayTouchControls.length} concurrent visible gameplay touch buttons on ${viewport} (max ${maxButtons}); replace extra buttons with native touch gestures or contextual actions.`,
+        ),
+      });
+    }
+
+    // Ban dual persistent gameplay pads in Portrait
+    if (isPortrait && gameplayTouchControls.length >= 2 && safeRectCss[2] > 0) {
+      const midX = safeRectCss[0] + safeRectCss[2] * 0.5;
+      const leftPad = gameplayTouchControls.filter((c) => c.rectCss[0] + c.rectCss[2] * 0.5 < midX - 24);
+      const rightPad = gameplayTouchControls.filter((c) => c.rectCss[0] + c.rectCss[2] * 0.5 > midX + 24);
+      const hasDualPads = strictErgonomics
+        ? leftPad.length >= 1 && rightPad.length >= 1
+        : leftPad.length >= 2 && rightPad.length >= 2;
+      if (hasDualPads) {
+        findings.push({
+          ...baseIssueFields,
+          code: "MOBILE_DUAL_PADS_IN_PORTRAIT",
+          severity: layoutStable ? "blocking" : "warning",
+          confidence: "confirmed",
+          target: "portrait-dual-pads",
+          rectCss: safeRectCss,
+          hint: sanitizeDiagnosticText(
+            `Portrait mobile (${clientWidth}x${clientHeight}) mounts dual persistent left (${leftPad.length}) and right (${rightPad.length}) gameplay pads; use one-thumb gesture, drag-steer, or direct manipulation.`,
+          ),
+        });
+      }
+    }
+
+    if (strictErgonomics) {
+      // Cap persistent gameplay chrome union area <= 15% of safe play view
+      const safeAreaPx = safeRectCss[2] * safeRectCss[3];
+      if (safeAreaPx > 0) {
+        const chromeRects: CssRectTuple[] = [
+          ...rawControls.map((c) => c.rectCss),
+          ...(parsedRaw.hudElements ?? []).map((h) => h.rectCss),
+        ].filter((r) => !(r[2] >= vv.width * 0.9 && r[3] >= vv.height * 0.9));
+        const unionArea = computeRectUnionArea(chromeRects);
+        const chromeRatio = unionArea / safeAreaPx;
+        const maxChromeRatio = Math.min(profile?.maxChromeAreaRatio ?? 1, UI_LAYOUT_AUDIT_DEFAULTS.mobileMaxChromeAreaRatio);
+        if (chromeRatio > maxChromeRatio) {
+          findings.push({
+            ...baseIssueFields,
+            code: "MOBILE_CHROME_BUDGET_EXCEEDED",
+            severity: layoutStable ? "blocking" : "warning",
+            confidence: "confirmed",
+            target: `${viewport}-chrome-union`,
+            rectCss: safeRectCss,
+            hint: sanitizeDiagnosticText(
+              `Persistent gameplay chrome occupies ${(chromeRatio * 100).toFixed(1)}% of safe play view (limit ${(maxChromeRatio * 100).toFixed(0)}%); reduce persistent cards/buttons to keep the world open.`,
+            ),
+          });
+        }
+      }
+
+      // Check >= 8px gap between separately tappable adjacent gameplay buttons
+      for (let i = 0; i < gameplayTouchControls.length; i++) {
+        const a = gameplayTouchControls[i]!;
+        const [ax, ay, aw, ah] = a.rectCss;
+        for (let j = i + 1; j < gameplayTouchControls.length; j++) {
+          const b = gameplayTouchControls[j]!;
+          const [bx, by, bw, bh] = b.rectCss;
+          const dxGap = Math.max(bx - (ax + aw), ax - (bx + bw));
+          const dyGap = Math.max(by - (ay + ah), ay - (by + bh));
+          const separation = Math.hypot(Math.max(0, dxGap), Math.max(0, dyGap));
+          if (separation < UI_LAYOUT_AUDIT_DEFAULTS.mobileMinAdjacentGapPx - 0.01) {
+            findings.push({
+              ...baseIssueFields,
+              code: "TOUCH_TARGET_SPACING_TOO_TIGHT",
+              severity: layoutStable ? "blocking" : "warning",
+              confidence: "confirmed",
+              target: a.target,
+              blocker: b.target,
+              rectCss: a.rectCss,
+              hint: sanitizeDiagnosticText(
+                `Gap between "${a.target}" and "${b.target}" is ${round1(separation)}px (<8px minimum); add >=8px spacing.`,
+              ),
+            });
+          }
+        }
+      }
+
+      // Verify portrait primary gameplay touch targets sit inside 65%-90% lower thumb reach band
+      if (isPortrait && safeRectCss[3] > 0) {
+        const safeTop = safeRectCss[1];
+        const safeH = safeRectCss[3];
+        for (const btn of gameplayTouchControls) {
+          const centerY = btn.rectCss[1] + btn.rectCss[3] * 0.5;
+          const yRatio = (centerY - safeTop) / safeH;
+          if (
+            yRatio < UI_LAYOUT_AUDIT_DEFAULTS.mobilePortraitThumbReachMin ||
+            yRatio > UI_LAYOUT_AUDIT_DEFAULTS.mobilePortraitThumbReachMax
+          ) {
+            findings.push({
+              ...baseIssueFields,
+              code: "TOUCH_REACH_ZONE_VIOLATION",
+              severity: layoutStable ? "blocking" : "warning",
+              confidence: "confirmed",
+              target: btn.target,
+              rectCss: btn.rectCss,
+              hint: sanitizeDiagnosticText(
+                `Portrait touch target "${btn.target}" sits at ${Math.round(yRatio * 100)}% of safe height (expected 65%-90% comfortable lower thumb band).`,
+              ),
+            });
+          }
+        }
+      }
+    }
+  }
+
   const blockingFindings = findings.filter((f) => f.severity === "blocking");
   const fixHints = rankAndCapUiLayoutFixHints(
     findings,
@@ -1115,8 +1359,10 @@ export function evaluateUiLayoutAudit(
 
   // Per-dimension statuses ("passed" | "failed" | "unverified")
   const hasDomProbe = Boolean(parsedRaw?.probeDetected);
-  const touchControlCount = (parsedRaw?.controls ?? []).filter((c) => c.isTouch).length +
-    (parsedRaw?.undersizedTouchButtons.length ?? 0);
+  const touchProbe = options.gameplayTouchProbe;
+  const hasDeclaredGestureControl = touchProbe?.gameplayTarget === true && declaredGestureRegions.some(({ rectCss: [x, y, width, height] }) =>
+    touchProbe.x >= Math.max(x, safeRectCss[0]) && touchProbe.x < Math.min(x + width, safeRectCss[0] + safeRectCss[2]) &&
+    touchProbe.y >= Math.max(y, safeRectCss[1]) && touchProbe.y < Math.min(y + height, safeRectCss[1] + safeRectCss[3]));
 
   const geometryFailed = blockingFindings.some(
     (f) => f.code === "HUD_OFFSCREEN_CLIPPED" || f.code === "TEXT_OVERFLOW_CLIPPED",
@@ -1124,32 +1370,53 @@ export function evaluateUiLayoutAudit(
   const occlusionFailed = blockingFindings.some(
     (f) => f.code === "TOUCH_CONTROL_OCCLUDED" || f.code === "CONTROL_OVERLAP_BLOCKED",
   );
-  const touchFailed = blockingFindings.some((f) => f.code === "TOUCH_TARGET_TOO_SMALL");
+  const touchFailed = blockingFindings.some(
+    (f) =>
+      f.code === "TOUCH_TARGET_TOO_SMALL" ||
+      f.code === "MOBILE_DUAL_PADS_IN_PORTRAIT" ||
+      f.code === "MOBILE_BUTTON_CAP_EXCEEDED" ||
+      f.code === "MOBILE_CHROME_BUDGET_EXCEEDED" ||
+      f.code === "TOUCH_TARGET_SPACING_TOO_TIGHT" ||
+      f.code === "TOUCH_REACH_ZONE_VIOLATION",
+  );
   const safeAreaFailed = blockingFindings.some((f) => f.code === "SAFE_AREA_VIOLATION");
 
   const hasDeclaredLayout = Boolean(parsedRaw?.hasExplicitAuditMarkers);
   const domVerified = hasDomProbe && layoutStable && hasDeclaredLayout;
-  const unscaledMobileViewport = viewport === "mobile" && Math.abs(vv.scale - 1) <= 0.01;
+  const unscaledMobileViewport = isMobileVp && Math.abs(vv.scale - 1) <= 0.01;
   const hasHitSample = Boolean(parsedRaw?.elementsFromPointAvailable &&
     (parsedRaw.hitSampledControlCount ?? (parsedRaw.overlappingControls.some(o => o.hitConfirmed) ? 1 : 0)) > 0);
+  const touchErgonomicsPassed =
+    domVerified &&
+    unscaledMobileViewport &&
+    (gameplayTouchControls.length > 0 || hasDeclaredGestureControl) &&
+    !findings.some(
+      (f) =>
+        f.code === "TOUCH_TARGET_TOO_SMALL" ||
+        f.code === "MOBILE_DUAL_PADS_IN_PORTRAIT" ||
+        f.code === "MOBILE_BUTTON_CAP_EXCEEDED" ||
+        f.code === "MOBILE_CHROME_BUDGET_EXCEEDED" ||
+        f.code === "TOUCH_TARGET_SPACING_TOO_TIGHT" ||
+        f.code === "TOUCH_REACH_ZONE_VIOLATION",
+    );
   const dimensions: UiLayoutAuditDimensions = {
     geometryAndClipping: geometryFailed ? "failed" : domVerified ? "passed" : "unverified",
     hitOcclusion: !hasDomProbe
       ? "unverified"
       : occlusionFailed
         ? "failed"
-        : domVerified && hasHitSample ? "passed" : "unverified",
-    touchErgonomics: !hasDomProbe || viewport === "desktop"
+        : domVerified && (hasHitSample || hasDeclaredGestureControl) ? "passed" : "unverified",
+    touchErgonomics: !hasDomProbe || !isMobileVp
       ? "unverified"
       : touchFailed
         ? "failed"
-        : domVerified && unscaledMobileViewport && touchControlCount > 0 && !findings.some(f => f.code === "TOUCH_TARGET_TOO_SMALL")
+        : touchErgonomicsPassed
           ? "passed" : "unverified",
     safeArea: !hasDomProbe
       ? "unverified"
       : safeAreaFailed
         ? "failed"
-        : viewport === "desktop" || (domVerified && unscaledMobileViewport && hasAnySafeInset(effectiveInsets) &&
+        : !isMobileVp || (domVerified && unscaledMobileViewport && hasAnySafeInset(effectiveInsets) &&
             safeRectCss[2] > 0 && safeRectCss[3] > 0 && safeAreaViolations.length === 0)
           ? "passed" : "unverified",
     canvasCredibility: canvasEval.report.status,
@@ -1418,12 +1685,35 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
         isControl: Boolean(x.isControl),
         explicitControl: Boolean(x.explicitControl),
         explicitHud: Boolean(x.explicitHud),
+        ...(typeof x.isShellChrome === "boolean" ? { isShellChrome: x.isShellChrome } : {}),
         ...(typeof x.group === "string" && x.group.trim() ? { group: sanitizeDomToken(x.group, "group") } : {}),
       }));
   };
 
   const controls = parseElementList(r.controls);
   const hudElements = parseElementList(r.hudElements);
+  const declaredGestureRegions: RawDeclaredGestureRegion[] | undefined = Array.isArray(r.declaredGestureRegions)
+    ? r.declaredGestureRegions
+        .filter(
+          (x): x is Record<string, unknown> =>
+            Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string"),
+        )
+        .slice(0, 16)
+        .map((x) => ({
+          id: sanitizeDomToken(x.id, "gesture-zone"),
+          rectCss: normalizeRectTuple(x.rectCss),
+          ...(typeof x.paradigm === "string" && x.paradigm.trim() ? { paradigm: sanitizeDomToken(x.paradigm, "gesture") } : {}),
+          ...(Array.isArray(x.actionIds)
+            ? {
+                actionIds: x.actionIds
+                  .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+                  .slice(0, 12)
+                  .map((a) => sanitizeDomToken(a, "action")),
+              }
+            : {}),
+          visible: x.visible !== false,
+        }))
+    : undefined;
   const issues = Array.isArray(r.issues)
     ? r.issues
         .filter((x): x is string => typeof x === "string")
@@ -1485,6 +1775,7 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
     ...(safeAreaViolations ? { safeAreaViolations } : {}),
     ...(controls ? { controls } : {}),
     ...(hudElements ? { hudElements } : {}),
+    ...(declaredGestureRegions ? { declaredGestureRegions } : {}),
     issues,
     passed: typeof r.passed === "boolean" ? r.passed : issues.length === 0,
   };
@@ -1968,6 +2259,17 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       return labelOf(el);
     };
 
+    const isShellChromeControl = (el) => {
+      const id = String(el.id || "").toLowerCase();
+      const ctrl = String(getAttr(el, "data-pm-control") || "").toLowerCase();
+      const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+      if (hasAttr(el, "data-pressmake-start")) return true;
+      if (/^(?:btn-)?(?:hud-)?(?:start|restart|replay|pause|resume|mute|replay-hint)(?:-btn)?$/.test(id)) return true;
+      if (/^(?:hud-)?(?:start|restart|replay|pause|resume|mute|replay-hint)(?:-btn)?$/.test(ctrl)) return true;
+      if (cls.includes("hud-icon-btn")) return true;
+      return false;
+    };
+
     const isTouchControl = (el, st) => {
       if (hasAttr(el, "data-pm-control") || hasAttr(el, "data-touch")) return true;
       const tag = String(el.tagName || "").toUpperCase();
@@ -2011,6 +2313,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
     const safeAreaViolations = [];
     const controlRects = [];
     const hudRects = [];
+    const declaredGestureRegions = [];
     let hasExplicitAuditMarkers = false;
 
     const SKIP_TAGS = new Set(["HTML", "BODY", "SCRIPT", "STYLE", "LINK", "META", "NOSCRIPT", "PATH", "BR"]);
@@ -2056,10 +2359,21 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       const rectCss = toRectCss(rect);
       if (isDecorative(el)) continue;
       const active = !el.disabled && getAttr(el, "aria-disabled") !== "true" && !pointerEventsNone;
+      const shellChrome = isShellChromeControl(el);
       const touch = active && isTouchControl(el, st);
       const isButtonLike = tag === "BUTTON" || (tag === "A" && hasAttr(el, "href")) ||
         ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || String(getAttr(el, "role") || "").toLowerCase() === "button";
       const isControl = active && (touch || isButtonLike || explicitControl);
+
+      if (hasAttr(el, "data-pm-gesture-zone") || hasAttr(el, "data-pm-gesture-surface")) {
+        hasExplicitAuditMarkers = true;
+        declaredGestureRegions.push({
+          id: target,
+          rectCss,
+          paradigm: sanitizeId(getAttr(el, "data-pm-gesture-surface") || getAttr(el, "data-pm-gesture-zone") || "gesture"),
+          visible: true,
+        });
+      }
 
       if (touch) {
         if (rect.width < 35.5 || rect.height < 35.5) {
@@ -2081,9 +2395,9 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
             explicitControl,
           });
         }
-        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: true, isControl: true, explicitControl, explicitHud });
+        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: true, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
       } else if (isControl) {
-        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isControl: true, explicitControl, explicitHud });
+        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
       }
 
       const hasDirectText = hasOwnText(el);
@@ -2193,8 +2507,20 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
           if (![left, top, width, height].every(Number.isFinite) || width < 1 || height < 1) continue;
           const target = sanitizeId(item.id || item.actionId || item.key || ("canvas-ui-" + i)) || ("canvas-ui-" + i);
           const rectCss = [Math.round(left), Math.round(top), Math.round(width), Math.round(height)];
+          if (item.kind === "gesture-zone" || item.kind === "direct-touch") {
+            declaredGestureRegions.push({
+              id: target,
+              rectCss,
+              ...(typeof item.paradigm === "string" ? { paradigm: sanitizeId(item.paradigm) } : {}),
+              ...(Array.isArray(item.actionIds) ? { actionIds: item.actionIds.map((a) => sanitizeId(String(a))).filter(Boolean).slice(0, 12) } : {}),
+              visible: item.visible !== false,
+            });
+            continue;
+          }
           const isTouch = item.kind === "touch" || item.isTouch === true;
           const isControl = isTouch || item.kind === "control" || Boolean(item.actionId);
+          if (isControl && controlRects.some((control) => control.el && control.target === target &&
+            control.rectCss.every((value, index) => Math.abs(value - rectCss[index]) <= 1))) continue;
           const right = left + width, bottom = top + height;
           const completelyOff = right <= vpLeft + 1 || left >= vpRight - 1 || bottom <= vpTop + 1 || top >= vpBottom - 1;
           const partiallyOff = !completelyOff && (left < vpLeft - 1 || right > vpRight + 1 || top < vpTop - 1 || bottom > vpBottom + 1);
@@ -2440,6 +2766,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       isControl: entry.isControl,
       explicitControl: entry.explicitControl,
       explicitHud: entry.explicitHud,
+      ...(entry.isShellChrome ? { isShellChrome: true } : {}),
       ...(entry.group ? { group: sanitizeId(entry.group) } : {}),
     });
 
@@ -2472,6 +2799,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       safeAreaViolations: safeAreaViolations.slice(0, 32),
       controls: controlRects.slice(0, 48).map(toSummary),
       hudElements: hudRects.slice(0, 48).map(toSummary),
+      ...(declaredGestureRegions.length > 0 ? { declaredGestureRegions: declaredGestureRegions.slice(0, 16) } : {}),
       issues,
       passed: issues.length === 0,
     };

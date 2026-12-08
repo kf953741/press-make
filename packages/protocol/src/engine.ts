@@ -5,12 +5,36 @@ import type { LookPresetId, SceneAuditPolicy, WorldThemeId } from "./look-spec.j
 export type EngineId = "phaser-2d" | "three-3d" | "godot-4" | (string & {});
 
 export interface ViewportPreset {
-  id: "desktop" | "mobile";
+  id: "desktop" | "mobile" | "mobile-landscape";
   width: number;
   height: number;
   isMobile: boolean;
   hasTouch: boolean;
 }
+
+export const DESKTOP_VIEWPORT_PRESET: ViewportPreset = Object.freeze({
+  id: "desktop",
+  width: 1280,
+  height: 720,
+  isMobile: false,
+  hasTouch: false,
+});
+
+export const MOBILE_PORTRAIT_VIEWPORT_PRESET: ViewportPreset = Object.freeze({
+  id: "mobile",
+  width: 390,
+  height: 844,
+  isMobile: true,
+  hasTouch: true,
+});
+
+export const MOBILE_LANDSCAPE_VIEWPORT_PRESET: ViewportPreset = Object.freeze({
+  id: "mobile-landscape",
+  width: 844,
+  height: 390,
+  isMobile: true,
+  hasTouch: true,
+});
 
 export interface PlaytestProfile {
   engineId: EngineId;

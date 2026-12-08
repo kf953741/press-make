@@ -29,6 +29,12 @@ import {
   wrapPcm16LeToWav,
 } from "./gemini-media.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
+import {
+  DEFAULT_OPENAI_UI_IMAGE_MODEL,
+  DEFAULT_OPENROUTER_UI_IMAGE_MODEL,
+  buildTransparentAssetPrompt,
+  resolveImageModelCapability,
+} from "./ui-image-models.js";
 
 const DEFAULT_MEDIA_TIMEOUT_MS = 120_000;
 const MAX_DOWNLOAD_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
@@ -543,19 +549,25 @@ export async function generateImageWithOpenAiCompat(
   }
 
   const provider = req.providerId?.trim() || "openai";
-  const model = req.model?.trim() || "gpt-image-1";
+  const model = req.model?.trim() || DEFAULT_OPENAI_UI_IMAGE_MODEL;
   const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const aspectRatio: MediaAspectRatio = req.aspectRatio ?? "1:1";
   const size = OPENAI_ASPECT_RATIO_TO_SIZE[aspectRatio] ?? "1024x1024";
+  const capability = resolveImageModelCapability(provider, model);
+  const effectivePrompt =
+    req.transparentBackground === true
+      ? buildTransparentAssetPrompt(prompt, { supportsNativeAlpha: capability.supportsNativeAlpha })
+      : prompt;
 
   const body: Record<string, unknown> = {
     model,
-    prompt,
+    prompt: effectivePrompt,
     n: 1,
     size,
   };
-  if (req.transparentBackground === true && /^gpt-image/i.test(model)) {
+  if (req.transparentBackground === true && capability.supportsNativeAlpha) {
     body.background = "transparent";
+    body.output_format = "png";
   }
 
   const headers: Record<string, string> = {
@@ -716,11 +728,12 @@ export async function generateImageWithOpenRouterChat(
   }
 
   const provider = req.providerId?.trim() || "openrouter";
-  const model = req.model?.trim() || "google/gemini-2.5-flash-image-preview";
+  const model = req.model?.trim() || DEFAULT_OPENROUTER_UI_IMAGE_MODEL;
   const fetchFn = req.fetchImpl ?? globalThis.fetch;
+  const capability = resolveImageModelCapability(provider, model);
 
   const effectivePrompt = req.transparentBackground
-    ? `${rawPrompt}\n\nRender the subject cleanly isolated on a single solid uniform background color with crisp edges so the background can be cleanly removed.`
+    ? buildTransparentAssetPrompt(rawPrompt, { supportsNativeAlpha: capability.supportsNativeAlpha })
     : rawPrompt;
 
   const contentParts: Array<Record<string, unknown>> = [];
@@ -946,8 +959,9 @@ async function generateImageWithGeminiCompat(
       },
     });
   }
+  const capability = resolveImageModelCapability(provider, model);
   const effectivePrompt = req.transparentBackground
-    ? `${rawPrompt}\n\nRender the subject cleanly isolated on a single solid uniform background color with crisp edges so the background can be cleanly removed.`
+    ? buildTransparentAssetPrompt(rawPrompt, { supportsNativeAlpha: capability.supportsNativeAlpha })
     : rawPrompt;
   parts.push({ text: effectivePrompt });
 

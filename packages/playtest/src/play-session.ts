@@ -29,11 +29,12 @@ import {
 } from "./representative-audio.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
 
-export type PlaySessionViewportId = "desktop" | "mobile";
+export type PlaySessionViewportId = "desktop" | "mobile" | "mobile-landscape";
 
 export const PLAY_SESSION_VIEWPORTS: Record<PlaySessionViewportId, ViewportPreset> = {
   desktop: { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
   mobile: { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+  "mobile-landscape": { id: "mobile-landscape", width: 844, height: 390, isMobile: true, hasTouch: true },
 };
 
 export const DEFAULT_PLAY_SESSION_MAX_CONCURRENT = 2;
@@ -824,7 +825,7 @@ export class PlaytestSessionLifecycle {
       if (step.type === "click") {
         const button = step.button ?? "left";
         const doubleClick = step.doubleClick === true;
-        const useTouch = session.viewport === "mobile" && button === "left" && !doubleClick;
+        const useTouch = PLAY_SESSION_VIEWPORTS[session.viewport].hasTouch && button === "left" && !doubleClick;
 
         const selector = step.selector?.trim();
         const label = step.label?.trim();
@@ -884,7 +885,7 @@ export class PlaytestSessionLifecycle {
         await page.drag({ x: sx, y: sy }, { x: ex, y: ey }, {
           steps,
           holdMs,
-          touch: session.viewport === "mobile",
+          touch: PLAY_SESSION_VIEWPORTS[session.viewport].hasTouch,
           signal,
         });
         return {

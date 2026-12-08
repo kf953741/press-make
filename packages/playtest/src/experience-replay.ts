@@ -1,26 +1,60 @@
-import type { ExperienceProbe, GameSnapshot, InputTraceStep, ViewportPreset } from "@pressmake/protocol";
+import type {
+  ExperienceProbe,
+  GameSnapshot,
+  InputTraceStep,
+  MobileGestureProbeEvidence,
+  ViewportPreset,
+} from "@pressmake/protocol";
 import { readFile } from "node:fs/promises";
 import { decodeStandardPngRgba } from "./png.js";
 import type { DrainedTrajectory, QualityInputCommand } from "./core-assertions.js";
 
-type Input = ExperienceProbe["desktop"][number];
-type Point = Extract<Input, { type: "tap" }>["at"];
-type ConditionalInput = Extract<Input, { until?: unknown }>;
+type BaseInput = ExperienceProbe["desktop"][number];
+type Point = Extract<BaseInput, { type: "tap" }>["at"];
+type ConditionalInput = Extract<BaseInput, { until?: unknown }>;
 type ReplayUntil = NonNullable<ConditionalInput["until"]>;
 
-interface ReplayDriver {
+export type ExtendedExperienceProbe = ExperienceProbe;
+
+export interface ReplayDriver {
   send: (...args: QualityInputCommand) => Promise<unknown>;
   evaluate: (script: string) => Promise<unknown>;
   readSnapshot: () => Promise<GameSnapshot | null>;
   pause: (ms: number) => Promise<void>;
 }
 
-async function locate(point: Point, view: ViewportPreset, driver: ReplayDriver) {
+export function resolveExperienceProbeSequence(
+  probe: ExperienceProbe | ExtendedExperienceProbe,
+  view: ViewportPreset,
+): readonly BaseInput[] {
+  return view.id === "mobile-landscape" ? probe[view.id] ?? probe.mobile : probe[view.id];
+}
+
+const inPageGestureZones = `(() => {
+  const entries = globalThis.__PRESSMAKE__?.getUiLayout?.() ?? globalThis.__PRESSMAKE_UI_LAYOUT__;
+  return Array.isArray(entries) ? entries.slice(0, 64).filter(entry => entry && entry.visible !== false &&
+    ["gesture-zone", "direct-touch"].includes(entry.kind) && typeof entry.id === "string" &&
+    Array.isArray(entry.rectCss) && entry.rectCss.length === 4 && entry.rectCss.every(Number.isFinite)) : [];
+})()`;
+
+async function locate(point: Point, view: ViewportPreset, driver: Pick<ReplayDriver, "evaluate">) {
   if ("x" in point) return { x: point.x * (view.width - 1), y: point.y * (view.height - 1) };
-  const target = await driver.evaluate('(() => { const el = document.querySelector(' +
-    JSON.stringify('[data-pm-action="' + point.target + '"]') +
-    '); if (!el) return null; const r = el.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;' +
-    ' return r.width && r.height && el.contains(document.elementFromPoint(x,y)) ? {x,y} : null; })()');
+  const target = await driver.evaluate(
+    "(() => {" +
+      "const id = " + JSON.stringify(point.target) + ";" +
+      'const key = CSS.escape(id);' +
+      'for (const el of document.querySelectorAll(`[data-pm-action="${key}"], [data-pm-gesture-zone="${key}"]`)) {' +
+      "  const r = el.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;" +
+      "  if (r.width && r.height && el.contains(document.elementFromPoint(x,y))) return {x,y}; }" +
+      "const declared = " + inPageGestureZones + ";" +
+      "for (const zone of declared.filter(entry => entry.id === id || entry.actionIds?.includes(id))) {" +
+      "  const [left, top, width, height] = zone.rectCss; const x = left + width / 2, y = top + height / 2;" +
+      "  const hit = document.elementFromPoint(x, y);" +
+      '  if (width >= 44 && height >= 44 && hit?.closest("canvas, [data-pm-gesture-surface], [data-pm-gesture-zone]")) return {x,y};' +
+      "}" +
+      "return null;" +
+    "})()",
+  );
   if (typeof target !== "object" || !target || !("x" in target) || !("y" in target) ||
       typeof target.x !== "number" || typeof target.y !== "number" ||
       !(target.x >= 0 && target.x < view.width && target.y >= 0 && target.y < view.height)) {
@@ -111,11 +145,12 @@ async function waitForReplayCondition(
 
 /** Send real, bounded browser inputs. The project supplies data only, never an evaluation script. */
 export async function replayExperience(
-  probe: ExperienceProbe, view: ViewportPreset, driver: ReplayDriver, trace: InputTraceStep[],
+  probe: ExperienceProbe | ExtendedExperienceProbe, view: ViewportPreset, driver: ReplayDriver, trace: InputTraceStep[],
 ): Promise<string> {
   const before = await driver.readSnapshot();
   if (!before || before.phase !== "playing") throw new Error("Representative action requires a playing frame");
-  for (const input of probe[view.id]) {
+  const sequence = resolveExperienceProbeSequence(probe, view);
+  for (const input of sequence) {
     const tick = (await driver.readSnapshot())?.tick ?? before.tick;
     if (input.type === "wait") {
       await waitForReplayCondition(input.until, driver, before);
@@ -216,20 +251,33 @@ export async function replayExperience(
       else await driver.send("Input.dispatchMouseEvent", { type: "mousePressed", ...start, button: "left", buttons: 1, clickCount: 1 });
       try {
         if (input.type === "drag") {
-          for (let i = 1; i <= 8; i++) {
-            const pos = { x: start.x + (end.x - start.x) * i / 8, y: start.y + (end.y - start.y) * i / 8 };
+          const steps = Math.max(1, Math.min(32, Math.round(input.steps ?? 8)));
+          const stepDelayMs =
+            input.durationMs !== undefined && input.durationMs > 0
+              ? Math.max(4, Math.round(input.durationMs / steps))
+              : 16;
+          for (let i = 1; i <= steps; i++) {
+            const pos = { x: start.x + (end.x - start.x) * i / steps, y: start.y + (end.y - start.y) * i / steps };
             if (view.hasTouch) await driver.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ ...pos, id: 1 }] });
             else await driver.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos, button: "left", buttons: 1 });
-            await driver.pause(16);
+            await driver.pause(stepDelayMs);
           }
           // A real virtual stick stays deflected until the finger comes up.
           // Hold the end of the same native gesture, without re-sending events.
           if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
           else if (input.holdMs) await driver.pause(input.holdMs);
+        } else if (input.holdMs && input.holdMs > 0) {
+          await driver.pause(input.holdMs);
         }
       } finally {
-        if (view.hasTouch) await driver.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-        else await driver.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
+        if (view.hasTouch) {
+          await driver.send("Input.dispatchTouchEvent", {
+            type: input.type === "drag" && input.cancel ? "touchCancel" : "touchEnd",
+            touchPoints: [],
+          });
+        } else {
+          await driver.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
+        }
       }
     }
     await driver.pause(65);
@@ -263,20 +311,138 @@ function outcomeWaitAllowance(probe: ExperienceProbe): number {
 }
 
 /** Leave room for the same sequence in an independent idle run, including compositor and CDP latency. */
-export function replayControlDuration(probe: ExperienceProbe, view: ViewportPreset): number {
-  const gestures = probe[view.id].reduce((ms, input) =>
+export function replayControlDuration(probe: ExperienceProbe | ExtendedExperienceProbe, view: ViewportPreset): number {
+  const sequence = resolveExperienceProbeSequence(probe, view);
+  const gestures = sequence.reduce((ms, input) =>
     ms + 150 + (
       "until" in input && input.until
-        ? input.until.timeoutMs + (input.type === "drag" ? 280 : 0)
+        ? input.until.timeoutMs + (input.type === "drag" ? (input.durationMs ?? 280) : 0)
         : input.type === "key"
         ? input.holdMs ?? 90
         : input.type === "chord" || input.type === "multiTap"
           ? input.holdMs ?? 120
           : input.type === "drag"
-            ? 280 + (input.holdMs ?? 0)
-            : 0
+            ? (input.durationMs ?? 280) + (input.holdMs ?? 0)
+            : input.type === "tap" ? input.holdMs ?? 0 : 0
     ), 0);
   return gestures + (probe.settleMs ?? 100) + outcomeWaitAllowance(probe) + 600;
+}
+
+export interface GestureProbeSpec {
+  readonly gestureType: "tap" | "hold" | "swipe" | "cancel";
+  readonly zoneId?: string;
+  readonly actionId?: string;
+  readonly from: Point;
+  readonly to?: Point;
+  /** Hold duration in ms (for `hold`, defaults to 180ms >= 160ms). */
+  readonly holdMs?: number;
+  /** Swipe duration in ms (defaults to 140ms). */
+  readonly durationMs?: number;
+  /** Interpolated swipe steps (defaults to 8). */
+  readonly steps?: number;
+  /** Optional metric name expected to change (or stay unchanged on cancel/blocked). */
+  readonly expectMetricName?: string;
+  /** When true, asserts ZERO gameplay state/metric change occurred (e.g. cancelled or menu-blocked gesture). */
+  readonly expectNoCommit?: boolean;
+  /** Independent no-input state at the observed tick, needed to verify blocked input. */
+  readonly readIdleSnapshot?: (tick: number) => GameSnapshot | undefined;
+}
+
+/**
+ * Dispatches an explicit native touch gesture probe (tap, >=160ms hold, directional swipe with
+ * explicit duration + steps, or touchCancel) against a declared zone and returns verifiable
+ * `MobileGestureProbeEvidence`.
+ */
+export async function runMobileGestureProbe(
+  spec: GestureProbeSpec,
+  view: ViewportPreset,
+  driver: ReplayDriver,
+): Promise<MobileGestureProbeEvidence> {
+  if (!view.hasTouch) throw new Error(`A native touch viewport is required for ${spec.gestureType}`);
+  if (spec.gestureType === "swipe" && !spec.to) throw new Error("A swipe requires an endpoint");
+  const before = await driver.readSnapshot();
+  const start = await locate(spec.from, view, driver);
+  const end = spec.to ? await locate(spec.to, view, driver) : start;
+  const startedAt = performance.now();
+
+  await driver.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ ...start, id: 1 }],
+  });
+
+  try {
+    if (spec.gestureType === "hold") {
+      await driver.pause(Math.min(1500, Math.max(160, spec.holdMs ?? 180)));
+    } else if (spec.gestureType === "swipe" || spec.gestureType === "cancel") {
+      const steps = Math.max(2, Math.min(32, Math.round(spec.steps ?? 8)));
+      const durationMs = Math.min(800, Math.max(32, Math.round(spec.durationMs ?? 140)));
+      const stepPause = Math.max(4, Math.round(durationMs / steps));
+      for (let i = 1; i <= steps; i++) {
+        const pos = {
+          x: start.x + ((end.x - start.x) * i) / steps,
+          y: start.y + ((end.y - start.y) * i) / steps,
+        };
+        await driver.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ ...pos, id: 1 }],
+        });
+        await driver.pause(stepPause);
+      }
+    } else if (spec.holdMs && spec.holdMs > 0) {
+      await driver.pause(spec.holdMs);
+    }
+  } finally {
+    await driver.send("Input.dispatchTouchEvent", {
+      type: spec.gestureType === "cancel" ? "touchCancel" : "touchEnd",
+      touchPoints: [],
+    });
+  }
+
+  await driver.pause(60);
+  const after = await driver.readSnapshot();
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  let stateChanged = false;
+  const idle = after && spec.readIdleSnapshot?.(after.tick);
+  const comparable = before && after && before.seed === after.seed && before.sceneId === after.sceneId && after.tick >= before.tick;
+  const observedAgainstIdle = comparable && idle && idle.seed === after.seed && idle.sceneId === after.sceneId && idle.tick === after.tick;
+  if (comparable) {
+    const reference = observedAgainstIdle ? idle : before;
+    if (spec.expectMetricName) {
+      stateChanged = reference.metrics[spec.expectMetricName] !== after.metrics[spec.expectMetricName];
+    } else {
+      stateChanged =
+        reference.phase !== after.phase ||
+        JSON.stringify(reference.metrics) !== JSON.stringify(after.metrics);
+    }
+  }
+
+  return {
+    viewportId: view.id,
+    gestureType: spec.gestureType,
+    ...(spec.zoneId ? { zoneId: spec.zoneId } : {}),
+    ...(spec.actionId ? { actionId: spec.actionId } : {}),
+    dispatched: true,
+    stateChanged,
+    ...(spec.expectNoCommit && observedAgainstIdle ? { committedOnBlockedOrCancelled: stateChanged } : {}),
+    durationMs,
+  };
+}
+
+/** Selects a representative native gesture from the game's reachable input zones. */
+export async function findDeclaredMobileGesture(view: ViewportPreset, driver: Pick<ReplayDriver, "evaluate">): Promise<GestureProbeSpec | undefined> {
+  if (!view.hasTouch) return undefined;
+  const zones = await driver.evaluate(inPageGestureZones) as Array<{ id: string; paradigm?: string; actionIds?: string[] }> | null;
+  if (!Array.isArray(zones)) return undefined;
+  const zone = zones.find((item) => item.actionIds?.includes("light-attack")) ?? zones.find((item) => item.actionIds?.length);
+  if (!zone) return undefined;
+  const from = { target: zone.id };
+  const actionId = zone.actionIds![0]!;
+  if (zone.paradigm === "one-thumb-drag-steer" || zone.paradigm === "floating-stick-minimal-arc") {
+    const start = await locate(from, view, driver);
+    return { gestureType: "swipe", from, to: { x: Math.min(0.96, (start.x + 58) / (view.width - 1)), y: start.y / (view.height - 1) }, zoneId: zone.id, actionId };
+  }
+  return { gestureType: zone.paradigm === "steer-zones" ? "hold" : "tap", from, zoneId: zone.id, actionId };
 }
 
 export async function assessExperienceResult(params: {

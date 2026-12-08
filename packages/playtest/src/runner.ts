@@ -3,7 +3,7 @@ import {
   armRepresentativeCadence, measurePlayingAnimationFrames,
   summarizeFrameCadence, summarizeRepresentativeCadence,
 } from "./frame-cadence.js";
-import { assessExperienceResult, replayControlDuration, replayExperience } from "./experience-replay.js";
+import { assessExperienceResult, findDeclaredMobileGesture, replayControlDuration, replayExperience, runMobileGestureProbe } from "./experience-replay.js";
 import { applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
 import {
   IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
@@ -29,6 +29,7 @@ import {
   type ExperienceProbe,
   type GameSnapshot,
   type InputTraceStep,
+  type MobileGestureProbeEvidence,
   type PlaytestEvidence,
   type PlaytestProfile,
   type RuntimeEnvironmentInfo,
@@ -826,6 +827,7 @@ export class PlaywrightPlaytestRunner {
     const vp = params.viewport;
     const context = await params.browser.newContext({
       viewport: { width: vp.width, height: vp.height },
+      ...(vp.isMobile ? { screen: { width: vp.width, height: vp.height } } : {}),
       isMobile: vp.isMobile,
       hasTouch: vp.hasTouch,
       ...(params.softwareWebgl ? { deviceScaleFactor: 1 } : {}),
@@ -1414,6 +1416,7 @@ export class PlaywrightPlaytestRunner {
       let beforeInputFrame: string | undefined;
       let snapInputStart: GameSnapshot | null = null;
       let inputDelivery: InputDeliveryBoundary | null = null;
+      let gestureEvidence: MobileGestureProbeEvidence | undefined;
       let snapInputEnd: GameSnapshot | null = null;
       let snapAfterRestart: GameSnapshot | null = null;
       let postRestartDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -1458,6 +1461,9 @@ export class PlaywrightPlaytestRunner {
 
           await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
           const firstInputTraceIndex = trace.length;
+          const gesture = vp.hasTouch && !params.profile.experienceProbe
+            ? await findDeclaredMobileGesture(vp, { evaluate: script => page.evaluate(script) })
+            : undefined;
           if (params.profile.experienceProbe) {
             const probe = params.profile.experienceProbe;
             const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
@@ -1487,6 +1493,22 @@ export class PlaywrightPlaytestRunner {
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             inputDrained.points.push(...drained.points);
             inputDrained.violations.push(...drained.violations);
+          } else if (gesture) {
+            const cdp = await inputContext.newCDPSession(page);
+            try {
+              gestureEvidence = await runMobileGestureProbe(gesture, vp, {
+                send: (method, args) => cdp.send(method, args),
+                evaluate: script => page.evaluate(script),
+                readSnapshot: async () => { const result = await readSnapshotSafe(page); return result.ok ? result.snapshot : null; },
+                pause: ms => page.waitForTimeout(ms),
+              });
+            } finally {
+              await cdp.detach().catch(() => {});
+            }
+            const delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
+            if (delivery?.nativeTouch) trace.push({ tick: delivery.tick, action: "pointer_tap", xRatio: delivery.nativeTouch.x / vp.width, yRatio: delivery.nativeTouch.y / vp.height });
+            await waitForRecordedTick(page, actionRecordingEndTick(snapInputStart?.tick ?? 1, delivery?.tick), 3000);
+            inputDrained = await drainRecordedTrajectory(page, gameplayMode);
           } else if (vp.hasTouch && gameplayMode === "sandbox-pointer") {
             // Illustrative or secondary action buttons must not steal input from a pointer sandbox.
             const startTick = snapInputStart?.tick ?? 1;
@@ -1859,6 +1881,9 @@ export class PlaywrightPlaytestRunner {
       quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         ...(params.artifact?.artifactDigestHex ? { artifactDigestHex: params.artifact.artifactDigestHex } : {}),
+        ...(vp.hasTouch && inputCheck.ok && inputDelivery?.nativeTouch ? { gameplayTouchProbe: inputDelivery.nativeTouch } : {}),
+        ...(gestureEvidence && inputDelivery?.nativeTouch ? { gestureProbeEvidence: { ...gestureEvidence, stateChanged: inputCheck.ok } } : {}),
+        verifiedCombatInput: inputCheck.ok && experienceAssertionIndex >= 0 && assertions[experienceAssertionIndex]?.passed === true,
         representativeAudio,
         evaluate: script => page.evaluate(script),
         capture: () => page.screenshot(screenshotOpts),

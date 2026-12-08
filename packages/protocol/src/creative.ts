@@ -336,11 +336,14 @@ const replayUntil = z.object({
   timeoutMs: z.number().int().min(100).max(5000),
 }).strict();
 const replayInput = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("tap"), at: replayPoint }).strict(),
+  z.object({ type: z.literal("tap"), at: replayPoint, holdMs: z.number().int().min(0).max(1500).optional() }).strict(),
   z.object({ type: z.literal("wait"), until: replayUntil }).strict(),
   z.object({
     type: z.literal("drag"), from: replayPoint, to: replayPoint,
     holdMs: z.number().int().min(0).max(1500).optional(),
+    durationMs: z.number().int().min(32).max(800).optional(),
+    steps: z.number().int().min(2).max(32).optional(),
+    cancel: z.literal(true).optional(),
     until: replayUntil.optional(),
   }).strict(),
   z.object({
@@ -362,7 +365,7 @@ const replayInput = z.discriminatedUnion("type", [
     until: replayUntil.optional(),
   }).strict(),
 ]).superRefine((input, ctx) => {
-  if ("holdMs" in input && input.holdMs !== undefined && input.until) {
+  if ("holdMs" in input && input.holdMs !== undefined && "until" in input && input.until) {
     ctx.addIssue({ code: "custom", message: "Use either a fixed holdMs or a bounded until condition" });
   }
 });
@@ -371,16 +374,18 @@ const replaySequence = z.array(replayInput).min(1).max(6).refine(
     inputs.reduce((ms, input) => ms + ("until" in input ? input.until?.timeoutMs ?? 0 : 0), 0) <= 12_000,
   "Replay requires a real input and allows at most 12000 ms of conditional waits",
 );
+const mobileReplaySequence = replaySequence.refine(
+  inputs => inputs.every(input => input.type !== "key" && input.type !== "chord"),
+  "Mobile replay requires touch inputs",
+);
 export const ExperienceProbeSchema = z.object({
   action: z.string().trim().min(1).max(320),
   expected: z.string().trim().min(1).max(500),
   metric: z.object({ name: z.string().trim().min(1).max(80), equals: replayMetricValue }).strict().optional(),
   settleMs: z.number().int().min(0).max(1500).optional(),
-  desktop: replaySequence,
-  mobile: replaySequence.refine(
-    inputs => inputs.every(input => input.type !== "key" && input.type !== "chord"),
-    "Mobile replay requires touch inputs",
-  ),
+  desktop: replaySequence.refine(inputs => inputs.every(input => input.type !== "drag" || !input.cancel), "Touch cancellation requires a mobile viewport"),
+  mobile: mobileReplaySequence,
+  "mobile-landscape": mobileReplaySequence.optional(),
 }).strict();
 export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
 
