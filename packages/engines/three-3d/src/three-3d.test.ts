@@ -212,7 +212,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     // P1-4c: `three/addons/*` internal subpath imports MUST resolve and build cleanly!
     await writeFile(
       mainPath,
-      `import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";\nvoid GLTFLoader;\n${origMain}`,
+      `import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";\nimport { mountUiSkinBundle } from "@pressmake/game-sdk/ui-surface";\nvoid GLTFLoader;\nvoid mountUiSkinBundle;\n${origMain}`,
       "utf8",
     );
     const okAddon = await engine.validate(ws, { timeoutMs: 30_000 });

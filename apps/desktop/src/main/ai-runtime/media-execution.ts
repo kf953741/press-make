@@ -71,6 +71,7 @@ import {
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
+  migrateBuiltinImageModelRef,
   Model3dGenerationRequestSchema,
   MusicGenerationRequestSchema,
   SfxGenerationRequestSchema,
@@ -437,6 +438,8 @@ export class DesktopMediaExecutor {
     const providersById = new Map(caps.providers.map((p) => [p.id, p]));
     const cleanProviderId = requestedProviderId?.trim() || undefined;
     const cleanModelId = requestedModelId?.trim() || undefined;
+    const effectiveModelId = (provider: ProviderCatalogEntry, modelId: string) =>
+      provider.builtIn ? migrateBuiltinImageModelRef({ providerId: provider.id, modelId }, settings).ref.modelId : modelId;
 
     if (cleanProviderId) {
       const provider = providersById.get(cleanProviderId);
@@ -459,7 +462,7 @@ export class DesktopMediaExecutor {
       if (!modelId) {
         throw new Error(`服务商「${provider.displayName}」未配置可用生图模型 ID，请先在设置中填写。`);
       }
-      return { provider, modelId };
+      return { provider, modelId: effectiveModelId(provider, modelId) };
     }
 
     if (cleanModelId) {
@@ -483,7 +486,7 @@ export class DesktopMediaExecutor {
       if (configuredReady && configuredProvider) {
         return {
           provider: configuredProvider,
-          modelId: cleanModelId || configuredImage.modelId || configuredProvider.imageModels[0] || "",
+          modelId: effectiveModelId(configuredProvider, cleanModelId || configuredImage.modelId || configuredProvider.imageModels[0] || ""),
         };
       }
     }
@@ -493,7 +496,7 @@ export class DesktopMediaExecutor {
       if (resolvedProvider) {
         return {
           provider: resolvedProvider,
-          modelId: cleanModelId || caps.resolvedDefaults.image.modelId,
+          modelId: effectiveModelId(resolvedProvider, cleanModelId || caps.resolvedDefaults.image.modelId),
         };
       }
     }

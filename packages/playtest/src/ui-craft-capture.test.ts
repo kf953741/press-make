@@ -41,6 +41,39 @@ describe("Browser-bound game UI evidence", () => {
       const { mountUniversalUiSurface } = await import('/ui-surface/primitives.js');
       const { createFirstActionHint } = await import('/ui-surface/first-action-hint.js');
       const container = document.querySelector('#game');
+      const unsafeArt = {
+        path: '/should-not-render.png', width: 64, height: 64, dpr: 2,
+        insets: { top: 12, right: 12, bottom: 12, left: 12 },
+        contentPadding: { top: 42, right: 42, bottom: 42, left: 42 },
+        confidence: 'ornament-only', edgeMode: 'stretch',
+      };
+      const measureSkin = (skinBundle) => {
+        const surface = mountUniversalUiSurface({ container, title: 'Ridge Duel', skinBundle });
+        const start = surface.root.querySelector('#btn-start');
+        start.focus();
+        const startStyle = getComputedStyle(start);
+        const startSize = start.getBoundingClientRect();
+        const button = { width: startSize.width, height: startSize.height, outline: startStyle.outlineWidth,
+          outlineStyle: startStyle.outlineStyle, color: startStyle.color, background: startStyle.backgroundColor };
+        surface.update({ phase: 'paused' });
+        const panel = surface.root.querySelector('.pm-ui-panel');
+        const panelStyle = getComputedStyle(panel);
+        const frame = { border: panelStyle.border, color: panelStyle.color, padding: panelStyle.padding,
+          background: panelStyle.backgroundColor };
+        const overlays = [...surface.root.querySelectorAll('.pm-ui-skin-layer')].map(layer => ({
+          display: getComputedStyle(layer).display, backgroundImage: getComputedStyle(layer).backgroundImage,
+        }));
+        surface.unmount();
+        return { button, frame, overlays };
+      };
+      window.skinSafety = {
+        offline: measureSkin(),
+        fallback: measureSkin({
+          frameRenderMode: 'ornament-only',
+          frame: { ...unsafeArt, role: 'frame', confidence: 'validated' },
+          button: { ...unsafeArt, role: 'button' },
+        }),
+      };
       const hint = createFirstActionHint({ container, cues: [{ id: 'tip', actionId: 'light-attack', label: 'Tap to strike', motion: 'tap' }] });
       let phase = 'menu', tick = 0, strikes = 0, guards = 0, heavy = 0;
       const controls = mountMobileControls({ container, genre: 'fighter-duelist', firstActionHint: hint, isGameplayActive: () => phase === 'playing' });
@@ -56,6 +89,18 @@ describe("Browser-bound game UI evidence", () => {
       } };
       window.ui = ui; window.hint = hint; window.controls = controls;
     })()`);
+    type SkinMeasurement = {
+      button: { width: number; height: number; outline: string; outlineStyle: string };
+      frame: Record<string, string>;
+      overlays: { display: string; backgroundImage: string }[];
+    };
+    const { offline, fallback } = await page.evaluate<{ offline: SkinMeasurement; fallback: SkinMeasurement }>("window.skinSafety");
+    expect(fallback.button).toEqual(offline.button);
+    expect(fallback.frame).toEqual(offline.frame);
+    expect(fallback.button.width).toBeGreaterThanOrEqual(44);
+    expect(fallback.button.height).toBeGreaterThanOrEqual(44);
+    expect(fallback.button).toMatchObject({ outline: "3px", outlineStyle: "solid" });
+    expect(fallback.overlays).toEqual(Array.from({ length: 3 }, () => ({ display: "none", backgroundImage: "none" })));
     await page.locator("#btn-start").press("Enter");
     expect(await page.locator(".pm-first-action-hint").getAttribute("data-reduced-motion")).toBe("true");
     const cdp = await page.context().newCDPSession(page);

@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   AssetsManifestSchema,
-  assertSafeRelativePosixPath,
+  UiSkinBundleBindingSchema,
   buildTransparentAssetPrompt,
+  resolveUiSkinOutputs,
   type AssetProvenance,
   type AssetsManifest,
+  type UiSkinBundleDescriptor,
+  type UiSkinFallbackContract,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import type { RestrictedWorkspaceOps } from "./sandbox.js";
@@ -13,20 +16,24 @@ import {
   prepareTransparentUiAsset,
   type NineSliceAnalysisResult,
   type PrepareTransparentUiAssetOptions,
+  type PrepareTransparentUiAssetResult,
   type UiAssetRejectionCode,
   type UiAlphaInspection,
-  type UiNineSliceRejectReason,
   type UiSkinAlphaMode,
   type UiSkinDescriptor,
   type UiSkinEdgeMode,
   type UiSkinInsets,
 } from "./ui-skin-processor.js";
 
-export const DEFAULT_UI_SKIN_EMBLEM_SLOT_ID = "ui-skin-emblem";
-export const DEFAULT_UI_SKIN_FRAME_SLOT_ID = "ui-skin-frame";
-export const DEFAULT_UI_SKIN_EMBLEM_PATH = "assets/ui/skin-emblem.png";
-export const DEFAULT_UI_SKIN_FRAME_PATH = "assets/ui/skin-frame.png";
-export const DEFAULT_UI_SKIN_DESCRIPTOR_PATH = "assets/ui/ui-skin.descriptor.json";
+export {
+  DEFAULT_UI_SKIN_EMBLEM_SLOT_ID,
+  DEFAULT_UI_SKIN_FRAME_SLOT_ID,
+  DEFAULT_UI_SKIN_EMBLEM_PATH,
+  DEFAULT_UI_SKIN_FRAME_PATH,
+  DEFAULT_UI_SKIN_DESCRIPTOR_PATH,
+  type UiSkinBundleDescriptor,
+  type UiSkinFallbackContract,
+} from "@pressmake/protocol";
 
 export interface UiSkinPromptInput {
   readonly themePrompt: string;
@@ -84,34 +91,6 @@ export function buildUiSkinPrompts(input: UiSkinPromptInput): UiSkinPromptPair {
   };
 }
 
-export interface UiSkinFallbackContract {
-  /** True when the frame failed 9-slice validation and the offline base frame must remain intact. */
-  readonly preserveOfflineBaseFrame: boolean;
-  readonly ornamentPlacement: "header-crest" | "none";
-  readonly minTouchHitboxPx: 44;
-  readonly preserveLiveTextContrast: true;
-  readonly preserveFocusRings: true;
-  readonly reasons: readonly UiNineSliceRejectReason[];
-}
-
-export interface UiSkinBundleDescriptor {
-  readonly schemaVersion: 1;
-  readonly kind: "pressmake.ui-skin.bundle";
-  readonly bundleId: string;
-  readonly createdAt: string;
-  readonly themePrompt?: string;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly descriptorPath: string;
-  readonly emblemSlotId: string;
-  readonly frameSlotId: string;
-  readonly emblem: UiSkinDescriptor;
-  readonly frame: UiSkinDescriptor;
-  readonly frameRenderMode: "nine-slice" | "ornament-only";
-  readonly fallbackContract: UiSkinFallbackContract;
-  readonly bundleSha256: string;
-}
-
 export interface ProcessTwoAssetUiSkinInput {
   readonly rawEmblemBytes: Buffer;
   readonly rawFrameBytes: Buffer;
@@ -166,15 +145,12 @@ export interface FailedTwoAssetUiSkin {
 
 export type ProcessTwoAssetUiSkinResult = ProcessedTwoAssetUiSkin | FailedTwoAssetUiSkin;
 
-function assertSafeUiAssetPath(rawPath: string, expectedExt: ".png" | ".json", label: string): string {
-  const safe = assertSafeRelativePosixPath(rawPath.trim().replace(/^\.\//, ""));
-  if (!safe.startsWith("assets/")) {
-    throw new Error(`${label} must reside under assets/ (got "${safe}")`);
-  }
-  if (!safe.toLowerCase().endsWith(expectedExt)) {
-    throw new Error(`${label} must end with ${expectedExt} (got "${safe}")`);
-  }
-  return safe;
+export function readUiSkinBundleBinding(bytes: Buffer) {
+  return UiSkinBundleBindingSchema.parse(JSON.parse(bytes.toString("utf8")));
+}
+
+export function prepareUiSkinImage(raw: Buffer, options?: PrepareTransparentUiAssetOptions): PrepareTransparentUiAssetResult {
+  return prepareTransparentUiAsset(raw, { trimChroma: true, guardMarginPx: 2, ...options });
 }
 
 function computeUiSkinBundleSha256(parts: {
@@ -183,6 +159,7 @@ function computeUiSkinBundleSha256(parts: {
   readonly framePath: string;
   readonly frameSha256: string;
   readonly frameConfidence: UiSkinDescriptor["confidence"];
+  readonly frameDpr: number;
   readonly frameInsets: UiSkinInsets;
   readonly frameContentPadding: UiSkinDescriptor["contentPadding"];
   readonly frameEdgeMode: UiSkinEdgeMode;
@@ -198,6 +175,7 @@ function computeUiSkinBundleSha256(parts: {
     parts.framePath,
     parts.frameSha256.toLowerCase(),
     parts.frameConfidence,
+    parts.frameDpr,
     parts.frameEdgeMode,
     parts.frameInsets.top,
     parts.frameInsets.right,
@@ -234,36 +212,14 @@ export function serializeUiSkinBundleDescriptor(descriptor: UiSkinBundleDescript
  *    as one atomic verified bundle.
  */
 export function processTwoAssetUiSkin(input: ProcessTwoAssetUiSkinInput): ProcessTwoAssetUiSkinResult {
-  const emblemPath = assertSafeUiAssetPath(
-    input.emblemPath ?? DEFAULT_UI_SKIN_EMBLEM_PATH,
-    ".png",
-    "emblemPath",
-  );
-  const framePath = assertSafeUiAssetPath(
-    input.framePath ?? DEFAULT_UI_SKIN_FRAME_PATH,
-    ".png",
-    "framePath",
-  );
-  const descriptorPath = assertSafeUiAssetPath(
-    input.descriptorPath ?? DEFAULT_UI_SKIN_DESCRIPTOR_PATH,
-    ".json",
-    "descriptorPath",
-  );
-  if (emblemPath.toLowerCase() === framePath.toLowerCase()) {
-    throw new Error("emblemPath and framePath must be distinct files");
-  }
+  return processUiSkinWithPreparedEmblem(prepareUiSkinImage(input.rawEmblemBytes, input.emblemAlphaOptions), input);
+}
 
-  const emblemSlotId = (input.emblemSlotId?.trim() || DEFAULT_UI_SKIN_EMBLEM_SLOT_ID);
-  const frameSlotId = (input.frameSlotId?.trim() || DEFAULT_UI_SKIN_FRAME_SLOT_ID);
-  if (emblemSlotId === frameSlotId) {
-    throw new Error("emblemSlotId and frameSlotId must be distinct");
-  }
-
-  const emblemPrepared = prepareTransparentUiAsset(input.rawEmblemBytes, {
-    trimChroma: true,
-    guardMarginPx: 2,
-    ...(input.emblemAlphaOptions ?? {}),
-  });
+export function processUiSkinWithPreparedEmblem(
+  emblemPrepared: PrepareTransparentUiAssetResult,
+  input: Omit<ProcessTwoAssetUiSkinInput, "rawEmblemBytes" | "emblemAlphaOptions">,
+): ProcessTwoAssetUiSkinResult {
+  const { emblemPath, framePath, descriptorPath, emblemSlotId, frameSlotId } = resolveUiSkinOutputs(input);
   if (!emblemPrepared.ok) {
     return {
       ok: false,
@@ -274,11 +230,7 @@ export function processTwoAssetUiSkin(input: ProcessTwoAssetUiSkinInput): Proces
     };
   }
 
-  const framePrepared = prepareTransparentUiAsset(input.rawFrameBytes, {
-    trimChroma: true,
-    guardMarginPx: 2,
-    ...(input.frameAlphaOptions ?? {}),
-  });
+  const framePrepared = prepareUiSkinImage(input.rawFrameBytes, input.frameAlphaOptions);
   if (!framePrepared.ok) {
     return {
       ok: false,
@@ -332,6 +284,7 @@ export function processTwoAssetUiSkin(input: ProcessTwoAssetUiSkinInput): Proces
     framePath,
     frameSha256,
     frameConfidence: frameBuilt.descriptor.confidence,
+    frameDpr: frameBuilt.descriptor.dpr,
     frameInsets: frameBuilt.descriptor.insets,
     frameContentPadding: frameBuilt.descriptor.contentPadding,
     frameEdgeMode: frameBuilt.descriptor.edgeMode,
@@ -400,15 +353,13 @@ export function retargetUiSkinBundleDescriptor(
   readonly descriptorJsonBuffer: Buffer;
   readonly descriptorSha256: string;
 } {
-  const emblemPath = next.emblemPath
-    ? assertSafeUiAssetPath(next.emblemPath, ".png", "emblemPath")
-    : descriptor.emblem.path;
-  const framePath = next.framePath
-    ? assertSafeUiAssetPath(next.framePath, ".png", "framePath")
-    : descriptor.frame.path;
-  const descriptorPath = next.descriptorPath
-    ? assertSafeUiAssetPath(next.descriptorPath, ".json", "descriptorPath")
-    : descriptor.descriptorPath;
+  const { emblemPath, framePath, descriptorPath } = resolveUiSkinOutputs({
+    emblemPath: next.emblemPath ?? descriptor.emblem.path,
+    framePath: next.framePath ?? descriptor.frame.path,
+    descriptorPath: next.descriptorPath ?? descriptor.descriptorPath,
+    emblemSlotId: descriptor.emblemSlotId,
+    frameSlotId: descriptor.frameSlotId,
+  });
 
   const updated: UiSkinBundleDescriptor = {
     ...descriptor,
@@ -421,6 +372,7 @@ export function retargetUiSkinBundleDescriptor(
       framePath,
       frameSha256: descriptor.frame.sha256,
       frameConfidence: descriptor.frame.confidence,
+      frameDpr: descriptor.frame.dpr,
       frameInsets: descriptor.frame.insets,
       frameContentPadding: descriptor.frame.contentPadding,
       frameEdgeMode: descriptor.frame.edgeMode,
@@ -450,164 +402,166 @@ export interface WriteTwoAssetUiSkinResult {
   readonly manifestUpdated: boolean;
 }
 
+type UiSkinOutputFiles = Pick<ProcessedTwoAssetUiSkin,
+  "emblemPath" | "framePath" | "descriptorPath" | "emblemSlotId" | "frameSlotId" |
+  "emblemPngBuffer" | "framePngBuffer" | "descriptorJsonBuffer" |
+  "emblemSha256" | "frameSha256" | "descriptorSha256" | "descriptor"
+>;
+type UiSkinFileOps = Pick<RestrictedWorkspaceOps, "readBytes" | "writeBytes" | "deleteFile">;
+const ASSET_MANIFEST_PATH = "src/assets.manifest.json";
+
 /**
  * Atomically writes the final cleaned emblem PNG, final cleaned frame PNG, validated bundle
  * descriptor JSON, and optional `src/assets.manifest.json` dual-slot registration with rollback
  * on mid-batch error so partial skin states never land on disk.
  */
 export async function writeTwoAssetUiSkinToWorkspace(
-  ops: Pick<RestrictedWorkspaceOps, "readBytes" | "readText" | "writeBytes" | "writeText"> &
-    Partial<Pick<RestrictedWorkspaceOps, "deleteFile">>,
-  processed: Pick<
-    ProcessedTwoAssetUiSkin,
-    | "emblemPath"
-    | "framePath"
-    | "descriptorPath"
-    | "emblemSlotId"
-    | "frameSlotId"
-    | "emblemPngBuffer"
-    | "framePngBuffer"
-    | "descriptorJsonBuffer"
-    | "emblemSha256"
-    | "frameSha256"
-    | "descriptorSha256"
-    | "descriptor"
-  >,
+  ops: UiSkinFileOps & Pick<RestrictedWorkspaceOps, "withWriteLocks">,
+  processed: UiSkinOutputFiles,
   opts: WriteTwoAssetUiSkinOptions = {},
 ): Promise<WriteTwoAssetUiSkinResult> {
-  // Defensive SHA-256 parity check before touching the workspace
-  if (sha256Hex(processed.emblemPngBuffer) !== processed.emblemSha256.toLowerCase()) {
-    throw new Error("UI skin emblem PNG bytes do not match descriptor SHA-256");
+  const outputs = resolveUiSkinOutputs(processed);
+  const { descriptor } = processed;
+  if (outputs.emblemPath !== descriptor.emblem.path || outputs.framePath !== descriptor.frame.path ||
+      outputs.descriptorPath !== descriptor.descriptorPath || outputs.emblemSlotId !== descriptor.emblemSlotId ||
+      outputs.frameSlotId !== descriptor.frameSlotId) {
+    throw new Error("UI skin descriptor paths and slot IDs do not match the requested outputs");
   }
-  if (sha256Hex(processed.framePngBuffer) !== processed.frameSha256.toLowerCase()) {
-    throw new Error("UI skin frame PNG bytes do not match descriptor SHA-256");
+  if (sha256Hex(processed.emblemPngBuffer) !== processed.emblemSha256 || descriptor.emblem.sha256 !== processed.emblemSha256 ||
+      sha256Hex(processed.framePngBuffer) !== processed.frameSha256 || descriptor.frame.sha256 !== processed.frameSha256 ||
+      sha256Hex(processed.descriptorJsonBuffer) !== processed.descriptorSha256 ||
+      !serializeUiSkinBundleDescriptor(descriptor).descriptorJsonBuffer.equals(processed.descriptorJsonBuffer)) {
+    throw new Error("UI skin files do not match the recorded SHA-256 digests and descriptor");
   }
-  if (sha256Hex(processed.descriptorJsonBuffer) !== processed.descriptorSha256.toLowerCase()) {
-    throw new Error("UI skin descriptor JSON bytes do not match descriptor SHA-256");
-  }
+  const paths = [outputs.emblemPath, outputs.framePath, outputs.descriptorPath, ASSET_MANIFEST_PATH];
+  return ops.withWriteLocks
+    ? ops.withWriteLocks(paths, (locked) => writePreparedSkin(locked, outputs, processed, opts))
+    : writePreparedSkin(ops, outputs, processed, opts);
+}
 
-  const backups: Array<{ path: string; prevBytes: Buffer | null; writtenSha: string }> = [];
-  const capturePrev = async (relPath: string): Promise<Buffer | null> => {
+async function writePreparedSkin(
+  ops: UiSkinFileOps,
+  outputs: ReturnType<typeof resolveUiSkinOutputs>,
+  processed: UiSkinOutputFiles,
+  opts: WriteTwoAssetUiSkinOptions,
+): Promise<WriteTwoAssetUiSkinResult> {
+  const { descriptor } = processed;
+  const maxFileBytes = 16 * 1024 * 1024;
+  const readOptions = { maxFileBytes, ...(opts.signal ? { signal: opts.signal } : {}) };
+  const readPrevious = async (relPath: string): Promise<Buffer | null> => {
     try {
-      return await ops.readBytes(relPath, {
-        maxFileBytes: 16 * 1024 * 1024,
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-      throw err;
+      return await ops.readBytes(relPath, readOptions);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     }
   };
-
-  const writeTracked = async (relPath: string, bytes: Buffer): Promise<void> => {
-    const prevBytes = await capturePrev(relPath);
-    await ops.writeBytes(relPath, bytes, {
-      maxFileBytes: 16 * 1024 * 1024,
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
-    backups.push({ path: relPath, prevBytes, writtenSha: sha256Hex(bytes) });
-  };
-
-  let manifestUpdated = false;
-  try {
-    opts.signal?.throwIfAborted();
-    await writeTracked(processed.emblemPath, processed.emblemPngBuffer);
-    opts.signal?.throwIfAborted();
-    await writeTracked(processed.framePath, processed.framePngBuffer);
-    opts.signal?.throwIfAborted();
-    await writeTracked(processed.descriptorPath, processed.descriptorJsonBuffer);
-
-    if (opts.updateManifest !== false) {
-      let rawManifest: string | null = null;
-      try {
-        rawManifest = await ops.readText("src/assets.manifest.json");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-      }
-      if (rawManifest !== null) {
-        const parsed = AssetsManifestSchema.safeParse(JSON.parse(rawManifest));
-        if (parsed.success) {
-          const provenance: AssetProvenance = opts.provenance ?? {
-            source: "generated",
-            license: "ai-generated",
-            ...(processed.descriptor.provider ? { provider: processed.descriptor.provider } : {}),
-            ...(processed.descriptor.model ? { model: processed.descriptor.model } : {}),
-            ...(processed.descriptor.themePrompt ? { prompt: processed.descriptor.themePrompt } : {}),
-          };
-
-          const upsertSlot = (
-            slots: AssetsManifest["slots"],
-            entry: AssetsManifest["slots"][number],
-          ): AssetsManifest["slots"] => {
-            const idx = slots.findIndex((s) => s.slotId === entry.slotId);
-            if (idx >= 0) {
-              const copy = [...slots];
-              copy[idx] = { ...slots[idx]!, ...entry };
-              return copy;
-            }
-            return [...slots, entry];
-          };
-
-          let nextSlots = parsed.data.slots;
-          nextSlots = upsertSlot(nextSlots, {
-            slotId: processed.emblemSlotId,
-            kind: "sprite",
-            label: opts.emblemLabel ?? "UI 皮肤徽章 (Emblem)",
-            adoptedPath: processed.emblemPath,
-            adoptedHash: processed.emblemSha256,
-            expectedWidth: processed.descriptor.emblem.width,
-            expectedHeight: processed.descriptor.emblem.height,
-            maxAspectDelta: 0.5,
-            provenance,
-          });
-          nextSlots = upsertSlot(nextSlots, {
-            slotId: processed.frameSlotId,
-            kind: "sprite",
-            label: opts.frameLabel ?? "UI 皮肤九宫格框 (Frame)",
-            adoptedPath: processed.framePath,
-            adoptedHash: processed.frameSha256,
-            expectedWidth: processed.descriptor.frame.width,
-            expectedHeight: processed.descriptor.frame.height,
-            maxAspectDelta: 0.5,
-            provenance,
-          });
-
-          const nextManifest = AssetsManifestSchema.parse({
-            ...parsed.data,
-            slots: nextSlots,
-          });
-          await writeTracked(
-            "src/assets.manifest.json",
-            Buffer.from(`${JSON.stringify(nextManifest, null, 2)}\n`, "utf8"),
-          );
-          manifestUpdated = true;
-        }
-      }
-    }
-
-    return {
-      emblemPath: processed.emblemPath,
-      framePath: processed.framePath,
-      descriptorPath: processed.descriptorPath,
-      emblemSha256: processed.emblemSha256,
-      frameSha256: processed.frameSha256,
-      descriptorSha256: processed.descriptorSha256,
-      manifestUpdated,
-    };
-  } catch (err) {
-    // Best-effort atomic rollback of anything written during this batch
-    for (let i = backups.length - 1; i >= 0; i--) {
-      const b = backups[i]!;
-      try {
-        if (b.prevBytes !== null) {
-          await ops.writeBytes(b.path, b.prevBytes, { maxFileBytes: 16 * 1024 * 1024 });
-        } else if (ops.deleteFile) {
-          await ops.deleteFile(b.path, b.writtenSha);
-        }
-      } catch {
-        // Continue restoring remaining files
-      }
-    }
-    throw err;
+  const previousManifest = await readPrevious(ASSET_MANIFEST_PATH);
+  const manifest = AssetsManifestSchema.parse(previousManifest
+    ? JSON.parse(previousManifest.toString("utf8"))
+    : { schemaVersion: 1, slots: [] });
+  const previousDescriptor = await readPrevious(outputs.descriptorPath);
+  const previousSkin = previousDescriptor ? readUiSkinBundleBinding(previousDescriptor) : null;
+  if (previousSkin && (previousSkin.descriptorPath !== outputs.descriptorPath ||
+      previousSkin.emblemSlotId !== outputs.emblemSlotId || previousSkin.frameSlotId !== outputs.frameSlotId)) {
+    throw new Error("UI skin descriptor destination already belongs to another skin");
   }
+  const provenance: AssetProvenance = opts.provenance ?? {
+    source: "generated",
+    license: "ai-generated",
+    ...(descriptor.provider ? { provider: descriptor.provider } : {}),
+    ...(descriptor.model ? { model: descriptor.model } : {}),
+    ...(descriptor.themePrompt ? { prompt: descriptor.themePrompt } : {}),
+  };
+  const assets = [
+    { role: "emblem", slotId: outputs.emblemSlotId, bytes: processed.emblemPngBuffer, label: opts.emblemLabel ?? "UI 皮肤徽章 (Emblem)" },
+    { role: "frame", slotId: outputs.frameSlotId, bytes: processed.framePngBuffer, label: opts.frameLabel ?? "UI 皮肤九宫格框 (Frame)" },
+  ] as const;
+  const files: Array<{ path: string; bytes: Buffer; previous: Buffer | null }> = [];
+  const slots: AssetsManifest["slots"] = [...manifest.slots];
+  for (const asset of assets) {
+    const image = descriptor[asset.role];
+    const slotIndex = slots.findIndex((entry) => entry.slotId === asset.slotId);
+    const slot = slots[slotIndex];
+    const previous = await readPrevious(image.path);
+    if (slots.some((entry) => entry.slotId !== asset.slotId &&
+        entry.adoptedPath.replace(/^\.\//, "").toLowerCase() === image.path.toLowerCase())) {
+      throw new Error(`UI skin ${asset.role} path is used by another asset slot`);
+    }
+    if (previous) {
+      const hash = sha256Hex(previous);
+      const oldImage = previousSkin?.[asset.role];
+      const ownedBySkin = oldImage?.path === image.path && oldImage.sha256 === hash;
+      const ownedBySlot = slot?.adoptedPath.replace(/^\.\//, "") === image.path && slot.adoptedHash.toLowerCase() === hash;
+      if (!ownedBySkin && !ownedBySlot) throw new Error(`UI skin ${asset.role} destination is already occupied`);
+      if (opts.updateManifest === false && ownedBySlot && hash !== image.sha256) {
+        throw new Error(`Replacing manifest-owned slot "${asset.slotId}" requires updating the manifest`);
+      }
+    }
+    files.push({ path: image.path, bytes: asset.bytes, previous });
+    if (opts.updateManifest === false) continue;
+    const binding = { adoptedPath: image.path, adoptedHash: image.sha256, provenance };
+    if (slot) {
+      if (slot.kind !== "sprite") {
+        throw new Error(`UI skin destination slot "${asset.slotId}" is not a sprite`);
+      }
+      slots[slotIndex] = { ...slot, ...binding };
+    } else {
+      slots.push({
+        ...binding,
+        slotId: asset.slotId,
+        kind: "sprite",
+        label: asset.label,
+        expectedWidth: image.width,
+        expectedHeight: image.height,
+        maxAspectDelta: 0.5,
+      });
+    }
+  }
+  files.push({ path: outputs.descriptorPath, bytes: processed.descriptorJsonBuffer, previous: previousDescriptor });
+  const manifestUpdated = opts.updateManifest !== false;
+  if (manifestUpdated) {
+    const updated = AssetsManifestSchema.parse({ ...manifest, slots });
+    files.push({
+      path: ASSET_MANIFEST_PATH,
+      bytes: Buffer.from(`${JSON.stringify(updated, null, 2)}\n`),
+      previous: previousManifest,
+    });
+  }
+
+  const written: typeof files = [];
+  try {
+    for (const file of files) {
+      opts.signal?.throwIfAborted();
+      if (file.previous?.equals(file.bytes)) continue;
+      await ops.writeBytes(file.path, file.bytes, {
+        ...readOptions,
+        expectedBaseHash: file.previous ? sha256Hex(file.previous) : null,
+      });
+      written.push(file);
+    }
+    opts.signal?.throwIfAborted();
+  } catch (error) {
+    const rollbackErrors: unknown[] = [];
+    for (const file of written.reverse()) {
+      const hash = sha256Hex(file.bytes);
+      try {
+        if (file.previous) await ops.writeBytes(file.path, file.previous, { maxFileBytes, expectedBaseHash: hash });
+        else await ops.deleteFile(file.path, hash);
+      } catch (failure) {
+        rollbackErrors.push(failure);
+      }
+    }
+    if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], "UI skin write and rollback did not complete");
+    throw error;
+  }
+  return {
+    emblemPath: outputs.emblemPath,
+    framePath: outputs.framePath,
+    descriptorPath: outputs.descriptorPath,
+    emblemSha256: processed.emblemSha256,
+    frameSha256: processed.frameSha256,
+    descriptorSha256: processed.descriptorSha256,
+    manifestUpdated,
+  };
 }

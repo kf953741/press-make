@@ -7,6 +7,7 @@ import {
 } from "./artifact.js";
 import { canonicalJson, isValidBase32Digest, isValidSha256Hex } from "./codec.js";
 import { TuningParamSpecSchema } from "./creative.js";
+import { UiSkinDescriptorBindingsSchema, UiSkinDescriptorPathSchema, UiSkinSlotIdSchema } from "./ui-skin.js";
 
 const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -14,6 +15,7 @@ export const EditCommandTargetKindSchema = z.enum([
   "param",
   "entity_prop",
   "asset_slot",
+  "ui_skin",
   "camera",
   "material",
   "transform",
@@ -117,6 +119,14 @@ export const EditCommandTargetSchema = z.discriminatedUnion("kind", [
       kind: z.literal("asset_slot"),
       slotId: z.string().trim().min(1).max(128),
       entityId: z.string().trim().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("ui_skin"),
+      emblemSlotId: UiSkinSlotIdSchema,
+      frameSlotId: UiSkinSlotIdSchema,
+      descriptorPath: UiSkinDescriptorPathSchema,
     })
     .strict(),
   z
@@ -295,6 +305,7 @@ export const EditableDocumentViewSchema = z
     ),
     entities: z.array(EditableEntityBindingSchema),
     assetSlots: z.array(EditableAssetSlotBindingSchema).default([]),
+    uiSkinDescriptors: UiSkinDescriptorBindingsSchema.optional(),
     cameraEntityId: z.string().trim().min(1).max(128).optional(),
     updatedAt: z.string().datetime().optional(),
   })
@@ -312,6 +323,7 @@ export const PersistedEditableDocumentSchema = z
     artRecipeId: z.string().trim().min(1).max(128).optional(),
     entities: z.array(EditableEntityBindingSchema).max(256).default([]),
     assetSlots: z.array(EditableAssetSlotBindingSchema).max(256).optional(),
+    uiSkinDescriptors: UiSkinDescriptorBindingsSchema.optional(),
     entityPatchOverlay: z
       .record(z.string().trim().min(1).max(128), EditPatchRecordSchema)
       .default({}),

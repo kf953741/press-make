@@ -166,12 +166,17 @@ export function mountNineSliceSkinLayer(
     const isValidatedSlice =
       next.confidence === "validated" &&
       isStretchableRole &&
-      edges.every((edge) => Number.isFinite(next.insets[edge]) && next.insets[edge] >= 1) &&
+      Number.isFinite(next.width) && Number.isFinite(next.height) &&
+      edges.every((edge) => Number.isInteger(next.insets[edge]) && next.insets[edge] >= 1) &&
       next.insets.top + next.insets.bottom < next.height &&
       next.insets.left + next.insets.right < next.width;
 
     layer.setAttribute("data-pm-skin-role", next.role);
     restorePadding();
+    if (needsPosition && (isValidatedSlice || !isStretchableRole)) host.style.position = "relative";
+    else if (needsPosition && host.style.position === "relative") host.style.position = previousPosition;
+    layer.hidden = isStretchableRole && !isValidatedSlice;
+    layer.style.display = layer.hidden ? "none" : "";
     if (isValidatedSlice) {
       currentMode = "nine-slice";
       preservesOfflineBaseFrame = false;
@@ -205,34 +210,13 @@ export function mountNineSliceSkinLayer(
       layer.setAttribute("data-pm-skin-mode", "ornament-only");
       layer.style.borderWidth = "0px";
       layer.style.borderImageSource = "none";
-      layer.style.backgroundImage = `url("${srcUrl}")`;
-      layer.style.backgroundRepeat = "no-repeat";
       if (isStretchableRole) {
-        // Safe ornament-only fallback: keep the verified stretchable offline base frame,
-        // live text contrast, keyboard focus rings, and >=44x44 touch hitboxes untouched.
+        // Only the dedicated emblem host paints ornament art in fallback mode.
+        // An overlay in the panel or button could change contrast behind live text.
         host.setAttribute("data-pm-base-frame-preserved", "true");
         layer.setAttribute("data-pm-ornament-safe-contrast", "true");
         layer.setAttribute("data-pm-fallback-reason", "ornament-only");
-        if (next.role === "frame") {
-          layer.style.top = "4px";
-          layer.style.left = "12px";
-          layer.style.right = "12px";
-          layer.style.bottom = "auto";
-          layer.style.height = "28px";
-          layer.style.backgroundPosition = "top center";
-          layer.style.backgroundSize = "contain";
-          layer.style.opacity = "0.28";
-        } else {
-          layer.style.inset = "0";
-          layer.style.top = "0";
-          layer.style.right = "0";
-          layer.style.bottom = "0";
-          layer.style.left = "0";
-          layer.style.height = "";
-          layer.style.backgroundPosition = "right 8px center";
-          layer.style.backgroundSize = "auto 70%";
-          layer.style.opacity = "0.22";
-        }
+        layer.style.backgroundImage = "none";
       } else {
         // Dedicated emblem / icon box renders centered at full clarity.
         host.removeAttribute("data-pm-base-frame-preserved");
@@ -245,13 +229,14 @@ export function mountNineSliceSkinLayer(
         layer.style.left = "0";
         layer.style.height = "";
         layer.style.opacity = "1";
+        layer.style.backgroundImage = `url("${srcUrl}")`;
+        layer.style.backgroundRepeat = "no-repeat";
         layer.style.backgroundPosition = "center";
         layer.style.backgroundSize = `min(100%, ${Math.max(1, next.width / dpr)}px) auto`;
       }
     }
   };
 
-  if (needsPosition) host.style.position = "relative";
   applySkin(skin, opts.assetUrl);
   if (host.firstChild) {
     host.insertBefore(layer, host.firstChild);
@@ -280,6 +265,11 @@ export function mountNineSliceSkinLayer(
   };
 }
 
+export function getUiSkinBundleFrame(bundle: UiSkinBundleDescriptorLike | undefined): UiSkinDescriptorLike | undefined {
+  if (bundle?.frame?.role !== "frame") return undefined;
+  return bundle.frameRenderMode === "ornament-only" ? { ...bundle.frame, confidence: "ornament-only" } : bundle.frame;
+}
+
 /**
  * Mounts a 2-asset UI skin bundle (emblem + frame, plus optional button skin) onto host elements.
  * When `bundle.frame` is classified `ornament-only`, the frame host's verified stretchable offline
@@ -300,20 +290,21 @@ export function mountUiSkinBundle(
   } = {},
 ): MountedUiSkinBundleHandle {
   const emblem =
-    hosts.emblemHost && bundle.emblem
+    hosts.emblemHost && bundle.emblem?.role === "emblem"
       ? mountNineSliceSkinLayer(hosts.emblemHost, bundle.emblem, {
           ...(opts.emblemUrl ? { assetUrl: opts.emblemUrl } : {}),
         })
       : undefined;
+  const frameSkin = getUiSkinBundleFrame(bundle);
   const frame =
-    hosts.frameHost && bundle.frame
-      ? mountNineSliceSkinLayer(hosts.frameHost, bundle.frame, {
+    hosts.frameHost && frameSkin
+      ? mountNineSliceSkinLayer(hosts.frameHost, frameSkin, {
           ...(opts.frameUrl ? { assetUrl: opts.frameUrl } : {}),
           ...(opts.fillCenter !== undefined ? { fillCenter: opts.fillCenter } : {}),
         })
       : undefined;
   const button =
-    hosts.buttonHost && bundle.button
+    hosts.buttonHost && bundle.button?.role === "button"
       ? mountNineSliceSkinLayer(hosts.buttonHost, bundle.button, {
           ...(opts.buttonUrl ? { assetUrl: opts.buttonUrl } : {}),
           ...(opts.fillCenter !== undefined ? { fillCenter: opts.fillCenter } : {}),

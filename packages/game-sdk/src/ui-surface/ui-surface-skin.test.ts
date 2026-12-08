@@ -229,10 +229,9 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
     expect(handle.layer.style.pointerEvents).toBe("none");
     expect(handle.layer.style.borderImageSource).toBe("none");
     expect(handle.layer.style.borderWidth).toBe("0px");
-    // Bounded subtle header ornament leaves center live text contrast untouched!
-    expect(handle.layer.style.height).toBe("28px");
-    expect(handle.layer.style.bottom).toBe("auto");
-    expect(Number(handle.layer.style.opacity)).toBeLessThanOrEqual(0.35);
+    expect(handle.layer.hidden).toBe(true);
+    expect(handle.layer.style.backgroundImage).toBe("none");
+    expect(host.style.position).toBe("");
     // Skin padding override is cleared so the verified base frame padding stays intact
     expect(host.style.getPropertyValue("--pm-skin-pad-top")).toBe("");
 
@@ -251,7 +250,8 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
       kind: "pressmake.ui-skin.bundle",
       bundleId: "uiskin-ornament-test",
       emblem: emblemDescriptor,
-      frame: ornamentOnlyFrame,
+      // A bundle-level rejection still wins over an individually validated descriptor.
+      frame: validatedFrame,
       frameRenderMode: "ornament-only",
     };
 
@@ -287,6 +287,8 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
       expect(layer!.getAttribute("data-pm-ornament-safe-contrast")).toBe("true");
       expect(layer!.style.pointerEvents).toBe("none");
       expect(layer!.style.borderImageSource).toBe("none");
+      expect(layer!.style.backgroundImage).toBe("none");
+      expect(layer!.hidden).toBe(true);
     }
 
     // Dedicated emblem box mounts centered at full opacity

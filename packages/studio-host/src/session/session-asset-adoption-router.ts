@@ -339,10 +339,10 @@ export async function stageBaselineSlotBytesForUndo(params: {
   readonly baselineSourceRev: string;
   readonly declaredSlot: EditableAssetSlotBinding;
   readonly signal?: AbortSignal;
-}): Promise<void> {
+}): Promise<boolean> {
   const { ctx, mediaContext, baselineSourceRev, declaredSlot, signal } = params;
   const safePrevPath = assertSafeRelativePosixPath(declaredSlot.adoptedPath.replace(/^\.?\//, ""));
-  if (!safePrevPath.startsWith("assets/")) return;
+  if (!safePrevPath.startsWith("assets/")) return false;
   const expectedHash = declaredSlot.adoptedHash.toLowerCase();
   let bytes: Buffer;
   try {
@@ -352,7 +352,7 @@ export async function stageBaselineSlotBytesForUndo(params: {
     const source = await ctx.store.openSourceSnapshot(baselineSourceRev);
     const original = source.files.find((file) => file.path === safePrevPath);
     // Legacy placeholder slots may not have a file in the sealed source.
-    if (!original) return;
+    if (!original) return false;
     const fromCas = await source.readFile(safePrevPath, 64 * 1024 * 1024);
     if (!fromCas || sha256Hex(fromCas) !== expectedHash) {
       throw new AssetAdoptionError(`Could not preserve verified undo bytes for slot "${declaredSlot.slotId}"`);
@@ -371,6 +371,7 @@ export async function stageBaselineSlotBytesForUndo(params: {
   }
   signal?.throwIfAborted();
   await mediaContext.stageVerifiedAssetBytes(safePrevPath, bytes, provenance, contract);
+  return true;
 }
 
 /**
@@ -525,6 +526,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
         ctx,
         baselineSourceRev: baselineRev.sourceRev,
         slots: editableDocument.assetSlots ?? [],
+        uiSkinDescriptors: editableDocument.uiSkinDescriptors,
         mediaContext,
       });
       return {

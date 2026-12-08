@@ -96,6 +96,7 @@ export function mergePersistedEditableDocumentForSave(params: {
     ...(artRecipeId ? { artRecipeId } : {}),
     entities,
     ...(assetSlots.length > 0 ? { assetSlots } : {}),
+    ...(documentView.uiSkinDescriptors ? { uiSkinDescriptors: documentView.uiSkinDescriptors } : {}),
     entityPatchOverlay: mergedOverlay,
   });
 }
@@ -386,6 +387,7 @@ export async function createCreatorCheckpointOp(
         await syncStagedAssetsIntoCheckpointDir({
           tmpDir,
           slots: documentView.assetSlots,
+          uiSkinDescriptors: documentView.uiSkinDescriptors,
           mediaContext: bridge.getMediaContext?.() ?? null,
         });
         const snap = await ctx.store.snapshotSource(tmpDir);

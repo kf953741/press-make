@@ -2183,7 +2183,7 @@ it("eliminates engine plugin hydration startup races, re-hydrates across worker 
   }
 });
 
-it("routes all Phase 1 CreatorSession IPC channels with active session fencing and subframe rejection", async () => {
+it("routes CreatorSession and UI skin IPC with active session fencing and strict validation", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-creator-session-ipc-"));
   const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
   const sender = Object.assign(new EventEmitter(), {
@@ -2225,6 +2225,19 @@ it("routes all Phase 1 CreatorSession IPC channels with active session fencing a
   try {
     await controller.authorizeProjectDir(root);
     await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+
+    const skinRequest = { ...baseReq, action: "preview", themePrompt: "Copper trim", expectedRevision: 1, expectedCasVersion: 2 };
+    const skinHandler = handlers.get(IPC_CHANNELS.produceUiSkin)!;
+    await expect(skinHandler({ sender, senderFrame: { ...frame } }, skinRequest)).rejects.toThrow(/non-main subframe/i);
+    await expect(invoke(IPC_CHANNELS.produceUiSkin, { ...skinRequest, projectSessionId: staleSessionId }))
+      .rejects.toThrow(/session has changed/i);
+    await expect(invoke(IPC_CHANNELS.produceUiSkin, { ...skinRequest, workspaceDir: root })).rejects.toThrow();
+    await expect(invoke(IPC_CHANNELS.produceUiSkin, { ...skinRequest, descriptorPath: path.join(root, "fixture.json") }))
+      .rejects.toThrow();
+    expect(call.mock.calls.some(([method]) => method === "produceUiSkin")).toBe(false);
+    await expect(invoke(IPC_CHANNELS.produceUiSkin, skinRequest)).resolves.toMatchObject({
+      method: "produceUiSkin", payload: { ...skinRequest, turnToken: expect.any(String) }, timeoutMs: 300_000,
+    });
 
     // Stale projectSessionId and non-main subframes MUST be rejected across CreatorSession IPCs
     await expect(

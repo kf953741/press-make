@@ -559,6 +559,10 @@ export function createPhase1LiveStageMirror(fixtureId: Phase1FixtureId): Phase1L
           applyPolicy,
         };
       }
+      if (cmd.target.kind === "ui_skin") {
+        return { ok: false, operationId: cmd.operationId, appliedRevision, appliedProps: {}, applyPolicy,
+          error: "UI skins are applied through the verified asset bundle" };
+      }
 
       const entityId =
         cmd.target.kind === "camera"

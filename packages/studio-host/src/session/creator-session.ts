@@ -15,6 +15,10 @@ import {
   EditableEntityBindingSchema,
   GameConfigSchema,
   StagePatchAckSchema,
+  UiSkinDescriptorBindingsSchema,
+  UiSkinDescriptorPathSchema,
+  UiSkinPngPathSchema,
+  UiSkinSha256Schema,
   VerifiedAssetAdoptionCommandSchema,
   type AssetsManifest,
   type CreatorCheckpointResult,
@@ -39,7 +43,7 @@ import {
   type VerifiedAssetAdoptionCommandInput,
   type VerifiedAssetAdoptionSource,
 } from "@pressmake/protocol";
-import { assertNoSymlinkPath, readRegularFileBounded, type MediaJobJournal } from "@pressmake/core";
+import { assertNoSymlinkPath, readRegularFileBounded, type MediaJobJournal, type TurnExecutionResult } from "@pressmake/core";
 import { computeTrackedSourceDigest, sha256Hex } from "@pressmake/protocol/node";
 
 const SESSION_SUBDIR = path.join(".pressmake", "creator-session");
@@ -56,6 +60,21 @@ interface UndoStackEntry {
   readonly coalesceKey?: string;
   readonly targetKey: string;
   readonly verifiedAssetAdoption?: boolean;
+  readonly unmaterializedUiSkinSlots?: readonly string[];
+  readonly skinUndoBaseline?: { readonly sourceRev: string; readonly dirty: boolean };
+}
+
+interface VerifiedUiSkinEdit {
+  readonly operationId: string;
+  readonly projectSessionEpoch: number;
+  readonly expectedDocumentRevision: number;
+  readonly emblem: Pick<VerifiedAssetAdoptionCheckInput, "slotId" | "assetId" | "adoptedPath" | "contentHash">;
+  readonly frame: VerifiedUiSkinEdit["emblem"];
+  readonly descriptorPath: string;
+  readonly descriptorHash: string;
+  readonly previousDescriptorHash: string | null;
+  readonly unmaterializedSlots: readonly string[];
+  readonly signal: AbortSignal;
 }
 
 export interface VerifiedAssetAdoptionCheckInput {
@@ -114,7 +133,9 @@ export function createMediaJobAndIntakeAssetVerifier(options: {
   };
 
   const verifyReference = async (adoptedPath: string, contentHash: string): Promise<VerifiedAssetAdoptionCheckResult> => {
-    const normalizedHash = contentHash.toLowerCase();
+    const hash = UiSkinSha256Schema.safeParse(contentHash);
+    if (!hash.success) return { verified: false, reason: "Invalid asset SHA-256" };
+    const normalizedHash = hash.data;
     let safeRelPath: string;
     try {
       safeRelPath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
@@ -307,6 +328,8 @@ function targetIdentityKey(target: EditCommandTarget): string {
       return `entity_prop:${target.entityId}`;
     case "asset_slot":
       return `asset_slot:${target.slotId}:${target.entityId ?? ""}`;
+    case "ui_skin":
+      return `ui_skin:${target.descriptorPath}`;
     case "camera":
       return `camera:${target.entityId ?? target.cameraId ?? "main-camera"}`;
     case "material":
@@ -321,6 +344,7 @@ function impactScopeForTarget(target: EditCommandTarget): EditImpactScope {
     case "param":
       return "declared_param";
     case "asset_slot":
+    case "ui_skin":
       return "asset_slot";
     case "entity_prop":
     case "camera":
@@ -453,21 +477,29 @@ export class CreatorSession {
   private closed = false;
   private mutationChain: Promise<unknown> = Promise.resolve();
 
-  private serialize<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.mutationChain.then(async () => {
-      const saved = { documentView: structuredClone(this.documentView), documentRevision: this.documentRevision,
+  private captureState() {
+    return { documentView: structuredClone(this.documentView), documentRevision: this.documentRevision,
         activeRuntimeRevision: this.activeRuntimeRevision, lastStageAckRevision: this.lastStageAckRevision,
         dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseSourceRev: this.baseSourceRev,
         baseConfig: structuredClone(this.baseConfig),
         undoStack: structuredClone(this.undoStack), redoStack: structuredClone(this.redoStack),
         entityPatchOverlay: structuredClone(this.entityPatchOverlay), processed: new Map(this.processedOpResults), fingerprints: new Map(this.processedOpFingerprints) };
+  }
+
+  private restoreState(saved: ReturnType<CreatorSession["captureState"]>): void {
+    const { processed, fingerprints, ...state } = saved;
+    Object.assign(this, state);
+    this.processedOpFingerprints.clear();
+    for (const [key, value] of fingerprints) this.processedOpFingerprints.set(key, value);
+    this.processedOpResults.clear();
+    for (const [key, value] of processed) this.processedOpResults.set(key, value);
+  }
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(async () => {
+      const saved = this.captureState();
       try { return await task(); } catch (error) {
-        const { processed, fingerprints, ...state } = saved;
-        Object.assign(this, state);
-        this.processedOpFingerprints.clear();
-        for (const [key, value] of fingerprints) this.processedOpFingerprints.set(key, value);
-        this.processedOpResults.clear();
-        for (const [key, value] of saved.processed) this.processedOpResults.set(key, value);
+        this.restoreState(saved);
         throw error;
       }
     });
@@ -621,6 +653,9 @@ export class CreatorSession {
       values: { ...parsedConfig.values },
       entities: declaredEntities,
       assetSlots: defaultAssetSlots,
+      ...(rawEditableDoc?.uiSkinDescriptors !== undefined
+        ? { uiSkinDescriptors: UiSkinDescriptorBindingsSchema.parse(rawEditableDoc.uiSkinDescriptors) }
+        : {}),
       ...(cameraEntityId ? { cameraEntityId } : {}),
       updatedAt: new Date().toISOString(),
     });
@@ -960,6 +995,89 @@ export class CreatorSession {
     return this.serialize(() => this.dispatchVerifiedAssetAdoptionLocked(rawCmd));
   }
 
+  /** Verify and update both slots and the descriptor in a single durable history entry. */
+  dispatchVerifiedUiSkinAdoption(
+    edit: VerifiedUiSkinEdit,
+    startPromotion?: (snapshot: CreatorSessionSnapshot) => Promise<{ turn: Promise<TurnExecutionResult> }>,
+  ): Promise<DispatchEditCommandResponse & { promotion?: Promise<TurnExecutionResult> }> {
+    return this.serialize(async () => {
+      const { operationId, projectSessionEpoch, expectedDocumentRevision, signal } = edit;
+      const reject = (code: EditCommandRejectionCode, reason: string) => this.reject(operationId, code, reason, "asset_slot");
+      if (this.closed) return reject("SESSION_CLOSED", "CreatorSession is closed");
+      if (projectSessionEpoch !== this.projectSessionEpoch || expectedDocumentRevision !== this.documentRevision) {
+        return reject("REVISION_CONFLICT", "The CreatorSession draft changed before UI skin adoption");
+      }
+      if (startPromotion && this.dirty) {
+        return reject("REVISION_CONFLICT", "请先保存当前创作草稿，再采用 UI 皮肤到版本");
+      }
+      const descriptorPath = UiSkinDescriptorPathSchema.parse(edit.descriptorPath);
+      const descriptorHash = UiSkinSha256Schema.parse(edit.descriptorHash);
+      const verifier = this.assetAdoptionVerifier;
+      if (!verifier || edit.emblem.slotId === edit.frame.slotId) {
+        return reject("UNDECLARED_TARGET", "UI skin adoption requires two distinct verified slots");
+      }
+      for (const asset of [edit.emblem, edit.frame]) {
+        const slot = this.documentView.assetSlots.find((entry) => entry.slotId === asset.slotId);
+        if (!slot) return reject("UNDECLARED_TARGET", `Unknown asset slot "${asset.slotId}"`);
+        const verified = await verifier({
+          ...asset,
+          adoptedPath: UiSkinPngPathSchema.parse(asset.adoptedPath),
+          contentHash: UiSkinSha256Schema.parse(asset.contentHash),
+          projectId: this.projectId,
+          slotKind: slot.kind,
+          verificationSource: "asset_service_intake",
+        });
+        if (!verified.verified) return reject("INVALID_PATCH_VALUE", verified.reason ?? "Skin asset verification failed");
+      }
+      const descriptor = await verifier.verifyReference(descriptorPath, descriptorHash);
+      signal.throwIfAborted();
+      if (this.closed) return reject("SESSION_CLOSED", "CreatorSession closed during UI skin verification");
+      if (!descriptor.verified) return reject("INVALID_PATCH_VALUE", descriptor.reason ?? "Skin descriptor verification failed");
+
+      const beforePromotion = startPromotion ? this.captureState() : undefined;
+      const command = EditCommandSchema.parse({
+        operationId,
+        projectSessionEpoch,
+        expectedDocumentRevision,
+        target: { kind: "ui_skin", emblemSlotId: edit.emblem.slotId, frameSlotId: edit.frame.slotId, descriptorPath },
+        patch: {
+          emblemPath: edit.emblem.adoptedPath,
+          emblemHash: edit.emblem.contentHash,
+          framePath: edit.frame.adoptedPath,
+          frameHash: edit.frame.contentHash,
+          descriptorHash,
+        },
+        source: "inspector",
+        label: "采用 2 资产 UI 皮肤",
+      });
+      const outcome = await this.applyValidatedCommand(command, {
+        recordHistory: true,
+        startMs: performance.now(),
+        allowVerifiedAssetSlot: true,
+        ...(startPromotion ? { deferPersistence: true } : {}),
+        previousUiSkinDescriptorHash: edit.previousDescriptorHash,
+        unmaterializedUiSkinSlots: edit.unmaterializedSlots,
+      });
+      if (!startPromotion || !beforePromotion || outcome.result.status !== "accepted") return outcome;
+
+      const { turn } = await startPromotion(outcome.snapshot);
+      const restoreIfUnchanged = () => this.serialize(async () => {
+        // Host writes fence the draft during promotion. Never undo edits from a newer session.
+        if (!this.closed && this.documentRevision === outcome.snapshot.documentRevision) {
+          this.restoreState(beforePromotion);
+        }
+      });
+      const promotion = turn.then(async (result) => {
+        if (!result.committed) await restoreIfUnchanged();
+        return result;
+      }, async (error: unknown) => {
+        await restoreIfUnchanged();
+        throw error;
+      });
+      return { ...outcome, promotion };
+    });
+  }
+
   private async dispatchVerifiedAssetAdoptionLocked(
     rawCmd: VerifiedAssetAdoptionCommandInput,
   ): Promise<DispatchEditCommandResponse> {
@@ -1145,7 +1263,7 @@ export class CreatorSession {
       );
     }
 
-    if (cmd.target.kind === "asset_slot") {
+    if (cmd.target.kind === "asset_slot" || cmd.target.kind === "ui_skin") {
       return this.reject(cmd.operationId, "UNDECLARED_TARGET",
         "Asset slots require verified asset adoption; raw path/hash patches are unsupported", scope, cmd.applyPolicy);
     }
@@ -1181,6 +1299,8 @@ export class CreatorSession {
       startMs: number;
       deferPersistence?: boolean;
       allowVerifiedAssetSlot?: boolean;
+      previousUiSkinDescriptorHash?: string | null;
+      unmaterializedUiSkinSlots?: readonly string[];
     },
   ): Promise<DispatchEditCommandResponse> {
     const scope = impactScopeForTarget(cmd.target);
@@ -1194,6 +1314,7 @@ export class CreatorSession {
       props: { ...e.props },
     }));
     const nextSlots = this.documentView.assetSlots.map((s) => ({ ...s }));
+    let nextUiSkinDescriptors = this.documentView.uiSkinDescriptors;
     const nextOverlay = structuredClone(this.entityPatchOverlay);
     let nextArtRecipeId = this.documentView.artRecipeId;
 
@@ -1253,6 +1374,50 @@ export class CreatorSession {
           }
         }
       }
+    } else if (cmd.target.kind === "ui_skin") {
+      const { descriptorPath, emblemSlotId, frameSlotId } = cmd.target;
+      if (!opts.allowVerifiedAssetSlot || emblemSlotId === frameSlotId) {
+        return this.reject(cmd.operationId, "UNDECLARED_TARGET", "UI skins require verified adoption", scope);
+      }
+      const descriptorHash = UiSkinSha256Schema.nullable().safeParse(cmd.patch.descriptorHash);
+      if (!descriptorHash.success) {
+        return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", "Invalid UI skin descriptor hash", scope);
+      }
+      for (const [role, slotId] of [["emblem", emblemSlotId], ["frame", frameSlotId]] as const) {
+        const pathKey = `${role}Path`;
+        const hashKey = `${role}Hash`;
+        const slot = nextSlots.find((entry) => entry.slotId === slotId);
+        const rawPath = cmd.patch[pathKey];
+        const rawHash = cmd.patch[hashKey];
+        if (!slot || typeof rawPath !== "string" || typeof rawHash !== "string") {
+          return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", `Invalid UI skin ${role} binding`, scope);
+        }
+        const nextPath = assertSafeRelativePosixPath(rawPath.replace(/^\.\//, ""));
+        const nextHash = rawHash.toLowerCase();
+        if (!opts.recordHistory && !opts.unmaterializedUiSkinSlots?.includes(slotId)) {
+          const verified = await this.assetAdoptionVerifier?.verifyReference(nextPath, UiSkinSha256Schema.parse(nextHash));
+          if (this.closed || !verified?.verified) {
+            return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", verified?.reason ?? "Skin asset cannot be restored", scope);
+          }
+        }
+        normalizedPatch[pathKey] = rawPath;
+        normalizedPatch[hashKey] = rawHash;
+        inversePatch[pathKey] = slot.adoptedPath;
+        inversePatch[hashKey] = slot.adoptedHash;
+        slot.adoptedPath = rawPath;
+        slot.adoptedHash = rawHash;
+      }
+      if (!opts.recordHistory && descriptorHash.data) {
+        const verified = await this.assetAdoptionVerifier?.verifyReference(descriptorPath, descriptorHash.data);
+        if (this.closed || !verified?.verified) {
+          return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", verified?.reason ?? "Skin descriptor cannot be restored", scope);
+        }
+      }
+      inversePatch.descriptorHash = nextUiSkinDescriptors && Object.hasOwn(nextUiSkinDescriptors, descriptorPath)
+        ? nextUiSkinDescriptors[descriptorPath]!
+        : opts.previousUiSkinDescriptorHash ?? null;
+      normalizedPatch.descriptorHash = descriptorHash.data;
+      nextUiSkinDescriptors = { ...nextUiSkinDescriptors, [descriptorPath]: descriptorHash.data };
     } else if (cmd.target.kind === "asset_slot") {
       if (!opts.allowVerifiedAssetSlot) {
         // Asset adoption must verify bytes, provenance and slot contracts through the verified adoption command path.
@@ -1420,6 +1585,9 @@ export class CreatorSession {
       return { result, snapshot: this.getSnapshot() };
     }
 
+    const skinUndoBaseline = cmd.target.kind === "ui_skin"
+      ? { sourceRev: this.baseSourceRev, dirty: this.dirty }
+      : undefined;
     const nextRevision = this.documentRevision + 1;
     this.documentRevision = nextRevision;
     this.dirty = true;
@@ -1431,6 +1599,7 @@ export class CreatorSession {
       values: nextValues,
       entities: nextEntities,
       assetSlots: nextSlots,
+      ...(nextUiSkinDescriptors ? { uiSkinDescriptors: nextUiSkinDescriptors } : {}),
       updatedAt: new Date().toISOString(),
     });
 
@@ -1484,6 +1653,8 @@ export class CreatorSession {
           forwardCommand: normalizedForward,
           inverseCommand,
           ...(opts.allowVerifiedAssetSlot ? { verifiedAssetAdoption: true } : {}),
+          ...(opts.unmaterializedUiSkinSlots?.length ? { unmaterializedUiSkinSlots: opts.unmaterializedUiSkinSlots } : {}),
+          ...(skinUndoBaseline ? { skinUndoBaseline } : {}),
         });
         if (this.undoStack.length > MAX_UNDO_ENTRIES) {
           this.undoStack.splice(0, this.undoStack.length - MAX_UNDO_ENTRIES);
@@ -1593,12 +1764,14 @@ export class CreatorSession {
       recordHistory: false,
       startMs,
       ...(entry.verifiedAssetAdoption ? { allowVerifiedAssetSlot: true } : {}),
+      ...(entry.unmaterializedUiSkinSlots ? { unmaterializedUiSkinSlots: entry.unmaterializedUiSkinSlots } : {}),
     });
     if (outcome.result.status !== "accepted") {
       this.undoStack.push(entry);
       return { ...outcome, snapshot: this.getSnapshot() };
     }
     this.redoStack.push(entry);
+    if (entry.skinUndoBaseline?.sourceRev === this.baseSourceRev) this.dirty = entry.skinUndoBaseline.dirty;
     await this.persistAtomic();
     this.emitSnapshot();
     return {
@@ -1706,9 +1879,10 @@ export class CreatorSession {
 
     const accepted = ack.operationId ? this.processedOpResults.get(ack.operationId) : undefined;
     const target = accepted?.inverseCommand?.target;
-    const expectedEntity = target && target.kind !== "param" && target.kind !== "asset_slot"
+    const expectedEntity = target && target.kind !== "param" && target.kind !== "asset_slot" && target.kind !== "ui_skin"
       ? (target.kind === "camera" ? target.entityId ?? target.cameraId ?? this.documentView.cameraEntityId : target.entityId) : undefined;
-    if ((expectedEntity && expectedEntity !== ack.entityId) || !accepted || accepted.status !== "accepted" || accepted.documentRevision !== ack.appliedRevision ||
+    if (target?.kind === "ui_skin" || (expectedEntity && expectedEntity !== ack.entityId) || !accepted ||
+        accepted.status !== "accepted" || accepted.documentRevision !== ack.appliedRevision ||
         accepted.applyPolicy !== ack.applyPolicy ||
         Object.keys(accepted.normalizedPatch ?? {}).length !== Object.keys(ack.appliedProps).length ||
         Object.entries(accepted.normalizedPatch ?? {}).some(([key, value]) => !Object.is(value, ack.appliedProps[key]))) {

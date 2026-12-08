@@ -103,7 +103,9 @@ async function cachedWorkspaceTreeSha256(rootDir: string): Promise<string> {
   );
   return sha256Hex(JSON.stringify(entries));
 }
-const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
+const GAME_SDK_IMPORTS = new Set([
+  GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`, `${GAME_SDK_PACKAGE}/ui-surface`,
+]);
 const ENGINE_RUNTIME_IMPORTS = new Set(["@pressmake/engine-phaser-2d/combat-feel"]);
 const COMBAT_FEEL_DIST_REL = path.join("dist", "combat-feel-2d.js");
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);

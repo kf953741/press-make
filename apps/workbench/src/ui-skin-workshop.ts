@@ -1,4 +1,4 @@
-import { decodeMediaModelRef, encodeMediaModelRef, resolveEffectiveImageModel } from "./ai-config.js";
+import { encodeMediaModelRef, resolveEffectiveImageModel } from "./ai-config.js";
 import { makeTurnToken } from "./state.js";
 import type {
   StudioProjectSnapshot,
@@ -16,7 +16,6 @@ export interface UiSkinWorkshopHooks {
 
 interface UiSkinPreviewState {
   readonly candidateId: string;
-  readonly idempotencyKey: string;
   readonly casVersion: number;
   readonly revision: number;
   readonly emblemPreviewDataUrl: string;
@@ -29,6 +28,7 @@ interface UiSkinPreviewState {
 interface UiSkinAdoptedState {
   readonly candidateId: string;
   readonly adoptedVia: "creator-session" | "workspace-turn";
+  readonly revision: number;
   readonly rollbackTargetRevision?: number;
   readonly descriptor: WorkbenchUiSkinBundleDescriptor;
 }
@@ -39,7 +39,7 @@ interface UiSkinWorkshopState {
   themePrompt: string;
   motif: string;
   model: string;
-  busyAction: "preview" | "adopt" | "rollback" | null;
+  busyAction: "preview" | "adopt" | "discard" | "rollback" | null;
   error: string | null;
   preview: UiSkinPreviewState | null;
   adopted: UiSkinAdoptedState | null;
@@ -98,13 +98,23 @@ export function createUiSkinWorkshopController(
   }
 
   function isSkinActionDisabled(snap: StudioProjectSnapshot | null, actionsDisabled: boolean): boolean {
-    if (!snap || snap.needsRepair || shell.isSyncPendingSnapshot(snap)) return true;
+    if (!snap || snap.needsRepair || snap.busyByOtherProcess || shell.isSyncPendingSnapshot(snap)) return true;
     if (Boolean(context.stage.getAbState()?.active) || shell.isAnyWriteRunning()) return true;
     if (stateLocal.busyAction !== null) return true;
     return actionsDisabled && snap.pointers.previewRev !== null;
   }
 
+  function isCurrent(snap: StudioProjectSnapshot): boolean {
+    return stateLocal.projectSessionId === snap.projectSessionId &&
+      (!state || state.project.snapshot?.projectSessionId === snap.projectSessionId);
+  }
+
+  function previewMatches(snap: StudioProjectSnapshot, preview: UiSkinPreviewState): boolean {
+    return preview.casVersion === snap.pointers.casVersion && preview.revision === (snap.pointers.previewRev ?? 0);
+  }
+
   async function runPreview(snap: StudioProjectSnapshot): Promise<void> {
+    if (!isCurrent(snap) || stateLocal.busyAction) return;
     const caps = context.settings.getEffectiveMediaCapabilities();
     if (!caps.imageAvailable) {
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "image" });
@@ -112,20 +122,12 @@ export function createUiSkinWorkshopController(
     }
     const themePrompt = stateLocal.themePrompt.trim() || `${snap.project.name} 游戏界面主题皮肤（徽章 + 九宫格框）`;
     const chosenModel = resolveEffectiveImageModel(caps, stateLocal.model);
-    const decodedRef = decodeMediaModelRef(stateLocal.model);
-    const providerId = decodedRef?.providerId ?? chosenModel?.providerId;
-    const modelId = decodedRef?.modelId ?? chosenModel?.modelId;
+    const providerId = chosenModel?.providerId;
+    const modelId = chosenModel?.modelId;
 
     if (typeof desktop.produceUiSkin !== "function") {
-      if (!context.settings.isAiReady()) {
-        void context.settings.openAiSettingsModal("agent");
-        return;
-      }
-      context.turns.setComposerMode("execute");
-      context.stream.addNote("user", `生成 2 资产 9-Slice UI 皮肤：${themePrompt}`);
-      void context.turns.runAiAgentTurn(
-        `请调用 pressmake_asset(action="generate_ui_skin", prompt=${JSON.stringify(themePrompt)}${stateLocal.motif ? `, motif=${JSON.stringify(stateLocal.motif)}` : ""}) 生成 2 资产 UI 皮肤（徽章 + 九宫格框体 + descriptor JSON），若框体回退为 ornament-only 请保持离线可拉伸底框与 >=44x44 触控热区不变。`,
-      );
+      stateLocal.error = "当前客户端版本缺少 UI 皮肤预览功能";
+      hooks.renderAssetsPanel();
       return;
     }
 
@@ -146,12 +148,13 @@ export function createUiSkinWorkshopController(
         turnToken: makeTurnToken("ui-skin"),
       };
       const res: WorkbenchUiSkinProduceResult = await desktop.produceUiSkin(req);
+      if (!isCurrent(snap)) return;
       if (!res.candidateId || !res.descriptor || !res.emblemPreviewDataUrl || !res.framePreviewDataUrl) {
         throw new Error(res.errorMessage ?? "UI 皮肤预览返回不完整");
       }
+      const previous = stateLocal.preview;
       stateLocal.preview = {
         candidateId: res.candidateId,
-        idempotencyKey: res.idempotencyKey ?? res.candidateId,
         casVersion: snap.pointers.casVersion,
         revision: snap.pointers.previewRev ?? 0,
         emblemPreviewDataUrl: res.emblemPreviewDataUrl,
@@ -160,23 +163,29 @@ export function createUiSkinWorkshopController(
         ...(res.frameAlphaMode ? { frameAlphaMode: res.frameAlphaMode } : {}),
         descriptor: res.descriptor,
       };
-      stateLocal.adopted = null;
+      if (previous && previous.candidateId !== res.candidateId) {
+        await desktop.produceUiSkin({
+          action: "discard", projectId: snap.project.projectId, projectSessionId: snap.projectSessionId,
+          previewCandidateId: previous.candidateId,
+        }).catch(() => {});
+        if (!isCurrent(snap)) return;
+      }
       shell.showToast(
         res.descriptor.frameRenderMode === "nine-slice"
           ? "已生成 2 资产 UI 皮肤（九宫格已通过验证），可预览后采用"
           : "已生成 2 资产 UI 皮肤（框体启用安全装饰回退，保留离线可拉伸底框）",
       );
     } catch (err) {
-      stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
+      if (isCurrent(snap)) stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
     } finally {
-      stateLocal.busyAction = null;
-      hooks.renderAssetsPanel();
+      finishAction(snap);
     }
   }
 
   async function runAdopt(snap: StudioProjectSnapshot): Promise<void> {
     const preview = stateLocal.preview;
-    if (!preview || typeof desktop.produceUiSkin !== "function") return;
+    if (!isCurrent(snap) || stateLocal.busyAction || !preview ||
+        !previewMatches(snap, preview) || typeof desktop.produceUiSkin !== "function") return;
     stateLocal.busyAction = "adopt";
     stateLocal.error = null;
     hooks.renderAssetsPanel();
@@ -190,49 +199,57 @@ export function createUiSkinWorkshopController(
         expectedCasVersion: snap.pointers.casVersion,
         turnToken: makeTurnToken("ui-skin"),
       });
+      if (!isCurrent(snap)) return;
       if (!res.adopted && !res.committed) {
         throw new Error(res.errorMessage ?? "采用 UI 皮肤失败");
       }
       stateLocal.adopted = {
         candidateId: res.candidateId ?? preview.candidateId,
         adoptedVia: res.adoptedVia ?? "workspace-turn",
+        revision: res.revision?.revision ?? res.keptRevision ?? (snap.pointers.previewRev ?? 0),
         ...(res.rollbackTargetRevision !== undefined ? { rollbackTargetRevision: res.rollbackTargetRevision } : {}),
         descriptor: res.descriptor ?? preview.descriptor,
       };
       stateLocal.preview = null;
       hooks.resetWorkspaceMedia();
       await context.projects.refreshSnapshot(snap.projectSessionId);
+      if (!isCurrent(snap)) return;
       void hooks.refreshWorkspaceMediaSection();
       shell.showToast("已原子采用 2 资产 UI 皮肤（含徽章、框体与校验清单）");
     } catch (err) {
-      stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
+      if (isCurrent(snap)) stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
     } finally {
-      stateLocal.busyAction = null;
-      hooks.renderAssetsPanel();
+      finishAction(snap);
     }
   }
 
   async function runDiscard(snap: StudioProjectSnapshot): Promise<void> {
     const preview = stateLocal.preview;
-    if (!preview) return;
-    if (typeof desktop.produceUiSkin === "function") {
-      await desktop
-        .produceUiSkin({
+    if (!isCurrent(snap) || stateLocal.busyAction || !preview || typeof desktop.produceUiSkin !== "function") return;
+    stateLocal.busyAction = "discard";
+    hooks.renderAssetsPanel();
+    try {
+      const result = await desktop.produceUiSkin({
           action: "discard",
           projectId: snap.project.projectId,
           projectSessionId: snap.projectSessionId,
           previewCandidateId: preview.candidateId,
-        })
-        .catch(() => {});
+      });
+      if (!isCurrent(snap)) return;
+      if (!result.discarded) throw new Error(result.errorMessage ?? "放弃 UI 皮肤预览失败");
+      stateLocal.preview = null;
+      stateLocal.error = null;
+    } catch (err) {
+      if (isCurrent(snap)) stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
+    } finally {
+      finishAction(snap);
     }
-    stateLocal.preview = null;
-    stateLocal.error = null;
-    hooks.renderAssetsPanel();
   }
 
   async function runRollback(snap: StudioProjectSnapshot): Promise<void> {
     const adopted = stateLocal.adopted;
-    if (!adopted || typeof desktop.produceUiSkin !== "function") return;
+    if (!isCurrent(snap) || stateLocal.busyAction || !adopted || adopted.revision !== (snap.pointers.previewRev ?? 0) ||
+        typeof desktop.produceUiSkin !== "function") return;
     stateLocal.busyAction = "rollback";
     stateLocal.error = null;
     hooks.renderAssetsPanel();
@@ -247,20 +264,27 @@ export function createUiSkinWorkshopController(
         expectedCasVersion: snap.pointers.casVersion,
         turnToken: makeTurnToken("ui-skin"),
       });
+      if (!isCurrent(snap)) return;
       if (!res.rolledBack) {
         throw new Error(res.errorMessage ?? "回退 UI 皮肤失败");
       }
       stateLocal.adopted = null;
       hooks.resetWorkspaceMedia();
       await context.projects.refreshSnapshot(snap.projectSessionId);
+      if (!isCurrent(snap)) return;
       void hooks.refreshWorkspaceMediaSection();
       shell.showToast("已回退 2 资产 UI 皮肤至先前版本");
     } catch (err) {
-      stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
+      if (isCurrent(snap)) stateLocal.error = formatSlotImageErrorZh(err instanceof Error ? err.message : String(err));
     } finally {
-      stateLocal.busyAction = null;
-      hooks.renderAssetsPanel();
+      finishAction(snap);
     }
+  }
+
+  function finishAction(snap: StudioProjectSnapshot): void {
+    if (!isCurrent(snap)) return;
+    stateLocal.busyAction = null;
+    hooks.renderAssetsPanel();
   }
 
   function buildDrawer(snap: StudioProjectSnapshot, disabled: boolean): HTMLElement {
@@ -361,7 +385,7 @@ export function createUiSkinWorkshopController(
 
     // Active atomic preview card (only valid while CAS version matches)
     const activePreview =
-      stateLocal.preview && stateLocal.preview.casVersion === snap.pointers.casVersion
+      stateLocal.preview && previewMatches(snap, stateLocal.preview)
         ? stateLocal.preview
         : null;
 
@@ -421,7 +445,7 @@ export function createUiSkinWorkshopController(
         fallbackNote.className = "ui-skin-fallback-note";
         fallbackNote.dataset.uiSkinOrnamentNotice = "true";
         fallbackNote.textContent =
-          "框体未通过 9-Slice 拉伸校验：采用后将保留离线可拉伸底框，仅以非破坏性顶部装饰层叠放，完整保留实时文字对比度、键盘焦点环与 ≥44×44 触控热区。";
+          "框体未通过 9-Slice 拉伸校验。采用后单独显示徽章，并保留离线可拉伸底框、文字对比度、键盘焦点环和 ≥44×44 触控热区。";
         previewCard.appendChild(fallbackNote);
       }
 
@@ -432,8 +456,10 @@ export function createUiSkinWorkshopController(
       adoptBtn.type = "button";
       adoptBtn.className = "primary-btn";
       adoptBtn.dataset.uiSkinAdoptBtn = "true";
-      adoptBtn.disabled = disabled;
-      adoptBtn.textContent = stateLocal.busyAction === "adopt" ? "正在原子采用…" : "采用这套 UI 皮肤";
+      adoptBtn.disabled = disabled || activePreview.revision === 0;
+      adoptBtn.textContent = activePreview.revision === 0
+        ? "先保存一个可玩的版本"
+        : stateLocal.busyAction === "adopt" ? "正在采用…" : "采用这套 UI 皮肤";
       adoptBtn.addEventListener("click", () => {
         void runAdopt(snap);
       });
@@ -443,7 +469,7 @@ export function createUiSkinWorkshopController(
       discardBtn.className = "outline-btn";
       discardBtn.dataset.uiSkinDiscardBtn = "true";
       discardBtn.disabled = disabled;
-      discardBtn.textContent = "放弃预览";
+      discardBtn.textContent = stateLocal.busyAction === "discard" ? "正在放弃…" : "放弃预览";
       discardBtn.addEventListener("click", () => {
         void runDiscard(snap);
       });
@@ -453,7 +479,7 @@ export function createUiSkinWorkshopController(
       drawer.appendChild(previewCard);
     }
 
-    if (stateLocal.adopted) {
+    if (stateLocal.adopted && stateLocal.adopted.revision === (snap.pointers.previewRev ?? 0)) {
       const adoptedBanner = document.createElement("div");
       adoptedBanner.className = "ui-skin-adopted-banner";
       adoptedBanner.dataset.uiSkinAdoptedBanner = "true";

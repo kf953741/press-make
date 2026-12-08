@@ -756,7 +756,7 @@ export function resolveDeclaredNaturalLanguageEdit(input: ResolveNaturalLanguage
   // Consume the entire sentence using only the selected declaration and this small
   // imperative grammar. Unknown suffixes must not disappear after a keyword hit.
   const target = result.command.target;
-  const entityId = target.kind !== "param" && target.kind !== "asset_slot" ? target.entityId : undefined;
+  const entityId = "entityId" in target && target.kind !== "asset_slot" ? target.entityId : undefined;
   const entity = input.documentView.entities.find(e => e.entityId === entityId);
   const declarations = Object.keys(result.command.patch).flatMap(key => {
     const spec = target.kind === "param" ? input.documentView.specs.find(s => s.key === key)

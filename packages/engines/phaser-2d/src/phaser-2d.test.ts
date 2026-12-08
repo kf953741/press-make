@@ -479,6 +479,11 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     const outDir = path.join(tmpRoot, `${skeletonId}-out`);
 
     await adapter.scaffold(workspaceDir, skeletonId, title);
+    if (skeletonId === "blank") {
+      const mainPath = path.join(workspaceDir, "src/main.ts");
+      const main = await readFile(mainPath, "utf8");
+      await writeFile(mainPath, `import { mountUiSkinBundle } from "@pressmake/game-sdk/ui-surface";\nvoid mountUiSkinBundle;\n${main}`);
+    }
     const validation = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
     expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
     expect(validation.issues).toEqual([]);

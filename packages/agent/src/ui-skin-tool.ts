@@ -1,20 +1,16 @@
 import {
-  DEFAULT_UI_SKIN_DESCRIPTOR_PATH,
-  DEFAULT_UI_SKIN_EMBLEM_PATH,
-  DEFAULT_UI_SKIN_EMBLEM_SLOT_ID,
-  DEFAULT_UI_SKIN_FRAME_PATH,
-  DEFAULT_UI_SKIN_FRAME_SLOT_ID,
   buildUiSkinPrompts,
-  prepareTransparentUiAsset,
-  processTwoAssetUiSkin,
+  prepareUiSkinImage,
+  processUiSkinWithPreparedEmblem,
   writeTwoAssetUiSkinToWorkspace,
-  type UiSkinEdgeMode,
-  type UiSkinInsets,
 } from "@pressmake/core";
 import {
   DesignConstraintsSchema,
+  MediaOperationIdSchema,
+  UiSkinGenerationInputSchema,
   enrichImagePrompt,
   resolveImageModelCapability,
+  resolveUiSkinOutputs,
   type ImageAssetGenerationOutcome,
   type MediaJobCollectionOptions,
 } from "@pressmake/protocol";
@@ -43,31 +39,12 @@ function parseDataUrl(
   return { dataUrl: `data:${mediaType};base64,${m[2]!.replace(/\s+/g, "")}`, mediaType };
 }
 
-function parseOptionalInsets(raw: unknown): UiSkinInsets | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const top = Number(r.top);
-  const right = Number(r.right);
-  const bottom = Number(r.bottom);
-  const left = Number(r.left);
-  if (![top, right, bottom, left].every((v) => Number.isInteger(v) && v >= 1)) {
-    throw new Error("insets must provide positive integer top, right, bottom, and left values");
-  }
-  return { top, right, bottom, left };
-}
-
 function deriveUiSkinOperationId(
   ctx: UnifiedHostToolContext,
   base: string,
   explicit?: unknown,
 ): string {
-  if (typeof explicit === "string" && explicit.trim()) {
-    const clean = explicit.trim();
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(clean)) {
-      throw new Error("operationId contains invalid characters");
-    }
-    return clean;
-  }
+  if (explicit !== undefined) return MediaOperationIdSchema.parse(explicit);
   const digest = computeCanonicalFingerprint({
     kind: "ui_skin",
     workspaceDir: ctx.workspaceDir,
@@ -94,44 +71,9 @@ export async function executeGenerateUiSkinOperation(
     throw new Error("Image generation is not configured for this session");
   }
 
-  const prompt = String(rawArgs.prompt ?? "").trim();
-  if (!prompt) {
-    throw new Error("prompt is required");
-  }
-
-  const emblemPath =
-    typeof rawArgs.emblemPath === "string" && rawArgs.emblemPath.trim()
-      ? rawArgs.emblemPath.trim()
-      : DEFAULT_UI_SKIN_EMBLEM_PATH;
-  const framePath =
-    typeof rawArgs.framePath === "string" && rawArgs.framePath.trim()
-      ? rawArgs.framePath.trim()
-      : DEFAULT_UI_SKIN_FRAME_PATH;
-  const descriptorPath =
-    typeof rawArgs.descriptorPath === "string" && rawArgs.descriptorPath.trim()
-      ? rawArgs.descriptorPath.trim()
-      : DEFAULT_UI_SKIN_DESCRIPTOR_PATH;
-  const emblemSlotId =
-    typeof rawArgs.emblemSlotId === "string" && rawArgs.emblemSlotId.trim()
-      ? rawArgs.emblemSlotId.trim()
-      : DEFAULT_UI_SKIN_EMBLEM_SLOT_ID;
-  const frameSlotId =
-    typeof rawArgs.frameSlotId === "string" && rawArgs.frameSlotId.trim()
-      ? rawArgs.frameSlotId.trim()
-      : DEFAULT_UI_SKIN_FRAME_SLOT_ID;
-
-  const palette = typeof rawArgs.palette === "string" && rawArgs.palette.trim() ? rawArgs.palette.trim() : undefined;
-  const motif = typeof rawArgs.motif === "string" && rawArgs.motif.trim() ? rawArgs.motif.trim() : undefined;
-  const providerId =
-    typeof rawArgs.providerId === "string" && rawArgs.providerId.trim() ? rawArgs.providerId.trim() : undefined;
-  const modelId =
-    typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? rawArgs.modelId.trim() : undefined;
-  const dpr = typeof rawArgs.dpr === "number" && Number.isFinite(rawArgs.dpr) ? rawArgs.dpr : 2;
-  const insets = parseOptionalInsets(rawArgs.insets);
-  const edgeMode =
-    rawArgs.edgeMode === "stretch" || rawArgs.edgeMode === "repeat" || rawArgs.edgeMode === "round"
-      ? (rawArgs.edgeMode as UiSkinEdgeMode)
-      : undefined;
+  const input = UiSkinGenerationInputSchema.parse({ ...rawArgs, themePrompt: rawArgs.prompt });
+  const { themePrompt: prompt, palette, motif, providerId, modelId, dpr = 2, insets, edgeMode } = input;
+  const outputs = resolveUiSkinOutputs(input);
   const updateManifest = rawArgs.updateManifest !== false;
   const ignoreArtDirection = rawArgs.ignoreArtDirection === true;
 
@@ -155,20 +97,20 @@ export async function executeGenerateUiSkinOperation(
   });
 
   const emblemEnriched = enrichImagePrompt(prompts.emblemPrompt, artDirection);
-  const frameEnriched = enrichImagePrompt(prompts.framePrompt, artDirection);
   const baseOperationId = deriveUiSkinOperationId(
     ctx,
-    `${emblemPath}:${framePath}:${descriptorPath}:${prompt}`,
+    computeCanonicalFingerprint({ outputs, prompt, motif: motif ?? null, palette: palette ?? null,
+      providerId: providerId ?? null, modelId: modelId ?? null, artDirection: artDirection ?? null }),
     rawArgs.operationId,
   );
-  const emblemOpId = `${baseOperationId}:emblem`;
-  const frameOpId = `${baseOperationId}:frame`;
+  const mediaId = `uiskin-${computeCanonicalFingerprint(baseOperationId).slice(0, 32)}`;
+  const emblemOpId = `${mediaId}-emblem`;
+  const frameOpId = `${mediaId}-frame`;
 
   ctx.signal?.throwIfAborted();
 
   // Call 1 — Signature Emblem / Crest
   const emblemCollection: MediaJobCollectionOptions = {
-    outputPath: emblemPath,
     transparentBackground: true,
     appliedArtDirection: emblemEnriched.appliedArtDirection,
   };
@@ -210,10 +152,7 @@ export async function executeGenerateUiSkinOperation(
   if (!rawEmblemBytes.byteLength) {
     throw new Error("Emblem image generator returned empty bytes");
   }
-  const emblemAlphaPreview = prepareTransparentUiAsset(rawEmblemBytes, {
-    trimChroma: true,
-    guardMarginPx: 2,
-  });
+  const emblemAlphaPreview = prepareUiSkinImage(rawEmblemBytes);
   if (!emblemAlphaPreview.ok) {
     const rejection = {
       operationId: baseOperationId,
@@ -227,10 +166,18 @@ export async function executeGenerateUiSkinOperation(
   }
 
   ctx.signal?.throwIfAborted();
+  const frameProvider = providerId ?? emblemRaw.provider;
+  const frameModel = modelId ?? emblemRaw.model;
+  const frameCapability = resolveImageModelCapability(frameProvider, frameModel);
+  const frameEnriched = enrichImagePrompt(buildUiSkinPrompts({
+    themePrompt: prompt,
+    ...(palette ? { palette } : {}),
+    ...(motif ? { motif } : {}),
+    supportsNativeAlpha: frameCapability.supportsNativeAlpha,
+  }).framePrompt, artDirection);
 
   // Call 2 — Reusable Front-On 9-Slice Frame referencing the cleaned emblem for palette/material coherence
   const frameCollection: MediaJobCollectionOptions = {
-    outputPath: framePath,
     transparentBackground: true,
     appliedArtDirection: frameEnriched.appliedArtDirection,
   };
@@ -238,17 +185,17 @@ export async function executeGenerateUiSkinOperation(
     await generateImage({
       operationId: frameOpId,
       prompt: frameEnriched.prompt,
-      ...(providerId ? { providerId } : {}),
-      ...(modelId ? { modelId } : {}),
+      ...(frameProvider ? { providerId: frameProvider } : {}),
+      ...(frameModel ? { modelId: frameModel } : {}),
       aspectRatio: "4:3",
       transparentBackground: true,
-      referenceImages: [
+      ...(frameCapability.supportsInlineReferences ? { referenceImages: [
         {
           dataBase64: emblemAlphaPreview.pngBuffer.toString("base64"),
           mediaType: "image/png",
           role: "style-reference",
         },
-      ],
+      ] } : {}),
       collectionOptions: frameCollection,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(opts.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
@@ -281,17 +228,12 @@ export async function executeGenerateUiSkinOperation(
   }
 
   // Shared 2-asset skin processor: native-alpha preservation / chroma cleanup + buildUiSkinDescriptor
-  const processed = processTwoAssetUiSkin({
-    rawEmblemBytes,
+  const processed = processUiSkinWithPreparedEmblem(emblemAlphaPreview, {
     rawFrameBytes,
     themePrompt: prompt,
     provider: redactMediaProviderText(frameRaw.provider || emblemRaw.provider),
     model: redactMediaProviderText(frameRaw.model || emblemRaw.model),
-    emblemPath,
-    framePath,
-    descriptorPath,
-    emblemSlotId,
-    frameSlotId,
+    ...outputs,
     dpr,
     ...(insets ? { insets } : {}),
     ...(edgeMode ? { edgeMode } : {}),

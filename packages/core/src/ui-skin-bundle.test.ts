@@ -273,4 +273,43 @@ describe("ui-skin-bundle — Shared 2-Asset 9-Slice UI Skin Processor & Atomic W
     expect(emblemSlot?.adoptedHash).toBe(sha256Hex(emblemDisk));
     expect(frameSlot?.adoptedHash).toBe(sha256Hex(frameDisk));
   });
+
+  it("restores both previous PNGs and the descriptor when the manifest cannot be published", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-ui-skin-bundle-rollback-"));
+    tempDirs.push(ws);
+    const ops = createRestrictedWorkspaceOps(ws);
+    const first = processTwoAssetUiSkin({
+      rawEmblemBytes: makeChromaEmblem(56),
+      rawFrameBytes: makeCleanNineSliceFrame(72, 72, true),
+    });
+    const next = processTwoAssetUiSkin({
+      rawEmblemBytes: makeChromaEmblem(68),
+      rawFrameBytes: makeOrnamentOnlyCenterCrestFrame(64, 64),
+    });
+    if (!first.ok || !next.ok) throw new Error("Skin fixtures failed processing");
+    await writeTwoAssetUiSkinToWorkspace(ops, first);
+    const files = [first.emblemPath, first.framePath, first.descriptorPath, "src/assets.manifest.json"];
+    const original = await Promise.all(files.map((file) => ops.readBytes(file)));
+    const writeFailure = new Error("manifest write interrupted");
+    await expect(writeTwoAssetUiSkinToWorkspace({
+      readBytes: ops.readBytes,
+      deleteFile: ops.deleteFile,
+      async writeBytes(file, bytes, options) {
+        if (file === "src/assets.manifest.json") throw writeFailure;
+        return ops.writeBytes(file, bytes, options);
+      },
+    }, next)).rejects.toThrow(writeFailure);
+    expect(await Promise.all(files.map((file) => ops.readBytes(file)))).toEqual(original);
+    await expect(writeTwoAssetUiSkinToWorkspace(ops, {
+      ...next,
+      descriptor: { ...next.descriptor, frame: { ...next.descriptor.frame, sha256: first.frameSha256 } },
+    })).rejects.toThrow(/SHA-256/);
+    await Promise.all([
+      writeTwoAssetUiSkinToWorkspace(ops, next),
+      writeTwoAssetUiSkinToWorkspace(createRestrictedWorkspaceOps(ws), first),
+    ]);
+    const kept = JSON.parse((await ops.readBytes(first.descriptorPath)).toString("utf8"));
+    expect(kept.emblem.sha256).toBe(sha256Hex(await ops.readBytes(first.emblemPath)));
+    expect(kept.frame.sha256).toBe(sha256Hex(await ops.readBytes(first.framePath)));
+  });
 });

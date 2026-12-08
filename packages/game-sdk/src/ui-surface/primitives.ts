@@ -8,6 +8,7 @@ import {
 } from "./tokens.js";
 import type { FirstActionHintController } from "./first-action-hint.js";
 import {
+  getUiSkinBundleFrame,
   mountNineSliceSkinLayer,
   type MountedNineSliceHandle,
   type UiSkinBundleDescriptorLike,
@@ -622,7 +623,7 @@ export function mountUniversalUiSurface(
   titleHead.className = "pm-ui-title-head";
 
   const effectiveEmblemSkin = options.emblemSkin ?? options.skinBundle?.emblem;
-  const effectiveFrameSkin = options.frameSkin ?? options.skinBundle?.frame;
+  const effectiveFrameSkin = options.frameSkin ?? getUiSkinBundleFrame(options.skinBundle);
   const effectiveButtonSkin = options.buttonSkin ?? options.skinBundle?.button;
 
   if (effectiveEmblemSkin) {

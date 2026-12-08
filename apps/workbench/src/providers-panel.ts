@@ -922,7 +922,7 @@ export function createProvidersPanel(
         imgModelsInput = document.createElement("input");
         imgModelsInput.className = "text-field";
         imgModelsInput.type = "text";
-        imgModelsInput.value = (override?.imageModels ?? provider.imageModels).join(", ");
+        imgModelsInput.value = provider.imageModels.join(", ");
         imgModelsInput.placeholder = "例如：gpt-image-2.6, gpt-image-1.5";
         lbl.append(sp, imgModelsInput);
         drawer.appendChild(lbl);
@@ -1319,7 +1319,7 @@ export function createProvidersPanel(
     imgModelsInput.className = "text-field";
     imgModelsInput.type = "text";
     imgModelsInput.value = (customCfg?.imageModels ?? []).join(", ");
-    imgModelsInput.placeholder = "例如：gpt-image-1, flux-dev";
+    imgModelsInput.placeholder = "例如：gpt-image-2.6, flux-dev";
     imgModelsLbl.append(imgModelsSp, imgModelsInput);
     imgGrid.append(imgProtoLbl, imgModelsLbl);
     drawer.appendChild(imgGrid);

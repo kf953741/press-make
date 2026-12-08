@@ -19,6 +19,7 @@ import type {
   TtsGenerationResult,
 } from "@pressmake/protocol";
 import {
+  ProduceUiSkinRequestSchema,
   StudioHost,
   makeInitialEmptySessionSnapshot,
   type SharedBrowserVerificationTransport,
@@ -757,7 +758,7 @@ export function attachStudioHost(
         );
       case "produceUiSkin":
         return host.produceUiSkin(
-          req.params as Parameters<StudioHost["produceUiSkin"]>[0],
+          ProduceUiSkinRequestSchema.parse(req.params),
           { turnToken: req.id },
         );
       case "generateTtsAsset":

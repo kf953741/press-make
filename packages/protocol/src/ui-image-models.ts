@@ -199,7 +199,13 @@ export function getRefreshedImageModelsForProvider(providerId: string): readonly
 }
 
 function normalizeEndpointUrl(raw?: string | null): string {
-  return (raw ?? "").trim().replace(/\/+$/, "").toLowerCase();
+  const value = raw?.trim() ?? "";
+  if (!value) return "";
+  try {
+    return new URL(value).href.replace(/\/+$/, "");
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -211,8 +217,8 @@ export function isStockBuiltinImageProvider(
   settings?: Pick<AiSettings, "providers" | "customProviders">,
 ): boolean {
   const normId = providerId.trim().toLowerCase();
+  if (!Object.hasOwn(STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS, normId)) return false;
   const stockUrl = STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS[normId];
-  if (!stockUrl) return false;
   if (settings?.customProviders?.some((c) => c.id.trim().toLowerCase() === normId)) {
     return false;
   }
@@ -221,6 +227,33 @@ export function isStockBuiltinImageProvider(
     return false;
   }
   return true;
+}
+
+export function resolveBuiltinImageModelList(
+  providerId: string,
+  stock: readonly string[],
+  settings: Pick<AiSettings, "providers" | "customProviders">,
+): string[] {
+  const overrides = (settings.providers?.[providerId]?.imageModels ?? []).map((id) => id.trim()).filter(Boolean);
+  if (overrides.length && Object.hasOwn(STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS, providerId) &&
+      !isStockBuiltinImageProvider(providerId, settings)) return [...new Set(overrides)];
+  return [...new Set([...stock, ...overrides])];
+}
+
+export function resolveConfiguredImageModel(settings: AiSettings): MediaModelRef | null | undefined {
+  if (settings.mediaDefaults?.image !== undefined) return settings.mediaDefaults.image;
+  if (settings.media?.imageProvider === "codex") return { providerId: "codex-cli", modelId: "codex-image" };
+  if (settings.media?.imageProvider === "gemini") return { providerId: "google", modelId: settings.media.geminiImageModel };
+  return undefined;
+}
+
+export function resolveLegacyAutoGeminiModel(settings: AiSettings): MediaModelRef | undefined {
+  const media = settings.media;
+  if (!media || media.imageProvider !== "auto" || settings.mediaDefaults?.image !== undefined) return undefined;
+  if (media.geminiImageModel === LEGACY_COMPAT_GOOGLE_UI_IMAGE_MODEL && isStockBuiltinImageProvider("google", settings)) {
+    return undefined;
+  }
+  return { providerId: "google", modelId: media.geminiImageModel };
 }
 
 export interface DeprecatedImageModelMigration {

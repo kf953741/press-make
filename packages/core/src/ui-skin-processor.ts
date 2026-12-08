@@ -1,4 +1,14 @@
 import { sha256Hex } from "@pressmake/protocol/node";
+import type {
+  UiNineSliceRejectReason,
+  UiSkinAlphaMode,
+  UiSkinAssetRole,
+  UiSkinConfidence,
+  UiSkinContentPadding,
+  UiSkinDescriptor,
+  UiSkinEdgeMode,
+  UiSkinInsets,
+} from "@pressmake/protocol";
 import {
   decodeImageRgba,
   encodePngRgba,
@@ -8,26 +18,18 @@ import {
   type DecodedRgbaImage,
 } from "./media-workshop.js";
 
-export type UiSkinAssetRole = "emblem" | "frame" | "button" | "icon";
-export type UiSkinEdgeMode = "stretch" | "repeat" | "round";
-export type UiSkinConfidence = "validated" | "ornament-only";
-export type UiSkinAlphaMode = "native-alpha" | "chroma-keyed" | "opaque";
+export type {
+  UiNineSliceRejectReason,
+  UiSkinAlphaMode,
+  UiSkinAssetRole,
+  UiSkinConfidence,
+  UiSkinContentPadding,
+  UiSkinDescriptor,
+  UiSkinEdgeMode,
+  UiSkinInsets,
+} from "@pressmake/protocol";
 
 export type UiSkinEdgeName = "top" | "right" | "bottom" | "left";
-
-export interface UiSkinInsets {
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-  readonly left: number;
-}
-
-export interface UiSkinContentPadding {
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-  readonly left: number;
-}
 
 export type UiAssetRejectionCode =
   | "DECODE_FAILED"
@@ -35,17 +37,6 @@ export type UiAssetRejectionCode =
   | "DEGENERATE_EMPTY_MASK"
   | "UNIFORM_CHROMA_REQUIRED"
   | "CLIPPED_SUBJECT_REJECTED";
-
-export type UiNineSliceRejectReason =
-  | "IMAGE_TOO_SMALL"
-  | "INVALID_INSETS"
-  | "EMPTY_FRAME"
-  | "NON_POSITIVE_CENTER"
-  | "INSUFFICIENT_CONTENT_PADDING"
-  | "CENTER_ORNAMENT_DETECTED"
-  | "SKEWED_FRAME_DETECTED"
-  | "CORNER_EDGE_JOIN_MISMATCH"
-  | "STRETCH_DISTORTION_DETECTED";
 
 export interface UiAlphaInspection {
   readonly width: number;
@@ -104,22 +95,6 @@ export type PrepareTransparentUiAssetResult =
       readonly reason: string;
       readonly inspection?: UiAlphaInspection;
     };
-
-export interface UiSkinDescriptor {
-  readonly schemaVersion: 1;
-  readonly role: UiSkinAssetRole;
-  readonly path: string;
-  readonly sha256: string;
-  readonly width: number;
-  readonly height: number;
-  readonly dpr: number;
-  readonly insets: UiSkinInsets;
-  readonly contentPadding: UiSkinContentPadding;
-  readonly edgeMode: UiSkinEdgeMode;
-  readonly confidence: UiSkinConfidence;
-  readonly alphaMode: UiSkinAlphaMode;
-  readonly warnings?: readonly string[];
-}
 
 export interface NineSliceStretchSampleMetric {
   readonly variant: "narrow" | "nominal" | "wide2x" | "tall";

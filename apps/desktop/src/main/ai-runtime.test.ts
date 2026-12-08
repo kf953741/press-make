@@ -253,7 +253,7 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     });
     const geminiImg = await runtime.generateImage({ prompt: "lantern", aspectRatio: "16:9" }, new AbortController().signal);
     expect(geminiImg.provider).toBe("google");
-    expect(geminiImg.model).toBe("gemini-2.5-flash-image");
+    expect(geminiImg.model).toBe("nano-banana-2.1");
     expect(geminiImg.mediaType).toBe("image/png");
 
     // Explicit media.imageProvider="codex" routes to Codex even when Google key is saved
@@ -442,7 +442,7 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
       new AbortController().signal,
     );
     expect(orImg.provider).toBe("openrouter");
-    expect(orImg.model).toBe("openai/gpt-5-image-mini");
+    expect(orImg.model).toBe("openai/gpt-image-2.6");
 
     const localImg = await runtime.generateImage(
       { prompt: "forest tile", providerId: "local-kokoro", modelId: "flux-schnell" },
@@ -452,6 +452,16 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     expect(localImg.model).toBe("flux-schnell");
     const localImgCall = seenCalls.find((c) => c.url === "http://127.0.0.1:8880/v1/images/generations");
     expect(localImgCall?.auth).toBeNull();
+    await runtime.saveSettings({
+      providers: { openai: { baseUrl: "http://127.0.0.1:8880/V1", imageModels: ["gpt-image-1"] } },
+    });
+    const redirected = await runtime.generateImage({ prompt: "coin", providerId: "openai" }, new AbortController().signal);
+    expect(redirected.model).toBe("gpt-image-1");
+    expect(seenCalls.at(-1)?.url).toBe("http://127.0.0.1:8880/V1/images/generations");
+    expect((await runtime.getSettings()).providers?.openai?.baseUrl).toBe("http://127.0.0.1:8880/V1");
+    await runtime.saveSettings({
+      providers: { openai: { baseUrl: "https://api.openai.com/v1", defaultSpeechVoice: "coral" } },
+    });
 
     // 2. Default speech -> OpenAI coral WAV; per-request override -> keyless localhost Kokoro MP3 with default voice af_bella
     const openAiSpeech = await runtime.generateTts({ text: "Welcome!" }, new AbortController().signal);

@@ -152,4 +152,23 @@ describe("ai-config — Single-Source Refreshed Image Models, Retired Migration 
       modelId: "flux-custom-v9",
     });
   });
+
+  it("compares endpoint paths case-sensitively and keeps a configured custom model outside the listed models", () => {
+    const settings: AiSettings = {
+      ...DEFAULT_AI_SETTINGS,
+      providers: { openai: { baseUrl: "https://api.openai.com/V1", imageModels: ["custom-image"] } },
+      mediaDefaults: { image: { providerId: "openai", modelId: "dall-e-3" } },
+    };
+    expect(migrateDeprecatedBuiltinImageSettings(settings).changed).toBe(false);
+    const caps = buildFallbackMediaCapabilities(settings, ["openai"]);
+    expect(caps.resolvedDefaults.image?.modelId).toBe("dall-e-3");
+    expect(resolveEffectiveImageModel(caps, "openai::gpt-image-1")?.modelId).toBe("gpt-image-1");
+    const stock = buildFallbackMediaCapabilities({
+      ...settings, providers: { openai: { baseUrl: "https://API.OPENAI.COM/v1/", imageModels: ["custom-image"] } },
+    }, ["openai"]);
+    expect(stock.resolvedDefaults.image?.modelId).toBe(DEFAULT_OPENAI_UI_IMAGE_MODEL);
+    expect(stock.providers.find((provider) => provider.id === "openai")?.imageModels).toEqual([
+      ...REFRESHED_PROVIDER_IMAGE_MODEL_LISTS.openai, "custom-image",
+    ]);
+  });
 });

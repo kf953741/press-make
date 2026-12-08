@@ -14,7 +14,7 @@ import {
   type DecodedRgbaImage,
   type UiSkinBundleDescriptor,
 } from "@pressmake/core";
-import { AssetsManifestSchema } from "@pressmake/protocol";
+import { AssetsManifestSchema, MediaOperationIdSchema } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { executeUnifiedHostTool, type UnifiedHostGenerateImageArgs } from "./index.js";
 
@@ -105,6 +105,7 @@ describe("Agent tool pressmake_asset(action='generate_ui_skin') — Shared 2-Ass
     const calls: UnifiedHostGenerateImageArgs[] = [];
 
     const generateImage = vi.fn(async (args: UnifiedHostGenerateImageArgs) => {
+      MediaOperationIdSchema.parse(args.operationId);
       calls.push(args);
       const bytes = calls.length === 1 ? rawEmblem : rawFrame;
       return {
@@ -143,6 +144,8 @@ describe("Agent tool pressmake_asset(action='generate_ui_skin') — Shared 2-Ass
     // Call 2 MUST receive cleaned transparent emblem PNG as style-reference
     expect(calls[1]!.referenceImages).toHaveLength(1);
     expect(calls[1]!.referenceImages![0]!.role).toBe("style-reference");
+    expect(calls[1]!.collectionOptions?.outputPath).toBeUndefined();
+    expect(calls[0]!.collectionOptions?.outputPath).toBeUndefined();
 
     const emblemDisk = await readFile(path.join(ws, DEFAULT_UI_SKIN_EMBLEM_PATH));
     const frameDisk = await readFile(path.join(ws, DEFAULT_UI_SKIN_FRAME_PATH));

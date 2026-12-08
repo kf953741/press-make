@@ -8,12 +8,15 @@ import {
   MINIMAX_SPEECH_VOICES,
   OPENAI_SPEECH_VOICES,
   REFRESHED_PROVIDER_IMAGE_MODEL_LISTS,
-  STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS,
   getDefaultCustomImageModelsForProtocol,
   getReplacementImageModel,
   isRetiredImageModel,
+  isStockBuiltinImageProvider,
   migrateBuiltinImageModelRef,
   migrateDeprecatedBuiltinImageSettings,
+  resolveBuiltinImageModelList,
+  resolveConfiguredImageModel,
+  resolveLegacyAutoGeminiModel,
   type AcpDiscoveryStatus,
   type AiSettings,
   type ByokApiProtocol,
@@ -445,20 +448,17 @@ export function resolveEffectiveImageModel(
     const matched = list.find((m) => m.providerId === ref.providerId && m.modelId === ref.modelId);
     if (matched) return matched;
     const providerEntry = caps.providers.find((p) => p.id === ref.providerId);
-    const stockUrl = STOCK_BUILTIN_IMAGE_PROVIDER_BASE_URLS[ref.providerId.toLowerCase()];
-    const entryBaseUrl = providerEntry?.baseUrl?.trim().replace(/\/+$/, "").toLowerCase();
-    const isStockBuiltin = Boolean(
-      providerEntry?.builtIn &&
-      stockUrl &&
-      (!entryBaseUrl || entryBaseUrl === stockUrl.replace(/\/+$/, "").toLowerCase()),
-    );
-    if (isStockBuiltin) {
-      const migrated = migrateBuiltinImageModelRef(ref);
-      if (migrated.migrated) {
-        const migratedMatch = list.find(
-          (m) => m.providerId === migrated.ref.providerId && m.modelId === migrated.ref.modelId,
-        );
-        if (migratedMatch) return migratedMatch;
+    if (providerEntry) {
+      const provider = list.find((entry) => entry.providerId === ref.providerId);
+      const endpoint = providerEntry.baseUrl ? { providers: { [ref.providerId]: { baseUrl: providerEntry.baseUrl } } } : undefined;
+      if (provider && providerEntry.builtIn && isStockBuiltinImageProvider(ref.providerId, endpoint)) {
+        const migrated = migrateBuiltinImageModelRef(ref, endpoint);
+        if (migrated.migrated) {
+          return list.find((entry) => entry.providerId === ref.providerId && entry.modelId === migrated.ref.modelId) ??
+            { ...provider, modelId: migrated.ref.modelId, displayName: migrated.ref.modelId };
+        }
+      } else if (provider) {
+        return { ...provider, modelId: ref.modelId, displayName: ref.modelId };
       }
     }
   }
@@ -898,8 +898,7 @@ export function buildFallbackMediaCapabilities(
       statusHint = "内置离线可用";
     }
 
-    const imageModels =
-      override?.imageModels && override.imageModels.length > 0 ? override.imageModels : def.imageModels;
+    const imageModels = resolveBuiltinImageModelList(def.id, def.imageModels, settings);
     const speechModels =
       override?.speechModels && override.speechModels.length > 0 ? override.speechModels : def.speechModels;
     const sfxModels =
@@ -1035,6 +1034,12 @@ export function buildFallbackMediaCapabilities(
     const musicProtocol = effectiveCapabilities.includes("music")
       ? (custom.musicProtocol ?? "openai-compat-music")
       : custom.musicProtocol;
+    const imageProtocol = effectiveCapabilities.includes("image")
+      ? (custom.imageProtocol ?? "openai-images")
+      : custom.imageProtocol;
+    const imageModels = imageProtocol && effectiveCapabilities.includes("image") && !custom.imageModels.length
+      ? getDefaultCustomImageModels(imageProtocol)
+      : custom.imageModels;
     providers.push({
       id: custom.id,
       displayName: custom.displayName,
@@ -1048,13 +1053,13 @@ export function buildFallbackMediaCapabilities(
       capabilities: effectiveCapabilities,
       baseUrl: custom.baseUrl,
       llmProtocol: custom.llmProtocol,
-      ...(custom.imageProtocol ? { imageProtocol: custom.imageProtocol } : {}),
+      ...(imageProtocol ? { imageProtocol } : {}),
       ...(custom.speechProtocol ? { speechProtocol: custom.speechProtocol } : {}),
       ...(sfxProtocol ? { sfxProtocol } : {}),
       ...(musicProtocol ? { musicProtocol } : {}),
       ...(custom.model3dProtocol ? { model3dProtocol: custom.model3dProtocol } : {}),
       llmModels: [...(custom.llmModels ?? [])],
-      imageModels: [...(custom.imageModels ?? [])],
+      imageModels: [...imageModels],
       speechModels: [...(custom.speechModels ?? [])],
       sfxModels: [...(custom.sfxModels ?? [])],
       musicModels: [...(custom.musicModels ?? [])],
@@ -1063,20 +1068,15 @@ export function buildFallbackMediaCapabilities(
       statusHint: hasSecret ? "已存 Key" : keylessLoopback ? "本机免 Key" : "未配置 Key",
     });
 
-    if (connected && enabled && effectiveCapabilities.includes("image")) {
-      const proto = custom.imageProtocol ?? "openai-images";
-      const imgs =
-        custom.imageModels.length > 0
-          ? custom.imageModels
-          : getDefaultCustomImageModels(proto);
-      for (const modelId of imgs) {
+    if (connected && enabled && effectiveCapabilities.includes("image") && imageProtocol) {
+      for (const modelId of imageModels) {
         availableImage.push({
           providerId: custom.id,
           providerName: custom.displayName,
           modelId,
           displayName: modelId,
           capability: "image",
-          protocol: proto,
+          protocol: imageProtocol,
         });
       }
     }
@@ -1169,7 +1169,9 @@ export function buildFallbackMediaCapabilities(
       );
       if (found) return found;
       const provider = list.find((m) => m.providerId === configured.providerId);
-      if (provider) return { ...provider, modelId: configured.modelId, displayName: configured.modelId };
+      if (provider && (preferNonProcedural || provider.capability === "image")) {
+        return { ...provider, modelId: configured.modelId, displayName: configured.modelId };
+      }
     }
     if (preferNonProcedural) {
       const external = list.find((m) => m.protocol !== "procedural-wav");
@@ -1179,15 +1181,11 @@ export function buildFallbackMediaCapabilities(
   };
 
   const defaults = settings.mediaDefaults ?? {};
-  const configuredImage: MediaModelRef | null | undefined =
-    defaults.image !== undefined
-      ? defaults.image
-      : settings.media?.imageProvider === "codex"
-        ? { providerId: "codex-cli", modelId: "codex-image" }
-        : settings.media?.imageProvider === "gemini" && settings.media.geminiImageModel
-          ? { providerId: "google", modelId: settings.media.geminiImageModel }
-          : undefined;
-  const resolvedImage = pickDefault(availableImage, configuredImage);
+  const configuredImage = resolveConfiguredImageModel(settings);
+  let resolvedImage = pickDefault(availableImage, configuredImage);
+  if (resolvedImage?.providerId === "google") {
+    resolvedImage = pickDefault(availableImage, resolveLegacyAutoGeminiModel(settings) ?? configuredImage);
+  }
   const resolvedSpeech = pickDefault(availableSpeech, defaults.speech);
   const resolvedSfx = pickDefault(availableSfx, defaults.sfx, true);
   const resolvedMusic = pickDefault(availableMusic, defaults.music, true);
@@ -1211,7 +1209,10 @@ export function buildFallbackMediaCapabilities(
       sfx: resolvedSfx,
       music: resolvedMusic,
     },
-    configuredDefaults: defaults,
+    configuredDefaults: {
+      ...defaults,
+      ...(configuredImage !== undefined ? { image: configuredImage } : {}),
+    },
     imageAvailable: availableImage.length > 0,
     speechAvailable: availableSpeech.length > 0,
     sfxAvailable: availableSfx.length > 0,

@@ -6,7 +6,13 @@ import {
   MINIMAX_SPEECH_VOICES,
   MediaCapabilitiesStatusSchema,
   OPENAI_SPEECH_VOICES,
+  REFRESHED_PROVIDER_IMAGE_MODEL_LISTS,
+  getDefaultCustomImageModelsForProtocol,
   isDeployCredentialId,
+  migrateDeprecatedBuiltinImageSettings,
+  resolveBuiltinImageModelList,
+  resolveConfiguredImageModel,
+  resolveLegacyAutoGeminiModel,
   type AiSettings,
   type ByokApiProtocol,
   type CapabilityModelOption,
@@ -30,11 +36,6 @@ import {
   isProceduralAudioProviderId,
   type AudioCapability,
 } from "./audio-intent-policy.js";
-import {
-  REFRESHED_PROVIDER_IMAGE_MODEL_LISTS,
-  getDefaultCustomImageModelsForProtocol,
-  migrateDeprecatedBuiltinImageSettings,
-} from "./ui-image-models.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -539,7 +540,7 @@ export function resolveMediaCapabilitiesStatus(params: {
       }
     }
 
-    const imageModels = uniqueModels(def.imageModels, override?.imageModels);
+    const imageModels = resolveBuiltinImageModelList(def.id, def.imageModels, settings);
     const speechModels = uniqueModels(def.speechModels, override?.speechModels);
     const sfxModels = uniqueModels(def.sfxModels, override?.sfxModels);
     const musicModels = uniqueModels(def.musicModels, override?.musicModels);
@@ -855,14 +856,7 @@ export function resolveMediaCapabilitiesStatus(params: {
 
   // Build effective configured defaults with graceful legacy `settings.media` migration
   const rawDefaults = settings.mediaDefaults;
-  let configuredImage: MediaModelRef | null | undefined = rawDefaults?.image;
-  if (configuredImage === undefined) {
-    if (legacyMedia.imageProvider === "codex") {
-      configuredImage = { providerId: "codex-cli", modelId: "codex-image" };
-    } else if (legacyMedia.imageProvider === "gemini") {
-      configuredImage = { providerId: "google", modelId: legacyMedia.geminiImageModel };
-    }
-  }
+  const configuredImage = resolveConfiguredImageModel(settings);
 
   const configuredDefaults: MediaDefaults = {
     ...(configuredImage !== undefined ? { image: configuredImage } : {}),
@@ -879,17 +873,10 @@ export function resolveMediaCapabilitiesStatus(params: {
     matchConfiguredModelOption(availableImage, configuredImage, providersById, "image") ??
     availableImage[0] ??
     null;
-  // When in auto mode and Google is the auto-picked provider, honor a customized legacy geminiImageModel
-  if (
-    !configuredImage &&
-    resolvedImage?.providerId === "google" &&
-    legacyMedia.geminiImageModel &&
-    legacyMedia.geminiImageModel !== resolvedImage.modelId
-  ) {
-    const legacyMatch = availableImage.find(
-      (opt) => opt.providerId === "google" && opt.modelId === legacyMedia.geminiImageModel,
-    );
-    if (legacyMatch) resolvedImage = legacyMatch;
+  if (resolvedImage?.providerId === "google") {
+    resolvedImage = matchConfiguredModelOption(
+      availableImage, resolveLegacyAutoGeminiModel(settings), providersById, "image",
+    ) ?? resolvedImage;
   }
 
   const resolvedVideo =

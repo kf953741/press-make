@@ -5,10 +5,12 @@ import {
   AssetsManifestSchema,
   AssetProvenanceSchema,
   assertSafeRelativePosixPath,
+  isValidSha256Hex,
   type AssetsManifest,
   type AssetProvenance,
   type EditableAssetSlotBinding,
   type MediaJobKind,
+  type PersistedEditableDocument,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -16,6 +18,7 @@ import {
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
   probeImageBytes,
+  readUiSkinBundleBinding,
   readRegularFileBounded,
   renameWithWindowsRetry,
   upsertCreditsMarkdown,
@@ -175,6 +178,7 @@ export function createHostProjectMediaContext(
     async readVerifiedSlotBytes(adoptedPath, contentHash, maxBytes = MAX_STAGED_ASSET_BYTES) {
       const safePath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
       const normalizedHash = contentHash.toLowerCase();
+      if (!isValidSha256Hex(normalizedHash)) throw new Error("Invalid asset SHA-256");
       const candidates = [
         path.join(stagingAssetRootDir, normalizedHash, safePath),
         path.join(ctx.canonicalWorkspaceDir, safePath),
@@ -407,9 +411,10 @@ export async function preparePromotedAssetSlotSync(params: {
   readonly ctx: Pick<OpenProjectSession, "store">;
   readonly baselineSourceRev: string;
   readonly slots: readonly EditableAssetSlotBinding[];
+  readonly uiSkinDescriptors?: PersistedEditableDocument["uiSkinDescriptors"];
   readonly mediaContext: HostProjectMediaContext | null;
 }): Promise<{ readonly applyVerifiedAssets?: (workDir: string) => Promise<void> }> {
-  if (params.slots.length === 0) return {};
+  if (params.slots.length === 0 && !params.uiSkinDescriptors) return {};
   const source = await params.ctx.store.openSourceSnapshot(params.baselineSourceRev);
   const byPath = new Map(source.files.map((file) => [file.path, file.sha256Hex]));
   const legacyRaw = await params.ctx.store.readSourceFile(params.baselineSourceRev, "src/assets.manifest.json");
@@ -459,10 +464,87 @@ export async function preparePromotedAssetSlotSync(params: {
     });
   }
 
-  if (stagedUpdates.length === 0) return {};
+  if (stagedUpdates.length === 0 && !params.uiSkinDescriptors) return {};
   return {
-    applyVerifiedAssets: (workDir) => applyVerifiedAssetSlotsToWorkspaceDir(workDir, stagedUpdates),
+    applyVerifiedAssets: async (workDir) => {
+      await applyVerifiedAssetSlotsToWorkspaceDir(workDir, stagedUpdates);
+      await syncUiSkinDescriptors(workDir, params);
+    },
   };
+}
+
+async function syncUiSkinDescriptors(
+  workDir: string,
+  params: {
+    readonly slots: readonly EditableAssetSlotBinding[];
+    readonly uiSkinDescriptors?: PersistedEditableDocument["uiSkinDescriptors"];
+    readonly mediaContext: HostProjectMediaContext | null;
+  },
+): Promise<void> {
+  if (!params.uiSkinDescriptors) return;
+  const ops = createRestrictedWorkspaceOps(workDir);
+  const maxFileBytes = 128 * 1024;
+  for (const [descriptorPath, hash] of Object.entries(params.uiSkinDescriptors)) {
+    const previous = await ops.readBytes(descriptorPath, { maxFileBytes }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    const previousHash = previous ? sha256Hex(previous) : null;
+    if (!hash) {
+      if (previous) {
+        const binding = readUiSkinBundleBinding(previous);
+        if (binding.descriptorPath !== descriptorPath) throw new Error("UI skin descriptor path mismatch");
+        await ops.deleteFile(descriptorPath, previousHash!);
+      }
+      continue;
+    }
+    const bytes = previousHash === hash && previous
+      ? previous
+      : await params.mediaContext?.readVerifiedSlotBytes(descriptorPath, hash, maxFileBytes);
+    if (!bytes || sha256Hex(bytes) !== hash) throw new Error("UI skin descriptor does not match its verified digest");
+    const binding = readUiSkinBundleBinding(bytes);
+    const matchesSlot = (id: string, image: { path: string; sha256: string }) =>
+      params.slots.some((slot) => slot.slotId === id && slot.adoptedHash.toLowerCase() === image.sha256 &&
+        slot.adoptedPath.replace(/^\.\//, "") === image.path);
+    if (binding.descriptorPath !== descriptorPath || !matchesSlot(binding.emblemSlotId, binding.emblem) ||
+        !matchesSlot(binding.frameSlotId, binding.frame)) {
+      throw new Error("UI skin descriptor does not match the active emblem and frame slots");
+    }
+    const manifestPath = "src/assets.manifest.json";
+    const manifest = AssetsManifestSchema.parse(JSON.parse(await ops.readText(manifestPath)));
+    const slots = [...manifest.slots];
+    for (const [slotId, image] of [[binding.emblemSlotId, binding.emblem], [binding.frameSlotId, binding.frame]] as const) {
+      const png = await ops.readBytes(image.path, { maxFileBytes: MAX_STAGED_ASSET_BYTES });
+      if (sha256Hex(png) !== image.sha256) throw new Error(`UI skin asset "${image.path}" does not match its verified digest`);
+      const slot = slots.find((entry) => entry.slotId === slotId);
+      if (slot) {
+        if (slot.adoptedPath.replace(/^\.\//, "") !== image.path || slot.adoptedHash.toLowerCase() !== image.sha256) {
+          throw new Error(`UI skin asset "${image.path}" does not match its manifest slot`);
+        }
+        continue;
+      }
+      const { width, height } = probeImageBytes(png, { stillOnly: true });
+      const provenance = await params.mediaContext?.getStagedProvenance(image.path, image.sha256);
+      slots.push({
+        slotId, kind: "sprite", label: params.slots.find((entry) => entry.slotId === slotId)!.label,
+        adoptedPath: image.path, adoptedHash: image.sha256, expectedWidth: width, expectedHeight: height,
+        maxAspectDelta: 0.5, provenance: {
+          ...provenance, source: provenance?.source ?? "generated", license: provenance?.license ?? "ai-generated",
+        },
+      });
+    }
+    if (slots.length !== manifest.slots.length) {
+      await ops.writeText(manifestPath, `${JSON.stringify(AssetsManifestSchema.parse({ ...manifest, slots }), null, 2)}\n`);
+    }
+    if (previousHash !== hash) {
+      if (previous) {
+        const old = readUiSkinBundleBinding(previous);
+        if (old.descriptorPath !== descriptorPath || old.emblemSlotId !== binding.emblemSlotId ||
+            old.frameSlotId !== binding.frameSlotId) throw new Error("Cannot replace another UI skin descriptor");
+      }
+      await ops.writeBytes(descriptorPath, bytes, { maxFileBytes, expectedBaseHash: previousHash });
+    }
+  }
 }
 
 /**
@@ -472,6 +554,7 @@ export async function preparePromotedAssetSlotSync(params: {
 export async function syncStagedAssetsIntoCheckpointDir(params: {
   readonly tmpDir: string;
   readonly slots: readonly EditableAssetSlotBinding[];
+  readonly uiSkinDescriptors?: PersistedEditableDocument["uiSkinDescriptors"];
   readonly mediaContext: HostProjectMediaContext | null;
 }): Promise<void> {
   if (!params.mediaContext || params.slots.length === 0) return;
@@ -503,4 +586,5 @@ export async function syncStagedAssetsIntoCheckpointDir(params: {
     }
   }
   await applyVerifiedAssetSlotsToWorkspaceDir(params.tmpDir, updates);
+  await syncUiSkinDescriptors(params.tmpDir, params);
 }

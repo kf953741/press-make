@@ -476,6 +476,10 @@ export interface RestrictedWorkspaceOps {
   /** Return undefined to leave the file untouched. The transform runs under the file lock. */
   updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T | Promise<T>): Promise<T>;
   deleteFile(relPath: string, expectedBaseHash?: string): Promise<void>;
+  withWriteLocks?<T>(
+    paths: readonly string[],
+    run: (files: Pick<RestrictedWorkspaceOps, "readBytes" | "writeBytes" | "deleteFile">) => Promise<T>,
+  ): Promise<T>;
   listFiles(subDir?: string): Promise<string[]>;
 }
 
@@ -601,6 +605,18 @@ export function createRestrictedWorkspaceOps(
     return `${canonicalRoot}::${normalized.toLowerCase()}`;
   }
 
+  async function deleteFileUnlocked(relPath: string, expectedBaseHash?: string): Promise<void> {
+    const abs = await resolveWorkspacePath(workspaceRoot, relPath);
+    const st = await lstat(abs);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new SandboxViolationError(`Cannot delete non-regular file or symlink: ${relPath}`);
+    }
+    if (expectedBaseHash !== undefined && sha256Hex(await readBytesUnlocked(relPath)) !== expectedBaseHash) {
+      throw new SandboxViolationError(`File changed before deletion: ${relPath}`);
+    }
+    await unlink(abs);
+  }
+
   return {
     async readBytes(relPath, opts) {
       return readBytesUnlocked(relPath, opts?.maxFileBytes, opts?.signal);
@@ -672,17 +688,24 @@ export function createRestrictedWorkspaceOps(
 
     async deleteFile(relPath: string, expectedBaseHash?: string): Promise<void> {
       const key = await lockKeyFor(relPath);
-      await withFileLock(key, async () => {
-        const abs = await resolveWorkspacePath(workspaceRoot, relPath);
-        const st = await lstat(abs);
-        if (st.isSymbolicLink() || !st.isFile()) {
-          throw new SandboxViolationError(`Cannot delete non-regular file or symlink: ${relPath}`);
-        }
-        if (expectedBaseHash !== undefined && sha256Hex(await readBytesUnlocked(relPath)) !== expectedBaseHash) {
-          throw new SandboxViolationError(`File changed before deletion: ${relPath}`);
-        }
-        await unlink(abs);
-      });
+      return withFileLock(key, () => deleteFileUnlocked(relPath, expectedBaseHash));
+    },
+
+    async withWriteLocks(paths, run) {
+      const lockedPaths = paths.map((relative) => assertCleanNormalizedPath(relative).normalized);
+      const allowed = new Set(lockedPaths);
+      const requireLockedPath = (relative: string): string => {
+        const normalized = assertCleanNormalizedPath(relative).normalized;
+        if (!allowed.has(normalized)) throw new SandboxViolationError(`File is outside the workspace write batch: ${relative}`);
+        return normalized;
+      };
+      const root = await realpath(workspaceRoot);
+      return withWorkspaceFileLocks(root, lockedPaths, () => run({
+        readBytes: (relative, opts) => readBytesUnlocked(requireLockedPath(relative), opts?.maxFileBytes, opts?.signal),
+        writeBytes: (relative, bytes, opts) =>
+          writeBytesUnlocked(requireLockedPath(relative), bytes, opts?.maxFileBytes, opts?.signal, opts?.expectedBaseHash),
+        deleteFile: (relative, expectedBaseHash) => deleteFileUnlocked(requireLockedPath(relative), expectedBaseHash),
+      }));
     },
 
     async listFiles(subDir?: string): Promise<string[]> {

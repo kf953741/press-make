@@ -409,6 +409,7 @@ async function sendEditOverRealBridge(
         const res = await h.tune(patchArg, metaArg);
         return { ack: res.msg.ack, latencyMs: res.latencyMs };
       }
+      if (targetArg.kind === "ui_skin") throw new Error("UI skin adoption uses verified asset staging");
       const entityId =
         targetArg.kind === "camera"
           ? (targetArg.entityId ?? targetArg.cameraId ?? camId ?? "main-camera")

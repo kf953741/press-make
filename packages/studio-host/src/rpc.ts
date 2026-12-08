@@ -518,78 +518,7 @@ export const GenerateAndAdoptAssetRequestSchema = z.union([
 ]);
 export type GenerateAndAdoptAssetRequest = z.infer<typeof GenerateAndAdoptAssetRequestSchema>;
 
-export const UiSkinInsetsSchema = z
-  .object({
-    top: z.number().int().positive(),
-    right: z.number().int().positive(),
-    bottom: z.number().int().positive(),
-    left: z.number().int().positive(),
-  })
-  .strict();
-
-export const ProduceUiSkinRequestSchema = z.union([
-  z
-    .object({
-      ...ProjectSessionFields,
-      action: z.enum(["preview", "generate_and_adopt"]).default("preview"),
-      themePrompt: z
-        .string()
-        .trim()
-        .min(1)
-        .refine(
-          (prompt) => prompt.length <= 8000 && [...prompt].length <= 4000 && !/[\uD800-\uDFFF]/u.test(prompt),
-          "UI skin theme prompt must contain at most 4,000 Unicode characters",
-        ),
-      palette: z.string().trim().max(400).optional(),
-      motif: z.string().trim().max(120).optional(),
-      providerId: z.string().trim().min(1).max(64).optional(),
-      modelId: z.string().trim().min(1).max(160).optional(),
-      emblemSlotId: z.string().trim().min(1).max(128).optional(),
-      frameSlotId: z.string().trim().min(1).max(128).optional(),
-      emblemPath: z.string().trim().min(1).max(256).optional(),
-      framePath: z.string().trim().min(1).max(256).optional(),
-      descriptorPath: z.string().trim().min(1).max(256).optional(),
-      dpr: z.number().finite().min(1).max(4).optional(),
-      insets: UiSkinInsetsSchema.optional(),
-      edgeMode: z.enum(["stretch", "repeat", "round"]).optional(),
-      idempotencyKey: z.string().min(1).max(128).optional(),
-      expectedRevision: z.number().int().nonnegative(),
-      expectedCasVersion: SafeNonNegativeIntSchema,
-      promoteToRevision: z.boolean().optional(),
-      turnToken: z.string().min(1).max(128).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      ...ProjectSessionFields,
-      action: z.literal("adopt"),
-      previewCandidateId: z.string().min(1).max(128),
-      expectedRevision: z.number().int().nonnegative(),
-      expectedCasVersion: SafeNonNegativeIntSchema,
-      promoteToRevision: z.boolean().optional(),
-      turnToken: z.string().min(1).max(128).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      ...ProjectSessionFields,
-      action: z.literal("discard"),
-      previewCandidateId: z.string().min(1).max(128),
-    })
-    .strict(),
-  z
-    .object({
-      ...ProjectSessionFields,
-      action: z.literal("rollback"),
-      candidateId: z.string().min(1).max(128).optional(),
-      targetRevision: z.number().int().positive().optional(),
-      expectedRevision: z.number().int().nonnegative(),
-      expectedCasVersion: SafeNonNegativeIntSchema,
-      turnToken: z.string().min(1).max(128).optional(),
-    })
-    .strict(),
-]);
-export type ProduceUiSkinRequest = z.infer<typeof ProduceUiSkinRequestSchema>;
+export { ProduceUiSkinRequestSchema, UiSkinInsetsSchema, type ProduceUiSkinRequest } from "@pressmake/protocol";
 
 export const AdoptInlineGeneratedImageRequestSchema = z
   .object({

@@ -112,7 +112,9 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "toy-warehouse-night-race": "main",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
-const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
+const GAME_SDK_IMPORTS = new Set([
+  GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`, `${GAME_SDK_PACKAGE}/ui-surface`,
+]);
 const THREE_RUNTIME_PACKAGE = "@pressmake/three-runtime";
 const THREE_RUNTIME_IMPORTS = new Set([
   THREE_RUNTIME_PACKAGE,

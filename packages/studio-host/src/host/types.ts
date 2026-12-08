@@ -527,6 +527,8 @@ export interface UiSkinPreviewCandidateRecord {
   readonly expectedRevision: number;
   readonly expectedCasVersion: number;
   readonly expiresAt: number;
+  readonly requestFingerprint: string;
+  readonly draft: { readonly epoch: number; readonly revision: number } | null;
   readonly emblemFileName: string;
   readonly frameFileName: string;
   readonly descriptorFileName: string;
@@ -540,7 +542,6 @@ export interface UiSkinPreviewCandidateRecord {
   readonly frameBackgroundRemoved: boolean;
   readonly provider: string;
   readonly model: string;
-  readonly costUsd: number;
   readonly descriptor: UiSkinBundleDescriptor;
   readonly frameAnalysis: NineSliceAnalysisResult;
 }
@@ -553,7 +554,7 @@ export interface UiSkinAdoptedRollbackRecord {
   readonly promoted: boolean;
   readonly rollbackTargetRevision: number;
   readonly committedRevision?: number;
-  readonly sessionUndoSteps?: readonly { readonly operationId: string; readonly documentRevision: number }[];
+  readonly sessionUndoOperationId?: string;
 }
 
 export interface StudioUiSkinProduceResult extends TurnExecutionResult {

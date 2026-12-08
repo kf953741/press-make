@@ -832,7 +832,7 @@ export class StatefulShareFeedbackService {
       const target = parsedCmd.target;
       const entityId = "entityId" in target ? target.entityId : undefined;
       const reportedEntity = importedContext.focusedEntityId;
-      if (appliedOperationIds.includes(parsedCmd.operationId) || target.kind === "asset_slot" ||
+      if (appliedOperationIds.includes(parsedCmd.operationId) || target.kind === "asset_slot" || target.kind === "ui_skin" ||
           ("sceneId" in target && target.sceneId !== undefined && target.sceneId !== importedContext.focusedSceneId) ||
           (target.kind !== "param" && (!reportedEntity || (entityId ?? (target.kind === "camera" ? target.cameraId : undefined)) !== reportedEntity)) ||
           (target.kind === "param" && Object.keys(parsedCmd.patch).some((key) =>
@@ -849,6 +849,8 @@ export class StatefulShareFeedbackService {
             return { kind: "entity_prop", entityId: t.entityId, ...(t.sceneId !== undefined ? { sceneId: t.sceneId } : {}) };
           case "asset_slot":
             return { kind: "asset_slot", slotId: t.slotId, ...(t.entityId !== undefined ? { entityId: t.entityId } : {}) };
+          case "ui_skin":
+            throw new Error("Feedback cannot adopt UI skins");
           case "camera":
             return {
               kind: "camera",

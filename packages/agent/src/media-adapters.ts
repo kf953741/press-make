@@ -471,7 +471,7 @@ export function isMp3Buffer(buf: Buffer): boolean {
 
 /**
  * Standard OpenAI-compatible image generation adapter (`POST ${baseUrl}/images/generations`).
- * Works with OpenAI (`gpt-image-1`, `dall-e-3`) AND any OpenAI-compatible remote/localhost gateway
+ * Works with stock OpenAI image models and OpenAI-compatible remote/localhost gateways
  * (ComfyUI bridge, LiteLLM, New API, Flux/SDXL OpenAI wrapper).
  */
 export async function generateImageWithOpenAiCompat(

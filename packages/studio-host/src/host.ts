@@ -258,6 +258,7 @@ import {
   useAssetFromLibraryOp,
   type AdoptVerifiedAssetToSessionRequest,
 } from "./host/asset-ops.js";
+import { clearUiSkinPreviews } from "./host/ui-skin-ops.js";
 import {
   enhancePromptOp,
   handlePlaySessionActionOp,
@@ -629,6 +630,7 @@ export class StudioHost {
             ctx,
             baselineSourceRev,
             slots: editableDocument?.assetSlots ?? [],
+            uiSkinDescriptors: editableDocument?.uiSkinDescriptors,
             mediaContext: this.activeMediaContext,
           });
           return this.runOrchestratedTurn({
@@ -1039,8 +1041,6 @@ export class StudioHost {
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
-    this.uiSkinPreviewCandidates.clear();
-    this.uiSkinRollbackRecords.clear();
     this.activeCreatorSession?.close();
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
@@ -1057,6 +1057,7 @@ export class StudioHost {
         ...(active ? [active.settledPromise] : []),
         ...(this.bootstrapPromise ? [this.bootstrapPromise] : []),
       ]);
+      await clearUiSkinPreviews(this.opsCtx, ctx);
     }
     this.activeMediaContext?.close();
     this.activeMediaContext = null;

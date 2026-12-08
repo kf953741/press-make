@@ -161,10 +161,12 @@ describe("ui-skin-workshop — Empty & Populated Image Workshop 2-Asset UI Skin 
     installFakeDocument();
 
     let currentSnap = makeSnapshot(1, 1);
+    let pendingPreview: Promise<WorkbenchUiSkinProduceResult> | undefined;
     const produceCalls: WorkbenchProduceUiSkinRequest[] = [];
     const produceUiSkin = vi.fn(async (req: WorkbenchProduceUiSkinRequest): Promise<WorkbenchUiSkinProduceResult> => {
       produceCalls.push(req);
       if (req.action === "preview") {
+        if (pendingPreview) return pendingPreview;
         return {
           attemptId: "uiskin-cand-1",
           committed: false,
@@ -342,5 +344,26 @@ describe("ui-skin-workshop — Empty & Populated Image Workshop 2-Asset UI Skin 
       targetRevision: 1,
     });
     expect(grid.findAll((el) => el.dataset.uiSkinAdoptedBanner === "true")).toHaveLength(0);
+
+    let finishOld!: (value: WorkbenchUiSkinProduceResult) => void;
+    pendingPreview = new Promise((resolve) => { finishOld = resolve; });
+    grid.findAll((el) => el.dataset.uiSkinGenerateBtn === "true")[0]!.click();
+    currentSnap = { ...makeSnapshot(1, 1), projectSessionId: "sess-skin-2" };
+    render();
+    emptyCard.findAll((el) => el.dataset.uiSkinToggleBtn === "true")[0]!.click();
+    let finishNew!: (value: WorkbenchUiSkinProduceResult) => void;
+    pendingPreview = new Promise((resolve) => { finishNew = resolve; });
+    grid.findAll((el) => el.dataset.uiSkinGenerateBtn === "true")[0]!.click();
+    const previewResult = {
+      attemptId: "late", committed: false, keptRevision: 1, candidateId: "late",
+      emblemPreviewDataUrl: TINY_PNG_DATA_URL, framePreviewDataUrl: TINY_PNG_DATA_URL,
+      descriptor: makeBundleDescriptor("nine-slice"),
+    };
+    finishOld(previewResult);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(grid.findAll((el) => el.dataset.uiSkinPreviewCard === "true")).toHaveLength(0);
+    expect(grid.findAll((el) => el.dataset.uiSkinGenerateBtn === "true")[0]!.disabled).toBe(true);
+    finishNew({ ...previewResult, candidateId: "current" });
+    await vi.waitFor(() => expect(grid.findAll((el) => el.dataset.uiSkinPreviewCard === "true")).toHaveLength(1));
   });
 });
