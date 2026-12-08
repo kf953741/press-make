@@ -952,3 +952,166 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* R4-C: Creator-visible Stage LAN QR button & draft-safe modal states (zero edits to styles.css) */
+#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions {
+  gap: 4px;
+}
+
+#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button {
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+
+#stage-floating-hud[data-hud-density="compact"] .stage-hud-actions > button.stage-hud-icon-btn {
+  padding: 0;
+}
+
+#stage-floating-hud[data-hud-density="compact"] .stage-hud-hint {
+  max-width: 28%;
+}
+
+#btn-lan-preview.active {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--pm-text, #f4f4f5);
+}
+
+.lan-version-bar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lan-version-bar.hidden,
+.lan-action-card.hidden,
+.lan-troubleshoot-list.hidden,
+.lan-action-buttons.hidden {
+  display: none;
+}
+
+.lan-version-pill,
+.lan-wifi-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.lan-version-pill {
+  font-family: var(--pm-font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-weight: 600;
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--pm-mint, #34d399);
+}
+
+.lan-wifi-pill {
+  border: 1px solid var(--pm-line-strong, rgba(255, 255, 255, 0.14));
+  background: var(--pm-surface-2, #222226);
+  color: var(--pm-text-2, #a1a1aa);
+}
+
+.lan-action-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--pm-line-strong, rgba(255, 255, 255, 0.14));
+  background: var(--pm-surface, #1a1a1d);
+  text-align: left;
+}
+
+.lan-action-card.is-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.lan-action-card.is-error {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.lan-action-card.is-info {
+  border-color: rgba(47, 129, 247, 0.36);
+  background: rgba(47, 129, 247, 0.08);
+}
+
+.lan-action-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--pm-text, #f4f4f5);
+}
+
+.lan-action-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--pm-text-2, #a1a1aa);
+}
+
+.lan-troubleshoot-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--pm-text-2, #a1a1aa);
+}
+
+.lan-action-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.lan-action-primary-btn {
+  min-width: 148px;
+}
+
+[data-theme="light"] #btn-lan-preview.active {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+  color: #065f46;
+}
+
+[data-theme="light"] .lan-version-pill {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.1);
+  color: #047857;
+}
+
+[data-theme="light"] .lan-wifi-pill {
+  background: var(--pm-surface-2, #f0f0ee);
+  color: var(--pm-text-2, #52525b);
+}
+
+[data-theme="light"] .lan-action-card {
+  background: var(--pm-surface, #ffffff);
+}
+
+[data-theme="light"] .lan-action-card.is-warn {
+  background: rgba(245, 158, 11, 0.07);
+}
+
+[data-theme="light"] .lan-action-card.is-error {
+  background: rgba(239, 68, 68, 0.06);
+}
+
+[data-theme="light"] .lan-action-card.is-info {
+  background: rgba(37, 99, 235, 0.06);
+}

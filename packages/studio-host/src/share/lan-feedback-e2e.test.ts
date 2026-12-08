@@ -715,4 +715,352 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
     },
     60_000,
   );
+
+  it(
+    "measures clean Creator Mode v1 click-to-QR latency across 20 runs (p95 <= 1500 ms) with real sealed verification",
+    async () => {
+      const projDir = await mkdtemp(path.join(os.tmpdir(), "pm-host-lan-bench-"));
+      tempDirs.push(projDir);
+
+      const passPlaytest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          const frameDir = path.join(params.evidenceOutputDir, "frames");
+          await mkdir(frameDir, { recursive: true });
+          const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+          await Promise.all(
+            params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), Buffer.from("png-placeholder"))),
+          );
+          const assertionIds = [
+            ...params.profile.mandatoryAssertions,
+            ...(params.profile.experienceProbe ? ["representative_action_replayed"] : []),
+            ...(params.profile.regressionProbes?.length ? ["regression_probes_replayed"] : []),
+          ];
+          return PlaytestEvidenceSchema.parse({
+            evidenceId: `ev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            artifactDigestHex: params.artifact.artifactDigestHex,
+            artifactDigestLabel: params.artifact.artifactDigestLabel,
+            testSuiteVersion: "1.0.0",
+            seed: params.seed,
+            startSceneId: params.startSceneId,
+            gameplayMode: params.profile.gameplayMode ?? "generic-interactive",
+            hookDetected: true,
+            smokePromotionAuthorized: false,
+            verificationLevel: "gameplay_verified",
+            verificationTrack: "full_gate",
+            promotable: true,
+            ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
+            ...(params.profile.regressionProbes?.length ? { regressionProbes: params.profile.regressionProbes } : {}),
+            environments: params.profile.viewports.map((vp) => ({
+              browserName: "chromium",
+              browserVersion: "136.0.0.0",
+              gpuBackend: "angle-metal",
+              renderMode: "hardware",
+              webgl2Available: true,
+              viewportId: vp.id,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+            })),
+            assertions: params.profile.viewports.flatMap((vp) =>
+              assertionIds.map((id) => ({
+                id,
+                viewportId: vp.id,
+                name: id,
+                mandatory: true,
+                passed: true,
+                screenshotPath: frameFor(vp.id),
+              })),
+            ),
+            contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
+            consoleErrors: [],
+            waivedConsoleErrors: [],
+            pageErrors: [],
+            durationMs: 10,
+            createdAt: new Date().toISOString(),
+          });
+        },
+      };
+
+      const hasLanIpv4 = Object.values(os.networkInterfaces()).some((entries) =>
+        (entries ?? []).some(
+          (addr) =>
+            addr.family === "IPv4" &&
+            !addr.internal &&
+            !addr.address.startsWith("127.") &&
+            !addr.address.startsWith("169.254."),
+        ),
+      );
+      const netSpy = !hasLanIpv4
+        ? vi.spyOn(os, "networkInterfaces").mockReturnValue({
+            en0: [
+              {
+                address: "192.168.50.22",
+                netmask: "255.255.255.0",
+                family: "IPv4",
+                mac: "aa:bb:cc:dd:ee:ff",
+                internal: false,
+                cidr: "192.168.50.22/24",
+              },
+            ],
+          })
+        : null;
+
+      const host = new StudioHost({ playtest: passPlaytest });
+      try {
+        const created = await host.createProject({
+          targetDir: projDir,
+          name: "Clockwork LAN Bench",
+          engineId: "three-3d",
+          skeletonId: "clockwork-puzzle-pilot",
+          initialPrompt: "做个转动齿轮修好黄铜座钟的游戏",
+          autoBootstrapV1: false,
+        });
+        const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+        const v1 = await host.ensureV1Bootstrapped(ids);
+        expect(v1?.committed).toBe(true);
+        const snap = await host.getProjectState();
+        const v1Rec = snap.revisions.find((r) => r.revision === 1)!;
+        const preview = await host.startPreview({
+          ...ids,
+          revision: 1,
+          frameAncestorsOrigin: "pressmake://workbench",
+        });
+        expect(preview.artifactDigestHex).toBe(v1Rec.artifactDigestHex);
+        expect(preview.artifactDigestLabel).toBe(v1Rec.artifactDigestLabel);
+
+        const samplesMs: number[] = [];
+        for (let i = 0; i < 20; i++) {
+          const t0 = performance.now();
+          const lan = await host.startLanPreview({
+            ...ids,
+            revision: 1,
+            seed: preview.seed,
+            sceneId: preview.sceneId,
+          });
+          const elapsedMs = performance.now() - t0;
+          samplesMs.push(elapsedMs);
+          expect(lan.active).toBe(true);
+          expect(lan.revision).toBe(1);
+          expect(lan.artifactDigestLabel).toBe(v1Rec.artifactDigestLabel);
+          expect(lan.seed).toBe(preview.seed);
+          expect(lan.sceneId).toBe(preview.sceneId);
+          expect(lan.qrSvg).toContain("<svg");
+          expect(host.getLanPreviewStatus()?.url).toBe(lan.url);
+          await host.stopLanPreview();
+          expect(host.getLanPreviewStatus()).toBeNull();
+        }
+
+        const sorted = [...samplesMs].sort((a, b) => a - b);
+        const p50 = sorted[Math.floor((sorted.length - 1) * 0.5)]!;
+        const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1]!;
+        const max = sorted[sorted.length - 1]!;
+        console.info(
+          `[r4-c-lan-bench] runs=${samplesMs.length} p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms max=${max.toFixed(1)}ms`,
+        );
+        expect(p95).toBeLessThanOrEqual(1500);
+      } finally {
+        netSpy?.mockRestore();
+        await host.closeProject().catch(() => {});
+      }
+    },
+    90_000,
+  );
+
+  it(
+    "enforces draft-safe gear recolor -> gate failure preservation -> v2 checkpoint -> v2 LAN QR serving edited color and clean URL revocation",
+    async () => {
+      const projDir = await mkdtemp(path.join(os.tmpdir(), "pm-host-lan-draft-v2-"));
+      tempDirs.push(projDir);
+
+      let allowPass = true;
+      const playtest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          const frameDir = path.join(params.evidenceOutputDir, "frames");
+          await mkdir(frameDir, { recursive: true });
+          const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+          await Promise.all(
+            params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), Buffer.from("png-placeholder"))),
+          );
+          const assertionIds = [
+            ...params.profile.mandatoryAssertions,
+            ...(params.profile.experienceProbe ? ["representative_action_replayed"] : []),
+            ...(params.profile.regressionProbes?.length ? ["regression_probes_replayed"] : []),
+          ];
+          return PlaytestEvidenceSchema.parse({
+            evidenceId: `ev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            artifactDigestHex: params.artifact.artifactDigestHex,
+            artifactDigestLabel: params.artifact.artifactDigestLabel,
+            testSuiteVersion: "1.0.0",
+            seed: params.seed,
+            startSceneId: params.startSceneId,
+            gameplayMode: params.profile.gameplayMode ?? "generic-interactive",
+            hookDetected: true,
+            smokePromotionAuthorized: false,
+            verificationLevel: allowPass ? "gameplay_verified" : "failed",
+            verificationTrack: "full_gate",
+            promotable: allowPass,
+            ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
+            ...(params.profile.regressionProbes?.length ? { regressionProbes: params.profile.regressionProbes } : {}),
+            environments: params.profile.viewports.map((vp) => ({
+              browserName: "chromium",
+              browserVersion: "136.0.0.0",
+              gpuBackend: "angle-metal",
+              renderMode: "hardware",
+              webgl2Available: true,
+              viewportId: vp.id,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+            })),
+            assertions: params.profile.viewports.flatMap((vp, vpIdx) =>
+              assertionIds.map((id, idIdx) => ({
+                id,
+                viewportId: vp.id,
+                name: id,
+                mandatory: true,
+                passed: allowPass || vpIdx > 0 || idIdx > 0,
+                screenshotPath: frameFor(vp.id),
+              })),
+            ),
+            contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
+            consoleErrors: [],
+            waivedConsoleErrors: [],
+            pageErrors: [],
+            durationMs: 12,
+            createdAt: new Date().toISOString(),
+          });
+        },
+      };
+
+      const hasLanIpv4 = Object.values(os.networkInterfaces()).some((entries) =>
+        (entries ?? []).some(
+          (addr) =>
+            addr.family === "IPv4" &&
+            !addr.internal &&
+            !addr.address.startsWith("127.") &&
+            !addr.address.startsWith("169.254."),
+        ),
+      );
+      const netSpy = !hasLanIpv4
+        ? vi.spyOn(os, "networkInterfaces").mockReturnValue({
+            en0: [
+              {
+                address: "192.168.50.33",
+                netmask: "255.255.255.0",
+                family: "IPv4",
+                mac: "aa:bb:cc:dd:ee:ff",
+                internal: false,
+                cidr: "192.168.50.33/24",
+              },
+            ],
+          })
+        : null;
+
+      const host = new StudioHost({ playtest });
+      try {
+        const created = await host.createProject({
+          targetDir: projDir,
+          name: "Clockwork Draft Safe LAN",
+          engineId: "three-3d",
+          skeletonId: "clockwork-puzzle-pilot",
+          initialPrompt: "做个转动齿轮修好黄铜座钟的游戏",
+          autoBootstrapV1: false,
+        });
+        const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+        const v1 = await host.ensureV1Bootstrapped(ids);
+        expect(v1?.committed).toBe(true);
+        const snapV1 = await host.getProjectState();
+        const v1Record = snapV1.revisions.find((r) => r.revision === 1)!;
+
+        // Live Point-to-Edit recolor on gear-a -> creator session becomes dirty
+        const draftBefore = await host.getCreatorSessionState(ids);
+        const edited = await host.dispatchEditCommand({
+          ...ids,
+          command: {
+            operationId: "op-lan-gear-red",
+            projectSessionEpoch: draftBefore.projectSessionEpoch,
+            expectedDocumentRevision: draftBefore.documentRevision,
+            target: { kind: "material", entityId: "gear-a" },
+            patch: { color: "#ef4444" },
+            applyPolicy: "live",
+            source: "inspector",
+          },
+        });
+        expect(edited.result.status).toBe("accepted");
+        expect(edited.snapshot.dirty).toBe(true);
+
+        // Failing playtest gate keeps v1 sealed & preserves user's red gear draft
+        allowPass = false;
+        const failedCp = await host.createCreatorCheckpoint({ ...ids, promoteToRevision: true });
+        expect(failedCp.ok).toBe(false);
+        expect(failedCp.committedRevision).toBeNull();
+        expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+        const draftAfterFail = await host.getCreatorSessionState(ids);
+        expect(draftAfterFail.dirty).toBe(true);
+        expect(draftAfterFail.documentView.entities.find((e) => e.entityId === "gear-a")?.props.color).toBe("#ef4444");
+
+        // Passing gate commits v2 with new digest & clears dirty state
+        allowPass = true;
+        const promoted = await host.createCreatorCheckpoint({ ...ids, promoteToRevision: true });
+        expect(promoted.ok, promoted.reason).toBe(true);
+        expect(promoted.committedRevision).toBe(2);
+
+        const snapV2 = await host.getProjectState();
+        expect(snapV2.pointers.previewRev).toBe(2);
+        const v2Record = snapV2.revisions.find((r) => r.revision === 2)!;
+        expect(v2Record.artifactDigestHex).not.toBe(v1Record.artifactDigestHex);
+
+        const v2Preview = await host.startPreview({
+          ...ids,
+          revision: 2,
+          frameAncestorsOrigin: "pressmake://workbench",
+        });
+        expect(v2Preview.artifactDigestHex).toBe(v2Record.artifactDigestHex);
+        expect((await host.getCreatorSessionState(ids)).dirty).toBe(false);
+
+        // Start LAN QR explicitly for sealed v2 -> runtime doc and served HTTP bundle carry #ef4444!
+        const lanV2 = await host.startLanPreview({
+          ...ids,
+          revision: 2,
+          seed: v2Preview.seed,
+          sceneId: v2Preview.sceneId,
+        });
+        expect(lanV2.active).toBe(true);
+        expect(lanV2.revision).toBe(2);
+        expect(lanV2.artifactDigestLabel).toBe(v2Record.artifactDigestLabel);
+        expect(lanV2.artifactDigestLabel).not.toBe(v1Record.artifactDigestLabel);
+
+        const fbCtx = host.getActiveLanFeedbackContext()!;
+        expect(fbCtx).not.toBeNull();
+        expect(fbCtx.runtimeSession.getEntityProps("gear-a").color).toBe("#ef4444");
+        expect(fbCtx.runtimeSession.getDocumentEntityProps("gear-a").color).toBe("#ef4444");
+
+        const token = fbCtx.handle.sessionToken;
+        const localEntry = `http://127.0.0.1:${lanV2.port}/s/${token}/?seed=${v2Preview.seed}&scene=${encodeURIComponent(v2Preview.sceneId)}`;
+        const htmlRes = await fetch(localEntry);
+        expect(htmlRes.status).toBe(200);
+        const html = await htmlRes.text();
+        expect(html).toContain(`/s/${token}/__pm_lan_feedback.js`);
+
+        // Verify the actual served sealed v2 bundle embeds the edited #ef4444 gear color
+        const scriptMatches = [...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map((m) => m[1]!);
+        const appScriptPath = scriptMatches.find((src) => !src.includes("__pm_lan_feedback"));
+        expect(appScriptPath).toBeTruthy();
+        const appScriptUrl = new URL(appScriptPath!, localEntry).toString();
+        const appScriptRes = await fetch(appScriptUrl);
+        expect(appScriptRes.status).toBe(200);
+        const appScriptText = await appScriptRes.text();
+        expect(appScriptText.toLowerCase()).toContain("#ef4444");
+
+        // Stopping LAN preview immediately revokes the served URL
+        await host.stopLanPreview();
+        expect(host.getLanPreviewStatus()).toBeNull();
+        await expect(fetch(localEntry)).rejects.toThrow();
+      } finally {
+        netSpy?.mockRestore();
+        await host.closeProject().catch(() => {});
+      }
+    },
+    90_000,
+  );
 });

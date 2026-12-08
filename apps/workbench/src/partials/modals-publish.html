@@ -271,10 +271,22 @@
         <h3 id="lan-modal-title">手机扫码试玩</h3>
         <p class="modal-sub" id="lan-meta-label">手机连同一个 Wi-Fi，微信或相机扫码即可试玩</p>
       </div>
-      <button class="icon-btn" id="btn-close-lan-modal" type="button" title="关闭">×</button>
+      <button class="icon-btn" id="btn-close-lan-modal" type="button" title="关闭窗口（保持后台分享）" aria-label="关闭窗口">×</button>
     </div>
     <div class="modal-body lan-modal-body">
+      <div class="lan-version-bar hidden" id="lan-version-bar" aria-live="polite">
+        <span class="lan-version-pill" id="lan-version-badge"></span>
+        <span class="lan-wifi-pill" id="lan-wifi-badge">同 Wi-Fi · 局域网直连</span>
+      </div>
       <p class="agent-muted lan-status-text" id="lan-status-text">正在准备扫码试玩链接…</p>
+      <div class="lan-action-card hidden" id="lan-action-card" role="status" aria-live="polite">
+        <strong class="lan-action-title" id="lan-action-title"></strong>
+        <p class="lan-action-desc" id="lan-action-desc"></p>
+        <ul class="lan-troubleshoot-list hidden" id="lan-troubleshoot-list"></ul>
+        <div class="lan-action-buttons" id="lan-action-buttons">
+          <button class="primary-btn lan-action-primary-btn" id="btn-lan-primary-action" type="button"></button>
+        </div>
+      </div>
       <div class="lan-qr-card hidden" id="lan-qr-card">
         <img id="lan-qr-img" alt="手机扫码试玩二维码" />
       </div>

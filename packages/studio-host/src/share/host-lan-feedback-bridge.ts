@@ -348,10 +348,41 @@ export async function startHostLanFeedbackPreview(
       ? editableDoc.artRecipeId.trim()
       : undefined;
 
+  const paramSpecByKey = new Map(parameters.map((spec) => [spec.key, spec] as const));
+  const isCompatibleSpecValue = (
+    spec: RuntimeDeclaredParameterSpec,
+    value: RuntimeEditablePropValue | undefined,
+  ): value is RuntimeEditablePropValue => {
+    if (value === undefined) return false;
+    if (spec.type === "boolean") return typeof value === "boolean";
+    if (spec.type === "string" || spec.type === "color") return typeof value === "string";
+    if (typeof value !== "number" || !Number.isFinite(value)) return false;
+    if (spec.min !== undefined && value < spec.min) return false;
+    if (spec.max !== undefined && value > spec.max) return false;
+    return true;
+  };
   const declaredScenes = new Set(
     entities.map((entity) => entity.sceneId).filter((s): s is string => typeof s === "string" && s.length > 0),
   );
-  const sessionEntities: RuntimeEntityDocumentEntry[] = [...entities];
+  const sessionEntities: RuntimeEntityDocumentEntry[] = entities.map((entity) => {
+    if (!entity.tuningKeys || entity.tuningKeys.length === 0) return entity;
+    const nextProps: Record<string, RuntimeEditablePropValue> = { ...(entity.props ?? {}) };
+    const validTuningKeys: string[] = [];
+    for (const key of entity.tuningKeys) {
+      const spec = paramSpecByKey.get(key);
+      if (!spec) continue;
+      const baseline = key in paramValues ? paramValues[key] : (nextProps[key] ?? spec.defaultValue);
+      if (!isCompatibleSpecValue(spec, baseline)) continue;
+      nextProps[key] = baseline;
+      validTuningKeys.push(key);
+    }
+    const { tuningKeys: _ignored, ...rest } = entity;
+    return {
+      ...rest,
+      ...(validTuningKeys.length > 0 ? { tuningKeys: validTuningKeys } : {}),
+      ...(Object.keys(nextProps).length > 0 ? { props: nextProps } : {}),
+    };
+  });
   const existingEntityIds = new Set(entities.map((entity) => entity.entityId));
   for (const allowedScene of allowedSceneIds) {
     if (!declaredScenes.has(allowedScene)) {

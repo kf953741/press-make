@@ -70,7 +70,13 @@ interface Lan3dQaState {
   manualPreviewCalls: string[];
   resumeCalls: string[];
   copiedTexts: string[];
-  lanMode: "single" | "multi" | "legacy";
+  lanMode: "single" | "multi" | "legacy" | "no-nic";
+  saveOutcome: "pass" | "fail" | "cancel";
+  startLanCalls: Array<{ revision?: number; seed?: number; sceneId?: string }>;
+  stopLanCalls: number;
+  getLanStatusCalls: number;
+  aiCalls: number;
+  cloudAuthCalls: number;
   paints: number;
   controlKeyListeners?: Set<EventListenerOrEventListenerObject>;
 }
@@ -142,11 +148,29 @@ async function openLan3dWorkbench(opts: {
         resumeCalls: [],
         copiedTexts: [],
         lanMode: initialLanMode,
+        saveOutcome: "pass",
+        startLanCalls: [],
+        stopLanCalls: 0,
+        getLanStatusCalls: 0,
+        aiCalls: 0,
+        cloudAuthCalls: 0,
         paints: 0,
       };
       const projectId = "proj-ux-3d";
       const sessionId = "session-ux-3d";
+      const V1_HEX = "a".repeat(64);
+      const V1_LABEL = "V1DIGESTLABEL0001";
+      const V2_HEX = "b".repeat(64);
+      const V2_LABEL = "V2DIGESTLABEL0002";
       const now = Date.now();
+      let currentRev = 1;
+      let currentCas = 3;
+      let savedTurnRate = 3.1;
+      let draftTurnRate = 3.1;
+      let sessionDocRev = 1;
+      let creatorDirty = false;
+      let activeHostLan: Record<string, unknown> | null = null;
+      let lanTokenSeq = 0;
 
       // Seed 4 completed zombie rows + 1 pending + 1 ready unimported task into localStorage
       localStorage.setItem(
@@ -162,7 +186,21 @@ async function openLan3dWorkbench(opts: {
       );
       localStorage.setItem(`pressmake.media-operation.${projectId}.model3d`, "z-1");
 
-      const snapshot = {
+      const makeRevision = (rev: number) => ({
+        revision: rev,
+        projectId,
+        parentRevision: rev > 1 ? rev - 1 : null,
+        commandId: `cmd-v${rev}`,
+        sourceRev: rev === 2 ? V2_HEX : V1_HEX,
+        artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
+        artifactDigestLabel: rev === 2 ? V2_LABEL : V1_LABEL,
+        evidenceId: `ev-v${rev}`,
+        piActiveLeafId: null,
+        createdAt: new Date().toISOString(),
+        summary: `v${rev}`,
+      });
+
+      const buildSnapshot = () => ({
         projectSessionId: sessionId,
         workspaceDir: "/fixture/plush-brawl-3d",
         project: {
@@ -171,10 +209,26 @@ async function openLan3dWorkbench(opts: {
           engineId: "three-3d",
           skeletonId: "skyward-drift",
         },
-        pointers: { previewRev: 1, casVersion: 3, updatedAt: new Date().toISOString() },
-        syncState: { syncedCasVersion: 3 },
+        pointers: { previewRev: currentRev, casVersion: currentCas, updatedAt: new Date().toISOString() },
+        syncState: { syncedCasVersion: currentCas },
         bootstrapState: "ready",
-        config: null,
+        config: {
+          schemaVersion: 1,
+          specs: [
+            {
+              key: "turnRate",
+              label: "舵向灵敏度",
+              type: "number",
+              min: 1.8,
+              max: 4.8,
+              step: 0.1,
+              defaultValue: 3.1,
+              unit: "rad/s",
+              category: "feel",
+            },
+          ],
+          values: { turnRate: savedTurnRate },
+        },
         assetsManifest: {
           version: 1,
           slots: rawOnly ? [] : [
@@ -186,11 +240,30 @@ async function openLan3dWorkbench(opts: {
         },
         constraints: null,
         preview: null,
-        revisions: [{ revision: 1, createdAt: new Date().toISOString(), summary: "v1" }],
+        revisions: currentRev === 2 ? [makeRevision(1), makeRevision(2)] : [makeRevision(1)],
         busyByOtherProcess: false,
         needsRepair: false,
         activeTurn: null,
-      };
+      });
+
+      const buildCreatorSessionState = () => ({
+        projectId,
+        projectSessionId: sessionId,
+        projectSessionEpoch: 1,
+        baseRevision: currentRev,
+        documentRevision: sessionDocRev,
+        dirty: creatorDirty,
+        canUndo: creatorDirty,
+        canRedo: false,
+        documentView: {
+          specs: buildSnapshot().config.specs,
+          values: { turnRate: draftTurnRate },
+        },
+        entityPatchOverlay: creatorDirty ? { "gear-1": { color: "#ef4444" } } : {},
+        entities: [],
+        bookmarks: [],
+        checkpoints: [],
+      });
 
       const workspaceFiles = [
         { path: "art-source/char_bear_raw.glb", kind: "model3d", bytes: 74_448_896, editable: false,
@@ -222,7 +295,68 @@ async function openLan3dWorkbench(opts: {
           getProjectStorageStats: async () => null,
           listProjectSkills: async () => [],
           getChatHistory: async () => ({ items: [] }),
-          getProjectState: async () => snapshot,
+          getProjectState: async () => buildSnapshot(),
+          getCreatorSessionState: async () => buildCreatorSessionState(),
+          dispatchEditCommand: async ({ command }: { command: { operationId: string; patch: Record<string, number | boolean | string> } }) => {
+            if (typeof command.patch.turnRate === "number") {
+              draftTurnRate = command.patch.turnRate;
+            }
+            sessionDocRev += 1;
+            creatorDirty = draftTurnRate !== savedTurnRate;
+            return {
+              result: {
+                status: "accepted",
+                operationId: command.operationId,
+                documentRevision: sessionDocRev,
+                applyPolicy: "hot_patch",
+                normalizedPatch: command.patch,
+              },
+              snapshot: buildCreatorSessionState(),
+            };
+          },
+          createCreatorCheckpoint: async () => {
+            if (qaLan3d.saveOutcome === "fail") {
+              return {
+                ok: false,
+                documentRevision: sessionDocRev,
+                committedRevision: null,
+                persistedMs: 8,
+                snapshot: buildCreatorSessionState(),
+                reason: "手机竖屏触控门禁未通过",
+              };
+            }
+            if (qaLan3d.saveOutcome === "cancel") {
+              return {
+                ok: false,
+                documentRevision: sessionDocRev,
+                committedRevision: null,
+                persistedMs: 4,
+                snapshot: buildCreatorSessionState(),
+                reason: "本次验证已取消",
+              };
+            }
+            currentRev = 2;
+            currentCas += 1;
+            savedTurnRate = draftTurnRate;
+            creatorDirty = false;
+            sessionDocRev += 1;
+            return {
+              ok: true,
+              checkpointId: "cp-v2",
+              documentRevision: sessionDocRev,
+              committedRevision: 2,
+              persistedMs: 12,
+              snapshot: buildCreatorSessionState(),
+            };
+          },
+          submitTurn: async () => {
+            qaLan3d.aiCalls += 1;
+            throw new Error("AI should not be invoked during LAN QR flow");
+          },
+          cloudGetAuthStatus: async () => {
+            qaLan3d.cloudAuthCalls += 1;
+            return { signedIn: false, cloudBaseUrl: "https://play.bigsmart.cc" };
+          },
           listWorkspaceFiles: async () => workspaceFiles,
           readWorkspaceMediaAsset: async ({ relPath, allowLargeGlb }: { relPath: string; allowLargeGlb?: boolean }) => {
             qaLan3d.readMediaCalls.push(relPath);
@@ -255,52 +389,81 @@ async function openLan3dWorkbench(opts: {
                 : { outcome: "completed", bytes: 512, glbBase64: tinyGlbDataUrl.split(",")[1] },
             };
           },
-          startPreview: async () => ({
-            projectSessionId: sessionId,
-            baseUrl: `${gameOrigin}/`,
-            origin: gameOrigin,
-            bridgeNonce: "",
-            revision: 1,
-            seed: 42,
-            sceneId: "main",
-          }),
-          startLanPreview: async () => {
-            const urlA = "http://192.168.31.239:45123/s/0123456789abcdef0123456789abcdef/?seed=42&scene=main";
-            const urlB = "http://10.0.0.18:45123/s/0123456789abcdef0123456789abcdef/?seed=42&scene=main";
-            const qrA = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect data-qr="primary" width="10" height="10" fill="#111"/></svg>';
-            const qrB = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle data-qr="secondary" cx="5" cy="5" r="4" fill="#222"/></svg>';
+          startPreview: async (req?: { revision?: number }) => {
+            const rev = req?.revision ?? currentRev;
+            return {
+              projectSessionId: sessionId,
+              baseUrl: `${gameOrigin}/?rev=${rev}`,
+              origin: gameOrigin,
+              bridgeNonce: "",
+              revision: rev,
+              isPrebuiltSample: false,
+              artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
+              artifactDigestLabel: rev === 2 ? V2_LABEL : V1_LABEL,
+              seed: 42,
+              sceneId: "main",
+            };
+          },
+          startLanPreview: async (req: { revision?: number; seed?: number; sceneId?: string }) => {
+            qaLan3d.startLanCalls.push({
+              ...(req.revision !== undefined ? { revision: req.revision } : {}),
+              ...(req.seed !== undefined ? { seed: req.seed } : {}),
+              ...(req.sceneId !== undefined ? { sceneId: req.sceneId } : {}),
+            });
+            if (qaLan3d.lanMode === "no-nic") {
+              throw new Error("LAN preview requires a non-loopback IPv4 network interface");
+            }
+            const rev = req.revision ?? currentRev;
+            const digestLabel = rev === 2 ? V2_LABEL : V1_LABEL;
+            const token = `0123456789abcdef0123456789abc${String(++lanTokenSeq).padStart(3, "0")}`;
+            const seed = req.seed ?? 42;
+            const scene = req.sceneId ?? "main";
+            const urlA = `http://192.168.31.239:45123/s/${token}/?seed=${seed}&scene=${scene}`;
+            const urlB = `http://10.0.0.18:45123/s/${token}/?seed=${seed}&scene=${scene}`;
+            const qrA = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect data-qr="primary" data-rev="${rev}" width="10" height="10" fill="#111"/></svg>`;
+            const qrB = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle data-qr="secondary" data-rev="${rev}" cx="5" cy="5" r="4" fill="#222"/></svg>`;
             if (qaLan3d.lanMode === "single") {
-              return {
+              activeHostLan = {
                 active: true,
                 url: urlA,
                 allUrls: [urlA],
                 hostIp: "192.168.31.239",
                 port: 45123,
-                revision: 1,
-                artifactDigestLabel: "abc123",
-                seed: 42,
-                sceneId: "main",
+                revision: rev,
+                artifactDigestLabel: digestLabel,
+                seed,
+                sceneId: scene,
                 qrSvg: qrA,
                 qrSvgByUrl: { [urlA]: qrA },
                 expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
               };
+              return activeHostLan;
             }
-            return {
+            activeHostLan = {
               active: true,
               url: urlA,
               allUrls: [urlA, urlB],
               hostIp: "192.168.31.239",
               port: 45123,
-              revision: 1,
-              artifactDigestLabel: "abc123",
-              seed: 42,
-              sceneId: "main",
+              revision: rev,
+              artifactDigestLabel: digestLabel,
+              seed,
+              sceneId: scene,
               qrSvg: qrA,
               ...(qaLan3d.lanMode === "multi" ? { qrSvgByUrl: { [urlA]: qrA, [urlB]: qrB } } : {}),
               expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
             };
+            return activeHostLan;
           },
-          stopLanPreview: async () => {},
+          getLanPreviewStatus: async () => {
+            qaLan3d.getLanStatusCalls += 1;
+            return activeHostLan;
+          },
+          stopLanPreview: async () => {
+            qaLan3d.stopLanCalls += 1;
+            activeHostLan = null;
+            return { ok: true };
+          },
         },
       });
     },
@@ -318,17 +481,28 @@ async function openLan3dWorkbench(opts: {
 }
 
 describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
-  it("renders minimalist LAN QR modal for single IP and updates QR SVG live when switching physical IPs", async () => {
-    const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({ lanMode: "single", uiMode: "developer" });
+  it("renders creator-visible 1-click Stage LAN QR button, reuses active session, preserves desktop stage, and syncs multi-NIC QR + Copy Link", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({ lanMode: "single", uiMode: "creator" });
 
-    // Open LAN QR modal via More popover (single physical IP)
-    await p.locator("#btn-stage-more").click();
-    await p.locator("#btn-lan-preview").click();
+    // #btn-lan-preview MUST be directly visible in Creator Mode Stage toolbar (NOT buried in #stage-more-popover!)
+    const lanBtn = p.locator("#stage-floating-hud #btn-lan-preview");
+    await lanBtn.waitFor({ state: "visible" });
+    expect(await lanBtn.isDisabled()).toBe(false);
+
+    // Track desktop stage iframe URL before sharing to verify desktop game state is undisturbed
+    const iframeSrcBefore = await p.locator("#stage-frame").getAttribute("src");
+    await p.locator("#stage-frame").evaluate((el: HTMLIFrameElement) => {
+      el.dataset.desktopStateMarker = "running-v1";
+    });
+
+    // 1 single desktop click opens scannable QR modal immediately
+    await lanBtn.click();
     const modal = p.locator("#lan-preview-modal");
     await modal.waitFor({ state: "visible" });
     await p.locator("#lan-qr-card").waitFor({ state: "visible" });
 
     const singleText = (await modal.innerText()).trim();
+    expect(singleText).toContain("当前版本 v1");
     expect(singleText).toContain("手机连同一个 Wi-Fi，微信或相机扫码即可试玩");
     expect(singleText).toContain("复制链接");
     expect(singleText).toContain("30 分钟后自动关闭");
@@ -337,23 +511,57 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     expect(singleText).not.toMatch(/seed=|场景\s+main|一次性只读令牌|一次性会话令牌|主推荐/);
     expect(await p.locator("#lan-alt-ip-details").isVisible()).toBe(false);
 
+    // Explicit revision/seed/scene sent, zero AI and zero Cloud auth calls
+    expect(await p.evaluate(() => {
+      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+      return { startLanCalls: qa.startLanCalls, aiCalls: qa.aiCalls, cloudAuthCalls: qa.cloudAuthCalls };
+    })).toEqual({
+      startLanCalls: [{ revision: 1, seed: 42, sceneId: "main" }],
+      aiCalls: 0,
+      cloudAuthCalls: 0,
+    });
+
     // Copy link works and gives inline feedback
     await p.locator("#btn-lan-copy-url").click();
     await expect.poll(() => p.locator("#btn-lan-copy-url").textContent()).toContain("已复制");
-    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.copiedTexts)).toEqual([
-      "http://192.168.31.239:45123/s/0123456789abcdef0123456789abcdef/?seed=42&scene=main",
-    ]);
+    const firstCopied = await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.copiedTexts[0]);
+    expect(firstCopied).toMatch(/^http:\/\/192\.168\.31\.239:45123\/s\/[a-f0-9]{32}\/\?seed=42&scene=main$/);
 
-    // Close and reopen in multi-NIC mode
+    // Close via 后台保持 keeps server running & desktop stage untouched; reopening reuses active session
+    await p.locator("#btn-lan-close-keep").click();
+    await modal.waitFor({ state: "hidden" });
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.stopLanCalls)).toBe(0);
+    await lanBtn.click();
+    await modal.waitFor({ state: "visible" });
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await p.evaluate(() => ({
+      starts: (window as unknown as Lan3dFixtureWindow).qaLan3d.startLanCalls.length,
+      statusChecks: (window as unknown as Lan3dFixtureWindow).qaLan3d.getLanStatusCalls,
+    }))).toEqual({ starts: 1, statusChecks: 1 });
+
+    // Close via × also keeps running in background
+    await p.locator("#btn-close-lan-modal").click();
+    await modal.waitFor({ state: "hidden" });
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.stopLanCalls)).toBe(0);
+
+    // Desktop iframe preserved across share + background + reopen
+    expect(await p.locator("#stage-frame").getAttribute("src")).toBe(iframeSrcBefore);
+    expect(await p.locator("#stage-frame").getAttribute("data-desktop-state-marker")).toBe("running-v1");
+
+    // Reopen and explicitly stop -> revokes URL & clears QR without disrupting desktop iframe
+    await lanBtn.click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
     await p.locator("#btn-lan-stop").click();
     await modal.waitFor({ state: "hidden" });
     expect(await p.locator("#lan-qr-img").getAttribute("src")).toBeNull();
     expect(await p.locator("#lan-url-input").inputValue()).toBe("");
+    expect(await p.locator("#stage-frame").getAttribute("src")).toBe(iframeSrcBefore);
+
+    // Reopen in multi-NIC mode
     await p.evaluate(() => {
       (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "multi";
     });
-    await p.locator("#btn-stage-more").click();
-    await p.locator("#btn-lan-preview").click();
+    await lanBtn.click();
     await p.locator("#lan-qr-card").waitFor({ state: "visible" });
 
     const altDetails = p.locator("#lan-alt-ip-details");
@@ -364,11 +572,12 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     const qrBefore = await p.locator("#lan-qr-img").getAttribute("src");
     expect(qrBefore).toContain("primary");
 
-    // Expand switcher & pick secondary IP -> QR SVG MUST genuinely change!
+    // Expand switcher & pick secondary IP -> QR SVG and Copy Link MUST genuinely stay 1:1 synchronized
     await p.locator("#lan-alt-ip-summary").click();
     expect(await altDetails.evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
-    const secondUrl = "http://10.0.0.18:45123/s/0123456789abcdef0123456789abcdef/?seed=42&scene=main";
-    await p.locator("#lan-url-select").selectOption(secondUrl);
+    const secondUrl = await p.locator("#lan-url-select option").nth(1).getAttribute("value");
+    expect(secondUrl).toContain("10.0.0.18:45123");
+    await p.locator("#lan-url-select").selectOption(secondUrl!);
 
     const qrAfter = await p.locator("#lan-qr-img").getAttribute("src");
     expect(qrAfter).not.toBe(qrBefore);
@@ -382,12 +591,109 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     await p.locator("#btn-lan-stop").click();
     await modal.waitFor({ state: "hidden" });
     await p.evaluate(() => { (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "legacy"; });
-    await p.locator("#btn-stage-more").click();
-    await p.locator("#btn-lan-preview").click();
+    await lanBtn.click();
     await p.locator("#lan-qr-card").waitFor({ state: "visible" });
     expect(await altDetails.isVisible()).toBe(false);
     expect(await p.locator("#lan-qr-img").getAttribute("src")).toBe(qrBefore);
 
+    // Verify 960px compact viewport keeps #btn-lan-preview visible without horizontal overflow
+    await p.locator("#btn-lan-stop").click();
+    await p.setViewportSize({ width: 960, height: 700 });
+    await lanBtn.waitFor({ state: "visible" });
+    const overflow960 = await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow960).toBeLessThanOrEqual(1);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  }, SUITE_TIMEOUT_MS);
+
+  it("unifies Share menu & Cloud Publish LAN CTA, enforces draft-safe 「保存并生成二维码」 -> v2, and handles gate failure + no-NIC retry", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({ lanMode: "single", uiMode: "creator" });
+    const modal = p.locator("#lan-preview-modal");
+
+    // 1) Share menu entry invokes unified preview-stage controller
+    await p.locator("#btn-export-zip").click();
+    await p.locator("#btn-export-lan-share").click();
+    await modal.waitFor({ state: "visible" });
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await p.locator("#lan-version-badge").textContent()).toContain("v1");
+    await p.locator("#btn-lan-stop").click();
+    await modal.waitFor({ state: "hidden" });
+
+    // 2) Cloud Publish panel LAN CTA invokes the EXACT same preview-stage controller
+    await p.evaluate(() => {
+      (window as unknown as Lan3dFixtureWindow & { __PM_WORKBENCH_TEST__: { openCloudPublish(): void } })
+        .__PM_WORKBENCH_TEST__.openCloudPublish();
+    });
+    await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+    await p.locator('[data-cloud-mode="lan-qr"]').click();
+    await p.locator('[data-cloud-action="open-lan-share"]').click();
+    await p.locator("#cloud-publish-modal").waitFor({ state: "hidden" });
+    await modal.waitFor({ state: "visible" });
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await p.locator("#lan-version-badge").textContent()).toContain("v1");
+    await p.locator("#btn-lan-stop").click();
+    await modal.waitFor({ state: "hidden" });
+
+    const startsBeforeDirty = await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.startLanCalls.length);
+
+    // 3) Dirty live draft edit MUST NOT serve stale v1 QR -> shows 「保存并生成二维码」 with empty QR area
+    await p.locator("#quick-turnRate").evaluate((el: HTMLInputElement) => {
+      el.value = "4.2";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await expect.poll(() => p.locator("#btn-quick-save").isDisabled()).toBe(false);
+
+    await p.locator("#btn-lan-preview").click();
+    await modal.waitFor({ state: "visible" });
+    expect(await p.locator("#lan-qr-card").isVisible()).toBe(false);
+    expect(await p.locator("#lan-qr-img").getAttribute("src")).toBeNull();
+    expect(await p.locator("#btn-lan-primary-action").textContent()).toBe("保存并生成二维码");
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.startLanCalls.length)).toBe(startsBeforeDirty);
+
+    // 4) Gate failure during save keeps draft & old playable, leaves QR empty, offers retry
+    await p.evaluate(() => {
+      (window as unknown as Lan3dFixtureWindow).qaLan3d.saveOutcome = "fail";
+    });
+    await p.locator("#btn-lan-primary-action").click();
+    await expect.poll(() => p.locator("#lan-action-desc").textContent()).toContain("手机竖屏触控门禁未通过");
+    expect(await p.locator("#lan-qr-card").isVisible()).toBe(false);
+    expect(await p.locator("#lan-qr-img").getAttribute("src")).toBeNull();
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.startLanCalls.length)).toBe(startsBeforeDirty);
+
+    // 5) Retry save passes -> promotes & remounts v2 -> generates v2 QR!
+    await p.evaluate(() => {
+      (window as unknown as Lan3dFixtureWindow).qaLan3d.saveOutcome = "pass";
+    });
+    await p.locator("#btn-lan-primary-action").click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await p.locator("#lan-version-badge").textContent()).toContain("v2");
+    expect(await p.locator("#lan-qr-img").getAttribute("src")).toContain('data-rev%3D%222%22');
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.startLanCalls.at(-1))).toEqual({
+      revision: 2,
+      seed: 42,
+      sceneId: "main",
+    });
+
+    // 6) No usable LAN IPv4 address -> troubleshooting checklist + Retry recovers cleanly
+    await p.locator("#btn-lan-stop").click();
+    await modal.waitFor({ state: "hidden" });
+    await p.evaluate(() => {
+      (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "no-nic";
+    });
+    await p.locator("#btn-lan-preview").click();
+    await p.locator("#lan-action-card").waitFor({ state: "visible" });
+    expect(await p.locator("#lan-qr-card").isVisible()).toBe(false);
+    expect(await p.locator("#lan-troubleshoot-list").isVisible()).toBe(true);
+    expect(await p.locator("#lan-action-title").textContent()).toContain("未检测到可用的局域网地址");
+    await p.evaluate(() => {
+      (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "single";
+    });
+    await p.locator("#btn-lan-primary-action").click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await p.locator("#lan-version-badge").textContent()).toContain("v2");
+
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.aiCalls)).toBe(0);
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   }, SUITE_TIMEOUT_MS);

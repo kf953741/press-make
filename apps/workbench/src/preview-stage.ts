@@ -29,6 +29,7 @@ import { isPortraitSkeleton } from "./template-catalog.js";
 import { buildRuntimeConsoleRepairPrompt } from "./turn-diagnosis.js";
 import type {
   DraftPreviewRequest,
+  LanPreviewSessionInfo,
   PreviewSessionInfo,
   ProjectedStageObject,
   StageProfilerHealth,
@@ -75,6 +76,38 @@ export function resolveLanQrSvgForUrl(
     return mapped;
   }
   return targetUrl === info.url ? info.qrSvg : null;
+}
+
+export function isLanSessionExpired(
+  info: { active: boolean; expiresAt?: string } | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!info || !info.active) return true;
+  if (typeof info.expiresAt === "string" && info.expiresAt.trim().length > 0) {
+    const expMs = Date.parse(info.expiresAt);
+    return !Number.isFinite(expMs) || expMs <= nowMs;
+  }
+  return false;
+}
+
+export function formatLanExpiryLabel(expiresAt?: string, nowMs = Date.now()): string {
+  if (!expiresAt) return "30 分钟后自动关闭";
+  const expMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expMs)) return "30 分钟后自动关闭";
+  const remainingMs = expMs - nowMs;
+  if (remainingMs <= 0) return "链接已过期，请重新生成";
+  if (remainingMs < 60_000) return "不足 1 分钟后自动关闭";
+  const mins = Math.ceil(remainingMs / 60_000);
+  return `${mins} 分钟后自动关闭`;
+}
+
+export function isNoLanAddressError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /non-loopback|ipv4|network interface|no usable|lan address|无可用.*地址|ENETUNREACH|EADDRNOTAVAIL/i.test(msg);
+}
+
+function isValidFullSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
 }
 
 interface DeferredAbCommit {
@@ -957,6 +990,8 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function disposeWave3Tools(): void {
+    clearLanExpiryTimer();
+    resetLanCopyFeedback();
     discardDeferredMount();
     stage.dispose();
     resetWave3Tools();
@@ -1250,7 +1285,128 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  interface VerifiedLanTarget {
+    readonly projectId: string;
+    readonly projectSessionId: string;
+    readonly revision: number;
+    readonly casVersion: number;
+    readonly artifactDigestHex: string;
+    readonly artifactDigestLabel: string;
+    readonly seed: number;
+    readonly sceneId: string;
+  }
+
+  interface ActiveLanSessionBinding extends VerifiedLanTarget {
+    readonly url: string;
+    readonly info: LanPreviewSessionInfo;
+    selectedUrl: string;
+  }
+
+  type LanActionId =
+    | "save-and-generate"
+    | "exit-ab"
+    | "exit-draft-preview"
+    | "reopen-sync"
+    | "verify-v1"
+    | "mount-latest"
+    | "retry-lan";
+
+  interface LanModalActionView {
+    readonly tone: "warn" | "error" | "info";
+    readonly title: string;
+    readonly description: string;
+    readonly statusText: string;
+    readonly footStatus?: string;
+    readonly troubleshootItems?: readonly string[];
+    readonly primaryAction?: {
+      readonly id: LanActionId;
+      readonly label: string;
+      readonly disabled?: boolean;
+    };
+  }
+
+  type LanShareEligibility =
+    | { readonly kind: "ready"; readonly target: VerifiedLanTarget }
+    | {
+        readonly kind:
+          | "no_project"
+          | "project_switching"
+          | "needs_repair"
+          | "sync_pending"
+          | "busy"
+          | "ab_compare"
+          | "unsealed_draft_preview"
+          | "creator_session_degraded"
+          | "dirty_draft"
+          | "blank_project"
+          | "preset_demo"
+          | "ai_preview_pending"
+          | "mount_mismatch"
+          | "digest_mismatch";
+        readonly view: LanModalActionView;
+      };
+
+  const LAN_NO_ADDRESS_TROUBLESHOOT: readonly string[] = [
+    "确认电脑已连接 Wi-Fi 或有线局域网（仅本机离线/回环地址无法供手机扫码）",
+    "如正在使用 VPN、代理软件或虚拟机网卡，请确保物理 Wi-Fi 处于连接状态",
+    "确保手机与电脑连接在同一 Wi-Fi 路由器下，且路由器未开启访客/AP 隔离",
+  ];
+
   let lanCopyFeedbackTimer: number | null = null;
+  let lanExpiryTimer: number | null = null;
+  let lanOpChain: Promise<void> = Promise.resolve();
+  let activeLanBinding: ActiveLanSessionBinding | null = null;
+  let inFlightLanStart: { targetKey: string; seq: number; promise: Promise<void> } | null = null;
+  let lanModalMode: "idle" | "loading" | "ready" | "action" | "saving" = "idle";
+  let lanCurrentActionId: LanActionId | null = null;
+  let lanSaveInFlight = false;
+
+  function enqueueLanOp<T>(fn: () => Promise<T>): Promise<T> {
+    const result = lanOpChain.then(fn, fn);
+    lanOpChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  function isLanModalOpen(): boolean {
+    return dom.lanPreviewModal.classList.contains("open");
+  }
+
+  function getLanExtraNodes() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") {
+      return {
+        versionBar: null,
+        versionBadge: null,
+        wifiBadge: null,
+        actionCard: null,
+        actionTitle: null,
+        actionDesc: null,
+        troubleshootList: null,
+        actionButtons: null,
+        primaryActionBtn: null,
+      };
+    }
+    return {
+      versionBar: document.getElementById("lan-version-bar"),
+      versionBadge: document.getElementById("lan-version-badge"),
+      wifiBadge: document.getElementById("lan-wifi-badge"),
+      actionCard: document.getElementById("lan-action-card"),
+      actionTitle: document.getElementById("lan-action-title"),
+      actionDesc: document.getElementById("lan-action-desc"),
+      troubleshootList: document.getElementById("lan-troubleshoot-list"),
+      actionButtons: document.getElementById("lan-action-buttons"),
+      primaryActionBtn: document.getElementById("btn-lan-primary-action") as HTMLButtonElement | null,
+    };
+  }
+
+  function clearLanExpiryTimer(): void {
+    if (lanExpiryTimer !== null) {
+      window.clearTimeout(lanExpiryTimer);
+      lanExpiryTimer = null;
+    }
+  }
 
   function resetLanCopyFeedback(): void {
     if (lanCopyFeedbackTimer !== null) {
@@ -1261,15 +1417,404 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnLanCopyUrl.classList.remove("is-copied");
   }
 
+  function clearLanQrDisplay(): void {
+    resetLanCopyFeedback();
+    dom.lanQrCard.classList.add("hidden");
+    dom.lanUrlControls.classList.add("hidden");
+    dom.lanAltIpDetails.classList.add("hidden");
+    dom.lanAltIpDetails.open = false;
+    dom.lanQrImg.removeAttribute("src");
+    delete dom.lanQrImg.dataset.qrUrl;
+    dom.lanUrlInput.value = "";
+    dom.lanUrlSelect.replaceChildren();
+    dom.lanAltIpHint.textContent = "";
+    dom.lanAltIpHint.classList.add("hidden");
+    const extra = getLanExtraNodes();
+    extra.versionBar?.classList.add("hidden");
+    if (extra.versionBadge) extra.versionBadge.textContent = "";
+  }
+
+  function syncLanModalFooter(footOverride?: string): void {
+    const info = stageState.lanPreview;
+    const hasActiveServer = Boolean(info && info.active && !isLanSessionExpired(info));
+    if (footOverride !== undefined) {
+      dom.lanFootStatus.textContent = footOverride;
+    } else if (hasActiveServer && info) {
+      dom.lanFootStatus.textContent = formatLanExpiryLabel(info.expiresAt);
+    } else {
+      dom.lanFootStatus.textContent = "同 Wi-Fi 有效期 30 分钟";
+    }
+    dom.btnLanCloseKeep.textContent = hasActiveServer ? "后台保持" : "关闭";
+    const showStop = hasActiveServer || (lanModalMode === "loading" && Boolean(inFlightLanStart));
+    dom.btnLanStop.classList.toggle("hidden", !showStop);
+    dom.btnLanStop.disabled = lanSaveInFlight;
+  }
+
+  function renderLanActionView(view: LanModalActionView): void {
+    lanModalMode = view.primaryAction?.disabled ? "saving" : "action";
+    lanCurrentActionId = view.primaryAction?.id ?? null;
+    clearLanQrDisplay();
+    dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
+    const extra = getLanExtraNodes();
+    if (extra.actionCard) {
+      dom.lanStatusText.classList.add("hidden");
+      dom.lanStatusText.textContent = view.statusText;
+      extra.actionCard.classList.remove("hidden", "is-warn", "is-error", "is-info");
+      extra.actionCard.classList.add(`is-${view.tone}`);
+      if (extra.actionTitle) extra.actionTitle.textContent = view.title;
+      if (extra.actionDesc) extra.actionDesc.textContent = view.description;
+      if (extra.troubleshootList) {
+        extra.troubleshootList.replaceChildren();
+        if (view.troubleshootItems && view.troubleshootItems.length > 0) {
+          for (const item of view.troubleshootItems) {
+            const li = document.createElement("li");
+            li.textContent = item;
+            extra.troubleshootList.appendChild(li);
+          }
+          extra.troubleshootList.classList.remove("hidden");
+        } else {
+          extra.troubleshootList.classList.add("hidden");
+        }
+      }
+      if (extra.actionButtons && extra.primaryActionBtn) {
+        if (view.primaryAction) {
+          extra.actionButtons.classList.remove("hidden");
+          extra.primaryActionBtn.textContent = view.primaryAction.label;
+          extra.primaryActionBtn.disabled = Boolean(view.primaryAction.disabled);
+          extra.primaryActionBtn.dataset.lanAction = view.primaryAction.id;
+        } else {
+          extra.actionButtons.classList.add("hidden");
+          extra.primaryActionBtn.textContent = "";
+          extra.primaryActionBtn.disabled = true;
+          delete extra.primaryActionBtn.dataset.lanAction;
+        }
+      }
+    } else {
+      dom.lanStatusText.textContent = view.statusText || `${view.title}：${view.description}`;
+      dom.lanStatusText.classList.remove("hidden");
+    }
+    syncLanModalFooter(view.footStatus);
+  }
+
+  function renderLanLoadingState(statusText: string): void {
+    lanModalMode = "loading";
+    lanCurrentActionId = null;
+    clearLanQrDisplay();
+    const extra = getLanExtraNodes();
+    extra.actionCard?.classList.add("hidden");
+    dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
+    dom.lanStatusText.textContent = statusText;
+    dom.lanStatusText.classList.remove("hidden");
+    syncLanModalFooter("正在准备局域网试玩链接…");
+  }
+
+  function lanTargetKey(target: VerifiedLanTarget): string {
+    return JSON.stringify([
+      target.projectId,
+      target.projectSessionId,
+      target.revision,
+      target.casVersion,
+      target.artifactDigestHex,
+      target.seed,
+      target.sceneId,
+    ]);
+  }
+
+  function hasUnsavedLiveDraft(): boolean {
+    if (tuningState.dirtyKeys.size > 0) return true;
+    if (Object.keys(context.tuning.getDirtyPatch()).length > 0) return true;
+    if (context.creatorSession?.hasDirtyDraft?.()) return true;
+    if (context.creatorSession?.hasEntityOverlayChanges?.()) return true;
+    return false;
+  }
+
+  function evaluateLanShareEligibility(): LanShareEligibility {
+    const snap = projectState.snapshot;
+    if (!snap) {
+      return {
+        kind: "no_project",
+        view: {
+          tone: "info",
+          title: "当前未打开项目",
+          description: "请先打开或创建一个游戏项目，再生成手机扫码试玩二维码。",
+          statusText: "请先打开项目后再生成手机扫码二维码",
+        },
+      };
+    }
+    if (projectState.projectSwitching) {
+      return {
+        kind: "project_switching",
+        view: {
+          tone: "info",
+          title: "正在切换项目",
+          description: "请等待项目切换完成后再生成手机扫码试玩二维码。",
+          statusText: "正在切换项目，请稍候重试",
+          primaryAction: { id: "retry-lan", label: "重新检查" },
+        },
+      };
+    }
+    if (snap.needsRepair) {
+      return {
+        kind: "needs_repair",
+        view: {
+          tone: "error",
+          title: "项目工作区需要修复",
+          description: "当前项目工作区处于待修复状态，请先重新打开恢复项目后再生成手机扫码二维码。",
+          statusText: "工作区需要修复，暂不能生成手机扫码二维码",
+          primaryAction: { id: "reopen-sync", label: "重新打开恢复项目" },
+        },
+      };
+    }
+    if (shell.isSyncPendingSnapshot(snap)) {
+      return {
+        kind: "sync_pending",
+        view: {
+          tone: "warn",
+          title: "工作区同步待恢复",
+          description: "当前版本的本地工作区同步尚未完成，为避免手机加载不一致版本，请先重新打开项目完成恢复。",
+          statusText: "工作区同步待恢复，请先恢复后再扫码",
+          primaryAction: { id: "reopen-sync", label: "重新打开恢复工作区" },
+        },
+      };
+    }
+    if (snap.busyByOtherProcess || Boolean(snap.activeTurn) || shell.isAnyWriteRunning()) {
+      return {
+        kind: "busy",
+        view: {
+          tone: "info",
+          title: "正在更新版本",
+          description: "当前有版本保存或生成任务正在执行，完成后即可为最新正式版本生成手机扫码二维码。",
+          statusText: "当前有任务正在执行，完成后可重新生成二维码",
+          primaryAction: { id: "retry-lan", label: "重新检查" },
+        },
+      };
+    }
+    const ab = stage.getAbState();
+    if (ab?.active) {
+      const showingRev = ab.showing === "A" ? ab.revA : ab.revB;
+      return {
+        kind: "ab_compare",
+        view: {
+          tone: "warn",
+          title: "当前处于 A/B 版本对比模式",
+          description: `正在对比 v${ab.revA} 与 v${ab.revB}（当前 ${ab.showing} · v${showingRev}）。请先退出对比回到主舞台，再生成对应版本的手机扫码二维码。`,
+          statusText: `A/B 对比模式中（v${ab.revA} ↔ v${ab.revB}），退出对比后即可生成二维码`,
+          primaryAction: { id: "exit-ab", label: "退出对比并继续" },
+        },
+      };
+    }
+    const mounted = stage.getCurrentPreview();
+    if (Boolean(mounted?.isDraft || mounted?.candidateId || localState.draftRequest)) {
+      return {
+        kind: "unsealed_draft_preview",
+        view: {
+          tone: "warn",
+          title: "当前正在预览未封存候选草稿",
+          description: "主舞台正在运行未正式封存的草稿候选，手机扫码仅加载已验收封存的正式版本。请先退出草稿预览或正式保存版本。",
+          statusText: "当前为未封存草稿预览，请退出草稿预览后再生成二维码",
+          primaryAction: { id: "exit-draft-preview", label: "退出草稿预览" },
+        },
+      };
+    }
+    if (context.creatorSession?.getRecoveryState?.().degraded) {
+      return {
+        kind: "creator_session_degraded",
+        view: {
+          tone: "warn",
+          title: "实时草稿会话待恢复",
+          description: "未能确认实时编辑会话是否包含未保存修改，为避免手机加载旧版本，请先重新打开项目恢复会话。",
+          statusText: "实时编辑会话待恢复，请重新打开项目后再试",
+          primaryAction: { id: "reopen-sync", label: "重新打开恢复项目" },
+        },
+      };
+    }
+    if (hasUnsavedLiveDraft() && (snap.pointers.previewRev !== null || (snap.project.skeletonId !== "blank" && Boolean(mounted)))) {
+      const baseRev = snap.pointers.previewRev;
+      const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+      return {
+        kind: "dirty_draft",
+        view: {
+          tone: "warn",
+          title: baseRev !== null ? `当前有未保存的实时修改（基于 v${baseRev}）` : "当前有未保存的实时修改",
+          description: `手机扫码只会加载已保存并通过验收的正式版本，不会静默使用旧版${baseRev !== null ? ` v${baseRev}` : ""}。点击下方按钮将先保存当前修改并生成 v${nextRev} 二维码。`,
+          statusText: `检测到未保存修改，点击「保存并生成二维码」后将发布 v${nextRev}`,
+          primaryAction: { id: "save-and-generate", label: "保存并生成二维码" },
+        },
+      };
+    }
+    const rev = snap.pointers.previewRev;
+    if (rev === null) {
+      if (snap.project.skeletonId === "blank") {
+        return {
+          kind: "blank_project",
+          view: {
+            tone: "info",
+            title: "尚未生成首个可玩版本",
+            description: "当前为空白项目，还没有已封存的可玩版本。先生成并验收首版 v1 后，即可一键手机扫码试玩。",
+            statusText: "请先生成并保存首版 v1 后再扫码试玩",
+          },
+        };
+      }
+      const canBootstrapV1 =
+        snap.project.engineId !== "godot-4" &&
+        (typeof context.projects.runBackgroundV1Bootstrap === "function" ||
+          typeof desktop.ensureV1Bootstrapped === "function");
+      return {
+        kind: "preset_demo",
+        view: {
+          tone: "warn",
+          title: "当前为模板预置示例，尚未封存为 v1",
+          description: "手机扫码试玩仅提供已验收封存的正式版本。点击下方按钮将完成验收并保存为 v1，随后立即生成二维码。",
+          statusText: "当前为未封存的模板预置示例，验收生成 v1 后即可扫码",
+          ...(canBootstrapV1
+            ? { primaryAction: { id: "verify-v1", label: "验收并生成 v1 二维码" } }
+            : {}),
+        },
+      };
+    }
+    if (stageState.aiPreviewPending) {
+      return {
+        kind: "ai_preview_pending",
+        view: {
+          tone: "info",
+          title: `新版本 v${rev} 尚未切换到主舞台`,
+          description: `主舞台尚未切换到最新已封存版本 v${rev}。切换到 v${rev} 并完成挂载后，即可生成对应版本的手机扫码二维码。`,
+          statusText: `请先切换到 v${rev} 后再生成二维码`,
+          primaryAction: { id: "mount-latest", label: `切换到 v${rev} 并生成二维码` },
+        },
+      };
+    }
+    if (!mounted || mounted.projectSessionId !== snap.projectSessionId || mounted.isPrebuiltSample || mounted.revision !== rev) {
+      const currentDesc = mounted?.isPrebuiltSample
+        ? "模板预置示例"
+        : mounted?.revision
+          ? `v${mounted.revision}`
+          : "未挂载";
+      return {
+        kind: "mount_mismatch",
+        view: {
+          tone: "info",
+          title: `主舞台当前未挂载正式版本 v${rev}`,
+          description: `当前舞台显示：${currentDesc}。为确保手机扫码与桌面所见一致，请先同步挂载 v${rev} 后再生成二维码。`,
+          statusText: `主舞台未挂载 v${rev}（当前：${currentDesc}）`,
+          primaryAction: { id: "mount-latest", label: `挂载 v${rev} 并生成二维码` },
+        },
+      };
+    }
+    const ledgerRecord = snap.revisions.find((r) => r.revision === rev);
+    const ledgerHex = ledgerRecord?.artifactDigestHex;
+    const ledgerLabel = ledgerRecord?.artifactDigestLabel;
+    const mountHex = mounted.artifactDigestHex;
+    const mountLabel = mounted.artifactDigestLabel;
+    if (
+      !ledgerRecord ||
+      !isValidFullSha256Hex(ledgerHex) ||
+      !ledgerLabel ||
+      !isValidFullSha256Hex(mountHex) ||
+      mountHex.toLowerCase() !== ledgerHex.toLowerCase() ||
+      (mountLabel && mountLabel !== ledgerLabel)
+    ) {
+      return {
+        kind: "digest_mismatch",
+        view: {
+          tone: "error",
+          title: `v${rev} 产物摘要核验未通过`,
+          description: `主舞台当前挂载画面与账本中已封存的 v${rev} 产物摘要不一致。请重新挂载正式版本后再生成手机扫码二维码。`,
+          statusText: `v${rev} 摘要与当前舞台挂载不一致，请重新挂载后再试`,
+          primaryAction: { id: "mount-latest", label: `重新挂载 v${rev} 并重试` },
+        },
+      };
+    }
+    const seed = mounted.seed;
+    const sceneId = typeof mounted.sceneId === "string" ? mounted.sceneId.trim() : "";
+    if (typeof seed !== "number" || !Number.isFinite(seed) || !sceneId) {
+      return {
+        kind: "mount_mismatch",
+        view: {
+          tone: "info",
+          title: `正在等待 v${rev} 完整试玩上下文`,
+          description: `当前舞台尚未提供完整的关卡场景信息，请重新挂载 v${rev} 后再生成手机扫码二维码。`,
+          statusText: `缺少完整的 v${rev} 挂载信息，请重新挂载后重试`,
+          primaryAction: { id: "mount-latest", label: `重新挂载 v${rev} 并生成二维码` },
+        },
+      };
+    }
+    return {
+      kind: "ready",
+      target: {
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        revision: rev,
+        casVersion: snap.pointers.casVersion,
+        artifactDigestHex: ledgerHex.toLowerCase(),
+        artifactDigestLabel: ledgerLabel,
+        seed,
+        sceneId,
+      },
+    };
+  }
+
+  function handleLanSessionExpired(): void {
+    clearLanExpiryTimer();
+    activeLanBinding = null;
+    stageState.lanPreview = null;
+    if (isLanModalOpen() && lanModalMode === "ready") {
+      renderLanActionView({
+        tone: "warn",
+        title: "扫码试玩链接已过期",
+        description: "局域网试玩链接有效期为 30 分钟，当前链接已自动失效。点击下方按钮可立即重新生成新链接。",
+        statusText: "链接已过期（超过 30 分钟），请重新生成二维码",
+        footStatus: "链接已过期",
+        primaryAction: { id: "retry-lan", label: "重新生成二维码" },
+      });
+    } else if (!isLanModalOpen()) {
+      clearLanQrDisplay();
+    }
+    dom.btnLanPreview.classList.remove("active");
+    shell.updateStatusChrome();
+  }
+
+  function scheduleLanExpiryTimer(info: LanPreviewSessionInfo): void {
+    clearLanExpiryTimer();
+    if (!info.active || !info.expiresAt) return;
+    const expMs = Date.parse(info.expiresAt);
+    if (!Number.isFinite(expMs)) return;
+    const tick = () => {
+      lanExpiryTimer = null;
+      if (stageState.lanPreview !== info || !activeLanBinding || activeLanBinding.info !== info) return;
+      const remainingMs = expMs - Date.now();
+      if (remainingMs <= 0) {
+        handleLanSessionExpired();
+        return;
+      }
+      if (isLanModalOpen() && lanModalMode === "ready") {
+        dom.lanFootStatus.textContent = formatLanExpiryLabel(info.expiresAt);
+      }
+      const nextDelay = remainingMs <= 60_000 ? remainingMs : Math.min(remainingMs, 15_000);
+      lanExpiryTimer = window.setTimeout(tick, Math.max(50, nextDelay));
+    };
+    const initialRemaining = expMs - Date.now();
+    if (initialRemaining <= 0) {
+      handleLanSessionExpired();
+      return;
+    }
+    const firstDelay = initialRemaining <= 60_000 ? initialRemaining : Math.min(initialRemaining, 15_000);
+    lanExpiryTimer = window.setTimeout(tick, Math.max(50, firstDelay));
+  }
+
   function applyLanModalSelectedUrl(pickedUrl: string, showSwitchHint: boolean): void {
     const info = stageState.lanPreview;
-    if (!info || !info.active) return;
+    if (!info || !info.active || isLanSessionExpired(info)) return;
     const nextQrSvg = resolveLanQrSvgForUrl(info, pickedUrl);
     if (!nextQrSvg) return;
     resetLanCopyFeedback();
+    if (activeLanBinding && activeLanBinding.info === info) {
+      activeLanBinding.selectedUrl = pickedUrl;
+    }
     dom.lanUrlInput.value = pickedUrl;
     dom.lanQrImg.src = formatQrSvgDataUrl(nextQrSvg);
     dom.lanQrImg.dataset.qrUrl = pickedUrl;
+    dom.lanUrlSelect.value = pickedUrl;
     if (showSwitchHint) {
       dom.lanAltIpHint.textContent = `已切换到 ${extractLanHostLabel(pickedUrl)}，上方二维码已同步更新`;
       dom.lanAltIpHint.classList.remove("hidden");
@@ -1282,23 +1827,29 @@ export function createPreviewStage(context: PreviewStageContext) {
   function renderLanPreviewModal(): void {
     const info = stageState.lanPreview;
     dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
-    dom.lanFootStatus.textContent = "30 分钟后自动关闭";
-    if (!info || !info.active) {
-      resetLanCopyFeedback();
-      dom.lanQrCard.classList.add("hidden");
-      dom.lanUrlControls.classList.add("hidden");
-      dom.lanAltIpDetails.classList.add("hidden");
-      dom.lanAltIpDetails.open = false;
-      dom.lanQrImg.removeAttribute("src");
-      delete dom.lanQrImg.dataset.qrUrl;
-      dom.lanUrlInput.value = "";
-      dom.lanUrlSelect.replaceChildren();
+    const extra = getLanExtraNodes();
+    if (!info || !info.active || isLanSessionExpired(info)) {
+      lanModalMode = "idle";
+      lanCurrentActionId = null;
+      clearLanQrDisplay();
+      extra.actionCard?.classList.add("hidden");
+      syncLanModalFooter();
       return;
     }
+    lanModalMode = "ready";
+    lanCurrentActionId = null;
+    extra.actionCard?.classList.add("hidden");
     dom.lanStatusText.classList.add("hidden");
     dom.lanStatusText.textContent = "";
     dom.lanQrCard.classList.remove("hidden");
     dom.lanUrlControls.classList.remove("hidden");
+    if (extra.versionBar && extra.versionBadge) {
+      extra.versionBadge.textContent = info.revision !== null ? `当前版本 v${info.revision}` : "当前可玩版本";
+      extra.versionBar.classList.remove("hidden");
+    }
+    if (extra.wifiBadge) {
+      extra.wifiBadge.textContent = "同 Wi-Fi · 局域网直连";
+    }
 
     const urls = [...new Set([info.url, ...info.allUrls])].filter((url) => resolveLanQrSvgForUrl(info, url));
     dom.lanUrlSelect.replaceChildren();
@@ -1310,66 +1861,531 @@ export function createPreviewStage(context: PreviewStageContext) {
       opt.textContent = i === 0 ? `${hostLabel}（推荐）` : hostLabel;
       dom.lanUrlSelect.appendChild(opt);
     }
-    dom.lanUrlSelect.value = info.url;
+    const preferredUrl =
+      activeLanBinding && activeLanBinding.info === info && urls.includes(activeLanBinding.selectedUrl)
+        ? activeLanBinding.selectedUrl
+        : info.url;
+    dom.lanUrlSelect.value = preferredUrl;
     dom.lanAltIpDetails.open = false;
     dom.lanAltIpDetails.classList.toggle("hidden", urls.length <= 1);
     dom.lanUrlSelectWrap.classList.toggle("hidden", urls.length <= 1);
-    applyLanModalSelectedUrl(info.url, false);
+    applyLanModalSelectedUrl(preferredUrl, false);
+    syncLanModalFooter(formatLanExpiryLabel(info.expiresAt));
   }
 
-  async function openLanPreviewModal(): Promise<void> {
+  function isSameLanTarget(binding: ActiveLanSessionBinding | null, target: VerifiedLanTarget): boolean {
+    return Boolean(
+      binding &&
+        binding.projectId === target.projectId &&
+        binding.projectSessionId === target.projectSessionId &&
+        binding.revision === target.revision &&
+        binding.artifactDigestHex === target.artifactDigestHex &&
+        binding.artifactDigestLabel === target.artifactDigestLabel &&
+        binding.seed === target.seed &&
+        binding.sceneId === target.sceneId,
+    );
+  }
+
+  function validateLanResponseForTarget(info: LanPreviewSessionInfo, target: VerifiedLanTarget): string | null {
+    if (!info || !info.active) return "局域网试玩服务未处于运行状态";
+    if (!info.url || !Array.isArray(info.allUrls) || info.allUrls.length === 0) {
+      return "LAN preview requires a non-loopback IPv4 network interface";
+    }
+    if (!resolveLanQrSvgForUrl(info, info.url)) return "未能为当前局域网地址生成匹配的二维码";
+    if (info.revision !== target.revision) {
+      return `局域网服务返回的版本（v${info.revision ?? "?"}）与当前舞台（v${target.revision}）不一致`;
+    }
+    if (info.artifactDigestLabel !== target.artifactDigestLabel) {
+      return `局域网服务返回的 v${target.revision} 产物摘要与当前舞台不一致`;
+    }
+    if (info.seed !== target.seed || info.sceneId !== target.sceneId) {
+      return "局域网服务返回的关卡上下文与当前舞台不一致";
+    }
+    if (isLanSessionExpired(info)) {
+      return "局域网试玩链接已过期，请重新生成";
+    }
+    return null;
+  }
+
+  function renderLanStartFailure(err: unknown): void {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (isNoLanAddressError(err)) {
+      renderLanActionView({
+        tone: "warn",
+        title: "未检测到可用的局域网地址",
+        description: "当前电脑没有可用的 Wi-Fi 或局域网 IPv4 地址，请按以下步骤排查后重试：",
+        statusText: "未检测到可用的局域网地址，请确认电脑已连接 Wi-Fi 后重试",
+        troubleshootItems: LAN_NO_ADDRESS_TROUBLESHOOT,
+        primaryAction: { id: "retry-lan", label: "重新检测并生成二维码" },
+      });
+      return;
+    }
+    renderLanActionView({
+      tone: "error",
+      title: "启动扫码试玩失败",
+      description: rawMsg,
+      statusText: `启动扫码试玩失败：${rawMsg}`,
+      primaryAction: { id: "retry-lan", label: "重试生成二维码" },
+    });
+  }
+
+  async function startOrReuseLanForVerifiedTarget(
+    target: VerifiedLanTarget,
+    seq: number,
+  ): Promise<void> {
+    const targetKey = lanTargetKey(target);
+    const isCurrent = () =>
+      seq === localState.lanPreviewSeq &&
+      projectState.snapshot?.projectSessionId === target.projectSessionId &&
+      !projectState.projectSwitching;
+
+    if (!isSameLanTarget(activeLanBinding, target) || isLanSessionExpired(activeLanBinding?.info)) {
+      renderLanLoadingState(`正在准备 v${target.revision} 扫码试玩链接…`);
+    }
+
+    const opPromise = enqueueLanOp(async () => {
+      if (!isCurrent()) return;
+      const recheckBefore = evaluateLanShareEligibility();
+      if (recheckBefore.kind !== "ready" || lanTargetKey(recheckBefore.target) !== targetKey) {
+        if (isLanModalOpen()) {
+          if (recheckBefore.kind !== "ready") renderLanActionView(recheckBefore.view);
+          else renderLanLoadingState(`正在同步 v${recheckBefore.target.revision}…`);
+        }
+        return;
+      }
+
+      if (
+        isSameLanTarget(activeLanBinding, target) &&
+        activeLanBinding &&
+        !isLanSessionExpired(activeLanBinding.info) &&
+        typeof desktop.getLanPreviewStatus === "function"
+      ) {
+        const hostStatus = await desktop.getLanPreviewStatus().catch(() => null);
+        if (!isCurrent()) return;
+        const recheckReuse = evaluateLanShareEligibility();
+        if (recheckReuse.kind !== "ready" || lanTargetKey(recheckReuse.target) !== targetKey) {
+          if (isLanModalOpen() && recheckReuse.kind !== "ready") {
+            renderLanActionView(recheckReuse.view);
+          }
+          return;
+        }
+        if (
+          hostStatus &&
+          hostStatus.url === activeLanBinding.url &&
+          validateLanResponseForTarget(hostStatus, target) === null
+        ) {
+          const nextSelected = resolveLanQrSvgForUrl(hostStatus, activeLanBinding.selectedUrl)
+            ? activeLanBinding.selectedUrl
+            : hostStatus.url;
+          activeLanBinding = {
+            ...target,
+            url: hostStatus.url,
+            info: hostStatus,
+            selectedUrl: nextSelected,
+          };
+          stageState.lanPreview = hostStatus;
+          scheduleLanExpiryTimer(hostStatus);
+          renderLanPreviewModal();
+          shell.updateStatusChrome();
+          return;
+        }
+        activeLanBinding = null;
+        stageState.lanPreview = null;
+        clearLanExpiryTimer();
+        if (isLanModalOpen()) {
+          renderLanLoadingState(`正在准备 v${target.revision} 扫码试玩链接…`);
+        }
+      }
+
+      const info = await desktop.startLanPreview({
+        projectId: target.projectId,
+        projectSessionId: target.projectSessionId,
+        revision: target.revision,
+        seed: target.seed,
+        sceneId: target.sceneId,
+      });
+
+      if (!isCurrent()) {
+        if (typeof desktop.stopLanPreview === "function") {
+          await desktop.stopLanPreview().catch(() => {});
+        }
+        return;
+      }
+
+      const recheckAfter = evaluateLanShareEligibility();
+      if (recheckAfter.kind !== "ready" || lanTargetKey(recheckAfter.target) !== targetKey) {
+        if (typeof desktop.stopLanPreview === "function") {
+          await desktop.stopLanPreview().catch(() => {});
+        }
+        activeLanBinding = null;
+        stageState.lanPreview = null;
+        clearLanExpiryTimer();
+        if (isLanModalOpen() && recheckAfter.kind !== "ready") {
+          renderLanActionView(recheckAfter.view);
+        }
+        shell.updateStatusChrome();
+        return;
+      }
+
+      const validationErr = validateLanResponseForTarget(info, target);
+      if (validationErr) {
+        if (typeof desktop.stopLanPreview === "function") {
+          await desktop.stopLanPreview().catch(() => {});
+        }
+        activeLanBinding = null;
+        stageState.lanPreview = null;
+        clearLanExpiryTimer();
+        throw new Error(validationErr);
+      }
+
+      activeLanBinding = {
+        ...target,
+        url: info.url,
+        info,
+        selectedUrl: info.url,
+      };
+      stageState.lanPreview = info;
+      scheduleLanExpiryTimer(info);
+      renderLanPreviewModal();
+      shell.updateStatusChrome();
+    });
+
+    const entry = { targetKey, seq, promise: opPromise };
+    inFlightLanStart = entry;
+    try {
+      await opPromise;
+    } catch (err) {
+      if (!isCurrent()) return;
+      activeLanBinding = null;
+      stageState.lanPreview = null;
+      clearLanExpiryTimer();
+      renderLanStartFailure(err);
+      shell.updateStatusChrome();
+    } finally {
+      if (inFlightLanStart === entry) {
+        inFlightLanStart = null;
+      }
+    }
+  }
+
+  async function handleLanSaveAndGenerate(): Promise<void> {
+    if (lanSaveInFlight) return;
     const snap = projectState.snapshot;
-    if (!snap) return;
-    if (typeof desktop.startLanPreview !== "function") {
-      shell.showToast("当前宿主暂不支持手机扫码试玩");
+    if (!snap) {
+      renderLanActionView(evaluateLanShareEligibility().kind !== "ready"
+        ? (evaluateLanShareEligibility() as Extract<LanShareEligibility, { view: LanModalActionView }>).view
+        : {
+            tone: "info",
+            title: "当前未打开项目",
+            description: "请先打开项目后再试。",
+            statusText: "当前未打开项目",
+          });
       return;
     }
     const origSessionId = snap.projectSessionId;
     const seq = ++localState.lanPreviewSeq;
-    const isCurrent = () =>
-      seq === localState.lanPreviewSeq &&
-      projectState.snapshot?.projectSessionId === origSessionId &&
-      !projectState.projectSwitching;
-    dom.lanPreviewModal.classList.add("open");
-    dom.lanPreviewModal.setAttribute("aria-hidden", "false");
-    dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
-    dom.lanStatusText.textContent = "正在准备扫码试玩链接…";
-    dom.lanStatusText.classList.remove("hidden");
-    dom.lanQrCard.classList.add("hidden");
-    dom.lanUrlControls.classList.add("hidden");
-    dom.lanAltIpDetails.classList.add("hidden");
-    dom.lanAltIpDetails.open = false;
+    inFlightLanStart = null;
+    lanSaveInFlight = true;
+    const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+    renderLanActionView({
+      tone: "info",
+      title: `正在保存并验证 v${nextRev}…`,
+      description: "正在写入你的实时修改并运行正式验收，验证通过后将自动重新挂载并生成最新二维码。",
+      statusText: `正在保存并验证 v${nextRev}…`,
+      footStatus: "保存验证中，当前可玩版本不受影响",
+      primaryAction: { id: "save-and-generate", label: "正在保存并验证…", disabled: true },
+    });
 
+    let receipt;
     try {
-      const cur = stage.getCurrentPreview();
-      const rev = cur?.revision ?? snap.pointers.previewRev ?? undefined;
-      const info = await desktop.startLanPreview({
-        projectId: snap.project.projectId,
+      receipt = await context.tuning.handleSaveTuning();
+    } catch (err) {
+      receipt = {
+        status: "failed" as const,
         projectSessionId: origSessionId,
-        ...(rev !== undefined ? { revision: rev } : {}),
-        ...(cur ? { seed: cur.seed, sceneId: cur.sceneId } : {}),
-      });
-      if (!isCurrent()) {
-        if (
-          seq === localState.lanPreviewSeq &&
-          projectState.snapshot?.projectSessionId !== origSessionId &&
-          typeof desktop.stopLanPreview === "function"
-        ) {
-          void desktop.stopLanPreview().catch(() => {});
+        revision: null,
+        casVersion: null,
+        artifactDigestHex: null,
+        artifactDigestLabel: null,
+        mountedPreview: null,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      lanSaveInFlight = false;
+    }
+
+    if (
+      seq !== localState.lanPreviewSeq ||
+      !isLanModalOpen() ||
+      projectState.projectSwitching ||
+      projectState.snapshot?.projectSessionId !== origSessionId
+    ) {
+      return;
+    }
+
+    if (receipt.status === "committed" && receipt.revision !== null) {
+      const latestSnap = projectState.snapshot;
+      if (
+        !latestSnap ||
+        latestSnap.projectSessionId !== origSessionId ||
+        latestSnap.pointers.previewRev !== receipt.revision ||
+        (receipt.casVersion !== null && latestSnap.pointers.casVersion !== receipt.casVersion) ||
+        shell.isSyncPendingSnapshot(latestSnap)
+      ) {
+        const currentElig = evaluateLanShareEligibility();
+        if (currentElig.kind !== "ready") {
+          renderLanActionView(currentElig.view);
+        } else {
+          renderLanActionView({
+            tone: "warn",
+            title: "保存后版本状态已变化，请重新核验",
+            description: "保存完成后检测到版本或会话状态变更，请重新点击生成对应版本二维码。",
+            statusText: "保存后状态已变更，请重试",
+            primaryAction: { id: "retry-lan", label: "重新核验并生成二维码" },
+          });
         }
         return;
       }
-      stageState.lanPreview = info;
-      renderLanPreviewModal();
-      shell.updateStatusChrome();
-    } catch (err) {
-      if (!isCurrent()) return;
-      stageState.lanPreview = null;
-      renderLanPreviewModal();
-      dom.lanStatusText.textContent = `启动扫码试玩失败：${err instanceof Error ? err.message : String(err)}`;
-      dom.lanStatusText.classList.remove("hidden");
-      shell.updateStatusChrome();
+
+      const postSaveElig = evaluateLanShareEligibility();
+      if (postSaveElig.kind !== "ready") {
+        renderLanActionView(postSaveElig.view);
+        return;
+      }
+
+      const target = postSaveElig.target;
+      const mountedNow = stage.getCurrentPreview();
+      const digestMatchesReceipt =
+        (!receipt.artifactDigestHex || target.artifactDigestHex === receipt.artifactDigestHex.toLowerCase()) &&
+        (!receipt.artifactDigestLabel || target.artifactDigestLabel === receipt.artifactDigestLabel) &&
+        (!receipt.mountedPreview ||
+          (mountedNow?.artifactDigestHex?.toLowerCase() === receipt.mountedPreview.artifactDigestHex?.toLowerCase() &&
+            mountedNow?.revision === receipt.mountedPreview.revision));
+
+      if (
+        target.revision !== receipt.revision ||
+        (receipt.casVersion !== null && target.casVersion !== receipt.casVersion) ||
+        !digestMatchesReceipt
+      ) {
+        renderLanActionView({
+          tone: "error",
+          title: `v${receipt.revision} 挂载摘要核验未通过`,
+          description: "已保存的新版本与当前主舞台挂载摘要不一致，已暂停生成二维码。请重新挂载后重试。",
+          statusText: `v${receipt.revision} 摘要核验未通过，请重试`,
+          primaryAction: { id: "mount-latest", label: `重新挂载 v${receipt.revision} 并重试` },
+        });
+        return;
+      }
+
+      await startOrReuseLanForVerifiedTarget(target, seq);
+      return;
     }
+
+    if (receipt.status === "noop") {
+      await openLanPreviewModal();
+      return;
+    }
+
+    if (receipt.status === "cancelled") {
+      renderLanActionView({
+        tone: "warn",
+        title: "本次保存验证已取消",
+        description: `${receipt.reason ?? "你的草稿和原可玩版本均已保留"}。未生成新二维码，可随时重新保存并生成。`,
+        statusText: "保存已取消，草稿和当前可玩版本已保留",
+        primaryAction: { id: "save-and-generate", label: "保存并生成二维码" },
+      });
+      return;
+    }
+
+    if (receipt.status === "sync_pending") {
+      renderLanActionView({
+        tone: "warn",
+        title: "工作区同步待恢复",
+        description: `${receipt.reason ?? "版本已写入但工作区同步失败"}。请先重新打开项目恢复工作区一致性，再生成二维码。`,
+        statusText: "工作区同步待恢复，请先恢复后再扫码",
+        primaryAction: { id: "reopen-sync", label: "重新打开恢复工作区" },
+      });
+      return;
+    }
+
+    if (receipt.status === "superseded") {
+      const currentElig = evaluateLanShareEligibility();
+      if (currentElig.kind !== "ready") renderLanActionView(currentElig.view);
+      return;
+    }
+
+    const reason = receipt.reason ?? "试玩门禁未通过";
+    renderLanActionView({
+      tone: "error",
+      title: "保存或验证未通过，未生成二维码",
+      description: `你的草稿和原可玩版本均已保留。原因：${reason}`,
+      statusText: `保存未通过，草稿和原版本已保留：${reason}`,
+      primaryAction: { id: "save-and-generate", label: "重试保存并生成二维码" },
+    });
+  }
+
+  async function handleLanPrimaryAction(): Promise<void> {
+    const actionId = lanCurrentActionId;
+    if (!actionId || lanSaveInFlight) return;
+    if (actionId === "save-and-generate") {
+      await handleLanSaveAndGenerate();
+      return;
+    }
+    if (actionId === "exit-ab") {
+      const seq = ++localState.lanPreviewSeq;
+      renderLanLoadingState("正在退出 A/B 版本对比…");
+      await exitAbCompare();
+      if (seq !== localState.lanPreviewSeq || !isLanModalOpen()) return;
+      await openLanPreviewModal();
+      return;
+    }
+    if (actionId === "exit-draft-preview") {
+      const seq = ++localState.lanPreviewSeq;
+      renderLanLoadingState("正在退出草稿预览…");
+      await stopDraftPreview();
+      if (seq !== localState.lanPreviewSeq || !isLanModalOpen()) return;
+      await openLanPreviewModal();
+      return;
+    }
+    if (actionId === "reopen-sync") {
+      const snap = projectState.snapshot;
+      closeLanPreviewModal();
+      if (snap && typeof context.projects.openProjectByPath === "function") {
+        void context.projects.openProjectByPath(snap.workspaceDir);
+      }
+      return;
+    }
+    if (actionId === "verify-v1") {
+      const snap = projectState.snapshot;
+      if (!snap) return;
+      const origSessionId = snap.projectSessionId;
+      const seq = ++localState.lanPreviewSeq;
+      renderLanLoadingState("正在验收并封存 v1…");
+      try {
+        if (typeof context.projects.runBackgroundV1Bootstrap === "function") {
+          await context.projects.runBackgroundV1Bootstrap(snap);
+        } else if (typeof desktop.ensureV1Bootstrapped === "function") {
+          await desktop.ensureV1Bootstrapped({
+            projectId: snap.project.projectId,
+            projectSessionId: origSessionId,
+          });
+          await context.projects.refreshSnapshot(origSessionId);
+        }
+      } catch (err) {
+        if (seq !== localState.lanPreviewSeq || !isLanModalOpen()) return;
+        renderLanStartFailure(err);
+        return;
+      }
+      if (
+        seq !== localState.lanPreviewSeq ||
+        !isLanModalOpen() ||
+        projectState.projectSwitching ||
+        projectState.snapshot?.projectSessionId !== origSessionId
+      ) {
+        return;
+      }
+      const afterBootstrap = evaluateLanShareEligibility();
+      if (afterBootstrap.kind === "mount_mismatch" && projectState.snapshot?.pointers.previewRev !== null) {
+        shell.setActiveTab("game");
+        await mountPreviewRevision({
+          projectSessionId: origSessionId,
+          revision: projectState.snapshot.pointers.previewRev,
+          captureFreeze: true,
+        });
+        if (
+          seq !== localState.lanPreviewSeq ||
+          !isLanModalOpen() ||
+          projectState.projectSwitching ||
+          projectState.snapshot?.projectSessionId !== origSessionId
+        ) {
+          return;
+        }
+      }
+      await openLanPreviewModal();
+      return;
+    }
+    if (actionId === "mount-latest") {
+      const snap = projectState.snapshot;
+      if (!snap || snap.pointers.previewRev === null) return;
+      const origSessionId = snap.projectSessionId;
+      const targetRev = snap.pointers.previewRev;
+      const seq = ++localState.lanPreviewSeq;
+      renderLanLoadingState(`正在同步挂载 v${targetRev}…`);
+      try {
+        if (stageState.aiPreviewPending) {
+          await playLatestAiRevision(snap);
+        } else {
+          shell.setActiveTab("game");
+          await context.projects.refreshSnapshot?.(origSessionId);
+          if (
+            seq !== localState.lanPreviewSeq ||
+            !isLanModalOpen() ||
+            projectState.projectSwitching ||
+            projectState.snapshot?.projectSessionId !== origSessionId
+          ) {
+            return;
+          }
+          const latestRev = projectState.snapshot?.pointers.previewRev ?? targetRev;
+          await mountPreviewRevision({
+            projectSessionId: origSessionId,
+            revision: latestRev,
+            captureFreeze: true,
+          });
+        }
+      } catch (err) {
+        if (seq !== localState.lanPreviewSeq || !isLanModalOpen()) return;
+        renderLanStartFailure(err);
+        return;
+      }
+      if (
+        seq !== localState.lanPreviewSeq ||
+        !isLanModalOpen() ||
+        projectState.projectSwitching ||
+        projectState.snapshot?.projectSessionId !== origSessionId
+      ) {
+        return;
+      }
+      await openLanPreviewModal();
+      return;
+    }
+    if (actionId === "retry-lan") {
+      await openLanPreviewModal();
+    }
+  }
+
+  async function openLanPreviewModal(): Promise<void> {
+    setStageMoreOpen(false);
+    if (typeof desktop.startLanPreview !== "function") {
+      shell.showToast("当前宿主暂不支持手机扫码试玩");
+      return;
+    }
+
+    dom.lanPreviewModal.classList.add("open");
+    dom.lanPreviewModal.setAttribute("aria-hidden", "false");
+
+    if (lanSaveInFlight) return;
+
+    const eligibility = evaluateLanShareEligibility();
+    if (eligibility.kind !== "ready") {
+      ++localState.lanPreviewSeq;
+      inFlightLanStart = null;
+      renderLanActionView(eligibility.view);
+      return;
+    }
+
+    const target = eligibility.target;
+    const targetKey = lanTargetKey(target);
+    if (
+      inFlightLanStart &&
+      inFlightLanStart.targetKey === targetKey &&
+      inFlightLanStart.seq === localState.lanPreviewSeq
+    ) {
+      await inFlightLanStart.promise;
+      return;
+    }
+
+    const seq = ++localState.lanPreviewSeq;
+    await startOrReuseLanForVerifiedTarget(target, seq);
   }
 
   function closeLanPreviewModal(): void {
@@ -1379,11 +2395,16 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   async function stopLanPreviewSession(): Promise<void> {
     const seq = ++localState.lanPreviewSeq;
+    inFlightLanStart = null;
+    clearLanExpiryTimer();
     try {
-      if (typeof desktop.stopLanPreview === "function") {
-        await desktop.stopLanPreview();
-      }
+      await enqueueLanOp(async () => {
+        if (typeof desktop.stopLanPreview === "function") {
+          await desktop.stopLanPreview();
+        }
+      });
       if (seq !== localState.lanPreviewSeq) return;
+      activeLanBinding = null;
       stageState.lanPreview = null;
       renderLanPreviewModal();
       closeLanPreviewModal();
@@ -1391,6 +2412,47 @@ export function createPreviewStage(context: PreviewStageContext) {
       shell.showToast("已停止局域网扫码共享");
     } catch (err) {
       shell.showToast(`停止局域网共享失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  function syncLanPreviewModalWithWorkspace(): void {
+    const snap = projectState.snapshot;
+    if (activeLanBinding) {
+      if (isLanSessionExpired(activeLanBinding.info)) {
+        handleLanSessionExpired();
+        return;
+      }
+      if (!snap || projectState.projectSwitching || snap.projectSessionId !== activeLanBinding.projectSessionId) {
+        activeLanBinding = null;
+        stageState.lanPreview = null;
+        clearLanExpiryTimer();
+      }
+    }
+    const isActiveValid = Boolean(
+      stageState.lanPreview?.active &&
+        activeLanBinding &&
+        !isLanSessionExpired(activeLanBinding.info),
+    );
+    dom.btnLanPreview.classList.toggle("active", isActiveValid);
+
+    if (!isLanModalOpen() || lanModalMode === "loading" || lanModalMode === "saving" || lanSaveInFlight) {
+      return;
+    }
+    if (lanModalMode === "ready") {
+      const eligibility = evaluateLanShareEligibility();
+      if (eligibility.kind !== "ready") {
+        renderLanActionView(eligibility.view);
+      } else if (!isSameLanTarget(activeLanBinding, eligibility.target)) {
+        renderLanActionView({
+          tone: "info",
+          title: `当前舞台已切换到 v${eligibility.target.revision}`,
+          description: `之前生成的二维码对应旧版本 v${activeLanBinding?.revision ?? "?"}。点击下方按钮为当前 v${eligibility.target.revision} 重新生成二维码。`,
+          statusText: `舞台已切换到 v${eligibility.target.revision}，请重新生成二维码`,
+          primaryAction: { id: "retry-lan", label: `生成 v${eligibility.target.revision} 二维码` },
+        });
+      } else if (stageState.lanPreview) {
+        dom.lanFootStatus.textContent = formatLanExpiryLabel(stageState.lanPreview.expiresAt);
+      }
     }
   }
 
@@ -2755,23 +3817,29 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnClipExportTrailer.addEventListener("click", () => void handleExportStudioClip(true));
     // LAN QR Code Mobile Playtest Modal
     dom.btnLanPreview.addEventListener("click", () => void openLanPreviewModal());
-    dom.btnCloseLanModal.addEventListener("click", () => void stopLanPreviewSession());
+    dom.btnCloseLanModal.addEventListener("click", () => closeLanPreviewModal());
     dom.btnLanCloseKeep.addEventListener("click", () => closeLanPreviewModal());
     dom.lanPreviewModal.addEventListener("click", (e) => {
       if (e.target === dom.lanPreviewModal) closeLanPreviewModal();
     });
     dom.btnLanStop.addEventListener("click", () => void stopLanPreviewSession());
+    getLanExtraNodes().primaryActionBtn?.addEventListener("click", () => void handleLanPrimaryAction());
     dom.lanUrlSelect.addEventListener("change", () => {
       const pickedUrl = dom.lanUrlSelect.value;
       if (!pickedUrl) return;
       applyLanModalSelectedUrl(pickedUrl, true);
     });
     dom.btnLanCopyUrl.addEventListener("click", async () => {
-      const text = dom.lanUrlInput.value.trim();
+      const info = stageState.lanPreview;
+      if (!info || !info.active || isLanSessionExpired(info)) {
+        handleLanSessionExpired();
+        return;
+      }
+      const text = (dom.lanQrImg.dataset.qrUrl || dom.lanUrlInput.value).trim();
       if (!text) return;
       try {
         await shell.writeClipboardText(text);
-        if (dom.lanUrlInput.value !== text) return;
+        if ((dom.lanQrImg.dataset.qrUrl || dom.lanUrlInput.value).trim() !== text) return;
         dom.btnLanCopyUrl.textContent = "已复制 ✓";
         dom.btnLanCopyUrl.classList.add("is-copied");
         if (lanCopyFeedbackTimer !== null) window.clearTimeout(lanCopyFeedbackTimer);
@@ -2896,13 +3964,27 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function resetLanPreview(): void {
+    const hadActive = Boolean(activeLanBinding || stageState.lanPreview?.active || inFlightLanStart);
+    ++localState.lanPreviewSeq;
+    inFlightLanStart = null;
+    lanSaveInFlight = false;
+    activeLanBinding = null;
+    clearLanExpiryTimer();
     stageState.lanPreview = null;
     renderLanPreviewModal();
     closeLanPreviewModal();
+    if (hadActive && typeof desktop.stopLanPreview === "function") {
+      void enqueueLanOp(async () => {
+        await desktop.stopLanPreview().catch(() => {});
+      });
+    }
   }
 
   return {
     resetLanPreview,
+    openLanPreviewModal,
+    stopLanPreviewSession,
+    syncLanPreviewModalWithWorkspace,
     discardDeferredMount,
     applyStageAspectForSkeleton,
     applyStageViewportPreset,

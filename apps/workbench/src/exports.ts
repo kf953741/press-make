@@ -634,12 +634,31 @@ export function createExportPopover(
     }
   }
 
+  function openUnifiedLanPreview(): void {
+    if (typeof context.preview.openLanPreviewModal === "function") {
+      void context.preview.openLanPreviewModal();
+      return;
+    }
+    if (dom.btnLanPreview && !dom.btnLanPreview.disabled) {
+      dom.btnLanPreview.click();
+      return;
+    }
+    shell.showToast("请先打开可试玩的游戏版本，再生成手机扫码二维码", 3200);
+  }
+
   function renderExportPopover(): void {
     const target = getExportTarget();
     const canExportBuilt = Boolean(target?.revision);
     const isGodot = projectState.snapshot?.project.engineId === "godot-4";
     const snap = projectState.snapshot;
-    const canLanShare = Boolean(snap && (stage.getCurrentPreview() || snap.pointers.previewRev !== null));
+    const canLanShare = Boolean(
+      snap &&
+        !projectState.projectSwitching &&
+        (stage.getCurrentPreview() ||
+          snap.pointers.previewRev !== null ||
+          shell.isSyncPendingSnapshot(snap) ||
+          snap.needsRepair),
+    );
 
     dom.exportTargetLabel.textContent = target ? `导出目标：${target.label}` : "当前无法导出";
     refreshExportShipReadiness(target);
@@ -832,11 +851,7 @@ export function createExportPopover(
       showToast: (msg, ms) => shell.showToast(msg, ms),
       onOpenLanShare: () => {
         closeCloudPublishModal();
-        if (dom.btnLanPreview && !dom.btnLanPreview.disabled) {
-          dom.btnLanPreview.click();
-        } else if (generateLanShare) {
-          void generateLanShare();
-        }
+        openUnifiedLanPreview();
       },
       onOpenExportFallback: () => {
         closeCloudPublishModal();
@@ -1800,11 +1815,7 @@ export function createExportPopover(
     });
     dom.btnExportLanShare?.addEventListener("click", () => {
       dom.exportPopover.classList.remove("open");
-      if (dom.btnLanPreview && !dom.btnLanPreview.disabled) {
-        dom.btnLanPreview.click();
-      } else {
-        shell.showToast("请先打开可试玩的游戏版本，再生成手机扫码二维码", 3200);
-      }
+      openUnifiedLanPreview();
     });
     dom.btnExportItchZip.addEventListener("click", () => {
       dom.exportPopover.classList.remove("open");

@@ -909,8 +909,17 @@ function startWorkbench(): void {
     dom.btnStageRestart.disabled = !currentPreview;
     dom.btnStageFullscreen.disabled = !currentPreview;
     dom.btnStageFullscreen.classList.toggle("active", stageState.stageFullscreen);
-    dom.btnLanPreview.disabled = !hasProject || (!currentPreview && snap?.pointers.previewRev === null);
+    dom.btnLanPreview.disabled =
+      !hasProject ||
+      projectState.projectSwitching ||
+      (!currentPreview && snap?.pointers.previewRev === null && !syncPending && !snap?.needsRepair);
     dom.btnLanPreview.classList.toggle("active", Boolean(stageState.lanPreview?.active));
+    dom.btnLanPreview.title = stageState.lanPreview?.active
+      ? "手机扫码试玩运行中（点击查看二维码或停止）"
+      : hasDirty
+        ? "当前有未保存修改，点击保存并生成手机扫码二维码"
+        : "生成同 Wi-Fi 二维码，手机扫码直接试玩";
+    preview.syncLanPreviewModalWithWorkspace();
     dom.btnCaptureCover.disabled = !currentPreview || stageState.coverCaptureBusy || projectState.projectSwitching;
     preview.renderRecordingControl(currentPreview);
     preview.renderWave3StageChrome(currentPreview);
@@ -1426,7 +1435,7 @@ function startWorkbench(): void {
           [dom.exportFactoryModal, () => exporter.closeExportFactoryModal(), () => dom.btnExportZip],
           [dom.clipStudioModal, () => preview.closeClipStudioModal(), () => dom.btnStageMore],
           [dom.skillsStudioModal, () => skills.closeSkillsStudioModal(), () => dom.btnComposerSkills],
-          [dom.lanPreviewModal, () => preview.closeLanPreviewModal(), () => dom.btnExportZip],
+          [dom.lanPreviewModal, () => preview.closeLanPreviewModal(), () => (dom.btnLanPreview && !dom.btnLanPreview.disabled ? dom.btnLanPreview : dom.btnExportZip)],
           [dom.newProjectModal, () => projects.closeNewProjectModal(), () => dom.btnRailNew],
           [dom.projectsHubModal, () => projects.closeProjectsHub(), () => dom.btnOpenProjectTop],
           [dom.assetLightboxModal, () => assets.closeAssetLightbox(), () => null],
