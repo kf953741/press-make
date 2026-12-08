@@ -460,4 +460,41 @@ describe("AudioDirector shared mixer", () => {
 
     await audio.dispose();
   });
+
+  it("binds playback to the last scheduled buffer and rejects stale loads and digest substitutions", async () => {
+    const { createHash } = await import("node:crypto");
+    const bytes = new Uint8Array([3, 5, 8, 13]);
+    const assetSha256 = createHash("sha256").update(bytes).digest("hex");
+    let resolveOld!: (value: { ok: boolean; arrayBuffer(): Promise<ArrayBuffer> }) => void;
+    const older = new Promise<{ ok: boolean; arrayBuffer(): Promise<ArrayBuffer> }>((resolve) => { resolveOld = resolve; });
+    const ctx = new FakeContext();
+    const audio = createAudioDirector({
+      context: ctx,
+      cueAssetDigests: { hit: assetSha256, bgm: assetSha256 },
+      fetch: async (url) => url === "/old.wav" ? older : {
+        ok: true,
+        arrayBuffer: async () => url === "/right.wav" ? bytes.slice().buffer : new Uint8Array([2, 3, 5]).buffer,
+      },
+    });
+    const stale = audio.loadUrl("hit", "/old.wav");
+    expect(await audio.loadUrl("hit", "/right.wav")).toBe(true);
+    resolveOld({ ok: true, arrayBuffer: async () => bytes.slice().buffer });
+    expect(await stale).toBe(false);
+    expect(await audio.loadUrl("bgm", "/ElevenLabs.mp3", { bus: "music" })).toBe(false);
+    await audio.unlock();
+    expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
+      source: "blocked", loaded: true, unlocked: true, assetPlayCount: 0,
+    });
+    audio.play("hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
+      source: "asset", assetPath: "/right.wav", assetSha256, assetPlayCount: 1,
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({
+      source: "blocked", loaded: false, fallbackReason: "asset_digest_mismatch",
+    });
+    audio.registerBuffer("hit", fakeBuffer());
+    audio.play("hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.hit?.assetSha256).toBeUndefined();
+    await audio.dispose();
+  });
 });

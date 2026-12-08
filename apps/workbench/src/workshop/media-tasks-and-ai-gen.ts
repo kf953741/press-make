@@ -37,6 +37,7 @@ import {
   normalizeWorkshopRelPath,
 } from "./studio3d-models.js";
 import {
+  acceptAudioJobReadyNotice,
   formatAudioDuration,
   mediaCacheKey,
   mediaOperationStatus,
@@ -63,17 +64,7 @@ const WORKSHOP_AUDIO_PROVIDER_LABELS: Readonly<Record<string, string>> = {
 };
 
 type ExtendedAudioOutcome = WorkbenchAudioAssetOutcome & {
-  provenance?: AudioStageProvenance & {
-    actualSource?: "external" | "built-in";
-    actualProvider?: string;
-    actualModel?: string;
-    requestedProvider?: string;
-    state?: "verified" | "pending" | "unknown_outcome" | "failed" | "fallback_preview";
-    reasonCode?: string;
-    userNotice?: string;
-    originExternalProvider?: string;
-    originExternalOperationId?: string;
-  };
+  provenance?: AudioStageProvenance;
   userNotice?: string;
   reasonCode?: string;
   canOfferBuiltinPreview?: boolean;
@@ -96,8 +87,7 @@ export function resolveWorkshopAudioProviderName(
   if (!clean) return "外部音频服务商";
   if (clean === PROCEDURAL_PROVIDER_ID) return "内置音频";
   const fromCaps = caps?.providers.find((p) => p.id === clean)?.displayName?.trim();
-  if (fromCaps) return fromCaps;
-  return WORKSHOP_AUDIO_PROVIDER_LABELS[clean] ?? clean;
+  return sanitizeWorkshopAudioText(fromCaps || WORKSHOP_AUDIO_PROVIDER_LABELS[clean] || clean);
 }
 
 export function sanitizeWorkshopAudioText(text: string): string {
@@ -157,9 +147,10 @@ export function formatWorkshopAudioNoticeCopy(params: {
  * Workshop generation always passes explicit provider/model intent rather than omitting provider.
  */
 export function resolveWorkshopAudioIntent(
-  caps: MediaCapabilitiesStatus,
+  caps: MediaCapabilitiesStatus | undefined,
   kind: "sfx" | "music",
 ): WorkshopResolvedAudioIntent {
+  if (!caps) return { providerName: "外部音频服务商", isExternal: false, isUnavailable: false };
   const configured = caps.configuredDefaults[kind];
   if (configured) {
     const providerName = resolveWorkshopAudioProviderName(configured.providerId, caps);
@@ -169,7 +160,9 @@ export function resolveWorkshopAudioIntent(
       provider &&
         provider.enabled &&
         provider.capabilities.includes(kind) &&
-        (!isExternal || provider.connected),
+        (!isExternal || provider.connected) &&
+        caps.resolvedDefaults[kind]?.providerId === configured.providerId &&
+        caps.resolvedDefaults[kind]?.modelId === configured.modelId,
     );
     return {
       providerId: configured.providerId,
@@ -194,8 +187,9 @@ export function resolveWorkshopAudioIntent(
   if (resolved) {
     const isExternal = resolved.providerId !== PROCEDURAL_PROVIDER_ID && resolved.protocol !== "procedural-wav";
     return {
-      providerId: resolved.providerId,
-      model: resolved.modelId,
+      // An offline Auto result is only a display hint. Main must reevaluate Auto
+      // if capabilities changed after the Workbench last loaded its settings.
+      ...(isExternal ? { providerId: resolved.providerId, model: resolved.modelId } : {}),
       providerName: isExternal ? resolved.providerName : "内置音频",
       isExternal,
       isUnavailable: false,
@@ -237,6 +231,13 @@ export interface HandleAiAudioOptions {
     readonly originExternalProvider: string;
     readonly originExternalOperationId: string;
   };
+}
+
+async function builtinPreviewOperationId(projectSessionId: string, originOperationId: string): Promise<string> {
+  // Correlates the selected original task through the existing Main IPC operation ID.
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(originOperationId));
+  return `builtin-preview-${projectSessionId}-` +
+    Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export type AudioRegenSourceMeta = {
@@ -1019,7 +1020,9 @@ export function createMediaTasksAndAiGenController(
 
   function workshopRequest(scope: keyof typeof localState.requestSeq, sessionId: string | undefined): () => boolean {
     const sequence = ++localState.requestSeq[scope];
-    return () => localState.requestSeq[scope] === sequence && projectState.snapshot?.projectSessionId === sessionId;
+    const projectId = projectState.snapshot?.project.projectId;
+    return () => !projectState.projectSwitching && localState.requestSeq[scope] === sequence &&
+      projectState.snapshot?.projectSessionId === sessionId && projectState.snapshot?.project.projectId === projectId;
   }
 
   function mediaOperationStorageKey(projectId: string, kind: MediaOperationKind): string {
@@ -1089,9 +1092,11 @@ export function createMediaTasksAndAiGenController(
     }
     return visibleTasks.filter((task) => !(
       task.status === "ready" &&
-      task.operationId === (task.kind === "model3d"
-        ? localState.ai3dLastPreview?.operationId
-        : localState.aiAudioLastPreview?.operationId)
+      (task.kind === "model3d"
+        ? task.operationId === localState.ai3dLastPreview?.operationId
+        : task.operationId === localState.aiAudioLastPreview?.operationId ||
+          (localState.builtinAudioPreview?.projectSessionId === projectState.snapshot?.projectSessionId &&
+            task.operationId === localState.builtinAudioPreview?.item.operationId))
     ));
   }
 
@@ -1105,11 +1110,15 @@ export function createMediaTasksAndAiGenController(
     projectId: string,
     entry: Omit<PersistedMediaTask, "createdAt" | "updatedAt">,
   ): void {
+    const tasks = readProjectMediaTasks(projectId);
+    const old = tasks.find((task) => task.kind === entry.kind && task.operationId === entry.operationId);
+    if (entry.kind !== "model3d" && (old?.status === "ready" || old?.status === "completed") &&
+        (entry.status === "pending" || entry.status === "failed")) return;
     const notice = localState.mediaNotices.get(entry.kind);
     const reconciled = entry.status === "pending" && notice?.operationId === entry.operationId
       ? { ...entry, status: notice.outcome === "completed" ? "ready" as const : "failed" as const }
       : entry;
-    const next = upsertMediaTask(readProjectMediaTasks(projectId), reconciled);
+    const next = upsertMediaTask(tasks, reconciled);
     writeMediaTaskQueue(window.localStorage, projectId, next);
     renderMediaTaskStrips();
   }
@@ -1136,6 +1145,9 @@ export function createMediaTasksAndAiGenController(
       container.classList.add("hidden");
       return;
     }
+    const projectSessionId = projectState.snapshot?.projectSessionId;
+    const isCurrent = () => !projectState.projectSwitching && projectState.snapshot?.projectSessionId === projectSessionId &&
+      projectState.snapshot?.project.projectId === projectId;
     container.classList.remove("hidden");
     const kindWord = kindGroup === "model3d" ? "3D 模型" : "音频";
     for (const task of tasks) {
@@ -1179,7 +1191,7 @@ export function createMediaTasksAndAiGenController(
         checkBtn.className = "quiet-btn studio3d-task-btn";
         checkBtn.textContent = "查看进度";
         checkBtn.disabled = busy;
-        checkBtn.addEventListener("click", () => onRecover(task));
+        checkBtn.addEventListener("click", () => { if (isCurrent()) onRecover(task); });
         actions.appendChild(checkBtn);
         row.append(info, actions);
       } else if (task.status === "ready") {
@@ -1203,7 +1215,7 @@ export function createMediaTasksAndAiGenController(
         importBtn.className = "primary-btn studio3d-task-btn";
         importBtn.textContent = "放入项目";
         importBtn.disabled = busy;
-        importBtn.addEventListener("click", () => onRecover(task));
+        importBtn.addEventListener("click", () => { if (isCurrent()) onRecover(task); });
 
         const dismissBtn = document.createElement("button");
         dismissBtn.type = "button";
@@ -1224,7 +1236,9 @@ export function createMediaTasksAndAiGenController(
 
         const text = document.createElement("span");
         text.className = "studio3d-task-title";
-        text.textContent = isConcurrencyBusy
+        text.textContent = kindGroup === "audio" && task.detail
+          ? sanitizeWorkshopAudioText(task.detail)
+          : isConcurrencyBusy
           ? (cleanLabel ? `${kindWord}「${cleanLabel}」排队通道已满，请稍后重试` : `${kindWord}排队通道已满，请稍后重试`)
           : (cleanLabel ? `${kindWord}「${cleanLabel}」生成未完成` : `${kindWord}生成未完成`);
         if (task.detail) {
@@ -1241,9 +1255,11 @@ export function createMediaTasksAndAiGenController(
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "outline-btn studio3d-task-btn";
-        retryBtn.textContent = "重新检查";
+        retryBtn.textContent = kindGroup === "audio" && task.detail?.includes("任务状态暂无法确认")
+          ? "查看原任务结果"
+          : "重新检查";
         retryBtn.disabled = busy;
-        retryBtn.addEventListener("click", () => onRecover(task));
+        retryBtn.addEventListener("click", () => { if (isCurrent()) onRecover(task); });
 
         const clearBtn = document.createElement("button");
         clearBtn.type = "button";
@@ -1254,6 +1270,37 @@ export function createMediaTasksAndAiGenController(
 
         actions.append(retryBtn, clearBtn);
         row.append(info, actions);
+      }
+
+      if (task.kind !== "model3d" && task.status === "failed" && task.detail?.includes("暂不可用")) {
+        const settingsBtn = document.createElement("button");
+        settingsBtn.type = "button";
+        settingsBtn.className = "outline-btn studio3d-task-btn";
+        settingsBtn.textContent = "检查服务商连接";
+        settingsBtn.addEventListener("click", () => {
+          if (isCurrent()) void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
+        });
+        row.appendChild(settingsBtn);
+      }
+      if (task.kind !== "model3d" && (task.status === "failed" || task.status === "pending") &&
+          task.providerLabel && !task.providerLabel.startsWith("内置")) {
+        const kind = task.kind;
+        const previewBtn = document.createElement("button");
+        previewBtn.type = "button";
+        previewBtn.className = "quiet-btn studio3d-task-btn";
+        previewBtn.textContent = kind === "music" ? "试用内置音乐" : "试用内置音效";
+        previewBtn.disabled = busy;
+        previewBtn.addEventListener("click", () => {
+          if (!isCurrent()) return;
+          dom.aiAudioKindSelect.value = kind;
+          void handleAiAudio(false, task.label, {
+            forceBuiltinPreview: {
+              originExternalProvider: task.audioSettings?.providerId ?? task.providerLabel!,
+              originExternalOperationId: task.operationId,
+            },
+          });
+        });
+        row.appendChild(previewBtn);
       }
 
       container.appendChild(row);
@@ -1359,6 +1406,8 @@ export function createMediaTasksAndAiGenController(
   }): void {
     const banner = ensureAiAudioIntentBanner();
     if (!banner) return;
+    const projectSessionId = projectState.snapshot?.projectSessionId;
+    const isCurrent = () => !projectState.projectSwitching && projectState.snapshot?.projectSessionId === projectSessionId;
     banner.replaceChildren();
     banner.classList.remove("hidden");
     banner.dataset.audioIntentOutcome = params.outcome;
@@ -1380,6 +1429,7 @@ export function createMediaTasksAndAiGenController(
     settingsBtn.dataset.audioNoticeAction = "check-provider";
     settingsBtn.textContent = "检查服务商连接";
     settingsBtn.addEventListener("click", () => {
+      if (!isCurrent()) return;
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "audio" });
     });
     actions.appendChild(settingsBtn);
@@ -1391,6 +1441,7 @@ export function createMediaTasksAndAiGenController(
       checkTaskBtn.dataset.audioNoticeAction = "check-original-task";
       checkTaskBtn.textContent = "查看原任务结果";
       checkTaskBtn.addEventListener("click", () => {
+        if (!isCurrent()) return;
         dom.aiAudioKindSelect.value = params.kind;
         dom.aiAudioOperationId.value = params.operationId;
         void handleAiAudio(true, params.taskLabel);
@@ -1406,6 +1457,7 @@ export function createMediaTasksAndAiGenController(
       previewBtn.dataset.audioNoticeAction = "try-builtin-preview";
       previewBtn.textContent = `试用内置${capLabel}`;
       previewBtn.addEventListener("click", () => {
+        if (!isCurrent()) return;
         dom.aiAudioKindSelect.value = params.kind;
         void handleAiAudio(false, params.taskLabel, {
           forceBuiltinPreview: {
@@ -1429,7 +1481,7 @@ export function createMediaTasksAndAiGenController(
     const status = notice?.operationId === operationId && result.outcome === "pending" ? notice : result;
     const element = kind === "model3d" ? dom.ai3dStatusHint : dom.aiAudioStatusHint;
     if (kind !== "model3d" && status.outcome !== "completed") {
-      const caps = context.settings.getEffectiveMediaCapabilities();
+      const caps = context.settings?.getEffectiveMediaCapabilities();
       const providerId = "provider" in status && typeof status.provider === "string" ? status.provider : undefined;
       const providerName = resolveWorkshopAudioProviderName(providerId, caps);
       const copy = formatWorkshopAudioNoticeCopy({
@@ -1460,6 +1512,7 @@ export function createMediaTasksAndAiGenController(
       : mediaOperationStatus(status);
   }
 
+  const audioNoticeVersions = new Map<string, number>();
   function handleMediaJobReadyNotice(notice: WorkbenchMediaJobReadyNotice): void {
     const snap = projectState.snapshot;
     if (
@@ -1470,6 +1523,8 @@ export function createMediaTasksAndAiGenController(
     ) {
       return;
     }
+    if ((notice.kind === "sfx" || notice.kind === "music") &&
+        !acceptAudioJobReadyNotice(audioNoticeVersions, notice)) return;
     const regeneration = audioRegenResumes.get(localState);
     if (notice.operationId === regeneration?.operationId && notice.kind === regeneration.kind) {
       void regeneration.resume();
@@ -1478,21 +1533,27 @@ export function createMediaTasksAndAiGenController(
     if (notice.kind === "model3d" || notice.kind === "sfx" || notice.kind === "music") {
       const normalizedOutput = notice.outputPath ? normalizeWorkshopRelPath(notice.outputPath) : "";
       const input = notice.kind === "model3d" ? dom.ai3dOperationId : dom.aiAudioOperationId;
-      if (input.value.trim() === notice.operationId) localState.mediaNotices.set(notice.kind, notice);
 
       const nextStatus = notice.outcome === "completed" ? "ready" : "failed";
       const existingTask = readProjectMediaTasks(snap.project.projectId).find(
         (t) => t.operationId === notice.operationId && t.kind === notice.kind,
       );
+      if (notice.kind !== "model3d" && nextStatus === "failed" &&
+          (existingTask?.status === "ready" || existingTask?.status === "completed")) return;
+      if (input.value.trim() === notice.operationId && (notice.kind === "model3d" || notice.kind === aiAudioKind())) {
+        localState.mediaNotices.set(notice.kind, notice);
+      }
       const fallbackLabel =
         notice.kind === "model3d" ? "新 3D 模型" : notice.kind === "music" ? "新背景音乐" : "新游戏音效";
       const audioNoticeCopy =
         notice.kind === "sfx" || notice.kind === "music"
-          ? formatWorkshopAudioNoticeCopy({
+          ? notice.outcome === "completed" && existingTask?.providerLabel?.startsWith("内置试听")
+            ? existingTask.providerLabel
+            : formatWorkshopAudioNoticeCopy({
               kind: notice.kind,
               outcome: notice.outcome,
               providerId: notice.provider,
-              providerName: resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities()),
+              providerName: resolveWorkshopAudioProviderName(notice.provider, context.settings?.getEffectiveMediaCapabilities()),
             })
           : undefined;
       recordMediaTask(snap.project.projectId, {
@@ -1501,7 +1562,11 @@ export function createMediaTasksAndAiGenController(
         label: existingTask?.label ?? fallbackLabel,
         status: nextStatus,
         ...(normalizedOutput ? { outputPath: normalizedOutput } : {}),
-        ...(notice.kind !== "model3d" ? { providerLabel: resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities()) } : {}),
+        ...(notice.kind !== "model3d" ? {
+          providerLabel: existingTask?.providerLabel?.startsWith("内置试听")
+            ? existingTask.providerLabel
+            : resolveWorkshopAudioProviderName(notice.provider, context.settings?.getEffectiveMediaCapabilities()),
+        } : {}),
         ...(audioNoticeCopy
           ? { detail: audioNoticeCopy }
           : notice.errorMessage
@@ -1519,18 +1584,6 @@ export function createMediaTasksAndAiGenController(
               : "新音频已生成好，点击「放入项目」即可试听",
             3200,
           );
-        });
-      } else if (notice.kind === "sfx" || notice.kind === "music") {
-        const providerName = resolveWorkshopAudioProviderName(notice.provider, context.settings.getEffectiveMediaCapabilities());
-        renderAiAudioIntentBanner({
-          kind: notice.kind,
-          operationId: notice.operationId,
-          outcome: notice.outcome === "unknown_outcome" ? "unknown_outcome" : "failed",
-          providerId: notice.provider,
-          providerName,
-          message: audioNoticeCopy!,
-          taskLabel: existingTask?.label ?? fallbackLabel,
-          canOfferBuiltinPreview: notice.provider !== PROCEDURAL_PROVIDER_ID,
         });
       }
     }
@@ -1551,6 +1604,8 @@ export function createMediaTasksAndAiGenController(
     const snap = projectState.snapshot;
     if (!snap || projectState.projectSwitching || localState.aiAudioBusy) return;
     const kind = aiAudioKind();
+    const projectId = snap.project.projectId;
+    const projectSessionId = snap.projectSessionId;
     const generate = kind === "music" ? desktop.generateMusicAsset : desktop.generateSfxAsset;
     const recover = desktop.resumeMediaOperation;
     if ((resume && !recover) || (!resume && !generate)) {
@@ -1558,36 +1613,50 @@ export function createMediaTasksAndAiGenController(
       return;
     }
     const forcePreview = !resume ? opts?.forceBuiltinPreview : undefined;
-    const prompt = dom.aiAudioPromptInput.value.trim() || (forcePreview ? (taskLabelOverride?.trim() || (kind === "music" ? "游戏背景音乐试听" : "游戏音效试听")) : "");
+    const originSettings = forcePreview
+      ? readProjectMediaTasks(projectId).find((task) => task.kind === kind && task.operationId === forcePreview.originExternalOperationId)?.audioSettings
+      : undefined;
+    const prompt = originSettings?.prompt ?? (dom.aiAudioPromptInput.value.trim() ||
+      (forcePreview ? (taskLabelOverride?.trim() || (kind === "music" ? "游戏背景音乐试听" : "游戏音效试听")) : ""));
     if (!resume && !prompt) {
       shell.showToast("请先输入音效或音乐提示词");
       return;
     }
     const duration = dom.aiAudioDurationInput;
-    const durationSec = duration.value === "" ? (kind === "music" ? 10 : 2.5) : duration.valueAsNumber;
-    if (!resume && (!Number.isFinite(durationSec) || durationSec < Number(duration.min) || durationSec > Number(duration.max))) {
-      shell.showToast(`时长须为 ${duration.min}–${duration.max} 秒`);
+    const durationSec = originSettings?.durationSec ?? (forcePreview || duration.value === "" ? (kind === "music" ? 10 : 2.5) : duration.valueAsNumber);
+    const minDuration = kind === "music" ? 3 : 0.5;
+    const maxDuration = kind === "music" ? 180 : 30;
+    if (!resume && (!Number.isFinite(durationSec) || durationSec < minDuration || durationSec > maxDuration)) {
+      shell.showToast(`时长须为 ${minDuration}–${maxDuration} 秒`);
       return;
     }
-    // Separate built-in preview ALWAYS allocates a brand-new operation ID so the original external task is preserved intact.
-    const rawOperationId = resume
-      ? dom.aiAudioOperationId.value
-      : allocateFreshAudioOperationId(forcePreview?.originExternalOperationId ?? dom.aiAudioOperationId.value);
+    const isCurrent = workshopRequest("audio", projectSessionId);
+    let rawOperationId: string;
+    try {
+      rawOperationId = resume
+        ? dom.aiAudioOperationId.value
+        : forcePreview
+          ? await builtinPreviewOperationId(projectSessionId, forcePreview.originExternalOperationId)
+          : allocateFreshAudioOperationId(dom.aiAudioOperationId.value);
+    } catch {
+      if (isCurrent()) shell.showToast("无法创建内置试听任务，请重试。");
+      return;
+    }
+    if (!isCurrent()) return;
     const id = MediaOperationIdSchema.safeParse(rawOperationId);
     if (!id.success) {
       shell.showToast("请输入有效的音频任务 ID");
       return;
     }
-    const projectId = snap.project.projectId;
-    const projectSessionId = snap.projectSessionId;
-    const isCurrent = workshopRequest("audio", projectSessionId);
     const operationId = id.data;
+    const priorTask = readProjectMediaTasks(projectId).find((task) => task.kind === kind && task.operationId === operationId);
+    const shouldRecover = resume || (forcePreview && priorTask && priorTask.status !== "failed" && !!recover);
     const regeneration = audioRegenResumes.get(localState);
     if (resume && operationId === regeneration?.operationId && kind === regeneration.kind) {
       await regeneration.resume();
       return;
     }
-    const caps = context.settings.getEffectiveMediaCapabilities();
+    const caps = context.settings?.getEffectiveMediaCapabilities();
     const intent = forcePreview
       ? {
           providerId: PROCEDURAL_PROVIDER_ID,
@@ -1601,12 +1670,13 @@ export function createMediaTasksAndAiGenController(
       ? resolveWorkshopAudioProviderName(forcePreview.originExternalProvider, caps)
       : undefined;
     const taskLabel = taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效");
-    const audioSettings: AudioGenerationSettings | undefined = resume
-      ? readProjectMediaTasks(projectId).find((task) => task.kind === kind && task.operationId === operationId)?.audioSettings
+    const loop = originSettings?.loop ?? dom.aiAudioLoopCheck.checked;
+    const audioSettings: AudioGenerationSettings | undefined = shouldRecover
+      ? priorTask?.audioSettings
       : {
           prompt,
           durationSec,
-          loop: dom.aiAudioLoopCheck.checked,
+          loop,
           ...(intent.providerId ? { providerId: intent.providerId } : {}),
           ...(intent.model ? { model: intent.model } : {}),
         };
@@ -1624,7 +1694,9 @@ export function createMediaTasksAndAiGenController(
       kind,
       label: forcePreview ? `${taskLabel}（内置试听）` : taskLabel,
       status: "pending",
-      providerLabel: intent.providerName,
+      providerLabel: originExternalProviderName
+        ? `内置试听 · 原 ${originExternalProviderName} 任务未完成`
+        : intent.providerName,
       ...(audioSettings ? { audioSettings } : {}),
     });
     const capLabel = kind === "music" ? "音乐" : "音效";
@@ -1636,9 +1708,8 @@ export function createMediaTasksAndAiGenController(
           ? "正在生成 AI 背景音乐…"
           : "正在生成 AI 音效…";
     try {
-      const loop = dom.aiAudioLoopCheck.checked;
       const session = { projectId, projectSessionId };
-      const recovered = resume ? await recover!({ ...session, kind, operationId, waitSeconds: 0 }) : undefined;
+      const recovered = shouldRecover ? await recover!({ ...session, kind, operationId, waitSeconds: 0 }) : undefined;
       const res = (recovered
         ? (recovered.kind === kind ? recovered.result : null)
         : await generate!({
@@ -1647,13 +1718,18 @@ export function createMediaTasksAndAiGenController(
             prompt,
             durationSec,
             loop,
-            waitSeconds: 0,
+            waitSeconds: forcePreview ? 5 : 0,
             ...(intent.providerId ? { providerId: intent.providerId } : {}),
             ...(intent.model ? { model: intent.model } : {}),
             ...(kind === "music" ? { instrumental: loop } : {}),
             ...(forcePreview ? { retainForAdoption: true } : {}),
           })) as ExtendedAudioOutcome | null;
       if (!isCurrent() || !res) return;
+      const readyNotice = localState.mediaNotices.get(kind);
+      if (res.outcome === "pending" && readyNotice?.operationId === operationId) {
+        showPendingMediaStatus(kind, operationId, readyNotice);
+        return;
+      }
       const resolvedProviderId = res.provider || intent.providerId;
       const resolvedModel = res.model || intent.model;
       const resolvedProviderName = resolveWorkshopAudioProviderName(resolvedProviderId, caps);
@@ -1681,6 +1757,10 @@ export function createMediaTasksAndAiGenController(
           detail: noticeCopy,
           ...(original ? { audioSettings: original } : {}),
         });
+        if (forcePreview) {
+          dom.aiAudioStatusHint.textContent = noticeCopy;
+          return;
+        }
         showPendingMediaStatus(kind, operationId, {
           ...res,
           ...(resolvedProviderId ? { provider: resolvedProviderId } : {}),
@@ -1696,13 +1776,17 @@ export function createMediaTasksAndAiGenController(
       dom.aiAudioPreviewAudio.src = aiAudioDataUrl;
       dom.aiAudioPreviewAudio.classList.remove("hidden");
       const isBuiltinResult = res.provider === PROCEDURAL_PROVIDER_ID || res.provenance?.actualSource === "built-in";
+      const preview = isBuiltinResult && (Boolean(forcePreview) || res.provenance?.state === "fallback_preview");
+      const originProvider = res.provenance?.originExternalProvider ?? forcePreview?.originExternalProvider;
+      const originOperation = res.provenance?.originExternalOperationId ?? forcePreview?.originExternalOperationId;
+      const originProviderName = originExternalProviderName ?? (originProvider ? resolveWorkshopAudioProviderName(originProvider, caps) : undefined);
       const badgeLabel = isBuiltinResult
-        ? forcePreview || res.provenance?.state === "fallback_preview"
-          ? `内置试听 · 原 ${originExternalProviderName ?? resolveWorkshopAudioProviderName(res.provenance?.originExternalProvider, caps)} 任务未完成`
+        ? preview && originProviderName
+          ? `内置试听 · 原 ${originProviderName} 任务未完成`
           : "内置音频"
         : `${resolvedProviderName} · 已生成`;
       const budget = res.budget ? ` · ${res.budget.kb.toFixed(1)} KB (${res.budget.budgetStatus})` : "";
-      const aiAudioMetaText = `${badgeLabel} · ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
+      const aiAudioMetaText = `${badgeLabel} · ${sanitizeWorkshopAudioText(res.model)} · ${res.durationSec.toFixed(1)}s${budget}`;
       dom.aiAudioPreviewMeta.textContent = aiAudioMetaText;
       dom.aiAudioPreviewBox.classList.remove("hidden");
       dom.aiAudioStatusHint.textContent = formatWorkshopAudioNoticeCopy({
@@ -1712,7 +1796,7 @@ export function createMediaTasksAndAiGenController(
         providerName: resolvedProviderName,
         model: res.model,
         durationSec: res.durationSec,
-        ...(originExternalProviderName ? { originExternalProviderName } : {}),
+        ...(originProviderName ? { originExternalProviderName: originProviderName } : {}),
       });
       const provenance: AudioStageProvenance = {
         capability: kind,
@@ -1721,19 +1805,15 @@ export function createMediaTasksAndAiGenController(
         actualProviderName: resolvedProviderName,
         actualModel: res.model,
         actualSource: isBuiltinResult ? "built-in" : "external",
-        state: isBuiltinResult && (forcePreview || res.provenance?.state === "fallback_preview")
-          ? "fallback_preview"
-          : "verified",
+        state: preview ? "fallback_preview" : "verified",
         ...(res.reasonCode ? { reasonCode: res.reasonCode } : {}),
         badgeLabel,
-        ...(forcePreview ? {
-          originExternalProvider: forcePreview.originExternalProvider,
-          ...(originExternalProviderName ? { originExternalProviderName } : {}),
-          originExternalOperationId: forcePreview.originExternalOperationId,
-        } : {}),
+        ...(originProvider ? { originExternalProvider: originProvider } : {}),
+        ...(originProviderName ? { originExternalProviderName: originProviderName } : {}),
+        ...(originOperation ? { originExternalOperationId: originOperation } : {}),
       };
       const aiAudioStageItem: AudioStageItem = {
-        key: forcePreview ? `mem:ai-audio-preview:${operationId}` : "mem:ai-audio",
+        key: preview ? `mem:ai-audio-preview:${operationId}` : "mem:ai-audio",
         title: (taskLabel.slice(0, 24) || (kind === "music" ? "AI 背景音乐" : "AI 音效")),
         operationId,
         dataUrl: aiAudioDataUrl,
@@ -1749,7 +1829,8 @@ export function createMediaTasksAndAiGenController(
         sourceKind: "ai-audio",
         kind,
       });
-      localState.aiAudioLastPreview = aiAudioStageItem;
+      if (preview) localState.builtinAudioPreview = { projectSessionId, item: aiAudioStageItem };
+      else localState.aiAudioLastPreview = aiAudioStageItem;
       void callbacks.loadAudioIntoWaveformStage(aiAudioStageItem, { autoPlay: false, fallbackAudioEl: dom.aiAudioPreviewAudio });
       recordMediaTask(projectId, {
         operationId,

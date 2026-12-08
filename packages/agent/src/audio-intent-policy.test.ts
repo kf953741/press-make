@@ -186,7 +186,7 @@ describe("Item 68 · Explicit Audio Intent Policy & Zero Silent Procedural Fallb
         expect(disabledDecision.reasonCode).toBe("provider_disabled");
       }
 
-      // 4. Stale/custom configured model survives capability filtering (NEVER silently degrades to procedural)
+      // The configured value remains visible even when the model is no longer in the catalog.
       const staleSettings = withElevenLabsConfigured({
         defaultSfx: true,
         sfxModel: "eleven_deprecated_model_v0",
@@ -196,19 +196,19 @@ describe("Item 68 · Explicit Audio Intent Policy & Zero Silent Procedural Fallb
         configuredProviders: ["elevenlabs"],
       });
       expect(staleCaps.configuredDefaults.sfx?.modelId).toBe("eleven_deprecated_model_v0");
-      expect(staleCaps.resolvedDefaults.sfx?.providerId).toBe("elevenlabs");
+      expect(staleCaps.resolvedDefaults.sfx).toBeNull();
       const staleDecision = resolveAudioIntentPolicy({
         capability: "sfx",
         settings: staleSettings,
         capabilities: staleCaps,
         caller: "workbench",
       });
-      expect(staleDecision.allowed).toBe(true);
-      if (staleDecision.allowed) {
-        expect(staleDecision.provider.id).toBe("elevenlabs");
-        expect(staleDecision.modelId).toBe("eleven_deprecated_model_v0");
-        expect(staleDecision.source).toBe("external");
-      }
+      expect(staleDecision).toMatchObject({
+        allowed: false,
+        requestedProvider: "elevenlabs",
+        requestedModel: "eleven_deprecated_model_v0",
+        reasonCode: "model_invalid",
+      });
 
       // Disconnected + stale model still retains configuredDefaults and blocks (never procedural)
       const staleDisconnectedCaps = resolveMediaCapabilitiesStatus({
@@ -622,9 +622,28 @@ describe("Item 68 · Explicit Audio Intent Policy & Zero Silent Procedural Fallb
           bytes: realExternalBytes,
           expectedProjectId: "proj-a",
           expectedCapability: "sfx",
-          playbackCue: { source: "asset", assetSha256: realSha },
+          expectedAssetPath: "assets/audio/heavy-hit.wav",
+          playbackCue: {
+            source: "asset", assetSha256: realSha, assetPath: "assets/audio/heavy-hit.wav",
+            loaded: true, unlocked: true, assetPlayCount: 1,
+          },
         }),
       ).toEqual({ ok: true, actualSha256: realSha, reasons: [] });
+
+      const wrongPlayback = verifyExternalAudioTruth({
+        receipt: validReceipt,
+        bytes: realExternalBytes,
+        expectedOperationId: "a-different-revision-operation",
+        expectedAssetPath: "assets/audio/heavy-hit.wav",
+        playbackCue: {
+          source: "asset", assetPath: "assets/audio/procedural-heavy-hit.wav",
+          loaded: true, unlocked: true, assetPlayCount: 0, fallbackPlayCount: 1,
+        },
+      });
+      expect(wrongPlayback.reasons).toEqual(expect.arrayContaining([
+        "operation_mismatch", "playback_sha256_mismatch", "playback_path_mismatch",
+        "playback_not_observed", "playback_used_fallback",
+      ]));
 
       // Procedural WAV disguised with external filename/title fails digest & provenance
       const disguisedCheck = verifyExternalAudioTruth({

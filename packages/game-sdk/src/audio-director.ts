@@ -114,8 +114,11 @@ export interface AudioDirectorCueProvenance {
   readonly label: string;
   readonly source: AudioDirectorCueSource;
   readonly assetPath?: string;
+  readonly assetSha256?: string;
   readonly loaded: boolean;
   readonly unlocked: boolean;
+  readonly assetPlayCount: number;
+  readonly fallbackPlayCount: number;
   readonly fallbackReason?: string;
   readonly warningMessage?: string;
 }
@@ -123,7 +126,7 @@ export interface AudioDirectorCueProvenance {
 export interface AudioDirectorPlaybackFallbackEvent {
   readonly cueId: string;
   readonly label: string;
-  readonly source: "fallback";
+  readonly source: "fallback" | "blocked";
   readonly assetPath?: string;
   readonly fallbackReason: string;
   readonly warningMessage: string;
@@ -157,6 +160,7 @@ export interface AudioDirectorOptions {
   random?: () => number;
   fetch?: AudioFetchLike;
   cueLabels?: Readonly<Record<string, string>>;
+  cueAssetDigests?: Readonly<Record<string, string>>;
   onPlaybackFallback?: (event: AudioDirectorPlaybackFallbackEvent) => void;
 }
 
@@ -332,26 +336,51 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
   const cueLabels = options.cueLabels ?? {};
   const fallbackListeners = new Set<(event: AudioDirectorPlaybackFallbackEvent) => void>();
   if (options.onPlaybackFallback) fallbackListeners.add(options.onPlaybackFallback);
-  const cueMeta = new Map<string, { assetPath?: string; loaded: boolean; failedReason?: string; lastSource?: AudioDirectorCueSource; warningMessage?: string }>();
+  interface CueAsset {
+    assetPath?: string;
+    assetSha256?: string;
+  }
+  interface CuePlayback {
+    asset?: CueAsset;
+    bus?: AudioBusId;
+    lastSource?: AudioDirectorCueSource;
+    failedReason?: string;
+    warningMessage?: string;
+    scheduledAt?: number;
+    assetPlayCount: number;
+    fallbackPlayCount: number;
+  }
+  const cueMeta = new Map<string, CuePlayback>();
+  const loading = new Map<string, symbol>();
+  const assetsByBuffer = new WeakMap<AudioBufferLike, CueAsset>();
   const fallbackWarnings: AudioDirectorPlaybackFallbackEvent[] = [];
 
-  const labelForCue = (id: string): string => cueLabels[id]?.trim() || id;
-  const emitFallback = (cueId: string, fallbackReason: string, assetPath?: string) => {
+  const labelForCue = (id: string): string => (Object.hasOwn(cueLabels, id) ? cueLabels[id]?.trim() : undefined) || id;
+  const cueRecord = (id: string): CuePlayback => {
+    const existing = cueMeta.get(id);
+    if (existing) return existing;
+    const created = { assetPlayCount: 0, fallbackPlayCount: 0 };
+    cueMeta.set(id, created);
+    return created;
+  };
+  const emitFallback = (
+    cueId: string, fallbackReason: string, source: AudioDirectorPlaybackFallbackEvent["source"], assetPath?: string,
+  ) => {
     const label = labelForCue(cueId);
-    const warningMessage = `本局的「${label}」音效读取失败，暂用内置音效。`;
-    const prev = cueMeta.get(cueId) ?? { loaded: false };
-    cueMeta.set(cueId, {
-      ...prev,
-      ...(assetPath ? { assetPath } : {}),
-      failedReason: fallbackReason,
-      lastSource: "fallback",
-      warningMessage,
-    });
+    const meta = cueRecord(cueId);
+    const warningMessage = source === "fallback"
+      ? `本局的「${label}」音效读取失败，暂用内置音效。`
+      : `本局的「${label}」音频读取失败。`;
+    meta.failedReason = fallbackReason;
+    meta.warningMessage = warningMessage;
+    if (fallbackWarnings.some((event) =>
+      event.cueId === cueId && event.assetPath === assetPath && event.source === source && event.fallbackReason === fallbackReason,
+    )) return;
     const event: AudioDirectorPlaybackFallbackEvent = {
       cueId,
       label,
-      source: "fallback",
-      ...(assetPath ?? prev.assetPath ? { assetPath: assetPath ?? prev.assetPath } : {}),
+      source,
+      ...(assetPath ? { assetPath } : {}),
       fallbackReason,
       warningMessage,
       loaded: clips.has(cueId),
@@ -363,7 +392,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       try {
         listener(event);
       } catch {
-        // Ignore callback errors
+        // A caller hook must not interrupt audio playback.
       }
     }
   };
@@ -639,6 +668,26 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     }
   };
 
+  const playSynth = (cue: SynthCueId, intensity: number, opts: SynthCueOptions, id: string) => {
+    if (!isSynthCue(cue)) throw new Error(`Unknown synth cue: ${String(cue)}`);
+    const g = ensureGraph();
+    if (!g) return null;
+    const k = clamp(finiteOr(intensity, 0.5), 0, 1);
+    const bus = opts.bus !== undefined && isBus(opts.bus) ? opts.bus : cue === "confirm" ? "ui" : "sfx";
+    const rate = jitterRate(clamp(finiteOr(opts.pitchJitter, 0.4), 0, 12));
+    const handle = startVoice(g, `synth:${cue}`, bus, finiteOr(opts.gainDb, 0), synthRecipe(g, cue, k, rate));
+    if (handle) synthCueCount++;
+    const meta = cueRecord(id);
+    meta.bus = bus;
+    if (muted) meta.lastSource = "muted";
+    else if (handle && unlocked && g.ctx.state === "running") {
+      meta.lastSource = "fallback";
+      meta.failedReason ??= "synth_fallback";
+      meta.fallbackPlayCount++;
+    } else meta.lastSource = "blocked";
+    return handle;
+  };
+
   const api: AudioDirector = {
     get available() {
       return ensureGraph() !== null;
@@ -698,44 +747,73 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
         loop: opts.loop === true,
         lastIndex: -1,
       });
-      const prev = cueMeta.get(key);
-      cueMeta.set(key, { ...(prev ?? {}), loaded: true });
+      cueRecord(key);
     },
 
     async loadUrl(id, url, opts) {
       const key = String(id).trim();
-      const prev = cueMeta.get(key);
-      cueMeta.set(key, { ...(prev ?? {}), assetPath: url, loaded: clips.has(key) });
-      const g = ensureGraph();
-      if (!g) {
-        emitFallback(key, "audio_unavailable", url);
-        return false;
+      if (!key || disposed) return false;
+      const version = Symbol();
+      loading.set(key, version);
+      const assetPath = /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url) ? undefined : url.split(/[?#]/, 1)[0];
+      const bus = opts?.bus ?? "sfx";
+      const meta = cueRecord(key);
+      if (!clips.has(key)) {
+        meta.bus = bus;
+        meta.asset = assetPath ? { assetPath } : {};
+        delete meta.lastSource;
+        delete meta.failedReason;
+        delete meta.warningMessage;
       }
-      const fetcher = options.fetch ?? (globalThis as { fetch?: AudioFetchLike }).fetch;
-      if (typeof fetcher !== "function") {
-        emitFallback(key, "fetch_unavailable", url);
-        return false;
-      }
-      try {
-        const res = await fetcher(url);
-        if (!res.ok) {
-          emitFallback(key, "asset_fetch_failed", url);
-          return false;
+      const isCurrent = () => !disposed && loading.get(key) === version;
+      const rejectLoad = (reason: string): false => {
+        if (isCurrent()) {
+          const fallback = (bus === "sfx" || bus === "ui") && reason !== "audio_unavailable";
+          if (!clips.has(key)) meta.lastSource = fallback ? "fallback" : "blocked";
+          emitFallback(key, reason, fallback ? "fallback" : "blocked", assetPath);
         }
-        const raw = await res.arrayBuffer();
-        if (raw.byteLength === 0) {
-          emitFallback(key, "asset_empty", url);
-          return false;
+        return false;
+      };
+      const g = ensureGraph();
+      const fetcher = options.fetch ?? (globalThis as { fetch?: AudioFetchLike }).fetch;
+      try {
+        if (!g) return rejectLoad("audio_unavailable");
+        if (!fetcher) return rejectLoad("fetch_unavailable");
+        let raw: ArrayBuffer;
+        try {
+          const res = await fetcher(url);
+          if (!res.ok || !isCurrent()) return rejectLoad("asset_fetch_failed");
+          raw = await res.arrayBuffer();
+        } catch {
+          return rejectLoad("asset_fetch_failed");
+        }
+        if (!isCurrent()) return false;
+        if (raw.byteLength === 0) return rejectLoad("asset_empty");
+
+        const digest = await globalThis.crypto?.subtle?.digest("SHA-256", raw).catch(() => undefined);
+        if (!isCurrent()) return false;
+        const assetSha256 = digest
+          ? Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
+          : undefined;
+        const expectedDigest = options.cueAssetDigests?.[key];
+        if (typeof expectedDigest === "string" && expectedDigest.trim().toLowerCase() !== assetSha256) {
+          return rejectLoad("asset_digest_mismatch");
         }
         const decoded = await g.ctx.decodeAudioData(raw);
-        if (disposed) return false;
+        if (!isCurrent()) return false;
+        if (!(decoded.duration > 0) || !Number.isFinite(decoded.duration)) return rejectLoad("asset_decode_failed");
         api.registerBuffer(key, decoded, opts);
-        const cur = cueMeta.get(key);
-        cueMeta.set(key, { ...(cur ?? {}), assetPath: url, loaded: true });
+        const asset = { ...(assetPath ? { assetPath } : {}), ...(assetSha256 ? { assetSha256 } : {}) };
+        assetsByBuffer.set(decoded, asset);
+        if (meta.lastSource !== "asset") meta.asset = asset;
+        meta.bus = bus;
+        delete meta.failedReason;
+        delete meta.warningMessage;
         return true;
       } catch {
-        emitFallback(key, "asset_decode_failed", url);
-        return false;
+        return rejectLoad("asset_decode_failed");
+      } finally {
+        if (loading.get(key) === version) loading.delete(key);
       }
     },
 
@@ -745,29 +823,32 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
 
     play(id, opts = {}) {
       const clip = clips.get(id);
-      if (!clip) {
-        if (isSynthCue(id)) {
-          const handle = api.playSynthCue(id, 0.6, {
-            ...(opts.bus !== undefined ? { bus: opts.bus } : {}),
-            ...(opts.gainDb !== undefined ? { gainDb: opts.gainDb } : {}),
-            ...(opts.pitchJitter !== undefined ? { pitchJitter: opts.pitchJitter } : {}),
-          });
-          if (handle) {
-            const meta = cueMeta.get(id);
-            emitFallback(id, meta?.failedReason ?? "asset_not_loaded", meta?.assetPath);
-          }
-          return handle;
+      const meta = cueRecord(id);
+      const g = clip ? ensureGraph() : graph;
+      const canPlay = unlocked && g?.ctx.state === "running";
+      const fallback = (bus: AudioBusId) => {
+        const cue = isSynthCue(id) ? id : bus === "ui" ? "confirm" : "hit";
+        const reason = meta.failedReason ?? "asset_not_loaded";
+        const handle = playSynth(cue, 0.6, {
+          bus,
+          ...(opts.gainDb !== undefined ? { gainDb: opts.gainDb } : {}),
+          ...(opts.pitchJitter !== undefined ? { pitchJitter: opts.pitchJitter } : {}),
+        }, id);
+        if (handle && canPlay && !muted) {
+          emitFallback(id, reason, "fallback", meta.asset?.assetPath);
         }
+        return handle;
+      };
+      if (!clip) {
+        const bus = opts.bus ?? meta.bus ?? (id === "confirm" ? "ui" : "sfx");
+        if (isSynthCue(id) || (meta.failedReason && (bus === "sfx" || bus === "ui"))) return fallback(bus);
+        meta.lastSource = muted ? "muted" : "blocked";
         return null;
       }
-      const g = ensureGraph();
-      if (!g) return null;
-      const meta = cueMeta.get(id);
-      cueMeta.set(id, {
-        ...(meta ?? {}),
-        loaded: true,
-        lastSource: muted ? "muted" : (unlocked && g.ctx.state === "running") ? "asset" : "blocked",
-      });
+      if (!g) {
+        meta.lastSource = muted ? "muted" : "blocked";
+        return null;
+      }
       const bus = opts.bus !== undefined && isBus(opts.bus) ? opts.bus : clip.bus;
       let index = 0;
       if (clip.buffers.length > 1) {
@@ -783,7 +864,8 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       const jitter = clamp(finiteOr(opts.pitchJitter, clip.pitchJitter ?? defaultJitter), 0, 12);
       const rate = clamp(finiteOr(opts.playbackRate, 1), 0.0625, 16) * jitterRate(jitter);
       const loop = opts.loop ?? clip.loop;
-      return startVoice(g, id, bus, clip.gainDb + finiteOr(opts.gainDb, 0), (out, t) => {
+      const delay = Math.max(0, finiteOr(opts.delaySec, 0));
+      const handle = startVoice(g, id, bus, clip.gainDb + finiteOr(opts.gainDb, 0), (out, t) => {
         const src = g.ctx.createBufferSource();
         src.buffer = buffer;
         src.loop = loop;
@@ -791,26 +873,30 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
         src.connect(out);
         src.start(t);
         return { sources: [src], durationSec: loop ? Infinity : buffer.duration / rate };
-      }, finiteOr(opts.delaySec, 0));
+      }, delay);
+      meta.bus = bus;
+      if (handle && canPlay && !muted) {
+        meta.lastSource = "asset";
+        meta.scheduledAt = now(g) + delay;
+        const asset = assetsByBuffer.get(buffer);
+        if (asset) meta.asset = asset;
+        else delete meta.asset;
+        delete meta.failedReason;
+        delete meta.warningMessage;
+        meta.assetPlayCount++;
+      } else {
+        meta.lastSource = muted ? "muted" : "blocked";
+        if (!handle && canPlay && !muted) {
+          meta.failedReason = "buffer_play_failed";
+          if (bus === "sfx" || bus === "ui") return fallback(bus);
+          emitFallback(id, meta.failedReason, "blocked", meta.asset?.assetPath);
+        }
+      }
+      return handle;
     },
 
     playSynthCue(cue, intensity = 0.5, opts = {}) {
-      if (!isSynthCue(cue)) throw new Error(`Unknown synth cue: ${String(cue)}`);
-      const g = ensureGraph();
-      if (!g) return null;
-      const k = clamp(finiteOr(intensity, 0.5), 0, 1);
-      const bus = opts.bus !== undefined && isBus(opts.bus) ? opts.bus : cue === "confirm" ? "ui" : "sfx";
-      const rate = jitterRate(clamp(finiteOr(opts.pitchJitter, 0.4), 0, 12));
-      const handle = startVoice(g, `synth:${cue}`, bus, finiteOr(opts.gainDb, 0), synthRecipe(g, cue, k, rate));
-      if (handle) synthCueCount++;
-      const existing = cueMeta.get(cue);
-      cueMeta.set(cue, {
-        ...(existing ?? {}),
-        loaded: existing?.loaded ?? false,
-        lastSource: muted ? "muted" : (unlocked && g.ctx.state === "running") ? "fallback" : "blocked",
-        failedReason: existing?.failedReason ?? "synth_fallback",
-      });
-      return handle;
+      return playSynth(cue, intensity, opts, cue);
     },
 
     duckMusic(dbDrop = 8, holdSec = 0.25, releaseSec = 0.4) {
@@ -906,37 +992,33 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     getAudioProvenanceSnapshot() {
       const g = graph;
       const isUnlocked = unlocked && g?.ctx.state === "running";
-      const cues: Record<string, AudioDirectorCueProvenance> = {};
-      const ids = new Set<string>([...clips.keys(), ...cueMeta.keys()]);
-      for (const id of ids) {
-        const meta = cueMeta.get(id);
+      const cues: Record<string, AudioDirectorCueProvenance> = Object.create(null);
+      for (const [id, meta] of cueMeta) {
         const loaded = clips.has(id);
-        let source: AudioDirectorCueSource;
-        let fallbackReason = meta?.failedReason;
-        if (muted) {
+        let source: AudioDirectorCueSource = "blocked";
+        let fallbackReason = meta.failedReason;
+        if (muted || meta.lastSource === "muted") {
           source = "muted";
           fallbackReason = "muted";
-        } else if (meta?.lastSource === "fallback" || meta?.failedReason) {
+        } else if (meta.lastSource === "fallback" && (isUnlocked || meta.fallbackPlayCount === 0)) {
           source = "fallback";
-        } else if (!isUnlocked) {
-          source = "blocked";
-          fallbackReason = "autoplay_blocked";
-        } else if (loaded) {
+        } else if (isUnlocked && loaded && meta.lastSource === "asset" && now(g) >= (meta.scheduledAt ?? 0)) {
           source = "asset";
           fallbackReason = undefined;
         } else {
-          source = "fallback";
-          fallbackReason = "asset_not_loaded";
+          fallbackReason ??= !isUnlocked ? "autoplay_blocked" : loaded ? "asset_not_played" : "asset_not_loaded";
         }
         cues[id] = {
           cueId: id,
           label: labelForCue(id),
           source,
-          ...(meta?.assetPath ? { assetPath: meta.assetPath } : {}),
+          ...(meta.asset ?? {}),
           loaded,
           unlocked: Boolean(isUnlocked),
+          assetPlayCount: meta.assetPlayCount,
+          fallbackPlayCount: meta.fallbackPlayCount,
           ...(fallbackReason ? { fallbackReason } : {}),
-          ...(meta?.warningMessage && source === "fallback" ? { warningMessage: meta.warningMessage } : {}),
+          ...(meta.warningMessage && source !== "asset" ? { warningMessage: meta.warningMessage } : {}),
         };
       }
       return {
@@ -964,6 +1046,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       graph = null;
       clips.clear();
       cueMeta.clear();
+      loading.clear();
       fallbackWarnings.length = 0;
       fallbackListeners.clear();
       noiseBuffer = null;

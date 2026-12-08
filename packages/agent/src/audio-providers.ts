@@ -13,6 +13,7 @@ import { isLoopbackBaseUrl } from "./provider-registry.js";
 import {
   classifyAudioHttpStatus,
   redactAudioDiagnostics,
+  resolveAudioResponseMime,
   tagAudioProviderError,
 } from "./audio-intent-policy.js";
 
@@ -26,6 +27,7 @@ import {
   normalizeAudioBaseUrl,
   readBoundedAudioBody,
   requestAudioHttp,
+  validateAudioUrl,
 } from "./audio-network.js";
 import {
   decodeAudioBase64,
@@ -141,6 +143,12 @@ function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): Abor
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
+function invalidAudioPayload(message: string, apiKey?: string): Error {
+  return tagAudioProviderError(makeRedactedError(message, apiKey), {
+    reasonCode: "invalid_payload", confirmedNotExecuted: false,
+  });
+}
+
 function inspectAudioPayload(bytes: Buffer, operation: string, apiKey?: string): DecodedAudioPayload {
   if (bytes.byteLength === 0) {
     throw tagAudioProviderError(
@@ -195,11 +203,16 @@ async function downloadBoundedAudio(params: {
 
   for (let redirects = 0; ; redirects++) {
     try {
+      validateAudioUrl(currentUrl, loopbackOrigin);
+    } catch (error) {
+      // This validator emits fixed diagnostics without including the URL.
+      throw makeRedactedError((error as Error).message, apiKey);
+    }
+    try {
       // Provider credentials are intentionally absent on artifact requests.
       response = await requestAudioHttp(currentUrl, { method: "GET", signal }, loopbackOrigin, fetchOverride);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw makeRedactedError(operation + " failed to download audio: " + msg, apiKey, err);
+      throw makeRedactedError(operation + (signal.aborted ? " audio download timed out" : " failed to download audio"), apiKey, err);
     }
     if (response.redirected) {
       cancelAudioBody(response);
@@ -235,12 +248,12 @@ async function downloadBoundedAudio(params: {
     );
   }
 
-  const contentType = response.headers.get("content-type") ?? "";
-  if (/^\s*(?:text\/|application\/(?:xhtml\+xml|json|xml|javascript)|image\/|video\/)/i.test(contentType)) {
+  const mime = resolveAudioResponseMime(response.headers.get("content-type"));
+  if (!mime || mime === "json") {
     cancelAudioBody(response);
     throw tagAudioProviderError(
       makeRedactedError(
-        `${operation} download URL returned non-audio content-type "${contentType.trim()}"`,
+        `${operation} download URL returned non-audio content-type`,
         apiKey,
       ),
       { reasonCode: "invalid_payload", confirmedNotExecuted: false },
@@ -261,49 +274,11 @@ async function downloadBoundedAudio(params: {
       confirmedNotExecuted: false,
     });
   }
-  return inspectAudioPayload(bytes, operation, apiKey);
-}
-
-function extractErrorDetail(rawBody: string, parsed: unknown, apiKey?: string): string {
-  const secrets = apiKey ? [apiKey] : [];
-  const safe = (text: string) => redactAudioDiagnostics(text.trim(), secrets).slice(0, 400);
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    const rec = parsed as Record<string, unknown>;
-    const baseResp = rec.base_resp;
-    if (baseResp && typeof baseResp === "object" && !Array.isArray(baseResp)) {
-      const statusMsg = (baseResp as Record<string, unknown>).status_msg;
-      if (typeof statusMsg === "string" && statusMsg.trim()) return safe(statusMsg);
-    }
-    const detail = rec.detail;
-    if (typeof detail === "string" && detail.trim()) return safe(detail);
-    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      const msg = (detail as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg.trim()) return safe(msg);
-    }
-    if (Array.isArray(detail)) {
-      const parts = detail
-        .map((item) => {
-          if (typeof item === "string") return item.trim();
-          if (item && typeof item === "object") {
-            const r = item as Record<string, unknown>;
-            if (typeof r.msg === "string" && r.msg.trim()) return r.msg.trim();
-            if (typeof r.message === "string" && r.message.trim()) return r.message.trim();
-          }
-          return "";
-        })
-        .filter(Boolean);
-      if (parts.length > 0) return safe(parts.join("; "));
-    }
-    const errObj = rec.error;
-    if (errObj && typeof errObj === "object" && !Array.isArray(errObj)) {
-      const msg = (errObj as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg.trim()) return safe(msg);
-    }
-    if (typeof errObj === "string" && errObj.trim()) return safe(errObj);
-    if (typeof rec.message === "string" && rec.message.trim()) return safe(rec.message);
+  const audio = inspectAudioPayload(bytes, operation, apiKey);
+  if (mime !== "unspecified" && mime !== audio.mediaType) {
+    throw invalidAudioPayload(operation + " returned invalid audio for the declared content-type", apiKey);
   }
-  const trimmed = rawBody.trim();
-  return trimmed ? safe(trimmed) : "empty response body";
+  return audio;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -372,9 +347,8 @@ async function requestAudioProvider(params: {
     const isTimeout =
       (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
       params.signal.aborted;
-    const msg = err instanceof Error ? err.message : String(err);
     throw tagAudioProviderError(
-      makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, params.apiKey, err),
+      makeRedactedError(`${params.operation} request ${isTimeout ? "timed out" : "failed"}`, params.apiKey, err),
       { reasonCode: isTimeout ? "timeout" : "network_error", confirmedNotExecuted: false },
     );
   }
@@ -391,21 +365,9 @@ async function requestAudioProvider(params: {
   }
 
   if (!response.ok) {
-    const rawText = await readBoundedAudioBody(response, {
-      maxBytes: MAX_AUDIO_ERROR_BODY_BYTES, signal: params.signal, label: params.operation,
-    }).then((bytes) => bytes.toString("utf8"), () => "");
-    let parsed: unknown = null;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      parsed = null;
-    }
-    const detail = extractErrorDetail(rawText, parsed, params.apiKey);
+    cancelAudioBody(response);
     const classified = classifyAudioHttpStatus(response.status);
-    const message = redactAudioDiagnostics(
-      `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`,
-      params.apiKey ? [params.apiKey] : [],
-    );
+    const message = `${params.operation}: ${classified.label}`;
     const isPreExec = Boolean(
       params.body && (
         [401, 402, 403, 429].includes(response.status) ||
@@ -443,45 +405,32 @@ async function readAudioEnvelope(
   maxBytes = MAX_EXTERNAL_AUDIO_BYTES,
   maxJsonBytes = MAX_BASE64_AUDIO_JSON_BYTES,
 ): Promise<{ audio: DecodedAudioPayload } | { json: Record<string, unknown> }> {
-  const contentType = response.headers.get("content-type") ?? "";
-  if (/^\s*(?:text\/|application\/(?:xhtml\+xml|xml|javascript)|image\/|video\/)/i.test(contentType)) {
+  const mime = resolveAudioResponseMime(response.headers.get("content-type"));
+  if (!mime) {
     cancelAudioBody(response);
-    throw tagAudioProviderError(
-      makeRedactedError(operation + " returned unexpected HTML or non-audio response", apiKey),
-      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
-    );
+    throw invalidAudioPayload(operation + " returned unexpected HTML or non-audio response", apiKey);
   }
+  const mayBeJson = mime === "json" || mime === "unspecified";
   const raw = await readBoundedAudioBody(response, {
-    maxBytes, maxJsonBytes: /^audio\//i.test(contentType.trim()) ? maxBytes : maxJsonBytes, signal, label: operation,
+    maxBytes, maxJsonBytes: mayBeJson ? maxJsonBytes : maxBytes, signal, label: operation,
   });
-  if (raw.byteLength === 0) {
-    throw tagAudioProviderError(
-      makeRedactedError(operation + " returned empty response body", apiKey),
-      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
-    );
-  }
-  const audio = probeAudioAsset(raw);
+  if (raw.byteLength === 0) throw invalidAudioPayload(operation + " returned empty response body", apiKey);
+  const audio = mime === "json" ? undefined : probeAudioAsset(raw);
   if (audio) {
-    if (!(audio.durationSec > 0)) {
-      throw tagAudioProviderError(
-        makeRedactedError(operation + " returned zero duration audio payload", apiKey),
-        { reasonCode: "invalid_payload", confirmedNotExecuted: false },
-      );
+    if (!(audio.durationSec > 0) || (mime !== "unspecified" && mime !== audio.mediaType)) {
+      throw invalidAudioPayload(operation + " returned invalid audio for the declared content-type", apiKey);
     }
     return { audio };
   }
+  if (!mayBeJson) throw invalidAudioPayload(operation + " returned invalid audio bytes", apiKey);
+
   let json: Record<string, unknown> | null = null;
   try {
     json = asRecord(JSON.parse(raw.toString("utf8")));
   } catch {
-    // Gateways may omit Content-Type or return a generic binary type for valid audio.
+    // Gateways may omit Content-Type or return a generic binary type.
   }
-  if (!json) {
-    throw tagAudioProviderError(
-      makeRedactedError(operation + " returned invalid audio or JSON payload", apiKey),
-      { reasonCode: "invalid_payload", confirmedNotExecuted: false },
-    );
-  }
+  if (!json) throw invalidAudioPayload(operation + " returned invalid audio or JSON payload", apiKey);
   return { json };
 }
 
@@ -500,17 +449,18 @@ async function decodeMiniMaxResponse(params: {
   const root = envelope.json;
 
   const baseResp = asRecord(root.base_resp);
-  const statusCode = baseResp?.status_code;
-  if (statusCode !== undefined && typeof statusCode !== "number" &&
-      !(typeof statusCode === "string" && /^\d+$/.test(statusCode))) {
-    throw makeRedactedError(operation + " returned an invalid status code", apiKey);
+  const rawCode = baseResp?.status_code;
+  const statusCode = typeof rawCode === "string" && /^\d{1,6}$/.test(rawCode) ? Number(rawCode) : rawCode;
+  if (statusCode !== undefined && (typeof statusCode !== "number" || !Number.isSafeInteger(statusCode))) {
+    throw invalidAudioPayload(operation + " returned an invalid status code", apiKey);
   }
-  if (statusCode !== undefined && Number(statusCode) !== 0) {
-    const statusMsg = nonEmptyString(baseResp?.status_msg)
-      ? extractErrorDetail("", root, apiKey) : `status_code=${statusCode}`;
-    const msg = `${operation} failed (${provider}, code ${statusCode}): ${statusMsg}`;
-    if (isMiniMaxPreExecutionCode(Number(statusCode))) {
-      throw makePreExecutionError(msg, apiKey);
+  if (statusCode !== undefined && statusCode !== 0) {
+    const msg = `${operation} failed (code ${statusCode})`;
+    if (isMiniMaxPreExecutionCode(statusCode)) {
+      throw tagAudioProviderError(makePreExecutionError(msg, apiKey), {
+        reasonCode: statusCode === 1008 ? "quota_or_rate_limited" : statusCode === 2013 ? "validation_failed" : "auth_failed",
+        confirmedNotExecuted: true,
+      });
     }
     throw makeRedactedError(msg, apiKey);
   }
@@ -900,7 +850,7 @@ async function collectFalAudio(root: Record<string, unknown>, params: {
     for (let polls = 0; ; polls++) {
       const state = nonEmptyString(root.status)?.toUpperCase();
       if (state === "FAILED" || state === "CANCELLED" || state === "ERROR" || root.error || root.error_type) {
-        throw new FalAudioJobFailedError(operation + " queue job failed: " + extractErrorDetail("", root, apiKey));
+        throw new FalAudioJobFailedError(operation + " queue job failed");
       }
       if (state === "COMPLETED") {
         if (extractFalAudioCandidate(root)) break;

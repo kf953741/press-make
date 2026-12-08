@@ -177,7 +177,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       expect(err).toBeInstanceOf(AudioProviderPreExecutionError);
       const msg = (err as Error).message;
       expect(msg).not.toContain(secret);
-      expect(msg).toContain("[REDACTED_SECRET]");
+      expect(msg).toBe("MiniMax TTS failed (code 1004)");
       return true;
     });
   });
@@ -656,8 +656,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       const msg = err instanceof Error ? err.message : String(err);
       expect(msg).not.toContain(secret);
       expect(msg).not.toContain("super-secret-sig");
-      expect(msg).toContain("[REDACTED_SECRET]");
-      expect(msg).toContain("[REDACTED_SIGNED_URL]");
+      expect(msg).toBe("fal.ai SFX: upstream server error (HTTP 500)");
     }
 
     // 9. Pre-aborted AbortSignal rejects immediately without calling fetch

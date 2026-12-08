@@ -141,30 +141,7 @@ export function isGodotToolEnabled(ctx: Pick<UnifiedToolAvailability, "engineId"
  * single authoritative `DEFAULT_OPERATION_REGISTRY` (zero duplicate schema catalogs!).
  */
 export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
-  const specs = DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(ctx);
-  return specs.map((spec) => {
-    if (spec.name !== "pressmake_audio") return spec;
-    const actions = extractRegisteredActionEnum(spec);
-    if (!actions.includes("sfx") && !actions.includes("music")) return spec;
-    const props = (spec.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
-    const updatedProps = { ...props };
-    if (updatedProps.providerId) {
-      updatedProps.providerId = {
-        ...updatedProps.providerId,
-        description:
-          "Optional explicit audio provider ID. Do NOT pass \"pressmake-procedural\" to bypass a configured or unavailable external audio provider; built-in fallback requires explicit user confirmation.",
-      };
-    }
-    return {
-      ...spec,
-      description:
-        `${spec.description} Policy: never silently downgrade to procedural audio when an external audio provider is configured or fails/times out/is pending; report the failure or pending status to the user instead.`,
-      inputSchema: {
-        ...spec.inputSchema,
-        properties: updatedProps,
-      },
-    };
-  });
+  return DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(ctx);
 }
 
 function isProceduralAudioProvider(info: UnifiedAudioProviderInfo | null | undefined): boolean {
@@ -209,6 +186,7 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
     }
     if (spec.name === "pressmake_audio") {
       lines.push(`- \`pressmake_audio\`: actions = ${actionList} (requires \`outputPath\`).`);
+      lines.push("  - `providerId` 可指定服务商。外部音频不可用或任务未完成时，如实报告状态。内置试听须由用户在音频工坊明确操作。");
       const hasSfx = actions.includes("sfx");
       const hasMusic = actions.includes("music");
       const sfxInfo = ctx.audioProviders?.sfx;

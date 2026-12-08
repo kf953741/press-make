@@ -306,6 +306,23 @@ export function sanitizeRemoteJobId(
   return clean;
 }
 
+const AUDIO_MIME_TYPES = new Map<string, AudioAssetMediaType>([
+  ["audio/mpeg", "audio/mpeg"], ["audio/mp3", "audio/mpeg"],
+  ["audio/wav", "audio/wav"], ["audio/wave", "audio/wav"], ["audio/x-wav", "audio/wav"],
+  ["audio/ogg", "audio/ogg"], ["application/ogg", "audio/ogg"],
+  ["audio/flac", "audio/flac"], ["audio/x-flac", "audio/flac"],
+  ["audio/mp4", "audio/mp4"], ["audio/m4a", "audio/mp4"], ["audio/x-m4a", "audio/mp4"],
+]);
+
+export function resolveAudioResponseMime(
+  contentType: string | null,
+): AudioAssetMediaType | "json" | "unspecified" | null {
+  const mime = (contentType?.split(";", 1)[0] ?? "").trim().toLowerCase();
+  if (!mime || mime === "application/octet-stream" || mime === "binary/octet-stream") return "unspecified";
+  if (mime === "application/json" || /^application\/[\w.+-]+\+json$/.test(mime)) return "json";
+  return AUDIO_MIME_TYPES.get(mime) ?? null;
+}
+
 export function sanitizeAudioReceipt(
   receipt: AudioProvenanceReceipt,
   secrets: readonly (string | null | undefined)[] = [],
@@ -376,7 +393,7 @@ export function classifyAudioHttpStatus(status: number): {
   label: string;
 } {
   if (status === 401 || status === 403) {
-    return { reasonCode: "auth_failed", confirmedNotExecuted: true, label: `authentication failed (HTTP ${status})` };
+    return { reasonCode: "auth_failed", confirmedNotExecuted: true, label: `authentication or permission failed (HTTP ${status})` };
   }
   if (status === 402 || status === 429) {
     return { reasonCode: "quota_or_rate_limited", confirmedNotExecuted: true, label: `quota or rate limit exceeded (HTTP ${status})` };
@@ -433,7 +450,7 @@ export function classifyAudioProviderError(
   }
 
   if (
-    /empty audio|empty response|invalid binary audio|invalid audio|non-audio content-type|unexpected html|exceeds maximum allowed limit|zero duration|duration must be positive|invalid base64 audio|did not include.*audio|did not contain.*audio/i.test(
+    /empty audio|empty response|invalid binary audio|invalid audio|non-audio content-type|unexpected html|exceeds .*limit|decoded audio size|zero duration|duration must be positive|invalid base64 audio|did not include.*audio|did not contain.*audio/i.test(
       lower,
     )
   ) {
@@ -538,6 +555,10 @@ function modelsForCapability(provider: ProviderCatalogEntry, capability: AudioCa
   return capability === "sfx" ? provider.sfxModels : provider.musicModels;
 }
 
+export function isRegisteredAudioModel(provider: ProviderCatalogEntry, capability: AudioCapability, model: string): boolean {
+  return modelsForCapability(provider, capability).includes(model);
+}
+
 function defaultModelForProvider(
   provider: ProviderCatalogEntry,
   capability: AudioCapability,
@@ -591,7 +612,7 @@ export function findBrokenIntendedExternalAudioProvider(
 ): ProviderCatalogEntry | null {
   for (const provider of providers) {
     if (!isIntendedEnabledExternalAudioProvider(provider, settings, capability)) continue;
-    if (!provider.connected) return provider;
+    if (!provider.connected || modelsForCapability(provider, capability).length === 0) return provider;
   }
   return null;
 }
@@ -620,30 +641,20 @@ export function summarizeIntendedExternalAudioProvider(params: {
     if (isProceduralAudioProviderId(configured.providerId)) {
       return null;
     }
-    const provider = capabilities.providers.find((entry) => entry.id === configured.providerId);
-    const providerName = resolveAudioProviderDisplayName(configured.providerId, capabilities.providers);
-    if (!provider) {
-      return { providerId: configured.providerId, providerName, usable: false, reasonCode: "provider_not_found" };
-    }
-    const protocol = protocolForCapability(provider, capability);
-    if (!provider.capabilities.includes(capability) || !protocol) {
-      return { providerId: provider.id, providerName, usable: false, reasonCode: "capability_unsupported" };
-    }
-    if (!provider.enabled) {
-      return { providerId: provider.id, providerName, usable: false, reasonCode: "provider_disabled" };
-    }
-    if (credentialsUnreadable && provider.requiresSecret) {
-      return { providerId: provider.id, providerName, usable: false, reasonCode: "secret_store_unreadable" };
-    }
-    if (!provider.connected) {
-      return {
-        providerId: provider.id,
-        providerName,
-        usable: false,
-        reasonCode: credentialsUnreadable ? "secret_store_unreadable" : "credentials_missing",
-      };
-    }
-    return { providerId: provider.id, providerName, usable: true };
+    const decision = resolveSpecificExternalProvider({
+      capability,
+      mode: "configured_default",
+      providerId: configured.providerId,
+      requestedModelId: configured.modelId,
+      capabilities,
+      ...(credentialsUnreadable ? { credentialsUnreadable } : {}),
+    });
+    return {
+      providerId: decision.requestedProvider,
+      providerName: decision.requestedProviderName,
+      usable: decision.allowed,
+      ...(!decision.allowed ? { reasonCode: decision.reasonCode } : {}),
+    };
   }
 
   // Auto mode: check usable external providers first
@@ -712,7 +723,6 @@ function validateBoundConsent(params: {
   projectId?: string;
   sessionId?: string;
   operationId?: string;
-  externalProviderName: string;
 }): { ok: true } | { ok: false; reasonCode: "procedural_consent_required" | "procedural_consent_mismatch" } {
   const { consent, capability, projectId, sessionId, operationId } = params;
   if (
@@ -733,14 +743,10 @@ function validateBoundConsent(params: {
   }
   const expectedSession = sessionId?.trim();
   const consentSession = consent.sessionId?.trim();
-  if ((expectedSession || consentSession) && expectedSession !== consentSession) {
+  if (!expectedSession || consentSession !== expectedSession) {
     return { ok: false, reasonCode: "procedural_consent_mismatch" };
   }
-  if (capability === "procedural") {
-    if (consent.capability !== "procedural" && consent.capability !== "sfx" && consent.capability !== "music") {
-      return { ok: false, reasonCode: "procedural_consent_mismatch" };
-    }
-  } else if (consent.capability !== capability) {
+  if (consent.capability !== capability || consent.originExternalOperationId === expectedOp) {
     return { ok: false, reasonCode: "procedural_consent_mismatch" };
   }
   return { ok: true };
@@ -788,7 +794,9 @@ export function assertProceduralAudioAuthorized(
         ? params.intendedExternalProviders.music
         : capability === "sfx"
           ? params.intendedExternalProviders.sfx
-          : (params.intendedExternalProviders.sfx ?? params.intendedExternalProviders.music);
+          : [params.intendedExternalProviders.sfx, params.intendedExternalProviders.music].find(
+              (entry) => entry && !isProceduralAudioProviderId(entry.providerId),
+            );
     if (candidate && !isProceduralAudioProviderId(candidate.providerId)) {
       intendedExternal = {
         providerId: candidate.providerId,
@@ -805,7 +813,6 @@ export function assertProceduralAudioAuthorized(
       ...(params.projectId !== undefined ? { projectId: params.projectId } : {}),
       ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
       ...(params.operationId !== undefined ? { operationId: params.operationId } : {}),
-      externalProviderName: intendedExternal?.providerName ?? "外部音频服务商",
     });
     if (!check.ok) {
       const providerName = intendedExternal?.providerName ?? "外部音频服务商";
@@ -876,6 +883,7 @@ export interface ResolveAudioIntentParams {
   readonly credentialsUnreadable?: boolean;
   readonly caller?: "agent" | "workbench" | "system";
   readonly proceduralConsent?: ProceduralAudioConsent | null;
+  readonly earlierExternalIntent?: { readonly providerId: string; readonly providerName: string };
   readonly scope?: {
     readonly projectId?: string;
     readonly sessionId?: string;
@@ -914,22 +922,20 @@ function resolveSpecificExternalProvider(params: {
 
   if (!provider) return block("provider_not_found");
   const protocol = protocolForCapability(provider, capability);
-  if (!provider.capabilities.includes(capability) || !protocol) {
+  if (!provider.capabilities.includes(capability) || !protocol || isProceduralProtocol(protocol)) {
     return block("capability_unsupported");
   }
   if (!provider.enabled) {
     return block("provider_disabled");
   }
-  if (!isProceduralProtocol(protocol)) {
-    if (credentialsUnreadable && provider.requiresSecret) {
-      return block("secret_store_unreadable");
-    }
-    if (!provider.connected) {
-      return block(credentialsUnreadable ? "secret_store_unreadable" : "credentials_missing");
-    }
+  if (credentialsUnreadable && provider.requiresSecret) {
+    return block("secret_store_unreadable");
+  }
+  if (!provider.connected) {
+    return block("credentials_missing");
   }
   const modelId = defaultModelForProvider(provider, capability, requestedModelId);
-  if (!modelId) {
+  if (!isRegisteredAudioModel(provider, capability, modelId)) {
     return block("model_invalid");
   }
   return {
@@ -939,17 +945,13 @@ function resolveSpecificExternalProvider(params: {
     provider,
     modelId,
     protocol,
-    source: isProceduralProtocol(protocol) ? "built-in" : "external",
+    source: "external",
     requestedProvider: provider.id,
     requestedProviderName: provider.displayName,
     ...(requestedModelId ? { requestedModel: requestedModelId } : {}),
-    reasonCode: isProceduralProtocol(protocol) ? "ok_builtin_explicit" : "ok_external",
-    badgeLabel: isProceduralProtocol(protocol)
-      ? BUILTIN_AUDIO_LABEL_ZH
-      : formatExternalAudioVerifiedBadge(provider.displayName),
-    statusCopy: isProceduralProtocol(protocol)
-      ? formatBuiltinPreviewPendingNotice(capability)
-      : formatAudioExternalPendingNotice(provider.displayName),
+    reasonCode: "ok_external",
+    badgeLabel: formatExternalAudioVerifiedBadge(provider.displayName),
+    statusCopy: formatAudioExternalPendingNotice(provider.displayName),
   };
 }
 
@@ -977,13 +979,27 @@ function resolveBuiltinDecision(params: {
       canOfferBuiltinPreview: false,
     };
   }
-  const modelId = defaultModelForProvider(provider, capability, requestedModelId);
+  const modelId = defaultModelForProvider(provider, capability);
+  if (requestedModelId && !isRegisteredAudioModel(provider, capability, requestedModelId)) {
+    return {
+      allowed: false,
+      mode,
+      capability,
+      requestedProvider: provider.id,
+      requestedProviderName: BUILTIN_AUDIO_LABEL_ZH,
+      requestedModel: requestedModelId,
+      reasonCode: "model_invalid",
+      userNotice: `内置${audioCapabilityLabelZh(capability)}生成失败，请重试。`,
+      detail: safeDiagnosticForReason("model_invalid"),
+      canOfferBuiltinPreview: false,
+    };
+  }
   return {
     allowed: true,
     mode,
     capability,
     provider,
-    modelId,
+    modelId: requestedModelId ?? modelId,
     protocol,
     source: "built-in",
     requestedProvider: PROCEDURAL_AUDIO_PROVIDER_ID,
@@ -1022,10 +1038,27 @@ export function resolveAudioIntentPolicy(params: ResolveAudioIntentParams): Audi
   const canOfferBuiltinPreview = capabilities.providers.some(
     (entry) => isProceduralAudioProviderId(entry.id) && entry.enabled,
   );
+  const earlierExternalIntent = caller === "agent" && !proceduralConsent ? params.earlierExternalIntent : undefined;
+  const blockAgentFallback = (mode: AudioIntentResolutionMode): AudioIntentBlockedDecision | null => {
+    if (!earlierExternalIntent) return null;
+    return {
+      allowed: false,
+      mode,
+      capability,
+      requestedProvider: earlierExternalIntent.providerId,
+      requestedProviderName: earlierExternalIntent.providerName,
+      reasonCode: "procedural_consent_required",
+      userNotice: formatAudioProviderUnavailableNotice(earlierExternalIntent.providerName, capability),
+      detail: safeDiagnosticForReason("procedural_consent_required"),
+      canOfferBuiltinPreview,
+    };
+  };
 
   // Precedence 1: per-request explicit provider choice
   if (cleanProviderId) {
     if (isProceduralAudioProviderId(cleanProviderId)) {
+      const blockedFallback = blockAgentFallback("explicit_request");
+      if (blockedFallback) return blockedFallback;
       try {
         const auth = assertProceduralAudioAuthorized({
           capability,
@@ -1081,7 +1114,7 @@ export function resolveAudioIntentPolicy(params: ResolveAudioIntentParams): Audi
   if (configuredDefault) {
     const effectiveModel = cleanModelId || configuredDefault.modelId?.trim() || undefined;
     if (isProceduralAudioProviderId(configuredDefault.providerId)) {
-      return resolveBuiltinDecision({
+      return blockAgentFallback("configured_default") ?? resolveBuiltinDecision({
         capability,
         mode: "configured_default",
         ...(effectiveModel ? { requestedModelId: effectiveModel } : {}),
@@ -1107,7 +1140,8 @@ export function resolveAudioIntentPolicy(params: ResolveAudioIntentParams): Audi
   // Precedence 3: Auto mode
   const available = capabilities.availableModels[capability];
   const externalAvailable = available.filter(
-    (opt) => !isProceduralProtocol(opt.protocol) && !isProceduralAudioProviderId(opt.providerId),
+    (opt) => !isProceduralProtocol(opt.protocol) && !isProceduralAudioProviderId(opt.providerId) &&
+      (!credentialsUnreadable || !capabilities.providers.find((entry) => entry.id === opt.providerId)?.requiresSecret),
   );
 
   // 3a. If a specific external model was requested in Auto mode, honor it first.
@@ -1175,7 +1209,7 @@ export function resolveAudioIntentPolicy(params: ResolveAudioIntentParams): Audi
   }
 
   // 3e. No intended external provider exists for this capability -> visibly labeled built-in audio.
-  return resolveBuiltinDecision({
+  return blockAgentFallback("auto") ?? resolveBuiltinDecision({
     capability,
     mode: "auto",
     ...(cleanModelId ? { requestedModelId: cleanModelId } : {}),
@@ -1194,9 +1228,18 @@ export interface VerifyExternalAudioTruthParams {
   readonly bytes: Buffer | Uint8Array;
   readonly expectedProjectId?: string;
   readonly expectedCapability?: AudioCapability;
+  readonly expectedSessionId?: string;
+  readonly expectedOperationId?: string;
+  readonly expectedAssetPath?: string;
   readonly playbackCue?: {
     readonly source: "asset" | "fallback" | "muted" | "blocked";
+    readonly assetPath?: string;
+    readonly operationId?: string;
     readonly assetSha256?: string;
+    readonly loaded?: boolean;
+    readonly unlocked?: boolean;
+    readonly assetPlayCount?: number;
+    readonly fallbackPlayCount?: number;
   };
 }
 
@@ -1224,7 +1267,10 @@ export function verifyExternalAudioTruth(
     return { ok: false, actualSha256, reasons };
   }
   const receipt = params.receipt;
-  if (receipt.actualSource !== "external" || isProceduralAudioProviderId(receipt.actualProvider)) {
+  if (
+    receipt.actualSource !== "external" || receipt.reasonCode !== "ok_external" ||
+    !receipt.actualProvider || receipt.actualProvider === "none" || isProceduralAudioProviderId(receipt.actualProvider)
+  ) {
     reasons.push("not_external_provider");
   }
   if (receipt.state !== "verified") {
@@ -1236,23 +1282,39 @@ export function verifyExternalAudioTruth(
   if (params.expectedCapability && receipt.capability !== params.expectedCapability) {
     reasons.push("capability_mismatch");
   }
+  if (params.expectedSessionId && receipt.sessionId !== params.expectedSessionId) {
+    reasons.push("session_mismatch");
+  }
+  if (params.expectedOperationId && receipt.operationId !== params.expectedOperationId) {
+    reasons.push("operation_mismatch");
+  }
   if (!receipt.artifactSha256 || receipt.artifactSha256.toLowerCase() !== actualSha256.toLowerCase()) {
     reasons.push("artifact_sha256_mismatch");
   }
   const probed = buf.byteLength > 0 ? probeAudioAsset(buf) : undefined;
   if (!probed || !(probed.durationSec > 0)) {
     reasons.push("invalid_or_empty_audio_bytes");
+  } else if (receipt.format && receipt.format !== probed.mediaType) {
+    reasons.push("artifact_format_mismatch");
   }
+  if (params.expectedAssetPath && !params.playbackCue) reasons.push("missing_playback_cue");
   if (params.playbackCue) {
     if (params.playbackCue.source !== "asset") {
       reasons.push(`playback_source_${params.playbackCue.source}`);
     }
-    if (
-      params.playbackCue.assetSha256 &&
-      params.playbackCue.assetSha256.toLowerCase() !== actualSha256.toLowerCase()
-    ) {
+    if (params.playbackCue.assetSha256?.toLowerCase() !== actualSha256) {
       reasons.push("playback_sha256_mismatch");
     }
+    if (params.expectedAssetPath && params.playbackCue.assetPath !== params.expectedAssetPath) {
+      reasons.push("playback_path_mismatch");
+    }
+    if (params.playbackCue.operationId && params.playbackCue.operationId !== receipt.operationId) {
+      reasons.push("playback_operation_mismatch");
+    }
+    if (!params.playbackCue.loaded || !params.playbackCue.unlocked || !(Number(params.playbackCue.assetPlayCount) > 0)) {
+      reasons.push("playback_not_observed");
+    }
+    if (Number(params.playbackCue.fallbackPlayCount) > 0) reasons.push("playback_used_fallback");
   }
   return { ok: reasons.length === 0, actualSha256, reasons };
 }

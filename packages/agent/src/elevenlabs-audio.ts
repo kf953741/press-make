@@ -17,6 +17,7 @@ import { isLoopbackBaseUrl } from "./provider-registry.js";
 import {
   classifyAudioHttpStatus,
   redactAudioDiagnostics,
+  resolveAudioResponseMime,
   tagAudioProviderError,
   type AudioIntentReasonCode,
 } from "./audio-intent-policy.js";
@@ -195,51 +196,6 @@ function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: 
   return { apiKey, headers };
 }
 
-function extractElevenLabsErrorDetail(rawBody: string, parsed: unknown, apiKey: string): string {
-  const safe = (text: string) => redactAudioDiagnostics(text.trim(), [apiKey]).slice(0, 400);
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    const rec = parsed as Record<string, unknown>;
-    const detail = rec.detail;
-    if (typeof detail === "string" && detail.trim()) {
-      return safe(detail);
-    }
-    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      const msg = (detail as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg.trim()) return safe(msg);
-    }
-    if (Array.isArray(detail)) {
-      const parts = detail
-        .map((item) => {
-          if (typeof item === "string") return item.trim();
-          if (item && typeof item === "object") {
-            const r = item as Record<string, unknown>;
-            if (typeof r.msg === "string" && r.msg.trim()) return r.msg.trim();
-            if (typeof r.message === "string" && r.message.trim()) return r.message.trim();
-          }
-          return "";
-        })
-        .filter(Boolean);
-      if (parts.length > 0) return safe(parts.join("; "));
-    }
-    const errObj = rec.error;
-    if (errObj && typeof errObj === "object" && !Array.isArray(errObj)) {
-      const msg = (errObj as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg.trim()) return safe(msg);
-    }
-    if (typeof errObj === "string" && errObj.trim()) {
-      return safe(errObj);
-    }
-    if (typeof rec.message === "string" && rec.message.trim()) {
-      return safe(rec.message);
-    }
-  }
-  const trimmed = rawBody.trim();
-  return trimmed ? safe(trimmed) : "empty response body";
-}
-
-const DISALLOWED_AUDIO_MIME_RE =
-  /^\s*(?:text\/|application\/(?:json|xml|xhtml\+xml|javascript|html)|image\/|video\/)/i;
-
 async function requestElevenLabsAudio(params: {
   operation: string;
   provider: string;
@@ -286,8 +242,7 @@ async function requestElevenLabsAudio(params: {
     const isTimeout =
       (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
       signal.aborted;
-    const msg = err instanceof Error ? err.message : String(err);
-    throw makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, apiKey, err, {
+    throw makeRedactedError(`${params.operation} request ${isTimeout ? "timed out" : "failed"}`, apiKey, err, {
       reasonCode: isTimeout ? "timeout" : "network_error",
       confirmedNotExecuted: false,
     });
@@ -303,20 +258,9 @@ async function requestElevenLabsAudio(params: {
     );
   }
   if (!response.ok) {
-    const rawText = await readBoundedAudioBody(response, { maxBytes: 64 * 1024, signal, label: params.operation })
-      .then((bytes) => bytes.toString("utf8"), () => "");
-    let parsed: unknown = null;
-    try {
-      parsed = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      parsed = null;
-    }
-    const detail = extractElevenLabsErrorDetail(rawText, parsed, apiKey);
+    cancelAudioBody(response);
     const classified = classifyAudioHttpStatus(response.status);
-    const message = redactAudioDiagnostics(
-      `${params.operation} failed (${params.provider}, HTTP ${response.status}): ${detail}`,
-      [apiKey],
-    );
+    const message = `${params.operation}: ${classified.label}`;
     if (classified.confirmedNotExecuted) {
       throw makePreExecutionError(message, apiKey, classified.reasonCode, response.status);
     }
@@ -327,11 +271,11 @@ async function requestElevenLabsAudio(params: {
     });
   }
 
-  const contentType = (response.headers.get("content-type") ?? "").trim();
-  if (contentType && DISALLOWED_AUDIO_MIME_RE.test(contentType)) {
+  const mime = resolveAudioResponseMime(response.headers.get("content-type"));
+  if (!mime || mime === "json") {
     cancelAudioBody(response);
     throw makeRedactedError(
-      `${params.operation} (${params.provider}) returned invalid binary audio payload (expected audio/*, got content-type="${contentType}")`,
+      `${params.operation} returned invalid binary audio payload (non-audio content-type)`,
       apiKey,
       undefined,
       { reasonCode: "invalid_payload", confirmedNotExecuted: false },
@@ -362,7 +306,7 @@ async function requestElevenLabsAudio(params: {
       ? true
       : info.mediaType === "audio/mpeg" || info.mediaType === "audio/wav"
     : false;
-  if (info && formatAllowed && Number.isFinite(info.durationSec) && info.durationSec > 0) {
+  if (info && formatAllowed && (mime === "unspecified" || mime === info.mediaType) && Number.isFinite(info.durationSec) && info.durationSec > 0) {
     return {
       bytesBase64: audioBytes.toString("base64"),
       mediaType: info.mediaType,
@@ -371,9 +315,8 @@ async function requestElevenLabsAudio(params: {
     };
   }
 
-  const safeContentType = contentType || "unknown";
   throw makeRedactedError(
-    `${params.operation} (${params.provider}) returned invalid binary audio payload (expected MP3, WAV, Ogg, FLAC, or M4A with positive duration, got content-type="${safeContentType}")`,
+    `${params.operation} returned invalid binary audio payload (expected MP3, WAV, Ogg, FLAC, or M4A with matching MIME and positive duration)`,
     apiKey,
     undefined,
     { reasonCode: "invalid_payload", confirmedNotExecuted: false },

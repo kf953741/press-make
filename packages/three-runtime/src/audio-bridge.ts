@@ -152,7 +152,9 @@ export type ThreeAudioFallbackReason =
   | "asset_fetch_failed"
   | "asset_decode_failed"
   | "asset_empty"
+  | "asset_digest_mismatch"
   | "asset_not_loaded"
+  | "asset_not_played"
   | "asset_unconfigured"
   | "buffer_play_failed"
   | "autoplay_blocked"
@@ -165,6 +167,7 @@ export interface ThreeAudioCueProvenance {
   readonly source: ThreeAudioCuePlaybackSource;
   readonly assetPath?: string;
   readonly assetSha256?: string;
+  readonly operationId?: string;
   readonly loaded: boolean;
   readonly unlocked: boolean;
   readonly fallbackReason?: ThreeAudioFallbackReason;
@@ -181,6 +184,7 @@ export interface ThreeAudioPlaybackFallbackEvent {
   readonly source: "fallback" | "blocked" | "muted";
   readonly assetPath?: string;
   readonly assetSha256?: string;
+  readonly operationId?: string;
   readonly fallbackReason: ThreeAudioFallbackReason;
   readonly warningMessage: string;
   readonly loaded: boolean;
@@ -219,6 +223,8 @@ export interface ThreeAudioBridgeOptions {
   readonly cueLabels?: Readonly<Record<string, string>>;
   /** Optional expected manifest SHA-256 digests per cue ID (including `"bgm"`). */
   readonly cueAssetDigests?: Readonly<Record<string, string>>;
+  /** Optional generation operation IDs alongside the accepted manifest paths/digests. */
+  readonly cueOperationIds?: Readonly<Record<string, string>>;
   /** Optional expected SHA-256 digest for the BGM asset. */
   readonly bgmAssetSha256?: string;
   /** Optional listener invoked immediately whenever runtime audio fails to decode or falls back to synth. */
@@ -407,6 +413,7 @@ async function decodeAudioAsset(
   url: string,
   signal: AbortSignal,
   fetcher?: ThreeAudioBridgeFetcher,
+  expectedSha256?: string,
 ): Promise<{ buffer: AudioBuffer; sha256: string }> {
   signal.throwIfAborted();
   let res: ArrayBuffer | { readonly ok: boolean; readonly status?: number; arrayBuffer(): Promise<ArrayBuffer> };
@@ -429,9 +436,19 @@ async function decodeAudioAsset(
   }
   signal.throwIfAborted();
   if (raw.byteLength === 0) throw new AudioDecodeStageError("asset_empty", "Empty audio asset");
-  const sha256 = sha256HexBytes(raw);
+  const nativeDigest = await globalThis.crypto?.subtle?.digest("SHA-256", raw).catch(() => undefined);
+  signal.throwIfAborted();
+  const sha256 = nativeDigest
+    ? Array.from(new Uint8Array(nativeDigest), (byte) => byte.toString(16).padStart(2, "0")).join("")
+    : sha256HexBytes(raw);
+  if (expectedSha256 && sha256 !== expectedSha256.trim().toLowerCase()) {
+    throw new AudioDecodeStageError("asset_digest_mismatch", "Audio asset SHA-256 mismatch");
+  }
   try {
     const buffer = await untilAborted(decodeAudioBuffer(audio, raw), signal);
+    if (!(buffer.duration > 0) || !Number.isFinite(buffer.duration)) {
+      throw new AudioDecodeStageError("asset_decode_failed", "Decoded audio buffer is empty");
+    }
     return { buffer, sha256 };
   } catch (err) {
     if (signal.aborted) throw err;
@@ -468,6 +485,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   const initialSeed = options.seed ?? 0x3da0d10;
   const rng = createFastRng(initialSeed);
   let bgmUrl = options.bgmUrl?.trim() || null;
+  let manifestBgmPath = bgmUrl;
   const sfxEntries: ReadonlyArray<readonly [string, string]> = options.sfxUrls
     ? Object.entries(options.sfxUrls)
         .filter(([k, v]) => k.trim().length > 0 && typeof v === "string" && v.trim().length > 0)
@@ -524,6 +542,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     readonly kind: "sfx" | "bgm";
     assetPath?: string;
     assetSha256?: string;
+    operationId?: string;
     loaded: boolean;
     loadErrorReason?: ThreeAudioFallbackReason;
     lastOutcome?: ThreeAudioCuePlaybackSource;
@@ -545,35 +564,38 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   const cueProvenanceMap = new Map<string, MutableCueProvenance>();
 
   function resolveCueLabel(cueId: string): string {
-    return cueLabels[cueId]?.trim() || DEFAULT_AUDIO_CUE_LABELS[cueId] || cueId;
+    const label = Object.hasOwn(cueLabels, cueId) ? cueLabels[cueId]?.trim() : undefined;
+    return label || (Object.hasOwn(DEFAULT_AUDIO_CUE_LABELS, cueId) ? DEFAULT_AUDIO_CUE_LABELS[cueId]! : cueId);
   }
+
+  const cueKey = (cueId: string, kind: "sfx" | "bgm"): string =>
+    kind === "sfx" && (cueId === "bgm" || cueId.startsWith("sfx:")) ? `sfx:${cueId}` : cueId;
+  const evidencePath = (url: string | undefined): string | undefined =>
+    url && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url) ? url.split(/[?#]/, 1)[0] : undefined;
 
   function getOrCreateCueProvenance(
     cueId: string,
     kind: "sfx" | "bgm",
     assetPath?: string,
   ): MutableCueProvenance {
-    const existing = cueProvenanceMap.get(cueId);
-    if (existing) {
-      if (assetPath !== undefined) existing.assetPath = assetPath;
-      return existing;
-    }
-    const configuredDigest =
-      kind === "bgm"
-        ? (options.bgmAssetSha256?.trim() || cueAssetDigests.bgm?.trim() || undefined)
-        : cueAssetDigests[cueId]?.trim() || undefined;
+    const key = cueKey(cueId, kind);
+    const existing = cueProvenanceMap.get(key);
+    if (existing && (assetPath === undefined || evidencePath(assetPath) === existing.assetPath)) return existing;
+    const bound = kind !== "bgm" || assetPath === manifestBgmPath;
+    const operationId = bound ? options.cueOperationIds?.[cueId] : undefined;
+    const safePath = evidencePath(assetPath);
     const created: MutableCueProvenance = {
       cueId,
       label: resolveCueLabel(cueId),
       kind,
-      ...(assetPath ? { assetPath } : {}),
-      ...(configuredDigest ? { assetSha256: configuredDigest.toLowerCase() } : {}),
+      ...(safePath ? { assetPath: safePath } : {}),
+      ...(typeof operationId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(operationId) ? { operationId } : {}),
       loaded: false,
       playCount: 0,
       assetPlayCount: 0,
       fallbackPlayCount: 0,
     };
-    cueProvenanceMap.set(cueId, created);
+    cueProvenanceMap.set(key, created);
     return created;
   }
 
@@ -593,10 +615,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     reason: ThreeAudioFallbackReason,
     source: "fallback" | "blocked" | "muted" = "fallback",
   ): void {
-    const warningMessage = formatThreeAudioPlaybackFallbackWarning(record.label);
+    const warningMessage = record.kind === "bgm" && source === "blocked"
+      ? `本局的「${record.label}」音乐读取失败。`
+      : formatThreeAudioPlaybackFallbackWarning(record.label);
     record.fallbackReason = reason;
     record.warningMessage = warningMessage;
-    const dedupeKey = `${record.cueId}::${source}::${reason}`;
+    const dedupeKey = JSON.stringify([record.kind, record.cueId, record.assetPath, source, reason]);
+    if (emittedWarningKeys.has(dedupeKey)) return;
     const event: ThreeAudioPlaybackFallbackEvent = {
       cueId: record.cueId,
       label: record.label,
@@ -604,16 +629,18 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       source,
       ...(record.assetPath ? { assetPath: record.assetPath } : {}),
       ...(record.assetSha256 ? { assetSha256: record.assetSha256 } : {}),
+      ...(record.operationId ? { operationId: record.operationId } : {}),
       fallbackReason: reason,
       warningMessage,
       loaded: record.loaded,
       unlocked: isAudioUnlockedNow(),
       timestampMs: Date.now(),
     };
-    if (!emittedWarningKeys.has(dedupeKey)) {
-      emittedWarningKeys.add(dedupeKey);
-      fallbackWarnings.push(event);
-      if (fallbackWarnings.length > 64) fallbackWarnings.shift();
+    emittedWarningKeys.add(dedupeKey);
+    fallbackWarnings.push(event);
+    if (fallbackWarnings.length > 64) {
+      const oldest = fallbackWarnings.shift()!;
+      emittedWarningKeys.delete(JSON.stringify([oldest.kind, oldest.cueId, oldest.assetPath, oldest.source, oldest.fallbackReason]));
     }
     for (const listener of fallbackListeners) {
       try {
@@ -830,6 +857,11 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       return true;
     } catch {
       stopBgmSource();
+      if (bgmUrl) {
+        const record = getOrCreateCueProvenance("bgm", "bgm", bgmUrl);
+        record.lastOutcome = "blocked";
+        emitPlaybackFallback(record, "buffer_play_failed", "blocked");
+      }
       return false;
     }
   }
@@ -876,7 +908,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const bgmRec = getOrCreateCueProvenance("bgm", "bgm", url);
     const promise = (async () => {
       try {
-        const decoded = await decodeAudioAsset(audio, url, controller.signal, options.fetcher);
+        const expectedSha = url === manifestBgmPath ? options.bgmAssetSha256 ?? cueAssetDigests.bgm : undefined;
+        const decoded = await decodeAudioAsset(audio, url, controller.signal, options.fetcher, expectedSha);
         if (controller.signal.aborted || disposed || isContextClosed(audio)) return;
         bgmBuffer = decoded.buffer;
         bgmRec.loaded = true;
@@ -890,8 +923,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
             err instanceof AudioDecodeStageError ? err.reason : "asset_decode_failed";
           bgmRec.loaded = false;
           bgmRec.loadErrorReason = reason;
-          bgmRec.lastOutcome = "fallback";
-          emitPlaybackFallback(bgmRec, reason, "fallback");
+          bgmRec.lastOutcome = "blocked";
+          emitPlaybackFallback(bgmRec, reason, "blocked");
         }
       } finally {
         if (!controller.signal.aborted) bgmLoad = null;
@@ -908,7 +941,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const rec = getOrCreateCueProvenance(cueId, "sfx", url);
     const p = (async () => {
       try {
-        const decoded = await decodeAudioAsset(audio, url, sfxLoadController.signal, options.fetcher);
+        const digest = Object.hasOwn(cueAssetDigests, cueId) ? cueAssetDigests[cueId] : undefined;
+        const decoded = await decodeAudioAsset(audio, url, sfxLoadController.signal, options.fetcher, digest);
         if (disposed || isContextClosed(audio)) return;
         sfxBuffers.set(cueId, decoded.buffer);
         rec.loaded = true;
@@ -1226,11 +1260,12 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const rec = getOrCreateCueProvenance(normalizedCue, "sfx", sfxUrlMap.get(normalizedCue));
 
     const volumeScale = clamp(finiteOr(opts.volume, 1.0), 0, 2.0);
-    if (muted || !wantsAudio || volumeScale === 0) {
-      if (muted) {
-        rec.lastOutcome = "muted";
-        rec.fallbackReason = "muted";
-      }
+    if (muted || volumeScale === 0 || masterVolume === 0 || sfxVolume === 0) {
+      rec.lastOutcome = "muted";
+      rec.fallbackReason = "muted";
+      return false;
+    }
+    if (!wantsAudio) {
       return false;
     }
 
@@ -1334,6 +1369,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       }
     }
 
+    rec.lastOutcome = "blocked";
+    rec.fallbackReason = fallbackReason;
     return false;
   }
 
@@ -1354,10 +1391,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         bgmLoad = null;
         bgmBuffer = null;
         bgmUrl = nextUrl;
-        const bgmRec = getOrCreateCueProvenance("bgm", "bgm", nextUrl);
-        bgmRec.loaded = false;
-        delete bgmRec.assetSha256;
-        delete bgmRec.loadErrorReason;
+        manifestBgmPath ??= nextUrl;
+        cueProvenanceMap.delete("bgm");
+        getOrCreateCueProvenance("bgm", "bgm", nextUrl);
       }
       bgmFailed = false;
       return startBgm(opts);
@@ -1505,40 +1541,39 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     getAudioProvenanceSnapshot(): ThreeAudioProvenanceSnapshot {
       const audio = ctx;
       const unlocked = isAudioUnlockedNow();
+      const assetUnlocked = !disposed && wantsAudio && audio?.state === "running";
       const contextState: AudioContextState | "unavailable" =
         audio?.state ?? readFallbackTelemetry()?.audioContextState ?? "unavailable";
-      const cues: Record<string, ThreeAudioCueProvenance> = {};
-      for (const [cueId, rec] of cueProvenanceMap.entries()) {
-        const loaded = rec.kind === "bgm" ? bgmBuffer !== null : sfxBuffers.has(cueId);
-        let source: ThreeAudioCuePlaybackSource;
+      const cues: Record<string, ThreeAudioCueProvenance> = Object.create(null);
+      for (const [key, rec] of cueProvenanceMap) {
+        const music = rec.kind === "bgm";
+        const loaded = music ? bgmBuffer !== null : sfxBuffers.has(rec.cueId);
+        const cueUnlocked = rec.lastOutcome === "fallback" ? unlocked : assetUnlocked;
+        let source: ThreeAudioCuePlaybackSource = "blocked";
         let fallbackReason: ThreeAudioFallbackReason | undefined = rec.fallbackReason ?? rec.loadErrorReason;
-        if (muted) {
+        if (muted || masterVolume === 0 || (music ? bgmVolume === 0 : sfxVolume === 0) || rec.lastOutcome === "muted") {
           source = "muted";
           fallbackReason = "muted";
-        } else if (rec.loadErrorReason || rec.fallbackPlayCount > 0 || rec.lastOutcome === "fallback") {
+        } else if (rec.lastOutcome === "fallback" && (unlocked || rec.loadErrorReason)) {
           source = "fallback";
-          fallbackReason = rec.fallbackReason ?? rec.loadErrorReason ?? "asset_not_loaded";
-        } else if (!unlocked) {
-          source = "blocked";
-          fallbackReason = "autoplay_blocked";
-        } else if (loaded) {
+        } else if (rec.lastOutcome === "asset" && assetUnlocked && loaded && (!music || bgmPlaying)) {
           source = "asset";
           fallbackReason = undefined;
-        } else {
-          source = "fallback";
-          fallbackReason = rec.assetPath ? "asset_not_loaded" : "asset_unconfigured";
+        } else if (!fallbackReason) {
+          fallbackReason = !cueUnlocked ? "autoplay_blocked" : loaded ? "asset_not_played" : "asset_not_loaded";
         }
-        cues[cueId] = {
+        cues[key] = {
           cueId: rec.cueId,
           label: rec.label,
           kind: rec.kind,
           source,
           ...(rec.assetPath ? { assetPath: rec.assetPath } : {}),
           ...(rec.assetSha256 ? { assetSha256: rec.assetSha256 } : {}),
+          ...(rec.operationId ? { operationId: rec.operationId } : {}),
           loaded,
-          unlocked,
+          unlocked: cueUnlocked,
           ...(fallbackReason ? { fallbackReason } : {}),
-          ...(rec.warningMessage && source === "fallback" ? { warningMessage: rec.warningMessage } : {}),
+          ...(rec.warningMessage && (source === "fallback" || source === "blocked") ? { warningMessage: rec.warningMessage } : {}),
           playCount: rec.playCount,
           assetPlayCount: rec.assetPlayCount,
           fallbackPlayCount: rec.fallbackPlayCount,
@@ -1626,11 +1661,12 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       fallbackWarnings.length = 0;
       emittedWarningKeys.clear();
       for (const rec of cueProvenanceMap.values()) {
-        rec.playCount = 0;
-        rec.assetPlayCount = 0;
+        const stillPlayingBgm = rec.kind === "bgm" && bgmPlaying;
+        rec.playCount = stillPlayingBgm ? 1 : 0;
+        rec.assetPlayCount = stillPlayingBgm ? 1 : 0;
         rec.fallbackPlayCount = 0;
         if (!rec.loadErrorReason) {
-          delete rec.lastOutcome;
+          if (!stillPlayingBgm) delete rec.lastOutcome;
           delete rec.fallbackReason;
           delete rec.warningMessage;
         }

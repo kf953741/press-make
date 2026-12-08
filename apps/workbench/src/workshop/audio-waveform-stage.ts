@@ -31,6 +31,7 @@ import {
   readAudioRegenMeta,
   rememberAudioRegenMeta,
   resolveWorkshopAudioProviderName,
+  sanitizeWorkshopAudioText,
   setAudioRegenResume,
   type AudioRegenSourceMeta,
 } from "./media-tasks-and-ai-gen.js";
@@ -673,7 +674,7 @@ export function createAudioWaveformStageController(
       };
       const handleResult = (res: WorkbenchAudioAssetOutcome) => {
         if (!isStillCurrent()) return { ok: false };
-        const caps = context.settings.getEffectiveMediaCapabilities();
+        const caps = context.settings?.getEffectiveMediaCapabilities();
         const resolvedName = resolveWorkshopAudioProviderName(res.provider, caps);
         if (res.outcome !== "completed") {
           const copy = formatWorkshopAudioNoticeCopy({
@@ -700,7 +701,7 @@ export function createAudioWaveformStageController(
           operationId: freshOperationId,
           dataUrl: `data:${res.mediaType};base64,${res.bytesBase64}`,
           durationSec: res.durationSec,
-          meta: `${badgeLabel} · ${res.model} · ${formatAudioDuration(res.durationSec)}`,
+          meta: `${badgeLabel} · ${sanitizeWorkshopAudioText(res.model)} · ${formatAudioDuration(res.durationSec)}`,
           sourceKind: "ai-audio",
           provenance: {
             capability: kind,
@@ -734,8 +735,8 @@ export function createAudioWaveformStageController(
         try {
           const res = await desktop.resumeMediaOperation({ ...session, kind, operationId: freshOperationId, waitSeconds: 0 });
           if (res.kind === kind && res.operationId === freshOperationId) handleResult(res.result);
-        } catch (err) {
-          if (isStillCurrent()) shell.showToast(`未能读取新样品：${err instanceof Error ? err.message : String(err)}`);
+        } catch {
+          if (isStillCurrent()) shell.showToast("未能读取新样品，请查看原音频任务。");
         } finally {
           if (isStillCurrent()) finishRegenerationRequest();
         }
@@ -758,9 +759,9 @@ export function createAudioWaveformStageController(
         retainForAdoption: true,
       });
       return handleResult(res);
-    } catch (err) {
+    } catch {
       if (isStillCurrent()) {
-        shell.showToast(`重新生成音频失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+        shell.showToast("重新生成音频失败，请查看音频任务。", 3600);
       }
       return { ok: false };
     } finally {
@@ -998,7 +999,7 @@ export function createAudioWaveformStageController(
     }
     const isExternal = item?.provenance?.actualSource === "external";
     const isFallbackPreview = item?.provenance?.state === "fallback_preview";
-    badgeEl.textContent = badgeText;
+    badgeEl.textContent = sanitizeWorkshopAudioText(badgeText);
     badgeEl.classList.remove("hidden");
     badgeEl.classList.toggle("saved", isExternal);
     badgeEl.classList.toggle("warn", isFallbackPreview);
@@ -1012,6 +1013,7 @@ export function createAudioWaveformStageController(
     if (!el) return;
     el.replaceChildren();
     el.classList.add("hidden");
+    delete el.dataset.originOperationId;
   }
 
   function showPlaybackFallbackWarning(warning: {
@@ -1020,8 +1022,15 @@ export function createAudioWaveformStageController(
     readonly operationId?: string;
     readonly kind?: "sfx" | "music";
   }): void {
-    if (typeof document === "undefined") return;
-    const text = warning.message?.trim() || `本局的「${warning.cueLabel}」音效读取失败，暂用内置音效。`;
+    const snap = projectState.snapshot;
+    if (typeof document === "undefined" || !snap || projectState.projectSwitching) return;
+    const label = sanitizeWorkshopAudioText(warning.cueLabel).slice(0, 100);
+    const text = warning.message?.trim()
+      ? sanitizeWorkshopAudioText(warning.message).slice(0, 220)
+      : `本局的「${label}」音效读取失败，暂用内置音效。`;
+    const operationId = warning.operationId && /^[A-Za-z0-9_-]{1,128}$/.test(warning.operationId)
+      ? sanitizeWorkshopAudioText(warning.operationId)
+      : undefined;
     let banner = document.getElementById("audio-stage-playback-warning");
     if (!banner) {
       const stageEl = document.getElementById("audio-waveform-stage") ?? document.getElementById("audio-stage-title")?.parentElement;
@@ -1035,22 +1044,25 @@ export function createAudioWaveformStageController(
     }
     banner.replaceChildren();
     banner.classList.remove("hidden");
-    if (warning.operationId) banner.dataset.originOperationId = warning.operationId;
+    if (operationId) banner.dataset.originOperationId = operationId;
+    else delete banner.dataset.originOperationId;
     const msgSpan = document.createElement("span");
     msgSpan.className = "studio3d-task-title";
     msgSpan.textContent = text;
     banner.appendChild(msgSpan);
-    if (warning.operationId) {
+    if (operationId) {
       const linkBtn = document.createElement("button");
       linkBtn.type = "button";
       linkBtn.className = "outline-btn studio3d-task-btn";
       linkBtn.textContent = "查看原音频任务";
       linkBtn.addEventListener("click", () => {
+        if (projectState.projectSwitching || projectState.snapshot?.projectSessionId !== snap.projectSessionId ||
+            projectState.snapshot?.project.projectId !== snap.project.projectId) return;
         localState.audioStudioMode = "ai-audio";
         applyAudioStudioMode();
         dom.aiAudioKindSelect.value = warning.kind === "music" ? "music" : "sfx";
-        dom.aiAudioOperationId.value = warning.operationId!;
-        void callbacks.handleAiAudio(true, warning.cueLabel);
+        dom.aiAudioOperationId.value = operationId;
+        void callbacks.handleAiAudio(true, label);
       });
       banner.appendChild(linkBtn);
     }
@@ -1092,11 +1104,17 @@ export function createAudioWaveformStageController(
     item: AudioStageItem,
     opts?: { autoPlay?: boolean; fallbackAudioEl?: HTMLAudioElement; preserveRegen?: boolean },
   ): Promise<void> {
+    if (projectState.projectSwitching) return;
+    const projectSessionId = projectState.snapshot?.projectSessionId;
+    const projectId = projectState.snapshot?.project.projectId;
     if (!opts?.preserveRegen) resetRegeneration();
     stopAudioStagePlayback(true);
     const currentPlaybackEpoch = playbackEpoch;
     const autoPlay = () => opts?.autoPlay && currentPlaybackEpoch === playbackEpoch;
     const loadSeq = ++localState.audioStageLoadSeq;
+    const isCurrent = () => loadSeq === localState.audioStageLoadSeq &&
+      !projectState.projectSwitching && projectState.snapshot?.projectSessionId === projectSessionId &&
+      projectState.snapshot?.project.projectId === projectId;
     localState.audioStageSelectedKey = item.key;
     localState.audioStageItem = item;
     audioWaveformBuffer = null;
@@ -1115,13 +1133,15 @@ export function createAudioWaveformStageController(
       titleEl.textContent = item.title;
       titleEl.title = item.relPath ?? item.title;
     }
-    if (metaEl) metaEl.textContent = item.meta;
+    if (metaEl) metaEl.textContent = sanitizeWorkshopAudioText(item.meta);
     renderAudioStageProvenanceBadge(item);
     if (item.provenance?.playbackFallbackWarning) {
       showPlaybackFallbackWarning({
         cueLabel: item.title,
         message: item.provenance.playbackFallbackWarning,
-        ...(item.operationId ? { operationId: item.operationId } : {}),
+        ...(item.provenance.originExternalOperationId || item.operationId
+          ? { operationId: item.provenance.originExternalOperationId ?? item.operationId! }
+          : {}),
         ...(item.provenance.capability === "music" ? { kind: "music" } : { kind: "sfx" }),
       });
     } else {
@@ -1132,18 +1152,10 @@ export function createAudioWaveformStageController(
     syncAudioStageControls();
 
     const applyFallback = () => {
-      if (loadSeq !== localState.audioStageLoadSeq) return;
+      if (!isCurrent()) return;
       audioWaveformBuffer = null;
       audioWaveformPeaks = [];
       audioWaveformDecodeFailed = true;
-      if (item.provenance?.actualSource === "external") {
-        showPlaybackFallbackWarning({
-          cueLabel: item.title,
-          message: `本局的「${item.title}」音效读取失败，暂用内置音效。`,
-          ...(item.operationId ? { operationId: item.operationId } : {}),
-          ...(item.provenance.capability === "music" ? { kind: "music" } : { kind: "sfx" }),
-        });
-      }
       if (opts?.fallbackAudioEl) {
         opts.fallbackAudioEl.classList.remove("hidden");
         if (autoPlay()) {
@@ -1168,7 +1180,7 @@ export function createAudioWaveformStageController(
     }
     try {
       const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-      if (loadSeq !== localState.audioStageLoadSeq) return;
+      if (!isCurrent()) return;
       const chCount = Math.max(1, decoded.numberOfChannels);
       let mono: Float32Array;
       if (chCount === 1) {
@@ -1192,16 +1204,15 @@ export function createAudioWaveformStageController(
         opts.fallbackAudioEl.classList.add("hidden");
       }
       if (metaEl) {
-        const provBadge = formatAudioStageProvenanceBadge(item);
         const metaParts = [
-          provBadge,
           item.relPath ?? null,
+          item.provenance?.actualModel ?? null,
           formatAudioDuration(decoded.duration),
           `${decoded.sampleRate}Hz`,
           decoded.numberOfChannels > 1 ? `${decoded.numberOfChannels}ch` : "单声道",
           item.bytes !== undefined ? formatBytes(item.bytes) : null,
         ].filter(Boolean);
-        metaEl.textContent = metaParts.join(" · ");
+        metaEl.textContent = sanitizeWorkshopAudioText(metaParts.join(" · "));
       }
       syncAudioStageControls();
       drawAudioWaveform();
@@ -1276,7 +1287,7 @@ export function createAudioWaveformStageController(
       applyPayload(payload);
     } catch (err) {
       if (loadSeq !== localState.audioStageLoadSeq) return;
-      clearAudioWaveformStage("加载音频失败", err instanceof Error ? err.message : String(err));
+      clearAudioWaveformStage("加载音频失败", "无法读取当前文件的音频预览");
     }
   }
 
@@ -1369,7 +1380,10 @@ export function createAudioWaveformStageController(
           (t) => (t.kind === "sfx" || t.kind === "music") && (t.status === "pending" || t.status === "ready"),
         )
       : [];
-    const memPreviews = [localState.sfxLastPreview, localState.aiAudioLastPreview, localState.ttsLastPreview].filter(
+    const separatePreview = localState.builtinAudioPreview?.projectSessionId === snap?.projectSessionId
+      ? localState.builtinAudioPreview?.item
+      : undefined;
+    const memPreviews = [localState.sfxLastPreview, localState.aiAudioLastPreview, separatePreview, localState.ttsLastPreview].filter(
       (item): item is AudioStageItem => Boolean(item),
     );
     const totalCount = audioFiles.length + activeTasks.length + memPreviews.length;
@@ -1393,6 +1407,7 @@ export function createAudioWaveformStageController(
           active: localState.audioStageSelectedKey === mem.key,
           variant: "audio",
           onClick: () => {
+            if (projectState.snapshot?.projectSessionId !== snap?.projectSessionId) return;
             void loadAudioIntoWaveformStage(mem);
           },
         }),

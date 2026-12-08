@@ -67,6 +67,19 @@ export interface AudioStageItem {
   provenance?: AudioStageProvenance;
 }
 
+export function acceptAudioJobReadyNotice(
+  seen: Map<string, number>,
+  notice: WorkbenchMediaJobReadyNotice,
+): boolean {
+  const key = JSON.stringify([notice.projectSessionId, notice.kind, notice.operationId]);
+  const previousVersion = seen.get(key);
+  if (previousVersion !== undefined && previousVersion >= notice.version) return false;
+  seen.delete(key);
+  seen.set(key, notice.version);
+  if (seen.size > 64) seen.delete(seen.keys().next().value!);
+  return true;
+}
+
 export type AssetsWorkshopContext = Pick<
   WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage" | "state" | "stream" | "tuning" | "turns" | "uiMode"
@@ -100,6 +113,7 @@ export interface AssetsWorkshopLocalState {
   audioStageLoadSeq: number;
   sfxLastPreview: AudioStageItem | null;
   aiAudioLastPreview: AudioStageItem | null;
+  builtinAudioPreview?: { projectSessionId: string; item: AudioStageItem };
   ttsLastPreview: AudioStageItem | null;
   prop3dPathManuallyEdited: boolean;
   sfxPathManuallyEdited: boolean;

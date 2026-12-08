@@ -1,4 +1,5 @@
 import type {
+  AudioCapability,
   AudioIntentReasonCode,
   AudioProvenanceReceipt,
   BackgroundMediaJobManager,
@@ -104,20 +105,19 @@ export interface MainMediaOperation {
   collectionOptions?: MediaJobCollectionOptions;
 }
 
-export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
+export type AgentAudioIntents = Partial<Record<AudioCapability, { providerId: string; providerName: string }>>;
+
+interface MainAudioOperation extends MainMediaOperation {
   retainForAdoption?: boolean | undefined;
   caller?: "agent" | "workbench" | "system" | undefined;
   sessionId?: string | undefined;
   attemptId?: string | undefined;
   proceduralConsent?: ProceduralAudioConsent | undefined;
-};
-export type MainMusicGenRequest = Omit<MusicGenerationRequest, "idempotencyKey"> & MainMediaOperation & {
-  retainForAdoption?: boolean | undefined;
-  caller?: "agent" | "workbench" | "system" | undefined;
-  sessionId?: string | undefined;
-  attemptId?: string | undefined;
-  proceduralConsent?: ProceduralAudioConsent | undefined;
-};
+  agentAudioIntents?: AgentAudioIntents;
+}
+
+export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainAudioOperation;
+export type MainMusicGenRequest = Omit<MusicGenerationRequest, "idempotencyKey"> & MainAudioOperation;
 
 export interface MainModel3dGenRequest extends MainMediaOperation {
   prompt: string;

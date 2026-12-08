@@ -10,7 +10,9 @@ import {
   FalAudioJobFailedError,
   MAX_EXTERNAL_AUDIO_BYTES,
   MediaGenerationHttpError,
+  PROCEDURAL_AUDIO_PROVIDER_ID,
   assertMediaWaitBudget,
+  audioCapabilityLabelZh,
   claimModel3dSubmission,
   classifyAudioProviderError,
   estimateAudioBudgetSummary,
@@ -19,6 +21,7 @@ import {
   formatAudioProviderUnavailableNotice,
   formatAudioUnknownOutcomeNotice,
   formatBuiltinPreviewCompletedBadge,
+  formatBuiltinPreviewPendingNotice,
   formatExternalAudioVerifiedBadge,
   generateImageViaProtocol,
   generateImageWithCodex,
@@ -43,6 +46,7 @@ import {
   type AudioCapability,
   type AudioIntentReasonCode,
   type AudioProvenanceReceipt,
+  type ProceduralAudioConsent,
   type FalSfxRequest,
   type BackgroundMediaJobSnapshot,
   type HostToolSurface,
@@ -51,6 +55,8 @@ import {
   type Voxa3dTaskPhase,
 } from "@pressmake/agent";
 import {
+  MediaJobConflictError,
+  MediaJobFingerprintMismatchError,
   assertNoSymlinkPath,
   classifyModel3dAssetTier,
   createRestrictedWorkspaceOps,
@@ -58,7 +64,7 @@ import {
   resolveModel3dTargetPolycount,
   syncDir,
 } from "@pressmake/core";
-import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import { computeCanonicalFingerprint, probeAudioAsset, sha256Hex } from "@pressmake/protocol/node";
 import {
   AUDIO_ASSET_EXTENSIONS,
   AudioAssetMediaTypeSchema,
@@ -106,6 +112,19 @@ function audioWithBudget(result: AudioAssetGenerationOutcome, decoded?: Buffer):
   return { ...result, budget: estimateAudioBudgetSummary(bytes, result.mediaType, result.durationSec) };
 }
 
+// The trusted Workbench uses this operation ID to carry the selected origin through
+// the existing IPC schema. Resolve the origin within the project and capability in Main.
+const BUILTIN_PREVIEW_PREFIX = "builtin-preview-";
+const BUILTIN_PREVIEW_ID = /^builtin-preview-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})-([0-9a-f]{64})$/;
+const builtinPreviewOriginDigest = (originId: string): string => sha256Hex(Buffer.from(originId));
+
+const pendingAudioCopy = (capability: AudioCapability, provider: string, providerName: string, submitted: boolean) =>
+  isProceduralAudioProviderId(provider)
+    ? formatBuiltinPreviewPendingNotice(capability)
+    : submitted
+      ? formatAudioExternalPendingNotice(providerName)
+      : `正在请求 ${providerName} 生成${audioCapabilityLabelZh(capability)}。`;
+
 function makeAudioPending(
   snapshot: BackgroundMediaJobSnapshot,
   meta?: {
@@ -117,12 +136,17 @@ function makeAudioPending(
     attemptId?: string;
     providerName?: string;
     secrets?: readonly string[];
+    originExternalProvider?: string;
+    originExternalOperationId?: string;
   },
 ): MainAudioGenerationOutcome {
   const secrets = meta?.secrets ?? [];
   const providerName = meta?.providerName ?? resolveAudioProviderDisplayName(snapshot.provider);
-  const userNotice = formatAudioExternalPendingNotice(providerName);
   const sanitizedRemoteJobId = sanitizeRemoteJobId(snapshot.providerJobId, secrets);
+  const userNotice = redactAudioDiagnostics(
+    pendingAudioCopy(meta?.capability ?? "sfx", snapshot.provider, providerName, Boolean(sanitizedRemoteJobId)),
+    secrets,
+  );
   const provenance = meta
     ? sanitizeAudioReceipt(
         {
@@ -139,6 +163,8 @@ function makeAudioPending(
           state: "pending",
           reasonCode: "remote_pending",
           ...(sanitizedRemoteJobId ? { sanitizedRemoteJobId } : {}),
+          ...(meta.originExternalProvider ? { originExternalProvider: meta.originExternalProvider } : {}),
+          ...(meta.originExternalOperationId ? { originExternalOperationId: meta.originExternalOperationId } : {}),
           userNotice,
         },
         secrets,
@@ -222,6 +248,13 @@ export class DesktopMediaExecutor {
     return this.audioNoticeLedger.getLatestForOperation(projectId, capability, operationId);
   }
 
+  assertAgentCanResumeAudioOperation(projectId: string, kind: AudioCapability, operationId: string): void {
+    const receipt = this.getAudioIntentNoticeForOperation(projectId, kind, operationId)?.receipt;
+    if (operationId.startsWith(BUILTIN_PREVIEW_PREFIX) || receipt?.originExternalOperationId) {
+      throw new Error("内置试听可在音频工坊中查看和采用。");
+    }
+  }
+
   private recordAudioProvenanceNotice(params: {
     receipt: AudioProvenanceReceipt;
     canOfferBuiltinPreview?: boolean;
@@ -242,11 +275,24 @@ export class DesktopMediaExecutor {
     operationId: string,
   ): MediaJobRecord | null {
     if (!existsSync(this.mediaJobJournalFilePath())) return null;
-    try {
-      return this.host.getOrOpenMediaJobJournal().getJobByOperationId(projectId, kind, operationId);
-    } catch {
-      return null;
+    return this.host.getOrOpenMediaJobJournal().getJobByOperationId(projectId, kind, operationId);
+  }
+
+  private findPreviewOrigin(projectId: string, kind: AudioCapability, originDigest: string) {
+    if (existsSync(this.mediaJobJournalFilePath())) {
+      const job = this.host.getOrOpenMediaJobJournal().listJobs({ projectId, kind })
+        .find((entry) => builtinPreviewOriginDigest(entry.idempotencyKey) === originDigest);
+      if (job) {
+        return job.status !== "completed" && !isProceduralAudioProviderId(job.providerId)
+          ? { originExternalOperationId: job.idempotencyKey, originExternalProvider: job.providerId }
+          : undefined;
+      }
     }
+    const notice = this.audioNoticeLedger.listForProject(projectId, { capability: kind })
+      .findLast((entry) => builtinPreviewOriginDigest(entry.operationId) === originDigest);
+    return notice?.actualSource === "external" && notice.canOfferBuiltinPreview && notice.state !== "verified"
+      ? { originExternalOperationId: notice.operationId, originExternalProvider: notice.requestedProvider }
+      : undefined;
   }
 
   private buildModel3dPending(snapshot: BackgroundMediaJobSnapshot): Model3dGenerationOutcome {
@@ -345,7 +391,10 @@ export class DesktopMediaExecutor {
         }
         return false;
       });
-      if (relevant.length === 0) return "";
+      const audioNotices = this.audioNoticeLedger.listForProject(projectId, { limit: 6 }).filter(
+        (item) => item.state === "failed" || item.state === "unknown_outcome" || item.state === "pending",
+      );
+      if (relevant.length === 0 && audioNotices.length === 0) return "";
       const lines = [
         "[Background Media Receipts for Current Project]",
         "Existing background/recent media operations recorded in PressMake host journal (reuse operationId via resume_media; do NOT resubmit duplicates):",
@@ -362,11 +411,9 @@ export class DesktopMediaExecutor {
           (job.kind === "sfx" || job.kind === "music") && !isProceduralAudioProviderId(job.providerId)
             ? " [DO NOT replace with pressmake-procedural/audio.procedural]"
             : "";
-        lines.push(`- [${job.status}] ${job.kind}${out} (${job.providerId}/${job.model}) -> ${resumeHint}${audioPolicyNote}`);
+        const line = `- [${job.status}] ${job.kind}${out} (${job.providerId}/${job.model}) -> ${resumeHint}${audioPolicyNote}`;
+        lines.push(job.kind === "sfx" || job.kind === "music" ? redactAudioDiagnostics(line) : line);
       }
-      const audioNotices = this.audioNoticeLedger.listForProject(projectId, { limit: 6 }).filter(
-        (item) => item.state === "failed" || item.state === "unknown_outcome" || item.state === "pending",
-      );
       for (const notice of audioNotices) {
         if (relevant.some((job) => job.kind === notice.capability && job.idempotencyKey === notice.operationId)) {
           continue;
@@ -700,13 +747,16 @@ export class DesktopMediaExecutor {
           : outcome === "unknown_outcome"
             ? "remote_unknown_outcome"
             : classifyAudioProviderError(new Error(job.errorMessage ?? ""), secrets).reasonCode);
-      const userNotice =
+      const rawNotice =
         (persistedNotice && persistedNotice.state === receiptState ? persistedNotice.message : undefined) ??
         (outcome === "pending"
-          ? formatAudioExternalPendingNotice(providerName)
+          ? pendingAudioCopy(capability, provider, providerName, Boolean(safeRemoteJobId))
           : outcome === "unknown_outcome"
             ? formatAudioUnknownOutcomeNotice(providerName)
-            : formatAudioProviderUnavailableNotice(providerName, capability));
+            : isBuiltin
+              ? `内置${audioCapabilityLabelZh(capability)}生成失败，请重试。`
+              : formatAudioProviderUnavailableNotice(providerName, capability));
+      const userNotice = redactAudioDiagnostics(rawNotice, secrets);
       const provenance = sanitizeAudioReceipt(
         {
           ...(persistedNotice?.receipt ?? {}),
@@ -725,18 +775,13 @@ export class DesktopMediaExecutor {
         },
         secrets,
       );
-      const safeError = job.errorMessage
-        ? redactAudioDiagnostics(job.errorMessage, secrets)
-        : outcome !== "pending"
-          ? userNotice
-          : undefined;
       return {
         outcome,
         provider,
         model,
         jobId: job.jobId,
         ...(safeRemoteJobId ? { providerJobId: safeRemoteJobId } : {}),
-        ...(safeError ? { errorMessage: safeError } : {}),
+        ...(outcome === "pending" ? {} : { errorMessage: userNotice }),
         ...(job.status === "failed" ? { retryable: job.confirmedNotExecuted } : {}),
         reasonCode,
         userNotice,
@@ -745,9 +790,11 @@ export class DesktopMediaExecutor {
       };
     }
     const bytes = await this.readPersistedMediaArtifact(job);
+    const decoded = probeAudioAsset(bytes);
+    if (!decoded || decoded.mediaType !== job.mediaType || !(decoded.durationSec > 0)) {
+      throw new Error("The cached audio artifact failed format verification");
+    }
     const metadata = JSON.parse(job.resultJson ?? "{}") as {
-      sampleRate?: number;
-      durationSec?: number;
       provenance?: AudioProvenanceReceipt;
     };
     const result = SfxGenerationResultSchema.parse({
@@ -756,11 +803,13 @@ export class DesktopMediaExecutor {
       mediaType: job.mediaType,
       costUsd: job.costUsd,
       bytesBase64: bytes.toString("base64"),
-      sampleRate: metadata.sampleRate,
-      durationSec: metadata.durationSec,
+      sampleRate: decoded.sampleRate,
+      durationSec: decoded.durationSec,
     });
     const contentHash = job.contentHash ?? sha256Hex(bytes);
-    const storedProv = metadata.provenance ?? persistedNotice?.receipt;
+    const storedProv = metadata.provenance ?? (persistedNotice?.state === "verified" || persistedNotice?.state === "fallback_preview"
+      ? persistedNotice.receipt
+      : undefined);
     const isFallbackPreview = storedProv?.state === "fallback_preview" || Boolean(storedProv?.originExternalProvider);
     const originName = storedProv?.originExternalProvider
       ? resolveAudioProviderDisplayName(storedProv.originExternalProvider, opts?.providers)
@@ -797,7 +846,7 @@ export class DesktopMediaExecutor {
     return {
       ...audioWithBudget({ outcome: "completed", ...result, jobId: job.jobId }, bytes),
       reasonCode,
-      userNotice: provenance.userNotice ?? defaultUserNotice,
+      userNotice: provenance.userNotice ?? redactAudioDiagnostics(defaultUserNotice, secrets),
       canOfferBuiltinPreview: false,
       provenance,
     };
@@ -1321,6 +1370,9 @@ export class DesktopMediaExecutor {
       ? resolveAudioProviderDisplayName(opts.originExternalProvider, opts?.providers)
       : undefined;
     const isPreview = isBuiltin && (opts?.reasonCode === "ok_builtin_preview" || Boolean(opts?.originExternalProvider));
+    const previousReceipt = this.getAudioIntentNoticeForOperation(job.projectId, capability, job.idempotencyKey)?.receipt;
+    const sessionId = opts?.sessionId ?? previousReceipt?.sessionId;
+    const attemptId = opts?.attemptId ?? previousReceipt?.attemptId;
     const reasonCode: AudioIntentReasonCode =
       opts?.reasonCode ?? (isBuiltin ? (isPreview ? "ok_builtin_preview" : "ok_builtin_explicit") : "ok_external");
     const userNotice = isBuiltin
@@ -1332,8 +1384,8 @@ export class DesktopMediaExecutor {
     const provenance = sanitizeAudioReceipt(
       {
         projectId: job.projectId,
-        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
-        ...(opts?.attemptId ? { attemptId: opts.attemptId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(attemptId ? { attemptId } : {}),
         operationId: job.idempotencyKey,
         capability,
         requestedProvider: opts?.requestedProvider ?? job.providerId,
@@ -1374,7 +1426,7 @@ export class DesktopMediaExecutor {
     return {
       ...audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed", jobId: job.jobId }, bytes),
       reasonCode,
-      userNotice: provenance.userNotice ?? userNotice,
+      userNotice: provenance.userNotice ?? redactAudioDiagnostics(userNotice, secrets),
       canOfferBuiltinPreview: false,
       provenance,
     };
@@ -1388,8 +1440,9 @@ export class DesktopMediaExecutor {
   ): Promise<MainAudioGenerationOutcome> {
     const requestId = job.providerJobId;
     const endpointFingerprint = job.checkpoint?.falQueueEndpointFingerprint;
+    const knownSecrets = await this.host.collectAllStoredSecrets();
     if (!requestId || !endpointFingerprint || (job.kind !== "sfx" && job.kind !== "music")) {
-      return this.readAudioJob(job);
+      return this.readAudioJob(job, { secrets: knownSecrets });
     }
     let configuredProviders: string[] = [];
     let credentialsUnreadable = false;
@@ -1402,42 +1455,48 @@ export class DesktopMediaExecutor {
     const provider = caps.providers.find((entry) => entry.id === job.providerAccountId);
     const protocol = job.kind === "sfx" ? provider?.sfxProtocol : provider?.musicProtocol;
     const providerName = resolveAudioProviderDisplayName(job.providerId, caps.providers);
-    if (!provider?.connected || !provider.enabled || (protocol !== "fal-sfx" && protocol !== "fal-music")) {
-      const userNotice = formatAudioUnknownOutcomeNotice(providerName);
+    const reconnect = (reasonCode: AudioIntentReasonCode) => {
+      const userNotice = redactAudioDiagnostics(formatAudioUnknownOutcomeNotice(providerName), knownSecrets);
+      const previousReceipt = this.getAudioIntentNoticeForOperation(job.projectId, job.kind as AudioCapability, job.idempotencyKey)?.receipt;
       const provenance = sanitizeAudioReceipt({
+        ...(previousReceipt ?? {}),
         projectId: job.projectId,
         operationId: job.idempotencyKey,
-        capability: job.kind,
+        capability: job.kind as AudioCapability,
         requestedProvider: job.providerId,
         requestedModel: job.model,
         actualProvider: job.providerId,
         actualModel: job.model,
         actualSource: "external",
         state: "unknown_outcome",
-        reasonCode: credentialsUnreadable ? "secret_store_unreadable" : "credentials_missing",
+        reasonCode,
         sanitizedRemoteJobId: requestId,
         userNotice,
-      });
-      this.recordAudioProvenanceNotice({ receipt: provenance, canOfferBuiltinPreview: true, providers: caps.providers });
+      }, knownSecrets);
+      this.recordAudioProvenanceNotice({ receipt: provenance, canOfferBuiltinPreview: true, providers: caps.providers, secrets: knownSecrets });
       return {
-        outcome: "unknown_outcome",
-        provider: job.providerId,
-        model: job.model,
+        outcome: "unknown_outcome" as const,
+        provider: provenance.actualProvider,
+        model: provenance.actualModel ?? "unresolved",
         jobId: job.jobId,
-        providerJobId: requestId,
+        ...(provenance.sanitizedRemoteJobId ? { providerJobId: provenance.sanitizedRemoteJobId } : {}),
         errorMessage: "Reconnect the original fal.ai provider to collect this audio job",
         reasonCode: provenance.reasonCode,
         userNotice,
         canOfferBuiltinPreview: true,
         provenance,
       };
+    };
+    if (!provider?.connected || !provider.enabled || (protocol !== "fal-sfx" && protocol !== "fal-music")) {
+      return reconnect(credentialsUnreadable ? "secret_store_unreadable" : "credentials_missing");
     }
     let apiKey: string | undefined;
     try {
       apiKey = (await this.host.getAiSecret(provider.id))?.trim();
     } catch {
-      apiKey = undefined;
+      return reconnect("secret_store_unreadable");
     }
+    if (!apiKey && provider.requiresSecret && !isLoopbackBaseUrl(provider.baseUrl)) return reconnect("credentials_missing");
     const secrets = await this.host.collectAllStoredSecrets(apiKey);
     const journal = this.host.getOrOpenMediaJobJournal();
     return this.host.backgroundMediaJobs.runOrAttach<MainAudioGenerationOutcome>({
@@ -1527,6 +1586,31 @@ export class DesktopMediaExecutor {
     signal: AbortSignal,
     opts?: { waitBudgetMs?: number; noticeScope?: string },
   ): Promise<MainAudioGenerationOutcome> {
+    try {
+      return await this.executeAudioWithSettings(kind, settings, params, signal, opts);
+    } catch (error) {
+      if (signal.aborted) {
+        const cancelled = new Error("Audio generation cancelled");
+        cancelled.name = "AbortError";
+        throw cancelled;
+      }
+      if (error instanceof MediaJobFingerprintMismatchError) {
+        throw new MediaJobFingerprintMismatchError("audio-operation", "This audio operation ID belongs to a different request");
+      }
+      if (error instanceof MediaJobConflictError) {
+        throw new MediaJobConflictError("The audio operation changed while it was being processed");
+      }
+      throw new Error("Audio generation could not be started or recovered");
+    }
+  }
+
+  private async executeAudioWithSettings(
+    kind: AudioCapability,
+    settings: AiSettings,
+    params: MainSfxGenRequest | MainMusicGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
     assertMediaWaitBudget(opts?.waitBudgetMs);
     if (signal.aborted) {
       const err = new Error("Audio generation cancelled");
@@ -1538,13 +1622,17 @@ export class DesktopMediaExecutor {
       collectionOptions,
       retainForAdoption,
       caller,
-      sessionId,
+      sessionId: callerSessionId,
       attemptId,
       proceduralConsent,
+      agentAudioIntents,
       ...rawRequest
     } = params;
     const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
     const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
+    const isPreviewRequest = operationId.startsWith(BUILTIN_PREVIEW_PREFIX);
+    const previewId = BUILTIN_PREVIEW_ID.exec(operationId);
+    const sessionId = callerSessionId ?? (caller === "workbench" ? previewId?.[1] : undefined);
 
     let configuredProviders: string[] = [];
     let credentialsUnreadable = false;
@@ -1557,6 +1645,33 @@ export class DesktopMediaExecutor {
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders, credentialsUnreadable });
     const allSecretsBase = await this.host.collectAllStoredSecrets();
 
+    const existing = this.peekExistingAudioJournalJob(projectId, kind, operationId);
+    const remembered = this.getAudioIntentNoticeForOperation(projectId, kind, operationId);
+    const existingProvider = existing?.providerId ?? remembered?.requestedProvider;
+    let consent: ProceduralAudioConsent | undefined = proceduralConsent;
+    if (previewId && previewId[1] === sessionId && caller === "workbench" &&
+        isProceduralAudioProviderId(request.providerId) && retainForAdoption) {
+      // The IPC handler validates the active project/session before dispatch. A
+      // preview ID is only a correlation key and cannot grant agent consent.
+      const origin = remembered?.receipt.originExternalOperationId && remembered.receipt.originExternalProvider
+        ? {
+            originExternalOperationId: remembered.receipt.originExternalOperationId,
+            originExternalProvider: remembered.receipt.originExternalProvider,
+          }
+        : this.findPreviewOrigin(projectId, kind, previewId[2]!);
+      if (origin) {
+        consent = {
+          grantedByUser: true,
+          source: "workbench_ui",
+          projectId,
+          ...(sessionId ? { sessionId } : {}),
+          operationId,
+          capability: kind,
+          ...origin,
+        };
+      }
+    }
+
     const decision = resolveAudioIntentPolicy({
       capability: kind,
       settings,
@@ -1564,113 +1679,82 @@ export class DesktopMediaExecutor {
       requestedProviderId: request.providerId ?? null,
       requestedModelId: request.model ?? null,
       credentialsUnreadable,
-      caller: caller ?? "workbench",
-      proceduralConsent: proceduralConsent ?? null,
+      ...(caller ? { caller } : {}),
+      ...(consent ? { proceduralConsent: consent } : {}),
+      ...(agentAudioIntents?.[kind] ? { earlierExternalIntent: agentAudioIntents[kind] } : {}),
       scope: {
         projectId,
         ...(sessionId ? { sessionId } : {}),
         operationId,
       },
     });
+    if (agentAudioIntents && !isProceduralAudioProviderId(decision.requestedProvider)) {
+      agentAudioIntents[kind] = { providerId: decision.requestedProvider, providerName: decision.requestedProviderName };
+    }
 
-    if (!decision.allowed) {
-      const provenance = sanitizeAudioReceipt(
-        {
-          projectId,
-          ...(sessionId ? { sessionId } : {}),
-          ...(attemptId ? { attemptId } : {}),
-          operationId,
-          capability: kind,
-          requestedProvider: decision.requestedProvider,
-          ...(decision.requestedModel ? { requestedModel: decision.requestedModel } : {}),
-          actualProvider: "none",
-          actualSource: isProceduralAudioProviderId(decision.requestedProvider) ? "built-in" : "external",
-          state: "failed",
-          reasonCode: decision.reasonCode,
-          userNotice: decision.userNotice,
-        },
-        allSecretsBase,
-      );
-      this.recordAudioProvenanceNotice({
-        receipt: provenance,
-        canOfferBuiltinPreview: decision.canOfferBuiltinPreview,
-        providers: caps.providers,
-        secrets: allSecretsBase,
-      });
+    const fail = (reasonCode: AudioIntentReasonCode, userNotice: string, canOfferBuiltinPreview: boolean) => {
+      const provenance = sanitizeAudioReceipt({
+        projectId,
+        ...(sessionId ? { sessionId } : {}),
+        ...(attemptId ? { attemptId } : {}),
+        operationId,
+        capability: kind,
+        requestedProvider: decision.requestedProvider,
+        ...(decision.requestedModel ? { requestedModel: decision.requestedModel } : {}),
+        actualProvider: "none",
+        actualSource: isProceduralAudioProviderId(decision.requestedProvider) ? "built-in" : "external",
+        state: "failed",
+        reasonCode,
+        userNotice,
+      }, allSecretsBase);
+      if (reasonCode !== "procedural_consent_mismatch" && !existing &&
+          (!remembered || remembered.requestedProvider === provenance.requestedProvider)) {
+        this.recordAudioProvenanceNotice({
+          receipt: provenance, canOfferBuiltinPreview, providers: caps.providers, secrets: allSecretsBase,
+        });
+      }
+      const safeNotice = provenance.userNotice ?? "当前音频任务无法完成。";
       return {
-        outcome: "failed",
+        outcome: "failed" as const,
         provider: provenance.requestedProvider,
         model: provenance.requestedModel ?? "unresolved",
-        retryable: decision.reasonCode !== "procedural_consent_mismatch",
-        errorMessage: decision.userNotice,
-        reasonCode: decision.reasonCode,
-        userNotice: decision.userNotice,
-        canOfferBuiltinPreview: decision.canOfferBuiltinPreview,
+        retryable: reasonCode !== "procedural_consent_mismatch" && reasonCode !== "operation_provider_conflict",
+        reasonCode,
+        errorMessage: safeNotice,
+        userNotice: safeNotice,
+        canOfferBuiltinPreview,
         provenance,
       };
+    };
+    if (isPreviewRequest && (!consent || !previewId || previewId[1] !== sessionId ||
+        caller !== "workbench" || !decision.allowed || decision.source !== "built-in")) {
+      return fail("procedural_consent_mismatch", "内置试听任务已失效，请从原音频任务重新打开。", false);
+    }
+
+    if (existing && !decision.allowed && request.providerId === undefined) {
+      return this.readAudioJob(existing, { secrets: allSecretsBase, providers: caps.providers });
+    }
+    if (existingProvider && (decision.requestedProvider !== existingProvider ||
+        (decision.allowed && decision.source === "built-in" && !isProceduralAudioProviderId(existingProvider)))) {
+      if (existing && existing.status !== "completed") {
+        return this.readAudioJob(existing, { secrets: allSecretsBase, providers: caps.providers });
+      }
+      return fail("operation_provider_conflict", "此音频任务已绑定原服务商，请使用新的任务 ID。", false);
+    }
+    if (!decision.allowed) {
+      if (existing && existing.status !== "failed") {
+        return this.readAudioJob(existing, { secrets: allSecretsBase, providers: caps.providers });
+      }
+      return fail(decision.reasonCode, decision.userNotice, decision.canOfferBuiltinPreview);
     }
 
     const { provider, modelId } = decision;
+    const protocol = decision.protocol;
     const sfxProtocol = provider.sfxProtocol;
     const musicProtocol = provider.musicProtocol;
-    const protocol = kind === "sfx" ? sfxProtocol : musicProtocol;
-
-    // Never allow a procedural request to overwrite or shadow an existing external operation ID!
-    if (protocol === "procedural-wav") {
-      const existing = this.peekExistingAudioJournalJob(projectId, kind, operationId);
-      if (existing && !isProceduralAudioProviderId(existing.providerId)) {
-        const originName = resolveAudioProviderDisplayName(existing.providerId, caps.providers);
-        const userNotice =
-          existing.status === "unknown_outcome"
-            ? formatAudioUnknownOutcomeNotice(originName)
-            : existing.status === "queued" || existing.status === "claimed" || existing.status === "submitted"
-              ? formatAudioExternalPendingNotice(originName)
-              : formatAudioProviderUnavailableNotice(originName, kind);
-        const conflictOutcome = await this.readAudioJob(existing, {
-          secrets: allSecretsBase,
-          providers: caps.providers,
-          fallbackReasonCode: "operation_provider_conflict",
-        });
-        if (existing.status === "completed") {
-          const provenance = sanitizeAudioReceipt(
-            {
-              projectId,
-              ...(sessionId ? { sessionId } : {}),
-              ...(attemptId ? { attemptId } : {}),
-              operationId,
-              capability: kind,
-              requestedProvider: provider.id,
-              requestedModel: modelId,
-              actualProvider: existing.providerId,
-              actualModel: existing.model,
-              actualSource: "external",
-              state: "failed",
-              reasonCode: "operation_provider_conflict",
-              userNotice,
-            },
-            allSecretsBase,
-          );
-          this.recordAudioProvenanceNotice({
-            receipt: provenance,
-            canOfferBuiltinPreview: true,
-            providers: caps.providers,
-            secrets: allSecretsBase,
-          });
-          return {
-            outcome: "failed",
-            provider: existing.providerId,
-            model: existing.model,
-            jobId: existing.jobId,
-            retryable: false,
-            errorMessage: userNotice,
-            reasonCode: "operation_provider_conflict",
-            userNotice,
-            canOfferBuiltinPreview: true,
-            provenance,
-          };
-        }
-        return conflictOutcome;
-      }
+    const canOfferBuiltinPreview = caps.providers.some((entry) => isProceduralAudioProviderId(entry.id) && entry.enabled);
+    if (protocol === "procedural-wav" && "preset" in request && request.preset?.startsWith("bgm_")) {
+      return fail("validation_failed", "请使用背景音乐任务生成内置音乐。", false);
     }
 
     const generate = (
@@ -1698,10 +1782,13 @@ export class DesktopMediaExecutor {
       throw new AudioProviderPreExecutionError("No audio protocol is configured for this operation");
     };
 
-    if (protocol === "procedural-wav" && !retainForAdoption) {
+    if (protocol === "procedural-wav" && !retainForAdoption && !consent && !existing) {
       const generated = await generate(signal);
       const bytes = Buffer.from(generated.bytesBase64, "base64");
       const contentHash = sha256Hex(bytes);
+      if (remembered?.receipt.artifactSha256 && remembered.receipt.artifactSha256 !== contentHash) {
+        return fail("operation_provider_conflict", "此音频任务已有已验证的结果，请使用新的任务 ID。", false);
+      }
       const isPreview = decision.reasonCode === "ok_builtin_preview" || Boolean(decision.originExternalProvider);
       const provenance = sanitizeAudioReceipt(
         {
@@ -1726,10 +1813,11 @@ export class DesktopMediaExecutor {
         },
         allSecretsBase,
       );
+      this.recordAudioProvenanceNotice({ receipt: provenance, canOfferBuiltinPreview: false, secrets: allSecretsBase });
       return {
         ...audioWithBudget({ ...generated, outcome: "completed", journaled: false }, bytes),
         reasonCode: decision.reasonCode,
-        userNotice: decision.badgeLabel,
+        userNotice: provenance.userNotice ?? BUILTIN_AUDIO_LABEL_ZH,
         canOfferBuiltinPreview: false,
         provenance,
       };
@@ -1746,46 +1834,20 @@ export class DesktopMediaExecutor {
       const keylessAllowed = !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
       if (secretReadFailed || (!apiKey && !keylessAllowed)) {
         const reasonCode: AudioIntentReasonCode = secretReadFailed ? "secret_store_unreadable" : "credentials_missing";
-        const userNotice = formatAudioProviderUnavailableNotice(provider.displayName, kind);
-        const provenance = sanitizeAudioReceipt(
-          {
-            projectId,
-            ...(sessionId ? { sessionId } : {}),
-            ...(attemptId ? { attemptId } : {}),
-            operationId,
-            capability: kind,
-            requestedProvider: provider.id,
-            requestedModel: modelId,
-            actualProvider: "none",
-            actualSource: "external",
-            state: "failed",
-            reasonCode,
-            userNotice,
-          },
-          allSecretsBase,
-        );
-        this.recordAudioProvenanceNotice({
-          receipt: provenance,
-          canOfferBuiltinPreview: caps.providers.some((entry) => isProceduralAudioProviderId(entry.id) && entry.enabled),
-          providers: caps.providers,
-          secrets: allSecretsBase,
-        });
-        return {
-          outcome: "failed",
-          provider: provider.id,
-          model: modelId,
-          retryable: true,
-          errorMessage: userNotice,
-          reasonCode,
-          userNotice,
-          canOfferBuiltinPreview: caps.providers.some((entry) => isProceduralAudioProviderId(entry.id) && entry.enabled),
-          provenance,
-        };
+        if (existing && existing.status !== "failed") {
+          return this.readAudioJob(existing, { secrets: allSecretsBase, providers: caps.providers });
+        }
+        return fail(reasonCode, formatAudioProviderUnavailableNotice(provider.displayName, kind), canOfferBuiltinPreview);
       }
     }
 
     const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
     const safeText = (text: string) => redactAudioDiagnostics(text, allSecrets);
+    for (const identity of [projectId, operationId, provider.id, modelId, collectionOptions?.outputPath]) {
+      if (identity && safeText(identity) !== identity) {
+        throw new Error("Audio operation metadata contains a credential");
+      }
+    }
     signal.throwIfAborted();
     const journal = this.host.getOrOpenMediaJobJournal();
     const claim = journal.enqueueSubmission({
@@ -1799,7 +1861,7 @@ export class DesktopMediaExecutor {
         preset: "preset" in request ? request.preset ?? null : null,
         instrumental: "instrumental" in request ? request.instrumental ?? null : null,
       }),
-      ...(collectionOptions ? { collectionOptions } : {}),
+      ...(collectionOptions && decision.reasonCode !== "ok_builtin_preview" ? { collectionOptions } : {}),
     });
 
     const pendingMeta = {
@@ -1811,6 +1873,8 @@ export class DesktopMediaExecutor {
       ...(attemptId ? { attemptId } : {}),
       providerName: provider.displayName,
       secrets: allSecrets,
+      ...(decision.originExternalProvider ? { originExternalProvider: decision.originExternalProvider } : {}),
+      ...(decision.originExternalOperationId ? { originExternalOperationId: decision.originExternalOperationId } : {}),
     };
 
     if (claim.action === "in_progress") {
@@ -1864,7 +1928,7 @@ export class DesktopMediaExecutor {
           );
           this.recordAudioProvenanceNotice({
             receipt: pendingReceipt,
-            canOfferBuiltinPreview: true,
+            canOfferBuiltinPreview,
             providers: caps.providers,
             secrets: allSecrets,
           });
@@ -1883,6 +1947,10 @@ export class DesktopMediaExecutor {
         });
       } catch (err) {
         const classified = classifyAudioProviderError(err, allSecrets);
+        if (err instanceof MediaJobConflictError) {
+          const current = journal.getJob(job.jobId);
+          if (current) return this.readAudioJob(current, { secrets: allSecrets, providers: caps.providers });
+        }
         const confirmedNotExecuted =
           job.status === "claimed" && (classified.confirmedNotExecuted || isConfirmedNotExecutedMediaError(err));
         const isTerminalFailure =
@@ -1890,7 +1958,9 @@ export class DesktopMediaExecutor {
           err instanceof FalAudioJobFailedError ||
           classified.reasonCode === "invalid_payload";
         const userNotice = isTerminalFailure
-          ? formatAudioProviderUnavailableNotice(provider.displayName, kind)
+          ? decision.source === "built-in"
+            ? `内置${audioCapabilityLabelZh(kind)}生成失败，请重试。`
+            : formatAudioProviderUnavailableNotice(provider.displayName, kind)
           : formatAudioUnknownOutcomeNotice(provider.displayName);
         const failure = {
           errorMessage: safeText(`${userNotice} (${classified.safeDiagnostic})`),
@@ -1950,7 +2020,7 @@ export class DesktopMediaExecutor {
         if (pendingOutcome.provenance) {
           this.recordAudioProvenanceNotice({
             receipt: pendingOutcome.provenance,
-            canOfferBuiltinPreview: true,
+            canOfferBuiltinPreview: canOfferBuiltinPreview && pendingOutcome.canOfferBuiltinPreview === true,
             providers: caps.providers,
             secrets: allSecrets,
           });
@@ -1968,7 +2038,7 @@ export class DesktopMediaExecutor {
   ): Promise<MainAudioGenerationOutcome> {
     return withSafeMediaDiagnostics(
       (extra) => this.host.collectAllStoredSecrets(extra),
-      async () => this.generateAudioWithSettings("sfx", await this.host.getSettings(), params, signal, opts),
+      async () => this.generateAudioWithSettings("sfx", await this.host.getSettings(), { ...params, caller: params.caller ?? "workbench" }, signal, opts),
     );
   }
 
@@ -1979,7 +2049,7 @@ export class DesktopMediaExecutor {
   ): Promise<MainAudioGenerationOutcome> {
     return withSafeMediaDiagnostics(
       (extra) => this.host.collectAllStoredSecrets(extra),
-      async () => this.generateAudioWithSettings("music", await this.host.getSettings(), params, signal, opts),
+      async () => this.generateAudioWithSettings("music", await this.host.getSettings(), { ...params, caller: params.caller ?? "workbench" }, signal, opts),
     );
   }
 

@@ -558,11 +558,13 @@ describe("Item 68 · Workbench Audio Intent, Separate Preview & Turn Notice Reda
         retainForAdoption?: boolean;
       };
       expect(secondReq.idempotencyKey).not.toBe(firstOpId);
+      expect(secondReq.idempotencyKey).toMatch(/^builtin-preview-11111111-1111-4111-8111-111111111111-[0-9a-f]{64}$/);
       expect(secondReq.providerId).toBe("pressmake-procedural");
       expect(secondReq.retainForAdoption).toBe(true);
 
       await vi.waitFor(() => expect(h.loadedStageItems).toHaveLength(1));
       const previewItem = h.loadedStageItems[0]!;
+      expect(h.localState.aiAudioLastPreview).toBe(existingVerified);
       expect(previewItem.provenance).toMatchObject({
         actualProvider: "pressmake-procedural",
         actualSource: "built-in",
@@ -612,6 +614,40 @@ describe("Item 68 · Workbench Audio Intent, Separate Preview & Turn Notice Reda
       // Late proj-A result must NOT load into proj-B's stage or write into proj-B's task list
       expect(h.loadedStageItems).toHaveLength(0);
       expect(readMediaTaskQueue(window.localStorage, "proj-B")).toHaveLength(0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps a late task failure off the active task banner and ignores stale action buttons after switching", async () => {
+    const generateSfx = vi.fn(async () => ({
+      outcome: "unknown_outcome",
+      provider: "elevenlabs",
+      model: "eleven_text_to_sound_v3",
+      canOfferBuiltinPreview: true,
+    }));
+    const h = makeWorkshopAudioHarness({ generateSfx });
+    try {
+      await h.controller.handleAiAudio(false);
+      const active = h.dom.aiAudioOperationId.value;
+      const session = { projectId: "proj-A", projectSessionId: "11111111-1111-4111-8111-111111111111" };
+      h.controller.handleMediaJobReadyNotice({
+        ...session,
+        kind: "sfx", jobId: "older-job", operationId: "older-operation", outcome: "failed",
+        provider: "elevenlabs", model: "eleven_text_to_sound_v3",
+        settledAt: new Date().toISOString(), version: 1,
+      });
+      const banner = h.container.findById("ai-audio-intent-notice");
+      expect(banner?.dataset.audioOperationId).toBe(active);
+      expect(banner?.allText()).toContain("ElevenLabs 任务状态暂无法确认。请先查看原任务结果。");
+      expect(readMediaTaskQueue(window.localStorage, "proj-A")).toEqual(expect.arrayContaining([
+        expect.objectContaining({ operationId: "older-operation", status: "failed" }),
+      ]));
+      const button = banner?.findButtons().find((item) => item.textContent === "试用内置音效");
+      expect(button).toBeDefined();
+      h.switchProject("proj-B", "22222222-2222-4222-8222-222222222222");
+      button!.click();
+      expect(generateSfx).toHaveBeenCalledTimes(1);
     } finally {
       h.cleanup();
     }

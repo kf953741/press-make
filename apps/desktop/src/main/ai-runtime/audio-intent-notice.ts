@@ -6,6 +6,7 @@ import {
   formatAudioProviderUnavailableNotice,
   formatAudioUnknownOutcomeNotice,
   formatBuiltinPreviewCompletedBadge,
+  formatBuiltinPreviewPendingNotice,
   formatExternalAudioVerifiedBadge,
   isProceduralAudioProviderId,
   redactAudioDiagnostics,
@@ -49,16 +50,8 @@ export function buildAudioNoticeDedupeKey(params: {
   projectId: string;
   capability: AudioCapability;
   operationId: string;
-  state: AudioReceiptState;
-  reasonCode: AudioIntentReasonCode;
 }): string {
-  return [
-    params.projectId.trim(),
-    params.capability,
-    params.operationId.trim(),
-    params.state,
-    params.reasonCode,
-  ].join("::");
+  return JSON.stringify([params.projectId.trim(), params.capability, params.operationId.trim()]);
 }
 
 export function resolveAudioNoticeBadgeLabel(
@@ -109,7 +102,9 @@ export function resolveAudioNoticeMessage(
     return formatBuiltinPreviewCompletedBadge(originName);
   }
   if (receipt.state === "pending") {
-    return formatAudioExternalPendingNotice(providerName);
+    if (receipt.actualSource === "built-in") return formatBuiltinPreviewPendingNotice(receipt.capability);
+    if (receipt.sanitizedRemoteJobId) return formatAudioExternalPendingNotice(providerName);
+    return `正在请求 ${providerName} 生成${receipt.capability === "music" ? "音乐" : "音效"}。`;
   }
   if (receipt.state === "unknown_outcome") {
     return formatAudioUnknownOutcomeNotice(providerName);
@@ -134,8 +129,6 @@ export function projectAudioIntentNotice(params: {
     projectId: sanitizedReceipt.projectId,
     capability: sanitizedReceipt.capability,
     operationId: sanitizedReceipt.operationId,
-    state: sanitizedReceipt.state,
-    reasonCode: sanitizedReceipt.reasonCode,
   });
   const badgeLabel = redactAudioDiagnostics(
     resolveAudioNoticeBadgeLabel(sanitizedReceipt, params.providers),
@@ -145,7 +138,8 @@ export function projectAudioIntentNotice(params: {
     resolveAudioNoticeMessage(sanitizedReceipt, params.providers),
     secrets,
   ).slice(0, 240);
-  const now = params.nowIso ?? new Date().toISOString();
+  const requestedTime = params.nowIso ? Date.parse(params.nowIso) : NaN;
+  const now = Number.isFinite(requestedTime) ? new Date(requestedTime).toISOString() : new Date().toISOString();
 
   return {
     id: `audio-notice:${dedupeKey}`,
@@ -194,8 +188,8 @@ export function projectAudioNoticeToRuntimeEvent(
   const safeMessage = redactAudioDiagnostics(notice.message, secrets).slice(0, 240);
   return {
     type: "tool_finished",
-    attemptId,
-    callId: `audio-notice:${notice.capability}:${notice.operationId}`,
+    attemptId: redactAudioDiagnostics(attemptId, secrets),
+    callId: `audio-notice:${notice.capability}:${notice.state}:${redactAudioDiagnostics(notice.operationId, secrets)}`,
     toolName: notice.capability === "music" ? "pressmake_generate_music" : "pressmake_generate_sfx",
     ok,
     durationMs: 0,
@@ -241,13 +235,13 @@ export class AudioIntentNoticeLedger {
               });
               return {
                 ...projected,
-                createdAt: typeof item.createdAt === "string" ? item.createdAt : projected.createdAt,
-                updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : projected.updatedAt,
+                createdAt: Number.isFinite(Date.parse(item.createdAt)) ? new Date(item.createdAt).toISOString() : projected.createdAt,
               };
             })
-            .slice(-MAX_NOTICES_PER_PROJECT);
-          if (sanitized.length > 0) {
-            this.byProject.set(projectId, sanitized);
+            .filter((notice) => notice.projectId === projectId);
+          const deduplicated = new Map(sanitized.map((notice) => [notice.dedupeKey, notice]));
+          if (deduplicated.size > 0) {
+            this.byProject.set(projectId, [...deduplicated.values()].slice(-MAX_NOTICES_PER_PROJECT));
           }
         }
       }
@@ -280,12 +274,17 @@ export class AudioIntentNoticeLedger {
     const existingIdx = list.findIndex((entry) => entry.dedupeKey === notice.dedupeKey);
     if (existingIdx >= 0) {
       const existing = list[existingIdx]!;
+      if ((existing.state === "verified" || existing.state === "fallback_preview") &&
+          existing.state !== notice.state) {
+        return { notice: existing, deduplicated: true };
+      }
       const updated: AudioIntentNotice = {
         ...notice,
         createdAt: existing.createdAt,
         updatedAt: notice.updatedAt,
       };
-      list[existingIdx] = updated;
+      list.splice(existingIdx, 1);
+      list.push(updated);
       this.byProject.set(notice.projectId, list);
       this.persist();
       return { notice: updated, deduplicated: true };

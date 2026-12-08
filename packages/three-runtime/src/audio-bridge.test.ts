@@ -931,4 +931,44 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
 
     audio.dispose();
   });
+
+  it("rejects substituted bytes at a pinned path and clears playback proof when the BGM path changes", async () => {
+    const { createHash } = await import("node:crypto");
+    const fixture = new Uint8Array([1, 2, 3, 4]);
+    const assetSha256 = createHash("sha256").update(fixture).digest("hex");
+    const other = new Uint8Array([4, 3, 2, 1]);
+    const { ctx } = createMockThreeAudioContext("running");
+    const warned = vi.fn();
+    const audio = createThreeAudioBridge({
+      audioContext: ctx,
+      bgmUrl: "assets/audio/bgm.mp3",
+      bgmAssetSha256: assetSha256,
+      sfxUrls: { hit: "assets/audio/elevenlabs-heavy-hit.wav" },
+      cueAssetDigests: { hit: assetSha256 },
+      cueOperationIds: { hit: "original-hit-task", bgm: "original-bgm-task" },
+      onPlaybackFallback: warned,
+      fetcher: async (url) => (url.endsWith("/bgm.mp3") ? fixture : other).slice().buffer,
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.hit?.assetSha256).toBeUndefined();
+    await audio.preload();
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({
+      source: "asset", assetSha256, operationId: "original-bgm-task", assetPlayCount: 1,
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
+      source: "fallback", loaded: false, fallbackReason: "asset_digest_mismatch",
+    });
+    expect(warned).toHaveBeenCalledWith(expect.objectContaining({
+      cueId: "hit", operationId: "original-hit-task", warningMessage: "本局的「命中」音效读取失败，暂用内置音效。",
+    }));
+    audio.playSfx("hit");
+    expect(warned).toHaveBeenCalledTimes(1);
+    audio.playBgm("assets/audio/other.mp3");
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({ source: "blocked", assetPlayCount: 0 });
+    await audio.preload();
+    const newBgm = audio.getAudioProvenanceSnapshot().cues.bgm!;
+    expect(newBgm).toMatchObject({ source: "asset", assetPath: "assets/audio/other.mp3", assetPlayCount: 1 });
+    expect(newBgm.assetSha256).not.toBe(assetSha256);
+    expect(newBgm.operationId).toBeUndefined();
+    audio.dispose();
+  });
 });

@@ -487,4 +487,100 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     }
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps a scoped Workbench preview and its pending original recoverable", async () => {
+    const { openRuntime, readJob } = await makeFixture();
+    let finishExternal!: (response: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>(() => new Promise((resolve) => { finishExternal = resolve; }));
+    const runtime = openRuntime(fetchImpl);
+    const projectId = "proj-a";
+    const sessionId = "11111111-1111-4111-8111-111111111111";
+    const origin = "b".repeat(128);
+    const originalRequest = { projectId, idempotencyKey: origin, prompt: "guard hit", durationSec: 2 };
+    expect(await runtime.generateSfx(originalRequest, signal, { waitBudgetMs: 0 }))
+      .toMatchObject({ outcome: "pending", userNotice: "正在请求 ElevenLabs 生成音效。" });
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+
+    const previewId = `builtin-preview-${sessionId}-${sha256Hex(Buffer.from(origin))}`;
+    const previewRequest = {
+      ...originalRequest, idempotencyKey: previewId, providerId: "pressmake-procedural", retainForAdoption: true,
+    };
+    for (const mismatch of [{ projectId: "proj-b" }, { sessionId: "different-session" }, { caller: "agent" as const }]) {
+      expect(await runtime.generateSfx({ ...previewRequest, ...mismatch }, signal)).toMatchObject({
+        outcome: "failed", reasonCode: "procedural_consent_mismatch",
+      });
+    }
+    const accepted = await runtime.generateSfx(previewRequest, signal);
+    expect(accepted).toMatchObject({
+      outcome: "completed",
+      userNotice: "内置试听 · 原 ElevenLabs 任务未完成",
+      provenance: {
+        sessionId, operationId: previewId, originExternalOperationId: origin,
+        originExternalProvider: "elevenlabs", state: "fallback_preview",
+      },
+    });
+    expect(readJob(projectId, "sfx", origin)).toMatchObject({ providerId: "elevenlabs", status: "claimed" });
+    expect(readJob(projectId, "sfx", previewId)).toMatchObject({ providerId: "pressmake-procedural", status: "completed" });
+
+    const wav = synthesizeProceduralWavBuffer({ preset: "hit", seed: 62 }).wavBuffer;
+    finishExternal(new Response(new Uint8Array(wav), { headers: { "content-type": "audio/wav" } }));
+    await vi.waitFor(() => expect(readJob(projectId, "sfx", origin)?.status).toBe("completed"));
+    const restarted = openRuntime(fetchImpl);
+    const previewAgain = await restarted.resumeMediaOperation(projectId, "sfx", previewId, signal);
+    const originalAgain = await restarted.resumeMediaOperation(projectId, "sfx", origin, signal);
+    expect(previewAgain.result).toMatchObject({ provenance: accepted.provenance });
+    expect(originalAgain.result).toMatchObject({
+      provenance: { state: "verified", actualProvider: "elevenlabs", artifactSha256: sha256Hex(wav) },
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("retains the earlier external request in the agent turn without blocking the other capability", async () => {
+    const { openRuntime, readJob } = await makeFixture({ elevenLabsEnabled: false, elevenLabsDefault: false, includeKey: false });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const runtime = openRuntime(fetchImpl);
+    const args = { projectId: "proj-a", caller: "agent" as const, sessionId: "turn-a", prompt: "hit", agentAudioIntents: {} };
+    expect(await runtime.generateSfx({ ...args, providerId: "elevenlabs", idempotencyKey: "explicit-ext" }, signal))
+      .toMatchObject({ outcome: "failed", reasonCode: "provider_disabled" });
+    expect(await runtime.generateSfx({ ...args, providerId: "pressmake-procedural", idempotencyKey: "agent-builtin" }, signal))
+      .toMatchObject({ outcome: "failed", reasonCode: "procedural_consent_required" });
+    expect(await runtime.generateSfx({ ...args, idempotencyKey: "agent-auto" }, signal))
+      .toMatchObject({ outcome: "failed", reasonCode: "procedural_consent_required" });
+    expect(await runtime.generateMusic({ ...args, idempotencyKey: "music-auto" }, signal)).toMatchObject({
+      outcome: "completed", provider: "pressmake-procedural", userNotice: "内置音频",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readJob("proj-a", "sfx", "agent-auto")).toBeNull();
+  });
+
+  it("isolates out-of-order Main completions for two projects sharing an operation ID", async () => {
+    const { openRuntime, readJob } = await makeFixture();
+    const projectA = Promise.withResolvers<Response>();
+    const projectB = Promise.withResolvers<Response>();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockImplementationOnce(() => projectA.promise)
+      .mockImplementationOnce(() => projectB.promise);
+    const runtime = openRuntime(fetchImpl);
+    const idempotencyKey = "shared-sfx-operation";
+    for (const projectId of ["proj-a", "proj-b"]) {
+      expect(await runtime.generateSfx(
+        { projectId, idempotencyKey, prompt: "punch", durationSec: 2 }, signal, { waitBudgetMs: 0 },
+      )).toMatchObject({ outcome: "pending" });
+    }
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+    const wavA = synthesizeProceduralWavBuffer({ preset: "coin", seed: 10 }).wavBuffer;
+    const wavB = synthesizeProceduralWavBuffer({ preset: "hit", seed: 20 }).wavBuffer;
+    const response = (bytes: Buffer) => new Response(new Uint8Array(bytes), { headers: { "content-type": "audio/wav" } });
+    projectB.resolve(response(wavB));
+    await vi.waitFor(() => expect(readJob("proj-b", "sfx", idempotencyKey)?.status).toBe("completed"));
+    expect(readJob("proj-a", "sfx", idempotencyKey)?.status).toBe("claimed");
+    projectA.resolve(response(wavA));
+    await vi.waitFor(() => expect(readJob("proj-a", "sfx", idempotencyKey)?.status).toBe("completed"));
+    for (const [projectId, bytes] of [["proj-a", wavA], ["proj-b", wavB]] as const) {
+      expect((await runtime.resumeMediaOperation(projectId, "sfx", idempotencyKey, signal)).result).toMatchObject({
+        outcome: "completed",
+        provenance: { projectId, operationId: idempotencyKey, artifactSha256: sha256Hex(bytes) },
+      });
+    }
+  });
 });

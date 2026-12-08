@@ -262,7 +262,7 @@ describe("ElevenLabs Audio Adapters (elevenlabs-audio.ts)", () => {
         const msg = err instanceof Error ? err.message : String(err);
         expect(msg).toContain(`HTTP ${status}`);
         expect(msg).not.toContain(secret);
-        expect(msg).toContain("[REDACTED_SECRET]");
+        expect(msg).not.toMatch(/Invalid key|Bad input|Rate limit hit|Upstream crash/);
       }
     }
   });
@@ -488,9 +488,15 @@ it("requires HTTPS for ElevenLabs, refuses API redirects, and strips signed diag
   await expect(generateMusicWithElevenLabs({ apiKey, prompt: "ambient", fetchImpl })).rejects.toThrow(/refused an API redirect/);
   expect(fetchImpl).toHaveBeenCalledOnce();
   expect(fetchImpl.mock.calls[0]![1]).toMatchObject({ redirect: "manual", headers: { "xi-api-key": apiKey } });
-  fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ detail: `Failed ${url} with ${apiKey}` }), { status: 500 }));
+  fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ detail: `OPAQUE_BODY_CANARY ${url} with ${apiKey}` }), { status: 500 }));
   await expect(generateSfxWithElevenLabs({ apiKey, prompt: "coin", fetchImpl })).rejects.toThrow(
-    /Failed \[REDACTED_SIGNED_URL\] with \[REDACTED_SECRET\]/,
+    /^ElevenLabs SFX: upstream server error \(HTTP 500\)$/,
+  );
+  fetchImpl.mockResolvedValueOnce(new Response(new Uint8Array(makeFakeMp3()), {
+    headers: { "content-type": "audio/wav; private=OPAQUE_HEADER_CANARY" },
+  }));
+  await expect(generateSfxWithElevenLabs({ apiKey, prompt: "coin", fetchImpl })).rejects.toThrow(
+    /^ElevenLabs SFX returned invalid binary audio payload \(expected MP3, WAV, Ogg, FLAC, or M4A with matching MIME and positive duration\)$/,
   );
   fetchImpl.mockResolvedValueOnce(new Response(new Uint8Array(makeFakeMp3())));
   await expect(generateSfxWithElevenLabs({ prompt: "coin", baseUrl: "http://[::1]:9900", fetchImpl }))
