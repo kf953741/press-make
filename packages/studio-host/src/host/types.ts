@@ -34,6 +34,7 @@ import type {
   TurnQuestionnaire,
   TurnVerificationTrack,
   UserPromptImageAttachment,
+  ViewportId,
   WorldThemeId,
 } from "@pressmake/protocol";
 import type { LiveGrowthMedia, LiveGrowthMediaLease } from "./turn-helpers/live-growth-media.js";
@@ -180,6 +181,9 @@ export interface SequencedStudioEvent {
 export interface StudioCandidatePlaytestResult {
   ok: boolean;
   promotable: boolean;
+  partial?: boolean;
+  evaluatedViewports?: ViewportId[];
+  requiredViewports?: ViewportId[];
   passedCount: number;
   totalCount: number;
   failedAssertions: string[];
@@ -304,7 +308,7 @@ export interface StudioCodingSessionFactoryParams {
     signal?: AbortSignal;
     seed?: number;
     sceneId?: string;
-    viewports?: Array<"desktop" | "mobile">;
+    viewports?: readonly ViewportId[];
   }) => Promise<StudioCandidatePlaytestResult>;
   playSession?: (args: StudioPlaySessionActionRequest) => Promise<StudioPlaySessionActionResult>;
 }

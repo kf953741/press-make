@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MOBILE_PORTRAIT_VIEWPORT_PRESET,
   PlaytestEvidenceSchema,
   type BuiltArtifact,
   type CodingRunRequest,
@@ -4558,6 +4559,313 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         } finally {
           rawDb.close();
         }
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 3 Lane C: bindFightingUiCraftProfile upgrades trusted policy one-way under lease/CAS, preserves history, accepts exact original adapter in registerProjectPolicy, and blocks smoke/tampered PNGs", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-r3c-fighting-bind-"));
+    try {
+      const ledgerPath = path.join(root, "ledger.sqlite");
+      const casDir = path.join(root, "cas");
+      const ledger = new LocalLedger(ledgerPath);
+      const engine = makeFakeEngine();
+      const meta: ProjectMeta = {
+        projectId: "proj-r3c-fighter",
+        name: "Blade Arena",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-09T00:00:00.000Z",
+      };
+      const engineBase = engine.playtestProfile(meta);
+      const baseProfile: PlaytestProfile = {
+        ...engineBase,
+        viewports: [...engineBase.viewports, MOBILE_PORTRAIT_VIEWPORT_PRESET],
+      };
+      const suiteVersion = "2.0.0";
+
+      try {
+        ledger.createProject(meta, { profile: baseProfile, expectedSuiteVersion: suiteVersion });
+        const beforePointers = ledger.getProject(meta.projectId)!.pointers;
+        expect(ledger.getProjectPolicy(meta.projectId)?.profile.uiCraftProfile).toBeUndefined();
+        expect(ledger.getProjectPolicy(meta.projectId)?.profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile"]);
+
+        const lease1 = ledger.acquireMaintenanceLease(meta.projectId);
+        // Active write blocks a second maintenance lease
+        expect(() => ledger.acquireMaintenanceLease(meta.projectId)).toThrow(LedgerConflictError);
+
+        // Wrong expectedRevision rejected
+        expect(() =>
+          ledger.bindFightingUiCraftProfile({
+            projectId: meta.projectId,
+            binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
+            expectedRevision: 99,
+            lease: lease1,
+          }),
+        ).toThrow(LedgerConflictError);
+
+        // Duplicate fighter IDs rejected
+        expect(() =>
+          ledger.bindFightingUiCraftProfile({
+            projectId: meta.projectId,
+            binding: { fighterIds: ["hero", "hero"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
+            expectedRevision: 0,
+            lease: lease1,
+          }),
+        ).toThrow(PromotionGateError);
+
+        // Valid one-way bind attaches fighting-ui-v1, explicit actor/HUD/HP bindings, and mobile-landscape!
+        const bound = ledger.bindFightingUiCraftProfile({
+          projectId: meta.projectId,
+          binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
+          expectedRevision: 0,
+          expectedCasVersion: beforePointers.casVersion,
+          lease: lease1,
+        });
+        expect(bound.profile.uiCraftProfile).toBe("fighting-ui-v1");
+        expect(bound.profile.fighterUiEvidence).toEqual({
+          fighterIds: ["hero", "rival"],
+          defenderHudId: "p2",
+          defenderHpMetric: "defenderHp",
+        });
+        expect(bound.profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile", "mobile-landscape"]);
+        expect(bound.profile.viewports[2]).toEqual({
+          id: "mobile-landscape",
+          width: 844,
+          height: 390,
+          isMobile: true,
+          hasTouch: true,
+        });
+        // Preserves previewRev, casVersion, published pointers, workerEpoch, and expectedSuiteVersion!
+        expect(ledger.getProject(meta.projectId)!.pointers).toEqual({
+          ...beforePointers,
+          updatedAt: expect.any(String),
+        });
+        expect(bound.expectedSuiteVersion).toBe(suiteVersion);
+
+        // Idempotent on identical binding
+        const repeat = ledger.bindFightingUiCraftProfile({
+          projectId: meta.projectId,
+          binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
+          expectedRevision: 0,
+          lease: lease1,
+        });
+        expect(repeat.profile).toEqual(bound.profile);
+
+        // Conflict error on mismatched binding
+        expect(() =>
+          ledger.bindFightingUiCraftProfile({
+            projectId: meta.projectId,
+            binding: { fighterIds: ["hero", "boss"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
+            expectedRevision: 0,
+            lease: lease1,
+          }),
+        ).toThrow(LedgerConflictError);
+
+        ledger.releaseMaintenanceLease(meta.projectId, lease1.leaseId);
+
+        // registerProjectPolicy accepts exact original adapter profile (read-only equality!) without downgrading!
+        expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, suiteVersion)).not.toThrow();
+        expect(ledger.getProjectPolicy(meta.projectId)?.profile.uiCraftProfile).toBe("fighting-ui-v1");
+        expect(ledger.getProjectPolicy(meta.projectId)?.profile.viewports.map((v) => v.id)).toEqual([
+          "desktop",
+          "mobile",
+          "mobile-landscape",
+        ]);
+
+        // registerProjectPolicy STILL rejects weakened adapter profile or changed suite version!
+        expect(() =>
+          ledger.registerProjectPolicy(meta.projectId, { ...baseProfile, bootTimeoutMs: baseProfile.bootTimeoutMs + 5000 }, suiteVersion),
+        ).toThrow(PromotionGateError);
+        expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, "9.9.9")).toThrow(PromotionGateError);
+        expect(() =>
+          ledger.registerProjectPolicy(
+            meta.projectId,
+            { ...bound.profile, fighterUiEvidence: { fighterIds: ["a", "b"], defenderHudId: "p2", defenderHpMetric: "hp" } },
+            suiteVersion,
+          ),
+        ).toThrow(PromotionGateError);
+
+        // Tampered uiCraft PNG on disk is rejected inside commitVerifiedRevision!
+        const epoch = ledger.bumpWorkerEpoch(meta.projectId);
+        const begin = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-r3c-tamper",
+            projectId: meta.projectId,
+            kind: "create",
+            prompt: "Fighting arena v1",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epoch,
+            createdAt: "2026-12-09T00:00:00.000Z",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+          "att-r3c-tamper",
+        );
+        const digest = sha256Hex("fighter-artifact-1");
+        const srcRev = sha256Hex("fighter-source-1");
+        ledger.recordAttemptBuildCandidate({
+          projectId: meta.projectId,
+          attemptId: begin.attempt.attemptId,
+          expectedWorkerEpoch: epoch,
+          sourceRev: srcRev,
+          artifactDigestHex: digest,
+          seed: baseProfile.defaultSeed,
+          startSceneId: baseProfile.defaultSceneId,
+        });
+        const evFramesDir = path.join(casDir, "evidence", begin.attempt.attemptId, "frames");
+        await mkdir(evFramesDir, { recursive: true });
+        const pngBytes = makeRealValidPng(4, 4, 180);
+        const pngSha = sha256Hex(pngBytes);
+        const uiCraftViewports = [];
+        for (const vpId of ["desktop", "mobile", "mobile-landscape"] as const) {
+          const writeFrame = async (role: string) => {
+            const rel = `evidence/${begin.attempt.attemptId}/frames/ui-craft-${vpId}-${role}.png`;
+            await writeFile(path.join(casDir, rel), pngBytes);
+            return rel;
+          };
+          const titlePath = await writeFrame("title");
+          const worldPath = await writeFrame("title-world");
+          const beforePath = await writeFrame("before-hit");
+          const holdPath = await writeFrame("hold");
+          const settledPath = await writeFrame("settled");
+          const measurements =
+            vpId === "desktop"
+              ? [{ id: "desktop_round_timer_center" as const, status: "pass" as const, measuredValue: 0, threshold: 19.2, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha }]
+              : vpId === "mobile"
+                ? [
+                    { id: "mobile_portrait_fighter_height" as const, status: "pass" as const, actorId: "hero", measuredValue: 0.25, threshold: 0.2, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha },
+                    { id: "first_action_hint_non_overlap" as const, status: "pass" as const, measuredValue: 0, threshold: 0, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha },
+                  ]
+                : [{ id: "first_action_hint_non_overlap" as const, status: "pass" as const, measuredValue: 0, threshold: 0, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha }];
+          uiCraftViewports.push(
+            {
+              viewportId: vpId,
+              phase: "menu",
+              status: "measured" as const,
+              findings: [],
+              frames: [
+                { role: "title" as const, path: titlePath, sha256Hex: pngSha, tick: 2, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                { role: "title-world" as const, path: worldPath, sha256Hex: pngSha, tick: 2, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+              ],
+            },
+            {
+              viewportId: vpId,
+              phase: "playing",
+              status: "measured" as const,
+              findings: [],
+              frames: [
+                { role: "before-hit" as const, path: beforePath, sha256Hex: pngSha, tick: 10, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                { role: "hold" as const, path: holdPath, sha256Hex: pngSha, tick: 16, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                { role: "settled" as const, path: settledPath, sha256Hex: pngSha, tick: 30, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+              ],
+              measurements,
+            },
+          );
+        }
+        const fullEvidence = PlaytestEvidenceSchema.parse({
+          evidenceId: "ev-r3c-fighter-1",
+          artifactDigestHex: digest,
+          testSuiteVersion: suiteVersion,
+          seed: baseProfile.defaultSeed,
+          startSceneId: baseProfile.defaultSceneId,
+          gameplayMode: "action",
+          hookDetected: true,
+          smokePromotionAuthorized: false,
+          verificationLevel: "gameplay_verified",
+          promotable: true,
+          environments: bound.profile.viewports.map((vp) => ({
+            browserName: "chromium",
+            browserVersion: "136.0.0.0",
+            gpuBackend: "angle-metal",
+            renderMode: "hardware",
+            webgl2Available: true,
+            viewportId: vp.id,
+            viewportWidth: vp.width,
+            viewportHeight: vp.height,
+          })),
+          assertions: bound.profile.viewports.flatMap((vp) =>
+            bound.profile.mandatoryAssertions.map((id) => ({
+              id,
+              viewportId: vp.id,
+              name: id,
+              mandatory: true,
+              passed: true,
+              screenshotPath: `evidence/${begin.attempt.attemptId}/${vp.id}.png`,
+            })),
+          ),
+          contactSheetPaths: bound.profile.viewports.map((vp) => `evidence/${begin.attempt.attemptId}/${vp.id}.png`),
+          uiCraft: {
+            policyVersion: "ui-craft-v2",
+            profile: "fighting-ui-v1",
+            status: "measured",
+            verdict: "pass",
+            artifactDigestHex: digest,
+            viewports: uiCraftViewports,
+            findings: [],
+          },
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          durationMs: 120,
+          createdAt: "2026-12-09T00:00:00.000Z",
+        });
+
+        const testSnapshot = {
+          formatVersion: 1 as const,
+          adapterKind: "mock" as const,
+          provider: "mock",
+          modelId: "mock-v1",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: "2026-12-09T00:00:00.000Z",
+        };
+        // Tamper with mobile-landscape before-hit PNG -> commit MUST reject!
+        const tamperedFile = path.join(evFramesDir, "ui-craft-mobile-landscape-before-hit.png");
+        await writeFile(tamperedFile, Buffer.from("tampered-bytes"));
+        expect(() =>
+          ledger.commitVerifiedRevision({
+            projectId: meta.projectId,
+            attemptId: begin.attempt.attemptId,
+            commandId: begin.attempt.commandId,
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            expectedWorkerEpoch: epoch,
+            sourceRev: srcRev,
+            artifactDigestHex: digest,
+            artifactDigestLabel: sha256Base32("fighter-artifact-1"),
+            evidence: fullEvidence,
+            sessionSnapshot: testSnapshot,
+            summary: "Tampered PNG commit",
+            expectedTestSuiteVersion: suiteVersion,
+          }),
+        ).toThrow(PromotionGateError);
+        expect(ledger.getProject(meta.projectId)?.pointers.previewRev).toBeNull();
+
+        // Restore valid PNG bytes -> commit succeeds cleanly!
+        await writeFile(tamperedFile, pngBytes);
+        const committed = ledger.commitVerifiedRevision({
+          projectId: meta.projectId,
+          attemptId: begin.attempt.attemptId,
+          commandId: begin.attempt.commandId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          expectedWorkerEpoch: epoch,
+          sourceRev: srcRev,
+          artifactDigestHex: digest,
+          artifactDigestLabel: sha256Base32("fighter-artifact-1"),
+          evidence: fullEvidence,
+          sessionSnapshot: testSnapshot,
+          summary: "Clean 3-viewport fighting commit",
+          expectedTestSuiteVersion: suiteVersion,
+        });
+        expect(committed.revision.revision).toBe(1);
       } finally {
         ledger.close();
       }

@@ -266,4 +266,11 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
     expect(plan).toMatchObject({ ok: false, permission: "denied", operationId: "plan.ask_questionnaire" });
     expect(exec).not.toHaveBeenCalled();
   });
+
+  it("Round 3 Lane C: exposes desktop/mobile/mobile-landscape in playtest_candidate schema and instructs omitting viewports for final check", () => {
+    const spec = DEFAULT_OPERATION_REGISTRY.get("verify.playtest_candidate");
+    expect(spec?.unifiedActionDoc).toContain("omit `viewports`");
+    const viewportsProp = (spec?.inputSchema?.properties as Record<string, { items?: { enum?: string[] } }> | undefined)?.viewports;
+    expect(viewportsProp?.items?.enum).toEqual(["desktop", "mobile", "mobile-landscape"]);
+  });
 });

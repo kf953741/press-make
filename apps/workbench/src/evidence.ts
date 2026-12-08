@@ -25,6 +25,9 @@ const UI_CRAFT_FINDING_LABELS: Record<UiCraftFindingCode, string> = {
   TITLE_FIGHTER_OCCLUSION: "标题界面遮挡了角色",
   FIGHTER_HUD_RESPONSE_MISSING: "血条受击反馈缺失",
   HUMANOID_ACTION_UNRIGGED: "角色缺少骨骼动作驱动",
+  ROUND_TIMER_OFF_CENTER: "桌面端回合计时器未居中",
+  PORTRAIT_FIGHTER_TOO_SMALL: "竖屏角色可视高度过小",
+  FIRST_ACTION_HINT_OVERLAPS_FOCUS: "首操作提示遮挡角色焦点",
 };
 
 export interface RevisionEvidenceSummary {
@@ -63,6 +66,7 @@ function summarizeUiCraftForEvidence(
       !hasCompleteFightingUiCraftFrames(uiCraft, evidence.environments.map((env) => env.viewportId), {
         seed: evidence.seed,
         startSceneId: evidence.startSceneId,
+        requireV2Measurements: uiCraft.policyVersion === "ui-craft-v2",
       })
     )
   );
@@ -159,7 +163,12 @@ export function buildPlaytestPolishPrompt(
   const sizes = (evidence.environments ?? []).flatMap(env => {
     const size = env.gameplayCanvasSize;
     if (!size) return [];
-    const target = env.viewportId === "desktop" ? "桌面" : "模拟触屏";
+    const target =
+      env.viewportId === "desktop"
+        ? "桌面"
+        : env.viewportId === "mobile-landscape"
+          ? "横屏触屏"
+          : "模拟触屏";
     return [`${target}：实渲染 ${size.widthPx}×${size.heightPx}，画布显示 ${Math.round(size.cssWidth)}×${Math.round(size.cssHeight)} CSS 像素`];
   });
   const uiCraftLine = uiCraftFindings?.length

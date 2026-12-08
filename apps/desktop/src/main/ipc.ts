@@ -1553,12 +1553,12 @@ export function registerDesktopIpc(params: {
             ...(assetTier ? { assetTier } : {}),
           }
         : undefined;
-    const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, async () => {
+    return await withActiveSession({ projectId: req.projectId, projectSessionId }, async () => {
       const resolvedReferenceImage = await resolveModel3dReferenceImage(referenceImage, activeProject!.workspaceDir);
       currentSessionFor({ projectId: req.projectId, projectSessionId });
       const effectiveMode = resolvedReferenceImage ? "image-to-3d" : req.mode;
       const effectivePrompt = req.prompt?.trim() || "Generate a clean game-ready 3D model matching the reference image";
-      return requireAiRuntime().generateModel3d(
+      const result = await requireAiRuntime().generateModel3d(
         {
           ...req,
           prompt: effectivePrompt,
@@ -1569,8 +1569,8 @@ export function registerDesktopIpc(params: {
         new AbortController().signal,
         ...mediaWait(waitSeconds),
       );
+      return await serializeModel3d(result, assetProfile);
     });
-    return await serializeModel3d(result, assetProfile);
   });
 
   handle(IPC_CHANNELS.resumeMediaOperation, async (_ev, rawReq) => {
@@ -1579,17 +1579,22 @@ export function registerDesktopIpc(params: {
       assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
       waitSeconds: mediaWaitSeconds,
     }).strict().parse(rawReq);
-    const result = await withActiveSession(req, () =>
-      requireAiRuntime().resumeMediaOperation(
+    return await withActiveSession(req, async () => {
+      const result = await requireAiRuntime().resumeMediaOperation(
         req.projectId,
         req.kind,
         req.operationId,
         new AbortController().signal,
         ...mediaWait(req.waitSeconds),
-      ));
-    return result.kind === "model3d"
-      ? { ...result, result: await serializeModel3d(result.result, req.assetProfile ?? result.collectionOptions?.assetProfile) }
-      : result;
+      );
+      if (result.kind !== "model3d") return result;
+      // Journal-persisted collectionOptions ALWAYS take precedence over legacy/compat IPC args.
+      const resolvedProfile = result.collectionOptions?.assetProfile ?? req.assetProfile;
+      return {
+        ...result,
+        result: await serializeModel3d(result.result, resolvedProfile),
+      };
+    });
   });
 
   handle(IPC_CHANNELS.probeBlenderStatus, () => discoverBlenderCli());

@@ -13,6 +13,7 @@ import {
 import {
   LocalCasStore,
   LocalLedger,
+  buildPlaytestProfileWithDesignProbes,
   readDesignConstraintsFromSourceRev,
   TurnOrchestrator,
   assertLocalNonNetworkRoot,
@@ -203,6 +204,7 @@ export async function runCliCommand(
         "  pressmake playtest [dir] [--seed 42] [--json] [--measure-frame-cadence] [--require-quality deliverable|playable_needs_polish]",
         "  pressmake commit [dir] [--message <summary>]",
         "  pressmake tune [dir] <key=value>...",
+        "  pressmake bind-fighting-ui [dir] --fighters <id1,id2> --defender-hud <id> --defender-hp <metric> --expected-revision <n>",
         "  pressmake rollback [dir] <targetRevision>",
         "  pressmake publish [dir] [revision] [--domain pmplay.gg | --local | --target cloudflare-pages|s3-r2|github-pages|byo-zip ...]",
         "    --target byo-zip --out <zipPath> [--include-launchers] [--custom-domain <url>]",
@@ -377,8 +379,10 @@ export async function runCliCommand(
           (policy.profile.engineId === "three-3d" || policy.profile.skeletonId === "puzzle-room-3d" ||
             (policy.profile.engineId === "godot-4" && policy.profile.defaultSceneId === "puzzle-room-main"));
         const design = await readDesignConstraintsFromSourceRev(ctx.store, sourceRev);
-        const profile = { ...policy.profile, ...(needs3DQuality ? { requireHardware3D: true } : {}),
-          ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}) };
+        const profile = buildPlaytestProfileWithDesignProbes(
+          { ...policy.profile, ...(needs3DQuality ? { requireHardware3D: true } : {}) },
+          design,
+        );
         const evDir = path.join(ctx.store.evidenceDir, `cli-${Date.now()}`);
         const evidence = await ctx.playtest.run({
           artifact: sealed,
@@ -484,6 +488,8 @@ export async function runCliCommand(
           session: cliCommitSession,
           playtest: ctx.playtest,
         });
+        const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+        const strictUiCraft = policy?.profile.uiCraftProfile === "fighting-ui-v1";
         const now = new Date().toISOString();
         const isFirst = proj.pointers.previewRev === null;
         const res = await orch.execute(
@@ -510,6 +516,8 @@ export async function runCliCommand(
                 createdAt: now,
                 expiresAt: new Date(Date.now() + 120_000).toISOString(),
               },
+          undefined,
+          strictUiCraft ? { verificationTrack: "full_gate" } : undefined,
         );
         if (!res.committed) {
           return { exitCode: 1, stdout: "", stderr: `Commit rejected: ${res.errorMessage}` };
@@ -560,18 +568,24 @@ export async function runCliCommand(
           session: createPreservingCliSession(existingSnap),
           playtest: ctx.playtest,
         });
+        const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+        const strictUiCraft = policy?.profile.uiCraftProfile === "fighting-ui-v1";
         const now = new Date().toISOString();
-        const res = await orch.execute({
-          commandId: `cli-tune-${randomUUID()}`,
-          projectId: ctx.project.projectId,
-          expectedRevision: proj.pointers.previewRev ?? 0,
-          expectedCasVersion: proj.pointers.casVersion,
-          workerEpoch: proj.pointers.workerEpoch,
-          kind: "tune_apply",
-          tuningPatch: patch,
-          createdAt: now,
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-        });
+        const res = await orch.execute(
+          {
+            commandId: `cli-tune-${randomUUID()}`,
+            projectId: ctx.project.projectId,
+            expectedRevision: proj.pointers.previewRev ?? 0,
+            expectedCasVersion: proj.pointers.casVersion,
+            workerEpoch: proj.pointers.workerEpoch,
+            kind: "tune_apply",
+            tuningPatch: patch,
+            createdAt: now,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          },
+          undefined,
+          strictUiCraft ? { verificationTrack: "full_gate" } : undefined,
+        );
         if (!res.committed) {
           return { exitCode: 1, stdout: "", stderr: `Tune rejected: ${res.errorMessage}` };
         }
@@ -580,6 +594,79 @@ export async function runCliCommand(
           stdout: `Committed v${res.revision!.revision} (${res.revision!.artifactDigestLabel})`,
           stderr: "",
         };
+      } finally {
+        ctx.ledger.close();
+      }
+    }
+
+    if (cmd === "bind-fighting-ui") {
+      const { dir, values } = parseProjectArgs(rest, [
+        "--fighters",
+        "--defender-hud",
+        "--defender-hp",
+        "--expected-revision",
+      ]);
+      const rawFighters = values.get("--fighters");
+      const defenderHudId = values.get("--defender-hud");
+      const defenderHpMetric = values.get("--defender-hp");
+      const rawExpectedRev = values.get("--expected-revision");
+      if (!rawFighters || !defenderHudId || !defenderHpMetric || rawExpectedRev === undefined) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr:
+            "Usage: pressmake bind-fighting-ui <dir> --fighters <id1,id2> --defender-hud <id> --defender-hp <metric> --expected-revision <n>",
+        };
+      }
+      const fighterParts = rawFighters.split(",").map((s) => s.trim());
+      if (fighterParts.length !== 2 || !fighterParts[0] || !fighterParts[1] || fighterParts[0] === fighterParts[1]) {
+        throw new Error("--fighters requires two distinct comma-separated actor IDs (<id1,id2>)");
+      }
+      if (!/^\d+$/.test(rawExpectedRev)) {
+        throw new Error(`Invalid --expected-revision "${rawExpectedRev}": must be a non-negative integer`);
+      }
+      const expectedRevision = Number.parseInt(rawExpectedRev, 10);
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+        throw new Error(`Invalid --expected-revision "${rawExpectedRev}": must be a non-negative integer`);
+      }
+
+      const ctx = await openLocalProject(dir, { recoverOnOpen: false });
+      try {
+        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+        if (!sync) {
+          throw new Error(`Project not found in ledger: ${ctx.project.projectId}`);
+        }
+        const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId, {
+          leaseId: `maint-bind-fighting-ui-${randomUUID()}`,
+          expectedWorkerEpoch: sync.workerEpoch,
+        });
+        try {
+          const updated = ctx.ledger.bindFightingUiCraftProfile({
+            projectId: ctx.project.projectId,
+            binding: {
+              fighterIds: [fighterParts[0], fighterParts[1]],
+              defenderHudId,
+              defenderHpMetric,
+            },
+            expectedRevision,
+            expectedCasVersion: sync.casVersion,
+            lease,
+          });
+          return {
+            exitCode: 0,
+            stdout: [
+              `Bound trusted fighting-ui-v1 profile on "${ctx.project.name}" (${ctx.project.projectId})`,
+              `  fighters:      ${updated.profile.fighterUiEvidence!.fighterIds.join(", ")}`,
+              `  defenderHud:   ${updated.profile.fighterUiEvidence!.defenderHudId}`,
+              `  defenderHp:    ${updated.profile.fighterUiEvidence!.defenderHpMetric}`,
+              `  viewports:     ${updated.profile.viewports.map((vp) => vp.id).join(", ")}`,
+              `  suite:         ${updated.expectedSuiteVersion}`,
+            ].join("\n"),
+            stderr: "",
+          };
+        } finally {
+          ctx.ledger.releaseMaintenanceLease(ctx.project.projectId, lease.leaseId);
+        }
       } finally {
         ctx.ledger.close();
       }

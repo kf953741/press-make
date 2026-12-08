@@ -46,6 +46,7 @@ import {
   SimulationScenarioSchema,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
+  ViewportIdSchema,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   buildSlotImagePrompt,
@@ -73,6 +74,7 @@ import {
   type TurnQuestionnaire,
   type VfxRecipeDocument,
   type VfxSurfaceMode,
+  type ViewportId,
   type WorldThemeId,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, probeAudioAsset, sha256Hex } from "@pressmake/protocol/node";
@@ -135,6 +137,9 @@ export interface CandidatePlaytestToolOutput {
   qualityAssessment?: import("@pressmake/protocol").QualityAssessment;
   ok: boolean;
   promotable: boolean;
+  partial?: boolean;
+  evaluatedViewports?: ViewportId[];
+  requiredViewports?: ViewportId[];
   passedCount: number;
   totalCount: number;
   failedAssertions: string[];
@@ -363,7 +368,7 @@ export interface UnifiedHostToolCallbacks {
     signal?: AbortSignal;
     seed?: number;
     sceneId?: string;
-    viewports?: Array<"desktop" | "mobile">;
+    viewports?: readonly ViewportId[];
   }) => Promise<CandidatePlaytestToolOutput>;
   playSession?: (args: UnifiedHostPlaySessionArgs) => Promise<UnifiedHostPlaySessionOutput>;
   simulateGame?: (opts: SimulationScenario & {
@@ -1315,15 +1320,34 @@ async function executeHostOperation(
       if (!ctx.callbacks?.playtestCandidate) {
         throw new Error("In-turn candidate playtest is not enabled for this session");
       }
-      const viewports = Array.isArray(rawArgs.viewports)
-        ? (rawArgs.viewports.filter((v) => v === "desktop" || v === "mobile") as Array<"desktop" | "mobile">)
-        : undefined;
+      let viewports: ViewportId[] | undefined;
+      if (rawArgs.viewports !== undefined) {
+        if (!Array.isArray(rawArgs.viewports)) {
+          throw new Error(
+            `viewports must be a non-empty array of valid viewport IDs (${ViewportIdSchema.options.join(", ")})`,
+          );
+        }
+        if (rawArgs.viewports.length === 0) {
+          throw new Error("viewports must not be empty; omit viewports to run the full trusted project profile");
+        }
+        const validated: ViewportId[] = [];
+        for (const item of rawArgs.viewports) {
+          const parsedVp = ViewportIdSchema.safeParse(item);
+          if (!parsedVp.success) {
+            throw new Error(
+              `Invalid viewport "${String(item)}"; expected one of: ${ViewportIdSchema.options.join(", ")}`,
+            );
+          }
+          if (!validated.includes(parsedVp.data)) validated.push(parsedVp.data);
+        }
+        viewports = validated;
+      }
       const out = await ctx.callbacks.playtestCandidate({
         candidateWorkspaceDir: ctx.workspaceDir,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
         ...(typeof rawArgs.seed === "number" ? { seed: rawArgs.seed } : {}),
         ...(typeof rawArgs.sceneId === "string" && rawArgs.sceneId.trim() ? { sceneId: rawArgs.sceneId.trim() } : {}),
-        ...(viewports && viewports.length > 0 ? { viewports } : {}),
+        ...(viewports ? { viewports } : {}),
       });
       const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
       for (const rawUrl of (out.screenshotDataUrls ?? []).slice(0, 4)) {
@@ -1334,6 +1358,9 @@ async function executeHostOperation(
       const summaryObj = {
         ok: out.ok,
         promotable: out.promotable,
+        ...(out.partial ? { partial: true } : {}),
+        ...(out.evaluatedViewports ? { evaluatedViewports: out.evaluatedViewports } : {}),
+        ...(out.requiredViewports ? { requiredViewports: out.requiredViewports } : {}),
         passedCount: out.passedCount,
         totalCount: out.totalCount,
         failedAssertions: out.failedAssertions,

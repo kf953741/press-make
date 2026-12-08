@@ -22,6 +22,7 @@ import {
   type PlaytestProfile,
   type ProjectSkillSummary,
   type RevisionRecord,
+  type ViewportId,
 } from "@pressmake/protocol";
 import {
   TurnOrchestrator,
@@ -2308,7 +2309,7 @@ export class StudioHost {
     candidateWorkspaceDir: string;
     seed?: number;
     sceneId?: string;
-    viewports?: Array<"desktop" | "mobile">;
+    viewports?: readonly ViewportId[];
     turnToken?: string;
     trustedCreatorRequest?: string;
     approvedDirectorChecklist?: readonly string[];
@@ -2918,6 +2919,11 @@ export class StudioHost {
     }
 
     const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const projectPolicy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+    const effectiveVerificationTrack =
+      projectPolicy?.profile.uiCraftProfile === "fighting-ui-v1"
+        ? "full_gate"
+        : params.verificationTrack;
     const existingSnap =
       sync && sync.previewRev !== null
         ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
@@ -3042,7 +3048,7 @@ export class StudioHost {
             ? { maxAiRepairRounds: params.maxAiRepairRounds }
             : {}),
           ...(params.effortMode ? { effortMode: params.effortMode } : {}),
-          ...(params.verificationTrack ? { verificationTrack: params.verificationTrack } : {}),
+          ...(effectiveVerificationTrack ? { verificationTrack: effectiveVerificationTrack } : {}),
           ...(params.tryReuseVerifiedEvidence
             ? { tryReuseVerifiedEvidence: params.tryReuseVerifiedEvidence }
             : {}),

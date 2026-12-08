@@ -355,4 +355,139 @@ describe("Workbench evidence uiCraft canonical harmonization & summaries", () =>
       uiCraftStatus: "missing",
     });
   });
+
+  it("surfaces ui-craft-v2 redline labels (timer, portrait height, hint overlap) and flags missing v2 measurements while staying backward-compatible with ui-craft-v1", () => {
+    const v2FindingsEv = makeEvidence({
+      qualityAssessment: baseQuality,
+      uiCraft: {
+        policyVersion: "ui-craft-v2",
+        profile: "fighting-ui-v1",
+        status: "measured",
+        verdict: "fix_first",
+        artifactDigestHex: digest,
+        noticeZh: "游戏界面待调整",
+        viewports: [
+          {
+            viewportId: "desktop",
+            phase: "playing",
+            status: "measured",
+            findings: [
+              {
+                code: "ROUND_TIMER_OFF_CENTER",
+                severity: "blocking",
+                confidence: "confirmed",
+                viewportId: "desktop",
+                phase: "playing",
+                target: "round-timer",
+                message: "Timer center drifts 128px from content center",
+              },
+            ],
+          },
+          {
+            viewportId: "mobile",
+            phase: "playing",
+            status: "measured",
+            findings: [
+              {
+                code: "PORTRAIT_FIGHTER_TOO_SMALL",
+                severity: "blocking",
+                confidence: "confirmed",
+                viewportId: "mobile",
+                phase: "playing",
+                target: "hero",
+                message: "Visible fighter height 14% < 20%",
+              },
+              {
+                code: "FIRST_ACTION_HINT_OVERLAPS_FOCUS",
+                severity: "blocking",
+                confidence: "confirmed",
+                viewportId: "mobile",
+                phase: "playing",
+                target: "hero",
+                message: "Hint overlaps active fighter focus",
+              },
+            ],
+          },
+        ],
+        findings: [],
+      },
+    });
+    const summary = summarizeRevisionEvidence(v2FindingsEv);
+    expect(summary.label).toBe("玩法通过 · 游戏界面待调整");
+    expect(summary.qualityGaps).toEqual([
+      "桌面端回合计时器未居中",
+      "竖屏角色可视高度过小",
+      "首操作提示遮挡角色焦点",
+    ]);
+    expect(summary.uiCraftStatus).toBe("fix_first");
+
+    // v2 report claiming pass without required v2 measurements -> 游戏界面未核验
+    const sha = "c".repeat(64);
+    const v2PassWithoutMeasurements = makeEvidence({
+      qualityAssessment: baseQuality,
+      environments: [
+        {
+          browserName: "chromium",
+          browserVersion: "136.0.0.0",
+          gpuBackend: "angle-metal",
+          renderMode: "hardware",
+          webgl2Available: true,
+          viewportId: "desktop",
+          viewportWidth: 1280,
+          viewportHeight: 720,
+        },
+      ],
+      uiCraft: {
+        policyVersion: "ui-craft-v2",
+        profile: "fighting-ui-v1",
+        status: "measured",
+        verdict: "pass",
+        artifactDigestHex: digest,
+        viewports: [
+          {
+            viewportId: "desktop",
+            phase: "menu",
+            status: "measured",
+            findings: [],
+            frames: [
+              { role: "title", path: "frames/d-t.png", sha256Hex: sha, tick: 1, seed: 1, sceneId: "arena" },
+              { role: "title-world", path: "frames/d-tw.png", sha256Hex: sha, tick: 1, seed: 1, sceneId: "arena" },
+            ],
+          },
+          {
+            viewportId: "desktop",
+            phase: "playing",
+            status: "measured",
+            findings: [],
+            frames: [
+              { role: "before-hit", path: "frames/d-b.png", sha256Hex: sha, tick: 10, seed: 1, sceneId: "arena" },
+              { role: "hold", path: "frames/d-h.png", sha256Hex: sha, tick: 15, seed: 1, sceneId: "arena" },
+              { role: "settled", path: "frames/d-s.png", sha256Hex: sha, tick: 30, seed: 1, sceneId: "arena" },
+            ],
+          },
+        ],
+        findings: [],
+      },
+    });
+    expect(summarizeRevisionEvidence(v2PassWithoutMeasurements)).toEqual({
+      label: "玩法通过 · 游戏界面未核验",
+      qualityGaps: ["游戏界面未核验"],
+      uiCraftStatus: "missing",
+    });
+
+    // Historical ui-craft-v1 complete pass remains readable as passing in workbench history
+    const legacyV1Pass = makeEvidence({
+      qualityAssessment: baseQuality,
+      environments: v2PassWithoutMeasurements.environments,
+      uiCraft: {
+        ...v2PassWithoutMeasurements.uiCraft!,
+        policyVersion: "ui-craft-v1",
+      },
+    });
+    expect(summarizeRevisionEvidence(legacyV1Pass)).toEqual({
+      label: "玩法与自动质量检查通过",
+      qualityGaps: [],
+      uiCraftStatus: "pass",
+    });
+  });
 });

@@ -1974,7 +1974,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     requiredCallback: "playtestCandidate",
     description: "Build and run authoritative Chromium playtest gate.",
     unifiedActionDoc:
-      "`playtest_candidate` (authoritative build + Chromium playtest gate returning assertions, console/page errors, and compact screenshots; use viewports=['desktop'] while iterating and ['desktop','mobile'] for final check)",
+      "`playtest_candidate` (authoritative build + Chromium playtest gate returning assertions, console/page errors, and compact screenshots; optionally pass a partial viewport subset like viewports=['desktop'] for iteration diagnosis, and omit `viewports` for final verification to run the full trusted project profile)",
     legacyDescription:
       "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots.",
     inputSchema: {
@@ -1984,8 +1984,9 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
         sceneId: { type: "string", description: "Optional target scene ID." },
         viewports: {
           type: "array",
-          items: { type: "string", enum: ["desktop", "mobile"] },
-          description: "playtest_candidate: viewports to evaluate.",
+          items: { type: "string", enum: ["desktop", "mobile", "mobile-landscape"] },
+          description:
+            "playtest_candidate: optional viewport subset for diagnosis (omit for final check to run the full trusted project profile).",
         },
       },
     },

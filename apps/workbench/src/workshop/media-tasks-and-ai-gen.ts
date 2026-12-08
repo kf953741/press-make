@@ -1,4 +1,5 @@
 import {
+  GLB_RUNTIME_PROFILES,
   MAX_VOXA_PROMPT_CHARS,
   MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MODEL3D_HERO_POLYCOUNT,
@@ -150,7 +151,9 @@ export function resolveWorkshopAudioIntent(
   caps: MediaCapabilitiesStatus | undefined,
   kind: "sfx" | "music",
 ): WorkshopResolvedAudioIntent {
-  if (!caps) return { providerName: "外部音频服务商", isExternal: false, isUnavailable: false };
+  if (!caps || !caps.configuredDefaults || !caps.resolvedDefaults) {
+    return { providerName: "外部音频服务商", isExternal: false, isUnavailable: false };
+  }
   const configured = caps.configuredDefaults[kind];
   if (configured) {
     const providerName = resolveWorkshopAudioProviderName(configured.providerId, caps);
@@ -231,6 +234,27 @@ export interface HandleAiAudioOptions {
     readonly originExternalProvider: string;
     readonly originExternalOperationId: string;
   };
+  readonly resumeTarget?: {
+    readonly kind: "sfx" | "music";
+    readonly operationId: string;
+  };
+}
+
+interface HandleAi3dOptions {
+  readonly operationId?: string;
+}
+
+function asGlbRuntimeProfile(value: unknown): GlbRuntimeProfile | undefined {
+  return typeof value === "string" && (GLB_RUNTIME_PROFILES as readonly string[]).includes(value)
+    ? (value as GlbRuntimeProfile)
+    : undefined;
+}
+
+function readRecoveredCollectionAssetProfile(recovered: unknown): GlbRuntimeProfile | undefined {
+  if (!recovered || typeof recovered !== "object") return undefined;
+  const collectionOptions = (recovered as { collectionOptions?: unknown }).collectionOptions;
+  if (!collectionOptions || typeof collectionOptions !== "object") return undefined;
+  return asGlbRuntimeProfile((collectionOptions as { assetProfile?: unknown }).assetProfile);
 }
 
 async function builtinPreviewOperationId(projectSessionId: string, originOperationId: string): Promise<string> {
@@ -1317,9 +1341,8 @@ export function createMediaTasksAndAiGenController(
       projectId,
       model3dTasks,
       (task) => {
-        if (task.assetProfile) dom.ai3dProfileSelect.value = task.assetProfile;
         dom.ai3dOperationId.value = task.operationId;
-        void handleAi3d(true, task.label);
+        void handleAi3d(true, task.label, { operationId: task.operationId });
       },
       localState.ai3dBusy,
       "model3d",
@@ -1329,9 +1352,10 @@ export function createMediaTasksAndAiGenController(
       projectId,
       audioTasks,
       (task) => {
-        dom.aiAudioKindSelect.value = task.kind === "music" ? "music" : "sfx";
+        const audioKind = task.kind === "music" ? "music" : "sfx";
+        dom.aiAudioKindSelect.value = audioKind;
         dom.aiAudioOperationId.value = task.operationId;
-        void handleAiAudio(true, task.label);
+        void handleAiAudio(true, task.label, { resumeTarget: { kind: audioKind, operationId: task.operationId } });
       },
       localState.aiAudioBusy,
       "audio",
@@ -1444,7 +1468,7 @@ export function createMediaTasksAndAiGenController(
         if (!isCurrent()) return;
         dom.aiAudioKindSelect.value = params.kind;
         dom.aiAudioOperationId.value = params.operationId;
-        void handleAiAudio(true, params.taskLabel);
+        void handleAiAudio(true, params.taskLabel, { resumeTarget: { kind: params.kind, operationId: params.operationId } });
       });
       actions.appendChild(checkTaskBtn);
     }
@@ -1603,7 +1627,7 @@ export function createMediaTasksAndAiGenController(
   ): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || projectState.projectSwitching || localState.aiAudioBusy) return;
-    const kind = aiAudioKind();
+    const kind = resume && opts?.resumeTarget ? opts.resumeTarget.kind : aiAudioKind();
     const projectId = snap.project.projectId;
     const projectSessionId = snap.projectSessionId;
     const generate = kind === "music" ? desktop.generateMusicAsset : desktop.generateSfxAsset;
@@ -1634,7 +1658,7 @@ export function createMediaTasksAndAiGenController(
     let rawOperationId: string;
     try {
       rawOperationId = resume
-        ? dom.aiAudioOperationId.value
+        ? (opts?.resumeTarget?.operationId ?? dom.aiAudioOperationId.value)
         : forcePreview
           ? await builtinPreviewOperationId(projectSessionId, forcePreview.originExternalOperationId)
           : allocateFreshAudioOperationId(dom.aiAudioOperationId.value);
@@ -1657,7 +1681,7 @@ export function createMediaTasksAndAiGenController(
       return;
     }
     const caps = context.settings?.getEffectiveMediaCapabilities();
-    const intent = forcePreview
+    const intent: WorkshopResolvedAudioIntent = forcePreview
       ? {
           providerId: PROCEDURAL_PROVIDER_ID,
           model: kind === "music" ? "procedural-bgm" : "procedural-sfx",
@@ -1665,11 +1689,21 @@ export function createMediaTasksAndAiGenController(
           isExternal: false,
           isUnavailable: false,
         }
-      : resolveWorkshopAudioIntent(caps, kind);
+      : resume
+        ? {
+            ...(priorTask?.audioSettings?.providerId ? { providerId: priorTask.audioSettings.providerId } : {}),
+            ...(priorTask?.audioSettings?.model ? { model: priorTask.audioSettings.model } : {}),
+            providerName: priorTask?.providerLabel || "外部音频服务商",
+            isExternal: false,
+            isUnavailable: false,
+          }
+        : resolveWorkshopAudioIntent(caps, kind);
     const originExternalProviderName = forcePreview
       ? resolveWorkshopAudioProviderName(forcePreview.originExternalProvider, caps)
       : undefined;
-    const taskLabel = taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效");
+    const taskLabel = resume
+      ? (taskLabelOverride || priorTask?.label || (kind === "music" ? "AI 背景音乐" : "AI 音效"))
+      : (taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效"));
     const loop = originSettings?.loop ?? dom.aiAudioLoopCheck.checked;
     const audioSettings: AudioGenerationSettings | undefined = shouldRecover
       ? priorTask?.audioSettings
@@ -1689,16 +1723,18 @@ export function createMediaTasksAndAiGenController(
       clearAiAudioIntentBanner();
     }
     setAiAudioBusy(true);
-    recordMediaTask(projectId, {
-      operationId,
-      kind,
-      label: forcePreview ? `${taskLabel}（内置试听）` : taskLabel,
-      status: "pending",
-      providerLabel: originExternalProviderName
-        ? `内置试听 · 原 ${originExternalProviderName} 任务未完成`
-        : intent.providerName,
-      ...(audioSettings ? { audioSettings } : {}),
-    });
+    if (!resume) {
+      recordMediaTask(projectId, {
+        operationId,
+        kind,
+        label: forcePreview ? `${taskLabel}（内置试听）` : taskLabel,
+        status: "pending",
+        providerLabel: originExternalProviderName
+          ? `内置试听 · 原 ${originExternalProviderName} 任务未完成`
+          : intent.providerName,
+        ...(audioSettings ? { audioSettings } : {}),
+      });
+    }
     const capLabel = kind === "music" ? "音乐" : "音效";
     dom.aiAudioStatusHint.textContent = resume
       ? "正在读取任务结果…"
@@ -1709,21 +1745,24 @@ export function createMediaTasksAndAiGenController(
           : "正在生成 AI 音效…";
     try {
       const session = { projectId, projectSessionId };
-      const recovered = shouldRecover ? await recover!({ ...session, kind, operationId, waitSeconds: 0 }) : undefined;
-      const res = (recovered
-        ? (recovered.kind === kind ? recovered.result : null)
-        : await generate!({
-            ...session,
-            idempotencyKey: operationId,
-            prompt,
-            durationSec,
-            loop,
-            waitSeconds: forcePreview ? 5 : 0,
-            ...(intent.providerId ? { providerId: intent.providerId } : {}),
-            ...(intent.model ? { model: intent.model } : {}),
-            ...(kind === "music" ? { instrumental: loop } : {}),
-            ...(forcePreview ? { retainForAdoption: true } : {}),
-          })) as ExtendedAudioOutcome | null;
+      let res: ExtendedAudioOutcome | null = null;
+      if (shouldRecover) {
+        const recovered = await recover!({ ...session, kind, operationId, waitSeconds: 0 });
+        res = (recovered.kind === kind ? recovered.result : null) as ExtendedAudioOutcome | null;
+      } else {
+        res = (await generate!({
+          ...session,
+          idempotencyKey: operationId,
+          prompt,
+          durationSec,
+          loop,
+          waitSeconds: forcePreview ? 5 : 0,
+          ...(intent.providerId ? { providerId: intent.providerId } : {}),
+          ...(intent.model ? { model: intent.model } : {}),
+          ...(kind === "music" ? { instrumental: loop } : {}),
+          ...(forcePreview ? { retainForAdoption: true } : {}),
+        })) as ExtendedAudioOutcome | null;
+      }
       if (!isCurrent() || !res) return;
       const readyNotice = localState.mediaNotices.get(kind);
       if (res.outcome === "pending" && readyNotice?.operationId === operationId) {
@@ -1843,8 +1882,8 @@ export function createMediaTasksAndAiGenController(
       });
     } catch {
       if (isCurrent()) {
-        const providerId = intent.providerId ?? "external-audio";
-        const providerName = intent.providerName;
+        const providerId = priorTask?.audioSettings?.providerId ?? intent.providerId ?? "external-audio";
+        const providerName = priorTask?.providerLabel ?? intent.providerName;
         const noticeCopy = formatWorkshopAudioNoticeCopy({
           kind,
           outcome: "failed",
@@ -1862,15 +1901,17 @@ export function createMediaTasksAndAiGenController(
           taskLabel,
           canOfferBuiltinPreview: providerId !== PROCEDURAL_PROVIDER_ID,
         });
-        recordMediaTask(projectId, {
-          operationId,
-          kind,
-          label: taskLabel,
-          status: "failed",
-          providerLabel: providerName,
-          detail: noticeCopy,
-          ...(audioSettings ? { audioSettings } : {}),
-        });
+        if (!resume || priorTask) {
+          recordMediaTask(projectId, {
+            operationId,
+            kind,
+            label: taskLabel,
+            status: "failed",
+            providerLabel: providerName,
+            detail: noticeCopy,
+            ...(audioSettings ? { audioSettings } : {}),
+          });
+        }
       }
     } finally {
       if (isCurrent()) {
@@ -1936,7 +1977,7 @@ export function createMediaTasksAndAiGenController(
     dom.btnAi3dResume.disabled = busy;
   }
 
-  async function handleAi3d(resume: boolean, taskLabelOverride?: string): Promise<void> {
+  async function handleAi3d(resume: boolean, taskLabelOverride?: string, opts?: HandleAi3dOptions): Promise<void> {
     syncSessionScoped3dUi();
     const snap = projectState.snapshot;
     if (!snap || projectState.projectSwitching || localState.ai3dBusy) return;
@@ -1961,7 +2002,8 @@ export function createMediaTasksAndAiGenController(
       return;
     }
     if (!resume && syncAi3dPromptLimit()) return;
-    const id = MediaOperationIdSchema.safeParse(resume ? dom.ai3dOperationId.value : crypto.randomUUID());
+    const rawOpId = resume ? (opts?.operationId ?? dom.ai3dOperationId.value) : crypto.randomUUID();
+    const id = MediaOperationIdSchema.safeParse(rawOpId);
     if (!id.success) {
       shell.showToast("请输入有效的 3D 任务 ID");
       return;
@@ -1970,22 +2012,24 @@ export function createMediaTasksAndAiGenController(
     const projectSessionId = snap.projectSessionId;
     const isCurrent = workshopRequest("model3d", projectSessionId);
     const operationId = id.data;
-    const assetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
-    const taskLabel =
-      taskLabelOverride ||
-      rawPrompt ||
-      (selectedRefImage ? `参考图 · ${selectedRefImage.label}` : "AI 3D 模型");
+    const priorTask = readProjectMediaTasks(projectId).find((task) => task.kind === "model3d" && task.operationId === operationId);
+    const panelAssetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
+    const taskLabel = resume
+      ? (taskLabelOverride || priorTask?.label || "AI 3D 模型")
+      : (taskLabelOverride || rawPrompt || (selectedRefImage ? `参考图 · ${selectedRefImage.label}` : "AI 3D 模型"));
     rememberMediaOperationId(projectId, "model3d", operationId);
     dom.ai3dOperationId.value = operationId;
     localState.mediaNotices.delete("model3d");
     setAi3dBusy(true);
-    recordMediaTask(projectId, {
-      operationId,
-      kind: "model3d",
-      label: taskLabel,
-      status: "pending",
-      assetProfile,
-    });
+    if (!resume) {
+      recordMediaTask(projectId, {
+        operationId,
+        kind: "model3d",
+        label: taskLabel,
+        status: "pending",
+        assetProfile: panelAssetProfile,
+      });
+    }
     dom.ai3dStatusHint.textContent = resume
       ? "正在读取 3D 任务结果…"
       : hasRefImage
@@ -1993,27 +2037,41 @@ export function createMediaTasksAndAiGenController(
         : "正在生成 3D 模型…";
     try {
       const session = { projectId, projectSessionId };
-      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId, assetProfile, waitSeconds: 0 }) : undefined;
-      const selected3dRef = localState.ai3dModelOverride
-        ? decodeMediaModelRef(localState.ai3dModelOverride)
-        : null;
-      const generatePayload = buildAi3dGeneratePayload({
-        projectId,
-        projectSessionId,
-        idempotencyKey: operationId,
-        rawPrompt,
-        activePresets: imageOnly ? [] : activePresetIds,
-        maxPromptChars: currentModel3dPromptLimit(),
-        referenceImage: reference,
-        assetProfile,
-        ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
-        targetPolycount: resolveSelectedTargetPolycount(),
-        pbr: dom.ai3dPbrCheck.checked,
-        waitSeconds: 0,
-      });
-      const res = recovered
-        ? (recovered.kind === "model3d" ? recovered.result : null)
-        : await generate!(generatePayload);
+      let res: Awaited<ReturnType<NonNullable<typeof generate>>> | null = null;
+      let resolvedAssetProfile: GlbRuntimeProfile | undefined = resume
+        ? asGlbRuntimeProfile(priorTask?.assetProfile)
+        : panelAssetProfile;
+      if (resume) {
+        // Resume strictly observes/polls by original kind/operationId without sending current UI panel assetProfile.
+        const recovered = await recover!({ ...session, kind: "model3d", operationId, waitSeconds: 0 });
+        if (!isCurrent()) return;
+        if (recovered.kind === "model3d") {
+          res = recovered.result;
+          resolvedAssetProfile =
+            readRecoveredCollectionAssetProfile(recovered) ??
+            (res.outcome === "completed" ? asGlbRuntimeProfile(res.readiness?.profile) : undefined) ??
+            asGlbRuntimeProfile(priorTask?.assetProfile);
+        }
+      } else {
+        const selected3dRef = localState.ai3dModelOverride
+          ? decodeMediaModelRef(localState.ai3dModelOverride)
+          : null;
+        const generatePayload = buildAi3dGeneratePayload({
+          projectId,
+          projectSessionId,
+          idempotencyKey: operationId,
+          rawPrompt,
+          activePresets: imageOnly ? [] : activePresetIds,
+          maxPromptChars: currentModel3dPromptLimit(),
+          referenceImage: reference,
+          assetProfile: panelAssetProfile,
+          ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
+          targetPolycount: resolveSelectedTargetPolycount(),
+          pbr: dom.ai3dPbrCheck.checked,
+          waitSeconds: 0,
+        });
+        res = await generate!(generatePayload);
+      }
       if (!isCurrent() || !res) return;
       if (res.outcome !== "completed") {
         const progressPct =
@@ -2026,7 +2084,7 @@ export function createMediaTasksAndAiGenController(
           label: taskLabel,
           status: res.outcome === "pending" ? "pending" : "failed",
           detail: mediaOperationStatus(res),
-          assetProfile,
+          ...(resolvedAssetProfile ? { assetProfile: resolvedAssetProfile } : {}),
           ...(progressPct !== undefined ? { progressPct } : {}),
         });
         showPendingMediaStatus("model3d", operationId, res);
@@ -2067,7 +2125,13 @@ export function createMediaTasksAndAiGenController(
         prompt: cleanTaskLabel || modelTitle,
         operationId,
       };
-      recordMediaTask(projectId, { operationId, kind: "model3d", label: taskLabel, status: "ready", assetProfile });
+      recordMediaTask(projectId, {
+        operationId,
+        kind: "model3d",
+        label: taskLabel,
+        status: "ready",
+        ...(resolvedAssetProfile ? { assetProfile: resolvedAssetProfile } : {}),
+      });
       callbacks.loadModelIntoInlineViewport({
         key: "mem:ai3d",
         title: modelTitle,
@@ -2085,14 +2149,16 @@ export function createMediaTasksAndAiGenController(
           ? "当前 3D 生成通道已满（最多同时处理 2 个任务），请稍候重试"
           : rawErr;
         dom.ai3dStatusHint.textContent = `3D 任务未完成：${friendlyErr}`;
-        recordMediaTask(projectId, {
-          operationId,
-          kind: "model3d",
-          label: taskLabel,
-          status: "failed",
-          detail: friendlyErr,
-          assetProfile,
-        });
+        if (!resume || priorTask) {
+          recordMediaTask(projectId, {
+            operationId,
+            kind: "model3d",
+            label: taskLabel,
+            status: "failed",
+            detail: friendlyErr,
+            ...(resume ? (priorTask?.assetProfile ? { assetProfile: priorTask.assetProfile } : {}) : { assetProfile: panelAssetProfile }),
+          });
+        }
       }
     } finally {
       if (isCurrent()) {

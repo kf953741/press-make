@@ -175,9 +175,10 @@ describe("Browser-bound game UI evidence", () => {
       [data-pm-hp-fill] { background:#d95d39 } [data-pm-hp-trail] { background:#f1dd98 }
       [data-pm-fighter-portrait] { position:absolute; top:42px; width:20px; height:20px; }
       [data-pm-fighter-portrait=p1] { left:8px } [data-pm-fighter-portrait=p2] { right:8px } img { width:20px; height:20px; }
+      [data-pm-hud="round-timer"] { position:absolute; top:14px; left:50%; transform:translateX(-50%); width:52px; height:24px; line-height:24px; text-align:center; color:#f6f2e8; background:#1b2030; border:1px solid #d7b26d; font-weight:700; }
     </style><canvas width="420" height="300"></canvas><div id="cover" hidden></div>
     <button type="button" data-pressmake-start>Start<span hidden>🔥</span></button>
-    <aside hidden><div id="p1" data-pm-hp-bar="p1"></div><div id="p2" data-pm-hp-bar="p2">
+    <aside hidden><div id="p1" data-pm-hp-bar="p1"></div><div data-pm-hud="round-timer">99</div><div id="p2" data-pm-hp-bar="p2">
       <div data-pm-hp-trail="p2"></div><div data-pm-hp-fill="p2"></div>
     </div><div data-pm-fighter-portrait="p1"><img></div><div data-pm-fighter-portrait="p2"><img></div></aside>`);
     await page.evaluate(`(() => {
@@ -215,11 +216,44 @@ describe("Browser-bound game UI evidence", () => {
         replayRepresentativeAction: async input => { await replayExperience(input, viewport, { send: (method, params) => cdp.send(method, params),
           evaluate: script => page.evaluate(script), readSnapshot: () => readSnapshot(page), pause: ms => page.waitForTimeout(ms) }, []); },
       });
-      const inputs = capture.viewports.map(view => ({ ...view, frames: capture.frames.map(({ png: _image, ...frame }) => ({ ...frame, path: `frames/${frame.role}.png` })) }));
+      // Same-pass integrity: playingInput keeps pre-hit tick & SHA, NOT hold frame tick & SHA!
+      const playingInput = capture.viewports.find(v => v.phase === "playing");
+      const beforeFrame = capture.frames.find(f => f.role === "before-hit");
+      const holdFrame = capture.frames.find(f => f.role === "hold");
+      if (playingInput && beforeFrame && holdFrame) {
+        expect(playingInput.tick).toBe(beforeFrame.tick);
+        expect(playingInput.screenshotSha256Hex).toBe(beforeFrame.sha256Hex);
+        expect(playingInput.tick).not.toBe(holdFrame.tick);
+        expect(playingInput.fighterHudTrace?.holdFrame.tick).toBe(holdFrame.tick);
+        expect(playingInput.fighterHudTrace?.holdFrame.screenshotSha256Hex).toBe(holdFrame.sha256Hex);
+      }
+      const refFor = (sha?: string) => {
+        const f = capture.frames.find(item => item.sha256Hex === sha);
+        return f ? `frames/${f.role}.png` : undefined;
+      };
+      const inputs = capture.viewports.map(view => {
+        const timerRef = refFor(view.roundTimer?.screenshotSha256Hex);
+        return {
+          ...view,
+          frames: capture.frames.filter(f => view.phase === "menu" ? f.role.startsWith("title") : !f.role.startsWith("title")).map(({ png: _image, ...frame }) => ({ ...frame, path: `frames/${frame.role}.png` })),
+          ...(view.roundTimer ? { roundTimer: { ...view.roundTimer, ...(timerRef ? { screenshotRef: timerRef } : {}) } } : {}),
+        };
+      });
       return evaluateUiCraftAudit({ viewports: inputs, profile: "fighting-ui-v1", requiredViewports: ["desktop"] });
     };
     const clean = await collect();
-    expect(clean).toMatchObject({ status: "measured", verdict: "pass", findings: [] });
+    expect(clean).toMatchObject({ policyVersion: "ui-craft-v2", status: "measured", verdict: "pass", findings: [] });
+    expect(clean.viewports.find(v => v.phase === "playing")?.measurements).toEqual([
+      expect.objectContaining({ id: "desktop_round_timer_center", status: "pass" }),
+    ]);
+
+    // Move timer to ~40% of content width -> MUST fail ROUND_TIMER_OFF_CENTER!
+    await page.evaluate(`document.querySelector('[data-pm-hud="round-timer"]').style.left = '40%'`);
+    const offCenter = await collect();
+    expect(offCenter.verdict).toBe("fix_first");
+    expect(offCenter.findings.map(f => f.code)).toContain("ROUND_TIMER_OFF_CENTER");
+    await page.evaluate(`document.querySelector('[data-pm-hud="round-timer"]').style.left = '50%'`);
+
     await page.evaluate(`document.querySelector('#cover').hidden = false; document.querySelector('#cover').style.background =
       'linear-gradient(rgba(244, 0, 198, 0.25), rgba(180, 20, 33, 0.25))'`);
     const translucent = await page.evaluate<{ opaqueOverlays: Array<{ target: string }> }>(IN_PAGE_COLLECT_UI_CRAFT_FN);
@@ -232,6 +266,262 @@ describe("Browser-bound game UI evidence", () => {
     expect(bad.findings.map(finding => finding.code)).toEqual(expect.arrayContaining([
       "TITLE_FIGHTER_OCCLUSION", "FIGHTER_HUD_RESPONSE_MISSING", "GAME_CONTROL_EMOJI", "GENERIC_PRIMARY_CHROME",
     ]));
+    await cdp.detach();
+  }));
+
+  it("measures real Three.js skinned fighter body height (excluding weapons/VFX/declared boxes) and mobile first-action hint non-overlap with single same-tick hide-hint pixel diff", async () => withChromium(async browser => {
+    const root = path.resolve(import.meta.dirname, "../../three-runtime");
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await page.route("http://fighter-3d.test/**", async route => {
+      const file = new URL(route.request().url()).pathname;
+      if (file === "/") {
+        await route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html>
+            <script type="importmap">{"imports":{"three":"/three/three.module.js"}}</script>
+            <style>
+              html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#1c2233; font:600 16px system-ui; }
+              canvas { position:fixed; inset:0; }
+              [hidden]{ display:none !important; }
+              #btn-start { position:absolute; left:16px; bottom:24px; padding:10px 18px; background:#7d2621; color:#fff; border:2px solid #ffd898; }
+              #p1,#p2 { position:absolute; top:14px; width:120px; height:14px; background:#161823; }
+              #p1 { left:10px } #p2 { right:10px }
+              [data-pm-hp-fill],[data-pm-hp-trail] { position:absolute; top:0; bottom:0; left:0; }
+              [data-pm-hp-fill] { background:#d95d39 } [data-pm-hp-trail] { background:#f1dd98 }
+              [data-pm-fighter-portrait] { position:absolute; top:34px; width:20px; height:20px; }
+              [data-pm-fighter-portrait=p1] { left:10px } [data-pm-fighter-portrait=p2] { right:10px }
+              [data-pm-fighter-portrait] img { width:20px; height:20px; }
+              #hint { position:absolute; left:50%; top:78%; transform:translate(-50%,-50%); min-width:190px; text-align:center; padding:8px 14px; background:rgba(18,20,26,0.88); color:#f6f2e8; border:1px solid #c8a96e; pointer-events:none; }
+              #occluder { position:absolute; left:0; right:0; top:45%; bottom:0; background:#12151f; }
+            </style>
+            <button id="btn-start" type="button" data-pressmake-start>Start Duel</button>
+            <aside id="hud" hidden>
+              <div id="p1" data-pm-hp-bar="p1"></div>
+              <div id="p2" data-pm-hp-bar="p2"><div data-pm-hp-trail="p2"></div><div data-pm-hp-fill="p2"></div></div>
+              <div data-pm-fighter-portrait="p1"><img></div><div data-pm-fighter-portrait="p2"><img></div>
+              <div id="hint" data-pm-first-action-hint="true" data-cue-id="strike-cue">Tap to strike</div>
+              <div id="occluder" hidden></div>
+            </aside>`,
+        });
+        return;
+      }
+      const source = await readFile(path.join(root, "node_modules/three/build", path.basename(file)), "utf8");
+      await route.fulfill({ contentType: "application/javascript", body: source });
+    });
+    await page.goto("http://fighter-3d.test/");
+    await page.evaluate(`(async () => {
+      const THREE = await import('three');
+      const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(1);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      document.body.prepend(renderer.domElement);
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color('#232a3d');
+      const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+      camera.position.set(0, 1.4, 9.5);
+      camera.lookAt(0, 0.9, 0);
+      scene.add(new THREE.AmbientLight(0xffffff, 1.1));
+      const dir = new THREE.DirectionalLight(0xfff1d6, 1.4);
+      dir.position.set(3, 6, 4);
+      scene.add(dir);
+
+      const makeSkinnedFighter = (name, xPos, colorHex) => {
+        const group = new THREE.Group();
+        group.name = name;
+        group.position.set(xPos, 0, 0);
+        const geo = new THREE.BoxGeometry(0.6, 1.8, 0.4, 2, 12, 2);
+        geo.translate(0, 0.9, 0);
+        const pos = geo.attributes.position;
+        const skinIndices = [];
+        const skinWeights = [];
+        for (let i = 0; i < pos.count; i++) {
+          const y = pos.getY(i);
+          const boneIdx = Math.min(11, Math.max(0, Math.floor((y / 1.8) * 11)));
+          skinIndices.push(boneIdx, 0, 0, 0);
+          skinWeights.push(1, 0, 0, 0);
+        }
+        geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndices, 4));
+        geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinWeights, 4));
+        const bones = [];
+        let prev = null;
+        for (let b = 0; b < 12; b++) {
+          const bone = new THREE.Bone();
+          bone.name = 'Bone_' + b;
+          bone.position.y = b === 0 ? 0 : 0.15;
+          if (prev) prev.add(bone);
+          bones.push(bone);
+          prev = bone;
+        }
+        const skeleton = new THREE.Skeleton(bones);
+        const body = new THREE.SkinnedMesh(geo, new THREE.MeshStandardMaterial({ color: colorHex }));
+        body.name = name + '_body';
+        body.add(bones[0]);
+        body.bind(skeleton);
+        group.add(body);
+        // Attach a giant tall Weapon_Sword (4.5m tall!) + additive VFX aura to verify they are EXCLUDED from body height!
+        const sword = new THREE.Mesh(new THREE.BoxGeometry(0.12, 4.5, 0.12), new THREE.MeshStandardMaterial({ color: 0xffe066 }));
+        sword.name = 'Weapon_Sword';
+        sword.position.set(0.45, 2.25, 0);
+        group.add(sword);
+        const aura = new THREE.Mesh(
+          new THREE.BoxGeometry(1.4, 3.6, 0.2),
+          new THREE.MeshBasicMaterial({ color: 0x66e0ff, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false }),
+        );
+        aura.name = 'VFX_Aura_Glow';
+        aura.position.set(0, 1.8, 0);
+        group.add(aura);
+        scene.add(group);
+        return { group, bones, body };
+      };
+      const hero = makeSkinnedFighter('hero', -0.45, 0xd96b43);
+      const rival = makeSkinnedFighter('rival', 0.45, 0x4b93c9);
+      const thumb = document.createElement('canvas');
+      thumb.width = 20; thumb.height = 20;
+      const tctx = thumb.getContext('2d'); tctx.fillStyle = '#c8a96e'; tctx.fillRect(0, 0, 20, 20);
+      for (const img of document.querySelectorAll('img')) img.src = thumb.toDataURL();
+
+      let tick = 0, hp = 100, trail = 100, damageTick = 0, phase = 'menu', attack = false;
+      const renderAll = () => {
+        const w = window.innerWidth, h = window.innerHeight;
+        renderer.setSize(w, h);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        document.querySelector('#btn-start').hidden = phase !== 'menu';
+        document.querySelector('#hud').hidden = phase !== 'playing';
+        document.querySelector('[data-pm-hp-fill]').style.width = hp + '%';
+        document.querySelector('[data-pm-hp-trail]').style.width = trail + '%';
+        hero.bones[6].rotation.z = attack || damageTick > 0 ? 0.55 : 0;
+        rival.bones[6].rotation.z = damageTick > 0 ? -0.45 : 0;
+        renderer.render(scene, camera);
+      };
+      window.__pmTestSetCameraZ = (z) => { camera.position.z = z; renderAll(); };
+      window.__PRESSMAKE_SCENE_PROBE__ = () => ({ scene, camera, renderer });
+      window.__pmGetGameplayAuditContext = (entry) => entry;
+      const restart = (seed, play) => { tick = 0; hp = trail = 100; damageTick = 0; attack = false; phase = play ? 'playing' : 'menu'; renderAll(); };
+      document.querySelector('#btn-start').onclick = () => restart(1, true);
+      window.addEventListener('pointerdown', (ev) => { if (ev.isTrusted && phase === 'playing') attack = true; });
+      window.addEventListener('touchstart', (ev) => { if (ev.isTrusted && phase === 'playing') attack = true; });
+      window.__PRESSMAKE__ = {
+        setAutomaticStep() {},
+        restart,
+        step(count) {
+          for (let i = 0; i < count; i++) {
+            tick++;
+            if (attack) { hp = 62; damageTick = tick; attack = false; }
+            if (hp < 100 && tick - damageTick >= 12) trail = hp;
+            renderAll();
+          }
+        },
+        getSnapshot() {
+          // Intentionally report BOGUS oversized declared screenBounds (0.60 height) to prove 3D body check ignores declared boxes!
+          return {
+            schemaVersion: 1, tick, seed: 1, sceneId: 'arena', phase, metrics: { hp }, recentEvents: [],
+            objects: [
+              { sceneId: 'arena', objectId: 'hero', kind: 'fighter', label: 'hero', screenBounds: { x: 0.1, y: 0.2, w: 0.3, h: 0.6 } },
+              { sceneId: 'arena', objectId: 'rival', kind: 'fighter', label: 'rival', screenBounds: { x: 0.6, y: 0.2, w: 0.3, h: 0.6 } },
+            ],
+          };
+        },
+      };
+      renderAll();
+    })()`);
+
+    const probe = ExperienceProbeSchema.parse({
+      action: "Tap strike", expected: "Defender takes damage", metric: { name: "hp", equals: 62 },
+      desktop: [{ type: "key", code: "KeyJ", holdMs: 40 }],
+      mobile: [{ type: "tap", at: { x: 0.5, y: 0.72 } }],
+      "mobile-landscape": [{ type: "tap", at: { x: 0.7, y: 0.72 } }],
+    });
+    const profile: PlaytestProfile = {
+      engineId: "three-3d", defaultSceneId: "arena", defaultSeed: 1, requiresWebGL: true, requiresPressMakeHook: true,
+      bootTimeoutMs: 5000, viewports: [MOBILE_PORTRAIT_VIEWPORT_PRESET, MOBILE_LANDSCAPE_VIEWPORT_PRESET],
+      mandatoryAssertions: [], experienceProbe: probe, uiCraftProfile: "fighting-ui-v1",
+      fighterUiEvidence: { fighterIds: ["hero", "rival"], defenderHpMetric: "hp", defenderHudId: "p2" },
+    };
+    const cdp = await page.context().newCDPSession(page);
+    const runFor = async (vp: typeof MOBILE_PORTRAIT_VIEWPORT_PRESET | typeof MOBILE_LANDSCAPE_VIEWPORT_PRESET) => {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.evaluate("window.__pmTestSetCameraZ(window.__pmCamZ ?? 9.5)");
+      const capture = await collectUiCraftFrames({
+        profile, viewport: vp.id, seed: 1,
+        evaluate: script => page.evaluate(script),
+        capture: () => page.screenshot(),
+        startGameplay: () => page.locator("[data-pressmake-start]").click(),
+        verifiedCombatInput: true,
+        replayRepresentativeAction: async input => {
+          await replayExperience(input, vp, {
+            send: (method, params) => cdp.send(method, params),
+            evaluate: script => page.evaluate(script),
+            readSnapshot: () => readSnapshot(page),
+            pause: ms => page.waitForTimeout(ms),
+          }, []);
+        },
+      });
+      const refFor = (sha?: string) => {
+        const found = capture.frames.find(f => f.sha256Hex === sha);
+        return found ? `frames/${found.role}.png` : undefined;
+      };
+      const inputs = capture.viewports.map(view => {
+        const heightRef = refFor(view.portraitFighterHeight?.screenshotSha256Hex);
+        const hintRef = refFor(view.firstActionHint?.screenshotSha256Hex);
+        return {
+          ...view,
+          frames: capture.frames.filter(f => view.phase === "menu" ? f.role.startsWith("title") : !f.role.startsWith("title")).map(({ png: _p, ...f }) => ({ ...f, path: `frames/${f.role}.png` })),
+          ...(view.portraitFighterHeight ? { portraitFighterHeight: { ...view.portraitFighterHeight, ...(heightRef ? { screenshotRef: heightRef } : {}) } } : {}),
+          ...(view.firstActionHint ? { firstActionHint: { ...view.firstActionHint, ...(hintRef ? { screenshotRef: hintRef } : {}) } } : {}),
+        };
+      });
+      const report = evaluateUiCraftAudit({ viewports: inputs, profile: "fighting-ui-v1", requiredViewports: [vp.id] });
+      return { capture, report };
+    };
+
+    // 1. Mobile portrait at z=9.5 (~23% body height) + hint clear at 78% -> PASS with 0 before-hit-no-hint frames!
+    await page.evaluate("window.__pmCamZ = 9.5");
+    const portraitPass = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitPass.report).toMatchObject({ policyVersion: "ui-craft-v2", status: "measured", verdict: "pass", findings: [] });
+    expect(portraitPass.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(0);
+    const heightM = portraitPass.report.viewports.find(v => v.phase === "playing")?.measurements?.find(m => m.id === "mobile_portrait_fighter_height");
+    expect(heightM?.status).toBe("pass");
+    expect(heightM?.measuredValue).toBeGreaterThanOrEqual(0.20);
+    expect(heightM?.measuredValue).toBeLessThan(0.32); // proves giant 4.5m Weapon_Sword & bogus 60% declared box were EXCLUDED!
+
+    // 2. Pull camera back to z=16.5 (~13-14% body height) -> FAILS PORTRAIT_FIGHTER_TOO_SMALL despite giant weapon & declared box!
+    await page.evaluate("window.__pmCamZ = 16.5");
+    const portraitSmall = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitSmall.report.verdict).toBe("fix_first");
+    expect(portraitSmall.report.findings.map(f => f.code)).toContain("PORTRAIT_FIGHTER_TOO_SMALL");
+    const smallM = portraitSmall.report.viewports.find(v => v.phase === "playing")?.measurements?.find(m => m.id === "mobile_portrait_fighter_height");
+    expect(smallM?.status).toBe("fail");
+    expect(smallM?.actorId).toMatch(/^(hero|rival)$/);
+    expect(smallM?.measuredValue).toBeLessThan(0.18);
+
+    // 3. Restore camera z=9.5, move hint ON TOP of fighters (top=50%) -> triggers AT MOST ONE same-tick hide-hint capture & FAILS FIRST_ACTION_HINT_OVERLAPS_FOCUS!
+    await page.evaluate("window.__pmCamZ = 9.5; document.querySelector('#hint').style.top = '50%'");
+    const portraitOverlap = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitOverlap.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(1);
+    expect(portraitOverlap.report.verdict).toBe("fix_first");
+    expect(portraitOverlap.report.findings.map(f => f.code)).toContain("FIRST_ACTION_HINT_OVERLAPS_FOCUS");
+
+    // 4. Hide early hint completely -> MUST record missing ("游戏界面未核验"), NEVER pass!
+    await page.evaluate("document.querySelector('#hint').style.display = 'none'");
+    const portraitMissingHint = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitMissingHint.report).toMatchObject({ status: "missing", verdict: "fix_first", noticeZh: "游戏界面未核验" });
+    expect(
+      portraitMissingHint.report.viewports.find(v => v.phase === "playing")?.measurements?.find(m => m.id === "first_action_hint_non_overlap")?.status,
+    ).toBe("missing");
+
+    // 5. Mobile landscape: restore hint clear at bottom (82%) -> PASS; overlapping at 50% -> FAIL!
+    await page.evaluate("const h = document.querySelector('#hint'); h.style.display = ''; h.style.top = '86%'");
+    const landscapePass = await runFor(MOBILE_LANDSCAPE_VIEWPORT_PRESET);
+    expect(landscapePass.report).toMatchObject({ policyVersion: "ui-craft-v2", status: "measured", verdict: "pass", findings: [] });
+    expect(landscapePass.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(0);
+
+    await page.evaluate("document.querySelector('#hint').style.top = '50%'");
+    const landscapeOverlap = await runFor(MOBILE_LANDSCAPE_VIEWPORT_PRESET);
+    expect(landscapeOverlap.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(1);
+    expect(landscapeOverlap.report.verdict).toBe("fix_first");
+    expect(landscapeOverlap.report.findings.map(f => f.code)).toContain("FIRST_ACTION_HINT_OVERLAPS_FOCUS");
+
     await cdp.detach();
   }));
 

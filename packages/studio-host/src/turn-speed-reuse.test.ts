@@ -14,11 +14,12 @@ import {
   type TurnEffortMode,
   type UiCraftFinding,
   type UiCraftFrame,
+  type UiCraftMeasurement,
   type UiCraftReport,
   type ViewportId,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
+import { LocalLedger, encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { StudioHost } from "./host.js";
 import { createInTurnEvidenceCache } from "./host/turn-helpers/director-and-media.js";
 import {
@@ -252,13 +253,19 @@ describe("StudioHost in-turn verified playtest reuse & effortMode forwarding", (
               // Mutate config AFTER candidate playtest -> artifactDigestHex changes!
               await tweakConfig(req.workspaceDir, 2);
             } else {
-              // Run desktop-only debug playtest -> must NOT satisfy full desktop+mobile promotion gate!
+              // Run desktop-only debug playtest -> clearly labeled partial, non-promotable, and MUST NOT satisfy full promotion gate!
               await tweakConfig(req.workspaceDir, 3);
               const candRes = await playtestCandidate?.({
                 candidateWorkspaceDir: req.workspaceDir,
                 viewports: ["desktop"],
               });
-              expect(candRes?.promotable).toBe(true);
+              expect(candRes?.ok).toBe(true);
+              expect(candRes?.promotable).toBe(false);
+              expect(candRes?.partial).toBe(true);
+              expect(candRes?.evaluatedViewports).toEqual(["desktop"]);
+              expect(candRes?.requiredViewports).toEqual(["desktop", "mobile"]);
+              expect(candRes?.summary).toContain("局部诊断");
+              expect(candRes?.gateReasons?.some((r) => r.includes("Partial diagnostic playtest"))).toBe(true);
             }
             return {
               attemptId: req.attemptId,
@@ -629,9 +636,60 @@ async function createFighting3ViewportCandidateFixture(opts?: {
       },
     });
 
+    const playingMeasurements: UiCraftMeasurement[] =
+      vp.id === "desktop"
+        ? [
+            {
+              id: "desktop_round_timer_center",
+              status: "pass",
+              measuredValue: 0.4,
+              threshold: 19.2,
+              tick: 18,
+              screenshotRef: beforeHitFrame.storedRel,
+              screenshotSha256Hex: beforeHitFrame.sha256,
+              detail: "Round timer centered at 50.0%.",
+            },
+          ]
+        : vp.id === "mobile"
+          ? [
+              {
+                id: "mobile_portrait_fighter_height",
+                status: "pass",
+                actorId: "hero",
+                measuredValue: 0.25,
+                threshold: 0.2,
+                tick: 18,
+                screenshotRef: beforeHitFrame.storedRel,
+                screenshotSha256Hex: beforeHitFrame.sha256,
+                detail: "Visible portrait body height: hero=25.0%, rival=24.2%.",
+              },
+              {
+                id: "first_action_hint_non_overlap",
+                status: "pass",
+                measuredValue: 0,
+                threshold: 0,
+                tick: 18,
+                screenshotRef: beforeHitFrame.storedRel,
+                screenshotSha256Hex: beforeHitFrame.sha256,
+                detail: "First-action hint clears all active fighter bounds.",
+              },
+            ]
+          : [
+              {
+                id: "first_action_hint_non_overlap",
+                status: "pass",
+                measuredValue: 0,
+                threshold: 0,
+                tick: 18,
+                screenshotRef: beforeHitFrame.storedRel,
+                screenshotSha256Hex: beforeHitFrame.sha256,
+                detail: "First-action hint clears all active fighter bounds.",
+              },
+            ];
+
     uiCraftViewports.push(
       { viewportId: vp.id, phase: "menu", status: "measured", findings: [], frames: menuFrames },
-      { viewportId: vp.id, phase: "playing", status: "measured", findings: [], frames: playingFrames },
+      { viewportId: vp.id, phase: "playing", status: "measured", findings: [], frames: playingFrames, measurements: playingMeasurements },
     );
   }
 
@@ -658,7 +716,7 @@ async function createFighting3ViewportCandidateFixture(opts?: {
   expectedHashesByRelPath.set("trace.json", { sha256: sha256Hex(traceBytes), bytes: traceBytes });
 
   const uiCraftReport: UiCraftReport = {
-    policyVersion: "ui-craft-v1",
+    policyVersion: "ui-craft-v2",
     profile: "fighting-ui-v1",
     status: "measured",
     verdict: "pass",
@@ -839,6 +897,15 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
               expectedSha: frame.sha256Hex,
             });
           }
+          for (const measurement of vp.measurements ?? []) {
+            if (measurement.screenshotRef) {
+              allRecordedRefs.push({
+                label: `${slotName}:measurement:${vp.viewportId}:${measurement.id}`,
+                storedPath: measurement.screenshotRef,
+                ...(measurement.screenshotSha256Hex ? { expectedSha: measurement.screenshotSha256Hex } : {}),
+              });
+            }
+          }
           for (const finding of vp.findings) {
             if (finding.screenshotRef) {
               allRecordedRefs.push({
@@ -860,10 +927,10 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
         }
       }
 
-      // 3 viewports × 5 ui-craft frames = 15 frames in top.uiCraft (+ 15 in va.uiCraft) + contactSheets + visual + layout + finding + trace
+      // 3 viewports × 5 ui-craft frames = 15 frames (+ 4 v2 measurements) in top.uiCraft & va.uiCraft + contactSheets + visual + layout + finding + trace
       const uiCraftFrameCount = relocated!.uiCraft!.viewports.reduce((n, vp) => n + (vp.frames?.length ?? 0), 0);
       expect(uiCraftFrameCount).toBe(15);
-      expect(allRecordedRefs).toHaveLength(51);
+      expect(allRecordedRefs).toHaveLength(59);
 
       const verifiedPaths = new Set<string>();
       for (const ref of allRecordedRefs) {
@@ -1314,5 +1381,305 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
     expect(capturedChecklist?.join("\n")).toContain("[desktop/menu/TITLE_FIGHTER_OCCLUSION/blocking]");
     expect(capturedChecklist?.join("\n")).toContain('target="title-modal"');
     expect(capturedSummary).toContain("UI craft (fighting-ui-v1/fix_first)");
+  });
+
+  it("Round 3 Lane C: refuses reuse of older ui-craft-v1 or missing/tampered v2 measurements, enforces full-viewport validation, and completes a trusted 3-viewport fighting commit (1 pass) + landscape failure preserving playable rev", async () => {
+    // 1. Older ui-craft-v1 cached fixture fails closed on relocation (forces fresh rerun)
+    const legacyFixture = await createFighting3ViewportCandidateFixture();
+    legacyFixture.cached.evidence.uiCraft!.policyVersion = "ui-craft-v1";
+    legacyFixture.cached.evidence.visualAssessment!.uiCraft!.policyVersion = "ui-craft-v1";
+    const targetOld = await makeTempDir("pm-cas-v1-reject-");
+    expect(await relocateVerifiedPlaytestEvidence(legacyFixture.cached, path.join(targetOld, "evidence", "att-1"), targetOld)).toBeNull();
+
+    // 2. Missing v2 measurement fails closed on relocation
+    const missingMeasureFixture = await createFighting3ViewportCandidateFixture();
+    const landscapePlaying = missingMeasureFixture.cached.evidence.uiCraft!.viewports.find(
+      (vp) => vp.viewportId === "mobile-landscape" && vp.phase === "playing",
+    )!;
+    landscapePlaying.measurements = [];
+    missingMeasureFixture.cached.evidence.visualAssessment!.uiCraft = structuredClone(
+      missingMeasureFixture.cached.evidence.uiCraft!,
+    );
+    const targetMissingM = await makeTempDir("pm-cas-missing-m-");
+    expect(await relocateVerifiedPlaytestEvidence(missingMeasureFixture.cached, path.join(targetMissingM, "evidence", "att-1"), targetMissingM)).toBeNull();
+
+    // 3. Trusted 3-viewport fighting commit (single pass reuse) + mobile-landscape failure preserving playable revision
+    const projectDir = await makeTempDir("pm-r3c-fighting-e2e-");
+    let failLandscape = false;
+    const calls: Array<{ viewports: ViewportId[]; fastSmoke?: boolean }> = [];
+    const fightingExecutor: PlaytestExecutor = {
+      suiteVersion: "2.0.0",
+      async run(params) {
+        calls.push({
+          viewports: params.profile.viewports.map((vp) => vp.id),
+          ...(params.fastSmoke !== undefined ? { fastSmoke: params.fastSmoke } : {}),
+        });
+        await mkdir(path.join(params.evidenceOutputDir, "frames"), { recursive: true });
+        const formatRel = (absPath: string) =>
+          params.evidenceBaseDir
+            ? path.relative(path.resolve(params.evidenceBaseDir), path.resolve(absPath)).split(path.sep).join("/")
+            : absPath;
+
+        const framePaths = new Map<ViewportId, string>();
+        const uiCraftViewports: UiCraftReport["viewports"] = [];
+        const topFindings: UiCraftFinding[] = [];
+        let colorStep = 10;
+        const writePng = async (relName: string) => {
+          const bytes = makeDistinctPng(colorStep++);
+          const abs = path.join(params.evidenceOutputDir, relName);
+          await writeFile(abs, bytes);
+          return { path: formatRel(abs), sha256Hex: sha256Hex(bytes) };
+        };
+
+        for (const vp of params.profile.viewports) {
+          const contact = await writePng(`${vp.id}-frame.png`);
+          framePaths.set(vp.id, contact.path);
+          if (params.profile.uiCraftProfile === "fighting-ui-v1") {
+            const title = await writePng(`frames/ui-craft-${vp.id}-title.png`);
+            const world = await writePng(`frames/ui-craft-${vp.id}-title-world.png`);
+            const before = await writePng(`frames/ui-craft-${vp.id}-before-hit.png`);
+            const hold = await writePng(`frames/ui-craft-${vp.id}-hold.png`);
+            const settled = await writePng(`frames/ui-craft-${vp.id}-settled.png`);
+            const landscapeOverlap = failLandscape && vp.id === "mobile-landscape";
+            const vpFindings: UiCraftFinding[] = landscapeOverlap
+              ? [
+                  {
+                    code: "FIRST_ACTION_HINT_OVERLAPS_FOCUS",
+                    severity: "blocking",
+                    confidence: "confirmed",
+                    viewportId: "mobile-landscape",
+                    phase: "playing",
+                    target: "hero",
+                    message: "Landscape first-action hint overlaps active fighter",
+                    tick: 12,
+                    screenshotRef: before.path,
+                    screenshotSha256Hex: before.sha256Hex,
+                  },
+                ]
+              : [];
+            topFindings.push(...vpFindings);
+            const measurements: UiCraftMeasurement[] =
+              vp.id === "desktop"
+                ? [{ id: "desktop_round_timer_center", status: "pass", measuredValue: 0, threshold: 19.2, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex }]
+                : vp.id === "mobile"
+                  ? [
+                      { id: "mobile_portrait_fighter_height", status: "pass", actorId: "hero", measuredValue: 0.25, threshold: 0.2, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex },
+                      { id: "first_action_hint_non_overlap", status: "pass", measuredValue: 0, threshold: 0, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex },
+                    ]
+                  : [
+                      {
+                        id: "first_action_hint_non_overlap",
+                        status: landscapeOverlap ? "fail" : "pass",
+                        ...(landscapeOverlap ? { actorId: "hero", measuredValue: 420 } : { measuredValue: 0 }),
+                        threshold: 0,
+                        tick: 12,
+                        screenshotRef: before.path,
+                        screenshotSha256Hex: before.sha256Hex,
+                      },
+                    ];
+            uiCraftViewports.push(
+              {
+                viewportId: vp.id,
+                phase: "menu",
+                status: "measured",
+                findings: [],
+                frames: [
+                  { role: "title", path: title.path, sha256Hex: title.sha256Hex, tick: 2, seed: params.seed, sceneId: params.startSceneId },
+                  { role: "title-world", path: world.path, sha256Hex: world.sha256Hex, tick: 2, seed: params.seed, sceneId: params.startSceneId },
+                ],
+              },
+              {
+                viewportId: vp.id,
+                phase: "playing",
+                status: "measured",
+                findings: vpFindings,
+                frames: [
+                  { role: "before-hit", path: before.path, sha256Hex: before.sha256Hex, tick: 12, seed: params.seed, sceneId: params.startSceneId },
+                  { role: "hold", path: hold.path, sha256Hex: hold.sha256Hex, tick: 20, seed: params.seed, sceneId: params.startSceneId },
+                  { role: "settled", path: settled.path, sha256Hex: settled.sha256Hex, tick: 36, seed: params.seed, sceneId: params.startSceneId },
+                ],
+                measurements,
+              },
+            );
+          }
+        }
+        const traceAbs = path.join(params.evidenceOutputDir, "trace.json");
+        await writeFile(traceAbs, JSON.stringify({ ok: true }));
+        const hasBlocking = topFindings.length > 0;
+        const uiCraft: UiCraftReport | undefined =
+          params.profile.uiCraftProfile === "fighting-ui-v1"
+            ? {
+                policyVersion: "ui-craft-v2",
+                profile: "fighting-ui-v1",
+                status: "measured",
+                verdict: hasBlocking ? "fix_first" : "pass",
+                ...(hasBlocking ? { noticeZh: "游戏界面待调整" as const } : {}),
+                artifactDigestHex: params.artifact.artifactDigestHex,
+                viewports: uiCraftViewports,
+                findings: topFindings,
+              }
+            : undefined;
+
+        return PlaytestEvidenceSchema.parse({
+          evidenceId: `ev-fight-e2e-${calls.length}-${Math.random().toString(36).slice(2, 6)}`,
+          artifactDigestHex: params.artifact.artifactDigestHex,
+          testSuiteVersion: "2.0.0",
+          seed: params.seed,
+          startSceneId: params.startSceneId,
+          gameplayMode: params.profile.gameplayMode ?? "action",
+          hookDetected: true,
+          smokePromotionAuthorized: false,
+          verificationLevel: "gameplay_verified",
+          promotable: !hasBlocking,
+          environments: params.profile.viewports.map((vp) => ({
+            browserName: "chromium",
+            browserVersion: "136.0.0.0",
+            gpuBackend: "angle-metal",
+            renderMode: "hardware",
+            webgl2Available: true,
+            viewportId: vp.id,
+            viewportWidth: vp.width,
+            viewportHeight: vp.height,
+          })),
+          assertions: params.profile.viewports.flatMap((vp) =>
+            params.profile.mandatoryAssertions.map((id) => ({
+              id,
+              viewportId: vp.id,
+              name: id,
+              mandatory: true,
+              passed: true,
+              screenshotPath: framePaths.get(vp.id)!,
+            })),
+          ),
+          contactSheetPaths: params.profile.viewports.map((vp) => framePaths.get(vp.id)!),
+          tracePath: formatRel(traceAbs),
+          ...(uiCraft ? { uiCraft } : {}),
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          durationMs: 30,
+          createdAt: new Date().toISOString(),
+        });
+      },
+    };
+
+    let stepNum = 1;
+    const host = new StudioHost({
+      playtest: fightingExecutor,
+      codingSessionFactory: ({ playtestCandidate }) => ({
+        adapterKind: "mock",
+        async run(req: CodingRunRequest) {
+          await tweakConfig(req.workspaceDir, stepNum++);
+          // Omit viewports so the full trusted 3-viewport fighting profile runs
+          const candRes = await playtestCandidate?.({ candidateWorkspaceDir: req.workspaceDir });
+          expect(candRes?.evaluatedViewports).toEqual(["desktop", "mobile", "mobile-landscape"]);
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Verified fighting candidate across all 3 viewports.",
+            inputTokens: 400,
+            outputTokens: 100,
+            costUsd: 0.001,
+            provider: "openai",
+            modelId: "gpt-6.2-sol",
+            snapshot: makeMockSnapshot(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return makeMockSnapshot();
+        },
+        async restore() {},
+      }),
+    });
+    hosts.push(host);
+
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Fighting E2E",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    await host.ensureV1Bootstrapped({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+    });
+
+    // Unbound 2-viewport project rejects unrequested mobile-landscape viewport & empty viewports
+    await expect(
+      host.playtestCandidateWorkspace({ candidateWorkspaceDir: projectDir, viewports: [] }),
+    ).rejects.toThrow(/non-empty array/i);
+    await expect(
+      host.playtestCandidateWorkspace({ candidateWorkspaceDir: projectDir, viewports: ["mobile-landscape"] }),
+    ).rejects.toThrow(/not required by this project/i);
+
+    // Deduplication in profile order: ["mobile", "desktop", "mobile"] -> ["desktop", "mobile"]
+    const dedupCallsBefore = calls.length;
+    const dedupRes = await host.playtestCandidateWorkspace({
+      candidateWorkspaceDir: projectDir,
+      viewports: ["mobile", "desktop", "mobile"],
+    });
+    expect(dedupRes.promotable).toBe(true);
+    expect(calls[dedupCallsBefore]?.viewports).toEqual(["desktop", "mobile"]);
+
+    // Close host briefly, bind trusted fighting-ui-v1 under maintenance lease, reopen!
+    const snapBeforeBind = (await host.getProjectState())!;
+    await host.closeProject();
+    const bindLedger = new LocalLedger(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+    try {
+      const lease = bindLedger.acquireMaintenanceLease(created.project.projectId);
+      try {
+        bindLedger.bindFightingUiCraftProfile({
+          projectId: created.project.projectId,
+          binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "hp" },
+          expectedRevision: snapBeforeBind.pointers.previewRev!,
+          expectedCasVersion: snapBeforeBind.pointers.casVersion,
+          lease,
+        });
+      } finally {
+        bindLedger.releaseMaintenanceLease(created.project.projectId, lease.leaseId);
+      }
+    } finally {
+      bindLedger.close();
+    }
+
+    const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+    const beforePassTurn = calls.length;
+    // Even if caller requests fast_tweak, strict fighting-ui-v1 MUST run full_gate, and full 3-viewport candidate reuses in 1 playtest!
+    const passTurn = await host.submitAgentTurn({
+      projectId: reopened.project.projectId,
+      projectSessionId: reopened.projectSessionId,
+      prompt: "Tune arena hit frame",
+      expectedRevision: reopened.pointers.previewRev!,
+      expectedCasVersion: reopened.pointers.casVersion,
+      verificationTrack: "fast_tweak",
+    });
+    expect(passTurn.committed, passTurn.errorMessage).toBe(true);
+    expect(passTurn.verificationTrack).toBe("full_gate");
+    expect(passTurn.reusedCandidatePlaytest).toBe(true);
+    expect(calls.length).toBe(beforePassTurn + 1);
+    expect(calls[beforePassTurn]).toEqual({
+      viewports: ["desktop", "mobile", "mobile-landscape"],
+    });
+
+    // Inject mobile-landscape failure -> commit MUST reject and preserve previous playable revision & CAS!
+    failLandscape = true;
+    const snapAfterPass = (await host.getProjectState())!;
+    const failTurn = await host.submitAgentTurn({
+      projectId: snapAfterPass.project.projectId,
+      projectSessionId: snapAfterPass.projectSessionId,
+      prompt: "Break landscape hint placement",
+      expectedRevision: snapAfterPass.pointers.previewRev!,
+      expectedCasVersion: snapAfterPass.pointers.casVersion,
+    });
+    expect(failTurn.committed).toBe(false);
+    expect(failTurn.errorMessage).toContain("FIRST_ACTION_HINT_OVERLAPS_FOCUS");
+    const snapAfterFail = (await host.getProjectState())!;
+    expect(snapAfterFail.pointers.previewRev).toBe(snapAfterPass.pointers.previewRev);
+    expect(snapAfterFail.pointers.casVersion).toBe(snapAfterPass.pointers.casVersion);
   });
 });

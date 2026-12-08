@@ -1307,13 +1307,18 @@ export class CodexCodingSession implements CodingSession {
               "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot from the candidate shell or its scripts. This macOS workspace sandbox cannot initialize the required system services even with headless flags. If the host tool is unavailable or fails to launch, report which validation is blocked and continue with applicable source-level checks.",
             ].join("\n")
         : "";
-      const candidateTool = isUnifiedSurface ? 'pressmake_verify({ action: "playtest_candidate", ' : 'pressmake_playtest_candidate({ ';
+      const candidateDebugCall = isUnifiedSurface
+        ? 'pressmake_verify({ action: "playtest_candidate", viewports: ["desktop"] })'
+        : 'pressmake_playtest_candidate({ viewports: ["desktop"] })';
+      const candidateFinalCall = isUnifiedSurface
+        ? 'pressmake_verify({ action: "playtest_candidate" })'
+        : 'pressmake_playtest_candidate({})';
       const codexEfficiencyNote = mode === "execute"
         ? [
             "[Execution Efficiency]",
             "- Never poll long-running host tools or builds with tiny `yield_time_ms` (such as `1` or `1000`). Await them directly or use `yield_time_ms >= 30000` for builds/playtests and `>= 60000` for 3D generation.",
             ...(candidatePlaytestAvailable ? [
-              `- For iterative debugging, run \`${candidateTool}viewports: ["desktop"] })\` first. Run \`${candidateTool}viewports: ["desktop", "mobile"] })\` before finishing, then keep the verified files unchanged so the promotion gate can reuse the evidence.`,
+              `- For iterative debugging, you may run a partial subset like \`${candidateDebugCall}\` (diagnostic only, non-promotable). Before finishing, run \`${candidateFinalCall}\` without \`viewports\` to verify the full trusted project profile, then keep the verified files unchanged so the promotion gate can reuse the evidence.`,
             ] : []),
           ].join("\n")
         : "";

@@ -12,6 +12,7 @@ import {
   formatModel3dPendingTaskTitle,
 } from "./media-tasks-and-ai-gen.js";
 import { mediaOperationStatus, type AssetsWorkshopContext, type AssetsWorkshopLocalState } from "./types.js";
+import { mediaTaskQueueStorageKey } from "../workshop-helpers.js";
 
 const VALID_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -553,5 +554,258 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     const css = await readFile(new URL("./workshop-3d.css", import.meta.url), "utf8");
     expect(css).toContain('[data-theme="light"]');
     expect(css).not.toMatch(/#a855f7|#9333ea|#c026d3|#8b5cf6/i);
+  });
+
+  it("Round 3 Lane C: workshop resumes by original kind/operationId without leaking current UI panel assetProfile, never triggers generate POSTs, and preserves original task metadata", async () => {
+    const byId = new Map<string, FakeElement>();
+    const reg = (tag: string, id: string) => {
+      const el = new FakeElement(tag, id);
+      byId.set(id, el);
+      return el;
+    };
+    const promptTextarea = reg("textarea", "ai-3d-prompt-input");
+    const strip3d = reg("div", "studio3d-task-strip");
+    const stripAudio = reg("div", "ai-audio-task-strip");
+    reg("div", "ai-3d-preset-chips");
+    reg("div", "ai-3d-tier-seg");
+    reg("div", "ai-3d-ref-empty");
+    const refSelected = reg("div", "ai-3d-ref-selected");
+    refSelected.classList.add("hidden");
+    reg("img", "ai-3d-ref-thumb");
+    reg("span", "ai-3d-ref-name");
+    reg("span", "ai-3d-ref-mode-tag");
+    reg("div", "ai-3d-ref-picker").classList.add("hidden");
+    reg("div", "ai-3d-ref-picker-grid");
+    reg("button", "btn-ai-3d-ref-project");
+    reg("button", "btn-ai-3d-ref-local");
+    reg("button", "btn-ai-3d-ref-clear");
+    reg("button", "btn-ai-3d-ref-picker-close");
+    reg("input", "ai-3d-ref-file-input");
+    reg("div", "ai-3d-slot-context");
+    reg("span", "ai-3d-slot-context-text");
+    reg("button", "btn-ai-3d-slot-context-clear");
+
+    const storageMap = new Map<string, string>();
+    globalThis.document = {
+      getElementById: (id: string) => byId.get(id) ?? null,
+      createElement: (tag: string) => new FakeElement(tag),
+      querySelector: () => null,
+    } as unknown as Document;
+    globalThis.window = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { storageMap.set(k, v); },
+        removeItem: (k: string) => { storageMap.delete(k); },
+      },
+      addEventListener: () => {},
+    } as unknown as Window & typeof globalThis;
+
+    const generateModel3dAsset = vi.fn();
+    const generateSfxAsset = vi.fn();
+    const generateMusicAsset = vi.fn();
+    const resumeMediaOperation = vi.fn(async (req: Record<string, unknown>) => {
+      if (req.kind === "model3d") {
+        return {
+          kind: "model3d" as const,
+          operationId: String(req.operationId),
+          collectionOptions: { assetProfile: "static" as const },
+          result: {
+            outcome: "completed" as const,
+            provider: "tripo",
+            model: "v3.0-20250812",
+            jobId: "job-real-3d-99",
+            bytes: 1024,
+            glbBase64: "Z2xURg==",
+            readiness: {
+              profile: "static" as const,
+              status: "game-ready" as const,
+              issues: [],
+              actual: { triangles: 400, bytes: 1024 },
+            },
+          },
+        };
+      }
+      return {
+        kind: req.kind as "sfx" | "music",
+        operationId: String(req.operationId),
+        result: {
+          outcome: "completed" as const,
+          provider: "elevenlabs",
+          model: "eleven_text_to_sound_v3",
+          jobId: "job-real-sfx-7",
+          mediaType: "audio/wav" as const,
+          bytesBase64: "UklGRg==",
+          durationSec: 1.5,
+        },
+      };
+    });
+
+    const profileSelect = new FakeElement("select");
+    profileSelect.value = "static";
+    const op3dInput = new FakeElement("input");
+    const opAudioInput = new FakeElement("input");
+    const audioKindSelect = new FakeElement("select");
+    audioKindSelect.value = "sfx";
+    const audioPromptInput = new FakeElement("input");
+    const statusHint3d = new FakeElement("span");
+    const loadModelIntoInlineViewport = vi.fn();
+    const loadAudioIntoWaveformStage = vi.fn();
+
+    const projectId = "proj-resume-wb";
+    const projectSessionId = "55555555-5555-4555-8555-555555555555";
+    const context = {
+      dom: {
+        ai3dPromptInput: promptTextarea,
+        ai3dModelSelect: new FakeElement("select"),
+        ai3dPolySelect: Object.assign(new FakeElement("select"), { value: "50000" }),
+        ai3dPbrCheck: Object.assign(new FakeElement("input"), { checked: true }),
+        ai3dProfileSelect: profileSelect,
+        ai3dPromptLimit: new FakeElement("span"),
+        ai3dStatusHint: statusHint3d,
+        ai3dOperationId: op3dInput,
+        btnAi3dGenerate: new FakeElement("button"),
+        btnAi3dResume: new FakeElement("button"),
+        aiAudioOperationId: opAudioInput,
+        aiAudioStatusHint: new FakeElement("span"),
+        aiAudioKindSelect: audioKindSelect,
+        aiAudioDurationInput: new FakeElement("input"),
+        aiAudioLoopCheck: new FakeElement("input"),
+        aiAudioPromptInput: audioPromptInput,
+        btnAiAudioGenerate: new FakeElement("button"),
+        btnAiAudioResume: new FakeElement("button"),
+        aiAudioPreviewBox: new FakeElement("div"),
+        aiAudioPreviewAudio: Object.assign(new FakeElement("audio"), { pause: () => {}, load: () => {} }),
+        aiAudioPreviewMeta: new FakeElement("div"),
+        assetSlotGrid: new FakeElement("div"),
+        assetsCatPills: new FakeElement("div"),
+      },
+      desktop: { generateModel3dAsset, generateSfxAsset, generateMusicAsset, resumeMediaOperation },
+      shell: { showToast: vi.fn(), isAnyWriteRunning: () => false, updateStatusChrome: () => {}, isSyncPendingSnapshot: () => false },
+      state: {
+        project: {
+          snapshot: {
+            project: { projectId, name: "Resume Bench" },
+            projectSessionId,
+            pointers: { previewRev: 2, casVersion: 4 },
+            assetsManifest: { slots: [] },
+          },
+          projectSwitching: false,
+        },
+        turn: { isMutatingTurn: false, activeTurnToken: null, activeTurnPhase: null },
+      },
+      settings: {
+        getEffectiveMediaCapabilities: () => ({
+          model3dAvailable: false, // Even offline / no credentials configured, resume MUST work!
+          availableModels: { model3d: [] },
+          resolvedDefaults: {},
+          providers: [],
+        }),
+        openAiSettingsModal: vi.fn(),
+      },
+    } as unknown as AssetsWorkshopContext;
+
+    const localState = {
+      ai3dBusy: false,
+      aiAudioBusy: false,
+      ai3dModelOverride: "",
+      ai3dLastPreview: null,
+      aiAudioLastPreview: null,
+      collectedMediaOperations: new Set<string>(),
+      mediaNotices: new Map(),
+      workspaceImages: [],
+      mediaPreviewCache: new Map(),
+      assetsCategory: "model3d",
+      studio3dMode: "ai",
+      requestSeq: { audio: 0, model3d: 0, blender: 0, librarySearch: 0, libraryUse: 0, libraryImport: 0 },
+    } as unknown as AssetsWorkshopLocalState;
+
+    // Seed persisted pending tasks (simulating reload after restart)
+    const seededAt = Date.now() - 60_000;
+    storageMap.set(
+      mediaTaskQueueStorageKey(projectId),
+      JSON.stringify([
+        {
+          operationId: "op-3d-original",
+          kind: "model3d",
+          label: "古老木宝箱",
+          status: "pending",
+          assetProfile: "static",
+          createdAt: seededAt,
+          updatedAt: seededAt,
+        },
+        {
+          operationId: "op-sfx-original",
+          kind: "sfx",
+          label: "重剑挥砍",
+          status: "pending",
+          providerLabel: "ElevenLabs",
+          createdAt: seededAt,
+          updatedAt: seededAt,
+        },
+      ]),
+    );
+
+    const ctrl = createMediaTasksAndAiGenController(context, localState, {
+      loadModelIntoInlineViewport,
+      loadAudioIntoWaveformStage,
+      renderStudio3dShelf: vi.fn(),
+      renderAudioStudioShelf: vi.fn(),
+      resetWorkspaceMedia: vi.fn(),
+      renderAssetsPanel: vi.fn(),
+      refreshWorkspaceMediaSection: vi.fn(async () => {}),
+    });
+
+    // User edits UI controls to COMPLETELY DIFFERENT values before resuming!
+    profileSelect.value = "animated-humanoid";
+    promptTextarea.value = "另一个完全不相关的新提示词";
+    op3dInput.value = "op-3d-original";
+    audioKindSelect.value = "music"; // Changed away from original "sfx"!
+    audioPromptInput.value = "无关的新背景音乐提示词";
+
+    // 1. Resume 3D task: MUST NOT pass current UI panel assetProfile, MUST NOT call generateModel3dAsset!
+    await ctrl.handleAi3d(true);
+    expect(generateModel3dAsset).not.toHaveBeenCalled();
+    expect(resumeMediaOperation).toHaveBeenCalledTimes(1);
+    const resume3dReq = (resumeMediaOperation.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(resume3dReq).toEqual({
+      projectId,
+      projectSessionId,
+      kind: "model3d",
+      operationId: "op-3d-original",
+      waitSeconds: 0,
+    });
+    expect("assetProfile" in resume3dReq).toBe(false);
+    // Current UI panel select was NOT clobbered, original label was preserved, and preview loaded without auto-adopting!
+    expect(profileSelect.value).toBe("animated-humanoid");
+    expect(localState.ai3dLastPreview?.title).toBe("古老木宝箱");
+    expect(localState.ai3dLastPreview?.operationId).toBe("op-3d-original");
+    expect(loadModelIntoInlineViewport).toHaveBeenCalledTimes(1);
+
+    // 2. Clicking audio task strip row resumes original kind="sfx" & operationId="op-sfx-original" even though dropdown was "music"!
+    ctrl.renderMediaTaskStrips();
+    const audioBtn = stripAudio.querySelectorAll<FakeElement>(".studio3d-task-btn")[0]!;
+    expect(audioBtn).toBeDefined();
+    audioBtn.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(generateSfxAsset).not.toHaveBeenCalled();
+    expect(generateMusicAsset).not.toHaveBeenCalled();
+    expect(resumeMediaOperation).toHaveBeenCalledTimes(2);
+    expect((resumeMediaOperation.mock.calls[1] as unknown as [Record<string, unknown>])[0]).toEqual({
+      projectId,
+      projectSessionId,
+      kind: "sfx",
+      operationId: "op-sfx-original",
+      waitSeconds: 0,
+    });
+    expect(localState.aiAudioLastPreview?.title).toBe("重剑挥砍");
+    expect(loadAudioIntoWaveformStage).toHaveBeenCalledTimes(1);
+
+    // 3. Resuming an unknown operationId fails cleanly without creating a phantom task in localStorage
+    resumeMediaOperation.mockRejectedValueOnce(new Error("No media operation with this ID was found in the current project"));
+    op3dInput.value = "op-unknown-999";
+    await ctrl.handleAi3d(true);
+    const savedTasks = JSON.parse(storageMap.get(`pm.mediaTasks.${projectId}`) ?? "[]") as Array<{ operationId: string }>;
+    expect(savedTasks.some((t) => t.operationId === "op-unknown-999")).toBe(false);
+    expect(strip3d).toBeDefined();
   });
 });

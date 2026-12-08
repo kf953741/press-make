@@ -1,22 +1,27 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  createRestrictedWorkspaceOps,
   encodePngRgba,
   generateProceduralGlbBuffer,
   inspectGlbBufferAsync,
   MediaJobFingerprintMismatchError,
   MediaJobJournal,
   synthesizeProceduralWavBuffer,
+  WorkspaceFileHashConflictError,
+  type PlaytestExecutor,
 } from "@pressmake/core";
 import {
   DEFAULT_OPENAI_UI_IMAGE_MODEL,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
+  PlaytestEvidenceSchema,
   type MediaOperationKind,
 } from "@pressmake/protocol";
-import { sha256Hex } from "@pressmake/protocol/node";
+import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import { StudioHost } from "@pressmake/studio-host";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 
@@ -1029,4 +1034,237 @@ it("retains regenerated procedural audio for verification and returns its journa
   const recovered = await runtime.resumeMediaOperation(projectId, "sfx", request.idempotencyKey, signal);
   expect(recovered).toMatchObject({ kind: "sfx", operationId: request.idempotencyKey, result: generated });
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("Round 3 Lane C: kill/reopen receipt polling (0 extra POSTs), repeated clicks, zero-cred recovery, project isolation, unknown receipt, corrupted SHA, destination conflict, and explicit adoption preserving playable previewRev/CAS", async () => {
+  const { root, openRuntime, job } = await fixture();
+  const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const glbSha = sha256Hex(glb);
+  const journalPath = path.join(root, "media-jobs.sqlite");
+  let postSubmits = 0;
+  let pollGets = 0;
+  let downloads = 0;
+
+  // 1. Seed a durable SQLite submitted 3D job (simulating process kill right after receiving provider receipt!)
+  const opId = "op-r3c-restart-3d";
+  const unknownOpId = "op-r3c-unknown-receipt";
+  const seededJournal = new MediaJobJournal(journalPath);
+  let realJobId!: string;
+  try {
+    const claimed = seededJournal.claimSubmission({
+      projectId,
+      kind: "model3d",
+      providerId: "tripo",
+      providerAccountId: "tripo",
+      model: "v3.0-20250812",
+      idempotencyKey: opId,
+      requestFingerprint: sha256Hex("tripo-crate-request"),
+      ownerPid: 999_999, // dead PID
+      model3dResume: {
+        protocol: "tripo-3d",
+        endpointFingerprint: computeCanonicalFingerprint({
+          protocol: "tripo-3d",
+          url: "https://openapi.tripo3d.ai/v3",
+        }),
+        mode: "text-to-3d",
+        refine: false,
+        pbr: true,
+        targetPolycount: 50_000,
+        assetProfile: "static",
+      },
+      collectionOptions: {
+        assetProfile: "static",
+        outputPath: "assets/models/crate.glb",
+        expectedOutputBaseHash: null,
+      },
+    });
+    seededJournal.recordRemoteSubmitted(claimed.job.jobId, {
+      providerJobId: "tripo-task-restart-42",
+      expectedVersion: claimed.job.version,
+    });
+    realJobId = claimed.job.jobId;
+
+    // Also seed a crashed-before-receipt job (claimed with dead PID, no providerJobId -> unknown_outcome)
+    seededJournal.claimSubmission({
+      projectId,
+      kind: "model3d",
+      providerId: "tripo",
+      providerAccountId: "tripo",
+      model: "v3.0-20250812",
+      idempotencyKey: unknownOpId,
+      requestFingerprint: sha256Hex("tripo-unknown"),
+      ownerPid: 999_998,
+    });
+  } finally {
+    seededJournal.close();
+  }
+
+  // 2. Fake local provider: rejects any POST, serves GET poll + GLB download only!
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method === "POST") {
+      postSubmits += 1;
+      throw new Error(`Resume must NEVER POST a new provider job (${url})`);
+    }
+    if (url.includes("/tasks/tripo-task-restart-42")) {
+      pollGets += 1;
+      return Response.json({
+        code: 0,
+        data: {
+          task_id: "tripo-task-restart-42",
+          status: "success",
+          progress: 100,
+          output: { pbr_model: "https://cdn.tripo3d.ai/models/crate-42.glb" },
+        },
+      });
+    }
+    if (url === "https://cdn.tripo3d.ai/models/crate-42.glb") {
+      downloads += 1;
+      return new Response(new Uint8Array(glb), {
+        status: 200,
+        headers: { "Content-Type": "model/gltf-binary" },
+      });
+    }
+    throw new Error(`Unexpected fetch ${method} ${url}`);
+  });
+
+  // 3. Reopen runtime after kill: resume polls/downloads ONLY (0 POSTs!) and preserves persisted collectionOptions.assetProfile="static"
+  const reopened = openRuntime(fetchImpl);
+  const firstResume = await reopened.resumeMediaOperation(projectId, "model3d", opId, signal, { waitBudgetMs: 5_000 });
+  expect(firstResume).toMatchObject({
+    kind: "model3d",
+    operationId: opId,
+    collectionOptions: { assetProfile: "static", outputPath: "assets/models/crate.glb" },
+    result: { outcome: "completed" },
+  });
+  expect(job("model3d", opId)).toMatchObject({ jobId: realJobId, status: "completed" });
+  const cachedGlbSha =
+    firstResume.kind === "model3d" && firstResume.result.outcome === "completed"
+      ? sha256Hex(firstResume.result.bytes)
+      : "";
+  expect(cachedGlbSha).toMatch(/^[a-f0-9]{64}$/);
+  expect(glbSha).toMatch(/^[a-f0-9]{64}$/);
+  expect(postSubmits).toBe(0);
+  expect(pollGets).toBe(1);
+  expect(downloads).toBe(1);
+
+  // 4. Repeated resume clicks hit verified cache with 0 extra network calls (0 POSTs, 0 extra polls/downloads)
+  const secondResume = await reopened.resumeMediaOperation(projectId, "model3d", opId, signal, { waitBudgetMs: 0 });
+  expect(secondResume.result).toMatchObject({ outcome: "completed" });
+  expect(postSubmits).toBe(0);
+  expect(pollGets).toBe(1);
+  expect(downloads).toBe(1);
+
+  // 5. Same operationId in another project is rejected!
+  await expect(
+    reopened.resumeMediaOperation("other-project", "model3d", opId, signal, { waitBudgetMs: 0 }),
+  ).rejects.toThrow(/current project/);
+
+  // 6. Unknown receipt (crashed before providerJobId) returns unknown_outcome with 0 provider POSTs!
+  const unknownRes = await reopened.resumeMediaOperation(projectId, "model3d", unknownOpId, signal, { waitBudgetMs: 0 });
+  expect(unknownRes.result.outcome).toBe("unknown_outcome");
+  expect(postSubmits).toBe(0);
+
+  // 7. Reopen with ZERO credentials configured: completed job still recovers from verified local cache!
+  await reopened.disposeAll();
+  const offlineRuntime = openRuntime(vi.fn<typeof fetch>(), new InMemorySecretStore());
+  const offlineRes = await offlineRuntime.resumeMediaOperation(projectId, "model3d", opId, signal, { waitBudgetMs: 0 });
+  expect(offlineRes.kind).toBe("model3d");
+  if (offlineRes.kind === "model3d" && offlineRes.result.outcome === "completed") {
+    expect(sha256Hex(offlineRes.result.bytes)).toBe(cachedGlbSha);
+    expect(offlineRes.collectionOptions?.assetProfile).toBe("static");
+  } else {
+    expect.fail("Expected completed model3d recovery without credentials");
+  }
+
+  // 8. Explicit adoption gate + destination user-modification conflict + preserving playable previewRev/CAS before adoption
+  const projDir = path.join(root, "playable-proj");
+  const png1x1 = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([30, 170, 240, 255]) });
+  const stubPlaytest: PlaytestExecutor = {
+    suiteVersion: "2.0.0",
+    async run(params) {
+      await mkdir(params.evidenceOutputDir, { recursive: true });
+      const rel = (p: string) =>
+        params.evidenceBaseDir ? path.relative(path.resolve(params.evidenceBaseDir), path.resolve(p)).split(path.sep).join("/") : p;
+      const frames: string[] = [];
+      for (const vp of params.profile.viewports) {
+        const abs = path.join(params.evidenceOutputDir, `${vp.id}.png`);
+        await writeFile(abs, png1x1);
+        frames.push(rel(abs));
+      }
+      return PlaytestEvidenceSchema.parse({
+        evidenceId: `ev-media-${Math.random().toString(36).slice(2, 8)}`,
+        artifactDigestHex: params.artifact.artifactDigestHex,
+        testSuiteVersion: "2.0.0",
+        seed: params.seed,
+        startSceneId: params.startSceneId,
+        gameplayMode: params.profile.gameplayMode ?? "action",
+        hookDetected: true,
+        smokePromotionAuthorized: false,
+        verificationLevel: "gameplay_verified",
+        promotable: true,
+        environments: params.profile.viewports.map((vp) => ({
+          browserName: "chromium", browserVersion: "136.0.0.0", gpuBackend: "angle-metal", renderMode: "hardware",
+          webgl2Available: true, viewportId: vp.id, viewportWidth: vp.width, viewportHeight: vp.height,
+        })),
+        assertions: params.profile.viewports.flatMap((vp, idx) =>
+          params.profile.mandatoryAssertions.map((id) => ({
+            id, viewportId: vp.id, name: id, mandatory: true, passed: true, screenshotPath: frames[idx]!,
+          })),
+        ),
+        contactSheetPaths: frames,
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        durationMs: 10,
+        createdAt: "2026-12-09T00:00:00.000Z",
+      });
+    },
+  };
+  const host = new StudioHost({ playtest: stubPlaytest, mediaJobsDbPath: journalPath });
+  try {
+    const created = await host.createProject({
+      targetDir: projDir,
+      name: "Stage Preserved",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    await host.ensureV1Bootstrapped({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+    });
+    const beforeSnap = (await host.getProjectState())!;
+    const beforeRev = beforeSnap.pointers.previewRev;
+    const beforeCas = beforeSnap.pointers.casVersion;
+    const beforeArtifactSha = beforeSnap.revisions[0]?.artifactDigestHex;
+
+    // Resuming media NEVER mutates previewRev, CAS, or playable artifact SHA!
+    await offlineRuntime.resumeMediaOperation(projectId, "model3d", opId, signal, { waitBudgetMs: 0 });
+    const afterResumeSnap = (await host.getProjectState())!;
+    expect(afterResumeSnap.pointers.previewRev).toBe(beforeRev);
+    expect(afterResumeSnap.pointers.casVersion).toBe(beforeCas);
+    expect(afterResumeSnap.revisions[0]?.artifactDigestHex).toBe(beforeArtifactSha);
+
+    // Destination file modified by user -> expectedBaseHash conflict rejects overwrite!
+    const ops = createRestrictedWorkspaceOps(projDir);
+    await ops.writeBytes("assets/models/crate.glb", Buffer.from("user-authored-custom-glb"));
+    await expect(
+      ops.writeBytes("assets/models/crate.glb", glb, { expectedBaseHash: null }),
+    ).rejects.toBeInstanceOf(WorkspaceFileHashConflictError);
+    expect((await readFile(path.join(projDir, "assets/models/crate.glb"), "utf8"))).toBe("user-authored-custom-glb");
+    // Playable project pointers remain untouched!
+    expect((await host.getProjectState())!.pointers.previewRev).toBe(beforeRev);
+
+    // 9. Corrupt cached media file on disk -> SHA-256 verification fails closed!
+    const row = job("model3d", opId)!;
+    expect(row.localPath).toBeTruthy();
+    await writeFile(path.resolve(root, row.localPath!), Buffer.from("corrupted-glb-bytes"));
+    await expect(
+      offlineRuntime.resumeMediaOperation(projectId, "model3d", opId, signal, { waitBudgetMs: 0 }),
+    ).rejects.toThrow(/SHA-256/);
+  } finally {
+    await host.closeProject().catch(() => {});
+  }
 });

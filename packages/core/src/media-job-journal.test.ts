@@ -634,4 +634,107 @@ describe("MediaJobJournal", () => {
       reopened.close();
     }
   });
+
+  it("Round 3 Lane C: persists assetProfile collectionOptions across kill/reopen, keeps resumeJob strictly observe/poll without re-submitting, and isolates identical operationIds across projects", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "resume-restart.sqlite");
+    const alivePids = new Set<number>([process.pid, 77001, 77002]);
+    let jobSubmittedId!: string;
+    let jobClaimedId!: string;
+    let jobCompletedId!: string;
+
+    const first = new MediaJobJournal(dbPath, { isPidAlive: (pid) => alivePids.has(pid) });
+    try {
+      // 1. Submitted job with provider receipt & persisted assetProfile="static"
+      const sub = first.claimSubmission({
+        projectId: "proj-alpha",
+        kind: "model3d",
+        providerId: "tripo",
+        model: "v3.0-20250812",
+        idempotencyKey: "op-shared-id",
+        requestFingerprint: FP_A,
+        ownerPid: 77001,
+        collectionOptions: {
+          assetProfile: "static",
+          outputPath: "assets/models/crate.glb",
+          expectedOutputBaseHash: null,
+        },
+      });
+      first.recordRemoteSubmitted(sub.job.jobId, { providerJobId: "tripo-receipt-1", expectedVersion: sub.job.version });
+      jobSubmittedId = sub.job.jobId;
+
+      // 2. Same operationId in a DIFFERENT project -> completely isolated row!
+      const beta = first.claimSubmission({
+        projectId: "proj-beta",
+        kind: "model3d",
+        providerId: "tripo",
+        model: "v3.0-20250812",
+        idempotencyKey: "op-shared-id",
+        requestFingerprint: FP_B,
+        ownerPid: process.pid,
+        collectionOptions: { assetProfile: "animated-humanoid" },
+      });
+      first.recordCompleted(beta.job.jobId, {
+        contentHash: HASH_GLB,
+        mediaType: "model/gltf-binary",
+        localPath: "media-cache/beta.glb",
+        expectedVersion: beta.job.version,
+      });
+      jobCompletedId = beta.job.jobId;
+
+      // 3. Claimed job whose owner dies before recording provider receipt -> unknown_outcome
+      const claimed = first.claimSubmission({
+        projectId: "proj-alpha",
+        kind: "model3d",
+        providerId: "tripo",
+        model: "v3.0-20250812",
+        idempotencyKey: "op-crashed-before-receipt",
+        requestFingerprint: FP_A,
+        ownerPid: 77002,
+        collectionOptions: { assetProfile: "articulated-vehicle" },
+      });
+      jobClaimedId = claimed.job.jobId;
+    } finally {
+      first.close();
+    }
+
+    // Simulate kill & reopen (dead PIDs 77001, 77002)
+    alivePids.delete(77001);
+    alivePids.delete(77002);
+    const reopened = new MediaJobJournal(dbPath, { isPidAlive: (pid) => alivePids.has(pid) });
+    try {
+      // Cross-project lookup by operationId returns each project's own row and never leaks
+      const alphaLookup = reopened.getJobByOperationId("proj-alpha", "model3d", "op-shared-id");
+      const betaLookup = reopened.getJobByOperationId("proj-beta", "model3d", "op-shared-id");
+      expect(alphaLookup?.jobId).toBe(jobSubmittedId);
+      expect(alphaLookup?.collectionOptions?.assetProfile).toBe("static");
+      expect(betaLookup?.jobId).toBe(jobCompletedId);
+      expect(betaLookup?.collectionOptions?.assetProfile).toBe("animated-humanoid");
+      expect(reopened.getJobByOperationId("proj-gamma", "model3d", "op-shared-id")).toBeNull();
+
+      // Submitted receipt resumes strictly as poll_remote (never submit!)
+      expect(reopened.resumeJob(jobSubmittedId)).toMatchObject({
+        action: "poll_remote",
+        job: {
+          jobId: jobSubmittedId,
+          providerJobId: "tripo-receipt-1",
+          collectionOptions: { assetProfile: "static", outputPath: "assets/models/crate.glb" },
+        },
+      });
+
+      // Completed row resumes strictly as reuse_completed
+      expect(reopened.resumeJob(jobCompletedId)).toMatchObject({
+        action: "reuse_completed",
+        job: { jobId: jobCompletedId, contentHash: HASH_GLB },
+      });
+
+      // Crashed before receipt transitions to unknown_outcome & failed_terminal (never auto-resubmits!)
+      expect(reopened.resumeJob(jobClaimedId)).toMatchObject({
+        action: "failed_terminal",
+        job: { jobId: jobClaimedId, status: "unknown_outcome", confirmedNotExecuted: false },
+      });
+    } finally {
+      reopened.close();
+    }
+  });
 });

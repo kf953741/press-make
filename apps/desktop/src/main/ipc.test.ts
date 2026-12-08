@@ -3115,3 +3115,138 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectionOptions.assetProfile, falls back to compat arg on legacy rows, and fences project switches across GLB serialization", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-r3c-resume-"));
+  const firstDir = path.join(root, "proj-a");
+  const secondDir = path.join(root, "proj-b");
+  await mkdir(path.join(firstDir, ".pressmake"), { recursive: true });
+  await mkdir(path.join(secondDir, ".pressmake"), { recursive: true });
+  const projectId = "proj-r3c-ipc-resume";
+  const firstSession = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const secondSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  await writeFile(path.join(firstDir, ".pressmake", "project.json"), JSON.stringify({ projectId }));
+  await writeFile(path.join(secondDir, ".pressmake", "project.json"), JSON.stringify({ projectId }));
+
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    send: vi.fn(),
+  });
+  const invoke = (channel: string, args?: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const glbBytes = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const completedModel = {
+    outcome: "completed" as const,
+    provider: "tripo",
+    model: "v3.0-20250812",
+    jobId: "job-journal-real-1",
+    bytes: new Uint8Array(glbBytes),
+    mediaType: "model/gltf-binary" as const,
+  };
+  let mode: "journal-static" | "legacy-no-options" | "switch-during-resume" = "journal-static";
+  let resumeStarted!: () => void;
+  const resumeStartedPromise = new Promise<void>((r) => { resumeStarted = r; });
+  let releaseResume!: () => void;
+  const resumeGate = new Promise<void>((r) => { releaseResume = r; });
+
+  const resumeMediaOperation = vi.fn(async () => {
+    if (mode === "journal-static") {
+      return {
+        kind: "model3d" as const,
+        operationId: "op-3d-journal",
+        result: completedModel,
+        collectionOptions: { assetProfile: "static" as const },
+      };
+    }
+    if (mode === "legacy-no-options") {
+      return {
+        kind: "model3d" as const,
+        operationId: "op-3d-legacy",
+        result: completedModel,
+        collectionOptions: null,
+      };
+    }
+    resumeStarted();
+    await resumeGate;
+    return {
+      kind: "model3d" as const,
+      operationId: "op-3d-switch",
+      result: completedModel,
+      collectionOptions: { assetProfile: "static" as const },
+    };
+  });
+
+  const call = vi.fn(async (method: string, req?: unknown) => {
+    if (method === "openProject") {
+      const workspaceDir = (req as { projectDir: string }).projectDir;
+      return { workspaceDir, project: { projectId }, projectSessionId: workspaceDir === firstDir ? firstSession : secondSession };
+    }
+    return {};
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    aiRuntime: {
+      resumeMediaOperation,
+      subscribeMediaJobReady: () => () => {},
+      invalidateCodexProject: vi.fn(async () => {}),
+      getLibraryRoots: () => [],
+    } as unknown as DesktopAiRuntime,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+
+  try {
+    await invoke(IPC_CHANNELS.openProject, { projectDir: firstDir });
+
+    // 1. Journal collectionOptions.assetProfile ("static") MUST override conflicting req.assetProfile ("animated-humanoid")!
+    mode = "journal-static";
+    const fromJournal = (await invoke(IPC_CHANNELS.resumeMediaOperation, {
+      projectId,
+      projectSessionId: firstSession,
+      kind: "model3d",
+      operationId: "op-3d-journal",
+      assetProfile: "animated-humanoid",
+      waitSeconds: 0,
+    })) as { kind: "model3d"; result: { readiness?: { profile: string; status: string } } };
+    expect(fromJournal.kind).toBe("model3d");
+    expect(fromJournal.result.readiness?.profile).toBe("static");
+    expect(fromJournal.result.readiness?.status).toBe("eligible-for-scene-review");
+
+    // 2. Legacy journal row (collectionOptions === null) falls back to compat req.assetProfile ("animated-humanoid")!
+    mode = "legacy-no-options";
+    const fromLegacyCompat = (await invoke(IPC_CHANNELS.resumeMediaOperation, {
+      projectId,
+      projectSessionId: firstSession,
+      kind: "model3d",
+      operationId: "op-3d-legacy",
+      assetProfile: "animated-humanoid",
+      waitSeconds: 0,
+    })) as { kind: "model3d"; result: { readiness?: { profile: string; status: string; issues: string[] } } };
+    expect(fromLegacyCompat.kind).toBe("model3d");
+    expect(fromLegacyCompat.result.readiness?.profile).toBe("animated-humanoid");
+    expect(fromLegacyCompat.result.readiness?.status).toBe("source-only");
+    expect(fromLegacyCompat.result.readiness?.issues).toContain("missing-humanoid-rig");
+
+    // 3. Project switch while resume/serialization is in flight MUST reject via withActiveSession (never delivers stale GLB!)
+    mode = "switch-during-resume";
+    const inFlight = invoke(IPC_CHANNELS.resumeMediaOperation, {
+      projectId,
+      projectSessionId: firstSession,
+      kind: "model3d",
+      operationId: "op-3d-switch",
+      waitSeconds: 0,
+    });
+    await resumeStartedPromise;
+    await invoke(IPC_CHANNELS.openProject, { projectDir: secondDir });
+    releaseResume();
+    await expect(inFlight).rejects.toThrow(/Project session has changed/);
+  } finally {
+    releaseResume();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

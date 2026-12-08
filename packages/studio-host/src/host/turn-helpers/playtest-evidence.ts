@@ -4,6 +4,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   PlaytestEvidenceSchema,
+  UI_CRAFT_REPORT_VERSION,
+  ViewportIdSchema,
   canonicalJson,
   collectUiCraftFindings,
   evaluatePromotionGate,
@@ -16,6 +18,7 @@ import {
   type ProjectMeta,
   type UiCraftFinding,
   type UiCraftFrame,
+  type UiCraftMeasurement,
   type UiCraftReport,
   type UiCraftViewportReport,
   type ViewportId,
@@ -24,6 +27,7 @@ import {
 import {
   TurnOrchestrator,
   assertNoSymlinkPath,
+  buildPlaytestProfileWithDesignProbes,
   isOutsideRoot,
   openVerifiedRegularFile,
   readDesignConstraintsFromSourceRev,
@@ -435,6 +439,7 @@ export async function relocateVerifiedPlaytestEvidence(
       );
       if (
         !canonicalUiCraft ||
+        canonicalUiCraft.policyVersion !== UI_CRAFT_REPORT_VERSION ||
         canonicalUiCraft.profile !== "fighting-ui-v1" ||
         canonicalUiCraft.artifactDigestHex !== cached.artifactDigestHex ||
         canonicalUiCraft.status !== "measured" ||
@@ -467,6 +472,19 @@ export async function relocateVerifiedPlaytestEvidence(
             nextFrames.push({ ...frame, path: relocated });
           }
         }
+        let nextMeasurements: UiCraftMeasurement[] | undefined;
+        if (vpReport.measurements) {
+          nextMeasurements = [];
+          for (const measurement of vpReport.measurements) {
+            if (measurement.screenshotRef) {
+              const relocated = await relocateFile(measurement.screenshotRef, measurement.screenshotSha256Hex);
+              if (!relocated) return null;
+              nextMeasurements.push({ ...measurement, screenshotRef: relocated });
+            } else {
+              nextMeasurements.push(measurement);
+            }
+          }
+        }
         const nextVpFindings: UiCraftFinding[] = [];
         for (const finding of vpReport.findings) {
           const relocated = await relocateUiCraftFinding(finding);
@@ -477,6 +495,7 @@ export async function relocateVerifiedPlaytestEvidence(
           ...vpReport,
           findings: nextVpFindings,
           ...(nextFrames ? { frames: nextFrames } : {}),
+          ...(nextMeasurements ? { measurements: nextMeasurements } : {}),
         });
       }
 
@@ -501,6 +520,7 @@ export async function relocateVerifiedPlaytestEvidence(
       if (!hasCompleteFightingUiCraftFrames(relocatedUiCraft, requiredViewports, {
         seed: cached.seed,
         startSceneId: cached.startSceneId,
+        requireV2Measurements: true,
       })) return null;
     }
 
@@ -584,6 +604,32 @@ export async function playtestCandidateWorkspaceOp(
   const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
   if (!policy) throw new Error("Project has no trusted playtest policy");
   const baseProfile = policy.profile;
+  const requiredViewportIds = baseProfile.viewports.map((v) => v.id);
+  let selectedVps = baseProfile.viewports;
+  if (params.viewports !== undefined) {
+    if (!Array.isArray(params.viewports) || params.viewports.length === 0) {
+      throw new Error("viewports must be a non-empty array; omit viewports to run the full trusted project profile");
+    }
+    const requestedSet = new Set<ViewportId>();
+    for (const rawVp of params.viewports) {
+      const parsedVp = ViewportIdSchema.safeParse(rawVp);
+      if (!parsedVp.success) {
+        throw new Error(
+          `Invalid viewport "${String(rawVp)}"; expected one of: ${ViewportIdSchema.options.join(", ")}`,
+        );
+      }
+      if (!requiredViewportIds.includes(parsedVp.data)) {
+        throw new Error(
+          `Viewport "${parsedVp.data}" is not required by this project's trusted playtest profile (${requiredViewportIds.join(", ")})`,
+        );
+      }
+      requestedSet.add(parsedVp.data);
+    }
+    selectedVps = baseProfile.viewports.filter((v) => requestedSet.has(v.id));
+  }
+  const evaluatedViewportIds = selectedVps.map((v) => v.id);
+  const missingViewportIds = requiredViewportIds.filter((id) => !evaluatedViewportIds.includes(id));
+  const coveredAllBaseViewports = missingViewportIds.length === 0;
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-"));
   const evDir = path.join(tmpBase, "evidence");
   let retained = false;
@@ -594,6 +640,9 @@ export async function playtestCandidateWorkspaceOp(
       return {
         ok: false,
         promotable: false,
+        ...(coveredAllBaseViewports ? {} : { partial: true }),
+        evaluatedViewports: evaluatedViewportIds,
+        requiredViewports: requiredViewportIds,
         passedCount: 0,
         totalCount: errs.length,
         failedAssertions: errs,
@@ -603,19 +652,13 @@ export async function playtestCandidateWorkspaceOp(
       };
     }
     const built = candidate.artifact;
-    const selectedVps =
-      params.viewports && params.viewports.length > 0
-        ? baseProfile.viewports.filter((v) => params.viewports!.includes(v.id))
-        : baseProfile.viewports;
-    const profile = {
-      ...baseProfile,
-      ...(candidate.design.experienceProbe ? { experienceProbe: candidate.design.experienceProbe } : {}),
-      ...(candidate.design.regressionProbes?.length
-        ? { regressionProbes: candidate.design.regressionProbes }
-        : {}),
-      gameplayMode: baseProfile.gameplayMode ?? "action",
-      viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
-    };
+    const normalizedBaseProfile = buildPlaytestProfileWithDesignProbes(
+      { ...baseProfile, gameplayMode: baseProfile.gameplayMode ?? "action" },
+      candidate.design,
+    );
+    const profile: PlaytestProfile = coveredAllBaseViewports
+      ? normalizedBaseProfile
+      : { ...normalizedBaseProfile, viewports: selectedVps };
     const usedSeed = params.seed ?? profile.defaultSeed;
     const usedSceneId = params.sceneId ?? profile.defaultSceneId;
     const runner = params.playtestOverride ?? host.playtest;
@@ -641,10 +684,12 @@ export async function playtestCandidateWorkspaceOp(
     const passedCount = evidence.assertions.filter((a) => a.passed).length;
     const pageErrors = evidence.pageErrors.slice(0, 10);
     const consoleErrors = evidence.consoleErrors.slice(0, 10);
-    const promotable = evidence.promotable && gate.promotable;
-    const coveredAllBaseViewports =
-      profile.viewports.length === baseProfile.viewports.length &&
-      baseProfile.viewports.every((vp) => profile.viewports.some((selected) => selected.id === vp.id));
+    const subsetPromotable = evidence.promotable && gate.promotable;
+    const promotable = coveredAllBaseViewports && subsetPromotable;
+    const partialReason = !coveredAllBaseViewports
+      ? `Partial diagnostic playtest (局部诊断，非可晋升): evaluated [${evaluatedViewportIds.join(", ")}], missing required viewports [${missingViewportIds.join(", ")}]. Omit viewports for full promotable verification.`
+      : undefined;
+    const effectiveGateReasons = partialReason ? [...gate.reasons, partialReason] : gate.reasons;
     if (
       promotable &&
       coveredAllBaseViewports &&
@@ -667,7 +712,7 @@ export async function playtestCandidateWorkspaceOp(
     }
     const issueDetails = [
       ...failedAssertions,
-      ...gate.reasons,
+      ...effectiveGateReasons,
       ...pageErrors.map((e) => `pageError: ${e}`),
       ...consoleErrors.map((e) => `consoleError: ${e}`),
     ];
@@ -723,9 +768,13 @@ export async function playtestCandidateWorkspaceOp(
       });
     }
 
-    const baseSummary = promotable
-      ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
-      : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`;
+    const baseSummary = !coveredAllBaseViewports
+      ? subsetPromotable
+        ? `Partial diagnostic playtest (局部诊断，非可晋升) passed on [${evaluatedViewportIds.join(", ")}] (${passedCount}/${evidence.assertions.length}); missing required viewports: [${missingViewportIds.join(", ")}]`
+        : `Partial diagnostic playtest (局部诊断，非可晋升) found issues on [${evaluatedViewportIds.join(", ")}] (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Partial subset failed"}`
+      : promotable
+        ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
+        : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`;
     const uiSummaryNotes = [
       candidateUiLayoutHints.summaryNote,
       candidateUiCraftHints.summaryNote,
@@ -737,6 +786,9 @@ export async function playtestCandidateWorkspaceOp(
     return {
       ok: true,
       promotable,
+      ...(coveredAllBaseViewports ? {} : { partial: true }),
+      evaluatedViewports: evaluatedViewportIds,
+      requiredViewports: requiredViewportIds,
       passedCount,
       totalCount: evidence.assertions.length,
       ...(evidence.qualityAssessment?.artifactDigestHex === built.artifactDigestHex &&
@@ -744,7 +796,7 @@ export async function playtestCandidateWorkspaceOp(
       failedAssertions,
       consoleErrors,
       pageErrors,
-      gateReasons: gate.reasons,
+      gateReasons: effectiveGateReasons,
       summary: summaryWithUiHints,
       screenshotDataUrls: frames.map((frame) => frame.dataUrl),
       reviewContext: {

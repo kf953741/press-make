@@ -786,6 +786,36 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(ptRes.images?.length).toBe(1);
     expect(callbacks.playtestCandidate).toHaveBeenCalledWith(expect.objectContaining({ seed: 42, viewports: ["desktop"] }));
 
+    // Full-viewport omission, mobile-landscape support & deduplication, and strict rejection of empty/invalid viewports
+    const ptFull = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "playtest_candidate",
+      seed: 7,
+    });
+    expect(ptFull.ok).toBe(true);
+    expect(callbacks.playtestCandidate).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ viewports: expect.anything() }),
+    );
+    const ptLandscape = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "playtest_candidate",
+      viewports: ["mobile-landscape", "desktop", "mobile-landscape"],
+    });
+    expect(ptLandscape.ok).toBe(true);
+    expect(callbacks.playtestCandidate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ viewports: ["mobile-landscape", "desktop"] }),
+    );
+    const ptEmpty = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "playtest_candidate",
+      viewports: [],
+    });
+    expect(ptEmpty.ok).toBe(false);
+    expect(ptEmpty.text).toMatch(/must not be empty/i);
+    const ptInvalid = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "playtest_candidate",
+      viewports: ["tablet"],
+    });
+    expect(ptInvalid.ok).toBe(false);
+    expect(ptInvalid.text).toMatch(/Invalid viewport|must be equal to one of the allowed values/i);
+
     const psOpen = await executeUnifiedHostTool(ctx, "pressmake_verify", {
       action: "play_session",
       sessionAction: "open",

@@ -7,6 +7,7 @@ import {
   DesignConstraintsSchema,
   GameplayModeSchema,
   LookPresetIdSchema,
+  MOBILE_LANDSCAPE_VIEWPORT_PRESET,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
   SceneAuditPolicySchema,
@@ -16,6 +17,7 @@ import {
   canonicalJson,
   evaluatePromotionGate,
   assertSafeRelativePosixPath,
+  resolveCanonicalUiCraftReport,
   resolveFastSmokeViewport,
   type AssetCandidate,
   type AttemptRecord,
@@ -310,6 +312,91 @@ export interface ProjectSyncState {
 export interface ProjectPlaytestPolicy {
   profile: PlaytestProfile;
   expectedSuiteVersion: string;
+}
+
+export interface FightingUiCraftBinding {
+  readonly fighterIds: readonly [string, string];
+  readonly defenderHudId: string;
+  readonly defenderHpMetric: string;
+}
+
+const BINDING_ID_CONTROL_RE = /[\0-\x1f\x7f]/;
+
+function validateFightingBindingToken(raw: string, label: string): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value || value.length > 120 || BINDING_ID_CONTROL_RE.test(value)) {
+    throw new PromotionGateError(`Invalid fighting UI binding ${label}: must be a non-empty identifier (<=120 chars)`);
+  }
+  return value;
+}
+
+export function normalizeFightingUiCraftBinding(binding: FightingUiCraftBinding): FightingUiCraftBinding {
+  if (!binding || !Array.isArray(binding.fighterIds) || binding.fighterIds.length !== 2) {
+    throw new PromotionGateError("Invalid fighting UI binding: fighterIds must contain exactly two actor IDs");
+  }
+  const fighterA = validateFightingBindingToken(binding.fighterIds[0]!, "fighterIds[0]");
+  const fighterB = validateFightingBindingToken(binding.fighterIds[1]!, "fighterIds[1]");
+  if (fighterA === fighterB) {
+    throw new PromotionGateError(`Invalid fighting UI binding: fighterIds must be two distinct actor IDs (got "${fighterA}")`);
+  }
+  return {
+    fighterIds: [fighterA, fighterB],
+    defenderHudId: validateFightingBindingToken(binding.defenderHudId, "defenderHudId"),
+    defenderHpMetric: validateFightingBindingToken(binding.defenderHpMetric, "defenderHpMetric"),
+  };
+}
+
+/**
+ * Deterministically merges the strict `fighting-ui-v1` policy, explicit actor/HUD/HP bindings,
+ * and standard `mobile-landscape` viewport (when missing) onto an existing trusted PlaytestProfile
+ * while preserving every existing gate and verifying all 3 required viewports.
+ */
+export function mergeFightingUiCraftProfile(
+  baseProfile: PlaytestProfile,
+  binding: FightingUiCraftBinding,
+): PlaytestProfile {
+  const normalizedBinding = normalizeFightingUiCraftBinding(binding);
+  const explicitBase = withExplicitGameplayMode(baseProfile);
+  if (explicitBase.allowSmokePromotion) {
+    throw new PromotionGateError("Cannot bind fighting-ui-v1 onto a smoke-promotion-enabled PlaytestProfile");
+  }
+  if (!explicitBase.requiresPressMakeHook) {
+    throw new PromotionGateError("fighting-ui-v1 requires requiresPressMakeHook=true on the trusted PlaytestProfile");
+  }
+  const seenIds = new Set<string>();
+  const nextViewports = explicitBase.viewports.map((vp) => {
+    if (seenIds.has(vp.id)) {
+      throw new PromotionGateError(`Duplicate viewport "${vp.id}" in PlaytestProfile`);
+    }
+    if (!Number.isInteger(vp.width) || vp.width <= 0 || !Number.isInteger(vp.height) || vp.height <= 0) {
+      throw new PromotionGateError(`Invalid viewport dimensions on "${vp.id}"`);
+    }
+    seenIds.add(vp.id);
+    return { ...vp };
+  });
+  if (!seenIds.has("mobile-landscape")) {
+    nextViewports.push({ ...MOBILE_LANDSCAPE_VIEWPORT_PRESET });
+    seenIds.add("mobile-landscape");
+  }
+  for (const requiredId of ["desktop", "mobile", "mobile-landscape"] as const) {
+    const vp = nextViewports.find((entry) => entry.id === requiredId);
+    if (!vp) {
+      throw new PromotionGateError(`fighting-ui-v1 requires viewport "${requiredId}" on the trusted PlaytestProfile`);
+    }
+    if ((requiredId === "mobile" || requiredId === "mobile-landscape") && (!vp.isMobile || !vp.hasTouch)) {
+      throw new PromotionGateError(`fighting-ui-v1 requires touch mobile capabilities on viewport "${requiredId}"`);
+    }
+  }
+  return {
+    ...explicitBase,
+    viewports: nextViewports,
+    uiCraftProfile: "fighting-ui-v1",
+    fighterUiEvidence: {
+      fighterIds: [normalizedBinding.fighterIds[0], normalizedBinding.fighterIds[1]],
+      defenderHudId: normalizedBinding.defenderHudId,
+      defenderHpMetric: normalizedBinding.defenderHpMetric,
+    },
+  };
 }
 
 export interface FastTrackDriftStatus {
@@ -1155,12 +1242,30 @@ export class LocalLedger {
     this.runTransaction(() => {
       const existing = this.getProjectPolicy(projectId);
       if (existing) {
-        const sameProfile =
-          canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile))) ===
-          canonicalJson(stripUndefinedForJson(explicitProfile));
+        const canonicalExisting = canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile)));
+        const sameProfile = canonicalExisting === canonicalJson(stripUndefinedForJson(explicitProfile));
         const sameSuite = existing.expectedSuiteVersion === expectedSuiteVersion;
         if (sameProfile && sameSuite) {
           return;
+        }
+        // Read-only compatibility branch for already-bound strict fighting projects:
+        // accept the original unbound adapter profile ONLY when same suite AND the full
+        // deterministic fighting merge reproduces the exact already-bound policy.
+        if (
+          sameSuite &&
+          existing.profile.uiCraftProfile === "fighting-ui-v1" &&
+          existing.profile.fighterUiEvidence &&
+          explicitProfile.uiCraftProfile === undefined &&
+          explicitProfile.fighterUiEvidence === undefined
+        ) {
+          try {
+            const merged = mergeFightingUiCraftProfile(explicitProfile, existing.profile.fighterUiEvidence);
+            if (canonicalJson(stripUndefinedForJson(merged)) === canonicalExisting) {
+              return;
+            }
+          } catch {
+            // Fall through to immutable replacement rejection
+          }
         }
         throw new PromotionGateError(
           `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
@@ -1337,6 +1442,100 @@ export class LocalLedger {
            WHERE project_id = ?`,
         )
         .run(JSON.stringify(withExplicitGameplayMode(policy.profile)), baselineSourceRev ?? null, new Date().toISOString(), projectId);
+    });
+  }
+
+  /**
+   * One-way, lease-and-CAS-guarded trusted upgrade attaching `fighting-ui-v1`,
+   * explicit fighter/HUD/HP bindings, and standard `mobile-landscape` viewport if missing.
+   * Idempotent on identical binding; throws `LedgerConflictError` on mismatched binding,
+   * revision/CAS conflict, or active writes. Preserves playable pointer, CAS, suite, and history.
+   */
+  bindFightingUiCraftProfile(params: {
+    projectId: string;
+    binding: FightingUiCraftBinding;
+    expectedRevision: number;
+    expectedCasVersion?: number;
+    lease: { leaseId: string; workerEpoch: number };
+  }): ProjectPlaytestPolicy {
+    const { projectId, expectedRevision, expectedCasVersion, lease } = params;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new Error(`expectedRevision must be a non-negative integer (got ${String(expectedRevision)})`);
+    }
+    const normalizedBinding = normalizeFightingUiCraftBinding(params.binding);
+    return this.runTransaction(() => {
+      this.assertActiveLease(projectId, lease.leaseId, lease.workerEpoch);
+      const sync = this.getProjectSyncState(projectId);
+      if (!sync) {
+        throw new Error(`Project not found: ${projectId}`);
+      }
+      if (sync.pendingSyncSourceRev !== null) {
+        throw new LedgerConflictError(
+          `Project "${projectId}" has an active pending workspace sync; refusing fighting-ui-v1 binding`,
+        );
+      }
+      const currentPreview = sync.previewRev ?? 0;
+      if (currentPreview !== expectedRevision) {
+        throw new LedgerConflictError(
+          `Revision CAS conflict binding fighting-ui-v1 on "${projectId}": current=${currentPreview}, expected=${expectedRevision}`,
+        );
+      }
+      if (expectedCasVersion !== undefined && sync.casVersion !== expectedCasVersion) {
+        throw new LedgerConflictError(
+          `Monotonic CAS conflict binding fighting-ui-v1 on "${projectId}": current=${sync.casVersion}, expected=${expectedCasVersion}`,
+        );
+      }
+      const existing = this.getProjectPolicy(projectId);
+      if (!existing) {
+        throw new PromotionGateError(
+          `Project "${projectId}" has no existing trusted PlaytestPolicy to bind fighting-ui-v1`,
+        );
+      }
+      if (existing.profile.uiCraftProfile === "fighting-ui-v1" || existing.profile.fighterUiEvidence) {
+        const existingBinding = existing.profile.fighterUiEvidence;
+        const expectedUpgraded = mergeFightingUiCraftProfile(existing.profile, normalizedBinding);
+        const sameBinding =
+          existing.profile.uiCraftProfile === "fighting-ui-v1" &&
+          existingBinding !== undefined &&
+          canonicalJson(stripUndefinedForJson(existingBinding)) ===
+            canonicalJson(stripUndefinedForJson(normalizedBinding)) &&
+          canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile))) ===
+            canonicalJson(stripUndefinedForJson(expectedUpgraded));
+        if (sameBinding) {
+          return existing;
+        }
+        throw new LedgerConflictError(
+          `Conflicting fighting-ui-v1 binding on project "${projectId}": already bound to a different fighting profile or actor/HUD binding`,
+        );
+      }
+      const upgradedProfile = mergeFightingUiCraftProfile(existing.profile, normalizedBinding);
+      const now = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE projects
+           SET playtest_profile_json = ?, updated_at = ?
+           WHERE project_id = ?
+             AND active_attempt_id = ?
+             AND worker_epoch = ?
+             AND cas_version = ?
+             AND COALESCE(preview_rev, 0) = ?`,
+        )
+        .run(
+          JSON.stringify(upgradedProfile),
+          now,
+          projectId,
+          lease.leaseId,
+          lease.workerEpoch,
+          sync.casVersion,
+          expectedRevision,
+        );
+      if (res.changes !== 1) {
+        throw new LedgerConflictError(`Project "${projectId}" changed concurrently while binding fighting-ui-v1`);
+      }
+      return {
+        profile: upgradedProfile,
+        expectedSuiteVersion: existing.expectedSuiteVersion,
+      };
     });
   }
 
@@ -2075,6 +2274,71 @@ export class LocalLedger {
     }
   }
 
+  private verifyUiCraftFiles(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
+    if (profile.uiCraftProfile !== "fighting-ui-v1" || this.dbPath === ":memory:") return;
+    const uiCraft = resolveCanonicalUiCraftReport(evidence, {
+      expectedArtifactDigestHex: evidence.artifactDigestHex,
+      requireExplicitDigest: true,
+    });
+    if (!uiCraft) return;
+    const root = path.join(path.dirname(this.dbPath), "cas");
+    const verified = new Map<string, string>();
+    const verifyFile = (relPath: string, expectedSha256Hex: string, label: string): void => {
+      const normalized = assertSafeRelativePosixPath(relPath);
+      const cached = verified.get(normalized);
+      if (cached !== undefined) {
+        if (cached !== expectedSha256Hex) {
+          throw new PromotionGateError(`UI craft PNG digest mismatch for ${label} (${normalized})`);
+        }
+        return;
+      }
+      const dir = /^evidence\/([^/]+)\//.exec(normalized)?.[1];
+      if (!dir) {
+        throw new PromotionGateError(`UI craft screenshot for ${label} is outside the project's evidence store`);
+      }
+      if (
+        attemptId &&
+        dir !== attemptId &&
+        (!dir.startsWith(attemptId + "-r") || !/^\d+$/.test(dir.slice(attemptId.length + 2)))
+      ) {
+        throw new PromotionGateError(`UI craft screenshot for ${label} is outside this attempt's evidence directory`);
+      }
+      const file = path.join(root, normalized);
+      try {
+        assertNoSymlinkPathSync(file, { leaf: "file" });
+        const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK);
+        try {
+          const stat = fstatSync(fd);
+          if (!stat.isFile() || stat.size <= 0 || stat.size > 64 * 1024 * 1024) {
+            throw new Error("Screenshot must be a nonempty, bounded regular file");
+          }
+          const png = readFileSync(fd);
+          const actualSha = sha256Hex(png);
+          if (actualSha !== expectedSha256Hex) {
+            throw new Error("Screenshot content does not match its SHA-256 digest");
+          }
+          decodeStandardPngRgba(png);
+          verified.set(normalized, actualSha);
+        } finally {
+          closeSync(fd);
+        }
+      } catch (error) {
+        throw new PromotionGateError(`UI craft screenshot verification failed for ${label} (${normalized}): ${String(error)}`);
+      }
+    };
+
+    for (const vp of uiCraft.viewports) {
+      for (const frame of vp.frames ?? []) {
+        verifyFile(frame.path, frame.sha256Hex, `${vp.viewportId}/${vp.phase}/${frame.role}`);
+      }
+      for (const measurement of vp.measurements ?? []) {
+        if (measurement.screenshotRef && measurement.screenshotSha256Hex) {
+          verifyFile(measurement.screenshotRef, measurement.screenshotSha256Hex, `${vp.viewportId}/${measurement.id}`);
+        }
+      }
+    }
+  }
+
   private verifyFastSmokeFrame(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
     const viewport = resolveFastSmokeViewport(profile);
     const frame = evidence.assertions.find((a) => a.id === "fast_smoke_render" && a.viewportId === viewport.id);
@@ -2348,6 +2612,7 @@ export class LocalLedger {
         throw new PromotionGateError(`Full ship verification rejected v${params.revision}: ${detail}`);
       }
       this.verifyVisualAssessmentFiles(evidence, params.attemptId);
+      this.verifyUiCraftFiles(evidence, profile, params.attemptId);
       const normalizedEvidence = PlaytestEvidenceSchema.parse({
         ...evidence,
         verificationTrack: "full_gate",
@@ -2486,6 +2751,9 @@ export class LocalLedger {
       const dbFastTrackAuthorized = evidence.verificationLevel === "boot_smoke_only" &&
         (params.allowFastTrackSmoke === true || evidence.verificationTrack === "fast_tweak");
       if (dbFastTrackAuthorized) {
+        if (policy.profile.uiCraftProfile === "fighting-ui-v1") {
+          throw new PromotionGateError("Fast smoke promotion is forbidden for strict fighting-ui-v1 projects");
+        }
         const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
         const drift = this.getFastTrackDriftStatus(params.projectId, parentRev);
         if (params.allowFastTrackSmoke !== true || !parent || !drift.lastFullSourceRev ||
@@ -2531,6 +2799,7 @@ export class LocalLedger {
       }
 
       this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
+      this.verifyUiCraftFiles(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
 
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);

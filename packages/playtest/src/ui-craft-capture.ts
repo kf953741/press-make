@@ -3,8 +3,17 @@ import { sha256Hex } from "@pressmake/protocol/node";
 import { replayControlDuration } from "./experience-replay.js";
 import { decodeStandardPngRgba } from "./png.js";
 import {
-  IN_PAGE_COLLECT_UI_CRAFT_FN, measurePrimaryControlPaint, type UiCraftActorRigDiagnostic,
-  type UiCraftFighterProjection, type UiCraftHpFrameSample, type UiCraftOverlaySurface, type UiCraftViewportInput,
+  IN_PAGE_COLLECT_UI_CRAFT_FN,
+  hasNonTrivialHintFocusOverlap,
+  measurePrimaryControlPaint,
+  type UiCraftActorRigDiagnostic,
+  type UiCraftFighterBodySample,
+  type UiCraftFighterProjection,
+  type UiCraftHintPaintShape,
+  type UiCraftHpFrameSample,
+  type UiCraftOverlaySurface,
+  type UiCraftRoundTimerElementSample,
+  type UiCraftViewportInput,
 } from "./ui-craft-audit.js";
 import type { CssRectTuple } from "./ui-layout-audit.js";
 
@@ -37,6 +46,16 @@ interface CraftDom {
   readonly cssSize: readonly [number, number];
 }
 
+interface PreHitCraftDom {
+  readonly contentRectCss: CssRectTuple;
+  readonly roundTimerElements: readonly UiCraftRoundTimerElementSample[];
+  readonly firstActionHint: {
+    readonly hintFound: boolean;
+    readonly hintVisible: boolean;
+    readonly hintShapes: readonly UiCraftHintPaintShape[];
+  };
+}
+
 const readFighters = String.raw`(ids => {
   const sceneProbe = window.__PRESSMAKE_SCENE_PROBE__;
   const entry = typeof sceneProbe === "function" ? sceneProbe() : sceneProbe?.scene ? sceneProbe : sceneProbe?.active;
@@ -47,17 +66,35 @@ const readFighters = String.raw`(ids => {
   const drawn = new Set([...list.opaque, ...list.transparent, ...list.transmissive].map(item => item.object));
   const canvas = renderer.domElement.getBoundingClientRect();
   if (canvas.width < 1 || canvas.height < 1) return null;
-  const projections = [], rig = [];
+  const vw = document.documentElement.clientWidth || innerWidth;
+  const vh = document.documentElement.clientHeight || innerHeight;
+  const contentLeft = Math.max(0, canvas.left), contentTop = Math.max(0, canvas.top);
+  const contentRight = Math.min(vw, canvas.right), contentBottom = Math.min(vh, canvas.bottom);
+  const contentRectCss = [contentLeft, contentTop, Math.max(0, contentRight - contentLeft), Math.max(0, contentBottom - contentTop)];
+  const EXCLUDED_BODY_RE = /(?:^|[^a-z])(weapon|sword|blade|axe|spear|staff|shield|gun|rifle|pistol|bow|arrow|hammer|club|dagger|knife|katana|wand|mace|lance|vfx|fx|effect|aura|trail|slash|hit|spark|glow|beam|flame|fire|smoke|particle|shadow|blobshadow|collider|hitbox|hurtbox|bounds|debug|helper|socket|attachment|prop|pickup)(?:$|[^a-z])/i;
+  const isExcludedBodyMesh = (mesh, root) => {
+    for (let node = mesh; node && node !== root; node = node.parent) {
+      if (node.name && EXCLUDED_BODY_RE.test(node.name)) return true;
+    }
+    return false;
+  };
+  const projections = [], bodyProjections = [], rig = [];
   for (const actorId of ids) {
     const root = scene.getObjectByName(actorId);
-    if (!root || !root.visible) continue;
+    if (!root || !root.visible) {
+      bodyProjections.push({ actorId, clippedBodyRectCss: null, source: "missing", visible: false, excludedMeshCount: 0 });
+      continue;
+    }
     const bounds = [Infinity, Infinity, -Infinity, -Infinity];
+    const bodyBounds = [Infinity, Infinity, -Infinity, -Infinity];
     let skin = null;
+    let bodySkinnedCount = 0;
+    let excludedMeshCount = 0;
     let height = 0;
     root.traverse((mesh) => {
       if (!drawn.has(mesh) || !mesh.geometry || !mesh.visible) return;
-      const material = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      if (!material.some(m => m && m.visible && m.opacity >= 0.1)) return;
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      if (!materials.some(m => m && m.visible && m.opacity >= 0.1)) return;
       if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
       const { min, max } = mesh.geometry.boundingBox;
       height = Math.max(height, max.y - min.y);
@@ -71,11 +108,54 @@ const readFighters = String.raw`(ids => {
         bounds[2] = Math.max(bounds[2], sx); bounds[3] = Math.max(bounds[3], sy);
       }
       const attrs = mesh.geometry.attributes;
+      const isSkinnedBodyCandidate = Boolean(
+        mesh.isSkinnedMesh &&
+        mesh.skeleton?.bones?.length >= 12 &&
+        attrs.position?.count &&
+        attrs.skinWeight &&
+        attrs.skinIndex &&
+        typeof mesh.getVertexPosition === "function"
+      );
       if (mesh.isSkinnedMesh && mesh.skeleton?.bones?.length && attrs.position?.count && attrs.skinWeight && attrs.skinIndex &&
           (!skin || attrs.position.count > skin.geometry.attributes.position.count)) skin = mesh;
+      if (isSkinnedBodyCandidate) {
+        const opaqueBodyMaterial = materials.some(m => m && m.visible && m.opacity >= 0.5 && m.blending !== 2 && m.depthWrite !== false);
+        if (!opaqueBodyMaterial || isExcludedBodyMesh(mesh, root)) {
+          excludedMeshCount++;
+        } else {
+          bodySkinnedCount++;
+          const n = attrs.position.count;
+          const samples = Math.min(256, n);
+          const v = mesh.position.clone();
+          for (let s = 0; s < samples; s++) {
+            const idx = Math.floor(s * n / samples);
+            const weight = attrs.skinWeight.getX(idx) + attrs.skinWeight.getY(idx) + attrs.skinWeight.getZ(idx) + attrs.skinWeight.getW(idx);
+            if (!Number.isFinite(weight) || weight < 0.8) continue;
+            mesh.getVertexPosition(idx, v);
+            v.applyMatrix4(mesh.matrixWorld).project(camera);
+            if (v.z < -1 || v.z > 1 || !Number.isFinite(v.x + v.y)) continue;
+            const sx = canvas.left + (v.x + 1) * canvas.width / 2;
+            const sy = canvas.top + (1 - v.y) * canvas.height / 2;
+            bodyBounds[0] = Math.min(bodyBounds[0], sx); bodyBounds[1] = Math.min(bodyBounds[1], sy);
+            bodyBounds[2] = Math.max(bodyBounds[2], sx); bodyBounds[3] = Math.max(bodyBounds[3], sy);
+          }
+        }
+      } else {
+        excludedMeshCount++;
+      }
     });
-    const left = Math.max(canvas.left, bounds[0]), top = Math.max(canvas.top, bounds[1]);
-    const right = Math.min(canvas.right, bounds[2]), bottom = Math.min(canvas.bottom, bounds[3]);
+    const bLeft = Math.max(contentLeft, bodyBounds[0]), bTop = Math.max(contentTop, bodyBounds[1]);
+    const bRight = Math.min(contentRight, bodyBounds[2]), bBottom = Math.min(contentBottom, bodyBounds[3]);
+    const hasVisibleBody = bodySkinnedCount > 0 && bRight - bLeft >= 2 && bBottom - bTop >= 2;
+    bodyProjections.push({
+      actorId,
+      clippedBodyRectCss: hasVisibleBody ? [bLeft, bTop, bRight - bLeft, bBottom - bTop] : null,
+      source: bodySkinnedCount > 0 ? "skinned-body" : "missing",
+      visible: hasVisibleBody,
+      excludedMeshCount,
+    });
+    const left = Math.max(contentLeft, bounds[0]), top = Math.max(contentTop, bounds[1]);
+    const right = Math.min(contentRight, bounds[2]), bottom = Math.min(contentBottom, bounds[3]);
     if (right - left < 4 || bottom - top < 4) continue;
     projections.push({ actorId, rectCss: [left, top, right - left, bottom - top] });
     const pose = [];
@@ -95,8 +175,191 @@ const readFighters = String.raw`(ids => {
     const meshId = skin ? skin.name + ":" + skin.geometry.attributes.position.count + ":" + skin.skeleton.bones.map(bone => bone.name).join("/") : undefined;
     rig.push({ actorId, height, jointCount: skin?.skeleton.bones.length ?? 0, meshId, pose });
   }
-  return { projections, rig };
+  return { projections, bodyProjections, rig, contentRectCss };
 })`;
+
+const readPreHitCraftDom = String.raw`(() => {
+  const vw = document.documentElement.clientWidth || innerWidth;
+  const vh = document.documentElement.clientHeight || innerHeight;
+  const getStyle = (element, pseudo) => getComputedStyle(element, pseudo);
+  const opacityOf = (element) => {
+    let opacity = 1;
+    for (let node = element; node; node = node.parentElement) {
+      const st = getStyle(node);
+      if (node.hidden || st.display === "none" || st.visibility !== "visible" || st.contentVisibility === "hidden") return 0;
+      if (st.clipPath === "inset(50%)" || st.clip === "rect(0px, 0px, 0px, 0px)") return 0;
+      opacity *= Number(st.opacity);
+    }
+    return opacity;
+  };
+  const clippedRect = (element, r = element.getBoundingClientRect()) => {
+    let left = Math.max(0, r.left), top = Math.max(0, r.top);
+    let right = Math.min(vw, r.right), bottom = Math.min(vh, r.bottom);
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const st = getStyle(parent);
+      if (st.overflowX === "visible" && st.overflowY === "visible") continue;
+      const p = parent.getBoundingClientRect();
+      if (st.overflowX !== "visible") { left = Math.max(left, p.left); right = Math.min(right, p.right); }
+      if (st.overflowY !== "visible") { top = Math.max(top, p.top); bottom = Math.min(bottom, p.bottom); }
+    }
+    return [left, top, Math.max(0, right - left), Math.max(0, bottom - top)];
+  };
+  const alpha = (color) => {
+    if (!color || color === "transparent") return 0;
+    const component = color.match(/\/\s*([\d.]+%?)\s*\)$/)?.[1] ?? color.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+%?)\)$/)?.[1];
+    if (component === undefined) return 1;
+    return parseFloat(component) / (component.endsWith("%") ? 100 : 1);
+  };
+  const checkVis = (el) =>
+    opacityOf(el) > 0.05 &&
+    (typeof el.checkVisibility !== "function" || el.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }));
+
+  // Resolve real gameplay content rect (scene probe canvas -> largest visible canvas -> viewport)
+  let contentRectCss = [0, 0, vw, vh];
+  const sceneProbe = window.__PRESSMAKE_SCENE_PROBE__;
+  const probeEntry = typeof sceneProbe === "function" ? sceneProbe() : sceneProbe?.scene ? sceneProbe : sceneProbe?.active;
+  const probeCanvas = probeEntry?.renderer?.domElement;
+  const candidateCanvases = [
+    ...(probeCanvas ? [probeCanvas] : []),
+    ...Array.from(document.querySelectorAll("canvas")).slice(0, 8),
+  ];
+  let bestArea = 0;
+  for (const canvas of candidateCanvases) {
+    if (!checkVis(canvas)) continue;
+    const cRect = clippedRect(canvas);
+    const area = cRect[2] * cRect[3];
+    if (cRect[2] >= 64 && cRect[3] >= 64 && area > bestArea) {
+      bestArea = area;
+      contentRectCss = cRect;
+      if (canvas === probeCanvas) break;
+    }
+  }
+
+  const hasPaintedGraphics = (root) => {
+    for (const icon of Array.from(root.querySelectorAll("svg path, svg polygon, svg circle, svg rect, img")).slice(0, 24)) {
+      if (!checkVis(icon)) continue;
+      const r = clippedRect(icon);
+      if (r[2] < 2 || r[3] < 2) continue;
+      if (icon.localName === "img") {
+        if (icon.complete && icon.naturalWidth > 0) return true;
+        continue;
+      }
+      const st = getStyle(icon);
+      if ((st.fill !== "none" && Number(st.fillOpacity) > 0.05 && alpha(st.fill) > 0.05) ||
+          (st.stroke !== "none" && Number(st.strokeOpacity) > 0.05 && alpha(st.stroke) > 0.05)) return true;
+    }
+    return false;
+  };
+  const hasVisibleText = (root) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    let count = 0;
+    while ((node = walker.nextNode()) && count++ < 32) {
+      const text = node.textContent?.trim();
+      const parent = node.parentElement;
+      if (!text || !parent || opacityOf(parent) <= 0.05 || alpha(getStyle(parent).color) <= 0.05) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const b = clippedRect(parent, range.getBoundingClientRect());
+      if (b[2] >= 1 && b[3] >= 1) return true;
+    }
+    return false;
+  };
+
+  const roundTimerElements = Array.from(document.querySelectorAll('[data-pm-hud="round-timer"]')).slice(0, 12).map((el) => {
+    const op = opacityOf(el);
+    const visible = checkVis(el);
+    const raw = el.getBoundingClientRect();
+    const clipped = clippedRect(el, raw);
+    const isClipped =
+      raw.width < 4 || raw.height < 4 ||
+      clipped[2] < raw.width - 1 || clipped[3] < raw.height - 1 ||
+      el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1 ||
+      raw.left < contentRectCss[0] - 1 || raw.top < contentRectCss[1] - 1 ||
+      raw.right > contentRectCss[0] + contentRectCss[2] + 1 || raw.bottom > contentRectCss[1] + contentRectCss[3] + 1;
+    return {
+      rectCss: [raw.left, raw.top, raw.width, raw.height],
+      clippedRectCss: clipped,
+      visible,
+      clipped: isClipped,
+      hasVisibleContent: visible && (hasVisibleText(el) || hasPaintedGraphics(el)),
+      text: (el.textContent || "").trim().slice(0, 64),
+      opacity: op,
+    };
+  });
+
+  const hintRoots = Array.from(document.querySelectorAll("[data-pm-first-action-hint]")).slice(0, 6);
+  const visibleHints = hintRoots.filter((el) => {
+    if (!checkVis(el)) return false;
+    const r = clippedRect(el);
+    return r[2] >= 2 && r[3] >= 2;
+  });
+  const hintShapes = [];
+  for (const root of visibleHints) {
+    const rootTarget = (root.getAttribute("data-cue-id") || root.id || "first-action-hint").slice(0, 80);
+    for (const el of [root, ...Array.from(root.querySelectorAll("*")).slice(0, 64)]) {
+      if (hintShapes.length >= 64 || !checkVis(el)) continue;
+      const r = clippedRect(el);
+      if (r[2] < 2 || r[3] < 2) continue;
+      const op = opacityOf(el);
+      const st = getStyle(el);
+      const tag = el.localName;
+      if (tag === "svg" || tag === "img") {
+        if (tag === "img" && (!el.complete || el.naturalWidth <= 0)) continue;
+        if (tag === "svg") {
+          const svgHasPaint = Array.from(el.querySelectorAll("path, polygon, circle, rect, line, polyline, ellipse")).slice(0, 24).some((shape) => {
+            if (!checkVis(shape)) return false;
+            const sr = clippedRect(shape);
+            if (sr[2] < 1 || sr[3] < 1) return false;
+            const sst = getStyle(shape);
+            return (sst.fill !== "none" && Number(sst.fillOpacity) > 0.05 && alpha(sst.fill) > 0.05) ||
+              (sst.stroke !== "none" && Number(sst.strokeOpacity) > 0.05 && alpha(sst.stroke) > 0.05);
+          });
+          if (!svgHasPaint) continue;
+        }
+        hintShapes.push({ kind: "icon", target: rootTarget, rectCss: r, opacity: op });
+        continue;
+      }
+      const hasBg = alpha(st.backgroundColor) > 0.05 || (st.backgroundImage && st.backgroundImage !== "none");
+      const hasBorder = (parseFloat(st.borderTopWidth) >= 1 && alpha(st.borderTopColor) > 0.05) ||
+        (parseFloat(st.borderLeftWidth) >= 1 && alpha(st.borderLeftColor) > 0.05);
+      if (hasBg || hasBorder) {
+        hintShapes.push({ kind: "background", target: rootTarget, rectCss: r, opacity: op });
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    let count = 0;
+    while ((node = walker.nextNode()) && count++ < 32 && hintShapes.length < 64) {
+      const text = node.textContent?.trim();
+      const parent = node.parentElement;
+      if (!text || !parent || opacityOf(parent) <= 0.05 || alpha(getStyle(parent).color) <= 0.05) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const b = clippedRect(parent, range.getBoundingClientRect());
+      if (b[2] >= 2 && b[3] >= 2) {
+        hintShapes.push({ kind: "text", target: rootTarget, rectCss: b, opacity: opacityOf(parent) });
+      }
+    }
+  }
+  return {
+    contentRectCss,
+    roundTimerElements,
+    firstActionHint: {
+      hintFound: hintRoots.length > 0,
+      hintVisible: visibleHints.length > 0,
+      hintShapes,
+    },
+  };
+})()`;
+
+const hideFirstActionHintOnly = `(() => {
+  const style = document.createElement('style');
+  style.setAttribute('data-pm-hint-capture', '');
+  style.textContent = '[data-pm-first-action-hint] { visibility: hidden !important; opacity: 0 !important; }';
+  document.head.append(style);
+})()`;
+const restoreFirstActionHint = `document.head.querySelector('style[data-pm-hint-capture]')?.remove()`;
 
 const readFighterHud = String.raw`(defender => {
   const visible = el => {
@@ -175,7 +438,13 @@ export async function collectUiCraftFrames(options: {
   const config = profile.fighterUiEvidence;
   const rigRequired = profile.engineId === "three-3d";
   const readActors = () => evaluate(`${readFighters}(${JSON.stringify(config?.fighterIds ?? [])})`) as
-    Promise<{ projections: UiCraftFighterProjection[]; rig: ActorSample[] } | null>;
+    Promise<{
+      projections: UiCraftFighterProjection[];
+      bodyProjections: UiCraftFighterBodySample[];
+      rig: ActorSample[];
+      contentRectCss: CssRectTuple;
+    } | null>;
+  const readPreHit = () => evaluate(readPreHitCraftDom) as Promise<PreHitCraftDom | undefined>;
   const automaticSupported = await evaluate(`typeof ${hook}?.setAutomaticStep === "function"`) === true;
   try {
     if (automaticSupported) await evaluate(`${hook}.setAutomaticStep(false)`);
@@ -222,9 +491,102 @@ export async function collectUiCraftFrames(options: {
     const initial = await read();
     if (initial?.phase !== "playing" || initial.seed !== menu.seed || initial.sceneId !== menu.sceneId) return result;
     const initialDom = await readDom();
+    const preHitDom = await readPreHit();
+    const preHitActors = rigRequired ? await readActors() : null;
     const beforeShot = await frame("before-hit", initial);
     if (!beforeShot) return result;
-    const playingInput = { ...domInput(initialDom, beforeShot, "playing"), rigRequired };
+    const contentRectCss = preHitActors?.contentRectCss ?? preHitDom?.contentRectCss ?? (
+      initialDom?.cssSize ? [0, 0, initialDom.cssSize[0], initialDom.cssSize[1]] as CssRectTuple : undefined
+    );
+    const roundTimer = viewport === "desktop" && preHitDom && contentRectCss && initialDom?.cssSize
+      ? {
+          viewportId: viewport,
+          contentRectCss,
+          elements: preHitDom.roundTimerElements,
+          tick: beforeShot.tick,
+          screenshotSha256Hex: beforeShot.sha256Hex,
+          pngBytes: beforeShot.png,
+          cssSize: initialDom.cssSize,
+        }
+      : undefined;
+    const preHit2dFighterBodies: UiCraftFighterBodySample[] = !rigRequired && initialDom?.cssSize
+      ? config.fighterIds.map((actorId) => {
+          const obj = initial.objects.find((o) => o.objectId === actorId && o.screenBounds);
+          if (!obj?.screenBounds) {
+            return { actorId, clippedBodyRectCss: null, source: "missing" as const, visible: false };
+          }
+          const r = obj.screenBounds;
+          const rectCss: CssRectTuple = [
+            r.x * initialDom.cssSize[0],
+            r.y * initialDom.cssSize[1],
+            r.w * initialDom.cssSize[0],
+            r.h * initialDom.cssSize[1],
+          ];
+          return { actorId, clippedBodyRectCss: rectCss, source: "canvas-2d-body" as const, visible: rectCss[2] >= 2 && rectCss[3] >= 2 };
+        })
+      : [];
+    const portraitFighterHeight = viewport === "mobile" && contentRectCss && initialDom?.cssSize
+      ? {
+          viewportId: viewport,
+          contentRectCss,
+          fighters: rigRequired
+            ? (preHitActors?.bodyProjections ?? config.fighterIds.map((actorId) => ({
+                actorId, clippedBodyRectCss: null, source: "missing" as const, visible: false,
+              })))
+            : preHit2dFighterBodies,
+          opaqueOverlays: initialDom.opaqueOverlays,
+          tick: beforeShot.tick,
+          screenshotSha256Hex: beforeShot.sha256Hex,
+          pngBytes: beforeShot.png,
+          cssSize: initialDom.cssSize,
+        }
+      : undefined;
+    let firstActionHint: UiCraftViewportInput["firstActionHint"];
+    if ((viewport === "mobile" || viewport === "mobile-landscape") && preHitDom && contentRectCss && initialDom?.cssSize) {
+      const focusRects: UiCraftFighterProjection[] = rigRequired
+        ? [
+            ...(preHitActors?.bodyProjections ?? [])
+              .filter((b): b is UiCraftFighterBodySample & { clippedBodyRectCss: CssRectTuple } => Boolean(b.visible && b.clippedBodyRectCss))
+              .map((b) => ({ actorId: b.actorId, rectCss: b.clippedBodyRectCss })),
+            ...(preHitActors?.projections ?? []).filter(
+              (p) => !(preHitActors?.bodyProjections ?? []).some((b) => b.actorId === p.actorId && b.visible && b.clippedBodyRectCss),
+            ),
+          ]
+        : preHit2dFighterBodies
+            .filter((b): b is UiCraftFighterBodySample & { clippedBodyRectCss: CssRectTuple } => Boolean(b.visible && b.clippedBodyRectCss))
+            .map((b) => ({ actorId: b.actorId, rectCss: b.clippedBodyRectCss }));
+      let noHintShot: CapturedUiCraftFrame | undefined;
+      if (
+        preHitDom.firstActionHint.hintVisible &&
+        focusRects.length > 0 &&
+        hasNonTrivialHintFocusOverlap(preHitDom.firstActionHint.hintShapes, focusRects, contentRectCss)
+      ) {
+        try {
+          await evaluate(hideFirstActionHintOnly);
+          noHintShot = await frame("before-hit-no-hint", initial);
+        } finally {
+          await evaluate(restoreFirstActionHint).catch(() => {});
+        }
+      }
+      firstActionHint = {
+        viewportId: viewport,
+        contentRectCss,
+        hintFound: preHitDom.firstActionHint.hintFound,
+        hintVisible: preHitDom.firstActionHint.hintVisible,
+        hintShapes: preHitDom.firstActionHint.hintShapes,
+        focusRects,
+        tick: beforeShot.tick,
+        screenshotSha256Hex: beforeShot.sha256Hex,
+        ...(noHintShot ? { compositedPng: beforeShot.png, hintHiddenPng: noHintShot.png, cssSize: initialDom.cssSize } : {}),
+      };
+    }
+    const playingInput: UiCraftViewportInput = {
+      ...domInput(initialDom, beforeShot, "playing"),
+      rigRequired,
+      ...(roundTimer ? { roundTimer } : {}),
+      ...(portraitFighterHeight ? { portraitFighterHeight } : {}),
+      ...(firstActionHint ? { firstActionHint } : {}),
+    };
     inputs.push(playingInput);
     const probe = profile.experienceProbe;
     const preset = profile.viewports.find((view) => view.id === viewport);
@@ -295,6 +657,8 @@ export async function collectUiCraftFrames(options: {
           actorId: actor.actorId, role: "fighter", required: true, hasSkinBinding: Boolean(actor.meshId && actor.pose.length),
           jointCount: actor.jointCount, activeSource: actor.meshId ? "vertex-sampled" : "procedural-root",
           maxSkinnedVertexDisplacementRatio: Math.max(sampleRig.get(actor.actorId)?.maxSkinnedVertexDisplacementRatio ?? 0, deformation / Math.max(actor.height, 0.01)),
+          tick: hold.shot.tick,
+          screenshotSha256Hex: hold.shot.sha256Hex,
         });
       }
     }
@@ -308,8 +672,9 @@ export async function collectUiCraftFrames(options: {
         ...(hud ? { fillFromRight: hud.fillFromRight } : {}), ...(hpBarRectPx ? { hpBarRectPx } : {}),
       };
     };
+    // Preserve pre-hit DOM tick & SHA on playingInput; bind hold/settled/rig individually by their own frame SHA.
     inputs[inputs.length - 1] = {
-      ...playingInput, tick: hold.shot.tick, screenshotSha256Hex: hold.shot.sha256Hex,
+      ...playingInput,
       fighterHudTrace: {
         viewportId: viewport,
         hasOpposingHpBars: Boolean(beforeHud?.opposingBars && hold.hud?.opposingBars && settled.hud?.opposingBars),

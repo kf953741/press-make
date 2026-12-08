@@ -109,6 +109,8 @@ export const MobileControlProfileSchema = z.object({
 }).strict();
 export type MobileControlProfile = z.infer<typeof MobileControlProfileSchema>;
 
+export const UI_CRAFT_REPORT_VERSION = "ui-craft-v2" as const;
+
 export const UiCraftProfileSchema = z.enum(["fighting-ui-v1", "advisory"]);
 export type UiCraftProfile = z.infer<typeof UiCraftProfileSchema>;
 
@@ -118,8 +120,42 @@ export const UiCraftFindingCodeSchema = z.enum([
   "TITLE_FIGHTER_OCCLUSION",
   "FIGHTER_HUD_RESPONSE_MISSING",
   "HUMANOID_ACTION_UNRIGGED",
+  "ROUND_TIMER_OFF_CENTER",
+  "PORTRAIT_FIGHTER_TOO_SMALL",
+  "FIRST_ACTION_HINT_OVERLAPS_FOCUS",
 ]);
 export type UiCraftFindingCode = z.infer<typeof UiCraftFindingCodeSchema>;
+
+export const UiCraftMeasurementIdSchema = z.enum([
+  "desktop_round_timer_center",
+  "mobile_portrait_fighter_height",
+  "first_action_hint_non_overlap",
+]);
+export type UiCraftMeasurementId = z.infer<typeof UiCraftMeasurementIdSchema>;
+
+export const UiCraftMeasurementStatusSchema = z.enum(["pass", "fail", "missing"]);
+export type UiCraftMeasurementStatus = z.infer<typeof UiCraftMeasurementStatusSchema>;
+
+export const UiCraftMeasurementSchema = z.object({
+  id: UiCraftMeasurementIdSchema,
+  status: UiCraftMeasurementStatusSchema,
+  measuredValue: z.number().finite().optional(),
+  threshold: z.number().finite().optional(),
+  actorId: z.string().min(1).max(80).optional(),
+  tick: SafeNonNegativeIntSchema.optional(),
+  screenshotRef: z.string().min(1).max(200).optional(),
+  screenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+  detail: z.string().min(1).max(320).optional(),
+}).strict();
+export type UiCraftMeasurement = z.infer<typeof UiCraftMeasurementSchema>;
+
+export function requiredFightingUiCraftMeasurementsForViewport(
+  viewportId: ViewportId,
+): readonly UiCraftMeasurementId[] {
+  if (viewportId === "desktop") return ["desktop_round_timer_center"];
+  if (viewportId === "mobile") return ["mobile_portrait_fighter_height", "first_action_hint_non_overlap"];
+  return ["first_action_hint_non_overlap"];
+}
 
 export const UiCraftViewportStatusSchema = z.enum(["measured", "missing", "unsupported"]);
 export type UiCraftViewportStatus = z.infer<typeof UiCraftViewportStatusSchema>;
@@ -141,7 +177,7 @@ export const UiCraftFindingSchema = z.object({
 export type UiCraftFinding = z.infer<typeof UiCraftFindingSchema>;
 
 export const UiCraftFrameSchema = z.object({
-  role: z.enum(["title", "title-world", "before-hit", "hold", "settled"]),
+  role: z.enum(["title", "title-world", "before-hit", "before-hit-no-hint", "hold", "settled"]),
   path: z.string().min(1).max(200),
   sha256Hex: z.string().refine(isValidSha256Hex),
   tick: SafeNonNegativeIntSchema,
@@ -155,12 +191,13 @@ export const UiCraftViewportReportSchema = z.object({
   phase: z.string().min(1).max(40),
   status: UiCraftViewportStatusSchema,
   findings: z.array(UiCraftFindingSchema).max(16),
-  frames: z.array(UiCraftFrameSchema).max(5).optional(),
+  frames: z.array(UiCraftFrameSchema).max(6).optional(),
+  measurements: z.array(UiCraftMeasurementSchema).max(8).optional(),
 }).strict();
 export type UiCraftViewportReport = z.infer<typeof UiCraftViewportReportSchema>;
 
 export const UiCraftReportSchema = z.object({
-  policyVersion: z.literal("ui-craft-v1"),
+  policyVersion: z.enum(["ui-craft-v1", "ui-craft-v2"]),
   profile: UiCraftProfileSchema,
   status: UiCraftViewportStatusSchema,
   verdict: z.enum(["pass", "fix_first", "advisory"]),
@@ -258,13 +295,16 @@ export function collectUiCraftFindings(report: UiCraftReport | undefined): UiCra
   return out;
 }
 
-/** Verifies distinct measured menu and playing frames for each viewport, bound to the expected seed and scene. */
+/** Verifies distinct measured menu and playing frames (and ui-craft-v2 measurements when required) for each viewport, bound to the expected seed and scene. */
 export function hasCompleteFightingUiCraftFrames(
   uiCraft: UiCraftReport | undefined,
   requiredViewportIds: readonly ViewportId[],
-  expected: { seed: number; startSceneId: string },
+  expected: { seed: number; startSceneId: string; requireV2Measurements?: boolean },
 ): boolean {
   if (!uiCraft || requiredViewportIds.length === 0) return false;
+  const requireV2 = expected.requireV2Measurements === true;
+  if (requireV2 && uiCraft.policyVersion !== UI_CRAFT_REPORT_VERSION) return false;
+  const checkMeasurements = requireV2 || uiCraft.policyVersion === UI_CRAFT_REPORT_VERSION;
   const framePaths = new Set<string>();
   const frameMatchesRun = (frame: UiCraftFrame) =>
     frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
@@ -280,15 +320,42 @@ export function hasCompleteFightingUiCraftFrames(
     const menu = frameFor(title, "title");
     const world = frameFor(title, "title-world");
     const before = frameFor(playing, "before-hit");
+    const noHint = playing?.frames?.find((frame) => frame.role === "before-hit-no-hint");
     const hold = frameFor(playing, "hold");
     const settled = frameFor(playing, "settled");
     if (
       !menu || !world || !before || !hold || !settled ||
       menu.tick !== world.tick || before.tick >= hold.tick || hold.tick >= settled.tick
     ) return false;
-    return [menu, world, before, hold, settled].every((frame) => {
+    if (noHint && (!frameMatchesRun(noHint) || noHint.tick !== before.tick)) return false;
+    const allFrames = noHint ? [menu, world, before, noHint, hold, settled] : [menu, world, before, hold, settled];
+    const uniqueFramesOk = allFrames.every((frame) => {
       if (framePaths.has(frame.path)) return false;
       framePaths.add(frame.path);
+      return true;
+    });
+    if (!uniqueFramesOk) return false;
+    if (!checkMeasurements) return true;
+    const measurements = playing?.measurements ?? [];
+    const requiredIds = requiredFightingUiCraftMeasurementsForViewport(id);
+    return requiredIds.every((reqId) => {
+      const matches = measurements.filter((m) => m.id === reqId);
+      if (matches.length !== 1) return false;
+      const m = matches[0]!;
+      if (m.status !== "pass") return false;
+      if (m.tick !== before.tick || m.screenshotRef !== before.path || m.screenshotSha256Hex !== before.sha256Hex) {
+        return false;
+      }
+      if (reqId === "desktop_round_timer_center") {
+        if (typeof m.measuredValue !== "number" || typeof m.threshold !== "number" || m.measuredValue > m.threshold) {
+          return false;
+        }
+      }
+      if (reqId === "mobile_portrait_fighter_height") {
+        if (!m.actorId || typeof m.measuredValue !== "number" || m.measuredValue < 0.2) {
+          return false;
+        }
+      }
       return true;
     });
   });
@@ -914,8 +981,10 @@ export function evaluatePromotionGate(
     }
   }
 
+  const strictUiCraftProfile = profile.uiCraftProfile === "fighting-ui-v1";
   const fastTrackSmokeAuthorized = Boolean(
-    expected.allowFastTrackSmoke === true &&
+    !strictUiCraftProfile &&
+      expected.allowFastTrackSmoke === true &&
       ev.verificationLevel === "boot_smoke_only" &&
       ev.smokePromotionAuthorized === true,
   );
@@ -923,9 +992,13 @@ export function evaluatePromotionGate(
   if (ev.verificationLevel === "failed") {
     reasons.push("Verification level is failed");
   } else if (ev.verificationLevel === "boot_smoke_only") {
-    const smokeAllowed = Boolean(profile.allowSmokePromotion || expected.allowFastTrackSmoke);
+    const smokeAllowed = !strictUiCraftProfile && Boolean(profile.allowSmokePromotion || expected.allowFastTrackSmoke);
     if (!smokeAllowed || !ev.smokePromotionAuthorized) {
-      reasons.push("boot_smoke_only is not authorized by PlaytestProfile");
+      reasons.push(
+        strictUiCraftProfile
+          ? "boot_smoke_only is forbidden for strict fighting-ui-v1 PlaytestProfile"
+          : "boot_smoke_only is not authorized by PlaytestProfile",
+      );
     }
   }
 
@@ -1120,21 +1193,31 @@ export function evaluatePromotionGate(
     const measuredViewports = hasCompleteFightingUiCraftFrames(
       uiCraft ?? undefined,
       profile.viewports.map((vp) => vp.id),
-      { seed: expected.seed, startSceneId: expected.startSceneId },
+      { seed: expected.seed, startSceneId: expected.startSceneId, requireV2Measurements: true },
     );
     if (uiCraft === null) {
       reasons.push("游戏界面未核验: conflicting top-level uiCraft and visualAssessment.uiCraft reports");
     } else if (!uiCraft || uiCraft.profile !== "fighting-ui-v1" || uiCraft.artifactDigestHex !== expected.artifactDigestHex ||
-      uiCraft.status !== "measured" || (uiCraft.verdict === "pass" && !measuredViewports)) {
-      reasons.push("游戏界面未核验: fighting-ui-v1 profile requires measured uiCraft evidence");
+      uiCraft.policyVersion !== UI_CRAFT_REPORT_VERSION ||
+      uiCraft.status !== "measured") {
+      reasons.push(
+        uiCraft && uiCraft.policyVersion !== UI_CRAFT_REPORT_VERSION
+          ? `游戏界面未核验: fighting-ui-v1 requires ${UI_CRAFT_REPORT_VERSION} measurements (got ${uiCraft.policyVersion})`
+          : "游戏界面未核验: fighting-ui-v1 profile requires measured uiCraft evidence",
+      );
     } else {
       const allFindings = collectUiCraftFindings(uiCraft);
       const blockingConfirmed = allFindings.filter((f) => f.severity === "blocking" && f.confidence === "confirmed");
-      if (uiCraft.verdict !== "pass" || blockingConfirmed.length > 0) {
-        const codes = [...new Set(blockingConfirmed.map((f) => f.code))]
+      const failedMeasurements = uiCraft.viewports.flatMap((vp) =>
+        (vp.measurements ?? []).filter((m) => m.status === "fail").map((m) => m.id),
+      );
+      if (uiCraft.verdict !== "pass" || blockingConfirmed.length > 0 || failedMeasurements.length > 0) {
+        const codes = [...new Set([...blockingConfirmed.map((f) => f.code), ...failedMeasurements])]
           .slice(0, 4)
           .join(", ");
         reasons.push(`游戏界面待调整 (fighting-ui-v1): ${codes || "uiCraft fix_first"}`);
+      } else if (!measuredViewports) {
+        reasons.push("游戏界面未核验: fighting-ui-v1 profile requires complete ui-craft-v2 frames and measurements");
       }
     }
   }
@@ -1340,7 +1423,7 @@ function explainReasonZh(reason: string): string {
   if (/MOBILE_CHROME_BUDGET_EXCEEDED/.test(reason)) return `常驻玩法界面占用超过安全视口 15%（MOBILE_CHROME_BUDGET_EXCEEDED）：${reason}`;
   if (/TOUCH_TARGET_SPACING_TOO_TIGHT/.test(reason)) return `相邻触控按钮间距小于 8px（TOUCH_TARGET_SPACING_TOO_TIGHT）：${reason}`;
   if (/TOUCH_REACH_ZONE_VIOLATION/.test(reason)) return `竖屏主操作目标超出舒适拇指触达区（TOUCH_REACH_ZONE_VIOLATION）：${reason}`;
-  if (/游戏界面待调整|GAME_CONTROL_EMOJI|GENERIC_PRIMARY_CHROME|TITLE_FIGHTER_OCCLUSION|FIGHTER_HUD_RESPONSE_MISSING|HUMANOID_ACTION_UNRIGGED/.test(reason)) {
+  if (/游戏界面待调整|GAME_CONTROL_EMOJI|GENERIC_PRIMARY_CHROME|TITLE_FIGHTER_OCCLUSION|FIGHTER_HUD_RESPONSE_MISSING|HUMANOID_ACTION_UNRIGGED|ROUND_TIMER_OFF_CENTER|PORTRAIT_FIGHTER_TOO_SMALL|FIRST_ACTION_HINT_OVERLAPS_FOCUS/.test(reason)) {
     return `游戏界面待调整：${reason}`;
   }
   if (/游戏界面未核验/.test(reason)) return `游戏界面未核验：${reason}`;

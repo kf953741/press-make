@@ -26,10 +26,13 @@ import {
   type SafeAreaInsets,
 } from "./ui-layout-audit.js";
 import {
+  evaluateDesktopRoundTimer,
   evaluateFighterHudResponse,
+  evaluateFirstActionHintOverlap,
   evaluateGameControlEmojis,
   evaluateGenericPrimaryChrome,
   evaluateHumanoidActionRig,
+  evaluateMobilePortraitFighterHeight,
   evaluateTitleFighterOcclusion,
   evaluateUiCraftAudit,
 } from "./ui-craft-audit.js";
@@ -681,5 +684,314 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       const pkgJson = await readFile(path.join(repoRoot, "packages", pkg, "package.json"), "utf8");
       expect(pkgJson, pkg).not.toContain("playwright-core");
     }
+  });
+
+  it("Round 3 Lane C (ui-craft-v2): evaluates desktop round-timer anchor, mobile portrait fighter height, and first-action hint non-overlap deterministically", () => {
+    const shotSha = "d".repeat(64);
+    const frameRef = "frames/ui-craft-before-hit.png";
+
+    // 1. Desktop centered timer anchor: 50% passes, ~40% fails, hidden/duplicate/blank/clipped/unpainted fail
+    const timerPng = encodePng(128, 72, (x, y) => {
+      if (x >= 60 && x <= 68 && y >= 2 && y <= 6) return [250, 240, 200, 255];
+      return [24, 28, 42, 255];
+    });
+    const centeredTimer = evaluateDesktopRoundTimer(
+      {
+        viewportId: "desktop",
+        contentRectCss: [0, 0, 1280, 720],
+        elements: [
+          {
+            rectCss: [600, 20, 80, 36], // centerX = 640 = 50%
+            clippedRectCss: [600, 20, 80, 36],
+            visible: true,
+            clipped: false,
+            hasVisibleContent: true,
+            text: "99",
+            opacity: 1,
+          },
+        ],
+        tick: 12,
+        screenshotRef: frameRef,
+        pngBytes: timerPng,
+        cssSize: [1280, 720],
+      },
+      "blocking",
+    );
+    expect(centeredTimer.measurement.status).toBe("pass");
+    expect(centeredTimer.measurement.measuredValue).toBe(0);
+    expect(centeredTimer.findings).toEqual([]);
+
+    const offCenterTimer = evaluateDesktopRoundTimer(
+      {
+        viewportId: "desktop",
+        contentRectCss: [0, 0, 1280, 720],
+        elements: [
+          {
+            rectCss: [472, 20, 80, 36], // centerX = 512 = 40%
+            clippedRectCss: [472, 20, 80, 36],
+            visible: true,
+            clipped: false,
+            hasVisibleContent: true,
+            text: "99",
+            opacity: 1,
+          },
+        ],
+        tick: 12,
+        screenshotRef: frameRef,
+      },
+      "blocking",
+    );
+    expect(offCenterTimer.measurement.status).toBe("fail");
+    expect(offCenterTimer.findings[0]?.code).toBe("ROUND_TIMER_OFF_CENTER");
+    expect(offCenterTimer.findings[0]?.measuredValue).toBe(128);
+
+    // Hidden, duplicate, blank, clipped, and unpainted timers all FAIL
+    expect(
+      evaluateDesktopRoundTimer({ viewportId: "desktop", contentRectCss: [0, 0, 1280, 720], elements: [] }, "blocking")
+        .findings[0]?.code,
+    ).toBe("ROUND_TIMER_OFF_CENTER");
+    expect(
+      evaluateDesktopRoundTimer(
+        {
+          viewportId: "desktop",
+          contentRectCss: [0, 0, 1280, 720],
+          elements: [
+            { rectCss: [600, 20, 80, 36], clippedRectCss: [600, 20, 80, 36], visible: true, clipped: false, hasVisibleContent: true },
+            { rectCss: [600, 20, 80, 36], clippedRectCss: [600, 20, 80, 36], visible: true, clipped: false, hasVisibleContent: true },
+          ],
+        },
+        "blocking",
+      ).findings[0]?.code,
+    ).toBe("ROUND_TIMER_OFF_CENTER");
+    expect(
+      evaluateDesktopRoundTimer(
+        {
+          viewportId: "desktop",
+          contentRectCss: [0, 0, 1280, 720],
+          elements: [{ rectCss: [600, 20, 80, 36], clippedRectCss: [600, 20, 80, 36], visible: true, clipped: false, hasVisibleContent: false }],
+        },
+        "blocking",
+      ).findings[0]?.code,
+    ).toBe("ROUND_TIMER_OFF_CENTER");
+    expect(
+      evaluateDesktopRoundTimer(
+        {
+          viewportId: "desktop",
+          contentRectCss: [0, 0, 1280, 720],
+          elements: [{ rectCss: [600, -12, 80, 36], clippedRectCss: [600, 0, 80, 24], visible: true, clipped: true, hasVisibleContent: true }],
+        },
+        "blocking",
+      ).findings[0]?.code,
+    ).toBe("ROUND_TIMER_OFF_CENTER");
+    const flatPng = encodePng(128, 72, () => [24, 28, 42, 255]);
+    expect(
+      evaluateDesktopRoundTimer(
+        {
+          viewportId: "desktop",
+          contentRectCss: [0, 0, 1280, 720],
+          elements: [{ rectCss: [600, 20, 80, 36], clippedRectCss: [600, 20, 80, 36], visible: true, clipped: false, hasVisibleContent: true }],
+          pngBytes: flatPng,
+          cssSize: [1280, 720],
+        },
+        "blocking",
+      ).findings[0]?.code,
+    ).toBe("ROUND_TIMER_OFF_CENTER");
+
+    // 2. Mobile portrait visible fighter height: ~24% passes, ~14% fails, hidden/blank/occluded fail
+    const portraitPng = encodePng(78, 168, (x, y) => {
+      if (x >= 16 && x <= 32 && y >= 60 && y <= 102) return [210, 130, 80, 255];
+      if (x >= 46 && x <= 62 && y >= 60 && y <= 102) return [110, 170, 220, 255];
+      return [28, 32, 46, 255];
+    });
+    const goodPortrait = evaluateMobilePortraitFighterHeight(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 390, 844],
+        fighters: [
+          { actorId: "hero", clippedBodyRectCss: [80, 300, 80, 205], source: "skinned-body", visible: true }, // 24.3%
+          { actorId: "rival", clippedBodyRectCss: [230, 300, 80, 210], source: "skinned-body", visible: true }, // 24.9%
+        ],
+        tick: 12,
+        screenshotRef: frameRef,
+        pngBytes: portraitPng,
+        cssSize: [390, 844],
+      },
+      "blocking",
+    );
+    expect(goodPortrait.measurement).toMatchObject({
+      id: "mobile_portrait_fighter_height",
+      status: "pass",
+      actorId: "hero",
+      tick: 12,
+      screenshotRef: frameRef,
+    });
+    expect(goodPortrait.measurement.measuredValue).toBeGreaterThanOrEqual(0.24);
+    expect(goodPortrait.findings).toEqual([]);
+
+    const smallPortrait = evaluateMobilePortraitFighterHeight(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 390, 844],
+        fighters: [
+          { actorId: "hero", clippedBodyRectCss: [80, 350, 60, 118], source: "skinned-body", visible: true }, // 14.0%
+          { actorId: "rival", clippedBodyRectCss: [230, 300, 80, 210], source: "skinned-body", visible: true },
+        ],
+        tick: 12,
+        screenshotRef: frameRef,
+        screenshotSha256Hex: shotSha,
+      },
+      "blocking",
+    );
+    expect(smallPortrait.measurement).toMatchObject({
+      id: "mobile_portrait_fighter_height",
+      status: "fail",
+      actorId: "hero",
+      screenshotRef: frameRef,
+      screenshotSha256Hex: shotSha,
+    });
+    expect(smallPortrait.findings).toHaveLength(1);
+    expect(smallPortrait.findings[0]).toMatchObject({
+      code: "PORTRAIT_FIGHTER_TOO_SMALL",
+      target: "hero",
+      threshold: 0.2,
+    });
+
+    // Opaque DOM overlay covering lower half of hero drops visible height below 20% -> FAIL
+    const occludedPortrait = evaluateMobilePortraitFighterHeight(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 390, 844],
+        fighters: [{ actorId: "hero", clippedBodyRectCss: [80, 300, 80, 210], source: "skinned-body", visible: true }],
+        opaqueOverlays: [{ target: "bottom-banner", rectCss: [0, 410, 390, 200], opacity: 0.95 }],
+      },
+      "blocking",
+    );
+    expect(occludedPortrait.measurement.status).toBe("fail");
+    expect(occludedPortrait.findings[0]?.code).toBe("PORTRAIT_FIGHTER_TOO_SMALL");
+
+    // Empty/flat canvas -> FAIL even if geometry claims 25%
+    const flatPortraitPng = encodePng(78, 168, () => [20, 24, 34, 255]);
+    const blankCanvasPortrait = evaluateMobilePortraitFighterHeight(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 390, 844],
+        fighters: [{ actorId: "hero", clippedBodyRectCss: [80, 300, 80, 210], source: "skinned-body", visible: true }],
+        pngBytes: flatPortraitPng,
+        cssSize: [390, 844],
+      },
+      "blocking",
+    );
+    expect(blankCanvasPortrait.measurement.status).toBe("fail");
+
+    // 3. First-action hint vs active fighter/focus non-overlap
+    const clearHint = evaluateFirstActionHintOverlap(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 390, 844],
+        hintFound: true,
+        hintVisible: true,
+        hintShapes: [
+          { kind: "background", target: "hint", rectCss: [110, 620, 170, 44], opacity: 0.9 },
+          { kind: "text", target: "hint", rectCss: [130, 632, 120, 20], opacity: 1 },
+          { kind: "background", target: "wrapper", rectCss: [0, 0, 390, 844], isTransparentWrapper: true },
+        ],
+        focusRects: [{ actorId: "hero", rectCss: [80, 260, 100, 220] }],
+      },
+      "blocking",
+    );
+    expect(clearHint.measurement.status).toBe("pass");
+    expect(clearHint.findings).toEqual([]);
+
+    // 1px rounding touch is ignored -> PASS
+    const onePxTouch = evaluateFirstActionHintOverlap(
+      {
+        viewportId: "mobile-landscape",
+        contentRectCss: [0, 0, 844, 390],
+        hintFound: true,
+        hintVisible: true,
+        hintShapes: [{ kind: "background", target: "hint", rectCss: [180, 289, 140, 40], opacity: 0.9 }],
+        focusRects: [{ actorId: "hero", rectCss: [100, 140, 120, 150] }], // bottom=290 -> 1px touch
+      },
+      "blocking",
+    );
+    expect(onePxTouch.measurement.status).toBe("pass");
+
+    // Ambiguous corner overlap resolved by same-tick hide-hint pixel diff (identical pixels in ROI -> PASS; painted pixels -> FAIL)
+    const noHintPng = encodePng(80, 80, () => [40, 50, 70, 255]);
+    const samePixelsHintPng = encodePng(80, 80, () => [40, 50, 70, 255]);
+    const paintedHintPng = encodePng(80, 80, (x, y) => (x >= 20 && x <= 50 && y >= 20 && y <= 50 ? [245, 220, 140, 255] : [40, 50, 70, 255]));
+    const resolvedClearByPixelDiff = evaluateFirstActionHintOverlap(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 80, 80],
+        hintFound: true,
+        hintVisible: true,
+        hintShapes: [{ kind: "background", target: "hint", rectCss: [20, 20, 30, 30], opacity: 0.9 }],
+        focusRects: [{ actorId: "hero", rectCss: [15, 15, 35, 35] }],
+        compositedPng: samePixelsHintPng,
+        hintHiddenPng: noHintPng,
+        cssSize: [80, 80],
+      },
+      "blocking",
+    );
+    expect(resolvedClearByPixelDiff.measurement.status).toBe("pass");
+
+    const confirmedPaintedOverlap = evaluateFirstActionHintOverlap(
+      {
+        viewportId: "mobile",
+        contentRectCss: [0, 0, 80, 80],
+        hintFound: true,
+        hintVisible: true,
+        hintShapes: [{ kind: "background", target: "hint", rectCss: [20, 20, 30, 30], opacity: 0.9 }],
+        focusRects: [{ actorId: "hero", rectCss: [15, 15, 35, 35] }],
+        compositedPng: paintedHintPng,
+        hintHiddenPng: noHintPng,
+        cssSize: [80, 80],
+      },
+      "blocking",
+    );
+    expect(confirmedPaintedOverlap.measurement.status).toBe("fail");
+    expect(confirmedPaintedOverlap.findings[0]?.code).toBe("FIRST_ACTION_HINT_OVERLAPS_FOCUS");
+
+    // Missing early hint OR missing focus sample records "missing" (NEVER passes!)
+    expect(
+      evaluateFirstActionHintOverlap(
+        {
+          viewportId: "mobile",
+          contentRectCss: [0, 0, 390, 844],
+          hintFound: true,
+          hintVisible: false,
+          hintShapes: [],
+          focusRects: [{ actorId: "hero", rectCss: [80, 260, 100, 220] }],
+        },
+        "blocking",
+      ).measurement.status,
+    ).toBe("missing");
+    expect(
+      evaluateFirstActionHintOverlap(
+        {
+          viewportId: "mobile-landscape",
+          contentRectCss: [0, 0, 844, 390],
+          hintFound: true,
+          hintVisible: true,
+          hintShapes: [{ kind: "text", target: "hint", rectCss: [300, 300, 120, 24], opacity: 1 }],
+          focusRects: [],
+        },
+        "blocking",
+      ).measurement.status,
+    ).toBe("missing");
+
+    // evaluateUiCraftAudit emits policyVersion="ui-craft-v2" with enumerated missing measurements
+    const missingAudit = evaluateUiCraftAudit({
+      profile: "fighting-ui-v1",
+      artifactDigestHex: DIGEST,
+      viewports: [{ viewportId: "desktop", phase: "playing", textSamples: [], primaryControls: [] }],
+      requiredViewports: ["desktop"],
+    });
+    expect(missingAudit.policyVersion).toBe("ui-craft-v2");
+    expect(missingAudit.viewports[0]?.measurements?.[0]).toMatchObject({
+      id: "desktop_round_timer_center",
+      status: "missing",
+    });
   });
 });

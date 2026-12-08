@@ -1992,4 +1992,69 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       });
     }
   });
+
+  it("Round 3 Lane C: persistViewportQualityFrames binds pre-hit measurements, hold/settled HUD trace, and rig diagnostics to their own distinct frame SHAs", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-qg-uicraft-v2-"));
+    try {
+      const framesDir = path.join(root, "frames");
+      await mkdir(framesDir, { recursive: true });
+      const mkPng = (v: number) => encodeSyntheticPng(4, 4, () => [v, v, v]);
+      const beforePng = mkPng(40);
+      const holdPng = mkPng(120);
+      const settledPng = mkPng(200);
+      const beforeSha = sha256Hex(beforePng);
+      const holdSha = sha256Hex(holdPng);
+      const settledSha = sha256Hex(settledPng);
+
+      const run: ViewportQuality = {
+        viewport: "desktop",
+        frames: {},
+        runtime: { ...BASE_RUNTIME },
+        uiCraftFrames: [
+          { role: "before-hit", png: beforePng, sha256Hex: beforeSha, tick: 10, seed: 42, sceneId: "arena" },
+          { role: "hold", png: holdPng, sha256Hex: holdSha, tick: 16, seed: 42, sceneId: "arena" },
+          { role: "settled", png: settledPng, sha256Hex: settledSha, tick: 32, seed: 42, sceneId: "arena" },
+        ],
+        uiCraftViewports: [
+          {
+            viewportId: "desktop",
+            phase: "playing",
+            tick: 10,
+            screenshotSha256Hex: beforeSha,
+            textSamples: [],
+            primaryControls: [],
+            roundTimer: {
+              viewportId: "desktop",
+              contentRectCss: [0, 0, 1280, 720],
+              elements: [{ rectCss: [600, 16, 80, 32], clippedRectCss: [600, 16, 80, 32], visible: true, clipped: false, hasVisibleContent: true }],
+              tick: 10,
+              screenshotSha256Hex: beforeSha,
+            },
+            fighterHudTrace: {
+              viewportId: "desktop",
+              hasOpposingHpBars: true,
+              hasOpposingPortraits: true,
+              beforeHit: { tick: 10, currentWidthRatio: 1, trailWidthRatio: 1, screenshotSha256Hex: beforeSha },
+              holdFrame: { tick: 16, currentWidthRatio: 0.6, trailWidthRatio: 1, screenshotSha256Hex: holdSha },
+              settledFrame: { tick: 32, currentWidthRatio: 0.6, trailWidthRatio: 0.6, screenshotSha256Hex: settledSha },
+            },
+            actorRigDiagnostics: [
+              { actorId: "hero", role: "fighter", required: true, hasSkinBinding: true, jointCount: 16, activeSource: "vertex-sampled", maxSkinnedVertexDisplacementRatio: 0.12, tick: 16, screenshotSha256Hex: holdSha },
+            ],
+          },
+        ],
+      };
+
+      await persistViewportQualityFrames(run, framesDir, root);
+      const vp = run.uiCraftViewports![0]!;
+      expect(vp.screenshotRef).toBe("frames/ui-craft-desktop-before-hit.png");
+      expect(vp.roundTimer?.screenshotRef).toBe("frames/ui-craft-desktop-before-hit.png");
+      expect(vp.fighterHudTrace?.beforeHit.screenshotRef).toBe("frames/ui-craft-desktop-before-hit.png");
+      expect(vp.fighterHudTrace?.holdFrame.screenshotRef).toBe("frames/ui-craft-desktop-hold.png");
+      expect(vp.fighterHudTrace?.settledFrame.screenshotRef).toBe("frames/ui-craft-desktop-settled.png");
+      expect(vp.actorRigDiagnostics?.[0]?.screenshotRef).toBe("frames/ui-craft-desktop-hold.png");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

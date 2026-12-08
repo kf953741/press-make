@@ -608,4 +608,132 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const promptProjJson = await readFile(path.join(promptProjDir, ".pressmake/project.json"), "utf8");
     expect(promptProjJson).toContain('"engineId": "three-3d"');
   }, 120_000);
+
+  it("Round 3 Lane C: pressmake bind-fighting-ui binds trusted fighting-ui-v1 under maintenance lease/CAS, stays idempotent, rejects conflicts & active writes, and keeps normal init unbound", async () => {
+    const projectDir = path.join(tmpDir, "fighting-cli-proj");
+
+    // Normal init stays 2-viewport and does NOT opt into fighting-ui-v1
+    const initRes = await runCliCommand([
+      "init",
+      projectDir,
+      "--name",
+      "Arena Duel",
+      "--prompt",
+      "做一个 3D 格斗对战游戏",
+    ]);
+    expect(initRes.exitCode, initRes.stderr).toBe(0);
+
+    const ctxBefore = await openLocalProject(projectDir, { recoverOnOpen: false });
+    try {
+      const policyBefore = ctxBefore.ledger.getProjectPolicy(ctxBefore.project.projectId);
+      expect(policyBefore?.profile.uiCraftProfile).toBeUndefined();
+      expect(policyBefore?.profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile"]);
+    } finally {
+      ctxBefore.ledger.close();
+    }
+
+    // Missing required flags -> fails cleanly
+    const missingFlags = await runCliCommand(["bind-fighting-ui", projectDir, "--fighters", "p1,p2"]);
+    expect(missingFlags.exitCode).toBe(1);
+    expect(missingFlags.stderr).toContain("Usage: pressmake bind-fighting-ui");
+
+    // Wrong expected-revision -> CAS conflict rejection
+    const staleRev = await runCliCommand([
+      "bind-fighting-ui",
+      projectDir,
+      "--fighters",
+      "hero,rival",
+      "--defender-hud",
+      "p2",
+      "--defender-hp",
+      "defenderHp",
+      "--expected-revision",
+      "5",
+    ]);
+    expect(staleRev.exitCode).toBe(1);
+    expect(staleRev.stderr).toMatch(/CAS conflict/i);
+
+    // Valid bind succeeds and adds fighting-ui-v1 + mobile-landscape
+    const bindRes = await runCliCommand([
+      "bind-fighting-ui",
+      projectDir,
+      "--fighters",
+      "hero,rival",
+      "--defender-hud",
+      "p2",
+      "--defender-hp",
+      "defenderHp",
+      "--expected-revision",
+      "0",
+    ]);
+    expect(bindRes.exitCode, bindRes.stderr).toBe(0);
+    expect(bindRes.stdout).toContain("fighting-ui-v1");
+    expect(bindRes.stdout).toContain("desktop, mobile, mobile-landscape");
+
+    // Idempotent repeat with identical binding succeeds
+    const repeatRes = await runCliCommand([
+      "bind-fighting-ui",
+      projectDir,
+      "--fighters",
+      "hero,rival",
+      "--defender-hud",
+      "p2",
+      "--defender-hp",
+      "defenderHp",
+      "--expected-revision",
+      "0",
+    ]);
+    expect(repeatRes.exitCode, repeatRes.stderr).toBe(0);
+
+    // Conflicting binding is rejected
+    const conflictRes = await runCliCommand([
+      "bind-fighting-ui",
+      projectDir,
+      "--fighters",
+      "hero,other",
+      "--defender-hud",
+      "p2",
+      "--defender-hp",
+      "defenderHp",
+      "--expected-revision",
+      "0",
+    ]);
+    expect(conflictRes.exitCode).toBe(1);
+    expect(conflictRes.stderr).toMatch(/Conflicting fighting-ui-v1 binding/i);
+
+    // Active write lease blocks bind-fighting-ui
+    const ctxBusy = await openLocalProject(projectDir, { recoverOnOpen: false });
+    let leaseId: string | undefined;
+    try {
+      const policyAfter = ctxBusy.ledger.getProjectPolicy(ctxBusy.project.projectId)!;
+      expect(policyAfter.profile.uiCraftProfile).toBe("fighting-ui-v1");
+      expect(policyAfter.profile.fighterUiEvidence).toEqual({
+        fighterIds: ["hero", "rival"],
+        defenderHudId: "p2",
+        defenderHpMetric: "defenderHp",
+      });
+      expect(policyAfter.profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile", "mobile-landscape"]);
+
+      // Hold active lease while invoking bind-fighting-ui
+      const lease = ctxBusy.ledger.acquireMaintenanceLease(ctxBusy.project.projectId);
+      leaseId = lease.leaseId;
+      const busyRes = await runCliCommand([
+        "bind-fighting-ui",
+        projectDir,
+        "--fighters",
+        "hero,rival",
+        "--defender-hud",
+        "p2",
+        "--defender-hp",
+        "defenderHp",
+        "--expected-revision",
+        "0",
+      ]);
+      expect(busyRes.exitCode).toBe(1);
+      expect(busyRes.stderr).toMatch(/busy|active/i);
+    } finally {
+      if (leaseId) ctxBusy.ledger.releaseMaintenanceLease(ctxBusy.project.projectId, leaseId);
+      ctxBusy.ledger.close();
+    }
+  });
 });

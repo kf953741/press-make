@@ -1,10 +1,12 @@
-import type {
-  UiCraftFinding,
-  UiCraftFrame,
-  UiCraftProfile,
-  UiCraftReport,
-  UiCraftViewportReport,
-  ViewportId,
+import {
+  UI_CRAFT_REPORT_VERSION,
+  type UiCraftFinding,
+  type UiCraftFrame,
+  type UiCraftMeasurement,
+  type UiCraftProfile,
+  type UiCraftReport,
+  type UiCraftViewportReport,
+  type ViewportId,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { decodeStandardPngRgba } from "./png.js";
@@ -108,6 +110,74 @@ export interface UiCraftActorRigDiagnostic {
   readonly wristVsRootDisplacementMeters?: number;
   readonly maxSkinnedVertexDisplacementRatio?: number;
   readonly missingOptionalClips?: readonly string[];
+  readonly tick?: number;
+  readonly screenshotRef?: string;
+  readonly screenshotSha256Hex?: string;
+}
+
+export interface UiCraftRoundTimerElementSample {
+  readonly rectCss: CssRectTuple;
+  readonly clippedRectCss: CssRectTuple;
+  readonly visible: boolean;
+  readonly clipped: boolean;
+  readonly hasVisibleContent: boolean;
+  readonly text?: string;
+  readonly opacity?: number;
+}
+
+export interface UiCraftRoundTimerInput {
+  readonly viewportId: ViewportId;
+  readonly contentRectCss: CssRectTuple;
+  readonly elements: readonly UiCraftRoundTimerElementSample[];
+  readonly tick?: number;
+  readonly screenshotRef?: string;
+  readonly screenshotSha256Hex?: string;
+  readonly pngBytes?: Buffer;
+  readonly cssSize?: readonly [number, number];
+}
+
+export interface UiCraftFighterBodySample {
+  readonly actorId: string;
+  readonly clippedBodyRectCss: CssRectTuple | null;
+  readonly source: "skinned-body" | "canvas-2d-body" | "missing";
+  readonly visible: boolean;
+  readonly excludedMeshCount?: number;
+}
+
+export interface UiCraftPortraitFighterHeightInput {
+  readonly viewportId: ViewportId;
+  readonly contentRectCss: CssRectTuple;
+  readonly fighters: readonly UiCraftFighterBodySample[];
+  readonly opaqueOverlays?: readonly UiCraftOverlaySurface[];
+  readonly minHeightRatio?: number;
+  readonly tick?: number;
+  readonly screenshotRef?: string;
+  readonly screenshotSha256Hex?: string;
+  readonly pngBytes?: Buffer;
+  readonly cssSize?: readonly [number, number];
+}
+
+export interface UiCraftHintPaintShape {
+  readonly kind: "text" | "icon" | "background";
+  readonly target: string;
+  readonly rectCss: CssRectTuple;
+  readonly opacity?: number;
+  readonly isTransparentWrapper?: boolean;
+}
+
+export interface UiCraftFirstActionHintInput {
+  readonly viewportId: ViewportId;
+  readonly contentRectCss: CssRectTuple;
+  readonly hintFound: boolean;
+  readonly hintVisible: boolean;
+  readonly hintShapes: readonly UiCraftHintPaintShape[];
+  readonly focusRects: readonly UiCraftFighterProjection[];
+  readonly tick?: number;
+  readonly screenshotRef?: string;
+  readonly screenshotSha256Hex?: string;
+  readonly compositedPng?: Buffer;
+  readonly hintHiddenPng?: Buffer;
+  readonly cssSize?: readonly [number, number];
 }
 
 export interface UiCraftViewportInput {
@@ -121,6 +191,9 @@ export interface UiCraftViewportInput {
   readonly titleOcclusion?: UiCraftTitleOcclusionInput;
   readonly fighterHudTrace?: UiCraftFighterHudTrace;
   readonly actorRigDiagnostics?: readonly UiCraftActorRigDiagnostic[];
+  readonly roundTimer?: UiCraftRoundTimerInput;
+  readonly portraitFighterHeight?: UiCraftPortraitFighterHeightInput;
+  readonly firstActionHint?: UiCraftFirstActionHintInput;
   readonly rigRequired?: boolean;
   readonly frames?: readonly UiCraftFrame[];
 }
@@ -549,7 +622,7 @@ export function evaluateHumanoidActionRig(
   phase: string,
   actors: readonly UiCraftActorRigDiagnostic[],
   severity: "blocking" | "advisory",
-  meta?: { tick?: number },
+  meta?: { tick?: number; screenshotRef?: string; screenshotSha256Hex?: string },
 ): UiCraftFinding[] {
   const findings: UiCraftFinding[] = [];
   for (const actor of actors) {
@@ -564,6 +637,9 @@ export function evaluateHumanoidActionRig(
     const noDrivenDeformation = vertexDelta === undefined ? boneDelta < 2 && wristDelta < 0.02 : vertexDelta < 0.01;
 
     if (isProceduralRoot || missingSkin || noDrivenDeformation) {
+      const tick = actor.tick ?? meta?.tick;
+      const screenshotRef = actor.screenshotRef ?? meta?.screenshotRef;
+      const screenshotSha256Hex = actor.screenshotSha256Hex ?? meta?.screenshotSha256Hex;
       findings.push({
         code: "HUMANOID_ACTION_UNRIGGED",
         severity,
@@ -574,11 +650,586 @@ export function evaluateHumanoidActionRig(
         message: `Required humanoid actor "${actor.actorId.slice(0, 80)}" is unrigged or rigid (source=${actor.activeSource}, skin=${actor.hasSkinBinding}, deformation=${vertexDelta?.toFixed(4) ?? boneDelta.toFixed(1)}).`,
         measuredValue: vertexDelta ?? Number(boneDelta.toFixed(2)),
         threshold: vertexDelta === undefined ? 2 : 0.01,
-        ...(meta?.tick !== undefined ? { tick: meta.tick } : {}),
+        ...(tick !== undefined ? { tick } : {}),
+        ...(screenshotRef ? { screenshotRef } : {}),
+        ...(screenshotSha256Hex ? { screenshotSha256Hex } : {}),
       });
     }
   }
   return findings;
+}
+
+type DecodedPng = ReturnType<typeof decodeStandardPngRgba>;
+
+function decodeVerifiedPng(pngBytes: Buffer, expectedSha256Hex?: string): DecodedPng | undefined {
+  if (expectedSha256Hex && sha256Hex(pngBytes) !== expectedSha256Hex) return undefined;
+  try {
+    return decodeStandardPngRgba(pngBytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function readRgbAtCss(
+  png: DecodedPng,
+  cssSize: readonly [number, number],
+  cssX: number,
+  cssY: number,
+): readonly [number, number, number] | null {
+  if (cssSize[0] <= 0 || cssSize[1] <= 0) return null;
+  const px = Math.floor((cssX * png.width) / cssSize[0]);
+  const py = Math.floor((cssY * png.height) / cssSize[1]);
+  if (px < 0 || py < 0 || px >= png.width || py >= png.height) return null;
+  const i = (py * png.width + px) * png.channels;
+  return [png.pixels[i]!, png.pixels[i + 1]!, png.pixels[i + 2]!];
+}
+
+function rgbMaxDelta(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+}
+
+function isRectVisiblyPainted(
+  png: DecodedPng,
+  cssSize: readonly [number, number],
+  rectCss: CssRectTuple,
+): boolean {
+  const [x, y, w, h] = rectCss;
+  if (w < 2 || h < 2) return false;
+  const cols = Math.min(24, Math.max(6, Math.round(w / 2)));
+  const rows = Math.min(16, Math.max(6, Math.round(h / 2)));
+  let first: readonly [number, number, number] | null = null;
+  let maxInternalDelta = 0;
+  for (let r = 0; r < rows; r++) {
+    const sy = y + ((r + 0.5) * h) / rows;
+    for (let c = 0; c < cols; c++) {
+      const sx = x + ((c + 0.5) * w) / cols;
+      const rgb = readRgbAtCss(png, cssSize, sx, sy);
+      if (!rgb) continue;
+      if (!first) first = rgb;
+      else maxInternalDelta = Math.max(maxInternalDelta, rgbMaxDelta(first, rgb));
+    }
+  }
+  if (!first) return false;
+  if (maxInternalDelta >= 12) return true;
+  // Also compare interior fill against immediate surrounding ring (handles solid badge with subtle glyph)
+  const borderSamples = [
+    readRgbAtCss(png, cssSize, x - 2, y + h / 2),
+    readRgbAtCss(png, cssSize, x + w + 2, y + h / 2),
+    readRgbAtCss(png, cssSize, x + w / 2, y - 2),
+    readRgbAtCss(png, cssSize, x + w / 2, y + h + 2),
+  ].filter((c): c is readonly [number, number, number] => c !== null);
+  return borderSamples.some((bg) => rgbMaxDelta(first!, bg) >= 12);
+}
+
+function isCanvasRegionFlat(
+  png: DecodedPng,
+  cssSize: readonly [number, number],
+  contentRectCss: CssRectTuple,
+): boolean {
+  const [x, y, w, h] = contentRectCss;
+  let first: readonly [number, number, number] | null = null;
+  for (let r = 0; r < 16; r++) {
+    const sy = y + ((r + 0.5) * h) / 16;
+    for (let c = 0; c < 16; c++) {
+      const sx = x + ((c + 0.5) * w) / 16;
+      const rgb = readRgbAtCss(png, cssSize, sx, sy);
+      if (!rgb) continue;
+      if (!first) first = rgb;
+      else if (rgbMaxDelta(first, rgb) >= 10) return false;
+    }
+  }
+  return true;
+}
+
+export function evaluateDesktopRoundTimer(
+  input: UiCraftRoundTimerInput,
+  severity: "blocking" | "advisory",
+): { readonly measurement: UiCraftMeasurement; readonly findings: UiCraftFinding[] } {
+  const meta = {
+    ...(input.tick !== undefined ? { tick: input.tick } : {}),
+    ...(input.screenshotRef ? { screenshotRef: input.screenshotRef } : {}),
+    ...(input.screenshotSha256Hex ? { screenshotSha256Hex: input.screenshotSha256Hex } : {}),
+  };
+  const [cx, cy, cw, ch] = input.contentRectCss;
+  if (![cx, cy, cw, ch].every(Number.isFinite) || cw < 32 || ch < 32) {
+    return {
+      measurement: {
+        id: "desktop_round_timer_center",
+        status: "missing",
+        ...meta,
+        detail: "Invalid or missing desktop gameplay content rect.",
+      },
+      findings: [],
+    };
+  }
+  const contentCenterX = cx + cw / 2;
+  const tolerancePx = Math.max(2, cw * 0.015);
+  const roundedTol = Number(tolerancePx.toFixed(2));
+  const fail = (message: string, measuredValue?: number) => ({
+    measurement: {
+      id: "desktop_round_timer_center" as const,
+      status: "fail" as const,
+      ...(measuredValue !== undefined ? { measuredValue } : {}),
+      threshold: roundedTol,
+      ...meta,
+      detail: message.slice(0, 320),
+    },
+    findings: [
+      {
+        code: "ROUND_TIMER_OFF_CENTER" as const,
+        severity,
+        confidence: "confirmed" as const,
+        viewportId: input.viewportId,
+        phase: "playing",
+        target: "round-timer",
+        message: message.slice(0, 320),
+        ...(measuredValue !== undefined ? { measuredValue } : {}),
+        threshold: roundedTol,
+        ...meta,
+      },
+    ],
+  });
+
+  const visibleTimers = input.elements.filter((el) => el.visible && (el.opacity ?? 1) > 0.05);
+  if (visibleTimers.length === 0) {
+    return fail('Desktop playing round timer [data-pm-hud="round-timer"] is hidden or absent.');
+  }
+  if (visibleTimers.length > 1) {
+    return fail(
+      `Desktop playing has ${visibleTimers.length} visible [data-pm-hud="round-timer"] elements; expected a unique timer.`,
+      visibleTimers.length,
+    );
+  }
+  const timer = visibleTimers[0]!;
+  if (!timer.hasVisibleContent) {
+    return fail('Desktop round timer [data-pm-hud="round-timer"] is blank without visible text or graphic content.');
+  }
+  const [tx, ty, tw, th] = timer.rectCss;
+  const outsideContent =
+    tx < cx - 1 || ty < cy - 1 || tx + tw > cx + cw + 1 || ty + th > cy + ch + 1;
+  if (timer.clipped || outsideContent || tw < 4 || th < 4) {
+    return fail('Desktop round timer [data-pm-hud="round-timer"] is clipped or extends outside the content rect.');
+  }
+  if (input.pngBytes && input.cssSize) {
+    const decoded = decodeVerifiedPng(input.pngBytes, input.screenshotSha256Hex);
+    if (!decoded) {
+      return {
+        measurement: {
+          id: "desktop_round_timer_center",
+          status: "missing",
+          ...meta,
+          detail: "Desktop round timer screenshot failed PNG or SHA-256 verification.",
+        },
+        findings: [],
+      };
+    }
+    if (!isRectVisiblyPainted(decoded, input.cssSize, timer.clippedRectCss)) {
+      return fail('Desktop round timer [data-pm-hud="round-timer"] did not paint visible pixels in the captured frame.');
+    }
+  }
+  const centerX = tx + tw / 2;
+  const driftPx = Math.abs(centerX - contentCenterX);
+  const roundedDrift = Number(driftPx.toFixed(2));
+  const pct = (((centerX - cx) / cw) * 100).toFixed(1);
+  if (driftPx > tolerancePx) {
+    return fail(
+      `Desktop round timer center X=${centerX.toFixed(1)}px (${pct}% of content width) drifts ${roundedDrift}px from center ${contentCenterX.toFixed(1)}px (limit ${roundedTol}px).`,
+      roundedDrift,
+    );
+  }
+  return {
+    measurement: {
+      id: "desktop_round_timer_center",
+      status: "pass",
+      measuredValue: roundedDrift,
+      threshold: roundedTol,
+      ...meta,
+      detail: `Round timer centered at ${pct}% of content width (drift ${roundedDrift}px <= ${roundedTol}px).`,
+    },
+    findings: [],
+  };
+}
+
+function measureUnoccludedVerticalSpan(
+  rectCss: CssRectTuple,
+  opaqueOverlays: readonly UiCraftOverlaySurface[],
+): number {
+  const [fx, fy, fw, fh] = rectCss;
+  if (fw < 2 || fh < 2) return 0;
+  const steps = Math.max(24, Math.min(120, Math.round(fh)));
+  const stepH = fh / steps;
+  let visibleRows = 0;
+  for (let s = 0; s < steps; s++) {
+    const sy = fy + (s + 0.5) * stepH;
+    const intervals: Array<[number, number]> = [];
+    for (const ov of opaqueOverlays) {
+      const [ox, oy, ow, oh] = ov.rectCss;
+      if (sy < oy || sy > oy + oh) continue;
+      const x0 = Math.max(fx, ox);
+      const x1 = Math.min(fx + fw, ox + ow);
+      if (x1 > x0) intervals.push([x0, x1]);
+    }
+    if (intervals.length === 0) {
+      visibleRows++;
+      continue;
+    }
+    intervals.sort((a, b) => a[0] - b[0]);
+    let covered = 0;
+    let curStart = intervals[0]![0];
+    let curEnd = intervals[0]![1];
+    for (let i = 1; i < intervals.length; i++) {
+      const [ns, ne] = intervals[i]!;
+      if (ns <= curEnd) curEnd = Math.max(curEnd, ne);
+      else {
+        covered += curEnd - curStart;
+        curStart = ns;
+        curEnd = ne;
+      }
+    }
+    covered += curEnd - curStart;
+    if (covered / fw < 0.7) visibleRows++;
+  }
+  return (visibleRows / steps) * fh;
+}
+
+export function evaluateMobilePortraitFighterHeight(
+  input: UiCraftPortraitFighterHeightInput,
+  severity: "blocking" | "advisory",
+): { readonly measurement: UiCraftMeasurement; readonly findings: UiCraftFinding[] } {
+  const threshold = input.minHeightRatio ?? 0.2;
+  const meta = {
+    ...(input.tick !== undefined ? { tick: input.tick } : {}),
+    ...(input.screenshotRef ? { screenshotRef: input.screenshotRef } : {}),
+    ...(input.screenshotSha256Hex ? { screenshotSha256Hex: input.screenshotSha256Hex } : {}),
+  };
+  const [cx, cy, cw, ch] = input.contentRectCss;
+  if (![cx, cy, cw, ch].every(Number.isFinite) || cw < 32 || ch < 32 || input.fighters.length === 0) {
+    return {
+      measurement: {
+        id: "mobile_portrait_fighter_height",
+        status: "missing",
+        threshold,
+        ...meta,
+        detail: "Missing mobile portrait content rect or bound fighter samples.",
+      },
+      findings: [],
+    };
+  }
+  let decoded: DecodedPng | undefined;
+  let blankCanvas = false;
+  if (input.pngBytes && input.cssSize) {
+    decoded = decodeVerifiedPng(input.pngBytes, input.screenshotSha256Hex);
+    if (!decoded) {
+      return {
+        measurement: {
+          id: "mobile_portrait_fighter_height",
+          status: "missing",
+          threshold,
+          ...meta,
+          detail: "Mobile portrait fighter height screenshot failed PNG or SHA-256 verification.",
+        },
+        findings: [],
+      };
+    }
+    blankCanvas = isCanvasRegionFlat(decoded, input.cssSize, input.contentRectCss);
+  }
+  const opaqueOverlays = (input.opaqueOverlays ?? []).filter(
+    (o) =>
+      o.isTransparentWrapper !== true &&
+      o.isLetterbox !== true &&
+      (o.opacity ?? 1) >= 0.8 &&
+      o.rectCss[2] >= 2 &&
+      o.rectCss[3] >= 2,
+  );
+  const findings: UiCraftFinding[] = [];
+  const evaluations: Array<{ actorId: string; ratio: number; reason: string }> = [];
+  for (const fighter of input.fighters) {
+    let ratio = 0;
+    let reason = "ok";
+    if (blankCanvas) {
+      reason = "blank or flat canvas";
+    } else if (!fighter.visible || !fighter.clippedBodyRectCss || fighter.source === "missing") {
+      reason = "fighter body mesh hidden, unskinned, or not rendered";
+    } else {
+      const clipped = intersectRects(fighter.clippedBodyRectCss, input.contentRectCss);
+      if (!clipped || clipped[2] < 2 || clipped[3] < 2) {
+        reason = "fighter body clipped outside content rect";
+      } else {
+        const unoccludedHeight = measureUnoccludedVerticalSpan(clipped, opaqueOverlays);
+        const paintedOk =
+          !decoded || !input.cssSize || isRectVisiblyPainted(decoded, input.cssSize, clipped);
+        if (!paintedOk) {
+          reason = "projected fighter body has no rendered contrast in frame";
+        } else {
+          ratio = Math.min(1, unoccludedHeight / ch);
+          if (ratio < threshold) {
+            reason = unoccludedHeight < clipped[3] - 2
+              ? `occluded visible height ${(ratio * 100).toFixed(1)}% < ${(threshold * 100).toFixed(0)}%`
+              : `visible body height ${(ratio * 100).toFixed(1)}% < ${(threshold * 100).toFixed(0)}%`;
+          }
+        }
+      }
+    }
+    const roundedRatio = Number(ratio.toFixed(4));
+    evaluations.push({ actorId: fighter.actorId, ratio: roundedRatio, reason });
+    if (ratio < threshold) {
+      findings.push({
+        code: "PORTRAIT_FIGHTER_TOO_SMALL",
+        severity,
+        confidence: "confirmed",
+        viewportId: input.viewportId,
+        phase: "playing",
+        target: fighter.actorId.slice(0, 80),
+        message: `Mobile portrait fighter "${fighter.actorId}" visible body height is ${(roundedRatio * 100).toFixed(1)}% of content height (min ${(threshold * 100).toFixed(0)}%; ${reason}).`,
+        measuredValue: roundedRatio,
+        threshold,
+        ...meta,
+      });
+    }
+  }
+  const worst = evaluations.reduce((a, b) => (b.ratio < a.ratio ? b : a), evaluations[0]!);
+  const summary = evaluations
+    .map((e) => `${e.actorId}=${(e.ratio * 100).toFixed(1)}%`)
+    .join(", ");
+  return {
+    measurement: {
+      id: "mobile_portrait_fighter_height",
+      status: findings.length === 0 ? "pass" : "fail",
+      actorId: worst.actorId.slice(0, 80),
+      measuredValue: worst.ratio,
+      threshold,
+      ...meta,
+      detail: `Visible portrait body height: ${summary} (min ${(threshold * 100).toFixed(0)}%).`.slice(0, 320),
+    },
+    findings,
+  };
+}
+
+function countPaintedDiffPixelsInRect(
+  [composed, hidden]: NonNullable<ReturnType<typeof matchingPngPair>>,
+  cssSize: readonly [number, number],
+  rectCss: CssRectTuple,
+): number {
+  const [x, y, w, h] = rectCss;
+  const x0 = Math.max(0, Math.floor((x * composed.width) / cssSize[0]));
+  const y0 = Math.max(0, Math.floor((y * composed.height) / cssSize[1]));
+  const x1 = Math.min(composed.width, Math.ceil(((x + w) * composed.width) / cssSize[0]));
+  const y1 = Math.min(composed.height, Math.ceil(((y + h) * composed.height) / cssSize[1]));
+  if (x1 <= x0 || y1 <= y0) return 0;
+  const strideX = Math.max(1, Math.floor((x1 - x0) / 96));
+  const strideY = Math.max(1, Math.floor((y1 - y0) / 96));
+  let changed = 0;
+  for (let py = y0; py < y1; py += strideY) {
+    for (let px = x0; px < x1; px += strideX) {
+      const idx = py * composed.width + px;
+      const a = idx * composed.channels;
+      const b = idx * hidden.channels;
+      const delta = Math.max(
+        Math.abs(composed.pixels[a]! - hidden.pixels[b]!),
+        Math.abs(composed.pixels[a + 1]! - hidden.pixels[b + 1]!),
+        Math.abs(composed.pixels[a + 2]! - hidden.pixels[b + 2]!),
+      );
+      if (delta >= 12) changed++;
+    }
+  }
+  return changed;
+}
+
+export function hasNonTrivialHintFocusOverlap(
+  hintShapes: readonly UiCraftHintPaintShape[],
+  focusRects: readonly UiCraftFighterProjection[],
+  contentRectCss: CssRectTuple,
+): boolean {
+  const validFocus = focusRects
+    .filter((f) => f.visible !== false)
+    .map((f) => intersectRects(f.rectCss, contentRectCss))
+    .filter((r): r is CssRectTuple => Boolean(r && r[2] >= 4 && r[3] >= 4));
+  const validShapes = hintShapes
+    .filter((s) => s.isTransparentWrapper !== true && (s.opacity ?? 1) > 0.05)
+    .map((s) => intersectRects(s.rectCss, contentRectCss))
+    .filter((r): r is CssRectTuple => Boolean(r && r[2] >= 2 && r[3] >= 2));
+  for (const s of validShapes) {
+    for (const f of validFocus) {
+      const inter = intersectRects(s, f);
+      if (inter && inter[2] > 1 && inter[3] > 1) return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateFirstActionHintOverlap(
+  input: UiCraftFirstActionHintInput,
+  severity: "blocking" | "advisory",
+): { readonly measurement: UiCraftMeasurement; readonly findings: UiCraftFinding[] } {
+  const meta = {
+    ...(input.tick !== undefined ? { tick: input.tick } : {}),
+    ...(input.screenshotRef ? { screenshotRef: input.screenshotRef } : {}),
+    ...(input.screenshotSha256Hex ? { screenshotSha256Hex: input.screenshotSha256Hex } : {}),
+  };
+  const [cx, cy, cw, ch] = input.contentRectCss;
+  if (![cx, cy, cw, ch].every(Number.isFinite) || cw < 32 || ch < 32) {
+    return {
+      measurement: {
+        id: "first_action_hint_non_overlap",
+        status: "missing",
+        ...meta,
+        detail: "Invalid or missing content rect for first-action hint check.",
+      },
+      findings: [],
+    };
+  }
+  const paintedShapes = input.hintShapes
+    .filter((s) => s.isTransparentWrapper !== true && (s.opacity ?? 1) > 0.05)
+    .map((s) => ({ shape: s, rect: intersectRects(s.rectCss, input.contentRectCss) }))
+    .filter((entry): entry is { shape: UiCraftHintPaintShape; rect: CssRectTuple } =>
+      Boolean(entry.rect && entry.rect[2] >= 2 && entry.rect[3] >= 2),
+    );
+  const validFocus = input.focusRects
+    .filter((f) => f.visible !== false)
+    .map((f) => ({ focus: f, rect: intersectRects(f.rectCss, input.contentRectCss) }))
+    .filter((entry): entry is { focus: UiCraftFighterProjection; rect: CssRectTuple } =>
+      Boolean(entry.rect && entry.rect[2] >= 4 && entry.rect[3] >= 4),
+    );
+
+  if (!input.hintFound || !input.hintVisible || paintedShapes.length === 0) {
+    return {
+      measurement: {
+        id: "first_action_hint_non_overlap",
+        status: "missing",
+        ...meta,
+        detail: "Required early [data-pm-first-action-hint] is absent or has no visible painted content at pre-hit tick.",
+      },
+      findings: [],
+    };
+  }
+  if (validFocus.length === 0) {
+    return {
+      measurement: {
+        id: "first_action_hint_non_overlap",
+        status: "missing",
+        ...meta,
+        detail: "Missing same-frame active fighter/focus bounds for first-action hint non-overlap check.",
+      },
+      findings: [],
+    };
+  }
+
+  const overlaps: Array<{
+    shape: UiCraftHintPaintShape;
+    focus: UiCraftFighterProjection;
+    inter: CssRectTuple;
+    area: number;
+  }> = [];
+  for (const { shape, rect: sRect } of paintedShapes) {
+    for (const { focus, rect: fRect } of validFocus) {
+      const inter = intersectRects(sRect, fRect);
+      // Ignore 1px CSS rounding touches
+      if (inter && inter[2] > 1 && inter[3] > 1) {
+        overlaps.push({ shape, focus, inter, area: inter[2] * inter[3] });
+      }
+    }
+  }
+
+  if (overlaps.length === 0) {
+    return {
+      measurement: {
+        id: "first_action_hint_non_overlap",
+        status: "pass",
+        measuredValue: 0,
+        threshold: 0,
+        ...meta,
+        detail: "First-action hint clears all same-frame active fighter/focus bounds.",
+      },
+      findings: [],
+    };
+  }
+
+  // If paired with a same-tick "hide hint only" PNG, verify painted pixels in the cropped overlap ROI.
+  let confirmedOverlaps = overlaps;
+  let confirmedPixelCount: number | undefined;
+  if (input.compositedPng || input.hintHiddenPng) {
+    if (
+      !input.compositedPng ||
+      !input.hintHiddenPng ||
+      !input.cssSize ||
+      (input.screenshotSha256Hex && sha256Hex(input.compositedPng) !== input.screenshotSha256Hex)
+    ) {
+      return {
+        measurement: {
+          id: "first_action_hint_non_overlap",
+          status: "missing",
+          ...meta,
+          detail: "First-action hint hide-hint pixel diff evidence is incomplete or failed SHA verification.",
+        },
+        findings: [],
+      };
+    }
+    const pair = matchingPngPair(input.compositedPng, input.hintHiddenPng);
+    if (!pair) {
+      return {
+        measurement: {
+          id: "first_action_hint_non_overlap",
+          status: "missing",
+          ...meta,
+          detail: "First-action hint hide-hint PNG pair dimensions do not match.",
+        },
+        findings: [],
+      };
+    }
+    let totalChanged = 0;
+    const paintedOverlaps: typeof overlaps = [];
+    for (const ov of overlaps) {
+      const changed = countPaintedDiffPixelsInRect(pair, input.cssSize, ov.inter);
+      if (changed >= 4) {
+        totalChanged += changed;
+        paintedOverlaps.push(ov);
+      }
+    }
+    if (paintedOverlaps.length === 0) {
+      return {
+        measurement: {
+          id: "first_action_hint_non_overlap",
+          status: "pass",
+          measuredValue: 0,
+          threshold: 0,
+          ...meta,
+          detail: "Cropped same-tick hide-hint pixel diff confirmed zero painted overlap over fighter/focus bounds.",
+        },
+        findings: [],
+      };
+    }
+    confirmedOverlaps = paintedOverlaps;
+    confirmedPixelCount = totalChanged;
+  }
+
+  const worst = confirmedOverlaps.reduce((a, b) => (b.area > a.area ? b : a), confirmedOverlaps[0]!);
+  const measuredOverlap = Number(worst.area.toFixed(1));
+  const detailMsg = `First-action hint (${worst.shape.kind}) overlaps active fighter/focus "${worst.focus.actorId}" by ${Math.round(worst.inter[2])}x${Math.round(worst.inter[3])} CSS px${confirmedPixelCount !== undefined ? ` (${confirmedPixelCount} painted diff px)` : ""}.`;
+  return {
+    measurement: {
+      id: "first_action_hint_non_overlap",
+      status: "fail",
+      actorId: worst.focus.actorId.slice(0, 80),
+      measuredValue: measuredOverlap,
+      threshold: 0,
+      ...meta,
+      detail: detailMsg.slice(0, 320),
+    },
+    findings: [
+      {
+        code: "FIRST_ACTION_HINT_OVERLAPS_FOCUS",
+        severity,
+        confidence: "confirmed",
+        viewportId: input.viewportId,
+        phase: "playing",
+        target: worst.focus.actorId.slice(0, 80),
+        message: detailMsg.slice(0, 320),
+        measuredValue: measuredOverlap,
+        threshold: 0,
+        ...meta,
+      },
+    ],
+  };
 }
 
 export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftReport {
@@ -617,12 +1268,65 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
     if (vp.actorRigDiagnostics) vpFindings.push(...evaluateHumanoidActionRig(vp.viewportId, phase, vp.actorRigDiagnostics, findingSeverity, meta));
     if (vp.rigRequired && !vp.actorRigDiagnostics?.length) phaseMeasured = false;
 
+    const vpMeasurements: UiCraftMeasurement[] = [];
+    if (phase === "playing") {
+      if (vp.viewportId === "desktop") {
+        if (vp.roundTimer) {
+          const timerRes = evaluateDesktopRoundTimer(vp.roundTimer, findingSeverity);
+          vpMeasurements.push(timerRes.measurement);
+          vpFindings.push(...timerRes.findings);
+          if (timerRes.measurement.status === "missing") phaseMeasured = false;
+        } else if (isStrictFighting) {
+          vpMeasurements.push({
+            id: "desktop_round_timer_center",
+            status: "missing",
+            ...meta,
+            detail: "Missing desktop playing round timer measurement.",
+          });
+          phaseMeasured = false;
+        }
+      }
+      if (vp.viewportId === "mobile") {
+        if (vp.portraitFighterHeight) {
+          const heightRes = evaluateMobilePortraitFighterHeight(vp.portraitFighterHeight, findingSeverity);
+          vpMeasurements.push(heightRes.measurement);
+          vpFindings.push(...heightRes.findings);
+          if (heightRes.measurement.status === "missing") phaseMeasured = false;
+        } else if (isStrictFighting) {
+          vpMeasurements.push({
+            id: "mobile_portrait_fighter_height",
+            status: "missing",
+            ...meta,
+            detail: "Missing mobile portrait playing fighter height measurement.",
+          });
+          phaseMeasured = false;
+        }
+      }
+      if (vp.viewportId === "mobile" || vp.viewportId === "mobile-landscape") {
+        if (vp.firstActionHint) {
+          const hintRes = evaluateFirstActionHintOverlap(vp.firstActionHint, findingSeverity);
+          vpMeasurements.push(hintRes.measurement);
+          vpFindings.push(...hintRes.findings);
+          if (hintRes.measurement.status === "missing") phaseMeasured = false;
+        } else if (isStrictFighting) {
+          vpMeasurements.push({
+            id: "first_action_hint_non_overlap",
+            status: "missing",
+            ...meta,
+            detail: "Missing pre-hit first-action hint non-overlap measurement.",
+          });
+          phaseMeasured = false;
+        }
+      }
+    }
+
     if (isStrictFighting && !phaseMeasured) anyMissingRequired = true;
     viewportReports.push({
       viewportId: vp.viewportId, phase,
       status: isStrictFighting && !phaseMeasured ? "missing" : "measured",
       findings: vpFindings.slice(0, 16),
       ...(vp.frames?.length ? { frames: [...vp.frames] } : {}),
+      ...(vpMeasurements.length ? { measurements: vpMeasurements } : {}),
     });
     allFindings.push(...vpFindings);
   }
@@ -641,7 +1345,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
 
   if (!isStrictFighting) {
     return {
-      policyVersion: "ui-craft-v1",
+      policyVersion: UI_CRAFT_REPORT_VERSION,
       ...artifact,
       profile: input.profile,
       status: overallStatus,
@@ -653,7 +1357,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
 
   if (hasConfirmedBlocking) {
     return {
-      policyVersion: "ui-craft-v1",
+      policyVersion: UI_CRAFT_REPORT_VERSION,
       ...artifact,
       profile: input.profile,
       status: "measured",
@@ -666,7 +1370,7 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
 
   if (overallStatus !== "measured") {
     return {
-      policyVersion: "ui-craft-v1",
+      policyVersion: UI_CRAFT_REPORT_VERSION,
       ...artifact,
       profile: input.profile,
       status: "missing",
@@ -678,8 +1382,8 @@ export function evaluateUiCraftAudit(input: EvaluateUiCraftAuditInput): UiCraftR
   }
 
   return {
-    policyVersion: "ui-craft-v1",
-      ...artifact,
+    policyVersion: UI_CRAFT_REPORT_VERSION,
+    ...artifact,
     profile: input.profile,
     status: "measured",
     verdict: "pass",

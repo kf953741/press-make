@@ -748,13 +748,30 @@ export async function persistViewportQualityFrames(
     run.uiCraftViewports = run.uiCraftViewports.map(input => {
       const matching = references.filter((frame) => input.phase === "menu" ? frame.role.startsWith("title") : !frame.role.startsWith("title"));
       const screenshotRef = ref(input.screenshotSha256Hex);
+      const titleRef = ref(input.titleOcclusion?.screenshotSha256Hex) ?? screenshotRef;
+      const beforeHitRef = ref(input.fighterHudTrace?.beforeHit.screenshotSha256Hex);
+      const holdRef = ref(input.fighterHudTrace?.holdFrame.screenshotSha256Hex);
+      const settledRef = ref(input.fighterHudTrace?.settledFrame.screenshotSha256Hex);
+      const timerRef = ref(input.roundTimer?.screenshotSha256Hex) ?? screenshotRef;
+      const portraitHeightRef = ref(input.portraitFighterHeight?.screenshotSha256Hex) ?? screenshotRef;
+      const hintRef = ref(input.firstActionHint?.screenshotSha256Hex) ?? screenshotRef;
       return {
         ...input, frames: matching,
         ...(screenshotRef ? { screenshotRef } : {}),
-        ...(input.titleOcclusion && screenshotRef ? { titleOcclusion: { ...input.titleOcclusion, screenshotRef } } : {}),
-        ...(input.fighterHudTrace && screenshotRef ? { fighterHudTrace: {
-          ...input.fighterHudTrace, holdFrame: { ...input.fighterHudTrace.holdFrame, screenshotRef },
+        ...(input.titleOcclusion && titleRef ? { titleOcclusion: { ...input.titleOcclusion, screenshotRef: titleRef } } : {}),
+        ...(input.fighterHudTrace ? { fighterHudTrace: {
+          ...input.fighterHudTrace,
+          beforeHit: { ...input.fighterHudTrace.beforeHit, ...(beforeHitRef ? { screenshotRef: beforeHitRef } : {}) },
+          holdFrame: { ...input.fighterHudTrace.holdFrame, ...(holdRef ? { screenshotRef: holdRef } : {}) },
+          settledFrame: { ...input.fighterHudTrace.settledFrame, ...(settledRef ? { screenshotRef: settledRef } : {}) },
         } } : {}),
+        ...(input.roundTimer && timerRef ? { roundTimer: { ...input.roundTimer, screenshotRef: timerRef } } : {}),
+        ...(input.portraitFighterHeight && portraitHeightRef ? { portraitFighterHeight: { ...input.portraitFighterHeight, screenshotRef: portraitHeightRef } } : {}),
+        ...(input.firstActionHint && hintRef ? { firstActionHint: { ...input.firstActionHint, screenshotRef: hintRef } } : {}),
+        ...(input.actorRigDiagnostics ? { actorRigDiagnostics: input.actorRigDiagnostics.map((actor) => {
+          const actorRef = ref(actor.screenshotSha256Hex);
+          return actorRef ? { ...actor, screenshotRef: actorRef } : actor;
+        }) } : {}),
       };
     });
   }
