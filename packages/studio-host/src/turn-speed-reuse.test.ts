@@ -605,15 +605,17 @@ async function createFighting3ViewportCandidateFixture(opts?: {
     const titleFrame = await writeTrackedPng(`frames/ui-craft-${vp.id}-title.png`);
     const titleWorldFrame = await writeTrackedPng(`frames/ui-craft-${vp.id}-title-world.png`);
     const beforeHitFrame = await writeTrackedPng(`frames/ui-craft-${vp.id}-before-hit.png`);
+    const noTimerFrame = vp.id === "desktop" ? await writeTrackedPng(`frames/ui-craft-${vp.id}-before-hit-no-timer.png`) : undefined;
     const holdFrame = await writeTrackedPng(`frames/ui-craft-${vp.id}-hold.png`);
     const settledFrame = await writeTrackedPng(`frames/ui-craft-${vp.id}-settled.png`);
 
     const menuFrames: UiCraftFrame[] = [
-      { role: "title", path: titleFrame.storedRel, sha256Hex: titleFrame.sha256, tick: 5, seed, sceneId: startSceneId },
-      { role: "title-world", path: titleWorldFrame.storedRel, sha256Hex: titleWorldFrame.sha256, tick: 5, seed, sceneId: startSceneId },
+      { role: "title", path: titleFrame.storedRel, sha256Hex: titleFrame.sha256, tick: 18, seed, sceneId: startSceneId },
+      { role: "title-world", path: titleWorldFrame.storedRel, sha256Hex: titleWorldFrame.sha256, tick: 18, seed, sceneId: startSceneId },
     ];
     const playingFrames: UiCraftFrame[] = [
       { role: "before-hit", path: beforeHitFrame.storedRel, sha256Hex: beforeHitFrame.sha256, tick: 18, seed, sceneId: startSceneId },
+      ...(noTimerFrame ? [{ role: "before-hit-no-timer" as const, path: noTimerFrame.storedRel, sha256Hex: noTimerFrame.sha256, tick: 18, seed, sceneId: startSceneId }] : []),
       { role: "hold", path: holdFrame.storedRel, sha256Hex: holdFrame.sha256, tick: 27, seed, sceneId: startSceneId },
       { role: "settled", path: settledFrame.storedRel, sha256Hex: settledFrame.sha256, tick: 44, seed, sceneId: startSceneId },
     ];
@@ -644,6 +646,7 @@ async function createFighting3ViewportCandidateFixture(opts?: {
               status: "pass",
               measuredValue: 0.4,
               threshold: 19.2,
+              contentWidthCss: 1280,
               tick: 18,
               screenshotRef: beforeHitFrame.storedRel,
               screenshotSha256Hex: beforeHitFrame.sha256,
@@ -927,10 +930,10 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
         }
       }
 
-      // 3 viewports × 5 ui-craft frames = 15 frames (+ 4 v2 measurements) in top.uiCraft & va.uiCraft + contactSheets + visual + layout + finding + trace
+      // Five standard frames per viewport plus the desktop timer paint comparison.
       const uiCraftFrameCount = relocated!.uiCraft!.viewports.reduce((n, vp) => n + (vp.frames?.length ?? 0), 0);
-      expect(uiCraftFrameCount).toBe(15);
-      expect(allRecordedRefs).toHaveLength(59);
+      expect(uiCraftFrameCount).toBe(16);
+      expect(allRecordedRefs).toHaveLength(61);
 
       const verifiedPaths = new Set<string>();
       for (const ref of allRecordedRefs) {
@@ -1438,6 +1441,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
             const title = await writePng(`frames/ui-craft-${vp.id}-title.png`);
             const world = await writePng(`frames/ui-craft-${vp.id}-title-world.png`);
             const before = await writePng(`frames/ui-craft-${vp.id}-before-hit.png`);
+            const noTimer = vp.id === "desktop" ? await writePng(`frames/ui-craft-${vp.id}-before-hit-no-timer.png`) : undefined;
             const hold = await writePng(`frames/ui-craft-${vp.id}-hold.png`);
             const settled = await writePng(`frames/ui-craft-${vp.id}-settled.png`);
             const landscapeOverlap = failLandscape && vp.id === "mobile-landscape";
@@ -1460,7 +1464,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
             topFindings.push(...vpFindings);
             const measurements: UiCraftMeasurement[] =
               vp.id === "desktop"
-                ? [{ id: "desktop_round_timer_center", status: "pass", measuredValue: 0, threshold: 19.2, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex }]
+                ? [{ id: "desktop_round_timer_center", status: "pass", measuredValue: 0, threshold: 19.2, contentWidthCss: 1280, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex }]
                 : vp.id === "mobile"
                   ? [
                       { id: "mobile_portrait_fighter_height", status: "pass", actorId: "hero", measuredValue: 0.25, threshold: 0.2, tick: 12, screenshotRef: before.path, screenshotSha256Hex: before.sha256Hex },
@@ -1484,8 +1488,8 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
                 status: "measured",
                 findings: [],
                 frames: [
-                  { role: "title", path: title.path, sha256Hex: title.sha256Hex, tick: 2, seed: params.seed, sceneId: params.startSceneId },
-                  { role: "title-world", path: world.path, sha256Hex: world.sha256Hex, tick: 2, seed: params.seed, sceneId: params.startSceneId },
+                  { role: "title", path: title.path, sha256Hex: title.sha256Hex, tick: 12, seed: params.seed, sceneId: params.startSceneId },
+                  { role: "title-world", path: world.path, sha256Hex: world.sha256Hex, tick: 12, seed: params.seed, sceneId: params.startSceneId },
                 ],
               },
               {
@@ -1495,6 +1499,7 @@ describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fa
                 findings: vpFindings,
                 frames: [
                   { role: "before-hit", path: before.path, sha256Hex: before.sha256Hex, tick: 12, seed: params.seed, sceneId: params.startSceneId },
+                  ...(noTimer ? [{ role: "before-hit-no-timer" as const, path: noTimer.path, sha256Hex: noTimer.sha256Hex, tick: 12, seed: params.seed, sceneId: params.startSceneId }] : []),
                   { role: "hold", path: hold.path, sha256Hex: hold.sha256Hex, tick: 20, seed: params.seed, sceneId: params.startSceneId },
                   { role: "settled", path: settled.path, sha256Hex: settled.sha256Hex, tick: 36, seed: params.seed, sceneId: params.startSceneId },
                 ],

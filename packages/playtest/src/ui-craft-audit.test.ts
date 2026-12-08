@@ -695,6 +695,7 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
       if (x >= 60 && x <= 68 && y >= 2 && y <= 6) return [250, 240, 200, 255];
       return [24, 28, 42, 255];
     });
+    const flatPng = encodePng(128, 72, () => [24, 28, 42, 255]);
     const centeredTimer = evaluateDesktopRoundTimer(
       {
         viewportId: "desktop",
@@ -713,6 +714,7 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
         tick: 12,
         screenshotRef: frameRef,
         pngBytes: timerPng,
+        timerContentHiddenPng: flatPng,
         cssSize: [1280, 720],
       },
       "blocking",
@@ -783,14 +785,14 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
         "blocking",
       ).findings[0]?.code,
     ).toBe("ROUND_TIMER_OFF_CENTER");
-    const flatPng = encodePng(128, 72, () => [24, 28, 42, 255]);
     expect(
       evaluateDesktopRoundTimer(
         {
           viewportId: "desktop",
           contentRectCss: [0, 0, 1280, 720],
           elements: [{ rectCss: [600, 20, 80, 36], clippedRectCss: [600, 20, 80, 36], visible: true, clipped: false, hasVisibleContent: true }],
-          pngBytes: flatPng,
+          pngBytes: timerPng,
+          timerContentHiddenPng: timerPng,
           cssSize: [1280, 720],
         },
         "blocking",
@@ -918,7 +920,7 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
 
     // Ambiguous corner overlap resolved by same-tick hide-hint pixel diff (identical pixels in ROI -> PASS; painted pixels -> FAIL)
     const noHintPng = encodePng(80, 80, () => [40, 50, 70, 255]);
-    const samePixelsHintPng = encodePng(80, 80, () => [40, 50, 70, 255]);
+    const clearHintPng = encodePng(80, 80, (x, y) => (x >= 51 && x <= 60 && y >= 20 && y <= 45 ? [245, 220, 140, 255] : [40, 50, 70, 255]));
     const paintedHintPng = encodePng(80, 80, (x, y) => (x >= 20 && x <= 50 && y >= 20 && y <= 50 ? [245, 220, 140, 255] : [40, 50, 70, 255]));
     const resolvedClearByPixelDiff = evaluateFirstActionHintOverlap(
       {
@@ -926,9 +928,9 @@ describe("Playtest Mobile Ergonomics Bug Fixes, Landscape Mobile & 5 Craft Redli
         contentRectCss: [0, 0, 80, 80],
         hintFound: true,
         hintVisible: true,
-        hintShapes: [{ kind: "background", target: "hint", rectCss: [20, 20, 30, 30], opacity: 0.9 }],
+        hintShapes: [{ kind: "background", target: "hint", rectCss: [20, 20, 42, 30], opacity: 0.9 }],
         focusRects: [{ actorId: "hero", rectCss: [15, 15, 35, 35] }],
-        compositedPng: samePixelsHintPng,
+        compositedPng: clearHintPng,
         hintHiddenPng: noHintPng,
         cssSize: [80, 80],
       },

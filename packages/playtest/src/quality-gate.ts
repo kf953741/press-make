@@ -744,34 +744,32 @@ export async function persistViewportQualityFrames(
       await writeFile(file, png, { signal });
       references.push({ ...frame, path: path.relative(evidenceBaseDir, file).split(path.sep).join("/") });
     }
-    const ref = (digest?: string) => references.find((item) => item.sha256Hex === digest)?.path;
+    function withFrameRef<T extends { tick?: number; screenshotSha256Hex?: string }>(
+      sample: T,
+      role: UiCraftFrame["role"],
+    ): T {
+      const frame = references.find((item) =>
+        item.role === role && item.sha256Hex === sample.screenshotSha256Hex && item.tick === sample.tick,
+      );
+      return frame ? { ...sample, screenshotRef: frame.path } : sample;
+    }
     run.uiCraftViewports = run.uiCraftViewports.map(input => {
-      const matching = references.filter((frame) => input.phase === "menu" ? frame.role.startsWith("title") : !frame.role.startsWith("title"));
-      const screenshotRef = ref(input.screenshotSha256Hex);
-      const titleRef = ref(input.titleOcclusion?.screenshotSha256Hex) ?? screenshotRef;
-      const beforeHitRef = ref(input.fighterHudTrace?.beforeHit.screenshotSha256Hex);
-      const holdRef = ref(input.fighterHudTrace?.holdFrame.screenshotSha256Hex);
-      const settledRef = ref(input.fighterHudTrace?.settledFrame.screenshotSha256Hex);
-      const timerRef = ref(input.roundTimer?.screenshotSha256Hex) ?? screenshotRef;
-      const portraitHeightRef = ref(input.portraitFighterHeight?.screenshotSha256Hex) ?? screenshotRef;
-      const hintRef = ref(input.firstActionHint?.screenshotSha256Hex) ?? screenshotRef;
+      const title = input.phase === "menu";
+      const matching = references.filter((frame) => title === frame.role.startsWith("title"));
       return {
-        ...input, frames: matching,
-        ...(screenshotRef ? { screenshotRef } : {}),
-        ...(input.titleOcclusion && titleRef ? { titleOcclusion: { ...input.titleOcclusion, screenshotRef: titleRef } } : {}),
+        ...withFrameRef(input, title ? "title" : "before-hit"),
+        frames: matching,
+        ...(input.titleOcclusion ? { titleOcclusion: withFrameRef(input.titleOcclusion, "title") } : {}),
         ...(input.fighterHudTrace ? { fighterHudTrace: {
           ...input.fighterHudTrace,
-          beforeHit: { ...input.fighterHudTrace.beforeHit, ...(beforeHitRef ? { screenshotRef: beforeHitRef } : {}) },
-          holdFrame: { ...input.fighterHudTrace.holdFrame, ...(holdRef ? { screenshotRef: holdRef } : {}) },
-          settledFrame: { ...input.fighterHudTrace.settledFrame, ...(settledRef ? { screenshotRef: settledRef } : {}) },
+          beforeHit: withFrameRef(input.fighterHudTrace.beforeHit, "before-hit"),
+          holdFrame: withFrameRef(input.fighterHudTrace.holdFrame, "hold"),
+          settledFrame: withFrameRef(input.fighterHudTrace.settledFrame, "settled"),
         } } : {}),
-        ...(input.roundTimer && timerRef ? { roundTimer: { ...input.roundTimer, screenshotRef: timerRef } } : {}),
-        ...(input.portraitFighterHeight && portraitHeightRef ? { portraitFighterHeight: { ...input.portraitFighterHeight, screenshotRef: portraitHeightRef } } : {}),
-        ...(input.firstActionHint && hintRef ? { firstActionHint: { ...input.firstActionHint, screenshotRef: hintRef } } : {}),
-        ...(input.actorRigDiagnostics ? { actorRigDiagnostics: input.actorRigDiagnostics.map((actor) => {
-          const actorRef = ref(actor.screenshotSha256Hex);
-          return actorRef ? { ...actor, screenshotRef: actorRef } : actor;
-        }) } : {}),
+        ...(input.roundTimer ? { roundTimer: withFrameRef(input.roundTimer, "before-hit") } : {}),
+        ...(input.portraitFighterHeight ? { portraitFighterHeight: withFrameRef(input.portraitFighterHeight, "before-hit") } : {}),
+        ...(input.firstActionHint ? { firstActionHint: withFrameRef(input.firstActionHint, "before-hit") } : {}),
+        ...(input.actorRigDiagnostics ? { actorRigDiagnostics: input.actorRigDiagnostics.map((actor) => withFrameRef(actor, "hold")) } : {}),
       };
     });
   }

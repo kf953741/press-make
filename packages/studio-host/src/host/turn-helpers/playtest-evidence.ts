@@ -521,6 +521,7 @@ export async function relocateVerifiedPlaytestEvidence(
         seed: cached.seed,
         startSceneId: cached.startSceneId,
         requireV2Measurements: true,
+        ...(activeProfile ? { profile: activeProfile } : {}),
       })) return null;
     }
 
@@ -674,7 +675,7 @@ export async function playtestCandidateWorkspaceOp(
     });
     const gate = evaluatePromotionGate(evidence, profile, {
       artifactDigestHex: built.artifactDigestHex,
-      testSuiteVersion: runner.suiteVersion,
+      testSuiteVersion: policy.expectedSuiteVersion,
       seed: usedSeed,
       startSceneId: usedSceneId,
     });

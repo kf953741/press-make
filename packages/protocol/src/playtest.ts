@@ -110,6 +110,11 @@ export const MobileControlProfileSchema = z.object({
 export type MobileControlProfile = z.infer<typeof MobileControlProfileSchema>;
 
 export const UI_CRAFT_REPORT_VERSION = "ui-craft-v2" as const;
+export const MIN_PORTRAIT_FIGHTER_HEIGHT_RATIO = 0.2;
+
+export function desktopRoundTimerToleranceCss(contentWidthCss: number): number {
+  return Math.max(2, contentWidthCss * 0.015);
+}
 
 export const UiCraftProfileSchema = z.enum(["fighting-ui-v1", "advisory"]);
 export type UiCraftProfile = z.infer<typeof UiCraftProfileSchema>;
@@ -141,7 +146,8 @@ export const UiCraftMeasurementSchema = z.object({
   status: UiCraftMeasurementStatusSchema,
   measuredValue: z.number().finite().optional(),
   threshold: z.number().finite().optional(),
-  actorId: z.string().min(1).max(80).optional(),
+  contentWidthCss: z.number().finite().positive().optional(),
+  actorId: z.string().min(1).max(120).optional(),
   tick: SafeNonNegativeIntSchema.optional(),
   screenshotRef: z.string().min(1).max(200).optional(),
   screenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
@@ -177,7 +183,7 @@ export const UiCraftFindingSchema = z.object({
 export type UiCraftFinding = z.infer<typeof UiCraftFindingSchema>;
 
 export const UiCraftFrameSchema = z.object({
-  role: z.enum(["title", "title-world", "before-hit", "before-hit-no-hint", "hold", "settled"]),
+  role: z.enum(["title", "title-world", "before-hit", "before-hit-no-timer", "before-hit-no-hint", "hold", "settled"]),
   path: z.string().min(1).max(200),
   sha256Hex: z.string().refine(isValidSha256Hex),
   tick: SafeNonNegativeIntSchema,
@@ -299,7 +305,12 @@ export function collectUiCraftFindings(report: UiCraftReport | undefined): UiCra
 export function hasCompleteFightingUiCraftFrames(
   uiCraft: UiCraftReport | undefined,
   requiredViewportIds: readonly ViewportId[],
-  expected: { seed: number; startSceneId: string; requireV2Measurements?: boolean },
+  expected: {
+    seed: number;
+    startSceneId: string;
+    requireV2Measurements?: boolean;
+    profile?: Partial<Pick<PlaytestProfile, "viewports" | "fighterUiEvidence">>;
+  },
 ): boolean {
   if (!uiCraft || requiredViewportIds.length === 0) return false;
   const requireV2 = expected.requireV2Measurements === true;
@@ -309,34 +320,43 @@ export function hasCompleteFightingUiCraftFrames(
   const frameMatchesRun = (frame: UiCraftFrame) =>
     frame.seed === expected.seed && frame.sceneId === expected.startSceneId;
   return requiredViewportIds.every((id) => {
-    const title = uiCraft.viewports.find(
-      (report) => report.viewportId === id && report.phase === "menu" && report.status === "measured",
+    const menus = uiCraft.viewports.filter(
+      (report) => report.viewportId === id && report.phase === "menu",
     );
-    const playing = uiCraft.viewports.find(
-      (report) => report.viewportId === id && report.phase === "playing" && report.status === "measured",
+    const playingReports = uiCraft.viewports.filter(
+      (report) => report.viewportId === id && report.phase === "playing",
     );
-    const frameFor = (report: UiCraftViewportReport | undefined, role: UiCraftFrame["role"]) =>
-      report?.frames?.find((frame) => frame.role === role && frameMatchesRun(frame));
-    const menu = frameFor(title, "title");
-    const world = frameFor(title, "title-world");
-    const before = frameFor(playing, "before-hit");
-    const noHint = playing?.frames?.find((frame) => frame.role === "before-hit-no-hint");
-    const hold = frameFor(playing, "hold");
-    const settled = frameFor(playing, "settled");
+    const title = menus[0];
+    const playing = playingReports[0];
+    if (menus.length !== 1 || playingReports.length !== 1 ||
+        title?.status !== "measured" || playing?.status !== "measured") return false;
+
+    const menuFrames = title.frames ?? [];
+    const playingFrames = playing.frames ?? [];
+    const menu = menuFrames.find((frame) => frame.role === "title");
+    const world = menuFrames.find((frame) => frame.role === "title-world");
+    const before = playingFrames.find((frame) => frame.role === "before-hit");
+    const noTimer = playingFrames.find((frame) => frame.role === "before-hit-no-timer");
+    const noHint = playingFrames.find((frame) => frame.role === "before-hit-no-hint");
+    const hold = playingFrames.find((frame) => frame.role === "hold");
+    const settled = playingFrames.find((frame) => frame.role === "settled");
     if (
       !menu || !world || !before || !hold || !settled ||
       menu.tick !== world.tick || before.tick >= hold.tick || hold.tick >= settled.tick
     ) return false;
-    if (noHint && (!frameMatchesRun(noHint) || noHint.tick !== before.tick)) return false;
-    const allFrames = noHint ? [menu, world, before, noHint, hold, settled] : [menu, world, before, hold, settled];
+    if (menuFrames.length !== 2 || playingFrames.length !== 3 + Number(!!noTimer) + Number(!!noHint)) return false;
+    if (noHint && (id === "desktop" || noHint.tick !== before.tick)) return false;
+    if (noTimer && (id !== "desktop" || noTimer.tick !== before.tick || noTimer.sha256Hex === before.sha256Hex)) return false;
+    if (checkMeasurements && (before.tick !== menu.tick || (id === "desktop" && !noTimer))) return false;
+    const allFrames = [...menuFrames, ...playingFrames];
     const uniqueFramesOk = allFrames.every((frame) => {
-      if (framePaths.has(frame.path)) return false;
+      if (!frameMatchesRun(frame) || framePaths.has(frame.path)) return false;
       framePaths.add(frame.path);
       return true;
     });
     if (!uniqueFramesOk) return false;
     if (!checkMeasurements) return true;
-    const measurements = playing?.measurements ?? [];
+    const measurements = playing.measurements ?? [];
     const requiredIds = requiredFightingUiCraftMeasurementsForViewport(id);
     return requiredIds.every((reqId) => {
       const matches = measurements.filter((m) => m.id === reqId);
@@ -347,16 +367,21 @@ export function hasCompleteFightingUiCraftFrames(
         return false;
       }
       if (reqId === "desktop_round_timer_center") {
-        if (typeof m.measuredValue !== "number" || typeof m.threshold !== "number" || m.measuredValue > m.threshold) {
-          return false;
-        }
+        const viewportWidth = expected.profile?.viewports?.find((viewport) => viewport.id === id)?.width;
+        const contentWidth = m.contentWidthCss;
+        if (contentWidth === undefined || contentWidth < 32 ||
+            (viewportWidth !== undefined && contentWidth > viewportWidth)) return false;
+        const tolerance = Number(desktopRoundTimerToleranceCss(contentWidth).toFixed(2));
+        return m.threshold === tolerance && m.measuredValue !== undefined &&
+          m.measuredValue >= 0 && m.measuredValue <= tolerance;
       }
       if (reqId === "mobile_portrait_fighter_height") {
-        if (!m.actorId || typeof m.measuredValue !== "number" || m.measuredValue < 0.2) {
-          return false;
-        }
+        const fighters = expected.profile?.fighterUiEvidence?.fighterIds;
+        return Boolean(m.actorId && (!fighters || fighters.includes(m.actorId))) &&
+          m.threshold === MIN_PORTRAIT_FIGHTER_HEIGHT_RATIO && m.measuredValue !== undefined &&
+          m.measuredValue >= MIN_PORTRAIT_FIGHTER_HEIGHT_RATIO && m.measuredValue <= 1;
       }
-      return true;
+      return m.measuredValue === 0 && m.threshold === 0;
     });
   });
 }
@@ -1193,7 +1218,7 @@ export function evaluatePromotionGate(
     const measuredViewports = hasCompleteFightingUiCraftFrames(
       uiCraft ?? undefined,
       profile.viewports.map((vp) => vp.id),
-      { seed: expected.seed, startSceneId: expected.startSceneId, requireV2Measurements: true },
+      { seed: expected.seed, startSceneId: expected.startSceneId, requireV2Measurements: true, profile },
     );
     if (uiCraft === null) {
       reasons.push("游戏界面未核验: conflicting top-level uiCraft and visualAssessment.uiCraft reports");

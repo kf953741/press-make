@@ -1569,6 +1569,7 @@ export function registerDesktopIpc(params: {
         new AbortController().signal,
         ...mediaWait(waitSeconds),
       );
+      currentSessionFor({ projectId: req.projectId, projectSessionId });
       return await serializeModel3d(result, assetProfile);
     });
   });
@@ -1588,6 +1589,7 @@ export function registerDesktopIpc(params: {
         ...mediaWait(req.waitSeconds),
       );
       if (result.kind !== "model3d") return result;
+      currentSessionFor(req);
       // Journal-persisted collectionOptions ALWAYS take precedence over legacy/compat IPC args.
       const resolvedProfile = result.collectionOptions?.assetProfile ?? req.assetProfile;
       return {

@@ -56,6 +56,7 @@ function makeDefaultV2Measurements(
         status: "pass",
         measuredValue: 0.5,
         threshold: 19.2,
+        contentWidthCss: 1280,
         tick: beforeFrame.tick,
         screenshotRef: beforeFrame.path,
         screenshotSha256Hex: beforeFrame.sha256Hex,
@@ -124,11 +125,14 @@ function makeCompleteUiCraftReport(
       { role: "title" as const, path: `evidence/frames/ui-craft-${viewportId}-title.png`, sha256Hex: HASH(base), tick: 4, seed: 42, sceneId: "arena" },
       { role: "title-world" as const, path: `evidence/frames/ui-craft-${viewportId}-title-world.png`, sha256Hex: HASH(base + 1), tick: 4, seed: 42, sceneId: "arena" },
     ].filter((f) => !(overrides?.omitRole?.viewportId === viewportId && overrides.omitRole.role === f.role));
-    const beforeFrame = { role: "before-hit" as const, path: `evidence/frames/ui-craft-${viewportId}-before-hit.png`, sha256Hex: HASH(base + 2), tick: 20, seed: 42, sceneId: "arena" };
+    const beforeFrame = { role: "before-hit" as const, path: `evidence/frames/ui-craft-${viewportId}-before-hit.png`, sha256Hex: HASH(base + 2), tick: 4, seed: 42, sceneId: "arena" };
     const playingFrames = [
       beforeFrame,
+      ...(viewportId === "desktop" && policyVersion === UI_CRAFT_REPORT_VERSION
+        ? [{ ...beforeFrame, role: "before-hit-no-timer" as const, path: `evidence/frames/ui-craft-${viewportId}-before-hit-no-timer.png`, sha256Hex: HASH(base + 5) }]
+        : []),
       ...(overrides?.includeNoHintFrame === viewportId
-        ? [{ role: "before-hit-no-hint" as const, path: `evidence/frames/ui-craft-${viewportId}-before-hit-no-hint.png`, sha256Hex: HASH(base + 5), tick: 20, seed: 42, sceneId: "arena" }]
+        ? [{ ...beforeFrame, role: "before-hit-no-hint" as const, path: `evidence/frames/ui-craft-${viewportId}-before-hit-no-hint.png`, sha256Hex: HASH(base + 5) }]
         : []),
       { role: "hold" as const, path: `evidence/frames/ui-craft-${viewportId}-hold.png`, sha256Hex: HASH(base + 3), tick: 28, seed: 42, sceneId: "arena" },
       { role: "settled" as const, path: `evidence/frames/ui-craft-${viewportId}-settled.png`, sha256Hex: HASH(base + 4), tick: 45, seed: 42, sceneId: "arena" },
@@ -467,7 +471,7 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
             actorId: "hero",
             measuredValue: 0.14,
             threshold: 0.2,
-            tick: 20,
+            tick: 4,
             screenshotRef: "evidence/frames/ui-craft-mobile-before-hit.png",
             screenshotSha256Hex: HASH(8),
           },
@@ -476,7 +480,7 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
             status: "pass",
             measuredValue: 0,
             threshold: 0,
-            tick: 20,
+            tick: 4,
             screenshotRef: "evidence/frames/ui-craft-mobile-before-hit.png",
             screenshotSha256Hex: HASH(8),
           },
@@ -493,6 +497,17 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       promotable: true,
       reasons: [],
     });
+    const invalidReports: Array<(report: UiCraftReport) => void> = [
+      (report) => { report.viewports[1]!.frames = report.viewports[1]!.frames!.filter((f) => f.role !== "before-hit-no-timer"); },
+      (report) => { report.viewports[1]!.measurements![0]!.threshold = 128; },
+      (report) => { report.viewports[3]!.measurements![1]!.measuredValue = 5; },
+      (report) => { report.viewports[3]!.frames!.find((f) => f.role === "before-hit")!.tick++; },
+    ];
+    for (const invalidate of invalidReports) {
+      const corrupt = structuredClone(withNoHint);
+      invalidate(corrupt);
+      expect(evaluatePromotionGate(makeBaseEvidence(profile, { uiCraft: corrupt }), profile, expected).promotable).toBe(false);
+    }
 
     // 5. Fast-smoke promotion is STRICTLY FORBIDDEN on fighting-ui-v1 profiles even when allowFastTrackSmoke=true
     const smokeEv = PlaytestEvidenceSchema.parse({

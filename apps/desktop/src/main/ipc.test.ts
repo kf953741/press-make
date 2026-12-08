@@ -28,6 +28,19 @@ const getAppPathMock = vi.hoisted(() => vi.fn());
 const showOpenDialogMock = vi.hoisted(() => vi.fn());
 const showSaveDialogMock = vi.hoisted(() => vi.fn());
 const writeClipboardMock = vi.hoisted(() => vi.fn());
+const glbInspection = vi.hoisted(() => ({ beforeNext: undefined as (() => Promise<void>) | undefined }));
+vi.mock("@pressmake/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@pressmake/core")>();
+  return {
+    ...actual,
+    assessGlbRuntimeIntakeAsync: async (...args: Parameters<typeof actual.assessGlbRuntimeIntakeAsync>) => {
+      const before = glbInspection.beforeNext;
+      glbInspection.beforeNext = undefined;
+      if (before) await before();
+      return actual.assessGlbRuntimeIntakeAsync(...args);
+    },
+  };
+});
 vi.mock("@pressmake/engine-godot-4", async (importOriginal) => ({
   ...await importOriginal<typeof import("@pressmake/engine-godot-4")>(),
   launchGodotEditor: launchGodotEditorMock,
@@ -3145,11 +3158,9 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
     bytes: new Uint8Array(glbBytes),
     mediaType: "model/gltf-binary" as const,
   };
-  let mode: "journal-static" | "legacy-no-options" | "switch-during-resume" = "journal-static";
-  let resumeStarted!: () => void;
-  const resumeStartedPromise = new Promise<void>((r) => { resumeStarted = r; });
-  let releaseResume!: () => void;
-  const resumeGate = new Promise<void>((r) => { releaseResume = r; });
+  let mode: "journal-static" | "legacy-no-options" | "switch-during-serialization" = "journal-static";
+  const inspectionStarted = gate();
+  const finishInspection = gate();
 
   const resumeMediaOperation = vi.fn(async () => {
     if (mode === "journal-static") {
@@ -3168,8 +3179,6 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
         collectionOptions: null,
       };
     }
-    resumeStarted();
-    await resumeGate;
     return {
       kind: "model3d" as const,
       operationId: "op-3d-switch",
@@ -3178,10 +3187,14 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
     };
   });
 
+  const previewOrigin = "http://127.0.0.1:39691";
   const call = vi.fn(async (method: string, req?: unknown) => {
     if (method === "openProject") {
       const workspaceDir = (req as { projectDir: string }).projectDir;
       return { workspaceDir, project: { projectId }, projectSessionId: workspaceDir === firstDir ? firstSession : secondSession };
+    }
+    if (method === "startPreview") {
+      return { projectSessionId: firstSession, revision: 1, origin: previewOrigin, baseUrl: previewOrigin + "/" };
     }
     return {};
   });
@@ -3201,6 +3214,8 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
 
   try {
     await invoke(IPC_CHANNELS.openProject, { projectDir: firstDir });
+    await invoke(IPC_CHANNELS.startPreview, { projectId, projectSessionId: firstSession, revision: 1 });
+    expect(controller.getActivePreviewOrigin()).toBe(previewOrigin);
 
     // 1. Journal collectionOptions.assetProfile ("static") MUST override conflicting req.assetProfile ("animated-humanoid")!
     mode = "journal-static";
@@ -3230,9 +3245,15 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
     expect(fromLegacyCompat.result.readiness?.profile).toBe("animated-humanoid");
     expect(fromLegacyCompat.result.readiness?.status).toBe("source-only");
     expect(fromLegacyCompat.result.readiness?.issues).toContain("missing-humanoid-rig");
+    expect(controller.getActivePreviewOrigin()).toBe(previewOrigin);
+    expect(call.mock.calls.filter(([method]) => method === "startPreview")).toHaveLength(1);
 
-    // 3. Project switch while resume/serialization is in flight MUST reject via withActiveSession (never delivers stale GLB!)
-    mode = "switch-during-resume";
+    // Resolve the provider receipt first, then switch while GLB inspection is pending.
+    mode = "switch-during-serialization";
+    glbInspection.beforeNext = async () => {
+      inspectionStarted.release();
+      await finishInspection.promise;
+    };
     const inFlight = invoke(IPC_CHANNELS.resumeMediaOperation, {
       projectId,
       projectSessionId: firstSession,
@@ -3240,12 +3261,13 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
       operationId: "op-3d-switch",
       waitSeconds: 0,
     });
-    await resumeStartedPromise;
+    await inspectionStarted.promise;
     await invoke(IPC_CHANNELS.openProject, { projectDir: secondDir });
-    releaseResume();
+    finishInspection.release();
     await expect(inFlight).rejects.toThrow(/Project session has changed/);
   } finally {
-    releaseResume();
+    glbInspection.beforeNext = undefined;
+    finishInspection.release();
     controller.dispose();
     await rm(root, { recursive: true, force: true });
   }

@@ -1,5 +1,7 @@
 import {
+  MIN_PORTRAIT_FIGHTER_HEIGHT_RATIO,
   UI_CRAFT_REPORT_VERSION,
+  desktopRoundTimerToleranceCss,
   type UiCraftFinding,
   type UiCraftFrame,
   type UiCraftMeasurement,
@@ -14,13 +16,16 @@ import { computeRectUnionArea, type CssRectTuple } from "./ui-layout-audit.js";
 
 /**
  * Deterministic Aesthetic & Rig Craft Redline Auditor (Item 67):
- * Evaluates 5 verifiable, non-subjective craft checks for opt-in `fighting-ui-v1`
+ * Evaluates deterministic craft checks for opt-in `fighting-ui-v1`
  * (and non-blocking `advisory` mode for other HUDs):
  *   1. `GAME_CONTROL_EMOJI`
  *   2. `GENERIC_PRIMARY_CHROME`
  *   3. `TITLE_FIGHTER_OCCLUSION` (> 35% opaque overlay over visible fighter)
  *   4. `FIGHTER_HUD_RESPONSE_MISSING` (opposing HP + real contrasting delayed drain trail in DOM + pixels)
  *   5. `HUMANOID_ACTION_UNRIGGED` (moving static statue / `procedural-root` on required humanoid actor)
+ *   6. `ROUND_TIMER_OFF_CENTER` (painted desktop timer centered over gameplay content)
+ *   7. `PORTRAIT_FIGHTER_TOO_SMALL` (visible bound fighter bodies are at least 20% of portrait content height)
+ *   8. `FIRST_ACTION_HINT_OVERLAPS_FOCUS` (early touch hint clears fighter bodies)
  */
 
 export interface UiCraftTextSample {
@@ -133,14 +138,16 @@ export interface UiCraftRoundTimerInput {
   readonly screenshotRef?: string;
   readonly screenshotSha256Hex?: string;
   readonly pngBytes?: Buffer;
+  readonly timerContentHiddenPng?: Buffer;
   readonly cssSize?: readonly [number, number];
 }
 
 export interface UiCraftFighterBodySample {
   readonly actorId: string;
   readonly clippedBodyRectCss: CssRectTuple | null;
-  readonly source: "skinned-body" | "canvas-2d-body" | "missing";
+  readonly source: "skinned-body" | "missing";
   readonly visible: boolean;
+  readonly paintedRowsCss?: readonly CssRectTuple[];
   readonly excludedMeshCount?: number;
 }
 
@@ -763,7 +770,7 @@ export function evaluateDesktopRoundTimer(
     };
   }
   const contentCenterX = cx + cw / 2;
-  const tolerancePx = Math.max(2, cw * 0.015);
+  const tolerancePx = desktopRoundTimerToleranceCss(cw);
   const roundedTol = Number(tolerancePx.toFixed(2));
   const fail = (message: string, measuredValue?: number) => ({
     measurement: {
@@ -790,17 +797,16 @@ export function evaluateDesktopRoundTimer(
     ],
   });
 
-  const visibleTimers = input.elements.filter((el) => el.visible && (el.opacity ?? 1) > 0.05);
-  if (visibleTimers.length === 0) {
-    return fail('Desktop playing round timer [data-pm-hud="round-timer"] is hidden or absent.');
-  }
-  if (visibleTimers.length > 1) {
+  if (input.elements.length > 1) {
     return fail(
-      `Desktop playing has ${visibleTimers.length} visible [data-pm-hud="round-timer"] elements; expected a unique timer.`,
-      visibleTimers.length,
+      `Desktop playing has ${input.elements.length} [data-pm-hud="round-timer"] elements; expected a unique timer.`,
+      input.elements.length,
     );
   }
-  const timer = visibleTimers[0]!;
+  const timer = input.elements[0];
+  if (!timer?.visible || (timer.opacity ?? 1) <= 0.05) {
+    return fail('Desktop playing round timer [data-pm-hud="round-timer"] is hidden or absent.');
+  }
   if (!timer.hasVisibleContent) {
     return fail('Desktop round timer [data-pm-hud="round-timer"] is blank without visible text or graphic content.');
   }
@@ -809,23 +815,6 @@ export function evaluateDesktopRoundTimer(
     tx < cx - 1 || ty < cy - 1 || tx + tw > cx + cw + 1 || ty + th > cy + ch + 1;
   if (timer.clipped || outsideContent || tw < 4 || th < 4) {
     return fail('Desktop round timer [data-pm-hud="round-timer"] is clipped or extends outside the content rect.');
-  }
-  if (input.pngBytes && input.cssSize) {
-    const decoded = decodeVerifiedPng(input.pngBytes, input.screenshotSha256Hex);
-    if (!decoded) {
-      return {
-        measurement: {
-          id: "desktop_round_timer_center",
-          status: "missing",
-          ...meta,
-          detail: "Desktop round timer screenshot failed PNG or SHA-256 verification.",
-        },
-        findings: [],
-      };
-    }
-    if (!isRectVisiblyPainted(decoded, input.cssSize, timer.clippedRectCss)) {
-      return fail('Desktop round timer [data-pm-hud="round-timer"] did not paint visible pixels in the captured frame.');
-    }
   }
   const centerX = tx + tw / 2;
   const driftPx = Math.abs(centerX - contentCenterX);
@@ -837,12 +826,31 @@ export function evaluateDesktopRoundTimer(
       roundedDrift,
     );
   }
+  const pair = input.pngBytes && input.timerContentHiddenPng && input.cssSize &&
+    (!input.screenshotSha256Hex || sha256Hex(input.pngBytes) === input.screenshotSha256Hex)
+    ? matchingPngPair(input.pngBytes, input.timerContentHiddenPng)
+    : undefined;
+  if (!pair || !input.cssSize) {
+    return {
+      measurement: {
+        id: "desktop_round_timer_center",
+        status: "missing",
+        ...meta,
+        detail: "Missing same-tick screenshot pair for the desktop round timer paint check.",
+      },
+      findings: [],
+    };
+  }
+  if (countPaintedDiffPixelsInRect(pair, input.cssSize, timer.clippedRectCss) < 4) {
+    return fail('Desktop round timer [data-pm-hud="round-timer"] did not paint visible text or graphic pixels in the captured frame.');
+  }
   return {
     measurement: {
       id: "desktop_round_timer_center",
       status: "pass",
       measuredValue: roundedDrift,
       threshold: roundedTol,
+      contentWidthCss: cw,
       ...meta,
       detail: `Round timer centered at ${pct}% of content width (drift ${roundedDrift}px <= ${roundedTol}px).`,
     },
@@ -853,50 +861,33 @@ export function evaluateDesktopRoundTimer(
 function measureUnoccludedVerticalSpan(
   rectCss: CssRectTuple,
   opaqueOverlays: readonly UiCraftOverlaySurface[],
+  paintedRows?: readonly CssRectTuple[],
 ): number {
   const [fx, fy, fw, fh] = rectCss;
   if (fw < 2 || fh < 2) return 0;
   const steps = Math.max(24, Math.min(120, Math.round(fh)));
   const stepH = fh / steps;
-  let visibleRows = 0;
-  for (let s = 0; s < steps; s++) {
-    const sy = fy + (s + 0.5) * stepH;
-    const intervals: Array<[number, number]> = [];
-    for (const ov of opaqueOverlays) {
-      const [ox, oy, ow, oh] = ov.rectCss;
-      if (sy < oy || sy > oy + oh) continue;
-      const x0 = Math.max(fx, ox);
-      const x1 = Math.min(fx + fw, ox + ow);
-      if (x1 > x0) intervals.push([x0, x1]);
+  const rows = paintedRows ?? Array.from({ length: steps }, (_, i): CssRectTuple => [fx, fy + i * stepH, fw, stepH]);
+  let visibleHeight = 0;
+  for (const row of rows) {
+    const clipped = intersectRects(row, rectCss);
+    if (!clipped) continue;
+    const covered = opaqueOverlays.flatMap((overlay) => {
+      const intersection = intersectRects(overlay.rectCss, clipped);
+      return intersection ? [intersection] : [];
+    });
+    if (computeRectUnionArea(covered) < clipped[2] * clipped[3] * 0.7) {
+      visibleHeight += clipped[3];
     }
-    if (intervals.length === 0) {
-      visibleRows++;
-      continue;
-    }
-    intervals.sort((a, b) => a[0] - b[0]);
-    let covered = 0;
-    let curStart = intervals[0]![0];
-    let curEnd = intervals[0]![1];
-    for (let i = 1; i < intervals.length; i++) {
-      const [ns, ne] = intervals[i]!;
-      if (ns <= curEnd) curEnd = Math.max(curEnd, ne);
-      else {
-        covered += curEnd - curStart;
-        curStart = ns;
-        curEnd = ne;
-      }
-    }
-    covered += curEnd - curStart;
-    if (covered / fw < 0.7) visibleRows++;
   }
-  return (visibleRows / steps) * fh;
+  return visibleHeight;
 }
 
 export function evaluateMobilePortraitFighterHeight(
   input: UiCraftPortraitFighterHeightInput,
   severity: "blocking" | "advisory",
 ): { readonly measurement: UiCraftMeasurement; readonly findings: UiCraftFinding[] } {
-  const threshold = input.minHeightRatio ?? 0.2;
+  const threshold = input.minHeightRatio ?? MIN_PORTRAIT_FIGHTER_HEIGHT_RATIO;
   const meta = {
     ...(input.tick !== undefined ? { tick: input.tick } : {}),
     ...(input.screenshotRef ? { screenshotRef: input.screenshotRef } : {}),
@@ -955,9 +946,10 @@ export function evaluateMobilePortraitFighterHeight(
       if (!clipped || clipped[2] < 2 || clipped[3] < 2) {
         reason = "fighter body clipped outside content rect";
       } else {
-        const unoccludedHeight = measureUnoccludedVerticalSpan(clipped, opaqueOverlays);
+        const unoccludedHeight = measureUnoccludedVerticalSpan(clipped, opaqueOverlays, fighter.paintedRowsCss);
         const paintedOk =
-          !decoded || !input.cssSize || isRectVisiblyPainted(decoded, input.cssSize, clipped);
+          fighter.paintedRowsCss !== undefined || !decoded || !input.cssSize ||
+          isRectVisiblyPainted(decoded, input.cssSize, clipped);
         if (!paintedOk) {
           reason = "projected fighter body has no rendered contrast in frame";
         } else {
@@ -995,7 +987,7 @@ export function evaluateMobilePortraitFighterHeight(
     measurement: {
       id: "mobile_portrait_fighter_height",
       status: findings.length === 0 ? "pass" : "fail",
-      actorId: worst.actorId.slice(0, 80),
+      actorId: worst.actorId,
       measuredValue: worst.ratio,
       threshold,
       ...meta,
@@ -1130,7 +1122,7 @@ export function evaluateFirstActionHintOverlap(
     }
   }
 
-  if (overlaps.length === 0) {
+  if (overlaps.length === 0 && !input.compositedPng && !input.hintHiddenPng) {
     return {
       measurement: {
         id: "first_action_hint_non_overlap",
@@ -1186,6 +1178,17 @@ export function evaluateFirstActionHintOverlap(
       }
     }
     if (paintedOverlaps.length === 0) {
+      if (!paintedShapes.some(({ rect }) => countPaintedDiffPixelsInRect(pair, input.cssSize!, rect) >= 4)) {
+        return {
+          measurement: {
+            id: "first_action_hint_non_overlap",
+            status: "missing",
+            ...meta,
+            detail: "The early hint did not paint any visible pixels in its sampled bounds.",
+          },
+          findings: [],
+        };
+      }
       return {
         measurement: {
           id: "first_action_hint_non_overlap",
@@ -1431,6 +1434,9 @@ export const IN_PAGE_COLLECT_UI_CRAFT_FN = String.raw`(() => {
     if (component === undefined) return 1;
     return parseFloat(component) / (component.endsWith("%") ? 100 : 1);
   };
+  const sceneProbe = window.__PRESSMAKE_SCENE_PROBE__;
+  const probeEntry = typeof sceneProbe === "function" ? sceneProbe() : sceneProbe?.scene ? sceneProbe : sceneProbe?.active;
+  const gameplayCanvas = probeEntry?.renderer?.domElement ?? document.querySelector("canvas");
   const marker = "button, [role=button], [data-pm-control], [data-pm-action], [data-pressmake-start], [data-pressmake-restart], [data-pm-hud], svg text";
   const nodes = Array.from(document.querySelectorAll(marker)).slice(0, 200);
   for (const element of nodes) {
@@ -1485,7 +1491,8 @@ export const IN_PAGE_COLLECT_UI_CRAFT_FN = String.raw`(() => {
     });
   }
   for (const element of Array.from(document.querySelectorAll("body *")).slice(0, 500)) {
-    if (opaqueOverlays.length >= 64 || element.localName === "canvas" || !visible(element)) continue;
+    if (opaqueOverlays.length >= 64 || element.localName === "canvas" ||
+        (gameplayCanvas && element.contains(gameplayCanvas)) || !visible(element)) continue;
     const st = getStyle(element);
     let imageOpacity = st.backgroundImage === "none" ? 0 : 1;
     if (st.backgroundImage.includes("gradient(") && !st.backgroundImage.includes("url(")) {

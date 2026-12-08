@@ -4567,6 +4567,53 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     }
   });
 
+  it("preserves an explicit fighting binding through the first prompt's blank-project policy upgrade", () => {
+    const ledger = new LocalLedger(":memory:");
+    const project: ProjectMeta = {
+      projectId: "proj-fighting-blank",
+      name: "Blank arena",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-09T00:00:00.000Z",
+    };
+    const adapter = makeFakeEngine().playtestProfile(project);
+    const profile: PlaytestProfile = {
+      ...adapter,
+      engineId: project.engineId,
+      skeletonId: project.skeletonId,
+      viewports: [...adapter.viewports, MOBILE_PORTRAIT_VIEWPORT_PRESET],
+    };
+    const suite = "2.0.0";
+    const binding = { fighterIds: ["hero", "rival"] as const, defenderHudId: "p2", defenderHpMetric: "hp" };
+    const projectPatch = { lookPreset: "stylized-cel" as const };
+    try {
+      ledger.createProject(project);
+      const lease = ledger.acquireMaintenanceLease(project.projectId);
+      try {
+        const injected = { ...profile, ...projectPatch, uiCraftProfile: "fighting-ui-v1" as const, fighterUiEvidence: binding };
+        expect(() => ledger.registerProjectPolicy(project.projectId, injected, suite)).toThrow(PromotionGateError);
+        expect(() => ledger.bindInitialBlankProjectPolicy({
+          projectId: project.projectId, projectPatch, policy: { profile: injected, expectedSuiteVersion: suite }, lease,
+        })).toThrow(PromotionGateError);
+        ledger.registerProjectPolicy(project.projectId, profile, suite);
+        ledger.bindFightingUiCraftProfile({ projectId: project.projectId, binding, expectedRevision: 0, expectedCasVersion: 0, lease });
+        const nextProfile = { ...profile, ...projectPatch };
+        ledger.bindInitialBlankProjectPolicy({
+          projectId: project.projectId, projectPatch, policy: { profile: nextProfile, expectedSuiteVersion: suite }, lease,
+        });
+        expect(() => ledger.registerProjectPolicy(project.projectId, nextProfile, suite)).not.toThrow();
+        const trusted = ledger.getProjectPolicy(project.projectId);
+        expect(trusted?.profile).toMatchObject({ ...projectPatch, uiCraftProfile: "fighting-ui-v1", fighterUiEvidence: binding });
+        expect(trusted?.profile.viewports.map(({ id }) => id)).toEqual(["desktop", "mobile", "mobile-landscape"]);
+      } finally {
+        ledger.releaseMaintenanceLease(project.projectId, lease.leaseId);
+      }
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("Round 3 Lane C: bindFightingUiCraftProfile upgrades trusted policy one-way under lease/CAS, preserves history, accepts exact original adapter in registerProjectPolicy, and blocks smoke/tampered PNGs", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-r3c-fighting-bind-"));
     try {
@@ -4595,6 +4642,30 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         expect(ledger.getProjectPolicy(meta.projectId)?.profile.uiCraftProfile).toBeUndefined();
         expect(ledger.getProjectPolicy(meta.projectId)?.profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile"]);
 
+        const binding = { fighterIds: ["hero", "rival"] as const, defenderHudId: "p2", defenderHpMetric: "defenderHp" };
+        const activeTurn = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-r3c-normal-turn",
+            projectId: meta.projectId,
+            kind: "create",
+            prompt: "Fighting arena v1",
+            expectedRevision: 0,
+            expectedCasVersion: beforePointers.casVersion,
+            workerEpoch: beforePointers.workerEpoch,
+            createdAt: "2026-12-09T00:00:00.000Z",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+          "att-r3c-normal-turn",
+        );
+        expect(() => ledger.bindFightingUiCraftProfile({
+          projectId: meta.projectId,
+          binding,
+          expectedRevision: 0,
+          expectedCasVersion: beforePointers.casVersion,
+          lease: { leaseId: activeTurn.attempt.attemptId, workerEpoch: beforePointers.workerEpoch },
+        })).toThrow(/maintenance lease/);
+        ledger.bumpWorkerEpoch(meta.projectId);
+
         const lease1 = ledger.acquireMaintenanceLease(meta.projectId);
         // Active write blocks a second maintenance lease
         expect(() => ledger.acquireMaintenanceLease(meta.projectId)).toThrow(LedgerConflictError);
@@ -4605,6 +4676,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             projectId: meta.projectId,
             binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
             expectedRevision: 99,
+            expectedCasVersion: beforePointers.casVersion,
             lease: lease1,
           }),
         ).toThrow(LedgerConflictError);
@@ -4615,6 +4687,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             projectId: meta.projectId,
             binding: { fighterIds: ["hero", "hero"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
             expectedRevision: 0,
+            expectedCasVersion: beforePointers.casVersion,
             lease: lease1,
           }),
         ).toThrow(PromotionGateError);
@@ -4644,6 +4717,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         // Preserves previewRev, casVersion, published pointers, workerEpoch, and expectedSuiteVersion!
         expect(ledger.getProject(meta.projectId)!.pointers).toEqual({
           ...beforePointers,
+          workerEpoch: lease1.workerEpoch,
           updatedAt: expect.any(String),
         });
         expect(bound.expectedSuiteVersion).toBe(suiteVersion);
@@ -4653,9 +4727,17 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
           projectId: meta.projectId,
           binding: { fighterIds: ["hero", "rival"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
           expectedRevision: 0,
+          expectedCasVersion: beforePointers.casVersion,
           lease: lease1,
         });
         expect(repeat.profile).toEqual(bound.profile);
+        expect(() => ledger.bindFightingUiCraftProfile({
+          projectId: meta.projectId,
+          binding,
+          expectedRevision: 0,
+          expectedCasVersion: beforePointers.casVersion + 1,
+          lease: lease1,
+        })).toThrow(/Monotonic CAS conflict/);
 
         // Conflict error on mismatched binding
         expect(() =>
@@ -4663,6 +4745,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             projectId: meta.projectId,
             binding: { fighterIds: ["hero", "boss"], defenderHudId: "p2", defenderHpMetric: "defenderHp" },
             expectedRevision: 0,
+            expectedCasVersion: beforePointers.casVersion,
             lease: lease1,
           }),
         ).toThrow(LedgerConflictError);
@@ -4671,6 +4754,8 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
 
         // registerProjectPolicy accepts exact original adapter profile (read-only equality!) without downgrading!
         expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, suiteVersion)).not.toThrow();
+        expect(() => ledger.registerProjectPolicy(meta.projectId, { ...baseProfile, uiCraftProfile: "advisory" }, suiteVersion))
+          .not.toThrow();
         expect(ledger.getProjectPolicy(meta.projectId)?.profile.uiCraftProfile).toBe("fighting-ui-v1");
         expect(ledger.getProjectPolicy(meta.projectId)?.profile.viewports.map((v) => v.id)).toEqual([
           "desktop",
@@ -4722,21 +4807,23 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         await mkdir(evFramesDir, { recursive: true });
         const pngBytes = makeRealValidPng(4, 4, 180);
         const pngSha = sha256Hex(pngBytes);
+        const noTimerPng = makeRealValidPng(4, 4, 80);
         const uiCraftViewports = [];
         for (const vpId of ["desktop", "mobile", "mobile-landscape"] as const) {
-          const writeFrame = async (role: string) => {
+          const writeFrame = async (role: string, bytes = pngBytes) => {
             const rel = `evidence/${begin.attempt.attemptId}/frames/ui-craft-${vpId}-${role}.png`;
-            await writeFile(path.join(casDir, rel), pngBytes);
+            await writeFile(path.join(casDir, rel), bytes);
             return rel;
           };
           const titlePath = await writeFrame("title");
           const worldPath = await writeFrame("title-world");
           const beforePath = await writeFrame("before-hit");
+          const noTimerPath = vpId === "desktop" ? await writeFrame("before-hit-no-timer", noTimerPng) : undefined;
           const holdPath = await writeFrame("hold");
           const settledPath = await writeFrame("settled");
           const measurements =
             vpId === "desktop"
-              ? [{ id: "desktop_round_timer_center" as const, status: "pass" as const, measuredValue: 0, threshold: 19.2, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha }]
+              ? [{ id: "desktop_round_timer_center" as const, status: "pass" as const, measuredValue: 0, threshold: 19.2, contentWidthCss: 1280, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha }]
               : vpId === "mobile"
                 ? [
                     { id: "mobile_portrait_fighter_height" as const, status: "pass" as const, actorId: "hero", measuredValue: 0.25, threshold: 0.2, tick: 10, screenshotRef: beforePath, screenshotSha256Hex: pngSha },
@@ -4750,8 +4837,8 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
               status: "measured" as const,
               findings: [],
               frames: [
-                { role: "title" as const, path: titlePath, sha256Hex: pngSha, tick: 2, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
-                { role: "title-world" as const, path: worldPath, sha256Hex: pngSha, tick: 2, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                { role: "title" as const, path: titlePath, sha256Hex: pngSha, tick: 10, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                { role: "title-world" as const, path: worldPath, sha256Hex: pngSha, tick: 10, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
               ],
             },
             {
@@ -4761,6 +4848,7 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
               findings: [],
               frames: [
                 { role: "before-hit" as const, path: beforePath, sha256Hex: pngSha, tick: 10, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
+                ...(noTimerPath ? [{ role: "before-hit-no-timer" as const, path: noTimerPath, sha256Hex: sha256Hex(noTimerPng), tick: 10, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId }] : []),
                 { role: "hold" as const, path: holdPath, sha256Hex: pngSha, tick: 16, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
                 { role: "settled" as const, path: settledPath, sha256Hex: pngSha, tick: 30, seed: baseProfile.defaultSeed, sceneId: baseProfile.defaultSceneId },
               ],

@@ -12,7 +12,7 @@ import {
   formatModel3dPendingTaskTitle,
 } from "./media-tasks-and-ai-gen.js";
 import { mediaOperationStatus, type AssetsWorkshopContext, type AssetsWorkshopLocalState } from "./types.js";
-import { mediaTaskQueueStorageKey } from "../workshop-helpers.js";
+import { mediaTaskQueueStorageKey, readMediaTaskQueue } from "../workshop-helpers.js";
 
 const VALID_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -729,7 +729,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
           kind: "model3d",
           label: "古老木宝箱",
           status: "pending",
-          assetProfile: "static",
+          assetProfile: "animated-humanoid",
           createdAt: seededAt,
           updatedAt: seededAt,
         },
@@ -780,6 +780,11 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(localState.ai3dLastPreview?.title).toBe("古老木宝箱");
     expect(localState.ai3dLastPreview?.operationId).toBe("op-3d-original");
     expect(loadModelIntoInlineViewport).toHaveBeenCalledTimes(1);
+    expect(readMediaTaskQueue(window.localStorage, projectId)).toContainEqual(expect.objectContaining({
+      operationId: "op-3d-original",
+      assetProfile: "static",
+      status: "ready",
+    }));
 
     // 2. Clicking audio task strip row resumes original kind="sfx" & operationId="op-sfx-original" even though dropdown was "music"!
     ctrl.renderMediaTaskStrips();
@@ -804,8 +809,13 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     resumeMediaOperation.mockRejectedValueOnce(new Error("No media operation with this ID was found in the current project"));
     op3dInput.value = "op-unknown-999";
     await ctrl.handleAi3d(true);
-    const savedTasks = JSON.parse(storageMap.get(`pm.mediaTasks.${projectId}`) ?? "[]") as Array<{ operationId: string }>;
+    const savedTasks = readMediaTaskQueue(window.localStorage, projectId);
     expect(savedTasks.some((t) => t.operationId === "op-unknown-999")).toBe(false);
+    resumeMediaOperation.mockRejectedValueOnce(new Error("Temporary failure reading the receipt"));
+    op3dInput.value = "op-3d-original";
+    await ctrl.handleAi3d(true);
+    expect(readMediaTaskQueue(window.localStorage, projectId)).toEqual(savedTasks);
+    expect(loadModelIntoInlineViewport).toHaveBeenCalledTimes(1);
     expect(strip3d).toBeDefined();
   });
 });

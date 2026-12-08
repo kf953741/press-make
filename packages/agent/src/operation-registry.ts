@@ -7,6 +7,7 @@ import {
   MediaOperationKindSchema,
   PROP_3D_PRESETS,
   SimulationStrategySchema,
+  ViewportIdSchema,
   type EditImpactScope,
 } from "@pressmake/protocol";
 import { AUDIO_PRESETS } from "./media-tools.js";
@@ -1984,7 +1985,8 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
         sceneId: { type: "string", description: "Optional target scene ID." },
         viewports: {
           type: "array",
-          items: { type: "string", enum: ["desktop", "mobile", "mobile-landscape"] },
+          minItems: 1,
+          items: { type: "string", enum: [...ViewportIdSchema.options] },
           description:
             "playtest_candidate: optional viewport subset for diagnosis (omit for final check to run the full trusted project profile).",
         },

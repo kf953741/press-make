@@ -52,11 +52,12 @@ interface PreHitCraftDom {
   readonly firstActionHint: {
     readonly hintFound: boolean;
     readonly hintVisible: boolean;
+    readonly possiblyOccluded: boolean;
     readonly hintShapes: readonly UiCraftHintPaintShape[];
   };
 }
 
-const readFighters = String.raw`(ids => {
+const readFighters = String.raw`((ids, measurePaint) => {
   const sceneProbe = window.__PRESSMAKE_SCENE_PROBE__;
   const entry = typeof sceneProbe === "function" ? sceneProbe() : sceneProbe?.scene ? sceneProbe : sceneProbe?.active;
   if (!entry || !window.__pmGetGameplayAuditContext?.(entry)) return null;
@@ -74,11 +75,13 @@ const readFighters = String.raw`(ids => {
   const EXCLUDED_BODY_RE = /(?:^|[^a-z])(weapon|sword|blade|axe|spear|staff|shield|gun|rifle|pistol|bow|arrow|hammer|club|dagger|knife|katana|wand|mace|lance|vfx|fx|effect|aura|trail|slash|hit|spark|glow|beam|flame|fire|smoke|particle|shadow|blobshadow|collider|hitbox|hurtbox|bounds|debug|helper|socket|attachment|prop|pickup)(?:$|[^a-z])/i;
   const isExcludedBodyMesh = (mesh, root) => {
     for (let node = mesh; node && node !== root; node = node.parent) {
-      if (node.name && EXCLUDED_BODY_RE.test(node.name)) return true;
+      const name = node.name?.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+      if (EXCLUDED_BODY_RE.test(name ?? "") || EXCLUDED_BODY_RE.test(entry.roleTags?.get(node) ?? "")) return true;
     }
     return false;
   };
   const projections = [], bodyProjections = [], rig = [];
+  const bodies = new Map();
   for (const actorId of ids) {
     const root = scene.getObjectByName(actorId);
     if (!root || !root.visible) {
@@ -88,7 +91,7 @@ const readFighters = String.raw`(ids => {
     const bounds = [Infinity, Infinity, -Infinity, -Infinity];
     const bodyBounds = [Infinity, Infinity, -Infinity, -Infinity];
     let skin = null;
-    let bodySkinnedCount = 0;
+    const bodyMeshes = [];
     let excludedMeshCount = 0;
     let height = 0;
     root.traverse((mesh) => {
@@ -118,12 +121,13 @@ const readFighters = String.raw`(ids => {
       );
       if (mesh.isSkinnedMesh && mesh.skeleton?.bones?.length && attrs.position?.count && attrs.skinWeight && attrs.skinIndex &&
           (!skin || attrs.position.count > skin.geometry.attributes.position.count)) skin = mesh;
-      if (isSkinnedBodyCandidate) {
-        const opaqueBodyMaterial = materials.some(m => m && m.visible && m.opacity >= 0.5 && m.blending !== 2 && m.depthWrite !== false);
+      if (measurePaint && isSkinnedBodyCandidate) {
+        const opaqueBodyMaterial = materials.some(m => m && m.visible && m.colorWrite !== false &&
+          m.opacity >= 0.5 && m.blending !== 2 && m.depthWrite !== false);
         if (!opaqueBodyMaterial || isExcludedBodyMesh(mesh, root)) {
           excludedMeshCount++;
         } else {
-          bodySkinnedCount++;
+          bodyMeshes.push(mesh);
           const n = attrs.position.count;
           const samples = Math.min(256, n);
           const v = mesh.position.clone();
@@ -140,18 +144,19 @@ const readFighters = String.raw`(ids => {
             bodyBounds[2] = Math.max(bodyBounds[2], sx); bodyBounds[3] = Math.max(bodyBounds[3], sy);
           }
         }
-      } else {
+      } else if (measurePaint) {
         excludedMeshCount++;
       }
     });
     const bLeft = Math.max(contentLeft, bodyBounds[0]), bTop = Math.max(contentTop, bodyBounds[1]);
     const bRight = Math.min(contentRight, bodyBounds[2]), bBottom = Math.min(contentBottom, bodyBounds[3]);
-    const hasVisibleBody = bodySkinnedCount > 0 && bRight - bLeft >= 2 && bBottom - bTop >= 2;
+    const hasBodyBounds = bodyMeshes.length > 0 && bRight - bLeft >= 2 && bBottom - bTop >= 2;
+    if (hasBodyBounds) bodies.set(actorId, bodyMeshes);
     bodyProjections.push({
       actorId,
-      clippedBodyRectCss: hasVisibleBody ? [bLeft, bTop, bRight - bLeft, bBottom - bTop] : null,
-      source: bodySkinnedCount > 0 ? "skinned-body" : "missing",
-      visible: hasVisibleBody,
+      clippedBodyRectCss: hasBodyBounds ? [bLeft, bTop, bRight - bLeft, bBottom - bTop] : null,
+      source: bodyMeshes.length > 0 ? "skinned-body" : "missing",
+      visible: false,
       excludedMeshCount,
     });
     const left = Math.max(contentLeft, bounds[0]), top = Math.max(contentTop, bounds[1]);
@@ -174,6 +179,88 @@ const readFighters = String.raw`(ids => {
     }
     const meshId = skin ? skin.name + ":" + skin.geometry.attributes.position.count + ":" + skin.skeleton.bones.map(bone => bone.name).join("/") : undefined;
     rig.push({ actorId, height, jointCount: skin?.skeleton.bones.length ?? 0, meshId, pose });
+  }
+  // Compare real depth-tested scene paint at this unchanged tick. Hiding only body mesh
+  // layers leaves attached weapons, particles, other actors and foreground geometry in place.
+  if (bodies.size && renderer.isWebGLRenderer && typeof entry.createAuditRenderTarget === "function") {
+    const scale = Math.min(1, 320 / Math.max(canvas.width, canvas.height));
+    const target = entry.createAuditRenderTarget(Math.ceil(canvas.width * scale), Math.ceil(canvas.height * scale));
+    if (target) {
+      const previousTarget = renderer.getRenderTarget();
+      const previousFace = renderer.getActiveCubeFace();
+      const previousMip = renderer.getActiveMipmapLevel();
+      const shadowMap = renderer.shadowMap;
+      const { autoUpdate, needsUpdate } = shadowMap;
+      const renderPixels = () => {
+        renderer.setRenderTarget(target);
+        renderer.clear();
+        renderer.render(scene, camera);
+        const pixels = new Uint8Array(4 * target.width * target.height);
+        renderer.readRenderTargetPixels(target, 0, 0, target.width, target.height, pixels);
+        return pixels;
+      };
+      try {
+        shadowMap.autoUpdate = false;
+        shadowMap.needsUpdate = false;
+        const composed = renderPixels();
+        const sx = canvas.width / target.width;
+        const sy = canvas.height / target.height;
+        for (const body of bodyProjections) {
+          const meshes = bodies.get(body.actorId);
+          if (!meshes || !body.clippedBodyRectCss) continue;
+          const layers = meshes.map(mesh => mesh.layers.mask);
+          let withoutBody;
+          try {
+            for (const mesh of meshes) mesh.layers.mask = 0;
+            withoutBody = renderPixels();
+          } finally {
+            meshes.forEach((mesh, i) => { mesh.layers.mask = layers[i]; });
+          }
+          const [left, top, width, height] = body.clippedBodyRectCss;
+          const x0 = Math.max(0, Math.floor((left - canvas.left) / sx));
+          const x1 = Math.min(target.width, Math.ceil((left + width - canvas.left) / sx));
+          const y0 = Math.max(0, Math.floor((top - canvas.top) / sy));
+          const y1 = Math.min(target.height, Math.ceil((top + height - canvas.top) / sy));
+          const paintedRows = [];
+          let paintLeft = Infinity, paintRight = -Infinity;
+          for (let y = y0; y < y1; y++) {
+            let first = -1, last = -1, count = 0;
+            for (let x = x0; x < x1; x++) {
+              const i = 4 * ((target.height - 1 - y) * target.width + x);
+              if (Math.max(
+                Math.abs(composed[i] - withoutBody[i]),
+                Math.abs(composed[i + 1] - withoutBody[i + 1]),
+                Math.abs(composed[i + 2] - withoutBody[i + 2]),
+                Math.abs(composed[i + 3] - withoutBody[i + 3]),
+              ) < 12) continue;
+              if (count++ === 0) first = x;
+              last = x;
+            }
+            if (count < 2) continue;
+            const rowLeft = Math.max(left, canvas.left + first * sx);
+            const rowRight = Math.min(left + width, canvas.left + (last + 1) * sx);
+            const rowTop = Math.max(top, canvas.top + y * sy);
+            const rowBottom = Math.min(top + height, canvas.top + (y + 1) * sy);
+            if (rowLeft >= rowRight || rowTop >= rowBottom) continue;
+            paintedRows.push([rowLeft, rowTop, rowRight - rowLeft, rowBottom - rowTop]);
+            paintLeft = Math.min(paintLeft, rowLeft);
+            paintRight = Math.max(paintRight, rowRight);
+          }
+          body.paintedRowsCss = paintedRows;
+          if (paintedRows.length > 0) {
+            const first = paintedRows[0];
+            const last = paintedRows[paintedRows.length - 1];
+            body.clippedBodyRectCss = [paintLeft, first[1], paintRight - paintLeft, last[1] + last[3] - first[1]];
+            body.visible = true;
+          }
+        }
+      } finally {
+        shadowMap.autoUpdate = autoUpdate;
+        shadowMap.needsUpdate = needsUpdate;
+        renderer.setRenderTarget(previousTarget, previousFace, previousMip);
+        target.dispose();
+      }
+    }
   }
   return { projections, bodyProjections, rig, contentRectCss };
 })`;
@@ -236,7 +323,10 @@ const readPreHitCraftDom = String.raw`(() => {
   }
 
   const hasPaintedGraphics = (root) => {
-    for (const icon of Array.from(root.querySelectorAll("svg path, svg polygon, svg circle, svg rect, img")).slice(0, 24)) {
+    for (const icon of [
+      ...(root.localName === "img" ? [root] : []),
+      ...Array.from(root.querySelectorAll("path, polygon, circle, rect, img")).slice(0, 24),
+    ]) {
       if (!checkVis(icon)) continue;
       const r = clippedRect(icon);
       if (r[2] < 2 || r[3] < 2) continue;
@@ -342,24 +432,57 @@ const readPreHitCraftDom = String.raw`(() => {
       }
     }
   }
+  let possiblyOccluded = false;
+  if (visibleHints.length) {
+    // Include non-interactive overlays in the hit stack without changing their paint.
+    const hitProbe = document.createElement("style");
+    hitProbe.textContent = "body * { pointer-events: auto !important; }";
+    document.head.append(hitProbe);
+    try {
+      possiblyOccluded = visibleHints.some(root => {
+        const [x, y, w, h] = clippedRect(root);
+        for (const layer of document.elementsFromPoint(x + w / 2, y + h / 2)) {
+          if (root.contains(layer)) return false;
+          if (layer.contains(root) || !checkVis(layer)) continue;
+          const st = getStyle(layer);
+          if (alpha(st.backgroundColor) > 0.05 || st.backgroundImage !== "none" ||
+              ["img", "canvas", "video", "svg"].includes(layer.localName)) return true;
+        }
+        return true;
+      });
+    } finally {
+      hitProbe.remove();
+    }
+  }
   return {
     contentRectCss,
     roundTimerElements,
     firstActionHint: {
       hintFound: hintRoots.length > 0,
       hintVisible: visibleHints.length > 0,
+      possiblyOccluded,
       hintShapes,
     },
   };
 })()`;
 
-const hideFirstActionHintOnly = `(() => {
-  const style = document.createElement('style');
-  style.setAttribute('data-pm-hint-capture', '');
-  style.textContent = '[data-pm-first-action-hint] { visibility: hidden !important; opacity: 0 !important; }';
-  document.head.append(style);
-})()`;
-const restoreFirstActionHint = `document.head.querySelector('style[data-pm-hint-capture]')?.remove()`;
+const hideFirstActionHintOnly = `[data-pm-first-action-hint] {
+  transition: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+}`;
+const timerSelector = '[data-pm-hud="round-timer"]';
+const hideRoundTimerContent = `${timerSelector}, ${timerSelector} *, ${timerSelector}::before, ${timerSelector}::after,
+${timerSelector} *::before, ${timerSelector} *::after {
+  transition: none !important;
+  -webkit-text-fill-color: transparent !important;
+  -webkit-text-stroke-color: transparent !important;
+  text-shadow: none !important;
+}
+svg${timerSelector}, img${timerSelector}, ${timerSelector} svg, ${timerSelector} img {
+  transition: none !important;
+  opacity: 0 !important;
+}`;
 
 const readFighterHud = String.raw`(defender => {
   const visible = el => {
@@ -430,6 +553,19 @@ export async function collectUiCraftFrames(options: {
     frames.push(captured);
     return captured;
   };
+  const frameWithStyle = async (role: UiCraftFrame["role"], state: GameSnapshot, css: string) => {
+    try {
+      await evaluate(`(() => {
+        const style = document.createElement("style");
+        style.setAttribute("data-pm-craft-capture", "");
+        style.textContent = ${JSON.stringify(css)};
+        document.head.append(style);
+      })()`);
+      return await frame(role, state);
+    } finally {
+      await evaluate(`document.head.querySelector('style[data-pm-craft-capture]')?.remove()`).catch(() => {});
+    }
+  };
   const readDom = async () => await evaluate(IN_PAGE_COLLECT_UI_CRAFT_FN) as CraftDom | undefined;
   const domInput = (dom: CraftDom | undefined, shot: CapturedUiCraftFrame, phase: string): UiCraftViewportInput => ({
     viewportId: viewport, phase, tick: shot.tick, screenshotSha256Hex: shot.sha256Hex,
@@ -437,7 +573,7 @@ export async function collectUiCraftFrames(options: {
   });
   const config = profile.fighterUiEvidence;
   const rigRequired = profile.engineId === "three-3d";
-  const readActors = () => evaluate(`${readFighters}(${JSON.stringify(config?.fighterIds ?? [])})`) as
+  const readActors = (measurePaint = false) => evaluate(`${readFighters}(${JSON.stringify(config?.fighterIds ?? [])}, ${measurePaint})`) as
     Promise<{
       projections: UiCraftFighterProjection[];
       bodyProjections: UiCraftFighterBodySample[];
@@ -489,15 +625,23 @@ export async function collectUiCraftFrames(options: {
     if (!config || !options.startGameplay || !automaticSupported) return result;
     await options.startGameplay();
     const initial = await read();
-    if (initial?.phase !== "playing" || initial.seed !== menu.seed || initial.sceneId !== menu.sceneId) return result;
+    // Sample immediately at the paused round start, before any simulation tick or fade-out.
+    if (initial?.phase !== "playing" || initial.tick !== menu.tick ||
+        initial.seed !== menu.seed || initial.sceneId !== menu.sceneId) return result;
     const initialDom = await readDom();
     const preHitDom = await readPreHit();
-    const preHitActors = rigRequired ? await readActors() : null;
     const beforeShot = await frame("before-hit", initial);
     if (!beforeShot) return result;
-    const contentRectCss = preHitActors?.contentRectCss ?? preHitDom?.contentRectCss ?? (
+    const preHitActors = rigRequired && viewport !== "desktop" ? await readActors(true) : null;
+    if (!sameFrame(initial, await read())) return result;
+    const contentRectCss = preHitDom?.contentRectCss ?? preHitActors?.contentRectCss ?? (
       initialDom?.cssSize ? [0, 0, initialDom.cssSize[0], initialDom.cssSize[1]] as CssRectTuple : undefined
     );
+    const timer = preHitDom?.roundTimerElements[0];
+    const timerHiddenShot = viewport === "desktop" && preHitDom?.roundTimerElements.length === 1 &&
+      timer?.visible && timer.hasVisibleContent && !timer.clipped
+      ? await frameWithStyle("before-hit-no-timer", initial, hideRoundTimerContent)
+      : undefined;
     const roundTimer = viewport === "desktop" && preHitDom && contentRectCss && initialDom?.cssSize
       ? {
           viewportId: viewport,
@@ -506,34 +650,15 @@ export async function collectUiCraftFrames(options: {
           tick: beforeShot.tick,
           screenshotSha256Hex: beforeShot.sha256Hex,
           pngBytes: beforeShot.png,
+          ...(timerHiddenShot ? { timerContentHiddenPng: timerHiddenShot.png } : {}),
           cssSize: initialDom.cssSize,
         }
       : undefined;
-    const preHit2dFighterBodies: UiCraftFighterBodySample[] = !rigRequired && initialDom?.cssSize
-      ? config.fighterIds.map((actorId) => {
-          const obj = initial.objects.find((o) => o.objectId === actorId && o.screenBounds);
-          if (!obj?.screenBounds) {
-            return { actorId, clippedBodyRectCss: null, source: "missing" as const, visible: false };
-          }
-          const r = obj.screenBounds;
-          const rectCss: CssRectTuple = [
-            r.x * initialDom.cssSize[0],
-            r.y * initialDom.cssSize[1],
-            r.w * initialDom.cssSize[0],
-            r.h * initialDom.cssSize[1],
-          ];
-          return { actorId, clippedBodyRectCss: rectCss, source: "canvas-2d-body" as const, visible: rectCss[2] >= 2 && rectCss[3] >= 2 };
-        })
-      : [];
     const portraitFighterHeight = viewport === "mobile" && contentRectCss && initialDom?.cssSize
       ? {
           viewportId: viewport,
           contentRectCss,
-          fighters: rigRequired
-            ? (preHitActors?.bodyProjections ?? config.fighterIds.map((actorId) => ({
-                actorId, clippedBodyRectCss: null, source: "missing" as const, visible: false,
-              })))
-            : preHit2dFighterBodies,
+          fighters: preHitActors?.bodyProjections ?? [],
           opaqueOverlays: initialDom.opaqueOverlays,
           tick: beforeShot.tick,
           screenshotSha256Hex: beforeShot.sha256Hex,
@@ -543,31 +668,18 @@ export async function collectUiCraftFrames(options: {
       : undefined;
     let firstActionHint: UiCraftViewportInput["firstActionHint"];
     if ((viewport === "mobile" || viewport === "mobile-landscape") && preHitDom && contentRectCss && initialDom?.cssSize) {
-      const focusRects: UiCraftFighterProjection[] = rigRequired
-        ? [
-            ...(preHitActors?.bodyProjections ?? [])
-              .filter((b): b is UiCraftFighterBodySample & { clippedBodyRectCss: CssRectTuple } => Boolean(b.visible && b.clippedBodyRectCss))
-              .map((b) => ({ actorId: b.actorId, rectCss: b.clippedBodyRectCss })),
-            ...(preHitActors?.projections ?? []).filter(
-              (p) => !(preHitActors?.bodyProjections ?? []).some((b) => b.actorId === p.actorId && b.visible && b.clippedBodyRectCss),
-            ),
-          ]
-        : preHit2dFighterBodies
-            .filter((b): b is UiCraftFighterBodySample & { clippedBodyRectCss: CssRectTuple } => Boolean(b.visible && b.clippedBodyRectCss))
-            .map((b) => ({ actorId: b.actorId, rectCss: b.clippedBodyRectCss }));
-      let noHintShot: CapturedUiCraftFrame | undefined;
-      if (
+      const paintedFocus: UiCraftFighterProjection[] = (preHitActors?.bodyProjections ?? []).flatMap((body) =>
+        body.visible && body.clippedBodyRectCss ? [{ actorId: body.actorId, rectCss: body.clippedBodyRectCss }] : [],
+      );
+      const focusRects = paintedFocus.length === config.fighterIds.length ? paintedFocus : [];
+      const compareHintPaint =
         preHitDom.firstActionHint.hintVisible &&
         focusRects.length > 0 &&
-        hasNonTrivialHintFocusOverlap(preHitDom.firstActionHint.hintShapes, focusRects, contentRectCss)
-      ) {
-        try {
-          await evaluate(hideFirstActionHintOnly);
-          noHintShot = await frame("before-hit-no-hint", initial);
-        } finally {
-          await evaluate(restoreFirstActionHint).catch(() => {});
-        }
-      }
+        (preHitDom.firstActionHint.possiblyOccluded ||
+          hasNonTrivialHintFocusOverlap(preHitDom.firstActionHint.hintShapes, focusRects, contentRectCss));
+      const noHintShot = compareHintPaint
+        ? await frameWithStyle("before-hit-no-hint", initial, hideFirstActionHintOnly)
+        : undefined;
       firstActionHint = {
         viewportId: viewport,
         contentRectCss,
@@ -577,7 +689,8 @@ export async function collectUiCraftFrames(options: {
         focusRects,
         tick: beforeShot.tick,
         screenshotSha256Hex: beforeShot.sha256Hex,
-        ...(noHintShot ? { compositedPng: beforeShot.png, hintHiddenPng: noHintShot.png, cssSize: initialDom.cssSize } : {}),
+        ...(compareHintPaint ? { compositedPng: beforeShot.png, cssSize: initialDom.cssSize } : {}),
+        ...(noHintShot ? { hintHiddenPng: noHintShot.png } : {}),
       };
     }
     const playingInput: UiCraftViewportInput = {

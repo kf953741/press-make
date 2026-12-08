@@ -1993,7 +1993,7 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
     }
   });
 
-  it("Round 3 Lane C: persistViewportQualityFrames binds pre-hit measurements, hold/settled HUD trace, and rig diagnostics to their own distinct frame SHAs", async () => {
+  it("persists pre-hit, hold and settled references by frame role even for identical PNGs", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pm-qg-uicraft-v2-"));
     try {
       const framesDir = path.join(root, "frames");
@@ -2001,7 +2001,7 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       const mkPng = (v: number) => encodeSyntheticPng(4, 4, () => [v, v, v]);
       const beforePng = mkPng(40);
       const holdPng = mkPng(120);
-      const settledPng = mkPng(200);
+      const settledPng = holdPng;
       const beforeSha = sha256Hex(beforePng);
       const holdSha = sha256Hex(holdPng);
       const settledSha = sha256Hex(settledPng);

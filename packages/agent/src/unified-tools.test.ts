@@ -808,7 +808,7 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
       viewports: [],
     });
     expect(ptEmpty.ok).toBe(false);
-    expect(ptEmpty.text).toMatch(/must not be empty/i);
+    expect(ptEmpty.text).toMatch(/viewports.*(?:must not be empty|must not have fewer than 1 items)/i);
     const ptInvalid = await executeUnifiedHostTool(ctx, "pressmake_verify", {
       action: "playtest_candidate",
       viewports: ["tablet"],

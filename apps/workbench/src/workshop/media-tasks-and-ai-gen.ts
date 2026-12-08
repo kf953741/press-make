@@ -1901,7 +1901,7 @@ export function createMediaTasksAndAiGenController(
           taskLabel,
           canOfferBuiltinPreview: providerId !== PROCEDURAL_PROVIDER_ID,
         });
-        if (!resume || priorTask) {
+        if (!shouldRecover) {
           recordMediaTask(projectId, {
             operationId,
             kind,
@@ -2149,14 +2149,14 @@ export function createMediaTasksAndAiGenController(
           ? "当前 3D 生成通道已满（最多同时处理 2 个任务），请稍候重试"
           : rawErr;
         dom.ai3dStatusHint.textContent = `3D 任务未完成：${friendlyErr}`;
-        if (!resume || priorTask) {
+        if (!resume) {
           recordMediaTask(projectId, {
             operationId,
             kind: "model3d",
             label: taskLabel,
             status: "failed",
             detail: friendlyErr,
-            ...(resume ? (priorTask?.assetProfile ? { assetProfile: priorTask.assetProfile } : {}) : { assetProfile: panelAssetProfile }),
+            assetProfile: panelAssetProfile,
           });
         }
       }

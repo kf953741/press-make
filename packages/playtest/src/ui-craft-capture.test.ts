@@ -253,6 +253,18 @@ describe("Browser-bound game UI evidence", () => {
     expect(offCenter.verdict).toBe("fix_first");
     expect(offCenter.findings.map(f => f.code)).toContain("ROUND_TIMER_OFF_CENTER");
     await page.evaluate(`document.querySelector('[data-pm-hud="round-timer"]').style.left = '50%'`);
+    await page.evaluate(`(() => {
+      const cover = document.createElement('div');
+      cover.id = 'timer-cover';
+      cover.style.cssText = 'position:absolute; inset:0 30% auto; height:52px; z-index:4; background:linear-gradient(90deg,#ade,#524)';
+      document.body.append(cover);
+    })()`);
+    const obscuredTimer = await collect();
+    expect(obscuredTimer.findings).toContainEqual(expect.objectContaining({
+      code: "ROUND_TIMER_OFF_CENTER",
+      message: expect.stringContaining("did not paint"),
+    }));
+    await page.evaluate(`document.querySelector('#timer-cover').remove()`);
 
     await page.evaluate(`document.querySelector('#cover').hidden = false; document.querySelector('#cover').style.background =
       'linear-gradient(rgba(244, 0, 198, 0.25), rgba(180, 20, 33, 0.25))'`);
@@ -375,6 +387,9 @@ describe("Browser-bound game UI evidence", () => {
       };
       const hero = makeSkinnedFighter('hero', -0.45, 0xd96b43);
       const rival = makeSkinnedFighter('rival', 0.45, 0x4b93c9);
+      const barrier = new THREE.Mesh(new THREE.BoxGeometry(3, 2.4, 0.12), new THREE.MeshBasicMaterial({ color: 0x645959 }));
+      barrier.position.set(0, 1.1, 0.8);
+      scene.add(barrier);
       const thumb = document.createElement('canvas');
       thumb.width = 20; thumb.height = 20;
       const tctx = thumb.getContext('2d'); tctx.fillStyle = '#c8a96e'; tctx.fillRect(0, 0, 20, 20);
@@ -388,6 +403,7 @@ describe("Browser-bound game UI evidence", () => {
         camera.updateProjectionMatrix();
         document.querySelector('#btn-start').hidden = phase !== 'menu';
         document.querySelector('#hud').hidden = phase !== 'playing';
+        barrier.visible = phase === 'playing' && Boolean(window.__pmCoverFighters);
         document.querySelector('[data-pm-hp-fill]').style.width = hp + '%';
         document.querySelector('[data-pm-hp-trail]').style.width = trail + '%';
         hero.bones[6].rotation.z = attack || damageTick > 0 ? 0.55 : 0;
@@ -395,7 +411,10 @@ describe("Browser-bound game UI evidence", () => {
         renderer.render(scene, camera);
       };
       window.__pmTestSetCameraZ = (z) => { camera.position.z = z; renderAll(); };
-      window.__PRESSMAKE_SCENE_PROBE__ = () => ({ scene, camera, renderer });
+      window.__PRESSMAKE_SCENE_PROBE__ = () => ({
+        scene, camera, renderer,
+        createAuditRenderTarget: (width, height) => new THREE.WebGLRenderTarget(width, height),
+      });
       window.__pmGetGameplayAuditContext = (entry) => entry;
       const restart = (seed, play) => { tick = 0; hp = trail = 100; damageTick = 0; attack = false; phase = play ? 'playing' : 'menu'; renderAll(); };
       document.querySelector('#btn-start').onclick = () => restart(1, true);
@@ -484,6 +503,24 @@ describe("Browser-bound game UI evidence", () => {
     expect(heightM?.status).toBe("pass");
     expect(heightM?.measuredValue).toBeGreaterThanOrEqual(0.20);
     expect(heightM?.measuredValue).toBeLessThan(0.32); // proves giant 4.5m Weapon_Sword & bogus 60% declared box were EXCLUDED!
+
+    await page.evaluate("window.__pmCoverFighters = true");
+    const portraitOccluded = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitOccluded.report.findings).toContainEqual(expect.objectContaining({
+      code: "PORTRAIT_FIGHTER_TOO_SMALL",
+      measuredValue: 0,
+    }));
+    expect(portraitOccluded.report.viewports.find(v => v.phase === "playing")?.measurements)
+      .toContainEqual(expect.objectContaining({ id: "first_action_hint_non_overlap", status: "missing" }));
+    await page.evaluate("window.__pmCoverFighters = false");
+
+    await page.evaluate(`const occluder = document.querySelector('#occluder');
+      occluder.style.cssText = 'top:70%; pointer-events:none'; occluder.hidden = false;`);
+    const portraitHintCovered = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
+    expect(portraitHintCovered.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(1);
+    expect(portraitHintCovered.report.viewports.find(v => v.phase === "playing")?.measurements)
+      .toContainEqual(expect.objectContaining({ id: "first_action_hint_non_overlap", status: "missing" }));
+    await page.evaluate("document.querySelector('#occluder').hidden = true");
 
     // 2. Pull camera back to z=16.5 (~13-14% body height) -> FAILS PORTRAIT_FIGHTER_TOO_SMALL despite giant weapon & declared box!
     await page.evaluate("window.__pmCamZ = 16.5");
