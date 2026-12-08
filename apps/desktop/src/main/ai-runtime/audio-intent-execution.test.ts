@@ -583,4 +583,51 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
       });
     }
   });
+
+  it("classifies pre-connect ElevenLabs DNS/refused failures as clean failed (retryable, confirmedNotExecuted) with actionable Chinese notice instead of unknown_outcome", async () => {
+    const { openRuntime, readJob } = await makeFixture();
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("fetch failed sk_canary_secret_999", {
+        cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.elevenlabs.io canary_key_123"), {
+          code: "ENOTFOUND",
+        }),
+      });
+    });
+    const rt = openRuntime(fetchImpl);
+
+    const sfx = await rt.generateSfx(
+      { projectId: "proj-preconnect", idempotencyKey: "op-sfx-preconnect", prompt: "sword clash", durationSec: 2 },
+      signal,
+    );
+    expect(sfx.outcome).toBe("failed");
+    if (sfx.outcome === "failed") {
+      expect(sfx.retryable).toBe(true);
+    }
+    expect(sfx.reasonCode).toBe("network_error");
+    expect(sfx.userNotice).toBe("ElevenLabs 音效暂不可用。请检查服务商连接，或选择「试用内置音效」。");
+    expect(readJob("proj-preconnect", "sfx", "op-sfx-preconnect")).toMatchObject({
+      status: "failed",
+      confirmedNotExecuted: true,
+    });
+
+    const bgm = await rt.generateMusic(
+      { projectId: "proj-preconnect", idempotencyKey: "op-bgm-preconnect", prompt: "castle theme", durationSec: 10 },
+      signal,
+    );
+    expect(bgm.outcome).toBe("failed");
+    if (bgm.outcome === "failed") {
+      expect(bgm.retryable).toBe(true);
+    }
+    expect(bgm.reasonCode).toBe("network_error");
+    expect(bgm.userNotice).toBe("ElevenLabs 音乐暂不可用。请检查服务商连接，或选择「试用内置音乐」。");
+    expect(readJob("proj-preconnect", "music", "op-bgm-preconnect")).toMatchObject({
+      status: "failed",
+      confirmedNotExecuted: true,
+    });
+
+    const serialized = JSON.stringify({ sfx, bgm });
+    for (const canary of CANARIES) {
+      expect(serialized).not.toContain(canary);
+    }
+  });
 });

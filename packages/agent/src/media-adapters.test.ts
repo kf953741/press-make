@@ -15,6 +15,7 @@ import {
 } from "@pressmake/protocol";
 import {
   BUILTIN_PROVIDER_DEFINITIONS,
+  clearProviderDnsCache,
   encodePngRgba,
   executeUnifiedHostTool,
   generateImageViaProtocol,
@@ -982,6 +983,109 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
       if (result.status !== "rejected") continue;
       expect(result.reason.message).toContain("[REDACTED_SECRET]");
       expect(result.reason.message).not.toContain("fixtureOpaqueToken");
+    }
+  });
+
+  it("recovers Fake-IP image downloads on built-in OpenAI/Google hosts via DoH and blocks redirects to custom Fake-IP hosts and tampered DoH", async () => {
+    clearProviderDnsCache();
+    const pinnedConnections: Array<{ host: string; addresses: LookupAddress[]; servername: string | undefined; rejectUnauthorized: boolean | undefined }> = [];
+    const lookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      host: string,
+      _options: LookupAllOptions,
+      callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
+    ) => {
+      if (host === "api.openai.com") callback(null, [{ address: "192.0.2.4", family: 4 }]);
+      else if (host === "generativelanguage.googleapis.com") callback(null, [{ address: "192.0.2.96", family: 4 }]);
+      else if (host === "oaidalleapiprodscus.blob.core.windows.net") callback(null, [{ address: "198.18.0.15", family: 4 }]);
+      else callback(null, [{ address: "192.0.2.50", family: 4 }]); // custom host on Fake-IP -> must be blocked
+    }) as typeof dns.lookup);
+
+    const getSpy = vi.spyOn(https, "get").mockImplementation(((
+      url: URL,
+      options: https.RequestOptions,
+      onResponse: (incoming: IncomingMessage) => void,
+    ) => {
+      const request = new EventEmitter();
+      queueMicrotask(() => {
+        options.lookup!(url.hostname, { all: true }, (err, addresses) => {
+          if (err) {
+            request.emit("error", err);
+            return;
+          }
+          pinnedConnections.push({
+            host: url.hostname,
+            addresses: addresses as LookupAddress[],
+            servername: options.servername,
+            rejectUnauthorized: options.rejectUnauthorized,
+          });
+          const isRedirect = url.pathname === "/redirect-to-evil.png";
+          const incoming = Object.assign(Readable.from(isRedirect ? [] : [makeTinyPng()]), {
+            statusCode: isRedirect ? 302 : 200,
+            headers: isRedirect ? { location: "https://evil.example.com/payload.png" } : { "content-type": "image/png" },
+          });
+          onResponse(incoming as unknown as IncomingMessage);
+        });
+      });
+      return request as unknown as ClientRequest;
+    }) as typeof https.get);
+
+    let nextImageUrl = "https://api.openai.com/files/sprite.png";
+    let dohAnswerIp = "104.18.6.192";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const rawUrl = String(input);
+      if (rawUrl.endsWith("/images/generations")) {
+        return Response.json({ data: [{ url: nextImageUrl }] });
+      }
+      const host = new URL(rawUrl).searchParams.get("name") ?? "";
+      return new Response(
+        JSON.stringify({ Status: 0, Answer: [{ name: `${host}.`, type: 1, data: dohAnswerIp }] }),
+        { status: 200, headers: { "content-type": "application/dns-json" } },
+      );
+    });
+
+    const baseReq = { baseUrl: "https://api.openai.com/v1", apiKey: "sk-img-fakeip-canary-999", prompt: "hero" };
+    try {
+      // 1. Built-in api.openai.com image download on Fake-IP 192.0.2.4 -> DoH pins 104.18.6.192 with strict TLS
+      await expect(generateImageWithOpenAiCompat(baseReq)).resolves.toMatchObject({ mediaType: "image/png" });
+      expect(pinnedConnections[0]).toEqual({
+        host: "api.openai.com",
+        addresses: [{ address: "104.18.6.192", family: 4 }],
+        servername: "api.openai.com",
+        rejectUnauthorized: true,
+      });
+
+      // 2. Built-in generativelanguage.googleapis.com image download on Fake-IP 192.0.2.96 -> DoH pins public IP
+      nextImageUrl = "https://generativelanguage.googleapis.com/files/sprite.png";
+      dohAnswerIp = "142.250.190.42";
+      await expect(generateImageWithOpenAiCompat(baseReq)).resolves.toMatchObject({ mediaType: "image/png" });
+      expect(pinnedConnections[1]).toEqual({
+        host: "generativelanguage.googleapis.com",
+        addresses: [{ address: "142.250.190.42", family: 4 }],
+        servername: "generativelanguage.googleapis.com",
+        rejectUnauthorized: true,
+      });
+
+      // 3. Redirect from built-in Azure OpenAI Blob host to custom Fake-IP host evil.example.com -> HARD BLOCKED
+      nextImageUrl = "https://oaidalleapiprodscus.blob.core.windows.net/redirect-to-evil.png";
+      dohAnswerIp = "20.209.10.20";
+      await expect(generateImageWithOpenAiCompat(baseReq)).rejects.toThrow(/did not resolve to an allowed address/);
+      expect(pinnedConnections.map((c) => c.host)).not.toContain("evil.example.com");
+
+      // 4. Malicious DoH returning cloud metadata 169.254.169.254 -> REJECTED without leaking API key
+      clearProviderDnsCache();
+      nextImageUrl = "https://api.openai.com/files/poisoned.png";
+      dohAnswerIp = "169.254.169.254";
+      await expect(generateImageWithOpenAiCompat(baseReq)).rejects.toSatisfy((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        expect(msg).toMatch(/did not resolve to an allowed address/i);
+        expect(msg).not.toContain(baseReq.apiKey);
+        return true;
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      getSpy.mockRestore();
+      lookupSpy.mockRestore();
+      clearProviderDnsCache();
     }
   });
 });

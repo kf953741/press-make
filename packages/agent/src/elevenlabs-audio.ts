@@ -29,7 +29,14 @@ import {
   type FalSfxRequest,
 } from "./audio-providers.js";
 
-import { cancelAudioBody, configuredAudioLoopbackOrigin, normalizeAudioBaseUrl, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import {
+  cancelAudioBody,
+  configuredAudioLoopbackOrigin,
+  isAudioPreConnectError,
+  normalizeAudioBaseUrl,
+  readBoundedAudioBody,
+  requestAudioHttp,
+} from "./audio-network.js";
 import { probeAudioAsset } from "@pressmake/protocol/node";
 
 export const DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1";
@@ -242,6 +249,13 @@ async function requestElevenLabsAudio(params: {
     const isTimeout =
       (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
       signal.aborted;
+    if (!isTimeout && isAudioPreConnectError(err)) {
+      throw makePreExecutionError(
+        `${params.operation} request failed before connecting`,
+        apiKey,
+        "network_error",
+      );
+    }
     throw makeRedactedError(`${params.operation} request ${isTimeout ? "timed out" : "failed"}`, apiKey, err, {
       reasonCode: isTimeout ? "timeout" : "network_error",
       confirmedNotExecuted: false,

@@ -1,4 +1,12 @@
-import { cancelAudioBody, MAX_EXTERNAL_AUDIO_BYTES, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import {
+  cancelAudioBody,
+  isAudioPreConnectError,
+  makeAudioPreExecutionError,
+  MAX_EXTERNAL_AUDIO_BYTES,
+  readBoundedAudioBody,
+  requestAudioHttp,
+} from "./audio-network.js";
+import { tagAudioProviderError } from "./audio-intent-policy.js";
 import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
 import { probeAudioAsset } from "@pressmake/protocol/node";
 import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
@@ -433,6 +441,15 @@ export async function generateTtsWithGemini(
       }, undefined, req.fetchImpl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout =
+        (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+        signal.aborted;
+      if (!isTimeout && isAudioPreConnectError(err)) {
+        throw tagAudioProviderError(
+          makeAudioPreExecutionError(`Gemini TTS request failed: ${msg}`, apiKey),
+          { reasonCode: "network_error", confirmedNotExecuted: true },
+        );
+      }
       throw makeRedactedError(`Gemini TTS request failed: ${msg}`, apiKey, err);
     }
 

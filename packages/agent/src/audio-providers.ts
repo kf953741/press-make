@@ -22,6 +22,7 @@ import {
   MAX_AUDIO_ERROR_BODY_BYTES,
   cancelAudioBody,
   configuredAudioLoopbackOrigin,
+  isAudioPreConnectError,
   makeRedactedAudioError as makeRedactedError,
   makeAudioPreExecutionError as makePreExecutionError,
   normalizeAudioBaseUrl,
@@ -35,7 +36,12 @@ import {
   MAX_HEX_AUDIO_JSON_BYTES,
 } from "./audio-payload.js";
 
-export { MAX_EXTERNAL_AUDIO_BYTES, AudioProviderPreExecutionError } from "./audio-network.js";
+export {
+  MAX_EXTERNAL_AUDIO_BYTES,
+  AudioNetworkPreConnectError,
+  AudioProviderPreExecutionError,
+  isAudioPreConnectError,
+} from "./audio-network.js";
 export const DEFAULT_AUDIO_PROVIDER_TIMEOUT_MS = 120_000;
 
 export const DEFAULT_MINIMAX_BASE_URL = AUDIO_PROVIDER_DEFAULTS.minimax.baseUrl;
@@ -347,6 +353,12 @@ async function requestAudioProvider(params: {
     const isTimeout =
       (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
       params.signal.aborted;
+    if (Boolean(params.body) && !isTimeout && isAudioPreConnectError(err)) {
+      throw tagAudioProviderError(
+        makePreExecutionError(`${params.operation} request failed before connecting`, params.apiKey),
+        { reasonCode: "network_error", confirmedNotExecuted: true },
+      );
+    }
     throw tagAudioProviderError(
       makeRedactedError(`${params.operation} request ${isTimeout ? "timed out" : "failed"}`, params.apiKey, err),
       { reasonCode: isTimeout ? "timeout" : "network_error", confirmedNotExecuted: false },

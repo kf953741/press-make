@@ -1,14 +1,19 @@
+import dns, { type LookupAddress, type LookupAllOptions } from "node:dns";
 import { describe, expect, it, vi } from "vitest";
 import {
   AiSettingsSchema,
   ELEVENLABS_SPEECH_VOICES,
 } from "@pressmake/protocol";
 import {
+  AudioNetworkPreConnectError,
   BUILTIN_PROVIDER_DEFINITIONS,
   DEFAULT_ELEVENLABS_MUSIC_MODEL,
   DEFAULT_ELEVENLABS_SFX_MODEL,
   DEFAULT_ELEVENLABS_TTS_MODEL,
   DEFAULT_ELEVENLABS_VOICE_ID,
+  ElevenLabsPreExecutionError,
+  ProviderDnsError,
+  classifyAudioProviderError,
   estimateAudioBudgetSummary,
   generateMusicViaProtocol,
   generateMusicWithElevenLabs,
@@ -501,4 +506,78 @@ it("requires HTTPS for ElevenLabs, refuses API redirects, and strips signed diag
   fetchImpl.mockResolvedValueOnce(new Response(new Uint8Array(makeFakeMp3())));
   await expect(generateSfxWithElevenLabs({ prompt: "coin", baseUrl: "http://[::1]:9900", fetchImpl }))
     .resolves.toMatchObject({ mediaType: "audio/mpeg" });
+});
+
+it("classifies pre-connect lookup/DNS/connect-refused errors as confirmedNotExecuted=true while keeping post-connect timeout/reset as unknown_outcome and redacting canaries", async () => {
+  const secret = "xi-canary-preconnect-secret-777777";
+
+  // 1. Pre-connect errors via fetchImpl (ProviderDnsError, AudioNetworkPreConnectError, ENOTFOUND, EAI_AGAIN, ECONNREFUSED)
+  for (const preErr of [
+    new ProviderDnsError(`Audio host did not resolve to an allowed address (${secret})`, "host_blocked"),
+    new AudioNetworkPreConnectError(`Audio host blocked ${secret}`),
+    Object.assign(new Error(`getaddrinfo ENOTFOUND api.elevenlabs.io ${secret}`), { code: "ENOTFOUND" }),
+    new TypeError(`fetch failed ${secret}`, {
+      cause: Object.assign(new Error("getaddrinfo EAI_AGAIN api.elevenlabs.io"), { code: "EAI_AGAIN" }),
+    }),
+    new TypeError(`fetch failed ${secret}`, {
+      cause: Object.assign(new Error("connect ECONNREFUSED 34.8.184.191:443"), { code: "ECONNREFUSED" }),
+    }),
+  ]) {
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw preErr;
+    });
+    await expect(
+      generateSfxWithElevenLabs({ apiKey: secret, prompt: "laser", fetchImpl }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.confirmedNotExecuted).toBe(true);
+      expect(classified.reasonCode).toBe("network_error");
+      expect((err as Error).message).not.toContain(secret);
+      return true;
+    });
+  }
+
+  // 2. Native requestAudioHttp pre-connect DNS block (loopback returned for api.elevenlabs.io) -> confirmedNotExecuted=true
+  const lookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+    _host: string,
+    _options: LookupAllOptions,
+    callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
+  ) => {
+    callback(null, [{ address: "127.0.0.1", family: 4 }]);
+  }) as typeof dns.lookup);
+  try {
+    await expect(
+      generateSfxWithElevenLabs({ apiKey: secret, prompt: "shield clang" }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.confirmedNotExecuted).toBe(true);
+      expect(classified.reasonCode).toBe("network_error");
+      expect((err as Error).message).not.toContain(secret);
+      return true;
+    });
+  } finally {
+    lookupSpy.mockRestore();
+  }
+
+  // 3. Post-connect / ambiguous transport failures (TimeoutError, ECONNRESET, mid-stream drop) -> confirmedNotExecuted=false
+  for (const postErr of [
+    Object.assign(new Error(`Request timed out ${secret}`), { name: "TimeoutError" }),
+    Object.assign(new Error(`socket hang up ${secret}`), { code: "ECONNRESET" }),
+    new TypeError(`fetch failed: ECONNRESET ${secret}`),
+  ]) {
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw postErr;
+    });
+    await expect(
+      generateMusicWithElevenLabs({ apiKey: secret, prompt: "ambient loop", fetchImpl }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).not.toBeInstanceOf(ElevenLabsPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.confirmedNotExecuted).toBe(false);
+      expect((err as Error).message).not.toContain(secret);
+      return true;
+    });
+  }
 });

@@ -1,6 +1,9 @@
-import { once } from "node:events";
-import { createServer } from "node:http";
+import dns, { type LookupAddress, type LookupAllOptions } from "node:dns";
+import { EventEmitter, once } from "node:events";
+import { createServer, type ClientRequest, type IncomingMessage } from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
+import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { synthesizeProceduralWavBuffer } from "@pressmake/core";
 import { AiSettingsSchema, MINIMAX_SPEECH_VOICES } from "@pressmake/protocol";
@@ -12,6 +15,9 @@ import {
   DEFAULT_MINIMAX_TTS_MODEL,
   DEFAULT_MINIMAX_VOICE_ID,
   MAX_EXTERNAL_AUDIO_BYTES,
+  ProviderDnsError,
+  classifyAudioProviderError,
+  clearProviderDnsCache,
   generateAudioWithOpenAiCompat,
   generateMusicViaProtocol,
   generateMusicWithFal,
@@ -744,5 +750,143 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       modelId: "music-1",
       protocol: "openai-compat-music",
     });
+  });
+
+  it("classifies pre-connect errors as confirmedNotExecuted=true for MiniMax, fal, and OpenAI-compat POSTs while keeping post-submission poll and ECONNRESET unknown_outcome", async () => {
+    const secret = "audio-preconnect-canary-555555";
+    const dnsFailFetch = vi.fn<typeof fetch>(async () => {
+      throw new TypeError(`fetch failed ${secret}`, {
+        cause: Object.assign(new Error("getaddrinfo ENOTFOUND provider.host"), { code: "ENOTFOUND" }),
+      });
+    });
+
+    // MiniMax, fal, and OpenAI-compat initial POST pre-connect -> AudioProviderPreExecutionError + confirmedNotExecuted: true
+    for (const run of [
+      () => generateMusicWithMiniMax({ apiKey: secret, prompt: "tavern", fetchImpl: dnsFailFetch }),
+      () => generateSfxWithFal({ apiKey: secret, prompt: "click", fetchImpl: dnsFailFetch }),
+      () => generateAudioWithOpenAiCompat({
+        kind: "sfx",
+        baseUrl: "https://audio-gw.example.test/v1",
+        apiKey: secret,
+        prompt: "click",
+        fetchImpl: dnsFailFetch,
+      }),
+    ]) {
+      await expect(run()).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(AudioProviderPreExecutionError);
+        const classified = classifyAudioProviderError(err, [secret]);
+        expect(classified.confirmedNotExecuted).toBe(true);
+        expect(classified.reasonCode).toBe("network_error");
+        expect((err as Error).message).not.toContain(secret);
+        return true;
+      });
+    }
+
+    // Post-write ECONNRESET / TimeoutError -> confirmedNotExecuted: false (unknown_outcome)
+    const resetFetch = vi.fn<typeof fetch>(async () => {
+      throw Object.assign(new Error(`ECONNRESET ${secret}`), { code: "ECONNRESET" });
+    });
+    await expect(
+      generateMusicWithMiniMax({ apiKey: secret, prompt: "tavern", fetchImpl: resetFetch }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).not.toBeInstanceOf(AudioProviderPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.confirmedNotExecuted).toBe(false);
+      expect((err as Error).message).not.toContain(secret);
+      return true;
+    });
+
+    // fal.ai queue poll GET failing with ENOTFOUND AFTER initial POST succeeded MUST stay confirmedNotExecuted=false
+    const pollDnsFailFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method === "POST") {
+        return Response.json(
+          {
+            status: "IN_QUEUE",
+            status_url: "https://queue.fal.run/fal-ai/stable-audio-25/requests/req-1/status",
+            response_url: "https://queue.fal.run/fal-ai/stable-audio-25/requests/req-1",
+          },
+          { status: 202 },
+        );
+      }
+      throw new ProviderDnsError("Audio host did not resolve to an allowed address", "host_blocked");
+    });
+    await expect(
+      generateSfxWithFal({ apiKey: secret, prompt: "slash", fetchImpl: pollDnsFailFetch }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).not.toBeInstanceOf(AudioProviderPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.confirmedNotExecuted).toBe(false);
+      return true;
+    });
+  });
+
+  it("blocks audio download redirect from built-in Fal host to custom Fake-IP host on native transport", async () => {
+    clearProviderDnsCache();
+    const lookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      host: string,
+      _options: LookupAllOptions,
+      callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
+    ) => {
+      if (host === "queue.fal.run" || host === "v3.fal.media") {
+        callback(null, [{ address: "192.0.2.253", family: 4 }]);
+      } else {
+        // Custom redirect target resolving to Fake-IP MUST be hard-blocked!
+        callback(null, [{ address: "192.0.2.99", family: 4 }]);
+      }
+    }) as typeof dns.lookup);
+    const dohSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const host = new URL(String(input)).searchParams.get("name") ?? "";
+      return new Response(
+        JSON.stringify({ Status: 0, Answer: [{ name: `${host}.`, type: 1, data: "34.120.10.20" }] }),
+        { status: 200, headers: { "content-type": "application/dns-json" } },
+      );
+    });
+    const reqSpy = vi.spyOn(https, "request").mockImplementation(((
+      url: URL,
+      options: https.RequestOptions,
+      onResponse: (incoming: IncomingMessage) => void,
+    ) => {
+      const req = Object.assign(new EventEmitter(), { end: vi.fn() });
+      queueMicrotask(() => {
+        options.lookup!(url.hostname, { all: true }, (err) => {
+          if (err) {
+            req.emit("error", err);
+            return;
+          }
+          if (url.hostname === "queue.fal.run") {
+            const payload = Buffer.from(JSON.stringify({ audio_file: { url: "https://v3.fal.media/files/sfx.wav" } }));
+            const incoming = Object.assign(Readable.from([payload]), {
+              statusCode: 200,
+              headers: { "content-type": "application/json" },
+            });
+            onResponse(incoming as unknown as IncomingMessage);
+            return;
+          }
+          if (url.hostname === "v3.fal.media") {
+            const incoming = Object.assign(Readable.from([]), {
+              statusCode: 302,
+              headers: { location: "https://evil.example.com/steal.wav" },
+            });
+            onResponse(incoming as unknown as IncomingMessage);
+            return;
+          }
+          req.emit("error", new Error("Should never connect to custom redirect host"));
+        });
+      });
+      return req as unknown as ClientRequest;
+    }) as typeof https.request);
+
+    try {
+      await expect(
+        generateSfxWithFal({ apiKey: "fal-canary-secret-888", prompt: "boom" }),
+      ).rejects.toThrow(/failed to download audio/i);
+      // DoH must ONLY have been queried for built-in hosts, NEVER for evil.example.com!
+      expect(dohSpy.mock.calls.map(([u]) => String(u))).not.toContainEqual(expect.stringContaining("evil.example.com"));
+    } finally {
+      reqSpy.mockRestore();
+      dohSpy.mockRestore();
+      lookupSpy.mockRestore();
+      clearProviderDnsCache();
+    }
   });
 });

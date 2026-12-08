@@ -1,13 +1,38 @@
-import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
 import { Readable } from "node:stream";
+import type tls from "node:tls";
 import { redactMediaProviderText } from "./media-network.js";
+import {
+  BUILTIN_AUDIO_PROVIDER_HOSTS,
+  ProviderDnsError,
+  createGuardedProviderLookup,
+  isPublicIpAddress,
+  normalizeProviderHostname,
+  type ProviderDnsOptions,
+} from "./provider-dns.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 
 export const MAX_EXTERNAL_AUDIO_BYTES = 32 * 1024 * 1024;
 export const MAX_AUDIO_ERROR_BODY_BYTES = 64 * 1024;
+
+const PRE_CONNECT_ERROR_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "EAI_FAIL",
+  "ENODATA",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "CERT_HAS_EXPIRED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
 
 /** A generation request was rejected before any provider work could start. */
 export class AudioProviderPreExecutionError extends Error {
@@ -15,6 +40,75 @@ export class AudioProviderPreExecutionError extends Error {
     super(message);
     this.name = "AudioProviderPreExecutionError";
   }
+}
+
+/** A transport error confirmed to occur before connecting or transmitting HTTP bytes. */
+export class AudioNetworkPreConnectError extends Error {
+  readonly preConnect = true;
+  readonly code?: string;
+
+  constructor(message: string, opts?: { code?: string; cause?: unknown }) {
+    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
+    this.name = "AudioNetworkPreConnectError";
+    if (opts?.code) this.code = opts.code;
+  }
+}
+
+function isAbortOrTimeoutNode(err: unknown): boolean {
+  return err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+
+function readErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
+function inspectPreConnectError(err: unknown, depth: number, seen: Set<unknown>): boolean {
+  if (!err || typeof err !== "object" || depth > 4 || seen.has(err)) return false;
+  seen.add(err);
+  if (isAbortOrTimeoutNode(err)) return false;
+  const flag = (err as { preConnect?: unknown }).preConnect;
+  if (flag === false) return false;
+  if (
+    err instanceof AudioNetworkPreConnectError ||
+    err instanceof ProviderDnsError ||
+    flag === true
+  ) {
+    return true;
+  }
+  const code = readErrorCode(err);
+  if (code && PRE_CONNECT_ERROR_CODES.has(code)) {
+    return true;
+  }
+  if (err instanceof AggregateError && err.errors.length > 0) {
+    if (err.errors.every((sub) => inspectPreConnectError(sub, depth + 1, seen))) {
+      return true;
+    }
+  }
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause !== undefined) {
+    return inspectPreConnectError(cause, depth + 1, seen);
+  }
+  return false;
+}
+
+/**
+ * Returns true ONLY when the transport error is confirmed to have failed before
+ * establishing a connection / writing HTTP bytes (SSRF block, DNS failure,
+ * connection refused, or pre-handshake TLS rejection). Timeouts, aborts, and
+ * post-connect resets always return false.
+ */
+export function isAudioPreConnectError(err: unknown): boolean {
+  // Walk cause chain first to guarantee AbortError / TimeoutError never classifies as pre-connect.
+  let cur: unknown = err;
+  const visited = new Set<unknown>();
+  for (let i = 0; i <= 4 && cur && typeof cur === "object" && !visited.has(cur); i++) {
+    visited.add(cur);
+    if (isAbortOrTimeoutNode(cur)) return false;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return inspectPreConnectError(err, 0, new Set<unknown>());
 }
 
 export function makeRedactedAudioError(message: string, apiKey?: string, cause?: unknown): Error {
@@ -29,61 +123,26 @@ export function makeAudioPreExecutionError(message: string, apiKey?: string): Au
   return new AudioProviderPreExecutionError(redactMediaProviderText(message, apiKey ? [apiKey] : []));
 }
 
-const NON_PUBLIC_V4 = new BlockList();
-const LOOPBACK_V4 = new BlockList();
-LOOPBACK_V4.addSubnet("127.0.0.0", 8, "ipv4");
-for (const [address, prefix] of [
-  ["0.0.0.0", 8],
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
-  ["127.0.0.0", 8],
-  ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.0.0.0", 24],
-  ["192.0.2.0", 24],
-  ["192.88.99.0", 24],
-  ["192.168.0.0", 16],
-  ["198.18.0.0", 15],
-  ["198.51.100.0", 24],
-  ["203.0.113.0", 24],
-  ["224.0.0.0", 3],
-] as const) {
-  NON_PUBLIC_V4.addSubnet(address, prefix, "ipv4");
-}
-
-const GLOBAL_V6 = new BlockList();
-GLOBAL_V6.addSubnet("2000::", 3, "ipv6");
-const SPECIAL_V6 = new BlockList();
-for (const [address, prefix] of [
-  ["2001::", 23],
-  ["2001:db8::", 32],
-  ["2002::", 16],
-  ["3fff::", 20],
-] as const) {
-  SPECIAL_V6.addSubnet(address, prefix, "ipv6");
-}
-
-function isPublicAddress(address: string, family: number): boolean {
-  if (family === 4) return !NON_PUBLIC_V4.check(address, "ipv4");
-  return family === 6 && GLOBAL_V6.check(address, "ipv6") && !SPECIAL_V6.check(address, "ipv6");
-}
-
 export function validateAudioUrl(url: URL, loopbackOrigin?: string): void {
-  if (url.username || url.password) throw new Error("Audio URL must not contain embedded credentials");
+  if (url.username || url.password) {
+    throw new AudioNetworkPreConnectError("Audio URL must not contain embedded credentials");
+  }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("Unsupported audio URL protocol");
+    throw new AudioNetworkPreConnectError("Unsupported audio URL protocol");
   }
   if (isLoopbackBaseUrl(url.href)) {
-    if (url.origin !== loopbackOrigin) throw new Error("Audio request can only use the configured loopback origin");
+    if (url.origin !== loopbackOrigin) {
+      throw new AudioNetworkPreConnectError("Audio request can only use the configured loopback origin");
+    }
     return;
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const hostname = normalizeProviderHostname(url.hostname);
   const family = isIP(hostname);
   if (
     url.protocol !== "https:" || hostname === "localhost" || hostname.endsWith(".localhost") ||
-    (family !== 0 && !isPublicAddress(hostname, family))
+    (family !== 0 && !isPublicIpAddress(hostname, family))
   ) {
-    throw new Error("Audio URL must use a public HTTPS address");
+    throw new AudioNetworkPreConnectError("Audio URL must use a public HTTPS address");
   }
 }
 
@@ -113,11 +172,12 @@ export function configuredAudioLoopbackOrigin(baseUrl: string): string | undefin
 }
 
 /** The socket uses this lookup result directly, including when the system returns multiple addresses. */
-export function requestAudioHttp(
+export async function requestAudioHttp(
   url: URL,
   init: { method: "GET" | "POST"; signal: AbortSignal; headers?: Record<string, string>; body?: string },
   loopbackOrigin: string | undefined,
   fetchImpl?: typeof fetch,
+  dnsOptions?: ProviderDnsOptions,
 ): Promise<Response> {
   validateAudioUrl(url, loopbackOrigin);
   init.signal.throwIfAborted();
@@ -125,36 +185,53 @@ export function requestAudioHttp(
     return fetchImpl(url.href, { ...init, redirect: "manual" });
   }
 
-  const send = url.protocol === "https:" ? https.request : http.request;
+  const isHttps = url.protocol === "https:";
+  const send = isHttps ? https.request : http.request;
   const loopback = url.origin === loopbackOrigin;
+  const normalizedHost = normalizeProviderHostname(url.hostname);
+  const sniServername = isHttps && isIP(normalizedHost) === 0 ? normalizedHost : undefined;
+  const lookup = createGuardedProviderLookup({
+    url,
+    loopback,
+    allowedFakeIpHosts: BUILTIN_AUDIO_PROVIDER_HOSTS,
+    signal: init.signal,
+    errorLabel: "Audio host",
+    ...(dnsOptions ? { dnsOptions } : {}),
+  });
+
   return new Promise((resolve, reject) => {
+    let connected = false;
+    let settled = false;
+    const settleResolve = (response: Response) => {
+      if (settled) return;
+      settled = true;
+      resolve(response);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const requestOptions: https.RequestOptions = {
+      method: init.method,
+      agent: false,
+      signal: init.signal,
+      ...(isHttps ? { rejectUnauthorized: true } : {}),
+      ...(sniServername ? { servername: sniServername } : {}),
+      headers: {
+        "Accept-Encoding": "identity",
+        ...init.headers,
+        ...(init.body !== undefined ? { "Content-Length": Buffer.byteLength(init.body) } : {}),
+      },
+      lookup,
+    };
+
     const request = send(
       url,
-      {
-        method: init.method,
-        agent: false,
-        signal: init.signal,
-        headers: {
-          "Accept-Encoding": "identity",
-          ...init.headers,
-          ...(init.body !== undefined ? { "Content-Length": Buffer.byteLength(init.body) } : {}),
-        },
-        lookup: (hostname, options, callback) => {
-          dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
-            if (err) return callback(err, "", 0);
-            const allowed = addresses.filter(({ address, family }) =>
-              loopback
-                ? (family === 4 && LOOPBACK_V4.check(address, "ipv4")) || address === "::1"
-                : isPublicAddress(address, family),
-            );
-            const first = allowed[0];
-            if (!first) return callback(new Error("Audio host did not resolve to an allowed address"), "", 0);
-            if (options.all) callback(null, allowed);
-            else callback(null, first.address, first.family);
-          });
-        },
-      },
+      requestOptions,
       (incoming) => {
+        connected = true;
         try {
           const status = incoming.statusCode ?? 502;
           const headers = new Headers();
@@ -169,15 +246,53 @@ export function requestAudioHttp(
               ? null
               : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
           if (!body) incoming.resume();
-          resolve(new Response(body, { status, headers }));
+          settleResolve(new Response(body, { status, headers }));
         } catch (err) {
           incoming.destroy();
-          reject(err);
+          settleReject(err);
         }
       },
     );
-    request.once("error", reject);
-    request.once("close", () => reject(new Error("Audio connection closed before receiving a response")));
+    request.once("socket", (socket) => {
+      const connectEvent = isHttps ? "secureConnect" : "connect";
+      if (isHttps ? (socket as tls.TLSSocket).authorized : !socket.connecting) {
+        connected = true;
+      } else {
+        socket.once(connectEvent, () => {
+          connected = true;
+        });
+      }
+    });
+    request.once("error", (err) => {
+      if (connected) {
+        if (err instanceof Error && !isAbortOrTimeoutNode(err)) {
+          const postConnectErr = new Error(err.message);
+          (postConnectErr as Error & { preConnect?: boolean }).preConnect = false;
+          settleReject(postConnectErr);
+          return;
+        }
+        settleReject(err);
+        return;
+      }
+      if (!init.signal.aborted && !isAbortOrTimeoutNode(err)) {
+        if (err instanceof AudioNetworkPreConnectError || err instanceof ProviderDnsError) {
+          settleReject(err);
+          return;
+        }
+        if (isAudioPreConnectError(err)) {
+          const code = readErrorCode(err);
+          settleReject(
+            new AudioNetworkPreConnectError(err instanceof Error ? err.message : String(err), {
+              ...(code ? { code } : {}),
+              cause: err,
+            }),
+          );
+          return;
+        }
+      }
+      settleReject(err);
+    });
+    request.once("close", () => settleReject(new Error("Audio connection closed before receiving a response")));
     request.end(init.body);
   });
 }

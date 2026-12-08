@@ -1,12 +1,27 @@
-import { cancelAudioBody, configuredAudioLoopbackOrigin, normalizeAudioBaseUrl, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import {
+  cancelAudioBody,
+  configuredAudioLoopbackOrigin,
+  isAudioPreConnectError,
+  makeAudioPreExecutionError,
+  normalizeAudioBaseUrl,
+  readBoundedAudioBody,
+  requestAudioHttp,
+} from "./audio-network.js";
+import { tagAudioProviderError } from "./audio-intent-policy.js";
 import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
 import { probeAudioAsset } from "@pressmake/protocol/node";
-import dns from "node:dns";
 import { get as httpGet } from "node:http";
 import https from "node:https";
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
 import { Readable } from "node:stream";
 import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
+import {
+  BUILTIN_IMAGE_PROVIDER_HOSTS,
+  createGuardedProviderLookup,
+  isPublicIpAddress,
+  normalizeProviderHostname,
+  type ProviderDnsOptions,
+} from "./provider-dns.js";
 import {
   TtsGenerationResultSchema,
   type ImageAdapterProtocol,
@@ -271,27 +286,6 @@ async function readBoundedResponseBytes(
   return Buffer.from(arr);
 }
 
-const IMAGE_NON_PUBLIC_V4 = new BlockList();
-const IMAGE_LOOPBACK_V4 = new BlockList();
-IMAGE_LOOPBACK_V4.addSubnet("127.0.0.0", 8, "ipv4");
-for (const [address, prefix] of [
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
-  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
-  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
-  ["203.0.113.0", 24], ["224.0.0.0", 3],
-] as const) IMAGE_NON_PUBLIC_V4.addSubnet(address, prefix, "ipv4");
-const IMAGE_GLOBAL_V6 = new BlockList();
-IMAGE_GLOBAL_V6.addSubnet("2000::", 3, "ipv6");
-const IMAGE_SPECIAL_V6 = new BlockList();
-for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]] as const) {
-  IMAGE_SPECIAL_V6.addSubnet(address, prefix, "ipv6");
-}
-
-function isPublicImageAddress(address: string, family: number): boolean {
-  if (family === 4) return !IMAGE_NON_PUBLIC_V4.check(address, "ipv4");
-  return family === 6 && IMAGE_GLOBAL_V6.check(address, "ipv6") && !IMAGE_SPECIAL_V6.check(address, "ipv6");
-}
-
 function assertSafeImageDownloadUrl(rawUrl: string, loopbackOrigin?: string, apiKey?: string): URL {
   let parsed: URL;
   try {
@@ -311,41 +305,47 @@ function assertSafeImageDownloadUrl(rawUrl: string, loopbackOrigin?: string, api
     }
     return parsed;
   }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const hostname = normalizeProviderHostname(parsed.hostname);
   const family = isIP(hostname);
   if (
     parsed.protocol !== "https:" ||
     hostname === "localhost" ||
     hostname.endsWith(".localhost") ||
-    (family !== 0 && !isPublicImageAddress(hostname, family))
+    (family !== 0 && !isPublicIpAddress(hostname, family))
   ) {
     throw makeRedactedError("Image download URL must use a public HTTPS address", apiKey);
   }
   return parsed;
 }
 
-function requestImageDownload(url: URL, signal: AbortSignal, loopback: boolean): Promise<Response> {
-  const get = url.protocol === "https:" ? https.get : httpGet;
+function requestImageDownload(
+  url: URL,
+  signal: AbortSignal,
+  loopback: boolean,
+  dnsOptions?: ProviderDnsOptions,
+): Promise<Response> {
+  const isHttps = url.protocol === "https:";
+  const get = isHttps ? https.get : httpGet;
+  const normalizedHost = normalizeProviderHostname(url.hostname);
+  const sniServername = isHttps && isIP(normalizedHost) === 0 ? normalizedHost : undefined;
+  const lookup = createGuardedProviderLookup({
+    url,
+    loopback,
+    allowedFakeIpHosts: BUILTIN_IMAGE_PROVIDER_HOSTS,
+    signal,
+    errorLabel: "Image download host",
+    ...(dnsOptions ? { dnsOptions } : {}),
+  });
+
   return new Promise((resolve, reject) => {
     const request = get(url, {
       agent: false,
       signal,
+      ...(isHttps ? { rejectUnauthorized: true } : {}),
+      ...(sniServername ? { servername: sniServername } : {}),
       headers: { "Accept-Encoding": "identity" },
       // Return only checked addresses to the socket and keep the URL hostname for Host and TLS.
-      lookup: (hostname, options, callback) => {
-        dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
-          if (err) return callback(err, "", 0);
-          const allowed = addresses.filter(({ address, family }) =>
-            loopback
-              ? (family === 4 && IMAGE_LOOPBACK_V4.check(address, "ipv4")) || address === "::1"
-              : isPublicImageAddress(address, family),
-          );
-          const first = allowed[0];
-          if (!first) return callback(new Error("Image download host did not resolve to an allowed address"), "", 0);
-          if (options.all) callback(null, allowed);
-          else callback(null, first.address, first.family);
-        });
-      },
+      lookup,
     }, (incoming) => {
       try {
         const status = incoming.statusCode ?? 502;
@@ -888,6 +888,15 @@ export async function generateSpeechWithOpenAiCompat(
     }, configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const isTimeout =
+      (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+      signal.aborted;
+    if (!isTimeout && isAudioPreConnectError(err)) {
+      throw tagAudioProviderError(
+        makeAudioPreExecutionError(`Speech synthesis request failed (${provider}): ${msg}`, apiKey),
+        { reasonCode: "network_error", confirmedNotExecuted: true },
+      );
+    }
     throw makeRedactedError(`Speech synthesis request failed (${provider}): ${msg}`, apiKey, err);
   }
 
@@ -1091,6 +1100,15 @@ async function generateSpeechWithGeminiCompat(
         configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout =
+        (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) ||
+        signal.aborted;
+      if (!isTimeout && isAudioPreConnectError(err)) {
+        throw tagAudioProviderError(
+          makeAudioPreExecutionError(`Gemini-protocol TTS request failed (${provider}): ${msg}`, apiKey),
+          { reasonCode: "network_error", confirmedNotExecuted: true },
+        );
+      }
       throw makeRedactedError(`Gemini-protocol TTS request failed (${provider}): ${msg}`, apiKey, err);
     }
 
