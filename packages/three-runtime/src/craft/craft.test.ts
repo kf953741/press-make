@@ -537,6 +537,55 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
     expect(mock.isClosed()).toBe(false);
   });
 
+  it("synthesizes resonant clockwork gear/win/jam envelopes >=280ms, enforces strict mute silence, and disconnects nodes on reset", () => {
+    const mock = createMockAudioContext("running");
+    const synth = createCraftAudioSynth({
+      seed: 321,
+      audioContext: mock.ctx,
+    });
+
+    // Strict mute emits zero audio nodes
+    synth.setMuted(true);
+    expect(synth.playCue("gear_lock_click")).toBe(false);
+    expect(synth.getStats().createdNodeCount).toBe(0);
+    expect(synth.getStats().activeVoiceCount).toBe(0);
+
+    // Unmuted gear_lock_click schedules a resonant >=300ms brass spring/chime body
+    synth.setMuted(false);
+    expect(synth.playCue("gear_lock_click", { intensity: 1.0 })).toBe(true);
+    const gearStopTimes = mock.sources.map((src) => {
+      const stopMock = src.stop as ReturnType<typeof vi.fn>;
+      return Number(stopMock.mock.calls[0]?.[0] ?? 0) - mock.ctx.currentTime;
+    });
+    expect(Math.max(...gearStopTimes)).toBeGreaterThanOrEqual(0.32);
+
+    // Deadlock buzz and solve chime sustain >=300ms and >=600ms respectively
+    const beforeJamCount = mock.sources.length;
+    expect(synth.playCue("error_jam_buzz", { intensity: 1.0 })).toBe(true);
+    const jamStopTimes = mock.sources.slice(beforeJamCount).map((src) => {
+      const stopMock = src.stop as ReturnType<typeof vi.fn>;
+      return Number(stopMock.mock.calls[0]?.[0] ?? 0) - mock.ctx.currentTime;
+    });
+    expect(Math.max(...jamStopTimes)).toBeGreaterThanOrEqual(0.29);
+
+    const beforeSolveCount = mock.sources.length;
+    expect(synth.playCue("puzzle_solve_chime", { intensity: 1.0 })).toBe(true);
+    const solveStopTimes = mock.sources.slice(beforeSolveCount).map((src) => {
+      const stopMock = src.stop as ReturnType<typeof vi.fn>;
+      return Number(stopMock.mock.calls[0]?.[0] ?? 0) - mock.ctx.currentTime;
+    });
+    expect(Math.max(...solveStopTimes)).toBeGreaterThanOrEqual(0.65);
+
+    // Reset stops & disconnects all active voice nodes cleanly (leaving only the 2 bus nodes)
+    synth.reset(321);
+    expect(synth.getStats().activeVoiceCount).toBe(0);
+    expect(synth.getStats().activeNodeCount).toBe(2);
+
+    synth.dispose();
+    expect(synth.getStats().activeNodeCount).toBe(0);
+    expect(synth.getStats().disconnectedNodeCount).toBe(synth.getStats().createdNodeCount);
+  });
+
   it("bundles cleanly with real esbuild for browser targets with zero Node built-ins", async () => {
     const req = createRequire(new URL("../../../engines/three-3d/package.json", import.meta.url));
     const esbuild = req("esbuild") as {

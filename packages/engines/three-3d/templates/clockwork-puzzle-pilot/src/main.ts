@@ -319,10 +319,12 @@ function bootClockworkPilot(): void {
   };
 
   // --- Audio Context Tap (real WebAudio AnalyserNode + zero-asset Craft Audio Synth) ---
+  const CLOCKWORK_SYNTH_VOLUME = 0.62;
+  const AUDIO_ANALYSER_FFT_SIZE = 2048;
   let ownedAudioCtx: AudioContext | null = null;
   let audioTapGain: GainNode | null = null;
   let audioAnalyser: AnalyserNode | null = null;
-  const audioSampleBuffer = new Float32Array(256);
+  const audioSampleBuffer = new Float32Array(AUDIO_ANALYSER_FFT_SIZE);
 
   const audioContextFactory = () => {
     const AudioCtor =
@@ -335,7 +337,7 @@ function bootClockworkPilot(): void {
       tapGain.gain.value = muted ? 0 : 1;
       tapGain.connect(ctx.destination);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = AUDIO_ANALYSER_FFT_SIZE;
       tapGain.connect(analyser);
       ownedAudioCtx = ctx;
       audioTapGain = tapGain;
@@ -411,6 +413,7 @@ function bootClockworkPilot(): void {
     audioContextFactory,
   });
   craftSuite.cameraStager.setAnchor({ position: [0, 0.48, 0.05], subjectRadius: 2.35 });
+  craftSuite.juice.synth.setVolume(CLOCKWORK_SYNTH_VOLUME);
   craftSuite.juice.setMuted(muted);
 
   const mechCap = createMechanismGraphCapability({
@@ -892,12 +895,21 @@ function bootClockworkPilot(): void {
   }
 
   // --- Audio Helpers ---
+  function syncAudioTapGain(): void {
+    if (!audioTapGain) return;
+    const targetGain = muted ? 0 : 1;
+    if (ownedAudioCtx && Number.isFinite(ownedAudioCtx.currentTime)) {
+      const t = ownedAudioCtx.currentTime;
+      audioTapGain.gain.cancelScheduledValues(t);
+      audioTapGain.gain.setValueAtTime(targetGain, t);
+    }
+    audioTapGain.gain.value = targetGain;
+  }
+
   function setMuted(nextMuted: boolean): void {
     muted = Boolean(nextMuted);
     craftSuite.juice.setMuted(muted);
-    if (audioTapGain) {
-      audioTapGain.gain.value = muted ? 0 : 1;
-    }
+    syncAudioTapGain();
     btnMute.setAttribute("aria-pressed", String(muted));
     btnMute.textContent = muted ? "×" : "♪";
   }
@@ -1155,7 +1167,9 @@ function bootClockworkPilot(): void {
     phase = autoPlay ? "playing" : "menu";
 
     craftSuite.juice.reset(currentSeed);
+    craftSuite.juice.synth.setVolume(CLOCKWORK_SYNTH_VOLUME);
     craftSuite.juice.setMuted(muted);
+    syncAudioTapGain();
     craftSuite.cameraStager.setShot(autoPlay ? "core_action" : "opening", { immediate: true });
     session.load(buildRuntimeDocument(currentSeed), [mechCap.module, turnCtrl]);
     session.present(1, { fixedDt: FIXED_DT, elapsedSec: 0, camera, scene });
@@ -1649,6 +1663,15 @@ function bootClockworkPilot(): void {
     window.removeEventListener("resize", handleResize);
     detachSceneProbe();
     cleanupStageBridge();
+    try {
+      audioTapGain?.disconnect();
+      audioAnalyser?.disconnect();
+    } catch {
+      // Ignore disconnect errors during teardown
+    }
+    audioTapGain = null;
+    audioAnalyser = null;
+    ownedAudioCtx = null;
     craftSuite.dispose();
     gearGeoLarge.dispose();
     gearGeoMid.dispose();

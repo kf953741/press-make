@@ -86,7 +86,7 @@ export const CRAFT_JUICE_PRESETS: Readonly<Record<CraftJuiceCueId, CraftJuicePre
     particleSpread: 1.8,
     particleLifeSec: 0.32,
     colorSlot: "accent",
-    durationSec: 0.16,
+    durationSec: 0.36,
     pitchJitter: 0.04,
   },
   puzzle_solve_chime: {
@@ -97,7 +97,7 @@ export const CRAFT_JUICE_PRESETS: Readonly<Record<CraftJuiceCueId, CraftJuicePre
     particleSpread: 3.6,
     particleLifeSec: 0.68,
     colorSlot: "highlightWarmth",
-    durationSec: 0.62,
+    durationSec: 0.72,
     pitchJitter: 0.02,
   },
   error_jam_buzz: {
@@ -108,7 +108,7 @@ export const CRAFT_JUICE_PRESETS: Readonly<Record<CraftJuiceCueId, CraftJuicePre
     particleSpread: 2.2,
     particleLifeSec: 0.38,
     colorSlot: "secondary",
-    durationSec: 0.22,
+    durationSec: 0.32,
     pitchJitter: 0.03,
   },
 };
@@ -345,7 +345,19 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
       const gain = trackNode(audio.createGain(), true);
       gain.gain.value = muted ? 0 : masterVolume;
       if (audio.createDynamicsCompressor) {
-        const compressor = trackNode(audio.createDynamicsCompressor(), true);
+        const compressor = trackNode(audio.createDynamicsCompressor(), true) as CraftAudioNodeLike & {
+          threshold?: CraftAudioParamLike;
+          knee?: CraftAudioParamLike;
+          ratio?: CraftAudioParamLike;
+          attack?: CraftAudioParamLike;
+          release?: CraftAudioParamLike;
+        };
+        const tNow = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        compressor.threshold?.setValueAtTime(-8, tNow);
+        compressor.knee?.setValueAtTime(10, tNow);
+        compressor.ratio?.setValueAtTime(4, tNow);
+        compressor.attack?.setValueAtTime(0.003, tNow);
+        compressor.release?.setValueAtTime(0.15, tNow);
         gain.connect(compressor);
         compressor.connect(audio.destination);
       } else {
@@ -426,17 +438,30 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
       peakGain: number,
       startOffset = 0,
       filterHz?: number,
+      sustainFraction?: number,
     ): void => {
       const t0 = now + startOffset;
-      const t1 = t0 + Math.max(0.025, dur);
+      const clampedDur = Math.max(0.025, dur);
+      const t1 = t0 + clampedDur;
       const osc = addNode(audio.createOscillator());
       const env = addNode(audio.createGain());
       osc.type = type;
       osc.frequency.setValueAtTime(Math.max(30, fStart * pitch), t0);
       osc.frequency.exponentialRampToValueAtTime(Math.max(30, fEnd * pitch), t1);
 
+      const peak = Math.max(0.001, peakGain * intensity);
+      const attackEnd = t0 + Math.min(0.014, clampedDur * 0.25);
       env.gain.setValueAtTime(0.0001, t0);
-      env.gain.exponentialRampToValueAtTime(Math.max(0.001, peakGain * intensity), t0 + Math.min(0.014, dur * 0.25));
+      env.gain.exponentialRampToValueAtTime(peak, attackEnd);
+      if (
+        sustainFraction !== undefined &&
+        sustainFraction > 0 &&
+        sustainFraction < 1 &&
+        clampedDur >= 0.12
+      ) {
+        const bodyEnd = Math.max(attackEnd + 0.02, t0 + clampedDur * 0.72);
+        env.gain.exponentialRampToValueAtTime(Math.max(0.001, peak * sustainFraction), bodyEnd);
+      }
       env.gain.exponentialRampToValueAtTime(0.0001, t1);
 
       if (filterHz !== undefined) {
@@ -504,21 +529,27 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
           addNoise("lowpass", 640, 140, 0.9, 0.16, 0.28);
           break;
         case "clay_sculpt_tick":
-          addTone("triangle", 410, 290, 0.08, 0.18, 0, 1100);
-          addNoise("bandpass", 680, 520, 2.2, 0.11, 0.14);
+          addTone("triangle", 410, 290, 0.12, 0.2, 0, 1100, 0.38);
+          addNoise("bandpass", 680, 520, 2.2, 0.12, 0.14);
           break;
         case "gear_lock_click":
-          addTone("square", 1850, 1280, 0.055, 0.14, 0, 3200);
-          addTone("sine", 3320, 2950, 0.12, 0.11, 0.008);
+          // Tactile brass ratchet click + warm resonant mechanical spring & clockwork chime body (~360ms)
+          addTone("triangle", 1680, 1120, 0.075, 0.22, 0, 2800);
+          addTone("triangle", 587.33, 554.37, 0.355, 0.34, 0.008, 2200, 0.56);
+          addTone("sine", 880, 868, 0.345, 0.22, 0.016, undefined, 0.52);
+          addTone("sine", 2349.32, 2217.46, 0.22, 0.12, 0.01, undefined, 0.4);
           break;
         case "puzzle_solve_chime":
-          addTone("sine", 523.25, 523.25, 0.36, 0.18, 0.0);
-          addTone("sine", 783.99, 783.99, 0.42, 0.16, 0.09);
-          addTone("triangle", 1174.66, 1174.66, 0.52, 0.15, 0.18, 4200);
+          // Warm brass music-box / mantel-clock victory arpeggio (~720ms)
+          addTone("triangle", 523.25, 523.25, 0.42, 0.28, 0.0, 2800, 0.5);
+          addTone("sine", 659.25, 659.25, 0.44, 0.22, 0.07, undefined, 0.5);
+          addTone("sine", 783.99, 783.99, 0.48, 0.25, 0.14, undefined, 0.48);
+          addTone("triangle", 1046.5, 1046.5, 0.52, 0.22, 0.2, 4200, 0.46);
           break;
         case "error_jam_buzz":
-          addTone("sawtooth", 196, 142, 0.2, 0.2, 0, 760);
-          addTone("square", 277, 210, 0.18, 0.12, 0.015, 680);
+          // Mechanical detent bind / brass tooth jam warning (~320ms)
+          addTone("sawtooth", 185, 134, 0.3, 0.28, 0, 760, 0.48);
+          addTone("triangle", 262, 198, 0.28, 0.22, 0.015, 720, 0.46);
           break;
       }
     } catch {
