@@ -454,4 +454,94 @@ describe("SingleStageController deferred candidate/draft swap lifecycle", () => 
       stage.dispose();
     }
   });
+
+  it("commits unsealed swaps when requireFrameReady is false while keeping runtime-error rollback and digest-required candidate fail-closed behavior", async () => {
+    const stage = new SingleStageController();
+    const harness = createFakeIframeHarness(fakeWindow);
+    const previous = makePreview({
+      revision: 4,
+      baseUrl: "http://127.0.0.1:4160/v4",
+      origin: "http://127.0.0.1:4160",
+      artifactDigestHex: "",
+      bridgeNonce: "nonce-v4",
+    });
+    const unsealedDraft = makePreview({
+      isDraft: true,
+      revision: 4,
+      baseUrl: "http://127.0.0.1:4160/v4",
+      origin: "http://127.0.0.1:4160",
+      artifactDigestHex: "",
+      bridgeNonce: "nonce-v4",
+    });
+    try {
+      await stage.mount(harness.frame, { preview: previous, enableBridge: false });
+
+      // 1. Unsealed code-draft swap (`requireFrameReady: false`) succeeds after iframe load without waiting for pm:preview:frameReady
+      const settleOk = vi.fn(async (_accept: boolean) => true);
+      const mounted = await stage.mount(harness.frame, {
+        preview: unsealedDraft,
+        enableBridge: false,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => true,
+          requireFreezeFrame: false,
+          requireFrameReady: false,
+          settle: settleOk,
+        },
+      });
+      expect(mounted.mounted).toBe(true);
+      expect(harness.checkFrameCount).toBe(0);
+      expect(settleOk.mock.calls).toEqual([[true]]);
+      expect(stage.getCurrentPreview()).toBe(unsealedDraft);
+
+      // 2. Runtime errors during load STILL reject and roll back even when requireFrameReady is false
+      await stage.mount(harness.frame, { preview: previous, enableBridge: false });
+      harness.setAutoLoad(false);
+      const settleCrash = vi.fn(async (_accept: boolean) => false);
+      const crashing = stage.mount(harness.frame, {
+        preview: unsealedDraft,
+        enableBridge: false,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => true,
+          requireFreezeFrame: false,
+          requireFrameReady: false,
+          settle: settleCrash,
+        },
+      });
+      await vi.waitFor(() => expect(harness.navigations.at(-1)).toContain("http://127.0.0.1:4160/v4"));
+      harness.emitRuntimeError(unsealedDraft, "SyntaxError: bad draft");
+      harness.setAutoLoad(true);
+      harness.emitLoad();
+      await expect(crashing).rejects.toThrow("SyntaxError: bad draft");
+      expect(settleCrash.mock.calls).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(previous);
+
+      // 3. Default candidate swap (`requireFrameReady !== false`) fails closed immediately if artifactDigestHex is missing
+      const settleCandidate = vi.fn(async (_accept: boolean) => false);
+      await expect(
+        stage.mount(harness.frame, {
+          preview: makePreview({
+            isDraft: true,
+            candidateId: "44444444-4444-4444-8444-444444444444",
+            artifactDigestHex: "",
+            bridgeNonce: "nonce-cand-no-digest",
+          }),
+          enableBridge: false,
+          candidateSwap: {
+            canLeaveCurrentFrame: () => true,
+            canRestore: () => true,
+            requireFreezeFrame: false,
+            frameReadyTimeoutMs: 9_000,
+            settle: settleCandidate,
+          },
+        }),
+      ).rejects.toThrow("Candidate frame negotiation unavailable");
+      expect(harness.checkFrameCount).toBe(0);
+      expect(settleCandidate.mock.calls).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(previous);
+    } finally {
+      stage.dispose();
+    }
+  });
 });

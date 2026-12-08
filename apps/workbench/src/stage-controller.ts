@@ -72,6 +72,7 @@ export interface StageCandidateSwapOptions {
   canRestore(): boolean;
   settle(accept: boolean): Promise<boolean>;
   requireFreezeFrame?: boolean;
+  requireFrameReady?: boolean;
   preserveRollback?: () => boolean;
   restorePreview?: (previous: PreviewSessionInfo) => Promise<PreviewSessionInfo | null>;
   onRestored?: (preview: PreviewSessionInfo) => void;
@@ -490,7 +491,7 @@ export class SingleStageController {
         onAbort();
         return;
       }
-      if (!target || !preview.bridgeNonce) {
+      if (!target || !preview.bridgeNonce || !preview.artifactDigestHex) {
         finish(new Error("Candidate frame negotiation unavailable"));
         return;
       }
@@ -632,7 +633,7 @@ export class SingleStageController {
       }
 
       let bridgeResult: BridgeConnectResult = { mode: "legacy" };
-      if (swap) {
+      if (swap && swap.requireFrameReady !== false) {
         try {
           await this.waitForCandidateFrame(iframe, opts.preview, mountAbort.signal, swap.frameReadyTimeoutMs);
         } catch (err) {

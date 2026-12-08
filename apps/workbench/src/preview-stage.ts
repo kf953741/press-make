@@ -148,6 +148,7 @@ interface PreviewMountOptions {
   restorePreviousPreview?: (previous: PreviewSessionInfo) => Promise<PreviewSessionInfo | null>;
   deferStageCommit?: boolean;
   requireFreezeFrame?: boolean;
+  requireFrameReady?: boolean;
   resumeDraft?: () => Promise<PreviewSessionInfo | null>;
   preview?: PreviewSessionInfo;
   abCommit?: DeferredAbCommit;
@@ -1824,6 +1825,13 @@ export function createPreviewStage(context: PreviewStageContext) {
           });
         };
       } else {
+        // Non-candidate code-draft previews only use digest-pinned `pm:preview:frameReady`
+        // negotiation when the host returns a sealed artifact digest + bridge nonce.
+        // Unsealed preview hosts without a digest still keep load, bridge, runtime-error,
+        // and rollback protection via `candidateSwap`.
+        if (!candidateId && !isLiveGrowth) {
+          request.requireFrameReady = Boolean(info.artifactDigestHex && info.bridgeNonce);
+        }
         request.settleCandidate = async (accept) => {
           if (accept) {
             candidateAccepted = true;
@@ -2032,6 +2040,9 @@ export function createPreviewStage(context: PreviewStageContext) {
           ...(request.requireFreezeFrame !== undefined
             ? { requireFreezeFrame: request.requireFreezeFrame }
             : {}),
+          ...(request.requireFrameReady !== undefined
+            ? { requireFrameReady: request.requireFrameReady }
+            : {}),
           ...(request.restorePreviousPreview
             ? { restorePreview: request.restorePreviousPreview }
             : {}),
@@ -2081,6 +2092,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       stageState.aiPreviewPending = false;
       context.stream.renderStream();
     }
+    if (localState.draftRequest === request) localState.draftRequest = null;
     shell.updateStatusChrome();
     context.tuning.renderTuningPanel();
     context.revisions.renderVersionPopover();

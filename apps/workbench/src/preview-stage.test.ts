@@ -218,7 +218,13 @@ function createPreviewStageHarness() {
   });
 
   const domMap = new Map<string, FakeElement>();
-  const dom = new Proxy({ stageFrame, stageFrameBox: new FakeElement() }, {
+  const dom = new Proxy({
+    stageFrame,
+    stageFrameBox: new FakeElement(),
+    draftPreviewBar: new FakeElement(),
+    draftPreviewStatus: new FakeElement(),
+    btnStopDraftPreview: new FakeElement(),
+  }, {
     get(obj, prop: string) {
       if (prop in obj) return obj[prop as keyof typeof obj];
       let found = domMap.get(prop);
@@ -804,6 +810,88 @@ describe("createPreviewStage unified deferred prepare/settle handoff", () => {
       expect(startsBeforeSettlement).toBe(1);
       expect(h.stage.getCurrentPreview()?.candidateId).toBe(CAND_A);
       expect(h.startPreview).not.toHaveBeenCalled();
+    } finally {
+      h.stage.dispose();
+    }
+  });
+
+  it("transitions code-draft preview status from 正在构建草稿… to 草稿预览 · 未保存 on unsealed live-bridge hosts without hanging on pm:preview:frameReady", async () => {
+    const h = createPreviewStageHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({
+        preview: h.formalPreview,
+        muted: false,
+        captureFreeze: false,
+      });
+      h.state.shell.activeTab = "code";
+
+      let resolveDraftStart!: (info: Record<string, unknown>) => void;
+      h.startDraftPreview.mockImplementationOnce(
+        () => new Promise((resolve) => { resolveDraftStart = resolve; }),
+      );
+
+      // Start ordinary #btn-code-preview draft preview (no candidateId)
+      const draftPromise = h.previewStage.startDraftPreview([]);
+      expect(h.dom.draftPreviewBar.classList.contains("hidden")).toBe(false);
+      expect(h.dom.draftPreviewStatus.textContent).toBe("正在构建草稿…");
+      expect(h.dom.btnStopDraftPreview.textContent).toBe("取消构建");
+
+      // Host returns a live-bridge draft session without sealed artifactDigestHex; iframe never emits pm:preview:frameReady
+      const unsealedOrigin = "http://127.0.0.1:43127";
+      h.frameReadyByOrigin.set(unsealedOrigin, "stall");
+      resolveDraftStart({
+        isDraft: true,
+        draftId: "draft-test",
+        draftGeneration: 1,
+        baseRevision: 1,
+        projectSessionId: "sess-1",
+        seed: 42,
+        sceneId: "sky-archipelago",
+        baseUrl: `${unsealedOrigin}/v1`,
+        origin: unsealedOrigin,
+        bridgeNonce: "creator-journey-nonce",
+        frameAncestorsOrigin: "http://workbench.journey",
+      });
+
+      const mounted = await draftPromise;
+      expect(mounted).toMatchObject({ isDraft: true, origin: unsealedOrigin, revision: 1 });
+      expect(h.setActiveTab).toHaveBeenCalledWith("game");
+      expect(h.stage.getCurrentPreview()?.isDraft).toBe(true);
+      expect(h.dom.draftPreviewBar.classList.contains("hidden")).toBe(false);
+      expect(h.dom.draftPreviewStatus.textContent).toBe("草稿预览 · 未保存");
+      expect(h.dom.btnStopDraftPreview.textContent).toBe("退出预览");
+      expect(h.toasts).toEqual([]);
+
+      // Sealed code-draft previews WITH artifactDigestHex still wait for pm:preview:frameReady and transition cleanly once ready
+      const sealedOrigin = "http://127.0.0.1:52010";
+      const sealedDraft = {
+        draftId: "draft-2-sealed",
+        draftGeneration: 2,
+        isDraft: true as const,
+        projectId: "proj-test",
+        baseRevision: 1,
+        baseSourceRev: "rev-1",
+        projectSessionId: "sess-1",
+        baseUrl: sealedOrigin,
+        origin: sealedOrigin,
+        frameAncestorsOrigin: "pressmake://workbench",
+        bridgeNonce: "nonce-sealed-draft",
+        artifactDigestHex: "9".repeat(64),
+        artifactDigestLabel: "999999999999",
+        seed: 42,
+        sceneId: "sky-archipelago",
+        buildDurationMs: 12,
+        warnings: [],
+      };
+      h.frameReadyByOrigin.set(sealedOrigin, { ...sealedDraft, revision: 1, isPrebuiltSample: false });
+      h.startDraftPreview.mockResolvedValueOnce(sealedDraft);
+      const sealedMounted = await h.previewStage.startDraftPreview([
+        { path: "src/main.ts", content: "console.log('ok');" },
+      ]);
+      expect(sealedMounted?.origin).toBe(sealedOrigin);
+      expect(h.dom.draftPreviewBar.classList.contains("hidden")).toBe(false);
+      expect(h.dom.draftPreviewStatus.textContent).toBe("草稿预览 · 未保存");
+      expect(h.toasts).toEqual([]);
     } finally {
       h.stage.dispose();
     }
