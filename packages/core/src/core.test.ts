@@ -631,9 +631,11 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(run).toHaveBeenCalledOnce();
     const prompt = run.mock.calls[0]![0].systemPrompt;
     if (engineId === "phaser-2d") {
-      expect(prompt).not.toContain("pressmake_generate_3d_model");
+      expect(prompt).not.toContain("generate_3d_model");
     } else {
-      expect(prompt).toMatch(/pressmake_library_search[\s\S]*pressmake_generate_3d_model[\s\S]*assets\.manifest\.json[\s\S]*pressmake_playtest_candidate/);
+      expect(prompt).toMatch(
+        /pressmake_asset \(action: "library_search"\)[\s\S]*pressmake_asset \(action: "generate_3d_model"\)[\s\S]*assets\.manifest\.json[\s\S]*pressmake_verify \(action: "playtest_candidate"\)/,
+      );
     }
   });
 

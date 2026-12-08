@@ -1,7 +1,7 @@
 ---
 name: combat-and-telemetry
 description: Character combat & locomotion (animation graph, IK, hit-stop/flinch, weapon ribbons, trauma camera) plus the full truthful telemetry, picking and audio snapshot contract for Three.js games.
-triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, shooter, shoot, hit, character, humanoid, walk, run, jump, platformer, adventure, action, rpg, souls, 战斗, 格斗, 动作, 打击, 敌人, 角色, 冒险, 射击, telemetry, custom-3d-runtime, audio, bgm, sfx, sound, music, 音频, 音效, 配乐]
+triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, shooter, shoot, hit, character, humanoid, walk, run, jump, platformer, adventure, action, rpg, souls, 战斗, 格斗, 动作, 打击, 敌人, 角色, 冒险, 射击, telemetry, audio, bgm, sfx, sound, music, 音频, 音效, 配乐]
 ---
 
 # three-3d-creator reference — Combat, characters & telemetry

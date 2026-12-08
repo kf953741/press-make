@@ -11,6 +11,6 @@ description: "9:16 vertical mobile playable-ad craft: instant 3-second hook, one
 - Deliver a mini emotional payoff within 5-10 seconds (squad multiplication, combo surge, or boss clash) and a snappy restart/CTA flow.
 
 ## Offline Playable Bundle Hygiene
-- Keep total bundled output lean (target `<= 2 MiB` gzipped for strict ad networks, `<= 5 MiB` maximum): prefer procedural WebAudio/WAV synth (`pressmake_generate_audio`) and compact crisp sprites over oversized textures.
+- Keep total bundled output lean (target `<= 2 MiB` gzipped for strict ad networks, `<= 5 MiB` maximum): prefer procedural WebAudio/WAV synth (`pressmake_audio`, `action: "procedural"`) and compact crisp sprites over oversized textures.
 - Never load external CDNs, remote fonts, or third-party scripts; all assets must resolve cleanly from relative `./assets/` paths so single-file offline HTML export works identically under `file://` and MRAID containers.
 - Clear active pointer/drag state cleanly on `pointercancel`, `pointerup`, `blur`, and restart so mobile touch gestures never stick.

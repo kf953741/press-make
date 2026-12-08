@@ -65,15 +65,15 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("createTopDownCamera");
     expect(prompt).not.toContain("Lock 30s core loop");
 
-    // Exact offline art-kit IDs and runtime asset checks.
-    expect(prompt).toContain("pressmake_materialize_art_kit");
+    // Exact offline art-kit IDs and unified tool surface defaults.
+    expect(prompt).toContain('pressmake_asset (action: "materialize_art_kit")');
     expect(prompt).toContain("hdri/golden-coast");
     expect(prompt).toContain("pbr/asphalt/diff");
     expect(prompt).toContain("models/coastal_kit");
     expect(prompt).toContain("hdri/night-city");
     expect(prompt).toContain("models/city_kit");
-    expect(prompt).toContain("pressmake_generate_3d_model");
-    expect(prompt).toContain("pressmake_process_3d_actor");
+    expect(prompt).toContain('pressmake_asset (action: "generate_3d_model")');
+    expect(prompt).toContain('pressmake_asset (action: "process_3d_actor")');
     expect(prompt).toContain("actual mesh and articulation");
 
     // Anti-slop bans
@@ -89,9 +89,21 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("Explicit creator requirements and approved plans");
     expect(prompt).toContain("Write design-constraints.json.experienceProbe");
     expect(prompt).toContain("Assert its player-visible consequence");
-    expect(prompt).toContain("Call pressmake_playtest_candidate with both viewports after the core action works.");
+    expect(prompt).toContain('Call pressmake_verify (action: "playtest_candidate") with both viewports after the core action works');
     expect(prompt).toContain("3D asset production:");
     expect(prompt).toContain("## Versioned Design Constraints (Amalfi Sunset Drift)");
+
+    // Explicit legacy toolSurface override stays supported for legacy callers/tests.
+    const legacyPrompt = buildSystemPrompt(
+      makeProject({ engineId: "three-3d", skeletonId: "blank", name: "Amalfi Sunset Drift" }),
+      "## Versioned Design Constraints (Amalfi Sunset Drift)",
+      [],
+      { toolSurface: "legacy" },
+    );
+    expect(legacyPrompt).toContain("pressmake_materialize_art_kit");
+    expect(legacyPrompt).toContain("pressmake_generate_3d_model");
+    expect(legacyPrompt).toContain("pressmake_process_3d_actor");
+    expect(legacyPrompt).toContain("Call pressmake_playtest_candidate with both viewports after the core action works");
   });
 
   it.each([
@@ -120,7 +132,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     } else {
       expect(prompt).not.toContain("3D asset production:");
       expect(prompt).toContain("2D asset production:");
-      expect(prompt).toContain("pressmake_image_process");
+      expect(prompt).toContain('pressmake_asset (action: "process_image")');
       expect(prompt).toContain("normalize_frames");
       expect(prompt).toContain("make_tileable");
       expect(prompt).toContain("derive_pbr");
@@ -172,7 +184,8 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(coastalBlock).toContain("@pressmake/three-runtime/path-surface");
     expect(coastalBlock).toContain("@pressmake/three-runtime/facade-material");
     expect(coastalBlock).toContain("@pressmake/three-runtime/hero-presentation");
-    expect(coastalBlock).toContain("pressmake_materialize_art_kit");
+    expect(coastalBlock).toContain('pressmake_asset (action: "materialize_art_kit")');
+    expect(coastalBlock).not.toContain("pressmake_materialize_art_kit");
     expect(coastalBlock).toContain("hdri/golden-coast");
     expect(coastalBlock).toContain("pbr/asphalt/diff");
     expect(coastalBlock).toContain("pbr/limestone/diff");
@@ -190,7 +203,8 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     const godotSpec = getLookSpecForPreset("godot-forward-plus");
     const godotBlock = formatLookSpecPromptBlock(godotSpec);
     expect(godotBlock).not.toContain("@pressmake/three-runtime/");
-    expect(godotBlock).toContain("pressmake_materialize_art_kit");
+    expect(godotBlock).toContain('pressmake_asset (action: "materialize_art_kit")');
+    expect(godotBlock).not.toContain("pressmake_materialize_art_kit");
 
     const kartSpec = resolveLookSpecForPrompt("我想要一个类似跑跑卡丁车一样的游戏", "three-3d");
     const kartBlock = formatLookSpecPromptBlock(kartSpec);

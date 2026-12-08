@@ -114,12 +114,18 @@ export async function submitAgentTurnOp(
       sealedConstraints?.creatorRequest === originalCreateRequest ? sealedConstraints.firstPlayablePrompt : undefined;
     const turnPrompt = initialApproved?.plan.prompt ?? preparedPrompt ?? req.prompt;
     const artDirectionHint = formatArtDirectionHint(sealedConstraints?.artDirection);
+    const isInitialCreate = req.expectedRevision === 0;
+    const skillTurnKind = isInitialCreate ? ("create" as const) : ("edit" as const);
+    const skillResolveOpts = {
+      ...(artDirectionHint ? { artDirectionHint } : {}),
+      turnKind: skillTurnKind,
+    };
     let skills = await host.listSkillsForProject(ctx);
     let invoked = resolveInvokedSkills(
       turnPrompt,
       skills,
       resolveInitialTurnProject(ctx.project, currentBase.revision, turnPrompt, artDirectionHint),
-      artDirectionHint ? { artDirectionHint } : undefined,
+      skillResolveOpts,
     );
     if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
       throw new PlanStaleError();
@@ -149,7 +155,7 @@ export async function submitAgentTurnOp(
         turnPrompt,
         skills,
         ctx.project,
-        artDirectionHint ? { artDirectionHint } : undefined,
+        skillResolveOpts,
       );
     }
 
@@ -360,7 +366,7 @@ export async function submitAgentTurnOp(
           turnPrompt,
           skills,
           ctx.project,
-          artDirectionHint ? { artDirectionHint } : undefined,
+          skillResolveOpts,
         );
         if (rechecked.fingerprint !== initialApproved.invokedSkillsFingerprint) throw new PlanStaleError();
         invoked = rechecked;
@@ -379,7 +385,6 @@ export async function submitAgentTurnOp(
             formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
           ].filter(Boolean).join("\n")
         : undefined;
-      const isInitialCreate = req.expectedRevision === 0;
       const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
       const res = await host.runOrchestratedTurn({
         ctx,
@@ -398,7 +403,11 @@ export async function submitAgentTurnOp(
         skills: toCodingSkills(skills),
         ...(invoked.block || artwork || preparedPrompt ? { extraSystemPromptBlocks: [
           invoked.block,
-          preparedPrompt ? 'Once a small complete gameplay loop runs, use pressmake_verify with action "play_session" and sessionAction "open" (or pressmake_play_session with action "open") before adding optional polish. After opening, use real controls to exercise the primary action and restart. This makes the same build available for the creator to try.' : undefined,
+          preparedPrompt
+            ? toolSurface === "unified"
+              ? 'Once a small complete gameplay loop runs, use pressmake_verify (action: "play_session", sessionAction: "open") before adding optional polish. After opening, use real controls to exercise the primary action and restart. This makes the same build available for the creator to try.'
+              : 'Once a small complete gameplay loop runs, use pressmake_play_session (action: "open") before adding optional polish. After opening, use real controls to exercise the primary action and restart. This makes the same build available for the creator to try.'
+            : undefined,
           artwork?.guidance,
         ].filter(
           (block): block is string => Boolean(block),

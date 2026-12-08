@@ -49,6 +49,11 @@ export const MAX_INVOKED_SKILLS_PROMPT_CHARS = 48_000;
 export const MIN_INVOKED_SKILL_SHARE_CHARS = 1_200;
 export const MAX_SKILL_REFERENCES = 8;
 export const MAX_ATTACHED_REFERENCES_PER_SKILL = 2;
+/** References at or below this length inline directly; larger references emit a concise non-truncated Reference Index. */
+export const INLINE_SMALL_REFERENCE_MAX_CHARS = 1_200;
+
+export type SkillReferenceRenderMode = "index" | "inline";
+export type SkillTurnKind = "create" | "edit" | "repair";
 
 /** An on-demand topic reference stored next to a skill as `<slug>/references/<name>.md`. */
 export interface SkillReferenceEntry {
@@ -535,6 +540,7 @@ export interface InvokedSkillInclusionMeta {
   fullChars: number;
   truncated: boolean;
   dropped: boolean;
+  indexed?: boolean;
   attachedReferences: string[];
 }
 
@@ -545,14 +551,122 @@ export interface FormattedInvokedSkillsPrompt {
   truncated: boolean;
   droppedSlugs: string[];
   truncatedSlugs: string[];
+  indexedSlugs: string[];
   skills: InvokedSkillInclusionMeta[];
-  attachedReferences: Array<{ skillSlug: string; refSlug: string; sha256Hex: string; truncated: boolean }>;
+  attachedReferences: Array<{
+    skillSlug: string;
+    refSlug: string;
+    sha256Hex: string;
+    truncated: boolean;
+    mode?: "indexed" | "inline";
+  }>;
 }
 
 export interface FormatInvokedSkillsOptions {
   maxChars?: number;
   matchText?: string;
   maxReferencesPerSkill?: number;
+  referenceMode?: SkillReferenceRenderMode;
+  indexedSkillSlugs?: ReadonlySet<string>;
+  stagedSkillsRoot?: string;
+}
+
+export interface ResolveInvokedSkillsOptions {
+  artDirectionHint?: string;
+  turnKind?: SkillTurnKind;
+  referenceMode?: SkillReferenceRenderMode;
+  stagedSkillsRoot?: string;
+}
+
+const GENERIC_MATCH_TOKENS = new Set(["custom-3d-runtime", "custom-2d-runtime", "blank"]);
+
+const OPTIONAL_EDIT_SKILL_DOMAIN_PATTERNS: Readonly<Record<string, RegExp>> = {
+  "3d-asset-pipeline":
+    /\b(?:3d|glb|gltf|model|mesh|rig|rigging|bone|skeleton|socket|animation|anim|clip|avatar|character|hero|humanoid|vehicle|kart|car|prop|blender|blend|texture|pbr|material|lighting|shadow|shader|art[- ]?kit|voxa|asset|manifest)\b|模型|骨骼|绑定|动画|角色|载具|材质|贴图|光照|阴影|美术|资产/i,
+  "sprite-2d-pipeline":
+    /\b(?:sprite|spritesheet|tileset|tilemap|pixel|texture|image|png|background|backdrop|icon|portrait|poster|art|normal[- ]?map|pbr|light2d|frame|animation|anim|asset|manifest)\b|精灵|贴图|像素|图片|图像|背景|图标|海报|美术|动画|素材/i,
+  "game-ui-frontend":
+    /\b(?:ui|hud|menu|title|button|cta|overlay|modal|dialog|panel|layout|mobile|portrait|landscape|touch|gesture|thumb|joystick|d-?pad|control|controls|nine[- ]?slice|9-?slice|skin|font|text|label|score\s*(?:bar|board|display)|health\s*bar|hp\s*bar|viewport|safe[- ]?area|responsive|css|dom)\b|界面|按钮|菜单|标题|触控|手势|摇杆|手机|竖屏|横屏|血条|布局|弹窗|面板|字体|控件|皮肤/i,
+  "visual-juice-vfx":
+    /\b(?:vfx|fx|particle|particles|juice|shake|camera\s*shake|hit[- ]?stop|flash|trail|ribbon|slash|spark|explosion|smoke|bloom|glow|shader|post[- ]?process|audio|sfx|bgm|sound|music|feedback|feel|impact|squash|stretch|dust|ripple|caustic|water|flame|fire|laser|beam)\b|特效|粒子|打击感|震屏|顿帧|闪白|拖尾|刀光|火花|爆炸|烟雾|光效|后处理|音效|音乐|配乐|手感|反馈|水花|火焰/i,
+  "game-playtest-qa":
+    /\b(?:playtest|qa|test|verify|verification|probe|experienceprobe|regression|screenshot|capture|audit|smoke|console\s*error|page\s*error|telemetry|snapshot|hook|fps|performance|perf|frame\s*rate|self[- ]?test|play_session|playtest_candidate)\b|测试|验测|验收|截图|审计|性能|帧率|回归|报错|探针/i,
+};
+
+function extractReferenceSections(body: string, maxSections = 10): string[] {
+  const headings: string[] = [];
+  for (const rawLine of body.split("\n")) {
+    const match = /^##\s+(.+)$/.exec(rawLine.trim());
+    if (!match) continue;
+    const title = match[1]!.replace(/\s+/g, " ").trim();
+    if (title) headings.push(title);
+    if (headings.length >= maxSections) break;
+  }
+  return headings;
+}
+
+function formatStagedSkillPath(skill: LoadedSkillEntry, stagedSkillsRoot?: string): string {
+  if (stagedSkillsRoot) return path.join(stagedSkillsRoot, skill.slug, "SKILL.md");
+  if (skill.scope === "project") return `.pressmake/skills/${skill.slug}/SKILL.md`;
+  return `${skill.slug}/SKILL.md (staged skill directory)`;
+}
+
+function formatStagedReferencePath(
+  skill: LoadedSkillEntry,
+  ref: SkillReferenceEntry,
+  stagedSkillsRoot?: string,
+): string {
+  if (stagedSkillsRoot) return path.join(stagedSkillsRoot, skill.slug, "references", `${ref.slug}.md`);
+  if (skill.scope === "project") return `.pressmake/skills/${skill.slug}/references/${ref.slug}.md`;
+  return `${skill.slug}/references/${ref.slug}.md (sibling to staged ${skill.slug}/SKILL.md)`;
+}
+
+function renderIndexedSkillBody(skill: LoadedSkillEntry, stagedSkillsRoot?: string): string {
+  const summary = skill.description || skill.bodyPreview || skill.name;
+  const stagedPath = formatStagedSkillPath(skill, stagedSkillsRoot);
+  return `${summary}\nRead full skill via \`read_file\`: \`${stagedPath}\` (${skill.body.length} chars full).`;
+}
+
+function renderReferenceIndexBody(
+  skill: LoadedSkillEntry,
+  ref: SkillReferenceEntry,
+  stagedSkillsRoot?: string,
+): string {
+  const firstNonHeading = ref.body
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith("#"));
+  const summary = ref.description || clipText(firstNonHeading?.replace(/^[-*]\s*/, "") ?? ref.name, 220);
+  const sections = extractReferenceSections(ref.body);
+  const stagedPath = formatStagedReferencePath(skill, ref, stagedSkillsRoot);
+  return [
+    `Summary: ${summary}`,
+    sections.length > 0 ? `Sections: ${sections.join(" | ")}` : "",
+    `Read full reference via \`read_file\`: \`${stagedPath}\` (${ref.body.length} chars full).`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function resolveIndexedSkillSlugsForTurn(
+  invoked: readonly LoadedSkillEntry[],
+  prompt: string,
+  explicitSkills: readonly string[],
+  turnKind: SkillTurnKind,
+): Set<string> {
+  const indexed = new Set<string>();
+  if (turnKind === "create") return indexed;
+  const explicitSet = new Set(explicitSkills);
+  for (const skill of invoked) {
+    if (explicitSet.has(skill.slug)) continue;
+    if (skill.scope === "project") continue;
+    const domainPattern = OPTIONAL_EDIT_SKILL_DOMAIN_PATTERNS[skill.slug];
+    if (!domainPattern) continue;
+    if (!domainPattern.test(prompt)) {
+      indexed.add(skill.slug);
+    }
+  }
+  return indexed;
 }
 
 function allocateFairQuotas(lengths: readonly number[], budget: number): number[] {
@@ -645,8 +759,9 @@ function selectMatchingReferences(
 
 /**
  * Formats invoked skills using max-min fair quota allocation across all selected skills so long
- * earlier skills can never starve or drop later skills. Optional matched `references/*.md` entries
- * only consume leftover budget after every core SKILL.md body fits in full.
+ * earlier skills can never starve or drop later skills. Large matched `references/*.md` entries
+ * render as concise, non-truncated Reference Index pointers by default so agents can `read_file`
+ * them on demand without hitting prompt ceilings or silent truncation.
  */
 export function formatInvokedSkillsPromptResult(
   skills: readonly LoadedSkillEntry[],
@@ -662,6 +777,7 @@ export function formatInvokedSkillsPromptResult(
       truncated: false,
       droppedSlugs: [],
       truncatedSlugs: [],
+      indexedSlugs: [],
       skills: [],
       attachedReferences: [],
     };
@@ -672,21 +788,30 @@ export function formatInvokedSkillsPromptResult(
     "Apply the following skills selected for this project and creator request.",
   ];
   const preambleLen = sections.join("\n").length;
-  const headers = skills.map((skill) => `\n### $${skill.slug} (${skill.name} · ${skill.scope})\n`);
+  const isIndexedSkill = skills.map((skill) => Boolean(options?.indexedSkillSlugs?.has(skill.slug)));
+  const skillBodies = skills.map((skill, idx) =>
+    isIndexedSkill[idx] ? renderIndexedSkillBody(skill, options?.stagedSkillsRoot) : skill.body,
+  );
+  const headers = skills.map(
+    (skill, idx) => `\n### $${skill.slug} (${skill.name} · ${skill.scope}${isIndexedSkill[idx] ? " · indexed" : ""})\n`,
+  );
   const fixedOverhead = preambleLen + headers.reduce((sum, header) => sum + 1 + header.length, 0);
 
-  const metaBySkill: InvokedSkillInclusionMeta[] = skills.map((skill) => ({
+  const metaBySkill: InvokedSkillInclusionMeta[] = skills.map((skill, idx) => ({
     slug: skill.slug,
     scope: skill.scope,
     includedChars: 0,
     fullChars: skill.body.length,
     truncated: false,
     dropped: false,
+    ...(isIndexedSkill[idx] ? { indexed: true } : {}),
     attachedReferences: [],
   }));
   const droppedSlugs: string[] = [];
   const truncatedSlugs: string[] = [];
+  const indexedSlugs: string[] = [];
   const attachedReferences: FormattedInvokedSkillsPrompt["attachedReferences"] = [];
+  let droppedMatchedReference = false;
 
   if (preambleLen > maxChars) {
     sections.length = 0;
@@ -705,47 +830,84 @@ export function formatInvokedSkillsPromptResult(
         droppedSlugs.push(skill.slug);
         continue;
       }
-      const rendered = renderAllocatedBody(skill.body, remaining, skill.slug);
+      const rendered = renderAllocatedBody(skillBodies[i]!, remaining, skill.slug);
       sections.push(header + rendered.text);
       used += 1 + header.length + rendered.text.length;
       metaBySkill[i]!.includedChars = rendered.keptChars;
       metaBySkill[i]!.truncated = rendered.truncated;
+      if (isIndexedSkill[i]) indexedSlugs.push(skill.slug);
       if (rendered.truncated) truncatedSlugs.push(skill.slug);
     }
   } else {
     const coreBudget = maxChars - fixedOverhead;
-    const quotas = allocateFairQuotas(skills.map((skill) => skill.body.length), coreBudget);
+    const quotas = allocateFairQuotas(skillBodies.map((body) => body.length), coreBudget);
     const refInsertions = new Map<number, string[]>();
 
-    const allCoreUntruncated = quotas.every((quota, idx) => quota >= skills[idx]!.body.length);
-    if (allCoreUntruncated && options?.matchText) {
-      const usedByCore = fixedOverhead + quotas.reduce((sum, quota) => sum + quota, 0);
-      const unusedBudget = maxChars - usedByCore;
+    const allCoreUntruncated = quotas.every((quota, idx) => quota >= skillBodies[idx]!.length);
+    if (options?.matchText) {
       const matched = selectMatchingReferences(
         skills,
         options.matchText,
         options.maxReferencesPerSkill ?? MAX_ATTACHED_REFERENCES_PER_SKILL,
       );
-      if (matched.length > 0 && unusedBudget > 240) {
-        const refHeaders = matched.map((m) => `\n#### Reference: $${m.skillSlug}/references/${m.ref.slug}.md (${m.ref.name})\n`);
-        const refFixed = refHeaders.reduce((sum, header) => sum + 1 + header.length, 0);
-        if (unusedBudget > refFixed + matched.length * 120) {
-          const refQuotas = allocateFairQuotas(matched.map((m) => m.ref.body.length), unusedBudget - refFixed);
-          for (let i = 0; i < matched.length; i++) {
-            const item = matched[i]!;
-            const quota = refQuotas[i]!;
-            if (quota < item.ref.body.length && quota < 120) continue;
-            const rendered = renderAllocatedBody(item.ref.body, quota, `${item.skillSlug}/${item.ref.slug}`);
-            const bucket = refInsertions.get(item.skillIndex) ?? [];
-            bucket.push(refHeaders[i]! + rendered.text);
-            refInsertions.set(item.skillIndex, bucket);
-            metaBySkill[item.skillIndex]!.attachedReferences.push(item.ref.slug);
-            attachedReferences.push({
-              skillSlug: item.skillSlug,
-              refSlug: item.ref.slug,
-              sha256Hex: item.ref.sha256Hex,
-              truncated: rendered.truncated,
-            });
+      if (matched.length > 0) {
+        if (!allCoreUntruncated) {
+          droppedMatchedReference = true;
+        } else {
+          const usedByCore = fixedOverhead + quotas.reduce((sum, quota) => sum + quota, 0);
+          const unusedBudget = maxChars - usedByCore;
+          const preparedRefs = matched.map((m) => {
+            const skill = skills[m.skillIndex]!;
+            const mode: "indexed" | "inline" =
+              options.referenceMode === "inline"
+                ? "inline"
+                : options.referenceMode === "index"
+                  ? "indexed"
+                  : m.ref.body.length <= INLINE_SMALL_REFERENCE_MAX_CHARS
+                    ? "inline"
+                    : "indexed";
+            const header =
+              mode === "indexed"
+                ? `\n#### Reference Index: $${m.skillSlug}/references/${m.ref.slug}.md (${m.ref.name})\n`
+                : `\n#### Reference: $${m.skillSlug}/references/${m.ref.slug}.md (${m.ref.name})\n`;
+            const body =
+              mode === "indexed"
+                ? renderReferenceIndexBody(skill, m.ref, options.stagedSkillsRoot)
+                : m.ref.body;
+            return { item: m, mode, header, body };
+          });
+          const refFixed = preparedRefs.reduce((sum, entry) => sum + 1 + entry.header.length, 0);
+          if (unusedBudget > refFixed + preparedRefs.length * 120) {
+            const refQuotas = allocateFairQuotas(
+              preparedRefs.map((entry) => entry.body.length),
+              unusedBudget - refFixed,
+            );
+            for (let i = 0; i < preparedRefs.length; i++) {
+              const entry = preparedRefs[i]!;
+              const quota = refQuotas[i]!;
+              if (quota < entry.body.length && quota < 120) {
+                droppedMatchedReference = true;
+                continue;
+              }
+              const rendered = renderAllocatedBody(
+                entry.body,
+                quota,
+                `${entry.item.skillSlug}/${entry.item.ref.slug}`,
+              );
+              const bucket = refInsertions.get(entry.item.skillIndex) ?? [];
+              bucket.push(entry.header + rendered.text);
+              refInsertions.set(entry.item.skillIndex, bucket);
+              metaBySkill[entry.item.skillIndex]!.attachedReferences.push(entry.item.ref.slug);
+              attachedReferences.push({
+                skillSlug: entry.item.skillSlug,
+                refSlug: entry.item.ref.slug,
+                sha256Hex: entry.item.ref.sha256Hex,
+                truncated: rendered.truncated,
+                mode: entry.mode,
+              });
+            }
+          } else {
+            droppedMatchedReference = true;
           }
         }
       }
@@ -753,23 +915,30 @@ export function formatInvokedSkillsPromptResult(
 
     for (let i = 0; i < skills.length; i++) {
       const skill = skills[i]!;
-      const rendered = renderAllocatedBody(skill.body, quotas[i]!, skill.slug);
+      const rendered = renderAllocatedBody(skillBodies[i]!, quotas[i]!, skill.slug);
       sections.push(headers[i]! + rendered.text);
       for (const refSection of refInsertions.get(i) ?? []) sections.push(refSection);
       metaBySkill[i]!.includedChars = rendered.keptChars;
       metaBySkill[i]!.truncated = rendered.truncated;
+      if (isIndexedSkill[i]) indexedSlugs.push(skill.slug);
       if (rendered.truncated) truncatedSlugs.push(skill.slug);
     }
   }
 
   const block = sections.join("\n").trim();
+  const anyReferenceTruncated = attachedReferences.some((ref) => ref.truncated);
   return {
     block,
     totalChars: block.length,
     maxChars,
-    truncated: truncatedSlugs.length > 0 || droppedSlugs.length > 0,
+    truncated:
+      truncatedSlugs.length > 0 ||
+      droppedSlugs.length > 0 ||
+      anyReferenceTruncated ||
+      droppedMatchedReference,
     droppedSlugs,
     truncatedSlugs,
+    indexedSlugs,
     skills: metaBySkill,
     attachedReferences,
   };
@@ -786,7 +955,7 @@ export function resolveInvokedSkills(
   prompt: string,
   skills: readonly LoadedSkillEntry[],
   project: ProjectMeta,
-  opts?: { artDirectionHint?: string },
+  opts?: ResolveInvokedSkillsOptions,
 ) {
   const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
   const explicitSkills = parseSkillMentions(prompt, [...bySlug.keys()]);
@@ -860,20 +1029,29 @@ export function resolveInvokedSkills(
     return skill && (!skill.disableModelInvocation || explicitSkills.includes(slug)) ? [skill] : [];
   });
   const lookSpecBlock = lookSpec ? formatLookSpecPromptBlock(lookSpec) : "";
+  const nonGenericToken = (value?: string): string | undefined => {
+    const trimmed = value?.trim();
+    if (!trimmed || GENERIC_MATCH_TOKENS.has(trimmed.toLowerCase())) return undefined;
+    return trimmed;
+  };
   const matchText = [
     prompt,
-    project.archetypeId,
-    project.skeletonId,
+    nonGenericToken(project.archetypeId),
+    nonGenericToken(project.skeletonId),
     project.lookPreset,
     project.worldTheme,
-    route.archetypeId,
-    route.directorHint,
+    nonGenericToken(route.archetypeId),
     artDirectionHint,
   ].filter(Boolean).join(" ").toLowerCase();
   const context = [archetypeBlock, lookSpecBlock].filter(Boolean).join("\n\n");
+  const turnKind: SkillTurnKind = opts?.turnKind ?? "create";
+  const indexedSkillSlugs = resolveIndexedSkillSlugsForTurn(invoked, prompt, explicitSkills, turnKind);
   const formattedSkills = formatInvokedSkillsPromptResult(invoked, {
     matchText,
     maxChars: MAX_INVOKED_SKILLS_PROMPT_CHARS - (context ? context.length + 2 : 0),
+    ...(indexedSkillSlugs.size > 0 ? { indexedSkillSlugs } : {}),
+    ...(opts?.referenceMode ? { referenceMode: opts.referenceMode } : {}),
+    ...(opts?.stagedSkillsRoot ? { stagedSkillsRoot: opts.stagedSkillsRoot } : {}),
   });
   const fingerprints = invoked.map(({ slug, scope, sha256Hex }) => [slug, scope, sha256Hex]);
   for (const ref of formattedSkills.attachedReferences) {

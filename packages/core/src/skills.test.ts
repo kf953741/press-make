@@ -306,11 +306,14 @@ describe("Project skill mutation and discovery", () => {
       servingProfile: "standard-static",
       createdAt: "2026-12-08T00:00:00.000Z",
     });
-    expect(waterCausticsInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "three-runtime-api")).toBe(true);
+    expect(waterCausticsInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "three-runtime-api" && r.mode === "indexed" && !r.truncated)).toBe(true);
+    expect(waterCausticsInvoked.block).toContain("#### Reference Index: $three-3d-creator/references/three-runtime-api.md");
     expect(waterCausticsInvoked.block).toContain("@pressmake/three-runtime/reactive-water");
-    expect(waterCausticsInvoked.block).toContain("water.dispose()");
+    expect(waterCausticsInvoked.block).toContain("three-3d-creator/references/three-runtime-api.md");
+    const runtimeApiRef = threeSkills.find((s) => s.slug === "three-3d-creator")!.references!.find((r) => r.slug === "three-runtime-api")!;
+    expect(runtimeApiRef.body).toContain("water.dispose()");
     expect(waterCausticsInvoked.promptMeta.truncated).toBe(false);
-    expect(waterCausticsInvoked.block.length).toBeLessThanOrEqual(MAX_INVOKED_SKILLS_PROMPT_CHARS);
+    expect(waterCausticsInvoked.block.length).toBeLessThan(36_000);
 
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.references?.map((r) => r.slug).sort()).toEqual([
@@ -374,5 +377,104 @@ describe("Project skill mutation and discovery", () => {
         expect(res.block, `${engineId} blank missing $${slug}`).toContain(`### $${slug}`);
       }
     }
+  });
+
+  it("prevents custom-3d-runtime trigger pollution, reports reference truncation honestly, and scopes optional skills on narrow edit turns", async () => {
+    const studioSkillsDir = fileURLToPath(new URL("../../agent/skills/", import.meta.url));
+    const threeSkills = await listAvailableSkills({
+      studioSkillsDir,
+      engineSkillsDir: fileURLToPath(new URL("../../engines/three-3d/skills/", import.meta.url)),
+      engineId: "three-3d",
+    });
+    const threeBlank = {
+      projectId: "p-scope-3d",
+      name: "Prism Garden",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      servingProfile: "standard-static" as const,
+      createdAt: "2026-12-08T00:00:00.000Z",
+    };
+
+    // 1. Generic custom-3d-runtime must NOT falsely trigger combat-and-telemetry on puzzle or racing briefs.
+    const puzzleCreate = resolveInvokedSkills(
+      "Build a 3D prism rotation puzzle in a sunlit stone courtyard",
+      threeSkills,
+      threeBlank,
+      { turnKind: "create" },
+    );
+    expect(puzzleCreate.promptMeta.attachedReferences.some((r) => r.refSlug === "combat-and-telemetry")).toBe(false);
+    expect(puzzleCreate.promptMeta.truncated).toBe(false);
+
+    const racingCreate = resolveInvokedSkills(
+      "Build a 3D stylized kart racing circuit with coastal curves and drift boost pads",
+      threeSkills,
+      threeBlank,
+      { turnKind: "create" },
+    );
+    expect(racingCreate.promptMeta.attachedReferences.map((r) => r.refSlug)).toEqual(["driving-presets"]);
+    expect(racingCreate.promptMeta.attachedReferences[0]?.mode).toBe("indexed");
+    expect(racingCreate.promptMeta.attachedReferences[0]?.truncated).toBe(false);
+    expect(racingCreate.promptMeta.truncated).toBe(false);
+
+    // Real combat prompts MUST still match combat-and-telemetry as a non-truncated Reference Index.
+    const combatCreate = resolveInvokedSkills(
+      "Build a 3D sword fighting arena with parry, hit-stop, and boss phases",
+      threeSkills,
+      threeBlank,
+      { turnKind: "create" },
+    );
+    expect(combatCreate.promptMeta.attachedReferences.some((r) => r.refSlug === "combat-and-telemetry")).toBe(true);
+    expect(combatCreate.promptMeta.truncated).toBe(false);
+
+    // 2. Honest truncation reporting: slicing an inline reference or dropping a matched reference MUST set truncated=true.
+    const threeCreator = threeSkills.find((s) => s.slug === "three-3d-creator")!;
+    const slicedInline = formatInvokedSkillsPromptResult([threeCreator], {
+      matchText: "kart racing drift",
+      referenceMode: "inline",
+      maxChars: threeCreator.body.length + 2_000,
+    });
+    expect(slicedInline.attachedReferences[0]?.truncated).toBe(true);
+    expect(slicedInline.truncated).toBe(true);
+
+    const droppedRef = formatInvokedSkillsPromptResult([threeCreator], {
+      matchText: "kart racing drift",
+      referenceMode: "index",
+      maxChars: threeCreator.body.length + 180,
+    });
+    expect(droppedRef.attachedReferences).toEqual([]);
+    expect(droppedRef.truncated).toBe(true);
+
+    // 3. Narrow edit turn scopes heavy optional skills to compact staged-skill index entries while preserving plan fingerprint parity.
+    const narrowEditPrompt = "Fix the puzzle tile rotation bug where clicking the corner prism increments score twice";
+    const narrowAsCreate = resolveInvokedSkills(narrowEditPrompt, threeSkills, threeBlank, { turnKind: "create" });
+    const narrowAsEdit = resolveInvokedSkills(narrowEditPrompt, threeSkills, threeBlank, { turnKind: "edit" });
+    expect(narrowAsEdit.fingerprint).toBe(narrowAsCreate.fingerprint);
+    expect(narrowAsEdit.promptMeta.indexedSlugs).toEqual(
+      expect.arrayContaining(["3d-asset-pipeline", "game-ui-frontend", "game-playtest-qa"]),
+    );
+    expect(narrowAsEdit.promptMeta.indexedSlugs).not.toContain("three-3d-creator");
+    expect(narrowAsEdit.promptMeta.indexedSlugs).not.toContain("game-studio");
+    expect(narrowAsEdit.promptMeta.truncated).toBe(false);
+    expect(narrowAsEdit.block).toContain("3d-asset-pipeline/SKILL.md");
+    expect(narrowAsEdit.block.length).toBeLessThan(narrowAsCreate.block.length * 0.55);
+
+    // 4. Domain-matched edit & explicit $skill edit keep the relevant skill full inline.
+    const uiEdit = resolveInvokedSkills(
+      "Fix the mobile portrait HUD button overlap and score bar",
+      threeSkills,
+      threeBlank,
+      { turnKind: "edit" },
+    );
+    expect(uiEdit.promptMeta.indexedSlugs).not.toContain("game-ui-frontend");
+    expect(uiEdit.promptMeta.indexedSlugs).toContain("3d-asset-pipeline");
+
+    const explicitEdit = resolveInvokedSkills(
+      "Fix prism score bug using $3d-asset-pipeline",
+      threeSkills,
+      threeBlank,
+      { turnKind: "edit" },
+    );
+    expect(explicitEdit.promptMeta.indexedSlugs).not.toContain("3d-asset-pipeline");
   });
 });

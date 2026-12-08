@@ -355,6 +355,9 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       expect(capturedCalls[1]?.systemPrompt).toContain("Project-specific VFX instructions.");
       expect(capturedCalls[1]?.systemPrompt).toContain("telegraph laser sweeps for 600ms");
       expect(capturedCalls[1]?.systemPrompt).toContain("Art Style Bible (MUST FOLLOW");
+      expect(capturedCalls[1]?.systemPrompt).toContain("Phaser 2D edit invariants:");
+      expect(capturedCalls[1]?.systemPrompt).toContain("· indexed)");
+      expect(capturedCalls[1]?.systemPrompt).not.toContain("(or pressmake_play_session");
       expect(capturedCalls[1]?.skills).toEqual(capturedCalls[0]?.skills);
       expect(capturedCalls[1]?.style).toBe(capturedCalls[0]?.style);
       shouldTamperArtDirection = false;

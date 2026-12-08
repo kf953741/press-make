@@ -56,8 +56,26 @@ import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOp
 import { LocalCasStore, listChangedSourceEntries } from "./store.js";
 import type { OrchestratorCompilationProvider } from "./compilation-provider.js";
 import { classifyTurnTrack } from "./track-classifier.js";
+import {
+  buildRepairPrompt,
+  buildResumeInterruptedPrompt,
+  buildResumeRepairPrompt,
+  buildSystemPrompt,
+  buildUserPrompt,
+  resolvePromptToolSurface,
+  type BuildSystemPromptOptions,
+  type PromptToolSurface,
+  type PromptTurnKind,
+} from "./prompt-budget.js";
 
 export { buildPlaytestProfileWithDesignProbes, canReuseParentEvidenceForDesignProbes } from "./ledger.js";
+export {
+  buildSystemPrompt,
+  resolvePromptToolSurface,
+  type BuildSystemPromptOptions,
+  type PromptToolSurface,
+  type PromptTurnKind,
+} from "./prompt-budget.js";
 
 export class LockedRuleViolationError extends Error {
   readonly code = "LOCKED_RULE_VIOLATION" as const;
@@ -1018,12 +1036,6 @@ export class TurnOrchestrator {
             const constraintsContext = baselineConstraints
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
-            const systemPrompt = buildSystemPrompt(
-              this.deps.project,
-              constraintsContext,
-              options?.extraSystemPromptBlocks,
-              options?.toolSurface ? { toolSurface: options.toolSurface } : undefined,
-            );
             const initialResumeFeedback: AiRepairFeedback | undefined =
               round === 0 && options?.resumeFailureContext
                 ? {
@@ -1037,6 +1049,20 @@ export class TurnOrchestrator {
                   }
                 : undefined;
             const activeRepairFeedback = repairFeedback ?? initialResumeFeedback;
+            const turnKind: PromptTurnKind = activeRepairFeedback
+              ? "repair"
+              : command.kind === "edit"
+                ? "edit"
+                : "create";
+            const systemPrompt = buildSystemPrompt(
+              this.deps.project,
+              constraintsContext,
+              options?.extraSystemPromptBlocks,
+              {
+                ...(options?.toolSurface ? { toolSurface: options.toolSurface } : {}),
+                turnKind,
+              },
+            );
             const baseUserPrompt = repairFeedback
               ? buildRepairPrompt(command, repairFeedback)
               : initialResumeFeedback
@@ -2364,228 +2390,4 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
   ]
     .filter(Boolean)
     .join("\n");
-}
-
-export type PromptToolSurface = "unified" | "legacy";
-
-function resolvePromptToolSurface(explicit?: PromptToolSurface): PromptToolSurface {
-  if (explicit === "unified" || explicit === "legacy") return explicit;
-  const envVal =
-    typeof process !== "undefined" ? process.env?.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase() : undefined;
-  if (envVal === "unified") return "unified";
-  return "legacy";
-}
-
-function promptToolRef(
-  surface: PromptToolSurface,
-  legacyName: string,
-  unifiedName: string,
-  action?: string,
-): string {
-  if (surface === "legacy") return legacyName;
-  return action ? `${unifiedName} (action: "${action}")` : unifiedName;
-}
-
-function buildModelAssetWorkflow(surface: PromptToolSurface): string {
-  const libSearch = promptToolRef(surface, "pressmake_library_search", "pressmake_asset", "library_search");
-  const gen3d = promptToolRef(surface, "pressmake_generate_3d_model", "pressmake_asset", "generate_3d_model");
-  const resumeMedia = promptToolRef(surface, "pressmake_resume_media_operation", "pressmake_asset", "resume_media");
-  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
-  return [
-    "3D asset production:",
-    `- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run ${libSearch} with kind model3d. Reuse a fitting model when it meets the brief.`,
-    `- When that search leaves a required asset missing or the creator wants an original design, call ${gen3d} proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.`,
-    `- Keep generation scoped to the requested assets. Use a single job per required model. ${gen3d} defaults to waitSeconds=0 (queues durably in host background and returns outcome="pending" immediately) so you can write game code, levels, UI, and clean procedural fallbacks in parallel instead of waiting idle. Save the returned operationId, NEVER spin-loop ${resumeMedia}, and call ${resumeMedia} (waitSeconds: 0 to check/collect immediately, or 30..90 only once nothing else blocks progress) before loading the GLB and before ${playtestCand}. If still pending at handoff, report the receipt and which fallback is active. A completed remote model with a download error is recoverable via ${resumeMedia} using its operation ID and output path. A confirmed capacity rejection has no remote task; continue other work and later retry ${gen3d} with the same operation ID and inputs. If the provider rejects generation for maintenance, report the blocker and keep the original request for later. Honor requests for existing assets, procedural art, or no generation.`,
-    "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
-    `- Verify the loaded model in a real candidate playtest, using ${playtestCand} when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.`,
-  ].join("\n");
-}
-
-function buildImageAssetWorkflow(surface: PromptToolSurface): string {
-  const libSearch = promptToolRef(surface, "pressmake_library_search", "pressmake_asset", "library_search");
-  const genImage = promptToolRef(surface, "pressmake_generate_image", "pressmake_asset", "generate_image");
-  const genSfx = promptToolRef(surface, "pressmake_generate_sfx", "pressmake_audio", "sfx");
-  const genMusic = promptToolRef(surface, "pressmake_generate_music", "pressmake_audio", "music");
-  const genAudio = promptToolRef(surface, "pressmake_generate_audio", "pressmake_audio", "procedural");
-  const imgProcess = promptToolRef(surface, "pressmake_image_process", "pressmake_asset", "process_image");
-  const checkPixel = promptToolRef(surface, "pressmake_check_pixel_art", "pressmake_asset", "check_pixel_art");
-  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
-  return [
-    "2D asset production:",
-    `- When the requested work needs a new or upgraded hero sprite, character sheet, background, tileset, or UI icon, check the project and run \`${libSearch}\` (\`sprite\` / \`spritesheet\` / \`background\`) first, reusing fitting assets when they match the brief.`,
-    `- When a required 2D asset is missing or needs original art, generate it with \`${genImage}\` (carrying over \`artDirection\` and palette; share a reference image across frames of the same character; pass \`waitSeconds: 0\` to batch multiple sprites in host background while coding), and generate crisp audio cues/loops with \`${genSfx}\` / \`${genMusic}\` (or \`${genAudio}\`). If any media tool returns \`outcome: "pending"\`, save the \`operationId\`, keep coding independent logic/fallbacks, and collect via \`${promptToolRef(surface, "pressmake_resume_media_operation", "pressmake_asset", "resume_media")}\` (\`waitSeconds: 0\`) before processing or verifying.`,
-    `- Clean and align generated PNGs with \`${imgProcess}\` before binding: run \`op: "bg_remove"\` (with \`despill: true\` to strip fringe halos and \`removeInteriorHoles: true\` to clear enclosed background pockets) + \`op: "trim"\`; use \`op: "fix_pixel_art"\` + \`${checkPixel}\` for pixel art; use \`op: "normalize_frames"\` (union bounding box + \`bottom-center\` / \`center\` anchor alignment) so sprite sheets never jitter; use \`op: "make_tileable"\` for seamless repeating ground/sky tiles; and use \`op: "derive_pbr"\` for Phaser \`Light2D\` normal/roughness maps.`,
-    `- Keep shipped media under \`assets/\` and register each slot's SHA-256, provenance, and license in \`src/assets.manifest.json\`. Verify every asset in \`${playtestCand}\` on both desktop and 9:16 mobile viewports.`,
-  ].join("\n");
-}
-
-const TWO_D_CRAFT_GUIDANCE = [
-  "High-Craft 2D Runtime & Feel Pipeline (for Phaser 2D):",
-  "- Visual Layering & Silhouettes: separate sky/far parallax (`scrollFactor` 0.1-0.3), mid dressing (0.4-0.7), high-contrast playfield, readable actors (distinct hue + rim contrast), VFX, and HUD using explicit `setDepth` constants; anchor grounded characters at `(0.5, 1)`.",
-  "- Shared Mix & Loudness (`@pressmake/game-sdk`): route audio through `AudioDirector` (`createAudioDirector`) with `music` (-18 dBFS), `sfx` (-10 dBFS), `ui` (-12 dBFS), and `voice` (-6 dBFS) buses into a master compressor, `unlock()` on first user gesture, `duckMusic(...)` on heavy hits, `playSynthCue(...)` procedural fallback, and real telemetry via `getAudioMetrics()`.",
-  "- Tactile Feel (`@pressmake/game-sdk`): wire `Juice2D` (`createJuice2D` / `FEEL_PRESETS` light/medium/heavy, `HitStopController` selective combatant freeze with input buffering, `CameraShake2D` squared trauma decay respecting `reducedMotion`, `SquashStretchSpring`, `HitFlashTimer`, and `createParticleBurst`) driven by single-source gameplay events.",
-  "- Layout, Touch & Direct Editing: keep HUD clear of safe-area insets with zero horizontal overflow at `390x844` and `1280x720`, keep touch buttons >=44x44px with `data-pm-action` IDs, and register editable scene entities via `createStageDirectEditBridge` (`@pressmake/game-sdk`) for depth-sorted picking and live `src/config.json` / slot patching.",
-  "- Live tuning: src/config.json spec categories are feel, difficulty, presentation and accessibility. Use presentation for camera and feel for steering. A numeric default and its configured value must be inside the declared range and on its step grid.",
-].join("\n");
-
-function buildThreeRuntimeGuidance(surface: PromptToolSurface): string {
-  const processActor = promptToolRef(surface, "pressmake_process_3d_actor", "pressmake_asset", "process_3d_actor");
-  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
-  return [
-    "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
-    "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
-    "  `createThreeGameShell`, `createActorAnimationGraph`, `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createThirdPersonOrbitCamera`, `createTopDownCamera`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
-    `- Follow the 5-stage production flow inside your turn: (1) Lock the genre-native \`coreLoop\`, \`genreAnchor\`, \`progressionArc\`, \`assetPlan\`, and \`signatureMoment\` in \`design-constraints.json\` (tailor pacing, beats, and win/lose loop to the creator's genre — puzzle, rhythm, combat, deduction, builder, sim, platformer, or vehicle — never forcing a generic arcade timer or racing loop), (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D \`.glb\` through \`${processActor}\` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters) and drive GLB clips with \`createActorAnimationGraph\`, (4) Wire single-source \`ContactBus\` events to animation, persistent ground trails, VFX, camera (\`addTrauma\` / \`occluders\` / \`autoPortraitFraming\`), and audio, plus ensure every \`src/config.json\` slider measurably affects gameplay, (5) Run \`${playtestCand}\` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.`,
-  ].join("\n");
-}
-
-function buildThreeBlankWorldCraftGuidance(surface: PromptToolSurface): string {
-  const matArtKit = promptToolRef(surface, "pressmake_materialize_art_kit", "pressmake_asset", "materialize_art_kit");
-  const gen3d = promptToolRef(surface, "pressmake_generate_3d_model", "pressmake_asset", "generate_3d_model");
-  const processActor = promptToolRef(surface, "pressmake_process_3d_actor", "pressmake_asset", "process_3d_actor");
-  return [
-    "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
-    "- `src/main.ts` ALREADY wires `createOriginalThreeGame` + `src/look-spec.json` + `window.__PRESSMAKE__` + `#btn-start`/`#btn-hud-restart` + `createStageDirectEditBridge` (powered by `createThreeGameShell` underneath). Build your original 3D rules, world geometry, camera, controls, and feel directly inside `createOriginalThreeGame` hooks instead of rewriting renderer/probe/hook/HUD boilerplate.",
-    "- The bound <pressmake-look-spec> and `src/look-spec.json` decide which kits apply. For standard-pbr preserve authored material response and use neutral ACES. Register the visible scene and the actionable focal object (`shell.setFocalObject(...)`) for the live gameplay audit.",
-    "- Compose world primitives from `@pressmake/three-runtime` as needed: `createWorldPresentation`, `createCelSky`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createActorAnimationGraph`, `createHumanoidPoseController`, `createHeroPresentation` and `createSignatureEffects`. Choose `createFollowCamera3C`, `createThirdPersonOrbitCamera` or `createTopDownCamera` if it matches the player’s perspective. Follow the genre references selected for this brief.",
-    `- Offline Art Kit (ONE call to \`${matArtKit}\` using ONLY the exact \`One-Call Materialize IDs\` listed in \`<pressmake-look-spec>\`): follow the theme-specific IDs in \`<pressmake-look-spec>\` verbatim — NEVER force \`models/coastal_kit\`, \`hdri/golden-coast\`, or dark cracked \`pbr/asphalt/diff\` (\`pbr/asphalt/*\`) onto cartoon circuits, alpine, or non-coastal worlds (reserve \`models/coastal_kit\` strictly for coastal themes, and \`hdri/night-city\` + \`models/city_kit\` for wet-night \`unbound-neon\` worlds).`,
-    `- Generate the original focal character, vehicle, or landmark with ${gen3d} where appropriate. Use ${processActor} to fit it and preserve approved materials. Inspect its actual mesh and articulation before binding it. Keep the focal silhouette legible in the title and from the real gameplay camera.`,
-    "- Expanded `@pressmake/three-runtime` Visual Kits: for 3D pixel-art diorama / HD-2D looks (`look=\"pixel-diorama-3d\"`), use `createWorldPresentation(..., { look: \"pixel-diorama-3d\" })` or `@pressmake/three-runtime/pixel-diorama` (`createPixelDioramaPipeline` + `createCutawayController` for doll's-house near-wall cutaway) with merged-by-material voxel/pixel meshes; for poetic mirror water/lagoons, import `@pressmake/three-runtime/mirror-water` (`createMirrorWaterSurface` with planar reflections + ContactBus bootfall ripples); for comic cel punch, enable `createStylizedCelMaterial({ halftoneShadows: true })` and `@pressmake/three-runtime/stylized-vfx` (`createComicOnomatopoeiaSystem` for `WHOOSH! / ZAP! / POW!` bursts).",
-    "- Hard Anti-Slop Bans (enforced by Scene-Graph Craft Audit V2): NEVER ship shadowless sunlit land scenes (`SHADOWLESS_SUNLIT_WORLD`), NEVER use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`UNLIT_WORLD_MATERIALS`), NEVER spam repeated primitive `IcosahedronGeometry` / `SphereGeometry` / `ConeGeometry` / `BoxGeometry` bushes, trees, or foreground city blocks (`PRIMITIVE_DRESSING_SPAM`), NEVER leak off-brief `coastal_kit` props onto non-coastal worlds (`OFF_BRIEF_THEME_KIT`), NEVER ship empty driverless open-cockpit karts or primitive-blob rivals (`HERO_OR_FLEET_COHESION`), and NEVER overwrite Voxa3D PBR hero textures with flat monochrome cel paint.",
-  ].join("\n");
-}
-
-export function buildSystemPrompt(
-  project: ProjectMeta,
-  constraintsBlock: string,
-  extraSystemPromptBlocks: readonly string[] = [],
-  options?: { toolSurface?: PromptToolSurface },
-): string {
-  const toolSurface = resolvePromptToolSurface(options?.toolSurface);
-  const playtestCandTool = promptToolRef(
-    toolSurface,
-    "pressmake_playtest_candidate",
-    "pressmake_verify",
-    "playtest_candidate",
-  );
-  const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
-  const isThree3d = project.engineId === "three-3d";
-  const isPhaser2d = project.engineId === "phaser-2d";
-  const is2dAssetCapable = isPhaser2d || (project.engineId === "godot-4" && !project.archetypeId?.includes("3d") && project.skeletonId !== "puzzle-room-3d" && project.skeletonId !== "forward-plus-3d" && project.lookPreset !== "godot-forward-plus");
-  const blankGuidance = project.skeletonId === "blank"
-    ? [
-        "Develop an original game around the creator's idea. Lock the genre-native player verb, decision, consequence, `genreAnchor` (`firstGlance`, `nativeFun`, `outcome`, `rejectedCliche`, `signatureTwist`, `peakMoment`), `progressionArc` (`beats`, `difficultyCurve`, `contentInventory`, `winLoseLoop`), and closed-loop `assetPlan` in design-constraints.json — never force a stock 30s arcade timer or racing loop onto puzzle, rhythm, deduction, sim, builder, or combat briefs. Use visualDirection for agent-authored art decisions; preserve creatorRequest, customInstructions and the creator-owned artDirection override.", 
-        "First-2-seconds opening shot & live world menu: frame the opening shot intentionally for the genre on both desktop and 9:16 mobile (open worlds establish foreground hero, mid-ground landmark, and horizon depth; tabletop, craft, puzzle, and interior scenes use crisp hero workbench framing, tactile surface lighting, and readable interactive components instead of forcing a distant horizon). Float a crisp lightweight title over a live moving attract-mode scene rather than burying a frozen model under a heavy dark scrim, while keeping post-Start gameplay strictly player-controlled with zero auto-driving.",
-        "Camera-facing detail & distinct silhouettes: invest detail and secondary motion budget where the player's camera actually looks (such as third-person hero back, shoulders, tail, and scarf/cloak inertia) and give rivals or enemies distinct, readable silhouettes instead of generic blobs.",
-        "Contract-first & single-table coupling: lock coordinate, state, and event conventions up front and drive physics response, surface dust/VFX particles, audio cues, and UI indicators from one shared surface/tuning parameter table.",
-        "For a brief idea, keep the first release to one polished, replayable slice: a clear start, one genre-defining decision with visible feedback, a result and replay. Choose one scenario and the smallest cast and asset set that make it work. Explicit creator requirements and approved plans determine any larger scope. When the director brief marks ideas as optional follow-up, keep them out of the current build and acceptance checks.",
-        "Identify the hardest thing this particular game must do well. Choose or write the missing production method (e.g. a clue graph, timing map, material, layout tool or animation). Build and inspect that interaction at the player camera before expanding content. Use project-specific modules when the library has no fit.",
-        "Make the first playable action discoverable in the scene, show what a valid action changed, and explain why a blocked action did not work without silently consuming progress. Match control hints to the active input; avoid desktop-only instructions on touch. Check the core action and objective visibility at the actual portrait and desktop camera sizes, not only the title screen.",
-        "If a failed action sends the player to a checkpoint, retain a short explanation of what failed, what progress was kept, and the next actual control until a deliberate retry starts. On browser games use createCheckpointRetryNotice(host) from @pressmake/game-sdk with a visible HUD status element. Reproduce the missed path, wait while doing nothing, then retry; never replace the explanation with a generic start hint on a timer.",
-        "If the brief requests Undo in a discrete puzzle, use createGameUndoHistory from @pressmake/game-sdk. Save compact board/rule state before accepted moves only; illegal moves don't create history or consume moves. Restore derived HUD and world from the saved rule state with a visible Undo on both inputs. Reset clears history; do not rewind separate settings, overall records or unrelated time. Don't impose undo on action games or briefs that do not want it.",
-        "Create the assets visible during play first. Share a visual reference across compatible assets where available; preserve intentional differences among scenery, interactive props and UI. Respect the requested scope and media budget.",
-        project.archetypeId
-          ? isThree3d
-            ? "The trusted playtest mode is generic-interactive and the initial scene is main. The current blank template wires createOriginalThreeGame with src/look-spec.json, ?seed=/?scene=, #btn-start, #btn-hud-restart, window.__PRESSMAKE__ (phase, flat metrics, recentEvents, objects with normalized screenBounds, optional runSelfTests), and createStageDirectEditBridge. Populate your game's state, gameplay metrics, selectable objects and touchActions. Set assetSlotId on asset-backed objects using IDs from src/assets.manifest.json. Respect src/config.json.playtestMode."
-            : "The trusted playtest mode is generic-interactive and the initial scene is main. Read seed and scene from the launch URL (?seed=0&scene=main); report scene as sceneId and start in menu. Provide a real #btn-start, a reachable #btn-hud-restart or #btn-restart on touch and desktop, and restart to the same initial state. window.__PRESSMAKE__.getSnapshot() returns {schemaVersion:1,phase,sceneId,tick,seed,metrics,recentEvents,objects}. Optional window.__PRESSMAKE__.runSelfTests() may return synchronous or async rule-invariant check results. Phases are menu, playing, paused, upgrade, cleared or failed. metrics is a flat map of numbers/strings/booleans; recentEvents contains strings; each object has sceneId,objectId,kind,label and optional normalized screenBounds {x,y,w,h}. Render the game on a canvas. Respect src/config.json.playtestMode."
-          : "",
-        project.engineId === "godot-4" ? "The Godot export already provides the web hook and start/restart buttons. In GDScript, use JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__'), getInitialSeedStr(), consumePendingCommand() and publishSnapshot(JSON.stringify(snapshot)) per physics tick. Keep native callbacks and actual game state authoritative." : "",
-        "Write design-constraints.json.experienceProbe for the genre-defining interaction from a fresh playing state. Assert its player-visible consequence (e.g. a drift earns charge, a clue connects, a shape changes); basic movement or button presses alone only test control wiring. Append verified mechanic probes to design-constraints.json.regressionProbes and preserve existing ones. Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Each array has 1..6 steps and at least one native input. Use tap or drag for touch, key for desktop, and chord or multiTap for simultaneous controls. Each item includes type. Coordinates are normalized to the viewport; use {target:'action-id'} for a visible data-pm-action target. Key, chord, drag and multiTap can have holdMs up to 1500 or until:{condition:{operator:'gte',metric:'checkpointCount',value:1},timeoutMs:3000}. Conditions also support eq, lte and phase. Use type:'wait' with until for observation after release. Each timeout is at most 5000 ms and the sum per viewport at most 12000 ms. Choose a persistent gameplay metric; omit it only when the result needs visual inspection.",
-        "Record the relevant game-specific failure modes in design-constraints.json.directorSpec.verificationChecklist and inspect those checks on desktop and mobile. Preserve any approved checklist, and keep first-playable checks focused on the current scenario and its failure, completion and restart states.",
-        `Call ${playtestCandTool} with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.`,
-        "Use stable object IDs, deterministic restart and a working start control. Preserve the engine's native entry point, the existing Press Make hook contract and src/config.json. Place shipped media under assets/.",
-      ].filter(Boolean).join("\n")
-    : "";
-  return [
-    `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
-    blankGuidance,
-    isThree3d
-      ? project.skeletonId === "blank"
-        ? buildThreeBlankWorldCraftGuidance(toolSurface)
-        : buildThreeRuntimeGuidance(toolSurface)
-      : isPhaser2d
-        ? TWO_D_CRAFT_GUIDANCE
-        : "",
-    "Use ONLY the provided workspace tools to inspect and edit project files.",
-    "Make edits in small, coherent steps. Write at most one substantial file or two small related files per step. Wait for the write result before generating the next batch. For a large file, write a valid skeleton first, then add functionality in focused patches. Finish the requested work in the same turn.",
-    "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
-    "Preserve customInstructions, artDirection, lockedRules, and locked regressionProbes in design-constraints.json. lockedRules belong to the creator. Leave an empty list empty and put implementation decisions in coreLoop, keyChoices or code comments. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
-    is3d ? buildModelAssetWorkflow(toolSurface) : "",
-    is2dAssetCapable ? buildImageAssetWorkflow(toolSurface) : "",
-    project.sceneAuditPolicy ? [
-      `The host requires a live scene audit on both viewports for the project's ${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting} look.`,
-      "Register the renderer, scene and camera that draw the gameplay canvas. Keep the playable subject readable in the captured action frame.",
-    ].join(" ") : "",
-    constraintsBlock,
-    ...extraSystemPromptBlocks,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function buildUserPrompt(command: Extract<TurnCommand, { kind: "create" | "edit" }>): string {
-  const parts: string[] = [command.prompt];
-  if (command.kind === "edit" && command.selectedObject) {
-    parts.push(
-      `\n[Selected Object]\nsceneId=${command.selectedObject.sceneId} objectId=${command.selectedObject.objectId} kind=${command.selectedObject.kind} label="${command.selectedObject.label}"`,
-    );
-  }
-  if (command.kind === "edit" && command.annotations?.length) {
-    const notes = command.annotations
-      .map(
-        (a) =>
-          `- #${a.id} (${a.bounds.x.toFixed(2)},${a.bounds.y.toFixed(2)} ${a.bounds.w.toFixed(2)}x${a.bounds.h.toFixed(2)}): ${a.note}`,
-      )
-      .join("\n");
-    parts.push(`\n[Canvas Annotations]\n${notes}`);
-  }
-  return parts.join("\n");
-}
-
-function buildRepairPrompt(
-  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
-  feedback: AiRepairFeedback,
-): string {
-  const detailsBlock = feedback.details.slice(0, 12).map((d) => `- ${d}`).join("\n");
-  return [
-    `Automatic self-repair attempt #${feedback.round} for your previous change ("${command.prompt}").`,
-    `Stage failed: ${feedback.stage}`,
-    `Summary: ${feedback.summary}`,
-    detailsBlock ? `Diagnostics:\n${detailsBlock}` : "",
-    "Inspect the workspace files, fix the root cause without weakening safety or breaking restart/determinism, and keep locked rules in design-constraints.json intact.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-}
-
-function buildResumeInterruptedPrompt(
-  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
-  resumeFromCandidateSourceRev: string,
-): string {
-  return [
-    buildUserPrompt(command),
-    `[Resumed Interrupted Progress From Candidate Snapshot ${resumeFromCandidateSourceRev.slice(0, 12)}]`,
-    "The workspace is pre-populated with files already written before the previous run was stopped or interrupted. Inspect existing files first, preserve valid work already on disk, and continue finishing the requested changes without rewriting completed files from scratch.",
-  ].join("\n\n");
-}
-
-function buildResumeRepairPrompt(
-  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
-  feedback: AiRepairFeedback,
-  resumeFromCandidateSourceRev?: string,
-): string {
-  const detailsBlock = feedback.details.slice(0, 12).map((d) => `- ${d}`).join("\n");
-  return [
-    buildUserPrompt(command),
-    resumeFromCandidateSourceRev
-      ? `[Targeted Resume From Failed Candidate Snapshot ${resumeFromCandidateSourceRev.slice(0, 12)}]`
-      : "[Targeted Repair From Previous Failure Diagnosis]",
-    "The workspace is pre-populated with the exact files from the previous failed candidate (no unverified draft was committed). Repair directly on top of these files instead of rewriting from scratch.",
-    `Stage failed: ${feedback.stage}`,
-    `Summary: ${feedback.summary}`,
-    detailsBlock ? `Diagnostics:\n${detailsBlock}` : "",
-    "Preserve fixed-timestep determinism, restart/state-reset behavior, and keep locked rules in design-constraints.json intact.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
 }
