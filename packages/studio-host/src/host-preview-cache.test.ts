@@ -174,6 +174,48 @@ describe("Cut #3 StudioHost verified sealed preview reuse & integrity preservati
       expect(repaired.bridgeNonce).not.toBe(active.bridgeNonce);
       expect(await readFile(indexPath)).toEqual(original);
       expect((await fetch(repaired.baseUrl)).status).toBe(200);
+
+      // 5. Formal sealed preview preserves its deterministic stable project port/origin across
+      // code-draft preview and rollback-to-formal recovery (preserving localStorage/IndexedDB!).
+      const stableOrigin = repaired.origin;
+      const stablePort = new URL(repaired.baseUrl).port;
+      const mainContent = await readFile(path.join(projectDir, "src", "main.ts"), "utf8");
+      const draft = await host.startDraftPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: mainContent }],
+      });
+      if (draft.superseded) throw new Error("Expected active code draft");
+      expect(draft.origin).not.toBe(stableOrigin);
+      expect((await fetch(draft.baseUrl)).status).toBe(200);
+
+      await host.stopDraftPreview(ids);
+      const restoredFormal = await host.startPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect(restoredFormal.origin).toBe(stableOrigin);
+      expect(new URL(restoredFormal.baseUrl).port).toBe(stablePort);
+      expect(restoredFormal.artifactDigestHex).toBe(preview1.artifactDigestHex);
+      expect((await fetch(restoredFormal.baseUrl)).status).toBe(200);
+
+      // Repeating draft -> rollback-to-formal reuses the verified receipt with zero redundant CAS re-hash
+      const verifyAfterWarmReceipt = verifySpy.mock.calls.length;
+      const draft2 = await host.startDraftPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: mainContent }],
+      });
+      if (draft2.superseded) throw new Error("Expected second code draft");
+      await host.stopDraftPreview(ids);
+      const restoredFormal2 = await host.startPreview({
+        ...ids,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect(restoredFormal2.origin).toBe(stableOrigin);
+      expect(new URL(restoredFormal2.baseUrl).port).toBe(stablePort);
+      expect(verifySpy.mock.calls.length).toBe(verifyAfterWarmReceipt);
+      expect((await fetch(restoredFormal2.baseUrl)).status).toBe(200);
     } finally {
       await host.closeProject();
     }

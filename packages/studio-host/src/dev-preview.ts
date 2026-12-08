@@ -48,7 +48,13 @@ export interface BuildDraftPreviewParams {
   tuningPatch?: Record<string, number | boolean>;
   compilationCache?: CompilationReceiptCache;
   buildTimeoutMs?: number;
+  deferActivation?: boolean;
+  mountConfirmationTimeoutMs?: number;
   signal?: AbortSignal;
+}
+
+export interface DraftPreviewManagerOptions {
+  mountConfirmationTimeoutMs?: number;
 }
 
 export interface DraftPreviewSessionInfo {
@@ -98,6 +104,7 @@ interface ActiveDraftPreview {
 interface PendingDraftCandidate {
   draft: ActiveDraftPreview;
   canPublish: () => boolean;
+  onPublish?: () => void;
   expiry: ReturnType<typeof setTimeout>;
 }
 
@@ -160,11 +167,19 @@ async function applyValidatedTuningPatch(
  * - Monotonic `draftGeneration` fencing immediately discards stale/superseded builds and prevents socket or temp-dir leaks.
  */
 export class DraftPreviewManager {
+  private readonly mountConfirmationTimeoutMs: number;
   private draftGeneration = 0;
   private activeDraft: ActiveDraftPreview | null = null;
   private pendingCandidate: PendingDraftCandidate | null = null;
   private readonly inFlightBuilds = new Map<number, InFlightDraftBuild>();
   private serverLock: Promise<void> = Promise.resolve();
+
+  constructor(opts?: DraftPreviewManagerOptions) {
+    this.mountConfirmationTimeoutMs = Math.max(
+      1,
+      opts?.mountConfirmationTimeoutMs ?? DRAFT_MOUNT_CONFIRMATION_MS,
+    );
+  }
 
   private withServerLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.serverLock.then(fn, fn);
@@ -179,8 +194,33 @@ export class DraftPreviewManager {
     return this.activeDraft ? { ...this.activeDraft.info, warnings: [...this.activeDraft.info.warnings] } : null;
   }
 
+  getPendingDraft(): DraftPreviewSessionInfo | null {
+    return this.pendingCandidate
+      ? { ...this.pendingCandidate.draft.info, warnings: [...this.pendingCandidate.draft.info.warnings] }
+      : null;
+  }
+
   getCurrentGeneration(): number {
     return this.draftGeneration;
+  }
+
+  private stagePendingCandidateLocked(
+    draft: ActiveDraftPreview,
+    canPublish: () => boolean,
+    opts?: { onPublish?: () => void; timeoutMs?: number },
+  ): void {
+    const timeoutMs = Math.max(1, opts?.timeoutMs ?? this.mountConfirmationTimeoutMs);
+    const { projectSessionId, draftGeneration } = draft.info;
+    const expiry = setTimeout(() => {
+      void this.settleCandidate(projectSessionId, draftGeneration, false);
+    }, timeoutMs);
+    expiry.unref?.();
+    this.pendingCandidate = {
+      draft,
+      canPublish,
+      ...(opts?.onPublish ? { onPublish: opts.onPublish } : {}),
+      expiry,
+    };
   }
 
   async startBuiltCandidate(params: Pick<BuildDraftPreviewParams,
@@ -192,10 +232,12 @@ export class DraftPreviewManager {
     seed: number;
     sceneId: string;
     deferActivation?: boolean;
+    mountConfirmationTimeoutMs?: number;
     onActivated?: () => (() => void) | void;
   }): Promise<BuildDraftPreviewResult> {
-    this.cancelPending();
+    const prevGen = this.draftGeneration;
     const draftGeneration = ++this.draftGeneration;
+    this.cancelPending(undefined, prevGen);
     const superseded = { superseded: true as const, draftId: params.candidateId, draftGeneration };
     const canPublish = () => draftGeneration === this.draftGeneration && params.canPublish?.() !== false;
     return this.withServerLock(async () => {
@@ -237,11 +279,11 @@ export class DraftPreviewManager {
       const onClose = params.onActivated?.() ?? undefined;
       const draft = { server, info, ...(onClose ? { onClose } : {}) };
       if (params.deferActivation) {
-        const expiry = setTimeout(() => {
-          void this.settleCandidate(params.projectSessionId, draftGeneration, false);
-        }, DRAFT_MOUNT_CONFIRMATION_MS);
-        expiry.unref?.();
-        this.pendingCandidate = { draft, canPublish, expiry };
+        this.stagePendingCandidateLocked(draft, canPublish, {
+          ...(params.mountConfirmationTimeoutMs !== undefined
+            ? { timeoutMs: params.mountConfirmationTimeoutMs }
+            : {}),
+        });
       } else {
         await this.closeActiveLocked();
         if (!canPublish()) {
@@ -250,16 +292,26 @@ export class DraftPreviewManager {
         }
         this.activeDraft = draft;
       }
-      return info;
+      return { ...info, warnings: [...info.warnings] };
     });
   }
 
-  settleCandidate(projectSessionId: string, draftGeneration: number, accept: boolean): Promise<boolean> {
+  settleCandidate(
+    projectSessionId: string,
+    draftGeneration: number,
+    accept: boolean,
+    expectedArtifactDigestHex?: string,
+  ): Promise<boolean> {
     return this.withServerLock(async () => {
       const pending = this.pendingCandidate;
       if (!pending || pending.draft.info.projectSessionId !== projectSessionId ||
           pending.draft.info.draftGeneration !== draftGeneration) return false;
-      if (!accept || !pending.canPublish()) {
+      if (
+        !accept ||
+        !pending.canPublish() ||
+        (expectedArtifactDigestHex !== undefined &&
+          pending.draft.info.artifactDigestHex !== expectedArtifactDigestHex)
+      ) {
         await this.closePendingLocked();
         return false;
       }
@@ -267,14 +319,25 @@ export class DraftPreviewManager {
       clearTimeout(pending.expiry);
       const previous = this.activeDraft;
       this.activeDraft = { ...pending.draft, rendererConfirmed: true };
+      try {
+        pending.onPublish?.();
+      } catch {
+        // Isolate caller publish hooks from settled server ownership
+      }
       if (previous) await this.closeDraft(previous);
       return true;
     });
   }
 
-  private async closePendingLocked(projectSessionId?: string): Promise<void> {
+  private async closePendingLocked(projectSessionId?: string, maxDraftGeneration?: number): Promise<void> {
     const pending = this.pendingCandidate;
-    if (!pending || (projectSessionId && pending.draft.info.projectSessionId !== projectSessionId)) return;
+    if (
+      !pending ||
+      (projectSessionId && pending.draft.info.projectSessionId !== projectSessionId) ||
+      (maxDraftGeneration !== undefined && pending.draft.info.draftGeneration > maxDraftGeneration)
+    ) {
+      return;
+    }
     this.pendingCandidate = null;
     clearTimeout(pending.expiry);
     await this.closeDraft(pending.draft);
@@ -285,6 +348,7 @@ export class DraftPreviewManager {
       throw makeAbortError("Draft preview build aborted before start");
     }
 
+    const prevGen = this.draftGeneration;
     const myGen = ++this.draftGeneration;
     const draftId = `draft-${myGen}-${randomUUID()}`;
     const buildController = new AbortController();
@@ -294,7 +358,7 @@ export class DraftPreviewManager {
       superseded: false,
     };
 
-    this.cancelPending();
+    this.cancelPending(undefined, prevGen);
     this.inFlightBuilds.set(myGen, inFlight);
 
     const onExternalAbort = () => {
@@ -525,13 +589,27 @@ export class DraftPreviewManager {
           if (isSuperseded()) return supersededResult();
           throw makeAbortError("Draft preview build aborted during server replacement");
         }
+        const draft: ActiveDraftPreview = { server, info };
+        if (params.deferActivation) {
+          this.stagePendingCandidateLocked(
+            draft,
+            () => !isSuperseded() && !params.signal?.aborted,
+            {
+              ...(params.onPublish ? { onPublish: params.onPublish } : {}),
+              ...(params.mountConfirmationTimeoutMs !== undefined
+                ? { timeoutMs: params.mountConfirmationTimeoutMs }
+                : {}),
+            },
+          );
+          return { ...info, warnings: [...info.warnings] };
+        }
         await this.closeActiveLocked();
         if (isSuperseded() || params.signal?.aborted) {
           await server.close().catch(() => {});
           if (isSuperseded()) return supersededResult();
           throw makeAbortError("Draft preview build aborted during server replacement");
         }
-        this.activeDraft = { server, info };
+        this.activeDraft = draft;
         params.onPublish?.();
         return { ...info, warnings: [...info.warnings] };
       });
@@ -547,12 +625,21 @@ export class DraftPreviewManager {
     }
   }
 
-  cancelPending(projectSessionId?: string): void {
+  cancelPending(projectSessionId?: string, maxDraftGeneration?: number): void {
     for (const entry of this.inFlightBuilds.values()) {
       if (projectSessionId === undefined || entry.projectSessionId === projectSessionId) {
         entry.superseded = true;
         entry.controller.abort(makeAbortError("Draft preview superseded"));
       }
+    }
+    const pending = this.pendingCandidate;
+    if (
+      pending &&
+      (projectSessionId === undefined || pending.draft.info.projectSessionId === projectSessionId) &&
+      (maxDraftGeneration === undefined || pending.draft.info.draftGeneration <= maxDraftGeneration)
+    ) {
+      const boundGen = maxDraftGeneration ?? pending.draft.info.draftGeneration;
+      void this.withServerLock(() => this.closePendingLocked(projectSessionId, boundGen));
     }
   }
 

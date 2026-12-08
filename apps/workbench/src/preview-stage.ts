@@ -100,6 +100,29 @@ export function shouldReplayCommittedDraftPatches(params: {
   return params.viewingWorkspaceRevision || !params.aiPreviewPending;
 }
 
+export function formatDeferredPreviewFailureMessage(
+  err: unknown,
+  isCandidate: boolean,
+  restoredPrevious: boolean,
+): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  let detail = raw;
+  if (/did not draw a ready frame/i.test(raw)) {
+    detail = "新画面首帧加载超时（可能资源较大或初始化卡住）";
+  } else if (/encountered a runtime error/i.test(raw)) {
+    const extra = raw.replace(/^Candidate encountered a runtime error:?\s*/i, "").trim();
+    detail = extra ? `运行期报错：${extra}` : "新画面触发运行期报错";
+  } else if (/iframe load timed out/i.test(raw)) {
+    detail = "预览页面加载超时";
+  } else if (/iframe failed to load/i.test(raw)) {
+    detail = "预览页面加载失败";
+  }
+  const prefix = isCandidate ? "候选预览切换失败" : "草稿预览失败";
+  return restoredPrevious
+    ? `${prefix}：${detail}，已保留上一个可用预览`
+    : `${prefix}：${detail}`;
+}
+
 export interface StartDraftPreviewOptions {
   captureFreeze?: boolean;
   muted?: boolean;
@@ -120,6 +143,10 @@ interface PreviewMountOptions {
   canSwap?: () => boolean;
   signal?: AbortSignal;
   settleCandidate?: (accept: boolean) => Promise<boolean>;
+  restorePreviousPreview?: (previous: PreviewSessionInfo) => Promise<PreviewSessionInfo | null>;
+  deferStageCommit?: boolean;
+  requireFreezeFrame?: boolean;
+  resumeDraft?: () => Promise<PreviewSessionInfo | null>;
   preview?: PreviewSessionInfo;
   abCommit?: DeferredAbCommit;
 }
@@ -951,13 +978,23 @@ export function createPreviewStage(context: PreviewStageContext) {
     syncStageFloatingHud();
   }
 
+  function releasePendingMount(): void {
+    const deferred = localState.pendingMount;
+    if (!deferred) return;
+    localState.pendingMount = null;
+    void deferred.settleCandidate?.(false).catch(() => false);
+  }
+
   function resumeDeferredMount(): void {
     if (localState.pendingMount) {
       const deferred = localState.pendingMount;
       window.requestAnimationFrame(() => {
         if (localState.pendingMount !== deferred || !hasUsableStageBox()) return;
         localState.pendingMount = null;
-        void mountPreviewRequest(deferred).catch((err) => {
+        const run = deferred.resumeDraft
+          ? deferred.resumeDraft()
+          : mountPreviewRequest(deferred);
+        void run.catch((err) => {
           if (isCurrentMount(deferred) && !/superseded/i.test(String(err))) {
             shell.showToast(`预览启动失败：${err instanceof Error ? err.message : String(err)}`, 3600);
           }
@@ -979,7 +1016,15 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (isLiveStageUnderlayVisible()) return;
     if (mountingStage) {
       const { request, controller } = mountingStage;
-      if (!request.isLiveGrowth && isCurrentMount(request)) localState.pendingMount = request;
+      if (!request.isLiveGrowth && isCurrentMount(request)) {
+        localState.pendingMount = request.resumeDraft
+          ? {
+              requestSeq: request.requestSeq,
+              projectSessionId: request.projectSessionId,
+              resumeDraft: request.resumeDraft,
+            }
+          : request;
+      }
       controller.abort();
     }
   }
@@ -1492,7 +1537,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (opts.abCommit && opts.abCommit.reqSeq !== localState.abRequestSeq) {
       return null;
     }
-    localState.pendingMount = null;
+    releasePendingMount();
     return mountPreviewRequest({
       ...opts,
       requestSeq: ++localState.mountRequestSeq,
@@ -1522,6 +1567,130 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnStopDraftPreview.textContent = pending ? "取消构建" : "退出预览";
   }
 
+  async function replayEditableDraftState(
+    snap: StudioProjectSnapshot,
+    request: DeferredMountRequest,
+  ): Promise<boolean> {
+    if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
+      const replay = await context.creatorSession.replayDraftStateToStage(snap);
+      if (!isCurrentMount(request)) return false;
+      if (!replay.allAcked) {
+        if (context.creatorSession.getRecoveryState().degraded) {
+          shell.showToast("草稿会话暂不可用，当前版本仍可试玩", 4000);
+        } else if (context.creatorSession.hasDirtyDraft()) {
+          shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
+        }
+      }
+      return true;
+    }
+    const dirty = context.tuning.getDirtyPatch();
+    if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
+      await stage.bridge.tune(dirty);
+      if (!isCurrentMount(request)) return false;
+    }
+    return true;
+  }
+
+  async function resolveRestorablePreview(
+    snap: StudioProjectSnapshot,
+    previous: PreviewSessionInfo,
+    request: DeferredMountRequest,
+  ): Promise<PreviewSessionInfo | null> {
+    if (
+      !isCurrentMount(request) ||
+      projectState.projectSwitching ||
+      projectState.snapshot?.projectSessionId !== snap.projectSessionId
+    ) {
+      return null;
+    }
+    if (!previous.isDraft) {
+      const restarted = await desktop.startPreview({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        ...(previous.revision !== null ? { revision: previous.revision } : {}),
+        seed: previous.seed,
+        sceneId: previous.sceneId,
+      });
+      return restarted.projectSessionId === snap.projectSessionId ? restarted : null;
+    }
+    if (previous.candidateId && desktop.startDraftPreview) {
+      try {
+        const restarted = await desktop.startDraftPreview({
+          projectId: snap.project.projectId,
+          projectSessionId: snap.projectSessionId,
+          expectedBaseRevision: snap.pointers.previewRev ?? 0,
+          expectedBaseCasVersion: snap.pointers.casVersion,
+          candidateId: previous.candidateId,
+        });
+        if (!restarted.superseded && restarted.projectSessionId === snap.projectSessionId) {
+          return { ...restarted, revision: restarted.baseRevision, isPrebuiltSample: false };
+        }
+      } catch {
+        // Candidate may have been evicted; fall back to the formal sealed revision below.
+      }
+    }
+    if (snap.pointers.previewRev !== null || snap.project.skeletonId !== "blank") {
+      const fallback = await desktop.startPreview({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        ...(snap.pointers.previewRev !== null ? { revision: snap.pointers.previewRev } : {}),
+        seed: previous.seed,
+        sceneId: previous.sceneId,
+      });
+      return fallback.projectSessionId === snap.projectSessionId ? fallback : null;
+    }
+    return null;
+  }
+
+  async function restoreVerifiedFallbackPreview(
+    snap: StudioProjectSnapshot,
+    previous: PreviewSessionInfo,
+    muted: boolean,
+    previousSelection: string | undefined,
+    request: DeferredMountRequest,
+  ): Promise<PreviewSessionInfo | null> {
+    if (
+      !isCurrentMount(request) ||
+      projectState.projectSwitching ||
+      projectState.snapshot?.projectSessionId !== snap.projectSessionId
+    ) {
+      return null;
+    }
+    const restoreTarget = previous.isDraft
+      ? previous
+      : await resolveRestorablePreview(snap, previous, request).catch(() => previous);
+    if (!restoreTarget || !isCurrentMount(request) || projectState.projectSwitching) return null;
+    const isCandidate = Boolean(restoreTarget.candidateId);
+    const viewingWorkspace = !isCandidate && !restoreTarget.isDraft &&
+      restoreTarget.revision === snap.pointers.previewRev;
+    const tuningSpecs = viewingWorkspace ? snap.config?.specs : undefined;
+    const restored = await stage.mount(dom.stageFrame, {
+      preview: restoreTarget,
+      enableBridge: true,
+      muted,
+      onFreezeFrame: setFreezeFrame,
+      ...(tuningSpecs ? { tuningSpecs } : {}),
+    }).catch(() => null);
+    if (!restored?.mounted || !isCurrentMount(request)) return null;
+    if (previousSelection && stage.getBridgeMode() === "connected") {
+      void stage.bridge.select(previousSelection);
+    }
+    if (
+      shouldReplayCommittedDraftPatches({
+        abActive: Boolean(stage.getAbState()?.active),
+        isCandidatePreview: isCandidate,
+        bridgeConnected: restored.bridge.mode === "connected",
+        viewingWorkspaceRevision: viewingWorkspace,
+        aiPreviewPending: stageState.aiPreviewPending,
+      })
+    ) {
+      await replayEditableDraftState(snap, request);
+    }
+    shell.updateStatusChrome();
+    renderDraftPreviewBar();
+    return restored.preview;
+  }
+
   async function startDraftPreview(
     edits: NonNullable<DraftPreviewRequest["edits"]>,
     candidateId?: string,
@@ -1531,20 +1700,35 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return null;
     const isLiveGrowth = Boolean(opts?.isLiveGrowth);
     if (isLiveGrowth && (!desktop.settleDraftPreview || opts?.signal?.aborted || opts?.canSwap?.() === false || !hasUsableStageBox())) return null;
+    const useDeferredHostLease = Boolean(candidateId && desktop.settleDraftPreview);
+    const previousBeforeStart = stage.getRollbackPreview();
+    const previousSelectionBeforeStart = stageState.selectedObject?.objectId;
+    const previousMutedBeforeStart = stage.isPreviewMuted();
     const request: DeferredMountRequest = {
       requestSeq: ++localState.mountRequestSeq,
       projectSessionId: snap.projectSessionId,
-      captureFreeze: opts?.captureFreeze ?? Boolean(stage.getCurrentPreview()),
+      captureFreeze: opts?.captureFreeze ?? Boolean(previousBeforeStart),
+      deferStageCommit: true,
+      requireFreezeFrame: isLiveGrowth,
       ...(candidateId ? { candidateId } : {}),
-      ...(opts?.muted !== undefined ? { muted: opts.muted } : {}),
+      ...(opts?.muted !== undefined
+        ? { muted: opts.muted }
+        : previousBeforeStart ? { muted: previousMutedBeforeStart } : {}),
       ...(isLiveGrowth ? { isLiveGrowth: true } : {}),
       ...(opts?.canSwap ? { canSwap: opts.canSwap } : {}),
       ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(!isLiveGrowth ? {
+        resumeDraft: () => startDraftPreview(edits, candidateId, opts),
+      } : {}),
     };
     localState.draftRequest = request;
-    localState.pendingMount = null;
+    releasePendingMount();
+    if (mountingStage && mountingStage.request.projectSessionId === snap.projectSessionId) {
+      mountingStage.controller.abort();
+    }
     renderDraftPreviewBar();
     let candidateAccepted = false;
+    let candidateRejected = false;
     try {
       const info = await desktop.startDraftPreview({
         projectId: snap.project.projectId,
@@ -1552,30 +1736,103 @@ export function createPreviewStage(context: PreviewStageContext) {
         expectedBaseRevision: snap.pointers.previewRev ?? 0,
         expectedBaseCasVersion: snap.pointers.casVersion,
         ...(candidateId ? { candidateId } : { edits, tuningPatch: context.tuning.getDirtyPatch() }),
-        ...(isLiveGrowth ? { deferActivation: true } : {}),
+        ...(useDeferredHostLease ? { deferActivation: true } : {}),
       });
-      if (info.superseded) return null;
-      if (isLiveGrowth) {
+      if (info.superseded) {
+        if (
+          isCurrentMount(request) &&
+          !stage.getCurrentPreview() &&
+          previousBeforeStart &&
+          previousBeforeStart.projectSessionId === snap.projectSessionId &&
+          !projectState.projectSwitching
+        ) {
+          await restoreVerifiedFallbackPreview(
+            snap,
+            previousBeforeStart,
+            previousMutedBeforeStart,
+            previousSelectionBeforeStart,
+            request,
+          );
+        }
+        return null;
+      }
+      if (useDeferredHostLease) {
         request.settleCandidate = async (accept) => {
-          const result = await desktop.settleDraftPreview!({
+          if (accept) {
+            const result = await desktop.settleDraftPreview!({
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+              draftGeneration: info.draftGeneration,
+              accept: true,
+            });
+            candidateAccepted ||= result;
+            return result;
+          }
+          if (candidateAccepted || candidateRejected) return false;
+          candidateRejected = true;
+          return desktop.settleDraftPreview!({
             projectId: snap.project.projectId,
             projectSessionId: snap.projectSessionId,
             draftGeneration: info.draftGeneration,
-            accept,
+            accept: false,
           });
-          candidateAccepted ||= result;
-          return result;
         };
+      } else {
+        request.settleCandidate = async (accept) => {
+          if (accept) {
+            candidateAccepted = true;
+            return true;
+          }
+          if (candidateAccepted || candidateRejected) return false;
+          candidateRejected = true;
+          if (isCurrentMount(request) && !projectState.projectSwitching) {
+            await desktop.stopDraftPreview?.({
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+            }).catch(() => {});
+          }
+          return false;
+        };
+        request.restorePreviousPreview = async (previous) =>
+          resolveRestorablePreview(snap, previous, request);
       }
       if (!isCurrentMount(request) || request.signal?.aborted) return null;
       request.preview = { ...info, revision: info.baseRevision, isPrebuiltSample: false };
       if (!isLiveGrowth) {
         shell.setActiveTab("game");
+        if (!hasUsableStageBox() && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+          if (!isCurrentMount(request) || request.signal?.aborted) return null;
+        }
       }
       return await mountPreviewRequest(request);
     } catch (err) {
+      let restoredPrevious = Boolean(
+        previousBeforeStart &&
+        stage.getCurrentPreview()?.artifactDigestHex === previousBeforeStart.artifactDigestHex,
+      );
+      if (
+        !restoredPrevious &&
+        isCurrentMount(request) &&
+        !stage.getCurrentPreview() &&
+        previousBeforeStart &&
+        previousBeforeStart.projectSessionId === snap.projectSessionId &&
+        !projectState.projectSwitching
+      ) {
+        const restored = await restoreVerifiedFallbackPreview(
+          snap,
+          previousBeforeStart,
+          previousMutedBeforeStart,
+          previousSelectionBeforeStart,
+          request,
+        );
+        restoredPrevious = Boolean(restored);
+      }
       if (!isLiveGrowth && isCurrentMount(request) && !/superseded/i.test(String(err))) {
-        shell.showToast(`草稿预览失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+        shell.showToast(
+          formatDeferredPreviewFailureMessage(err, Boolean(candidateId), restoredPrevious),
+          4200,
+        );
       }
       return null;
     } finally {
@@ -1589,7 +1846,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     const snap = projectState.snapshot;
     if (!snap || !desktop.stopDraftPreview) return;
     const restorePreview = Boolean(
-      stage.getCurrentPreview()?.isDraft || localState.draftRequest?.preview || localState.pendingMount?.preview?.isDraft,
+      stage.getCurrentPreview()?.isDraft ||
+      (!stage.getCurrentPreview() && stage.getRollbackPreview()) ||
+      localState.pendingMount?.preview?.isDraft,
     );
     cancelStageRecording();
     closeStageAnnotator();
@@ -1599,7 +1858,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     const requestSequence = ++localState.mountRequestSeq;
     localState.draftRequest = null;
-    localState.pendingMount = null;
+    releasePendingMount();
     mountingStage?.controller.abort();
     renderDraftPreviewBar();
     try {
@@ -1642,7 +1901,15 @@ export function createPreviewStage(context: PreviewStageContext) {
     const canMount = () => {
       if (!isCurrentMount(request) || request.signal?.aborted) return false;
       if (hasUsableStageBox() && (!request.isLiveGrowth || shellState.activeTab === "game")) return true;
-      if (!request.isLiveGrowth) localState.pendingMount = request;
+      if (!request.isLiveGrowth) {
+        localState.pendingMount = request.resumeDraft
+          ? {
+              requestSeq: request.requestSeq,
+              projectSessionId: request.projectSessionId,
+              resumeDraft: request.resumeDraft,
+            }
+          : request;
+      }
       return false;
     };
     if (!snap || !canMount()) return null;
@@ -1657,7 +1924,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     request.preview = preview;
     if (preview.projectSessionId !== request.projectSessionId || !canMount()) return null;
 
-    if (!request.isLiveGrowth) {
+    const deferStageCommit = Boolean(request.deferStageCommit || request.settleCandidate || request.isLiveGrowth);
+    if (!deferStageCommit) {
       dom.welcomeOverlay.classList.add("hidden");
       dom.godotStageBanner.classList.add("hidden");
       if (preview.isDraft) dom.blankStageBanner.classList.add("hidden");
@@ -1668,7 +1936,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     const controller = new AbortController();
     mountingStage = { request, controller };
     const ab = request.abCommit;
-    const previous = stage.getCurrentPreview();
+    const previous = stage.getRollbackPreview();
     const previousSelection = stageState.selectedObject?.objectId;
     const isCandidatePreview = Boolean(preview.candidateId || request.candidateId || request.isLiveGrowth);
     const viewingWorkspaceRevision = !isCandidatePreview && preview.revision === snap.pointers.previewRev;
@@ -1686,8 +1954,20 @@ export function createPreviewStage(context: PreviewStageContext) {
         signal: request.signal ? AbortSignal.any([request.signal, controller.signal]) : controller.signal,
         ...(request.settleCandidate ? { candidateSwap: {
           canLeaveCurrentFrame: () => request.canSwap?.() !== false,
-          canRestore: () => isCurrentMount(request) && !projectState.projectSwitching,
+          canRestore: () =>
+            isCurrentMount(request) &&
+            !projectState.projectSwitching &&
+            projectState.snapshot?.projectSessionId === request.projectSessionId,
+          preserveRollback: () =>
+            !projectState.projectSwitching &&
+            projectState.snapshot?.projectSessionId === request.projectSessionId,
           settle: request.settleCandidate,
+          ...(request.requireFreezeFrame !== undefined
+            ? { requireFreezeFrame: request.requireFreezeFrame }
+            : {}),
+          ...(request.restorePreviousPreview
+            ? { restorePreview: request.restorePreviousPreview }
+            : {}),
         } } : {}),
         ...(tuningSpecs ? { tuningSpecs } : {}),
         ...(ab ? {
@@ -1704,16 +1984,41 @@ export function createPreviewStage(context: PreviewStageContext) {
       });
     } finally {
       if (mountingStage?.controller === controller) mountingStage = null;
-      if (request.isLiveGrowth && previous && previousSelection && isCurrentMount(request) &&
-          stage.getCurrentPreview() === previous && stage.getBridgeMode() === "connected") {
-        void stage.bridge.select(previousSelection);
+      const restored = stage.getCurrentPreview();
+      const restoredPrevious = Boolean(
+        deferStageCommit &&
+        previous &&
+        restored &&
+        isCurrentMount(request) &&
+        (restored === previous || restored.artifactDigestHex === previous.artifactDigestHex),
+      );
+      if (restoredPrevious && restored && previous) {
+        if (previousSelection && stage.getBridgeMode() === "connected") {
+          void stage.bridge.select(previousSelection);
+        }
+        const previousIsCandidate = Boolean(restored.candidateId);
+        const previousViewingWorkspace = !previousIsCandidate && !restored.isDraft &&
+          restored.revision === snap.pointers.previewRev;
+        if (
+          shouldReplayCommittedDraftPatches({
+            abActive: Boolean(stage.getAbState()?.active),
+            isCandidatePreview: previousIsCandidate,
+            bridgeConnected: stage.getBridgeMode() === "connected",
+            viewingWorkspaceRevision: previousViewingWorkspace,
+            aiPreviewPending: stageState.aiPreviewPending,
+          })
+        ) {
+          void replayEditableDraftState(snap, request);
+        }
+        shell.updateStatusChrome();
+        renderDraftPreviewBar();
       }
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
-    if (request.isLiveGrowth) {
+    if (deferStageCommit) {
       dom.welcomeOverlay.classList.add("hidden");
       dom.godotStageBanner.classList.add("hidden");
-      dom.blankStageBanner.classList.add("hidden");
+      if (request.isLiveGrowth || preview.isDraft) dom.blankStageBanner.classList.add("hidden");
       clearSelectionUi();
       resetStageProfiler();
     }
@@ -1726,23 +2031,8 @@ export function createPreviewStage(context: PreviewStageContext) {
         aiPreviewPending: stageState.aiPreviewPending,
       })
     ) {
-      if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
-        const replay = await context.creatorSession.replayDraftStateToStage(snap);
-        if (!isCurrentMount(request)) return null;
-        if (!replay.allAcked) {
-          if (context.creatorSession.getRecoveryState().degraded) {
-            shell.showToast("草稿会话暂不可用，当前版本仍可试玩", 4000);
-          } else if (context.creatorSession.hasDirtyDraft()) {
-            shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
-          }
-        }
-      } else {
-        const dirty = context.tuning.getDirtyPatch();
-        if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
-          await stage.bridge.tune(dirty);
-          if (!isCurrentMount(request)) return null;
-        }
-      }
+      const stillCurrent = await replayEditableDraftState(snap, request);
+      if (!stillCurrent) return null;
     }
 
     if (!ab && !preview.isDraft && stageState.aiPreviewPending && preview.revision === projectState.snapshot?.pointers.previewRev) {
@@ -2537,8 +2827,16 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function discardDeferredMount(): void {
-    localState.pendingMount = null;
+    ++localState.mountRequestSeq;
+    releasePendingMount();
+    localState.draftRequest = null;
+    if (mountingStage) {
+      mountingStage.controller.abort();
+      mountingStage = null;
+    }
+    setFreezeFrame(null);
     resetStageProfiler();
+    renderDraftPreviewBar();
   }
 
   function resetLanPreview(): void {

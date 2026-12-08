@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import {
   type PlaytestEvidence,
   type ProjectMeta,
 } from "@pressmake/protocol";
+import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { DraftPreviewManager } from "../dev-preview.js";
 import { StudioHost } from "../host.js";
 import { createDeterministicStudioSession } from "../project-lifecycle.js";
@@ -27,7 +28,12 @@ import { CreatorSession } from "./creator-session.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, rm: vi.fn(fs.rm) };
+  return { ...fs, rm: vi.fn(fs.rm), cp: vi.fn(fs.cp) };
+});
+
+vi.mock("@pressmake/protocol/node", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("@pressmake/protocol/node")>();
+  return { ...mod, verifyBuiltArtifactOnDisk: vi.fn(mod.verifyBuiltArtifactOnDisk) };
 });
 
 const tempDirs: string[] = [];
@@ -608,4 +614,146 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       vi.useRealTimers();
     }
   }, 30_000);
+
+  it("deduplicates single-hit source cache verification with structured I/O telemetry while failing closed on pre-copy and mid-copy corruption", async () => {
+    const root = await makeTempDir("pm-cache-io-dedup-");
+    const engine = new Three3DEngineAdapter();
+    const workspace = path.join(root, "work");
+    await engine.scaffold(workspace, "blank", "Single-hit I/O dedup");
+
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const actualProtocolNode = await vi.importActual<typeof import("@pressmake/protocol/node")>("@pressmake/protocol/node");
+    const verifyMock = vi.mocked(verifyBuiltArtifactOnDisk);
+    const cpMock = vi.mocked(cp);
+    verifyMock.mockImplementation((artifact, signal) => actualProtocolNode.verifyBuiltArtifactOnDisk(artifact, signal));
+    cpMock.mockImplementation((src, dst, opts) => actualFs.cp(src, dst, opts));
+    verifyMock.mockClear();
+
+    const compileSpy = vi.spyOn(engine, "validateAndBuild");
+    const cache = new CompilationReceiptCache();
+    const limits = { timeoutMs: 60_000 };
+
+    try {
+      // 1. Cold compile: verifies cached source ONCE + destination ONCE (no duplicate source re-hash!)
+      const outCold = path.join(root, "out-cold");
+      const cold = await cache.validateAndBuildWithReceipt(engine, workspace, outCold, limits);
+      expect(cold.cacheHit).toBe(false);
+      expect(cold.validation.ok).toBe(true);
+      expect(cold.artifact).toBeDefined();
+      const artifactBytes = cold.artifact!.manifest.files.reduce((sum, f) => sum + f.bytes, 0);
+      expect(artifactBytes).toBeGreaterThan(0);
+
+      const cachedArtifactDir = compileSpy.mock.calls[0]![1];
+      const coldSourceVerifies = verifyMock.mock.calls.filter(([art]) => art.outDir === cachedArtifactDir);
+      const coldDestVerifies = verifyMock.mock.calls.filter(([art]) => art.outDir === outCold);
+      expect(coldSourceVerifies).toHaveLength(1);
+      expect(coldDestVerifies).toHaveLength(1);
+      expect(cold.io.inputDigest.count).toBe(3);
+      expect(cold.io.inputDigest.bytes).toBeGreaterThan(0);
+      expect(cold.io.cacheValidation.count).toBe(1);
+      expect(cold.io.cacheValidation.bytes).toBe(artifactBytes);
+      expect(cold.io.cacheValidationDeduped).toEqual({ count: 1, bytes: artifactBytes });
+      expect(cold.io.materializeCopy.count).toBe(1);
+      expect(cold.io.materializeCopy.bytes).toBe(artifactBytes);
+      expect(cold.io.destinationVerification.count).toBe(1);
+      expect(cold.io.destinationVerification.bytes).toBe(artifactBytes);
+
+      // 2. Hot cache hit: source cache dir verified ONCE (down from 2x!), destination verified ONCE, identical SHA-256!
+      verifyMock.mockClear();
+      const outHot = path.join(root, "out-hot");
+      const hot = await cache.validateAndBuildWithReceipt(engine, workspace, outHot, limits);
+      expect(hot.cacheHit).toBe(true);
+      expect(hot.validation).toEqual(cold.validation);
+      expect(hot.receipt.receiptId).toBe(cold.receipt.receiptId);
+      expect(hot.artifact!.artifactDigestHex).toBe(cold.artifact!.artifactDigestHex);
+      expect(hot.artifact!.manifest).toEqual(cold.artifact!.manifest);
+      expect(compileSpy).toHaveBeenCalledTimes(1);
+
+      const hotSourceVerifies = verifyMock.mock.calls.filter(([art]) => art.outDir === cachedArtifactDir);
+      const hotDestVerifies = verifyMock.mock.calls.filter(([art]) => art.outDir === outHot);
+      expect(hotSourceVerifies).toHaveLength(1);
+      expect(hotDestVerifies).toHaveLength(1);
+      expect(hot.io.inputDigest.count).toBe(1);
+      expect(hot.io.inputDigest.durationMs).toBeGreaterThanOrEqual(0);
+      expect(hot.io.cacheValidation.count).toBe(1);
+      expect(hot.io.cacheValidation.bytes).toBe(artifactBytes);
+      expect(hot.io.cacheValidationDeduped).toEqual({ count: 1, bytes: artifactBytes });
+      expect(hot.io.materializeCopy.count).toBe(1);
+      expect(hot.io.materializeCopy.bytes).toBe(artifactBytes);
+      expect(hot.io.destinationVerification.count).toBe(1);
+      expect(hot.io.destinationVerification.bytes).toBe(artifactBytes);
+
+      // Cumulative telemetry reflects cold + hot accurately
+      const statsAfterHot = cache.getStats();
+      expect(statsAfterHot.io.inputDigest.count).toBe(4);
+      expect(statsAfterHot.io.cacheValidation.count).toBe(2);
+      expect(statsAfterHot.io.cacheValidationDeduped.count).toBe(2);
+      expect(statsAfterHot.io.cacheValidationDeduped.bytes).toBe(artifactBytes * 2);
+      expect(statsAfterHot.io.materializeCopy.count).toBe(2);
+      expect(statsAfterHot.io.destinationVerification.count).toBe(2);
+
+      // 3. Corruption injected DURING copy (after compile() verified source!) MUST still fail closed & evict poisoned entry
+      const targetRel = cold.artifact!.manifest.files.find((f) => f.path.endsWith(".html") || f.path.endsWith(".js"))!.path;
+      const outCorruptCopy = path.join(root, "out-corrupt-copy");
+      cpMock.mockImplementationOnce(async (src, dst, opts) => {
+        await actualFs.cp(src, dst, opts);
+        await writeFile(path.join(String(dst), targetRel), "CORRUPTED_MID_COPY", "utf8");
+      });
+      await expect(cache.validateAndBuildWithReceipt(engine, workspace, outCorruptCopy, limits))
+        .rejects.toThrow(/mismatch/i);
+      // Corrupted destination cleaned up & poisoned cache entry evicted
+      await expect(access(outCorruptCopy)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(cache.getStats().cachedReceiptCount).toBe(0);
+
+      // 4. Subsequent build recompiles cleanly and restores a fresh verified cache entry
+      const outRecovered = path.join(root, "out-recovered");
+      const recovered = await cache.validateAndBuildWithReceipt(engine, workspace, outRecovered, limits);
+      expect(recovered.cacheHit).toBe(false);
+      expect(recovered.artifact!.artifactDigestHex).toBe(cold.artifact!.artifactDigestHex);
+      expect(compileSpy).toHaveBeenCalledTimes(2);
+
+      // 5. Corruption injected BEFORE hot hit (in cached source dir) still fails source verify & rebuilds cleanly
+      const freshCachedDir = compileSpy.mock.calls[1]![1];
+      await writeFile(path.join(freshCachedDir, targetRel), "TAMPERED_BEFORE_HIT", "utf8");
+      const outAfterPreTamper = path.join(root, "out-after-pre-tamper");
+      const rebuilt = await cache.validateAndBuildWithReceipt(engine, workspace, outAfterPreTamper, limits);
+      expect(rebuilt.cacheHit).toBe(false);
+      expect(rebuilt.artifact!.artifactDigestHex).toBe(cold.artifact!.artifactDigestHex);
+      expect(compileSpy).toHaveBeenCalledTimes(3);
+
+      // 6. Symlink injected into cached source dir AFTER compile() verify and BEFORE copy fails closed via destination verify
+      const latestCachedDir = compileSpy.mock.calls[2]![1];
+      const outSymlink = path.join(root, "out-symlink");
+      cpMock.mockImplementationOnce(async (src, dst, opts) => {
+        await symlink(path.join(latestCachedDir, targetRel), path.join(latestCachedDir, "evil-link.txt"));
+        await actualFs.cp(src, dst, opts);
+      });
+      await expect(cache.buildWithReceipt(engine, workspace, outSymlink, limits))
+        .rejects.toThrow(/Symlink forbidden|file count mismatch/i);
+      await expect(access(outSymlink)).rejects.toMatchObject({ code: "ENOENT" });
+
+      // 7. Concurrent same-key compile after cache clear compiles ONCE and shares verified source across waiters
+      compileSpy.mockClear();
+      verifyMock.mockClear();
+      const [c1, c2, c3] = await Promise.all([
+        cache.validateAndBuildWithReceipt(engine, workspace, path.join(root, "conc-1"), limits),
+        cache.buildWithReceipt(engine, workspace, path.join(root, "conc-2"), limits),
+        cache.validateWithReceipt(engine, workspace, limits),
+      ]);
+      expect(compileSpy).toHaveBeenCalledTimes(1);
+      expect(c1.receipt.receiptId).toBe(c2.receipt.receiptId);
+      expect(c1.receipt.receiptId).toBe(c3.receipt.receiptId);
+      expect(c1.artifact!.artifactDigestHex).toBe(c2.artifact.artifactDigestHex);
+      expect(c1.io.destinationVerification.count).toBe(1);
+      expect(c2.io.destinationVerification.count).toBe(1);
+      expect(c1.io.cacheValidationDeduped.count).toBe(1);
+      expect(c2.io.cacheValidationDeduped.count).toBe(1);
+      const concurrentCachedDir = compileSpy.mock.calls[0]![1];
+      expect(verifyMock.mock.calls.filter(([art]) => art.outDir === concurrentCachedDir)).toHaveLength(1);
+    } finally {
+      cpMock.mockImplementation((src, dst, opts) => actualFs.cp(src, dst, opts));
+      verifyMock.mockImplementation((artifact, signal) => actualProtocolNode.verifyBuiltArtifactOnDisk(artifact, signal));
+      await cache.dispose();
+    }
+  }, 60_000);
 });

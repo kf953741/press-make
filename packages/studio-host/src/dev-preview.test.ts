@@ -553,4 +553,166 @@ describe("DraftPreviewManager", () => {
       ledger.close();
     }
   });
+
+  it("supports deferred prepare/settle for code drafts, digest-checked ACK, rapid supersede cleanup, and timeout lease reclamation", async () => {
+    const { store, ledger, engine, baseSourceRev } = await setupFixture();
+    const manager = new DraftPreviewManager();
+    managers.push(manager);
+
+    try {
+      // 1. Establish verified active draft #1
+      const active1 = await manager.buildAndStartDraftPreview({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        store,
+        engine,
+        profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: "export const label = 'verified-v1';\n" }],
+      });
+      if (active1.superseded) throw new Error("Expected active1");
+      expect((await fetch(`${active1.baseUrl}/`)).status).toBe(200);
+
+      // 2. Prepare deferred code draft #2 -> active1 stays alive, onPublish is NOT called yet
+      const onPublish2 = vi.fn();
+      const pending2 = await manager.buildAndStartDraftPreview({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        store,
+        engine,
+        profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: "export const label = 'pending-v2';\n" }],
+        deferActivation: true,
+        onPublish: onPublish2,
+      });
+      if (pending2.superseded) throw new Error("Expected pending2");
+      expect(manager.getActiveDraft()?.draftId).toBe(active1.draftId);
+      expect(manager.getPendingDraft()?.draftId).toBe(pending2.draftId);
+      expect(onPublish2).not.toHaveBeenCalled();
+      expect((await fetch(`${active1.baseUrl}/`)).status).toBe(200);
+      expect(await (await fetch(`${pending2.baseUrl}/`)).text()).toContain("pending-v2");
+
+      // Digest mismatch fails closed: reclaims pending2 while preserving active1
+      expect(
+        await manager.settleCandidate("sess-defer", pending2.draftGeneration, true, "0".repeat(64)),
+      ).toBe(false);
+      expect(manager.getPendingDraft()).toBeNull();
+      expect(onPublish2).not.toHaveBeenCalled();
+      await expect(fetch(`${pending2.baseUrl}/`)).rejects.toThrow();
+      expect(manager.getActiveDraft()?.draftId).toBe(active1.draftId);
+      expect((await fetch(`${active1.baseUrl}/`)).status).toBe(200);
+
+      // 3. Rapid supersede: prepare pending3 then prepare pending4 -> pending3 is closed promptly, active1 stays alive
+      const onPublish3 = vi.fn();
+      const pending3 = await manager.buildAndStartDraftPreview({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        store,
+        engine,
+        profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: "export const label = 'pending-v3';\n" }],
+        deferActivation: true,
+        onPublish: onPublish3,
+      });
+      if (pending3.superseded) throw new Error("Expected pending3");
+
+      const onPublish4 = vi.fn();
+      const pending4 = await manager.buildAndStartDraftPreview({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        store,
+        engine,
+        profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: "export const label = 'pending-v4';\n" }],
+        deferActivation: true,
+        onPublish: onPublish4,
+      });
+      if (pending4.superseded) throw new Error("Expected pending4");
+      await expect(fetch(`${pending3.baseUrl}/`)).rejects.toThrow();
+      expect(onPublish3).not.toHaveBeenCalled();
+      expect(onPublish4).not.toHaveBeenCalled();
+      expect((await fetch(`${active1.baseUrl}/`)).status).toBe(200);
+
+      // Confirm pending4 with exact digest -> active1 closes, onPublish4 fires, pending4 becomes active
+      expect(
+        await manager.settleCandidate("sess-defer", pending4.draftGeneration, true, pending4.artifactDigestHex),
+      ).toBe(true);
+      expect(onPublish4).toHaveBeenCalledTimes(1);
+      expect(manager.getPendingDraft()).toBeNull();
+      expect(manager.getActiveDraft()?.draftId).toBe(pending4.draftId);
+      await expect(fetch(`${active1.baseUrl}/`)).rejects.toThrow();
+      expect(await (await fetch(`${pending4.baseUrl}/`)).text()).toContain("pending-v4");
+
+      // 4. Pending lease timeout cleanup reclaims unconfirmed pending code-draft & keeps active4 alive
+      const onPublishTimeout = vi.fn();
+      const timedOutDraft = await manager.buildAndStartDraftPreview({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        store,
+        engine,
+        profile: { defaultSeed: 77, defaultSceneId: "garden-glade" },
+        frameAncestorsOrigin: "pressmake://workbench",
+        edits: [{ path: "src/main.ts", content: "export const label = 'pending-timeout';\n" }],
+        deferActivation: true,
+        mountConfirmationTimeoutMs: 40,
+        onPublish: onPublishTimeout,
+      });
+      if (timedOutDraft.superseded) throw new Error("Expected timedOutDraft");
+      expect(manager.getPendingDraft()?.draftId).toBe(timedOutDraft.draftId);
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(manager.getPendingDraft()).toBeNull();
+      expect(onPublishTimeout).not.toHaveBeenCalled();
+      await expect(fetch(`${timedOutDraft.baseUrl}/`)).rejects.toThrow();
+      expect(manager.getActiveDraft()?.draftId).toBe(pending4.draftId);
+      expect((await fetch(`${pending4.baseUrl}/`)).status).toBe(200);
+
+      // 5. Built candidate pending lease timeout also invokes onActivated release cleanup hook
+      const builtOut = path.join(os.tmpdir(), `pm-cand-timeout-${Date.now()}`);
+      tempRoots.push(builtOut);
+      const workspaceCopy = path.join(builtOut, "work");
+      await engine.scaffold(workspaceCopy, "sunlit-cove", "Cand Timeout");
+      const builtArtifact = await engine.build(workspaceCopy, path.join(builtOut, "art"), { timeoutMs: 30_000 });
+      const releaseLease = vi.fn();
+      const timedOutCand = await manager.startBuiltCandidate({
+        projectId: "proj-draft",
+        projectSessionId: "sess-defer",
+        baseRevision: 1,
+        baseSourceRev,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: "11111111-1111-4111-8111-111111111111",
+        turnToken: "turn-timeout",
+        artifact: builtArtifact,
+        seed: 77,
+        sceneId: "garden-glade",
+        deferActivation: true,
+        mountConfirmationTimeoutMs: 40,
+        onActivated: () => releaseLease,
+      });
+      if (timedOutCand.superseded) throw new Error("Expected timedOutCand");
+      expect(releaseLease).not.toHaveBeenCalled();
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(releaseLease).toHaveBeenCalledTimes(1);
+      expect(manager.getPendingDraft()).toBeNull();
+      await expect(fetch(`${timedOutCand.baseUrl}/`)).rejects.toThrow();
+      expect(manager.getActiveDraft()?.draftId).toBe(pending4.draftId);
+      expect((await fetch(`${pending4.baseUrl}/`)).status).toBe(200);
+    } finally {
+      ledger.close();
+    }
+  });
 });

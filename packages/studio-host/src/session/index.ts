@@ -40,7 +40,9 @@ export {
 export {
   CompilationReceiptCache,
   computeWorkspaceCompilationIdentity,
+  type CompilationCacheIoTelemetry,
   type CompilationCacheStats,
+  type CompilationIoPhaseMetrics,
   type WorkspaceCompilationIdentityResult,
 } from "./compilation-receipt-cache.js";
 

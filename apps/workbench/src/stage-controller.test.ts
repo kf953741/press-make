@@ -1,0 +1,365 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SingleStageController } from "./stage-controller.js";
+import type { PreviewSessionInfo } from "./types.js";
+
+const TINY_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8nAAAAAASUVORK5CYII=";
+
+function makePreview(overrides: Partial<PreviewSessionInfo> = {}): PreviewSessionInfo {
+  return {
+    projectSessionId: "sess-1",
+    baseUrl: "http://127.0.0.1:4120",
+    origin: "http://127.0.0.1:4120",
+    revision: 1,
+    isPrebuiltSample: false,
+    artifactDigestHex: "a".repeat(64),
+    artifactDigestLabel: "aaaaaaaaaaaa",
+    bridgeNonce: "nonce-base",
+    frameAncestorsOrigin: "pressmake://workbench",
+    seed: 42,
+    sceneId: "main",
+    ...overrides,
+  };
+}
+
+interface FakeIframeHarness {
+  frame: HTMLIFrameElement;
+  navigations: string[];
+  checkFrameCount: number;
+  target: { postMessage: ReturnType<typeof vi.fn> };
+  emitLoad: () => void;
+  emitFrameReady: (preview: PreviewSessionInfo) => void;
+  emitRuntimeError: (preview: PreviewSessionInfo, message: string) => void;
+  setAutoLoad: (auto: boolean) => void;
+  setAutoFrameReady: (fn: ((previewOrigin: string, nonce: string) => PreviewSessionInfo | null) | null) => void;
+}
+
+function createFakeIframeHarness(fakeWindow: EventTarget): FakeIframeHarness {
+  const navigations: string[] = [];
+  let autoLoad = true;
+  let autoFrameReady: ((origin: string, nonce: string) => PreviewSessionInfo | null) | null = null;
+  let checkFrameCount = 0;
+
+  const target = {
+    postMessage: vi.fn((data: { type?: string; nonce?: string }, origin?: string) => {
+      if (data?.type !== "pm:preview:checkFrame") return;
+      checkFrameCount += 1;
+      const readyPreview = autoFrameReady?.(origin ?? "", data.nonce ?? "");
+      if (readyPreview) {
+        queueMicrotask(() => {
+          fakeWindow.dispatchEvent(
+            Object.assign(new Event("message"), {
+              source: target,
+              origin: readyPreview.origin,
+              data: {
+                type: "pm:preview:frameReady",
+                protocolVersion: 1,
+                nonce: readyPreview.bridgeNonce,
+                artifactDigestHex: readyPreview.artifactDigestHex,
+              },
+            }),
+          );
+        });
+      }
+    }),
+  };
+
+  const iframe = Object.assign(new EventTarget(), { contentWindow: target });
+  Object.defineProperty(iframe, "src", {
+    get: () => navigations.at(-1) ?? "about:blank",
+    set: (url: string) => {
+      navigations.push(url);
+      if (autoLoad || url === "about:blank") {
+        queueMicrotask(() => iframe.dispatchEvent(new Event("load")));
+      }
+    },
+  });
+
+  return {
+    frame: iframe as unknown as HTMLIFrameElement,
+    navigations,
+    get checkFrameCount() {
+      return checkFrameCount;
+    },
+    target,
+    emitLoad: () => {
+      iframe.dispatchEvent(new Event("load"));
+    },
+    emitFrameReady: (preview: PreviewSessionInfo) => {
+      fakeWindow.dispatchEvent(
+        Object.assign(new Event("message"), {
+          source: target,
+          origin: preview.origin,
+          data: {
+            type: "pm:preview:frameReady",
+            protocolVersion: 1,
+            nonce: preview.bridgeNonce,
+            artifactDigestHex: preview.artifactDigestHex,
+          },
+        }),
+      );
+    },
+    emitRuntimeError: (preview: PreviewSessionInfo, message: string) => {
+      fakeWindow.dispatchEvent(
+        Object.assign(new Event("message"), {
+          source: target,
+          origin: preview.origin,
+          data: {
+            type: "pm:preview:console",
+            level: "error",
+            source: "window_error",
+            message,
+          },
+        }),
+      );
+    },
+    setAutoLoad: (auto: boolean) => {
+      autoLoad = auto;
+    },
+    setAutoFrameReady: (fn) => {
+      autoFrameReady = fn;
+    },
+  };
+}
+
+describe("SingleStageController deferred candidate/draft swap lifecycle", () => {
+  let originalWindow: typeof globalThis.window;
+  let fakeWindow: EventTarget;
+
+  beforeEach(() => {
+    originalWindow = globalThis.window;
+    fakeWindow = new EventTarget();
+    vi.stubGlobal("window", fakeWindow);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.stubGlobal("window", originalWindow);
+  });
+
+  it("handles rapid candidate switching on a single iframe, settles superseded leases promptly, and rolls back to the original verified preview if the final candidate fails", async () => {
+    const stage = new SingleStageController();
+    const harness = createFakeIframeHarness(fakeWindow);
+    const verifiedV1 = makePreview({
+      revision: 1,
+      baseUrl: "http://127.0.0.1:4120",
+      origin: "http://127.0.0.1:4120",
+      artifactDigestHex: "1".repeat(64),
+      bridgeNonce: "nonce-v1",
+    });
+    const candA = makePreview({
+      isDraft: true,
+      candidateId: "11111111-1111-4111-8111-111111111111",
+      baseUrl: "http://127.0.0.1:4121",
+      origin: "http://127.0.0.1:4121",
+      artifactDigestHex: "2".repeat(64),
+      bridgeNonce: "nonce-a",
+    });
+    const candB = makePreview({
+      isDraft: true,
+      candidateId: "22222222-2222-4222-8222-222222222222",
+      baseUrl: "http://127.0.0.1:4122",
+      origin: "http://127.0.0.1:4122",
+      artifactDigestHex: "3".repeat(64),
+      bridgeNonce: "nonce-b",
+    });
+
+    const freezeHistory: Array<string | null> = [];
+    const onFreezeFrame = (url: string | null) => {
+      freezeHistory.push(url);
+    };
+    const captureRect = vi.fn(async () => TINY_PNG_DATA_URL);
+
+    try {
+      await stage.mount(harness.frame, {
+        preview: verifiedV1,
+        enableBridge: false,
+        muted: true,
+      });
+      const v1Url = harness.navigations.at(-1)!;
+      expect(stage.getCurrentPreview()).toBe(verifiedV1);
+
+      // Start Cand A -> stalls waiting for frameReady (slow GLB/audio load)
+      const settleA = vi.fn(async (_accept: boolean) => true);
+      const mountA = stage.mount(harness.frame, {
+        preview: candA,
+        enableBridge: false,
+        muted: true,
+        captureFreezeFrame: true,
+        captureRect,
+        onFreezeFrame,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => false,
+          preserveRollback: () => true,
+          requireFreezeFrame: false,
+          frameReadyTimeoutMs: 5_000,
+          settle: settleA,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(harness.checkFrameCount).toBe(1);
+      expect(stage.getRollbackPreview()).toBe(verifiedV1);
+
+      // Rapid click: start Cand B while Cand A is still waiting for first frame!
+      // Cand B times out on first frame -> MUST roll back all the way to verifiedV1!
+      const settleB = vi.fn(async (_accept: boolean) => true);
+      const mountB = stage.mount(harness.frame, {
+        preview: candB,
+        enableBridge: false,
+        muted: false,
+        captureFreezeFrame: true,
+        captureRect,
+        onFreezeFrame,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => true,
+          preserveRollback: () => true,
+          requireFreezeFrame: false,
+          frameReadyTimeoutMs: 30,
+          settle: settleB,
+        },
+      });
+
+      // Cand A wakes up immediately as superseded and settles false without waiting 5s!
+      await expect(mountA).resolves.toMatchObject({ mounted: false, bridge: { mode: "superseded" } });
+      expect(settleA.mock.calls).toEqual([[false]]);
+
+      // Cand B fails first-frame timeout -> settles false and restores verifiedV1 + muted=true!
+      await expect(mountB).rejects.toThrow("Candidate did not draw a ready frame");
+      expect(settleB.mock.calls).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(verifiedV1);
+      expect(stage.isPreviewMuted()).toBe(true);
+      expect(harness.navigations.at(-1)).toBe(v1Url);
+      // Freeze frame captured once for v1 and cleared once ONLY after v1 restored (zero white flash!)
+      expect(captureRect).toHaveBeenCalledTimes(1);
+      expect(freezeHistory).toEqual([TINY_PNG_DATA_URL, null]);
+    } finally {
+      stage.dispose();
+    }
+  });
+
+  it("fails fast on incoming runtime errors during first-frame wait and restores previous verified preview via custom restorePreview", async () => {
+    const stage = new SingleStageController();
+    const harness = createFakeIframeHarness(fakeWindow);
+    const formalV1 = makePreview({
+      revision: 1,
+      baseUrl: "http://127.0.0.1:43100",
+      origin: "http://127.0.0.1:43100",
+      artifactDigestHex: "a".repeat(64),
+      bridgeNonce: "nonce-formal-1",
+    });
+    const formalV1Restarted = makePreview({
+      revision: 1,
+      baseUrl: "http://127.0.0.1:43100",
+      origin: "http://127.0.0.1:43100",
+      artifactDigestHex: "a".repeat(64),
+      bridgeNonce: "nonce-formal-restarted",
+    });
+    const brokenCodeDraft = makePreview({
+      isDraft: true,
+      baseUrl: "http://127.0.0.1:51001",
+      origin: "http://127.0.0.1:51001",
+      artifactDigestHex: "b".repeat(64),
+      bridgeNonce: "nonce-broken-draft",
+    });
+
+    try {
+      await stage.mount(harness.frame, { preview: formalV1, enableBridge: false, muted: true });
+      const settle = vi.fn(async (_accept: boolean) => false);
+      const restorePreview = vi.fn(async (_prev: PreviewSessionInfo) => formalV1Restarted);
+
+      const mountPromise = stage.mount(harness.frame, {
+        preview: brokenCodeDraft,
+        enableBridge: false,
+        muted: false,
+        captureFreezeFrame: true,
+        captureRect: async () => null, // manual/code draft proceeds even without freeze capture
+        onFreezeFrame: vi.fn(),
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => true,
+          requireFreezeFrame: false,
+          frameReadyTimeoutMs: 9_000,
+          settle,
+          restorePreview,
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      // Emit fatal runtime error immediately (must fail fast without waiting 9 seconds!)
+      harness.emitRuntimeError(brokenCodeDraft, "ReferenceError: playerMesh is not defined");
+
+      await expect(mountPromise).rejects.toThrow("ReferenceError: playerMesh is not defined");
+      expect(settle.mock.calls).toEqual([[false]]);
+      expect(restorePreview).toHaveBeenCalledWith(formalV1);
+      expect(stage.getCurrentPreview()).toBe(formalV1Restarted);
+      expect(stage.isPreviewMuted()).toBe(true);
+      expect(harness.navigations.at(-1)).toContain("http://127.0.0.1:43100");
+    } finally {
+      stage.dispose();
+    }
+  });
+
+  it("reclaims pending lease and clears rollback state cleanly on AbortSignal cancel and unmount (project switch)", async () => {
+    const stage = new SingleStageController();
+    const harness = createFakeIframeHarness(fakeWindow);
+    const verifiedV1 = makePreview({ revision: 1, artifactDigestHex: "1".repeat(64) });
+    const candSlow = makePreview({
+      isDraft: true,
+      candidateId: "33333333-3333-4333-8333-333333333333",
+      baseUrl: "http://127.0.0.1:4130",
+      origin: "http://127.0.0.1:4130",
+      artifactDigestHex: "4".repeat(64),
+      bridgeNonce: "nonce-slow",
+    });
+
+    try {
+      await stage.mount(harness.frame, { preview: verifiedV1, enableBridge: false, muted: false });
+
+      // Cancel during waitForCandidateFrame while project stays open -> settles false and restores v1
+      const abortCtrl = new AbortController();
+      const settleCancel = vi.fn(async (_accept: boolean) => true);
+      const cancelMount = stage.mount(harness.frame, {
+        preview: candSlow,
+        enableBridge: false,
+        signal: abortCtrl.signal,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => true,
+          requireFreezeFrame: false,
+          frameReadyTimeoutMs: 9_000,
+          settle: settleCancel,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      abortCtrl.abort(new Error("user cancelled"));
+      await expect(cancelMount).resolves.toMatchObject({ mounted: false });
+      expect(settleCancel.mock.calls).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBe(verifiedV1);
+
+      // Project switch (unmount) while slow candidate is loading -> settles false, clears rollback, leaves about:blank
+      const settleSwitch = vi.fn(async (_accept: boolean) => true);
+      const switchMount = stage.mount(harness.frame, {
+        preview: candSlow,
+        enableBridge: false,
+        candidateSwap: {
+          canLeaveCurrentFrame: () => true,
+          canRestore: () => false,
+          requireFreezeFrame: false,
+          frameReadyTimeoutMs: 9_000,
+          settle: settleSwitch,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await stage.unmount(harness.frame);
+      await expect(switchMount).resolves.toMatchObject({ mounted: false });
+      expect(settleSwitch.mock.calls).toEqual([[false]]);
+      expect(stage.getCurrentPreview()).toBeNull();
+      expect(stage.getRollbackPreview()).toBeNull();
+      expect(harness.navigations.at(-1)).toBe("about:blank");
+    } finally {
+      stage.dispose();
+    }
+  });
+});

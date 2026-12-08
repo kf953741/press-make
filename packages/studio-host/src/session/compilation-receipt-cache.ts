@@ -31,19 +31,49 @@ const DOCUMENT_FILES = new Set([
 
 const ASSET_EXT_RE = /\.(?:png|jpg|jpeg|webp|avif|svg|glb|gltf|bin|wav|ogg|mp3|m4a|webm|woff2|ktx2)$/i;
 
+interface VerifiedCachedSource {
+  readonly receiptId: string;
+  readonly artifact: BuiltArtifact;
+  readonly artifactDigestHex: string;
+  readonly canonicalOutDir: string;
+  readonly totalBytes: number;
+}
+
 interface CachedCompilationEntry {
   receipt: CompilationReceipt;
   cachedArtifactDir?: string;
   cachedArtifact?: BuiltArtifact;
 }
 
+interface CompiledJobOutcome {
+  readonly entry: CachedCompilationEntry;
+  readonly verifiedSource?: VerifiedCachedSource;
+}
+
 interface InFlightCompilationJob {
   readonly controller: AbortController;
   readonly snapshotReady: Promise<string>;
-  readonly promise: Promise<CachedCompilationEntry>;
+  readonly promise: Promise<CompiledJobOutcome>;
   readonly cleanup: Promise<void>;
   readonly progress: { stage: string };
   activeWaiters: number;
+}
+
+export interface CompilationIoPhaseMetrics {
+  readonly count: number;
+  readonly durationMs: number;
+  readonly bytes: number;
+}
+
+export interface CompilationCacheIoTelemetry {
+  readonly inputDigest: CompilationIoPhaseMetrics;
+  readonly cacheValidation: CompilationIoPhaseMetrics;
+  readonly cacheValidationDeduped: {
+    readonly count: number;
+    readonly bytes: number;
+  };
+  readonly materializeCopy: CompilationIoPhaseMetrics;
+  readonly destinationVerification: CompilationIoPhaseMetrics;
 }
 
 export interface CompilationCacheStats {
@@ -54,6 +84,7 @@ export interface CompilationCacheStats {
   readonly combinedCalls: number;
   readonly combinedCacheHits: number;
   readonly cachedReceiptCount: number;
+  readonly io: CompilationCacheIoTelemetry;
 }
 
 export interface WorkspaceCompilationIdentityResult {
@@ -62,25 +93,88 @@ export interface WorkspaceCompilationIdentityResult {
   readonly sourceRev: string;
 }
 
-/**
- * Computes the immutable content-addressed compilation identity:
- * `documentHash + codeHash + runtimePackVersion + assetSetHash + compilerVersion`
- * across all tracked workspace files (never skipping any tracked file).
- */
-export async function computeWorkspaceCompilationIdentity(
+interface MutableIoPhase {
+  count: number;
+  durationMs: number;
+  bytes: number;
+}
+
+interface MutableIoTelemetry {
+  inputDigest: MutableIoPhase;
+  cacheValidation: MutableIoPhase;
+  cacheValidationDeduped: { count: number; bytes: number };
+  materializeCopy: MutableIoPhase;
+  destinationVerification: MutableIoPhase;
+}
+
+function createMutableIoTelemetry(): MutableIoTelemetry {
+  return {
+    inputDigest: { count: 0, durationMs: 0, bytes: 0 },
+    cacheValidation: { count: 0, durationMs: 0, bytes: 0 },
+    cacheValidationDeduped: { count: 0, bytes: 0 },
+    materializeCopy: { count: 0, durationMs: 0, bytes: 0 },
+    destinationVerification: { count: 0, durationMs: 0, bytes: 0 },
+  };
+}
+
+function roundMs(ms: number): number {
+  return Math.round(ms * 1000) / 1000;
+}
+
+function snapshotIoTelemetry(io: MutableIoTelemetry): CompilationCacheIoTelemetry {
+  return {
+    inputDigest: {
+      count: io.inputDigest.count,
+      durationMs: roundMs(io.inputDigest.durationMs),
+      bytes: io.inputDigest.bytes,
+    },
+    cacheValidation: {
+      count: io.cacheValidation.count,
+      durationMs: roundMs(io.cacheValidation.durationMs),
+      bytes: io.cacheValidation.bytes,
+    },
+    cacheValidationDeduped: {
+      count: io.cacheValidationDeduped.count,
+      bytes: io.cacheValidationDeduped.bytes,
+    },
+    materializeCopy: {
+      count: io.materializeCopy.count,
+      durationMs: roundMs(io.materializeCopy.durationMs),
+      bytes: io.materializeCopy.bytes,
+    },
+    destinationVerification: {
+      count: io.destinationVerification.count,
+      durationMs: roundMs(io.destinationVerification.durationMs),
+      bytes: io.destinationVerification.bytes,
+    },
+  };
+}
+
+function computeArtifactManifestBytes(artifact: Pick<BuiltArtifact, "manifest">): number {
+  return artifact.manifest.files.reduce((sum, file) => sum + file.bytes, 0);
+}
+
+async function computeWorkspaceCompilationIdentityWithMetrics(
   workspaceDir: string,
   engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion" | "getCompilationFingerprint">,
   signal?: AbortSignal,
-): Promise<WorkspaceCompilationIdentityResult> {
+): Promise<{
+  identity: WorkspaceCompilationIdentityResult;
+  hashedBytes: number;
+  durationMs: number;
+}> {
+  const started = performance.now();
   const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
   const allEntries: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
   const docEntries: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
   const assetEntries: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
   const codeEntries: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
+  let hashedBytes = 0;
 
   for (const rel of relFiles) {
     signal?.throwIfAborted();
     const hashed = await sha256FileStreaming(path.join(workspaceDir, rel), signal);
+    hashedBytes += hashed.bytes;
     const entry = { path: rel, ...hashed };
     allEntries.push(entry);
     if (DOCUMENT_FILES.has(rel)) {
@@ -109,7 +203,25 @@ export async function computeWorkspaceCompilationIdentity(
   });
   const receiptId = sha256Hex(canonicalCompilationInputIdentity(inputIdentity));
 
-  return { receiptId, inputIdentity, sourceRev };
+  return {
+    identity: { receiptId, inputIdentity, sourceRev },
+    hashedBytes,
+    durationMs: Math.max(0, performance.now() - started),
+  };
+}
+
+/**
+ * Computes the immutable content-addressed compilation identity:
+ * `documentHash + codeHash + runtimePackVersion + assetSetHash + compilerVersion`
+ * across all tracked workspace files (never skipping any tracked file).
+ */
+export async function computeWorkspaceCompilationIdentity(
+  workspaceDir: string,
+  engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion" | "getCompilationFingerprint">,
+  signal?: AbortSignal,
+): Promise<WorkspaceCompilationIdentityResult> {
+  const { identity } = await computeWorkspaceCompilationIdentityWithMetrics(workspaceDir, engine, signal);
+  return identity;
 }
 
 /**
@@ -134,9 +246,49 @@ export class CompilationReceiptCache {
   private buildCacheHits = 0;
   private combinedCalls = 0;
   private combinedCacheHits = 0;
+  private readonly io = createMutableIoTelemetry();
 
   constructor(opts?: { maxEntries?: number }) {
     this.maxEntries = Math.max(4, opts?.maxEntries ?? 32);
+  }
+
+  private recordIoPhase(
+    phase: "inputDigest" | "cacheValidation" | "materializeCopy" | "destinationVerification",
+    durationMs: number,
+    bytes: number,
+    callIo?: MutableIoTelemetry,
+  ): void {
+    const safeDuration = Math.max(0, durationMs);
+    const safeBytes = Math.max(0, bytes);
+    this.io[phase].count += 1;
+    this.io[phase].durationMs += safeDuration;
+    this.io[phase].bytes += safeBytes;
+    if (callIo) {
+      callIo[phase].count += 1;
+      callIo[phase].durationMs += safeDuration;
+      callIo[phase].bytes += safeBytes;
+    }
+  }
+
+  private recordDedupedCacheValidation(bytes: number, callIo?: MutableIoTelemetry): void {
+    const safeBytes = Math.max(0, bytes);
+    this.io.cacheValidationDeduped.count += 1;
+    this.io.cacheValidationDeduped.bytes += safeBytes;
+    if (callIo) {
+      callIo.cacheValidationDeduped.count += 1;
+      callIo.cacheValidationDeduped.bytes += safeBytes;
+    }
+  }
+
+  private async measureWorkspaceIdentity(
+    workspaceDir: string,
+    engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion" | "getCompilationFingerprint">,
+    signal: AbortSignal | undefined,
+    callIo?: MutableIoTelemetry,
+  ): Promise<WorkspaceCompilationIdentityResult> {
+    const measured = await computeWorkspaceCompilationIdentityWithMetrics(workspaceDir, engine, signal);
+    this.recordIoPhase("inputDigest", measured.durationMs, measured.hashedBytes, callIo);
+    return measured.identity;
   }
 
   getStats(): CompilationCacheStats {
@@ -148,6 +300,7 @@ export class CompilationReceiptCache {
       combinedCalls: this.combinedCalls,
       combinedCacheHits: this.combinedCacheHits,
       cachedReceiptCount: this.entries.size,
+      io: snapshotIoTelemetry(this.io),
     };
   }
 
@@ -182,39 +335,101 @@ export class CompilationReceiptCache {
     cached: BuiltArtifact,
     outDir: string,
     signal?: AbortSignal,
+    verifiedSource?: VerifiedCachedSource,
+    callIo?: MutableIoTelemetry,
   ): Promise<BuiltArtifact> {
-    await verifyBuiltArtifactOnDisk(cached, signal);
+    signal?.throwIfAborted();
+    const manifestBytes = computeArtifactManifestBytes(cached);
+    const canReuseVerifiedSource = Boolean(
+      verifiedSource &&
+      verifiedSource.artifact === cached &&
+      verifiedSource.artifactDigestHex === cached.artifactDigestHex &&
+      verifiedSource.canonicalOutDir,
+    );
+    let sourceDir: string;
+    let sourceBytes: number;
+    if (canReuseVerifiedSource && verifiedSource) {
+      this.recordDedupedCacheValidation(verifiedSource.totalBytes, callIo);
+      sourceDir = verifiedSource.canonicalOutDir;
+      sourceBytes = verifiedSource.totalBytes;
+    } else {
+      const validateStarted = performance.now();
+      const verified = await verifyBuiltArtifactOnDisk(cached, signal);
+      sourceBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
+      this.recordIoPhase("cacheValidation", performance.now() - validateStarted, sourceBytes, callIo);
+      sourceDir = verified.canonicalOutDir;
+    }
+
+    const copyStarted = performance.now();
     await rm(outDir, { recursive: true, force: true }).catch(() => {});
     await mkdir(outDir, { recursive: true });
-    await cp(cached.outDir, outDir, { recursive: true });
-    const materialized: BuiltArtifact = {
-      ...cached,
-      manifest: structuredClone(cached.manifest),
-      warnings: [...cached.warnings],
-      outDir,
-      durationMs: 0,
-    };
-    await verifyBuiltArtifactOnDisk(materialized, signal);
-    return materialized;
+    try {
+      await cp(sourceDir, outDir, { recursive: true, verbatimSymlinks: true });
+      this.recordIoPhase("materializeCopy", performance.now() - copyStarted, sourceBytes || manifestBytes, callIo);
+      const materialized: BuiltArtifact = {
+        ...cached,
+        manifest: structuredClone(cached.manifest),
+        warnings: [...cached.warnings],
+        outDir,
+        durationMs: 0,
+      };
+      const destVerifyStarted = performance.now();
+      const verifiedDest = await verifyBuiltArtifactOnDisk(materialized, signal);
+      this.recordIoPhase(
+        "destinationVerification",
+        performance.now() - destVerifyStarted,
+        computeArtifactManifestBytes({ manifest: verifiedDest.canonicalManifest }),
+        callIo,
+      );
+      return materialized;
+    } catch (err) {
+      await rm(outDir, { recursive: true, force: true }).catch(() => {});
+      if (
+        !signal?.aborted &&
+        verifiedSource &&
+        this.entries.get(verifiedSource.receiptId)?.cachedArtifact === cached
+      ) {
+        this.entries.delete(verifiedSource.receiptId);
+      }
+      throw err;
+    }
   }
 
   private async compile(
-    engine: EngineAdapter, workspaceDir: string, limits: RunLimits,
-  ): Promise<{ entry: CachedCompilationEntry; cacheHit: boolean }> {
+    engine: EngineAdapter,
+    workspaceDir: string,
+    limits: RunLimits,
+    callIo?: MutableIoTelemetry,
+  ): Promise<{ entry: CachedCompilationEntry; cacheHit: boolean; verifiedSource?: VerifiedCachedSource }> {
     limits.signal?.throwIfAborted();
     const generation = this.generation;
-    const identity = await computeWorkspaceCompilationIdentity(workspaceDir, engine, limits.signal);
+    const identity = await this.measureWorkspaceIdentity(workspaceDir, engine, limits.signal, callIo);
     if (generation !== this.generation) throw new Error("Compilation cache closed while hashing inputs");
     // Output limits affect eligibility even when a compiled artifact is reused.
     const key = identity.receiptId;
     let entry = this.entries.get(key);
     let cacheHit = Boolean(entry);
+    let verifiedSource: VerifiedCachedSource | undefined;
     if (entry?.cachedArtifact) {
-      try { await verifyBuiltArtifactOnDisk(entry.cachedArtifact, limits.signal); }
-      catch (error) {
+      const validateStarted = performance.now();
+      const expectedBytes = computeArtifactManifestBytes(entry.cachedArtifact);
+      try {
+        const verified = await verifyBuiltArtifactOnDisk(entry.cachedArtifact, limits.signal);
+        const verifiedBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
+        this.recordIoPhase("cacheValidation", performance.now() - validateStarted, verifiedBytes, callIo);
+        verifiedSource = {
+          receiptId: key,
+          artifact: entry.cachedArtifact,
+          artifactDigestHex: verified.artifactDigestHex,
+          canonicalOutDir: verified.canonicalOutDir,
+          totalBytes: verifiedBytes,
+        };
+      } catch {
+        this.recordIoPhase("cacheValidation", performance.now() - validateStarted, expectedBytes, callIo);
         limits.signal?.throwIfAborted();
         this.entries.delete(key);
         entry = undefined;
+        verifiedSource = undefined;
         cacheHit = false;
       }
     }
@@ -234,13 +449,13 @@ export class CompilationReceiptCache {
           const root = await this.ensureCacheRoot();
           snapshotDir = await mkdtemp(path.join(root, "source-"));
           await copyTrackedWorkspace(workspaceDir, snapshotDir, controller.signal);
-          const copied = await computeWorkspaceCompilationIdentity(snapshotDir, engine, controller.signal);
+          const copied = await this.measureWorkspaceIdentity(snapshotDir, engine, controller.signal, callIo);
           if (copied.receiptId !== key || copied.sourceRev !== identity.sourceRev) {
             throw new Error("Compilation inputs changed while capturing snapshot");
           }
           return snapshotDir;
         })();
-        const promise = (async () => {
+        const promise = (async (): Promise<CompiledJobOutcome> => {
           const snapshotDir = await snapshotReady;
           progress.stage = "creating the build output directory";
           controller.signal.throwIfAborted();
@@ -263,14 +478,29 @@ export class CompilationReceiptCache {
             if (validation.ok) artifact = await engine.build(snapshotDir, outDir, compileLimits);
           }
           progress.stage = "verifying the source and runtime fingerprint";
-          const after = await computeWorkspaceCompilationIdentity(snapshotDir, engine, controller.signal);
+          const after = await this.measureWorkspaceIdentity(snapshotDir, engine, controller.signal, callIo);
           if (after.receiptId !== key || after.sourceRev !== identity.sourceRev ||
               (artifact?.builtFromSourceRev && artifact.builtFromSourceRev !== identity.sourceRev)) {
             throw new Error("Compilation inputs changed during build; receipt discarded");
           }
           if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
           progress.stage = "verifying the built artifact";
-          if (artifact) await verifyBuiltArtifactOnDisk(artifact, controller.signal);
+          let builtVerifiedSource: VerifiedCachedSource | undefined;
+          if (artifact) {
+            const verifyStarted = performance.now();
+            const verified = await verifyBuiltArtifactOnDisk(artifact, controller.signal);
+            const verifiedBytes = computeArtifactManifestBytes({ manifest: verified.canonicalManifest });
+            this.recordIoPhase("cacheValidation", performance.now() - verifyStarted, verifiedBytes, callIo);
+            if (validation.ok) {
+              builtVerifiedSource = {
+                receiptId: key,
+                artifact,
+                artifactDigestHex: verified.artifactDigestHex,
+                canonicalOutDir: verified.canonicalOutDir,
+                totalBytes: verifiedBytes,
+              };
+            }
+          }
           controller.signal.throwIfAborted();
           const receipt = CompilationReceiptSchema.parse({
             schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
@@ -288,7 +518,10 @@ export class CompilationReceiptCache {
             this.entries.set(key, compiled);
             failedArtifactDir = undefined;
           }
-          return compiled;
+          return {
+            entry: compiled,
+            ...(builtVerifiedSource ? { verifiedSource: builtVerifiedSource } : {}),
+          };
         })();
         const cleanup = async () => {
           if (this.inFlight.get(key) === createdJob) this.inFlight.delete(key);
@@ -332,7 +565,7 @@ export class CompilationReceiptCache {
         releaseWaiter(err);
         throw err;
       }
-      entry = await new Promise<CachedCompilationEntry>((resolve, reject) => {
+      const outcome = await new Promise<CompiledJobOutcome>((resolve, reject) => {
         const finish = (abortReason?: unknown) => {
           clearTimeout(timer);
           limits.signal?.removeEventListener("abort", abort);
@@ -355,49 +588,59 @@ export class CompilationReceiptCache {
         );
         if (limits.signal?.aborted) abort();
       });
+      entry = outcome.entry;
+      verifiedSource = outcome.verifiedSource;
     }
     limits.signal?.throwIfAborted();
     if (entry.cachedArtifact && limits.maxOutputBytes !== undefined &&
         entry.cachedArtifact.manifest.files.reduce((sum, file) => sum + file.bytes, 0) > limits.maxOutputBytes) {
       throw new Error("Compiled artifact exceeds maxOutputBytes");
     }
-    return { entry, cacheHit };
+    return { entry, cacheHit, ...(verifiedSource ? { verifiedSource } : {}) };
   }
 
   async validateWithReceipt(engine: EngineAdapter, workspaceDir: string, limits: RunLimits):
-    Promise<{ validation: ValidationReport; receipt: CompilationReceipt; cacheHit: boolean }> {
+    Promise<{ validation: ValidationReport; receipt: CompilationReceipt; cacheHit: boolean; io: CompilationCacheIoTelemetry }> {
     return this.useCache(async () => {
     this.validateCalls++;
-    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    const callIo = createMutableIoTelemetry();
+    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits, callIo);
     if (cacheHit) this.validateCacheHits++;
-    return { validation: structuredClone(entry.receipt.validation), receipt: structuredClone(entry.receipt), cacheHit };
+    return {
+      validation: structuredClone(entry.receipt.validation),
+      receipt: structuredClone(entry.receipt),
+      cacheHit,
+      io: snapshotIoTelemetry(callIo),
+    };
     });
   }
 
   async buildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
-    Promise<{ artifact: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    Promise<{ artifact: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean; io: CompilationCacheIoTelemetry }> {
     return this.useCache(async () => {
     this.buildCalls++;
-    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    const callIo = createMutableIoTelemetry();
+    const { entry, cacheHit, verifiedSource } = await this.compile(engine, workspaceDir, limits, callIo);
     if (!entry.cachedArtifact || !entry.receipt.validation.ok) throw new Error("Cannot build invalid workspace");
-    const artifact = await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal);
+    const artifact = await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal, verifiedSource, callIo);
     if (cacheHit) this.buildCacheHits++;
-    return { artifact, receipt: structuredClone(entry.receipt), cacheHit };
+    return { artifact, receipt: structuredClone(entry.receipt), cacheHit, io: snapshotIoTelemetry(callIo) };
     });
   }
 
   async validateAndBuildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
-    Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean; materializeDurationMs: number }> {
+    Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean; materializeDurationMs: number; io: CompilationCacheIoTelemetry }> {
     return this.useCache(async () => {
     this.combinedCalls++;
-    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    const callIo = createMutableIoTelemetry();
+    const { entry, cacheHit, verifiedSource } = await this.compile(engine, workspaceDir, limits, callIo);
     const materializeStarted = performance.now();
     const artifact = entry.cachedArtifact
-      ? await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal) : undefined;
+      ? await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal, verifiedSource, callIo) : undefined;
     const materializeDurationMs = artifact ? Math.round(performance.now() - materializeStarted) : 0;
     if (cacheHit) this.combinedCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
-      receipt: structuredClone(entry.receipt), cacheHit, materializeDurationMs };
+      receipt: structuredClone(entry.receipt), cacheHit, materializeDurationMs, io: snapshotIoTelemetry(callIo) };
     });
   }
 

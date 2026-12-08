@@ -67,6 +67,16 @@ export interface PreviewMuteAck {
   awaitingGesture: boolean;
 }
 
+export interface StageCandidateSwapOptions {
+  canLeaveCurrentFrame(): boolean;
+  canRestore(): boolean;
+  settle(accept: boolean): Promise<boolean>;
+  requireFreezeFrame?: boolean;
+  preserveRollback?: () => boolean;
+  restorePreview?: (previous: PreviewSessionInfo) => Promise<PreviewSessionInfo | null>;
+  frameReadyTimeoutMs?: number;
+}
+
 export interface StageMountOptions {
   preview: PreviewSessionInfo;
   enableBridge?: boolean;
@@ -76,11 +86,7 @@ export interface StageMountOptions {
   captureRect?: () => Promise<string | null>;
   tuningSpecs?: readonly TuningParamSpec[];
   canMount?: () => boolean;
-  candidateSwap?: {
-    canLeaveCurrentFrame(): boolean;
-    canRestore(): boolean;
-    settle(accept: boolean): Promise<boolean>;
-  };
+  candidateSwap?: StageCandidateSwapOptions;
   signal?: AbortSignal;
   abState?: AbCompareState;
 }
@@ -103,6 +109,7 @@ export interface AbCompareState {
 export class SingleStageController {
   readonly bridge = new PreviewBridgeClient();
   private currentPreview: PreviewSessionInfo | null = null;
+  private rollbackPreview: PreviewSessionInfo | null = null;
   private loadingPreview: PreviewSessionInfo | null = null;
   private activeIframe: HTMLIFrameElement | null = null;
   private currentBridgeEnabled = true;
@@ -111,6 +118,8 @@ export class SingleStageController {
   private muteAwaitingGesture = false;
   private muteRequestSeq = 0;
   private mountSeq = 0;
+  private activeMountAbort: AbortController | null = null;
+  private freezeOverlayActive = false;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
   private consoleEntries: StageConsoleEntry[] = [];
@@ -263,6 +272,10 @@ export class SingleStageController {
     return this.currentPreview;
   }
 
+  getRollbackPreview(): PreviewSessionInfo | null {
+    return this.currentPreview ?? this.rollbackPreview;
+  }
+
   getMountGeneration(): number {
     return this.mountSeq;
   }
@@ -391,11 +404,31 @@ export class SingleStageController {
     return p;
   }
 
-  private waitForCandidateFrame(iframe: HTMLIFrameElement, preview: PreviewSessionInfo, signal?: AbortSignal): Promise<void> {
+  private waitForCandidateFrame(
+    iframe: HTMLIFrameElement,
+    preview: PreviewSessionInfo,
+    signal?: AbortSignal,
+    timeoutMs = 9_000,
+  ): Promise<void> {
+    const existingRuntimeError = this.consoleEntries.find((entry) => entry.source !== "console");
+    if (existingRuntimeError) {
+      return Promise.reject(
+        new Error(`Candidate encountered a runtime error: ${existingRuntimeError.message}`),
+      );
+    }
     const target = iframe.contentWindow;
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const unsubscribeConsole = this.onConsoleEntry((entry) => {
+        if (entry.source !== "console") {
+          finish(new Error(`Candidate encountered a runtime error: ${entry.message}`));
+        }
+      });
       const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        unsubscribeConsole();
         window.removeEventListener("message", onMessage);
         signal?.removeEventListener("abort", onAbort);
         if (error) reject(error);
@@ -408,9 +441,13 @@ export class SingleStageController {
         if (data?.type === "pm:preview:frameReady" && data.protocolVersion === 1 &&
             data.nonce === preview.bridgeNonce && data.artifactDigestHex === preview.artifactDigestHex) finish();
       };
-      const timer = setTimeout(() => finish(new Error("Candidate did not draw a ready frame")), 9_000);
-      if (!target || !preview.bridgeNonce || signal?.aborted) {
+      const timer = setTimeout(() => finish(new Error("Candidate did not draw a ready frame")), Math.max(1, timeoutMs));
+      if (signal?.aborted) {
         onAbort();
+        return;
+      }
+      if (!target || !preview.bridgeNonce) {
+        finish(new Error("Candidate frame negotiation unavailable"));
         return;
       }
       window.addEventListener("message", onMessage);
@@ -428,23 +465,33 @@ export class SingleStageController {
     opts: StageMountOptions,
   ): Promise<{ preview: PreviewSessionInfo; bridge: BridgeConnectResult; mounted: boolean }> {
     const seq = ++this.mountSeq;
+    this.activeMountAbort?.abort(new Error("Superseded by newer mount"));
+    const mountAbort = new AbortController();
+    this.activeMountAbort = mountAbort;
+    const onExternalAbort = () => {
+      mountAbort.abort(opts.signal?.reason ?? new Error("Mount aborted"));
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) onExternalAbort();
+      else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const canContinue = () =>
-      seq === this.mountSeq && !opts.signal?.aborted && (opts.canMount?.() ?? true);
+      seq === this.mountSeq && !mountAbort.signal.aborted && (opts.canMount?.() ?? true);
     const superseded = { preview: opts.preview, bridge: { mode: "superseded" as const }, mounted: false };
-    if (!canContinue()) return superseded;
     const swap = opts.candidateSwap;
-    const previous = this.currentPreview;
+    const previous = this.currentPreview ?? (swap ? this.rollbackPreview : null);
     const previousMuted = this.currentMuted;
     const previousBridgeEnabled = this.currentBridgeEnabled;
     const previousTuningSpecs = this.currentTuningSpecs;
     let leftPreviousFrame = false;
     let accepted = false;
     let transitioning = false;
+    let keepFreezeOverlay = false;
 
     let cancelLoad: (() => void) | undefined;
     const cancelNavigation = () => {
-      if (seq !== this.mountSeq) return;
       cancelLoad?.();
+      if (seq !== this.mountSeq) return;
       if (swap) return;
       this.bridge.disconnectImmediate();
       this.currentPreview = null;
@@ -454,17 +501,36 @@ export class SingleStageController {
     };
 
     try {
+      if (!canContinue()) return superseded;
+
       // Capture the outgoing revision before tearing it down.
       let frozen: string | null = null;
       if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
-        frozen = await opts.captureRect().catch(() => null);
-        if (!canContinue()) return superseded;
+        if (this.currentPreview || !this.freezeOverlayActive) {
+          frozen = await opts.captureRect().catch(() => null);
+          if (!canContinue()) return superseded;
+        }
       }
-      if (swap && (!swap.canLeaveCurrentFrame() || (previous && !isSafeImageDataUrl(frozen, 16_000_000)))) return superseded;
-      if (frozen) opts.onFreezeFrame?.(frozen);
+      const requireFreeze = swap ? swap.requireFreezeFrame !== false : false;
+      if (
+        swap &&
+        (!swap.canLeaveCurrentFrame() ||
+          (requireFreeze && previous && !this.freezeOverlayActive && !isSafeImageDataUrl(frozen, 16_000_000)))
+      ) {
+        return superseded;
+      }
+      if (frozen) {
+        opts.onFreezeFrame?.(frozen);
+        this.freezeOverlayActive = true;
+      }
       transitioning = true;
       for (const cb of this.previewTransitionListeners) cb(true);
 
+      if (swap && previous) {
+        this.rollbackPreview = previous;
+      } else if (!swap) {
+        this.rollbackPreview = null;
+      }
       this.currentPreview = null;
       this.loadingPreview = null;
       this.activeIframe = null;
@@ -484,8 +550,8 @@ export class SingleStageController {
       this.activeIframe = iframe;
       this.loadingPreview = opts.preview;
 
-      // Leaving Game during load cancels the navigation before the stage is hidden.
-      opts.signal?.addEventListener("abort", cancelNavigation, { once: true });
+      // Leaving Game or starting a newer mount cancels the navigation immediately.
+      mountAbort.signal.addEventListener("abort", cancelNavigation, { once: true });
       const enableBridge = opts.enableBridge !== false;
       await new Promise<void>((resolve, reject) => {
         const cleanup = () => {
@@ -519,7 +585,17 @@ export class SingleStageController {
       }
 
       let bridgeResult: BridgeConnectResult = { mode: "legacy" };
-      if (swap) await this.waitForCandidateFrame(iframe, opts.preview, opts.signal);
+      if (swap) {
+        try {
+          await this.waitForCandidateFrame(iframe, opts.preview, mountAbort.signal, swap.frameReadyTimeoutMs);
+        } catch (err) {
+          if (!canContinue()) {
+            cancelNavigation();
+            return superseded;
+          }
+          throw err;
+        }
+      }
       if (enableBridge && iframe.contentWindow && opts.preview.bridgeNonce) {
         bridgeResult = await this.bridge.connect({
           targetWindow: iframe.contentWindow,
@@ -534,12 +610,16 @@ export class SingleStageController {
         return superseded;
       }
       if (swap) {
-        if (this.consoleEntries.some((entry) => entry.source !== "console")) throw new Error("Candidate encountered a runtime error");
+        const runtimeError = this.consoleEntries.find((entry) => entry.source !== "console");
+        if (runtimeError) {
+          throw new Error(`Candidate encountered a runtime error: ${runtimeError.message}`);
+        }
         accepted = await swap.settle(true);
         if (!accepted || seq !== this.mountSeq) return superseded;
       }
 
       this.currentPreview = opts.preview;
+      this.rollbackPreview = null;
       this.loadingPreview = null;
       this.activeIframe = iframe;
       this.currentMuted = Boolean(opts.muted);
@@ -556,29 +636,52 @@ export class SingleStageController {
       }
       throw err;
     } finally {
-      opts.signal?.removeEventListener("abort", cancelNavigation);
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      mountAbort.signal.removeEventListener("abort", cancelNavigation);
+      if (this.activeMountAbort === mountAbort) {
+        this.activeMountAbort = null;
+      }
       if (swap && !accepted) {
         await swap.settle(false).catch(() => false);
         if (leftPreviousFrame && seq === this.mountSeq) {
           this.bridge.disconnectImmediate();
           if (previous && swap.canRestore()) {
-            await this.mount(iframe, {
-              preview: previous,
-              muted: previousMuted,
-              enableBridge: previousBridgeEnabled,
-              ...(previousTuningSpecs ? { tuningSpecs: previousTuningSpecs } : {}),
-              ...(opts.onFreezeFrame ? { onFreezeFrame: opts.onFreezeFrame } : {}),
-            }).catch(() => undefined);
+            const restoreTarget = swap.restorePreview
+              ? await swap.restorePreview(previous).catch(() => null)
+              : previous;
+            if (restoreTarget && seq === this.mountSeq && swap.canRestore()) {
+              await this.mount(iframe, {
+                preview: restoreTarget,
+                muted: previousMuted,
+                enableBridge: previousBridgeEnabled,
+                ...(previousTuningSpecs ? { tuningSpecs: previousTuningSpecs } : {}),
+                ...(opts.onFreezeFrame ? { onFreezeFrame: opts.onFreezeFrame } : {}),
+              }).catch(() => undefined);
+            } else if (seq === this.mountSeq) {
+              this.currentPreview = null;
+              this.rollbackPreview = null;
+              this.loadingPreview = null;
+              this.activeIframe = null;
+              await this.unloadIframeToBlank(iframe);
+            }
           } else {
+            const preserve = Boolean(previous && swap.preserveRollback?.());
             this.currentPreview = null;
+            if (!preserve) this.rollbackPreview = null;
             this.loadingPreview = null;
             this.activeIframe = null;
             await this.unloadIframeToBlank(iframe);
+            if (preserve && this.freezeOverlayActive) {
+              keepFreezeOverlay = true;
+            }
           }
         }
       }
       if (seq === this.mountSeq) {
-        opts.onFreezeFrame?.(null);
+        if (!keepFreezeOverlay) {
+          this.freezeOverlayActive = false;
+          opts.onFreezeFrame?.(null);
+        }
         if (transitioning) for (const cb of this.previewTransitionListeners) cb(false);
       }
     }
@@ -586,9 +689,13 @@ export class SingleStageController {
 
   async unmount(iframe: HTMLIFrameElement): Promise<void> {
     const seq = ++this.mountSeq;
+    this.activeMountAbort?.abort(new Error("Stage unmounted"));
+    this.activeMountAbort = null;
     this.currentPreview = null;
+    this.rollbackPreview = null;
     this.loadingPreview = null;
     this.activeIframe = null;
+    this.freezeOverlayActive = false;
     this.currentMuted = false;
     this.currentBridgeEnabled = true;
     this.currentTuningSpecs = undefined;
