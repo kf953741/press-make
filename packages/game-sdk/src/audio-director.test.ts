@@ -392,4 +392,109 @@ describe("AudioDirector shared mixer", () => {
     expect(other.playSynthCue("jump")).not.toBeNull();
     await other.dispose();
   });
+
+  it("tracks per-cue provenance (asset/fallback/muted/blocked) and emits playback fallback warnings on decode failure", async () => {
+    const ctx = new FakeContext();
+    const fallbacks: Array<{ cueId: string; label: string; fallbackReason: string; warningMessage: string }> = [];
+    const fetch = vi.fn(async (url: string) => ({
+      ok: !url.includes("404"),
+      status: url.includes("404") ? 404 : 200,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    }));
+    const audio = createAudioDirector({
+      context: ctx,
+      fetch,
+      cueLabels: { heavy_hit: "重击", bgm: "主旋律" },
+      onPlaybackFallback: (ev) => {
+        fallbacks.push({
+          cueId: ev.cueId,
+          label: ev.label,
+          fallbackReason: ev.fallbackReason,
+          warningMessage: ev.warningMessage,
+        });
+      },
+    });
+
+    // Load succeeds while context is still suspended -> loaded=true, unlocked=false
+    await expect(audio.loadUrl("bgm", "/audio/bgm.mp3", { bus: "music", loop: true })).resolves.toBe(true);
+    expect(audio.getAudioProvenanceSnapshot()).toMatchObject({
+      unlocked: false,
+      cues: {
+        bgm: { cueId: "bgm", loaded: true, unlocked: false, assetPath: "/audio/bgm.mp3" },
+      },
+    });
+
+    // Decode failure emits exact Chinese warning immediately
+    ctx.decodeAudioData.mockRejectedValueOnce(new Error("corrupt audio"));
+    await expect(audio.loadUrl("heavy_hit", "/audio/heavy_hit.mp3")).resolves.toBe(false);
+    expect(fallbacks).toContainEqual({
+      cueId: "heavy_hit",
+      label: "重击",
+      fallbackReason: "asset_decode_failed",
+      warningMessage: "本局的「重击」音效读取失败，暂用内置音效。",
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.heavy_hit).toMatchObject({
+      source: "fallback",
+      loaded: false,
+      fallbackReason: "asset_decode_failed",
+    });
+
+    // Unlock and play verified buffer -> source="asset"; synth cue -> source="fallback"; muted -> source="muted"
+    await audio.unlock();
+    audio.play("bgm");
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({
+      source: "asset",
+      loaded: true,
+      unlocked: true,
+    });
+
+    audio.playSynthCue("jump");
+    expect(audio.getAudioProvenanceSnapshot().cues.jump).toMatchObject({
+      source: "fallback",
+      fallbackReason: "synth_fallback",
+    });
+
+    audio.setMuted(true);
+    audio.play("bgm");
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm?.source).toBe("muted");
+
+    await audio.dispose();
+  });
+
+  it("binds playback to the last scheduled buffer and rejects stale loads and digest substitutions", async () => {
+    const { createHash } = await import("node:crypto");
+    const bytes = new Uint8Array([3, 5, 8, 13]);
+    const assetSha256 = createHash("sha256").update(bytes).digest("hex");
+    let resolveOld!: (value: { ok: boolean; arrayBuffer(): Promise<ArrayBuffer> }) => void;
+    const older = new Promise<{ ok: boolean; arrayBuffer(): Promise<ArrayBuffer> }>((resolve) => { resolveOld = resolve; });
+    const ctx = new FakeContext();
+    const audio = createAudioDirector({
+      context: ctx,
+      cueAssetDigests: { hit: assetSha256, bgm: assetSha256 },
+      fetch: async (url) => url === "/old.wav" ? older : {
+        ok: true,
+        arrayBuffer: async () => url === "/right.wav" ? bytes.slice().buffer : new Uint8Array([2, 3, 5]).buffer,
+      },
+    });
+    const stale = audio.loadUrl("hit", "/old.wav");
+    expect(await audio.loadUrl("hit", "/right.wav")).toBe(true);
+    resolveOld({ ok: true, arrayBuffer: async () => bytes.slice().buffer });
+    expect(await stale).toBe(false);
+    expect(await audio.loadUrl("bgm", "/ElevenLabs.mp3", { bus: "music" })).toBe(false);
+    await audio.unlock();
+    expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
+      source: "blocked", loaded: true, unlocked: true, assetPlayCount: 0,
+    });
+    audio.play("hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
+      source: "asset", assetPath: "/right.wav", assetSha256, assetPlayCount: 1,
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({
+      source: "blocked", loaded: false, fallbackReason: "asset_digest_mismatch",
+    });
+    audio.registerBuffer("hit", fakeBuffer());
+    audio.play("hit");
+    expect(audio.getAudioProvenanceSnapshot().cues.hit?.assetSha256).toBeUndefined();
+    await audio.dispose();
+  });
 });

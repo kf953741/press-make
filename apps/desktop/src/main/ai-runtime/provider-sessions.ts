@@ -6,13 +6,20 @@ import {
   CodexCodingSession,
   PiCodingSession,
   StreamingSecretRedactor,
+  assertProceduralAudioAuthorized,
+  summarizeIntendedExternalAudioProvider,
+  type AudioCapability,
   codexProjectPoolKey,
   formatUnifiedToolGuidance,
   getAcpAgentProfile,
   isLoopbackBaseUrl,
+  redactAudioDiagnostics,
   redactSecrets,
   redactSessionSnapshot,
+  resolveAudioIntentPolicy,
   resolveMediaCapabilitiesStatus,
+  type AudioIntentDecision,
+  type UnifiedAudioProviderInfo,
   type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
 import {
@@ -27,6 +34,10 @@ import {
 } from "@pressmake/protocol";
 import type { DesktopMediaExecutor } from "./media-execution.js";
 import {
+  projectAudioIntentNotice,
+  projectAudioNoticeToRuntimeEvent,
+} from "./audio-intent-notice.js";
+import {
   detectManagedCloudGateway,
   findCachedByokModelMetadata,
   normalizeManagedGatewayUrl,
@@ -36,10 +47,14 @@ import {
 } from "./probe-and-diagnostics.js";
 import { findCustomProvider, resolveLlmEndpoint } from "./settings-store.js";
 import type {
+  AgentAudioIntents,
   MainAgentTurnRequest,
   ProviderSessionHost,
   ResolvedDesktopLlmEndpoint,
 } from "./types.js";
+
+const isAudioTool = (name: string): boolean => name === "pressmake_audio" ||
+  name === "pressmake_generate_sfx" || name === "pressmake_generate_music" || name === "pressmake_generate_audio";
 
 export async function runDesktopAgentTurn(
   host: ProviderSessionHost,
@@ -103,7 +118,34 @@ export async function runDesktopAgentTurn(
       });
     }
   };
+  const emittedAudioNoticeKeys = new Set<string>();
+  const audioIntents: AgentAudioIntents = {};
+  if (token) {
+    for (const notice of mediaExecutor.getAudioIntentNotices(params.project.projectId)) {
+      if (notice.sessionId === token && notice.actualSource === "external") {
+        audioIntents[notice.capability] = { providerId: notice.requestedProvider, providerName: notice.badgeLabel };
+      }
+    }
+  }
+  const projectAudioOutcomeToTurn = (
+    outcome: Awaited<ReturnType<DesktopMediaExecutor["generateAudioWithSettings"]>>,
+  ) => {
+    if (!outcome.provenance || outcome.provenance.projectId !== params.project.projectId) return;
+    const notice = projectAudioIntentNotice({
+      receipt: outcome.provenance,
+      ...(outcome.canOfferBuiltinPreview !== undefined
+        ? { canOfferBuiltinPreview: outcome.canOfferBuiltinPreview }
+        : {}),
+      secrets: allSecrets,
+    });
+    const key = JSON.stringify([notice.dedupeKey, notice.state]);
+    if (emittedAudioNoticeKeys.has(key)) return;
+    emittedAudioNoticeKeys.add(key);
+    onEvent(projectAudioNoticeToRuntimeEvent(notice, params.request.attemptId, allSecrets));
+  };
+
   const safeOnEvent = (ev: RuntimeEvent) => {
+    if (ev.type === "tool_finished" && ev.callId.startsWith("audio-notice:")) return;
     if (ev.type === "assistant_delta") {
       lastDeltaAttemptId = ev.attemptId;
       const safeText = streamRedactor.push(ev.text);
@@ -112,16 +154,84 @@ export async function runDesktopAgentTurn(
       }
       return;
     }
+    let nextEvent = redactRuntimeEvent(ev, allSecrets);
+    if (nextEvent.type === "tool_started" && nextEvent.target && isAudioTool(nextEvent.toolName)) {
+      nextEvent = { ...nextEvent, target: redactAudioDiagnostics(nextEvent.target, allSecrets) };
+    }
+    if (nextEvent.type === "tool_finished" && isAudioTool(nextEvent.toolName)) {
+      nextEvent = {
+        ...nextEvent,
+        ...(nextEvent.summary ? { summary: redactAudioDiagnostics(nextEvent.summary, allSecrets).slice(0, 240) } : {}),
+        ...(nextEvent.errorMessage ? { errorMessage: redactAudioDiagnostics(nextEvent.errorMessage, allSecrets).slice(0, 240) } : {}),
+      };
+    }
     // Tool events can occur between two fragments of the same assistant credential.
-    onEvent(redactRuntimeEvent(ev, allSecrets));
+    onEvent(nextEvent);
   };
 
   try {
-    const configuredProviders = await host.listAiCredentialIds();
-    const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    let configuredProviders: string[] = [];
+    let credentialsUnreadable = false;
+    try {
+      configuredProviders = await host.listAiCredentialIds();
+    } catch {
+      credentialsUnreadable = true;
+      configuredProviders = [];
+    }
+    const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders, credentialsUnreadable });
+    const sfxIntent = resolveAudioIntentPolicy({
+      capability: "sfx",
+      settings,
+      capabilities: mediaCaps,
+      credentialsUnreadable,
+      caller: "agent",
+      scope: { projectId: params.project.projectId, ...(token ? { sessionId: token } : {}) },
+    });
+    const musicIntent = resolveAudioIntentPolicy({
+      capability: "music",
+      settings,
+      capabilities: mediaCaps,
+      credentialsUnreadable,
+      caller: "agent",
+      scope: { projectId: params.project.projectId, ...(token ? { sessionId: token } : {}) },
+    });
+    const toUnifiedAudioInfo = (decision: AudioIntentDecision): UnifiedAudioProviderInfo =>
+      decision.allowed
+        ? {
+            providerId: decision.provider.id,
+            providerName: decision.provider.displayName,
+            protocol: decision.protocol,
+            intentState: decision.source === "external" ? "usable" : "built-in",
+          }
+        : {
+            providerId: decision.requestedProvider,
+            providerName: decision.requestedProviderName,
+            intentState: "unavailable",
+            reasonCode: decision.reasonCode,
+            userNotice: decision.userNotice,
+          };
+    // Keep SFX/Music callbacks wired whenever usable OR an external intent is retained/unavailable
+    // so capability filtering never drops audio status or forces silent procedural fallback.
+    const wireSfxCallback = mediaCaps.sfxAvailable || !sfxIntent.allowed;
+    const wireMusicCallback = mediaCaps.musicAvailable || !musicIntent.allowed;
 
     const noticeScope = params.request.attemptId;
-    const hostToolCallbacks: UnifiedHostToolCallbacks = {
+    const hostToolCallbacks: UnifiedHostToolCallbacks & { authorizeProceduralAudio: (kind: AudioCapability) => void } = {
+      authorizeProceduralAudio: (kind) => {
+        const intent = audioIntents[kind] ?? summarizeIntendedExternalAudioProvider({
+          capability: kind, settings, capabilities: mediaCaps, credentialsUnreadable,
+        });
+        assertProceduralAudioAuthorized({
+          caller: "agent",
+          capability: kind,
+          intendedExternalProviders: intent ? {
+            [kind]: {
+              providerId: redactAudioDiagnostics(intent.providerId, allSecrets),
+              providerName: redactAudioDiagnostics(intent.providerName, allSecrets),
+            },
+          } : {},
+        });
+      },
       toolSurface,
       libraryRoots: host.libraryRoots,
       mediaOperationScope: token ?? params.request.attemptId,
@@ -131,11 +241,15 @@ export async function runDesktopAgentTurn(
         host.backgroundMediaJobs.drainNotices({
           projectId: params.project.projectId,
         }),
-      resumeMediaOperation: (kind, operationId, resumeSignal, opts) =>
-        mediaExecutor.resumeMediaOperation(params.project.projectId, kind, operationId, resumeSignal ?? signal, {
+      resumeMediaOperation: async (kind, operationId, resumeSignal, opts) => {
+        if (kind === "sfx" || kind === "music") {
+          mediaExecutor.assertAgentCanResumeAudioOperation(params.project.projectId, kind, operationId);
+        }
+        return mediaExecutor.resumeMediaOperation(params.project.projectId, kind, operationId, resumeSignal ?? signal, {
           ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
           noticeScope,
-        }),
+        });
+      },
       ...(params.project.engineId === "godot-4" && host.godotToolsProvider
         ? { godot: host.godotToolsProvider(params.request.workspaceDir, signal) }
         : {}),
@@ -191,16 +305,20 @@ export async function runDesktopAgentTurn(
               ),
           }
         : {}),
-      ...(mediaCaps.sfxAvailable
+      ...(wireSfxCallback
         ? {
-            generateSfx: (args) =>
-              mediaExecutor.generateAudioWithSettings(
+            generateSfx: async (args) => {
+              const outcome = await mediaExecutor.generateAudioWithSettings(
                 "sfx",
                 settings,
                 {
                   projectId: params.project.projectId,
                   prompt: args.prompt,
                   idempotencyKey: args.operationId,
+                  caller: "agent",
+                  agentAudioIntents: audioIntents,
+                  ...(token ? { sessionId: token } : {}),
+                  attemptId: params.request.attemptId,
                   ...(args.providerId ? { providerId: args.providerId } : {}),
                   ...(args.model ? { model: args.model } : {}),
                   ...(args.durationSec !== undefined ? { durationSec: args.durationSec } : {}),
@@ -214,19 +332,26 @@ export async function runDesktopAgentTurn(
                   ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
                   noticeScope,
                 },
-              ),
+              );
+              projectAudioOutcomeToTurn(outcome);
+              return outcome;
+            },
           }
         : {}),
-      ...(mediaCaps.musicAvailable
+      ...(wireMusicCallback
         ? {
-            generateMusic: (args) =>
-              mediaExecutor.generateAudioWithSettings(
+            generateMusic: async (args) => {
+              const outcome = await mediaExecutor.generateAudioWithSettings(
                 "music",
                 settings,
                 {
                   projectId: params.project.projectId,
                   prompt: args.prompt,
                   idempotencyKey: args.operationId,
+                  caller: "agent",
+                  agentAudioIntents: audioIntents,
+                  ...(token ? { sessionId: token } : {}),
+                  attemptId: params.request.attemptId,
                   ...(args.providerId ? { providerId: args.providerId } : {}),
                   ...(args.model ? { model: args.model } : {}),
                   ...(args.durationSec !== undefined ? { durationSec: args.durationSec } : {}),
@@ -239,7 +364,10 @@ export async function runDesktopAgentTurn(
                   ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
                   noticeScope,
                 },
-              ),
+              );
+              projectAudioOutcomeToTurn(outcome);
+              return outcome;
+            },
           }
         : {}),
       ...(mediaCaps.model3dAvailable
@@ -281,29 +409,22 @@ export async function runDesktopAgentTurn(
             engineId: params.project.engineId,
             toolSurface,
             audioProviders: {
-              sfx: mediaCaps.resolvedDefaults.sfx
-                ? {
-                    providerId: mediaCaps.resolvedDefaults.sfx.providerId,
-                    protocol: mediaCaps.resolvedDefaults.sfx.protocol,
-                  }
-                : null,
-              music: mediaCaps.resolvedDefaults.music
-                ? {
-                    providerId: mediaCaps.resolvedDefaults.music.providerId,
-                    protocol: mediaCaps.resolvedDefaults.music.protocol,
-                  }
-                : null,
+              sfx: toUnifiedAudioInfo(sfxIntent),
+              music: toUnifiedAudioInfo(musicIntent),
             },
             callbacks: effectiveHostToolCallbacks,
           })
         : "";
     const pendingMediaContext = isExecuteMode
-      ? mediaExecutor.formatCrossTurnMediaReceipts(params.project.projectId, toolSurface)
+      ? redactAudioDiagnostics(mediaExecutor.formatCrossTurnMediaReceipts(params.project.projectId, toolSurface), allSecrets)
       : "";
     const globalInstructions = settings.customInstructions?.trim();
     const effectiveSystemPrompt = [
       params.request.systemPrompt,
       unifiedToolGuidance,
+      isExecuteMode && toolSurface === "legacy"
+        ? "外部音频不可用或任务未完成时，保留原任务并报告状态。内置试听须由用户在音频工坊明确操作。"
+        : "",
       pendingMediaContext,
       globalInstructions ? `[Global Creator Custom Instructions]\n${globalInstructions}` : "",
     ]

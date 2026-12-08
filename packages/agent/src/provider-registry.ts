@@ -24,6 +24,12 @@ import {
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 import { getAcpAgentProfileByProviderId } from "./acp/profiles/index.js";
+import {
+  BUILTIN_AUDIO_LABEL_ZH,
+  findBrokenIntendedExternalAudioProvider,
+  isProceduralAudioProviderId,
+  type AudioCapability,
+} from "./audio-intent-policy.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -270,7 +276,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
   },
   {
     id: "pressmake-procedural",
-    displayName: "内置程序化音频",
+    displayName: BUILTIN_AUDIO_LABEL_ZH,
     description: "离线免 Key 游戏音效（SFX）与循环背景音乐（BGM）合成器",
     kind: "local-builtin",
     builtIn: true,
@@ -460,8 +466,9 @@ function matchConfiguredModelOption(
 export function resolveMediaCapabilitiesStatus(params: {
   settings: AiSettings;
   configuredProviders: ReadonlySet<string> | readonly string[];
+  credentialsUnreadable?: boolean;
 }): MediaCapabilitiesStatus {
-  const { settings } = params;
+  const { settings, credentialsUnreadable = false } = params;
   const configuredSet =
     params.configuredProviders instanceof Set
       ? params.configuredProviders
@@ -908,16 +915,25 @@ export function resolveMediaCapabilitiesStatus(params: {
     if (legacyTtsMatch) resolvedSpeech = legacyTtsMatch;
   }
 
-  const defaultAutoSfx =
-    availableSfx.find((opt) => opt.protocol !== "procedural-wav") ?? availableSfx[0] ?? null;
-  const resolvedSfx =
-    matchConfiguredModelOption(availableSfx, rawDefaults?.sfx, providersById, "sfx") ??
-    defaultAutoSfx;
-  const defaultAutoMusic =
-    availableMusic.find((opt) => opt.protocol !== "procedural-wav") ?? availableMusic[0] ?? null;
-  const resolvedMusic =
-    matchConfiguredModelOption(availableMusic, rawDefaults?.music, providersById, "music") ??
-    defaultAutoMusic;
+  const resolveAudioDefault = (capability: AudioCapability, available: readonly CapabilityModelOption[]) => {
+    const supported = available.filter((option) =>
+      option.protocol === "procedural-wav"
+        ? isProceduralAudioProviderId(option.providerId)
+        : !credentialsUnreadable || !providersById.get(option.providerId)?.requiresSecret,
+    );
+    const configured = configuredDefaults[capability];
+    if (configured) {
+      return supported.find((option) =>
+        option.providerId === configured.providerId && option.modelId === configured.modelId,
+      ) ?? null;
+    }
+    const external = supported.find((option) => option.protocol !== "procedural-wav");
+    if (external) return external;
+    if (credentialsUnreadable || findBrokenIntendedExternalAudioProvider(settings, providers, capability)) return null;
+    return supported[0] ?? null;
+  };
+  const resolvedSfx = resolveAudioDefault("sfx", availableSfx);
+  const resolvedMusic = resolveAudioDefault("music", availableMusic);
 
   const googleEntry = providersById.get("google");
   const codexEntry = providersById.get("codex-cli");
