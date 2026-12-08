@@ -2521,7 +2521,7 @@ ${reason}`, 5400);
     };
     dom.inpWelcomeHeroIdea?.addEventListener("input", cancelWelcomePreparation);
     dom.btnWelcomeAiPill?.addEventListener("click", cancelWelcomePreparation);
-    dom.welcomeOverlay.addEventListener("click", (e) => {
+    dom.welcomeOverlay?.addEventListener("click", (e) => {
       const option = (e.target as Element | null)?.closest<HTMLButtonElement>("[data-brief-recipe]");
       if (option && option.dataset.briefRecipe !== (shell.getWelcomePromptStyle?.() ?? "auto")) {
         cancelWelcomePreparation();
