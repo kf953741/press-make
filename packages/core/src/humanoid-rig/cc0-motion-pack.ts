@@ -158,7 +158,7 @@ const IDLE_CLIP: MotionClipDefinition = {
   sampleFrame(timeSec, durationSec) {
     const p = (timeSec % durationSec) / durationSec;
     const breath = Math.sin(p * TAU);
-    const sway = Math.sin(p * TAU * 0.5 + 0.4);
+    const sway = Math.sin(p * TAU + 0.4);
     const bob = -0.022 + 0.009 * breath;
 
     return {
@@ -457,6 +457,7 @@ const GUARD_CLIP: MotionClipDefinition = {
         weight: 1,
         clavicleAssist: 0.25,
         wristRollRad: 0.85,
+        aimDir: [0.68, 0.62, 0.39],
       },
     };
   },
@@ -499,8 +500,8 @@ const LIGHT_ATTACK_CLIP: MotionClipDefinition = {
     const rightWrist = evalCurveVec3(p, [
       [0.0, [-0.15, 0.66, 0.20]],
       [0.20, [-0.24, 0.72, 0.04]],  // tight chamber windup
-      [0.36, [-0.02, 0.77, 0.45]],  // explosive active jab peak!
-      [0.50, [-0.04, 0.76, 0.41]],  // active hold
+      [0.36, [-0.02, 0.77, 0.406]], // active jab peak
+      [0.50, [-0.04, 0.76, 0.397]], // active hold
       [0.75, [-0.12, 0.70, 0.26]],
       [1.0, [-0.15, 0.66, 0.20]],
     ]);
@@ -540,6 +541,10 @@ const LIGHT_ATTACK_CLIP: MotionClipDefinition = {
         weight: 1,
         clavicleAssist: 0.35,
         wristRollRad: wristRoll,
+        aimDir: evalCurveVec3(p, [
+          [0, [0.30, 0.18, 0.94]], [0.22, [0.16, 0.40, 0.89]],
+          [0.38, [0.06, 0.06, 1]], [1, [0.30, 0.18, 0.94]],
+        ]),
       },
       leftHandIk: {
         wristPosH: leftWrist,
@@ -590,9 +595,9 @@ const HEAVY_ATTACK_CLIP: MotionClipDefinition = {
     const rightWrist = evalCurveVec3(p, [
       [0.0, [-0.15, 0.66, 0.20]],
       [0.28, [-0.24, 0.99, -0.04]],  // overhead right draw
-      [0.36, [-0.08, 0.90, 0.32]],   // start of active slash arc
-      [0.44, [0.04, 0.68, 0.46]],    // dead-center impact plane!
-      [0.54, [0.22, 0.46, 0.30]],    // low-left diagonal follow-through
+      [0.36, [-0.08, 0.869, 0.285]], // start of active slash arc
+      [0.44, [0.038, 0.68, 0.407]],  // impact plane
+      [0.54, [0.181, 0.485, 0.275]], // low-left diagonal follow-through
       [0.78, [0.04, 0.56, 0.26]],
       [1.0, [-0.15, 0.66, 0.20]],
     ]);
@@ -634,6 +639,11 @@ const HEAVY_ATTACK_CLIP: MotionClipDefinition = {
         weight: 1,
         clavicleAssist: 0.42,
         wristRollRad: bladeRoll,
+        aimDir: evalCurveVec3(p, [
+          [0, [0.45, 0.36, 0.80]], [0.28, [-0.12, 0.87, -0.48]],
+          [0.44, [0.78, -0.18, 0.60]], [0.56, [0.73, -0.58, 0.35]],
+          [1, [0.45, 0.36, 0.80]],
+        ]),
       },
       leftHandIk: {
         wristPosH: leftWrist,
@@ -684,8 +694,8 @@ const SPECIAL_ATTACK_CLIP: MotionClipDefinition = {
     const rightWrist = evalCurveVec3(p, [
       [0.0, [-0.15, 0.66, 0.20]],
       [0.28, [-0.22, 0.44, 0.04]],   // coiled low energy draw
-      [0.37, [-0.04, 0.68, 0.42]],   // rising front sweep
-      [0.48, [0.06, 1.12, 0.28]],    // sky-high dragon uppercut apex!
+      [0.37, [-0.048, 0.695, 0.331]], // rising front sweep
+      [0.48, [0.06, 1.083, 0.257]],  // overhead dragon uppercut apex
       [0.62, [0.04, 1.02, 0.24]],
       [0.82, [-0.10, 0.72, 0.22]],
       [1.0, [-0.15, 0.66, 0.20]],
@@ -743,6 +753,11 @@ const SPECIAL_ATTACK_CLIP: MotionClipDefinition = {
         weight: 1,
         clavicleAssist: 0.45,
         wristRollRad: evalCurve1(p, [[0.0, 0.2], [0.28, -0.6], [0.48, 1.4], [1.0, 0.2]]),
+        aimDir: evalCurveVec3(p, [
+          [0, [0.40, 0.24, 0.89]], [0.28, [0.14, -0.68, 0.72]],
+          [0.48, [0.14, 0.96, 0.24]], [0.78, [0.26, 0.28, 0.91]],
+          [1, [0.40, 0.24, 0.89]],
+        ]),
       },
       leftHandIk: {
         wristPosH: leftWrist,
@@ -819,8 +834,7 @@ const KO_CLIP: MotionClipDefinition = {
   markers: { startupTicks: 0, activeTicks: 0, recoveryTicks: 30 },
   sampleFrame(timeSec, durationSec) {
     // Clamp strictly from t >= 30/42 (0.714) onward so final KO pose is rock solid during ko-hold!
-    const p = clamp(timeSec / durationSec, 0, 1);
-    const fallT = clamp(p / 0.714, 0, 1);
+    const fallT = clamp(timeSec / (30 * TICK), 0, 1);
     const hipY = evalCurve1(fallT, [
       [0.0, -0.02],
       [0.24, -0.06],
@@ -899,13 +913,11 @@ export const CC0_MOTION_CLIPS: readonly MotionClipDefinition[] = [
 /** Build strictly increasing keyframe timestamps matching clip sample rate + exact combat markers. */
 export function buildClipSampleTimes(clip: MotionClipDefinition): Float32Array {
   const step = 1 / clip.sampleRateHz;
-  const times = new Set<number>();
-  times.add(0);
-  const count = Math.max(2, Math.round(clip.durationSec / step));
-  for (let i = 1; i < count; i++) {
-    times.add(Number((i * step).toFixed(6)));
+  const duration = Math.fround(clip.durationSec);
+  const times = new Set<number>([0, duration]);
+  for (let i = 1; i * step < clip.durationSec; i++) {
+    times.add(Math.fround(i * step));
   }
-  times.add(Number(clip.durationSec.toFixed(6)));
 
   // Guarantee exact combat startup/active/recovery boundary samples!
   if (clip.markers) {
@@ -913,23 +925,10 @@ export function buildClipSampleTimes(clip: MotionClipDefinition): Float32Array {
     const tActiveEnd = (clip.markers.startupTicks + clip.markers.activeTicks) * TICK;
     const tRecoveryEnd = (clip.markers.startupTicks + clip.markers.activeTicks + clip.markers.recoveryTicks) * TICK;
     for (const t of [tStartup, tActiveEnd, tRecoveryEnd]) {
-      if (t > 0 && t < clip.durationSec) {
-        times.add(Number(t.toFixed(6)));
-      }
+      if (t > 0 && t < clip.durationSec) times.add(Math.fround(t));
     }
   }
-  const sorted = [...times].sort((a, b) => a - b);
-  // Deduplicate any micro-adjacent timestamps (< 1e-4 s) so glTF times stay strictly increasing
-  const filtered: number[] = [];
-  for (const t of sorted) {
-    if (filtered.length === 0 || t - filtered[filtered.length - 1]! >= 1e-4) {
-      filtered.push(t);
-    }
-  }
-  if (filtered[filtered.length - 1]! < clip.durationSec - 1e-5) {
-    filtered[filtered.length - 1] = Number(clip.durationSec.toFixed(6));
-  }
-  return new Float32Array(filtered);
+  return new Float32Array([...times].sort((a, b) => a - b));
 }
 
 export const CC0_MOTION_PACK_MANIFEST = {

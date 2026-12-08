@@ -37,6 +37,7 @@ import {
   readRegularFileBounded,
   withWorkspaceFileLocks,
   resolveWorkspacePath,
+  WorkspaceFileHashConflictError,
 } from "./sandbox.js";
 
 const CORE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -84,6 +85,7 @@ export interface ActorContractFile {
   motionPackVersion?: string;
   landmarkRevision?: string;
   clipMap?: Record<string, string>;
+  perSlotClipSource?: Record<string, "local-cc0-pack" | "none">;
   rigidAttachments?: RigidAttachmentBinding[];
   sourceGlbPath: string;
   sourceGlbSha256: string;
@@ -166,6 +168,11 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
       !Object.entries(c.clipMap).every(([k, v]) => k.trim() && typeof v === "string" && v.trim()))
   ) {
     throw new Error("Invalid actor contract clipMap");
+  }
+  if (c.perSlotClipSource !== undefined &&
+      (!c.perSlotClipSource || typeof c.perSlotClipSource !== "object" || Array.isArray(c.perSlotClipSource) ||
+        !Object.entries(c.perSlotClipSource).every(([slot, source]) => slot.trim() && (source === "local-cc0-pack" || source === "none")))) {
+    throw new Error("Invalid actor contract perSlotClipSource");
   }
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   if (!finite(c.recommendedScale) || c.recommendedScale <= 0 || !finite(c.pivotOffsetY)) throw new Error("Invalid actor scale or pivot");
@@ -509,6 +516,7 @@ export function buildActorContractFromInspection(params: {
   motionPackVersion?: string;
   landmarkRevision?: string;
   clipMap?: Readonly<Record<string, string>>;
+  perSlotClipSource?: Readonly<Record<string, "local-cc0-pack" | "none">>;
   socketMap?: Readonly<Record<string, string>>;
   facingYawDeg?: number;
   rigidAttachments?: RigidAttachmentBinding[];
@@ -597,6 +605,7 @@ export function buildActorContractFromInspection(params: {
     ...(params.motionPackVersion ? { motionPackVersion: params.motionPackVersion } : {}),
     ...(params.landmarkRevision ? { landmarkRevision: params.landmarkRevision } : {}),
     ...(params.clipMap && Object.keys(params.clipMap).length > 0 ? { clipMap: { ...params.clipMap } } : {}),
+    ...(params.perSlotClipSource ? { perSlotClipSource: { ...params.perSlotClipSource } } : {}),
     ...(params.socketMap && Object.keys(params.socketMap).length > 0 ? { socketMap: { ...params.socketMap } } : {}),
     ...(params.facingYawDeg !== undefined ? { facingYawDeg: params.facingYawDeg } : {}),
     ...(params.rigidAttachments && params.rigidAttachments.length > 0
@@ -766,6 +775,45 @@ async function publishActorFiles(root: string, files: Map<string, Buffer>, signa
   }
 }
 
+/** Collect the verified GLB and its matching contract as one workspace write. */
+export async function publishCollectedActor(
+  workspaceDir: string,
+  outputPath: string,
+  bytes: Buffer,
+  contract: ActorContractFile,
+  expectedBaseHash: string | null,
+  signal?: AbortSignal,
+): Promise<void> {
+  const modelPath = assertTrackedSourcePath(outputPath);
+  const contractPath = modelPath.replace(/\.glb$/i, ".actor.json");
+  const outputHash = sha256Hex(bytes);
+  validateActorContractFile(contract);
+  if (contractPath === modelPath || isOfflineArtSourcePath(modelPath) ||
+      contract.sourceGlbPath !== modelPath || contract.sourceGlbSha256 !== outputHash) {
+    throw new Error("Collected actor contract does not match the destination GLB");
+  }
+  const root = await realpath(workspaceDir);
+  await withWorkspaceFileLocks(root, [modelPath, contractPath], async () => {
+    const destination = await resolveWorkspacePath(root, modelPath, { allowMissingLeaf: true });
+    validateDestination(destination);
+    const currentHash = existsSync(destination)
+      ? sha256Hex(await readRegularFileBounded(destination, DEFAULT_MAX_GLB_FILE_BYTES, signal)) : null;
+    if (currentHash !== expectedBaseHash && currentHash !== outputHash) throw new WorkspaceFileHashConflictError(modelPath);
+    const sidecar = await resolveWorkspacePath(root, contractPath, { allowMissingLeaf: true });
+    validateDestination(sidecar);
+    if (existsSync(sidecar)) {
+      const previous = validateActorContractFile(JSON.parse((await readRegularFileBounded(sidecar, 2 * 1024 * 1024, signal)).toString("utf8")));
+      if (previous.sourceGlbPath !== modelPath || (previous.sourceGlbSha256 !== currentHash && previous.sourceGlbSha256 !== expectedBaseHash)) {
+        throw new WorkspaceFileHashConflictError(contractPath);
+      }
+    }
+    await publishActorFiles(root, new Map([
+      [modelPath, bytes],
+      [contractPath, Buffer.from(JSON.stringify(contract, null, 2) + "\n")],
+    ]), signal);
+  });
+}
+
 async function inspectActorAsync(bytes: Buffer, signal?: AbortSignal): Promise<GlbInspectionReport> {
   const report = await inspectGlbBufferAsync(bytes, signal ? { signal } : {});
   if (!report.selfContained) throw new Error("Actor requires a self-contained GLB with embedded buffers and images");
@@ -855,20 +903,40 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
   const signal = options.signal;
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
-  const originalSourceGlbSha256 = sha256Hex(input);
+  const inputSha256 = sha256Hex(input);
   let bytes = input;
   let inspection = await inspectActorAsync(input, signal);
+  let previousLocalRig: ActorContractFile | undefined;
+  if (inspection.hasSkinningAttributes) {
+    const inputContractPath = inputPath.replace(/\.glb$/i, ".actor.json");
+    try {
+      const previousPath = await resolveWorkspacePath(root, inputContractPath, { allowMissingLeaf: true });
+      if (existsSync(previousPath)) {
+        const previous = validateActorContractFile(JSON.parse((await readRegularFileBounded(previousPath, 2 * 1024 * 1024, signal)).toString("utf8")));
+        if (previous.sourceGlbPath === inputPath && previous.sourceGlbSha256 === inputSha256 &&
+            previous.rigRoute === "local-autorig" && previous.rigOutcome === "verified") previousLocalRig = previous;
+      }
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+  const originalSourceGlbSha256 = previousLocalRig?.originalSourceGlbSha256 ?? inputSha256;
   const explicitMaxTriangles = options.maxTriangles !== undefined;
   const maxTriangles = options.maxTriangles ?? defaultBudget?.maxTriangles;
   if (maxTriangles !== undefined && (!Number.isSafeInteger(maxTriangles) || maxTriangles < 100 || maxTriangles > 300_000)) {
     throw new Error("Actor maxTriangles must be an integer from 100 to 300000");
   }
   const hasDeformation = inspection.skinCount > 0 || inspection.hasSkinningAttributes || inspection.hasMorphTargets === true;
+  const hasAuthoredMotion = hasDeformation || inspection.animationCount > 0;
+  const autoRig = options.autoRig === true && !hasAuthoredMotion;
   const hardTriangleLimit = !hasDeformation || explicitMaxTriangles ? maxTriangles : undefined;
   const needsSimplify = hardTriangleLimit !== undefined && inspection.triangleCount > hardTriangleLimit;
   const warnings: string[] = [];
   const separateOutputHint =
     "Use an offline master such as art-source/<name>_raw.glb as inputPath and write the normalized runtime output to a separate path under assets/models/<name>.glb.";
+  if (needsSimplify && options.preserveOriginalGeometry) {
+    throw new Error("Requested triangle budget requires simplification, which conflicts with preserving the original geometry");
+  }
   if (needsSimplify && hasDeformation) {
     throw new Error(
       "Cannot simplify a skinned actor or morph-target geometry automatically. Keep an unrigged raw master under art-source/<name>_raw.glb as inputPath, simplify/normalize it to assets/models/<name>.glb before rigging, or omit explicit maxTriangles to preserve the existing rig.",
@@ -918,7 +986,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     Math.abs(inspection.bounds.min[1]) > 0.002 ||
     Math.abs(inspection.bounds.max[1] - targetHeight) > 0.002,
   );
-  const needsGeometryPass = needsDecompress || needsSimplify || needsMaterialUpgrade || options.autoRig ||
+  const needsGeometryPass = needsDecompress || needsSimplify || needsMaterialUpgrade || autoRig ||
     needsBoundsNormalization ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
@@ -970,21 +1038,19 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   };
 
   let localRigSummary: Omit<LocalHumanoidRigResult, "bytes"> | undefined;
-  let rigRoute: ActorRigRoute | undefined = inspection.hasSkinningAttributes ? "existing-rig" : undefined;
+  let rigRoute: ActorRigRoute | undefined = previousLocalRig?.rigRoute ?? (inspection.hasSkinningAttributes ? "existing-rig" : undefined);
 
   const wantsLocalAutoRig = Boolean(
     role === "humanoid_actor" &&
-    !inspection.hasSkinningAttributes &&
+    !hasAuthoredMotion &&
     !options.spawnSpec &&
     !options.configuredBlenderPath &&
     !needsMaterialUpgrade &&
-    (options.autoRig === true || options.landmarkOverrides !== undefined),
+    (autoRig || options.landmarkOverrides !== undefined),
   );
 
   if (needsBlender) {
     let handledByLocalAutoRig = false;
-    let blockBlenderFallback = false;
-
     if (wantsLocalAutoRig) {
       // Tier 2 · Zero-Blender local auto-rigging: simplify static mesh first only when explicitly over budget.
       let rigInputBytes: Uint8Array = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
@@ -1004,6 +1070,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
 
       const rigOpts = {
         targetHeightMeters: targetHeight,
+        ...(rigInputBytes.buffer !== input.buffer ? { originalSourceGlbSha256 } : {}),
         ...(options.landmarkOverrides ? { landmarkOverrides: options.landmarkOverrides } : {}),
         ...(options.facingYawDeg !== undefined ? { facingYawDeg: options.facingYawDeg } : {}),
         ...(options.posePreset ? { posePreset: options.posePreset } : {}),
@@ -1011,7 +1078,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
       };
       const localRes = options.useWorkerThread === false
         ? await runLocalHumanoidAutoRig(rigInputBytes, rigOpts)
-        : await runLocalHumanoidAutoRigInWorker(rigInputBytes, rigOpts);
+        : await runLocalHumanoidAutoRigInWorker(rigInputBytes, {
+            ...rigOpts,
+            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          });
       if (localRes.reasonCodes.includes("cancelled")) {
         const abortErr = new Error("Actor local auto-rigging was cancelled");
         abortErr.name = "AbortError";
@@ -1019,7 +1089,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
       }
 
       const { bytes: riggedBytesRaw, ...rigMetaSummary } = localRes;
-      localRigSummary = { ...rigMetaSummary, originalSourceGlbSha256 };
+      localRigSummary = rigMetaSummary;
 
       if (localRes.status === "verified" && riggedBytesRaw) {
         let derivedBytes = Buffer.from(riggedBytesRaw.buffer, riggedBytesRaw.byteOffset, riggedBytesRaw.byteLength);
@@ -1032,21 +1102,31 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         if (wantsPostRigOptimize) {
           // Optimize compares the NEWLY RIGGED uncompressed GLB against its Draco-decoded candidate via
           // verifyRiggedGlbEquivalence and automatically falls back to the verified plain rigged GLB on mismatch.
-          const postOpt = await optimizeGlbZeroBlender(derivedBytes, {
-            targetPolycount: Math.max(inspection.triangleCount, 100_000),
-            maxTextureDimension: textureLimit ?? 4096,
-            draco: options.draco ?? (defaultBudget ? derivedBytes.length > defaultBudget.maxBytes : false),
-            textureEncoding,
-            skipSimplify: true,
-            preserveDeformationGeometry: true,
-            ...(signal ? { signal } : {}),
-          });
-          derivedBytes = Buffer.from(postOpt.bytes.buffer, postOpt.bytes.byteOffset, postOpt.bytes.byteLength);
-          warnings.push(...postOpt.warnings);
+          try {
+            const postOpt = await optimizeGlbZeroBlender(derivedBytes, {
+              targetPolycount: Math.max(inspection.triangleCount, 100_000),
+              maxTextureDimension: textureLimit ?? 4096,
+              draco: options.draco ?? (defaultBudget ? derivedBytes.length > defaultBudget.maxBytes : false),
+              textureEncoding,
+              skipSimplify: true,
+              preserveDeformationGeometry: true,
+              ...(signal ? { signal } : {}),
+            });
+            if (defaultBudget && postOpt.bytes.byteLength > defaultBudget.maxBytes && derivedBytes.byteLength <= defaultBudget.maxBytes) {
+              warnings.push("Retained the verified plain rig within the actor byte budget.");
+            } else {
+              derivedBytes = Buffer.from(postOpt.bytes.buffer, postOpt.bytes.byteOffset, postOpt.bytes.byteLength);
+            }
+            warnings.push(...postOpt.warnings);
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (needsTextureResize) throw error;
+            warnings.push("Retained the verified plain rig after optional optimization failed.");
+          }
         }
         bytes = derivedBytes;
         inspection = await inspectActorAsync(bytes, signal);
-        if (inspection.geometryVerified === false) {
+        if (inspection.geometryVerified === false || !inspection.hasSkinningAttributes || inspection.playableAnimationCount !== 10) {
           throw new Error("Local auto-rigging did not produce verified runtime geometry");
         }
         hasSmoothNormals = inspectGlbSmoothNormals(bytes);
@@ -1058,23 +1138,20 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         mode = "local-autorig";
         rigRoute = "local-autorig";
         blenderVersion = null;
+        localRigSummary = { ...localRigSummary, derivedGlbSha256: sha256Hex(bytes) };
+        if (needsStylePass) warnings.push("零 Blender 路径将风格化着色与描边交由运行时材质接管。");
         handledByLocalAutoRig = true;
       } else {
         rigRoute = "static-preview";
         if (localRes.diagnosticZh) warnings.push(localRes.diagnosticZh);
         warnings.push(...localRes.warnings);
-        // Never bypass local fused-limb/geometry safety vetoes on real multi-face meshes by falling through to Blender.
-        const isFusedOrRealMesh = inspection.triangleCount >= 50 || options.landmarkOverrides !== undefined;
-        if (isFusedOrRealMesh || options.preferWasm === true) {
-          blockBlenderFallback = true;
-        }
       }
     }
 
     if (!handledByLocalAutoRig) {
       // autoRig: true NO LONGER disables the zero-Blender WASM/local path!
-      const preferWasm = Boolean(
-        (options.preferWasm || blockBlenderFallback) &&
+      const preferWasm = wantsLocalAutoRig || Boolean(
+        options.preferWasm &&
         canUseWasmFallback &&
         !(options.bakeSmoothNormals === true && !hasSmoothNormals),
       );
@@ -1096,7 +1173,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           const extraFlags = ["--style-mode", styleMode];
           if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
           else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
-          if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
+          if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && autoRig)) {
             extraFlags.push("--rigid-attachments");
           } else if (options.rigidAttachments === false) {
             extraFlags.push("--no-rigid-attachments");
@@ -1107,7 +1184,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
           if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
           if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
-          const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
+          const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), autoRig ? "1" : "0", stylePreset, ...extraFlags], {
             cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
           });
           signal?.throwIfAborted();
@@ -1124,7 +1201,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
             throw new Error("Exported actor world bounds do not match the requested ground and height");
           }
           mode = "blender-normalized";
-          rigRoute = inspection.hasSkinningAttributes ? "blender-rig" : "static-preview";
+          rigRoute = inspection.hasSkinningAttributes ? (rigRoute ?? "blender-rig") : "static-preview";
           blenderVersion = blender.version;
         } finally { await rm(temp, { recursive: true, force: true }); }
       } else if (needsMaterialUpgrade) {
@@ -1175,6 +1252,24 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   }
   const outputSha256 = sha256Hex(bytes);
   const rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
+  const rigProvenance = localRigSummary ? {
+    rigOutcome: localRigSummary.status,
+    rigReasonCodes: localRigSummary.reasonCodes,
+    rigAlgorithmVersion: localRigSummary.algorithmVersion,
+    motionPackVersion: localRigSummary.motionPackVersion,
+    landmarkRevision: localRigSummary.landmarkRevision,
+    ...(localRigSummary.clipMap ? { clipMap: localRigSummary.clipMap } : {}),
+    ...(localRigSummary.socketMap ? { socketMap: localRigSummary.socketMap } : {}),
+    ...(localRigSummary.perSlotClipSource ? { perSlotClipSource: localRigSummary.perSlotClipSource } : {}),
+  } : previousLocalRig ? {
+    rigOutcome: "verified" as const,
+    ...(previousLocalRig.rigAlgorithmVersion ? { rigAlgorithmVersion: previousLocalRig.rigAlgorithmVersion } : {}),
+    ...(previousLocalRig.motionPackVersion ? { motionPackVersion: previousLocalRig.motionPackVersion } : {}),
+    ...(previousLocalRig.landmarkRevision ? { landmarkRevision: previousLocalRig.landmarkRevision } : {}),
+    ...(previousLocalRig.clipMap ? { clipMap: previousLocalRig.clipMap } : {}),
+    ...(previousLocalRig.socketMap ? { socketMap: previousLocalRig.socketMap } : {}),
+    ...(previousLocalRig.perSlotClipSource ? { perSlotClipSource: previousLocalRig.perSlotClipSource } : {}),
+  } : {};
   const contract = buildActorContractFromInspection({
     actorId,
     role,
@@ -1187,16 +1282,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     materialCount: rigMeta.materialCount,
     rigStatus: rigMeta.rigStatus,
     ...(rigRoute ? { rigRoute } : {}),
-    ...(localRigSummary ? {
-      rigOutcome: localRigSummary.status,
-      rigReasonCodes: localRigSummary.reasonCodes,
-      rigAlgorithmVersion: localRigSummary.algorithmVersion,
-      motionPackVersion: localRigSummary.motionPackVersion,
-      landmarkRevision: localRigSummary.landmarkRevision,
-      ...(localRigSummary.clipMap ? { clipMap: localRigSummary.clipMap } : {}),
-      ...(localRigSummary.socketMap ? { socketMap: localRigSummary.socketMap } : {}),
-      ...(localRigSummary.facingYawDeg ? { facingYawDeg: localRigSummary.facingYawDeg } : {}),
-    } : {}),
+    ...rigProvenance,
     ...(rigMeta.rigidAttachments ? { rigidAttachments: rigMeta.rigidAttachments } : {}),
     sourceGlbPath: outputPath,
     sourceGlbSha256: outputSha256,
@@ -1211,6 +1297,16 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   await withWorkspaceFileLocks(root, paths, async () => {
     signal?.throwIfAborted();
     if (!input.equals(await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal))) throw new Error("Actor input changed during processing");
+    if (localRigSummary && localRigSummary.status !== "verified" && outputPath !== inputPath) {
+      const currentPath = await resolveWorkspacePath(root, outputPath, { allowMissingLeaf: true });
+      if (existsSync(currentPath)) {
+        const previous = await readRegularFileBounded(currentPath, DEFAULT_MAX_GLB_FILE_BYTES, signal);
+        const previousInspection = await inspectActorAsync(previous, signal);
+        if (previousInspection.hasSkinningAttributes || previousInspection.animationCount > 0) {
+          throw new Error(localRigSummary.diagnosticZh ?? "绑骨未通过变形检查，已保留原模型");
+        }
+      }
+    }
     const files = new Map<string, Buffer>();
     if (inputPath !== outputPath || bytes !== input) files.set(outputPath, bytes);
     files.set(contractPath, Buffer.from(JSON.stringify(contract, null, 2) + "\n"));

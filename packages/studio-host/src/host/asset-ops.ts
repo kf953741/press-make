@@ -34,6 +34,7 @@ import {
   type VfxPaletteId,
 } from "@pressmake/protocol";
 import {
+  CANONICAL_COMBAT_CLIP_MAP,
   CommandPayloadMismatchError,
   LedgerConflictError,
   MAX_IMAGE_BYTES,
@@ -47,11 +48,13 @@ import {
   importLocalCandidateAsset,
   inspectGlbBufferAsync,
   inspectGlbInWorkspace,
+  inspectGlbRigMetadata,
   probeImageBytes,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
   processImageInWorkspace,
   readDesignConstraintsFromSourceRev,
+  readGlbDocument,
   readRegularFileBounded,
   synthesizeProceduralWavBuffer,
   useAssetFromLibrary,
@@ -412,6 +415,20 @@ export async function runVerifiedAssetWriteOp<T>(
   });
 }
 
+function modelClipNames(bytes: Buffer): string[] {
+  const { doc } = readGlbDocument(bytes);
+  return Array.isArray(doc.animations)
+    ? doc.animations.flatMap(clip => typeof clip?.name === "string" && clip.name.trim() ? [clip.name] : [])
+    : [];
+}
+
+function standardHumanoidClipName(name: string): string {
+  const key = name.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (key === "attack") return "light_attack";
+  if (key === "die" || key === "death") return "ko";
+  return Object.hasOwn(CANONICAL_COMBAT_CLIP_MAP, key) ? CANONICAL_COMBAT_CLIP_MAP[key]! : key;
+}
+
 export async function adaptLocalModelForSlotIfNeeded(params: {
   slot: { slotId: string; label?: string; adoptedPath: string };
   beforeBytes: Buffer;
@@ -447,15 +464,21 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
   if (fit.status === "rejected" || (fit.category === "static-prop" && fit.status !== "ok" && (!fit.needsNormalization || fit.needsActorRigAdapt))) {
     throw new ModelSlotFitError(fit);
   }
+  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
+  if (role === "vehicle_prop") {
+    const previousWheels = inspectGlbRigMetadata(beforeBytes, role, beforeInspection).wheelNodes.length;
+    const nextWheels = inspectGlbRigMetadata(afterBytes, role, afterInspection).wheelNodes.length;
+    if (previousWheels >= 2 && nextWheels < previousWheels) throw new Error("新模型缺少原车辆所需的独立车轮");
+  }
   if (fit.status === "ok" && !previousContract) {
     return { bytes: afterBytes, contract: null };
   }
-  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
   const mustPreserveRig = beforeInspection.hasSkinningAttributes ||
     (previousContract?.readyForAnimation === true && previousContract.hasSkinningAttributes);
   const autoRig =
     role === "humanoid_actor" &&
-    !afterInspection.hasSkinningAttributes &&
+    !afterInspection.hasSkinningAttributes && afterInspection.skinCount === 0 &&
+    afterInspection.animationCount === 0 && !afterInspection.hasMorphTargets &&
     (mustPreserveRig || beforeInspection.animationCount > 0);
   // Only enforce raw pre-rig animation-count guard when NOT running Tier 2 local auto-rigging
   // (which binds a 22-joint skeleton and bakes the 10-clip CC0 combat pack onto static humanoids).
@@ -505,10 +528,7 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
     const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, ...(signal ? { signal } : {}) });
     const adapted = await inspectGlbBufferAsync(adaptedBytes, inspectionOpts);
     const adaptedClipCount = adapted.playableAnimationCount ?? adapted.animationCount;
-    const minRequiredClips = processed.mode === "local-autorig"
-      ? Math.min(beforeInspection.animationCount, 9)
-      : beforeInspection.animationCount;
-    if (adaptedClipCount < minRequiredClips ||
+    if (adaptedClipCount < (beforeInspection.playableAnimationCount ?? beforeInspection.animationCount) ||
         (mustPreserveRig && !adapted.hasSkinningAttributes) ||
         (previousContract?.readyForAnimation && !processed.readyForAnimation)) {
       throw new Error(
@@ -517,10 +537,22 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
           : "调整后的角色无法保留原槽位所需的骨骼或动画",
       );
     }
+    if (beforeInspection.animationCount > 0 || previousContract?.clipMap) {
+      const currentNames = new Set(modelClipNames(adaptedBytes));
+      const previousNames = modelClipNames(beforeBytes);
+      const explicitNames = Object.values(previousContract?.clipMap ?? {});
+      const semanticNames = new Set([...currentNames].map(standardHumanoidClipName));
+      if (explicitNames.some(name => !currentNames.has(name)) ||
+          previousNames.some(name => !currentNames.has(name) &&
+            (processed.mode !== "local-autorig" || !semanticNames.has(standardHumanoidClipName(name))))) {
+        throw new Error("调整后的角色缺少原槽位指定的动画");
+      }
+    }
     const recheck = evaluateModelSlotFit(beforeInspection, adapted, fitOpts);
     const unresolvedNormalization =
       recheck.needsNormalization &&
-      recheck.reasons.some((reason) => reason !== "character_wingspan_mismatch" && reason !== "rigged_actor_requires_adapt" && reason !== "animated_actor_requires_adapt");
+      (processed.mode !== "local-autorig" || recheck.reasons.some((reason) =>
+        reason !== "character_wingspan_mismatch" && reason !== "rigged_actor_requires_adapt" && reason !== "animated_actor_requires_adapt"));
     if (recheck.status === "rejected" || unresolvedNormalization) {
       throw new ModelSlotFitError(recheck);
     }

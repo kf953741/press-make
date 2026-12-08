@@ -117,8 +117,11 @@ it("inspects nested transforms in scene space and normalizes a parented actor wi
   const f = await fixture(bytes);
   const bounds = await inspectGlbFile(path.join(f.workspaceDir, f.inputRelPath));
   expect(bounds).toMatchObject({ heightMeters: 3, pivotGrounded: false, bounds: { min: [0,10,0], max: [1,13,0] } });
-  if (!(await discoverBlenderCli()).compatible) return ctx.skip();
-  const normalized = await processActorGlbInWorkspace({ ...f, autoRig: true, role: "humanoid_actor", targetHeightMeters: 1.75 });
+  const blender = await discoverBlenderCli();
+  if (!blender.compatible || !blender.binaryPath) return ctx.skip();
+  const normalized = await processActorGlbInWorkspace({
+    ...f, autoRig: true, role: "humanoid_actor", targetHeightMeters: 1.75, configuredBlenderPath: blender.binaryPath,
+  });
   expect(normalized.mode).toBe("blender-normalized");
   expect(normalized.inspection.bounds!.min[1]).toBeCloseTo(0, 3);
   expect(normalized.inspection.bounds!.max[1]).toBeCloseTo(1.75, 3);

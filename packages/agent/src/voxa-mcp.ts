@@ -4,6 +4,7 @@ import {
   MODEL3D_STANDARD_POLYCOUNT,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
+  VOXA_HUMANOID_POSE_PROMPT_VERSION,
   type Model3dGenerationRequest,
   type Model3dJobPollResult,
 } from "@pressmake/protocol";
@@ -666,10 +667,31 @@ function mediaTypeToFileName(mediaType: string): string {
   return "reference.png";
 }
 
+export function prepareVoxaHumanoidTextRequest(req: Model3dGenerationRequest): Model3dGenerationRequest {
+  if (req.mode !== "text-to-3d" || req.assetProfile !== "animated-humanoid") return req;
+  const composed = composeModel3dPromptForProfile({
+    prompt: req.prompt, mode: req.mode, assetProfile: req.assetProfile,
+    ...(req.posePreset ? { posePreset: req.posePreset } : {}),
+  });
+  if (composed.conflicts.length || composed.truncatedBasePrompt) {
+    const message = composed.conflicts.length
+      ? "Voxa3D humanoid text generation requires the selected A-pose or T-pose and empty hands. Describe the character and separate gear without the conflicting pose or held weapon."
+      : "Shorten the Voxa3D humanoid appearance and gear description to leave room for the full pose clause within 600 UTF-16 code units.";
+    throw new Model3dProviderError(message, { category: "bad_request", confirmedNotExecuted: true, retryable: false });
+  }
+  return {
+    ...req,
+    prompt: composed.prompt,
+    posePreset: composed.posePreset ?? "a-pose",
+    poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+  };
+}
+
 export async function submitVoxaMcpModel3dJob(
   cfg: Model3dProviderConfig,
   rawRequest: Model3dGenerationRequest,
   signal?: AbortSignal,
+  promptMode: "compose" | "claimed" = "compose",
 ): Promise<Model3dSubmitResult> {
   const req = Model3dGenerationRequestSchema.parse(rawRequest);
   const secrets = allSecrets(cfg);
@@ -751,17 +773,7 @@ export async function submitVoxaMcpModel3dJob(
     return { providerJobId: taskId, provider, model: mode };
   }
 
-  const composed =
-    req.assetProfile === "animated-humanoid"
-      ? composeModel3dPromptForProfile({
-          prompt: req.prompt,
-          mode: req.mode,
-          assetProfile: req.assetProfile,
-          ...(req.posePreset ? { posePreset: req.posePreset } : {}),
-          maxChars: MAX_VOXA_PROMPT_CHARS,
-        })
-      : null;
-  const prompt = composed ? composed.prompt : req.prompt.trim();
+  const prompt = (promptMode === "claimed" ? req : prepareVoxaHumanoidTextRequest(req)).prompt.trim();
   if (prompt.length > MAX_VOXA_PROMPT_CHARS) {
     throw new Model3dProviderError(
       `Voxa3D text-to-3D prompt is ${prompt.length} characters (limit ${MAX_VOXA_PROMPT_CHARS}). Shorten it and keep essential pose, shape, and exclusions. No request was sent.`,

@@ -16,6 +16,7 @@ import { sha256Hex } from "@pressmake/protocol/node";
 import * as blenderTools from "../blender-tools.js";
 import { processActorGlbInWorkspace, validateActorContractFile } from "../actor-pipeline.js";
 import { assessGlbRuntimeIntakeAsync } from "../glb-runtime-intake.js";
+import { readGlbDocument } from "../glb.js";
 import {
   CANONICAL_COMBAT_CLIP_MAP,
   LOCAL_RIG_DIAGNOSTIC_FUSED_ZH,
@@ -74,6 +75,7 @@ describe("Item 66 · actor-pipeline Tier 2 local auto-rigging integration", () =
       expect(res.readyForAnimation).toBe(true);
       expect(res.originalSourceGlbSha256).toBe(rawHash);
       expect(res.outputSha256).not.toBe(rawHash);
+      expect(res.rigResult?.derivedGlbSha256).toBe(res.outputSha256);
 
       // Raw source master under art-source/ must remain bit-for-bit untouched
       const sourceAfter = await readFile(path.join(ws, "art-source", "voxa-hero_raw.glb"));
@@ -103,9 +105,55 @@ describe("Item 66 · actor-pipeline Tier 2 local auto-rigging integration", () =
       expect(intake.issues).toEqual([]);
       expect(intake.actual.animationReadiness).toBe("clips");
       expect(intake.actual.animationClips).toBe(10);
+
+      // Reprocessing a verified rig uses the existing skin and clips even if autoRig is still selected.
+      const preserved = await processActorGlbInWorkspace({
+        workspaceDir: ws, inputRelPath: res.outputPath, autoRig: true, targetHeightMeters: 1.75,
+      });
+      expect(preserved.rigResult).toBeUndefined();
+      expect(preserved.contract.rigRoute).toBe("local-autorig");
+      expect(preserved.contract.originalSourceGlbSha256).toBe(rawHash);
+      expect(preserved.contract.clipMap).toEqual(CANONICAL_COMBAT_CLIP_MAP);
+      expect(preserved.outputSha256).toBe(res.outputSha256);
+
+      const contractBefore = await readFile(path.join(ws, preserved.contractPath));
+      const fused = await buildStaticHumanoidGlb({ variant: "fused-hands" });
+      await writeFile(path.join(ws, "art-source", "fused_raw.glb"), fused);
+      await expect(processActorGlbInWorkspace({
+        workspaceDir: ws, inputRelPath: "art-source/fused_raw.glb", outputRelPath: res.outputPath,
+        autoRig: true,
+      })).rejects.toThrow(LOCAL_RIG_DIAGNOSTIC_FUSED_ZH);
+      expect(await readFile(path.join(ws, res.outputPath))).toEqual(derivedBytes);
+      expect(await readFile(path.join(ws, res.contractPath))).toEqual(contractBefore);
     } finally {
       discovery.mockRestore();
     }
+  });
+
+  it("applies facing yaw once and keeps preprocessing and runtime hashes distinct", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-local-autorig-provenance-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+    const raw = await buildStaticHumanoidGlb({ targetTriangles: 3_600, yawDeg: 90 });
+    await writeFile(path.join(ws, "art-source/raw.glb"), raw);
+    const outcome = await processActorGlbInWorkspace({
+      workspaceDir: ws, inputRelPath: "art-source/raw.glb", outputRelPath: "assets/models/hero.glb",
+      autoRig: true, facingYawDeg: -90, maxTriangles: 3_000,
+    });
+    const finalBytes = await readFile(path.join(ws, outcome.outputPath));
+    expect(outcome.mode).toBe("local-autorig");
+    expect(outcome.contract.facingYawDeg).toBeUndefined();
+    expect(outcome.rigResult?.facingYawDeg).toBe(-90);
+    const originalHash = sha256Hex(raw);
+    const prepHash = outcome.rigResult?.rigInputGlbSha256;
+    expect(prepHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(prepHash).not.toBe(originalHash);
+    expect(outcome.contract.originalSourceGlbSha256).toBe(originalHash);
+    expect(outcome.contract.sourceGlbSha256).toBe(sha256Hex(finalBytes));
+    expect(readGlbDocument(finalBytes).doc.asset).toMatchObject({
+      extras: { pressmake: { localAutoRig: { originalSourceGlbSha256: originalHash, rigInputGlbSha256: prepHash } } },
+    });
+    expect(await readFile(path.join(ws, "art-source/raw.glb"))).toEqual(raw);
   });
 
   it("refuses to fake-rig a fused-limbs humanoid and surfaces exact Chinese diagnostic without invoking Blender", async () => {

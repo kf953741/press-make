@@ -73,51 +73,37 @@ function trimAtBoundary(text: string, maxUnits: number): string {
  *   first, preserves core appearance/gear, drops optional style padding first, and surfaces conflicts.
  */
 export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput): ComposeModel3dPromptResult {
-  const base = input.prompt.trim();
+  const rawBase = input.prompt.trim();
   const mode = input.mode ?? "text-to-3d";
   const maxChars = input.maxChars ?? MAX_VOXA_PROMPT_CHARS;
   const stylePadding = input.optionalStylePadding?.trim() ?? "";
 
   if (mode === "image-to-3d" || input.assetProfile !== "animated-humanoid") {
-    const joined = stylePadding ? `${base} ${stylePadding}`.trim() : base;
-    const dropped = stylePadding.length > 0 && joined.length > maxChars;
-    const finalPrompt = dropped ? base : joined;
     return {
-      prompt: finalPrompt,
+      prompt: rawBase,
       poseClauseApplied: false,
-      droppedStylePadding: dropped,
+      droppedStylePadding: false,
       truncatedBasePrompt: false,
       conflicts: [],
-      codeUnits: finalPrompt.length,
+      codeUnits: rawBase.length,
     };
   }
 
-  const posePreset: HumanoidPosePreset = input.posePreset ?? "a-pose";
+  const posePreset: HumanoidPosePreset = input.posePreset ??
+    (rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE) ? "t-pose" : "a-pose");
   const clause = posePreset === "t-pose" ? CANONICAL_HUMANOID_TPOSE_CLAUSE : CANONICAL_HUMANOID_APOSE_CLAUSE;
+  if (!Number.isSafeInteger(maxChars) || maxChars < clause.length) throw new RangeError("Voxa prompt budget cannot contain the full humanoid pose clause");
+  const base = rawBase
+    .replaceAll(CANONICAL_HUMANOID_APOSE_CLAUSE, " ")
+    .replaceAll(CANONICAL_HUMANOID_TPOSE_CLAUSE, " ")
+    .trim();
   const conflicts: string[] = [];
   for (const { code, re } of POSE_CONFLICT_PATTERNS) {
     if (re.test(base)) conflicts.push(code);
   }
 
-  // Idempotent guard: never inject the canonical pose clause twice.
-  if (base.includes(clause) || base.includes(CANONICAL_HUMANOID_APOSE_CLAUSE) || base.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE)) {
-    const truncated = base.length > maxChars;
-    const finalPrompt = truncated ? trimAtBoundary(base, maxChars) : base;
-    return {
-      prompt: finalPrompt,
-      poseClauseApplied: true,
-      posePreset,
-      poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
-      droppedStylePadding: stylePadding.length > 0,
-      truncatedBasePrompt: truncated,
-      conflicts,
-      codeUnits: finalPrompt.length,
-    };
-  }
-
   // Reserve the pose clause FIRST, then fit core appearance/gear, then optional style padding.
-  const separator = base.length > 0 ? " " : "";
-  const budgetForBaseAndStyle = Math.max(0, maxChars - clause.length - separator.length);
+  const budgetForBaseAndStyle = Math.max(0, maxChars - clause.length - 1);
   let chosenBase = base;
   let truncatedBasePrompt = false;
   let droppedStylePadding = false;
@@ -135,7 +121,7 @@ export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput)
     }
   }
 
-  const finalPrompt = chosenBase.length > 0 ? `${chosenBase} ${clause}` : trimAtBoundary(clause, maxChars);
+  const finalPrompt = chosenBase.length > 0 ? `${chosenBase} ${clause}` : clause;
   return {
     prompt: finalPrompt,
     poseClauseApplied: true,
@@ -718,6 +704,7 @@ export const MediaJobCollectionOptionsSchema = z
     transparentBackground: z.boolean().optional(),
     appliedArtDirection: z.boolean().optional(),
     assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+    posePreset: HumanoidPosePresetSchema.optional(),
     assetTier: Model3dAssetTierSchema.optional(),
     assetUsage: z.enum(["realtime", "source"]).optional(),
     maxGameTriangles: z.number().int().min(100).max(300_000).optional(),

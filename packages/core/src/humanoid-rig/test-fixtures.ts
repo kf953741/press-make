@@ -33,6 +33,8 @@ export interface StaticHumanoidFixtureOptions {
   readonly doubleWall?: boolean;
   /** Attach detached helmet (rigid-small), rear cloak (draped-cloth), and right-hand sword (detached-weapon). */
   readonly includeDetachedPieces?: boolean;
+  /** Add a disconnected plate whose bounds straddle the arm-to-torso gap. */
+  readonly includeGapPlate?: boolean;
   /** Include explicit zero-area degenerate triangles. */
   readonly includeZeroAreaFaces?: boolean;
   /** Include a giant skinny triangle spanning huge voxel AABB. */
@@ -272,6 +274,10 @@ export async function buildStaticHumanoidGlb(opts: StaticHumanoidFixtureOptions 
     addBoxMesh(mb, -0.15 * H, 0.22 * H, -0.21 * H, 0.15 * H, 0.77 * H, -0.16 * H, 3);
     // Detached rigid sword floating cleanly beside right hand (x = [-0.52 H .. -0.48 H], y = [0.46 H .. 0.86 H])
     addBoxMesh(mb, -0.515 * H, 0.46 * H, -0.015 * H, -0.485 * H, 0.86 * H, 0.015 * H, 2);
+  }
+
+  if (opts.includeGapPlate) {
+    addBoxMesh(mb, 0.10 * H, 0.55 * H, -0.008 * H, 0.35 * H, 0.62 * H, 0.008 * H, 2);
   }
 
   if (opts.includeZeroAreaFaces) {

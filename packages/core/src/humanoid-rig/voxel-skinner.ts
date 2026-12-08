@@ -8,7 +8,7 @@
  * - Disconnected piece handling (rigid helmets/plates, upper-body/head draped cloth, rigid hand-bound weapons)
  */
 
-import type { AnalyzedActorGeometry, ComponentInfo } from "./glb-geometry.js";
+import { resolveRigBudgets, type AnalyzedActorGeometry } from "./glb-geometry.js";
 import { clamp, v3Dist } from "./math.js";
 import {
   CANONICAL_22_JOINT_INDEX,
@@ -17,7 +17,6 @@ import {
   type LocalHumanoidRigBudgets,
   type LocalRigReasonCode,
 } from "./types.js";
-import { DEFAULT_RIG_BUDGETS } from "./glb-geometry.js";
 
 export interface SkinningOutcome {
   readonly ok: boolean;
@@ -37,6 +36,7 @@ export interface SkinningOutcome {
 }
 
 const INF_DIST = 0x3fffffff;
+const WEIGHT_UNITS = 2 ** 24;
 
 /**
  * Exact Akenine-Möller 13-axis Separating Axis Theorem (SAT) triangle vs. axis-aligned box overlap test.
@@ -144,21 +144,21 @@ function isInAnatomicalZone(
     case CANONICAL_22_JOINT_INDEX.clavicle_l:
       return wx >= sagX - 0.06 * H && wy >= armpitY - 0.08 * H;
     case CANONICAL_22_JOINT_INDEX.upperarm_l:
-      return wx >= lm.shoulderL[0] - 0.065 * H && wy >= lm.wristL[1] - 0.14 * H;
+      return wx >= lm.shoulderL[0] + (wy < armpitY ? 0.015 : -0.065) * H && wy >= lm.wristL[1] - 0.08 * H;
     case CANONICAL_22_JOINT_INDEX.lowerarm_l:
-      return wx >= lm.shoulderL[0] - 0.02 * H;
+      return wx >= lm.shoulderL[0] + 0.015 * H && wy >= lm.wristL[1] - 0.065 * H;
     case CANONICAL_22_JOINT_INDEX.hand_l:
-      return wx >= lm.elbowL[0] - 0.04 * H;
+      return wx >= lm.elbowL[0] - 0.04 * H && wy >= lm.wristL[1] - 0.075 * H;
 
     // Right arm (-X)
     case CANONICAL_22_JOINT_INDEX.clavicle_r:
       return wx <= sagX + 0.06 * H && wy >= armpitY - 0.08 * H;
     case CANONICAL_22_JOINT_INDEX.upperarm_r:
-      return wx <= lm.shoulderR[0] + 0.065 * H && wy >= lm.wristR[1] - 0.14 * H;
+      return wx <= lm.shoulderR[0] - (wy < armpitY ? 0.015 : -0.065) * H && wy >= lm.wristR[1] - 0.08 * H;
     case CANONICAL_22_JOINT_INDEX.lowerarm_r:
-      return wx <= lm.shoulderR[0] + 0.02 * H;
+      return wx <= lm.shoulderR[0] - 0.015 * H && wy >= lm.wristR[1] - 0.065 * H;
     case CANONICAL_22_JOINT_INDEX.hand_r:
-      return wx <= lm.elbowR[0] + 0.04 * H;
+      return wx <= lm.elbowR[0] + 0.04 * H && wy >= lm.wristR[1] - 0.075 * H;
 
     // Left leg (+X)
     case CANONICAL_22_JOINT_INDEX.thigh_l:
@@ -218,10 +218,7 @@ export function computeGeodesicVoxelSkinWeights(
     readonly cancelFlag?: Int32Array;
   } = {},
 ): SkinningOutcome {
-  const budgets: Required<LocalHumanoidRigBudgets> = {
-    ...DEFAULT_RIG_BUDGETS,
-    ...options.budgets,
-  };
+  const budgets = resolveRigBudgets(options.budgets);
   const resolution = Math.min(options.resolution ?? 64, budgets.maxVoxelResolution) as 64 | 96;
   const warnings: string[] = [];
 
@@ -274,6 +271,7 @@ export function computeGeodesicVoxelSkinWeights(
 
   // 2. Conservative SAT triangle-box voxelization with explicit candidate-work cap
   const surface = new Uint8Array(totalCells);
+  const surfaceIsland = new Int32Array(totalCells).fill(-1);
   const idx = geo.indices;
   const bodyTris = geo.isBodyCoreTriangle;
   let triBoxChecks = 0;
@@ -282,6 +280,7 @@ export function computeGeodesicVoxelSkinWeights(
     if ((t & 4095) === 0) checkRigCancelled(options.signal, options.cancelFlag);
     if (!bodyTris[t]) continue;
     const i0 = idx[t * 3]!, i1 = idx[t * 3 + 1]!, i2 = idx[t * 3 + 2]!;
+    const island = geo.bodyIslandId[i0]!;
     const ax = pos[i0 * 3]!, ay = pos[i0 * 3 + 1]!, az = pos[i0 * 3 + 2]!;
     const bx = pos[i1 * 3]!, by = pos[i1 * 3 + 1]!, bz = pos[i1 * 3 + 2]!;
     const cx = pos[i2 * 3]!, cy = pos[i2 * 3 + 1]!, cz = pos[i2 * 3 + 2]!;
@@ -294,11 +293,6 @@ export function computeGeodesicVoxelSkinWeights(
     const gz1 = clamp(Math.floor((Math.max(az, bz, cz) - originZ) * invVox), 1, nz - 2);
 
     const cand = (gx1 - gx0 + 1) * (gy1 - gy0 + 1) * (gz1 - gz0 + 1);
-    if (cand === 1) {
-      triBoxChecks += 1;
-      surface[(gy0 * nz + gz0) * nx + gx0] = 1;
-      continue;
-    }
     triBoxChecks += cand;
     if (triBoxChecks > budgets.maxTriangleBoxChecks) {
       return {
@@ -314,6 +308,12 @@ export function computeGeodesicVoxelSkinWeights(
         maxWeightSumError: 1,
       };
     }
+    if (cand === 1) {
+      const cell = (gy0 * nz + gz0) * nx + gx0;
+      surfaceIsland[cell] = surface[cell] && surfaceIsland[cell] !== island ? -2 : island;
+      surface[cell] = 1;
+      continue;
+    }
 
     for (let gy = gy0; gy <= gy1; gy++) {
       const bcy = originY + (gy + 0.5) * voxelSize;
@@ -323,9 +323,10 @@ export function computeGeodesicVoxelSkinWeights(
         const yzOff = yOff + gz * nx;
         for (let gx = gx0; gx <= gx1; gx++) {
           const flat = yzOff + gx;
-          if (surface[flat]) continue;
+          if (surfaceIsland[flat] === island || surfaceIsland[flat] === -2) continue;
           const bcx = originX + (gx + 0.5) * voxelSize;
           if (triangleIntersectsCubeSAT(ax, ay, az, bx, by, bz, cx, cy, cz, bcx, bcy, bcz, halfVox)) {
+            surfaceIsland[flat] = surface[flat] ? -2 : island;
             surface[flat] = 1;
           }
         }
@@ -475,7 +476,6 @@ export function computeGeodesicVoxelSkinWeights(
     };
   }
 
-  const activeToCell = new Int32Array(activeCount);
   const activeGx = new Int16Array(activeCount);
   const activeGy = new Int16Array(activeCount);
   const activeGz = new Int16Array(activeCount);
@@ -492,7 +492,6 @@ export function computeGeodesicVoxelSkinWeights(
         for (let gx = 0; gx < nx; gx++) {
           const flat = rowOff + gx;
           if (!solid[flat]) continue;
-          activeToCell[a] = flat;
           activeGx[a] = gx;
           activeGy[a] = gy;
           activeGz[a] = gz;
@@ -511,6 +510,7 @@ export function computeGeodesicVoxelSkinWeights(
   const weldPos = new Float32Array(weldCount * 3);
   const weldIsBody = new Uint8Array(weldCount);
   const weldSeen = new Uint8Array(weldCount);
+  const weldIsland = new Int32Array(weldCount);
   for (let v = 0; v < geo.vertexCount; v++) {
     const w = geo.seamWeldId[v]!;
     if (!weldSeen[w]) {
@@ -518,6 +518,7 @@ export function computeGeodesicVoxelSkinWeights(
       weldPos[w * 3] = pos[v * 3]!;
       weldPos[w * 3 + 1] = pos[v * 3 + 1]!;
       weldPos[w * 3 + 2] = pos[v * 3 + 2]!;
+      weldIsland[w] = geo.bodyIslandId[v]!;
     }
     if (bodyVerts[v]) weldIsBody[w] = 1;
   }
@@ -525,6 +526,7 @@ export function computeGeodesicVoxelSkinWeights(
   // Precompute nearest solid fallback active cell for any body-core welded vertex whose 8 trilinear
   // corners have zero solid cells (e.g. slight numerical margin at surface edge).
   const weldFallbackActive = new Int32Array(weldCount).fill(-1);
+  const usedFallback = new Uint8Array(weldCount);
   let fallbackWelds = 0;
   let totalBodyWelds = 0;
   for (let w = 0; w < weldCount; w++) {
@@ -546,6 +548,7 @@ export function computeGeodesicVoxelSkinWeights(
     }
     if (!anyCorner) {
       fallbackWelds++;
+      usedFallback[w] = 1;
       const gx = clamp(Math.floor((px - originX) * invVox), 0, nx - 1);
       const gy = clamp(Math.floor((py - originY) * invVox), 0, ny - 1);
       const gz = clamp(Math.floor((pz - originZ) * invVox), 0, nz - 1);
@@ -561,8 +564,9 @@ export function computeGeodesicVoxelSkinWeights(
             for (let dx = -r; dx <= r; dx++) {
               const xx = gx + dx;
               if (xx < 0 || xx >= nx) continue;
-              const aIdx = cellToActive[(yy * nz + zz) * nx + xx]!;
-              if (aIdx >= 0) {
+              const flat = (yy * nz + zz) * nx + xx;
+              const aIdx = cellToActive[flat]!;
+              if (aIdx >= 0 && surfaceIsland[flat] === weldIsland[w]) {
                 const d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 < bestD2) { bestD2 = d2; bestA = aIdx; }
               }
@@ -580,7 +584,14 @@ export function computeGeodesicVoxelSkinWeights(
   const topNegLogW = new Float32Array(weldCount * TOP_K).fill(Infinity);
   const distBuf = new Uint32Array(activeCount);
   const allowedBuf = new Uint8Array(activeCount);
-  const buckets: number[][] = [[], [], [], [], []];
+  const buckets = Array.from({ length: 5 }, () => new Int32Array(activeCount));
+  const bucketCounts = new Int32Array(buckets.length);
+  const enqueue = (active: number, distance: number) => {
+    const bucket = distance % buckets.length;
+    const count = bucketCounts[bucket]!;
+    buckets[bucket]![count] = active;
+    bucketCounts[bucket] = count + 1;
+  };
 
   const jointCount = skeleton.joints.length;
   const maxPropRadiusMeters = skeleton.heightMeters * 0.65;
@@ -590,7 +601,7 @@ export function computeGeodesicVoxelSkinWeights(
     checkRigCancelled(options.signal, options.cancelFlag);
     const joint = skeleton.joints[j]!;
     distBuf.fill(INF_DIST);
-    for (let b = 0; b < 5; b++) buckets[b]!.length = 0;
+    bucketCounts.fill(0);
 
     // Evaluate anatomical half-space mask for this joint on active cells
     for (let a = 0; a < activeCount; a++) {
@@ -616,7 +627,7 @@ export function computeGeodesicVoxelSkinWeights(
       if (direct >= 0 && allowedBuf[direct]) {
         if (distBuf[direct]! > 0) {
           distBuf[direct] = 0;
-          buckets[0]!.push(direct);
+          enqueue(direct, 0);
           seededCount++;
         }
         continue;
@@ -645,7 +656,7 @@ export function computeGeodesicVoxelSkinWeights(
       }
       if (snapA >= 0 && distBuf[snapA]! > 0) {
         distBuf[snapA] = 0;
-        buckets[0]!.push(snapA);
+        enqueue(snapA, 0);
         seededCount++;
       }
     }
@@ -661,15 +672,20 @@ export function computeGeodesicVoxelSkinWeights(
       }
       if (bestA >= 0) {
         distBuf[bestA] = 0;
-        buckets[0]!.push(bestA);
+        enqueue(bestA, 0);
         seededCount = 1;
       }
     }
 
     if (seededCount === 0) {
-      // Allow graceful zero-seed only for distal toe if feet are tiny stubs; core joints must have seeds.
       if (j !== CANONICAL_22_JOINT_INDEX.toe_l && j !== CANONICAL_22_JOINT_INDEX.toe_r) {
-        warnings.push(`Joint ${joint.name} had no interior voxel seed within its anatomical half-space.`);
+        return {
+          ok: false,
+          reasonCodes: ["unsupported_seed"],
+          warnings: [...warnings, `Joint ${joint.name} has no supported voxel seed in its anatomical region.`],
+          voxelResolution: resolution, occupiedVoxels: surfaceCount, interiorVoxels: activeCount,
+          fallbackVertices: fallbackWelds, fallbackRatio: 1, seamParityMismatchCount: 0, maxWeightSumError: 1,
+        };
       }
       continue;
     }
@@ -678,9 +694,12 @@ export function computeGeodesicVoxelSkinWeights(
     let curD = 0;
     let remaining = seededCount;
     while (remaining > 0 && curD <= maxPropChamfer) {
-      const bucket = buckets[curD % 5]!;
-      while (bucket.length > 0) {
-        const a = bucket.pop()!;
+      const bucketIndex = curD % buckets.length;
+      const bucket = buckets[bucketIndex]!;
+      while (bucketCounts[bucketIndex]! > 0) {
+        const last = bucketCounts[bucketIndex]! - 1;
+        bucketCounts[bucketIndex] = last;
+        const a = bucket[last]!;
         remaining--;
         if (distBuf[a]! !== curD) continue; // stale entry superseded by shorter path
         const gx = activeGx[a]!;
@@ -697,7 +716,7 @@ export function computeGeodesicVoxelSkinWeights(
             const nb = cellToActive[(ny2 * nz + nz2) * nx + nx2]!;
             if (nb >= 0 && allowedBuf[nb] && dOrth < distBuf[nb]!) {
               distBuf[nb] = dOrth;
-              buckets[dOrth % 5]!.push(nb);
+              enqueue(nb, dOrth);
               remaining++;
             }
           }
@@ -714,11 +733,11 @@ export function computeGeodesicVoxelSkinWeights(
             if (nb < 0 || !allowedBuf[nb] || dDiag >= distBuf[nb]!) continue;
             // Corner-cut prevention: both shared orthogonal cells must be solid!
             const c1 = cellToActive[((gy + off[4]!) * nz + (gz + off[5]!)) * nx + (gx + off[3]!)]!;
-            if (c1 < 0) continue;
+            if (c1 < 0 || !allowedBuf[c1]) continue;
             const c2 = cellToActive[((gy + off[7]!) * nz + (gz + off[8]!)) * nx + (gx + off[6]!)]!;
-            if (c2 < 0) continue;
+            if (c2 < 0 || !allowedBuf[c2]) continue;
             distBuf[nb] = dDiag;
-            buckets[dDiag % 5]!.push(nb);
+            enqueue(nb, dDiag);
             remaining++;
           }
         }
@@ -821,7 +840,7 @@ export function computeGeodesicVoxelSkinWeights(
 
     if (!Number.isFinite(minNLW)) {
       // Bounded anatomical fallback: nearest bone segment inside vertex's half-space
-      unreachedBodyWelds++;
+      if (!usedFallback[w]) unreachedBodyWelds++;
       const px = weldPos[w * 3]!, py = weldPos[w * 3 + 1]!, pz = weldPos[w * 3 + 2]!;
       let bestJ = 0;
       let bestD = Infinity;
@@ -863,55 +882,26 @@ export function computeGeodesicVoxelSkinWeights(
       weldW4[out4] = 1;
       continue;
     }
-    // Normalize exact sum = 1.0 in Float32
-    let f32Sum = 0;
-    for (let i = 0; i < order.length; i++) {
-      const val = Math.fround(order[i]!.wt / sum);
+    // All multiples of 2^-24 in [0, 1] are exactly representable in Float32.
+    let remainingUnits = WEIGHT_UNITS;
+    for (let i = 1; i < order.length; i++) {
+      const units = Math.round(order[i]!.wt / sum * WEIGHT_UNITS);
       weldJ4[out4 + i] = order[i]!.jt;
-      weldW4[out4 + i] = val;
-      f32Sum += val;
+      weldW4[out4 + i] = units / WEIGHT_UNITS;
+      remainingUnits -= units;
     }
-    // Absorb any 1-ULP rounding error into the dominant weight so sum === 1.0
-    weldW4[out4] = Math.max(0, weldW4[out4]! + (1 - f32Sum));
-    // Pad unused slots with joint 0, weight 0
-    for (let i = order.length; i < 4; i++) {
-      weldJ4[out4 + i] = 0;
-      weldW4[out4 + i] = 0;
-    }
+    weldJ4[out4] = order[0]!.jt;
+    weldW4[out4] = remainingUnits / WEIGHT_UNITS;
   }
 
-  // 8. Handle disconnected islands (`rigid-small`, `draped-cloth`, `detached-weapon`)
-  //    Build lookup of body-core vertices by seam component so each non-body island binds cleanly!
-  const seamCompOwner = new Int32Array(geo.vertexCount);
-  const compById = new Map<number, ComponentInfo>();
-  for (const comp of geo.components) compById.set(comp.id, comp);
-  // Recover component ID per vertex from geo.components via AABB / exact seam membership:
-  // Actually let's compute per-island assignment directly for every non-body welded vertex!
+  // Bind disjoint equipment by triangle connectivity, including overlapping accessory bounds.
   const nonBodyWeldsByComp = new Map<number, number[]>();
-  for (let v = 0; v < geo.vertexCount; v++) {
-    const w = geo.seamWeldId[v]!;
+  for (let w = 0; w < weldCount; w++) {
     if (weldIsBody[w]) continue;
-    // Match to the smallest-volume non-body component whose AABB contains vertex v
-    const px = pos[v * 3]!, py = pos[v * 3 + 1]!, pz = pos[v * 3 + 2]!;
-    let matchedId = -1;
-    let bestVol = Infinity;
-    for (const c of geo.components) {
-      if (c.classification === "body-core") continue;
-      if (
-        px >= c.min[0] - 1e-4 && px <= c.max[0] + 1e-4 &&
-        py >= c.min[1] - 1e-4 && py <= c.max[1] + 1e-4 &&
-        pz >= c.min[2] - 1e-4 && pz <= c.max[2] + 1e-4
-      ) {
-        const vol = (c.max[0] - c.min[0] + 1e-3) * (c.max[1] - c.min[1] + 1e-3) * (c.max[2] - c.min[2] + 1e-3);
-        if (vol < bestVol) { bestVol = vol; matchedId = c.id; }
-      }
-    }
-    seamCompOwner[v] = matchedId;
-    if (matchedId >= 0) {
-      let arr = nonBodyWeldsByComp.get(matchedId);
-      if (!arr) { arr = []; nonBodyWeldsByComp.set(matchedId, arr); }
-      arr.push(w);
-    }
+    const island = weldIsland[w]!;
+    const welds = nonBodyWeldsByComp.get(island);
+    if (welds) welds.push(w);
+    else nonBodyWeldsByComp.set(island, [w]);
   }
 
   // Helper: nearest joint segment among a permitted candidate set
@@ -933,10 +923,8 @@ export function computeGeodesicVoxelSkinWeights(
   const allJointIds = Array.from({ length: jointCount }, (_, i) => i);
   const H = skeleton.heightMeters;
 
-  for (const [compId, rawWelds] of nonBodyWeldsByComp) {
-    const comp = compById.get(compId);
-    if (!comp) continue;
-    const uniqueWelds = [...new Set(rawWelds)];
+  for (const [compId, uniqueWelds] of nonBodyWeldsByComp) {
+    const comp = geo.components[compId]!;
 
     if (comp.classification === "detached-weapon") {
       // Bind rigidly 100% to closer hand (`hand_r` or `hand_l`)
@@ -956,21 +944,19 @@ export function computeGeodesicVoxelSkinWeights(
         const py = weldPos[w * 3 + 1]!;
         if (isHair) {
           const t = clamp((py - skeleton.landmarks.neck[1]) / (0.12 * H), 0, 1);
-          const wHead = Math.fround(0.45 + 0.55 * t);
-          const wNeck = Math.fround(1 - wHead);
+          const wHead = Math.round((0.45 + 0.55 * t) * WEIGHT_UNITS) / WEIGHT_UNITS;
           weldJ4[out4] = CANONICAL_22_JOINT_INDEX.head;
           weldJ4[out4 + 1] = CANONICAL_22_JOINT_INDEX.spine2;
           weldJ4[out4 + 2] = 0; weldJ4[out4 + 3] = 0;
           weldW4[out4] = wHead;
           weldW4[out4 + 1] = Math.max(0, 1 - wHead);
           weldW4[out4 + 2] = 0; weldW4[out4 + 3] = 0;
-          void wNeck;
         } else {
           // Cape anchored at upper back (`spine2` -> `spine1` -> `hips`), zero leg weights!
           const topY = skeleton.joints[CANONICAL_22_JOINT_INDEX.spine2]!.worldPos[1];
           const hipY = skeleton.joints[CANONICAL_22_JOINT_INDEX.hips]!.worldPos[1];
           const t = clamp((py - hipY) / Math.max(0.1 * H, topY - hipY), 0, 1);
-          const wTop = Math.fround(0.35 + 0.65 * t);
+          const wTop = Math.round((0.35 + 0.65 * t) * WEIGHT_UNITS) / WEIGHT_UNITS;
           weldJ4[out4] = CANONICAL_22_JOINT_INDEX.spine2;
           weldJ4[out4 + 1] = CANONICAL_22_JOINT_INDEX.spine1;
           weldJ4[out4 + 2] = 0; weldJ4[out4 + 3] = 0;
@@ -1036,7 +1022,7 @@ export function computeGeodesicVoxelSkinWeights(
     }
     const err = Math.abs(sum - 1);
     if (err > maxWeightSumError) maxWeightSumError = err;
-    if (err > 1e-3) {
+    if (err !== 0) {
       return {
         ok: false,
         reasonCodes: ["skin_weight_error"],
@@ -1055,9 +1041,13 @@ export function computeGeodesicVoxelSkinWeights(
   const totalFallback = fallbackWelds + unreachedBodyWelds;
   const fallbackRatio = totalBodyWelds > 0 ? totalFallback / totalBodyWelds : 0;
   if (fallbackRatio > budgets.maxFallbackVertexRatio) {
-    warnings.push(
-      `High voxel fallback ratio (${(fallbackRatio * 100).toFixed(1)}% > ${(budgets.maxFallbackVertexRatio * 100).toFixed(0)}%).`,
-    );
+    return {
+      ok: false,
+      reasonCodes: ["skin_weight_error"],
+      warnings: [...warnings, `Voxel fallback ratio ${(fallbackRatio * 100).toFixed(1)}% exceeds its budget.`],
+      voxelResolution: resolution, occupiedVoxels: surfaceCount, interiorVoxels: activeCount,
+      fallbackVertices: totalFallback, fallbackRatio, seamParityMismatchCount: 0, maxWeightSumError,
+    };
   }
 
   return {

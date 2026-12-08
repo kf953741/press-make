@@ -3,9 +3,9 @@
  */
 
 import { sha256Hex } from "@pressmake/protocol/node";
-import { decodeAndAnalyzeActorGlb } from "./glb-geometry.js";
+import { decodeAndAnalyzeActorGlb, resolveRigBudgets } from "./glb-geometry.js";
 import { bakeAndVerifyRiggedGlb } from "./glb-baker.js";
-import { preflightAndFitHumanoidPose } from "./pose-fitter.js";
+import { computeLandmarkRevision, preflightAndFitHumanoidPose } from "./pose-fitter.js";
 import { retargetAndBakeMotionPack } from "./retarget-ik.js";
 import { computeGeodesicVoxelSkinWeights } from "./voxel-skinner.js";
 import {
@@ -35,7 +35,13 @@ export async function runLocalHumanoidAutoRig(
   options: LocalHumanoidRigOptions = {},
 ): Promise<LocalHumanoidRigResult> {
   const tStart = performance.now();
-  const originalSourceGlbSha256 = sha256Hex(inputBytes);
+  const inputHash = sha256Hex(inputBytes);
+  const originalSourceGlbSha256 = options.originalSourceGlbSha256 && /^[a-f0-9]{64}$/.test(options.originalSourceGlbSha256)
+    ? options.originalSourceGlbSha256 : inputHash;
+  const provenance = {
+    originalSourceGlbSha256,
+    ...(originalSourceGlbSha256 !== inputHash ? { rigInputGlbSha256: inputHash } : {}),
+  };
   const facingYawDeg = options.landmarkOverrides?.facingYawDeg ?? options.facingYawDeg ?? 0;
   const facingYawExplicit =
     options.landmarkOverrides?.facingYawDeg !== undefined || options.facingYawDeg !== undefined;
@@ -78,7 +84,7 @@ export async function runLocalHumanoidAutoRig(
         reasonCodes: decoded.reasonCodes,
         diagnosticZh: LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH,
         warnings: [decoded.detail],
-        originalSourceGlbSha256,
+        ...provenance,
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
         landmarkRevision: defaultRev,
@@ -94,27 +100,36 @@ export async function runLocalHumanoidAutoRig(
     // Phase 2: 3D planar clearance pre-check & 13-pin / 22-joint fitting
     options.onPhase?.("pose_preflight_fit");
     const tFit = performance.now();
-    const fit = preflightAndFitHumanoidPose(geo, {
+    const fitOptions = {
       ...(options.landmarkOverrides ? { landmarkOverrides: options.landmarkOverrides } : {}),
-      ...(options.posePreset ? { posePreset: options.posePreset } : {}),
       facingYawExplicit,
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.cancelFlag ? { cancelFlag: options.cancelFlag } : {}),
-    });
+    };
+    let resolution: 64 | 96 = 64;
+    let fit = preflightAndFitHumanoidPose(geo, fitOptions);
+    const clearanceAmbiguous = fit.needsFineVoxelGrid ||
+      fit.reasonCodes.some(code => code === "fused_legs" || code === "fused_limb_gap");
+    if (clearanceAmbiguous && !fit.reasonCodes.includes("fused_weapon_or_garment") &&
+        resolveRigBudgets(options.budgets).maxVoxelResolution === 96) {
+      resolution = 96;
+      fit = preflightAndFitHumanoidPose(geo, { ...fitOptions, resolution });
+    }
     const fitMs = elapsedSince(tFit);
     const warnings = [...geo.warnings, ...fit.warnings];
 
-    if (!fit.ok || !fit.skeleton) {
+    if (!fit.ok || !fit.skeleton || fit.needsFineVoxelGrid) {
+      const overBudget = fit.reasonCodes.includes("budget_exceeded");
       return {
-        status: fit.status === "static-preview" ? "static-preview" : "needs-pins",
+        status: overBudget ? "failed" : fit.status === "static-preview" ? "static-preview" : "needs-pins",
         route: "static-preview",
-        reasonCodes: fit.reasonCodes,
-        diagnosticZh: LOCAL_RIG_DIAGNOSTIC_FUSED_ZH,
+        reasonCodes: fit.reasonCodes.length ? fit.reasonCodes : ["fused_limb_gap"],
+        diagnosticZh: overBudget ? LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH : LOCAL_RIG_DIAGNOSTIC_FUSED_ZH,
         warnings,
-        originalSourceGlbSha256,
+        ...provenance,
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
-        landmarkRevision: defaultRev,
+        landmarkRevision: fit.landmarks ? computeLandmarkRevision(fit.landmarks) : defaultRev,
         facingYawDeg,
         ...(fit.landmarks ? { landmarks: fit.landmarks } : {}),
         timingsMs: makeEmptyTimings(decodeMs, fitMs),
@@ -122,15 +137,17 @@ export async function runLocalHumanoidAutoRig(
     }
 
     const skeleton = fit.skeleton;
+    if (options.posePreset && fit.detectedPose !== options.posePreset && fit.detectedPose !== "assisted") {
+      warnings.push(`Detected ${fit.detectedPose} for the supported ${options.posePreset} request.`);
+    }
     checkRigCancelled(options.signal, options.cancelFlag);
 
     // Phase 3: Conservative voxelization + 3/4 chamfer geodesic skinning
     options.onPhase?.("voxelize");
     const tVoxel = performance.now();
-    const requestedRes: 64 | 96 = fit.needsFineVoxelGrid ? 96 : 64;
     options.onPhase?.("geodesic_skin");
     const skinRes = computeGeodesicVoxelSkinWeights(geo, skeleton, {
-      resolution: requestedRes,
+      resolution,
       ...(options.budgets ? { budgets: options.budgets } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.cancelFlag ? { cancelFlag: options.cancelFlag } : {}),
@@ -145,7 +162,7 @@ export async function runLocalHumanoidAutoRig(
         reasonCodes: skinRes.reasonCodes,
         diagnosticZh: LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH,
         warnings,
-        originalSourceGlbSha256,
+        ...provenance,
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
         landmarkRevision: skeleton.landmarkRevision,
@@ -174,7 +191,7 @@ export async function runLocalHumanoidAutoRig(
       joints0: skinRes.joints0,
       weights0: skinRes.weights0,
       bakedClips,
-      originalSourceGlbSha256,
+      ...provenance,
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.cancelFlag ? { cancelFlag: options.cancelFlag } : {}),
     });
@@ -189,7 +206,7 @@ export async function runLocalHumanoidAutoRig(
         reasonCodes: bakedGlb.reasonCodes,
         diagnosticZh: LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH,
         warnings,
-        originalSourceGlbSha256,
+        ...provenance,
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
         landmarkRevision: skeleton.landmarkRevision,
@@ -215,7 +232,7 @@ export async function runLocalHumanoidAutoRig(
       route: "local-autorig",
       reasonCodes: [],
       warnings,
-      originalSourceGlbSha256,
+      ...provenance,
       derivedGlbSha256,
       algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
       motionPackVersion: CC0_MOTION_PACK_VERSION,
@@ -247,6 +264,7 @@ export async function runLocalHumanoidAutoRig(
         animationClipCount: bakedClips.length,
         animationPackBytes: bakedGlb.animationPackBytes,
         maxFootPlantDriftMeters,
+        maxCombatWristErrorMeters: Math.max(...bakedClips.map(clip => clip.maxCombatWristErrorMeters)),
       },
       bytes: bakedGlb.bytes,
     };
@@ -257,7 +275,7 @@ export async function runLocalHumanoidAutoRig(
         route: "static-preview",
         reasonCodes: ["cancelled"],
         warnings: ["Local humanoid auto-rigging was cancelled."],
-        originalSourceGlbSha256,
+        ...provenance,
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
         landmarkRevision: defaultRev,
@@ -271,7 +289,7 @@ export async function runLocalHumanoidAutoRig(
       reasonCodes: ["malformed_glb"],
       diagnosticZh: LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH,
       warnings: [err instanceof Error ? err.message : String(err)],
-      originalSourceGlbSha256,
+      ...provenance,
       algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
       motionPackVersion: CC0_MOTION_PACK_VERSION,
       landmarkRevision: defaultRev,

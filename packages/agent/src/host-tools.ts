@@ -22,11 +22,13 @@ import {
   optimizeGlbZeroBlender,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
+  publishCollectedActor,
   reconcileWrittenImages,
   removeBackgroundRgba,
   resolveModel3dTargetPolycount,
   runLocalHumanoidAutoRigInWorker,
   WorkspaceFileHashConflictError,
+  type ActorContractFile,
   type KitbashRecipe,
   type LandmarkOverrides,
   type RestrictedWorkspaceOps,
@@ -1032,7 +1034,7 @@ async function finishMediaTool(
     let localRigDiagnosticZh: string | undefined;
     let localRigClipMap: Readonly<Record<string, string>> | undefined;
     let localRigSocketMap: Readonly<Record<string, string>> | undefined;
-    let localRigContractJson: string | undefined;
+    let localRigContract: ActorContractFile | undefined;
     const originalSourceGlbSha256 = sha256Hex(bytes);
 
     // Tier 2 · Staged local auto-rigging for static humanoid outputs before runtime rejection.
@@ -1042,12 +1044,14 @@ async function finishMediaTool(
       modelIntake.profile === "animated-humanoid" &&
       finalReadiness.issues.includes("missing-humanoid-rig") &&
       !finalReport.hasSkinningAttributes &&
-      !finalReadiness.issues.includes("triangle-budget")
+      !finalReport.hasMorphTargets && finalReport.skinCount === 0 && finalReport.animationCount === 0 &&
+      finalReadiness.issues.every(issue => issue === "missing-humanoid-rig" || issue === "byte-budget")
     ) {
       const localRig = await runLocalHumanoidAutoRigInWorker(
         new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
         {
           targetHeightMeters: 1.75,
+          ...(persistedOpts?.posePreset ? { posePreset: persistedOpts.posePreset } : {}),
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         },
       );
@@ -1057,23 +1061,27 @@ async function finishMediaTool(
       if (localRig.status === "verified" && localRig.bytes) {
         let candidateBytes = Buffer.from(localRig.bytes.buffer, localRig.bytes.byteOffset, localRig.bytes.byteLength);
         if (candidateBytes.byteLength > finalReadiness.budget.bytes) {
-          const opt = await optimizeGlbZeroBlender(candidateBytes, {
-            targetPolycount: Math.max(finalReport.triangleCount, 100_000),
-            draco: true,
-            skipSimplify: true,
-            textureEncoding: "preserve",
-            preserveDeformationGeometry: true,
-            ...(ctx.signal ? { signal: ctx.signal } : {}),
-          });
-          candidateBytes = Buffer.from(opt.bytes.buffer, opt.bytes.byteOffset, opt.bytes.byteLength);
+          try {
+            const opt = await optimizeGlbZeroBlender(candidateBytes, {
+              targetPolycount: Math.max(finalReport.triangleCount, 100_000),
+              draco: true,
+              skipSimplify: true,
+              textureEncoding: "preserve",
+              preserveDeformationGeometry: true,
+              ...(ctx.signal ? { signal: ctx.signal } : {}),
+            });
+            candidateBytes = Buffer.from(opt.bytes.buffer, opt.bytes.byteOffset, opt.bytes.byteLength);
+          } catch {
+            ctx.signal?.throwIfAborted();
+          }
         }
-        const candidateReport = await inspectGlbBufferAsync(candidateBytes);
+        const candidateReport = await inspectGlbBufferAsync(candidateBytes, ctx.signal ? { signal: ctx.signal } : {});
         const candidateReadiness = assessGlbRuntimeIntake(candidateBytes, {
           inspection: candidateReport,
           profile: modelIntake.profile,
           ...(runtimeTriangleLimit === undefined ? {} : { maxTriangles: runtimeTriangleLimit }),
         });
-        if (candidateReadiness.status === "eligible-for-scene-review") {
+        if (candidateReadiness.status === "eligible-for-scene-review" && candidateReport.playableAnimationCount === 10) {
           finalBytes = candidateBytes;
           finalReport = candidateReport;
           finalReadiness = candidateReadiness;
@@ -1082,7 +1090,7 @@ async function finishMediaTool(
           localRigSocketMap = localRig.socketMap;
           const rigMeta = inspectGlbRigMetadata(finalBytes, "humanoid_actor", finalReport);
           const actorId = outputPath.replace(/^.*\//, "").replace(/\.glb$/i, "") || "humanoid";
-          const contract = buildActorContractFromInspection({
+          localRigContract = buildActorContractFromInspection({
             actorId,
             role: "humanoid_actor",
             stylePreset: "pbr",
@@ -1098,22 +1106,24 @@ async function finishMediaTool(
             landmarkRevision: localRig.landmarkRevision,
             ...(localRig.clipMap ? { clipMap: localRig.clipMap } : {}),
             ...(localRig.socketMap ? { socketMap: localRig.socketMap } : {}),
+            ...(localRig.perSlotClipSource ? { perSlotClipSource: localRig.perSlotClipSource } : {}),
             sourceGlbPath: outputPath,
             sourceGlbSha256: sha256Hex(finalBytes),
             originalSourceGlbSha256,
             targetHeightMeters: 1.75,
             inspection: finalReport,
           });
-          localRigContractJson = `${JSON.stringify(contract, null, 2)}\n`;
         } else {
           localRigOutcome = "failed";
           localRigDiagnosticZh = "绑骨未通过变形检查，已保留原模型";
+          localRigReasonCodes = candidateReadiness.issues.includes("byte-budget") ? ["budget_exceeded"] : ["intake_rejected"];
         }
       }
     }
 
     if (finalReadiness.status === "source-only" && modelIntake?.usage === "realtime") {
-      const budget = finalReadiness.issues.includes("triangle-budget") || finalReadiness.issues.includes("byte-budget");
+      const budget = finalReadiness.issues.includes("triangle-budget") || finalReadiness.issues.includes("byte-budget") ||
+        localRigReasonCodes?.includes("budget_exceeded") === true;
       const summary = {
         operationId,
         outcome: budget ? "game_asset_budget_rejected" : "game_asset_role_rejected",
@@ -1134,10 +1144,9 @@ async function finishMediaTool(
       };
       return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
     }
-    await writeMediaBytes(finalBytes, MAX_MODEL3D_FILE_BYTES);
-    if (localRigContractJson) {
-      await ctx.ops.writeText(outputPath.replace(/\.glb$/i, ".actor.json"), localRigContractJson);
-    }
+    if (localRigContract) {
+      await publishCollectedActor(ctx.workspaceDir, outputPath, finalBytes, localRigContract, expectedBaseHash, ctx.signal);
+    } else await writeMediaBytes(finalBytes, MAX_MODEL3D_FILE_BYTES);
     const summary = {
       operationId,
       outputPath,
@@ -1796,9 +1805,12 @@ async function executeHostOperation(
         referenceImage = { dataBase64: refBytes.toString("base64"), mediaType };
       }
       const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, outputPath);
+      const posePreset = !referenceImage && rawArgs.mode !== "image-to-3d" && intake.profile === "animated-humanoid" &&
+        (rawArgs.posePreset === "a-pose" || rawArgs.posePreset === "t-pose") ? rawArgs.posePreset : undefined;
       const collectionOptions: MediaJobCollectionOptions = {
         outputPath,
         assetProfile: intake.profile,
+        ...(posePreset ? { posePreset } : {}),
         assetTier: resolvedAssetTier,
         assetUsage: intake.usage,
         ...(intake.maxTriangles !== undefined ? { maxGameTriangles: intake.maxTriangles } : {}),
@@ -1822,9 +1834,7 @@ async function executeHostOperation(
             targetPolycount: requestedPolycount,
             assetTier: resolvedAssetTier,
             assetProfile: intake.profile,
-            ...(rawArgs.posePreset === "a-pose" || rawArgs.posePreset === "t-pose"
-              ? { posePreset: rawArgs.posePreset }
-              : {}),
+            ...(posePreset ? { posePreset } : {}),
             ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
             ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
             ...(typeof rawArgs.rig === "boolean" ? { rig: rawArgs.rig } : {}),

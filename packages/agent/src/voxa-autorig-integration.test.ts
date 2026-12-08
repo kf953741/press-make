@@ -266,6 +266,45 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
     expect(sentPrompt).toBe(claimed.request.prompt);
     expect(sentPrompt.length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
   });
+
+  it("keeps legacy claims stable and carries an explicit T-pose through desktop collection options", async () => {
+    const journal = new MediaJobJournal(":memory:");
+    const config = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_fixture" };
+    const request = {
+      idempotencyKey: "existing-fighter",
+      providerAccountId: "default",
+      mode: "text-to-3d" as const,
+      prompt: "Fighter with embroidered sleeves",
+      texture: true, pbr: true, rig: false,
+    };
+    const existing = claimModel3dSubmission({ projectId: "legacy", config, journal, request });
+    const retried = claimModel3dSubmission({
+      projectId: "legacy", config, journal, request: { ...request, assetProfile: "animated-humanoid" },
+    });
+    expect(retried.claim.job.jobId).toBe(existing.claim.job.jobId);
+    expect(retried.request.prompt).toBe(request.prompt);
+    expect(retried.model3dResume.poseEncodingVersion).toBeUndefined();
+    const next = claimModel3dSubmission({
+      projectId: "new", config, journal, request,
+      collectionOptions: { assetProfile: "animated-humanoid", posePreset: "t-pose" },
+    });
+    expect(next.request.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
+    expect(next.model3dResume.posePreset).toBe("t-pose");
+    expect(next.request.prompt).not.toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+
+    const fetchImpl: typeof fetch = vi.fn(async () => { throw new Error("Provider should be untouched"); });
+    const conflicting = { ...request, assetProfile: "animated-humanoid" as const, prompt: "fighter holding a sword" };
+    await expect(submitVoxaMcpModel3dJob({ ...config, fetchImpl }, conflicting)).rejects.toThrow(/empty hands/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const prependedClause = composeModel3dPromptForProfile({
+      assetProfile: "animated-humanoid", posePreset: "t-pose",
+      prompt: `${"🥋".repeat(180)} ${CANONICAL_HUMANOID_APOSE_CLAUSE}`,
+    });
+    expect(prependedClause.prompt.endsWith(CANONICAL_HUMANOID_TPOSE_CLAUSE)).toBe(true);
+    expect(prependedClause.prompt).not.toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(prependedClause.prompt.length).toBeLessThanOrEqual(600);
+    expect(Buffer.from(prependedClause.prompt).toString("utf8")).toBe(prependedClause.prompt);
+  });
 });
 
 describe("Item 66 · host-tools staged local auto-rigging & package boundaries", () => {
@@ -315,6 +354,15 @@ describe("Item 66 · host-tools staged local auto-rigging & package boundaries",
     expect(inspect.hasSkinningAttributes).toBe(true);
     expect(inspect.jointCount).toBe(22);
     expect(inspect.playableAnimationCount).toBe(10);
+    const sidecar = await ops.readText("assets/models/hero.actor.json");
+    await ops.writeText("assets/models/conflict.actor.json", sidecar);
+    const conflict = await executeUnifiedHostTool(makeCtx(cleanHumanoid), "pressmake_asset", {
+      action: "generate_3d_model", prompt: "Martial fighter hero",
+      outputPath: "assets/models/conflict.glb", assetProfile: "animated-humanoid",
+    });
+    expect(conflict.ok).toBe(false);
+    await expect(ops.statFile("assets/models/conflict.glb")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await ops.readText("assets/models/conflict.actor.json")).toBe(sidecar);
 
     // 2. Fused static Voxa output -> rejected cleanly WITHOUT writing workspace file, retaining provider receipt!
     const failRes = await executeUnifiedHostTool(makeCtx(fusedHumanoid), "pressmake_asset", {

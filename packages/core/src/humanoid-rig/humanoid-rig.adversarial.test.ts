@@ -11,13 +11,16 @@
  * - End-to-end Three.js `createCharacterAnimationController` + `cloneCharacterVisual` + `resolveActorSockets`
  */
 
-import { NodeIO } from "@gltf-transform/core";
+import { Document, NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { verifyRiggedGlbEquivalence } from "../glb-deformation-equivalence.js";
 import { assessGlbRuntimeIntakeAsync } from "../glb-runtime-intake.js";
 import { optimizeGlbZeroBlender } from "../glb-wasm-optimizer.js";
-import { getDracoDecoderModule, inspectGlbBufferAsync } from "../glb.js";
+import { getDracoDecoderModule, inspectGlbBufferAsync, readGlbDocument } from "../glb.js";
 import {
   buildFittedSkeletonFromLandmarks,
   CANONICAL_22_JOINT_INDEX,
@@ -27,15 +30,20 @@ import {
   CC0_MOTION_CLIPS,
   computeInverseBindMatrix,
   createCanonicalSourceSkeleton,
+  decodeAndAnalyzeActorGlb,
   evaluateSkeletonFK,
   LOCAL_RIG_DIAGNOSTIC_DEFORM_FAIL_ZH,
   LOCAL_RIG_DIAGNOSTIC_FUSED_ZH,
   MAT4_IDENTITY,
+  m4FromTRS,
+  m4Mul,
+  m4TransformPoint,
   qDot,
   qFromAxisAngle,
   qFromEulerXYZ,
   qMul,
   qNormalize,
+  qRotateVec3,
   QUAT_IDENTITY,
   retargetAndBakeMotionPack,
   retargetLocalRotation,
@@ -48,12 +56,68 @@ import {
   VEC3_Z,
   type HumanoidLandmarks,
   type LocalRigPhase,
+  type MotionClipDefinition,
   type Quat,
   type Vec3,
 } from "./index.js";
 import { buildStaticHumanoidGlb } from "./test-fixtures.js";
 
+function rewriteGlbJson(source: Buffer, mutate: (json: Record<string, any>) => void): Buffer {
+  const { doc } = readGlbDocument(source);
+  mutate(doc);
+  const json = Buffer.from(JSON.stringify(doc));
+  const padding = Buffer.alloc((4 - json.length % 4) % 4, 0x20);
+  const bin = source.subarray(20 + source.readUInt32LE(12));
+  const header = Buffer.from(source.subarray(0, 20));
+  header.writeUInt32LE(header.length + json.length + padding.length + bin.length, 8);
+  header.writeUInt32LE(json.length + padding.length, 12);
+  return Buffer.concat([header, json, padding, bin]);
+}
+
 describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
+  it("applies signed terminal wrist roll in a pre-rotated hand basis and keeps the wrist position and blade axis", () => {
+    const skeleton = createCanonicalSourceSkeleton();
+    const handIndex = CANONICAL_22_JOINT_INDEX.hand_r;
+    const hand = skeleton.joints[handIndex]!;
+    const restHandRotation = qFromEulerXYZ(0.6, -0.33, -0.44);
+    const localAxis = qRotateVec3(hand.anatomicalBasis, VEC3_Y);
+    const remappedBasis = qMul([-restHandRotation[0], -restHandRotation[1], -restHandRotation[2], restHandRotation[3]], hand.anatomicalBasis);
+    const rotatedSkeleton = {
+      ...skeleton,
+      joints: skeleton.joints.map(joint => joint.index === handIndex
+        ? { ...joint, localRotation: restHandRotation, anatomicalBasis: remappedBasis }
+        : joint),
+    };
+    const guard = CC0_MOTION_CLIPS.find(clip => clip.name === "guard")!;
+    const bake = (roll: number) => {
+      const clip: MotionClipDefinition = {
+        ...guard,
+        sampleFrame(time, duration) {
+          const frame = guard.sampleFrame(time, duration);
+          return { ...frame, rightHandIk: { ...frame.rightHandIk!, wristRollRad: roll } };
+        },
+      };
+      const [baked] = retargetAndBakeMotionPack(rotatedSkeleton, { clips: [clip] });
+      const rotations = rotatedSkeleton.joints.map(joint => joint.localRotation);
+      for (const track of baked!.tracks) rotations[track.jointIndex] = Array.from(track.rotations.slice(0, 4)) as unknown as Quat;
+      return evaluateSkeletonFK(rotatedSkeleton, rotations, rotatedSkeleton.joints[0]!.localTranslation);
+    };
+    const zero = bake(0);
+    const actualAxis = qRotateVec3(zero.worldRot[handIndex]!, qRotateVec3(remappedBasis, VEC3_Y));
+    expect(v3Dist(actualAxis, qRotateVec3(zero.worldRot[handIndex]!, localAxis))).toBeGreaterThan(0.1);
+    for (const angle of [-0.72, 0.72]) {
+      const rolled = bake(angle);
+      expect(v3Dist(rolled.worldPos[handIndex]!, zero.worldPos[handIndex]!)).toBeLessThan(1e-6);
+      const expected = qMul(qFromAxisAngle(actualAxis, angle), zero.worldRot[handIndex]!);
+      expect(Math.abs(qDot(rolled.worldRot[handIndex]!, expected))).toBeGreaterThan(0.999999);
+    }
+    const jointWorld = m4FromTRS([0.4, 0.9, -0.2], restHandRotation);
+    const meshWorld = m4FromTRS([-0.5, 1.1, 0.8], qFromAxisAngle(VEC3_Y, 0.7), [-1, 1, 1]);
+    const point: Vec3 = [0.22, 0.12, 0.47];
+    const reconstructed = m4TransformPoint(m4Mul(jointWorld, computeInverseBindMatrix(jointWorld, meshWorld)), point);
+    expect(v3Dist(reconstructed, m4TransformPoint(meshWorld, point))).toBeLessThan(1e-10);
+  });
+
   it("reproduces exact +90° twist across arbitrary rotated bone basis C = A_t * inv(A_s), even with pre-rotated target clavicle", () => {
     // Source bone axis along +X; target anatomical basis maps source +X onto target +Y via +90° around Z.
     const A_s = QUAT_IDENTITY;
@@ -144,6 +208,7 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
     // Verify hemisphere continuity, unit quats, strictly increasing times, loop closure, planted feet <= 2cm, KO last-frame clamp
     for (const clip of aBaked) {
       expect(clip.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
+      expect(clip.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01);
       for (let f = 1; f < clip.times.length; f++) {
         expect(clip.times[f]!).toBeGreaterThan(clip.times[f - 1]!);
       }
@@ -190,6 +255,97 @@ describe("Item 66 · Bind-space & retargeting mathematical proofs", () => {
 });
 
 describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolation & negative gates", () => {
+  it("excludes a floating plate across the armpit from the body and keeps fused limbs rejected with pins", async () => {
+    const source = await buildStaticHumanoidGlb({ targetTriangles: 2_400, includeGapPlate: true });
+    const analyzed = await decodeAndAnalyzeActorGlb(source);
+    if (!analyzed.ok) throw new Error(analyzed.detail);
+    const plate = analyzed.geometry.components.find(part => part.classification === "rigid-small");
+    expect(plate).toBeDefined();
+    expect(plate!.max[0] - plate!.min[0]).toBeGreaterThan(0.36);
+    expect((await runLocalHumanoidAutoRig(source)).status).toBe("verified");
+    const fused = await buildStaticHumanoidGlb({ variant: "fused-hands" });
+    const outcome = await runLocalHumanoidAutoRig(fused, { landmarkOverrides: { pelvis: [0, 0.9, 0] } });
+    expect(outcome.status).toBe("needs-pins");
+    expect(outcome.diagnosticZh).toBe(LOCAL_RIG_DIAGNOSTIC_FUSED_ZH);
+  });
+
+  it("rejects out-of-view accessors, odd triangle streams, accessor memory inflation and ambiguous shared instances", async () => {
+    const clean = await buildStaticHumanoidGlb({ targetTriangles: 1_800 });
+    const badOffset = rewriteGlbJson(clean, doc => { doc.accessors[0].byteOffset = 8_000_000; });
+    const unfinishedTriangle = rewriteGlbJson(clean, doc => {
+      const index = doc.meshes[0].primitives[0].indices;
+      doc.accessors[index].count -= 1;
+    });
+    for (const invalid of [badOffset, unfinishedTriangle]) {
+      const outcome = await decodeAndAnalyzeActorGlb(invalid);
+      expect(outcome).toMatchObject({ ok: false, reasonCodes: ["malformed_glb"] });
+    }
+    const corruptUv = Buffer.from(clean);
+    const { doc, binary } = readGlbDocument(corruptUv);
+    const uvIndex = (doc.meshes as Array<{ primitives: { attributes: Record<string, number> }[] }>)[0]!.primitives[0]!.attributes.TEXCOORD_0!;
+    const uv = (doc.accessors as Array<{ bufferView: number; byteOffset?: number }>)[uvIndex]!;
+    const uvView = (doc.bufferViews as Array<{ byteOffset?: number }>)[uv.bufferView]!;
+    binary!.writeFloatLE(Number.NaN, (uvView.byteOffset ?? 0) + (uv.byteOffset ?? 0));
+    expect(await decodeAndAnalyzeActorGlb(corruptUv)).toMatchObject({ ok: false, reasonCodes: ["nonfinite_geometry"] });
+    const aliasByteBudget = await decodeAndAnalyzeActorGlb(clean, { budgets: { maxDecodedAccessorBytes: 1_024 } });
+    expect(aliasByteBudget).toMatchObject({ ok: false, reasonCodes: ["budget_exceeded"] });
+    const shared = await buildStaticHumanoidGlb({ targetTriangles: 1_800, instancedMirror: true });
+    const withinBudget = await decodeAndAnalyzeActorGlb(shared);
+    expect(withinBudget).toMatchObject({ ok: false, reasonCodes: ["multi_body_ambiguous"] });
+    const expandedOverBudget = await decodeAndAnalyzeActorGlb(shared, { budgets: { maxPrimitives: 1 } });
+    expect(expandedOverBudget).toMatchObject({ ok: false, reasonCodes: ["budget_exceeded"] });
+  });
+
+  it.each([
+    ["a-pose", 50_000, true],
+    ["t-pose", 50_000, false],
+    ["a-pose", 100_000, true],
+    ["t-pose", 100_000, false],
+    ["t-pose", 100_000, true],
+  ] as const)("verifies %s at %d triangles with source Draco=%s", async (variant, targetTriangles, dracoCompress) => {
+    const source = await buildStaticHumanoidGlb({ variant, targetTriangles, dracoCompress });
+    const result = await runLocalHumanoidAutoRigInWorker(source);
+    expect(result.status, result.warnings.join(", ")).toBe("verified");
+    expect(result.metrics?.detectedPose).toBe(variant);
+    expect(result.metrics?.animationClipCount).toBe(10);
+    expect(result.metrics?.maxWeightSumError).toBe(0);
+    expect(result.metrics?.maxFootPlantDriftMeters).toBeLessThanOrEqual(0.02);
+    expect(result.metrics?.maxCombatWristErrorMeters).toBeLessThanOrEqual(0.01);
+  }, 15_000);
+
+  it("ignores stale worker messages, strips nested options and the environment, and cancels an in-flight worker", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "pm-rig-worker-test-"));
+    const workerEntryPath = path.join(directory, "fixture.mjs");
+    const previous = process.env.PRESSMAKE_RIG_CANARY;
+    process.env.PRESSMAKE_RIG_CANARY = "test-only-canary";
+    try {
+      await writeFile(workerEntryPath, [
+        'import { parentPort } from "node:worker_threads";',
+        'parentPort.once("message", ({ generationId, options }) => {',
+        '  const result = { status: "failed", warnings: [String(process.env.PRESSMAKE_RIG_CANARY === undefined), String(!("privateToken" in options.landmarkOverrides))] };',
+        '  parentPort.postMessage({ generationId: generationId + 1, result: { ...result, warnings: ["stale"] } });',
+        '  setTimeout(() => parentPort.postMessage({ generationId, result }), 100);',
+        '});',
+      ].join("\n"));
+      const input = new Uint8Array([1, 2, 3]);
+      const overrides = { symmetric: true, privateToken: "test-only-nested-canary" };
+      const options = { workerEntryPath, generationId: 42, landmarkOverrides: overrides };
+      const result = await runLocalHumanoidAutoRigInWorker(input, options);
+      expect(result.warnings).toEqual(["true", "true"]);
+      expect([...input]).toEqual([1, 2, 3]);
+      const abort = new AbortController();
+      const pending = runLocalHumanoidAutoRigInWorker(input, { ...options, signal: abort.signal });
+      setTimeout(() => abort.abort(), 30);
+      expect(await pending).toMatchObject({ reasonCodes: ["cancelled"], status: "failed" });
+      expect(await runLocalHumanoidAutoRigInWorker(input, { workerEntryPath: path.join(directory, "missing.mjs") }))
+        .toMatchObject({ reasonCodes: ["intake_rejected"] });
+    } finally {
+      if (previous === undefined) delete process.env.PRESSMAKE_RIG_CANARY;
+      else process.env.PRESSMAKE_RIG_CANARY = previous;
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("rigs 50k & 100k A-pose and T-pose meshes (plain + Draco) within budget, passing intake & Draco equivalence", async () => {
     const a50k = await buildStaticHumanoidGlb({ variant: "a-pose", targetTriangles: 50_000, uvSeams: true });
     const t50kDraco = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 50_000, dracoCompress: true });
@@ -286,6 +442,28 @@ describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolatio
     const dbl = await buildStaticHumanoidGlb({ variant: "a-pose", doubleWall: true, targetTriangles: 3_600 });
     const rDbl = await runLocalHumanoidAutoRig(dbl);
     expect(rDbl.status).toBe("verified");
+    const shellDoc = new Document();
+    const shellBuffer = shellDoc.createBuffer();
+    const shellPositions: number[] = [];
+    const shellIndices: number[] = [];
+    for (const scale of [1, 0.96]) {
+      const base = shellPositions.length / 3;
+      for (const [x, y, z] of [
+        [-0.2, -0.8, -0.15], [0.2, -0.8, -0.15], [0.2, 0.8, -0.15], [-0.2, 0.8, -0.15],
+        [-0.2, -0.8, 0.15], [0.2, -0.8, 0.15], [0.2, 0.8, 0.15], [-0.2, 0.8, 0.15],
+      ] as const) shellPositions.push(x * scale, y * scale, z * scale);
+      for (const index of [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5]) {
+        shellIndices.push(base + index);
+      }
+    }
+    const shellPrimitive = shellDoc.createPrimitive()
+      .setAttribute("POSITION", shellDoc.createAccessor().setType("VEC3").setArray(new Float32Array(shellPositions)).setBuffer(shellBuffer))
+      .setIndices(shellDoc.createAccessor().setType("SCALAR").setArray(new Uint16Array(shellIndices)).setBuffer(shellBuffer));
+    const shellMesh = shellDoc.createMesh().addPrimitive(shellPrimitive);
+    shellDoc.createScene().addChild(shellDoc.createNode().setMesh(shellMesh));
+    const shells = await decodeAndAnalyzeActorGlb(await new NodeIO().writeBinary(shellDoc));
+    if (!shells.ok) throw new Error(shells.detail);
+    expect(shells.geometry.components.map(component => component.classification)).toEqual(["body-core", "body-core"]);
 
     // Mirrored reflection transform (scale [-1, 1, 1]): winding flipped back, tangent.w flipped, normals outward!
     const mirrored = await buildStaticHumanoidGlb({
@@ -305,6 +483,36 @@ describe("Item 66 · Adversarial geometry, 50k/100k performance, worker isolatio
     const tanArr = mirPrim.getAttribute("TANGENT")!.getArray()!;
     // All source tangents had w=+1; reflection must flip w to -1!
     expect(tanArr[3]).toBe(-1);
+    const sourceMesh = (await io.readBinary(mirrored)).getRoot().listMeshes()[0]!.listPrimitives()[0]!;
+    const originalNormal = sourceMesh.getAttribute("NORMAL")!.getElement(0, []);
+    const mirroredNormal = mirPrim.getAttribute("NORMAL")!.getElement(0, []);
+    expect(mirroredNormal[0]).toBeCloseTo(-originalNormal[0]!, 5);
+    expect(mirroredNormal[1]).toBeCloseTo(originalNormal[1]!, 5);
+    expect(mirroredNormal[2]).toBeCloseTo(originalNormal[2]!, 5);
+    const [a, b, c] = Array.from(sourceMesh.getIndices()!.getArray()!).slice(0, 3);
+    expect(Array.from(mirPrim.getIndices()!.getArray()!).slice(0, 3)).toEqual([a, c, b]);
+
+    const analyzed = await decodeAndAnalyzeActorGlb(mirrored);
+    if (!analyzed.ok) throw new Error(analyzed.detail);
+    const joints = mirPrim.getAttribute("JOINTS_0")!.getArray()!;
+    const weights = mirPrim.getAttribute("WEIGHTS_0")!.getArray()!;
+    if (!(joints instanceof Uint8Array) || !(weights instanceof Float32Array)) {
+      throw new Error("Baked skin must use U8 joints and float32 weights");
+    }
+    const welds = new Map<number, number>();
+    let twins = 0;
+    for (const [v, weld] of analyzed.geometry.seamWeldId.entries()) {
+      const owner = welds.get(weld);
+      const weight = weights.slice(v * 4, v * 4 + 4);
+      expect(Array.from(weight).reduce((sum, value) => sum + value, 0)).toBe(1);
+      if (owner === undefined) welds.set(weld, v);
+      else {
+        twins++;
+        expect(weight).toEqual(weights.slice(owner * 4, owner * 4 + 4));
+        expect(joints.slice(v * 4, v * 4 + 4)).toEqual(joints.slice(owner * 4, owner * 4 + 4));
+      }
+    }
+    expect(twins).toBeGreaterThan(0);
 
     // Detached helmet (rigid head) + rear cloak (upper-body spine2/spine1, ZERO leg weights!) + detached sword (rigid hand_r!)
     const detached = await buildStaticHumanoidGlb({

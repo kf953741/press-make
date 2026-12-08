@@ -13,6 +13,7 @@ export interface RigWorkerRequest {
   readonly glbBuffer: ArrayBuffer;
   readonly cancelBuffer: SharedArrayBuffer;
   readonly options: {
+    readonly originalSourceGlbSha256?: string;
     readonly targetHeightMeters?: number;
     readonly facingYawDeg?: number;
     readonly landmarkOverrides?: LandmarkOverrides;
@@ -29,7 +30,7 @@ export interface RigWorkerResponse {
 
 if (parentPort) {
   const port = parentPort;
-  port.on("message", (msg: RigWorkerRequest) => {
+  port.once("message", (msg: RigWorkerRequest) => {
     void (async () => {
       const cancelFlag = new Int32Array(msg.cancelBuffer);
       const inputBytes = new Uint8Array(msg.glbBuffer);

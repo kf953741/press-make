@@ -93,6 +93,14 @@ describe("Item 66 · asset-ops static humanoid replacement via Tier 2 local auto
     expect(adaptedInspect.playableAnimationCount).toBe(10);
     expect(adaptedInspect.bounds!.min[1]).toBeCloseTo(0, 2);
     expect(adaptedInspect.bounds!.max[1]).toBeCloseTo(1.75, 2);
+
+    await expect(adaptLocalModelForSlotIfNeeded({
+      slot: { slotId: "hero-astral-blade", adoptedPath: "assets/models/hero.glb" },
+      beforeBytes: beforeRigged,
+      afterBytes: afterStatic,
+      maxFileBytes: 25 * 1024 * 1024,
+      previousContract: { ...previousContract, clipMap: { light: "Attack" } },
+    })).rejects.toThrow("调整后的角色缺少原槽位指定的动画");
   });
 
   it("rejects a fused static humanoid replacement with exact Chinese copy and NEVER suggests installing Blender", async () => {

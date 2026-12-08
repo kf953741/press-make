@@ -83,7 +83,7 @@ function buildBodyCoreSliceGrid(
   resolution: number,
   signal?: AbortSignal,
   cancelFlag?: Int32Array,
-): CoarseSliceGrid {
+): CoarseSliceGrid | null {
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   const pos = geo.positions;
@@ -121,6 +121,7 @@ function buildBodyCoreSliceGrid(
   // at sub-voxel spacing (fast & conservative without false dilation across gaps).
   const idx = geo.indices;
   const bodyTris = geo.isBodyCoreTriangle;
+  let sampleBudget = 12_000_000;
   for (let t = 0; t < geo.triangleCount; t++) {
     if ((t & 8191) === 0) checkRigCancelled(signal, cancelFlag);
     if (!bodyTris[t]) continue;
@@ -134,6 +135,8 @@ function buildBodyCoreSliceGrid(
     const e3 = Math.hypot(cx - bx, cy - by, cz - bz);
     const maxEdge = Math.max(e1, e2, e3);
     const steps = Math.min(24, Math.max(1, Math.ceil((maxEdge * inv) * 1.4)));
+    sampleBudget -= (steps + 1) * (steps + 2) / 2;
+    if (sampleBudget < 0) return null;
     if (steps === 1) {
       const gx0 = clamp(Math.floor((ax - originX) * inv), 0, nx - 1);
       const gy0 = clamp(Math.floor((ay - originY) * inv), 0, ny - 1);
@@ -539,24 +542,6 @@ function isPointSupportedByGeometry(grid: CoarseSliceGrid, p: Vec3, maxDistMeter
   return false;
 }
 
-function defaultHumanoidLandmarks(H: number, centerX: number, centerZ: number): HumanoidLandmarks {
-  return {
-    head: [centerX, 0.90 * H, centerZ],
-    neck: [centerX, 0.835 * H, centerZ],
-    pelvis: [centerX, 0.51 * H, centerZ],
-    shoulderL: [centerX + 0.125 * H, 0.79 * H, centerZ],
-    elbowL: [centerX + 0.24 * H, 0.65 * H, centerZ],
-    wristL: [centerX + 0.34 * H, 0.52 * H, centerZ],
-    kneeL: [centerX + 0.085 * H, 0.275 * H, centerZ],
-    ankleL: [centerX + 0.095 * H, 0.055 * H, centerZ],
-    shoulderR: [centerX - 0.125 * H, 0.79 * H, centerZ],
-    elbowR: [centerX - 0.24 * H, 0.65 * H, centerZ],
-    wristR: [centerX - 0.34 * H, 0.52 * H, centerZ],
-    kneeR: [centerX - 0.085 * H, 0.275 * H, centerZ],
-    ankleR: [centerX - 0.095 * H, 0.055 * H, centerZ],
-  };
-}
-
 function applyLandmarkOverrides(
   base: HumanoidLandmarks,
   overrides: LandmarkOverrides,
@@ -607,7 +592,7 @@ export function preflightAndFitHumanoidPose(
   geo: AnalyzedActorGeometry,
   options: {
     readonly landmarkOverrides?: LandmarkOverrides;
-    readonly posePreset?: "a-pose" | "t-pose";
+    readonly resolution?: 64 | 96;
     readonly facingYawExplicit?: boolean;
     readonly signal?: AbortSignal;
     readonly cancelFlag?: Int32Array;
@@ -616,15 +601,23 @@ export function preflightAndFitHumanoidPose(
   checkRigCancelled(options.signal, options.cancelFlag);
   const warnings: string[] = [];
   const reasonCodes: LocalRigReasonCode[] = [];
+  const resolution = options.resolution ?? 64;
 
   // Flag unknown large detached islands right away unless assisted by explicit pin overrides.
   const unknownLarge = geo.components.filter((c) => c.classification === "unknown-large");
-  if (unknownLarge.length > 0 && !options.landmarkOverrides) {
+  if (unknownLarge.length > 0) {
     reasonCodes.push("detached_large_island");
     warnings.push(`Detected ${unknownLarge.length} large disconnected island(s) outside the main body.`);
   }
 
-  const grid = buildBodyCoreSliceGrid(geo, 64, options.signal, options.cancelFlag);
+  const grid = buildBodyCoreSliceGrid(geo, resolution, options.signal, options.cancelFlag);
+  if (!grid) {
+    return {
+      ok: false, status: "static-preview", reasonCodes: ["budget_exceeded"],
+      warnings: ["Pose preflight exceeded its surface sampling budget."],
+      detectedPose: "unknown", needsFineVoxelGrid: false, armAngleDegLeft: null, armAngleDegRight: null,
+    };
+  }
   const H = Math.max(1e-4, grid.maxY - grid.minY);
   const W = grid.maxX - grid.minX;
   const D = grid.maxZ - grid.minZ;
@@ -632,56 +625,6 @@ export function preflightAndFitHumanoidPose(
   const bodyCenterZ = 0.5 * (grid.minZ + grid.maxZ);
   const aspectW = W / H;
   const aspectD = D / H;
-
-  // If explicit landmarkOverrides are supplied (Workshop pin editor / assisted fit), validate overrides & interior support.
-  if (options.landmarkOverrides) {
-    const base = defaultHumanoidLandmarks(H, bodyCenterX, bodyCenterZ);
-    const merged = applyLandmarkOverrides(base, options.landmarkOverrides, bodyCenterX);
-    const allPins = Object.values(merged);
-    if (!allPins.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]))) {
-      return {
-        ok: false,
-        status: "needs-pins",
-        reasonCodes: ["nonfinite_geometry"],
-        warnings: ["Landmark overrides contain non-finite coordinates."],
-        detectedPose: "unknown",
-        needsFineVoxelGrid: false,
-        armAngleDegLeft: null,
-        armAngleDegRight: null,
-      };
-    }
-    const maxSupportDist = 0.14 * H;
-    const unsupported = [merged.pelvis, merged.neck, merged.head, merged.shoulderL, merged.shoulderR, merged.kneeL, merged.kneeR]
-      .filter((p) => !isPointSupportedByGeometry(grid, p, maxSupportDist));
-    if (unsupported.length >= 3) {
-      return {
-        ok: false,
-        status: "needs-pins",
-        reasonCodes: ["unsupported_seed"],
-        warnings: ["Multiple user pins lie outside the character mesh geometry."],
-        detectedPose: "assisted",
-        needsFineVoxelGrid: false,
-        armAngleDegLeft: null,
-        armAngleDegRight: null,
-        landmarks: merged,
-      };
-    }
-    const armAngleDegLeft = (Math.atan2(merged.shoulderL[1] - merged.wristL[1], Math.max(1e-4, merged.wristL[0] - merged.shoulderL[0])) * 180) / Math.PI;
-    const armAngleDegRight = (Math.atan2(merged.shoulderR[1] - merged.wristR[1], Math.max(1e-4, merged.shoulderR[0] - merged.wristR[0])) * 180) / Math.PI;
-    const skeleton = buildFittedSkeletonFromLandmarks(merged, geo.heightMeters, geo.facingYawDeg, "assisted");
-    return {
-      ok: true,
-      status: "pass",
-      reasonCodes: [],
-      warnings,
-      detectedPose: "assisted",
-      needsFineVoxelGrid: false,
-      armAngleDegLeft,
-      armAngleDegRight,
-      landmarks: merged,
-      skeleton,
-    };
-  }
 
   // --- Automatic preflight checks ---
   // 1. Aspect screening
@@ -732,7 +675,6 @@ export function preflightAndFitHumanoidPose(
   let totalLegCheckSlices = 0;
   let minLegGapCells = Infinity;
   let highestSeparatedLegGy = legStartGy;
-  let lowestFusedPelvisGy = -1;
 
   for (let gy = legStartGy; gy <= legEndGy; gy++) {
     const frac = (yOfGy(grid, gy) - grid.minY) / H;
@@ -758,8 +700,6 @@ export function preflightAndFitHumanoidPose(
         legSamplesL.push({ y: yOfGy(grid, gy), cx: bestL.cx, cz: bestL.cz, minX: bestL.minX, maxX: bestL.maxX });
         legSamplesR.push({ y: yOfGy(grid, gy), cx: bestR.cx, cz: bestR.cz, minX: bestR.minX, maxX: bestR.maxX });
       }
-    } else if (frac > 0.34 && lowestFusedPelvisGy === -1 && legCands.length >= 1) {
-      lowestFusedPelvisGy = gy;
     }
   }
 
@@ -769,7 +709,7 @@ export function preflightAndFitHumanoidPose(
     reasonCodes.push(legSepRatio < 0.25 ? "fused_legs" : "missing_leg_branch");
   } else if (legSepRatio < 0.55) {
     reasonCodes.push("fused_legs");
-  } else if (minLegGapCells < 1.0) {
+  } else if (minLegGapCells < 1.0 || (resolution === 96 && minLegGapCells < 1.85)) {
     reasonCodes.push("fused_legs");
   } else if (minLegGapCells < 1.85) {
     needsFineVoxelGrid = true;
@@ -933,8 +873,6 @@ export function preflightAndFitHumanoidPose(
   const armHorizR: Array<{ y: number; cx: number; cz: number; gap: number }> = [];
   let fusedHandThighDetected = false;
   let fusedWeaponDetected = false;
-  let minArmTorsoGapL = Infinity;
-  let minArmTorsoGapR = Infinity;
 
   const armYLoGy = gyForFrac(grid, 0.36);
   const armYHiGy = gyForFrac(grid, 0.78);
@@ -971,7 +909,6 @@ export function preflightAndFitHumanoidPose(
           gap = Math.min(gap, minBlobCellGap(armBlob, other, grid.nz));
         }
       }
-      if (gap < minArmTorsoGapL) minArmTorsoGapL = gap;
       armHorizL.push({ y: wy, cx: armBlob.cx, cz: armBlob.cz, gap });
       armSepSlicesL++;
       if (armSepSlicesL >= 2) hadSeparatedArmAboveL = true;
@@ -991,7 +928,6 @@ export function preflightAndFitHumanoidPose(
           gap = Math.min(gap, minBlobCellGap(armBlob, other, grid.nz));
         }
       }
-      if (gap < minArmTorsoGapR) minArmTorsoGapR = gap;
       armHorizR.push({ y: wy, cx: armBlob.cx, cz: armBlob.cz, gap });
       armSepSlicesR++;
       if (armSepSlicesR >= 2) hadSeparatedArmAboveR = true;
@@ -1089,14 +1025,17 @@ export function preflightAndFitHumanoidPose(
     armAngleDegLeft = (Math.atan2(shoulderL[1] - wristL[1], Math.max(1e-4, wristL[0] - shoulderL[0])) * 180) / Math.PI;
     armAngleDegRight = (Math.atan2(shoulderR[1] - wristR[1], Math.max(1e-4, shoulderR[0] - wristR[0])) * 180) / Math.PI;
 
-    // Check 3D clearance between arm and torso/thigh
-    const worstArmGap = Math.min(minArmTorsoGapL, minArmTorsoGapR);
+    // The shoulder is a shared attachment. Measure clearance below the armpit, where the arm must be independent.
+    const distalGap = (slices: typeof sortedL, wristIndex: number): number =>
+      Math.min(...slices.slice(Math.floor(wristIndex * 0.55), wristIndex + 1).map(slice => slice.gap));
+    const worstArmGap = Math.min(distalGap(sortedL, wrIdxL), distalGap(sortedR, wrIdxR));
     // Check wrist clearance (hands must stay clear of thighs, not glued!)
     const wristGapL = sortedL[wrIdxL]!.gap;
     const wristGapR = sortedR[wrIdxR]!.gap;
     const minWristGap = Math.min(wristGapL, wristGapR);
 
-    if (fusedHandThighDetected || minWristGap < 1.0 || worstArmGap < 1.0) {
+    if (fusedHandThighDetected || minWristGap < 1.0 || worstArmGap < 1.0 ||
+        (resolution === 96 && Math.min(minWristGap, worstArmGap) < 1.85)) {
       reasonCodes.push("fused_arm_torso");
       reasonCodes.push("fused_limb_gap");
     } else if (worstArmGap < 1.85 || minWristGap < 1.85) {
@@ -1157,8 +1096,6 @@ export function preflightAndFitHumanoidPose(
     reasonCodes.push("fused_weapon_or_garment");
   }
 
-  // Also check welded-bridge veto: if analysis-weld (0.0002 H) merged separate pre-weld islands across limb gaps
-  // (detected via nearWeldBridges > 0 when combined with tight gap), flag fused_limb_gap.
   const landmarks: HumanoidLandmarks = {
     head,
     neck,
@@ -1175,7 +1112,10 @@ export function preflightAndFitHumanoidPose(
     ankleR,
   };
 
-  const uniqueReasons = [...new Set(reasonCodes)];
+  const pins = options.landmarkOverrides;
+  const canAssist = pins && detectedPose !== "unknown" &&
+    reasonCodes.every(code => code === "aspect_out_of_band" || code === "asymmetric_limbs");
+  const uniqueReasons = canAssist ? [] : [...new Set(reasonCodes)];
   if (uniqueReasons.length > 0) {
     // Non-humanoid aspect or missing branches => static-preview / needs-pins
     const isNonHumanoidShape =
@@ -1196,7 +1136,7 @@ export function preflightAndFitHumanoidPose(
   }
 
   // Deterministic bounded refinement: ensure bilateral Z consistency & valid non-crossing joint ordering
-  const refined: HumanoidLandmarks = {
+  const autoLandmarks: HumanoidLandmarks = {
     head,
     neck,
     pelvis,
@@ -1211,6 +1151,25 @@ export function preflightAndFitHumanoidPose(
     kneeR: [Math.min(pelvis[0] - 0.03 * H, kneeR[0]), kneeR[1], kneeR[2]],
     ankleR: [Math.min(pelvis[0] - 0.03 * H, ankleR[0]), ankleR[1], ankleR[2]],
   };
+  const refined = canAssist ? applyLandmarkOverrides(autoLandmarks, pins, pelvis[0]) : autoLandmarks;
+
+  if (canAssist) {
+    const supported = Object.values(refined).every(pin =>
+      Array.isArray(pin) && pin.length === 3 && [pin[0], pin[1], pin[2]].every(Number.isFinite) &&
+      isPointSupportedByGeometry(grid, [pin[0], pin[1], pin[2]], 0.10 * H));
+    const ordered = refined.head[1] > refined.neck[1] && refined.neck[1] > refined.pelvis[1] &&
+      refined.kneeL[1] > refined.ankleL[1] && refined.kneeR[1] > refined.ankleR[1] &&
+      refined.shoulderL[0] > refined.shoulderR[0] && refined.wristL[0] > refined.wristR[0] &&
+      refined.kneeL[0] > refined.kneeR[0] && refined.ankleL[0] > refined.ankleR[0];
+    if (!supported || !ordered) {
+      return {
+        ok: false, status: "needs-pins", reasonCodes: ["unsupported_seed"],
+        warnings: [...warnings, "Landmark pins must be finite, ordered, and supported by the body."],
+        detectedPose: "assisted", needsFineVoxelGrid, armAngleDegLeft, armAngleDegRight, landmarks: autoLandmarks,
+      };
+    }
+    detectedPose = "assisted";
+  }
 
   // Sanity check that elbow/knee/wrist/ankle segments have positive length
   if (
@@ -1219,7 +1178,9 @@ export function preflightAndFitHumanoidPose(
     v3Len(v3Sub(refined.elbowR, refined.shoulderR)) < 0.04 * H ||
     v3Len(v3Sub(refined.wristR, refined.elbowR)) < 0.04 * H ||
     v3Len(v3Sub(refined.kneeL, refined.pelvis)) < 0.08 * H ||
-    v3Len(v3Sub(refined.ankleL, refined.kneeL)) < 0.08 * H
+    v3Len(v3Sub(refined.ankleL, refined.kneeL)) < 0.08 * H ||
+    v3Len(v3Sub(refined.kneeR, refined.pelvis)) < 0.08 * H ||
+    v3Len(v3Sub(refined.ankleR, refined.kneeR)) < 0.08 * H
   ) {
     return {
       ok: false,

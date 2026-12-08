@@ -4,14 +4,11 @@ import { get as httpsGet } from "node:https";
 import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 import {
-  composeModel3dPromptForProfile,
   MAX_MODEL3D_FILE_BYTES,
-  MAX_VOXA_PROMPT_CHARS,
   MODEL3D_DRACO_DEFAULT,
   MODEL3D_TARGET_TEXTURE_SIZE,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
-  VOXA_HUMANOID_POSE_PROMPT_VERSION,
   type MediaJobCheckpoint,
   type MediaJobCollectionOptions,
   type MediaJobKind,
@@ -40,6 +37,7 @@ import {
   DEFAULT_VOXA_MODEL,
   formatVoxa3dConcurrencyQueueHint,
   pollVoxaMcpModel3dJob,
+  prepareVoxaHumanoidTextRequest,
   resolveVoxaMode,
   submitVoxaMcpModel3dJob,
 } from "./voxa-mcp.js";
@@ -661,13 +659,10 @@ export function computeModel3dRequestFingerprint(params: {
   if (req.animationInPlace !== undefined) {
     semantic.animationInPlace = req.animationInPlace;
   }
-  if (req.assetProfile !== undefined) {
+  if (params.protocol === "voxa-3d-mcp" && req.mode === "text-to-3d" &&
+      req.assetProfile === "animated-humanoid" && req.poseEncodingVersion !== undefined) {
     semantic.assetProfile = req.assetProfile;
-  }
-  if (req.posePreset !== undefined) {
     semantic.posePreset = req.posePreset;
-  }
-  if (req.poseEncodingVersion !== undefined) {
     semantic.poseEncodingVersion = req.poseEncodingVersion;
   }
   if (req.referenceImage !== undefined) {
@@ -3485,24 +3480,14 @@ export function claimModel3dSubmission(
     rawParsed.mode === "text-to-3d" &&
     effectiveAssetProfile === "animated-humanoid" &&
     !(existing && !existing.model3dResume?.poseEncodingVersion);
-  const composedPrompt = shouldApplyHumanoidPose
-    ? composeModel3dPromptForProfile({
-        prompt: rawParsed.prompt,
-        mode: rawParsed.mode,
-        assetProfile: "animated-humanoid",
-        ...(rawParsed.posePreset ? { posePreset: rawParsed.posePreset } : {}),
-        maxChars: MAX_VOXA_PROMPT_CHARS,
-      })
-    : null;
-  const req: Model3dGenerationRequest = composedPrompt
-    ? {
+  const posePreset = rawParsed.posePreset ?? params.collectionOptions?.posePreset;
+  const req = shouldApplyHumanoidPose
+    ? prepareVoxaHumanoidTextRequest({
         ...rawParsed,
-        prompt: composedPrompt.prompt,
         assetProfile: "animated-humanoid",
-        posePreset: composedPrompt.posePreset ?? rawParsed.posePreset ?? "a-pose",
-        poseEncodingVersion: composedPrompt.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION,
-      }
-    : rawParsed;
+        ...(posePreset ? { posePreset } : {}),
+      })
+    : { ...rawParsed, poseEncodingVersion: undefined };
   const animationInputs = [req.animationPreset, ...(req.animationPresets ?? []),
     ...Object.entries(req.animationActions ?? {}).flat()];
   if (animationInputs.some((value) => typeof value === "string" &&
@@ -3628,7 +3613,9 @@ export async function executeClaimedModel3dSubmission(
       let submitted: Model3dSubmitResult;
       for (let retries = 0; ; retries++) {
         try {
-          submitted = await submitModel3dJob(config, submission, signal);
+          submitted = config.protocol === "voxa-3d-mcp"
+            ? await submitVoxaMcpModel3dJob(config, submission, signal, "claimed")
+            : await submitModel3dJob(config, submission, signal);
           break;
         } catch (error) {
           if (!(error instanceof Model3dProviderError) || !error.waitingForCapacity ||

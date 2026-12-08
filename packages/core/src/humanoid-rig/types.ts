@@ -214,12 +214,15 @@ export interface LocalHumanoidRigBudgets {
   readonly maxTriangles?: number;
   readonly maxPrimitives?: number;
   readonly maxNodes?: number;
+  readonly maxDecodedAccessorBytes?: number;
   readonly maxVoxelResolution?: 64 | 96;
   readonly maxTriangleBoxChecks?: number;
   readonly maxFallbackVertexRatio?: number;
 }
 
 export interface LocalHumanoidRigOptions {
+  /** Raw parent hash when the rig input was derived by static geometry preprocessing. */
+  readonly originalSourceGlbSha256?: string;
   /** Target canonical actor height in meters (default 1.75). */
   readonly targetHeightMeters?: number;
   /** Optional explicit front-facing yaw override in degrees applied before fitting. */
@@ -277,6 +280,7 @@ export interface LocalHumanoidRigMetrics {
   readonly animationClipCount: number;
   readonly animationPackBytes: number;
   readonly maxFootPlantDriftMeters: number;
+  readonly maxCombatWristErrorMeters: number;
 }
 
 export interface LocalHumanoidRigResult {
@@ -286,6 +290,7 @@ export interface LocalHumanoidRigResult {
   readonly diagnosticZh?: string;
   readonly warnings: readonly string[];
   readonly originalSourceGlbSha256: string;
+  readonly rigInputGlbSha256?: string;
   readonly derivedGlbSha256?: string;
   readonly algorithmVersion: string;
   readonly motionPackVersion: string;

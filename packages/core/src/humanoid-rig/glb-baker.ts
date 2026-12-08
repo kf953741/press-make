@@ -22,9 +22,10 @@ import { ALL_EXTENSIONS, EXTTextureWebP } from "@gltf-transform/extensions";
 import { prune, unpartition } from "@gltf-transform/functions";
 import { DRACO_EXTENSION, inspectGlbBufferAsync } from "../glb.js";
 import { MESHOPT_EXTENSIONS } from "../gltf-accessors.js";
+import { CC0_PACK_REFERENCE_HEIGHT } from "./cc0-motion-pack.js";
 import type { AnalyzedActorGeometry } from "./glb-geometry.js";
-import { computeInverseBindMatrix, MAT4_IDENTITY, v3Dist } from "./math.js";
-import { evaluateSkeletonFK, evaluateSkinnedVertex, type BakedAnimationClip } from "./retarget-ik.js";
+import { computeInverseBindMatrix, MAT4_IDENTITY, m4Mul } from "./math.js";
+import { evaluateSkeletonFK, type BakedAnimationClip } from "./retarget-ik.js";
 import {
   CANONICAL_22_JOINTS,
   CANONICAL_COMBAT_CLIP_MAP,
@@ -36,7 +37,6 @@ import {
   type FittedSkeleton,
   type LocalRigReasonCode,
   type Mat4,
-  type Vec3,
 } from "./types.js";
 
 export interface BakeRiggedGlbOutcome {
@@ -73,25 +73,44 @@ export async function bakeAndVerifyRiggedGlb(params: {
   readonly weights0: Float32Array;
   readonly bakedClips: readonly BakedAnimationClip[];
   readonly originalSourceGlbSha256: string;
+  readonly rigInputGlbSha256?: string;
   readonly signal?: AbortSignal;
   readonly cancelFlag?: Int32Array;
 }): Promise<BakeRiggedGlbOutcome> {
-  const { geo, skeleton, joints0, weights0, bakedClips, originalSourceGlbSha256, signal, cancelFlag } = params;
+  const { geo, skeleton, joints0, weights0, bakedClips, originalSourceGlbSha256, rigInputGlbSha256, signal, cancelFlag } = params;
   const warnings: string[] = [];
   const socketMap = buildSocketMap();
 
   checkRigCancelled(signal, cancelFlag);
+  const maxFootDrift = 0.02 * skeleton.heightMeters / CC0_PACK_REFERENCE_HEIGHT;
+  const badPlant = bakedClips.find(clip => !Number.isFinite(clip.maxFootPlantDriftMeters) || clip.maxFootPlantDriftMeters > maxFootDrift);
+  if (badPlant) {
+    return {
+      ok: false, reasonCodes: ["clip_validation_failed"],
+      warnings: [`Clip ${badPlant.name} exceeded its planted ankle tolerance (${badPlant.maxFootPlantDriftMeters.toFixed(4)} m).`],
+      maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
+    };
+  }
+  const maxWristError = 0.01 * skeleton.heightMeters / CC0_PACK_REFERENCE_HEIGHT;
+  const badContact = bakedClips.find(clip => !Number.isFinite(clip.maxCombatWristErrorMeters) || clip.maxCombatWristErrorMeters > maxWristError);
+  if (badContact) {
+    return {
+      ok: false, reasonCodes: ["clip_validation_failed"],
+      warnings: [`Clip ${badContact.name} missed its combat wrist target by ${badContact.maxCombatWristErrorMeters.toFixed(4)} m.`],
+      maxBindPoseErrorMeters: 0, animationPackBytes: 0, socketMap,
+    };
+  }
 
   // 1. Compute exact rest joint world transforms & exact IBMs (`IBM_j = inv(M_j^0) * M_m^0`, with M_m^0 = I)
   const restLocalRots = skeleton.joints.map((j) => j.localRotation);
   const fkRest = evaluateSkeletonFK(skeleton, restLocalRots, skeleton.joints[0]!.localTranslation);
-  const ibms: Mat4[] = [];
+  const restSkinMatrices: Mat4[] = [];
   const ibmFlat = new Float32Array(skeleton.joints.length * 16);
   for (let j = 0; j < skeleton.joints.length; j++) {
     const ibm = computeInverseBindMatrix(fkRest.worldMat[j]!, MAT4_IDENTITY);
-    ibms.push(ibm);
     for (let k = 0; k < 16; k++) {
-      if (!Number.isFinite(ibm[k]!)) {
+      const stored = Math.fround(ibm[k]!);
+      if (!Number.isFinite(stored)) {
         return {
           ok: false,
           reasonCodes: ["bind_pose_error"],
@@ -101,26 +120,43 @@ export async function bakeAndVerifyRiggedGlb(params: {
           socketMap,
         };
       }
-      ibmFlat[j * 16 + k] = ibm[k]!;
+      ibmFlat[j * 16 + k] = stored;
     }
+    restSkinMatrices.push(m4Mul(fkRest.worldMat[j]!, Array.from(ibmFlat.subarray(j * 16, j * 16 + 16)) as unknown as Mat4));
   }
 
-  // 2. Verify bind-pose reconstruction error (`<= 1e-4 * H`) across vertices BEFORE writing GLB!
+  // Check every vertex against the actual float32 inverse bind matrices.
   let maxBindPoseErrorMeters = 0;
-  const checkStep = geo.vertexCount > 25_000 ? Math.floor(geo.vertexCount / 12_000) : 1;
-  for (let v = 0; v < geo.vertexCount; v += checkStep) {
-    const p: Vec3 = [geo.positions[v * 3]!, geo.positions[v * 3 + 1]!, geo.positions[v * 3 + 2]!];
-    const j4: [number, number, number, number] = [
-      joints0[v * 4]!, joints0[v * 4 + 1]!, joints0[v * 4 + 2]!, joints0[v * 4 + 3]!,
-    ];
-    const w4: [number, number, number, number] = [
-      weights0[v * 4]!, weights0[v * 4 + 1]!, weights0[v * 4 + 2]!, weights0[v * 4 + 3]!,
-    ];
-    const skinned = evaluateSkinnedVertex(p, j4, w4, fkRest.worldMat, ibms);
-    const err = v3Dist(p, skinned);
-    if (err > maxBindPoseErrorMeters) maxBindPoseErrorMeters = err;
+  for (let v = 0; v < geo.vertexCount; v++) {
+    if ((v & 8191) === 0) checkRigCancelled(signal, cancelFlag);
+    const x = geo.positions[v * 3]!, y = geo.positions[v * 3 + 1]!, z = geo.positions[v * 3 + 2]!;
+    let sx = 0, sy = 0, sz = 0, sum = 0, seenJoints = 0;
+    for (let k = v * 4; k < v * 4 + 4; k++) {
+      const joint = joints0[k]!;
+      const matrix = restSkinMatrices[joint];
+      const weight = weights0[k]!;
+      if (weight === 0 && matrix) continue;
+      if (!matrix || !Number.isFinite(weight) || weight < 0 || weight > 1 || (seenJoints & (1 << joint))) {
+        return {
+          ok: false, reasonCodes: ["skin_weight_error"], warnings: [`Invalid skin influence at vertex ${v}`],
+          maxBindPoseErrorMeters: Infinity, animationPackBytes: 0, socketMap,
+        };
+      }
+      seenJoints |= 1 << joint;
+      sum += weight;
+      sx += weight * (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]);
+      sy += weight * (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]);
+      sz += weight * (matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]);
+    }
+    if (Math.abs(sum - 1) > 1e-7) {
+      return {
+        ok: false, reasonCodes: ["skin_weight_error"], warnings: [`Weights at vertex ${v} sum to ${sum}`],
+        maxBindPoseErrorMeters: Infinity, animationPackBytes: 0, socketMap,
+      };
+    }
+    maxBindPoseErrorMeters = Math.max(maxBindPoseErrorMeters, Math.hypot(sx - x, sy - y, sz - z));
   }
-  const maxAllowedBindErr = Math.max(1e-4 * skeleton.heightMeters, 1e-4);
+  const maxAllowedBindErr = 1e-4 * skeleton.heightMeters;
   if (!Number.isFinite(maxBindPoseErrorMeters) || maxBindPoseErrorMeters > maxAllowedBindErr) {
     return {
       ok: false,
@@ -305,7 +341,16 @@ export async function bakeAndVerifyRiggedGlb(params: {
   let animationPackBytes = 0;
   for (const baked of bakedClips) {
     checkRigCancelled(signal, cancelFlag);
-    const anim = doc.createAnimation(baked.name);
+    const anim = doc.createAnimation(baked.name).setExtras({
+      pressmakeMotion: {
+        runtimeSlot: baked.runtimeSlot,
+        loop: baked.loop,
+        clampLastFrame: baked.clampLastFrame,
+        inPlace: baked.inPlace,
+        referenceSpeedMps: baked.referenceSpeedMps,
+        ...(baked.markers ? { markers: baked.markers } : {}),
+      },
+    });
     const timeAcc = doc
       .createAccessor(`${baked.name}_times`)
       .setType("SCALAR")
@@ -367,6 +412,7 @@ export async function bakeAndVerifyRiggedGlb(params: {
         algorithmVersion: LOCAL_AUTORIG_ALGORITHM_VERSION,
         motionPackVersion: CC0_MOTION_PACK_VERSION,
         originalSourceGlbSha256,
+        ...(rigInputGlbSha256 ? { rigInputGlbSha256 } : {}),
         landmarkRevision: skeleton.landmarkRevision,
         detectedPose: skeleton.detectedPose,
         clipMap: { ...CANONICAL_COMBAT_CLIP_MAP },
@@ -393,7 +439,10 @@ export async function bakeAndVerifyRiggedGlb(params: {
   const glbBytes = await io.writeBinary(doc);
 
   // 5. Strict post-bake structural + intake verification on the serialized bytes!
-  const report = await inspectGlbBufferAsync(glbBytes, signal ? { signal } : {});
+  const report = await inspectGlbBufferAsync(glbBytes, {
+    strictGeometry: { maxTriangles: geo.triangleCount, maxVertices: Math.max(geo.vertexCount, geo.triangleCount * 3) },
+    ...(signal ? { signal } : {}),
+  });
   if (
     !report.valid ||
     !report.selfContained ||
