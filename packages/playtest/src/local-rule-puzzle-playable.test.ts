@@ -10,7 +10,7 @@ import {
   type PlaytestProfile,
   type ProjectMeta,
 } from "@pressmake/protocol";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import { decodeStandardPngRgba } from "./png.js";
 import {
   HOST_AUDIO_SILENCE_PEAK,
@@ -849,7 +849,10 @@ describe("Local Rule-Puzzle Pilot — Real Zero-Key StudioHost v1 Promotion & Du
     const browser = await chromium.launch({
       headless: true,
       ...(executablePath ? { executablePath } : {}),
-      args: chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
+      args: [
+        ...chromiumPlatformArgs(),
+        ...chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
+      ],
     });
 
     const presetStartScreenshots: Buffer[] = [];
@@ -914,6 +917,7 @@ describe("Local Rule-Puzzle Pilot — Real Zero-Key StudioHost v1 Promotion & Du
           const evidence = v1Res!.evidence!;
 
           const baseProfile = adapter.playtestProfile(created.project);
+          expect(baseProfile.requiresWebGL, diag).toBe(true);
           const effectiveProfile: PlaytestProfile = {
             ...baseProfile,
             ...(evidence.experienceProbe ? { experienceProbe: evidence.experienceProbe } : {}),

@@ -831,4 +831,6 @@ export {
   type PortraitAwareFovResult,
 } from "./portrait-camera.js";
 
+export { isSoftwareWebGlContext } from "./half-float-targets.js";
+
 export * from "./ui-kits/portrait-capture.js";

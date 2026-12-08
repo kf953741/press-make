@@ -231,6 +231,7 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
     expect(builtCss).not.toMatch(/https?:\/\//i);
 
     const profile = adapter.playtestProfile(boxInit.project);
+    expect(profile.requiresWebGL).toBe(true);
     expect(profile.gameplayMode).toBe("generic-interactive");
     expect(profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile"]);
   });
@@ -269,6 +270,7 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
       expect(v1Res?.committed).toBe(true);
       expect(v1Res?.revision?.revision).toBe(1);
       expect(runProfiles).toHaveLength(1);
+      expect(runProfiles[0]?.requiresWebGL).toBe(true);
       expect(runProfiles[0]?.gameplayMode).toBe("generic-interactive");
       expect(runProfiles[0]?.experienceProbe?.metric).toEqual({ name: "gearBStep", equals: 2 });
       expect(runProfiles[0]?.regressionProbes).toHaveLength(1);

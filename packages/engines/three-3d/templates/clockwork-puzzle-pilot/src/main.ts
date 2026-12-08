@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { attachPressMakeSceneProbe } from "@pressmake/three-runtime";
+import { attachPressMakeSceneProbe, isSoftwareWebGlContext } from "@pressmake/three-runtime";
 import {
   createStageDirectEditBridge,
   samplePlaytestSimulationTick,
@@ -257,26 +257,40 @@ function bootClockworkPilot(): void {
   const targetSummary = PRESET.nodes.map((node) => String(node.targetStep)).join("·");
   hudTargetEl.textContent = targetSummary;
 
+  const lowCore =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency <= 2;
+
   let renderer: THREE.WebGLRenderer;
   try {
-    renderer = new THREE.WebGLRenderer({
-      antialias: true,
+    const canvas = document.createElement("canvas");
+    canvas.setAttribute("aria-label", GAME_TITLE);
+    const attrs: THREE.WebGLRendererParameters = {
+      antialias: !lowCore,
       alpha: false,
       powerPreference: "high-performance",
       preserveDrawingBuffer: true,
-    });
+      failIfMajorPerformanceCaveat: false,
+    };
+    const gl2 = canvas.getContext("webgl2", attrs as WebGLContextAttributes) as WebGL2RenderingContext | null;
+    if (!gl2) {
+      throw new Error("WebGL2 context unavailable");
+    }
+    renderer = new THREE.WebGLRenderer({ canvas, context: gl2, ...attrs });
   } catch {
     menuEl.hidden = true;
     unavailableEl.hidden = false;
     return;
   }
 
+  const softwareRasterizer = isSoftwareWebGlContext(renderer.getContext());
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.04;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
+  renderer.setPixelRatio(softwareRasterizer ? 0.5 : Math.min(window.devicePixelRatio || 1, 2));
   rootEl.appendChild(renderer.domElement);
 
   const queryStart = parseQueryStart();
@@ -369,7 +383,8 @@ function bootClockworkPilot(): void {
   const keyLight = new THREE.DirectionalLight("#fff2d6", 2.35);
   keyLight.position.set(5.4, 8.6, 5.2);
   keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(1024, 1024);
+  const shadowMapSize = softwareRasterizer || lowCore ? 512 : 1024;
+  keyLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   keyLight.shadow.camera.near = 1;
   keyLight.shadow.camera.far = 24;
   keyLight.shadow.camera.left = -5;

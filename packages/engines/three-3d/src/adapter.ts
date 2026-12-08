@@ -823,7 +823,9 @@ export class Three3DEngineAdapter implements EngineAdapter {
         { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
       ],
       bootTimeoutMs: 14_000,
-      requiresWebGL: project.skeletonId === "toy-warehouse-night-race",
+      requiresWebGL:
+        project.skeletonId === "toy-warehouse-night-race" ||
+        project.skeletonId === "clockwork-puzzle-pilot",
       requiresPressMakeHook: true,
       allowSmokePromotion: false,
       mandatoryAssertions: [
