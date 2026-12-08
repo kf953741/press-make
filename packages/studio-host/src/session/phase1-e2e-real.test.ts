@@ -752,6 +752,7 @@ function getPointEditWorkbenchBundle(): Promise<string> {
                   stagePatchMs: rpcTimings.stagePatchMs[beforePatch] ?? null,
                   hostAckMs: rpcTimings.hostAckMs[beforeAck] ?? null,
                   remainingInput: composerInput.value,
+                  remainingAttachments: composerAttachmentsRow.querySelectorAll(".composer-att-chip").length,
                   newNotes: notes.slice(beforeNotes),
                   newToasts: toasts.slice(beforeToasts),
                   snapshot: creatorSession.getSnapshot(),
@@ -1792,6 +1793,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
                 stagePatchMs: number | null;
                 hostAckMs: number | null;
                 remainingInput: string;
+                remainingAttachments: number;
                 newNotes: Array<{ role: string; text: string; subtext?: string }>;
                 newToasts: string[];
                 snapshot: { documentRevision: number; lastStageAckRevision: number; activeRuntimeRevision: number };
@@ -1907,6 +1909,14 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         const pickGear1 = await pickWithFrozenFrame(0.33, 0.48);
         expect(pickGear1.entityId).toBe("master-gear");
         expect(pickGear1.appliedRevision).toBe(0);
+        const compoundPrompt = "make this bigger smaller";
+        expect(await submitPointEditPrompt(compoundPrompt)).toMatchObject({
+          remainingInput: compoundPrompt,
+          remainingAttachments: 1,
+          hostDispatchMs: null,
+          stagePatchMs: null,
+          snapshot: { documentRevision: 0 },
+        });
         await waitTwoFrames(); // Let tick advance naturally while user types!
         const colorRes = await submitPointEditPrompt("把这个改成红色");
         expect(colorRes.remainingInput).toBe("");
@@ -2009,6 +2019,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         const docRevBeforeStale = (await host1.getCreatorSessionState(req)).documentRevision;
         const staleSubmit = await submitPointEditPrompt("把这个改成金色");
         expect(staleSubmit.remainingInput).toBe("把这个改成金色");
+        expect(staleSubmit.remainingAttachments).toBe(1);
         expect(staleSubmit.newToasts.some((t) => t.includes("重新点选"))).toBe(true);
         expect((await host1.getCreatorSessionState(req)).documentRevision).toBe(docRevBeforeStale);
         await page.evaluate(() => {
@@ -2108,7 +2119,10 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
           const picked = await pickWithFrozenFrame(0.33, 0.48);
           expect(picked.entityId).toBe("master-gear");
           const out = await submitPointEditPrompt(benchPrompts[i % benchPrompts.length]!);
-          expect(out.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新")), `iter ${i}`).toBe(true);
+          expect(
+            out.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新")),
+            "Iteration " + i + " · " + [...out.newToasts, ...out.newNotes.map((note) => note.text)].join(" | "),
+          ).toBe(true);
           totalSubmitLatenciesMs.push(out.totalMs);
           if (out.nlResolveMs !== null) nlResolveLatenciesMs.push(out.nlResolveMs);
           if (out.hostDispatchMs !== null) hostDispatchLatenciesMs.push(out.hostDispatchMs);

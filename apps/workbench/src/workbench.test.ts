@@ -4503,6 +4503,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     let docRev = 0;
     let appliedRev = 0;
     let stageTick = 120;
+    let gearTwoX = 0.62;
     let entityColors: Record<string, string> = { "gear-1": "#d4a24c", "gear-2": "#94a3b8" };
     let bridgePort: MessagePort | undefined;
 
@@ -4523,7 +4524,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         sceneId: "workshop",
         label: "二号齿轮",
         kind: "mechanism",
-        screenBounds: { x: 0.62, y: 0.35, w: 0.16, h: 0.22 },
+        screenBounds: { x: gearTwoX, y: 0.35, w: 0.16, h: 0.22 },
         editableProps: [
           { key: "color", label: "颜色", group: "material" as const, type: "color" as const, defaultValue: "#94a3b8", applyPolicy: "live" as const },
         ],
@@ -4809,6 +4810,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         expect(picked?.objectId).toBe("gear-2");
         const stableObjectRef = { sceneId: "workshop", objectId: "gear-2", kind: "mechanism", label: "二号齿轮", screenBounds: picked!.screenBounds };
         const verifiedEntityBinding = buildVerifiedPointEditEntityBinding({
+          hit: picked,
           stableObjectRef,
           projectSessionId: currentPreview.projectSessionId,
           preview: currentPreview,
@@ -4862,6 +4864,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         dispatchEditCommand.mockClear();
         const frame2 = await bridge.readPointEditFrame();
         const binding2 = buildVerifiedPointEditEntityBinding({
+          hit: await bridge.pick(point.x, point.y, frame2!),
           stableObjectRef,
           projectSessionId: currentPreview.projectSessionId,
           preview: currentPreview,
@@ -4895,16 +4898,35 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
             verifiedEntityBinding: binding2,
           }),
         ).toEqual({ ok: true });
-        currentPreview = { ...currentPreview, isPrebuiltSample: true };
+        const committedPreview = currentPreview;
+        const committedProject = state.project.snapshot!;
+        for (const change of [
+          () => { currentPreview = { ...committedPreview, isPrebuiltSample: true }; },
+          () => { currentPreview = { ...committedPreview, isDraft: true, candidateId: "candidate-1" }; },
+          () => { currentPreview = { ...committedPreview, revision: 2 }; },
+          () => { state.project.snapshot = { ...committedProject, projectSessionId: "new-project-session" }; },
+        ]) {
+          change();
+          dom.composerInput!.value = "把这个改成蓝色";
+          await turns.handleComposerSubmit();
+          expect(dispatchEditCommand).not.toHaveBeenCalled();
+          expect(submitAgentTurn).not.toHaveBeenCalled();
+          expect(dom.composerInput!.value).toBe("把这个改成蓝色");
+          expect(dom.composerAttachmentsRow!.classList.contains("hidden")).toBe(false);
+          currentPreview = committedPreview;
+          state.project.snapshot = committedProject;
+        }
+
+        // 4. Queued turn stays on full Agent flow (never bypasses queue into local fast path)
+        busy = true;
+        gearTwoX = 0.4;
         dom.composerInput!.value = "把这个改成蓝色";
         await turns.handleComposerSubmit();
         expect(dispatchEditCommand).not.toHaveBeenCalled();
         expect(submitAgentTurn).not.toHaveBeenCalled();
         expect(dom.composerInput!.value).toBe("把这个改成蓝色");
-        currentPreview = { ...currentPreview, isPrebuiltSample: false };
-
-        // 4. Queued turn stays on full Agent flow (never bypasses queue into local fast path)
-        busy = true;
+        expect(dom.composerAttachmentsRow!.classList.contains("hidden")).toBe(false);
+        gearTwoX = 0.62;
         dom.composerInput!.value = "把这个改成蓝色";
         await turns.handleComposerSubmit();
         expect(dispatchEditCommand).not.toHaveBeenCalled();

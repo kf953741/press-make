@@ -27,6 +27,14 @@ export interface CreatorSessionClientOptions {
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
 }
 
+type EditDispatchCheck = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+type EditDispatchGate = EditDispatchCheck & { readonly recheck?: () => EditDispatchCheck };
+type LiveStageConfirmation = {
+  readonly stageAck: StagePatchAck | null;
+  readonly confirmed: boolean;
+  readonly reason?: string;
+};
+
 export interface ClientDispatchEditOptions {
   readonly target: EditCommandTarget;
   readonly patch: Record<string, EditPatchValue>;
@@ -37,10 +45,7 @@ export interface ClientDispatchEditOptions {
   readonly operationId?: string;
   readonly expectedDocumentRevision?: number;
   readonly projectSessionEpoch?: number;
-  readonly beforeDispatch?: () =>
-    | { readonly ok: true }
-    | { readonly ok: false; readonly reason: string }
-    | Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>;
+  readonly beforeDispatch?: () => EditDispatchGate | Promise<EditDispatchGate>;
 }
 
 export interface ClientDispatchEditOutcome {
@@ -85,7 +90,7 @@ export function isMatchingStageAck(
     readonly normalizedPatch: Record<string, EditPatchValue>;
   },
 ): ack is StagePatchAck {
-  if (!ack || !ack.ok) return false;
+  if (!ack || !ack.ok || ack.error) return false;
   if (ack.operationId !== expected.operationId) return false;
   if (ack.appliedRevision !== expected.documentRevision) return false;
   if (ack.applyPolicy !== expected.applyPolicy) return false;
@@ -413,14 +418,19 @@ export class CreatorSessionClient {
     target: EditCommandTarget,
     normalizedPatch: Record<string, EditPatchValue>,
     meta: { documentRevision: number; operationId: string; applyPolicy: EditCommandApplyPolicy },
-  ): Promise<{ readonly stageAck: StagePatchAck | null; readonly confirmed: boolean; readonly reason?: string }> {
+    mountGeneration: number | undefined,
+  ): Promise<LiveStageConfirmation> {
+    if (mountGeneration !== this.opts.stage.getMountGeneration?.()) {
+      return { stageAck: null, confirmed: false, reason: "STAGE_REMOUNTED" };
+    }
     if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
         this.opts.stage.isCandidatePreview?.() || this.opts.stage.getBridgeMode() !== "connected") {
       return { stageAck: null, confirmed: false, reason: "STAGE_NOT_CONNECTED" };
     }
-    const mountGeneration = this.opts.stage.getMountGeneration?.();
     const isStillMounted = () =>
       this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
+      this.snapshot?.documentRevision === meta.documentRevision &&
+      this.opts.canEdit?.() !== false &&
       !this.opts.stage.isCandidatePreview?.() &&
       this.opts.stage.getBridgeMode() === "connected" &&
       mountGeneration === this.opts.stage.getMountGeneration?.();
@@ -450,6 +460,7 @@ export class CreatorSessionClient {
           : target.entityId;
       const res = await this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, meta);
       if (res) {
+        if (!res.ok) return { stageAck: null, confirmed: false, reason: res.error ?? "STAGE_PATCH_REJECTED" };
         stageAck = res.ack;
       } else if (target.kind === "camera" && isStillMounted()) {
         // Fallback for legacy templates exposing camera tuning parameters via pm:bridge:tune
@@ -507,7 +518,7 @@ export class CreatorSessionClient {
         this.lastSyncError = null;
       }
       this.setSnapshot(acked.snapshot);
-      if (!acked.accepted) {
+      if (acked.accepted !== true) {
         return {
           stageAck: null,
           confirmed: false,
@@ -603,6 +614,7 @@ export class CreatorSessionClient {
           expectedDocumentRevision: sessionSnap.documentRevision, target, patch, applyPolicy: "live", source: "stage_direct" },
       });
       if (!current() || accepted.result.status !== "accepted" ||
+          accepted.result.operationId !== operationId ||
           accepted.result.documentRevision !== sessionSnap.documentRevision || !accepted.result.normalizedPatch) return false;
       const normalized = accepted.result.normalizedPatch;
       const meta = { operationId, documentRevision: sessionSnap.documentRevision, applyPolicy: accepted.result.applyPolicy };
@@ -610,6 +622,7 @@ export class CreatorSessionClient {
       const response = entityId
         ? await this.opts.stage.bridge.patchObject(entityId, normalized, meta)
         : await this.opts.stage.bridge.tune(normalized as Record<string, number | boolean>, meta);
+      if (response && "ok" in response && response.ok !== true) return false;
       const ack = response?.ack;
       if (
         !current() ||
@@ -667,6 +680,7 @@ export class CreatorSessionClient {
       }
       const apply = this.opts.desktop.applyArtRecipe;
       if (!apply) return { ok: false, reason: "当前环境未接入视觉家族编辑" };
+      const mountGeneration = this.opts.stage.getMountGeneration?.();
       const response = await apply({
         projectId: project.project.projectId,
         projectSessionId: project.projectSessionId,
@@ -674,7 +688,7 @@ export class CreatorSessionClient {
         expectedDocumentRevision: clicked.documentRevision,
         recipeId,
       });
-      return this.finishEdit(project, clicked, { kind: "material", entityId: response.entityId }, response);
+      return this.finishEdit(project, clicked, { kind: "material", entityId: response.entityId }, response, mountGeneration);
     });
   }
 
@@ -709,26 +723,30 @@ export class CreatorSessionClient {
       ) {
         return { ok: false, reason: "Project session changed" };
       }
+      // The asynchronous stage pick hands back a synchronous guard so a
+      // remount or invalidated target cannot slip between the pick and IPC.
+      const rechecked = gate.recheck?.();
+      if (rechecked && !rechecked.ok) return { ok: false, reason: rechecked.reason };
     }
 
-    const sendWithRev = async (snap: CreatorSessionSnapshot) =>
-      this.opts.desktop.dispatchEditCommand!({
-        projectId: projectSnap.project.projectId,
-        projectSessionId: projectSnap.projectSessionId,
-        command: {
-          operationId: options.operationId ?? makeOpId(options.source),
-          projectSessionEpoch: options.projectSessionEpoch ?? snap.projectSessionEpoch,
-          expectedDocumentRevision: options.expectedDocumentRevision ?? snap.documentRevision,
-          target: options.target,
-          patch: options.patch,
-          applyPolicy: options.applyPolicy ?? "live",
-          ...(options.coalesceKey ? { coalesceKey: options.coalesceKey } : {}),
-          source: options.source,
-          ...(options.label ? { label: options.label } : {}),
-        },
-      });
-
-    return this.finishEdit(projectSnap, current, options.target, await sendWithRev(current));
+    const mountGeneration = this.opts.stage.getMountGeneration?.();
+    const command: EditCommand = {
+      operationId: options.operationId ?? makeOpId(options.source),
+      projectSessionEpoch: options.projectSessionEpoch ?? current.projectSessionEpoch,
+      expectedDocumentRevision: options.expectedDocumentRevision ?? current.documentRevision,
+      target: options.target,
+      patch: options.patch,
+      applyPolicy: options.applyPolicy ?? "live",
+      ...(options.coalesceKey ? { coalesceKey: options.coalesceKey } : {}),
+      source: options.source,
+      ...(options.label ? { label: options.label } : {}),
+    };
+    const response = await this.opts.desktop.dispatchEditCommand!({
+      projectId: projectSnap.project.projectId,
+      projectSessionId: projectSnap.projectSessionId,
+      command,
+    });
+    return this.finishEdit(projectSnap, current, options.target, response, mountGeneration, command.operationId);
   }
 
   private async finishEdit(
@@ -736,19 +754,20 @@ export class CreatorSessionClient {
     current: CreatorSessionSnapshot,
     target: EditCommandTarget | undefined,
     response: DispatchEditCommandResponse,
+    mountGeneration: number | undefined,
+    expectedOperationId?: string,
   ): Promise<ClientDispatchEditOutcome> {
-    if (!this.isCurrent(projectSnap, current.projectSessionEpoch) ||
-        response.snapshot.projectId !== projectSnap.project.projectId ||
+    if (response.snapshot.projectId !== projectSnap.project.projectId ||
         response.snapshot.projectSessionId !== projectSnap.projectSessionId ||
         response.snapshot.projectSessionEpoch !== current.projectSessionEpoch) {
       return { ok: false, reason: "Project session changed" };
     }
-    if (this.snapshot && this.snapshot.documentRevision > response.snapshot.documentRevision) {
-      return { ok: false, reason: "A newer document revision is already loaded" };
+    const sameEpoch = this.isCurrent(projectSnap, current.projectSessionEpoch);
+    if (sameEpoch) {
+      this.setSnapshot(response.snapshot);
     }
-    this.setSnapshot(response.snapshot);
 
-    if (response.result.status !== "accepted" || !response.result.normalizedPatch || !target) {
+    if (response.result.status !== "accepted") {
       return {
         ok: false,
         result: response.result,
@@ -757,9 +776,19 @@ export class CreatorSessionClient {
       };
     }
 
-    const ackOutcome = this.opts.canEdit?.() === false
-      ? { stageAck: null, confirmed: false, reason: "READ_ONLY_MODE" }
-      : await this.applyToLiveStageAndAck(
+    let ackOutcome: LiveStageConfirmation;
+    if (!sameEpoch) {
+      ackOutcome = { stageAck: null, confirmed: false, reason: "PROJECT_SESSION_CHANGED" };
+    } else if (!response.result.normalizedPatch || !target) {
+      ackOutcome = { stageAck: null, confirmed: false, reason: "STAGE_PATCH_UNAVAILABLE" };
+    } else if ((expectedOperationId !== undefined && response.result.operationId !== expectedOperationId) ||
+               this.snapshot?.documentRevision !== response.result.documentRevision) {
+      ackOutcome = { stageAck: null, confirmed: false, reason: "STALE_EDIT_RESPONSE" };
+    } else if (this.opts.canEdit?.() === false) {
+      ackOutcome = { stageAck: null, confirmed: false, reason: "READ_ONLY_MODE" };
+    } else {
+      try {
+        ackOutcome = await this.applyToLiveStageAndAck(
           projectSnap,
           response.snapshot,
           target,
@@ -769,17 +798,23 @@ export class CreatorSessionClient {
             operationId: response.result.operationId,
             applyPolicy: response.result.applyPolicy,
           },
+          mountGeneration,
         );
-
-    if (!this.isCurrent(projectSnap, current.projectSessionEpoch)) {
-      return { ok: false, reason: "Project session changed" };
+      } catch (err) {
+        // Host acceptance already represents a persisted edit.
+        ackOutcome = { stageAck: null, confirmed: false, reason: err instanceof Error ? err.message : String(err) };
+      }
     }
+    const confirmed = ackOutcome.confirmed &&
+      this.isCurrent(projectSnap, current.projectSessionEpoch) &&
+      this.snapshot?.documentRevision === response.result.documentRevision &&
+      mountGeneration === this.opts.stage.getMountGeneration?.();
     return {
       ok: true,
       result: response.result,
-      snapshot: this.snapshot ?? response.snapshot,
-      stageAck: ackOutcome.confirmed ? ackOutcome.stageAck : null,
-      stageAckConfirmed: ackOutcome.confirmed,
+      snapshot: confirmed && this.snapshot ? this.snapshot : response.snapshot,
+      stageAck: confirmed ? ackOutcome.stageAck : null,
+      stageAckConfirmed: confirmed,
       ...(ackOutcome.reason ? { stageAckReason: ackOutcome.reason } : {}),
     };
   }
@@ -825,13 +860,14 @@ export class CreatorSessionClient {
       return { ok: false, reason: "Nothing to undo" };
     }
     const current = this.snapshot;
+    const mountGeneration = this.opts.stage.getMountGeneration?.();
     const response = await this.opts.desktop.undoEditCommand({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
       projectSessionEpoch: current.projectSessionEpoch,
       ...(expectedOperationId ? { expectedOperationId } : {}),
     });
-    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response);
+    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response, mountGeneration);
   }
 
   redo(): Promise<ClientDispatchEditOutcome> {
@@ -847,12 +883,13 @@ export class CreatorSessionClient {
       return { ok: false, reason: "Nothing to redo" };
     }
     const current = this.snapshot;
+    const mountGeneration = this.opts.stage.getMountGeneration?.();
     const response = await this.opts.desktop.redoEditCommand({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
       projectSessionEpoch: current.projectSessionEpoch,
     });
-    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response);
+    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response, mountGeneration);
   }
 
   async resolveAndDispatchNaturalLanguage(

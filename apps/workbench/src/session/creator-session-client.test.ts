@@ -374,9 +374,12 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       | "missing_stage_ack"
       | "forged_op"
       | "wrong_entity"
+      | "wrong_revision"
       | "wrong_value"
       | "wrong_policy"
+      | "contradictory_stage_status"
       | "host_mismatch"
+      | "remount_during_dispatch"
       | "remount_during_patch"
       | "remount_during_host_ack" = "ok";
 
@@ -390,6 +393,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
           canUndo: true,
           undoCount: currentSnap.undoCount + 1,
         });
+        if (ackMode === "remount_during_dispatch") mountGeneration += 1;
         return {
           result: {
             status: "accepted",
@@ -453,7 +457,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
           mountGeneration += 1;
         }
         return {
-          ok: true,
+          ok: ackMode !== "contradictory_stage_status",
           objectId: entityId,
           appliedKeys: Object.keys(patch),
           rejectedKeys: [],
@@ -463,7 +467,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
           ack: {
             ok: true,
             operationId: ackMode === "forged_op" ? "forged-op" : meta.operationId,
-            appliedRevision: meta.documentRevision,
+            appliedRevision: ackMode === "wrong_revision" ? meta.documentRevision + 1 : meta.documentRevision,
             entityId: ackMode === "wrong_entity" ? "other-entity" : entityId,
             appliedProps: ackMode === "wrong_value" ? { color: "#000000" } : patch,
             applyPolicy: ackMode === "wrong_policy" ? ("next_restart" as const) : meta.applyPolicy,
@@ -530,7 +534,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     expect(desktop.ackStageRevision).not.toHaveBeenCalled();
 
     // 3. Forged operationId / wrong entity / wrong value / wrong policy => NOT confirmed, Host ackStageRevision NOT called
-    for (const badMode of ["forged_op", "wrong_entity", "wrong_value", "wrong_policy"] as const) {
+    for (const badMode of ["forged_op", "wrong_entity", "wrong_revision", "wrong_value", "wrong_policy", "contradictory_stage_status"] as const) {
       (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
       ackMode = badMode;
       const res = await client.dispatchEdit({
@@ -581,6 +585,18 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     expect(remountAckRes.stageAckConfirmed).toBe(false);
     expect(remountAckRes.stageAck).toBeNull();
     expect(remountAckRes.stageAckReason).toBe("STAGE_REMOUNTED");
+
+    ackMode = "remount_during_dispatch";
+    patchObject.mockClear();
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    const remountBeforePatch = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#cbd5e1" },
+      source: "chat",
+    });
+    expect(remountBeforePatch).toMatchObject({ ok: true, stageAckConfirmed: false, stageAckReason: "STAGE_REMOUNTED" });
+    expect(patchObject).not.toHaveBeenCalled();
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
 
     // 7. beforeDispatch failure inside mutation chain aborts with ZERO writes!
     (desktop.dispatchEditCommand as ReturnType<typeof vi.fn>).mockClear();
