@@ -30,6 +30,13 @@ import {
   type RuntimeEditablePropSpec,
   type RuntimeEditablePropValue,
 } from "@pressmake/three-runtime/editable-props";
+import {
+  applyStarterHudTheme,
+  resolveStarterCraftQuality,
+  resolveStarterHudStyle,
+} from "@pressmake/three-runtime/craft";
+import { coerceBoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
+import artRecipeData from "./art-recipe.json";
 import configData from "./config.json";
 import editableDocData from "./editable-document.json";
 import designConstraintsData from "../design-constraints.json";
@@ -257,6 +264,27 @@ function bootClockworkPilot(): void {
   const targetSummary = PRESET.nodes.map((node) => String(node.targetStep)).join("·");
   hudTargetEl.textContent = targetSummary;
 
+  // Resolve bound ArtRecipe (saved live choice in editable-document takes precedence over scaffold art-recipe.json).
+  const embeddedDoc = readInitialEditableDocument();
+  const scaffoldArtRecipe =
+    coerceBoundArtRecipe(artRecipeData) ?? coerceBoundArtRecipe("tactile-clockwork-diorama")!;
+  const persistedArtRecipeId =
+    typeof embeddedDoc?.artRecipeId === "string" ? embeddedDoc.artRecipeId.trim() : "";
+  const activeArtRecipe =
+    persistedArtRecipeId && persistedArtRecipeId !== scaffoldArtRecipe.family
+      ? (coerceBoundArtRecipe(persistedArtRecipeId) ?? scaffoldArtRecipe)
+      : scaffoldArtRecipe;
+  const hudStyle = resolveStarterHudStyle(activeArtRecipe);
+  applyStarterHudTheme(shellEl, hudStyle);
+  applyStarterHudTheme(document.documentElement, hudStyle);
+  const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeColorMeta) themeColorMeta.content = hudStyle.pageBackgroundHex;
+
+  const osReducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
   const lowCore =
     typeof navigator !== "undefined" &&
     typeof navigator.hardwareConcurrency === "number" &&
@@ -285,8 +313,9 @@ function bootClockworkPilot(): void {
   }
 
   const softwareRasterizer = isSoftwareWebGlContext(renderer.getContext());
+  const craftQuality = resolveStarterCraftQuality(renderer);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.04;
+  renderer.toneMappingExposure = activeArtRecipe.lightingRig.exposure;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
@@ -317,6 +346,8 @@ function bootClockworkPilot(): void {
     allowUndoRecovery: Boolean(configData.values.allowUndoRecovery ?? true),
     reducedMotion: Boolean(configData.values.reducedMotion ?? false),
   };
+  const isReducedMotion = () => tuning.reducedMotion || osReducedMotion;
+  shellEl.setAttribute("data-reduced-motion", String(isReducedMotion()));
 
   // --- Audio Context Tap (real WebAudio AnalyserNode + zero-asset Craft Audio Synth) ---
   const CLOCKWORK_SYNTH_VOLUME = 0.62;
@@ -370,20 +401,29 @@ function bootClockworkPilot(): void {
     };
   };
 
-  // --- Scene, Lighting & Clockwork Craft Suite ---
+  // --- Scene, Lighting & Clockwork Craft Suite (bound to activeArtRecipe) ---
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color("#dce6f0");
+  scene.background = new THREE.Color(activeArtRecipe.palette.skyZenith);
 
   const width = Math.max(320, rootEl.clientWidth || window.innerWidth || 1280);
   const height = Math.max(240, rootEl.clientHeight || window.innerHeight || 720);
-  const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 120);
+  const camera = new THREE.PerspectiveCamera(
+    activeArtRecipe.cameraComposition.opening.fov,
+    width / height,
+    0.1,
+    120,
+  );
   renderer.setSize(width, height, false);
 
-  const hemiLight = new THREE.HemisphereLight("#edf4fb", "#7a6652", 0.96);
+  const rig = activeArtRecipe.lightingRig;
+  const hemiLight = new THREE.HemisphereLight(rig.hemiSkyColor, rig.hemiGroundColor, rig.hemiIntensity);
   scene.add(hemiLight);
 
-  const keyLight = new THREE.DirectionalLight("#fff2d6", 2.35);
-  keyLight.position.set(5.4, 8.6, 5.2);
+  const keyLight = new THREE.DirectionalLight(rig.sunColor, rig.sunIntensity);
+  const sunDir = new THREE.Vector3(rig.sunDirection[0], rig.sunDirection[1], rig.sunDirection[2]);
+  if (sunDir.lengthSq() > 1e-4) sunDir.normalize();
+  else sunDir.set(0.55, 0.76, 0.34).normalize();
+  keyLight.position.copy(sunDir).multiplyScalar(11);
   keyLight.castShadow = true;
   const shadowMapSize = softwareRasterizer || lowCore ? 512 : 1024;
   keyLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
@@ -396,20 +436,24 @@ function bootClockworkPilot(): void {
   keyLight.shadow.bias = -0.0005;
   scene.add(keyLight);
 
-  const rimLight = new THREE.PointLight("#ffd699", 1.15, 16);
+  const rimHex =
+    activeArtRecipe.family === "atmospheric-twilight-noir"
+      ? activeArtRecipe.palette.primary
+      : activeArtRecipe.palette.highlightWarmth;
+  const rimLight = new THREE.PointLight(rimHex, 1.15, 16);
   rimLight.position.set(-4.2, 3.8, -3.5);
   scene.add(rimLight);
 
   const session = createRuntimeSession({ projectSessionEpoch: 1 });
   const craftSuite = createClockworkPuzzleCraftSuite({
     scene,
-    recipe: "tactile-clockwork-diorama",
-    quality: "balanced",
+    recipe: activeArtRecipe,
+    quality: craftQuality,
     seed: currentSeed,
     initialShot: "opening",
     viewport: { width, height },
     session,
-    reducedMotion: tuning.reducedMotion,
+    reducedMotion: isReducedMotion(),
     audioContextFactory,
   });
   craftSuite.cameraStager.setAnchor({ position: [0, 0.48, 0.05], subjectRadius: 2.35 });
@@ -431,7 +475,7 @@ function bootClockworkPilot(): void {
       schemaVersion: 1,
       projectId: `clockwork-pilot-${PRESET.presetId}`,
       seed,
-      artRecipeId: "tactile-clockwork-diorama",
+      artRecipeId: activeArtRecipe.family,
       cameraEntityId: "main-camera",
       paramValues: {
         detentSteps: PRESET.detentSteps,
@@ -792,7 +836,6 @@ function bootClockworkPilot(): void {
   }
 
   // --- Editable Entity Registry (hydrated from embedded `#pm-editable-document` or `src/editable-document.json`) ---
-  const embeddedDoc = readInitialEditableDocument();
   const baseEditableDoc =
     embeddedDoc && Array.isArray(embeddedDoc.entities) && embeddedDoc.entities.length > 0
       ? embeddedDoc
@@ -979,7 +1022,7 @@ function bootClockworkPilot(): void {
     const projections = projectMechanism3DTransforms(PRESET.nodes, mech, tuning.hintGlowEnabled);
     const byId = new Map(projections.map((p) => [p.nodeId, p]));
 
-    const blend = immediateSnap || tuning.reducedMotion ? 1 : Math.min(1, animDt * 18);
+    const blend = immediateSnap || isReducedMotion() ? 1 : Math.min(1, animDt * 18);
 
     for (const node of PRESET.nodes) {
       const rig = gearRigs.get(node.id);
@@ -1201,7 +1244,9 @@ function bootClockworkPilot(): void {
     }
     if (typeof rawPatch.reducedMotion === "boolean") {
       tuning.reducedMotion = rawPatch.reducedMotion;
-      craftSuite.setReducedMotion(rawPatch.reducedMotion);
+      const reduced = isReducedMotion();
+      craftSuite.setReducedMotion(reduced);
+      shellEl.setAttribute("data-reduced-motion", String(reduced));
     }
     if (Object.keys(sessionPatch).length > 0) {
       session.applyEditCommand({
@@ -1622,7 +1667,7 @@ function bootClockworkPilot(): void {
     scene,
     camera,
     sunLight: keyLight,
-    look: "tactile-clockwork-diorama",
+    look: activeArtRecipe.family,
     getHeroObject: () => heroAssembly,
   });
 
@@ -1673,6 +1718,16 @@ function bootClockworkPilot(): void {
     audioAnalyser = null;
     ownedAudioCtx = null;
     craftSuite.dispose();
+    deskMat.dispose();
+    caseMaterial.dispose();
+    trimBrassMaterial.dispose();
+    feltBedMat.dispose();
+    shaftMat.dispose();
+    for (const rigItem of gearRigs.values()) {
+      rigItem.brassMaterial.dispose();
+      rigItem.haloMaterial.dispose();
+      rigItem.pointerMaterial.dispose();
+    }
     gearGeoLarge.dispose();
     gearGeoMid.dispose();
     lockGeo.dispose();

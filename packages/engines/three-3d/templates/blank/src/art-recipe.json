@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 1,
+  "id": "kinetic-arcade-coastal",
+  "family": "kinetic-arcade-coastal",
+  "displayName": "明快动感街机 (Kinetic Arcade Coastal)",
+  "lookSpec": {
+    "schemaVersion": 1,
+    "presetId": "stylized-cel",
+    "iblPreset": "alpine-day",
+    "worldTheme": "cartoon-circuit",
+    "lighting": "daylight",
+    "setting": "land",
+    "postProcess": {
+      "bloom": true,
+      "grade": "warm-anime"
+    },
+    "outlines": "hero-and-landmarks",
+    "wetReflections": "ibl-only",
+    "directorBrief": "Kinetic Arcade Coastal family: crisp stylized-cel daylight, luminous colored shadows, readable bold silhouettes, low-3/4 responsive action camera with drift/boost feedback."
+  },
+  "palette": {
+    "primary": "#2563eb",
+    "secondary": "#ff5a5f",
+    "accent": "#ffb703",
+    "surfaceBase": "#f4efe6",
+    "shadowTint": "#425180",
+    "highlightWarmth": "#fff5da",
+    "skyZenith": "#3b82f6",
+    "skyHorizon": "#c5dff4",
+    "fogColor": "#c5dff4",
+    "hudInk": "#111827",
+    "hudSurface": "#ffffff"
+  },
+  "materialRules": {
+    "shadingModel": "stylized-cel",
+    "baseRoughnessRange": [0.35, 0.72],
+    "baseMetalnessRange": [0.05, 0.25],
+    "outlines": "hero-and-landmarks",
+    "wetReflections": "ibl-only",
+    "textureScale": 1,
+    "surfaceSignature": "3-step stylized cel ramp with luminous indigo-tinted shadows and crisp smooth inverted-hull hero outlines."
+  },
+  "lightingRig": {
+    "lighting": "daylight",
+    "iblPreset": "alpine-day",
+    "sunDirection": [0.48, 0.62, -0.62],
+    "sunColor": "#fff5da",
+    "sunIntensity": 2.65,
+    "hemiSkyColor": "#d9eeff",
+    "hemiGroundColor": "#637294",
+    "hemiIntensity": 0.92,
+    "shadowTint": "#425180",
+    "fogColor": "#c5dff4",
+    "fogDensity": 0.00042,
+    "fogWarmColor": "#d8eaf9",
+    "fogCoolColor": "#95bfe4",
+    "iblIntensity": 1,
+    "exposure": 0.98,
+    "bloom": true,
+    "useSkyDome": true
+  },
+  "cameraComposition": {
+    "opening": {
+      "shotRole": "opening",
+      "fov": 54,
+      "distance": 7.4,
+      "height": 3,
+      "pitchDeg": 16,
+      "yawOffsetDeg": 22,
+      "portraitPullback": 2.2,
+      "compositionRule": "Hero-flattering 3/4 establishing vista anchoring the first apex landmark on the horizon."
+    },
+    "coreAction": {
+      "shotRole": "core_action",
+      "fov": 60,
+      "distance": 5.8,
+      "height": 2.4,
+      "pitchDeg": 12,
+      "yawOffsetDeg": 0,
+      "portraitPullback": 2,
+      "compositionRule": "Responsive low-3/4 chase rig with lateral drift swing and +8deg surge FOV kick."
+    },
+    "climax": {
+      "shotRole": "climax",
+      "fov": 68,
+      "distance": 5.2,
+      "height": 2.1,
+      "pitchDeg": 10,
+      "yawOffsetDeg": -14,
+      "portraitPullback": 1.8,
+      "compositionRule": "Dynamic finish-gate sweep framing celebration ribbon spray and clean podium silhouette."
+    }
+  },
+  "hudTypography": {
+    "displayFont": "'Space Grotesk', 'PingFang SC', sans-serif",
+    "bodyFont": "'Inter', 'PingFang SC', sans-serif",
+    "numericFont": "'JetBrains Mono', monospace",
+    "frameStyle": "arcade-bezel",
+    "cornerRadiusPx": 10,
+    "highContrastMinRatio": 7.5
+  },
+  "shapeLanguage": {
+    "silhouetteStyle": "Chunky aerodynamic wedges, expressive bold arcs, and crisp horizon sightlines",
+    "bevelProfile": "sculpted-wedge",
+    "proportionScale": "heroic-stylized",
+    "detailDensity": "balanced",
+    "primaryMotifs": [
+      "racing-chevrons",
+      "banded-kerbs",
+      "sweeping-arches",
+      "luminous-cel-smoke"
+    ]
+  },
+  "motionAndAudioCues": {
+    "primaryImpulseCurve": "snappy-arcade",
+    "secondaryMotionLagSec": 0.09,
+    "audioPalette": "Bright pitch-tracked motor hum, pitched drift scrub, crisp dual-harmonic boost snap",
+    "impactSoundSignature": "Punchy elastic bumper thump with quick recovery sweep",
+    "ambientBed": "Breezy sunlit open-air wind rush scaled to forward velocity"
+  },
+  "assetFamilyConstraints": {
+    "scaleUnitMeters": 1,
+    "maxForegroundBoxRatio": 0.25,
+    "allowedAssetRoles": [
+      "hero-actor",
+      "rival-actor",
+      "track-surface",
+      "boost-pad",
+      "landmark-arch"
+    ],
+    "heroSilhouetteRatioRange": [0.16, 0.36],
+    "recommendedArtKit": ["hdri/alpine-day.hdr"],
+    "forbiddenArtKits": ["models/city_kit.glb"],
+    "materialCohesionRule": "Maintain saturated focal actors against slightly cooler, higher-value ground surfaces for instant corner readability."
+  }
+}

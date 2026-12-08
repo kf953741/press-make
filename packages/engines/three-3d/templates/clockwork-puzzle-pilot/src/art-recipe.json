@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 1,
+  "id": "tactile-clockwork-diorama",
+  "family": "tactile-clockwork-diorama",
+  "displayName": "精致微缩机关盒 (Tactile Clockwork Diorama)",
+  "lookSpec": {
+    "schemaVersion": 1,
+    "presetId": "standard-pbr",
+    "iblPreset": "alpine-day",
+    "worldTheme": "daylight-general",
+    "lighting": "daylight",
+    "setting": "land",
+    "artMedium": "diorama",
+    "postProcess": {
+      "bloom": true,
+      "grade": "aces-clean"
+    },
+    "outlines": "none",
+    "wetReflections": "ibl-only",
+    "directorBrief": "Tactile Clockwork Diorama family: crisp miniature brass-and-walnut PBR lighting, unobstructed 3/4 cutaway puzzle framing, mechanical escapement audio/motion feedback."
+  },
+  "palette": {
+    "primary": "#c69749",
+    "secondary": "#4a3525",
+    "accent": "#2a9d8f",
+    "surfaceBase": "#e9e2d4",
+    "shadowTint": "#4a516c",
+    "highlightWarmth": "#fff4e0",
+    "skyZenith": "#dce6f0",
+    "skyHorizon": "#e6edf4",
+    "fogColor": "#dce6f0",
+    "hudInk": "#1f1b18",
+    "hudSurface": "#f6f0e4"
+  },
+  "materialRules": {
+    "shadingModel": "miniature-lacquer",
+    "baseRoughnessRange": [0.22, 0.65],
+    "baseMetalnessRange": [0.15, 0.85],
+    "outlines": "none",
+    "wetReflections": "ibl-only",
+    "textureScale": 1.5,
+    "surfaceSignature": "Brushed warm brass gears paired with satin walnut casing and crisp enamel state indicators for zero-ambiguity state reading."
+  },
+  "lightingRig": {
+    "lighting": "daylight",
+    "iblPreset": "alpine-day",
+    "sunDirection": [0.55, 0.76, 0.34],
+    "sunColor": "#fff4e0",
+    "sunIntensity": 2.4,
+    "hemiSkyColor": "#e4eef8",
+    "hemiGroundColor": "#78695e",
+    "hemiIntensity": 0.84,
+    "shadowTint": "#4a516c",
+    "fogColor": "#dce6f0",
+    "fogDensity": 0.00035,
+    "fogWarmColor": "#e6edf4",
+    "fogCoolColor": "#c0d2e6",
+    "iblIntensity": 0.92,
+    "exposure": 1,
+    "bloom": true,
+    "useSkyDome": false
+  },
+  "cameraComposition": {
+    "opening": {
+      "shotRole": "opening",
+      "fov": 36,
+      "distance": 8.6,
+      "height": 6.2,
+      "pitchDeg": 36,
+      "yawOffsetDeg": 35,
+      "portraitPullback": 2.4,
+      "compositionRule": "Elevated 3/4 miniature box overview revealing all coupled mechanisms and target chime latch."
+    },
+    "coreAction": {
+      "shotRole": "core_action",
+      "fov": 34,
+      "distance": 7.4,
+      "height": 5.8,
+      "pitchDeg": 40,
+      "yawOffsetDeg": 18,
+      "portraitPullback": 2.2,
+      "compositionRule": "High-legibility tabletop puzzle framing with zero wall occlusion and crisp click-target spacing."
+    },
+    "climax": {
+      "shotRole": "climax",
+      "fov": 32,
+      "distance": 6.2,
+      "height": 4.1,
+      "pitchDeg": 28,
+      "yawOffsetDeg": 0,
+      "portraitPullback": 1.8,
+      "compositionRule": "Focused brass vault reveal framing synchronized gear cascade and illuminated unlock chime."
+    }
+  },
+  "hudTypography": {
+    "displayFont": "'Cormorant Garamond', 'Songti SC', serif",
+    "bodyFont": "'IBM Plex Sans', 'PingFang SC', sans-serif",
+    "numericFont": "'IBM Plex Mono', monospace",
+    "frameStyle": "brass-plaque",
+    "cornerRadiusPx": 6,
+    "highContrastMinRatio": 7.2
+  },
+  "shapeLanguage": {
+    "silhouetteStyle": "Precision interlocking cogs, beveled hardwood frames, and clear mechanical pointers",
+    "bevelProfile": "precision-machined",
+    "proportionScale": "miniature-diorama",
+    "detailDensity": "intricate",
+    "primaryMotifs": [
+      "brass-cog-teeth",
+      "dovetail-box-frame",
+      "enamel-dial-ticks",
+      "cutaway-cross-section"
+    ]
+  },
+  "motionAndAudioCues": {
+    "primaryImpulseCurve": "escapement-step",
+    "secondaryMotionLagSec": 0.05,
+    "audioPalette": "Crisp brass detent click, synchronized gear whirr, clear jam clack, warm music-box chime chord",
+    "impactSoundSignature": "Tight metallic click-stop with distinct dissonance on jammed state",
+    "ambientBed": "Soft horology workbench tick cadence"
+  },
+  "assetFamilyConstraints": {
+    "scaleUnitMeters": 0.25,
+    "maxForegroundBoxRatio": 0.2,
+    "allowedAssetRoles": [
+      "gear-node",
+      "switch-lever",
+      "relay-arm",
+      "diorama-case",
+      "chime-goal"
+    ],
+    "heroSilhouetteRatioRange": [0.3, 0.72],
+    "recommendedArtKit": ["hdri/alpine-day.hdr"],
+    "forbiddenArtKits": [
+      "models/coastal_kit.glb",
+      "models/city_kit.glb",
+      "models/hero_coupe.glb"
+    ],
+    "materialCohesionRule": "Interactive brass/enamel elements pop with high specular clarity against matte walnut housing."
+  }
+}

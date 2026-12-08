@@ -58,3 +58,24 @@ export {
   type CraftJuicePreset,
   type CraftOscillatorNodeLike,
 } from "./juice-synth.js";
+
+export {
+  applyStarterFocusMaterialTuning,
+  applyStarterHudTheme,
+  computeWcagContrastRatio,
+  createStarterCameraStager,
+  createStarterCraftStageMaterials,
+  createStarterEventAudio,
+  ensureWcagContrastColor,
+  resolveStarterAudioCue,
+  resolveStarterCraftQuality,
+  resolveStarterHudStyle,
+  type StarterAudioEventKind,
+  type StarterAudioTelemetry,
+  type StarterCraftStageMaterialsHandle,
+  type StarterCraftStageMaterialsOptions,
+  type StarterEventAudioHandle,
+  type StarterEventAudioOptions,
+  type StarterHudContrastReport,
+  type StarterHudStyleProjection,
+} from "./starter-presentation.js";

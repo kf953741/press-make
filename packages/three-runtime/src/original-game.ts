@@ -24,8 +24,26 @@ import {
 } from "./game-shell.js";
 import { computeVisibleObjectBounds } from "./manifest-model-loader.js";
 export { computeVisibleObjectBounds };
-import { coerceBoundArtRecipe, resolveShellOptionsFromArtRecipe, type BoundThreeLookSpecInput } from "./look-spec-adapter.js";
-import { createLiveArtRecipe, LIVE_ART_RECIPE_OBJECT_ID } from "./live-art-recipe.js";
+import {
+  coerceBoundArtRecipe,
+  resolveShellOptionsFromArtRecipe,
+  type BoundArtRecipe,
+  type BoundArtRecipeFamilyId,
+  type BoundThreeLookSpecInput,
+} from "./look-spec-adapter.js";
+import { bindSceneLiveArtRecipe, LIVE_ART_RECIPE_OBJECT_ID, type LiveArtRecipeBinding } from "./live-art-recipe.js";
+import type { CraftCameraStagerHandle } from "./craft/camera-staging.js";
+import type { CraftObjectFinishHandle } from "./craft/procedural-materials.js";
+import {
+  applyStarterFocusMaterialTuning,
+  applyStarterHudTheme,
+  createStarterCameraStager,
+  createStarterEventAudio,
+  resolveStarterCraftQuality,
+  resolveStarterHudStyle,
+  type StarterAudioEventKind,
+  type StarterEventAudioHandle,
+} from "./craft/starter-presentation.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
 import type {
   RuntimeInputActionFrameEvent,
@@ -240,6 +258,7 @@ export interface OriginalThreeGameContext<
   readonly rng: () => number;
   readonly tuning: Readonly<TConfig>;
   readonly audioContext: AudioContext | null;
+  readonly artRecipe: BoundArtRecipe | null;
   getTuning(): TConfig;
   setTuning(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
   setFocalObject(hero: THREE.Object3D | null, opts?: { readonly occluders?: readonly THREE.Object3D[] }): void;
@@ -249,6 +268,12 @@ export interface OriginalThreeGameContext<
   pushEvent(event: string): void;
   isTouchActionActive(actionId: string): boolean;
   unlockAudio(): AudioContext | null;
+  setMuted(muted: boolean): void;
+  isMuted(): boolean;
+  triggerAudioEvent(
+    eventKind: StarterAudioEventKind | string,
+    opts?: { readonly intensity?: number; readonly pitchScale?: number },
+  ): boolean;
   start(): void;
   pause(): void;
   resume(): void;
@@ -261,6 +286,16 @@ export interface OriginalThreeGameOptions<
 > {
   readonly container?: HTMLElement | null;
   readonly lookSpec?: BoundThreeLookSpecInput | null;
+  /** Optional static `src/art-recipe.json` runtime binding driving default HUD styling, focus material tuning, safe-frame camera, and event audio. */
+  readonly artRecipe?: BoundArtRecipe | BoundArtRecipeFamilyId | Record<string, unknown> | null;
+  /** Optional configured external audio tracks (starter procedural synth yields to any configured track). */
+  readonly configuredAudioTracks?:
+    | readonly string[]
+    | ReadonlySet<string>
+    | Readonly<Record<string, string | boolean | null | undefined>>
+    | null;
+  /** Opt-in/out for built-in starter procedural event audio (auto-enabled when `artRecipe` is supplied and `audioTelemetry` is absent). */
+  readonly starterAudio?: boolean | { readonly enabled?: boolean; readonly masterVolume?: number };
   readonly config?: OriginalGameConfigInput<TConfig> | null;
   readonly title: string;
   readonly subtitle?: string;
@@ -374,6 +409,7 @@ export interface OriginalThreeGameHandle<
   readonly sceneId: string;
   readonly tick: number;
   readonly rng: () => number;
+  readonly artRecipe: BoundArtRecipe | null;
   readonly context: OriginalThreeGameContext<TConfig>;
   start(): void;
   pause(): void;
@@ -397,6 +433,12 @@ export interface OriginalThreeGameHandle<
   getAppliedRevision(): number;
   isTouchActionActive(actionId: string): boolean;
   unlockAudio(): AudioContext | null;
+  setMuted(muted: boolean): void;
+  isMuted(): boolean;
+  triggerAudioEvent(
+    eventKind: StarterAudioEventKind | string,
+    opts?: { readonly intensity?: number; readonly pitchScale?: number },
+  ): boolean;
   getSnapshot(): OriginalGameSnapshot;
   getProjectionObjects(): OriginalGameProjectionObject[];
   pickAtNormalized(normX: number, normY: number): OriginalGameProjectionObject | null;
@@ -440,14 +482,18 @@ const HUD_CSS = `
   z-index: 20;
   pointer-events: none;
   overflow: hidden;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
-  color: #f8fafc;
+  font-family: var(--pm-hud-font-body, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif);
+  color: var(--pm-hud-ink, #f8fafc);
   box-sizing: border-box;
   user-select: none;
   -webkit-user-select: none;
 }
 .pm-orig-hud *, .pm-orig-hud *::before, .pm-orig-hud *::after {
   box-sizing: border-box;
+}
+.pm-orig-hud button:focus-visible {
+  outline: 2px solid var(--pm-hud-focus, #38bdf8);
+  outline-offset: 2px;
 }
 .pm-orig-menu, .pm-orig-outcome {
   position: absolute;
@@ -467,36 +513,46 @@ const HUD_CSS = `
   width: min(360px, 100%);
   max-width: 100%;
   padding: 16px 20px;
-  border-radius: 16px;
-  background: rgba(11, 18, 34, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--pm-hud-radius-card, 16px);
+  background: var(--pm-hud-surface-elevated, rgba(11, 18, 34, 0.72));
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.16));
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--pm-hud-shadow, 0 12px 32px rgba(0, 0, 0, 0.28));
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
 }
+.pm-orig-hud[data-pm-hud-frame="brass-plaque"] .pm-orig-card {
+  border-top: 3px solid var(--pm-hud-cta-bg, #c69749);
+}
+.pm-orig-hud[data-pm-hud-frame="arcade-bezel"] .pm-orig-card {
+  border-width: 2px;
+}
+.pm-orig-hud[data-pm-hud-frame="noir-hairline"] .pm-orig-card {
+  border-top: 2px solid var(--pm-hud-cta-bg, #38bdf8);
+}
 .pm-orig-title {
   margin: 0;
+  font-family: var(--pm-hud-font-display, inherit);
   font-size: 20px;
   font-weight: 700;
   line-height: 1.25;
-  color: #f8fafc;
+  color: var(--pm-hud-ink, #f8fafc);
 }
 .pm-orig-subtitle {
   margin: 0;
   font-size: 13px;
   line-height: 1.4;
-  color: rgba(241, 245, 249, 0.88);
+  color: var(--pm-hud-ink-muted, rgba(241, 245, 249, 0.88));
 }
 .pm-orig-hint {
   margin: 0;
   font-size: 12px;
   line-height: 1.35;
-  color: rgba(203, 213, 225, 0.88);
+  color: var(--pm-hud-ink-muted, rgba(203, 213, 225, 0.88));
 }
 .pm-orig-hint-mobile { display: none; }
 @media (max-width: 768px), (pointer: coarse) {
@@ -509,16 +565,16 @@ const HUD_CSS = `
   min-width: 148px;
   min-height: 46px;
   padding: 11px 24px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  border-radius: 999px;
-  background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
-  color: #ffffff;
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.24));
+  border-radius: var(--pm-hud-radius-pill, 999px);
+  background: linear-gradient(135deg, var(--pm-hud-cta-bg, #38bdf8) 0%, var(--pm-hud-cta-bg-end, #2563eb) 100%);
+  color: var(--pm-hud-cta-ink, #ffffff);
   font-size: 15px;
   font-weight: 700;
   line-height: 1.2;
   cursor: pointer;
   touch-action: manipulation;
-  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.36);
+  box-shadow: var(--pm-hud-shadow, 0 6px 18px rgba(37, 99, 235, 0.36));
 }
 .pm-orig-btn-primary:active { transform: scale(0.97); }
 .pm-orig-topbar {
@@ -530,27 +586,58 @@ const HUD_CSS = `
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: max(12px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) 0 max(12px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
   pointer-events: none;
 }
 .pm-orig-status {
   pointer-events: none;
+  flex: 0 1 auto;
+  min-width: 0;
   min-height: 36px;
-  max-width: calc(100% - 92px);
+  max-width: calc(100% - 136px);
   padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(11, 18, 34, 0.68);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--pm-hud-radius-pill, 999px);
+  background: var(--pm-hud-surface, rgba(11, 18, 34, 0.68));
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.14));
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  color: #f8fafc;
+  color: var(--pm-hud-ink, #f8fafc);
   font-size: 13px;
   font-weight: 600;
   line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
   word-break: break-word;
 }
-.pm-orig-topbar-spacer { flex: 1 1 auto; }
+.pm-orig-topbar-spacer { flex: 1 1 auto; min-width: 4px; }
+.pm-orig-btn-mute {
+  appearance: none;
+  pointer-events: auto;
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--pm-hud-radius-pill, 999px);
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.22));
+  background: var(--pm-hud-surface, rgba(15, 23, 42, 0.78));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: var(--pm-hud-ink, #f8fafc);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pm-orig-btn-mute[aria-pressed="true"] {
+  background: var(--pm-hud-danger-bg, rgba(127, 29, 29, 0.94));
+  border-color: var(--pm-hud-danger-border, rgba(239, 68, 68, 0.85));
+  color: var(--pm-hud-danger-ink, #fee2e2);
+}
 .pm-orig-btn-restart {
   appearance: none;
   pointer-events: auto;
@@ -558,12 +645,12 @@ const HUD_CSS = `
   min-width: 60px;
   min-height: 44px;
   padding: 10px 16px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(15, 23, 42, 0.78);
+  border-radius: var(--pm-hud-radius-pill, 999px);
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.22));
+  background: var(--pm-hud-surface, rgba(15, 23, 42, 0.78));
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  color: #f8fafc;
+  color: var(--pm-hud-ink, #f8fafc);
   font-size: 14px;
   font-weight: 600;
   line-height: 1.2;
@@ -601,12 +688,12 @@ const HUD_CSS = `
   min-height: 48px;
   max-width: 100%;
   padding: 10px 16px;
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(15, 23, 42, 0.78);
+  border-radius: var(--pm-hud-radius-control, 14px);
+  border: 1px solid var(--pm-hud-border, rgba(255, 255, 255, 0.24));
+  background: var(--pm-hud-surface, rgba(15, 23, 42, 0.78));
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  color: #f8fafc;
+  color: var(--pm-hud-ink, #f8fafc);
   font-size: 14px;
   font-weight: 700;
   line-height: 1.2;
@@ -615,12 +702,23 @@ const HUD_CSS = `
   white-space: nowrap;
 }
 .pm-orig-touch-btn[data-accent="true"] {
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.92), rgba(37, 99, 235, 0.92));
-  border-color: rgba(186, 230, 253, 0.55);
+  background: linear-gradient(135deg, var(--pm-hud-cta-bg, rgba(56, 189, 248, 0.92)), var(--pm-hud-cta-bg-end, rgba(37, 99, 235, 0.92)));
+  color: var(--pm-hud-cta-ink, #ffffff);
+  border-color: var(--pm-hud-border, rgba(186, 230, 253, 0.55));
 }
 .pm-orig-touch-btn[data-active="true"] {
   transform: scale(0.95);
-  filter: brightness(1.18);
+  filter: brightness(1.12);
+}
+.pm-orig-hud[data-reduced-motion="true"] .pm-orig-btn-primary:active,
+.pm-orig-hud[data-reduced-motion="true"] .pm-orig-touch-btn[data-active="true"] {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pm-orig-btn-primary:active,
+  .pm-orig-touch-btn[data-active="true"] {
+    transform: none;
+  }
 }
 `;
 
@@ -882,7 +980,13 @@ export function createOriginalThreeGame<
   const sceneId = parseUrlSceneId(search, options.defaultSceneId ?? "main");
   const initialDoc =
     options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
+  const scaffoldRecipe = coerceBoundArtRecipe(options.artRecipe);
   const persistedRecipe = initialDoc?.artRecipeId ? coerceBoundArtRecipe(initialDoc.artRecipeId) : null;
+  const baseArtRecipe: BoundArtRecipe | null =
+    persistedRecipe && (!scaffoldRecipe || persistedRecipe.family !== scaffoldRecipe.family)
+      ? persistedRecipe
+      : (scaffoldRecipe ?? persistedRecipe);
+  let activeArtRecipe: BoundArtRecipe | null = baseArtRecipe;
   if (initialDoc && (initialDoc.artRecipeId !== undefined || initialDoc.assetSlots?.length)) {
     options.runtimeSession?.hydratePersistedPresentation(initialDoc);
   }
@@ -898,13 +1002,79 @@ export function createOriginalThreeGame<
   const container = options.shellOptions?.container === undefined
     ? options.container ?? null
     : options.shellOptions.container;
+  // Priority: saved live recipe (editableDocument.artRecipeId) > explicit shellOptions > look-spec.json > scaffold art-recipe.json.
+  const scaffoldWorldDefaults =
+    scaffoldRecipe && options.lookSpec == null
+      ? resolveShellOptionsFromArtRecipe(scaffoldRecipe)
+      : {};
   const shell = createThreeGameShell({
+    ...scaffoldWorldDefaults,
     ...(options.lookSpec !== undefined ? { lookSpec: options.lookSpec } : {}),
     ...(options.shellOptions ?? {}),
     ...(persistedRecipe ? resolveShellOptionsFromArtRecipe(persistedRecipe) : {}),
     container,
     auditOriginalGeometry: true,
   });
+
+  const starterCraftQuality = resolveStarterCraftQuality(shell.renderer);
+  const hasExplicitCamera = Boolean(
+    options.shellOptions?.camera ||
+    options.shellOptions?.cameraPosition ||
+    options.shellOptions?.cameraLookAt,
+  );
+  const readViewportDims = (): { width: number; height: number } => ({
+    width:
+      Math.max(
+        1,
+        options.shellOptions?.width ||
+        container?.clientWidth ||
+        shell.domElement?.clientWidth ||
+        (typeof window !== "undefined" ? window.innerWidth : 1280) ||
+        1280,
+      ),
+    height:
+      Math.max(
+        1,
+        options.shellOptions?.height ||
+        container?.clientHeight ||
+        shell.domElement?.clientHeight ||
+        (typeof window !== "undefined" ? window.innerHeight : 720) ||
+        720,
+      ),
+  });
+  const prefersReducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    Boolean(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const effectiveReducedMotion = () => Boolean(tuningValues.reducedMotion) || prefersReducedMotion;
+  const starterCameraStager: CraftCameraStagerHandle | null =
+    activeArtRecipe && !hasExplicitCamera
+      ? createStarterCameraStager(activeArtRecipe, {
+          initialShot: "opening",
+          viewport: readViewportDims(),
+          reducedMotion: effectiveReducedMotion(),
+        })
+      : null;
+  let cameraOwnedByStarter = Boolean(starterCameraStager);
+  let hasAppliedStarterCamera = false;
+  const lastStarterCamPos = new THREE.Vector3();
+  let currentFocalObject: THREE.Object3D | null = null;
+  let focalCraftFinish: CraftObjectFinishHandle | null = null;
+
+  const syncStarterCamera = (dt = 0): void => {
+    if (!starterCameraStager || !cameraOwnedByStarter) return;
+    if (hasAppliedStarterCamera && shell.camera.position.distanceToSquared(lastStarterCamPos) > 1e-3) {
+      cameraOwnedByStarter = false;
+      return;
+    }
+    const pose = dt > 0 ? starterCameraStager.step(dt) : starterCameraStager.evaluatePose();
+    starterCameraStager.applyToCamera(shell.camera, pose);
+    lastStarterCamPos.copy(shell.camera.position);
+    hasAppliedStarterCamera = true;
+  };
+  if (cameraOwnedByStarter) {
+    syncStarterCamera(0);
+  }
 
   let phase: OriginalGamePhase = "menu";
   let tick = 0;
@@ -925,7 +1095,30 @@ export function createOriginalThreeGame<
   const cameraEntityId = options.cameraEntityId?.trim() || "main-camera";
   const autoExposeEditableProps = options.autoExposeObjectEditableProps !== false;
   const exposeCameraEntity = options.exposeCameraEntity !== false;
-  let liveArtRecipe: ReturnType<typeof createLiveArtRecipe> | null = null;
+  let liveArtRecipe: LiveArtRecipeBinding | null = null;
+
+  const starterAudioEnabled =
+    typeof options.starterAudio === "boolean"
+      ? options.starterAudio
+      : typeof options.starterAudio === "object" && options.starterAudio !== null
+        ? options.starterAudio.enabled !== false
+        : Boolean(activeArtRecipe) && typeof options.audioTelemetry !== "function";
+  const starterAudio: StarterEventAudioHandle | null = starterAudioEnabled
+    ? createStarterEventAudio({
+        recipe: activeArtRecipe,
+        seed,
+        ...(typeof options.starterAudio === "object" && options.starterAudio?.masterVolume !== undefined
+          ? { masterVolume: options.starterAudio.masterVolume }
+          : {}),
+        ...(options.configuredAudioTracks !== undefined
+          ? { configuredTracks: options.configuredAudioTracks }
+          : {}),
+      })
+    : null;
+  let starterMuted = false;
+  let firstActionAudioFired = false;
+  let terminalAudioFired = false;
+  let unsubRuntimeSessionEffects: (() => void) | undefined;
 
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
@@ -942,6 +1135,13 @@ export function createOriginalThreeGame<
     if (active === currentlyActive) return;
     if (active) {
       activeTouchActions.add(actionId);
+      if (starterAudio) {
+        const played = starterAudio.triggerEvent(actionId);
+        if (!played && !firstActionAudioFired) {
+          starterAudio.triggerEvent("first_action");
+        }
+        firstActionAudioFired = true;
+      }
     } else {
       activeTouchActions.delete(actionId);
     }
@@ -991,7 +1191,9 @@ export function createOriginalThreeGame<
         }
       }
     }
-    if (audioContext && audioContext.state === "suspended" && typeof audioContext.resume === "function") {
+    if (starterAudio && audioContext) {
+      starterAudio.unlock(audioContext);
+    } else if (audioContext && audioContext.state === "suspended" && typeof audioContext.resume === "function") {
       try {
         void Promise.resolve(audioContext.resume()).catch(() => {});
       } catch {
@@ -1004,6 +1206,29 @@ export function createOriginalThreeGame<
       options.onAudioUnlock?.(audioContext ?? undefined);
     }
     return audioContext;
+  };
+
+  const setMuted = (nextMuted: boolean): void => {
+    if (disposed) return;
+    starterMuted = Boolean(nextMuted);
+    starterAudio?.setMuted(starterMuted);
+    if (muteBtnEl) {
+      muteBtnEl.setAttribute("aria-pressed", String(starterMuted));
+      muteBtnEl.textContent = starterMuted ? "×" : "♪";
+    }
+  };
+
+  const isMuted = (): boolean => (starterAudio ? starterAudio.isMuted() : starterMuted);
+
+  const triggerAudioEvent = (
+    eventKind: StarterAudioEventKind | string,
+    opts?: { readonly intensity?: number; readonly pitchScale?: number },
+  ): boolean => {
+    if (disposed || !starterAudio) return false;
+    if (eventKind === "first_action" || eventKind === "action") {
+      firstActionAudioFired = true;
+    }
+    return starterAudio.triggerEvent(eventKind, opts);
   };
 
   const attachAudioGestureListeners = (): void => {
@@ -1074,9 +1299,51 @@ export function createOriginalThreeGame<
           if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
         }
       }
+      if (changedKeys.includes("reducedMotion")) {
+        const reduced = effectiveReducedMotion();
+        shell.setReducedMotion(reduced);
+        starterCameraStager?.setReducedMotion(reduced);
+        if (hudRoot) hudRoot.setAttribute("data-reduced-motion", String(reduced));
+      }
       options.onTuningChange?.(getTuning(), changedKeys);
     }
     return getTuning();
+  };
+
+  const focalBoundsBox = new THREE.Box3();
+  const focalBoundsSphere = new THREE.Sphere();
+  const setFocalObject = (
+    hero: THREE.Object3D | null,
+    focalOpts?: { readonly occluders?: readonly THREE.Object3D[] },
+  ): void => {
+    focalCraftFinish?.dispose();
+    focalCraftFinish = null;
+    currentFocalObject = hero;
+    shell.setFocalObject(hero, focalOpts);
+    if (hero && activeArtRecipe) {
+      focalCraftFinish = applyStarterFocusMaterialTuning(hero, activeArtRecipe, {
+        scene: shell.scene,
+        quality: starterCraftQuality,
+        seed,
+      });
+    }
+    if (hero && starterCameraStager && cameraOwnedByStarter) {
+      if (hasAppliedStarterCamera && shell.camera.position.distanceToSquared(lastStarterCamPos) > 1e-3) {
+        cameraOwnedByStarter = false;
+      } else {
+        computeVisibleObjectBounds(hero, focalBoundsBox);
+        if (!focalBoundsBox.isEmpty()) {
+          focalBoundsBox.getBoundingSphere(focalBoundsSphere);
+          if (Number.isFinite(focalBoundsSphere.radius) && focalBoundsSphere.radius > 0) {
+            starterCameraStager.setAnchor({
+              position: [focalBoundsSphere.center.x, focalBoundsSphere.center.y, focalBoundsSphere.center.z],
+              subjectRadius: Math.max(0.55, Math.min(3.2, focalBoundsSphere.radius)),
+            });
+            syncStarterCamera(0);
+          }
+        }
+      }
+    }
   };
 
   // --- Floating Responsive HUD Overlay ---
@@ -1085,10 +1352,17 @@ export function createOriginalThreeGame<
   let menuEl: HTMLDivElement | null = null;
   let topBarEl: HTMLDivElement | null = null;
   let statusEl: HTMLDivElement | null = null;
+  let muteBtnEl: HTMLButtonElement | null = null;
   let outcomeEl: HTMLDivElement | null = null;
   let outcomeTitleEl: HTMLHeadingElement | null = null;
   let outcomeSummaryEl: HTMLParagraphElement | null = null;
   let touchBarEl: HTMLDivElement | null = null;
+
+  const syncStarterHudTheme = (): void => {
+    if (!hudRoot || !activeArtRecipe) return;
+    applyStarterHudTheme(hudRoot, resolveStarterHudStyle(activeArtRecipe));
+    hudRoot.setAttribute("data-reduced-motion", String(effectiveReducedMotion()));
+  };
 
   let customUiSurfaceRoot: HTMLElement | null = null;
   const syncHudDom = (): void => {
@@ -1183,6 +1457,7 @@ export function createOriginalThreeGame<
     hudRoot.style.inset = "0";
     hudRoot.style.pointerEvents = "none";
     hudRoot.style.overflow = "hidden";
+    syncStarterHudTheme();
 
     // 1. Menu Overlay (non-intrusive bottom card, zero dark scrim blocking the focal 3D scene)
     menuEl = doc.createElement("div");
@@ -1251,6 +1526,28 @@ export function createOriginalThreeGame<
     const spacer = doc.createElement("div");
     spacer.className = "pm-orig-topbar-spacer";
     topBarEl.appendChild(spacer);
+
+    if (starterAudio) {
+      const muteBtn = doc.createElement("button");
+      muteBtn.id = "btn-mute";
+      muteBtn.type = "button";
+      muteBtn.className = "pm-orig-btn-mute";
+      muteBtn.setAttribute("data-pm-control", "mute");
+      muteBtn.setAttribute("aria-label", "静音切换");
+      muteBtn.setAttribute("aria-pressed", String(starterMuted));
+      muteBtn.textContent = starterMuted ? "×" : "♪";
+      muteBtn.style.minWidth = "44px";
+      muteBtn.style.minHeight = "44px";
+      const onMuteClick = () => {
+        unlockAudio();
+        setMuted(!isMuted());
+        muteBtn.blur?.();
+      };
+      muteBtn.addEventListener("click", onMuteClick);
+      domCleanups.push(() => muteBtn.removeEventListener("click", onMuteClick));
+      topBarEl.appendChild(muteBtn);
+      muteBtnEl = muteBtn;
+    }
 
     const hudRestartBtn = doc.createElement("button");
     hudRestartBtn.id = "btn-hud-restart";
@@ -1392,6 +1689,7 @@ export function createOriginalThreeGame<
       menuEl = null;
       topBarEl = null;
       statusEl = null;
+      muteBtnEl = null;
       outcomeEl = null;
       outcomeTitleEl = null;
       outcomeSummaryEl = null;
@@ -1404,6 +1702,18 @@ export function createOriginalThreeGame<
       const onResize = () => {
         syncHudDom();
         if (touchBarEl?.hidden) releaseAllTouchActions();
+        if (starterCameraStager && cameraOwnedByStarter) {
+          const dims = readViewportDims();
+          starterCameraStager.setViewport(dims.width, dims.height);
+          syncStarterCamera(0);
+        }
+      };
+      const onKeyMute = (ev: KeyboardEvent) => {
+        if (!starterAudio || ev.repeat || ev.code !== "KeyM") return;
+        const target = ev.target as { tagName?: string } | null;
+        if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
+        unlockAudio();
+        setMuted(!isMuted());
       };
       const onVisibilityChange = () => {
         if (doc.hidden) releaseAllTouchActions();
@@ -1419,12 +1729,14 @@ export function createOriginalThreeGame<
       window.addEventListener("resize", onResize);
       window.addEventListener("pointerup", onPointerRelease);
       window.addEventListener("pointercancel", onPointerRelease);
+      if (starterAudio) window.addEventListener("keydown", onKeyMute);
       doc.addEventListener?.("visibilitychange", onVisibilityChange);
       domCleanups.push(() => {
         window.removeEventListener("blur", onBlur);
         window.removeEventListener("resize", onResize);
         window.removeEventListener("pointerup", onPointerRelease);
         window.removeEventListener("pointercancel", onPointerRelease);
+        if (starterAudio) window.removeEventListener("keydown", onKeyMute);
         doc.removeEventListener?.("visibilitychange", onVisibilityChange);
       });
     }
@@ -1649,6 +1961,7 @@ export function createOriginalThreeGame<
       if (matchedEntry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) {
         liveArtRecipe.apply(clean.artRecipeId);
       } else if (isSyntheticCamera || targetProjected.kind === "camera") {
+        cameraOwnedByStarter = false;
         applyCameraEditablePatch(shell.camera, clean);
       } else if (matchedEntry?.desc.object3d) {
         applyObject3dEditablePatch(matchedEntry.desc.object3d, clean);
@@ -1805,9 +2118,15 @@ export function createOriginalThreeGame<
         }
       }
     }
-    if (typeof options.audioTelemetry === "function") {
+    const audioTelemetryProvider =
+      typeof options.audioTelemetry === "function"
+        ? options.audioTelemetry
+        : starterAudio
+          ? () => starterAudio.getAudioTelemetry()
+          : null;
+    if (audioTelemetryProvider) {
       try {
-        const audioTel = options.audioTelemetry();
+        const audioTel = audioTelemetryProvider();
         if (audioTel && typeof audioTel === "object") {
           if (typeof audioTel.audioMuted === "boolean") metrics.audioMuted = audioTel.audioMuted;
           if (typeof audioTel.audioUnlocked === "boolean") metrics.audioUnlocked = audioTel.audioUnlocked;
@@ -1919,14 +2238,25 @@ export function createOriginalThreeGame<
   // --- Lifecycle Phase Machine ---
   const setPhase = (next: OriginalGamePhase, detail?: OriginalGameOutcomeDetail): void => {
     if (disposed) return;
+    const prevPhase = phase;
     if (next !== "playing") {
       releaseAllTouchActions();
     }
     phase = next;
     if (next === "cleared" || next === "failed") {
       outcomeDetail = detail ?? null;
+      if (starterCameraStager && cameraOwnedByStarter) {
+        starterCameraStager.setShot("climax_result", { durationSec: 0.75 });
+      }
+      if (starterAudio && prevPhase !== next && !terminalAudioFired) {
+        terminalAudioFired = true;
+        starterAudio.triggerEvent(next === "cleared" ? "success" : "failure");
+      }
     } else {
       outcomeDetail = null;
+      if (starterCameraStager && cameraOwnedByStarter && prevPhase !== next) {
+        starterCameraStager.setShot(next === "menu" ? "opening" : "core_action", { durationSec: 0.55 });
+      }
     }
     syncHudDom();
   };
@@ -1942,13 +2272,17 @@ export function createOriginalThreeGame<
     if (pushedEvents.length > MAX_RECENT_EVENTS) {
       pushedEvents.splice(0, pushedEvents.length - MAX_RECENT_EVENTS);
     }
+    if (starterAudio && phase === "playing") {
+      starterAudio.triggerEvent(event);
+    }
   };
 
-  const applyPersistedOverridesToScene = (): void => {
+  const applyPersistedOverridesToScene = (skipWorldArtRecipe = false): void => {
     if (entityPropOverrides.size === 0) return;
     const currentEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
     for (const [entityId, rawPatch] of entityPropOverrides) {
       const entry = currentEntries.find((item) => item.projected.objectId === entityId);
+      if (skipWorldArtRecipe && entry?.desc === liveArtRecipe?.descriptor) continue;
       const isCam = entityId === cameraEntityId || entry?.projected.kind === "camera";
       if (!isCam && !entry) continue;
       const targetProjected = isCam ? (entry?.projected ?? buildCameraProjectionObject()) : entry!.projected;
@@ -1957,8 +2291,10 @@ export function createOriginalThreeGame<
       entityPropOverrides.set(entityId, { ...sanitized });
       if (Object.keys(sanitized).length === 0) continue;
       if (entry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) liveArtRecipe.apply(sanitized.artRecipeId);
-      else if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
-      else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
+      else if (isCam) {
+        cameraOwnedByStarter = false;
+        applyCameraEditablePatch(shell.camera, sanitized);
+      } else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
       const keys = targetProjected.tuningKeys;
       const tuningPatch: Record<string, number | boolean> = {};
       for (const [key, value] of Object.entries(sanitized)) {
@@ -1987,8 +2323,15 @@ export function createOriginalThreeGame<
     pushedEvents.length = 0;
     outcomeDetail = null;
     statusText = "";
+    firstActionAudioFired = false;
+    terminalAudioFired = false;
+    starterAudio?.reset(seed);
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
+    if (starterCameraStager && cameraOwnedByStarter) {
+      starterCameraStager.setShot(autoPlay ? "core_action" : "opening", { immediate: true });
+      syncStarterCamera(0);
+    }
     options.runtimeSession?.restart({ seed });
     runtimeInput?.reset();
     if (options.runtimeSession) for (const key of Object.keys(tuningValues)) {
@@ -2094,6 +2437,13 @@ export function createOriginalThreeGame<
         if (previous) previous.set(pointerId, frame);
         else {
           mobileTouchActions.set(id, new Map([[pointerId, frame]]));
+          if (starterAudio && phase === "playing") {
+            const played = starterAudio.triggerEvent(id);
+            if (!played && !firstActionAudioFired) {
+              starterAudio.triggerEvent("first_action");
+            }
+            firstActionAudioFired = true;
+          }
           options.onTouchAction?.(id, true);
         }
         pressedThisTick.add(id);
@@ -2144,6 +2494,7 @@ export function createOriginalThreeGame<
     const frameDelta = advanced * FIXED_DT;
     frameElapsed += frameDelta;
     options.runtimeSession?.present(1);
+    syncStarterCamera(frameDelta);
     options.onFrame?.(ctx, frameDelta, frameElapsed);
     shell.render(frameDelta);
     return getSnapshot();
@@ -2253,15 +2604,21 @@ export function createOriginalThreeGame<
     get audioContext() {
       return audioContext;
     },
+    get artRecipe() {
+      return activeArtRecipe;
+    },
     getTuning,
     setTuning,
-    setFocalObject: (hero, opts) => shell.setFocalObject(hero, opts),
+    setFocalObject,
     getOccluders: () => shell.getOccluders(),
     setPhase,
     setStatusText,
     pushEvent,
     isTouchActionActive,
     unlockAudio,
+    setMuted,
+    isMuted,
+    triggerAudioEvent,
     start,
     pause,
     resume,
@@ -2323,6 +2680,8 @@ export function createOriginalThreeGame<
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    unsubRuntimeSessionEffects?.();
+    unsubRuntimeSessionEffects = undefined;
     runtimeInput?.dispose();
     for (const id of mobileTouchActions.keys()) {
       try { options.onTouchAction?.(id, false); } catch { /* Gameplay callbacks cannot interrupt teardown. */ }
@@ -2359,6 +2718,12 @@ export function createOriginalThreeGame<
         delete hookHost.__PRESSMAKE__;
       }
     }
+    starterAudio?.dispose();
+    focalCraftFinish?.dispose();
+    focalCraftFinish = null;
+    currentFocalObject = null;
+    liveArtRecipe?.dispose();
+    liveArtRecipe = null;
     if (audioContext && typeof audioContext.close === "function") {
       try {
         void Promise.resolve(audioContext.close()).catch(() => {});
@@ -2384,16 +2749,49 @@ export function createOriginalThreeGame<
       },
     }));
     attachAudioGestureListeners();
+    if (starterAudio && options.runtimeSession) {
+      unsubRuntimeSessionEffects = options.runtimeSession.effects.subscribe((ev) => {
+        if (phase === "playing") {
+          starterAudio.triggerEvent(ev.kind, { intensity: ev.intensity ?? 1 });
+        }
+      });
+    }
     options.onInit?.(ctx);
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
-    if (options.lookSpec && !options.runtimeSession) liveArtRecipe = createLiveArtRecipe(shell);
+    if ((options.lookSpec || scaffoldRecipe) && !options.runtimeSession) {
+      liveArtRecipe = bindSceneLiveArtRecipe({
+        scene: shell.scene,
+        world: shell.world,
+        tintMaterials: false,
+        fogMode: "exp2",
+        exactWorldRigIntensities: true,
+        onApply: (nextRecipe) => {
+          activeArtRecipe = nextRecipe ?? baseArtRecipe;
+          syncStarterHudTheme();
+          if (activeArtRecipe) {
+            starterCameraStager?.setRecipe(activeArtRecipe);
+            starterAudio?.setRecipe(activeArtRecipe);
+            if (currentFocalObject && focalCraftFinish) {
+              focalCraftFinish.dispose();
+              focalCraftFinish = applyStarterFocusMaterialTuning(currentFocalObject, activeArtRecipe, {
+                scene: shell.scene,
+                quality: starterCraftQuality,
+                seed,
+              });
+              applyPersistedOverridesToScene(true);
+            }
+          }
+        },
+      });
+    }
     // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
     const initialOverrides = extractInitialEntityOverrides(initialDoc);
     for (const [entityId, patch] of initialOverrides) {
       entityPropOverrides.set(entityId, { ...(entityPropOverrides.get(entityId) ?? {}), ...patch });
     }
     applyPersistedOverridesToScene();
+    syncStarterCamera(0);
     syncHudDom();
     options.onFrame?.(ctx, 0, 0);
     shell.render(0);
@@ -2471,6 +2869,10 @@ export function createOriginalThreeGame<
         if (subSteps >= MAX_FIXED_SUBSTEPS && accumSec >= FIXED_DT) accumSec %= FIXED_DT;
       }
       options.runtimeSession?.present(Math.min(1, accumSec / FIXED_DT));
+      syncStarterCamera(dt);
+      if (starterAudio && !starterMuted) {
+        starterAudio.getAudioTelemetry();
+      }
       options.onFrame?.(ctx, dt, frameElapsed);
       return undefined;
     });
@@ -2497,6 +2899,9 @@ export function createOriginalThreeGame<
       return tick;
     },
     rng: random,
+    get artRecipe() {
+      return activeArtRecipe;
+    },
     context: ctx,
     start,
     pause,
@@ -2507,7 +2912,7 @@ export function createOriginalThreeGame<
     restoreBookmark,
     setPhase,
     setStatusText,
-    setFocalObject: (hero, opts) => shell.setFocalObject(hero, opts),
+    setFocalObject,
     getOccluders: () => shell.getOccluders(),
     getTuning,
     getTuningSpecs: () => tuningSpecs,
@@ -2516,6 +2921,9 @@ export function createOriginalThreeGame<
     getAppliedRevision: () => lastAppliedRevision,
     isTouchActionActive,
     unlockAudio,
+    setMuted,
+    isMuted,
+    triggerAudioEvent,
     getSnapshot,
     getProjectionObjects,
     pickAtNormalized,

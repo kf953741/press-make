@@ -11,14 +11,24 @@ import { createRuntimeSession } from "../runtime-session.js";
 import {
   CRAFT_JUICE_CUE_IDS,
   applyCraftFinishToObject,
+  applyStarterFocusMaterialTuning,
+  applyStarterHudTheme,
   computeCraftCameraSafeFrame,
+  computeWcagContrastRatio,
   createCraftAudioSynth,
   createCraftCameraStager,
   createCraftJuiceController,
   createCraftMaterial,
   createCraftProceduralTextures,
   createCraftSkyBackdrop,
+  createStarterCameraStager,
+  createStarterCraftStageMaterials,
+  createStarterEventAudio,
+  ensureWcagContrastColor,
   resolveJuiceCueFromEvent,
+  resolveStarterAudioCue,
+  resolveStarterCraftQuality,
+  resolveStarterHudStyle,
   type CraftAudioContextLike,
   type CraftAudioNodeLike,
   type CraftAudioParamLike,
@@ -604,13 +614,19 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
         entry,
         `import {
   RUNTIME_ART_RECIPE_BINDINGS,
+  applyStarterFocusMaterialTuning,
+  applyStarterHudTheme,
   createActionDrivingCraftSuite,
   createClockworkPuzzleCraftSuite,
   createCraftCameraStager,
   createCraftJuiceController,
   createCraftMaterial,
   createCraftSkyBackdrop,
+  createStarterCameraStager,
+  createStarterCraftStageMaterials,
+  createStarterEventAudio,
   createTactileStudioCraftSuite,
+  resolveStarterHudStyle,
 } from ${JSON.stringify(runtimeIndex)};
 
 export const bundleSmoke = {
@@ -622,6 +638,12 @@ export const bundleSmoke = {
   createActionDrivingCraftSuite,
   createTactileStudioCraftSuite,
   createClockworkPuzzleCraftSuite,
+  resolveStarterHudStyle,
+  applyStarterHudTheme,
+  createStarterCraftStageMaterials,
+  applyStarterFocusMaterialTuning,
+  createStarterCameraStager,
+  createStarterEventAudio,
 };
 `,
       );
@@ -642,9 +664,252 @@ export const bundleSmoke = {
       expect(output).toContain("createCraftMaterial");
       expect(output).toContain("createCraftCameraStager");
       expect(output).toContain("createCraftJuiceController");
+      expect(output).toContain("resolveStarterHudStyle");
+      expect(output).toContain("createStarterEventAudio");
       expect(output).not.toMatch(/["']node:/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("projects WCAG AA (>=4.5:1) HUD styles with >=44px touch targets across all 4 ArtRecipe families and adversarial low-contrast custom recipes", () => {
+    const frameStyles = new Set<string>();
+    const tones = new Set<string>();
+    const surfaces = new Set<string>();
+
+    for (const family of BOUND_ART_RECIPE_FAMILY_IDS) {
+      const hud = resolveStarterHudStyle(family);
+      frameStyles.add(hud.frameStyle);
+      tones.add(hud.tone);
+      surfaces.add(hud.surfaceHex);
+
+      expect(hud.minTouchTargetPx).toBeGreaterThanOrEqual(44);
+      expect(hud.contrastReport.inkOnSurface).toBeGreaterThanOrEqual(4.5);
+      expect(hud.contrastReport.mutedOnSurface).toBeGreaterThanOrEqual(4.5);
+      expect(hud.contrastReport.accentOnSurface).toBeGreaterThanOrEqual(4.5);
+      expect(hud.contrastReport.accentInkOnButton).toBeGreaterThanOrEqual(4.5);
+      expect(hud.contrastReport.dangerInkOnDanger).toBeGreaterThanOrEqual(4.5);
+      expect(hud.contrastReport.successInkOnSuccess).toBeGreaterThanOrEqual(4.5);
+
+      expect(computeWcagContrastRatio(hud.inkHex, hud.surfaceHex, hud.surfaceAlpha)).toBeGreaterThanOrEqual(4.5);
+      expect(computeWcagContrastRatio(hud.inkMutedHex, hud.surfaceHex, hud.surfaceAlpha)).toBeGreaterThanOrEqual(4.5);
+      expect(computeWcagContrastRatio(hud.accentHex, hud.surfaceHex, hud.surfaceAlpha)).toBeGreaterThanOrEqual(4.5);
+      expect(computeWcagContrastRatio(hud.accentInkHex, hud.accentSurfaceHex)).toBeGreaterThanOrEqual(4.5);
+      expect(computeWcagContrastRatio(hud.accentInkHex, hud.accentSurfaceEndHex)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    expect(frameStyles.size).toBeGreaterThanOrEqual(3);
+    expect(tones).toEqual(new Set(["light", "dark"]));
+    expect(surfaces.size).toBe(4);
+
+    // Adversarial low-contrast mid-gray custom recipe still enforces >= 4.5:1 on every text/button pair
+    const adversarial = structuredClone(RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"]);
+    const lowContrast = {
+      ...adversarial,
+      palette: {
+        ...adversarial.palette,
+        primary: "#888888",
+        secondary: "#7e7e7e",
+        accent: "#848484",
+        hudSurface: "#828282",
+        hudInk: "#7a7a7a",
+      },
+    };
+    const resolvedAdv = resolveStarterHudStyle(lowContrast);
+    expect(resolvedAdv.contrastReport.inkOnSurface).toBeGreaterThanOrEqual(4.5);
+    expect(resolvedAdv.contrastReport.mutedOnSurface).toBeGreaterThanOrEqual(4.5);
+    expect(resolvedAdv.contrastReport.accentOnSurface).toBeGreaterThanOrEqual(4.5);
+    expect(resolvedAdv.contrastReport.accentInkOnButton).toBeGreaterThanOrEqual(4.5);
+    expect(computeWcagContrastRatio(ensureWcagContrastColor("#808080", "#828282", 4.5), "#828282")).toBeGreaterThanOrEqual(4.5);
+
+    // applyStarterHudTheme supports both real DOM style.setProperty and plain Record style mocks
+    const attrsA = new Map<string, string>();
+    const propsA = new Map<string, string>();
+    const domLike = {
+      setAttribute: (k: string, v: string) => { attrsA.set(k, v); },
+      style: { setProperty: (k: string, v: string) => { propsA.set(k, v); } },
+    } as unknown as HTMLElement;
+    const noirHud = resolveStarterHudStyle("atmospheric-twilight-noir");
+    applyStarterHudTheme(domLike, noirHud);
+    expect(attrsA.get("data-pm-art-recipe")).toBe("atmospheric-twilight-noir");
+    expect(attrsA.get("data-pm-hud-frame")).toBe("noir-hairline");
+    expect(attrsA.get("data-pm-hud-tone")).toBe("dark");
+    expect(propsA.get("--pm-hud-min-touch")).toBe("44px");
+    expect(propsA.get("--pm-hud-ink")).toBe(noirHud.inkHex);
+
+    const attrsB = new Map<string, string>();
+    const plainStyle: Record<string, string> = {};
+    const miniLike = {
+      setAttribute: (k: string, v: string) => { attrsB.set(k, v); },
+      style: plainStyle,
+    } as unknown as HTMLElement;
+    applyStarterHudTheme(miniLike, noirHud);
+    expect(attrsB.get("data-pm-art-recipe")).toBe("atmospheric-twilight-noir");
+    expect(plainStyle["--pm-hud-min-touch"]).toBe("44px");
+    expect(plainStyle["--pm-hud-cta-bg"]).toBe(noirHud.accentSurfaceHex);
+  });
+
+  it("builds distinct zero-network stage materials, focus finish tuning, low-capability quality, and clean disposal", () => {
+    const warm = createStarterCraftStageMaterials("sunlit-craft-ceramic", { seed: 99 });
+    const cool = createStarterCraftStageMaterials("atmospheric-twilight-noir", { seed: 99 });
+    expect(warm.heroPrimary.textures.pixelDigest).not.toBe(cool.heroPrimary.textures.pixelDigest);
+    expect(warm.ground.textures.pixelDigest).not.toBe(cool.ground.textures.pixelDigest);
+    expect(warm.heroAccent.textures.pixelDigest).not.toBe(cool.heroAccent.textures.pixelDigest);
+
+    const oldAlbedoDispose = vi.spyOn(warm.heroPrimary.textures.albedoMap, "dispose");
+    warm.applyRecipe("tactile-clockwork-diorama");
+    expect(warm.family).toBe("tactile-clockwork-diorama");
+    expect(oldAlbedoDispose).toHaveBeenCalledTimes(1);
+
+    // Software WebGL renderer triggers low-capability 64px/no-normal degradation cleanly
+    const swRenderer = {
+      getContext: () => ({
+        RENDERER: 0x1f01,
+        getParameter: () => "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)",
+        getExtension: () => null,
+      }),
+    } as unknown as THREE.WebGLRenderer;
+    expect(resolveStarterCraftQuality(swRenderer)).toBe("low-capability");
+    const lowCap = createStarterCraftStageMaterials("sunlit-craft-ceramic", { quality: "low-capability", seed: 11 });
+    expect(lowCap.heroPrimary.textures.resolution).toBe(64);
+    expect(lowCap.heroPrimary.textures.normalMap).toBeNull();
+
+    // Focus tuning applies to untextured placeholder mesh, skips textured & opt-out meshes
+    const plainMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xaaaaaa }));
+    const plainOrigMat = plainMesh.material;
+    const finish = applyStarterFocusMaterialTuning(plainMesh, "sunlit-craft-ceramic", { seed: 44 });
+    expect(finish).not.toBeNull();
+    expect(plainMesh.material).not.toBe(plainOrigMat);
+    finish!.dispose();
+    expect(plainMesh.material).toBe(plainOrigMat);
+
+    const tex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const texturedMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ map: tex }));
+    expect(applyStarterFocusMaterialTuning(texturedMesh, "sunlit-craft-ceramic")).toBeNull();
+
+    const optOutMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x333333 }));
+    optOutMesh.userData.pmIgnoreArtRecipe = true;
+    expect(applyStarterFocusMaterialTuning(optOutMesh, "sunlit-craft-ceramic")).toBeNull();
+
+    // Starter camera stager wrapper frames portrait & desktop cleanly
+    const stager = createStarterCameraStager("sunlit-craft-ceramic", {
+      viewport: { width: 390, height: 844 },
+      anchorPosition: [0, 1.0, 0],
+      subjectRadius: 1.0,
+    });
+    const pose = stager.evaluatePose();
+    expect(pose.safeFrame.isPortrait).toBe(true);
+    expect(pose.safeFrame.insideSafeFrame).toBe(true);
+
+    warm.dispose();
+    cool.dispose();
+    lowCap.dispose();
+    tex.dispose();
+    plainMesh.geometry.dispose();
+    (plainOrigMat as THREE.Material).dispose();
+    texturedMesh.geometry.dispose();
+    (texturedMesh.material as THREE.Material).dispose();
+    optOutMesh.geometry.dispose();
+    (optOutMesh.material as THREE.Material).dispose();
+  });
+
+  it("routes starter event audio through a single analyser tap, skips configured tracks, enforces mute silence, and cleanly resets/disposes", () => {
+    // Distinct family cues for generic gameplay actions
+    const ceramicCue = resolveStarterAudioCue("action", "sunlit-craft-ceramic");
+    const coastalCue = resolveStarterAudioCue("action", "kinetic-arcade-coastal");
+    const noirCue = resolveStarterAudioCue("action", "atmospheric-twilight-noir");
+    expect(ceramicCue?.cue).toBe("gear_lock_click");
+    expect(ceramicCue?.pitchScale).toBeLessThan(0.85);
+    expect(coastalCue?.cue).toBe("boost_burst");
+    expect(noirCue?.cue).toBe("collision_thud");
+    expect(resolveStarterAudioCue("puzzle_cleared", "sunlit-craft-ceramic")?.cue).toBe("puzzle_solve_chime");
+    expect(resolveStarterAudioCue("hazard_failed", "sunlit-craft-ceramic")?.cue).toBe("error_jam_buzz");
+
+    const mock = createMockAudioContext("suspended");
+    let analyserPeak = 0.42;
+    let analyserDisconnected = false;
+    const createAnalyser = vi.fn(() => ({
+      fftSize: 0,
+      getFloatTimeDomainData(target: Float32Array) {
+        target.fill(0);
+        target[0] = analyserPeak;
+        target[1] = -analyserPeak * 0.5;
+      },
+      disconnect: vi.fn(() => {
+        analyserDisconnected = true;
+      }),
+    }));
+    const ctxWithAnalyser = Object.assign(mock.ctx, { createAnalyser });
+
+    const audio = createStarterEventAudio({
+      recipe: "sunlit-craft-ceramic",
+      seed: 2026,
+      audioContext: ctxWithAnalyser,
+      configuredTracks: { success: "./sfx/custom-win.ogg" },
+    });
+
+    // Unlock resumes caller context once and attaches single 2048-sample analyser tap
+    audio.unlock();
+    expect(mock.ctx.resume).toHaveBeenCalledTimes(1);
+    expect(createAnalyser).toHaveBeenCalledTimes(1);
+
+    // Action triggers synthesized cue and reports live waveform peak + delta
+    expect(audio.triggerEvent("action")).toBe(true);
+    const afterAction = audio.getAudioTelemetry();
+    expect(afterAction.audioUnlocked).toBe(true);
+    expect(afterAction.audioMuted).toBe(false);
+    expect(afterAction.audioCueCount).toBe(1);
+    expect(afterAction.audioOutputPeak).toBeCloseTo(0.42, 4);
+    expect(afterAction.audioPeakDelta).toBeCloseTo(0.42, 4);
+
+    // External configured track suppresses synthesized fallback for that event
+    expect(audio.hasExternalTrack("success")).toBe(true);
+    expect(audio.triggerEvent("success")).toBe(false);
+    expect(audio.getAudioTelemetry().audioCueCount).toBe(1);
+
+    // Unconfigured failure event still synthesizes
+    expect(audio.triggerEvent("failure")).toBe(true);
+    expect(audio.getAudioTelemetry().audioCueCount).toBe(2);
+
+    // Strict mute silences output and emits zero new audio nodes
+    const nodesBeforeMute = audio.getStats().createdNodeCount;
+    audio.setMuted(true);
+    expect(audio.triggerEvent("action")).toBe(false);
+    expect(audio.getStats().createdNodeCount).toBe(nodesBeforeMute);
+    const mutedSnap = audio.getAudioTelemetry();
+    expect(mutedSnap.audioMuted).toBe(true);
+    expect(mutedSnap.audioOutputPeak).toBe(0);
+    expect(mutedSnap.audioPeakDelta).toBe(0);
+    expect(mutedSnap.audioCueCount).toBe(2);
+
+    // Unmute + reset clears voices, cueCount, and peak delta with zero duplicate cues
+    analyserPeak = 0;
+    audio.setMuted(false);
+    audio.reset(2026);
+    expect(audio.getStats().activeVoiceCount).toBe(0);
+    expect(audio.getAudioTelemetry().audioCueCount).toBe(0);
+    expect(audio.getAudioTelemetry().audioPeakDelta).toBe(0);
+    analyserPeak = 0.42;
+    mock.advanceTime(0.1);
+    expect(audio.triggerEvent("action")).toBe(true);
+    expect(audio.getAudioTelemetry().audioCueCount).toBe(1);
+
+    // Dispose disconnects tap, analyser, and synth nodes without closing caller-owned context
+    audio.dispose();
+    expect(analyserDisconnected).toBe(true);
+    expect(audio.getStats().activeNodeCount).toBe(0);
+    expect(audio.getStats().disconnectedNodeCount).toBe(audio.getStats().createdNodeCount);
+    expect(mock.isClosed()).toBe(false);
+
+    // Owned context via audioContextFactory IS closed on dispose
+    const ownedMock = createMockAudioContext("running");
+    const ownedAudio = createStarterEventAudio({
+      recipe: "kinetic-arcade-coastal",
+      audioContextFactory: () => ownedMock.ctx,
+    });
+    ownedAudio.unlock();
+    ownedAudio.triggerEvent("action");
+    ownedAudio.dispose();
+    expect(ownedMock.isClosed()).toBe(true);
   });
 });

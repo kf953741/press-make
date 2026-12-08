@@ -2,9 +2,11 @@ import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLEAN_COVER_CAPTURE_EVENTS,
+  RUNTIME_ART_RECIPE_BINDINGS,
   coerceBoundThreeLookSpec,
   computeScreenBounds,
   computeVisibleObjectBounds,
+  computeWcagContrastRatio,
   createOriginalThreeGame,
   createRuntimeSession,
   createTactileMaterialCraftCapability,
@@ -1688,6 +1690,281 @@ describe("createOriginalThreeGame", () => {
       expect(styleEl?.textContent).toContain("var(--pm-safe-area-inset-right, 0px)");
     } finally {
       game.dispose();
+    }
+  });
+
+  it("binds ArtRecipe to WCAG HUD theme, >=44px mute control, safe-frame camera, and focus finish while honoring explicit overrides and saved live recipes", () => {
+    const env = createMockBrowserEnv({ width: 1280, height: 720 });
+    const mock = createMockWebGL2Renderer({ width: 1280, height: 720, dpr: 1 });
+    let heroMesh!: THREE.Mesh;
+    let origMaterial!: THREE.MeshStandardMaterial;
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Ceramic Courtyard",
+      subtitle: "Shape the focal piece",
+      artRecipe: RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"],
+      shellOptions: { renderer: mock.renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+      onInit: (ctx) => {
+        origMaterial = new THREE.MeshStandardMaterial({ color: 0xdddddd });
+        heroMesh = new THREE.Mesh(new THREE.SphereGeometry(0.65, 16, 16), origMaterial);
+        heroMesh.position.set(0, 1.1, 0);
+        markStageSelectable(heroMesh, { objectId: "hero-focus", label: "Hero Focus", kind: "player" });
+        ctx.scene.add(heroMesh);
+        ctx.setFocalObject(heroMesh);
+      },
+      getState: () => ({
+        objects: [{ objectId: "hero-focus", kind: "player", label: "Hero Focus", object3d: heroMesh }],
+      }),
+    });
+
+    try {
+      expect(game.artRecipe?.family).toBe("sunlit-craft-ceramic");
+      const hudRoot = env.containerEl.findByAttr("data-pm-original-hud", "true")[0]!;
+      expect(hudRoot.getAttribute("data-pm-art-recipe")).toBe("sunlit-craft-ceramic");
+      expect(hudRoot.getAttribute("data-pm-hud-tone")).toBe("light");
+      expect(hudRoot.style["--pm-hud-min-touch"]).toBe("44px");
+      expect(
+        computeWcagContrastRatio(
+          hudRoot.style["--pm-hud-cta-ink"] ?? "#000000",
+          hudRoot.style["--pm-hud-cta-bg"] ?? "#ffffff",
+        ),
+      ).toBeGreaterThanOrEqual(4.5);
+
+      // Mute button sits cleanly alongside #btn-hud-restart inside topBar with >=44px tap target
+      const muteBtn = env.doc.getElementById("btn-mute");
+      const hudRestartBtn = env.doc.getElementById("btn-hud-restart");
+      expect(muteBtn).not.toBeNull();
+      expect(muteBtn!.parentElement).toBe(hudRestartBtn!.parentElement);
+      expect(Number.parseInt(muteBtn!.style.minWidth ?? "0", 10)).toBeGreaterThanOrEqual(44);
+      expect(Number.parseInt(muteBtn!.style.minHeight ?? "0", 10)).toBeGreaterThanOrEqual(44);
+
+      // Focal untextured mesh received recipe craft finish and is framed cleanly at viewport center
+      expect((heroMesh.material as THREE.Material).userData.pressmakeCraftFamily).toBe("sunlit-craft-ceramic");
+      const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+      expect(hook.pickAtNormalized(0.5, 0.5)).toMatchObject({ objectId: "hero-focus", sceneId: "main" });
+
+      // Live world-art-recipe patch updates HUD theme & focal finish cohesively
+      expect(game.applyObjectPatch("world-art-recipe", { artRecipeId: "atmospheric-twilight-noir" }, { revision: 2 }).ok).toBe(true);
+      expect(game.artRecipe?.family).toBe("atmospheric-twilight-noir");
+      expect(hudRoot.getAttribute("data-pm-art-recipe")).toBe("atmospheric-twilight-noir");
+      expect(hudRoot.getAttribute("data-pm-hud-tone")).toBe("dark");
+      expect((heroMesh.material as THREE.Material).userData.pressmakeCraftFamily).toBe("atmospheric-twilight-noir");
+
+      // Explicit main-camera patch takes ownership so starter stager never overwrites user camera edits
+      expect(game.applyObjectPatch("main-camera", { posX: 0, posY: 3, posZ: 14 }, { revision: 3 }).ok).toBe(true);
+      env.advanceRaf(34);
+      expect(game.camera.position.z).toBeCloseTo(14, 3);
+    } finally {
+      game.dispose();
+    }
+    expect(heroMesh.material).toBe(origMaterial);
+
+    // Priority: persisted editableDocument.artRecipeId overrides scaffold artRecipe, and explicit cameraPosition overrides starter camera
+    const env2 = createMockBrowserEnv({ width: 1280, height: 720 });
+    const mock2 = createMockWebGL2Renderer({ width: 1280, height: 720, dpr: 1 });
+    const overridden = createOriginalThreeGame({
+      container: env2.container,
+      title: "Override Priority",
+      artRecipe: RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"],
+      editableDocument: {
+        schemaVersion: 1,
+        projectId: "override-proj",
+        artRecipeId: "atmospheric-twilight-noir",
+      },
+      shellOptions: {
+        renderer: mock2.renderer,
+        width: 1280,
+        height: 720,
+        cameraPosition: [0, 2, 12],
+        cameraLookAt: [0, 0, 0],
+        autoResize: false,
+        registerProbe: false,
+      },
+    });
+    try {
+      expect(overridden.artRecipe?.family).toBe("atmospheric-twilight-noir");
+      expect(overridden.camera.position.z).toBeCloseTo(12, 3);
+    } finally {
+      overridden.dispose();
+    }
+  });
+
+  it("wires event-driven starter audio through one-shot gesture unlock, honors mute/restart/configuredAudioTracks, and defers to explicit audioTelemetry", () => {
+    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const mock = createMockWebGL2Renderer({ width: 390, height: 844, dpr: 1 });
+
+    let ctxState: AudioContextState = "suspended";
+    let audioNow = 1.0;
+    let activeOscillators = 0;
+    const resumeSpy = vi.fn(async () => {
+      ctxState = "running";
+    });
+    const closeSpy = vi.fn(async () => {
+      ctxState = "closed";
+    });
+    const makeParam = (initial = 0) => ({
+      value: initial,
+      cancelScheduledValues: vi.fn(),
+      setValueAtTime: vi.fn(),
+      linearRampToValueAtTime: vi.fn(),
+      exponentialRampToValueAtTime: vi.fn(),
+    });
+    const makeNode = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+    class FullMockAudioContext {
+      sampleRate = 44100;
+      get currentTime() { return audioNow; }
+      get state() { return ctxState; }
+      destination = makeNode();
+      resume = resumeSpy;
+      close = closeSpy;
+      createGain() { return { ...makeNode(), gain: makeParam(1) }; }
+      createOscillator() {
+        let running = false;
+        return {
+          ...makeNode(),
+          type: "sine" as OscillatorType,
+          frequency: makeParam(440),
+          onended: null,
+          start: vi.fn(() => {
+            if (!running) {
+              running = true;
+              activeOscillators += 1;
+            }
+          }),
+          stop: vi.fn((when?: number) => {
+            if (running && when === undefined) {
+              running = false;
+              activeOscillators = Math.max(0, activeOscillators - 1);
+            }
+          }),
+        };
+      }
+      createBiquadFilter() {
+        return { ...makeNode(), type: "lowpass" as BiquadFilterType, frequency: makeParam(1000), Q: makeParam(1) };
+      }
+      createBuffer(_ch: number, len: number) {
+        const data = new Float32Array(len);
+        return { length: len, getChannelData: () => data };
+      }
+      createBufferSource() {
+        return { ...makeNode(), buffer: null, onended: null, start: vi.fn(), stop: vi.fn() };
+      }
+      createDynamicsCompressor() { return makeNode(); }
+      createAnalyser() {
+        return {
+          fftSize: 0,
+          getFloatTimeDomainData(buf: Float32Array) {
+            buf.fill(0);
+            if (activeOscillators > 0) buf[0] = 0.39;
+          },
+          disconnect: vi.fn(),
+        };
+      }
+    }
+    vi.stubGlobal("AudioContext", FullMockAudioContext);
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Event Audio Test",
+      artRecipe: RUNTIME_ART_RECIPE_BINDINGS["kinetic-arcade-coastal"],
+      configuredAudioTracks: { failure: "./sfx/custom-fail.ogg" },
+      touchActions: [{ id: "action", label: "脉冲", kind: "button", side: "right", accent: true }],
+      shellOptions: { renderer: mock.renderer, width: 390, height: 844, autoResize: false, registerProbe: false },
+    });
+
+    try {
+      // Starting via #btn-start unlocks Web Audio exactly once
+      env.doc.getElementById("btn-start")!.click();
+      expect(resumeSpy).toHaveBeenCalledTimes(1);
+
+      // Action touch trigger fires synthesized cue and exposes live telemetry
+      const actionBtn = env.containerEl.findByAttr("data-pm-action", "action")[0]!;
+      actionBtn.click();
+      const snapAfterAction = game.getSnapshot();
+      expect(snapAfterAction.metrics.audioUnlocked).toBe(true);
+      expect(snapAfterAction.metrics.audioMuted).toBe(false);
+      expect(snapAfterAction.metrics.audioCueCount).toBe(1);
+      expect(snapAfterAction.metrics.audioOutputPeak).toBeCloseTo(0.39, 3);
+      expect(snapAfterAction.metrics.audioPeakDelta).toBeCloseTo(0.39, 3);
+
+      // Configured external track suppresses synthesized failure cue
+      audioNow += 0.1;
+      game.setPhase("failed", { title: "失败" });
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(1);
+
+      // Restart clears audioCueCount & peak delta cleanly with zero duplicate cues
+      game.restart(42, true);
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(0);
+      expect(game.getSnapshot().metrics.audioPeakDelta).toBe(0);
+
+      audioNow += 0.1;
+      actionBtn.click();
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(1);
+
+      // Success cue fires once on cleared transition (no duplicate on repeat setPhase)
+      audioNow += 0.1;
+      game.setPhase("cleared", { title: "过关" });
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(2);
+      audioNow += 0.1;
+      game.setPhase("cleared", { title: "过关" });
+      expect(game.getSnapshot().metrics.audioCueCount).toBe(2);
+
+      // Mute button enforces strict silence (0 peak, 0 delta, no new cues)
+      const muteBtn = env.doc.getElementById("btn-mute")!;
+      muteBtn.click();
+      expect(game.isMuted()).toBe(true);
+      expect(muteBtn.getAttribute("aria-pressed")).toBe("true");
+      audioNow += 0.1;
+      expect(game.triggerAudioEvent("action")).toBe(false);
+      const mutedMetrics = game.getSnapshot().metrics;
+      expect(mutedMetrics.audioMuted).toBe(true);
+      expect(mutedMetrics.audioOutputPeak).toBe(0);
+      expect(mutedMetrics.audioPeakDelta).toBe(0);
+      expect(mutedMetrics.audioCueCount).toBe(2);
+    } finally {
+      game.dispose();
+    }
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // Explicit audioTelemetry suppresses starter audio automatically
+    const envCustom = createMockBrowserEnv({ width: 800, height: 600 });
+    const mockCustom = createMockWebGL2Renderer({ width: 800, height: 600, dpr: 1 });
+    const customAudioGame = createOriginalThreeGame({
+      container: envCustom.container,
+      title: "Custom Audio Owner",
+      artRecipe: RUNTIME_ART_RECIPE_BINDINGS["kinetic-arcade-coastal"],
+      shellOptions: { renderer: mockCustom.renderer, width: 800, height: 600, autoResize: false, registerProbe: false },
+      audioTelemetry: () => ({
+        audioMuted: false,
+        audioUnlocked: true,
+        audioContextState: "running",
+        audioCueCount: 9,
+        audioPeakDelta: 0.5,
+        audioOutputPeak: 0.4,
+      }),
+    });
+    try {
+      expect(envCustom.doc.getElementById("btn-mute")).toBeNull();
+      expect(customAudioGame.getSnapshot().metrics.audioCueCount).toBe(9);
+    } finally {
+      customAudioGame.dispose();
+    }
+
+    // Legacy games without artRecipe keep zero starter mute/audio overhead
+    const envLegacy = createMockBrowserEnv({ width: 800, height: 600 });
+    const mockLegacy = createMockWebGL2Renderer({ width: 800, height: 600, dpr: 1 });
+    const legacy = createOriginalThreeGame({
+      container: envLegacy.container,
+      title: "Legacy Original",
+      shellOptions: { renderer: mockLegacy.renderer, width: 800, height: 600, autoResize: false, registerProbe: false },
+    });
+    try {
+      expect(legacy.artRecipe).toBeNull();
+      expect(envLegacy.doc.getElementById("btn-mute")).toBeNull();
+      expect(legacy.getSnapshot().metrics.audioCueCount).toBeUndefined();
+    } finally {
+      legacy.dispose();
     }
   });
 });

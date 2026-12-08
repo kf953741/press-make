@@ -18,6 +18,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+  ART_RECIPE_PRESETS,
   AssetsManifestSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
@@ -27,7 +28,11 @@ import {
   WorldThemeIdSchema,
   buildBoundThreeLookSpec,
   findThreeRuntimeArchetype,
+  projectArtRecipeToBoundThreeLookSpec,
+  projectArtRecipeToRuntimeBinding,
+  readArtRecipePromptPreference,
   requiresVisualCraft,
+  resolveArtRecipeForPrompt,
   resolveLookSpecForPrompt,
   resolveProjectSceneAuditPolicy,
   resolvePromptStart,
@@ -584,6 +589,13 @@ export async function initStudioProject(
       const stampedEditableDoc = PersistedEditableDocumentSchema.parse(preset.editableDocument);
       await writeFile(editableDocPath, `${JSON.stringify(stampedEditableDoc, null, 2)}\n`, "utf8");
 
+      // 4b. Emit the validated plan's compact `src/art-recipe.json` runtime binding inside private scaffold.
+      await writeFile(
+        path.join(scaffoldTmp, "src/art-recipe.json"),
+        `${JSON.stringify(plan.runtimeArtBinding, null, 2)}\n`,
+        "utf8",
+      );
+
       // 5. Schema-verify `src/config.json` and `src/assets.manifest.json` inside private scaffold before promotion.
       const configPath = path.join(scaffoldTmp, "src/config.json");
       const validatedConfig = GameConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
@@ -615,16 +627,42 @@ export async function initStudioProject(
       config.playtestMode = "generic-interactive";
       await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
       if (engine.id === "three-3d") {
-        const boundLookSpec = buildBoundThreeLookSpec({
-          ...(policyCue ? { prompt: policyCue } : {}),
-          ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
-          ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
-          ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
-          ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
-        });
+        const explicitArtPreference = prompt ? readArtRecipePromptPreference(prompt) : undefined;
+        const artRecipeHint = !explicitArtPreference
+          ? [
+              visualDirection,
+              params.lookPreset === "unbound-neon" ? "neon nocturnal" : undefined,
+              params.lookPreset === "pixel-diorama-3d" ? "diorama" : undefined,
+            ]
+              .filter((part): part is string => Boolean(part && part.trim()))
+              .join(" | ") || undefined
+          : undefined;
+        const artRecipeSourcePrompt = explicitArtPreference
+          ? prompt!
+          : (policyCue ?? (visualDirection ? "" : (prompt ?? "")));
+        const resolvedArtRecipe = explicitArtPreference
+          ? ART_RECIPE_PRESETS[explicitArtPreference.family]
+          : resolveArtRecipeForPrompt(artRecipeSourcePrompt, artRecipeHint);
+        const runtimeArtBinding = projectArtRecipeToRuntimeBinding(resolvedArtRecipe);
+
+        const boundLookSpec =
+          explicitArtPreference && !params.lookPreset && !params.preparedOriginal
+            ? projectArtRecipeToBoundThreeLookSpec(resolvedArtRecipe)
+            : buildBoundThreeLookSpec({
+                ...(policyCue ? { prompt: policyCue } : {}),
+                ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
+                ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+                ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+                ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
+              });
         await writeFile(
           path.join(scaffoldTmp, "src/look-spec.json"),
           `${JSON.stringify(boundLookSpec, null, 2)}\n`,
+          "utf8",
+        );
+        await writeFile(
+          path.join(scaffoldTmp, "src/art-recipe.json"),
+          `${JSON.stringify(runtimeArtBinding, null, 2)}\n`,
           "utf8",
         );
       }
