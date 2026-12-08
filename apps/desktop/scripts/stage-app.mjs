@@ -135,7 +135,7 @@ const stagedSharpPlugin = {
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
-const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Promise.all([
+const [mainBuild, preloadBuild, workerBuild, rigWorkerBuild, mcpBuild, acpRelayBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "main", "index.ts")],
     outfile: path.join(stageDir, "dist", "main.mjs"),
@@ -169,6 +169,19 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["esbuild"],
+    plugins: [stagedSharpPlugin],
+    banner: {
+      js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
+    },
+  }),
+  build({
+    entryPoints: [path.join(repoRoot, "packages", "core", "src", "humanoid-rig", "rig-worker.ts")],
+    outfile: path.join(workerStageDir, "rig-worker.mjs"),
+    bundle: true,
+    metafile: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
     plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
@@ -256,6 +269,12 @@ assertAllowedMetafileBundle(
   workerBuild,
   new Set(["esbuild"]),
   { requiredInputSubstrings: ["desktop-browser-transport", "glb-wasm-optimizer"] },
+);
+assertAllowedMetafileBundle(
+  "rig-worker.mjs",
+  rigWorkerBuild,
+  new Set(),
+  { requiredInputSubstrings: ["humanoid-rig/engine"] },
 );
 assertAllowedMetafileBundle("pressmake-mcp.mjs", mcpBuild, new Set(["esbuild"]));
 assertAllowedMetafileBundle("acp-stdio-relay.mjs", acpRelayBuild, new Set());

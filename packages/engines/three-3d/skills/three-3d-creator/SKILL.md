@@ -62,7 +62,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 ```
 
 ## 4. Assets, Batching, Clean Cover & Verification
-- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`) → `resume_media` → `process_3d_actor` (`+Y` up, `-Z` forward).
+- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"` → A-pose + local 22-joint/10-clip rig) → `resume_media` → `process_3d_actor` (`autoRig: true`).
 - Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
 - **3D Audio** — Use `pressmake_audio` for each external capability in tool guidance (1 looping BGM for music, 3–5 core cues for SFX). Save the returned format under `assets/audio/`. Collect pending jobs with `resume_media`. Wire `createThreeAudioBridge` and its telemetry, with procedural audio for missing capabilities. See `references/combat-and-telemetry.md`.
 - **Skill / Combat GPU VFX (3-Tier Workflow)**: Always use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` (or `/vfx-presets`) instead of hand-coded particle spheres.

@@ -37,6 +37,7 @@ import {
   DEFAULT_VOXA_MODEL,
   formatVoxa3dConcurrencyQueueHint,
   pollVoxaMcpModel3dJob,
+  prepareVoxaHumanoidTextRequest,
   resolveVoxaMode,
   submitVoxaMcpModel3dJob,
 } from "./voxa-mcp.js";
@@ -657,6 +658,12 @@ export function computeModel3dRequestFingerprint(params: {
   }
   if (req.animationInPlace !== undefined) {
     semantic.animationInPlace = req.animationInPlace;
+  }
+  if (params.protocol === "voxa-3d-mcp" && req.mode === "text-to-3d" &&
+      req.assetProfile === "animated-humanoid" && req.poseEncodingVersion !== undefined) {
+    semantic.assetProfile = req.assetProfile;
+    semantic.posePreset = req.posePreset;
+    semantic.poseEncodingVersion = req.poseEncodingVersion;
   }
   if (req.referenceImage !== undefined) {
     const cleanB64 = req.referenceImage.bytesBase64.trim().replace(/\s+/g, "");
@@ -3464,8 +3471,23 @@ export function claimModel3dSubmission(
     "projectId" | "config" | "request" | "journal" | "meshyRefine" | "ownerPid" | "initialStatus" | "collectionOptions"
   >,
 ): ClaimedModel3dSubmission {
-  const req = Model3dGenerationRequestSchema.parse(params.request);
+  const rawParsed = Model3dGenerationRequestSchema.parse(params.request);
   const { config, journal } = params;
+  const existing = journal.getJobByOperationId?.(params.projectId, "model3d", rawParsed.idempotencyKey);
+  const effectiveAssetProfile = rawParsed.assetProfile ?? params.collectionOptions?.assetProfile;
+  const shouldApplyHumanoidPose =
+    config.protocol === "voxa-3d-mcp" &&
+    rawParsed.mode === "text-to-3d" &&
+    effectiveAssetProfile === "animated-humanoid" &&
+    !(existing && !existing.model3dResume?.poseEncodingVersion);
+  const posePreset = rawParsed.posePreset ?? params.collectionOptions?.posePreset;
+  const req = shouldApplyHumanoidPose
+    ? prepareVoxaHumanoidTextRequest({
+        ...rawParsed,
+        assetProfile: "animated-humanoid",
+        ...(posePreset ? { posePreset } : {}),
+      })
+    : { ...rawParsed, poseEncodingVersion: undefined };
   const animationInputs = [req.animationPreset, ...(req.animationPresets ?? []),
     ...Object.entries(req.animationActions ?? {}).flat()];
   if (animationInputs.some((value) => typeof value === "string" &&
@@ -3509,13 +3531,15 @@ export function claimModel3dSubmission(
     pbr: req.texture && req.pbr,
     targetPolycount: effectiveTargetPolycount,
     assetTier: resolvedAssetTier,
+    ...(req.assetProfile !== undefined ? { assetProfile: req.assetProfile } : {}),
+    ...(req.posePreset !== undefined ? { posePreset: req.posePreset } : {}),
+    ...(req.poseEncodingVersion !== undefined ? { poseEncodingVersion: req.poseEncodingVersion } : {}),
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
     ...(req.animationPresets !== undefined ? { animationPresets: req.animationPresets } : {}),
     ...(req.animationActions !== undefined ? { animationActions: req.animationActions } : {}),
     ...(req.animationInPlace !== undefined ? { animationInPlace: req.animationInPlace } : {}),
   };
-  const existing = journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey);
   // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.
   const fingerprintModel = config.protocol === "voxa-3d-mcp" && existing &&
     resolveVoxaMode(existing.model, req.texture) === model ? existing.model : model;
@@ -3589,7 +3613,9 @@ export async function executeClaimedModel3dSubmission(
       let submitted: Model3dSubmitResult;
       for (let retries = 0; ; retries++) {
         try {
-          submitted = await submitModel3dJob(config, submission, signal);
+          submitted = config.protocol === "voxa-3d-mcp"
+            ? await submitVoxaMcpModel3dJob(config, submission, signal, "claimed")
+            : await submitModel3dJob(config, submission, signal);
           break;
         } catch (error) {
           if (!(error instanceof Model3dProviderError) || !error.waitingForCapacity ||
