@@ -13,10 +13,8 @@ import {
   type AssertionResult,
   type GameSnapshot,
   type InputTraceStep,
-  type GameplayMode,
   type PlaytestEvidence,
   type PlaytestProfile,
-  type RenderMode,
   type RuntimeEnvironmentInfo,
   type VisualAssessment,
 } from "@pressmake/protocol";

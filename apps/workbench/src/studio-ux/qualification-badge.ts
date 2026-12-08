@@ -1,4 +1,4 @@
-import type { TargetDeviceProfileId } from "@pressmake/protocol";
+import type { EngineId, TargetDeviceProfileId } from "@pressmake/protocol";
 import {
   listCoreExportTargets,
   listQuarantinedExtensionTargets,
@@ -356,7 +356,7 @@ const CORE_WEB_COPY: Readonly<
 };
 
 export interface RenderGroupedExportTargetsOptions {
-  readonly engineId?: "phaser-2d" | "three-3d" | "godot-4" | undefined;
+  readonly engineId?: EngineId | undefined;
   readonly canExportBuilt: boolean;
   readonly selectedExtensionId?: string | null;
   readonly onTriggerCoreTarget: (id: CoreWebExportTargetItem["id"]) => void;

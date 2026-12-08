@@ -28,25 +28,17 @@ import {
   type CloudShipCheckState,
 } from "./cloud-publish/cloud-publish-panel.js";
 import { captureCleanCloudCover } from "./cloud-publish/clean-cover-capture.js";
-import type { ExportTargetsGroupedResponse, FourLayerQualificationReportResponse } from "./types.js";
+import type {
+  ExportTargetProfileItem,
+  ExportTargetsGroupedResponse,
+  FourLayerQualificationReportResponse,
+} from "./types.js";
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "settings" | "shell" | "stage" | "state" | "stream"
 > & { uiMode?: WorkbenchAppContext["uiMode"] };
 
-interface ExportTargetProfileMeta {
-  id: string;
-  label: string;
-  category: string;
-  format: "html" | "zip";
-  maxBytes: number;
-  description?: string;
-  outputKind?: "scaffold";
-  surfaceTier?: "core_web" | "quarantined_extension";
-  maturity?: "production" | "scaffold";
-}
-
-const DEFAULT_EXPORT_PROFILE: ExportTargetProfileMeta = EXPORT_TARGET_PROFILES.mraid;
+const DEFAULT_EXPORT_PROFILE = EXPORT_TARGET_PROFILES.mraid;
 
 type CloudProviderId = "cloudflare-pages" | "s3-r2" | "github-pages" | "byo-zip";
 type GodotDesktopPlatform = "macOS" | "Windows Desktop" | "Linux";
@@ -87,7 +79,6 @@ export function createExportPopover(
   let qualificationKey: string | null = null;
   const groupedEngines = new Set<string>();
   let groupedExtensionSelection: string | null = null;
-  let visibleGroupedOption: HTMLOptionElement | null = null;
   let fullShipCheckBusy = false;
   let shipCheckOwnerSeq: number | null = null;
   let shipCheckOwnerKey: string | null = null;
@@ -559,7 +550,6 @@ export function createExportPopover(
     const report = target && publishTargetKey(target) === qualificationKey && latestQualificationReport
       ? latestQualificationReport
       : buildFallbackQualificationReport(projectState.snapshot, target?.revision);
-    const engineId = narrowEngineId(target?.engineId);
     renderQualificationBadges(
       typeof document !== "undefined" ? document.getElementById("export-popover-qualification") : null,
       report,
@@ -579,7 +569,7 @@ export function createExportPopover(
       typeof document !== "undefined" ? document.getElementById("export-grouped-panel") : null,
       latestGroupedTargets,
       {
-        engineId,
+        engineId: target?.engineId,
         canExportBuilt: Boolean(target?.revision),
         selectedExtensionId: dom.selExportFactoryTarget?.value || null,
         onTriggerCoreTarget: (coreId) => {
@@ -678,9 +668,20 @@ export function createExportPopover(
     dom.btnOpenCloudPublish.disabled = !canExportBuilt;
   }
 
-  const exportProfiles = new Map<string, ExportTargetProfileMeta>(
+  const exportProfiles = new Map<string, ExportTargetProfileItem>(
     EXPORT_TARGET_PROFILE_LIST.map((profile) => [profile.id, profile]),
   );
+  const exportTargetSelect = dom.selExportFactoryTarget;
+  const adExportOptions = exportTargetSelect.querySelector?.<HTMLOptGroupElement>('[data-i18n-label="export.adGroup"]');
+  const webExportOptions = exportTargetSelect.querySelector?.<HTMLOptGroupElement>('[data-i18n-label="export.webGroup"]');
+  if (adExportOptions && webExportOptions) {
+    for (const profile of EXPORT_TARGET_PROFILE_LIST) {
+      const option = document.createElement("option");
+      option.value = profile.id;
+      const group = profile.category === "playable-ad" ? adExportOptions : webExportOptions;
+      group.appendChild(option);
+    }
+  }
   let configuredDeployProviders = new Set<string>();
   let exportFactoryBusy = false;
   let cloudPublishBusy = false;
@@ -932,39 +933,29 @@ export function createExportPopover(
 
   function renderExportFactoryProfileMeta(): void {
     const creatorMode = isCreatorUiMode();
-    for (const option of dom.selExportFactoryTarget.querySelectorAll?.<HTMLOptionElement>("option") ?? []) {
-      if (option.value && !isCoreExportProfile(option.value)) option.setAttribute("data-dev-only", "true");
+    const selectedId = exportTargetSelect.value;
+    const groupedSelection = groupedExtensionSelection === selectedId;
+    for (const option of exportTargetSelect.querySelectorAll?.<HTMLOptionElement>("option") ?? []) {
+      const profile = exportProfiles.get(option.value);
+      if (!profile || !isExportTargetId(option.value)) continue;
+      const hidden = creatorMode && profile.surfaceTier !== "core_web" && !(groupedSelection && option.value === selectedId);
+      option.hidden = hidden;
+      option.disabled = hidden;
+      localizedText(option, `export.option.${option.value}`, {
+        format: profile.format,
+        maxBytes: formatBytes(profile.maxBytes).replace(/\.0 ([A-Z]+)$/, " $1"),
+      });
     }
-    visibleGroupedOption?.removeAttribute("data-grouped-export-selection");
-    visibleGroupedOption = null;
-    syncSelectDevOnlyOptions(dom.selExportFactoryTarget, creatorMode);
-    if (
-      creatorMode &&
-      groupedExtensionSelection === dom.selExportFactoryTarget.value &&
-      !isCoreExportProfile(dom.selExportFactoryTarget.value)
-    ) {
-      const selected = dom.selExportFactoryTarget.selectedOptions[0];
-      if (selected) {
-        selected.hidden = false;
-        selected.disabled = false;
-        selected.dataset.groupedExportSelection = "true";
-        visibleGroupedOption = selected;
-      }
-    } else if (creatorMode && !isCoreExportProfile(dom.selExportFactoryTarget.value)) {
-      dom.selExportFactoryTarget.value = "itch-zip";
+    if (adExportOptions) adExportOptions.hidden = !adExportOptions.querySelector("option:not([hidden])");
+    if (creatorMode && !groupedSelection && !isCoreExportProfile(selectedId)) {
+      exportTargetSelect.value = "itch-zip";
     }
-    dom.selExportFactoryTarget.disabled = exportFactoryBusy;
-    const targetId = dom.selExportFactoryTarget.value || (creatorMode ? "itch-zip" : "mraid");
-    const profile = exportProfiles.get(targetId) ?? DEFAULT_EXPORT_PROFILE;
+    exportTargetSelect.disabled = exportFactoryBusy;
+    const targetId = exportTargetSelect.value || (creatorMode ? "itch-zip" : DEFAULT_EXPORT_PROFILE.id);
+    const profile: ExportTargetProfileItem = exportProfiles.get(targetId) ?? DEFAULT_EXPORT_PROFILE;
     const target = getExportTarget();
-    const isGodot = target?.engineId === "godot-4";
-    const godotOnlyWebTargets = new Set([
-      "itch-zip",
-      "telegram-miniapp",
-      "discord-activity",
-      "desktop-launcher-zip",
-    ]);
-    const incompatibleGodot = isGodot && !godotOnlyWebTargets.has(targetId);
+    const engineId = target?.engineId;
+    const incompatibleEngine = engineId !== undefined && profile.supportedEngines?.includes(engineId) === false;
 
     dom.exportFactoryFormatBadge.textContent = `${profile.format.toUpperCase()} · ≤ ${formatBytes(profile.maxBytes)}`;
     const description = document.createElement("span");
@@ -979,17 +970,16 @@ export function createExportPopover(
       localizedText(label, "export.extensionUnverified");
       dom.exportFactoryProfileMeta.appendChild(label);
     }
-    if (incompatibleGodot) {
+    if (incompatibleEngine) {
       const hint = document.createElement("span");
-      localizedText(hint, "export.godotIncompatible");
+      localizedText(hint, engineId === "godot-4" ? "export.godotIncompatible" : "export.engineIncompatible");
       dom.exportFactoryProfileMeta.appendChild(hint);
     }
-    dom.btnExportFactoryRun.disabled = exportFactoryBusy || !target?.revision || incompatibleGodot;
+    dom.btnExportFactoryRun.disabled = exportFactoryBusy || !target?.revision || incompatibleEngine;
   }
 
   function isCoreExportProfile(targetId: string): boolean {
-    const tier = exportProfiles.get(targetId)?.surfaceTier;
-    return tier ? tier === "core_web" : targetId === "itch-zip";
+    return exportProfiles.get(targetId)?.surfaceTier === "core_web";
   }
 
   function renderGodotDesktopSection(): void {
@@ -1021,23 +1011,21 @@ export function createExportPopover(
           : [];
       for (const entry of list) {
         if (!entry || typeof entry !== "object") continue;
-        const item = entry as Partial<ExportTargetProfileMeta>;
+        const item = entry as Partial<ExportTargetProfileItem>;
         if (!item.id || !item.label || (item.format !== "html" && item.format !== "zip")) continue;
         const existing = exportProfiles.get(item.id);
         exportProfiles.set(item.id, {
+          ...existing,
           id: item.id,
           label: item.label,
           category: item.category ?? existing?.category ?? "platform",
           format: item.format,
           maxBytes: typeof item.maxBytes === "number" ? item.maxBytes : existing?.maxBytes ?? DEFAULT_EXPORT_PROFILE.maxBytes,
           ...(item.description ? { description: item.description } : {}),
-          ...((item.outputKind ?? existing?.outputKind) === "scaffold" ? { outputKind: "scaffold" } : {}),
-          ...((item.surfaceTier ?? existing?.surfaceTier)
-            ? { surfaceTier: (item.surfaceTier ?? existing?.surfaceTier)! }
-            : {}),
-          ...((item.maturity ?? existing?.maturity)
-            ? { maturity: (item.maturity ?? existing?.maturity)! }
-            : {}),
+          ...(item.outputKind === "scaffold" ? { outputKind: item.outputKind } : {}),
+          ...(item.surfaceTier ? { surfaceTier: item.surfaceTier } : {}),
+          ...(item.maturity ? { maturity: item.maturity } : {}),
+          ...(Array.isArray(item.supportedEngines) ? { supportedEngines: item.supportedEngines } : {}),
         });
       }
       renderExportFactoryProfileMeta();
@@ -1058,9 +1046,9 @@ export function createExportPopover(
         dom.inpGodotDesktopAppName.value = snap.project.name;
       }
       if (snap.project.engineId === "godot-4") {
-        const current = dom.selExportFactoryTarget.value;
-        if (!["itch-zip", "telegram-miniapp", "discord-activity", "desktop-launcher-zip"].includes(current)) {
-          dom.selExportFactoryTarget.value = "desktop-launcher-zip";
+        const current = exportProfiles.get(exportTargetSelect.value);
+        if (!current?.supportedEngines?.includes(snap.project.engineId)) {
+          exportTargetSelect.value = "desktop-launcher-zip";
         }
       }
     }
@@ -1101,7 +1089,7 @@ export function createExportPopover(
       shell.showToast(t("export.unavailable"), 3600);
       return;
     }
-    const selectedId = dom.selExportFactoryTarget.value || "mraid";
+    const selectedId = dom.selExportFactoryTarget.value || DEFAULT_EXPORT_PROFILE.id;
     const allowGroupedExtension = groupedExtensionSelection === selectedId;
     const targetId = isCreatorUiMode() && !isCoreExportProfile(selectedId) && !allowGroupedExtension ? "itch-zip" : selectedId;
     const profile = exportProfiles.get(targetId) ?? DEFAULT_EXPORT_PROFILE;

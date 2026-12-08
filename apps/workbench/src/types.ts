@@ -19,7 +19,6 @@ import type {
   EditCommandInput,
   EditPatchValue,
   EditablePropSpec,
-  EngineId,
   FixedVersionSharePayload,
   ImageAssetGenerationOutcome,
   LiveGrowthMediaRef,
@@ -88,6 +87,11 @@ import type {
   UserPromptImageAttachment,
   WorkspaceEditConflict,
 } from "@pressmake/protocol";
+import type {
+  CoreWebExportTarget,
+  ExportTargetProfile,
+  QuarantinedExportTargetProfile,
+} from "@pressmake/protocol/export-profiles";
 
 export type {
   AiRequestErrorDiagnosis,
@@ -1578,14 +1582,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     defaultFileName?: string,
   ): Promise<{ canceled: true } | { canceled: false; path: string }>;
   listExportTargetProfiles?(): Promise<
-    Array<{
-      id: string;
-      label: string;
-      category: string;
-      format: "html" | "zip";
-      maxBytes: number;
-      description: string;
-    }>
+    Readonly<Record<string, ExportTargetProfileItem>> | readonly ExportTargetProfileItem[]
   >;
   exportTargetPackage?(req: {
     projectId: string;
@@ -1878,30 +1875,17 @@ export interface FourLayerQualificationReportResponse {
   generatedAt: string;
 }
 
-export interface CoreWebExportTargetItem {
-  id: "fixed-link-qr" | "itch-zip" | "single-file-html";
-  label: string;
-  labelZh: string;
-  format: "url_qr" | "zip" | "html";
-  surfaceTier: "core_web";
-  maturity: "production";
-  supportedEngines: readonly EngineId[];
-  profileId?: string;
-  unsupportedEngineNotice?: string;
-}
-
-export interface QuarantinedExportProfileItem {
+export type ExportTargetProfileItem = Pick<ExportTargetProfile, "label" | "format" | "maxBytes" | "outputKind"> &
+  Partial<Pick<ExportTargetProfile, "category" | "surfaceTier" | "maturity" | "supportedEngines">> & {
   id: string;
-  label: string;
-  category: "playable-ad" | "platform" | "desktop";
-  format: "html" | "zip";
-  surfaceTier: "quarantined_extension";
-  maturity: "production" | "scaffold";
-  quarantineReason?: string;
-  outputKind?: "scaffold";
-  maxBytes: number;
-  supportedEngines: readonly EngineId[];
-}
+  description?: string;
+};
+
+export type CoreWebExportTargetItem = CoreWebExportTarget;
+export type QuarantinedExportProfileItem = Pick<QuarantinedExportTargetProfile,
+  "id" | "label" | "category" | "format" | "surfaceTier" | "maturity" |
+  "quarantineReason" | "outputKind" | "maxBytes" | "supportedEngines"
+>;
 
 export interface ExportTargetsGroupedResponse {
   coreWeb: readonly CoreWebExportTargetItem[];

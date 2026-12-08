@@ -6,6 +6,7 @@ import {
   type ArtRecipeFamilyId,
   type EnhancePromptResult,
 } from "@pressmake/protocol";
+import { EXPORT_TARGET_PROFILE_LIST } from "@pressmake/protocol/export-profiles";
 import { resolveChromiumBinary } from "./browser.js";
 import { createBuiltWorkbenchDistLoader } from "./workbench-dist-fixture.js";
 
@@ -78,6 +79,7 @@ afterAll(async () => {
 
 async function openStudioUxWorkbench(opts: {
   hasProject: boolean;
+  projectEngine?: "three-3d" | "godot-4";
   aiReady?: boolean;
   communityFixture?: boolean;
   managedProjects?: Array<{
@@ -217,7 +219,7 @@ async function openStudioUxWorkbench(opts: {
   const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
 
   await page.addInitScript(
-    ({ hasProject, aiReady, gameOrigin, session, recipes, communityPlayUrl, managedProjects }) => {
+    ({ hasProject, aiReady, gameOrigin, session, recipes, communityPlayUrl, managedProjects, projectEngine }) => {
       window.localStorage.setItem("pressmake.uiMode", "creator");
       const uxQa: UxQaState = {
         artApplies: [],
@@ -259,7 +261,7 @@ async function openStudioUxWorkbench(opts: {
         documentView: {
           schemaVersion: 1,
           projectId: "ux-proj-1",
-          engineId: "three-3d",
+          engineId: projectEngine,
           skeletonId: "skyward-drift",
           documentRevision: docRevision,
           specs: [
@@ -359,7 +361,7 @@ async function openStudioUxWorkbench(opts: {
         project: {
           projectId: "ux-proj-1",
           name: "Coastal Kart",
-          engineId: "three-3d",
+          engineId: projectEngine,
           skeletonId: "skyward-drift",
         },
         workspaceDir: "/fixture/coastal-kart",
@@ -725,6 +727,7 @@ async function openStudioUxWorkbench(opts: {
       recipes: recipesPayload,
       communityPlayUrl: opts.communityFixture ? COMMUNITY_PLAY_URL : null,
       managedProjects: opts.managedProjects ?? [],
+      projectEngine: opts.projectEngine ?? "three-3d",
     },
   );
 
@@ -734,6 +737,29 @@ async function openStudioUxWorkbench(opts: {
 }
 
 describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
+  it("uses the same Godot compatibility for grouped exports and the factory select", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: true, projectEngine: "godot-4" });
+    await p.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setUiMode("developer"));
+    await p.locator("#btn-export-zip").click();
+    await p.locator("#btn-open-share-feedback").click();
+    const modal = p.locator("#export-factory-modal");
+    const advanced = modal.locator("#export-extensions-details");
+    await advanced.locator("summary").click();
+    await modal.locator("#export-factory-legacy-config > summary").click();
+    const select = modal.locator("#sel-export-factory-target");
+    const run = modal.locator("#btn-export-factory-run");
+
+    for (const profile of EXPORT_TARGET_PROFILE_LIST) {
+      const supported = profile.supportedEngines.includes("godot-4");
+      const selector = profile.surfaceTier === "core_web"
+        ? `[data-core-export-id="${profile.id}"]`
+        : `[data-extension-target-id="${profile.id}"]`;
+      expect(await modal.locator(selector).isEnabled(), profile.id).toBe(supported);
+      await select.selectOption(profile.id);
+      expect(await run.isEnabled(), profile.id).toBe(supported);
+    }
+  });
+
   it("keeps Welcome & Composer inputs 0-jump and 0-flicker while typing with a calm plain-language style pill and zero internal jargon", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: false });
 
@@ -1049,11 +1075,23 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await advDetails.evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
     expect(await advDetails.locator(".pm-scaffold-tag").count()).toBeGreaterThanOrEqual(4);
     expect(await advDetails.locator("[data-extension-target-id]").count()).toBe(14);
-    await advDetails.locator('[data-extension-target-id="mraid"]').click();
     const selectedProfile = modal.locator("#sel-export-factory-target");
+    const availableProfiles = selectedProfile.locator("option");
+    expect(await availableProfiles.evaluateAll((options: HTMLOptionElement[]) => options.map((option) => option.value)))
+      .toEqual(EXPORT_TARGET_PROFILE_LIST.map(({ id }) => id));
+    expect(await selectedProfile.locator('option[value="meta"]').textContent()).toContain(".html · ≤2 MB");
+    expect(await selectedProfile.evaluate((el: HTMLSelectElement) =>
+      Array.from(el.options).filter((option) => !option.hidden).map((option) => option.value),
+    )).toEqual(["itch-zip"]);
+
+    await advDetails.locator('[data-extension-target-id="mraid"]').click();
     expect(await selectedProfile.inputValue()).toBe("mraid");
-    expect(await selectedProfile.evaluate((el: HTMLSelectElement) => getComputedStyle(el.selectedOptions[0]!).display))
-      .not.toBe("none");
+    expect(await selectedProfile.evaluate((el: HTMLSelectElement) => {
+      const option = el.selectedOptions[0]!;
+      const group = option.parentElement as HTMLOptGroupElement;
+      return !option.disabled && !group.disabled && getComputedStyle(option).display !== "none" &&
+        getComputedStyle(group).display !== "none";
+    })).toBe(true);
     expect(await modal.locator("#btn-export-factory-run").isEnabled()).toBe(true);
 
     // 4. Stateful share bundle (LAN zero-config vs honest public_static credential requirement)

@@ -84,7 +84,7 @@ const PLATFORM_SCAFFOLD_QUARANTINE_REASON =
 const DESKTOP_LAUNCHER_QUARANTINE_REASON =
   "Advanced desktop loopback launcher extension isolated per ADR-006; not equivalent to native desktop distribution.";
 
-export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTargetProfile>> = {
+const exportTargetProfiles = {
   mraid: {
     id: "mraid",
     version: "1.0.0",
@@ -364,7 +364,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     ],
     supportedEngines: ALL_WEB_ENGINES,
   },
-};
+} as const satisfies Readonly<Record<ExportTargetId, ExportTargetProfile>>;
+
+export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTargetProfile>> = exportTargetProfiles;
 
 export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] = Object.freeze(
   Object.values(EXPORT_TARGET_PROFILES).map((profile) => {
@@ -373,6 +375,8 @@ export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] = Object
   }),
 );
 Object.freeze(EXPORT_TARGET_PROFILES);
+
+const itchZipProfile = exportTargetProfiles["itch-zip"];
 
 /**
  * Default Web-first core delivery options per ADR-006:
@@ -391,14 +395,14 @@ export const CORE_WEB_EXPORT_TARGETS: readonly CoreWebExportTarget[] = Object.fr
     supportedEngines: ALL_WEB_ENGINES,
   }),
   Object.freeze({
-    id: "itch-zip",
-    label: EXPORT_TARGET_PROFILES["itch-zip"].label,
+    id: itchZipProfile.id,
+    label: itchZipProfile.label,
     labelZh: "标准 HTML5 ZIP 导出包",
-    format: "zip",
-    surfaceTier: "core_web",
-    maturity: "production",
-    supportedEngines: EXPORT_TARGET_PROFILES["itch-zip"].supportedEngines,
-    profileId: "itch-zip",
+    format: itchZipProfile.format,
+    surfaceTier: itchZipProfile.surfaceTier,
+    maturity: itchZipProfile.maturity,
+    supportedEngines: itchZipProfile.supportedEngines,
+    profileId: itchZipProfile.id,
   }),
   Object.freeze({
     id: "single-file-html",

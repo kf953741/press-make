@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CORE_WEB_EXPORT_TARGETS,
   EXPORT_TARGET_PROFILES,
@@ -42,6 +42,10 @@ describe("@pressmake/protocol — export-profiles & draco-limits", () => {
     const coreProfiles = listCoreExportTargetProfiles();
     const quarantined = listQuarantinedExtensionTargets();
     expect(coreProfiles.map((p) => p.id)).toEqual(["itch-zip"]);
+    const { id, label, format, surfaceTier, maturity, supportedEngines } = getExportTargetProfile("itch-zip");
+    expect(CORE_WEB_EXPORT_TARGETS.find((target) => target.profileId === id)).toMatchObject({
+      id, label, format, surfaceTier, maturity, supportedEngines,
+    });
     expect(quarantined).toHaveLength(14);
     expect(isQuarantinedExtensionTarget("itch-zip")).toBe(false);
     expect(isQuarantinedExtensionTarget("mraid")).toBe(true);
@@ -50,7 +54,7 @@ describe("@pressmake/protocol — export-profiles & draco-limits", () => {
     expect(getExportTargetProfile("meta").maxBytes).toBe(2 * 1024 * 1024);
   });
 
-  it("enforces Draco input/memory bounds and releases borrowed handles", () => {
+  it("enforces Draco input and memory bounds", () => {
     expect(MAX_DRACO_INPUT_BYTES).toBe(64 * 1024 * 1024);
     expect(MAX_DRACO_OUTPUT_BYTES).toBe(96 * 1024 * 1024);
     expect(MAX_DRACO_VERTICES).toBe(2_000_000);
@@ -70,10 +74,22 @@ describe("@pressmake/protocol — export-profiles & draco-limits", () => {
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
       0x05, 0x05, 0x01, 0x01, 0x10, 0x80, 0x20,
     ]);
+  });
 
+  it("forgets only the cached wrapper for a borrowed handle", () => {
     const cls = {};
-    const cache: Record<number, unknown> = { 7: { ptr: 7 } };
-    forgetDracoBorrowedHandle({ getCache: () => cache }, { ptr: 7, __class__: cls });
-    expect(cache).toEqual({});
+    const handle = { ptr: 7, __class__: cls };
+    const cache = { 0: { ptr: 0 }, 7: handle, 8: { ptr: 8 } };
+    const module = { getCache: vi.fn(() => cache), destroy: vi.fn() };
+    forgetDracoBorrowedHandle(module, { ptr: 0, __class__: cls });
+    forgetDracoBorrowedHandle(module, { ptr: 7 });
+    forgetDracoBorrowedHandle({}, handle);
+    expect(module.getCache).not.toHaveBeenCalled();
+    expect(cache[7]).toBe(handle);
+
+    forgetDracoBorrowedHandle(module, handle);
+    expect(module.getCache).toHaveBeenCalledExactlyOnceWith(cls);
+    expect(cache).toEqual({ 0: { ptr: 0 }, 8: { ptr: 8 } });
+    expect(module.destroy).not.toHaveBeenCalled();
   });
 });

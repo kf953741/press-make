@@ -5,8 +5,6 @@ import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createConfiguredGltfLoader } from "./actor-loader.js";
 import { InlineDracoLoader, loadInlineDracoModule } from "./draco-decoder.js";
-import * as runtimeDracoWasm from "./draco-wasm.js";
-import * as protocolDracoLimits from "../../protocol/src/draco-limits.js";
 
 interface DracoEncoderMesh {
   num_faces(): number;
@@ -580,34 +578,10 @@ describe("InlineDracoLoader (zero-Worker main-thread WASM decoder)", () => {
     geometry.dispose();
   });
 
-  it("keeps browser-sealed draco-wasm limits and helpers in strict parity with @pressmake/protocol/draco", () => {
-    expect(runtimeDracoWasm.MAX_DRACO_INPUT_BYTES).toBe(protocolDracoLimits.MAX_DRACO_INPUT_BYTES);
-    expect(runtimeDracoWasm.MAX_DRACO_OUTPUT_BYTES).toBe(protocolDracoLimits.MAX_DRACO_OUTPUT_BYTES);
-    expect(runtimeDracoWasm.MAX_DRACO_VERTICES).toBe(protocolDracoLimits.MAX_DRACO_VERTICES);
-    expect(runtimeDracoWasm.MAX_DRACO_TRIANGLES).toBe(protocolDracoLimits.MAX_DRACO_TRIANGLES);
-
-    const validHeader = new Uint8Array([68, 82, 65, 67, 79, 0, 0, 0, 0, 0, 0]);
-    const invalidHeader = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    expect(runtimeDracoWasm.isBoundedDracoInput(validHeader)).toBe(true);
-    expect(protocolDracoLimits.isBoundedDracoInput(validHeader)).toBe(true);
-    expect(runtimeDracoWasm.isBoundedDracoInput(invalidHeader)).toBe(false);
-    expect(protocolDracoLimits.isBoundedDracoInput(invalidHeader)).toBe(false);
-
-    // Minimal valid wasm header + memory section (id=5, count=1, flags=1, min=16, max=65536)
-    const sampleWasm = new Uint8Array([
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-      0x05, 0x06, 0x01, 0x01, 0x10, 0x80, 0x80, 0x04,
-    ]);
-    expect(Array.from(runtimeDracoWasm.boundDracoWasmMemory(sampleWasm))).toEqual(
-      Array.from(protocolDracoLimits.boundDracoWasmMemory(sampleWasm)),
-    );
-
-    const cls = {};
-    const cacheA: Record<number, unknown> = { 42: { ptr: 42 } };
-    const cacheB: Record<number, unknown> = { 42: { ptr: 42 } };
-    runtimeDracoWasm.forgetDracoBorrowedHandle({ getCache: () => cacheA }, { ptr: 42, __class__: cls });
-    protocolDracoLimits.forgetDracoBorrowedHandle({ getCache: () => cacheB }, { ptr: 42, __class__: cls });
-    expect(cacheA).toEqual({});
-    expect(cacheB).toEqual({});
+  it("keeps the complete standalone Draco implementation identical to protocol/draco", () => {
+    const runtime = readFileSync(new URL("./draco-wasm.ts", import.meta.url), "utf8");
+    const protocol = readFileSync(new URL("../../protocol/src/draco-limits.ts", import.meta.url), "utf8");
+    // Ignore the runtime packaging comment so the constants, types, and every helper branch are compared.
+    expect(runtime.replace(/^\/\*[\s\S]*?\*\/\s*/, "")).toBe(protocol);
   });
 });

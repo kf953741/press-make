@@ -766,10 +766,6 @@
   gap: 10px;
 }
 
-#sel-export-factory-target option[data-grouped-export-selection="true"] {
-  display: block !important;
-}
-
 .pm-export-core-section {
   display: flex;
   flex-direction: column;

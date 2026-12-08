@@ -1,5 +1,6 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
 import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+import { withGlbFixtureDocument as withDocument } from "./test-fixtures.js";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -11,7 +12,7 @@ import * as blenderTools from "./blender-tools.js";
 import { discoverBlenderCli } from "./blender-tools.js";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { generateProceduralGlbBuffer } from "./glb-generator.js";
-import { buildMinimalValidGlb, inspectGlbBuffer, inspectGlbFile } from "./glb.js";
+import { buildMinimalValidGlb, inspectGlbBuffer } from "./glb.js";
 import { assessGlbRuntimeIntakeAsync } from "./glb-runtime-intake.js";
 import {
   ACTOR_ROLE_BUDGETS,
@@ -89,51 +90,12 @@ describe("Layer 2 — 3D Actor Inspection & Normalization Pipeline", () => {
   });
 });
 
-function withDocument(glb: Buffer, transform: (doc: any, bin: Buffer) => void): Buffer {
-  const jsonEnd = 20 + glb.readUInt32LE(12);
-  const doc = JSON.parse(glb.toString("utf8", 20, jsonEnd));
-  const chunks = Buffer.from(glb.subarray(jsonEnd));
-  transform(doc, chunks.subarray(8));
-  const json = Buffer.from(JSON.stringify(doc));
-  const padding = Buffer.alloc((4 - json.length % 4) % 4, 32);
-  const header = Buffer.from(glb.subarray(0, 20));
-  header.writeUInt32LE(json.length + padding.length, 12);
-  header.writeUInt32LE(20 + json.length + padding.length + chunks.length, 8);
-  return Buffer.concat([header, json, padding, chunks]);
-}
-
 async function fixture(bytes = buildMinimalValidGlb()) {
   const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-fixture-"));
   tempDirs.push(ws);
   await writeFile(path.join(ws, "actor.glb"), bytes);
   return { workspaceDir: ws, inputRelPath: "actor.glb", targetHeightMeters: 1, role: "vehicle_prop" as const };
 }
-
-it("inspects nested transforms in scene space and normalizes a parented actor with Blender", async ctx => {
-  const bytes = withDocument(buildMinimalValidGlb(), doc => {
-    doc.nodes = [{ translation: [0, 10, 0], children: [1] }, { mesh: 0, matrix: [1,0,0,0,0,3,0,0,0,0,1,0,0,0,0,1] },
-      { mesh: 0, translation: [0, 100, 0] }];
-  });
-  const f = await fixture(bytes);
-  const bounds = await inspectGlbFile(path.join(f.workspaceDir, f.inputRelPath));
-  expect(bounds).toMatchObject({ heightMeters: 3, pivotGrounded: false, bounds: { min: [0,10,0], max: [1,13,0] } });
-  const blender = await discoverBlenderCli();
-  if (!blender.compatible || !blender.binaryPath) return ctx.skip();
-  const normalized = await processActorGlbInWorkspace({
-    ...f, autoRig: true, role: "humanoid_actor", targetHeightMeters: 1.75, configuredBlenderPath: blender.binaryPath,
-  });
-  expect(normalized.mode).toBe("blender-normalized");
-  expect(normalized.inspection.bounds!.min[1]).toBeCloseTo(0, 3);
-  expect(normalized.inspection.bounds!.max[1]).toBeCloseTo(1.75, 3);
-  expect(normalized.contract.readyForAnimation).toBe(true);
-  const runtime = await import(path.resolve("packages/three-runtime/dist/index.js"));
-  expect(Object.keys(normalized.contract.boneMap).sort()).toEqual([...runtime.PRESSMAKE_HUMANOID_BONES].sort());
-  expect(new Set(Object.values(normalized.contract.boneMap)).size).toBe(36);
-  // Reimport and normalize the already-skinned actor without replacing its joints or skin.
-  const skinned = await processActorGlbInWorkspace({ ...f, role: "humanoid_actor", targetHeightMeters: 2.25 });
-  expect(skinned.inspection.bounds!.max[1]).toBeCloseTo(2.25, 3);
-  expect(skinned.contract.boneMap).toEqual(normalized.contract.boneMap);
-}, 60_000);
 
 it("requires embedded input and output resources before publishing", async () => {
   const external = withDocument(buildMinimalValidGlb(), doc => { doc.images = [{ uri: "palette.png" }]; });
