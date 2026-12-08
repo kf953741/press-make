@@ -33,7 +33,7 @@ import {
   type ActorBudgetTier,
   type Model3dAssetTier,
 } from "@pressmake/protocol";
-import { MAX_DRACO_OUTPUT_BYTES, MAX_DRACO_TRIANGLES, MAX_DRACO_VERTICES } from "@pressmake/three-runtime/draco-wasm";
+import { MAX_DRACO_OUTPUT_BYTES, MAX_DRACO_TRIANGLES, MAX_DRACO_VERTICES } from "@pressmake/protocol/draco";
 import { decodeDracoPrimitive, DRACO_EXTENSION, getDracoDecoderModule, getDracoEncoderModule, inspectGlbBuffer,
   multiplyGltfMatrices, readGlbDocument, transformGltfCoordinate } from "./glb.js";
 import { MESHOPT_EXTENSIONS } from "./gltf-accessors.js";

@@ -21,6 +21,14 @@
     "./vfx-recipe": {
       "types": "./dist/vfx-recipe.d.ts",
       "import": "./dist/vfx-recipe.js"
+    },
+    "./draco": {
+      "types": "./dist/draco-limits.d.ts",
+      "import": "./dist/draco-limits.js"
+    },
+    "./export-profiles": {
+      "types": "./dist/export-profiles.d.ts",
+      "import": "./dist/export-profiles.js"
     }
   },
   "scripts": {

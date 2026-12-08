@@ -148,15 +148,9 @@ importers:
 
   cli:
     dependencies:
-      '@pressmake/agent':
-        specifier: workspace:*
-        version: link:../packages/agent
       '@pressmake/core':
         specifier: workspace:*
         version: link:../packages/core
-      '@pressmake/engine-phaser-2d':
-        specifier: workspace:*
-        version: link:../packages/engines/phaser-2d
       '@pressmake/playtest':
         specifier: workspace:*
         version: link:../packages/playtest
@@ -232,9 +226,6 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@pressmake/three-runtime':
-        specifier: workspace:*
-        version: link:../three-runtime
       draco3dgltf:
         specifier: ^1.5.9
         version: 1.5.9

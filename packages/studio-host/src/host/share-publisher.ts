@@ -2,6 +2,8 @@ import { renderSVG } from "uqr";
 import type { PlaytestEvidence } from "@pressmake/protocol";
 import type { DeployProviderId, DeployReceipt } from "../deploy/types.js";
 import type { LanPreviewSessionInfo } from "../rpc.js";
+import { normalizeDeployedUrl } from "../share/lan-feedback-shared.js";
+export { normalizeDeployedUrl };
 
 export type ShareVerificationStatus =
   | "gameplay_verified"
@@ -126,32 +128,6 @@ const PROVIDER_LABELS_ZH: Record<DeployProviderId | "lan-preview" | "pressmake-c
   "lan-preview": "局域网扫码即玩",
   "pressmake-cloud": "Press Make 云端试玩链接",
 };
-
-export function normalizeDeployedUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new Error("Share URL cannot be empty");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch (err) {
-    throw new Error(`Invalid share URL: "${trimmed}"`, { cause: err });
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Unsupported share URL protocol "${parsed.protocol}"; expected https: or http:`);
-  }
-  if (!parsed.hostname) {
-    throw new Error(`Share URL is missing a hostname: "${trimmed}"`);
-  }
-  parsed.username = "";
-  parsed.password = "";
-  // Strip default ports and normalize root trailing slash cleanly while preserving subpaths.
-  const normalized = parsed.toString();
-  return parsed.pathname === "/" && !parsed.search && !parsed.hash
-    ? normalized.replace(/\/$/, "")
-    : normalized;
-}
 
 export function evaluateRevisionShareReadiness(
   input: EvaluateRevisionShareReadinessInput,

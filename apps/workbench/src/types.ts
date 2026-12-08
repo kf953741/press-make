@@ -19,6 +19,7 @@ import type {
   EditCommandInput,
   EditPatchValue,
   EditablePropSpec,
+  EngineId,
   FixedVersionSharePayload,
   ImageAssetGenerationOutcome,
   LiveGrowthMediaRef,
@@ -1884,7 +1885,7 @@ export interface CoreWebExportTargetItem {
   format: "url_qr" | "zip" | "html";
   surfaceTier: "core_web";
   maturity: "production";
-  supportedEngines: readonly ("phaser-2d" | "three-3d" | "godot-4")[];
+  supportedEngines: readonly EngineId[];
   profileId?: string;
   unsupportedEngineNotice?: string;
 }
@@ -1899,7 +1900,7 @@ export interface QuarantinedExportProfileItem {
   quarantineReason?: string;
   outputKind?: "scaffold";
   maxBytes: number;
-  supportedEngines: readonly ("phaser-2d" | "three-3d" | "godot-4")[];
+  supportedEngines: readonly EngineId[];
 }
 
 export interface ExportTargetsGroupedResponse {

@@ -1,5 +1,5 @@
 import type { ExperienceProbe, GameSnapshot } from "@pressmake/protocol";
-import type { DrainedTrajectory, InputDeliveryBoundary } from "./core-assertions.js";
+import type { DrainedTrajectory, InputDeliveryBoundary } from "./assertion-primitives.js";
 
 export interface RepresentativeAudio {
   audioCueCount: number;

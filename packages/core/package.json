@@ -29,7 +29,6 @@
     "@gltf-transform/extensions": "^4.5.1",
     "@gltf-transform/functions": "^4.5.1",
     "@pressmake/protocol": "workspace:*",
-    "@pressmake/three-runtime": "workspace:*",
     "draco3dgltf": "^1.5.9",
     "jpeg-js": "^0.4.4",
     "meshoptimizer": "^1.3.0",

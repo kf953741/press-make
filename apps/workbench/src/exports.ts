@@ -1,5 +1,10 @@
 import type { PlayableAdMode } from "@pressmake/protocol";
 import {
+  EXPORT_TARGET_PROFILE_LIST,
+  EXPORT_TARGET_PROFILES,
+  isExportTargetId,
+} from "@pressmake/protocol/export-profiles";
+import {
   validateRemixAttributionRecord,
   type CloudRemixAttributionRecord,
 } from "@pressmake/cloud-contract";
@@ -41,25 +46,7 @@ interface ExportTargetProfileMeta {
   maturity?: "production" | "scaffold";
 }
 
-const MB = 1024 * 1024;
-
-const FALLBACK_EXPORT_PROFILES: ReadonlyArray<ExportTargetProfileMeta> = [
-  { id: "mraid", label: "MRAID 3.0 Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "applovin", label: "AppLovin Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "unity-ads", label: "Unity Ads Playable", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "google-ads", label: "Google App Campaigns (ExitApi)", category: "playable-ad", format: "zip", maxBytes: 5 * MB },
-  { id: "meta", label: "Meta Playable Ad (2 MB HTML)", category: "playable-ad", format: "html", maxBytes: 2 * MB },
-  { id: "tiktok-pangle", label: "TikTok / Pangle Playable ZIP", category: "playable-ad", format: "zip", maxBytes: 5 * MB },
-  { id: "mintegral", label: "Mintegral Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "moloco", label: "Moloco Playable (Strict No-XHR)", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "liftoff", label: "Liftoff / Vungle Playable Ad", category: "playable-ad", format: "html", maxBytes: 5 * MB },
-  { id: "itch-zip", label: "itch.io / Web Portal HTML5 ZIP", category: "platform", format: "zip", maxBytes: 500 * MB },
-  { id: "wechat-minigame", label: "WeChat Mini Game Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 20 * MB },
-  { id: "douyin-minigame", label: "Douyin Mini Game Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 20 * MB },
-  { id: "telegram-miniapp", label: "Telegram Mini App Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 50 * MB },
-  { id: "discord-activity", label: "Discord Activity Scaffold", outputKind: "scaffold", category: "platform", format: "zip", maxBytes: 50 * MB },
-  { id: "desktop-launcher-zip", label: "Desktop Double-Click Launcher ZIP", category: "desktop", format: "zip", maxBytes: 500 * MB },
-];
+const DEFAULT_EXPORT_PROFILE: ExportTargetProfileMeta = EXPORT_TARGET_PROFILES.mraid;
 
 type CloudProviderId = "cloudflare-pages" | "s3-r2" | "github-pages" | "byo-zip";
 type GodotDesktopPlatform = "macOS" | "Windows Desktop" | "Linux";
@@ -692,7 +679,7 @@ export function createExportPopover(
   }
 
   const exportProfiles = new Map<string, ExportTargetProfileMeta>(
-    FALLBACK_EXPORT_PROFILES.map((profile) => [profile.id, profile]),
+    EXPORT_TARGET_PROFILE_LIST.map((profile) => [profile.id, profile]),
   );
   let configuredDeployProviders = new Set<string>();
   let exportFactoryBusy = false;
@@ -968,7 +955,7 @@ export function createExportPopover(
     }
     dom.selExportFactoryTarget.disabled = exportFactoryBusy;
     const targetId = dom.selExportFactoryTarget.value || (creatorMode ? "itch-zip" : "mraid");
-    const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
+    const profile = exportProfiles.get(targetId) ?? DEFAULT_EXPORT_PROFILE;
     const target = getExportTarget();
     const isGodot = target?.engineId === "godot-4";
     const godotOnlyWebTargets = new Set([
@@ -981,7 +968,7 @@ export function createExportPopover(
 
     dom.exportFactoryFormatBadge.textContent = `${profile.format.toUpperCase()} · ≤ ${formatBytes(profile.maxBytes)}`;
     const description = document.createElement("span");
-    if (FALLBACK_EXPORT_PROFILES.some(({ id }) => id === targetId)) {
+    if (isExportTargetId(targetId)) {
       localizedText(description, `export.profile.${targetId}` as I18nKey);
     } else {
       description.textContent = profile.description ?? profile.label;
@@ -1042,11 +1029,15 @@ export function createExportPopover(
           label: item.label,
           category: item.category ?? existing?.category ?? "platform",
           format: item.format,
-          maxBytes: typeof item.maxBytes === "number" ? item.maxBytes : existing?.maxBytes ?? 5 * MB,
+          maxBytes: typeof item.maxBytes === "number" ? item.maxBytes : existing?.maxBytes ?? DEFAULT_EXPORT_PROFILE.maxBytes,
           ...(item.description ? { description: item.description } : {}),
           ...((item.outputKind ?? existing?.outputKind) === "scaffold" ? { outputKind: "scaffold" } : {}),
-          ...(item.surfaceTier ? { surfaceTier: item.surfaceTier } : {}),
-          ...(item.maturity ? { maturity: item.maturity } : {}),
+          ...((item.surfaceTier ?? existing?.surfaceTier)
+            ? { surfaceTier: (item.surfaceTier ?? existing?.surfaceTier)! }
+            : {}),
+          ...((item.maturity ?? existing?.maturity)
+            ? { maturity: (item.maturity ?? existing?.maturity)! }
+            : {}),
         });
       }
       renderExportFactoryProfileMeta();
@@ -1113,7 +1104,7 @@ export function createExportPopover(
     const selectedId = dom.selExportFactoryTarget.value || "mraid";
     const allowGroupedExtension = groupedExtensionSelection === selectedId;
     const targetId = isCreatorUiMode() && !isCoreExportProfile(selectedId) && !allowGroupedExtension ? "itch-zip" : selectedId;
-    const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
+    const profile = exportProfiles.get(targetId) ?? DEFAULT_EXPORT_PROFILE;
     const ctaCheck = validatePlayableCtaUrlInput(dom.inpExportFactoryCta.value);
     if (!ctaCheck.ok) {
       shell.showToast(t("export.invalidCta"), 3600);

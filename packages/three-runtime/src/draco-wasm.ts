@@ -1,3 +1,10 @@
+/*
+ * Browser-safe Draco WASM limits & borrowed-handle helpers for `@pressmake/three-runtime`.
+ * Zero external dependencies so the sealed esbuild Three.js game bundler (`packages/engines/three-3d`)
+ * and staged Desktop runtime (`extra-runtime/engine-libs/@pressmake/three-runtime`) compile cleanly.
+ * Kept in strict parity with `@pressmake/protocol/draco` (verified by cross-package tests).
+ */
+
 export const MAX_DRACO_INPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_DRACO_OUTPUT_BYTES = 96 * 1024 * 1024;
 export const MAX_DRACO_VERTICES = 2_000_000;

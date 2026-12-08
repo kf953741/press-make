@@ -15,7 +15,7 @@ import {
   Model3dProviderError,
   type Model3dProviderConfig,
   type Model3dSubmitResult,
-} from "./tripo-meshy.js";
+} from "./model3d-shared.js";
 
 export const DEFAULT_VOXA_MCP_URL = "https://voxa3d.ai/mcp";
 export const DEFAULT_VOXA_MODEL = "textured";

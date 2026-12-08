@@ -11,7 +11,7 @@ import {
   MAX_DRACO_TRIANGLES,
   MAX_DRACO_VERTICES,
   type DracoBorrowedHandle,
-} from "@pressmake/three-runtime/draco-wasm";
+} from "@pressmake/protocol/draco";
 import { probeImageBytes } from "./image-probe.js";
 import { createAccessorReader, dequantizeAccessorComponent, dequantizeAccessorVec3, MESHOPT_EXTENSIONS, parseGltfDataUri } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";

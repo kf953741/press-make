@@ -32,6 +32,12 @@ import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
 import {
+  Model3dProviderError,
+  type Model3dErrorCategory,
+  type Model3dProviderConfig,
+  type Model3dSubmitResult,
+} from "./model3d-shared.js";
+import {
   DEFAULT_VOXA_MAX_WAIT_MS,
   DEFAULT_VOXA_MCP_URL,
   DEFAULT_VOXA_MODEL,
@@ -58,53 +64,12 @@ const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 const VOXA_ARTIFACT_CDN = "cdn.voxa3d.ai";
 const VOXA_CAPACITY_RETRY_LIMIT = 24;
 
-export type Model3dErrorCategory =
-  | "auth"
-  | "rate_limit"
-  | "bad_request"
-  | "server"
-  | "network"
-  | "protocol";
-
-export class Model3dProviderError extends Error {
-  readonly category: Model3dErrorCategory;
-  readonly confirmedNotExecuted: boolean;
-  readonly retryable: boolean;
-  readonly httpStatus?: number;
-  readonly providerCode?: number;
-  readonly waitingForCapacity: boolean;
-  readonly userMessage?: string;
-
-  constructor(
-    message: string,
-    opts: {
-      category: Model3dErrorCategory;
-      confirmedNotExecuted: boolean;
-      retryable: boolean;
-      httpStatus?: number;
-      providerCode?: number;
-      waitingForCapacity?: boolean;
-      userMessage?: string;
-      apiKey?: string;
-      cause?: unknown;
-    },
-  ) {
-    super(redactMediaProviderText(message, opts.apiKey ? [opts.apiKey] : []));
-    this.name =
-      opts.cause instanceof Error && opts.cause.name === "AbortError"
-        ? "AbortError"
-        : "Model3dProviderError";
-    this.category = opts.category;
-    this.confirmedNotExecuted = opts.confirmedNotExecuted;
-    this.retryable = opts.retryable;
-    this.waitingForCapacity = opts.waitingForCapacity === true;
-    if (opts.userMessage !== undefined) {
-      this.userMessage = redactMediaProviderText(opts.userMessage, opts.apiKey ? [opts.apiKey] : []);
-    }
-    if (opts.httpStatus !== undefined) this.httpStatus = opts.httpStatus;
-    if (opts.providerCode !== undefined) this.providerCode = opts.providerCode;
-  }
-}
+export {
+  Model3dProviderError,
+  type Model3dErrorCategory,
+  type Model3dProviderConfig,
+  type Model3dSubmitResult,
+};
 
 export interface MediaJobClaimInputLike {
   projectId: string;
@@ -184,23 +149,6 @@ export interface MediaJobJournalLike {
     providerAccountId?: string;
     idempotencyKey: string;
   }): MediaJobRecord | null;
-}
-
-export interface Model3dProviderConfig {
-  protocol: Model3dAdapterProtocol;
-  providerId?: string;
-  baseUrl?: string;
-  apiKey?: string;
-  model?: string;
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-  diagnosticSecrets?: readonly string[];
-}
-
-export interface Model3dSubmitResult {
-  providerJobId: string;
-  provider: string;
-  model: string;
 }
 
 export interface DownloadModel3dOptions {

@@ -30,7 +30,7 @@ import type {
   RuntimeSessionSnapshot,
 } from "@pressmake/three-runtime/runtime-session";
 import type { DeployProviderId } from "../deploy/types.js";
-import { normalizeDeployedUrl } from "../host/share-publisher.js";
+import { normalizeDeployedUrl } from "./lan-feedback-shared.js";
 import type { CreatorSession } from "../session/creator-session.js";
 import {
   VerificationScheduler,

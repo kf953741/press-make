@@ -13,6 +13,7 @@ import {
   type QualityCheckResult,
   type QualityTier, type VisualAssessment, type VisualAssessmentSubscores, type VisualCraftTelemetry, type VisualViewportEvidence,
 } from "@pressmake/protocol";
+import type { InputDeliveryBoundary } from "./assertion-primitives.js";
 import { decodeStandardPngRgba } from "./png.js";
 import {
   HOST_AUDIO_SILENCE_PEAK,
@@ -1249,7 +1250,7 @@ export async function collectViewportQuality(options: {
   viewport: ViewportId; profile: PlaytestProfile; seed: number;
   artifactDigestHex?: string;
   injectedSafeAreaInsets?: SafeAreaInsets;
-  gameplayTouchProbe?: import("./core-assertions.js").InputDeliveryBoundary["nativeTouch"];
+  gameplayTouchProbe?: InputDeliveryBoundary["nativeTouch"];
   gestureProbeEvidence?: import("@pressmake/protocol").MobileGestureProbeEvidence;
   verifiedCombatInput?: boolean;
   screenshotRef?: string;

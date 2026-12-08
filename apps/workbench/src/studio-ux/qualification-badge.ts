@@ -1,4 +1,8 @@
 import type { TargetDeviceProfileId } from "@pressmake/protocol";
+import {
+  listCoreExportTargets,
+  listQuarantinedExtensionTargets,
+} from "@pressmake/protocol/export-profiles";
 import type {
   CoreWebExportTargetItem,
   ExportTargetsGroupedResponse,
@@ -311,69 +315,12 @@ export function renderQualificationBadges(
 
 // --- Streamlined Grouped Export Targets (3 Core Web Default + Collapsed Extensions/Scaffolds) ---
 
-const MB = 1024 * 1024;
-const WEB_JS_ENGINES: readonly ("phaser-2d" | "three-3d" | "godot-4")[] = ["phaser-2d", "three-3d"];
-const ALL_WEB_ENGINES: readonly ("phaser-2d" | "three-3d" | "godot-4")[] = [
-  "phaser-2d",
-  "three-3d",
-  "godot-4",
-];
-
 export function buildFallbackExportTargetsGrouped(): ExportTargetsGroupedResponse {
-  const coreWeb: CoreWebExportTargetItem[] = [
-    {
-      id: "fixed-link-qr",
-      label: "Fixed-Version Link & QR Code",
-      labelZh: "局域网扫码试玩",
-      format: "url_qr",
-      surfaceTier: "core_web",
-      maturity: "production",
-      supportedEngines: ALL_WEB_ENGINES,
-    },
-    {
-      id: "itch-zip",
-      label: "itch.io / Web Portal HTML5 ZIP",
-      labelZh: "标准 HTML5 ZIP",
-      format: "zip",
-      surfaceTier: "core_web",
-      maturity: "production",
-      supportedEngines: ALL_WEB_ENGINES,
-      profileId: "itch-zip",
-    },
-    {
-      id: "single-file-html",
-      label: "Portable Single-File HTML",
-      labelZh: "单文件 HTML",
-      format: "html",
-      surfaceTier: "core_web",
-      maturity: "production",
-      supportedEngines: WEB_JS_ENGINES,
-      unsupportedEngineNotice: "Godot .wasm/.pck 工程不支持单文件 HTML，请改用标准 HTML5 ZIP。",
-    },
-  ];
-
-  const playableAds: QuarantinedExportProfileItem[] = [
-    { id: "mraid", label: "MRAID 3.0 试玩广告", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "applovin", label: "AppLovin 试玩广告", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "unity-ads", label: "Unity Ads 试玩广告", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "google-ads", label: "Google Ads (ExitApi)", category: "playable-ad", format: "zip", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "meta", label: "Meta Playable (2 MB)", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 2 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "tiktok-pangle", label: "TikTok / Pangle ZIP", category: "playable-ad", format: "zip", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "mintegral", label: "Mintegral 试玩广告", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "moloco", label: "Moloco (Strict No-XHR)", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "liftoff", label: "Liftoff / Vungle", category: "playable-ad", format: "html", surfaceTier: "quarantined_extension", maturity: "production", maxBytes: 5 * MB, supportedEngines: WEB_JS_ENGINES },
-  ];
-
-  const platformScaffolds: QuarantinedExportProfileItem[] = [
-    { id: "wechat-minigame", label: "微信小游戏", category: "platform", format: "zip", surfaceTier: "quarantined_extension", maturity: "scaffold", outputKind: "scaffold", maxBytes: 20 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "douyin-minigame", label: "抖音小游戏", category: "platform", format: "zip", surfaceTier: "quarantined_extension", maturity: "scaffold", outputKind: "scaffold", maxBytes: 20 * MB, supportedEngines: WEB_JS_ENGINES },
-    { id: "telegram-miniapp", label: "Telegram Mini App", category: "platform", format: "zip", surfaceTier: "quarantined_extension", maturity: "scaffold", outputKind: "scaffold", maxBytes: 50 * MB, supportedEngines: ALL_WEB_ENGINES },
-    { id: "discord-activity", label: "Discord Activity", category: "platform", format: "zip", surfaceTier: "quarantined_extension", maturity: "scaffold", outputKind: "scaffold", maxBytes: 50 * MB, supportedEngines: ALL_WEB_ENGINES },
-  ];
-
-  const desktopScaffolds: QuarantinedExportProfileItem[] = [
-    { id: "desktop-launcher-zip", label: "桌面双击离线启动包", category: "desktop", format: "zip", surfaceTier: "quarantined_extension", maturity: "scaffold", maxBytes: 500 * MB, supportedEngines: ALL_WEB_ENGINES },
-  ];
+  const coreWeb: readonly CoreWebExportTargetItem[] = listCoreExportTargets();
+  const quarantined: readonly QuarantinedExportProfileItem[] = listQuarantinedExtensionTargets();
+  const playableAds = quarantined.filter((p) => p.category === "playable-ad");
+  const platformScaffolds = quarantined.filter((p) => p.category === "platform");
+  const desktopScaffolds = quarantined.filter((p) => p.category === "desktop");
 
   return {
     coreWeb,
@@ -381,7 +328,7 @@ export function buildFallbackExportTargetsGrouped(): ExportTargetsGroupedRespons
       playableAds,
       platformScaffolds,
       desktopScaffolds,
-      all: [...playableAds, ...platformScaffolds, ...desktopScaffolds],
+      all: quarantined,
     },
     defaultExpandedGroups: ["core_web"],
     defaultCollapsedGroups: ["advanced_extensions"],

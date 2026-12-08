@@ -7,7 +7,7 @@ import type {
 } from "@pressmake/protocol";
 import { readFile } from "node:fs/promises";
 import { decodeStandardPngRgba } from "./png.js";
-import type { DrainedTrajectory, QualityInputCommand } from "./core-assertions.js";
+import type { DrainedTrajectory, QualityInputCommand } from "./assertion-primitives.js";
 
 type BaseInput = ExperienceProbe["desktop"][number];
 type Point = Extract<BaseInput, { type: "tap" }>["at"];
