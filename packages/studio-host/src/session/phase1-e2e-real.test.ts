@@ -2,7 +2,7 @@
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -21,6 +21,7 @@ import {
   type StagePatchAck,
 } from "@pressmake/protocol";
 import { StudioHost } from "../host.js";
+import { createDeterministicStudioSession } from "../project-lifecycle.js";
 import {
   materializePhase1FixtureWorkspace,
   PHASE1_FIXTURES,
@@ -482,6 +483,313 @@ async function replayWithWorkbenchClient(page: Page, host: StudioHost, project: 
   return page.evaluate(async ({ project, nonce, rpcName }) =>
     (window as unknown as { __replayWorkbenchDraft(p: unknown, n: string, rpc: string): Promise<{ allAcked: boolean; replayedEntities: number }> }).__replayWorkbenchDraft(project, nonce, rpcName),
   { project, nonce, rpcName });
+}
+
+let cachedPointEditWorkbenchBundle: Promise<string> | null = null;
+function getPointEditWorkbenchBundle(): Promise<string> {
+  if (!cachedPointEditWorkbenchBundle) {
+    const clientPath = fileURLToPath(new URL("../../../../apps/workbench/src/session/creator-session-client.ts", import.meta.url));
+    const bridgePath = fileURLToPath(new URL("../../../../apps/workbench/src/bridge-client.ts", import.meta.url));
+    const pointEditPath = fileURLToPath(new URL("../../../../apps/workbench/src/stage-point-edit.ts", import.meta.url));
+    const statePath = fileURLToPath(new URL("../../../../apps/workbench/src/state.ts", import.meta.url));
+    const turnsPath = fileURLToPath(new URL("../../../../apps/workbench/src/turns.ts", import.meta.url));
+    cachedPointEditWorkbenchBundle = bundle({
+      stdin: {
+        contents: `
+          import { CreatorSessionClient } from ${JSON.stringify(clientPath)};
+          import { PreviewBridgeClient } from ${JSON.stringify(bridgePath)};
+          import { createStagePointEditController } from ${JSON.stringify(pointEditPath)};
+          import { createWorkbenchState } from ${JSON.stringify(statePath)};
+          import { createTurnController, projectPostCommitDraftHandoff } from ${JSON.stringify(turnsPath)};
+
+          window.__projectPostCommitDraftHandoff = projectPostCommitDraftHandoff;
+
+          window.__mountPointEditWorkbench = async ({ project, preview, rpcName }) => {
+            const iframe = document.getElementById("stage-frame");
+            const stageHost = document.getElementById("stage-host");
+            const bridge = new PreviewBridgeClient();
+            const connected = await bridge.connect({
+              targetWindow: iframe.contentWindow,
+              targetOrigin: new URL(iframe.src).origin,
+              nonce: preview.bridgeNonce,
+              tuningSpecs: project.config?.specs,
+              timeoutMs: ${browserTimeoutMs},
+            });
+            if (connected.mode !== "connected") {
+              throw new Error("Workbench PreviewBridgeClient handshake failed for point-edit E2E");
+            }
+
+            let mountGeneration = 1;
+            const currentPreview = { ...preview };
+            const state = createWorkbenchState();
+            state.project.snapshot = project;
+
+            const makeEl = (tag = "div") => document.createElement(tag);
+            const domCache = new Map();
+            const overlay = makeEl("div");
+            overlay.id = "point-edit-overlay";
+            overlay.tabIndex = -1;
+            overlay.style.cssText = "position:absolute;inset:0;width:960px;height:540px;";
+            stageHost.appendChild(overlay);
+            const frameCanvas = makeEl("canvas");
+            const selectionBox = makeEl("div");
+            const hintText = makeEl("div");
+            const cancelButton = makeEl("button");
+            const toggleButton = makeEl("button");
+            const composerInput = makeEl("textarea");
+            const composerAttachmentsRow = makeEl("div");
+            const composerQueueBar = makeEl("div");
+            const composerQueueList = makeEl("div");
+            const composerQueueTitle = makeEl("span");
+            const composerRetryBanner = makeEl("div");
+            const composerRetryText = makeEl("span");
+            const btnModeExecute = makeEl("button");
+            const btnModePlan = makeEl("button");
+            const composerPlanBanner = makeEl("div");
+            const btnComposerSend = makeEl("button");
+            const btnComposerEnhance = makeEl("button");
+            const composerEnhanceLabel = makeEl("span");
+            const btnComposerEnhanceUndo = makeEl("button");
+            const btnCancelTurn = makeEl("button");
+            const btnClearPromptQueue = makeEl("button");
+            const btnCancelAutoRetry = makeEl("button");
+            const btnChatCompact = makeEl("button");
+            const btnChatNew = makeEl("button");
+            const btnComposerAttach = makeEl("button");
+            const inpComposerFile = makeEl("input");
+            const composerBox = makeEl("div");
+
+            const preset = {
+              composerInput,
+              composerAttachmentsRow,
+              composerQueueBar,
+              composerQueueList,
+              composerQueueTitle,
+              composerRetryBanner,
+              composerRetryText,
+              btnModeExecute,
+              btnModePlan,
+              composerPlanBanner,
+              btnComposerSend,
+              btnComposerEnhance,
+              composerEnhanceLabel,
+              btnComposerEnhanceUndo,
+              btnCancelTurn,
+              btnClearPromptQueue,
+              btnCancelAutoRetry,
+              btnChatCompact,
+              btnChatNew,
+              btnComposerAttach,
+              inpComposerFile,
+              composerBox,
+              stageFrame: iframe,
+              stageFrameBox: stageHost,
+            };
+            const dom = new Proxy(preset, {
+              get(target, key) {
+                if (key in target) return target[key];
+                if (!domCache.has(key)) domCache.set(key, makeEl("div"));
+                return domCache.get(key);
+              },
+            });
+
+            const rpcTimings = {
+              nlResolveMs: [],
+              hostDispatchMs: [],
+              stagePatchMs: [],
+              hostAckMs: [],
+            };
+
+            const origPatchObject = bridge.patchObject.bind(bridge);
+            bridge.patchObject = async (...args) => {
+              const t0 = performance.now();
+              const res = await origPatchObject(...args);
+              rpcTimings.stagePatchMs.push(performance.now() - t0);
+              return res;
+            };
+
+            const stage = {
+              bridge,
+              getCurrentPreview: () => currentPreview,
+              getMountGeneration: () => mountGeneration,
+              getBridgeMode: () => bridge.getMode(),
+              getAbState: () => null,
+              isCandidatePreview: () => false,
+            };
+
+            const desktop = {
+              getCreatorSessionState: (req) => window[rpcName]("getCreatorSessionState", req),
+              resolveDeclaredNaturalLanguageEdit: async (req) => {
+                const t0 = performance.now();
+                const res = await window[rpcName]("resolveDeclaredNaturalLanguageEdit", req);
+                rpcTimings.nlResolveMs.push(performance.now() - t0);
+                return res;
+              },
+              dispatchEditCommand: async (req) => {
+                const t0 = performance.now();
+                const res = await window[rpcName]("dispatchEditCommand", req);
+                rpcTimings.hostDispatchMs.push(performance.now() - t0);
+                return res;
+              },
+              ackStageRevision: async (req) => {
+                const t0 = performance.now();
+                const res = await window[rpcName]("ackStageRevision", req);
+                rpcTimings.hostAckMs.push(performance.now() - t0);
+                return res;
+              },
+              undoEditCommand: (req) => window[rpcName]("undoEditCommand", req),
+              redoEditCommand: (req) => window[rpcName]("redoEditCommand", req),
+              submitAgentTurn: async () => {
+                throw new Error("submitAgentTurn MUST NOT be called during local point-to-edit!");
+              },
+            };
+
+            const creatorSession = new CreatorSessionClient({
+              desktop,
+              stage,
+              getProjectSnapshot: () => state.project.snapshot,
+            });
+            await creatorSession.syncFromProject(project);
+
+            const notes = [];
+            const toasts = [];
+            const turns = createTurnController({
+              dom,
+              state,
+              desktop,
+              creatorSession,
+              stage,
+              shell: {
+                isAnyWriteRunning: () => false,
+                isSyncPendingSnapshot: () => false,
+                isCurrentWorkspaceRevision: () => true,
+                showToast: (msg) => toasts.push(String(msg)),
+                updateStatusChrome: () => {},
+              },
+              settings: { t: (k) => k, isAiReady: () => false, openAiSettingsModal: () => {} },
+              skills: { closeSkillMentionPopover: () => {} },
+              assets: { renderAssetsPanel: () => {} },
+              tuning: { renderTuningPanel: () => {} },
+              preview: {
+                hasUsableStageBox: () => true,
+                captureStageFreezeUrl: async () => null,
+                clearSelectionUi: () => {},
+                reloadActivePreview: async () => {},
+              },
+              stream: {
+                expandLiveTimeline: () => {},
+                renderStream: () => {},
+                addNote: (role, text, opts) => notes.push({ role, text, subtext: opts?.subtext }),
+                getCurrentAiErrorContext: () => ({}),
+              },
+            });
+
+            let lastAttached = null;
+            const pointEdit = createStagePointEditController({
+              overlay,
+              frameCanvas,
+              selectionBox,
+              hintText,
+              cancelButton,
+              toggleButton,
+              stageFrameBox: stageHost,
+              stageFrame: iframe,
+              getProjectSessionId: () => state.project.snapshot?.projectSessionId ?? null,
+              isProjectSwitching: () => false,
+              getActiveTab: () => "game",
+              getMountGeneration: () => mountGeneration,
+              getCurrentPreview: () => currentPreview,
+              readBridgeFrame: () => bridge.readPointEditFrame(),
+              pickBridgeObject: (x, y, frame) => bridge.pick(x, y, frame),
+              captureStageFrame: async (rect) => {
+                const dataUrl = await window[rpcName]("captureStageFrame", rect);
+                return { dataUrl, boundsCss: rect, pageZoom: 1 };
+              },
+              onAttachSample: (result) => {
+                lastAttached = result;
+                return turns.attachPointEditSample(result).ok;
+              },
+              showToast: (msg) => toasts.push(String(msg)),
+            });
+            pointEdit.bindEvents();
+
+            window.__POINT_EDIT_SESSION__ = {
+              async pickPoint(normX, normY) {
+                lastAttached = null;
+                const opened = await pointEdit.open();
+                if (!opened) throw new Error("pointEdit.open() failed: " + toasts.at(-1));
+                const rect = iframe.getBoundingClientRect();
+                const clientX = rect.left + normX * rect.width;
+                const clientY = rect.top + normY * rect.height;
+                overlay.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, button: 0, isPrimary: true, clientX, clientY }));
+                overlay.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1, button: 0, isPrimary: true, clientX, clientY }));
+                const start = performance.now();
+                while (!lastAttached && performance.now() - start < 5000) {
+                  await new Promise((r) => setTimeout(r, 5));
+                }
+                if (!lastAttached) throw new Error("pointEdit selection did not attach: " + toasts.at(-1));
+                return {
+                  entityId: lastAttached.verifiedEntityBinding?.entityId ?? null,
+                  appliedRevision: lastAttached.verifiedEntityBinding?.appliedRevision ?? null,
+                  tick: lastAttached.verifiedEntityBinding?.tick ?? null,
+                };
+              },
+              async submitPrompt(text) {
+                const beforeNotes = notes.length;
+                const beforeToasts = toasts.length;
+                const beforeNl = rpcTimings.nlResolveMs.length;
+                const beforeDispatch = rpcTimings.hostDispatchMs.length;
+                const beforePatch = rpcTimings.stagePatchMs.length;
+                const beforeAck = rpcTimings.hostAckMs.length;
+                composerInput.value = text;
+                const t0 = performance.now();
+                await turns.handleComposerSubmit();
+                const totalMs = performance.now() - t0;
+                return {
+                  totalMs,
+                  nlResolveMs: rpcTimings.nlResolveMs[beforeNl] ?? null,
+                  hostDispatchMs: rpcTimings.hostDispatchMs[beforeDispatch] ?? null,
+                  stagePatchMs: rpcTimings.stagePatchMs[beforePatch] ?? null,
+                  hostAckMs: rpcTimings.hostAckMs[beforeAck] ?? null,
+                  remainingInput: composerInput.value,
+                  newNotes: notes.slice(beforeNotes),
+                  newToasts: toasts.slice(beforeToasts),
+                  snapshot: creatorSession.getSnapshot(),
+                };
+              },
+              async undo() {
+                return creatorSession.undo();
+              },
+              async redo() {
+                return creatorSession.redo();
+              },
+              async restartStage(seed = 42, autoPlay = true) {
+                return bridge.restart(seed, autoPlay);
+              },
+              resetComposerAttachments() {
+                turns.resetComposerAttachments();
+              },
+              dispose() {
+                pointEdit.dispose();
+                turns.disposePromptQueueAndRetry();
+                bridge.disconnectImmediate();
+                overlay.remove();
+              },
+            };
+            return { ok: true, connected };
+          };`,
+        resolveDir: fileURLToPath(new URL("../../../../apps/workbench", import.meta.url)),
+        loader: "ts",
+      },
+      bundle: true,
+      write: false,
+      platform: "browser",
+      format: "iife",
+      target: "es2022",
+      logLevel: "silent",
+    }).then((out) => out.outputFiles[0]!.text);
+  }
+  return cachedPointEditWorkbenchBundle;
 }
 
 describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genres + Remount + Faults)", () => {
@@ -1295,6 +1603,644 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         `remountReplay=100% | coldBootZeroReplay=100% | gcRetained=true | staleEpochBlocked=true | ` +
         `lane=${isSlowCi ? "CI correctness (5000ms ceiling; interactive targets reported only)" : "local performance targets"} | ` +
         `gpu=${forceSoftwareGL ? "forced SwiftShader" : "browser default"}`,
+    );
+  }, e2eTimeoutMs);
+
+  it("Round 3 Lane B Real Browser E2E: point-to-edit color/scale/camera zoom with real pixel + ACK verification, undo/redo, in-game restart & reopen persistence, 30-run latency report, and Wave 2D post-commit handoff", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-r3b-point-edit-e2e-"));
+    tempDirs.push(root);
+    const projectDir = path.join(root, "clockwork-puzzle-2d");
+
+    const page = await browser.newPage({ viewport: { width: 1024, height: 640 } });
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // Allow freezing ONLY the stage iframe's rAF during point-edit capture so the frozen overlay
+    // snapshot matches the exact same frame tick while keeping the game live at 60fps during submit & playback.
+    await page.addInitScript(() => {
+      const origRaf = window.requestAnimationFrame.bind(window);
+      const pending: Array<FrameRequestCallback> = [];
+      let frozen = false;
+      const schedule = (cb: FrameRequestCallback): number => {
+        if (frozen) {
+          pending.push(cb);
+          return pending.length;
+        }
+        return origRaf((ts) => {
+          if (frozen) {
+            pending.push(cb);
+            return;
+          }
+          cb(ts);
+        });
+      };
+      Object.defineProperty(window, "__PM_TEST_SET_RAF_FROZEN__", {
+        value: (next: boolean) => {
+          frozen = Boolean(next);
+          if (!frozen) {
+            const batch = pending.splice(0);
+            for (const cb of batch) schedule(cb);
+          }
+        },
+        configurable: true,
+      });
+      window.requestAnimationFrame = schedule;
+    });
+
+    const captureCanvasPngDataUrl = async (): Promise<string> => {
+      const buf = await page.screenshot({ clip: { x: 0, y: 0, width: 960, height: 540 }, type: "png" });
+      return `data:image/png;base64,${buf.toString("base64")}`;
+    };
+
+    const measureCanvasPixels = async (
+      pngDataUrl: string,
+      region: { x: number; y: number; w: number; h: number },
+    ): Promise<{ r: number; g: number; b: number; nonBgCount: number; totalCount: number }> => {
+      return page.evaluate(
+        ({ dataUrl, rect }) =>
+          new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement("canvas");
+              canvas.width = img.naturalWidth || 960;
+              canvas.height = img.naturalHeight || 540;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return reject(new Error("2D context unavailable"));
+              ctx.drawImage(img, 0, 0);
+              const sx = Math.max(0, Math.floor((rect.x / 960) * canvas.width));
+              const sy = Math.max(0, Math.floor((rect.y / 540) * canvas.height));
+              const sw = Math.max(1, Math.min(canvas.width - sx, Math.ceil((rect.w / 960) * canvas.width)));
+              const sh = Math.max(1, Math.min(canvas.height - sy, Math.ceil((rect.h / 540) * canvas.height)));
+              const data = ctx.getImageData(sx, sy, sw, sh).data;
+              let rSum = 0;
+              let gSum = 0;
+              let bSum = 0;
+              let nonBgCount = 0;
+              const totalCount = sw * sh;
+              for (let i = 0; i < data.length; i += 4) {
+                const r = data[i]!;
+                const g = data[i + 1]!;
+                const b = data[i + 2]!;
+                rSum += r;
+                gSum += g;
+                bSum += b;
+                // Background is #1e293b (30, 41, 59) with grid lines #334155 (51, 65, 85)
+                const distBg = Math.abs(r - 30) + Math.abs(g - 41) + Math.abs(b - 59);
+                const distGrid = Math.abs(r - 51) + Math.abs(g - 65) + Math.abs(b - 85);
+                if (distBg > 45 && distGrid > 45) nonBgCount += 1;
+              }
+              resolve({
+                r: Math.round(rSum / totalCount),
+                g: Math.round(gSum / totalCount),
+                b: Math.round(bSum / totalCount),
+                nonBgCount,
+                totalCount,
+              });
+            };
+            img.onerror = () => reject(new Error("Failed to decode PNG"));
+            img.src = dataUrl;
+          }),
+        { dataUrl: pngDataUrl, rect: region },
+      );
+    };
+
+    const computeFrameDiffRatio = async (pngA: string, pngB: string): Promise<number> => {
+      return page.evaluate(
+        ({ a, b }) =>
+          new Promise<number>((resolve, reject) => {
+            const load = (src: string) =>
+              new Promise<HTMLImageElement>((res, rej) => {
+                const i = new Image();
+                i.onload = () => res(i);
+                i.onerror = () => rej(new Error("decode failed"));
+                i.src = src;
+              });
+            void Promise.all([load(a), load(b)])
+              .then(([ia, ib]) => {
+                const w = ia.naturalWidth || 960;
+                const h = ia.naturalHeight || 540;
+                const read = (img: HTMLImageElement) => {
+                  const c = document.createElement("canvas");
+                  c.width = w;
+                  c.height = h;
+                  const ctx = c.getContext("2d")!;
+                  ctx.drawImage(img, 0, 0);
+                  return ctx.getImageData(0, 0, w, h).data;
+                };
+                const da = read(ia);
+                const db = read(ib);
+                let changed = 0;
+                const total = w * h;
+                for (let i = 0; i < da.length; i += 4) {
+                  if (
+                    Math.abs(da[i]! - db[i]!) +
+                      Math.abs(da[i + 1]! - db[i + 1]!) +
+                      Math.abs(da[i + 2]! - db[i + 2]!) >
+                    24
+                  ) {
+                    changed += 1;
+                  }
+                }
+                resolve(changed / total);
+              })
+              .catch(reject);
+          }),
+        { a: pngA, b: pngB },
+      );
+    };
+
+    const waitTwoFrames = async () => {
+      const frame = await getStageFrame(page);
+      await frame.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+    };
+
+    const setStageRafFrozen = async (frozen: boolean) => {
+      const frame = await getStageFrame(page);
+      await frame.evaluate((val) => {
+        (window as unknown as { __PM_TEST_SET_RAF_FROZEN__?: (v: boolean) => void }).__PM_TEST_SET_RAF_FROZEN__?.(val);
+      }, frozen);
+    };
+
+    const pickWithFrozenFrame = async (normX: number, normY: number) => {
+      await setStageRafFrozen(true);
+      try {
+        return await page.evaluate(
+          ({ x, y }) =>
+            (window as unknown as {
+              __POINT_EDIT_SESSION__: {
+                pickPoint(nx: number, ny: number): Promise<{ entityId: string | null; appliedRevision: number | null; tick: number | null }>;
+              };
+            }).__POINT_EDIT_SESSION__.pickPoint(x, y),
+          { x: normX, y: normY },
+        );
+      } finally {
+        await setStageRafFrozen(false);
+      }
+    };
+
+    const submitPointEditPrompt = async (text: string) =>
+      page.evaluate(
+        (promptText) =>
+          (window as unknown as {
+            __POINT_EDIT_SESSION__: {
+              submitPrompt(t: string): Promise<{
+                totalMs: number;
+                nlResolveMs: number | null;
+                hostDispatchMs: number | null;
+                stagePatchMs: number | null;
+                hostAckMs: number | null;
+                remainingInput: string;
+                newNotes: Array<{ role: string; text: string; subtext?: string }>;
+                newToasts: string[];
+                snapshot: { documentRevision: number; lastStageAckRevision: number; activeRuntimeRevision: number };
+              }>;
+            };
+          }).__POINT_EDIT_SESSION__.submitPrompt(promptText),
+        text,
+      );
+
+    const mountWorkbenchSession = async (
+      host: StudioHost,
+      project: Awaited<ReturnType<StudioHost["getProjectState"]>>,
+      preview: Awaited<ReturnType<StudioHost["startPreview"]>>,
+    ) => {
+      const rpcName = `__pointEditWorkbenchRpc${++replayBindingSequence}`;
+      await page.exposeBinding(rpcName, async (_source, method: string, request: unknown) => {
+        if (method === "getCreatorSessionState") {
+          return host.getCreatorSessionState(request as Parameters<StudioHost["getCreatorSessionState"]>[0]);
+        }
+        if (method === "resolveDeclaredNaturalLanguageEdit") {
+          return host.resolveDeclaredNaturalLanguageEdit(
+            request as Parameters<StudioHost["resolveDeclaredNaturalLanguageEdit"]>[0],
+          );
+        }
+        if (method === "dispatchEditCommand") {
+          return host.dispatchEditCommand(request as Parameters<StudioHost["dispatchEditCommand"]>[0]);
+        }
+        if (method === "ackStageRevision") {
+          return host.ackStageRevision(request as Parameters<StudioHost["ackStageRevision"]>[0]);
+        }
+        if (method === "undoEditCommand") {
+          return host.undoEditCommand(request as Parameters<StudioHost["undoEditCommand"]>[0]);
+        }
+        if (method === "redoEditCommand") {
+          return host.redoEditCommand(request as Parameters<StudioHost["redoEditCommand"]>[0]);
+        }
+        if (method === "captureStageFrame") {
+          const rect = request as { x: number; y: number; width: number; height: number };
+          const buf = await page.screenshot({
+            clip: {
+              x: Math.max(0, Math.floor(rect.x)),
+              y: Math.max(0, Math.floor(rect.y)),
+              width: Math.max(2, Math.floor(rect.width)),
+              height: Math.max(2, Math.floor(rect.height)),
+            },
+            type: "png",
+          });
+          return `data:image/png;base64,${buf.toString("base64")}`;
+        }
+        throw new Error(`Unexpected point-edit RPC: ${method}`);
+      });
+
+      const hasBundle = await page.evaluate(
+        () => typeof (window as unknown as { __mountPointEditWorkbench?: unknown }).__mountPointEditWorkbench === "function",
+      );
+      if (!hasBundle) {
+        await page.addScriptTag({ content: await getPointEditWorkbenchBundle() });
+      }
+      await page.evaluate(
+        ({ p, prev, rpc }) =>
+          (window as unknown as {
+            __mountPointEditWorkbench(args: { project: unknown; preview: unknown; rpcName: string }): Promise<unknown>;
+          }).__mountPointEditWorkbench({ project: p, preview: prev, rpcName: rpc }),
+        { p: project, prev: preview, rpc: rpcName },
+      );
+    };
+
+    const disposeWorkbenchSession = async () => {
+      await page.evaluate(() => {
+        (window as unknown as { __POINT_EDIT_SESSION__?: { dispose(): void } }).__POINT_EDIT_SESSION__?.dispose();
+      }).catch(() => {});
+    };
+
+    const totalSubmitLatenciesMs: number[] = [];
+    const nlResolveLatenciesMs: number[] = [];
+    const hostDispatchLatenciesMs: number[] = [];
+    const stagePatchLatenciesMs: number[] = [];
+    const hostAckLatenciesMs: number[] = [];
+
+    try {
+      // 1. Create materialized real playable project and boot in Chromium
+      const host1 = new StudioHost({ playtest: createFastPassPlaytest("r3b-point-edit-e2e-v1") });
+      try {
+        const { req } = await createMaterializedStudioProject(host1, "clockwork-puzzle-2d", projectDir);
+        const projectSnap = await host1.getProjectState();
+        expect(projectSnap.pointers.previewRev).toBe(1);
+        const preview = await host1.startPreview({ ...req, frameAncestorsOrigin: harnessOrigin });
+        await mountRealStageInBrowser(page, harnessUrl, preview.baseUrl, preview.bridgeNonce!);
+        await startGameInStageFrame(page);
+
+        // Spy on real StudioHost & EngineAdapter to assert 0 coding-agent calls and 0 rebuilds!
+        const activeEngine = (host1 as unknown as {
+          activeProject: { engine: { build: (...a: unknown[]) => unknown; validateAndBuild: (...a: unknown[]) => unknown } };
+        }).activeProject.engine;
+        const agentSpy = vi.spyOn(host1, "submitAgentTurn");
+        const buildSpy = vi.spyOn(activeEngine, "build");
+        const compileSpy = vi.spyOn(activeEngine, "validateAndBuild");
+
+        await mountWorkbenchSession(host1, projectSnap, preview);
+        await waitTwoFrames();
+
+        // Capture baseline pixels of master-gear rim (320, 225) & area + exit-gate (760, 270)
+        const basePng = await captureCanvasPngDataUrl();
+        const baseGearRim = await measureCanvasPixels(basePng, { x: 312, y: 218, w: 16, h: 14 });
+        const baseGearArea = await measureCanvasPixels(basePng, { x: 200, y: 140, w: 240, h: 240 });
+        const baseGate = await measureCanvasPixels(basePng, { x: 748, y: 258, w: 24, h: 24 });
+        // Brass #d4a24c -> warm yellow-orange; Gate #22c55e -> green
+        expect(baseGearRim.r).toBeGreaterThan(170);
+        expect(baseGearRim.g).toBeGreaterThan(120);
+        expect(baseGate.g).toBeGreaterThan(160);
+
+        // 1A. Color edit on master-gear via Chinese pronoun ("把这个改成红色")
+        const pickGear1 = await pickWithFrozenFrame(0.33, 0.48);
+        expect(pickGear1.entityId).toBe("master-gear");
+        expect(pickGear1.appliedRevision).toBe(0);
+        await waitTwoFrames(); // Let tick advance naturally while user types!
+        const colorRes = await submitPointEditPrompt("把这个改成红色");
+        expect(colorRes.remainingInput).toBe("");
+        expect(colorRes.newNotes.some((n) => n.role === "user" && n.text === "把这个改成红色")).toBe(true);
+        expect(colorRes.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新"))).toBe(true);
+        expect(colorRes.snapshot.documentRevision).toBe(1);
+        expect(colorRes.snapshot.lastStageAckRevision).toBe(1);
+        await waitTwoFrames();
+
+        const afterColorPng = await captureCanvasPngDataUrl();
+        const afterColorRim = await measureCanvasPixels(afterColorPng, { x: 312, y: 218, w: 16, h: 14 });
+        const afterColorGate = await measureCanvasPixels(afterColorPng, { x: 748, y: 258, w: 24, h: 24 });
+        expect(afterColorRim.r).toBeGreaterThan(200);
+        expect(afterColorRim.g).toBeLessThan(100);
+        expect(afterColorGate.g).toBeGreaterThan(160); // Gate untouched!
+        expect(((await inspectStageFrame(page)).runtime as { gearFillHex: string }).gearFillHex).toBe("#ef4444");
+
+        // 1B. Scale edit on master-gear ("把这个尺寸调到 1.5")
+        const pickGear2 = await pickWithFrozenFrame(0.33, 0.48);
+        expect(pickGear2.entityId).toBe("master-gear");
+        expect(pickGear2.appliedRevision).toBe(1);
+        await waitTwoFrames();
+        const scaleRes = await submitPointEditPrompt("把这个尺寸调到 1.5");
+        expect(scaleRes.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新"))).toBe(true);
+        expect(scaleRes.snapshot.documentRevision).toBe(2);
+        await waitTwoFrames();
+
+        const afterScalePng = await captureCanvasPngDataUrl();
+        const afterScaleArea = await measureCanvasPixels(afterScalePng, { x: 200, y: 140, w: 240, h: 240 });
+        expect(afterScaleArea.nonBgCount).toBeGreaterThan(baseGearArea.nonBgCount * 1.4);
+        expect(((await inspectStageFrame(page)).runtime as { gearScale: number }).gearScale).toBeCloseTo(1.5, 2);
+
+        // 1C. Camera zoom edit ("镜头拉近一点")
+        const pickGear3 = await pickWithFrozenFrame(0.33, 0.48);
+        expect(pickGear3.entityId).toBe("master-gear");
+        await waitTwoFrames();
+        const camRes = await submitPointEditPrompt("镜头拉近一点");
+        expect(camRes.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新"))).toBe(true);
+        expect(camRes.snapshot.documentRevision).toBe(3);
+        await waitTwoFrames();
+
+        const afterCamPng = await captureCanvasPngDataUrl();
+        const camDiffRatio = await computeFrameDiffRatio(afterScalePng, afterCamPng);
+        expect(camDiffRatio).toBeGreaterThan(0.05);
+        expect(((await inspectStageFrame(page)).runtime as { cameraZoom: number }).cameraZoom).toBeCloseTo(1.1, 2);
+
+        // 1D. Switch point-pick to exit-gate + English color name ("make this blue")
+        const pickGate = await pickWithFrozenFrame(0.79, 0.49);
+        expect(pickGate.entityId).toBe("exit-gate");
+        await waitTwoFrames();
+        const gateRes = await submitPointEditPrompt("make this blue");
+        expect(gateRes.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新"))).toBe(true);
+        expect(gateRes.snapshot.documentRevision).toBe(4);
+        await waitTwoFrames();
+        const inspectedAfterGate = await inspectStageFrame(page);
+        expect((inspectedAfterGate.runtime as { gateFillHex: string }).gateFillHex).toBe("#3b82f6");
+        expect((inspectedAfterGate.runtime as { gearFillHex: string }).gearFillHex).toBe("#ef4444");
+
+        // Verify playable commit pointer remained at v1 while documentRevision incremented to 4
+        expect((await host1.getProjectState()).pointers.previewRev).toBe(1);
+
+        // 1E. Command Undo & Redo with real Stage ACK + runtime & pixel verification
+        const undoOut = await page.evaluate(() =>
+          (window as unknown as {
+            __POINT_EDIT_SESSION__: { undo(): Promise<{ ok: boolean; stageAckConfirmed?: boolean }> };
+          }).__POINT_EDIT_SESSION__.undo(),
+        );
+        expect(undoOut.ok).toBe(true);
+        expect(undoOut.stageAckConfirmed).toBe(true);
+        await waitTwoFrames();
+        expect(((await inspectStageFrame(page)).runtime as { gateFillHex: string }).gateFillHex).toBe("#22c55e");
+
+        const redoOut = await page.evaluate(() =>
+          (window as unknown as {
+            __POINT_EDIT_SESSION__: { redo(): Promise<{ ok: boolean; stageAckConfirmed?: boolean }> };
+          }).__POINT_EDIT_SESSION__.redo(),
+        );
+        expect(redoOut.ok).toBe(true);
+        expect(redoOut.stageAckConfirmed).toBe(true);
+        await waitTwoFrames();
+        expect(((await inspectStageFrame(page)).runtime as { gateFillHex: string }).gateFillHex).toBe("#3b82f6");
+
+        // 1F. In-game restart preserves live draft AND invalidates pre-restart point selection!
+        const stalePick = await pickWithFrozenFrame(0.33, 0.48);
+        expect(stalePick.entityId).toBe("master-gear");
+        const restarted = await page.evaluate(() =>
+          (window as unknown as { __POINT_EDIT_SESSION__: { restartStage(seed: number, autoPlay: boolean): Promise<boolean> } })
+            .__POINT_EDIT_SESSION__.restartStage(42, true),
+        );
+        expect(restarted).toBe(true);
+        await waitTwoFrames();
+        const afterRestart = await inspectStageFrame(page);
+        expect(afterRestart.restartCount).toBe(1);
+        expect((afterRestart.runtime as { gearFillHex: string }).gearFillHex).toBe("#ef4444");
+        expect((afterRestart.runtime as { gearScale: number }).gearScale).toBeCloseTo(1.5, 2);
+        expect((afterRestart.runtime as { cameraZoom: number }).cameraZoom).toBeCloseTo(1.1, 2);
+        expect((afterRestart.runtime as { gateFillHex: string }).gateFillHex).toBe("#3b82f6");
+
+        // Pre-restart point selection MUST reject cleanly with zero writes!
+        const docRevBeforeStale = (await host1.getCreatorSessionState(req)).documentRevision;
+        const staleSubmit = await submitPointEditPrompt("把这个改成金色");
+        expect(staleSubmit.remainingInput).toBe("把这个改成金色");
+        expect(staleSubmit.newToasts.some((t) => t.includes("重新点选"))).toBe(true);
+        expect((await host1.getCreatorSessionState(req)).documentRevision).toBe(docRevBeforeStale);
+        await page.evaluate(() => {
+          (window as unknown as { __POINT_EDIT_SESSION__: { resetComposerAttachments(): void } })
+            .__POINT_EDIT_SESSION__.resetComposerAttachments();
+        });
+
+        expect(agentSpy).toHaveBeenCalledTimes(0);
+        expect(buildSpy).toHaveBeenCalledTimes(0);
+        expect(compileSpy).toHaveBeenCalledTimes(0);
+
+        await disposeWorkbenchSession();
+        await destroyStageInBrowser(page);
+      } finally {
+        await disposeWorkbenchSession();
+        await destroyStageInBrowser(page);
+        await host1.closeProject();
+      }
+
+      // 2. Project Close & Reopen Persistence + 30-run warmed latency benchmark + Wave 2D Agent commit handoff!
+      let agentEditVariant: "unrelated_with_entity_conflict" | "unrelated_param_only" = "unrelated_with_entity_conflict";
+      const host2 = new StudioHost({
+        playtest: createFastPassPlaytest("r3b-point-edit-e2e-v1"),
+        codingSessionFactory: ({ initialSnapshot }) => {
+          const base = createDeterministicStudioSession(initialSnapshot);
+          return {
+            ...base,
+            async run(turnReq) {
+              const filename =
+                agentEditVariant === "unrelated_with_entity_conflict"
+                  ? "wave2d-agent-commit-v2.ts"
+                  : "wave2d-agent-commit-v3.ts";
+              await writeFile(
+                path.join(turnReq.workspaceDir, "src", filename),
+                `export const WAVE2D_COMMIT = ${JSON.stringify(filename)};\n`,
+                "utf8",
+              );
+              return base.run(turnReq);
+            },
+          };
+        },
+      });
+
+      try {
+        const reopened = await host2.openProject({ projectDir, autoBootstrapV1: false });
+        expect(reopened.pointers.previewRev).toBe(1);
+        const req2 = { projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId };
+        const persistedDraft = await host2.getCreatorSessionState(req2);
+        expect(persistedDraft.dirty).toBe(true);
+        expect(persistedDraft.documentRevision).toBe(6);
+        expect(persistedDraft.entityPatchOverlay?.["master-gear"]).toMatchObject({ tint: "#ef4444", scale: 1.5 });
+        expect(persistedDraft.entityPatchOverlay?.["puzzle-camera"]).toMatchObject({ cameraZoom: 1.1 });
+        expect(persistedDraft.entityPatchOverlay?.["exit-gate"]).toMatchObject({ tint: "#3b82f6" });
+
+        // Remount fresh iframe and replay persisted draft via real Workbench client!
+        const preview2 = await host2.startPreview({ ...req2, frameAncestorsOrigin: harnessOrigin });
+        await mountRealStageInBrowser(page, harnessUrl, preview2.baseUrl, preview2.bridgeNonce!);
+        await startGameInStageFrame(page);
+        const replay = await replayWithWorkbenchClient(page, host2, reopened, preview2.bridgeNonce!);
+        expect(replay.allAcked).toBe(true);
+        await waitTwoFrames();
+
+        const restoredRuntime = (await inspectStageFrame(page)).runtime as {
+          gearFillHex: string;
+          gearScale: number;
+          cameraZoom: number;
+          gateFillHex: string;
+        };
+        expect(restoredRuntime.gearFillHex).toBe("#ef4444");
+        expect(restoredRuntime.gearScale).toBeCloseTo(1.5, 2);
+        expect(restoredRuntime.cameraZoom).toBeCloseTo(1.1, 2);
+        expect(restoredRuntime.gateFillHex).toBe("#3b82f6");
+
+        // 2B. Warm 30-iteration point-to-edit latency measurement (real Workbench -> Host -> Chromium Stage ACK)
+        await mountWorkbenchSession(host2, reopened, preview2);
+        const activeEngine2 = (host2 as unknown as {
+          activeProject: { engine: { build: (...a: unknown[]) => unknown; validateAndBuild: (...a: unknown[]) => unknown } };
+        }).activeProject.engine;
+        const agentSpy2 = vi.spyOn(host2, "submitAgentTurn");
+        const buildSpy2 = vi.spyOn(activeEngine2, "build");
+        const compileSpy2 = vi.spyOn(activeEngine2, "validateAndBuild");
+
+        // Warm-up run
+        await pickWithFrozenFrame(0.33, 0.48);
+        const warmRes = await submitPointEditPrompt("把这个改成金色");
+        expect(warmRes.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新"))).toBe(true);
+
+        const benchPrompts = [
+          "把这个改成天蓝色",
+          "把这个改成翠绿色",
+          "把这个改成红色",
+          "make this gold",
+          "把这个尺寸调到 1.2",
+          "set this scale to 1.4",
+        ];
+        for (let i = 0; i < 30; i++) {
+          const picked = await pickWithFrozenFrame(0.33, 0.48);
+          expect(picked.entityId).toBe("master-gear");
+          const out = await submitPointEditPrompt(benchPrompts[i % benchPrompts.length]!);
+          expect(out.newNotes.some((n) => n.role === "agent" && n.text.includes("舞台已更新")), `iter ${i}`).toBe(true);
+          totalSubmitLatenciesMs.push(out.totalMs);
+          if (out.nlResolveMs !== null) nlResolveLatenciesMs.push(out.nlResolveMs);
+          if (out.hostDispatchMs !== null) hostDispatchLatenciesMs.push(out.hostDispatchMs);
+          if (out.stagePatchMs !== null) stagePatchLatenciesMs.push(out.stagePatchMs);
+          if (out.hostAckMs !== null) hostAckLatenciesMs.push(out.hostAckMs);
+        }
+        expect(agentSpy2).toHaveBeenCalledTimes(0);
+        expect(buildSpy2).toHaveBeenCalledTimes(0);
+        expect(compileSpy2).toHaveBeenCalledTimes(0);
+        expect((await host2.getProjectState()).pointers.previewRev).toBe(1);
+
+        // 2C. Subsequent normal Agent commit v2 with BOTH independent param draft AND entity point-edit drafts:
+        //     verifies Wave 2D compatible param replay + entity draft conflict archiving & honest UI notice!
+        const beforeCommitSession = await host2.getCreatorSessionState(req2);
+        const paramDraftRes = await host2.dispatchEditCommand({
+          ...req2,
+          command: {
+            operationId: "r3b-param-conveyor-150",
+            projectSessionEpoch: beforeCommitSession.projectSessionEpoch,
+            expectedDocumentRevision: beforeCommitSession.documentRevision,
+            target: { kind: "param", key: "conveyorSpeed" },
+            patch: { conveyorSpeed: 150 },
+            applyPolicy: "live",
+            source: "slider",
+          },
+        });
+        expect(paramDraftRes.result.status).toBe("accepted");
+
+        // Close iframe before agent build so CPU isn't starved
+        await disposeWorkbenchSession();
+        await destroyStageInBrowser(page);
+
+        agentEditVariant = "unrelated_with_entity_conflict";
+        const stateBeforeV2 = await host2.getProjectState();
+        const commitV2 = await host2.submitAgentTurn({
+          ...req2,
+          prompt: "Add an unrelated metadata module for v2",
+          expectedRevision: stateBeforeV2.pointers.previewRev ?? 1,
+          expectedCasVersion: stateBeforeV2.pointers.casVersion,
+        });
+        expect(commitV2.committed, commitV2.errorMessage).toBe(true);
+        expect(commitV2.revision?.revision).toBe(2);
+
+        const afterV2Session = await host2.getCreatorSessionState(req2);
+        expect(afterV2Session.documentView.values.conveyorSpeed).toBe(150);
+        expect(afterV2Session.postCommitHandoff).toMatchObject({
+          status: "archived_conflict",
+          committedRevision: 2,
+          replayedParamKeys: ["conveyorSpeed"],
+          conflicts: expect.arrayContaining([
+            expect.objectContaining({ kind: "entity_or_asset_draft", key: expect.stringMatching(/^master-gear\./) }),
+          ]),
+        });
+        const archiveFile = afterV2Session.postCommitHandoff?.archivedJournalFile;
+        expect(archiveFile).toMatch(/^journal-before-source-change-.*\.json$/);
+        const archivedRaw = await readFile(path.join(projectDir, ".pressmake", "creator-session", archiveFile!), "utf8");
+        expect(archivedRaw).toContain("master-gear");
+
+        const projectedV2Notice = await page.evaluate(
+          ({ sessionSnap, specs }) =>
+            (window as unknown as {
+              __projectPostCommitDraftHandoff(args: {
+                revision: number;
+                sessionSnapshot: unknown;
+                dirtyParamPatch: Record<string, number | boolean>;
+                previousSpecs: unknown[];
+              }): { draftToSync: Record<string, number | boolean>; notices: string[] };
+            }).__projectPostCommitDraftHandoff({
+              revision: 2,
+              sessionSnapshot: sessionSnap,
+              dirtyParamPatch: { conveyorSpeed: 150 },
+              previousSpecs: specs,
+            }),
+          { sessionSnap: afterV2Session, specs: reopened.config?.specs ?? [] },
+        );
+        expect(projectedV2Notice.draftToSync).toEqual({ conveyorSpeed: 150 });
+        expect(projectedV2Notice.notices.join(" ")).toContain("已保留未冲突的独立滑条草稿");
+        expect(projectedV2Notice.notices.join(" ")).toContain("已归档保护而未覆盖新版");
+
+        // 2D. Subsequent normal Agent commit v3 with ONLY compatible param draft (conveyorSpeed=150) => clean replayed!
+        agentEditVariant = "unrelated_param_only";
+        const stateBeforeV3 = await host2.getProjectState();
+        const commitV3 = await host2.submitAgentTurn({
+          ...req2,
+          prompt: "Add a second unrelated metadata module for v3",
+          expectedRevision: stateBeforeV3.pointers.previewRev ?? 2,
+          expectedCasVersion: stateBeforeV3.pointers.casVersion,
+        });
+        expect(commitV3.committed, commitV3.errorMessage).toBe(true);
+        expect(commitV3.revision?.revision).toBe(3);
+
+        const afterV3Session = await host2.getCreatorSessionState(req2);
+        expect(afterV3Session.documentView.values.conveyorSpeed).toBe(150);
+        expect(afterV3Session.postCommitHandoff).toMatchObject({
+          status: "replayed",
+          committedRevision: 3,
+          replayedParamKeys: ["conveyorSpeed"],
+          conflicts: [],
+        });
+      } finally {
+        await disposeWorkbenchSession();
+        await destroyStageInBrowser(page);
+        await host2.closeProject();
+      }
+    } finally {
+      await disposeWorkbenchSession();
+      await destroyStageInBrowser(page);
+      await page.close().catch(() => {});
+    }
+
+    expect(pageErrors).toEqual([]);
+    expect(totalSubmitLatenciesMs).toHaveLength(30);
+
+    const totalP50 = percentile(totalSubmitLatenciesMs, 50);
+    const totalP95 = percentile(totalSubmitLatenciesMs, 95);
+    const nlP50 = percentile(nlResolveLatenciesMs, 50);
+    const nlP95 = percentile(nlResolveLatenciesMs, 95);
+    const dispatchP50 = percentile(hostDispatchLatenciesMs, 50);
+    const dispatchP95 = percentile(hostDispatchLatenciesMs, 95);
+    const patchP50 = percentile(stagePatchLatenciesMs, 50);
+    const patchP95 = percentile(stagePatchLatenciesMs, 95);
+    const ackP50 = percentile(hostAckLatenciesMs, 50);
+    const ackP95 = percentile(hostAckLatenciesMs, 95);
+
+    expect(totalP95).toBeLessThan(isSlowCi ? 5_000 : 2_000);
+
+    console.log(
+      `[Round3-LaneB-PointEdit-RealBrowser-E2E] 30/30 warmed point-to-edit cycles confirmed in Chromium | ` +
+        `totalSubmitToAck p50=${totalP50}ms p95=${totalP95}ms (warm reference target <=250ms) | ` +
+        `nlResolve p50=${nlP50}ms p95=${nlP95}ms | hostDispatch p50=${dispatchP50}ms p95=${dispatchP95}ms | ` +
+        `stagePatch p50=${patchP50}ms p95=${patchP95}ms | hostAck p50=${ackP50}ms p95=${ackP95}ms | ` +
+        `pixelColorScaleZoom=verified | undoRedo=verified | inGameRestartAndReopen=verified | wave2dHandoff=verified`,
     );
   }, e2eTimeoutMs);
 });

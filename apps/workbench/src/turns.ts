@@ -3,6 +3,7 @@ import {
   shouldAutoEnhancePrompt,
   WorkspaceEditConflictSchema,
   type CreatorSessionSnapshot,
+  type EditableEntityBinding,
   type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
   type PostCommitDraftConflictDetail,
@@ -32,14 +33,17 @@ import {
   makeTurnToken,
   type TurnTimelineStep,
 } from "./state.js";
-import type { StudioProjectSnapshot } from "./types.js";
+import type { PreviewSessionInfo, ProjectedStageObject, StageProjectionSnapshot, StudioProjectSnapshot } from "./types.js";
 import type { UiModeController } from "./ui-mode.js";
 import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/ai-settings-sync.js";
 import {
   isPointEditSampleStale,
   formatPointEditSummaryLine,
+  normalizePointEditPrompt,
+  validatePointEditResolutionScope,
   type StagePointEditAttachmentResult,
   type StagePointEditSample,
+  type VerifiedPointEditEntityBinding,
 } from "./stage-point-edit.js";
 
 import { readMediaTaskQueue, upsertMediaTask, writeMediaTaskQueue } from "./workshop-helpers.js";
@@ -902,8 +906,252 @@ export function createTurnController(context: TurnControllerContext) {
 
   // Attachment IDs survive queue cloning, Plan cards and retry closures. Keep only
   // the small location record here, scoped to the active project session.
-  const pointEditSamples = new Map<string, { sample: StagePointEditSample; stableObjectRef?: StableObjectRef }>();
+  interface StoredPointEditSample {
+    readonly sample: StagePointEditSample;
+    readonly stableObjectRef?: StableObjectRef;
+    readonly verifiedEntityBinding?: VerifiedPointEditEntityBinding;
+    readonly hadDeclaredDocEntity?: boolean;
+    readonly attachedSessionEpoch?: number;
+    maxSeenTick?: number;
+    invalidatedReason?: string | null;
+  }
+  const pointEditSamples = new Map<string, StoredPointEditSample>();
   const pointEditAttachmentPrefix = "point-edit-att-";
+
+  const unsubscribePointEditProjection =
+    typeof stage.bridge?.onProjection === "function"
+      ? stage.bridge.onProjection((projection) => {
+          for (const entry of pointEditSamples.values()) {
+            const binding = entry.verifiedEntityBinding;
+            if (!binding || entry.invalidatedReason) continue;
+            if (
+              projection.sceneId !== binding.sceneId ||
+              projection.seed !== binding.seed ||
+              projection.phase !== binding.phase
+            ) {
+              entry.invalidatedReason = "舞台场景或运行状态已变化，请重新点选目标。";
+              continue;
+            }
+            if (
+              binding.appliedRevision !== undefined &&
+              projection.appliedRevision !== undefined &&
+              projection.appliedRevision !== binding.appliedRevision
+            ) {
+              entry.invalidatedReason = "舞台已应用新的编辑版本，请重新点选目标。";
+              continue;
+            }
+            const prevMaxTick = entry.maxSeenTick ?? binding.tick;
+            if (projection.tick < prevMaxTick) {
+              entry.invalidatedReason = "游戏已重新开始，圈选画面已失效，请重新点选目标。";
+              continue;
+            }
+            entry.maxSeenTick = Math.max(prevMaxTick, projection.tick);
+          }
+        })
+      : null;
+
+  function invalidateActivePointEditBindings(reason: string): void {
+    for (const entry of pointEditSamples.values()) {
+      if (entry.verifiedEntityBinding && !entry.invalidatedReason) {
+        entry.invalidatedReason = reason;
+      }
+    }
+  }
+
+  function validateVerifiedPointEditBindingForAttach(
+    result: StagePointEditAttachmentResult,
+    preview: PreviewSessionInfo | null,
+    mountGeneration: number,
+  ): VerifiedPointEditEntityBinding | undefined {
+    const binding = result.verifiedEntityBinding;
+    if (!binding || !preview) return undefined;
+    const { sample, stableObjectRef } = result;
+    if (
+      sample.interactionKind !== "point" ||
+      sample.coordSpace !== "game-content" ||
+      binding.coordSpace !== "game-content" ||
+      !sample.normalizedPoint ||
+      binding.normalizedPoint.x !== sample.normalizedPoint.x ||
+      binding.normalizedPoint.y !== sample.normalizedPoint.y ||
+      binding.projectSessionId !== sample.projectSessionId ||
+      binding.artifactDigestHex !== sample.artifactDigestHex ||
+      binding.mountGeneration !== sample.mountGeneration ||
+      binding.mountGeneration !== mountGeneration ||
+      !stableObjectRef ||
+      binding.entityId !== stableObjectRef.objectId ||
+      binding.entityId !== binding.stableObjectRef.objectId ||
+      binding.sceneId !== stableObjectRef.sceneId ||
+      binding.revision !== preview.revision ||
+      binding.isPrebuiltSample !== Boolean(preview.isPrebuiltSample) ||
+      binding.isDraft !== Boolean(preview.isDraft) ||
+      (binding.candidateId ?? undefined) !== (preview.candidateId ?? undefined)
+    ) {
+      return undefined;
+    }
+    return binding;
+  }
+
+  function checkPointEditStaticSessionState(
+    snap: StudioProjectSnapshot,
+    entry: StoredPointEditSample,
+    binding: VerifiedPointEditEntityBinding,
+    expectedEpoch?: number,
+    expectedDocumentRevision?: number,
+  ): { ok: true; sessionSnap: CreatorSessionSnapshot } | { ok: false; reason: string } {
+    if (entry.invalidatedReason) {
+      return { ok: false, reason: entry.invalidatedReason };
+    }
+    if (projectState.projectSwitching || !shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(snap)) {
+      return { ok: false, reason: "项目或工作区状态已变化，请重新点选目标。" };
+    }
+    if (stage.getAbState()?.active) {
+      return { ok: false, reason: "退出版本对比后再使用点选编辑。" };
+    }
+    if (stageState.aiPreviewPending) {
+      return { ok: false, reason: "预览版本正在更新，请重新点选目标。" };
+    }
+    const preview = stage.getCurrentPreview();
+    if (!preview || preview.projectSessionId !== snap.projectSessionId) {
+      return { ok: false, reason: "当前预览已切换，请重新点选目标。" };
+    }
+    if (preview.isPrebuiltSample || binding.isPrebuiltSample || preview.revision === null || binding.revision === null) {
+      return { ok: false, reason: "预置示例预览不支持直接点选编辑，请等待已提交版本就绪。" };
+    }
+    if (preview.isDraft || binding.isDraft || preview.candidateId || binding.candidateId || stage.isCandidatePreview?.()) {
+      return { ok: false, reason: "候选预览不支持直接点选编辑，请回到已提交版本重新点选。" };
+    }
+    if (preview.revision !== binding.revision || preview.revision !== snap.pointers.previewRev) {
+      return { ok: false, reason: "预览版本已更新，请重新点选目标。" };
+    }
+    if (preview.artifactDigestHex !== binding.artifactDigestHex) {
+      return { ok: false, reason: "圈选的画面已更新，请重新点选目标。" };
+    }
+    if (stage.getMountGeneration() !== binding.mountGeneration) {
+      return { ok: false, reason: "舞台已重新挂载，请重新点选目标。" };
+    }
+    if (stage.getBridgeMode() !== "connected") {
+      return { ok: false, reason: "舞台实时连接已断开，请重新加载舞台后再试。" };
+    }
+    const cs = context.creatorSession;
+    if (!cs || !cs.isSupported() || !cs.canEditLive() || cs.getRecoveryState().degraded) {
+      return { ok: false, reason: "当前会话为只读或处于恢复状态，暂无法直接点选编辑。" };
+    }
+    const sessionSnap = cs.getSnapshot();
+    if (
+      !sessionSnap ||
+      sessionSnap.projectSessionId !== snap.projectSessionId ||
+      sessionSnap.projectId !== snap.project.projectId
+    ) {
+      return { ok: false, reason: "编辑会话已切换，请重新点选目标。" };
+    }
+    if (
+      entry.attachedSessionEpoch !== undefined &&
+      sessionSnap.projectSessionEpoch !== entry.attachedSessionEpoch
+    ) {
+      return { ok: false, reason: "编辑会话代际已变更，请重新点选目标。" };
+    }
+    if (expectedEpoch !== undefined && sessionSnap.projectSessionEpoch !== expectedEpoch) {
+      return { ok: false, reason: "编辑会话已进入新代际，请重新点选目标。" };
+    }
+    if (
+      binding.appliedRevision === undefined ||
+      sessionSnap.documentRevision !== binding.appliedRevision ||
+      (expectedDocumentRevision !== undefined && sessionSnap.documentRevision !== expectedDocumentRevision)
+    ) {
+      return { ok: false, reason: "草稿文档版本已变化，请重新点选目标。" };
+    }
+    if (
+      entry.hadDeclaredDocEntity &&
+      !sessionSnap.documentView.entities.some((e) => e.entityId === binding.entityId)
+    ) {
+      return { ok: false, reason: "圈选的对象已从当前文档中移除，请重新点选。" };
+    }
+    return { ok: true, sessionSnap };
+  }
+
+  async function verifyPointEditLiveFrameAndPick(
+    snap: StudioProjectSnapshot,
+    entry: StoredPointEditSample,
+    binding: VerifiedPointEditEntityBinding,
+    expectedEpoch?: number,
+    expectedDocumentRevision?: number,
+  ): Promise<
+    | { ok: true; sessionSnap: CreatorSessionSnapshot; frame: StageProjectionSnapshot; stageEntity: ProjectedStageObject }
+    | { ok: false; reason: string }
+  > {
+    const initial = checkPointEditStaticSessionState(snap, entry, binding, expectedEpoch, expectedDocumentRevision);
+    if (!initial.ok) return initial;
+    if (typeof stage.bridge?.readPointEditFrame !== "function" || typeof stage.bridge?.pick !== "function") {
+      return { ok: false, reason: "当前舞台桥不支持实时点选校验，请重新选取。" };
+    }
+
+    const expectedDocRev = expectedDocumentRevision ?? initial.sessionSnap.documentRevision;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const frame = await stage.bridge.readPointEditFrame();
+      const afterRead = checkPointEditStaticSessionState(snap, entry, binding, expectedEpoch ?? initial.sessionSnap.projectSessionEpoch, expectedDocRev);
+      if (!afterRead.ok) return afterRead;
+      if (!frame) {
+        return { ok: false, reason: "舞台帧已不可用，请重新点选目标。" };
+      }
+      if (frame.sceneId !== binding.sceneId) {
+        return { ok: false, reason: "当前场景已切换，请重新点选目标。" };
+      }
+      if (frame.seed !== binding.seed) {
+        return { ok: false, reason: "当前关卡随机种子已变化，请重新点选目标。" };
+      }
+      if (frame.phase !== binding.phase) {
+        return { ok: false, reason: "游戏运行状态已变化，请重新点选目标。" };
+      }
+      if (frame.appliedRevision === undefined || frame.appliedRevision !== binding.appliedRevision || frame.appliedRevision !== expectedDocRev) {
+        return { ok: false, reason: "舞台已应用的文档版本已变化，请重新点选目标。" };
+      }
+      const minTick = Math.max(binding.tick, entry.maxSeenTick ?? binding.tick);
+      if (frame.tick < minTick) {
+        entry.invalidatedReason = "游戏已重新开始，圈选画面已失效，请重新点选目标。";
+        return { ok: false, reason: entry.invalidatedReason };
+      }
+      entry.maxSeenTick = Math.max(minTick, frame.tick);
+
+      const stageEntity = frame.objects.find((object) => object.objectId === binding.entityId);
+      if (!stageEntity) {
+        return { ok: false, reason: "圈选的对象已不存在，请重新点选。" };
+      }
+
+      const hit = await stage.bridge.pick(binding.normalizedPoint.x, binding.normalizedPoint.y, {
+        sceneId: frame.sceneId,
+        seed: frame.seed,
+        tick: frame.tick,
+        phase: frame.phase,
+        appliedRevision: frame.appliedRevision,
+      });
+      const afterPick = checkPointEditStaticSessionState(snap, entry, binding, expectedEpoch ?? initial.sessionSnap.projectSessionEpoch, expectedDocRev);
+      if (!afterPick.ok) return afterPick;
+
+      if (hit) {
+        if (hit.objectId !== binding.entityId || (hit.sceneId !== undefined && hit.sceneId !== frame.sceneId)) {
+          return { ok: false, reason: "原位置上的对象已发生变化，请重新点选目标。" };
+        }
+        return { ok: true, sessionSnap: afterPick.sessionSnap, frame, stageEntity };
+      }
+
+      if (attempt < 2) {
+        const nextFrame = await stage.bridge.readPointEditFrame();
+        if (
+          nextFrame &&
+          nextFrame.sceneId === binding.sceneId &&
+          nextFrame.seed === binding.seed &&
+          nextFrame.phase === binding.phase &&
+          nextFrame.appliedRevision === binding.appliedRevision &&
+          nextFrame.tick > frame.tick &&
+          nextFrame.objects.some((object) => object.objectId === binding.entityId)
+        ) {
+          continue;
+        }
+      }
+      return { ok: false, reason: "原位置已不再命中该对象，请重新点选目标。" };
+    }
+    return { ok: false, reason: "舞台画面持续变动，未能确认原位置对象，请重新点选。" };
+  }
 
   function hasPointEditAttachments(attachments?: readonly UserPromptImageAttachment[]): boolean {
     return Boolean(attachments?.some((attachment) => attachment.id.startsWith(pointEditAttachmentPrefix)));
@@ -1897,10 +2145,11 @@ export function createTurnController(context: TurnControllerContext) {
   }
 
   let localTuningPending = false;
+  let localEditPending = false;
   let waitingToSubmit = false;
 
   async function handleComposerSubmit(): Promise<void> {
-    if (waitingToSubmit || (localState.enhancingPrompt && localState.activeEnhanceSilent)) return;
+    if (waitingToSubmit || localEditPending || (localState.enhancingPrompt && localState.activeEnhanceSilent)) return;
     const draft = dom.composerInput.value;
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
@@ -2068,7 +2317,7 @@ export function createTurnController(context: TurnControllerContext) {
     }
 
     let accepted = false;
-    const onStarted = () => {
+    const onStarted = (consumePointEditSamples = false) => {
       if (accepted || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
       accepted = true;
       if (dom.composerInput.value === draft || (!silentEnhance && dom.composerInput.value === promptToSend)) {
@@ -2079,40 +2328,235 @@ export function createTurnController(context: TurnControllerContext) {
         clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+      if (consumePointEditSamples) {
+        for (const item of attachments) {
+          pointEditSamples.delete(item.id);
+        }
+      }
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
-      const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
+      const ctxPrefix = !hasPointEdit && selectedObj ? `[${selectedObj.label}] ` : "";
       context.stream.addNote("user", `${ctxPrefix}${raw}`, {
         ...(attachments.length ? { userAttachments: attachments } : {}),
       });
     };
 
+    const emitLocalEditOutcomeNote = (
+      nlOutcome: Awaited<ReturnType<NonNullable<typeof context.creatorSession>["resolveAndDispatchNaturalLanguage"]>>,
+    ): void => {
+      const outcome = nlOutcome.outcome;
+      if (!outcome?.ok) return;
+      onStarted(true);
+      shell.updateStatusChrome();
+      context.tuning.renderTuningPanel();
+      const rev = outcome.snapshot?.documentRevision ?? 0;
+      const liveStageConfirmed = Boolean(
+        outcome.stageAckConfirmed &&
+          outcome.stageAck?.ok &&
+          outcome.stageAck.applyPolicy === "live",
+      );
+      if (liveStageConfirmed) {
+        const ackedRev = outcome.stageAck?.appliedRevision ?? rev;
+        context.stream.addNote("agent", `舞台已更新：${nlOutcome.summary ?? raw}。`, {
+          subtext: `零编码回合 · 舞台已实时确认 r${ackedRev}（⌘Z 可即时撤销）。`,
+        });
+      } else if (outcome.stageAckConfirmed && outcome.stageAck?.applyPolicy === "next_restart") {
+        context.stream.addNote("agent", `草稿已保存（下次重开生效）：${nlOutcome.summary ?? raw}。`, {
+          subtext: `零编码回合 · 已持久化草稿 r${rev}（⌘Z 可即时撤销）。`,
+        });
+      } else {
+        context.stream.addNote("agent", `草稿已保存，舞台待确认：${nlOutcome.summary ?? raw}。`, {
+          subtext: `零编码回合 · 已持久化草稿 r${rev}，尚未收到匹配的舞台确认（⌘Z 可撤销，可重新挂载舞台恢复）。`,
+          ...(typeof context.preview.reloadActivePreview === "function"
+            ? {
+                actionLabel: "重新挂载舞台确认",
+                onAction: () => {
+                  if (projectState.snapshot?.projectSessionId === snap.projectSessionId) {
+                    void context.preview.reloadActivePreview(snap.projectSessionId).catch(() => {});
+                  }
+                },
+              }
+            : {}),
+        });
+      }
+    };
+
+    const singlePointEditEntry =
+      localState.composerMode === "execute" &&
+      attachments.length === 1 &&
+      pointEditAttachments.length === 1
+        ? pointEditSamples.get(attachments[0]!.id)
+        : undefined;
+    const singlePointEditBinding = singlePointEditEntry?.verifiedEntityBinding;
+
     if (
       localState.composerMode === "execute" &&
-      attachments.length === 0 &&
       context.creatorSession?.isSupported() &&
-      !stage.getAbState()?.active &&
-      !stageState.aiPreviewPending
+      ((attachments.length === 0 && !stage.getAbState()?.active && !stageState.aiPreviewPending) ||
+        Boolean(singlePointEditBinding))
     ) {
-      const nlOutcome = await context.creatorSession.resolveAndDispatchNaturalLanguage(
-        raw,
-        selectedObj?.objectId ?? null,
-      );
-      if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
-      if (nlOutcome.handled) {
-        onStarted();
-        shell.updateStatusChrome();
-        context.tuning.renderTuningPanel();
-        const rev = nlOutcome.outcome?.snapshot?.documentRevision ?? 0;
-        const acked = nlOutcome.outcome?.stageAck?.ok;
-        context.stream.addNote("agent", `${nlOutcome.outcome?.ok ? "已保存实时编辑" : "实时编辑未应用"}：${nlOutcome.summary ?? raw}。`, {
-          subtext: acked
-            ? `零编码回合 · 舞台已实时确认 r${nlOutcome.outcome?.stageAck?.appliedRevision ?? rev}（⌘Z 可即时撤销）。`
-            : nlOutcome.outcome?.ok ? `零编码回合 · 已持久化草稿 r${rev}（⌘Z 可即时撤销）。`
-              : nlOutcome.outcome?.reason ?? "编辑未应用，请重试。",
-        });
-        return;
+      localEditPending = true;
+      let shouldReturn = false;
+      try {
+        if (singlePointEditBinding && singlePointEditEntry) {
+          if (
+            !context.creatorSession.getSnapshot() ||
+            context.creatorSession.getSnapshot()?.projectSessionId !== snap.projectSessionId
+          ) {
+            await context.creatorSession.syncFromProject(snap);
+          }
+          const verifiedFrame = await verifyPointEditLiveFrameAndPick(
+            snap,
+            singlePointEditEntry,
+            singlePointEditBinding,
+          );
+          if (!verifiedFrame.ok) {
+            if (projectState.snapshot?.projectSessionId === snap.projectSessionId) {
+              shell.showToast(verifiedFrame.reason, 4200);
+            }
+            shouldReturn = true;
+          } else {
+            const { sessionSnap, frame: verifiedStageFrame } = verifiedFrame;
+            const docEntity = sessionSnap.documentView.entities.find(
+              (entity) => entity.entityId === singlePointEditBinding.entityId,
+            );
+            const fallbackStubEntity: EditableEntityBinding = {
+              entityId: singlePointEditBinding.entityId,
+              sceneId: singlePointEditBinding.sceneId,
+              label: singlePointEditBinding.stableObjectRef.label,
+              kind: singlePointEditBinding.stableObjectRef.kind,
+              tuningKeys: [],
+              assetSlotId: null,
+              editableProps: [],
+              props: {},
+            };
+            const cameraEntity =
+              (sessionSnap.documentView.cameraEntityId
+                ? sessionSnap.documentView.entities.find(
+                    (entity) => entity.entityId === sessionSnap.documentView.cameraEntityId,
+                  )
+                : undefined) ?? sessionSnap.documentView.entities.find((entity) => entity.kind === "camera");
+
+            const normalized = normalizePointEditPrompt({
+              text: raw,
+              pointedEntity: docEntity ?? fallbackStubEntity,
+              entities: sessionSnap.documentView.entities,
+              cameraEntity: cameraEntity ?? null,
+            });
+            if (normalized.eligible) {
+              let resolvedFieldKey: string | null = null;
+              let resolvedTargetEntityId: string | null = null;
+              const nlOutcome = await context.creatorSession.resolveAndDispatchNaturalLanguage(
+                normalized.normalizedText,
+                normalized.intent === "entity" ? singlePointEditBinding.entityId : null,
+                {
+                  expectedProjectSessionEpoch: sessionSnap.projectSessionEpoch,
+                  expectedDocumentRevision: sessionSnap.documentRevision,
+                  validateResolution: (resolution, currentSessionSnap) => {
+                    if (
+                      currentSessionSnap.projectSessionEpoch !== sessionSnap.projectSessionEpoch ||
+                      currentSessionSnap.documentRevision !== sessionSnap.documentRevision
+                    ) {
+                      return {
+                        ok: false,
+                        fallbackToAgent: false,
+                        reason: "草稿版本或会话代际已变化，请重新点选后再试。",
+                      };
+                    }
+                    if (
+                      singlePointEditEntry.hadDeclaredDocEntity &&
+                      !currentSessionSnap.documentView.entities.some(
+                        (e) => e.entityId === singlePointEditBinding.entityId,
+                      )
+                    ) {
+                      return {
+                        ok: false,
+                        fallbackToAgent: false,
+                        reason: "圈选的对象已从当前文档中移除，请重新点选。",
+                      };
+                    }
+                    const scope = validatePointEditResolutionScope({
+                      resolution,
+                      intent: normalized.intent,
+                      pointedEntityId: singlePointEditBinding.entityId,
+                      documentView: currentSessionSnap.documentView,
+                      stageProjection: verifiedStageFrame,
+                    });
+                    if (!scope.ok) {
+                      return { ok: false, fallbackToAgent: true };
+                    }
+                    resolvedFieldKey = scope.fieldKey;
+                    resolvedTargetEntityId = scope.targetEntityId;
+                    return { ok: true };
+                  },
+                  beforeDispatch: async () => {
+                    const freshCheck = await verifyPointEditLiveFrameAndPick(
+                      snap,
+                      singlePointEditEntry,
+                      singlePointEditBinding,
+                      sessionSnap.projectSessionEpoch,
+                      sessionSnap.documentRevision,
+                    );
+                    if (!freshCheck.ok) return freshCheck;
+                    if (resolvedTargetEntityId && resolvedFieldKey) {
+                      const docTarget = freshCheck.sessionSnap.documentView.entities.find(
+                        (e) => e.entityId === resolvedTargetEntityId,
+                      );
+                      const stageTarget = freshCheck.frame.objects.find(
+                        (o) => o.objectId === resolvedTargetEntityId,
+                      );
+                      const docField = docTarget?.editableProps.find((p) => p.key === resolvedFieldKey);
+                      const stageField = stageTarget?.editableProps?.find((p) => p.key === resolvedFieldKey);
+                      if (
+                        !docField ||
+                        !stageField ||
+                        (docField.applyPolicy ?? "live") !== "live" ||
+                        (stageField.applyPolicy ?? "live") !== "live"
+                      ) {
+                        return { ok: false, reason: "目标属性已变更或不可实时编辑，请重新点选。" };
+                      }
+                    }
+                    return { ok: true };
+                  },
+                },
+              );
+              if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) {
+                shouldReturn = true;
+              } else if (nlOutcome.handled) {
+                if (nlOutcome.rejected || !nlOutcome.outcome?.ok) {
+                  shell.showToast(
+                    nlOutcome.rejectReason ?? nlOutcome.outcome?.reason ?? "圈选的目标已变化或编辑未生效，请重新选取后再试。",
+                    4200,
+                  );
+                  shell.updateStatusChrome();
+                } else {
+                  emitLocalEditOutcomeNote(nlOutcome);
+                }
+                shouldReturn = true;
+              }
+            }
+          }
+        } else if (attachments.length === 0) {
+          const nlOutcome = await context.creatorSession.resolveAndDispatchNaturalLanguage(
+            raw,
+            selectedObj?.objectId ?? null,
+          );
+          if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) {
+            shouldReturn = true;
+          } else if (nlOutcome.handled) {
+            if (nlOutcome.rejected || !nlOutcome.outcome?.ok) {
+              shell.showToast(nlOutcome.rejectReason ?? nlOutcome.outcome?.reason ?? "实时编辑未应用，请重试。", 4200);
+              shell.updateStatusChrome();
+            } else {
+              emitLocalEditOutcomeNote(nlOutcome);
+            }
+            shouldReturn = true;
+          }
+        }
+      } finally {
+        localEditPending = false;
       }
+      if (shouldReturn) return;
     }
 
     const directTuning = !context.creatorSession?.isSupported() && localState.composerMode === "execute" && snap.config && !selectedObj && attachments.length === 0
@@ -2283,6 +2727,9 @@ export function createTurnController(context: TurnControllerContext) {
     dom.btnModeExecute.addEventListener("click", () => setComposerMode("execute"));
     dom.btnModePlan.addEventListener("click", () => setComposerMode("plan"));
     dom.btnComposerSend.addEventListener("click", () => void handleComposerSubmit());
+    dom.btnStageRestart?.addEventListener("click", () => {
+      invalidateActivePointEditBindings("游戏已重新开始，圈选画面已失效，请重新点选目标。");
+    });
     dom.btnClearPromptQueue.addEventListener("click", () => {
       const sessionId = projectState.snapshot?.projectSessionId;
       const items = sessionId ? promptQueue.list(sessionId) : [];
@@ -3009,15 +3456,34 @@ export function createTurnController(context: TurnControllerContext) {
         (sample.candidateId && !context.liveGrowth?.hasMilestoneCandidate(sample.candidateId))) {
       return { ok: false, reason: "圈选的预览已变化，请重新选取。" };
     }
+    const verifiedBinding = validateVerifiedPointEditBindingForAttach(result, preview, stage.getMountGeneration());
     const attached = addComposerDataUrlAttachmentInternal(
       result.croppedPngDataUrl, "舞台选区.png", makeTurnToken("point-edit-att"),
     );
     if (!attached.ok) {
       return attached;
     }
+    const sessionSnap = context.creatorSession?.getSnapshot();
+    const docEntities = sessionSnap?.documentView.entities;
+    const hadDeclaredDocEntity = Boolean(
+      verifiedBinding && docEntities?.some((entity) => entity.entityId === verifiedBinding.entityId),
+    );
+    const attachedSessionEpoch =
+      verifiedBinding && sessionSnap && sessionSnap.projectSessionId === sample.projectSessionId
+        ? sessionSnap.projectSessionEpoch
+        : undefined;
     pointEditSamples.set(attached.attachmentId, {
       sample: result.sample,
       ...(result.stableObjectRef ? { stableObjectRef: result.stableObjectRef } : {}),
+      ...(verifiedBinding
+        ? {
+            verifiedEntityBinding: verifiedBinding,
+            hadDeclaredDocEntity,
+            ...(attachedSessionEpoch !== undefined ? { attachedSessionEpoch } : {}),
+            maxSeenTick: verifiedBinding.tick,
+            invalidatedReason: null,
+          }
+        : {}),
     });
     setComposerPromptText(dom.composerInput.value, true);
     return { ok: true };
@@ -3055,6 +3521,7 @@ export function createTurnController(context: TurnControllerContext) {
   }
 
   function disposePromptQueueAndRetry(): void {
+    unsubscribePointEditProjection?.();
     retryAfter.dispose();
     promptQueue.clear();
     dom.composerRetryBanner.classList.add("hidden");

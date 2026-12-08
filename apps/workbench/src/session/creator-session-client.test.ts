@@ -9,7 +9,7 @@ import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "../crea
 import { projectPostCommitDraftHandoff } from "../turns.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type { PressMakeDesktopBridge, ProjectedStageObject, StudioProjectSnapshot } from "../types.js";
-import { CreatorSessionClient } from "./creator-session-client.js";
+import { CreatorSessionClient, isMatchingStageAck } from "./creator-session-client.js";
 
 function makeSessionSnapshot(overrides?: Partial<CreatorSessionSnapshot>): CreatorSessionSnapshot {
   return {
@@ -291,22 +291,29 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       }),
     } as unknown as PressMakeDesktopBridge;
 
-    const patchObjectMock = vi.fn(async (objectId: string, patch: Record<string, unknown>, opts?: { documentRevision?: number }) => ({
-      ok: true,
-      objectId,
-      appliedKeys: Object.keys(patch),
-      rejectedKeys: [],
-      props: patch,
-      appliedRevision: opts?.documentRevision ?? 0,
-      applyPolicy: "live" as const,
-      ack: {
+    const patchObjectMock = vi.fn(
+      async (
+        objectId: string,
+        patch: Record<string, unknown>,
+        opts?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+      ) => ({
         ok: true,
+        objectId,
+        appliedKeys: Object.keys(patch),
+        rejectedKeys: [],
+        props: patch,
         appliedRevision: opts?.documentRevision ?? 0,
-        entityId: objectId,
-        appliedProps: patch,
-        applyPolicy: "live" as const,
-      },
-    }));
+        applyPolicy: opts?.applyPolicy ?? ("live" as const),
+        ack: {
+          ok: true,
+          ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+          appliedRevision: opts?.documentRevision ?? 0,
+          entityId: objectId,
+          appliedProps: patch,
+          applyPolicy: opts?.applyPolicy ?? ("live" as const),
+        },
+      }),
+    );
 
     const stage = {
       getBridgeMode: () => "connected",
@@ -333,10 +340,11 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     // 1. Natural language declared edit -> handled locally with Stage ACK
     const nlHit = await client.resolveAndDispatchNaturalLanguage("把主角卡丁车改成天蓝色");
     expect(nlHit.handled).toBe(true);
+    expect(nlHit.outcome?.stageAckConfirmed).toBe(true);
     expect(patchObjectMock).toHaveBeenCalledWith(
       "hero-kart",
       { color: "#38bdf8" },
-      expect.objectContaining({ documentRevision: 2 }),
+      expect.objectContaining({ documentRevision: 2, operationId: "nl-color-1" }),
     );
     expect(ackCalls).toHaveLength(1);
     expect(client.getSnapshot()?.lastStageAckRevision).toBe(2);
@@ -349,12 +357,242 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     // 3. Undo drives stage hot-sync + ACK
     const undoOut = await client.undo();
     expect(undoOut.ok).toBe(true);
+    expect(undoOut.stageAckConfirmed).toBe(true);
     expect(patchObjectMock).toHaveBeenLastCalledWith(
       "hero-kart",
       { color: "#ef4444" },
-      expect.objectContaining({ documentRevision: 3 }),
+      expect.objectContaining({ documentRevision: 3, operationId: "undo-1" }),
     );
     expect(client.getSnapshot()?.lastStageAckRevision).toBe(3);
+  });
+
+  it("enforces honest Stage + Host ACK matching, rejects forged/missing/ACK_COMMAND_MISMATCH/post-remount ACKs, and re-verifies beforeDispatch inside mutation chain", async () => {
+    let currentSnap = makeSessionSnapshot({ documentRevision: 1 });
+    let mountGeneration = 7;
+    let ackMode:
+      | "ok"
+      | "missing_stage_ack"
+      | "forged_op"
+      | "wrong_entity"
+      | "wrong_value"
+      | "wrong_policy"
+      | "host_mismatch"
+      | "remount_during_patch"
+      | "remount_during_host_ack" = "ok";
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(async ({ command }): Promise<DispatchEditCommandResponse> => {
+        const nextRev = currentSnap.documentRevision + 1;
+        currentSnap = makeSessionSnapshot({
+          documentRevision: nextRev,
+          dirty: true,
+          canUndo: true,
+          undoCount: currentSnap.undoCount + 1,
+        });
+        return {
+          result: {
+            status: "accepted",
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "object_prop",
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+      ackStageRevision: vi.fn(async (req) => {
+        if (ackMode === "host_mismatch") {
+          return {
+            accepted: false,
+            reason: "ACK_COMMAND_MISMATCH",
+            ack: {
+              ok: req.ok,
+              ...(req.operationId ? { operationId: req.operationId } : {}),
+              appliedRevision: req.appliedRevision,
+              ...(req.entityId ? { entityId: req.entityId } : {}),
+              appliedProps: req.appliedProps ?? {},
+              applyPolicy: req.applyPolicy ?? "live",
+            },
+            snapshot: currentSnap,
+          };
+        }
+        if (ackMode === "remount_during_host_ack") {
+          mountGeneration += 1;
+        }
+        currentSnap = makeSessionSnapshot({
+          ...currentSnap,
+          lastStageAckRevision: req.appliedRevision,
+          activeRuntimeRevision: req.appliedRevision,
+        });
+        return {
+          accepted: true,
+          ack: {
+            ok: req.ok,
+            ...(req.operationId ? { operationId: req.operationId } : {}),
+            appliedRevision: req.appliedRevision,
+            ...(req.entityId ? { entityId: req.entityId } : {}),
+            appliedProps: req.appliedProps ?? {},
+            applyPolicy: req.applyPolicy ?? "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+    } as unknown as PressMakeDesktopBridge;
+
+    const patchObject = vi.fn(
+      async (
+        entityId: string,
+        patch: Record<string, unknown>,
+        meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+      ) => {
+        if (ackMode === "missing_stage_ack") return null;
+        if (ackMode === "remount_during_patch") {
+          mountGeneration += 1;
+        }
+        return {
+          ok: true,
+          objectId: entityId,
+          appliedKeys: Object.keys(patch),
+          rejectedKeys: [],
+          props: patch,
+          appliedRevision: meta.documentRevision,
+          applyPolicy: meta.applyPolicy,
+          ack: {
+            ok: true,
+            operationId: ackMode === "forged_op" ? "forged-op" : meta.operationId,
+            appliedRevision: meta.documentRevision,
+            entityId: ackMode === "wrong_entity" ? "other-entity" : entityId,
+            appliedProps: ackMode === "wrong_value" ? { color: "#000000" } : patch,
+            applyPolicy: ackMode === "wrong_policy" ? ("next_restart" as const) : meta.applyPolicy,
+          },
+        };
+      },
+    );
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      getMountGeneration: () => mountGeneration,
+      isCandidatePreview: () => false,
+      bridge: { tune: vi.fn(), patchObject },
+    } as unknown as SingleStageController;
+
+    const project = {
+      project: { projectId: "proj-1" },
+      projectSessionId: "sess-1",
+    } as unknown as StudioProjectSnapshot;
+
+    const client = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => project,
+    });
+    await client.syncFromProject(project);
+
+    // Helper unit check
+    expect(
+      isMatchingStageAck(
+        { ok: true, operationId: "op-1", appliedRevision: 2, entityId: "hero-kart", appliedProps: { color: "#ef4444" }, applyPolicy: "live" },
+        { documentRevision: 2, operationId: "op-1", applyPolicy: "live", entityId: "hero-kart", normalizedPatch: { color: "#ef4444" } },
+      ),
+    ).toBe(true);
+    expect(
+      isMatchingStageAck(
+        { ok: true, operationId: "op-1", appliedRevision: 2, entityId: "hero-kart", appliedProps: { color: "#000000" }, applyPolicy: "live" },
+        { documentRevision: 2, operationId: "op-1", applyPolicy: "live", entityId: "hero-kart", normalizedPatch: { color: "#ef4444" } },
+      ),
+    ).toBe(false);
+
+    // 1. Clean matching Stage ACK + Host accepted=true => confirmed!
+    ackMode = "ok";
+    const okRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#38bdf8" },
+      source: "chat",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.stageAckConfirmed).toBe(true);
+    expect(okRes.stageAck?.ok).toBe(true);
+
+    // 2. Missing Stage ACK => journal persisted (ok: true), NOT confirmed, Host ackStageRevision NOT called
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    ackMode = "missing_stage_ack";
+    const missingRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#22c55e" },
+      source: "chat",
+    });
+    expect(missingRes.ok).toBe(true);
+    expect(missingRes.stageAckConfirmed).toBe(false);
+    expect(missingRes.stageAck).toBeNull();
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
+
+    // 3. Forged operationId / wrong entity / wrong value / wrong policy => NOT confirmed, Host ackStageRevision NOT called
+    for (const badMode of ["forged_op", "wrong_entity", "wrong_value", "wrong_policy"] as const) {
+      (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+      ackMode = badMode;
+      const res = await client.dispatchEdit({
+        target: { kind: "material", entityId: "hero-kart" },
+        patch: { color: "#facc15" },
+        source: "chat",
+      });
+      expect(res.ok, badMode).toBe(true);
+      expect(res.stageAckConfirmed, badMode).toBe(false);
+      expect(res.stageAck, badMode).toBeNull();
+      expect(desktop.ackStageRevision, badMode).not.toHaveBeenCalled();
+    }
+
+    // 4. Host returns ACK_COMMAND_MISMATCH => NOT confirmed even though Stage returned ok=true!
+    ackMode = "host_mismatch";
+    const mismatchRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#a855f7" },
+      source: "chat",
+    });
+    expect(mismatchRes.ok).toBe(true);
+    expect(mismatchRes.stageAckConfirmed).toBe(false);
+    expect(mismatchRes.stageAck).toBeNull();
+    expect(mismatchRes.stageAckReason).toBe("ACK_COMMAND_MISMATCH");
+
+    // 5. Remount during patchObject => NOT confirmed, Host ackStageRevision NOT called
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    ackMode = "remount_during_patch";
+    const remountPatchRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#ec4899" },
+      source: "chat",
+    });
+    expect(remountPatchRes.ok).toBe(true);
+    expect(remountPatchRes.stageAckConfirmed).toBe(false);
+    expect(remountPatchRes.stageAck).toBeNull();
+    expect(remountPatchRes.stageAckReason).toBe("STAGE_REMOUNTED");
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
+
+    // 6. Remount during ackStageRevision => NOT confirmed (post-remount ACK rejected!)
+    ackMode = "remount_during_host_ack";
+    const remountAckRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#f97316" },
+      source: "chat",
+    });
+    expect(remountAckRes.ok).toBe(true);
+    expect(remountAckRes.stageAckConfirmed).toBe(false);
+    expect(remountAckRes.stageAck).toBeNull();
+    expect(remountAckRes.stageAckReason).toBe("STAGE_REMOUNTED");
+
+    // 7. beforeDispatch failure inside mutation chain aborts with ZERO writes!
+    (desktop.dispatchEditCommand as ReturnType<typeof vi.fn>).mockClear();
+    const blocked = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#ef4444" },
+      source: "chat",
+      beforeDispatch: async () => ({ ok: false, reason: "Target entity changed before dispatch" }),
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toBe("Target entity changed before dispatch");
+    expect(desktop.dispatchEditCommand).not.toHaveBeenCalled();
   });
 
   it("replays both dirty tuning params and entityPatchOverlay onto a remounted stage iframe and verifies real ACKs", async () => {

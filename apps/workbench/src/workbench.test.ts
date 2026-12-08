@@ -87,6 +87,8 @@ import {
   createSettingsModal,
   formatWelcomeOnboardingPill,
 } from "./settings-modal.js";
+import { CreatorSessionClient } from "./session/creator-session-client.js";
+import { buildVerifiedPointEditEntityBinding } from "./stage-point-edit.js";
 import { SingleStageController } from "./stage-controller.js";
 import { createWorkbenchState } from "./state.js";
 import { createPlanDirectorSpecElement, createStreamView } from "./stream-view.js";
@@ -4488,6 +4490,439 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       expect(activeFailed.subtext).not.toContain("已保留滑条草稿");
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("Round 3 Lane B: real PreviewBridgeClient MessageChannel + CreatorSessionClient + TurnController handles point-to-edit, zero-attachment path, prebuilt/candidate/project-switch invalidation, and queued Agent fallback", async () => {
+    const validNonce = "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7";
+    const expectedOrigin = "http://127.0.0.1:45699";
+    const pngDataUrl =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+    const bridge = new PreviewBridgeClient();
+    const digest = "c".repeat(64);
+    let docRev = 0;
+    let appliedRev = 0;
+    let stageTick = 120;
+    let entityColors: Record<string, string> = { "gear-1": "#d4a24c", "gear-2": "#94a3b8" };
+    let bridgePort: MessagePort | undefined;
+
+    const makeObjects = () => [
+      {
+        objectId: "gear-1",
+        sceneId: "workshop",
+        label: "一号齿轮",
+        kind: "mechanism",
+        screenBounds: { x: 0.2, y: 0.35, w: 0.16, h: 0.22 },
+        editableProps: [
+          { key: "color", label: "颜色", group: "material" as const, type: "color" as const, defaultValue: "#d4a24c", applyPolicy: "live" as const },
+        ],
+        props: { color: entityColors["gear-1"]! },
+      },
+      {
+        objectId: "gear-2",
+        sceneId: "workshop",
+        label: "二号齿轮",
+        kind: "mechanism",
+        screenBounds: { x: 0.62, y: 0.35, w: 0.16, h: 0.22 },
+        editableProps: [
+          { key: "color", label: "颜色", group: "material" as const, type: "color" as const, defaultValue: "#94a3b8", applyPolicy: "live" as const },
+        ],
+        props: { color: entityColors["gear-2"]! },
+      },
+    ];
+
+    const fakeIframeWindow = {
+      postMessage(data: Record<string, unknown>, targetOrigin: string, transfer?: MessagePort[]) {
+        if (targetOrigin !== expectedOrigin || data.type !== "pm:bridge:connect" || data.nonce !== validNonce || !transfer?.[0]) return;
+        const port = transfer[0];
+        bridgePort = port;
+        port.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data as Record<string, unknown>;
+          if (msg.type === "pm:bridge:point_edit_frame") {
+            port.postMessage({
+              type: "pm:bridge:point_edit_frame",
+              reqId: msg.reqId,
+              protocolVersion: 1,
+              sceneId: "workshop",
+              seed: 42,
+              phase: "playing",
+              tick: stageTick,
+              score: 0,
+              ringsPassed: 0,
+              totalRings: 0,
+              hull: 100,
+              maxHull: 100,
+              boostCharge: 1,
+              selectedObjectId: null,
+              appliedRevision: appliedRev,
+              viewport: { cssWidth: 960, cssHeight: 540, dpr: 2, contentRect: { x: 0, y: 0, width: 960, height: 540 } },
+              objects: makeObjects(),
+            });
+          } else if (msg.type === "pm:bridge:pick") {
+            const normX = Number(msg.normX);
+            const normY = Number(msg.normY);
+            const expectedFrame = msg.expectedFrame as { tick?: number } | undefined;
+            const hit =
+              expectedFrame?.tick !== undefined && expectedFrame.tick !== stageTick
+                ? null
+                : makeObjects().find(
+                    (o) =>
+                      normX >= o.screenBounds.x &&
+                      normX <= o.screenBounds.x + o.screenBounds.w &&
+                      normY >= o.screenBounds.y &&
+                      normY <= o.screenBounds.y + o.screenBounds.h,
+                  ) ?? null;
+            port.postMessage({
+              type: "pm:bridge:picked",
+              reqId: msg.reqId,
+              normX,
+              normY,
+              frame: { sceneId: "workshop", seed: 42, tick: stageTick, phase: "playing", appliedRevision: appliedRev },
+              object: hit,
+            });
+          } else if (msg.type === "pm:bridge:patch_object") {
+            const objectId = String(msg.objectId);
+            const patch = (msg.patch ?? {}) as Record<string, string>;
+            if (typeof patch.color === "string") entityColors[objectId] = patch.color;
+            appliedRev = Number(msg.documentRevision ?? appliedRev);
+            port.postMessage({
+              type: "pm:bridge:object_patched",
+              reqId: msg.reqId,
+              ok: true,
+              objectId,
+              appliedKeys: Object.keys(patch),
+              rejectedKeys: [],
+              props: patch,
+              appliedRevision: appliedRev,
+              applyPolicy: "live",
+              ack: {
+                ok: true,
+                operationId: msg.operationId,
+                appliedRevision: appliedRev,
+                entityId: objectId,
+                appliedProps: patch,
+                applyPolicy: "live",
+              },
+            });
+          }
+        };
+        port.start();
+        port.postMessage({
+          type: "pm:bridge:ready",
+          protocolVersion: 1,
+          nonce: validNonce,
+          pointEditFrame: true,
+          sceneId: "workshop",
+          seed: 42,
+          phase: "playing",
+        });
+      },
+    } as unknown as Window;
+
+    const connected = await bridge.connect({
+      targetWindow: fakeIframeWindow,
+      targetOrigin: expectedOrigin,
+      nonce: validNonce,
+      timeoutMs: 1000,
+    });
+    expect(connected.mode).toBe("connected");
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", { createElement: () => new MockDomNode("div") });
+
+    try {
+      const domNodes = new Map<string, MockDomNode>();
+      const dom = new Proxy({}, {
+        get(_target, key: string) {
+          if (!domNodes.has(key)) domNodes.set(key, new MockDomNode("div"));
+          return domNodes.get(key);
+        },
+      }) as Record<string, MockDomNode>;
+      const state = createWorkbenchState();
+      let currentPreview: PreviewSessionInfo = {
+        projectSessionId: "sess-real-bridge",
+        baseUrl: `${expectedOrigin}/`,
+        origin: expectedOrigin,
+        revision: 1,
+        isPrebuiltSample: false,
+        artifactDigestHex: digest,
+        artifactDigestLabel: "cccccccc",
+        bridgeNonce: validNonce,
+        frameAncestorsOrigin: "http://127.0.0.1",
+        seed: 42,
+        sceneId: "workshop",
+      };
+      state.project.snapshot = {
+        projectSessionId: "sess-real-bridge",
+        project: { projectId: "proj-rb", name: "RealBridge", engineId: "three-3d", skeletonId: "clockwork-puzzle-pilot" },
+        pointers: { previewRev: 1, casVersion: 1 },
+        revisions: [{ revision: 1, artifactDigestHex: digest }],
+      } as NonNullable<typeof state.project.snapshot>;
+
+      const makeSessionSnap = () => ({
+        projectId: "proj-rb",
+        projectSessionId: "sess-real-bridge",
+        projectSessionEpoch: 2,
+        documentRevision: docRev,
+        activeRuntimeRevision: appliedRev,
+        lastStageAckRevision: appliedRev,
+        dirty: docRev > 0,
+        canUndo: docRev > 0,
+        canRedo: false,
+        undoCount: docRev,
+        redoCount: 0,
+        lastCheckpointId: null,
+        documentView: {
+          schemaVersion: 1 as const,
+          projectId: "proj-rb",
+          engineId: "three-3d",
+          documentRevision: docRev,
+          specs: [],
+          values: {},
+          assetSlots: [],
+          entities: makeObjects().map((o) => ({
+            entityId: o.objectId,
+            sceneId: o.sceneId,
+            label: o.label,
+            kind: o.kind,
+            tuningKeys: [],
+            assetSlotId: null,
+            editableProps: o.editableProps,
+            props: o.props,
+          })),
+        },
+      });
+
+      const submitAgentTurn = vi.fn(async () => ({ workspaceConflict: true }));
+      const dispatchEditCommand = vi.fn(async ({ command }) => {
+        docRev += 1;
+        if ("entityId" in command.target && typeof command.patch.color === "string") {
+          entityColors[command.target.entityId] = command.patch.color;
+        }
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "object_prop" as const,
+            documentRevision: docRev,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: makeSessionSnap(),
+        };
+      });
+      const desktop = {
+        getCreatorSessionState: vi.fn(async () => makeSessionSnap()),
+        dispatchEditCommand,
+        ackStageRevision: vi.fn(async (req) => ({
+          accepted: true,
+          ack: { ok: req.ok, operationId: req.operationId, appliedRevision: req.appliedRevision, entityId: req.entityId, appliedProps: req.appliedProps ?? {}, applyPolicy: "live" as const },
+          snapshot: makeSessionSnap(),
+        })),
+        resolveDeclaredNaturalLanguageEdit: vi.fn(async ({ text, selectedEntityId }: { text: string; selectedEntityId?: string | null }) => {
+          if (text.includes("蓝色") || text.includes("blue")) {
+            return {
+              kind: "edit_command" as const,
+              command: {
+                operationId: `op-rb-${docRev + 1}`,
+                projectSessionEpoch: 2,
+                expectedDocumentRevision: docRev,
+                target: { kind: "material" as const, entityId: selectedEntityId ?? "gear-1" },
+                patch: { color: "#3b82f6" },
+                applyPolicy: "live" as const,
+                source: "chat" as const,
+              },
+              summary: "已更新颜色为蓝色",
+              matchedField: `${selectedEntityId ?? "gear-1"}.color`,
+              confidence: "exact" as const,
+              usedRemoteModel: false as const,
+            };
+          }
+          return { kind: "not_declared" as const, reason: "unsupported", impactScope: "unknown" as const, suggestedPath: "coding_agent" as const };
+        }),
+        submitAgentTurn,
+      } as unknown as Parameters<typeof createTurnController>[0]["desktop"];
+
+      let mountGeneration = 5;
+      let busy = false;
+      const stage = {
+        bridge,
+        getCurrentPreview: () => currentPreview,
+        getMountGeneration: () => mountGeneration,
+        getBridgeMode: () => bridge.getMode(),
+        getAbState: () => null,
+        isCandidatePreview: () => Boolean(currentPreview.isDraft || currentPreview.candidateId),
+      } as unknown as SingleStageController;
+
+      const creatorSession = new CreatorSessionClient({
+        desktop,
+        stage,
+        getProjectSnapshot: () => state.project.snapshot,
+      });
+      await creatorSession.syncFromProject(state.project.snapshot);
+
+      const notes: Array<{ role: string; text: string }> = [];
+      const showToast = vi.fn();
+      const turns = createTurnController({
+        dom: dom as never,
+        desktop,
+        creatorSession,
+        stage,
+        state,
+        shell: {
+          isAnyWriteRunning: () => busy,
+          isSyncPendingSnapshot: () => false,
+          isCurrentWorkspaceRevision: () => true,
+          showToast,
+          updateStatusChrome: vi.fn(),
+        } as never,
+        settings: { t: (k: string) => k, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+        skills: { closeSkillMentionPopover: vi.fn() } as never,
+        assets: { renderAssetsPanel: vi.fn() } as never,
+        tuning: { renderTuningPanel: vi.fn() } as never,
+        preview: { hasUsableStageBox: () => true, captureStageFreezeUrl: vi.fn(), clearSelectionUi: vi.fn() } as never,
+        projects: { refreshSnapshot: vi.fn(async () => state.project.snapshot) } as never,
+        revisions: { renderVersionPopover: vi.fn(), resetDiffComparison: vi.fn() } as never,
+        stream: {
+          expandLiveTimeline: vi.fn(),
+          renderStream: vi.fn(),
+          addNote: (role: string, text: string) => notes.push({ role, text }),
+          getCurrentAiErrorContext: () => ({}),
+        } as never,
+      });
+
+      try {
+        // 1. Real MessageChannel readPointEditFrame + pick + point-edit local fast path on gear-2
+        const frame = await bridge.readPointEditFrame();
+        expect(frame?.appliedRevision).toBe(0);
+        const point = { x: 0.7, y: 0.45 };
+        const picked = await bridge.pick(point.x, point.y, {
+          sceneId: frame!.sceneId,
+          seed: frame!.seed,
+          tick: frame!.tick,
+          phase: frame!.phase,
+          ...(frame!.appliedRevision !== undefined ? { appliedRevision: frame!.appliedRevision } : {}),
+        });
+        expect(picked?.objectId).toBe("gear-2");
+        const stableObjectRef = { sceneId: "workshop", objectId: "gear-2", kind: "mechanism", label: "二号齿轮", screenBounds: picked!.screenBounds };
+        const verifiedEntityBinding = buildVerifiedPointEditEntityBinding({
+          stableObjectRef,
+          projectSessionId: currentPreview.projectSessionId,
+          preview: currentPreview,
+          mountGeneration,
+          coordSpace: "game-content",
+          normalizedPoint: point,
+          projection: frame,
+        })!;
+
+        expect(
+          turns.attachPointEditSample({
+            croppedPngDataUrl: pngDataUrl,
+            sample: {
+              projectSessionId: currentPreview.projectSessionId,
+              mountGeneration,
+              revision: 1,
+              artifactDigestHex: digest,
+              sceneId: frame!.sceneId,
+              seed: frame!.seed,
+              snapshotTick: frame!.tick,
+              phase: frame!.phase,
+              ...(frame!.appliedRevision !== undefined ? { appliedRevision: frame!.appliedRevision } : {}),
+              coordSpace: "game-content",
+              interactionKind: "point",
+              viewportCss: { width: 960, height: 540, dpr: 2, pageZoom: 1 },
+              imagePx: { width: 1920, height: 1080 },
+              normalizedRect: { x: 0.66, y: 0.41, w: 0.08, h: 0.08 },
+              normalizedPoint: point,
+              selectedObject: { stableObjectId: "gear-2", label: "二号齿轮", kind: "mechanism", sceneId: "workshop" },
+            },
+            stableObjectRef,
+            verifiedEntityBinding,
+          }),
+        ).toEqual({ ok: true });
+
+        stageTick = 145; // Natural tick advance over MessageChannel!
+        dom.composerInput!.value = "把这个改成蓝色";
+        await turns.handleComposerSubmit();
+        expect(entityColors["gear-2"]).toBe("#3b82f6");
+        expect(entityColors["gear-1"]).toBe("#d4a24c");
+        expect(notes.at(-1)?.text).toContain("舞台已更新");
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+
+        // 2. Existing zero-attachment path stays intact and uses real MessageChannel ACK
+        dom.composerInput!.value = "把一号齿轮改成蓝色";
+        await turns.handleComposerSubmit();
+        expect(entityColors["gear-1"]).toBe("#3b82f6");
+        expect(notes.at(-1)?.text).toContain("舞台已更新");
+
+        // 3. Prebuilt sample preview invalidates point-edit cleanly with zero writes
+        dispatchEditCommand.mockClear();
+        const frame2 = await bridge.readPointEditFrame();
+        const binding2 = buildVerifiedPointEditEntityBinding({
+          stableObjectRef,
+          projectSessionId: currentPreview.projectSessionId,
+          preview: currentPreview,
+          mountGeneration,
+          coordSpace: "game-content",
+          normalizedPoint: point,
+          projection: frame2,
+        })!;
+        expect(
+          turns.attachPointEditSample({
+            croppedPngDataUrl: pngDataUrl,
+            sample: {
+              projectSessionId: currentPreview.projectSessionId,
+              mountGeneration,
+              revision: 1,
+              artifactDigestHex: digest,
+              sceneId: frame2!.sceneId,
+              seed: frame2!.seed,
+              snapshotTick: frame2!.tick,
+              phase: frame2!.phase,
+              ...(frame2!.appliedRevision !== undefined ? { appliedRevision: frame2!.appliedRevision } : {}),
+              coordSpace: "game-content",
+              interactionKind: "point",
+              viewportCss: { width: 960, height: 540, dpr: 2, pageZoom: 1 },
+              imagePx: { width: 1920, height: 1080 },
+              normalizedRect: { x: 0.66, y: 0.41, w: 0.08, h: 0.08 },
+              normalizedPoint: point,
+              selectedObject: { stableObjectId: "gear-2", label: "二号齿轮", kind: "mechanism", sceneId: "workshop" },
+            },
+            stableObjectRef,
+            verifiedEntityBinding: binding2,
+          }),
+        ).toEqual({ ok: true });
+        currentPreview = { ...currentPreview, isPrebuiltSample: true };
+        dom.composerInput!.value = "把这个改成蓝色";
+        await turns.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成蓝色");
+        currentPreview = { ...currentPreview, isPrebuiltSample: false };
+
+        // 4. Queued turn stays on full Agent flow (never bypasses queue into local fast path)
+        busy = true;
+        dom.composerInput!.value = "把这个改成蓝色";
+        await turns.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        busy = false;
+        turns.drainPromptQueueIfIdle();
+        await vi.waitFor(() => expect(submitAgentTurn).toHaveBeenCalledTimes(1));
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+      } finally {
+        turns.disposePromptQueueAndRetry();
+        bridge.disconnectImmediate();
+        if (bridgePort) bridgePort.close();
+      }
+    } finally {
+      if (prevWindow === undefined) vi.unstubAllGlobals();
+      else {
+        vi.stubGlobal("window", prevWindow);
+        vi.stubGlobal("document", prevDoc);
+      }
     }
   });
 });

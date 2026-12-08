@@ -37,6 +37,10 @@ export interface ClientDispatchEditOptions {
   readonly operationId?: string;
   readonly expectedDocumentRevision?: number;
   readonly projectSessionEpoch?: number;
+  readonly beforeDispatch?: () =>
+    | { readonly ok: true }
+    | { readonly ok: false; readonly reason: string }
+    | Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>;
 }
 
 export interface ClientDispatchEditOutcome {
@@ -44,7 +48,21 @@ export interface ClientDispatchEditOutcome {
   readonly result?: DispatchEditCommandResponse["result"];
   readonly snapshot?: CreatorSessionSnapshot;
   readonly stageAck?: StagePatchAck | null;
+  readonly stageAckConfirmed?: boolean;
+  readonly stageAckReason?: string;
   readonly reason?: string;
+}
+
+export interface ClientResolveNaturalLanguageOptions {
+  readonly expectedProjectSessionEpoch?: number;
+  readonly expectedDocumentRevision?: number;
+  readonly validateResolution?: (
+    resolution: NaturalLanguageEditResolution,
+    sessionSnapshot: CreatorSessionSnapshot,
+  ) =>
+    | { readonly ok: true }
+    | { readonly ok: false; readonly fallbackToAgent: boolean; readonly reason?: string };
+  readonly beforeDispatch?: ClientDispatchEditOptions["beforeDispatch"];
 }
 
 export interface ClientNaturalLanguageOutcome {
@@ -53,6 +71,29 @@ export interface ClientNaturalLanguageOutcome {
   readonly summary?: string;
   readonly outcome?: ClientDispatchEditOutcome;
   readonly resolution?: NaturalLanguageEditResolution;
+  readonly rejected?: boolean;
+  readonly rejectReason?: string;
+}
+
+export function isMatchingStageAck(
+  ack: StagePatchAck | null | undefined,
+  expected: {
+    readonly documentRevision: number;
+    readonly operationId: string;
+    readonly applyPolicy: EditCommandApplyPolicy;
+    readonly entityId?: string;
+    readonly normalizedPatch: Record<string, EditPatchValue>;
+  },
+): ack is StagePatchAck {
+  if (!ack || !ack.ok) return false;
+  if (ack.operationId !== expected.operationId) return false;
+  if (ack.appliedRevision !== expected.documentRevision) return false;
+  if (ack.applyPolicy !== expected.applyPolicy) return false;
+  if (expected.entityId && ack.entityId !== expected.entityId) return false;
+  const expectedKeys = Object.keys(expected.normalizedPatch);
+  const appliedKeys = Object.keys(ack.appliedProps);
+  if (appliedKeys.length !== expectedKeys.length) return false;
+  return expectedKeys.every((key) => Object.is(expected.normalizedPatch[key], ack.appliedProps[key]));
 }
 
 export interface CreatorSessionSyncError {
@@ -372,12 +413,20 @@ export class CreatorSessionClient {
     target: EditCommandTarget,
     normalizedPatch: Record<string, EditPatchValue>,
     meta: { documentRevision: number; operationId: string; applyPolicy: EditCommandApplyPolicy },
-  ): Promise<StagePatchAck | null> {
+  ): Promise<{ readonly stageAck: StagePatchAck | null; readonly confirmed: boolean; readonly reason?: string }> {
     if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
-        this.opts.stage.isCandidatePreview?.() || this.opts.stage.getBridgeMode() !== "connected") return null;
+        this.opts.stage.isCandidatePreview?.() || this.opts.stage.getBridgeMode() !== "connected") {
+      return { stageAck: null, confirmed: false, reason: "STAGE_NOT_CONNECTED" };
+    }
     const mountGeneration = this.opts.stage.getMountGeneration?.();
+    const isStillMounted = () =>
+      this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
+      !this.opts.stage.isCandidatePreview?.() &&
+      this.opts.stage.getBridgeMode() === "connected" &&
+      mountGeneration === this.opts.stage.getMountGeneration?.();
 
     let stageAck: StagePatchAck | null = null;
+    let expectedEntityId: string | undefined;
     if (target.kind === "param") {
       const tuningPatch: Record<string, number | boolean> = {};
       for (const [k, v] of Object.entries(normalizedPatch)) {
@@ -395,15 +444,14 @@ export class CreatorSessionClient {
       target.kind === "material" ||
       target.kind === "transform"
     ) {
-      const entityId =
+      expectedEntityId =
         target.kind === "camera"
           ? (target.entityId ?? target.cameraId ?? sessionSnap.documentView.cameraEntityId ?? "main-camera")
           : target.entityId;
-      const res = await this.opts.stage.bridge.patchObject(entityId, normalizedPatch, meta);
+      const res = await this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, meta);
       if (res) {
         stageAck = res.ack;
-      } else if (target.kind === "camera" && this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
-          mountGeneration === this.opts.stage.getMountGeneration?.()) {
+      } else if (target.kind === "camera" && isStillMounted()) {
         // Fallback for legacy templates exposing camera tuning parameters via pm:bridge:tune
         const tuningPatch: Record<string, number | boolean> = {};
         for (const [k, v] of Object.entries(normalizedPatch)) {
@@ -416,46 +464,77 @@ export class CreatorSessionClient {
       }
     }
 
-    if (mountGeneration !== this.opts.stage.getMountGeneration?.()) return null;
-    if (stageAck && this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) && typeof this.opts.desktop.ackStageRevision === "function") {
-      try {
-        const acked = await this.opts.desktop.ackStageRevision({
-          projectId: projectSnap.project.projectId,
-          projectSessionId: projectSnap.projectSessionId,
-          projectSessionEpoch: sessionSnap.projectSessionEpoch,
-          appliedRevision: stageAck.appliedRevision,
-          ok: stageAck.ok,
-          ...(stageAck.operationId ? { operationId: stageAck.operationId } : {}),
-          ...(stageAck.entityId ? { entityId: stageAck.entityId } : {}),
-          appliedProps: stageAck.appliedProps,
-          applyPolicy: stageAck.applyPolicy,
-          ...(stageAck.error ? { error: stageAck.error } : {}),
-        });
-        if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
-          if (this.lastSyncError?.operation === "ack_stage_revision") {
-            this.lastSyncError = null;
-          }
-          this.setSnapshot(acked.snapshot);
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn("[workbench] CreatorSessionClient.ackStageRevision failed", {
-          projectId: projectSnap.project.projectId,
-          projectSessionId: projectSnap.projectSessionId,
-          appliedRevision: stageAck.appliedRevision,
-          error: message,
-        });
-        if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
-          this.lastSyncError = {
-            operation: "ack_stage_revision",
-            message,
-            recordedAt: new Date().toISOString(),
-          };
-        }
-      }
+    if (!isStillMounted()) {
+      return { stageAck: null, confirmed: false, reason: "STAGE_REMOUNTED" };
+    }
+    const stageAckError = stageAck?.error;
+    if (
+      !isMatchingStageAck(stageAck, {
+        documentRevision: meta.documentRevision,
+        operationId: meta.operationId,
+        applyPolicy: meta.applyPolicy,
+        ...(expectedEntityId ? { entityId: expectedEntityId } : {}),
+        normalizedPatch,
+      })
+    ) {
+      return {
+        stageAck: null,
+        confirmed: false,
+        reason: stageAckError ?? "STAGE_ACK_MISMATCH",
+      };
+    }
+    if (typeof this.opts.desktop.ackStageRevision !== "function") {
+      return { stageAck: null, confirmed: false, reason: "ACK_IPC_UNAVAILABLE" };
     }
 
-    return stageAck;
+    try {
+      const acked = await this.opts.desktop.ackStageRevision({
+        projectId: projectSnap.project.projectId,
+        projectSessionId: projectSnap.projectSessionId,
+        projectSessionEpoch: sessionSnap.projectSessionEpoch,
+        appliedRevision: stageAck.appliedRevision,
+        ok: stageAck.ok,
+        ...(stageAck.operationId ? { operationId: stageAck.operationId } : {}),
+        ...(stageAck.entityId ? { entityId: stageAck.entityId } : {}),
+        appliedProps: stageAck.appliedProps,
+        applyPolicy: stageAck.applyPolicy,
+        ...(stageAck.error ? { error: stageAck.error } : {}),
+      });
+      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+        return { stageAck: null, confirmed: false, reason: "PROJECT_SESSION_CHANGED" };
+      }
+      if (this.lastSyncError?.operation === "ack_stage_revision") {
+        this.lastSyncError = null;
+      }
+      this.setSnapshot(acked.snapshot);
+      if (!acked.accepted) {
+        return {
+          stageAck: null,
+          confirmed: false,
+          reason: acked.reason ?? "HOST_ACK_REJECTED",
+        };
+      }
+      if (!isStillMounted()) {
+        return { stageAck: null, confirmed: false, reason: "STAGE_REMOUNTED" };
+      }
+      return { stageAck, confirmed: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[workbench] CreatorSessionClient.ackStageRevision failed", {
+        projectId: projectSnap.project.projectId,
+        projectSessionId: projectSnap.projectSessionId,
+        appliedRevision: stageAck.appliedRevision,
+        error: message,
+      });
+      if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+        this.lastSyncError = {
+          operation: "ack_stage_revision",
+          message,
+          recordedAt: new Date().toISOString(),
+        };
+      }
+      return { stageAck: null, confirmed: false, reason: message };
+    }
   }
 
   /**
@@ -532,11 +611,16 @@ export class CreatorSessionClient {
         ? await this.opts.stage.bridge.patchObject(entityId, normalized, meta)
         : await this.opts.stage.bridge.tune(normalized as Record<string, number | boolean>, meta);
       const ack = response?.ack;
-      if (!current() || !ack || !ack.ok || ack.operationId !== operationId ||
-          ack.appliedRevision !== meta.documentRevision || ack.applyPolicy !== meta.applyPolicy ||
-          (entityId && ack.entityId !== entityId) ||
-          Object.keys(ack.appliedProps).length !== Object.keys(normalized).length ||
-          Object.entries(normalized).some(([key, value]) => !Object.is(value, ack.appliedProps[key]))) return false;
+      if (
+        !current() ||
+        !isMatchingStageAck(ack, {
+          documentRevision: meta.documentRevision,
+          operationId,
+          applyPolicy: meta.applyPolicy,
+          ...(entityId ? { entityId } : {}),
+          normalizedPatch: normalized,
+        })
+      ) return false;
       acks.push(ack);
       return true;
     };
@@ -596,15 +680,35 @@ export class CreatorSessionClient {
 
   private async dispatchEditLocked(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false) {
+    if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false || this.getRecoveryState().degraded) {
       return { ok: false, reason: "CreatorSession unavailable" };
     }
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
       await this.syncFromProject(projectSnap);
     }
     const current = this.snapshot;
-    if (!current || !this.isCurrent(projectSnap) || this.opts.canEdit?.() === false) {
+    if (!current || !this.isCurrent(projectSnap) || this.opts.canEdit?.() === false || this.getRecoveryState().degraded) {
       return { ok: false, reason: "CreatorSession not initialized" };
+    }
+    if (options.projectSessionEpoch !== undefined && current.projectSessionEpoch !== options.projectSessionEpoch) {
+      return { ok: false, reason: "STALE_EPOCH" };
+    }
+    if (options.expectedDocumentRevision !== undefined && current.documentRevision !== options.expectedDocumentRevision) {
+      return { ok: false, reason: "REVISION_CONFLICT" };
+    }
+    if (options.beforeDispatch) {
+      const gate = await options.beforeDispatch();
+      if (!gate.ok) {
+        return { ok: false, reason: gate.reason };
+      }
+      if (
+        !this.isCurrent(projectSnap, current.projectSessionEpoch) ||
+        this.opts.canEdit?.() === false ||
+        this.getRecoveryState().degraded ||
+        this.snapshot?.documentRevision !== current.documentRevision
+      ) {
+        return { ok: false, reason: "Project session changed" };
+      }
     }
 
     const sendWithRev = async (snap: CreatorSessionSnapshot) =>
@@ -653,17 +757,19 @@ export class CreatorSessionClient {
       };
     }
 
-    const stageAck = this.opts.canEdit?.() === false ? null : await this.applyToLiveStageAndAck(
-      projectSnap,
-      response.snapshot,
-      target,
-      response.result.normalizedPatch,
-      {
-        documentRevision: response.result.documentRevision,
-        operationId: response.result.operationId,
-        applyPolicy: response.result.applyPolicy,
-      },
-    );
+    const ackOutcome = this.opts.canEdit?.() === false
+      ? { stageAck: null, confirmed: false, reason: "READ_ONLY_MODE" }
+      : await this.applyToLiveStageAndAck(
+          projectSnap,
+          response.snapshot,
+          target,
+          response.result.normalizedPatch,
+          {
+            documentRevision: response.result.documentRevision,
+            operationId: response.result.operationId,
+            applyPolicy: response.result.applyPolicy,
+          },
+        );
 
     if (!this.isCurrent(projectSnap, current.projectSessionEpoch)) {
       return { ok: false, reason: "Project session changed" };
@@ -672,7 +778,9 @@ export class CreatorSessionClient {
       ok: true,
       result: response.result,
       snapshot: this.snapshot ?? response.snapshot,
-      stageAck,
+      stageAck: ackOutcome.confirmed ? ackOutcome.stageAck : null,
+      stageAckConfirmed: ackOutcome.confirmed,
+      ...(ackOutcome.reason ? { stageAckReason: ackOutcome.reason } : {}),
     };
   }
 
@@ -750,6 +858,7 @@ export class CreatorSessionClient {
   async resolveAndDispatchNaturalLanguage(
     text: string,
     selectedEntityId?: string | null,
+    options?: ClientResolveNaturalLanguageOptions,
   ): Promise<ClientNaturalLanguageOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (
@@ -762,16 +871,53 @@ export class CreatorSessionClient {
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
       await this.syncFromProject(projectSnap);
     }
-    const epoch = this.snapshot?.projectSessionEpoch;
+    const preSnap = this.snapshot;
+    if (options) {
+      if (!preSnap || !this.isCurrent(projectSnap, options.expectedProjectSessionEpoch)) {
+        return { handled: true, kind: "not_declared", rejected: true, rejectReason: "项目或会话已变更，请重新点选。" };
+      }
+      if (options.expectedDocumentRevision !== undefined && preSnap.documentRevision !== options.expectedDocumentRevision) {
+        return { handled: true, kind: "not_declared", rejected: true, rejectReason: "当前草稿版本已更新，请重新点选后再试。" };
+      }
+      if (this.opts.canEdit?.() === false || this.getRecoveryState().degraded) {
+        return { handled: true, kind: "not_declared", rejected: true, rejectReason: "当前会话为只读或正在恢复，暂无法直接编辑。" };
+      }
+    }
+    const epoch = preSnap?.projectSessionEpoch;
     const resolution = await this.opts.desktop.resolveDeclaredNaturalLanguageEdit({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
       text,
       ...(selectedEntityId !== undefined ? { selectedEntityId } : {}),
     });
-    if (!this.isCurrent(projectSnap, epoch)) return { handled: true, kind: "not_declared" };
+    if (!this.isCurrent(projectSnap, epoch)) {
+      return { handled: true, kind: "not_declared", rejected: true, rejectReason: "项目或会话已变更，请重新点选。" };
+    }
+    if (options) {
+      if (!this.snapshot || this.opts.canEdit?.() === false || this.getRecoveryState().degraded) {
+        return { handled: true, kind: "not_declared", rejected: true, rejectReason: "当前会话已变为只读或不可用，请重试。" };
+      }
+      if (options.expectedDocumentRevision !== undefined && this.snapshot.documentRevision !== options.expectedDocumentRevision) {
+        return { handled: true, kind: "not_declared", rejected: true, rejectReason: "当前草稿版本已更新，请重新点选后再试。" };
+      }
+    }
     if (resolution.kind === "not_declared") {
       return { handled: false, kind: "not_declared", resolution };
+    }
+    if (options?.validateResolution && this.snapshot) {
+      const verdict = options.validateResolution(resolution, this.snapshot);
+      if (!verdict.ok) {
+        if (verdict.fallbackToAgent) {
+          return { handled: false, kind: "not_declared", resolution };
+        }
+        return {
+          handled: true,
+          kind: "not_declared",
+          rejected: true,
+          ...(verdict.reason ? { rejectReason: verdict.reason } : {}),
+          resolution,
+        };
+      }
     }
     if (resolution.kind === "undo") {
       const outcome = await this.undo();
@@ -780,6 +926,20 @@ export class CreatorSessionClient {
     if (resolution.kind === "redo") {
       const outcome = await this.redo();
       return { handled: true, kind: "redo", summary: resolution.summary, outcome, resolution };
+    }
+    if (
+      options &&
+      this.snapshot &&
+      (resolution.command.projectSessionEpoch !== this.snapshot.projectSessionEpoch ||
+        resolution.command.expectedDocumentRevision !== this.snapshot.documentRevision)
+    ) {
+      return {
+        handled: true,
+        kind: "not_declared",
+        rejected: true,
+        rejectReason: "草稿版本或会话代际已变化，请重新点选后再试。",
+        resolution,
+      };
     }
     const outcome = await this.dispatchEdit({
       target: resolution.command.target,
@@ -790,6 +950,7 @@ export class CreatorSessionClient {
       expectedDocumentRevision: resolution.command.expectedDocumentRevision,
       projectSessionEpoch: resolution.command.projectSessionEpoch,
       ...(resolution.command.label ? { label: resolution.command.label } : {}),
+      ...(options?.beforeDispatch ? { beforeDispatch: options.beforeDispatch } : {}),
     });
     return {
       handled: true,

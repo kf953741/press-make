@@ -1,18 +1,31 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  CreatorSessionSnapshot,
+  DispatchEditCommandResponse,
+  EditCommand,
+  EditableDocumentView,
+  NaturalLanguageEditResolution,
+} from "@pressmake/protocol";
 import {
   POINT_EDIT_DRAFT_PREFIX,
+  buildVerifiedPointEditEntityBinding,
   buildVerifiedSelectedObject,
   computeNormalizedPointEditSelection,
   createStagePointEditController,
   formatPointEditSummaryLine,
+  isCrossVerifiedPointEditHit,
   isPointEditSampleStale,
   mapNormalizedRectToImageCrop,
+  normalizePointEditPrompt,
   renderPointEditCroppedPng,
   resolveGameContentRect,
+  validatePointEditResolutionScope,
   type PointEditCropCanvasLike,
   type StagePointEditAttachmentResult,
 } from "./stage-point-edit.js";
-import type { PreviewSessionInfo, ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
+import { CreatorSessionClient } from "./session/creator-session-client.js";
+import type { SingleStageController } from "./stage-controller.js";
+import type { PressMakeDesktopBridge, PreviewSessionInfo, ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
 import { createWorkbenchState } from "./state.js";
 import { createTurnController } from "./turns.js";
 
@@ -546,6 +559,21 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         sceneId: "arena-main",
         label: "机甲主角",
       });
+      expect(attached.verifiedEntityBinding).toMatchObject({
+        entityId: "hero_mech",
+        projectSessionId: "sess-alpha",
+        revision: 4,
+        isPrebuiltSample: false,
+        isDraft: false,
+        artifactDigestHex: "a1b2c3d4e5f6".padEnd(64, "0"),
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.5, y: 0.5 },
+        sceneId: "arena-main",
+        seed: 42,
+        tick: 180,
+        phase: "playing",
+      });
 
       const summary = formatPointEditSummaryLine(attached.sample);
       expect(summary).toContain(POINT_EDIT_DRAFT_PREFIX);
@@ -592,6 +620,1139 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       ).toBeNull();
 
       h.controller.dispose();
+    });
+
+    it("stores verifiedEntityBinding ONLY on cross-verified single-point hits; marquee, empty-space, and mismatched picks stay pixels-only", async () => {
+      const h = buildControllerHarness();
+
+      // 1. Marquee box drag => NO pickBridgeObject call, NO verifiedEntityBinding, keeps cropped PNG
+      const open1 = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await open1).toBe(true);
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 460, clientY: 250 });
+      h.overlay.dispatch("pointermove", { pointerId: 1, clientX: 560, clientY: 330 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, clientX: 560, clientY: 330 });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(h.pickBridgeObject).not.toHaveBeenCalled();
+      expect(h.onAttachSample).toHaveBeenCalledTimes(1);
+      const marquee = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
+      expect(marquee.sample.interactionKind).toBe("region");
+      expect(marquee.croppedPngDataUrl).toBe(VALID_PNG_DATA_URL);
+      expect(marquee.stableObjectRef).toBeUndefined();
+      expect(marquee.verifiedEntityBinding).toBeUndefined();
+
+      // 2. Empty-space single click => pick returns null => NO verifiedEntityBinding, keeps cropped PNG
+      const open2 = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await open2).toBe(true);
+      h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 180, clientY: 120 });
+      h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 180, clientY: 120 });
+      h.resolvePick(null);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(h.onAttachSample).toHaveBeenCalledTimes(2);
+      const empty = h.onAttachSample.mock.calls[1]![0] as StagePointEditAttachmentResult;
+      expect(empty.sample.interactionKind).toBe("point");
+      expect(empty.croppedPngDataUrl).toBe(VALID_PNG_DATA_URL);
+      expect(empty.verifiedEntityBinding).toBeUndefined();
+
+      // 3. Pick returning an entity ID not in frozen projection (or mismatched kind/label/bounds) => rejected!
+      const open3 = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await open3).toBe(true);
+      h.overlay.dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 3, clientX: 500, clientY: 285 });
+      h.resolvePick({
+        objectId: "hero_mech",
+        assetSlotId: "slot_hero_mech",
+        label: "Tampered Label",
+        kind: "player",
+        sceneId: "arena-main",
+        screenBounds: { x: 0.45, y: 0.45, w: 0.12, h: 0.16 },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(h.onAttachSample).toHaveBeenCalledTimes(3);
+      const tampered = h.onAttachSample.mock.calls[2]![0] as StagePointEditAttachmentResult;
+      expect(tampered.croppedPngDataUrl).toBe(VALID_PNG_DATA_URL);
+      expect(tampered.stableObjectRef).toBeUndefined();
+      expect(tampered.verifiedEntityBinding).toBeUndefined();
+
+      // Pure cross-verification & binding builder checks
+      expect(
+        isCrossVerifiedPointEditHit(
+          { objectId: "a", label: "A", kind: "prop", sceneId: "s1" },
+          { objectId: "a", label: "A", kind: "prop", sceneId: "s1" },
+          "s1",
+        ),
+      ).toBe(true);
+      expect(
+        isCrossVerifiedPointEditHit(
+          { objectId: "a", label: "A", kind: "prop", sceneId: "s2" },
+          { objectId: "a", label: "A", kind: "prop", sceneId: "s1" },
+          "s1",
+        ),
+      ).toBe(false);
+      expect(
+        buildVerifiedPointEditEntityBinding({
+          stableObjectRef: { sceneId: "arena-main", objectId: "hero_mech", kind: "player", label: "机甲主角" },
+          projectSessionId: "sess-alpha",
+          preview: makePreview(),
+          mountGeneration: 10,
+          coordSpace: "iframe",
+          normalizedPoint: { x: 0.5, y: 0.5 },
+          projection: makeProjection({ appliedRevision: 2 }),
+        }),
+      ).toBeNull();
+
+      h.controller.dispose();
+    });
+  });
+
+  // =========================================================================
+  // Round 3 Lane B: Point-to-Edit Normalizer, Scope Guard & Local Fast Path
+  // =========================================================================
+  describe("Round 3 Lane B: Second-Sentence Point-to-Edit Local Fast Path", () => {
+    function makeTwoGearDoc(docRev = 0): EditableDocumentView {
+      return {
+        schemaVersion: 1,
+        projectId: "proj-clockwork",
+        engineId: "three-3d",
+        skeletonId: "clockwork-puzzle-pilot",
+        documentRevision: docRev,
+        specs: [
+          {
+            key: "topSpeed",
+            label: "最高车速",
+            type: "number",
+            min: 10,
+            max: 60,
+            step: 1,
+            defaultValue: 30,
+            category: "feel",
+          },
+        ],
+        values: { topSpeed: 30 },
+        cameraEntityId: "main-camera",
+        assetSlots: [],
+        entities: [
+          {
+            entityId: "gear-a",
+            sceneId: "clockwork-main",
+            label: "齿轮A",
+            kind: "mechanism",
+            tuningKeys: [],
+            assetSlotId: null,
+            aliases: ["主齿轮", "齿轮"],
+            editableProps: [
+              { key: "color", label: "颜色", group: "material", type: "color", defaultValue: "#d4a24c", applyPolicy: "live" },
+              { key: "roughness", label: "粗糙度", group: "material", type: "number", min: 0, max: 1, step: 0.05, defaultValue: 0.4, applyPolicy: "live" },
+              { key: "scale", label: "缩放", group: "transform", type: "number", min: 0.5, max: 2.0, step: 0.1, defaultValue: 1, applyPolicy: "live" },
+              { key: "posX", label: "横坐标", group: "transform", type: "number", min: -10, max: 10, step: 0.5, defaultValue: -2, applyPolicy: "live" },
+              { key: "toothCount", label: "齿数", group: "prop", type: "number", min: 6, max: 24, step: 2, defaultValue: 12, applyPolicy: "next_restart", aliases: ["齿轮齿数"] },
+            ],
+            props: { color: "#d4a24c", roughness: 0.4, scale: 1, posX: -2, toothCount: 12 },
+          },
+          {
+            entityId: "gear-b",
+            sceneId: "clockwork-main",
+            label: "齿轮B",
+            kind: "mechanism",
+            tuningKeys: [],
+            assetSlotId: null,
+            aliases: ["从动齿轮", "齿轮"],
+            editableProps: [
+              { key: "color", label: "颜色", group: "material", type: "color", defaultValue: "#94a3b8", applyPolicy: "live" },
+              { key: "roughness", label: "粗糙度", group: "material", type: "number", min: 0, max: 1, step: 0.05, defaultValue: 0.4, applyPolicy: "live" },
+              { key: "scale", label: "缩放", group: "transform", type: "number", min: 0.5, max: 2.0, step: 0.1, defaultValue: 1, applyPolicy: "live" },
+            ],
+            props: { color: "#94a3b8", roughness: 0.4, scale: 1 },
+          },
+          {
+            entityId: "main-camera",
+            sceneId: "clockwork-main",
+            label: "主镜头",
+            kind: "camera",
+            tuningKeys: [],
+            assetSlotId: null,
+            aliases: ["镜头", "相机"],
+            editableProps: [
+              { key: "zoom", label: "镜头缩放", group: "camera", type: "number", min: 0.7, max: 1.8, step: 0.05, defaultValue: 1.0, applyPolicy: "live" },
+              { key: "fov", label: "视野角", group: "camera", type: "number", min: 35, max: 80, step: 1, defaultValue: 50, applyPolicy: "live" },
+            ],
+            props: { zoom: 1.0, fov: 50 },
+          },
+        ],
+      };
+    }
+
+    it("normalizes bounded Chinese/English pronouns and rejects compound, negated, ambiguous, camera-follow, and cross-entity prompts", () => {
+      const doc = makeTwoGearDoc(0);
+      const gearA = doc.entities[0]!;
+      const cam = doc.entities[2]!;
+
+      expect(normalizePointEditPrompt({ text: "把这个改成红色", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "entity",
+        normalizedText: "改成红色",
+        targetEntityId: "gear-a",
+      });
+      expect(normalizePointEditPrompt({ text: "让这个变大一点", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "entity",
+        normalizedText: "放大一点",
+        targetEntityId: "gear-a",
+      });
+      expect(normalizePointEditPrompt({ text: "把这个尺寸调到 1.5", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "entity",
+        normalizedText: "scale 调到 1.5",
+        targetEntityId: "gear-a",
+      });
+      expect(normalizePointEditPrompt({ text: "make this emerald", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "entity",
+        normalizedText: "make emerald",
+        targetEntityId: "gear-a",
+      });
+      expect(normalizePointEditPrompt({ text: "set this scale to 1.4", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "entity",
+        normalizedText: "set scale to 1.4",
+        targetEntityId: "gear-a",
+      });
+      expect(normalizePointEditPrompt({ text: "镜头拉近一点", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "camera",
+        normalizedText: "镜头拉近一点",
+        targetEntityId: "main-camera",
+      });
+      expect(normalizePointEditPrompt({ text: "zoom the camera closer", pointedEntity: gearA, entities: doc.entities, cameraEntity: cam })).toEqual({
+        eligible: true,
+        intent: "camera",
+        normalizedText: "move the camera closer",
+        targetEntityId: "main-camera",
+      });
+
+      // Strictly rejected -> fallback to coding Agent
+      for (const bad of [
+        "镜头改为跟随这块",
+        "把这个改成红色，并且点击后加10分",
+        "make this red and add a particle trail",
+        "不要把这个改成红色",
+        "don't make this red",
+        "把旁边那个改成蓝色",
+        "把齿轮B改成蓝色",
+        "把它们都改成蓝色",
+        "撤销",
+        "undo",
+      ]) {
+        expect(
+          normalizePointEditPrompt({ text: bad, pointedEntity: gearA, entities: doc.entities, cameraEntity: cam }).eligible,
+          bad,
+        ).toBe(false);
+      }
+
+      // Scope validation enforces single live declared attribute in BOTH doc & stage and strict entityId match
+      const stageProjection = makeProjection({
+        sceneId: "clockwork-main",
+        appliedRevision: 0,
+        objects: doc.entities.map((e) => ({
+          objectId: e.entityId,
+          sceneId: e.sceneId,
+          label: e.label,
+          kind: e.kind,
+          editableProps: e.editableProps,
+          props: e.props,
+        })),
+      });
+      const makeCmdRes = (target: EditCommand["target"], patch: EditCommand["patch"], applyPolicy: "live" | "next_restart" = "live"): NaturalLanguageEditResolution => ({
+        kind: "edit_command",
+        command: {
+          operationId: "op-scope",
+          projectSessionEpoch: 3,
+          expectedDocumentRevision: 0,
+          target,
+          patch,
+          applyPolicy,
+          source: "chat",
+        },
+        summary: "test",
+        matchedField: "test",
+        confidence: "exact",
+        usedRemoteModel: false,
+      });
+
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "material", entityId: "gear-a" }, { color: "#ef4444" }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(true);
+      // Reject wrong entityId (never default to another entity!)
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "material", entityId: "gear-b" }, { color: "#ef4444" }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(false);
+      // Reject next_restart field
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "entity_prop", entityId: "gear-a" }, { toothCount: 18 }, "next_restart"),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(false);
+      // Reject non-scale transform (posX)
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "transform", entityId: "gear-a" }, { posX: 1 }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(false);
+      // Reject global param
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "param", key: "topSpeed" }, { topSpeed: 40 }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(false);
+      // Reject multi-key patch
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "material", entityId: "gear-a" }, { color: "#ef4444", roughness: 0.2 }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection,
+        }).ok,
+      ).toBe(false);
+      // Reject field declared live in doc ONLY (missing in stage projection)
+      const stageMissingColor: StageProjectionSnapshot = {
+        ...stageProjection,
+        objects: stageProjection.objects.map((o) =>
+          o.objectId === "gear-a" ? { ...o, editableProps: (o.editableProps ?? []).filter((p) => p.key !== "color") } : o,
+        ),
+      };
+      expect(
+        validatePointEditResolutionScope({
+          resolution: makeCmdRes({ kind: "material", entityId: "gear-a" }, { color: "#ef4444" }),
+          intent: "entity",
+          pointedEntityId: "gear-a",
+          documentView: doc,
+          stageProjection: stageMissingColor,
+        }).ok,
+      ).toBe(false);
+    });
+
+    it("executes point-to-edit locally across two gears, camera zoom, zero-key, concurrent submits, fallbacks, stale guards, ACK faults, and undo/redo", async () => {
+      vi.stubGlobal("window", globalThis);
+      vi.stubGlobal("document", { createElement: () => new FakeElement() });
+      const elements = new Map<string, FakeElement>();
+      const dom = new Proxy({}, {
+        get(_target, key: string) {
+          if (!elements.has(key)) elements.set(key, new FakeElement());
+          return elements.get(key);
+        },
+      }) as Record<string, FakeElement>;
+
+      const state = createWorkbenchState();
+      const digest = "a1b2c3d4e5f6".padEnd(64, "0");
+      let preview = makePreview({
+        projectSessionId: "sess-clockwork",
+        revision: 1,
+        isPrebuiltSample: false,
+        artifactDigestHex: digest,
+        sceneId: "clockwork-main",
+        seed: 42,
+      });
+      state.project.snapshot = {
+        projectSessionId: "sess-clockwork",
+        project: { projectId: "proj-clockwork", name: "Clockwork", engineId: "three-3d", skeletonId: "clockwork-puzzle-pilot" },
+        pointers: { previewRev: 1, casVersion: 1 },
+        revisions: [{ revision: 1, artifactDigestHex: digest }],
+      } as NonNullable<typeof state.project.snapshot>;
+
+      let mountGeneration = 10;
+      let aiReady = false; // Zero-key by default!
+      let canEdit = true;
+      let bridgeMode: "connected" | "disconnected" = "connected";
+      let abActive = false;
+      let doc = makeTwoGearDoc(0);
+      let sessionEpoch = 3;
+      let stageAppliedRev = 0;
+      let stageSceneId = "clockwork-main";
+      let stageSeed = 42;
+      let stagePhase = "playing";
+      let stageTick = 180;
+      let gearPositions: Record<string, { x: number; y: number; w: number; h: number }> = {
+        "gear-a": { x: 0.2, y: 0.4, w: 0.16, h: 0.2 },
+        "gear-b": { x: 0.65, y: 0.4, w: 0.16, h: 0.2 },
+      };
+      let deletedFromStage = new Set<string>();
+      let ackFault: "none" | "missing" | "forged" | "host_mismatch" | "remount_during_ack" = "none";
+      let resolveDelayMs = 0;
+      let onResolveHook: (() => void) | null = null;
+      const undoStack: Array<{ target: EditCommand["target"]; prev: Record<string, string | number | boolean | null>; next: Record<string, string | number | boolean | null> }> = [];
+      const redoStack: typeof undoStack = [];
+      const projectionListeners = new Set<(snap: StageProjectionSnapshot) => void>();
+
+      const buildStageObjects = (): ProjectedStageObject[] =>
+        doc.entities
+          .filter((e) => !deletedFromStage.has(e.entityId))
+          .map((e) => ({
+            objectId: e.entityId,
+            sceneId: stageSceneId,
+            label: e.label,
+            kind: e.kind,
+            ...(gearPositions[e.entityId] ? { screenBounds: gearPositions[e.entityId] } : {}),
+            editableProps: e.editableProps,
+            props: { ...e.props },
+          }));
+
+      const buildFrame = (): StageProjectionSnapshot => ({
+        sceneId: stageSceneId,
+        seed: stageSeed,
+        phase: stagePhase,
+        tick: stageTick,
+        score: 0,
+        ringsPassed: 0,
+        totalRings: 0,
+        hull: 100,
+        maxHull: 100,
+        boostCharge: 1,
+        selectedObjectId: null,
+        appliedRevision: stageAppliedRev,
+        viewport: { cssWidth: 800, cssHeight: 450, dpr: 2, contentRect: { x: 0, y: 0, width: 800, height: 450 } },
+        objects: buildStageObjects(),
+      });
+
+      const makeSessionSnap = (): CreatorSessionSnapshot => ({
+        projectId: "proj-clockwork",
+        projectSessionId: "sess-clockwork",
+        projectSessionEpoch: sessionEpoch,
+        documentRevision: doc.documentRevision,
+        activeRuntimeRevision: stageAppliedRev,
+        lastStageAckRevision: stageAppliedRev,
+        dirty: undoStack.length > 0,
+        canUndo: undoStack.length > 0,
+        canRedo: redoStack.length > 0,
+        undoCount: undoStack.length,
+        redoCount: redoStack.length,
+        lastCheckpointId: null,
+        documentView: structuredClone(doc),
+      });
+
+      const stageStateProps: Record<string, Record<string, unknown>> = {
+        "gear-a": { ...doc.entities[0]!.props },
+        "gear-b": { ...doc.entities[1]!.props },
+        "main-camera": { ...doc.entities[2]!.props },
+      };
+
+      const dispatchEditCommand = vi.fn(async ({ command }: { command: EditCommand }): Promise<DispatchEditCommandResponse> => {
+        if (command.projectSessionEpoch !== sessionEpoch) {
+          return {
+            result: {
+              status: "rejected",
+              operationId: command.operationId,
+              rejectionCode: "STALE_EPOCH",
+              reason: "STALE_EPOCH",
+              impactScope: "object_prop",
+              documentRevision: doc.documentRevision,
+              requiresBuild: false,
+              applyPolicy: command.applyPolicy,
+            },
+            snapshot: makeSessionSnap(),
+          };
+        }
+        if (command.expectedDocumentRevision !== doc.documentRevision) {
+          return {
+            result: {
+              status: "rejected",
+              operationId: command.operationId,
+              rejectionCode: "REVISION_CONFLICT",
+              reason: "REVISION_CONFLICT",
+              impactScope: "object_prop",
+              documentRevision: doc.documentRevision,
+              requiresBuild: false,
+              applyPolicy: command.applyPolicy,
+            },
+            snapshot: makeSessionSnap(),
+          };
+        }
+        const entityId = "entityId" in command.target ? command.target.entityId : undefined;
+        const ent = doc.entities.find((e) => e.entityId === entityId);
+        if (!ent) {
+          return {
+            result: {
+              status: "rejected",
+              operationId: command.operationId,
+              rejectionCode: "UNDECLARED_TARGET",
+              reason: "Entity not found",
+              impactScope: "object_prop",
+              documentRevision: doc.documentRevision,
+              requiresBuild: false,
+              applyPolicy: command.applyPolicy,
+            },
+            snapshot: makeSessionSnap(),
+          };
+        }
+        const prev: Record<string, string | number | boolean | null> = {};
+        for (const key of Object.keys(command.patch)) {
+          prev[key] = ent.props[key] ?? null;
+        }
+        ent.props = { ...ent.props, ...command.patch };
+        doc = { ...doc, documentRevision: doc.documentRevision + 1 };
+        undoStack.push({ target: command.target, prev, next: { ...command.patch } });
+        redoStack.length = 0;
+        return {
+          result: {
+            status: "accepted",
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "object_prop",
+            documentRevision: doc.documentRevision,
+            requiresBuild: false,
+            applyPolicy: command.applyPolicy,
+          },
+          snapshot: makeSessionSnap(),
+        };
+      });
+
+      const resolveDeclaredNaturalLanguageEdit = vi.fn(
+        async ({ text, selectedEntityId }: { text: string; selectedEntityId?: string | null }): Promise<NaturalLanguageEditResolution> => {
+          if (resolveDelayMs > 0) await new Promise((r) => setTimeout(r, resolveDelayMs));
+          onResolveHook?.();
+          const t = text.trim();
+          const colorMap: Array<[RegExp, string]> = [
+            [/红色|\bred\b/i, "#ef4444"],
+            [/天蓝色|\bsky\s*blue\b/i, "#38bdf8"],
+            [/蓝色|\bblue\b/i, "#3b82f6"],
+            [/翠绿色|\bemerald\b|\bgreen\b/i, "#22c55e"],
+            [/#([0-9a-f]{6})/i, ""],
+          ];
+          if (/镜头|camera/i.test(t)) {
+            const cam = doc.entities.find((e) => e.entityId === "main-camera")!;
+            const num = /(?:to|调到)\s*([0-9.]+)/i.exec(t);
+            if (/fov/i.test(t) && num) {
+              return {
+                kind: "edit_command",
+                command: {
+                  operationId: `nl-cam-fov-${doc.documentRevision}`,
+                  projectSessionEpoch: sessionEpoch,
+                  expectedDocumentRevision: doc.documentRevision,
+                  target: { kind: "camera", entityId: cam.entityId },
+                  patch: { fov: Number(num[1]) },
+                  applyPolicy: "live",
+                  source: "chat",
+                },
+                summary: `已将主镜头视野角调整为 ${num[1]}`,
+                matchedField: "main-camera.fov",
+                confidence: "exact",
+                usedRemoteModel: false,
+              };
+            }
+            const nextZoom = num ? Number(num[1]) : Number((Number(cam.props.zoom ?? 1) + 0.1).toFixed(2));
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-cam-zoom-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "camera", entityId: cam.entityId },
+                patch: { zoom: nextZoom },
+                applyPolicy: "live",
+                source: "chat",
+              },
+              summary: `已将主镜头缩放调整为 ${nextZoom}`,
+              matchedField: "main-camera.zoom",
+              confidence: num ? "exact" : "alias",
+              usedRemoteModel: false,
+            };
+          }
+          if (/最高车速/.test(t)) {
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-param-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "param", key: "topSpeed" },
+                patch: { topSpeed: 36 },
+                applyPolicy: "live",
+                source: "chat",
+              },
+              summary: "已将最高车速调高",
+              matchedField: "param.topSpeed",
+              confidence: "alias",
+              usedRemoteModel: false,
+            };
+          }
+          const ent = doc.entities.find((e) => e.entityId === selectedEntityId) ?? doc.entities[0];
+          if (!ent) {
+            return { kind: "not_declared", reason: "No entity", impactScope: "unknown", suggestedPath: "coding_agent" };
+          }
+          if (/齿数/.test(t)) {
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-tooth-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "entity_prop", entityId: ent.entityId },
+                patch: { toothCount: 18 },
+                applyPolicy: "next_restart",
+                source: "chat",
+              },
+              summary: "齿数改为 18",
+              matchedField: `${ent.entityId}.toothCount`,
+              confidence: "exact",
+              usedRemoteModel: false,
+            };
+          }
+          if (/往左|左移/.test(t)) {
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-posx-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "transform", entityId: ent.entityId },
+                patch: { posX: -3 },
+                applyPolicy: "live",
+                source: "chat",
+              },
+              summary: "左移",
+              matchedField: `${ent.entityId}.posX`,
+              confidence: "alias",
+              usedRemoteModel: false,
+            };
+          }
+          if (/粗糙度|roughness/i.test(t)) {
+            const num = /(?:调到|to)\s*([0-9.]+)/i.exec(t);
+            const val = num ? Number(num[1]) : 0.2;
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-rough-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "material", entityId: ent.entityId },
+                patch: { roughness: val },
+                applyPolicy: "live",
+                source: "chat",
+              },
+              summary: `已更新 ${ent.label} 粗糙度为 ${val}`,
+              matchedField: `${ent.entityId}.roughness`,
+              confidence: "exact",
+              usedRemoteModel: false,
+            };
+          }
+          if (/scale|放大|bigger/i.test(t)) {
+            const num = /(?:调到|to)\s*([0-9.]+)/i.exec(t);
+            const val = num ? Number(num[1]) : Number((Number(ent.props.scale ?? 1) + 0.2).toFixed(2));
+            return {
+              kind: "edit_command",
+              command: {
+                operationId: `nl-scale-${doc.documentRevision}`,
+                projectSessionEpoch: sessionEpoch,
+                expectedDocumentRevision: doc.documentRevision,
+                target: { kind: "transform", entityId: ent.entityId },
+                patch: { scale: val },
+                applyPolicy: "live",
+                source: "chat",
+              },
+              summary: `已调整 ${ent.label} 缩放为 ${val}`,
+              matchedField: `${ent.entityId}.scale`,
+              confidence: num ? "exact" : "alias",
+              usedRemoteModel: false,
+            };
+          }
+          for (const [re, hex] of colorMap) {
+            const m = re.exec(t);
+            if (m) {
+              const color = hex || `#${m[1]!.toLowerCase()}`;
+              return {
+                kind: "edit_command",
+                command: {
+                  operationId: `nl-color-${doc.documentRevision}`,
+                  projectSessionEpoch: sessionEpoch,
+                  expectedDocumentRevision: doc.documentRevision,
+                  target: { kind: "material", entityId: ent.entityId },
+                  patch: { color },
+                  applyPolicy: "live",
+                  source: "chat",
+                },
+                summary: `已更新 ${ent.label} 材质颜色为 ${color}`,
+                matchedField: `${ent.entityId}.color`,
+                confidence: "exact",
+                usedRemoteModel: false,
+              };
+            }
+          }
+          return { kind: "not_declared", reason: "Not declared", impactScope: "unknown", suggestedPath: "coding_agent" };
+        },
+      );
+
+      const ackStageRevision = vi.fn(async (req) => {
+        if (ackFault === "host_mismatch") {
+          return {
+            accepted: false,
+            reason: "ACK_COMMAND_MISMATCH",
+            ack: { ok: req.ok, operationId: req.operationId, appliedRevision: req.appliedRevision, entityId: req.entityId, appliedProps: req.appliedProps ?? {}, applyPolicy: req.applyPolicy ?? "live" },
+            snapshot: makeSessionSnap(),
+          };
+        }
+        if (ackFault === "remount_during_ack") {
+          mountGeneration += 1;
+        }
+        stageAppliedRev = req.appliedRevision;
+        return {
+          accepted: true,
+          ack: { ok: req.ok, operationId: req.operationId, appliedRevision: req.appliedRevision, entityId: req.entityId, appliedProps: req.appliedProps ?? {}, applyPolicy: req.applyPolicy ?? "live" },
+          snapshot: makeSessionSnap(),
+        };
+      });
+
+      const undoEditCommand = vi.fn(async () => {
+        const entry = undoStack.pop()!;
+        const entityId = "entityId" in entry.target ? entry.target.entityId : undefined;
+        const ent = doc.entities.find((e) => e.entityId === entityId)!;
+        ent.props = { ...ent.props, ...entry.prev };
+        doc = { ...doc, documentRevision: doc.documentRevision + 1 };
+        redoStack.push(entry);
+        const appliedCommand: EditCommand = {
+          operationId: `undo-${doc.documentRevision}`,
+          projectSessionEpoch: sessionEpoch,
+          expectedDocumentRevision: doc.documentRevision - 1,
+          target: entry.target,
+          patch: entry.prev,
+          applyPolicy: "live",
+          source: "undo_redo",
+        };
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: appliedCommand.operationId,
+            normalizedPatch: entry.prev,
+            impactScope: "object_prop" as const,
+            documentRevision: doc.documentRevision,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: makeSessionSnap(),
+          appliedCommand,
+        };
+      });
+
+      const redoEditCommand = vi.fn(async () => {
+        const entry = redoStack.pop()!;
+        const entityId = "entityId" in entry.target ? entry.target.entityId : undefined;
+        const ent = doc.entities.find((e) => e.entityId === entityId)!;
+        ent.props = { ...ent.props, ...entry.next };
+        doc = { ...doc, documentRevision: doc.documentRevision + 1 };
+        undoStack.push(entry);
+        const appliedCommand: EditCommand = {
+          operationId: `redo-${doc.documentRevision}`,
+          projectSessionEpoch: sessionEpoch,
+          expectedDocumentRevision: doc.documentRevision - 1,
+          target: entry.target,
+          patch: entry.next,
+          applyPolicy: "live",
+          source: "undo_redo",
+        };
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: appliedCommand.operationId,
+            normalizedPatch: entry.next,
+            impactScope: "object_prop" as const,
+            documentRevision: doc.documentRevision,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: makeSessionSnap(),
+          appliedCommand,
+        };
+      });
+
+      const submitAgentTurn = vi.fn(async () => ({ workspaceConflict: true }));
+      const desktop = {
+        getCreatorSessionState: vi.fn(async () => makeSessionSnap()),
+        dispatchEditCommand,
+        ackStageRevision,
+        undoEditCommand,
+        redoEditCommand,
+        resolveDeclaredNaturalLanguageEdit,
+        submitAgentTurn,
+      } as unknown as PressMakeDesktopBridge;
+
+      const patchObject = vi.fn(
+        async (
+          objectId: string,
+          patch: Record<string, unknown>,
+          meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+        ) => {
+          if (ackFault === "missing") return null;
+          stageStateProps[objectId] = { ...(stageStateProps[objectId] ?? {}), ...patch };
+          stageAppliedRev = meta.documentRevision;
+          return {
+            ok: true,
+            objectId,
+            appliedKeys: Object.keys(patch),
+            rejectedKeys: [],
+            props: patch,
+            appliedRevision: meta.documentRevision,
+            applyPolicy: meta.applyPolicy,
+            ack: {
+              ok: true,
+              operationId: ackFault === "forged" ? "forged-op" : meta.operationId,
+              appliedRevision: meta.documentRevision,
+              entityId: objectId,
+              appliedProps: patch,
+              applyPolicy: meta.applyPolicy,
+            },
+          };
+        },
+      );
+
+      const pickAt = vi.fn(async (normX: number, normY: number, expected?: { tick?: number }) => {
+        if (expected?.tick !== undefined && expected.tick !== stageTick) return null;
+        for (const obj of buildStageObjects()) {
+          const b = obj.screenBounds;
+          if (b && normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h) {
+            return obj;
+          }
+        }
+        return null;
+      });
+
+      const stage = {
+        getCurrentPreview: () => preview,
+        getMountGeneration: () => mountGeneration,
+        getAbState: () => (abActive ? { active: true } : null),
+        getBridgeMode: () => bridgeMode,
+        isCandidatePreview: () => Boolean(preview.isDraft || preview.candidateId),
+        bridge: {
+          readPointEditFrame: vi.fn(async () => buildFrame()),
+          pick: pickAt,
+          patchObject,
+          tune: vi.fn(),
+          onProjection: (fn: (snap: StageProjectionSnapshot) => void) => {
+            projectionListeners.add(fn);
+            return () => projectionListeners.delete(fn);
+          },
+        },
+      } as unknown as SingleStageController;
+
+      const creatorSession = new CreatorSessionClient({
+        desktop,
+        stage,
+        canEdit: () => canEdit,
+        getProjectSnapshot: () => state.project.snapshot,
+      });
+      await creatorSession.syncFromProject(state.project.snapshot);
+
+      const notes: Array<{ role: string; text: string; opts?: Record<string, unknown> }> = [];
+      const showToast = vi.fn();
+      const reloadActivePreview = vi.fn(async () => {});
+      const controller = createTurnController({
+        dom,
+        state,
+        desktop,
+        creatorSession,
+        stage,
+        shell: {
+          isAnyWriteRunning: () => false,
+          isSyncPendingSnapshot: () => false,
+          isCurrentWorkspaceRevision: () => true,
+          showToast,
+          updateStatusChrome: vi.fn(),
+        },
+        settings: { t: (k: string) => k, isAiReady: () => aiReady, openAiSettingsModal: vi.fn() },
+        skills: { closeSkillMentionPopover: vi.fn() },
+        assets: { renderAssetsPanel: vi.fn() },
+        tuning: { renderTuningPanel: vi.fn() },
+        preview: { hasUsableStageBox: () => true, captureStageFreezeUrl: vi.fn(), reloadActivePreview, clearSelectionUi: vi.fn() },
+        stream: {
+          expandLiveTimeline: vi.fn(),
+          renderStream: vi.fn(),
+          addNote: (role: string, text: string, opts?: Record<string, unknown>) =>
+            notes.push({ role, text, ...(opts ? { opts } : {}) }),
+          getCurrentAiErrorContext: () => ({}),
+        },
+      } as unknown as Parameters<typeof createTurnController>[0]);
+
+      const attachGear = (entityId: "gear-a" | "gear-b") => {
+        const bounds = gearPositions[entityId]!;
+        const point = { x: bounds.x + bounds.w / 2, y: bounds.y + bounds.h / 2 };
+        const frame = buildFrame();
+        const ent = doc.entities.find((e) => e.entityId === entityId)!;
+        const stableObjectRef = { sceneId: stageSceneId, objectId: entityId, kind: ent.kind, label: ent.label, screenBounds: bounds };
+        const verifiedEntityBinding = buildVerifiedPointEditEntityBinding({
+          stableObjectRef,
+          projectSessionId: preview.projectSessionId,
+          preview,
+          mountGeneration,
+          coordSpace: "game-content",
+          normalizedPoint: point,
+          projection: frame,
+        })!;
+        return controller.attachPointEditSample({
+          croppedPngDataUrl: VALID_PNG_DATA_URL,
+          sample: {
+            projectSessionId: preview.projectSessionId,
+            mountGeneration,
+            revision: preview.revision!,
+            artifactDigestHex: preview.artifactDigestHex,
+            sceneId: frame.sceneId,
+            seed: frame.seed,
+            snapshotTick: frame.tick,
+            phase: frame.phase,
+            ...(frame.appliedRevision !== undefined ? { appliedRevision: frame.appliedRevision } : {}),
+            coordSpace: "game-content",
+            interactionKind: "point",
+            viewportCss: { width: 800, height: 450, dpr: 2, pageZoom: 1 },
+            imagePx: { width: 1600, height: 900 },
+            normalizedRect: { x: point.x - 0.04, y: point.y - 0.04, w: 0.08, h: 0.08 },
+            normalizedPoint: point,
+            selectedObject: { stableObjectId: entityId, label: ent.label, kind: ent.kind, sceneId: stageSceneId, screenBounds: bounds },
+          },
+          stableObjectRef,
+          verifiedEntityBinding,
+        });
+      };
+
+      try {
+        // 1. Zero-key point on gear-a + natural tick advance + Chinese pronoun -> ONLY gear-a mutates!
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        stageTick = 240; // Natural tick advance allowed!
+        dom.composerInput!.value = "把这个改成红色";
+        await controller.handleComposerSubmit();
+        expect(stageStateProps["gear-a"]?.color).toBe("#ef4444");
+        expect(stageStateProps["gear-b"]?.color).toBe("#94a3b8");
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("");
+        expect(notes.at(-2)?.role).toBe("user");
+        expect(notes.at(-2)?.text).toBe("把这个改成红色"); // Original verbatim sentence!
+        expect(notes.at(-1)?.text).toContain("舞台已更新");
+
+        // 2. Switch pick to gear-b + English color name -> ONLY gear-b mutates!
+        expect(attachGear("gear-b")).toEqual({ ok: true });
+        dom.composerInput!.value = "make this emerald";
+        await controller.handleComposerSubmit();
+        expect(stageStateProps["gear-a"]?.color).toBe("#ef4444");
+        expect(stageStateProps["gear-b"]?.color).toBe("#22c55e");
+        expect(notes.at(-1)?.text).toContain("舞台已更新");
+
+        // 3. Exact numeric scale & roughness & camera zoom
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        dom.composerInput!.value = "把这个尺寸调到 1.5";
+        await controller.handleComposerSubmit();
+        expect(stageStateProps["gear-a"]?.scale).toBe(1.5);
+        expect(stageStateProps["gear-b"]?.scale).toBe(1);
+
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        dom.composerInput!.value = "zoom the camera closer";
+        await controller.handleComposerSubmit();
+        expect(stageStateProps["main-camera"]?.zoom).toBe(1.1);
+
+        // 4. Undo & Redo cleanly revert and restore
+        const undoRes = await creatorSession.undo();
+        expect(undoRes.ok).toBe(true);
+        expect(undoRes.stageAckConfirmed).toBe(true);
+        expect(stageStateProps["main-camera"]?.zoom).toBe(1.0);
+        const redoRes = await creatorSession.redo();
+        expect(redoRes.ok).toBe(true);
+        expect(redoRes.stageAckConfirmed).toBe(true);
+        expect(stageStateProps["main-camera"]?.zoom).toBe(1.1);
+
+        // 5. Two concurrent submits => strictly ONE write, ZERO duplicate writes, ZERO agent calls
+        dispatchEditCommand.mockClear();
+        resolveDelayMs = 20;
+        expect(attachGear("gear-b")).toEqual({ ok: true });
+        dom.composerInput!.value = "set this scale to 1.4";
+        await Promise.all([controller.handleComposerSubmit(), controller.handleComposerSubmit()]);
+        resolveDelayMs = 0;
+        expect(dispatchEditCommand).toHaveBeenCalledTimes(1);
+        expect(stageStateProps["gear-b"]?.scale).toBe(1.4);
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+
+        // 6. Zero-key unsupported compound prompt => 0 writes, 0 provider calls, preserves draft & attachment!
+        dispatchEditCommand.mockClear();
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        dom.composerInput!.value = "把这个改成蓝色，并且点击后加10分";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成蓝色，并且点击后加10分");
+        controller.resetComposerAttachments();
+
+        // 7. Connected AI fallbacks: compound+new rules, negation, camera-follow, undeclared prop, next_restart, multiple attachments
+        aiReady = true;
+        for (const fallbackPrompt of [
+          "把这个改成蓝色，并且点击后加10分",
+          "不要把这个改成蓝色",
+          "镜头改为跟随这块",
+          "把它的弹性改成 0.8",
+          "把它的齿数改成 18",
+          "把最高车速调高一点",
+          "把这个往左移一点",
+        ]) {
+          dispatchEditCommand.mockClear();
+          submitAgentTurn.mockClear();
+          expect(attachGear("gear-a")).toEqual({ ok: true });
+          dom.composerInput!.value = fallbackPrompt;
+          await controller.handleComposerSubmit();
+          expect(dispatchEditCommand, fallbackPrompt).not.toHaveBeenCalled();
+          expect(submitAgentTurn, fallbackPrompt).toHaveBeenCalledTimes(1);
+          const [req] = submitAgentTurn.mock.calls[0] as unknown as [Record<string, unknown>];
+          expect(req.prompt, fallbackPrompt).toContain(fallbackPrompt);
+          expect(req.userAttachments, fallbackPrompt).toHaveLength(1);
+          controller.resetComposerAttachments();
+        }
+
+        // Multiple attachments (2 point-edit picks) -> falls back to Agent with BOTH images, 0 local writes
+        dispatchEditCommand.mockClear();
+        submitAgentTurn.mockClear();
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        expect(attachGear("gear-b")).toEqual({ ok: true });
+        dom.composerInput!.value = "把这个改成蓝色";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+        expect((submitAgentTurn.mock.calls[0] as unknown as [Record<string, unknown>])[0]!.userAttachments).toHaveLength(2);
+        controller.resetComposerAttachments();
+
+        // 8. Stale/invalidated frame guards => ZERO writes, ZERO Agent calls, input & attachment preserved!
+        // 8a. Fresh pick now hits a DIFFERENT entity at same coordinates
+        dispatchEditCommand.mockClear();
+        submitAgentTurn.mockClear();
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        const origPositions = structuredClone(gearPositions);
+        gearPositions = {
+          "gear-a": { x: 0.75, y: 0.75, w: 0.1, h: 0.1 },
+          "gear-b": { x: 0.2, y: 0.4, w: 0.16, h: 0.2 }, // Moved onto gear-a's spot!
+        };
+        dom.composerInput!.value = "把这个改成天蓝色";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+        expect(showToast).toHaveBeenLastCalledWith(expect.stringContaining("重新点选"), 4200);
+        gearPositions = origPositions;
+        controller.resetComposerAttachments();
+
+        // 8b. Deleted entity
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        deletedFromStage.add("gear-a");
+        dom.composerInput!.value = "把这个改成天蓝色";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+        deletedFromStage.clear();
+        controller.resetComposerAttachments();
+
+        // 8c. Same-digest remount (mountGeneration changes with identical artifactDigestHex)
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        mountGeneration += 1;
+        dom.composerInput!.value = "把这个改成天蓝色";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+        controller.resetComposerAttachments();
+
+        // 8d. Scene / seed / restart-tick-regression / epoch change / read-only
+        for (const mutate of [
+          () => { stageSceneId = "other-scene"; },
+          () => { stageSeed = 999; },
+          () => { stagePhase = "menu"; },
+          () => {
+            // Restart-triggered transient tick regression (240 -> 0 -> 260) via projection observer!
+            stageTick = 0;
+            for (const fn of projectionListeners) fn(buildFrame());
+            stageTick = 260;
+          },
+          () => {
+            onResolveHook = () => {
+              sessionEpoch += 1;
+            };
+          },
+          () => { canEdit = false; },
+          () => { abActive = true; },
+          () => { bridgeMode = "disconnected"; },
+        ]) {
+          dispatchEditCommand.mockClear();
+          submitAgentTurn.mockClear();
+          stageSceneId = "clockwork-main";
+          stageSeed = 42;
+          stagePhase = "playing";
+          stageTick = 240;
+          canEdit = true;
+          abActive = false;
+          bridgeMode = "connected";
+          onResolveHook = null;
+          await creatorSession.syncFromProject(state.project.snapshot);
+
+          expect(attachGear("gear-a")).toEqual({ ok: true });
+          mutate();
+          dom.composerInput!.value = "把这个改成天蓝色";
+          await controller.handleComposerSubmit();
+          expect(dispatchEditCommand).not.toHaveBeenCalled();
+          expect(submitAgentTurn).not.toHaveBeenCalled();
+          expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+          controller.resetComposerAttachments();
+        }
+
+        // Restore healthy state
+        stageSceneId = "clockwork-main";
+        stageSeed = 42;
+        stagePhase = "playing";
+        stageTick = 260;
+        canEdit = true;
+        abActive = false;
+        bridgeMode = "connected";
+        onResolveHook = null;
+        await creatorSession.syncFromProject(state.project.snapshot);
+
+        // 9. ACK faults (missing / forged / Host ACK_COMMAND_MISMATCH / remount during ACK):
+        //    persisted journal write shows "草稿已保存，舞台待确认", offers remount recovery, NEVER re-runs Agent!
+        for (const fault of ["missing", "forged", "host_mismatch", "remount_during_ack"] as const) {
+          ackFault = fault;
+          submitAgentTurn.mockClear();
+          reloadActivePreview.mockClear();
+          stageAppliedRev = doc.documentRevision; // Sync frame to current doc rev before next point pick
+          expect(attachGear("gear-a")).toEqual({ ok: true });
+          dom.composerInput!.value = "把这个改成天蓝色";
+          await controller.handleComposerSubmit();
+          expect(submitAgentTurn, fault).not.toHaveBeenCalled();
+          const lastNote = notes.at(-1)!;
+          expect(lastNote.text, fault).toContain("草稿已保存，舞台待确认");
+          expect(lastNote.text, fault).not.toContain("舞台已更新");
+          const onAction = lastNote.opts?.onAction as (() => void) | undefined;
+          expect(typeof onAction, fault).toBe("function");
+          onAction?.();
+          expect(reloadActivePreview, fault).toHaveBeenCalledWith("sess-clockwork");
+        }
+        ackFault = "none";
+      } finally {
+        controller.disposePromptQueueAndRetry();
+      }
     });
   });
 
