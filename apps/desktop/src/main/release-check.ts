@@ -7,9 +7,13 @@ export const DEFAULT_GITHUB_REPO_SLUG = "kf953741/press-make";
 export const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_UPDATE_TIMEOUT_MS = 8_000;
 export const MAX_STAGED_ART_KIT_BYTES = 12 * 1024 * 1024;
-export const MAX_STAGED_ENGINE_LIBS_BYTES = 40 * 1024 * 1024;
-export const MAX_STAGED_PHASER_BYTES = 16 * 1024 * 1024;
-export const MAX_STAGED_THREE_BYTES = 20 * 1024 * 1024;
+// Allow headroom over the pinned runtime payloads (98.70 MiB / 3,816 files at baseline).
+export const MAX_STAGED_ENGINE_LIBS_BYTES = 104 * 1024 * 1024;
+export const MAX_STAGED_PHASER_BYTES = 72 * 1024 * 1024;
+export const MAX_STAGED_THREE_BYTES = 26 * 1024 * 1024;
+export const MAX_STAGED_ENGINE_LIBS_FILES = 4_200;
+export const MAX_STAGED_PHASER_FILES = 2_400;
+export const MAX_STAGED_THREE_FILES = 1_200;
 
 const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,38}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
 
@@ -447,6 +451,9 @@ export interface DesktopReleaseCheckOptions {
   maxEngineLibsBytes?: number;
   maxPhaserBytes?: number;
   maxThreeBytes?: number;
+  maxEngineLibsFiles?: number;
+  maxPhaserFiles?: number;
+  maxThreeFiles?: number;
   requiredFiles?: readonly string[];
   platform?: NodeJS.Platform;
   env?: Readonly<Record<string, string | undefined>>;
@@ -475,21 +482,18 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+type StagedDirectoryMeasurement = { ok: true; totalBytes: number; fileCount: number } | { ok: false; error: string };
+
 async function measureDirectoryNoSymlinks(
   rootDir: string,
   label: string,
-): Promise<{ ok: true; totalBytes: number; fileCount: number } | { ok: false; error: string }> {
+  stageDir: string,
+): Promise<StagedDirectoryMeasurement> {
   let totalBytes = 0;
   let fileCount = 0;
   async function walk(dir: string): Promise<string | null> {
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch (err) {
-      return `Unable to read staged directory ${dir}: ${err instanceof Error ? err.message : String(err)}`;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
+    for (const entry of await readdir(dir)) {
+      const full = path.join(dir, entry);
       const st = await lstat(full);
       if (st.isSymbolicLink()) {
         return `Symlink forbidden inside staged ${label}: ${full}`;
@@ -506,13 +510,38 @@ async function measureDirectoryNoSymlinks(
     }
     return null;
   }
-  const rootStat = await lstat(rootDir).catch(() => null);
-  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return { ok: false, error: `Missing staged ${label} directory: ${rootDir}` };
+  try {
+    let dir = stageDir;
+    for (const segment of ["", ...path.relative(stageDir, rootDir).split(path.sep)]) {
+      dir = path.join(dir, segment);
+      const entry = await lstat(dir);
+      if (entry.isSymbolicLink()) return { ok: false, error: `Symlink forbidden in staged ${label} path: ${dir}` };
+      if (!entry.isDirectory()) return { ok: false, error: `Expected a staged ${label} directory: ${dir}` };
+    }
+    const walkErr = await walk(rootDir);
+    return walkErr ? { ok: false, error: walkErr } : { ok: true, totalBytes, fileCount };
+  } catch (error) {
+    return { ok: false, error: `Unable to measure staged ${label}: ${String(error)}` };
   }
-  const walkErr = await walk(rootDir);
-  if (walkErr) return { ok: false, error: walkErr };
-  return { ok: true, totalBytes, fileCount };
+}
+
+function engineLibsBudget(
+  label: string,
+  measurement: StagedDirectoryMeasurement,
+  maxBytes: number,
+  maxFiles: number,
+  breakdown = "",
+): ReleaseReadinessCheck {
+  const id = `staged_budget:${label}`;
+  if (!measurement.ok) return { id, status: "fail", message: measurement.error };
+  const withinBudget = measurement.totalBytes <= maxBytes && measurement.fileCount <= maxFiles;
+  const actual = `${formatMb(measurement.totalBytes)}, ${measurement.fileCount} files`;
+  const limit = `${formatMb(maxBytes)}, ${maxFiles} files`;
+  return {
+    id,
+    status: withinBudget ? "pass" : "fail",
+    message: `Staged ${label} (${actual}) ${withinBudget ? "is within" : "exceeds"} budget (${limit})${breakdown}`,
+  };
 }
 
 /**
@@ -582,7 +611,7 @@ export async function runDesktopReleaseCheck(
   }
 
   // Required built files inside desktopDir
-  const required = options.requiredFiles ?? ["dist/main/index.js", "dist/preload/index.cjs"];
+  const required = options.requiredFiles ?? ["dist/main/index.js", "dist/main/packaged-smoke.js", "dist/preload/index.cjs"];
   for (const rel of required) {
     const abs = path.join(options.desktopDir, rel);
     const present = await fileExists(abs);
@@ -594,7 +623,8 @@ export async function runDesktopReleaseCheck(
   }
 
   // Optional staged app verification
-  if (options.stageDir) {
+  const stageDir = options.stageDir;
+  if (stageDir) {
     const repoRoot = options.repoRoot ?? path.resolve(options.desktopDir, "../..");
     const stagedRequired = [
       "dist/main.mjs",
@@ -607,10 +637,19 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/worker/pressmake-mcp.mjs",
       "extra-runtime/worker/acp-stdio-relay.mjs",
       "extra-runtime/worker/behavior-module-quickjs.wasm",
+      "extra-runtime/dist/combat-feel-2d.js",
       "extra-runtime/engine-libs/phaser/package.json",
+      "extra-runtime/engine-libs/phaser/dist/phaser.js",
+      "extra-runtime/engine-libs/phaser/dist/phaser.esm.js",
+      "extra-runtime/engine-libs/phaser/src/phaser.js",
       "extra-runtime/engine-libs/three/package.json",
       "extra-runtime/engine-libs/three/build/three.module.js",
       "extra-runtime/engine-libs/three/build/three.core.js",
+      "extra-runtime/engine-libs/three/build/three.cjs",
+      "extra-runtime/engine-libs/three/build/three.webgpu.js",
+      "extra-runtime/engine-libs/three/build/three.tsl.js",
+      "extra-runtime/engine-libs/three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js",
+      "extra-runtime/engine-libs/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
       "extra-runtime/scripts/process_actor_glb.py",
@@ -618,7 +657,7 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/kitbash/build_kitbash.py",
     ];
     for (const rel of stagedRequired) {
-      const abs = path.join(options.stageDir, rel);
+      const abs = path.join(stageDir, rel);
       const present = await fileExists(abs);
       checks.push({
         id: `staged:${rel}`,
@@ -628,7 +667,7 @@ export async function runDesktopReleaseCheck(
     }
 
     const duplicateMainWasm = await lstat(
-      path.join(options.stageDir, "dist", "behavior-module-quickjs.wasm"),
+      path.join(stageDir, "dist", "behavior-module-quickjs.wasm"),
     ).then(() => true, () => false);
     checks.push({
       id: "staged_hygiene:no_duplicate_main_quickjs_wasm",
@@ -649,10 +688,11 @@ export async function runDesktopReleaseCheck(
           requiredMarker: "electron-shared-verification@",
           forbiddenMarker: "safe_storage_byok_canary_zero_leak",
         },
+        { rel: "dist/packaged-smoke.mjs", requiredMarker: "safe_storage_byok_canary_zero_leak" },
         { rel: "extra-runtime/worker/studio-worker.mjs", requiredMarker: "run_shared_verification" },
       ];
       for (const spec of bundleSpecs) {
-        const abs = path.join(options.stageDir, spec.rel);
+        const abs = path.join(stageDir, spec.rel);
         if (!(await fileExists(abs))) {
           checks.push({
             id: `staged_shared_verification:${spec.rel}`,
@@ -662,7 +702,7 @@ export async function runDesktopReleaseCheck(
           continue;
         }
         const source = await readFile(abs, "utf8");
-        const hasPlaywrightImport = /(?:from|require\s*\(|import\s*\()\s*["']playwright(?:-core)?["']/.test(source);
+        const hasPlaywrightImport = /(?:\bfrom|\b(?:__)?require\s*\(|\bimport(?:\s*\()?)\s*["']playwright(?:-core)?(?:\/[^"']*)?["']/.test(source);
         const hasRequiredMarker = source.includes(spec.requiredMarker);
         const hasForbiddenMarker = spec.forbiddenMarker ? source.includes(spec.forbiddenMarker) : false;
         checks.push({
@@ -674,7 +714,7 @@ export async function runDesktopReleaseCheck(
               ? `Staged ${spec.rel} is missing required shared verification marker "${spec.requiredMarker}"`
               : hasForbiddenMarker
                 ? `Staged ${spec.rel} illegally embeds extracted smoke harness marker "${spec.forbiddenMarker}"`
-                : `Staged ${spec.rel} bundles shared verification transport with zero playwright-core imports`,
+              : `Staged ${spec.rel} has its expected entry and no Playwright imports`,
         });
       }
     }
@@ -694,7 +734,7 @@ export async function runDesktopReleaseCheck(
     ];
     for (const pair of parityPairs) {
       const srcPath = path.join(repoRoot, pair.sourceRel);
-      const stagedPath = path.join(options.stageDir, pair.stagedRel);
+      const stagedPath = path.join(stageDir, pair.stagedRel);
       const [srcOk, stagedOk] = await Promise.all([fileExists(srcPath), fileExists(stagedPath)]);
       if (!srcOk || !stagedOk) {
         checks.push({
@@ -719,7 +759,7 @@ export async function runDesktopReleaseCheck(
 
     // Enforce strict <= 12 MB size budget for staged offline art-kit
     const maxArtKitBytes = options.maxArtKitBytes ?? MAX_STAGED_ART_KIT_BYTES;
-    const artKitDir = path.join(options.stageDir, "extra-runtime", "art-kit");
+    const artKitDir = path.join(stageDir, "extra-runtime", "art-kit");
     try {
       const manifest = await verifyOfflineArtKit(artKitDir);
       checks.push({
@@ -734,7 +774,7 @@ export async function runDesktopReleaseCheck(
         message: `Staged art-kit manifest or payload verification failed: ${String(error)}`,
       });
     }
-    const measured = await measureDirectoryNoSymlinks(artKitDir, "art-kit");
+    const measured = await measureDirectoryNoSymlinks(artKitDir, "art-kit", stageDir);
     if (!measured.ok) {
       checks.push({
         id: "staged_budget:art-kit",
@@ -755,11 +795,19 @@ export async function runDesktopReleaseCheck(
       });
     }
 
-    // Enforce strict engine-libs size ceilings and emit size/file-count breakdown telemetry
+    // Use logical file bytes and counts so allocation units and filesystem compression cannot affect the gates.
     const maxEngineLibsBytes = options.maxEngineLibsBytes ?? MAX_STAGED_ENGINE_LIBS_BYTES;
     const maxPhaserBytes = options.maxPhaserBytes ?? MAX_STAGED_PHASER_BYTES;
     const maxThreeBytes = options.maxThreeBytes ?? MAX_STAGED_THREE_BYTES;
-    const engineLibsDir = path.join(options.stageDir, "extra-runtime", "engine-libs");
+    const maxEngineLibsFiles = options.maxEngineLibsFiles ?? MAX_STAGED_ENGINE_LIBS_FILES;
+    const maxPhaserFiles = options.maxPhaserFiles ?? MAX_STAGED_PHASER_FILES;
+    const maxThreeFiles = options.maxThreeFiles ?? MAX_STAGED_THREE_FILES;
+    const engineLibsDir = path.join(stageDir, "extra-runtime", "engine-libs");
+    const measureEngineLibs = (component = "") => measureDirectoryNoSymlinks(
+      path.join(engineLibsDir, component),
+      component ? `engine-libs/${component}` : "engine-libs",
+      stageDir,
+    );
     const [
       engineLibsMeasured,
       phaserMeasured,
@@ -767,60 +815,18 @@ export async function runDesktopReleaseCheck(
       gameSdkMeasured,
       threeRuntimeMeasured,
     ] = await Promise.all([
-      measureDirectoryNoSymlinks(engineLibsDir, "engine-libs"),
-      measureDirectoryNoSymlinks(path.join(engineLibsDir, "phaser"), "engine-libs/phaser"),
-      measureDirectoryNoSymlinks(path.join(engineLibsDir, "three"), "engine-libs/three"),
-      measureDirectoryNoSymlinks(path.join(engineLibsDir, "@pressmake", "game-sdk"), "engine-libs/@pressmake/game-sdk"),
-      measureDirectoryNoSymlinks(path.join(engineLibsDir, "@pressmake", "three-runtime"), "engine-libs/@pressmake/three-runtime"),
+      measureEngineLibs(),
+      measureEngineLibs("phaser"),
+      measureEngineLibs("three"),
+      measureEngineLibs("@pressmake/game-sdk"),
+      measureEngineLibs("@pressmake/three-runtime"),
     ]);
-
-    if (!phaserMeasured.ok) {
-      checks.push({
-        id: "staged_budget:engine-libs/phaser",
-        status: "fail",
-        message: phaserMeasured.error,
-      });
-    } else if (phaserMeasured.totalBytes > maxPhaserBytes) {
-      checks.push({
-        id: "staged_budget:engine-libs/phaser",
-        status: "fail",
-        message: `Staged engine-libs/phaser size (${formatMb(phaserMeasured.totalBytes)}, ${phaserMeasured.fileCount} files) exceeds ${formatMb(maxPhaserBytes)} budget`,
-      });
-    } else {
-      checks.push({
-        id: "staged_budget:engine-libs/phaser",
-        status: "pass",
-        message: `Staged engine-libs/phaser size (${formatMb(phaserMeasured.totalBytes)}, ${phaserMeasured.fileCount} files) is within ${formatMb(maxPhaserBytes)} budget`,
-      });
-    }
-
-    if (!threeMeasured.ok) {
-      checks.push({
-        id: "staged_budget:engine-libs/three",
-        status: "fail",
-        message: threeMeasured.error,
-      });
-    } else if (threeMeasured.totalBytes > maxThreeBytes) {
-      checks.push({
-        id: "staged_budget:engine-libs/three",
-        status: "fail",
-        message: `Staged engine-libs/three size (${formatMb(threeMeasured.totalBytes)}, ${threeMeasured.fileCount} files) exceeds ${formatMb(maxThreeBytes)} budget`,
-      });
-    } else {
-      checks.push({
-        id: "staged_budget:engine-libs/three",
-        status: "pass",
-        message: `Staged engine-libs/three size (${formatMb(threeMeasured.totalBytes)}, ${threeMeasured.fileCount} files) is within ${formatMb(maxThreeBytes)} budget`,
-      });
-    }
-
-    if (!engineLibsMeasured.ok) {
-      checks.push({
-        id: "staged_budget:engine-libs",
-        status: "fail",
-        message: engineLibsMeasured.error,
-      });
-    } else {
+    checks.push(
+      engineLibsBudget("engine-libs/phaser", phaserMeasured, maxPhaserBytes, maxPhaserFiles),
+      engineLibsBudget("engine-libs/three", threeMeasured, maxThreeBytes, maxThreeFiles),
+    );
+    let breakdownDetail = "";
+    if (engineLibsMeasured.ok) {
       const phaserMetrics: StagedDirectoryMetrics = phaserMeasured.ok
         ? { bytes: phaserMeasured.totalBytes, files: phaserMeasured.fileCount }
         : { bytes: 0, files: 0 };
@@ -849,8 +855,8 @@ export async function runDesktopReleaseCheck(
         threeRuntime: threeRuntimeMetrics,
         other: otherMetrics,
       };
-      const breakdownDetail =
-        `[phaser=${formatMb(phaserMetrics.bytes)}/${phaserMetrics.files} files, ` +
+      breakdownDetail =
+        ` [phaser=${formatMb(phaserMetrics.bytes)}/${phaserMetrics.files} files, ` +
         `three=${formatMb(threeMetrics.bytes)}/${threeMetrics.files} files, ` +
         `game-sdk=${formatMb(gameSdkMetrics.bytes)}/${gameSdkMetrics.files} files, ` +
         `three-runtime=${formatMb(threeRuntimeMetrics.bytes)}/${threeRuntimeMetrics.files} files` +
@@ -858,20 +864,8 @@ export async function runDesktopReleaseCheck(
           ? `, other=${formatMb(otherMetrics.bytes)}/${otherMetrics.files} files`
           : "") +
         "]";
-      if (engineLibsMeasured.totalBytes > maxEngineLibsBytes) {
-        checks.push({
-          id: "staged_budget:engine-libs",
-          status: "fail",
-          message: `Staged engine-libs size (${formatMb(engineLibsMeasured.totalBytes)}, ${engineLibsMeasured.fileCount} files) exceeds ${formatMb(maxEngineLibsBytes)} budget ${breakdownDetail}`,
-        });
-      } else {
-        checks.push({
-          id: "staged_budget:engine-libs",
-          status: "pass",
-          message: `Staged engine-libs size (${formatMb(engineLibsMeasured.totalBytes)}, ${engineLibsMeasured.fileCount} files) is within ${formatMb(maxEngineLibsBytes)} budget ${breakdownDetail}`,
-        });
-      }
     }
+    checks.push(engineLibsBudget("engine-libs", engineLibsMeasured, maxEngineLibsBytes, maxEngineLibsFiles, breakdownDetail));
   }
 
   // Code signing readiness advisory

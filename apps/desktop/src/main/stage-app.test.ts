@@ -1,9 +1,7 @@
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,7 +44,7 @@ afterEach(async () => {
 });
 
 describe("Desktop staging whitelist, symlink protection, and smoke extraction", () => {
-  it("stages only whitelisted runtime files for phaser and excludes dead weight", async () => {
+  it("retains Phaser browser, module and subpath imports while excluding type, map and changelog files", async () => {
     const root = await makeTempDir("pm-stage-phaser-unit-");
     const fakePhaser = path.join(root, "src-phaser");
     const stagedPhaser = path.join(root, "staged-phaser");
@@ -71,26 +69,30 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     await writeFile(path.join(fakePhaser, "LICENSE.md"), "MIT");
     await writeFile(path.join(fakePhaser, "dist", "phaser.js"), "module.exports = {};");
     await writeFile(path.join(fakePhaser, "dist", "phaser.esm.js"), "export const VERSION = '3.90.0';");
-    await writeFile(path.join(fakePhaser, "dist", "phaser-ie9.js"), "dead-ie9");
-    await writeFile(path.join(fakePhaser, "dist", "phaser-arcade-physics.js"), "dead-arcade");
-    await writeFile(path.join(fakePhaser, "dist", "phaser.min.js"), "dead-min");
+    await writeFile(path.join(fakePhaser, "dist", "phaser-arcade-physics.js"), "arcade");
+    await writeFile(path.join(fakePhaser, "dist", "phaser.min.js"), "min");
     await writeFile(path.join(fakePhaser, "types", "phaser.d.ts"), "dead-types");
-    await writeFile(path.join(fakePhaser, "plugins", "spine.js"), "dead-plugin");
+    await writeFile(path.join(fakePhaser, "plugins", "spine.js"), "plugin");
+    await writeFile(path.join(fakePhaser, "plugins", "spine.js.map"), "dead-map");
     await writeFile(path.join(fakePhaser, "changelog", "3.90.md"), "dead-changelog");
-    await writeFile(path.join(fakePhaser, "src", "phaser.js"), "dead-src");
+    await writeFile(path.join(fakePhaser, "src", "phaser.js"), "main");
 
     await stagePhaserPackage(fakePhaser, stagedPhaser);
 
     const stagedFiles = await listFilesRecursive(stagedPhaser);
     expect(stagedFiles).toEqual([
       "LICENSE.md",
+      "dist/phaser-arcade-physics.js",
       "dist/phaser.esm.js",
       "dist/phaser.js",
+      "dist/phaser.min.js",
       "package.json",
+      "plugins/spine.js",
+      "src/phaser.js",
     ]);
   });
 
-  it("stages only whitelisted runtime files for three and excludes src/fonts/cjs/webgpu/tsl", async () => {
+  it("stages Three exports and their shared core without unexported builds", async () => {
     const root = await makeTempDir("pm-stage-three-unit-");
     const fakeThree = path.join(root, "src-three");
     const stagedThree = path.join(root, "staged-three");
@@ -115,6 +117,7 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
           },
           "./examples/fonts/*": "./examples/fonts/*",
           "./examples/jsm/*": "./examples/jsm/*",
+          "./addons": "./examples/jsm/Addons.js",
           "./addons/*": "./examples/jsm/*",
           "./src/*": "./src/*",
           "./webgpu": "./build/three.webgpu.js",
@@ -126,22 +129,29 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     await writeFile(path.join(fakeThree, "build", "three.module.js"), "export * from './three.core.js';\n");
     await writeFile(path.join(fakeThree, "build", "three.core.js"), "export const REVISION = '174';\n");
     await writeFile(path.join(fakeThree, "build", "three.module.min.js"), "dead-min");
-    await writeFile(path.join(fakeThree, "build", "three.cjs"), "dead-cjs");
-    await writeFile(path.join(fakeThree, "build", "three.webgpu.js"), "dead-webgpu");
-    await writeFile(path.join(fakeThree, "build", "three.tsl.js"), "dead-tsl");
+    await writeFile(path.join(fakeThree, "build", "three.cjs"), "cjs");
+    await writeFile(path.join(fakeThree, "build", "three.webgpu.js"), "webgpu");
+    await writeFile(path.join(fakeThree, "build", "three.tsl.js"), "tsl");
+    await writeFile(path.join(fakeThree, "examples", "jsm", "Addons.js"), "export {};\n");
     await writeFile(path.join(fakeThree, "examples", "jsm", "loaders", "GLTFLoader.js"), "export class GLTFLoader {}\n");
     await writeFile(path.join(fakeThree, "examples", "fonts", "helvetiker.json"), "{}");
-    await writeFile(path.join(fakeThree, "src", "Three.js"), "dead-src");
+    await writeFile(path.join(fakeThree, "src", "Three.js"), "src");
 
     await stageThreePackage(fakeThree, stagedThree);
 
     const stagedFiles = await listFilesRecursive(stagedThree);
     expect(stagedFiles).toEqual([
       "LICENSE",
+      "build/three.cjs",
       "build/three.core.js",
       "build/three.module.js",
+      "build/three.tsl.js",
+      "build/three.webgpu.js",
+      "examples/fonts/helvetiker.json",
+      "examples/jsm/Addons.js",
       "examples/jsm/loaders/GLTFLoader.js",
       "package.json",
+      "src/Three.js",
     ]);
   });
 
@@ -166,6 +176,7 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
       path.join(fakePhaser, "package.json"),
       JSON.stringify({ name: "phaser", browser: "./dist/phaser.js" }),
     );
+    await writeFile(path.join(fakePhaser, "LICENSE.md"), "MIT");
     await symlink(outsideFile, path.join(fakePhaser, "dist", "phaser.js"));
     await expect(stagePhaserPackage(fakePhaser, path.join(root, "out-phaser"))).rejects.toThrow(/symlink/i);
 
@@ -174,11 +185,32 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     await mkdir(path.join(fakeThree, "examples", "jsm"), { recursive: true });
     await writeFile(
       path.join(fakeThree, "package.json"),
-      JSON.stringify({ name: "three", exports: { ".": { import: "./build/three.module.js" } } }),
+      JSON.stringify({ name: "three", exports: { ".": { import: "./build/three.module.js" }, "./addons/*": "./examples/jsm/*" } }),
     );
     await writeFile(path.join(fakeThree, "build", "three.module.js"), "export const A = 1;\n");
     await symlink(outsideFile, path.join(fakeThree, "examples", "jsm", "escape.js"));
     await expect(stageThreePackage(fakeThree, path.join(root, "out-three"))).rejects.toThrow(/symlink/i);
+  });
+
+  it("permits a package root link and rejects linked ancestors inside payloads", async () => {
+    const root = await makeTempDir("pm-stage-junction-");
+    const source = path.join(root, "source");
+    const packageLink = path.join(root, "package-link");
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(path.join(source, "dist"), { recursive: true });
+    await writeFile(path.join(source, "package.json"), '{"name":"phaser","browser":"./dist/phaser.js"}');
+    await writeFile(path.join(source, "LICENSE.md"), "MIT");
+    await writeFile(path.join(source, "dist", "phaser.js"), "phaser");
+    await symlink(source, packageLink, linkType);
+    await stagePhaserPackage(packageLink, path.join(root, "staged"));
+    expect(await readFile(path.join(root, "staged", "dist", "phaser.js"), "utf8")).toBe("phaser");
+
+    const payloadLink = path.join(source, "linked-parent");
+    await symlink(source, payloadLink, linkType);
+    await expect(stagePayloadTree(path.join(payloadLink, "dist"), path.join(root, "staged-tree"), source))
+      .rejects.toThrow(/symlink/i);
+    await expect(stageRegularFile(path.join(payloadLink, "dist", "phaser.js"), path.join(root, "staged-file"), source))
+      .rejects.toThrow(/symlink/i);
   });
 
   it("builds real Phaser 2D and Three.js 3D projects cleanly against whitelist-staged engine-libs", async () => {
@@ -187,17 +219,10 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     await mkdir(engineLibsDir, { recursive: true });
 
     const phaserPkgDir = path.join(repoRoot, "packages", "engines", "phaser-2d");
-    const phaserReq = createRequire(path.join(phaserPkgDir, "package.json"));
-    const phaserRealDir = path.dirname(await realpath(phaserReq.resolve("phaser/package.json")));
-    await stagePhaserPackage(phaserRealDir, path.join(engineLibsDir, "phaser"));
+    await stagePhaserPackage(path.join(phaserPkgDir, "node_modules", "phaser"), path.join(engineLibsDir, "phaser"));
 
     const threePkgDir = path.join(repoRoot, "packages", "engines", "three-3d");
-    const threeReq = createRequire(path.join(threePkgDir, "package.json"));
-    let threeRealDir = path.dirname(await realpath(threeReq.resolve("three")));
-    while (threeRealDir !== path.dirname(threeRealDir) && !existsSync(path.join(threeRealDir, "package.json"))) {
-      threeRealDir = path.dirname(threeRealDir);
-    }
-    await stageThreePackage(threeRealDir, path.join(engineLibsDir, "three"));
+    await stageThreePackage(path.join(threePkgDir, "node_modules", "three"), path.join(engineLibsDir, "three"));
 
     // Stage @pressmake/game-sdk and @pressmake/three-runtime into the same synthetic engine-libs root
     const gameSdkDir = path.join(repoRoot, "packages", "game-sdk");
@@ -223,8 +248,18 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     const phaserBuilt = await phaserAdapter.build(phaserWorkspace, path.join(temp, "phaser-out"), limits);
     const phaserBundle = await readFile(path.join(phaserBuilt.outDir, "assets", "main.js"), "utf8");
     expect(phaserBundle.length).toBeGreaterThan(50_000);
+    const customPhaser = path.join(temp, "custom-phaser");
+    await phaserAdapter.scaffold(customPhaser, "blank", "Custom Phaser Imports");
+    await writeFile(path.join(customPhaser, "src", "main.ts"), [
+      'import Phaser from "phaser/dist/phaser.min.js";',
+      'import clamp from "phaser/src/math/Clamp";',
+      "export const customGame = { game: Phaser.Game, clamp: clamp(5, 0, 3) };",
+    ].join("\n"));
+    const customPhaserValidation = await phaserAdapter.validate(customPhaser, limits);
+    expect(customPhaserValidation.ok, JSON.stringify(customPhaserValidation.issues)).toBe(true);
+    await phaserAdapter.build(customPhaser, path.join(temp, "custom-phaser-out"), limits);
 
-    // 2. Three.js 3D: fingerprint + validate + build (skyward-drift template + addons/Draco import)
+    // 2. Three.js 3D: fingerprint + validate + build (skyward-drift template)
     const threeAdapter = new Three3DEngineAdapter({
       templatesDir: path.join(threePkgDir, "templates"),
       nodeModulesDir: engineLibsDir,
@@ -233,23 +268,31 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     expect(threeFingerprint).toMatch(/^[a-f0-9]{64}$/);
     const threeWorkspace = path.join(temp, "three-skyward-drift");
     await threeAdapter.scaffold(threeWorkspace, "skyward-drift", "Staged Three Smoke");
-    const origMain = await readFile(path.join(threeWorkspace, "src", "main.ts"), "utf8");
-    await writeFile(
-      path.join(threeWorkspace, "src", "main.ts"),
-      [
-        'import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";',
-        'import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";',
-        'import { createConfiguredGltfLoader } from "@pressmake/three-runtime/actor-loader";',
-        "void GLTFLoader; void EffectComposer; void createConfiguredGltfLoader;",
-        origMain,
-      ].join("\n"),
-      "utf8",
-    );
     const threeValidation = await threeAdapter.validate(threeWorkspace, limits);
     expect(threeValidation.ok, JSON.stringify(threeValidation.issues)).toBe(true);
     const threeBuilt = await threeAdapter.build(threeWorkspace, path.join(temp, "three-out"), limits);
     const threeBundle = await readFile(path.join(threeBuilt.outDir, "assets", "main.js"), "utf8");
     expect(threeBundle.length).toBeGreaterThan(50_000);
+
+    const customThree = path.join(temp, "custom-three");
+    await threeAdapter.scaffold(customThree, "blank", "Custom Three Imports");
+    await writeFile(path.join(customThree, "src", "main.ts"), [
+      'const threeCjs = require("three");',
+      'import { WaterMesh } from "three/addons/objects/WaterMesh.js";',
+      'import { Vector3 } from "three/src/math/Vector3.js";',
+      'import font from "three/examples/fonts/helvetiker_regular.typeface.json";',
+      'import { loadInlineDracoModule } from "@pressmake/three-runtime";',
+      'export const customGame = { revision: threeCjs.REVISION, WaterMesh, Vector3, font };',
+      'export async function decodeReady() { return typeof (await loadInlineDracoModule()).Mesh === "function"; }',
+    ].join("\n"));
+    const customThreeValidation = await threeAdapter.validate(customThree, limits);
+    expect(customThreeValidation.ok, JSON.stringify(customThreeValidation.issues)).toBe(true);
+    const artifact = await threeAdapter.build(customThree, path.join(temp, "custom-three-out"), limits);
+    const bundle = await readFile(path.join(artifact.outDir, "assets", "main.js"));
+    const modulePath = path.join(temp, "three-probe.mjs");
+    await writeFile(modulePath, bundle);
+    const probe = await import(/* @vite-ignore */ pathToFileURL(modulePath).href) as { decodeReady(): Promise<boolean> };
+    expect(await probe.decodeReady()).toBe(true);
   }, 60_000);
 
   it("keeps apps/desktop/src/main/index.ts lean and loads packaged-smoke lazily", async () => {

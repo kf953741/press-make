@@ -2019,6 +2019,29 @@ export async function runPackagedSmokeVerification(
       await params.worker.call("closeProject").catch(() => {});
     }
 
+    const neonDraftCheck = startCheck("neon_survivor_draft_build");
+    try {
+      const neon = await params.worker.call<StudioProjectSnapshot>("createProject", {
+        targetDir: path.join(smokeTempRoot, "smoke-neon-survivor"),
+        name: "Neon Survivor Smoke",
+        engineId: "phaser-2d",
+        skeletonId: "neon-survivor",
+        autoBootstrapV1: false,
+      });
+      const draft = await params.worker.call<BuildDraftPreviewResult>("startDraftPreview", {
+        projectId: neon.project.projectId,
+        projectSessionId: neon.projectSessionId,
+        frameAncestorsOrigin: WORKBENCH_ORIGIN,
+        seed: 43,
+      });
+      if (draft.superseded) throw new Error("Neon Survivor draft build was superseded");
+      const bundle = await fetch(`${draft.baseUrl}/assets/main.js`);
+      const bytes = (await bundle.arrayBuffer()).byteLength;
+      record(neonDraftCheck, bundle.ok && bytes > 0, `HTTP ${bundle.status}, ${bytes} bytes`);
+    } finally {
+      await params.worker.call("closeProject").catch(() => {});
+    }
+
     const sharedShipCheck = startCheck("desktop_shared_ship_verification");
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
     record(sharedShipCheck, true, sharedShip);
