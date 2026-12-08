@@ -4,11 +4,14 @@ import { get as httpsGet } from "node:https";
 import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 import {
+  composeModel3dPromptForProfile,
   MAX_MODEL3D_FILE_BYTES,
+  MAX_VOXA_PROMPT_CHARS,
   MODEL3D_DRACO_DEFAULT,
   MODEL3D_TARGET_TEXTURE_SIZE,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
+  VOXA_HUMANOID_POSE_PROMPT_VERSION,
   type MediaJobCheckpoint,
   type MediaJobCollectionOptions,
   type MediaJobKind,
@@ -657,6 +660,15 @@ export function computeModel3dRequestFingerprint(params: {
   }
   if (req.animationInPlace !== undefined) {
     semantic.animationInPlace = req.animationInPlace;
+  }
+  if (req.assetProfile !== undefined) {
+    semantic.assetProfile = req.assetProfile;
+  }
+  if (req.posePreset !== undefined) {
+    semantic.posePreset = req.posePreset;
+  }
+  if (req.poseEncodingVersion !== undefined) {
+    semantic.poseEncodingVersion = req.poseEncodingVersion;
   }
   if (req.referenceImage !== undefined) {
     const cleanB64 = req.referenceImage.bytesBase64.trim().replace(/\s+/g, "");
@@ -3464,8 +3476,33 @@ export function claimModel3dSubmission(
     "projectId" | "config" | "request" | "journal" | "meshyRefine" | "ownerPid" | "initialStatus" | "collectionOptions"
   >,
 ): ClaimedModel3dSubmission {
-  const req = Model3dGenerationRequestSchema.parse(params.request);
+  const rawParsed = Model3dGenerationRequestSchema.parse(params.request);
   const { config, journal } = params;
+  const existing = journal.getJobByOperationId?.(params.projectId, "model3d", rawParsed.idempotencyKey);
+  const effectiveAssetProfile = rawParsed.assetProfile ?? params.collectionOptions?.assetProfile;
+  const shouldApplyHumanoidPose =
+    config.protocol === "voxa-3d-mcp" &&
+    rawParsed.mode === "text-to-3d" &&
+    effectiveAssetProfile === "animated-humanoid" &&
+    !(existing && !existing.model3dResume?.poseEncodingVersion);
+  const composedPrompt = shouldApplyHumanoidPose
+    ? composeModel3dPromptForProfile({
+        prompt: rawParsed.prompt,
+        mode: rawParsed.mode,
+        assetProfile: "animated-humanoid",
+        ...(rawParsed.posePreset ? { posePreset: rawParsed.posePreset } : {}),
+        maxChars: MAX_VOXA_PROMPT_CHARS,
+      })
+    : null;
+  const req: Model3dGenerationRequest = composedPrompt
+    ? {
+        ...rawParsed,
+        prompt: composedPrompt.prompt,
+        assetProfile: "animated-humanoid",
+        posePreset: composedPrompt.posePreset ?? rawParsed.posePreset ?? "a-pose",
+        poseEncodingVersion: composedPrompt.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION,
+      }
+    : rawParsed;
   const animationInputs = [req.animationPreset, ...(req.animationPresets ?? []),
     ...Object.entries(req.animationActions ?? {}).flat()];
   if (animationInputs.some((value) => typeof value === "string" &&
@@ -3509,13 +3546,15 @@ export function claimModel3dSubmission(
     pbr: req.texture && req.pbr,
     targetPolycount: effectiveTargetPolycount,
     assetTier: resolvedAssetTier,
+    ...(req.assetProfile !== undefined ? { assetProfile: req.assetProfile } : {}),
+    ...(req.posePreset !== undefined ? { posePreset: req.posePreset } : {}),
+    ...(req.poseEncodingVersion !== undefined ? { poseEncodingVersion: req.poseEncodingVersion } : {}),
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
     ...(req.animationPresets !== undefined ? { animationPresets: req.animationPresets } : {}),
     ...(req.animationActions !== undefined ? { animationActions: req.animationActions } : {}),
     ...(req.animationInPlace !== undefined ? { animationInPlace: req.animationInPlace } : {}),
   };
-  const existing = journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey);
   // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.
   const fingerprintModel = config.protocol === "voxa-3d-mcp" && existing &&
     resolveVoxaMode(existing.model, req.texture) === model ? existing.model : model;

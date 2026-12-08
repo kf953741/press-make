@@ -6,6 +6,148 @@ import { decodedBase64ByteLength, isValidSha256Hex } from "./codec.js";
 export const MAX_VOXA_PROMPT_CHARS = 600;
 export const MAX_WORKBENCH_MODEL3D_PROMPT_CHARS = 1024;
 
+/** Versioned humanoid pose prompt encoding for zero-Blender local auto-rigging. */
+export const VOXA_HUMANOID_POSE_PROMPT_VERSION = "humanoid-pose-v1";
+export const HUMANOID_POSE_PRESETS = ["a-pose", "t-pose"] as const;
+export const HumanoidPosePresetSchema = z.enum(HUMANOID_POSE_PRESETS);
+export type HumanoidPosePreset = z.infer<typeof HumanoidPosePresetSchema>;
+
+export const CANONICAL_HUMANOID_APOSE_CLAUSE =
+  "One full-body humanoid, upright and front-facing, symmetric A-pose. Both arms are straight and 30–45° below horizontal. Hands relaxed and empty, palms facing the thighs. Legs straight but unlocked, feet shoulder-width apart, flat and parallel. Leave clear gaps between hands, arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
+
+export const CANONICAL_HUMANOID_TPOSE_CLAUSE =
+  "One full-body humanoid, upright and front-facing, symmetric T-pose. Both arms are straight and horizontal at shoulder height. Hands relaxed and empty, palms facing down. Legs straight, feet shoulder-width apart, flat and parallel. Leave clear gaps between arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
+
+export interface ComposeModel3dPromptInput {
+  readonly prompt: string;
+  readonly mode?: "text-to-3d" | "image-to-3d";
+  readonly assetProfile?: GlbRuntimeProfile;
+  readonly posePreset?: HumanoidPosePreset;
+  readonly optionalStylePadding?: string;
+  readonly maxChars?: number;
+}
+
+export interface ComposeModel3dPromptResult {
+  readonly prompt: string;
+  readonly poseClauseApplied: boolean;
+  readonly posePreset?: HumanoidPosePreset;
+  readonly poseEncodingVersion?: string;
+  readonly droppedStylePadding: boolean;
+  readonly truncatedBasePrompt: boolean;
+  readonly conflicts: readonly string[];
+  readonly codeUnits: number;
+}
+
+const POSE_CONFLICT_PATTERNS: ReadonlyArray<{ readonly code: string; readonly re: RegExp }> = [
+  {
+    code: "held_weapon_conflict",
+    re: /\b(?:holding|wielding|carrying|gripping)\s+(?:a\s+|an\s+|two\s+|dual\s+|his\s+|her\s+|their\s+)?(?:sword|blade|katana|axe|spear|staff|wand|shield|gun|rifle|bow|weapon|hammer|dagger|halberd)\b|手持|握剑|拿剑|持刀|持盾|握持武器/i,
+  },
+  {
+    code: "incompatible_pose_conflict",
+    re: /\b(?:crouch(?:ing|ed)?|kneel(?:ing|ed)?|sit(?:ting)?|seated|lying|prone|jumping|mid-?air|action\s+pose|combat\s+pose|dynamic\s+pose|arms\s+crossed|crossed\s+arms|hugging)\b|蹲姿|坐姿|跪姿|抱胸|动态姿势|战斗姿势|跳跃姿势/i,
+  },
+];
+
+function trimAtBoundary(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  // Avoid splitting UTF-16 surrogate pairs
+  let end = maxUnits;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  const slice = text.slice(0, end).trimEnd();
+  // Prefer clean boundary if it keeps >= 70% of the budget
+  const lastSep = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf(","), slice.lastIndexOf("，"), slice.lastIndexOf(";"));
+  if (lastSep >= Math.floor(end * 0.7)) {
+    return slice.slice(0, lastSep).replace(/[,;，；\s]+$/, "");
+  }
+  return slice.replace(/[,;，；\s]+$/, "");
+}
+
+/**
+ * Shared versioned 3D text prompt composition for Voxa and provider adapters.
+ * - Injects the canonical A-pose (or explicit T-pose) clause ONLY for `text-to-3d` humanoid requests.
+ * - Never injects into `image-to-3d` mode or `static`/`articulated-vehicle` prop/vehicle prompts.
+ * - Strictly enforces `maxChars` in UTF-16 code units (default 600 for Voxa): reserves the pose clause
+ *   first, preserves core appearance/gear, drops optional style padding first, and surfaces conflicts.
+ */
+export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput): ComposeModel3dPromptResult {
+  const base = input.prompt.trim();
+  const mode = input.mode ?? "text-to-3d";
+  const maxChars = input.maxChars ?? MAX_VOXA_PROMPT_CHARS;
+  const stylePadding = input.optionalStylePadding?.trim() ?? "";
+
+  if (mode === "image-to-3d" || input.assetProfile !== "animated-humanoid") {
+    const joined = stylePadding ? `${base} ${stylePadding}`.trim() : base;
+    const dropped = stylePadding.length > 0 && joined.length > maxChars;
+    const finalPrompt = dropped ? base : joined;
+    return {
+      prompt: finalPrompt,
+      poseClauseApplied: false,
+      droppedStylePadding: dropped,
+      truncatedBasePrompt: false,
+      conflicts: [],
+      codeUnits: finalPrompt.length,
+    };
+  }
+
+  const posePreset: HumanoidPosePreset = input.posePreset ?? "a-pose";
+  const clause = posePreset === "t-pose" ? CANONICAL_HUMANOID_TPOSE_CLAUSE : CANONICAL_HUMANOID_APOSE_CLAUSE;
+  const conflicts: string[] = [];
+  for (const { code, re } of POSE_CONFLICT_PATTERNS) {
+    if (re.test(base)) conflicts.push(code);
+  }
+
+  // Idempotent guard: never inject the canonical pose clause twice.
+  if (base.includes(clause) || base.includes(CANONICAL_HUMANOID_APOSE_CLAUSE) || base.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE)) {
+    const truncated = base.length > maxChars;
+    const finalPrompt = truncated ? trimAtBoundary(base, maxChars) : base;
+    return {
+      prompt: finalPrompt,
+      poseClauseApplied: true,
+      posePreset,
+      poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+      droppedStylePadding: stylePadding.length > 0,
+      truncatedBasePrompt: truncated,
+      conflicts,
+      codeUnits: finalPrompt.length,
+    };
+  }
+
+  // Reserve the pose clause FIRST, then fit core appearance/gear, then optional style padding.
+  const separator = base.length > 0 ? " " : "";
+  const budgetForBaseAndStyle = Math.max(0, maxChars - clause.length - separator.length);
+  let chosenBase = base;
+  let truncatedBasePrompt = false;
+  let droppedStylePadding = false;
+
+  if (chosenBase.length > budgetForBaseAndStyle) {
+    chosenBase = trimAtBoundary(chosenBase, budgetForBaseAndStyle);
+    truncatedBasePrompt = true;
+    droppedStylePadding = stylePadding.length > 0;
+  } else if (stylePadding.length > 0) {
+    const withStyle = chosenBase.length > 0 ? `${chosenBase} ${stylePadding}` : stylePadding;
+    if (withStyle.length <= budgetForBaseAndStyle) {
+      chosenBase = withStyle;
+    } else {
+      droppedStylePadding = true;
+    }
+  }
+
+  const finalPrompt = chosenBase.length > 0 ? `${chosenBase} ${clause}` : trimAtBoundary(clause, maxChars);
+  return {
+    prompt: finalPrompt,
+    poseClauseApplied: true,
+    posePreset,
+    poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+    droppedStylePadding,
+    truncatedBasePrompt,
+    conflicts,
+    codeUnits: finalPrompt.length,
+  };
+}
+
 /** Zero-Blender standard 3D asset targets (50k standard, 100k hero/player-controlled, 2K textures, Draco on). */
 export const MODEL3D_STANDARD_POLYCOUNT = 50_000;
 export const MODEL3D_HERO_POLYCOUNT = 100_000;
@@ -387,6 +529,9 @@ export const Model3dGenerationRequestSchema = z
     referenceImage: MediaReferenceImageSchema.optional(),
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
     assetTier: Model3dAssetTierSchema.optional(),
+    assetProfile: z.enum(["static", "animated-humanoid", "articulated-vehicle"]).optional(),
+    posePreset: HumanoidPosePresetSchema.optional(),
+    poseEncodingVersion: z.string().trim().min(1).max(64).optional(),
     texture: z.boolean().default(true),
     pbr: z.boolean().default(true),
     rig: z.boolean().default(false),
@@ -651,6 +796,9 @@ export const Model3dResumeSettingsSchema = z.object({
   pbr: z.boolean(),
   targetPolycount: z.number().int().min(100).max(300_000).optional(),
   assetTier: Model3dAssetTierSchema.optional(),
+  assetProfile: z.enum(["static", "animated-humanoid", "articulated-vehicle"]).optional(),
+  posePreset: HumanoidPosePresetSchema.optional(),
+  poseEncodingVersion: z.string().trim().min(1).max(64).optional(),
   rig: z.boolean().optional(),
   rigAttemptStarted: z.literal(true).optional(),
   animationPreset: z.string().trim().min(1).max(128).optional(),

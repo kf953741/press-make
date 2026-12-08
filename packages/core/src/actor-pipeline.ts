@@ -21,6 +21,14 @@ import {
 } from "./glb.js";
 import { optimizeGlbZeroBlender } from "./glb-wasm-optimizer.js";
 import { createAccessorReader } from "./gltf-accessors.js";
+import {
+  runLocalHumanoidAutoRig,
+  runLocalHumanoidAutoRigInWorker,
+  type LandmarkOverrides,
+  type LocalHumanoidRigResult,
+  type LocalRigOutcomeStatus,
+  type LocalRigReasonCode,
+} from "./humanoid-rig/index.js";
 import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
 import {
   ensureParentDirsNoSymlink,
@@ -50,6 +58,7 @@ export type ActorRole = "humanoid_actor" | "creature_actor" | "vehicle_prop" | "
 export type ActorStylePreset = "pbr" | "cel-stylized";
 export type ActorStyleMode = "stylized-cel" | "unbound-neon" | "pbr";
 export type ActorRigStatus = "articulated-wheels" | "skinned-rig" | "fused-single-mesh" | "static-prop";
+export type ActorRigRoute = "local-autorig" | "cloud-rig" | "existing-rig" | "blender-rig" | "static-preview";
 
 export interface RigidAttachmentBinding {
   meshName: string;
@@ -68,9 +77,17 @@ export interface ActorContractFile {
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
+  rigRoute?: ActorRigRoute;
+  rigOutcome?: LocalRigOutcomeStatus;
+  rigReasonCodes?: LocalRigReasonCode[];
+  rigAlgorithmVersion?: string;
+  motionPackVersion?: string;
+  landmarkRevision?: string;
+  clipMap?: Record<string, string>;
   rigidAttachments?: RigidAttachmentBinding[];
   sourceGlbPath: string;
   sourceGlbSha256: string;
+  originalSourceGlbSha256?: string;
   heightMeters: number;
   recommendedScale: number;
   pivotOffsetY: number;
@@ -118,6 +135,37 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
   }
   if (typeof c.sourceGlbSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(c.sourceGlbSha256)) {
     throw new Error("Invalid actor contract sourceGlbSha256");
+  }
+  if (
+    c.originalSourceGlbSha256 !== undefined &&
+    (typeof c.originalSourceGlbSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(c.originalSourceGlbSha256))
+  ) {
+    throw new Error("Invalid actor contract originalSourceGlbSha256");
+  }
+  if (
+    c.rigRoute !== undefined &&
+    !["local-autorig", "cloud-rig", "existing-rig", "blender-rig", "static-preview"].includes(String(c.rigRoute))
+  ) {
+    throw new Error("Invalid actor contract rigRoute");
+  }
+  if (
+    c.rigOutcome !== undefined &&
+    !["verified", "needs-pins", "static-preview", "failed"].includes(String(c.rigOutcome))
+  ) {
+    throw new Error("Invalid actor contract rigOutcome");
+  }
+  if (
+    c.rigReasonCodes !== undefined &&
+    (!Array.isArray(c.rigReasonCodes) || !c.rigReasonCodes.every((code) => typeof code === "string" && code.trim().length > 0))
+  ) {
+    throw new Error("Invalid actor contract rigReasonCodes");
+  }
+  if (
+    c.clipMap !== undefined &&
+    (!c.clipMap || typeof c.clipMap !== "object" || Array.isArray(c.clipMap) ||
+      !Object.entries(c.clipMap).every(([k, v]) => k.trim() && typeof v === "string" && v.trim()))
+  ) {
+    throw new Error("Invalid actor contract clipMap");
   }
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   if (!finite(c.recommendedScale) || c.recommendedScale <= 0 || !finite(c.pivotOffsetY)) throw new Error("Invalid actor scale or pivot");
@@ -454,9 +502,19 @@ export function buildActorContractFromInspection(params: {
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
+  rigRoute?: ActorRigRoute;
+  rigOutcome?: LocalRigOutcomeStatus;
+  rigReasonCodes?: readonly LocalRigReasonCode[];
+  rigAlgorithmVersion?: string;
+  motionPackVersion?: string;
+  landmarkRevision?: string;
+  clipMap?: Readonly<Record<string, string>>;
+  socketMap?: Readonly<Record<string, string>>;
+  facingYawDeg?: number;
   rigidAttachments?: RigidAttachmentBinding[];
   sourceGlbPath: string;
   sourceGlbSha256: string;
+  originalSourceGlbSha256?: string;
   targetHeightMeters?: number;
   inspection: GlbInspectionReport;
 }): ActorContractFile {
@@ -532,11 +590,21 @@ export function buildActorContractFromInspection(params: {
     meshCount,
     materialCount,
     rigStatus,
+    ...(params.rigRoute ? { rigRoute: params.rigRoute } : {}),
+    ...(params.rigOutcome ? { rigOutcome: params.rigOutcome } : {}),
+    ...(params.rigReasonCodes && params.rigReasonCodes.length > 0 ? { rigReasonCodes: [...params.rigReasonCodes] } : {}),
+    ...(params.rigAlgorithmVersion ? { rigAlgorithmVersion: params.rigAlgorithmVersion } : {}),
+    ...(params.motionPackVersion ? { motionPackVersion: params.motionPackVersion } : {}),
+    ...(params.landmarkRevision ? { landmarkRevision: params.landmarkRevision } : {}),
+    ...(params.clipMap && Object.keys(params.clipMap).length > 0 ? { clipMap: { ...params.clipMap } } : {}),
+    ...(params.socketMap && Object.keys(params.socketMap).length > 0 ? { socketMap: { ...params.socketMap } } : {}),
+    ...(params.facingYawDeg !== undefined ? { facingYawDeg: params.facingYawDeg } : {}),
     ...(params.rigidAttachments && params.rigidAttachments.length > 0
       ? { rigidAttachments: params.rigidAttachments.map(item => ({ meshName: item.meshName, bone: item.bone })) }
       : {}),
     sourceGlbPath: params.sourceGlbPath,
     sourceGlbSha256: params.sourceGlbSha256,
+    ...(params.originalSourceGlbSha256 ? { originalSourceGlbSha256: params.originalSourceGlbSha256 } : {}),
     heightMeters: Number(targetHeight.toFixed(4)),
     recommendedScale,
     pivotOffsetY,
@@ -617,21 +685,31 @@ export interface ProcessActorGlbOptions {
   centerOnOrigin?: boolean;
   /** Enable/disable Draco mesh compression when using the zero-Blender WASM normalization path. */
   draco?: boolean;
+  /** Optional 13-pin overrides for Tier 2 zero-Blender local humanoid auto-rigging. */
+  landmarkOverrides?: LandmarkOverrides;
+  /** Optional front-facing yaw override in degrees before local humanoid fitting. */
+  facingYawDeg?: number;
+  /** Optional expected humanoid pose preset ("a-pose" default or "t-pose"). */
+  posePreset?: "a-pose" | "t-pose";
+  /** Run local humanoid auto-rigging in an isolated Node worker thread (default true). */
+  useWorkerThread?: boolean;
   /** Optional test hook to invoke a controlled helper instead of system Blender. */
   spawnSpec?: BlenderSpawnSpec;
 }
 
 export interface ProcessActorGlbResult {
   ok: true;
-  mode: "blender-normalized" | "wasm-normalized" | "contract-sidecar";
+  mode: "blender-normalized" | "wasm-normalized" | "local-autorig" | "contract-sidecar";
   inputPath: string;
   outputPath: string;
   contractPath: string;
   outputSha256: string;
+  originalSourceGlbSha256?: string;
   blenderVersion: string | null;
   readyForAnimation: boolean;
   inspection: GlbInspectionReport;
   contract: ActorContractFile;
+  rigResult?: Omit<LocalHumanoidRigResult, "bytes">;
   warnings: string[];
 }
 
@@ -777,6 +855,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
   const signal = options.signal;
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
+  const originalSourceGlbSha256 = sha256Hex(input);
   let bytes = input;
   let inspection = await inspectActorAsync(input, signal);
   const explicitMaxTriangles = options.maxTriangles !== undefined;
@@ -890,77 +969,185 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     blenderVersion = null;
   };
 
+  let localRigSummary: Omit<LocalHumanoidRigResult, "bytes"> | undefined;
+  let rigRoute: ActorRigRoute | undefined = inspection.hasSkinningAttributes ? "existing-rig" : undefined;
+
+  const wantsLocalAutoRig = Boolean(
+    role === "humanoid_actor" &&
+    !inspection.hasSkinningAttributes &&
+    !options.spawnSpec &&
+    !options.configuredBlenderPath &&
+    !needsMaterialUpgrade &&
+    (options.autoRig === true || options.landmarkOverrides !== undefined),
+  );
+
   if (needsBlender) {
-    const preferWasm = options.preferWasm && canUseWasmFallback && !options.autoRig &&
-      !(options.bakeSmoothNormals === true && !hasSmoothNormals);
-    const blender = preferWasm
-      ? undefined
-      : options.spawnSpec
-        ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
-        : await discoverBlenderCli({
-            ...(options.configuredBlenderPath ? { configuredPath: options.configuredBlenderPath } : {}),
+    let handledByLocalAutoRig = false;
+    let blockBlenderFallback = false;
+
+    if (wantsLocalAutoRig) {
+      // Tier 2 · Zero-Blender local auto-rigging: simplify static mesh first only when explicitly over budget.
+      let rigInputBytes: Uint8Array = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      if (needsSimplify && hardTriangleLimit !== undefined) {
+        const preSimp = await optimizeGlbZeroBlender(rigInputBytes, {
+          targetPolycount: hardTriangleLimit,
+          maxTextureDimension: textureLimit ?? 4096,
+          draco: false,
+          textureEncoding: "preserve",
+          skipSimplify: false,
+          preserveDeformationGeometry: true,
+          ...(signal ? { signal } : {}),
+        });
+        rigInputBytes = preSimp.bytes;
+        warnings.push(...preSimp.warnings);
+      }
+
+      const rigOpts = {
+        targetHeightMeters: targetHeight,
+        ...(options.landmarkOverrides ? { landmarkOverrides: options.landmarkOverrides } : {}),
+        ...(options.facingYawDeg !== undefined ? { facingYawDeg: options.facingYawDeg } : {}),
+        ...(options.posePreset ? { posePreset: options.posePreset } : {}),
+        ...(signal ? { signal } : {}),
+      };
+      const localRes = options.useWorkerThread === false
+        ? await runLocalHumanoidAutoRig(rigInputBytes, rigOpts)
+        : await runLocalHumanoidAutoRigInWorker(rigInputBytes, rigOpts);
+      if (localRes.reasonCodes.includes("cancelled")) {
+        const abortErr = new Error("Actor local auto-rigging was cancelled");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+
+      const { bytes: riggedBytesRaw, ...rigMetaSummary } = localRes;
+      localRigSummary = { ...rigMetaSummary, originalSourceGlbSha256 };
+
+      if (localRes.status === "verified" && riggedBytesRaw) {
+        let derivedBytes = Buffer.from(riggedBytesRaw.buffer, riggedBytesRaw.byteOffset, riggedBytesRaw.byteLength);
+        const wantsPostRigOptimize = Boolean(
+          options.draco === true ||
+          needsTextureResize ||
+          needsTextureEncode ||
+          (defaultBudget && derivedBytes.length > defaultBudget.maxBytes && options.draco !== false),
+        );
+        if (wantsPostRigOptimize) {
+          // Optimize compares the NEWLY RIGGED uncompressed GLB against its Draco-decoded candidate via
+          // verifyRiggedGlbEquivalence and automatically falls back to the verified plain rigged GLB on mismatch.
+          const postOpt = await optimizeGlbZeroBlender(derivedBytes, {
+            targetPolycount: Math.max(inspection.triangleCount, 100_000),
+            maxTextureDimension: textureLimit ?? 4096,
+            draco: options.draco ?? (defaultBudget ? derivedBytes.length > defaultBudget.maxBytes : false),
+            textureEncoding,
+            skipSimplify: true,
+            preserveDeformationGeometry: true,
             ...(signal ? { signal } : {}),
           });
-    if (blender?.compatible && blender.binaryPath) {
-      const script = resolveActorScriptPath(options.scriptPath);
-      const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "pm-actor-"));
-      try {
-        const source = path.join(temp, "source.glb"), output = path.join(temp, "actor.glb");
-        await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
-        const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
-        const extraFlags = ["--style-mode", styleMode];
-        if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
-        else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
-        if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
-          extraFlags.push("--rigid-attachments");
-        } else if (options.rigidAttachments === false) {
-          extraFlags.push("--no-rigid-attachments");
+          derivedBytes = Buffer.from(postOpt.bytes.buffer, postOpt.bytes.byteOffset, postOpt.bytes.byteLength);
+          warnings.push(...postOpt.warnings);
         }
-        if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
-        else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
-        if (!needsGeometryPass) extraFlags.push("--texture-only");
-        if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
-        if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
-        if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
-        const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
-          cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
-        });
-        signal?.throwIfAborted();
-        if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
-        bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
+        bytes = derivedBytes;
         inspection = await inspectActorAsync(bytes, signal);
-        if (inspection.geometryVerified === false) throw new Error("Blender did not produce uncompressed runtime geometry");
-        if (inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness")) {
-          throw new Error("Blender did not convert the legacy specular-glossiness material");
+        if (inspection.geometryVerified === false) {
+          throw new Error("Local auto-rigging did not produce verified runtime geometry");
         }
         hasSmoothNormals = inspectGlbSmoothNormals(bytes);
         const tolerance = Math.max(0.002, targetHeight * 0.005);
-        if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1]-targetHeight) > tolerance) {
+        if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1] - targetHeight) > tolerance) {
           throw new Error("Exported actor world bounds do not match the requested ground and height");
         }
-        mode = "blender-normalized";
-        blenderVersion = blender.version;
-      } finally { await rm(temp, { recursive: true, force: true }); }
-    } else if (needsMaterialUpgrade) {
-      throw new Error(
-        "该 GLB 使用了已废弃的旧版 KHR_materials_pbrSpecularGlossiness 材质扩展，请重新导出为标准 glTF 2.0 PBR Metallic-Roughness 格式的 GLB 后导入。",
+        warnings.push(...localRes.warnings);
+        mode = "local-autorig";
+        rigRoute = "local-autorig";
+        blenderVersion = null;
+        handledByLocalAutoRig = true;
+      } else {
+        rigRoute = "static-preview";
+        if (localRes.diagnosticZh) warnings.push(localRes.diagnosticZh);
+        warnings.push(...localRes.warnings);
+        // Never bypass local fused-limb/geometry safety vetoes on real multi-face meshes by falling through to Blender.
+        const isFusedOrRealMesh = inspection.triangleCount >= 50 || options.landmarkOverrides !== undefined;
+        if (isFusedOrRealMesh || options.preferWasm === true) {
+          blockBlenderFallback = true;
+        }
+      }
+    }
+
+    if (!handledByLocalAutoRig) {
+      // autoRig: true NO LONGER disables the zero-Blender WASM/local path!
+      const preferWasm = Boolean(
+        (options.preferWasm || blockBlenderFallback) &&
+        canUseWasmFallback &&
+        !(options.bakeSmoothNormals === true && !hasSmoothNormals),
       );
-    } else if (canUseWasmFallback) {
-      if (options.autoRig && !inspection.hasSkinningAttributes) {
-        warnings.push(
-          "当前走零 Blender 纯 WASM/契约路径，未执行离线自动绑骨；如需骨骼动作，请使用云端自动绑骨（Meshy/Tripo）或导入已带骨骼的 GLB，运行时也将自动启用程序动作。",
+      const blender = preferWasm
+        ? undefined
+        : options.spawnSpec
+          ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
+          : await discoverBlenderCli({
+              ...(options.configuredBlenderPath ? { configuredPath: options.configuredBlenderPath } : {}),
+              ...(signal ? { signal } : {}),
+            });
+      if (blender?.compatible && blender.binaryPath) {
+        const script = resolveActorScriptPath(options.scriptPath);
+        const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "pm-actor-"));
+        try {
+          const source = path.join(temp, "source.glb"), output = path.join(temp, "actor.glb");
+          await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
+          const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
+          const extraFlags = ["--style-mode", styleMode];
+          if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
+          else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
+          if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
+            extraFlags.push("--rigid-attachments");
+          } else if (options.rigidAttachments === false) {
+            extraFlags.push("--no-rigid-attachments");
+          }
+          if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
+          else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
+          if (!needsGeometryPass) extraFlags.push("--texture-only");
+          if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
+          if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
+          if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
+          const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
+            cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
+          });
+          signal?.throwIfAborted();
+          if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
+          bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
+          inspection = await inspectActorAsync(bytes, signal);
+          if (inspection.geometryVerified === false) throw new Error("Blender did not produce uncompressed runtime geometry");
+          if (inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness")) {
+            throw new Error("Blender did not convert the legacy specular-glossiness material");
+          }
+          hasSmoothNormals = inspectGlbSmoothNormals(bytes);
+          const tolerance = Math.max(0.002, targetHeight * 0.005);
+          if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1] - targetHeight) > tolerance) {
+            throw new Error("Exported actor world bounds do not match the requested ground and height");
+          }
+          mode = "blender-normalized";
+          rigRoute = inspection.hasSkinningAttributes ? "blender-rig" : "static-preview";
+          blenderVersion = blender.version;
+        } finally { await rm(temp, { recursive: true, force: true }); }
+      } else if (needsMaterialUpgrade) {
+        throw new Error(
+          "该 GLB 使用了已废弃的旧版 KHR_materials_pbrSpecularGlossiness 材质扩展，请重新导出为标准 glTF 2.0 PBR Metallic-Roughness 格式的 GLB 后导入。",
         );
+      } else if (canUseWasmFallback) {
+        if (options.autoRig && !inspection.hasSkinningAttributes && !localRigSummary?.diagnosticZh) {
+          warnings.push(
+            "当前走零 Blender 纯 WASM/契约路径，未执行离线自动绑骨；如需骨骼动作，请使用云端自动绑骨（Meshy/Tripo）或导入已带骨骼的 GLB，运行时也将自动启用程序动作。",
+          );
+        }
+        if (needsStylePass) {
+          warnings.push(
+            "零 Blender WASM/契约路径将风格化着色与描边交由运行时材质接管。",
+          );
+        }
+        if (needsWasmTransform || (preferWasm && !needsStylePass)) {
+          await runWasmNormalization();
+        }
+      } else {
+        warnings.push("已生成角色契约并在运行时进行尺寸与朝向规范化（无需安装外部 3D 软件）。");
       }
-      if (needsStylePass) {
-        warnings.push(
-          "零 Blender WASM/契约路径将风格化着色与描边交由运行时材质接管。",
-        );
-      }
-      if (needsWasmTransform || (preferWasm && !needsStylePass)) {
-        await runWasmNormalization();
-      }
-    } else {
-      warnings.push("已生成角色契约并在运行时进行尺寸与朝向规范化（无需安装外部 3D 软件）。");
     }
   }
 
@@ -999,9 +1186,23 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     meshCount: rigMeta.meshCount,
     materialCount: rigMeta.materialCount,
     rigStatus: rigMeta.rigStatus,
+    ...(rigRoute ? { rigRoute } : {}),
+    ...(localRigSummary ? {
+      rigOutcome: localRigSummary.status,
+      rigReasonCodes: localRigSummary.reasonCodes,
+      rigAlgorithmVersion: localRigSummary.algorithmVersion,
+      motionPackVersion: localRigSummary.motionPackVersion,
+      landmarkRevision: localRigSummary.landmarkRevision,
+      ...(localRigSummary.clipMap ? { clipMap: localRigSummary.clipMap } : {}),
+      ...(localRigSummary.socketMap ? { socketMap: localRigSummary.socketMap } : {}),
+      ...(localRigSummary.facingYawDeg ? { facingYawDeg: localRigSummary.facingYawDeg } : {}),
+    } : {}),
     ...(rigMeta.rigidAttachments ? { rigidAttachments: rigMeta.rigidAttachments } : {}),
     sourceGlbPath: outputPath,
     sourceGlbSha256: outputSha256,
+    ...(originalSourceGlbSha256 !== outputSha256 || isSourceMaster || localRigSummary
+      ? { originalSourceGlbSha256 }
+      : {}),
     targetHeightMeters: targetHeight,
     inspection,
   });
@@ -1024,6 +1225,6 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     }
     await publishActorFiles(root, files, signal);
   });
-  return { ok: true, mode, inputPath, outputPath, contractPath, outputSha256, blenderVersion,
-    readyForAnimation: contract.readyForAnimation, inspection, contract, warnings: contract.warnings };
+  return { ok: true, mode, inputPath, outputPath, contractPath, outputSha256, originalSourceGlbSha256, blenderVersion,
+    readyForAnimation: contract.readyForAnimation, inspection, contract, ...(localRigSummary ? { rigResult: localRigSummary } : {}), warnings: contract.warnings };
 }

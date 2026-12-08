@@ -980,7 +980,7 @@ export async function optimizeGlbZeroBlender(
   options.signal?.throwIfAborted();
   for (const name of [...MESHOPT_EXTENSIONS, DRACO_EXTENSION]) doc.disposeExtension(name);
   await doc.transform(
-    prune({ keepSolidTextures: true, keepLeaves: true, propertyTypes: [PropertyType.ACCESSOR, PropertyType.BUFFER] }),
+    prune({ keepAttributes: true, keepSolidTextures: true, keepLeaves: true, propertyTypes: [PropertyType.ACCESSOR, PropertyType.BUFFER] }),
   );
   if (doc.getRoot().listBuffers().length > 1) await doc.transform(unpartition());
 

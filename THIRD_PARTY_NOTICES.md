@@ -33,3 +33,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## PressMake First-Party CC0 Humanoid Fighting & Locomotion Motion Pack
+
+- **Origin**: Original first-party procedural/keyframe animation pack authored for PressMake (zero Mixamo or third-party proprietary motion data).
+- **Files**: `packages/core/src/humanoid-rig/cc0-motion-pack.ts` (`pressmake-cc0-combat-pack-v1`: `idle`, `walk`, `run`, `jump`, `guard`, `light_attack`, `heavy_attack`, `special_attack`, `hit`, `ko`).
+- **License / Dedication**: CC0 1.0 Universal (Public Domain Dedication) — https://creativecommons.org/publicdomain/zero/1.0/
+
+```text
+To the extent possible under law, the PressMake authors have waived all copyright
+and related or neighboring rights to the original humanoid motion definitions in
+packages/core/src/humanoid-rig/cc0-motion-pack.ts under CC0 1.0 Universal.
+```

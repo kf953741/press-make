@@ -586,7 +586,13 @@ export function resolveActorSockets(
     const mapped = mappedSocket(name);
     const author = findUniqueByExactName(nodes.byExactName, name);
     if (mapped) register(name, mapped, "socket-map");
-    else if (author && nodes.authorNodes.includes(author)) register(name, author, "author-node");
+    else if (author && nodes.authorNodes.includes(author)) {
+      register(name, author, "author-node");
+      const stripped = name.replace(AUTHOR_SOCKET_PREFIX_RE, "").trim();
+      if (stripped && stripped !== name && !entries.has(stripped) && !normalizeActorSocketName(stripped)) {
+        register(stripped, author, "author-node");
+      }
+    }
   }
 
   root.updateWorldMatrix(true, true);

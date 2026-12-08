@@ -98,10 +98,14 @@ function errorBetween(a: ArrayLike<number>, b: ArrayLike<number>, sign = 1): num
   return error;
 }
 
-function compatibleAccessors(a: Accessor, b: Accessor): boolean {
-  return a.getCount() === b.getCount() && a.getType() === b.getType() &&
+function compatibleAccessorFormat(a: Accessor, b: Accessor): boolean {
+  return a.getType() === b.getType() &&
     a.getComponentType() === b.getComponentType() && a.getNormalized() === b.getNormalized() &&
     !!a.getArray() && !!b.getArray();
+}
+
+function compatibleAccessors(a: Accessor, b: Accessor): boolean {
+  return a.getCount() === b.getCount() && compatibleAccessorFormat(a, b);
 }
 
 function indexProperties<T>(items: readonly T[]): ReadonlyMap<T, number> {
@@ -125,17 +129,27 @@ function triangleKey(a: number, b: number, c: number): string {
   return `${a},${b},${c}`;
 }
 
-function matchingTopology(source: Primitive, derived: Primitive, count: number, remap?: Int32Array): boolean {
+function matchingTopology(
+  source: Primitive,
+  derived: Primitive,
+  sourceCount: number,
+  derivedCount: number,
+  remap?: Int32Array,
+  sourceToDerived?: Int32Array,
+): boolean {
   const ai = source.getIndices();
   const bi = derived.getIndices();
-  const length = ai?.getCount() ?? count;
-  if (length !== (bi?.getCount() ?? count)) return false;
-  const a = (i: number) => ai?.getScalar(i) ?? i;
+  const length = ai?.getCount() ?? sourceCount;
+  if (length !== (bi?.getCount() ?? derivedCount)) return false;
+  const a = (i: number) => {
+    const raw = ai?.getScalar(i) ?? i;
+    return sourceToDerived ? (sourceToDerived[raw] ?? -1) : raw;
+  };
   const b = (i: number) => {
     const mapped = bi?.getScalar(i) ?? i;
     return remap ? (remap[mapped] ?? -1) : mapped;
   };
-  if (!remap || source.getMode() !== 4) {
+  if (!remap && !sourceToDerived || source.getMode() !== 4) {
     for (let i = 0; i < length; i++) if (a(i) !== b(i)) return false;
     return true;
   }
@@ -162,13 +176,16 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
   let positionError = 0;
   const aPos = source.getAttribute("POSITION");
   const bPos = derived.getAttribute("POSITION");
-  if (!aPos || !bPos || !compatibleAccessors(aPos, bPos)) return fail("POSITION layout changed");
-  const count = aPos.getCount();
   const aTargets = source.listTargets();
   const bTargets = derived.listTargets();
   if (source.getMode() !== derived.getMode()) return fail("primitive mode changed");
   if (aTargets.length !== bTargets.length) return fail("morph target count changed");
   if (aTargets.some((target, i) => target.getName() !== bTargets[i]!.getName())) return fail("morph target names changed");
+  const allowDracoDedup = draco && aTargets.length === 0 && source.getMode() === 4 &&
+    !!aPos && !!bPos && compatibleAccessorFormat(aPos, bPos) && bPos.getCount() > 0 && bPos.getCount() < aPos.getCount();
+  if (!aPos || !bPos || (!allowDracoDedup && !compatibleAccessors(aPos, bPos))) return fail("POSITION layout changed");
+  const aCount = aPos.getCount();
+  const bCount = bPos.getCount();
   const min = draco ? aPos.getMin([0, 0, 0]) : [];
   const positionTolerance = draco
     ? Math.max(1e-6, Math.hypot(...aPos.getMax([0, 0, 0]).map((value, i) => value - min[i]!)) * 2e-4)
@@ -185,12 +202,15 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
       if (i === 0 && semantic === "POSITION") continue;
       const a = input.getAttribute(semantic)!;
       const b = output.getAttribute(semantic);
-      if (!b || !compatibleAccessors(a, b)) return fail(`${semantic} attribute layout changed`);
+      const okLayout = allowDracoDedup
+        ? (!!b && compatibleAccessorFormat(a, b) && a.getCount() === aCount && b.getCount() === bCount)
+        : (!!b && compatibleAccessors(a, b));
+      if (!okLayout) return fail(`${semantic} attribute layout changed`);
       let epsilon = tolerance;
       if (semantic.startsWith("JOINTS_")) epsilon = 0;
       else if (i > 0) epsilon = Math.min(tolerance, 1e-4);
       else if (draco) epsilon = semantic === "NORMAL" ? 0.008 : Math.min(tolerance, 0.002);
-      attrs.push({ a, b, epsilon, av: [], bv: [] });
+      attrs.push({ a, b: b!, epsilon, av: [], bv: [] });
     }
   }
 
@@ -198,11 +218,64 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
     errorBetween(a.getElement(aIndex, av), b.getElement(bIndex, bv)) <= epsilon);
   const av = [0, 0, 0];
   const bv = [0, 0, 0];
-  const remap = draco ? new Int32Array(count) : undefined;
-  const claimed = draco ? new Uint8Array(count) : undefined;
+
+  if (allowDracoDedup) {
+    // Draco merged bit/quantization-identical vertices (no morph targets).
+    // Prove every source vertex maps to a matching derived vertex (exact JOINTS_0, within tolerance on all attrs)
+    // and that every directed/cyclic triangle matches 1-to-1 in topology & winding!
+    const derivedBuckets = new Map<string, number[]>();
+    for (let i = 0; i < bCount; i++) {
+      bPos.getElement(i, bv);
+      const key = bv.map((value) => Math.floor(value / positionTolerance)).join(",");
+      const bucket = derivedBuckets.get(key);
+      if (bucket) bucket.push(i);
+      else derivedBuckets.set(key, [i]);
+    }
+    const sourceToDerived = new Int32Array(aCount);
+    const derivedUsed = new Uint8Array(bCount);
+    for (let j = 0; j < aCount; j++) {
+      aPos.getElement(j, av);
+      const [x, y, z] = av.map((value) => Math.floor(value / positionTolerance)) as [number, number, number];
+      let best = -1;
+      let bestUsed = 1;
+      let distance = Infinity;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+        const candidates = derivedBuckets.get(`${x + dx},${y + dy},${z + dz}`);
+        if (!candidates) continue;
+        if (candidates.length > 64) return fail("Draco vertex correspondence is ambiguous");
+        for (const i of candidates) {
+          bPos.getElement(i, bv);
+          const error = Math.hypot(av[0]! - bv[0]!, av[1]! - bv[1]!, av[2]! - bv[2]!);
+          const used = derivedUsed[i]!;
+          if (
+            error <= positionTolerance &&
+            (used < bestUsed || (used === bestUsed && error < distance)) &&
+            attrsMatch(j, i)
+          ) {
+            best = i;
+            bestUsed = used;
+            distance = error;
+          }
+        }
+      }
+      if (best < 0) return fail(`Draco source vertex ${j} lost position or skin correspondence`);
+      sourceToDerived[j] = best;
+      derivedUsed[best] = 1;
+      positionError = Math.max(positionError, distance);
+    }
+    for (let i = 0; i < bCount; i++) {
+      if (!derivedUsed[i]) return fail(`Draco introduced unmapped derived vertex ${i}`);
+    }
+    return matchingTopology(source, derived, aCount, bCount, undefined, sourceToDerived)
+      ? { positionError }
+      : fail("primitive topology or winding changed");
+  }
+
+  const remap = draco ? new Int32Array(bCount) : undefined;
+  const claimed = draco ? new Uint8Array(aCount) : undefined;
   const buckets = new Map<string, number[]>();
   if (remap) {
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < aCount; i++) {
       aPos.getElement(i, av);
       const key = av.map((value) => Math.floor(value / positionTolerance)).join(",");
       const bucket = buckets.get(key);
@@ -210,7 +283,7 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
       else buckets.set(key, [i]);
     }
   }
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < bCount; i++) {
     bPos.getElement(i, bv);
     let distance = Infinity;
     if (remap && claimed) {
@@ -240,7 +313,7 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
     }
     positionError = Math.max(positionError, distance);
   }
-  return matchingTopology(source, derived, count, remap) ? { positionError } : fail("primitive topology or winding changed");
+  return matchingTopology(source, derived, aCount, bCount, remap) ? { positionError } : fail("primitive topology or winding changed");
 }
 
 /** The two documents must have the same intentional scene transforms before comparing serialized geometry. */

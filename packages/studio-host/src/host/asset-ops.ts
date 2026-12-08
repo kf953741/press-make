@@ -412,7 +412,7 @@ export async function runVerifiedAssetWriteOp<T>(
   });
 }
 
-async function adaptLocalModelForSlotIfNeeded(params: {
+export async function adaptLocalModelForSlotIfNeeded(params: {
   slot: { slotId: string; label?: string; adoptedPath: string };
   beforeBytes: Buffer;
   afterBytes: Buffer;
@@ -437,6 +437,7 @@ async function adaptLocalModelForSlotIfNeeded(params: {
     }
     throw new Error("无法读取新模型的网格、骨骼或尺寸，请重新导出为自包含的 GLB 文件");
   }
+  // Stage 1: validate raw geometry & slot proportions BEFORE auto-rigging.
   const fitOpts: ModelSlotFitOptions = {
     slotId: slot.slotId,
     ...(slot.label ? { slotLabel: slot.label } : {}),
@@ -449,13 +450,18 @@ async function adaptLocalModelForSlotIfNeeded(params: {
   if (fit.status === "ok" && !previousContract) {
     return { bytes: afterBytes, contract: null };
   }
-  if (afterInspection.animationCount < beforeInspection.animationCount) {
+  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
+  const mustPreserveRig = beforeInspection.hasSkinningAttributes ||
+    (previousContract?.readyForAnimation === true && previousContract.hasSkinningAttributes);
+  const autoRig =
+    role === "humanoid_actor" &&
+    !afterInspection.hasSkinningAttributes &&
+    (mustPreserveRig || beforeInspection.animationCount > 0);
+  // Only enforce raw pre-rig animation-count guard when NOT running Tier 2 local auto-rigging
+  // (which binds a 22-joint skeleton and bakes the 10-clip CC0 combat pack onto static humanoids).
+  if (!autoRig && afterInspection.animationCount < beforeInspection.animationCount) {
     throw new Error("新角色缺少原模型所需的动画，请选择带有对应动画的模型");
   }
-  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
-  const mustPreserveRig = beforeInspection.hasSkinningAttributes || previousContract?.readyForAnimation === true &&
-    previousContract.hasSkinningAttributes;
-  const autoRig = mustPreserveRig && role === "humanoid_actor" && !afterInspection.hasSkinningAttributes;
   if (mustPreserveRig && !autoRig && !afterInspection.hasSkinningAttributes) {
     throw new Error("新角色缺少原模型所需的骨骼，请选择已绑定骨骼的模型");
   }
@@ -473,33 +479,49 @@ async function adaptLocalModelForSlotIfNeeded(params: {
       role,
       targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
       autoRig,
-      preferWasm: !autoRig,
+      preferWasm: true,
       centerOnOrigin: fit.needsNormalization,
       preserveOriginalGeometry: true,
       textureEncoding: "preserve",
       ...(signal ? { signal } : {}),
     });
-    if (
-      fit.needsNormalization &&
-      processed.mode !== "blender-normalized" &&
-      processed.mode !== "wasm-normalized"
-    ) {
+    const validNormalizedMode =
+      processed.mode === "local-autorig" ||
+      processed.mode === "blender-normalized" ||
+      processed.mode === "wasm-normalized";
+    if (autoRig && processed.mode !== "local-autorig" && !processed.inspection.hasSkinningAttributes) {
       throw new ModelSlotFitError(
         fit,
-        autoRig
-          ? "该角色槽位需要自动绑定骨骼。安装 Blender 4.0 或更高版本后，可以在这里自动绑定并调整原点"
-          : "新模型自动调整尺寸和原点失败，请检查 GLB 文件是否完整",
+        processed.rigResult?.diagnosticZh ?? "姿势或肢体粘连较严重，建议微调关节点或重新生成 A-Pose",
       );
     }
+    if (fit.needsNormalization && !validNormalizedMode) {
+      throw new ModelSlotFitError(
+        fit,
+        "新模型自动调整尺寸和原点失败，请检查 GLB 文件是否完整",
+      );
+    }
+    // Stage 2: enforce final semantic slot, rig, and clip requirements on the adapted GLB bytes.
     const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, ...(signal ? { signal } : {}) });
     const adapted = await inspectGlbBufferAsync(adaptedBytes, inspectionOpts);
-    if (adapted.animationCount < beforeInspection.animationCount ||
+    const adaptedClipCount = adapted.playableAnimationCount ?? adapted.animationCount;
+    const minRequiredClips = processed.mode === "local-autorig"
+      ? Math.min(beforeInspection.animationCount, 9)
+      : beforeInspection.animationCount;
+    if (adaptedClipCount < minRequiredClips ||
         (mustPreserveRig && !adapted.hasSkinningAttributes) ||
         (previousContract?.readyForAnimation && !processed.readyForAnimation)) {
-      throw new Error("调整后的角色无法保留原槽位所需的骨骼或动画");
+      throw new Error(
+        autoRig
+          ? (processed.rigResult?.diagnosticZh ?? "绑骨未通过变形检查，已保留原模型")
+          : "调整后的角色无法保留原槽位所需的骨骼或动画",
+      );
     }
     const recheck = evaluateModelSlotFit(beforeInspection, adapted, fitOpts);
-    if (recheck.status === "rejected" || recheck.needsNormalization) {
+    const unresolvedNormalization =
+      recheck.needsNormalization &&
+      recheck.reasons.some((reason) => reason !== "character_wingspan_mismatch" && reason !== "rigged_actor_requires_adapt" && reason !== "animated_actor_requires_adapt");
+    if (recheck.status === "rejected" || unresolvedNormalization) {
       throw new ModelSlotFitError(recheck);
     }
     return { bytes: adaptedBytes, contract: processed.contract };

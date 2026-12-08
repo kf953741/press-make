@@ -1,4 +1,5 @@
 import {
+  composeModel3dPromptForProfile,
   MAX_VOXA_PROMPT_CHARS,
   MODEL3D_STANDARD_POLYCOUNT,
   Model3dGenerationRequestSchema,
@@ -750,7 +751,17 @@ export async function submitVoxaMcpModel3dJob(
     return { providerJobId: taskId, provider, model: mode };
   }
 
-  const prompt = req.prompt.trim();
+  const composed =
+    req.assetProfile === "animated-humanoid"
+      ? composeModel3dPromptForProfile({
+          prompt: req.prompt,
+          mode: req.mode,
+          assetProfile: req.assetProfile,
+          ...(req.posePreset ? { posePreset: req.posePreset } : {}),
+          maxChars: MAX_VOXA_PROMPT_CHARS,
+        })
+      : null;
+  const prompt = composed ? composed.prompt : req.prompt.trim();
   if (prompt.length > MAX_VOXA_PROMPT_CHARS) {
     throw new Model3dProviderError(
       `Voxa3D text-to-3D prompt is ${prompt.length} characters (limit ${MAX_VOXA_PROMPT_CHARS}). Shorten it and keep essential pose, shape, and exclusions. No request was sent.`,
