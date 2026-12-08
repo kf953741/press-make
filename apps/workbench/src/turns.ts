@@ -2,9 +2,12 @@ import {
   classifyAiRequestError,
   shouldAutoEnhancePrompt,
   WorkspaceEditConflictSchema,
+  type CreatorSessionSnapshot,
   type FailedCandidateBaseline,
   type FailedPlaytestDiagnosis,
+  type PostCommitDraftConflictDetail,
   type StableObjectRef,
+  type TuningParamSpec,
   type TurnEffortMode,
   type UserPromptImageAttachment,
 } from "@pressmake/protocol";
@@ -60,6 +63,129 @@ export interface WorkbenchTurnAudioNotice {
   readonly subtext?: string;
   readonly showProviderAction: boolean;
   readonly showWorkshopAction: boolean;
+}
+
+export interface PostCommitDraftNoticeProjection {
+  readonly draftToSync: Record<string, number | boolean>;
+  readonly unapplied: Record<string, number | boolean>;
+  readonly notices: string[];
+}
+
+function extractUnappliedParamConflicts(
+  conflicts: readonly PostCommitDraftConflictDetail[],
+): Record<string, number | boolean> {
+  const unapplied: Record<string, number | boolean> = {};
+  for (const conflict of conflicts) {
+    if (
+      conflict.kind !== "entity_or_asset_draft" &&
+      (typeof conflict.previousValue === "number" || typeof conflict.previousValue === "boolean")
+    ) {
+      unapplied[conflict.key] = conflict.previousValue;
+    }
+  }
+  return unapplied;
+}
+
+function formatConflictLabel(
+  conflict: PostCommitDraftConflictDetail,
+  previousSpecs: readonly TuningParamSpec[],
+): string {
+  const spec = previousSpecs.find((item) => item.key === conflict.key);
+  const displayName = spec?.label ?? conflict.key;
+  if (typeof conflict.previousValue === "number" || typeof conflict.previousValue === "boolean") {
+    const formatted = formatSpecValue(
+      conflict.previousValue,
+      spec?.type === "number" ? spec.unit : undefined,
+    );
+    return `${displayName} ${formatted}`;
+  }
+  return displayName;
+}
+
+/**
+ * Projects honest post-AI-commit draft handoff status from the authoritative `CreatorSessionSnapshot`
+ * so Workbench never claims sliders were preserved when drafts were archived or session recovery failed.
+ */
+export function projectPostCommitDraftHandoff(input: {
+  readonly revision: number;
+  readonly sessionSnapshot: CreatorSessionSnapshot | null;
+  readonly syncErrorMessage?: string | null;
+  readonly dirtyParamPatch: Record<string, number | boolean>;
+  readonly previousSpecs: readonly TuningParamSpec[];
+}): PostCommitDraftNoticeProjection {
+  const { revision, sessionSnapshot, syncErrorMessage, dirtyParamPatch, previousSpecs } = input;
+  if (!sessionSnapshot) {
+    const suffix = syncErrorMessage ? `（${syncErrorMessage}）` : "";
+    return {
+      draftToSync: {},
+      unapplied: {},
+      notices: [
+        `v${revision} 已保存且可正常试玩，但草稿会话同步失败，当前未保留旧滑条草稿${suffix}。`,
+      ],
+    };
+  }
+
+  const handoff = sessionSnapshot.postCommitHandoff;
+  if (handoff?.status === "reopen_failed") {
+    const archivePart = handoff.archivedJournalFile
+      ? ` 旧草稿已归档于 ${handoff.archivedJournalFile}。`
+      : "";
+    const reasonPart = handoff.reason ? `（${handoff.reason}）` : "";
+    return {
+      draftToSync: {},
+      unapplied: extractUnappliedParamConflicts(handoff.conflicts),
+      notices: [
+        `v${revision} 已保存且可正常试玩，但编辑器草稿会话未能恢复${reasonPart}。${archivePart}`.trim(),
+      ],
+    };
+  }
+
+  if (handoff?.status === "replayed") {
+    const hasDirty = Object.keys(dirtyParamPatch).length > 0;
+    return {
+      draftToSync: { ...dirtyParamPatch },
+      unapplied: {},
+      notices: hasDirty
+        ? ["已保留并迁移独立滑条草稿到新版（支持撤销与重启恢复）。试玩新版时会继续使用这些值。"]
+        : [],
+    };
+  }
+
+  if (handoff?.status === "archived_conflict") {
+    const notices: string[] = [];
+    const replayedKeys = Object.keys(dirtyParamPatch);
+    if (replayedKeys.length > 0) {
+      const labels = replayedKeys.map(
+        (key) => previousSpecs.find((item) => item.key === key)?.label ?? key,
+      );
+      notices.push(`已保留未冲突的独立滑条草稿（${labels.join("、")}），试玩新版时会继续使用这些值。`);
+    }
+    const conflictItems = handoff.conflicts.map((conflict) =>
+      formatConflictLabel(conflict, previousSpecs),
+    );
+    const archiveRef = handoff.archivedJournalFile
+      ? `（归档快照：${handoff.archivedJournalFile}）`
+      : "";
+    if (conflictItems.length > 0) {
+      notices.push(
+        `以下草稿与新版冲突，已归档保护而未覆盖新版${archiveRef}：${conflictItems.join("、")}。`,
+      );
+    } else {
+      notices.push(`旧草稿与新版存在冲突，已归档保护而未覆盖新版${archiveRef}。`);
+    }
+    return {
+      draftToSync: { ...dirtyParamPatch },
+      unapplied: extractUnappliedParamConflicts(handoff.conflicts),
+      notices,
+    };
+  }
+
+  const hasDirty = Object.keys(dirtyParamPatch).length > 0;
+  return {
+    draftToSync: { ...dirtyParamPatch },
+    unapplied: {},
+    notices: hasDirty ? ["已保留滑条草稿。试玩新版时会继续使用这些值。"] : [],
+  };
 }
 
 const audioTurnNoticeKey = (sessionId: string, kind: "sfx" | "music", operationId: string, outcome: string) =>
@@ -1365,9 +1491,21 @@ export function createTurnController(context: TurnControllerContext) {
           });
           if (compactRes?.ok) {
             resetContextPressure();
+          } else {
+            console.warn("[workbench] silent auto-compaction returned non-ok response", {
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+            });
           }
-        } catch {
-          // Best-effort silent background compaction in Creator Mode; never block the turn.
+        } catch (err) {
+          // Best-effort silent background compaction in Creator Mode; log and surface notice without blocking the turn.
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn("[workbench] silent auto-compaction failed; continuing turn without compaction", {
+            projectId: snap.project.projectId,
+            projectSessionId: snap.projectSessionId,
+            error: message,
+          });
+          shell.showToast("上下文自动整理失败，本轮将继续执行", 3000);
         }
         if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
         if (
@@ -1450,24 +1588,40 @@ export function createTurnController(context: TurnControllerContext) {
           return;
         }
 
-        const draft = context.tuning.getDirtyPatch();
-        const unapplied = context.tuning.syncDraftFromSnapshot(draft);
-        stageState.aiRevisionDraft = { revision, unapplied };
+        const draftNotices: string[] = [];
+        if (context.creatorSession?.isSupported()) {
+          const syncedSession = await context.creatorSession.syncFromProject(latest);
+          if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
+          const projected = projectPostCommitDraftHandoff({
+            revision,
+            sessionSnapshot: syncedSession,
+            syncErrorMessage: context.creatorSession.getLastSyncError()?.message ?? null,
+            dirtyParamPatch: syncedSession ? context.creatorSession.getDirtyParamPatch() : {},
+            previousSpecs: snap.config?.specs ?? [],
+          });
+          context.tuning.syncDraftFromSnapshot(projected.draftToSync);
+          context.tuning.renderTuningPanel();
+          stageState.aiRevisionDraft = { revision, unapplied: projected.unapplied };
+          draftNotices.push(...projected.notices);
+        } else {
+          const draft = context.tuning.getDirtyPatch();
+          const unapplied = context.tuning.syncDraftFromSnapshot(draft);
+          stageState.aiRevisionDraft = { revision, unapplied };
+          if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
+          const incompatible = Object.entries(unapplied);
+          if (incompatible.length) {
+            const values = incompatible.map(([key, value]) => {
+              const spec = snap.config?.specs.find((item) => item.key === key);
+              return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
+            });
+            draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
+          }
+        }
         context.revisions.resetDiffComparison();
         const playing = shellState.activeTab !== "game" || document.activeElement === dom.stageFrame ||
           Boolean(document.pointerLockElement || stage.getAbState()?.active || stage.getLastProjection()?.phase === "playing") ||
           context.preview.isAnnotatorOpen() || context.preview.isStageRecording() || context.preview.isPickModeActive();
         stageState.aiPreviewPending = true;
-        const draftNotices: string[] = [];
-        if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
-        const incompatible = Object.entries(unapplied);
-        if (incompatible.length) {
-          const values = incompatible.map(([key, value]) => {
-            const spec = snap.config?.specs.find((item) => item.key === key);
-            return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
-          });
-          draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
-        }
         const repairNote =
           res.repairAttempts && res.repairAttempts > 0
             ? `（自动修复 ${res.repairAttempts} 次后通过试玩检查）`

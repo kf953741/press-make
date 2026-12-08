@@ -100,9 +100,11 @@ import {
   InMemorySecretStore,
   S3R2DeployAdapter,
   assertStrictHttpsUrl,
+  buildDeterministicZip,
   computeOnboardingCapabilities,
   criticalPublishAssetPaths,
   defaultSkeletonForEngine,
+  extractZipEntries,
   getExportTargetProfile,
   inferEngineIdForSkeleton,
   normalizeEnginePluginState,
@@ -617,7 +619,14 @@ export function registerDesktopIpc(params: {
       projectSessionId: grant.projectSessionId,
       sequence,
       origin: null,
-    }).catch(() => {});
+    }).catch((err: unknown) => {
+      console.warn("[desktop-ipc] failed to clear preview game-services origin", {
+        projectId: grant.projectId,
+        projectSessionId: grant.projectSessionId,
+        sequence,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   };
 
   const stopActiveStageCapture = (expectedCaptureId?: string) => {
@@ -752,10 +761,20 @@ export function registerDesktopIpc(params: {
           skeletonId: snap.project.skeletonId,
           updatedAt: snap.pointers?.updatedAt ?? snap.project?.createdAt ?? new Date().toISOString(),
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          console.warn("[desktop-ipc] failed to record recent project entry", {
+            projectId: snap.project.projectId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
       return snap;
     } catch (err) {
-      const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch(() => null);
+      const stillOpen = await params.worker.call<StudioProjectSnapshot>("getProjectState").catch((stateErr: unknown) => {
+        console.warn("[desktop-ipc] failed to recover project state after switchProject error", {
+          error: stateErr instanceof Error ? stateErr.message : String(stateErr),
+        });
+        return null;
+      });
       if (stillOpen) {
         activeProject = stillOpen;
         setPreviewOrigin(
@@ -921,14 +940,26 @@ export function registerDesktopIpc(params: {
       closingProjectSessionId = activeProject?.projectSessionId;
       const draftWasActive = activePreviewIsDraft || draftStartsInFlight > 0;
       clearPreview();
-      const previewStopped = draftWasActive ? params.worker.call("stopPreview").catch(() => {}) : undefined;
+      const previewStopped = draftWasActive
+        ? params.worker.call("stopPreview").catch((err: unknown) => {
+            console.warn("[desktop-ipc] failed to stop draft preview during closeProject", {
+              projectId: closingProjectId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+        : undefined;
       try {
         if (closingDir && params.godotService) {
           const editorDir = await canonicalizeRealFs(closingDir).catch(() => closingDir);
           await params.godotService.stopEditorsForProject(editorDir);
         }
         if (closingProjectId && closingDir && params.aiRuntime) {
-          await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch(() => {});
+          await params.aiRuntime.invalidateCodexProject(closingProjectId, closingDir).catch((err: unknown) => {
+            console.warn("[desktop-ipc] failed to invalidate Codex pool during closeProject", {
+              projectId: closingProjectId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
         activeProject = null;
         authorizedExportPaths.clear();
@@ -1224,7 +1255,13 @@ export function registerDesktopIpc(params: {
     const projectId = activeProject!.project.projectId;
     const workspaceDir = activeProject!.workspaceDir;
     const res = await params.worker.call("resetChatSession", { ...req, projectSessionId });
-    await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
+    await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch((err: unknown) => {
+      console.warn("[desktop-ipc] failed to invalidate Codex pool after resetChatSession", {
+        projectId,
+        projectSessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     return res;
   });
 
@@ -1356,7 +1393,13 @@ export function registerDesktopIpc(params: {
     const secrets = await readChatSecrets();
     const res = await params.worker.call<CompactChatSessionResult>("compactChatSession", { ...req, projectSessionId });
     if (res.afterEntries < res.beforeEntries) {
-      await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch(() => {});
+      await params.aiRuntime?.invalidateCodexProject(projectId, workspaceDir).catch((err: unknown) => {
+        console.warn("[desktop-ipc] failed to invalidate Codex pool after compactChatSession", {
+          projectId,
+          projectSessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
     return redactStructuredStrings(res, secrets);
   });
@@ -2158,35 +2201,94 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.exportDiagnosticsZip, async (_ev, rawReq) => {
     const req = ExportDiagnosticsZipRequestSchema.parse(rawReq);
     const realPath = await consumeDiagnosticsExportPath(req.outZipPath);
-    const configuredProviders = await listAiCredentialIds().catch(() => []);
     const knownSecrets: string[] = [];
-    for (const providerId of configuredProviders) {
-      const secret = await params.secretStore.getSecret(providerId).catch(() => null);
-      if (secret) knownSecrets.push(secret);
+    const redactionFailures: Array<{
+      readonly source: "credential_list" | "provider_secret" | "cloud_token";
+      readonly reason: string;
+    }> = [];
+
+    let configuredProviders: string[] = [];
+    try {
+      configuredProviders = await listAiCredentialIds();
+    } catch (err) {
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
+      redactionFailures.push({ source: "credential_list", reason });
+      console.warn("[desktop-ipc] exportDiagnosticsZip: failed to list configured credentials for redaction", {
+        reason,
+      });
     }
-    const cloudToken = await cloudIpc.getActiveTokenForRedaction().catch(() => null);
-    if (cloudToken) knownSecrets.push(cloudToken);
+
+    for (const providerId of configuredProviders) {
+      try {
+        const secret = await params.secretStore.getSecret(providerId);
+        if (secret) knownSecrets.push(secret);
+      } catch (err) {
+        const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
+        redactionFailures.push({ source: "provider_secret", reason });
+        console.warn("[desktop-ipc] exportDiagnosticsZip: failed to load provider secret for redaction", {
+          providerId,
+          reason,
+        });
+      }
+    }
+
+    try {
+      const cloudToken = await cloudIpc.getActiveTokenForRedaction();
+      if (cloudToken) knownSecrets.push(cloudToken);
+    } catch (err) {
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
+      redactionFailures.push({ source: "cloud_token", reason });
+      console.warn("[desktop-ipc] exportDiagnosticsZip: failed to load active cloud token for redaction", {
+        reason,
+      });
+    }
+
     const settings = params.aiRuntime
-      ? await params.aiRuntime.getSettings().catch(() => AiSettingsSchema.parse({}))
+      ? await params.aiRuntime.getSettings().catch((err: unknown) => {
+          console.warn("[desktop-ipc] exportDiagnosticsZip: failed to read AI settings; using defaults", {
+            error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
+          });
+          return AiSettingsSchema.parse({});
+        })
       : AiSettingsSchema.parse({});
     const codexRaw =
       params.aiRuntime && typeof params.aiRuntime.probeCodex === "function"
-        ? await params.aiRuntime.probeCodex().catch(() => null)
+        ? await params.aiRuntime.probeCodex().catch((err: unknown) => {
+            console.warn("[desktop-ipc] exportDiagnosticsZip: probeCodex failed", {
+              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
+            });
+            return null;
+          })
         : null;
     const claudeRaw =
       params.aiRuntime && typeof params.aiRuntime.probeClaudeCode === "function"
-        ? await params.aiRuntime.probeClaudeCode().catch(() => null)
+        ? await params.aiRuntime.probeClaudeCode().catch((err: unknown) => {
+            console.warn("[desktop-ipc] exportDiagnosticsZip: probeClaudeCode failed", {
+              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
+            });
+            return null;
+          })
         : null;
     const antigravityRaw =
       params.aiRuntime && typeof params.aiRuntime.probeAcpAgent === "function"
-        ? await params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch(() => null)
+        ? await params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch((err: unknown) => {
+            console.warn("[desktop-ipc] exportDiagnosticsZip: probeAcpAgent(antigravity) failed", {
+              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
+            });
+            return null;
+          })
         : null;
     const godotRaw =
       params.godotService && typeof params.godotService.probeStatus === "function"
-        ? await params.godotService.probeStatus().catch(() => null)
+        ? await params.godotService.probeStatus().catch((err: unknown) => {
+            console.warn("[desktop-ipc] exportDiagnosticsZip: godotService.probeStatus failed", {
+              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
+            });
+            return null;
+          })
         : null;
     const cur = activeProject;
-    const { zipBuffer, fileCount } = buildRedactedDiagnosticsZip({
+    const built = buildRedactedDiagnosticsZip({
       appVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.1.0",
       isPackaged: params.isPackaged,
       electronVersion: process.versions.electron || "unknown",
@@ -2240,6 +2342,39 @@ export function registerDesktopIpc(params: {
         : null,
       knownSecrets,
     });
+
+    let zipBuffer = built.zipBuffer;
+    let fileCount = built.fileCount;
+    if (redactionFailures.length > 0) {
+      const entries = extractZipEntries(zipBuffer);
+      const rawDiag = entries.get("diagnostics.json")?.toString("utf8");
+      const rawReadme = entries.get("README.txt")?.toString("utf8") ?? "";
+      const unavailableSources = [...new Set(redactionFailures.map((entry) => entry.source))];
+      if (rawDiag) {
+        const parsedDiag = JSON.parse(rawDiag) as Record<string, unknown>;
+        parsedDiag.redaction = {
+          complete: false,
+          degraded: true,
+          unavailableSources,
+          failedCredentialCount: redactionFailures.length,
+          notice:
+            "One or more credentials or tokens could not be loaded from secure storage during export; secret redaction coverage may be incomplete.",
+        };
+        entries.set("diagnostics.json", Buffer.from(`${JSON.stringify(parsedDiag, null, 2)}\n`, "utf8"));
+      }
+      const warningBanner = [
+        "",
+        "WARNING: REDACTION INCOMPLETE",
+        `Could not read ${redactionFailures.length} credential/token source(s) (${unavailableSources.join(", ")}) from OS secure storage during diagnostics export.`,
+        "No secret values were written intentionally, but redaction coverage for unreadable credentials could not be verified. Review before sharing.",
+        "",
+      ].join("\n");
+      entries.set("README.txt", Buffer.from(`${rawReadme.trimEnd()}\n${warningBanner}`, "utf8"));
+      const rebuiltEntries = [...entries.entries()].map(([entryPath, data]) => ({ path: entryPath, data }));
+      zipBuffer = buildDeterministicZip(rebuiltEntries);
+      fileCount = rebuiltEntries.length;
+    }
+
     const written = await writeFileAtomicBytes(
       realPath,
       zipBuffer,
@@ -2250,6 +2385,12 @@ export function registerDesktopIpc(params: {
       outZipPath: written,
       fileCount,
       zipBytes: zipBuffer.byteLength,
+      ...(redactionFailures.length > 0
+        ? {
+            redactionDegraded: true as const,
+            redactionWarningCount: redactionFailures.length,
+          }
+        : {}),
     };
   });
 

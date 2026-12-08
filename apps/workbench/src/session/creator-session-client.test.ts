@@ -6,6 +6,7 @@ import type {
   NaturalLanguageEditResolution,
 } from "@pressmake/protocol";
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "../creator-flow.js";
+import { projectPostCommitDraftHandoff } from "../turns.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type { PressMakeDesktopBridge, ProjectedStageObject, StudioProjectSnapshot } from "../types.js";
 import { CreatorSessionClient } from "./creator-session-client.js";
@@ -445,5 +446,168 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
         appliedRevision: meta.documentRevision, entityId: "__tuning__", appliedProps: patch, applyPolicy: "live" } }));
     expect((await client.replayDraftStateToStage(projectSnap)).allAcked).toBe(false);
     expect(desktop.ackStageRevision).not.toHaveBeenCalled();
+  });
+
+  it("clears stale snapshots and exposes honest sync_failed / archived_conflict / reopen_failed recovery state", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let mode: "initial" | "fail" | "conflict" | "reopen_failed" = "initial";
+      const initialSnap = makeSessionSnapshot({
+        projectSessionEpoch: 3,
+        dirty: true,
+        documentView: {
+          ...makeSessionSnapshot().documentView,
+          values: { turnRate: 4.5 },
+        },
+      });
+      const conflictSnap = makeSessionSnapshot({
+        projectSessionEpoch: 4,
+        documentRevision: 0,
+        dirty: false,
+        documentView: {
+          ...makeSessionSnapshot().documentView,
+          documentRevision: 0,
+          values: { turnRate: 2.5 },
+        },
+        postCommitHandoff: {
+          status: "archived_conflict",
+          committedRevision: 2,
+          replayedParamKeys: [],
+          replayedStepCount: 0,
+          conflicts: [
+            {
+              kind: "same_field_edited",
+              key: "turnRate",
+              previousValue: 4.5,
+              reason: 'Declared parameter "turnRate" was edited by the committed revision (3 -> 2.5)',
+            },
+          ],
+          archivedJournalFile: "journal-before-source-change-abc.json",
+          reason: "Archived conflicting draft changes (turnRate) instead of overwriting the committed revision",
+          recordedAt: "2026-12-09T00:00:00.000Z",
+        },
+      });
+      const reopenFailedSnap = makeSessionSnapshot({
+        projectSessionEpoch: 5,
+        documentRevision: 0,
+        dirty: false,
+        postCommitHandoff: {
+          status: "reopen_failed",
+          committedRevision: 3,
+          replayedParamKeys: [],
+          replayedStepCount: 0,
+          conflicts: [],
+          archivedJournalFile: "journal-before-source-change-def.json",
+          reason: "Committed revision is playable, but creator session recovery failed (EACCES)",
+          recordedAt: "2026-12-09T00:01:00.000Z",
+        },
+      });
+
+      const desktop = {
+        getCreatorSessionState: vi.fn(async () => {
+          if (mode === "fail") throw new Error("IPC session recovery timeout");
+          if (mode === "conflict") return conflictSnap;
+          if (mode === "reopen_failed") return reopenFailedSnap;
+          return initialSnap;
+        }),
+        dispatchEditCommand: vi.fn(),
+      } as unknown as PressMakeDesktopBridge;
+
+      const projectSnap = {
+        project: { projectId: "proj-1" },
+        projectSessionId: "sess-1",
+        config: {
+          schemaVersion: 1,
+          specs: initialSnap.documentView.specs,
+          values: { turnRate: 3 },
+        },
+      } as unknown as StudioProjectSnapshot;
+
+      const client = new CreatorSessionClient({
+        desktop,
+        stage: { getBridgeMode: () => "disconnected" } as unknown as SingleStageController,
+        getProjectSnapshot: () => projectSnap,
+      });
+
+      await client.syncFromProject(projectSnap);
+      expect(client.getDirtyParamPatch()).toEqual({ turnRate: 4.5 });
+      expect(client.getRecoveryState().status).toBe("healthy");
+
+      // 1. Sync failure clears stale snapshot instead of pretending old draft is still active
+      mode = "fail";
+      const failed = await client.syncFromProject(projectSnap);
+      expect(failed).toBeNull();
+      expect(client.getSnapshot()).toBeNull();
+      expect(client.canEditLive()).toBe(false);
+      expect(client.getDirtyParamPatch()).toEqual({});
+      expect(client.getRecoveryState()).toMatchObject({
+        status: "sync_failed",
+        degraded: true,
+        reason: "IPC session recovery timeout",
+      });
+      expect(warnSpy).toHaveBeenCalled();
+
+      // 2. Archived conflict is projected honestly to Workbench turns notice (never claiming sliders preserved!)
+      mode = "conflict";
+      const syncedConflict = await client.syncFromProject(projectSnap);
+      expect(syncedConflict?.postCommitHandoff?.status).toBe("archived_conflict");
+      expect(client.getRecoveryState()).toMatchObject({
+        status: "archived_conflict",
+        degraded: false,
+        archivedJournalFile: "journal-before-source-change-abc.json",
+      });
+      const conflictNotice = projectPostCommitDraftHandoff({
+        revision: 2,
+        sessionSnapshot: syncedConflict,
+        dirtyParamPatch: {},
+        previousSpecs: initialSnap.documentView.specs,
+      });
+      expect(conflictNotice.draftToSync).toEqual({});
+      expect(conflictNotice.unapplied).toEqual({ turnRate: 4.5 });
+      expect(conflictNotice.notices.join(" ")).toContain("已归档保护");
+      expect(conflictNotice.notices.join(" ")).toContain("journal-before-source-change-abc.json");
+      expect(conflictNotice.notices.join(" ")).not.toContain("已保留滑条草稿");
+
+      // 3. Reopen failure surfaces actionable recovery failure while keeping game playable messaging
+      mode = "reopen_failed";
+      const syncedFailed = await client.syncFromProject(projectSnap);
+      expect(client.getRecoveryState()).toMatchObject({
+        status: "reopen_failed",
+        degraded: true,
+        archivedJournalFile: "journal-before-source-change-def.json",
+      });
+      const reopenNotice = projectPostCommitDraftHandoff({
+        revision: 3,
+        sessionSnapshot: syncedFailed,
+        dirtyParamPatch: {},
+        previousSpecs: initialSnap.documentView.specs,
+      });
+      expect(reopenNotice.draftToSync).toEqual({});
+      expect(reopenNotice.notices.join(" ")).toContain("可正常试玩");
+      expect(reopenNotice.notices.join(" ")).toContain("未能恢复");
+      expect(reopenNotice.notices.join(" ")).toContain("journal-before-source-change-def.json");
+
+      // 4. Clean replay notice reflects honest migrated draft
+      const replayedNotice = projectPostCommitDraftHandoff({
+        revision: 4,
+        sessionSnapshot: makeSessionSnapshot({
+          postCommitHandoff: {
+            status: "replayed",
+            committedRevision: 4,
+            replayedParamKeys: ["turnRate"],
+            replayedStepCount: 1,
+            conflicts: [],
+            recordedAt: "2026-12-09T00:02:00.000Z",
+          },
+        }),
+        dirtyParamPatch: { turnRate: 4.5 },
+        previousSpecs: initialSnap.documentView.specs,
+      });
+      expect(replayedNotice.draftToSync).toEqual({ turnRate: 4.5 });
+      expect(replayedNotice.unapplied).toEqual({});
+      expect(replayedNotice.notices.join(" ")).toContain("已保留并迁移独立滑条草稿");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

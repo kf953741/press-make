@@ -133,6 +133,7 @@ export interface HostCreatorSessionBridge {
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(ctx: OpenProjectSession, projectId: string, sessionId?: string): void;
   requireCreatorSession(): CreatorSession;
+  getDegradedSessionSnapshot?(ctx: OpenProjectSession): CreatorSessionSnapshot | null;
   getMediaContext?(): HostProjectMediaContext | null;
   runCheckpoint<T>(ctx: OpenProjectSession, task: () => Promise<T>): Promise<T>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
@@ -155,12 +156,20 @@ export async function getCreatorSessionStateOp(
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-  const session = bridge.requireCreatorSession();
-  // Stage projections add known bindings. An empty projection carries no source edit.
+  // Stage projections add known bindings and persist journal files; guard and serialize like any write.
   if (req.syncEntities?.length) {
-    return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1);
+    bridge.assertWritable(ctx);
+    const session = bridge.requireCreatorSession();
+    return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1, () => {
+      bridge.assertNotClosing(ctx);
+      bridge.assertWritable(ctx);
+    });
   }
-  return session.getSnapshot();
+  const degraded = bridge.getDegradedSessionSnapshot?.(ctx);
+  if (degraded) {
+    return degraded;
+  }
+  return bridge.requireCreatorSession().getSnapshot();
 }
 
 export async function dispatchEditCommandOp(

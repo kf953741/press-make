@@ -2,8 +2,9 @@ import { spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import { extractAcpPlanAndQuestionnaire } from "./acp/acp-session.js";
 import {
   ExternalCliSnapshotSchema,
   type CodingRunRequest,
@@ -1765,5 +1766,35 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
       }),
     });
     expect(extractPortableTranscript(sameTruncatedPrefix, { maxEntryChars: 100 })).toHaveLength(2);
+  });
+
+  it("emits structured warnings instead of silently dropping malformed <pressmake_questionnaire> and <pressmake_plan> blocks", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const callbacks: Array<{ block: "questionnaire" | "plan"; reason: string }> = [];
+    try {
+      const extracted = extractAcpPlanAndQuestionnaire(
+        [
+          "Let's clarify and plan:",
+          "<pressmake_questionnaire>{ invalid json here }</pressmake_questionnaire>",
+          "<pressmake_plan>{\"title\":\"Missing steps\"}</pressmake_plan>",
+        ].join("\n"),
+        {
+          userPrompt: "Build a coastal racer",
+          baseSourceRev: "a".repeat(64),
+          baseRevision: 1,
+          onParseWarning: (w) => callbacks.push(w),
+        },
+      );
+
+      expect(extracted.questionnaire).toBeUndefined();
+      expect(extracted.plan).toBeUndefined();
+      expect(extracted.warnings).toHaveLength(2);
+      expect(extracted.warnings?.[0]).toContain("<pressmake_questionnaire>");
+      expect(extracted.warnings?.[1]).toContain("<pressmake_plan>");
+      expect(callbacks.map((c) => c.block)).toEqual(["questionnaire", "plan"]);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

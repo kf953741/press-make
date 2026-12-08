@@ -76,6 +76,7 @@ import {
   verifyCheckpointAssetBindings,
   type HostCreatorSessionBridge,
 } from "./session/host-session-ops.js";
+import { runPostCommitDraftHandoff } from "./session/post-commit-draft-handoff.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
 import {
   computeOnboardingCapabilities,
@@ -474,6 +475,7 @@ export class StudioHost {
   private eventSeq = 0;
   private sessionEpochCounter = 0;
   private activeCreatorSession: CreatorSession | null = null;
+  private degradedCreatorSessionSnapshot: CreatorSessionSnapshot | null = null;
   private activeMediaContext: HostProjectMediaContext | null = null;
   private readonly shareFeedbackServices = new WeakMap<object, Promise<StatefulShareFeedbackService>>();
   private readonly latestSharedVerificationByRev = new Map<number, HostSharedVerificationResult>();
@@ -610,10 +612,21 @@ export class StudioHost {
         this.assertMatchingProjectId(ctx, projectId, sessionId),
       requireCreatorSession: () => {
         if (!this.activeCreatorSession || this.activeCreatorSession.isClosed()) {
-          throw new Error("No active CreatorSession is currently open");
+          const degradedReason = this.degradedCreatorSessionSnapshot?.postCommitHandoff?.reason;
+          throw new Error(
+            degradedReason
+              ? `CreatorSession is unavailable after commit (${degradedReason})`
+              : "No active CreatorSession is currently open",
+          );
         }
         return this.activeCreatorSession;
       },
+      getDegradedSessionSnapshot: (ctx) =>
+        this.degradedCreatorSessionSnapshot &&
+        this.degradedCreatorSessionSnapshot.projectId === ctx.project.projectId &&
+        this.degradedCreatorSessionSnapshot.projectSessionId === ctx.projectSessionId
+          ? this.degradedCreatorSessionSnapshot
+          : null,
       getMediaContext: () => this.activeMediaContext,
       submitTuningSave: (req) => this.submitTuningSave(req),
       promoteDocumentToRevision: async ({ ctx, session, documentRevision, tuningPatch, editableDocument, turnToken }) => {
@@ -996,6 +1009,7 @@ export class StudioHost {
         syncWorkspaceConfig: false,
         mediaContext: this.activeMediaContext,
       });
+      this.degradedCreatorSessionSnapshot = null;
       const projRow = opened.ledger.getProject(opened.project.projectId);
       if (
         req.autoBootstrapV1 &&
@@ -1044,6 +1058,7 @@ export class StudioHost {
     this.activeCreatorSession?.close();
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
+    this.degradedCreatorSessionSnapshot = null;
     if (ctx) {
       const active = this.activeTurnCtx;
       const pending = [...this.pendingWrites].filter((write) => write.ctx === ctx);
@@ -1354,8 +1369,17 @@ export class StudioHost {
         const after = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
         if (before === after) this.rememberVerifiedSealedArtifact(ctx, rev.artifactDigestHex, verified, after);
         return toArtifact(verified);
-      } catch {
+      } catch (err) {
+        if (ac.signal.aborted) throw err;
         // Corrupt warm artifact and missing cold artifact both require an exclusive lease.
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        console.warn("[studio-host] warm sealed artifact verification failed; falling back to exclusive lease recovery", {
+          projectId: ctx.project.projectId,
+          revision: rev.revision,
+          artifactDigestHex: rev.artifactDigestHex,
+          ...(code ? { code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
       this.assertNotClosing(ctx);
       const signal = opts?.signal ? AbortSignal.any([ac.signal, opts.signal]) : ac.signal;
@@ -2998,27 +3022,41 @@ export class StudioHost {
       .then(async (res) => {
         if (res.committed && !res.workspaceSyncPending && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
           const previousSession = this.activeCreatorSession;
-          previousSession?.close();
-          await previousSession?.drain();
-          const creatorPromotion = params.creatorPromotion;
-          if (creatorPromotion && previousSession === creatorPromotion.session && res.revision) {
-            // The ledger/CAS commit is already durable. A journal failure must not obscure it.
-            await previousSession.rebaseAfterPromotion(res.revision.sourceRev, creatorPromotion.documentRevision)
-              .catch(() => {});
-          }
-          try {
-            const nextSession = await openHostCreatorSession({
-              workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
-              projectSessionId: ctx.projectSessionId, projectSessionEpoch: ++this.sessionEpochCounter,
-              engineId: ctx.project.engineId, skeletonId: ctx.project.skeletonId, syncWorkspaceConfig: false,
-              mediaContext: this.activeMediaContext,
-            });
-            if (this.activeProject === ctx && !this.closingProjects.has(ctx)) this.activeCreatorSession = nextSession;
-            else nextSession.close();
-          } catch {
-            // The revision already committed. Fail the optional editor closed without
-            // reporting a successful SQLite transaction as an uncommitted turn.
-            if (this.activeCreatorSession === previousSession) this.activeCreatorSession = null;
+          const handoffResult = await runPostCommitDraftHandoff({
+            workspaceDir: ctx.canonicalWorkspaceDir,
+            projectId: ctx.project.projectId,
+            projectSessionId: ctx.projectSessionId,
+            engineId: ctx.project.engineId,
+            ...(ctx.project.skeletonId ? { skeletonId: ctx.project.skeletonId } : {}),
+            committedRevision: res.revision?.revision ?? null,
+            ...(res.revision?.sourceRev ? { newBaseRev: res.revision.sourceRev } : {}),
+            commandKind: params.kind,
+            previousSession,
+            ...(params.creatorPromotion ? { creatorPromotion: params.creatorPromotion } : {}),
+            allocateNextEpoch: () => ++this.sessionEpochCounter,
+            openNextSession: (epoch) =>
+              openHostCreatorSession({
+                workspaceDir: ctx.canonicalWorkspaceDir,
+                projectId: ctx.project.projectId,
+                projectSessionId: ctx.projectSessionId,
+                projectSessionEpoch: epoch,
+                engineId: ctx.project.engineId,
+                skeletonId: ctx.project.skeletonId,
+                syncWorkspaceConfig: false,
+                mediaContext: this.activeMediaContext,
+              }),
+            isStillActive: () => this.activeProject === ctx && !this.closingProjects.has(ctx),
+          });
+          if (!handoffResult.abortedByClose && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
+            if (handoffResult.nextSession) {
+              this.activeCreatorSession = handoffResult.nextSession;
+              this.degradedCreatorSessionSnapshot = null;
+            } else {
+              if (this.activeCreatorSession === previousSession) this.activeCreatorSession = null;
+              this.degradedCreatorSessionSnapshot = handoffResult.degradedSnapshot;
+            }
+          } else {
+            handoffResult.nextSession?.close();
           }
         }
         if (!res.committed) {

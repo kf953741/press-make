@@ -999,7 +999,14 @@ export class LocalCasStore {
         }
         return shardDir;
       })();
-      shardPromise.catch(() => {});
+      shardPromise.catch((err: unknown) => {
+        // Attach a rejection handler so parallel waiters failing earlier never trigger unhandledRejection,
+        // while keeping the failure observable via structured diagnostics.
+        console.warn("[cas-store] CAS blob shard check failed", {
+          shard,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
       verifiedShards.set(shard, shardPromise);
     }
     const shardDir = await shardPromise;
@@ -1777,9 +1784,23 @@ export class LocalCasStore {
         await renameWithWindowsBackoff(sealedDir, corruptBackup);
         try {
           await renameWithWindowsBackoff(tmpDir, sealedDir);
-          await rm(corruptBackup, { recursive: true, force: true }).catch(() => {});
+          await rm(corruptBackup, { recursive: true, force: true }).catch((cleanupErr: unknown) => {
+            console.warn("[cas-store] failed to remove replaced corrupt artifact backup", {
+              artifactDigestHex,
+              corruptBackup,
+              error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+            });
+          });
         } catch (swapErr) {
-          await renameWithWindowsBackoff(corruptBackup, sealedDir).catch(() => {});
+          await renameWithWindowsBackoff(corruptBackup, sealedDir).catch((rollbackErr: unknown) => {
+            console.warn("[cas-store] failed to roll back corrupt artifact backup after seal swap failure", {
+              artifactDigestHex,
+              corruptBackup,
+              sealedDir,
+              swapError: swapErr instanceof Error ? swapErr.message : String(swapErr),
+              rollbackError: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+            });
+          });
           throw swapErr;
         }
       } else {
@@ -1998,9 +2019,23 @@ export class LocalCasStore {
       await renameWithWindowsBackoff(artDir, corruptBackup);
       try {
         await renameWithWindowsBackoff(tmpDir, artDir);
-        await rm(corruptBackup, { recursive: true, force: true }).catch(() => {});
+        await rm(corruptBackup, { recursive: true, force: true }).catch((cleanupErr: unknown) => {
+          console.warn("[cas-store] failed to remove repaired corrupt artifact backup", {
+            artifactDigestHex,
+            corruptBackup,
+            error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+          });
+        });
       } catch (swapErr) {
-        await renameWithWindowsBackoff(corruptBackup, artDir).catch(() => {});
+        await renameWithWindowsBackoff(corruptBackup, artDir).catch((rollbackErr: unknown) => {
+          console.warn("[cas-store] failed to roll back corrupt artifact backup after repair swap failure", {
+            artifactDigestHex,
+            corruptBackup,
+            artDir,
+            swapError: swapErr instanceof Error ? swapErr.message : String(swapErr),
+            rollbackError: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+          });
+        });
         throw swapErr;
       }
       await syncDir(artifactsDir);

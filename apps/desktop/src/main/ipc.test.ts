@@ -3010,3 +3010,92 @@ it("forwards live-growth studio events, turnToken media asset reads, and candida
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("emits structured warning and explicit redaction-incomplete bundle metadata when Keychain/DPAPI secret lookup fails during exportDiagnosticsZip", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pm-ipc-diag-redact-fail-"));
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame, isDestroyed: () => false, send: vi.fn() };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+
+  const readableSecret = "sk-readable-secret-must-never-leak-987654";
+  const secretStore = new InMemorySecretStore();
+  await secretStore.setSecret("openai", "sk-locked-keychain-value-123456");
+  await secretStore.setSecret("anthropic", readableSecret);
+  const originalGetSecret = secretStore.getSecret.bind(secretStore);
+  vi.spyOn(secretStore, "getSecret").mockImplementation(async (providerId: string) => {
+    if (providerId === "openai") {
+      throw new Error("Keychain item locked (errSecInteractionNotAllowed)");
+    }
+    return originalGetSecret(providerId);
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: {
+      call: vi.fn(async () => ({})),
+      onEvent: () => () => {},
+    } as unknown as StudioWorkerBridge,
+    secretStore,
+    managedProjectsRoot: root,
+    isPackaged: true,
+  });
+
+  try {
+    const diagOut = path.join(root, "degraded-diagnostics.zip");
+    showSaveDialogMock.mockResolvedValueOnce({ canceled: false, filePath: diagOut });
+    const picked = (await invoke(IPC_CHANNELS.pickExportDiagnosticsPath, "degraded.zip")) as {
+      canceled: false;
+      path: string;
+    };
+    const res = (await invoke(IPC_CHANNELS.exportDiagnosticsZip, {
+      outZipPath: picked.path,
+    })) as {
+      ok: true;
+      fileCount: number;
+      zipBytes: number;
+      redactionDegraded?: boolean;
+      redactionWarningCount?: number;
+    };
+
+    expect(res.ok).toBe(true);
+    expect(res.redactionDegraded).toBe(true);
+    expect(res.redactionWarningCount).toBe(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("exportDiagnosticsZip: failed to load provider secret for redaction"),
+      expect.objectContaining({ providerId: "openai" }),
+    );
+
+    const entries = extractZipEntries(await readFile(picked.path));
+    const diagText = entries.get("diagnostics.json")?.toString("utf8") ?? "";
+    const readmeText = entries.get("README.txt")?.toString("utf8") ?? "";
+    const diagObj = JSON.parse(diagText) as {
+      redaction?: {
+        complete: boolean;
+        degraded: boolean;
+        unavailableSources: string[];
+        failedCredentialCount: number;
+        notice: string;
+      };
+    };
+
+    expect(diagObj.redaction).toMatchObject({
+      complete: false,
+      degraded: true,
+      unavailableSources: ["provider_secret"],
+      failedCredentialCount: 1,
+    });
+    expect(readmeText).toContain("WARNING: REDACTION INCOMPLETE");
+    // Ensure NO secret text leaked anywhere in the bundle or console warnings!
+    expect(diagText).not.toContain(readableSecret);
+    expect(diagText).not.toContain("sk-locked-keychain-value-123456");
+    expect(readmeText).not.toContain(readableSecret);
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(readableSecret);
+  } finally {
+    showSaveDialogMock.mockReset();
+    warnSpy.mockRestore();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

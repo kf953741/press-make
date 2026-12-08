@@ -344,6 +344,49 @@ export const StagePatchAckSchema = z
   .strict();
 export type StagePatchAck = z.infer<typeof StagePatchAckSchema>;
 
+export const PostCommitDraftHandoffStatusSchema = z.enum([
+  "replayed",
+  "rebased",
+  "archived_conflict",
+  "reopen_failed",
+]);
+export type PostCommitDraftHandoffStatus = z.infer<typeof PostCommitDraftHandoffStatusSchema>;
+
+export const PostCommitDraftConflictKindSchema = z.enum([
+  "same_field_edited",
+  "spec_deleted",
+  "spec_incompatible",
+  "entity_or_asset_draft",
+  "replay_rejected",
+]);
+export type PostCommitDraftConflictKind = z.infer<typeof PostCommitDraftConflictKindSchema>;
+
+export const PostCommitDraftConflictDetailSchema = z
+  .object({
+    kind: PostCommitDraftConflictKindSchema,
+    key: z.string().trim().min(1).max(160),
+    previousValue: EditPatchValueSchema.optional(),
+    reason: z.string().trim().min(1).max(400),
+  })
+  .strict();
+export type PostCommitDraftConflictDetail = z.infer<typeof PostCommitDraftConflictDetailSchema>;
+
+export const CreatorSessionPostCommitHandoffSchema = z
+  .object({
+    status: PostCommitDraftHandoffStatusSchema,
+    oldBaseRev: z.string().trim().min(1).max(128).optional(),
+    newBaseRev: z.string().trim().min(1).max(128).optional(),
+    committedRevision: SafeNonNegativeIntSchema.nullable().optional(),
+    replayedParamKeys: z.array(z.string().trim().min(1).max(80)).max(64).default([]),
+    replayedStepCount: SafeNonNegativeIntSchema.default(0),
+    conflicts: z.array(PostCommitDraftConflictDetailSchema).max(64).default([]),
+    archivedJournalFile: z.string().trim().min(1).max(256).optional(),
+    reason: z.string().trim().min(1).max(500).optional(),
+    recordedAt: z.string().datetime(),
+  })
+  .strict();
+export type CreatorSessionPostCommitHandoff = z.infer<typeof CreatorSessionPostCommitHandoffSchema>;
+
 export const CreatorSessionSnapshotSchema = z
   .object({
     projectId: z.string().trim().min(1).max(128),
@@ -363,6 +406,8 @@ export const CreatorSessionSnapshotSchema = z
     entityPatchOverlay: z
       .record(z.string().trim().min(1).max(128), EditPatchRecordSchema)
       .optional(),
+    /** Explicit post-commit draft handoff / recovery status when a commit or reopen handled prior drafts. */
+    postCommitHandoff: CreatorSessionPostCommitHandoffSchema.optional(),
   })
   .strict();
 export type CreatorSessionSnapshot = z.infer<typeof CreatorSessionSnapshotSchema>;

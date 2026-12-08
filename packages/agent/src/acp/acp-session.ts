@@ -221,13 +221,16 @@ export function extractAcpPlanAndQuestionnaire(
     userPrompt: string;
     baseSourceRev?: string;
     baseRevision?: number;
+    onParseWarning?: (warning: { readonly block: "questionnaire" | "plan"; readonly reason: string }) => void;
   },
 ): {
   plan?: ExecutionPlanProposal;
   questionnaire?: TurnQuestionnaire;
+  warnings?: string[];
 } {
   let questionnaire: TurnQuestionnaire | undefined;
   let plan: ExecutionPlanProposal | undefined;
+  const warnings: string[] = [];
 
   const qMatch = /<pressmake_questionnaire>\s*([\s\S]*?)\s*<\/pressmake_questionnaire>/i.exec(text);
   if (qMatch?.[1]) {
@@ -242,8 +245,11 @@ export function extractAcpPlanAndQuestionnaire(
         ...(meta.baseSourceRev ? { baseSourceRev: meta.baseSourceRev } : {}),
         createdAt: new Date().toISOString(),
       });
-    } catch {
-      // ignore malformed fallback block
+    } catch (err) {
+      const reason = truncateSingleLine(redactSecrets(err instanceof Error ? err.message : String(err), []), 300);
+      warnings.push(`Malformed <pressmake_questionnaire> fallback block ignored: ${reason}`);
+      meta.onParseWarning?.({ block: "questionnaire", reason });
+      console.warn("[acp-session] failed to parse <pressmake_questionnaire> fallback block", { reason });
     }
   }
 
@@ -271,14 +277,18 @@ export function extractAcpPlanAndQuestionnaire(
         baseRevision: meta.baseRevision ?? 0,
         createdAt: new Date().toISOString(),
       });
-    } catch {
-      // ignore malformed fallback block
+    } catch (err) {
+      const reason = truncateSingleLine(redactSecrets(err instanceof Error ? err.message : String(err), []), 300);
+      warnings.push(`Malformed <pressmake_plan> fallback block ignored: ${reason}`);
+      meta.onParseWarning?.({ block: "plan", reason });
+      console.warn("[acp-session] failed to parse <pressmake_plan> fallback block", { reason });
     }
   }
 
   return {
     ...(plan ? { plan } : {}),
     ...(questionnaire ? { questionnaire } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -1388,6 +1398,14 @@ export class AcpCodingSession implements CodingSession {
           userPrompt: request.userPrompt,
           ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
           ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
+          onParseWarning: ({ block, reason }) => {
+            console.warn("[acp-session] Plan Mode fallback block parse warning", {
+              agentId: this.profile.id,
+              attemptId: request.attemptId,
+              block,
+              reason,
+            });
+          },
         });
         if (extracted.questionnaire) {
           questionnaire = extracted.questionnaire;

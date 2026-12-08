@@ -1,6 +1,7 @@
 import type {
   ArtRecipeFamilyId,
   CreatorCheckpointResult,
+  CreatorSessionPostCommitHandoff,
   CreatorSessionSnapshot,
   DispatchEditCommandResponse,
   EditCommand,
@@ -54,6 +55,27 @@ export interface ClientNaturalLanguageOutcome {
   readonly resolution?: NaturalLanguageEditResolution;
 }
 
+export interface CreatorSessionSyncError {
+  readonly operation: "sync_project" | "sync_stage_projection" | "ack_stage_revision" | "replay_draft";
+  readonly message: string;
+  readonly recordedAt: string;
+}
+
+export interface CreatorSessionRecoveryState {
+  readonly status:
+    | "healthy"
+    | "replayed"
+    | "rebased"
+    | "archived_conflict"
+    | "reopen_failed"
+    | "sync_failed";
+  readonly handoff: CreatorSessionPostCommitHandoff | null;
+  readonly syncError: CreatorSessionSyncError | null;
+  readonly degraded: boolean;
+  readonly reason?: string;
+  readonly archivedJournalFile?: string;
+}
+
 function makeOpId(prefix: string): string {
   const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID().slice(0, 8)
@@ -68,6 +90,7 @@ function makeOpId(prefix: string): string {
  */
 export class CreatorSessionClient {
   private snapshot: CreatorSessionSnapshot | null = null;
+  private lastSyncError: CreatorSessionSyncError | null = null;
   private boundSessionId: string | null = null;
   private lastSyncedEntitySig = "";
   private syncSeq = 0;
@@ -93,6 +116,43 @@ export class CreatorSessionClient {
 
   getSnapshot(): CreatorSessionSnapshot | null {
     return this.snapshot;
+  }
+
+  getPostCommitHandoff(): CreatorSessionPostCommitHandoff | null {
+    return this.snapshot?.postCommitHandoff ?? null;
+  }
+
+  getLastSyncError(): CreatorSessionSyncError | null {
+    return this.lastSyncError;
+  }
+
+  getRecoveryState(): CreatorSessionRecoveryState {
+    const handoff = this.snapshot?.postCommitHandoff ?? null;
+    if (this.lastSyncError?.operation === "sync_project") {
+      return {
+        status: "sync_failed",
+        handoff,
+        syncError: this.lastSyncError,
+        degraded: true,
+        reason: this.lastSyncError.message,
+      };
+    }
+    if (handoff) {
+      return {
+        status: handoff.status,
+        handoff,
+        syncError: this.lastSyncError,
+        degraded: handoff.status === "reopen_failed",
+        ...(handoff.reason ? { reason: handoff.reason } : {}),
+        ...(handoff.archivedJournalFile ? { archivedJournalFile: handoff.archivedJournalFile } : {}),
+      };
+    }
+    return {
+      status: "healthy",
+      handoff: null,
+      syncError: this.lastSyncError,
+      degraded: false,
+    };
   }
 
   canEditLive(): boolean {
@@ -131,6 +191,7 @@ export class CreatorSessionClient {
     this.syncSeq += 1;
     this.boundSessionId = null;
     this.lastSyncedEntitySig = "";
+    this.lastSyncError = null;
     this.setSnapshot(null);
   }
 
@@ -207,10 +268,27 @@ export class CreatorSessionClient {
         projectSessionId: sessionId,
       });
       if (seq !== this.syncSeq || this.boundSessionId !== sessionId || !this.isCurrent(projectSnap)) return this.snapshot;
+      this.lastSyncError = null;
       this.setSnapshot(next);
       return next;
-    } catch {
-      return this.snapshot;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[workbench] CreatorSessionClient.syncFromProject failed", {
+        projectId: projectSnap.project.projectId,
+        projectSessionId: sessionId,
+        error: message,
+      });
+      if (seq !== this.syncSeq || this.boundSessionId !== sessionId || !this.isCurrent(projectSnap)) {
+        return this.snapshot;
+      }
+      this.lastSyncError = {
+        operation: "sync_project",
+        message,
+        recordedAt: new Date().toISOString(),
+      };
+      // Never retain a stale snapshot after an authoritative session sync failure.
+      this.setSnapshot(null);
+      return null;
     }
   }
 
@@ -262,10 +340,26 @@ export class CreatorSessionClient {
         })),
       });
       if (!this.isCurrent(projectSnap, epoch)) return this.snapshot;
+      if (this.lastSyncError?.operation === "sync_stage_projection") {
+        this.lastSyncError = null;
+      }
       this.lastSyncedEntitySig = sig;
       this.setSnapshot(next);
       return next;
-    } catch {
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[workbench] CreatorSessionClient.syncStageProjection failed", {
+        projectId: projectSnap.project.projectId,
+        projectSessionId: projectSnap.projectSessionId,
+        error: message,
+      });
+      if (this.isCurrent(projectSnap, epoch)) {
+        this.lastSyncError = {
+          operation: "sync_stage_projection",
+          message,
+          recordedAt: new Date().toISOString(),
+        };
+      }
       return this.snapshot;
     }
   }
@@ -336,10 +430,26 @@ export class CreatorSessionClient {
           ...(stageAck.error ? { error: stageAck.error } : {}),
         });
         if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+          if (this.lastSyncError?.operation === "ack_stage_revision") {
+            this.lastSyncError = null;
+          }
           this.setSnapshot(acked.snapshot);
         }
-      } catch {
-        // Keep stageAck even if ack persistence raced with project close.
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn("[workbench] CreatorSessionClient.ackStageRevision failed", {
+          projectId: projectSnap.project.projectId,
+          projectSessionId: projectSnap.projectSessionId,
+          appliedRevision: stageAck.appliedRevision,
+          error: message,
+        });
+        if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+          this.lastSyncError = {
+            operation: "ack_stage_revision",
+            message,
+            recordedAt: new Date().toISOString(),
+          };
+        }
       }
     }
 
@@ -361,7 +471,16 @@ export class CreatorSessionClient {
     const generation = this.opts.stage.getMountGeneration?.();
     const replay = this.mutationChain.then(() => this.replayDraftStateToStageLocked(explicitProjectSnap, generation));
     this.mutationChain = replay.catch(() => {});
-    return replay.catch(() => ({ replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] }));
+    return replay.catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[workbench] CreatorSessionClient.replayDraftStateToStage failed", { error: message });
+      this.lastSyncError = {
+        operation: "replay_draft",
+        message,
+        recordedAt: new Date().toISOString(),
+      };
+      return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
+    });
   }
 
   private async replayDraftStateToStageLocked(

@@ -7,6 +7,7 @@ import {
   assertSafeRelativePosixPath,
   canonicalJson,
   CreatorCheckpointResultSchema,
+  CreatorSessionPostCommitHandoffSchema,
   CreatorSessionSnapshotSchema,
   EditCommandResultSchema,
   EditCommandSchema,
@@ -22,6 +23,7 @@ import {
   VerifiedAssetAdoptionCommandSchema,
   type AssetsManifest,
   type CreatorCheckpointResult,
+  type CreatorSessionPostCommitHandoff,
   type CreatorSessionSnapshot,
   type DispatchEditCommandResponse,
   type EditCommand,
@@ -54,12 +56,30 @@ const CHECKPOINTS_FILE = "checkpoints.json";
 const MAX_UNDO_ENTRIES = 200;
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
-interface UndoStackEntry {
+export interface CreatorSessionDraftStep {
   readonly forwardCommand: EditCommand;
   readonly inverseCommand: EditCommand;
   readonly coalesceKey?: string;
   readonly targetKey: string;
   readonly verifiedAssetAdoption?: boolean;
+}
+
+export interface CapturedCreatorDraftState {
+  readonly projectId: string;
+  readonly projectSessionEpoch: number;
+  readonly oldBaseRev: string;
+  readonly baseConfig: GameConfig;
+  readonly baseDocument: EditableDocumentView;
+  readonly documentView: EditableDocumentView;
+  readonly documentRevision: number;
+  readonly dirty: boolean;
+  readonly undoStack: readonly CreatorSessionDraftStep[];
+  readonly redoStack: readonly CreatorSessionDraftStep[];
+  readonly entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+  readonly lastCheckpointId: string | null;
+}
+
+interface UndoStackEntry extends CreatorSessionDraftStep {
   readonly unmaterializedUiSkinSlots?: readonly string[];
   readonly skinUndoBaseline?: { readonly sourceRev: string; readonly dirty: boolean };
 }
@@ -216,6 +236,7 @@ interface PersistedCreatorSessionJournal {
   readonly undoStack: UndoStackEntry[];
   readonly redoStack: UndoStackEntry[];
   readonly entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+  readonly postCommitHandoff?: CreatorSessionPostCommitHandoff;
   readonly processedOpFingerprints?: Array<[string, string]>;
   readonly processedOpResults?: Array<[string, EditCommandResult]>;
   readonly updatedAt: string;
@@ -470,6 +491,8 @@ export class CreatorSession {
   private undoStack: UndoStackEntry[] = [];
   private redoStack: UndoStackEntry[] = [];
   private entityPatchOverlay: Record<string, Record<string, EditPatchValue>> = {};
+  private postCommitHandoff: CreatorSessionPostCommitHandoff | null = null;
+  private readonly archivedJournalFile: string | null = null;
   private readonly processedOpFingerprints = new Map<string, string>();
   private readonly processedOpResults = new Map<string, EditCommandResult>();
   private readonly listeners = new Set<(snapshot: CreatorSessionSnapshot) => void>();
@@ -483,7 +506,9 @@ export class CreatorSession {
         dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseSourceRev: this.baseSourceRev,
         baseConfig: structuredClone(this.baseConfig),
         undoStack: structuredClone(this.undoStack), redoStack: structuredClone(this.redoStack),
-        entityPatchOverlay: structuredClone(this.entityPatchOverlay), processed: new Map(this.processedOpResults), fingerprints: new Map(this.processedOpFingerprints) };
+        entityPatchOverlay: structuredClone(this.entityPatchOverlay),
+        postCommitHandoff: structuredClone(this.postCommitHandoff),
+        processed: new Map(this.processedOpResults), fingerprints: new Map(this.processedOpFingerprints) };
   }
 
   private restoreState(saved: ReturnType<CreatorSession["captureState"]>): void {
@@ -525,6 +550,8 @@ export class CreatorSession {
     undoStack: UndoStackEntry[];
     redoStack: UndoStackEntry[];
     entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+    postCommitHandoff?: CreatorSessionPostCommitHandoff | null;
+    archivedJournalFile?: string | null;
     processedOpResults?: Array<[string, EditCommandResult]>;
     processedOpFingerprints?: Array<[string, string]>;
     assetAdoptionVerifier?: VerifiedAssetAdoptionVerifier;
@@ -548,6 +575,8 @@ export class CreatorSession {
     this.undoStack = structuredClone(params.undoStack);
     this.redoStack = structuredClone(params.redoStack);
     this.entityPatchOverlay = structuredClone(params.entityPatchOverlay);
+    this.postCommitHandoff = params.postCommitHandoff ? structuredClone(params.postCommitHandoff) : null;
+    this.archivedJournalFile = params.archivedJournalFile ?? null;
     for (const [key, fingerprint] of params.processedOpFingerprints ?? []) this.processedOpFingerprints.set(key, fingerprint);
     for (const [key, result] of params.processedOpResults ?? []) {
       this.processedOpResults.set(key, EditCommandResultSchema.parse(result));
@@ -714,14 +743,45 @@ export class CreatorSession {
             persisted.entityPatchOverlay && typeof persisted.entityPatchOverlay === "object"
               ? persisted.entityPatchOverlay
               : {},
+          ...(persisted.postCommitHandoff
+            ? (() => {
+                const parsedHandoff = CreatorSessionPostCommitHandoffSchema.safeParse(persisted.postCommitHandoff);
+                return parsedHandoff.success ? { postCommitHandoff: parsedHandoff.data } : {};
+              })()
+            : {}),
           ...(options.assetAdoptionVerifier ? { assetAdoptionVerifier: options.assetAdoptionVerifier } : {}),
         });
       }
     }
 
+    let archivedJournalFile: string | null = null;
+    let initialHandoff: CreatorSessionPostCommitHandoff | null = null;
     if (persisted) {
       // Preserve old drafts for recovery when a legacy turn/rollback changes their baseline.
-      await rename(journalPath, path.join(path.dirname(journalPath), `journal-before-source-change-${randomUUID()}.json`));
+      archivedJournalFile = `journal-before-source-change-${randomUUID()}.json`;
+      await rename(journalPath, path.join(path.dirname(journalPath), archivedJournalFile));
+      const hadPersistedDraft =
+        Boolean(persisted.dirty) ||
+        (persisted.entityPatchOverlay &&
+          typeof persisted.entityPatchOverlay === "object" &&
+          Object.values(persisted.entityPatchOverlay).some(
+            (props) => props && typeof props === "object" && Object.keys(props).length > 0,
+          ));
+      if (hadPersistedDraft) {
+        initialHandoff = CreatorSessionPostCommitHandoffSchema.parse({
+          status: "archived_conflict",
+          ...(typeof persisted.baseSourceRev === "string" && persisted.baseSourceRev.trim()
+            ? { oldBaseRev: persisted.baseSourceRev.trim() }
+            : {}),
+          newBaseRev: baseSourceRev,
+          replayedParamKeys: [],
+          replayedStepCount: 0,
+          conflicts: [],
+          archivedJournalFile,
+          reason: "Previous draft journal baseline differed from workspace source and was archived for recovery",
+          recordedAt: new Date().toISOString(),
+        });
+      }
     }
     const session = new CreatorSession({
       workspaceDir: options.workspaceDir,
@@ -741,6 +801,8 @@ export class CreatorSession {
       undoStack: [],
       redoStack: [],
       entityPatchOverlay: {},
+      ...(initialHandoff ? { postCommitHandoff: initialHandoff } : {}),
+      ...(archivedJournalFile ? { archivedJournalFile } : {}),
       ...(options.assetAdoptionVerifier ? { assetAdoptionVerifier: options.assetAdoptionVerifier } : {}),
     });
     return session;
@@ -758,6 +820,26 @@ export class CreatorSession {
     return this.documentRevision;
   }
 
+  getBaseSourceRev(): string {
+    return this.baseSourceRev;
+  }
+
+  getBaseConfig(): GameConfig {
+    return structuredClone(this.baseConfig);
+  }
+
+  getBaseDocument(): EditableDocumentView {
+    return cloneDocumentView(this.baseDocument);
+  }
+
+  getArchivedJournalFile(): string | null {
+    return this.archivedJournalFile;
+  }
+
+  getSessionDir(): string {
+    return this.sessionDir;
+  }
+
   isClosed(): boolean {
     return this.closed;
   }
@@ -769,6 +851,46 @@ export class CreatorSession {
   close(): void {
     this.closed = true;
     this.listeners.clear();
+  }
+
+  /**
+   * Atomically drains any in-flight edits, captures the settled pending draft state for
+   * post-commit handoff, and closes this epoch so no late edits can race past capture.
+   */
+  capturePendingDraftAndClose(): Promise<CapturedCreatorDraftState> {
+    return this.serialize(async () => {
+      const captured: CapturedCreatorDraftState = {
+        projectId: this.projectId,
+        projectSessionEpoch: this.projectSessionEpoch,
+        oldBaseRev: this.baseSourceRev,
+        baseConfig: structuredClone(this.baseConfig),
+        baseDocument: cloneDocumentView(this.baseDocument),
+        documentView: cloneDocumentView(this.documentView),
+        documentRevision: this.documentRevision,
+        dirty: this.dirty,
+        undoStack: structuredClone(this.undoStack),
+        redoStack: structuredClone(this.redoStack),
+        entityPatchOverlay: structuredClone(this.entityPatchOverlay),
+        lastCheckpointId: this.lastCheckpointId,
+      };
+      this.closed = true;
+      this.listeners.clear();
+      return captured;
+    });
+  }
+
+  setPostCommitHandoff(
+    handoff: CreatorSessionPostCommitHandoff | null,
+    opts?: { readonly persist?: boolean },
+  ): Promise<CreatorSessionSnapshot> {
+    return this.serialize(async () => {
+      this.postCommitHandoff = handoff ? CreatorSessionPostCommitHandoffSchema.parse(handoff) : null;
+      if (opts?.persist) {
+        await this.persistAtomic();
+      }
+      this.emitSnapshot();
+      return this.getSnapshot();
+    });
   }
 
   subscribe(listener: (snapshot: CreatorSessionSnapshot) => void): () => void {
@@ -812,6 +934,7 @@ export class CreatorSession {
       lastCheckpointId: this.lastCheckpointId,
       documentView: cloneDocumentView(this.documentView),
       ...(Object.keys(nonEmptyOverlay).length > 0 ? { entityPatchOverlay: nonEmptyOverlay } : {}),
+      ...(this.postCommitHandoff ? { postCommitHandoff: structuredClone(this.postCommitHandoff) } : {}),
     });
   }
 
@@ -887,17 +1010,23 @@ export class CreatorSession {
    * Merges runtime-projected entities (from `stage-bridge`) into the document view
    * while preserving persisted draft overrides on top.
    */
-  syncRuntimeEntities(entities: readonly RuntimeProjectedEntityInput[], projectSessionEpoch = this.projectSessionEpoch): Promise<CreatorSessionSnapshot> {
-    return this.serialize(() => this.syncRuntimeEntitiesLocked(entities, projectSessionEpoch));
+  syncRuntimeEntities(
+    entities: readonly RuntimeProjectedEntityInput[],
+    projectSessionEpoch = this.projectSessionEpoch,
+    beforePersist?: () => void,
+  ): Promise<CreatorSessionSnapshot> {
+    return this.serialize(() => this.syncRuntimeEntitiesLocked(entities, projectSessionEpoch, beforePersist));
   }
 
   private async syncRuntimeEntitiesLocked(
     entities: readonly RuntimeProjectedEntityInput[],
     projectSessionEpoch = this.projectSessionEpoch,
+    beforePersist?: () => void,
   ): Promise<CreatorSessionSnapshot> {
     if (this.closed || projectSessionEpoch !== this.projectSessionEpoch) {
       return this.getSnapshot();
     }
+    beforePersist?.();
     const existingById = new Map(this.documentView.entities.map((e) => [e.entityId, e]));
     let changed = false;
 
@@ -1217,7 +1346,10 @@ export class CreatorSession {
     });
   }
 
-  dispatchEditCommandsAtomically(commands: readonly EditCommandInput[]): Promise<void> {
+  dispatchEditCommandsAtomically(
+    commands: readonly EditCommandInput[],
+    opts?: { readonly postCommitHandoff?: CreatorSessionPostCommitHandoff | null },
+  ): Promise<void> {
     return this.serialize(async () => {
       for (const command of commands) {
         const expectedNext = this.documentRevision + 1;
@@ -1225,6 +1357,11 @@ export class CreatorSession {
         if (result.status !== "accepted" || this.documentRevision !== expectedNext) {
           throw new Error(`Edit "${command.operationId}" rejected: ${result.reason ?? "command was already applied"}`);
         }
+      }
+      if (opts && "postCommitHandoff" in opts) {
+        this.postCommitHandoff = opts.postCommitHandoff
+          ? CreatorSessionPostCommitHandoffSchema.parse(opts.postCommitHandoff)
+          : null;
       }
       await this.persistAtomic();
       this.emitSnapshot();
@@ -1703,6 +1840,7 @@ export class CreatorSession {
       this.documentView = { ...cloneDocumentView(this.baseDocument), documentRevision: this.documentRevision, updatedAt: new Date().toISOString() };
       this.dirty = false;
       this.entityPatchOverlay = {};
+      this.postCommitHandoff = null;
       this.undoStack = [];
       this.redoStack = [];
       this.activeRuntimeRevision = 0;
@@ -1964,6 +2102,7 @@ export class CreatorSession {
 
     this.lastCheckpointId = checkpointId;
     this.dirty = false;
+    this.postCommitHandoff = null;
     if (committedRevision !== null) {
       this.baseConfig = structuredClone(configDraft);
     }
@@ -2007,6 +2146,7 @@ export class CreatorSession {
       undoStack: structuredClone(this.undoStack),
       redoStack: structuredClone(this.redoStack),
       entityPatchOverlay: structuredClone(this.entityPatchOverlay),
+      ...(this.postCommitHandoff ? { postCommitHandoff: structuredClone(this.postCommitHandoff) } : {}),
       processedOpResults: [...this.processedOpResults],
       processedOpFingerprints: [...this.processedOpFingerprints],
       updatedAt: new Date().toISOString(),
