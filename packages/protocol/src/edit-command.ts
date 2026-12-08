@@ -377,10 +377,11 @@ export const CreatorSessionPostCommitHandoffSchema = z
     oldBaseRev: z.string().trim().min(1).max(128).optional(),
     newBaseRev: z.string().trim().min(1).max(128).optional(),
     committedRevision: SafeNonNegativeIntSchema.nullable().optional(),
-    replayedParamKeys: z.array(z.string().trim().min(1).max(80)).max(64).default([]),
+    replayedParamKeys: z.array(z.string().trim().min(1).max(80)).default([]),
     replayedStepCount: SafeNonNegativeIntSchema.default(0),
     conflicts: z.array(PostCommitDraftConflictDetailSchema).max(64).default([]),
-    archivedJournalFile: z.string().trim().min(1).max(256).optional(),
+    conflictCount: SafeNonNegativeIntSchema.optional(),
+    archivedJournalFile: z.string().max(256).regex(/^journal-before-source-change-[a-zA-Z0-9-]+\.json$/).optional(),
     reason: z.string().trim().min(1).max(500).optional(),
     recordedAt: z.string().datetime(),
   })

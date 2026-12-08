@@ -76,7 +76,7 @@ import {
   verifyCheckpointAssetBindings,
   type HostCreatorSessionBridge,
 } from "./session/host-session-ops.js";
-import { runPostCommitDraftHandoff } from "./session/post-commit-draft-handoff.js";
+import { buildUnavailableCreatorSessionSnapshot, runPostCommitDraftHandoff } from "./session/post-commit-draft-handoff.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
 import {
   computeOnboardingCapabilities,
@@ -999,17 +999,40 @@ export class StudioHost {
         this.activeProject,
         this.mediaJobsDbPath ? { mediaJobsDbPath: this.mediaJobsDbPath } : undefined,
       );
-      this.activeCreatorSession = await openHostCreatorSession({
-        workspaceDir: opened.canonicalWorkspaceDir,
+      const creatorIdentity = {
         projectId: opened.project.projectId,
         projectSessionId: this.activeProject.projectSessionId,
-        projectSessionEpoch: ++this.sessionEpochCounter,
         engineId: opened.project.engineId,
-        skeletonId: opened.project.skeletonId,
-        syncWorkspaceConfig: false,
-        mediaContext: this.activeMediaContext,
-      });
-      this.degradedCreatorSessionSnapshot = null;
+        ...(opened.project.skeletonId ? { skeletonId: opened.project.skeletonId } : {}),
+      };
+      const epoch = ++this.sessionEpochCounter;
+      try {
+        const ctx = this.activeProject;
+        this.activeCreatorSession = await openHostCreatorSession({
+          ...creatorIdentity,
+          workspaceDir: opened.canonicalWorkspaceDir,
+          projectSessionEpoch: epoch,
+          syncWorkspaceConfig: false,
+          mediaContext: this.activeMediaContext,
+          acquireArchiveLease: () => {
+            const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+            return () => this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+          },
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown creator session error";
+        const committedRevision = opened.ledger.getProjectSyncState(opened.project.projectId)?.previewRev ?? null;
+        console.warn("[studio-host] creator session unavailable on project open", { projectId: opened.project.projectId, committedRevision, error: message });
+        this.degradedCreatorSessionSnapshot = buildUnavailableCreatorSessionSnapshot(creatorIdentity, epoch, {
+          status: "reopen_failed",
+          committedRevision,
+          conflicts: [],
+          replayedParamKeys: [],
+          replayedStepCount: 0,
+          reason: `Creator session recovery failed during project open. ${message}`.slice(0, 500),
+          recordedAt: new Date().toISOString(),
+        });
+      }
       const projRow = opened.ledger.getProject(opened.project.projectId);
       if (
         req.autoBootstrapV1 &&
@@ -1363,14 +1386,17 @@ export class StudioHost {
       return ensureUnderLease(opts.signal);
     }
     return this.trackMaintenanceOp(ctx, async (ac) => {
+      const signal = opts?.signal ? AbortSignal.any([ac.signal, opts.signal]) : ac.signal;
       try {
+        signal.throwIfAborted();
         const before = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
-        const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex, ac.signal);
+        const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex, signal);
         const after = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+        signal.throwIfAborted();
         if (before === after) this.rememberVerifiedSealedArtifact(ctx, rev.artifactDigestHex, verified, after);
         return toArtifact(verified);
       } catch (err) {
-        if (ac.signal.aborted) throw err;
+        if (signal.aborted) throw err;
         // Corrupt warm artifact and missing cold artifact both require an exclusive lease.
         const code = (err as NodeJS.ErrnoException | null)?.code;
         console.warn("[studio-host] warm sealed artifact verification failed; falling back to exclusive lease recovery", {
@@ -1382,7 +1408,7 @@ export class StudioHost {
         });
       }
       this.assertNotClosing(ctx);
-      const signal = opts?.signal ? AbortSignal.any([ac.signal, opts.signal]) : ac.signal;
+      signal.throwIfAborted();
       const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
       try {
         return await ensureUnderLease(signal);
@@ -3020,7 +3046,7 @@ export class StudioHost {
         },
       )
       .then(async (res) => {
-        if (res.committed && !res.workspaceSyncPending && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
+        if (res.committed && !res.replayed && !res.workspaceSyncPending && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
           const previousSession = this.activeCreatorSession;
           const handoffResult = await runPostCommitDraftHandoff({
             workspaceDir: ctx.canonicalWorkspaceDir,
@@ -3034,7 +3060,22 @@ export class StudioHost {
             previousSession,
             ...(params.creatorPromotion ? { creatorPromotion: params.creatorPromotion } : {}),
             allocateNextEpoch: () => ++this.sessionEpochCounter,
-            openNextSession: (epoch) =>
+            acquireWorkspaceLease: () => {
+              const projectId = ctx.project.projectId;
+              const lease = ctx.ledger.acquireMaintenanceLease(projectId);
+              const release = () => this.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+              try {
+                const sync = ctx.ledger.getProjectSyncState(projectId);
+                if (!sync || sync.pendingSyncSourceRev || (res.revision && sync.previewRev !== res.revision.revision)) {
+                  throw new Error("The committed project revision changed before creator draft handoff");
+                }
+                return release;
+              } catch (error) {
+                release();
+                throw error;
+              }
+            },
+            openNextSession: (epoch, startFromCommittedSource) =>
               openHostCreatorSession({
                 workspaceDir: ctx.canonicalWorkspaceDir,
                 projectId: ctx.project.projectId,
@@ -3043,6 +3084,8 @@ export class StudioHost {
                 engineId: ctx.project.engineId,
                 skeletonId: ctx.project.skeletonId,
                 syncWorkspaceConfig: false,
+                startFromCommittedSource,
+                ...(res.revision?.sourceRev ? { expectedSourceRev: res.revision.sourceRev } : {}),
                 mediaContext: this.activeMediaContext,
               }),
             isStillActive: () => this.activeProject === ctx && !this.closingProjects.has(ctx),

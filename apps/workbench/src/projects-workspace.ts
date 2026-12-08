@@ -1514,7 +1514,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.turns.drainPromptQueueIfIdle();
     context.liveGrowth?.syncProjectSnapshot(snap, stage.getCurrentPreview());
     if (sessionChanged || revisionChanged || !snap) {
-      void context.creatorSession?.syncFromProject(snap);
+      void context.creatorSession?.syncFromProject(snap).then((editor) => {
+        if (!sessionChanged || !snap || projectState.snapshot?.projectSessionId !== snap.projectSessionId ||
+            editor?.projectSessionId !== snap.projectSessionId) return;
+        const handoff = editor.postCommitHandoff;
+        if (handoff?.status === "archived_conflict" && handoff.archivedJournalFile) {
+          shell.showToast(`旧草稿已归档至 .pressmake/creator-session/${handoff.archivedJournalFile}`, 6000);
+        }
+      });
     }
     if (snap && !projectState.projectSwitching && !projectState.workspaceSyncPending &&
         (sessionChanged || revisionChanged || syncChanged)) {

@@ -1729,7 +1729,13 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
         const replay = await context.creatorSession.replayDraftStateToStage(snap);
         if (!isCurrentMount(request)) return null;
-        if (!replay.allAcked) shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
+        if (!replay.allAcked) {
+          if (context.creatorSession.getRecoveryState().degraded) {
+            shell.showToast("草稿会话暂不可用，当前版本仍可试玩", 4000);
+          } else if (context.creatorSession.hasDirtyDraft()) {
+            shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
+          }
+        }
       } else {
         const dirty = context.tuning.getDirtyPatch();
         if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {

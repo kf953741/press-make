@@ -155,6 +155,27 @@ export interface DiagnosticsBundleInput {
   knownSecrets?: readonly string[];
 }
 
+export type DiagnosticsRedactionFailure = "secure_storage" | "credential_list" | "provider_secret" | "cloud_token";
+
+export function buildRedactionIncompleteDiagnosticsZip(failures: readonly DiagnosticsRedactionFailure[]) {
+  const payload = {
+    formatVersion: 1,
+    redaction: {
+      complete: false,
+      degraded: true,
+      unavailableSources: [...new Set(failures)],
+      failedCredentialCount: failures.length,
+      notice: "Secure storage could not be fully read. Runtime, engine, and project diagnostics were omitted.",
+    },
+  };
+  return packDiagnosticsZip(payload, [
+    "Press Make Diagnostics Bundle",
+    "WARNING: REDACTION INCOMPLETE",
+    payload.redaction.notice,
+    "",
+  ].join("\n"));
+}
+
 const VERSION = /^\d{1,6}(?:\.\d{1,6}){2,3}(?:-(?:alpha|beta|rc|dev|preview|nightly)(?:[.-]?\d{1,6})?)?$/i;
 const GODOT_VERSION = /^\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\.(?:stable|(?:dev|alpha|beta|rc)\d{1,3})\.official(?:\.[a-f0-9]{7,12})?$/i;
 const GODOT_PROBLEMS = new Set(["old", "mono", "custom", "unknown"]);
@@ -232,7 +253,6 @@ export function buildRedactedDiagnosticsZip(input: DiagnosticsBundleInput): {
     } : null,
   };
 
-  const diagJson = `${JSON.stringify(payload, null, 2)}\n`;
   const readme = [
     "Press Make Redacted Diagnostics Bundle",
     "======================================",
@@ -243,7 +263,11 @@ export function buildRedactedDiagnosticsZip(input: DiagnosticsBundleInput): {
     "- AI chat prompts, transcripts, and custom instructions",
     "",
   ].join("\n");
+  return packDiagnosticsZip(payload, readme);
+}
 
+function packDiagnosticsZip(payload: object, readme: string) {
+  const diagJson = `${JSON.stringify(payload, null, 2)}\n`;
   const entries = [
     { path: "diagnostics.json", data: Buffer.from(diagJson, "utf8") },
     { path: "README.txt", data: Buffer.from(readme, "utf8") },

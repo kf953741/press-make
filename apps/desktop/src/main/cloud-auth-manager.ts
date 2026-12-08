@@ -233,17 +233,24 @@ export class CloudAuthManager {
     }).portalOrigin;
   }
 
-  private async readStoredSession(): Promise<StoredCloudSessionRecord | null> {
+  private async readStoredSession(requireReadable = false): Promise<StoredCloudSessionRecord | null> {
     try {
       const available = await this.secretStore.isEncryptionAvailable();
-      if (!available) return null;
+      if (!available) {
+        if (requireReadable) throw new Error("Cloud secure storage unavailable");
+        return null;
+      }
       const raw = await this.secretStore.getSecret(CLOUD_SESSION_SECRET_KEY);
       if (!raw) return null;
       const parsed = parseStoredSessionRecord(raw);
-      if (!parsed) return null;
+      if (!parsed) {
+        if (requireReadable) throw new Error("Stored cloud session is unreadable");
+        return null;
+      }
       this.cachedAccessToken = parsed.accessToken;
       return parsed;
-    } catch {
+    } catch (error) {
+      if (requireReadable) throw error;
       return null;
     }
   }
@@ -739,7 +746,7 @@ export class CloudAuthManager {
    */
   async getActiveTokenForRedaction(): Promise<string | null> {
     if (this.cachedAccessToken) return this.cachedAccessToken;
-    const stored = await this.readStoredSession();
+    const stored = await this.readStoredSession(true);
     return stored?.accessToken ?? null;
   }
 

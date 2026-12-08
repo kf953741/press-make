@@ -156,20 +156,20 @@ export async function getCreatorSessionStateOp(
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-  // Stage projections add known bindings and persist journal files; guard and serialize like any write.
+  const degraded = bridge.getDegradedSessionSnapshot?.(ctx);
+  if (degraded) return degraded;
+  // A projection must pass the host write guard again when it reaches the front
+  // of the session queue. Hold the project lease through any journal write.
+  const session = bridge.requireCreatorSession();
   if (req.syncEntities?.length) {
     bridge.assertWritable(ctx);
-    const session = bridge.requireCreatorSession();
-    return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1, () => {
+    return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1, (write) => {
       bridge.assertNotClosing(ctx);
       bridge.assertWritable(ctx);
+      return bridge.runCheckpoint(ctx, write);
     });
   }
-  const degraded = bridge.getDegradedSessionSnapshot?.(ctx);
-  if (degraded) {
-    return degraded;
-  }
-  return bridge.requireCreatorSession().getSnapshot();
+  return session.getSnapshot();
 }
 
 export async function dispatchEditCommandOp(

@@ -591,6 +591,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       const replayedNotice = projectPostCommitDraftHandoff({
         revision: 4,
         sessionSnapshot: makeSessionSnapshot({
+          documentView: { ...initialSnap.documentView, values: { turnRate: 4.5 } },
           postCommitHandoff: {
             status: "replayed",
             committedRevision: 4,
@@ -600,12 +601,20 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
             recordedAt: "2026-12-09T00:02:00.000Z",
           },
         }),
-        dirtyParamPatch: { turnRate: 4.5 },
+        dirtyParamPatch: { turnRate: 4.5, unverified: true },
         previousSpecs: initialSnap.documentView.specs,
       });
       expect(replayedNotice.draftToSync).toEqual({ turnRate: 4.5 });
       expect(replayedNotice.unapplied).toEqual({});
       expect(replayedNotice.notices.join(" ")).toContain("已保留并迁移独立滑条草稿");
+
+      const staleNotice = projectPostCommitDraftHandoff({
+        revision: 5,
+        sessionSnapshot: syncedConflict,
+        dirtyParamPatch: { turnRate: 4.5 },
+        previousSpecs: initialSnap.documentView.specs,
+      });
+      expect(staleNotice).toEqual({ draftToSync: {}, unapplied: {}, notices: [] });
     } finally {
       warnSpy.mockRestore();
     }

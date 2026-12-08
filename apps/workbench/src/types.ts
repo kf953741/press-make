@@ -1390,6 +1390,8 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     outZipPath: string;
     fileCount: number;
     zipBytes: number;
+    redactionDegraded?: boolean;
+    redactionWarningCount?: number;
   }>;
   duplicateProject(req: {
     sourceWorkspaceDir: string;

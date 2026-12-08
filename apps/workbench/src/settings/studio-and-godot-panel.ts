@@ -764,8 +764,13 @@ export function createStudioAndGodotPanelController(
     dom.diagExportStatus.textContent = "正在生成脱敏诊断包…";
     try {
       const res = await desktop.exportDiagnosticsZip({ outZipPath: picked.path });
-      dom.diagExportStatus.textContent = `已导出（${res.fileCount} 个文件，${Math.max(1, Math.round(res.zipBytes / 1024))} KB，不含任何密钥或源码）`;
-      shell.showToast("脱敏诊断包导出成功", 3200);
+      if (res.redactionDegraded) {
+        dom.diagExportStatus.textContent = "安全存储读取不完整，已导出故障说明。";
+        shell.showToast("诊断包已导出，仅包含故障说明", 4000);
+      } else {
+        dom.diagExportStatus.textContent = `已导出（${res.fileCount} 个文件，${Math.max(1, Math.round(res.zipBytes / 1024))} KB，不含任何密钥或源码）`;
+        shell.showToast("脱敏诊断包导出成功", 3200);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       dom.diagExportStatus.textContent = `导出失败：${msg}`;

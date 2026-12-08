@@ -120,12 +120,15 @@ export function projectPostCommitDraftHandoff(input: {
       draftToSync: {},
       unapplied: {},
       notices: [
-        `v${revision} 已保存且可正常试玩，但草稿会话同步失败，当前未保留旧滑条草稿${suffix}。`,
+        `v${revision} 已保存且可正常试玩，但草稿会话同步失败，无法确认旧滑条草稿的状态${suffix}。`,
       ],
     };
   }
 
   const handoff = sessionSnapshot.postCommitHandoff;
+  if (!handoff || (handoff.committedRevision != null && handoff.committedRevision !== revision)) {
+    return { draftToSync: {}, unapplied: {}, notices: [] };
+  }
   if (handoff?.status === "reopen_failed") {
     const archivePart = handoff.archivedJournalFile
       ? ` 旧草稿已归档于 ${handoff.archivedJournalFile}。`
@@ -140,33 +143,40 @@ export function projectPostCommitDraftHandoff(input: {
     };
   }
 
-  if (handoff?.status === "replayed") {
-    const hasDirty = Object.keys(dirtyParamPatch).length > 0;
+  const draftToSync = Object.fromEntries(handoff.replayedParamKeys.flatMap((key) => {
+    const value = dirtyParamPatch[key];
+    return value !== undefined && Object.is(value, sessionSnapshot.documentView.values[key]) ? [[key, value]] : [];
+  }));
+  if (handoff.status === "replayed" || handoff.status === "rebased") {
     return {
-      draftToSync: { ...dirtyParamPatch },
+      draftToSync,
       unapplied: {},
-      notices: hasDirty
-        ? ["已保留并迁移独立滑条草稿到新版（支持撤销与重启恢复）。试玩新版时会继续使用这些值。"]
+      notices: Object.keys(draftToSync).length > 0
+        ? ["已保留并迁移独立滑条草稿到新版，支持撤销与重启恢复。"]
         : [],
     };
   }
 
-  if (handoff?.status === "archived_conflict") {
+  if (handoff.status === "archived_conflict") {
     const notices: string[] = [];
-    const replayedKeys = Object.keys(dirtyParamPatch);
+    const replayedKeys = Object.keys(draftToSync);
     if (replayedKeys.length > 0) {
       const labels = replayedKeys.map(
         (key) => previousSpecs.find((item) => item.key === key)?.label ?? key,
       );
-      notices.push(`已保留未冲突的独立滑条草稿（${labels.join("、")}），试玩新版时会继续使用这些值。`);
+      notices.push(`已保留未冲突的独立滑条草稿（${labels.join("、")}）。`);
     }
-    const conflictItems = handoff.conflicts.map((conflict) =>
+    const conflictItems = handoff.conflicts.slice(0, 8).map((conflict) =>
       formatConflictLabel(conflict, previousSpecs),
     );
+    const extraConflicts = (handoff.conflictCount ?? handoff.conflicts.length) - conflictItems.length;
+    if (extraConflicts > 0) conflictItems.push(`另有 ${extraConflicts} 项`);
     const archiveRef = handoff.archivedJournalFile
-      ? `（归档快照：${handoff.archivedJournalFile}）`
+      ? `（归档快照：.pressmake/creator-session/${handoff.archivedJournalFile}）`
       : "";
-    if (conflictItems.length > 0) {
+    if (!archiveRef) {
+      notices.push("旧草稿与新版存在冲突，未能确认可恢复的归档快照。");
+    } else if (conflictItems.length > 0) {
       notices.push(
         `以下草稿与新版冲突，已归档保护而未覆盖新版${archiveRef}：${conflictItems.join("、")}。`,
       );
@@ -174,18 +184,13 @@ export function projectPostCommitDraftHandoff(input: {
       notices.push(`旧草稿与新版存在冲突，已归档保护而未覆盖新版${archiveRef}。`);
     }
     return {
-      draftToSync: { ...dirtyParamPatch },
+      draftToSync,
       unapplied: extractUnappliedParamConflicts(handoff.conflicts),
       notices,
     };
   }
 
-  const hasDirty = Object.keys(dirtyParamPatch).length > 0;
-  return {
-    draftToSync: { ...dirtyParamPatch },
-    unapplied: {},
-    notices: hasDirty ? ["已保留滑条草稿。试玩新版时会继续使用这些值。"] : [],
-  };
+  return { draftToSync: {}, unapplied: {}, notices: [] };
 }
 
 const audioTurnNoticeKey = (sessionId: string, kind: "sfx" | "music", operationId: string, outcome: string) =>
@@ -1505,7 +1510,9 @@ export function createTurnController(context: TurnControllerContext) {
             projectSessionId: snap.projectSessionId,
             error: message,
           });
-          shell.showToast("上下文自动整理失败，本轮将继续执行", 3000);
+          if (turnState.activeTurnToken === turnToken && shell.isCurrentWorkspaceRevision(snap) && !turnState.activeTurnCancelledLocally) {
+            shell.showToast("上下文自动整理失败，本轮将继续执行", 3000);
+          }
         }
         if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
         if (
@@ -1580,7 +1587,7 @@ export function createTurnController(context: TurnControllerContext) {
         if (!latest || latest.pointers.previewRev !== revision) return;
         const settledTimeline = captureTimelineSnapshot("done");
         if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latest)) {
-          context.stream.addNote("agent", `v${revision} 已保存，工作区等待同步。当前试玩与滑条草稿已保留。`, {
+          context.stream.addNote("agent", `v${revision} 已保存，工作区等待同步。恢复同步后可确认草稿状态。`, {
             ...settledTimeline,
             actionLabel: "重新打开并恢复同步",
             onAction: () => { if (shell.isCurrentWorkspaceRevision(latest)) void context.projects.openProjectByPath(latest.workspaceDir); },
@@ -1591,7 +1598,7 @@ export function createTurnController(context: TurnControllerContext) {
         const draftNotices: string[] = [];
         if (context.creatorSession?.isSupported()) {
           const syncedSession = await context.creatorSession.syncFromProject(latest);
-          if (projectState.snapshot?.projectSessionId !== origSessionId || projectState.projectSwitching) return;
+          if (!shell.isCurrentWorkspaceRevision(latest)) return;
           const projected = projectPostCommitDraftHandoff({
             revision,
             sessionSnapshot: syncedSession,
@@ -1605,16 +1612,10 @@ export function createTurnController(context: TurnControllerContext) {
           draftNotices.push(...projected.notices);
         } else {
           const draft = context.tuning.getDirtyPatch();
-          const unapplied = context.tuning.syncDraftFromSnapshot(draft);
-          stageState.aiRevisionDraft = { revision, unapplied };
-          if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
-          const incompatible = Object.entries(unapplied);
-          if (incompatible.length) {
-            const values = incompatible.map(([key, value]) => {
-              const spec = snap.config?.specs.find((item) => item.key === key);
-              return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
-            });
-            draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
+          context.tuning.syncDraftFromSnapshot();
+          stageState.aiRevisionDraft = { revision, unapplied: draft };
+          if (Object.keys(draft).length) {
+            draftNotices.push("当前编辑器无法验证草稿迁移。旧滑条值未应用到新版。");
           }
         }
         context.revisions.resetDiffComparison();

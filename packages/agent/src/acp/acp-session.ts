@@ -221,7 +221,8 @@ export function extractAcpPlanAndQuestionnaire(
     userPrompt: string;
     baseSourceRev?: string;
     baseRevision?: number;
-    onParseWarning?: (warning: { readonly block: "questionnaire" | "plan"; readonly reason: string }) => void;
+    agentId?: string;
+    attemptId?: string;
   },
 ): {
   plan?: ExecutionPlanProposal;
@@ -231,6 +232,17 @@ export function extractAcpPlanAndQuestionnaire(
   let questionnaire: TurnQuestionnaire | undefined;
   let plan: ExecutionPlanProposal | undefined;
   const warnings: string[] = [];
+  const warnMalformedBlock = (block: "questionnaire" | "plan", error: unknown) => {
+    // JSON and schema exceptions can quote the assistant's raw payload.
+    const reason = error instanceof SyntaxError ? "invalid_json" : "invalid_payload";
+    warnings.push(`Malformed <pressmake_${block}> fallback block ignored (${reason})`);
+    console.warn("[acp-session] Plan Mode fallback block parse warning", {
+      block,
+      reason,
+      ...(meta.agentId ? { agentId: meta.agentId } : {}),
+      ...(meta.attemptId ? { attemptId: meta.attemptId } : {}),
+    });
+  };
 
   const qMatch = /<pressmake_questionnaire>\s*([\s\S]*?)\s*<\/pressmake_questionnaire>/i.exec(text);
   if (qMatch?.[1]) {
@@ -246,10 +258,7 @@ export function extractAcpPlanAndQuestionnaire(
         createdAt: new Date().toISOString(),
       });
     } catch (err) {
-      const reason = truncateSingleLine(redactSecrets(err instanceof Error ? err.message : String(err), []), 300);
-      warnings.push(`Malformed <pressmake_questionnaire> fallback block ignored: ${reason}`);
-      meta.onParseWarning?.({ block: "questionnaire", reason });
-      console.warn("[acp-session] failed to parse <pressmake_questionnaire> fallback block", { reason });
+      warnMalformedBlock("questionnaire", err);
     }
   }
 
@@ -278,10 +287,7 @@ export function extractAcpPlanAndQuestionnaire(
         createdAt: new Date().toISOString(),
       });
     } catch (err) {
-      const reason = truncateSingleLine(redactSecrets(err instanceof Error ? err.message : String(err), []), 300);
-      warnings.push(`Malformed <pressmake_plan> fallback block ignored: ${reason}`);
-      meta.onParseWarning?.({ block: "plan", reason });
-      console.warn("[acp-session] failed to parse <pressmake_plan> fallback block", { reason });
+      warnMalformedBlock("plan", err);
     }
   }
 
@@ -1398,14 +1404,8 @@ export class AcpCodingSession implements CodingSession {
           userPrompt: request.userPrompt,
           ...(request.baseSourceRev ? { baseSourceRev: request.baseSourceRev } : {}),
           ...(request.baseRevision !== undefined ? { baseRevision: request.baseRevision } : {}),
-          onParseWarning: ({ block, reason }) => {
-            console.warn("[acp-session] Plan Mode fallback block parse warning", {
-              agentId: this.profile.id,
-              attemptId: request.attemptId,
-              block,
-              reason,
-            });
-          },
+          agentId: this.profile.id,
+          attemptId: request.attemptId,
         });
         if (extracted.questionnaire) {
           questionnaire = extracted.questionnaire;

@@ -11,6 +11,7 @@ import { CloudflarePagesDeployAdapter, DEFAULT_CLOUDFLARE_API_BASE, InMemorySecr
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
+import { CLOUD_SESSION_SECRET_KEY } from "./cloud-auth-manager.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { MAX_COVER_PNG_OUTPUT_BYTES, processProjectCoverPng } from "./diagnostics.js";
 import { MAX_MODEL3D_REFERENCE_IMAGE_BYTES, model3dRequestSchema, registerDesktopIpc } from "./ipc.js";
@@ -3011,7 +3012,13 @@ it("forwards live-growth studio events, turnToken media asset reads, and candida
   }
 });
 
-it("emits structured warning and explicit redaction-incomplete bundle metadata when Keychain/DPAPI secret lookup fails during exportDiagnosticsZip", async () => {
+it.each([
+  ["credential_list", "throws"],
+  ["provider_secret", "throws"],
+  ["provider_secret", "returns null"],
+  ["cloud_token", "throws"],
+  ["secure_storage", "unavailable"],
+] as const)("exports only redaction failure metadata when %s %s", async (source, mode) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pm-ipc-diag-redact-fail-"));
   const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
   const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
@@ -3019,17 +3026,24 @@ it("emits structured warning and explicit redaction-incomplete bundle metadata w
   const invoke = (channel: string, ...args: unknown[]) =>
     handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
 
-  const readableSecret = "sk-readable-secret-must-never-leak-987654";
+  const readableSecret = "readable-keychain-canary";
+  const lockedSecret = "123456.987654.654321"; // Can also pass a CLI version format check.
+  const storageError = new Error(`Secure store lookup failed for ${lockedSecret} and ${readableSecret}`);
   const secretStore = new InMemorySecretStore();
-  await secretStore.setSecret("openai", "sk-locked-keychain-value-123456");
+  await secretStore.setSecret("openai", lockedSecret);
   await secretStore.setSecret("anthropic", readableSecret);
+  if (source === "credential_list") vi.spyOn(secretStore, "listConfiguredProviders").mockRejectedValue(storageError);
+  if (source === "secure_storage") vi.spyOn(secretStore, "isEncryptionAvailable").mockReturnValue(false);
   const originalGetSecret = secretStore.getSecret.bind(secretStore);
   vi.spyOn(secretStore, "getSecret").mockImplementation(async (providerId: string) => {
-    if (providerId === "openai") {
-      throw new Error("Keychain item locked (errSecInteractionNotAllowed)");
+    if ((providerId === "openai" && source === "provider_secret") ||
+        (providerId === CLOUD_SESSION_SECRET_KEY && source === "cloud_token")) {
+      if (mode === "returns null") return null;
+      throw storageError;
     }
     return originalGetSecret(providerId);
   });
+  const probeCodex = vi.fn(async () => ({ found: true, compatible: true, signedIn: true, version: lockedSecret }));
 
   const controller = registerDesktopIpc({
     mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
@@ -3038,6 +3052,8 @@ it("emits structured warning and explicit redaction-incomplete bundle metadata w
       onEvent: () => () => {},
     } as unknown as StudioWorkerBridge,
     secretStore,
+    cloudSecretStore: secretStore,
+    aiRuntime: { probeCodex } as unknown as DesktopAiRuntime,
     managedProjectsRoot: root,
     isPackaged: true,
   });
@@ -3063,9 +3079,10 @@ it("emits structured warning and explicit redaction-incomplete bundle metadata w
     expect(res.redactionDegraded).toBe(true);
     expect(res.redactionWarningCount).toBe(1);
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("exportDiagnosticsZip: failed to load provider secret for redaction"),
-      expect.objectContaining({ providerId: "openai" }),
+      expect.stringContaining("exportDiagnosticsZip: redaction incomplete"),
+      { source },
     );
+    expect(probeCodex).not.toHaveBeenCalled();
 
     const entries = extractZipEntries(await readFile(picked.path));
     const diagText = entries.get("diagnostics.json")?.toString("utf8") ?? "";
@@ -3083,15 +3100,14 @@ it("emits structured warning and explicit redaction-incomplete bundle metadata w
     expect(diagObj.redaction).toMatchObject({
       complete: false,
       degraded: true,
-      unavailableSources: ["provider_secret"],
+      unavailableSources: [source],
       failedCredentialCount: 1,
     });
     expect(readmeText).toContain("WARNING: REDACTION INCOMPLETE");
-    // Ensure NO secret text leaked anywhere in the bundle or console warnings!
-    expect(diagText).not.toContain(readableSecret);
-    expect(diagText).not.toContain("sk-locked-keychain-value-123456");
-    expect(readmeText).not.toContain(readableSecret);
-    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(readableSecret);
+    expect(Object.keys(diagObj)).toEqual(["formatVersion", "redaction"]);
+    const emittedText = [diagText, readmeText, JSON.stringify(warnSpy.mock.calls)].join("\n");
+    expect(emittedText).not.toContain(readableSecret);
+    expect(emittedText).not.toContain(lockedSecret);
   } finally {
     showSaveDialogMock.mockReset();
     warnSpy.mockRestore();

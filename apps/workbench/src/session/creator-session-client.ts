@@ -177,6 +177,7 @@ export class CreatorSessionClient {
     if (next && this.snapshot && next.projectSessionId === this.snapshot.projectSessionId &&
         (next.projectSessionEpoch < this.snapshot.projectSessionEpoch ||
         (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return;
+    if (next?.projectSessionEpoch !== this.snapshot?.projectSessionEpoch) this.lastSyncedEntitySig = "";
     this.snapshot = next;
     for (const listener of this.listeners) {
       try {
@@ -240,7 +241,8 @@ export class CreatorSessionClient {
   getDirtyParamPatch(): Record<string, number | boolean> {
     const projectSnap = this.opts.getProjectSnapshot();
     const sessionSnap = this.snapshot;
-    if (!projectSnap?.config || !sessionSnap) return {};
+    if (!projectSnap?.config || !sessionSnap || sessionSnap.projectSessionId !== projectSnap.projectSessionId ||
+        sessionSnap.projectId !== projectSnap.project.projectId) return {};
     const patch: Record<string, number | boolean> = {};
     for (const [key, value] of Object.entries(sessionSnap.documentView.values)) {
       if (projectSnap.config.values[key] !== value) {
@@ -270,7 +272,7 @@ export class CreatorSessionClient {
       if (seq !== this.syncSeq || this.boundSessionId !== sessionId || !this.isCurrent(projectSnap)) return this.snapshot;
       this.lastSyncError = null;
       this.setSnapshot(next);
-      return next;
+      return this.snapshot;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn("[workbench] CreatorSessionClient.syncFromProject failed", {
@@ -339,7 +341,7 @@ export class CreatorSessionClient {
           ...(o.aliases ? { aliases: o.aliases } : {}),
         })),
       });
-      if (!this.isCurrent(projectSnap, epoch)) return this.snapshot;
+      if (!this.isCurrent(projectSnap, epoch) || next.projectSessionEpoch !== epoch) return this.snapshot;
       if (this.lastSyncError?.operation === "sync_stage_projection") {
         this.lastSyncError = null;
       }
@@ -469,16 +471,16 @@ export class CreatorSessionClient {
     readonly acks: StagePatchAck[];
   }> {
     const generation = this.opts.stage.getMountGeneration?.();
-    const replay = this.mutationChain.then(() => this.replayDraftStateToStageLocked(explicitProjectSnap, generation));
+    const project = explicitProjectSnap ?? this.opts.getProjectSnapshot();
+    const replay = this.mutationChain.then(() => this.replayDraftStateToStageLocked(project, generation));
     this.mutationChain = replay.catch(() => {});
     return replay.catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       console.warn("[workbench] CreatorSessionClient.replayDraftStateToStage failed", { error: message });
-      this.lastSyncError = {
-        operation: "replay_draft",
-        message,
-        recordedAt: new Date().toISOString(),
-      };
+      if (project && this.isCurrent(project) && this.opts.stage.getMountGeneration?.() === generation &&
+          this.lastSyncError?.operation !== "sync_project") {
+        this.lastSyncError = { operation: "replay_draft", message, recordedAt: new Date().toISOString() };
+      }
       return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
     });
   }
@@ -497,6 +499,10 @@ export class CreatorSessionClient {
     }
     const sessionSnap = this.snapshot;
     if (!sessionSnap || !this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+      return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
+    }
+    const dirtyParams = this.getDirtyParamPatch();
+    if (sessionSnap.postCommitHandoff?.status === "reopen_failed" && !this.hasDirtyDraft() && !Object.keys(dirtyParams).length) {
       return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
     }
 
@@ -534,7 +540,6 @@ export class CreatorSessionClient {
       acks.push(ack);
       return true;
     };
-    const dirtyParams = this.getDirtyParamPatch();
     if (Object.keys(dirtyParams).length) {
       allAcked = await replayPatch({ kind: "param" }, dirtyParams);
       replayedParams = Object.keys(dirtyParams).length;

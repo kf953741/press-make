@@ -4,9 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlaytestExecutor } from "@pressmake/core";
 import { PlaytestEvidenceSchema, type PlaytestEvidence } from "@pressmake/protocol";
+import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
 import { StudioHost } from "../host.js";
 import { createDeterministicStudioSession } from "../project-lifecycle.js";
 import { CreatorSession } from "./creator-session.js";
+import { getCreatorSessionStateOp, type HostCreatorSessionBridge } from "./host-session-ops.js";
 import { materializePhase1FixtureWorkspace } from "./phase1-fixtures.js";
 import {
   planPostCommitDraftHandoff,
@@ -492,6 +494,106 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
     );
   });
 
+  it("archives a slider when the AI changes its mirrored entity property without changing config.json", async () => {
+    const dir = await makeTempDir();
+    await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
+    const opts = { workspaceDir: dir, projectId: "mirror-conflict", projectSessionId: "sess", engineId: "three-3d" };
+    const prev = await CreatorSession.open({ ...opts, projectSessionEpoch: 1 });
+    const accepted = await prev.dispatchEditCommand({
+      operationId: "draft-camera-distance",
+      projectSessionEpoch: 1, expectedDocumentRevision: 0,
+      target: { kind: "param", key: "chaseDistance" }, patch: { chaseDistance: 7 }, source: "slider",
+    });
+    expect(accepted.result.status).toBe("accepted");
+    const docPath = path.join(dir, "src", "editable-document.json");
+    const editable = JSON.parse(await readFile(docPath, "utf8")) as ReturnType<CreatorSession["getBaseDocument"]>;
+    editable.entities.find((entity) => entity.entityId === "main-camera")!.props.chaseDistance = 8;
+    await writeFile(docPath, JSON.stringify(editable));
+
+    const handoff = await runPostCommitDraftHandoff({
+      ...opts, committedRevision: 2, commandKind: "edit", previousSession: prev,
+      allocateNextEpoch: () => 2, isStillActive: () => true,
+      openNextSession: (epoch, startFromCommittedSource) =>
+        CreatorSession.open({ ...opts, projectSessionEpoch: epoch, startFromCommittedSource }),
+    });
+    expect(handoff.handoff).toMatchObject({
+      status: "archived_conflict", replayedParamKeys: [],
+      conflicts: [expect.objectContaining({ kind: "entity_or_asset_draft", key: "chaseDistance", previousValue: 7 })],
+      archivedJournalFile: expect.any(String),
+    });
+    expect(handoff.nextSession?.getSnapshot().documentView.entities.find((entity) => entity.entityId === "main-camera")?.props.chaseDistance).toBe(8);
+    const reopened = await CreatorSession.open({ ...opts, projectSessionEpoch: 3 });
+    expect(reopened.getSnapshot().postCommitHandoff).toEqual(handoff.handoff);
+  });
+
+  it("isolates new undo steps from already-promoted history on a same-source commit", async () => {
+    const dir = await makeTempDir();
+    await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
+    const opts = { workspaceDir: dir, projectId: "same-source", projectSessionId: "sess", engineId: "three-3d" };
+    const prev = await CreatorSession.open({ ...opts, projectSessionEpoch: 1 });
+    const patchSpeed = (session: CreatorSession, value: number) => session.dispatchEditCommand({
+      operationId: `speed-${value}`, projectSessionEpoch: session.getEpoch(),
+      expectedDocumentRevision: session.getDocumentRevision(), target: { kind: "param", key: "topSpeed" },
+      patch: { topSpeed: value }, source: "slider", coalesceKey: "speed-slider",
+    });
+    expect((await patchSpeed(prev, 44)).result.status).toBe("accepted");
+    await writeFile(path.join(dir, "src/config.json"), JSON.stringify(prev.getConfigDraft()));
+    const committedSource = await computeTrackedSourceDigest(dir);
+    await prev.rebaseAfterPromotion(committedSource, prev.getDocumentRevision());
+    prev.close();
+    const previousSession = await CreatorSession.open({ ...opts, projectSessionEpoch: 2 });
+    const edit = await patchSpeed(previousSession, 48);
+    expect(edit.result.status).toBe("accepted");
+    expect(edit.snapshot.undoCount).toBe(2);
+
+    const handoff = await runPostCommitDraftHandoff({
+      ...opts, committedRevision: 3, newBaseRev: committedSource, commandKind: "edit", previousSession,
+      allocateNextEpoch: () => 3, isStillActive: () => true,
+      openNextSession: (epoch, startFromCommittedSource) =>
+        CreatorSession.open({ ...opts, projectSessionEpoch: epoch, startFromCommittedSource }),
+    });
+    expect(handoff.handoff).toMatchObject({ status: "replayed", replayedStepCount: 1 });
+    const reopened = await CreatorSession.open({ ...opts, projectSessionEpoch: 4 });
+    expect(reopened.getSnapshot()).toMatchObject({ undoCount: 1, documentView: { values: { topSpeed: 48 } } });
+    expect((await reopened.undo()).snapshot.documentView.values.topSpeed).toBe(44);
+  });
+
+  it("keeps a large conflict archive recoverable while replaying an independent parameter", async () => {
+    const dir = await makeTempDir();
+    await mkdir(path.join(dir, "src"));
+    const keys = [...Array.from({ length: 70 }, (_, i) => `removed-${i}`), "keep"];
+    const config = {
+      schemaVersion: 1,
+      specs: keys.map((key) => ({ key, label: key, type: "boolean", defaultValue: false, category: "feel" })),
+      values: Object.fromEntries(keys.map((key) => [key, false])),
+    };
+    const configPath = path.join(dir, "src", "config.json");
+    await writeFile(configPath, JSON.stringify(config));
+    const opts = { workspaceDir: dir, projectId: "many-conflicts", projectSessionId: "sess", engineId: "three-3d" };
+    const previousSession = await CreatorSession.open({ ...opts, projectSessionEpoch: 1 });
+    for (let offset = 0; offset < keys.length; offset += 32) {
+      const edit = await previousSession.dispatchEditCommand({
+        operationId: `edit-${offset}`, projectSessionEpoch: 1,
+        expectedDocumentRevision: previousSession.getDocumentRevision(), target: { kind: "param" },
+        patch: Object.fromEntries(keys.slice(offset, offset + 32).map((key) => [key, true])), source: "chat",
+      });
+      expect(edit.result.status).toBe("accepted");
+    }
+    await writeFile(configPath, JSON.stringify({ ...config, specs: config.specs.slice(-1), values: { keep: false } }));
+
+    const handoff = await runPostCommitDraftHandoff({
+      ...opts, committedRevision: 2, commandKind: "edit", previousSession,
+      allocateNextEpoch: () => 2, isStillActive: () => true,
+      openNextSession: (epoch, startFromCommittedSource) =>
+        CreatorSession.open({ ...opts, projectSessionEpoch: epoch, startFromCommittedSource }),
+    });
+    expect(handoff.handoff).toMatchObject({ status: "archived_conflict", conflictCount: 70, replayedParamKeys: ["keep"] });
+    expect(handoff.handoff?.conflicts).toHaveLength(64);
+    expect(handoff.nextSession?.getSnapshot()).toMatchObject({ undoCount: 1, documentView: { values: { keep: true } } });
+    const archived = JSON.parse(await readFile(path.join(previousSession.getSessionDir(), handoff.handoff!.archivedJournalFile!), "utf8"));
+    expect(Object.keys(archived.documentView.values)).toHaveLength(71);
+  });
+
   it("edge case: late callback during close aborts cleanly and closes late-opened session", async () => {
     const dir = await makeTempDir("pm-handoff-late-close-");
     await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
@@ -695,6 +797,79 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
     });
   });
 
+  it("keeps the old journal recoverable when a derived draft file blocks replay persistence", async () => {
+    const dir = await makeTempDir();
+    await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
+    const opts = { workspaceDir: dir, projectId: "recoverable-write-failure", projectSessionId: "sess", engineId: "three-3d" };
+    const previousSession = await CreatorSession.open({ ...opts, projectSessionEpoch: 1 });
+    expect((await previousSession.dispatchEditCommand({
+      operationId: "speed", projectSessionEpoch: 1, expectedDocumentRevision: 0,
+      target: { kind: "param", key: "topSpeed" }, patch: { topSpeed: 46 }, source: "slider",
+    })).result.status).toBe("accepted");
+    const sessionDir = previousSession.getSessionDir();
+    const derivedFile = path.join(sessionDir, "config.draft.json");
+    await writeFile(path.join(dir, "src", "change.ts"), "export const change = true;\n");
+    const warning = vi.fn();
+    const result = await runPostCommitDraftHandoff({
+      ...opts, committedRevision: 2, commandKind: "edit", previousSession,
+      allocateNextEpoch: () => 2, isStillActive: () => true, onWarning: warning,
+      openNextSession: async (epoch, startFromCommittedSource) => {
+        const next = await CreatorSession.open({ ...opts, projectSessionEpoch: epoch, startFromCommittedSource });
+        await rm(derivedFile);
+        await mkdir(derivedFile);
+        return next;
+      },
+    });
+
+    expect(result.handoff).toMatchObject({ status: "reopen_failed", replayedParamKeys: [], archivedJournalFile: expect.any(String) });
+    expect(result.nextSession?.getSnapshot()).toMatchObject({ dirty: false, undoCount: 0, documentView: { values: { topSpeed: 38 } } });
+    const originalJournal = await readFile(path.join(sessionDir, "journal.json"), "utf8");
+    const archive = await readFile(path.join(sessionDir, result.handoff!.archivedJournalFile!), "utf8");
+    expect(JSON.parse(archive)).toEqual(JSON.parse(originalJournal));
+    expect(JSON.parse(archive).documentView.values.topSpeed).toBe(46);
+    expect(warning).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ phase: "draft journal persistence" }));
+    await rm(derivedFile, { recursive: true });
+    const restarted = await CreatorSession.open({ ...opts, projectSessionEpoch: 3 });
+    expect(restarted.getSnapshot()).toMatchObject({
+      documentView: { values: { topSpeed: 38 } },
+      postCommitHandoff: { status: "archived_conflict", archivedJournalFile: expect.any(String) },
+    });
+  });
+
+  it("rechecks the project write guard after a queued stage projection reaches the session queue", async () => {
+    const dir = await makeTempDir();
+    await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
+    const opts = { workspaceDir: dir, projectId: "queued-sync", projectSessionId: crypto.randomUUID(), engineId: "three-3d" };
+    const session = await CreatorSession.open({ ...opts, projectSessionEpoch: 1 });
+    let busy = false;
+    const leaseWrite = vi.fn((_context, task: () => Promise<unknown>) => task());
+    const bridge = {
+      requireProject: () => ({}),
+      assertNotClosing: vi.fn(),
+      assertMatchingProjectId: vi.fn(),
+      assertWritable: () => { if (busy) throw new Error("read-only"); },
+      requireCreatorSession: () => session,
+      runCheckpoint: leaseWrite,
+    } as unknown as HostCreatorSessionBridge;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const earlier = session.captureForPromotion(() => barrier);
+    const req = {
+      projectId: opts.projectId, projectSessionId: opts.projectSessionId, projectSessionEpoch: 1,
+      syncEntities: [{ objectId: "stage-entity", label: "Stage entity", kind: "prop" }],
+    };
+    const pending = getCreatorSessionStateOp(bridge, req);
+    busy = true;
+    release();
+    await Promise.all([earlier, expect(pending).rejects.toThrow("read-only")]);
+    expect(leaseWrite).not.toHaveBeenCalled();
+
+    busy = false;
+    const synced = await getCreatorSessionStateOp(bridge, req);
+    expect(synced.documentView.entities.some((entity) => entity.entityId === "stage-entity")).toBe(true);
+    expect(leaseWrite).toHaveBeenCalledTimes(1);
+  });
+
   it("enforces writable guard on getCreatorSessionState(syncEntities) while allowing pure reads", async () => {
     const root = await makeTempDir("pm-handoff-sync-guard-");
     const projectDir = path.join(root, "sync-guard");
@@ -875,6 +1050,17 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           },
         }),
       ).rejects.toThrow(/unavailable after commit/i);
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(reopened.pointers.previewRev).toBe(2);
+      expect(await host.getCreatorSessionState({ projectId, projectSessionId: reopened.projectSessionId })).toMatchObject({
+        postCommitHandoff: { status: "reopen_failed", committedRevision: 2 },
+      });
+      const reopenedPreview = await host.startPreview({
+        projectId, projectSessionId: reopened.projectSessionId, revision: 2,
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
+      expect((await fetch(reopenedPreview.baseUrl)).status).toBe(200);
     } finally {
       warnSpy.mockRestore();
       await host.closeProject();

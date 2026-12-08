@@ -100,11 +100,9 @@ import {
   InMemorySecretStore,
   S3R2DeployAdapter,
   assertStrictHttpsUrl,
-  buildDeterministicZip,
   computeOnboardingCapabilities,
   criticalPublishAssetPaths,
   defaultSkeletonForEngine,
-  extractZipEntries,
   getExportTargetProfile,
   inferEngineIdForSkeleton,
   normalizeEnginePluginState,
@@ -197,11 +195,14 @@ import type { GameServicesBroker, GameServicesProjectGrant } from "./game-servic
 import { checkForAppUpdates } from "./release-check.js";
 import {
   buildRedactedDiagnosticsZip,
+  buildRedactionIncompleteDiagnosticsZip,
   processProjectCoverPng,
+  type DiagnosticsRedactionFailure,
   verifyAndDecodeStageClipWebm,
   writeFileAtomicBytes,
   writeProjectCoverAtomic,
 } from "./diagnostics.js";
+import { CLOUD_SESSION_SECRET_KEY } from "./cloud-auth-manager.js";
 import type { DesktopGodotService } from "./godot-service.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import { registerCloudPublishIpc } from "./cloud-publish-ipc.js";
@@ -2202,100 +2203,97 @@ export function registerDesktopIpc(params: {
     const req = ExportDiagnosticsZipRequestSchema.parse(rawReq);
     const realPath = await consumeDiagnosticsExportPath(req.outZipPath);
     const knownSecrets: string[] = [];
-    const redactionFailures: Array<{
-      readonly source: "credential_list" | "provider_secret" | "cloud_token";
-      readonly reason: string;
-    }> = [];
+    const redactionFailures: DiagnosticsRedactionFailure[] = [];
+    const recordRedactionFailure = (source: DiagnosticsRedactionFailure) => {
+      redactionFailures.push(source);
+      // Secure storage errors can contain credentials that are unavailable for redaction.
+      console.warn("[desktop-ipc] exportDiagnosticsZip: redaction incomplete", { source });
+    };
+    const writeBundle = async ({ zipBuffer, fileCount }: { zipBuffer: Buffer; fileCount: number }) => ({
+      ok: true as const,
+      outZipPath: await writeFileAtomicBytes(
+        realPath,
+        zipBuffer,
+        params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : undefined,
+      ),
+      fileCount,
+      zipBytes: zipBuffer.byteLength,
+    });
 
-    let configuredProviders: string[] = [];
+    let encryptionAvailable: boolean;
     try {
-      configuredProviders = await listAiCredentialIds();
-    } catch (err) {
-      const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
-      redactionFailures.push({ source: "credential_list", reason });
-      console.warn("[desktop-ipc] exportDiagnosticsZip: failed to list configured credentials for redaction", {
-        reason,
-      });
+      encryptionAvailable = await params.secretStore.isEncryptionAvailable();
+    } catch {
+      encryptionAvailable = false;
     }
-
-    for (const providerId of configuredProviders) {
+    let credentialIds: string[] = [];
+    const sharedCloudStore = params.cloudSecretStore === params.secretStore;
+    if (!encryptionAvailable) {
+      recordRedactionFailure("secure_storage");
+    } else {
       try {
-        const secret = await params.secretStore.getSecret(providerId);
-        if (secret) knownSecrets.push(secret);
-      } catch (err) {
-        const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
-        redactionFailures.push({ source: "provider_secret", reason });
-        console.warn("[desktop-ipc] exportDiagnosticsZip: failed to load provider secret for redaction", {
-          providerId,
-          reason,
-        });
+        credentialIds = await params.secretStore.listConfiguredProviders();
+      } catch {
+        recordRedactionFailure("credential_list");
+      }
+      for (const id of credentialIds) {
+        if (sharedCloudStore && id === CLOUD_SESSION_SECRET_KEY) continue;
+        try {
+          const secret = await params.secretStore.getSecret(id);
+          if (secret?.trim()) knownSecrets.push(secret);
+          else recordRedactionFailure("provider_secret");
+        } catch {
+          recordRedactionFailure("provider_secret");
+        }
+      }
+      try {
+        const cloudToken = await cloudIpc.getActiveTokenForRedaction();
+        if (cloudToken) knownSecrets.push(cloudToken);
+        else if (sharedCloudStore && credentialIds.includes(CLOUD_SESSION_SECRET_KEY)) recordRedactionFailure("cloud_token");
+      } catch {
+        recordRedactionFailure("cloud_token");
       }
     }
-
-    try {
-      const cloudToken = await cloudIpc.getActiveTokenForRedaction();
-      if (cloudToken) knownSecrets.push(cloudToken);
-    } catch (err) {
-      const reason = redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets);
-      redactionFailures.push({ source: "cloud_token", reason });
-      console.warn("[desktop-ipc] exportDiagnosticsZip: failed to load active cloud token for redaction", {
-        reason,
-      });
+    if (redactionFailures.length) {
+      return {
+        ...await writeBundle(buildRedactionIncompleteDiagnosticsZip(redactionFailures)),
+        redactionDegraded: true as const,
+        redactionWarningCount: redactionFailures.length,
+      };
     }
 
+    const probeFailed = (probe: string) => {
+      console.warn("[desktop-ipc] exportDiagnosticsZip: diagnostic probe failed", { probe });
+      return null;
+    };
     const settings = params.aiRuntime
-      ? await params.aiRuntime.getSettings().catch((err: unknown) => {
-          console.warn("[desktop-ipc] exportDiagnosticsZip: failed to read AI settings; using defaults", {
-            error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
-          });
-          return AiSettingsSchema.parse({});
-        })
+      ? await params.aiRuntime.getSettings().catch(() => probeFailed("ai_settings")) ?? AiSettingsSchema.parse({})
       : AiSettingsSchema.parse({});
     const codexRaw =
       params.aiRuntime && typeof params.aiRuntime.probeCodex === "function"
-        ? await params.aiRuntime.probeCodex().catch((err: unknown) => {
-            console.warn("[desktop-ipc] exportDiagnosticsZip: probeCodex failed", {
-              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
-            });
-            return null;
-          })
+        ? await params.aiRuntime.probeCodex().catch(() => probeFailed("codex"))
         : null;
     const claudeRaw =
       params.aiRuntime && typeof params.aiRuntime.probeClaudeCode === "function"
-        ? await params.aiRuntime.probeClaudeCode().catch((err: unknown) => {
-            console.warn("[desktop-ipc] exportDiagnosticsZip: probeClaudeCode failed", {
-              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
-            });
-            return null;
-          })
+        ? await params.aiRuntime.probeClaudeCode().catch(() => probeFailed("claude_code"))
         : null;
     const antigravityRaw =
       params.aiRuntime && typeof params.aiRuntime.probeAcpAgent === "function"
-        ? await params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch((err: unknown) => {
-            console.warn("[desktop-ipc] exportDiagnosticsZip: probeAcpAgent(antigravity) failed", {
-              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
-            });
-            return null;
-          })
+        ? await params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch(() => probeFailed("antigravity"))
         : null;
     const godotRaw =
       params.godotService && typeof params.godotService.probeStatus === "function"
-        ? await params.godotService.probeStatus().catch((err: unknown) => {
-            console.warn("[desktop-ipc] exportDiagnosticsZip: godotService.probeStatus failed", {
-              error: redactSecrets(err instanceof Error ? err.message : String(err), knownSecrets),
-            });
-            return null;
-          })
+        ? await params.godotService.probeStatus().catch(() => probeFailed("godot"))
         : null;
     const cur = activeProject;
-    const built = buildRedactedDiagnosticsZip({
+    return writeBundle(buildRedactedDiagnosticsZip({
       appVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.1.0",
       isPackaged: params.isPackaged,
       electronVersion: process.versions.electron || "unknown",
       chromiumVersion: process.versions.chrome || "unknown",
-      encryptionAvailable: await params.secretStore.isEncryptionAvailable(),
+      encryptionAvailable,
       activeEngine: settings.activeEngine,
-      configuredProviderIds: configuredProviders,
+      configuredProviderIds: credentialIds,
       customProviderCount: settings.customProviders?.length ?? 0,
       imageDefaultConfigured: Boolean(settings.mediaDefaults?.image),
       speechDefaultConfigured: Boolean(settings.mediaDefaults?.speech),
@@ -2341,57 +2339,7 @@ export function registerDesktopIpc(params: {
           }
         : null,
       knownSecrets,
-    });
-
-    let zipBuffer = built.zipBuffer;
-    let fileCount = built.fileCount;
-    if (redactionFailures.length > 0) {
-      const entries = extractZipEntries(zipBuffer);
-      const rawDiag = entries.get("diagnostics.json")?.toString("utf8");
-      const rawReadme = entries.get("README.txt")?.toString("utf8") ?? "";
-      const unavailableSources = [...new Set(redactionFailures.map((entry) => entry.source))];
-      if (rawDiag) {
-        const parsedDiag = JSON.parse(rawDiag) as Record<string, unknown>;
-        parsedDiag.redaction = {
-          complete: false,
-          degraded: true,
-          unavailableSources,
-          failedCredentialCount: redactionFailures.length,
-          notice:
-            "One or more credentials or tokens could not be loaded from secure storage during export; secret redaction coverage may be incomplete.",
-        };
-        entries.set("diagnostics.json", Buffer.from(`${JSON.stringify(parsedDiag, null, 2)}\n`, "utf8"));
-      }
-      const warningBanner = [
-        "",
-        "WARNING: REDACTION INCOMPLETE",
-        `Could not read ${redactionFailures.length} credential/token source(s) (${unavailableSources.join(", ")}) from OS secure storage during diagnostics export.`,
-        "No secret values were written intentionally, but redaction coverage for unreadable credentials could not be verified. Review before sharing.",
-        "",
-      ].join("\n");
-      entries.set("README.txt", Buffer.from(`${rawReadme.trimEnd()}\n${warningBanner}`, "utf8"));
-      const rebuiltEntries = [...entries.entries()].map(([entryPath, data]) => ({ path: entryPath, data }));
-      zipBuffer = buildDeterministicZip(rebuiltEntries);
-      fileCount = rebuiltEntries.length;
-    }
-
-    const written = await writeFileAtomicBytes(
-      realPath,
-      zipBuffer,
-      params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : undefined,
-    );
-    return {
-      ok: true as const,
-      outZipPath: written,
-      fileCount,
-      zipBytes: zipBuffer.byteLength,
-      ...(redactionFailures.length > 0
-        ? {
-            redactionDegraded: true as const,
-            redactionWarningCount: redactionFailures.length,
-          }
-        : {}),
-    };
+    }));
   });
 
   handle(IPC_CHANNELS.duplicateProject, (_ev, rawReq) =>

@@ -1770,19 +1770,20 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
 
   it("emits structured warnings instead of silently dropping malformed <pressmake_questionnaire> and <pressmake_plan> blocks", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const callbacks: Array<{ block: "questionnaire" | "plan"; reason: string }> = [];
+    const canary = "unavailable-secret-canary";
     try {
       const extracted = extractAcpPlanAndQuestionnaire(
         [
           "Let's clarify and plan:",
-          "<pressmake_questionnaire>{ invalid json here }</pressmake_questionnaire>",
+          `<pressmake_questionnaire>${canary}</pressmake_questionnaire>`,
           "<pressmake_plan>{\"title\":\"Missing steps\"}</pressmake_plan>",
         ].join("\n"),
         {
           userPrompt: "Build a coastal racer",
           baseSourceRev: "a".repeat(64),
           baseRevision: 1,
-          onParseWarning: (w) => callbacks.push(w),
+          agentId: "antigravity",
+          attemptId: "test-attempt",
         },
       );
 
@@ -1791,8 +1792,12 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
       expect(extracted.warnings).toHaveLength(2);
       expect(extracted.warnings?.[0]).toContain("<pressmake_questionnaire>");
       expect(extracted.warnings?.[1]).toContain("<pressmake_plan>");
-      expect(callbacks.map((c) => c.block)).toEqual(["questionnaire", "plan"]);
       expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy.mock.calls.map(([, details]) => details)).toEqual([
+        { block: "questionnaire", reason: "invalid_json", agentId: "antigravity", attemptId: "test-attempt" },
+        { block: "plan", reason: "invalid_payload", agentId: "antigravity", attemptId: "test-attempt" },
+      ]);
+      expect(JSON.stringify([extracted.warnings, warnSpy.mock.calls])).not.toContain(canary);
     } finally {
       warnSpy.mockRestore();
     }

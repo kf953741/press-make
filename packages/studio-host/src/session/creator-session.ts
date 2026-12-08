@@ -72,6 +72,7 @@ export interface CapturedCreatorDraftState {
   readonly baseDocument: EditableDocumentView;
   readonly documentView: EditableDocumentView;
   readonly documentRevision: number;
+  readonly sealedDocumentRevision: number;
   readonly dirty: boolean;
   readonly undoStack: readonly CreatorSessionDraftStep[];
   readonly redoStack: readonly CreatorSessionDraftStep[];
@@ -228,6 +229,7 @@ interface PersistedCreatorSessionJournal {
   readonly projectId: string;
   readonly baseSourceRev?: string;
   readonly documentRevision: number;
+  readonly sealedDocumentRevision?: number;
   readonly activeRuntimeRevision: number;
   readonly lastStageAckRevision: number;
   readonly dirty: boolean;
@@ -281,6 +283,9 @@ export interface RuntimeProjectedEntityInput {
 }
 
 export interface CreatorSessionOpenOptions {
+  readonly acquireArchiveLease?: () => () => void;
+  readonly startFromCommittedSource?: boolean;
+  readonly expectedSourceRev?: string;
   readonly workspaceDir: string;
   readonly projectId: string;
   readonly projectSessionId?: string;
@@ -328,7 +333,7 @@ export interface CreateCheckpointOptions {
   }) => Promise<{ readonly sourceRev?: string; readonly committedRevision: number | null }>;
 }
 
-function snapToGrid(value: number, min?: number, max?: number, step?: number): number {
+export function snapToGrid(value: number, min?: number, max?: number, step?: number): number {
   let clamped = value;
   if (typeof min === "number" && Number.isFinite(min)) clamped = Math.max(min, clamped);
   if (typeof max === "number" && Number.isFinite(max)) clamped = Math.min(max, clamped);
@@ -439,6 +444,12 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   }
 }
 
+export async function archiveCreatorDraftJournal(sessionDir: string, journal: unknown): Promise<string> {
+  const file = `journal-before-source-change-${randomUUID()}.json`;
+  await atomicWriteJson(path.join(sessionDir, file), journal);
+  return file;
+}
+
 async function tryReadJson<T>(filePath: string): Promise<T | null> {
   try {
     const raw = await readFile(filePath, "utf8");
@@ -484,6 +495,7 @@ export class CreatorSession {
   private readonly baseDocument: EditableDocumentView;
   private documentView: EditableDocumentView;
   private documentRevision: number;
+  private sealedDocumentRevision: number;
   private activeRuntimeRevision: number;
   private lastStageAckRevision: number;
   private dirty: boolean;
@@ -504,6 +516,7 @@ export class CreatorSession {
     return { documentView: structuredClone(this.documentView), documentRevision: this.documentRevision,
         activeRuntimeRevision: this.activeRuntimeRevision, lastStageAckRevision: this.lastStageAckRevision,
         dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseSourceRev: this.baseSourceRev,
+        sealedDocumentRevision: this.sealedDocumentRevision,
         baseConfig: structuredClone(this.baseConfig),
         undoStack: structuredClone(this.undoStack), redoStack: structuredClone(this.redoStack),
         entityPatchOverlay: structuredClone(this.entityPatchOverlay),
@@ -543,6 +556,7 @@ export class CreatorSession {
     baseDocument: EditableDocumentView;
     documentView: EditableDocumentView;
     documentRevision: number;
+    sealedDocumentRevision?: number;
     activeRuntimeRevision: number;
     lastStageAckRevision: number;
     dirty: boolean;
@@ -568,6 +582,7 @@ export class CreatorSession {
     this.baseDocument = cloneDocumentView(params.baseDocument);
     this.documentView = cloneDocumentView(params.documentView);
     this.documentRevision = params.documentRevision;
+    this.sealedDocumentRevision = params.sealedDocumentRevision ?? 0;
     this.activeRuntimeRevision = params.activeRuntimeRevision;
     this.lastStageAckRevision = params.lastStageAckRevision;
     this.dirty = params.dirty;
@@ -585,6 +600,9 @@ export class CreatorSession {
 
   static async open(options: CreatorSessionOpenOptions): Promise<CreatorSession> {
     const baseSourceRev = await computeTrackedSourceDigest(options.workspaceDir);
+    if (options.expectedSourceRev && options.expectedSourceRev !== baseSourceRev) {
+      throw new Error("Workspace source changed after the committed revision");
+    }
     const rawConfig = await tryReadJson<unknown>(path.join(options.workspaceDir, "src", "config.json"));
     const parsedConfig = rawConfig
       ? GameConfigSchema.parse(rawConfig)
@@ -692,13 +710,26 @@ export class CreatorSession {
     const journalPath = path.join(options.workspaceDir, SESSION_SUBDIR, JOURNAL_FILE);
     const persisted = await tryReadJson<PersistedCreatorSessionJournal>(journalPath);
     if (
-      persisted &&
+      !options.startFromCommittedSource && persisted &&
       persisted.schemaVersion === 1 &&
       persisted.projectId === options.projectId &&
       persisted.baseSourceRev === baseSourceRev
     ) {
       const parsedView = EditableDocumentViewSchema.safeParse(persisted.documentView);
       if (parsedView.success) {
+        const handoff = CreatorSessionPostCommitHandoffSchema.safeParse(persisted.postCommitHandoff);
+        let sealedDocumentRevision = persisted.sealedDocumentRevision ?? 0;
+        if (persisted.sealedDocumentRevision === undefined) {
+          try {
+            const checkpoints = await tryReadJson<CreatorCheckpointRecord[]>(path.join(path.dirname(journalPath), CHECKPOINTS_FILE));
+            sealedDocumentRevision = checkpoints?.findLast((record) => record.projectId === options.projectId &&
+              record.sourceRev === baseSourceRev && record.committedRevision !== null)?.documentRevision ?? 0;
+          } catch (error) {
+            console.warn("[studio-host] failed to read legacy creator checkpoint history", { projectId: options.projectId, error });
+            // Without the source frontier, do not treat legacy history as pending edits.
+            sealedDocumentRevision = persisted.documentRevision;
+          }
+        }
         const restoredView = parsedView.data;
         // Ensure latest asset slots, declared entities, and art recipe stay coherent while preserving draft edits
         const restoredEntities =
@@ -730,6 +761,7 @@ export class CreatorSession {
           baseDocument: defaultDoc,
           documentView: mergedView,
           documentRevision: Math.max(0, persisted.documentRevision),
+          sealedDocumentRevision,
           // A new epoch has no attached runtime. Historical ACKs cannot certify a new stage instance.
           activeRuntimeRevision: 0,
           lastStageAckRevision: 0,
@@ -743,12 +775,7 @@ export class CreatorSession {
             persisted.entityPatchOverlay && typeof persisted.entityPatchOverlay === "object"
               ? persisted.entityPatchOverlay
               : {},
-          ...(persisted.postCommitHandoff
-            ? (() => {
-                const parsedHandoff = CreatorSessionPostCommitHandoffSchema.safeParse(persisted.postCommitHandoff);
-                return parsedHandoff.success ? { postCommitHandoff: parsedHandoff.data } : {};
-              })()
-            : {}),
+          ...(handoff.success ? { postCommitHandoff: handoff.data } : {}),
           ...(options.assetAdoptionVerifier ? { assetAdoptionVerifier: options.assetAdoptionVerifier } : {}),
         });
       }
@@ -757,11 +784,22 @@ export class CreatorSession {
     let archivedJournalFile: string | null = null;
     let initialHandoff: CreatorSessionPostCommitHandoff | null = null;
     if (persisted) {
-      // Preserve old drafts for recovery when a legacy turn/rollback changes their baseline.
-      archivedJournalFile = `journal-before-source-change-${randomUUID()}.json`;
-      await rename(journalPath, path.join(path.dirname(journalPath), archivedJournalFile));
+      if (options.acquireArchiveLease) {
+        // Re-read the source and journal under the lease before archiving the old draft.
+        const { acquireArchiveLease, ...lockedOptions } = options;
+        const release = acquireArchiveLease();
+        try {
+          return await CreatorSession.open(lockedOptions);
+        } finally {
+          release();
+        }
+      }
+      // Keep the old journal in place until the new journal is durable. If close or
+      // a failed write interrupts the handoff, startup can still discover the draft.
+      archivedJournalFile = await archiveCreatorDraftJournal(path.dirname(journalPath), persisted);
       const hadPersistedDraft =
         Boolean(persisted.dirty) ||
+        (persisted.sealedDocumentRevision !== undefined && persisted.documentRevision > persisted.sealedDocumentRevision) ||
         (persisted.entityPatchOverlay &&
           typeof persisted.entityPatchOverlay === "object" &&
           Object.values(persisted.entityPatchOverlay).some(
@@ -771,14 +809,14 @@ export class CreatorSession {
         initialHandoff = CreatorSessionPostCommitHandoffSchema.parse({
           status: "archived_conflict",
           ...(typeof persisted.baseSourceRev === "string" && persisted.baseSourceRev.trim()
-            ? { oldBaseRev: persisted.baseSourceRev.trim() }
+            ? { oldBaseRev: persisted.baseSourceRev.trim().slice(0, 128) }
             : {}),
           newBaseRev: baseSourceRev,
           replayedParamKeys: [],
           replayedStepCount: 0,
           conflicts: [],
           archivedJournalFile,
-          reason: "Previous draft journal baseline differed from workspace source and was archived for recovery",
+          reason: "Previous draft journal was archived when opening the committed workspace source",
           recordedAt: new Date().toISOString(),
         });
       }
@@ -805,6 +843,20 @@ export class CreatorSession {
       ...(archivedJournalFile ? { archivedJournalFile } : {}),
       ...(options.assetAdoptionVerifier ? { assetAdoptionVerifier: options.assetAdoptionVerifier } : {}),
     });
+    if (archivedJournalFile && !options.startFromCommittedSource) {
+      try {
+        await session.persistAtomic();
+      } catch (error) {
+        console.warn("[studio-host] failed to persist creator journal after startup archive", { projectId: options.projectId, error });
+        if (initialHandoff) {
+          await session.setPostCommitHandoff({
+            ...initialHandoff,
+            status: "reopen_failed",
+            reason: "Previous draft was archived, but the new session journal could not be saved",
+          });
+        }
+      }
+    }
     return session;
   }
 
@@ -867,6 +919,7 @@ export class CreatorSession {
         baseDocument: cloneDocumentView(this.baseDocument),
         documentView: cloneDocumentView(this.documentView),
         documentRevision: this.documentRevision,
+        sealedDocumentRevision: this.sealedDocumentRevision,
         dirty: this.dirty,
         undoStack: structuredClone(this.undoStack),
         redoStack: structuredClone(this.redoStack),
@@ -975,6 +1028,7 @@ export class CreatorSession {
       const actualSourceRev = await computeTrackedSourceDigest(this.workspaceDir);
       if (actualSourceRev !== sourceRev) throw new Error("Promoted workspace does not match its sealed source");
       this.baseSourceRev = sourceRev;
+      this.sealedDocumentRevision = documentRevision;
       this.dirty = this.documentRevision !== documentRevision;
       if (!this.dirty) this.entityPatchOverlay = {};
       await this.persistAtomic();
@@ -1013,20 +1067,22 @@ export class CreatorSession {
   syncRuntimeEntities(
     entities: readonly RuntimeProjectedEntityInput[],
     projectSessionEpoch = this.projectSessionEpoch,
-    beforePersist?: () => void,
+    runWrite?: (task: () => Promise<CreatorSessionSnapshot>) => Promise<CreatorSessionSnapshot>,
   ): Promise<CreatorSessionSnapshot> {
-    return this.serialize(() => this.syncRuntimeEntitiesLocked(entities, projectSessionEpoch, beforePersist));
+    return this.serialize(async () => {
+      if (this.closed || projectSessionEpoch !== this.projectSessionEpoch) return this.getSnapshot();
+      const task = () => this.syncRuntimeEntitiesLocked(entities, projectSessionEpoch);
+      return runWrite ? runWrite(task) : task();
+    });
   }
 
   private async syncRuntimeEntitiesLocked(
     entities: readonly RuntimeProjectedEntityInput[],
     projectSessionEpoch = this.projectSessionEpoch,
-    beforePersist?: () => void,
   ): Promise<CreatorSessionSnapshot> {
     if (this.closed || projectSessionEpoch !== this.projectSessionEpoch) {
       return this.getSnapshot();
     }
-    beforePersist?.();
     const existingById = new Map(this.documentView.entities.map((e) => [e.entityId, e]));
     let changed = false;
 
@@ -1067,8 +1123,10 @@ export class CreatorSession {
             ? { aliases: [...existing.aliases] }
             : {}),
       });
-      existingById.set(entityId, binding);
-      changed = true;
+      if (canonicalJson(existing ?? null) !== canonicalJson(binding)) {
+        existingById.set(entityId, binding);
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -1763,6 +1821,7 @@ export class CreatorSession {
       if (
         cmd.coalesceKey &&
         top &&
+        top.inverseCommand.expectedDocumentRevision > this.sealedDocumentRevision &&
         top.coalesceKey === cmd.coalesceKey &&
         top.targetKey === targetKey
       ) {
@@ -1959,7 +2018,7 @@ export class CreatorSession {
       this.redoStack.push(entry);
       return { ...outcome, snapshot: this.getSnapshot() };
     }
-    this.undoStack.push(entry);
+    this.undoStack.push({ ...entry, inverseCommand: outcome.result.inverseCommand ?? entry.inverseCommand });
     await this.persistAtomic();
     this.emitSnapshot();
     return {
@@ -2105,6 +2164,7 @@ export class CreatorSession {
     this.postCommitHandoff = null;
     if (committedRevision !== null) {
       this.baseConfig = structuredClone(configDraft);
+      this.sealedDocumentRevision = this.documentRevision;
     }
 
     await this.enqueuePersist(async () => {
@@ -2138,6 +2198,7 @@ export class CreatorSession {
       projectId: this.projectId,
       baseSourceRev: this.baseSourceRev,
       documentRevision: this.documentRevision,
+      sealedDocumentRevision: this.sealedDocumentRevision,
       activeRuntimeRevision: this.activeRuntimeRevision,
       lastStageAckRevision: this.lastStageAckRevision,
       dirty: this.dirty,
@@ -2154,13 +2215,16 @@ export class CreatorSession {
     const configDraft = this.getConfigDraft();
     // Derived files are not recovery authority. Commit the complete journal last so
     // a failed auxiliary write cannot leave a durable command that was reported failed.
-    await Promise.all([
+    const derivedWrites = await Promise.allSettled([
       atomicWriteJson(path.join(this.sessionDir, CONFIG_DRAFT_FILE), configDraft),
       atomicWriteJson(path.join(this.sessionDir, ENTITY_PATCHES_FILE), this.entityPatchOverlay),
       ...(this.syncWorkspaceConfig
         ? [atomicWriteJson(path.join(this.workspaceDir, "src", "config.json"), configDraft)]
         : []),
     ]);
+    for (const write of derivedWrites) {
+      if (write.status === "rejected") throw write.reason;
+    }
     await atomicWriteJson(path.join(this.sessionDir, JOURNAL_FILE), journal);
   }
 
