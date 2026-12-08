@@ -148,6 +148,18 @@ export interface HostCreatorSessionBridge {
   }): Promise<TurnExecutionResult>;
 }
 
+function assertSessionHealthyForWrite(session: CreatorSession): void {
+  const handoff = session.getSnapshot().postCommitHandoff;
+  if (handoff?.status === "reopen_failed") {
+    const reason = handoff.reason?.trim();
+    throw new Error(
+      reason
+        ? `CreatorSession is unavailable after commit (${reason})`
+        : "CreatorSession is unavailable after commit",
+    );
+  }
+}
+
 export async function getCreatorSessionStateOp(
   bridge: HostCreatorSessionBridge,
   rawReq: GetCreatorSessionStateRequest,
@@ -162,6 +174,8 @@ export async function getCreatorSessionStateOp(
   // of the session queue. Hold the project lease through any journal write.
   const session = bridge.requireCreatorSession();
   if (req.syncEntities?.length) {
+    const currentSnap = session.getSnapshot();
+    if (currentSnap.postCommitHandoff?.status === "reopen_failed") return currentSnap;
     bridge.assertWritable(ctx);
     return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1, (write) => {
       bridge.assertNotClosing(ctx);
@@ -182,6 +196,7 @@ export async function dispatchEditCommandOp(
   bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
+  assertSessionHealthyForWrite(session);
   return session.dispatchEditCommand(req.command);
 }
 
@@ -216,6 +231,7 @@ export async function undoEditCommandOp(
   bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
+  assertSessionHealthyForWrite(session);
   if (req.discardDraftAtRevision !== undefined) {
     const revision = req.discardDraftAtRevision;
     return bridge.runCheckpoint(ctx, () => session.discardDraft(req.projectSessionEpoch ?? session.getEpoch(), revision));
@@ -233,6 +249,7 @@ export async function redoEditCommandOp(
   bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
+  assertSessionHealthyForWrite(session);
   return session.redo(req.projectSessionEpoch ?? session.getEpoch());
 }
 
@@ -246,6 +263,7 @@ export async function createCreatorCheckpointOp(
   bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
+  assertSessionHealthyForWrite(session);
 
   if (req.promoteToRevision) {
     const startMs = performance.now();

@@ -4234,4 +4234,260 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("distinguishes legacy non-CreatorSession bridges from partial/active CreatorSession fail-closed post-commit handoff", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      documentElement: { dataset: {} as Record<string, string> },
+      body: { dataset: {} as Record<string, string> },
+      activeElement: null,
+      pointerLockElement: null,
+    });
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+
+    try {
+      const makeScenario = async (mode: "legacy" | "partial_ipc" | "active_reopen_failed") => {
+        const dom = {
+          composerInput: makeEl("textarea", "composer-input"),
+          btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+          composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+          btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
+          btnComposerEffort: makeEl("button", "btn-composer-effort"),
+          btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+          chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+          btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
+          btnModePlan: makeEl("button", "btn-mode-plan"),
+          composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+          composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+          composerBox: makeEl("div", "composer-box"),
+          turnProgressBanner: makeEl("div", "turn-progress-banner"),
+          turnProgressLabel: makeEl("span", "turn-progress-label"),
+          btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+          btnComposerSend: makeEl("button", "btn-composer-send"),
+          btnComposerAttach: makeEl("button", "btn-composer-attach"),
+          inpComposerFile: makeEl("input", "inp-composer-file"),
+          composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+          composerQueueTitle: makeEl("span", "composer-queue-title"),
+          composerQueueList: makeEl("div", "composer-queue-list"),
+          btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+          composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+          composerRetryText: makeEl("span", "composer-retry-text"),
+          btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+          btnChatCompact: makeEl("button", "btn-chat-compact"),
+          btnChatNew: makeEl("button", "btn-chat-new"),
+          stageFrame: makeEl("iframe", "stage-frame"),
+        };
+        const state = createWorkbenchState();
+        const sessionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const specs = [
+          { key: "runSpeed", label: "屋檐奔跑速度", type: "number" as const, category: "feel" as const, min: 100, max: 300, step: 5, defaultValue: 160 },
+          { key: "jumpVelocity", label: "起跳初速度", type: "number" as const, category: "feel" as const, min: 200, max: 500, step: 10, defaultValue: 300 },
+        ];
+        state.project.snapshot = {
+          projectSessionId: sessionId,
+          project: {
+            projectId: "proj-handoff-modes",
+            name: "Handoff Modes",
+            engineId: "phaser-2d",
+            skeletonId: "sunlit-cove",
+            servingProfile: "standard-static",
+            createdAt: "2026-12-09T00:00:00.000Z",
+          },
+          workspaceDir: "/tmp/handoff-modes",
+          pointers: {
+            projectId: "proj-handoff-modes",
+            previewRev: 1,
+            casVersion: 1,
+            workerEpoch: 1,
+            publishedRev: null,
+            publishedDigestLabel: null,
+            updatedAt: "2026-12-09T00:00:00.000Z",
+          },
+          syncState: {
+            projectId: "proj-handoff-modes",
+            syncedCasVersion: 1,
+            activeAttemptId: null,
+            updatedAt: "2026-12-09T00:00:00.000Z",
+          },
+          bootstrapState: "ready",
+          busyByOtherProcess: false,
+          needsRepair: false,
+          activeTurn: null,
+          revisions: [],
+          config: { schemaVersion: 1, specs, values: { runSpeed: 160, jumpVelocity: 300 } },
+          assetsManifest: null,
+          preview: null,
+        };
+        state.tuning.draftValues = { runSpeed: 210, jumpVelocity: 350 };
+        state.tuning.dirtyKeys = new Set(["runSpeed", "jumpVelocity"]);
+
+        const nextSnapshot = {
+          ...state.project.snapshot,
+          pointers: { ...state.project.snapshot.pointers, previewRev: 2, casVersion: 2 },
+          syncState: { ...state.project.snapshot.syncState, syncedCasVersion: 2 },
+          config: { schemaVersion: 1 as const, specs: [specs[0]!], values: { runSpeed: 175 } },
+        };
+        const addNote = vi.fn();
+        const syncDraftFromSnapshot = vi.fn((draft: Record<string, number | boolean> = {}) => {
+          state.tuning.draftValues = { ...nextSnapshot.config.values };
+          state.tuning.dirtyKeys.clear();
+          const unapplied: Record<string, number | boolean> = {};
+          for (const [k, v] of Object.entries(draft)) {
+            if (k === "runSpeed") {
+              state.tuning.draftValues[k] = v;
+              state.tuning.dirtyKeys.add(k);
+            } else {
+              unapplied[k] = v;
+            }
+          }
+          return unapplied;
+        });
+        const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+        const uiMode = createUiModeController({ initialMode: "creator", storage: null });
+        const degradedSnap = {
+          projectId: "proj-handoff-modes",
+          projectSessionId: sessionId,
+          projectSessionEpoch: 2,
+          documentRevision: 0,
+          activeRuntimeRevision: 0,
+          lastStageAckRevision: 0,
+          dirty: false,
+          canUndo: false,
+          canRedo: false,
+          undoCount: 0,
+          redoCount: 0,
+          lastCheckpointId: null,
+          documentView: {
+            schemaVersion: 1,
+            projectId: "proj-handoff-modes",
+            engineId: "phaser-2d",
+            documentRevision: 0,
+            specs: [specs[0]!],
+            values: { runSpeed: 175 },
+            entities: [],
+            assetSlots: [],
+          },
+          postCommitHandoff: {
+            status: "reopen_failed" as const,
+            committedRevision: 2,
+            replayedParamKeys: [],
+            replayedStepCount: 0,
+            conflicts: [],
+            reason: "session reopen failed",
+            recordedAt: "2026-12-09T00:00:00.000Z",
+          },
+        };
+
+        const desktop: Record<string, unknown> = {
+          submitAgentTurn: vi.fn(async () => ({
+            attemptId: "att-handoff",
+            committed: true,
+            revision: { revision: 2, summary: "Updated gameplay" },
+          })),
+          onStudioEvent: () => () => {},
+          ...(mode === "partial_ipc" ? { getCreatorSessionState: vi.fn() } : {}),
+          ...(mode === "active_reopen_failed"
+            ? { getCreatorSessionState: vi.fn(async () => degradedSnap), dispatchEditCommand: vi.fn() }
+            : {}),
+        };
+        const creatorSession =
+          mode === "active_reopen_failed"
+            ? {
+                isSupported: () => true,
+                syncFromProject: vi.fn(async () => degradedSnap),
+                getLastSyncError: () => null,
+                getDirtyParamPatch: () => ({}),
+              }
+            : { isSupported: () => false };
+
+        const turns = createTurnController({
+          dom: dom as never,
+          uiMode,
+          desktop: desktop as never,
+          creatorSession: creatorSession as never,
+          stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => ({ phase: "playing" }) } as never,
+          shell: {
+            isAnyWriteRunning: () => state.turn.isMutatingTurn,
+            showToast: vi.fn(),
+            updateStatusChrome: vi.fn(),
+            isCurrentWorkspaceRevision: () => true,
+            setActiveTab: vi.fn(),
+            isSyncPendingSnapshot: () => false,
+            copyTextWithToast: vi.fn(),
+            writeClipboardText: vi.fn(),
+          },
+          state,
+          settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+          skills: { closeSkillMentionPopover: vi.fn() } as never,
+          assets: { renderAssetsPanel: vi.fn() } as never,
+          preview: {
+            hasUsableStageBox: () => false,
+            mountPreviewRevision: vi.fn(async () => ({})),
+            stopDraftPreview: vi.fn(async () => {}),
+            isAnnotatorOpen: () => false,
+            isStageRecording: () => false,
+            isPickModeActive: () => false,
+          } as never,
+          projects: {
+            refreshSnapshot: vi.fn(async () => {
+              state.project.snapshot = nextSnapshot;
+              return nextSnapshot;
+            }),
+            refreshManagedProjects: vi.fn(async () => {}),
+            refreshStorageUsage: vi.fn(async () => {}),
+            renderBlankStageBanner: vi.fn(),
+          } as never,
+          revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+          stream: {
+            addNote,
+            renderStream: vi.fn(),
+            renderLiveStream: vi.fn(),
+            expandLiveTimeline: vi.fn(),
+            refreshChatHistory: vi.fn(async () => {}),
+            getCurrentAiErrorContext: () => ({}),
+          } as never,
+          tuning: {
+            renderTuningPanel: vi.fn(),
+            syncDraftFromSnapshot,
+            getDirtyPatch: () => ({ runSpeed: 210, jumpVelocity: 350 }),
+          } as never,
+        });
+
+        await turns.runAiAgentTurn("更新画面");
+        const agentNote = addNote.mock.calls.find((call) => call[0] === "agent");
+        const subtext = (agentNote?.[2] as { subtext?: string } | undefined)?.subtext ?? "";
+        return { state, subtext, syncDraftFromSnapshot };
+      };
+
+      const legacy = await makeScenario("legacy");
+      expect(legacy.syncDraftFromSnapshot).toHaveBeenCalledWith({ runSpeed: 210, jumpVelocity: 350 });
+      expect(legacy.state.tuning.draftValues.runSpeed).toBe(210);
+      expect(legacy.state.stage.aiRevisionDraft).toEqual({ revision: 2, unapplied: { jumpVelocity: 350 } });
+      expect(legacy.subtext).toContain("已保留滑条草稿");
+      expect(legacy.subtext).toContain("起跳初速度 350");
+
+      const partial = await makeScenario("partial_ipc");
+      expect(partial.syncDraftFromSnapshot).toHaveBeenCalledWith();
+      expect(partial.state.tuning.draftValues.runSpeed).toBe(175);
+      expect(partial.state.stage.aiRevisionDraft).toEqual({ revision: 2, unapplied: { runSpeed: 210, jumpVelocity: 350 } });
+      expect(partial.subtext).toContain("当前编辑器无法验证草稿迁移");
+      expect(partial.subtext).not.toContain("已保留滑条草稿");
+
+      const activeFailed = await makeScenario("active_reopen_failed");
+      expect(activeFailed.syncDraftFromSnapshot).toHaveBeenCalledWith({});
+      expect(activeFailed.state.tuning.draftValues.runSpeed).toBe(175);
+      expect(activeFailed.subtext).toContain("未能恢复");
+      expect(activeFailed.subtext).not.toContain("已保留滑条草稿");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

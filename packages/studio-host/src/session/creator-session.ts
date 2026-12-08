@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   ArtRecipeFamilyIdSchema,
@@ -450,6 +450,31 @@ export async function archiveCreatorDraftJournal(sessionDir: string, journal: un
   return file;
 }
 
+async function assertSessionDirUsable(workspaceDir: string): Promise<void> {
+  // On Windows, readFile("<regular-file>/journal.json") yields ENOENT instead of POSIX ENOTDIR.
+  // Explicitly stat each existing session directory segment so corrupt/non-directory storage
+  // fails deterministically across Windows and POSIX before attempting reads or writes.
+  const dirs = [
+    path.join(workspaceDir, ".pressmake"),
+    path.join(workspaceDir, SESSION_SUBDIR),
+  ];
+  for (const dirPath of dirs) {
+    try {
+      const info = await lstat(dirPath);
+      if (!info.isDirectory()) {
+        const err = new Error(
+          `ENOTDIR: creator-session path is not a directory, stat '${dirPath}'`,
+        ) as NodeJS.ErrnoException;
+        err.code = "ENOTDIR";
+        throw err;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+}
+
 async function tryReadJson<T>(filePath: string): Promise<T | null> {
   try {
     const raw = await readFile(filePath, "utf8");
@@ -707,6 +732,7 @@ export class CreatorSession {
       updatedAt: new Date().toISOString(),
     });
 
+    await assertSessionDirUsable(options.workspaceDir);
     const journalPath = path.join(options.workspaceDir, SESSION_SUBDIR, JOURNAL_FILE);
     const persisted = await tryReadJson<PersistedCreatorSessionJournal>(journalPath);
     if (

@@ -612,12 +612,16 @@ export class StudioHost {
         this.assertMatchingProjectId(ctx, projectId, sessionId),
       requireCreatorSession: () => {
         if (!this.activeCreatorSession || this.activeCreatorSession.isClosed()) {
-          const degradedReason = this.degradedCreatorSessionSnapshot?.postCommitHandoff?.reason;
-          throw new Error(
-            degradedReason
-              ? `CreatorSession is unavailable after commit (${degradedReason})`
-              : "No active CreatorSession is currently open",
-          );
+          const degradedHandoff = this.degradedCreatorSessionSnapshot?.postCommitHandoff;
+          if (degradedHandoff?.status === "reopen_failed" || degradedHandoff?.reason) {
+            const degradedReason = degradedHandoff.reason?.trim();
+            throw new Error(
+              degradedReason
+                ? `CreatorSession is unavailable after commit (${degradedReason})`
+                : "CreatorSession is unavailable after commit",
+            );
+          }
+          throw new Error("No active CreatorSession is currently open");
         }
         return this.activeCreatorSession;
       },

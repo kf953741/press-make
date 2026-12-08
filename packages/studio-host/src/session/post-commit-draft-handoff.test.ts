@@ -8,7 +8,14 @@ import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
 import { StudioHost } from "../host.js";
 import { createDeterministicStudioSession } from "../project-lifecycle.js";
 import { CreatorSession } from "./creator-session.js";
-import { getCreatorSessionStateOp, type HostCreatorSessionBridge } from "./host-session-ops.js";
+import {
+  createCreatorCheckpointOp,
+  dispatchEditCommandOp,
+  getCreatorSessionStateOp,
+  redoEditCommandOp,
+  undoEditCommandOp,
+  type HostCreatorSessionBridge,
+} from "./host-session-ops.js";
 import { materializePhase1FixtureWorkspace } from "./phase1-fixtures.js";
 import {
   planPostCommitDraftHandoff,
@@ -1053,9 +1060,24 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
       await host.closeProject();
       const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
       expect(reopened.pointers.previewRev).toBe(2);
-      expect(await host.getCreatorSessionState({ projectId, projectSessionId: reopened.projectSessionId })).toMatchObject({
+      const reopenedDegraded = await host.getCreatorSessionState({ projectId, projectSessionId: reopened.projectSessionId });
+      expect(reopenedDegraded).toMatchObject({
         postCommitHandoff: { status: "reopen_failed", committedRevision: 2 },
       });
+      await expect(
+        host.dispatchEditCommand({
+          projectId,
+          projectSessionId: reopened.projectSessionId,
+          command: {
+            operationId: "edit-after-reopen-degraded",
+            projectSessionEpoch: reopenedDegraded.projectSessionEpoch,
+            expectedDocumentRevision: reopenedDegraded.documentRevision,
+            target: { kind: "param", key: "cruiseSpeed" },
+            patch: { cruiseSpeed: 260 },
+            source: "slider",
+          },
+        }),
+      ).rejects.toThrow(/unavailable after commit/i);
       const reopenedPreview = await host.startPreview({
         projectId, projectSessionId: reopened.projectSessionId, revision: 2,
         frameAncestorsOrigin: "pressmake://workbench",
@@ -1066,4 +1088,80 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
       await host.closeProject();
     }
   }, 60_000);
+
+  it("fails CreatorSession.open with ENOTDIR when session storage is a file and blocks writes on reopen_failed sessions", async () => {
+    const dir = await makeTempDir("pm-handoff-dir-guard-");
+    await materializePhase1FixtureWorkspace("coastal-kart-3d", dir);
+    const sessionId = crypto.randomUUID();
+    const opts = { workspaceDir: dir, projectId: "dir-guard", projectSessionId: sessionId, engineId: "three-3d" };
+
+    // 1. Corrupt `.pressmake/creator-session` into a regular file: open MUST throw ENOTDIR on both POSIX and Windows.
+    await mkdir(path.join(dir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(dir, ".pressmake", "creator-session"), "not-a-directory", "utf8");
+    await expect(
+      CreatorSession.open({ ...opts, projectSessionEpoch: 1, startFromCommittedSource: true }),
+    ).rejects.toMatchObject({ code: "ENOTDIR" });
+
+    // Restore valid storage and put an open session into degraded reopen_failed state (e.g. post-open persistence failure).
+    await rm(path.join(dir, ".pressmake", "creator-session"), { force: true });
+    const session = await CreatorSession.open({ ...opts, projectSessionEpoch: 2 });
+    await session.setPostCommitHandoff({
+      status: "reopen_failed",
+      committedRevision: 2,
+      replayedParamKeys: [],
+      replayedStepCount: 0,
+      conflicts: [],
+      reason: "Creator session recovery failed during draft archive. EEXIST",
+      recordedAt: new Date().toISOString(),
+    });
+
+    const leaseWrite = vi.fn((_context, task: () => Promise<unknown>) => task());
+    const bridge = {
+      requireProject: () => ({}),
+      assertNotClosing: vi.fn(),
+      assertMatchingProjectId: vi.fn(),
+      assertWritable: vi.fn(),
+      requireCreatorSession: () => session,
+      runCheckpoint: leaseWrite,
+    } as unknown as HostCreatorSessionBridge;
+
+    // Pure read & passive entity projection return the degraded snapshot without touching disk.
+    expect(await getCreatorSessionStateOp(bridge, { projectId: opts.projectId, projectSessionId: sessionId })).toMatchObject({
+      postCommitHandoff: { status: "reopen_failed", committedRevision: 2 },
+    });
+    expect(
+      await getCreatorSessionStateOp(bridge, {
+        projectId: opts.projectId,
+        projectSessionId: sessionId,
+        projectSessionEpoch: 2,
+        syncEntities: [{ objectId: "blocked-entity", label: "Blocked", kind: "prop" }],
+      }),
+    ).toMatchObject({ postCommitHandoff: { status: "reopen_failed", committedRevision: 2 } });
+    expect(leaseWrite).not.toHaveBeenCalled();
+
+    // All explicit write ops reject cleanly with "unavailable after commit" instead of raw OS errors.
+    await expect(
+      dispatchEditCommandOp(bridge, {
+        projectId: opts.projectId,
+        projectSessionId: sessionId,
+        command: {
+          operationId: "write-while-reopen-failed",
+          projectSessionEpoch: 2,
+          expectedDocumentRevision: 0,
+          target: { kind: "param", key: "topSpeed" },
+          patch: { topSpeed: 44 },
+          source: "slider",
+        },
+      }),
+    ).rejects.toThrow(/unavailable after commit/i);
+    await expect(undoEditCommandOp(bridge, { projectId: opts.projectId, projectSessionId: sessionId })).rejects.toThrow(
+      /unavailable after commit/i,
+    );
+    await expect(redoEditCommandOp(bridge, { projectId: opts.projectId, projectSessionId: sessionId })).rejects.toThrow(
+      /unavailable after commit/i,
+    );
+    await expect(
+      createCreatorCheckpointOp(bridge, { projectId: opts.projectId, projectSessionId: sessionId }),
+    ).rejects.toThrow(/unavailable after commit/i);
+  });
 });

@@ -225,6 +225,18 @@ export function projectWorkbenchTurnAudioNotice(input: {
   };
 }
 
+function hasCreatorSessionBridgeIpc(desktop: TurnControllerContext["desktop"]): boolean {
+  return Boolean(
+    typeof desktop.getCreatorSessionState === "function" ||
+      typeof desktop.dispatchEditCommand === "function" ||
+      typeof desktop.ackStageRevision === "function" ||
+      typeof desktop.undoEditCommand === "function" ||
+      typeof desktop.redoEditCommand === "function" ||
+      typeof desktop.createCreatorCheckpoint === "function" ||
+      typeof desktop.resolveDeclaredNaturalLanguageEdit === "function",
+  );
+}
+
 export function createTurnController(context: TurnControllerContext) {
   const { dom, desktop, stage, shell, state } = context;
 
@@ -1610,12 +1622,28 @@ export function createTurnController(context: TurnControllerContext) {
           context.tuning.renderTuningPanel();
           stageState.aiRevisionDraft = { revision, unapplied: projected.unapplied };
           draftNotices.push(...projected.notices);
-        } else {
+        } else if (hasCreatorSessionBridgeIpc(desktop)) {
           const draft = context.tuning.getDirtyPatch();
           context.tuning.syncDraftFromSnapshot();
+          context.tuning.renderTuningPanel();
           stageState.aiRevisionDraft = { revision, unapplied: draft };
           if (Object.keys(draft).length) {
             draftNotices.push("当前编辑器无法验证草稿迁移。旧滑条值未应用到新版。");
+          }
+        } else {
+          // Legacy fallback only when CreatorSession IPC is completely absent on the host bridge.
+          const draft = context.tuning.getDirtyPatch();
+          const unapplied = context.tuning.syncDraftFromSnapshot(draft);
+          context.tuning.renderTuningPanel();
+          stageState.aiRevisionDraft = { revision, unapplied };
+          if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
+          const incompatible = Object.entries(unapplied);
+          if (incompatible.length) {
+            const values = incompatible.map(([key, value]) => {
+              const spec = snap.config?.specs.find((item) => item.key === key);
+              return `${spec?.label ?? key} ${formatSpecValue(value, spec?.type === "number" ? spec.unit : undefined)}`;
+            });
+            draftNotices.push(`新版无法应用这部分草稿。撤回本次修改可恢复：${values.join("、")}。`);
           }
         }
         context.revisions.resetDiffComparison();
