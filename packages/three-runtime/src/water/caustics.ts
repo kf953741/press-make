@@ -111,7 +111,7 @@ export function evaluateAnalyticalCausticsCpu(input: CpuCausticsInput): CpuCaust
   const Kxz = kScale * (llFactor * lx * lz);
 
   const d = Math.max(0, input.depth);
-  const effD = Math.max(0, d + input.hC);
+  const effD = d + input.hC;
 
   let j: number;
   if ((input.mode ?? "full") === "full") {
@@ -150,7 +150,7 @@ export function evaluateAnalyticalCausticsCpu(input: CpuCausticsInput): CpuCaust
   const wetGate = clampNumber(input.wetGate ?? 1, 0, 1);
   const intensity = clampNumber(input.intensity, 0, 2);
 
-  const focusGain = focus * intensity * commonGate * wetGate * slopeFade * footprintFade * discFade;
+  const focusGain = effD > 0 ? focus * intensity * commonGate * wetGate * slopeFade * footprintFade * discFade : 0;
   const shimmerVal = clampNumber(input.shimmer ?? 0, 0, 1);
   const shimmerGain =
     Math.min(WATER_MAX_SHIMMER_GAIN, shimmerVal * WATER_MAX_SHIMMER_GAIN * Math.min(1, intensity)) *
@@ -199,7 +199,7 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
     float fw2 = fwidth(phi2);
 
     vec3 L = normalize(uLight);
-    float eta = 0.7501875;
+    float eta = 1.0 / 1.333;
     float mu = max(L.y, 0.0);
     float s = sqrt(max(1.0 - eta * eta * (1.0 - mu * mu), 0.0001));
     float depthBand = smoothstep(0.08, 0.24, d) * (1.0 - smoothstep(1.35, 2.5, d));
@@ -227,11 +227,12 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
   const jacobianBlock =
     mode === "full"
       ? `
-    float hPP = texture2D(uHeight, qUvClamped + vec2( uTexel.x,  uTexel.y)).r * scaleH;
-    float hPM = texture2D(uHeight, qUvClamped + vec2( uTexel.x, -uTexel.y)).r * scaleH;
-    float hMP = texture2D(uHeight, qUvClamped + vec2(-uTexel.x,  uTexel.y)).r * scaleH;
-    float hMM = texture2D(uHeight, qUvClamped + vec2(-uTexel.x, -uTexel.y)).r * scaleH;
+    float hPP = textureLod(uHeight, qUv + vec2( uTexel.x,  uTexel.y), 0.0).r * scaleH;
+    float hPM = textureLod(uHeight, qUv + vec2( uTexel.x, -uTexel.y), 0.0).r * scaleH;
+    float hMP = textureLod(uHeight, qUv + vec2(-uTexel.x,  uTexel.y), 0.0).r * scaleH;
+    float hMM = textureLod(uHeight, qUv + vec2(-uTexel.x, -uTexel.y), 0.0).r * scaleH;
     float Hxz = (hPP - hPM - hMP + hMM) / (4.0 * dx * dz);
+    float Kxz = kScale * (llFactor * l.x * l.y);
     float KH00 = Kxx * Hxx + Kxz * Hxz;
     float KH01 = Kxx * Hxz + Kxz * Hzz;
     float KH10 = Kxz * Hxx + Kzz * Hxz;
@@ -249,7 +250,6 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
   return `${baseUniforms}
   uniform float uHeightScale;
   uniform vec2 uFieldCell;
-  uniform mat4 uInvViewProj;
 
   float evalAnalyticalCaustics(
     vec3 receiverP,
@@ -261,7 +261,7 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
   ) {
     // All screen-space derivatives run in coherent flow BEFORE divergent gating.
     vec3 L = normalize(uLight);
-    float eta = 0.7501875;
+    float eta = 1.0 / 1.333;
     float mu = max(L.y, 0.0);
     vec2 l = L.xz;
     float s = sqrt(max(1.0 - eta * eta * (1.0 - mu * mu), 0.0001));
@@ -270,8 +270,8 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
     float safeD = max(0.0, d);
     vec2 q = receiverP.xz - safeD * A0;
     vec2 qUv = fieldUV(q);
-    vec2 fwQUv = max(abs(dFdx(qUv)), abs(dFdy(qUv)));
-    float texelFootprint = max(fwQUv.x / max(uTexel.x, 1e-5), fwQUv.y / max(uTexel.y, 1e-5));
+    vec2 fwQUv = fwidth(qUv) / uTexel;
+    float texelFootprint = max(fwQUv.x, fwQUv.y);
     float fwDepth = max(fwidth(safeD), depthDiscontinuity);
 
     float phi1 = dot(receiverP.xz, vec2(0.8660254, 0.5)) * 3.6959914 - uCausticsTime * 1.35;
@@ -295,20 +295,27 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
     float shimmer = 0.5 * (r1 + r2);
     float shimmerGain = min(0.02, shimmer * 0.02 * min(1.0, uCausticsIntensity)) * commonGate;
 
+    float maxRgb = max(receiverColor.r, max(receiverColor.g, receiverColor.b));
+    float gainCap = min(0.25, max(0.0, 0.9 / max(uExposure, 0.0001) - maxRgb) / max(maxRgb, 0.0001));
+    float footprintFade = 1.0 - smoothstep(0.75, 1.75, texelFootprint);
+    float scaleH = uHeightScale * uWaves;
+    if (commonGate * footprintFade * scaleH <= 0.0 || gainCap <= shimmerGain) {
+      return min(shimmerGain, gainCap);
+    }
+
     // One-cell stencil margin inside wet wave field.
     vec2 margin = uTexel * 1.5;
-    float inField = step(margin.x, qUv.x) * step(qUv.x, 1.0 - margin.x)
-      * step(margin.y, qUv.y) * step(qUv.y, 1.0 - margin.y);
-    vec2 qUvClamped = clamp(qUv, margin, 1.0 - margin);
-    float entryDepth = sampleBathymetry(qUvClamped);
-    float wetGate = inField * smoothstep(0.02, 0.14, entryDepth);
+    if (any(lessThan(qUv, margin)) || any(greaterThan(qUv, 1.0 - margin))) return shimmerGain;
+    float wetGate = smoothstep(0.02, 0.14, sampleBathymetry(qUv));
+    if (wetGate <= 0.0) return shimmerGain;
 
-    float scaleH = uHeightScale * uWaves;
-    float hC = texture2D(uHeight, qUvClamped).r * scaleH;
-    float hE = texture2D(uHeight, qUvClamped + vec2(uTexel.x, 0.0)).r * scaleH;
-    float hW = texture2D(uHeight, qUvClamped - vec2(uTexel.x, 0.0)).r * scaleH;
-    float hS = texture2D(uHeight, qUvClamped + vec2(0.0, uTexel.y)).r * scaleH;
-    float hN = texture2D(uHeight, qUvClamped - vec2(0.0, uTexel.y)).r * scaleH;
+    float hC = textureLod(uHeight, qUv, 0.0).r * scaleH;
+    float effD = safeD + hC;
+    if (effD <= 0.0) return shimmerGain;
+    float hE = textureLod(uHeight, qUv + vec2(uTexel.x, 0.0), 0.0).r * scaleH;
+    float hW = textureLod(uHeight, qUv - vec2(uTexel.x, 0.0), 0.0).r * scaleH;
+    float hS = textureLod(uHeight, qUv + vec2(0.0, uTexel.y), 0.0).r * scaleH;
+    float hN = textureLod(uHeight, qUv - vec2(0.0, uTexel.y), 0.0).r * scaleH;
 
     float dx = uFieldCell.x;
     float dz = uFieldCell.y;
@@ -320,17 +327,12 @@ export function buildCausticsGlsl(mode: CausticsShaderMode): string {
     float llFactor = (eta * eta) / (s * s);
     float Kxx = kScale * (1.0 + llFactor * l.x * l.x);
     float Kzz = kScale * (1.0 + llFactor * l.y * l.y);
-    float Kxz = kScale * (llFactor * l.x * l.y);
-    float effD = max(0.0, safeD + hC);
 ${jacobianBlock}
     float focus = clamp(1.0 / max(abs(j), 0.35) - 1.0, 0.0, 1.0);
     float slopeFade = 1.0 - smoothstep(0.35, 0.95, length(g));
-    float footprintFade = 1.0 - smoothstep(0.75, 1.75, texelFootprint);
     float focusGain = focus * uCausticsIntensity * commonGate * wetGate * slopeFade * footprintFade;
 
-    float maxRgb = max(receiverColor.r, max(receiverColor.g, receiverColor.b));
-    float headroom = max(0.0, 0.9 / max(uExposure, 0.0001) - maxRgb) / max(maxRgb, 0.0001);
-    return min(min(focusGain + shimmerGain, 0.25), headroom);
+    return min(focusGain + shimmerGain, gainCap);
   }
 `;
 }

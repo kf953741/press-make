@@ -29,6 +29,7 @@ interface MockRendererConfig {
   incompleteWaveFbo?: boolean;
   incompleteBedDepthFbo?: boolean;
   incompleteReflectorFbo?: boolean;
+  rejectTarget?: (target: THREE.WebGLRenderTarget) => boolean;
   contextLost?: boolean;
   maxTextureSize?: number;
   width?: number;
@@ -46,11 +47,15 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
   let activeMipmapLevel = 0;
   let logicalViewport = new THREE.Vector4(0, 0, width, height);
   let currentViewport = new THREE.Vector4(0, 0, Math.floor(width * dpr), Math.floor(height * dpr));
+  let activeViewport = currentViewport.clone();
   let logicalScissor = new THREE.Vector4(0, 0, width, height);
+  let activeScissor = currentViewport.clone();
   let scissorTest = false;
+  let activeScissorTest = false;
   let clearColor = new THREE.Color(0x112233);
   let clearAlpha = 0.75;
   let depthMask = true;
+  let colorMask = true;
   let lost = Boolean(cfg.contextLost);
 
   const canvas = new EventTarget();
@@ -60,6 +65,7 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
   let probeHasDepthTex = false;
   let probeHasDepthRb = false;
   let probeHasColorTex = false;
+  let rawProbeBound = false;
 
   const gl = {
     RGBA16F: 0x881a,
@@ -93,6 +99,11 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
     DEPTH_ATTACHMENT: 0x8d00,
     RENDERER: 0x1f01,
     DEPTH_WRITEMASK: 0x0b72,
+    COLOR_WRITEMASK: 0x0c23,
+    VIEWPORT: 0x0ba2,
+    SCISSOR_BOX: 0x0c10,
+    SCISSOR_TEST: 0x0c11,
+    isEnabled: () => activeScissorTest,
     isContextLost: () => lost,
     getExtension: vi.fn((name: string) => {
       if (name === "WEBGL_debug_renderer_info") {
@@ -111,6 +122,9 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
       if (key === 0x0d33) return cfg.maxTextureSize ?? 4096;
       if (key === 0x8d57) return 4;
       if (key === 0x0b72) return depthMask;
+      if (key === 0x0c23) return [colorMask, colorMask, colorMask, colorMask];
+      if (key === 0x0ba2) return activeViewport.toArray();
+      if (key === 0x0c10) return activeScissor.toArray();
       return null;
     }),
     createFramebuffer: vi.fn(() => {
@@ -121,7 +135,9 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
     }),
     createRenderbuffer: vi.fn(() => ({})),
     createTexture: vi.fn(() => ({})),
-    bindFramebuffer: vi.fn(),
+    bindFramebuffer: vi.fn((kind: number, framebuffer: object | null) => {
+      rawProbeBound = kind === 0x8d40 && framebuffer !== null;
+    }),
     bindRenderbuffer: vi.fn(),
     bindTexture: vi.fn(),
     texParameteri: vi.fn(),
@@ -136,6 +152,7 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
     renderbufferStorage: vi.fn(),
     renderbufferStorageMultisample: vi.fn(),
     checkFramebufferStatus: vi.fn(() => {
+      if (!rawProbeBound) return currentTarget && cfg.rejectTarget?.(currentTarget) ? 0x8cd6 : 0x8cd5;
       if (probeHasColorTex && !probeHasDepthTex && !probeHasDepthRb && cfg.incompleteWaveFbo) {
         return 0x8cd6;
       }
@@ -165,9 +182,14 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
       activeMipmapLevel = mip;
       if (target) {
         currentViewport.copy(target.viewport);
+        activeScissor.copy(target.scissor);
+        activeScissorTest = target.scissorTest;
       } else {
         currentViewport.copy(logicalViewport).multiplyScalar(dpr).floor();
+        activeScissor.copy(logicalScissor).multiplyScalar(dpr).floor();
+        activeScissorTest = scissorTest;
       }
+      activeViewport.copy(currentViewport);
     },
   );
 
@@ -180,23 +202,29 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
     autoClearDepth: true,
     autoClearStencil: true,
     xr: { enabled: false, isPresenting: false },
-    shadowMap: { enabled: true, autoUpdate: true },
+    shadowMap: { enabled: true, autoUpdate: true, needsUpdate: false },
     state: {
       viewport: vi.fn((v: THREE.Vector4) => {
-        currentViewport.copy(v);
+        activeViewport.copy(v);
       }),
+      scissor: vi.fn((v: THREE.Vector4) => activeScissor.copy(v)),
+      setScissorTest: vi.fn((enabled: boolean) => { activeScissorTest = enabled; }),
       buffers: {
         depth: {
           setMask: vi.fn((flag: boolean) => {
             depthMask = flag;
           }),
         },
+        color: {
+          setMask: vi.fn((flag: boolean) => { colorMask = flag; }),
+        },
       },
     },
     capabilities: {
       isWebGL2: cfg.isWebGL2 ?? true,
       maxSamples: 4,
-      reversedDepthBuffer: false,
+      reverseDepthBuffer: false,
+      logarithmicDepthBuffer: false,
     },
     domElement: canvas,
     getContext: () => gl,
@@ -214,16 +242,19 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
       if (x instanceof THREE.Vector4) logicalViewport.copy(x);
       else logicalViewport.set(x, y ?? 0, w ?? width, h ?? height);
       currentViewport.copy(logicalViewport).multiplyScalar(dpr).round();
+      activeViewport.copy(currentViewport);
     }),
     getCurrentViewport: (out: THREE.Vector4) => out.copy(currentViewport),
     getScissor: (out: THREE.Vector4) => out.copy(logicalScissor),
     setScissor: vi.fn((x: THREE.Vector4 | number, y?: number, w?: number, h?: number) => {
       if (x instanceof THREE.Vector4) logicalScissor.copy(x);
       else logicalScissor.set(x, y ?? 0, w ?? width, h ?? height);
+      activeScissor.copy(logicalScissor).multiplyScalar(dpr).round();
     }),
     getScissorTest: () => scissorTest,
     setScissorTest: vi.fn((flag: boolean) => {
       scissorTest = flag;
+      activeScissorTest = flag;
     }),
     getClearColor: (out: THREE.Color) => out.copy(clearColor),
     getClearAlpha: () => clearAlpha,
@@ -255,17 +286,25 @@ function createMockWebGLRenderer(cfg: MockRendererConfig = {}) {
         mipLevel: activeMipmapLevel,
         logicalViewport: logicalViewport.toArray(),
         currentViewport: currentViewport.toArray(),
+        activeViewport: activeViewport.toArray(),
         logicalScissor: logicalScissor.toArray(),
         scissorTest,
+        activeScissor: activeScissor.toArray(),
+        activeScissorTest,
         clearHex: clearColor.getHex(),
         clearAlpha,
         autoClear: mock.autoClear,
+        autoClearColor: mock.autoClearColor,
+        autoClearDepth: mock.autoClearDepth,
+        autoClearStencil: mock.autoClearStencil,
         toneMapping: mock.toneMapping,
         toneMappingExposure: mock.toneMappingExposure,
         outputColorSpace: mock.outputColorSpace,
         xrEnabled: mock.xr.enabled,
         shadowAutoUpdate: mock.shadowMap.autoUpdate,
+        shadowNeedsUpdate: mock.shadowMap.needsUpdate,
         depthMask,
+        colorMask,
       };
     },
   };
@@ -366,6 +405,28 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       expect(firstBatch[0]!.impulses[7]!.strength).toBeCloseTo(0.8, 6);
     });
 
+    it("merges fixed-tick contacts and manual impulses in arrival order while rejecting dry, late and out-of-bounds input", () => {
+      const bounds = resolveWaterBounds([-5, -3, 11, 1]);
+      const sim = new WaterSimulationState(bounds, (x, z) => x > 0 && !(x > 2 && z > -1));
+      expect(sim.addImpulse(-1, -2, .4, .3)).toBe(false);
+      expect(sim.addImpulse(3, 0, .4, .3)).toBe(false);
+      expect(sim.addImpulse(12, -2, .4, .3)).toBe(false);
+      expect(sim.recordWakePoint(3, 0, 2.2)).toBe(false);
+      sim.addImpulse(1, -2, .1, .3, { tick: 2 });
+      sim.addImpulse(1, -1, -.2, .5);
+      sim.addImpulse(0.5, -.5, .3, .4, { tick: 1 });
+      sim.stepFixed(1);
+      sim.stepFixed(2);
+      expect(sim.addImpulse(1, -2, .6, .3, { tick: 1 })).toBe(false);
+      expect(sim.prepareBatchesForPresentation()).toEqual([
+        { tick: 1, impulses: [
+          { u: .375, v: .5, strength: -.2, radius: .5 },
+          { u: .34375, v: .625, strength: .3, radius: .4 },
+        ] },
+        { tick: 2, impulses: [{ u: .375, v: .25, strength: .1, radius: .3 }] },
+      ]);
+    });
+
     it("handles bounded per-emitter wake trails, foamOnly parity, and inserts break sentinels across teleports", () => {
       const bounds = resolveWaterBounds([-20, -20, 20, 20]);
       const sim = new WaterSimulationState(bounds, () => true);
@@ -387,6 +448,15 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       // 3 stamps + 1 break sentinel (w = -1) between pre-teleport and post-teleport chains
       expect(count).toBe(4);
       expect(outTrail.slice(0, count).some((v) => v.w < 0)).toBe(true);
+
+      sim.reset();
+      for (let i = 0; i < 24; i++) {
+        sim.recordWakePoint(.1 * i, 1, 2.5, { foamOnly: true, time: i / 8 });
+      }
+      sim.recordWakePoint(4, 5, 2.5, { emitter: "second", foamOnly: true, time: 2.9 });
+      sim.recordWakePoint(4, 5.2, 2.5, { emitter: "second", foamOnly: true, time: 3 });
+      const sharedCount = sim.packGpuTrail(3, outTrail, outBound);
+      expect(outTrail.slice(0, sharedCount).filter((point) => point.x === 4 && point.w > 0)).toHaveLength(2);
     });
   });
 
@@ -417,6 +487,9 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       expect(physCoeffs.deepX).toBeCloseTo(expectedCx, 6);
       expect(physCoeffs.deepZ).toBeCloseTo(expectedCz, 6);
       expect(physCoeffs.deepX + physCoeffs.deepZ).toBeLessThanOrEqual(0.46);
+      const fastest = computeWaveStencilCoeffs(rectBounds, [64, 64], Number.MAX_VALUE);
+      expect(fastest.deepX + fastest.deepZ).toBeCloseTo(.46, 12);
+      expect(fastest.deepX).toBeGreaterThan(0);
     });
 
     it("keeps rectangular CPU wave reference numerically stable and damps dry shoreline cells to zero", () => {
@@ -512,10 +585,40 @@ describe("@pressmake/three-runtime/reactive-water", () => {
         isWebGL2: true,
       });
       expect(transferred.encoding).toBe("raw");
-      expect(transferred.texture).toBe(floatTex);
+      expect(transferred.texture?.image.data).toBe(rawFloats);
+      expect(transferred.texture?.minFilter).toBe(THREE.LinearFilter);
+      expect(floatTex.minFilter).toBe(THREE.NearestFilter);
+      expect(floatTex.version).toBe(0);
+      const privateTextureDispose = vi.spyOn(transferred.texture!, "dispose");
       transferred.dispose();
       transferred.dispose(); // idempotent
       expect(floatDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(privateTextureDispose).toHaveBeenCalledTimes(1);
+    });
+
+    it("bakes signed texel centers once and revisits the upload format when sampling support changes", () => {
+      const bounds = resolveWaterBounds([-4, 2, 4, 6]);
+      const depth = vi.fn((x, z) => x + z - 4);
+      const support = { supportsHalfFloatLinear: true, supportsFloatLinear: false, isWebGL2: true };
+      const baked = createBathymetryResource({ bounds, depth, bakeResolution: [4, 2], ...support });
+      expect(depth.mock.calls).toEqual([
+        [-3, 3], [-1, 3], [1, 3], [3, 3],
+        [-3, 5], [-1, 5], [1, 5], [3, 5],
+      ]);
+      expect(baked.texture?.type).toBe(THREE.HalfFloatType);
+      expect(baked.sampleDepthCpu(-2, 4)).toBe(-2);
+      expect(baked.isWetCpu(0, 4)).toBe(false);
+      const half = vi.spyOn(baked.texture!, "dispose");
+      baked.configure({ ...support, supportsHalfFloatLinear: false });
+      expect(baked.encoding).toBe("normalized-u8");
+      expect(baked.sampleDepthCpu(2, 4)).toBe(2);
+      expect(half).toHaveBeenCalledTimes(1);
+      expect(depth).toHaveBeenCalledTimes(8);
+      baked.dispose();
+
+      const texture = new THREE.DataTexture(new Uint16Array([0x7e00]), 1, 1, THREE.RedFormat, THREE.HalfFloatType);
+      expect(() => createBathymetryResource({ bounds, depth: { texture }, bakeResolution: [4, 2], ...support }))
+        .toThrow("non-finite samples");
     });
 
     it("filters ContactBus water events within 0.35 m of y and unsubscribes on dispose", () => {
@@ -559,7 +662,7 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       });
       expect(ripples[0]!.z).toBe(-10);
 
-      // Accepted: water land within 0.35 m of y = 1.0
+      // Accepted on its fixed tick even when emitted ahead of the presentation clock.
       water.prepare(camera, { time: 2.0 });
       bus.emit({
         kind: "land",
@@ -571,9 +674,13 @@ describe("@pressmake/three-runtime/reactive-water", () => {
         surface: "water",
         intensity: 0.8,
       });
+      water.stepFixed(1);
+      water.stepFixed(2);
+      expect(ripples[0]!.z).toBe(-10);
+      water.stepFixed(3);
       expect(ripples[0]!.x).toBe(3);
       expect(ripples[0]!.y).toBe(-2);
-      expect(ripples[0]!.z).toBe(2.0);
+      expect(ripples[0]!.z).toBeCloseTo(2 * FIXED_DT);
 
       // Unsubscribe on dispose
       water.dispose();
@@ -587,6 +694,7 @@ describe("@pressmake/three-runtime/reactive-water", () => {
         surface: "water",
         intensity: 0.9,
       });
+      water.stepFixed(4);
       expect(ripples[1]!.z).toBe(-10);
     });
   });
@@ -692,6 +800,58 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       w3.dispose();
     });
 
+    it("revalidates actual attachments at their working size and recovers at a supported size", () => {
+      const env = createMockWebGLRenderer({
+        rejectTarget: (target) => target.depthTexture !== null && target.width > 1000,
+      });
+      const water = createReactiveWater(new THREE.Scene(), {
+        renderer: env.renderer, bounds: [-6, -4, 6, 4], depth: 1.2, tier: "high-desktop",
+        wave: { resolution: [48, 24] }, optics: { bedScene: new THREE.Scene() },
+      });
+      const wave = (findWaterMesh(water.group).material as THREE.ShaderMaterial).uniforms.uHeight!.value;
+      water.resize(1600, 900);
+      expect(water.getStatus()).toMatchObject({ backend: "gpu-lite", reason: "incomplete-bed-depth-fbo" });
+      expect((findWaterMesh(water.group).material as THREE.ShaderMaterial).uniforms.uHeight!.value).toBe(wave);
+      water.resize(720, 420);
+      expect(water.getStatus()).toMatchObject({ backend: "gpu-full", reason: null });
+      expect((findWaterMesh(water.group).material as THREE.ShaderMaterial).uniforms.uHeight!.value).toBe(wave);
+      water.dispose();
+    });
+
+    it("uses the actual viewport for auto tiers and skips HDR probes on an explicitly low tier", () => {
+      const env = createMockWebGLRenderer({ width: 1280, height: 720 });
+      const create = (tier?: "low-capability") => createReactiveWater(new THREE.Scene(), {
+        renderer: env.renderer, bounds: [-6, -4, 6, 4], depth: 1.2, ...(tier ? { tier } : {}),
+      });
+      const low = create("low-capability");
+      expect(env.gl.createFramebuffer).not.toHaveBeenCalled();
+      expect(low.getStatus().backend).toBe("software");
+      low.dispose();
+
+      const auto = create();
+      auto.resize(390, 810);
+      expect(auto.getStatus()).toMatchObject({ backend: "gpu-lite", tier: "mobile-portrait" });
+      auto.setTier("high-desktop");
+      auto.resize(400, 820);
+      expect(auto.getStatus()).toMatchObject({ backend: "gpu-full", tier: "high-desktop" });
+      auto.dispose();
+    });
+
+    it("keeps the active backend retryable if a staged tier change throws", () => {
+      const env = createMockWebGLRenderer();
+      const water = createReactiveWater(new THREE.Scene(), {
+        renderer: env.renderer, bounds: [-6, -4, 6, 4], depth: 1.2, tier: "low-capability",
+      });
+      const originalMesh = findWaterMesh(water.group);
+      env.mock.clear.mockImplementationOnce(() => { throw new Error("host renderer failure"); });
+      expect(() => water.setTier("high-desktop")).toThrow("host renderer failure");
+      expect(water.getStatus().backend).toBe("software");
+      expect(findWaterMesh(water.group)).toBe(originalMesh);
+      water.setTier("high-desktop");
+      expect(water.getStatus().backend).toBe("gpu-full");
+      water.dispose();
+    });
+
     it("restores ALL renderer & GL state via try/finally across normal passes and throwing callbacks", () => {
       let shouldThrowInBed = false;
       const bedScene = new THREE.Scene();
@@ -714,8 +874,8 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       });
       expect(water.getStatus()).toMatchObject({
         backend: "gpu-full",
-        refraction: true,
-        planarReflection: true,
+        refraction: false,
+        planarReflection: false,
       });
 
       const hostRt = new THREE.WebGLRenderTarget(512, 512);
@@ -725,9 +885,15 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       env.renderer.setClearColor("#abcdef", 0.42);
       env.mock.xr.enabled = true;
       env.mock.shadowMap.autoUpdate = true;
+      env.mock.shadowMap.needsUpdate = true;
       env.mock.toneMapping = THREE.ACESFilmicToneMapping;
       env.mock.toneMappingExposure = 1.25;
       env.renderer.setRenderTarget(hostRt, 3, 2);
+      env.renderer.setViewport(2, 5, 31, 39);
+      env.renderer.state.viewport(new THREE.Vector4(9, 7, 24, 31));
+      env.renderer.state.scissor(new THREE.Vector4(3, 4, 10, 11));
+      env.renderer.state.setScissorTest(true);
+      env.renderer.state.buffers.color.setMask(false);
 
       const before = env.getStateSnapshot();
       const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 100);
@@ -735,6 +901,7 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       water.stepFixed(1);
       water.prepare(camera, { time: 0.016 });
       expect(env.getStateSnapshot()).toEqual(before);
+      expect(water.getStatus()).toMatchObject({ refraction: true, planarReflection: true });
 
       // Now throw during bed capture -> renderer state MUST STILL be 100% restored, including water visibility!
       shouldThrowInBed = true;
@@ -802,6 +969,14 @@ describe("@pressmake/three-runtime/reactive-water", () => {
         refraction: true,
         planarReflection: true,
       });
+      env.mock.capabilities.reverseDepthBuffer = true;
+      water.prepare(persp, { time: 0.25 });
+      expect(water.getStatus()).toMatchObject({ refraction: false, planarReflection: false });
+      env.mock.capabilities.reverseDepthBuffer = false;
+      env.mock.capabilities.logarithmicDepthBuffer = true;
+      water.prepare(persp, { time: 0.26 });
+      expect(water.getStatus()).toMatchObject({ refraction: false, planarReflection: false });
+      env.mock.capabilities.logarithmicDepthBuffer = false;
 
       // Context loss prevents default, transitions to "lost", pauses draws
       const lostEvent = new Event("webglcontextlost", { cancelable: true });
@@ -986,6 +1161,37 @@ describe("@pressmake/three-runtime/reactive-water", () => {
   });
 
   describe("Option A analytical shallow-water caustics math & shader contract", () => {
+    it("matches finite-differenced Snell projection for oblique sunlight and a rectangular mixed-curvature stencil", () => {
+      const light = new THREE.Vector3(.42, .85, -.31).normalize();
+      const dx = .23, dz = .37, depth = .7, eta = 1 / 1.333;
+      const h = (x: number, z: number, mixed = .11) => .04 - .16 * x * x + mixed * x * z - .21 * z * z;
+      const hit = (x: number, z: number, mixed: number) => {
+        const N = new THREE.Vector3(.32 * x - mixed * z, 1, -mixed * x + .42 * z).normalize();
+        const mu = N.dot(light);
+        const refracted = light.clone().multiplyScalar(-eta)
+          .addScaledVector(N, eta * mu - Math.sqrt(1 - eta * eta * (1 - mu * mu)));
+        const distance = (depth + h(x, z, mixed)) / -refracted.y;
+        return new THREE.Vector2(x + refracted.x * distance, z + refracted.z * distance);
+      };
+      const eps = 1e-5;
+      const columns = (mixed: number) => [
+        hit(eps, 0, mixed).sub(hit(-eps, 0, mixed)).multiplyScalar(.5 / eps),
+        hit(0, eps, mixed).sub(hit(0, -eps, mixed)).multiplyScalar(.5 / eps),
+      ] as const;
+      const [Jx, Jz] = columns(.11);
+      const [liteJx, liteJz] = columns(0);
+      const options = {
+        hC: h(0, 0), hE: h(dx, 0), hW: h(-dx, 0), hS: h(0, dz), hN: h(0, -dz),
+        hPP: h(dx, dz), hPM: h(dx, -dz), hMP: h(-dx, dz), hMM: h(-dx, -dz),
+        dx, dz, depth, sunDir: light.toArray(), intensity: .5, receiverMaxRgb: .4,
+      };
+      const full = evaluateAnalyticalCausticsCpu(options);
+      const lite = evaluateAnalyticalCausticsCpu({ ...options, mode: "lite" });
+      expect(full.j).toBeCloseTo(Jx.x * Jz.y - Jx.y * Jz.x, 7);
+      expect(lite.j).toBeCloseTo(liteJx.x + liteJz.y - 1, 7);
+      expect(full.j).not.toBeCloseTo(lite.j, 3);
+    });
+
     it("is neutral on flat water, focuses on convex crests, rejects concave troughs, and respects depth/turbidity/sun/headroom caps", () => {
       // Flat water => j = 1, focus = 0, focusGain = 0
       const flat = evaluateAnalyticalCausticsCpu({
@@ -1083,6 +1289,7 @@ describe("@pressmake/three-runtime/reactive-water", () => {
       expect(fragOff).not.toContain("evalCausticShimmerOnly");
       expect(fragOff).not.toContain("waterCutout");
       expect(fragOff).not.toContain("bowFoam");
+      expect((findWaterMesh(wOff.group).material as THREE.ShaderMaterial).uniforms).not.toHaveProperty("uCausticsIntensity");
       wOff.dispose();
 
       // Caustics on, gpu-full => 9-tap full Jacobian determinant

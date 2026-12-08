@@ -1,10 +1,17 @@
 import * as THREE from "three";
-import { withRestoredRendererState } from "./gl-state.js";
+import {
+  bindWaterTarget,
+  getWaterGroups,
+  leaveWaterCapture,
+  tryEnterWaterCapture,
+  withRestoredRendererState,
+} from "./gl-state.js";
 import { clampNumber } from "./types.js";
 
 export interface BedCaptureOptions {
   readonly renderer: THREE.WebGLRenderer;
   readonly bedScene: THREE.Scene;
+  readonly physicalSize: readonly [number, number];
   readonly scale: number;
   readonly maxTextureSize: number;
 }
@@ -18,14 +25,16 @@ export class BedCapturePass {
   readonly target: THREE.WebGLRenderTarget;
   private readonly scale: number;
   private readonly maxTextureSize: number;
+  private validated = false;
   private disposed = false;
 
   constructor(private readonly options: BedCaptureOptions) {
-    this.scale = clampNumber(options.scale, 0.25, 1.0);
-    this.maxTextureSize = Math.max(64, Math.floor(options.maxTextureSize));
-    this.target = new THREE.WebGLRenderTarget(1, 1, {
+    this.scale = Number.isFinite(options.scale) ? clampNumber(options.scale, 0.25, 1) : 0.75;
+    this.maxTextureSize = options.maxTextureSize;
+    const [width, height] = this.dimensions(...options.physicalSize);
+    this.target = new THREE.WebGLRenderTarget(width, height, {
       type: THREE.HalfFloatType,
-      depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
+      depthTexture: new THREE.DepthTexture(width, height, THREE.UnsignedIntType),
     });
   }
 
@@ -39,26 +48,42 @@ export class BedCapturePass {
 
   resize(physicalWidth: number, physicalHeight: number): void {
     if (this.disposed) return;
-    const w = Math.max(1, Math.min(this.maxTextureSize, Math.round(physicalWidth * this.scale)));
-    const h = Math.max(1, Math.min(this.maxTextureSize, Math.round(physicalHeight * this.scale)));
-    if (this.target.width !== w || this.target.height !== h) {
-      this.target.setSize(w, h);
-    }
+    const [w, h] = this.dimensions(physicalWidth, physicalHeight);
+    if (this.validated && this.target.width === w && this.target.height === h) return;
+    this.target.setSize(w, h);
+    const { renderer } = this.options;
+    withRestoredRendererState(renderer, () => bindWaterTarget(renderer, this.target, "incomplete-bed-depth-fbo"));
+    this.validated = true;
   }
 
-  capture(camera: THREE.Camera, hiddenObjects?: readonly THREE.Object3D[]): void {
+  private dimensions(physicalWidth: number, physicalHeight: number): [number, number] {
+    const scale = Math.min(this.scale, this.maxTextureSize / Math.max(physicalWidth, physicalHeight));
+    return [Math.max(1, Math.round(physicalWidth * scale)), Math.max(1, Math.round(physicalHeight * scale))];
+  }
+
+  capture(camera: THREE.Camera): void {
     if (this.disposed) return;
     const { renderer, bedScene } = this.options;
-    withRestoredRendererState(
-      renderer,
-      () => {
-        if (renderer.xr) renderer.xr.enabled = false;
-        if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
+    if (!tryEnterWaterCapture(renderer)) return;
+    try {
+      withRestoredRendererState(renderer, () => {
+        renderer.xr.enabled = false;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.shadowMap.needsUpdate = false;
+        renderer.autoClear = renderer.autoClearColor = renderer.autoClearDepth = true;
+        renderer.autoClearStencil = false;
+        renderer.state.buffers.color?.setMask(true);
+        renderer.state.buffers.depth.setMask(true);
+        renderer.setClearColor(0, 0);
         renderer.setRenderTarget(this.target);
         renderer.render(bedScene, camera);
-      },
-      hiddenObjects && hiddenObjects.length > 0 ? { hiddenObjects } : undefined,
-    );
+      }, {
+        sceneBackground: { scene: bedScene, background: bedScene.background },
+        hiddenObjects: getWaterGroups(renderer),
+      });
+    } finally {
+      leaveWaterCapture(renderer);
+    }
   }
 
   dispose(): void {

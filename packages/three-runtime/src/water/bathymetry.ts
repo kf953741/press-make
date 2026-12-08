@@ -19,71 +19,59 @@ export interface ResolvedBathymetry {
   readonly height: number;
   readonly sampleDepthCpu: (x: number, z: number) => number;
   readonly isWetCpu: (x: number, z: number) => boolean;
+  readonly configure: (support: BathymetrySamplingSupport) => void;
   readonly dispose: () => void;
 }
 
-export interface CreateBathymetryOptions {
-  readonly bounds: ResolvedBounds;
-  readonly depth: WaterDepth;
-  readonly bakeResolution: readonly [number, number];
+interface BathymetrySamplingSupport {
+  readonly maxTextureSize?: number;
   readonly supportsHalfFloatLinear: boolean;
   readonly supportsFloatLinear: boolean;
   readonly isWebGL2: boolean;
 }
 
+export interface CreateBathymetryOptions extends BathymetrySamplingSupport {
+  readonly bounds: ResolvedBounds;
+  readonly depth: WaterDepth;
+  readonly bakeResolution: readonly [number, number];
+}
+
 function readTextureChannelValues(texture: THREE.DataTexture): {
-  values: Float32Array;
+  data: Float32Array;
   width: number;
   height: number;
-} | null {
-  const image = texture.image as {
-    data?: ArrayBufferView | null;
-    width?: number;
-    height?: number;
-  } | null;
-  if (!image || !image.data || !image.width || !image.height) return null;
-  const width = Math.floor(image.width);
-  const height = Math.floor(image.height);
-  if (width <= 0 || height <= 0) return null;
-  const totalPixels = width * height;
-  const data = image.data;
-
-  let stride = 1;
-  if (texture.format === THREE.RGBAFormat) stride = 4;
-  else if (texture.format === THREE.RGFormat) stride = 2;
-  else if (texture.format === THREE.RedFormat) stride = 1;
-  else if ("length" in data && typeof (data as Uint8Array).length === "number") {
-    stride = Math.max(1, Math.round((data as Uint8Array).length / totalPixels));
+} {
+  const { data, width, height } = texture.image;
+  const stride = texture.format === THREE.RedFormat ? 1
+    : texture.format === THREE.RGFormat ? 2
+    : texture.format === THREE.RGBAFormat ? 4 : 0;
+  const total = width * height;
+  if (!stride || !Number.isSafeInteger(total) || !Number.isInteger(width) ||
+      !Number.isInteger(height) || width <= 0 || height <= 0 ||
+      !data || !("length" in data) || data.length !== total * stride) {
+    throw new RangeError("Reactive water depth texture must contain a complete CPU-backed red channel");
   }
 
-  const out = new Float32Array(totalPixels);
-  if (data instanceof Uint16Array && texture.type === THREE.HalfFloatType) {
-    for (let i = 0; i < totalPixels; i++) {
-      const v = THREE.DataUtils.fromHalfFloat(data[i * stride] ?? 0);
-      out[i] = Number.isFinite(v) ? v : 0;
-    }
-    return { values: out, width, height };
+  let readValue: (index: number) => number;
+  if (texture.type === THREE.HalfFloatType && data instanceof Uint16Array) {
+    readValue = (index) => THREE.DataUtils.fromHalfFloat(data[index]!);
+  } else if (texture.type === THREE.FloatType && data instanceof Float32Array) {
+    readValue = (index) => data[index]!;
+  } else if (texture.type === THREE.UnsignedByteType && (data instanceof Uint8Array || data instanceof Uint8ClampedArray)) {
+    readValue = (index) => data[index]! / 255;
+  } else if (texture.type === THREE.ByteType && data instanceof Int8Array) {
+    readValue = (index) => Math.max(-1, data[index]! / 127);
+  } else {
+    throw new RangeError("Reactive water depth texture has an unsupported data type");
   }
-  if (data instanceof Float32Array) {
-    for (let i = 0; i < totalPixels; i++) {
-      const v = data[i * stride] ?? 0;
-      out[i] = Number.isFinite(v) ? v : 0;
-    }
-    return { values: out, width, height };
+
+  const values = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const value = readValue(i * stride);
+    if (!Number.isFinite(value)) throw new RangeError("Reactive water depth texture contains non-finite samples");
+    values[i] = value;
   }
-  if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
-    for (let i = 0; i < totalPixels; i++) {
-      out[i] = (data[i * stride] ?? 0) / 255;
-    }
-    return { values: out, width, height };
-  }
-  if (data instanceof Int8Array) {
-    for (let i = 0; i < totalPixels; i++) {
-      out[i] = (data[i * stride] ?? 0) / 127;
-    }
-    return { values: out, width, height };
-  }
-  return null;
+  return { data: values, width, height };
 }
 
 function createSignedNormalizedByteTexture(
@@ -172,12 +160,10 @@ function makeCpuGridSampler(
 }
 
 export function createBathymetryResource(options: CreateBathymetryOptions): ResolvedBathymetry {
-  const { bounds, depth, bakeResolution, supportsHalfFloatLinear, supportsFloatLinear, isWebGL2 } = options;
-
-  // 1. Uniform depth: NO sampler texture allocated.
+  const { bounds, depth } = options;
   if (typeof depth === "number") {
-    if (!Number.isFinite(depth)) {
-      throw new RangeError("Reactive water uniform depth must be a finite number");
+    if (!Number.isFinite(Math.fround(depth))) {
+      throw new RangeError("Reactive water uniform depth must be a finite float");
     }
     return {
       encoding: "uniform",
@@ -190,161 +176,142 @@ export function createBathymetryResource(options: CreateBathymetryOptions): Reso
       sampleDepthCpu: () => depth,
       isWetCpu: (x, z) =>
         depth > 0 && x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ,
+      configure: () => {},
       dispose: () => {},
     };
   }
 
-  // 2. Analytical callback depth: bake ONCE at texel centers preserving signed depth.
+  let source: THREE.DataTexture | null = null;
+  let values: Float32Array;
+  let width: number;
+  let height: number;
   if (typeof depth === "function") {
-    const width = Math.max(2, Math.floor(bakeResolution[0]));
-    const height = Math.max(2, Math.floor(bakeResolution[1]));
-    const values = new Float32Array(width * height);
-
+    width = Math.max(2, Math.floor(options.bakeResolution[0]));
+    height = Math.max(2, Math.floor(options.bakeResolution[1]));
+    values = new Float32Array(width * height);
     for (let row = 0; row < height; row++) {
       const z = bounds.minZ + ((row + 0.5) / height) * bounds.spanZ;
       for (let col = 0; col < width; col++) {
         const x = bounds.minX + ((col + 0.5) / width) * bounds.spanX;
-        const sampled = depth(x, z);
+        const sampled = Math.fround(depth(x, z));
         if (!Number.isFinite(sampled)) {
-          throw new RangeError(`Reactive water depth callback returned non-finite value at (${x}, ${z})`);
+          throw new RangeError(`Reactive water depth callback returned a non-finite float at (${x}, ${z})`);
         }
         values[row * width + col] = sampled;
       }
     }
-
-    const sampleDepthCpu = makeCpuGridSampler(bounds, values, width, height);
-    let disposed = false;
-
-    if (isWebGL2 && supportsHalfFloatLinear) {
-      const halfData = new Uint16Array(width * height);
-      for (let i = 0; i < values.length; i++) {
-        halfData[i] = THREE.DataUtils.toHalfFloat(clampNumber(values[i]!, -65504, 65504));
-      }
-      const tex = new THREE.DataTexture(halfData, width, height, THREE.RedFormat, THREE.HalfFloatType);
-      tex.minFilter = THREE.LinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.wrapS = THREE.ClampToEdgeWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.name = "ReactiveWaterBakedBathymetryR16F";
-      tex.needsUpdate = true;
-
-      return {
-        encoding: "raw",
-        uniformDepth: 0,
-        texture: tex,
-        rangeOffset: 0,
-        rangeScale: 1,
-        width,
-        height,
-        sampleDepthCpu,
-        isWetCpu: (x, z) =>
-          x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ && sampleDepthCpu(x, z) > 0,
-        dispose: () => {
-          if (disposed) return;
-          disposed = true;
-          tex.dispose();
-        },
-      };
-    }
-
-    const repacked = createSignedNormalizedByteTexture(values, width, height, isWebGL2);
-    return {
-      encoding: "normalized-u8",
-      uniformDepth: 0,
-      texture: repacked.texture,
-      rangeOffset: repacked.rangeOffset,
-      rangeScale: repacked.rangeScale,
-      width,
-      height,
-      sampleDepthCpu,
-      isWetCpu: (x, z) =>
-        x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ && sampleDepthCpu(x, z) > 0,
-      dispose: () => {
-        if (disposed) return;
-        disposed = true;
-        repacked.texture.dispose();
-      },
-    };
+  } else {
+    source = depth.texture;
+    ({ data: values, width, height } = readTextureChannelValues(source));
   }
 
-  // 3. Prebuilt DataTexture ({ texture, ownership?: "borrow" | "transfer" })
-  const sourceTexture = depth.texture;
-  const ownership = depth.ownership ?? "borrow";
-  const decoded = readTextureChannelValues(sourceTexture);
-  const width = decoded?.width ?? (sourceTexture.image as { width?: number } | null)?.width ?? 1;
-  const height = decoded?.height ?? (sourceTexture.image as { height?: number } | null)?.height ?? 1;
-
-  const isHalfFloat = sourceTexture.type === THREE.HalfFloatType;
-  const isFloat = sourceTexture.type === THREE.FloatType;
-  const isRedFormat = sourceTexture.format === THREE.RedFormat;
-
-  const canSampleDirectly =
-    (!isRedFormat || isWebGL2) &&
-    (!isHalfFloat || (isWebGL2 && supportsHalfFloatLinear)) &&
-    (!isFloat || supportsFloatLinear);
-
-  const sampleDepthCpu = decoded
-    ? makeCpuGridSampler(bounds, decoded.values, decoded.width, decoded.height)
-    : () => 1;
-
+  const ownedSource = typeof depth !== "function" && depth.ownership === "transfer" ? source : null;
+  const sampleDepthCpu = makeCpuGridSampler(bounds, values, width, height);
+  let samplingKey = "";
+  let encoding: BathymetryEncoding = "raw";
+  let texture: THREE.DataTexture | null = null;
+  let rangeOffset = 0;
+  let rangeScale = 1;
   let disposed = false;
 
-  if (canSampleDirectly) {
-    return {
-      encoding: "raw",
-      uniformDepth: 0,
-      texture: sourceTexture,
-      rangeOffset: 0,
-      rangeScale: 1,
-      width,
-      height,
-      sampleDepthCpu,
-      isWetCpu: (x, z) =>
-        x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ && sampleDepthCpu(x, z) > 0,
-      dispose: () => {
-        if (disposed) return;
-        disposed = true;
-        if (ownership === "transfer") {
-          sourceTexture.dispose();
-        }
-      },
-    };
-  }
+  const configure = (support: BathymetrySamplingSupport): void => {
+    const limit = support.maxTextureSize ?? Infinity;
+    const w = Math.min(width, limit);
+    const h = Math.min(height, limit);
+    const fits = w === width && h === height;
+    const direct = source && fits && source.type !== THREE.ByteType &&
+      (support.isWebGL2 || source.format === THREE.RGBAFormat) &&
+      (source.type !== THREE.FloatType || support.supportsFloatLinear) &&
+      (source.type !== THREE.HalfFloatType || (support.isWebGL2 && support.supportsHalfFloatLinear));
+    const half = !source && support.isWebGL2 && support.supportsHalfFloatLinear;
+    const nextKey = direct ? "raw" : `${w}x${h}:${half ? "half" : support.isWebGL2 ? "u8-red" : "u8-rgba"}`;
+    if (samplingKey === nextKey) return;
 
-  // Repack unsupported sampling format into signed-range normalized byte texture.
-  const fallbackValues = decoded?.values ?? new Float32Array([1]);
-  const repacked = createSignedNormalizedByteTexture(
-    fallbackValues,
-    decoded?.width ?? 1,
-    decoded?.height ?? 1,
-    isWebGL2,
-  );
+    let samples = values;
+    if (!fits) {
+      samples = new Float32Array(w * h);
+      for (let row = 0; row < h; row++) {
+        const z = bounds.minZ + ((row + 0.5) / h) * bounds.spanZ;
+        for (let col = 0; col < w; col++) {
+          const x = bounds.minX + ((col + 0.5) / w) * bounds.spanX;
+          samples[row * w + col] = sampleDepthCpu(x, z);
+        }
+      }
+    }
+
+    let nextTexture: THREE.DataTexture;
+    let nextEncoding: BathymetryEncoding = "raw";
+    let nextOffset = 0;
+    let nextScale = 1;
+    if (direct && source) {
+      // Use the original upload for canonical R16F inputs such as Reedlight.
+      // Other textures get a private data view with the water sampling conventions.
+      const canonical = source.version > 0 && !source.flipY && source.unpackAlignment === 1 &&
+        source.colorSpace === THREE.NoColorSpace && source.internalFormat === null &&
+        source.minFilter === THREE.LinearFilter && source.magFilter === THREE.LinearFilter &&
+        source.wrapS === THREE.ClampToEdgeWrapping && source.wrapT === THREE.ClampToEdgeWrapping;
+      nextTexture = canonical ? source : makeDepthTexture(source.image.data, w, h, source.format as THREE.PixelFormat, source.type);
+    } else if (half) {
+      const halfData = Uint16Array.from(samples, (value) => THREE.DataUtils.toHalfFloat(clampNumber(value, -65504, 65504)));
+      nextTexture = makeDepthTexture(halfData, w, h, THREE.RedFormat, THREE.HalfFloatType);
+    } else {
+      const repacked = createSignedNormalizedByteTexture(samples, w, h, support.isWebGL2);
+      nextTexture = repacked.texture;
+      nextEncoding = "normalized-u8";
+      nextOffset = repacked.rangeOffset;
+      nextScale = repacked.rangeScale;
+    }
+
+    if (texture !== source) texture?.dispose();
+    texture = nextTexture;
+    encoding = nextEncoding;
+    rangeOffset = nextOffset;
+    rangeScale = nextScale;
+    samplingKey = nextKey;
+  };
+
+  configure(options);
   return {
-    encoding: "normalized-u8",
+    get encoding() { return encoding; },
     uniformDepth: 0,
-    texture: repacked.texture,
-    rangeOffset: repacked.rangeOffset,
-    rangeScale: repacked.rangeScale,
-    width: decoded?.width ?? 1,
-    height: decoded?.height ?? 1,
+    get texture() { return texture; },
+    get rangeOffset() { return rangeOffset; },
+    get rangeScale() { return rangeScale; },
+    width,
+    height,
     sampleDepthCpu,
     isWetCpu: (x, z) =>
       x >= bounds.minX && x <= bounds.maxX && z >= bounds.minZ && z <= bounds.maxZ && sampleDepthCpu(x, z) > 0,
+    configure,
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      repacked.texture.dispose();
-      if (ownership === "transfer") {
-        sourceTexture.dispose();
-      }
+      if (texture !== source) texture?.dispose();
+      ownedSource?.dispose();
     },
   };
+}
+
+function makeDepthTexture(
+  data: NonNullable<ConstructorParameters<typeof THREE.DataTexture>[0]>,
+  width: number,
+  height: number,
+  format: THREE.PixelFormat,
+  type: THREE.TextureDataType,
+): THREE.DataTexture {
+  const texture = new THREE.DataTexture(data, width, height, format, type);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  texture.name = "ReactiveWaterBathymetry";
+  return texture;
 }
 
 export function buildFieldUvGlsl(bounds: ResolvedBounds): string {
   return `
   vec2 fieldUV(vec2 p) {
-    return (p - vec2(${bounds.minX.toFixed(6)}, ${bounds.minZ.toFixed(6)})) / vec2(${bounds.spanX.toFixed(6)}, ${bounds.spanZ.toFixed(6)});
+    return (p - vec2(${bounds.centerX.toExponential(12)}, ${bounds.centerZ.toExponential(12)}))
+      / vec2(${bounds.spanX.toExponential(12)}, ${bounds.spanZ.toExponential(12)}) + 0.5;
   }
 `;
 }
@@ -363,14 +330,14 @@ export function buildBathymetrySamplerGlsl(encoding: BathymetryEncoding): string
   uniform sampler2D uBathymetry;
   uniform vec2 uBathymetryRange;
   float sampleBathymetry(vec2 uv) {
-    return uBathymetryRange.x + texture2D(uBathymetry, uv).r * uBathymetryRange.y;
+    return uBathymetryRange.x + textureLod(uBathymetry, uv, 0.0).r * uBathymetryRange.y;
   }
 `;
   }
   return `
   uniform sampler2D uBathymetry;
   float sampleBathymetry(vec2 uv) {
-    return texture2D(uBathymetry, uv).r;
+    return textureLod(uBathymetry, uv, 0.0).r;
   }
 `;
 }

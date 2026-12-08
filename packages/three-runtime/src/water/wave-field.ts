@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { FIXED_DT } from "../physics.js";
 import { buildBathymetrySamplerGlsl, type ResolvedBathymetry } from "./bathymetry.js";
-import { withRestoredRendererState } from "./gl-state.js";
+import { bindWaterTarget, validateWaterMaterial, withRestoredRendererState } from "./gl-state.js";
 import {
   WATER_GPU_RING_COUNT,
   WATER_GPU_TRAIL_POINTS,
@@ -31,7 +31,7 @@ export interface WaveStencilCoeffs {
  * - Preserves Reedlight's exact equal-cell arithmetic (deep 0.229, shallow 0.08) when cells are square
  *   and no explicit `speedMps` override is passed.
  * - For rectangular domains or explicit `speedMps`, computes Cx,Cz = (c*dt/dx, c*dt/dz)^2 and scales
- *   proportionally so Cx + Cz <= 0.46, keeping world-space propagation isotropic and unconditionally stable.
+ *   proportionally so Cx + Cz <= 0.46, keeping propagation isotropic within the CFL limit.
  */
 export function computeWaveStencilCoeffs(
   bounds: ResolvedBounds,
@@ -56,25 +56,15 @@ export function computeWaveStencilCoeffs(
     };
   }
 
-  let rawCx: number;
-  let rawCz: number;
-  if (typeof speedMps === "number" && Number.isFinite(speedMps) && speedMps > 0) {
-    const stepDist = speedMps * FIXED_DT;
-    rawCx = (stepDist / dx) * (stepDist / dx);
-    rawCz = (stepDist / dz) * (stepDist / dz);
-  } else {
-    // Default isotropic generalization of Reedlight's 0.229 + 0.229 = 0.458 budget.
-    const invDx2 = 1 / (dx * dx);
-    const invDz2 = 1 / (dz * dz);
-    const norm = (WATER_LEGACY_DEEP_COEFF * 2) / (invDx2 + invDz2);
-    rawCx = invDx2 * norm;
-    rawCz = invDz2 * norm;
-  }
-
-  const sum = rawCx + rawCz;
-  const scale = sum > WATER_MAX_CFL_SUM ? WATER_MAX_CFL_SUM / sum : 1;
-  const deepX = rawCx * scale;
-  const deepZ = rawCz * scale;
+  const smallestCell = Math.min(dx, dz);
+  const weightX = (smallestCell / dx) ** 2;
+  const weightZ = (smallestCell / dz) ** 2;
+  const weightSum = weightX + weightZ;
+  const coefficient = speedMps === undefined
+    ? (2 * WATER_LEGACY_DEEP_COEFF) / weightSum
+    : Math.min(WATER_MAX_CFL_SUM / weightSum, ((speedMps * FIXED_DT) / smallestCell) ** 2);
+  const deepX = weightX * coefficient;
+  const deepZ = weightZ * coefficient;
   const shallowX = deepX * WATER_SHALLOW_RATIO;
   const shallowZ = deepZ * WATER_SHALLOW_RATIO;
 
@@ -83,7 +73,7 @@ export function computeWaveStencilCoeffs(
     deepZ,
     shallowX,
     shallowZ,
-    equalCell: Math.abs(deepX - deepZ) <= 1e-7 && Math.abs(shallowX - shallowZ) <= 1e-7,
+    equalCell: isSquareCell,
     dx,
     dz,
   };
@@ -99,6 +89,17 @@ export interface QueuedImpulse {
 export interface QueuedTickBatch {
   readonly tick: number;
   readonly impulses: readonly QueuedImpulse[];
+}
+
+interface OrderedImpulse {
+  readonly order: number;
+  readonly impulse: QueuedImpulse;
+}
+
+interface ContactImpulse extends OrderedImpulse {
+  readonly x: number;
+  readonly z: number;
+  readonly ring: boolean;
 }
 
 export interface WakeStamp {
@@ -143,7 +144,8 @@ const MAX_STORED_TICK_QUEUE = 64;
  * Survives backend switches and context loss/restoration cleanly.
  */
 export class WaterSimulationState {
-  private readonly pendingImpulses: QueuedImpulse[] = [];
+  private readonly pendingImpulses: OrderedImpulse[] = [];
+  private readonly contactImpulses = new Map<number, ContactImpulse[]>();
   private readonly tickQueue: QueuedTickBatch[] = [];
   private readonly emitters = new Map<string, EmitterTracker>();
   private readonly gpuRings: ImpactRing[] = [];
@@ -154,9 +156,9 @@ export class WaterSimulationState {
   private nextSoftwareRipple = 0;
   private lastAcceptedTick: number | null = null;
   private simClock = 0;
-  private presentationClock = 0;
   private _droppedSteps = 0;
   private nextChainId = 1;
+  private nextImpulseOrder = 0;
 
   constructor(
     private readonly bounds: ResolvedBounds,
@@ -165,10 +167,6 @@ export class WaterSimulationState {
 
   get droppedSteps(): number {
     return this._droppedSteps;
-  }
-
-  get currentTime(): number {
-    return this.presentationClock;
   }
 
   get simulationTime(): number {
@@ -183,10 +181,9 @@ export class WaterSimulationState {
     return this.tickQueue.length;
   }
 
-  setPresentationTime(seconds: number): void {
-    if (Number.isFinite(seconds)) {
-      this.presentationClock = seconds;
-    }
+  private isWet(x: number, z: number): boolean {
+    return x >= this.bounds.minX && x <= this.bounds.maxX &&
+      z >= this.bounds.minZ && z <= this.bounds.maxZ && this.isWetCheck(x, z);
   }
 
   addImpulse(
@@ -194,7 +191,7 @@ export class WaterSimulationState {
     z: number,
     strength: number,
     radius: number,
-    options?: { ring?: boolean; time?: number },
+    options?: { ring?: boolean; time?: number; tick?: number },
   ): boolean {
     if (
       !Number.isFinite(x) ||
@@ -205,57 +202,70 @@ export class WaterSimulationState {
     ) {
       return false;
     }
-    if (
-      x < this.bounds.minX ||
-      x > this.bounds.maxX ||
-      z < this.bounds.minZ ||
-      z > this.bounds.maxZ
-    ) {
-      return false;
+    const tick = options?.tick;
+    if (tick !== undefined && (!Number.isSafeInteger(tick) ||
+        (this.lastAcceptedTick !== null && tick <= this.lastAcceptedTick))) return false;
+    if (!this.isWet(x, z)) return false;
+
+    return this.queueWetImpulse(x, z, strength, radius, options);
+  }
+
+  private queueWetImpulse(
+    x: number, z: number, strength: number, radius: number,
+    options?: { ring?: boolean; time?: number; tick?: number },
+  ): boolean {
+    const tick = options?.tick;
+    const impulse: QueuedImpulse = {
+      u: 0.5 + (x - this.bounds.centerX) / this.bounds.spanX,
+      v: 0.5 + (z - this.bounds.centerZ) / this.bounds.spanZ,
+      strength: clampNumber(strength, -2, 2),
+      radius: Math.max(0.02, radius),
+    };
+    const order = this.nextImpulseOrder++;
+    const ring = Boolean(options?.ring);
+    if (tick !== undefined) {
+      let contacts = this.contactImpulses.get(tick);
+      if (!contacts) {
+        if (this.contactImpulses.size >= MAX_STORED_TICK_QUEUE) return false;
+        contacts = [];
+        this.contactImpulses.set(tick, contacts);
+      }
+      if (contacts.length >= WATER_MAX_IMPULSES_PER_TICK) return false;
+      contacts.push({ x, z, impulse, order, ring });
+      return true;
     }
-    if (!this.isWetCheck(x, z)) return false;
-
-    const clampedStrength = clampNumber(strength, -2.0, 2.0);
-    const clampedRadius = Math.max(0.02, radius);
-    const timestamp =
-      typeof options?.time === "number" && Number.isFinite(options.time)
-        ? options.time
-        : this.presentationClock;
-
-    // Snapshot FIFO per tick: retain oldest 8 impulses.
     if (this.pendingImpulses.length < WATER_MAX_IMPULSES_PER_TICK) {
-      this.pendingImpulses.push({
-        u: (x - this.bounds.minX) / this.bounds.spanX,
-        v: (z - this.bounds.minZ) / this.bounds.spanZ,
-        strength: clampedStrength,
-        radius: clampedRadius,
-      });
+      this.pendingImpulses.push({ order, impulse });
     }
+    const time = options?.time;
+    this.recordImpact(x, z, impulse, ring, time !== undefined && Number.isFinite(time) ? time : this.simClock);
+    return true;
+  }
 
-    const visibleRing = Boolean(options?.ring);
+  private recordImpact(x: number, z: number, impulse: QueuedImpulse, visibleRing: boolean, time: number): void {
+    const strength = Math.abs(impulse.strength);
     if (visibleRing) {
       this.gpuRings.unshift({
         x,
         z,
-        t: timestamp,
-        strength: Math.min(1, Math.abs(clampedStrength) * 2.3),
+        t: time,
+        strength: Math.min(1, strength * 2.3),
       });
       if (this.gpuRings.length > WATER_GPU_RING_COUNT) {
         this.gpuRings.pop();
       }
     }
 
-    if (visibleRing || Math.abs(clampedStrength) >= SOFTWARE_RING_MIN_STRENGTH) {
+    if (visibleRing || strength >= SOFTWARE_RING_MIN_STRENGTH) {
       this.softwareRipples[this.nextSoftwareRipple]!.set(
         x,
         z,
-        timestamp,
-        Math.min(1, Math.abs(clampedStrength) * (1.5 + clampedRadius)),
+        time,
+        Math.min(1, strength * (1.5 + impulse.radius)),
       );
       this.nextSoftwareRipple = (this.nextSoftwareRipple + 1) % WATER_SOFTWARE_RING_COUNT;
     }
 
-    return true;
   }
 
   recordWakePoint(
@@ -267,6 +277,7 @@ export class WaterSimulationState {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(speed)) return false;
     const absSpeed = Math.abs(speed);
     if (absSpeed <= WAKE_MIN_SPEED) return false;
+    if (!options?.foamOnly && !this.isWet(x, z)) return false;
 
     const emitterKey = options?.emitter ?? "default";
     let tracker = this.emitters.get(emitterKey);
@@ -306,6 +317,7 @@ export class WaterSimulationState {
     let teleported = false;
     if (tracker.hasLast) {
       const dist = Math.hypot(x - tracker.lastX, z - tracker.lastZ);
+      if (!options?.foamOnly && dist < 0.035) return false;
       if (dist > WAKE_TELEPORT_DISTANCE) {
         teleported = true;
         tracker.chainId = this.nextChainId++;
@@ -333,31 +345,35 @@ export class WaterSimulationState {
     if (!options?.foamOnly && !teleported) {
       const wakeStrength = Math.min(0.24, 0.055 + absSpeed * 0.042);
       const wakeRadius = Math.min(0.52, 0.20 + absSpeed * 0.04);
-      this.addImpulse(x, z, wakeStrength, wakeRadius, { ring: false, time: timestamp });
+      this.queueWetImpulse(x, z, wakeStrength, wakeRadius, { time: timestamp });
     }
 
     return true;
   }
 
   stepFixed(tick: number): boolean {
-    if (!Number.isFinite(tick)) return false;
-    const normalizedTick = Math.floor(tick);
-    if (this.lastAcceptedTick !== null && normalizedTick <= this.lastAcceptedTick) {
+    if (!Number.isSafeInteger(tick)) return false;
+    if (this.lastAcceptedTick !== null && tick <= this.lastAcceptedTick) {
       // Duplicate or out-of-order tick: discard stale pending impulses without double-stepping.
       this.pendingImpulses.length = 0;
       return false;
     }
 
-    const batch: QueuedTickBatch = {
-      tick: normalizedTick,
-      impulses: this.pendingImpulses.slice(0, WATER_MAX_IMPULSES_PER_TICK),
-    };
+    const contacts = this.contactImpulses.get(tick) ?? [];
+    const impulseBatch = [...this.pendingImpulses, ...contacts]
+      .sort((a, b) => a.order - b.order)
+      .slice(0, WATER_MAX_IMPULSES_PER_TICK);
+    for (const contact of contacts) {
+      this.recordImpact(contact.x, contact.z, contact.impulse, contact.ring, this.simClock);
+    }
+    for (const pendingTick of this.contactImpulses.keys()) {
+      if (pendingTick <= tick) this.contactImpulses.delete(pendingTick);
+    }
     this.pendingImpulses.length = 0;
-    this.lastAcceptedTick = normalizedTick;
+    this.lastAcceptedTick = tick;
     this.simClock += FIXED_DT;
-    this.presentationClock = Math.max(this.presentationClock, this.simClock);
 
-    this.tickQueue.push(batch);
+    this.tickQueue.push({ tick, impulses: impulseBatch.map((entry) => entry.impulse) });
     if (this.tickQueue.length > MAX_STORED_TICK_QUEUE) {
       const overflow = this.tickQueue.length - MAX_STORED_TICK_QUEUE;
       this.tickQueue.splice(0, overflow);
@@ -407,6 +423,7 @@ export class WaterSimulationState {
     let activeStampCount = 0;
     let previousChainId: number | null = null;
 
+    const activeEmitters: EmitterTracker[] = [];
     for (const [key, tracker] of this.emitters) {
       while (tracker.stamps.length > 0 && seconds - tracker.stamps[tracker.stamps.length - 1]!.t > WAKE_LIFETIME) {
         tracker.stamps.pop();
@@ -415,14 +432,20 @@ export class WaterSimulationState {
         if (seconds - tracker.lastTime > WAKE_LIFETIME) {
           this.emitters.delete(key);
         }
-        continue;
+      } else {
+        activeEmitters.push(tracker);
       }
+    }
 
-      for (let i = 0; i < tracker.stamps.length && writeIndex < WATER_GPU_TRAIL_POINTS; i++) {
+    for (const [emitterIndex, tracker] of activeEmitters.entries()) {
+      const remainingEmitters = activeEmitters.length - emitterIndex;
+      const limit = writeIndex + Math.floor((WATER_GPU_TRAIL_POINTS - writeIndex) / remainingEmitters);
+      for (let i = 0; i < tracker.stamps.length && writeIndex < limit; i++) {
         const stamp = tracker.stamps[i]!;
+        if (stamp.t > seconds) continue;
         if (previousChainId !== null && previousChainId !== stamp.chainId) {
           // Insert a chain-break sentinel if there is room for at least 1 stamp after it.
-          if (writeIndex + 1 >= WATER_GPU_TRAIL_POINTS) break;
+          if (writeIndex + 1 >= limit) break;
           outTrail[writeIndex++]!.set(0, 0, 0, -1);
         }
         const age = Math.max(0, seconds - stamp.t);
@@ -449,16 +472,19 @@ export class WaterSimulationState {
     outRings: readonly THREE.Vector4[],
     outBound: THREE.Vector4,
   ): number {
-    while (this.gpuRings.length > 0 && seconds - this.gpuRings[this.gpuRings.length - 1]!.t > GPU_RING_LIFETIME) {
-      this.gpuRings.pop();
-    }
     outBound.set(Infinity, Infinity, -Infinity, -Infinity);
-    const count = Math.min(this.gpuRings.length, WATER_GPU_RING_COUNT);
-    for (let i = 0; i < count; i++) {
+    let count = 0;
+    for (let i = 0; i < this.gpuRings.length; ) {
       const hit = this.gpuRings[i]!;
-      const age = Math.max(0, seconds - hit.t);
+      const age = seconds - hit.t;
+      if (age > GPU_RING_LIFETIME) {
+        this.gpuRings.splice(i, 1);
+        continue;
+      }
+      i++;
+      if (age < 0) continue;
       const radius = 0.28 + age * 1.47;
-      outRings[i]!.set(hit.x, hit.z, age, hit.strength);
+      outRings[count++]!.set(hit.x, hit.z, age, hit.strength);
       outBound.set(
         Math.min(outBound.x, hit.x - radius),
         Math.min(outBound.y, hit.z - radius),
@@ -474,6 +500,7 @@ export class WaterSimulationState {
 
   reset(): void {
     this.pendingImpulses.length = 0;
+    this.contactImpulses.clear();
     this.tickQueue.length = 0;
     this.emitters.clear();
     this.gpuRings.length = 0;
@@ -483,8 +510,9 @@ export class WaterSimulationState {
     this.nextSoftwareRipple = 0;
     this.lastAcceptedTick = null;
     this.simClock = 0;
-    this.presentationClock = 0;
     this._droppedSteps = 0;
+    this.nextChainId = 1;
+    this.nextImpulseOrder = 0;
   }
 }
 
@@ -499,6 +527,7 @@ void main() {
 function buildWaveStepFragmentShader(
   bathymetry: ResolvedBathymetry,
   equalCell: boolean,
+  squareBounds: boolean,
 ): string {
   const bathymetryGlsl = buildBathymetrySamplerGlsl(bathymetry.encoding);
   const laplacianExpr = equalCell
@@ -538,7 +567,7 @@ ${laplacianExpr}
     * mix(0.74, 0.977, shoreline * smoothstep(0.007, 0.062, edge));
   for (int n = 0; n < ${WATER_MAX_IMPULSES_PER_TICK}; n++) {
     if (n >= count) break;
-    vec2 off = (vUv - dots[n].xy) * uFieldSpan / dots[n].w;
+    vec2 off = (vUv - dots[n].xy)${squareBounds ? "" : " * uFieldSpan"} / dots[n].w;
     speed += dots[n].z * exp(-dot(off, off) * 1.7);
   }
   gl_FragColor = vec4(clamp((prior.r + speed) * 0.997, -1.3, 1.3), speed, 0., 1.) * shoreline;
@@ -562,6 +591,7 @@ export class GpuWaveField {
   );
   private readonly quadGeometry: THREE.PlaneGeometry;
   private readonly material: THREE.ShaderMaterial;
+  private readonly impulseRadiusUnit: number;
   private readonly scene: THREE.Scene;
   private readonly camera = new THREE.Camera();
   private readonly uniforms: Record<string, THREE.IUniform>;
@@ -577,6 +607,8 @@ export class GpuWaveField {
     this.resolution = [Math.max(2, Math.floor(resolution[0])), Math.max(2, Math.floor(resolution[1]))];
     this.texel = new THREE.Vector2(1 / this.resolution[0], 1 / this.resolution[1]);
     this.coeffs = computeWaveStencilCoeffs(bounds, this.resolution, speedMps);
+    const squareBounds = bounds.spanX === bounds.spanZ;
+    this.impulseRadiusUnit = squareBounds ? bounds.spanX : 1;
 
     this.front = this.createTarget();
     try {
@@ -604,7 +636,7 @@ export class GpuWaveField {
       name: "ReactiveWaterWaveStep",
       uniforms: this.uniforms,
       vertexShader: FULLSCREEN_VERTEX,
-      fragmentShader: buildWaveStepFragmentShader(bathymetry, this.coeffs.equalCell),
+      fragmentShader: buildWaveStepFragmentShader(bathymetry, this.coeffs.equalCell, squareBounds),
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
@@ -618,7 +650,8 @@ export class GpuWaveField {
     this.scene.add(quad);
 
     try {
-      this.reset();
+      validateWaterMaterial(renderer, quad, "wave-shader-compile-failed");
+      this.clearTargets(true);
     } catch (err) {
       this.dispose();
       throw err;
@@ -643,11 +676,16 @@ export class GpuWaveField {
 
   reset(): void {
     if (this.disposed) return;
+    this.clearTargets(false);
+  }
+
+  private clearTargets(validate: boolean): void {
     withRestoredRendererState(this.renderer, () => {
-      this.renderer.autoClear = true;
       this.renderer.setClearColor(0x000000, 0);
-      for (const target of [this.front, this.back]) {
-        this.renderer.setRenderTarget(target);
+      this.renderer.state?.buffers?.color?.setMask(true);
+      for (const target of [this.back, this.front]) {
+        if (validate) bindWaterTarget(this.renderer, target, "incomplete-wave-fbo");
+        else this.renderer.setRenderTarget(target);
         this.renderer.clear(true, false, false);
       }
     });
@@ -662,12 +700,15 @@ export class GpuWaveField {
     const count = Math.min(impulses.length, WATER_MAX_IMPULSES_PER_TICK);
     for (let i = 0; i < count; i++) {
       const imp = impulses[i]!;
-      this.dots[i]!.set(imp.u, imp.v, imp.strength, imp.radius);
+      this.dots[i]!.set(imp.u, imp.v, imp.strength, imp.radius / this.impulseRadiusUnit);
     }
 
     withRestoredRendererState(this.renderer, () => {
       if (this.renderer.xr) this.renderer.xr.enabled = false;
-      if (this.renderer.shadowMap) this.renderer.shadowMap.autoUpdate = false;
+      if (this.renderer.shadowMap) {
+        this.renderer.shadowMap.autoUpdate = false;
+        this.renderer.shadowMap.needsUpdate = false;
+      }
       this.renderer.toneMapping = THREE.NoToneMapping;
       this.renderer.autoClear = true;
 

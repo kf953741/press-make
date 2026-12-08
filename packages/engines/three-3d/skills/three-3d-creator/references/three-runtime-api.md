@@ -50,7 +50,8 @@ renderer.render(scene, camera);
 ```
 
 - **Automatic 3-tier fallback**: `gpu-full` (HalfFloat ping-pong waves + optional bed refraction + planar `Reflector`), `gpu-lite` (balanced/mobile, cheap Fresnel + procedural floor, zero extra optics FBOs), and `software` (SwiftShader/`low-capability`, zero persistent water FBOs, single scene mesh). Inspect via `water.getStatus()`.
-- **Bathymetry & styling**: Positive depth is submerged, `0` is shoreline, negative is dry (`surface.clipDry` defaults `true`). Optional `style` hooks (`cutout`, `gpu`, `software`) compile out completely when omitted.
+- Positive depth is submerged, zero is shoreline and negative is dry. `surface.clipDry` defaults to `true`. Depth callbacks are sampled once at texel centers. A supplied `DataTexture` contains a CPU-backed red channel and is borrowed by default.
+- Emit contact events before `stepFixed(tick)` with the matching tick number. The water keeps the oldest eight impulses for each tick. The optional `style` hooks compile into the surface shader. Prefix their uniforms with a game-specific name.
 
 ## 2. Live ArtRecipe (`@pressmake/three-runtime` / `/live-art-recipe`)
 

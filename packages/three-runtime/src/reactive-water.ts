@@ -7,7 +7,10 @@ import { resolveCausticsConfig, type ResolvedCausticsConfig } from "./water/caus
 import {
   bumpRendererContextGeneration,
   isUnsupportedOpticsCamera,
+  isWaterCaptureActive,
   probeReactiveWaterCapabilities,
+  registerWaterGroup,
+  WaterBackendError,
   type ReactiveWaterCapabilities,
 } from "./water/gl-state.js";
 import { BedCapturePass } from "./water/optics.js";
@@ -90,7 +93,9 @@ function mapDefaultContactEvent(
   if (event.kind !== "land" && event.kind !== "air_takeoff" && event.kind !== "ground_carve") {
     return null;
   }
-  if (!Number.isFinite(event.position[1]) || Math.abs(event.position[1] - waterY) > WATER_CONTACT_PLANE_TOLERANCE) {
+  const y = event.position[1];
+  if (!Number.isFinite(y) || y < waterY - WATER_CONTACT_PLANE_TOLERANCE ||
+      y > waterY + WATER_CONTACT_PLANE_TOLERANCE) {
     return null;
   }
   const intensity = clampNumber(Number.isFinite(event.intensity) ? event.intensity : 0.5, 0, 1.5);
@@ -196,12 +201,19 @@ export function createReactiveWater(
   let viewportWidth = initialViewport.width;
   let viewportHeight = initialViewport.height;
   let viewportDpr = initialViewport.dpr;
-  let resizedOnce = false;
+  let explicitTier = options.tier;
+  const preferredTier = () =>
+    explicitTier ?? detectRenderCapabilityTier(undefined, { width: viewportWidth, height: viewportHeight });
+  let requestedTier = preferredTier();
 
-  let requestedTier: RenderCapabilityTier =
-    options.tier ?? detectRenderCapabilityTier(undefined, { width: viewportWidth, height: viewportHeight });
-
-  let caps = probeReactiveWaterCapabilities(renderer);
+  const probeCapabilities = () => probeReactiveWaterCapabilities(renderer, requestedTier === "low-capability");
+  let caps = probeCapabilities();
+  const bathymetrySupport = () => ({
+    supportsHalfFloatLinear: caps.halfFloatLinearSupported,
+    supportsFloatLinear: caps.floatLinearSupported,
+    isWebGL2: caps.isWebGL2,
+    maxTextureSize: caps.maxTextureSize,
+  });
   const bakeRes: readonly [number, number] = caps.isSoftware || requestedTier === "low-capability"
     ? [Math.min(128, caps.maxTextureSize), Math.min(128, caps.maxTextureSize)]
     : [Math.min(256, caps.maxTextureSize), Math.min(256, caps.maxTextureSize)];
@@ -210,9 +222,7 @@ export function createReactiveWater(
     bounds: fieldBounds,
     depth: options.depth,
     bakeResolution: bakeRes,
-    supportsHalfFloatLinear: caps.halfFloatLinearSupported,
-    supportsFloatLinear: caps.floatLinearSupported,
-    isWebGL2: caps.isWebGL2,
+    ...bathymetrySupport(),
   });
 
   const isWetCheck = options.isWet
@@ -230,7 +240,6 @@ export function createReactiveWater(
   const group = new THREE.Group();
   group.name = "PressMakeReactiveWater";
   group.userData.pressmakeRole = "water";
-  scene.add(group);
 
   let activeBackend: ReactiveWaterBackend = "software";
   let effectiveTier: RenderCapabilityTier = requestedTier;
@@ -243,19 +252,18 @@ export function createReactiveWater(
   let lastFramePlanar = false;
   let lastPreparedTime = 0;
   let causticsClock = 0;
+  let waveFadeStart: number | null = null;
+  let hasBuiltBackend = false;
   let contextLost = caps.contextLost;
   let disposed = false;
 
   const invViewProjMatrix = new THREE.Matrix4();
   const viewProjMatrix = new THREE.Matrix4();
 
-  const applySizesToActiveBackend = (): void => {
-    const physW = Math.max(1, Math.round(viewportWidth * viewportDpr));
-    const physH = Math.max(1, Math.round(viewportHeight * viewportDpr));
-    bedCapture?.resize(physW, physH);
-    gpuSurface?.resize(physW, physH);
-    resizedOnce = true;
-  };
+  const physicalSize = (): readonly [number, number] => [
+    Math.max(1, Math.round(viewportWidth * viewportDpr)),
+    Math.max(1, Math.round(viewportHeight * viewportDpr)),
+  ];
 
   const disposeActiveBackend = (): void => {
     gpuSurface?.dispose();
@@ -280,7 +288,7 @@ export function createReactiveWater(
     backend: "gpu-full" | "gpu-lite" | "software",
   ): readonly [number, number] => {
     if (backend === "software") {
-      return resolveWaterGrid(options.surface?.segments ?? ([1, 1] as const), 256, "surface.segments");
+      return [1, 1];
     }
     const defaultSeg = backend === "gpu-full" ? 64 : 24;
     return resolveWaterGrid(options.surface?.segments ?? ([defaultSeg, defaultSeg] as const), 512, "surface.segments");
@@ -312,9 +320,10 @@ export function createReactiveWater(
       let nextBed: BedCapturePass | null = null;
       let nextGpuSurface: GpuWaterSurface | null = null;
 
-      const tryBuildGpu = (mode: "gpu-full" | "gpu-lite"): boolean => {
+      const tryBuildGpu = (mode: "gpu-full" | "gpu-lite"): void => {
         const waveRes = resolveWaveResolution(mode);
         const segs = resolveSurfaceSegments(mode);
+        const size = physicalSize();
 
         // Retain a compatible existing wave field across gpu-full <-> gpu-lite swaps.
         if (
@@ -333,6 +342,7 @@ export function createReactiveWater(
           nextBed = new BedCapturePass({
             renderer,
             bedScene: options.optics.bedScene,
+            physicalSize: size,
             scale: options.optics.bedScale ?? 0.75,
             maxTextureSize: caps.maxTextureSize,
           });
@@ -341,7 +351,6 @@ export function createReactiveWater(
         nextGpuSurface = new GpuWaterSurface({
           mode,
           renderer,
-          hostScene: scene,
           fieldBounds,
           surfaceBounds,
           y: waterY,
@@ -357,6 +366,7 @@ export function createReactiveWater(
             ? { color: nextBed.colorTexture, depth: nextBed.depthTexture }
             : null,
           reflection: mode === "gpu-full" ? reflectionConfig : false,
+          physicalSize: size,
           maxTextureSize: caps.maxTextureSize,
           palette: currentPalette,
           sunDirection,
@@ -364,7 +374,8 @@ export function createReactiveWater(
           caustics,
         });
 
-        return true;
+        nextBed?.resize(...size);
+        nextGpuSurface.resize(renderer, ...size);
       };
 
       const cleanupStagedGpu = (): void => {
@@ -379,30 +390,31 @@ export function createReactiveWater(
         reuseWave = false;
       };
 
-      let builtGpu = false;
       if (targetBackend === "gpu-full") {
         try {
-          builtGpu = tryBuildGpu("gpu-full");
+          tryBuildGpu("gpu-full");
         } catch (err) {
           cleanupStagedGpu();
+          if (!(err instanceof WaterBackendError)) throw err;
           targetBackend = "gpu-lite";
           targetTier = "balanced-laptop";
-          targetReason = err instanceof Error ? err.message : "gpu-full-init-failed";
+          targetReason = err.message;
         }
       }
 
-      if (!builtGpu && targetBackend === "gpu-lite") {
+      if (targetBackend === "gpu-lite") {
         try {
-          builtGpu = tryBuildGpu("gpu-lite");
+          tryBuildGpu("gpu-lite");
         } catch (err) {
           cleanupStagedGpu();
+          if (!(err instanceof WaterBackendError)) throw err;
           targetBackend = "software";
           targetTier = "low-capability";
-          targetReason = err instanceof Error ? err.message : "gpu-lite-init-failed";
+          targetReason = err.message;
         }
       }
 
-      if (builtGpu && nextWave && nextGpuSurface) {
+      if (nextWave && nextGpuSurface) {
         const committedWave: GpuWaveField = nextWave;
         const committedSurface: GpuWaterSurface = nextGpuSurface;
         const committedBed: BedCapturePass | null = nextBed;
@@ -415,12 +427,9 @@ export function createReactiveWater(
         activeBackend = targetBackend;
         effectiveTier = targetTier;
         fallbackReason = targetReason;
-        lastFrameRefraction = committedBed !== null;
-        lastFramePlanar = committedSurface.hasPlanarReflection;
-
-        if (resizedOnce) {
-          applySizesToActiveBackend();
-        }
+        lastFrameRefraction = lastFramePlanar = false;
+        if (hasBuiltBackend && !reuseWave) waveFadeStart = lastPreparedTime;
+        hasBuiltBackend = true;
 
         prevGpuSurface?.dispose();
         prevSoftwareSurface?.dispose();
@@ -434,7 +443,7 @@ export function createReactiveWater(
 
     // Software fallback: ZERO persistent water FBOs, single mesh in host scene pass.
     const swSegs = resolveSurfaceSegments("software");
-    const nextSoftware = new SoftwareWaterSurface({
+    const softwareOptions = {
       renderer,
       fieldBounds,
       surfaceBounds,
@@ -448,7 +457,15 @@ export function createReactiveWater(
       sunDirection,
       style: options.style,
       caustics,
-    });
+    };
+    let nextSoftware: SoftwareWaterSurface;
+    try {
+      nextSoftware = new SoftwareWaterSurface(softwareOptions);
+    } catch (err) {
+      if (!(err instanceof WaterBackendError) || !options.style) throw err;
+      targetReason = err.message;
+      nextSoftware = new SoftwareWaterSurface({ ...softwareOptions, style: undefined });
+    }
 
     group.add(nextSoftware.mesh);
     softwareSurface = nextSoftware;
@@ -460,6 +477,7 @@ export function createReactiveWater(
     fallbackReason = targetReason;
     lastFrameRefraction = false;
     lastFramePlanar = false;
+    hasBuiltBackend = true;
 
     prevGpuSurface?.dispose();
     prevSoftwareSurface?.dispose();
@@ -467,8 +485,32 @@ export function createReactiveWater(
     prevWave?.dispose();
   };
 
-  // Initialize active backend.
-  buildBackend(resolveDesiredBackend(requestedTier, caps, needsBed, needsReflection));
+  const desiredBackend = () => resolveDesiredBackend(requestedTier, caps, needsBed, needsReflection);
+  const changeRequestedTier = (tier: RenderCapabilityTier): void => {
+    if (tier === requestedTier) return;
+    const previousTier = requestedTier;
+    const previousCaps = caps;
+    requestedTier = tier;
+    if (contextLost) return;
+    try {
+      caps = probeCapabilities();
+      buildBackend(desiredBackend());
+    } catch (error) {
+      requestedTier = previousTier;
+      caps = previousCaps;
+      throw error;
+    }
+  };
+
+  try {
+    buildBackend(desiredBackend());
+  } catch (err) {
+    disposeActiveBackend();
+    bathymetry.dispose();
+    throw err;
+  }
+  scene.add(group);
+  const unregisterGroup = registerWaterGroup(renderer, group);
 
   // Subscribe to optional ContactBus (unsubscribed cleanly in dispose()).
   const unsubscribeContacts = options.contacts?.bus
@@ -479,6 +521,7 @@ export function createReactiveWater(
           if (!mapped) return;
           sim.addImpulse(event.position[0], event.position[2], mapped.strength, mapped.radius, {
             ring: event.kind === "land" || event.kind === "air_takeoff",
+            tick: event.tick,
           });
           return;
         }
@@ -486,17 +529,15 @@ export function createReactiveWater(
         if (!mapped) return;
         sim.addImpulse(event.position[0], event.position[2], mapped.strength, mapped.radius, {
           ring: mapped.ring,
+          tick: event.tick,
         });
       })
     : null;
 
   // WebGL context loss / restoration handling.
   const canvas = renderer.domElement;
-  const onContextLost = (event: Event): void => {
-    if (typeof event.preventDefault === "function") {
-      event.preventDefault();
-    }
-    if (disposed) return;
+  const pauseForLostContext = (): void => {
+    if (disposed || contextLost) return;
     contextLost = true;
     bumpRendererContextGeneration(renderer);
     disposeActiveBackend();
@@ -504,19 +545,17 @@ export function createReactiveWater(
     effectiveTier = "low-capability";
     fallbackReason = "webgl-context-lost";
   };
+  const onContextLost = (event: Event): void => {
+    event.preventDefault();
+    pauseForLostContext();
+  };
 
   const onContextRestored = (): void => {
     if (disposed) return;
-    contextLost = false;
-    bumpRendererContextGeneration(renderer);
-    if (bathymetry.texture) {
-      bathymetry.texture.needsUpdate = true;
-    }
-    caps = probeReactiveWaterCapabilities(renderer, { bypassCache: true });
-    buildBackend(resolveDesiredBackend(requestedTier, caps, needsBed, needsReflection));
-    if (resizedOnce) {
-      applySizesToActiveBackend();
-    }
+    caps = probeCapabilities();
+    contextLost = caps.contextLost;
+    bathymetry.configure(bathymetrySupport());
+    buildBackend(desiredBackend());
   };
 
   canvas?.addEventListener?.("webglcontextlost", onContextLost);
@@ -552,29 +591,10 @@ export function createReactiveWater(
     },
 
     prepare(camera: THREE.Camera, frame?: ReactiveWaterFrameOptions): void {
-      if (disposed) return;
+      if (disposed || isWaterCaptureActive(renderer)) return;
 
-      // Detect silent context loss if event wasn't fired yet.
-      let glLost = contextLost;
-      if (!glLost) {
-        try {
-          const gl = typeof renderer.getContext === "function" ? renderer.getContext() : null;
-          if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) {
-            glLost = true;
-          }
-        } catch {
-          glLost = false;
-        }
-      }
-      if (glLost) {
-        if (activeBackend !== "lost") {
-          contextLost = true;
-          bumpRendererContextGeneration(renderer);
-          disposeActiveBackend();
-          activeBackend = "lost";
-          effectiveTier = "low-capability";
-          fallbackReason = "webgl-context-lost";
-        }
+      if (contextLost || renderer.getContext().isContextLost()) {
+        pauseForLostContext();
         sim.drainAllStepsWithoutGpu();
         return;
       }
@@ -584,14 +604,13 @@ export function createReactiveWater(
           ? frame.time
           : sim.simulationTime;
       const advancing = sim.queuedStepCount > 0 || seconds !== lastPreparedTime;
-      sim.setPresentationTime(seconds);
 
       const waves =
         typeof frame?.waves === "number" && Number.isFinite(frame.waves)
           ? Math.max(0, frame.waves)
           : 1;
       const reducedMotion = Boolean(frame?.reducedMotion);
-      if (!reducedMotion) {
+      if (caustics.enabled && !reducedMotion) {
         causticsClock = seconds;
       }
 
@@ -609,9 +628,11 @@ export function createReactiveWater(
         sim.drainAllStepsWithoutGpu();
         softwareSurface.uniforms.uTime!.value = seconds;
         softwareSurface.uniforms.uWaves!.value = waves;
-        (softwareSurface.uniforms.uLight!.value as THREE.Vector3).copy(sunDirection);
-        softwareSurface.uniforms.uCausticsTime!.value = causticsClock;
-        softwareSurface.uniforms.uExposure!.value = exposure;
+        if (caustics.enabled) {
+          (softwareSurface.uniforms.uLight!.value as THREE.Vector3).copy(sunDirection);
+          softwareSurface.uniforms.uCausticsTime!.value = causticsClock;
+          softwareSurface.uniforms.uExposure!.value = exposure;
+        }
         lastPreparedTime = seconds;
         return;
       }
@@ -622,6 +643,11 @@ export function createReactiveWater(
       const batches = sim.prepareBatchesForPresentation();
       for (const batch of batches) {
         waveField.stepOnce(batch.impulses);
+        if (renderer.getContext().isContextLost()) {
+          pauseForLostContext();
+          sim.drainAllStepsWithoutGpu();
+          return;
+        }
         sim.commitOneStep();
       }
 
@@ -638,12 +664,12 @@ export function createReactiveWater(
 
       gpuSurface.uniforms.uHeight!.value = waveField.texture;
       gpuSurface.uniforms.uTime!.value = seconds;
-      gpuSurface.uniforms.uWaves!.value = waves;
+      const fieldFade = waveFadeStart === null ? 1 : clampNumber((seconds - waveFadeStart) / 0.15, 0, 1);
+      if (fieldFade === 1) waveFadeStart = null;
+      gpuSurface.uniforms.uWaves!.value = waves * fieldFade;
       gpuSurface.uniforms.uTrailCount!.value = trailCount;
       gpuSurface.uniforms.uRingCount!.value = ringCount;
       (gpuSurface.uniforms.uLight!.value as THREE.Vector3).copy(sunDirection);
-      gpuSurface.uniforms.uCausticsTime!.value = causticsClock;
-      gpuSurface.uniforms.uExposure!.value = exposure;
 
       if (camera instanceof THREE.PerspectiveCamera) {
         gpuSurface.uniforms.uAspect!.value = Number.isFinite(camera.aspect) && camera.aspect > 0 ? camera.aspect : 1;
@@ -651,34 +677,27 @@ export function createReactiveWater(
       }
 
       if (caustics.enabled) {
-        viewProjMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-        invViewProjMatrix.copy(viewProjMatrix).invert();
-        (gpuSurface.uniforms.uInvViewProj!.value as THREE.Matrix4).copy(invViewProjMatrix);
+        gpuSurface.uniforms.uCausticsTime!.value = causticsClock;
+        gpuSurface.uniforms.uExposure!.value = exposure;
+        if (bedCapture) {
+          viewProjMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+          invViewProjMatrix.copy(viewProjMatrix).invert();
+          (gpuSurface.uniforms.uInvViewProj!.value as THREE.Matrix4).copy(invViewProjMatrix);
+        }
       }
 
       if (activeBackend === "gpu-full") {
-        if (!resizedOnce) {
-          const vp = readRendererViewport(renderer);
-          viewportWidth = vp.width;
-          viewportHeight = vp.height;
-          viewportDpr = vp.dpr;
-          applySizesToActiveBackend();
-        }
-
         const unsupported = isUnsupportedOpticsCamera(renderer, camera);
+        gpuSurface.uniforms.uUseBedRefraction!.value = 0;
+        lastFrameRefraction = false;
         if (unsupported) {
-          gpuSurface.uniforms.uUseBedRefraction!.value = 0;
           gpuSurface.uniforms.uUsePlanarReflection!.value = 0;
-          lastFrameRefraction = false;
           lastFramePlanar = false;
         } else {
           if (bedCapture) {
-            bedCapture.capture(camera, [group]);
+            bedCapture.capture(camera);
             gpuSurface.uniforms.uUseBedRefraction!.value = 1;
             lastFrameRefraction = true;
-          } else {
-            gpuSurface.uniforms.uUseBedRefraction!.value = 0;
-            lastFrameRefraction = false;
           }
 
           if (gpuSurface.hasPlanarReflection) {
@@ -703,6 +722,7 @@ export function createReactiveWater(
     resize(width: number, height: number, dpr?: number): void {
       if (disposed) return;
       if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      const previousSize = physicalSize();
       viewportWidth = Math.max(1, width);
       viewportHeight = Math.max(1, height);
       if (typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0) {
@@ -711,18 +731,33 @@ export function createReactiveWater(
         const currentDpr = renderer.getPixelRatio();
         if (Number.isFinite(currentDpr) && currentDpr > 0) viewportDpr = currentDpr;
       }
-      applySizesToActiveBackend();
+      const tier = preferredTier();
+      if (tier !== requestedTier) {
+        changeRequestedTier(tier);
+        return;
+      }
+      if (contextLost) return;
+      const size = physicalSize();
+      const desired = desiredBackend();
+      if (activeBackend === "gpu-lite" && desired.backend === "gpu-full" &&
+          (fallbackReason === "incomplete-bed-depth-fbo" || fallbackReason === "incomplete-reflector-fbo") &&
+          (size[0] !== previousSize[0] || size[1] !== previousSize[1])) {
+        buildBackend(desired);
+        return;
+      }
+      try {
+        bedCapture?.resize(...size);
+        gpuSurface?.resize(renderer, ...size);
+      } catch (err) {
+        if (!(err instanceof WaterBackendError)) throw err;
+        buildBackend({ backend: "gpu-lite", effectiveTier: "balanced-laptop", reason: err.message });
+      }
     },
 
     setTier(tier: RenderCapabilityTier): void {
-      if (disposed || requestedTier === tier) return;
-      requestedTier = tier;
-      if (contextLost) return;
-      caps = probeReactiveWaterCapabilities(renderer);
-      buildBackend(resolveDesiredBackend(requestedTier, caps, needsBed, needsReflection));
-      if (resizedOnce) {
-        applySizesToActiveBackend();
-      }
+      if (disposed) return;
+      changeRequestedTier(tier);
+      explicitTier = tier;
     },
 
     setPalette(palette: WaterPalette): void {
@@ -745,12 +780,11 @@ export function createReactiveWater(
 
     reset(): void {
       if (disposed) return;
+      if (!contextLost) waveField?.reset();
       sim.reset();
       lastPreparedTime = 0;
       causticsClock = 0;
-      if (!contextLost) {
-        waveField?.reset();
-      }
+      waveFadeStart = null;
       gpuSurface?.reset();
     },
 
@@ -760,6 +794,7 @@ export function createReactiveWater(
       canvas?.removeEventListener?.("webglcontextlost", onContextLost);
       canvas?.removeEventListener?.("webglcontextrestored", onContextRestored);
       unsubscribeContacts?.();
+      unregisterGroup();
       disposeActiveBackend();
       bathymetry.dispose();
       group.removeFromParent();

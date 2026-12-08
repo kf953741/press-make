@@ -23,7 +23,8 @@ interface CachedProbeEntry {
 
 const probeCache = new WeakMap<THREE.WebGLRenderer, CachedProbeEntry>();
 const contextGenerationMap = new WeakMap<THREE.WebGLRenderer, number>();
-const activeReflectionRenderers = new WeakSet<THREE.WebGLRenderer>();
+const activeWaterCaptures = new WeakSet<THREE.WebGLRenderer>();
+const waterGroups = new WeakMap<THREE.WebGLRenderer, Set<THREE.Group>>();
 
 export function bumpRendererContextGeneration(renderer: THREE.WebGLRenderer): number {
   const next = (contextGenerationMap.get(renderer) ?? 0) + 1;
@@ -40,44 +41,70 @@ export function invalidateReactiveWaterProbeCache(renderer: THREE.WebGLRenderer)
   probeCache.delete(renderer);
 }
 
-export function tryEnterPlanarReflectionGuard(renderer: THREE.WebGLRenderer): boolean {
-  if (activeReflectionRenderers.has(renderer)) return false;
-  activeReflectionRenderers.add(renderer);
+export function registerWaterGroup(renderer: THREE.WebGLRenderer, group: THREE.Group): () => void {
+  let groups = waterGroups.get(renderer);
+  if (!groups) {
+    groups = new Set();
+    waterGroups.set(renderer, groups);
+  }
+  groups.add(group);
+  return () => groups.delete(group);
+}
+
+export function getWaterGroups(renderer: THREE.WebGLRenderer): Iterable<THREE.Group> | undefined {
+  return waterGroups.get(renderer);
+}
+
+export function isWaterCaptureActive(renderer: THREE.WebGLRenderer): boolean {
+  return activeWaterCaptures.has(renderer);
+}
+
+export function tryEnterWaterCapture(renderer: THREE.WebGLRenderer): boolean {
+  if (isWaterCaptureActive(renderer)) return false;
+  activeWaterCaptures.add(renderer);
   return true;
 }
 
-export function leavePlanarReflectionGuard(renderer: THREE.WebGLRenderer): void {
-  activeReflectionRenderers.delete(renderer);
+export function leaveWaterCapture(renderer: THREE.WebGLRenderer): void {
+  activeWaterCaptures.delete(renderer);
 }
 
 function checkGlFramebuffer(
   gl: WebGL2RenderingContext,
-  setup: (fb: WebGLFramebuffer, size: number) => () => void,
+  setup: (size: number, texture: () => WebGLTexture, renderbuffer: () => WebGLRenderbuffer) => void,
 ): boolean {
   const fb = gl.createFramebuffer();
   if (!fb) return false;
-  let cleanup: (() => void) | null = null;
+  const textures: WebGLTexture[] = [];
+  const renderbuffers: WebGLRenderbuffer[] = [];
   try {
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    cleanup = setup(fb, 4);
+    setup(4, () => {
+      const resource = gl.createTexture();
+      if (!resource) throw new Error("Unable to allocate probe texture");
+      textures.push(resource);
+      return resource;
+    }, () => {
+      const resource = gl.createRenderbuffer();
+      if (!resource) throw new Error("Unable to allocate probe renderbuffer");
+      renderbuffers.push(resource);
+      return resource;
+    });
     return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
   } catch {
     return false;
   } finally {
-    try {
-      cleanup?.();
-    } catch {
-      // Ignore partial probe cleanup errors
-    }
-    try {
-      gl.deleteFramebuffer(fb);
-    } catch {
-      // Ignore partial probe cleanup errors
-    }
+    gl.deleteFramebuffer(fb);
+    for (const resource of textures) gl.deleteTexture(resource);
+    for (const resource of renderbuffers) gl.deleteRenderbuffer(resource);
   }
 }
 
-function safeGetGlParameter<T>(gl: WebGL2RenderingContext, pname: number | undefined, fallback: T): T {
+function safeGetGlParameter<T>(
+  gl: WebGL2RenderingContext | WebGLRenderingContext,
+  pname: number | undefined,
+  fallback: T,
+): T {
   if (typeof pname !== "number") return fallback;
   try {
     const value = gl.getParameter(pname);
@@ -89,7 +116,7 @@ function safeGetGlParameter<T>(gl: WebGL2RenderingContext, pname: number | undef
 
 export function probeReactiveWaterCapabilities(
   renderer: THREE.WebGLRenderer,
-  options?: { bypassCache?: boolean },
+  skipGpuProbe = false,
 ): ReactiveWaterCapabilities {
   const generation = getRendererContextGeneration(renderer);
   let rawGl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
@@ -120,11 +147,9 @@ export function probeReactiveWaterCapabilities(
     };
   }
 
-  if (!options?.bypassCache) {
-    const cached = probeCache.get(renderer);
-    if (cached && cached.generation === generation && cached.context === rawGl) {
-      return cached.capabilities;
-    }
+  const cached = probeCache.get(renderer);
+  if (cached && cached.generation === generation && cached.context === rawGl) {
+    return cached.capabilities;
   }
 
   // Always check software rasterizer BEFORE running GPU FBO probes.
@@ -176,14 +201,11 @@ export function probeReactiveWaterCapabilities(
   const maxTexRaw = Number(safeGetGlParameter(gl, gl.MAX_TEXTURE_SIZE, 2048));
   const maxTextureSize = Number.isFinite(maxTexRaw) && maxTexRaw >= 64 ? Math.floor(maxTexRaw) : 2048;
 
-  const hasFloatColorExt = Boolean(
-    typeof gl.getExtension === "function" &&
-      (gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
-  );
   const floatLinearSupported = Boolean(typeof gl.getExtension === "function" && gl.getExtension("OES_texture_float_linear"));
   // WebGL2 core guarantees linear filtering for HALF_FLOAT textures (RGBA16F / R16F).
   const halfFloatLinearSupported = true;
-
+  const hasFloatColorExt = !skipGpuProbe &&
+    Boolean(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));
   if (!hasFloatColorExt) {
     const result: ReactiveWaterCapabilities = {
       isWebGL2: true,
@@ -196,9 +218,9 @@ export function probeReactiveWaterCapabilities(
       floatLinearSupported,
       bedDepthTextureSupported: false,
       reflectorTargetSupported: false,
-      reason: "webgl2-no-float-fbo",
+      reason: skipGpuProbe ? "low-capability-tier" : "webgl2-no-float-fbo",
     };
-    probeCache.set(renderer, { generation, context: rawGl, capabilities: result });
+    if (!skipGpuProbe) probeCache.set(renderer, { generation, context: rawGl, capabilities: result });
     return result;
   }
 
@@ -219,9 +241,8 @@ export function probeReactiveWaterCapabilities(
 
   try {
     // 1. Verify actual wave ping-pong target: RGBA16F + LINEAR filtering + NO depth attachment
-    waveTargetSupported = checkGlFramebuffer(gl, (_fb, size) => {
-      const tex = gl.createTexture();
-      if (!tex) throw new Error("no-wave-texture");
+    waveTargetSupported = checkGlFramebuffer(gl, (size, texture) => {
+      const tex = texture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       if (typeof gl.texParameteri === "function") {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -231,9 +252,6 @@ export function probeReactiveWaterCapabilities(
       }
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, size, size, 0, gl.RGBA, gl.HALF_FLOAT, null);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      return () => {
-        gl.deleteTexture(tex);
-      };
     });
 
     if (!waveTargetSupported) {
@@ -242,14 +260,9 @@ export function probeReactiveWaterCapabilities(
       // 2. Verify reflector target: RGBA16F color texture + DEPTH_COMPONENT24 renderbuffer
       reflectorTargetSupported =
         baseDepthHdrProbe.supported &&
-        checkGlFramebuffer(gl, (_fb, size) => {
-          const tex = gl.createTexture();
-          const depthRb = gl.createRenderbuffer();
-          if (!tex || !depthRb) {
-            if (tex) gl.deleteTexture(tex);
-            if (depthRb) gl.deleteRenderbuffer(depthRb);
-            throw new Error("no-reflector-attachments");
-          }
+        checkGlFramebuffer(gl, (size, texture, renderbuffer) => {
+          const tex = texture();
+          const depthRb = renderbuffer();
           gl.bindTexture(gl.TEXTURE_2D, tex);
           if (typeof gl.texParameteri === "function") {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -260,22 +273,15 @@ export function probeReactiveWaterCapabilities(
           gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
           gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, size, size);
           gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
-          return () => {
-            gl.deleteTexture(tex);
-            gl.deleteRenderbuffer(depthRb);
-          };
         });
 
       // 3. Verify sampled bed capture target: RGBA16F color texture + DEPTH_COMPONENT24 UNSIGNED_INT depth texture
-      bedDepthTextureSupported = checkGlFramebuffer(gl, (_fb, size) => {
-        const colorTex = gl.createTexture();
-        const depthTex = gl.createTexture();
-        if (!colorTex || !depthTex) {
-          if (colorTex) gl.deleteTexture(colorTex);
-          if (depthTex) gl.deleteTexture(depthTex);
-          throw new Error("no-bed-attachments");
-        }
+      bedDepthTextureSupported = checkGlFramebuffer(gl, (size, texture) => {
+        const colorTex = texture();
+        const depthTex = texture();
         gl.bindTexture(gl.TEXTURE_2D, colorTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, size, size, 0, gl.RGBA, gl.HALF_FLOAT, null);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, colorTex, 0);
 
@@ -289,10 +295,6 @@ export function probeReactiveWaterCapabilities(
         const depthType = gl.UNSIGNED_INT ?? 0x1405;
         gl.texImage2D(gl.TEXTURE_2D, 0, depthInternal, size, size, 0, depthFormat, depthType, null);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex, 0);
-        return () => {
-          gl.deleteTexture(colorTex);
-          gl.deleteTexture(depthTex);
-        };
       });
     }
   } finally {
@@ -334,7 +336,12 @@ export interface RendererStateGuardExtra {
     readonly scene: THREE.Scene;
     readonly background: THREE.Scene["background"];
   };
-  readonly hiddenObjects?: readonly THREE.Object3D[];
+  readonly hiddenObjects?: Iterable<THREE.Object3D> | undefined;
+}
+
+function readGlRect(gl: WebGL2RenderingContext | WebGLRenderingContext, parameter: number): THREE.Vector4 | null {
+  const rect = safeGetGlParameter<ArrayLike<number> | null>(gl, parameter, null);
+  return rect && rect.length === 4 ? new THREE.Vector4(rect[0], rect[1], rect[2], rect[3]) : null;
 }
 
 /**
@@ -387,23 +394,16 @@ export function withRestoredRendererState<T>(
     renderer.shadowMap && typeof renderer.shadowMap === "object" && "autoUpdate" in renderer.shadowMap,
   );
   const prevShadowAutoUpdate = hasShadowMap ? renderer.shadowMap.autoUpdate : true;
+  const prevShadowNeedsUpdate = renderer.shadowMap?.needsUpdate;
 
-  let prevDepthMask: boolean | null = null;
-  try {
-    const gl = typeof renderer.getContext === "function" ? renderer.getContext() : null;
-    if (
-      gl &&
-      typeof gl.getParameter === "function" &&
-      typeof gl.DEPTH_WRITEMASK === "number" &&
-      renderer.state?.buffers?.depth &&
-      typeof renderer.state.buffers.depth.setMask === "function"
-    ) {
-      const val = gl.getParameter(gl.DEPTH_WRITEMASK);
-      if (typeof val === "boolean") prevDepthMask = val;
-    }
-  } catch {
-    prevDepthMask = null;
-  }
+  const gl = renderer.getContext?.();
+  const prevActiveViewport = gl ? readGlRect(gl, gl.VIEWPORT) : null;
+  const prevActiveScissor = gl ? readGlRect(gl, gl.SCISSOR_BOX) : null;
+  const prevActiveScissorTest = gl?.isEnabled?.(gl.SCISSOR_TEST);
+  const prevDepthMask = gl ? safeGetGlParameter<boolean | null>(gl, gl.DEPTH_WRITEMASK, null) : null;
+  const prevColorMask = gl
+    ? safeGetGlParameter<readonly boolean[] | null>(gl, gl.COLOR_WRITEMASK, null)
+    : null;
 
   let prevSceneBackground: THREE.Scene["background"] | undefined;
   let changedBackground = false;
@@ -432,7 +432,10 @@ export function withRestoredRendererState<T>(
     }
 
     if (hasXr) renderer.xr.enabled = prevXrEnabled;
-    if (hasShadowMap) renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+    if (hasShadowMap) {
+      renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+      if (typeof prevShadowNeedsUpdate === "boolean") renderer.shadowMap.needsUpdate = prevShadowNeedsUpdate;
+    }
 
     renderer.autoClear = prevAutoClear;
     if (typeof prevAutoClearColor === "boolean") renderer.autoClearColor = prevAutoClearColor;
@@ -446,31 +449,72 @@ export function withRestoredRendererState<T>(
       renderer.setClearColor(prevClearColor, prevClearAlpha);
     }
 
-    if (typeof renderer.setRenderTarget === "function") {
-      renderer.setRenderTarget(prevTarget, prevCubeFace, prevMipLevel);
+    // Restore logical settings even if the private draw started with an FBO bound.
+    // Rebind afterward so Three reapplies that target's pixel-space settings.
+    if (prevLogicalViewport && !prevLogicalViewport.equals(renderer.getViewport(new THREE.Vector4()))) {
+      renderer.setViewport(prevLogicalViewport);
     }
-
-    if (prevTarget === null) {
-      if (hasViewportApi && prevLogicalViewport) {
-        renderer.setViewport(prevLogicalViewport);
-      }
-      if (hasScissorApi && prevLogicalScissor) {
-        renderer.setScissor(prevLogicalScissor);
-      }
-      if (hasScissorTestApi) {
-        renderer.setScissorTest(prevScissorTest);
-      }
-    } else if (prevCurrentViewport && renderer.state && typeof renderer.state.viewport === "function") {
-      // Restore active target physical viewport directly without multiplying by DPR.
-      if (!prevCurrentViewport.equals(prevTarget.viewport)) {
-        renderer.state.viewport(prevCurrentViewport);
-      }
+    if (prevLogicalScissor && !prevLogicalScissor.equals(renderer.getScissor(new THREE.Vector4()))) {
+      renderer.setScissor(prevLogicalScissor);
     }
+    if (hasScissorTestApi && renderer.getScissorTest() !== prevScissorTest) {
+      renderer.setScissorTest(prevScissorTest);
+    }
+    renderer.setRenderTarget?.(prevTarget, prevCubeFace, prevMipLevel);
 
-    if (prevDepthMask !== null && renderer.state?.buffers?.depth?.setMask) {
-      renderer.state.buffers.depth.setMask(prevDepthMask);
+    // setViewport may have been called with a target bound. Restore Three's current
+    // viewport bookkeeping using the original logical value, then restore the actual
+    // GL rectangles, which can differ for camera viewports and split-screen scissor.
+    if (prevCurrentViewport && prevLogicalViewport &&
+        !prevCurrentViewport.equals(renderer.getCurrentViewport(new THREE.Vector4()))) {
+      renderer.setViewport(prevLogicalViewport);
+    }
+    const activeViewport = prevActiveViewport ?? prevCurrentViewport;
+    if (activeViewport) renderer.state?.viewport?.(activeViewport);
+    if (prevActiveScissor) renderer.state?.scissor?.(prevActiveScissor);
+    if (prevActiveScissorTest !== undefined) renderer.state?.setScissorTest?.(prevActiveScissorTest);
+
+    if (typeof prevDepthMask === "boolean") renderer.state?.buffers?.depth?.setMask(prevDepthMask);
+    const colorMask = prevColorMask?.[0];
+    if (colorMask !== undefined && prevColorMask?.every((channel) => channel === colorMask)) {
+      renderer.state?.buffers?.color?.setMask(colorMask);
     }
   }
+}
+
+export class WaterBackendError extends Error {}
+
+/** Validate the actual attachments after Three allocates them at their working size. */
+export function bindWaterTarget(
+  renderer: THREE.WebGLRenderer,
+  target: THREE.WebGLRenderTarget,
+  failure: string,
+): void {
+  try {
+    renderer.setRenderTarget(target);
+    const gl = renderer.getContext();
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) return;
+  } catch (cause) {
+    throw new WaterBackendError(failure, { cause });
+  }
+  throw new WaterBackendError(failure);
+}
+
+/** Compile private shaders off-scene and check the link result before installing a backend. */
+export function validateWaterMaterial(renderer: THREE.WebGLRenderer, mesh: THREE.Mesh, failure: string): void {
+  if (!renderer.compile) return;
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(mesh.geometry, mesh.material));
+  try {
+    renderer.compile(scene, new THREE.PerspectiveCamera());
+    const properties = renderer.properties.get(mesh.material) as { currentProgram?: { program: WebGLProgram } };
+    const gl = renderer.getContext();
+    const program = properties.currentProgram?.program;
+    if (program && gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+  } catch (cause) {
+    throw new WaterBackendError(failure, { cause });
+  }
+  throw new WaterBackendError(failure);
 }
 
 export function isUnsupportedOpticsCamera(
@@ -480,11 +524,5 @@ export function isUnsupportedOpticsCamera(
   if (renderer.xr?.isPresenting) return true;
   if (!(camera instanceof THREE.PerspectiveCamera)) return true;
   if ((camera as THREE.Camera & { isArrayCamera?: boolean }).isArrayCamera) return true;
-  if (
-    renderer.capabilities &&
-    (renderer.capabilities as THREE.WebGLCapabilities & { reversedDepthBuffer?: boolean }).reversedDepthBuffer
-  ) {
-    return true;
-  }
-  return false;
+  return Boolean(renderer.capabilities?.reverseDepthBuffer || renderer.capabilities?.logarithmicDepthBuffer);
 }

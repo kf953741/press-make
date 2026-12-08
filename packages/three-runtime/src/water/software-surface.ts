@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { buildBathymetrySamplerGlsl, buildFieldUvGlsl, type ResolvedBathymetry } from "./bathymetry.js";
 import { buildCausticsGlsl, type ResolvedCausticsConfig } from "./caustics.js";
+import { validateWaterMaterial } from "./gl-state.js";
 import {
   WATER_SOFTWARE_RING_COUNT,
   type ResolvedBounds,
@@ -55,10 +56,15 @@ export interface SoftwareWaterSurfaceOptions {
 
 const SOFTWARE_VERTEX_SHADER = /* glsl */ `
   varying vec3 vWorld;
+#ifdef USE_LOGDEPTHBUF
+  #include <common>
+  #include <logdepthbuf_pars_vertex>
+#endif
   void main() {
     vec4 world = modelMatrix * vec4(position, 1.0);
     vWorld = world.xyz;
     gl_Position = projectionMatrix * viewMatrix * world;
+    #include <logdepthbuf_vertex>
   }
 `;
 
@@ -75,9 +81,17 @@ function buildSoftwareFragmentShader(options: {
   const cutoutDecl = style?.cutout ? `\n${style.cutout}\n` : "";
   const softDecl = style?.software?.declarations ? `\n${style.software.declarations}\n` : "";
   const cutoutCheck = style?.cutout ? `    if (waterCutout(vWorld)) discard;\n` : "";
-  const dryClipCheck = clipDry ? `    if (depth < -0.005) discard;\n` : "";
+  const dryClipCheck = clipDry ? `    if (depth < 0.0) discard;\n` : "";
+  const clipping = cutoutCheck + dryClipCheck;
   const shimmerApply = causticsEnabled
-    ? `    color *= (1.0 + evalCausticShimmerOnly(p, shelf, color));\n`
+    ? `
+    vec3 V = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
+      : normalize(cameraPosition - vWorld);
+    vec3 viewRefr = refract(-V, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+    float shelf = max(0.0, depth);
+    vec2 receiver = p + viewRefr.xz * shelf / max(-viewRefr.y, 0.08);
+    color *= 1.0 + evalCausticShimmerOnly(receiver, shelf, color);
+`
     : "";
   const beforeRingsHook = style?.software?.beforeRings ? `\n    ${style.software.beforeRings}\n` : "";
 
@@ -86,6 +100,7 @@ function buildSoftwareFragmentShader(options: {
   uniform float uTime, uWaves;
   uniform vec4 uRipples[${WATER_SOFTWARE_RING_COUNT}];
   uniform vec3 uShallow, uDeep, uSand;
+  #include <logdepthbuf_pars_fragment>
 ${buildFieldUvGlsl(fieldBounds)}
 ${buildBathymetrySamplerGlsl(bathymetry.encoding)}
 ${causticsDecl}
@@ -93,13 +108,12 @@ ${cutoutDecl}
 ${softDecl}
   void main() {
     vec2 p = vWorld.xz;
-${cutoutCheck}
     float depth = sampleBathymetry(fieldUV(p));
-${dryClipCheck}
-    float shelf = max(0.0, depth);
+${causticsEnabled ? "" : clipping}
     vec3 color = mix(uShallow, uDeep, smoothstep(.3, 3.0, depth));
     color = mix(color, uSand, .69 * (1.0 - smoothstep(.03, .94, depth)));
 ${shimmerApply}
+${causticsEnabled ? clipping : ""}
     float bands = sin(dot(p, vec2(3.0, 1.4)) - uTime * 1.75)
                 * sin(dot(p, vec2(-1.1, 3.5)) + uTime * 1.11);
     float glint = smoothstep(.62, .98, bands);
@@ -116,6 +130,7 @@ ${beforeRingsHook}
       }
     }
     gl_FragColor = vec4(color, 1.0);
+    #include <logdepthbuf_fragment>
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -144,17 +159,18 @@ export class SoftwareWaterSurface {
       uUniformDepth: { value: options.bathymetry.uniformDepth },
       uTime: { value: 0 },
       uWaves: { value: 1 },
-      uWaterY: { value: options.y },
-      uLight: { value: options.sunDirection.clone().normalize() },
-      uCausticsIntensity: { value: options.caustics.intensity },
-      uCausticsTurbidity: { value: options.caustics.turbidity },
-      uCausticsTime: { value: 0 },
-      uExposure: { value: Math.max(options.renderer.toneMappingExposure ?? 1, 0.0001) },
       uRipples: { value: options.ripples },
       uShallow: { value: new THREE.Color(options.palette?.shallow ?? "#57afad") },
       uDeep: { value: new THREE.Color(options.palette?.deep ?? "#246f98") },
       uSand: { value: new THREE.Color(options.palette?.sand ?? "#caba8c") },
     };
+    if (options.caustics.enabled) {
+      this.uniforms.uLight = { value: options.sunDirection.clone().normalize() };
+      this.uniforms.uCausticsIntensity = { value: options.caustics.intensity };
+      this.uniforms.uCausticsTurbidity = { value: options.caustics.turbidity };
+      this.uniforms.uCausticsTime = { value: 0 };
+      this.uniforms.uExposure = { value: options.renderer.toneMappingExposure };
+    }
 
     if (options.style?.uniforms) {
       for (const [key, uniform] of Object.entries(options.style.uniforms)) {
@@ -201,6 +217,12 @@ export class SoftwareWaterSurface {
     this.mesh.rotation.x = -Math.PI / 2;
     this.mesh.position.set(options.surfaceBounds.centerX, options.y, options.surfaceBounds.centerZ);
     this.mesh.userData.pressmakeRole = "water";
+    try {
+      validateWaterMaterial(options.renderer, this.mesh, "software-water-shader-compile-failed");
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
   setPalette(palette: WaterPalette): void {

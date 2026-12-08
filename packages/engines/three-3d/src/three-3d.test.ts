@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AssetsManifestSchema,
@@ -111,6 +111,47 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     await writeFile(modulePath, await readFile(path.join(out, "assets", "main.js")));
     const { proof } = await import(pathToFileURL(modulePath).href);
     expect(proof).toEqual({ edit: true, remaining: 0, bookmark: "initial", tick: 1 });
+  });
+
+  it("resolves reactive water through the sealed adapter with only packaged runtime files", async () => {
+    const nodeModulesDir = path.join(root, "packaged", "node_modules");
+    await mkdir(path.join(nodeModulesDir, "@pressmake"), { recursive: true });
+    const developmentModules = fileURLToPath(new URL("../node_modules/", import.meta.url));
+    await Promise.all(["three", "@pressmake/three-runtime", "@pressmake/game-sdk"].map(async (name) => {
+      const packageDir = await realpath(path.join(developmentModules, name));
+      const destination = path.join(nodeModulesDir, name);
+      if (name === "three") {
+        await cp(packageDir, destination, { recursive: true });
+      } else {
+        await mkdir(destination);
+        await Promise.all([
+          cp(path.join(packageDir, "package.json"), path.join(destination, "package.json")),
+          cp(path.join(packageDir, "dist"), path.join(destination, "dist"), { recursive: true }),
+        ]);
+      }
+    }));
+
+    const engine = new Three3DEngineAdapter({ nodeModulesDir });
+    const project = path.join(root, "packaged-project");
+    const out = path.join(root, "packaged-bundle");
+    await engine.scaffold(project, "blank", "Reactive Water");
+    await writeFile(path.join(project, "src", "main.ts"), [
+      'import { createReactiveWater } from "@pressmake/three-runtime/reactive-water";',
+      'import { createReactiveWater as rootExport } from "@pressmake/three-runtime";',
+      'export { createReactiveWater as fromSubpath, rootExport as fromRoot };',
+    ].join("\n"));
+    const validation = await engine.validate(project, { timeoutMs: 30_000 });
+    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
+    await engine.build(project, out, { timeoutMs: 30_000 });
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(bundle).toContain("PressMakeReactiveWater");
+    expect(bundle).not.toContain("playwright-core");
+    expect(bundle).not.toMatch(/(?:require\(|from\s*|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+    const module = path.join(out, "comparison.mjs");
+    await writeFile(module, bundle);
+    const { fromSubpath, fromRoot } = await import(pathToFileURL(module).href);
+    expect(typeof fromSubpath).toBe("function");
+    expect(fromSubpath).toBe(fromRoot);
   });
 
   it("scaffolds Skyward Drift 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {

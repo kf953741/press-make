@@ -172,8 +172,8 @@ export function resolveWaterBounds(bounds: WaterBounds, label = "bounds"): Resol
   }
   const spanX = maxX - minX;
   const spanZ = maxZ - minZ;
-  if (spanX <= 0 || spanZ <= 0) {
-    throw new RangeError(`Reactive water ${label} must have positive XZ spans`);
+  if (!Number.isFinite(spanX) || !Number.isFinite(spanZ) || spanX <= 0 || spanZ <= 0) {
+    throw new RangeError(`Reactive water ${label} must have positive finite XZ spans`);
   }
   return {
     minX,
@@ -182,8 +182,8 @@ export function resolveWaterBounds(bounds: WaterBounds, label = "bounds"): Resol
     maxZ,
     spanX,
     spanZ,
-    centerX: (minX + maxX) * 0.5,
-    centerZ: (minZ + maxZ) * 0.5,
+    centerX: minX + spanX * 0.5,
+    centerZ: minZ + spanZ * 0.5,
   };
 }
 

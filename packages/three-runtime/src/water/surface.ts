@@ -3,8 +3,12 @@ import { Reflector } from "three/addons/objects/Reflector.js";
 import { buildBathymetrySamplerGlsl, buildFieldUvGlsl, type ResolvedBathymetry } from "./bathymetry.js";
 import { buildCausticsGlsl, type CausticsShaderMode, type ResolvedCausticsConfig } from "./caustics.js";
 import {
-  leavePlanarReflectionGuard,
-  tryEnterPlanarReflectionGuard,
+  bindWaterTarget,
+  getWaterGroups,
+  isUnsupportedOpticsCamera,
+  leaveWaterCapture,
+  tryEnterWaterCapture,
+  validateWaterMaterial,
   withRestoredRendererState,
 } from "./gl-state.js";
 import {
@@ -68,7 +72,6 @@ function hashString(text: string): string {
 export interface GpuWaterSurfaceOptions {
   readonly mode: "gpu-full" | "gpu-lite";
   readonly renderer: THREE.WebGLRenderer;
-  readonly hostScene: THREE.Scene;
   readonly fieldBounds: ResolvedBounds;
   readonly surfaceBounds: ResolvedBounds;
   readonly y: number;
@@ -82,6 +85,7 @@ export interface GpuWaterSurfaceOptions {
   readonly heightScale: number;
   readonly bedTextures: { readonly color: THREE.Texture; readonly depth: THREE.DepthTexture } | null;
   readonly reflection: false | ReactiveWaterReflectionOptions;
+  readonly physicalSize: readonly [number, number];
   readonly maxTextureSize: number;
   readonly palette?: WaterPalette | undefined;
   readonly sunDirection: THREE.Vector3;
@@ -110,6 +114,10 @@ ${mirrorPars}
   uniform float uHeightScale;
   uniform float uTime;
 ${buildFieldUvGlsl(fieldBounds)}
+#ifdef USE_LOGDEPTHBUF
+  #include <common>
+  #include <logdepthbuf_pars_vertex>
+#endif
   void main() {
     vec4 flatWater = vec4(position, 1.0);
     vec4 world = modelMatrix * flatWater;
@@ -120,6 +128,7 @@ ${buildFieldUvGlsl(fieldBounds)}
     vWorld = world.xyz;
 ${mirrorAssign}    vClip = projectionMatrix * viewMatrix * world;
     gl_Position = vClip;
+    #include <logdepthbuf_vertex>
   }
 `;
 }
@@ -151,6 +160,7 @@ function buildGpuSurfaceFragmentShader(options: {
   uniform sampler2D uDepth;
   uniform vec2 uNearFar;
   uniform float uUseBedRefraction;
+  ${causticsMode !== "off" ? "uniform mat4 uInvViewProj;" : ""}
 `
     : "";
 
@@ -177,7 +187,7 @@ function buildGpuSurfaceFragmentShader(options: {
   const gpuDecl = style?.gpu?.declarations ? `\n${style.gpu.declarations}\n` : "";
 
   const cutoutCheck = style?.cutout ? `    if (waterCutout(vWorld)) discard;\n` : "";
-  const dryClipCheck = clipDry ? `    if (rawBathymetry < -0.005) discard;\n` : "";
+  const dryClipCheck = clipDry ? `    if (rawBathymetry < 0.0) discard;\n` : "";
 
   const causticsBedBlock =
     causticsMode !== "off"
@@ -185,11 +195,11 @@ function buildGpuSurfaceFragmentShader(options: {
       float zBed = texture2D(uDepth, roomUV).r;
       vec4 ndcBed = vec4(roomUV * 2.0 - 1.0, zBed * 2.0 - 1.0, 1.0);
       vec4 worldBedH = uInvViewProj * ndcBed;
-      vec3 receiverP = worldBedH.xyz / max(abs(worldBedH.w), 1e-5);
+      vec3 receiverP = worldBedH.xyz / max(worldBedH.w, 1e-5);
       vec3 dPdx = dFdx(receiverP);
       vec3 dPdy = dFdy(receiverP);
       float dBed = uWaterY - receiverP.y;
-      float validHit = step(0.0001, zBed) * (1.0 - step(0.9999, zBed))
+      float validHit = step(0.0, zBed) * (1.0 - step(1.0, zBed))
         * step(0.0, dBed) * step(1e-5, worldBedH.w);
       vec3 recCross = cross(dPdx, dPdy);
       float recLen = length(recCross);
@@ -209,8 +219,8 @@ function buildGpuSurfaceFragmentShader(options: {
       : "";
 
   const proceduralFloorBody = `
-      vec3 viewRefr = refract(-V, vec3(0.0, 1.0, 0.0), 0.7501875);
-      float tBed = shelf / max(-viewRefr.y, 0.08);
+      vec3 viewRefr = refract(-V, N, 1.0 / 1.333);
+      float tBed = max(0.0, vWorld.y - uWaterY + shelf) / max(-viewRefr.y, 0.08);
       vec3 receiverP = vec3(p.x + viewRefr.x * tBed, uWaterY - shelf, p.y + viewRefr.z * tBed);
       float sunFloor = 0.55 + 0.45 * clamp(uLight.y, 0.0, 1.0);
       float bedGrain = 0.90 + 0.20 * noise(receiverP.xz * 1.4);
@@ -258,6 +268,7 @@ ${proceduralFloorBody}
 `;
 
   const afterAbsorptionHook = style?.gpu?.afterAbsorption ? `\n    ${style.gpu.afterAbsorption}\n` : "";
+  const clipping = cutoutCheck + dryClipCheck;
 
   const reflectionBlock = hasPlanarReflection
     ? `
@@ -338,6 +349,7 @@ ${bedUniforms}
   uniform vec3 uSand;
   uniform vec3 uSky;
   uniform vec3 uFoam;
+  #include <logdepthbuf_pars_fragment>
 ${buildFieldUvGlsl(fieldBounds)}
 ${buildBathymetrySamplerGlsl(bathymetry.encoding)}
   float hash(vec2 p) {
@@ -410,12 +422,11 @@ ${gpuDecl}
 
   void main() {
     vec2 p = vWorld.xz;
-${cutoutCheck}
     vec2 field = fieldUV(p), texelX = vec2(uTexel.x, 0.), texelZ = vec2(0., uTexel.y);
     float rawBathymetry = sampleBathymetry(field);
-${dryClipCheck}
+${causticsMode === "off" ? clipping : ""}
     vec3 ray = cameraPosition - vWorld;
-    vec3 V = normalize(ray);
+    vec3 V = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z) : normalize(ray);
     float shelf = max(0., rawBathymetry);
     float openWater = smoothstep(.12, .94, shelf);
     float west = texture2D(uHeight, field - texelX).r, east = texture2D(uHeight, field + texelX).r;
@@ -431,6 +442,7 @@ ${dryClipCheck}
     vec2 slope = wind * (.53 + .84 * lowAir) + impulse * (.57 * uWaves);
     vec3 N = normalize(vec3(-slope.x, 1., -slope.y));
 ${bottomAndAbsorptionBlock}
+${causticsMode !== "off" ? clipping : ""}
 ${afterAbsorptionHook}
 ${reflectionBlock}
 ${sheenBlock}
@@ -442,6 +454,7 @@ ${bowFoamBlock}
     color = mix(color, uFoam, clamp(wash, 0., .58));
 
     gl_FragColor = vec4(color, 1.);
+    #include <logdepthbuf_fragment>
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -470,22 +483,22 @@ export class GpuWaterSurface {
   private readonly reflectionEveryFrames: number;
   private readonly maxTextureSize: number;
   private refreshMirror = true;
+  private reflectionValidated = false;
   private mirrorFrameCounter = 0;
   private disposed = false;
 
   constructor(options: GpuWaterSurfaceOptions) {
     this.hasBedCapture = options.mode === "gpu-full" && options.bedTextures !== null;
     this.hasPlanarReflection = options.mode === "gpu-full" && options.reflection !== false;
-    this.maxTextureSize = Math.max(64, Math.floor(options.maxTextureSize));
+    this.maxTextureSize = options.maxTextureSize;
 
     const reflOpts: ReactiveWaterReflectionOptions =
       options.reflection === false ? {} : options.reflection;
-    this.reflectionScale = clampNumber(reflOpts.scale ?? 0.5, 0.15, 1.0);
-    this.reflectionMaxSize = Math.max(
-      32,
-      Math.min(this.maxTextureSize, Math.round(reflOpts.maxSize ?? 768)),
+    this.reflectionScale = clampNumber(Number.isFinite(reflOpts.scale) ? reflOpts.scale! : 0.5, 0.15, 1);
+    this.reflectionMaxSize = clampNumber(
+      Number.isFinite(reflOpts.maxSize) ? Math.round(reflOpts.maxSize!) : 768, 1, this.maxTextureSize,
     );
-    this.reflectionEveryFrames = Math.max(1, Math.round(reflOpts.everyFrames ?? 2));
+    this.reflectionEveryFrames = Math.max(1, Number.isFinite(reflOpts.everyFrames) ? Math.round(reflOpts.everyFrames!) : 2);
 
     this.trail = Array.from({ length: WATER_GPU_TRAIL_POINTS }, () => new THREE.Vector4());
     this.rings = Array.from({ length: WATER_GPU_RING_COUNT }, () => new THREE.Vector4());
@@ -511,7 +524,6 @@ export class GpuWaterSurface {
       },
       uUniformDepth: { value: options.bathymetry.uniformDepth },
       uTexel: { value: options.waveTexel },
-      uFieldCell: { value: new THREE.Vector2(options.fieldCell[0], options.fieldCell[1]) },
       uHeightScale: { value: options.heightScale },
       uNearFar: { value: new THREE.Vector2(0.15, 100) },
       uTime: { value: 0 },
@@ -519,13 +531,8 @@ export class GpuWaterSurface {
       uWaterY: { value: options.y },
       uAspect: { value: 1 },
       uLight: { value: options.sunDirection.clone().normalize() },
-      uUseBedRefraction: { value: this.hasBedCapture ? 1 : 0 },
-      uUsePlanarReflection: { value: this.hasPlanarReflection ? 1 : 0 },
-      uInvViewProj: { value: new THREE.Matrix4() },
-      uCausticsIntensity: { value: options.caustics.intensity },
-      uCausticsTurbidity: { value: options.caustics.turbidity },
-      uCausticsTime: { value: 0 },
-      uExposure: { value: Math.max(options.renderer.toneMappingExposure ?? 1, 0.0001) },
+      uUseBedRefraction: { value: 0 },
+      uUsePlanarReflection: { value: 0 },
       uWakeBound: { value: new THREE.Vector4(1, 1, -1, -1) },
       uTrailCount: { value: 0 },
       uTrail: { value: this.trail },
@@ -538,6 +545,14 @@ export class GpuWaterSurface {
       uSky: { value: new THREE.Color(options.palette?.sky ?? "#9ec8dc") },
       uFoam: { value: foamColor },
     };
+    if (options.caustics.enabled) {
+      this.uniforms.uFieldCell = { value: new THREE.Vector2(...options.fieldCell) };
+      this.uniforms.uCausticsIntensity = { value: options.caustics.intensity };
+      this.uniforms.uCausticsTurbidity = { value: options.caustics.turbidity };
+      this.uniforms.uCausticsTime = { value: 0 };
+      this.uniforms.uExposure = { value: options.renderer.toneMappingExposure };
+      if (this.hasBedCapture) this.uniforms.uInvViewProj = { value: new THREE.Matrix4() };
+    }
 
     if (options.style?.uniforms) {
       for (const [key, uniform] of Object.entries(options.style.uniforms)) {
@@ -577,11 +592,12 @@ export class GpuWaterSurface {
     if (this.hasPlanarReflection) {
       const transparentBackground = reflOpts.transparentBackground ?? true;
       const clipBias = Number.isFinite(reflOpts.clipBias) ? reflOpts.clipBias! : 0.0015;
+      const [textureWidth, textureHeight] = this.reflectionDimensions(...options.physicalSize);
       const reflector = new Reflector(geometry, {
         multisample: 0,
         clipBias,
-        textureWidth: 1,
-        textureHeight: 1,
+        textureWidth,
+        textureHeight,
         shader: {
           name: "ReactiveWaterSurface",
           vertexShader: this.vertexShader,
@@ -600,11 +616,10 @@ export class GpuWaterSurface {
         material.uniforms[key] = uniform;
       }
 
-      if (reflOpts.layers && reflOpts.layers.length > 0) {
+      if (reflOpts.layers) {
         reflector.camera.layers.disableAll();
         for (const layer of reflOpts.layers) {
-          const clamped = clampNumber(Math.floor(layer), 0, 31);
-          reflector.camera.layers.enable(clamped);
+          if (Number.isInteger(layer) && layer >= 0 && layer <= 31) reflector.camera.layers.enable(layer);
         }
       }
 
@@ -617,31 +632,33 @@ export class GpuWaterSurface {
         matRef: THREE.Material,
         groupRef: THREE.Group,
       ) => {
-        if (this.disposed || !this.refreshMirror || (this.uniforms.uUsePlanarReflection!.value as number) <= 0.5) {
+        if (this.disposed || !this.refreshMirror || (this.uniforms.uUsePlanarReflection!.value as number) <= 0.5 ||
+            isUnsupportedOpticsCamera(renderRef, cameraRef)) {
           return;
         }
-        if (!tryEnterPlanarReflectionGuard(renderRef)) {
-          return;
-        }
-        this.refreshMirror = false;
-        const extra = transparentBackground
-          ? { sceneBackground: { scene: sceneRef, background: null as THREE.Scene["background"] } }
-          : undefined;
+        if (!tryEnterWaterCapture(renderRef)) return;
+        const visible = reflector.visible;
+        const extra = {
+          sceneBackground: { scene: sceneRef, background: transparentBackground ? null : sceneRef.background },
+          hiddenObjects: getWaterGroups(renderRef),
+        };
         try {
           withRestoredRendererState(
             renderRef,
             () => {
-              if (transparentBackground) {
-                renderRef.setClearColor(0x000000, 0);
-              }
+              renderRef.autoClear = renderRef.autoClearColor = renderRef.autoClearDepth = true;
+              renderRef.autoClearStencil = false;
+              renderRef.shadowMap.needsUpdate = false;
+              renderRef.state.buffers.color?.setMask(true);
+              if (transparentBackground) renderRef.setClearColor(0, 0);
               drawMirror(renderRef, sceneRef, cameraRef, geoRef, matRef, groupRef);
             },
             extra,
           );
+          this.refreshMirror = false;
         } finally {
-          // Ensure reflector remains visible even if drawMirror threw mid-call.
-          reflector.visible = true;
-          leavePlanarReflectionGuard(renderRef);
+          reflector.visible = visible;
+          leaveWaterCapture(renderRef);
         }
       };
 
@@ -665,10 +682,12 @@ export class GpuWaterSurface {
     this.mesh.rotation.x = -Math.PI / 2;
     this.mesh.position.set(options.surfaceBounds.centerX, options.y, options.surfaceBounds.centerZ);
     this.mesh.userData.pressmakeRole = "water";
-  }
-
-  invalidateReflection(): void {
-    this.refreshMirror = true;
+    try {
+      validateWaterMaterial(options.renderer, this.mesh, "gpu-water-shader-compile-failed");
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
   }
 
   armReflectionIfDue(advancing: boolean): void {
@@ -678,17 +697,20 @@ export class GpuWaterSurface {
     }
   }
 
-  resize(physicalWidth: number, physicalHeight: number): void {
+  resize(renderer: THREE.WebGLRenderer, physicalWidth: number, physicalHeight: number): void {
     if (this.disposed || !this.reflector) return;
-    const longEdge = Math.max(physicalWidth, physicalHeight, 1);
-    const scale = Math.min(this.reflectionScale, this.reflectionMaxSize / longEdge);
-    const w = Math.max(1, Math.min(this.maxTextureSize, Math.round(physicalWidth * scale)));
-    const h = Math.max(1, Math.min(this.maxTextureSize, Math.round(physicalHeight * scale)));
+    const [w, h] = this.reflectionDimensions(physicalWidth, physicalHeight);
     const rt = this.reflector.getRenderTarget();
-    if (rt.width !== w || rt.height !== h) {
-      rt.setSize(w, h);
-    }
+    if (this.reflectionValidated && rt.width === w && rt.height === h) return;
+    rt.setSize(w, h);
+    withRestoredRendererState(renderer, () => bindWaterTarget(renderer, rt, "incomplete-reflector-fbo"));
+    this.reflectionValidated = true;
     this.refreshMirror = true;
+  }
+
+  private reflectionDimensions(width: number, height: number): [number, number] {
+    const scale = Math.min(this.reflectionScale, this.reflectionMaxSize / Math.max(width, height));
+    return [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
   }
 
   setPalette(palette: WaterPalette): void {
@@ -702,7 +724,6 @@ export class GpuWaterSurface {
   }
 
   reset(): void {
-    this.mirrorFrameCounter = 0;
     this.refreshMirror = true;
     this.uniforms.uTrailCount!.value = 0;
     this.uniforms.uRingCount!.value = 0;

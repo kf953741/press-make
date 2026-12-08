@@ -67,6 +67,7 @@ function spray(scene:T.Scene,water:RiverSurface | SoftwareRiverSurface) {
   return {
     dispose() {
       drops.removeFromParent();
+      drops.dispose();
       sphereGeometry.dispose();
       dropMaterial.dispose();
     },

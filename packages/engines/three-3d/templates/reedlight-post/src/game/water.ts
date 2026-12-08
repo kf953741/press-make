@@ -137,11 +137,11 @@ function screenPass(geometry: T.PlaneGeometry, material: T.ShaderMaterial): T.Sc
 export class RiverSurface {
   private readonly water: ReactiveWaterHandle;
   private readonly boatUniforms: ReedlightBoatUniforms;
-  private readonly frameTarget: T.WebGLRenderTarget;
-  private readonly bloomTarget = new T.WebGLRenderTarget(1, 1, {
-    type: T.HalfFloatType,
-    depthBuffer: false,
-  });
+  private frameTarget: T.WebGLRenderTarget | null = null;
+  private bloomTarget: T.WebGLRenderTarget | null = null;
+  private frameWidth = 1;
+  private frameHeight = 1;
+  private setupPost = true;
   private readonly screenGeometry = new T.PlaneGeometry(2, 2);
   private readonly bloomUniforms = {
     source: { value: null as T.Texture | null },
@@ -173,7 +173,7 @@ export class RiverSurface {
   private readonly bloom = screenPass(this.screenGeometry, this.bloomMaterial);
   private readonly finishUniforms = {
     sceneColor: { value: null as T.Texture | null },
-    lightSpill: { value: this.bloomTarget.texture },
+    lightSpill: { value: null as T.Texture | null },
     texel: { value: new T.Vector2() },
     focus: { value: new T.Vector2(0.5, 0.45) },
   };
@@ -229,15 +229,6 @@ export class RiverSurface {
     bed: T.Scene,
     scene: T.Scene,
   ) {
-    const maxSamples = renderer.capabilities?.maxSamples ?? 0;
-    const msaaSamples = maxSamples >= 2 ? 2 : 0;
-    this.frameTarget = new T.WebGLRenderTarget(1, 1, {
-      type: T.HalfFloatType,
-      samples: msaaSamples,
-    });
-    this.bloomUniforms.source.value = this.frameTarget.texture;
-    this.finishUniforms.sceneColor.value = this.frameTarget.texture;
-
     const { uniforms, style } = createReedlightWaterStyle();
     this.boatUniforms = uniforms;
     this.water = createReactiveWater(scene, {
@@ -277,6 +268,8 @@ export class RiverSurface {
       style,
       caustics: false,
     });
+    renderer.domElement.addEventListener("webglcontextlost", this.invalidatePost);
+    renderer.domElement.addEventListener("webglcontextrestored", this.invalidatePost);
   }
 
   reset(): void {
@@ -317,21 +310,78 @@ export class RiverSurface {
   }
 
   resize(width: number, height: number, ratio: number): void {
+    this.water.resize(width, height, ratio);
     const w = Math.max(1, Math.round(width * ratio));
     const h = Math.max(1, Math.round(height * ratio));
-    this.water.resize(width, height, ratio);
-    this.frameTarget.setSize(w, h);
-    this.bloomTarget.setSize(Math.max(1, Math.round(w * 0.25)), Math.max(1, Math.round(h * 0.25)));
-    this.bloomUniforms.stepUV.value.set(3.2 / w, 3.2 / h);
-    this.finishUniforms.texel.value.set(1 / w, 1 / h);
+    if (w !== this.frameWidth || h !== this.frameHeight) {
+      this.frameWidth = w;
+      this.frameHeight = h;
+      this.invalidatePost();
+    }
+  }
+
+  private readonly invalidatePost = (): void => {
+    this.frameTarget?.dispose();
+    this.bloomTarget?.dispose();
+    this.frameTarget = this.bloomTarget = null;
+    this.bloomUniforms.source.value = this.finishUniforms.sceneColor.value = this.finishUniforms.lightSpill.value = null;
+    this.setupPost = true;
+  };
+
+  private configurePost(): void {
+    const { renderer } = this;
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    const prevTarget = renderer.getRenderTarget();
+    const face = renderer.getActiveCubeFace();
+    const mip = renderer.getActiveMipmapLevel();
+    const limit = Math.min(renderer.capabilities.maxTextureSize, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+    const scale = Math.min(1, limit / Math.max(this.frameWidth, this.frameHeight));
+    const w = Math.max(1, Math.round(this.frameWidth * scale));
+    const h = Math.max(1, Math.round(this.frameHeight * scale));
+    const samples = Array.from(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) ?? []);
+    const depthSamples = Array.from(gl.getInternalformatParameter(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, gl.SAMPLES) ?? []);
+    this.setupPost = false;
+
+    const createTarget = (width: number, height: number, depth: boolean, count: number): T.WebGLRenderTarget | null => {
+      const target = new T.WebGLRenderTarget(width, height, {
+        type: T.HalfFloatType, samples: count, depthBuffer: depth,
+      });
+      try {
+        renderer.setRenderTarget(target);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) return target;
+      } catch {
+        // A failed HDR attachment can be bypassed by the direct scene draw.
+      }
+      target.dispose();
+      return null;
+    };
+
+    try {
+      const canUseMsaa = samples.includes(2) && depthSamples.includes(2);
+      this.frameTarget = (canUseMsaa ? createTarget(w, h, true, 2) : null) ?? createTarget(w, h, true, 0);
+      if (!this.frameTarget) return;
+      this.bloomTarget = createTarget(Math.max(1, Math.round(w * .25)), Math.max(1, Math.round(h * .25)), false, 0);
+      if (!this.bloomTarget) {
+        this.frameTarget.dispose();
+        this.frameTarget = null;
+        return;
+      }
+      this.bloomUniforms.source.value = this.finishUniforms.sceneColor.value = this.frameTarget.texture;
+      this.finishUniforms.lightSpill.value = this.bloomTarget.texture;
+      this.bloomUniforms.stepUV.value.set(3.2 / w, 3.2 / h);
+      this.finishUniforms.texel.value.set(1 / w, 1 / h);
+    } finally {
+      renderer.setRenderTarget(prevTarget, face, mip);
+    }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.invalidatePost);
+    this.renderer.domElement.removeEventListener("webglcontextrestored", this.invalidatePost);
     this.water.dispose();
-    this.frameTarget.dispose();
-    this.bloomTarget.dispose();
+    this.invalidatePost();
     this.screenGeometry.dispose();
     this.bloomMaterial.dispose();
     this.finishMaterial.dispose();
@@ -378,13 +428,29 @@ export class RiverSurface {
 
     this.water.prepare(camera, { time: seconds, waves: waveStrength });
 
+    const backend = this.water.getStatus().backend;
+    if (backend === "lost") return;
+    if (backend === "software") {
+      if (this.frameTarget || this.bloomTarget) this.invalidatePost();
+      this.renderer.render(scene, camera);
+      return;
+    }
+    if (this.setupPost) this.configurePost();
+    if (!this.frameTarget || !this.bloomTarget) {
+      this.renderer.render(scene, camera);
+      return;
+    }
+
+    const target = this.renderer.getRenderTarget();
+    const face = this.renderer.getActiveCubeFace();
+    const mip = this.renderer.getActiveMipmapLevel();
     try {
       this.renderer.setRenderTarget(this.frameTarget);
       this.renderer.render(scene, camera);
       this.renderer.setRenderTarget(this.bloomTarget);
       this.renderer.render(this.bloom, this.screen);
     } finally {
-      this.renderer.setRenderTarget(null);
+      this.renderer.setRenderTarget(target, face, mip);
     }
     this.renderer.render(this.finish, this.screen);
   }

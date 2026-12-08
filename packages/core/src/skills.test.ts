@@ -308,7 +308,9 @@ describe("Project skill mutation and discovery", () => {
     });
     expect(waterCausticsInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "three-runtime-api")).toBe(true);
     expect(waterCausticsInvoked.block).toContain("@pressmake/three-runtime/reactive-water");
+    expect(waterCausticsInvoked.block).toContain("water.dispose()");
     expect(waterCausticsInvoked.promptMeta.truncated).toBe(false);
+    expect(waterCausticsInvoked.block.length).toBeLessThanOrEqual(MAX_INVOKED_SKILLS_PROMPT_CHARS);
 
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.references?.map((r) => r.slug).sort()).toEqual([
