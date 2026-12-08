@@ -244,6 +244,12 @@ export type RuntimeEditCommandTarget =
   | { readonly kind: "param"; readonly key?: string }
   | { readonly kind: "entity_prop"; readonly entityId: string; readonly sceneId?: string }
   | { readonly kind: "asset_slot"; readonly slotId: string; readonly entityId?: string }
+  | {
+      readonly kind: "ui_skin";
+      readonly emblemSlotId: string;
+      readonly frameSlotId: string;
+      readonly descriptorPath: string;
+    }
   | { readonly kind: "camera"; readonly entityId?: string; readonly cameraId?: string }
   | { readonly kind: "material"; readonly entityId: string; readonly materialSlot?: string }
   | { readonly kind: "transform"; readonly entityId: string };
@@ -1522,7 +1528,7 @@ export class RuntimeSession {
         !Number.isSafeInteger(command.expectedDocumentRevision) || command.expectedDocumentRevision < 0 ||
         (command.applyPolicy !== undefined && !["live", "next_restart"].includes(command.applyPolicy)) ||
         !["chat", "slider", "stage_direct", "inspector", "undo_redo"].includes(command.source) ||
-        !["param", "entity_prop", "asset_slot", "camera", "material", "transform"].includes(command.target.kind) ||
+        !["param", "entity_prop", "asset_slot", "ui_skin", "camera", "material", "transform"].includes(command.target.kind) ||
         !command.patch || typeof command.patch !== "object" || Array.isArray(command.patch)) return reject("INVALID_PATCH_VALUE", "Invalid EditCommand envelope");
     if (this.enforceRevision && command.expectedDocumentRevision !== this.documentRevision) {
       return reject(
@@ -1733,6 +1739,14 @@ export class RuntimeSession {
           applyPolicy: effectivePolicy,
         },
       };
+    }
+
+    if (target.kind === "ui_skin") {
+      return reject(
+        "UNDECLARED_TARGET",
+        "UI skins require verified host asset adoption; raw patches are unsupported",
+        "asset_slot",
+      );
     }
 
     // Case C: Entity prop / camera / material / transform patch

@@ -10,7 +10,12 @@ import {
   MediaJobJournal,
   synthesizeProceduralWavBuffer,
 } from "@pressmake/core";
-import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES, type MediaOperationKind } from "@pressmake/protocol";
+import {
+  DEFAULT_OPENAI_UI_IMAGE_MODEL,
+  MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
+  type MediaOperationKind,
+} from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { DesktopAiRuntime } from "./ai-runtime.js";
@@ -626,7 +631,7 @@ it("journals async image and speech operations with reference-byte fingerprintin
         projectId,
         idempotencyKey: "op-img-async-1",
         providerId: "openai",
-        modelId: "gpt-image-1",
+        modelId: DEFAULT_OPENAI_UI_IMAGE_MODEL,
         prompt: "Isometric mech icon",
         transparentBackground: true,
         referenceImages: [{ dataBase64: refA, mediaType: "image/png", role: "style-reference" }],
@@ -639,7 +644,7 @@ it("journals async image and speech operations with reference-byte fingerprintin
       signal,
       { waitBudgetMs: 0 },
     );
-    expect(imgAccepted).toMatchObject({ outcome: "pending", provider: "openai", model: "gpt-image-1" });
+    expect(imgAccepted).toMatchObject({ outcome: "pending", provider: "openai", model: DEFAULT_OPENAI_UI_IMAGE_MODEL });
 
     // Different reference bytes with same operationId MUST be rejected by fingerprint!
     await expect(
@@ -648,7 +653,7 @@ it("journals async image and speech operations with reference-byte fingerprintin
           projectId,
           idempotencyKey: "op-img-async-1",
           providerId: "openai",
-          modelId: "gpt-image-1",
+          modelId: DEFAULT_OPENAI_UI_IMAGE_MODEL,
           prompt: "Isometric mech icon",
           transparentBackground: true,
           referenceImages: [{ dataBase64: refB, mediaType: "image/png", role: "style-reference" }],
