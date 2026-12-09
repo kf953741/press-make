@@ -33,7 +33,13 @@ import {
   type ViewportQuality,
 } from "./quality-gate.js";
 import { replayControlDuration, replayExperience } from "./experience-replay.js";
-import { IN_PAGE_RUN_SCENE_AUDIT_FN, parseSceneAuditViewportReport } from "./scene-audit.js";
+import {
+  IN_PAGE_RUN_SCENE_AUDIT_FN,
+  IN_PAGE_SAMPLE_WHEEL_RIG_FN,
+  evaluateWheelRotationSamples,
+  parseSceneAuditViewportReport,
+  type SampledWheelRigSnapshot,
+} from "./scene-audit.js";
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -2469,5 +2475,316 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(audit.heroViewportWidthRatio).toBeGreaterThan(0.055);
     expect(audit.heroViewportWidthRatio).toBeLessThan(0.25);
     expect(audit.defects.some((d) => d.code === "HERO_FRAMING_OFF")).toBe(false);
+  });
+
+  it("P1 anti-cheat: judges BoxGeometry, non-indexed toPlainBufferGeo(), InstancedMesh, and renamed/material-shuffled cubes identically, while permitting genuine thin lit textured batched track structures", () => {
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.2 };
+    const road = {
+      type: "Mesh",
+      name: "CircuitAsphalt",
+      visible: true,
+      castShadow: false,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 2400 } }, index: { count: 7200 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+
+    const makeBoxGeometry = (w: number, h: number, d: number, mode: "box-indexed" | "plain-non-indexed") => {
+      const hx = w / 2, hy = h / 2, hz = d / 2;
+      const corners: Array<[number, number, number]> = [
+        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+        [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+      ];
+      const faces = [
+        [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
+        [2, 3, 7, 6], [0, 3, 7, 4], [1, 2, 6, 5],
+      ];
+      if (mode === "box-indexed") {
+        const arr = new Float32Array(24 * 3);
+        let ptr = 0;
+        for (const f of faces) {
+          for (const ci of f) {
+            const c = corners[ci]!;
+            arr[ptr++] = c[0]; arr[ptr++] = c[1]; arr[ptr++] = c[2];
+          }
+        }
+        return {
+          type: "BoxGeometry",
+          attributes: { position: { count: 24, itemSize: 3, array: arr } },
+          index: { count: 36 },
+          boundingBox: { min: { x: -hx, y: -hy, z: -hz }, max: { x: hx, y: hy, z: hz } },
+        };
+      }
+      // Non-indexed toPlainBufferGeo() clone: 36 unindexed vertices spanning exact same 8 corners!
+      const arr = new Float32Array(36 * 3);
+      let ptr = 0;
+      for (const f of faces) {
+        const triVerts = [f[0]!, f[1]!, f[2]!, f[0]!, f[2]!, f[3]!];
+        for (const ci of triVerts) {
+          const c = corners[ci]!;
+          arr[ptr++] = c[0]; arr[ptr++] = c[1]; arr[ptr++] = c[2];
+        }
+      }
+      return {
+        type: "BufferGeometry",
+        attributes: { position: { count: 36, itemSize: 3, array: arr } },
+        boundingBox: { min: { x: -hx, y: -hy, z: -hz }, max: { x: hx, y: hy, z: hz } },
+      };
+    };
+
+    const runVariant = (children: unknown[]) => {
+      const scene = { type: "Scene", visible: true, children: [sunLight, road, ...children] };
+      linkParents(scene);
+      return runInPageAudit({ scene }, "stylized-cel");
+    };
+
+    // Variant 1: 24 indexed BoxGeometry meshes
+    const v1 = runVariant(Array.from({ length: 24 }, (_, i) => ({
+      type: "Mesh", name: `Crate_${i}`, visible: true, castShadow: true, receiveShadow: true,
+      geometry: makeBoxGeometry(1, 1, 1, "box-indexed"),
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    })));
+    // Variant 2: 24 non-indexed toPlainBufferGeo() BufferGeometry meshes
+    const v2 = runVariant(Array.from({ length: 24 }, (_, i) => ({
+      type: "Mesh", name: `PlainProp_${i}`, visible: true, castShadow: true, receiveShadow: true,
+      geometry: makeBoxGeometry(1, 1, 1, "plain-non-indexed"),
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    })));
+    // Variant 3: 1 InstancedMesh wrapping non-indexed toPlainBufferGeo() with count=24
+    const v3 = runVariant([{
+      type: "InstancedMesh", isInstancedMesh: true, name: "InstancedCubes", visible: true, count: 24,
+      castShadow: true, receiveShadow: true,
+      geometry: makeBoxGeometry(1, 1, 1, "plain-non-indexed"),
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    }]);
+    // Variant 4: 24 renamed + material-alternated + fake-role-labeled non-indexed cubes
+    const v4 = runVariant(Array.from({ length: 24 }, (_, i) => ({
+      type: "Mesh", name: `TrackGuardrailFake_${i}`, visible: true, castShadow: true, receiveShadow: true,
+      userData: { pressmakeRole: i % 2 === 0 ? "track-guardrail" : "kerb" },
+      geometry: makeBoxGeometry(1 + (i % 3) * 0.01, 1, 1, "plain-non-indexed"),
+      material: { type: i % 2 === 0 ? "MeshStandardMaterial" : "MeshToonMaterial", map: { isTexture: true }, color: i * 17 },
+    })));
+
+    for (const [label, audit] of [["indexed-box", v1], ["non-indexed-plain", v2], ["instanced-plain", v3], ["renamed-material-shuffled", v4]] as const) {
+      expect(audit.repeatedPrimitiveDressingInstances, label).toBe(24);
+      expect(audit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking"), label).toBe(true);
+    }
+
+    // Genuine thin/elongated lit textured batched track guardrails & kerbs (slenderness <= 0.35, <=32 draw calls, <=160 instances) PASS!
+    const validGuardrails = runVariant([
+      {
+        type: "InstancedMesh", isInstancedMesh: true, name: "TrackGuardrailSegments", visible: true, count: 48,
+        castShadow: true, receiveShadow: true,
+        geometry: makeBoxGeometry(4.0, 0.48, 0.14, "plain-non-indexed"),
+        material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+      },
+      {
+        type: "InstancedMesh", isInstancedMesh: true, name: "TrackApexKerbs", visible: true, count: 32,
+        castShadow: false, receiveShadow: true,
+        geometry: makeBoxGeometry(3.2, 0.12, 0.6, "box-indexed"),
+        material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+      },
+    ]);
+    expect(validGuardrails.repeatedPrimitiveDressingInstances).toBe(0);
+    expect(validGuardrails.verifiedTrackStructureInstances).toBe(80);
+    expect(validGuardrails.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM")).toBe(false);
+
+    // Same thin guardrails WITHOUT textures or WITHOUT batching (>32 draw calls) STILL block!
+    const untexturedGuardrails = runVariant([{
+      type: "InstancedMesh", isInstancedMesh: true, name: "UntexturedRails", visible: true, count: 48,
+      castShadow: true, receiveShadow: true,
+      geometry: makeBoxGeometry(4.0, 0.48, 0.14, "plain-non-indexed"),
+      material: { type: "MeshStandardMaterial" },
+    }]);
+    expect(untexturedGuardrails.repeatedPrimitiveDressingInstances).toBe(48);
+    expect(untexturedGuardrails.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    const unbatchedGuardrails = runVariant(Array.from({ length: 36 }, (_, i) => ({
+      type: "Mesh", name: `UnbatchedRail_${i}`, visible: true, castShadow: true, receiveShadow: true,
+      geometry: makeBoxGeometry(4.0, 0.48, 0.14, "plain-non-indexed"),
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    })));
+    expect(unbatchedGuardrails.repeatedPrimitiveDressingInstances).toBe(36);
+    expect(unbatchedGuardrails.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+  });
+
+  it("P1 4-wheel rotation contract: verifies real articulated 4-wheel spin, front-only steer, stationary calipers, and rejects static/fallback/rear-steer/spinning-caliper rigs", () => {
+    const quatAxisAngle = (axis: "x" | "y", rad: number): [number, number, number, number] => {
+      const s = Math.sin(rad / 2);
+      const c = Math.cos(rad / 2);
+      return axis === "x" ? [s, 0, 0, c] : [0, s, 0, c];
+    };
+    const qMul = (a: [number, number, number, number], b: [number, number, number, number]): [number, number, number, number] => [
+      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+      a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+      a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ];
+    const makeRigSnapshot = (opts: {
+      posZ: number;
+      spinRad: Partial<Record<"fl" | "fr" | "rl" | "rr", number>>;
+      steerRad: Partial<Record<"fl" | "fr" | "rl" | "rr", number>>;
+      caliperSpinRad?: number;
+      fallback?: boolean;
+      separateRearSteerPivot?: boolean;
+    }): SampledWheelRigSnapshot => {
+      const roles = ["fl", "fr", "rl", "rr"] as const;
+      return {
+        probeDetected: true,
+        heroDetected: true,
+        heroWorldPos: [0, 0, opts.posZ],
+        heroWorldQuat: [0, 0, 0, 1],
+        usedFallbackOrAccentOnly: Boolean(opts.fallback),
+        wheels: roles.map((role) => {
+          const steerQ = quatAxisAngle("y", opts.steerRad[role] ?? 0);
+          const spinQ = quatAxisAngle("x", opts.spinRad[role] ?? 0);
+          const separate = role === "fl" || role === "fr" || Boolean(opts.separateRearSteerPivot);
+          const worldSpinQ = qMul(steerQ, spinQ);
+          const calLocalQ = quatAxisAngle("x", opts.caliperSpinRad ?? 0);
+          const calWorldQ = qMul(steerQ, calLocalQ);
+          return {
+            role,
+            spinNodeName: opts.fallback ? `fallback_wheel_${role}` : `wheel_${role}_spin_pivot`,
+            steerNodeName: separate ? `wheel_${role}_steer_pivot` : `wheel_${role}_spin_pivot`,
+            hasSeparateSteerPivot: separate,
+            hasVisibleGeometry: true,
+            isFallbackOrAccent: Boolean(opts.fallback),
+            spinLocalQuat: separate ? spinQ : worldSpinQ,
+            steerLocalQuat: separate ? steerQ : worldSpinQ,
+            spinWorldQuat: worldSpinQ,
+            caliper: {
+              name: `brake_caliper_${role}`,
+              hasVisibleGeometry: true,
+              localQuat: calLocalQ,
+              worldQuat: calWorldQ,
+            },
+          };
+        }),
+      };
+    };
+
+    // 1. Positive fixture (even with NO dummy rear steer pivot and >2π total multi-slice spin!)
+    const base = makeRigSnapshot({ posZ: 0, spinRad: {}, steerRad: {} });
+    const s1 = makeRigSnapshot({ posZ: -2.0, spinRad: { fl: 2.0, fr: 2.0, rl: 2.0, rr: 2.0 }, steerRad: {} });
+    const s2 = makeRigSnapshot({ posZ: -4.0, spinRad: { fl: 4.0, fr: 4.0, rl: 4.0, rr: 4.0 }, steerRad: {} });
+    const s3 = makeRigSnapshot({ posZ: -6.3, spinRad: { fl: 6.28, fr: 6.28, rl: 6.28, rr: 6.28 }, steerRad: {} });
+    const steer = makeRigSnapshot({
+      posZ: -8.5,
+      spinRad: { fl: 8.2, fr: 8.2, rl: 8.2, rr: 8.2 },
+      steerRad: { fl: 0.32, fr: 0.32, rl: 0, rr: 0 },
+    });
+    const passEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: base,
+      straight: s3,
+      straightSamples: [s1, s2, s3],
+      steer,
+    });
+    expect(passEv.passed).toBe(true);
+    expect(passEv.wheelCount).toBe(4);
+    expect(passEv.straightDisplacementMeters).toBeGreaterThan(6);
+    expect(passEv.spinAngleDeltasRad?.fl).toBeGreaterThan(6);
+    expect(passEv.frontSteerDeflectionRad).toBeGreaterThan(0.3);
+    expect(passEv.rearSteerDeflectionRad).toBeLessThan(0.01);
+    expect(passEv.caliperMaxSpinDeltaRad).toBe(0);
+    expect(passEv.caliperSteerFollowsFront).toBe(true);
+
+    // 2. Negative: static wheels
+    const staticEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: base,
+      straight: makeRigSnapshot({ posZ: -4, spinRad: {}, steerRad: {} }),
+      steer,
+    });
+    expect(staticEv.passed).toBe(false);
+    expect(staticEv.failureReason).toMatch(/did not spin/i);
+
+    // 3. Negative: idle-only RPM spin without travel (<0.35m displacement)
+    const idleEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: base,
+      straight: makeRigSnapshot({ posZ: -0.05, spinRad: { fl: 2, fr: 2, rl: 2, rr: 2 }, steerRad: {} }),
+      steer,
+    });
+    expect(idleEv.passed).toBe(false);
+    expect(idleEv.failureReason).toMatch(/displacement/i);
+
+    // 4. Negative: fallback_wheel / rim-accent-only
+    const fallbackEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: makeRigSnapshot({ posZ: 0, spinRad: {}, steerRad: {}, fallback: true }),
+      straight: s1,
+      steer,
+    });
+    expect(fallbackEv.passed).toBe(false);
+    expect(fallbackEv.failureReason).toMatch(/Fallback or rim-accent-only/i);
+
+    // 5. Negative: rear wheels steering like front wheels
+    const rearSteerEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: base,
+      straight: s1,
+      steer: makeRigSnapshot({ posZ: -6, spinRad: { fl: 4, fr: 4, rl: 4, rr: 4 }, steerRad: { fl: 0.3, fr: 0.3, rl: 0.3, rr: 0.3 } }),
+    });
+    expect(rearSteerEv.passed).toBe(false);
+    expect(rearSteerEv.failureReason).toMatch(/Rear wheel pivots deflected/i);
+
+    // 6. Negative: brake caliper spinning with the tire
+    const spinningCaliperEv = evaluateWheelRotationSamples({
+      viewportId: "desktop",
+      baseline: base,
+      straight: makeRigSnapshot({ posZ: -2, spinRad: { fl: 2, fr: 2, rl: 2, rr: 2 }, steerRad: {}, caliperSpinRad: 1.5 }),
+      steer,
+    });
+    expect(spinningCaliperEv.passed).toBe(false);
+    expect(spinningCaliperEv.failureReason).toMatch(/Brake caliper/i);
+
+    // 7. In-page scene-graph probe (`IN_PAGE_SAMPLE_WHEEL_RIG_FN`) reads real wheel nodes & detects fallback
+    const makeWheelNode = (role: string) => ({
+      type: "Group",
+      name: `wheel_${role}_steer_pivot`,
+      visible: true,
+      quaternion: { x: 0, y: 0, z: 0, w: 1 },
+      matrixWorld: makeIdentityMatrix4(),
+      children: [
+        {
+          type: "Group",
+          name: `wheel_${role}_spin_pivot`,
+          visible: true,
+          quaternion: { x: 0, y: 0, z: 0, w: 1 },
+          matrixWorld: makeIdentityMatrix4(),
+          children: [{
+            type: "Mesh", name: `tire_${role}`, visible: true,
+            geometry: { attributes: { position: { count: 120 } } },
+          }],
+        },
+        {
+          type: "Mesh", name: `brake_caliper_${role}`, visible: true,
+          quaternion: { x: 0, y: 0, z: 0, w: 1 },
+          matrixWorld: makeIdentityMatrix4(),
+          geometry: { attributes: { position: { count: 48 } } },
+        },
+      ],
+    });
+    const heroCar = {
+      type: "Group",
+      name: "F1HeroCar",
+      visible: true,
+      quaternion: { x: 0, y: 0, z: 0, w: 1 },
+      matrixWorld: makeIdentityMatrix4(0, 0, -5),
+      children: ["fl", "fr", "rl", "rr"].map(makeWheelNode),
+    };
+    const probeScene = { type: "Scene", visible: true, children: [heroCar] };
+    linkParents(probeScene);
+    const probeCtx = createContext({
+      __PRESSMAKE_SCENE_PROBE__: { scene: probeScene, getHeroObject: () => heroCar },
+    });
+    probeCtx.window = probeCtx;
+    const sampled = runInContext(IN_PAGE_SAMPLE_WHEEL_RIG_FN, probeCtx) as SampledWheelRigSnapshot;
+    expect(sampled.probeDetected).toBe(true);
+    expect(sampled.heroDetected).toBe(true);
+    expect(sampled.usedFallbackOrAccentOnly).toBe(false);
+    expect(sampled.wheels.map((w) => w.role)).toEqual(["fl", "fr", "rl", "rr"]);
+    expect(sampled.wheels.every((w) => w.hasVisibleGeometry && w.caliper?.hasVisibleGeometry)).toBe(true);
   });
 });

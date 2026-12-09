@@ -284,19 +284,21 @@ importers:
       '@pressmake/three-runtime':
         specifier: workspace:*
         version: link:../../three-runtime
+      '@types/three':
+        specifier: ^0.174.0
+        version: 0.174.0
       esbuild:
         specifier: ^0.25.2
         version: 0.25.12
       three:
         specifier: ^0.174.0
         version: 0.174.0
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
       zod:
         specifier: ^3.24.2
         version: 3.25.76
-    devDependencies:
-      '@types/three':
-        specifier: ^0.174.0
-        version: 0.174.0
 
   packages/game-sdk: {}
 

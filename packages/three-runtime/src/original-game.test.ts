@@ -119,6 +119,7 @@ class MiniElement extends EventTarget {
   readonly children: MiniElement[] = [];
   readonly attributes = new Map<string, string>();
   readonly blur = vi.fn();
+  readonly focus = vi.fn();
 
   constructor(tagName: string, ownerDocument: MiniDocument) {
     super();
@@ -197,12 +198,22 @@ class MiniDocument {
   }
 }
 
-function createMockBrowserEnv(opts?: { search?: string; width?: number; height?: number }) {
+function createMockBrowserEnv(opts?: {
+  search?: string;
+  width?: number;
+  height?: number;
+  hasTouch?: boolean;
+  coarsePointer?: boolean;
+}) {
   const doc = new MiniDocument();
   const container = doc.createElement("div");
   container.clientWidth = opts?.width ?? 1280;
   container.clientHeight = opts?.height ?? 720;
   doc.body.appendChild(container);
+
+  let touchPoints = opts?.hasTouch ? 5 : 0;
+  let coarsePointer = opts?.coarsePointer ?? Boolean(opts?.hasTouch);
+  const mediaListeners = new Map<string, Set<() => void>>();
 
   const winTarget = new EventTarget();
   const win = Object.assign(winTarget, {
@@ -211,11 +222,47 @@ function createMockBrowserEnv(opts?: { search?: string; width?: number; height?:
     innerHeight: opts?.height ?? 720,
     devicePixelRatio: 1,
     __PRESSMAKE__: undefined as unknown,
+    matchMedia: (query: string) => {
+      const matches = query.includes("coarse") ? coarsePointer : false;
+      return {
+        media: query,
+        get matches() {
+          return query.includes("coarse") ? coarsePointer : matches;
+        },
+        addEventListener: (_ev: string, fn: () => void) => {
+          let set = mediaListeners.get(query);
+          if (!set) {
+            set = new Set();
+            mediaListeners.set(query, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener: (_ev: string, fn: () => void) => {
+          mediaListeners.get(query)?.delete(fn);
+        },
+      };
+    },
   });
+
+  const nav = {
+    get maxTouchPoints() {
+      return touchPoints;
+    },
+  };
+
+  const setTouchCapability = (next: { hasTouch?: boolean; coarsePointer?: boolean }) => {
+    if (next.hasTouch !== undefined) touchPoints = next.hasTouch ? 5 : 0;
+    if (next.coarsePointer !== undefined) coarsePointer = next.coarsePointer;
+    for (const [query, listeners] of mediaListeners) {
+      if (query.includes("coarse")) {
+        for (const fn of listeners) fn();
+      }
+    }
+  };
 
   const rafQueue = new Map<number, (ts: number) => void>();
   let nextRafId = 1;
-  let clockMs = 1000;
+  let clockMs = Math.max(1000, Math.ceil(performance.now()) + 100);
   const requestAnimationFrameMock = vi.fn((cb: (ts: number) => void) => {
     const id = nextRafId++;
     rafQueue.set(id, cb);
@@ -236,6 +283,7 @@ function createMockBrowserEnv(opts?: { search?: string; width?: number; height?:
 
   vi.stubGlobal("document", doc);
   vi.stubGlobal("window", win);
+  vi.stubGlobal("navigator", nav);
   vi.stubGlobal("requestAnimationFrame", requestAnimationFrameMock);
   vi.stubGlobal("cancelAnimationFrame", cancelAnimationFrameMock);
 
@@ -246,6 +294,7 @@ function createMockBrowserEnv(opts?: { search?: string; width?: number; height?:
     win,
     rafQueue,
     advanceRaf,
+    setTouchCapability,
     requestAnimationFrameMock,
     cancelAnimationFrameMock,
   };
@@ -528,7 +577,7 @@ describe("createOriginalThreeGame", () => {
   });
 
   it("mounts floating HUD lifecycle states, status pill, outcome #btn-restart, and de-duplicated touchActions", () => {
-    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const env = createMockBrowserEnv({ width: 390, height: 844, hasTouch: true });
     const { renderer } = createMockWebGL2Renderer({ width: 390, height: 844, dpr: 1 });
     const touchLog: Array<[string, boolean]> = [];
 
@@ -1653,7 +1702,7 @@ describe("createOriginalThreeGame", () => {
   });
 
   it("emits Batch 2B data-pm-control/data-pm-hud markers and emulated safe-area CSS custom properties out of the box", () => {
-    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const env = createMockBrowserEnv({ width: 390, height: 844, hasTouch: true });
     const mock = createMockWebGL2Renderer({ width: 390, height: 844 });
     const game = createOriginalThreeGame({
       container: env.container,
@@ -1842,7 +1891,7 @@ describe("createOriginalThreeGame", () => {
   });
 
   it("wires event-driven starter audio through one-shot gesture unlock, honors mute/restart/configuredAudioTracks, and defers to explicit audioTelemetry", () => {
-    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const env = createMockBrowserEnv({ width: 390, height: 844, hasTouch: true });
     const mock = createMockWebGL2Renderer({ width: 390, height: 844, dpr: 1 });
 
     let ctxState: AudioContextState = "suspended";
@@ -2021,6 +2070,202 @@ describe("createOriginalThreeGame", () => {
       expect(legacy.getSnapshot().metrics.audioCueCount).toBeUndefined();
     } finally {
       legacy.dispose();
+    }
+  });
+
+  it("hides virtual touchActions by default on desktop and narrow mouse viewports, shows on real touch/hybrid devices, and releases actions on capability drop", () => {
+    // 1. Desktop 1280x720 non-touch -> hidden by default
+    const desktopEnv = createMockBrowserEnv({ width: 1280, height: 720, hasTouch: false });
+    const desktopMock = createMockWebGL2Renderer({ width: 1280, height: 720 });
+    const desktopGame = createOriginalThreeGame({
+      container: desktopEnv.container,
+      title: "Desktop Racing",
+      touchActions: [{ id: "boost", label: "氮气", kind: "hold", side: "right" }],
+      shellOptions: { renderer: desktopMock.renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+    });
+    try {
+      desktopGame.start();
+      const touchBar = desktopEnv.containerEl.findByAttr("data-pm-touchbar", "true")[0]!;
+      expect(touchBar.hidden).toBe(true);
+    } finally {
+      desktopGame.dispose();
+    }
+
+    // 2. Narrow 640x480 mouse window (<=768px but hasTouch: false) -> STILL hidden!
+    const narrowEnv = createMockBrowserEnv({ width: 640, height: 480, hasTouch: false, coarsePointer: false });
+    const narrowMock = createMockWebGL2Renderer({ width: 640, height: 480 });
+    const narrowGame = createOriginalThreeGame({
+      container: narrowEnv.container,
+      title: "Narrow Mouse Window",
+      touchActions: [{ id: "boost", label: "氮气", kind: "hold", side: "right" }],
+      shellOptions: { renderer: narrowMock.renderer, width: 640, height: 480, autoResize: false, registerProbe: false },
+    });
+    try {
+      narrowGame.start();
+      const touchBar = narrowEnv.containerEl.findByAttr("data-pm-touchbar", "true")[0]!;
+      expect(touchBar.hidden).toBe(true);
+    } finally {
+      narrowGame.dispose();
+    }
+
+    // 3. Hybrid touchscreen desktop (1280x720, coarsePointer: true) -> shown, and capability drop releases held touch action!
+    const hybridEnv = createMockBrowserEnv({ width: 1280, height: 720, hasTouch: false, coarsePointer: true });
+    const hybridMock = createMockWebGL2Renderer({ width: 1280, height: 720 });
+    const touchEvents: Array<[string, boolean]> = [];
+    const hybridGame = createOriginalThreeGame({
+      container: hybridEnv.container,
+      title: "Hybrid Touch Desktop",
+      touchActions: [{ id: "drift", label: "漂移", kind: "hold", side: "left" }],
+      shellOptions: { renderer: hybridMock.renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+      onTouchAction: (id, active) => touchEvents.push([id, active]),
+    });
+    try {
+      hybridGame.start();
+      const touchBar = hybridEnv.containerEl.findByAttr("data-pm-touchbar", "true")[0]!;
+      expect(touchBar.hidden).toBe(false);
+      const driftBtn = hybridEnv.containerEl.findByAttr("data-pm-action", "drift")[0]!;
+      driftBtn.dispatchEvent(Object.assign(new Event("pointerdown"), { pointerId: 9, button: 0 }));
+      expect(hybridGame.isTouchActionActive("drift")).toBe(true);
+
+      // Capability drops to fine-pointer-only -> hides touchbar and releases held action cleanly
+      hybridEnv.setTouchCapability({ hasTouch: false, coarsePointer: false });
+      expect(touchBar.hidden).toBe(true);
+      expect(hybridGame.isTouchActionActive("drift")).toBe(false);
+      expect(touchEvents).toEqual([["drift", true], ["drift", false]]);
+    } finally {
+      hybridGame.dispose();
+    }
+
+    // 4. Explicit touchActionsMobileOnly: false escape hatch shows touch bar on desktop
+    const optOutEnv = createMockBrowserEnv({ width: 1280, height: 720, hasTouch: false });
+    const optOutMock = createMockWebGL2Renderer({ width: 1280, height: 720 });
+    const optOutGame = createOriginalThreeGame({
+      container: optOutEnv.container,
+      title: "Explicit Touch Opt-Out",
+      touchActions: [{ id: "boost", label: "氮气", kind: "hold", side: "right" }],
+      touchActionsMobileOnly: false,
+      shellOptions: { renderer: optOutMock.renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+    });
+    try {
+      optOutGame.start();
+      const touchBar = optOutEnv.containerEl.findByAttr("data-pm-touchbar", "true")[0]!;
+      expect(touchBar.hidden).toBe(false);
+    } finally {
+      optOutGame.dispose();
+    }
+  });
+
+  it("shows accessible error overlay on frame error, preserves error state when restart throws, and cleanly recovers on valid restart", () => {
+    const env = createMockBrowserEnv({ width: 1280, height: 720, hasTouch: false });
+    const { renderer } = createMockWebGL2Renderer({ width: 1280, height: 720 });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let shouldFailStep = true;
+    let shouldFailReset = false;
+    let steppedTicks = 0;
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Error Recovery Race",
+      shellOptions: { renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+      onReset: () => {
+        if (shouldFailReset) throw new Error("reset failed");
+        steppedTicks = 0;
+      },
+      onFixedStep: () => {
+        steppedTicks += 1;
+        if (shouldFailStep) throw new Error("finish line crash");
+      },
+    });
+    try {
+      game.start();
+      env.advanceRaf(20); // triggers onFixedStep -> throws
+      const errorOverlay = env.containerEl.findByAttr("data-pm-error", "true")[0]!;
+      const errorRestartBtn = env.doc.getElementById("btn-error-restart")!;
+      expect(errorOverlay.hidden).toBe(false);
+      expect(errorOverlay.getAttribute("role")).toBe("alert");
+      expect(errorOverlay.getAttribute("data-pm-error-code")).toBe("PM_SHELL_FRAME_ERROR");
+      expect(game.getFrameError()?.code).toBe("PM_SHELL_FRAME_ERROR");
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+      // Next frame does not keep crashing
+      env.advanceRaf(20);
+      expect(steppedTicks).toBe(1);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+      // Restart while reset still fails -> error overlay stays visible and simulation stays locked
+      shouldFailReset = true;
+      errorRestartBtn.click();
+      expect(errorOverlay.hidden).toBe(false);
+      expect(game.getFrameError()?.message).toContain("reset failed");
+
+      // Clean restart clears error state, resets tick/seed/clock, and advances cleanly
+      shouldFailReset = false;
+      shouldFailStep = false;
+      errorRestartBtn.click();
+      expect(errorOverlay.hidden).toBe(true);
+      expect(game.getFrameError()).toBeNull();
+      expect(game.phase).toBe("playing");
+      expect(game.tick).toBe(0);
+      env.advanceRaf(35);
+      expect(game.tick).toBeGreaterThanOrEqual(2);
+    } finally {
+      game.dispose();
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("enforces single outcome owner between shell and outcomePresentation: 'custom' while sharing phase, focus, and reset", () => {
+    const env = createMockBrowserEnv({ width: 1280, height: 720, hasTouch: false });
+    const { renderer } = createMockWebGL2Renderer({ width: 1280, height: 720 });
+    const customRoot = env.doc.createElement("div");
+    customRoot.hidden = true;
+    const customRestartBtn = env.doc.createElement("button");
+    customRestartBtn.id = "custom-race-restart";
+    customRoot.appendChild(customRestartBtn);
+    env.containerEl.appendChild(customRoot);
+
+    const syncCalls: string[] = [];
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Custom Outcome Owner Race",
+      outcomePresentation: "custom",
+      customOutcome: {
+        getRootElement: () => customRoot as unknown as HTMLElement,
+        getRestartButton: () => customRestartBtn as unknown as HTMLElement,
+        sync: ({ phase }) => {
+          syncCalls.push(phase);
+          customRoot.hidden = phase !== "cleared" && phase !== "failed";
+        },
+      },
+      shellOptions: { renderer, width: 1280, height: 720, autoResize: false, registerProbe: false },
+      onFixedStep: (ctx) => {
+        if (ctx.tick === 2) {
+          ctx.setPhase("cleared", { title: "P1 Finish", summary: "Lap 3 complete" });
+        }
+      },
+    });
+    customRestartBtn.addEventListener("click", () => {
+      game.restart(undefined, true);
+    });
+    try {
+      const shellOutcome = env.containerEl.findByAttr("data-pm-outcome-owner", "shell")[0]!;
+      game.start();
+      env.advanceRaf(40); // hits tick 2 -> setPhase("cleared") immediately inside fixed step!
+      expect(game.phase).toBe("cleared");
+      expect(shellOutcome.hidden).toBe(true); // shell outcome NEVER overlaps custom outcome
+      expect(customRoot.hidden).toBe(false);
+      expect(customRoot.getAttribute("data-pm-outcome-owner")).toBe("custom");
+      expect(customRestartBtn.focus).toHaveBeenCalledTimes(1);
+      expect(game.getOutcomeOwner().presentation).toBe("custom");
+
+      customRestartBtn.click();
+      expect(game.phase).toBe("playing");
+      expect(game.tick).toBe(0);
+      expect(customRoot.hidden).toBe(true);
+      expect(shellOutcome.hidden).toBe(true);
+      expect(syncCalls).toContain("cleared");
+    } finally {
+      game.dispose();
     }
   });
 });

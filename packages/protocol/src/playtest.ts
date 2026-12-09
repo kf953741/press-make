@@ -5,7 +5,10 @@ import {
   ExperienceProbeSchema,
   MAX_REGRESSION_PROBES,
   StableObjectRefSchema,
+  TerminalOutcomeKindSchema,
+  TerminalPlaytestSchema,
   type ExperienceProbe,
+  type TerminalPlaytest,
 } from "./creative.js";
 import { findStudioTemplate } from "./catalog.js";
 import type { PlaytestProfile, ViewportPreset } from "./engine.js";
@@ -14,6 +17,12 @@ declare module "./engine.js" {
   interface PlaytestProfile {
     /** Optional locked regression probes from design-constraints.json replayed on every required viewport. */
     regressionProbes?: readonly ExperienceProbe[];
+    /** Optional terminal reachability contract (`finite` requires real outcome + single dialog + clean restart; `endless` skips). */
+    terminalPlaytest?: TerminalPlaytest;
+    /** Enforce zero visible virtual touch controls on non-touch desktop viewports (defaults to true for Three.js delivery profiles). */
+    enforceDesktopNoTouchControls?: boolean;
+    /** Opt-in 4-wheel scene-graph spin/steer/caliper evidence gate for drivable 4-wheel racing vehicles. */
+    requiresFourWheelRotation?: boolean;
     /** Optional explicit viewport to verify during fast_tweak smoke runs (defaults to mobile for 9:16 templates, else viewports[0]). */
     smokeViewportId?: ViewportId;
     /** Optional host-trusted UI craft redline profile (`"fighting-ui-v1"` enforces strict redlines; `"advisory"` reports without blocking). */
@@ -73,6 +82,7 @@ export const UiAuditIssueCodeSchema = z.enum([
   "MOBILE_CHROME_BUDGET_EXCEEDED",
   "TOUCH_TARGET_SPACING_TOO_TIGHT",
   "TOUCH_REACH_ZONE_VIOLATION",
+  "DESKTOP_TOUCH_CONTROLS_LEAKED",
 ]);
 export type UiAuditIssueCode = z.infer<typeof UiAuditIssueCodeSchema>;
 
@@ -762,6 +772,57 @@ export const AssertionResultSchema = z.object({
 });
 export type AssertionResult = z.infer<typeof AssertionResultSchema>;
 
+export const TerminalOutcomeRunEvidenceSchema = z.object({
+  viewportId: ViewportIdSchema,
+  outcome: TerminalOutcomeKindSchema,
+  seed: z.number().int().refine(Number.isSafeInteger),
+  sceneId: z.string().min(1),
+  setupHookUsed: z.string().min(1).max(80).optional(),
+  baselineTick: SafeNonNegativeIntSchema,
+  transitionTick: SafeNonNegativeIntSchema,
+  reachedPhase: TerminalOutcomeKindSchema,
+  visibleOutcomeDialogCount: SafeNonNegativeIntSchema,
+  outcomeOwner: z.enum(["shell", "custom", "unknown"]).optional(),
+  outcomeRestartClickable: z.boolean(),
+  restartedCleanly: z.boolean(),
+  postRestartSeed: z.number().int().refine(Number.isSafeInteger).optional(),
+  postRestartTickAfterReset: SafeNonNegativeIntSchema.optional(),
+  postRestartAdvancedTick: SafeNonNegativeIntSchema.optional(),
+  beforeScreenshotPath: z.string().min(1).max(200).optional(),
+  beforeScreenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+  outcomeScreenshotPath: z.string().min(1).max(200).optional(),
+  outcomeScreenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+  postRestartScreenshotPath: z.string().min(1).max(200).optional(),
+  postRestartScreenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+  consoleErrorCount: SafeNonNegativeIntSchema,
+  pageErrorCount: SafeNonNegativeIntSchema,
+  observableDetail: z.string().max(320).optional(),
+  passed: z.boolean(),
+  failureReason: z.string().max(400).optional(),
+}).strict();
+export type TerminalOutcomeRunEvidence = z.infer<typeof TerminalOutcomeRunEvidenceSchema>;
+
+export const WheelRotationEvidenceSchema = z.object({
+  viewportId: ViewportIdSchema,
+  wheelCount: SafeNonNegativeIntSchema,
+  detectedRoles: z.array(z.enum(["fl", "fr", "rl", "rr"])).max(4),
+  usedFallbackOrAccentOnly: z.boolean(),
+  straightDisplacementMeters: z.number().finite().nonnegative(),
+  spinAngleDeltasRad: z.object({
+    fl: z.number().finite().nonnegative(),
+    fr: z.number().finite().nonnegative(),
+    rl: z.number().finite().nonnegative(),
+    rr: z.number().finite().nonnegative(),
+  }).strict().optional(),
+  frontSteerDeflectionRad: z.number().finite().nonnegative().optional(),
+  rearSteerDeflectionRad: z.number().finite().nonnegative().optional(),
+  caliperMaxSpinDeltaRad: z.number().finite().nonnegative().optional(),
+  caliperSteerFollowsFront: z.boolean().optional(),
+  passed: z.boolean(),
+  failureReason: z.string().max(400).optional(),
+}).strict();
+export type WheelRotationEvidence = z.infer<typeof WheelRotationEvidenceSchema>;
+
 export const PlaytestEvidenceSchema = z
   .object({
     evidenceId: z.string().min(1),
@@ -795,6 +856,12 @@ export const PlaytestEvidenceSchema = z
     experienceProbe: ExperienceProbeSchema.optional(),
     /** Locked regression probes replayed per viewport to catch regressions across turns. */
     regressionProbes: z.array(ExperienceProbeSchema).max(MAX_REGRESSION_PROBES).optional(),
+    /** Terminal playtest contract executed for this evidence bundle. */
+    terminalPlaytest: TerminalPlaytestSchema.optional(),
+    /** Real-runtime terminal reachability, single-dialog, and restart evidence per viewport x outcome. */
+    terminalEvidence: z.array(TerminalOutcomeRunEvidenceSchema).max(12).optional(),
+    /** Real scene-graph 4-wheel spin, front steer, and stationary caliper evidence. */
+    wheelRotationEvidence: z.array(WheelRotationEvidenceSchema).max(6).optional(),
     createdAt: z.string().datetime(),
   })
   .superRefine((ev, ctx) => {
@@ -882,6 +949,18 @@ export const PlaytestEvidenceSchema = z
           message: "promotable cannot be true with pageErrors or unwaived consoleErrors",
         });
       }
+      if (ev.terminalEvidence?.some((t) => !t.passed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "promotable cannot be true when any terminalEvidence run failed",
+        });
+      }
+      if (ev.wheelRotationEvidence?.some((w) => !w.passed)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "promotable cannot be true when any wheelRotationEvidence run failed",
+        });
+      }
     }
   });
 export type PlaytestEvidence = z.infer<typeof PlaytestEvidenceSchema>;
@@ -912,14 +991,24 @@ export function resolveFastSmokeViewport(profile: PlaytestProfile): ViewportPres
   return profile.viewports[0]!;
 }
 
+/** Shell frame/render error codes that can NEVER be waived by any PlaytestProfile. */
+export const UNWAIVABLE_SHELL_ERROR_CODES = Object.freeze([
+  "PM_SHELL_FRAME_ERROR",
+  "PM_SHELL_RENDER_ERROR",
+] as const);
+
 /**
  * Evaluates whether a console error message matches any trusted waiver pattern
  * from `PlaytestProfile.waivedConsolePatterns` (strict non-empty literal substring match).
+ * Shell frame/render error codes are strictly unwaivable.
  */
 export function isConsoleErrorWaived(
   message: string,
   patterns?: readonly string[],
 ): boolean {
+  if (UNWAIVABLE_SHELL_ERROR_CODES.some((code) => message.includes(code))) {
+    return false;
+  }
   if (!patterns || patterns.length === 0) return false;
   return patterns.some((pat) => pat.length > 0 && message.includes(pat));
 }
@@ -1007,8 +1096,11 @@ export function evaluatePromotionGate(
   }
 
   const strictUiCraftProfile = profile.uiCraftProfile === "fighting-ui-v1";
+  const strictFiniteTerminalProfile = profile.terminalPlaytest?.kind === "finite";
+  const strictWheelRotationProfile = Boolean(profile.requiresFourWheelRotation);
+  const strictNoSmokeProfile = strictUiCraftProfile || strictFiniteTerminalProfile || strictWheelRotationProfile;
   const fastTrackSmokeAuthorized = Boolean(
-    !strictUiCraftProfile &&
+    !strictNoSmokeProfile &&
       expected.allowFastTrackSmoke === true &&
       ev.verificationLevel === "boot_smoke_only" &&
       ev.smokePromotionAuthorized === true,
@@ -1017,12 +1109,16 @@ export function evaluatePromotionGate(
   if (ev.verificationLevel === "failed") {
     reasons.push("Verification level is failed");
   } else if (ev.verificationLevel === "boot_smoke_only") {
-    const smokeAllowed = !strictUiCraftProfile && Boolean(profile.allowSmokePromotion || expected.allowFastTrackSmoke);
+    const smokeAllowed = !strictNoSmokeProfile && Boolean(profile.allowSmokePromotion || expected.allowFastTrackSmoke);
     if (!smokeAllowed || !ev.smokePromotionAuthorized) {
       reasons.push(
         strictUiCraftProfile
           ? "boot_smoke_only is forbidden for strict fighting-ui-v1 PlaytestProfile"
-          : "boot_smoke_only is not authorized by PlaytestProfile",
+          : strictFiniteTerminalProfile
+            ? "boot_smoke_only is forbidden for finite terminalPlaytest PlaytestProfile"
+            : strictWheelRotationProfile
+              ? "boot_smoke_only is forbidden when requiresFourWheelRotation is enabled"
+              : "boot_smoke_only is not authorized by PlaytestProfile",
       );
     }
   }
@@ -1129,6 +1225,23 @@ export function evaluatePromotionGate(
   if (hasProfileRegressionProbes || hasEvidenceRegressionProbes) {
     requiredAssertions.add("regression_probes_replayed");
   }
+  const finiteTerminalRequired = profile.terminalPlaytest?.kind === "finite" || ev.terminalPlaytest?.kind === "finite";
+  if (profile.terminalPlaytest) {
+    const expectedTerminal = TerminalPlaytestSchema.safeParse(profile.terminalPlaytest);
+    if (!expectedTerminal.success) {
+      reasons.push("PlaytestProfile contains an invalid terminalPlaytest contract");
+    } else if (expectedTerminal.data.kind === "finite") {
+      if (!ev.terminalPlaytest || canonicalJson(expectedTerminal.data) !== canonicalJson(ev.terminalPlaytest)) {
+        reasons.push("Evidence does not match the finite terminalPlaytest contract in the sealed design");
+      }
+      requiredAssertions.add("terminal_outcome_reachable");
+    }
+  } else if (ev.terminalPlaytest?.kind === "finite") {
+    requiredAssertions.add("terminal_outcome_reachable");
+  }
+  if (profile.requiresFourWheelRotation) {
+    requiredAssertions.add("vehicle_wheel_rotation");
+  }
   for (const vp of profile.viewports) {
     if (![...frameOwners.values()].some((owners) => owners.size === 1 && owners.has(vp.id))) {
       reasons.push(`Missing contact sheet frame for required viewport: ${vp.id}`);
@@ -1198,6 +1311,94 @@ export function evaluatePromotionGate(
   if (ev.sceneAudit?.probeDetected) {
     for (const report of ev.sceneAudit.viewports) {
       enforceSceneAuditReport(report);
+    }
+  }
+
+  if (finiteTerminalRequired) {
+    const terminalContract = profile.terminalPlaytest?.kind === "finite"
+      ? profile.terminalPlaytest
+      : ev.terminalPlaytest?.kind === "finite"
+        ? ev.terminalPlaytest
+        : undefined;
+    const terminalRuns = ev.terminalEvidence ?? [];
+    if (terminalContract) {
+      const requireRestart = terminalContract.requireRestartAfterOutcome !== false;
+      for (const vp of profile.viewports) {
+        for (const outcomeSpec of terminalContract.outcomes) {
+          const run = terminalRuns.find(
+            (entry) => entry.viewportId === vp.id && entry.outcome === outcomeSpec.outcome,
+          );
+          if (!run) {
+            reasons.push(
+              `Missing terminal reachability evidence for outcome "${outcomeSpec.outcome}" on viewport "${vp.id}"`,
+            );
+            continue;
+          }
+          if (!run.passed) {
+            reasons.push(
+              `Terminal reachability failed for "${outcomeSpec.outcome}" on "${vp.id}": ${run.failureReason ?? "failed"}`,
+            );
+            continue;
+          }
+          if (run.seed !== expected.seed || run.sceneId !== expected.startSceneId) {
+            reasons.push(
+              `Terminal evidence seed/scene mismatch for "${outcomeSpec.outcome}" on "${vp.id}"`,
+            );
+          }
+          if (run.reachedPhase !== outcomeSpec.outcome || run.transitionTick <= run.baselineTick) {
+            reasons.push(
+              `Terminal evidence did not reach "${outcomeSpec.outcome}" via real simulation ticks on "${vp.id}"`,
+            );
+          }
+          if (run.visibleOutcomeDialogCount !== 1 || !run.outcomeRestartClickable) {
+            reasons.push(
+              `Terminal outcome UI invalid on "${vp.id}" (dialogs=${run.visibleOutcomeDialogCount}, restartClickable=${run.outcomeRestartClickable})`,
+            );
+          }
+          if (run.consoleErrorCount > 0 || run.pageErrorCount > 0) {
+            reasons.push(
+              `Terminal outcome window had runtime errors on "${vp.id}" (pageErrors=${run.pageErrorCount}, consoleErrors=${run.consoleErrorCount})`,
+            );
+          }
+          if (
+            requireRestart &&
+            (!run.restartedCleanly ||
+              run.postRestartSeed !== expected.seed ||
+              run.postRestartAdvancedTick === undefined ||
+              run.postRestartTickAfterReset === undefined ||
+              run.postRestartAdvancedTick <= run.postRestartTickAfterReset)
+          ) {
+            reasons.push(
+              `Terminal outcome restart did not cleanly reset and advance ticks on "${vp.id}"`,
+            );
+          }
+          if (
+            !run.outcomeScreenshotPath ||
+            !run.outcomeScreenshotSha256Hex ||
+            !listedFrames.has(run.outcomeScreenshotPath)
+          ) {
+            reasons.push(
+              `Missing digest-bound outcome screenshot for "${outcomeSpec.outcome}" on "${vp.id}"`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (profile.requiresFourWheelRotation) {
+    const wheelRuns = ev.wheelRotationEvidence ?? [];
+    const invalidWheel = wheelRuns.find((w) => !w.passed || w.usedFallbackOrAccentOnly || w.wheelCount !== 4);
+    const passedWheel = wheelRuns.filter((w) => w.passed && !w.usedFallbackOrAccentOnly && w.wheelCount === 4);
+    if (invalidWheel || passedWheel.length === 0) {
+      const detail =
+        invalidWheel?.failureReason ??
+        (invalidWheel?.usedFallbackOrAccentOnly
+          ? `fallback/rim-accent-only wheel rig on "${invalidWheel.viewportId}"`
+          : invalidWheel
+            ? `expected 4 wheels on "${invalidWheel.viewportId}", got ${invalidWheel.wheelCount}`
+            : "missing 4-wheel scene-graph transform evidence");
+      reasons.push(`Four-wheel rotation gate failed: ${detail}`);
     }
   }
 
@@ -1411,6 +1612,10 @@ function explainAssertionFailureZh(a: {
       return `${vp}游戏内置自检（runSelfTests）未通过${detail}`;
     case "regression_probes_replayed":
       return `${vp}锁定回归探针未通过：既有游戏机制在自动重放中失效或未达预期${detail}`;
+    case "terminal_outcome_reachable":
+      return `${vp}终局可达性与结算流程未通过：未能通过真实输入触发终局、结算弹窗缺失或重复，或重开后未能干净恢复${detail}`;
+    case "vehicle_wheel_rotation":
+      return `${vp}四轮车轮转动与转向门禁未通过：未检测到四个可见独立轮组随位移真实旋转与前轮转向证据${detail}`;
     default:
       return `${vp}断言「${a.name || a.id}」未通过${detail}`;
   }
@@ -1448,6 +1653,13 @@ function explainReasonZh(reason: string): string {
   if (/MOBILE_CHROME_BUDGET_EXCEEDED/.test(reason)) return `常驻玩法界面占用超过安全视口 15%（MOBILE_CHROME_BUDGET_EXCEEDED）：${reason}`;
   if (/TOUCH_TARGET_SPACING_TOO_TIGHT/.test(reason)) return `相邻触控按钮间距小于 8px（TOUCH_TARGET_SPACING_TOO_TIGHT）：${reason}`;
   if (/TOUCH_REACH_ZONE_VIOLATION/.test(reason)) return `竖屏主操作目标超出舒适拇指触达区（TOUCH_REACH_ZONE_VIOLATION）：${reason}`;
+  if (/DESKTOP_TOUCH_CONTROLS_LEAKED/.test(reason)) return `桌面非触控视口泄漏了移动端虚拟触控按钮或摇杆（DESKTOP_TOUCH_CONTROLS_LEAKED）：${reason}`;
+  if (/terminalPlaytest|terminal_outcome_reachable|Terminal reachability|Terminal outcome/i.test(reason)) {
+    return `有限游戏终局可达性、单一结算弹窗或重开恢复未通过：${reason}`;
+  }
+  if (/Four-wheel rotation|vehicle_wheel_rotation/i.test(reason)) {
+    return `四轮赛车轮组真实转动/转向证据未通过：${reason}`;
+  }
   if (/游戏界面待调整|GAME_CONTROL_EMOJI|GENERIC_PRIMARY_CHROME|TITLE_FIGHTER_OCCLUSION|FIGHTER_HUD_RESPONSE_MISSING|HUMANOID_ACTION_UNRIGGED|ROUND_TIMER_OFF_CENTER|PORTRAIT_FIGHTER_TOO_SMALL|FIRST_ACTION_HINT_OVERLAPS_FOCUS/.test(reason)) {
     return `游戏界面待调整：${reason}`;
   }

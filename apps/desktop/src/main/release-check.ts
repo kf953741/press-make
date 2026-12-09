@@ -14,6 +14,9 @@ export const MAX_STAGED_THREE_BYTES = 26 * 1024 * 1024;
 export const MAX_STAGED_ENGINE_LIBS_FILES = 4_200;
 export const MAX_STAGED_PHASER_FILES = 2_400;
 export const MAX_STAGED_THREE_FILES = 1_200;
+// Logical payload ceiling for offline Three.js TypeScript semantic typecheck (TS API + ES2022/DOM libs + @types/three closure).
+export const MAX_STAGED_TYPECHECK_BYTES = 18 * 1024 * 1024;
+export const MAX_STAGED_TYPECHECK_FILES = 1_200;
 
 const REPO_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,38}[A-Za-z0-9])?\/[A-Za-z0-9._-]+$/;
 
@@ -454,6 +457,8 @@ export interface DesktopReleaseCheckOptions {
   maxEngineLibsFiles?: number;
   maxPhaserFiles?: number;
   maxThreeFiles?: number;
+  maxTypecheckBytes?: number;
+  maxTypecheckFiles?: number;
   requiredFiles?: readonly string[];
   platform?: NodeJS.Platform;
   env?: Readonly<Record<string, string | undefined>>;
@@ -467,6 +472,7 @@ export interface DesktopReleaseCheckReport {
   errors: string[];
   warnings: string[];
   engineLibsBreakdown?: StagedEngineLibsBreakdown;
+  typecheckMetrics?: StagedDirectoryMetrics;
 }
 
 function formatMb(bytes: number): string {
@@ -555,6 +561,7 @@ export async function runDesktopReleaseCheck(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   let engineLibsBreakdown: StagedEngineLibsBreakdown | undefined;
+  let typecheckMetrics: StagedDirectoryMetrics | undefined;
 
   if (isValidSemver(options.appVersion)) {
     checks.push({
@@ -652,6 +659,18 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/engine-libs/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
+      "extra-runtime/typecheck/node_modules/typescript/package.json",
+      "extra-runtime/typecheck/node_modules/typescript/lib/typescript.js",
+      "extra-runtime/typecheck/node_modules/typescript/lib/lib.es2022.d.ts",
+      "extra-runtime/typecheck/node_modules/typescript/lib/lib.dom.d.ts",
+      "extra-runtime/typecheck/node_modules/typescript/lib/lib.dom.iterable.d.ts",
+      "extra-runtime/typecheck/node_modules/@types/three/package.json",
+      "extra-runtime/typecheck/node_modules/@types/three/index.d.ts",
+      "extra-runtime/typecheck/node_modules/@types/webxr/package.json",
+      "extra-runtime/typecheck/node_modules/@webgpu/types/package.json",
+      "extra-runtime/typecheck/node_modules/@types/stats.js/package.json",
+      "extra-runtime/typecheck/node_modules/fflate/package.json",
+      "extra-runtime/typecheck/node_modules/meshoptimizer/package.json",
       "extra-runtime/scripts/process_actor_glb.py",
       "extra-runtime/art-kit/manifest.json",
       "extra-runtime/kitbash/build_kitbash.py",
@@ -866,6 +885,15 @@ export async function runDesktopReleaseCheck(
         "]";
     }
     checks.push(engineLibsBudget("engine-libs", engineLibsMeasured, maxEngineLibsBytes, maxEngineLibsFiles, breakdownDetail));
+
+    const maxTypecheckBytes = options.maxTypecheckBytes ?? MAX_STAGED_TYPECHECK_BYTES;
+    const maxTypecheckFiles = options.maxTypecheckFiles ?? MAX_STAGED_TYPECHECK_FILES;
+    const typecheckDir = path.join(stageDir, "extra-runtime", "typecheck");
+    const typecheckMeasured = await measureDirectoryNoSymlinks(typecheckDir, "typecheck", stageDir);
+    if (typecheckMeasured.ok) {
+      typecheckMetrics = { bytes: typecheckMeasured.totalBytes, files: typecheckMeasured.fileCount };
+    }
+    checks.push(engineLibsBudget("typecheck", typecheckMeasured, maxTypecheckBytes, maxTypecheckFiles));
   }
 
   // Code signing readiness advisory
@@ -899,5 +927,6 @@ export async function runDesktopReleaseCheck(
     errors,
     warnings,
     ...(engineLibsBreakdown ? { engineLibsBreakdown } : {}),
+    ...(typecheckMetrics ? { typecheckMetrics } : {}),
   };
 }

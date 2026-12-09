@@ -34,6 +34,12 @@ import {
   applyStarterHudTheme,
   resolveStarterCraftQuality,
   resolveStarterHudStyle,
+  type CraftAudioContextLike,
+  type CraftAudioNodeLike,
+  type CraftBiquadFilterNodeLike,
+  type CraftBufferSourceNodeLike,
+  type CraftGainNodeLike,
+  type CraftOscillatorNodeLike,
 } from "@pressmake/three-runtime/craft";
 import { coerceBoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import artRecipeData from "./art-recipe.json";
@@ -361,7 +367,102 @@ function bootClockworkPilot(): void {
   let audioAnalyser: AnalyserNode | null = null;
   const audioSampleBuffer = new Float32Array(AUDIO_ANALYSER_FFT_SIZE);
 
-  const audioContextFactory = () => {
+  const nativeAudioNodes = new WeakMap<CraftAudioNodeLike, AudioNode>();
+  const wrapAudioNode = (node: AudioNode): CraftAudioNodeLike => {
+    const wrapped: CraftAudioNodeLike = {
+      connect(destination: CraftAudioNodeLike) {
+        const target = nativeAudioNodes.get(destination);
+        if (target) node.connect(target);
+        return destination;
+      },
+      disconnect() {
+        node.disconnect();
+      },
+    };
+    nativeAudioNodes.set(wrapped, node);
+    return wrapped;
+  };
+  const wrapGainNode = (node: GainNode): CraftGainNodeLike => {
+    const base = wrapAudioNode(node);
+    const wrapped: CraftGainNodeLike = {
+      gain: node.gain,
+      connect: base.connect,
+      disconnect: base.disconnect,
+    };
+    nativeAudioNodes.set(wrapped, node);
+    return wrapped;
+  };
+  const wrapFilterNode = (node: BiquadFilterNode): CraftBiquadFilterNodeLike => {
+    const base = wrapAudioNode(node);
+    const wrapped: CraftBiquadFilterNodeLike = {
+      get type() {
+        return node.type;
+      },
+      set type(next: BiquadFilterType) {
+        node.type = next;
+      },
+      frequency: node.frequency,
+      Q: node.Q,
+      connect: base.connect,
+      disconnect: base.disconnect,
+    };
+    nativeAudioNodes.set(wrapped, node);
+    return wrapped;
+  };
+  const wrapOscillatorNode = (node: OscillatorNode): CraftOscillatorNodeLike => {
+    const base = wrapAudioNode(node);
+    let endedHandler: (() => void) | null = null;
+    const wrapped: CraftOscillatorNodeLike = {
+      get type() {
+        return node.type;
+      },
+      set type(next: OscillatorType) {
+        node.type = next;
+      },
+      frequency: node.frequency,
+      get onended() {
+        return endedHandler;
+      },
+      set onended(fn: (() => void) | null) {
+        endedHandler = fn;
+        node.onended = fn ? () => fn() : null;
+      },
+      start: (when?: number) => node.start(when),
+      stop: (when?: number) => node.stop(when),
+      connect: base.connect,
+      disconnect: base.disconnect,
+    };
+    nativeAudioNodes.set(wrapped, node);
+    return wrapped;
+  };
+  const wrapBufferSourceNode = (node: AudioBufferSourceNode): CraftBufferSourceNodeLike => {
+    const base = wrapAudioNode(node);
+    let endedHandler: (() => void) | null = null;
+    const wrapped: CraftBufferSourceNodeLike = {
+      get buffer() {
+        return node.buffer;
+      },
+      set buffer(next: AudioBuffer | null) {
+        node.buffer = next;
+      },
+      get onended() {
+        return endedHandler;
+      },
+      set onended(fn: (() => void) | null) {
+        endedHandler = fn;
+        node.onended = fn ? () => fn() : null;
+      },
+      start: (when?: number) => node.start(when),
+      stop: (when?: number) => node.stop(when),
+      connect: base.connect,
+      disconnect: base.disconnect,
+    };
+    nativeAudioNodes.set(wrapped, node);
+    return wrapped;
+  };
+
+  let wrappedTapDestination: CraftAudioNodeLike | null = null;
+  const audioContextFactory = (): CraftAudioContextLike | null => {
     const AudioCtor =
       window.AudioContext ??
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -377,9 +478,10 @@ function bootClockworkPilot(): void {
       ownedAudioCtx = ctx;
       audioTapGain = tapGain;
       audioAnalyser = analyser;
+      wrappedTapDestination = wrapAudioNode(tapGain);
     }
     const ctx = ownedAudioCtx;
-    const tap = audioTapGain!;
+    const tap = wrappedTapDestination ?? wrapAudioNode(audioTapGain!);
     return {
       get currentTime() {
         return ctx.currentTime;
@@ -395,13 +497,13 @@ function bootClockworkPilot(): void {
       },
       resume: () => ctx.resume(),
       close: () => ctx.close(),
-      createOscillator: () => ctx.createOscillator(),
-      createGain: () => ctx.createGain(),
-      createBiquadFilter: () => ctx.createBiquadFilter(),
+      createOscillator: () => wrapOscillatorNode(ctx.createOscillator()),
+      createGain: () => wrapGainNode(ctx.createGain()),
+      createBiquadFilter: () => wrapFilterNode(ctx.createBiquadFilter()),
       createBuffer: (channels: number, length: number, sampleRate: number) =>
         ctx.createBuffer(channels, length, sampleRate),
-      createBufferSource: () => ctx.createBufferSource(),
-      createDynamicsCompressor: () => ctx.createDynamicsCompressor(),
+      createBufferSource: () => wrapBufferSourceNode(ctx.createBufferSource()),
+      createDynamicsCompressor: () => wrapAudioNode(ctx.createDynamicsCompressor()),
     };
   };
 
@@ -857,10 +959,17 @@ function bootClockworkPilot(): void {
         ? [caseMaterial]
         : undefined;
     const editableProps = (raw.editableProps ?? []) as StageEditablePropSpec[];
-    const initialProps: Record<string, StageEditablePropValue> = {
-      ...((raw.props ?? {}) as Record<string, StageEditablePropValue>),
-      ...((initialOverrides.get(entityId) ?? {}) as Record<string, StageEditablePropValue>),
+    const initialProps: Record<string, StageEditablePropValue> = {};
+    const mergePropRecord = (source: Readonly<Record<string, unknown>> | undefined) => {
+      if (!source) return;
+      for (const [key, value] of Object.entries(source)) {
+        if (typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+          initialProps[key] = value;
+        }
+      }
     };
+    mergePropRecord(raw.props);
+    mergePropRecord(initialOverrides.get(entityId));
     const rec: ManagedEntityRecord = {
       entityId,
       label: raw.label,
@@ -1173,7 +1282,7 @@ function bootClockworkPilot(): void {
 
     craftSuite.cameraStager.step(FIXED_DT);
     craftSuite.juice.update(FIXED_DT);
-    session.present(1, { fixedDt: FIXED_DT, elapsedSec: simTick * FIXED_DT, camera, scene });
+    session.present(1);
 
     const turn = getTurnState();
     if (turn.outcome === "cleared") {
@@ -1219,7 +1328,7 @@ function bootClockworkPilot(): void {
     syncAudioTapGain();
     craftSuite.cameraStager.setShot(autoPlay ? "core_action" : "opening", { immediate: true });
     session.load(buildRuntimeDocument(currentSeed), [mechCap.module, turnCtrl]);
-    session.present(1, { fixedDt: FIXED_DT, elapsedSec: 0, camera, scene });
+    session.present(1);
 
     syncCameraToViewport();
     applyVisualPresentation(true, 0);

@@ -115,7 +115,9 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
 
   it("resolves reactive water through the sealed adapter with only packaged runtime files", async () => {
     const nodeModulesDir = path.join(root, "packaged", "node_modules");
+    const typecheckNodeModules = path.join(root, "packaged", "typecheck", "node_modules");
     await mkdir(path.join(nodeModulesDir, "@pressmake"), { recursive: true });
+    await mkdir(path.join(typecheckNodeModules, "@types"), { recursive: true });
     const developmentModules = fileURLToPath(new URL("../node_modules/", import.meta.url));
     await Promise.all(["three", "@pressmake/three-runtime", "@pressmake/game-sdk"].map(async (name) => {
       const packageDir = await realpath(path.join(developmentModules, name));
@@ -130,16 +132,38 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
         ]);
       }
     }));
-
-    const engine = new Three3DEngineAdapter({ nodeModulesDir });
+    // Fail-closed check: staged nodeModulesDir without adjacent typecheck payload MUST fail validation.
+    const missingTcEngine = new Three3DEngineAdapter({ nodeModulesDir });
     const project = path.join(root, "packaged-project");
     const out = path.join(root, "packaged-bundle");
-    await engine.scaffold(project, "blank", "Reactive Water");
+    await missingTcEngine.scaffold(project, "blank", "Reactive Water");
     await writeFile(path.join(project, "src", "main.ts"), [
       'import { createReactiveWater } from "@pressmake/three-runtime/reactive-water";',
       'import { createReactiveWater as rootExport } from "@pressmake/three-runtime";',
       'export { createReactiveWater as fromSubpath, rootExport as fromRoot };',
     ].join("\n"));
+    const failWithoutTc = await missingTcEngine.validate(project, { timeoutMs: 30_000 });
+    expect(failWithoutTc.ok).toBe(false);
+    expect(failWithoutTc.issues.some((i) => /typecheck payload missing/i.test(i.message))).toBe(true);
+
+    // Stage minimal offline typecheck payload adjacent to nodeModulesDir (mirroring extra-runtime/typecheck).
+    const tsRoot = await realpath(path.join(developmentModules, "typescript"));
+    await mkdir(path.join(typecheckNodeModules, "typescript", "lib"), { recursive: true });
+    await cp(path.join(tsRoot, "package.json"), path.join(typecheckNodeModules, "typescript", "package.json"));
+    await cp(path.join(tsRoot, "lib"), path.join(typecheckNodeModules, "typescript", "lib"), {
+      recursive: true,
+      filter: (src) => src === path.join(tsRoot, "lib") || path.basename(src) === "typescript.js" || /^lib(?:\.[^/\\]+)?\.d\.ts$/.test(path.basename(src)),
+    });
+    const typesThreeRoot = await realpath(path.join(developmentModules, "@types", "three"));
+    await cp(typesThreeRoot, path.join(typecheckNodeModules, "@types", "three"), { recursive: true });
+    const typesThreeParentNm = path.dirname(path.dirname(typesThreeRoot));
+    for (const dep of ["@tweenjs/tween.js", "@types/stats.js", "@types/webxr", "@webgpu/types", "fflate", "meshoptimizer"]) {
+      const depSrc = await realpath(path.join(typesThreeParentNm, dep));
+      await mkdir(path.dirname(path.join(typecheckNodeModules, dep)), { recursive: true });
+      await cp(depSrc, path.join(typecheckNodeModules, dep), { recursive: true });
+    }
+
+    const engine = new Three3DEngineAdapter({ nodeModulesDir });
     const validation = await engine.validate(project, { timeoutMs: 30_000 });
     expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
     await engine.build(project, out, { timeoutMs: 30_000 });

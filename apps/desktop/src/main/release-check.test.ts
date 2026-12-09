@@ -40,6 +40,18 @@ async function writeEngineFixtures(stageDir: string): Promise<void> {
     "engine-libs/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm",
     "engine-libs/@pressmake/game-sdk/dist/index.js",
     "engine-libs/@pressmake/three-runtime/dist/index.js",
+    "typecheck/node_modules/typescript/package.json",
+    "typecheck/node_modules/typescript/lib/typescript.js",
+    "typecheck/node_modules/typescript/lib/lib.es2022.d.ts",
+    "typecheck/node_modules/typescript/lib/lib.dom.d.ts",
+    "typecheck/node_modules/typescript/lib/lib.dom.iterable.d.ts",
+    "typecheck/node_modules/@types/three/package.json",
+    "typecheck/node_modules/@types/three/index.d.ts",
+    "typecheck/node_modules/@types/webxr/package.json",
+    "typecheck/node_modules/@webgpu/types/package.json",
+    "typecheck/node_modules/@types/stats.js/package.json",
+    "typecheck/node_modules/fflate/package.json",
+    "typecheck/node_modules/meshoptimizer/package.json",
   ]) {
     const file = path.join(stageDir, "extra-runtime", relative);
     await mkdir(path.dirname(file), { recursive: true });
@@ -349,6 +361,8 @@ describe("runDesktopReleaseCheck", () => {
     expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs")?.status).toBe("pass");
     expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs/phaser")?.status).toBe("pass");
     expect(okReport.checks.find((c) => c.id === "staged_budget:engine-libs/three")?.status).toBe("pass");
+    expect(okReport.checks.find((c) => c.id === "staged_budget:typecheck")?.status).toBe("pass");
+    expect(okReport.typecheckMetrics?.files).toBe(12);
     expect(okReport.checks.find((c) => c.id === "staged_hygiene:no_duplicate_main_quickjs_wasm")?.status).toBe("pass");
 
     const stagedPayload = path.join(stagedArtKit, relativePath);

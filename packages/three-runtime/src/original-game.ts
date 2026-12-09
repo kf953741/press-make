@@ -17,8 +17,10 @@ import {
   type RuntimeObjectPatchMeta,
 } from "./editable-props.js";
 import {
+  SHELL_FRAME_ERROR_CODE,
   createThreeGameShell,
   resolveStageSelectable,
+  type ThreeGameShellFrameError,
   type ThreeGameShellHandle,
   type ThreeGameShellOptions,
 } from "./game-shell.js";
@@ -243,6 +245,27 @@ export interface OriginalGameStateSummary {
   readonly viewport: { readonly cssWidth: number; readonly cssHeight: number; readonly dpr: number };
 }
 
+export type OriginalGameOutcomePresentation = "shell" | "custom";
+
+export interface OriginalGameCustomOutcomeAdapter {
+  /** Returns the game's single visible outcome root element while phase is cleared/failed. */
+  readonly getRootElement: () => HTMLElement | null;
+  /** Returns the real restart button inside the custom outcome root. */
+  readonly getRestartButton?: () => HTMLElement | null;
+  /** Synchronizes custom outcome presentation when phase or reset state changes. */
+  readonly sync?: (state: {
+    readonly phase: OriginalGamePhase;
+    readonly detail: OriginalGameOutcomeDetail | null;
+    readonly restart: (seed?: number, autoPlay?: boolean) => OriginalGameSnapshot;
+  }) => void;
+}
+
+export interface OriginalGameOutcomeOwnerInfo {
+  readonly presentation: OriginalGameOutcomePresentation;
+  readonly rootElement: HTMLElement | null;
+  readonly restartButton: HTMLElement | null;
+}
+
 export interface OriginalThreeGameContext<
   TConfig extends Record<string, number | boolean> = Record<string, number | boolean>,
 > {
@@ -267,6 +290,8 @@ export interface OriginalThreeGameContext<
   getOccluders(): readonly THREE.Object3D[];
   setPhase(phase: OriginalGamePhase, detail?: OriginalGameOutcomeDetail): void;
   setStatusText(text: string): void;
+  registerCustomOutcome(adapter: OriginalGameCustomOutcomeAdapter | null): void;
+  getOutcomeOwner(): OriginalGameOutcomeOwnerInfo;
   pushEvent(event: string): void;
   isTouchActionActive(actionId: string): boolean;
   unlockAudio(): AudioContext | null;
@@ -309,7 +334,12 @@ export interface OriginalThreeGameOptions<
   readonly defaultSceneId?: string;
   readonly defaultSeed?: number;
   readonly touchActions?: readonly OriginalGameTouchAction[];
+  /** Hide virtual touch action buttons on non-touch desktop devices (defaults to `true`; pass `false` only for explicit debug/accessibility). */
   readonly touchActionsMobileOnly?: boolean;
+  /** Single outcome UI owner: `"shell"` (default) renders shell `.pm-orig-outcome` + `#btn-restart`; `"custom"` hides shell outcome while keeping shell HUD/lifecycle. */
+  readonly outcomePresentation?: OriginalGameOutcomePresentation;
+  /** Required when `outcomePresentation: "custom"` (or register later via `ctx.registerCustomOutcome`). */
+  readonly customOutcome?: OriginalGameCustomOutcomeAdapter;
   /** Optional opt-in high-craft UI surface replacing the default legacy HUD while reusing shell callbacks. */
   readonly uiSurface?: OriginalGameUiSurfaceAdapter;
   /** Optional opt-in mobile-native gesture/analog controls feeding buffered actions into the fixed tick. */
@@ -422,6 +452,9 @@ export interface OriginalThreeGameHandle<
   restoreBookmark(bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean;
   setPhase(phase: OriginalGamePhase, detail?: OriginalGameOutcomeDetail): void;
   setStatusText(text: string): void;
+  registerCustomOutcome(adapter: OriginalGameCustomOutcomeAdapter | null): void;
+  getOutcomeOwner(): OriginalGameOutcomeOwnerInfo;
+  getFrameError(): ThreeGameShellFrameError | null;
   setFocalObject(hero: THREE.Object3D | null, opts?: { readonly occluders?: readonly THREE.Object3D[] }): void;
   getOccluders(): readonly THREE.Object3D[];
   getTuning(): TConfig;
@@ -507,8 +540,23 @@ const HUD_CSS = `
   padding: max(64px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
   pointer-events: none;
 }
-.pm-orig-menu[hidden], .pm-orig-outcome[hidden], .pm-orig-topbar[hidden], .pm-orig-status[hidden], .pm-orig-touchbar[hidden] {
+.pm-orig-menu[hidden], .pm-orig-outcome[hidden], .pm-orig-error[hidden], .pm-orig-topbar[hidden], .pm-orig-status[hidden], .pm-orig-touchbar[hidden] {
   display: none !important;
+}
+.pm-orig-error {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(24px, env(safe-area-inset-top), var(--pm-safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right), var(--pm-safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom), var(--pm-safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left), var(--pm-safe-area-inset-left, 0px));
+  background: rgba(11, 18, 34, 0.88);
+  pointer-events: auto;
+}
+.pm-orig-error-card {
+  border-color: var(--pm-hud-danger-border, rgba(239, 68, 68, 0.65));
+  background: var(--pm-hud-surface-elevated, rgba(15, 23, 42, 0.96));
 }
 .pm-orig-card {
   pointer-events: auto;
@@ -962,11 +1010,20 @@ function mountHudStyles(doc: Document): () => void {
   };
 }
 
-function isNarrowOrTouchViewport(): boolean {
+function hasTouchInputCapability(): boolean {
   if (typeof window === "undefined") return false;
-  const narrow = typeof window.innerWidth === "number" && window.innerWidth > 0 && window.innerWidth <= 768;
-  const touch = typeof navigator !== "undefined" && typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 0;
-  return narrow || touch;
+  if (typeof navigator !== "undefined" && typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 0) {
+    return true;
+  }
+  if (typeof window.matchMedia === "function") {
+    try {
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+      if (window.matchMedia("(any-pointer: coarse)").matches) return true;
+    } catch {
+      // Ignore partial matchMedia mocks
+    }
+  }
+  return false;
 }
 
 /**
@@ -1012,6 +1069,8 @@ export function createOriginalThreeGame<
     : options.shellOptions.container;
   const lookSpec = options.shellOptions?.lookSpec === undefined ? options.lookSpec : options.shellOptions.lookSpec;
   const bindStarterLiveRecipe = Boolean(scaffoldRecipe && !options.runtimeSession);
+  let activeFrameError: ThreeGameShellFrameError | null = null;
+  let handleShellFrameError: ((info: ThreeGameShellFrameError) => void) | null = null;
   const shell = createThreeGameShell({
     ...(options.lookSpec !== undefined ? { lookSpec: options.lookSpec } : {}),
     ...(options.shellOptions ?? {}),
@@ -1022,6 +1081,10 @@ export function createOriginalThreeGame<
     ...(!bindStarterLiveRecipe && persistedRecipe ? resolveShellOptionsFromArtRecipe(persistedRecipe) : {}),
     container,
     auditOriginalGeometry: true,
+    onFrameError: (info) => {
+      handleShellFrameError?.(info);
+      options.shellOptions?.onFrameError?.(info);
+    },
   });
 
   const starterCraftQuality = resolveStarterCraftQuality(shell.renderer);
@@ -1133,7 +1196,10 @@ export function createOriginalThreeGame<
     : null;
   let starterMuted = false;
   let firstActionAudioFired = false;
-  let terminalAudioFired = false;
+  let clearedAudioFired = false;
+  let failedAudioFired = false;
+  const outcomePresentation: OriginalGameOutcomePresentation = options.outcomePresentation ?? "shell";
+  let customOutcomeAdapter: OriginalGameCustomOutcomeAdapter | null = options.customOutcome ?? null;
   let unsubRuntimeSessionEffects: (() => void) | undefined;
 
   const triggerTouchActionAudio = (actionId: string): void => {
@@ -1364,6 +1430,10 @@ export function createOriginalThreeGame<
   let outcomeEl: HTMLDivElement | null = null;
   let outcomeTitleEl: HTMLHeadingElement | null = null;
   let outcomeSummaryEl: HTMLParagraphElement | null = null;
+  let outcomeReplayBtnEl: HTMLButtonElement | null = null;
+  let errorEl: HTMLDivElement | null = null;
+  let errorDetailEl: HTMLParagraphElement | null = null;
+  let errorRestartBtnEl: HTMLButtonElement | null = null;
   let touchBarEl: HTMLDivElement | null = null;
 
   const syncReducedMotion = (): void => {
@@ -1380,11 +1450,40 @@ export function createOriginalThreeGame<
   };
 
   let customUiSurfaceRoot: HTMLElement | null = null;
+  const syncErrorDom = (): void => {
+    if (!errorEl) return;
+    if (!activeFrameError) {
+      errorEl.hidden = true;
+      errorEl.removeAttribute("data-pm-error-code");
+      return;
+    }
+    errorEl.hidden = false;
+    errorEl.setAttribute("data-pm-error-code", activeFrameError.code);
+    if (errorDetailEl) {
+      errorDetailEl.textContent = `[${activeFrameError.code}] ${activeFrameError.message}`;
+    }
+  };
+
   const syncHudDom = (): void => {
     container?.setAttribute("data-phase", phase);
-    options.mobileControls?.setGameplayActive?.(phase === "playing");
+    options.mobileControls?.setGameplayActive?.(phase === "playing" && !activeFrameError);
+    syncErrorDom();
+    const isEnd = phase === "cleared" || phase === "failed";
+    if (outcomePresentation === "custom") {
+      customOutcomeAdapter?.sync?.({
+        phase,
+        detail: outcomeDetail,
+        restart,
+      });
+      const customRoot = customOutcomeAdapter?.getRootElement?.() ?? null;
+      if (customRoot) {
+        customRoot.setAttribute("data-pm-outcome-owner", "custom");
+        if (!customRoot.getAttribute("data-pm-outcome")) {
+          customRoot.setAttribute("data-pm-outcome", "true");
+        }
+      }
+    }
     if (options.uiSurface) {
-      const isEnd = phase === "cleared" || phase === "failed";
       const outTitle = isEnd ? (outcomeDetail?.title ?? (phase === "cleared" ? "挑战完成" : "本局结束")) : undefined;
       const outSummary = isEnd ? (outcomeDetail?.summary ?? outcomeDetail?.subtitle ?? undefined) : undefined;
       options.uiSurface.sync({
@@ -1399,16 +1498,17 @@ export function createOriginalThreeGame<
     }
     if (!hudRoot) return;
     hudRoot.setAttribute("data-phase", phase);
-    if (menuEl) menuEl.hidden = phase !== "menu";
-    if (topBarEl) topBarEl.hidden = phase === "menu";
+    if (menuEl) menuEl.hidden = phase !== "menu" || Boolean(activeFrameError);
+    if (topBarEl) topBarEl.hidden = phase === "menu" || Boolean(activeFrameError);
     if (statusEl) {
       const trimmed = statusText.trim();
       statusEl.textContent = trimmed;
       statusEl.hidden = trimmed.length === 0;
     }
-    const isEnd = phase === "cleared" || phase === "failed";
-    if (outcomeEl) outcomeEl.hidden = !isEnd;
-    if (isEnd) {
+    if (outcomeEl) {
+      outcomeEl.hidden = outcomePresentation !== "shell" || !isEnd || Boolean(activeFrameError);
+    }
+    if (isEnd && outcomePresentation === "shell") {
       if (outcomeTitleEl) {
         outcomeTitleEl.textContent =
           outcomeDetail?.title ?? (phase === "cleared" ? "挑战完成" : "本局结束");
@@ -1420,10 +1520,45 @@ export function createOriginalThreeGame<
       }
     }
     if (touchBarEl) {
-      const mobileOnly = options.touchActionsMobileOnly === true;
-      const showTouch = phase === "playing" && (!mobileOnly || isNarrowOrTouchViewport());
+      const mobileOnly = options.touchActionsMobileOnly !== false;
+      const showTouch =
+        phase === "playing" &&
+        !activeFrameError &&
+        (!mobileOnly || hasTouchInputCapability());
+      const wasVisible = !touchBarEl.hidden;
       touchBarEl.hidden = !showTouch;
+      if (wasVisible && !showTouch) {
+        releaseAllTouchActions();
+      }
     }
+  };
+
+  handleShellFrameError = (info: ThreeGameShellFrameError): void => {
+    activeFrameError = info;
+    accumSec = 0;
+    releaseAllTouchActions();
+    runtimeInput?.reset();
+    syncHudDom();
+  };
+
+  const registerCustomOutcome = (adapter: OriginalGameCustomOutcomeAdapter | null): void => {
+    customOutcomeAdapter = adapter;
+    syncHudDom();
+  };
+
+  const getOutcomeOwner = (): OriginalGameOutcomeOwnerInfo => {
+    if (outcomePresentation === "custom") {
+      return {
+        presentation: "custom",
+        rootElement: customOutcomeAdapter?.getRootElement?.() ?? null,
+        restartButton: customOutcomeAdapter?.getRestartButton?.() ?? null,
+      };
+    }
+    return {
+      presentation: "shell",
+      rootElement: outcomeEl,
+      restartButton: outcomeReplayBtnEl,
+    };
   };
 
   const mountHud = (): void => {
@@ -1443,7 +1578,57 @@ export function createOriginalThreeGame<
         if (container.style.position === "relative") container.style.position = "";
       });
     }
+    const buildErrorOverlay = (parent: HTMLElement): void => {
+      errorEl = doc.createElement("div");
+      errorEl.className = "pm-orig-error";
+      errorEl.setAttribute("role", "alert");
+      errorEl.setAttribute("aria-live", "assertive");
+      errorEl.setAttribute("data-pm-error", "true");
+      errorEl.hidden = true;
+
+      const errorCard = doc.createElement("div");
+      errorCard.className = "pm-orig-card pm-orig-error-card";
+
+      const errorHeading = doc.createElement("h2");
+      errorHeading.className = "pm-orig-title";
+      errorHeading.textContent = "运行发生异常";
+      errorCard.appendChild(errorHeading);
+
+      errorDetailEl = doc.createElement("p");
+      errorDetailEl.className = "pm-orig-subtitle";
+      errorDetailEl.setAttribute("data-pm-error-message", "true");
+      errorCard.appendChild(errorDetailEl);
+
+      const errorRestartBtn = doc.createElement("button");
+      errorRestartBtn.id = "btn-error-restart";
+      errorRestartBtn.type = "button";
+      errorRestartBtn.className = "pm-orig-btn-primary";
+      errorRestartBtn.setAttribute("data-pm-control", "error-restart");
+      errorRestartBtn.textContent = options.replayButtonLabel?.trim() || "重新开始";
+      errorRestartBtn.style.minHeight = "46px";
+      errorRestartBtn.style.minWidth = "148px";
+      const onErrorRestartClick = () => {
+        unlockAudio();
+        restart(undefined, true);
+        errorRestartBtn.blur?.();
+      };
+      errorRestartBtn.addEventListener("click", onErrorRestartClick);
+      domCleanups.push(() => errorRestartBtn.removeEventListener("click", onErrorRestartClick));
+      errorCard.appendChild(errorRestartBtn);
+      errorRestartBtnEl = errorRestartBtn;
+
+      errorEl.appendChild(errorCard);
+      parent.appendChild(errorEl);
+      domCleanups.push(() => {
+        errorEl?.parentNode?.removeChild(errorEl);
+        errorEl = null;
+        errorDetailEl = null;
+        errorRestartBtnEl = null;
+      });
+    };
+
     if (options.uiSurface) {
+      domCleanups.push(mountHudStyles(doc));
       const mountedRoot = options.uiSurface.mount(container, {
         start: () => {
           unlockAudio();
@@ -1457,6 +1642,7 @@ export function createOriginalThreeGame<
         },
       });
       customUiSurfaceRoot = mountedRoot ?? options.uiSurface.getRootElement?.() ?? null;
+      buildErrorOverlay(container);
       domCleanups.push(() => {
         options.uiSurface?.dispose();
         customUiSurfaceRoot = null;
@@ -1585,7 +1771,10 @@ export function createOriginalThreeGame<
     // 3. Outcome Card (cleared / failed with #btn-restart)
     outcomeEl = doc.createElement("div");
     outcomeEl.className = "pm-orig-outcome";
+    outcomeEl.setAttribute("role", "dialog");
+    outcomeEl.setAttribute("aria-modal", "false");
     outcomeEl.setAttribute("data-pm-outcome", "true");
+    outcomeEl.setAttribute("data-pm-outcome-owner", "shell");
     outcomeEl.hidden = true;
 
     const outcomeCard = doc.createElement("div");
@@ -1617,8 +1806,11 @@ export function createOriginalThreeGame<
     replayBtn.addEventListener("click", onReplayClick);
     domCleanups.push(() => replayBtn.removeEventListener("click", onReplayClick));
     outcomeCard.appendChild(replayBtn);
+    outcomeReplayBtnEl = replayBtn;
     outcomeEl.appendChild(outcomeCard);
     hudRoot.appendChild(outcomeEl);
+
+    buildErrorOverlay(hudRoot);
 
     // 4. Responsive Touch Action Buttons (>=44x44px, data-pm-action="<id>")
     const actions = options.touchActions ?? [];
@@ -1708,12 +1900,24 @@ export function createOriginalThreeGame<
       outcomeEl = null;
       outcomeTitleEl = null;
       outcomeSummaryEl = null;
+      outcomeReplayBtnEl = null;
       touchBarEl = null;
       touchButtonById.clear();
     });
 
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       const onBlur = () => releaseAllTouchActions();
+      const onPointerCapabilityChange = () => {
+        syncHudDom();
+      };
+      const coarsePointerQuery = typeof window.matchMedia === "function"
+        ? window.matchMedia("(pointer: coarse)")
+        : undefined;
+      const anyCoarsePointerQuery = typeof window.matchMedia === "function"
+        ? window.matchMedia("(any-pointer: coarse)")
+        : undefined;
+      coarsePointerQuery?.addEventListener?.("change", onPointerCapabilityChange);
+      anyCoarsePointerQuery?.addEventListener?.("change", onPointerCapabilityChange);
       const onResize = () => {
         syncHudDom();
         if (touchBarEl?.hidden) releaseAllTouchActions();
@@ -1747,6 +1951,8 @@ export function createOriginalThreeGame<
       if (starterAudio) window.addEventListener("keydown", onKeyMute);
       doc.addEventListener?.("visibilitychange", onVisibilityChange);
       domCleanups.push(() => {
+        coarsePointerQuery?.removeEventListener?.("change", onPointerCapabilityChange);
+        anyCoarsePointerQuery?.removeEventListener?.("change", onPointerCapabilityChange);
         window.removeEventListener("blur", onBlur);
         window.removeEventListener("resize", onResize);
         window.removeEventListener("pointerup", onPointerRelease);
@@ -2286,9 +2492,14 @@ export function createOriginalThreeGame<
       if (starterCameraStager && cameraOwnedByStarter) {
         starterCameraStager.setShot("climax_result", { durationSec: 0.75 });
       }
-      if (starterAudio && prevPhase !== next && !terminalAudioFired) {
-        terminalAudioFired = true;
-        starterAudio.triggerEvent(next === "cleared" ? "success" : "failure");
+      if (starterAudio && prevPhase !== next) {
+        if (next === "cleared" && !clearedAudioFired) {
+          clearedAudioFired = true;
+          starterAudio.triggerEvent("success");
+        } else if (next === "failed" && !failedAudioFired) {
+          failedAudioFired = true;
+          starterAudio.triggerEvent("failure");
+        }
       }
     } else {
       outcomeDetail = null;
@@ -2297,6 +2508,19 @@ export function createOriginalThreeGame<
       }
     }
     syncHudDom();
+    if ((next === "cleared" || next === "failed") && prevPhase !== next && !activeFrameError) {
+      const focusTarget =
+        outcomePresentation === "custom"
+          ? customOutcomeAdapter?.getRestartButton?.() ?? null
+          : outcomeReplayBtnEl;
+      if (focusTarget && typeof focusTarget.focus === "function") {
+        try {
+          focusTarget.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus failures in headless or mock DOM environments
+        }
+      }
+    }
   };
 
   const setStatusText = (text: string): void => {
@@ -2354,6 +2578,7 @@ export function createOriginalThreeGame<
 
   const performReset = (nextSeed: number | undefined, autoPlay: boolean): OriginalGameSnapshot => {
     if (disposed) return getSnapshot();
+    const hadError = activeFrameError !== null || shell.getFrameError() !== null;
     if (typeof nextSeed === "number" && Number.isSafeInteger(nextSeed)) {
       seed = nextSeed;
     }
@@ -2366,7 +2591,8 @@ export function createOriginalThreeGame<
     outcomeDetail = null;
     statusText = "";
     firstActionAudioFired = false;
-    terminalAudioFired = false;
+    clearedAudioFired = false;
+    failedAudioFired = false;
     starterAudio?.reset(seed);
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
@@ -2374,28 +2600,52 @@ export function createOriginalThreeGame<
       starterCameraStager.setShot(autoPlay ? "core_action" : "opening", { immediate: true });
       syncStarterCamera(0);
     }
-    options.runtimeSession?.restart({ seed });
-    runtimeInput?.reset();
-    if (options.runtimeSession) for (const key of Object.keys(tuningValues)) {
-      const value = options.runtimeSession.getParam(key);
-      if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+    try {
+      options.runtimeSession?.restart({ seed });
+      runtimeInput?.reset();
+      if (options.runtimeSession) for (const key of Object.keys(tuningValues)) {
+        const value = options.runtimeSession.getParam(key);
+        if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+      }
+      if (scaffoldRecipe) syncReducedMotion();
+      options.onReset?.(ctx, seed);
+      // Reapply declared overrides after reset; queued patches must not affect the old run.
+      for (const [id, patch] of pendingEntityOverrides) {
+        entityPropOverrides.set(id, { ...entityPropOverrides.get(id), ...patch });
+      }
+      pendingEntityOverrides.clear();
+      applyPersistedOverridesToScene();
+      if (autoPlay && phase === "playing") {
+        options.onStart?.(ctx);
+      }
+      options.onFrame?.(ctx, 0, 0);
+      shell.render(0);
+      activeFrameError = null;
+      shell.clearFrameError();
+      syncHudDom();
+      samplePlaytestTick();
+      return getSnapshot();
+    } catch (err) {
+      if (!ready && !hadError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const info: ThreeGameShellFrameError = {
+        code: SHELL_FRAME_ERROR_CODE,
+        source: "frame",
+        message,
+        error: err,
+        consecutiveRenderErrors: activeFrameError?.consecutiveRenderErrors ?? 0,
+        renderHalted: activeFrameError?.renderHalted ?? false,
+        timestamp: Date.now(),
+      };
+      activeFrameError = info;
+      accumSec = 0;
+      releaseAllTouchActions();
+      console.error(`[${SHELL_FRAME_ERROR_CODE}] Recovery reset failed: ${message}`, err);
+      syncHudDom();
+      return getSnapshot();
     }
-    if (scaffoldRecipe) syncReducedMotion();
-    options.onReset?.(ctx, seed);
-    // Reapply declared overrides after reset; queued patches must not affect the old run.
-    for (const [id, patch] of pendingEntityOverrides) {
-      entityPropOverrides.set(id, { ...entityPropOverrides.get(id), ...patch });
-    }
-    pendingEntityOverrides.clear();
-    applyPersistedOverridesToScene();
-    if (autoPlay && phase === "playing") {
-      options.onStart?.(ctx);
-    }
-    syncHudDom();
-    samplePlaytestTick();
-    options.onFrame?.(ctx, 0, 0);
-    shell.render(0);
-    return getSnapshot();
   };
 
   const start = (): void => {
@@ -2657,6 +2907,8 @@ export function createOriginalThreeGame<
     getOccluders: () => shell.getOccluders(),
     setPhase,
     setStatusText,
+    registerCustomOutcome,
+    getOutcomeOwner,
     pushEvent,
     isTouchActionActive,
     unlockAudio,
@@ -2898,6 +3150,7 @@ export function createOriginalThreeGame<
 
     shell.start((dt) => {
       if (disposed) return false;
+      if (activeFrameError !== null) return activeFrameError.renderHalted ? false : undefined;
       if (manualVerificationClock || !assetsReadyFlag) return undefined;
       frameElapsed += dt;
       if (phase === "playing") {
@@ -2967,6 +3220,9 @@ export function createOriginalThreeGame<
     restoreBookmark,
     setPhase,
     setStatusText,
+    registerCustomOutcome,
+    getOutcomeOwner,
+    getFrameError: () => activeFrameError ?? shell.getFrameError(),
     setFocalObject,
     getOccluders: () => shell.getOccluders(),
     getTuning,

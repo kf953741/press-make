@@ -310,3 +310,191 @@ describe("Raycaster depth-sorted stage picking (userData.pressmakeSelectable / u
     shell.dispose();
   });
 });
+
+describe("createThreeGameShell RAF loop generation & frame/render error isolation", () => {
+  it("prevents duplicate RAF scheduling across rapid start/stop, re-entrant start(), and dispose()", () => {
+    const { renderer, renderCalls } = createMockWebGL2Renderer({ width: 640, height: 360 });
+    const rafQueue = new Map<number, (ts: number) => void>();
+    let nextId = 1;
+    let now = 1000;
+    const rafSpy = vi.fn((cb: (ts: number) => void) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    const cafSpy = vi.fn((id: number) => {
+      rafQueue.delete(id);
+    });
+    vi.stubGlobal("requestAnimationFrame", rafSpy);
+    vi.stubGlobal("cancelAnimationFrame", cafSpy);
+
+    const flush = (deltaMs: number) => {
+      now += deltaMs;
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(now);
+    };
+
+    const shell = createThreeGameShell({ renderer, autoResize: false, registerProbe: false });
+    try {
+      let loopACalls = 0;
+      let loopBCalls = 0;
+      shell.start(() => {
+        loopACalls += 1;
+        // Re-entrant start() inside onFrame must invalidate loop A and never schedule two RAF loops.
+        shell.start(() => {
+          loopBCalls += 1;
+          return false; // onFrame() === false skips render but keeps loop alive
+        });
+      });
+      expect(rafQueue.size).toBe(1);
+
+      flush(16);
+      expect(loopACalls).toBe(1);
+      expect(loopBCalls).toBe(0);
+      expect(rafQueue.size).toBe(1);
+
+      const rendersBeforeB = renderCalls.mock.calls.length;
+      flush(16);
+      expect(loopACalls).toBe(1);
+      expect(loopBCalls).toBe(1);
+      expect(renderCalls.mock.calls.length).toBe(rendersBeforeB);
+      expect(rafQueue.size).toBe(1);
+
+      shell.stop();
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      shell.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("catches gameplay frame errors once, locks simulation, keeps safe rendering alive, and re-reports after clearFrameError()", () => {
+    const { renderer, renderCalls } = createMockWebGL2Renderer({ width: 640, height: 360 });
+    const rafQueue = new Map<number, (ts: number) => void>();
+    let nextId = 1;
+    let now = 2000;
+    vi.stubGlobal("requestAnimationFrame", (cb: (ts: number) => void) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      rafQueue.delete(id);
+    });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onFrameError = vi.fn();
+
+    const flush = (deltaMs: number) => {
+      now += deltaMs;
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(now);
+    };
+
+    const shell = createThreeGameShell({
+      renderer,
+      autoResize: false,
+      registerProbe: false,
+      onFrameError,
+    });
+    try {
+      let shouldThrow = true;
+      let calls = 0;
+      shell.start(() => {
+        calls += 1;
+        if (shouldThrow) throw new Error("boom in gameplay");
+      });
+
+      const rendersBefore = renderCalls.mock.calls.length;
+      flush(16);
+      expect(calls).toBe(1);
+      expect(shell.isSimulationLocked()).toBe(true);
+      expect(shell.getFrameError()?.code).toBe("PM_SHELL_FRAME_ERROR");
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      expect(String(consoleErrorSpy.mock.calls[0]?.[0])).toContain("[PM_SHELL_FRAME_ERROR]");
+      expect(onFrameError).toHaveBeenCalledTimes(1);
+      const rendersAfterFirst = renderCalls.mock.calls.length;
+      expect(rendersAfterFirst).toBeGreaterThan(rendersBefore); // safe rendering continues!
+      expect(rafQueue.size).toBe(1);
+
+      // Next frames must NOT re-invoke the throwing onFrame or spam console.error
+      flush(16);
+      flush(16);
+      expect(calls).toBe(1);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      expect(renderCalls.mock.calls.length).toBeGreaterThan(rendersAfterFirst);
+
+      // After clearFrameError(), gameplay resumes and a subsequent new error reports again
+      shouldThrow = false;
+      shell.clearFrameError();
+      expect(shell.isSimulationLocked()).toBe(false);
+      expect(shell.getFrameError()).toBeNull();
+      flush(16);
+      expect(calls).toBe(2);
+
+      shouldThrow = true;
+      flush(16);
+      expect(calls).toBe(3);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      shell.dispose();
+      consoleErrorSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("halts WebGL rendering after consecutive render failures and reports PM_SHELL_RENDER_ERROR once", () => {
+    const { renderer, renderCalls } = createMockWebGL2Renderer({ width: 640, height: 360 });
+    renderCalls.mockImplementation(() => {
+      throw new Error("webgl context lost");
+    });
+    const rafQueue = new Map<number, (ts: number) => void>();
+    let nextId = 1;
+    let now = 3000;
+    vi.stubGlobal("requestAnimationFrame", (cb: (ts: number) => void) => {
+      const id = nextId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      rafQueue.delete(id);
+    });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onFrameError = vi.fn();
+
+    const flush = (deltaMs: number) => {
+      now += deltaMs;
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(now);
+    };
+
+    const shell = createThreeGameShell({
+      renderer,
+      autoResize: false,
+      registerProbe: false,
+      onFrameError,
+    });
+    try {
+      shell.start(() => {});
+      flush(16); // 1st render error
+      expect(shell.getFrameError()?.code).toBe("PM_SHELL_RENDER_ERROR");
+      expect(shell.getFrameError()?.renderHalted).toBe(false);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+
+      flush(16); // 2nd consecutive render error -> renderHalted = true
+      expect(shell.getFrameError()?.renderHalted).toBe(true);
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1); // reported once in fault window
+
+      const countAfterHalt = renderCalls.mock.calls.length;
+      flush(16);
+      flush(16);
+      expect(renderCalls.mock.calls.length).toBe(countAfterHalt); // no per-frame WebGL spam
+    } finally {
+      shell.dispose();
+      consoleErrorSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+});

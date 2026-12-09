@@ -785,10 +785,17 @@ function bootHarborPostPilot(): void {
           ? [targetDockMat]
           : buoyVis?.bodyMaterials;
     const editableProps = (raw.editableProps ?? []) as StageEditablePropSpec[];
-    const initialProps: Record<string, StageEditablePropValue> = {
-      ...((raw.props ?? {}) as Record<string, StageEditablePropValue>),
-      ...((initialOverrides.get(entityId) ?? {}) as Record<string, StageEditablePropValue>),
+    const initialProps: Record<string, StageEditablePropValue> = {};
+    const mergePropRecord = (source: Readonly<Record<string, unknown>> | undefined) => {
+      if (!source) return;
+      for (const [key, value] of Object.entries(source)) {
+        if (typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+          initialProps[key] = value;
+        }
+      }
     };
+    mergePropRecord(raw.props);
+    mergePropRecord(initialOverrides.get(entityId));
     entityMap.set(entityId, {
       entityId,
       label: raw.label,
@@ -1349,9 +1356,10 @@ function bootHarborPostPilot(): void {
       };
     }
     if (typeof raw === "object") {
+      const legacyBrake = "brake" in raw ? raw.brake : undefined;
       return {
         throttle: Boolean(raw.throttle),
-        reverse: Boolean(raw.reverse || raw.brake),
+        reverse: Boolean(raw.reverse || legacyBrake),
         left: Boolean(raw.left),
         right: Boolean(raw.right),
       };

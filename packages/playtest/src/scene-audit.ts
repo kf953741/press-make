@@ -6,6 +6,7 @@ import {
   type SceneAuditCameraContext,
   type SceneAuditViewportReport,
   type ViewportId,
+  type WheelRotationEvidence,
 } from "@pressmake/protocol";
 
 /**
@@ -65,6 +66,9 @@ export function parseSceneAuditViewportReport(
       typeof record.repeatedPrimitiveDressingInstances === "number" && Number.isFinite(record.repeatedPrimitiveDressingInstances)
         ? Math.max(0, Math.round(record.repeatedPrimitiveDressingInstances))
         : 0,
+    ...(typeof record.verifiedTrackStructureInstances === "number" && Number.isFinite(record.verifiedTrackStructureInstances)
+      ? { verifiedTrackStructureInstances: Math.max(0, Math.round(record.verifiedTrackStructureInstances)) }
+      : {}),
     texturedWorldSurfaceCount:
       typeof record.texturedWorldSurfaceCount === "number" && Number.isFinite(record.texturedWorldSurfaceCount)
         ? Math.max(0, Math.round(record.texturedWorldSurfaceCount))
@@ -533,36 +537,104 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return maxR > 1e-5 && (maxR - minR) / maxR < 0.08;
   };
 
-  const hasBoxTopology = (vCount, triCount) => (vCount === 8 || vCount === 24) && triCount === 12;
+  const countUniqueSpatialVertices = (pos, localBox) => {
+    const arr = pos && pos.array;
+    if (!arr || arr.length < 3) return -1;
+    const itemSize = pos.itemSize || 3;
+    const count = Math.min(pos.count || Math.floor(arr.length / itemSize), Math.floor(arr.length / itemSize));
+    if (count <= 0 || count > 1024) return -1;
+    const extent = localBox
+      ? Math.max(
+          Math.abs(localBox.maxX - localBox.minX),
+          Math.abs(localBox.maxY - localBox.minY),
+          Math.abs(localBox.maxZ - localBox.minZ),
+          1e-4,
+        )
+      : 1;
+    const scale = 1000 / extent;
+    const seen = new Set();
+    let allOnBoxCorners = Boolean(localBox);
+    const tol = extent * 0.005;
+    for (let i = 0; i < count; i++) {
+      const b = i * itemSize;
+      const x = arr[b], y = arr[b + 1], z = arr[b + 2];
+      seen.add(Math.round(x * scale) + "," + Math.round(y * scale) + "," + Math.round(z * scale));
+      if (allOnBoxCorners && localBox) {
+        const onX = Math.abs(x - localBox.minX) <= tol || Math.abs(x - localBox.maxX) <= tol;
+        const onY = Math.abs(y - localBox.minY) <= tol || Math.abs(y - localBox.maxY) <= tol;
+        const onZ = Math.abs(z - localBox.minZ) <= tol || Math.abs(z - localBox.maxZ) <= tol;
+        if (!onX || !onY || !onZ) allOnBoxCorners = false;
+      }
+      if (seen.size > 300) return seen.size;
+    }
+    return allOnBoxCorners && seen.size === 8 ? -8 : seen.size;
+  };
+
+  const hasBoxTopology = (geom, vCount, triCount, localBox) => {
+    if (triCount !== 12) return false;
+    const pos = geom && geom.attributes && geom.attributes.position;
+    if (pos && pos.array && pos.array.length >= 24) {
+      const u = countUniqueSpatialVertices(pos, localBox);
+      if (u === -8 || u === 8) return true;
+      return false;
+    }
+    return vCount === 8 || vCount === 24 || vCount === 36;
+  };
+
+  const canonicalPolyVertCount = (vCount, triCount, uniqueVerts) => {
+    if (uniqueVerts > 0) {
+      if ((uniqueVerts === 12 && triCount === 20) || (uniqueVerts === 42 && triCount === 80) ||
+          (uniqueVerts === 162 && triCount === 320) || (uniqueVerts === 6 && triCount === 8) ||
+          (uniqueVerts === 4 && triCount === 4) || (uniqueVerts === 20 && triCount === 36)) {
+        return uniqueVerts;
+      }
+    }
+    if ((vCount === 12 || vCount === 60) && triCount === 20) return 12;
+    if ((vCount === 42 || vCount === 240) && triCount === 80) return 42;
+    if ((vCount === 162 || vCount === 960) && triCount === 320) return 162;
+    if ((vCount === 6 || vCount === 24) && triCount > 0 && triCount <= 8) return 6;
+    if ((vCount === 18 || vCount === 96) && triCount === 32) return 18;
+    if ((vCount === 4 || vCount === 12) && triCount > 0 && triCount <= 4) return 4;
+    if ((vCount === 20 || vCount === 108) && triCount === 36) return 20;
+    return 0;
+  };
+
   const classifyPrimitiveFingerprint = (geom, vCount, iCount, triCount, localBox, hasTex) => {
     const rawType = typeof geom.type === "string" ? geom.type : "";
     const aspect = normalizeAspectKey(localBox);
+    const pos = geom.attributes && geom.attributes.position;
+    const rawUnique = countUniqueSpatialVertices(pos, localBox);
+    const isExactBoxHull = rawUnique === -8;
+    const uniqueVerts = rawUnique === -8 ? 8 : rawUnique;
+
+    // 1. Canonical box topology (identical across indexed BoxGeometry, non-indexed toNonIndexed(), toPlainBufferGeo(), and InstancedMesh).
+    if (/^Box(?:Buffer)?Geometry$/i.test(rawType) || isExactBoxHull || hasBoxTopology(geom, vCount, triCount, localBox)) {
+      return "prim:BoxGeometry:" + (triCount > 0 ? triCount : 12) + ":" + aspect;
+    }
+
+    // 2. Canonical polyhedra (identical across indexed/non-indexed Icosahedron/Octahedron/Tetrahedron/Dodecahedron and BufferGeometry wrappers).
+    const polyVerts = canonicalPolyVertCount(vCount, triCount, uniqueVerts);
+    if (polyVerts > 0) {
+      return "prim:Poly:" + polyVerts + ":" + triCount + ":" + aspect;
+    }
+
+    // 3. Other named Three primitives (normalize away raw index vs non-indexed vertex duplication).
     if (KNOWN_PRIMITIVE_RE.test(rawType)) {
       const canonType = rawType.replace(/BufferGeometry$/i, "Geometry");
-      return "prim:" + canonType + ":" + vCount + ":" + iCount + ":" + aspect;
+      const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
+      return "prim:" + canonType + ":" + topoCount + ":" + triCount + ":" + aspect;
     }
-    if (hasBoxTopology(vCount, triCount)) {
-      return "prim:BoxGeometry:" + vCount + ":" + iCount + ":" + aspect;
+
+    // 4. Spherical shell BufferGeometry wrappers (indexed or non-indexed).
+    if (((uniqueVerts >= 4 && uniqueVerts <= 260) || (uniqueVerts < 0 && vCount >= 4 && vCount <= 260)) && triCount <= 320 && isSphericalShellGeometry(pos)) {
+      const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
+      return "buf-sphere:" + topoCount + ":" + triCount + ":" + aspect;
     }
-    // Catch renamed BufferGeometry copies of classic low-poly primitives (e.g. 12-vert icosahedron).
-    const isExactPolyhedron =
-      vCount === 12 ||
-      (vCount === 60 && triCount === 20) ||
-      ((vCount === 42 || vCount === 240) && triCount === 80) ||
-      ((vCount === 162 || vCount === 960) && triCount === 320) ||
-      ((vCount === 6 || vCount === 24) && triCount > 0 && triCount <= 8) ||
-      ((vCount === 18 || vCount === 96) && triCount === 32) ||
-      ((vCount === 4 || vCount === 12) && triCount > 0 && triCount <= 4) ||
-      ((vCount === 20 || vCount === 108) && triCount === 36);
-    if (isExactPolyhedron) {
-      return "buf-poly:" + vCount + ":" + iCount + ":" + triCount + ":" + aspect;
-    }
-    const pos = geom.attributes && geom.attributes.position;
-    if (vCount >= 4 && vCount <= 260 && triCount <= 320 && isSphericalShellGeometry(pos)) {
-      return "buf-sphere:" + vCount + ":" + iCount + ":" + triCount + ":" + aspect;
-    }
-    if (!hasTex && vCount >= 4 && vCount <= 96 && triCount > 0 && triCount <= 128) {
-      return "buf-lowpoly:" + vCount + ":" + iCount + ":" + triCount + ":" + aspect;
+
+    // 5. Generic low-poly untextured BufferGeometry wrappers (use unique spatial verts + tri count so indexed/non-indexed unify).
+    const effVerts = uniqueVerts > 0 ? uniqueVerts : vCount;
+    if (!hasTex && effVerts >= 4 && effVerts <= 96 && triCount > 0 && triCount <= 128) {
+      return "buf-lowpoly:" + effVerts + ":" + triCount + ":" + aspect;
     }
     return null;
   };
@@ -579,6 +651,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   const primitiveCounts = new Map();
   const structuralPrimitiveCounts = new Map();
   const texturedStructuralPrimitiveCounts = new Map();
+  const verifiedTrackStructureGroups = new Map();
   const litMaterials = new Set();
 
   const visit = (obj) => {
@@ -666,16 +739,34 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
             if (fp && !(fp.startsWith("buf-lowpoly:") && WORLD_STRUCT_ROLE_SET.has(role))) {
               const boxOrCylinder = /^prim:(?:Box|Cylinder)Geometry:/i.test(fp);
               let counts = primitiveCounts;
+              let recordedTrackStruct = false;
               if (boxOrCylinder && localBox) {
-                const lengths = [localBox.maxX - localBox.minX, localBox.maxY - localBox.minY, localBox.maxZ - localBox.minZ];
-                if (Math.min(...lengths) <= Math.max(...lengths) * 0.67) {
-                  // Allow four-corner symmetry and textured beams/posts without exempting chunky blocks.
-                  const fullyTexturedAndLit = mats.length > 0 &&
-                    mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
+                const lengths = [
+                  Math.abs(localBox.maxX - localBox.minX),
+                  Math.abs(localBox.maxY - localBox.minY),
+                  Math.abs(localBox.maxZ - localBox.minZ),
+                ];
+                const minLen = Math.min(...lengths);
+                const maxLen = Math.max(...lengths, 1e-6);
+                const slenderness = minLen / maxLen;
+                const fullyTexturedAndLit = mats.length > 0 &&
+                  mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
+                // Thin/elongated lit textured track/arena structures (guardrails, kerbs, billboards, posts, beams)
+                // qualify strictly by verified shape + lit textured material + clean batching, never by label/name!
+                if (fullyTexturedAndLit && slenderness <= 0.35) {
+                  const prev = verifiedTrackStructureGroups.get(fp) || { instances: 0, drawCalls: 0 };
+                  prev.instances += instances;
+                  prev.drawCalls += 1;
+                  verifiedTrackStructureGroups.set(fp, prev);
+                  recordedTrackStruct = true;
+                } else if (slenderness <= 0.67) {
+                  // Allow four-corner symmetry and moderately flat textured beams/posts without exempting chunky blocks.
                   counts = fullyTexturedAndLit ? texturedStructuralPrimitiveCounts : structuralPrimitiveCounts;
                 }
               }
-              counts.set(fp, (counts.get(fp) || 0) + instances);
+              if (!recordedTrackStruct) {
+                counts.set(fp, (counts.get(fp) || 0) + instances);
+              }
             }
           }
         }
@@ -728,7 +819,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
       const focal = heroNodes.has(obj);
       if (!opaque && !focal) continue;
       const plainBox = !hasDrawnSurfaceDetail(mat) &&
-        (/^Box(?:Buffer)?Geometry$/i.test(geom.type || "") || ((vCount === 8 || vCount === 24) && tris === 12));
+        (/^Box(?:Buffer)?Geometry$/i.test(geom.type || "") || hasBoxTopology(geom, vCount, tris, getLocalBox(geom)));
       const instances = obj.isInstancedMesh ? obj.count : 1;
       const projected = (plainBox || focal) ? rect => {
         const left = Math.max(-1, rect[0]), bottom = Math.max(-1, rect[1]);
@@ -767,6 +858,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   }
 
   let repeatedPrimitiveDressingInstances = 0;
+  let verifiedTrackStructureInstances = 0;
   for (const count of primitiveCounts.values()) {
     if (count >= 4) repeatedPrimitiveDressingInstances += count;
   }
@@ -775,6 +867,15 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   }
   for (const count of texturedStructuralPrimitiveCounts.values()) {
     if (count >= 24) repeatedPrimitiveDressingInstances += count;
+  }
+  for (const group of verifiedTrackStructureGroups.values()) {
+    // Verified lit textured slender structures (guardrails/kerbs/billboards) pass when cleanly batched;
+    // excessive unbatched draw-call sprawl (>32 separate meshes) or extreme spam (>160) still penalizes!
+    if (group.drawCalls <= 32 && group.instances <= 160) {
+      verifiedTrackStructureInstances += group.instances;
+    } else {
+      repeatedPrimitiveDressingInstances += group.instances;
+    }
   }
 
   // Inspect hero vehicle for visible seated driver & textured/GLB hero craft.
@@ -1442,6 +1543,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     unlitOpaqueWorldMeshRatio: totalOpaqueWorldMeshes > 0 ? round4(unlitOpaqueWorldMeshes / totalOpaqueWorldMeshes) : 0,
     unlitOpaqueWorldTriangleRatio: totalOpaqueWorldTris > 0 ? round4(unlitOpaqueWorldTris / totalOpaqueWorldTris) : 0,
     repeatedPrimitiveDressingInstances,
+    ...(verifiedTrackStructureInstances > 0 ? { verifiedTrackStructureInstances } : {}),
     texturedWorldSurfaceCount,
     ...(heroViewportWidthRatio !== undefined ? { heroViewportWidthRatio } : {}),
     ...(focalGeometry !== undefined ? { focalGeometry } : {}),
@@ -1461,3 +1563,498 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     defects: [],
   };
 })()`;
+
+export type WheelRoleId = "fl" | "fr" | "rl" | "rr";
+
+export interface SampledWheelNodeTransform {
+  readonly role: WheelRoleId;
+  readonly spinNodeName: string;
+  readonly steerNodeName: string;
+  readonly hasSeparateSteerPivot?: boolean;
+  readonly hasVisibleGeometry: boolean;
+  readonly isFallbackOrAccent: boolean;
+  /** Local quaternion [x, y, z, w] of spin pivot (relative to steer pivot / wheel hub). */
+  readonly spinLocalQuat: readonly [number, number, number, number];
+  /** Local quaternion [x, y, z, w] of steer pivot (relative to chassis / wheel group). */
+  readonly steerLocalQuat: readonly [number, number, number, number];
+  /** World-space rotation quaternion [x, y, z, w] of spin pivot. */
+  readonly spinWorldQuat: readonly [number, number, number, number];
+  /** Optional stationary brake caliper transform inside the wheel assembly. */
+  readonly caliper?: {
+    readonly name: string;
+    readonly hasVisibleGeometry: boolean;
+    readonly localQuat: readonly [number, number, number, number];
+    readonly worldQuat: readonly [number, number, number, number];
+  };
+}
+
+export interface SampledWheelRigSnapshot {
+  readonly probeDetected: boolean;
+  readonly heroDetected: boolean;
+  readonly heroWorldPos: readonly [number, number, number];
+  readonly heroWorldQuat: readonly [number, number, number, number];
+  readonly usedFallbackOrAccentOnly: boolean;
+  readonly wheels: readonly SampledWheelNodeTransform[];
+}
+
+/**
+ * Self-contained browser script reading real live scene-graph transforms of the 4 visible wheel pivots
+ * (`fl`, `fr`, `rl`, `rr`) and any visible brake calipers directly from `window.__PRESSMAKE_SCENE_PROBE__`.
+ * Rejects game-reported counters, hidden nodes, empty pivots, and `fallback_wheel_*` / `rim-accent-only` rigs.
+ */
+export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
+  const empty = () => ({
+    probeDetected: false,
+    heroDetected: false,
+    heroWorldPos: [0, 0, 0],
+    heroWorldQuat: [0, 0, 0, 1],
+    usedFallbackOrAccentOnly: false,
+    wheels: [],
+  });
+
+  const resolveProbe = () => {
+    const win = typeof window !== "undefined" ? window : undefined;
+    const raw = (win && win.__PRESSMAKE_SCENE_PROBE__) || globalThis.__PRESSMAKE_SCENE_PROBE__;
+    if (!raw) return null;
+    if (typeof raw === "function") {
+      try { const res = raw(); return res && res.scene ? res : null; } catch { return null; }
+    }
+    if (raw.scene) return raw;
+    if (raw.active && raw.active.scene) return raw.active;
+    return null;
+  };
+
+  const entry = resolveProbe();
+  if (!entry || !entry.scene) return empty();
+  const scene = entry.scene;
+  try { scene.updateMatrixWorld?.(true); } catch {}
+
+  const heroObject = (() => {
+    try {
+      if (typeof entry.getHeroObject === "function") return entry.getHeroObject() || null;
+      return entry.heroObject || null;
+    } catch {
+      return null;
+    }
+  })();
+  if (!heroObject) return { ...empty(), probeDetected: true };
+  try { heroObject.updateWorldMatrix?.(true, true); } catch {}
+
+  const isVis = (obj) => {
+    let cur = obj;
+    while (cur) {
+      if (cur.visible === false) return false;
+      if (cur.scale && [cur.scale.x, cur.scale.y, cur.scale.z].some((n) => Math.abs(n) < 1e-6)) return false;
+      if (cur === scene) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+
+  const hasVisibleMesh = (node) => {
+    if (!node || node.visible === false) return false;
+    if ((node.isMesh || node.isInstancedMesh || node.isSkinnedMesh || /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "")) && node.geometry) {
+      const pos = node.geometry.attributes && node.geometry.attributes.position;
+      if ((pos && pos.count > 0) || node.geometry.boundingBox) return true;
+    }
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) {
+        if (hasVisibleMesh(c)) return true;
+      }
+    }
+    return false;
+  };
+
+  const quatFromMatrix4 = (elements) => {
+    if (!elements || elements.length !== 16) return [0, 0, 0, 1];
+    let m00 = elements[0], m10 = elements[1], m20 = elements[2];
+    let m01 = elements[4], m11 = elements[5], m21 = elements[6];
+    let m02 = elements[8], m12 = elements[9], m22 = elements[10];
+    const sx = Math.hypot(m00, m10, m20) || 1;
+    const sy = Math.hypot(m01, m11, m21) || 1;
+    const sz = Math.hypot(m02, m12, m22) || 1;
+    m00 /= sx; m10 /= sx; m20 /= sx;
+    m01 /= sy; m11 /= sy; m21 /= sy;
+    m02 /= sz; m12 /= sz; m22 /= sz;
+    const trace = m00 + m11 + m22;
+    let x, y, z, w;
+    if (trace > 0) {
+      const s = 0.5 / Math.sqrt(trace + 1.0);
+      w = 0.25 / s;
+      x = (m21 - m12) * s;
+      y = (m02 - m20) * s;
+      z = (m10 - m01) * s;
+    } else if (m00 > m11 && m00 > m22) {
+      const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + m00 - m11 - m22));
+      w = (m21 - m12) / s;
+      x = 0.25 * s;
+      y = (m01 + m10) / s;
+      z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+      const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + m11 - m00 - m22));
+      w = (m02 - m20) / s;
+      x = (m01 + m10) / s;
+      y = 0.25 * s;
+      z = (m12 + m21) / s;
+    } else {
+      const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + m22 - m00 - m11));
+      w = (m10 - m01) / s;
+      x = (m02 + m20) / s;
+      y = (m12 + m21) / s;
+      z = 0.25 * s;
+    }
+    const len = Math.hypot(x, y, z, w) || 1;
+    return [x / len, y / len, z / len, w / len];
+  };
+
+  const localQuatOf = (obj) => {
+    if (obj && obj.quaternion && Number.isFinite(obj.quaternion.x) && Number.isFinite(obj.quaternion.w)) {
+      const q = obj.quaternion;
+      const len = Math.hypot(q.x, q.y, q.z, q.w) || 1;
+      return [q.x / len, q.y / len, q.z / len, q.w / len];
+    }
+    if (obj && obj.matrix && obj.matrix.elements) return quatFromMatrix4(obj.matrix.elements);
+    return [0, 0, 0, 1];
+  };
+
+  const worldQuatOf = (obj) =>
+    obj && obj.matrixWorld && obj.matrixWorld.elements ? quatFromMatrix4(obj.matrixWorld.elements) : localQuatOf(obj);
+
+  const heroMw = heroObject.matrixWorld && heroObject.matrixWorld.elements;
+  const heroWorldPos = heroMw && heroMw.length === 16 ? [heroMw[12], heroMw[13], heroMw[14]] : [0, 0, 0];
+  const heroWorldQuat = worldQuatOf(heroObject);
+
+  const inferRole = (node) => {
+    const ud = (node && node.userData) || {};
+    const explicit = String(ud.pressmakeWheelRole || ud.wheelRole || "").trim().toLowerCase();
+    if (explicit === "fl" || explicit === "fr" || explicit === "rl" || explicit === "rr") return explicit;
+    const n = String(node.name || "").toLowerCase();
+    if (/(?:^|[_-])fl(?:[_-]|$)|front[_-]?left|wheel[_-]?fl/.test(n)) return "fl";
+    if (/(?:^|[_-])fr(?:[_-]|$)|front[_-]?right|wheel[_-]?fr/.test(n)) return "fr";
+    if (/(?:^|[_-])rl(?:[_-]|$)|rear[_-]?left|back[_-]?left|wheel[_-]?rl/.test(n)) return "rl";
+    if (/(?:^|[_-])rr(?:[_-]|$)|rear[_-]?right|back[_-]?right|wheel[_-]?rr/.test(n)) return "rr";
+    return null;
+  };
+
+  let usedFallbackOrAccentOnly = false;
+  const wheelMap = new Map();
+  const calipersByRole = new Map();
+
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    const ud = node.userData || {};
+    const name = String(node.name || "");
+    if (
+      ud.pressmakeWheelMode === "rim-accent-only" ||
+      ud.pressmakeWheelFallback === true ||
+      ud.pressmakeFallbackWheel === true ||
+      /^fallback_wheel_/i.test(name)
+    ) {
+      usedFallbackOrAccentOnly = true;
+    }
+
+    const isCaliper =
+      ud.pressmakeBrakeCaliper === true ||
+      ud.pressmakeRole === "brake-caliper" ||
+      /caliper|brake[_-]?caliper/i.test(name);
+    if (isCaliper && isVis(node)) {
+      const role = inferRole(node) || (node.parent ? inferRole(node.parent) : null);
+      if (role && !calipersByRole.has(role)) {
+        calipersByRole.set(role, {
+          name: name || ("caliper_" + role),
+          hasVisibleGeometry: hasVisibleMesh(node),
+          localQuat: localQuatOf(node),
+          worldQuat: worldQuatOf(node),
+        });
+      }
+    }
+
+    const isSpinPivot =
+      ud.pressmakeWheelSpinPivot === true ||
+      /_spin_pivot$/i.test(name);
+    if (isSpinPivot && isVis(node)) {
+      const role = inferRole(node) || (node.parent ? inferRole(node.parent) : null);
+      if (role && !wheelMap.has(role)) {
+        const parent = node.parent;
+        const hasSeparateSteerPivot = Boolean(
+          parent && (parent.userData?.pressmakeWheelSteerPivot === true || /_steer_pivot$/i.test(String(parent.name || ""))),
+        );
+        const steerPivot = hasSeparateSteerPivot ? parent : node;
+        const isFallback =
+          ud.pressmakeFallbackWheel === true ||
+          ud.pressmakeWheelMode === "rim-accent-only" ||
+          /^fallback_wheel_/i.test(name) ||
+          /^fallback_wheel_/i.test(String(steerPivot.name || ""));
+        wheelMap.set(role, {
+          role,
+          spinNodeName: name || ("spin_" + role),
+          steerNodeName: String(steerPivot.name || ("steer_" + role)),
+          hasSeparateSteerPivot,
+          hasVisibleGeometry: hasVisibleMesh(node),
+          isFallbackOrAccent: isFallback,
+          spinLocalQuat: localQuatOf(node),
+          steerLocalQuat: localQuatOf(steerPivot),
+          spinWorldQuat: worldQuatOf(node),
+        });
+      }
+    }
+
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) walk(c);
+    }
+  };
+
+  walk(heroObject);
+
+  const wheels = [];
+  for (const role of ["fl", "fr", "rl", "rr"]) {
+    const w = wheelMap.get(role);
+    if (!w) continue;
+    const cal = calipersByRole.get(role);
+    wheels.push(cal ? { ...w, caliper: cal } : w);
+  }
+
+  return {
+    probeDetected: true,
+    heroDetected: true,
+    heroWorldPos,
+    heroWorldQuat,
+    usedFallbackOrAccentOnly,
+    wheels,
+  };
+})()`;
+
+function quatAngleRad(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): number {
+  const dot = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+  const clamped = Math.max(-1, Math.min(1, dot));
+  return 2 * Math.acos(clamped);
+}
+
+function quatInverse(q: readonly [number, number, number, number]): [number, number, number, number] {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+function quatMultiply(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): [number, number, number, number] {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
+}
+
+function quatRotateXAxis(q: readonly [number, number, number, number]): [number, number, number] {
+  const [qx, qy, qz, qw] = q;
+  return [
+    1 - 2 * (qy * qy + qz * qz),
+    2 * (qx * qy + qw * qz),
+    2 * (qx * qz - qw * qy),
+  ];
+}
+
+function axleSteerAngleRad(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): number {
+  const va = quatRotateXAxis(a);
+  const vb = quatRotateXAxis(b);
+  const dot = Math.max(-1, Math.min(1, va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]));
+  return Math.acos(dot);
+}
+
+/**
+ * Evaluates scene-graph wheel-rig samples (`baseline` -> `straight` [with optional intermediate slices] -> `steer`) to verify:
+ * 1. All 4 distinct visible wheels (`fl`, `fr`, `rl`, `rr`) exist with real mesh geometry (no fallback/rim-accent-only).
+ * 2. Hero moved >= 0.35m during straight travel (rejecting idle-only RPM/contact spoofing).
+ * 3. All 4 spin pivots rotated >= 0.15 rad in both local AND chassis-relative world space (piecewise-accumulated to avoid 2π aliasing).
+ * 4. Front 2 steer pivots deflected >= 0.06 rad during steering while rear 2 did NOT deflect similarly.
+ * 5. Visible brake calipers did NOT spin with the tires (`<= 0.05 rad`) and front calipers steered with the front hubs.
+ */
+export function evaluateWheelRotationSamples(params: {
+  readonly viewportId: ViewportId;
+  readonly baseline: SampledWheelRigSnapshot;
+  readonly straight: SampledWheelRigSnapshot;
+  readonly straightSamples?: readonly SampledWheelRigSnapshot[];
+  readonly steer: SampledWheelRigSnapshot;
+}): WheelRotationEvidence {
+  const { viewportId, baseline, straight, steer } = params;
+  const straightChain =
+    params.straightSamples && params.straightSamples.length > 0
+      ? [baseline, ...params.straightSamples]
+      : [baseline, straight];
+  const straightEnd = straightChain[straightChain.length - 1] ?? straight;
+  const detectedRoles = baseline.wheels.map((w) => w.role);
+  const usedFallbackOrAccentOnly =
+    straightChain.some((s) => s.usedFallbackOrAccentOnly) ||
+    steer.usedFallbackOrAccentOnly ||
+    baseline.wheels.some((w) => w.isFallbackOrAccent);
+
+  const straightDisplacementMeters = Number(
+    Math.hypot(
+      straightEnd.heroWorldPos[0] - baseline.heroWorldPos[0],
+      straightEnd.heroWorldPos[1] - baseline.heroWorldPos[1],
+      straightEnd.heroWorldPos[2] - baseline.heroWorldPos[2],
+    ).toFixed(4),
+  );
+
+  const fail = (failureReason: string, extra?: Partial<WheelRotationEvidence>): WheelRotationEvidence => ({
+    viewportId,
+    wheelCount: baseline.wheels.length,
+    detectedRoles,
+    usedFallbackOrAccentOnly,
+    straightDisplacementMeters,
+    passed: false,
+    failureReason,
+    ...extra,
+  });
+
+  if (!baseline.probeDetected || !baseline.heroDetected) {
+    return fail("Live scene probe or hero vehicle missing for 4-wheel rotation audit");
+  }
+  if (usedFallbackOrAccentOnly) {
+    return fail("Fallback or rim-accent-only wheels detected; real articulated 4-wheel pivots required");
+  }
+  const requiredRoles: readonly WheelRoleId[] = ["fl", "fr", "rl", "rr"];
+  const byRole = (snap: SampledWheelRigSnapshot) => new Map(snap.wheels.map((w) => [w.role, w]));
+  const chainMaps = straightChain.map(byRole);
+  const baseMap = chainMaps[0]!;
+  const straightMap = chainMaps[chainMaps.length - 1]!;
+  const steerMap = byRole(steer);
+
+  for (const role of requiredRoles) {
+    for (const m of [...chainMaps, steerMap]) {
+      const node = m.get(role);
+      if (!node) {
+        return fail(`Missing visible wheel pivot for role "${role}" (found: ${detectedRoles.join(",") || "none"})`);
+      }
+      if (!node.hasVisibleGeometry) {
+        return fail(`Wheel pivot "${node.spinNodeName}" (${role}) has no visible mesh geometry`);
+      }
+    }
+  }
+
+  if (straightDisplacementMeters < 0.35) {
+    return fail(`Vehicle displacement during straight drive too small (${straightDisplacementMeters}m < 0.35m); idle spin cannot pass`);
+  }
+
+  // Measure real piecewise-accumulated local + chassis-relative world spin deltas across all 4 wheels during straight driving
+  const spinDeltas: Record<WheelRoleId, number> = { fl: 0, fr: 0, rl: 0, rr: 0 };
+  for (const role of requiredRoles) {
+    let localAccum = 0;
+    let worldAccum = 0;
+    for (let i = 1; i < straightChain.length; i++) {
+      const prevSnap = straightChain[i - 1]!;
+      const nextSnap = straightChain[i]!;
+      const prevW = chainMaps[i - 1]!.get(role)!;
+      const nextW = chainMaps[i]!.get(role)!;
+      localAccum += quatAngleRad(prevW.spinLocalQuat, nextW.spinLocalQuat);
+      const relBefore = quatMultiply(quatInverse(prevSnap.heroWorldQuat), prevW.spinWorldQuat);
+      const relAfter = quatMultiply(quatInverse(nextSnap.heroWorldQuat), nextW.spinWorldQuat);
+      worldAccum += quatAngleRad(relBefore, relAfter);
+    }
+    spinDeltas[role] = Number(Math.min(localAccum, worldAccum).toFixed(4));
+  }
+
+  const staticWheels = requiredRoles.filter((r) => spinDeltas[r] < 0.15);
+  if (staticWheels.length > 0) {
+    return fail(
+      `Wheel(s) [${staticWheels.join(",")}] did not spin proportionally during ${straightDisplacementMeters}m drive (deltas=${JSON.stringify(spinDeltas)})`,
+      { spinAngleDeltasRad: spinDeltas },
+    );
+  }
+
+  // Measure front vs rear steer deflection between straight sample and steer sample.
+  // If a wheel has no separate steer pivot (steerPivot === spinPivot), isolate axle yaw deflection so pure X-axis spin is ignored.
+  const steerDelta = (role: WheelRoleId) => {
+    const a = straightMap.get(role)!;
+    const b = steerMap.get(role)!;
+    const separate = a.hasSeparateSteerPivot ?? (a.steerNodeName !== a.spinNodeName);
+    return separate
+      ? quatAngleRad(a.steerLocalQuat, b.steerLocalQuat)
+      : axleSteerAngleRad(a.steerLocalQuat, b.steerLocalQuat);
+  };
+  const flSteer = steerDelta("fl");
+  const frSteer = steerDelta("fr");
+  const rlSteer = steerDelta("rl");
+  const rrSteer = steerDelta("rr");
+  const frontSteerDeflectionRad = Number(Math.min(flSteer, frSteer).toFixed(4));
+  const rearSteerDeflectionRad = Number(Math.max(rlSteer, rrSteer).toFixed(4));
+
+  if (frontSteerDeflectionRad < 0.06) {
+    return fail(
+      `Front steer pivots did not deflect visibly under steering input (fl=${flSteer.toFixed(3)}, fr=${frSteer.toFixed(3)} rad < 0.06)`,
+      { spinAngleDeltasRad: spinDeltas, frontSteerDeflectionRad, rearSteerDeflectionRad },
+    );
+  }
+  if (rearSteerDeflectionRad > Math.max(0.03, frontSteerDeflectionRad * 0.35)) {
+    return fail(
+      `Rear wheel pivots deflected like front steering (rear=${rearSteerDeflectionRad} rad vs front=${frontSteerDeflectionRad} rad)`,
+      { spinAngleDeltasRad: spinDeltas, frontSteerDeflectionRad, rearSteerDeflectionRad },
+    );
+  }
+
+  // Verify any visible brake calipers remain stationary while wheels spin (and front calipers follow steering!)
+  let caliperMaxSpinDeltaRad: number | undefined;
+  let caliperSteerFollowsFront: boolean | undefined;
+  const straightHeroInv = quatInverse(straightEnd.heroWorldQuat);
+  const steerHeroInv = quatInverse(steer.heroWorldQuat);
+  for (const role of requiredRoles) {
+    const bCal = baseMap.get(role)!.caliper;
+    const sCal = straightMap.get(role)!.caliper;
+    const tCal = steerMap.get(role)!.caliper;
+    if (!bCal || !sCal || !bCal.hasVisibleGeometry) continue;
+    let maxStepSpin = 0;
+    for (let i = 1; i < straightChain.length; i++) {
+      const prevCal = chainMaps[i - 1]!.get(role)!.caliper;
+      const nextCal = chainMaps[i]!.get(role)!.caliper;
+      if (!prevCal || !nextCal) continue;
+      const calWorldBefore = quatMultiply(quatInverse(straightChain[i - 1]!.heroWorldQuat), prevCal.worldQuat);
+      const calWorldAfter = quatMultiply(quatInverse(straightChain[i]!.heroWorldQuat), nextCal.worldQuat);
+      maxStepSpin = Math.max(
+        maxStepSpin,
+        quatAngleRad(prevCal.localQuat, nextCal.localQuat),
+        quatAngleRad(calWorldBefore, calWorldAfter),
+      );
+    }
+    const baseHeroInv = quatInverse(baseline.heroWorldQuat);
+    const totalSpinDelta = Math.max(
+      maxStepSpin,
+      quatAngleRad(bCal.localQuat, sCal.localQuat),
+      quatAngleRad(quatMultiply(baseHeroInv, bCal.worldQuat), quatMultiply(straightHeroInv, sCal.worldQuat)),
+    );
+    caliperMaxSpinDeltaRad = Number(Math.max(caliperMaxSpinDeltaRad ?? 0, totalSpinDelta).toFixed(4));
+    if (totalSpinDelta > 0.05) {
+      return fail(
+        `Brake caliper "${bCal.name}" (${role}) spun with the tire (${totalSpinDelta.toFixed(3)} rad > 0.05 rad); attach calipers to steer hub, not spin pivot`,
+        { spinAngleDeltasRad: spinDeltas, frontSteerDeflectionRad, rearSteerDeflectionRad, caliperMaxSpinDeltaRad },
+      );
+    }
+    if ((role === "fl" || role === "fr") && tCal) {
+      const calSteerBefore = quatMultiply(straightHeroInv, sCal.worldQuat);
+      const calSteerAfter = quatMultiply(steerHeroInv, tCal.worldQuat);
+      const calSteerDelta = quatAngleRad(calSteerBefore, calSteerAfter);
+      const follows = calSteerDelta >= 0.04;
+      caliperSteerFollowsFront = caliperSteerFollowsFront === undefined ? follows : (caliperSteerFollowsFront && follows);
+    }
+  }
+
+  return {
+    viewportId,
+    wheelCount: 4,
+    detectedRoles: ["fl", "fr", "rl", "rr"],
+    usedFallbackOrAccentOnly: false,
+    straightDisplacementMeters,
+    spinAngleDeltasRad: spinDeltas,
+    frontSteerDeflectionRad,
+    rearSteerDeflectionRad,
+    ...(caliperMaxSpinDeltaRad !== undefined ? { caliperMaxSpinDeltaRad } : {}),
+    ...(caliperSteerFollowsFront !== undefined ? { caliperSteerFollowsFront } : {}),
+    passed: true,
+  };
+}

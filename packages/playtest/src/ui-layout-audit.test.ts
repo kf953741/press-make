@@ -1543,4 +1543,132 @@ describe("Batch 2B Item 62 — Dual-viewport UI layout, touch safe-area & pure c
       }
     });
   });
+
+  describe("DESKTOP_TOUCH_CONTROLS_LEAKED — capability-based desktop no-touch enforcement", () => {
+    it("blocks visible DOM and canvas virtual touch controls on non-touch desktop (1280x720 AND narrow 640x480)", () => {
+      // 1. Standard 1280x720 non-touch desktop with leaked virtual touch button
+      const desktopLeakRaw = runMockDomAudit({
+        width: 1280,
+        height: 720,
+        elements: [
+          { tagName: "DIV", id: "touch-controls", className: "pm-orig-touch", rect: { left: 16, top: 620, width: 220, height: 80 }, style: { backgroundColor: "transparent", pointerEvents: "none" } },
+          { tagName: "BUTTON", id: "touch-boost", parentId: "touch-controls", className: "touch-btn", attrs: { "data-pm-control": "boost" }, text: "NITRO", rect: { left: 24, top: 632, width: 64, height: 56 }, style: { touchAction: "none" } },
+        ],
+      });
+      const desktopLeak = evaluateUiLayoutAudit(desktopLeakRaw, {
+        viewport: "desktop",
+        hasTouch: false,
+        enforceDesktopNoTouchControls: true,
+        phase: "playing",
+        tick: 45,
+        artifactDigestHex: DIGEST,
+      });
+      expect(desktopLeak?.passed).toBe(false);
+      expect(desktopLeak?.dimensions?.touchErgonomics).toBe("failed");
+      expect(desktopLeak?.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "DESKTOP_TOUCH_CONTROLS_LEAKED",
+            severity: "blocking",
+            confidence: "confirmed",
+          }),
+        ]),
+      );
+
+      // 2. Narrow 640x480 mouse-only desktop window MUST STILL block leaked touch controls (not width-exempt!)
+      const narrowMouseRaw = runMockDomAudit({
+        width: 640,
+        height: 480,
+        elements: [
+          { tagName: "BUTTON", id: "touch-left", className: "touch-btn", attrs: { "data-pm-control": "touch-left" }, text: "L", rect: { left: 16, top: 410, width: 52, height: 52 }, style: { touchAction: "none" } },
+        ],
+      });
+      const narrowMouse = evaluateUiLayoutAudit(narrowMouseRaw, {
+        viewport: "desktop",
+        hasTouch: false,
+        enforceDesktopNoTouchControls: true,
+        phase: "playing",
+        tick: 45,
+      });
+      expect(narrowMouse?.passed).toBe(false);
+      expect(narrowMouse?.findings?.some((f) => f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED" && f.severity === "blocking")).toBe(true);
+
+      // 3. Canvas-drawn virtual joystick/touch control declared via __PRESSMAKE_UI_LAYOUT__ on non-touch desktop
+      const canvasTouchRaw = runMockDomAudit({
+        width: 1280,
+        height: 720,
+        elements: [],
+        runtimeUiLayout: [
+          { id: "canvas-dpad", kind: "touch-control", touchControl: true, rect: { left: 28, top: 560, width: 120, height: 120 } },
+        ],
+      });
+      const canvasTouch = evaluateUiLayoutAudit(canvasTouchRaw, {
+        viewport: "desktop",
+        hasTouch: false,
+        enforceDesktopNoTouchControls: true,
+        phase: "playing",
+        tick: 45,
+      });
+      expect(canvasTouch?.passed).toBe(false);
+      expect(canvasTouch?.findings?.some((f) => f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED" && f.target === "canvas-dpad")).toBe(true);
+    });
+
+    it("never false-positives on Start/Restart/#control-bar .action-btn on desktop, allows real touch/hybrid viewports, and leaves Phaser/Godot unaffected", () => {
+      // 1. Desktop with ordinary Start/Restart + pilot #control-bar .action-btn (even with touch-action: none!)
+      const ordinaryDesktopRaw = runMockDomAudit({
+        width: 1280,
+        height: 720,
+        elements: [
+          { tagName: "BUTTON", id: "btn-hud-restart", className: "pm-orig-hud-btn", text: "重开", rect: { left: 1180, top: 18, width: 80, height: 36 } },
+          { tagName: "DIV", id: "control-bar", className: "control-bar", rect: { left: 420, top: 644, width: 440, height: 56 }, style: { backgroundColor: "transparent", pointerEvents: "none" } },
+          { tagName: "BUTTON", id: "btn-deliver", parentId: "control-bar", className: "action-btn", text: "Deliver", rect: { left: 430, top: 650, width: 120, height: 44 }, style: { touchAction: "none" } },
+          { tagName: "BUTTON", id: "btn-undo", parentId: "control-bar", className: "action-btn", text: "Undo", rect: { left: 560, top: 650, width: 100, height: 44 }, style: { touchAction: "none" } },
+        ],
+      });
+      const ordinaryDesktop = evaluateUiLayoutAudit(ordinaryDesktopRaw, {
+        viewport: "desktop",
+        hasTouch: false,
+        enforceDesktopNoTouchControls: true,
+        phase: "playing",
+        tick: 45,
+      });
+      expect(ordinaryDesktop?.passed).toBe(true);
+      expect(ordinaryDesktop?.findings?.some((f) => f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED")).toBe(false);
+
+      // 2. Hybrid touch desktop (1280x720 with hasTouch: true) and mobile portrait (390x844, hasTouch: true) PASS
+      const hybridTouchRaw = runMockDomAudit({
+        width: 1280,
+        height: 720,
+        elements: [
+          { tagName: "BUTTON", id: "touch-gas", className: "touch-btn", attrs: { "data-pm-control": "throttle" }, text: "GAS", rect: { left: 1180, top: 630, width: 56, height: 56 }, style: { touchAction: "none" } },
+        ],
+      });
+      const hybridTouch = evaluateUiLayoutAudit(hybridTouchRaw, {
+        viewport: "desktop",
+        hasTouch: true,
+        enforceDesktopNoTouchControls: true,
+        phase: "playing",
+        tick: 45,
+      });
+      expect(hybridTouch?.passed).toBe(true);
+      expect(hybridTouch?.findings?.some((f) => f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED")).toBe(false);
+
+      // 3. Legacy / Phaser / Godot (enforceDesktopNoTouchControls: false or omitted) does NOT emit DESKTOP_TOUCH_CONTROLS_LEAKED
+      const legacyPhaserRaw = runMockDomAudit({
+        width: 1280,
+        height: 720,
+        elements: [
+          { tagName: "BUTTON", id: "touch-right", text: "Right", rect: { left: 20, top: 640, width: 64, height: 52 } },
+        ],
+      });
+      const legacyPhaser = evaluateUiLayoutAudit(legacyPhaserRaw, {
+        viewport: "desktop",
+        hasTouch: false,
+        enforceDesktopNoTouchControls: false,
+        phase: "playing",
+        tick: 45,
+      });
+      expect(legacyPhaser?.findings?.some((f) => f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED")).toBe(false);
+    });
+  });
 });
