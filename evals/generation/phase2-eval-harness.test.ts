@@ -45,10 +45,6 @@ describe("Phase 2B three-lane matrix x FastFirstPlayableDirector offline baselin
 
     const offlineReports: Array<Record<string, unknown>> = [];
 
-    // Warm up once before measuring steady-state routing latency to avoid V8 JIT cold-start jitter on CI
-    // (mirrors fast-first-playable-director.test.ts).
-    planFastFirstPlayable({ prompt: matrix.cases[0]!.prompt });
-
     for (const item of matrix.cases) {
       const plan = planFastFirstPlayable({ prompt: item.prompt });
 
@@ -58,7 +54,7 @@ describe("Phase 2B three-lane matrix x FastFirstPlayableDirector offline baselin
       if (item.expectedArtRecipeFamily) {
         expect(plan.artRecipeFamily, `case=${item.id}`).toBe(item.expectedArtRecipeFamily);
       }
-      expect(plan.routingDurationMs).toBeLessThan(25);
+      expect(plan.routingDurationMs, `case=${item.id}`).toBeLessThan(25);
       expect(plan.deferredAsyncDoc.blocksFirstPlayable).toBe(false);
       expect(plan.intentRecord.rawPrompt).toBe(item.prompt);
       const parameterKeys = new Set(plan.declaredParameters.map((p) => p.key));

@@ -492,17 +492,18 @@ interface DecodedRgbaImage {
 async function captureIframeRgba(page: Page): Promise<DecodedRgbaImage> {
   const rect = await page.locator("#pm-game-iframe").evaluate((el) => {
     const r = el.getBoundingClientRect();
-    return { x: r.left, y: r.top, width: r.width, height: r.height, dpr: window.devicePixelRatio || 1 };
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, dpr: window.devicePixelRatio };
   });
   const shot = await page.screenshot({ type: "png", timeout: 10_000 });
   const decoded = decodeStandardPngRgba(shot);
-  const scale = rect.dpr;
-  const x0 = Math.max(0, Math.min(decoded.width - 1, Math.round(rect.x * scale)));
-  const y0 = Math.max(0, Math.min(decoded.height - 1, Math.round(rect.y * scale)));
-  const x1 = Math.max(x0 + 1, Math.min(decoded.width, Math.round((rect.x + rect.width) * scale)));
-  const y1 = Math.max(y0 + 1, Math.min(decoded.height, Math.round((rect.y + rect.height) * scale)));
+  const x0 = Math.max(0, Math.ceil(rect.left * rect.dpr));
+  const y0 = Math.max(0, Math.ceil(rect.top * rect.dpr));
+  const x1 = Math.min(decoded.width, Math.floor(rect.right * rect.dpr));
+  const y1 = Math.min(decoded.height, Math.floor(rect.bottom * rect.dpr));
   const cropW = x1 - x0;
   const cropH = y1 - y0;
+  expect(cropW, "visible iframe width in the viewport screenshot").toBeGreaterThan(0);
+  expect(cropH, "visible iframe height in the viewport screenshot").toBeGreaterThan(0);
   const channels = decoded.channels;
   const out = new Uint8Array(cropW * cropH * channels);
   for (let y = 0; y < cropH; y += 1) {
@@ -539,8 +540,8 @@ function measureNonBlankRgba(img: DecodedRgbaImage): { uniqueBuckets: number; no
 }
 
 function computeRgbaDiffRatio(a: DecodedRgbaImage, b: DecodedRgbaImage): number {
-  const w = Math.min(a.width, b.width);
-  const h = Math.min(a.height, b.height);
+  expect([b.width, b.height]).toEqual([a.width, a.height]);
+  const { width: w, height: h } = a;
   let changed = 0;
   const total = w * h;
   for (let y = 0; y < h; y += 1) {
@@ -696,11 +697,12 @@ async function getFrameElementPageCenter(
   await frame.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, size, {
     timeout: 10_000,
   });
-  // Let both the portal and cross-origin OOPIF commit a compositor frame so Chromium's
-  // OOPIF hit-test surface transform is synced before dispatching real touch events.
-  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const el = frame.locator(selector);
   await el.waitFor({ state: "visible", timeout: 10_000 });
+  // Let both the portal and cross-origin OOPIF commit a compositor frame so Chromium's
+  // OOPIF hit-test surface transform is synced before dispatching real touch events.
+  const afterFrames = () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+  await Promise.all([page.evaluate(afterFrames), frame.evaluate(afterFrames)]);
   const box = await el.boundingBox();
   expect(box, `Expected a visible ${selector} inside the sandbox`).not.toBeNull();
   const { x: left, y: top, width, height } = box!;
@@ -713,6 +715,24 @@ async function getFrameElementPageCenter(
     return element.contains(hit);
   }), selector).toBe(true);
   return { x, y, rect: { left, top, right: left + width, bottom: top + height, width, height } };
+}
+
+async function observeNativeTouch(frame: Frame, selector: string): Promise<() => Promise<void>> {
+  const target = frame.locator(selector);
+  await target.evaluate((element) => {
+    const node = element as HTMLElement;
+    for (const type of ["touchstart", "touchend"]) {
+      node.addEventListener(type, (event) => {
+        node.dataset[type] = String(event.isTrusted && event instanceof TouchEvent && event.changedTouches.length === 1);
+      }, { once: true, passive: true, capture: true });
+    }
+  });
+  return async () => {
+    expect(await target.evaluate((node) => {
+      const { touchstart, touchend } = (node as HTMLElement).dataset;
+      return [touchstart, touchend];
+    }), `${selector} receives trusted touch start and release in the sandbox`).toEqual(["true", "true"]);
+  };
 }
 
 async function holdTouchUntil(page: Page, x: number, y: number, observeMovement: () => Promise<unknown>): Promise<void> {
@@ -753,6 +773,7 @@ async function tapStartAndMeasureFeedback(page: Page, frame: Frame, minPixelDiff
   const start = await getFrameElementPageCenter(page, frame, "#btn-start");
   expect(start.rect.top).toBeGreaterThanOrEqual(0);
   expect(start.rect.bottom).toBeLessThanOrEqual(page.viewportSize()!.height);
+  const verifyTouch = await observeNativeTouch(frame, "#btn-start");
   const tapTime = performance.now();
   await page.touchscreen.tap(start.x, start.y);
   await waitForGamePhase(frame, "playing");
@@ -762,6 +783,7 @@ async function tapStartAndMeasureFeedback(page: Page, frame: Frame, minPixelDiff
     capturedMs = Math.round(performance.now() - tapTime);
     return computeRgbaDiffRatio(before, after);
   }, { timeout: 10_000 }).toBeGreaterThan(minPixelDifference);
+  await verifyTouch();
   return capturedMs;
 }
 
@@ -882,16 +904,21 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
           expect(right.rect.bottom).toBeLessThanOrEqual(844 - PORTRAIT_INSETS.bottom);
           expect(await page.evaluate(() => scrollY)).toBe(0);
 
+          const verifyRightTouch = await observeNativeTouch(frame, "#touch-right");
           const beforeMove = await readFrameSnapshot(frame);
           await holdTouchUntil(page, right.x, right.y, () => frame.waitForFunction((before) => {
             const snapshot = (window as GameWindow).__PRESSMAKE__!.getSnapshot();
             return snapshot.tick > before.tick && Number(snapshot.metrics.playerX) > Number(before.metrics.playerX);
           }, beforeMove, { timeout: 10_000 }));
           const released = await readFrameSnapshot(frame);
+          const maxReleaseDrift = 8;
+          // The lane clamps playerX at 124. Leave room for drift to remain observable.
+          expect(Number(released.metrics.playerX)).toBeLessThan(124 - maxReleaseDrift);
           await frame.waitForFunction((tick) => (window as GameWindow).__PRESSMAKE__!.getSnapshot().tick >= tick + 12,
             released.tick, { timeout: 10_000 });
           const settled = await readFrameSnapshot(frame);
-          expect(Math.abs(Number(settled.metrics.playerX) - Number(released.metrics.playerX))).toBeLessThan(8);
+          expect(Math.abs(Number(settled.metrics.playerX) - Number(released.metrics.playerX))).toBeLessThan(maxReleaseDrift);
+          await verifyRightTouch();
           expect(await page.evaluate(() => scrollY)).toBe(0);
 
           return firstTouchFeedbackMs;
@@ -919,15 +946,22 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
           expect(gearAPos.rect.bottom).toBeLessThanOrEqual(844 - PORTRAIT_INSETS.bottom);
           expect(await page.evaluate(() => window.scrollY)).toBe(0);
 
+          const verifyGearTouch = await observeNativeTouch(frame, "#btn-gear-a");
+          expect((await readFrameSnapshot(frame)).metrics.movesUsed).toBe(0);
           await page.touchscreen.tap(gearAPos.x, gearAPos.y);
           await frame.waitForFunction(
             () => Number((window as GameWindow).__PRESSMAKE__?.getSnapshot().metrics.movesUsed) === 1,
             undefined,
             { timeout: 10_000 },
           );
-          const snap = await readFrameSnapshot(frame);
-          expect(snap.metrics.gearAStep).toBe(1);
-          expect(snap.metrics.gearBStep).toBe(1);
+          const released = await readFrameSnapshot(frame);
+          await frame.waitForFunction((tick) => (window as GameWindow).__PRESSMAKE__!.getSnapshot().tick >= tick + 12,
+            released.tick, { timeout: 10_000 });
+          const settled = await readFrameSnapshot(frame);
+          expect(settled.metrics.movesUsed).toBe(1);
+          expect(settled.metrics.gearAStep).toBe(1);
+          expect(settled.metrics.gearBStep).toBe(1);
+          await verifyGearTouch();
           return firstTouchFeedbackMs;
         },
       },
@@ -983,6 +1017,10 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
             .then(() => getFrameElementPageCenter(page, frame, "#btn-start:enabled"))
             .then(() => Math.round(performance.now() - navStart)),
         ]);
+        await expect.poll(async () => {
+          const { targetInfos } = await cdp.send("Target.getTargets");
+          return targetInfos.some((target) => target.type === "iframe" && target.url === frame.url());
+        }, { message: `${c.label} must render in a cross-process Chromium iframe` }).toBe(true);
 
         const audit = await auditPlayShellLayout(page);
         expect(audit.hasPlayBodyClass).toBe(true);

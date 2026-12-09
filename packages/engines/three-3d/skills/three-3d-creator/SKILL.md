@@ -43,7 +43,7 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 }
 ```
 
-Mount `createStageDirectEditBridge` with `getProjectionObjects`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`, and `onLiveObjectPatch: (id, patch, meta) => game.applyObjectPatch(id, patch, meta)`. Use stable unique IDs, `aliases`, and `object3d` to project/pick through the active camera. Declare live color/visual scale only for real material/transform setters; expose `tuningKeys: ["moveSpeed"]` only when `onFixedStep` reads it (`getTuning`/`onLiveTuningPatch`). Return runtime applied values/ACKs and replay persisted editable document after scene init.
+Configure `createStageDirectEditBridge` with `getObjects: () => game.getProjectionObjects()`, the game's `getStateSummary` and `isReady`, and `depthOrder: "lower-first"`. Use stable IDs, `aliases` and `object3d` for active-camera picking. Declare live color/scale only for real setters. Expose `tuningKeys: ["moveSpeed"]` only when `onFixedStep` reads it (`getTuning`/`onLiveTuningPatch`). Route `onLiveObjectPatch` to `game.applyObjectPatch(id, patch, meta)` and ACK applied values. Reject unsupported edits, then hydrate the persisted document after scene init and mount the preview bridge.
 
 `src/config.json` (`feel|difficulty|presentation|accessibility`, `min+k*step`, 1:1 keys):
 ```json
@@ -51,7 +51,7 @@ Mount `createStageDirectEditBridge` with `getProjectionObjects`, `getStateSummar
 ```
 `design-constraints.json` (`lockedRules`: `[{id,statement,lockedAtRevision,category}]`, `feel|rule|visual|audio|camera|accessibility`):
 ```json
-{"schemaVersion":1,"gameTitle":"My 3D","engineId":"three-3d","coreFantasy":"3D arena.","coreLoop":"Move, clash, score.","keyChoices":["Risk vs position"],"lockedRules":[],"visualDirection":{"palette":["#f59e0b","#38bdf8"],"camera":"Third-person","readabilityHierarchy":["Hero","Arena"],"uiSafeZones":"Clear center."},"audioDirection":{"mood":"Playful","eventCues":["hit"]},"accessibility":{"reducedMotionDefault":false,"reducedFlashDefault":false}}
+{"schemaVersion":1,"gameTitle":"My 3D","engineId":"three-3d","coreFantasy":"3D arena.","coreLoop":"Move, clash, score.","keyChoices":["Risk vs position"],"lockedRules":[],"visualDirection":{"palette":["#f59e0b","#38bdf8"],"camera":"Third-person","readabilityHierarchy":["Hero","Arena"],"uiSafeZones":"Clear center.","referenceAssetHashes":[]},"audioDirection":{"mood":"Playful","eventCues":["hit"]},"accessibility":{"reducedMotionDefault":false,"reducedFlashDefault":false}}
 ```
 `src/assets.manifest.json`:
 ```json
@@ -65,7 +65,7 @@ Mount `createStageDirectEditBridge` with `getProjectionObjects`, `getStateSummar
 - **GPU VFX (3-Tier)**: Use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`@pressmake/three-runtime` or `/vfx-presets`):
   1. *Tier 1*: 26 presets + 10 palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` / `"dark"`).
   2. *Tier 2*: `pressmake_asset` (`action: "create_vfx_recipe"`) → `src/vfx/<slug>.vfx.json` (`basePreset` remix or `paths` + `ribbon`/`mesh`/`particles`), static import, `vfx.registerRecipe(...)` before `vfx.spawn(...)` (`references/custom-vfx-authoring.md`).
-  3. *Tier 3*: Step `vfx.update(ctx.tick / 60)`, reset `vfx.reset()` in `onReset`, avoid unmasked white `plane` meshes in daylight.
+  3. *Tier 3*: Step `vfx.update(ctx.tick / 60)`, call `vfx.reset()` in `onReset`, avoid unmasked white planes or clipped white cores in daylight.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";

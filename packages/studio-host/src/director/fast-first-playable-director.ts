@@ -442,33 +442,29 @@ const NOIR_OVERRIDE_RE =
 const EXCLUDES_COASTAL_RE = /不要海边|不要海岸|无海边|别用海滨|\b(?:no\s+coast(?:al)?|without\s+coast)\b/iu;
 const SAFE_SLUG_RE = /[^a-z0-9-]/g;
 
-interface CachedArtRecipeProjections {
+interface ArtRecipeProjections {
   readonly artRecipe: ArtRecipe;
   readonly runtimeArtBinding: ProjectedRuntimeArtRecipeBinding;
   readonly lookSpec: LookSpec;
 }
 
-const ART_RECIPE_PROJECTION_CACHE = new WeakMap<ArtRecipe, CachedArtRecipeProjections>();
-
-function getOrCacheArtRecipeProjections(recipe: ArtRecipe, alreadyValidated: boolean): CachedArtRecipeProjections {
-  const cached = ART_RECIPE_PROJECTION_CACHE.get(recipe);
-  if (cached) return cached;
-  const validated = alreadyValidated ? recipe : ArtRecipeSchema.parse(recipe);
-  const entry: CachedArtRecipeProjections = {
-    artRecipe: validated,
-    runtimeArtBinding: projectArtRecipeToRuntimeBinding(validated),
-    lookSpec: projectArtRecipeToLookSpec(validated),
+function projectArtRecipe(artRecipe: ArtRecipe): ArtRecipeProjections {
+  return {
+    artRecipe,
+    runtimeArtBinding: projectArtRecipeToRuntimeBinding(artRecipe),
+    lookSpec: projectArtRecipeToLookSpec(artRecipe),
   };
-  ART_RECIPE_PROJECTION_CACHE.set(recipe, entry);
-  if (validated !== recipe) ART_RECIPE_PROJECTION_CACHE.set(validated, entry);
-  return entry;
 }
 
-// Pre-warm static frozen ArtRecipe presets at module init so first routing call skips redundant Zod parses.
-for (const preset of Object.values(ART_RECIPE_PRESETS)) {
-  getOrCacheArtRecipeProjections(preset, true);
+// Cache only deeply frozen presets. Each plan owns its returned values.
+const ART_RECIPE_PROJECTION_CACHE = new WeakMap(
+  [...Object.values(ART_RECIPE_PRESETS), HARBOR_POST_ART_RECIPE].map((preset) => [preset, projectArtRecipe(preset)] as const),
+);
+
+function projectPlanArtRecipe(recipe: ArtRecipe): ArtRecipeProjections {
+  const cached = ART_RECIPE_PROJECTION_CACHE.get(recipe);
+  return cached ? structuredClone(cached) : projectArtRecipe(ArtRecipeSchema.parse(recipe));
 }
-getOrCacheArtRecipeProjections(HARBOR_POST_ART_RECIPE, true);
 
 const DEFAULT_DEFERRED_ASYNC_DOC: DeferredAsyncDocPlan = Object.freeze(
   DeferredAsyncDocPlanSchema.parse({
@@ -977,7 +973,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
         ...(preferredFamily ? { preferredFamily } : {}),
         matchedPacks: routing.matchedCapabilityPacks,
       });
-  const { artRecipe, runtimeArtBinding, lookSpec } = getOrCacheArtRecipeProjections(rawRecipe, true);
+  const { artRecipe, runtimeArtBinding, lookSpec } = projectPlanArtRecipe(rawRecipe);
   const declaredParameters = localHarborMatch
     ? localHarborMatch.preset.declaredParameters
     : assembleDeclaredParameters(routing.matchedCapabilityPacks);
@@ -1088,7 +1084,10 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     declaredParameters,
   });
 
-  const deferredAsyncDoc = DEFAULT_DEFERRED_ASYNC_DOC;
+  const deferredAsyncDoc = {
+    ...DEFAULT_DEFERRED_ASYNC_DOC,
+    plannedSections: [...DEFAULT_DEFERRED_ASYNC_DOC.plannedSections],
+  };
 
   const customModuleBudget = CustomBehaviorModuleBudgetSchema.parse({
     requiresCustomBehaviorModule: routing.customModuleIds.length > 0,
@@ -1098,12 +1097,9 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     rationale: routing.laneReason,
   });
 
-  const routingDurationMs = Number((performance.now() - started).toFixed(3));
-
-  const basePlan: FastFirstPlayablePlan = {
+  const basePlan: Omit<FastFirstPlayablePlan, "routingDurationMs"> = {
     schemaVersion: 1,
     planningMode: "local_deterministic",
-    routingDurationMs,
     engineId,
     dimension: inferredDimension,
     creationLane: routing.creationLane,
@@ -1127,6 +1123,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
 
   return {
     ...basePlan,
+    routingDurationMs: Number((performance.now() - started).toFixed(3)),
     ...(localPlayable ? { localPlayable } : {}),
   };
 }

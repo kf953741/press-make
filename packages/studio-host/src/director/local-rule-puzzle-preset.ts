@@ -449,10 +449,10 @@ const EN_TAIL =
 const EN_PUZZLE_BOX_RE = new RegExp(`^${EN_WRAPPER}${EN_GEAR_ACTION}${EN_PUZZLE_BOX_GOAL}${EN_TAIL}`, "iu");
 const EN_BRASS_CLOCK_RE = new RegExp(`^${EN_WRAPPER}${EN_GEAR_ACTION}${EN_BRASS_CLOCK_GOAL}${EN_TAIL}`, "iu");
 
-const ZH_CLOCK_GOAL_NOUN_PREFILTER_RE = /座钟|钟表|发条钟|机械钟|台钟/;
-const EN_CLOCKWORK_GEAR_PREFILTER_RE = /gear/i;
-const EN_CLOCKWORK_BOX_PREFILTER_RE = /box/i;
-const EN_CLOCKWORK_CLOCK_PREFILTER_RE = /clock/i;
+// Use the same Unicode case folding as the English grammars (e.g. K and K).
+const EN_CLOCKWORK_GEAR_PREFILTER_RE = /gear/iu;
+const EN_CLOCKWORK_BOX_PREFILTER_RE = /box/iu;
+const EN_CLOCKWORK_CLOCK_PREFILTER_RE = /clock/iu;
 
 function normalizeBriefWhitespace(text: string): string {
   return text.trim().replace(/\s+/g, " ");
@@ -481,11 +481,11 @@ export function matchLocalRulePuzzleGrammar(
   }
 
   // Fast mathematically-necessary literal prefilter: every valid match requires
-  // ("齿轮" followed by "盒" or a clock noun) for ZH or ("gear" + ("box"|"clock")) for EN.
+  // ("齿轮" followed by "盒" or "钟") for ZH or ("gear" + ("box"|"clock")) for EN.
   const zhGearIdx = trimmed.indexOf("齿轮");
   const afterZhGear = zhGearIdx >= 0 ? trimmed.slice(zhGearIdx + 2) : "";
   const hasZhBox = afterZhGear.includes("盒");
-  const hasZhClock = afterZhGear.length > 0 && ZH_CLOCK_GOAL_NOUN_PREFILTER_RE.test(afterZhGear);
+  const hasZhClock = afterZhGear.includes("钟");
   const hasEnGear = EN_CLOCKWORK_GEAR_PREFILTER_RE.test(trimmed);
   const hasEnBox = hasEnGear && EN_CLOCKWORK_BOX_PREFILTER_RE.test(trimmed);
   const hasEnClock = hasEnGear && EN_CLOCKWORK_CLOCK_PREFILTER_RE.test(trimmed);

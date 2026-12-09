@@ -8,6 +8,7 @@ import {
 import {
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
+  HARBOR_POST_ART_RECIPE,
   LOCAL_HARBOR_POST_SKELETON_ID,
   LOCAL_RULE_PUZZLE_SKELETON_ID,
   applyLightRemoteEnrichment,
@@ -168,6 +169,35 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(plan.artRecipe.worldTheme).toBe("cartoon-circuit");
   });
 
+  it.each([
+    "3D 卡丁车竞速",
+    "3D 卡丁车竞速，不要海边",
+    "做个开小艇穿过浮标把信送到码头的游戏",
+  ])("isolates recipe projections and deferred sections between calls for %s", (prompt) => {
+    const first = planFastFirstPlayable({ prompt });
+    const expected = structuredClone(first);
+    first.artRecipe.palette.primary = "#000000";
+    first.threeCameraComposition.coreAction.distance = 123;
+    first.runtimeArtBinding.lookSpec.postProcess.bloom = !first.runtimeArtBinding.lookSpec.postProcess.bloom;
+    first.runtimeArtBinding.lightingRig.sunDirection[0] = 123;
+    first.lookSpec.recommendedArtKit.push("poisoned-kit.glb");
+    first.deferredAsyncDoc.plannedSections.length = 0;
+
+    const next = planFastFirstPlayable({ prompt });
+    expect(next.artRecipe).toEqual(expected.artRecipe);
+    expect(next.threeCameraComposition).toEqual(expected.threeCameraComposition);
+    expect(next.runtimeArtBinding).toEqual(expected.runtimeArtBinding);
+    expect(next.lookSpec).toEqual(expected.lookSpec);
+    expect(next.deferredAsyncDoc).toEqual(expected.deferredAsyncDoc);
+  });
+
+  it("protects the canonical Harbor recipe exposed through the pilot preset", () => {
+    const preset = resolveEligibleLocalPlayablePilot({ prompt: "做个开小艇穿过浮标把信送到码头的游戏" })?.preset;
+    expect(preset).toHaveProperty("artRecipe", HARBOR_POST_ART_RECIPE);
+    expect(Reflect.set(HARBOR_POST_ART_RECIPE.palette, "primary", "#000000")).toBe(false);
+    expect(Reflect.set(HARBOR_POST_ART_RECIPE.lightingRig.sunDirection, "0", 123)).toBe(false);
+  });
+
   it("exposes exact 2A capability pack parameter parity across all 3 packs", () => {
     const actualModules = {
       "action-driving": [createDrivingPhysicsCapability().module, createFollowCamera3CCapability({}).module, createDriftFeedbackCapability({})],
@@ -289,6 +319,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       { prompt: "make a game where you turn gears to repair a brass clock", presetId: "brass-clock" },
       { prompt: "Build a brass clockwork game where you rotate gears to fix a brass clock.", presetId: "brass-clock" },
       { prompt: "Turn the coupled brass gears to repair a brass mantel clock.", presetId: "brass-clock" },
+      { prompt: "  TURN\u00a0GEARS\tTO REPAIR A BRASS CLOCK!  ", presetId: "brass-clock" },
     ] as const;
 
     // Warm up once before collecting p95 samples so isolated test runs avoid cold-start JIT skew.
@@ -354,6 +385,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       "黄铜座钟",
       "gear clockwork puzzle box",
       "turn the coupled brass gears to repair a brass mantel clock using an isometric watercolor style",
+      "Turn gears to repair a brass clocK without sound.",
       "做个旋转齿轮打开机关盒的游戏；画风：纸雕。；画风：精致微缩。",
       "做个旋转齿轮打开机关盒的游戏。\n隔行写一个额外的游戏",
     ];
@@ -403,6 +435,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       { prompt: "Steer a little boat past buoys and deliver mail to the harbor dock in 3D.", title: "Harbor Post" },
       { prompt: "make a 3D game where you sail a coastal skiff through 2 buoy gates and deliver the letter to the dock", title: "Harbor Post" },
       { prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock；画风：明快卡通。", title: "Harbor Post" },
+      { prompt: "  STEER A BOAT\u00a0PAST BUOYS AND DELIVER MAIL TO THE DOCK；画风：明快卡通。  ", title: "Harbor Post" },
     ] as const;
 
     // Warm both language and style paths before measuring steady-state routing p95.
@@ -471,6 +504,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       "墙上贴着港湾送信海报，我想做卡牌游戏",
       "背景是开小艇穿过浮标把信送到码头，我想做推理文字冒险",
       "a wall has a poster of steering a boat through buoys to a dock, make a card game",
+      "Steer a boat past buoys and deliver a letter to the docK without sound.",
       // Extra scope / multi-level / multiplayer / shops
       "做个开小艇穿过浮标把信送到码头的游戏，还要 5 个关卡和多人联机",
       "做个开小艇穿过浮标把信送到码头的游戏，加入商店升级和排行榜",

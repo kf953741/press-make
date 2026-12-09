@@ -408,6 +408,38 @@ function countHeroColoredPixels(
   return matched;
 }
 
+function expectPhaserBoundsMatchCanvas(png: Buffer, snap: StageGameSnap, heroEntityId: string): void {
+  const bounds = snap.objects.find((obj) => obj.objectId === heroEntityId)?.screenBounds;
+  expect(bounds).toBeDefined();
+  const color = String(snap.metrics.heroColor);
+  expect(color).toMatch(/^#[0-9a-f]{6}$/i);
+  const rgb = Number.parseInt(color.slice(1), 16);
+  const { width, height, pixels, channels } = decodeStandardPngRgba(png);
+  let left = width;
+  let right = -1;
+  let top = height;
+  let bottom = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * channels;
+      if (Math.abs(pixels[i]! - (rgb >> 16)) > 8 ||
+          Math.abs(pixels[i + 1]! - ((rgb >> 8) & 0xff)) > 8 ||
+          Math.abs(pixels[i + 2]! - (rgb & 0xff)) > 8) continue;
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+    }
+  }
+  expect(right).toBeGreaterThan(left);
+  expect(bottom).toBeGreaterThan(top);
+  // The Phaser outline covers a few device pixels along the fill edges.
+  expect(Math.abs(left - bounds!.x * width)).toBeLessThanOrEqual(4);
+  expect(Math.abs(top - bounds!.y * height)).toBeLessThanOrEqual(4);
+  expect(Math.abs(right + 1 - (bounds!.x + bounds!.w) * width)).toBeLessThanOrEqual(4);
+  expect(Math.abs(bottom + 1 - (bounds!.y + bounds!.h) * height)).toBeLessThanOrEqual(4);
+}
+
 function computePngDiffRatio(pngA: Buffer, pngB: Buffer): number {
   const a = decodeStandardPngRgba(pngA);
   const b = decodeStandardPngRgba(pngB);
@@ -1798,6 +1830,9 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
           const snapAfterPull = await harness.readGameSnap();
           camValAfterFirstPull = params.cameraReadout(snapAfterPull);
           camPngAfterFirstPull = await harness.screenshotStageCanvas();
+          if (params.engine === "phaser-2d") {
+            expectPhaserBoundsMatchCanvas(camPngAfterFirstPull, await harness.readGameSnap(), params.heroEntityId);
+          }
         }
       }
       if (params.cameraPropKey === "zoom") {
@@ -2044,6 +2079,10 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       };
       await setStageAspect(true);
       recordNeg("resize_mobile_letterbox", await harness.submitComposerExpectNoLocalWrite("改成绿色"));
+      if (params.engine === "phaser-2d") {
+        const shot = await harness.screenshotStageCanvas();
+        expectPhaserBoundsMatchCanvas(shot, await harness.readGameSnap(), params.heroEntityId);
+      }
       await setStageAspect(false);
 
       // 20. A/B compare mode active -> rejected, 0 writes
@@ -2101,24 +2140,34 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
 
       // Restart or tick regression between click and submit.
       await harness.pointClickEntity(params.heroEntityId);
-      await harness.getStageFrame().evaluate(() => {
-        (window as unknown as { __PRESSMAKE__?: { reset?: () => void } }).__PRESSMAKE__?.reset?.();
+      const preResetProjection = await harness.page.evaluate(() =>
+        (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
+      );
+      expect(preResetProjection?.tick).toBeGreaterThan(0);
+      const postResetSnap = await harness.getStageFrame().evaluate(() => {
+        const game = (window as unknown as { __PRESSMAKE__: { reset(): void; getSnapshot(): StageGameSnap } }).__PRESSMAKE__;
+        const seed = game.getSnapshot().seed;
+        game.reset();
+        return { seed, snapshot: game.getSnapshot() };
       });
       recordNeg("restart_tick_regression", await harness.submitComposerExpectNoLocalWrite("改成金色"));
+      expect(postResetSnap.snapshot.tick).toBe(0);
+      expect(postResetSnap.snapshot.seed).toBe(postResetSnap.seed);
+      if (params.engine === "phaser-2d") {
+        expect(postResetSnap.snapshot.objects.find((o) => o.objectId === params.heroEntityId)?.screenBounds).toBeUndefined();
+      }
 
-      // After reset(), wait for at least one rendered frame and a fresh post-reset Workbench projection
-      // carrying hero screenBounds before the next real point-click (important under slow SwiftShader).
-      await harness.getStageFrame().evaluate(
-        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
-      );
-      const postResetSnap = await harness.readGameSnap();
+      // The same-seed tick regression distinguishes a fresh frame from a still-visible pre-reset projection.
       await harness.page.waitForFunction(
-        ({ entityId, minTick }) => {
+        ({ entityId, preResetTick, seed, phase }) => {
           const proj = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection();
           const obj = proj?.objects.find((o) => o.objectId === entityId);
-          return Boolean(proj && proj.tick >= minTick && obj?.screenBounds);
+          return Boolean(proj && proj.tick < preResetTick && proj.seed === seed && proj.phase === phase && obj?.screenBounds);
         },
-        { entityId: params.heroEntityId, minTick: postResetSnap.tick },
+        {
+          entityId: params.heroEntityId, preResetTick: preResetProjection!.tick,
+          seed: postResetSnap.seed, phase: postResetSnap.snapshot.phase,
+        },
         { timeout: 10_000 },
       );
 

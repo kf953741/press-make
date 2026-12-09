@@ -136,6 +136,12 @@ export const HARBOR_POST_DECLARED_PARAMETERS: readonly DeclaredParameterSpec[] =
   },
 ]);
 
+function freezeRecipeTree(value: unknown): void {
+  if (!value || typeof value !== "object") return;
+  for (const child of Object.values(value)) freezeRecipeTree(child);
+  Object.freeze(value);
+}
+
 export const HARBOR_POST_ART_RECIPE: ArtRecipe = getArtRecipePreset(LOCAL_HARBOR_POST_ART_RECIPE_FAMILY, {
   id: "harbor-post-coastal",
   displayName: "明快港湾海滨 (Kinetic Arcade Coastal · Harbor)",
@@ -230,6 +236,7 @@ export const HARBOR_POST_ART_RECIPE: ArtRecipe = getArtRecipePreset(LOCAL_HARBOR
   directorBrief:
     "Harbor Post Coastal variant of Kinetic Arcade Coastal: bounded reactive coastal water, sunlit harbor lighthouse & timber docks, vermilion mail boat, amber buoy gates, zero external assets.",
 });
+freezeRecipeTree(HARBOR_POST_ART_RECIPE);
 
 export interface LocalHarborPostPresetSpec {
   readonly presetId: LocalHarborPostPresetId;
@@ -566,8 +573,9 @@ export interface LocalPlayablePilotPlanEligibilityView extends LocalRulePuzzlePl
   readonly capabilityModules: readonly string[];
 }
 
-const EN_HARBOR_BUOY_PREFILTER_RE = /buoy/i;
-const EN_HARBOR_DOCK_PREFILTER_RE = /dock/i;
+// Use the same Unicode case folding as EN_HARBOR_POST_RE (e.g. K and K).
+const EN_HARBOR_BUOY_PREFILTER_RE = /buoy/iu;
+const EN_HARBOR_DOCK_PREFILTER_RE = /dock/iu;
 const HARBOR_STYLE_DIRECTIVE_RE = /(?:画风|风格)\s*[：:]/u;
 const LINE_BREAK_RE = /[\r\n]/;
 
