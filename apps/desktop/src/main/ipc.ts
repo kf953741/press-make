@@ -546,6 +546,7 @@ export const model3dRequestSchema = z
 
 export function registerDesktopIpc(params: {
   mainWindow: BrowserWindow;
+  titleBarOverlayEnabled?: boolean;
   worker: StudioWorkerBridge;
   secretStore: SecretStore;
   cloudSecretStore?: SecretStore;
@@ -3304,19 +3305,12 @@ export function registerDesktopIpc(params: {
     const isLight = req.theme === "light";
     if (!params.mainWindow.isDestroyed()) {
       params.mainWindow.setBackgroundColor(isLight ? "#EFEFED" : "#121212");
-      if (process.platform === "win32" && typeof params.mainWindow.setTitleBarOverlay === "function") {
-        try {
-          params.mainWindow.setTitleBarOverlay({
-            color: isLight ? "#ECECE9" : "#121212",
-            symbolColor: isLight ? "#1A1A18" : "#ECECEC",
-            height: 38,
-          });
-        } catch (err) {
-          // Offscreen or standard-frame windows on Windows do not enable a native titlebar overlay.
-          if (!/titlebar overlay is not enabled/i.test(err instanceof Error ? err.message : String(err))) {
-            throw err;
-          }
-        }
+      if (process.platform === "win32" && params.titleBarOverlayEnabled) {
+        params.mainWindow.setTitleBarOverlay({
+          color: isLight ? "#ECECE9" : "#121212",
+          symbolColor: isLight ? "#1A1A18" : "#ECECEC",
+          height: 38,
+        });
       }
     }
     return { ok: true, theme: req.theme };

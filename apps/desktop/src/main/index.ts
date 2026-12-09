@@ -339,7 +339,7 @@ function createWorkbenchWindow(params: {
   getAllowedPreviewOrigin: () => string | null;
   getPendingPreviewOrigin: () => string | null;
   cloudOrigins?: NormalizedCloudOriginConfig;
-}): BrowserWindow {
+}): { win: BrowserWindow; titleBarOverlayEnabled: boolean } {
   const cloudOrigins = params.cloudOrigins ?? DESKTOP_CLOUD_ORIGINS;
   const platformChrome =
     process.platform === "darwin"
@@ -422,7 +422,7 @@ function createWorkbenchWindow(params: {
   win.webContents.on("will-frame-navigate", guardFrameNavigation);
   win.webContents.on("will-redirect", guardFrameNavigation);
 
-  return win;
+  return { win, titleBarOverlayEnabled: Boolean(platformChrome.titleBarOverlay) };
 }
 
 async function bootstrapDesktopApp(): Promise<void> {
@@ -556,7 +556,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     ? path.resolve(process.env.PRESSMAKE_MANAGED_PROJECTS_ROOT)
     : path.join(app.getPath("documents"), "PressMakeProjects");
 
-  const win = createWorkbenchWindow({
+  const { win, titleBarOverlayEnabled } = createWorkbenchWindow({
     session: workbench,
     preloadPath: paths.preloadPath,
     showWindow: !IS_ISOLATED_SMOKE,
@@ -602,6 +602,7 @@ async function bootstrapDesktopApp(): Promise<void> {
 
   ipcController = registerDesktopIpc({
     mainWindow: win,
+    titleBarOverlayEnabled,
     worker,
     secretStore,
     cloudSecretStore,

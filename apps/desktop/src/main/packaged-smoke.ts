@@ -526,7 +526,7 @@ async function readMarkerProjectJson(workspaceDir: string): Promise<{ projectId?
 async function measureInstantEntryInWindow(
   win: BrowserWindow,
   opts: {
-    label?: string;
+    label: string;
     prompt: string;
     expectedTitle: string;
     returnHomeFirst: boolean;
@@ -544,7 +544,7 @@ async function measureInstantEntryInWindow(
   name: string;
   previewRev: number | null;
 }> {
-  win.webContents.focus();
+  win.focus();
   const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
     const appWin = document.getElementById("appWindow");
@@ -552,13 +552,11 @@ async function measureInstantEntryInWindow(
       document.getElementById("btn-rail-home")?.click();
       const homeDeadline = performance.now() + 5000;
       while (appWin?.getAttribute("data-surface") !== "home" && performance.now() < homeDeadline) {
-        await new Promise((r) => requestAnimationFrame(r));
+        await new Promise((r) => setTimeout(r, 15));
       }
       if (appWin?.getAttribute("data-surface") !== "home") {
-        throw new Error("Failed to return to Home surface");
+        throw new Error("Item 95 " + opts.label + ": failed to return to Home, surface=" + appWin?.getAttribute("data-surface"));
       }
-      // Let home settle one frame.
-      await new Promise((r) => requestAnimationFrame(r));
     }
     const input = document.getElementById("inp-welcome-hero-idea");
     if (!(input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)) {
@@ -566,14 +564,6 @@ async function measureInstantEntryInWindow(
     }
     const createBtn = document.getElementById("btn-welcome-hero-create");
     if (!(createBtn instanceof HTMLButtonElement)) throw new Error("Missing #btn-welcome-hero-create");
-    const readyDeadline = performance.now() + 4000;
-    while (performance.now() < readyDeadline) {
-      const r = createBtn.getBoundingClientRect();
-      if (appWin?.getAttribute("data-surface") === "home" && !createBtn.disabled && r.width > 10 && r.height > 10) {
-        break;
-      }
-      await new Promise((r) => requestAnimationFrame(r));
-    }
     if (opts.attachPngBase64) {
       const fileInput = document.querySelector("#home-composer-tools-slot #inp-composer-file");
       if (!(fileInput instanceof HTMLInputElement)) throw new Error("Missing Home #inp-composer-file");
@@ -596,8 +586,19 @@ async function measureInstantEntryInWindow(
     input.value = opts.prompt;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     const targetEl = opts.submitWithEnter ? input : createBtn;
-    targetEl.scrollIntoView?.({ block: "center", inline: "center" });
-    await new Promise((r) => requestAnimationFrame(r));
+    const isHomeSubmitReady = () => {
+      const rect = targetEl.getBoundingClientRect();
+      return appWin?.getAttribute("data-surface") === "home" && !createBtn.disabled && rect.width > 10 && rect.height > 10;
+    };
+    const readyDeadline = performance.now() + 4000;
+    while (!isHomeSubmitReady() && performance.now() < readyDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    if (!isHomeSubmitReady()) {
+      throw new Error("Item 95 " + opts.label + ": Home submit control unavailable, surface=" +
+        appWin?.getAttribute("data-surface") + " buttonDisabled=" + createBtn.disabled);
+    }
+    targetEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
     const rect = createBtn.getBoundingClientRect();
     const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -613,6 +614,7 @@ async function measureInstantEntryInWindow(
       let lastError = null;
       let settled = false;
       let workspacePaintTimeout = null;
+      let workspaceFrame = null;
       const onError = (ev) => {
         lastError = String(ev?.error?.message || ev?.message || "window error");
       };
@@ -637,7 +639,7 @@ async function measureInstantEntryInWindow(
           ? document.elementFromPoint(btnRect.x + btnRect.width / 2, btnRect.y + btnRect.height / 2)
           : null;
         return JSON.stringify({
-          label: opts.label ?? null,
+          label: opts.label,
           mode: opts.submitWithEnter ? "enter" : "click",
           elapsedSinceSetupMs: Math.round((performance.now() - setupAt) * 100) / 100,
           elapsedSinceSubmitMs: t0 === null ? null : Math.round((performance.now() - t0) * 100) / 100,
@@ -668,6 +670,7 @@ async function measureInstantEntryInWindow(
       const cleanup = () => {
         clearTimeout(trustedInputTimeout);
         if (workspacePaintTimeout !== null) clearTimeout(workspacePaintTimeout);
+        if (workspaceFrame !== null) cancelAnimationFrame(workspaceFrame);
         trigger.removeEventListener(triggerType, start, true);
         heroForm?.removeEventListener("submit", onFormSubmit, true);
         window.removeEventListener("error", onError);
@@ -723,9 +726,9 @@ async function measureInstantEntryInWindow(
             fail("Timed out waiting for instant workspace paint:");
             return;
           }
-          requestAnimationFrame(pollFrame);
+          workspaceFrame = requestAnimationFrame(pollFrame);
         };
-        requestAnimationFrame(pollFrame);
+        workspaceFrame = requestAnimationFrame(pollFrame);
       };
       window.addEventListener("error", onError);
       window.addEventListener("unhandledrejection", onRejection);
@@ -737,9 +740,8 @@ async function measureInstantEntryInWindow(
     return clickPoint;
   })()`)) as { x: number; y: number };
 
-  win.webContents.focus();
   const devtools = win.webContents.debugger;
-  if (!devtools.isAttached()) devtools.attach("1.3");
+  devtools.attach("1.3");
   try {
     await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     if (opts.submitWithEnter) {
@@ -767,37 +769,32 @@ async function measureInstantEntryInWindow(
         clickCount: 1,
       });
     }
+    return await win.webContents.executeJavaScript(`(async () => {
+      const pendingFrame = window.__pmItem95WorkspaceFrame;
+      delete window.__pmItem95WorkspaceFrame;
+      const { ms: workspaceMs, identity } = await pendingFrame;
+      const snap = await window.pressmakeDesktop.getProjectState();
+      if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
+      if (snap.project.projectId !== identity.id || snap.projectSessionId !== identity.sessionId ||
+          snap.project.projectId === ${JSON.stringify(opts.previousProjectId ?? null)} || snap.pointers.previewRev !== null) {
+        throw new Error("Active project does not match the v0 shown in the first Workspace frame");
+      }
+      return {
+        workspaceMs,
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        workspaceDir: snap.workspaceDir,
+        engineId: snap.project.engineId,
+        name: snap.project.name,
+        previewRev: snap.pointers.previewRev,
+      };
+    })()`);
   } finally {
-    await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
-    if (devtools.isAttached()) devtools.detach();
-  }
-  return (await win.webContents.executeJavaScript(`(async () => {
-    const { ms: workspaceMs, identity } = await window.__pmItem95WorkspaceFrame;
-    delete window.__pmItem95WorkspaceFrame;
-    const snap = await window.pressmakeDesktop.getProjectState();
-    if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
-    if (snap.project.projectId !== identity.id || snap.projectSessionId !== identity.sessionId ||
-        snap.project.projectId === ${JSON.stringify(opts.previousProjectId ?? null)} || snap.pointers.previewRev !== null) {
-      throw new Error("Active project does not match the v0 shown in the first Workspace frame");
+    if (devtools.isAttached()) {
+      await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+      if (devtools.isAttached()) devtools.detach();
     }
-    return {
-      workspaceMs,
-      projectId: snap.project.projectId,
-      projectSessionId: snap.projectSessionId,
-      workspaceDir: snap.workspaceDir,
-      engineId: snap.project.engineId,
-      name: snap.project.name,
-      previewRev: snap.pointers.previewRev,
-    };
-  })()`)) as {
-    workspaceMs: number;
-    projectId: string;
-    projectSessionId: string;
-    workspaceDir: string;
-    engineId: string;
-    name: string;
-    previewRev: number | null;
-  };
+  }
 }
 
 async function openItem95PersistentWindow(params: PackagedSmokeVerificationParams): Promise<{
@@ -805,10 +802,8 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   sess: Session;
   dispose: () => Promise<void>;
 }> {
+  // Keep the hidden bootstrap window alive until app.exit; closing the last window quits on Windows.
   params.ipc.dispose();
-  if (!params.win.isDestroyed()) {
-    params.win.destroy();
-  }
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
@@ -841,7 +836,6 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   win.setContentSize(1360, 860);
   win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
-  win.webContents.on("paint", () => {});
   const ipc = params.registerDesktopIpc({
     mainWindow: win,
     worker: params.worker,
@@ -851,18 +845,23 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     isPackaged: params.isPackaged,
     ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
   });
-  await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
-  await waitForWorkbenchReady(win);
-  win.webContents.focus();
+  const dispose = async () => {
+    ipc.dispose();
+    if (!win.isDestroyed()) win.destroy();
+    sess.flushStorageData();
+    await new Promise((r) => setTimeout(r, 150));
+  };
+  try {
+    await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+    await waitForWorkbenchReady(win);
+  } catch (err) {
+    await dispose();
+    throw err;
+  }
   return {
     win,
     sess,
-    dispose: async () => {
-      ipc.dispose();
-      if (!win.isDestroyed()) win.destroy();
-      sess.flushStorageData();
-      await new Promise((r) => setTimeout(r, 150));
-    },
+    dispose,
   };
 }
 
@@ -1045,7 +1044,6 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     })()`);
     await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
     await waitForWorkbenchReady(win);
-    win.webContents.focus();
 
     // Intercept runAgentTurn in-process (zero network) and hold the real SQLite activeAttemptId lease open while we rename!
     params.aiRuntime.runAgentTurn = async (turn, onEvent, signal) => {
