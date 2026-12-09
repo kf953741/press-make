@@ -9,6 +9,7 @@ import {
   canonicalJson,
   evaluatePromotionGate,
   isConsoleErrorWaived,
+  playtestProfileRequiresFullGate,
   resolveFastSmokeViewport,
   type AssertionResult,
   type BuiltArtifact,
@@ -353,11 +354,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       effectiveSignal.throwIfAborted();
 
       const browserVersion = process.versions.chrome || "unknown";
-      const forceFullGate =
-        params.profile.uiCraftProfile === "fighting-ui-v1" ||
-        params.profile.terminalPlaytest?.kind === "finite" ||
-        Boolean(params.profile.requiresFourWheelRotation);
-      if (params.fastSmoke && !forceFullGate) {
+      if (params.fastSmoke && !playtestProfileRequiresFullGate(params.profile)) {
         return await this.runFastSmoke({
           params,
           browserVersion,
@@ -1069,6 +1066,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     });
     win.webContents.on("render-process-gone", (_ev, details) => {
       tracePt(params.startMs, params.tag, `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
+      if (details.reason !== "clean-exit" && !params.signal?.aborted) {
+        pushPageError(`Renderer exited during playtest (${details.reason}, ${details.exitCode})`);
+      }
     });
 
     // Restrict WebRTC IP/UDP leak paths at the Chromium network layer
@@ -2313,6 +2313,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                   params.signal,
                 ).catch((err) => {
                   if ((err as Error).name === "AbortError") throw err;
+                  localPageErrors.push(`[${targetVp.id}] Could not read delivery health during terminal outcome probe`);
                   return null;
                 });
                 const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
@@ -2505,6 +2506,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           params.signal,
         ).catch((err) => {
           if ((err as Error).name === "AbortError") throw err;
+          pageErrors.push(`[${vp.id}] Could not read delivery health during wheel rotation probe`);
           return null;
         });
         const wheelHealth = parseInPageDeliveryHealthSnapshot(wheelRawHealth);

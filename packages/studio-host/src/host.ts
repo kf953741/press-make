@@ -2979,7 +2979,7 @@ export class StudioHost {
     const telemetryObserver: PrepareOriginalStageObserver = {
       onServiceEntry(info) {
         timingsMs.serviceEntryMs = info.durationMs;
-        if (serviceEntryWallMs === undefined) serviceEntryWallMs = Date.now();
+        serviceEntryWallMs ??= Math.round(performance.timeOrigin + performance.now() - info.durationMs);
         enhanceAttemptId = info.enhanceAttemptId;
         providerKind = info.providerKind;
       },
@@ -3040,7 +3040,7 @@ export class StudioHost {
       const finishedAtUtc = new Date(finishedAtWallMs).toISOString();
       const clockSample: PrepareOriginalClockSample = {
         submittedAtMs: submittedAtWallMs,
-        startedAtMs: serviceEntryWallMs ?? submittedAtWallMs,
+        ...(serviceEntryWallMs === undefined ? {} : { startedAtMs: serviceEntryWallMs }),
         finishedAtMs: finishedAtWallMs,
         durationMs: Math.max(0, Math.round(timingsMs.totalMs)),
       };

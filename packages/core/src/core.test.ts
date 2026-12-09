@@ -5208,6 +5208,78 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
             expectedTestSuiteVersion: PLAYTEST_SUITE_VERSION,
           }),
         ).toThrow(/terminal_outcome_reachable|terminalPlaytest/);
+
+        const design = JSON.parse(await readFile(path.join(wsDir, "design-constraints.json"), "utf8"));
+        const frameDir = `evidence/${att2.attempt.attemptId}/frames`;
+        const before = `${frameDir}/before.png`;
+        const outcome = `${frameDir}/outcome.png`;
+        const restart = `${frameDir}/restart.png`;
+        const playingPng = makeRealValidPng(1280, 720, 40);
+        const outcomePng = makeRealValidPng(1280, 720, 180);
+        const verifiedTerminal = PlaytestEvidenceSchema.parse({
+          ...ev110MissingTerminal,
+          evidenceId: "ev-110-terminal",
+          terminalPlaytest: design.terminalPlaytest,
+          assertions: [...ev110MissingTerminal.assertions, {
+            id: "terminal_outcome_reachable",
+            name: "Terminal outcome",
+            viewportId: "desktop",
+            mandatory: true,
+            passed: true,
+            screenshotPath: outcome,
+            screenshotSha256Hex: sha256Hex(outcomePng),
+          }],
+          contactSheetPaths: [...ev110MissingTerminal.contactSheetPaths, before, outcome, restart],
+          terminalEvidence: [{
+            viewportId: "desktop",
+            outcome: "cleared",
+            seed: 42,
+            sceneId: "circuit",
+            baselineTick: 1,
+            transitionTick: 30,
+            idleComparedTicks: 30,
+            reachedPhase: "cleared",
+            visibleOutcomeDialogCount: 1,
+            outcomeOwner: "shell",
+            outcomeRestartClickable: true,
+            restartedCleanly: true,
+            postRestartSeed: 42,
+            postRestartTickAfterReset: 1,
+            postRestartAdvancedTick: 4,
+            beforeScreenshotPath: before,
+            beforeScreenshotSha256Hex: sha256Hex(playingPng),
+            outcomeScreenshotPath: outcome,
+            outcomeScreenshotSha256Hex: sha256Hex(outcomePng),
+            postRestartScreenshotPath: restart,
+            postRestartScreenshotSha256Hex: sha256Hex(playingPng),
+            consoleErrorCount: 0,
+            pageErrorCount: 0,
+            passed: true,
+          }],
+        });
+        const commitTerminal = () => ledger.commitVerifiedRevision({
+          projectId: meta.projectId,
+          attemptId: att2.attempt.attemptId,
+          commandId: att2.attempt.commandId,
+          expectedRevision: p1.previewRev!,
+          expectedCasVersion: p1.casVersion,
+          expectedWorkerEpoch: epoch2,
+          sourceRev: snap2.sourceRev,
+          artifactDigestHex: digest1,
+          artifactDigestLabel: sha256Base32("artifact-v1-100"),
+          evidence: verifiedTerminal,
+          sessionSnapshot: sessionSnap,
+          summary: "Verified terminal frames",
+          expectedTestSuiteVersion: PLAYTEST_SUITE_VERSION,
+        });
+        await mkdir(path.join(casDir, frameDir), { recursive: true });
+        await writeFile(path.join(casDir, before), playingPng);
+        await writeFile(path.join(casDir, restart), playingPng);
+        expect(commitTerminal).toThrow(/Terminal outcome screenshot verification failed/);
+        await writeFile(path.join(casDir, outcome), playingPng);
+        expect(commitTerminal).toThrow(/PNG digest mismatch/);
+        await writeFile(path.join(casDir, outcome), outcomePng);
+        expect(commitTerminal().revision.revision).toBe(2);
       } finally {
         ledger.close();
       }

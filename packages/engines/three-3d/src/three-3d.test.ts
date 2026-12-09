@@ -818,7 +818,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       path.join(ws, "src", "assets.manifest.json"),
       JSON.stringify({
         schemaVersion: 1,
-        slots: [{ slotId: "car", kind: "sfx", label: secretMarker, adoptedHash: "not-a-hash", adoptedPath: "assets/car.glb" }],
+        slots: [{ slotId: "car", kind: secretMarker, label: secretMarker, adoptedHash: "not-a-hash", adoptedPath: "assets/car.glb" }],
       }),
       "utf8",
     );

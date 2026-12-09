@@ -472,13 +472,17 @@ describe("Director Production Spec prompt wiring, pixel-diorama skills, and pres
       terminalPlaytest: finiteTerminal,
     });
     expect(withTerminal.terminalPlaytest).toEqual(finiteTerminal);
-    // A candidate endless design cannot downgrade a policy-bound finite contract.
+    // A candidate can neither remove nor replace the engine-bound outcome contract.
     expect(
       buildPlaytestProfileWithDesignProbes(
         { ...baseProfile, terminalPlaytest: finiteTerminal },
         { terminalPlaytest: { kind: "endless" } },
       ).terminalPlaytest,
     ).toEqual(finiteTerminal);
+    expect(buildPlaytestProfileWithDesignProbes(
+      { ...baseProfile, terminalPlaytest: finiteTerminal },
+      { terminalPlaytest: { ...finiteTerminal, outcomes: [{ ...finiteTerminal.outcomes[0]!, outcome: "failed" }] } },
+    ).terminalPlaytest).toEqual(finiteTerminal);
     expect(
       canReuseParentEvidenceForDesignProbes(
         { experienceProbe: probe1, terminalPlaytest: finiteTerminal },

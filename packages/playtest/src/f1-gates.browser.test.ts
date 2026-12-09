@@ -715,6 +715,7 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         seed: 42,
         startSceneId: "circuit",
         evidenceOutputDir: path.join(tmpDir, "ev-healthy"),
+        fastSmoke: true,
       });
       const healthyGate = evaluatePromotionGate(healthyEv, dualTerminalProfile, {
         artifactDigestHex: healthyArt.artifactDigestHex,
@@ -723,6 +724,7 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         startSceneId: "circuit",
       });
       expect(healthyGate.promotable, healthyGate.reasons.join(" | ")).toBe(true);
+      expect(healthyEv.verificationTrack).toBe("full_gate");
       expect(healthyEv.terminalEvidence).toHaveLength(2);
       for (const run of healthyEv.terminalEvidence ?? []) {
         expect(run.passed).toBe(true);
@@ -785,6 +787,7 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         seed: 42,
         startSceneId: "circuit",
         evidenceOutputDir: path.join(tmpDir, "ev-valid-wheels"),
+        fastSmoke: true,
       });
       const goodGate = evaluatePromotionGate(goodEv, dualWheelProfile, {
         artifactDigestHex: goodArt.artifactDigestHex,
@@ -793,6 +796,7 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         startSceneId: "circuit",
       });
       expect(goodGate.promotable, goodGate.reasons.join(" | ")).toBe(true);
+      expect(goodEv.verificationTrack).toBe("full_gate");
       expect(goodEv.wheelRotationEvidence?.[0]).toMatchObject({
         viewportId: "desktop",
         wheelCount: 4,

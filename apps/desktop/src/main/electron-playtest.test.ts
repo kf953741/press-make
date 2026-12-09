@@ -1086,6 +1086,9 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
             if (opts.failOutcomeCapture && st.outcomeDialogOpen) {
               return null;
             }
+            if (st.setupDone || st.recentEvents.includes("game_restart")) {
+              return st.outcomeDialogOpen ? frameB : frameA;
+            }
             paintFlip += 1;
             return paintFlip % 2 === 0 ? frameB : frameA;
           },

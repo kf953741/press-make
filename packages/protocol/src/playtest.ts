@@ -974,6 +974,11 @@ export interface PromotionGateDecision {
   reasons: string[];
 }
 
+export function playtestProfileRequiresFullGate(profile: PlaytestProfile): boolean {
+  return profile.uiCraftProfile === "fighting-ui-v1" ||
+    profile.terminalPlaytest?.kind === "finite" || profile.requiresFourWheelRotation === true;
+}
+
 /**
  * Resolves the authoritative viewport used for fast-track (`fast_tweak`) smoke verification:
  * 1. Explicit `profile.smokeViewportId` if present in `profile.viewports`
@@ -1102,7 +1107,7 @@ export function evaluatePromotionGate(
   const strictUiCraftProfile = profile.uiCraftProfile === "fighting-ui-v1";
   const strictFiniteTerminalProfile = profile.terminalPlaytest?.kind === "finite" || ev.terminalPlaytest?.kind === "finite";
   const strictWheelRotationProfile = Boolean(profile.requiresFourWheelRotation);
-  const strictNoSmokeProfile = strictUiCraftProfile || strictFiniteTerminalProfile || strictWheelRotationProfile;
+  const strictNoSmokeProfile = playtestProfileRequiresFullGate(profile) || strictFiniteTerminalProfile;
   const fastTrackSmokeAuthorized = Boolean(
     !strictNoSmokeProfile &&
       expected.allowFastTrackSmoke === true &&
@@ -1325,10 +1330,15 @@ export function evaluatePromotionGate(
     const terminalRuns = ev.terminalEvidence ?? [];
     if (terminalContract) {
       for (const vp of profile.viewports) {
+        const assertion = assertionByKey.get(`${vp.id}:terminal_outcome_reachable`);
+        const runsForViewport = terminalRuns.filter((run) => run.viewportId === vp.id);
+        if (!assertion?.screenshotSha256Hex || !runsForViewport.some((run) =>
+          run.outcomeScreenshotPath === assertion.screenshotPath &&
+          run.outcomeScreenshotSha256Hex === assertion.screenshotSha256Hex)) {
+          reasons.push(`Terminal assertion is missing a digest-bound outcome screenshot on "${vp.id}"`);
+        }
         for (const outcomeSpec of terminalContract.outcomes) {
-          const matches = terminalRuns.filter(
-            (entry) => entry.viewportId === vp.id && entry.outcome === outcomeSpec.outcome,
-          );
+          const matches = runsForViewport.filter((entry) => entry.outcome === outcomeSpec.outcome);
           const [run] = matches;
           if (!run) {
             reasons.push(
@@ -1392,6 +1402,10 @@ export function evaluatePromotionGate(
             reasons.push(
               `Missing digest-bound terminal screenshots for "${outcomeSpec.outcome}" on "${vp.id}"`,
             );
+          }
+          if (run.outcomeScreenshotSha256Hex && (run.outcomeScreenshotSha256Hex === run.beforeScreenshotSha256Hex ||
+              run.outcomeScreenshotSha256Hex === run.postRestartScreenshotSha256Hex)) {
+            reasons.push(`Terminal outcome screenshot repeats a playing frame on "${vp.id}"`);
           }
         }
       }

@@ -238,6 +238,7 @@ async function captureTerminalCheckpointPng(params: {
   session: TerminalProbeSession;
   label: "before" | "outcome" | "restart";
   outPath: string;
+  viewport: ViewportPreset;
   evidenceBaseDir?: string | undefined;
   frames: string[];
   signal?: AbortSignal | undefined;
@@ -246,7 +247,7 @@ async function captureTerminalCheckpointPng(params: {
   const pngBytes = await params.session.capturePngBytes(params.label);
   if (!pngBytes || pngBytes.byteLength === 0) return null;
   const decoded = decodeStandardPngRgba(pngBytes);
-  if (decoded.width <= 0 || decoded.height <= 0 || decoded.pixels.byteLength === 0) return null;
+  if (decoded.width !== params.viewport.width || decoded.height !== params.viewport.height) return null;
   await writeFile(params.outPath, pngBytes, params.signal ? { signal: params.signal } : undefined);
   const digest = sha256Hex(pngBytes);
   params.frames.push(params.outPath);
@@ -414,6 +415,7 @@ async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promi
         session,
         label: "before",
         outPath: beforeFile,
+        viewport,
         evidenceBaseDir: params.evidenceBaseDir,
         frames: params.frames,
         signal,
@@ -477,25 +479,6 @@ async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promi
       }
     }
 
-    // Capture outcome screenshot even on failure for visual diagnosis
-    try {
-      const capturedOutcome = await captureTerminalCheckpointPng({
-        session,
-        label: "outcome",
-        outPath: outcomeFile,
-        evidenceBaseDir: params.evidenceBaseDir,
-        frames: params.frames,
-        signal,
-      });
-      if (capturedOutcome) {
-        outcomeScreenshotPath = capturedOutcome.storedPath;
-        outcomeScreenshotSha256Hex = capturedOutcome.sha256Hex;
-      }
-    } catch (err) {
-      if (isAbortError(err, signal)) throw err;
-      // Missing outcome capture is enforced explicitly below.
-    }
-
     if (!failureReason) {
       if (!endSnap) {
         failureReason = "Snapshot unavailable after terminal input replay";
@@ -535,6 +518,26 @@ async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promi
       } else if (!uiInspection.restartButton.found || !uiInspection.restartButton.clickable) {
         failureReason = `Outcome dialog restart button is not clickable (${uiInspection.restartButton.reason ?? "unavailable"})`;
       }
+    }
+
+    // Capture outcome screenshot even on failure for visual diagnosis
+    try {
+      const capturedOutcome = await captureTerminalCheckpointPng({
+        session,
+        label: "outcome",
+        outPath: outcomeFile,
+        viewport,
+        evidenceBaseDir: params.evidenceBaseDir,
+        frames: params.frames,
+        signal,
+      });
+      if (capturedOutcome) {
+        outcomeScreenshotPath = capturedOutcome.storedPath;
+        outcomeScreenshotSha256Hex = capturedOutcome.sha256Hex;
+      }
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      // Missing outcome capture is enforced explicitly below.
     }
 
     // Click/tap the dialog's own real restart button and verify clean reset + forward tick advancement
@@ -594,6 +597,7 @@ async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promi
               session,
               label: "restart",
               outPath: restartFile,
+              viewport,
               evidenceBaseDir: params.evidenceBaseDir,
               frames: params.frames,
               signal,
@@ -612,6 +616,10 @@ async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promi
 
     if (!failureReason && (!beforeScreenshotSha256Hex || !outcomeScreenshotSha256Hex || !postRestartScreenshotSha256Hex)) {
       failureReason = "Missing terminal before, outcome, or restart screenshot";
+    }
+    if (!failureReason && (outcomeScreenshotSha256Hex === beforeScreenshotSha256Hex ||
+        outcomeScreenshotSha256Hex === postRestartScreenshotSha256Hex)) {
+      failureReason = "Terminal outcome screenshot repeats a playing frame";
     }
     if (!failureReason) {
       idleComparedTicks = await verifyIdleControl(params, transitionTick - (spec.setup ? baselineTick : 0));

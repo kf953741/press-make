@@ -1057,14 +1057,21 @@ async function validateJsonSchema(
       const seenHints = new Set<string>();
       for (const issue of res.error.issues) {
         const hint = formatCreatorJsonFileSchemaHint(relPath, issue.path);
-        const includeHint = Boolean(hint && !seenHints.has(hint));
-        if (includeHint && hint) seenHints.add(hint);
+        const includeHint = hint !== null && !seenHints.has(hint);
+        if (includeHint) seenHints.add(hint);
+        // Zod's literal/enum/custom diagnostics can include the original values, and
+        // record paths can include caller-defined keys. The example formatter handles paths safely.
+        const explanation = issue.code === "invalid_enum_value" ? `Expected one of ${issue.options.join(", ")}`
+          : issue.code === "invalid_literal" ? `Expected ${JSON.stringify(issue.expected)}`
+          : issue.code === "unrecognized_keys" ? "Object contains unrecognized fields"
+          : issue.code === "custom" ? "Value does not satisfy a file schema constraint"
+          : issue.message;
+        const [first] = issue.path;
+        const field = typeof first === "string" ? `${first}: ` : "";
         issues.push({
           severity: "error",
           code: "SCHEMA_INVALID",
-          message: includeHint && hint
-            ? `${issue.path.join(".") || "(root)"}: ${issue.message} — ${hint}`
-            : `${issue.path.join(".") || "(root)"}: ${issue.message}`,
+          message: `${field}${explanation}${includeHint ? ` — ${hint}` : ""}`,
           file: relPath,
         });
       }
@@ -1073,7 +1080,7 @@ async function validateJsonSchema(
     issues.push({
       severity: "error",
       code: "JSON_INVALID",
-      message: err instanceof Error ? err.message : String(err),
+      message: err instanceof SyntaxError ? "Invalid JSON syntax" : "Unable to read the JSON file",
       file: relPath,
     });
   }

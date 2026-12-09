@@ -700,6 +700,7 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
           mandatory: true,
           passed: true,
           screenshotPath: `evidence/${vp.id}-outcome.png`,
+          screenshotSha256Hex: HASH(2),
         })),
         ...finiteProfile.viewports.map((vp) => ({
           id: "vehicle_wheel_rotation",
@@ -713,6 +714,16 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       wheelRotationEvidence: [makeValidWheelEv("desktop"), makeValidWheelEv("mobile")],
     });
     expect(evaluatePromotionGate(fullPassingEv, finiteProfile, expected)).toEqual({ promotable: true, reasons: [] });
+    const repeatedFrame = {
+      ...fullPassingEv,
+      terminalEvidence: [
+        { ...makeValidTerminalRun("desktop"), beforeScreenshotSha256Hex: HASH(2) },
+        makeValidTerminalRun("mobile"),
+      ],
+    };
+    expect(evaluatePromotionGate(repeatedFrame, finiteProfile, expected).reasons).toContain(
+      'Terminal outcome screenshot repeats a playing frame on "desktop"',
+    );
 
     // Duplicate outcome dialogs (2 visible popups) MUST FAIL gate even if passed=true was forged
     const dupDialogEv = makeBaseEvidence(finiteProfile, {

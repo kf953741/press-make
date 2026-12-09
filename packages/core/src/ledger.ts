@@ -262,11 +262,8 @@ export function buildPlaytestProfileWithDesignProbes(
 ): PlaytestProfile {
   const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
   const designTerminal = design?.terminalPlaytest;
-  // Never allow a candidate design-constraints edit to weaken a policy-bound finite terminal contract to endless.
-  const terminalPlaytest =
-    profile.terminalPlaytest?.kind === "finite" && designTerminal?.kind === "endless"
-      ? profile.terminalPlaytest
-      : designTerminal;
+  // The candidate can supply a contract when the engine has no bound finite policy.
+  const terminalPlaytest = profile.terminalPlaytest?.kind === "finite" ? profile.terminalPlaytest : designTerminal;
   if (!design?.experienceProbe && !regressionProbes && !terminalPlaytest) return profile;
   return {
     ...profile,
@@ -287,12 +284,8 @@ export function canReuseParentEvidenceForDesignProbes(
   );
 }
 
-const SAFE_POLICY_SUITE_UPGRADES: Readonly<Record<string, readonly string[]>> = {
-  "1.0.0": [PLAYTEST_SUITE_VERSION],
-};
-
 function isSafePolicySuiteUpgrade(fromSuite: string, toSuite: string): boolean {
-  return Boolean(SAFE_POLICY_SUITE_UPGRADES[fromSuite]?.includes(toSuite));
+  return fromSuite === "1.0.0" && toSuite === "1.1.0";
 }
 
 function readCommitDesign(snapshot: ReturnType<typeof openSourceSnapshotForCommit>): DesignConstraints | null {
@@ -2360,24 +2353,45 @@ export class LocalLedger {
   private verifyFastSmokeFrame(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
     const viewport = resolveFastSmokeViewport(profile);
     const frame = evidence.assertions.find((a) => a.id === "fast_smoke_render" && a.viewportId === viewport.id);
+    this.verifyViewportPng(frame?.screenshotPath, frame?.screenshotSha256Hex, viewport, "Fast smoke", attemptId);
+  }
+
+  private verifyTerminalFrames(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
+    if (profile.terminalPlaytest?.kind !== "finite" && evidence.terminalPlaytest?.kind !== "finite") return;
+    for (const run of evidence.terminalEvidence ?? []) {
+      const viewport = profile.viewports.find((view) => view.id === run.viewportId);
+      if (!viewport) throw new PromotionGateError(`Unexpected terminal evidence viewport: ${run.viewportId}`);
+      this.verifyViewportPng(run.beforeScreenshotPath, run.beforeScreenshotSha256Hex, viewport, "Terminal before-input", attemptId);
+      this.verifyViewportPng(run.outcomeScreenshotPath, run.outcomeScreenshotSha256Hex, viewport, "Terminal outcome", attemptId);
+      this.verifyViewportPng(run.postRestartScreenshotPath, run.postRestartScreenshotSha256Hex, viewport, "Terminal restart", attemptId);
+    }
+  }
+
+  private verifyViewportPng(
+    screenshotPath: string | undefined,
+    digest: string | undefined,
+    viewport: Pick<PlaytestProfile["viewports"][number], "id" | "width" | "height">,
+    label: string,
+    attemptId?: string,
+  ): void {
     try {
-      if (this.dbPath === ":memory:" || !frame?.screenshotPath || !frame.screenshotSha256Hex) {
+      if (this.dbPath === ":memory:" || !screenshotPath || !digest) {
         throw new Error("Missing digest-bound PNG");
       }
-      const relative = assertSafeRelativePosixPath(frame.screenshotPath);
+      const relative = assertSafeRelativePosixPath(screenshotPath);
       const [dir, owner] = relative.split("/");
       if (dir !== "evidence" || !owner || (attemptId && owner !== attemptId &&
           !(owner.startsWith(`${attemptId}-r`) && /^\d+$/.test(owner.slice(attemptId.length + 2))))) {
         throw new Error("PNG does not belong to this playtest attempt");
       }
       const bytes = readBoundedCasFileSync(path.join(path.dirname(this.dbPath), "cas", relative), 64 * 1024 * 1024);
-      if (sha256Hex(bytes) !== frame.screenshotSha256Hex) throw new Error("PNG digest mismatch");
+      if (sha256Hex(bytes) !== digest) throw new Error("PNG digest mismatch");
       const png = decodeStandardPngRgba(bytes);
       if (png.width !== viewport.width || png.height !== viewport.height) {
         throw new Error(`PNG dimensions ${png.width}x${png.height} do not match ${viewport.width}x${viewport.height}`);
       }
     } catch (err) {
-      throw new PromotionGateError(`Fast smoke screenshot verification failed for ${viewport.id}: ${String(err)}`);
+      throw new PromotionGateError(`${label} screenshot verification failed for ${viewport.id}: ${String(err)}`);
     }
   }
 
@@ -2631,6 +2645,7 @@ export class LocalLedger {
       }
       this.verifyVisualAssessmentFiles(evidence, params.attemptId);
       this.verifyUiCraftFiles(evidence, profile, params.attemptId);
+      this.verifyTerminalFrames(evidence, profile, params.attemptId);
       const normalizedEvidence = PlaytestEvidenceSchema.parse({
         ...evidence,
         verificationTrack: "full_gate",
@@ -2799,10 +2814,11 @@ export class LocalLedger {
         }
       }
       const casRoot = this.dbPath !== ":memory:" ? path.join(path.dirname(this.dbPath), "cas") : null;
-      const hasSealedCandidateSource = Boolean(
-        casRoot && existsSync(path.join(casRoot, "sources", attRow.candidate_source_rev, "sealed.json")),
-      );
-      const candidateCommitDesign = hasSealedCandidateSource && casRoot
+      // The app uses the adjacent CAS. Older standalone ledgers may use a separate store.
+      const useSealedSources = casRoot !== null && (existsSync(path.join(casRoot, "sources", attRow.candidate_source_rev, "sealed.json")) ||
+        (policy.expectedSuiteVersion === PLAYTEST_SUITE_VERSION &&
+          (path.basename(path.dirname(this.dbPath)) === ".pressmake" || existsSync(path.join(casRoot, "sources")))));
+      const candidateCommitDesign = useSealedSources
         ? readCommitDesign(openSourceSnapshotForCommit(casRoot, attRow.candidate_source_rev))
         : null;
       const effectiveProfile = buildPlaytestProfileWithDesignProbes(policy.profile, candidateCommitDesign);
@@ -2826,6 +2842,7 @@ export class LocalLedger {
 
       this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
       this.verifyUiCraftFiles(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
+      this.verifyTerminalFrames(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
 
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = sanitizeSessionSnapshotVisibleText(
@@ -2841,11 +2858,7 @@ export class LocalLedger {
             canonicalJson(stripUndefinedForJson(storedEvidence)) !== canonicalJson(stripUndefinedForJson(evidence))) {
           throw new PromotionGateError("Reused evidence must match the current revision's verified artifact and evidence");
         }
-        if (
-          hasSealedCandidateSource &&
-          casRoot &&
-          existsSync(path.join(casRoot, "sources", parent.sourceRev, "sealed.json"))
-        ) {
+        if (useSealedSources) {
           const parentCommitDesign = readCommitDesign(openSourceSnapshotForCommit(casRoot, parent.sourceRev));
           if (!canReuseParentEvidenceForDesignProbes(candidateCommitDesign, parentCommitDesign)) {
             throw new PromotionGateError("Cannot reuse parent evidence when design playtest probes changed");

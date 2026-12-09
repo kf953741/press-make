@@ -414,9 +414,11 @@ function makeFixtureHtml(opts) {
         }
         syncWheelSceneGraph();
         if (state.carZ <= state.finishZ || state.tick >= state.autoFinishAfterTick) {
-          if (TERMINAL_MODE === "error-on-finish") {
+          if (TERMINAL_MODE === "error-on-finish" || TERMINAL_MODE === "render-error-on-finish") {
             state.simLocked = true;
-            console.error("[PM_SHELL_FRAME_ERROR] TypeError: ctx.setResult is not a function");
+            console.error(TERMINAL_MODE === "error-on-finish"
+              ? "[PM_SHELL_FRAME_ERROR] TypeError: ctx.setResult is not a function"
+              : "[PM_SHELL_RENDER_ERROR] Scene rendering failed");
             shellError.hidden = false;
           } else {
             state.phase = "cleared";
@@ -914,31 +916,58 @@ function makeBaseProfile(overrides = {}) {
     passedChecks.push("stale_1_0_0_rejected_and_ledger_upgraded");
 
     // 3. Finite terminal negative controls (real Electron OSR!)
-    const singleTermProfile = makeBaseProfile({
-      terminalPlaytest: finiteContract,
-      waivedConsolePatterns: ["PM_SHELL_FRAME_ERROR", "setResult"],
-    });
-    for (const badMode of [
-      "fake-setup-phase",
-      "setup-arms-auto-finish",
-      "duplicate-dialog",
-      "obscured-restart",
-      "broken-restart",
-      "error-on-finish",
+    const negativeTerminalProfile = {
+      ...dualTermProfile,
+      waivedConsolePatterns: ["PM_SHELL_FRAME_ERROR", "PM_SHELL_RENDER_ERROR", "setResult"],
+    };
+    for (const [badMode, expectedReason, errorCode] of [
+      ["fake-setup-phase", /setup must leave/i],
+      ["setup-arms-auto-finish", /without real gameplay input|also changed without input/i],
+      ["duplicate-dialog", /dialog/i],
+      ["obscured-restart", /obstructed/i],
+      ["broken-restart", /did not return to playing/i],
+      ["error-on-finish", /terminal real input replay failed/i, "PM_SHELL_FRAME_ERROR"],
+      ["render-error-on-finish", /terminal real input replay failed/i, "PM_SHELL_RENDER_ERROR"],
     ]) {
       const badArt = await buildSealedHtmlArtifact(workRoot, `term-${badMode}`, makeFixtureHtml({ terminalMode: badMode }));
       const badEv = await runner.run({
         artifact: badArt,
-        profile: singleTermProfile,
+        profile: negativeTerminalProfile,
         seed: 42,
         startSceneId: "circuit",
         evidenceOutputDir: path.join(workRoot, `ev-term-${badMode}`),
         evidenceBaseDir: workRoot,
       });
       assert(badEv.promotable === false, `Terminal negative control "${badMode}" MUST fail!`);
-      assert(badEv.terminalEvidence?.[0]?.passed === false, `Terminal run for "${badMode}" MUST fail!`);
+      assert(badEv.terminalEvidence?.length === 2 && badEv.terminalEvidence.every((run) =>
+        !run.passed && expectedReason.test(run.failureReason ?? "")),
+      `Wrong terminal failure for ${badMode}: ${JSON.stringify(badEv.terminalEvidence)}`);
+      if (errorCode) {
+        assert(dualTermProfile.viewports.every(({ id }) => badEv.consoleErrors.some((error) =>
+          error.startsWith(`[${id}]`) && error.includes(errorCode))),
+        `${errorCode} from both viewports must remain unwaived`);
+      }
       passedChecks.push(`terminal_rejects_${badMode}`);
     }
+
+    const missingPngDir = path.join(workRoot, "ev-term-unwritable");
+    for (const vp of dualTermProfile.viewports) {
+      await mkdir(path.join(missingPngDir, "frames", `06-${vp.id}-terminal-cleared-outcome.png`), { recursive: true });
+    }
+    const missingPngEv = await runner.run({
+      artifact: healthyArt,
+      profile: dualTermProfile,
+      seed: 42,
+      startSceneId: "circuit",
+      evidenceOutputDir: missingPngDir,
+      evidenceBaseDir: workRoot,
+    });
+    assert(!missingPngEv.promotable && missingPngEv.terminalEvidence?.length === 2 &&
+      missingPngEv.terminalEvidence.every((run) => !run.passed && !run.outcomeScreenshotPath &&
+        !run.outcomeScreenshotSha256Hex && /missing terminal.*screenshot/i.test(run.failureReason ?? "")) &&
+      !missingPngEv.contactSheetPaths.some((file) => file.endsWith("terminal-cleared-outcome.png")),
+    `Unwritable terminal PNG did not fail closed: ${JSON.stringify(missingPngEv.terminalEvidence)}`);
+    passedChecks.push("terminal_rejects_unwritable_png");
 
     // 4. Real Lane C four-wheel rig end-to-end in BOTH desktop (keyboard) and mobile (hasTouch CDP) + fastSmoke routing!
     const realCArtifact = await buildRealLaneCF1Artifact(workRoot);
@@ -978,7 +1007,6 @@ function makeBaseProfile(overrides = {}) {
     passedChecks.push("wheel_real_c_desktop_and_mobile");
 
     // 5. Four-wheel negative controls (real Electron OSR!)
-    const singleWheelProfile = makeBaseProfile({ requiresFourWheelRotation: true });
     for (const badWheel of ["static", "fallback", "rear-steer", "spinning-caliper", "hidden-tires"]) {
       const badWheelArt = await buildSealedHtmlArtifact(
         workRoot,
@@ -988,14 +1016,15 @@ function makeBaseProfile(overrides = {}) {
       );
       const badWheelEv = await runner.run({
         artifact: badWheelArt,
-        profile: singleWheelProfile,
+        profile: dualWheelProfile,
         seed: 42,
         startSceneId: "circuit",
         evidenceOutputDir: path.join(workRoot, `ev-wheel-${badWheel}`),
         evidenceBaseDir: workRoot,
       });
       assert(badWheelEv.promotable === false, `Wheel negative control "${badWheel}" MUST fail!`);
-      assert(badWheelEv.wheelRotationEvidence?.[0]?.passed === false, `Wheel evidence for "${badWheel}" MUST fail!`);
+      assert(badWheelEv.wheelRotationEvidence?.length === 2 && badWheelEv.wheelRotationEvidence.every((wheel) => !wheel.passed),
+        `Wheel evidence for "${badWheel}" MUST fail on both viewports: ${JSON.stringify(badWheelEv.wheelRotationEvidence)}`);
       passedChecks.push(`wheel_rejects_${badWheel}`);
     }
 

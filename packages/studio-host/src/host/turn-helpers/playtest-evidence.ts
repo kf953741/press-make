@@ -359,6 +359,23 @@ export async function relocateVerifiedPlaytestEvidence(
       }
     }
 
+    const nextTerminalEvidence = [];
+    for (const run of ev.terminalEvidence ?? []) {
+      if (!run.beforeScreenshotPath || !run.beforeScreenshotSha256Hex ||
+          !run.outcomeScreenshotPath || !run.outcomeScreenshotSha256Hex ||
+          !run.postRestartScreenshotPath || !run.postRestartScreenshotSha256Hex) return null;
+      const before = await relocateFile(run.beforeScreenshotPath, run.beforeScreenshotSha256Hex);
+      const outcome = await relocateFile(run.outcomeScreenshotPath, run.outcomeScreenshotSha256Hex);
+      const restart = await relocateFile(run.postRestartScreenshotPath, run.postRestartScreenshotSha256Hex);
+      if (!before || !outcome || !restart) return null;
+      nextTerminalEvidence.push({
+        ...run,
+        beforeScreenshotPath: before,
+        outcomeScreenshotPath: outcome,
+        postRestartScreenshotPath: restart,
+      });
+    }
+
     let nextTracePath = ev.tracePath;
     if (ev.tracePath) {
       const relocated = await relocateFile(ev.tracePath);
@@ -534,6 +551,7 @@ export async function relocateVerifiedPlaytestEvidence(
       evidenceId: `ev-${randomUUID().slice(0, 12)}`,
       assertions: nextAssertions,
       contactSheetPaths: nextContactSheets,
+      ...(nextTerminalEvidence.length ? { terminalEvidence: nextTerminalEvidence } : {}),
       ...(nextTracePath ? { tracePath: nextTracePath } : {}),
       ...(nextQualityAssessment ? { qualityAssessment: nextQualityAssessment } : {}),
       ...(nextUiLayoutAudit ? { uiLayoutAudit: nextUiLayoutAudit } : {}),

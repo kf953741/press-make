@@ -33,6 +33,7 @@ import {
   canonicalJson,
   evaluatePromotionGate,
   isConsoleErrorWaived,
+  playtestProfileRequiresFullGate,
   resolveFastSmokeViewport,
   type AssertionResult,
   type BuiltArtifact,
@@ -280,7 +281,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       const browserVersion = browser.version();
-      if (params.fastSmoke) {
+      if (params.fastSmoke && !playtestProfileRequiresFullGate(params.profile)) {
         return await this.runFastSmoke({
           params,
           browser,
@@ -2074,6 +2075,7 @@ export class PlaywrightPlaytestRunner {
             const localConsoleErrors: string[] = [];
             const localWaived: string[] = [];
             const localPageErrors: string[] = [];
+            const pendingAssetChecks: Promise<void>[] = [];
             const ctx = await this.createHardenedContext({
               browser: params.browser,
               viewport: targetVp,
@@ -2090,6 +2092,7 @@ export class PlaywrightPlaytestRunner {
               consoleErrors: localConsoleErrors,
               waivedConsoleErrors: localWaived,
               pageErrors: localPageErrors,
+              pendingAssetChecks,
             });
             let cdpSession: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
             return {
@@ -2114,12 +2117,16 @@ export class PlaywrightPlaytestRunner {
               clickPoint: (x, y) => page.mouse.click(x, y),
               tapPoint: (x, y) => nativeTouchTapAt(ctx, page, x, y),
               capturePngBytes: () => page.screenshot({ scale: "css" }),
+              drainPendingChecks: async () => {
+                await Promise.allSettled(pendingAssetChecks);
+              },
               close: async () => {
                 if (cdpSession) {
                   await cdpSession.detach().catch(() => {});
                   cdpSession = null;
                 }
                 await ctx.close().catch(() => {});
+                await Promise.allSettled(pendingAssetChecks);
               },
             };
           },
