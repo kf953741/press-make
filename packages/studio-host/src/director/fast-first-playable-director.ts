@@ -416,10 +416,79 @@ const MULTI_STAGE_SCOPE_PATTERNS: ReadonlyArray<{
   },
 ];
 
+const SPLIT_CLAUSES_PREFIX_RE = /明确不要|不要|禁止|\bwithout\b/giu;
+const SPLIT_CLAUSES_DELIM_RE = /[，。；！？,;!?\n]+|(?:但是|但要|但|而且|\bbut\b)/iu;
+const QUOTED_ZH_TITLE_RE = /《([^》]{1,40})》/u;
+const QUOTED_EN_TITLE_RE = /"([^"]{2,40})"/u;
+const TITLE_STRIP_ZH_RE = /^(?:请|帮我)?(?:做|制作|开发|创建|我想要)(?:一款|一个|个)?(?:真正可玩(?:的)?|原创(?:的)?)?/u;
+const TITLE_STRIP_EN_RE = /^(?:make|build|create)\s+(?:a|an)\s+/iu;
+const THREE_D_EXPLICIT_RE = /\b3d\b|三维/iu;
+const COMPOSITION_VOCABULARY_RE =
+  /(?:3d|2d|q版|一键|一个|一款|小游戏|游戏|做|制作|原创|卡通|微缩|黄铜|海滨|海边|海岸|海岛|雨夜|雨后|暮光|高架|公路|赛璐璐|画风|阳光|工作室|手作|青瓷|茶杯|陶轮|陶艺|黏土|粘土|陶器|瓷器|转盘|展示台|工作台|固定|前|拖动|拖拽|坯体|改变|花瓶|轮廓|选择|釉色|入窑|烧制|观察|出窑|成品|再做|下一件|旋转|上釉|塑形|上|推塑|杯壁|弧度|切换|哑光|釉面|质感|细看|卡丁车|竞速|赛车|漂移|积攒|攒|氮气|松漂|后|触发|小喷|加速|键盘|和|手机|触屏|都能|跑完|完成|一圈|立即|重开|重来|赛道|计时赛|计时|单圈|支持|湿滑|反光|路面|与|琥珀|路灯|引导|弯道|冲过|终点|座钟|机关盒|修复|修钟|第一人称|点击|耦合|齿轮|棘轮|杠杆|限定|步数|内|对齐|所有|齿位|解锁|钟声|啮合|检验|连动|撤销|恢复|上釉|拉坯|在|并|的|有|用|为|能|让|把|从|到|将|三维|3|d|a|make|game|kart|racing|pottery|ceramic|clay|clockwork|drift|and|with|the|one|lap|restart)/giu;
+const STRIP_PUNCT_NUM_RE = /[\s\p{P}\p{N}]/gu;
+const ROOFTOP_RE = /屋顶|送信|跳/;
+const ORBITAL_RE = /星轨|苗圃|光.*开花/;
+const FLOODGATE_RE = /水电站|排水闸|配电台/;
+const CUSTOM_SLUG_DEDUCTION_RE = /推理|账册|展签|磁带|\bdeduction\b/iu;
+const CUSTOM_SLUG_RHYTHM_RE = /节奏|节拍|水母|水盆|灯笼|\brhythm\b/iu;
+const CUSTOM_SLUG_SHOP_RE = /种子|果园|渔港|商店|订单|\b(?:shop|market|inventory)\b/iu;
+const CUSTOM_SLUG_RAILWAY_RE = /铁路|道岔|信号|\brailway\b/iu;
+const CUSTOM_SLUG_NARRATIVE_RE = /书信|小说|列车|\bnarrative\b/iu;
+const CUSTOM_SLUG_STRATEGY_RE = /天平|棋盘|\bstrategy\b/iu;
+const CUSTOM_SLUG_SCREENPRINT_RE = /丝网|套印|\bscreen[- ]?print\b/iu;
+const CUSTOM_SLUG_GLIDE_RE = /滑翔|\bglide\b/iu;
+const NOIR_OVERRIDE_RE =
+  /暮光|午夜|雨夜|夜雨|剪影|霓虹|赛博|月光|月面|深夜|屋顶|\b(?:twilight|noir|midnight|nocturnal|rainy?\s*night|neon|moon)\b/iu;
+const EXCLUDES_COASTAL_RE = /不要海边|不要海岸|无海边|别用海滨|\b(?:no\s+coast(?:al)?|without\s+coast)\b/iu;
+const SAFE_SLUG_RE = /[^a-z0-9-]/g;
+
+interface CachedArtRecipeProjections {
+  readonly artRecipe: ArtRecipe;
+  readonly runtimeArtBinding: ProjectedRuntimeArtRecipeBinding;
+  readonly lookSpec: LookSpec;
+}
+
+const ART_RECIPE_PROJECTION_CACHE = new WeakMap<ArtRecipe, CachedArtRecipeProjections>();
+
+function getOrCacheArtRecipeProjections(recipe: ArtRecipe, alreadyValidated: boolean): CachedArtRecipeProjections {
+  const cached = ART_RECIPE_PROJECTION_CACHE.get(recipe);
+  if (cached) return cached;
+  const validated = alreadyValidated ? recipe : ArtRecipeSchema.parse(recipe);
+  const entry: CachedArtRecipeProjections = {
+    artRecipe: validated,
+    runtimeArtBinding: projectArtRecipeToRuntimeBinding(validated),
+    lookSpec: projectArtRecipeToLookSpec(validated),
+  };
+  ART_RECIPE_PROJECTION_CACHE.set(recipe, entry);
+  if (validated !== recipe) ART_RECIPE_PROJECTION_CACHE.set(validated, entry);
+  return entry;
+}
+
+// Pre-warm static frozen ArtRecipe presets at module init so first routing call skips redundant Zod parses.
+for (const preset of Object.values(ART_RECIPE_PRESETS)) {
+  getOrCacheArtRecipeProjections(preset, true);
+}
+getOrCacheArtRecipeProjections(HARBOR_POST_ART_RECIPE, true);
+
+const DEFAULT_DEFERRED_ASYNC_DOC: DeferredAsyncDocPlan = Object.freeze(
+  DeferredAsyncDocPlanSchema.parse({
+    status: "deferred_async",
+    blocksFirstPlayable: false,
+    triggerPolicy: "after_first_playable_ready",
+    plannedSections: [
+      "detailed_art_bible_and_lighting_notes",
+      "extended_progression_and_level_inventory",
+      "secondary_asset_production_queue",
+      "long_form_qa_and_device_matrix",
+    ],
+    reason: "首版仅输出结构化轻方案以立刻进入可玩构建；完整长设计文档改为首玩就绪后异步补全，绝不阻塞首玩。",
+  }),
+);
+
 function splitClauses(prompt: string): string[] {
   return prompt
-    .replace(/明确不要|不要|禁止|\bwithout\b/giu, (match) => `，${match}`)
-    .split(/[，。；！？,;!?\n]+|(?:但是|但要|但|而且|\bbut\b)/iu)
+    .replace(SPLIT_CLAUSES_PREFIX_RE, (match) => `，${match}`)
+    .split(SPLIT_CLAUSES_DELIM_RE)
     .map((c) => c.trim())
     .filter((c) => c.length > 0);
 }
@@ -442,12 +511,12 @@ function detectExplicitEngine(prompt: string): FastDirectorEngineId | undefined 
 
 function deriveConciseTitle(prompt: string, projectName?: string): string {
   if (projectName?.trim()) return projectName.trim().slice(0, 80);
-  const quoted = prompt.match(/《([^》]{1,40})》/u) ?? prompt.match(/"([^"]{2,40})"/u);
+  const quoted = prompt.match(QUOTED_ZH_TITLE_RE) ?? prompt.match(QUOTED_EN_TITLE_RE);
   if (quoted?.[1]?.trim()) return quoted[1].trim().slice(0, 80);
   const firstClause = splitClauses(prompt)[0] ?? prompt.trim();
   const stripped = firstClause
-    .replace(/^(?:请|帮我)?(?:做|制作|开发|创建|我想要)(?:一款|一个|个)?(?:真正可玩(?:的)?|原创(?:的)?)?/u, "")
-    .replace(/^(?:make|build|create)\s+(?:a|an)\s+/iu, "")
+    .replace(TITLE_STRIP_ZH_RE, "")
+    .replace(TITLE_STRIP_EN_RE, "")
     .trim();
   return (stripped || "原创游戏").slice(0, 48);
 }
@@ -542,8 +611,7 @@ function routeCreationLane(
   const hasPackCore = hasDrivingCore || hasTactileCore || hasPuzzleCore;
   // Composition is a positive allowlist. Unrecognized rules require a module,
   // even when a familiar pack keyword appears elsewhere in the same sentence.
-  const compositionVocabulary = /(?:3d|2d|q版|一键|一个|一款|小游戏|游戏|做|制作|原创|卡通|微缩|黄铜|海滨|海边|海岸|海岛|雨夜|雨后|暮光|高架|公路|赛璐璐|画风|阳光|工作室|手作|青瓷|茶杯|陶轮|陶艺|黏土|粘土|陶器|瓷器|转盘|展示台|工作台|固定|前|拖动|拖拽|坯体|改变|花瓶|轮廓|选择|釉色|入窑|烧制|观察|出窑|成品|再做|下一件|旋转|上釉|塑形|上|推塑|杯壁|弧度|切换|哑光|釉面|质感|细看|卡丁车|竞速|赛车|漂移|积攒|攒|氮气|松漂|后|触发|小喷|加速|键盘|和|手机|触屏|都能|跑完|完成|一圈|立即|重开|重来|赛道|计时赛|计时|单圈|支持|湿滑|反光|路面|与|琥珀|路灯|引导|弯道|冲过|终点|座钟|机关盒|修复|修钟|第一人称|点击|耦合|齿轮|棘轮|杠杆|限定|步数|内|对齐|所有|齿位|解锁|钟声|啮合|检验|连动|撤销|恢复|上釉|拉坯|在|并|的|有|用|为|能|让|把|从|到|将|三维|3|d|a|make|game|kart|racing|pottery|ceramic|clay|clockwork|drift|and|with|the|one|lap|restart)/giu;
-  const uncovered = positiveText.replace(compositionVocabulary, "").replace(/[\s\p{P}\p{N}]/gu, "");
+  const uncovered = positiveText.replace(COMPOSITION_VOCABULARY_RE, "").replace(STRIP_PUNCT_NUM_RE, "");
   const extraRule = uncovered.length > 0;
   if (dimension === "3d" && hasPackCore && (isBrandNewNovel || extraRule)) {
     return {
@@ -560,7 +628,7 @@ function routeCreationLane(
 
   // Hybrid checks first so specialized rules atop capability packs are NEVER misclassified as pure composition!
   if (dimension === "3d" && hasDrivingHybrid) {
-    const isRooftop = /屋顶|送信|跳/.test(positiveText);
+    const isRooftop = ROOFTOP_RE.test(positiveText);
     return {
       creationLane: "hybrid_new_rules",
       matchedCapabilityPacks: ["action-driving"],
@@ -597,8 +665,8 @@ function routeCreationLane(
   }
 
   if (dimension === "3d" && hasPuzzleHybrid) {
-    const isOrbital = /星轨|苗圃|光.*开花/.test(positiveText);
-    const isFloodgate = /水电站|排水闸|配电台/.test(positiveText);
+    const isOrbital = ORBITAL_RE.test(positiveText);
+    const isFloodgate = FLOODGATE_RE.test(positiveText);
     return {
       creationLane: "hybrid_new_rules",
       matchedCapabilityPacks: ["rule-puzzle-mechanics"],
@@ -706,14 +774,14 @@ function routeCreationLane(
 }
 
 function deriveCustomModuleSlug(prompt: string): string {
-  if (/推理|账册|展签|磁带|\bdeduction\b/iu.test(prompt)) return "deduction-clue-rule";
-  if (/节奏|节拍|水母|水盆|灯笼|\brhythm\b/iu.test(prompt)) return "rhythm-timing-rule";
-  if (/种子|果园|渔港|商店|订单|\b(?:shop|market|inventory)\b/iu.test(prompt)) return "inventory-order-rule";
-  if (/铁路|道岔|信号|\brailway\b/iu.test(prompt)) return "signal-dispatch-rule";
-  if (/书信|小说|列车|\bnarrative\b/iu.test(prompt)) return "branching-narrative-rule";
-  if (/天平|棋盘|\bstrategy\b/iu.test(prompt)) return "turn-board-rule";
-  if (/丝网|套印|\bscreen[- ]?print\b/iu.test(prompt)) return "layer-registration-rule";
-  if (/滑翔|\bglide\b/iu.test(prompt)) return "glider-thermal-rule";
+  if (CUSTOM_SLUG_DEDUCTION_RE.test(prompt)) return "deduction-clue-rule";
+  if (CUSTOM_SLUG_RHYTHM_RE.test(prompt)) return "rhythm-timing-rule";
+  if (CUSTOM_SLUG_SHOP_RE.test(prompt)) return "inventory-order-rule";
+  if (CUSTOM_SLUG_RAILWAY_RE.test(prompt)) return "signal-dispatch-rule";
+  if (CUSTOM_SLUG_NARRATIVE_RE.test(prompt)) return "branching-narrative-rule";
+  if (CUSTOM_SLUG_STRATEGY_RE.test(prompt)) return "turn-board-rule";
+  if (CUSTOM_SLUG_SCREENPRINT_RE.test(prompt)) return "layer-registration-rule";
+  if (CUSTOM_SLUG_GLIDE_RE.test(prompt)) return "glider-thermal-rule";
   return "custom-gameplay-rule";
 }
 
@@ -729,11 +797,7 @@ function resolveCuratedArtRecipe(params: {
     : (() => {
         // Explicit noir/night/rain cues take priority even for driving packs
         const combined = `${params.artDirectionHint ?? ""}\n${params.positiveText}`.trim();
-        if (
-          /暮光|午夜|雨夜|夜雨|剪影|霓虹|赛博|月光|月面|深夜|屋顶|\b(?:twilight|noir|midnight|nocturnal|rainy?\s*night|neon|moon)\b/iu.test(
-            combined,
-          )
-        ) {
+        if (NOIR_OVERRIDE_RE.test(combined)) {
           return ART_RECIPE_PRESETS["atmospheric-twilight-noir"];
         }
         if (params.matchedPacks.includes("tactile-object-studio")) {
@@ -749,9 +813,7 @@ function resolveCuratedArtRecipe(params: {
       })();
 
   // Honor explicit negative visual exclusions (e.g. "不要海边") without breaking ArtRecipe cohesion
-  const excludesCoastal = /不要海边|不要海岸|无海边|别用海滨|\b(?:no\s+coast(?:al)?|without\s+coast)\b/iu.test(
-    params.prompt,
-  );
+  const excludesCoastal = EXCLUDES_COASTAL_RE.test(params.prompt);
   if (excludesCoastal) {
     const overrides: ArtRecipeOverrides = {
       worldTheme: baseRecipe.family === "atmospheric-twilight-noir" ? "urban-neon" : "cartoon-circuit",
@@ -791,7 +853,7 @@ function buildStarterAssetPlan(
   title: string,
   dimension: "2d" | "3d",
 ): readonly AssetPlanItem[] {
-  const safeSlug = recipe.family.replace(/[^a-z0-9-]/g, "-");
+  const safeSlug = recipe.family.replace(SAFE_SLUG_RE, "-");
   return Object.freeze([
     {
       id: "director-mood-backdrop",
@@ -877,7 +939,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     if (explicitEngine === "phaser-2d") return "2d";
     if (explicitEngine === "three-3d") return "3d";
     if (localPilotMatch) return "3d";
-    if (TWO_D_EXPLICIT_CUE.test(positiveText) && !/\b3d\b|三维/iu.test(positiveText)) return "2d";
+    if (TWO_D_EXPLICIT_CUE.test(positiveText) && !THREE_D_EXPLICIT_RE.test(positiveText)) return "2d";
     if (THREE_D_CUE.test(positiveText)) return "3d";
     return "2d";
   })();
@@ -906,19 +968,16 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
       }
     : routeCreationLane(positiveText, classificationBrief, engineId, inferredDimension);
 
-  const artRecipe = localHarborMatch
-    ? ArtRecipeSchema.parse(localHarborMatch.preset.artRecipe)
-    : ArtRecipeSchema.parse(
-        resolveCuratedArtRecipe({
-          prompt: rawPrompt,
-          positiveText,
-          ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
-          ...(preferredFamily ? { preferredFamily } : {}),
-          matchedPacks: routing.matchedCapabilityPacks,
-        }),
-      );
-  const runtimeArtBinding = projectArtRecipeToRuntimeBinding(artRecipe);
-  const lookSpec = projectArtRecipeToLookSpec(artRecipe);
+  const rawRecipe = localHarborMatch
+    ? localHarborMatch.preset.artRecipe
+    : resolveCuratedArtRecipe({
+        prompt: rawPrompt,
+        positiveText,
+        ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
+        ...(preferredFamily ? { preferredFamily } : {}),
+        matchedPacks: routing.matchedCapabilityPacks,
+      });
+  const { artRecipe, runtimeArtBinding, lookSpec } = getOrCacheArtRecipeProjections(rawRecipe, true);
   const declaredParameters = localHarborMatch
     ? localHarborMatch.preset.declaredParameters
     : assembleDeclaredParameters(routing.matchedCapabilityPacks);
@@ -1029,18 +1088,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     declaredParameters,
   });
 
-  const deferredAsyncDoc = DeferredAsyncDocPlanSchema.parse({
-    status: "deferred_async",
-    blocksFirstPlayable: false,
-    triggerPolicy: "after_first_playable_ready",
-    plannedSections: [
-      "detailed_art_bible_and_lighting_notes",
-      "extended_progression_and_level_inventory",
-      "secondary_asset_production_queue",
-      "long_form_qa_and_device_matrix",
-    ],
-    reason: "首版仅输出结构化轻方案以立刻进入可玩构建；完整长设计文档改为首玩就绪后异步补全，绝不阻塞首玩。",
-  });
+  const deferredAsyncDoc = DEFAULT_DEFERRED_ASYNC_DOC;
 
   const customModuleBudget = CustomBehaviorModuleBudgetSchema.parse({
     requiresCustomBehaviorModule: routing.customModuleIds.length > 0,

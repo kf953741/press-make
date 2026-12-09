@@ -476,8 +476,44 @@ async function publishBuiltGameToCloud(params: {
   return committed.data;
 }
 
-function measureNonBlankPng(png: Buffer): { uniqueBuckets: number; nonBackgroundRatio: number } {
-  const { width, height, pixels, channels } = decodeStandardPngRgba(png);
+interface DecodedRgbaImage {
+  readonly width: number;
+  readonly height: number;
+  readonly pixels: Uint8Array;
+  readonly channels: number;
+}
+
+/**
+ * Captures the `#pm-game-iframe` pixel region by taking an unclipped viewport screenshot
+ * and cropping in Node. Playwright's clipped `locator.screenshot()` issues a clipped CDP
+ * `Page.captureScreenshot` that can transiently shift Chromium's OOPIF hit-test transform
+ * under mobile emulation (`isMobile: true` + safe-area insets) on Linux SwiftShader.
+ */
+async function captureIframeRgba(page: Page): Promise<DecodedRgbaImage> {
+  const rect = await page.locator("#pm-game-iframe").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height, dpr: window.devicePixelRatio || 1 };
+  });
+  const shot = await page.screenshot({ type: "png", timeout: 10_000 });
+  const decoded = decodeStandardPngRgba(shot);
+  const scale = rect.dpr;
+  const x0 = Math.max(0, Math.min(decoded.width - 1, Math.round(rect.x * scale)));
+  const y0 = Math.max(0, Math.min(decoded.height - 1, Math.round(rect.y * scale)));
+  const x1 = Math.max(x0 + 1, Math.min(decoded.width, Math.round((rect.x + rect.width) * scale)));
+  const y1 = Math.max(y0 + 1, Math.min(decoded.height, Math.round((rect.y + rect.height) * scale)));
+  const cropW = x1 - x0;
+  const cropH = y1 - y0;
+  const channels = decoded.channels;
+  const out = new Uint8Array(cropW * cropH * channels);
+  for (let y = 0; y < cropH; y += 1) {
+    const srcStart = ((y0 + y) * decoded.width + x0) * channels;
+    out.set(decoded.pixels.subarray(srcStart, srcStart + cropW * channels), y * cropW * channels);
+  }
+  return { width: cropW, height: cropH, pixels: out, channels };
+}
+
+function measureNonBlankRgba(img: DecodedRgbaImage): { uniqueBuckets: number; nonBackgroundRatio: number } {
+  const { width, height, pixels, channels } = img;
   const buckets = new Set<number>();
   const bgR = pixels[0] ?? 0;
   const bgG = pixels[1] ?? 0;
@@ -502,9 +538,7 @@ function measureNonBlankPng(png: Buffer): { uniqueBuckets: number; nonBackground
   return { uniqueBuckets: buckets.size, nonBackgroundRatio: total > 0 ? diff / total : 0 };
 }
 
-function computePngDiffRatio(pngA: Buffer, pngB: Buffer): number {
-  const a = decodeStandardPngRgba(pngA);
-  const b = decodeStandardPngRgba(pngB);
+function computeRgbaDiffRatio(a: DecodedRgbaImage, b: DecodedRgbaImage): number {
   const w = Math.min(a.width, b.width);
   const h = Math.min(a.height, b.height);
   let changed = 0;
@@ -662,6 +696,9 @@ async function getFrameElementPageCenter(
   await frame.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, size, {
     timeout: 10_000,
   });
+  // Let both the portal and cross-origin OOPIF commit a compositor frame so Chromium's
+  // OOPIF hit-test surface transform is synced before dispatching real touch events.
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const el = frame.locator(selector);
   await el.waitFor({ state: "visible", timeout: 10_000 });
   const box = await el.boundingBox();
@@ -703,17 +740,16 @@ async function waitForNonBlankIframeFirstFrame(page: Page, frame: Frame, navStar
   await frame.locator("canvas").first().waitFor({ state: "visible", timeout: 15_000 });
   let capturedMs = 0;
   await expect.poll(async () => {
-    const shot = await page.locator("#pm-game-iframe").screenshot({ type: "png", timeout: 10_000 });
+    const img = await captureIframeRgba(page);
     capturedMs = Math.round(performance.now() - navStartMs);
-    const stats = measureNonBlankPng(shot);
+    const stats = measureNonBlankRgba(img);
     return stats.uniqueBuckets >= 6 && stats.nonBackgroundRatio >= 0.03;
   }, { timeout: 15_000 }).toBe(true);
   return capturedMs;
 }
 
 async function tapStartAndMeasureFeedback(page: Page, frame: Frame, minPixelDifference: number): Promise<number> {
-  const iframe = page.locator("#pm-game-iframe");
-  const before = await iframe.screenshot({ type: "png", timeout: 10_000 });
+  const before = await captureIframeRgba(page);
   const start = await getFrameElementPageCenter(page, frame, "#btn-start");
   expect(start.rect.top).toBeGreaterThanOrEqual(0);
   expect(start.rect.bottom).toBeLessThanOrEqual(page.viewportSize()!.height);
@@ -722,9 +758,9 @@ async function tapStartAndMeasureFeedback(page: Page, frame: Frame, minPixelDiff
   await waitForGamePhase(frame, "playing");
   let capturedMs = 0;
   await expect.poll(async () => {
-    const after = await iframe.screenshot({ type: "png", timeout: 10_000 });
+    const after = await captureIframeRgba(page);
     capturedMs = Math.round(performance.now() - tapTime);
-    return computePngDiffRatio(before, after);
+    return computeRgbaDiffRatio(before, after);
   }, { timeout: 10_000 }).toBeGreaterThan(minPixelDifference);
   return capturedMs;
 }

@@ -112,7 +112,36 @@ function projectPhaserObjectBounds(
   }
   const sfX = typeof target.scrollFactorX === "number" ? target.scrollFactorX : 1;
   const sfY = typeof target.scrollFactorY === "number" ? target.scrollFactorY : 1;
-  const m = cam.matrix.matrix;
+  // Use Phaser's rendered camera matrix when clean; otherwise compute the exact
+  // Phaser Camera.preRender affine transform without mutating camera render state.
+  let m0: number;
+  let m1: number;
+  let m2: number;
+  let m3: number;
+  let m4: number;
+  let m5: number;
+  if (!cam.dirty && cam.worldView.width > 0 && cam.worldView.height > 0) {
+    const m = cam.matrix.matrix;
+    m0 = m[0]!;
+    m1 = m[1]!;
+    m2 = m[2]!;
+    m3 = m[3]!;
+    m4 = m[4]!;
+    m5 = m[5]!;
+  } else {
+    const cos = Math.cos(cam.rotation);
+    const sin = Math.sin(cam.rotation);
+    const originX = cam.width * cam.originX;
+    const originY = cam.height * cam.originY;
+    const ox = Math.floor(cam.x + originX + 0.5);
+    const oy = Math.floor(cam.y + originY + 0.5);
+    m0 = cos * cam.zoomX;
+    m1 = sin * cam.zoomX;
+    m2 = -sin * cam.zoomY;
+    m3 = cos * cam.zoomY;
+    m4 = ox - originX * m0 - originY * m2;
+    m5 = oy - originX * m1 - originY * m3;
+  }
   const corners = [
     [rect.left, rect.top],
     [rect.right, rect.top],
@@ -127,8 +156,8 @@ function projectPhaserObjectBounds(
   for (const [wx, wy] of corners) {
     const sx = wx - cam.scrollX * sfX;
     const sy = wy - cam.scrollY * sfY;
-    const px = sx * m[0] + sy * m[2] + m[4];
-    const py = sx * m[1] + sy * m[3] + m[5];
+    const px = sx * m0 + sy * m2 + m4;
+    const py = sx * m1 + sy * m3 + m5;
     if (px < minX) minX = px;
     if (py < minY) minY = py;
     if (px > maxX) maxX = px;
@@ -213,6 +242,7 @@ class BlankScene extends Phaser.Scene {
     });
     this.ready = true;
     this.onCreated?.();
+    this.renderedHeroBounds = projectPhaserObjectBounds(this, this.heroBody);
   }
 
   override update(_time: number, delta: number): void {
@@ -311,7 +341,6 @@ class BlankScene extends Phaser.Scene {
     this.tick = 0;
     this.elapsedSeconds = 0;
     this.score = 0;
-    this.renderedHeroBounds = undefined;
     if (this.heroBody) {
       this.heroBody.setPosition(this.scale.width / 2, this.scale.height / 2);
       this.heroBody.setScale(this.heroScale);
@@ -320,10 +349,11 @@ class BlankScene extends Phaser.Scene {
       this.cameras.main.setScroll(0, 0);
       this.cameras.main.setZoom(this.cameraZoom);
     }
+    this.renderedHeroBounds = projectPhaserObjectBounds(this, this.heroBody);
   }
 
   getBridgeObjects(): StageDirectEditObject[] {
-    const heroBounds = this.renderedHeroBounds;
+    const heroBounds = this.renderedHeroBounds ?? (this.ready ? projectPhaserObjectBounds(this, this.heroBody) : undefined);
     return [
       {
         sceneId: "main",

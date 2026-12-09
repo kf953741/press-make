@@ -449,6 +449,11 @@ const EN_TAIL =
 const EN_PUZZLE_BOX_RE = new RegExp(`^${EN_WRAPPER}${EN_GEAR_ACTION}${EN_PUZZLE_BOX_GOAL}${EN_TAIL}`, "iu");
 const EN_BRASS_CLOCK_RE = new RegExp(`^${EN_WRAPPER}${EN_GEAR_ACTION}${EN_BRASS_CLOCK_GOAL}${EN_TAIL}`, "iu");
 
+const ZH_CLOCK_GOAL_NOUN_PREFILTER_RE = /座钟|钟表|发条钟|机械钟|台钟/;
+const EN_CLOCKWORK_GEAR_PREFILTER_RE = /gear/i;
+const EN_CLOCKWORK_BOX_PREFILTER_RE = /box/i;
+const EN_CLOCKWORK_CLOCK_PREFILTER_RE = /clock/i;
+
 function normalizeBriefWhitespace(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
@@ -475,6 +480,19 @@ export function matchLocalRulePuzzleGrammar(
     return null;
   }
 
+  // Fast mathematically-necessary literal prefilter: every valid match requires
+  // ("齿轮" followed by "盒" or a clock noun) for ZH or ("gear" + ("box"|"clock")) for EN.
+  const zhGearIdx = trimmed.indexOf("齿轮");
+  const afterZhGear = zhGearIdx >= 0 ? trimmed.slice(zhGearIdx + 2) : "";
+  const hasZhBox = afterZhGear.includes("盒");
+  const hasZhClock = afterZhGear.length > 0 && ZH_CLOCK_GOAL_NOUN_PREFILTER_RE.test(afterZhGear);
+  const hasEnGear = EN_CLOCKWORK_GEAR_PREFILTER_RE.test(trimmed);
+  const hasEnBox = hasEnGear && EN_CLOCKWORK_BOX_PREFILTER_RE.test(trimmed);
+  const hasEnClock = hasEnGear && EN_CLOCKWORK_CLOCK_PREFILTER_RE.test(trimmed);
+  if (!hasZhBox && !hasZhClock && !hasEnBox && !hasEnClock) {
+    return null;
+  }
+
   const hint = input.artDirectionHint?.trim();
   if (hint && !SUPPORTED_ART_HINT_RE.test(hint)) {
     return null;
@@ -490,12 +508,6 @@ export function matchLocalRulePuzzleGrammar(
     return null;
   }
 
-  // Reject any explicit template adaptation before matching local pilot presets.
-  const startDecision = resolvePromptStart(strippedBrief);
-  if (startDecision.skeletonId !== "blank") {
-    return null;
-  }
-
   // Defense-in-depth rejection checks (grammar also rejects unconsumed text).
   if (
     FORBIDDEN_NEGATION_RE.test(strippedBrief) ||
@@ -505,44 +517,33 @@ export function matchLocalRulePuzzleGrammar(
     return null;
   }
 
-  if (ZH_PUZZLE_BOX_RE.test(strippedBrief)) {
-    return {
-      preset: LOCAL_RULE_PUZZLE_PRESETS["puzzle-box"],
-      language: "zh",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
-    };
-  }
-  if (ZH_BRASS_CLOCK_RE.test(strippedBrief)) {
-    return {
-      preset: LOCAL_RULE_PUZZLE_PRESETS["brass-clock"],
-      language: "zh",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
-    };
-  }
-  if (EN_PUZZLE_BOX_RE.test(strippedBrief)) {
-    return {
-      preset: LOCAL_RULE_PUZZLE_PRESETS["puzzle-box"],
-      language: "en",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
-    };
-  }
-  if (EN_BRASS_CLOCK_RE.test(strippedBrief)) {
-    return {
-      preset: LOCAL_RULE_PUZZLE_PRESETS["brass-clock"],
-      language: "en",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
-    };
+  let matched: { readonly preset: LocalRulePuzzlePresetSpec; readonly language: "zh" | "en" } | null = null;
+  if (hasZhBox && ZH_PUZZLE_BOX_RE.test(strippedBrief)) {
+    matched = { preset: LOCAL_RULE_PUZZLE_PRESETS["puzzle-box"], language: "zh" };
+  } else if (hasZhClock && ZH_BRASS_CLOCK_RE.test(strippedBrief)) {
+    matched = { preset: LOCAL_RULE_PUZZLE_PRESETS["brass-clock"], language: "zh" };
+  } else if (hasEnBox && EN_PUZZLE_BOX_RE.test(strippedBrief)) {
+    matched = { preset: LOCAL_RULE_PUZZLE_PRESETS["puzzle-box"], language: "en" };
+  } else if (hasEnClock && EN_BRASS_CLOCK_RE.test(strippedBrief)) {
+    matched = { preset: LOCAL_RULE_PUZZLE_PRESETS["brass-clock"], language: "en" };
   }
 
-  return null;
+  if (!matched) {
+    return null;
+  }
+
+  // Reject any explicit template adaptation before approving local pilot presets.
+  if (resolvePromptStart(strippedBrief).skeletonId !== "blank") {
+    return null;
+  }
+
+  return {
+    preset: matched.preset,
+    language: matched.language,
+    strippedBrief,
+    rawPrompt,
+    explicitArtRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
+  };
 }
 
 /**

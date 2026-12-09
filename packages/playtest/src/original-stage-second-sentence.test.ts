@@ -1190,7 +1190,10 @@ async function createWorkbenchHostHarness(
           const api = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__;
           const st = api.getState();
           const proj = api.getLastProjection();
-          return st.bridgeMode === "connected" && Boolean(proj && proj.objects.length > 0 && proj.tick >= 0);
+          return (
+            st.bridgeMode === "connected" &&
+            Boolean(proj && proj.objects.length > 0 && proj.tick >= 0 && proj.objects.some((o) => Boolean(o.screenBounds)))
+          );
         }, undefined, { timeout: 15_000 });
       } catch (err) {
         const debugState = await page.evaluate(() => {
@@ -2102,6 +2105,22 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         (window as unknown as { __PRESSMAKE__?: { reset?: () => void } }).__PRESSMAKE__?.reset?.();
       });
       recordNeg("restart_tick_regression", await harness.submitComposerExpectNoLocalWrite("改成金色"));
+
+      // After reset(), wait for at least one rendered frame and a fresh post-reset Workbench projection
+      // carrying hero screenBounds before the next real point-click (important under slow SwiftShader).
+      await harness.getStageFrame().evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+      );
+      const postResetSnap = await harness.readGameSnap();
+      await harness.page.waitForFunction(
+        ({ entityId, minTick }) => {
+          const proj = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection();
+          const obj = proj?.objects.find((o) => o.objectId === entityId);
+          return Boolean(proj && proj.tick >= minTick && obj?.screenBounds);
+        },
+        { entityId: params.heroEntityId, minTick: postResetSnap.tick },
+        { timeout: 10_000 },
+      );
 
       // A mismatched Host ACK increments the diagnostic and cannot show a live success.
       const diagBeforeAckFault = await harness.getDiagnostics();

@@ -6,19 +6,18 @@ description: Three.js ArtRecipe, RuntimeSession, offline assets, live edits and 
 # Three.js 3D Creator
 
 ## 0. 60-Second Live-Growth Cadence
-Make `src/main.ts` playable in ~60s. Start with lit ground, camera, hero and HUD, then wire action, score/HP and reset. Adopt `.glb`/textures via `waitSeconds: 0` → `resume_media`, add VFX/audio and playtest. See `references/live-growth-workflow.md`.
+Make `src/main.ts` playable in ~60s: lit ground, camera, hero, HUD → action, score/HP, reset → `.glb`/textures (`waitSeconds: 0` → `resume_media`), VFX/audio, playtest. Ref: `references/live-growth-workflow.md`.
 
 ## 1. Imports (offline only)
 Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/reactive-water`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
 
 ## 2. ArtRecipe, Capabilities & RuntimeSession
-- **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`. Preserve the scaffold's static recipe import and keep gameplay original and offline.
-- **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`. Use `/craft` for materials, sky, camera and event audio.
-
-Load the declared document and behavior modules into `RuntimeSession`. Step at 60 Hz, interpolate with `present`, and include the project epoch and expected document revision in `applyEditCommand`. See the clockwork example in `references/three-runtime-api.md`.
+- **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`. Keep static recipe import; stay original and offline.
+- **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`; `/craft` for materials, sky, camera, event audio.
+- Load document + behavior modules into `RuntimeSession` (60 Hz step, `present` interpolation); pass project epoch + expected document revision in `applyEditCommand` (`references/three-runtime-api.md`).
 
 ## 3. LookSpec, `onFixedStep` / `onReset` & Schemas
-Pass `lookSpec` and scaffolded `artRecipe` (`./art-recipe.json`) to `createOriginalThreeGame` for its accessible HUD, camera and audio. Simulate in `onFixedStep(ctx, dt)`, reset in `onReset(ctx, seed)` and render in `onFrame(ctx, dt)`.
+Pass `lookSpec` + scaffolded `artRecipe` (`./art-recipe.json`) to `createOriginalThreeGame` (HUD, camera, audio); simulate in `onFixedStep(ctx, dt)`, reset in `onReset(ctx, seed)`, render in `onFrame(ctx, dt)`.
 
 ```ts
 import { BoxGeometry, Group, Mesh, type AnimationClip } from "three";
@@ -44,15 +43,15 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 }
 ```
 
-Mount `createStageDirectEditBridge` with the runtime's `getProjectionObjects`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`, and `onLiveObjectPatch: (id, patch, meta) => game.applyObjectPatch(id, patch, meta)`. Use stable unique IDs and `object3d` to project through the active camera. Publish live color and visual scale only for actual material and transform setters. Expose `tuningKeys: ["moveSpeed"]` only when `onFixedStep` consumes that value, and wire `getTuning` and `onLiveTuningPatch` to the game handle. Return applied values from the runtime and replay the editable document after scene initialization.
+Mount `createStageDirectEditBridge` with `getProjectionObjects`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`, and `onLiveObjectPatch: (id, patch, meta) => game.applyObjectPatch(id, patch, meta)`. Use stable unique IDs, `aliases`, and `object3d` to project/pick through the active camera. Declare live color/visual scale only for real material/transform setters; expose `tuningKeys: ["moveSpeed"]` only when `onFixedStep` reads it (`getTuning`/`onLiveTuningPatch`). Return runtime applied values/ACKs and replay persisted editable document after scene init.
 
-`src/config.json` (`category`: `feel|difficulty|presentation|accessibility`; values align to `min+k*step`, 1:1 keys):
+`src/config.json` (`feel|difficulty|presentation|accessibility`, `min+k*step`, 1:1 keys):
 ```json
 {"schemaVersion":1,"playtestMode":"generic-interactive","specs":[{"key":"moveSpeed","label":"Speed","type":"number","min":2,"max":12,"step":0.5,"defaultValue":6,"category":"feel"},{"key":"reducedMotion","label":"Reduced Motion","type":"boolean","defaultValue":false,"category":"accessibility"}],"values":{"moveSpeed":6,"reducedMotion":false}}
 ```
-`design-constraints.json` (`lockedRules`: `[{id,statement,lockedAtRevision,category}]`, `category` in `feel|rule|visual|audio|camera|accessibility`, never strings):
+`design-constraints.json` (`lockedRules`: `[{id,statement,lockedAtRevision,category}]`, `feel|rule|visual|audio|camera|accessibility`):
 ```json
-{"schemaVersion":1,"gameTitle":"My 3D","engineId":"three-3d","coreFantasy":"3D arena.","coreLoop":"Move, clash, score.","keyChoices":["Risk vs position"],"lockedRules":[],"visualDirection":{"palette":["#f59e0b","#38bdf8"],"camera":"Third-person","readabilityHierarchy":["Hero","Arena"],"uiSafeZones":"Clear center.","referenceAssetHashes":[]},"audioDirection":{"mood":"Playful","eventCues":["hit"]},"accessibility":{"reducedMotionDefault":false,"reducedFlashDefault":false}}
+{"schemaVersion":1,"gameTitle":"My 3D","engineId":"three-3d","coreFantasy":"3D arena.","coreLoop":"Move, clash, score.","keyChoices":["Risk vs position"],"lockedRules":[],"visualDirection":{"palette":["#f59e0b","#38bdf8"],"camera":"Third-person","readabilityHierarchy":["Hero","Arena"],"uiSafeZones":"Clear center."},"audioDirection":{"mood":"Playful","eventCues":["hit"]},"accessibility":{"reducedMotionDefault":false,"reducedFlashDefault":false}}
 ```
 `src/assets.manifest.json`:
 ```json
@@ -60,13 +59,13 @@ Mount `createStageDirectEditBridge` with the runtime's `getProjectionObjects`, `
 ```
 
 ## 4. Assets, Batching, Clean Cover & Verification
-- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"` → A-pose + local 22-joint/10-clip rig) → `resume_media` → `process_3d_actor` (`autoRig: true`).
-- Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
-- **3D Audio** — Generate BGM/SFX via `pressmake_audio` + `resume_media` into `assets/audio/`. Wire `createThreeAudioBridge` and telemetry. For starter cue fallback, set `starterAudio: true` when supplying `audioTelemetry`, declare `configuredAudioTracks` and call `ctx.triggerAudioEvent` on gameplay. See `references/combat-and-telemetry.md`.
-- **Skill / Combat GPU VFX (3-Tier Workflow)**: Always use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` (or `/vfx-presets`) instead of hand-coded particle spheres.
-  1. *Tier 1 — Standard hits/spells*: Reuse the 26 built-in presets + 10 one-click palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` default for sunlit scenes; `"dark"` for night/noir/space).
-  2. *Tier 2 — Signature genre ultimates* (wuxia ink, sakura cyclone, sci-fi plasma, racing boost, anime bursts): Call `pressmake_asset` (`action: "create_vfx_recipe"`) to sanitize & save `src/vfx/<slug>.vfx.json` (prefer `basePreset` remix with custom `palette`/`scale`/appended layers, or compact multi-layer original with `paths` + `ribbon`/`mesh`/`particles`), statically import (`import slashVfx from "./vfx/<slug>.vfx.json"`), and register via `vfx.registerRecipe(slashVfx)` before `vfx.spawn("<slug>", ...)`. See `references/custom-vfx-authoring.md`.
-  3. *Tier 3 — Determinism & contrast hygiene*: Step deterministically via `vfx.update(ctx.tick / 60)`, call `vfx.reset()` in `onReset`, never ship unmasked white `plane` meshes or clipped white cores in daylight.
+- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"` → A-pose + 22-joint/10-clip rig) → `resume_media` → `process_3d_actor` (`autoRig: true`).
+- Batch static props via `mergeStaticProps` (`/scene-dressing`, avoids `PRIMITIVE_DRESSING_SPAM`); use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
+- **3D Audio**: `pressmake_audio` + `resume_media` → `assets/audio/`, wire `createThreeAudioBridge` + telemetry; starter fallback needs `starterAudio: true`, `configuredAudioTracks`, `ctx.triggerAudioEvent` (`references/combat-and-telemetry.md`).
+- **GPU VFX (3-Tier)**: Use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`@pressmake/three-runtime` or `/vfx-presets`):
+  1. *Tier 1*: 26 presets + 10 palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` / `"dark"`).
+  2. *Tier 2*: `pressmake_asset` (`action: "create_vfx_recipe"`) → `src/vfx/<slug>.vfx.json` (`basePreset` remix or `paths` + `ribbon`/`mesh`/`particles`), static import, `vfx.registerRecipe(...)` before `vfx.spawn(...)` (`references/custom-vfx-authoring.md`).
+  3. *Tier 3*: Step `vfx.update(ctx.tick / 60)`, reset `vfx.reset()` in `onReset`, avoid unmasked white `plane` meshes in daylight.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";

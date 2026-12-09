@@ -45,6 +45,10 @@ describe("Phase 2B three-lane matrix x FastFirstPlayableDirector offline baselin
 
     const offlineReports: Array<Record<string, unknown>> = [];
 
+    // Warm up once before measuring steady-state routing latency to avoid V8 JIT cold-start jitter on CI
+    // (mirrors fast-first-playable-director.test.ts).
+    planFastFirstPlayable({ prompt: matrix.cases[0]!.prompt });
+
     for (const item of matrix.cases) {
       const plan = planFastFirstPlayable({ prompt: item.prompt });
 

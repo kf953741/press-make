@@ -566,6 +566,11 @@ export interface LocalPlayablePilotPlanEligibilityView extends LocalRulePuzzlePl
   readonly capabilityModules: readonly string[];
 }
 
+const EN_HARBOR_BUOY_PREFILTER_RE = /buoy/i;
+const EN_HARBOR_DOCK_PREFILTER_RE = /dock/i;
+const HARBOR_STYLE_DIRECTIVE_RE = /(?:画风|风格)\s*[：:]/u;
+const LINE_BREAK_RE = /[\r\n]/;
+
 function normalizeWhitespace(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
@@ -595,6 +600,14 @@ export function matchLocalHarborPostGrammar(
     return null;
   }
 
+  // Fast mathematically-necessary literal prefilter: every valid match requires
+  // ("浮标" + "码头") for ZH or ("buoy" + "dock") for EN.
+  const hasZhCue = trimmed.includes("浮标") && trimmed.includes("码头");
+  const hasEnCue = EN_HARBOR_BUOY_PREFILTER_RE.test(trimmed) && EN_HARBOR_DOCK_PREFILTER_RE.test(trimmed);
+  if (!hasZhCue && !hasEnCue) {
+    return null;
+  }
+
   const hint = input.artDirectionHint?.trim();
   if (hint && !HARBOR_SUPPORTED_ART_HINT_RE.test(hint)) {
     return null;
@@ -605,7 +618,7 @@ export function matchLocalHarborPostGrammar(
     return null;
   }
   const rawBrief = preference ? preference.brief : trimmed;
-  if (/[\r\n]/.test(rawBrief)) {
+  if (LINE_BREAK_RE.test(rawBrief)) {
     return null;
   }
   const strippedBrief = normalizeWhitespace(rawBrief);
@@ -613,12 +626,8 @@ export function matchLocalHarborPostGrammar(
     return null;
   }
 
-  // Reject stacked/unparsed style directives and explicit template remixes before matching.
-  if (/(?:画风|风格)\s*[：:]/u.test(strippedBrief)) {
-    return null;
-  }
-  const startDecision = resolvePromptStart(strippedBrief);
-  if (startDecision.skeletonId !== "blank") {
+  // Reject stacked/unparsed style directives before matching.
+  if (HARBOR_STYLE_DIRECTIVE_RE.test(strippedBrief)) {
     return null;
   }
 
@@ -630,27 +639,28 @@ export function matchLocalHarborPostGrammar(
     return null;
   }
 
-  if (ZH_HARBOR_POST_RE.test(strippedBrief)) {
-    return {
-      skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
-      preset: LOCAL_HARBOR_POST_PRESET,
-      language: "zh",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_HARBOR_POST_ART_RECIPE_FAMILY,
-    };
+  const language: "zh" | "en" | null = hasZhCue && ZH_HARBOR_POST_RE.test(strippedBrief)
+    ? "zh"
+    : hasEnCue && EN_HARBOR_POST_RE.test(strippedBrief)
+      ? "en"
+      : null;
+  if (!language) {
+    return null;
   }
-  if (EN_HARBOR_POST_RE.test(strippedBrief)) {
-    return {
-      skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
-      preset: LOCAL_HARBOR_POST_PRESET,
-      language: "en",
-      strippedBrief,
-      rawPrompt,
-      explicitArtRecipeFamily: LOCAL_HARBOR_POST_ART_RECIPE_FAMILY,
-    };
+
+  // Reject explicit template remixes before approving the local pilot preset.
+  if (resolvePromptStart(strippedBrief).skeletonId !== "blank") {
+    return null;
   }
-  return null;
+
+  return {
+    skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+    preset: LOCAL_HARBOR_POST_PRESET,
+    language,
+    strippedBrief,
+    rawPrompt,
+    explicitArtRecipeFamily: LOCAL_HARBOR_POST_ART_RECIPE_FAMILY,
+  };
 }
 
 /**
@@ -660,7 +670,7 @@ export function matchLocalPlayablePilotGrammar(
   input: LocalRulePuzzleGrammarInput,
 ): LocalPlayablePilotGrammarMatch | null {
   let match: LocalPlayablePilotGrammarMatch | null = null;
-  for (const entry of Object.values(HOST_PILOT_REGISTRY)) {
+  for (const entry of HOST_PILOT_REGISTRY_ENTRIES) {
     const candidate = entry.matchGrammar(input);
     if (!candidate) continue;
     if (match) return null;
@@ -792,6 +802,10 @@ const HOST_PILOT_REGISTRY: Readonly<Record<LocalPlayablePilotSkeletonId, HostPil
       },
     }),
   });
+
+const HOST_PILOT_REGISTRY_ENTRIES: readonly HostPilotRegistryEntry[] = Object.freeze(
+  Object.values(HOST_PILOT_REGISTRY),
+);
 
 function escapeHtml(value: string): string {
   return value
