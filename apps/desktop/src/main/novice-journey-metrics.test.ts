@@ -461,4 +461,236 @@ describe("novice-journey-metrics", () => {
     expect(formatNoviceJourneyMarkdown(incomplete)).toContain("bad \\| timing &lt;script&gt;");
     expect(formatNoviceJourneyMarkdown(incomplete)).toContain("reopen failed");
   });
+
+  it("keeps default Clockwork reports free of harbor fields and supports opt-in --novice-harbor bucket with relative first-frame and zero-call gates", () => {
+    const hwBackend = buildRenderBackendInfo({
+      backend: "webgl2",
+      renderer: "ANGLE (Apple, Apple M3 Max, OpenGL 4.1)",
+      vendor: "Apple",
+    });
+    const env = {
+      platform: "darwin",
+      arch: "arm64",
+      cpuModel: "Apple M3 Max",
+      cpuCount: 16,
+      electronVersion: "45.5.0",
+      nodeVersion: "22.20.0",
+      appVersion: "0.1.0",
+      mode: "packaged" as const,
+      executablePath: "/Applications/Press Make.app/Contents/MacOS/Press Make",
+    };
+
+    const makeHarborJourney = (): JourneyPresetVerification => {
+      const digest = "c".repeat(64);
+      return {
+        presetId: "harbor-delivery",
+        skeletonId: "harbor-post-pilot",
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        projectId: "proj-harbor",
+        projectSessionId: "sess-harbor-1",
+        workspaceDir: "/tmp/pm-harbor",
+        v1Revision: 1,
+        ledgerRevisionCount: 1,
+        v1ArtifactDigestHex: digest,
+        seed: 42,
+        sceneId: "main",
+        bridgeMode: "connected",
+        frameReady: true,
+        dualViewportMandatoryGatesPassed: true,
+        playStartVerified: true,
+        gearInputChangedState: true,
+        buoysPassedVerified: true,
+        deliveryVerified: true,
+        pointEdits: [
+          {
+            kind: "color",
+            prompt: "把这个改成蓝色",
+            targetEntityId: "boat-hull",
+            expectedValue: "#3b82f6",
+            observedValue: "#3b82f6",
+            operationId: "op-harbor-color-1",
+            documentRevision: 1,
+            hostAckConfirmed: true,
+            pixelDeltaVerified: true,
+            siblingUntouched: true,
+            visibleFeedbackVerified: true,
+            latencyMs: 26.2,
+          },
+          {
+            kind: "camera_distance",
+            prompt: "把镜头拉远一点",
+            targetEntityId: "main-camera",
+            expectedValue: 11,
+            observedValue: 11,
+            operationId: "op-harbor-cam-2",
+            documentRevision: 2,
+            hostAckConfirmed: true,
+            pixelDeltaVerified: true,
+            siblingUntouched: true,
+            visibleFeedbackVerified: true,
+            latencyMs: 22.8,
+          },
+        ],
+        undoVerified: true,
+        redoVerified: true,
+        inGameRestartVerified: true,
+        staleSelectionRejected: true,
+        postSwitchLateAckRejected: true,
+        reopenVerification: {
+          relaunchedProcess: true,
+          reopenedFromRecentProjects: true,
+          previousProjectSessionId: "sess-harbor-1",
+          reopenedProjectSessionId: "sess-harbor-2",
+          newSessionIdConfirmed: true,
+          previousV1DigestHex: digest,
+          reopenedV1DigestHex: digest,
+          sameV1Digest: true,
+          ledgerRevisionCount: 1,
+          draftReplayedAllAcked: true,
+          activeRuntimeRevision: 4,
+          lastStageAckRevision: 4,
+          documentRevision: 4,
+          editedPropsPreserved: true,
+          renderedPixelsVerified: true,
+          stillPlayableAfterReopen: true,
+        },
+        zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0, passed: true },
+        passed: true,
+        failures: [],
+      };
+    };
+
+    const makeHarborCreateSamples = (count: number, opts?: { planningMs?: number; firstFrameMs?: number }): CreateFlowSampleRecord[] =>
+      Array.from({ length: count }, (_, i) => ({
+        sampleIndex: i + 1,
+        presetId: "harbor-delivery" as const,
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        ok: true,
+        submitToPlanningMs: (opts?.planningMs ?? 6) + (i % 4),
+        submitToHostSealedV1Ms: 2900 + i * 10,
+        submitToFirstFrameMs: (opts?.firstFrameMs ?? 3500) + i * 10,
+        submitToFirstEffectiveInputMs: 3800 + i * 10,
+        renderBackend: hwBackend,
+      }));
+
+    const makeHarborWarmSamples = (count: number, baseMs = 24): WarmEditSampleRecord[] =>
+      Array.from({ length: count }, (_, i) => ({
+        sampleIndex: i + 1,
+        prompt: "把这个改成蓝色",
+        entityId: "boat-hull",
+        ok: true,
+        submitToHostAckMs: baseMs + (i % 8),
+        documentRevision: i + 1,
+        operationId: `op-harbor-${i + 1}`,
+        renderBackend: hwBackend,
+      }));
+
+    // 1. Default Clockwork-only report MUST NOT include harbor bucket or harbor gates
+    const clockworkOnly = buildNoviceJourneyReport({
+      generatedAt: "2026-12-09T02:00:00.000Z",
+      environment: env,
+      osFileCacheState: "warm",
+      renderBackend: hwBackend,
+      startupSamples: makeStartupSamples(Array.from({ length: 10 }, (_, i) => 900 + i * 10)),
+      createSamples: makeCreateSamples(10, { firstFrameMs: 3200 }),
+      warmEditSamples: makeWarmEditSamples(30, 20),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+    });
+    expect(clockworkOnly.ok).toBe(true);
+    expect(clockworkOnly.harbor).toBeUndefined();
+    expect(clockworkOnly.gates.some((g) => g.id.includes("harbor"))).toBe(false);
+    expect(formatNoviceJourneyMarkdown(clockworkOnly)).not.toContain("Harbor Post Pilot Bucket");
+    const unrequestedHarbor = buildNoviceJourneyReport({
+      generatedAt: clockworkOnly.generatedAt,
+      environment: env,
+      osFileCacheState: "warm",
+      renderBackend: hwBackend,
+      startupSamples: makeStartupSamples(Array.from({ length: 10 }, (_, i) => 900 + i * 10)),
+      createSamples: makeCreateSamples(10, { firstFrameMs: 3200 }),
+      warmEditSamples: makeWarmEditSamples(30, 20),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+      harborJourneyError: "Harbor was not selected",
+      harborCreateSamples: makeHarborCreateSamples(10, { firstFrameMs: 3600 }),
+    });
+    expect(unrequestedHarbor).toEqual(clockworkOnly);
+
+    // 2. Opt-in --novice-harbor passing report (Clockwork p95 = 3290ms -> allowed harbor <= 1.25*3290 + 1000 = 5112.5ms)
+    const withHarbor = buildNoviceJourneyReport({
+      generatedAt: "2026-12-09T02:10:00.000Z",
+      environment: env,
+      osFileCacheState: "warm",
+      renderBackend: hwBackend,
+      startupSamples: makeStartupSamples(Array.from({ length: 10 }, (_, i) => 900 + i * 10)),
+      createSamples: makeCreateSamples(10, { firstFrameMs: 3200 }),
+      warmEditSamples: makeWarmEditSamples(30, 20),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+      includeHarbor: true,
+      harborCreateSamples: makeHarborCreateSamples(10, { firstFrameMs: 3600 }),
+      harborWarmEditSamples: makeHarborWarmSamples(30, 22),
+      harborJourneyVerification: makeHarborJourney(),
+      harborZeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+    });
+    expect(withHarbor.ok).toBe(true);
+    expect(withHarbor.harbor).toBeDefined();
+    expect(withHarbor.harbor!.relativeFirstFrameComparison).toHaveLength(1);
+    expect(withHarbor.harbor!.relativeFirstFrameComparison[0]).toMatchObject({
+      metric: "harbor_first_frame_vs_clockwork_p95",
+      rendering: "hardware",
+      passed: true,
+    });
+    expect(withHarbor.gates.find((g) => g.id === "e2e_harbor_preset")?.status).toBe("pass");
+    expect(withHarbor.gates.find((g) => g.id === "harbor_first_frame_vs_clockwork")?.status).toBe("pass");
+    expect(withHarbor.gates.find((g) => g.id === "harbor_warm_point_edit_ack_p95")?.status).toBe("pass");
+
+    const harborMd = formatNoviceJourneyMarkdown(withHarbor);
+    expect(harborMd).toContain("## Harbor Post Pilot Bucket (`--novice-harbor`)");
+    expect(harborMd).toContain("`harbor-delivery`");
+    expect(harborMd).toContain("camera_distance");
+    expect(harborMd).toContain("buoysPassed=true, delivered=true");
+
+    // 3. Failing opt-in Harbor bucket (first-frame > 1.25x + 1000ms, warm edit p95 > 100ms, missing reopen, side call, failed sample)
+    const failingHarbor = buildNoviceJourneyReport({
+      generatedAt: "2026-12-09T02:20:00.000Z",
+      environment: env,
+      osFileCacheState: "warm",
+      renderBackend: hwBackend,
+      startupSamples: makeStartupSamples(Array.from({ length: 10 }, (_, i) => 900 + i * 10)),
+      createSamples: makeCreateSamples(10, { firstFrameMs: 3200 }),
+      warmEditSamples: makeWarmEditSamples(30, 20),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+      includeHarbor: true,
+      harborCreateSamples: [
+        ...makeHarborCreateSamples(9, { planningMs: 29, firstFrameMs: 5600 }),
+        {
+          sampleIndex: 10,
+          presetId: "harbor-delivery",
+          prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+          ok: false,
+          submitToPlanningMs: null,
+          submitToHostSealedV1Ms: null,
+          submitToFirstFrameMs: null,
+          submitToFirstEffectiveInputMs: null,
+          error: "harbor timeout",
+        },
+      ],
+      harborWarmEditSamples: makeHarborWarmSamples(30, 112),
+      harborJourneyVerification: { ...makeHarborJourney(), reopenVerification: null },
+      harborZeroCallAudit: { builds: 0, agentCalls: 1, remoteMediaCalls: 0, modelCalls: 0 },
+    });
+    expect(failingHarbor.ok).toBe(false);
+    expect(failingHarbor.gates.find((g) => g.id === "e2e_harbor_preset")?.status).toBe("fail");
+    expect(failingHarbor.gates.find((g) => g.id === "harbor_zero_failed_samples")?.status).toBe("fail");
+    expect(failingHarbor.gates.find((g) => g.id === "harbor_zero_local_edit_side_calls")?.status).toBe("fail");
+    expect(failingHarbor.gates.find((g) => g.id === "harbor_planning_p95")?.status).toBe("fail");
+    expect(failingHarbor.gates.find((g) => g.id === "harbor_warm_point_edit_ack_p95")?.status).toBe("fail");
+    expect(failingHarbor.gates.find((g) => g.id === "harbor_first_frame_vs_clockwork")?.status).toBe("fail");
+  });
 });

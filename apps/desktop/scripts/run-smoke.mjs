@@ -32,7 +32,8 @@ const execIdx = args.indexOf("--executable");
 const explicitExec = execIdx >= 0 && args[execIdx + 1] ? path.resolve(args[execIdx + 1]) : null;
 const isGpuProbe = args.includes("--gpu-probe");
 const forceCanvas2d = args.includes("--force-canvas2d");
-const isNoviceJourney = args.includes("--novice-journey");
+const isNoviceHarbor = args.includes("--novice-harbor");
+const isNoviceJourney = args.includes("--novice-journey") || isNoviceHarbor;
 // Keep headroom for the full 3D playtest and both shared-verification viewports
 // on Windows CI's software renderer. The standalone GPU probe keeps its budget.
 const timeoutMs = process.platform === "win32" && mode === "packaged" && !isGpuProbe ? 300_000 : 180_000;
@@ -256,6 +257,7 @@ async function runNoviceJourneySuite() {
 
   const startupSamples = [];
   const createSamples = [];
+  const harborCreateSamples = [];
   const allOutboundAttempts = [];
   let primaryRenderBackend = buildRenderBackendInfo({ backend: "unknown" });
   let electronVersion = "unknown";
@@ -263,7 +265,7 @@ async function runNoviceJourneySuite() {
   let appVersion;
 
   console.log(
-    `Running Press Make Novice Journey (${mode}): ${command} [startupSamples=${startupSamplesRequested}, createSamples=${createSamplesRequested}, warmEdits=${warmEditSamplesRequested}]`,
+    `Running Press Make Novice Journey (${mode}${isNoviceHarbor ? " + harbor" : ""}): ${command} [startupSamples=${startupSamplesRequested}, createSamples=${createSamplesRequested}, warmEdits=${warmEditSamplesRequested}]`,
   );
 
   // Stage 1: Startup Timing (normal visible window, clean temp profile, NO smoke hidden/mute/force-render flags)
@@ -337,11 +339,18 @@ async function runNoviceJourneySuite() {
   let warmEditSamples = [];
   let zeroCallAudit = { builds: null, agentCalls: null, remoteMediaCalls: null, modelCalls: null };
   let stage2CreateSamples = [];
+  let harborJourneyVerification = null;
+  let harborWarmEditSamples = [];
+  let harborZeroCallAudit = null;
+  let stage2HarborCreateSamples = [];
+  let harborJourneyError;
   let journeyError;
 
   try {
     await prepareIsolatedHome(journeyHomeDir, bundles);
-    console.log("  [journey 1/2] Launching isolated Electron process for full puzzle-box + brass-clock journey + warm edits...");
+    console.log(
+      `  [journey 1/2] Launching isolated Electron process for full puzzle-box + brass-clock${isNoviceHarbor ? " + harbor-delivery" : ""} journey + warm edits...`,
+    );
     const journeyEnv = buildIsolatedZeroCredEnv({
       homeDir: journeyHomeDir,
       userDataDir: journeyUserDataDir,
@@ -352,13 +361,14 @@ async function runNoviceJourneySuite() {
         PRESSMAKE_NOVICE_JOURNEY_PHASE: "journey",
         PRESSMAKE_NOVICE_STATE_PATH: journeyStatePath,
         PRESSMAKE_NOVICE_WARM_EDIT_SAMPLES: String(warmEditSamplesRequested),
+        ...(isNoviceHarbor ? { PRESSMAKE_NOVICE_INCLUDE_HARBOR: "1" } : {}),
       },
     });
     const journeyRes = await spawnElectronProcess({
       command,
       spawnArgs,
       env: journeyEnv,
-      stepTimeoutMs: Math.max(timeoutMs, 360_000),
+      stepTimeoutMs: Math.max(timeoutMs, isNoviceHarbor ? 540_000 : 360_000),
     });
     if (!existsSync(journeyOutPath)) {
       throw new Error(`Journey phase exited with code ${journeyRes.exitCode} without writing ${journeyOutPath}`);
@@ -373,6 +383,13 @@ async function runNoviceJourneySuite() {
     if (Array.isArray(journeyJson.createSamples)) stage2CreateSamples = journeyJson.createSamples;
     if (Array.isArray(journeyJson.warmEditSamples)) warmEditSamples = journeyJson.warmEditSamples;
     if (journeyJson.zeroCallAudit) zeroCallAudit = journeyJson.zeroCallAudit;
+    if (isNoviceHarbor) {
+      if (journeyJson.harborJourneyVerification) harborJourneyVerification = journeyJson.harborJourneyVerification;
+      if (typeof journeyJson.harborJourneyError === "string") harborJourneyError = journeyJson.harborJourneyError;
+      if (Array.isArray(journeyJson.harborCreateSamples)) stage2HarborCreateSamples = journeyJson.harborCreateSamples;
+      if (Array.isArray(journeyJson.harborWarmEditSamples)) harborWarmEditSamples = journeyJson.harborWarmEditSamples;
+      if (journeyJson.harborZeroCallAudit) harborZeroCallAudit = journeyJson.harborZeroCallAudit;
+    }
     if (journeyRes.exitCode !== 0 || journeyJson.ok !== true) {
       throw new Error(`Journey phase failed: ${journeyJson.error || JSON.stringify(journeyVerifications.map((j) => ({ preset: j.presetId, failures: j.failures })))}`);
     }
@@ -404,6 +421,7 @@ async function runNoviceJourneySuite() {
     }
     const reopenJson = JSON.parse(await readFile(reopenOutPath, "utf8"));
     if (Array.isArray(reopenJson.outboundAttempts)) allOutboundAttempts.push(...reopenJson.outboundAttempts);
+    if (isNoviceHarbor && typeof reopenJson.harborReopenError === "string") harborJourneyError = reopenJson.harborReopenError;
     if (reopenRes.exitCode !== 0 || reopenJson.ok !== true) {
       throw new Error(`Reopen phase failed: ${reopenJson.error || "unknown reopen failure"}`);
     }
@@ -432,8 +450,33 @@ async function runNoviceJourneySuite() {
         passed: j.passed && failures.length === 0,
       };
     });
+
+    if (isNoviceHarbor && harborJourneyVerification) {
+      const hr = reopenJson.reopenHarbor || null;
+      const extraFailures = [];
+      if (!hr) {
+        extraFailures.push("Missing harbor reopen verification result");
+      } else {
+        if (!hr.reopenedFromRecentProjects) extraFailures.push("Harbor not reopened from Recent Projects");
+        if (!hr.newSessionIdConfirmed) extraFailures.push("Harbor reopened session ID did not change across process relaunch");
+        if (!hr.sameV1Digest) extraFailures.push("Harbor v1 artifact digest changed across process relaunch");
+        if (hr.ledgerRevisionCount !== 1) extraFailures.push(`Expected 1 harbor revision after reopen, got ${hr.ledgerRevisionCount}`);
+        if (!hr.draftReplayedAllAcked) extraFailures.push("Harbor edited draft replay was not ACKed in new session");
+        if (!hr.editedPropsPreserved) extraFailures.push("Harbor edited boat/camera props were not preserved after reopen");
+        if (!hr.renderedPixelsVerified) extraFailures.push("Harbor rendered pixels after reopen did not reflect blue hull edit");
+        if (!hr.stillPlayableAfterReopen) extraFailures.push("Reopened harbor project was not playable");
+      }
+      const failures = [...(harborJourneyVerification.failures || []), ...extraFailures];
+      harborJourneyVerification = {
+        ...harborJourneyVerification,
+        reopenVerification: hr,
+        failures,
+        passed: harborJourneyVerification.passed && failures.length === 0,
+      };
+    }
   } catch (err) {
     journeyError = err instanceof Error ? err.message : String(err);
+    if (isNoviceHarbor && !harborJourneyError) harborJourneyError = journeyError;
     console.error(`  [journey] ${journeyError}`);
   } finally {
     await rm(journeyRoot, { recursive: true, force: true }).catch(() => {});
@@ -442,6 +485,7 @@ async function runNoviceJourneySuite() {
   // Stage 3: Independent Fresh-Profile Create / First-Playable Samples
   if (createSamplesRequested === 0) {
     createSamples.push(...stage2CreateSamples);
+    if (isNoviceHarbor) harborCreateSamples.push(...stage2HarborCreateSamples);
   } else {
     for (let i = 1; i <= createSamplesRequested; i++) {
       const presetId = i % 2 === 1 ? "puzzle-box" : "brass-clock";
@@ -513,6 +557,75 @@ async function runNoviceJourneySuite() {
         await rm(sampleRoot, { recursive: true, force: true }).catch(() => {});
       }
     }
+    if (isNoviceHarbor) {
+      for (let i = 1; i <= createSamplesRequested; i++) {
+        const presetId = "harbor-delivery";
+        const sampleRoot = await mkdtemp(path.join(os.tmpdir(), `pm-novice-harbor-create-${i}-`));
+        const homeDir = path.join(sampleRoot, "home");
+        const userDataDir = path.join(sampleRoot, "userData");
+        const projectsRoot = path.join(sampleRoot, "projects");
+        const reportPath = path.join(sampleRoot, "create-sample.json");
+        try {
+          await prepareIsolatedHome(homeDir, bundles);
+          const env = buildIsolatedZeroCredEnv({
+            homeDir,
+            userDataDir,
+            projectsRoot,
+            reportPath,
+            extraEnv: {
+              PRESSMAKE_NOVICE_JOURNEY: "1",
+              PRESSMAKE_NOVICE_JOURNEY_PHASE: "create-sample",
+              PRESSMAKE_NOVICE_PRESET: presetId,
+              PRESSMAKE_NOVICE_SAMPLE_INDEX: String(i),
+            },
+          });
+          const res = await spawnElectronProcess({
+            command,
+            spawnArgs,
+            env,
+            stepTimeoutMs: timeoutMs,
+          });
+          const json = existsSync(reportPath) ? JSON.parse(await readFile(reportPath, "utf8")) : null;
+          if (Array.isArray(json?.outboundAttempts)) allOutboundAttempts.push(...json.outboundAttempts);
+          if (res.exitCode === 0 && json?.sample) {
+            harborCreateSamples.push(json.sample);
+            console.log(
+              `  [harbor-create ${i}/${createSamplesRequested}] ${json.sample.ok ? `PASS plan=${json.sample.submitToPlanningMs}ms v1=${json.sample.submitToHostSealedV1Ms}ms frame=${json.sample.submitToFirstFrameMs}ms input=${json.sample.submitToFirstEffectiveInputMs}ms` : `FAIL (${json.sample.error})`}`,
+            );
+          } else {
+            const errMsg = json?.error || `exitCode=${res.exitCode}`;
+            harborCreateSamples.push({
+              sampleIndex: i,
+              presetId,
+              prompt: presetId,
+              ok: false,
+              submitToPlanningMs: null,
+              submitToHostSealedV1Ms: null,
+              submitToFirstFrameMs: null,
+              submitToFirstEffectiveInputMs: null,
+              error: errMsg,
+            });
+            console.error(`  [harbor-create ${i}/${createSamplesRequested}] FAIL (${errMsg})`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          harborCreateSamples.push({
+            sampleIndex: i,
+            presetId,
+            prompt: presetId,
+            ok: false,
+            submitToPlanningMs: null,
+            submitToHostSealedV1Ms: null,
+            submitToFirstFrameMs: null,
+            submitToFirstEffectiveInputMs: null,
+            error: msg,
+          });
+          console.error(`  [harbor-create ${i}/${createSamplesRequested}] FAIL (${msg})`);
+        } finally {
+          await rm(sampleRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
   }
 
   const cpus = os.cpus();
@@ -539,6 +652,16 @@ async function runNoviceJourneySuite() {
     zeroCallAudit,
     ...(journeyError ? { journeyError } : {}),
     ...(baselineReport ? { baselineReport } : {}),
+    ...(isNoviceHarbor
+      ? {
+          includeHarbor: true,
+          harborCreateSamples,
+          harborWarmEditSamples,
+          harborJourneyVerification,
+          ...(harborJourneyError ? { harborJourneyError } : {}),
+          ...(harborZeroCallAudit ? { harborZeroCallAudit } : {}),
+        }
+      : {}),
   });
 
   const markdown = formatNoviceJourneyMarkdown(report);

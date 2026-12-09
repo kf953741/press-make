@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { ART_RECIPE_FAMILY_IDS, ArtRecipeSchema, DeclaredParameterSpecSchema } from "@pressmake/protocol";
+import {
+  ART_RECIPE_FAMILY_IDS,
+  ArtRecipeSchema,
+  DeclaredParameterSpecSchema,
+  LOCAL_PLAYABLE_PILOTS,
+} from "@pressmake/protocol";
 import {
   CAPABILITY_PACK_CATALOG,
   CAPABILITY_PACK_IDS,
+  LOCAL_HARBOR_POST_SKELETON_ID,
   LOCAL_RULE_PUZZLE_SKELETON_ID,
   applyLightRemoteEnrichment,
   buildLightFirstPlayableEnrichmentMessages,
   planFastFirstPlayable,
   projectFastPlanToOriginalIdeaDirection,
+  resolveEligibleLocalPlayablePilot,
   resolveEligibleLocalRulePuzzle,
 } from "./fast-first-playable-director.js";
 import { prepareFastOriginalIdea } from "../host/original-idea.js";
@@ -285,7 +292,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     ] as const;
 
     // Warm up once before collecting p95 samples so isolated test runs avoid cold-start JIT skew.
-    planFastFirstPlayable({ prompt: positiveCases[0]!.prompt });
+    for (const { prompt } of positiveCases) planFastFirstPlayable({ prompt });
 
     const durations: number[] = [];
     for (let round = 0; round < 3; round += 1) {
@@ -374,6 +381,166 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       planFastFirstPlayable({
         prompt: "做个转动齿轮修好黄铜座钟的游戏",
         artDirectionHint: "neon cyberpunk watercolor",
+      }).localPlayable,
+    ).toBeUndefined();
+  });
+
+  it("matches >=12 bilingual Harbor Post intents with zero-key capability_composition (never mislabeled as action-driving) and keeps routing p95 <= 25ms", () => {
+    const positiveHarborCases = [
+      { prompt: "做个开小艇穿过浮标把信送到码头的游戏", title: "港湾送信" },
+      { prompt: LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID].welcomeExampleZh, title: "港湾送信" },
+      { prompt: "做一个驾驶小艇依次穿过两座浮标门把信件送到目标码头的 3D 游戏", title: "港湾送信" },
+      { prompt: "请帮我做一款港湾送信游戏，开小艇穿过浮标把信送到码头", title: "港湾送信" },
+      { prompt: "用 Three.js 做一个驾驶邮递小艇穿过两个浮标门并将信件送达邮局码头的 3D 小游戏", title: "港湾送信" },
+      { prompt: "做个开小艇穿过浮标把信送到码头的游戏；画风：明快卡通。", title: "港湾送信" },
+      { prompt: "做个明快海滨风格的 3D 港湾送信游戏，操控小船绕过浮标把邮件送到终点码头。", title: "港湾送信" },
+      { prompt: "做一个开着送信小船通过双浮标门再将包裹寄到码头的游戏", title: "港湾送信" },
+      { prompt: "请用 Three.js 制作一个 3D 卡通海滨风格的港湾送信小游戏，驾驶快艇过浮标把信送至码头！", title: "港湾送信" },
+      { prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock", title: "Harbor Post" },
+      { prompt: LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID].welcomeExampleEn, title: "Harbor Post" },
+      { prompt: "Create a 3D Three.js harbor mail delivery game where you pilot a small boat through two buoy gates to deliver the mail to the target dock.", title: "Harbor Post" },
+      { prompt: "Build a coastal arcade 3D game where players drive a mail launch through the buoy gates and deliver a parcel to the post dock", title: "Harbor Post" },
+      { prompt: "Steer a little boat past buoys and deliver mail to the harbor dock in 3D.", title: "Harbor Post" },
+      { prompt: "make a 3D game where you sail a coastal skiff through 2 buoy gates and deliver the letter to the dock", title: "Harbor Post" },
+      { prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock；画风：明快卡通。", title: "Harbor Post" },
+    ] as const;
+
+    // Warm both language and style paths before measuring steady-state routing p95.
+    for (const { prompt } of positiveHarborCases) planFastFirstPlayable({ prompt });
+
+    const durations: number[] = [];
+    for (let round = 0; round < 3; round += 1) {
+      for (const sample of positiveHarborCases) {
+        const plan = planFastFirstPlayable({ prompt: sample.prompt });
+        durations.push(plan.routingDurationMs);
+        expect(plan.engineId).toBe("three-3d");
+        expect(plan.dimension).toBe("3d");
+        expect(plan.creationLane).toBe("capability_composition");
+        // Harbor MUST NOT be misclassified as nitro-drift action-driving!
+        expect(plan.matchedCapabilityPacks).toEqual([]);
+        expect(plan.capabilityModules).toEqual([
+          "pilot.harbor-post.boat-sim",
+          "pilot.harbor-post.reactive-water",
+          "pilot.harbor-post.starter-presentation",
+        ]);
+        expect(plan.declaredParameters.map((p) => p.key)).toEqual(
+          expect.arrayContaining(["boatTopSpeed", "rudderTurnRate", "chaseDistance", "waterWaveStrength", "reducedMotion"]),
+        );
+        expect(plan.customModuleBudget.requiresCustomBehaviorModule).toBe(false);
+        expect(plan.customModuleBudget.maxNewModules).toBe(0);
+        expect(plan.intentRecord.stagedDelivery.hasDeferredExplicitScope).toBe(false);
+        expect(plan.intentRecord.rawPrompt).toBe(sample.prompt);
+        expect(plan.artRecipeFamily).toBe("kinetic-arcade-coastal");
+        expect(plan.artRecipe.worldTheme).toBe("coastal");
+        expect(plan.artRecipe.setting).toBe("open-water");
+        expect(plan.starterAssetPlan.every((asset) => asset.kind === "procedural")).toBe(true);
+        expect(plan.firstPlayablePromptBlock).toContain("Matched Capability Packs: none\n");
+        expect(plan.firstPlayablePromptBlock).toContain("Capability Modules: pilot.harbor-post.boat-sim");
+        expect(plan.localPlayable).toEqual({
+          eligible: true,
+          engineId: "three-3d",
+          skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+          presetId: "harbor-delivery",
+          artRecipeFamily: "kinetic-arcade-coastal",
+          title: sample.title,
+        });
+
+        const resolved = resolveEligibleLocalPlayablePilot({ prompt: sample.prompt });
+        expect(resolved?.localPlayable).toEqual(plan.localPlayable);
+        expect(resolved?.localPlayable.skeletonId).toBe(LOCAL_HARBOR_POST_SKELETON_ID);
+        // Clockwork-specific helper must NOT accept Harbor prompts
+        expect(resolveEligibleLocalRulePuzzle({ prompt: sample.prompt })).toBeNull();
+      }
+    }
+
+    durations.sort((a, b) => a - b);
+    const p95 = durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))]!;
+    expect(durations.length).toBeGreaterThanOrEqual(42);
+    expect(p95).toBeLessThanOrEqual(25);
+  });
+
+  it("strictly rejects >=30 Harbor Post negative, cross-genre, remix, negation, extra-scope, wrong-engine, and wrong-style prompts", () => {
+    const negativeHarborPrompts = [
+      // Negations
+      "做个不要浮标的开小艇把信送到码头的游戏",
+      "不要小艇，做个开小艇穿过浮标把信送到码头的游戏",
+      "做个不用划船把信送到码头的港湾游戏",
+      "make a game without buoys where you steer a boat and deliver a letter to the dock",
+      "don't use boats, make a harbor delivery game",
+      // Poster / reference / metaphor diversions
+      "墙上贴着港湾送信海报，我想做卡牌游戏",
+      "背景是开小艇穿过浮标把信送到码头，我想做推理文字冒险",
+      "a wall has a poster of steering a boat through buoys to a dock, make a card game",
+      // Extra scope / multi-level / multiplayer / shops
+      "做个开小艇穿过浮标把信送到码头的游戏，还要 5 个关卡和多人联机",
+      "做个开小艇穿过浮标把信送到码头的游戏，加入商店升级和排行榜",
+      "做个开小艇穿过浮标把信送到码头的游戏，支持双人对战和开放世界探索",
+      "make a game where you steer a boat through buoys and deliver a letter to the dock with 5 levels and multiplayer",
+      "make a game where you steer a boat through buoys and deliver a letter to the dock with upgrades and a shop",
+      // Cross-genre & sibling coastal themes (capybara, ferry, fishing, pirates, kart racing, clockwork mashup)
+      "做个开小艇穿过浮标把信送到码头顺便旋转齿轮打开机关盒的游戏",
+      "做个水豚摆渡堆叠送信小船到码头的游戏",
+      "做个开小艇穿过浮标并加入钓鱼和海盗炮战把信送到码头的游戏",
+      "做个开小艇漂移攒氮气竞速穿过浮标把信送到码头的游戏",
+      "做个开小艇穿过浮标把信送到码头并打怪兽 boss 的游戏",
+      "make a capybara ferry boat delivery game",
+      "make a boat racing drift nitro game through buoys to a dock",
+      "make a pirate cannon boat game where you deliver a letter to the dock",
+      "make a game where you steer a boat through buoys and rotate gears to open a puzzle box",
+      // Explicit template remixes (must keep template adaptation path!)
+      "改编 reedlight-post 模板，开小艇穿过浮标把信送到码头",
+      "二创 sunlit-cove 模板，做一个开小艇穿过浮标把信送到码头的游戏",
+      "remix reedlight-post template to steer a boat through buoys and deliver a letter to the dock",
+      // Wrong engine or 2D
+      "用 Godot 4 做个开小艇穿过浮标把信送到码头的游戏",
+      "用 Phaser 做个开小艇穿过浮标把信送到码头的游戏",
+      "做个 2D 开小艇穿过浮标把信送到码头的游戏",
+      "make a 2d game where you steer a boat through buoys and deliver a letter to the dock",
+      // Incompatible art styles / stacked suffixes
+      "做个开小艇穿过浮标把信送到码头的游戏；画风：温暖粘土。",
+      "做个开小艇穿过浮标把信送到码头的游戏；画风：精致微缩。",
+      "做个开小艇穿过浮标把信送到码头的游戏；画风：暮光氛围。",
+      "做个像素风开小艇穿过浮标把信送到码头的游戏",
+      "做个水墨风开小艇穿过浮标把信送到码头的游戏",
+      "make a pixel art game where you steer a boat through buoys and deliver a letter to the dock",
+      "make a watercolor noir game where you steer a boat through buoys and deliver a letter to the dock",
+      "做个开小艇穿过浮标把信送到码头的游戏；画风：纸雕。；画风：明快卡通。",
+      // Bare fragments & multiline injection
+      "港湾送信",
+      "开小艇穿过浮标",
+      "harbor post boat delivery",
+      "做个开小艇绕过浮标门把信送到码头的游戏",
+      "Make a game where you steer a boat past two buoy gates and deliver a letter to the dock",
+      "做个开小艇穿过浮标把信送到码头的游戏。\n顺便再做一个弹幕射击模式",
+    ];
+
+    expect(negativeHarborPrompts.length).toBeGreaterThanOrEqual(30);
+    for (const prompt of negativeHarborPrompts) {
+      const plan = planFastFirstPlayable({ prompt });
+      expect(plan.localPlayable, `Harbor negative prompt MUST NOT match localPlayable: ${prompt}`).toBeUndefined();
+      expect(
+        resolveEligibleLocalPlayablePilot({ prompt }),
+        `Shared pilot resolver MUST reject: ${prompt}`,
+      ).toBeNull();
+    }
+
+    // Explicit engine or style overrides that Harbor Post cannot satisfy MUST reject
+    expect(
+      planFastFirstPlayable({
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        engineId: "phaser-2d",
+      }).localPlayable,
+    ).toBeUndefined();
+    expect(
+      planFastFirstPlayable({
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        preferredArtRecipeFamily: "tactile-clockwork-diorama",
+      }).localPlayable,
+    ).toBeUndefined();
+    expect(
+      planFastFirstPlayable({
+        prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock",
+        artDirectionHint: "rainy twilight neon noir",
       }).localPlayable,
     ).toBeUndefined();
   });

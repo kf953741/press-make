@@ -7,6 +7,8 @@ import {
   CapabilityModeSchema,
   DeclaredParameterSpecSchema,
   DirectorSpecSchema,
+  LOCAL_HARBOR_POST_SKELETON_ID,
+  LOCAL_PLAYABLE_PILOTS,
   getArtRecipePreset,
   projectArtRecipeToLookSpec,
   projectArtRecipeToRuntimeBinding,
@@ -18,8 +20,11 @@ import {
   type ArtRecipeOverrides,
   type AssetPlanItem,
   type CapabilityMode,
+  type ClockworkLocalPlayablePlanMetadata,
   type DeclaredParameterSpec,
   type DirectorSpec,
+  type LocalPlayablePilotSkeletonId,
+  type LocalPlayablePilotSpec,
   type LookSpec,
   type OriginalIdeaDirection,
   type ProjectedRuntimeArtRecipeBinding,
@@ -40,14 +45,43 @@ import {
   type LocalRulePuzzlePresetId,
   type LocalRulePuzzlePresetSpec,
 } from "./local-rule-puzzle-preset.js";
+import {
+  HARBOR_POST_ART_RECIPE,
+  HARBOR_POST_CAPABILITY_MODULES,
+  HARBOR_POST_DECLARED_PARAMETERS,
+  HARBOR_LOCAL_ASSET_PLAN,
+  LOCAL_HARBOR_POST_PRESET,
+  getLocalPlayablePilotPreset,
+  matchLocalHarborPostGrammar,
+  matchLocalPlayablePilotGrammar,
+  verifyLocalHarborPostPlanEligibility,
+  verifyLocalPlayablePilotPlanEligibility,
+  type LocalHarborPostGrammarMatch,
+  type LocalHarborPostPresetSpec,
+  type LocalPlayablePilotGrammarMatch,
+  type LocalPlayablePilotPresetSpec,
+} from "./local-playable-pilots.js";
 
 export {
+  HARBOR_POST_ART_RECIPE,
+  HARBOR_POST_CAPABILITY_MODULES,
+  HARBOR_POST_DECLARED_PARAMETERS,
+  LOCAL_HARBOR_POST_PRESET,
+  LOCAL_HARBOR_POST_SKELETON_ID,
   LOCAL_RULE_PUZZLE_PRESETS,
   LOCAL_RULE_PUZZLE_SKELETON_ID,
   LocalPlayablePlanMetadataSchema,
   LocalRulePuzzlePresetIdSchema,
+  matchLocalHarborPostGrammar,
+  matchLocalPlayablePilotGrammar,
   matchLocalRulePuzzleGrammar,
+  verifyLocalHarborPostPlanEligibility,
+  verifyLocalPlayablePilotPlanEligibility,
   verifyLocalRulePuzzlePlanEligibility,
+  type LocalHarborPostGrammarMatch,
+  type LocalHarborPostPresetSpec,
+  type LocalPlayablePilotGrammarMatch,
+  type LocalPlayablePilotPresetSpec,
   type LocalPlayablePlanMetadata,
   type LocalRulePuzzleGrammarMatch,
   type LocalRulePuzzlePresetId,
@@ -773,11 +807,12 @@ function buildCompactFirstPlayablePromptBlock(params: {
   intentRecord: IntentRecord;
   creationLane: CreationLane;
   matchedPacks: readonly CapabilityPackId[];
+  capabilityModules?: readonly string[];
   customModuleIds: readonly string[];
   recipe: ArtRecipe;
   declaredParameters: readonly DeclaredParameterSpec[];
 }): string {
-  const { intentRecord, creationLane, matchedPacks, customModuleIds, recipe, declaredParameters } = params;
+  const { intentRecord, creationLane, matchedPacks, capabilityModules, customModuleIds, recipe, declaredParameters } = params;
   const reqLines = intentRecord.explicitRequirements.map((r) =>
     `- [${r.category}${r.deliveredInFirstPlayable ? " · 首版交付" : " · 后续阶段保留"}] ${r.text}${r.deferredPhaseNote ? ` (${r.deferredPhaseNote})` : ""}`,
   );
@@ -792,7 +827,8 @@ function buildCompactFirstPlayablePromptBlock(params: {
     `Title: ${intentRecord.normalizedTitle}`,
     `Original Creator Prompt (verbatim; authoritative):\n${intentRecord.rawPrompt}`,
     `Creation Lane: ${creationLane}`,
-    `Matched Capability Packs: ${matchedPacks.length > 0 ? matchedPacks.join(", ") : "none (brand-new controlled module)"}`,
+    `Matched Capability Packs: ${matchedPacks.length > 0 ? matchedPacks.join(", ") : capabilityModules?.length ? "none" : "none (brand-new controlled module)"}`,
+    ...(capabilityModules?.length ? [`Capability Modules: ${capabilityModules.join(", ")}`] : []),
     ...(customModuleIds.length > 0 ? [`Custom Behavior Modules: ${customModuleIds.join(", ")}`] : []),
     `ArtRecipe Family: ${recipe.family} (${recipe.displayName})`,
     `Camera Shots:`,
@@ -824,49 +860,76 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   }
 
   const preference = readArtRecipePromptPreference(rawPrompt);
-  const localRulePuzzleMatch = matchLocalRulePuzzleGrammar(input);
+  const localPilotMatch = matchLocalPlayablePilotGrammar(input);
+  const localClockworkMatch =
+    localPilotMatch?.skeletonId === LOCAL_RULE_PUZZLE_SKELETON_ID ? localPilotMatch : null;
+  const localHarborMatch =
+    localPilotMatch?.skeletonId === LOCAL_HARBOR_POST_SKELETON_ID ? localPilotMatch : null;
   const gameplayBrief = preference?.brief ?? rawPrompt;
   const preferredFamily =
     input.preferredArtRecipeFamily ??
     preference?.family ??
-    localRulePuzzleMatch?.explicitArtRecipeFamily;
-  const classificationBrief = localRulePuzzleMatch?.preset.canonicalPlanningBrief ?? gameplayBrief;
+    localPilotMatch?.explicitArtRecipeFamily;
+  const classificationBrief = localClockworkMatch?.preset.canonicalPlanningBrief ?? gameplayBrief;
   const positiveText = positiveGameplayText(classificationBrief);
   const explicitEngine = input.engineId ?? detectExplicitEngine(rawPrompt);
   const inferredDimension: "2d" | "3d" = (() => {
     if (explicitEngine === "phaser-2d") return "2d";
     if (explicitEngine === "three-3d") return "3d";
-    if (localRulePuzzleMatch) return "3d";
+    if (localPilotMatch) return "3d";
     if (TWO_D_EXPLICIT_CUE.test(positiveText) && !/\b3d\b|三维/iu.test(positiveText)) return "2d";
     if (THREE_D_CUE.test(positiveText)) return "3d";
     return "2d";
   })();
   const engineId: FastDirectorEngineId = explicitEngine ?? (inferredDimension === "3d" ? "three-3d" : "phaser-2d");
 
-  const normalizedTitle = localRulePuzzleMatch && !input.projectName?.trim()
-    ? (localRulePuzzleMatch.language === "en"
-        ? localRulePuzzleMatch.preset.defaultTitleEn
-        : localRulePuzzleMatch.preset.defaultTitleZh)
+  const normalizedTitle = localPilotMatch && !input.projectName?.trim()
+    ? (localPilotMatch.language === "en"
+        ? localPilotMatch.preset.defaultTitleEn
+        : localPilotMatch.preset.defaultTitleZh)
     : deriveConciseTitle(gameplayBrief, input.projectName);
   const { requirements, deferredPhases } = extractExplicitRequirements(rawPrompt, explicitEngine);
-  const routing = routeCreationLane(positiveText, classificationBrief, engineId, inferredDimension);
+  const routing: LaneRoutingDecision = localHarborMatch
+    ? {
+        creationLane: "capability_composition",
+        matchedCapabilityPacks: [],
+        customModuleIds: [],
+        capabilityMode: "controlled",
+        laneReason:
+          "港湾送信严格命中本地离线 3D 题材，直接组合港航模拟、有界响应式水面与 Starter Presentation 模块，零新生成模块预算且不误归类为漂移赛车能力包。",
+        coreAction: localHarborMatch.preset.coreAction,
+        primaryOutcome: localHarborMatch.preset.primaryOutcome,
+        errorRecoveryPath: localHarborMatch.preset.errorRecoveryPath,
+        restartPath: localHarborMatch.preset.restartPath,
+        estimatedFirstPlayableSec: 45,
+        confidence: 0.96,
+      }
+    : routeCreationLane(positiveText, classificationBrief, engineId, inferredDimension);
 
-  const artRecipe = ArtRecipeSchema.parse(
-    resolveCuratedArtRecipe({
-      prompt: rawPrompt,
-      positiveText,
-      ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
-      ...(preferredFamily ? { preferredFamily } : {}),
-      matchedPacks: routing.matchedCapabilityPacks,
-    }),
-  );
+  const artRecipe = localHarborMatch
+    ? ArtRecipeSchema.parse(localHarborMatch.preset.artRecipe)
+    : ArtRecipeSchema.parse(
+        resolveCuratedArtRecipe({
+          prompt: rawPrompt,
+          positiveText,
+          ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
+          ...(preferredFamily ? { preferredFamily } : {}),
+          matchedPacks: routing.matchedCapabilityPacks,
+        }),
+      );
   const runtimeArtBinding = projectArtRecipeToRuntimeBinding(artRecipe);
   const lookSpec = projectArtRecipeToLookSpec(artRecipe);
-  const declaredParameters = assembleDeclaredParameters(routing.matchedCapabilityPacks);
-  const capabilityModules = Object.freeze(
-    routing.matchedCapabilityPacks.flatMap((id) => [...CAPABILITY_PACK_CATALOG[id].moduleIds]),
-  );
-  const starterAssetPlan = buildStarterAssetPlan(artRecipe, normalizedTitle, inferredDimension);
+  const declaredParameters = localHarborMatch
+    ? localHarborMatch.preset.declaredParameters
+    : assembleDeclaredParameters(routing.matchedCapabilityPacks);
+  const capabilityModules = localHarborMatch
+    ? localHarborMatch.preset.capabilityModules
+    : Object.freeze(
+        routing.matchedCapabilityPacks.flatMap((id) => [...CAPABILITY_PACK_CATALOG[id].moduleIds]),
+      );
+  const starterAssetPlan = localHarborMatch
+    ? HARBOR_LOCAL_ASSET_PLAN
+    : buildStarterAssetPlan(artRecipe, normalizedTitle, inferredDimension);
 
   const inferredChoices: InferredChoice[] = [
     {
@@ -892,13 +955,15 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   ];
 
   const followUpSuggestions: string[] = [
-    ...(routing.matchedCapabilityPacks.includes("action-driving")
-      ? ["扩展第二条风格赛道与额外 AI 对手涂装", "在后台媒体工坊异步替换高精度主角载具 GLB"]
-      : routing.matchedCapabilityPacks.includes("tactile-object-studio")
-        ? ["增加更多窑变釉色配方与成品陈列架", "在后台异步生成手作工作室环境参考贴图"]
-        : routing.matchedCapabilityPacks.includes("rule-puzzle-mechanics")
-          ? ["新增进阶多齿比互锁关卡与计时星级挑战", "异步补全黄铜机关盒细节装饰资产"]
-          : ["基于首版核心玩法继续扩展关卡内容与进阶变体", "在后台异步补充关键视觉氛围图与音频"]),
+    ...(localHarborMatch
+      ? ["增加清晨薄雾与潮汐横流进阶航线", "在起始或目标码头点选小艇微调船体涂装与追尾镜头距离"]
+      : routing.matchedCapabilityPacks.includes("action-driving")
+        ? ["扩展第二条风格赛道与额外 AI 对手涂装", "在后台媒体工坊异步替换高精度主角载具 GLB"]
+        : routing.matchedCapabilityPacks.includes("tactile-object-studio")
+          ? ["增加更多窑变釉色配方与成品陈列架", "在后台异步生成手作工作室环境参考贴图"]
+          : routing.matchedCapabilityPacks.includes("rule-puzzle-mechanics")
+            ? ["新增进阶多齿比互锁关卡与计时星级挑战", "异步补全黄铜机关盒细节装饰资产"]
+            : ["基于首版核心玩法继续扩展关卡内容与进阶变体", "在后台异步补充关键视觉氛围图与音频"]),
   ];
 
   const intentRecord = IntentRecordSchema.parse({
@@ -936,9 +1001,11 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     distinctSilhouettes: [artRecipe.shapeLanguage.silhouetteStyle],
     feelAndSecondaryMotion: `${artRecipe.motionAndAudioCues.primaryImpulseCurve}; lag=${artRecipe.motionAndAudioCues.secondaryMotionLagSec}s; audio=${artRecipe.motionAndAudioCues.audioPalette}.`,
     moduleContract:
-      routing.matchedCapabilityPacks.length > 0
-        ? `Compose capability packs [${routing.matchedCapabilityPacks.join(", ")}]${routing.customModuleIds.length ? ` + custom controlled module [${routing.customModuleIds.join(", ")}]` : ""}; all declared parameters editable via Phase 1 EditCommand.`
-        : `Implement self-contained BehaviorModule [${routing.customModuleIds.join(", ")}] (${routing.capabilityMode}) with init/step/snapshot/restore/migrate/present.`,
+      localHarborMatch
+        ? `Compose harbor pilot modules [${capabilityModules.join(", ")}] with bounded reactive water and Starter Presentation; declared hull color & main-camera chaseDistance editable via Phase 1 EditCommand.`
+        : routing.matchedCapabilityPacks.length > 0
+          ? `Compose capability packs [${routing.matchedCapabilityPacks.join(", ")}]${routing.customModuleIds.length ? ` + custom controlled module [${routing.customModuleIds.join(", ")}]` : ""}; all declared parameters editable via Phase 1 EditCommand.`
+          : `Implement self-contained BehaviorModule [${routing.customModuleIds.join(", ")}] (${routing.capabilityMode}) with init/step/snapshot/restore/migrate/present.`,
     verificationChecklist: [
       `核心动作可执行：${routing.coreAction}`,
       `错误路径与恢复可验证：${routing.errorRecoveryPath}`,
@@ -956,6 +1023,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     intentRecord,
     creationLane: routing.creationLane,
     matchedPacks: routing.matchedCapabilityPacks,
+    ...(localHarborMatch ? { capabilityModules } : {}),
     customModuleIds: routing.customModuleIds,
     recipe: artRecipe,
     declaredParameters,
@@ -1007,7 +1075,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     firstPlayablePromptBlock,
     deferredAsyncDoc,
   };
-  const localPlayable = verifyLocalRulePuzzlePlanEligibility(localRulePuzzleMatch, basePlan);
+  const localPlayable = verifyLocalPlayablePilotPlanEligibility(localPilotMatch, basePlan);
 
   return {
     ...basePlan,
@@ -1015,26 +1083,57 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   };
 }
 
-export interface EligibleLocalRulePuzzleResolution {
-  readonly preset: LocalRulePuzzlePresetSpec;
+export interface EligibleLocalPlayablePilotResolution {
+  readonly pilotSpec: LocalPlayablePilotSpec;
+  readonly preset: LocalPlayablePilotPresetSpec;
   readonly plan: FastFirstPlayablePlan;
   readonly localPlayable: LocalPlayablePlanMetadata;
 }
 
 /**
- * Single shared eligibility predicate reused by BOTH welcome-page planning (`planFastFirstPlayable`)
- * and managed project creation (`initStudioProject`).
+ * Single shared eligibility predicate across ALL closed-table offline pilots, reused by BOTH
+ * welcome-page planning (`planFastFirstPlayable`) and managed project creation (`initStudioProject`).
+ */
+export function resolveEligibleLocalPlayablePilot(
+  input: FastFirstPlayableDirectorInput & { readonly expectedSkeletonId?: LocalPlayablePilotSkeletonId },
+): EligibleLocalPlayablePilotResolution | null {
+  if (!input.prompt.trim()) return null;
+  const plan = planFastFirstPlayable(input);
+  if (!plan.localPlayable) return null;
+  if (input.expectedSkeletonId && plan.localPlayable.skeletonId !== input.expectedSkeletonId) {
+    return null;
+  }
+  return {
+    pilotSpec: LOCAL_PLAYABLE_PILOTS[plan.localPlayable.skeletonId],
+    preset: getLocalPlayablePilotPreset(plan.localPlayable),
+    plan,
+    localPlayable: plan.localPlayable,
+  };
+}
+
+export interface EligibleLocalRulePuzzleResolution {
+  readonly preset: LocalRulePuzzlePresetSpec;
+  readonly plan: FastFirstPlayablePlan;
+  readonly localPlayable: ClockworkLocalPlayablePlanMetadata;
+}
+
+/**
+ * Backward-compatible helper scoped specifically to Clockwork rule-puzzle pilot eligibility.
  */
 export function resolveEligibleLocalRulePuzzle(
   input: FastFirstPlayableDirectorInput,
 ): EligibleLocalRulePuzzleResolution | null {
-  if (!input.prompt.trim()) return null;
-  const plan = planFastFirstPlayable(input);
-  if (!plan.localPlayable) return null;
+  const resolved = resolveEligibleLocalPlayablePilot({
+    ...input,
+    expectedSkeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID,
+  });
+  if (!resolved || resolved.localPlayable.skeletonId !== LOCAL_RULE_PUZZLE_SKELETON_ID) {
+    return null;
+  }
   return {
-    preset: LOCAL_RULE_PUZZLE_PRESETS[plan.localPlayable.presetId],
-    plan,
-    localPlayable: plan.localPlayable,
+    preset: LOCAL_RULE_PUZZLE_PRESETS[resolved.localPlayable.presetId],
+    plan: resolved.plan,
+    localPlayable: resolved.localPlayable,
   };
 }
 
@@ -1110,6 +1209,9 @@ export function applyLightRemoteEnrichment(
       intentRecord: nextIntent,
       creationLane: basePlan.creationLane,
       matchedPacks: basePlan.matchedCapabilityPacks,
+      ...(basePlan.matchedCapabilityPacks.length === 0 && basePlan.capabilityModules.length > 0
+        ? { capabilityModules: basePlan.capabilityModules }
+        : {}),
       customModuleIds: basePlan.customModuleBudget.suggestedModuleIds,
       recipe: nextRecipe,
       declaredParameters: basePlan.declaredParameters,

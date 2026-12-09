@@ -1,0 +1,182 @@
+{
+  "schemaVersion": 1,
+  "cameraEntityId": "main-camera",
+  "artRecipeId": "kinetic-arcade-coastal",
+  "entities": [
+    {
+      "entityId": "boat-hull",
+      "sceneId": "main",
+      "label": "邮递小艇",
+      "kind": "player",
+      "tuningKeys": ["boatTopSpeed", "rudderTurnRate"],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "船体颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#e0533c",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "船色", "色调", "color", "tint"]
+        },
+        {
+          "key": "roughness",
+          "label": "船体粗糙度",
+          "group": "material",
+          "type": "number",
+          "min": 0.12,
+          "max": 0.92,
+          "step": 0.04,
+          "defaultValue": 0.4,
+          "applyPolicy": "live",
+          "aliases": ["粗糙度", "光泽", "roughness"]
+        },
+        {
+          "key": "scale",
+          "label": "小艇缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.75,
+          "max": 1.45,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#e0533c",
+        "roughness": 0.4,
+        "scale": 1
+      },
+      "aliases": ["小艇", "小船", "船体", "船身", "邮船", "boat", "hull", "boat-hull"]
+    },
+    {
+      "entityId": "buoy-gate-1",
+      "sceneId": "main",
+      "label": "一号浮标门",
+      "kind": "prop",
+      "tuningKeys": [],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "浮标颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#f59e0b",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "color"]
+        },
+        {
+          "key": "scale",
+          "label": "浮标缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.75,
+          "max": 1.4,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#f59e0b",
+        "scale": 1
+      },
+      "aliases": ["一号浮标", "浮标1", "一号浮标门", "buoy 1", "buoy-gate-1"]
+    },
+    {
+      "entityId": "buoy-gate-2",
+      "sceneId": "main",
+      "label": "二号浮标门",
+      "kind": "prop",
+      "tuningKeys": [],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "浮标颜色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#f59e0b",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "涂装", "color"]
+        },
+        {
+          "key": "scale",
+          "label": "浮标缩放",
+          "group": "transform",
+          "type": "number",
+          "min": 0.75,
+          "max": 1.4,
+          "step": 0.05,
+          "unit": "x",
+          "defaultValue": 1,
+          "applyPolicy": "live",
+          "aliases": ["大小", "尺寸", "缩放", "scale"]
+        }
+      ],
+      "props": {
+        "color": "#f59e0b",
+        "scale": 1
+      },
+      "aliases": ["二号浮标", "浮标2", "二号浮标门", "buoy 2", "buoy-gate-2"]
+    },
+    {
+      "entityId": "target-dock",
+      "sceneId": "main",
+      "label": "目标码头",
+      "kind": "prop",
+      "tuningKeys": [],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "color",
+          "label": "码头木色",
+          "group": "material",
+          "type": "color",
+          "defaultValue": "#c89b6e",
+          "applyPolicy": "live",
+          "aliases": ["颜色", "木色", "color"]
+        }
+      ],
+      "props": {
+        "color": "#c89b6e"
+      },
+      "aliases": ["码头", "邮局码头", "终点码头", "dock", "target-dock"]
+    },
+    {
+      "entityId": "main-camera",
+      "sceneId": "main",
+      "label": "主镜头",
+      "kind": "camera",
+      "tuningKeys": ["chaseDistance"],
+      "assetSlotId": null,
+      "editableProps": [
+        {
+          "key": "chaseDistance",
+          "label": "追尾距离",
+          "group": "camera",
+          "type": "number",
+          "min": 6,
+          "max": 20,
+          "step": 0.5,
+          "unit": "m",
+          "defaultValue": 9.5,
+          "applyPolicy": "live",
+          "aliases": ["距离", "拉远", "拉近", "镜头距离", "chase distance", "distance"]
+        }
+      ],
+      "props": {
+        "chaseDistance": 9.5
+      },
+      "aliases": ["镜头", "相机", "视角", "camera", "main-camera"]
+    }
+  ],
+  "entityPatchOverlay": {}
+}

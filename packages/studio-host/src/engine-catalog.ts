@@ -1,5 +1,7 @@
 import {
-  findStudioTemplate, STUDIO_ENGINE_CATALOG,
+  findLocalPlayablePilot,
+  findStudioTemplate,
+  STUDIO_ENGINE_CATALOG,
   routePromptToArchetype,
   type ArchetypeId,
   type PromptRouteDecision,
@@ -20,7 +22,7 @@ export { STUDIO_ENGINE_CATALOG, STUDIO_TEMPLATE_CATALOG, findStudioTemplate,
   type StudioEngineCatalogItem, type StudioTemplateCatalogItem } from "@pressmake/protocol";
 
 export function inferEngineIdForSkeleton(skeletonId?: string): "phaser-2d" | "three-3d" | "godot-4" {
-  return findStudioTemplate(skeletonId)?.engineId ?? "phaser-2d";
+  return findStudioTemplate(skeletonId)?.engineId ?? findLocalPlayablePilot(skeletonId)?.engineId ?? "phaser-2d";
 }
 
 export function defaultSkeletonForEngine(engineId: string): string {

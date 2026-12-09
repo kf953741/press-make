@@ -1,33 +1,35 @@
-import { z } from "zod";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import {
+  ClockworkLocalPlayablePlanMetadataSchema,
   ExperienceProbeSchema,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+  LocalPlayablePlanMetadataSchema,
+  LocalRulePuzzlePresetIdSchema,
   PersistedEditableDocumentSchema,
   readArtRecipePromptPreference,
   resolvePromptStart,
   type ArtRecipeFamilyId,
+  type ClockworkLocalPlayablePlanMetadata,
   type EditableEntityBindingInput,
   type ExperienceProbe,
+  type LocalPlayablePlanMetadata,
+  type LocalRulePuzzlePresetId,
   type PersistedEditableDocument,
 } from "@pressmake/protocol";
 
-export const LOCAL_RULE_PUZZLE_SKELETON_ID = "clockwork-puzzle-pilot" as const;
+export {
+  ClockworkLocalPlayablePlanMetadataSchema,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+  LocalPlayablePlanMetadataSchema,
+  LocalRulePuzzlePresetIdSchema,
+  type ClockworkLocalPlayablePlanMetadata,
+  type LocalPlayablePlanMetadata,
+  type LocalRulePuzzlePresetId,
+};
+
 export const LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY = "tactile-clockwork-diorama" as const satisfies ArtRecipeFamilyId;
 export const LOCAL_RULE_PUZZLE_MAX_PROMPT_CHARS = 4000;
-
-export const LocalRulePuzzlePresetIdSchema = z.enum(["puzzle-box", "brass-clock"]);
-export type LocalRulePuzzlePresetId = z.infer<typeof LocalRulePuzzlePresetIdSchema>;
-
-export const LocalPlayablePlanMetadataSchema = z
-  .object({
-    eligible: z.literal(true),
-    engineId: z.literal("three-3d"),
-    skeletonId: z.literal(LOCAL_RULE_PUZZLE_SKELETON_ID),
-    presetId: LocalRulePuzzlePresetIdSchema,
-    artRecipeFamily: z.literal(LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY),
-    title: z.string().trim().min(1).max(80),
-  })
-  .strict();
-export type LocalPlayablePlanMetadata = z.infer<typeof LocalPlayablePlanMetadataSchema>;
 
 export interface LocalRulePuzzleGrammarInput {
   readonly prompt: string;
@@ -400,7 +402,7 @@ const FORBIDDEN_NEGATION_RE =
 const FORBIDDEN_REFERENCE_RE =
   /墙上|海报|挂画|贴着|背景里|背景是|当背景|只是比喻|参考图|\b(?:poster|wallpaper|on\s+the\s+wall|background|metaphor)\b/iu;
 const FORBIDDEN_ENGINE_OR_SCOPE_RE =
-  /godot|phaser|\b2d\b|二维|像素|水墨|剪纸|赛博|霓虹|卡通|粘土|黏土|陶艺|暮光|联机|多人|对战|排行榜|开放世界|战役|卡牌|射击|弹幕|怪兽|boss|模板|二创|改编|\b(?:multiplayer|online|pvp|co-?op|levels?|stages?|chapters?|pixel|watercolor|anime|cartoon|neon|cyberpunk|clay|ceramic|noir|cards?|shooter|template|remix|adapt)\b/iu;
+  /godot|phaser|\b2d\b|二维|像素|水墨|剪纸|赛博|霓虹|卡通|粘土|黏土|陶艺|暮光|港湾|小艇|浮标|送信|码头|水豚|联机|多人|对战|排行榜|开放世界|战役|卡牌|射击|弹幕|怪兽|boss|模板|二创|改编|\b(?:multiplayer|online|pvp|co-?op|levels?|stages?|chapters?|pixel|watercolor|anime|cartoon|neon|cyberpunk|clay|ceramic|noir|harbor|harbour|buoys?|boat|dock|cards?|shooter|template|remix|adapt)\b/iu;
 
 const SUPPORTED_ART_HINT_RE =
   /^(?:tactile-clockwork-diorama|精致微缩(?:机关盒)?|黄铜(?:机械|微缩|发条)?(?:风格|画风)?|clockwork(?:\s+diorama)?|brass\s+clockwork(?:\s+style)?)$/iu;
@@ -550,7 +552,7 @@ export function matchLocalRulePuzzleGrammar(
 export function verifyLocalRulePuzzlePlanEligibility(
   grammarMatch: LocalRulePuzzleGrammarMatch | null,
   plan: LocalRulePuzzlePlanEligibilityView,
-): LocalPlayablePlanMetadata | null {
+): ClockworkLocalPlayablePlanMetadata | null {
   if (!grammarMatch) return null;
   if (plan.engineId !== "three-3d" || plan.dimension !== "3d") return null;
   if (plan.creationLane !== "capability_composition") return null;
@@ -589,7 +591,7 @@ export function verifyLocalRulePuzzlePlanEligibility(
       ? grammarMatch.preset.defaultTitleEn
       : grammarMatch.preset.defaultTitleZh;
 
-  return LocalPlayablePlanMetadataSchema.parse({
+  return ClockworkLocalPlayablePlanMetadataSchema.parse({
     eligible: true,
     engineId: "three-3d",
     skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID,
@@ -597,4 +599,28 @@ export function verifyLocalRulePuzzlePlanEligibility(
     artRecipeFamily: LOCAL_RULE_PUZZLE_ART_RECIPE_FAMILY,
     title,
   });
+}
+
+/**
+ * Clockwork-scoped scaffold hook: stamps the active preset ID into `src/board.ts`
+ * inside the private `.pressmake/.scaffold-tmp` directory prior to exclusive promotion.
+ */
+export async function applyClockworkBoardScaffoldHook(
+  scaffoldTmp: string,
+  preset: LocalRulePuzzlePresetSpec,
+): Promise<void> {
+  const boardPath = path.join(scaffoldTmp, "src/board.ts");
+  const boardSource = await readFile(boardPath, "utf8");
+  const presetMarker = 'export const ACTIVE_CLOCKWORK_PRESET_ID: ClockworkPresetId = "puzzle-box";';
+  if (!boardSource.includes(presetMarker)) {
+    throw new Error(`Template "${LOCAL_RULE_PUZZLE_SKELETON_ID}" missing ACTIVE_CLOCKWORK_PRESET_ID marker`);
+  }
+  await writeFile(
+    boardPath,
+    boardSource.replace(
+      presetMarker,
+      `export const ACTIVE_CLOCKWORK_PRESET_ID: ClockworkPresetId = ${JSON.stringify(preset.presetId)};`,
+    ),
+    "utf8",
+  );
 }
