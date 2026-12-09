@@ -526,6 +526,7 @@ async function readMarkerProjectJson(workspaceDir: string): Promise<{ projectId?
 async function measureInstantEntryInWindow(
   win: BrowserWindow,
   opts: {
+    label?: string;
     prompt: string;
     expectedTitle: string;
     returnHomeFirst: boolean;
@@ -543,6 +544,7 @@ async function measureInstantEntryInWindow(
   name: string;
   previewRev: number | null;
 }> {
+  win.webContents.focus();
   const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
     const appWin = document.getElementById("appWindow");
@@ -561,6 +563,16 @@ async function measureInstantEntryInWindow(
     const input = document.getElementById("inp-welcome-hero-idea");
     if (!(input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)) {
       throw new Error("Missing #inp-welcome-hero-idea");
+    }
+    const createBtn = document.getElementById("btn-welcome-hero-create");
+    if (!(createBtn instanceof HTMLButtonElement)) throw new Error("Missing #btn-welcome-hero-create");
+    const readyDeadline = performance.now() + 4000;
+    while (performance.now() < readyDeadline) {
+      const r = createBtn.getBoundingClientRect();
+      if (appWin?.getAttribute("data-surface") === "home" && !createBtn.disabled && r.width > 10 && r.height > 10) {
+        break;
+      }
+      await new Promise((r) => requestAnimationFrame(r));
     }
     if (opts.attachPngBase64) {
       const fileInput = document.querySelector("#home-composer-tools-slot #inp-composer-file");
@@ -583,20 +595,109 @@ async function measureInstantEntryInWindow(
     }
     input.value = opts.prompt;
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    const createBtn = document.getElementById("btn-welcome-hero-create");
-    if (!(createBtn instanceof HTMLButtonElement)) throw new Error("Missing #btn-welcome-hero-create");
+    const targetEl = opts.submitWithEnter ? input : createBtn;
+    targetEl.scrollIntoView?.({ block: "center", inline: "center" });
+    await new Promise((r) => requestAnimationFrame(r));
     const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
     const rect = createBtn.getBoundingClientRect();
+    const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
     const trigger = opts.submitWithEnter ? input : createBtn;
     const triggerType = opts.submitWithEnter ? "keydown" : "click";
+    const heroForm = document.getElementById("welcome-hero-form");
     window.__pmItem95WorkspaceFrame = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("No trusted Item 95 submit/workspace frame")), 5000);
-      const start = (event) => {
-        if (!event.isTrusted || (opts.submitWithEnter && event.key !== "Enter")) return;
+      const setupAt = performance.now();
+      let t0 = null;
+      let trustedEventFired = false;
+      let formSubmitFired = false;
+      let rafCount = 0;
+      let lastError = null;
+      let settled = false;
+      let workspacePaintTimeout = null;
+      const onError = (ev) => {
+        lastError = String(ev?.error?.message || ev?.message || "window error");
+      };
+      const onRejection = (ev) => {
+        lastError = String(ev?.reason?.message || ev?.reason || "unhandledrejection");
+      };
+      const onFormSubmit = () => {
+        formSubmitFired = true;
+      };
+      const describeEl = (el) => {
+        if (!el) return null;
+        return (el.tagName || "").toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/).slice(0, 2).join(".") : "");
+      };
+      const buildDiag = () => {
+        const ws = document.getElementById("creator-workspace");
+        const btnRect = createBtn.getBoundingClientRect();
+        const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
+        const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+        const toastEl = document.getElementById("toast");
+        const statusEl = document.getElementById("welcome-original-status");
+        const hitEl = btnRect.width > 0 && btnRect.height > 0
+          ? document.elementFromPoint(btnRect.x + btnRect.width / 2, btnRect.y + btnRect.height / 2)
+          : null;
+        return JSON.stringify({
+          label: opts.label ?? null,
+          mode: opts.submitWithEnter ? "enter" : "click",
+          elapsedSinceSetupMs: Math.round((performance.now() - setupAt) * 100) / 100,
+          elapsedSinceSubmitMs: t0 === null ? null : Math.round((performance.now() - t0) * 100) / 100,
+          trustedEventFired,
+          formSubmitFired,
+          rafCount,
+          hasFocus: document.hasFocus(),
+          visibilityState: document.visibilityState,
+          surface: appWin?.getAttribute("data-surface") ?? null,
+          activeElement: describeEl(document.activeElement),
+          inputValueLen: input.value.length,
+          buttonDisabled: createBtn.disabled,
+          buttonRect: { x: Math.round(btnRect.x), y: Math.round(btnRect.y), w: Math.round(btnRect.width), h: Math.round(btnRect.height) },
+          hitTarget: describeEl(hitEl),
+          topName: document.getElementById("top-project-name")?.textContent?.trim() ?? null,
+          expectedTitle: opts.expectedTitle,
+          previousProjectId: previous?.id ?? null,
+          projectIdentity: window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity ?? null,
+          wsHidden: ws ? ws.hidden : null,
+          wsInert: ws ? ws.hasAttribute("inert") : null,
+          chatRect: chatRect ? { w: Math.round(chatRect.width), h: Math.round(chatRect.height) } : null,
+          stageRect: stageRect ? { w: Math.round(stageRect.width), h: Math.round(stageRect.height) } : null,
+          toast: toastEl?.classList.contains("visible") ? toastEl.textContent?.trim() ?? null : null,
+          welcomeStatus: statusEl && !statusEl.classList.contains("hidden") ? statusEl.textContent?.trim() ?? null : null,
+          lastError,
+        });
+      };
+      const cleanup = () => {
+        clearTimeout(trustedInputTimeout);
+        if (workspacePaintTimeout !== null) clearTimeout(workspacePaintTimeout);
         trigger.removeEventListener(triggerType, start, true);
-        const t0 = performance.now();
-        const deadline = performance.now() + 5000;
+        heroForm?.removeEventListener("submit", onFormSubmit, true);
+        window.removeEventListener("error", onError);
+        window.removeEventListener("unhandledrejection", onRejection);
+      };
+      const fail = (prefix) => {
+        if (settled) return;
+        settled = true;
+        const diag = buildDiag();
+        cleanup();
+        reject(new Error(prefix + " " + diag));
+      };
+      const succeed = (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const trustedInputTimeout = setTimeout(() => fail("No trusted Item 95 submit/workspace frame:"), 5000);
+      const start = (event) => {
+        if (settled || !event.isTrusted || (opts.submitWithEnter && event.key !== "Enter")) return;
+        trustedEventFired = true;
+        clearTimeout(trustedInputTimeout);
+        trigger.removeEventListener(triggerType, start, true);
+        t0 = performance.now();
+        const deadline = t0 + 5000;
+        workspacePaintTimeout = setTimeout(() => fail("Timed out waiting for instant workspace paint:"), 5000);
         const pollFrame = () => {
+          if (settled) return;
+          rafCount += 1;
           const ws = document.getElementById("creator-workspace");
           const topName = document.getElementById("top-project-name")?.textContent?.trim();
           const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
@@ -615,40 +716,60 @@ async function measureInstantEntryInWindow(
             (stageRect?.width ?? 0) > 100 &&
             (stageRect?.height ?? 0) > 100
           ) {
-            clearTimeout(timeout);
-            resolve({ ms: Math.round((performance.now() - t0) * 100) / 100, identity });
+            succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity });
             return;
           }
           if (performance.now() > deadline) {
-            clearTimeout(timeout);
-            reject(new Error("Timed out waiting for instant workspace paint: surface=" + appWin?.getAttribute("data-surface") + " topName=" + topName));
+            fail("Timed out waiting for instant workspace paint:");
             return;
           }
           requestAnimationFrame(pollFrame);
         };
         requestAnimationFrame(pollFrame);
       };
+      window.addEventListener("error", onError);
+      window.addEventListener("unhandledrejection", onRejection);
+      heroForm?.addEventListener("submit", onFormSubmit, true);
       trigger.addEventListener(triggerType, start, true);
     });
     window.__pmItem95WorkspaceFrame.catch(() => {});
     if (opts.submitWithEnter) input.focus();
-    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    return clickPoint;
   })()`)) as { x: number; y: number };
 
+  win.webContents.focus();
   const devtools = win.webContents.debugger;
-  devtools.attach("1.3");
+  if (!devtools.isAttached()) devtools.attach("1.3");
   try {
+    await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     if (opts.submitWithEnter) {
-      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
-      await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyDown" });
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
     } else {
-      const mouse = { ...inputPoint, button: "left", clickCount: 1 };
-      await devtools.sendCommand("Input.dispatchMouseEvent", { ...mouse, type: "mousePressed" });
-      await devtools.sendCommand("Input.dispatchMouseEvent", { ...mouse, type: "mouseReleased" });
+      const x = Math.round(inputPoint.x);
+      const y = Math.round(inputPoint.y);
+      await devtools.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await devtools.sendCommand("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x,
+        y,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+      });
+      await devtools.sendCommand("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x,
+        y,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+      });
     }
   } finally {
-    devtools.detach();
+    await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+    if (devtools.isAttached()) devtools.detach();
   }
   return (await win.webContents.executeJavaScript(`(async () => {
     const { ms: workspaceMs, identity } = await window.__pmItem95WorkspaceFrame;
@@ -685,17 +806,30 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   dispose: () => Promise<void>;
 }> {
   params.ipc.dispose();
+  if (!params.win.isDestroyed()) {
+    params.win.destroy();
+  }
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
+  // Offscreen rendering (OSR) with 60Hz frame pacing prevents Windows hidden-HWND 1Hz rAF
+  // throttling and 1024x768 work-area viewport clamping while staying invisible (`show: false`).
   const win = new BrowserWindow({
     show: false,
     width: 1360,
     height: 860,
+    useContentSize: true,
+    enableLargerThanScreen: true,
+    paintWhenInitiallyHidden: true,
     title: "Press Make",
+    backgroundColor: "#121212",
     webPreferences: {
       session: sess,
       preload: params.preloadPath,
+      offscreen: {
+        useSharedTexture: false,
+        deviceScaleFactor: 1,
+      },
       webgl: !params.forceCanvas2d,
       sandbox: true,
       contextIsolation: true,
@@ -704,6 +838,10 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
       backgroundThrottling: false,
     },
   });
+  win.setContentSize(1360, 860);
+  win.webContents.setFrameRate(60);
+  win.webContents.setAudioMuted(true);
+  win.webContents.on("paint", () => {});
   const ipc = params.registerDesktopIpc({
     mainWindow: win,
     worker: params.worker,
@@ -715,6 +853,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   });
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
   await waitForWorkbenchReady(win);
+  win.webContents.focus();
   return {
     win,
     sess,
@@ -764,6 +903,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
 
     // Sample 1: Cold keyless 2D
     const s1 = await measureInstantEntryInWindow(win, {
+      label: "cold-keyless-2d",
       prompt: "做一个 2D 像素风霓虹屋顶跳跃游戏",
       expectedTitle: "2D 像素风霓虹屋顶跳跃游戏",
       returnHomeFirst: false,
@@ -782,6 +922,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
 
     // Sample 2: Warm keyless F1 3D (after previous project)
     const s2 = await measureInstantEntryInWindow(win, {
+      label: "warm-keyless-f1-3d",
       prompt: "帮我做个写实f1赛车游戏",
       expectedTitle: "写实 F1 赛车游戏",
       submitWithEnter: true,
@@ -803,6 +944,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     // Sample 3: Warm keyless 2D with real PNG attachment (persisted to IDB for Phase 2 restart verification)
     const keylessImgPrompt = "做一个 2D 海岛送货冒险游戏";
     const s3 = await measureInstantEntryInWindow(win, {
+      label: "warm-keyless-2d-image",
       prompt: keylessImgPrompt,
       expectedTitle: "2D 海岛送货冒险游戏",
       returnHomeFirst: true,
@@ -844,6 +986,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
 
     // Sample 4 & 5: Additional warm after-previous-project samples (2D & 3D)
     const s4 = await measureInstantEntryInWindow(win, {
+      label: "warm-keyless-2d-2",
       prompt: "做一个横版像素跑酷游戏",
       expectedTitle: "横版像素跑酷游戏",
       returnHomeFirst: true,
@@ -862,6 +1005,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     });
 
     const s5 = await measureInstantEntryInWindow(win, {
+      label: "warm-keyless-3d-2",
       prompt: "做一个 3D 雪山滑雪竞速游戏",
       expectedTitle: "3D 雪山滑雪竞速游戏",
       returnHomeFirst: true,
@@ -901,6 +1045,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     })()`);
     await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
     await waitForWorkbenchReady(win);
+    win.webContents.focus();
 
     // Intercept runAgentTurn in-process (zero network) and hold the real SQLite activeAttemptId lease open while we rename!
     params.aiRuntime.runAgentTurn = async (turn, onEvent, signal) => {
@@ -957,6 +1102,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
 
     // Sample 6: Connected AI + real PNG image + F1 prompt -> instant workspace entry -> live Agent turn!
     const s6 = await measureInstantEntryInWindow(win, {
+      label: "connected-f1-3d-image",
       prompt: "帮我做个写实f1赛车游戏",
       expectedTitle: "写实 F1 赛车游戏",
       returnHomeFirst: false,

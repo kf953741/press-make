@@ -2543,6 +2543,29 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(hKeyless.dom.composerInput.value).toBe("帮我做个写实f1赛车游戏");
     expect(hKeyless.setComposerPromptStyleSpy).toHaveBeenCalledWith("sunlit-craft-ceramic");
     expect(hKeyless.dom.welcomeOverlay.classList.contains("hidden")).toBe(true);
+
+    // 5. Returning to Home before async stage.unmount settles must NOT steal focus back to workspace composer
+    let resolveUnmount!: () => void;
+    const unmountPromise = new Promise<void>((resolve) => {
+      resolveUnmount = resolve;
+    });
+    const hFocusRace = makeR5AHarness({
+      aiReady: false,
+      unmountImpl: () => unmountPromise,
+    });
+    const composerFocusSpy = vi.spyOn(hFocusRace.dom.composerInput, "focus");
+    hFocusRace.dom.inpWelcomeHeroIdea.value = "做一个 2D 像素风霓虹屋顶跳跃游戏";
+    hFocusRace.submitSync();
+    await vi.waitFor(() => expect(hFocusRace.createCalls).toHaveLength(1));
+    await vi.waitFor(() => expect(hFocusRace.dom.welcomeOverlay.classList.contains("hidden")).toBe(true));
+    expect(composerFocusSpy).toHaveBeenCalledTimes(1);
+    composerFocusSpy.mockClear();
+
+    // User returns to Home while previous stage.unmount is still settling
+    hFocusRace.dom.welcomeOverlay.classList.remove("hidden");
+    resolveUnmount();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(composerFocusSpy).not.toHaveBeenCalled();
   });
 
   it("supports titlebar & Hub active/inactive rename (including during an active turn) and suppresses stale pre-rename snapshot & list callbacks", async () => {

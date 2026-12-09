@@ -3797,3 +3797,46 @@ it("Item 95: instantOriginal strict schema, same-UUID re-entry & verifier, activ
     await rm(externalRoot, { recursive: true, force: true });
   }
 }, 60_000);
+
+it("ignores Windows missing-overlay errors in setWindowTheme while rethrowing unexpected overlay errors", async () => {
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+  const setBackgroundColor = vi.fn();
+  const setTitleBarOverlay = vi.fn(() => {
+    throw new TypeError("Titlebar overlay is not enabled");
+  });
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+  const controller = registerDesktopIpc({
+    mainWindow: {
+      isDestroyed: () => false,
+      webContents: sender,
+      setBackgroundColor,
+      setTitleBarOverlay,
+    } as unknown as BrowserWindow,
+    worker: { onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: os.tmpdir(),
+    isPackaged: true,
+  });
+  try {
+    await expect(invoke(IPC_CHANNELS.setWindowTheme, { theme: "light" })).resolves.toEqual({
+      ok: true,
+      theme: "light",
+    });
+    expect(setBackgroundColor).toHaveBeenCalledWith("#EFEFED");
+    expect(setTitleBarOverlay).toHaveBeenCalledTimes(1);
+
+    setTitleBarOverlay.mockImplementationOnce(() => {
+      throw new Error("Unexpected DWM theme failure");
+    });
+    await expect(invoke(IPC_CHANNELS.setWindowTheme, { theme: "dark" })).rejects.toThrow(
+      /Unexpected DWM theme failure/,
+    );
+  } finally {
+    controller.dispose();
+    if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+  }
+});

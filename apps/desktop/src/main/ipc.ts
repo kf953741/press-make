@@ -3305,11 +3305,18 @@ export function registerDesktopIpc(params: {
     if (!params.mainWindow.isDestroyed()) {
       params.mainWindow.setBackgroundColor(isLight ? "#EFEFED" : "#121212");
       if (process.platform === "win32" && typeof params.mainWindow.setTitleBarOverlay === "function") {
-        params.mainWindow.setTitleBarOverlay({
-          color: isLight ? "#ECECE9" : "#121212",
-          symbolColor: isLight ? "#1A1A18" : "#ECECEC",
-          height: 38,
-        });
+        try {
+          params.mainWindow.setTitleBarOverlay({
+            color: isLight ? "#ECECE9" : "#121212",
+            symbolColor: isLight ? "#1A1A18" : "#ECECEC",
+            height: 38,
+          });
+        } catch (err) {
+          // Offscreen or standard-frame windows on Windows do not enable a native titlebar overlay.
+          if (!/titlebar overlay is not enabled/i.test(err instanceof Error ? err.message : String(err))) {
+            throw err;
+          }
+        }
       }
     }
     return { ok: true, theme: req.theme };

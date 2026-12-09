@@ -3102,7 +3102,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
       if (handoffCancelled) {
         context.stream.removeNoteBySubmissionKey?.(submissionKey);
-        restorePendingDraftInComposer({ focus: true, cancelled: true });
+        restorePendingDraftInComposer({ focus: surfaceOk, cancelled: true });
         context.stream.addNote("agent", "已取消本轮 AI 创作，已保留你的项目与输入草稿。");
         emitStorageDegradationNotice(false);
         return;
@@ -3174,7 +3174,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       if (willAttemptAutoDispatch) {
         context.stream.removeNoteBySubmissionKey?.(submissionKey);
       }
-      restorePendingDraftInComposer({ focus: true });
+      restorePendingDraftInComposer({ focus: surfaceOk });
       emitStorageDegradationNotice(false);
       context.stream.addNote("agent", `已创建 ${engineDisplayName(snap.project.engineId)} 项目「${snap.project.name}」。`, {
         subtext: !aiNowReady
