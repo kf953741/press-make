@@ -12,7 +12,9 @@ import {
   buildVerifiedSelectedObject,
   computeNormalizedPointEditSelection,
   createStagePointEditController,
+  describePointEditAttachmentHint,
   formatPointEditSummaryLine,
+  hasDeclaredLivePointEditProps,
   isCrossVerifiedPointEditHit,
   isPointEditSampleStale,
   mapNormalizedRectToImageCrop,
@@ -2116,6 +2118,557 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       controller.drainPromptQueueIfIdle();
       await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringContaining("尚未保存"), 4200));
       expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+    } finally {
+      controller.disposePromptQueueAndRetry();
+    }
+  });
+
+  it("distinguishes declared live entities from pixel references, rejects duplicate IDs & exact overlap occlusion, and tolerates stationary live ticks", () => {
+    const preview = makePreview({ revision: 1, artifactDigestHex: "d".repeat(64) });
+    const baseViewport = {
+      cssWidth: 800,
+      cssHeight: 450,
+      dpr: 2,
+      contentRect: { x: 0, y: 0, width: 800, height: 450 },
+    };
+    const heroObj: ProjectedStageObject = {
+      objectId: "hero-actor",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      screenBounds: { x: 0.42, y: 0.42, w: 0.12, h: 0.14 },
+      worldPos: { x: 0, y: 0, z: 0 },
+      editableProps: [
+        { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+        { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+      ],
+      props: { color: "#38bdf8", scale: 1, frameTick: 10 },
+    };
+    const baseProj: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 123,
+      phase: "playing",
+      tick: 10,
+      viewport: baseViewport,
+      objects: [heroObj],
+    });
+    const nextTickSameLayout: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 123,
+      phase: "playing",
+      tick: 18,
+      viewport: baseViewport,
+      objects: [{ ...heroObj, props: { color: "#38bdf8", scale: 1, frameTick: 18, liveVel: 0 } }],
+    });
+    expect(matchesStablePointEditProjection(nextTickSameLayout, baseProj)).toBe(true);
+
+    // Moved layout or changed declared prop value or declaration schema invalidates frame stability
+    expect(
+      matchesStablePointEditProjection({
+        ...baseProj,
+        tick: 18,
+        objects: [{ ...heroObj, screenBounds: { x: 0.48, y: 0.42, w: 0.12, h: 0.14 } }],
+      }, baseProj),
+    ).toBe(false);
+    expect(
+      matchesStablePointEditProjection({
+        ...baseProj,
+        tick: 18,
+        objects: [{ ...heroObj, props: { color: "#ef4444", scale: 1 } }],
+      }, baseProj),
+    ).toBe(false);
+
+    // Duplicate objectIds fail closed
+    const dupProj: StageProjectionSnapshot = {
+      ...baseProj,
+      objects: [heroObj, { ...heroObj, screenBounds: { x: 0.1, y: 0.1, w: 0.1, h: 0.1 } }],
+    };
+    expect(
+      buildVerifiedPointEditEntityBinding({
+        hit: heroObj,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.48, y: 0.49 },
+        projection: dupProj,
+      }),
+    ).toBeNull();
+
+    // Exact-overlap depth-uncertain siblings at clicked point fail closed
+    const overlapProj: StageProjectionSnapshot = {
+      ...baseProj,
+      objects: [
+        heroObj,
+        {
+          ...heroObj,
+          objectId: "decoy-actor",
+          label: "替身",
+          screenBounds: { x: 0.42, y: 0.42, w: 0.12, h: 0.14 },
+          worldPos: { x: 0, y: 0, z: 0 },
+        },
+      ],
+    };
+    expect(
+      buildVerifiedPointEditEntityBinding({
+        hit: heroObj,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.48, y: 0.49 },
+        projection: overlapProj,
+      }),
+    ).toBeNull();
+
+    // Valid hit + proven epoch => direct_entity hint; unproven epoch or undeclared entity => pixel_reference hint
+    const validBinding = buildVerifiedPointEditEntityBinding({
+      hit: heroObj,
+      stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.48, y: 0.49 },
+      projection: baseProj,
+    });
+    expect(validBinding).not.toBeNull();
+    expect(hasDeclaredLivePointEditProps(heroObj)).toBe(true);
+    expect(
+      describePointEditAttachmentHint({ verifiedEntityBinding: validBinding, hasProvenEpoch: true }),
+    ).toMatchObject({
+      mode: "direct_entity",
+      chipLabel: "已点中「主角」· 可直接调整",
+      statusSummary: "已点中物体，可以直接调整",
+    });
+    expect(
+      describePointEditAttachmentHint({ verifiedEntityBinding: validBinding, hasProvenEpoch: false }),
+    ).toMatchObject({
+      mode: "pixel_reference",
+      chipLabel: "这是一张位置参考图",
+      statusSummary: "这是一张位置参考图",
+    });
+
+    // Bilingual normalization & dual-sided doc+stage live policy validation
+    const pointedDocEntity = {
+      entityId: "hero-actor",
+      sceneId: "arena-main",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      tuningKeys: ["moveSpeed"],
+      assetSlotId: null,
+      editableProps: heroObj.editableProps!,
+      props: { color: "#38bdf8", scale: 1 },
+    };
+    const camDocEntity = {
+      entityId: "main-camera",
+      sceneId: "arena-main",
+      label: "主镜头",
+      kind: "camera",
+      aliases: ["camera"],
+      tuningKeys: [],
+      assetSlotId: null,
+      editableProps: [
+        { key: "posZ", label: "镜头距离", group: "camera" as const, type: "number" as const, min: -200, max: 200, step: 0.2, applyPolicy: "live" as const },
+      ],
+      props: { posZ: 12 },
+    };
+
+    expect(
+      normalizePointEditPrompt({
+        text: "make the hero a bit bigger",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: true, intent: "entity", normalizedText: "make a little bigger" });
+
+    expect(
+      normalizePointEditPrompt({
+        text: "pull the camera back a bit",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: true, intent: "camera", normalizedText: "move the camera back" });
+
+    // Multi-camera ambiguity fails closed
+    expect(
+      normalizePointEditPrompt({
+        text: "把主镜头再拉远一点",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity, { ...camDocEntity, entityId: "alt-camera", label: "副镜头" }],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: false, reason: "ambiguous_multiple_cameras" });
+
+    // Doc vs Stage type/policy mismatch fails closed in validatePointEditResolutionScope
+    const mismatchedScope = validatePointEditResolutionScope({
+      resolution: {
+        kind: "edit_command",
+        usedRemoteModel: false,
+        command: {
+          operationId: "op-1",
+          projectSessionEpoch: 3,
+          expectedDocumentRevision: 2,
+          target: { kind: "material", entityId: "hero-actor" },
+          patch: { color: "#ef4444" },
+          applyPolicy: "live",
+          source: "chat",
+        },
+        summary: "ok",
+        matchedField: "hero-actor.color",
+        confidence: "exact",
+      },
+      intent: "entity",
+      expectedEntityId: "hero-actor",
+      documentView: {
+        schemaVersion: 1,
+        projectId: "proj-1",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        documentRevision: 2,
+        specs: [],
+        values: {},
+        entities: [pointedDocEntity],
+        assetSlots: [],
+      },
+      stageProjection: {
+        ...baseProj,
+        tick: 12,
+        objects: [
+          {
+            ...heroObj,
+            editableProps: [
+              { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "next_restart" },
+            ],
+          },
+        ],
+      },
+    });
+    expect(mismatchedScope).toEqual({ ok: false, reason: "field_not_live_in_doc_and_stage" });
+  });
+
+  it("enforces proven epoch at capture time, performs cold on-demand coalesced projection sync before first submit, and records local edit diagnostics", async () => {
+    const digest = "c".repeat(64);
+    const preview = makePreview({ revision: 1, artifactDigestHex: digest });
+    const heroStageObj: ProjectedStageObject = {
+      objectId: "hero-actor",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      screenBounds: { x: 0.4, y: 0.4, w: 0.14, h: 0.14 },
+      worldPos: { x: 0, y: 0, z: 0 },
+      editableProps: [
+        { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+        { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+      ],
+      props: { color: "#38bdf8", scale: 1 },
+    };
+    const stageProjection: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 77,
+      phase: "playing",
+      tick: 14,
+      appliedRevision: 0,
+      viewport: {
+        cssWidth: 800,
+        cssHeight: 450,
+        dpr: 2,
+        contentRect: { x: 0, y: 0, width: 800, height: 450 },
+      },
+      objects: [heroStageObj],
+    });
+    const verifiedBinding = buildVerifiedPointEditEntityBinding({
+      hit: heroStageObj,
+      stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.47, y: 0.47 },
+      projection: stageProjection,
+    })!;
+
+    let persistedEntities: EditableDocumentView["entities"] = [];
+    let docRev = 0;
+    let syncEntityCalls = 0;
+    const makeHostSnap = (): CreatorSessionSnapshot => ({
+      projectId: "proj-1",
+      projectSessionId: preview.projectSessionId,
+      projectSessionEpoch: 5,
+      documentRevision: docRev,
+      activeRuntimeRevision: docRev,
+      lastStageAckRevision: docRev,
+      dirty: docRev > 1,
+      canUndo: docRev > 1,
+      canRedo: false,
+      undoCount: Math.max(0, docRev - 1),
+      redoCount: 0,
+      lastCheckpointId: null,
+      documentView: {
+        schemaVersion: 1,
+        projectId: "proj-1",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        documentRevision: docRev,
+        specs: [],
+        values: {},
+        entities: persistedEntities,
+        assetSlots: [],
+      },
+    });
+
+    const submitAgentTurn = vi.fn(async () => ({ workspaceConflict: true }));
+    const notes: Array<{ role: string; text: string }> = [];
+    const showToast = vi.fn();
+    const desktop = {
+      submitAgentTurn,
+      getCreatorSessionState: vi.fn(async (req: { syncEntities?: Array<Record<string, unknown>> }) => {
+        if (req.syncEntities) {
+          syncEntityCalls += 1;
+          persistedEntities = req.syncEntities.map((raw) => ({
+            entityId: String(raw.objectId ?? raw.entityId ?? ""),
+            sceneId: String(raw.sceneId ?? "arena-main"),
+            label: String(raw.label ?? raw.objectId ?? ""),
+            kind: String(raw.kind ?? "player"),
+            aliases: Array.isArray(raw.aliases) ? (raw.aliases as string[]) : undefined,
+            tuningKeys: Array.isArray(raw.tuningKeys) ? (raw.tuningKeys as string[]) : [],
+            assetSlotId: typeof raw.assetSlotId === "string" ? raw.assetSlotId : null,
+            editableProps: Array.isArray(raw.editableProps)
+              ? (raw.editableProps as EditableDocumentView["entities"][number]["editableProps"])
+              : [],
+            props: ((raw.props as Record<string, unknown> | undefined) ?? {}) as EditableDocumentView["entities"][number]["props"],
+          }));
+        }
+        return makeHostSnap();
+      }),
+      resolveDeclaredNaturalLanguageEdit: vi.fn(async (req: { text: string; selectedEntityId?: string }) => {
+        if (persistedEntities.length === 0 || req.selectedEntityId !== "hero-actor") {
+          return { kind: "not_declared", reason: "no_entity", suggestedPath: "coding_agent" } as NaturalLanguageEditResolution;
+        }
+        if (!/红|red/i.test(req.text)) {
+          return { kind: "not_declared", reason: "no_match", suggestedPath: "coding_agent" } as NaturalLanguageEditResolution;
+        }
+        return {
+          kind: "edit_command",
+          usedRemoteModel: false,
+          command: {
+            operationId: "op-cold-sync-1",
+            projectSessionEpoch: 5,
+            expectedDocumentRevision: docRev,
+            target: { kind: "material", entityId: "hero-actor" },
+            patch: { color: "#ef4444" },
+            applyPolicy: "live",
+            source: "chat",
+          },
+          summary: "主角颜色已改为 #ef4444",
+          matchedField: "hero-actor.color",
+          confidence: "exact",
+        } as NaturalLanguageEditResolution;
+      }),
+      dispatchEditCommand: vi.fn(async (req: { command: EditCommand }) => {
+        docRev += 1;
+        persistedEntities = persistedEntities.map((e) =>
+          e.entityId === "hero-actor" ? { ...e, props: { ...e.props, ...req.command.patch } } : e,
+        );
+        return {
+          snapshot: makeHostSnap(),
+          result: {
+            status: "accepted",
+            operationId: req.command.operationId,
+            normalizedPatch: req.command.patch,
+            documentRevision: docRev,
+            impactScope: "object_prop",
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+        } as DispatchEditCommandResponse;
+      }),
+      ackStageRevision: vi.fn(async () => ({ accepted: true, snapshot: makeHostSnap() })),
+    } as unknown as PressMakeDesktopBridge;
+
+    const stage = {
+      getCurrentPreview: () => preview,
+      getMountGeneration: () => 10,
+      getAbState: () => null,
+      getBridgeMode: () => "connected",
+      isCandidatePreview: () => false,
+      getLastProjection: () => stageProjection,
+      bridge: {
+        readPointEditFrame: vi.fn(async () => stageProjection),
+        getLastProjection: () => stageProjection,
+        pick: vi.fn(async () => heroStageObj),
+        onProjection: () => () => {},
+        patchObject: vi.fn(
+          async (
+            objectId: string,
+            patch: Record<string, unknown>,
+            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+          ) => ({
+            ok: true,
+            objectId,
+            appliedKeys: Object.keys(patch),
+            rejectedKeys: [],
+            props: patch,
+            appliedRevision: meta.documentRevision,
+            applyPolicy: meta.applyPolicy,
+            ack: {
+              ok: true,
+              operationId: meta.operationId,
+              appliedRevision: meta.documentRevision,
+              entityId: objectId,
+              appliedProps: patch,
+              applyPolicy: meta.applyPolicy,
+            },
+          }),
+        ),
+      },
+    } as unknown as SingleStageController;
+
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", { createElement: () => new FakeElement() });
+    const elements = new Map<string, FakeElement>();
+    const dom = new Proxy({}, {
+      get(_target, key: string) {
+        if (!elements.has(key)) elements.set(key, new FakeElement());
+        return elements.get(key);
+      },
+    }) as Record<string, FakeElement>;
+
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      project: { projectId: "proj-1", name: "Demo", engineId: "phaser-2d", skeletonId: "blank" },
+      projectSessionId: preview.projectSessionId,
+      pointers: { previewRev: 1, casVersion: 1 },
+      revisions: [{ revision: 1, artifactDigestHex: digest }],
+    } as NonNullable<typeof state.project.snapshot>;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => state.project.snapshot,
+    });
+
+    const controller = createTurnController({
+      dom,
+      state,
+      desktop,
+      stage,
+      creatorSession,
+      shell: {
+        isAnyWriteRunning: () => false,
+        isSyncPendingSnapshot: () => false,
+        isCurrentWorkspaceRevision: () => true,
+        showToast,
+        updateStatusChrome: vi.fn(),
+      },
+      settings: { t: (key: string) => key, isAiReady: () => true },
+      skills: { closeSkillMentionPopover: vi.fn() },
+      assets: { renderAssetsPanel: vi.fn() },
+      tuning: { renderTuningPanel: vi.fn() },
+      preview: { hasUsableStageBox: () => true, captureStageFreezeUrl: vi.fn(async () => null), clearSelectionUi: vi.fn() },
+      stream: {
+        expandLiveTimeline: vi.fn(),
+        renderStream: vi.fn(),
+        addNote: (role: string, text: string) => notes.push({ role, text }),
+        getCurrentAiErrorContext: () => ({}),
+      },
+      liveGrowth: { hasMilestoneCandidate: () => false, beginTurn: vi.fn(), finishTurn: vi.fn() },
+    } as unknown as Parameters<typeof createTurnController>[0]);
+
+    try {
+      const samplePayload = {
+        croppedPngDataUrl: VALID_PNG_DATA_URL,
+        sample: {
+          projectSessionId: preview.projectSessionId,
+          mountGeneration: 10,
+          artifactDigestHex: digest,
+          revision: 1,
+          coordSpace: "game-content" as const,
+          interactionKind: "point" as const,
+          viewportCss: { width: 800, height: 450, dpr: 2, pageZoom: 1 },
+          imagePx: { width: 1600, height: 900 },
+          normalizedRect: { x: 0.43, y: 0.43, w: 0.08, h: 0.08 },
+          normalizedPoint: { x: 0.47, y: 0.47 },
+          sceneId: "arena-main",
+          seed: 77,
+          snapshotTick: 14,
+          phase: "playing" as const,
+          appliedRevision: 0,
+          selectedObject: {
+            sceneId: "arena-main",
+            stableObjectId: "hero-actor",
+            label: "主角",
+            kind: "player",
+          },
+        },
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        verifiedEntityBinding: verifiedBinding,
+      };
+
+      // 1. Capture BEFORE initial session epoch is proven => stays strictly pixel reference (never forged live binding!)
+      expect(controller.attachPointEditSample(samplePayload)).toEqual({ ok: true });
+      expect((dom.composerInput as unknown as { placeholder: string }).placeholder).toContain("位置参考图");
+      // Background syncFromProject was triggered on attach; wait for epoch to become proven
+      await vi.waitFor(() => expect(creatorSession.getSnapshot()?.projectSessionEpoch).toBe(5));
+      // Submitting that old pre-epoch attachment still treats it as a pixel reference (never forges live binding)
+      dom.composerInput!.value = "改成红色";
+      await controller.handleComposerSubmit();
+      expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+      expect(desktop.dispatchEditCommand).not.toHaveBeenCalled();
+      expect(syncEntityCalls).toBe(0);
+      controller.resetComposerAttachments();
+
+      // 2. Capture AFTER epoch is proven, while Host doc STILL has 0 entities =>
+      // first submit triggers ONE cold on-demand sync, re-verifies frame, dispatches live EditCommand, 0 extra AI turns!
+      controller.resetLocalEditDiagnostics();
+      expect(controller.attachPointEditSample(samplePayload)).toEqual({ ok: true });
+      expect((dom.composerInput as unknown as { placeholder: string }).placeholder).toContain("已点中物体「主角」，可以直接调整");
+      dom.composerInput!.value = "改成红色";
+      await controller.handleComposerSubmit();
+
+      expect(syncEntityCalls).toBe(1);
+      expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+      expect(desktop.dispatchEditCommand).toHaveBeenCalledTimes(1);
+      expect(desktop.ackStageRevision).toHaveBeenCalledTimes(1);
+      expect(notes.some((n) => n.text.includes("舞台已更新"))).toBe(true);
+      expect(controller.getLocalEditDiagnostics()).toMatchObject({
+        confirmedLive: 1,
+        coldProjectionSyncCount: 1,
+        runtimeUndeclared: 0,
+        frameOrProjectInvalidated: 0,
+        ackMismatch: 0,
+      });
+
+      // 3. Unmatched sentence increments sentenceUnmatched and falls back cleanly to AI
+      const nextFrame: StageProjectionSnapshot = { ...stageProjection, appliedRevision: docRev, tick: 15 };
+      (stage.bridge.readPointEditFrame as ReturnType<typeof vi.fn>).mockResolvedValue(nextFrame);
+      (stage.bridge.getLastProjection as ReturnType<typeof vi.fn>) = vi.fn(() => nextFrame);
+      const nextBinding = buildVerifiedPointEditEntityBinding({
+        hit: heroStageObj,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.47, y: 0.47 },
+        projection: nextFrame,
+      })!;
+      expect(
+        controller.attachPointEditSample({
+          ...samplePayload,
+          sample: { ...samplePayload.sample, snapshotTick: 15, appliedRevision: docRev },
+          verifiedEntityBinding: nextBinding,
+        }),
+      ).toEqual({ ok: true });
+      dom.composerInput!.value = "改成红色并且顺便加一个连击系统";
+      await controller.handleComposerSubmit();
+      expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+      expect(controller.getLocalEditDiagnostics().sentenceUnmatched).toBe(1);
     } finally {
       controller.disposePromptQueueAndRetry();
     }

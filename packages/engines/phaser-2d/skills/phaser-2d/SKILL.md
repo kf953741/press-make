@@ -47,7 +47,34 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Touch targets ≥44×44 px, ≥8 px apart in bottom thumb zones, carrying `data-pm-action`; hide desktop key hints on touch.
 
 ## 8. Stage direct-edit bridge & 0-token real-time refinement
-- `createStageDirectEditBridge` (`@pressmake/game-sdk`): supply pickable heroes, props, and cameras through `getObjects` with `objectId`, depth/zIndex, `tuningKeys`, `assetSlotId`, and `editableProps`; apply live patches at 0 tokens without reload.
+- `createStageDirectEditBridge` (`@pressmake/game-sdk`): project primary pickable actors/props (`objectId`, `aliases`, `zIndex`, real camera-transformed `screenBounds`, `tuningKeys`, `assetSlotId`, `editableProps` with `applyPolicy: "live"`) and a single `main-camera` (`zoom`) so color/scale/speed/camera edits apply live at 0 tokens with honest ACK and persist across reloads (`bridge.hydrateInitialDocument()` after `create()`). Never hardcode `screenBounds` or return `ok: true` without mutating the live Phaser object.
+
+```ts
+// Compute normalized [0..1] game-content bounds via cameras.main.matrix + getBounds(); wire real setters for ACK:
+const stageBridge = createStageDirectEditBridge({
+  getObjects: () => [
+    {
+      sceneId: "main", objectId: "hero-actor", label: "主角", kind: "player", aliases: ["hero", "player", "主角"],
+      zIndex: 10, pickable: true, screenBounds: projectBounds(scene, hero),
+      editableProps: [
+        { key: "color", label: "颜色", group: "material", type: "color", defaultValue: "#38bdf8", applyPolicy: "live" },
+        { key: "scale", label: "缩放", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, unit: "x", defaultValue: 1, applyPolicy: "live" },
+        { key: "moveSpeed", label: "移动速度", group: "prop", type: "number", min: 80, max: 520, step: 20, unit: "px/s", defaultValue: 240, applyPolicy: "live" },
+      ],
+      props: { color: heroColor, scale: heroScale, moveSpeed },
+    },
+    {
+      sceneId: "main", objectId: "main-camera", label: "主镜头", kind: "camera", aliases: ["camera", "镜头"],
+      pickable: false, editableProps: [{ key: "zoom", label: "镜头缩放", group: "camera", type: "number", min: 0.5, max: 2, step: 0.1, defaultValue: 1, applyPolicy: "live" }],
+      props: { zoom: scene.cameras.main.zoom },
+    },
+  ],
+  onLiveObjectPatch: (id, patch, meta) => applySafePhaserPatch(id, patch, meta.applyPolicy), // mutate real fill/tint, visual scale, moveSpeed, camera.setZoom before returning { ok: true, props, applyPolicy }
+  getStateSummary: () => ({ sceneId: "main", seed, phase, tick, score }),
+  isReady: () => ready,
+});
+```
+
 - Record fixed deterministic replay checkpoints/bookmarks (`initial`, `core_action`, `success`) so layout, palette, and feel tuning verify reproducibly while code edits stay inside small behavior modules. Keep picking depth-sorted.
 
 ## 9. Verify

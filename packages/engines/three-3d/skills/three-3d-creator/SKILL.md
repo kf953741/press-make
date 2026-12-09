@@ -39,9 +39,16 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
     onReset(_c, s) { void s; t = 0; y = 0; h.rotation.set(0, 0, 0); },
     onFixedStep(_c, dt) { t += dt; y = t * 0.6; h.rotation.y = y; g?.update(dt); },
     onFrame(_c, dt) { void dt; h.rotation.y = y; },
-    getState() { return { metrics: { t: Number(t.toFixed(3)) }, objects: [{ objectId: "hero", kind: "hero", label: "Hero", object3d: h }] }; },
+    getState() { return { metrics: { t: Number(t.toFixed(3)) }, objects: [{ objectId: "hero", kind: "hero", label: "Hero", aliases: ["hero", "player", "主角"], object3d: h, tuningKeys: ["moveSpeed"] }] }; },
   });
 }
+// Mount createStageDirectEditBridge on the returned handle so color/scale/camera/moveSpeed live-edit with honest ACK & reload persistence:
+// createStageDirectEditBridge({
+//   getObjects: () => game.getProjectionObjects(), tuningSpecs, getTuning: () => game.getTuning(),
+//   onLiveTuningPatch: (patch) => game.setTuning(patch),
+//   onLiveObjectPatch: (id, patch, meta) => game.applyObjectPatch(id, patch, meta),
+//   getStateSummary: () => game.getStateSummary(), isReady: () => game.isReady(), depthOrder: "lower-first",
+// }).mountPreviewBridge();
 ```
 
 `src/config.json` (`category`: `feel|difficulty|presentation|accessibility`; values align to `min+k*step`, 1:1 keys):

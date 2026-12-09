@@ -9,12 +9,15 @@ import type {
   EditCommandSource,
   EditCommandTarget,
   EditPatchValue,
+  EditableEntityBinding,
+  EditablePropSpec,
   NaturalLanguageEditResolution,
   StagePatchAck,
 } from "@pressmake/protocol";
 import type { SingleStageController } from "../stage-controller.js";
 import type {
   PressMakeDesktopBridge,
+  ProjectedStageObject,
   SlotPreviewExpectation,
   StageProjectionSnapshot,
   StudioProjectSnapshot,
@@ -122,6 +125,184 @@ export interface CreatorSessionRecoveryState {
   readonly archivedJournalFile?: string;
 }
 
+export interface SyncStageProjectionOptions {
+  readonly expectedEpoch?: number;
+  readonly expectedMountGeneration?: number;
+  readonly onDemand?: boolean;
+}
+
+const PROJECTION_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+function getAnnotatedProjectionEntities(
+  projection: Pick<StageProjectionSnapshot, "sceneId" | "objects">,
+): ProjectedStageObject[] {
+  return projection.objects.filter(
+    (o) =>
+      Boolean(o.objectId?.trim()) &&
+      ((o.editableProps && o.editableProps.length > 0) ||
+        (o.tuningKeys && o.tuningKeys.length > 0) ||
+        Boolean(o.assetSlotId) ||
+        o.kind === "camera"),
+  );
+}
+
+function canonicalizeEditablePropSpec(spec: EditablePropSpec, entityKind: string) {
+  return {
+    key: spec.key,
+    label: spec.label ?? null,
+    group: spec.group ?? (entityKind === "camera" ? "camera" : "prop"),
+    type: spec.type,
+    min: typeof spec.min === "number" && Number.isFinite(spec.min) ? spec.min : null,
+    max: typeof spec.max === "number" && Number.isFinite(spec.max) ? spec.max : null,
+    step: typeof spec.step === "number" && Number.isFinite(spec.step) ? spec.step : null,
+    unit: spec.unit ?? null,
+    options: spec.options ? [...spec.options] : null,
+    defaultValue: spec.defaultValue ?? null,
+    applyPolicy: spec.applyPolicy ?? "live",
+    aliases: spec.aliases
+      ? [...new Set(spec.aliases.map((a) => a.trim()).filter(Boolean))].sort()
+      : null,
+  };
+}
+
+function canonicalizeEntityDeclaration(
+  entity: {
+    readonly objectId: string;
+    readonly sceneId?: string;
+    readonly parentId?: string;
+    readonly label: string;
+    readonly kind: string;
+    readonly assetSlotId?: string | null;
+    readonly tuningKeys?: readonly string[];
+    readonly aliases?: readonly string[];
+    readonly editableProps?: readonly EditablePropSpec[];
+  },
+  fallbackSceneId: string,
+) {
+  const objectId = entity.objectId.trim();
+  const kind = entity.kind || "prop";
+  return {
+    objectId,
+    sceneId: entity.sceneId ?? (fallbackSceneId || "main"),
+    parentId: entity.parentId ?? null,
+    label: entity.label || objectId,
+    kind,
+    assetSlotId: entity.assetSlotId ?? null,
+    tuningKeys: [...new Set((entity.tuningKeys ?? []).map((k) => k.trim()).filter(Boolean))].sort(),
+    aliases: [...new Set((entity.aliases ?? []).map((a) => a.trim()).filter(Boolean))].sort(),
+    editableProps: [...(entity.editableProps ?? [])]
+      .map((spec) => canonicalizeEditablePropSpec(spec, kind))
+      .sort((a, b) => a.key.localeCompare(b.key)),
+  };
+}
+
+/**
+ * Deterministic canonical signature for runtime-projected entity declarations.
+ * Covers scene, label, aliases, slot, tuning keys, and full editableProp schemas
+ * (type, min/max, step, unit, options, defaultValue, policy) while deliberately
+ * excluding volatile per-frame runtime values (`tick`, `screenBounds`, live `props`).
+ */
+export function buildStageProjectionDeclarationSignature(
+  projection: Pick<StageProjectionSnapshot, "sceneId" | "objects">,
+): string {
+  const fallbackSceneId = projection.sceneId || "main";
+  const annotated = getAnnotatedProjectionEntities(projection);
+  const canonical = annotated
+    .map((o) => canonicalizeEntityDeclaration(o, fallbackSceneId))
+    .sort((a, b) => a.objectId.localeCompare(b.objectId));
+  return JSON.stringify(canonical);
+}
+
+function isPropValueCompatibleWithSpec(value: EditPatchValue, spec: EditablePropSpec): boolean {
+  if (spec.type === "number") return typeof value === "number" && Number.isFinite(value);
+  if (spec.type === "boolean") return typeof value === "boolean";
+  if (spec.type === "color") return typeof value === "string" && PROJECTION_HEX_COLOR_RE.test(value.trim());
+  if (spec.type === "string") {
+    return typeof value === "string" && (!spec.options?.length || spec.options.includes(value));
+  }
+  return false;
+}
+
+function buildSeededDeclaredProps(
+  runtimeEntity: ProjectedStageObject,
+  existingDocEntity: EditableEntityBinding | undefined,
+  overlay: Readonly<Record<string, EditPatchValue>> | undefined,
+): { readonly props: Record<string, EditPatchValue>; readonly hasNewSeed: boolean } {
+  const props: Record<string, EditPatchValue> = {};
+  let hasNewSeed = false;
+  for (const spec of runtimeEntity.editableProps ?? []) {
+    const key = spec.key;
+    if (overlay && Object.hasOwn(overlay, key)) {
+      // Never let volatile runtime values override a persisted draft overlay.
+      continue;
+    }
+    if (
+      existingDocEntity &&
+      Object.hasOwn(existingDocEntity.props, key) &&
+      isPropValueCompatibleWithSpec(existingDocEntity.props[key]!, spec)
+    ) {
+      // Preserve authoritative persisted document values across ticks and remounts.
+      props[key] = existingDocEntity.props[key]!;
+      continue;
+    }
+    if (
+      runtimeEntity.props &&
+      Object.hasOwn(runtimeEntity.props, key) &&
+      isPropValueCompatibleWithSpec(runtimeEntity.props[key]!, spec)
+    ) {
+      props[key] = runtimeEntity.props[key]!;
+      hasNewSeed = true;
+    } else if (spec.defaultValue !== undefined && isPropValueCompatibleWithSpec(spec.defaultValue, spec)) {
+      props[key] = spec.defaultValue;
+      hasNewSeed = true;
+    }
+  }
+  return { props, hasNewSeed };
+}
+
+function documentAlreadyMatchesProjection(
+  snapshot: CreatorSessionSnapshot,
+  annotated: readonly ProjectedStageObject[],
+  fallbackSceneId: string,
+): boolean {
+  const existingById = new Map(snapshot.documentView.entities.map((e) => [e.entityId, e]));
+  const overlayById = snapshot.entityPatchOverlay ?? {};
+  let hasCameraInProjection = false;
+
+  for (const o of annotated) {
+    const objectId = o.objectId.trim();
+    if (o.kind === "camera") hasCameraInProjection = true;
+    const existing = existingById.get(objectId);
+    if (!existing) return false;
+
+    const incomingCanon = canonicalizeEntityDeclaration(o, fallbackSceneId);
+    const existingCanon = canonicalizeEntityDeclaration(
+      {
+        objectId: existing.entityId,
+        sceneId: existing.sceneId,
+        ...(existing.parentId ? { parentId: existing.parentId } : {}),
+        label: existing.label,
+        kind: existing.kind,
+        assetSlotId: existing.assetSlotId,
+        tuningKeys: existing.tuningKeys,
+        ...(existing.aliases ? { aliases: existing.aliases } : {}),
+        editableProps: existing.editableProps,
+      },
+      fallbackSceneId,
+    );
+    if (JSON.stringify(incomingCanon) !== JSON.stringify(existingCanon)) {
+      return false;
+    }
+    const { hasNewSeed } = buildSeededDeclaredProps(o, existing, overlayById[objectId]);
+    if (hasNewSeed) return false;
+  }
+
+  if (hasCameraInProjection && !snapshot.documentView.cameraEntityId) {
+    return false;
+  }
+  return true;
+}
+
 function makeOpId(prefix: string): string {
   const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID().slice(0, 8)
@@ -138,7 +319,13 @@ export class CreatorSessionClient {
   private snapshot: CreatorSessionSnapshot | null = null;
   private lastSyncError: CreatorSessionSyncError | null = null;
   private boundSessionId: string | null = null;
-  private lastSyncedEntitySig = "";
+  private lastSyncedScopeKey = "";
+  private inFlightProjectionSync: { readonly key: string; readonly promise: Promise<CreatorSessionSnapshot | null> } | null = null;
+  private inFlightSessionSync: {
+    readonly projectId: string;
+    readonly sessionId: string;
+    readonly promise: Promise<CreatorSessionSnapshot | null>;
+  } | null = null;
   private syncSeq = 0;
   private mutationChain: Promise<unknown> = Promise.resolve();
 
@@ -223,7 +410,13 @@ export class CreatorSessionClient {
     if (next && this.snapshot && next.projectSessionId === this.snapshot.projectSessionId &&
         (next.projectSessionEpoch < this.snapshot.projectSessionEpoch ||
         (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return;
-    if (next?.projectSessionEpoch !== this.snapshot?.projectSessionEpoch) this.lastSyncedEntitySig = "";
+    if (
+      next?.projectSessionEpoch !== this.snapshot?.projectSessionEpoch ||
+      next?.projectSessionId !== this.snapshot?.projectSessionId ||
+      next?.projectId !== this.snapshot?.projectId
+    ) {
+      this.lastSyncedScopeKey = "";
+    }
     this.snapshot = next;
     for (const listener of this.listeners) {
       try {
@@ -237,7 +430,9 @@ export class CreatorSessionClient {
   reset(): void {
     this.syncSeq += 1;
     this.boundSessionId = null;
-    this.lastSyncedEntitySig = "";
+    this.lastSyncedScopeKey = "";
+    this.inFlightProjectionSync = null;
+    this.inFlightSessionSync = null;
     this.lastSyncError = null;
     this.setSnapshot(null);
   }
@@ -298,6 +493,34 @@ export class CreatorSessionClient {
     return patch;
   }
 
+  private ensureSessionSnapshot(projectSnap: StudioProjectSnapshot): Promise<CreatorSessionSnapshot | null> {
+    if (
+      this.snapshot &&
+      this.boundSessionId === projectSnap.projectSessionId &&
+      this.snapshot.projectId === projectSnap.project.projectId
+    ) {
+      return Promise.resolve(this.snapshot);
+    }
+    if (
+      this.inFlightSessionSync &&
+      this.inFlightSessionSync.projectId === projectSnap.project.projectId &&
+      this.inFlightSessionSync.sessionId === projectSnap.projectSessionId
+    ) {
+      return this.inFlightSessionSync.promise;
+    }
+    const promise = this.syncFromProject(projectSnap).finally(() => {
+      if (this.inFlightSessionSync?.promise === promise) {
+        this.inFlightSessionSync = null;
+      }
+    });
+    this.inFlightSessionSync = {
+      projectId: projectSnap.project.projectId,
+      sessionId: projectSnap.projectSessionId,
+      promise,
+    };
+    return promise;
+  }
+
   async syncFromProject(projectSnap: StudioProjectSnapshot | null): Promise<CreatorSessionSnapshot | null> {
     if (!projectSnap || !this.isSupported()) {
       this.reset();
@@ -308,7 +531,8 @@ export class CreatorSessionClient {
     if (this.boundSessionId !== sessionId) {
       this.setSnapshot(null);
       this.boundSessionId = sessionId;
-      this.lastSyncedEntitySig = "";
+      this.lastSyncedScopeKey = "";
+      this.inFlightProjectionSync = null;
     }
     try {
       const next = await this.opts.desktop.getCreatorSessionState!({
@@ -340,76 +564,139 @@ export class CreatorSessionClient {
     }
   }
 
-  async syncStageProjection(projection: StageProjectionSnapshot): Promise<CreatorSessionSnapshot | null> {
+  async syncStageProjection(
+    projection: StageProjectionSnapshot,
+    options?: SyncStageProjectionOptions,
+  ): Promise<CreatorSessionSnapshot | null> {
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false ||
-        projection.objects.length === 0) return this.snapshot;
-    if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) await this.syncFromProject(projectSnap);
-    if (!this.isCurrent(projectSnap) || !this.snapshot || this.opts.canEdit?.() === false) return this.snapshot;
+    if (
+      !projectSnap ||
+      !this.isSupported() ||
+      this.opts.canEdit?.() === false ||
+      this.opts.stage.isCandidatePreview?.() ||
+      this.getRecoveryState().degraded ||
+      projection.objects.length === 0
+    ) {
+      return this.snapshot;
+    }
+    const mountGeneration = options?.expectedMountGeneration ?? this.opts.stage.getMountGeneration?.();
+    if (
+      options?.expectedMountGeneration !== undefined &&
+      this.opts.stage.getMountGeneration?.() !== options.expectedMountGeneration
+    ) {
+      return this.snapshot;
+    }
+    if (
+      !this.snapshot ||
+      this.boundSessionId !== projectSnap.projectSessionId ||
+      this.snapshot.projectId !== projectSnap.project.projectId
+    ) {
+      await this.ensureSessionSnapshot(projectSnap);
+    }
+    const checkStillOwned = (expectedEpoch?: number): boolean =>
+      Boolean(
+        this.snapshot &&
+          this.isCurrent(projectSnap, expectedEpoch) &&
+          this.opts.canEdit?.() !== false &&
+          !this.opts.stage.isCandidatePreview?.() &&
+          !this.getRecoveryState().degraded &&
+          mountGeneration === this.opts.stage.getMountGeneration?.(),
+      );
+    if (!checkStillOwned(options?.expectedEpoch)) return this.snapshot;
 
-    const annotated = projection.objects.filter(
-      (o) =>
-        (o.editableProps && o.editableProps.length > 0) ||
-        (o.tuningKeys && o.tuningKeys.length > 0) ||
-        Boolean(o.assetSlotId) ||
-        o.kind === "camera",
-    );
+    const annotated = getAnnotatedProjectionEntities(projection);
     if (annotated.length === 0) return this.snapshot;
 
-    const sig = JSON.stringify(
-      annotated.map((o) => [
-        o.objectId,
-        o.kind,
-        o.assetSlotId ?? null,
-        o.tuningKeys ?? [],
-        o.editableProps?.map((p) => p.key) ?? [],
-      ]),
-    );
-    if (sig === this.lastSyncedEntitySig && this.snapshot) {
+    const epoch = this.snapshot!.projectSessionEpoch;
+    const sig = buildStageProjectionDeclarationSignature(projection);
+    const scopeKey = JSON.stringify([
+      projectSnap.project.projectId,
+      projectSnap.projectSessionId,
+      epoch,
+      mountGeneration ?? null,
+      sig,
+    ]);
+    if (scopeKey === this.lastSyncedScopeKey) {
       return this.snapshot;
     }
-    const epoch = this.snapshot?.projectSessionEpoch;
-    try {
-      const next = await this.opts.desktop.getCreatorSessionState!({
-        projectId: projectSnap.project.projectId,
-        projectSessionId: projectSnap.projectSessionId,
-        ...(epoch !== undefined ? { projectSessionEpoch: epoch } : {}),
-        syncEntities: annotated.map((o) => ({
-          objectId: o.objectId,
-          ...(o.sceneId ? { sceneId: o.sceneId } : {}),
-          label: o.label,
-          kind: o.kind,
-          ...(o.parentId ? { parentId: o.parentId } : {}),
-          ...(o.tuningKeys ? { tuningKeys: o.tuningKeys } : {}),
-          ...(o.assetSlotId !== undefined ? { assetSlotId: o.assetSlotId } : {}),
-          ...(o.editableProps ? { editableProps: o.editableProps } : {}),
-          ...(o.props ? { props: o.props } : {}),
-          ...(o.aliases ? { aliases: o.aliases } : {}),
-        })),
-      });
-      if (!this.isCurrent(projectSnap, epoch) || next.projectSessionEpoch !== epoch) return this.snapshot;
-      if (this.lastSyncError?.operation === "sync_stage_projection") {
-        this.lastSyncError = null;
+    if (this.inFlightProjectionSync) {
+      if (this.inFlightProjectionSync.key === scopeKey) {
+        return this.inFlightProjectionSync.promise;
       }
-      this.lastSyncedEntitySig = sig;
-      this.setSnapshot(next);
-      return next;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn("[workbench] CreatorSessionClient.syncStageProjection failed", {
-        projectId: projectSnap.project.projectId,
-        projectSessionId: projectSnap.projectSessionId,
-        error: message,
-      });
-      if (this.isCurrent(projectSnap, epoch)) {
-        this.lastSyncError = {
-          operation: "sync_stage_projection",
-          message,
-          recordedAt: new Date().toISOString(),
-        };
+      await this.inFlightProjectionSync.promise.catch(() => null);
+      if (!checkStillOwned(epoch)) return this.snapshot;
+      if (scopeKey === this.lastSyncedScopeKey) return this.snapshot;
+      if (this.inFlightProjectionSync?.key === scopeKey) {
+        return this.inFlightProjectionSync.promise;
       }
+    }
+
+    const fallbackSceneId = projection.sceneId || "main";
+    if (documentAlreadyMatchesProjection(this.snapshot!, annotated, fallbackSceneId)) {
+      this.lastSyncedScopeKey = scopeKey;
       return this.snapshot;
     }
+
+    const existingById = new Map(this.snapshot!.documentView.entities.map((e) => [e.entityId, e]));
+    const overlayById = this.snapshot!.entityPatchOverlay ?? {};
+    const syncEntities = annotated.map((o) => {
+      const objectId = o.objectId.trim();
+      const existing = existingById.get(objectId);
+      const { props } = buildSeededDeclaredProps(o, existing, overlayById[objectId]);
+      return {
+        objectId,
+        sceneId: o.sceneId ?? fallbackSceneId,
+        label: o.label,
+        kind: o.kind,
+        ...(o.parentId ? { parentId: o.parentId } : {}),
+        ...(o.tuningKeys ? { tuningKeys: [...o.tuningKeys] } : {}),
+        ...(o.assetSlotId !== undefined ? { assetSlotId: o.assetSlotId } : {}),
+        ...(o.editableProps ? { editableProps: o.editableProps } : {}),
+        ...(Object.keys(props).length > 0 ? { props } : {}),
+        ...(o.aliases ? { aliases: [...o.aliases] } : {}),
+      };
+    });
+
+    const syncPromise = (async (): Promise<CreatorSessionSnapshot | null> => {
+      try {
+        const next = await this.opts.desktop.getCreatorSessionState!({
+          projectId: projectSnap.project.projectId,
+          projectSessionId: projectSnap.projectSessionId,
+          projectSessionEpoch: epoch,
+          syncEntities,
+        });
+        if (!checkStillOwned(epoch) || next.projectSessionEpoch !== epoch) return this.snapshot;
+        if (this.lastSyncError?.operation === "sync_stage_projection") {
+          this.lastSyncError = null;
+        }
+        this.lastSyncedScopeKey = scopeKey;
+        this.setSnapshot(next);
+        return next;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn("[workbench] CreatorSessionClient.syncStageProjection failed", {
+          projectId: projectSnap.project.projectId,
+          projectSessionId: projectSnap.projectSessionId,
+          error: message,
+        });
+        if (this.isCurrent(projectSnap, epoch)) {
+          this.lastSyncError = {
+            operation: "sync_stage_projection",
+            message,
+            recordedAt: new Date().toISOString(),
+          };
+        }
+        return this.snapshot;
+      }
+    })();
+
+    const tracked = syncPromise.finally(() => {
+      if (this.inFlightProjectionSync?.promise === tracked) {
+        this.inFlightProjectionSync = null;
+      }
+    });
+    this.inFlightProjectionSync = { key: scopeKey, promise: tracked };
+    return tracked;
   }
 
   private async applyToLiveStageAndAck(

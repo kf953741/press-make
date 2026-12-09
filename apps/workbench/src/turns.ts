@@ -39,12 +39,15 @@ import type { PreviewSessionInfo, StageProjectionSnapshot, StudioProjectSnapshot
 import type { UiModeController } from "./ui-mode.js";
 import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/ai-settings-sync.js";
 import {
-  isPointEditSampleStale,
-  isCrossVerifiedPointEditHit,
+  describePointEditAttachmentHint,
   formatPointEditSummaryLine,
+  hasDeclaredLivePointEditProps,
+  isCrossVerifiedPointEditHit,
+  isPointEditSampleStale,
   matchesStablePointEditProjection,
   normalizePointEditPrompt,
   validatePointEditResolutionScope,
+  type PointEditAttachmentHint,
   type StagePointEditAttachmentResult,
   type StagePointEditSample,
   type VerifiedPointEditEntityBinding,
@@ -77,6 +80,17 @@ export interface PostCommitDraftNoticeProjection {
   readonly draftToSync: Record<string, number | boolean>;
   readonly unapplied: Record<string, number | boolean>;
   readonly notices: string[];
+}
+
+export interface LocalEditDiagnostics {
+  runtimeUndeclared: number;
+  declarationUnsynced: number;
+  frameOrProjectInvalidated: number;
+  sentenceUnmatched: number;
+  ackMismatch: number;
+  confirmedLive: number;
+  coldProjectionSyncCount: number;
+  lastColdProjectionSyncMs: number | null;
 }
 
 function extractUnappliedParamConflicts(
@@ -916,6 +930,7 @@ export function createTurnController(context: TurnControllerContext) {
     readonly verifiedEntityBinding?: VerifiedPointEditEntityBinding;
     readonly hadDeclaredDocEntity?: boolean;
     readonly attachedSessionEpoch?: number;
+    readonly attachmentHint: PointEditAttachmentHint;
     maxSeenTick?: number;
     invalidatedReason?: string | null;
   }
@@ -927,9 +942,46 @@ export function createTurnController(context: TurnControllerContext) {
   const pointEditSamples = new Map<string, StoredPointEditSample>();
   const pointEditAttachmentPrefix = "point-edit-att-";
 
+  const localEditDiagnostics: LocalEditDiagnostics = {
+    runtimeUndeclared: 0,
+    declarationUnsynced: 0,
+    frameOrProjectInvalidated: 0,
+    sentenceUnmatched: 0,
+    ackMismatch: 0,
+    confirmedLive: 0,
+    coldProjectionSyncCount: 0,
+    lastColdProjectionSyncMs: null,
+  };
+  const getLocalEditDiagnostics = (): LocalEditDiagnostics => ({ ...localEditDiagnostics });
+  const resetLocalEditDiagnostics = (): void => {
+    localEditDiagnostics.runtimeUndeclared = 0;
+    localEditDiagnostics.declarationUnsynced = 0;
+    localEditDiagnostics.frameOrProjectInvalidated = 0;
+    localEditDiagnostics.sentenceUnmatched = 0;
+    localEditDiagnostics.ackMismatch = 0;
+    localEditDiagnostics.confirmedLive = 0;
+    localEditDiagnostics.coldProjectionSyncCount = 0;
+    localEditDiagnostics.lastColdProjectionSyncMs = null;
+  };
+  if (typeof globalThis !== "undefined") {
+    (globalThis as Record<string, unknown>).__PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__ = {
+      get: getLocalEditDiagnostics,
+      reset: resetLocalEditDiagnostics,
+    };
+  }
+
   const unsubscribePointEditProjection =
     typeof stage.bridge?.onProjection === "function"
       ? stage.bridge.onProjection((projection) => {
+          // Ensure initial session epoch is loaded before the creator captures a point-edit sample.
+          if (
+            context.creatorSession?.isSupported() &&
+            !context.creatorSession.getSnapshot() &&
+            projectState.snapshot &&
+            !projectState.projectSwitching
+          ) {
+            void context.creatorSession.syncFromProject(projectState.snapshot);
+          }
           for (const entry of pointEditSamples.values()) {
             const binding = entry.verifiedEntityBinding;
             if (!binding || entry.invalidatedReason) continue;
@@ -1123,7 +1175,10 @@ export function createTurnController(context: TurnControllerContext) {
       expectedDocumentRevision: expectedDocRev,
     };
     let previousPickTick = -1;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (attempt >= 4) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 4));
+      }
       const observedProjection = stage.bridge.getLastProjection?.();
       const frame = await stage.bridge.readPointEditFrame();
       const afterRead = checkPointEditStaticSessionState(snap, entry, binding, expectSession);
@@ -1188,6 +1243,250 @@ export function createTurnController(context: TurnControllerContext) {
     return { ok: false, reason: "未能确认原位置对象，请重新点选。" };
   }
 
+  function hasAnnotatedProjectionEntities(frame: StageProjectionSnapshot | null | undefined): boolean {
+    if (!frame) return false;
+    return frame.objects.some(
+      (o) =>
+        Boolean(o.objectId?.trim()) &&
+        ((o.editableProps && o.editableProps.length > 0) ||
+          (o.tuningKeys && o.tuningKeys.length > 0) ||
+          Boolean(o.assetSlotId) ||
+          o.kind === "camera"),
+    );
+  }
+
+  let lastRecordedSyncedDeclKey = "";
+
+  async function ensureProjectionSyncedOnDemand(
+    frame: StageProjectionSnapshot,
+    opts: { readonly expectedEpoch?: number; readonly expectedMountGeneration?: number },
+  ): Promise<CreatorSessionSnapshot | null> {
+    const cs = context.creatorSession;
+    if (!cs || typeof cs.syncStageProjection !== "function" || !hasAnnotatedProjectionEntities(frame)) {
+      return cs?.getSnapshot() ?? null;
+    }
+    const beforeSnap = cs.getSnapshot();
+    const beforeEntitiesJson = beforeSnap ? JSON.stringify(beforeSnap.documentView.entities) : "";
+    const beforeCameraId = beforeSnap?.documentView.cameraEntityId ?? "";
+    const t0 = performance.now();
+    const afterSnap = await cs.syncStageProjection(frame, {
+      ...(opts.expectedEpoch !== undefined ? { expectedEpoch: opts.expectedEpoch } : {}),
+      ...(opts.expectedMountGeneration !== undefined ? { expectedMountGeneration: opts.expectedMountGeneration } : {}),
+      onDemand: true,
+    });
+    const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+    const afterEntitiesJson = afterSnap ? JSON.stringify(afterSnap.documentView.entities) : "";
+    const afterCameraId = afterSnap?.documentView.cameraEntityId ?? "";
+    const afterDeclKey = afterSnap
+      ? `${afterSnap.projectId}:${afterSnap.projectSessionId}:${afterSnap.projectSessionEpoch}:${afterCameraId}:${afterEntitiesJson}`
+      : "";
+    if (
+      afterSnap &&
+      (afterEntitiesJson !== beforeEntitiesJson || afterCameraId !== beforeCameraId) &&
+      afterDeclKey !== lastRecordedSyncedDeclKey
+    ) {
+      lastRecordedSyncedDeclKey = afterDeclKey;
+      localEditDiagnostics.coldProjectionSyncCount += 1;
+      localEditDiagnostics.lastColdProjectionSyncMs = elapsedMs;
+    }
+    return afterSnap;
+  }
+
+  function validateRuntimeAndHostResolution(
+    resolution: NaturalLanguageEditResolution,
+    sessionSnap: CreatorSessionSnapshot,
+    liveFrame: StageProjectionSnapshot | null,
+    snap: StudioProjectSnapshot,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: "runtime_undeclared" | "policy_or_schema_mismatch" } {
+    if (resolution.kind !== "edit_command") return { ok: true };
+    const { command } = resolution;
+    const target = command.target;
+    const patchKeys = Object.keys(command.patch);
+    if (patchKeys.length === 0) return { ok: false, reason: "policy_or_schema_mismatch" };
+
+    if (
+      target.kind === "entity_prop" ||
+      target.kind === "material" ||
+      target.kind === "transform" ||
+      target.kind === "camera"
+    ) {
+      if (!liveFrame) return { ok: false, reason: "runtime_undeclared" };
+      const entityId =
+        target.kind === "camera"
+          ? (target.entityId ?? target.cameraId ?? sessionSnap.documentView.cameraEntityId)
+          : target.entityId;
+      if (!entityId) return { ok: false, reason: "runtime_undeclared" };
+      const matchingDoc = sessionSnap.documentView.entities.filter((e) => e.entityId === entityId);
+      const matchingStage = liveFrame.objects.filter((o) => o.objectId === entityId);
+      if (matchingDoc.length !== 1 || matchingStage.length !== 1) {
+        return { ok: false, reason: "runtime_undeclared" };
+      }
+      const docEntity = matchingDoc[0]!;
+      const stageEntity = matchingStage[0]!;
+      if (stageEntity.sceneId !== undefined && stageEntity.sceneId !== liveFrame.sceneId) {
+        return { ok: false, reason: "policy_or_schema_mismatch" };
+      }
+      if (target.kind === "camera" && (docEntity.kind !== "camera" || stageEntity.kind !== "camera")) {
+        return { ok: false, reason: "policy_or_schema_mismatch" };
+      }
+      for (const key of patchKeys) {
+        const docSpec = docEntity.editableProps.find((p) => p.key === key);
+        const stageSpec = stageEntity.editableProps?.find((p) => p.key === key);
+        if (!docSpec || !stageSpec) return { ok: false, reason: "runtime_undeclared" };
+        if (
+          docSpec.type !== stageSpec.type ||
+          (docSpec.applyPolicy ?? "live") !== command.applyPolicy ||
+          (stageSpec.applyPolicy ?? "live") !== command.applyPolicy
+        ) {
+          return { ok: false, reason: "policy_or_schema_mismatch" };
+        }
+      }
+      return { ok: true };
+    }
+
+    if (target.kind === "param") {
+      if (stage.getBridgeMode() !== "connected") return { ok: false, reason: "runtime_undeclared" };
+      const runtimeDeclaresTuningKeys = Boolean(
+        liveFrame?.objects.some((o) => (o.tuningKeys?.length ?? 0) > 0),
+      );
+      for (const key of patchKeys) {
+        const docSpec = sessionSnap.documentView.specs.find((s) => s.key === key);
+        if (!docSpec) return { ok: false, reason: "runtime_undeclared" };
+        const runtimeHasTuningKey = Boolean(liveFrame?.objects.some((o) => o.tuningKeys?.includes(key)));
+        const runtimePropSpec = liveFrame?.objects
+          .flatMap((o) => o.editableProps ?? [])
+          .find((p) => p.key === key);
+        if (runtimePropSpec && (runtimePropSpec.applyPolicy ?? "live") !== command.applyPolicy) {
+          return { ok: false, reason: "policy_or_schema_mismatch" };
+        }
+        const configDeclaresKey = Boolean(snap.config?.specs.some((s) => s.key === key));
+        const isSpeedParam = /speed$/i.test(key) && !/spin/i.test(key);
+        if (isSpeedParam && runtimeDeclaresTuningKeys && !runtimeHasTuningKey && !runtimePropSpec) {
+          return { ok: false, reason: "runtime_undeclared" };
+        }
+        if (!runtimeHasTuningKey && !runtimePropSpec && !configDeclaresKey) {
+          return { ok: false, reason: "runtime_undeclared" };
+        }
+      }
+      return { ok: true };
+    }
+
+    return { ok: true };
+  }
+
+  async function resolvePlainTextLocalEdit(
+    snap: StudioProjectSnapshot,
+    text: string,
+    selectedObj: { readonly objectId: string } | null | undefined,
+  ): Promise<ClientNaturalLanguageOutcome> {
+    const creatorSession = context.creatorSession!;
+    const preview = stage.getCurrentPreview();
+    if (stage.getBridgeMode() !== "connected") {
+      localEditDiagnostics.runtimeUndeclared += 1;
+      return { handled: false, kind: "not_declared" };
+    }
+    if (
+      preview &&
+      (preview.projectSessionId !== snap.projectSessionId ||
+        preview.isPrebuiltSample ||
+        preview.isDraft ||
+        Boolean(preview.candidateId) ||
+        stage.isCandidatePreview?.() ||
+        preview.revision !== snap.pointers.previewRev)
+    ) {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+      return { handled: false, kind: "not_declared" };
+    }
+
+    const expectedMount = stage.getMountGeneration();
+    const expectedDigest = preview?.artifactDigestHex ?? null;
+    const isStillValidContext = (expectedEpoch?: number, expectedDocRev?: number): boolean => {
+      const currentPreview = stage.getCurrentPreview();
+      const currentSnap = creatorSession.getSnapshot();
+      return Boolean(
+        !projectState.projectSwitching &&
+          projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+          projectState.snapshot?.project.projectId === snap.project.projectId &&
+          shell.isCurrentWorkspaceRevision(snap) &&
+          !shell.isSyncPendingSnapshot(snap) &&
+          !stage.getAbState()?.active &&
+          !stageState.aiPreviewPending &&
+          !stage.isCandidatePreview?.() &&
+          stage.getBridgeMode() === "connected" &&
+          stage.getMountGeneration() === expectedMount &&
+          (expectedDigest === null || currentPreview?.artifactDigestHex === expectedDigest) &&
+          (expectedEpoch === undefined || currentSnap?.projectSessionEpoch === expectedEpoch) &&
+          (expectedDocRev === undefined || currentSnap?.documentRevision === expectedDocRev),
+      );
+    };
+
+    const liveFrame =
+      stage.bridge?.getLastProjection?.() ??
+      (typeof stage.bridge?.readPointEditFrame === "function" ? await stage.bridge.readPointEditFrame() : null);
+    if (!isStillValidContext()) {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+      return { handled: true, kind: "not_declared", rejected: true, rejectReason: "舞台画面或项目已变化，请重试。" };
+    }
+
+    if (liveFrame) {
+      await ensureProjectionSyncedOnDemand(liveFrame, { expectedMountGeneration: expectedMount });
+    } else if (!creatorSession.getSnapshot()) {
+      await creatorSession.syncFromProject(snap);
+    }
+    if (!isStillValidContext()) {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+      return { handled: true, kind: "not_declared", rejected: true, rejectReason: "舞台画面或项目已变化，请重试。" };
+    }
+    const origin = creatorSession.getSnapshot();
+    if (!origin) {
+      localEditDiagnostics.declarationUnsynced += 1;
+      return { handled: false, kind: "not_declared" };
+    }
+
+    let rejectDiagnostic: "runtime_undeclared" | "policy_or_schema_mismatch" | null = null;
+    const outcome = await creatorSession.resolveAndDispatchNaturalLanguage(text, selectedObj?.objectId ?? null, {
+      expectedProjectSessionEpoch: origin.projectSessionEpoch,
+      expectedDocumentRevision: origin.documentRevision,
+      validateResolution: (resolution, sessionSnap) => {
+        const verdict = validateRuntimeAndHostResolution(resolution, sessionSnap, liveFrame, snap);
+        if (!verdict.ok) {
+          rejectDiagnostic = verdict.reason;
+          return { ok: false, fallbackToAgent: true };
+        }
+        return { ok: true };
+      },
+      beforeDispatch: () => {
+        if (!isStillValidContext(origin.projectSessionEpoch, origin.documentRevision)) {
+          return { ok: false, reason: "舞台画面或项目已变化，请重试。" };
+        }
+        return {
+          ok: true,
+          recheck: () =>
+            isStillValidContext(origin.projectSessionEpoch, origin.documentRevision)
+              ? { ok: true }
+              : { ok: false, reason: "舞台画面或项目已变化，请重试。" },
+        };
+      },
+    });
+
+    if (!outcome.handled) {
+      if (rejectDiagnostic === "runtime_undeclared" || !hasAnnotatedProjectionEntities(liveFrame) && origin.documentView.specs.length === 0) {
+        localEditDiagnostics.runtimeUndeclared += 1;
+      } else {
+        localEditDiagnostics.sentenceUnmatched += 1;
+      }
+      return outcome;
+    }
+    if (outcome.rejected || !outcome.outcome?.ok) {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+    } else if (outcome.outcome.stageAckConfirmed && outcome.outcome.stageAck?.applyPolicy === "live") {
+      localEditDiagnostics.confirmedLive += 1;
+    } else if (!outcome.outcome.stageAckConfirmed) {
+      localEditDiagnostics.ackMismatch += 1;
+    }
+    return outcome;
+  }
+
   async function resolvePointEditPrompt(
     snap: StudioProjectSnapshot,
     attachmentId: string,
@@ -1195,14 +1494,24 @@ export function createTurnController(context: TurnControllerContext) {
     binding: VerifiedPointEditEntityBinding,
     text: string,
   ): Promise<ClientNaturalLanguageOutcome> {
-    const reject = (rejectReason: string): ClientNaturalLanguageOutcome =>
-      ({ handled: true, kind: "not_declared", rejected: true, rejectReason });
+    const reject = (rejectReason: string): ClientNaturalLanguageOutcome => {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+      return { handled: true, kind: "not_declared", rejected: true, rejectReason };
+    };
     const creatorSession = context.creatorSession!;
     const verified = await verifyPointEditLiveFrameAndPick(snap, entry, binding);
     if (!verified.ok) return reject(verified.reason);
 
-    const { sessionSnap: origin } = verified;
-    const expectSession = { expectedEpoch: origin.projectSessionEpoch, expectedDocumentRevision: origin.documentRevision };
+    const originEpoch = verified.sessionSnap.projectSessionEpoch;
+    const originDocRev = verified.sessionSnap.documentRevision;
+
+    // On-demand single coalesced sync of verified frame declarations before first submit.
+    await ensureProjectionSyncedOnDemand(verified.frame, {
+      expectedEpoch: originEpoch,
+      expectedMountGeneration: binding.mountGeneration,
+    });
+
+    const expectSession = { expectedEpoch: originEpoch, expectedDocumentRevision: originDocRev };
     type VerifiedFrame = typeof verified;
     const recheckFrame = (witness: VerifiedFrame) => {
       const current = checkPointEditStaticSessionState(snap, entry, binding, expectSession);
@@ -1221,8 +1530,14 @@ export function createTurnController(context: TurnControllerContext) {
 
     const view = checked.sessionSnap.documentView;
     const docEntity = view.entities.find((entity) => entity.entityId === binding.entityId);
-    const cameraEntity = (view.cameraEntityId && view.entities.find((entity) => entity.entityId === view.cameraEntityId)) ||
-      view.entities.find((entity) => entity.kind === "camera");
+    const stageEntity = verified.frame.objects.find((object) => object.objectId === binding.entityId);
+    const cameraEntities = view.entities.filter((entity) => entity.kind === "camera");
+    const cameraEntity =
+      cameraEntities.length === 1
+        ? cameraEntities[0]
+        : cameraEntities.length === 0 && view.cameraEntityId
+          ? view.entities.find((entity) => entity.entityId === view.cameraEntityId)
+          : undefined;
     const fallbackStubEntity: EditableEntityBinding = {
       entityId: binding.entityId,
       sceneId: binding.sceneId,
@@ -1240,27 +1555,46 @@ export function createTurnController(context: TurnControllerContext) {
       cameraEntity: cameraEntity ?? null,
     });
     if (!normalized.eligible || (normalized.intent === "entity" && !docEntity)) {
-      return { handled: false, kind: "not_declared" };
+      if (normalized.eligible && normalized.intent === "entity" && !docEntity) {
+        if (hasDeclaredLivePointEditProps(stageEntity)) {
+          localEditDiagnostics.declarationUnsynced += 1;
+        } else {
+          localEditDiagnostics.runtimeUndeclared += 1;
+        }
+      } else if (!hasDeclaredLivePointEditProps(stageEntity) && !cameraEntity) {
+        localEditDiagnostics.runtimeUndeclared += 1;
+      } else {
+        localEditDiagnostics.sentenceUnmatched += 1;
+      }
+      const freshAfterMiss = await verifyPointEditLiveFrameAndPick(snap, entry, binding, expectSession);
+      if (!freshAfterMiss.ok) return reject(freshAfterMiss.reason);
+      const currentAfterMiss = recheckFrame(freshAfterMiss);
+      return currentAfterMiss.ok ? { handled: false, kind: "not_declared" } : reject(currentAfterMiss.reason);
     }
 
+    let lastScopeFailureReason: string | null = null;
     const scopeIsValid = (
       resolution: NaturalLanguageEditResolution,
       sessionSnap: CreatorSessionSnapshot,
       frame: StageProjectionSnapshot,
-    ) => validatePointEditResolutionScope({
-      resolution,
-      intent: normalized.intent,
-      expectedEntityId: normalized.targetEntityId,
-      documentView: sessionSnap.documentView,
-      stageProjection: frame,
-    }).ok;
+    ) => {
+      const res = validatePointEditResolutionScope({
+        resolution,
+        intent: normalized.intent,
+        expectedEntityId: normalized.targetEntityId,
+        documentView: sessionSnap.documentView,
+        stageProjection: frame,
+      });
+      if (!res.ok) lastScopeFailureReason = res.reason;
+      return res.ok;
+    };
     let verifiedResolution: NaturalLanguageEditResolution | undefined;
     const outcome = await creatorSession.resolveAndDispatchNaturalLanguage(
       normalized.normalizedText,
       normalized.intent === "entity" ? normalized.targetEntityId : null,
       {
-        expectedProjectSessionEpoch: origin.projectSessionEpoch,
-        expectedDocumentRevision: origin.documentRevision,
+        expectedProjectSessionEpoch: originEpoch,
+        expectedDocumentRevision: originDocRev,
         validateResolution: (resolution, sessionSnap) => {
           if (!scopeIsValid(resolution, sessionSnap, verified.frame)) {
             return { ok: false, fallbackToAgent: true };
@@ -1285,7 +1619,27 @@ export function createTurnController(context: TurnControllerContext) {
         },
       },
     );
-    if (outcome.handled) return outcome;
+    if (outcome.handled) {
+      if (outcome.rejected || !outcome.outcome?.ok) {
+        localEditDiagnostics.frameOrProjectInvalidated += 1;
+      } else if (outcome.outcome.stageAckConfirmed && outcome.outcome.stageAck?.applyPolicy === "live") {
+        localEditDiagnostics.confirmedLive += 1;
+      } else if (!outcome.outcome.stageAckConfirmed) {
+        localEditDiagnostics.ackMismatch += 1;
+      }
+      return outcome;
+    }
+
+    if (
+      lastScopeFailureReason === "entity_missing_or_ambiguous_in_doc_or_stage" ||
+      lastScopeFailureReason === "field_not_live_in_doc_and_stage" ||
+      lastScopeFailureReason === "scale_not_live_in_doc_and_stage" ||
+      lastScopeFailureReason === "camera_field_not_live_in_doc_and_stage"
+    ) {
+      localEditDiagnostics.runtimeUndeclared += 1;
+    } else {
+      localEditDiagnostics.sentenceUnmatched += 1;
+    }
 
     // A rejected grammar/scope can use the normal Agent turn only while its
     // screenshot still identifies the same target. Resolution IPC can outlast a restart.
@@ -1345,9 +1699,21 @@ export function createTurnController(context: TurnControllerContext) {
   }
 
   function syncComposerPlaceholder(): void {
-    dom.composerInput.placeholder = hasPointEditAttachments(localState.composerAttachments)
-      ? "想改哪里？"
-      : context.settings.t(localState.composerMode === "plan" ? "composer.placeholderPlan" : "composer.placeholderExecute");
+    const items = localState.composerAttachments;
+    if (hasPointEditAttachments(items)) {
+      if (items.length === 1) {
+        const entry = pointEditSamples.get(items[0]!.id);
+        if (entry?.attachmentHint) {
+          dom.composerInput.placeholder = entry.attachmentHint.placeholder;
+          return;
+        }
+      }
+      dom.composerInput.placeholder = "这是一张位置参考图，描述想改的内容后会交给 AI 处理";
+      return;
+    }
+    dom.composerInput.placeholder = context.settings.t(
+      localState.composerMode === "plan" ? "composer.placeholderPlan" : "composer.placeholderExecute",
+    );
   }
 
   function renderComposerAttachments(): void {
@@ -1358,6 +1724,11 @@ export function createTurnController(context: TurnControllerContext) {
     for (const att of items) {
       const chip = document.createElement("div");
       chip.className = "composer-att-chip";
+      const pointEntry = pointEditSamples.get(att.id);
+      if (pointEntry) {
+        const mode = items.length === 1 ? pointEntry.attachmentHint.mode : "pixel_reference";
+        chip.setAttribute("data-point-edit-mode", mode);
+      }
 
       const img = document.createElement("img");
       img.className = "composer-att-thumb";
@@ -1370,8 +1741,14 @@ export function createTurnController(context: TurnControllerContext) {
 
       const name = document.createElement("span");
       name.className = "composer-att-name";
-      name.textContent = att.name ?? "参考图";
-      name.title = att.name ?? "参考图";
+      const displayLabel =
+        pointEntry && items.length > 1
+          ? "这是一张位置参考图"
+          : (att.name ?? "参考图");
+      name.textContent = displayLabel;
+      name.title = pointEntry
+        ? (items.length === 1 ? pointEntry.attachmentHint.statusSummary : "这是一张位置参考图")
+        : displayLabel;
 
       const rm = document.createElement("button");
       rm.type = "button";
@@ -2593,7 +2970,7 @@ export function createTurnController(context: TurnControllerContext) {
       try {
         nlOutcome = singlePointEditBinding && singlePointEditEntry
           ? await resolvePointEditPrompt(snap, attachments[0]!.id, singlePointEditEntry, singlePointEditBinding, raw)
-          : await context.creatorSession.resolveAndDispatchNaturalLanguage(raw, selectedObj?.objectId ?? null);
+          : await resolvePlainTextLocalEdit(snap, raw, selectedObj);
       } catch {
         if (projectState.snapshot?.projectSessionId === snap.projectSessionId) {
           shell.showToast("未能完成实时编辑，已保留输入与附件，请重试。", 4200);
@@ -2611,6 +2988,15 @@ export function createTurnController(context: TurnControllerContext) {
           emitLocalEditOutcomeNote(nlOutcome);
         }
         return;
+      }
+    } else if (
+      localState.composerMode === "execute" &&
+      context.creatorSession?.isSupported() &&
+      singlePointEditEntry &&
+      !singlePointEditBinding
+    ) {
+      if (singlePointEditEntry.sample.interactionKind === "point") {
+        localEditDiagnostics.runtimeUndeclared += 1;
       }
     }
 
@@ -3513,25 +3899,45 @@ export function createTurnController(context: TurnControllerContext) {
         (sample.candidateId && !context.liveGrowth?.hasMilestoneCandidate(sample.candidateId))) {
       return { ok: false, reason: "圈选的预览已变化，请重新选取。" };
     }
-    const verifiedBinding = validateVerifiedPointEditBindingForAttach(result, preview, stage.getMountGeneration());
+    const candidateBinding = validateVerifiedPointEditBindingForAttach(result, preview, stage.getMountGeneration());
+    const cs = context.creatorSession;
+    const sessionSnap = cs?.isSupported() ? cs.getSnapshot() : null;
+    const epochProven = Boolean(
+      sessionSnap &&
+        sessionSnap.projectSessionId === sample.projectSessionId &&
+        sessionSnap.projectId === projectState.snapshot?.project.projectId &&
+        Number.isSafeInteger(sessionSnap.projectSessionEpoch),
+    );
+    // Never fabricate a live entity binding when the session epoch could not be proven at capture time.
+    // Retain the old attachment strictly as a pixel reference and fetch the epoch for subsequent picks.
+    const verifiedBinding = candidateBinding && epochProven ? candidateBinding : undefined;
+    if (candidateBinding && !epochProven && cs?.isSupported() && projectState.snapshot) {
+      void cs.syncFromProject(projectState.snapshot);
+    }
+    const docEntities = sessionSnap?.documentView.entities;
+    const docEntity = verifiedBinding
+      ? docEntities?.find((entity) => entity.entityId === verifiedBinding.entityId) ?? null
+      : null;
+    const hadDeclaredDocEntity = Boolean(verifiedBinding && docEntity);
+    const attachedSessionEpoch = verifiedBinding && sessionSnap ? sessionSnap.projectSessionEpoch : undefined;
+    const attachmentHint = describePointEditAttachmentHint({
+      verifiedEntityBinding: verifiedBinding ?? null,
+      hasProvenEpoch: epochProven,
+      docEntity,
+      multipleAttachments: localState.composerAttachments.length > 0,
+    });
     const attached = addComposerDataUrlAttachmentInternal(
-      result.croppedPngDataUrl, "舞台选区.png", makeTurnToken("point-edit-att"),
+      result.croppedPngDataUrl,
+      attachmentHint.chipLabel,
+      makeTurnToken("point-edit-att"),
     );
     if (!attached.ok) {
       return attached;
     }
-    const sessionSnap = context.creatorSession?.getSnapshot();
-    const docEntities = sessionSnap?.documentView.entities;
-    const hadDeclaredDocEntity = Boolean(
-      verifiedBinding && docEntities?.some((entity) => entity.entityId === verifiedBinding.entityId),
-    );
-    const attachedSessionEpoch =
-      verifiedBinding && sessionSnap && sessionSnap.projectSessionId === sample.projectSessionId
-        ? sessionSnap.projectSessionEpoch
-        : undefined;
     pointEditSamples.set(attached.attachmentId, {
       sample: result.sample,
       ...(result.stableObjectRef ? { stableObjectRef: result.stableObjectRef } : {}),
+      attachmentHint,
       ...(verifiedBinding
         ? {
             verifiedEntityBinding: verifiedBinding,
@@ -3542,6 +3948,19 @@ export function createTurnController(context: TurnControllerContext) {
           }
         : {}),
     });
+    renderComposerAttachments();
+    if (
+      verifiedBinding &&
+      attachedSessionEpoch !== undefined &&
+      !hadDeclaredDocEntity &&
+      typeof cs?.syncStageProjection === "function" &&
+      hasAnnotatedProjectionEntities(verifiedBinding.projection)
+    ) {
+      void ensureProjectionSyncedOnDemand(verifiedBinding.projection, {
+        expectedEpoch: attachedSessionEpoch,
+        expectedMountGeneration: verifiedBinding.mountGeneration,
+      });
+    }
     setComposerPromptText(dom.composerInput.value, true);
     return { ok: true };
   }
@@ -3624,6 +4043,8 @@ export function createTurnController(context: TurnControllerContext) {
   return {
     addComposerDataUrlAttachment,
     attachPointEditSample,
+    getLocalEditDiagnostics,
+    resetLocalEditDiagnostics,
     cancelVisibleRetry,
     renderPromptLocale,
     clearPromptQueueAndRetry,
