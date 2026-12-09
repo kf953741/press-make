@@ -7,9 +7,10 @@ import {
   type HumanoidPoseController,
 } from "./rig-ik.js";
 import {
-  isWheelName,
+  findWheelHubs,
   type VehicleWheelFitContract,
 } from "./capabilities/action-driving/vehicle-materials.js";
+import { collectHeroLocalBounds } from "./hero-presentation-utils.js";
 
 export interface RuntimeActorContract extends ActorContract {
   readonly wheelNodes?: readonly string[];
@@ -343,27 +344,25 @@ function reconcileVehicleContractWithLoadedScene(
   let meshCount = 0;
   let hasSkinnedMesh = false;
   const wheelNodeIndices = new Set(Array.isArray(contract.wheelNodeIndices) ? contract.wheelNodeIndices : []);
-  const wheelNodeNames = new Set(Array.isArray(contract.wheelNodes) ? contract.wheelNodes : []);
-  const matchedWheelObjects = new Set<THREE.Object3D>();
+  const local = collectHeroLocalBounds(inner);
+  const declaredNodes: THREE.Object3D[] = [];
   inner.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (mesh.isMesh) meshCount += 1;
     if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinnedMesh = true;
     if (obj === inner) return;
     const nodeIdx = obj.userData.pressmakeGlbNodeIndex;
-    const authoredName = typeof obj.userData.pressmakeGlbNodeName === "string"
-      ? obj.userData.pressmakeGlbNodeName
-      : obj.name;
-    if (
-      (typeof nodeIdx === "number" && wheelNodeIndices.has(nodeIdx)) ||
-      (wheelNodeNames.size > 0 && (wheelNodeNames.has(authoredName) || wheelNodeNames.has(obj.name))) ||
-      isWheelName(obj.name) ||
-      isWheelName(authoredName)
-    ) {
-      matchedWheelObjects.add(obj);
+    if (typeof nodeIdx === "number" && wheelNodeIndices.has(nodeIdx) && !local.bounds.get(obj)?.isEmpty()) {
+      declaredNodes.push(obj);
     }
   });
-  const hasRealArticulatedWheels = meshCount > 1 && matchedWheelObjects.size >= 2;
+  // Four-wheel cars use the same geometry/axle validation as the mount path. Other layouts need
+  // the verified Core sidecar and distinct visible glTF nodes, including a separate chassis.
+  const declaredCount = wheelNodeIndices.size;
+  const hasOtherVerifiedLayout = contract.wheelFit?.articulated === true &&
+    (declaredCount === 2 || declaredCount === 6 || declaredCount === 8) &&
+    declaredNodes.length === declaredCount && meshCount > declaredCount;
+  const hasRealArticulatedWheels = hasOtherVerifiedLayout || findWheelHubs(inner, local, contract, true).length === 4;
   if (hasRealArticulatedWheels || hasSkinnedMesh) {
     return contract;
   }

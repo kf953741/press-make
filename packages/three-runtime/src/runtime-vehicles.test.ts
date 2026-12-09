@@ -692,6 +692,40 @@ describe("@pressmake/three-runtime — Ocean Hydrofoil & Arcade Street Racing", 
     expect(matDisposers.every((spy) => spy.mock.calls.length === 1)).toBe(true);
   });
 
+  it("preserves the world pose of scaled donor wheels and moves authored calipers out of the spin pivots", () => {
+    const vehicle = buildFallbackVehicleModel(0xe11d48);
+    vehicle.scale.setScalar(1.6);
+    vehicle.position.set(3, 1, 2);
+    const wheel = vehicle.getObjectByName("wheel_fl")!;
+    const authoredCaliper = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.05, 0.04), new THREE.MeshStandardMaterial());
+    authoredCaliper.name = "Brake_Caliper_FL";
+    authoredCaliper.position.z = 0.04;
+    wheel.add(authoredCaliper);
+    vehicle.updateWorldMatrix(true, true);
+    const wheelBefore = wheel.matrixWorld.clone();
+    const caliperBefore = authoredCaliper.matrixWorld.clone();
+
+    const controller = createVehicleWheelRigController({ modelRoot: vehicle, wheelMode: "pbr-replacement" });
+    expect(controller.mode).toBe("glb-wheels");
+    expect(() => vehicle.clone()).not.toThrow();
+    expect(() => createVehicleWheelRigController({ modelRoot: vehicle, wheelGroundGroup: controller.wheelGroundGroup }))
+      .toThrow(/already mounted/i);
+    vehicle.updateWorldMatrix(true, true);
+    for (const [actual, expected] of [[wheel.matrixWorld, wheelBefore], [authoredCaliper.matrixWorld, caliperBefore]] as const) {
+      actual.elements.forEach((value, i) => expect(value).toBeCloseTo(expected.elements[i]!, 8));
+    }
+    const front = controller.mount.registryEntry!.wheels.find(entry => entry.slot === "FL")!;
+    expect(authoredCaliper.parent).toBe(front.caliperGroup);
+    expect(front.caliperGroup!.parent).toBe(front.steerPivot);
+    const step = controller.step({ deltaDistance: 0.4 });
+    expect(step.wheels.find(entry => entry.slot === "FL")!.radius).toBeCloseTo(front.radius * 1.6, 8);
+    expect(front.spinPivot.rotation.x).toBeCloseTo(-0.4 / (front.radius * 1.6), 8);
+    authoredCaliper.matrixWorld.elements.forEach((value, i) => expect(value).toBeCloseTo(caliperBefore.elements[i]!, 8));
+    controller.dispose();
+    expect(authoredCaliper.parent).toBe(wheel);
+    expect(wheel.parent).toBe(vehicle);
+  });
+
   it("honestly downgrades legacy vehicle_prop sidecars claiming readyForAnimation=true on fused single-mesh GLBs and rejects malformed wheelFit", async () => {
     vi.stubGlobal("window", {});
     const fusedScene = new THREE.Group();

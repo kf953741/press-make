@@ -6,13 +6,13 @@ import {
   assessGlbRuntimeIntake,
   buildActorContractFromInspection,
   MAX_MEDIA_FILE_BYTES,
-  MODEL3D_MAX_TARGET_POLYCOUNT,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
   generateParametricKitbash,
   generateProceduralGlbBuffer,
   inspectGlbInWorkspace,
   inspectGlbBufferAsync,
+  inspectGlbDracoCoverage,
   inspectGlbRigMetadata,
   loadOfflineArtKitManifest,
   materializeArtKitFiles,
@@ -24,6 +24,7 @@ import {
   reconcileWrittenImages,
   resolveActorPipelineBudget,
   runLocalHumanoidAutoRigInWorker,
+  separateVehicleWheelsZeroBlender,
   WorkspaceFileHashConflictError,
   type ActorContractFile,
   type KitbashRecipe,
@@ -825,7 +826,6 @@ async function finishMediaTool(
       explicitProfile?: boolean;
       explicitMaxTriangles?: boolean;
       explicitAssetTier?: boolean;
-      explicitBudgetTier?: boolean;
     };
     imageOptions?: {
       transparentBackground?: boolean;
@@ -1043,28 +1043,54 @@ async function finishMediaTool(
     const mediaType = generated.mediaType;
     const bytes = Buffer.from(generated.bytes.buffer, generated.bytes.byteOffset, generated.bytes.byteLength);
     if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
-    const report = await inspectGlbBufferAsync(bytes);
+    const report = await inspectGlbBufferAsync(bytes, ctx.signal ? { signal: ctx.signal } : {});
     if (!report.valid || !report.selfContained) {
       throw new Error("Generated model must be a valid, self-contained GLB");
     }
     if (report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
-    const runtimeTriangleLimit =
-      modelIntake?.maxTriangles ??
-      (modelIntake?.requestedPolycount
-        ? Math.min(MODEL3D_MAX_TARGET_POLYCOUNT, Math.ceil(modelIntake.requestedPolycount * 1.2))
-        : undefined);
-    const readiness = assessGlbRuntimeIntake(bytes, {
-      inspection: report,
+    const runtimeTriangleLimit = modelIntake?.maxTriangles ?? modelIntake?.requestedPolycount;
+    const intakeOptions = {
       outputPath,
       ...(modelIntake ? { profile: modelIntake.profile } : {}),
       ...(modelIntake?.assetTier ? { assetTier: modelIntake.assetTier } : {}),
       ...(modelIntake?.budgetTier ? { budgetTier: modelIntake.budgetTier } : {}),
       ...(runtimeTriangleLimit === undefined ? {} : { maxTriangles: runtimeTriangleLimit }),
       ...(modelIntake?.maxTextureDimension === undefined ? {} : { maxTextureDimension: modelIntake.maxTextureDimension }),
-    });
+    };
+    const readiness = assessGlbRuntimeIntake(bytes, { ...intakeOptions, inspection: report });
     let finalBytes = bytes;
     let finalReport = report;
     let finalReadiness = readiness;
+    const wantsStaticDraco = modelIntake?.usage === "realtime" && modelIntake.profile !== "animated-humanoid" &&
+      report.geometryVerified === true && report.skinCount === 0 && !report.hasSkinningAttributes && !report.hasMorphTargets;
+    if (wantsStaticDraco && readiness.issues.every(issue =>
+      issue === "missing-independent-wheels" || issue === "texture-dimension-budget")) {
+      if (!inspectGlbDracoCoverage(finalBytes).fullCoverage || readiness.issues.includes("texture-dimension-budget")) {
+        const candidate = await optimizeGlbZeroBlender(finalBytes, {
+          draco: true,
+          requireDraco: true,
+          skipSimplify: true,
+          textureEncoding: "preserve",
+          maxTextureDimension: readiness.budget.maxTextureDimension,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        });
+        finalBytes = Buffer.from(candidate.bytes);
+        finalReport = await inspectGlbBufferAsync(finalBytes, ctx.signal ? { signal: ctx.signal } : {});
+        finalReadiness = assessGlbRuntimeIntake(finalBytes, { ...intakeOptions, inspection: finalReport });
+      }
+      if (finalReadiness.issues.length === 1 && finalReadiness.issues[0] === "missing-independent-wheels") {
+        const split = await separateVehicleWheelsZeroBlender(finalBytes, {
+          draco: true,
+          requireDraco: true,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        });
+        if (split.separated) {
+          finalBytes = split.bytes;
+          finalReport = await inspectGlbBufferAsync(finalBytes, ctx.signal ? { signal: ctx.signal } : {});
+          finalReadiness = assessGlbRuntimeIntake(finalBytes, { ...intakeOptions, inspection: finalReport });
+        }
+      }
+    }
     let localRigged = false;
     let localRigOutcome: string | undefined;
     let localRigReasonCodes: readonly string[] | undefined;
@@ -1162,8 +1188,9 @@ async function finishMediaTool(
       }
     }
 
-    if (finalReadiness.status === "source-only" && modelIntake?.usage === "realtime") {
-      const budget = finalReadiness.issues.includes("triangle-budget") || finalReadiness.issues.includes("byte-budget") ||
+    const dracoMissing = wantsStaticDraco && !inspectGlbDracoCoverage(finalBytes).fullCoverage;
+    if ((finalReadiness.status === "source-only" || dracoMissing) && modelIntake?.usage === "realtime") {
+      const budget = dracoMissing || finalReadiness.issues.includes("triangle-budget") || finalReadiness.issues.includes("byte-budget") ||
         finalReadiness.issues.includes("texture-dimension-budget") ||
         localRigReasonCodes?.includes("budget_exceeded") === true;
       const summary = {
@@ -1180,6 +1207,7 @@ async function finishMediaTool(
         maxTriangles: finalReadiness.budget.triangles,
         bytes: finalBytes.byteLength,
         maxBytes: finalReadiness.budget.bytes,
+        ...(dracoMissing ? { dracoRequired: true, dracoFullCoverage: false } : {}),
         readiness: finalReadiness,
         nextStep:
           "Generation completed, but this GLB does not meet the requested runtime contract. Do not resubmit the paid generation. Recover the same operation with assetUsage=source under art-source/. Optimize excess geometry/bytes, adjust rig pins / re-rig locally, or use a separate articulated wheel donor as applicable. Reinspect before adopting; verify pose/visibility/animation and frame time in the real scene.",
@@ -1796,7 +1824,6 @@ async function executeHostOperation(
                 explicitProfile: rawArgs.assetProfile !== undefined,
                 explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
                 explicitAssetTier: rawArgs.assetTier !== undefined,
-                explicitBudgetTier: rawArgs.budgetTier !== undefined,
               },
             }
           : {}),
@@ -1865,10 +1892,10 @@ async function executeHostOperation(
           requested < 100 || requested > 300_000)) throw new Error("targetPolycount must be between 100 and 300000");
       const rawAssetTier = intake.assetTier;
       const explicitPolycount = typeof requested === "number"
-        ? requested
-        : (rawAssetTier || intake.budgetTier)
-          ? undefined
-          : intake.maxTriangles;
+        ? intake.usage === "realtime" && intake.maxTriangles !== undefined
+          ? Math.min(requested, intake.maxTriangles)
+          : requested
+        : intake.maxTriangles;
       const resolvedBudget = resolveActorPipelineBudget({
         profile: intake.profile,
         budgetTier: intake.budgetTier,
@@ -1937,7 +1964,6 @@ async function executeHostOperation(
             explicitProfile: rawArgs.assetProfile !== undefined,
             explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
             explicitAssetTier: rawArgs.assetTier !== undefined,
-            explicitBudgetTier: rawArgs.budgetTier !== undefined,
           },
         },
       );

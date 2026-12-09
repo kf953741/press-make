@@ -39,6 +39,42 @@ afterEach(async () => {
   }
 });
 
+it("uses 50K/2K/Draco for new static derivatives, honors 22K/1K, and handles WebP styling without Blender discovery", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pm-actor-default-budget-"));
+  tempDirs.push(workspaceDir);
+  const discover = vi.spyOn(blenderTools, "discoverBlenderCli");
+  try {
+    const inputRelPath = "raw.glb";
+    const input = await buildRealisticF1ArticulatedGlb({
+      targetTriangles: 23_600,
+      textureSize: 2048,
+      textureFormat: "webp",
+      includeTextures: true,
+    });
+    await writeFile(path.join(workspaceDir, inputRelPath), input);
+    const request = { workspaceDir, inputRelPath, role: "environment_prop" as const, styleMode: "stylized-cel" as const };
+    const standard = await processActorGlbInWorkspace({ ...request, outputRelPath: "assets/models/static.glb", textureEncoding: "webp" });
+    expect(standard.metrics).toMatchObject({
+      requestedMaxTriangles: 50_000, requestedMaxTextureDimension: 2048, outputTriangles: 23_600,
+      dracoCoverage: { fullCoverage: true },
+    });
+    expect(standard.metrics.textures.map(texture => texture.sha256)).toEqual(inspectGlbTextureAudit(input).map(texture => texture.sha256));
+    const explicit = await processActorGlbInWorkspace({
+      ...request, outputRelPath: "assets/models/custom.glb", maxTriangles: 22_000, maxTextureDimension: 1024,
+    });
+    expect(explicit.metrics).toMatchObject({
+      requestedMaxTriangles: 22_000, requestedMaxTextureDimension: 1024, dracoCoverage: { fullCoverage: true },
+    });
+    expect(explicit.metrics.outputTriangles).toBeLessThanOrEqual(22_000);
+    expect(explicit.metrics.textures).toHaveLength(3);
+    expect(explicit.metrics.textures.every(texture => Math.max(texture.width, texture.height) === 1024)).toBe(true);
+    expect(discover).not.toHaveBeenCalled();
+    expect(await readFile(path.join(workspaceDir, inputRelPath))).toEqual(input);
+  } finally {
+    discover.mockRestore();
+  }
+}, 30_000);
+
 describe("Layer 2 — 3D Actor Inspection & Normalization Pipeline", () => {
   it("reports skeletal readiness metrics on procedural unrigged GLBs and skinned 36-bone humanoid GLBs", async () => {
     const rawCrate = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;

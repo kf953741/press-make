@@ -113,6 +113,65 @@ describe("Zero-Blender discrete connected-component four-wheel vehicle separatio
     }
   });
 
+  it("preserves directed triangles and sampled PBR attributes when baking a mirrored donor into local wheel pivots", async () => {
+    const { io } = await createConfiguredNodeIO(false);
+    const doc = await io.readBinary(await buildSingleMeshDiscreteWheelVehicleGlb({
+      includeTangent: true, includeVertexColor: true, includeTextures: true,
+    }));
+    const source = doc.getRoot().listNodes().find(node => node.getMesh())!;
+    source.setScale([-1, 1, 1]);
+    const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0]!;
+    scene.addChild(doc.createNode("Wheel_FL"));
+    const separated = await separateVehicleWheelsZeroBlender(await io.writeBinary(doc), { draco: true, requireDraco: true });
+    expect(separated.status).toBe("separated");
+    const after = await io.readBinary(separated.bytes);
+    const outputNodes = after.getRoot().listNodes();
+    const namesake = outputNodes.find(node => node.getName() === "Wheel_FL")!;
+    expect(namesake.getMesh()).toBeNull();
+    const attrs = ["POSITION", "TEXCOORD_0", "NORMAL", "TANGENT", "COLOR_0"] as const;
+    const sourcePrimitive = source.getMesh()!.listPrimitives()[0]!;
+    const expectedAttributes = Array.from({ length: sourcePrimitive.getAttribute("POSITION")!.getCount() }, (_, i) =>
+      attrs.flatMap(semantic => {
+        const elements: number[] = sourcePrimitive.getAttribute(semantic)!.getElement(i, []);
+        if (semantic === "POSITION" || semantic === "NORMAL" || semantic === "TANGENT") elements[0]! *= -1;
+        if (semantic === "TANGENT") elements[3]! *= -1;
+        return elements;
+      }),
+    );
+    const canonicalTriangle = (a: number, b: number, c: number) => [
+      `${a},${b},${c}`, `${b},${c},${a}`, `${c},${a},${b}`,
+    ].sort()[0]!;
+    const sourceIndices = sourcePrimitive.getIndices()!;
+    const expectedTriangles = new Set<string>();
+    for (let i = 0; i < sourceIndices.getCount(); i += 3) {
+      expectedTriangles.add(canonicalTriangle(sourceIndices.getScalar(i), sourceIndices.getScalar(i + 2), sourceIndices.getScalar(i + 1)));
+    }
+    for (const index of separated.wheelNodeIndices) {
+      const wheel = outputNodes[index]!;
+      const [x, y, z] = wheel.getTranslation();
+      for (const prim of wheel.getMesh()!.listPrimitives()) {
+        const vertexMap = Array.from({ length: prim.getAttribute("POSITION")!.getCount() }, (_, i) => {
+          const decoded = attrs.flatMap(semantic => {
+            const elements: number[] = prim.getAttribute(semantic)!.getElement(i, []);
+            if (semantic === "POSITION") {
+              elements[0]! += x;
+              elements[1]! += y;
+              elements[2]! += z;
+            }
+            return elements;
+          });
+          return expectedAttributes.findIndex(candidate => candidate.every((value, j) => Math.abs(value - decoded[j]!) < 0.002));
+        });
+        expect(vertexMap).not.toContain(-1);
+        const index = prim.getIndices()!;
+        for (let i = 0; i < index.getCount(); i += 3) {
+          const ids = [0, 1, 2].map(delta => vertexMap[index.getScalar(i + delta)]!);
+          expect(expectedTriangles.has(canonicalTriangle(ids[0]!, ids[1]!, ids[2]!))).toBe(true);
+        }
+      }
+    }
+  });
+
   it("honestly rejects irregular non-circular parts or wheel-less chassis without modifying geometry", async () => {
     const chassis = await buildWheellessChassisGlb();
     const res = await separateVehicleWheelsZeroBlender(chassis);

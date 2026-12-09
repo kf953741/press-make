@@ -745,8 +745,10 @@ const registeredWheelRigs = new Map<THREE.Group, RegisteredVehicleWheelRig>();
 
 function syncGlobalWheelRigRegistry(): void {
   for (const [group, entry] of registeredWheelRigs) {
-    if (group.userData.__pressmakeWheelRigDisposed === true || group.children.length === 0) {
+    if (entry.wheels.some(wheel => wheel.steerPivot.parent !== group ||
+        wheel.spinPivot.parent !== wheel.steerPivot || !isDescendantOf(wheel.wheelObject, group))) {
       registeredWheelRigs.delete(group);
+      group.removeEventListener("childremoved", syncGlobalWheelRigRegistry);
       if (group.userData.pressmakeWheelRig === entry) {
         delete group.userData.pressmakeWheelRig;
       }
@@ -757,16 +759,19 @@ function syncGlobalWheelRigRegistry(): void {
 }
 
 function registerVehicleWheelRig(entry: RegisteredVehicleWheelRig): RegisteredVehicleWheelRig {
-  delete entry.wheelGroundGroup.userData.__pressmakeWheelRigDisposed;
-  entry.wheelGroundGroup.userData.pressmakeWheelRig = entry;
+  // Three clones userData through JSON. Expose the live handle without serializing scene references.
+  Object.defineProperty(entry.wheelGroundGroup.userData, "pressmakeWheelRig", {
+    value: entry, configurable: true,
+  });
   registeredWheelRigs.set(entry.wheelGroundGroup, entry);
+  entry.wheelGroundGroup.addEventListener("childremoved", syncGlobalWheelRigRegistry);
   syncGlobalWheelRigRegistry();
   return entry;
 }
 
 export function unregisterVehicleWheelRig(wheelGroundGroup: THREE.Group): void {
-  wheelGroundGroup.userData.__pressmakeWheelRigDisposed = true;
   delete wheelGroundGroup.userData.pressmakeWheelRig;
+  wheelGroundGroup.removeEventListener("childremoved", syncGlobalWheelRigRegistry);
   registeredWheelRigs.delete(wheelGroundGroup);
   syncGlobalWheelRigRegistry();
 }
@@ -812,9 +817,9 @@ export function buildStationaryBrakeCaliper(opts: StationaryBrakeCaliperOptions)
   const { slot, radius, width, isFront, look = "pbr" } = opts;
   const sideSign = slot === "FL" || slot === "RL" ? -1 : 1;
   const rimR = radius * 0.56;
-  const caliperThickness = Math.max(0.055, width * 0.30);
-  const caliperHeight = Math.max(0.11, rimR * 0.86);
-  const caliperDepth = Math.max(0.065, rimR * 0.42);
+  const caliperThickness = width * 0.30;
+  const caliperHeight = rimR * 0.86;
+  const caliperDepth = rimR * 0.42;
 
   const bodyGeo = new THREE.BoxGeometry(caliperThickness, caliperHeight, caliperDepth);
   const bridgeGeo = new THREE.BoxGeometry(caliperThickness * 1.12, caliperHeight * 0.36, caliperDepth * 0.72);
@@ -903,8 +908,10 @@ export interface PbrWheelAssemblyResult {
  */
 export function buildPbrWheelAssembly(opts: PbrWheelAssemblyOptions): PbrWheelAssemblyResult {
   const { slot, isFront, look = "pbr", attachCaliper = true } = opts;
-  const radius = clamp(opts.radius, 0.16, 0.78);
-  const width = clamp(opts.width, 0.14, 0.65);
+  const { radius, width } = opts;
+  if (![radius, width].every(value => Number.isFinite(value) && value > 0)) {
+    throw new RangeError("Wheel radius and width must be finite and positive");
+  }
   const halfW = width * 0.5;
   const rimR = radius * 0.58;
   const sideSign = slot === "FL" || slot === "RL" ? -1 : 1;
@@ -1152,13 +1159,13 @@ export function mountReplacementPbrWheels(opts: {
     isFront: boolean;
   }> = WHEEL_SLOTS_ORDERED.map((slot) => {
     const fit = fitBySlot.get(slot);
-    if (fit) {
+    if (fit && [fit.radius, fit.width].every(value => Number.isFinite(value) && value > 0)) {
       return {
         slot,
         center: new THREE.Vector3(fit.center[0], fit.center[1], fit.center[2]),
-        radius: clamp(fit.radius, 0.16, 0.78),
-        width: clamp(fit.width, 0.14, 0.65),
-        isFront: fit.front,
+        radius: fit.radius,
+        width: fit.width,
+        isFront: slot === "FL" || slot === "FR",
       };
     }
     const isFront = slot === "FL" || slot === "FR";
@@ -1353,18 +1360,16 @@ export function mountVehicleWheelRig(opts: {
     ((contract as (HeroActorContract & { readonly wheelFit?: VehicleWheelFitContract }) | null)?.wheelFit ?? null);
   syncGlobalWheelRigRegistry();
   for (const [existingGroup, existingRig] of registeredWheelRigs) {
-    if (
-      existingGroup !== wheelGroundGroup &&
-      existingRig.modelRoot === modelRoot &&
-      existingRig.mode === "glb-wheels"
-    ) {
+    if (existingGroup === wheelGroundGroup || existingRig.modelRoot === modelRoot) {
       throw new Error("Vehicle wheel nodes are already mounted on another wheel rig; dispose the previous rig first");
     }
   }
-  const wheelHubs =
-    wheelMode === "pbr-replacement"
-      ? []
-      : findWheelHubs(modelRoot, local, contract, assetKind === "vehicle");
+  const wheelHubs = findWheelHubs(modelRoot, local, contract, assetKind === "vehicle");
+  // collectHeroLocalBounds includes modelRoot.matrix, but starts at its parent's coordinates.
+  modelRoot.updateWorldMatrix(true, false);
+  wheelGroundGroup.updateWorldMatrix(true, false);
+  const modelParentToWheels = wheelGroundGroup.matrixWorld.clone().invert();
+  if (modelRoot.parent) modelParentToWheels.multiply(modelRoot.parent.matrixWorld);
   const fullBox = local.modelBox;
 
   const frontSteerPivots: THREE.Group[] = [];
@@ -1390,47 +1395,19 @@ export function mountVehicleWheelRig(opts: {
     if (alreadyMountedElsewhere) {
       throw new Error("Vehicle wheel nodes are already mounted on another wheel rig; dispose the previous rig first");
     }
-    const alreadyMountedHere = wheelHubs.every(
-      ({ node }) => isWheelNodeCurrentlyMounted(node) && isDescendantOf(node, wheelGroundGroup),
-    );
-    if (alreadyMountedHere && registeredWheelRigs.has(wheelGroundGroup)) {
-      const existing = registeredWheelRigs.get(wheelGroundGroup)!;
-      return {
-        rigStatus: existing.rigStatus,
-        mode: existing.mode,
-        extractedWheels: [],
-        ownedGeometries: [],
-        ownedMaterials: [],
-        caliperGroups: existing.wheels.flatMap((w) => (w.caliperGroup ? [w.caliperGroup] : [])),
-        registryEntry: existing,
-        wheelRig: {
-          rigStatus: existing.rigStatus,
-          articulated: existing.articulated,
-          wheelCount: existing.wheels.length,
-          frontWheelCount: existing.wheels.filter((w) => w.isFront).length,
-          rearWheelCount: existing.wheels.filter((w) => !w.isFront).length,
-          wheelNodeNames: existing.wheels.map((w) => w.name),
-          usingFallbackAccents: false,
-          frontSteerPivots: existing.wheels.filter((w) => w.isFront).map((w) => w.steerPivot),
-          wheelSpinPivots: existing.wheels.map((w) => w.spinPivot),
-          wheelRadius: existing.wheelRadius,
-        },
-      };
-    }
-
     extractedWheels = wheelHubs.map(({ node }) => snapshotLocalTransform(node));
     for (let idx = 0; idx < wheelHubs.length; idx++) {
-      const { node, center, height, front } = wheelHubs[idx]!;
+      const { node, center, front } = wheelHubs[idx]!;
       const slot = WHEEL_SLOTS_ORDERED[idx]!;
       const name = node.name || `Wheel_${slot}`;
       const nodeBox = local.bounds.get(node);
-      const nodeSize = nodeBox ? nodeBox.getSize(new THREE.Vector3()) : new THREE.Vector3(height * 0.45, height, height);
-      const radius = clamp(height * 0.5, 0.16, 0.78);
-      const width = clamp(nodeSize.x, 0.14, 0.65);
+      const nodeSize = nodeBox!.clone().applyMatrix4(modelParentToWheels).getSize(new THREE.Vector3());
+      const radius = nodeSize.y * 0.5;
+      const width = nodeSize.x;
 
       const steerPivot = new THREE.Group();
       steerPivot.name = `${name}_steer_pivot`;
-      steerPivot.position.copy(center);
+      steerPivot.position.copy(center).applyMatrix4(modelParentToWheels);
       steerPivot.userData.pressmakeWheelRole = "steer-pivot";
       steerPivot.userData.pressmakeWheelSlot = slot;
       steerPivot.userData.pressmakeWheelFront = front;
@@ -1446,14 +1423,38 @@ export function mountVehicleWheelRig(opts: {
       steerPivot.add(spinPivot);
 
       spinPivot.add(node);
-      node.userData.pressmakeWheelMounted = true;
-      node.matrix.makeTranslation(-center.x, -center.y, -center.z).multiply(local.matrices.get(node)!);
+      node.matrix.makeTranslation(-steerPivot.position.x, -steerPivot.position.y, -steerPivot.position.z)
+        .multiply(modelParentToWheels).multiply(local.matrices.get(node)!);
       node.matrix.decompose(node.position, node.quaternion, node.scale);
       node.matrixAutoUpdate = false;
       node.matrixWorldNeedsUpdate = true;
 
+      const authoredCalipers: THREE.Object3D[] = [];
+      const collectCalipers = (parent: THREE.Object3D) => {
+        for (const child of parent.children) {
+          if (!local.matrices.has(child)) continue;
+          const name = child.userData.pressmakeGlbNodeName ?? child.name;
+          if (typeof name === "string" && /caliper/i.test(name)) authoredCalipers.push(child);
+          else collectCalipers(child);
+        }
+      };
+      collectCalipers(node);
       let caliperGroup: THREE.Group | null = null;
-      if (attachStationaryCalipers) {
+      if (authoredCalipers.length > 0) {
+        caliperGroup = new THREE.Group();
+        caliperGroup.name = `${name}_stationary_calipers`;
+        steerPivot.add(caliperGroup);
+        extractedWheels.push(...authoredCalipers.map(snapshotLocalTransform));
+        for (const caliper of authoredCalipers) {
+          caliperGroup.add(caliper);
+          caliper.matrix.makeTranslation(-steerPivot.position.x, -steerPivot.position.y, -steerPivot.position.z)
+            .multiply(modelParentToWheels).multiply(local.matrices.get(caliper)!);
+          caliper.matrix.decompose(caliper.position, caliper.quaternion, caliper.scale);
+          caliper.matrixAutoUpdate = false;
+          caliper.matrixWorldNeedsUpdate = true;
+        }
+        caliperGroups.push(caliperGroup);
+      } else if (attachStationaryCalipers) {
         const caliper = buildStationaryBrakeCaliper({
           slot,
           radius,
@@ -1486,12 +1487,24 @@ export function mountVehicleWheelRig(opts: {
     }
     rigStatus = "articulated-wheels";
     mode = "glb-wheels";
-    wheelRadius = clamp(wheelHubs.reduce((sum, hub) => sum + hub.height * 0.5, 0) / wheelHubs.length, 0.18, 0.75);
-  } else if (wheelMode === "pbr-replacement" && !fullBox.isEmpty()) {
+    wheelRadius = wheelEntries.reduce((sum, wheel) => sum + wheel.radius, 0) / wheelEntries.length;
+  } else if (wheelMode === "pbr-replacement" && !fullBox.isEmpty() &&
+      contract?.rigStatus !== "fused-single-mesh" && !resolvedWheelFit?.articulated) {
+    const actorToWheels = modelParentToWheels.clone().multiply(modelRoot.matrix);
+    const axisScale = new THREE.Vector3().setFromMatrixScale(actorToWheels);
+    const fitInWheelSpace = resolvedWheelFit && {
+      ...resolvedWheelFit,
+      wheels: resolvedWheelFit.wheels.map(wheel => ({
+        ...wheel,
+        center: new THREE.Vector3(...wheel.center).applyMatrix4(actorToWheels).toArray(),
+        radius: wheel.radius * axisScale.y,
+        width: wheel.width * axisScale.x,
+      })),
+    };
     const replacement = mountReplacementPbrWheels({
-      box: fullBox,
+      box: fullBox.clone().applyMatrix4(modelParentToWheels),
       wheelGroundGroup,
-      wheelFit: resolvedWheelFit,
+      wheelFit: fitInWheelSpace,
       look,
       ...(opts.rimColor !== undefined ? { rimColor: opts.rimColor } : {}),
       ...(opts.tireColor !== undefined ? { tireColor: opts.tireColor } : {}),
@@ -1513,8 +1526,6 @@ export function mountVehicleWheelRig(opts: {
     rigStatus = "fused-single-mesh";
     if (assetKind === "vehicle" && allowFallbackAccents && !fullBox.isEmpty()) {
       const accents = buildFallbackRimAccents(fullBox, look, wheelGroundGroup);
-      frontSteerPivots.push(...accents.frontSteerPivots);
-      wheelSpinPivots.push(...accents.wheelSpinPivots);
       wheelRadius = accents.wheelRadius;
       ownedGeometries.push(...accents.disposables.geometries);
       ownedMaterials.push(...accents.disposables.materials);
@@ -1681,34 +1692,42 @@ export function createVehicleWheelRigController(
   });
 
   const local = collectHeroLocalBounds(modelRoot);
-  const mount = mountVehicleWheelRig({
-    modelRoot,
-    local,
-    contract,
-    assetKind: "vehicle",
-    look,
-    hasSkinnedMesh,
-    boneCount,
-    meshCount,
-    allowFallbackAccents: false,
-    wheelGroundGroup,
-    wheelMode,
-    ...(opts.wheelFit !== undefined ? { wheelFit: opts.wheelFit } : {}),
-    attachStationaryCalipers: opts.attachStationaryCalipers ?? true,
-    ...(opts.rimColor !== undefined ? { rimColor: opts.rimColor } : {}),
-    ...(opts.tireColor !== undefined ? { tireColor: opts.tireColor } : {}),
-    ...(opts.sidewallAccentColor !== undefined ? { sidewallAccentColor: opts.sidewallAccentColor } : {}),
-    ...(opts.caliperColor !== undefined ? { caliperColor: opts.caliperColor } : {}),
-  });
+  let mount: VehicleWheelRigMountResult;
+  try {
+    mount = mountVehicleWheelRig({
+      modelRoot,
+      local,
+      contract,
+      assetKind: "vehicle",
+      look,
+      hasSkinnedMesh,
+      boneCount,
+      meshCount,
+      allowFallbackAccents: false,
+      wheelGroundGroup,
+      wheelMode,
+      ...(opts.wheelFit !== undefined ? { wheelFit: opts.wheelFit } : {}),
+      attachStationaryCalipers: opts.attachStationaryCalipers ?? true,
+      ...(opts.rimColor !== undefined ? { rimColor: opts.rimColor } : {}),
+      ...(opts.tireColor !== undefined ? { tireColor: opts.tireColor } : {}),
+      ...(opts.sidewallAccentColor !== undefined ? { sidewallAccentColor: opts.sidewallAccentColor } : {}),
+      ...(opts.caliperColor !== undefined ? { caliperColor: opts.caliperColor } : {}),
+    });
+  } catch (error) {
+    if (ownsWheelGroundGroup) wheelGroundGroup.removeFromParent();
+    throw error;
+  }
 
   const wheels = mount.registryEntry?.wheels ?? [];
+  const groupScale = new THREE.Vector3();
   const wheelSpinAngles = wheels.map(() => 0);
   let currentSteerRad = 0;
   let avgSpinRad = 0;
   let enabled = true;
   let disposed = false;
 
-  const buildSnapshot = (): VehicleWheelRigSnapshot => ({
+  const getRadiusScale = () => Math.abs(wheelGroundGroup.getWorldScale(groupScale).y);
+  const buildSnapshot = (radiusScale = getRadiusScale()): VehicleWheelRigSnapshot => ({
     enabled,
     disposed,
     mode: mount.mode,
@@ -1720,7 +1739,7 @@ export function createVehicleWheelRigController(
     wheels: wheels.map((w, idx) => ({
       slot: w.slot,
       isFront: w.isFront,
-      radius: w.radius,
+      radius: w.radius * radiusScale,
       steerRad: w.steerPivot.rotation.y,
       spinRad: wheelSpinAngles[idx] ?? 0,
       hasStationaryCaliper: w.caliperGroup !== null,
@@ -1747,10 +1766,11 @@ export function createVehicleWheelRigController(
         currentSteerRad = clamp(input.steerAngle, -maxSteerRad, maxSteerRad);
       }
       let spinSum = 0;
+      const radiusScale = getRadiusScale();
       for (let i = 0; i < wheels.length; i++) {
         const w = wheels[i]!;
-        const r = Math.max(0.08, w.radius);
-        wheelSpinAngles[i] = (wheelSpinAngles[i] ?? 0) + dist / r;
+        const rollingRadius = w.radius * radiusScale;
+        wheelSpinAngles[i] = (wheelSpinAngles[i] ?? 0) + (rollingRadius > 0 ? dist / rollingRadius : 0);
         spinSum += wheelSpinAngles[i]!;
         w.steerPivot.rotation.y = w.isFront ? currentSteerRad : 0;
         w.spinPivot.rotation.x = -wheelSpinAngles[i]!;
@@ -1761,7 +1781,7 @@ export function createVehicleWheelRigController(
       }
       avgSpinRad = spinSum / wheels.length;
       wheelGroundGroup.updateMatrixWorld(true);
-      return buildSnapshot();
+      return buildSnapshot(radiusScale);
     },
     reset(): VehicleWheelRigSnapshot {
       if (disposed) return buildSnapshot();
@@ -1783,19 +1803,18 @@ export function createVehicleWheelRigController(
     isEnabled(): boolean {
       return enabled;
     },
-    getSnapshot: buildSnapshot,
+    getSnapshot: () => buildSnapshot(),
     dispose(): void {
       if (disposed) return;
       disposed = true;
       enabled = false;
-      for (const snap of mount.extractedWheels) {
-        delete snap.node.userData.pressmakeWheelMounted;
+      for (const snap of [...mount.extractedWheels].sort((a, b) => a.siblingIndex - b.siblingIndex)) {
         restoreLocalTransform(snap);
       }
+      for (const wheel of wheels) wheel.steerPivot.removeFromParent();
       unregisterVehicleWheelRig(wheelGroundGroup);
       for (const geo of mount.ownedGeometries) geo.dispose();
       for (const mat of mount.ownedMaterials) mat.dispose();
-      wheelGroundGroup.clear();
       if (ownsWheelGroundGroup) {
         wheelGroundGroup.removeFromParent();
       }

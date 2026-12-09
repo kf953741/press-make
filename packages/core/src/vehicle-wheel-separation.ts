@@ -9,8 +9,16 @@ import {
 } from "@gltf-transform/core";
 import { draco, prune, unpartition } from "@gltf-transform/functions";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { DRACO_EXTENSION, inspectGlbBufferAsync, transformGltfCoordinate } from "./glb.js";
-import { MESHOPT_EXTENSIONS } from "./gltf-accessors.js";
+import {
+  collectGltfSceneNodes,
+  DRACO_EXTENSION,
+  inspectGlbBufferAsync,
+  readGlbDocument,
+  transformGltfCoordinate,
+  visitGltfPositionBounds,
+  type GlbInspectionReport,
+} from "./glb.js";
+import { createAccessorReader, MESHOPT_EXTENSIONS } from "./gltf-accessors.js";
 import {
   countDocumentTriangles,
   createConfiguredNodeIO,
@@ -22,6 +30,168 @@ import {
   type GlbDracoCoverageReport,
   type GlbTextureAuditEntry,
 } from "./glb-wasm-optimizer.js";
+
+const WHEEL_EXCLUDE_SUBSTRINGS = [
+  "steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim",
+];
+const WHEEL_TOKEN_PATTERN = /^(?:wheel|wheels|tire|tires|tyre|tyres|rim|rims|whl)(?:fl|fr|rl|rr|lf|rf|lr|l|r|\d+)?$/;
+function isWheelNodeName(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  if (!n || WHEEL_EXCLUDE_SUBSTRINGS.some(bad => n.includes(bad))) return false;
+  return n.split(/[^a-z0-9]+/).some(tok => tok.length > 0 && WHEEL_TOKEN_PATTERN.test(tok));
+}
+
+type WheelBounds = { min: [number, number, number]; max: [number, number, number] };
+
+export function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer | undefined, inspection: GlbInspectionReport, allowGeometricFallback: boolean) {
+  if (!inspection.bounds || inspection.geometryVerified === false) return [];
+  const meshBounds = new Map<number, WheelBounds>();
+  const nodes = collectGltfSceneNodes(doc);
+  const meshes = Array.isArray(doc.meshes) ? doc.meshes : [];
+  const accessors = Array.isArray(doc.accessors) ? doc.accessors : [];
+  const readAccessor = createAccessorReader(accessors,
+    Array.isArray(doc.bufferViews) ? doc.bufferViews : [], Array.isArray(doc.buffers) ? doc.buffers : [], binary);
+  const asset = doc.asset as { extras?: { pressmake?: { wheelNodes?: unknown; wheelNodeIndices?: unknown } } } | undefined;
+  const hints = asset?.extras?.pressmake;
+  const names = new Set(Array.isArray(hints?.wheelNodes) ? hints.wheelNodes : []);
+  const indices = new Set(Array.isArray(hints?.wheelNodeIndices) ? hints.wheelNodeIndices : []);
+
+  const emptyBox = (): WheelBounds => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+  // Assemble subtree bounds bottom-up, including ancestor scale and orientation.
+  for (const [index, { node, matrix, parentIndex }] of [...nodes].reverse()) {
+    const box = meshBounds.get(index) ?? emptyBox();
+    const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
+    for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
+      const position = prim?.attributes?.POSITION;
+      if (typeof position !== "number") continue;
+      visitGltfPositionBounds(accessors[position], matrix, () => readAccessor(position, "VEC3"), (x, y, z) => {
+        const point = [x, y, z];
+        for (const axis of [0, 1, 2] as const) {
+          box.min[axis] = Math.min(box.min[axis], point[axis]!);
+          box.max[axis] = Math.max(box.max[axis], point[axis]!);
+        }
+      });
+    }
+    if (!Number.isFinite(box.min[0])) continue;
+    meshBounds.set(index, box);
+    if (parentIndex !== null) {
+      const parent = meshBounds.get(parentIndex) ?? emptyBox();
+      for (const axis of [0, 1, 2] as const) {
+        parent.min[axis] = Math.min(parent.min[axis], box.min[axis]);
+        parent.max[axis] = Math.max(parent.max[axis], box.max[axis]);
+      }
+      meshBounds.set(parentIndex, parent);
+    }
+  }
+
+  const { min, size: [width, height, length] } = inspection.bounds;
+  if (Math.min(width, height, length) <= 1e-4) return [];
+  type Hub = { index: number; name: string; x: number; z: number; height: number; priority: number; box: WheelBounds };
+  const candidates = new Map<number, Hub>();
+  const select = (geometric: boolean) => {
+    const hintsByNode = new Map<number, boolean>();
+    const selectedGroups = new Set<number>();
+    for (const [index, { node, parentIndex }] of nodes) {
+      if (parentIndex !== null && selectedGroups.has(parentIndex)) {
+        selectedGroups.add(index);
+        continue;
+      }
+      const box = meshBounds.get(index);
+      if (!box) continue;
+      const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
+      const nodeName = typeof node.name === "string" ? node.name.trim() : "";
+      const meshName = typeof mesh?.name === "string" ? mesh.name.trim() : "";
+      const explicit = indices.has(index) || (!indices.size && (names.has(nodeName) || names.has(meshName)));
+      const named = isWheelNodeName(nodeName) || isWheelNodeName(meshName);
+      const hinted = explicit || named || (parentIndex !== null && hintsByNode.get(parentIndex) === true);
+      hintsByNode.set(index, hinted);
+      if (!hinted && !(geometric && mesh)) continue;
+
+      const x = (box.min[0] + box.max[0] - width) * 0.5 - min[0];
+      const y = (box.min[1] + box.max[1] - height) * 0.5 - min[1];
+      const z = (box.min[2] + box.max[2] - length) * 0.5 - min[2];
+      const sx = box.max[0] - box.min[0], sy = box.max[1] - box.min[1], sz = box.max[2] - box.min[2];
+      const isInline = Math.abs(x) <= width * 0.28 && Math.abs(z) >= length * 0.12;
+      const isLateral = Math.abs(x) >= width * 0.12;
+      const maxWidthRatio = isInline ? 0.85 : 0.52;
+      if ((!isInline && !isLateral) ||
+          sx > width * maxWidthRatio || sz > length * 0.52 || sy < height * 0.10 || sy > height * 0.75 ||
+          box.min[1] > min[1] + height * 0.32 || y >= 0) continue;
+      const priority = explicit ? 3 : named ? 2 : hinted ? 1 : 0;
+      const previous = candidates.get(index);
+      if (!previous || priority > previous.priority || (priority === previous.priority && sy > previous.height)) {
+        candidates.set(index, { index, name: nodeName || meshName || `node_${index}`, x, z, height: sy, priority, box });
+      }
+      if (hinted && (!indices.size || explicit)) selectedGroups.add(index);
+    }
+  };
+
+  const selectSymmetricLayout = (raw: Hub[]): Hub[] => {
+    if (raw.length === 0) return [];
+    const ordered = [...raw].sort((a, b) =>
+      b.priority - a.priority || b.height - a.height || a.index - b.index,
+    );
+    const deduped: Hub[] = [];
+    for (const hub of ordered) {
+      if (deduped.some(kept =>
+        Math.abs(hub.x - kept.x) <= width * 0.10 &&
+        Math.abs(hub.z - kept.z) <= length * 0.10)) {
+        continue;
+      }
+      deduped.push(hub);
+    }
+
+    const lateral = deduped.filter(h => Math.abs(h.x) >= width * 0.12);
+    const inline = deduped.filter(h => Math.abs(h.x) < width * 0.12 && Math.abs(h.z) >= length * 0.12);
+
+    // 4/6/8-wheel paired-axle vehicles (left/right matched along longitudinal Z).
+    if (lateral.length >= 4 && !inline.some(h => h.priority >= 2)) {
+      const left = lateral.filter(h => h.x < 0).sort((a, b) => a.z - b.z);
+      const right = lateral.filter(h => h.x > 0).sort((a, b) => a.z - b.z);
+      if (left.length === right.length && left.length >= 2 && left.length <= 4) {
+        const axles: Array<{ z: number; left: Hub; right: Hub }> = [];
+        let ok = true;
+        for (let k = 0; k < left.length; k++) {
+          const l = left[k]!;
+          const r = right[k]!;
+          if (Math.abs(l.z - r.z) > length * 0.22) {
+            ok = false;
+            break;
+          }
+          axles.push({ z: 0.5 * (l.z + r.z), left: l, right: r });
+        }
+        if (ok && axles[0]!.z <= -length * 0.12 && axles[axles.length - 1]!.z >= length * 0.12 &&
+            axles.every((axle, k) => k === 0 || axle.z - axles[k - 1]!.z >= length * 0.12)) {
+          return axles.flatMap(axle => [axle.left, axle.right]);
+        }
+      }
+    }
+
+    // 2-wheel motorcycles (front + rear inline) or coaxial 2-wheelers.
+    if (deduped.length === 2) {
+      const [a, b] = [...deduped].sort((u, v) => u.z - v.z) as [Hub, Hub];
+      if (a.z <= -length * 0.12 && b.z >= length * 0.12 &&
+          Math.abs(a.x) <= width * 0.28 && Math.abs(b.x) <= width * 0.28 &&
+          Math.abs(a.x - b.x) <= width * 0.25) {
+        return [a, b];
+      }
+      if (a.x * b.x < 0 && Math.abs(a.x) >= width * 0.12 && Math.abs(b.x) >= width * 0.12 &&
+          Math.abs(a.z - b.z) <= length * 0.22) {
+        return a.x < b.x ? [a, b] : [b, a];
+      }
+    }
+    return [];
+  };
+
+  select(false);
+  const explicitLayout = selectSymmetricLayout([...candidates.values()]);
+  if (explicitLayout.length > 0) return explicitLayout;
+  if (allowGeometricFallback) {
+    select(true);
+    return selectSymmetricLayout([...candidates.values()]);
+  }
+  return [];
+}
 
 export type VehicleWheelSlotId =
   | "FL"
@@ -198,7 +368,7 @@ interface SourcePrimitiveRef {
   readonly node: GltfNode;
   readonly primitive: Primitive;
   readonly material: Material | null;
-  readonly worldMatrix: Mat4;
+  readonly mirrored: boolean;
   readonly normalMatrix: readonly [number, number, number, number, number, number, number, number, number];
   readonly tangentMatrix: readonly [number, number, number, number, number, number, number, number, number];
   readonly indices: Uint32Array;
@@ -224,6 +394,8 @@ function collectScenePrimitives(scene: Scene): {
       worldMatrix[4]!, worldMatrix[5]!, worldMatrix[6]!,
       worldMatrix[8]!, worldMatrix[9]!, worldMatrix[10]!,
     ];
+    const [a, b, c, d, e, f, g, h, i] = tangentMatrix;
+    const mirrored = a * (e * i - f * h) + d * (f * c - b * i) + g * (b * h - e * c) < 0;
     for (const primitive of mesh.listPrimitives()) {
       if (primitive.getMode() !== 4) continue;
       const pos = primitive.getAttribute("POSITION");
@@ -256,7 +428,7 @@ function collectScenePrimitives(scene: Scene): {
         node,
         primitive,
         material: primitive.getMaterial(),
-        worldMatrix,
+        mirrored,
         normalMatrix,
         tangentMatrix,
         indices,
@@ -806,9 +978,9 @@ export function estimateVehicleWheelFitFromDoc(
     { slot: "RR", front: false, side: "right" },
   ];
 
-  const defaultRadius = Math.max(0.14, Math.min(H * 0.34, L * 0.12));
-  const defaultWidth = Math.max(0.12, Math.min(W * 0.2, defaultRadius * 0.9));
-  const defaultHalfTrack = Math.max(defaultWidth * 0.75, W * 0.5 - defaultWidth * 0.52);
+  const defaultRadius = Math.min(H * 0.34, L * 0.12);
+  const defaultWidth = Math.min(W * 0.2, defaultRadius * 0.9);
+  const defaultHalfTrack = (W - defaultWidth) * 0.5;
   const defaultFrontZ = vcz - L * 0.31;
   const defaultRearZ = vcz + L * 0.31;
 
@@ -841,8 +1013,8 @@ export function estimateVehicleWheelFitFromDoc(
 
     if (count >= 12 && Number.isFinite(qBox.min[0])) {
       const [qx, qy, qz] = boxSize(qBox);
-      radius = Math.max(0.12, Math.min(H * 0.44, Math.max(0.16 * H, Math.min(qy, qz) * 0.5)));
-      width = Math.max(0.10, Math.min(W * 0.28, Math.max(qx * 0.65, radius * 0.55)));
+      radius = Math.min(H * 0.44, L * 0.2, Math.max(defaultRadius * 0.5, Math.min(qy, qz) * 0.5));
+      width = Math.min(W * 0.28, Math.max(defaultWidth * 0.5, qx * 0.65, radius * 0.55));
       const outerX = side === "left" ? qBox.min[0] + width * 0.5 : qBox.max[0] - width * 0.5;
       const cz = (qBox.min[2] + qBox.max[2]) * 0.5;
       const cy = vehicleBox.min[1] + radius;
@@ -865,8 +1037,8 @@ export function estimateVehicleWheelFitFromDoc(
       front,
       side,
       center: roundVec3(center),
-      radius: round4(radius),
-      width: round4(width),
+      radius,
+      width,
       axis: [1, 0, 0],
       aabb: {
         min: roundVec3([center[0] - width * 0.5, center[1] - radius, center[2] - radius]),
@@ -921,8 +1093,8 @@ export function buildWheelFitFromDetectedNodes(params: {
     const sx = w.max[0] - w.min[0];
     const sy = w.max[1] - w.min[1];
     const sz = w.max[2] - w.min[2];
-    const radius = Math.max(0.05, 0.25 * (sy + sz));
-    const width = Math.max(0.03, sx);
+    const radius = Math.max(Number.EPSILON, 0.25 * (sy + sz));
+    const width = Math.max(Number.EPSILON, sx);
     const front = cz < vehicleCenter[2];
     const side: "left" | "right" | "center" =
       count === 2 && Math.abs(cx - vehicleCenter[0]) <= Math.max(sx, 0.15)
@@ -958,8 +1130,8 @@ export function buildWheelFitFromDetectedNodes(params: {
       front,
       side,
       center: roundVec3([cx, cy, cz]),
-      radius: round4(radius),
-      width: round4(width),
+      radius,
+      width,
       axis: [1, 0, 0],
       aabb: { min: roundVec3(w.min), max: roundVec3(w.max) },
       confidence: round4(w.confidence ?? 0.98),
@@ -995,10 +1167,12 @@ function buildCompactPrimitiveFromTriangles(params: {
   const oldToNew = new Map<number, number>();
   const orderedOldVertices: number[] = [];
   const newIndices = new Uint32Array(triIndices.length * 3);
+  const reverseWinding = transformToWheelPivot !== undefined && sourceRef.mirrored;
+  const corners = reverseWinding ? [0, 2, 1] : [0, 1, 2];
   for (let i = 0; i < triIndices.length; i++) {
     const t = triIndices[i]!;
     for (let k = 0; k < 3; k++) {
-      const oldV = sourceRef.indices[t * 3 + k]!;
+      const oldV = sourceRef.indices[t * 3 + corners[k]!]!;
       let newV = oldToNew.get(oldV);
       if (newV === undefined) {
         newV = orderedOldVertices.length;
@@ -1064,7 +1238,7 @@ function buildCompactPrimitiveFromTriangles(params: {
         out[i * 4] = tx;
         out[i * 4 + 1] = ty;
         out[i * 4 + 2] = tz;
-        out[i * 4 + 3] = tmp[3]! >= 0 ? 1 : -1;
+        out[i * 4 + 3] = (tmp[3]! >= 0 ? 1 : -1) * (reverseWinding ? -1 : 1);
       }
       const acc = doc.createAccessor().setType("VEC4").setArray(out).setBuffer(buffer);
       nextPrim.setAttribute("TANGENT", acc);
@@ -1159,107 +1333,49 @@ export async function separateVehicleWheelsZeroBlender(
   }
 
   const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
-  if (!scene) {
+  if (!scene || doc.getRoot().listScenes().length > 1) {
+    const reason = scene ? "multiple-scenes" : "empty-scene";
     return {
       status: "rejected-geometry",
       separated: false,
       bytes: inputBuf,
       wheelNodes: [],
       wheelNodeIndices: [],
-      wheelFit: estimateVehicleWheelFitFromDoc(doc, inputSha256, "empty-scene"),
+      wheelFit: estimateVehicleWheelFitFromDoc(doc, inputSha256, reason),
       inputTriangles,
       outputTriangles: inputTriangles,
       texturesPreserved: true,
       maxSurfaceDeviation: 0,
       dracoCoverage: inputDracoCoverage,
-      reason: "empty-scene",
+      reason,
     };
   }
 
-  // Check whether the vehicle already has independent named wheel nodes before component splitting.
-  const WHEEL_EXCLUDE_SUBSTRINGS = ["steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim"];
-  const WHEEL_TOKEN_RE = /^(?:wheel|wheels|tire|tires|tyre|tyres|rim|rims|whl)(?:fl|fr|rl|rr|lf|rf|lr|l|r|\d+)?$/;
-  const isNamedWheelNode = (name: string): boolean => {
-    const n = name.trim().toLowerCase();
-    if (!n || WHEEL_EXCLUDE_SUBSTRINGS.some((bad) => n.includes(bad))) return false;
-    return n.split(/[^a-z0-9]+/).some((tok) => tok.length > 0 && WHEEL_TOKEN_RE.test(tok));
-  };
-  const allDocNodes = doc.getRoot().listNodes();
-  const nodeIndexMap = new Map<GltfNode, number>(allDocNodes.map((n, i) => [n, i]));
-  const detectedExistingWheels: Array<{ name: string; nodeIndex: number; min: Vec3; max: Vec3 }> = [];
-  let totalSceneMeshNodes = 0;
-  const collectSubtreeBounds = (rootNode: GltfNode): Aabb3 => {
-    const box = emptyBox();
-    rootNode.traverse((n) => {
-      const m = n.getMesh();
-      if (!m) return;
-      const mat = n.getWorldMatrix();
-      for (const p of m.listPrimitives()) {
-        const pos = p.getAttribute("POSITION");
-        if (!pos) continue;
-        const v: [number, number, number] = [0, 0, 0];
-        for (let i = 0; i < pos.getCount(); i++) {
-          pos.getElement(i, v);
-          const wx = mat[0]! * v[0] + mat[4]! * v[1] + mat[8]! * v[2] + mat[12]!;
-          const wy = mat[1]! * v[0] + mat[5]! * v[1] + mat[9]! * v[2] + mat[13]!;
-          const wz = mat[2]! * v[0] + mat[6]! * v[1] + mat[10]! * v[2] + mat[14]!;
-          expandBox(box, wx, wy, wz);
-        }
-      }
-    });
-    return box;
-  };
-  const wholeSceneBox = emptyBox();
-  scene.traverse((node) => {
-    if (node.getMesh()) {
-      totalSceneMeshNodes += 1;
-      const mb = collectSubtreeBounds(node);
-      if (Number.isFinite(mb.min[0])) unionBox(wholeSceneBox, mb);
+  // Use the same visible-node and axle checks as actor intake. Names alone provide hints.
+  if (doc.getRoot().listNodes().filter(node => node.getMesh()).length > 2) {
+    const inputInspection = await inspectGlbBufferAsync(inputBuf, options.signal ? { signal: options.signal } : {});
+    const parsed = readGlbDocument(inputBuf);
+    const existing = findGlbWheelNodes(parsed.doc, parsed.binary, inputInspection, true);
+    if (existing.length > 0 && inputInspection.bounds) {
+      const vehicleCenter = boxCenter(inputInspection.bounds);
+      const wheels = existing.map(({ name, index, box }) => ({ name, nodeIndex: index, ...box }));
+      return {
+        status: "already-articulated",
+        separated: false,
+        bytes: inputBuf,
+        wheelNodes: wheels.map(wheel => wheel.name),
+        wheelNodeIndices: wheels.map(wheel => wheel.nodeIndex),
+        wheelFit: buildWheelFitFromDetectedNodes({
+          glbSha256: inputSha256, source: "glb-wheel-nodes", vehicleCenter, wheels,
+        }),
+        inputTriangles,
+        outputTriangles: inputTriangles,
+        texturesPreserved: true,
+        maxSurfaceDeviation: 0,
+        dracoCoverage: inputDracoCoverage,
+        reason: "existing-independent-wheel-nodes",
+      };
     }
-    const name = node.getName();
-    if (isNamedWheelNode(name)) {
-      const box = collectSubtreeBounds(node);
-      if (Number.isFinite(box.min[0])) {
-        detectedExistingWheels.push({
-          name,
-          nodeIndex: nodeIndexMap.get(node) ?? -1,
-          min: box.min,
-          max: box.max,
-        });
-      }
-    }
-  });
-  if (
-    detectedExistingWheels.length >= 2 &&
-    detectedExistingWheels.length <= 8 &&
-    detectedExistingWheels.length % 2 === 0 &&
-    totalSceneMeshNodes > detectedExistingWheels.length
-  ) {
-    const wheelFit = buildWheelFitFromDetectedNodes({
-      glbSha256: inputSha256,
-      source: "glb-wheel-nodes",
-      vehicleCenter: Number.isFinite(wholeSceneBox.min[0]) ? boxCenter(wholeSceneBox) : [0, 0, 0],
-      wheels: detectedExistingWheels.map((w) => ({
-        name: w.name,
-        nodeIndex: w.nodeIndex,
-        min: w.min,
-        max: w.max,
-      })),
-    });
-    return {
-      status: "already-articulated",
-      separated: false,
-      bytes: inputBuf,
-      wheelNodes: detectedExistingWheels.map((w) => w.name),
-      wheelNodeIndices: detectedExistingWheels.map((w) => w.nodeIndex).filter((i) => i >= 0),
-      wheelFit,
-      inputTriangles,
-      outputTriangles: inputTriangles,
-      texturesPreserved: true,
-      maxSurfaceDeviation: 0,
-      dracoCoverage: inputDracoCoverage,
-      reason: "existing-independent-wheel-nodes",
-    };
   }
 
   const { refs, vehicleBox } = collectScenePrimitives(scene);
@@ -1362,32 +1478,21 @@ export async function separateVehicleWheelsZeroBlender(
   for (const [node, nodeRefs] of refsByNode) {
     if (!nodeRefs.some((r) => touchedRefIds.has(r.refId))) continue;
     const origMesh = node.getMesh();
-    const newMesh = doc.createMesh(origMesh?.getName() || node.getName() || "Chassis");
-    let keptPrims = 0;
+    if (!origMesh) continue;
+    const newMesh = origMesh.clone();
     for (const ref of nodeRefs) {
-      if (!touchedRefIds.has(ref.refId)) {
-        // Keep untouched primitive as-is
-        const cloned = buildCompactPrimitiveFromTriangles({
+      if (!touchedRefIds.has(ref.refId)) continue;
+      newMesh.removePrimitive(ref.primitive);
+      const bodyTris = perRefBodyTris.get(ref.refId);
+      if (bodyTris?.length) {
+        newMesh.addPrimitive(buildCompactPrimitiveFromTriangles({
           doc,
           sourceRef: ref,
-          triIndices: Array.from({ length: ref.triCount }, (_, i) => i),
-        });
-        newMesh.addPrimitive(cloned);
-        keptPrims += 1;
-      } else {
-        const bodyTris = perRefBodyTris.get(ref.refId);
-        if (bodyTris && bodyTris.length > 0) {
-          const bodyPrim = buildCompactPrimitiveFromTriangles({
-            doc,
-            sourceRef: ref,
-            triIndices: bodyTris,
-          });
-          newMesh.addPrimitive(bodyPrim);
-          keptPrims += 1;
-        }
+          triIndices: bodyTris,
+        }));
       }
     }
-    if (keptPrims > 0) {
+    if (newMesh.listPrimitives().length > 0) {
       node.setMesh(newMesh);
     } else {
       node.setMesh(null);
@@ -1444,13 +1549,13 @@ export async function separateVehicleWheelsZeroBlender(
       const scope = scopeDracoEncoder(effectiveDracoEncoder);
       io.registerDependencies({ "draco3d.encoder": scope.binding });
       try {
-        await doc.transform(draco({ quantizeGeneric: 16 }));
+        await doc.transform(draco({ quantizePosition: 16, quantizeNormal: 12, quantizeTexcoord: 16, quantizeGeneric: 16 }));
         options.signal?.throwIfAborted();
         outBytesUint8 = await io.writeBinary(doc);
       } finally {
         scope.release();
       }
-    } else if (options.requireDraco) {
+    } else if (options.requireDraco || inputHasDraco) {
       throw new Error("Draco WASM encoder is unavailable; cannot recompress separated vehicle wheels");
     }
   }
@@ -1485,7 +1590,7 @@ export async function separateVehicleWheelsZeroBlender(
     outReport.triangleCount === inputTriangles &&
     texturesMatch &&
     maxSurfaceDeviation <= maxAllowedDeviation &&
-    (!options.requireDraco || outDraco.fullCoverage);
+    (!(options.requireDraco || (wantDraco && inputDracoCoverage.fullCoverage)) || outDraco.fullCoverage);
 
   if (!fidelityOk) {
     const failReason = !texturesMatch
@@ -1511,7 +1616,7 @@ export async function separateVehicleWheelsZeroBlender(
     };
   }
 
-  // Locate final glTF node indices of Wheel_FL/FR/RL/RR from the serialized GLB JSON.
+  // NodeIO serializes nodes in document order. Names may also exist on unrelated source nodes.
   const jsonLen = outBuf.readUInt32LE(12);
   const outJson = JSON.parse(outBuf.subarray(20, 20 + jsonLen).toString("utf8")) as {
     nodes?: Array<{ name?: string }>;
@@ -1526,10 +1631,11 @@ export async function separateVehicleWheelsZeroBlender(
     confidence: number;
   }> = [];
 
-  for (const { slot, cluster } of createdWheelNodes) {
+  const finalNodes = doc.getRoot().listNodes();
+  for (const { slot, node, cluster } of createdWheelNodes) {
     const name = `Wheel_${slot}`;
-    const idx = outNodes.findIndex((n) => n?.name === name);
-    if (idx < 0) {
+    const idx = finalNodes.indexOf(node);
+    if (idx < 0 || outNodes[idx]?.name !== name) {
       return {
         status: "rejected-geometry",
         separated: false,

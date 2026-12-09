@@ -552,9 +552,10 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
       }
     }
     const adaptedClipCount = adapted.playableAnimationCount ?? adapted.animationCount;
+    const requiresAnimation = previousContract?.readyForAnimation && (role !== "vehicle_prop" || previousWheels > 0);
     if (adaptedClipCount < (beforeInspection.playableAnimationCount ?? beforeInspection.animationCount) ||
         (mustPreserveRig && !adapted.hasSkinningAttributes) ||
-        (previousContract?.readyForAnimation && !processed.readyForAnimation)) {
+        (requiresAnimation && !processed.readyForAnimation)) {
       throw new Error(
         autoRig
           ? (processed.rigResult?.diagnosticZh ?? "绑骨未通过变形检查，已保留原模型")

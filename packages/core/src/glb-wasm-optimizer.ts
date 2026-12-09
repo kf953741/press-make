@@ -1132,10 +1132,11 @@ export async function optimizeGlbZeroBlender(
         );
         // If tight error threshold stopped far above targetPolycount on a coarse/aggressive mesh,
         // relax error progressively while still letting meshoptimizer lock seam positions together.
+        const acceptanceLimit = options.forceSimplify ? targetPolycount : Math.ceil(targetPolycount * 1.15);
         for (const fallbackError of [0.01, 0.05]) {
           if (fallbackError <= simplifyError) continue;
           const currentTris = countDocumentTriangles(doc);
-          if (currentTris <= Math.ceil(targetPolycount * 1.15)) break;
+          if (currentTris <= acceptanceLimit) break;
           options.signal?.throwIfAborted();
           const nextRatio = Math.min(1, Math.max(0.001, targetPolycount / currentTris));
           await doc.transform(
