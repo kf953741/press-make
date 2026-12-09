@@ -3050,6 +3050,7 @@ export function createTurnController(context: TurnControllerContext) {
         const totalChars = typeof ev.totalChars === "number" ? ev.totalChars : ev.delta.length;
         handleComposerEnhanceDelta(ev.requestId, ev.delta, totalChars);
         context.projects.handleNewProjectEnhanceDelta?.(ev.requestId, ev.delta, totalChars);
+        context.projects.handleWelcomeOriginalEnhanceDelta?.(ev.requestId, ev.delta, totalChars);
         return;
       }
       const snap = projectState.snapshot;

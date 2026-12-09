@@ -3272,3 +3272,171 @@ it("Round 3 Lane C: resumeMediaOperation prioritizes persisted journal collectio
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("R5-A: registers enhancePrompt AbortController before the first await, cancels pre-worker requests without returning cancelled: 0, and cleans up exact entries without clobbering same-requestId successors", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-enhance-cancel-ipc-"));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+  });
+  const invoke = (channel: string, args?: unknown) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const secretsGate = gate();
+  let gateSecretsOnce = true;
+  const secretStore = new InMemorySecretStore();
+  await secretStore.setSecret("openai", "sk-secret-r5a-token");
+  const wrappedSecretStore = {
+    isEncryptionAvailable: () => secretStore.isEncryptionAvailable(),
+    listConfiguredProviders: async () => {
+      if (gateSecretsOnce) {
+        gateSecretsOnce = false;
+        await secretsGate.promise;
+      }
+      return secretStore.listConfiguredProviders();
+    },
+    getSecret: (id: string) => secretStore.getSecret(id),
+    setSecret: (id: string, val: string) => secretStore.setSecret(id, val),
+    deleteSecret: (id: string) => secretStore.deleteSecret(id),
+  };
+
+  const workerEnhanceSignals: Array<{ requestId?: string; signal?: AbortSignal; release: () => void }> = [];
+  const workerCancelSpy = vi.fn(() => ({ cancelled: 0 }));
+  const workerCallSpy = vi.fn(async (method: string, params?: unknown, _timeoutMs?: number, signal?: AbortSignal) => {
+    if (method === "enhancePrompt") {
+      const req = params as { requestId?: string; prompt: string };
+      const g = gate();
+      workerEnhanceSignals.push({
+        ...(req.requestId ? { requestId: req.requestId } : {}),
+        ...(signal ? { signal } : {}),
+        release: g.release,
+      });
+      await g.promise;
+      if (signal?.aborted) {
+        const err = new Error("已取消 Prompt 扩写");
+        err.name = "AbortError";
+        throw err;
+      }
+      return {
+        originalPrompt: req.prompt,
+        enhancedPrompt: "Expanded original brief",
+        preparationId: "11111111-1111-4111-8111-111111111111",
+        engineId: "three-3d",
+      };
+    }
+    if (method === "createProject") {
+      const req = params as { targetDir: string; name: string; engineId?: string; skeletonId?: string };
+      return {
+        projectSessionId: "22222222-2222-4222-8222-222222222222",
+        workspaceDir: req.targetDir,
+        project: {
+          projectId: "proj-r5a",
+          name: req.name,
+          engineId: req.engineId ?? "three-3d",
+          skeletonId: req.skeletonId ?? "blank",
+          createdAt: "2026-12-09T00:00:00.000Z",
+        },
+        pointers: { previewRev: null, casVersion: 1, updatedAt: "2026-12-09T00:00:00.000Z" },
+      };
+    }
+    return {};
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: {
+      call: workerCallSpy,
+      cancelEnhancePrompt: workerCancelSpy,
+      onEvent: () => () => {},
+    } as unknown as StudioWorkerBridge,
+    secretStore: wrappedSecretStore,
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+
+  try {
+    // 1. Cancel BEFORE readChatSecrets() resolves (before worker RPC registration) -> MUST return cancelled: 1 and NEVER call worker!
+    const preWorkerReq = invoke(IPC_CHANNELS.enhancePrompt, {
+      prompt: "做一个霓虹弹珠台游戏",
+      scope: "prepare-original",
+      requestId: "req-before-worker",
+    });
+    const preWorkerCancel = (await invoke(IPC_CHANNELS.cancelEnhancePrompt, {
+      requestId: "req-before-worker",
+    })) as { cancelled: number };
+    expect(preWorkerCancel.cancelled).toBe(1);
+    secretsGate.release();
+    await expect(preWorkerReq).rejects.toMatchObject({ name: "AbortError" });
+    expect(workerCallSpy.mock.calls.filter(([m]) => m === "enhancePrompt")).toHaveLength(0);
+
+    // 2. Cancel in-flight worker RPC via AbortSignal, start a successor with the SAME requestId,
+    //    then unwind the first run's finally -> successor MUST remain registered and cancellable!
+    const run1 = invoke(IPC_CHANNELS.enhancePrompt, {
+      prompt: "做一个极光机甲竞速",
+      scope: "prepare-original",
+      requestId: "req-reused-id",
+    });
+    await vi.waitFor(() => expect(workerEnhanceSignals).toHaveLength(1));
+    expect(workerEnhanceSignals[0]!.signal).toBeDefined();
+    expect(workerEnhanceSignals[0]!.signal!.aborted).toBe(false);
+
+    const cancel1 = (await invoke(IPC_CHANNELS.cancelEnhancePrompt, {
+      requestId: "req-reused-id",
+    })) as { cancelled: number };
+    expect(cancel1.cancelled).toBe(1);
+    expect(workerEnhanceSignals[0]!.signal!.aborted).toBe(true);
+
+    // Launch run2 with the EXACT SAME requestId BEFORE run1's worker promise settles.
+    const run2 = invoke(IPC_CHANNELS.enhancePrompt, {
+      prompt: "做一个极光机甲竞速 第二次",
+      scope: "prepare-original",
+      requestId: "req-reused-id",
+    });
+    await vi.waitFor(() => expect(workerEnhanceSignals).toHaveLength(2));
+    expect(workerEnhanceSignals[1]!.signal!.aborted).toBe(false);
+
+    // Unwind run1 (executes its finally cleanup) -> MUST NOT delete run2 from cancel map!
+    workerEnhanceSignals[0]!.release();
+    await expect(run1).rejects.toMatchObject({ name: "AbortError" });
+
+    // Now cancel run2 -> MUST return cancelled: 1 and abort run2's signal!
+    const cancel2 = (await invoke(IPC_CHANNELS.cancelEnhancePrompt, {
+      requestId: "req-reused-id",
+    })) as { cancelled: number };
+    expect(cancel2.cancelled).toBe(1);
+    expect(workerEnhanceSignals[1]!.signal!.aborted).toBe(true);
+    workerEnhanceSignals[1]!.release();
+    await expect(run2).rejects.toMatchObject({ name: "AbortError" });
+
+    // 3. Deterministic targetDir reuse on createManagedProject with the same preparationId + name
+    const prepId = "33333333-3333-4333-8333-333333333333";
+    await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "Aurora Mech",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "做一个极光机甲竞速",
+      preparationId: prepId,
+      autoBootstrapV1: false,
+    });
+    await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "Aurora Mech",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "做一个极光机甲竞速",
+      preparationId: prepId,
+      autoBootstrapV1: false,
+    });
+    const createCalls = workerCallSpy.mock.calls.filter(([m]) => m === "createProject");
+    expect(createCalls).toHaveLength(2);
+    const dir1 = (createCalls[0]![1] as { targetDir: string }).targetDir;
+    const dir2 = (createCalls[1]![1] as { targetDir: string }).targetDir;
+    expect(dir1).toBe(dir2);
+    expect(dir1.endsWith(`aurora-mech-${prepId}`)).toBe(true);
+  } finally {
+    secretsGate.release();
+    for (const s of workerEnhanceSignals) s.release();
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

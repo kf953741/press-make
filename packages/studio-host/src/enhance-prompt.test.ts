@@ -671,4 +671,173 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     expect(checklist.some((line) => line.includes("Viaduct archway clearance >= 3.2x kart height"))).toBe(true);
     expect(checklist.some((line) => line.includes("Lap counter increments strictly once per full closed circuit loop"))).toBe(true);
   });
+
+  it("R5-A: verifies deterministic targetDir on disk inside lifecycle lock (opens complete project across restart without duplicating, pauses on half-finished/mismatched/unverifiable dirs, and preserves v0/v1 state)", async () => {
+    const playtest = makeStubPlaytest();
+    const prompt = "做一个在雨夜屋顶跳跃躲避激光的 2D 跑酷游戏";
+    const expandedPrompt = "雨夜屋顶 2D 跑酷首版方案：一跳即过激光陷阱并有清晰失败重试闭环。";
+
+    const makeHostWithDirector = () => {
+      let prepareRuns = 0;
+      let agentRuns = 0;
+      let seenEditingPrompt = "";
+      const host = new StudioHost({
+        playtest,
+        codingSessionFactory: () => ({
+          adapterKind: "mock",
+          async run(req) {
+            if (req.mode === "text") {
+              prepareRuns += 1;
+              return {
+                attemptId: req.attemptId,
+                disposition: "settled",
+                settled: true,
+                cancelled: false,
+                finalText: JSON.stringify({
+                  expandedPrompt,
+                  direction: {
+                    title: "雨夜屋顶跑酷",
+                    dimension: "2d",
+                    gameplay: "platformer",
+                    playerAction: "跳跃越过屋顶激光",
+                    outcome: "到达终点或碰激光重开",
+                    requirements: [],
+                    references: [],
+                    directorSpec: {
+                      openingShot: "霓虹雨夜屋顶横版镜头",
+                      paletteAndLighting: "深蓝雨夜与高对比霓虹橙激光",
+                    },
+                  },
+                }),
+                snapshot: makeMockSnapshot(),
+                inputTokens: 10,
+                outputTokens: 20,
+                costUsd: 0,
+                provider: "mock",
+                modelId: "mock-director",
+              };
+            }
+            agentRuns += 1;
+            seenEditingPrompt = req.userPrompt;
+            throw new Error("Stop after verifying resumed firstPlayablePrompt");
+          },
+          async cancel() {},
+          async awaitSettled() {},
+          async restore() {},
+          async exportSnapshot() {
+            return makeMockSnapshot();
+          },
+        }),
+      });
+      hosts.push(host);
+      return {
+        host,
+        getPrepareRuns: () => prepareRuns,
+        getAgentRuns: () => agentRuns,
+        getSeenEditingPrompt: () => seenEditingPrompt,
+      };
+    };
+
+    const first = makeHostWithDirector();
+    const status1 = await first.host.getHostStatus();
+    expect(status1.hostInstanceId).toBeTruthy();
+
+    // 1. Prepare and create deterministic project (simulated lost response afterwards)
+    const prepared = await first.host.enhancePrompt({ prompt, scope: "prepare-original" });
+    expect(prepared.engineId).toBe("phaser-2d");
+    expect(prepared.preparationId).toBeTruthy();
+
+    const baseRoot = await makeTempDir("pressmake-r5a-disk-recovery-");
+    const targetDir = path.join(baseRoot, `game-${prepared.preparationId}`);
+    const createReq = {
+      targetDir,
+      name: "雨夜屋顶跑酷",
+      engineId: "phaser-2d" as const,
+      skeletonId: "blank",
+      initialPrompt: prompt,
+      preparationId: prepared.preparationId!,
+      autoBootstrapV1: false,
+    };
+
+    const created = await first.host.createProject(createReq);
+    expect(created.project.preparedOriginal).toBe(true);
+    expect(created.project.engineId).toBe("phaser-2d");
+    expect(created.constraints?.creatorRequest).toBe(prompt);
+    expect(created.constraints?.firstPlayablePrompt).toBe(expandedPrompt);
+    expect(created.pointers.previewRev).toBeNull();
+
+    // Retry while ANOTHER project is active on same host -> opens existing complete project cleanly without duplicating!
+    const otherDir = path.join(baseRoot, "other-project");
+    await first.host.createProject({
+      targetDir: otherDir,
+      name: "Other",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    const recoveredSameHost = await first.host.createProject(createReq);
+    expect(recoveredSameHost.project.projectId).toBe(created.project.projectId);
+    expect(recoveredSameHost.workspaceDir).toBe(created.workspaceDir);
+    await first.host.closeProject();
+
+    // 2. Simulate full Host restart (brand-new StudioHost instance, empty preparedIdeas cache, distinct hostInstanceId!)
+    const restarted = makeHostWithDirector();
+    const status2 = await restarted.host.getHostStatus();
+    expect(status2.hostInstanceId).not.toBe(status1.hostInstanceId);
+
+    // Disk-first recovery opens the existing complete project cleanly (NO duplicate creation, NO PREPARATION_EXPIRED)!
+    const recoveredAfterRestart = await restarted.host.createProject(createReq);
+    expect(recoveredAfterRestart.project.projectId).toBe(created.project.projectId);
+    expect(recoveredAfterRestart.project.preparedOriginal).toBe(true);
+    expect(recoveredAfterRestart.pointers.previewRev).toBeNull();
+
+    // Resuming v0 first turn uses sealed firstPlayablePrompt without re-preparing!
+    await expect(
+      restarted.host.submitAgentTurn({
+        projectId: recoveredAfterRestart.project.projectId,
+        projectSessionId: recoveredAfterRestart.projectSessionId,
+        expectedRevision: 0,
+        expectedCasVersion: recoveredAfterRestart.pointers.casVersion,
+        prompt,
+      }),
+    ).resolves.toMatchObject({ committed: false, errorMessage: "Stop after verifying resumed firstPlayablePrompt" });
+    expect(restarted.getSeenEditingPrompt()).toContain(expandedPrompt);
+    expect(restarted.getPrepareRuns()).toBe(0);
+    expect(restarted.getAgentRuns()).toBe(1);
+
+    // Strict mismatch checks MUST reject without overwriting
+    await expect(
+      restarted.host.createProject({ ...createReq, engineId: "three-3d" }),
+    ).rejects.toMatchObject({ code: "PREPARED_PROJECT_MISMATCH" });
+    await expect(
+      restarted.host.createProject({ ...createReq, initialPrompt: "完全不同的另一个创意" }),
+    ).rejects.toMatchObject({ code: "PREPARED_PROJECT_MISMATCH" });
+
+    // 3. Confirmed absent directory on restarted host (empty cache) -> explicit PREPARATION_EXPIRED!
+    const absentDir = path.join(baseRoot, `game-absent-${prepared.preparationId}`);
+    await expect(
+      restarted.host.createProject({ ...createReq, targetDir: absentDir }),
+    ).rejects.toMatchObject({ code: "PREPARATION_EXPIRED" });
+    expect(existsSync(absentDir)).toBe(false);
+
+    // 4. Half-finished directory (.pressmake exists without project.json / ledger.sqlite) -> explicit PREPARED_PROJECT_INCOMPLETE!
+    const halfDir = path.join(baseRoot, `game-half-${prepared.preparationId}`);
+    await mkdir(path.join(halfDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(halfDir, ".pressmake", "partial.tmp"), "incomplete", "utf8");
+    await expect(
+      restarted.host.createProject({ ...createReq, targetDir: halfDir }),
+    ).rejects.toMatchObject({ code: "PREPARED_PROJECT_INCOMPLETE" });
+    // Partial directory is preserved intact (never blindly overwritten or deleted)
+    expect(existsSync(path.join(halfDir, ".pressmake", "partial.tmp"))).toBe(true);
+    expect(existsSync(path.join(halfDir, ".pressmake", "project.json"))).toBe(false);
+
+    // 5. Non-empty non-project directory -> explicit PREPARED_PROJECT_INCOMPLETE!
+    const strayDir = path.join(baseRoot, `game-stray-${prepared.preparationId}`);
+    await mkdir(strayDir, { recursive: true });
+    await writeFile(path.join(strayDir, "stray.txt"), "user data", "utf8");
+    await expect(
+      restarted.host.createProject({ ...createReq, targetDir: strayDir }),
+    ).rejects.toMatchObject({ code: "PREPARED_PROJECT_INCOMPLETE" });
+    expect(existsSync(path.join(strayDir, "stray.txt"))).toBe(true);
+  });
 });

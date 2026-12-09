@@ -677,6 +677,182 @@
   color: rgba(255, 255, 255, 0.95);
 }
 
+/* R5-A: Welcome Original Immediate Stage Feedback & Recovery (strictly scoped to #welcome-overlay) */
+#welcome-overlay .welcome-original-status.hidden,
+#welcome-overlay .welcome-original-recovery.hidden,
+#welcome-overlay .welcome-original-cancel-btn.hidden,
+#welcome-overlay .welcome-original-status-elapsed.hidden {
+  display: none;
+}
+
+#welcome-overlay .welcome-original-status {
+  max-width: 580px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+#welcome-overlay .welcome-original-status-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+#welcome-overlay .welcome-original-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex-shrink: 0;
+  background: #60a5fa;
+}
+
+#welcome-overlay .welcome-original-status[data-busy="true"] .welcome-original-status-dot {
+  animation: pm-welcome-status-pulse 1.4s ease-in-out infinite;
+}
+
+#welcome-overlay .welcome-original-status[data-streaming="true"] .welcome-original-status-dot,
+#welcome-overlay .welcome-original-status[data-stage="handoff"] .welcome-original-status-dot {
+  background: #34d399;
+}
+
+#welcome-overlay .welcome-original-status[data-slow="true"] .welcome-original-status-dot,
+#welcome-overlay .welcome-original-status[data-stage="cancelled"] .welcome-original-status-dot {
+  background: #fbbf24;
+}
+
+#welcome-overlay .welcome-original-status[data-stage="failed"] .welcome-original-status-dot {
+  background: #f87171;
+}
+
+#welcome-overlay .welcome-original-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#welcome-overlay .welcome-original-status-elapsed {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.52);
+}
+
+#welcome-overlay .welcome-original-cancel-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+#welcome-overlay .welcome-original-recovery {
+  max-width: 580px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+#welcome-overlay .welcome-original-recovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#welcome-overlay .welcome-original-recovery-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#welcome-overlay .welcome-original-recovery-badge {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 560;
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+#welcome-overlay .welcome-original-recovery-prompt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.76);
+}
+
+#welcome-overlay .welcome-original-recovery-prompt-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#welcome-overlay .welcome-original-recovery-style {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.7);
+}
+
+#welcome-overlay .welcome-original-recovery-desc {
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+#welcome-overlay .welcome-original-recovery-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+#welcome-overlay .welcome-original-recovery-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+#welcome-overlay .welcome-original-recovery-btn.text-link {
+  padding: 0 4px;
+}
+
+@keyframes pm-welcome-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
 /* Frameless filter tabs on Welcome Overlay */
 #welcome-overlay .welcome-remix-section {
   gap: 14px;
@@ -1408,6 +1584,39 @@
   box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.08);
 }
 
+[data-theme="light"] #welcome-overlay .welcome-original-status {
+  background: rgba(15, 20, 28, 0.045);
+  box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.1);
+  color: #161618;
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-status-elapsed {
+  color: rgba(22, 22, 24, 0.52);
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-recovery {
+  background: rgba(15, 20, 28, 0.035);
+  box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.09);
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-recovery-title {
+  color: #161618;
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-recovery-badge,
+[data-theme="light"] #welcome-overlay .welcome-original-recovery-style {
+  background: rgba(15, 20, 28, 0.07);
+  color: rgba(22, 22, 24, 0.7);
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-recovery-prompt {
+  color: rgba(22, 22, 24, 0.8);
+}
+
+[data-theme="light"] #welcome-overlay .welcome-original-recovery-desc {
+  color: rgba(22, 22, 24, 0.58);
+}
+
 /* ============================================================================
    7. Responsive Breakpoints (4 -> 3 -> 2 -> 1 Columns) & Reduced Motion
    ============================================================================ */
@@ -1453,5 +1662,9 @@
   .pm-arcade-selected-check,
   .window .rail .game-thumb {
     transition: none !important;
+  }
+
+  #welcome-overlay .welcome-original-status[data-busy="true"] .welcome-original-status-dot {
+    animation: none !important;
   }
 }

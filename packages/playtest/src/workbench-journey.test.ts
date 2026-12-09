@@ -36,9 +36,22 @@ const SPECS: TuningParamSpec[] = [
 ];
 
 type TuningValues = Record<string, number | boolean>;
-type CreateRequest = { name: string; engineId: string; skeletonId: string; autoBootstrapV1: boolean };
+type CreateRequest = {
+  name: string;
+  engineId: string;
+  skeletonId: string;
+  autoBootstrapV1: boolean;
+  initialPrompt?: string;
+  preparationId?: string;
+};
+type EnhanceRequest = {
+  prompt: string;
+  scope?: "first-playable" | "prepare-original";
+  requestId?: string;
+};
 type TurnRequest = {
   prompt: string;
+  originalPrompt?: string;
   turnToken: string;
   expectedRevision: number;
   expectedCasVersion: number;
@@ -50,6 +63,9 @@ type TurnRequest = {
 type ExportFormat = "web" | "standard" | "mraid" | "source";
 type Activity =
   | { kind: "create"; request: CreateRequest }
+  | { kind: "enhance"; request: EnhanceRequest }
+  | { kind: "cancel-enhance"; requestId?: string }
+  | { kind: "open"; projectDir: string }
   | { kind: "preview"; revision: number | null; seed: number; sceneId: string; values: TuningValues }
   | { kind: "tune"; expectedRevision: number; expectedCasVersion: number; tuningPatch: TuningValues }
   | { kind: "turn"; request: TurnRequest }
@@ -756,3 +772,537 @@ it("starts the original AI turn once when a connected creator submits a brief", 
     ]);
   } finally { await browser.close(); }
 });
+
+function percentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[idx]!;
+}
+
+async function installWelcomeOriginalFixtureHost(
+  page: Page,
+  activity: Activity[],
+  opts: {
+    hostInstanceId?: string;
+    delayMs?: number;
+    emitDelta?: boolean;
+    hangEnhance?: boolean;
+    initialProjects?: Array<{
+      projectId: string;
+      name: string;
+      engineId: "phaser-2d" | "three-3d";
+      skeletonId: string;
+      workspaceDir: string;
+      previewRev: number | null;
+      creatorRequest?: string;
+      firstPlayablePrompt?: string;
+    }>;
+  } = {},
+): Promise<void> {
+  await page.exposeFunction("recordCreatorActivity", (call: Activity) => {
+    activity.push(call);
+  });
+  await page.addInitScript(
+    (fixture) => {
+      if (location.origin !== fixture.workbenchOrigin) return;
+      const record = (window as unknown as {
+        recordCreatorActivity(call: Activity): Promise<void>;
+      }).recordCreatorActivity;
+      const scope = { projectId: "welcome-orig-proj", projectSessionId: "welcome-orig-sess" };
+      const values: TuningValues = Object.fromEntries(fixture.specs.map((spec) => [spec.key, spec.defaultValue]));
+      type Revision = { revision: number; parentRevision: number | null; summary: string; sourceRev: string; createdAt: string };
+      const storedProjects = new Map<
+        string,
+        {
+          projectId: string;
+          name: string;
+          engineId: "phaser-2d" | "three-3d";
+          skeletonId: string;
+          workspaceDir: string;
+          revisions: Revision[];
+          preparedOriginal?: true;
+          creatorRequest?: string;
+          firstPlayablePrompt?: string;
+        }
+      >();
+      for (const proj of fixture.initialProjects) {
+        const revs: Revision[] = proj.previewRev
+          ? [{ revision: proj.previewRev, parentRevision: null, summary: "Sealed v1", sourceRev: "1".padStart(64, "0"), createdAt: new Date().toISOString() }]
+          : [];
+        storedProjects.set(proj.workspaceDir, {
+          projectId: proj.projectId,
+          name: proj.name,
+          engineId: proj.engineId,
+          skeletonId: proj.skeletonId,
+          workspaceDir: proj.workspaceDir,
+          revisions: revs,
+          preparedOriginal: true,
+          ...(proj.creatorRequest ? { creatorRequest: proj.creatorRequest } : {}),
+          ...(proj.firstPlayablePrompt ? { firstPlayablePrompt: proj.firstPlayablePrompt } : {}),
+        });
+      }
+      let activeDir: string | null = null;
+      let settings: AiSettings = {
+        activeEngine: "pi-byok",
+        byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+        codex: { enabled: false, imageGenerationEnabled: false, webSearchMode: "cached", projectPermissions: {} },
+      };
+      let seq = 0;
+      let onEvent:
+        | ((envelope: { projectId: string | null; projectSessionId: string | null; seq: number; turnToken?: string; event: Record<string, unknown> }) => void)
+        | undefined;
+      const cancelledRequestIds = new Set<string>();
+      const preparedPlans = new Map<string, { expandedPrompt: string; engineId: "phaser-2d" | "three-3d"; title: string; prompt: string }>();
+
+      function snapshot() {
+        if (!activeDir) return null;
+        const proj = storedProjects.get(activeDir);
+        if (!proj) return null;
+        const revision = proj.revisions.length;
+        return {
+          projectSessionId: `${scope.projectSessionId}-${proj.projectId}`,
+          project: {
+            projectId: proj.projectId,
+            name: proj.name,
+            engineId: proj.engineId,
+            skeletonId: proj.skeletonId,
+            ...(proj.preparedOriginal ? { preparedOriginal: true as const } : {}),
+            createdAt: new Date().toISOString(),
+          },
+          workspaceDir: proj.workspaceDir,
+          pointers: { previewRev: revision || null, casVersion: revision + 1, updatedAt: new Date().toISOString() },
+          syncState: { syncedCasVersion: revision + 1, pendingSyncSourceRev: null },
+          bootstrapState: revision === 0 ? "uninitialized" : "ready",
+          revisions: [...proj.revisions],
+          config: { schemaVersion: 1, specs: fixture.specs, values: { ...values } },
+          assetsManifest: { schemaVersion: 1, slots: [] },
+          constraints: proj.creatorRequest
+            ? {
+                creatorRequest: proj.creatorRequest,
+                ...(proj.firstPlayablePrompt ? { firstPlayablePrompt: proj.firstPlayablePrompt } : {}),
+              }
+            : null,
+          preview: null,
+          busyByOtherProcess: false,
+          needsRepair: false,
+          activeTurn: null,
+          costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalUsd: 0 },
+        };
+      }
+
+      Object.defineProperty(window, "pressmakeDesktop", {
+        value: {
+          setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+          getDesktopInfo: async () => ({
+            appVersion: "0.1.0",
+            electronVersion: "35.0.0",
+            chromiumVersion: "136.0.0",
+            nodeVersion: "22.0.0",
+            platform: "darwin",
+            arch: "arm64",
+            isPackaged: false,
+            workbenchOrigin: fixture.workbenchOrigin,
+            managedProjectsRoot: "/fixture/managed",
+            encryptionAvailable: true,
+          }),
+          getHostStatus: async () => ({ hostInstanceId: fixture.hostInstanceId }),
+          getAiSettings: async () => settings,
+          saveAiSettings: async (patch: Partial<AiSettings>) => (settings = { ...settings, ...patch }),
+          getByokPresets: async () => [],
+          listConfiguredProviders: async () => ["openai"],
+          probeCodexStatus: async () => null,
+          probeClaudeCodeStatus: async () => null,
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () =>
+            [...storedProjects.values()].map((p) => ({
+              projectId: p.projectId,
+              name: p.name,
+              engineId: p.engineId,
+              skeletonId: p.skeletonId,
+              workspaceDir: p.workspaceDir,
+              updatedAt: new Date().toISOString(),
+              previewRev: p.revisions.length || null,
+            })),
+          getProjectState: async () => snapshot(),
+          getChatHistory: async () => ({ items: [], adapterKind: "mock", revision: 0 }),
+          listProjectSkills: async () => [],
+          listWorkspaceFiles: async () => [],
+          getProjectStorageStats: async () => null,
+          onStudioEvent(callback: NonNullable<typeof onEvent>) {
+            onEvent = callback;
+          },
+          planFastFirstPlayable: async () => ({
+            schemaVersion: 1,
+            localPlayable: { eligible: false },
+          }),
+          enhancePrompt: async (request: EnhanceRequest) => {
+            await record({ kind: "enhance", request });
+            if (fixture.hangEnhance) {
+              return await new Promise((_resolve, reject) => {
+                const check = setInterval(() => {
+                  if (request.requestId && cancelledRequestIds.has(request.requestId)) {
+                    clearInterval(check);
+                    const err = new Error("已取消 Prompt 扩写");
+                    err.name = "AbortError";
+                    reject(err);
+                  }
+                }, 20);
+              });
+            }
+            const half = Math.max(10, Math.floor(fixture.delayMs / 2));
+            await new Promise((r) => setTimeout(r, half));
+            if (request.requestId && cancelledRequestIds.has(request.requestId)) {
+              const err = new Error("已取消 Prompt 扩写");
+              err.name = "AbortError";
+              throw err;
+            }
+            if (fixture.emitDelta && request.requestId) {
+              onEvent?.({
+                projectId: null,
+                projectSessionId: null,
+                seq: ++seq,
+                turnToken: request.requestId,
+                event: {
+                  type: "enhance_prompt_delta",
+                  requestId: request.requestId,
+                  delta: '{"expandedPrompt":"first-delta"}',
+                  totalChars: 32,
+                },
+              });
+            }
+            await new Promise((r) => setTimeout(r, half));
+            if (request.requestId && cancelledRequestIds.has(request.requestId)) {
+              const err = new Error("已取消 Prompt 扩写");
+              err.name = "AbortError";
+              throw err;
+            }
+            const is2d = /2d|像素|横版/i.test(request.prompt);
+            const engineId = is2d ? "phaser-2d" : "three-3d";
+            const title = is2d ? "Neon Rooftop 2D" : "Aurora Mech 3D";
+            const preparationId = is2d
+              ? "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+              : "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+            const expandedPrompt = `Sealed first-playable plan for ${title}`;
+            preparedPlans.set(preparationId, { expandedPrompt, engineId, title, prompt: request.prompt });
+            return {
+              originalPrompt: request.prompt,
+              enhancedPrompt: expandedPrompt,
+              preparationId,
+              engineId,
+              direction: { title },
+            };
+          },
+          cancelEnhancePrompt: async (req?: { requestId?: string }) => {
+            if (req?.requestId) cancelledRequestIds.add(req.requestId);
+            await record({ kind: "cancel-enhance", ...(req?.requestId ? { requestId: req.requestId } : {}) });
+            return { cancelled: 1 };
+          },
+          createManagedProject: async (request: CreateRequest) => {
+            await record({ kind: "create", request });
+            await new Promise((r) => setTimeout(r, 15));
+            const prep = request.preparationId ? preparedPlans.get(request.preparationId) : undefined;
+            const slug = request.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "game";
+            const dir = `/fixture/managed/${slug}-${request.preparationId ?? Date.now().toString(36)}`;
+            if (!storedProjects.has(dir)) {
+              storedProjects.set(dir, {
+                projectId: `proj-${storedProjects.size + 1}`,
+                name: request.name,
+                engineId: request.engineId as "phaser-2d" | "three-3d",
+                skeletonId: request.skeletonId,
+                workspaceDir: dir,
+                revisions: [],
+                ...(request.preparationId ? { preparedOriginal: true as const } : {}),
+                ...(request.initialPrompt ? { creatorRequest: request.initialPrompt } : {}),
+                ...(prep ? { firstPlayablePrompt: prep.expandedPrompt } : {}),
+              });
+            }
+            activeDir = dir;
+            return snapshot();
+          },
+          openProject: async ({ projectDir }: { projectDir: string }) => {
+            await record({ kind: "open", projectDir });
+            if (!storedProjects.has(projectDir)) throw new Error(`Missing project ${projectDir}`);
+            activeDir = projectDir;
+            return snapshot();
+          },
+          closeProject: async () => {
+            activeDir = null;
+            return { ok: true };
+          },
+          startPreview: async (req: { revision?: number; seed?: number; sceneId?: string }) => {
+            const proj = activeDir ? storedProjects.get(activeDir) : null;
+            const revision = req.revision ?? (proj?.revisions.length || null);
+            const seed = req.seed ?? fixture.seed;
+            const sceneId = req.sceneId ?? fixture.scene;
+            await record({ kind: "preview", revision, seed, sceneId, values: { ...values } });
+            return {
+              projectSessionId: `${scope.projectSessionId}-${proj?.projectId ?? "none"}`,
+              revision,
+              seed,
+              sceneId,
+              baseUrl: fixture.stageOrigin + (revision === null ? "/draft" : "/v" + revision),
+              origin: fixture.stageOrigin,
+              bridgeNonce: "creator-journey-nonce",
+              isPrebuiltSample: revision === null,
+            };
+          },
+          submitAgentTurn: async (request: TurnRequest) => {
+            await record({ kind: "turn", request });
+            const proj = activeDir ? storedProjects.get(activeDir) : null;
+            if (!proj) throw new Error("No active project");
+            const revNum = proj.revisions.length + 1;
+            const entry = {
+              revision: revNum,
+              parentRevision: revNum === 1 ? null : revNum - 1,
+              sourceRev: String(revNum).padStart(64, "0"),
+              summary: "First playable committed",
+              createdAt: new Date().toISOString(),
+            };
+            proj.revisions.push(entry);
+            const sessionId = `${scope.projectSessionId}-${proj.projectId}`;
+            onEvent?.({ projectId: proj.projectId, projectSessionId: sessionId, seq: ++seq, turnToken: request.turnToken, event: { type: "turn_started" } });
+            onEvent?.({ projectId: proj.projectId, projectSessionId: sessionId, seq: ++seq, turnToken: request.turnToken, event: { type: "turn_committed" } });
+            return { committed: true, revision: entry, assistantMessage: "首版可玩原型已完成" };
+          },
+          captureStageFrame: async () => ({ dataUrl: null }),
+        },
+      });
+    },
+    {
+      workbenchOrigin: WORKBENCH_ORIGIN,
+      stageOrigin: STAGE_ORIGIN,
+      specs: SPECS,
+      seed: SEED,
+      scene: SCENE,
+      hostInstanceId: opts.hostInstanceId ?? "fixture-host-1",
+      delayMs: opts.delayMs ?? 120,
+      emitDelta: opts.emitDelta ?? true,
+      hangEnhance: opts.hangEnhance ?? false,
+      initialProjects: opts.initialProjects ?? [],
+    },
+  );
+}
+
+it("R5-A: delivers immediate welcome stage feedback + streaming delta for 2D & 3D original prompts, enters real gameplay, enforces true cancel + v1 restart recovery, and meets <=100ms p95 submit/cancel latency across >=20 samples", async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+  try {
+    // 1. Original 2D AND 3D full journey with fixed-delay provider + streaming delta + real gameplay input
+    for (const tc of [
+      { prompt: "做一个 2D 像素风霓虹屋顶跳跃游戏", expectedEngine: "phaser-2d", expectedTitle: "Neon Rooftop 2D" },
+      { prompt: "做一个 3D 极光雪山机甲竞速游戏", expectedEngine: "three-3d", expectedTitle: "Aurora Mech 3D" },
+    ] as const) {
+      const page = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
+      page.setDefaultTimeout(8000);
+      const activity: Activity[] = [];
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await Promise.all([
+        routeBuiltWorkbench(page, activity),
+        installWelcomeOriginalFixtureHost(page, activity, { delayMs: 140, emitDelta: true }),
+      ]);
+      await page.goto(WORKBENCH_ORIGIN);
+      await page.evaluate(() =>
+        (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+      );
+
+      const input = page.locator("#inp-welcome-hero-idea");
+      const status = page.locator("#welcome-original-status");
+      const statusText = page.locator("#welcome-original-status-text");
+      const cancelBtn = page.locator("#btn-welcome-original-cancel");
+
+      await input.fill(tc.prompt);
+      // Rapid double-submit via click + synchronous second form submit must deduplicate to strictly 1 prepare-original
+      await page.locator("#btn-welcome-hero-create").click();
+      await page.evaluate(() => {
+        document.getElementById("welcome-hero-form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await status.waitFor({ state: "visible" });
+      expect(await status.getAttribute("role")).toBe("status");
+      expect(await cancelBtn.isVisible()).toBe(true);
+
+      // First valid delta updates status text honestly to "模型已开始返回" without fake percentages
+      await expect.poll(() => statusText.textContent(), { timeout: 4000 }).toContain("模型已开始返回");
+      expect(await statusText.textContent()).not.toContain("%");
+
+      // Completes with strictly 1 prepare-original, 1 createManagedProject (correct engine), 1 submitAgentTurn (sealed firstPlayablePrompt)
+      const stage = page.frameLocator("#stage-frame");
+      await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
+      expect(activity.filter((a) => a.kind === "enhance")).toHaveLength(1);
+      expect(activity.filter((a) => a.kind === "create")).toHaveLength(1);
+      expect(activity.find((a) => a.kind === "create")).toMatchObject({
+        request: { engineId: tc.expectedEngine, skeletonId: "blank", name: tc.expectedTitle },
+      });
+      const turns = activity.filter((a) => a.kind === "turn");
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.request.prompt).toContain(`Sealed first-playable plan for ${tc.expectedTitle}`);
+
+      // Real stage input changes live game state!
+      await page.screenshot();
+      await stage.getByRole("button", { name: "Play", exact: true }).click();
+      await stage.getByRole("button", { name: "Move", exact: true }).click();
+      await expect.poll(() => stage.locator("#game-run").textContent()).toBe("playing / moves: 1");
+      expect(pageErrors).toEqual([]);
+      await page.close();
+    }
+
+    // 2. v1 restart recovery: zero automatic outbound calls on boot; clicking "打开试玩" opens v1 directly with 0 AI calls!
+    const recoveryPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
+    const recoveryActivity: Activity[] = [];
+    const savedDir = "/fixture/managed/aurora-mech-3d-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    await Promise.all([
+      routeBuiltWorkbench(recoveryPage, recoveryActivity),
+      installWelcomeOriginalFixtureHost(recoveryPage, recoveryActivity, {
+        initialProjects: [
+          {
+            projectId: "proj-v1-sealed",
+            name: "Aurora Mech 3D",
+            engineId: "three-3d",
+            skeletonId: "blank",
+            workspaceDir: savedDir,
+            previewRev: 1,
+            creatorRequest: "做一个 3D 极光雪山机甲竞速游戏",
+            firstPlayablePrompt: "Sealed first-playable plan for Aurora Mech 3D",
+          },
+        ],
+      }),
+    ]);
+    await recoveryPage.addInitScript((dir) => {
+      localStorage.setItem(
+        "pressmake.welcomeOriginalDraft.v1",
+        JSON.stringify({
+          schemaVersion: 1,
+          rawPrompt: "做一个 3D 极光雪山机甲竞速游戏",
+          decoratedPrompt: "做一个 3D 极光雪山机甲竞速游戏",
+          style: null,
+          stage: "handed_off",
+          createdAtMs: Date.now() - 5000,
+          updatedAtMs: Date.now() - 2000,
+          expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+          preparationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          engineId: "three-3d",
+          projectName: "Aurora Mech 3D",
+          projectId: "proj-v1-sealed",
+          workspaceDir: dir,
+        }),
+      );
+    }, savedDir);
+    await recoveryPage.goto(WORKBENCH_ORIGIN);
+    await recoveryPage.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
+    const recoveryCard = recoveryPage.locator("#welcome-original-recovery");
+    await recoveryCard.waitFor({ state: "visible" });
+    await expect.poll(() => recoveryCard.getAttribute("data-recovery-stage")).toBe("v1");
+    // Zero automatic outbound AI, create, open, or turn calls on restart!
+    expect(recoveryActivity.filter((a) => a.kind === "enhance" || a.kind === "create" || a.kind === "open" || a.kind === "turn")).toHaveLength(0);
+
+    await recoveryCard.locator('[data-welcome-recovery-action="open_project"]').click();
+    const recoveryStage = recoveryPage.frameLocator("#stage-frame");
+    await expect.poll(() => recoveryStage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
+    expect(recoveryActivity.filter((a) => a.kind === "enhance" || a.kind === "create" || a.kind === "turn")).toHaveLength(0);
+    expect(recoveryActivity.filter((a) => a.kind === "open")).toHaveLength(1);
+    await recoveryPage.close();
+
+    // 3. >=20-sample latency measurement in real built Workbench:
+    //    submit -> first visible role="status" (p95 <= 100ms) AND cancel -> editable (p95 <= 100ms), 0 creates / 0 turns!
+    const timingPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
+    const timingActivity: Activity[] = [];
+    await Promise.all([
+      routeBuiltWorkbench(timingPage, timingActivity),
+      installWelcomeOriginalFixtureHost(timingPage, timingActivity, { hangEnhance: true }),
+    ]);
+    await timingPage.goto(WORKBENCH_ORIGIN);
+    await timingPage.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
+    await timingPage.locator("#inp-welcome-hero-idea").waitFor({ state: "visible" });
+
+    const samples = await timingPage.evaluate(async () => {
+      const input = document.getElementById("inp-welcome-hero-idea") as HTMLInputElement;
+      const form = document.getElementById("welcome-hero-form") as HTMLFormElement;
+      const submitBtn = document.getElementById("btn-welcome-hero-create") as HTMLButtonElement;
+      const status = document.getElementById("welcome-original-status") as HTMLElement;
+      const cancelBtn = document.getElementById("btn-welcome-original-cancel") as HTMLButtonElement;
+
+      const submitLatencies: number[] = [];
+      const cancelLatencies: number[] = [];
+
+      for (let i = 0; i < 24; i += 1) {
+        input.value = `做一个极光轨道解谜游戏 样本 ${i + 1}`;
+        const t0 = performance.now();
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        await new Promise<void>((resolve) => {
+          const check = () => {
+            if (
+              !status.classList.contains("hidden") &&
+              status.getAttribute("role") === "status" &&
+              status.getBoundingClientRect().height > 0 &&
+              !cancelBtn.classList.contains("hidden")
+            ) {
+              resolve();
+            } else {
+              requestAnimationFrame(check);
+            }
+          };
+          requestAnimationFrame(check);
+        });
+        submitLatencies.push(performance.now() - t0);
+
+        // On half the samples, let prepare-original enter in-flight "preparing" before cancelling so IPC cancel is also exercised.
+        if (i % 2 === 1) {
+          await new Promise<void>((resolve) => {
+            const waitPrep = () => {
+              if (status.getAttribute("data-stage") === "preparing") resolve();
+              else setTimeout(waitPrep, 2);
+            };
+            waitPrep();
+          });
+        }
+
+        const c0 = performance.now();
+        cancelBtn.click();
+        await new Promise<void>((resolve) => {
+          const check = () => {
+            if (
+              !submitBtn.disabled &&
+              !input.disabled &&
+              input.getAttribute("aria-busy") === "false" &&
+              cancelBtn.classList.contains("hidden") &&
+              status.getAttribute("data-stage") === "cancelled"
+            ) {
+              resolve();
+            } else {
+              requestAnimationFrame(check);
+            }
+          };
+          requestAnimationFrame(check);
+        });
+        cancelLatencies.push(performance.now() - c0);
+      }
+      return { submitLatencies, cancelLatencies };
+    });
+
+    const sortedSubmit = [...samples.submitLatencies].sort((a, b) => a - b);
+    const sortedCancel = [...samples.cancelLatencies].sort((a, b) => a - b);
+    const submitP50 = percentile(sortedSubmit, 0.5);
+    const submitP95 = percentile(sortedSubmit, 0.95);
+    const cancelP50 = percentile(sortedCancel, 0.5);
+    const cancelP95 = percentile(sortedCancel, 0.95);
+    console.info(
+      `[R5-A timing n=${sortedSubmit.length}] submit->status p50=${submitP50.toFixed(2)}ms p95=${submitP95.toFixed(2)}ms | cancel->editable p50=${cancelP50.toFixed(2)}ms p95=${cancelP95.toFixed(2)}ms`,
+    );
+    expect(sortedSubmit.length).toBeGreaterThanOrEqual(20);
+    expect(submitP95).toBeLessThanOrEqual(100);
+    expect(cancelP95).toBeLessThanOrEqual(100);
+    expect(timingActivity.filter((a) => a.kind === "cancel-enhance").length).toBeGreaterThanOrEqual(12);
+    expect(timingActivity.filter((a) => a.kind === "create" || a.kind === "turn")).toHaveLength(0);
+    await timingPage.close();
+  } finally {
+    await browser.close();
+  }
+}, 60_000);

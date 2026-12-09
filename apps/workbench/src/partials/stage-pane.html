@@ -194,6 +194,31 @@
                 <button class="primary-btn welcome-hero-idea-submit" id="btn-welcome-hero-create" type="submit">开始创作</button>
               </form>
               <div class="pm-art-pill-host pm-art-pill-welcome" id="welcome-fast-brief-bar"></div>
+              <div
+                class="welcome-original-status hidden"
+                id="welcome-original-status"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                data-stage="idle"
+              >
+                <div class="welcome-original-status-main">
+                  <span class="welcome-original-status-dot" aria-hidden="true"></span>
+                  <span class="welcome-original-status-text" id="welcome-original-status-text"></span>
+                  <span class="welcome-original-status-elapsed" id="welcome-original-status-elapsed"></span>
+                </div>
+                <button
+                  class="outline-btn welcome-original-cancel-btn hidden"
+                  id="btn-welcome-original-cancel"
+                  type="button"
+                >取消</button>
+              </div>
+              <div
+                class="welcome-original-recovery hidden"
+                id="welcome-original-recovery"
+                role="region"
+                aria-label="未完成创意恢复"
+              ></div>
             </div>
           </div>
 
