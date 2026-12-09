@@ -235,6 +235,25 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(subpixel.coordSpace).toBe("game-content");
       expect(subpixel.contentRect).toEqual({ left: 452, top: 162.0625, width: 894, height: 502.875 });
 
+      const portrait = resolveGameContentRect({
+        iframeRect: { left: 20.25, top: 40.5, width: 305.75, height: 542 },
+        iframeBorder: { left: 1, top: 1, right: 1, bottom: 1 },
+        reportedContentRect: { left: 0, top: 0, width: 304, height: 540 },
+      });
+      expect(portrait).toEqual({
+        coordSpace: "game-content",
+        contentRect: { left: 21.25, top: 41.5, width: 303.75, height: 540 },
+      });
+
+      const landscape = resolveGameContentRect({
+        iframeRect: { left: -20, top: 40.5, width: 780, height: 359.75 },
+        reportedContentRect: { left: 70, top: -0.125, width: 640, height: 360 },
+      });
+      expect(landscape).toEqual({
+        coordSpace: "game-content",
+        contentRect: { left: 50, top: 40.5, width: 640, height: 359.75 },
+      });
+
       // Genuinely oversized reported content rect (> 1px outside iframe) still falls back to "iframe".
       const oversized = resolveGameContentRect({
         iframeRect: { left: 452, top: 162, width: 894, height: 503 },
@@ -505,7 +524,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.controller.dispose();
     });
 
-    it("keeps a newer selection after an older capture returns and falls back to pixels if the game advances", async () => {
+    it("keeps a newer selection after an older capture returns and allows a pixel region if objects move", async () => {
       const h = buildControllerHarness();
       const old = h.controller.open();
       await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalledTimes(1));
@@ -526,7 +545,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.overlay.dispatch("pointercancel", { pointerId: 1 });
       expect(h.overlay.capturedPointers.size).toBe(0);
       h.overlay.dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 500, clientY: 285 });
-      h.overlay.dispatch("pointerup", { pointerId: 3, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 3, clientX: 530, clientY: 310 });
       expect(h.pickBridgeObject).not.toHaveBeenCalled();
       expect(h.onAttachSample).toHaveBeenCalledTimes(1);
       const { sample, stableObjectRef } = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
@@ -551,6 +570,10 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(matchesStablePointEditProjection({ ...base, tick: 185, seed: 99 }, base)).toBe(false);
       expect(matchesStablePointEditProjection({ ...base, tick: 185, phase: "menu" }, base)).toBe(false);
       expect(matchesStablePointEditProjection({ ...base, tick: 185, appliedRevision: 3 }, base)).toBe(false);
+      expect(matchesStablePointEditProjection({ ...base, tick: 185, objects: [] }, base)).toBe(false);
+      const withoutContentRect = { ...base, tick: 185, viewport: { cssWidth: 800, cssHeight: 450, dpr: 2 } };
+      expect(matchesStablePointEditProjection(withoutContentRect, base)).toBe(false);
+      expect(matchesStablePointEditProjection(withoutContentRect, base, { broadcast: true })).toBe(true);
       expect(matchesStablePointEditProjection({
         ...base,
         tick: 185,
@@ -587,12 +610,16 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         appliedRevision: 2,
       });
 
-      // Moving bounds or tick regression (restart) between capture and click must fail closed to pixels-only.
+      // Known drift cancels the point selection before any attachment reaches the composer.
       for (const drift of [
         { ...base, tick: 0 },
+        { ...base, tick: 210, sceneId: "other" },
+        { ...base, tick: 210, seed: 99 },
         { ...base, tick: 210, phase: "menu" },
         { ...base, tick: 210, appliedRevision: 3 },
-        { ...base, tick: 210, objects: [{ ...base.objects[0]!, screenBounds: { x: 0.52, y: 0.45, w: 0.12, h: 0.16 } }] },
+        { ...base, tick: 210, objects: [] },
+        // Even within the same tick, moving bounds can still cover the clicked point.
+        { ...base, tick: 200, objects: [{ ...base.objects[0]!, screenBounds: { x: 0.46, y: 0.45, w: 0.12, h: 0.16 } }] },
       ]) {
         h.onAttachSample.mockClear();
         h.setProjection({ ...base, tick: 200 });
@@ -602,10 +629,9 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         h.setProjection(drift);
         h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 500, clientY: 285 });
         h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 500, clientY: 285 });
-        await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
-        const fallback = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
-        expect(fallback.verifiedEntityBinding).toBeUndefined();
-        expect(fallback.stableObjectRef).toBeUndefined();
+        await vi.waitFor(() => expect(h.controller.isActive()).toBe(false));
+        expect(h.onAttachSample).not.toHaveBeenCalled();
+        expect(h.showToast).toHaveBeenLastCalledWith(expect.stringContaining("重新选取"), 3200);
       }
       h.controller.dispose();
     });
@@ -1840,6 +1866,33 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         expect(submitAgentTurn).not.toHaveBeenCalled();
         expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
         deletedFromStage.clear();
+        controller.resetComposerAttachments();
+
+        // A moved target under the same point, or a moved sibling, still invalidates the frozen layout.
+        for (const id of ["gear-a", "gear-b"] as const) {
+          expect(attachGear("gear-a")).toEqual({ ok: true });
+          stageTick += 1;
+          gearPositions = { ...origPositions, [id]: { ...origPositions[id]!, x: origPositions[id]!.x + 0.01 } };
+          dom.composerInput!.value = "把这个改成天蓝色";
+          await controller.handleComposerSubmit();
+          expect(dispatchEditCommand).not.toHaveBeenCalled();
+          expect(submitAgentTurn).not.toHaveBeenCalled();
+          expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+          gearPositions = origPositions;
+          controller.resetComposerAttachments();
+        }
+
+        expect(attachGear("gear-a")).toEqual({ ok: true });
+        onPickHook = () => {
+          gearPositions = { ...origPositions, "gear-b": { ...origPositions["gear-b"]!, x: 0.7 } };
+        };
+        dom.composerInput!.value = "把这个改成天蓝色";
+        await controller.handleComposerSubmit();
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).not.toHaveBeenCalled();
+        expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
+        onPickHook = null;
+        gearPositions = origPositions;
         controller.resetComposerAttachments();
 
         // 8c. Same-digest remount (mountGeneration changes with identical artifactDigestHex)

@@ -941,10 +941,7 @@ export function createTurnController(context: TurnControllerContext) {
               entry.invalidatedReason = "舞台场景或运行状态已变化，请重新点选目标。";
               continue;
             }
-            if (
-              binding.appliedRevision !== undefined &&
-              projection.appliedRevision !== binding.appliedRevision
-            ) {
+            if (projection.appliedRevision !== binding.appliedRevision) {
               entry.invalidatedReason = "舞台已应用新的编辑版本，请重新点选目标。";
               continue;
             }
@@ -953,7 +950,11 @@ export function createTurnController(context: TurnControllerContext) {
               entry.invalidatedReason = "游戏已重新开始，圈选画面已失效，请重新点选目标。";
               continue;
             }
-            entry.maxSeenTick = Math.max(prevMaxTick, projection.tick);
+            if (!matchesStablePointEditProjection(projection, binding.projection, { broadcast: true })) {
+              entry.invalidatedReason = "圈选时的对象位置或画面已变化，请重新点选目标。";
+              continue;
+            }
+            entry.maxSeenTick = projection.tick;
           }
         })
       : null;
@@ -991,6 +992,11 @@ export function createTurnController(context: TurnControllerContext) {
       binding.tick !== sample.snapshotTick ||
       binding.phase !== sample.phase ||
       binding.appliedRevision !== sample.appliedRevision ||
+      binding.sceneId !== binding.projection.sceneId ||
+      binding.seed !== binding.projection.seed ||
+      binding.tick !== binding.projection.tick ||
+      binding.phase !== binding.projection.phase ||
+      binding.appliedRevision !== binding.projection.appliedRevision ||
       !stableObjectRef ||
       binding.entityId !== stableObjectRef.objectId ||
       binding.entityId !== sample.selectedObject?.stableObjectId ||
@@ -1090,9 +1096,9 @@ export function createTurnController(context: TurnControllerContext) {
     observedProjection: StageProjectionSnapshot | null | undefined,
   ): boolean {
     const latest = stage.bridge.getLastProjection?.();
-    // The bridge can broadcast the same frame again while answering a pick, or advance
-    // simTick monotonically with identical scene/revision/viewport/object layout in live play.
-    return latest === observedProjection || matchesStablePointEditProjection(latest, frame);
+    // An unchanged cached broadcast precedes the frame read. Any new broadcast
+    // must preserve the frame, allowing only forward ticks and the omitted canvas rect.
+    return latest === observedProjection || matchesStablePointEditProjection(latest, frame, { broadcast: true });
   }
 
   async function verifyPointEditLiveFrameAndPick(
@@ -1118,6 +1124,7 @@ export function createTurnController(context: TurnControllerContext) {
     };
     let previousPickTick = -1;
     for (let attempt = 0; attempt < 3; attempt++) {
+      const observedProjection = stage.bridge.getLastProjection?.();
       const frame = await stage.bridge.readPointEditFrame();
       const afterRead = checkPointEditStaticSessionState(snap, entry, binding, expectSession);
       if (!afterRead.ok) return afterRead;
@@ -1141,6 +1148,9 @@ export function createTurnController(context: TurnControllerContext) {
         entry.invalidatedReason = "游戏已重新开始，圈选画面已失效，请重新点选目标。";
         return { ok: false, reason: entry.invalidatedReason };
       }
+      if (!matchesStablePointEditProjection(frame, binding.projection)) {
+        return { ok: false, reason: "圈选时的对象位置或画面已变化，请重新点选目标。" };
+      }
       entry.maxSeenTick = frame.tick;
       if (frame.tick <= previousPickTick) break;
       previousPickTick = frame.tick;
@@ -1150,7 +1160,6 @@ export function createTurnController(context: TurnControllerContext) {
         return { ok: false, reason: "圈选的对象已不存在，请重新点选。" };
       }
 
-      const observedProjection = stage.bridge.getLastProjection?.();
       const hit = await stage.bridge.pick(binding.normalizedPoint.x, binding.normalizedPoint.y, {
         sceneId: frame.sceneId,
         seed: frame.seed,
@@ -1165,8 +1174,14 @@ export function createTurnController(context: TurnControllerContext) {
         if (!isCrossVerifiedPointEditHit(hit, stageEntity, frame.sceneId, binding.normalizedPoint)) {
           return { ok: false, reason: "原位置上的对象已发生变化，请重新点选目标。" };
         }
-        if ((entry.maxSeenTick ?? frame.tick) >= frame.tick && isPointEditPickCurrent(frame, observedProjection)) {
-          return { ok: true, sessionSnap: afterPick.sessionSnap, frame, observedProjection };
+        const latestFrame = await stage.bridge.readPointEditFrame();
+        const afterFrame = checkPointEditStaticSessionState(snap, entry, binding, expectSession);
+        if (!afterFrame.ok) return afterFrame;
+        if (!matchesStablePointEditProjection(latestFrame, frame)) {
+          return { ok: false, reason: "圈选时的对象位置或画面已变化，请重新点选目标。" };
+        }
+        if (isPointEditPickCurrent(frame, observedProjection)) {
+          return { ok: true, sessionSnap: afterFrame.sessionSnap, frame, observedProjection };
         }
       }
     }
@@ -1302,6 +1317,10 @@ export function createTurnController(context: TurnControllerContext) {
       const stale = bound && isPointEditSampleStale(bound.sample, { projectSessionId: snap.projectSessionId, currentDigestHex });
       if (projectState.projectSwitching || !bound || stale?.stale) {
         shell.showToast(stale?.stale ? stale.reason : "圈选的画面已失效，请重新选取。", 4200);
+        return false;
+      }
+      if (bound.invalidatedReason) {
+        shell.showToast(bound.invalidatedReason, 4200);
         return false;
       }
       if (attachments.length === 1 && bound.verifiedEntityBinding && context.creatorSession?.isSupported()) {

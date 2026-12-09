@@ -1,20 +1,24 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import net from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   BrowserWindow,
   app,
   session,
+  shell,
   type NativeImage,
   type Session,
   type WebFrameMain,
 } from "electron";
 import {
   buildRenderBackendInfo,
+  installNoviceNodeOfflineGuard,
   isLoopbackHostOrUrl,
   roundMs,
+  summarizeOutboundAudit,
   summarizeZeroCallAudit,
   type ClockworkJourneyPresetId,
   type CreateFlowSampleRecord,
@@ -34,10 +38,8 @@ export const NOVICE_JOURNEY_PROMPTS: Readonly<Record<ClockworkJourneyPresetId, s
 };
 
 export interface NoviceOfflineGuard {
-  setPhase(phase: "boot" | "post_submit"): void;
-  getPhase(): "boot" | "post_submit";
-  recordWorkbenchBlocked(url: string): void;
-  getAttempts(): OutboundRequestAttempt[];
+  markSubmitted(): void;
+  getAttempts(): readonly OutboundRequestAttempt[];
   dispose(): void;
 }
 
@@ -45,8 +47,6 @@ export interface NoviceJourneySmokeParams {
   readonly win: BrowserWindow;
   readonly worker: StudioWorkerBridge;
   readonly aiRuntime: DesktopAiRuntime;
-  readonly managedProjectsRoot: string;
-  readonly isPackaged: boolean;
   readonly outboundGuard: NoviceOfflineGuard;
 }
 
@@ -140,13 +140,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function extractFetchUrl(input: Parameters<typeof globalThis.fetch>[0]): string {
-  if (typeof input === "string") return input;
-  if (input instanceof URL) return input.toString();
-  if (input && typeof input === "object" && "url" in input && typeof input.url === "string") {
-    return input.url;
-  }
-  return String(input);
+const postSubmitMarker = new URL("novice-post-submit", import.meta.url);
+const workerAuditFile = new URL("novice-worker-outbound.jsonl", import.meta.url);
+
+export async function prepareNoviceWorkerEntry(originalWorkerPath: string): Promise<string> {
+  await writeFile(new URL("novice-worker-entry-url", import.meta.url), pathToFileURL(originalWorkerPath).href);
+  return fileURLToPath(new URL("novice-worker.mjs", import.meta.url));
 }
 
 /**
@@ -155,15 +154,14 @@ function extractFetchUrl(input: Parameters<typeof globalThis.fetch>[0]): string 
  * Distinguishes boot discovery probes (`phase: "boot"`) from post-submit
  * traffic (`phase: "post_submit"`).
  */
-export function installNoviceOfflineGuard(workbenchSession: Session): NoviceOfflineGuard {
+export function installNoviceOfflineGuard(): NoviceOfflineGuard {
   let phase: "boot" | "post_submit" = "boot";
   const attempts: OutboundRequestAttempt[] = [];
-  const guardedSessions = new Set<Session>();
+  const restoreSessions = new Map<Session, () => void>();
 
   const record = (
     transport: OutboundRequestAttempt["transport"],
     target: string,
-    blocked: boolean,
     resourceType?: string,
   ): void => {
     attempts.push({
@@ -171,123 +169,99 @@ export function installNoviceOfflineGuard(workbenchSession: Session): NoviceOffl
       phase,
       transport,
       target,
-      blocked,
+      blocked: true,
       ...(resourceType ? { resourceType } : {}),
     });
   };
 
   const guardSession = (targetSession: Session): void => {
-    if (targetSession === workbenchSession || guardedSessions.has(targetSession)) return;
-    guardedSessions.add(targetSession);
-    try {
-      targetSession.webRequest.onBeforeRequest((details, callback) => {
-        if (isLoopbackHostOrUrl(details.url)) {
-          callback({ cancel: false });
-          return;
-        }
-        record("electron_session", details.url, true, details.resourceType);
+    if (restoreSessions.has(targetSession)) return;
+    const webRequest = targetSession.webRequest;
+    const register = webRequest.onBeforeRequest;
+    type Listener = Parameters<typeof register>[0];
+    let appListener: Listener = null;
+    // Electron keeps one listener per event. Compose with the Workbench and
+    // playtest handlers, which register (and clear) their own policies later.
+    register.call(webRequest, (details, callback) => {
+      if (!isLoopbackHostOrUrl(details.url)) {
+        const url = URL.parse(details.url);
+        record("electron_session", url?.origin ?? "invalid URL", details.resourceType);
         callback({ cancel: true });
-      });
-    } catch {
-      // Ignore disposed or unsupported session objects
-    }
+        return;
+      }
+      if (appListener) appListener(details, callback);
+      else callback({ cancel: false });
+    });
+    webRequest.onBeforeRequest = ((listener: Listener, ...args: unknown[]) => {
+      if (args.length || (listener !== null && typeof listener !== "function")) {
+        throw new Error("The novice journey requires an unfiltered Electron request policy");
+      }
+      appListener = listener;
+    }) as typeof register;
+    restoreSessions.set(targetSession, () => {
+      webRequest.onBeforeRequest = register;
+      register.call(webRequest, appListener);
+    });
   };
 
-  guardSession(session.defaultSession);
   const onSessionCreated = (created: Session) => guardSession(created);
   app.on("session-created", onSessionCreated);
-
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
-    const url = extractFetchUrl(input);
+  guardSession(session.defaultSession);
+  const restoreNode = installNoviceNodeOfflineGuard(record);
+  const originalOpenExternal = shell.openExternal;
+  shell.openExternal = async (url, options) => {
     if (!isLoopbackHostOrUrl(url)) {
-      record("node_fetch", url, true);
-      throw new Error(`Offline novice-journey guard blocked non-loopback fetch: ${url}`);
+      const target = URL.parse(url)?.origin ?? "invalid URL";
+      record("electron_session", target, "openExternal");
+      throw new Error(`Offline novice journey blocked external navigation to ${target}`);
     }
-    return originalFetch(input, init);
-  }) as typeof globalThis.fetch;
-
-  const originalSocketConnect = net.Socket.prototype.connect;
-  net.Socket.prototype.connect = function guardedSocketConnect(
-    this: net.Socket,
-    ...rawArgs: unknown[]
-  ): net.Socket {
-    let host: string | undefined;
-    let port: number | string | undefined;
-    let isPipe = false;
-    const first = rawArgs[0];
-    if (typeof first === "string") {
-      if (first.includes("/") || first.includes("\\") || first.startsWith("\\\\.\\pipe\\")) {
-        isPipe = true;
-      } else {
-        port = first;
-        if (typeof rawArgs[1] === "string") host = rawArgs[1];
-      }
-    } else if (typeof first === "number") {
-      port = first;
-      if (typeof rawArgs[1] === "string") host = rawArgs[1];
-    } else if (first && typeof first === "object") {
-      const opts = first as { path?: unknown; host?: unknown; port?: unknown };
-      if (typeof opts.path === "string" && opts.path.length > 0) {
-        isPipe = true;
-      } else {
-        if (typeof opts.host === "string") host = opts.host;
-        if (typeof opts.port === "number" || typeof opts.port === "string") port = opts.port;
-      }
-    } else if (Array.isArray(first)) {
-      const inner = first[0] as { path?: unknown; host?: unknown; port?: unknown } | undefined;
-      if (inner && typeof inner === "object") {
-        if (typeof inner.path === "string" && inner.path.length > 0) {
-          isPipe = true;
-        } else {
-          if (typeof inner.host === "string") host = inner.host;
-          if (typeof inner.port === "number" || typeof inner.port === "string") port = inner.port;
-        }
-      }
-    }
-
-    if (!isPipe && host && !isLoopbackHostOrUrl(host)) {
-      const target = port !== undefined ? `${host}:${String(port)}` : host;
-      record("node_net", target, true);
-      queueMicrotask(() => {
-        if (!this.destroyed) {
-          this.destroy(new Error(`Offline novice-journey guard blocked non-loopback socket: ${target}`));
-        }
-      });
-      return this;
-    }
-    return (originalSocketConnect as (...args: unknown[]) => net.Socket).apply(this, rawArgs);
-  } as typeof net.Socket.prototype.connect;
+    return originalOpenExternal(url, options);
+  };
 
   return {
-    setPhase(next) {
-      phase = next;
-    },
-    getPhase() {
-      return phase;
-    },
-    recordWorkbenchBlocked(url: string) {
-      if (!isLoopbackHostOrUrl(url)) {
-        record("electron_session", url, true, "workbench");
-      }
+    markSubmitted() {
+      if (phase === "post_submit") return;
+      writeFileSync(postSubmitMarker, "");
+      phase = "post_submit";
     },
     getAttempts() {
-      return [...attempts];
+      const workerAttempts = existsSync(workerAuditFile)
+        ? readFileSync(workerAuditFile, "utf8").trimEnd().split("\n").filter(Boolean)
+          .map((entry) => JSON.parse(entry) as OutboundRequestAttempt)
+        : [];
+      return [...attempts, ...workerAttempts].sort((a, b) => a.timestampMs - b.timestampMs);
     },
     dispose() {
       app.off("session-created", onSessionCreated);
-      globalThis.fetch = originalFetch;
-      net.Socket.prototype.connect = originalSocketConnect;
-      for (const s of guardedSessions) {
-        try {
-          s.webRequest.onBeforeRequest(null);
-        } catch {
-          // ignore
-        }
-      }
-      guardedSessions.clear();
+      restoreNode();
+      shell.openExternal = originalOpenExternal;
+      for (const restore of restoreSessions.values()) restore();
+      restoreSessions.clear();
     },
   };
+}
+
+export function writeNoviceReport(
+  payload: Record<string, unknown>,
+  outboundGuard: NoviceOfflineGuard,
+): boolean {
+  const outboundAttempts = outboundGuard.getAttempts();
+  const outboundAudit = summarizeOutboundAudit(outboundAttempts);
+  const ok = payload.ok === true && outboundAudit.passed;
+  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+  if (!outPath) throw new Error("PRESSMAKE_SMOKE_OUT is required for the novice journey");
+  writeFileSync(outPath, `${JSON.stringify({
+    platform: process.platform,
+    arch: process.arch,
+    electronVersion: process.versions.electron,
+    nodeVersion: process.versions.node,
+    appVersion: app.getVersion(),
+    ...payload,
+    ok,
+    outboundAttempts,
+    ...(!outboundAudit.passed && !payload.error ? { error: "Novice journey outbound audit failed" } : {}),
+  }, null, 2)}\n`, "utf8");
+  return ok;
 }
 
 async function waitForCondition<T>(
@@ -387,9 +361,7 @@ async function waitForWelcomeInteractive(win: BrowserWindow, requireVisibleWindo
  */
 export async function runNoviceStartupProbe(params: {
   readonly win: BrowserWindow;
-  readonly outboundGuard: NoviceOfflineGuard;
-}): Promise<void> {
-  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+}): Promise<Record<string, unknown>> {
   try {
     const readiness = await waitForWelcomeInteractive(params.win, true);
     const readyWallMs = Date.now();
@@ -403,38 +375,20 @@ export async function runNoviceStartupProbe(params: {
     console.log(`PRESSMAKE_NOVICE_READY ${JSON.stringify(markerPayload)}`);
 
     const renderBackend = await probeRenderBackend(params.win);
-    const report = {
+    return {
       ok: true,
       mode: "novice-startup-probe",
       readyWallMs,
-      platform: process.platform,
-      arch: process.arch,
-      electronVersion: process.versions.electron,
-      nodeVersion: process.versions.node,
-      appVersion: app.getVersion(),
       windowVisible: readiness.windowVisible,
       inputFocusable: readiness.inputFocusable,
       renderBackend,
-      outboundAttempts: params.outboundGuard.getAttempts(),
     };
-    if (outPath) {
-      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
-      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    }
   } catch (err) {
-    const message = err instanceof Error ? err.stack || err.message : String(err);
-    const report = {
+    return {
       ok: false,
       mode: "novice-startup-probe",
-      error: message,
-      outboundAttempts: params.outboundGuard.getAttempts(),
+      error: err instanceof Error ? err.stack || err.message : String(err),
     };
-    if (outPath) {
-      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
-      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    }
-    console.error("PRESSMAKE_NOVICE_FAIL", JSON.stringify(report));
-    process.exitCode = 1;
   }
 }
 
@@ -497,7 +451,11 @@ async function clickViewportCss(win: BrowserWindow, cssX: number, cssY: number):
   });
 }
 
-async function clickElementAndTimeReleaseNative(win: BrowserWindow, selector: string): Promise<number> {
+async function clickElementAndTimeReleaseNative(
+  win: BrowserWindow,
+  selector: string,
+  beforeRelease?: () => void,
+): Promise<number> {
   await ensureCdpAttached(win);
   const center = await waitForCondition(
     `visible clickable ${selector}`,
@@ -523,6 +481,7 @@ async function clickElementAndTimeReleaseNative(win: BrowserWindow, selector: st
     clickCount: 1,
   });
   await sleep(15);
+  beforeRelease?.();
   const tRelease = performance.now();
   await win.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
     type: "mouseReleased",
@@ -533,6 +492,11 @@ async function clickElementAndTimeReleaseNative(win: BrowserWindow, selector: st
     clickCount: 1,
   });
   return tRelease;
+}
+
+function submitLatencyMs(submittedAt: number, observedAt: number): number {
+  if (observedAt < submittedAt) throw new Error("Benchmark observation preceded the measured submit");
+  return roundMs(observedAt - submittedAt);
 }
 
 async function getElementCenterCss(
@@ -562,7 +526,7 @@ async function clickWorkbenchElementNative(win: BrowserWindow, selector: string)
 
 async function getStageFrameRectCss(
   win: BrowserWindow,
-): Promise<{ left: number; top: number; width: number; height: number }> {
+): Promise<{ left: number; top: number; width: number; height: number; borderLeft: number; borderTop: number }> {
   return waitForCondition(
     "visible #stage-frame rect",
     async () => {
@@ -571,13 +535,32 @@ async function getStageFrameRectCss(
         if (!el) return null;
         const r = el.getBoundingClientRect();
         if (r.width < 40 || r.height < 40) return null;
-        return { left: r.left, top: r.top, width: r.width, height: r.height };
-      })()`)) as { left: number; top: number; width: number; height: number } | null;
+        const style = window.getComputedStyle(el);
+        return { left: r.left, top: r.top, width: r.width, height: r.height,
+          borderLeft: parseFloat(style.borderLeftWidth), borderTop: parseFloat(style.borderTopWidth) };
+      })()`)) as Awaited<ReturnType<typeof getStageFrameRectCss>> | null;
       return rect;
     },
     10_000,
     25,
   );
+}
+
+async function getGameCanvasRectCss(win: BrowserWindow, gameFrame: WebFrameMain) {
+  const frame = await getStageFrameRectCss(win);
+  const canvas = (await gameFrame.executeJavaScript(`(() => {
+    const canvas = document.querySelector("canvas");
+    if (!canvas) return null;
+    const { left, top, width, height } = canvas.getBoundingClientRect();
+    return { left, top, width, height };
+  })()`)) as { left: number; top: number; width: number; height: number } | null;
+  if (!canvas || canvas.width <= 1 || canvas.height <= 1) throw new Error("Game canvas has no visible bounds");
+  return {
+    left: frame.left + frame.borderLeft + canvas.left,
+    top: frame.top + frame.borderTop + canvas.top,
+    width: canvas.width,
+    height: canvas.height,
+  };
 }
 
 async function clickIframeElementNative(
@@ -591,19 +574,19 @@ async function clickIframeElementNative(
     async () => {
       return (await gameFrame.executeJavaScript(`(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el || el.hidden) return null;
+        if (!el || el.hidden || el.disabled) return null;
         const style = window.getComputedStyle(el);
         if (style.display === "none" || style.visibility === "hidden") return null;
         const r = el.getBoundingClientRect();
         if (r.width < 2 || r.height < 2) return null;
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: Boolean(el.disabled) };
-      })()`)) as { x: number; y: number; disabled: boolean } | null;
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`)) as { x: number; y: number } | null;
     },
     10_000,
     25,
   );
-  const absX = stageRect.left + local.x;
-  const absY = stageRect.top + local.y;
+  const absX = stageRect.left + stageRect.borderLeft + local.x;
+  const absY = stageRect.top + stageRect.borderTop + local.y;
   await clickViewportCss(win, absX, absY);
 }
 
@@ -671,14 +654,16 @@ function decodeNativeImageBgra(img: NativeImage): CapturedFrameBitmap {
   );
 }
 
-async function captureStagePixels(win: BrowserWindow): Promise<CapturedFrameBitmap> {
-  const stageRect = await getStageFrameRectCss(win);
+async function captureStagePixels(win: BrowserWindow, gameFrame: WebFrameMain): Promise<CapturedFrameBitmap> {
+  const canvasRect = await getGameCanvasRectCss(win, gameFrame);
   const zoom = win.webContents.getZoomFactor();
+  const x = Math.max(0, Math.round(canvasRect.left * zoom));
+  const y = Math.max(0, Math.round(canvasRect.top * zoom));
   const rect = {
-    x: Math.max(0, Math.round(stageRect.left * zoom)),
-    y: Math.max(0, Math.round(stageRect.top * zoom)),
-    width: Math.max(2, Math.round(stageRect.width * zoom)),
-    height: Math.max(2, Math.round(stageRect.height * zoom)),
+    x,
+    y,
+    width: Math.round((canvasRect.left + canvasRect.width) * zoom) - x,
+    height: Math.round((canvasRect.top + canvasRect.height) * zoom) - y,
   };
   const img = await win.webContents.capturePage(rect);
   if (img.isEmpty()) {
@@ -752,7 +737,7 @@ function computeRegionDiffRatio(
       total += 1;
     }
   }
-  return roundMs(changed / Math.max(1, total));
+  return changed / Math.max(1, total);
 }
 
 function padNormalizedBounds(bounds: NormalizedRect, pad: number): NormalizedRect {
@@ -945,6 +930,10 @@ function attachReadOnlyHostObserver(
         if (req?.promoteToRevision) counts.builds += 1;
       } else if (method === "submitAgentTurn" || method === "submitPlanTurn") {
         counts.agentCalls += 1;
+      } else if (method === "enhancePrompt") {
+        counts.modelCalls += 1;
+      } else if (method === "generateTtsAsset" || method === "applyUiSkinOperationAssets") {
+        counts.remoteMediaCalls += 1;
       }
     }
 
@@ -964,18 +953,20 @@ function attachReadOnlyHostObserver(
         ack?: { operationId?: string; appliedRevision?: number };
         snapshot?: CreatorSessionView;
       } | undefined;
-      if (ackRes?.accepted && ackRes.snapshot) {
-        const appliedRev = ackRes.ack?.appliedRevision ?? ackRes.snapshot.lastStageAckRevision;
+      const appliedRev = ackRes?.ack?.appliedRevision;
+      const operationId = ackRes?.ack?.operationId;
+      const snapshot = ackRes?.snapshot;
+      if (ackRes?.accepted && operationId && snapshot && snapshot.lastStageAckRevision === appliedRev && appliedRev !== undefined) {
         for (let i = ackWaiters.length - 1; i >= 0; i--) {
           const waiter = ackWaiters[i]!;
-          if (appliedRev >= waiter.expectedDocRev) {
+          if (appliedRev === waiter.expectedDocRev) {
             ackWaiters.splice(i, 1);
             clearTimeout(waiter.timer);
             waiter.resolve({
               completedAtPerfMs,
-              operationId: ackRes.ack?.operationId ?? null,
+              operationId,
               appliedRevision: appliedRev,
-              snapshot: ackRes.snapshot,
+              snapshot,
             });
           }
         }
@@ -1001,7 +992,7 @@ function attachReadOnlyHostObserver(
   // Transparently wrap AI runtime methods to guarantee 0 agent, model, or remote media calls
   const runtimeRecord = aiRuntime as unknown as Record<string, ((...args: unknown[]) => unknown) | undefined>;
   const restoredRuntimeMethods: Array<[string, (...args: unknown[]) => unknown]> = [];
-  const wrapRuntimeMethod = (name: string, bucket: keyof typeof counts) => {
+  const wrapRuntimeMethod = (name: keyof DesktopAiRuntime, bucket: keyof typeof counts) => {
     const fn = runtimeRecord[name];
     if (typeof fn !== "function") return;
     restoredRuntimeMethods.push([name, fn]);
@@ -1014,14 +1005,15 @@ function attachReadOnlyHostObserver(
     };
   };
   wrapRuntimeMethod("runAgentTurn", "agentCalls");
-  wrapRuntimeMethod("runPlanTurn", "agentCalls");
-  wrapRuntimeMethod("enhancePrompt", "modelCalls");
-  wrapRuntimeMethod("testByokConnection", "modelCalls");
+  wrapRuntimeMethod("testByok", "modelCalls");
   wrapRuntimeMethod("listByokModels", "modelCalls");
   wrapRuntimeMethod("generateImage", "remoteMediaCalls");
-  wrapRuntimeMethod("generateAudio", "remoteMediaCalls");
+  wrapRuntimeMethod("generateImageOperation", "remoteMediaCalls");
   wrapRuntimeMethod("generateTts", "remoteMediaCalls");
-  wrapRuntimeMethod("generate3dModel", "remoteMediaCalls");
+  wrapRuntimeMethod("generateTtsOperation", "remoteMediaCalls");
+  wrapRuntimeMethod("generateSfx", "remoteMediaCalls");
+  wrapRuntimeMethod("generateMusic", "remoteMediaCalls");
+  wrapRuntimeMethod("generateModel3d", "remoteMediaCalls");
 
   return {
     armZeroCallAudit() {
@@ -1056,7 +1048,7 @@ function attachReadOnlyHostObserver(
           timer: setTimeout(() => {
             const idx = ackWaiters.indexOf(waiter);
             if (idx >= 0) ackWaiters.splice(idx, 1);
-            reject(new Error(`Timed out waiting for Host ACK rev >= ${expectedDocRev}`));
+            reject(new Error(`Timed out waiting for Host ACK at revision ${expectedDocRev}`));
           }, timeoutMs),
         };
         ackWaiters.push(waiter);
@@ -1107,8 +1099,9 @@ async function readCreatorSessionState(
   )) as CreatorSessionView;
 }
 
-async function readVisibleChatTexts(win: BrowserWindow): Promise<string[]> {
-  return (await win.webContents.executeJavaScript(`Array.from(document.querySelectorAll("#chat-scroll .msg, #chat-scroll .chat-msg, #chat-scroll [class*='msg'], #chat-scroll > *")).map((el) => (el.textContent || "").trim()).filter(Boolean)`)) as string[];
+async function countStageEditConfirmations(win: BrowserWindow): Promise<number> {
+  return (await win.webContents.executeJavaScript(`Array.from(document.querySelectorAll("#chat-scroll > .msg-agent"))
+    .filter((el) => el.getClientRects().length && el.textContent?.includes("舞台已更新")).length`)) as number;
 }
 
 async function readToastText(win: BrowserWindow): Promise<string> {
@@ -1153,7 +1146,7 @@ async function performRealPointEditSelection(
   win: BrowserWindow,
   gameFrame: WebFrameMain,
   targetEntityId: string,
-): Promise<{ clickedBounds: NormalizedRect }> {
+): Promise<void> {
   const gearBounds = await waitForStableGearBounds(gameFrame, targetEntityId);
   await waitForCondition(
     "#btn-stage-point-edit enabled",
@@ -1186,9 +1179,9 @@ async function performRealPointEditSelection(
     25,
   );
 
-  const stageRect = await getStageFrameRectCss(win);
-  const clickCssX = stageRect.left + (gearBounds.x + gearBounds.w * 0.5) * stageRect.width;
-  const clickCssY = stageRect.top + (gearBounds.y + gearBounds.h * 0.5) * stageRect.height;
+  const canvas = await getGameCanvasRectCss(win, gameFrame);
+  const clickCssX = canvas.left + (gearBounds.x + gearBounds.w * 0.5) * canvas.width;
+  const clickCssY = canvas.top + (gearBounds.y + gearBounds.h * 0.5) * canvas.height;
   await clickViewportCss(win, clickCssX, clickCssY);
 
   // Wait for overlay to dismiss, attachment chip to appear, and composer input to focus
@@ -1204,7 +1197,6 @@ async function performRealPointEditSelection(
     10_000,
     25,
   );
-  return { clickedBounds: gearBounds };
 }
 
 /**
@@ -1235,11 +1227,10 @@ async function executeWelcomeCreateAndStart(params: {
   await fillInputNative(win, "#inp-welcome-hero-idea", prompt);
 
   observer.resetPlanningTimestamp();
-  outboundGuard.setPhase("post_submit");
 
   // Submit #welcome-hero-form via native click on #btn-welcome-hero-create, timing exact mouseUp release
   console.log(`[novice-journey] Submitting welcome prompt (${params.presetId}): ${prompt}`);
-  const tSubmit = await clickElementAndTimeReleaseNative(win, "#btn-welcome-hero-create");
+  const tSubmit = await clickElementAndTimeReleaseNative(win, "#btn-welcome-hero-create", () => outboundGuard.markSubmitted());
 
   // Wait for planning to complete via real IPC
   const planCompletedPerfMs = await waitForCondition(
@@ -1248,7 +1239,7 @@ async function executeWelcomeCreateAndStart(params: {
     15_000,
     10,
   );
-  const submitToPlanningMs = roundMs(Math.max(0, planCompletedPerfMs - tSubmit));
+  const submitToPlanningMs = submitLatencyMs(tSubmit, planCompletedPerfMs);
   console.log(`[novice-journey] Planning completed (${params.presetId}) in ${submitToPlanningMs}ms`);
 
   // Wait for Host sealed v1 + active preview mounted with connected bridge
@@ -1256,20 +1247,18 @@ async function executeWelcomeCreateAndStart(params: {
     "sealed v1 mounted with connected bridge",
     async () => {
       const wb = await readWorkbenchState(win);
-      const snap = await readProjectSnapshot(win);
       const preview = wb.currentPreview;
       if (
-        !snap ||
         !preview ||
-        snap.pointers.previewRev !== 1 ||
         preview.revision !== 1 ||
         preview.isPrebuiltSample ||
         preview.isDraft ||
-        preview.projectSessionId !== snap.projectSessionId ||
         wb.bridgeMode !== "connected"
       ) {
         return null;
       }
+      const snap = await readProjectSnapshot(win);
+      if (!snap || snap.pointers.previewRev !== 1 || preview.projectSessionId !== snap.projectSessionId) return null;
       const frame = findGameFrame(win, preview.origin);
       if (!frame) return null;
       const ready = (await frame.executeJavaScript(`(async () => {
@@ -1286,17 +1275,10 @@ async function executeWelcomeCreateAndStart(params: {
     180_000,
     40,
   );
-  const submitToFirstFrameMs = roundMs(Math.max(0, performance.now() - tSubmit));
+  const submitToFirstFrameMs = submitLatencyMs(tSubmit, performance.now());
   const v1SealedPerfMs = observer.getLastV1SealedPerfMs();
-  const submitToHostSealedV1Ms = roundMs(
-    Math.max(0, (v1SealedPerfMs ?? performance.now()) - tSubmit),
-  );
-
-  const ledgerAudit = inspectV1LedgerReadOnly(
-    mounted.snap.workspaceDir,
-    mounted.preview.artifactDigestHex,
-  );
-  const renderBackend = await probeRenderBackend(win, mounted.gameFrame);
+  if (v1SealedPerfMs === null) throw new Error("Sealed v1 is missing its Host commit observation");
+  const submitToHostSealedV1Ms = submitLatencyMs(tSubmit, v1SealedPerfMs);
 
   // Start game via native Electron click on #btn-start inside the cross-origin iframe
   await clickIframeElementNative(win, mounted.gameFrame, "#btn-start");
@@ -1326,7 +1308,9 @@ async function executeWelcomeCreateAndStart(params: {
     10_000,
     25,
   );
-  const submitToFirstEffectiveInputMs = roundMs(Math.max(0, performance.now() - tSubmit));
+  const submitToFirstEffectiveInputMs = submitLatencyMs(tSubmit, performance.now());
+  const ledgerAudit = inspectV1LedgerReadOnly(mounted.snap.workspaceDir, mounted.preview.artifactDigestHex);
+  const renderBackend = await probeRenderBackend(win, mounted.gameFrame);
   console.log(
     `[novice-journey] Sealed v1 + first effective input (${params.presetId}): v1=${submitToHostSealedV1Ms}ms frame=${submitToFirstFrameMs}ms input=${submitToFirstEffectiveInputMs}ms`,
   );
@@ -1348,7 +1332,6 @@ async function executeWelcomeCreateAndStart(params: {
 
 async function runPresetFullJourney(params: {
   readonly win: BrowserWindow;
-  readonly worker: StudioWorkerBridge;
   readonly observer: HostObservationBridge;
   readonly outboundGuard: NoviceOfflineGuard;
   readonly presetId: ClockworkJourneyPresetId;
@@ -1406,22 +1389,24 @@ async function runPresetFullJourney(params: {
     readonly targetEntityId: string;
     readonly expectedPropKey: string;
     readonly expectedValue: string | number;
-  }): Promise<{ ackedDocRev: number; operationId: string | null; latencyMs: number }> => {
+  }): Promise<void> => {
     const beforeSession = await readCreatorSessionState(win, created.snap);
     const beforeEntities = await readGameEntities(created.gameFrame);
     const beforeGearABounds = beforeEntities.find((e) => e.objectId === "gear-a")?.screenBounds ?? baseGearA.screenBounds!;
     const beforeGearBBounds = beforeEntities.find((e) => e.objectId === "gear-b")?.screenBounds ?? baseGearB.screenBounds!;
-    const beforeBitmap = await captureStagePixels(win);
-    const beforeNotesCount = (await readVisibleChatTexts(win)).length;
+    const beforeBitmap = await captureStagePixels(win, created.gameFrame);
+    const beforeConfirmations = await countStageEditConfirmations(win);
 
     await performRealPointEditSelection(win, created.gameFrame, "gear-a");
     await fillInputNative(win, "#composer-input", spec.editPrompt);
 
-    const ackPromise = observer.waitForHostAck(beforeSession.documentRevision + 1, 10_000);
-    const tEditSubmit = await clickElementAndTimeReleaseNative(win, "#btn-composer-send");
-    let acked: Awaited<typeof ackPromise>;
+    let tEditSubmit: number;
+    let acked: Awaited<ReturnType<typeof observer.waitForHostAck>>;
     try {
-      acked = await ackPromise;
+      [acked, tEditSubmit] = await Promise.all([
+        observer.waitForHostAck(beforeSession.documentRevision + 1, 10_000),
+        clickElementAndTimeReleaseNative(win, "#btn-composer-send"),
+      ]);
     } catch (err) {
       const diag = await win.webContents.executeJavaScript(`({
         toast: (document.getElementById("toast")?.textContent ?? "").trim(),
@@ -1443,27 +1428,24 @@ async function runPresetFullJourney(params: {
         `${err instanceof Error ? err.message : String(err)} [point-edit ${spec.kind} diag=${JSON.stringify({ diag, canvasRect, entities: liveEntities.map((e) => ({ id: e.objectId, b: e.screenBounds })), beforeRev: beforeSession.documentRevision, afterRev: afterSession?.documentRevision, lastAckRev: afterSession?.lastStageAckRevision })}]`,
       );
     }
-    const latencyMs = roundMs(Math.max(0, acked.completedAtPerfMs - tEditSubmit));
+    const latencyMs = submitLatencyMs(tEditSubmit, acked.completedAtPerfMs);
     console.log(`[novice-journey] Point-edit ${spec.kind} (${presetId}) ACK rev=${acked.appliedRevision} in ${latencyMs}ms`);
 
     // Wait for visible chat confirmation & composer clear + two rendered WebGL frames
-    await waitForCondition(
+    const visibleFeedbackVerified = await waitForCondition(
       `visible feedback for ${spec.editPrompt}`,
       async () => {
         const inputVal = (await win.webContents.executeJavaScript(
           `document.getElementById("composer-input")?.value ?? ""`,
         )) as string;
-        const notes = await readVisibleChatTexts(win);
-        return inputVal === "" && notes.length > beforeNotesCount && notes.some((t) => t.includes("舞台已更新"))
-          ? true
-          : null;
+        return inputVal === "" && await countStageEditConfirmations(win) > beforeConfirmations;
       },
       8_000,
       25,
     );
     await waitTwoGameFrames(created.gameFrame);
 
-    const afterBitmap = await captureStagePixels(win);
+    const afterBitmap = await captureStagePixels(win, created.gameFrame);
     const afterEntities = await readGameEntities(created.gameFrame);
     const targetEnt = afterEntities.find((e) => e.objectId === spec.targetEntityId);
     const siblingGearB = afterEntities.find((e) => e.objectId === "gear-b");
@@ -1512,10 +1494,6 @@ async function runPresetFullJourney(params: {
       acked.snapshot.activeRuntimeRevision === acked.snapshot.documentRevision &&
       acked.appliedRevision === acked.snapshot.documentRevision;
 
-    const visibleFeedbackVerified = (await readVisibleChatTexts(win)).some((t) =>
-      t.includes("舞台已更新"),
-    );
-
     if (!valueMatches) failures.push(`Point-edit ${spec.kind} value mismatch: expected ${spec.expectedValue}, got ${String(observedValue)}`);
     if (!hostAckConfirmed) failures.push(`Point-edit ${spec.kind} Host ACK not confirmed`);
     if (!pixelDeltaVerified) failures.push(`Point-edit ${spec.kind} pixel delta failed (${pixelDetail})`);
@@ -1537,7 +1515,6 @@ async function runPresetFullJourney(params: {
       latencyMs,
       detail: pixelDetail,
     });
-    return { ackedDocRev: acked.appliedRevision, operationId: acked.operationId, latencyMs };
   };
 
   // 1. Color edit on gear-a
@@ -1572,9 +1549,10 @@ async function runPresetFullJourney(params: {
   const beforeUndoSession = await readCreatorSessionState(win, created.snap);
   // Click already-active non-editable stage tab button so document keydown receives Cmd/Ctrl+Z
   await clickWorkbenchElementNative(win, '#stage-tabs .tab[data-tab="game"]');
-  const undoAckPromise = observer.waitForHostAck(beforeUndoSession.documentRevision + 1, 8_000);
-  await sendKeyNative(win, "z", [modKey]);
-  const undoAck = await undoAckPromise;
+  const [undoAck] = await Promise.all([
+    observer.waitForHostAck(beforeUndoSession.documentRevision + 1, 8_000),
+    sendKeyNative(win, "z", [modKey]),
+  ]);
   await waitTwoGameFrames(created.gameFrame);
   const afterUndoCam = (await readGameEntities(created.gameFrame)).find(
     (e) => e.objectId === "main-camera",
@@ -1584,9 +1562,10 @@ async function runPresetFullJourney(params: {
     undoAck.snapshot.activeRuntimeRevision === undoAck.snapshot.documentRevision;
   if (!undoVerified) failures.push(`Native undo did not revert main-camera.zoom to 1 (got ${String(afterUndoCam?.props?.zoom)})`);
 
-  const redoAckPromise = observer.waitForHostAck(undoAck.snapshot.documentRevision + 1, 8_000);
-  await sendKeyNative(win, "z", [modKey, "shift"]);
-  const redoAck = await redoAckPromise;
+  const [redoAck] = await Promise.all([
+    observer.waitForHostAck(undoAck.snapshot.documentRevision + 1, 8_000),
+    sendKeyNative(win, "z", [modKey, "shift"]),
+  ]);
   await waitTwoGameFrames(created.gameFrame);
   const afterRedoCam = (await readGameEntities(created.gameFrame)).find(
     (e) => e.objectId === "main-camera",
@@ -1670,9 +1649,10 @@ async function runPresetFullJourney(params: {
       const pre = await readCreatorSessionState(win, created.snap);
       await performRealPointEditSelection(win, created.gameFrame, "gear-a");
       await fillInputNative(win, "#composer-input", "把这个改成金色");
-      const ackWait = observer.waitForHostAck(pre.documentRevision + 1, 10_000);
-      await clickElementAndTimeReleaseNative(win, "#btn-composer-send");
-      await ackWait;
+      await Promise.all([
+        observer.waitForHostAck(pre.documentRevision + 1, 10_000),
+        clickElementAndTimeReleaseNative(win, "#btn-composer-send"),
+      ]);
       await waitForCondition(
         "warmup composer cleared",
         async () =>
@@ -1696,10 +1676,11 @@ async function runPresetFullJourney(params: {
         const pre = await readCreatorSessionState(win, created.snap);
         await performRealPointEditSelection(win, created.gameFrame, "gear-a");
         await fillInputNative(win, "#composer-input", editPrompt);
-        const ackWait = observer.waitForHostAck(pre.documentRevision + 1, 10_000);
-        const tWarmSubmit = await clickElementAndTimeReleaseNative(win, "#btn-composer-send");
-        const acked = await ackWait;
-        const submitToHostAckMs = roundMs(Math.max(0, acked.completedAtPerfMs - tWarmSubmit));
+        const [acked, tWarmSubmit] = await Promise.all([
+          observer.waitForHostAck(pre.documentRevision + 1, 10_000),
+          clickElementAndTimeReleaseNative(win, "#btn-composer-send"),
+        ]);
+        const submitToHostAckMs = submitLatencyMs(tWarmSubmit, acked.completedAtPerfMs);
         await waitForCondition(
           `warm edit #${i + 1} composer cleared`,
           async () =>
@@ -1796,6 +1777,7 @@ async function runPresetFullJourney(params: {
     lateAckProbe.crossSessionRejected &&
     lateAckProbe.staleEpochRejected &&
     lateAckProbe.forgedOpRejected &&
+    sessionAfterLateAck.documentRevision === sessionBeforeLateAck.documentRevision &&
     sessionAfterLateAck.activeRuntimeRevision === sessionBeforeLateAck.activeRuntimeRevision &&
     sessionAfterLateAck.lastStageAckRevision === sessionBeforeLateAck.lastStageAckRevision;
   if (!postSwitchLateAckRejected) {
@@ -1868,7 +1850,8 @@ async function runPresetFullJourney(params: {
     sampleIndex: presetId === "puzzle-box" ? 1 : 2,
     presetId,
     prompt,
-    ok: failures.length === 0,
+    ok: created.ledgerAudit.digestMatches && created.ledgerAudit.ledgerRevisionCount === 1 &&
+      created.ledgerAudit.dualViewportMandatoryGatesPassed && created.playStartVerified && created.gearInputChangedState,
     submitToPlanningMs: created.submitToPlanningMs,
     submitToHostSealedV1Ms: created.submitToHostSealedV1Ms,
     submitToFirstFrameMs: created.submitToFirstFrameMs,
@@ -1894,7 +1877,6 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
   await ensureCapturableWindow(params.win);
   await waitForWelcomeInteractive(params.win, false);
 
-  params.outboundGuard.setPhase("post_submit");
   const reopenByPreset: Record<string, ReopenVerificationResult> = {};
   let renderBackend: RenderBackendInfo = await probeRenderBackend(params.win);
 
@@ -1925,21 +1907,20 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
       40,
     );
 
+    params.outboundGuard.markSubmitted();
     await clickViewportCss(params.win, recentBtnCenter.x, recentBtnCenter.y);
 
     // Wait for project opened, Stage mounted, bridge connected, AND draft replayed + ACKed in the new session!
     const reopened = await waitForCondition(
       `reopened ${saved.presetId} mounted and draft replayed`,
       async () => {
-        const snap = await readProjectSnapshot(params.win);
         const wb = await readWorkbenchState(params.win);
+        if (!wb.currentPreview || wb.currentPreview.revision !== 1 || wb.bridgeMode !== "connected") return null;
+        const snap = await readProjectSnapshot(params.win);
         if (
           !snap ||
           snap.project.projectId !== saved.projectId ||
-          !wb.currentPreview ||
-          wb.currentPreview.projectSessionId !== snap.projectSessionId ||
-          wb.currentPreview.revision !== 1 ||
-          wb.bridgeMode !== "connected"
+          wb.currentPreview.projectSessionId !== snap.projectSessionId
         ) {
           return null;
         }
@@ -1999,7 +1980,7 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
     // Verify actual rendered pixels over gear-a reflect the replayed red edit
     const playingEntities = await readGameEntities(reopened.frame);
     const playingGearA = playingEntities.find((e) => e.objectId === "gear-a");
-    const captured = await captureStagePixels(params.win);
+    const captured = await captureStagePixels(params.win, reopened.frame);
     const gearARgb = playingGearA?.screenBounds
       ? sampleRegionRgbStats(captured, playingGearA.screenBounds)
       : { meanR: 0, meanG: 0, meanB: 0, redMinusGreen: 0, pixelCount: 0 };
@@ -2049,7 +2030,6 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
     phase: "reopen",
     renderBackend,
     reopenByPreset,
-    outboundAttempts: params.outboundGuard.getAttempts(),
   };
 }
 
@@ -2092,21 +2072,18 @@ async function runCreateSamplePhase(
     phase: "create-sample",
     sample,
     renderBackend: created.renderBackend,
-    outboundAttempts: params.outboundGuard.getAttempts(),
   };
 }
 
-export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): Promise<void> {
-  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): Promise<Record<string, unknown>> {
   const phase = process.env.PRESSMAKE_NOVICE_JOURNEY_PHASE ?? "journey";
   const observer = attachReadOnlyHostObserver(params.worker, params.aiRuntime);
 
   try {
-    let payload: Record<string, unknown>;
     if (phase === "reopen") {
-      payload = await runReopenPhase(params);
+      return await runReopenPhase(params);
     } else if (phase === "create-sample") {
-      payload = await runCreateSamplePhase(params, observer);
+      return await runCreateSamplePhase(params, observer);
     } else {
       await ensureCapturableWindow(params.win);
       const warmBenchmarkCount =
@@ -2115,7 +2092,6 @@ export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): P
       // Preset 1: puzzle-box (+ 32 warm point-to-edit latency benchmark runs)
       const preset1 = await runPresetFullJourney({
         win: params.win,
-        worker: params.worker,
         observer,
         outboundGuard: params.outboundGuard,
         presetId: "puzzle-box",
@@ -2131,7 +2107,6 @@ export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): P
       // Preset 2: brass-clock (+ cross-project post-switch late ACK rejection against Preset 1!)
       const preset2 = await runPresetFullJourney({
         win: params.win,
-        worker: params.worker,
         observer,
         outboundGuard: params.outboundGuard,
         presetId: "brass-clock",
@@ -2153,52 +2128,33 @@ export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): P
         await writeFile(statePath, `${JSON.stringify(persistedFile, null, 2)}\n`, "utf8");
       }
 
+      const sumCalls = (left: number | null, right: number | null) =>
+        left === null || right === null ? null : left + right;
+      const firstAudit = preset1.verification.zeroCallAudit;
+      const secondAudit = preset2.verification.zeroCallAudit;
       const combinedZeroCalls = summarizeZeroCallAudit({
-        builds: preset1.verification.zeroCallAudit.builds + preset2.verification.zeroCallAudit.builds,
-        agentCalls: preset1.verification.zeroCallAudit.agentCalls + preset2.verification.zeroCallAudit.agentCalls,
-        remoteMediaCalls:
-          preset1.verification.zeroCallAudit.remoteMediaCalls + preset2.verification.zeroCallAudit.remoteMediaCalls,
-        modelCalls: preset1.verification.zeroCallAudit.modelCalls + preset2.verification.zeroCallAudit.modelCalls,
+        builds: sumCalls(firstAudit.builds, secondAudit.builds),
+        agentCalls: sumCalls(firstAudit.agentCalls, secondAudit.agentCalls),
+        remoteMediaCalls: sumCalls(firstAudit.remoteMediaCalls, secondAudit.remoteMediaCalls),
+        modelCalls: sumCalls(firstAudit.modelCalls, secondAudit.modelCalls),
       });
 
-      payload = {
+      return {
         ok: preset1.verification.passed && preset2.verification.passed && combinedZeroCalls.passed,
         phase: "journey",
-        platform: process.platform,
-        arch: process.arch,
-        electronVersion: process.versions.electron,
-        nodeVersion: process.versions.node,
-        appVersion: app.getVersion(),
         renderBackend: preset1.renderBackend,
         journeyVerifications: [preset1.verification, preset2.verification],
         createSamples: [preset1.createSample, preset2.createSample],
         warmEditSamples: preset1.warmEditSamples,
         zeroCallAudit: combinedZeroCalls,
-        outboundAttempts: params.outboundGuard.getAttempts(),
       };
     }
-
-    if (outPath) {
-      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
-      await writeFile(outPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    }
-    if (payload.ok !== true) {
-      process.exitCode = 1;
-    }
   } catch (err) {
-    const message = err instanceof Error ? err.stack || err.message : String(err);
-    const errorPayload = {
+    return {
       ok: false,
       phase,
-      error: message,
-      outboundAttempts: params.outboundGuard.getAttempts(),
+      error: err instanceof Error ? err.stack || err.message : String(err),
     };
-    if (outPath) {
-      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
-      await writeFile(outPath, `${JSON.stringify(errorPayload, null, 2)}\n`, "utf8");
-    }
-    console.error("PRESSMAKE_NOVICE_FAIL", JSON.stringify(errorPayload));
-    process.exitCode = 1;
   } finally {
     await detachCdpSafe(params.win);
     observer.dispose();

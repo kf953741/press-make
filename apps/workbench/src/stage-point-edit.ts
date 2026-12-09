@@ -6,7 +6,7 @@ import {
   type NaturalLanguageEditResolution,
   type StableObjectRef,
 } from "@pressmake/protocol";
-import { matchesPointEditFrame, type PointEditFrameIdentity } from "./bridge-client.js";
+import type { PointEditFrameIdentity } from "./bridge-client.js";
 import {
   computeScaledDimensions,
   resolveImageDimensions,
@@ -90,6 +90,7 @@ export interface VerifiedPointEditEntityBinding {
   readonly tick: number;
   readonly phase: string;
   readonly appliedRevision?: number;
+  readonly projection: StageProjectionSnapshot;
 }
 
 export interface PointEditBorderInsets {
@@ -251,42 +252,31 @@ export function resolveGameContentRect(params: {
   };
 
   const reported = params.reportedContentRect;
-  const subpixelTolerancePx = 1;
+  // The canvas can report an integer CSS viewport inside a fractional iframe.
+  const roundingTolerancePx = 1;
   if (
     reported &&
     [reported.left, reported.top, reported.width, reported.height].every(Number.isFinite) &&
     reported.width > 1 &&
     reported.height > 1
   ) {
-    const rawContentRect = {
-      left: innerIframeRect.left + reported.left,
-      top: innerIframeRect.top + reported.top,
-      width: reported.width,
-      height: reported.height,
-    };
+    const right = reported.left + reported.width;
+    const bottom = reported.top + reported.height;
     const withinSubpixel =
-      rawContentRect.left >= innerIframeRect.left - subpixelTolerancePx &&
-      rawContentRect.top >= innerIframeRect.top - subpixelTolerancePx &&
-      rawContentRect.left + rawContentRect.width <= innerIframeRect.left + innerIframeRect.width + subpixelTolerancePx &&
-      rawContentRect.top + rawContentRect.height <= innerIframeRect.top + innerIframeRect.height + subpixelTolerancePx;
+      reported.left >= -roundingTolerancePx && reported.top >= -roundingTolerancePx &&
+      right <= innerWidth + roundingTolerancePx && bottom <= innerHeight + roundingTolerancePx;
     if (withinSubpixel) {
-      const clampedLeft = Math.max(innerIframeRect.left, rawContentRect.left);
-      const clampedTop = Math.max(innerIframeRect.top, rawContentRect.top);
-      const clampedRight = Math.min(
-        innerIframeRect.left + innerIframeRect.width,
-        rawContentRect.left + rawContentRect.width,
-      );
-      const clampedBottom = Math.min(
-        innerIframeRect.top + innerIframeRect.height,
-        rawContentRect.top + rawContentRect.height,
-      );
-      if (clampedRight - clampedLeft > 1 && clampedBottom - clampedTop > 1) {
+      const left = Math.max(0, reported.left);
+      const top = Math.max(0, reported.top);
+      const width = Math.min(innerWidth, right) - left;
+      const height = Math.min(innerHeight, bottom) - top;
+      if (width > 1 && height > 1) {
         return {
           contentRect: {
-            left: clampedLeft,
-            top: clampedTop,
-            width: clampedRight - clampedLeft,
-            height: clampedBottom - clampedTop,
+            left: innerIframeRect.left + left,
+            top: innerIframeRect.top + top,
+            width,
+            height,
           },
           coordSpace: "game-content",
         };
@@ -597,14 +587,6 @@ export function isCrossVerifiedPointEditHit(
     point.x >= bounds.x && point.x <= bounds.x + bounds.w && point.y >= bounds.y && point.y <= bounds.y + bounds.h);
 }
 
-export function matchesPointEditProjection(
-  projection: StageProjectionSnapshot | null | undefined,
-  expected: StageProjectionSnapshot,
-): boolean {
-  return Boolean(projection && matchesPointEditFrame(projection, expected) &&
-    JSON.stringify(projection.objects) === JSON.stringify(expected.objects));
-}
-
 /**
  * Verifies that a live simulation frame still preserves the exact capture-time
  * scene identity, applied edit revision, content viewport, and object layout
@@ -613,6 +595,7 @@ export function matchesPointEditProjection(
 export function matchesStablePointEditProjection(
   projection: StageProjectionSnapshot | null | undefined,
   expected: StageProjectionSnapshot,
+  options?: { readonly broadcast?: boolean },
 ): boolean {
   if (!projection) return false;
   if (
@@ -623,7 +606,8 @@ export function matchesStablePointEditProjection(
   ) {
     return false;
   }
-  if (!Number.isFinite(projection.tick) || !Number.isFinite(expected.tick) || projection.tick < expected.tick) {
+  if (!Number.isSafeInteger(projection.tick) || !Number.isSafeInteger(expected.tick) ||
+      expected.tick < 0 || projection.tick < expected.tick) {
     return false;
   }
   if (
@@ -633,11 +617,10 @@ export function matchesStablePointEditProjection(
   ) {
     return false;
   }
-  if (
-    projection.viewport.contentRect &&
-    expected.viewport.contentRect &&
-    JSON.stringify(projection.viewport.contentRect) !== JSON.stringify(expected.viewport.contentRect)
-  ) {
+  const actualRect = projection.viewport.contentRect;
+  // Periodic broadcasts can omit the canvas rect supplied by point-edit frame reads.
+  if ((!options?.broadcast || actualRect) &&
+      JSON.stringify(actualRect) !== JSON.stringify(expected.viewport.contentRect)) {
     return false;
   }
   return JSON.stringify(projection.objects) === JSON.stringify(expected.objects);
@@ -690,6 +673,7 @@ export function buildVerifiedPointEditEntityBinding(params: {
     tick: projection.tick,
     phase: projection.phase,
     ...(projection.appliedRevision !== undefined ? { appliedRevision: projection.appliedRevision } : {}),
+    projection,
   };
 }
 
@@ -1118,6 +1102,7 @@ interface ActivePointEditSession {
   readonly mountGeneration: number;
   readonly preview: PreviewSessionInfo;
   readonly projection: StageProjectionSnapshot | null;
+  readonly projectionChangedDuringCapture: boolean;
   readonly captureRect: DisplayRectLike;
   readonly contentRect: DisplayRectLike;
   readonly coordSpace: PointEditCoordSpace;
@@ -1359,6 +1344,7 @@ export function createStagePointEditController(
 
       session = {
         ...expected, projection, captureRect, contentRect, coordSpace, imagePx, baseImage,
+        projectionChangedDuringCapture: Boolean(before && after && !projection),
         overlayRect, iframeRect, devicePixelRatio, visibleContentRect: captureRect,
         viewportCss: {
           width: contentRect.width,
@@ -1406,76 +1392,50 @@ export function createStagePointEditController(
     let resolvedProjection = activeSession.projection;
     const projection = activeSession.projection;
     const point = selection.normalizedPoint;
+    if (point && activeSession.projectionChangedDuringCapture) {
+      rejectStale(activeSession.sessionSeq);
+      return;
+    }
     if (selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content") {
       try {
-        const tryBind = (
-          hit: ProjectedStageObject | null,
-          frame: StageProjectionSnapshot,
-        ): {
-          readonly selected: NonNullable<ReturnType<typeof buildVerifiedSelectedObject>>;
-          readonly binding: VerifiedPointEditEntityBinding;
-          readonly frame: StageProjectionSnapshot;
-        } | null => {
-          if (!hit) return null;
-          const captured = projection.objects.find((object) => object.objectId === hit.objectId);
-          if (!isCrossVerifiedPointEditHit(hit, captured, projection.sceneId, point)) return null;
-          const selected = buildVerifiedSelectedObject(hit, frame.sceneId, selection.normalizedRect, selection.interactionKind);
-          if (!selected) return null;
-          const binding = buildVerifiedPointEditEntityBinding({
-            hit,
-            stableObjectRef: selected.stableObjectRef,
-            projectSessionId: activeSession.projectSessionId,
-            preview: activeSession.preview,
-            mountGeneration: activeSession.mountGeneration,
-            coordSpace: activeSession.coordSpace,
-            normalizedPoint: point,
-            projection: frame,
+        let frame = projection;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const { sceneId, seed, tick, phase, appliedRevision } = frame;
+          const hit = await deps.pickBridgeObject(point.x, point.y, {
+            sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
           });
-          if (!binding) return null;
-          return { selected, binding, frame };
-        };
-
-        const { sceneId, seed, tick, phase, appliedRevision } = projection;
-        const initialHit = await deps.pickBridgeObject(point.x, point.y, {
-          sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
-        });
-        if (!isSelectionCurrent(activeSession)) {
-          rejectStale(activeSession.sessionSeq);
-          return;
-        }
-        let bound = tryBind(initialHit, projection);
-        if (!bound) {
-          // If the live simulation tick advanced monotonically while all projected objects stayed
-          // completely static, re-verify against the latest frame (bounded to 3 retries, fail-closed).
-          let lastAttemptedTick = projection.tick;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            const live = await deps.readBridgeFrame();
-            if (!isSelectionCurrent(activeSession)) {
-              rejectStale(activeSession.sessionSeq);
-              return;
-            }
-            if (!live || !matchesStablePointEditProjection(live, projection)) break;
-            if (live.tick <= lastAttemptedTick) break;
-            lastAttemptedTick = live.tick;
-            const liveHit = await deps.pickBridgeObject(point.x, point.y, {
-              sceneId: live.sceneId,
-              seed: live.seed,
-              tick: live.tick,
-              phase: live.phase,
-              ...(live.appliedRevision !== undefined ? { appliedRevision: live.appliedRevision } : {}),
-            });
-            if (!isSelectionCurrent(activeSession)) {
-              rejectStale(activeSession.sessionSeq);
-              return;
-            }
-            bound = tryBind(liveHit, live);
-            if (bound) break;
+          if (!isSelectionCurrent(activeSession)) {
+            rejectStale(activeSession.sessionSeq);
+            return;
           }
-        }
-        if (bound) {
-          selectedMatch = bound.selected;
-          verifiedEntityBinding = bound.binding;
-          resolvedProjection = bound.frame;
+          const live = await deps.readBridgeFrame();
+          if (!isSelectionCurrent(activeSession) || (live && !matchesStablePointEditProjection(live, frame))) {
+            rejectStale(activeSession.sessionSeq);
+            return;
+          }
+          if (!live) break;
+
+          const selected = buildVerifiedSelectedObject(hit, sceneId, selection.normalizedRect, selection.interactionKind);
+          if (selected) {
+            const binding = buildVerifiedPointEditEntityBinding({
+              hit,
+              stableObjectRef: selected.stableObjectRef,
+              projectSessionId: activeSession.projectSessionId,
+              preview: activeSession.preview,
+              mountGeneration: activeSession.mountGeneration,
+              coordSpace: activeSession.coordSpace,
+              normalizedPoint: point,
+              projection: frame,
+            });
+            if (binding) {
+              selectedMatch = selected;
+              verifiedEntityBinding = binding;
+              resolvedProjection = frame;
+              break;
+            }
+          }
+          if (live.tick === tick) break;
+          frame = live;
         }
       } catch {
         // The crop remains useful when the frame-qualified bridge pick is unavailable.

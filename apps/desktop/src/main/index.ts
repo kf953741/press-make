@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { BrowserWindow, app, dialog, protocol, session, type Session } from "electron";
 import { redactMediaProviderText, resolveHealthyTempDir } from "@pressmake/agent";
 import {
@@ -44,8 +45,9 @@ const APP_USER_MODEL_ID = "com.pressmake.desktop";
 })();
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
-const IS_NOVICE_JOURNEY = process.env.PRESSMAKE_NOVICE_JOURNEY === "1";
-const IS_NOVICE_STARTUP_PROBE = process.env.PRESSMAKE_NOVICE_STARTUP_PROBE === "1";
+const HAS_NOVICE_RUNNER = !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && app.commandLine.hasSwitch("pressmake-novice-smoke");
+const IS_NOVICE_JOURNEY = HAS_NOVICE_RUNNER && process.env.PRESSMAKE_NOVICE_JOURNEY === "1";
+const IS_NOVICE_STARTUP_PROBE = HAS_NOVICE_RUNNER && process.env.PRESSMAKE_NOVICE_STARTUP_PROBE === "1";
 const IS_ISOLATED_SMOKE = IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE || IS_NOVICE_JOURNEY;
 const FORCE_CANVAS2D = IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && process.env.PRESSMAKE_FORCE_CANVAS2D === "1";
 
@@ -263,7 +265,7 @@ function lockWorkbenchSession(
       }
       if (!allowed) allowed = getScopedToken(details) !== null;
     }
-    if (!allowed && !IS_NOVICE_JOURNEY && !IS_NOVICE_STARTUP_PROBE) {
+    if (!allowed) {
       allowed = isAllowedDesktopCloudRequest({ ...details, workbenchOrigin: WORKBENCH_ORIGIN, config: cloudOrigins });
     }
     if (!allowed) onBlocked?.(url);
@@ -425,6 +427,21 @@ function createWorkbenchWindow(params: {
 
 async function bootstrapDesktopApp(): Promise<void> {
   const paths = resolveDesktopRuntimePaths({ moduleUrl: import.meta.url });
+  let noviceHarness: typeof import("./novice-journey-smoke.js") | undefined;
+  if (IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE) {
+    const userData = process.env.PRESSMAKE_USER_DATA_DIR;
+    if (!userData || !path.isAbsolute(userData) || path.basename(userData) !== "userData" ||
+        !process.env.PRESSMAKE_MANAGED_PROJECTS_ROOT || !process.env.PRESSMAKE_SMOKE_OUT ||
+        (IS_NOVICE_JOURNEY && IS_NOVICE_STARTUP_PROBE)) {
+      throw new Error("Novice verification requires a single mode and an isolated runner profile");
+    }
+    // The opt-in runner places its bundle beside the temporary profile. Keep it
+    // out of main.mjs and out of the shipped app, including when esbuild bundles Main.
+    const harnessUrl = pathToFileURL(path.join(path.dirname(userData), "novice-journey-smoke.mjs")).href;
+    noviceHarness = await import(harnessUrl);
+  }
+  const noviceOutboundGuard = noviceHarness?.installNoviceOfflineGuard();
+
   if (paths.artKitDir && !process.env.PRESSMAKE_ART_KIT_DIR) {
     process.env.PRESSMAKE_ART_KIT_DIR = paths.artKitDir;
   }
@@ -438,20 +455,10 @@ async function bootstrapDesktopApp(): Promise<void> {
   const workbench = session.fromPartition(workbenchPartition, { cache: false });
   const cloudOrigins = resolveDesktopCloudOriginConfigFromEnv(process.env);
   const blockedWorkbenchRequests = new Set<string>();
-  const noviceHarness =
-    IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE
-      ? await import("./novice-journey-smoke.js")
-      : null;
-  const noviceOutboundGuard = noviceHarness?.installNoviceOfflineGuard(workbench) ?? null;
   lockWorkbenchSession(
     workbench,
     () => ipcController?.getActivePreviewOrigin() ?? null,
-    IS_SMOKE_TEST || noviceOutboundGuard
-      ? (url) => {
-          blockedWorkbenchRequests.add(url);
-          noviceOutboundGuard?.recordWorkbenchBlocked(url);
-        }
-      : undefined,
+    IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
     (origin) => ipcController?.getPreviewGameServicesGrant(origin) ?? null,
     cloudOrigins,
     () => ipcController?.getPendingPreviewOrigin() ?? null,
@@ -529,7 +536,9 @@ async function bootstrapDesktopApp(): Promise<void> {
     forceCanvas2d: FORCE_CANVAS2D,
   });
   const worker = new StudioWorkerBridge({
-    workerEntryPath: paths.workerEntryPath,
+    workerEntryPath: IS_NOVICE_JOURNEY && noviceHarness
+      ? await noviceHarness.prepareNoviceWorkerEntry(paths.workerEntryPath)
+      : paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
     ...(paths.studioSkillsDir ? { studioSkillsDir: paths.studioSkillsDir } : {}),
     engineOptions: paths.engineOptions,
@@ -629,34 +638,26 @@ async function bootstrapDesktopApp(): Promise<void> {
     }
   }
 
-  if (IS_NOVICE_STARTUP_PROBE && noviceHarness && noviceOutboundGuard) {
+  if (noviceHarness && noviceOutboundGuard) {
+    let ok: boolean;
     try {
-      await noviceHarness.runNoviceStartupProbe({ win, outboundGuard: noviceOutboundGuard });
-    } finally {
-      noviceOutboundGuard.dispose();
-    }
-    await stopGameServicesBroker();
-    await worker.stop();
-    app.exit(process.exitCode ? 1 : 0);
-    return;
-  }
-
-  if (IS_NOVICE_JOURNEY && noviceHarness && noviceOutboundGuard) {
-    try {
-      await noviceHarness.runNoviceJourneySmoke({
+      const report = IS_NOVICE_STARTUP_PROBE ? await noviceHarness.runNoviceStartupProbe({ win }) : await noviceHarness.runNoviceJourneySmoke({
         win,
         worker,
         aiRuntime,
-        managedProjectsRoot,
-        isPackaged: paths.isPackaged,
         outboundGuard: noviceOutboundGuard,
       });
+      ipcController.dispose();
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.destroy();
+      }
+      await Promise.all([stopGameServicesBroker(), godotService.dispose(), worker.stop()]);
+      await workbench.closeAllConnections();
+      ok = noviceHarness.writeNoviceReport(report, noviceOutboundGuard);
     } finally {
       noviceOutboundGuard.dispose();
     }
-    await stopGameServicesBroker();
-    await worker.stop();
-    app.exit(process.exitCode ? 1 : 0);
+    app.exit(ok ? 0 : 1);
     return;
   }
 
@@ -761,6 +762,7 @@ app.on("will-quit", () => {
 });
 
 app.on("window-all-closed", () => {
+  if (IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE) return;
   void stopGameServicesBroker();
   if (process.platform !== "darwin") {
     app.quit();

@@ -17,18 +17,19 @@ const readArgValue = (flag) => {
   return idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith("--") ? args[idx + 1] : null;
 };
 const readNonNegativeIntArg = (flag, fallback) => {
+  if (!args.includes(flag)) return fallback;
   const raw = readArgValue(flag);
-  if (raw === null) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) {
+  const parsed = Number(raw);
+  if (raw === null || !/^\d+$/.test(raw) || !Number.isSafeInteger(parsed)) {
     throw new Error(`Invalid integer value for ${flag}: ${raw}`);
   }
   return parsed;
 };
 
-const mode = readArgValue("--mode") || "dev";
-const explicitExecRaw = readArgValue("--executable");
-const explicitExec = explicitExecRaw ? path.resolve(explicitExecRaw) : null;
+const modeIdx = args.indexOf("--mode");
+const mode = modeIdx >= 0 && args[modeIdx + 1] ? args[modeIdx + 1] : "dev";
+const execIdx = args.indexOf("--executable");
+const explicitExec = execIdx >= 0 && args[execIdx + 1] ? path.resolve(args[execIdx + 1]) : null;
 const isGpuProbe = args.includes("--gpu-probe");
 const forceCanvas2d = args.includes("--force-canvas2d");
 const isNoviceJourney = args.includes("--novice-journey");
@@ -82,12 +83,41 @@ function resolveLaunchCommand() {
   };
 }
 
-const STRIP_CRED_ENV_RE =
-  /^(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE|OPENROUTER|DEEPSEEK|XAI|GROQ|MISTRAL|COHERE|TOGETHER|FAL|MINIMAX|ELEVENLABS|TRIPO|MESHY|VOXA|RUNWAY|SUNO|REPLICATE|HUGGINGFACE|HF|AZURE_OPENAI|AWS_ACCESS|AWS_SECRET|CODEX|CLAUDE|PRESSMAKE_CLOUD|PRESSMAKE_MANAGED_GATEWAY|PRESSMAKE_AI|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_OPTIONS|ELECTRON_RUN_AS_NODE)/i;
+const NOVICE_SYSTEM_ENV = /^(?:PATH|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PATHEXT|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|LANG|LC_[A-Z_]+)$/i;
 
-const STRIP_CRED_SUFFIX_RE = /(?:_API_KEY|_SECRET|_TOKEN)$/i;
+async function buildNoviceBundles() {
+  const { build } = await import("esbuild");
+  const options = { bundle: true, write: false, platform: "node", format: "esm", target: "node22" };
+  const [harness, worker] = await Promise.all([
+    build({
+      ...options,
+      entryPoints: [path.join(desktopDir, "src", "main", "novice-journey-smoke.ts")],
+      external: ["electron"],
+    }),
+    build({
+      ...options,
+      stdin: {
+        resolveDir: path.join(desktopDir, "src", "main"),
+        contents: `
+          import { appendFileSync, existsSync, readFileSync } from "node:fs";
+          import { installNoviceNodeOfflineGuard } from "./novice-journey-metrics.ts";
+          const phaseMarker = new URL("novice-post-submit", import.meta.url);
+          const auditLog = new URL("novice-worker-outbound.jsonl", import.meta.url);
+          installNoviceNodeOfflineGuard((transport, target) => {
+            const phase = existsSync(phaseMarker) ? "post_submit" : "boot";
+            const attempt = { timestampMs: Date.now(), phase, transport, target, blocked: true, resourceType: "utility_worker" };
+            appendFileSync(auditLog, JSON.stringify(attempt) + "\\n");
+          });
+          await import(readFileSync(new URL("novice-worker-entry-url", import.meta.url), "utf8"));
+        `,
+      },
+    }),
+  ]);
+  return { harness: harness.outputFiles[0].contents, worker: worker.outputFiles[0].contents };
+}
 
-async function prepareIsolatedHome(homeDir) {
+async function prepareIsolatedHome(homeDir, bundles) {
+  const root = path.dirname(homeDir);
   await Promise.all([
     mkdir(path.join(homeDir, "Documents"), { recursive: true }),
     mkdir(path.join(homeDir, "Library", "Application Support"), { recursive: true }),
@@ -97,16 +127,18 @@ async function prepareIsolatedHome(homeDir) {
     mkdir(path.join(homeDir, ".config"), { recursive: true }),
     mkdir(path.join(homeDir, ".cache"), { recursive: true }),
     mkdir(path.join(homeDir, ".local", "share"), { recursive: true }),
+    mkdir(path.join(root, "tmp"), { recursive: true }),
+    writeFile(path.join(root, "novice-journey-smoke.mjs"), bundles.harness),
+    writeFile(path.join(root, "novice-worker.mjs"), bundles.worker),
   ]);
 }
 
 function buildIsolatedZeroCredEnv({ homeDir, userDataDir, projectsRoot, reportPath, extraEnv = {} }) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue;
-    if (STRIP_CRED_ENV_RE.test(key) || STRIP_CRED_SUFFIX_RE.test(key)) continue;
-    env[key] = value;
+    if (value !== undefined && NOVICE_SYSTEM_ENV.test(key)) env[key] = value;
   }
+  const tmpDir = path.join(path.dirname(homeDir), "tmp");
   return {
     ...env,
     HOME: homeDir,
@@ -116,6 +148,9 @@ function buildIsolatedZeroCredEnv({ homeDir, userDataDir, projectsRoot, reportPa
     XDG_CACHE_HOME: path.join(homeDir, ".cache"),
     APPDATA: path.join(homeDir, "AppData", "Roaming"),
     LOCALAPPDATA: path.join(homeDir, "AppData", "Local"),
+    TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir,
     PRESSMAKE_USER_DATA_DIR: userDataDir,
     PRESSMAKE_MANAGED_PROJECTS_ROOT: projectsRoot,
     PRESSMAKE_SMOKE_OUT: reportPath,
@@ -130,6 +165,7 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
     let readyMarkerData = null;
     let stdoutBuf = "";
     let stderrTail = "";
+    let timedOut = false;
 
     const child = spawn(command, spawnArgs, {
       cwd: desktopDir,
@@ -144,13 +180,17 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
         for (const line of lines) {
-          const idx = line.indexOf("PRESSMAKE_NOVICE_READY ");
-          if (idx >= 0 && readyMarkerElapsedMs === null) {
-            readyMarkerElapsedMs = performance.now() - tSpawn;
+          const prefix = "PRESSMAKE_NOVICE_READY ";
+          if (line.startsWith(prefix) && readyMarkerElapsedMs === null) {
+            const elapsed = performance.now() - tSpawn;
             try {
-              readyMarkerData = JSON.parse(line.slice(idx + "PRESSMAKE_NOVICE_READY ".length).trim());
+              const data = JSON.parse(line.slice(prefix.length));
+              if (data?.ok === true && data.inputFocusable === true && data.windowVisible === true && Number.isFinite(data.readyWallMs)) {
+                readyMarkerElapsedMs = elapsed;
+                readyMarkerData = data;
+              }
             } catch {
-              readyMarkerData = { ok: true };
+              // Ignore malformed readiness markers.
             }
           }
         }
@@ -161,20 +201,20 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
     }
 
     const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-      reject(new Error(`Electron process timed out after ${stepTimeoutMs / 1000}s${stderrTail ? `\n${stderrTail}` : ""}`));
+      timedOut = true;
+      child.kill("SIGKILL");
     }, stepTimeoutMs);
 
     child.once("error", (err) => {
       clearTimeout(timer);
       reject(err);
     });
-    child.once("exit", (code) => {
+    child.once("close", (code) => {
       clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`Electron process timed out after ${stepTimeoutMs / 1000}s${stderrTail ? `\n${stderrTail}` : ""}`));
+        return;
+      }
       resolve({
         exitCode: code ?? 1,
         readyMarkerElapsedMs,
@@ -186,33 +226,40 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
 }
 
 async function runNoviceJourneySuite() {
+  if (isGpuProbe || forceCanvas2d) throw new Error("--novice-journey requires the normal rendering path");
   const startupSamplesRequested = readNonNegativeIntArg("--startup-samples", 20);
   const createSamplesRequested = readNonNegativeIntArg("--create-samples", 20);
   const warmEditSamplesRequested = readNonNegativeIntArg("--warm-edit-samples", 32);
+  if (warmEditSamplesRequested < 30) throw new Error("--warm-edit-samples requires at least 30 samples");
   const reportDirRaw = readArgValue("--report-dir");
   const reportDir = reportDirRaw ? path.resolve(reportDirRaw) : null;
   const baselinePathRaw = readArgValue("--baseline");
   const baselinePath = baselinePathRaw ? path.resolve(baselinePathRaw) : null;
   const cacheStateArg = readArgValue("--cache-state");
-  const osFileCacheState =
-    cacheStateArg === "cold" || cacheStateArg === "warm" || cacheStateArg === "mixed" || cacheStateArg === "unknown"
-      ? cacheStateArg
-      : startupSamplesRequested > 1
-        ? "mixed"
-        : startupSamplesRequested === 1
-          ? "cold"
-          : "unknown";
+  for (const flag of ["--report-dir", "--baseline", "--cache-state"]) {
+    if (args.includes(flag) && !readArgValue(flag)) throw new Error(`${flag} requires a value`);
+  }
+  const osFileCacheState = cacheStateArg ?? "unknown";
+  if (!["cold", "warm", "mixed", "unknown"].includes(osFileCacheState)) {
+    throw new Error(`Invalid file cache state: ${osFileCacheState}`);
+  }
 
   const metricsMod = await import("../dist/main/novice-journey-metrics.js");
   const { buildNoviceJourneyReport, buildRenderBackendInfo, formatNoviceJourneyMarkdown } = metricsMod;
-  const { command, spawnArgs } = resolveLaunchCommand();
+  const { command, spawnArgs: baseArgs } = resolveLaunchCommand();
+  const spawnArgs = [...baseArgs, "--pressmake-novice-smoke"];
   const baselineReport = baselinePath ? JSON.parse(await readFile(baselinePath, "utf8")) : null;
+  if (baselinePath && baselineReport?.schemaVersion !== 1) {
+    throw new Error("--baseline requires a version 1 novice journey report");
+  }
+  const bundles = await buildNoviceBundles();
 
   const startupSamples = [];
   const createSamples = [];
   const allOutboundAttempts = [];
   let primaryRenderBackend = buildRenderBackendInfo({ backend: "unknown" });
   let electronVersion = "unknown";
+  let nodeVersion = "unknown";
   let appVersion;
 
   console.log(
@@ -227,7 +274,7 @@ async function runNoviceJourneySuite() {
     const projectsRoot = path.join(sampleRoot, "projects");
     const reportPath = path.join(sampleRoot, "startup-probe.json");
     try {
-      await prepareIsolatedHome(homeDir);
+      await prepareIsolatedHome(homeDir, bundles);
       const env = buildIsolatedZeroCredEnv({
         homeDir,
         userDataDir,
@@ -244,12 +291,15 @@ async function runNoviceJourneySuite() {
       });
       const probeJson = existsSync(reportPath) ? JSON.parse(await readFile(reportPath, "utf8")) : null;
       if (probeJson?.electronVersion) electronVersion = probeJson.electronVersion;
+      if (probeJson?.nodeVersion) nodeVersion = probeJson.nodeVersion;
       if (probeJson?.appVersion) appVersion = probeJson.appVersion;
       if (probeJson?.renderBackend) primaryRenderBackend = probeJson.renderBackend;
       if (Array.isArray(probeJson?.outboundAttempts)) {
         allOutboundAttempts.push(...probeJson.outboundAttempts);
       }
-      const ok = res.exitCode === 0 && probeJson?.ok === true && res.readyMarkerElapsedMs !== null;
+      const ok = res.exitCode === 0 && probeJson?.ok === true && res.readyMarkerElapsedMs !== null &&
+        probeJson.windowVisible === true && probeJson.inputFocusable === true &&
+        probeJson.readyWallMs === res.readyMarkerData?.readyWallMs;
       startupSamples.push({
         sampleIndex: i,
         ok,
@@ -285,11 +335,12 @@ async function runNoviceJourneySuite() {
 
   let journeyVerifications = [];
   let warmEditSamples = [];
-  let zeroCallAudit = { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 };
+  let zeroCallAudit = { builds: null, agentCalls: null, remoteMediaCalls: null, modelCalls: null };
   let stage2CreateSamples = [];
+  let journeyError;
 
   try {
-    await prepareIsolatedHome(journeyHomeDir);
+    await prepareIsolatedHome(journeyHomeDir, bundles);
     console.log("  [journey 1/2] Launching isolated Electron process for full puzzle-box + brass-clock journey + warm edits...");
     const journeyEnv = buildIsolatedZeroCredEnv({
       homeDir: journeyHomeDir,
@@ -314,6 +365,7 @@ async function runNoviceJourneySuite() {
     }
     const journeyJson = JSON.parse(await readFile(journeyOutPath, "utf8"));
     if (journeyJson.electronVersion) electronVersion = journeyJson.electronVersion;
+    if (journeyJson.nodeVersion) nodeVersion = journeyJson.nodeVersion;
     if (journeyJson.appVersion) appVersion = journeyJson.appVersion;
     if (journeyJson.renderBackend) primaryRenderBackend = journeyJson.renderBackend;
     if (Array.isArray(journeyJson.outboundAttempts)) allOutboundAttempts.push(...journeyJson.outboundAttempts);
@@ -327,6 +379,9 @@ async function runNoviceJourneySuite() {
 
     // Sub-process 2: Relaunch brand-new Electron process against EXACT SAME isolated userDataDir & projectsRoot!
     console.log("  [journey 2/2] Relaunching fresh Electron process against same profile to verify Recent Projects reopen & draft replay...");
+    await Promise.all(["novice-post-submit", "novice-worker-outbound.jsonl"].map((file) =>
+      rm(path.join(journeyRoot, file), { force: true }),
+    ));
     const reopenEnv = buildIsolatedZeroCredEnv({
       homeDir: journeyHomeDir,
       userDataDir: journeyUserDataDir,
@@ -374,9 +429,12 @@ async function runNoviceJourneySuite() {
         ...j,
         reopenVerification: r,
         failures,
-        passed: failures.length === 0,
+        passed: j.passed && failures.length === 0,
       };
     });
+  } catch (err) {
+    journeyError = err instanceof Error ? err.message : String(err);
+    console.error(`  [journey] ${journeyError}`);
   } finally {
     await rm(journeyRoot, { recursive: true, force: true }).catch(() => {});
   }
@@ -393,7 +451,7 @@ async function runNoviceJourneySuite() {
       const projectsRoot = path.join(sampleRoot, "projects");
       const reportPath = path.join(sampleRoot, "create-sample.json");
       try {
-        await prepareIsolatedHome(homeDir);
+        await prepareIsolatedHome(homeDir, bundles);
         const env = buildIsolatedZeroCredEnv({
           homeDir,
           userDataDir,
@@ -466,7 +524,7 @@ async function runNoviceJourneySuite() {
       ...(cpus[0]?.model ? { cpuModel: cpus[0].model } : {}),
       cpuCount: cpus.length,
       electronVersion,
-      nodeVersion: process.versions.node,
+      nodeVersion,
       ...(appVersion ? { appVersion } : {}),
       mode: mode === "packaged" ? "packaged" : "dev",
       executablePath: command,
@@ -479,6 +537,7 @@ async function runNoviceJourneySuite() {
     journeyVerifications,
     outboundAttempts: allOutboundAttempts,
     zeroCallAudit,
+    ...(journeyError ? { journeyError } : {}),
     ...(baselineReport ? { baselineReport } : {}),
   });
 

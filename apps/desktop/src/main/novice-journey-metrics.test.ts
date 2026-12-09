@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import net from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_NOVICE_JOURNEY_THRESHOLDS,
@@ -8,6 +11,7 @@ import {
   computeRegressionAllowanceMs,
   evaluateRegressionCheck,
   formatNoviceJourneyMarkdown,
+  installNoviceNodeOfflineGuard,
   isLoopbackHostOrUrl,
   summarizeLatencies,
   summarizeOutboundAudit,
@@ -183,6 +187,11 @@ describe("novice-journey-metrics", () => {
     expect(dist.maxMs).toBe(30);
     expect(dist.meanMs).toBe(15.5);
 
+    expect(summarizeLatencies([0, 0, 0])).toEqual({
+      count: 3, minMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0, meanMs: 0, samplesMs: [0, 0, 0],
+    });
+    expect(summarizeLatencies([Number.MAX_VALUE, Number.MAX_VALUE]).meanMs).toBe(Number.MAX_VALUE);
+
     expect(() => computePercentile([1, 2], 0)).toThrow(RangeError);
     expect(() => computePercentile([1, 2], 101)).toThrow(RangeError);
   });
@@ -199,14 +208,55 @@ describe("novice-journey-metrics", () => {
     expect(isLoopbackHostOrUrl("localhost")).toBe(true);
     expect(isLoopbackHostOrUrl("::1")).toBe(true);
     expect(isLoopbackHostOrUrl("::ffff:127.0.0.1")).toBe(true);
+    expect(isLoopbackHostOrUrl("http://[::ffff:7f00:1]:41234/")).toBe(true);
+    expect(isLoopbackHostOrUrl("http://127.0.0.2:41234/")).toBe(true);
 
     expect(isLoopbackHostOrUrl("https://api.github.com/repos/kf953741/press-make/releases/latest")).toBe(false);
     expect(isLoopbackHostOrUrl("https://api.openai.com/v1/responses")).toBe(false);
     expect(isLoopbackHostOrUrl("http://127.0.0.1.evil.test/steal")).toBe(false);
     expect(isLoopbackHostOrUrl("http://localhost.evil.test/steal")).toBe(false);
     expect(isLoopbackHostOrUrl("http://192.168.1.10:8080/")).toBe(false);
+    expect(isLoopbackHostOrUrl("https://localhost@remote.example/")).toBe(false);
+    expect(isLoopbackHostOrUrl("file://remote.example/share/file")).toBe(false);
     expect(isLoopbackHostOrUrl("api.anthropic.com")).toBe(false);
     expect(isLoopbackHostOrUrl("")).toBe(false);
+  });
+
+  it("audits direct fetches, Node's normalized socket options, and external redirects from loopback", async () => {
+    const server = createServer((req, res) => {
+      if (req.url === "/redirect") res.writeHead(302, { Location: "http://redirect.invalid/" });
+      res.end("local");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address() as net.AddressInfo;
+    const attempts: string[] = [];
+    const originalConnect = net.Socket.prototype.connect;
+    const restore = installNoviceNodeOfflineGuard((transport, target) => attempts.push(`${transport} ${target}`));
+    try {
+      const local = await fetch(`http://localhost:${address.port}/`);
+      expect(await local.text()).toBe("local");
+      await expect(fetch("https://external.invalid/private?token=canary")).rejects.toThrow("non-loopback fetch");
+      const socket = net.createConnection({
+        host: "normalized.invalid", port: address.port,
+        lookup: (_host, _options, callback) => callback(null, "127.0.0.1", 4),
+      });
+      try {
+        const [error] = await once(socket, "error");
+        expect(error.message).toContain("non-loopback socket");
+      } finally {
+        socket.destroy();
+      }
+      await expect(fetch(`http://127.0.0.1:${address.port}/redirect`)).rejects.toThrow();
+      expect(attempts).toEqual([
+        "node_fetch https://external.invalid", "node_net normalized.invalid", "node_net redirect.invalid",
+      ]);
+    } finally {
+      restore();
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+    expect(net.Socket.prototype.connect).toBe(originalConnect);
   });
 
   it("detects software rendering across SwiftShader, llvmpipe, WARP, Canvas2D, and GPU feature flags", () => {
@@ -217,6 +267,9 @@ describe("novice-journey-metrics", () => {
     expect(classifySoftwareRendering({ renderer: "Microsoft Basic Render Driver" })).toBe(true);
     expect(classifySoftwareRendering({ backend: "canvas2d" })).toBe(true);
     expect(classifySoftwareRendering({ gpuFeatureStatus: { webgl2: "unavailable_software" } })).toBe(true);
+    expect(classifySoftwareRendering({
+      backend: "webgl2", renderer: "ANGLE (Apple)", gpuFeatureStatus: { webgl: "unavailable_software", "2d_canvas": "unavailable_off" },
+    })).toBe(false);
   });
 
   it("distinguishes blocked boot discovery probes from post-submit external requests in outbound audit", () => {
@@ -257,6 +310,8 @@ describe("novice-journey-metrics", () => {
     expect(evaluateRegressionCheck("startup_welcome_interactive_p95", 1151, 1000, 0.1, 150).passed).toBe(false);
     expect(evaluateRegressionCheck("create_first_frame_p95", 4400, 4000, 0.1, 250).passed).toBe(true);
     expect(evaluateRegressionCheck("create_first_frame_p95", 4401, 4000, 0.1, 250).passed).toBe(false);
+    expect(evaluateRegressionCheck("create_first_frame_p95", -1, 0, 0.1, 250).passed).toBe(false);
+    expect(evaluateRegressionCheck("create_first_frame_p95", 0, 0, 0.1, 250).deltaMs).toBe(0);
   });
 
   it("builds passing JSON + Markdown reports and fails gates on threshold breaches, zero-call violations, failed samples, or regressions", () => {
@@ -355,5 +410,55 @@ describe("novice-journey-metrics", () => {
     expect(summarizeZeroCallAudit({ builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 }).passed).toBe(true);
     expect(summarizeZeroCallAudit({ builds: 0, agentCalls: 1, remoteMediaCalls: 0, modelCalls: 0 }).passed).toBe(false);
     expect(swBackend.softwareRendering).toBe(true);
+  });
+
+  it("regresses like-for-like rendering samples and fails incomplete evidence without corrupting JSON or Markdown", () => {
+    const hardware = buildRenderBackendInfo({ backend: "webgl2", renderer: "ANGLE (Apple)" });
+    const unknown = buildRenderBackendInfo({ backend: "unknown" });
+    const fixtures = {
+      environment: { platform: "darwin", arch: "arm64", electronVersion: "45.5.0", nodeVersion: "22", mode: "packaged" as const },
+      osFileCacheState: "unknown" as const,
+      renderBackend: hardware,
+      startupSamples: makeStartupSamples([0]),
+      createSamples: makeCreateSamples(1),
+      warmEditSamples: makeWarmEditSamples(30),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+    };
+    const baseline = buildNoviceJourneyReport(fixtures);
+    const mixed = buildNoviceJourneyReport({
+      ...fixtures,
+      baselineReport: baseline,
+      startupSamples: [...fixtures.startupSamples, ...makeStartupSamples([9999], true)],
+      createSamples: [...fixtures.createSamples, ...makeCreateSamples(1, { firstFrameMs: 9999, software: true })],
+    });
+    expect(mixed.ok).toBe(true);
+    expect(mixed.baselineComparison).toHaveLength(3);
+    expect(mixed.baselineComparison.every((check) => check.rendering === "hardware" && check.deltaMs === 0)).toBe(true);
+    expect(mixed.startup.processStartToWelcomeInteractive.p95Ms).toBe(9999);
+
+    const incomplete = buildNoviceJourneyReport({
+      ...fixtures,
+      baselineReport: baseline,
+      startupSamples: [
+        { ...fixtures.startupSamples[0]!, renderBackend: unknown },
+        { ...fixtures.startupSamples[0]!, processStartToWelcomeInteractiveMs: Infinity, error: "bad | timing\n<script>" },
+      ],
+      createSamples: [{ ...fixtures.createSamples[0]!, submitToFirstEffectiveInputMs: null }],
+      warmEditSamples: [...fixtures.warmEditSamples, { ...fixtures.warmEditSamples[0]!, submitToHostAckMs: NaN }],
+      zeroCallAudit: { ...fixtures.zeroCallAudit, builds: -1, modelCalls: NaN },
+      journeyError: "reopen failed",
+    });
+    expect(incomplete.ok).toBe(false);
+    expect(incomplete.startup.unclassifiedSampleCount).toBe(1);
+    expect(incomplete.failedSamples.total).toBe(3);
+    expect(incomplete.createFlow.all.submitToPlanning.count).toBe(0);
+    expect(incomplete.startup.hardware.count).toBe(0);
+    expect(incomplete.baselineComparison.every((check) => check.candidateP95Ms === null && !check.passed)).toBe(true);
+    expect(incomplete.zeroCallAudit).toMatchObject({ passed: false, builds: null, modelCalls: null });
+    expect(JSON.parse(JSON.stringify(incomplete))).toEqual(incomplete);
+    expect(formatNoviceJourneyMarkdown(incomplete)).toContain("bad \\| timing &lt;script&gt;");
+    expect(formatNoviceJourneyMarkdown(incomplete)).toContain("reopen failed");
   });
 });

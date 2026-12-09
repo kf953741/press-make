@@ -8,6 +8,8 @@
  * Main, Node CLI runners (`run-smoke.mjs`), and Vitest unit tests.
  */
 
+import net from "node:net";
+
 export type OsFileCacheState = "cold" | "warm" | "mixed" | "unknown";
 
 export type ClockworkJourneyPresetId = "puzzle-box" | "brass-clock";
@@ -41,10 +43,10 @@ export interface OutboundAuditSummary {
 }
 
 export interface ZeroCallAuditSummary {
-  readonly builds: number;
-  readonly agentCalls: number;
-  readonly remoteMediaCalls: number;
-  readonly modelCalls: number;
+  readonly builds: number | null;
+  readonly agentCalls: number | null;
+  readonly remoteMediaCalls: number | null;
+  readonly modelCalls: number | null;
   readonly passed: boolean;
 }
 
@@ -196,6 +198,7 @@ export const DEFAULT_NOVICE_JOURNEY_THRESHOLDS: NoviceJourneyThresholds = {
 
 export interface BaselineRegressionCheck {
   readonly metric: "startup_welcome_interactive_p95" | "create_first_frame_p95" | "create_first_input_p95";
+  readonly rendering: "hardware" | "software";
   readonly baselineP95Ms: number;
   readonly candidateP95Ms: number | null;
   readonly deltaMs: number | null;
@@ -241,6 +244,7 @@ export interface NoviceJourneyBenchmarkReport {
     readonly hardware: MetricDistribution;
     readonly software: MetricDistribution;
     readonly softwareSampleCount: number;
+    readonly unclassifiedSampleCount: number;
   };
   readonly createFlow: {
     readonly requestedSamples: number;
@@ -250,6 +254,7 @@ export interface NoviceJourneyBenchmarkReport {
     readonly hardware: CreateFlowDistributions;
     readonly software: CreateFlowDistributions;
     readonly softwareSampleCount: number;
+    readonly unclassifiedSampleCount: number;
   };
   readonly warmPointEdits: {
     readonly requestedSamples: number;
@@ -259,8 +264,10 @@ export interface NoviceJourneyBenchmarkReport {
     readonly hardware: MetricDistribution;
     readonly software: MetricDistribution;
     readonly softwareSampleCount: number;
+    readonly unclassifiedSampleCount: number;
   };
   readonly journeyVerifications: readonly JourneyPresetVerification[];
+  readonly journeyError?: string;
   readonly outboundAudit: OutboundAuditSummary;
   readonly zeroCallAudit: ZeroCallAuditSummary;
   readonly baselineComparison: readonly BaselineRegressionCheck[];
@@ -278,6 +285,7 @@ export interface BuildNoviceJourneyReportInput {
   readonly createSamples: readonly CreateFlowSampleRecord[];
   readonly warmEditSamples: readonly WarmEditSampleRecord[];
   readonly journeyVerifications: readonly JourneyPresetVerification[];
+  readonly journeyError?: string;
   readonly outboundAttempts: readonly OutboundRequestAttempt[];
   readonly zeroCallAudit: Omit<ZeroCallAuditSummary, "passed">;
   readonly baselineReport?: Pick<NoviceJourneyBenchmarkReport, "startup" | "createFlow"> | null;
@@ -289,9 +297,7 @@ const SOFTWARE_RENDERER_RE =
   /swiftshader|llvmpipe|software\s*rasterizer|microsoft\s*basic\s*render|warp|apple\s*software|mesa\s*offscreen|softpipe/i;
 
 const SOFTWARE_GPU_STATUS_RE =
-  /disabled_software|unavailable_software|unavailable_off|software_only/i;
-
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"]);
+  /^(?:disabled_software|unavailable_software|software_only)$/i;
 
 const LOCAL_SAFE_PROTOCOLS = new Set([
   "pressmake:",
@@ -299,12 +305,15 @@ const LOCAL_SAFE_PROTOCOLS = new Set([
   "blob:",
   "about:",
   "devtools:",
-  "file:",
   "chrome-extension:",
 ]);
 
 export function roundMs(value: number): number {
-  return Math.round(value * 100) / 100;
+  return Math.abs(value) < Number.MAX_SAFE_INTEGER ? Math.round(value * 100) / 100 : value;
+}
+
+function isLatency(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 /**
@@ -317,7 +326,7 @@ export function computePercentile(samplesMs: readonly number[], percentile: numb
     throw new RangeError(`Percentile must be in (0, 100], received ${String(percentile)}`);
   }
   const clean = samplesMs
-    .filter((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)
+    .filter(isLatency)
     .sort((a, b) => a - b);
   if (clean.length === 0) return null;
   const idx = Math.min(clean.length - 1, Math.max(0, Math.ceil((percentile / 100) * clean.length) - 1));
@@ -325,9 +334,7 @@ export function computePercentile(samplesMs: readonly number[], percentile: numb
 }
 
 export function summarizeLatencies(samplesMs: readonly number[]): MetricDistribution {
-  const clean = samplesMs
-    .filter((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)
-    .map(roundMs);
+  const clean = samplesMs.filter(isLatency);
   if (clean.length === 0) {
     return {
       count: 0,
@@ -340,15 +347,15 @@ export function summarizeLatencies(samplesMs: readonly number[]): MetricDistribu
     };
   }
   const sorted = [...clean].sort((a, b) => a - b);
-  const sum = sorted.reduce((acc, value) => acc + value, 0);
+  const mean = clean.reduce((mean, value, index) => mean + (value - mean) / (index + 1), 0);
   return {
     count: sorted.length,
-    minMs: sorted[0]!,
+    minMs: roundMs(sorted[0]!),
     p50Ms: computePercentile(sorted, 50),
     p95Ms: computePercentile(sorted, 95),
-    maxMs: sorted[sorted.length - 1]!,
-    meanMs: roundMs(sum / sorted.length),
-    samplesMs: clean,
+    maxMs: roundMs(sorted[sorted.length - 1]!),
+    meanMs: roundMs(mean),
+    samplesMs: clean.map(roundMs),
   };
 }
 
@@ -360,6 +367,15 @@ export function normalizeHostname(raw: string): string {
   return trimmed;
 }
 
+function isLoopbackHostname(raw: string): boolean {
+  const host = normalizeHostname(raw);
+  if (host === "localhost") return true;
+  if (net.isIPv4(host)) return host.startsWith("127.");
+  if (!net.isIPv6(host) || host.includes("%")) return false;
+  const canonical = new URL(`http://[${host}]/`).hostname;
+  return canonical === "[::1]" || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]+\]$/.test(canonical);
+}
+
 /**
  * Strictly classifies whether a URL or host string is loopback / local-only.
  * Rejects host spoofs such as `127.0.0.1.evil.test` or `localhost.evil.test`.
@@ -367,6 +383,7 @@ export function normalizeHostname(raw: string): string {
 export function isLoopbackHostOrUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
+  if (isLoopbackHostname(trimmed)) return true;
   if (trimmed.includes("://") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
     let parsed: URL;
     try {
@@ -377,6 +394,7 @@ export function isLoopbackHostOrUrl(raw: string): boolean {
     if (LOCAL_SAFE_PROTOCOLS.has(parsed.protocol)) {
       return true;
     }
+    if (parsed.protocol === "file:") return parsed.hostname === "";
     if (
       parsed.protocol !== "http:" &&
       parsed.protocol !== "https:" &&
@@ -385,11 +403,67 @@ export function isLoopbackHostOrUrl(raw: string): boolean {
     ) {
       return false;
     }
-    const host = normalizeHostname(parsed.hostname);
-    return LOOPBACK_HOSTS.has(host);
+    return isLoopbackHostname(parsed.hostname);
   }
-  const host = normalizeHostname(trimmed);
-  return LOOPBACK_HOSTS.has(host);
+  return false;
+}
+
+export function installNoviceNodeOfflineGuard(
+  onBlocked: (transport: "node_fetch" | "node_net", target: string) => void,
+): () => void {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (!isLoopbackHostOrUrl(url)) {
+      const target = URL.parse(url)?.origin ?? "invalid URL";
+      onBlocked("node_fetch", target);
+      throw new Error(`Offline novice journey blocked non-loopback fetch to ${target}`);
+    }
+    return originalFetch(input, init);
+  };
+
+  const originalConnect = net.Socket.prototype.connect;
+  const connect = originalConnect as (...args: unknown[]) => net.Socket;
+  net.Socket.prototype.connect = function (this: net.Socket, ...args: unknown[]): net.Socket {
+    const [first, second] = args;
+    // net.connect() passes a normalized [options, callback] tuple to Socket.connect().
+    const rawOptions = Array.isArray(first) ? first[0] : first;
+    const options: net.NetConnectOpts = rawOptions && typeof rawOptions === "object"
+      ? rawOptions
+      : typeof rawOptions === "string" && !(Number(rawOptions) >= 0)
+        ? { path: rawOptions }
+        : { port: rawOptions as number, ...(typeof second === "string" ? { host: second } : {}) };
+    const pipe = "path" in options ? options.path : undefined;
+    const host = "host" in options ? options.host : undefined;
+    const blocked = pipe
+      ? process.platform === "win32" && !/^\\\\[.?]\\pipe\\/i.test(pipe)
+      : host && !isLoopbackHostname(host);
+    if (blocked) {
+      const target = pipe ? "non-local named pipe" : host!;
+      onBlocked("node_net", target);
+      queueMicrotask(() => this.destroy(new Error(`Offline novice journey blocked non-loopback socket to ${target}`)));
+      return this;
+    }
+    if (!pipe && (!host || normalizeHostname(host) === "localhost")) {
+      // Resolve localhost without using the OS resolver or a caller-provided DNS callback.
+      const lookup: net.LookupFunction = (_hostname, lookupOptions, callback) => {
+        const addresses = [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ].filter(({ family }) => !lookupOptions.family || lookupOptions.family === family);
+        if (lookupOptions.all) callback(null, addresses);
+        else callback(null, addresses[0]!.address, addresses[0]!.family);
+      };
+      const callback = Array.isArray(first) ? first[1] : args.at(-1);
+      return connect.call(this, { ...options, host: "localhost", lookup }, callback);
+    }
+    return connect.apply(this, args);
+  };
+
+  return () => {
+    net.Socket.prototype.connect = originalConnect;
+    globalThis.fetch = originalFetch;
+  };
 }
 
 export function classifySoftwareRendering(input: {
@@ -398,11 +472,13 @@ export function classifySoftwareRendering(input: {
   readonly vendor?: string | null;
   readonly gpuFeatureStatus?: Readonly<Record<string, string>> | null;
 }): boolean {
-  if (input.backend && input.backend.toLowerCase() === "canvas2d") return true;
+  const backend = input.backend?.trim().toLowerCase();
+  if (backend === "canvas2d") return true;
   if (input.renderer && SOFTWARE_RENDERER_RE.test(input.renderer)) return true;
   if (input.vendor && SOFTWARE_RENDERER_RE.test(input.vendor)) return true;
   if (input.gpuFeatureStatus) {
-    for (const key of ["webgl", "webgl2", "gpu_compositing", "2d_canvas"]) {
+    const featureKeys = backend === "webgl" || backend === "webgl2" ? [backend] : ["webgl", "webgl2", "gpu_compositing"];
+    for (const key of featureKeys) {
       const value = input.gpuFeatureStatus[key];
       if (typeof value === "string" && SOFTWARE_GPU_STATUS_RE.test(value)) {
         return true;
@@ -458,10 +534,12 @@ export function summarizeOutboundAudit(
 export function summarizeZeroCallAudit(
   counts: Omit<ZeroCallAuditSummary, "passed">,
 ): ZeroCallAuditSummary {
-  const builds = Math.max(0, Math.trunc(counts.builds));
-  const agentCalls = Math.max(0, Math.trunc(counts.agentCalls));
-  const remoteMediaCalls = Math.max(0, Math.trunc(counts.remoteMediaCalls));
-  const modelCalls = Math.max(0, Math.trunc(counts.modelCalls));
+  const validCount = (value: number | null): number | null =>
+    value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const builds = validCount(counts.builds);
+  const agentCalls = validCount(counts.agentCalls);
+  const remoteMediaCalls = validCount(counts.remoteMediaCalls);
+  const modelCalls = validCount(counts.modelCalls);
   return {
     builds,
     agentCalls,
@@ -476,7 +554,10 @@ export function computeRegressionAllowanceMs(
   regressionPct: number,
   floorMs: number,
 ): number {
-  return roundMs(baselineP95Ms + Math.max(baselineP95Ms * regressionPct, floorMs));
+  if (![baselineP95Ms, regressionPct, floorMs].every(isLatency)) {
+    throw new RangeError("Regression baseline, percentage and floor must be finite and non-negative");
+  }
+  return roundMs(Math.min(Number.MAX_VALUE, baselineP95Ms + Math.max(baselineP95Ms * regressionPct, floorMs)));
 }
 
 export function evaluateRegressionCheck(
@@ -485,11 +566,13 @@ export function evaluateRegressionCheck(
   baselineP95Ms: number,
   regressionPct: number,
   floorMs: number,
+  rendering: BaselineRegressionCheck["rendering"] = "hardware",
 ): BaselineRegressionCheck {
   const allowedMaxP95Ms = computeRegressionAllowanceMs(baselineP95Ms, regressionPct, floorMs);
-  if (candidateP95Ms === null || !Number.isFinite(candidateP95Ms)) {
+  if (!isLatency(candidateP95Ms)) {
     return {
       metric,
+      rendering,
       baselineP95Ms: roundMs(baselineP95Ms),
       candidateP95Ms: null,
       deltaMs: null,
@@ -500,6 +583,7 @@ export function evaluateRegressionCheck(
   const roundedCandidate = roundMs(candidateP95Ms);
   return {
     metric,
+    rendering,
     baselineP95Ms: roundMs(baselineP95Ms),
     candidateP95Ms: roundedCandidate,
     deltaMs: roundMs(roundedCandidate - baselineP95Ms),
@@ -528,11 +612,14 @@ function summarizeCreateFlowDistributions(
   };
 }
 
-function isSoftwareSample(
+function sampleRendering(
   sampleBackend: RenderBackendInfo | undefined,
   fallbackBackend: RenderBackendInfo,
-): boolean {
-  return (sampleBackend ?? fallbackBackend).softwareRendering;
+): "hardware" | "software" | "unclassified" {
+  const backend = sampleBackend ?? fallbackBackend;
+  if (backend.softwareRendering) return "software";
+  if (backend.renderer && (backend.backend === "webgl" || backend.backend === "webgl2")) return "hardware";
+  return "unclassified";
 }
 
 export function buildNoviceJourneyReport(
@@ -543,21 +630,29 @@ export function buildNoviceJourneyReport(
     ...(input.thresholds ?? {}),
   };
   const enforcePerf = input.enforcePerformanceThresholds ?? true;
+  if (!Object.values(thresholds).every(isLatency) || !Number.isSafeInteger(thresholds.minWarmEditSamples)) {
+    throw new RangeError("Novice thresholds must be finite and non-negative with an integer sample minimum");
+  }
 
-  const startupOk = input.startupSamples.filter((s) => s.ok && s.processStartToWelcomeInteractiveMs !== null);
-  const startupFailed = input.startupSamples.filter((s) => !s.ok || s.processStartToWelcomeInteractiveMs === null);
-  const startupHardware = startupOk.filter((s) => !isSoftwareSample(s.renderBackend, input.renderBackend));
-  const startupSoftware = startupOk.filter((s) => isSoftwareSample(s.renderBackend, input.renderBackend));
+  const validStartup = (s: StartupSampleRecord) => s.ok && isLatency(s.processStartToWelcomeInteractiveMs);
+  const startupOk = input.startupSamples.filter(validStartup);
+  const startupFailed = input.startupSamples.filter((s) => !validStartup(s));
+  const startupHardware = startupOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
+  const startupSoftware = startupOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
 
-  const createOk = input.createSamples.filter((s) => s.ok);
-  const createFailed = input.createSamples.filter((s) => !s.ok);
-  const createHardware = createOk.filter((s) => !isSoftwareSample(s.renderBackend, input.renderBackend));
-  const createSoftware = createOk.filter((s) => isSoftwareSample(s.renderBackend, input.renderBackend));
+  const validCreate = (s: CreateFlowSampleRecord) => s.ok && [
+    s.submitToPlanningMs, s.submitToHostSealedV1Ms, s.submitToFirstFrameMs, s.submitToFirstEffectiveInputMs,
+  ].every(isLatency);
+  const createOk = input.createSamples.filter(validCreate);
+  const createFailed = input.createSamples.filter((s) => !validCreate(s));
+  const createHardware = createOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
+  const createSoftware = createOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
 
-  const warmOk = input.warmEditSamples.filter((s) => s.ok && s.submitToHostAckMs !== null);
-  const warmFailed = input.warmEditSamples.filter((s) => !s.ok || s.submitToHostAckMs === null);
-  const warmHardware = warmOk.filter((s) => !isSoftwareSample(s.renderBackend, input.renderBackend));
-  const warmSoftware = warmOk.filter((s) => isSoftwareSample(s.renderBackend, input.renderBackend));
+  const validWarmEdit = (s: WarmEditSampleRecord) => s.ok && isLatency(s.submitToHostAckMs);
+  const warmOk = input.warmEditSamples.filter(validWarmEdit);
+  const warmFailed = input.warmEditSamples.filter((s) => !validWarmEdit(s));
+  const warmHardware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
+  const warmSoftware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
 
   const allOutboundAttempts: OutboundRequestAttempt[] = [
     ...input.outboundAttempts,
@@ -586,49 +681,34 @@ export function buildNoviceJourneyReport(
     warmSoftware.length > 0;
 
   const failureDetails: string[] = [
-    ...startupFailed.map((s) => `startup#${s.sampleIndex}: ${s.error ?? "missing metric"}`),
-    ...createFailed.map((s) => `create#${s.sampleIndex}(${s.presetId}): ${s.error ?? "failed"}`),
-    ...warmFailed.map((s) => `warmEdit#${s.sampleIndex}: ${s.error ?? "failed"}`),
+    ...startupFailed.map((s) => `startup#${s.sampleIndex}: ${s.error ?? "invalid or missing timing"}`),
+    ...createFailed.map((s) => `create#${s.sampleIndex}(${s.presetId}): ${s.error ?? "invalid or missing timing"}`),
+    ...warmFailed.map((s) => `warmEdit#${s.sampleIndex}: ${s.error ?? "invalid or missing timing"}`),
   ];
 
   const baselineComparison: BaselineRegressionCheck[] = [];
   const baseline = input.baselineReport;
   if (baseline) {
-    const baseStartupP95 = baseline.startup.processStartToWelcomeInteractive.p95Ms;
-    if (baseStartupP95 !== null) {
-      baselineComparison.push(
-        evaluateRegressionCheck(
-          "startup_welcome_interactive_p95",
-          startupDist.p95Ms,
-          baseStartupP95,
-          thresholds.startupRegressionPct,
-          thresholds.startupRegressionFloorMs,
-        ),
-      );
-    }
-    const baseFirstFrameP95 = baseline.createFlow.all.submitToFirstFrame.p95Ms;
-    if (baseFirstFrameP95 !== null) {
-      baselineComparison.push(
-        evaluateRegressionCheck(
-          "create_first_frame_p95",
-          createAllDist.submitToFirstFrame.p95Ms,
-          baseFirstFrameP95,
-          thresholds.firstFrameRegressionPct,
-          thresholds.firstFrameRegressionFloorMs,
-        ),
-      );
-    }
-    const baseFirstInputP95 = baseline.createFlow.all.submitToFirstEffectiveInput.p95Ms;
-    if (baseFirstInputP95 !== null) {
-      baselineComparison.push(
-        evaluateRegressionCheck(
-          "create_first_input_p95",
-          createAllDist.submitToFirstEffectiveInput.p95Ms,
-          baseFirstInputP95,
-          thresholds.firstInputRegressionPct,
-          thresholds.firstInputRegressionFloorMs,
-        ),
-      );
+    for (const rendering of ["hardware", "software"] as const) {
+      const startup = rendering === "hardware" ? startupHwDist : startupSwDist;
+      const create = rendering === "hardware" ? createHwDist : createSwDist;
+      const compare = (
+        metric: BaselineRegressionCheck["metric"],
+        candidate: MetricDistribution,
+        baselineDist: MetricDistribution | undefined,
+        pct: number,
+        floor: number,
+      ) => {
+        if (baselineDist?.p95Ms === null) return;
+        if (!isLatency(baselineDist?.p95Ms)) throw new Error(`Invalid ${rendering} baseline for ${metric}`);
+        baselineComparison.push(evaluateRegressionCheck(metric, candidate.p95Ms, baselineDist.p95Ms, pct, floor, rendering));
+      };
+      compare("startup_welcome_interactive_p95", startup, baseline.startup?.[rendering],
+        thresholds.startupRegressionPct, thresholds.startupRegressionFloorMs);
+      compare("create_first_frame_p95", create.submitToFirstFrame, baseline.createFlow?.[rendering]?.submitToFirstFrame,
+        thresholds.firstFrameRegressionPct, thresholds.firstFrameRegressionFloorMs);
+      compare("create_first_input_p95", create.submitToFirstEffectiveInput, baseline.createFlow?.[rendering]?.submitToFirstEffectiveInput,
+        thresholds.firstInputRegressionPct, thresholds.firstInputRegressionFloorMs);
     }
   }
 
@@ -637,9 +717,10 @@ export function buildNoviceJourneyReport(
   // 1. Both Clockwork presets end-to-end journey verification
   const presetsCovered = new Set(input.journeyVerifications.map((j) => j.presetId));
   const allJourneysPassed =
+    !input.journeyError &&
     presetsCovered.has("puzzle-box") &&
     presetsCovered.has("brass-clock") &&
-    input.journeyVerifications.every((j) => j.passed);
+    input.journeyVerifications.every((j) => j.passed && j.reopenVerification?.relaunchedProcess);
   gates.push({
     id: "e2e_clockwork_presets",
     label: "E2E Novice Journey (puzzle-box + brass-clock + reopen)",
@@ -648,7 +729,7 @@ export function buildNoviceJourneyReport(
     threshold: "Both puzzle-box and brass-clock journeys passed",
     detail: allJourneysPassed
       ? "Welcome -> sealed v1 -> play -> point-to-edit -> undo/redo -> restart -> quit/reopen verified for both presets"
-      : input.journeyVerifications
+      : input.journeyError || input.journeyVerifications
           .flatMap((j) => j.failures.map((f) => `${j.presetId}: ${f}`))
           .join("; ") || "Missing required preset verification",
   });
@@ -685,7 +766,7 @@ export function buildNoviceJourneyReport(
     threshold: "0 / 0 / 0 / 0",
     detail: zeroCallAudit.passed
       ? "Strictly zero builds, coding agent turns, remote media fetches, or LLM calls during local point-edits"
-      : "Unexpected build, agent, remote media, or model call occurred during local point-edit path",
+      : "Missing, invalid, or non-zero local edit call counts",
   });
 
   // 5. Planning latency p95 <= 25ms
@@ -706,16 +787,7 @@ export function buildNoviceJourneyReport(
   const warmP95 = warmDist.p95Ms;
   const warmCountOk = warmDist.count >= thresholds.minWarmEditSamples;
   const warmLatencyOk = warmP95 !== null && warmP95 <= thresholds.warmEditP95MaxMs;
-  const warmGateStatus: "pass" | "fail" | "warn" =
-    warmCountOk && warmLatencyOk
-      ? "pass"
-      : !warmCountOk
-        ? "fail"
-        : softwareRenderingDetected && !enforcePerf
-          ? "warn"
-          : enforcePerf
-            ? "fail"
-            : "warn";
+  const warmGateStatus = warmCountOk && warmLatencyOk ? "pass" : !warmCountOk || enforcePerf ? "fail" : "warn";
   gates.push({
     id: "warm_point_edit_ack_p95",
     label: `Warm 2nd-Sentence Point-to-Edit Submit -> Host ACK p95 (>= ${thresholds.minWarmEditSamples} runs)`,
@@ -728,14 +800,25 @@ export function buildNoviceJourneyReport(
   });
 
   // 7. Optional baseline regression gates
+  if (baseline && baselineComparison.length === 0) {
+    gates.push({
+      id: "baseline_regression_data",
+      label: "Baseline Regression Data",
+      status: "fail",
+      actual: "No classified baseline timings",
+      threshold: "At least one hardware or software baseline metric",
+      detail: "The supplied baseline has no rendering-classified samples for regression comparison",
+    });
+  }
   for (const check of baselineComparison) {
     gates.push({
-      id: `regression_${check.metric}`,
-      label: `Baseline Regression Gate (${check.metric})`,
+      id: `regression_${check.metric}${check.rendering === "software" ? "_software" : ""}`,
+      label: `Baseline Regression Gate (${check.metric}, ${check.rendering})`,
       status: check.passed ? "pass" : "fail",
       actual: check.candidateP95Ms !== null ? `${check.candidateP95Ms} ms (delta ${check.deltaMs! >= 0 ? "+" : ""}${check.deltaMs} ms)` : "n/a",
       threshold: `<= ${check.allowedMaxP95Ms} ms (baseline ${check.baselineP95Ms} ms)`,
-      detail: check.passed ? "Within allowed regression budget" : "Exceeded allowed regression budget vs baseline",
+      detail: check.passed ? "Within allowed regression budget" : check.candidateP95Ms === null
+        ? `No comparable ${check.rendering} sample` : "Exceeded allowed regression budget vs baseline",
     });
   }
 
@@ -775,6 +858,7 @@ export function buildNoviceJourneyReport(
       hardware: startupHwDist,
       software: startupSwDist,
       softwareSampleCount: startupSoftware.length,
+      unclassifiedSampleCount: startupOk.length - startupHardware.length - startupSoftware.length,
     },
     createFlow: {
       requestedSamples: input.createSamples.length,
@@ -784,6 +868,7 @@ export function buildNoviceJourneyReport(
       hardware: createHwDist,
       software: createSwDist,
       softwareSampleCount: createSoftware.length,
+      unclassifiedSampleCount: createOk.length - createHardware.length - createSoftware.length,
     },
     warmPointEdits: {
       requestedSamples: input.warmEditSamples.length,
@@ -793,8 +878,10 @@ export function buildNoviceJourneyReport(
       hardware: warmHwDist,
       software: warmSwDist,
       softwareSampleCount: warmSoftware.length,
+      unclassifiedSampleCount: warmOk.length - warmHardware.length - warmSoftware.length,
     },
     journeyVerifications: input.journeyVerifications,
+    ...(input.journeyError ? { journeyError: input.journeyError } : {}),
     outboundAudit,
     zeroCallAudit,
     baselineComparison,
@@ -806,6 +893,11 @@ export function buildNoviceJourneyReport(
 
 function fmtMs(value: number | null): string {
   return value === null ? "—" : `${value.toFixed(2)} ms`;
+}
+
+function markdownText(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/[\\`*_[\]|~]/g, "\\$&").replace(/[\r\n]+/g, " ");
 }
 
 function distRow(label: string, dist: MetricDistribution): string {
@@ -821,22 +913,32 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
   lines.push(`- **Mode**: \`${report.environment.mode}\` (${report.environment.platform}/${report.environment.arch})`);
   lines.push(`- **Electron / Node**: Electron ${report.environment.electronVersion} / Node ${report.environment.nodeVersion}`);
   if (report.environment.appVersion) lines.push(`- **App Version**: ${report.environment.appVersion}`);
-  if (report.environment.executablePath) lines.push(`- **Executable**: \`${report.environment.executablePath}\``);
+  if (report.environment.executablePath) lines.push(`- **Executable**: ${markdownText(report.environment.executablePath)}`);
   if (report.environment.cpuModel) {
-    lines.push(`- **CPU**: ${report.environment.cpuModel} (${report.environment.cpuCount ?? "?"} cores)`);
+    lines.push(`- **CPU**: ${markdownText(report.environment.cpuModel)} (${report.environment.cpuCount ?? "?"} cores)`);
   }
   lines.push(`- **OS File Cache State**: \`${report.osFileCacheState}\``);
   lines.push(
-    `- **Rendering Backend**: \`${report.renderBackend.backend}\` — ${report.renderBackend.renderer ?? "unknown"}` +
-      (report.softwareRenderingDetected ? " **[SOFTWARE RENDERING DETECTED — SEGREGATED]**" : " (hardware)"),
+    `- **Rendering Backend**: ${markdownText(report.renderBackend.backend)} — ${markdownText(report.renderBackend.renderer ?? "unknown")}` +
+      (report.softwareRenderingDetected ? " **[SOFTWARE RENDERING DETECTED — SEGREGATED]**" : ""),
   );
   lines.push(
     `- **Failed Samples**: ${report.failedSamples.total} (startup=${report.failedSamples.startup}, create=${report.failedSamples.createFlow}, warmEdits=${report.failedSamples.warmPointEdits})`,
   );
   lines.push("");
 
+  if (report.failedSamples.details.length > 0) {
+    for (const detail of report.failedSamples.details) lines.push(`- ${markdownText(detail)}`);
+    lines.push("");
+  }
+
   if (report.softwareRenderingDetected) {
     lines.push("> **WARNING**: Software rendering was detected in one or more samples. Software-rendered metrics are listed separately below and must not be compared directly against hardware GPU baselines.");
+    lines.push("");
+  }
+  const { startup, createFlow, warmPointEdits } = report;
+  if (startup.unclassifiedSampleCount || createFlow.unclassifiedSampleCount || warmPointEdits.unclassifiedSampleCount) {
+    lines.push(`Rendering unclassified for ${startup.unclassifiedSampleCount} startup, ${createFlow.unclassifiedSampleCount} create, and ${warmPointEdits.unclassifiedSampleCount} warm edit samples.`);
     lines.push("");
   }
 
@@ -874,20 +976,24 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
   if (report.baselineComparison.length > 0) {
     lines.push("## Baseline Regression Comparison");
     lines.push("");
-    lines.push("| Metric | Baseline p95 | Candidate p95 | Delta | Allowed Max p95 | Verdict |");
-    lines.push("| --- | ---: | ---: | ---: | ---: | --- |");
+    lines.push("| Metric | Rendering | Baseline p95 | Candidate p95 | Delta | Allowed Max p95 | Verdict |");
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- |");
     for (const c of report.baselineComparison) {
       const delta = c.deltaMs === null ? "—" : `${c.deltaMs >= 0 ? "+" : ""}${c.deltaMs.toFixed(2)} ms`;
-      lines.push(`| ${c.metric} | ${fmtMs(c.baselineP95Ms)} | ${fmtMs(c.candidateP95Ms)} | ${delta} | ${fmtMs(c.allowedMaxP95Ms)} | ${c.passed ? "PASS" : "FAIL"} |`);
+      lines.push(`| ${c.metric} | ${c.rendering} | ${fmtMs(c.baselineP95Ms)} | ${fmtMs(c.candidateP95Ms)} | ${delta} | ${fmtMs(c.allowedMaxP95Ms)} | ${c.passed ? "PASS" : "FAIL"} |`);
     }
     lines.push("");
   }
 
   lines.push("## End-to-End Clockwork Journey Verification");
   lines.push("");
+  if (report.journeyError) {
+    lines.push(`- ${markdownText(report.journeyError)}`);
+    lines.push("");
+  }
   for (const j of report.journeyVerifications) {
     lines.push(`### Preset \`${j.presetId}\` — ${j.passed ? "PASS" : "FAIL"}`);
-    lines.push(`- Prompt: \`${j.prompt}\``);
+    lines.push(`- Prompt: ${markdownText(j.prompt)}`);
     lines.push(`- Sealed v1: rev=${j.v1Revision}, ledgerCount=${j.ledgerRevisionCount}, seed=${j.seed}, scene=\`${j.sceneId}\`, bridge=\`${j.bridgeMode}\`, frameReady=${j.frameReady}, dualViewportMandatoryGates=${j.dualViewportMandatoryGatesPassed}`);
     lines.push(`- Digest: \`${j.v1ArtifactDigestHex}\``);
     lines.push(`- Playtest: start=${j.playStartVerified}, gearInput=${j.gearInputChangedState}, undo=${j.undoVerified}, redo=${j.redoVerified}, inGameRestart=${j.inGameRestartVerified}`);
@@ -898,7 +1004,7 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
       lines.push("| Point-Edit | Prompt | Target | Observed | Host ACK | Pixel Delta | Sibling Untouched | Feedback | Latency |");
       lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | ---: |");
       for (const e of j.pointEdits) {
-        lines.push(`| ${e.kind} | ${e.prompt} | \`${e.targetEntityId}\` | \`${String(e.observedValue)}\` | ${e.hostAckConfirmed ? "YES" : "NO"} | ${e.pixelDeltaVerified ? "YES" : "NO"} | ${e.siblingUntouched ? "YES" : "NO"} | ${e.visibleFeedbackVerified ? "YES" : "NO"} | ${fmtMs(e.latencyMs)} |`);
+        lines.push(`| ${e.kind} | ${markdownText(e.prompt)} | ${markdownText(e.targetEntityId)} | ${markdownText(String(e.observedValue))} | ${e.hostAckConfirmed ? "YES" : "NO"} | ${e.pixelDeltaVerified ? "YES" : "NO"} | ${e.siblingUntouched ? "YES" : "NO"} | ${e.visibleFeedbackVerified ? "YES" : "NO"} | ${fmtMs(e.latencyMs)} |`);
       }
     }
     if (j.reopenVerification) {
@@ -907,7 +1013,7 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
       lines.push(`- Reopen After Full Process Quit: recentProjects=${r.reopenedFromRecentProjects}, newSession=${r.newSessionIdConfirmed}, sameV1Digest=${r.sameV1Digest}, ledgerCount=${r.ledgerRevisionCount}, draftReplayedAllAcked=${r.draftReplayedAllAcked} (rev ${r.activeRuntimeRevision}/${r.documentRevision}), editedPropsPreserved=${r.editedPropsPreserved}, pixelsVerified=${r.renderedPixelsVerified}, playable=${r.stillPlayableAfterReopen}`);
     }
     if (j.failures.length > 0) {
-      lines.push(`- Failures: ${j.failures.join("; ")}`);
+      lines.push(`- Failures: ${markdownText(j.failures.join(" / "))}`);
     }
     lines.push("");
   }
@@ -922,10 +1028,10 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
 
   lines.push("## Gate Summary");
   lines.push("");
-  lines.push("| Gate | Status | Actual | Threshold |");
-  lines.push("| --- | --- | --- | --- |");
+  lines.push("| Gate | Status | Actual | Threshold | Detail |");
+  lines.push("| --- | --- | --- | --- | --- |");
   for (const g of report.gates) {
-    lines.push(`| ${g.label} | **${g.status.toUpperCase()}** | ${g.actual} | ${g.threshold} |`);
+    lines.push(`| ${markdownText(g.label)} | **${g.status.toUpperCase()}** | ${markdownText(g.actual)} | ${markdownText(g.threshold)} | ${markdownText(g.detail)} |`);
   }
   lines.push("");
   return `${lines.join("\n")}\n`;
