@@ -100,9 +100,12 @@ class MockElement {
   remove(): void {
     this.parentNode?.removeChild(this);
   }
+  focusCount = 0;
   addEventListener(): void {}
   removeEventListener(): void {}
-  focus(): void {}
+  focus(): void {
+    this.focusCount += 1;
+  }
   querySelector(selector: string): MockElement | null {
     const all = this.querySelectorAll(selector);
     return all[0] ?? null;
@@ -323,5 +326,54 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
     expect(mounted.button?.layer.style.pointerEvents).toBe("none");
     expect(mounted.button?.layer.getAttribute("data-pm-ornament-safe-contrast")).toBe("true");
     mounted.dispose();
+  });
+
+  it("skips unactivated focus() calls inside framed documents and restores focus once activated or focused", () => {
+    const doc = new MockDocument() as MockDocument & { hasFocus?: () => boolean };
+    const topWindow = {};
+    let isActive = false;
+    let docFocused = false;
+    doc.hasFocus = () => docFocused;
+    Object.assign(doc.defaultView, {
+      top: topWindow,
+      navigator: {
+        userActivation: {
+          get isActive() {
+            return isActive;
+          },
+        },
+      },
+    });
+    const host = doc.createElement("div");
+    doc.body.appendChild(host);
+    const surface = mountUniversalUiSurface({
+      container: host as unknown as HTMLElement,
+      title: "Focus Policy Test",
+    });
+
+    const buttons = (surface.root as unknown as MockElement).querySelectorAll("button");
+    const replayBtn = buttons.find((b) => b.id === "btn-restart")!;
+    const startBtn = buttons.find((b) => b.id === "btn-start")!;
+    expect(replayBtn).toBeDefined();
+    expect(startBtn).toBeDefined();
+
+    // Framed + unactivated + unfocused: phase transition must not trigger focus-without-user-activation
+    surface.update({ phase: "failed" });
+    expect(replayBtn.focusCount).toBe(0);
+    surface.update({ phase: "menu" });
+    expect(startBtn.focusCount).toBe(0);
+
+    // Once user activation is active, focusing is allowed
+    isActive = true;
+    surface.update({ phase: "cleared" });
+    expect(replayBtn.focusCount).toBe(1);
+
+    // Once activation expires but the iframe already holds document focus, focusing remains allowed
+    isActive = false;
+    docFocused = true;
+    surface.update({ phase: "menu" });
+    expect(startBtn.focusCount).toBe(1);
+
+    surface.unmount();
   });
 });

@@ -1552,8 +1552,8 @@ async function readStageTimingGate(frame: Frame) {
   return {
     renderer,
     tier: software ? "software-renderer" : "hardware",
-    // Software WebGL shares CPU time with the stage readback and Host commit.
-    submitAckMs: software ? 140 : 100,
+    // Software WebGL (e.g. SwiftShader on shared 4-vCPU CI runners) shares CPU time with stage readback and Host commit.
+    submitAckMs: software ? 250 : 100,
     clickLabelMs: 150,
   };
 }

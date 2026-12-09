@@ -933,6 +933,26 @@ export function mountUniversalUiSurface(
     }
   };
 
+  const win = doc.defaultView;
+  const canFocusWithoutPolicyViolation = (): boolean => {
+    if (!win) return true;
+    let isFramed = false;
+    try {
+      isFramed = Boolean(win.top && win.top !== win);
+    } catch {
+      isFramed = true;
+    }
+    if (!isFramed) return true;
+    if (typeof doc.hasFocus === "function" && doc.hasFocus()) return true;
+    const activation = (win.navigator as (Navigator & { userActivation?: { isActive?: boolean } }) | undefined)?.userActivation;
+    return activation?.isActive === true;
+  };
+  const focusIfAllowed = (el: HTMLElement | null | undefined, focusOpts?: FocusOptions): void => {
+    if (!el || typeof el.focus !== "function" || !canFocusWithoutPolicyViolation()) return;
+    if (focusOpts) el.focus(focusOpts);
+    else el.focus();
+  };
+
   // Keyboard Escape toggle & focus restoration for Pause
   const onKeyDown = (ev: Event) => {
     const keyEv = ev as KeyboardEvent;
@@ -945,7 +965,7 @@ export function mountUniversalUiSurface(
       const focus = doc.activeElement;
       if (first && last && (!modal.contains(focus) || (keyEv.shiftKey ? focus === first : focus === last))) {
         keyEv.preventDefault();
-        (keyEv.shiftKey ? last : first).focus();
+        focusIfAllowed(keyEv.shiftKey ? last : first);
       }
       return;
     }
@@ -958,7 +978,6 @@ export function mountUniversalUiSurface(
       options.onResume?.();
     }
   };
-  const win = doc.defaultView;
   win?.addEventListener?.("keydown", onKeyDown);
   cleanups.push(() => win?.removeEventListener?.("keydown", onKeyDown));
 
@@ -997,18 +1016,20 @@ export function mountUniversalUiSurface(
 
       if (model.phase === "paused" && prevPhase !== "paused") {
         lastFocusBeforePause ??= (doc.activeElement as HTMLElement | null);
-        resumeBtn.focus?.();
+        focusIfAllowed(resumeBtn);
       } else if (model.phase === "playing" && prevPhase === "paused") {
         const previous = lastFocusBeforePause;
-        (previous?.isConnected && previous !== doc.body && !previous.closest("[hidden]") ? previous : pauseBtn).focus();
+        focusIfAllowed(
+          previous?.isConnected && previous !== doc.body && !previous.closest("[hidden]") ? previous : pauseBtn,
+        );
         lastFocusBeforePause = null;
       } else if (model.phase === "playing" && prevPhase !== "playing") {
-        if (root.contains(doc.activeElement)) root.focus({ preventScroll: true });
+        if (root.contains(doc.activeElement)) focusIfAllowed(root, { preventScroll: true });
         options.firstActionHint?.show();
       } else if (model.phase === "menu" && prevPhase !== "menu") {
-        startBtn.focus({ preventScroll: true });
+        focusIfAllowed(startBtn, { preventScroll: true });
       } else if (!outcomeModal.hidden && prevPhase !== model.phase) {
-        replayBtn.focus({ preventScroll: true });
+        focusIfAllowed(replayBtn, { preventScroll: true });
       }
 
       if (model.fighters) {

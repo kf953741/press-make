@@ -109,6 +109,69 @@ const GAME_SDK_IMPORTS = new Set([
 const ENGINE_RUNTIME_IMPORTS = new Set(["@pressmake/engine-phaser-2d/combat-feel"]);
 const COMBAT_FEEL_DIST_REL = path.join("dist", "combat-feel-2d.js");
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
+const PHASER_SHIM_NAMESPACE = "pressmake-phaser-shim";
+const PHASER_RAW_IMPORT = "__pressmake_raw_phaser__";
+const PHASER_SAFE_FOCUS_SHIM_SOURCE = `const Phaser = require("${PHASER_RAW_IMPORT}");
+const gameProto = Phaser && Phaser.Game && Phaser.Game.prototype;
+const origBoot = gameProto && gameProto.boot;
+if (typeof origBoot === "function" && !origBoot.__pmSafeFocusGuarded) {
+  const safeBoot = function pressmakeSafeBoot() {
+    const win = typeof window !== "undefined" ? window : undefined;
+    let isFramed = false;
+    if (win) {
+      try {
+        isFramed = Boolean(win.top && win.top !== win);
+      } catch {
+        isFramed = true;
+      }
+    }
+    const wantAutoFocus = Boolean(this && this.config && this.config.autoFocus === true);
+    if (isFramed && wantAutoFocus) {
+      // Suppress Phaser's unguarded boot-time VisibilityHandler, MouseManager, and
+      // TouchManager window.focus() calls so sandboxed/cross-origin iframes never emit
+      // \`Permissions policy violation: focus-without-user-activation\`.
+      this.config.autoFocus = false;
+    }
+    const result = origBoot.apply(this, arguments);
+    if (
+      isFramed &&
+      wantAutoFocus &&
+      this &&
+      this.canvas &&
+      typeof this.canvas.addEventListener === "function" &&
+      win &&
+      typeof win.focus === "function"
+    ) {
+      const canvas = this.canvas;
+      const tryUserActivatedFocus = () => {
+        if (
+          typeof document !== "undefined" &&
+          typeof document.hasFocus === "function" &&
+          document.hasFocus()
+        ) {
+          return;
+        }
+        const activation = typeof navigator !== "undefined" ? navigator.userActivation : undefined;
+        if (activation && activation.isActive === true) {
+          win.focus();
+        }
+      };
+      canvas.addEventListener("mousedown", tryUserActivatedFocus, { capture: true, passive: true });
+      canvas.addEventListener("touchend", tryUserActivatedFocus, { capture: true, passive: true });
+      if (this.events && typeof this.events.once === "function") {
+        this.events.once("destroy", () => {
+          canvas.removeEventListener("mousedown", tryUserActivatedFocus, { capture: true });
+          canvas.removeEventListener("touchend", tryUserActivatedFocus, { capture: true });
+        });
+      }
+    }
+    return result;
+  };
+  safeBoot.__pmSafeFocusGuarded = true;
+  gameProto.boot = safeBoot;
+}
+module.exports = Phaser;
+`;
 const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
   "index.html",
@@ -141,6 +204,13 @@ function createConstrainedResolverPlugin(
       build.onResolve({ filter: /.*/ }, async (args) => {
         if ((args.pluginData as { __pmInternalResolve?: boolean } | undefined)?.__pmInternalResolve) {
           return null;
+        }
+        if (args.namespace === PHASER_SHIM_NAMESPACE && args.path === PHASER_RAW_IMPORT) {
+          const rawTarget = (args.pluginData as { __pmRawPhaserTarget?: unknown } | undefined)?.__pmRawPhaserTarget;
+          if (typeof rawTarget !== "string" || !isInsideDir(rawTarget, canonicalPhaserRoot)) {
+            return { errors: [{ text: "Invalid raw Phaser shim target" }] };
+          }
+          return { path: rawTarget };
         }
         if (args.kind === "entry-point") {
           const resolved = await verifyInsideRootNoSymlink(args.path, canonicalSourceRoot);
@@ -250,8 +320,21 @@ function createConstrainedResolverPlugin(
             errors: [{ text: `Whitelisted package resolved outside engine runtime: ${args.path}` }],
           };
         }
+        if (args.path === "phaser") {
+          return {
+            path: "phaser",
+            namespace: PHASER_SHIM_NAMESPACE,
+            pluginData: { __pmRawPhaserTarget: realTarget },
+          };
+        }
         return { path: realTarget };
       });
+
+      build.onLoad({ filter: /^phaser$/, namespace: PHASER_SHIM_NAMESPACE }, (args) => ({
+        contents: PHASER_SAFE_FOCUS_SHIM_SOURCE,
+        loader: "js",
+        pluginData: args.pluginData,
+      }));
 
       if (immutableSourceFiles) {
         build.onLoad({ filter: /.*/, namespace: "pressmake-immutable-src" }, async (args) => {
@@ -589,7 +672,9 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     const bundleDurationMs = Math.round(performance.now() - bundleStartedAt);
     if (result.metafile) {
       const externalInputs = Object.keys(result.metafile.inputs).filter(
-        (inputKey) => !inputKey.startsWith("pressmake-immutable-src:"),
+        (inputKey) =>
+          !inputKey.startsWith("pressmake-immutable-src:") &&
+          inputKey !== `${PHASER_SHIM_NAMESPACE}:phaser`,
       );
       await runBoundedParallel(
         externalInputs,

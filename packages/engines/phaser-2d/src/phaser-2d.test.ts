@@ -686,4 +686,27 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       expect(sim.state).toEqual(headless.state);
     }
   });
+
+  it("bundles the framed Phaser safe-focus shim deterministically and still blocks internal raw shim imports", async () => {
+    const adapter = new Phaser2DEngineAdapter();
+    const workspaceDir = path.join(tmpRoot, "gate-rush-work");
+    const out1 = path.join(tmpRoot, "gate-rush-out-1");
+    const out2 = path.join(tmpRoot, "gate-rush-out-2");
+
+    await adapter.scaffold(workspaceDir, "gate-rush", "Gate Rush Focus Test");
+    const built1 = await adapter.build(workspaceDir, out1, { timeoutMs: 30_000 });
+    const built2 = await adapter.build(workspaceDir, out2, { timeoutMs: 30_000 });
+    expect(built2.artifactDigestHex).toBe(built1.artifactDigestHex);
+
+    const bundledJs = await readFile(path.join(out1, "assets/main.js"), "utf8");
+    expect(bundledJs).toContain("__pmSafeFocusGuarded");
+
+    // User code MUST NOT be able to import the internal raw Phaser specifier directly.
+    const mainPath = path.join(workspaceDir, "src/main.ts");
+    const origMain = await readFile(mainPath, "utf8");
+    await writeFile(mainPath, `import raw from "__pressmake_raw_phaser__";\nvoid raw;\n${origMain}`, "utf8");
+    const badVal = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
+    expect(badVal.ok).toBe(false);
+    await writeFile(mainPath, origMain, "utf8");
+  });
 });
