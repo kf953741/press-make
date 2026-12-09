@@ -17,7 +17,7 @@ import {
   resolveTimelineToneClass,
 } from "./creator-craft/index.js";
 import { auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
-import { renderSafeMarkdown } from "./markdown.js";
+import { projectSafeStreamingText, renderSafeMarkdown, sanitizeLocalPathsForDisplay } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
 import { applyStarterPrompt, resolveStarterPromptRecipes } from "./template-catalog.js";
@@ -37,27 +37,33 @@ export function createPlanDirectorSpecElement(
 ): HTMLDetailsElement | null {
   if (!spec) return null;
   const sections: Array<{ label: string; text?: string; items?: readonly string[]; isChecklist?: boolean }> = [];
-  if (spec.openingShot?.trim()) {
-    sections.push({ label: t("plan.specOpeningShot"), text: spec.openingShot.trim() });
+  const cleanSpecText = (raw: string | undefined): string =>
+    raw ? sanitizeLocalPathsForDisplay(raw).trim() : "";
+  const openingShot = cleanSpecText(spec.openingShot);
+  if (openingShot) {
+    sections.push({ label: t("plan.specOpeningShot"), text: openingShot });
   }
-  if (spec.paletteAndLighting?.trim()) {
-    sections.push({ label: t("plan.specPaletteLighting"), text: spec.paletteAndLighting.trim() });
+  const paletteAndLighting = cleanSpecText(spec.paletteAndLighting);
+  if (paletteAndLighting) {
+    sections.push({ label: t("plan.specPaletteLighting"), text: paletteAndLighting });
   }
-  const landmarks = (spec.landmarksAndLife ?? []).map((item) => item.trim()).filter(Boolean);
+  const landmarks = (spec.landmarksAndLife ?? []).map((item) => cleanSpecText(item)).filter(Boolean);
   if (landmarks.length > 0) {
     sections.push({ label: t("plan.specLandmarksLife"), items: landmarks });
   }
-  const silhouettes = (spec.distinctSilhouettes ?? []).map((item) => item.trim()).filter(Boolean);
+  const silhouettes = (spec.distinctSilhouettes ?? []).map((item) => cleanSpecText(item)).filter(Boolean);
   if (silhouettes.length > 0) {
     sections.push({ label: t("plan.specSilhouettes"), items: silhouettes });
   }
-  if (spec.feelAndSecondaryMotion?.trim()) {
-    sections.push({ label: t("plan.specFeelMotion"), text: spec.feelAndSecondaryMotion.trim() });
+  const feelAndSecondaryMotion = cleanSpecText(spec.feelAndSecondaryMotion);
+  if (feelAndSecondaryMotion) {
+    sections.push({ label: t("plan.specFeelMotion"), text: feelAndSecondaryMotion });
   }
-  if (spec.moduleContract?.trim()) {
-    sections.push({ label: t("plan.specModuleContract"), text: spec.moduleContract.trim() });
+  const moduleContract = cleanSpecText(spec.moduleContract);
+  if (moduleContract) {
+    sections.push({ label: t("plan.specModuleContract"), text: moduleContract });
   }
-  const checklist = (spec.verificationChecklist ?? []).map((item) => item.trim()).filter(Boolean);
+  const checklist = (spec.verificationChecklist ?? []).map((item) => cleanSpecText(item)).filter(Boolean);
   if (checklist.length > 0) {
     sections.push({ label: t("plan.specVerificationChecklist"), items: checklist, isChecklist: true });
   }
@@ -118,6 +124,8 @@ export function createStreamView(context: StreamViewContext) {
   } = state;
 
   const localState = {
+    boundProjectSessionId: null as string | null,
+    fencedLiveTurnToken: null as string | null,
     restoredChatHistory: [] as ChatHistoryItem[],
     restoredInterruptedTurn: null as InterruptedTurnSummary | null,
     dismissedInterruptedAttemptIds: new Set<string>(),
@@ -137,6 +145,36 @@ export function createStreamView(context: StreamViewContext) {
     noteSubmissionKeyById: new Map<string, string>(),
     interruptedMissingAttachmentAttempts: new Set<string>(),
   };
+
+  function resetSessionScopedState(nextSessionId: string | null): void {
+    localState.boundProjectSessionId = nextSessionId;
+    localState.restoredChatHistory = [];
+    localState.restoredInterruptedTurn = null;
+    localState.dismissedInterruptedAttemptIds.clear();
+    localState.restoredChatHistorySeq++;
+    localState.streamNotes = [];
+    localState.expandedTimelineNoteIds.clear();
+    localState.expandedTurnVerifyNoteIds.clear();
+    localState.turnVerifyEvidenceCache.clear();
+    localState.questionnaireAnswersById.clear();
+    localState.submittedQuestionnaireIds.clear();
+    localState.approvedPlanIds.clear();
+    localState.submissionNoteIds.clear();
+    localState.noteSubmissionKeyById.clear();
+    localState.interruptedMissingAttachmentAttempts.clear();
+    fenceLiveTurn();
+  }
+
+  function syncBoundProjectSession(snap: StudioProjectSnapshot | null): void {
+    const nextSessionId = snap?.projectSessionId ?? null;
+    if (localState.boundProjectSessionId !== null && localState.boundProjectSessionId !== nextSessionId) {
+      resetSessionScopedState(nextSessionId);
+      return;
+    }
+    if (nextSessionId !== null) {
+      localState.boundProjectSessionId = nextSessionId;
+    }
+  }
 
   function addNote(
     role: "user" | "agent" | "divider",
@@ -169,6 +207,7 @@ export function createStreamView(context: StreamViewContext) {
       >
     > & { submissionKey?: string },
   ): void {
+    syncBoundProjectSession(projectState.snapshot);
     const submissionKey = opts?.submissionKey?.trim() || undefined;
     if (submissionKey) {
       const existingId = localState.submissionNoteIds.get(submissionKey);
@@ -458,7 +497,10 @@ export function createStreamView(context: StreamViewContext) {
   }
 
   async function refreshChatHistory(snap: StudioProjectSnapshot): Promise<void> {
-    const isCurrent = () => projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+    syncBoundProjectSession(projectState.snapshot);
+    const isCurrent = () =>
+      projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+      projectState.snapshot.project.projectId === snap.project.projectId &&
       projectState.snapshot.pointers.casVersion === snap.pointers.casVersion;
     if (!isCurrent() || typeof desktop.getChatHistory !== "function") return;
     const reqSeq = ++localState.restoredChatHistorySeq;
@@ -469,6 +511,7 @@ export function createStreamView(context: StreamViewContext) {
       });
       if (
         reqSeq !== localState.restoredChatHistorySeq ||
+        localState.boundProjectSessionId !== snap.projectSessionId ||
         !isCurrent() || res.revision !== (snap.pointers.previewRev ?? 0)
       ) {
         return;
@@ -527,14 +570,15 @@ export function createStreamView(context: StreamViewContext) {
 
     const lbl = document.createElement("span");
     lbl.className = "timeline-step-label";
-    lbl.textContent = step.label;
+    lbl.textContent = sanitizeLocalPathsForDisplay(step.label) || "处理中";
     top.append(icon, lbl);
 
-    if (step.target) {
+    const safeTarget = step.target ? sanitizeLocalPathsForDisplay(step.target) : "";
+    if (safeTarget) {
       const tgt = document.createElement("span");
       tgt.className = "timeline-step-target";
-      tgt.textContent = step.target;
-      tgt.title = step.target;
+      tgt.textContent = safeTarget;
+      tgt.title = safeTarget;
       top.appendChild(tgt);
     }
 
@@ -557,7 +601,8 @@ export function createStreamView(context: StreamViewContext) {
 
     row.appendChild(top);
 
-    const detailText = step.summary || step.snippet;
+    const rawDetailText = step.summary || step.snippet;
+    const detailText = rawDetailText ? sanitizeLocalPathsForDisplay(rawDetailText) : "";
     if (detailText) {
       const det = document.createElement("div");
       det.className = "timeline-step-detail";
@@ -650,8 +695,9 @@ export function createStreamView(context: StreamViewContext) {
     safeBadge.textContent = "已安全保留上一可玩版本";
     const headline = document.createElement("strong");
     headline.className = "failure-diag-headline";
+    const safeHeadlineZh = diagnosis.headlineZh ? sanitizeLocalPathsForDisplay(diagnosis.headlineZh).trim() : "";
     headline.textContent =
-      diagnosis.headlineZh?.trim() ||
+      safeHeadlineZh ||
       (diagnosis.stage === "build"
         ? "这一版代码构建未通过"
         : diagnosis.stage === "validation"
@@ -660,18 +706,20 @@ export function createStreamView(context: StreamViewContext) {
     head.append(stageBadge, safeBadge, headline);
     card.appendChild(head);
 
-    const rawSummary = diagnosis.summaryZh?.trim() ?? "";
+    const rawSummary = diagnosis.summaryZh ? sanitizeLocalPathsForDisplay(diagnosis.summaryZh).trim() : "";
     const summaryText =
       rawSummary && /[\u4e00-\u9fff]/.test(rawSummary) && !/^\[(?:Gate|PageError|ConsoleError)\]/i.test(rawSummary)
         ? rawSummary
-        : (rawSummary ? humanizeDiagnosisItemZh(rawSummary) : "") ||
+        : (rawSummary ? sanitizeLocalPathsForDisplay(humanizeDiagnosisItemZh(rawSummary)).trim() : "") ||
           "本轮改动暂未通过自动检查，上一可玩版本已安全保留，可点击下方按钮让 AI 自动修复。";
     const summary = document.createElement("div");
     summary.className = "failure-diag-summary";
     summary.textContent = summaryText;
     card.appendChild(summary);
 
-    const friendlyItems = buildFriendlyDiagnosisItems(diagnosis);
+    const friendlyItems = buildFriendlyDiagnosisItems(diagnosis)
+      .map((item) => sanitizeLocalPathsForDisplay(item).trim())
+      .filter(Boolean);
     if (friendlyItems.length > 0) {
       const ul = document.createElement("ul");
       ul.className = "failure-diag-list";
@@ -689,10 +737,11 @@ export function createStreamView(context: StreamViewContext) {
       for (const frame of diagnosis.frames) {
         const vpLabel =
           frame.viewportId === "mobile" || /mobile/i.test(frame.name) ? "移动端" : "桌面端";
+        const frameName = sanitizeLocalPathsForDisplay(frame.name);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "failure-frame-btn";
-        btn.title = `点击放大查看${vpLabel}失败截图（${frame.name}）`;
+        btn.title = `点击放大查看${vpLabel}失败截图${frameName ? `（${frameName}）` : ""}`;
         const img = document.createElement("img");
         img.src = frame.dataUrl;
         img.alt = `${vpLabel}失败截图`;
@@ -701,7 +750,11 @@ export function createStreamView(context: StreamViewContext) {
         badge.textContent = vpLabel;
         btn.append(img, badge);
         btn.addEventListener("click", () => {
-          context.assets.openAssetLightbox(`${vpLabel}失败截图`, `${diagnosis.headlineZh} · ${frame.name}`, frame.dataUrl);
+          context.assets.openAssetLightbox(
+            `${vpLabel}失败截图`,
+            [safeHeadlineZh || "失败截图", frameName].filter(Boolean).join(" · "),
+            frame.dataUrl,
+          );
         });
         grid.appendChild(btn);
       }
@@ -711,7 +764,7 @@ export function createStreamView(context: StreamViewContext) {
     const rawSeen = new Set<string>();
     const rawLines: string[] = [];
     const pushRawLine = (prefix: string, raw: string) => {
-      const trimmed = raw.trim();
+      const trimmed = sanitizeLocalPathsForDisplay(raw).trim();
       if (!trimmed) return;
       const formatted = /^\[(?:Gate|PageError|ConsoleError|Build|Validation)\]/i.test(trimmed)
         ? trimmed
@@ -777,7 +830,7 @@ export function createStreamView(context: StreamViewContext) {
       }
       const { prompt, ...resume } = buildFailureDiagnosisRepairPayload(diagnosis, resumesCandidate, opts?.originalIntent);
       context.turns.setComposerMode("execute");
-      addNote("user", `${repairBtn.textContent}：${diagnosis.headlineZh}`);
+      addNote("user", `${repairBtn.textContent}：${safeHeadlineZh || "试玩验收未通过"}`);
       void context.turns.runAiAgentTurn(prompt, {
         ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
         ...(opts?.originalIntent ? { originalIntent: opts.originalIntent } : {}),
@@ -868,7 +921,7 @@ export function createStreamView(context: StreamViewContext) {
         : getAiErrorCategoryLabelZh(diag.category);
     const title = document.createElement("strong");
     title.className = "ai-error-title";
-    title.textContent = diag.titleZh;
+    title.textContent = sanitizeLocalPathsForDisplay(diag.titleZh) || "AI 请求异常";
     head.append(badge, title);
     if (diag.httpStatus) {
       const statusBadge = document.createElement("span");
@@ -880,11 +933,12 @@ export function createStreamView(context: StreamViewContext) {
 
     const guidance = document.createElement("div");
     guidance.className = "ai-error-guidance";
-    guidance.textContent = diag.guidanceZh;
+    guidance.textContent = sanitizeLocalPathsForDisplay(diag.guidanceZh);
     card.appendChild(guidance);
 
-    const snippetText = diag.rawMessage.replace(/\s+/g, " ").trim();
-    const needsFullDetails = diag.rawMessage.length > 220 || diag.rawMessage.includes("\n");
+    const safeRawMessage = sanitizeLocalPathsForDisplay(diag.rawMessage);
+    const snippetText = safeRawMessage.replace(/\s+/g, " ").trim();
+    const needsFullDetails = safeRawMessage.length > 220 || safeRawMessage.includes("\n");
     if (snippetText) {
       const snippet = document.createElement("div");
       snippet.className = "ai-error-raw-snippet";
@@ -945,7 +999,7 @@ export function createStreamView(context: StreamViewContext) {
     copyBtn.className = "outline-btn";
     copyBtn.textContent = "复制脱敏诊断";
     copyBtn.addEventListener("click", () => {
-      void shell.writeClipboardText(scrubCredentialPatterns(diag.diagnosticText))
+      void shell.writeClipboardText(scrubCredentialPatterns(sanitizeLocalPathsForDisplay(diag.diagnosticText)))
         .then(() => shell.showToast("已复制脱敏诊断信息"))
         .catch(() => shell.showToast("复制失败，请展开下方原始报错手动复制", 3200));
     });
@@ -959,7 +1013,7 @@ export function createStreamView(context: StreamViewContext) {
       sum.textContent = "展开完整原始错误详情";
       const pre = document.createElement("pre");
       pre.className = "failure-raw-pre";
-      pre.textContent = diag.rawMessage;
+      pre.textContent = safeRawMessage;
       details.append(sum, pre);
       card.appendChild(details);
     }
@@ -968,6 +1022,8 @@ export function createStreamView(context: StreamViewContext) {
   }
 
   let liveAssistant: {
+    sessionId: string | null;
+    turnToken: string | null;
     card: HTMLDivElement;
     prose: HTMLDivElement;
     timeline?: HTMLDivElement;
@@ -1113,11 +1169,44 @@ export function createStreamView(context: StreamViewContext) {
     live.timelineBody = body;
   }
 
+  function discardLiveAssistant(): void {
+    liveAssistant?.card.remove();
+    liveAssistant = null;
+  }
+
+  function fenceLiveTurn(): void {
+    // The controller owns the accumulated text. A render or timer can still run
+    // before the controller settles, so discarding only the DOM is insufficient.
+    const token = liveAssistant?.turnToken ?? turnState.activeTurnToken;
+    if (token) localState.fencedLiveTurnToken = token;
+    discardLiveAssistant();
+  }
+
   function renderLiveStream(update: "all" | "timeline" | "text" | "tick" | "wait" = "all"): void {
-    if (!turnState.isMutatingTurn || (!turnState.liveStreamText && !turnState.liveTimeline.length && !turnState.liveStreamSteps.length)) {
-      liveAssistant?.card.remove();
-      liveAssistant = null;
+    const snap = projectState.snapshot;
+    syncBoundProjectSession(snap);
+    const turnToken = turnState.activeTurnToken;
+    if (turnState.activeTurnCancelledLocally) {
+      fenceLiveTurn();
       return;
+    }
+    if (
+      !snap ||
+      projectState.projectSwitching ||
+      !turnToken ||
+      localState.fencedLiveTurnToken === turnToken ||
+      !turnState.isMutatingTurn ||
+      (!turnState.liveStreamText && !turnState.liveTimeline.length && !turnState.liveStreamSteps.length)
+    ) {
+      discardLiveAssistant();
+      return;
+    }
+    if (
+      liveAssistant &&
+      (liveAssistant.sessionId !== snap.projectSessionId ||
+        liveAssistant.turnToken !== turnToken)
+    ) {
+      discardLiveAssistant();
     }
     const follow = isChatNearBottom();
     if (!liveAssistant) {
@@ -1127,7 +1216,12 @@ export function createStreamView(context: StreamViewContext) {
       prose.className = "agent-prose";
       prose.hidden = true;
       card.appendChild(prose);
-      liveAssistant = { card, prose };
+      liveAssistant = {
+        sessionId: snap.projectSessionId,
+        turnToken,
+        card,
+        prose,
+      };
     }
     const live = liveAssistant;
     const reattached = live.card.parentElement !== dom.chatScroll;
@@ -1161,12 +1255,15 @@ export function createStreamView(context: StreamViewContext) {
       const activeStep =
         [...turnState.liveTimeline].reverse().find((s) => s.status === "running") ??
         turnState.liveTimeline[turnState.liveTimeline.length - 1];
+      const safeActiveLabel = activeStep ? sanitizeLocalPathsForDisplay(activeStep.label) || "AI 正在处理…" : "";
+      const safeActiveTarget = activeStep?.target ? sanitizeLocalPathsForDisplay(activeStep.target) : "";
+      const safeActivePhase = turnState.activeTurnPhase ? sanitizeLocalPathsForDisplay(turnState.activeTurnPhase) : "";
       const headline = activeStep
-        ? activeStep.target
-          ? `${activeStep.label} · ${activeStep.target}`
-          : activeStep.label
-        : turnState.activeTurnPhase
-          ? `正在${turnState.activeTurnPhase}…`
+        ? safeActiveTarget
+          ? `${safeActiveLabel} · ${safeActiveTarget}`
+          : safeActiveLabel
+        : safeActivePhase
+          ? `正在${safeActivePhase}…`
           : "AI 正在处理…";
 
       const timelineSteps: TurnTimelineStep[] =
@@ -1205,8 +1302,9 @@ export function createStreamView(context: StreamViewContext) {
     }
 
     if (update !== "timeline") {
-      live.prose.hidden = !turnState.liveStreamText;
-      live.prose.textContent = turnState.liveStreamText;
+      const safeLiveText = projectSafeStreamingText(turnState.liveStreamText);
+      live.prose.hidden = !safeLiveText;
+      live.prose.textContent = safeLiveText;
     }
     if (follow) dom.chatScroll.scrollTop = dom.chatScroll.scrollHeight;
   }
@@ -1407,10 +1505,11 @@ export function createStreamView(context: StreamViewContext) {
   }
 
   function renderStream(): void {
+    const snap = projectState.snapshot;
+    syncBoundProjectSession(snap);
     const follow = isChatNearBottom();
     const scrollTop = dom.chatScroll.scrollTop;
     dom.chatScroll.replaceChildren();
-    const snap = projectState.snapshot;
 
     if (!snap) {
       liveAssistant = null;
@@ -1572,13 +1671,18 @@ export function createStreamView(context: StreamViewContext) {
           compDiv.className = "stream-divider-chip";
           const t = document.createElement("div");
           t.className = "stream-divider-title";
-          t.textContent = item.role === "reset" ? item.text : "历史上下文压缩摘要";
+          t.textContent = item.role === "reset"
+            ? sanitizeLocalPathsForDisplay(item.text) || "已开启新对话"
+            : "历史上下文压缩摘要";
           compDiv.appendChild(t);
           if (item.role === "compaction") {
-            const s = document.createElement("div");
-            s.className = "stream-divider-summary";
-            s.textContent = item.text;
-            compDiv.appendChild(s);
+            const safeCompaction = sanitizeLocalPathsForDisplay(item.text);
+            if (safeCompaction) {
+              const s = document.createElement("div");
+              s.className = "stream-divider-summary";
+              s.textContent = safeCompaction;
+              compDiv.appendChild(s);
+            }
           }
           dom.chatScroll.appendChild(compDiv);
         } else if (item.role === "user") {
@@ -1596,10 +1700,11 @@ export function createStreamView(context: StreamViewContext) {
           prose.className = "agent-prose";
           renderProse(prose, item.text);
           wrap.appendChild(prose);
-          if (item.toolSummary) {
+          const safeToolSummary = item.toolSummary ? sanitizeLocalPathsForDisplay(item.toolSummary) : "";
+          if (safeToolSummary) {
             const pill = document.createElement("span");
             pill.className = "history-tool-pill";
-            pill.textContent = item.toolSummary;
+            pill.textContent = safeToolSummary;
             wrap.appendChild(pill);
           }
           dom.chatScroll.appendChild(wrap);
@@ -1872,12 +1977,13 @@ export function createStreamView(context: StreamViewContext) {
         div.className = "stream-divider-chip";
         const title = document.createElement("div");
         title.className = "stream-divider-title";
-        title.textContent = note.text;
+        title.textContent = sanitizeLocalPathsForDisplay(note.text);
         div.appendChild(title);
-        if (note.subtext) {
+        const safeSubtext = note.subtext ? sanitizeLocalPathsForDisplay(note.subtext) : "";
+        if (safeSubtext) {
           const sum = document.createElement("div");
           sum.className = "stream-divider-summary";
-          sum.textContent = note.subtext;
+          sum.textContent = safeSubtext;
           div.appendChild(sum);
         }
         dom.chatScroll.appendChild(div);
@@ -1915,9 +2021,10 @@ export function createStreamView(context: StreamViewContext) {
           const expanded = localState.expandedTimelineNoteIds.has(note.id);
           const lastStep = note.timeline[note.timeline.length - 1];
           const status = note.timelineStatus ?? "done";
+          const safeLastStepLabel = lastStep?.label ? sanitizeLocalPathsForDisplay(lastStep.label) : "";
           const headline =
             status === "error"
-              ? `执行过程（未通过：${lastStep?.label ?? "已终止"}）`
+              ? `执行过程（未通过：${safeLastStepLabel || "已终止"}）`
               : status === "cancelled"
                 ? "执行过程（已取消）"
                 : `思考与工具轨迹（共 ${note.timeline.length} 步）`;
@@ -1945,10 +2052,11 @@ export function createStreamView(context: StreamViewContext) {
           prose.className = "agent-prose";
           renderProse(prose, note.text);
           wrap.appendChild(prose);
-          if (note.subtext) {
+          const safeSubtext = note.subtext ? sanitizeLocalPathsForDisplay(note.subtext) : "";
+          if (safeSubtext) {
             const sub = document.createElement("div");
             sub.className = "agent-muted";
-            sub.textContent = note.subtext;
+            sub.textContent = safeSubtext;
             wrap.appendChild(sub);
           }
         }
@@ -2062,7 +2170,7 @@ export function createStreamView(context: StreamViewContext) {
           const qHead = document.createElement("div");
           qHead.className = "q-card-head";
           const qTitle = document.createElement("strong");
-          qTitle.textContent = q.title ?? "先确认几个创作细节";
+          qTitle.textContent = (q.title ? sanitizeLocalPathsForDisplay(q.title) : "") || "先确认几个创作细节";
           const qBadge = document.createElement("span");
           qBadge.className = "plan-rev-badge";
           qBadge.textContent = `${q.questions.length} 个问题`;
@@ -2081,7 +2189,7 @@ export function createStreamView(context: StreamViewContext) {
             itemBox.className = "q-item";
             const qLabel = document.createElement("div");
             qLabel.className = "q-item-label";
-            qLabel.textContent = `${item.question}${item.multiSelect ? "（可多选）" : ""}`;
+            qLabel.textContent = `${sanitizeLocalPathsForDisplay(item.question)}${item.multiSelect ? "（可多选）" : ""}`;
             itemBox.appendChild(qLabel);
 
             const optRow = document.createElement("div");
@@ -2094,7 +2202,7 @@ export function createStreamView(context: StreamViewContext) {
                 ? Array.isArray(currentVal) && currentVal.includes(opt)
                 : currentVal === opt;
               btn.className = `q-opt-btn${selected ? " selected" : ""}`;
-              btn.textContent = opt;
+              btn.textContent = sanitizeLocalPathsForDisplay(opt) || "选项";
               btn.disabled = isSubmitted || shell.isAnyWriteRunning();
               btn.addEventListener("click", () => {
                 if (item.multiSelect) {
@@ -2152,7 +2260,7 @@ export function createStreamView(context: StreamViewContext) {
           const pHead = document.createElement("div");
           pHead.className = "plan-card-head";
           const pTitle = document.createElement("strong");
-          pTitle.textContent = plan.title;
+          pTitle.textContent = sanitizeLocalPathsForDisplay(plan.title);
           const pBadge = document.createElement("span");
           pBadge.className = "plan-rev-badge";
           pBadge.textContent = plan.baseRevision > 0 ? `基于 v${plan.baseRevision}` : "基于空白项目";
@@ -2161,7 +2269,7 @@ export function createStreamView(context: StreamViewContext) {
 
           const pSummary = document.createElement("div");
           pSummary.className = "agent-muted";
-          pSummary.textContent = plan.summary;
+          pSummary.textContent = sanitizeLocalPathsForDisplay(plan.summary);
           pCard.appendChild(pSummary);
 
           const directorSpecEl = createPlanDirectorSpecElement(plan.directorSpec, context.settings.t);
@@ -2174,8 +2282,8 @@ export function createStreamView(context: StreamViewContext) {
           for (const s of plan.steps) {
             const li = document.createElement("li");
             const strong = document.createElement("strong");
-            strong.textContent = s.title;
-            li.append(strong, document.createTextNode(`：${s.detail}`));
+            strong.textContent = sanitizeLocalPathsForDisplay(s.title);
+            li.append(strong, document.createTextNode(`：${sanitizeLocalPathsForDisplay(s.detail)}`));
             stepList.appendChild(li);
           }
           pCard.appendChild(stepList);
@@ -2332,15 +2440,25 @@ export function createStreamView(context: StreamViewContext) {
     localState.restoredChatHistory = [];
     localState.restoredInterruptedTurn = null;
     if (invalidateLoad) localState.restoredChatHistorySeq++;
+    if (!turnState.isMutatingTurn || liveAssistant?.sessionId !== projectState.snapshot?.projectSessionId) {
+      discardLiveAssistant();
+    }
   }
 
   function clearNotes(): void {
     localState.streamNotes = [];
     localState.submissionNoteIds.clear();
     localState.noteSubmissionKeyById.clear();
+    localState.expandedTimelineNoteIds.clear();
     localState.expandedTurnVerifyNoteIds.clear();
     localState.turnVerifyEvidenceCache.clear();
+    localState.dismissedInterruptedAttemptIds.clear();
+    localState.questionnaireAnswersById.clear();
+    localState.submittedQuestionnaireIds.clear();
+    localState.approvedPlanIds.clear();
     localState.interruptedMissingAttachmentAttempts.clear();
+    fenceLiveTurn();
+    localState.boundProjectSessionId = projectState.snapshot?.projectSessionId ?? null;
   }
 
   function collapseSavedTimelines(): void {
