@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,7 +78,7 @@ afterEach(async () => {
 });
 
 describe("Three.js candidate semantic typecheck gate", () => {
-  it("exposes ts version and tc-v1 in compilerVersion and invalidates compilation fingerprint when declarations change", async () => {
+  it("binds compiler receipts to declaration contents even when file size and mtime are restored", async () => {
     const engine = new Three3DEngineAdapter();
     expect(engine.compilerVersion).toContain(CANDIDATE_TYPECHECK_RULE_VERSION);
     expect(engine.compilerVersion).toContain("ts@");
@@ -90,7 +90,9 @@ describe("Three.js candidate semantic typecheck gate", () => {
 
     const rtDts = path.join(engineLibsDir, "@pressmake", "three-runtime", "dist", "index.d.ts");
     const orig = await readFile(rtDts, "utf8");
-    await writeFile(rtDts, `${orig}\n// fingerprint probe\n`, "utf8");
+    const times = await stat(rtDts);
+    await writeFile(rtDts, orig.replace(/[^\s]/, (char) => char === "x" ? "y" : "x"), "utf8");
+    await utimes(rtDts, times.atime, times.mtime);
     const fpAfter = await stagedEngine.getCompilationFingerprint();
     expect(fpAfter).not.toBe(fpBefore);
   });
@@ -103,7 +105,7 @@ describe("Three.js candidate semantic typecheck gate", () => {
 
     const mainPath = path.join(projectDir, "src", "main.ts");
     const mainSrc = await readFile(mainPath, "utf8");
-    const badSrc = `${mainSrc}\nexport function triggerHallucinatedApi(ctx: Parameters<Parameters<typeof createOriginalThreeGame>[0]["onFixedStep"]>[1]) {\n  ctx.setResult("cleared", "finished");\n}\n`;
+    const badSrc = `${mainSrc}\ncreateOriginalThreeGame({ title: "Bad outcome", onFixedStep(ctx) {\n  ctx.setResult("cleared", "finished");\n} });\n`;
     await writeFile(mainPath, badSrc, "utf8");
 
     const report = await engine.validate(projectDir, LIMITS);
@@ -113,6 +115,8 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect(ts2339?.file).toBe("src/main.ts");
     expect(ts2339?.line).toBeGreaterThan(1);
     expect(ts2339?.message).toMatch(/\(col \d+\):/);
+    expect(ts2339?.message).toContain("OriginalThreeGameContext");
+    expect(report.issues).toHaveLength(1);
 
     await expect(engine.build(projectDir, outDir, LIMITS)).rejects.toThrow(CandidateTypecheckError);
     expect(existsSync(path.join(outDir, "assets", "main.js"))).toBe(false);
@@ -124,6 +128,9 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect(combined.artifact).toBeUndefined();
     expect(combined.validation.issues.some((i) => i.code === "TYPECHECK_ERROR" && i.message.includes("TS2339"))).toBe(true);
     expect(existsSync(path.join(outDir2, "assets", "main.js"))).toBe(false);
+
+    await writeFile(mainPath, badSrc.replace('ctx.setResult("cleared", "finished")', 'ctx.setPhase("cleared", { title: "Finished", summary: "Complete" })'));
+    expect((await engine.validate(projectDir, LIMITS)).ok).toBe(true);
   });
 
   it("validates all 8 physical Three.js templates with 0 diagnostics in dev and staged (spaces + Chinese path) layouts", async () => {
@@ -169,6 +176,22 @@ describe("Three.js candidate semantic typecheck gate", () => {
       expect(existsSync(path.join(outDir, "assets", "main.js"))).toBe(true);
     }
   }, 60_000);
+
+  it("checks the same executable JS as esbuild when a TSX namesake is present", async () => {
+    const engine = new Three3DEngineAdapter();
+    const dir = await makeTempDir("pm-tc-import-order-");
+    await engine.scaffold(dir, "blank", "Import order");
+    const main = path.join(dir, "src", "main.ts");
+    await writeFile(main, `${await readFile(main, "utf8")}\nimport "./gameplay.js";\n`);
+    await writeFile(path.join(dir, "src", "gameplay.tsx"), "export const safe = true;\n");
+    await writeFile(path.join(dir, "src", "gameplay.js"), 'const state = { ready: true };\nstate.setResult("cleared");\n');
+    const out = await makeTempDir("pm-tc-import-order-out-");
+    const result = await engine.validateAndBuild(dir, out, LIMITS);
+    expect(result.artifact).toBeUndefined();
+    expect(result.validation.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "TYPECHECK_ERROR", file: "src/gameplay.js", message: expect.stringContaining("TS2339") }),
+    ]));
+  });
 
   it("blocks @ts-nocheck, forged runtime module declarations, candidate .d.ts overrides, tsconfig bypasses, node_modules & symlinks", async () => {
     const engine = new Three3DEngineAdapter();
@@ -262,9 +285,15 @@ describe("Three.js candidate semantic typecheck gate", () => {
     // Staged layout missing adjacent typecheck/node_modules must fail closed (never fall back to dev repo).
     const brokenStage = await makeTempDir("pm-tc-missing-stage-");
     const { engineLibsDir: brokenEngineLibs, typecheckNodeModulesDir } = await stageIsolatedRuntime(brokenStage);
-    await rm(path.dirname(typecheckNodeModulesDir), { recursive: true, force: true });
     const brokenEngine = new Three3DEngineAdapter({ nodeModulesDir: brokenEngineLibs });
     await writeFile(path.join(projectDir, "src", "helper.ts"), `export const HELPER_GAIN: number = 2;\n`, "utf8");
+    expect((await brokenEngine.validate(projectDir, LIMITS)).ok).toBe(true);
+    await rm(path.join(typecheckNodeModulesDir, "@types", "webxr", "index.d.ts"));
+    const missingDeclaration = await brokenEngine.validate(projectDir, LIMITS);
+    expect(missingDeclaration.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "TYPECHECK_ERROR", message: expect.stringMatching(/inventory.*manifest/) }),
+    ]));
+    await rm(path.dirname(typecheckNodeModulesDir), { recursive: true, force: true });
     const missingReport = await brokenEngine.validate(projectDir, LIMITS);
     expect(missingReport.ok).toBe(false);
     expect(missingReport.issues.some((i) => i.code === "TYPECHECK_ERROR" && /typecheck payload missing/i.test(i.message))).toBe(true);

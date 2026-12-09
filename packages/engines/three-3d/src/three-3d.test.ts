@@ -146,22 +146,11 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(failWithoutTc.ok).toBe(false);
     expect(failWithoutTc.issues.some((i) => /typecheck payload missing/i.test(i.message))).toBe(true);
 
-    // Stage minimal offline typecheck payload adjacent to nodeModulesDir (mirroring extra-runtime/typecheck).
-    const tsRoot = await realpath(path.join(developmentModules, "typescript"));
-    await mkdir(path.join(typecheckNodeModules, "typescript", "lib"), { recursive: true });
-    await cp(path.join(tsRoot, "package.json"), path.join(typecheckNodeModules, "typescript", "package.json"));
-    await cp(path.join(tsRoot, "lib"), path.join(typecheckNodeModules, "typescript", "lib"), {
-      recursive: true,
-      filter: (src) => src === path.join(tsRoot, "lib") || path.basename(src) === "typescript.js" || /^lib(?:\.[^/\\]+)?\.d\.ts$/.test(path.basename(src)),
-    });
-    const typesThreeRoot = await realpath(path.join(developmentModules, "@types", "three"));
-    await cp(typesThreeRoot, path.join(typecheckNodeModules, "@types", "three"), { recursive: true });
-    const typesThreeParentNm = path.dirname(path.dirname(typesThreeRoot));
-    for (const dep of ["@tweenjs/tween.js", "@types/stats.js", "@types/webxr", "@webgpu/types", "fflate", "meshoptimizer"]) {
-      const depSrc = await realpath(path.join(typesThreeParentNm, dep));
-      await mkdir(path.dirname(path.join(typecheckNodeModules, dep)), { recursive: true });
-      await cp(depSrc, path.join(typecheckNodeModules, dep), { recursive: true });
-    }
+    const stageScript = fileURLToPath(new URL("../../../../apps/desktop/scripts/stage-app.mjs", import.meta.url));
+    const { stageThreeTypecheckPayload } = await import(stageScript) as {
+      stageThreeTypecheckPayload: (engineDir: string, destination: string) => Promise<void>;
+    };
+    await stageThreeTypecheckPayload(fileURLToPath(new URL("../", import.meta.url)), typecheckNodeModules);
 
     const engine = new Three3DEngineAdapter({ nodeModulesDir });
     const validation = await engine.validate(project, { timeoutMs: 30_000 });

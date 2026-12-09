@@ -659,6 +659,7 @@ export async function runDesktopReleaseCheck(
       "extra-runtime/engine-libs/three/examples/jsm/libs/draco/gltf/draco_decoder.wasm",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
+      "extra-runtime/typecheck/manifest.json",
       "extra-runtime/typecheck/node_modules/typescript/package.json",
       "extra-runtime/typecheck/node_modules/typescript/lib/typescript.js",
       "extra-runtime/typecheck/node_modules/typescript/lib/lib.es2022.d.ts",

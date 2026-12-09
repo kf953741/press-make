@@ -1,5 +1,6 @@
 import { cp, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire, isBuiltin } from "node:module";
@@ -226,6 +227,14 @@ export async function stageThreeTypecheckPayload(threePkgDir, destinationNodeMod
   }
 
   await assertRegularPayloadTree(destinationNodeModulesDir);
+  const files = {};
+  const entries = await readdir(destinationNodeModulesDir, { recursive: true, withFileTypes: true });
+  const stagedFiles = entries.filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name));
+  for (const file of stagedFiles.sort()) {
+    const rel = path.relative(destinationNodeModulesDir, file).split(path.sep).join("/");
+    files[rel] = createHash("sha256").update(await readFile(file)).digest("hex");
+  }
+  await writeFile(path.join(destinationNodeModulesDir, "..", "manifest.json"), JSON.stringify({ schemaVersion: 1, files }) + "\n");
 }
 
 async function runStageApp() {

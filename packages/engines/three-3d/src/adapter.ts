@@ -40,6 +40,8 @@ import {
 } from "@pressmake/protocol/node";
 import {
   CANDIDATE_TYPECHECK_RULE_VERSION,
+  CANDIDATE_TYPESCRIPT_VERSION,
+  candidateModulePaths,
   CandidateTypecheckError,
   getTypecheckToolchainFingerprint,
   typecheckThreeCandidate,
@@ -394,7 +396,7 @@ function createConstrainedResolverPlugin(
 export class Three3DEngineAdapter implements EngineAdapter {
   readonly id = "three-3d" as const;
   readonly displayName = "Three.js 3D";
-  readonly compilerVersion = `esbuild@${esbuild.version}+ts@5.9.3+${CANDIDATE_TYPECHECK_RULE_VERSION}`;
+  readonly compilerVersion = `esbuild@${esbuild.version}+ts@${CANDIDATE_TYPESCRIPT_VERSION}+${CANDIDATE_TYPECHECK_RULE_VERSION}`;
   readonly runtimePackVersion = "three-3d@0.1.0+three-runtime@0.1.0+game-sdk@0.1.0";
   private readonly templatesRoot: string;
   private readonly skillsRoot: string;
@@ -404,7 +406,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
   constructor(options?: Three3DEngineOptions) {
     this.templatesRoot = options?.templatesDir ?? DEFAULT_TEMPLATES_DIR;
     this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
-    this.engineNodeModules = options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES;
+    this.engineNodeModules = path.resolve(options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES);
     this.resolveBaseDir = path.dirname(this.engineNodeModules);
   }
 
@@ -599,6 +601,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
           format: "esm",
           platform: "browser",
           target: ["es2022"],
+          tsconfigRaw: {},
           nodePaths: [this.engineNodeModules],
           plugins: [
             createConstrainedResolverPlugin(
@@ -622,7 +625,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         canonicalSdkRoot,
         allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
         allowedSdkImports: GAME_SDK_IMPORTS,
-        limits,
+        limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
       });
       if (!tc.ok) {
         issues.push(...tc.issues);
@@ -713,6 +716,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         format: "esm",
         platform: "browser",
         target: ["es2022"],
+        tsconfigRaw: {},
         nodePaths: [this.engineNodeModules],
         plugins: [
           createConstrainedResolverPlugin(
@@ -763,8 +767,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
       allowedSdkImports: GAME_SDK_IMPORTS,
       immutableSourceFiles,
-      sourceRev: builtFromSourceRev,
-      limits,
+      limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
     });
     if (!typecheckResult.ok) {
       throw new CandidateTypecheckError(typecheckResult.issues);
@@ -944,20 +947,7 @@ function resolveImmutableRelativePath(
     throw new Error(`Import path escapes immutable source snapshot root: ${candidate}`);
   }
   const baseRel = path.relative(canonicalRoot, resolved).split(path.sep).join("/");
-  const candidates: string[] = [baseRel];
-  if (baseRel.endsWith(".js")) {
-    candidates.unshift(`${baseRel.slice(0, -3)}.ts`);
-    candidates.push(`${baseRel.slice(0, -3)}.tsx`);
-  } else if (!path.extname(baseRel)) {
-    candidates.push(
-      `${baseRel}.ts`,
-      `${baseRel}.js`,
-      `${baseRel}.json`,
-      `${baseRel}/index.ts`,
-      `${baseRel}/index.js`,
-    );
-  }
-  for (const rel of candidates) {
+  for (const rel of candidateModulePaths(baseRel)) {
     if (immutableSourceFiles.has(rel)) {
       return rel;
     }
@@ -997,20 +987,7 @@ async function resolveExistingModulePath(
   canonicalRoot: string,
   forbidSymlinks: boolean,
 ): Promise<string> {
-  const candidates: string[] = [baseCandidate];
-  if (baseCandidate.endsWith(".js")) {
-    candidates.unshift(`${baseCandidate.slice(0, -3)}.ts`);
-    candidates.push(`${baseCandidate.slice(0, -3)}.tsx`);
-  } else if (!path.extname(baseCandidate)) {
-    candidates.push(
-      `${baseCandidate}.ts`,
-      `${baseCandidate}.js`,
-      `${baseCandidate}.json`,
-      path.join(baseCandidate, "index.ts"),
-      path.join(baseCandidate, "index.js"),
-    );
-  }
-  for (const c of candidates) {
+  for (const c of candidateModulePaths(baseCandidate)) {
     try {
       const st = await stat(c);
       if (!st.isFile()) continue;

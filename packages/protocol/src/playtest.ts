@@ -779,6 +779,7 @@ export const TerminalOutcomeRunEvidenceSchema = z.object({
   sceneId: z.string().min(1),
   setupHookUsed: z.string().min(1).max(80).optional(),
   baselineTick: SafeNonNegativeIntSchema,
+  idleComparedTicks: SafeNonNegativeIntSchema.optional(),
   transitionTick: SafeNonNegativeIntSchema,
   reachedPhase: TerminalOutcomeKindSchema,
   visibleOutcomeDialogCount: SafeNonNegativeIntSchema,
@@ -1096,7 +1097,7 @@ export function evaluatePromotionGate(
   }
 
   const strictUiCraftProfile = profile.uiCraftProfile === "fighting-ui-v1";
-  const strictFiniteTerminalProfile = profile.terminalPlaytest?.kind === "finite";
+  const strictFiniteTerminalProfile = profile.terminalPlaytest?.kind === "finite" || ev.terminalPlaytest?.kind === "finite";
   const strictWheelRotationProfile = Boolean(profile.requiresFourWheelRotation);
   const strictNoSmokeProfile = strictUiCraftProfile || strictFiniteTerminalProfile || strictWheelRotationProfile;
   const fastTrackSmokeAuthorized = Boolean(
@@ -1225,19 +1226,17 @@ export function evaluatePromotionGate(
   if (hasProfileRegressionProbes || hasEvidenceRegressionProbes) {
     requiredAssertions.add("regression_probes_replayed");
   }
-  const finiteTerminalRequired = profile.terminalPlaytest?.kind === "finite" || ev.terminalPlaytest?.kind === "finite";
+  const finiteTerminalRequired = strictFiniteTerminalProfile;
+  if (finiteTerminalRequired) requiredAssertions.add("terminal_outcome_reachable");
   if (profile.terminalPlaytest) {
     const expectedTerminal = TerminalPlaytestSchema.safeParse(profile.terminalPlaytest);
     if (!expectedTerminal.success) {
       reasons.push("PlaytestProfile contains an invalid terminalPlaytest contract");
-    } else if (expectedTerminal.data.kind === "finite") {
+    } else if (expectedTerminal.data.kind === "finite" || finiteTerminalRequired) {
       if (!ev.terminalPlaytest || canonicalJson(expectedTerminal.data) !== canonicalJson(ev.terminalPlaytest)) {
-        reasons.push("Evidence does not match the finite terminalPlaytest contract in the sealed design");
+        reasons.push("Evidence does not match the terminalPlaytest contract in the sealed design");
       }
-      requiredAssertions.add("terminal_outcome_reachable");
     }
-  } else if (ev.terminalPlaytest?.kind === "finite") {
-    requiredAssertions.add("terminal_outcome_reachable");
   }
   if (profile.requiresFourWheelRotation) {
     requiredAssertions.add("vehicle_wheel_rotation");
@@ -1322,17 +1321,20 @@ export function evaluatePromotionGate(
         : undefined;
     const terminalRuns = ev.terminalEvidence ?? [];
     if (terminalContract) {
-      const requireRestart = terminalContract.requireRestartAfterOutcome !== false;
       for (const vp of profile.viewports) {
         for (const outcomeSpec of terminalContract.outcomes) {
-          const run = terminalRuns.find(
+          const matches = terminalRuns.filter(
             (entry) => entry.viewportId === vp.id && entry.outcome === outcomeSpec.outcome,
           );
+          const [run] = matches;
           if (!run) {
             reasons.push(
               `Missing terminal reachability evidence for outcome "${outcomeSpec.outcome}" on viewport "${vp.id}"`,
             );
             continue;
+          }
+          if (matches.length !== 1 || run.setupHookUsed !== outcomeSpec.setup?.hookId) {
+            reasons.push(`Ambiguous terminal evidence or wrong setup hook for "${outcomeSpec.outcome}" on "${vp.id}"`);
           }
           if (!run.passed) {
             reasons.push(
@@ -1350,6 +1352,10 @@ export function evaluatePromotionGate(
               `Terminal evidence did not reach "${outcomeSpec.outcome}" via real simulation ticks on "${vp.id}"`,
             );
           }
+          const originTick = outcomeSpec.setup ? run.baselineTick : 0;
+          if ((run.idleComparedTicks ?? 0) < run.transitionTick - originTick) {
+            reasons.push(`Missing comparable idle control for terminal outcome on "${vp.id}"`);
+          }
           if (run.visibleOutcomeDialogCount !== 1 || !run.outcomeRestartClickable) {
             reasons.push(
               `Terminal outcome UI invalid on "${vp.id}" (dialogs=${run.visibleOutcomeDialogCount}, restartClickable=${run.outcomeRestartClickable})`,
@@ -1361,24 +1367,27 @@ export function evaluatePromotionGate(
             );
           }
           if (
-            requireRestart &&
-            (!run.restartedCleanly ||
+            !run.restartedCleanly ||
               run.postRestartSeed !== expected.seed ||
               run.postRestartAdvancedTick === undefined ||
               run.postRestartTickAfterReset === undefined ||
-              run.postRestartAdvancedTick <= run.postRestartTickAfterReset)
+              run.postRestartTickAfterReset >= run.transitionTick ||
+              run.postRestartTickAfterReset > 12 ||
+              run.postRestartAdvancedTick <= run.postRestartTickAfterReset
           ) {
             reasons.push(
               `Terminal outcome restart did not cleanly reset and advance ticks on "${vp.id}"`,
             );
           }
-          if (
-            !run.outcomeScreenshotPath ||
-            !run.outcomeScreenshotSha256Hex ||
-            !listedFrames.has(run.outcomeScreenshotPath)
-          ) {
+          const captures = [
+            [run.beforeScreenshotPath, run.beforeScreenshotSha256Hex],
+            [run.outcomeScreenshotPath, run.outcomeScreenshotSha256Hex],
+            [run.postRestartScreenshotPath, run.postRestartScreenshotSha256Hex],
+          ];
+          if (captures.some(([file, digest]) => !file || !digest || !listedFrames.has(file)) ||
+            new Set(captures.map(([file]) => file)).size !== captures.length) {
             reasons.push(
-              `Missing digest-bound outcome screenshot for "${outcomeSpec.outcome}" on "${vp.id}"`,
+              `Missing digest-bound terminal screenshots for "${outcomeSpec.outcome}" on "${vp.id}"`,
             );
           }
         }
@@ -1388,17 +1397,17 @@ export function evaluatePromotionGate(
 
   if (profile.requiresFourWheelRotation) {
     const wheelRuns = ev.wheelRotationEvidence ?? [];
-    const invalidWheel = wheelRuns.find((w) => !w.passed || w.usedFallbackOrAccentOnly || w.wheelCount !== 4);
-    const passedWheel = wheelRuns.filter((w) => w.passed && !w.usedFallbackOrAccentOnly && w.wheelCount === 4);
-    if (invalidWheel || passedWheel.length === 0) {
-      const detail =
-        invalidWheel?.failureReason ??
-        (invalidWheel?.usedFallbackOrAccentOnly
-          ? `fallback/rim-accent-only wheel rig on "${invalidWheel.viewportId}"`
-          : invalidWheel
-            ? `expected 4 wheels on "${invalidWheel.viewportId}", got ${invalidWheel.wheelCount}`
-            : "missing 4-wheel scene-graph transform evidence");
-      reasons.push(`Four-wheel rotation gate failed: ${detail}`);
+    for (const { id } of profile.viewports) {
+      const matches = wheelRuns.filter((wheel) => wheel.viewportId === id);
+      const [wheel] = matches;
+      if (matches.length !== 1 || !wheel?.passed || wheel.usedFallbackOrAccentOnly || wheel.wheelCount !== 4 ||
+        new Set(wheel.detectedRoles).size !== 4 || wheel.straightDisplacementMeters < 0.35 ||
+        !wheel.spinAngleDeltasRad || Object.values(wheel.spinAngleDeltasRad).some((spin) => spin < 0.15) ||
+        wheel.frontSteerDeflectionRad === undefined || wheel.frontSteerDeflectionRad < 0.06 ||
+        wheel.rearSteerDeflectionRad === undefined || wheel.rearSteerDeflectionRad > Math.max(0.03, wheel.frontSteerDeflectionRad * 0.35) ||
+        (wheel.caliperMaxSpinDeltaRad ?? 0) > 0.05 || wheel.caliperSteerFollowsFront === false) {
+        reasons.push(`Four-wheel rotation gate failed on "${id}": ${wheel?.failureReason ?? "missing or invalid scene-graph transform evidence"}`);
+      }
     }
   }
 
@@ -1532,6 +1541,7 @@ export const GameSnapshotSchema = z.object({
   phase: z.enum(["menu", "playing", "upgrade", "cleared", "failed", "paused"]),
   sceneId: z.string().min(1),
   tick: SafeNonNegativeIntSchema,
+  elapsedSec: z.number().finite().nonnegative().optional(),
   seed: z.number().int().refine(Number.isSafeInteger),
   metrics: z.record(z.union([z.number().finite(), z.string(), z.boolean()])),
   recentEvents: z.array(z.string()),

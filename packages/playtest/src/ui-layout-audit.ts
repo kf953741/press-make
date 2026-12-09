@@ -2343,7 +2343,6 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
 
     const isVirtualTouchControl = (el, st) => {
       if (isShellChromeControl(el)) return false;
-      if (String(getAttr(el, "data-pm-desktop-control") || "").toLowerCase() === "true") return false;
       const tag = String(el.tagName || "").toUpperCase();
       const role = String(getAttr(el, "role") || "").toLowerCase();
       const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button" ||
@@ -2911,7 +2910,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       overlappingControls: overlappingControls.slice(0, 32),
       offscreenElements: offscreenElements.slice(0, 32),
       safeAreaViolations: safeAreaViolations.slice(0, 32),
-      controls: controlRects.slice(0, 48).map(toSummary),
+      controls: [...controlRects.filter((control) => control.isVirtualTouchControl), ...controlRects.filter((control) => !control.isVirtualTouchControl)].slice(0, 48).map(toSummary),
       hudElements: hudRects.slice(0, 48).map(toSummary),
       ...(declaredGestureRegions.length > 0 ? { declaredGestureRegions: declaredGestureRegions.slice(0, 16) } : {}),
       issues,

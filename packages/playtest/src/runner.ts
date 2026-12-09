@@ -184,7 +184,7 @@ export interface PlaytestRunParams {
  * - Converts real gameplay UI interaction failures (e.g. unclickable start button) into structured failed assertions
  */
 export class PlaywrightPlaytestRunner {
-  readonly suiteVersion = "1.0.0" as const;
+  readonly suiteVersion = "1.1.0" as const;
 
   constructor(private readonly options: PlaywrightPlaytestRunnerOptions = {}) {}
 
@@ -2133,9 +2133,22 @@ export class PlaywrightPlaytestRunner {
         });
         await wheelPage.goto(url, { waitUntil: "domcontentloaded", timeout: effectiveBootTimeoutMs });
         await waitForPlaytestBootReady(wheelPage, true, effectiveBootTimeoutMs);
-        await wheelPage.waitForTimeout(100);
         await triggerRealStart(wheelCtx, wheelPage, vp, trace);
-        await wheelPage.waitForTimeout(120);
+        const advanceWheelTicks = async (ticks: number): Promise<void> => {
+          const start = await readSnapshotSafe(wheelPage);
+          if (!start.ok || start.snapshot.phase !== "playing") throw new Error("Wheel probe requires an active simulation");
+          const deadline = Date.now() + effectiveBootTimeoutMs;
+          while (Date.now() < deadline) {
+            params.signal?.throwIfAborted();
+            const current = await readSnapshotSafe(wheelPage);
+            if (!current.ok || current.snapshot.phase !== "playing" || current.snapshot.seed !== params.seed ||
+              current.snapshot.sceneId !== params.startSceneId) throw new Error("Wheel probe lost the active seed or scene");
+            if (current.snapshot.tick >= start.snapshot.tick + ticks) return;
+            await wheelPage.waitForTimeout(16);
+          }
+          throw new Error("Wheel probe simulation stopped advancing");
+        };
+        await advanceWheelTicks(1);
 
         const emptySample: SampledWheelRigSnapshot = {
           probeDetected: false,
@@ -2158,24 +2171,51 @@ export class PlaywrightPlaytestRunner {
         };
 
         const baseline = await sampleWheelRig();
-        // Straight drive with real input — take piecewise slices to eliminate 2π quaternion aliasing at high speed
-        await wheelPage.keyboard.down("KeyW");
-        await wheelPage.keyboard.down("ArrowUp");
+        const cdp = vp.hasTouch ? await wheelCtx.newCDPSession(wheelPage) : null;
+        const wheelTouchPoint = async (selector: string, id: number) => {
+          const target = wheelPage.locator(selector).first();
+          const box = await target.boundingBox({ timeout: effectiveBootTimeoutMs });
+          if (!box || await target.isDisabled()) throw new Error(`Wheel probe touch target unavailable: ${selector}`);
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          if (!(await target.evaluate((element, point) => element.contains(document.elementFromPoint(point.x, point.y)), { x, y }))) {
+            throw new Error(`Wheel probe touch target obstructed: ${selector}`);
+          }
+          return { x, y, id };
+        };
         const straightSamples: SampledWheelRigSnapshot[] = [];
-        for (let slice = 0; slice < 4; slice++) {
-          await wheelPage.waitForTimeout(105);
-          straightSamples.push(await sampleWheelRig());
+        let steer: SampledWheelRigSnapshot;
+        try {
+          const throttle = cdp && await wheelTouchPoint('[data-pm-action="move-forward"], [data-pm-control="throttle"], #touch-gas, #touch-forward', 1);
+          if (cdp && throttle) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [throttle] });
+          } else {
+            await wheelPage.keyboard.down("KeyW");
+            await wheelPage.keyboard.down("ArrowUp");
+          }
+          // Sample by gameplay ticks so a slower software renderer sees comparable motion.
+          for (let slice = 0; slice < 4; slice++) {
+            await advanceWheelTicks(6);
+            straightSamples.push(await sampleWheelRig());
+          }
+          if (cdp && throttle) {
+            const steerRight = await wheelTouchPoint('[data-pm-action="steer-right"], [data-pm-action="move-right"], #touch-right', 2);
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [throttle, steerRight] });
+          } else {
+            await wheelPage.keyboard.down("KeyD");
+            await wheelPage.keyboard.down("ArrowRight");
+          }
+          await advanceWheelTicks(12);
+          steer = await sampleWheelRig();
+        } finally {
+          if (cdp) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
+            await cdp.detach().catch(() => {});
+          } else {
+            for (const key of ["KeyD", "ArrowRight", "KeyW", "ArrowUp"]) await wheelPage.keyboard.up(key).catch(() => {});
+          }
         }
         const straight = straightSamples[straightSamples.length - 1] ?? baseline;
-        // Steer right while driving
-        await wheelPage.keyboard.down("KeyD");
-        await wheelPage.keyboard.down("ArrowRight");
-        await wheelPage.waitForTimeout(320);
-        const steer = await sampleWheelRig();
-        await wheelPage.keyboard.up("KeyD").catch(() => {});
-        await wheelPage.keyboard.up("ArrowRight").catch(() => {});
-        await wheelPage.keyboard.up("KeyW").catch(() => {});
-        await wheelPage.keyboard.up("ArrowUp").catch(() => {});
 
         vpWheelRotationEvidence = evaluateWheelRotationSamples({
           viewportId: vp.id,

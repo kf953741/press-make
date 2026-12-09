@@ -721,12 +721,10 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
             console.error(`[${SHELL_FRAME_ERROR_CODE}] Unhandled gameplay frame error: ${message}`, err);
           }
           try {
-            options.onFrameError?.(info);
+            if (options.onFrameError) options.onFrameError(info);
+            else showFallbackErrorOverlay(info);
           } catch {
-            // Observer failure must not break loop safety.
-          }
-          if (!options.onFrameError) {
-            showFallbackErrorOverlay(info);
+            if (options.onFrameError && !disposed) showFallbackErrorOverlay(info);
           }
         }
       }
@@ -739,6 +737,7 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
           consecutiveRenderErrors += 1;
           if (consecutiveRenderErrors >= RENDER_HALT_THRESHOLD) {
             renderHalted = true;
+            simulationLocked = true;
           }
           const message = err instanceof Error ? err.message : String(err);
           const info: ThreeGameShellFrameError = {
@@ -756,12 +755,10 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
             console.error(`[${SHELL_RENDER_ERROR_CODE}] Unhandled WebGL render error: ${message}`, err);
           }
           try {
-            options.onFrameError?.(info);
+            if (options.onFrameError) options.onFrameError(info);
+            else if (renderHalted) showFallbackErrorOverlay(info);
           } catch {
-            // Observer failure must not break loop safety.
-          }
-          if (!options.onFrameError && renderHalted) {
-            showFallbackErrorOverlay(info);
+            if (options.onFrameError && renderHalted && !disposed) showFallbackErrorOverlay(info);
           }
         }
       }

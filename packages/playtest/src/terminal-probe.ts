@@ -60,6 +60,7 @@ export const IN_PAGE_INSPECT_OUTCOME_UI_FN = `(() => {
     '[data-pm-outcome="true"]',
     '[data-pm-outcome-owner]',
     '.pm-orig-outcome',
+    'dialog[open]',
     '[role="dialog"]',
     '[aria-modal="true"]',
     '#end',
@@ -116,8 +117,7 @@ export const IN_PAGE_INSPECT_OUTCOME_UI_FN = `(() => {
       const buttons = Array.from(dialogRoot.querySelectorAll('button, [role="button"]')).filter((el) => isVis(el));
       btn =
         buttons.find((el) => /restart|replay|again|retry|重开|再来|重新开始|再玩/i.test((el.textContent || "") + " " + (el.id || ""))) ||
-        buttons[0] ||
-        null;
+          null;
     }
     if (!btn) {
       restartButton = { found: false, clickable: false, x: 0, y: 0, selectorHint: "", reason: "no visible restart button inside outcome dialog" };
@@ -195,10 +195,9 @@ async function inspectOutcomeUi(page: Page): Promise<InspectedOutcomeDialog> {
   };
 }
 
-async function runSingleTerminalOutcomeProbe(params: {
+interface TerminalProbeParams {
   readonly viewport: ViewportPreset;
   readonly spec: TerminalOutcomeProbeSpec;
-  readonly requireRestartAfterOutcome: boolean;
   readonly url: string;
   readonly seed: number;
   readonly startSceneId: string;
@@ -212,8 +211,117 @@ async function runSingleTerminalOutcomeProbe(params: {
   readonly parentPageErrors: string[];
   readonly hosts: TerminalProbeHostHooks;
   readonly signal?: AbortSignal;
-}): Promise<TerminalOutcomeRunEvidence> {
-  const { viewport, spec, seed, startSceneId, requireRestartAfterOutcome } = params;
+}
+
+async function prepareTerminalRun(
+  session: Awaited<ReturnType<TerminalProbeHostHooks["openIsolatedPage"]>>,
+  params: TerminalProbeParams,
+  trace: InputTraceStep[],
+): Promise<GameSnapshot> {
+  const { viewport, spec, seed, startSceneId, bootTimeoutMs } = params;
+  const { page, context } = session;
+  params.signal?.throwIfAborted();
+  await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
+  await params.hosts.waitForBootReady(page, bootTimeoutMs);
+  if ((await readSnapshotSafe(page))?.phase !== "menu") {
+    throw new Error("Terminal probe requires a menu state before sending real Start input");
+  }
+  await params.hosts.triggerRealStart(context, page, viewport, trace);
+  await page.waitForFunction(
+    () => {
+      const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } | null } }).__PRESSMAKE__;
+      return hook?.getSnapshot?.()?.phase === "playing";
+    },
+    undefined,
+    { timeout: 2500, polling: 40 },
+  );
+  const playing = await readSnapshotSafe(page);
+  if (!playing || playing.phase !== "playing" || playing.seed !== seed || playing.sceneId !== startSceneId) {
+    throw new Error("Terminal probe could not start the requested seed and scene");
+  }
+  let baseline: GameSnapshot | null = playing;
+  if (spec.setup) {
+    const prepared = await page.evaluate(async ({ hookId, params: hookParams }) => {
+      const win = window as unknown as {
+        __PRESSMAKE__?: {
+          prepareTerminalScenario?: (id: string, p?: Record<string, unknown>) => unknown;
+          getSnapshot?: () => unknown;
+        };
+        __PRESSMAKE_TERMINAL_SCENARIOS__?: Record<string, (p?: Record<string, unknown>) => unknown>;
+      };
+      let result: unknown;
+      if (typeof win.__PRESSMAKE__?.prepareTerminalScenario === "function") {
+        result = await win.__PRESSMAKE__.prepareTerminalScenario(hookId, hookParams);
+      } else {
+        const fn = win.__PRESSMAKE_TERMINAL_SCENARIOS__?.[hookId];
+        if (typeof fn !== "function") return { invoked: false };
+        result = await fn(hookParams);
+      }
+      // Read the origin tick in the same browser turn as setup. A separate
+      // CDP call can land several frames later under SwiftShader.
+      return { invoked: result !== false, snapshot: win.__PRESSMAKE__?.getSnapshot?.() };
+    }, spec.setup);
+    if (!prepared.invoked) throw new Error(`Missing or failed terminal setup hook "${spec.setup.hookId}"`);
+    const parsed = GameSnapshotSchema.safeParse(prepared.snapshot);
+    baseline = parsed.success ? parsed.data : null;
+  }
+  const ui = await inspectOutcomeUi(page);
+  if (ui.visibleOutcomeDialogCount > 0 && baseline?.phase === "playing") {
+    throw new Error("Terminal outcome UI appeared without real gameplay input");
+  }
+  if (!baseline || baseline.phase !== "playing" || baseline.seed !== seed ||
+    baseline.sceneId !== startSceneId || baseline.tick < playing.tick ||
+    ui.visibleOutcomeDialogCount > 0 || ui.visibleErrorOverlay) {
+    throw new Error("Terminal setup must leave the same simulation playing before input and without an outcome dialog");
+  }
+  return baseline;
+}
+
+async function verifyIdleControl(
+  params: TerminalProbeParams,
+  elapsedTicks: number,
+): Promise<number> {
+  const control = await params.hosts.openIsolatedPage(params.viewport);
+  try {
+    const baseline = await prepareTerminalRun(control, params, []);
+    const originTick = params.spec.setup ? baseline.tick : 0;
+    let current = baseline;
+    const deadline = Date.now() + params.bootTimeoutMs;
+    do {
+      params.signal?.throwIfAborted();
+      if (current.phase !== "playing" || current.seed !== params.seed || current.sceneId !== params.startSceneId) {
+        throw new Error("Terminal outcome or scene change occurred without real gameplay input");
+      }
+      if (params.spec.metric && current.metrics[params.spec.metric.name] === params.spec.metric.equals) {
+        throw new Error("Terminal gameplay metric also changed without input");
+      }
+      if (current.tick >= originTick + elapsedTicks) {
+        const ui = await inspectOutcomeUi(control.page);
+        const atComparison = await readSnapshotSafe(control.page);
+        if (atComparison?.phase !== "playing" || ui.visibleOutcomeDialogCount || ui.visibleErrorOverlay) {
+          throw new Error("Terminal UI appeared without real gameplay input");
+        }
+        return current.tick - originTick;
+      }
+      await control.page.waitForTimeout(25);
+      const next = await readSnapshotSafe(control.page);
+      if (!next || next.tick < current.tick) throw new Error("Idle terminal control lost simulation state");
+      current = next;
+    } while (Date.now() < deadline);
+    throw new Error("Idle terminal control could not advance to the active run’s transition tick");
+  } finally {
+    await control.close();
+    params.parentConsoleErrors.push(...control.consoleErrors);
+    params.parentWaivedConsoleErrors.push(...control.waivedConsoleErrors);
+    params.parentPageErrors.push(...control.pageErrors);
+    if (!params.signal?.aborted && (control.consoleErrors.length || control.pageErrors.length)) {
+      throw new Error("Runtime errors in idle terminal control");
+    }
+  }
+}
+
+async function runSingleTerminalOutcomeProbe(params: TerminalProbeParams): Promise<TerminalOutcomeRunEvidence> {
+  const { viewport, spec, seed, startSceneId } = params;
   const session = await params.hosts.openIsolatedPage(viewport);
   const { context, page, consoleErrors, waivedConsoleErrors, pageErrors } = session;
 
@@ -228,6 +336,7 @@ async function runSingleTerminalOutcomeProbe(params: {
   let postRestartScreenshotPath: string | undefined;
   let postRestartScreenshotSha256Hex: string | undefined;
   let baselineTick = 0;
+  let idleComparedTicks: number | undefined;
   let transitionTick = 0;
   let reachedPhase: "cleared" | "failed" = spec.outcome;
   let visibleOutcomeDialogCount = 0;
@@ -242,86 +351,19 @@ async function runSingleTerminalOutcomeProbe(params: {
   let failureReason: string | undefined;
 
   try {
-    params.signal?.throwIfAborted();
-    await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.bootTimeoutMs });
-    await params.hosts.waitForBootReady(page, params.bootTimeoutMs);
-    await page.waitForTimeout(120);
-
-    await params.hosts.triggerRealStart(context, page, viewport, params.trace);
-    await page.waitForFunction(
-      () => {
-        const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } | null } }).__PRESSMAKE__;
-        return hook?.getSnapshot?.()?.phase === "playing";
-      },
-      undefined,
-      { timeout: 2500, polling: 40 },
-    ).catch(() => {});
-    await page.waitForTimeout(80);
-
-    const playingSnap = await readSnapshotSafe(page);
-    if (!playingSnap || playingSnap.phase !== "playing") {
-      failureReason = `Game did not enter playing phase before terminal probe (${playingSnap?.phase ?? "null"})`;
-    } else if (playingSnap.seed !== seed || playingSnap.sceneId !== startSceneId) {
-      failureReason = `Terminal probe seed/scene mismatch on start: got (${playingSnap.seed}, ${playingSnap.sceneId}), expected (${seed}, ${startSceneId})`;
-    }
-
-    // Controlled optional near-finish setup: ONLY positions the same active simulation BEFORE the final physical event!
-    if (!failureReason && spec.setup) {
-      const setupResult = await page.evaluate(
-        ({ hookId, hookParams }: { hookId: string; hookParams?: Record<string, string | number | boolean> }) => {
-          const win = window as unknown as {
-            __PRESSMAKE__?: { prepareTerminalScenario?: (id: string, p?: Record<string, unknown>) => unknown };
-            __PRESSMAKE_TERMINAL_SCENARIOS__?: Record<string, (p?: Record<string, unknown>) => unknown>;
-          };
-          const fn =
-            typeof win.__PRESSMAKE__?.prepareTerminalScenario === "function"
-              ? (id: string, p?: Record<string, unknown>) => win.__PRESSMAKE__!.prepareTerminalScenario!(id, p)
-              : typeof win.__PRESSMAKE_TERMINAL_SCENARIOS__?.[hookId] === "function"
-                ? (_id: string, p?: Record<string, unknown>) => win.__PRESSMAKE_TERMINAL_SCENARIOS__![hookId]!(p)
-                : null;
-          if (!fn) return { invoked: false, error: `Missing terminal setup hook "${hookId}"` };
-          try {
-            const ret = fn(hookId, hookParams);
-            if (ret === false) return { invoked: false, error: `Terminal setup hook "${hookId}" returned false` };
-            return { invoked: true };
-          } catch (err) {
-            return { invoked: false, error: err instanceof Error ? err.message : String(err) };
-          }
-        },
-        { hookId: spec.setup.hookId, ...(spec.setup.params ? { hookParams: spec.setup.params } : {}) },
-      );
-      if (!setupResult.invoked) {
-        failureReason = setupResult.error ?? `Failed to invoke terminal setup hook "${spec.setup.hookId}"`;
-      } else {
-        setupHookUsed = spec.setup.hookId;
-        await page.waitForTimeout(40);
-        const afterSetupSnap = await readSnapshotSafe(page);
-        const uiAfterSetup = await inspectOutcomeUi(page);
-        if (!afterSetupSnap || afterSetupSnap.phase !== "playing") {
-          failureReason = `Terminal setup hook "${spec.setup.hookId}" directly changed phase to "${afterSetupSnap?.phase ?? "null"}" instead of preparing a pre-finish playing state`;
-        } else if (afterSetupSnap.seed !== seed || afterSetupSnap.sceneId !== startSceneId) {
-          failureReason = `Terminal setup hook "${spec.setup.hookId}" mutated seed/scene`;
-        } else if (uiAfterSetup.visibleOutcomeDialogCount > 0) {
-          failureReason = `Terminal setup hook "${spec.setup.hookId}" opened an outcome dialog before real input`;
-        } else {
-          baselineTick = afterSetupSnap.tick;
-        }
-      }
-    } else if (!failureReason && playingSnap) {
-      baselineTick = playingSnap.tick;
-    }
-
-    // Capture pre-input baseline screenshot
-    if (!failureReason) {
-      const beforePng = await page.screenshot({ path: beforeFile, scale: "css" });
-      beforeScreenshotPath = formatStoredEvidencePath(beforeFile, params.evidenceBaseDir);
-      beforeScreenshotSha256Hex = sha256Hex(beforePng);
-    }
+    const baseline = await prepareTerminalRun(session, params, params.trace);
+    baselineTick = baseline.tick;
+    setupHookUsed = spec.setup?.hookId;
+    const beforePng = await page.screenshot({ path: beforeFile, scale: "css" });
+    beforeScreenshotPath = formatStoredEvidencePath(beforeFile, params.evidenceBaseDir);
+    beforeScreenshotSha256Hex = sha256Hex(beforePng);
+    params.frames.push(beforeFile);
 
     // Dispatch real bounded keyboard (desktop) / CDP touch (mobile) inputs
     if (!failureReason) {
       const cdp = await context.newCDPSession(page);
       try {
+        const firstInput = params.trace.length;
         observableDetail = await replayExperience(
           {
             action: spec.action,
@@ -337,10 +379,18 @@ async function runSingleTerminalOutcomeProbe(params: {
             send: (method, args) => cdp.send(method, args),
             evaluate: (script) => page.evaluate(script),
             readSnapshot: () => readSnapshotSafe(page),
-            pause: (ms) => page.waitForTimeout(ms),
+            pause: (ms) => {
+              params.signal?.throwIfAborted();
+              return page.waitForTimeout(ms);
+            },
           },
           params.trace,
         );
+        if (!params.trace.slice(firstInput).some((step) =>
+          step.action === "key_down" || step.action === "pointer_tap" || step.action === "pointer_drag"
+        )) {
+          throw new Error("Terminal probe did not deliver any gameplay input");
+        }
       } catch (err) {
         if (params.signal?.aborted) throw err;
         failureReason = `Terminal real input replay failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -381,6 +431,14 @@ async function runSingleTerminalOutcomeProbe(params: {
       } else {
         reachedPhase = endSnap.phase;
         transitionTick = endSnap.tick;
+        if (!spec.metric) {
+          const events = endSnap.recentEvents.filter((event) => !baseline.recentEvents.includes(event));
+          if (events.length) {
+            observableDetail = `Gameplay events: ${events.join(", ")}`;
+          } else if (spec.setup) {
+            failureReason = "A near-finish probe requires a changed gameplay metric or a new gameplay event";
+          }
+        }
       }
     }
 
@@ -403,10 +461,10 @@ async function runSingleTerminalOutcomeProbe(params: {
     }
 
     // Click/tap the dialog's own real restart button and verify clean reset + forward tick advancement
-    if (!failureReason && requireRestartAfterOutcome) {
+    if (!failureReason) {
       const { x, y, selectorHint } = uiInspection.restartButton;
       params.trace.push({ tick: transitionTick, action: "click_selector", selector: selectorHint || "#btn-restart" });
-      if (viewport.hasTouch || viewport.isMobile) {
+      if (viewport.hasTouch) {
         await params.hosts.tapPoint(context, page, x, y);
       } else {
         await page.mouse.click(x, y);
@@ -427,8 +485,11 @@ async function runSingleTerminalOutcomeProbe(params: {
         failureReason = `Clicking outcome restart button did not return to playing phase (got "${resetSnap?.phase ?? "null"}")`;
       } else if (resetSnap.seed !== seed || resetSnap.sceneId !== startSceneId) {
         failureReason = `Outcome restart changed seed/scene: got (${resetSnap.seed}, ${resetSnap.sceneId}), expected (${seed}, ${startSceneId})`;
-      } else if (resetSnap.tick >= transitionTick && transitionTick > 10) {
+      } else if (resetSnap.tick >= transitionTick || resetSnap.tick > 12 ||
+        (resetSnap.elapsedSec !== undefined && resetSnap.elapsedSec > 0.25)) {
         failureReason = `Outcome restart did not reset simulation tick (before=${transitionTick}, after=${resetSnap.tick})`;
+      } else if (spec.metric && resetSnap.metrics[spec.metric.name] === spec.metric.equals) {
+        failureReason = `Outcome restart retained terminal gameplay metric "${spec.metric.name}"`;
       } else if (uiAfterRestart.visibleOutcomeDialogCount > 0) {
         failureReason = `Stale outcome dialog remained visible after restart (${uiAfterRestart.dialogTags.join(", ")})`;
       } else if (uiAfterRestart.visibleErrorOverlay) {
@@ -453,11 +514,19 @@ async function runSingleTerminalOutcomeProbe(params: {
             const restartPng = await page.screenshot({ path: restartFile, scale: "css" });
             postRestartScreenshotPath = formatStoredEvidencePath(restartFile, params.evidenceBaseDir);
             postRestartScreenshotSha256Hex = sha256Hex(restartPng);
+            params.frames.push(restartFile);
           } catch {
             // optional diagnostic capture
           }
         }
       }
+    }
+
+    if (!failureReason && (!outcomeScreenshotSha256Hex || !postRestartScreenshotSha256Hex)) {
+      failureReason = "Missing terminal outcome or restart screenshot";
+    }
+    if (!failureReason) {
+      idleComparedTicks = await verifyIdleControl(params, transitionTick - (spec.setup ? baselineTick : 0));
     }
 
     // Drain any trailing error events
@@ -486,6 +555,7 @@ async function runSingleTerminalOutcomeProbe(params: {
     sceneId: startSceneId,
     ...(setupHookUsed ? { setupHookUsed } : {}),
     baselineTick,
+    ...(idleComparedTicks !== undefined ? { idleComparedTicks } : {}),
     transitionTick,
     reachedPhase,
     visibleOutcomeDialogCount,
@@ -542,7 +612,6 @@ export async function runTerminalPlaytestForViewport(params: {
     const run = await runSingleTerminalOutcomeProbe({
       viewport: params.viewport,
       spec,
-      requireRestartAfterOutcome: params.terminalPlaytest.requireRestartAfterOutcome !== false,
       url: params.url,
       seed: params.seed,
       startSceneId: params.startSceneId,

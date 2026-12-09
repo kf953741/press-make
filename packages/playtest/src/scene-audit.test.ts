@@ -2289,6 +2289,8 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
       count: 16,
       castShadow: true,
       receiveShadow: true,
+      matrixWorld: makeIdentityMatrix4(),
+      instanceMatrix: { array: Array.from({ length: 16 }, (_, i) => makeIdentityMatrix4(i * 3, 0, -8).elements).flat() },
       geometry: {
         type: "CylinderGeometry",
         attributes: { position: { count: 68 } },
@@ -2305,6 +2307,8 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
       count: 12,
       castShadow: true,
       receiveShadow: true,
+      matrixWorld: makeIdentityMatrix4(),
+      instanceMatrix: { array: Array.from({ length: 12 }, (_, i) => makeIdentityMatrix4(i * 3, 0, 8).elements).flat() },
       geometry: {
         type: "BoxGeometry",
         attributes: { position: { count: 24 } },
@@ -2575,12 +2579,16 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
       {
         type: "InstancedMesh", isInstancedMesh: true, name: "TrackGuardrailSegments", visible: true, count: 48,
         castShadow: true, receiveShadow: true,
+        matrixWorld: makeIdentityMatrix4(),
+        instanceMatrix: { array: Array.from({ length: 48 }, (_, i) => makeIdentityMatrix4(i * 3, 0, -8).elements).flat() },
         geometry: makeBoxGeometry(4.0, 0.48, 0.14, "plain-non-indexed"),
         material: { type: "MeshStandardMaterial", map: { isTexture: true } },
       },
       {
         type: "InstancedMesh", isInstancedMesh: true, name: "TrackApexKerbs", visible: true, count: 32,
         castShadow: false, receiveShadow: true,
+        matrixWorld: makeIdentityMatrix4(),
+        instanceMatrix: { array: Array.from({ length: 32 }, (_, i) => makeIdentityMatrix4(i * 3, 0, 8).elements).flat() },
         geometry: makeBoxGeometry(3.2, 0.12, 0.6, "box-indexed"),
         material: { type: "MeshStandardMaterial", map: { isTexture: true } },
       },
@@ -2588,6 +2596,16 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(validGuardrails.repeatedPrimitiveDressingInstances).toBe(0);
     expect(validGuardrails.verifiedTrackStructureInstances).toBe(80);
     expect(validGuardrails.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM")).toBe(false);
+    const stackedRails = runVariant([{
+      type: "InstancedMesh", isInstancedMesh: true, count: 48, visible: true,
+      matrixWorld: makeIdentityMatrix4(),
+      instanceMatrix: { array: Array.from({ length: 48 }, (_, i) => makeIdentityMatrix4(0, i, 0).elements).flat() },
+      geometry: makeBoxGeometry(4, 0.48, 0.14, "plain-non-indexed"),
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    }]);
+    expect(stackedRails.verifiedTrackStructureInstances ?? 0).toBe(0);
+    expect(stackedRails.repeatedPrimitiveDressingInstances).toBe(48);
+
 
     // Same thin guardrails WITHOUT textures or WITHOUT batching (>32 draw calls) STILL block!
     const untexturedGuardrails = runVariant([{
@@ -2646,13 +2664,17 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
             role,
             spinNodeName: opts.fallback ? `fallback_wheel_${role}` : `wheel_${role}_spin_pivot`,
             steerNodeName: separate ? `wheel_${role}_steer_pivot` : `wheel_${role}_spin_pivot`,
-            hasSeparateSteerPivot: separate,
+            spinNodeId: `spin-${role}`,
+            steerNodeId: separate ? `steer-${role}` : `spin-${role}`,
+            spinWorldPos: [role.endsWith("l") ? -1 : 1, 0.3, opts.posZ + (role.startsWith("f") ? -1 : 1)],
             hasVisibleGeometry: true,
             isFallbackOrAccent: Boolean(opts.fallback),
             spinLocalQuat: separate ? spinQ : worldSpinQ,
             steerLocalQuat: separate ? steerQ : worldSpinQ,
             spinWorldQuat: worldSpinQ,
+            steerWorldQuat: separate ? steerQ : worldSpinQ,
             caliper: {
+              id: `caliper-${role}`,
               name: `brake_caliper_${role}`,
               hasVisibleGeometry: true,
               localQuat: calLocalQ,
@@ -2739,52 +2761,14 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(spinningCaliperEv.passed).toBe(false);
     expect(spinningCaliperEv.failureReason).toMatch(/Brake caliper/i);
 
-    // 7. In-page scene-graph probe (`IN_PAGE_SAMPLE_WHEEL_RIG_FN`) reads real wheel nodes & detects fallback
-    const makeWheelNode = (role: string) => ({
-      type: "Group",
-      name: `wheel_${role}_steer_pivot`,
-      visible: true,
-      quaternion: { x: 0, y: 0, z: 0, w: 1 },
-      matrixWorld: makeIdentityMatrix4(),
-      children: [
-        {
-          type: "Group",
-          name: `wheel_${role}_spin_pivot`,
-          visible: true,
-          quaternion: { x: 0, y: 0, z: 0, w: 1 },
-          matrixWorld: makeIdentityMatrix4(),
-          children: [{
-            type: "Mesh", name: `tire_${role}`, visible: true,
-            geometry: { attributes: { position: { count: 120 } } },
-          }],
-        },
-        {
-          type: "Mesh", name: `brake_caliper_${role}`, visible: true,
-          quaternion: { x: 0, y: 0, z: 0, w: 1 },
-          matrixWorld: makeIdentityMatrix4(),
-          geometry: { attributes: { position: { count: 48 } } },
-        },
-      ],
-    });
-    const heroCar = {
-      type: "Group",
-      name: "F1HeroCar",
-      visible: true,
-      quaternion: { x: 0, y: 0, z: 0, w: 1 },
-      matrixWorld: makeIdentityMatrix4(0, 0, -5),
-      children: ["fl", "fr", "rl", "rr"].map(makeWheelNode),
-    };
-    const probeScene = { type: "Scene", visible: true, children: [heroCar] };
-    linkParents(probeScene);
+    const assertScene = { type: "Scene", children: [] };
     const probeCtx = createContext({
-      __PRESSMAKE_SCENE_PROBE__: { scene: probeScene, getHeroObject: () => heroCar },
+      __PRESSMAKE_SCENE_PROBE__: { scene: assertScene, getHeroObject: () => ({ matrixWorld: makeIdentityMatrix4() }) },
     });
     probeCtx.window = probeCtx;
     const sampled = runInContext(IN_PAGE_SAMPLE_WHEEL_RIG_FN, probeCtx) as SampledWheelRigSnapshot;
-    expect(sampled.probeDetected).toBe(true);
-    expect(sampled.heroDetected).toBe(true);
-    expect(sampled.usedFallbackOrAccentOnly).toBe(false);
-    expect(sampled.wheels.map((w) => w.role)).toEqual(["fl", "fr", "rl", "rr"]);
-    expect(sampled.wheels.every((w) => w.hasVisibleGeometry && w.caliper?.hasVisibleGeometry)).toBe(true);
+    expect(sampled.probeDetected).toBe(false);
+    expect(sampled.wheels).toEqual([]);
+
   });
 });

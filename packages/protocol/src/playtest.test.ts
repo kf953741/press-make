@@ -643,6 +643,7 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       seed: 42,
       sceneId: "circuit",
       baselineTick: 12,
+      idleComparedTicks: 54,
       transitionTick: 54,
       reachedPhase: "cleared" as const,
       visibleOutcomeDialogCount: 1,
@@ -681,7 +682,7 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       terminalPlaytest: finiteTerminal,
       contactSheetPaths: [
         ...finiteProfile.viewports.map((vp) => `evidence/${vp.id}-frame.png`),
-        ...finiteProfile.viewports.map((vp) => `evidence/${vp.id}-outcome.png`),
+        ...finiteProfile.viewports.flatMap((vp) => ["before", "outcome", "restart"].map((stage) => `evidence/${vp.id}-${stage}.png`)),
       ],
       assertions: [
         ...finiteProfile.viewports.map((vp) => ({
@@ -732,6 +733,21 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       ],
     });
     expect(evaluatePromotionGate(fallbackWheelEv, finiteProfile, expected).promotable).toBe(false);
+
+    const staleOrIncomplete = {
+      ...fullPassingEv,
+      terminalEvidence: [
+        { ...makeValidTerminalRun("desktop"), idleComparedTicks: 1, restartedCleanly: false },
+        makeValidTerminalRun("mobile"),
+      ],
+      wheelRotationEvidence: [makeValidWheelEv("desktop")],
+    };
+    const incomplete = evaluatePromotionGate(staleOrIncomplete, finiteProfile, expected);
+    expect(incomplete.reasons).toEqual(expect.arrayContaining([
+      expect.stringContaining("idle control"),
+      expect.stringContaining("restart did not cleanly reset"),
+      expect.stringContaining('Four-wheel rotation gate failed on "mobile"'),
+    ]));
 
     // Endless profile without requiresFourWheelRotation does NOT require terminalEvidence
     const endlessProfile: PlaytestProfile = {

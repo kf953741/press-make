@@ -16,25 +16,30 @@ import { PlaywrightPlaytestRunner } from "./runner.js";
 import { IN_PAGE_INSPECT_OUTCOME_UI_FN } from "./terminal-probe.js";
 import { IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN, evaluateUiLayoutAudit } from "./ui-layout-audit.js";
 
-async function buildSealedHtmlArtifact(rootDir: string, name: string, html: string): Promise<BuiltArtifact> {
+async function buildSealedHtmlArtifact(rootDir: string, name: string, html: string, includeThree = false): Promise<BuiltArtifact> {
   const distDir = path.join(rootDir, name, "dist");
   await mkdir(distDir, { recursive: true });
-  const htmlBuf = Buffer.from(html, "utf8");
-  await writeFile(path.join(distDir, "index.html"), htmlBuf);
+  const files = [["index.html", Buffer.from(html, "utf8"), "text/html; charset=utf-8"]] as Array<[string, Buffer, string]>;
+  if (includeThree) {
+    const requireThree = createRequire(new URL("../../three-runtime/package.json", import.meta.url));
+    const threeRoot = path.resolve(path.dirname(requireThree.resolve("three")), "..");
+    for (const file of ["three.module.js", "three.core.js"]) {
+      files.push([file, await readFile(path.join(threeRoot, "build", file)), "text/javascript"]);
+    }
+  }
+  for (const [file, bytes] of files) await writeFile(path.join(distDir, file), bytes);
   const hashed = normalizeAndHashManifest({
     schemaVersion: 1,
     engineId: "three-3d",
     entry: "index.html",
     servingProfile: "standard-static",
-    files: [
-      {
-        path: "index.html",
-        bytes: htmlBuf.byteLength,
-        sha256Hex: sha256Hex(htmlBuf),
-        contentType: "text/html; charset=utf-8",
-      },
-    ],
-    totalBytes: htmlBuf.byteLength,
+    files: files.map(([file, bytes, contentType]) => ({
+      path: file,
+      bytes: bytes.byteLength,
+      sha256Hex: sha256Hex(bytes),
+      contentType,
+    })),
+    totalBytes: files.reduce((total, [, bytes]) => total + bytes.byteLength, 0),
   });
   return {
     manifest: hashed.canonicalManifest,
@@ -49,8 +54,8 @@ async function buildSealedHtmlArtifact(rootDir: string, name: string, html: stri
 function makeThreeGameArtifactHtml(opts: {
   leakTouchOnDesktop?: boolean;
   throwShellFrameErrorAtTick?: number;
-  terminalMode?: "healthy" | "error-on-finish" | "duplicate-dialog" | "broken-restart" | "fake-setup-phase";
-  wheelRigMode?: "valid" | "static" | "fallback" | "rear-steer" | "spinning-caliper";
+  terminalMode?: "healthy" | "error-on-finish" | "duplicate-dialog" | "broken-restart" | "fake-setup-phase" | "setup-arms-auto-finish";
+  wheelRigMode?: "valid" | "static" | "fallback" | "rear-steer" | "spinning-caliper" | "hidden-tires";
 }): string {
   const leakTouch = Boolean(opts.leakTouchOnDesktop);
   const frameErrTick = opts.throwShellFrameErrorAtTick ?? 0;
@@ -85,7 +90,7 @@ function makeThreeGameArtifactHtml(opts: {
   <button id="btn-start" type="button">Start</button>
   <button id="btn-hud-restart" type="button" hidden>Restart</button>
   <div id="touch-controls" class="pm-orig-touch" hidden>
-    <button id="touch-right" type="button" class="touch-btn right" data-pm-action="move-right" data-pm-control="move-right">RIGHT</button>
+    <button id="touch-right" type="button" class="touch-btn right" data-pm-action="move-right" data-pm-control="move-right" ${leakTouch ? 'data-pm-desktop-control="true"' : ""}>RIGHT</button>
     <button id="touch-gas" type="button" class="touch-btn" data-pm-action="touch-gas" data-pm-control="throttle">GAS</button>
   </div>
   <div id="shell-outcome" class="pm-orig-outcome" role="dialog" aria-modal="true" data-pm-outcome-owner="shell" hidden>
@@ -107,7 +112,8 @@ function makeThreeGameArtifactHtml(opts: {
       <button id="btn-error-restart" type="button">Restart</button>
     </div>
   </div>
-  <script>
+  <script type="module">
+    ${opts.wheelRigMode ? 'import * as THREE from "./three.module.js";' : ""}
     const qs = new URLSearchParams(location.search);
     const initialSeed = Number.parseInt(qs.get("seed") ?? "42", 10) || 42;
     const sceneId = qs.get("scene") || "circuit";
@@ -156,6 +162,7 @@ function makeThreeGameArtifactHtml(opts: {
       playerY: 220,
       carZ: 0,
       finishZ: -50,
+      autoFinishAfterTick: Infinity,
       wheelSpinRad: 0,
       steerRad: 0,
       simLocked: false,
@@ -164,117 +171,46 @@ function makeThreeGameArtifactHtml(opts: {
     };
     const input = { gas: false, right: false };
 
-    // Live quaternion & scene-graph wheel rig for IN_PAGE_SAMPLE_WHEEL_RIG_FN
-    const quatAxisAngle = (axis, rad) => {
-      const s = Math.sin(rad / 2), c = Math.cos(rad / 2);
-      return axis === "x" ? { x: s, y: 0, z: 0, w: c } : { x: 0, y: s, z: 0, w: c };
-    };
-    const quatMul = (a, b) => ({
-      x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-      y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-      z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-      w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-    });
-    const matFromQuatPos = (q, tx, ty, tz) => {
-      const { x, y, z, w } = q;
-      const x2 = x + x, y2 = y + y, z2 = z + z;
-      const xx = x * x2, xy = x * y2, xz = x * z2;
-      const yy = y * y2, yz = y * z2, zz = z * z2;
-      const wx = w * x2, wy = w * y2, wz = w * z2;
-      return {
-        elements: [
-          1 - (yy + zz), xy + wz, xz - wy, 0,
-          xy - wz, 1 - (xx + zz), yz + wx, 0,
-          xz + wy, yz - wx, 1 - (xx + yy), 0,
-          tx, ty, tz, 1,
-        ],
-      };
-    };
-
-    const wheelNodes = {};
-    const makeWheel = (role, ox, oz) => {
-      const isFallback = WHEEL_MODE === "fallback";
-      const tireMesh = {
-        type: "Mesh", isMesh: true, name: isFallback ? ("fallback_wheel_" + role + "_mesh") : ("tire_" + role), visible: true,
-        geometry: { attributes: { position: { count: 160 } }, boundingBox: { min: { x: -0.2, y: -0.35, z: -0.35 }, max: { x: 0.2, y: 0.35, z: 0.35 } } },
-        material: { type: "MeshStandardMaterial" },
-        children: [],
-      };
-      const spinPivot = {
-        type: "Group", name: isFallback ? ("fallback_wheel_" + role + "_spin_pivot") : ("wheel_" + role + "_spin_pivot"), visible: true,
-        userData: isFallback ? { pressmakeWheelMode: "rim-accent-only", pressmakeWheelSpinPivot: true, pressmakeWheelRole: role } : { pressmakeWheelSpinPivot: true, pressmakeWheelRole: role },
-        quaternion: { x: 0, y: 0, z: 0, w: 1 },
-        matrixWorld: matFromQuatPos({ x: 0, y: 0, z: 0, w: 1 }, ox, 0.35, oz),
-        children: [tireMesh],
-      };
-      const caliper = {
-        type: "Mesh", isMesh: true, name: "brake_caliper_" + role, visible: true,
-        userData: { pressmakeBrakeCaliper: true, pressmakeWheelRole: role },
-        quaternion: { x: 0, y: 0, z: 0, w: 1 },
-        matrixWorld: matFromQuatPos({ x: 0, y: 0, z: 0, w: 1 }, ox, 0.35, oz),
-        geometry: { attributes: { position: { count: 48 } }, boundingBox: { min: { x: -0.06, y: -0.1, z: -0.1 }, max: { x: 0.06, y: 0.1, z: 0.1 } } },
-        children: [],
-      };
-      const steerPivot = {
-        type: "Group", name: isFallback ? ("fallback_wheel_" + role + "_steer_pivot") : ("wheel_" + role + "_steer_pivot"), visible: true,
-        userData: { pressmakeWheelSteerPivot: true, pressmakeWheelRole: role },
-        quaternion: { x: 0, y: 0, z: 0, w: 1 },
-        matrixWorld: matFromQuatPos({ x: 0, y: 0, z: 0, w: 1 }, ox, 0.35, oz),
-        children: WHEEL_MODE === "spinning-caliper" ? [spinPivot] : [spinPivot, caliper],
-      };
-      if (WHEEL_MODE === "spinning-caliper") {
-        spinPivot.children.push(caliper);
-        caliper.parent = spinPivot;
-      } else {
-        caliper.parent = steerPivot;
+    let syncWheelSceneGraph = () => {};
+    ${opts.wheelRigMode ? `
+      const heroCar = new THREE.Group();
+      const scene = new THREE.Scene();
+      const wheelGroundGroup = new THREE.Group();
+      scene.add(heroCar, wheelGroundGroup);
+      const rig = { wheelGroundGroup, modelRoot: heroCar, mode: WHEEL_MODE === "fallback" ? "rim-accent-only" : "glb-wheels" };
+      wheelGroundGroup.userData.pressmakeWheelRig = rig;
+      window.__PRESSMAKE_VEHICLE_WHEEL_RIGS__ = [rig];
+      const wheelPivots = [];
+      const tireGeometry = new THREE.CylinderGeometry(0.35, 0.35, 0.4, 16).rotateZ(Math.PI / 2);
+      const tireMaterial = new THREE.MeshStandardMaterial({ color: 0x262b32 });
+      const caliperGeometry = new THREE.BoxGeometry(0.12, 0.2, 0.2);
+      const caliperMaterial = new THREE.MeshStandardMaterial({ color: 0xdf4545 });
+      for (const [role, x, z] of [["fl", -0.85, -1.5], ["fr", 0.85, -1.5], ["rl", -0.88, 1.45], ["rr", 0.88, 1.45]]) {
+        const steer = new THREE.Group();
+        const spin = new THREE.Group();
+        steer.position.set(x, 0.35, z);
+        steer.userData = { pressmakeWheelRole: "steer-pivot", pressmakeWheelSlot: role.toUpperCase() };
+        spin.userData = { pressmakeWheelRole: "spin-pivot", pressmakeWheelSlot: role.toUpperCase() };
+        const tire = new THREE.Mesh(tireGeometry, tireMaterial);
+        if (WHEEL_MODE === "hidden-tires") tire.material.colorWrite = false;
+        spin.add(tire);
+        const caliper = new THREE.Mesh(caliperGeometry, caliperMaterial);
+        caliper.userData = { pressmakeWheelRole: "caliper", pressmakeWheelSlot: role.toUpperCase() };
+        (WHEEL_MODE === "spinning-caliper" ? spin : steer).add(caliper);
+        steer.add(spin);
+        wheelGroundGroup.add(steer);
+        wheelPivots.push({ steer, spin, front: role.startsWith("f") });
       }
-      tireMesh.parent = spinPivot;
-      spinPivot.parent = steerPivot;
-      wheelNodes[role] = { steerPivot, spinPivot, caliper, ox, oz };
-      return steerPivot;
-    };
-
-    const heroCar = {
-      type: "Group",
-      name: "F1HeroCar",
-      visible: true,
-      quaternion: { x: 0, y: 0, z: 0, w: 1 },
-      matrixWorld: matFromQuatPos({ x: 0, y: 0, z: 0, w: 1 }, 0, 0, 0),
-      children: [
-        makeWheel("fl", -0.85, -1.5),
-        makeWheel("fr", 0.85, -1.5),
-        makeWheel("rl", -0.88, 1.45),
-        makeWheel("rr", 0.88, 1.45),
-      ],
-    };
-    const scene = { type: "Scene", visible: true, children: [heroCar] };
-    heroCar.parent = scene;
-    for (const c of heroCar.children) c.parent = heroCar;
-
-    const syncWheelSceneGraph = () => {
-      heroCar.matrixWorld = matFromQuatPos({ x: 0, y: 0, z: 0, w: 1 }, 0, 0, state.carZ);
-      for (const role of ["fl", "fr", "rl", "rr"]) {
-        const w = wheelNodes[role];
-        const isFront = role === "fl" || role === "fr";
-        const steerAngle = isFront || WHEEL_MODE === "rear-steer" ? state.steerRad : 0;
-        const spinAngle = WHEEL_MODE === "static" ? 0 : state.wheelSpinRad;
-        const steerQ = quatAxisAngle("y", steerAngle);
-        const spinQ = quatAxisAngle("x", spinAngle);
-        const spinWorldQ = quatMul(steerQ, spinQ);
-        w.steerPivot.quaternion = steerQ;
-        w.steerPivot.matrixWorld = matFromQuatPos(steerQ, w.ox, 0.35, state.carZ + w.oz);
-        w.spinPivot.quaternion = spinQ;
-        w.spinPivot.matrixWorld = matFromQuatPos(spinWorldQ, w.ox, 0.35, state.carZ + w.oz);
-        if (WHEEL_MODE === "spinning-caliper") {
-          w.caliper.quaternion = spinQ;
-          w.caliper.matrixWorld = matFromQuatPos(spinWorldQ, w.ox, 0.35, state.carZ + w.oz);
-        } else {
-          w.caliper.quaternion = { x: 0, y: 0, z: 0, w: 1 };
-          w.caliper.matrixWorld = matFromQuatPos(steerQ, w.ox, 0.35, state.carZ + w.oz);
+      syncWheelSceneGraph = () => {
+        heroCar.position.z = state.carZ;
+        wheelGroundGroup.position.z = state.carZ;
+        for (const { steer, spin, front } of wheelPivots) {
+          steer.rotation.y = front || WHEEL_MODE === "rear-steer" ? state.steerRad : 0;
+          spin.rotation.x = WHEEL_MODE === "static" ? 0 : state.wheelSpinRad;
         }
-      }
-    };
-    window.__PRESSMAKE_SCENE_PROBE__ = { scene, getHeroObject: () => heroCar };
+      };
+      window.__PRESSMAKE_SCENE_PROBE__ = { scene, getHeroObject: () => heroCar };
+    ` : ""}
 
     const showOutcome = () => {
       shellOutcome.hidden = false;
@@ -295,6 +231,7 @@ function makeThreeGameArtifactHtml(opts: {
       state.playerX = 160;
       state.playerY = 220;
       state.carZ = 0;
+      state.autoFinishAfterTick = Infinity;
       state.wheelSpinRad = 0;
       state.steerRad = 0;
       state.simLocked = false;
@@ -368,7 +305,7 @@ function makeThreeGameArtifactHtml(opts: {
             state.steerRad *= 0.85;
           }
           syncWheelSceneGraph();
-          if (state.carZ <= state.finishZ) {
+          if (state.carZ <= state.finishZ || state.tick >= state.autoFinishAfterTick) {
             if (TERMINAL_MODE === "error-on-finish") {
               state.simLocked = true;
               console.error("[PM_SHELL_FRAME_ERROR] TypeError: ctx.setResult is not a function");
@@ -399,7 +336,11 @@ function makeThreeGameArtifactHtml(opts: {
           showOutcome();
           return true;
         }
-        state.carZ = state.finishZ + 1.4;
+        if (TERMINAL_MODE === "setup-arms-auto-finish") {
+          state.autoFinishAfterTick = state.tick + 20;
+        } else {
+          state.carZ = state.finishZ + 1.4;
+        }
         syncWheelSceneGraph();
         return true;
       },
@@ -793,7 +734,7 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
 
       // 2. All 4 negative failure modes MUST FAIL gate!
       const singleTerminalProfile = makeBaseProfile({ terminalPlaytest: finiteContract });
-      for (const mode of ["error-on-finish", "duplicate-dialog", "broken-restart", "fake-setup-phase"] as const) {
+      for (const mode of ["error-on-finish", "duplicate-dialog", "broken-restart", "fake-setup-phase", "setup-arms-auto-finish"] as const) {
         const badArt = await buildSealedHtmlArtifact(tmpDir, mode, makeThreeGameArtifactHtml({ terminalMode: mode }));
         const badEv = await runner.run({
           artifact: badArt,
@@ -814,6 +755,9 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         if (mode === "duplicate-dialog") {
           expect(termRun?.visibleOutcomeDialogCount).toBe(2);
         }
+        if (mode === "setup-arms-auto-finish") {
+          expect(termRun?.failureReason).toContain("without real gameplay input");
+        }
         if (mode === "broken-restart") {
           expect(termRun?.restartedCleanly).toBe(false);
         }
@@ -828,17 +772,21 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
     try {
       const runner = new PlaywrightPlaytestRunner();
       const wheelProfile = makeBaseProfile({ requiresFourWheelRotation: true });
+      const dualWheelProfile: PlaytestProfile = {
+        ...wheelProfile,
+        viewports: [...wheelProfile.viewports, { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true }],
+      };
 
       // 1. Positive articulated 4-wheel rig
-      const goodArt = await buildSealedHtmlArtifact(tmpDir, "valid-wheels", makeThreeGameArtifactHtml({ wheelRigMode: "valid" }));
+      const goodArt = await buildSealedHtmlArtifact(tmpDir, "valid-wheels", makeThreeGameArtifactHtml({ wheelRigMode: "valid" }), true);
       const goodEv = await runner.run({
         artifact: goodArt,
-        profile: wheelProfile,
+        profile: dualWheelProfile,
         seed: 42,
         startSceneId: "circuit",
         evidenceOutputDir: path.join(tmpDir, "ev-valid-wheels"),
       });
-      const goodGate = evaluatePromotionGate(goodEv, wheelProfile, {
+      const goodGate = evaluatePromotionGate(goodEv, dualWheelProfile, {
         artifactDigestHex: goodArt.artifactDigestHex,
         testSuiteVersion: runner.suiteVersion,
         seed: 42,
@@ -852,10 +800,11 @@ describe("Item 99 Lane A — Real Chromium Browser Gates", () => {
         caliperSteerFollowsFront: true,
         passed: true,
       });
+      expect(goodEv.wheelRotationEvidence?.[1]).toMatchObject({ viewportId: "mobile", wheelCount: 4, passed: true });
 
       // 2. All 4 negative wheel rigs MUST FAIL
-      for (const badMode of ["static", "fallback", "rear-steer", "spinning-caliper"] as const) {
-        const badArt = await buildSealedHtmlArtifact(tmpDir, badMode, makeThreeGameArtifactHtml({ wheelRigMode: badMode }));
+      for (const badMode of ["static", "fallback", "rear-steer", "spinning-caliper", "hidden-tires"] as const) {
+        const badArt = await buildSealedHtmlArtifact(tmpDir, badMode, makeThreeGameArtifactHtml({ wheelRigMode: badMode }), true);
         const badEv = await runner.run({
           artifact: badArt,
           profile: wheelProfile,

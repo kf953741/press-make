@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,12 +11,14 @@ import {
 } from "@pressmake/protocol";
 import {
   readVerifiedBuildSource,
+  runBoundedParallel,
   sha256FileStreaming,
   sha256Hex,
   type BuildSourceEntry,
 } from "@pressmake/protocol/node";
 
-export const CANDIDATE_TYPECHECK_RULE_VERSION = "tc-v1" as const;
+export const CANDIDATE_TYPECHECK_RULE_VERSION = "tc-v2" as const;
+export const CANDIDATE_TYPESCRIPT_VERSION = "5.9.3" as const;
 
 const RAW_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PKG_ROOT =
@@ -58,7 +60,6 @@ export interface CandidateTypecheckOptions {
   readonly allowedRuntimeImports: ReadonlySet<string>;
   readonly allowedSdkImports: ReadonlySet<string>;
   readonly immutableSourceFiles?: ReadonlyMap<string, BuildSourceEntry>;
-  readonly sourceRev?: string;
   readonly limits: RunLimits;
 }
 
@@ -97,6 +98,7 @@ const requireFromHere = createRequire(import.meta.url);
 const loadedTsModules = new Map<string, typeof ts>();
 const declSourceFileCache = new Map<string, ts.SourceFile>();
 const declFileTextCache = new Map<string, string>();
+const trustedDigestCache = new Map<string, { stat: string; digest: string }>();
 const oldProgramCache = new Map<string, ts.Program>();
 const resultCache = new Map<string, { ok: boolean; issues: ValidationIssue[] }>();
 
@@ -137,29 +139,62 @@ async function assertRegularPathNoSymlinks(target: string, root: string): Promis
   return real;
 }
 
-async function statSig(filePath: string): Promise<string> {
-  const st = await stat(filePath);
-  return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+async function trustedFileDigest(filePath: string): Promise<string> {
+  const st = await lstat(filePath);
+  if (!st.isFile()) throw new Error(`Trusted typecheck file is not a regular file: ${filePath}`);
+  const signature = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  const cached = trustedDigestCache.get(filePath);
+  if (cached?.stat === signature) return cached.digest;
+  const digest = sha256Hex(await readFile(filePath));
+  if (trustedDigestCache.size >= MAX_DECL_SOURCEFILE_CACHE) {
+    const oldest = trustedDigestCache.keys().next().value;
+    if (oldest !== undefined) trustedDigestCache.delete(oldest);
+  }
+  trustedDigestCache.set(filePath, { stat: signature, digest });
+  return digest;
 }
 
-async function distDeclTreeSig(distDir: string): Promise<string> {
-  if (!existsSync(distDir)) return "missing";
+async function declarationTreeDigest(root: string): Promise<string> {
+  const files: string[] = [];
   const entries: string[] = [];
-  async function walk(dir: string): Promise<void> {
-    const items = await readdir(dir, { withFileTypes: true });
-    for (const item of items) {
-      const full = path.join(dir, item.name);
-      if (item.isDirectory()) {
-        await walk(full);
-      } else if (item.isFile() && (item.name.endsWith(".d.ts") || item.name.endsWith(".d.mts"))) {
-        const rel = path.relative(distDir, full).split(path.sep).join("/");
-        entries.push(`${rel}:${await statSig(full)}`);
-      }
+  for (const item of await readdir(root, { withFileTypes: true, recursive: true })) {
+    const full = path.join(item.parentPath, item.name);
+    if (item.isSymbolicLink()) throw new Error(`Symlink forbidden in trusted declarations: ${full}`);
+    if (item.isFile() && [...TRUSTED_DECL_EXTS].some((ext) => item.name.endsWith(ext))) {
+      files.push(full);
     }
   }
-  await walk(distDir);
+  await runBoundedParallel(files, 24, async (file) => {
+    entries.push(`${path.relative(root, file).split(path.sep).join("/")}:${await trustedFileDigest(file)}`);
+  });
   entries.sort();
   return sha256Hex(JSON.stringify(entries));
+}
+
+async function verifyStagedDeclarationFiles(nodeModulesDir: string): Promise<string> {
+  const manifestPath = path.join(nodeModulesDir, "..", "manifest.json");
+  const contents = await readFile(manifestPath);
+  const manifest = JSON.parse(contents.toString("utf8")) as {
+    schemaVersion?: number;
+    files?: Record<string, string>;
+  };
+  if (manifest.schemaVersion !== 1 || !manifest.files?.["typescript/lib/typescript.js"] || !manifest.files["@types/three/index.d.ts"]) {
+    throw new Error(`Missing or invalid staged Three.js typecheck manifest: ${manifestPath}`);
+  }
+  const entries = await readdir(nodeModulesDir, { withFileTypes: true, recursive: true });
+  const files = entries.filter((entry) => entry.isFile());
+  if (entries.some((entry) => entry.isSymbolicLink()) || files.length !== Object.keys(manifest.files).length) {
+    throw new Error(`Staged Three.js typecheck file inventory does not match the manifest: ${manifestPath}`);
+  }
+  const expectedFiles = manifest.files;
+  await runBoundedParallel(files, 24, async (entry) => {
+    const file = path.join(entry.parentPath, entry.name);
+    const relative = path.relative(nodeModulesDir, file).split(path.sep).join("/");
+    if (!Object.hasOwn(expectedFiles, relative) || await trustedFileDigest(file) !== expectedFiles[relative]) {
+      throw new Error(`Staged Three.js typecheck file does not match the manifest: ${relative}`);
+    }
+  });
+  return sha256Hex(contents);
 }
 
 async function resolvePackageRootFromRequire(
@@ -247,16 +282,22 @@ async function loadPackageTypesExportMap(
   return map;
 }
 
-function loadTsRuntime(tsJsPath: string): typeof ts {
+function loadTsRuntime(tsJsPath: string, compilerDigest: string): typeof ts {
   const canonical = toTsPath(tsJsPath);
-  const cached = loadedTsModules.get(canonical);
+  const cached = loadedTsModules.get(compilerDigest);
   if (cached) return cached;
+  delete requireFromHere.cache[requireFromHere.resolve(tsJsPath)];
   const mod = requireFromHere(tsJsPath) as typeof ts & { default?: typeof ts };
   const resolved = (mod && typeof mod.createProgram === "function" ? mod : mod?.default) as typeof ts | undefined;
   if (!resolved || typeof resolved.createProgram !== "function") {
     throw new Error(`Loaded TypeScript module at ${tsJsPath} does not expose Compiler API`);
   }
-  loadedTsModules.set(canonical, resolved);
+  if (resolved.version !== CANDIDATE_TYPESCRIPT_VERSION) {
+    throw new Error(`Unexpected TypeScript compiler version at ${canonical}: ${resolved.version}`);
+  }
+  // One locked compiler is needed. Do not retain modules for every staged path.
+  loadedTsModules.clear();
+  loadedTsModules.set(compilerDigest, resolved);
   return resolved;
 }
 
@@ -275,7 +316,6 @@ async function resolveThreeTypesDeps(
     const canonicalStage = await realpath(stagedTypecheckNodeModules);
     for (const depName of depNames) {
       const candidate = path.join(canonicalStage, ...depName.split("/"));
-      if (!existsSync(path.join(candidate, "package.json"))) continue;
       const verified = await assertRegularPathNoSymlinks(candidate, canonicalStage);
       resolved.set(depName, verified);
     }
@@ -284,12 +324,8 @@ async function resolveThreeTypesDeps(
 
   const typesThreeRequire = createRequire(pkgJsonPath);
   for (const depName of depNames) {
-    try {
-      const depRoot = await resolvePackageRootFromRequire(typesThreeRequire, depName, typesThreeRoot);
-      resolved.set(depName, depRoot);
-    } catch {
-      // Optional transitive type dependency not installed
-    }
+    const depRoot = await resolvePackageRootFromRequire(typesThreeRequire, depName, typesThreeRoot);
+    resolved.set(depName, depRoot);
   }
   return resolved;
 }
@@ -311,6 +347,7 @@ export async function resolveTypecheckToolchain(params: {
   let tsRoot: string;
   let typesThreeRoot: string;
   let stagedRootForDeps: string | null = null;
+  let stagedTypecheckDigest: string | null = null;
 
   if (existsSync(stagedTsJs) && existsSync(stagedTypesThreePkg)) {
     mode = "staged";
@@ -320,7 +357,8 @@ export async function resolveTypecheckToolchain(params: {
     tsRoot = path.join(canonicalStage, "typescript");
     typesThreeRoot = path.join(canonicalStage, "@types", "three");
     stagedRootForDeps = canonicalStage;
-  } else {
+    stagedTypecheckDigest = await verifyStagedDeclarationFiles(canonicalStage);
+  } else if (!existsSync(adjacentStagedDir) && path.basename(params.engineNodeModules) !== "engine-libs") {
     const localTsPkg = path.join(params.engineNodeModules, "typescript", "package.json");
     const localTypesThreePkg = path.join(params.engineNodeModules, "@types", "three", "package.json");
     if (existsSync(localTsPkg) && existsSync(localTypesThreePkg)) {
@@ -338,9 +376,10 @@ export async function resolveTypecheckToolchain(params: {
         throw new CandidateTypecheckError([{ severity: "error", code: "TYPECHECK_ERROR", message: msg }], msg);
       }
     } else {
-      const msg = `Three.js candidate typecheck payload missing adjacent to engine nodeModulesDir (${adjacentStagedDir}); refusing to fall back outside staged runtime`;
-      throw new CandidateTypecheckError([{ severity: "error", code: "TYPECHECK_ERROR", message: msg }], msg);
+      throw new Error(`Three.js candidate typecheck payload missing adjacent to engine nodeModulesDir (${adjacentStagedDir}); refusing to fall back outside staged runtime`);
     }
+  } else {
+    throw new Error(`Three.js candidate typecheck payload missing or incomplete at ${adjacentStagedDir}`);
   }
 
   const tsJsPath = path.join(tsRoot, "lib", "typescript.js");
@@ -350,7 +389,8 @@ export async function resolveTypecheckToolchain(params: {
     throw new CandidateTypecheckError([{ severity: "error", code: "TYPECHECK_ERROR", message: msg }], msg);
   }
 
-  const tsModule = loadTsRuntime(tsJsPath);
+  const compilerDigest = await trustedFileDigest(tsJsPath);
+  const tsModule = loadTsRuntime(tsJsPath, compilerDigest);
   const tsVersion = tsModule.version;
   const typesThreeDeps = await resolveThreeTypesDeps(typesThreeRoot, stagedRootForDeps);
   const [runtimeExports, sdkExports] = await Promise.all([
@@ -358,25 +398,31 @@ export async function resolveTypecheckToolchain(params: {
     loadPackageTypesExportMap(params.canonicalSdkRoot, "@pressmake/game-sdk", params.allowedSdkImports),
   ]);
 
-  const fingerprintParts: string[] = [
+  const declarationRoots = [
+    ...(!stagedTypecheckDigest ? [
+      ["typescript", tsLibDir] as const,
+      ["@types/three", typesThreeRoot] as const,
+      ...typesThreeDeps.entries(),
+    ] : []),
+    ["three-fonts", path.join(params.canonicalThreeRoot, "examples", "fonts")] as const,
+    ...(params.canonicalRuntimeRoot ? [["runtime-dist", path.join(params.canonicalRuntimeRoot, "dist")] as const] : []),
+    ...(params.canonicalSdkRoot ? [["sdk-dist", path.join(params.canonicalSdkRoot, "dist")] as const] : []),
+  ];
+  const declarationDigests = await Promise.all(declarationRoots.map(async ([name, root]) =>
+    [name, await declarationTreeDigest(root)] as const,
+  ));
+  const fingerprint = sha256Hex(JSON.stringify([
     CANDIDATE_TYPECHECK_RULE_VERSION,
     mode,
     `ts@${tsVersion}`,
-    await statSig(tsJsPath),
-    await statSig(path.join(typesThreeRoot, "package.json")),
-  ];
-  for (const [depName, depRoot] of [...typesThreeDeps.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    fingerprintParts.push(`${depName}:${await statSig(path.join(depRoot, "package.json"))}`);
-  }
-  if (params.canonicalRuntimeRoot) {
-    fingerprintParts.push(`rt:${await statSig(path.join(params.canonicalRuntimeRoot, "package.json"))}`);
-    fingerprintParts.push(`rt-dts:${await distDeclTreeSig(path.join(params.canonicalRuntimeRoot, "dist"))}`);
-  }
-  if (params.canonicalSdkRoot) {
-    fingerprintParts.push(`sdk:${await statSig(path.join(params.canonicalSdkRoot, "package.json"))}`);
-    fingerprintParts.push(`sdk-dts:${await distDeclTreeSig(path.join(params.canonicalSdkRoot, "dist"))}`);
-  }
-  const fingerprint = sha256Hex(JSON.stringify(fingerprintParts));
+    compilerDigest,
+    stagedTypecheckDigest,
+    declarationDigests,
+    params.canonicalRuntimeRoot && await trustedFileDigest(path.join(params.canonicalRuntimeRoot, "package.json")),
+    params.canonicalSdkRoot && await trustedFileDigest(path.join(params.canonicalSdkRoot, "package.json")),
+    [...params.allowedRuntimeImports].sort(),
+    [...params.allowedSdkImports].sort(),
+  ]));
 
   return {
     mode,
@@ -459,7 +505,6 @@ async function loadCandidateSourceMap(
       const rel = path.relative(canonicalSourceRoot, full).split(path.sep).join("/");
       if (isOfflineArtSourcePath(rel)) continue;
       if (st.isDirectory()) {
-        if (rel === "assets") continue;
         await walk(full);
       } else if (st.isFile() && isAllowedCandidateRelPath(rel)) {
         relList.push(rel);
@@ -487,7 +532,7 @@ function readTrustedDeclFileSync(
   allowedDeclRootsTs: readonly string[],
   cachePrefix: string,
 ): string | undefined {
-  const normalized = tsFilePath.replace(/\\/g, "/");
+  const normalized = toTsPath(tsFilePath);
   if (!allowedDeclRootsTs.some((root) => isInsideTsDir(normalized, root))) {
     return undefined;
   }
@@ -514,6 +559,17 @@ function readTrustedDeclFileSync(
   }
 }
 
+/** Candidate import order shared with esbuild for both validation and immutable builds. */
+export function candidateModulePaths(base: string): string[] {
+  if (base.endsWith(".js")) {
+    return [`${base.slice(0, -3)}.ts`, base, `${base.slice(0, -3)}.tsx`];
+  }
+  if (!path.extname(base)) {
+    return [base, `${base}.ts`, `${base}.js`, `${base}.json`, `${base}/index.ts`, `${base}/index.js`];
+  }
+  return [base];
+}
+
 function resolveCandidateRelative(
   specifier: string,
   containingTsFile: string,
@@ -521,7 +577,7 @@ function resolveCandidateRelative(
   candidateFiles: ReadonlyMap<string, string>,
 ): string | undefined {
   const baseDir = path.posix.dirname(containingTsFile);
-  const joined = path.posix.normalize(path.posix.join(baseDir, specifier));
+  const joined = toTsPath(path.resolve(baseDir, specifier));
   if (!isInsideTsDir(joined, candidateRootTs)) {
     return undefined;
   }
@@ -532,26 +588,7 @@ function resolveCandidateRelative(
     return undefined;
   }
 
-  const candidates: string[] = [joined];
-  if (joined.endsWith(".js")) {
-    candidates.unshift(`${joined.slice(0, -3)}.ts`, `${joined.slice(0, -3)}.tsx`);
-  } else if (joined.endsWith(".mjs")) {
-    candidates.unshift(`${joined.slice(0, -4)}.mts`, `${joined.slice(0, -4)}.ts`);
-  } else if (!path.posix.extname(joined)) {
-    candidates.push(
-      `${joined}.ts`,
-      `${joined}.tsx`,
-      `${joined}.js`,
-      `${joined}.json`,
-      `${joined}/index.ts`,
-      `${joined}/index.tsx`,
-      `${joined}/index.js`,
-    );
-  }
-  for (const c of candidates) {
-    if (candidateFiles.has(c)) return c;
-  }
-  return undefined;
+  return candidateModulePaths(joined).find((candidate) => candidateFiles.has(candidate));
 }
 
 function resolveDeclRelative(
@@ -700,6 +737,8 @@ function extensionForResolvedTsPath(tsModule: typeof ts, resolvedTsPath: string)
   if (lower.endsWith(".mts")) return tsModule.Extension.Mts;
   if (lower.endsWith(".cts")) return tsModule.Extension.Cts;
   if (lower.endsWith(".json")) return tsModule.Extension.Json;
+  if (lower.endsWith(".mjs")) return tsModule.Extension.Mjs;
+  if (lower.endsWith(".cjs")) return tsModule.Extension.Cjs;
   return tsModule.Extension.Js;
 }
 
@@ -715,6 +754,16 @@ function scanCandidateForForbiddenDirectives(
     if (sf.fileName.toLowerCase().endsWith(".json")) continue;
     const rel = sf.fileName.slice(rootPrefixLen);
     const text = sf.text;
+
+    if (sf.referencedFiles.length || sf.typeReferenceDirectives.length || sf.libReferenceDirectives.length || sf.hasNoDefaultLib) {
+      issues.push({
+        severity: "error",
+        code: "TYPECHECK_ERROR",
+        file: rel,
+        line: 1,
+        message: "TS9003: Candidate triple-slash references cannot alter the sealed declaration graph",
+      });
+    }
 
     // Inspect comment trivia (not string literals) for @ts-nocheck pragmas.
     const seenComments = new Set<number>();
@@ -741,10 +790,13 @@ function scanCandidateForForbiddenDirectives(
     if (firstStmtPos > 0) checkCommentRanges(tsMod.getLeadingCommentRanges(text, firstStmtPos));
     for (const stmt of sf.statements) {
       checkCommentRanges(tsMod.getLeadingCommentRanges(text, stmt.pos));
-      // Reject ambient module declarations that attempt to forge or override trusted runtime/SDK/Three modules.
-      if (tsMod.isModuleDeclaration(stmt) && tsMod.isStringLiteral(stmt.name)) {
-        const modName = stmt.name.text;
+    }
+    // Reject ambient declarations, including wildcard modules and nested augmentations.
+    const inspectModuleDeclarations = (node: ts.Node): void => {
+      if (tsMod.isModuleDeclaration(node) && tsMod.isStringLiteral(node.name)) {
+        const modName = node.name.text;
         if (
+          modName.includes("*") ||
           modName === "three" ||
           modName.startsWith("three/") ||
           modName === "@pressmake/three-runtime" ||
@@ -752,17 +804,19 @@ function scanCandidateForForbiddenDirectives(
           modName === "@pressmake/game-sdk" ||
           modName.startsWith("@pressmake/game-sdk/")
         ) {
-          const pos = sf.getLineAndCharacterOfPosition(stmt.getStart(sf));
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
           issues.push({
             severity: "error",
             code: "TYPECHECK_ERROR",
             file: rel,
             line: pos.line + 1,
-            message: `TS9002 (col ${pos.character + 1}): Forbidden ambient module declaration "${modName}" overriding trusted engine package`,
+            message: `TS9002 (col ${pos.character + 1}): Forbidden ambient module declaration "${modName}" overriding trusted imports`,
           });
         }
       }
-    }
+      tsMod.forEachChild(node, inspectModuleDeclarations);
+    };
+    tsMod.forEachChild(sf, inspectModuleDeclarations);
   }
   return issues;
 }
@@ -772,11 +826,22 @@ export function clearCandidateTypecheckCaches(): void {
   declFileTextCache.clear();
   oldProgramCache.clear();
   resultCache.clear();
+  trustedDigestCache.clear();
 }
 
 export async function typecheckThreeCandidate(
   options: CandidateTypecheckOptions,
 ): Promise<CandidateTypecheckResult> {
+  try {
+    return await runTypecheck(options);
+  } catch (err) {
+    if (options.limits.signal?.aborted || err instanceof CandidateTypecheckError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new CandidateTypecheckError([{ severity: "error", code: "TYPECHECK_ERROR", message }], message);
+  }
+}
+
+async function runTypecheck(options: CandidateTypecheckOptions): Promise<CandidateTypecheckResult> {
   const startedAt = performance.now();
   const { limits } = options;
   if (limits.signal?.aborted) {
@@ -785,7 +850,7 @@ export async function typecheckThreeCandidate(
     throw err;
   }
 
-  const deadlineMs = Date.now() + Math.max(1000, limits.timeoutMs);
+  const deadlineMs = Date.now() + limits.timeoutMs;
   const toolchain = await resolveTypecheckToolchain({
     engineNodeModules: options.engineNodeModules,
     defaultEngineNodeModules: options.defaultEngineNodeModules,
@@ -801,6 +866,8 @@ export async function typecheckThreeCandidate(
     options.immutableSourceFiles,
     limits.signal,
   );
+  limits.signal?.throwIfAborted();
+  if (Date.now() >= deadlineMs) throw new Error(`Typecheck timed out after ${limits.timeoutMs}ms`);
 
   const cacheKey = `${toolchain.fingerprint}\0${contentDigest}`;
   const cachedResult = resultCache.get(cacheKey);
@@ -819,7 +886,7 @@ export async function typecheckThreeCandidate(
 
   const tsMod = toolchain.tsModule;
   const candidateRootTs = toTsPath(options.canonicalSourceRoot);
-  const entryTsPath = `${candidateRootTs}/src/main.ts`;
+  const entryTsPath = toTsPath(path.join(options.canonicalSourceRoot, "src", "main.ts"));
   if (!candidateFiles.has(entryTsPath)) {
     const issues: ValidationIssue[] = [{
       severity: "error",
@@ -864,6 +931,8 @@ export async function typecheckThreeCandidate(
     resolveJsonModule: true,
     isolatedModules: true,
     strict: true,
+    allowJs: true,
+    checkJs: true,
     skipLibCheck: true,
     allowImportingTsExtensions: true,
     allowSyntheticDefaultImports: true,
@@ -1072,6 +1141,7 @@ export async function typecheckThreeCandidate(
   oldProgramCache.set(toolchain.fingerprint, program);
 
   const diagnostics = tsMod.getPreEmitDiagnostics(program, undefined, cancellationToken);
+  cancellationToken.throwIfCancellationRequested();
   const forbiddenIssues = scanCandidateForForbiddenDirectives(tsMod, candidateRootTs, program.getSourceFiles());
 
   const issues: ValidationIssue[] = [...forbiddenIssues];

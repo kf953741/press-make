@@ -512,37 +512,14 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return dims.map((d) => Math.round((d / maxD) * 10)).join("x");
   };
 
-  const isSphericalShellGeometry = (pos) => {
-    const arr = pos && pos.array;
-    if (!arr || arr.length < 12) return false;
-    const itemSize = pos.itemSize || 3;
-    const count = Math.min(pos.count || Math.floor(arr.length / itemSize), Math.floor(arr.length / itemSize));
-    if (count < 4 || count > 260) return false;
-    const step = Math.max(1, Math.floor(count / 64));
-    let cx = 0, cy = 0, cz = 0, n = 0;
-    for (let i = 0; i < count; i += step) {
-      const b = i * itemSize;
-      cx += arr[b]; cy += arr[b + 1]; cz += arr[b + 2];
-      n += 1;
-    }
-    if (n < 4) return false;
-    cx /= n; cy /= n; cz /= n;
-    let minR = Infinity, maxR = 0;
-    for (let i = 0; i < count; i += step) {
-      const b = i * itemSize;
-      const r = Math.hypot(arr[b] - cx, arr[b + 1] - cy, arr[b + 2] - cz);
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-    }
-    return maxR > 1e-5 && (maxR - minR) / maxR < 0.08;
-  };
-
   const countUniqueSpatialVertices = (pos, localBox) => {
-    const arr = pos && pos.array;
-    if (!arr || arr.length < 3) return -1;
-    const itemSize = pos.itemSize || 3;
-    const count = Math.min(pos.count || Math.floor(arr.length / itemSize), Math.floor(arr.length / itemSize));
-    if (count <= 0 || count > 1024) return -1;
+    const arr = pos?.array;
+    const getPosition = typeof pos?.getX === "function"
+      ? (i) => [pos.getX(i), pos.getY(i), pos.getZ(i)]
+      : arr ? (i) => [arr[i * (pos.itemSize || 3)], arr[i * (pos.itemSize || 3) + 1], arr[i * (pos.itemSize || 3) + 2]]
+        : null;
+    const count = pos?.count ?? 0;
+    if (!getPosition || count <= 0 || count > 1024) return -1;
     const extent = localBox
       ? Math.max(
           Math.abs(localBox.maxX - localBox.minX),
@@ -556,8 +533,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     let allOnBoxCorners = Boolean(localBox);
     const tol = extent * 0.005;
     for (let i = 0; i < count; i++) {
-      const b = i * itemSize;
-      const x = arr[b], y = arr[b + 1], z = arr[b + 2];
+      const [x, y, z] = getPosition(i);
       seen.add(Math.round(x * scale) + "," + Math.round(y * scale) + "," + Math.round(z * scale));
       if (allOnBoxCorners && localBox) {
         const onX = Math.abs(x - localBox.minX) <= tol || Math.abs(x - localBox.maxX) <= tol;
@@ -572,12 +548,8 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
   const hasBoxTopology = (geom, vCount, triCount, localBox) => {
     if (triCount !== 12) return false;
-    const pos = geom && geom.attributes && geom.attributes.position;
-    if (pos && pos.array && pos.array.length >= 24) {
-      const u = countUniqueSpatialVertices(pos, localBox);
-      if (u === -8 || u === 8) return true;
-      return false;
-    }
+    const vertices = countUniqueSpatialVertices(geom?.attributes?.position, localBox);
+    if (vertices !== -1) return vertices === -8;
     return vCount === 8 || vCount === 24 || vCount === 36;
   };
 
@@ -599,44 +571,54 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return 0;
   };
 
-  const classifyPrimitiveFingerprint = (geom, vCount, iCount, triCount, localBox, hasTex) => {
-    const rawType = typeof geom.type === "string" ? geom.type : "";
+  const primitiveFingerprintCache = new WeakMap();
+  const classifyPrimitiveFingerprint = (geom, vCount, triCount, localBox) => {
+    if (primitiveFingerprintCache.has(geom)) return primitiveFingerprintCache.get(geom);
     const aspect = normalizeAspectKey(localBox);
-    const pos = geom.attributes && geom.attributes.position;
-    const rawUnique = countUniqueSpatialVertices(pos, localBox);
-    const isExactBoxHull = rawUnique === -8;
-    const uniqueVerts = rawUnique === -8 ? 8 : rawUnique;
-
-    // 1. Canonical box topology (identical across indexed BoxGeometry, non-indexed toNonIndexed(), toPlainBufferGeo(), and InstancedMesh).
-    if (/^Box(?:Buffer)?Geometry$/i.test(rawType) || isExactBoxHull || hasBoxTopology(geom, vCount, triCount, localBox)) {
-      return "prim:BoxGeometry:" + (triCount > 0 ? triCount : 12) + ":" + aspect;
+    const rawType = typeof geom.type === "string" ? geom.type : "";
+    const vertexCount = triCount <= 320
+      ? countUniqueSpatialVertices(geom.attributes?.position, localBox)
+      : -1;
+    let fingerprint = null;
+    if (vertexCount === -8 || (triCount === 12 && hasBoxTopology(geom, vCount, triCount, localBox))) {
+      fingerprint = "box:" + aspect;
+    } else if (vertexCount > 0 && vertexCount <= 260) {
+      // Position count ignores duplicated index vertices and material or geometry labels.
+      fingerprint = "lowpoly:" + vertexCount + ":" + triCount + ":" + aspect;
+    } else if (vertexCount === -1) {
+      const polyVerts = canonicalPolyVertCount(vCount, triCount, vertexCount);
+      if (polyVerts > 0) {
+        fingerprint = "lowpoly:" + polyVerts + ":" + triCount + ":" + aspect;
+      } else if (KNOWN_PRIMITIVE_RE.test(rawType)) {
+        fingerprint = "primitive:" + rawType.replace(/BufferGeometry$/i, "Geometry") + ":" + triCount + ":" + aspect;
+      }
     }
+    primitiveFingerprintCache.set(geom, fingerprint);
+    return fingerprint;
+  };
 
-    // 2. Canonical polyhedra (identical across indexed/non-indexed Icosahedron/Octahedron/Tetrahedron/Dodecahedron and BufferGeometry wrappers).
-    const polyVerts = canonicalPolyVertCount(vCount, triCount, uniqueVerts);
-    if (polyVerts > 0) {
-      return "prim:Poly:" + polyVerts + ":" + triCount + ":" + aspect;
+  const recordStructureLocations = (group, obj, instances, localBox) => {
+    const world = obj.matrixWorld?.elements;
+    if (!world || world.length !== 16 || group.instances > 160) return;
+    const offsets = obj.isInstancedMesh ? obj.instanceMatrix?.array : null;
+    if (obj.isInstancedMesh && (!offsets || offsets.length < 16 * instances)) return;
+    const center = [(localBox.minX + localBox.maxX) / 2, (localBox.minY + localBox.maxY) / 2, (localBox.minZ + localBox.maxZ) / 2];
+    for (let i = 0; i < instances; i++) {
+      let [x, y, z] = center;
+      if (offsets) {
+        const m = offsets.subarray ? offsets.subarray(16 * i, 16 * (i + 1)) : offsets.slice(16 * i, 16 * (i + 1));
+        [x, y, z] = [
+          m[0] * x + m[4] * y + m[8] * z + m[12],
+          m[1] * x + m[5] * y + m[9] * z + m[13],
+          m[2] * x + m[6] * y + m[10] * z + m[14],
+        ];
+      }
+      const wx = world[0] * x + world[4] * y + world[8] * z + world[12];
+      const wz = world[2] * x + world[6] * y + world[10] * z + world[14];
+      if (Number.isFinite(wx) && Number.isFinite(wz)) {
+        group.cells.add(Math.round(wx * 4) + "," + Math.round(wz * 4));
+      }
     }
-
-    // 3. Other named Three primitives (normalize away raw index vs non-indexed vertex duplication).
-    if (KNOWN_PRIMITIVE_RE.test(rawType)) {
-      const canonType = rawType.replace(/BufferGeometry$/i, "Geometry");
-      const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
-      return "prim:" + canonType + ":" + topoCount + ":" + triCount + ":" + aspect;
-    }
-
-    // 4. Spherical shell BufferGeometry wrappers (indexed or non-indexed).
-    if (((uniqueVerts >= 4 && uniqueVerts <= 260) || (uniqueVerts < 0 && vCount >= 4 && vCount <= 260)) && triCount <= 320 && isSphericalShellGeometry(pos)) {
-      const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
-      return "buf-sphere:" + topoCount + ":" + triCount + ":" + aspect;
-    }
-
-    // 5. Generic low-poly untextured BufferGeometry wrappers (use unique spatial verts + tri count so indexed/non-indexed unify).
-    const effVerts = uniqueVerts > 0 ? uniqueVerts : vCount;
-    if (!hasTex && effVerts >= 4 && effVerts <= 96 && triCount > 0 && triCount <= 128) {
-      return "buf-lowpoly:" + effVerts + ":" + triCount + ":" + aspect;
-    }
-    return null;
   };
 
   let activeShadowLightCount = 0;
@@ -650,7 +632,6 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let detectedCoastalKitInstances = 0;
   const primitiveCounts = new Map();
   const structuralPrimitiveCounts = new Map();
-  const texturedStructuralPrimitiveCounts = new Map();
   const verifiedTrackStructureGroups = new Map();
   const litMaterials = new Set();
 
@@ -732,40 +713,30 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
             }
           }
 
-          const isHeroSubpart = heroNodes.has(obj) || role === "hero";
+          const isHeroSubpart = heroNodes.has(obj);
           if (!isHeroSubpart && !isPureBackSide && vCount > 0) {
-            const hasTex = mats.some(hasActiveTexture);
-            const fp = classifyPrimitiveFingerprint(geom, vCount, iCount, baseTris, localBox, hasTex);
-            if (fp && !(fp.startsWith("buf-lowpoly:") && WORLD_STRUCT_ROLE_SET.has(role))) {
-              const boxOrCylinder = /^prim:(?:Box|Cylinder)Geometry:/i.test(fp);
-              let counts = primitiveCounts;
-              let recordedTrackStruct = false;
-              if (boxOrCylinder && localBox) {
-                const lengths = [
-                  Math.abs(localBox.maxX - localBox.minX),
-                  Math.abs(localBox.maxY - localBox.minY),
-                  Math.abs(localBox.maxZ - localBox.minZ),
-                ];
-                const minLen = Math.min(...lengths);
-                const maxLen = Math.max(...lengths, 1e-6);
-                const slenderness = minLen / maxLen;
-                const fullyTexturedAndLit = mats.length > 0 &&
-                  mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
-                // Thin/elongated lit textured track/arena structures (guardrails, kerbs, billboards, posts, beams)
-                // qualify strictly by verified shape + lit textured material + clean batching, never by label/name!
-                if (fullyTexturedAndLit && slenderness <= 0.35) {
-                  const prev = verifiedTrackStructureGroups.get(fp) || { instances: 0, drawCalls: 0 };
-                  prev.instances += instances;
-                  prev.drawCalls += 1;
-                  verifiedTrackStructureGroups.set(fp, prev);
-                  recordedTrackStruct = true;
-                } else if (slenderness <= 0.67) {
-                  // Allow four-corner symmetry and moderately flat textured beams/posts without exempting chunky blocks.
-                  counts = fullyTexturedAndLit ? texturedStructuralPrimitiveCounts : structuralPrimitiveCounts;
+            const fp = classifyPrimitiveFingerprint(geom, vCount, baseTris, localBox);
+            if (fp) {
+              const lengths = localBox ? [
+                Math.abs(localBox.maxX - localBox.minX),
+                Math.abs(localBox.maxY - localBox.minY),
+                Math.abs(localBox.maxZ - localBox.minZ),
+              ] : [1, 1, 1];
+              const slenderness = Math.min(...lengths) / Math.max(...lengths, 1e-6);
+              const surface = WORLD_STRUCT_ROLE_SET.has(role) && lengths[1] <= Math.min(lengths[0], lengths[2]) * 0.05 &&
+                Math.min(lengths[0], lengths[2]) >= 1.5;
+              if (!surface) {
+                const fullyTexturedAndLit = mats.length > 0 && mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
+                if (localBox && slenderness <= 0.35 && fullyTexturedAndLit) {
+                  const group = verifiedTrackStructureGroups.get(fp) || { instances: 0, drawCalls: 0, cells: new Set() };
+                  group.instances += instances;
+                  group.drawCalls += Math.max(1, mats.length);
+                  recordStructureLocations(group, obj, instances, localBox);
+                  verifiedTrackStructureGroups.set(fp, group);
+                } else {
+                  const counts = slenderness <= 0.67 ? structuralPrimitiveCounts : primitiveCounts;
+                  counts.set(fp, (counts.get(fp) || 0) + instances);
                 }
-              }
-              if (!recordedTrackStruct) {
-                counts.set(fp, (counts.get(fp) || 0) + instances);
               }
             }
           }
@@ -862,20 +833,17 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   for (const count of primitiveCounts.values()) {
     if (count >= 4) repeatedPrimitiveDressingInstances += count;
   }
-  for (const count of structuralPrimitiveCounts.values()) {
-    if (count >= 5) repeatedPrimitiveDressingInstances += count;
-  }
-  for (const count of texturedStructuralPrimitiveCounts.values()) {
-    if (count >= 24) repeatedPrimitiveDressingInstances += count;
-  }
-  for (const group of verifiedTrackStructureGroups.values()) {
-    // Verified lit textured slender structures (guardrails/kerbs/billboards) pass when cleanly batched;
-    // excessive unbatched draw-call sprawl (>32 separate meshes) or extreme spam (>160) still penalizes!
-    if (group.drawCalls <= 32 && group.instances <= 160) {
+  for (const [fingerprint, group] of verifiedTrackStructureGroups) {
+    // World-space horizontal spread prevents stacked copies from passing as roadside props.
+    if (group.instances >= 5 && group.drawCalls <= 32 &&
+      group.instances <= 160 && group.cells.size >= Math.ceil(group.instances * 0.75)) {
       verifiedTrackStructureInstances += group.instances;
     } else {
-      repeatedPrimitiveDressingInstances += group.instances;
+      structuralPrimitiveCounts.set(fingerprint, (structuralPrimitiveCounts.get(fingerprint) || 0) + group.instances);
     }
+  }
+  for (const count of structuralPrimitiveCounts.values()) {
+    if (count >= 5) repeatedPrimitiveDressingInstances += count;
   }
 
   // Inspect hero vehicle for visible seated driver & textured/GLB hero craft.
@@ -1570,7 +1538,8 @@ export interface SampledWheelNodeTransform {
   readonly role: WheelRoleId;
   readonly spinNodeName: string;
   readonly steerNodeName: string;
-  readonly hasSeparateSteerPivot?: boolean;
+  readonly spinNodeId: string;
+  readonly steerNodeId: string;
   readonly hasVisibleGeometry: boolean;
   readonly isFallbackOrAccent: boolean;
   /** Local quaternion [x, y, z, w] of spin pivot (relative to steer pivot / wheel hub). */
@@ -1579,8 +1548,11 @@ export interface SampledWheelNodeTransform {
   readonly steerLocalQuat: readonly [number, number, number, number];
   /** World-space rotation quaternion [x, y, z, w] of spin pivot. */
   readonly spinWorldQuat: readonly [number, number, number, number];
+  readonly steerWorldQuat: readonly [number, number, number, number];
+  readonly spinWorldPos: readonly [number, number, number];
   /** Optional stationary brake caliper transform inside the wheel assembly. */
   readonly caliper?: {
+    readonly id: string;
     readonly name: string;
     readonly hasVisibleGeometry: boolean;
     readonly localQuat: readonly [number, number, number, number];
@@ -1627,7 +1599,8 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
   const entry = resolveProbe();
   if (!entry || !entry.scene) return empty();
   const scene = entry.scene;
-  try { scene.updateMatrixWorld?.(true); } catch {}
+  if (!scene.isScene || typeof scene.updateMatrixWorld !== "function") return empty();
+  try { scene.updateMatrixWorld(true); } catch { return empty(); }
 
   const heroObject = (() => {
     try {
@@ -1637,8 +1610,8 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
       return null;
     }
   })();
-  if (!heroObject) return { ...empty(), probeDetected: true };
-  try { heroObject.updateWorldMatrix?.(true, true); } catch {}
+  if (!heroObject?.isObject3D || typeof heroObject.updateWorldMatrix !== "function") return { ...empty(), probeDetected: true };
+  try { heroObject.updateWorldMatrix(true, true); } catch { return { ...empty(), probeDetected: true }; }
 
   const isVis = (obj) => {
     let cur = obj;
@@ -1651,15 +1624,18 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
     return false;
   };
 
-  const hasVisibleMesh = (node) => {
-    if (!node || node.visible === false) return false;
-    if ((node.isMesh || node.isInstancedMesh || node.isSkinnedMesh || /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "")) && node.geometry) {
-      const pos = node.geometry.attributes && node.geometry.attributes.position;
-      if ((pos && pos.count > 0) || node.geometry.boundingBox) return true;
+  const hasVisibleMesh = (node, includeCalipers = false) => {
+    if (!node || !isVis(node)) return false;
+    if (!includeCalipers && (node.userData?.pressmakeBrakeCaliper === true || node.userData?.pressmakeWheelRole === "caliper" || node.userData?.pressmakeRole === "brake-caliper" || /caliper/i.test(node.name))) return false;
+    if (node.isMesh && node.geometry?.isBufferGeometry) {
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      const count = node.geometry.index?.count ?? node.geometry.attributes?.position?.count ?? 0;
+      if ((!node.isInstancedMesh || node.count > 0) && Math.min(count, node.geometry.drawRange.count) >= 3 &&
+        materials.some((mat) => mat?.visible !== false && mat?.colorWrite !== false && mat?.opacity > 0.05)) return true;
     }
     if (Array.isArray(node.children)) {
       for (const c of node.children) {
-        if (hasVisibleMesh(c)) return true;
+        if (hasVisibleMesh(c, includeCalipers)) return true;
       }
     }
     return false;
@@ -1726,7 +1702,7 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
 
   const inferRole = (node) => {
     const ud = (node && node.userData) || {};
-    const explicit = String(ud.pressmakeWheelRole || ud.wheelRole || "").trim().toLowerCase();
+    const explicit = String(ud.pressmakeWheelSlot || ud.pressmakeWheelRole || ud.wheelRole || "").trim().toLowerCase();
     if (explicit === "fl" || explicit === "fr" || explicit === "rl" || explicit === "rr") return explicit;
     const n = String(node.name || "").toLowerCase();
     if (/(?:^|[_-])fl(?:[_-]|$)|front[_-]?left|wheel[_-]?fl/.test(n)) return "fl";
@@ -1739,13 +1715,16 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
   let usedFallbackOrAccentOnly = false;
   const wheelMap = new Map();
   const calipersByRole = new Map();
+  const visited = new Set();
 
   const walk = (node) => {
-    if (!node || typeof node !== "object") return;
+    if (!node || typeof node !== "object" || visited.has(node)) return;
+    visited.add(node);
     const ud = node.userData || {};
     const name = String(node.name || "");
     if (
       ud.pressmakeWheelMode === "rim-accent-only" ||
+      ud.pressmakeWheelRig?.mode === "rim-accent-only" ||
       ud.pressmakeWheelFallback === true ||
       ud.pressmakeFallbackWheel === true ||
       /^fallback_wheel_/i.test(name)
@@ -1755,14 +1734,16 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
 
     const isCaliper =
       ud.pressmakeBrakeCaliper === true ||
+      ud.pressmakeWheelRole === "caliper" ||
       ud.pressmakeRole === "brake-caliper" ||
       /caliper|brake[_-]?caliper/i.test(name);
-    if (isCaliper && isVis(node)) {
+    if (isCaliper && isVis(node) && hasVisibleMesh(node, true)) {
       const role = inferRole(node) || (node.parent ? inferRole(node.parent) : null);
       if (role && !calipersByRole.has(role)) {
         calipersByRole.set(role, {
+          id: node.uuid,
           name: name || ("caliper_" + role),
-          hasVisibleGeometry: hasVisibleMesh(node),
+          hasVisibleGeometry: true,
           localQuat: localQuatOf(node),
           worldQuat: worldQuatOf(node),
         });
@@ -1771,13 +1752,16 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
 
     const isSpinPivot =
       ud.pressmakeWheelSpinPivot === true ||
+      ud.pressmakeWheelRole === "spin-pivot" ||
       /_spin_pivot$/i.test(name);
-    if (isSpinPivot && isVis(node)) {
+    if (isSpinPivot && isVis(node) && node.isObject3D && node.matrixWorld?.isMatrix4) {
       const role = inferRole(node) || (node.parent ? inferRole(node.parent) : null);
-      if (role && !wheelMap.has(role)) {
+      if (role && wheelMap.has(role)) {
+        wheelMap.set(role, null);
+      } else if (role) {
         const parent = node.parent;
         const hasSeparateSteerPivot = Boolean(
-          parent && (parent.userData?.pressmakeWheelSteerPivot === true || /_steer_pivot$/i.test(String(parent.name || ""))),
+          parent && (parent.userData?.pressmakeWheelSteerPivot === true || parent.userData?.pressmakeWheelRole === "steer-pivot" || /_steer_pivot$/i.test(String(parent.name || ""))),
         );
         const steerPivot = hasSeparateSteerPivot ? parent : node;
         const isFallback =
@@ -1789,12 +1773,15 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
           role,
           spinNodeName: name || ("spin_" + role),
           steerNodeName: String(steerPivot.name || ("steer_" + role)),
-          hasSeparateSteerPivot,
+          spinNodeId: node.uuid,
+          steerNodeId: steerPivot.uuid,
           hasVisibleGeometry: hasVisibleMesh(node),
           isFallbackOrAccent: isFallback,
           spinLocalQuat: localQuatOf(node),
           steerLocalQuat: localQuatOf(steerPivot),
           spinWorldQuat: worldQuatOf(node),
+          steerWorldQuat: worldQuatOf(steerPivot),
+          spinWorldPos: node.matrixWorld.elements.slice(12, 15),
         });
       }
     }
@@ -1805,6 +1792,17 @@ export const IN_PAGE_SAMPLE_WHEEL_RIG_FN = String.raw`(() => {
   };
 
   walk(heroObject);
+  // The imported body and its wheel rig may be mounted as siblings.
+  const rigs = globalThis.__PRESSMAKE_VEHICLE_WHEEL_RIGS__;
+  if (Array.isArray(rigs)) {
+    for (const rig of rigs) {
+      const group = rig?.wheelGroundGroup;
+      let model = rig?.modelRoot;
+      while (model && model !== heroObject && model !== scene) model = model.parent;
+      if (!group || model !== heroObject || group.userData?.pressmakeWheelRig !== rig || !isVis(group)) continue;
+      walk(group);
+    }
+  }
 
   const wheels = [];
   for (const role of ["fl", "fr", "rl", "rr"]) {
@@ -1864,8 +1862,8 @@ function axleSteerAngleRad(
 ): number {
   const va = quatRotateXAxis(a);
   const vb = quatRotateXAxis(b);
-  const dot = Math.max(-1, Math.min(1, va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2]));
-  return Math.acos(dot);
+  const yaw = Math.atan2(va[0] * vb[2] - va[2] * vb[0], va[0] * vb[0] + va[2] * vb[2]);
+  return Math.abs(yaw);
 }
 
 /**
@@ -1921,6 +1919,11 @@ export function evaluateWheelRotationSamples(params: {
     return fail("Fallback or rim-accent-only wheels detected; real articulated 4-wheel pivots required");
   }
   const requiredRoles: readonly WheelRoleId[] = ["fl", "fr", "rl", "rr"];
+  for (const sample of [...straightChain, steer]) {
+    if (!sample.heroDetected || !sample.heroWorldPos.every(Number.isFinite) || !sample.heroWorldQuat.every(Number.isFinite)) {
+      return fail("Invalid chassis world transform during the wheel probe", { straightDisplacementMeters: 0 });
+    }
+  }
   const byRole = (snap: SampledWheelRigSnapshot) => new Map(snap.wheels.map((w) => [w.role, w]));
   const chainMaps = straightChain.map(byRole);
   const baseMap = chainMaps[0]!;
@@ -1933,10 +1936,21 @@ export function evaluateWheelRotationSamples(params: {
       if (!node) {
         return fail(`Missing visible wheel pivot for role "${role}" (found: ${detectedRoles.join(",") || "none"})`);
       }
-      if (!node.hasVisibleGeometry) {
+      const original = baseMap.get(role)!;
+      if (!node.spinNodeId || node.spinNodeId !== original.spinNodeId || !node.steerNodeId || node.steerNodeId !== original.steerNodeId) {
+        return fail(`Wheel pivot identity changed for role "${role}"`);
+      }
+      if (!node.hasVisibleGeometry || !node.spinWorldPos.every(Number.isFinite) ||
+        ![node.spinWorldQuat, node.spinLocalQuat, node.steerLocalQuat, node.steerWorldQuat].every((q) => q.every(Number.isFinite))) {
         return fail(`Wheel pivot "${node.spinNodeName}" (${role}) has no visible mesh geometry`);
       }
     }
+  }
+  const wheels = requiredRoles.map((role) => baseMap.get(role)!);
+  if (new Set(wheels.map((wheel) => wheel.spinNodeId)).size !== 4 || wheels.some((wheel, i) =>
+    wheels.slice(i + 1).some((other) => Math.hypot(...wheel.spinWorldPos.map((coordinate, j) => coordinate - other.spinWorldPos[j]!)) < 0.02),
+  )) {
+    return fail("Wheel pivots must represent four distinct wheel positions");
   }
 
   if (straightDisplacementMeters < 0.35) {
@@ -1953,6 +1967,8 @@ export function evaluateWheelRotationSamples(params: {
       const nextSnap = straightChain[i]!;
       const prevW = chainMaps[i - 1]!.get(role)!;
       const nextW = chainMaps[i]!.get(role)!;
+      const travel = Math.hypot(...nextSnap.heroWorldPos.map((coordinate, j) => coordinate - prevSnap.heroWorldPos[j]!));
+      if (travel < 0.01) continue;
       localAccum += quatAngleRad(prevW.spinLocalQuat, nextW.spinLocalQuat);
       const relBefore = quatMultiply(quatInverse(prevSnap.heroWorldQuat), prevW.spinWorldQuat);
       const relAfter = quatMultiply(quatInverse(nextSnap.heroWorldQuat), nextW.spinWorldQuat);
@@ -1974,10 +1990,10 @@ export function evaluateWheelRotationSamples(params: {
   const steerDelta = (role: WheelRoleId) => {
     const a = straightMap.get(role)!;
     const b = steerMap.get(role)!;
-    const separate = a.hasSeparateSteerPivot ?? (a.steerNodeName !== a.spinNodeName);
-    return separate
-      ? quatAngleRad(a.steerLocalQuat, b.steerLocalQuat)
-      : axleSteerAngleRad(a.steerLocalQuat, b.steerLocalQuat);
+    return axleSteerAngleRad(
+      quatMultiply(quatInverse(straightEnd.heroWorldQuat), a.steerWorldQuat),
+      quatMultiply(quatInverse(steer.heroWorldQuat), b.steerWorldQuat),
+    );
   };
   const flSteer = steerDelta("fl");
   const frSteer = steerDelta("fr");
@@ -2008,7 +2024,10 @@ export function evaluateWheelRotationSamples(params: {
     const bCal = baseMap.get(role)!.caliper;
     const sCal = straightMap.get(role)!.caliper;
     const tCal = steerMap.get(role)!.caliper;
-    if (!bCal || !sCal || !bCal.hasVisibleGeometry) continue;
+    if (!bCal && !sCal && !tCal) continue;
+    if (!bCal || !sCal || !tCal || ![...chainMaps, steerMap].every((m) => m.get(role)?.caliper?.id === bCal.id)) {
+      return fail(`Brake caliper for wheel "${role}" disappeared or changed identity`);
+    }
     let maxStepSpin = 0;
     for (let i = 1; i < straightChain.length; i++) {
       const prevCal = chainMaps[i - 1]!.get(role)!.caliper;
@@ -2042,6 +2061,9 @@ export function evaluateWheelRotationSamples(params: {
       const follows = calSteerDelta >= 0.04;
       caliperSteerFollowsFront = caliperSteerFollowsFront === undefined ? follows : (caliperSteerFollowsFront && follows);
     }
+  }
+  if (caliperSteerFollowsFront === false) {
+    return fail("Visible front brake calipers did not follow steering", { caliperSteerFollowsFront });
   }
 
   return {

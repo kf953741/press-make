@@ -1198,7 +1198,7 @@ export function createOriginalThreeGame<
   let firstActionAudioFired = false;
   let clearedAudioFired = false;
   let failedAudioFired = false;
-  const outcomePresentation: OriginalGameOutcomePresentation = options.outcomePresentation ?? "shell";
+  const outcomePresentation: OriginalGameOutcomePresentation = options.outcomePresentation ?? (options.uiSurface ? "custom" : "shell");
   let customOutcomeAdapter: OriginalGameCustomOutcomeAdapter | null = options.customOutcome ?? null;
   let unsubRuntimeSessionEffects: (() => void) | undefined;
 
@@ -1534,8 +1534,12 @@ export function createOriginalThreeGame<
   };
 
   handleShellFrameError = (info: ThreeGameShellFrameError): void => {
+    if (info.source === "render" && !info.renderHalted) return;
+    const firstFault = activeFrameError === null;
     activeFrameError = info;
     accumSec = 0;
+    syncErrorDom();
+    if (firstFault) errorRestartBtnEl?.focus?.({ preventScroll: true });
     releaseAllTouchActions();
     runtimeInput?.reset();
     syncHudDom();
@@ -1548,10 +1552,15 @@ export function createOriginalThreeGame<
 
   const getOutcomeOwner = (): OriginalGameOutcomeOwnerInfo => {
     if (outcomePresentation === "custom") {
+      const rootElement = customOutcomeAdapter?.getRootElement() ?? customUiSurfaceRoot?.querySelector<HTMLElement>(
+        '[data-pm-outcome="true"], [data-pm-outcome-owner="custom"], [role="dialog"][aria-modal="true"]',
+      ) ?? null;
       return {
         presentation: "custom",
-        rootElement: customOutcomeAdapter?.getRootElement?.() ?? null,
-        restartButton: customOutcomeAdapter?.getRestartButton?.() ?? null,
+        rootElement,
+        restartButton: customOutcomeAdapter?.getRestartButton?.() ?? rootElement?.querySelector<HTMLElement>(
+          '#btn-restart, [data-pm-control="restart"], [data-pressmake-restart]',
+        ) ?? null,
       };
     }
     return {
@@ -2509,10 +2518,7 @@ export function createOriginalThreeGame<
     }
     syncHudDom();
     if ((next === "cleared" || next === "failed") && prevPhase !== next && !activeFrameError) {
-      const focusTarget =
-        outcomePresentation === "custom"
-          ? customOutcomeAdapter?.getRestartButton?.() ?? null
-          : outcomeReplayBtnEl;
+      const focusTarget = getOutcomeOwner().restartButton;
       if (focusTarget && typeof focusTarget.focus === "function") {
         try {
           focusTarget.focus({ preventScroll: true });
@@ -2757,7 +2763,7 @@ export function createOriginalThreeGame<
   };
 
   const step = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
-    if (disposed) return getSnapshot();
+    if (disposed || activeFrameError || shell.isSimulationLocked()) return getSnapshot();
     const count = Number.isFinite(ticks) ? Math.max(0, Math.min(600, Math.floor(ticks))) : 0;
     const normalizedActions = normalizeStepActions(rawActions);
     let advanced = 0;
@@ -2792,7 +2798,7 @@ export function createOriginalThreeGame<
   };
 
   const restoreBookmark = (bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean => {
-    if (disposed || !supportsBookmarkRestore) return false;
+    if (disposed || activeFrameError || shell.isSimulationLocked() || !supportsBookmarkRestore) return false;
     if (!bookmark || typeof bookmark !== "object" || Array.isArray(bookmark)) return false;
     const rec = bookmark as Record<string, unknown>;
     const targetTick = rec.tick;
