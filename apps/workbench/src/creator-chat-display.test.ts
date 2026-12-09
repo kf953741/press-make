@@ -437,6 +437,53 @@ describe("Lane F — Workbench browser-safe local-path sanitization & streaming 
     );
   });
 
+  it("holds every fragment of a space-containing, Unicode, truncated, or encoded path", () => {
+    const paths = [
+      "/tmp/Press and Make/a longer private build name/src.ts",
+      "/Users/alice/工作目录/参考文件夹",
+      "/tmp/Private Release Preview",
+      "/其他目录/资源/草稿.txt",
+      "/tmp/Long\u00a0Folder/Private.ts",
+      String.raw`C:\Program Files (x86)\Press and Make\Private Build`,
+      String.raw`C:\Users\O'Connor, Dev\Private.ts`,
+      String.raw`\\?\C:\Users\Alice\Private.ts`,
+      "//build-server",
+      "./.pressmake-runtime/candidate-staging/private.ts",
+      "file:///tmp/目录/秘密文件",
+      "file:///tmp/My%2C%20Private%20Name.ts",
+      "%66%69%6c%65%3a%2f%2f%2ftmp%2fsecret.ts",
+      "file%253A%252F%252F%252FUsers%252Falice%252Fsecret.ts",
+      "C%253A%255CUsers%255CAlice%2520Smith%255Csecret.ts",
+      "<file%3A%2F%2F%2Ftmp%2FPrivate%20Directory>",
+      ".pressmake-runt…",
+    ];
+    for (const localPath of paths) {
+      for (let end = 0; end <= localPath.length; end++) {
+        const raw = `Result ${localPath.slice(0, end)}`;
+        expect(projectSafeStreamingText(raw).trimEnd(), JSON.stringify(raw)).toBe("Result");
+      }
+      expect(sanitizeLocalPathsForDisplay(`Result ${localPath}`), localPath).toBe("Result");
+    }
+
+    const ordinaryCode = "```ts\n  const  speed = 2;\n```";
+    expect(sanitizeLocalPathsForDisplay(`Removed /tmp/private.ts\n\n${ordinaryCode}`)).toBe(`Removed\n\n${ordinaryCode}`);
+  });
+
+  it("handles long malformed Markdown, URL, and whitespace runs without blocking chat rendering", () => {
+    const padding = " ".repeat(25_000);
+    const malformed = "[x](".repeat(12_000) + "[unclosed](file:///tmp/private.ts";
+    const angleRun = "<xx".repeat(12_000);
+    const pathRun = "/tmp/private.ts ".repeat(12_000);
+    const container = new FakeNode("div");
+    const start = performance.now();
+    expect(sanitizeLocalPathsForDisplay(`(${padding}cosmetic) /tmp/private.ts`)).toBe("(cosmetic)");
+    expect(projectSafeStreamingText(`${angleRun} file:///tmp/private.ts`)).toBe(`${angleRun} `);
+    expect(projectSafeStreamingText(`${pathRun}，继续。`)).toBe("，继续。");
+    renderSafeMarkdown(container as unknown as HTMLElement, malformed);
+    expect(container.textContent).not.toContain("private.ts");
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
   it("renders safe Markdown with clickable https:// links, intact inline code, zero file:// links, and sanitized code fences", () => {
     const container = new FakeNode("div");
     const openedUrls: string[] = [];
@@ -471,6 +518,29 @@ describe("Lane F — Workbench browser-safe local-path sanitization & streaming 
     expect(codeBlocks[0]!.textContent).toBe("const grip = 1.25;");
     expect(container.textContent).toContain("赛道物理");
     expect(container.textContent).not.toMatch(FORBIDDEN_LOCAL_PATH_RE);
+  });
+
+  it("opens valid HTTP, angle-wrapped HTTPS, and IPv6 links while treating HTML as text", () => {
+    const container = new FakeNode("div");
+    const openedUrls: string[] = [];
+    const content = [
+      '[Guide](<HTTPS://example.com/guide_(setup)> "Optional title with (parentheses)")',
+      "[Local docs](http://[::1]:4173/Users/docs)",
+      "<https://example.com/docs?path=/tmp/example>",
+      '<img src=x onerror="unexpected()"> [Script](javascript:unexpected())',
+    ].join("\n");
+    renderSafeMarkdown(container as unknown as HTMLElement, content, (url) => openedUrls.push(url));
+
+    const buttons = container.querySelectorAll("button.md-link");
+    expect(buttons.map((button) => button.textContent)).toEqual([
+      "Guide", "Local docs", "https://example.com/docs?path=/tmp/example",
+    ]);
+    buttons.forEach((button) => button.click());
+    expect(openedUrls).toEqual([
+      "HTTPS://example.com/guide_(setup)", "http://[::1]:4173/Users/docs", "https://example.com/docs?path=/tmp/example",
+    ]);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain('<img src=x onerror="unexpected()">');
   });
 
   it("sanitizes all assistant/system cards in stream-view while keeping user input verbatim and isolating project switches, cancels, and stale restores", async () => {
@@ -663,14 +733,22 @@ describe("Lane F — Workbench browser-safe local-path sanitization & streaming 
     state.turn.activeTurnCancelledLocally = true;
     stream.renderLiveStream("text");
     expect(chatScroll.querySelector(".live-stream-card")).toBeNull();
-    state.turn.isMutatingTurn = false;
     state.turn.activeTurnCancelledLocally = false;
+    stream.renderLiveStream("tick");
+    expect(chatScroll.querySelector(".live-stream-card")).toBeNull();
+
+    state.turn.activeTurnToken = "turn-before-switch";
+    state.turn.liveStreamText = "OLD_LIVE_PREFIX file:///tmp/unfinished";
+    stream.renderLiveStream("text");
+    expect(chatScroll.querySelector(".live-stream-card")?.textContent).toContain("OLD_LIVE_PREFIX");
 
     // 4. Project switch A -> B discards in-flight Project A chat history and purges Project A notes without splicing
     const pendingHistoryA = stream.refreshChatHistory(snapA);
     state.project.snapshot = snapB;
     stream.renderStream();
     expect(chatScroll.textContent).toContain("Project B clean summary");
+    expect(chatScroll.querySelector(".live-stream-card")).toBeNull();
+    expect(chatScroll.textContent).not.toContain("OLD_LIVE_PREFIX");
     expect(chatScroll.textContent).not.toContain(rawUserInput);
     expect(chatScroll.textContent).not.toContain("初版赛道");
 
@@ -701,6 +779,11 @@ describe("Lane F — Workbench browser-safe local-path sanitization & streaming 
     expect(restoredAgentB).toContain("Project B assistant");
     expect(restoredAgentB).toContain("正常回复");
     expect(restoredAgentB).not.toMatch(FORBIDDEN_LOCAL_PATH_RE);
+
+    state.turn.activeTurnToken = "turn-project-b";
+    state.turn.liveStreamText = "Project B live response";
+    stream.renderLiveStream("text");
+    expect(chatScroll.querySelector(".live-stream-card .agent-prose")?.textContent).toBe("Project B live response");
   });
 
   it("preserves Item 95 dual-schema (schemaVersion:1 and schemaVersion:2) interrupted-turn attachment lookup and recovery cards verbatim", async () => {

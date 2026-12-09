@@ -378,6 +378,7 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
       ".pressmake-runtime/candidate-staging/run-42/work/src/track.ts，",
       String.raw`同步 C:\Users\Alice Smith\AppData\Local\PressMake\src\config.json 和 \\fileserver\share\PressMake\work\src\audio.ts，`,
       "以及 <file:///tmp/pressmake-staging/run-9/work/src/hud.ts> 和 file%3A%2F%2F%2FUsers%2Falice%2Fsecret.ts。",
+      "清理 /tmp/Press and Make/加密目录/秘密文件，另有 file%253A%252F%252F%252Ftmp%252Fsecret.ts。",
       "更多说明见 [F1 指南](https://example.com/f1-guide)！",
     ].join("");
 
@@ -448,7 +449,7 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
           createdAt: new Date().toISOString(),
         },
         assistantMessage:
-          "已完成过弯手感调优，详见 [F1 设计指南](https://example.com/f1-guide)，移除 C:\\Users\\Alice Smith\\AppData\\Local\\PressMake\\src\\main.ts 与 /Users/alice/Library/Application Support/Press Make/candidate-st...",
+          '已完成过弯手感调优，详见 [F1 设计指南](https://example.com/f1-guide) 与 [本地文档](<http://[::1]:4173/docs> "文档")，移除 C:\\Users\\Alice Smith\\AppData\\Local\\PressMake\\src\\main.ts 与 /Users/alice/Library/Application Support/Press Make/candidate-st...',
       });
       await nextMacrotask();
       await nextMacrotask();
@@ -468,6 +469,7 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
       const cleanedLive = frame.liveProseText.replace(/https?:\/\/\S+/gi, "");
       expect(cleanedNonUser, `DOM leaked local path at ${frame.phase}`).not.toMatch(FORBIDDEN_LOCAL_PATH_RE);
       expect(cleanedLive, `live prose leaked local path at ${frame.phase}`).not.toMatch(FORBIDDEN_LOCAL_PATH_RE);
+      expect(cleanedLive, `live prose leaked a path fragment at ${frame.phase}`).not.toMatch(/\band\b|加密|秘密|file%25/i);
     }
 
     // Tool progress card preserved benign relative target `src/main.ts`
@@ -482,6 +484,10 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
     await expect
       .poll(() => page.evaluate(() => (window as FixtureWindow).qa.openedExternalUrls))
       .toEqual(["https://example.com/f1-guide"]);
+    await chat.locator("button.md-link", { hasText: "本地文档" }).click();
+    await expect
+      .poll(() => page.evaluate(() => (window as FixtureWindow).qa.openedExternalUrls))
+      .toEqual(["https://example.com/f1-guide", "http://[::1]:4173/docs"]);
     expect(await chat.locator("a").count()).toBe(0);
   });
 
@@ -575,7 +581,9 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
 
     // Now resolve Project A's slow in-flight getChatHistory AFTER Project B is already active -> MUST NOT splice!
     await page.evaluate(async () => {
-      (window as FixtureWindow).qa.resolveDeferredHistory("sess-a-1");
+      const { qa } = window as FixtureWindow;
+      qa.resolveDeferredHistory("sess-a-1");
+      qa.emit({ type: "assistant_delta", text: "STALE_ALPHA_DELTA" }, String(qa.agentRequests[0]?.turnToken), "sess-a-1");
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
     });
 
@@ -590,6 +598,7 @@ describe("Lane F — Real Chromium DOM audit for Workbench chat display safety n
     });
 
     expect(betaDom.full).not.toContain("STALE_ALPHA_HISTORY");
+    expect(betaDom.full).not.toContain("STALE_ALPHA_DELTA");
     expect(betaDom.full).not.toContain("Alpha v1 摘要");
     expect(betaDom.full).not.toContain("调整 Project A 视角");
     expect(betaDom.userTexts).toContain(projectBUserText);

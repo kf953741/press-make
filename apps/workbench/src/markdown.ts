@@ -12,7 +12,8 @@
  * - Preserve valid `http(s)://` URLs, project-relative references, and ordinary prose intact.
  */
 
-const SAFE_EXTERNAL_URL_RE = /https?:\/\/(?:[^\s()'"\]`<>，。；：！？、）]|\([^\s()<>]*\))+/gi;
+const SAFE_EXTERNAL_URL_RE = /https?:\/\/(?:\[[^\s()[\]'"<>]*\]|[^\s()[\]'"`<>，。；：！？、）]|\([^\s()<>]*\))+/gi;
+const EXTERNAL_URL_AT_CURSOR_RE = new RegExp(SAFE_EXTERNAL_URL_RE.source, "iy");
 
 const POSIX_LOCAL_ROOTS = [
   "Users",
@@ -41,23 +42,23 @@ const POSIX_LOCAL_ROOT_PREFIX_RE = new RegExp(
 
 const WIN_ENV_ROOT_RE = /^%(?:USERPROFILE|LOCALAPPDATA|APPDATA|TEMP|TMP)%(?:[/\\]|$|…|\.\.\.)/i;
 
-const STAGING_ROOT_RE =
-  /(?:^|[/\\=:])(?:\.pressmake-runtime(?:[/\\]|$|…|\.\.\.)|\.pressmake[/\\](?:cas[/\\])?staging(?:[/\\]|$|…|\.\.\.)|(?:pressmake|candidate)-staging(?:[/\\]|$|…|\.\.\.)|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]*)/i;
+const STAGING_NAME = /(?:\.pressmake-runtime(?:[/\\]|$|…|\.\.\.)|\.pressmake[/\\](?:cas[/\\])?stag\w*(?:[/\\]|$|…|\.\.\.)|(?:pressmake|candidate)-staging(?:[/\\]|$|…|\.\.\.)|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]*|\.pressmake$|(?:\.pressmake(?:-r[\w-]*)?|(?:pressmake|candidate)-stag\w*)(?:…|\.\.\.))/i;
+const STAGING_PREFIX_RE = new RegExp(`^${STAGING_NAME.source}`, "i");
+const STAGING_ROOT_RE = new RegExp(`(?:^|[/\\\\=:])${STAGING_NAME.source}`, "i");
 
-const TRUNCATED_STAGING_TARGET_RE =
-  /(?:^|[/\\=:])(?:\.pressmake-runtime(?:[/\\].*)?|\.pressmake(?:[/\\](?:cas[/\\])?stag\w*(?:[/\\].*)?)?|(?:pressmake|candidate)-staging(?:[/\\].*)?|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]*(?:[/\\].*)?)(?:…|\.\.\.)?$/i;
+const MARKDOWN_LINK_OPEN_RE = /\[([^\r\n[\]]+)\]\(/g;
 
-const MARKDOWN_LINK_RE =
-  /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^\r\n()]|\([^\r\n()]*\))+?))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
-
-const PATH_CANDIDATE_TOKEN_RE = /[^\s"'`*()[\]<>=，。；：！？、）\u2e80-\u9fff]+/g;
+const PATH_CANDIDATE_TOKEN_RE = /[^\s\0"'`*()[\]<>=，。；：！？、）\u2e80-\u9fff]+/g;
 const PATH_TOKEN_STOP_RE = /[\s\0*)'"\]`<>,;!?，。；：！？、）]/;
 const HARD_LINE_STOP_RE = /[\r\n\0*'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
 const ROOT_BOUNDARY_WITH_CJK_RE = /[\s*(`"'[<=,:;：，。、！？（）【】《》\u2e80-\u9fff]/;
 const ROOT_BOUNDARY_NO_CJK_RE = /[\s*(`"'[<=,:;：，。、！？（）【】《》]/;
+const PARENTHETICAL_PATH_SUFFIX_RE = /\([^\r\n()]*\)(?=[/\\.]|[ \t]+[/\\])/y;
+const BRACKETED_LINK_TARGET_PART_RE = /\[[^\r\n[\]]*\](?!\()/y;
+const STREAM_PATH_DELIMITER_RE = /[\0*"`\[\]<>;!?，。；：！？、）]/;
 
 const QUICK_LOCAL_PATH_HINT_RE =
-  /file:|%2f|%5c|%3a|%2e|[/\\]|~\/|\$HOME\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|TEMP|TMP)%|\.pressmake|candidate-staging|pressmake-staging|pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills/i;
+  /file:|%|[/\\]|\.pressmake|candidate-stag|pressmake-stag|pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills/i;
 
 const STREAM_STARTER_KEYWORDS = [
   "file:",
@@ -102,37 +103,86 @@ function safeDecodeUriComponent(raw: string): string {
   }
 }
 
-function isPrecededByUriScheme(text: string, slashIndex: number): boolean {
-  if (slashIndex >= 1 && text[slashIndex - 1] === ":" && text[slashIndex + 1] === "/") {
-    return /[A-Za-z][\w+.-]*:$/.test(text.slice(0, slashIndex));
+function decodePathToken(raw: string): string {
+  return safeDecodeUriComponent(safeDecodeUriComponent(raw));
+}
+
+function readMarkdownLinkTarget(text: string, start: number): {
+  target: string;
+  end: number;
+  closed: boolean;
+} {
+  let depth = 0;
+  let i = start;
+  while (text[i] === " " || text[i] === "\t") i++;
+  const contentStart = i;
+  const hasAngleTarget = text[i] === "<";
+  let angle = hasAngleTarget;
+  let angleEnd = -1;
+  let titleStart = -1;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") break;
+    if (ch === "[") {
+      // Brackets occur in IPv6 hosts, query strings, and filenames.
+      // A new Markdown link ends a malformed destination.
+      BRACKETED_LINK_TARGET_PART_RE.lastIndex = i;
+      if (!BRACKETED_LINK_TARGET_PART_RE.test(text)) break;
+      i = BRACKETED_LINK_TARGET_PART_RE.lastIndex - 1;
+      continue;
+    }
+    if (angle) {
+      if (ch === ">") {
+        angle = false;
+        angleEnd = i;
+      }
+      continue;
+    }
+    if (depth === 0 && (ch === '"' || ch === "'") && /[ \t]/.test(text[i - 1] ?? "")) {
+      let end = i + 1;
+      while (end < text.length && text[end] !== ch && !/[\r\n]/.test(text[end]!)) end++;
+      if (text[end] === ch) {
+        titleStart = i;
+        i = end + 1;
+        while (text[i] === " " || text[i] === "\t") i++;
+        if (text[i] === ")") break;
+        i = end;
+        titleStart = -1;
+      } else {
+        i = end;
+        break;
+      }
+      continue;
+    }
+    if (ch === "(") depth++;
+    if (ch === ")") {
+      if (depth === 0) break;
+      depth--;
+    }
   }
-  if (slashIndex >= 2 && text[slashIndex - 1] === "/" && text[slashIndex - 2] === ":") {
-    return /[A-Za-z][\w+.-]*:$/.test(text.slice(0, slashIndex - 1));
-  }
-  return false;
+  const closed = text[i] === ")" && !angle && depth === 0;
+  const target = angleEnd >= 0
+    ? text.slice(contentStart + 1, angleEnd)
+    : text.slice(contentStart + Number(hasAngleTarget), titleStart >= 0 ? titleStart : i).trimEnd();
+  return { target, end: i + Number(closed), closed };
 }
 
 function isAbsoluteOrStagingLocalTarget(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (/^https?:\/\//i.test(trimmed)) return false;
-  if (/^\u0000PMURL\d+\u0000$/.test(trimmed)) return false;
-  const decoded = safeDecodeUriComponent(safeDecodeUriComponent(trimmed));
-  if (/^file:/i.test(decoded)) return true;
-  if (/^\\\\[^\s\\]/.test(decoded)) return true;
-  if (/^\/\/[^/\s]+\//.test(decoded)) return true;
-  if (/^\/?[A-Za-z]:[/\\]/.test(decoded)) return true;
-  if (POSIX_LOCAL_ROOT_PREFIX_RE.test(decoded)) return true;
-  if (WIN_ENV_ROOT_RE.test(decoded)) return true;
-  if (/^\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/.test(decoded)) return true;
-  if (STAGING_ROOT_RE.test(decoded) || TRUNCATED_STAGING_TARGET_RE.test(decoded)) return true;
-  return false;
+  return isLocalTarget(decodePathToken(raw.trim()));
+}
+
+function isLocalTarget(text: string): boolean {
+  if (/^https?:\/\/|^\u0000/i.test(text)) return false;
+  if (/^file:|^\\\\[^\s\\]|^\/\/[^/\s]|^\/?[A-Za-z]:[/\\]/i.test(text)) return true;
+  if (POSIX_LOCAL_ROOT_PREFIX_RE.test(text) || WIN_ENV_ROOT_RE.test(text)) return true;
+  if (/^\/[^/\s]+\/|^\/[^/\s]+(?:…|\.\.\.)$/.test(text)) return true;
+  return STAGING_ROOT_RE.test(text);
 }
 
 function hasFileExtensionAtEnd(segment: string): boolean {
   const lastSep = Math.max(segment.lastIndexOf("/"), segment.lastIndexOf("\\"));
   const tail = lastSep >= 0 ? segment.slice(lastSep + 1) : segment;
-  return /\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/i.test(tail);
+  return /\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/i.test(tail.slice(-48));
 }
 
 /**
@@ -142,43 +192,35 @@ function hasFileExtensionAtEnd(segment: string): boolean {
  * without consuming trailing natural prose.
  */
 function scanBareFilesystemPathEnd(text: string, start: number, sep: "/" | "\\"): number {
-  let pos = start;
+  let pos = /^\\\\[?.]\\/.test(text.slice(start, start + 4)) ? start + 4 : start;
   const len = text.length;
 
   const advanceNonSpaceSegment = () => {
+    let checkedCjkSegmentUntil = pos;
     while (pos < len) {
       const ch = text[pos]!;
+      if (ch === "'" && /[\w\u2e80-\u9fff]/.test(text[pos - 1] ?? "") &&
+          /[\w\u2e80-\u9fff]/.test(text[pos + 1] ?? "")) {
+        pos++;
+        continue;
+      }
       if (ch === "(") {
-        const parenthesized = /^\([^\r\n()]*\)(?=[/\\.]|\s*[/\\])/.exec(text.slice(pos));
-        if (parenthesized) {
-          pos += parenthesized[0].length;
+        PARENTHETICAL_PATH_SUFFIX_RE.lastIndex = pos;
+        if (PARENTHETICAL_PATH_SUFFIX_RE.test(text)) {
+          pos = PARENTHETICAL_PATH_SUFFIX_RE.lastIndex;
           continue;
         }
       }
       if (PATH_TOKEN_STOP_RE.test(ch) || HARD_LINE_STOP_RE.test(ch)) break;
-      if (/[\u4e00-\u9fff]/.test(ch)) {
-        if (hasFileExtensionAtEnd(text.slice(start, pos))) break;
-        // Consume CJK characters only if they belong to a CJK directory or filename segment
-        // (i.e. followed by a path separator or file extension before whitespace/punctuation).
-        let probe = pos;
-        let partOfPath = false;
-        while (probe < len && probe - pos <= 48) {
-          const pCh = text[probe]!;
-          if (PATH_TOKEN_STOP_RE.test(pCh) || HARD_LINE_STOP_RE.test(pCh)) break;
-          if (pCh === sep || (sep === "\\" && pCh === "/")) {
-            partOfPath = true;
-            break;
-          }
-          if (
-            pCh === "." &&
-            /^\.[A-Za-z0-9]{1,8}(?=$|[\s\0)'"\]`<>,;:!?，。；：！？、）\u4e00-\u9fff])/.test(text.slice(probe))
-          ) {
-            partOfPath = true;
-            break;
-          }
-          probe += 1;
+      if (pos >= checkedCjkSegmentUntil && /[\u4e00-\u9fff]/.test(ch) &&
+          hasFileExtensionAtEnd(text.slice(Math.max(start, pos - 48), pos))) {
+        let probe = pos + 1;
+        while (probe < len && !PATH_TOKEN_STOP_RE.test(text[probe]!) && !HARD_LINE_STOP_RE.test(text[probe]!)) {
+          if (text[probe] === "/" || text[probe] === "\\") break;
+          probe++;
         }
-        if (!partOfPath) break;
+        if (text[probe] !== "/" && text[probe] !== "\\") break;
+        checkedCjkSegmentUntil = probe;
       }
       pos += 1;
     }
@@ -186,75 +228,64 @@ function scanBareFilesystemPathEnd(text: string, start: number, sep: "/" | "\\")
 
   advanceNonSpaceSegment();
 
-  while (pos < len && text[pos] === " ") {
-    if (hasFileExtensionAtEnd(text.slice(start, pos))) break;
+  while (pos < len && /[ \t\u00a0,]/.test(text[pos]!)) {
+    const afterExtension = hasFileExtensionAtEnd(text.slice(Math.max(start, pos - 48), pos));
     const afterSpace = text.slice(pos + 1);
     if (
-      /^(?:\/|\\|file:|[A-Za-z]:[/\\]|(?:and|or|to|from|with|in|on|at|vs)\s+(?:\/|\\|file:|[A-Za-z]:[/\\]))/i.test(
+      /^(?:\/|\\|file:|https?:\/\/|[A-Za-z]:[/\\]|(?:and|or|to|from|with|in|on|at|vs)\s+(?:\/|\\|file:|https?:\/\/|[A-Za-z]:[/\\]))/i.test(
         afterSpace,
       )
     ) {
       break;
     }
-    if (/^\([^\r\n()]*\)(?=[/\\.])/.test(afterSpace)) {
-      pos += 1;
-      advanceNonSpaceSegment();
-      continue;
-    }
     let probe = pos + 1;
-    let sawSep = false;
-    let spaceCount = 1;
-    while (probe < len && probe - pos <= 48) {
+    let continuation = -1;
+    while (probe < len) {
       const ch = text[probe]!;
-      if (HARD_LINE_STOP_RE.test(ch) || /[\u4e00-\u9fff]/.test(ch)) break;
-      if (ch === sep || (sep === "\\" && ch === "/")) {
-        if (probe > pos + 1 && text[probe - 1] === " ") break;
-        sawSep = true;
-        break;
+      if (ch === "(") {
+        PARENTHETICAL_PATH_SUFFIX_RE.lastIndex = probe;
+        if (PARENTHETICAL_PATH_SUFFIX_RE.test(text)) {
+          probe = PARENTHETICAL_PATH_SUFFIX_RE.lastIndex;
+          if (text[probe] === ".") {
+            continuation = probe;
+            break;
+          }
+          continue;
+        }
       }
-      if (ch === " ") {
-        spaceCount += 1;
-        if (spaceCount > 3) break;
+      if (HARD_LINE_STOP_RE.test(ch) || ch === "\0") break;
+      if (ch === sep || (sep === "\\" && ch === "/")) {
+        if (/[\s:]/.test(text[probe - 1] ?? "")) break;
+        continuation = probe + 1;
+        break;
       }
       probe += 1;
     }
-    if (!sawSep) {
+    if (continuation < 0) {
       // Bare filenames with spaces (e.g. `My Track.ts`) or truncated folder tails (`Application Supp...`).
-      const filenameTail =
-        /^(?: +[\w-]+){1,8}\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s.,;:!?)，。；：！？）\u4e00-\u9fff])/.exec(
-          text.slice(pos),
-        );
+      if (afterExtension || text[pos] === ",") break;
+      const filenameTail = /^(?:[ \t\u00a0]+[\w\u2e80-\u9fff-]+)+\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s.,;:!?)，。；：！？）\u4e00-\u9fff])/.exec(text.slice(pos));
       if (filenameTail) {
         pos += filenameTail[0].length;
         break;
       }
-      const truncatedFolderTail = /^(?: +[A-Za-z0-9._-]+){1,3}(?:\.\.\.|…)(?=$|[\s)'"\]`<>，。；：！？）])/.exec(
-        text.slice(pos),
-      );
-      if (truncatedFolderTail && !ENGLISH_PROSE_STOP_WORDS_RE.test(afterSpace)) {
-        pos += truncatedFolderTail[0].length;
+      const folderTail = /^(?:[ \t\u00a0]+[\w.\u2e80-\u9fff…-]+)+(?=$|[\r\n\0)'"`\]<>.,;!?，。；：！？、）])/.exec(text.slice(pos));
+      if (folderTail && !ENGLISH_PROSE_STOP_WORDS_RE.test(afterSpace)) {
+        pos += folderTail[0].length;
       }
       break;
     }
-    pos = probe + 1;
+    pos = continuation;
     advanceNonSpaceSegment();
   }
 
   // Trim trailing sentence punctuation while keeping `...` / `…` truncation markers attached to stripped paths.
   while (pos > start && /[.,;:!?]/.test(text[pos - 1]!)) {
     if (text.slice(Math.max(start, pos - 3), pos) === "...") break;
+    if (/[/\\][a-z]:$/i.test(text.slice(Math.max(start, pos - 3), pos))) break;
     pos -= 1;
   }
   return pos;
-}
-
-function splitTrailingSentencePunct(raw: string): { core: string; trailing: string } {
-  const match = /[.,;:!?]+$/.exec(raw);
-  if (!match) return { core: raw, trailing: "" };
-  if (match[0] === "..." && raw.endsWith("...")) {
-    return { core: raw, trailing: "" };
-  }
-  return { core: raw.slice(0, -match[0].length), trailing: match[0] };
 }
 
 function applyReplacements(
@@ -276,8 +307,8 @@ function applyReplacements(
 
 function cleanupResidualPunctuation(raw: string, preserveEdgeWhitespace: boolean): string {
   let out = raw;
-  out = out.replace(/\(\s*[,;:、，；：\s]*\s*\)/g, "");
-  out = out.replace(/（\s*[,;:、，；：\s]*\s*）/g, "");
+  out = out.replace(/\([,;:、，；：\s]*\)/g, "");
+  out = out.replace(/（[,;:、，；：\s]*）/g, "");
   out = out.replace(/\[\s*\]/g, "");
   out = out.replace(/(?<!`)`[ \t]*`(?!`)/g, "");
   out = out.replace(/\*\*([^\r\n*]*)\*\*/g, (_full, inner: string) => {
@@ -288,10 +319,10 @@ function cleanupResidualPunctuation(raw: string, preserveEdgeWhitespace: boolean
     const isLastLine = idx === arr.length - 1;
     let cleaned = line
       .replace(/(\S)[ \t]{2,}/g, "$1 ")
-      .replace(/[ \t]+([,.;:!?，。；：！？、）])/g, "$1")
+      .replace(/(?<![ \t])[ \t]+([,.;:!?，。；：！？、）])/g, "$1")
       .replace(/([（(])[ \t]+/g, "$1")
-      .replace(/[ \t]+([）)])/g, "$1")
-      .replace(/[,;、，；]+[ \t]*([。！？.!?])/g, "$1")
+      .replace(/(?<![ \t])[ \t]+([）)])/g, "$1")
+      .replace(/(?<![,;、，；])[,;、，；]+[ \t]*([。！？.!?])/g, "$1")
       .replace(/([：:])[ \t]*[,;、，；]*([。！？.!?])/g, "$2")
       .replace(/^\s*[-*•]\s*$/g, "")
       .replace(/^\s*\d+[.)]\s*$/g, "");
@@ -322,122 +353,88 @@ export function sanitizeLocalPathsForDisplay(
     return rawText;
   }
 
-  // 1. Protect safe external http(s) URLs so path regexes never touch them.
+  // Protect external URLs and clean Markdown destinations before scanning bare paths.
+  // NUL cannot occur in a URL. Reserve it for placeholders created in this pass.
   const externalUrls: string[] = [];
-  let out = rawText.replace(SAFE_EXTERNAL_URL_RE, (url) => {
+  let out = rawText.replaceAll("\u0000", "\ufffd").replace(SAFE_EXTERNAL_URL_RE, (url) => {
+    if (!isSafeExternalUrl(url)) return url;
     const idx = externalUrls.push(url) - 1;
     return `\u0000PMURL${idx}\u0000`;
   });
+  {
+    const openings = new RegExp(MARKDOWN_LINK_OPEN_RE);
+    const replacements: Array<{ start: number; end: number; value: string }> = [];
+    for (let match = openings.exec(out); match; match = openings.exec(out)) {
+      const label = match[1]!;
+      const targetStart = openings.lastIndex;
+      const { target, end, closed } = readMarkdownLinkTarget(out, targetStart);
+      const local = isAbsoluteOrStagingLocalTarget(target);
+      const safeLabel = sanitizeLocalPathsForDisplay(label).trim();
+      if (local || (closed && safeLabel !== label.trim())) {
+        replacements.push({
+          start: match.index,
+          end,
+          value: local ? safeLabel : safeLabel ? `[${safeLabel}](${out.slice(targetStart, end)}` : target,
+        });
+      }
+      openings.lastIndex = end;
+    }
+    out = applyReplacements(out, replacements);
+  }
 
-  // 2. Decode URL-encoded local/staging path tokens so subsequent passes catch them uniformly.
+  // Decode local path tokens only. URLs and ordinary percent-encoded text stay intact.
   if (out.includes("%")) {
     out = out.replace(PATH_CANDIDATE_TOKEN_RE, (token) => {
       if (!/%[a-f\d]{2}/i.test(token)) return token;
-      const decoded = safeDecodeUriComponent(safeDecodeUriComponent(token));
-      const colon = decoded.indexOf(":");
-      if (
-        isAbsoluteOrStagingLocalTarget(decoded) ||
-        (colon >= 0 && isAbsoluteOrStagingLocalTarget(decoded.slice(colon + 1)))
-      ) {
-        return decoded;
+      if (isLocalTarget(token)) return token;
+      const decoded = decodePathToken(token);
+      const placeholderPath = decoded.includes("\\") ? "C:\\redacted" : "file:/redacted";
+      if (isLocalTarget(decoded)) return placeholderPath;
+      const colon = token.indexOf(":");
+      if (colon >= 0 && isLocalTarget(decodePathToken(token.slice(colon + 1)))) {
+        return token.slice(0, colon + 1) + placeholderPath;
       }
       return token;
     });
   }
 
-  // 3a. Neutralize complete Markdown links pointing to `file:` URLs, local absolute paths, or staging paths.
-  out = out.replace(
-    MARKDOWN_LINK_RE,
-    (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
-      const target = (angleUrl ?? bareUrl ?? "").trim();
-      if (!isAbsoluteOrStagingLocalTarget(target)) {
-        // Keep safe external links intact, while still sanitizing any local path embedded inside the label.
-        if (QUICK_LOCAL_PATH_HINT_RE.test(rawLabel)) {
-          const cleanedLabel = sanitizeLocalPathsForDisplay(rawLabel).trim();
-          if (cleanedLabel !== rawLabel.trim()) {
-            const hrefPart = angleUrl !== undefined ? `<${angleUrl}>` : (bareUrl ?? "");
-            return cleanedLabel ? `[${cleanedLabel}](${hrefPart})` : hrefPart;
-          }
-        }
-        return full;
-      }
-      const cleanedLabel = sanitizeLocalPathsForDisplay(rawLabel).trim();
-      if (!cleanedLabel || isAbsoluteOrStagingLocalTarget(cleanedLabel)) {
-        return "";
-      }
-      return cleanedLabel;
-    },
+  // An explicit pair of delimiters also covers filenames containing spaces.
+  out = out.replace(/<([^<>\r\n]*)>/g, (full, target: string) =>
+    isAbsoluteOrStagingLocalTarget(target) ? "" : full,
+  );
+  out = out.replace(/(["'`])([^"'`\r\n]*)\1/g, (full, _quote: string, target: string) =>
+    isAbsoluteOrStagingLocalTarget(target) ? "" : full,
+  );
+  out = out.replace(/(?:<|["'`])([^<>"'`\r\n]*)$/gm, (full, target: string) =>
+    isAbsoluteOrStagingLocalTarget(target) ? "" : full,
   );
 
-  // 3b. Neutralize truncated/unclosed Markdown link tails pointing to local/staging paths.
-  out = out.replace(
-    /\[([^\r\n\]]+)\]\([ \t]*<?([^\r\n)]+)$/gm,
-    (full, rawLabel: string, rawTarget: string) => {
-      const target = rawTarget.trim();
-      if (
-        !isAbsoluteOrStagingLocalTarget(target) &&
-        !/^(?:file:(?:\/\/?)?|\/|\\\\|[A-Za-z]:[/\\]|~\/|\$HOME\/)/i.test(target)
-      ) {
-        return full;
-      }
-      const cleanedLabel = sanitizeLocalPathsForDisplay(rawLabel).trim();
-      if (!cleanedLabel || isAbsoluteOrStagingLocalTarget(cleanedLabel)) {
-        return "";
-      }
-      return cleanedLabel;
-    },
-  );
-
-  // 4a. Strip angle-bracket autolinks pointing to local/staging paths.
-  out = out.replace(
-    /<((?:file:|\/|\\\\|\/\/|[A-Za-z]:[/\\]|~\/|\$HOME\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|TEMP|TMP)%|\.pressmake|candidate-staging|pressmake-staging)[^<>\r\n]*)>/gi,
-    (full, rawTarget: string) => (isAbsoluteOrStagingLocalTarget(rawTarget) ? "" : full),
-  );
-
-  // 4b. Strip truncated/unclosed angle-bracket autolinks at end of line.
-  out = out.replace(
-    /<((?:file:(?:\/\/?)?|\/|\\\\|\/\/|[A-Za-z]:[/\\]|~\/|\$HOME\/|\.pressmake|candidate-staging|pressmake-staging)[^<>\r\n]*)$/gim,
-    (full, rawTarget: string) =>
-      isAbsoluteOrStagingLocalTarget(rawTarget) || /^file:(?:\/\/?)?$/i.test(rawTarget.trim()) ? "" : full,
-  );
-
-  // 5a. Strip quoted/backticked local/staging paths (spaces included) when the entire quoted body is a local path.
-  out = out.replace(
-    /(["'`])((?:file:|\/|\\\\|\/\/|[A-Za-z]:[/\\]|~\/|\$HOME\/|%(?:USERPROFILE|LOCALAPPDATA|APPDATA|TEMP|TMP)%|\.pressmake|candidate-staging|pressmake-staging)[^"'`\r\n]*)\1/gi,
-    (full, _quote: string, inner: string) => (isAbsoluteOrStagingLocalTarget(inner) ? "" : full),
-  );
-
-  // 5b. Strip truncated unclosed backtick/quote local-path tails at end of line.
-  out = out.replace(
-    /(["'`])((?:file:|\/|\\\\|\/\/|[A-Za-z]:[/\\]|~\/|\$HOME\/|\.pressmake|candidate-staging|pressmake-staging)[^"'`\r\n]*)$/gim,
-    (full, _quote: string, inner: string) => (isAbsoluteOrStagingLocalTarget(inner) ? "" : full),
-  );
-
-  // 6. Strip bare `file:` URLs (complete, with spaces, or truncated `file://` / `file:/` / `file:...` / `file:$`).
-  out = out.replace(
-    /\bfile:(?:\/\/[^\r\n'"`[\]<>，。；：！？、）]*|\/[^\r\n'"`[\]<>，。；：！？、）]*|[^\s'"`[\]<>，。；：！？、）][^\r\n'"`[\]<>，。；：！？、）]*|(?:…|\.\.\.)?(?=$|[\r\n)'"\]`<>,;!?，。；：！？、）]))/gi,
-    (rawMatch) => {
-      if (/^file:(?:\/\/?)?(?:…|\.\.\.)?$/i.test(rawMatch.trim())) return "";
-      const pathEnd = scanBareFilesystemPathEnd(rawMatch, 0, rawMatch.includes("\\") ? "\\" : "/");
-      const candidate = rawMatch.slice(0, pathEnd);
-      const rest = rawMatch.slice(pathEnd);
-      const { trailing } = splitTrailingSentencePunct(candidate);
-      return `${trailing}${rest}`;
-    },
-  );
+  // Strip file URL prefixes even when the URL is cut off at its scheme.
+  {
+    const fileMatches: Array<{ start: number; end: number; value: string }> = [];
+    const fileRe = /(?<![\w.-])file:(?=\S|$)/gim;
+    for (let match = fileRe.exec(out); match; match = fileRe.exec(out)) {
+      const start = match.index;
+      const sep = /^file:\/*(?:[a-z]:)?\\/i.test(out.slice(start, start + 12)) ? "\\" : "/";
+      const end = Math.max(fileRe.lastIndex, scanBareFilesystemPathEnd(out, start, sep));
+      fileMatches.push({ start, end, value: "" });
+      fileRe.lastIndex = end;
+    }
+    out = applyReplacements(out, fileMatches);
+  }
 
   // 7. Strip bare Windows UNC paths (`\\server\share\...` or `//server/share/...`).
   {
     const uncMatches: Array<{ start: number; end: number; value: string }> = [];
-    const uncRe = /\\\\(?=[^\s\\/'`"()[\]<>,;!?，。；：！？、）])|\/\/(?=[^/\s\\'"()[\]<>,;!?，。；：！？、）]+\/)/g;
+    const uncRe = /(?:\\\\[?.]\\|(?:\\\\|\/\/)(?=[^\s\\/'`"()[\]<>,;!?，。；：！？、）]))/g;
     let m: RegExpExecArray | null;
     while ((m = uncRe.exec(out)) !== null) {
       const start = m.index;
       if (start > 0 && !ROOT_BOUNDARY_WITH_CJK_RE.test(out[start - 1]!)) continue;
-      if (isPrecededByUriScheme(out, start)) continue;
       const sep: "/" | "\\" = out[start] === "\\" ? "\\" : "/";
       const end = scanBareFilesystemPathEnd(out, start, sep);
       uncMatches.push({ start, end, value: "" });
+      uncRe.lastIndex = end;
     }
     out = applyReplacements(out, uncMatches);
   }
@@ -454,6 +451,7 @@ export function sanitizeLocalPathsForDisplay(
       const sep: "/" | "\\" = matched.includes("\\") ? "\\" : "/";
       const end = scanBareFilesystemPathEnd(out, start, sep);
       winMatches.push({ start, end, value: "" });
+      winRe.lastIndex = end;
     }
     out = applyReplacements(out, winMatches);
   }
@@ -469,16 +467,19 @@ export function sanitizeLocalPathsForDisplay(
     while ((m = knownPosixRe.exec(out)) !== null) {
       const start = m.index;
       if (start > 0 && !ROOT_BOUNDARY_WITH_CJK_RE.test(out[start - 1]!)) continue;
-      if (isPrecededByUriScheme(out, start)) continue;
       const end = scanBareFilesystemPathEnd(out, start, "/");
       posixMatches.push({ start, end, value: "" });
+      knownPosixRe.lastIndex = end;
     }
-    const genericPosixRe = /\/(?=[A-Za-z0-9._-]+\/[A-Za-z0-9._-])/g;
+    const genericPosixRe = /\/(?=[\w.\u2e80-\u9fff-]+(?:\/|…|\.\.\.))/g;
     while ((m = genericPosixRe.exec(out)) !== null) {
       const start = m.index;
-      if (start > 0 && !ROOT_BOUNDARY_NO_CJK_RE.test(out[start - 1]!)) continue;
-      if (isPrecededByUriScheme(out, start)) continue;
+      const previous = out[start - 1] ?? "";
+      const adjacentToCjk = /[\u2e80-\u9fff]/.test(previous);
+      if (start > 0 && !adjacentToCjk && !ROOT_BOUNDARY_NO_CJK_RE.test(previous)) continue;
       const end = scanBareFilesystemPathEnd(out, start, "/");
+      genericPosixRe.lastIndex = end;
+      if (adjacentToCjk && !hasFileExtensionAtEnd(out.slice(Math.max(start, end - 48), end))) continue;
       posixMatches.push({ start, end, value: "" });
     }
     out = applyReplacements(out, posixMatches);
@@ -487,26 +488,35 @@ export function sanitizeLocalPathsForDisplay(
   // 10. Strip bare relative staging paths (`.pressmake-runtime/...`, `.pressmake/staging/...`, `candidate-staging/...`, etc.).
   {
     const stagingMatches: Array<{ start: number; end: number; value: string }> = [];
-    const stagingRe =
-      /(?:\.pressmake-runtime(?:[/\\]|$|…|\.\.\.)|\.pressmake[/\\](?:cas[/\\])?stag\w*(?:[/\\]|$|…|\.\.\.)|(?:pressmake|candidate)-staging(?:[/\\]|$|…|\.\.\.)|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]*)/gi;
+    const stagingRe = new RegExp(STAGING_NAME.source, "gi");
     let m: RegExpExecArray | null;
     while ((m = stagingRe.exec(out)) !== null) {
-      const start = m.index;
+      let start = m.index;
+      if (out[start - 1] === "/" || out[start - 1] === "\\") {
+        while (start > 0 && /[\w./\\-]/.test(out[start - 1]!)) start--;
+      }
       if (start > 0 && !ROOT_BOUNDARY_WITH_CJK_RE.test(out[start - 1]!)) continue;
       const sep: "/" | "\\" = m[0].includes("\\") ? "\\" : "/";
       const end = scanBareFilesystemPathEnd(out, start, sep);
       stagingMatches.push({ start, end, value: "" });
+      stagingRe.lastIndex = end;
     }
     out = applyReplacements(out, stagingMatches);
   }
 
   // 11. Restore protected safe external http(s) URLs.
-  out = out.replace(/\u0000PMURL(\d+)\u0000/g, (_full, idxStr: string) => externalUrls[Number(idxStr)] ?? "");
+  const restoreUrls = (text: string) =>
+    text.replace(/\u0000PMURL(\d+)\u0000/g, (_full, idxStr: string) => externalUrls[Number(idxStr)] ?? "");
+  const restored = restoreUrls(out);
+  if (restored === rawText) return rawText;
 
-  if (out !== rawText) {
-    out = cleanupResidualPunctuation(out, Boolean(options?.preserveEdgeWhitespace));
-  }
-  return out;
+  // Preserve whitespace and markup on unaffected lines, including fenced code.
+  const originalLines = rawText.split("\n");
+  return out.split("\n").map((line, index, lines) => {
+    if (restoreUrls(line) === originalLines[index]) return originalLines[index];
+    const keepTrailing = index === lines.length - 1 && Boolean(options?.preserveEdgeWhitespace);
+    return restoreUrls(cleanupResidualPunctuation(line, keepTrailing));
+  }).join("\n");
 }
 
 function isKeywordPrefix(lowerToken: string, keywords: readonly string[]): boolean {
@@ -558,7 +568,7 @@ function couldBeIncompleteLocalPathPrefix(tail: string, precededByCjk: boolean):
   }
 
   // Dot starter for `.pressmake` / `.pressmake-runtime`
-  if (tail === ".") return true;
+  if (tail === "." || tail === "..") return true;
 
   // Dollar starter for `$HOME/`
   if (tail === "$") return true;
@@ -566,39 +576,34 @@ function couldBeIncompleteLocalPathPrefix(tail: string, precededByCjk: boolean):
   return false;
 }
 
-function isActiveBareLocalPathStart(line: string, index: number, precededByCjk: boolean): { sep: "/" | "\\" } | null {
-  const slice = line.slice(index);
+function isActiveBareLocalPathStart(line: string, index: number): { sep: "/" | "\\" } | null {
+  const rawHead = line.slice(index, index + 96);
+  const slice = rawHead.includes("%") ? decodePathToken(rawHead) : rawHead;
   if (/^https?:\/\//i.test(slice)) return null;
 
-  if (/^file(?::(?:\/\/?|[^\s'"`[\]<>，。；：！？、）])|%3a)/i.test(slice)) {
+  if (/^file:(?:$|[^\s])/i.test(slice)) {
     return { sep: slice.includes("\\") ? "\\" : "/" };
   }
-  if (/^\\\\[^\s\\/'`"()[\]<>,;!?，。；：！？、）]?/.test(slice)) {
+  if (slice.startsWith("\\\\")) {
     return { sep: "\\" };
   }
-  if (/^\/\/[^\s\\/'`"()[\]<>,;!?，。；：！？、）]?/.test(slice) && !isPrecededByUriScheme(line, index)) {
+  if (slice.startsWith("//") && !/^\/\/\s/.test(slice)) {
     return { sep: "/" };
   }
   if (/^[A-Za-z]:[/\\]/.test(slice)) {
     return { sep: slice[2] === "\\" ? "\\" : "/" };
   }
-  if (/^[A-Za-z]%3a(?:%5c|%2f)/i.test(slice)) {
-    return { sep: /%5c/i.test(slice) ? "\\" : "/" };
-  }
   if (WIN_ENV_ROOT_RE.test(slice)) {
     return { sep: slice.includes("/") && !slice.includes("\\") ? "/" : "\\" };
   }
-  if (POSIX_LOCAL_ROOT_PREFIX_RE.test(slice) && !isPrecededByUriScheme(line, index)) {
+  if (POSIX_LOCAL_ROOT_PREFIX_RE.test(slice)) {
     return { sep: "/" };
   }
-  if (!precededByCjk && /^\/[A-Za-z0-9._-]/.test(slice) && !isPrecededByUriScheme(line, index)) {
+  if (/^\/[\w.\u2e80-\u9fff-]|^\.{1,2}[/\\]/.test(slice)) {
     return { sep: "/" };
   }
-  if (STAGING_ROOT_RE.test(slice)) {
+  if (STAGING_PREFIX_RE.test(slice)) {
     return { sep: slice.includes("\\") ? "\\" : "/" };
-  }
-  if (/^(?:%2f|%5c|%2e)/i.test(slice)) {
-    return { sep: /^%5c/i.test(slice) ? "\\" : "/" };
   }
   return null;
 }
@@ -608,29 +613,22 @@ function isActiveBareLocalPathStart(line: string, index: number, precededByCjk: 
  * upcoming stream chunks (for example, right in the middle of a space-containing directory name
  * like `/Users/alice/Library/Application Support` before `/Press Make/...` arrives).
  */
-function isBarePathStillOpenAtEndOfLine(line: string, start: number, end: number): boolean {
+function isBarePathStillOpenAtEndOfLine(line: string, end: number, lastDelimiter: number): boolean {
   if (end >= line.length) return true;
-  if (hasFileExtensionAtEnd(line.slice(start, end))) {
-    // Only stay open if nothing after the extension could be `#L10` / `:12` (i.e. already hit whitespace/stop -> closed).
-    return false;
-  }
-  const rest = line.slice(end);
-  // If only spaces and <=3 short ASCII folder-like words follow without hard stops or CJK,
-  // hold the path in case the next chunk appends `/` or `.ext` (e.g. `Application Support` -> `/Press Make`).
-  if (/^ +[A-Za-z0-9._()-]+(?: +[A-Za-z0-9._()-]+){0,2} *$/.test(rest) && rest.length <= 48) {
-    const trimmedRest = rest.trimStart();
-    if (!ENGLISH_PROSE_STOP_WORDS_RE.test(trimmedRest)) {
-      return true;
-    }
-  }
-  if (/^ +$/.test(rest)) {
-    return true;
-  }
-  return false;
+  // A space, CJK character, or dot can continue a filename. English connective
+  // words can also belong to it, so hold until an actual delimiter or URL.
+  // A partial parenthetical directory suffix (for example, " (x86") is also ambiguous.
+  if (end <= lastDelimiter) return false;
+  return !/^(?:[^ \t\u00a0.'\u2e80-\u9fff(,]|[ \t]+https?:\/\/)/i.test(line.slice(end));
 }
 
 function findSafeStreamHoldIndex(line: string): number {
   const len = line.length;
+  const lastAngleClose = line.lastIndexOf(">");
+  let lastDelimiter = len - 1;
+  while (lastDelimiter >= 0 && !STREAM_PATH_DELIMITER_RE.test(line[lastDelimiter]!)) lastDelimiter--;
+  let tailStart = len;
+  while (tailStart > 0 && !/[\s*()[\]<>,;!?，。；：！？、）\u2e80-\u9fff]/.test(line[tailStart - 1]!)) tailStart--;
   let i = 0;
 
   while (i < len) {
@@ -642,15 +640,9 @@ function findSafeStreamHoldIndex(line: string): number {
       if (closeBracket < 0) return i;
       if (closeBracket === len - 1) return i;
       if (line[closeBracket + 1] === "(") {
-        let depth = 1;
-        let p = closeBracket + 2;
-        while (p < len && depth > 0) {
-          if (line[p] === "(") depth += 1;
-          else if (line[p] === ")") depth -= 1;
-          p += 1;
-        }
-        if (depth > 0) return i;
-        i = p;
+        const target = readMarkdownLinkTarget(line, closeBracket + 2);
+        if (!target.closed) return i;
+        i = target.end;
         continue;
       }
       // Standalone `[...]` not followed by `(`: keep scanning inside in case a bare local path is inside.
@@ -662,16 +654,15 @@ function findSafeStreamHoldIndex(line: string): number {
     if (ch === "<") {
       if (i === len - 1) return i;
       const nextCh = line[i + 1]!;
-      if (!/\s/.test(nextCh)) {
-        const closeAngle = line.indexOf(">", i + 1);
-        if (closeAngle >= 0) {
-          i = closeAngle + 1;
+      if (!/[<\s]/.test(nextCh)) {
+        if (i < lastAngleClose) {
+          i = line.indexOf(">", i + 1) + 1;
           continue;
         }
-        const inner = line.slice(i + 1);
+        const inner = line.slice(i + 1, i + 97);
         if (
           /^https?:\/\//i.test(inner) ||
-          isActiveBareLocalPathStart(line, i + 1, false) !== null ||
+          isActiveBareLocalPathStart(line, i + 1) !== null ||
           couldBeIncompleteLocalPathPrefix(inner, false)
         ) {
           return i;
@@ -688,10 +679,10 @@ function findSafeStreamHoldIndex(line: string): number {
         i = closeQuote + 1;
         continue;
       }
-      const inner = line.slice(i + 1);
+      const inner = line.slice(i + 1, i + 97);
       if (
         inner === "" ||
-        isActiveBareLocalPathStart(line, i + 1, false) !== null ||
+        isActiveBareLocalPathStart(line, i + 1) !== null ||
         couldBeIncompleteLocalPathPrefix(inner, false)
       ) {
         return i;
@@ -701,25 +692,26 @@ function findSafeStreamHoldIndex(line: string): number {
     }
 
     // 4. Token-boundary checks: safe external URL, active bare local path, or incomplete local-path prefix
-    const atBoundary = i === 0 || ROOT_BOUNDARY_WITH_CJK_RE.test(line[i - 1]!);
+    const atBoundary = i === 0 || ROOT_BOUNDARY_WITH_CJK_RE.test(line[i - 1]!) ||
+      (ch === "." && (line[i - 1] === "/" || line[i - 1] === "\\"));
     if (atBoundary) {
       const prevIsCjk = i > 0 && /[\u2e80-\u9fff]/.test(line[i - 1]!);
-      const slice = line.slice(i);
+      const slice = line.slice(i, i + 8);
 
       // Skip over safe http(s) URLs completely so their `/` path segments are never mistaken for POSIX roots.
       if (/^https?:\/\//i.test(slice)) {
-        SAFE_EXTERNAL_URL_RE.lastIndex = i;
-        const urlMatch = SAFE_EXTERNAL_URL_RE.exec(line);
-        if (urlMatch && urlMatch.index === i) {
-          i = urlMatch.index + urlMatch[0].length;
+        EXTERNAL_URL_AT_CURSOR_RE.lastIndex = i;
+        if (EXTERNAL_URL_AT_CURSOR_RE.test(line)) {
+          i = EXTERNAL_URL_AT_CURSOR_RE.lastIndex;
           continue;
         }
       }
 
-      const activePath = isActiveBareLocalPathStart(line, i, prevIsCjk);
+      const activePath = isActiveBareLocalPathStart(line, i);
       if (activePath) {
+        if (line.slice(i, i + 4) === "\\\\?") return i;
         const end = scanBareFilesystemPathEnd(line, i, activePath.sep);
-        if (isBarePathStillOpenAtEndOfLine(line, i, end)) {
+        if (isBarePathStillOpenAtEndOfLine(line, end, lastDelimiter)) {
           return i;
         }
         i = Math.max(end, i + 1);
@@ -727,8 +719,14 @@ function findSafeStreamHoldIndex(line: string): number {
       }
 
       // If no whitespace/stop separates `i` from end-of-line, test whether `slice` is a prefix of any local path starter.
-      if (!/[\s*()[\]<>,;!?，。；：！？、）]/.test(slice) && couldBeIncompleteLocalPathPrefix(slice, prevIsCjk)) {
-        return i;
+      const relativeDot = ch === "." && (line[i - 1] === "/" || line[i - 1] === "\\");
+      if (i === tailStart || (relativeDot && len - i < 32)) {
+        const tail = line.slice(i);
+        const decodedPrefix = decodePathToken(tail).replace(/%(?:[\da-f])?$/i, "");
+        if (couldBeIncompleteLocalPathPrefix(tail, prevIsCjk) ||
+          (tail.includes("%") && (!decodedPrefix || couldBeIncompleteLocalPathPrefix(decodedPrefix, prevIsCjk)))) {
+          return i;
+        }
       }
     }
 
@@ -757,6 +755,7 @@ export function projectSafeStreamingText(rawAccumulated: string): string {
 }
 
 function isSafeExternalUrl(raw: string): boolean {
+  if (!/^https?:\/\//i.test(raw) || /[\s\0<>]/.test(raw)) return false;
   try {
     const parsed = new URL(raw);
     return parsed.protocol === "https:" || parsed.protocol === "http:";
@@ -770,37 +769,46 @@ function appendInlineMarkdown(
   text: string,
   onOpenExternalUrl?: (url: string) => void,
 ): void {
-  const tokenRe = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/(?:[^\s)]|\([^\s)]*\))+)\))/g;
+  const tokenRe = /\*\*([^*\n]+)\*\*|`([^`\n]+)`|\[([^\r\n[\]]+)\]\(|<(https?:\/\/[^\s<>]+)>/gi;
   let lastIndex = 0;
   for (let match = tokenRe.exec(text); match !== null; match = tokenRe.exec(text)) {
+    const [, bold, inlineCode, linkLabel, autolink] = match;
+    let href = autolink;
+    if (linkLabel !== undefined) {
+      const linkTarget = readMarkdownLinkTarget(text, tokenRe.lastIndex);
+      tokenRe.lastIndex = linkTarget.end;
+      if (!linkTarget.closed || !isSafeExternalUrl(linkTarget.target)) continue;
+      href = linkTarget.target;
+    }
+    if (href && !isSafeExternalUrl(href)) continue;
     if (match.index > lastIndex) {
       parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
     }
-    if (match[2] !== undefined) {
+    if (bold !== undefined) {
       const strong = document.createElement("strong");
-      strong.textContent = match[2];
+      strong.textContent = bold;
       parent.appendChild(strong);
-    } else if (match[3] !== undefined) {
+    } else if (inlineCode !== undefined) {
       const code = document.createElement("code");
       code.className = "md-inline-code";
-      code.textContent = match[3];
+      code.textContent = inlineCode;
       parent.appendChild(code);
-    } else if (match[4] !== undefined && match[5] !== undefined) {
-      const label = match[4];
-      const href = match[5];
-      if (isSafeExternalUrl(href) && onOpenExternalUrl) {
+    } else if (href) {
+      const url = href;
+      const label = linkLabel ?? url;
+      if (onOpenExternalUrl) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "md-link";
         btn.textContent = label;
-        btn.title = href;
-        btn.addEventListener("click", () => onOpenExternalUrl(href));
+        btn.title = url;
+        btn.addEventListener("click", () => onOpenExternalUrl(url));
         parent.appendChild(btn);
       } else {
-        parent.appendChild(document.createTextNode(`${label} (${href})`));
+        parent.appendChild(document.createTextNode(linkLabel === undefined ? url : `${label} (${url})`));
       }
     }
-    lastIndex = match.index + match[0].length;
+    lastIndex = tokenRe.lastIndex;
   }
   if (lastIndex < text.length) {
     parent.appendChild(document.createTextNode(text.slice(lastIndex)));

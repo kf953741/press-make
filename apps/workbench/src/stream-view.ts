@@ -125,6 +125,7 @@ export function createStreamView(context: StreamViewContext) {
 
   const localState = {
     boundProjectSessionId: null as string | null,
+    fencedLiveTurnToken: null as string | null,
     restoredChatHistory: [] as ChatHistoryItem[],
     restoredInterruptedTurn: null as InterruptedTurnSummary | null,
     dismissedInterruptedAttemptIds: new Set<string>(),
@@ -161,8 +162,7 @@ export function createStreamView(context: StreamViewContext) {
     localState.submissionNoteIds.clear();
     localState.noteSubmissionKeyById.clear();
     localState.interruptedMissingAttachmentAttempts.clear();
-    liveAssistant?.card.remove();
-    liveAssistant = null;
+    fenceLiveTurn();
   }
 
   function syncBoundProjectSession(snap: StudioProjectSnapshot | null): void {
@@ -737,10 +737,11 @@ export function createStreamView(context: StreamViewContext) {
       for (const frame of diagnosis.frames) {
         const vpLabel =
           frame.viewportId === "mobile" || /mobile/i.test(frame.name) ? "移动端" : "桌面端";
+        const frameName = sanitizeLocalPathsForDisplay(frame.name);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "failure-frame-btn";
-        btn.title = `点击放大查看${vpLabel}失败截图（${frame.name}）`;
+        btn.title = `点击放大查看${vpLabel}失败截图${frameName ? `（${frameName}）` : ""}`;
         const img = document.createElement("img");
         img.src = frame.dataUrl;
         img.alt = `${vpLabel}失败截图`;
@@ -751,7 +752,7 @@ export function createStreamView(context: StreamViewContext) {
         btn.addEventListener("click", () => {
           context.assets.openAssetLightbox(
             `${vpLabel}失败截图`,
-            `${safeHeadlineZh || "失败截图"} · ${frame.name}`,
+            [safeHeadlineZh || "失败截图", frameName].filter(Boolean).join(" · "),
             frame.dataUrl,
           );
         });
@@ -1168,27 +1169,44 @@ export function createStreamView(context: StreamViewContext) {
     live.timelineBody = body;
   }
 
+  function discardLiveAssistant(): void {
+    liveAssistant?.card.remove();
+    liveAssistant = null;
+  }
+
+  function fenceLiveTurn(): void {
+    // The controller owns the accumulated text. A render or timer can still run
+    // before the controller settles, so discarding only the DOM is insufficient.
+    const token = liveAssistant?.turnToken ?? turnState.activeTurnToken;
+    if (token) localState.fencedLiveTurnToken = token;
+    discardLiveAssistant();
+  }
+
   function renderLiveStream(update: "all" | "timeline" | "text" | "tick" | "wait" = "all"): void {
     const snap = projectState.snapshot;
     syncBoundProjectSession(snap);
+    const turnToken = turnState.activeTurnToken;
+    if (turnState.activeTurnCancelledLocally) {
+      fenceLiveTurn();
+      return;
+    }
     if (
       !snap ||
       projectState.projectSwitching ||
-      turnState.activeTurnCancelledLocally ||
+      !turnToken ||
+      localState.fencedLiveTurnToken === turnToken ||
       !turnState.isMutatingTurn ||
       (!turnState.liveStreamText && !turnState.liveTimeline.length && !turnState.liveStreamSteps.length)
     ) {
-      liveAssistant?.card.remove();
-      liveAssistant = null;
+      discardLiveAssistant();
       return;
     }
     if (
       liveAssistant &&
       (liveAssistant.sessionId !== snap.projectSessionId ||
-        liveAssistant.turnToken !== turnState.activeTurnToken)
+        liveAssistant.turnToken !== turnToken)
     ) {
-      liveAssistant.card.remove();
-      liveAssistant = null;
+      discardLiveAssistant();
     }
     const follow = isChatNearBottom();
     if (!liveAssistant) {
@@ -1200,7 +1218,7 @@ export function createStreamView(context: StreamViewContext) {
       card.appendChild(prose);
       liveAssistant = {
         sessionId: snap.projectSessionId,
-        turnToken: turnState.activeTurnToken,
+        turnToken,
         card,
         prose,
       };
@@ -2423,8 +2441,7 @@ export function createStreamView(context: StreamViewContext) {
     localState.restoredInterruptedTurn = null;
     if (invalidateLoad) localState.restoredChatHistorySeq++;
     if (!turnState.isMutatingTurn || liveAssistant?.sessionId !== projectState.snapshot?.projectSessionId) {
-      liveAssistant?.card.remove();
-      liveAssistant = null;
+      discardLiveAssistant();
     }
   }
 
@@ -2440,8 +2457,7 @@ export function createStreamView(context: StreamViewContext) {
     localState.submittedQuestionnaireIds.clear();
     localState.approvedPlanIds.clear();
     localState.interruptedMissingAttachmentAttempts.clear();
-    liveAssistant?.card.remove();
-    liveAssistant = null;
+    fenceLiveTurn();
     localState.boundProjectSessionId = projectState.snapshot?.projectSessionId ?? null;
   }
 
