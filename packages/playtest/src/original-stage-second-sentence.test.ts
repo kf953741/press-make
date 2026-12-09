@@ -2275,7 +2275,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       playerXReadout: (snap) => Number(snap.metrics.playerX ?? 0),
     });
     expect(report.warmHits).toBe(report.warmTotal);
-  }, 120_000);
+  }, process.platform === "linux" && process.env.CI === "true" ? 180_000 : 120_000);
 
   // Linux CI uses SwiftShader for the full-size DPR 2 stage and pixel readbacks.
   it("Three 3D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
