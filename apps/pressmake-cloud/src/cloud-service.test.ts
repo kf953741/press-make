@@ -2339,7 +2339,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       expect(playHtml).toContain('id="pm-report-modal"');
       expect(playHtml).toContain('data-popover-toggle="pm-login-pop"');
       expect(playHtml).toContain(`return_to=${encodeURIComponent(playPath)}`);
-      expect(playHtml).toContain('src="/assets/portal-client.js?v=2"');
+      expect(playHtml).toContain('src="/assets/portal-client.js?v=3"');
       expect(playHtml).not.toContain('src="https://challenges.cloudflare.com/turnstile/');
       expect(playHtml).toContain('data-report-turnstile data-sitekey="test-turnstile-site-key"');
       expect(playHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
@@ -2356,7 +2356,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     );
 
     // 5. Portal client script parses as valid JS and contains like, view, and #report auto-open wiring
-    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js?v=2`)).text();
+    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js?v=3`)).text();
     expect(() => new Function(clientJs)).not.toThrow();
     expect(clientJs).toContain("/like");
     expect(clientJs).toContain("/view");
@@ -2521,6 +2521,223 @@ describe("external portal client", () => {
     expect(turnstile.remove).toHaveBeenCalledWith("report-widget-1");
     expect(background.inert).toBe(false);
     expect(open.focus).toHaveBeenCalled();
+  });
+
+  it("falls back to same-iframe in-page expanded fullscreen when Fullscreen API is absent or rejected, restores scroll and focus, and tracks native fullscreen", async () => {
+    const makeClassList = () => {
+      const classes = new Set<string>();
+      return {
+        classes,
+        add: (name: string) => classes.add(name),
+        remove: (name: string) => classes.delete(name),
+        toggle: (name: string, force: boolean) => force ? classes.add(name) : classes.delete(name),
+        contains: (name: string) => classes.has(name),
+      };
+    };
+    const makeAttrs = (initial: readonly [string, string][] = []) => {
+      const map = new Map<string, string>(initial);
+      return {
+        map,
+        getAttribute: (k: string) => map.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { map.set(k, v); },
+        removeAttribute: (k: string) => { map.delete(k); },
+      };
+    };
+
+    const docRoot = { classList: makeClassList() };
+    const docBody = { classList: makeClassList() };
+    const navBg = { inert: false };
+    const metaBg = { inert: false };
+    const stageClassList = makeClassList();
+    const stageAttrs = makeAttrs([
+      ["data-play-release-id", "release0000001"],
+      ["data-fullscreen-state", "idle"],
+    ]);
+    const stage = Object.assign(new EventTarget(), stageAttrs, { classList: stageClassList });
+    const fsLabel = { textContent: "全屏" };
+    const fsBtnAttrs = makeAttrs([
+      ["data-fullscreen-target", "pm-game-iframe"],
+      ["aria-pressed", "false"],
+    ]);
+    const fsBtn = Object.assign(new EventTarget(), fsBtnAttrs, {
+      focus: vi.fn(),
+      querySelector: (sel: string) => (sel === "[data-fullscreen-label]" ? fsLabel : null),
+    });
+    const exitBar = { hidden: true };
+    const exitBtn = Object.assign(new EventTarget(), { focus: vi.fn() });
+    const iframe = Object.assign(new EventTarget(), {
+      src: "https://g-release0000001.bigsmart.cc/index.html",
+      requestFullscreen: undefined as (() => Promise<void>) | undefined,
+      webkitRequestFullscreen: undefined as (() => void) | undefined,
+    });
+    const reportModal = Object.assign(new EventTarget(), { hidden: true });
+    const openReportBtn = Object.assign(new EventTarget(), { focus: vi.fn() });
+    const closeReportBtn = Object.assign(new EventTarget(), { focus: vi.fn() });
+
+    const scrollTo = vi.fn();
+    const mockWin = Object.assign(new EventTarget(), {
+      location: { hash: "" },
+      matchMedia: () => ({ matches: false }),
+      scrollX: 0,
+      scrollY: 140,
+      scrollTo: (x: number, y: number) => {
+        scrollTo(x, y);
+        mockWin.scrollX = x;
+        mockWin.scrollY = y;
+      },
+      sessionStorage: { getItem: () => "web_unit_nonce_1234", setItem: () => {} },
+    });
+
+    const mockDoc = Object.assign(new EventTarget(), {
+      documentElement: docRoot,
+      body: docBody,
+      activeElement: fsBtn as object | null,
+      fullscreenEnabled: false as boolean | undefined,
+      fullscreenElement: null as object | null,
+      webkitFullscreenElement: null as object | null,
+      exitFullscreen: vi.fn(async () => {
+        mockDoc.fullscreenElement = null;
+        mockDoc.dispatchEvent(new Event("fullscreenchange"));
+      }),
+      webkitExitFullscreen: vi.fn(() => {
+        mockDoc.webkitFullscreenElement = null;
+        mockDoc.dispatchEvent(new Event("webkitfullscreenchange"));
+      }),
+      getElementById: (id: string) =>
+        ({
+          "pm-play-stage": stage,
+          "pm-game-iframe": iframe,
+          "pm-report-modal": reportModal,
+        })[id] ?? null,
+      querySelector: (sel: string) =>
+        ({
+          "[data-play-release-id]": stage,
+          "[data-fullscreen-target]": fsBtn,
+          "[data-expanded-bar]": exitBar,
+          "[data-exit-expanded]": exitBtn,
+          "[data-open-report]": openReportBtn,
+          "[data-close-report]": closeReportBtn,
+        })[sel] ?? null,
+      querySelectorAll: (sel: string) => {
+        if (sel === ".pm-play-nav, .pm-cinema-meta") return [navBg, metaBg];
+        if (sel === ".pm-play-nav, .pm-play-main") return [navBg];
+        return [];
+      },
+    });
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      Response.json({ ok: true, data: { viewCount: 1 } }),
+    );
+
+    runInNewContext(PORTAL_CLIENT_JS, {
+      document: mockDoc,
+      window: mockWin,
+      fetch: fetchMock,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+
+    // 1. iPhone Safari case: requestFullscreen absent + fullscreenEnabled=false -> immediate expanded fallback
+    mockDoc.activeElement = iframe;
+    metaBg.inert = true;
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(stageClassList.contains("is-expanded")).toBe(true);
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("expanded");
+    expect(fsBtnAttrs.map.get("aria-pressed")).toBe("true");
+    expect(fsLabel.textContent).toBe("退出全屏");
+    expect(exitBar.hidden).toBe(false);
+    expect(docRoot.classList.contains("pm-fs-open")).toBe(true);
+    expect(docBody.classList.contains("pm-fs-open")).toBe(true);
+    expect(navBg.inert).toBe(true);
+    expect(metaBg.inert).toBe(true);
+    expect(exitBtn.focus).toHaveBeenCalledTimes(1);
+    expect(iframe.src).toBe("https://g-release0000001.bigsmart.cc/index.html");
+
+    // Exit button restores layout, scroll, inert flags, and focus
+    mockWin.scrollY = 0;
+    exitBtn.dispatchEvent(new Event("click"));
+    expect(stageClassList.contains("is-expanded")).toBe(false);
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+    expect(fsBtnAttrs.map.get("aria-pressed")).toBe("false");
+    expect(fsLabel.textContent).toBe("全屏");
+    expect(exitBar.hidden).toBe(true);
+    expect(docRoot.classList.contains("pm-fs-open")).toBe(false);
+    expect(docBody.classList.contains("pm-fs-open")).toBe(false);
+    expect(navBg.inert).toBe(false);
+    expect(metaBg.inert).toBe(true);
+    metaBg.inert = false;
+    expect(scrollTo).toHaveBeenCalledWith(0, 140);
+    expect(fsBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+
+    // 2. Rejected requestFullscreen() Promise -> fallback to expanded + Escape key exits cleanly
+    mockDoc.fullscreenEnabled = true;
+    iframe.requestFullscreen = vi.fn(() => Promise.reject(new Error("NotAllowedError")));
+    mockWin.scrollY = 88;
+    fsBtn.dispatchEvent(new Event("click"));
+    await vi.waitFor(() => expect(stageClassList.contains("is-expanded")).toBe(true));
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("expanded");
+
+    const escEv = Object.assign(new Event("keydown", { cancelable: true }), { key: "Escape" });
+    mockDoc.dispatchEvent(escEv);
+    expect(stageClassList.contains("is-expanded")).toBe(false);
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+    expect(scrollTo).toHaveBeenLastCalledWith(0, 88);
+    mockDoc.dispatchEvent(new Event("fullscreenerror"));
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+
+    // A second tap and the report modal must not race a pending native request.
+    let rejectFullscreen!: (error: Error) => void;
+    iframe.requestFullscreen = vi.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectFullscreen = reject;
+    }));
+    fsBtn.dispatchEvent(new Event("click"));
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(iframe.requestFullscreen).toHaveBeenCalledTimes(1);
+    openReportBtn.dispatchEvent(new Event("click"));
+    expect(reportModal.hidden).toBe(false);
+    rejectFullscreen(new Error("NotAllowedError"));
+    await Promise.resolve();
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+    expect(docRoot.classList.contains("pm-fs-open")).toBe(false);
+    closeReportBtn.dispatchEvent(new Event("click"));
+
+    // 3. Native requestFullscreen() succeeds -> stays in native mode (no expanded bar) and tracks exit
+    iframe.requestFullscreen = vi.fn(async () => {
+      mockDoc.fullscreenElement = iframe;
+      mockDoc.dispatchEvent(new Event("fullscreenchange"));
+    });
+    fsBtn.dispatchEvent(new Event("click"));
+    await vi.waitFor(() => expect(stageAttrs.map.get("data-fullscreen-state")).toBe("native"));
+    expect(stageClassList.contains("is-expanded")).toBe(false);
+    expect(exitBar.hidden).toBe(true);
+    expect(fsBtnAttrs.map.get("aria-pressed")).toBe("true");
+
+    // Clicking fullscreen button while in native fullscreen calls document.exitFullscreen()
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(mockDoc.exitFullscreen).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle"));
+    expect(fsBtnAttrs.map.get("aria-pressed")).toBe("false");
+
+    mockDoc.fullscreenEnabled = false;
+    iframe.webkitRequestFullscreen = () => {
+      mockDoc.webkitFullscreenElement = iframe;
+      mockDoc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("native");
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(mockDoc.webkitExitFullscreen).toHaveBeenCalledTimes(1);
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+
+    // 4. Opening report modal while expanded exits expanded mode first without leaving inert stuck
+    iframe.requestFullscreen = undefined;
+    iframe.webkitRequestFullscreen = undefined;
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(stageClassList.contains("is-expanded")).toBe(true);
+    openReportBtn.dispatchEvent(new Event("click"));
+    expect(stageClassList.contains("is-expanded")).toBe(false);
+    expect(reportModal.hidden).toBe(false);
+    expect(metaBg.inert).toBe(false);
   });
 });
 
@@ -3814,5 +4031,95 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     expect(await otherAuthorReplay.json()).toMatchObject({
       ok: false, error: { code: "PROJECT_SLUG_CONFLICT" },
     });
+  });
+
+  it("renders R6-C mobile play shell, dynamic viewport & safe-area rules, expanded exit bar, and preserves embed/gallery/fail-closed isolation", async () => {
+    const h = makeHarness();
+    const alice = await signInDesktopViaEmailOtp(h, "r6c-ssr@example.com");
+
+    const pub = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      engineId: "phaser-2d",
+      visibility: "public",
+      title: "Mobile Shell <Test> & Co",
+      description: "Responsive mobile portrait stage test",
+      tags: ["mobile", "2d"],
+      projectKey: "proj_r6c_mobile_ssr",
+      projectSlug: "r6c-mobile-ssr",
+      revisionNumber: 1,
+      allowRemix: true,
+    });
+    const unlisted = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      engineId: "three-3d",
+      visibility: "unlisted",
+      title: "Unlisted Mobile 3D",
+      projectKey: "proj_r6c_unlisted",
+      revisionNumber: 1,
+    });
+
+    // Both fixed /g/:releaseId and stable /p/:slug share the R6-C mobile play shell
+    for (const playPath of [`/g/${pub.releaseId}`, `/p/r6c-mobile-ssr`, `/g/${unlisted.releaseId}`]) {
+      const res = await h.fetch(`${PORTAL}${playPath}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      const html = await res.text();
+      expect(html).toContain('content="width=device-width, initial-scale=1, viewport-fit=cover"');
+      expect(html).toContain('<body class="pm-page-play">');
+      expect(html).toContain('id="pm-play-stage"');
+      expect(html).toContain('data-fullscreen-state="idle"');
+      expect(html).toContain('data-expanded-bar="true" hidden');
+      expect(html).toContain('data-exit-expanded="true"');
+      expect(html).toContain('loading="eager"');
+      expect(html).toContain('sandbox="allow-scripts allow-same-origin"');
+      expect(html).toContain('referrerpolicy="no-referrer"');
+      expect(html).toContain("100dvh");
+      expect(html).toContain("100svh");
+      expect(html).toContain("env(safe-area-inset-top)");
+      expect(html).toContain("env(safe-area-inset-bottom)");
+      expect(html).toContain("min-height:44px");
+      // Strict zero inline scripts, zero inline event handlers, zero external stylesheet/script links
+      expect(html.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
+      expect(html.match(/\son[a-z]+\s*=/gi)).toBeNull();
+      const scriptSrcs = Array.from(html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi), (m) => m[1]);
+      expect(scriptSrcs).toEqual(["/assets/portal-client.js?v=3"]);
+    }
+
+    // Gallery `/` and `/auth/desktop` do NOT receive mobile play shell body class or viewport-fit=cover
+    const galleryHtml = await (await h.fetch(`${PORTAL}/`)).text();
+    expect(galleryHtml).not.toContain('class="pm-page-play"');
+    expect(galleryHtml).not.toContain("viewport-fit=cover");
+
+    // Embed shell `/g/:id?embed=1` and `/p/:slug?embed=1` remain chromeless desktop embeds
+    for (const embedPath of [`/g/${pub.releaseId}?embed=1`, `/p/r6c-mobile-ssr?embed=1`]) {
+      const embedRes = await h.fetch(`${PORTAL}${embedPath}`);
+      expect(embedRes.status).toBe(200);
+      expect(embedRes.headers.get("x-frame-options")).toBeNull();
+      expect(embedRes.headers.get("content-security-policy")).toContain("frame-ancestors pressmake:");
+      expect(embedRes.headers.get("content-security-policy")).toContain("connect-src 'none'");
+      const embedHtml = await embedRes.text();
+      expect(embedHtml).toContain('id="pm-embed-iframe"');
+      expect(embedHtml).not.toContain("pm-page-play");
+      expect(embedHtml).not.toContain("pm-stage-fs-bar");
+      expect(embedHtml).not.toContain("portal-client.js");
+    }
+
+    // Admin takedown fails closed on both /g/:id and /p/:slug without leaking title or iframe
+    const takedownRes = await h.fetch(`${PORTAL}/api/v1/admin/releases/${pub.releaseId}/takedown`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${h.env.ADMIN_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "policy_check", purgeAssets: true }),
+    });
+    expect(takedownRes.status).toBe(200);
+    for (const blockedPath of [`/g/${pub.releaseId}`, `/p/r6c-mobile-ssr`]) {
+      const blocked = await h.fetch(`${PORTAL}${blockedPath}`);
+      expect(blocked.status).toBe(451);
+      const blockedHtml = await blocked.text();
+      expect(blockedHtml).not.toContain("pm-game-iframe");
+      expect(blockedHtml).not.toContain("Mobile Shell");
+    }
   });
 });

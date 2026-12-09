@@ -263,14 +263,175 @@ export const PORTAL_CLIENT_JS = `(function () {
     }
   }
 
-  // 7. Fullscreen toggle on /g/{releaseId}
+  // 7. Fullscreen on /g/{releaseId} and /p/{slug}, without replacing the live iframe.
   var fsBtn = qs("[data-fullscreen-target]");
-  if (fsBtn) {
+  var fsTargetEl = fsBtn && document.getElementById(fsBtn.getAttribute("data-fullscreen-target"));
+  var fsExitBar = qs("[data-expanded-bar]");
+  var fsExitBtn = qs("[data-exit-expanded]");
+  var isExpandedFs = false;
+  var isNativeFs = false;
+  var fullscreenAttempt = null;
+  var nativeScroll = null;
+  var savedScrollX = 0;
+  var savedScrollY = 0;
+  var expandedBackground = playShell ? qsa(".pm-play-nav, .pm-cinema-meta") : [];
+  var savedBackgroundInert = [];
+
+  function getNativeFullscreenEl() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function isPlayerNativeFullscreen() {
+    var active = getNativeFullscreenEl();
+    return active && (active === playShell || active === fsTargetEl);
+  }
+
+  function setFullscreenState(mode) {
+    playShell.setAttribute("data-fullscreen-state", mode);
+    fsBtn.setAttribute("aria-pressed", mode === "idle" ? "false" : "true");
+    var label = qs("[data-fullscreen-label]", fsBtn);
+    if (label) label.textContent = mode === "idle" ? "全屏" : "退出全屏";
+  }
+
+  function enterExpandedFullscreen() {
+    if (isExpandedFs || (reportModal && !reportModal.hidden)) return;
+    closeAllPopovers(null);
+    savedScrollX = window.scrollX;
+    savedScrollY = window.scrollY;
+    savedBackgroundInert = expandedBackground.map(function (el) {
+      var wasInert = el.inert;
+      el.inert = true;
+      return wasInert;
+    });
+    isExpandedFs = true;
+    document.documentElement.classList.add("pm-fs-open");
+    document.body.classList.add("pm-fs-open");
+    playShell.classList.add("is-expanded");
+    fsExitBar.hidden = false;
+    setFullscreenState("expanded");
+    fsExitBtn.focus({ preventScroll: true });
+  }
+
+  function exitExpandedFullscreen(restoreFocus) {
+    if (!isExpandedFs) return;
+    isExpandedFs = false;
+    playShell.classList.remove("is-expanded");
+    fsExitBar.hidden = true;
+    document.documentElement.classList.remove("pm-fs-open");
+    document.body.classList.remove("pm-fs-open");
+    expandedBackground.forEach(function (el, i) { el.inert = savedBackgroundInert[i]; });
+    savedBackgroundInert = [];
+    setFullscreenState("idle");
+    window.scrollTo(savedScrollX, savedScrollY);
+    if (restoreFocus) fsBtn.focus({ preventScroll: true });
+  }
+
+  function clearFullscreenAttempt(attempt) {
+    if (!attempt || fullscreenAttempt !== attempt) return false;
+    fullscreenAttempt = null;
+    clearTimeout(attempt.timer);
+    return true;
+  }
+
+  function exitNativeFullscreen() {
+    var exit = document.fullscreenElement ? document.exitFullscreen : document.webkitExitFullscreen;
+    if (!exit) return;
+    try {
+      var result = exit.call(document);
+      if (result) result.catch(function () {});
+    } catch (_err) {}
+  }
+
+  function onNativeFullscreenChange() {
+    if (isPlayerNativeFullscreen()) {
+      if (fullscreenAttempt) nativeScroll = fullscreenAttempt.scroll;
+      clearFullscreenAttempt(fullscreenAttempt);
+      exitExpandedFullscreen(false);
+      if (reportModal && !reportModal.hidden) {
+        exitNativeFullscreen();
+        return;
+      }
+      var stageIsFullscreen = getNativeFullscreenEl() === playShell;
+      playShell.classList.toggle("is-native-stage", stageIsFullscreen);
+      fsExitBar.hidden = !stageIsFullscreen;
+      if (stageIsFullscreen && !isNativeFs) fsExitBtn.focus({ preventScroll: true });
+      isNativeFs = true;
+      setFullscreenState("native");
+    } else if (isNativeFs) {
+      isNativeFs = false;
+      playShell.classList.remove("is-native-stage");
+      fsExitBar.hidden = true;
+      setFullscreenState("idle");
+      if (nativeScroll) window.scrollTo(nativeScroll.x, nativeScroll.y);
+      nativeScroll = null;
+      if (!reportModal || reportModal.hidden) fsBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function finishFullscreenAttempt(attempt) {
+    if (fullscreenAttempt !== attempt) return;
+    if (isPlayerNativeFullscreen()) onNativeFullscreenChange();
+    else if (clearFullscreenAttempt(attempt)) enterExpandedFullscreen();
+  }
+
+  if (playShell && fsBtn && fsTargetEl && fsExitBar && fsExitBtn) {
+    document.addEventListener("fullscreenchange", onNativeFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onNativeFullscreenChange);
+    document.addEventListener("webkitfullscreenerror", function (ev) {
+      if (fullscreenAttempt && fullscreenAttempt.prefixed && ev.target === fullscreenAttempt.target) {
+        finishFullscreenAttempt(fullscreenAttempt);
+      }
+    });
+
+    fsExitBtn.addEventListener("click", function () {
+      if (isExpandedFs) exitExpandedFullscreen(true);
+      else if (isPlayerNativeFullscreen()) exitNativeFullscreen();
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      if (isExpandedFs) {
+        ev.preventDefault();
+        exitExpandedFullscreen(true);
+      } else {
+        clearFullscreenAttempt(fullscreenAttempt);
+      }
+    });
+
     fsBtn.addEventListener("click", function () {
-      var id = fsBtn.getAttribute("data-fullscreen-target");
-      var el = id ? document.getElementById(id) : null;
-      if (el && el.requestFullscreen) {
-        el.requestFullscreen().catch(function () {});
+      if (fullscreenAttempt || (reportModal && !reportModal.hidden)) return;
+      if (isExpandedFs) {
+        exitExpandedFullscreen(true);
+        return;
+      }
+      if (isPlayerNativeFullscreen()) {
+        exitNativeFullscreen();
+        return;
+      }
+      // Fullscreen iframes cannot have padding, so on touch devices the stage owns the safe area and exit.
+      var target = window.matchMedia("(any-pointer: coarse)").matches ? playShell : fsTargetEl;
+      var standard = document.fullscreenEnabled !== false && target.requestFullscreen;
+      var prefixed = document.webkitFullscreenEnabled !== false && target.webkitRequestFullscreen;
+      var request = standard || prefixed;
+      if (typeof request !== "function") {
+        enterExpandedFullscreen();
+        return;
+      }
+      var attempt = { target: target, prefixed: !standard, timer: null, scroll: { x: window.scrollX, y: window.scrollY } };
+      fullscreenAttempt = attempt;
+      try {
+        var result = request.call(target);
+        var settle = function () { finishFullscreenAttempt(attempt); };
+        if (result && typeof result.then === "function") {
+          result.then(settle, settle);
+        } else if (isPlayerNativeFullscreen()) {
+          settle();
+        } else if (fullscreenAttempt === attempt) {
+          // Older WebKit returns void and can fail without a fullscreen event.
+          attempt.timer = setTimeout(settle, 180);
+        }
+      } catch (_err) {
+        finishFullscreenAttempt(attempt);
       }
     });
   }
@@ -328,6 +489,9 @@ export const PORTAL_CLIENT_JS = `(function () {
   }
   function openReportModal() {
     if (!reportModal || !reportModal.hidden) return;
+    clearFullscreenAttempt(fullscreenAttempt);
+    exitExpandedFullscreen(false);
+    if (isPlayerNativeFullscreen()) exitNativeFullscreen();
     closeAllPopovers(null);
     reportModal.hidden = false;
     reportBackground.forEach(function (el) { el.inert = true; });

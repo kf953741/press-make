@@ -704,13 +704,20 @@ button,input,select,textarea{font:inherit;color:inherit}
   display:flex;
   align-items:center;
   justify-content:space-between;
-  gap:16px;
+  gap:6px;
 }
 .pm-play-left{
   display:flex;
   align-items:center;
   gap:12px;
   min-width:0;
+  margin-right:auto;
+  padding-right:10px;
+}
+.pm-play-auth{
+  display:inline-flex;
+  align-items:center;
+  flex-shrink:0;
 }
 .pm-back-link{
   display:inline-flex;
@@ -1157,6 +1164,161 @@ button,input,select,textarea{font:inherit;color:inherit}
 }
 `;
 
+const PLAY_SHELL_STYLES = `
+html.pm-fs-open{overflow:hidden;overscroll-behavior:none}
+body.pm-fs-open{position:fixed;inset:0;overflow:hidden;overscroll-behavior:none}
+.pm-fs-open .pm-play-nav,.pm-fs-open .pm-cinema-meta{visibility:hidden}
+.pm-play-nav{padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+.pm-play-page-main{padding-inline:max(32px,env(safe-area-inset-left)) max(32px,env(safe-area-inset-right))}
+.pm-cinema-stage.is-expanded,.pm-cinema-stage.is-native-stage{
+  position:fixed;
+  inset:0;
+  z-index:80;
+  width:100%;
+  height:100vh;
+  height:100svh;
+  height:100dvh;
+  margin:0;
+  border-radius:0;
+  aspect-ratio:auto;
+  background:#000;
+  box-shadow:none;
+  display:flex;
+  flex-direction:column;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.pm-cinema-stage.is-expanded::after,.pm-cinema-stage.is-native-stage::after{display:none}
+.pm-cinema-stage.is-expanded .pm-stage-frame,.pm-cinema-stage.is-native-stage .pm-stage-frame{flex:1 1 0%;min-height:0;height:auto}
+.pm-stage-fs-bar{
+  flex-shrink:0;
+  padding:4px 12px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  background:#0b0c0f;
+  border-bottom:1px solid var(--c-line);
+}
+.pm-stage-fs-title{
+  font-size:13.5px;
+  font-weight:600;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  min-width:0;
+}
+.pm-stage-fs-exit{
+  appearance:none;
+  border:none;
+  min-width:44px;
+  min-height:44px;
+  padding:0 14px;
+  border-radius:10px;
+  background:rgba(255,255,255,0.14);
+  color:#fff;
+  font-size:13px;
+  font-weight:600;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  cursor:pointer;
+  flex-shrink:0;
+  touch-action:manipulation;
+}
+.pm-stage-fs-exit:hover{background:rgba(255,255,255,0.22)}
+
+@media (max-width:820px), (max-height:540px) and (orientation:landscape) and (pointer:coarse){
+  /* The first screen's second row uses the space left by the actual toolbar height. */
+  .pm-page-play{
+    min-height:0;
+    height:100vh;
+    height:100svh;
+    height:100dvh;
+    display:grid;
+    grid-template-rows:auto minmax(0,1fr);
+  }
+  .pm-play-nav{position:relative}
+  .pm-play-nav-in{
+    height:auto;
+    min-height:0;
+    padding:6px 10px;
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+    gap:4px 8px;
+  }
+  .pm-play-left{grid-column:1;grid-row:1;margin:0;padding:0;gap:6px}
+  .pm-play-auth{grid-column:2;grid-row:1}
+  .pm-v-div,.pm-play-by{display:none}
+  .pm-play-actions{
+    grid-column:1 / -1;
+    grid-row:2;
+    flex-wrap:wrap;
+    justify-content:space-between;
+    gap:4px;
+  }
+  .pm-play-stat{height:44px;padding:0 4px}
+  .pm-back-link,.pm-signin-btn,.pm-play-act,.pm-play-act.pm-like-btn{
+    min-width:44px;
+    min-height:44px;
+    height:auto;
+    padding:0 10px;
+    border-radius:10px;
+    justify-content:center;
+    touch-action:manipulation;
+  }
+  .pm-back-link{margin-left:0}
+  .pm-avatar-trigger,.pm-icon-close{width:44px;height:44px}
+  .pm-pop-item,.pm-pop-cta,.pm-btn{min-width:44px;min-height:44px}
+  .pm-play-page-main{width:100%;max-width:none;padding:0 0 env(safe-area-inset-bottom)}
+  .pm-play-main{height:100%;padding:0}
+  .pm-cinema-stage:not(.is-expanded):not(.is-native-stage){
+    width:100%;
+    aspect-ratio:auto;
+    height:100%;
+    border-radius:0;
+    box-shadow:none;
+    padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .pm-cinema-stage::after{display:none}
+  .pm-cinema-meta{
+    width:100%;
+    padding:16px max(16px,env(safe-area-inset-right)) calc(28px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+    overflow-wrap:anywhere;
+  }
+  .pm-cinema-creator{flex-wrap:wrap}
+  .pm-cinema-meta-right{align-items:flex-start;max-width:100%;min-width:0}
+  .pm-quiet-tags,.pm-cinema-links{justify-content:flex-start}
+  .pm-quiet-tag,.pm-inline-copy,.pm-attribution-bar,.pm-stable-slug-link{
+    min-height:44px;
+    min-width:44px;
+    display:inline-flex;
+    align-items:center;
+    padding:0 12px;
+  }
+  .pm-modal-backdrop{
+    grid-template-rows:minmax(0,1fr);
+    padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+  }
+  .pm-modal{max-height:100%;overscroll-behavior:contain}
+  .pm-input,.pm-select,.pm-textarea{font-size:16px}
+  .pm-toast{
+    bottom:calc(12px + env(safe-area-inset-bottom));
+    max-width:calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  }
+
+  @media (min-width:560px) and (max-height:540px) and (orientation:landscape){
+    .pm-play-nav-in{display:flex;gap:6px;padding:3px 12px}
+    .pm-play-left{margin-right:auto;min-width:0}
+    .pm-back-link{padding:0}
+    .pm-back-label{display:none}
+    .pm-play-actions{flex:0 1 auto;justify-content:flex-end}
+    .pm-cinema-meta-left{flex-basis:280px}
+  }
+}
+`;
+
 const BRAND_PLAY_SVG = `<svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="17" rx="5.2" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.92"/><path d="M8.1 6.75L13.75 10L8.1 13.25V6.75Z" fill="currentColor"/></svg>`;
 
 const SEARCH_ICON_SVG = `<svg class="pm-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14" stroke-linecap="round"/></svg>`;
@@ -1174,6 +1336,8 @@ const HEART_ICON_SVG = `<svg class="pm-heart-svg" width="12" height="12" viewBox
 const GITHUB_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0.5A7.5 7.5 0 0 0 5.63 15.12c.38.07.52-.16.52-.36v-1.3c-2.09.45-2.53-.89-2.53-.89-.34-.87-.84-1.1-.84-1.1-.68-.47.05-.46.05-.46.75.05 1.15.77 1.15.77.67 1.15 1.76.82 2.19.63.07-.49.26-.82.48-1.01-1.67-.19-3.42-.83-3.42-3.71 0-.82.29-1.49.77-2.01-.08-.19-.34-.96.07-2 0 0 .63-.2 2.06.77a7.16 7.16 0 0 1 3.76 0c1.43-.97 2.06-.77 2.06-.77.41 1.04.15 1.81.07 2 .48.52.77 1.19.77 2.01 0 2.89-1.76 3.52-3.43 3.7.27.23.51.69.51 1.39v2.06c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 0.5Z"/></svg>`;
 
 const FULLSCREEN_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10"/></svg>`;
+
+const EXIT_FULLSCREEN_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10H13.5M2.5 10H6V13.5"/></svg>`;
 
 const LINK_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.7 9.3L9.3 6.7M6 10.6L4.9 11.7a2.1 2.1 0 0 1-3-3L3 7.6M10 5.4l1.1-1.1a2.1 2.1 0 0 1 3 3L13 8.4"/></svg>`;
 
@@ -1245,6 +1409,7 @@ function renderLayout(params: {
   readonly loginReturnTo?: string;
   readonly renderHeader?: (authControlHtml: string) => string;
   readonly mainClass?: string;
+  readonly playPage?: boolean;
   readonly bodyHtml: string;
 }): string {
   const robotsTag = params.noindex ? '<meta name="robots" content="noindex, nofollow" />' : "";
@@ -1300,19 +1465,19 @@ function renderLayout(params: {
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1${params.playPage ? ", viewport-fit=cover" : ""}" />
   ${robotsTag}${extraHeadMeta}
   <title>${escapeHtmlText(params.title)}</title>
-  <style>${SHARED_STYLES}</style>
+  <style>${SHARED_STYLES}${params.playPage ? PLAY_SHELL_STYLES : ""}</style>
   ${turnstileScript}
 </head>
-<body>
+<body${params.playPage ? ' class="pm-page-play"' : ""}>
   ${headerHtml}
   <main class="${escapeHtmlText(params.mainClass ?? "pm-wrap")}">
     ${params.bodyHtml}
   </main>
   <div id="pm-toast" class="pm-toast" role="status" aria-live="polite" hidden></div>
-  <script src="/assets/portal-client.js?v=2" defer></script>
+  <script src="/assets/portal-client.js?v=${params.playPage ? 3 : 2}" defer></script>
 </body>
 </html>`;
 }
@@ -1643,7 +1808,7 @@ export function renderPlayShellHtml(params: {
   const renderCinemaHeader = (authControlHtml: string) => `<header class="pm-nav pm-play-nav">
     <div class="pm-wrap pm-play-nav-in">
       <div class="pm-play-left">
-        <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span>社区</span></a>
+        <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span class="pm-back-label">社区</span></a>
         <span class="pm-v-div" aria-hidden="true"></span>
         <div class="pm-play-heading">
           <h1 class="pm-play-title" title="${escapeHtmlText(release.title)}">${escapeHtmlText(release.title)}</h1>
@@ -1655,10 +1820,10 @@ export function renderPlayShellHtml(params: {
         <span class="pm-play-stat" title="浏览量">${EYE_ICON_SVG}<span data-play-view-count="true">${viewCount}</span></span>
         ${renderLikeButtonHtml({ releaseId: release.releaseId, likeCount, liked, extraClass: "pm-play-act" })}
         <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(primaryCopyUrl)}" data-copy-kind="${primaryCopyKind}"${stableShareUrl ? ' data-copy-project-url="true"' : ""}>${LINK_ICON_SVG}<span data-copy-label="true">${primaryCopyLabel}</span></button>
-        <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe">${FULLSCREEN_ICON_SVG}<span>全屏</span></button>
+        <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe" aria-controls="pm-play-stage" aria-pressed="false">${FULLSCREEN_ICON_SVG}<span data-fullscreen-label="true">全屏</span></button>
         <button class="pm-play-act pm-play-report" type="button" data-open-report="true">举报</button>
-        ${authControlHtml}
       </div>
+      ${authControlHtml ? `<div class="pm-play-auth">${authControlHtml}</div>` : ""}
     </div>
   </header>`;
 
@@ -1677,7 +1842,11 @@ export function renderPlayShellHtml(params: {
 
   const bodyHtml = `
     <div class="pm-play-main">
-      <section class="pm-cinema-stage" data-play-release-id="${escapeHtmlText(release.releaseId)}">
+      <section class="pm-cinema-stage" id="pm-play-stage" data-play-release-id="${escapeHtmlText(release.releaseId)}" data-fullscreen-state="idle">
+        <div class="pm-stage-fs-bar" data-expanded-bar="true" hidden>
+          <span class="pm-stage-fs-title">${escapeHtmlText(release.title)}</span>
+          <button class="pm-stage-fs-exit" type="button" data-exit-expanded="true" aria-label="退出全屏">${EXIT_FULLSCREEN_ICON_SVG}<span>退出全屏</span></button>
+        </div>
         <iframe
           id="pm-game-iframe"
           class="pm-stage-frame"
@@ -1752,6 +1921,8 @@ export function renderPlayShellHtml(params: {
       ? CLOUD_API_ROUTES.portalProject(stableSlug)
       : CLOUD_API_ROUTES.portalPlay(release.releaseId),
     renderHeader: renderCinemaHeader,
+    mainClass: "pm-wrap pm-play-page-main",
+    playPage: true,
     bodyHtml,
   });
 }
