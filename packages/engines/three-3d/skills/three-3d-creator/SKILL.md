@@ -39,10 +39,12 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
     onReset(_c, s) { void s; t = 0; y = 0; h.rotation.set(0, 0, 0); },
     onFixedStep(_c, dt) { t += dt; y = t * 0.6; h.rotation.y = y; g?.update(dt); },
     onFrame(_c, dt) { void dt; h.rotation.y = y; },
-    getState() { return { metrics: { t: Number(t.toFixed(3)) }, objects: [{ objectId: "hero", kind: "hero", label: "Hero", object3d: h }] }; },
+    getState() { return { metrics: { t: Number(t.toFixed(3)) }, objects: [{ objectId: "hero", kind: "hero", label: "Hero", aliases: ["player", "主角"], object3d: h }] }; },
   });
 }
 ```
+
+Mount `createStageDirectEditBridge` with the runtime's `getProjectionObjects`, `getStateSummary`, `isReady`, `depthOrder: "lower-first"`, and `onLiveObjectPatch: (id, patch, meta) => game.applyObjectPatch(id, patch, meta)`. Use stable unique IDs and `object3d` to project through the active camera. Publish live color and visual scale only for actual material and transform setters. Expose `tuningKeys: ["moveSpeed"]` only when `onFixedStep` consumes that value, and wire `getTuning` and `onLiveTuningPatch` to the game handle. Return applied values from the runtime and replay the editable document after scene initialization.
 
 `src/config.json` (`category`: `feel|difficulty|presentation|accessibility`; values align to `min+k*step`, 1:1 keys):
 ```json

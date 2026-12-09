@@ -47,7 +47,22 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Touch targets ≥44×44 px, ≥8 px apart in bottom thumb zones, carrying `data-pm-action`; hide desktop key hints on touch.
 
 ## 8. Stage direct-edit bridge & 0-token real-time refinement
-- `createStageDirectEditBridge` (`@pressmake/game-sdk`): supply pickable heroes, props, and cameras through `getObjects` with `objectId`, depth/zIndex, `tuningKeys`, `assetSlotId`, and `editableProps`; apply live patches at 0 tokens without reload.
+- Follow the Phaser blank template. Publish a stable, unique actor ID, aliases, depth and bounds normalized to the rendered canvas. Compute bounds from the last Phaser camera render using its matrix and object bounds, clipping to the camera viewport. Declare only fields with real setters. Keep visual scale separate from gameplay dimensions. Expose a single main-camera zoom and movement tuning only when the game uses those values.
+
+```ts
+const bridge = createStageDirectEditBridge({
+  getObjects: () => [{
+    sceneId: "main", objectId: "hero-actor", label: "Hero", kind: "player",
+    zIndex: hero.depth, screenBounds: renderedHeroBounds,
+    editableProps: [{ key: "color", group: "material", type: "color", applyPolicy: "live" }],
+    props: { color: readHeroFill() },
+  }],
+  onLiveObjectPatch: applyDeclaredPhaserPatch,
+});
+```
+
+- Apply fill/tint and visual scale to the live Phaser object before returning its current values. Return a failure for unsupported fields and targets. Call `bridge.hydrateInitialDocument()` after the scene objects exist so saved edits restore on mount.
+
 - Record fixed deterministic replay checkpoints/bookmarks (`initial`, `core_action`, `success`) so layout, palette, and feel tuning verify reproducibly while code edits stay inside small behavior modules. Keep picking depth-sorted.
 
 ## 9. Verify

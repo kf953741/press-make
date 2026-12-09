@@ -54,14 +54,25 @@ const COLOR_LEXICON: ReadonlyArray<readonly [RegExp, string, string]> = [
 
 const HEX_COLOR_EXTRACT_RE = /#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/;
 const EXACT_NUMBER_RE =
-  /(?:调[到至成]|改[为成]|设[为成]|设置为|设定为|调整[为到至]|变成|等于|\bto\b|\bat\b|[=＝])\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))/i;
+  /(?:调[到至成]|改[为成]|设[为成]|设置为|设定为|调整[为到至]|(?:放大|缩小|缩放)[到至成]|变成|等于|\bto\b|\bat\b|[=＝])\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))/i;
 const INCREASE_RE =
-  /提高|提升|调高|增[加大强多]|加[快高大重]|更[快高强灵敏大重厉亮暖密广远]|拉远|调远|放大|变大|抬高|上移|往右|向右|增大|[快高强灵敏多大重远亮广]一?[点些]|\b(?:increase|raise|faster|higher|stronger|more|snappier|bigger|larger|wider|farther|back|brighter|up)\b/i;
+  /提高|提升|调高|增[加大强多]|加[快高大重]|调[快大]|变[快大]|改[快大]|跑快|走快|移动快|开大|更[快高强灵敏大重厉亮暖密广远响难]|拉远|调远|放大|抬高|上移|往右|向右|[快高强灵敏多大重远亮广]一?[点些]|\b(?:increase|raise|faster|higher|stronger|more|snappier|bigger|larger|wider|farther|further|back|brighter|up|enlarge|louder|harder|speed\s*up)\b/i;
 const DECREASE_RE =
-  /降低|调低|减少|减[轻弱慢小]|更[慢低弱小轻钝暗窄近]|拉近|调近|缩小|变小|压低|下移|往左|向左|减小|[慢低弱少小轻钝近暗窄]一?[点些]|\b(?:decrease|lower|slower|weaker|less|reduce|smaller|narrower|closer|nearer|dimmer|down)\b/i;
+  /降低|调低|减少|减[轻弱慢小]|调[慢小]|变[慢小]|改[慢小]|跑慢|走慢|移动慢|开小|更简单|更[慢低弱小轻钝暗窄近]|拉近|调近|缩小|压低|下移|往左|向左|[慢低弱少小轻钝近暗窄]一?[点些]|\b(?:decrease|lower|slower|weaker|less|reduce|smaller|narrower|closer|nearer|dimmer|down|shrink|quieter|softer|easier|slow\s*down)\b/i;
+
+const CAMERA_FOLLOW_RE =
+  /(?:跟随(?!缓动)|跟着|追踪|锁定到|看向|对准|环绕这个|围绕这个)|\b(?:follow|track|lock\s+onto|look\s+at|focus\s+on|orbit\s+this)\b/i;
+const COMPOUND_OR_EXCLUSION_RE =
+  /[，,；;\n?？]|同时|并且|并|以及|然后|顺便|另外|而且|或者|还是|但是|但|不过|而是|除了|除开|除外|之外|以外|不要|别|不想|不是|不用|不必|无须|无需|勿|禁止|能否|是否|可以吗|能不能|如果|要是|只要|全部|所有|全都|都改|都调|都变|其他|别的|另一个|另外一个|它们|他们|这些|那些|\b(?:and|also|then|but|or|not|don't|dont|never|without|except|besides|excluding|instead|if|when|whenever|while|unless|could|would|should|can\s+you|all|both|every|other|another|others|everything|them|these|those)\b/i;
+const SPEED_KEY_RE =
+  /^(?:(?:top|max|move|movement|player|hero|actor|char|character|run|running|walk|walking|cruise|glide|forward|carve|conveyor|boat|kart|car|ship|mech|enemy|strafe|dash|boost|sprint)?speed)$/i;
+const SPEED_ALIAS_RE =
+  /车速|移速|移动速度|速度|最高速|滑翔速度|传送带速度|跑速|巡航速度|跑快|跑慢|走快|走慢|移动快|移动慢|加快|减慢|调快|调慢|变快|变慢|[快慢]一?[点些]|\b(?:move(?:ment)?\s*speed|player\s*speed|run\s*speed|speed|faster|slower|speed\s*up|slow\s*down)\b/i;
+const PLAYER_MENTION_RE = /主角|玩家|角色|\b(?:player|hero|character)\b/i;
+const PLAYER_ENTITY_KIND_RE = /^(?:player|hero|character|actor|vehicle|kart|boat|ship|mech)$/i;
 
 const PARAM_SEMANTIC_ALIASES: ReadonlyArray<readonly [RegExp, RegExp]> = [
-  [/^(?:top|max|move|player|run|walk|cruise|glide|forward|carve|conveyor)?speed$/i, /车速|移速|速度|最高速|滑翔速度|传送带速度|跑速|巡航速度|\b(?:speed|faster|slower)\b/i],
+  [SPEED_KEY_RE, SPEED_ALIAS_RE],
   [/^wheelspinspeed$|^spinspeed$/i, /转盘速度|旋转速度|拉坯速度|转速|\b(?:wheel\s*spin|spin\s*speed)\b/i],
   [/^(?:turn|steer|steering)(?:rate|speed|sensitivity|grip)?$/i, /转向|舵向|过弯|切弯|灵敏度|\b(?:turn|steer|steering|snappier)\b/i],
   [/^driftgrip$|^grip$/i, /漂移抓地|抓地力|漂移手感|\b(?:drift\s*grip|grip)\b/i],
@@ -70,10 +81,27 @@ const PARAM_SEMANTIC_ALIASES: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/jump(?:height|velocity|speed|force|power)?$/i, /跳跃|起跳|\bjump\b/i],
   [/sculptstrength/i, /塑形力度|塑形强度|捏塑力度|\b(?:sculpt|sculpting)\s*(?:strength|force)\b/i],
   [/claysmoothness/i, /陶泥平滑|平滑度|细腻度|\b(?:clay\s*)?smoothness\b/i],
-  [/gearsnapangle/i, /齿轮步进|齿轮角度|吸附角度|\b(?:gear\s*snap|snap\s*angle)\b/i],
-  [/hintdelaysec/i, /提示延迟|提示等待|提示时间|\b(?:hint\s*delay)\b/i],
-  [/reducedmotion/i, /(?:减弱|降低|关闭|开启).*(?:晃动|镜头晃动|震动|闪烁)|reduced\s*motion/i],
+  [/^gearsnapangle$/i, /齿轮步进|齿轮角度|吸附角度|\b(?:gear\s*snap|snap\s*angle)\b/i],
+  [/^hintdelaysec$/i, /提示延迟|提示等待|提示时间|\b(?:hint\s*delay)\b/i],
+  [/^reducedmotion$/i, /(?:减弱|降低|关闭|开启).*(?:晃动|镜头晃动|震动|闪烁)|reduced\s*motion/i],
+  [/volume$/i, /音量|声音大小|\bvolume\b/i],
+  [/^(?:bgm|music|sound|audio)(?:enabled|on)?$/i, /背景音乐|音乐|\b(?:bgm|music)\b/i],
+  [/^difficulty$/i, /难度|\bdifficulty\b/i],
 ];
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isSpeedKey(key: string): boolean {
+  const c = compact(key);
+  return SPEED_KEY_RE.test(c) && !/^wheelspinspeed$|^spinspeed$/i.test(c);
+}
+
+function hasPlayerIdentity(entity: EditableEntityBinding): boolean {
+  return /^(?:player|hero)$/i.test(entity.kind) ||
+    [entity.label, entity.entityId, ...(entity.aliases ?? [])].some((term) => PLAYER_MENTION_RE.test(term));
+}
 
 function compact(value: string): string {
   return value.toLowerCase().replace(/[\s_./-]+/g, "");
@@ -165,6 +193,50 @@ function makeCommand(params: {
   });
 }
 
+const GENERIC_CAMERA_TERMS = new Set(["镜头", "相机", "视角", "camera", "lens"]);
+
+function uniqueCameraField<T extends EditablePropSpec | TuningParamSpec>(fields: readonly T[], text: string): T | undefined {
+  if (fields.length === 1) return fields[0];
+  const named = fields.filter((field) => [field.key, field.label].some((term) =>
+    term && (/\p{Script=Han}/u.test(term) ? text.includes(term) : new RegExp("\\b" + escapeRegExp(term) + "\\b", "i").test(text))));
+  return named.length === 1 ? named[0] : undefined;
+}
+
+function resolveUniqueCameraEntity(
+  text: string,
+  doc: EditableDocumentView,
+): { readonly ok: true; readonly entity: EditableEntityBinding | undefined } | { readonly ok: false } {
+  const cameras = doc.entities.filter((e) => e.kind === "camera");
+  if (cameras.length > 1) {
+    const norm = compact(text);
+    const termCounts = new Map<string, number>();
+    for (const cam of cameras) {
+      const terms = new Set(
+        [cam.label, cam.entityId, ...(cam.aliases ?? [])]
+          .map(compact)
+          .filter((t) => t.length >= 2 && !GENERIC_CAMERA_TERMS.has(t)),
+      );
+      for (const term of terms) {
+        termCounts.set(term, (termCounts.get(term) ?? 0) + 1);
+      }
+    }
+    const uniquelyMatched = cameras.filter((cam) => {
+      const terms = [cam.label, cam.entityId, ...(cam.aliases ?? [])]
+        .map(compact)
+        .filter((t) => t.length >= 2 && !GENERIC_CAMERA_TERMS.has(t) && termCounts.get(t) === 1);
+      return terms.some((t) => norm.includes(t));
+    });
+    if (uniquelyMatched.length === 1) {
+      return { ok: true, entity: uniquelyMatched[0] };
+    }
+    return { ok: false };
+  }
+  const camEntity =
+    cameras[0] ??
+    (doc.cameraEntityId ? doc.entities.find((e) => e.entityId === doc.cameraEntityId) : undefined);
+  return { ok: true, entity: camEntity };
+}
+
 function tryResolveCameraEdit(
   text: string,
   doc: EditableDocumentView,
@@ -173,10 +245,11 @@ function tryResolveCameraEdit(
 ): NaturalLanguageEditResolution | null {
   const isCameraMention = /镜头|相机|视角|视野|焦距|\b(?:camera|fov|zoom|chase|orbit)\b/i.test(text);
   if (!isCameraMention) return null;
+  if (CAMERA_FOLLOW_RE.test(text)) return null;
 
-  const camEntity =
-    (doc.cameraEntityId ? doc.entities.find((e) => e.entityId === doc.cameraEntityId) : undefined) ??
-    doc.entities.find((e) => e.kind === "camera");
+  const resolvedCam = resolveUniqueCameraEntity(text, doc);
+  if (!resolvedCam.ok) return null;
+  const camEntity = resolvedCam.entity;
 
   const exactNumMatch = EXACT_NUMBER_RE.exec(text);
   const exactNum = exactNumMatch ? Number(exactNumMatch[1]) : undefined;
@@ -184,17 +257,14 @@ function tryResolveCameraEdit(
   const tryPickCameraProp = (
     keys: readonly string[],
   ): { entity?: EditableEntityBinding; prop?: EditablePropSpec; param?: TuningParamSpec } | null => {
-    if (camEntity) {
-      for (const k of keys) {
-        const found = camEntity.editableProps.find((p) => p.key.toLowerCase() === k.toLowerCase());
-        if (found) return { entity: camEntity, prop: found };
-      }
+    const matchesKey = (spec: EditablePropSpec | TuningParamSpec) => keys.some((k) => k.toLowerCase() === spec.key.toLowerCase());
+    const props = camEntity?.editableProps.filter(matchesKey) ?? [];
+    if (props.length > 0) {
+      const prop = uniqueCameraField(props, text);
+      return prop ? { entity: camEntity!, prop } : null;
     }
-    for (const k of keys) {
-      const found = doc.specs.find((s) => s.key.toLowerCase() === k.toLowerCase());
-      if (found) return { ...(camEntity ? { entity: camEntity } : {}), param: found };
-    }
-    return null;
+    const param = uniqueCameraField(doc.specs.filter(matchesKey), text);
+    return param ? { ...(camEntity ? { entity: camEntity } : {}), param } : null;
   };
 
   let picked: { entity?: EditableEntityBinding; prop?: EditablePropSpec; param?: TuningParamSpec } | null = null;
@@ -202,12 +272,20 @@ function tryResolveCameraEdit(
 
   if (/视野|广角|焦距|\bfov\b/i.test(text)) {
     picked = tryPickCameraProp(["fov"]);
-    if (/广|宽|大|高|拉宽|\b(?:wider|increase|higher|more)\b/i.test(text)) direction = 1;
-    else if (/窄|小|低|收窄|\b(?:narrower|decrease|lower|less)\b/i.test(text)) direction = -1;
+    const wider = /广|宽|大|高|拉宽|\b(?:wider|increase|higher|more)\b/i.test(text);
+    const narrower = /窄|小|低|收窄|\b(?:narrower|decrease|lower|less)\b/i.test(text);
+    direction = Number(wider) - Number(narrower);
   } else if (/缩放|放大|缩小|\bzoom\b/i.test(text)) {
-    picked = tryPickCameraProp(["zoom", "cameraZoom"]);
-    if (/放大|拉近|调近|高|大|\b(?:in|closer|increase|higher)\b/i.test(text)) direction = 1;
-    else if (/缩小|拉远|调远|低|小|\b(?:out|farther|back|decrease|lower)\b/i.test(text)) direction = -1;
+    const wantsZoomIn = /放大|拉近|调近|高|大|\b(?:in|closer|nearer|increase|higher)\b/i.test(text);
+    const wantsZoomOut = /缩小|拉远|调远|低|小|\b(?:out|farther|further|back|decrease|lower)\b/i.test(text);
+    picked = tryPickCameraProp(
+      exactNum === undefined && /\bzoom\b/i.test(text) && !/缩放/i.test(text)
+        ? ["zoom", "cameraZoom", "chaseDistance", "orbitDistance", "posZ", "distance"]
+        : ["zoom", "cameraZoom"],
+    );
+    const isZoomKey = picked && /zoom/i.test(picked.prop?.key ?? picked.param?.key ?? "");
+    if (wantsZoomIn && !wantsZoomOut) direction = isZoomKey ? 1 : -1;
+    else if (wantsZoomOut && !wantsZoomIn) direction = isZoomKey ? -1 : 1;
   } else if (/俯仰|倾角|倾斜|\b(?:tilt|pitch)\b/i.test(text)) {
     picked = tryPickCameraProp(["cameraTilt", "cameraPitch", "tilt", "pitch"]);
     direction = Number(INCREASE_RE.test(text)) - Number(DECREASE_RE.test(text));
@@ -216,13 +294,16 @@ function tryResolveCameraEdit(
     direction = Number(INCREASE_RE.test(text)) - Number(DECREASE_RE.test(text));
   } else if (/高[一一点些]|抬高|调高|低[一一点些]|压低|调低|高度|\b(?:height|higher|lower|up|down)\b/i.test(text)) {
     picked = tryPickCameraProp(["cameraHeight", "posY", "height"]);
-    if (/高|抬|上|\b(?:higher|raise|up|increase)\b/i.test(text)) direction = 1;
-    else if (/低|压|下|\b(?:lower|down|decrease)\b/i.test(text)) direction = -1;
-  } else if (/近|远|后|前|距离|\b(?:closer|nearer|farther|back|distance|zoom)\b/i.test(text)) {
-    picked = tryPickCameraProp(["chaseDistance", "orbitDistance", "posZ", "distance", "zoom", "cameraZoom"]);
+    const higher = /高|抬|上|\b(?:higher|raise|up|increase)\b/i.test(text);
+    const lower = /低|压|下|\b(?:lower|down|decrease)\b/i.test(text);
+    direction = Number(higher) - Number(lower);
+  } else if (/近|远|后|前|距离|\b(?:closer|nearer|farther|further|back|pull|push|distance|zoom)\b/i.test(text)) {
+    picked = tryPickCameraProp(exactNum === undefined
+      ? ["chaseDistance", "orbitDistance", "posZ", "distance", "zoom", "cameraZoom"]
+      : ["chaseDistance", "orbitDistance", "posZ", "distance"]);
     const isZoomKey = picked && /zoom/i.test(picked.prop?.key ?? picked.param?.key ?? "");
-    const wantsNear = /拉近|调近|近[一一点些]?|凑近|贴近|\b(?:closer|nearer|zoom\s*in)\b/i.test(text);
-    const wantsFar = /拉远|调远|远[一一点些]?|往后|退后|\b(?:farther|further|back|zoom\s*out)\b/i.test(text);
+    const wantsNear = /拉近|调近|近[一一点些]?|凑近|贴近|\b(?:closer|nearer|zoom\s*in|push(?:\s+(?:the\s+)?(?:main\s+)?camera)?\s+closer)\b/i.test(text);
+    const wantsFar = /拉远|调远|远[一一点些]?|往后|退后|后退|\b(?:farther|further|back|zoom\s*out)\b/i.test(text);
     if (wantsNear && !wantsFar) direction = isZoomKey ? 1 : -1;
     else if (wantsFar && !wantsNear) direction = isZoomKey ? -1 : 1;
   }
@@ -236,8 +317,22 @@ function tryResolveCameraEdit(
     if (exactNum !== undefined && Number.isFinite(exactNum)) {
       nextValue = quantize(exactNum, picked.prop.min, picked.prop.max, picked.prop.step);
     } else if (direction !== 0) {
-      const delta = buildStepDelta(picked.prop.min, picked.prop.max, picked.prop.step, 0.1);
-      nextValue = quantize(current + direction * delta, picked.prop.min, picked.prop.max, picked.prop.step);
+      const isWidePosZ =
+        picked.prop.key.toLowerCase() === "posz" &&
+        typeof picked.prop.min === "number" &&
+        typeof picked.prop.max === "number" &&
+        picked.prop.max - picked.prop.min > 40;
+      const delta = isWidePosZ
+        ? Math.min(4, Math.max(picked.prop.step ?? 0.2, Math.abs(current) * 0.18, 0.8))
+        : buildStepDelta(picked.prop.min, picked.prop.max, picked.prop.step, 0.1);
+      const effectiveDirection =
+        picked.prop.key.toLowerCase() === "posz" && current < 0 ? -direction : direction;
+      nextValue = quantize(
+        current + effectiveDirection * delta,
+        picked.prop.min,
+        picked.prop.max,
+        picked.prop.step,
+      );
     }
     if (nextValue === undefined) return null;
     const cmd = makeCommand({
@@ -323,8 +418,9 @@ function tryResolveMaterialEdit(
   let applyPolicy: "live" | "next_restart" = "live";
 
   if (hexMatch || colorEntry) {
-    const colorProp = entity.editableProps.find((p) => p.type === "color" && /^(?:color|tint)$/i.test(p.key)) ??
-      entity.editableProps.find((p) => p.type === "color");
+    const colorProps = entity.editableProps.filter((prop) => prop.type === "color");
+    const primary = colorProps.filter((prop) => /^(?:color|tint)$/i.test(prop.key));
+    const colorProp = uniqueCameraField(primary.length > 0 ? primary : colorProps, text);
     if (colorProp) {
       const hex = (hexMatch ? hexMatch[0] : colorEntry![1]).toLowerCase();
       patch[colorProp.key] = hex;
@@ -406,15 +502,19 @@ function tryResolveTransformEdit(
   operationId?: string,
 ): NaturalLanguageEditResolution | null {
   const isTransformMention =
-    /放大|缩小|缩放|尺寸|大小|往左|向左|左移|往右|向右|右移|上移|下移|抬高|降低位置|前移|后移|旋转|朝向|隐藏|显示|\b(?:scale|bigger|smaller|move\s+(?:left|right|up|down)|pos[xyz]|rotate|rot[yz]|rotdeg|hide|show|visible)\b/i.test(
+    /放大|缩小|缩放|尺寸|大小|变大|调大|改大|变小|调小|改小|往左|向左|左移|往右|向右|右移|上移|下移|抬高|降低位置|前移|后移|旋转|朝向|隐藏|显示|\b(?:scale|resize|bigger|larger|smaller|shrink|enlarge|move\s+(?:left|right|up|down)|pos[xyz]|rotate|rot[yz]|rotdeg|hide|show|visible)\b/i.test(
       text,
     );
   if (!isTransformMention || /镜头|相机|\bcamera\b/i.test(text)) return null;
 
   const hasTransformProp = (e: EditableEntityBinding) =>
     e.editableProps.some((p) => p.group === "transform" || /^(?:scale|posX|posY|posZ|rotY|rotDeg|visible)$/i.test(p.key));
+  const explicitOrSelectedEntity = findMentionedEntity(text, doc.entities, selectedEntityId);
+  if (!explicitOrSelectedEntity && doc.specs.some((spec) => scoreParamSpec(text, spec) > 0)) {
+    return null;
+  }
   const entity =
-    findMentionedEntity(text, doc.entities, selectedEntityId) ??
+    explicitOrSelectedEntity ??
     resolveDefaultNonCameraEntity(doc.entities, hasTransformProp);
   if (!entity) return null;
 
@@ -425,30 +525,40 @@ function tryResolveTransformEdit(
   let direction = 0;
   let boolVal: boolean | undefined;
 
-  if (/隐藏|\bhide\b/i.test(text)) {
+  const wantsHide = /隐藏|\bhide\b/i.test(text);
+  const wantsShow = /显示|\bshow\b/i.test(text);
+  if (wantsHide && wantsShow) return null;
+  if (wantsHide) {
     key = "visible";
     boolVal = false;
-  } else if (/显示|\bshow\b/i.test(text)) {
+  } else if (wantsShow) {
     key = "visible";
     boolVal = true;
-  } else if (/放大|缩小|缩放|尺寸|大小|\b(?:scale|bigger|smaller|larger)\b/i.test(text)) {
+  } else if (/放大|缩小|缩放|尺寸|大小|变大|调大|改大|变小|调小|改小|\b(?:scale|resize|bigger|smaller|larger|shrink|enlarge)\b/i.test(text)) {
     key = "scale";
-    if (/放大|大[一一点些]?|\b(?:bigger|larger|increase|up)\b/i.test(text)) direction = 1;
-    else if (/缩小|小[一一点些]?|\b(?:smaller|decrease|down)\b/i.test(text)) direction = -1;
+    const bigger = /放大|变大|调大|改大|大[一一点些]?|\b(?:bigger|larger|enlarge|increase|up)\b/i.test(text);
+    const smaller = /缩小|变小|调小|改小|小[一一点些]?|\b(?:smaller|shrink|decrease|down)\b/i.test(text);
+    direction = Number(bigger) - Number(smaller);
   } else if (/往左|向左|左移|往右|向右|右移|\b(?:left|right|posX)\b/i.test(text)) {
     key = "posX";
-    if (/往右|向右|右移|\bright\b/i.test(text)) direction = 1;
-    else if (/往左|向左|左移|\bleft\b/i.test(text)) direction = -1;
+    const right = /往右|向右|右移|\bright\b/i.test(text);
+    const left = /往左|向左|左移|\bleft\b/i.test(text);
+    direction = Number(right) - Number(left);
   } else if (/上移|下移|抬高|高一点|低一点|\b(?:posY)\b/i.test(text)) {
     key = "posY";
-    if (/上移|抬高|高|\bup\b/i.test(text)) direction = 1;
-    else if (/下移|低|\bdown\b/i.test(text)) direction = -1;
+    const up = /上移|抬高|高|\bup\b/i.test(text);
+    const down = /下移|低|\bdown\b/i.test(text);
+    direction = Number(up) - Number(down);
   } else if (/前移|后移|\b(?:posZ)\b/i.test(text)) {
     key = "posZ";
-    direction = /后移|\bback\b/i.test(text) ? 1 : -1;
+    const back = /后移|\bback\b/i.test(text);
+    const forward = /前移|\bforward\b/i.test(text);
+    direction = Number(back) - Number(forward);
   } else if (/旋转|朝向|\b(?:rotate|rotY|rotDeg)\b/i.test(text)) {
     key = entity.editableProps.find((p) => p.key === "rotY" || p.key === "rotDeg")?.key ?? "rotY";
-    direction = /逆时针|左转|\bccw\b/i.test(text) ? -1 : 1;
+    const ccw = /逆时针|左转|\bccw\b/i.test(text);
+    const cw = /顺时针|右转|\bcw\b/i.test(text);
+    direction = ccw && cw ? 0 : ccw ? -1 : 1;
   }
 
   if (!key) return null;
@@ -506,6 +616,55 @@ function scoreParamSpec(text: string, spec: TuningParamSpec): number {
   return 0;
 }
 
+function scoreEditablePropSpec(text: string, norm: string, prop: EditablePropSpec): number {
+  let score = 0;
+  const pKey = compact(prop.key);
+  const pLabel = prop.label ? compact(prop.label) : "";
+  if (pLabel.length >= 2 && norm.includes(pLabel)) score = Math.max(score, 100 + pLabel.length);
+  if (pKey.length >= 3 && norm.includes(pKey)) score = Math.max(score, 95 + pKey.length);
+  for (const a of prop.aliases ?? []) {
+    const ac = compact(a);
+    if (ac.length >= 2 && norm.includes(ac)) score = Math.max(score, 80 + ac.length);
+  }
+  const semantic = PARAM_SEMANTIC_ALIASES.find(([keyPattern]) => keyPattern.test(pKey));
+  if (semantic?.[1].test(text)) {
+    score = Math.max(score, 60);
+  }
+  return score;
+}
+
+function countDistinctSpeedCandidates(doc: EditableDocumentView): number {
+  const seen = new Set<string>();
+  const entitySpeedKeys = new Map<string, Set<string>>();
+  for (const entity of doc.entities) {
+    if (entity.kind === "camera") continue;
+    for (const prop of entity.editableProps) {
+      if (prop.type === "number" && isSpeedKey(prop.key)) {
+        const keyComp = compact(prop.key);
+        let owners = entitySpeedKeys.get(keyComp);
+        if (!owners) {
+          owners = new Set<string>();
+          entitySpeedKeys.set(keyComp, owners);
+        }
+        if (entity.tuningKeys.includes(prop.key)) owners.add(entity.entityId);
+        seen.add(`entity:${entity.entityId}:${keyComp}`);
+      }
+    }
+  }
+  for (const spec of doc.specs) {
+    if (spec.type === "number" && isSpeedKey(spec.key)) {
+      const keyComp = compact(spec.key);
+      // If a single entity exposes the exact same key both on editableProps and specs,
+      // treat that key as one speed declaration instead of double-counting it.
+      const existingOwners = entitySpeedKeys.get(keyComp);
+      if (!existingOwners || existingOwners.size !== 1) {
+        seen.add(`param:${keyComp}`);
+      }
+    }
+  }
+  return seen.size;
+}
+
 function tryResolveDeclaredParamOrEntityProp(
   text: string,
   doc: EditableDocumentView,
@@ -518,72 +677,81 @@ function tryResolveDeclaredParamOrEntityProp(
   const direction = Number(INCREASE_RE.test(text)) - Number(DECREASE_RE.test(text));
   const wantsFalse = /关闭|关掉|禁用|取消|解锁|不锁定|\b(?:disable|off|false|unlock)\b/i.test(text);
   const wantsTrue = /开启|启用|打开|允许|锁定|\b(?:enable|on|true|lock)\b/i.test(text);
+  const norm = compact(text);
+  const distinctSpeedCount = countDistinctSpeedCandidates(doc);
 
-  // 1. Check declared entity editableProps first when an entity is named or selected
-  const mentionedEntity = findMentionedEntity(text, doc.entities, selectedEntityId);
-  if (mentionedEntity) {
-    const norm = compact(text);
-    const propCandidates = mentionedEntity.editableProps
-      .map((prop) => {
-        let score = 0;
-        const pKey = compact(prop.key);
-        const pLabel = prop.label ? compact(prop.label) : "";
-        if (pLabel.length >= 2 && norm.includes(pLabel)) score = Math.max(score, 100 + pLabel.length);
-        if (pKey.length >= 3 && norm.includes(pKey)) score = Math.max(score, 95 + pKey.length);
-        for (const a of prop.aliases ?? []) {
-          const ac = compact(a);
-          if (ac.length >= 2 && norm.includes(ac)) score = Math.max(score, 80 + ac.length);
-        }
-        return { prop, score };
-      })
+  // 1. Check declared entity editableProps first when an entity is named, selected,
+  //    or uniquely owns a matching declared editableProp (e.g., unique hero moveSpeed).
+  const explicitlyMentionedEntity = findMentionedEntity(text, doc.entities, null);
+  const targetEntity =
+    explicitlyMentionedEntity ??
+    (selectedEntityId ? doc.entities.find((e) => e.entityId === selectedEntityId) : undefined) ??
+    resolveDefaultNonCameraEntity(doc.entities, (e) =>
+      e.editableProps.some((prop) => scoreEditablePropSpec(text, norm, prop) > 0),
+    );
+  if (targetEntity) {
+    const propCandidates = targetEntity.editableProps
+      .map((prop) => ({ prop, score: scoreEditablePropSpec(text, norm, prop) }))
       .filter((c) => c.score > 0)
       .sort((a, b) => b.score - a.score);
 
     const bestProp = propCandidates[0];
     if (bestProp && bestProp.score !== propCandidates[1]?.score) {
       const { prop } = bestProp;
-      let nextVal: EditPatchValue | undefined;
-      if (prop.type === "boolean") {
-        if (wantsFalse && !wantsTrue) nextVal = false;
-        else if (wantsTrue && !wantsFalse) nextVal = true;
-      } else if (prop.type === "number") {
-        const cur = Number(mentionedEntity.props[prop.key] ?? prop.defaultValue ?? prop.min ?? 0);
-        if (exactNum !== undefined && Number.isFinite(exactNum)) {
-          nextVal = quantize(exactNum, prop.min, prop.max, prop.step);
-        } else if (direction !== 0) {
-          nextVal = quantize(cur + direction * buildStepDelta(prop.min, prop.max, prop.step), prop.min, prop.max, prop.step);
+      const isGenericSpeedHit = isSpeedKey(prop.key) && bestProp.score < 95;
+      const blockedByMultipleSpeeds =
+        isGenericSpeedHit &&
+        distinctSpeedCount > 1;
+      const blockedByMultipleSpeedsOnSameEntity =
+        isGenericSpeedHit &&
+        targetEntity.editableProps.filter((p) => p.type === "number" && isSpeedKey(p.key)).length > 1;
+      const wrongSpeedForPlayer = isGenericSpeedHit && PLAYER_MENTION_RE.test(text) &&
+        (/^(?:enemy|dash|boost|conveyor)/i.test(compact(prop.key)) ||
+          (!explicitlyMentionedEntity && !hasPlayerIdentity(targetEntity)));
+      if (!blockedByMultipleSpeeds && !blockedByMultipleSpeedsOnSameEntity && !wrongSpeedForPlayer) {
+        let nextVal: EditPatchValue | undefined;
+        if (prop.type === "boolean") {
+          if (wantsFalse && !wantsTrue) nextVal = false;
+          else if (wantsTrue && !wantsFalse) nextVal = true;
+        } else if (prop.type === "number") {
+          const cur = Number(targetEntity.props[prop.key] ?? prop.defaultValue ?? prop.min ?? 0);
+          if (exactNum !== undefined && Number.isFinite(exactNum)) {
+            nextVal = quantize(exactNum, prop.min, prop.max, prop.step);
+          } else if (direction !== 0) {
+            nextVal = quantize(cur + direction * buildStepDelta(prop.min, prop.max, prop.step), prop.min, prop.max, prop.step);
+          }
+        } else if (prop.type === "string" && prop.options) {
+          const matchedOpt = prop.options.find((o) => norm.includes(compact(o)));
+          if (matchedOpt) nextVal = matchedOpt;
         }
-      } else if (prop.type === "string" && prop.options) {
-        const matchedOpt = prop.options.find((o) => norm.includes(compact(o)));
-        if (matchedOpt) nextVal = matchedOpt;
-      }
 
-      if (nextVal !== undefined) {
-        const targetKind =
-          prop.group === "camera"
-            ? ({ kind: "camera" as const, entityId: mentionedEntity.entityId })
-            : prop.group === "material"
-              ? ({ kind: "material" as const, entityId: mentionedEntity.entityId })
-              : prop.group === "transform"
-                ? ({ kind: "transform" as const, entityId: mentionedEntity.entityId })
-                : ({ kind: "entity_prop" as const, entityId: mentionedEntity.entityId });
-        const cmd = makeCommand({
-          ...(operationId ? { operationId } : {}),
-          projectSessionEpoch: epoch,
-          expectedDocumentRevision: doc.documentRevision,
-          target: targetKind,
-          patch: { [prop.key]: nextVal },
-          applyPolicy: prop.applyPolicy,
-          label: `${mentionedEntity.label}.${prop.label ?? prop.key} → ${String(nextVal)}`,
-        });
-        return NaturalLanguageEditResolutionSchema.parse({
-          kind: "edit_command",
-          command: cmd,
-          summary: `已将 ${mentionedEntity.label} 的 ${prop.label ?? prop.key} 调整为 ${String(nextVal)}${prop.unit ?? ""}`,
-          matchedField: `${mentionedEntity.entityId}.${prop.key}`,
-          confidence: bestProp.score >= 95 ? "exact" : "alias",
-          usedRemoteModel: false,
-        });
+        if (nextVal !== undefined) {
+          const targetKind =
+            prop.group === "camera"
+              ? ({ kind: "camera" as const, entityId: targetEntity.entityId })
+              : prop.group === "material"
+                ? ({ kind: "material" as const, entityId: targetEntity.entityId })
+                : prop.group === "transform"
+                  ? ({ kind: "transform" as const, entityId: targetEntity.entityId })
+                  : ({ kind: "entity_prop" as const, entityId: targetEntity.entityId });
+          const cmd = makeCommand({
+            ...(operationId ? { operationId } : {}),
+            projectSessionEpoch: epoch,
+            expectedDocumentRevision: doc.documentRevision,
+            target: targetKind,
+            patch: { [prop.key]: nextVal },
+            applyPolicy: prop.applyPolicy,
+            label: `${targetEntity.label}.${prop.label ?? prop.key} → ${String(nextVal)}`,
+          });
+          return NaturalLanguageEditResolutionSchema.parse({
+            kind: "edit_command",
+            command: cmd,
+            summary: `已将 ${targetEntity.label} 的 ${prop.label ?? prop.key} 调整为 ${String(nextVal)}${prop.unit ?? ""}`,
+            matchedField: `${targetEntity.entityId}.${prop.key}`,
+            confidence: bestProp.score >= 95 ? "exact" : "alias",
+            usedRemoteModel: false,
+          });
+        }
       }
     }
   }
@@ -598,6 +766,29 @@ function tryResolveDeclaredParamOrEntityProp(
   if (!match || match.score === candidates[1]?.score) return null;
 
   const { spec } = match;
+  if (isSpeedKey(spec.key)) {
+    // Reject generic speed edits when multiple distinct speed fields exist, or when
+    // the prompt targets the player but only an enemy speed param exists.
+    if (match.score < 95 && distinctSpeedCount > 1) return null;
+    if (PLAYER_MENTION_RE.test(text) && /^enemy/i.test(compact(spec.key))) return null;
+    const owners = doc.entities.filter((entity) => entity.tuningKeys.includes(spec.key));
+    if (match.score < 95 && PLAYER_MENTION_RE.test(text) &&
+        (/^(?:dash|boost|conveyor)/i.test(compact(spec.key)) ||
+          (owners.length > 0 && (owners.length !== 1 || !hasPlayerIdentity(owners[0]!))))) return null;
+  }
+  if (explicitlyMentionedEntity) {
+    const ownsTuningKey = explicitlyMentionedEntity.tuningKeys.includes(spec.key);
+    const isPlayerSpeedBinding =
+      isSpeedKey(spec.key) &&
+      PLAYER_ENTITY_KIND_RE.test(explicitlyMentionedEntity.kind) &&
+      !/^enemy/i.test(compact(spec.key)) &&
+      !doc.entities.some(
+        (other) =>
+          other.entityId !== explicitlyMentionedEntity.entityId &&
+          other.tuningKeys.includes(spec.key),
+      );
+    if (!ownsTuningKey && !isPlayerSpeedBinding) return null;
+  }
   let nextVal: number | boolean | undefined;
   if (spec.type === "boolean") {
     if (wantsFalse && !wantsTrue) nextVal = false;
@@ -606,12 +797,7 @@ function tryResolveDeclaredParamOrEntityProp(
   } else if (spec.type === "number") {
     const cur = Number(doc.values[spec.key] ?? spec.defaultValue);
     if (exactNum !== undefined && Number.isFinite(exactNum)) {
-      if (exactNum < spec.min || exactNum > spec.max) {
-        // Still clamp if clearly targeting the declared spec via explicit phrase, or reject extreme mismatch?
-        nextVal = quantize(exactNum, spec.min, spec.max, spec.step);
-      } else {
-        nextVal = quantize(exactNum, spec.min, spec.max, spec.step);
-      }
+      nextVal = quantize(exactNum, spec.min, spec.max, spec.step);
     } else if (direction !== 0) {
       nextVal = quantize(cur + direction * buildStepDelta(spec.min, spec.max, spec.step, 0.12), spec.min, spec.max, spec.step);
     }
@@ -671,8 +857,8 @@ function resolveNaturalLanguageEditUnchecked(
   }
 
   // This local grammar handles one complete imperative only. Compound, conditional,
-  // negative, or interrogative requests require a planner; never execute a useful prefix.
-  if (/[，,；;\n?？]|同时|并且|并|以及|然后|顺便|另外|而且|或者|还是|不要|别|不想|能否|是否|如果|\b(?:and|also|then|but|or|not|without|if|could|would|should)\b/i.test(text)) {
+  // negative, exclusion, or interrogative requests require a planner; never execute a useful prefix.
+  if (COMPOUND_OR_EXCLUSION_RE.test(text)) {
     return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
       reason: "Request is compound or ambiguous; the complete request requires the coding agent.",
       impactScope: "unknown", suggestedPath: "coding_agent" });
@@ -737,78 +923,189 @@ function resolveNaturalLanguageEditUnchecked(
   });
 }
 
+function phraseTerms(terms: readonly (string | undefined)[]): string {
+  const escaped = terms.filter((term): term is string => Boolean(term?.trim()))
+    .sort((a, b) => b.length - a.length)
+    .map((term) => term.trim().split(/\s+/).map(escapeRegExp).join("\\s+"));
+  return escaped.length > 0 ? "(?:" + escaped.join("|") + ")" : "(?!)";
+}
+
+/**
+ * Match the complete action for the fields covered by the original-game fast
+ * path. A vocabulary match alone can consume two verbs, values or objects.
+ */
+function matchesSingleEditPhrase(
+  input: ResolveNaturalLanguageEditInput,
+  command: EditCommand,
+  entity: EditableEntityBinding | undefined,
+): boolean {
+  const [key, value] = Object.entries(command.patch)[0] ?? [];
+  if (!key) return false;
+  const spec = command.target.kind === "param"
+    ? input.documentView.specs.find((item) => item.key === key)
+    : entity?.editableProps.find((item) => item.key === key);
+  if (!spec) return false;
+  const camera = command.target.kind === "camera" || (command.target.kind === "param" &&
+    /镜头|相机|\bcamera\b/i.test(input.text) && /^(?:zoom|cameraZoom|distance|chaseDistance|orbitDistance|posZ)$/i.test(key));
+  const speed = isSpeedKey(key);
+  const scale = command.target.kind === "transform" && key === "scale";
+  const color = command.target.kind === "material" && spec.type === "color";
+  const cameraDistance = camera && /^(?:zoom|cameraZoom|distance|chaseDistance|orbitDistance|posZ)$/i.test(key);
+  const text = input.text.trim()
+    .replace(/^(?:请帮我|帮我|请|please\s+)\s*/i, "")
+    .replace(/\s*[。.!！]$/, "").trim();
+
+  const aliases = "aliases" in spec ? spec.aliases ?? [] : [];
+  const actorTerms = entity ? [entity.label, entity.entityId, ...(entity.aliases ?? [])] : [];
+  if (camera) actorTerms.push("相机", "主相机", "镜头", "主镜头", "追尾镜头", "camera", "main camera", "lens");
+  if (speed && !/^enemy/i.test(key)) {
+    const owners = input.documentView.entities.filter((item) => item.tuningKeys.includes(key));
+    if (owners.length === 1) actorTerms.push(owners[0]!.label, owners[0]!.entityId, ...(owners[0]!.aliases ?? []));
+    if (owners.length <= 1) actorTerms.push("主角", "角色", "玩家", "player", "hero", "character");
+  }
+  if (entity && input.selectedEntityId === entity.entityId && !camera) {
+    actorTerms.push("这个", "它", "this", "it", "this object", "this sprite");
+  }
+  const actor = phraseTerms(actorTerms);
+  const zhTarget = "(?:把|将|让)?\\s*(?:" + actor + "(?:的)?\\s*)?";
+  const enTarget = "(?:(?:the\\s+)?" + actor + "(?:'s)?\\s+)?";
+  const softZh = "(?:一点儿|一点|些|一些|一下|一丢丢)?";
+  const softEn = "(?:\\s+(?:a\\s+(?:little|bit)|slightly))?";
+  const match = (...phrases: string[]) => new RegExp("^(?:" + phrases.join("|") + ")$", "i").test(text);
+
+  if (color) {
+    const colorNames = COLOR_LEXICON.filter(([, hex]) => hex === value).map(([pattern]) => "(?:" + pattern.source + ")(?:色)?");
+    const hue = "(?:" + [escapeRegExp(String(value)), ...colorNames].join("|") + ")";
+    // Phase 1 defines this named ceramic finish as a single appearance preset.
+    if (Object.keys(command.patch).length > 1 && !match(zhTarget + "(?:改成|改为|换成)磨砂青瓷")) return false;
+    const field = phraseTerms([key, spec.label, ...aliases, "颜色", "色调", "涂装", "color", "tint"]);
+    return match(
+      zhTarget + "(?:" + field + ")?(?:(?:改成|改为|换成|涂成|染成|设为|设成|变成)\\s*)?" + hue,
+      "(?:(?:make|paint|turn|recolor|change|set)\\s+)?" + enTarget + "(?:" + field + "\\s+)?(?:to\\s+)?" + hue,
+    );
+  }
+
+  if (Object.keys(command.patch).length !== 1) return false;
+  const zoom = cameraDistance && /zoom/i.test(key);
+  const semanticAlias = PARAM_SEMANTIC_ALIASES.find(([pattern]) => pattern.test(compact(key)))?.[1].exec(text)?.[0];
+  const field = phraseTerms([
+    key, spec.label, ...aliases, semanticAlias,
+    ...(cameraDistance ? (zoom ? ["缩放", "zoom"] : ["距离", "distance"]) : []),
+    ...(camera && key === "fov" ? ["视野", "广角", "焦距", "fov"] : []),
+    ...(scale ? ["尺寸", "大小", "比例", "缩放", "size"] : []),
+    ...(speed ? ["移动速度", "速度", "移速", "车速", "跑速", "speed", "movement speed", "move speed", "run speed"] : []),
+  ]);
+  const assignZh = "(?:调到|调至|调成|改为|改成|设为|设成|设置为|设定为|调整为|调整到|调整至|[=＝])";
+  if (spec.type === "boolean") {
+    const zhVerb = value ? "(?:开启|启用|打开|允许|锁定)" : "(?:关闭|关掉|禁用|取消|解锁|不锁定)";
+    const enVerb = value ? "(?:enable|lock)" : "(?:disable|unlock)";
+    return match(zhVerb + zhTarget + field, zhTarget + field + zhVerb,
+      enVerb + "\\s+" + enTarget + "(?:the\\s+)?" + field,
+      "turn\\s+" + enTarget + "(?:the\\s+)?" + field + (value ? "\\s+on" : "\\s+off"),
+      "set\\s+" + enTarget + field + (value ? "\\s+to\\s+true" : "\\s+to\\s+false"),
+      ...(key === "visible" ? [zhTarget + (value ? "显示" : "隐藏"),
+        (value ? "show" : "hide") + "(?:\\s+(?:the\\s+)?" + actor + ")?"] : []),
+      ...(/reducedmotion/i.test(key) ? ["(?:减弱|降低)(?:晃动|镜头晃动|震动|闪烁)"] : []),
+    );
+  }
+  if (spec.type === "string") {
+    const option = escapeRegExp(String(value));
+    return match(zhTarget + field + "\\s*" + assignZh + "\\s*" + option,
+      "set\\s+" + enTarget + field + "\\s+to\\s+" + option);
+  }
+  if (spec.type !== "number") return false;
+  const unit = phraseTerms([spec.unit, ...(scale || zoom ? ["倍", "x"] : [])]);
+  const number = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)/.source + "(?:\\s*" + unit + ")?";
+  const exact = EXACT_NUMBER_RE.exec(text);
+  if (exact) {
+    const requested = Number(exact[1]);
+    if (!Number.isFinite(requested) || (spec.min !== undefined && requested < spec.min) ||
+        (spec.max !== undefined && requested > spec.max)) return false;
+    return match(
+      zhTarget + field + "\\s*" + assignZh + "\\s*" + number,
+      "(?:set|change|adjust|make)\\s+" + enTarget + field + "\\s*(?:to\\s+|at\\s+|=\\s*)" + number,
+      ...(scale ? [zhTarget + "(?:放大|缩小|缩放)(?:到|至|成)\\s*" + number] : []),
+    );
+  }
+  const current = command.target.kind === "param" ? input.documentView.values[key] : entity?.props[key];
+  if (typeof current === "number" && (Object.is(current, value) ||
+      (spec.min !== undefined && current < spec.min) || (spec.max !== undefined && current > spec.max))) {
+    return false;
+  }
+  if (cameraDistance) {
+    const nearFar = "(?:closer|nearer|farther|further|back)";
+    return match(
+      zhTarget + "(?:再|稍微)?(?:拉近|拉远|调近|调远|往后|退后|更近|更远)" + softZh,
+      "(?:move|pull|push)\\s+(?:the\\s+)?" + actor + "\\s+(?:(?:a\\s+(?:little|bit)|slightly)\\s+)?" + nearFar + softEn,
+      "zoom\\s+(?:in|out)(?:\\s+(?:the\\s+)?" + actor + ")?" + softEn,
+      "zoom\\s+(?:the\\s+)?" + actor + "\\s+(?:in|out)" + softEn,
+      ...(zoom ? [zhTarget + "(?:再|稍微)?(?:放大|缩小)" + softZh,
+        "(?:increase|decrease|raise|lower)\\s+" + enTarget + field + softEn] : []),
+    );
+  }
+  if (scale) {
+    return match(
+      zhTarget + "(?:" + field + ")?(?:再|稍微)?(?:放大|缩小|变大|变小|调大|调小|改大|改小)" + softZh,
+      "make\\s+" + enTarget + "(?:(?:a\\s+little|slightly)\\s+)?(?:bigger|larger|smaller)" + softEn,
+      "(?:enlarge|shrink)(?:\\s+(?:the\\s+)?" + actor + ")?" + softEn,
+    );
+  }
+  if (speed) return match(
+    zhTarget + "(?:再|稍微)?(?:跑快|跑慢|走快|走慢|移动快|移动慢|更快|更慢|快|慢|加快|减慢|调快|调慢)" + softZh,
+    zhTarget + field + "(?:再|稍微)?(?:提高|提升|降低|调高|调低|加快|减慢|调快|调慢)" + softZh,
+    "(?:提高|提升|降低|加快|减慢)\\s*" + zhTarget + field + softZh,
+    "make\\s+" + enTarget + "(?:(?:a\\s+little|slightly)\\s+)?(?:faster|slower)" + softEn,
+    "(?:increase|decrease|raise|lower)\\s+" + enTarget + field + softEn,
+    "(?:speed\\s+up|slow\\s+down)(?:\\s+(?:the\\s+)?" + actor + ")?" + softEn,
+  );
+  if (command.target.kind === "transform") {
+    const relativeZh = key === "posX" ? "往左移|往右移|左移|右移|向左|向右|往左|往右"
+      : key === "posY" ? "上移|下移|抬高|压低" : key === "posZ" ? "前移|后移" : "顺时针旋转|逆时针旋转|旋转";
+    const relativeEn = key === "posX" ? "left|right" : key === "posY" ? "up|down" : "forward|back";
+    return match(zhTarget + "(?:" + relativeZh + ")" + softZh,
+      "move\\s+" + enTarget + "(?:" + relativeEn + ")" + softEn);
+  }
+  const moreOrLess = "(?:提高|提升|调高|增大|增加|降低|调低|减小|减少|调大|调小)";
+  const enDirection = "(?:increase|raise|lower|decrease|reduce)";
+  const volume = /volume$/i.test(key);
+  const difficulty = /difficulty$/i.test(key);
+  return match(
+    zhTarget + field + moreOrLess + softZh,
+    moreOrLess + zhTarget + field + softZh,
+    enDirection + "\\s+" + enTarget + "(?:the\\s+)?" + field + softEn,
+    ...(camera && key === "fov" ? [zhTarget + field + "(?:拉宽|收窄|更广|更宽|更窄)" + softZh,
+      "make\\s+" + enTarget + field + "\\s+(?:wider|narrower)" + softEn] : []),
+    ...(camera && /^(?:cameraHeight|posY|height)$/i.test(key)
+      ? [zhTarget + "(?:抬高|压低|调高|调低)" + softZh,
+        "move\\s+" + enTarget + "(?:up|down|higher|lower)" + softEn] : []),
+    ...(volume || difficulty ? [zhTarget + field + (volume ? "(?:开大|开小|更响|更轻)" : "(?:更难|更简单)") + softZh,
+      "(?:make|turn)\\s+(?:the\\s+)?" + field + (volume ? "\\s+(?:louder|quieter|softer|up|down)" : "\\s+(?:harder|easier)") + softEn] : []),
+    ...(command.target.kind === "material" && key === "roughness" ? [
+      zhTarget + "(?:改成|改为|设为)?(?:磨砂|哑光|粗陶|亮面|抛光|釉面|光泽)",
+      "(?:make\\s+)?" + enTarget + "(?:matte|glossy|shiny|polished)",
+    ] : []),
+  );
+}
+
 export function resolveDeclaredNaturalLanguageEdit(input: ResolveNaturalLanguageEditInput): NaturalLanguageEditResolution {
-  const rejectAmbiguous = () => NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
-    reason: "Ambiguous entities, values or material instructions require the coding agent", impactScope: "unknown", suggestedPath: "coding_agent" });
   const norm = compact(input.text);
-  const mentionedEntities = input.documentView.entities.filter(entity =>
-    [entity.label, entity.entityId, ...(entity.aliases ?? [])].some(word => compact(word).length >= 2 && norm.includes(compact(word))));
-  if (mentionedEntities.length > 1) return rejectAmbiguous();
-  if (/磨砂|哑光|粗陶|\bmatte\b/i.test(input.text) && /亮面|抛光|釉面|光泽|\b(?:glossy|shiny|polished)\b/i.test(input.text)) return rejectAmbiguous();
-  let colorText = input.text;
-  let colorCount = (colorText.match(/#[a-f\d]{3,6}\b/gi) ?? []).length;
-  for (const [color] of COLOR_LEXICON) {
-    if (color.test(colorText)) { colorCount++; colorText = colorText.replace(color, ""); }
+  const mentionedEntities = input.documentView.entities.filter((entity) =>
+    [entity.label, entity.entityId, ...(entity.aliases ?? [])].some((term) => {
+      const token = compact(term);
+      return token.length >= 2 && norm.includes(token);
+    }));
+  if (mentionedEntities.length <= 1) {
+    const result = resolveNaturalLanguageEditUnchecked(input);
+    if (result.kind !== "edit_command") return result;
+    const target = result.command.target;
+    const entityId = "entityId" in target && target.kind !== "asset_slot" ? target.entityId : undefined;
+    const entity = input.documentView.entities.find((candidate) => candidate.entityId === entityId);
+    if (matchesSingleEditPhrase(input, result.command, entity)) return result;
   }
-  if (colorCount > 1) return rejectAmbiguous();
-  const result = resolveNaturalLanguageEditUnchecked(input);
-  if (result.kind !== "edit_command") return result;
-  // Consume the entire sentence using only the selected declaration and this small
-  // imperative grammar. Unknown suffixes must not disappear after a keyword hit.
-  const target = result.command.target;
-  const entityId = "entityId" in target && target.kind !== "asset_slot" ? target.entityId : undefined;
-  const entity = input.documentView.entities.find(e => e.entityId === entityId);
-  const declarations = Object.keys(result.command.patch).flatMap(key => {
-    const spec = target.kind === "param" ? input.documentView.specs.find(s => s.key === key)
-      : entity?.editableProps.find(s => s.key === key);
-    return [key, spec?.label ?? "", spec?.type === "number" ? spec.unit ?? "" : "", ...("aliases" in (spec ?? {}) ? (spec as EditablePropSpec).aliases ?? [] : [])];
-  });
-  const words = [
-    ...declarations, entity?.label ?? "", entity?.entityId ?? "", ...(entity?.aliases ?? []),
-    "请帮我", "帮我", "请", "把", "的", "一下", "一点", "一些", "稍微", "一小点", "一小些",
-    "设置为", "设定为", "调整为", "调整到", "调整至", "调到", "调至", "调成", "改为", "改成", "设为", "设成",
-    "提高", "提升", "调高", "增大", "增加", "降低", "调低", "减小", "减少", "拉近", "拉远", "调近", "调远",
-    "放大", "缩小", "往左移", "往右移", "往左", "往右", "向左", "向右", "左移", "右移", "上移", "下移", "抬高",
-    "逆时针", "顺时针", "旋转", "隐藏", "显示", "关闭", "关掉", "开启", "打开", "启用", "禁用", "锁定", "解锁",
-    "更快", "更慢", "更高", "更低", "更大", "更小", "更强", "更弱", "更近", "更远", "角度",
-  ];
-  if (target.kind === "camera") words.push("追尾镜头", "主镜头", "镜头", "相机", "视角", "视野", "广角", "焦距", "缩放", "距离", "高度", "阻尼", "平滑", "俯仰", "倾角");
-  if (target.kind === "material") words.push("色", "颜色", "涂装", "材质", "粗糙度", "金属度", "透明度", "不透明度", "磨砂", "哑光", "亮面", "光泽", "釉面", "抛光");
-  if (target.kind === "param") {
-    for (const [keyPattern, alias] of PARAM_SEMANTIC_ALIASES) {
-      if (Object.keys(result.command.patch).some(key => keyPattern.test(compact(key)))) {
-        const matched = alias.exec(input.text)?.[0];
-        if (matched) words.push(matched);
-      }
-    }
-  }
-  let remaining = input.text.toLowerCase();
-  if (target.kind === "material") {
-    for (const [color] of COLOR_LEXICON) remaining = remaining.replace(color, "");
-  }
-  remaining = remaining.replace(/#[a-f0-9]{3,6}\b/g, "");
-  for (const word of words.filter(Boolean).sort((a, b) => b.length - a.length)) {
-    remaining = /^[a-z]+$/i.test(word)
-      ? remaining.replace(new RegExp(`\\b${word}\\b`, "gi"), "")
-      : remaining.split(word.toLowerCase()).join("");
-  }
-  if ((remaining.match(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)/g) ?? []).length > 1) return rejectAmbiguous();
-  remaining = remaining.replace(/\b(?:please|set|make|move|the|a|little|slightly|to|at|increase|decrease|raise|lower|more|less|closer|nearer|farther|back|up|down|left|right|bigger|smaller|faster|slower|camera|zoom|color|matte|glossy|hide|show|enable|disable)\b/g, "")
-    .replace(/[\s。.!！=＝+-\d]/g, "");
-  if (remaining) return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
-    reason: "The complete request is not covered by a declared single-edit grammar", impactScope: "unknown", suggestedPath: "coding_agent" });
-  if ((input.text.match(/拉近|拉远|调高|调低|放大|缩小|提高|降低|改成|改为|设置为|调到/g)?.length ?? 0) > 1) {
-    return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared", reason: "Multiple edit actions require the coding agent", impactScope: "unknown", suggestedPath: "coding_agent" });
-  }
-  const numeric = EXACT_NUMBER_RE.exec(input.text);
-  if (numeric) {
-    const requested = Number(numeric[1]);
-    for (const key of Object.keys(result.command.patch)) {
-      const spec = target.kind === "param" ? input.documentView.specs.find(s => s.key === key) : entity?.editableProps.find(s => s.key === key);
-      if (spec?.type === "number" && ((spec.min !== undefined && requested < spec.min) || (spec.max !== undefined && requested > spec.max))) {
-        return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared", reason: "Requested value is outside the declared range", impactScope: "unknown", suggestedPath: "coding_agent" });
-      }
-    }
-  }
-  return result;
+  return {
+    kind: "not_declared",
+    reason: "The complete request does not match one unambiguous declared edit.",
+    impactScope: "unknown",
+    suggestedPath: "coding_agent",
+  };
 }

@@ -4504,10 +4504,11 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     let appliedRev = 0;
     let stageTick = 120;
     let gearTwoX = 0.62;
+    let broadcastBeforeFrame: { tick: number; gearTwoX: number } | null = null;
     let entityColors: Record<string, string> = { "gear-1": "#d4a24c", "gear-2": "#94a3b8" };
     let bridgePort: MessagePort | undefined;
 
-    const makeObjects = () => [
+    const makeObjects = (gearTwoPosition = gearTwoX) => [
       {
         objectId: "gear-1",
         sceneId: "workshop",
@@ -4524,7 +4525,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         sceneId: "workshop",
         label: "二号齿轮",
         kind: "mechanism",
-        screenBounds: { x: gearTwoX, y: 0.35, w: 0.16, h: 0.22 },
+        screenBounds: { x: gearTwoPosition, y: 0.35, w: 0.16, h: 0.22 },
         editableProps: [
           { key: "color", label: "颜色", group: "material" as const, type: "color" as const, defaultValue: "#94a3b8", applyPolicy: "live" as const },
         ],
@@ -4540,9 +4541,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         port.onmessage = (ev: MessageEvent) => {
           const msg = ev.data as Record<string, unknown>;
           if (msg.type === "pm:bridge:point_edit_frame") {
-            port.postMessage({
-              type: "pm:bridge:point_edit_frame",
-              reqId: msg.reqId,
+            const frame = {
               protocolVersion: 1,
               sceneId: "workshop",
               seed: 42,
@@ -4558,7 +4557,18 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
               appliedRevision: appliedRev,
               viewport: { cssWidth: 960, cssHeight: 540, dpr: 2, contentRect: { x: 0, y: 0, width: 960, height: 540 } },
               objects: makeObjects(),
-            });
+            };
+            if (broadcastBeforeFrame) {
+              port.postMessage({
+                ...frame,
+                type: "pm:bridge:projection",
+                tick: broadcastBeforeFrame.tick,
+                viewport: { cssWidth: 960, cssHeight: 540, dpr: 2 },
+                objects: makeObjects(broadcastBeforeFrame.gearTwoX),
+              });
+              broadcastBeforeFrame = null;
+            }
+            port.postMessage({ ...frame, type: "pm:bridge:point_edit_frame", reqId: msg.reqId });
           } else if (msg.type === "pm:bridge:pick") {
             const normX = Number(msg.normX);
             const normY = Number(msg.normY);
@@ -4795,17 +4805,17 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         } as never,
       });
 
-      try {
-        // 1. Real MessageChannel readPointEditFrame + pick + point-edit local fast path on gear-2
+      async function attachGearTwo() {
+        const captureStartedAtMs = performance.now();
         const frame = await bridge.readPointEditFrame();
-        expect(frame?.appliedRevision).toBe(0);
+        if (!frame) throw new Error("Missing point-edit frame");
         const point = { x: 0.7, y: 0.45 };
         const picked = await bridge.pick(point.x, point.y, {
-          sceneId: frame!.sceneId,
-          seed: frame!.seed,
-          tick: frame!.tick,
-          phase: frame!.phase,
-          ...(frame!.appliedRevision !== undefined ? { appliedRevision: frame!.appliedRevision } : {}),
+          sceneId: frame.sceneId,
+          seed: frame.seed,
+          tick: frame.tick,
+          phase: frame.phase,
+          ...(frame.appliedRevision !== undefined ? { appliedRevision: frame.appliedRevision } : {}),
         });
         expect(picked?.objectId).toBe("gear-2");
         const stableObjectRef = { sceneId: "workshop", objectId: "gear-2", kind: "mechanism", label: "二号齿轮", screenBounds: picked!.screenBounds };
@@ -4822,17 +4832,18 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
 
         expect(
           turns.attachPointEditSample({
+            captureStartedAtMs,
             croppedPngDataUrl: pngDataUrl,
             sample: {
               projectSessionId: currentPreview.projectSessionId,
               mountGeneration,
               revision: 1,
               artifactDigestHex: digest,
-              sceneId: frame!.sceneId,
-              seed: frame!.seed,
-              snapshotTick: frame!.tick,
-              phase: frame!.phase,
-              ...(frame!.appliedRevision !== undefined ? { appliedRevision: frame!.appliedRevision } : {}),
+              sceneId: frame.sceneId,
+              seed: frame.seed,
+              snapshotTick: frame.tick,
+              phase: frame.phase,
+              ...(frame.appliedRevision !== undefined ? { appliedRevision: frame.appliedRevision } : {}),
               coordSpace: "game-content",
               interactionKind: "point",
               viewportCss: { width: 960, height: 540, dpr: 2, pageZoom: 1 },
@@ -4846,7 +4857,14 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
           }),
         ).toEqual({ ok: true });
 
-        stageTick = 145; // Natural tick advance over MessageChannel!
+        return frame;
+      }
+
+      try {
+        // 1. An earlier broadcast and a newer exact frame both confirm the stationary target.
+        expect((await attachGearTwo()).appliedRevision).toBe(0);
+        stageTick = 145;
+        broadcastBeforeFrame = { tick: 144, gearTwoX };
         dom.composerInput!.value = "把这个改成蓝色";
         await turns.handleComposerSubmit();
         expect(entityColors["gear-2"]).toBe("#3b82f6");
@@ -4862,42 +4880,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
 
         // 3. Prebuilt sample preview invalidates point-edit cleanly with zero writes
         dispatchEditCommand.mockClear();
-        const frame2 = await bridge.readPointEditFrame();
-        const binding2 = buildVerifiedPointEditEntityBinding({
-          hit: await bridge.pick(point.x, point.y, frame2!),
-          stableObjectRef,
-          projectSessionId: currentPreview.projectSessionId,
-          preview: currentPreview,
-          mountGeneration,
-          coordSpace: "game-content",
-          normalizedPoint: point,
-          projection: frame2,
-        })!;
-        expect(
-          turns.attachPointEditSample({
-            croppedPngDataUrl: pngDataUrl,
-            sample: {
-              projectSessionId: currentPreview.projectSessionId,
-              mountGeneration,
-              revision: 1,
-              artifactDigestHex: digest,
-              sceneId: frame2!.sceneId,
-              seed: frame2!.seed,
-              snapshotTick: frame2!.tick,
-              phase: frame2!.phase,
-              ...(frame2!.appliedRevision !== undefined ? { appliedRevision: frame2!.appliedRevision } : {}),
-              coordSpace: "game-content",
-              interactionKind: "point",
-              viewportCss: { width: 960, height: 540, dpr: 2, pageZoom: 1 },
-              imagePx: { width: 1920, height: 1080 },
-              normalizedRect: { x: 0.66, y: 0.41, w: 0.08, h: 0.08 },
-              normalizedPoint: point,
-              selectedObject: { stableObjectId: "gear-2", label: "二号齿轮", kind: "mechanism", sceneId: "workshop" },
-            },
-            stableObjectRef,
-            verifiedEntityBinding: binding2,
-          }),
-        ).toEqual({ ok: true });
+        await attachGearTwo();
         const committedPreview = currentPreview;
         const committedProject = state.project.snapshot!;
         for (const change of [
@@ -4934,6 +4917,18 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         turns.drainPromptQueueIfIdle();
         await vi.waitFor(() => expect(submitAgentTurn).toHaveBeenCalledTimes(1));
         expect(dispatchEditCommand).not.toHaveBeenCalled();
+
+        // 5. An earlier broadcast of a moved target invalidates even a matching exact reply.
+        await attachGearTwo();
+        showToast.mockClear();
+        stageTick += 2;
+        broadcastBeforeFrame = { tick: stageTick - 1, gearTwoX: 0.4 };
+        dom.composerInput!.value = "把这个改成蓝色";
+        await turns.handleComposerSubmit();
+        expect(showToast).toHaveBeenCalledWith(expect.stringContaining("请重新点选"), expect.any(Number));
+        expect(dispatchEditCommand).not.toHaveBeenCalled();
+        expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+        expect(dom.composerInput!.value).toBe("把这个改成蓝色");
       } finally {
         turns.disposePromptQueueAndRetry();
         bridge.disconnectImmediate();

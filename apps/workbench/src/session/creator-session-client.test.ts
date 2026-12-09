@@ -8,8 +8,12 @@ import type {
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "../creator-flow.js";
 import { projectPostCommitDraftHandoff } from "../turns.js";
 import type { SingleStageController } from "../stage-controller.js";
-import type { PressMakeDesktopBridge, ProjectedStageObject, StudioProjectSnapshot } from "../types.js";
-import { CreatorSessionClient, isMatchingStageAck } from "./creator-session-client.js";
+import type { PressMakeDesktopBridge, ProjectedStageObject, StageProjectionSnapshot, StudioProjectSnapshot } from "../types.js";
+import {
+  CreatorSessionClient,
+  buildStageProjectionDeclarationSignature,
+  isMatchingStageAck,
+} from "./creator-session-client.js";
 
 function makeSessionSnapshot(overrides?: Partial<CreatorSessionSnapshot>): CreatorSessionSnapshot {
   return {
@@ -369,8 +373,10 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
   it("enforces honest Stage + Host ACK matching, rejects forged/missing/ACK_COMMAND_MISMATCH/post-remount ACKs, and re-verifies beforeDispatch inside mutation chain", async () => {
     let currentSnap = makeSessionSnapshot({ documentRevision: 1 });
     let mountGeneration = 7;
+    let stageColor = "#38bdf8";
     let ackMode:
       | "ok"
+      | "no_op"
       | "missing_stage_ack"
       | "forged_op"
       | "wrong_entity"
@@ -456,6 +462,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
         if (ackMode === "remount_during_patch") {
           mountGeneration += 1;
         }
+        if (ackMode === "ok" && typeof patch.color === "string") stageColor = patch.color;
         return {
           ok: ackMode !== "contradictory_stage_status",
           objectId: entityId,
@@ -476,11 +483,15 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       },
     );
 
+    const readPointEditFrame = vi.fn(async () => ({
+      appliedRevision: currentSnap.documentRevision,
+      objects: [{ objectId: "hero-kart", props: { color: stageColor } }],
+    }));
     const stage = {
       getBridgeMode: () => "connected",
       getMountGeneration: () => mountGeneration,
       isCandidatePreview: () => false,
-      bridge: { tune: vi.fn(), patchObject },
+      bridge: { tune: vi.fn(), patchObject, readPointEditFrame },
     } as unknown as SingleStageController;
 
     const project = {
@@ -513,12 +524,25 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     ackMode = "ok";
     const okRes = await client.dispatchEdit({
       target: { kind: "material", entityId: "hero-kart" },
-      patch: { color: "#38bdf8" },
+      patch: { color: "#0ea5e9" },
       source: "chat",
+      verifyRuntimeValue: true,
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.stageAckConfirmed).toBe(true);
     expect(okRes.stageAck?.ok).toBe(true);
+
+    // Matching echoes and revision are insufficient when the setter is a no-op.
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    ackMode = "no_op";
+    const noOpRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#ef4444" },
+      source: "chat",
+      verifyRuntimeValue: true,
+    });
+    expect(noOpRes).toMatchObject({ ok: true, stageAckConfirmed: false, stageAckReason: "STAGE_VALUE_MISMATCH" });
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
 
     // 2. Missing Stage ACK => journal persisted (ok: true), NOT confirmed, Host ackStageRevision NOT called
     (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
@@ -872,5 +896,246 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("canonicalizes declaration identity, protects runtime-vs-doc prop boundaries, coalesces concurrent syncs, and emits zero steady-state writes", async () => {
+    const baseProj = (overrides?: Partial<ProjectedStageObject>): StageProjectionSnapshot => ({
+      sceneId: "arena-main",
+      seed: 1,
+      phase: "playing",
+      tick: 12,
+      score: 0,
+      ringsPassed: 0,
+      totalRings: 0,
+      hull: 100,
+      maxHull: 100,
+      boostCharge: 0,
+      selectedObjectId: null,
+      viewport: { cssWidth: 800, cssHeight: 450, dpr: 2 },
+      objects: [
+        {
+          objectId: "hero-actor",
+          label: "主角",
+          kind: "player",
+          aliases: ["hero", "player"],
+          tuningKeys: ["moveSpeed"],
+          screenBounds: { x: 0.4, y: 0.4, w: 0.12, h: 0.16 },
+          editableProps: [
+            { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live", aliases: ["tint"] },
+            { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+          ],
+          props: { color: "#38bdf8", scale: 1, frameTick: 12, liveVelocityX: 140 },
+          ...overrides,
+        },
+      ],
+    });
+
+    // Canonical signature ignores per-frame tick, screenBounds, and runtime prop values,
+    // but detects any semantic declaration change (label, aliases, min/max/step, type, policy).
+    const sigBase = buildStageProjectionDeclarationSignature(baseProj());
+    const sigSameDeclDifferentRuntime = buildStageProjectionDeclarationSignature({
+      sceneId: "arena-main",
+      objects: [
+        {
+          ...baseProj().objects[0]!,
+          screenBounds: { x: 0.1, y: 0.2, w: 0.3, h: 0.3 },
+          props: { color: "#ef4444", scale: 1.8, frameTick: 999 },
+        },
+      ],
+    });
+    expect(sigSameDeclDifferentRuntime).toBe(sigBase);
+
+    const sigChangedMax = buildStageProjectionDeclarationSignature(
+      baseProj({
+        editableProps: [
+          { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live", aliases: ["tint"] },
+          { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 3.0, step: 0.1, applyPolicy: "live" },
+        ],
+      }),
+    );
+    const sigChangedAlias = buildStageProjectionDeclarationSignature(baseProj({ aliases: ["hero", "runner"] }));
+    const sigChangedPolicy = buildStageProjectionDeclarationSignature(
+      baseProj({
+        editableProps: [
+          { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "next_restart", aliases: ["tint"] },
+          { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+        ],
+      }),
+    );
+    expect(sigChangedMax).not.toBe(sigBase);
+    expect(sigChangedAlias).not.toBe(sigBase);
+    expect(sigChangedPolicy).not.toBe(sigBase);
+
+    // Build client with empty doc initially so first sync persists once, and subsequent steady-state
+    // projections or remounts with matching doc produce ZERO extra sync calls.
+    let epoch = 4;
+    let mountGeneration = 1;
+    let candidatePreview = false;
+    let persistedEntities: CreatorSessionSnapshot["documentView"]["entities"] = [];
+    let releaseSync!: () => void;
+    let holdSync = false;
+    const syncCalls: Array<unknown> = [];
+
+    const buildSnap = (): CreatorSessionSnapshot =>
+      makeSessionSnapshot({
+        projectId: "proj-orig-1",
+        projectSessionId: "sess-orig-1",
+        projectSessionEpoch: epoch,
+        documentRevision: persistedEntities.length > 0 ? 2 : 1,
+        documentView: {
+          ...makeSessionSnapshot().documentView,
+          projectId: "proj-orig-1",
+          documentRevision: persistedEntities.length > 0 ? 2 : 1,
+          entities: persistedEntities,
+          cameraEntityId: undefined,
+        },
+      });
+
+    const desktop = {
+      dispatchEditCommand: vi.fn(),
+      getCreatorSessionState: vi.fn(async (req: { syncEntities?: Array<Record<string, unknown>> }) => {
+        if (req.syncEntities) {
+          syncCalls.push(req.syncEntities);
+          if (holdSync) {
+            await new Promise<void>((resolve) => {
+              releaseSync = resolve;
+            });
+          }
+          // Preserve existing persisted props on re-sync just like Host does
+          const existingById = new Map(persistedEntities.map((e) => [e.entityId, e]));
+          persistedEntities = req.syncEntities.map((raw) => {
+            const entityId = String(raw.objectId ?? raw.entityId ?? "");
+            return {
+              entityId,
+              sceneId: String(raw.sceneId ?? "arena-main"),
+              label: String(raw.label ?? entityId),
+              kind: String(raw.kind ?? "actor"),
+              aliases: Array.isArray(raw.aliases) ? (raw.aliases as string[]) : undefined,
+              tuningKeys: Array.isArray(raw.tuningKeys) ? (raw.tuningKeys as string[]) : [],
+              assetSlotId: typeof raw.assetSlotId === "string" ? raw.assetSlotId : null,
+              editableProps: Array.isArray(raw.editableProps)
+                ? (raw.editableProps as CreatorSessionSnapshot["documentView"]["entities"][number]["editableProps"])
+                : [],
+              props: {
+                ...((raw.props as Record<string, string | number | boolean | null> | undefined) ?? {}),
+                ...(existingById.get(entityId)?.props ?? {}),
+              },
+            };
+          });
+        }
+        return buildSnap();
+      }),
+    } as unknown as PressMakeDesktopBridge;
+
+    const project = {
+      project: { projectId: "proj-orig-1" },
+      projectSessionId: "sess-orig-1",
+    } as unknown as StudioProjectSnapshot;
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      getMountGeneration: () => mountGeneration,
+      isCandidatePreview: () => candidatePreview,
+    } as unknown as SingleStageController;
+
+    const client = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => project,
+    });
+
+    await client.syncFromProject(project);
+    expect(syncCalls).toHaveLength(0);
+
+    // 1. Concurrent cold on-demand sync calls (5x) coalesce into ONE single in-flight Host call
+    holdSync = true;
+    const pAll = Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        client.syncStageProjection({ ...baseProj(), tick: 20 + idx }, { expectedEpoch: epoch, expectedMountGeneration: mountGeneration }),
+      ),
+    );
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(1));
+    holdSync = false;
+    releaseSync();
+    const results = await pAll;
+    expect(results.every((snap) => snap?.documentView.entities.length === 1)).toBe(true);
+    expect(syncCalls).toHaveLength(1);
+
+    // Verify runtime-vs-doc prop boundary: only declared editableProps keys are seeded; telemetry stripped!
+    const syncedEntity = (syncCalls[0] as Array<Record<string, unknown>>)[0]!;
+    expect(syncedEntity.objectId).toBe("hero-actor");
+    expect(syncedEntity.props).toEqual({ color: "#38bdf8", scale: 1 });
+    expect(syncedEntity.props).not.toHaveProperty("frameTick");
+    expect(syncedEntity.props).not.toHaveProperty("liveVelocityX");
+
+    // 2. Steady-state projections (10 ticks with changing telemetry/bounds/values) => 0 extra persisted writes
+    for (let tick = 30; tick < 40; tick += 1) {
+      await client.syncStageProjection({
+        ...baseProj(),
+        tick,
+        objects: [
+          {
+            ...baseProj().objects[0]!,
+            screenBounds: { x: 0.4 + tick * 0.001, y: 0.4, w: 0.12, h: 0.16 },
+            props: { color: "#22c55e", scale: 1.5, frameTick: tick },
+          },
+        ],
+      });
+    }
+    expect(syncCalls).toHaveLength(1);
+
+    // 3. Remount (mountGeneration++) with identical already-persisted declarations => 0 redundant writes!
+    mountGeneration = 2;
+    await client.syncStageProjection(baseProj());
+    expect(syncCalls).toHaveLength(1);
+
+    // 4. Same-key declaration schema change (e.g., max 2.5 -> 3.0) => triggers exactly 1 new sync,
+    // and never overwrites already-persisted doc values with transient runtime values.
+    persistedEntities = persistedEntities.map((e) => ({ ...e, props: { color: "#ef4444", scale: 1.4 } }));
+    await client.syncFromProject(project);
+    await client.syncStageProjection(
+      baseProj({
+        editableProps: [
+          { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live", aliases: ["tint"] },
+          { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 3.0, step: 0.1, applyPolicy: "live" },
+        ],
+        props: { color: "#000000", scale: 0.5 },
+      }),
+    );
+    expect(syncCalls).toHaveLength(2);
+    const resyncedEntity = (syncCalls[1] as Array<Record<string, unknown>>)[0]!;
+    // Persisted doc already had color & scale, so runtime values (#000000 / 0.5) must NOT overwrite persisted values (#ef4444 / 1.4)
+    expect(resyncedEntity).not.toHaveProperty("props");
+    expect(client.getSnapshot()?.documentView.entities[0]?.props).toEqual({ color: "#ef4444", scale: 1.4 });
+
+    // 5. Candidate preview mode blocks any projection sync writes
+    candidatePreview = true;
+    await client.syncStageProjection(baseProj({ aliases: ["hero", "candidate-only"] }));
+    expect(syncCalls).toHaveLength(2);
+    candidatePreview = false;
+
+    // 6. Stale expectedMountGeneration or expectedEpoch blocks writes cleanly
+    await client.syncStageProjection(baseProj({ aliases: ["hero", "stale-mount"] }), {
+      expectedMountGeneration: mountGeneration - 1,
+    });
+    await client.syncStageProjection(baseProj({ aliases: ["hero", "stale-epoch"] }), {
+      expectedEpoch: epoch + 1,
+    });
+    expect(syncCalls).toHaveLength(2);
+
+    // An in-flight merge may finish, but queued declaration changes cannot race
+    // each other or overwrite the latest projection within the same mount.
+    holdSync = true;
+    const first = client.syncStageProjection(baseProj({ label: "First" }));
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(3));
+    const superseded = client.syncStageProjection(baseProj({ label: "Superseded" }));
+    const latest = client.syncStageProjection(baseProj({ label: "Current" }));
+    const duplicate = client.syncStageProjection(baseProj({ label: "Current" }));
+    holdSync = false;
+    releaseSync();
+    await Promise.all([first, superseded, latest, duplicate]);
+    expect(syncCalls).toHaveLength(4);
+    expect(syncCalls[3]).toMatchObject([{ label: "Current" }]);
+    expect(client.getSnapshot()?.documentView.entities[0]?.label).toBe("Current");
   });
 });

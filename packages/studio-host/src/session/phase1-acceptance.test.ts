@@ -4,6 +4,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type EditableDocumentView,
   type EditCommand,
   type EditCommandInput,
   type EditCommandTarget,
@@ -683,4 +684,250 @@ describe("Phase 1 contract models: 30 edit commands over 3 document schemas, jou
       await cache.dispose();
     }
   }, 60_000);
+
+  it("enforces R6-B bilingual single-field NL coverage (color/scale/speed/camera + volume/difficulty) and strict fail-closed rejection", () => {
+    const phaserOriginalDoc: EditableDocumentView = {
+      schemaVersion: 1,
+      projectId: "proj-phaser-orig",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      documentRevision: 2,
+      specs: [
+        { key: "moveSpeed", label: "主角速度", type: "number", min: 80, max: 520, step: 10, defaultValue: 220, category: "feel" },
+        { key: "volume", label: "音量", type: "number", min: 0, max: 1, step: 0.1, defaultValue: 0.7, category: "presentation" },
+        { key: "bgmEnabled", label: "背景音乐", type: "boolean", defaultValue: true, category: "presentation" },
+        { key: "difficulty", label: "难度", type: "number", min: 1, max: 5, step: 1, defaultValue: 2, category: "difficulty" },
+      ],
+      values: { moveSpeed: 220, volume: 0.7, bgmEnabled: true, difficulty: 2 },
+      entities: [
+        {
+          entityId: "hero-actor",
+          sceneId: "main",
+          label: "主角",
+          kind: "player",
+          aliases: ["hero", "player", "角色"],
+          tuningKeys: ["moveSpeed"],
+          assetSlotId: null,
+          editableProps: [
+            { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+            { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+            { key: "moveSpeed", label: "移动速度", group: "prop", type: "number", min: 80, max: 520, step: 10, applyPolicy: "live" },
+          ],
+          props: { color: "#38bdf8", scale: 1, moveSpeed: 220 },
+        },
+        {
+          entityId: "main-camera",
+          sceneId: "main",
+          label: "主镜头",
+          kind: "camera",
+          aliases: ["camera", "镜头"],
+          tuningKeys: [],
+          assetSlotId: null,
+          editableProps: [
+            { key: "zoom", label: "镜头缩放", group: "camera", type: "number", min: 0.5, max: 2.0, step: 0.1, applyPolicy: "live" },
+          ],
+          props: { zoom: 1 },
+        },
+      ],
+      assetSlots: [],
+      cameraEntityId: "main-camera",
+    };
+
+    const threeOriginalDoc: EditableDocumentView = {
+      schemaVersion: 1,
+      projectId: "proj-three-orig",
+      engineId: "three-3d",
+      skeletonId: "original",
+      documentRevision: 2,
+      specs: [
+        { key: "moveSpeed", label: "主角速度", type: "number", min: 2, max: 14, step: 0.5, defaultValue: 6, category: "feel" },
+      ],
+      values: { moveSpeed: 6 },
+      entities: [
+        {
+          entityId: "hero-focus",
+          sceneId: "main",
+          label: "主角",
+          kind: "player",
+          aliases: ["hero", "player", "角色"],
+          tuningKeys: ["moveSpeed"],
+          assetSlotId: null,
+          editableProps: [
+            { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+            { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+          ],
+          props: { color: "#38bdf8", scale: 1 },
+        },
+        {
+          entityId: "main-camera",
+          sceneId: "main",
+          label: "主镜头",
+          kind: "camera",
+          aliases: ["camera", "镜头"],
+          tuningKeys: [],
+          assetSlotId: null,
+          editableProps: [
+            { key: "posZ", label: "镜头距离", group: "camera", type: "number", min: -200, max: 200, step: 0.2, unit: "m", applyPolicy: "live" },
+            { key: "fov", label: "视野", group: "camera", type: "number", min: 25, max: 90, step: 1, unit: "deg", applyPolicy: "live" },
+          ],
+          props: { posZ: 12, fov: 45 },
+        },
+      ],
+      assetSlots: [],
+      cameraEntityId: "main-camera",
+    };
+
+    // Positive bilingual cases: color, scale, player speed, camera (zoom + wide-range posZ), volume/music/difficulty
+    const rColor = resolveDeclaredNaturalLanguageEdit({
+      text: "改成红色",
+      documentView: phaserOriginalDoc,
+      projectSessionEpoch: 2,
+      selectedEntityId: "hero-actor",
+    });
+    expect(rColor).toMatchObject({ kind: "edit_command", command: { target: { kind: "material", entityId: "hero-actor" }, patch: { color: "#ef4444" } } });
+
+    const rScaleEn = resolveDeclaredNaturalLanguageEdit({
+      text: "make bigger",
+      documentView: phaserOriginalDoc,
+      projectSessionEpoch: 2,
+      selectedEntityId: "hero-actor",
+    });
+    expect(rScaleEn.kind).toBe("edit_command");
+    if (rScaleEn.kind === "edit_command") {
+      expect(Number(rScaleEn.command.patch.scale)).toBeGreaterThan(1);
+    }
+
+    const rSpeedZh = resolveDeclaredNaturalLanguageEdit({
+      text: "让主角跑快一点",
+      documentView: phaserOriginalDoc,
+      projectSessionEpoch: 2,
+    });
+    expect(rSpeedZh.kind).toBe("edit_command");
+    if (rSpeedZh.kind === "edit_command") {
+      expect(Number(rSpeedZh.command.patch.moveSpeed)).toBeGreaterThan(220);
+    }
+
+    const rSpeedEn = resolveDeclaredNaturalLanguageEdit({
+      text: "make the player faster",
+      documentView: threeOriginalDoc,
+      projectSessionEpoch: 2,
+    });
+    expect(rSpeedEn.kind).toBe("edit_command");
+    if (rSpeedEn.kind === "edit_command") {
+      expect(rSpeedEn.command.target).toEqual({ kind: "param", key: "moveSpeed" });
+      expect(Number(rSpeedEn.command.patch.moveSpeed)).toBeGreaterThan(6);
+    }
+
+    const rCamZh = resolveDeclaredNaturalLanguageEdit({
+      text: "把主镜头再拉远一点",
+      documentView: phaserOriginalDoc,
+      projectSessionEpoch: 2,
+    });
+    expect(rCamZh.kind).toBe("edit_command");
+    if (rCamZh.kind === "edit_command") {
+      expect(rCamZh.command.target).toMatchObject({ kind: "camera", entityId: "main-camera" });
+      expect(Number(rCamZh.command.patch.zoom)).toBeLessThan(1);
+    }
+
+    // Wide-range Three 3D camera posZ ([-200, 200]) uses proportional safe step instead of jumping 40m!
+    const rCamThreeEn = resolveDeclaredNaturalLanguageEdit({
+      text: "pull the camera back a bit",
+      documentView: threeOriginalDoc,
+      projectSessionEpoch: 2,
+    });
+    expect(rCamThreeEn.kind).toBe("edit_command");
+    if (rCamThreeEn.kind === "edit_command") {
+      const nextZ = Number(rCamThreeEn.command.patch.posZ);
+      expect(nextZ).toBeGreaterThan(12);
+      expect(nextZ).toBeLessThan(18);
+    }
+
+    // Volume / music / difficulty compatibility
+    expect(
+      resolveDeclaredNaturalLanguageEdit({ text: "把音量调小一点", documentView: phaserOriginalDoc, projectSessionEpoch: 2 }).kind,
+    ).toBe("edit_command");
+    expect(
+      resolveDeclaredNaturalLanguageEdit({ text: "关闭背景音乐", documentView: phaserOriginalDoc, projectSessionEpoch: 2 }).kind,
+    ).toBe("edit_command");
+    expect(
+      resolveDeclaredNaturalLanguageEdit({ text: "把难度调高一点", documentView: phaserOriginalDoc, projectSessionEpoch: 2 }).kind,
+    ).toBe("edit_command");
+
+    // Strict fail-closed negative corpus (NEVER silently execute the first half!)
+    const failClosedInputs: ReadonlyArray<{ text: string; doc?: EditableDocumentView; selectedEntityId?: string }> = [
+      { text: "把主角改成红色顺便放大一点", selectedEntityId: "hero-actor" },
+      { text: "make the hero red bigger", selectedEntityId: "hero-actor" },
+      { text: "make the hero red set", selectedEntityId: "hero-actor" },
+      { text: "pull the camera back move the camera back" },
+      { text: "set camera zoom to 1.1 move the camera back" },
+      { text: "set camera zoom to 1.3 m" },
+      { text: "make the player faster make the player faster" },
+      { text: "turn music off turn music" },
+      { text: "把难度调高难度调高一点" },
+      { text: "让主角跑快一点", doc: { ...threeOriginalDoc, values: { ...threeOriginalDoc.values, moveSpeed: 14 } } },
+      { text: "除了主角都改成蓝色", selectedEntityId: "hero-actor" },
+      { text: "不要把主角改成红色", selectedEntityId: "hero-actor" },
+      { text: "让主镜头跟随主角" },
+      { text: "让敌人跑快一点" },
+      { text: "把主角大小调到 99", selectedEntityId: "hero-actor" },
+      { text: "把主角速度调快 20%" },
+      { text: "把主镜头拉远一点并把主角改成红色", selectedEntityId: "hero-actor" },
+      {
+        text: "让主角跑快一点",
+        doc: {
+          ...phaserOriginalDoc,
+          specs: [
+            ...phaserOriginalDoc.specs,
+            { key: "dashSpeed", label: "冲刺速度", type: "number", min: 80, max: 520, step: 10, defaultValue: 280, category: "feel" },
+          ],
+        },
+      },
+      {
+        text: "让主角跑快一点",
+        doc: {
+          ...phaserOriginalDoc,
+          specs: [
+            ...phaserOriginalDoc.specs,
+            { key: "enemySpeed", label: "敌人速度", type: "number" as const, min: 60, max: 400, step: 10, defaultValue: 160, category: "feel" as const },
+          ],
+          values: { ...phaserOriginalDoc.values, enemySpeed: 160 },
+          entities: phaserOriginalDoc.entities.map((e) =>
+            e.entityId === "hero-actor"
+              ? { ...e, editableProps: e.editableProps.filter((p) => p.key !== "moveSpeed"), tuningKeys: [] }
+              : e,
+          ),
+        },
+      },
+      {
+        text: "把镜头拉远一点",
+        doc: {
+          ...phaserOriginalDoc,
+          entities: [
+            ...phaserOriginalDoc.entities,
+            {
+              entityId: "mini-camera",
+              sceneId: "main",
+              label: "小地图镜头",
+              kind: "camera",
+              aliases: ["camera"],
+              tuningKeys: [],
+              assetSlotId: null,
+              editableProps: [{ key: "zoom", label: "缩放", group: "camera", type: "number", min: 0.5, max: 2, step: 0.1, applyPolicy: "live" }],
+              props: { zoom: 1 },
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const item of failClosedInputs) {
+      const res = resolveDeclaredNaturalLanguageEdit({
+        text: item.text,
+        documentView: item.doc ?? phaserOriginalDoc,
+        projectSessionEpoch: 2,
+        ...(item.selectedEntityId ? { selectedEntityId: item.selectedEntityId } : {}),
+      });
+      expect(res.kind, `Expected fail-closed for "${item.text}"`).toBe("not_declared");
+    }
+  });
 });

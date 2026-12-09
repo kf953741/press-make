@@ -3,6 +3,7 @@ import type {
   CreatorSessionSnapshot,
   DispatchEditCommandResponse,
   EditCommand,
+  EditPatchValue,
   EditableDocumentView,
   NaturalLanguageEditResolution,
 } from "@pressmake/protocol";
@@ -12,7 +13,9 @@ import {
   buildVerifiedSelectedObject,
   computeNormalizedPointEditSelection,
   createStagePointEditController,
+  describePointEditAttachmentHint,
   formatPointEditSummaryLine,
+  hasDeclaredLivePointEditProps,
   isCrossVerifiedPointEditHit,
   isPointEditSampleStale,
   mapNormalizedRectToImageCrop,
@@ -390,11 +393,11 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           pendingCaptures.push((dataUrl) => resolve({ dataUrl, boundsCss: { x, y, width, height }, pageZoom: 1.25 }));
         }),
       );
-      let resolvePick: ((val: ProjectedStageObject | null) => void) | null = null;
+      const pendingPicks: Array<(value: ProjectedStageObject | null) => void> = [];
       const pickBridgeObject = vi.fn(
         () =>
           new Promise<ProjectedStageObject | null>((resolve) => {
-            resolvePick = resolve;
+            pendingPicks.push(resolve);
           }),
       );
       const onAttachSample = vi.fn((_result: StagePointEditAttachmentResult) => true);
@@ -441,7 +444,12 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           await vi.waitFor(() => expect(pendingCaptures.length).toBeGreaterThan(0));
           pendingCaptures.shift()!(v);
         },
-        resolvePick: (v: ProjectedStageObject | null) => resolvePick?.(v),
+        resolvePick: async (v: ProjectedStageObject | null) => {
+          await vi.waitFor(() => expect(pendingPicks).not.toHaveLength(0));
+          const [completePick, ...otherPicks] = pendingPicks.splice(0);
+          completePick!(v);
+          for (const completeOtherPick of otherPicks) completeOtherPick(null);
+        },
         setSession: (id: string | null) => {
           projectSessionId = id;
         },
@@ -505,12 +513,12 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.overlay.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 160 });
       h.overlay.dispatch("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 203, clientY: 160 });
       h.overlay.dispatch("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 203, clientY: 160 });
-      expect(h.pickBridgeObject).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(h.pickBridgeObject).toHaveBeenCalled());
 
       // Switch the active project before the frame-qualified response arrives.
       h.setSession("sess-beta");
       h.setPreview(makePreview({ projectSessionId: "sess-beta" }));
-      h.resolvePick({
+      await h.resolvePick({
         objectId: "hero_ship",
         label: "主角飞船",
         kind: "player",
@@ -585,6 +593,8 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.setProjection(base);
       const livePick = (async (...args: unknown[]) => {
         const frame = args[2] as { tick: number } | undefined;
+        // Two simulation steps run before the renderer services the first pick.
+        if (h.getProjection()?.tick === 196) h.setProjection({ ...base, tick: 198 });
         return frame?.tick === h.getProjection()?.tick ? h.getProjection()!.objects[0]! : null;
       }) as () => Promise<ProjectedStageObject | null>;
       h.pickBridgeObject.mockImplementation(livePick);
@@ -602,11 +612,11 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
 
       const bound = h.onAttachSample.mock.calls[0]![0] as StagePointEditAttachmentResult;
-      expect(bound.sample.snapshotTick).toBe(196);
+      expect(bound.sample.snapshotTick).toBe(198);
       expect(bound.stableObjectRef?.objectId).toBe("gear-a");
       expect(bound.verifiedEntityBinding).toMatchObject({
         entityId: "gear-a",
-        tick: 196,
+        tick: 198,
         appliedRevision: 2,
       });
 
@@ -656,7 +666,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.overlay.dispatch("pointerdown", { pointerId: 2, pointerType: "touch", button: 0, clientX: 500, clientY: 285 });
       h.overlay.dispatch("pointerup", { pointerId: 2, pointerType: "touch", clientX: 502, clientY: 286 });
 
-      h.resolvePick({
+      await h.resolvePick({
         objectId: "hero_mech",
         assetSlotId: "slot_hero_mech",
         label: "机甲主角",
@@ -779,7 +789,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(await open2).toBe(true);
       h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 180, clientY: 120 });
       h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 180, clientY: 120 });
-      h.resolvePick(null);
+      await h.resolvePick(null);
       await new Promise((r) => setTimeout(r, 10));
       expect(h.onAttachSample).toHaveBeenCalledTimes(2);
       const empty = h.onAttachSample.mock.calls[1]![0] as StagePointEditAttachmentResult;
@@ -793,7 +803,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(await open3).toBe(true);
       h.overlay.dispatch("pointerdown", { pointerId: 3, button: 0, clientX: 500, clientY: 285 });
       h.overlay.dispatch("pointerup", { pointerId: 3, clientX: 500, clientY: 285 });
-      h.resolvePick({
+      await h.resolvePick({
         objectId: "hero_mech",
         assetSlotId: "slot_hero_mech",
         label: "Tampered Label",
@@ -814,7 +824,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(await open4).toBe(true);
       h.overlay.dispatch("pointerdown", { pointerId: 4, button: 0, clientX: 454, clientY: 285 });
       h.overlay.dispatch("pointerup", { pointerId: 4, button: 0, clientX: 454, clientY: 285 });
-      h.resolvePick(h.getProjection()!.objects[0]!);
+      await h.resolvePick(h.getProjection()!.objects[0]!);
       await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(4));
       const padded = h.onAttachSample.mock.calls[3]![0] as StagePointEditAttachmentResult;
       expect(padded.sample.interactionKind).toBe("point");
@@ -1168,10 +1178,10 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         "gear-b": { x: 0.65, y: 0.4, w: 0.16, h: 0.2 },
       };
       let deletedFromStage = new Set<string>();
-      let ackFault: "none" | "missing" | "forged" | "host_mismatch" | "remount_during_ack" | "remount_during_write" | "stage_patch_throws" = "none";
+      let ackFault: "none" | "missing" | "forged" | "no_op_setter" | "host_mismatch" | "remount_during_ack" | "remount_during_write" | "stage_patch_throws" = "none";
       let resolveDelayMs = 0;
       let onResolveHook: (() => void) | null = null;
-      let onPickHook: (() => void) | null = null;
+      let onFrameHook: (() => void) | null = null;
       const undoStack: Array<{ target: EditCommand["target"]; prev: Record<string, string | number | boolean | null>; next: Record<string, string | number | boolean | null> }> = [];
       const redoStack: typeof undoStack = [];
       const projectionListeners = new Set<(snap: StageProjectionSnapshot) => void>();
@@ -1187,7 +1197,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
             kind: e.kind,
             ...(gearPositions[e.entityId] ? { screenBounds: gearPositions[e.entityId] } : {}),
             editableProps: e.editableProps,
-            props: { ...e.props },
+            props: { ...stageStateProps[e.entityId] },
           }));
 
       const buildFrame = (): StageProjectionSnapshot => ({
@@ -1233,7 +1243,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         } : {}),
       });
 
-      const stageStateProps: Record<string, Record<string, unknown>> = {
+      const stageStateProps: Record<string, Record<string, EditPatchValue>> = {
         "gear-a": { ...doc.entities[0]!.props },
         "gear-b": { ...doc.entities[1]!.props },
         "main-camera": { ...doc.entities[2]!.props },
@@ -1581,12 +1591,12 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       const patchObject = vi.fn(
         async (
           objectId: string,
-          patch: Record<string, unknown>,
+          patch: Record<string, EditPatchValue>,
           meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
         ) => {
           if (ackFault === "missing") return null;
           if (ackFault === "stage_patch_throws") throw new Error("IPC bridge disconnected");
-          stageStateProps[objectId] = { ...(stageStateProps[objectId] ?? {}), ...patch };
+          if (ackFault !== "no_op_setter") stageStateProps[objectId] = { ...(stageStateProps[objectId] ?? {}), ...patch };
           stageAppliedRev = meta.documentRevision;
           return {
             ok: true,
@@ -1608,18 +1618,6 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         },
       );
 
-      const pickAt = vi.fn(async (normX: number, normY: number, expected?: { tick?: number }) => {
-        if (expected?.tick !== undefined && expected.tick !== stageTick) return null;
-        for (const obj of buildStageObjects()) {
-          const b = obj.screenBounds;
-          if (b && normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h) {
-            onPickHook?.();
-            return obj;
-          }
-        }
-        return null;
-      });
-
       const stage = {
         getCurrentPreview: () => preview,
         getMountGeneration: () => mountGeneration,
@@ -1627,9 +1625,11 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         getBridgeMode: () => bridgeMode,
         isCandidatePreview: () => Boolean(preview.isDraft || preview.candidateId),
         bridge: {
-          readPointEditFrame: vi.fn(async () => buildFrame()),
+          readPointEditFrame: vi.fn(async () => {
+            onFrameHook?.();
+            return buildFrame();
+          }),
           getLastProjection: () => observedProjection,
-          pick: pickAt,
           patchObject,
           tune: vi.fn(),
           onProjection: (fn: (snap: StageProjectionSnapshot) => void) => {
@@ -1694,6 +1694,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           projection: frame,
         })!;
         return controller.attachPointEditSample({
+          captureStartedAtMs: performance.now(),
           croppedPngDataUrl: VALID_PNG_DATA_URL,
           sample: {
             projectSessionId: preview.projectSessionId,
@@ -1723,7 +1724,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         //    during pick/resolve -> ONLY gear-a mutates!
         expect(attachGear("gear-a")).toEqual({ ok: true });
         stageTick = 240; // Natural tick advance allowed!
-        onPickHook = () => {
+        onFrameHook = () => {
           stageTick += 1; // Live 60Hz simTick advances while pick/resolve runs, layout stays static
           const update = buildFrame();
           // Periodic bridge emitProjection omits viewport.contentRect
@@ -1739,7 +1740,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         };
         dom.composerInput!.value = "把这个改成红色";
         await controller.handleComposerSubmit();
-        onPickHook = null;
+        onFrameHook = null;
         expect(stageStateProps["gear-a"]?.color).toBe("#ef4444");
         expect(stageStateProps["gear-b"]?.color).toBe("#94a3b8");
         expect(submitAgentTurn).not.toHaveBeenCalled();
@@ -1883,7 +1884,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         }
 
         expect(attachGear("gear-a")).toEqual({ ok: true });
-        onPickHook = () => {
+        onFrameHook = () => {
           gearPositions = { ...origPositions, "gear-b": { ...origPositions["gear-b"]!, x: 0.7 } };
         };
         dom.composerInput!.value = "把这个改成天蓝色";
@@ -1891,7 +1892,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         expect(dispatchEditCommand).not.toHaveBeenCalled();
         expect(submitAgentTurn).not.toHaveBeenCalled();
         expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
-        onPickHook = null;
+        onFrameHook = null;
         gearPositions = origPositions;
         controller.resetComposerAttachments();
 
@@ -1981,15 +1982,15 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         expect(dom.composerAttachmentsRow!.classList.contains("hidden")).toBe(false);
         controller.resetComposerAttachments();
 
-        // The mount changes after the final pick resolves, while the dispatch gate is unwinding.
+        // The mount changes after the final frame read resolves, while the dispatch gate is unwinding.
         expect(attachGear("gear-a")).toEqual({ ok: true });
-        let picks = 0;
-        onPickHook = () => {
-          if (++picks === 2) queueMicrotask(() => queueMicrotask(() => { mountGeneration += 1; }));
+        let frameReads = 0;
+        onFrameHook = () => {
+          if (++frameReads === 1) queueMicrotask(() => queueMicrotask(() => { mountGeneration += 1; }));
         };
         await controller.handleComposerSubmit();
-        onPickHook = null;
-        expect(picks).toBe(2);
+        onFrameHook = null;
+        expect(frameReads).toBe(1);
         expect(dispatchEditCommand).not.toHaveBeenCalled();
         expect(submitAgentTurn).not.toHaveBeenCalled();
         expect(dom.composerInput!.value).toBe("把这个改成天蓝色");
@@ -1998,8 +1999,9 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
 
         // 9. ACK faults (missing / forged / Host ACK_COMMAND_MISMATCH / remount during ACK):
         //    persisted journal write shows "草稿已保存，舞台待确认", offers remount recovery, NEVER re-runs Agent!
-        for (const fault of ["missing", "forged", "host_mismatch", "remount_during_ack", "remount_during_write", "stage_patch_throws"] as const) {
+        for (const fault of ["missing", "forged", "no_op_setter", "host_mismatch", "remount_during_ack", "remount_during_write", "stage_patch_throws"] as const) {
           ackFault = fault;
+          if (fault === "no_op_setter") stageStateProps["gear-a"]!.color = "#ef4444";
           submitAgentTurn.mockClear();
           reloadActivePreview.mockClear();
           stageAppliedRev = doc.documentRevision; // Sync frame to current doc rev before next point pick
@@ -2116,6 +2118,598 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       controller.drainPromptQueueIfIdle();
       await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringContaining("尚未保存"), 4200));
       expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+    } finally {
+      controller.disposePromptQueueAndRetry();
+    }
+  });
+
+  it("distinguishes declared live entities from pixel references, rejects duplicate IDs & exact overlap occlusion, and tolerates stationary live ticks", () => {
+    const preview = makePreview({ revision: 1, artifactDigestHex: "d".repeat(64) });
+    const baseViewport = {
+      cssWidth: 800,
+      cssHeight: 450,
+      dpr: 2,
+      contentRect: { x: 0, y: 0, width: 800, height: 450 },
+    };
+    const heroObj: ProjectedStageObject = {
+      objectId: "hero-actor",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      screenBounds: { x: 0.42, y: 0.42, w: 0.12, h: 0.14 },
+      worldPos: { x: 0, y: 0, z: 0 },
+      editableProps: [
+        { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+        { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+      ],
+      props: { color: "#38bdf8", scale: 1, frameTick: 10 },
+    };
+    const baseProj: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 123,
+      phase: "playing",
+      tick: 10,
+      viewport: baseViewport,
+      objects: [heroObj],
+    });
+    const nextTickSameLayout: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 123,
+      phase: "playing",
+      tick: 18,
+      viewport: baseViewport,
+      objects: [{ ...heroObj, props: { color: "#38bdf8", scale: 1, frameTick: 18, liveVel: 0 } }],
+    });
+    expect(matchesStablePointEditProjection(nextTickSameLayout, baseProj)).toBe(true);
+    expect(matchesStablePointEditProjection({ ...nextTickSameLayout, viewport: { ...baseViewport, dpr: 1 } }, baseProj)).toBe(false);
+
+    const front = { ...heroObj, parentId: "backdrop", zIndex: 10, depth: 4, pickable: true };
+    const backdrop = {
+      ...heroObj, objectId: "backdrop", zIndex: 1, pickable: false,
+      screenBounds: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+    };
+    const layered = { ...baseProj, objects: [front, backdrop] };
+    const bindLayeredPoint = (projection: StageProjectionSnapshot) => buildVerifiedPointEditEntityBinding({
+      hit: front,
+      stableObjectRef: { sceneId: baseProj.sceneId, objectId: front.objectId, label: front.label, kind: front.kind },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.48, y: 0.49 },
+      projection,
+    });
+    expect(bindLayeredPoint(layered)?.entityId).toBe(front.objectId);
+    const unknownBackdrop = { ...layered, objects: [front, { ...backdrop, zIndex: undefined }] };
+    expect(bindLayeredPoint(unknownBackdrop)).toBeNull();
+    const occludingParent = { ...layered, objects: [front, { ...backdrop, zIndex: 11 }] };
+    expect(bindLayeredPoint(occludingParent)).toBeNull();
+    const incomplete = { ...layered, objectListIncomplete: true as const };
+    expect(bindLayeredPoint(incomplete)).toBeNull();
+    expect(matchesStablePointEditProjection(incomplete, layered)).toBe(false);
+    for (const changed of [{ ...front, zIndex: 11 }, { ...front, depth: 3 }, { ...front, pickable: false }]) {
+      expect(matchesStablePointEditProjection({ ...layered, objects: [changed, backdrop] }, layered)).toBe(false);
+      expect(isCrossVerifiedPointEditHit(changed, front, baseProj.sceneId, { x: 0.48, y: 0.49 })).toBe(false);
+    }
+
+    // Moved layout or changed declared prop value or declaration schema invalidates frame stability
+    expect(
+      matchesStablePointEditProjection({
+        ...baseProj,
+        tick: 18,
+        objects: [{ ...heroObj, screenBounds: { x: 0.48, y: 0.42, w: 0.12, h: 0.14 } }],
+      }, baseProj),
+    ).toBe(false);
+    expect(
+      matchesStablePointEditProjection({
+        ...baseProj,
+        tick: 18,
+        objects: [{ ...heroObj, props: { color: "#ef4444", scale: 1 } }],
+      }, baseProj),
+    ).toBe(false);
+
+    // Duplicate objectIds fail closed
+    const dupProj: StageProjectionSnapshot = {
+      ...baseProj,
+      objects: [heroObj, { ...heroObj, screenBounds: { x: 0.1, y: 0.1, w: 0.1, h: 0.1 } }],
+    };
+    expect(
+      buildVerifiedPointEditEntityBinding({
+        hit: heroObj,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.48, y: 0.49 },
+        projection: dupProj,
+      }),
+    ).toBeNull();
+
+    // Exact-overlap depth-uncertain siblings at clicked point fail closed
+    const overlapProj: StageProjectionSnapshot = {
+      ...baseProj,
+      objects: [
+        heroObj,
+        {
+          ...heroObj,
+          objectId: "decoy-actor",
+          label: "替身",
+          screenBounds: { x: 0.45, y: 0.46, w: 0.30, h: 0.35 },
+          worldPos: { x: 1, y: 1, z: 2 },
+        },
+      ],
+    };
+    expect(
+      buildVerifiedPointEditEntityBinding({
+        hit: heroObj,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.48, y: 0.49 },
+        projection: overlapProj,
+      }),
+    ).toBeNull();
+
+    // Valid hit + proven epoch => direct_entity hint; unproven epoch or undeclared entity => pixel_reference hint
+    const validBinding = buildVerifiedPointEditEntityBinding({
+      hit: heroObj,
+      stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.48, y: 0.49 },
+      projection: baseProj,
+    });
+    expect(validBinding).not.toBeNull();
+    expect(hasDeclaredLivePointEditProps(heroObj)).toBe(true);
+    const docEntity = {
+      entityId: heroObj.objectId, sceneId: baseProj.sceneId, label: heroObj.label, kind: heroObj.kind,
+      editableProps: heroObj.editableProps!, props: {}, tuningKeys: [], assetSlotId: null,
+    };
+    expect(
+      describePointEditAttachmentHint({ verifiedEntityBinding: validBinding, hasProvenEpoch: true, docEntity }),
+    ).toMatchObject({
+      mode: "direct_entity",
+      chipLabel: "已点中「主角」· 可直接调整",
+      statusSummary: "已点中物体，可以直接调整",
+    });
+    expect(
+      describePointEditAttachmentHint({ verifiedEntityBinding: validBinding, hasProvenEpoch: false }),
+    ).toMatchObject({
+      mode: "pixel_reference",
+      chipLabel: "这是一张位置参考图",
+      statusSummary: "这是一张位置参考图",
+    });
+
+    // Bilingual normalization & dual-sided doc+stage live policy validation
+    const pointedDocEntity = {
+      entityId: "hero-actor",
+      sceneId: "arena-main",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      tuningKeys: ["moveSpeed"],
+      assetSlotId: null,
+      editableProps: heroObj.editableProps!,
+      props: { color: "#38bdf8", scale: 1 },
+    };
+    const camDocEntity = {
+      entityId: "main-camera",
+      sceneId: "arena-main",
+      label: "主镜头",
+      kind: "camera",
+      aliases: ["camera"],
+      tuningKeys: [],
+      assetSlotId: null,
+      editableProps: [
+        { key: "posZ", label: "镜头距离", group: "camera" as const, type: "number" as const, min: -200, max: 200, step: 0.2, applyPolicy: "live" as const },
+      ],
+      props: { posZ: 12 },
+    };
+
+    expect(
+      normalizePointEditPrompt({
+        text: "make the hero a bit bigger",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: true, intent: "entity", normalizedText: "make a little bigger" });
+
+    expect(
+      normalizePointEditPrompt({
+        text: "pull the camera back a bit",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: true, intent: "camera", normalizedText: "move the camera back" });
+
+    // Multi-camera ambiguity fails closed
+    expect(
+      normalizePointEditPrompt({
+        text: "把主镜头再拉远一点",
+        pointedEntity: pointedDocEntity,
+        entities: [pointedDocEntity, camDocEntity, { ...camDocEntity, entityId: "alt-camera", label: "副镜头" }],
+        cameraEntity: camDocEntity,
+      }),
+    ).toMatchObject({ eligible: false, reason: "ambiguous_multiple_cameras" });
+
+    // Doc vs Stage type/policy mismatch fails closed in validatePointEditResolutionScope
+    const mismatchedScope = validatePointEditResolutionScope({
+      resolution: {
+        kind: "edit_command",
+        usedRemoteModel: false,
+        command: {
+          operationId: "op-1",
+          projectSessionEpoch: 3,
+          expectedDocumentRevision: 2,
+          target: { kind: "material", entityId: "hero-actor" },
+          patch: { color: "#ef4444" },
+          applyPolicy: "live",
+          source: "chat",
+        },
+        summary: "ok",
+        matchedField: "hero-actor.color",
+        confidence: "exact",
+      },
+      intent: "entity",
+      expectedEntityId: "hero-actor",
+      documentView: {
+        schemaVersion: 1,
+        projectId: "proj-1",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        documentRevision: 2,
+        specs: [],
+        values: {},
+        entities: [pointedDocEntity],
+        assetSlots: [],
+      },
+      stageProjection: {
+        ...baseProj,
+        tick: 12,
+        objects: [
+          {
+            ...heroObj,
+            editableProps: [
+              { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "next_restart" },
+            ],
+          },
+        ],
+      },
+    });
+    expect(mismatchedScope).toEqual({ ok: false, reason: "field_not_live_in_doc_and_stage" });
+  });
+
+  it("enforces proven epoch at capture time, performs cold on-demand coalesced projection sync before first submit, and records local edit diagnostics", async () => {
+    const digest = "c".repeat(64);
+    const preview = makePreview({ revision: 1, artifactDigestHex: digest });
+    const heroStageObj: ProjectedStageObject = {
+      objectId: "hero-actor",
+      label: "主角",
+      kind: "player",
+      aliases: ["hero", "player"],
+      screenBounds: { x: 0.4, y: 0.4, w: 0.14, h: 0.14 },
+      worldPos: { x: 0, y: 0, z: 0 },
+      editableProps: [
+        { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+        { key: "scale", label: "大小", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, applyPolicy: "live" },
+      ],
+      props: { color: "#38bdf8", scale: 1 },
+    };
+    const stageProjection: StageProjectionSnapshot = makeProjection({
+      sceneId: "arena-main",
+      seed: 77,
+      phase: "playing",
+      tick: 14,
+      appliedRevision: 0,
+      viewport: {
+        cssWidth: 800,
+        cssHeight: 450,
+        dpr: 2,
+        contentRect: { x: 0, y: 0, width: 800, height: 450 },
+      },
+      objects: [heroStageObj],
+    });
+    const verifiedBinding = buildVerifiedPointEditEntityBinding({
+      hit: heroStageObj,
+      stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.47, y: 0.47 },
+      projection: stageProjection,
+    })!;
+
+    let persistedEntities: EditableDocumentView["entities"] = [];
+    let docRev = 0;
+    let syncEntityCalls = 0;
+    const makeHostSnap = (): CreatorSessionSnapshot => ({
+      projectId: "proj-1",
+      projectSessionId: preview.projectSessionId,
+      projectSessionEpoch: 5,
+      documentRevision: docRev,
+      activeRuntimeRevision: docRev,
+      lastStageAckRevision: docRev,
+      dirty: docRev > 1,
+      canUndo: docRev > 1,
+      canRedo: false,
+      undoCount: Math.max(0, docRev - 1),
+      redoCount: 0,
+      lastCheckpointId: null,
+      documentView: {
+        schemaVersion: 1,
+        projectId: "proj-1",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        documentRevision: docRev,
+        specs: [],
+        values: {},
+        entities: persistedEntities,
+        assetSlots: [],
+      },
+    });
+
+    const submitAgentTurn = vi.fn(async () => ({ workspaceConflict: true }));
+    const notes: Array<{ role: string; text: string }> = [];
+    const showToast = vi.fn();
+    const desktop = {
+      submitAgentTurn,
+      getCreatorSessionState: vi.fn(async (req: { syncEntities?: Array<Record<string, unknown>> }) => {
+        if (req.syncEntities) {
+          syncEntityCalls += 1;
+          persistedEntities = req.syncEntities.map((raw) => ({
+            entityId: String(raw.objectId ?? raw.entityId ?? ""),
+            sceneId: String(raw.sceneId ?? "arena-main"),
+            label: String(raw.label ?? raw.objectId ?? ""),
+            kind: String(raw.kind ?? "player"),
+            aliases: Array.isArray(raw.aliases) ? (raw.aliases as string[]) : undefined,
+            tuningKeys: Array.isArray(raw.tuningKeys) ? (raw.tuningKeys as string[]) : [],
+            assetSlotId: typeof raw.assetSlotId === "string" ? raw.assetSlotId : null,
+            editableProps: Array.isArray(raw.editableProps)
+              ? (raw.editableProps as EditableDocumentView["entities"][number]["editableProps"])
+              : [],
+            props: ((raw.props as Record<string, unknown> | undefined) ?? {}) as EditableDocumentView["entities"][number]["props"],
+          }));
+        }
+        return makeHostSnap();
+      }),
+      resolveDeclaredNaturalLanguageEdit: vi.fn(async (req: { text: string; selectedEntityId?: string }) => {
+        if (persistedEntities.length === 0 || req.selectedEntityId !== "hero-actor") {
+          return { kind: "not_declared", reason: "no_entity", suggestedPath: "coding_agent" } as NaturalLanguageEditResolution;
+        }
+        if (!/红|red/i.test(req.text)) {
+          return { kind: "not_declared", reason: "no_match", suggestedPath: "coding_agent" } as NaturalLanguageEditResolution;
+        }
+        return {
+          kind: "edit_command",
+          usedRemoteModel: false,
+          command: {
+            operationId: "op-cold-sync-1",
+            projectSessionEpoch: 5,
+            expectedDocumentRevision: docRev,
+            target: { kind: "material", entityId: "hero-actor" },
+            patch: { color: "#ef4444" },
+            applyPolicy: "live",
+            source: "chat",
+          },
+          summary: "主角颜色已改为 #ef4444",
+          matchedField: "hero-actor.color",
+          confidence: "exact",
+        } as NaturalLanguageEditResolution;
+      }),
+      dispatchEditCommand: vi.fn(async (req: { command: EditCommand }) => {
+        docRev += 1;
+        persistedEntities = persistedEntities.map((e) =>
+          e.entityId === "hero-actor" ? { ...e, props: { ...e.props, ...req.command.patch } } : e,
+        );
+        return {
+          snapshot: makeHostSnap(),
+          result: {
+            status: "accepted",
+            operationId: req.command.operationId,
+            normalizedPatch: req.command.patch,
+            documentRevision: docRev,
+            impactScope: "object_prop",
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+        } as DispatchEditCommandResponse;
+      }),
+      ackStageRevision: vi.fn(async () => ({ accepted: true, snapshot: makeHostSnap() })),
+    } as unknown as PressMakeDesktopBridge;
+
+    let runtimeFrame = stageProjection;
+    const stage = {
+      getCurrentPreview: () => preview,
+      getMountGeneration: () => 10,
+      getAbState: () => null,
+      getBridgeMode: () => "connected",
+      isCandidatePreview: () => false,
+      getLastProjection: () => stageProjection,
+      bridge: {
+        readPointEditFrame: vi.fn(async () => runtimeFrame),
+        getLastProjection: () => runtimeFrame,
+        pick: vi.fn(async () => runtimeFrame.objects[0]!),
+        onProjection: () => () => {},
+        patchObject: vi.fn(
+          async (
+            objectId: string,
+            patch: Record<string, EditPatchValue>,
+            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+          ) => {
+            runtimeFrame = { ...runtimeFrame, appliedRevision: meta.documentRevision,
+              objects: [{ ...heroStageObj, props: { ...heroStageObj.props, ...patch } }] };
+            return {
+            ok: true,
+            objectId,
+            appliedKeys: Object.keys(patch),
+            rejectedKeys: [],
+            props: patch,
+            appliedRevision: meta.documentRevision,
+            applyPolicy: meta.applyPolicy,
+            ack: {
+              ok: true,
+              operationId: meta.operationId,
+              appliedRevision: meta.documentRevision,
+              entityId: objectId,
+              appliedProps: patch,
+              applyPolicy: meta.applyPolicy,
+            },
+            };
+          },
+        ),
+      },
+    } as unknown as SingleStageController;
+
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", { createElement: () => new FakeElement() });
+    const elements = new Map<string, FakeElement>();
+    const dom = new Proxy({}, {
+      get(_target, key: string) {
+        if (!elements.has(key)) elements.set(key, new FakeElement());
+        return elements.get(key);
+      },
+    }) as Record<string, FakeElement>;
+
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      project: { projectId: "proj-1", name: "Demo", engineId: "phaser-2d", skeletonId: "blank" },
+      projectSessionId: preview.projectSessionId,
+      pointers: { previewRev: 1, casVersion: 1 },
+      revisions: [{ revision: 1, artifactDigestHex: digest }],
+    } as NonNullable<typeof state.project.snapshot>;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => state.project.snapshot,
+    });
+
+    const controller = createTurnController({
+      dom,
+      state,
+      desktop,
+      stage,
+      creatorSession,
+      shell: {
+        isAnyWriteRunning: () => false,
+        isSyncPendingSnapshot: () => false,
+        isCurrentWorkspaceRevision: () => true,
+        showToast,
+        updateStatusChrome: vi.fn(),
+      },
+      settings: { t: (key: string) => key, isAiReady: () => true },
+      skills: { closeSkillMentionPopover: vi.fn() },
+      assets: { renderAssetsPanel: vi.fn() },
+      tuning: { renderTuningPanel: vi.fn() },
+      preview: { hasUsableStageBox: () => true, captureStageFreezeUrl: vi.fn(async () => null), clearSelectionUi: vi.fn() },
+      stream: {
+        expandLiveTimeline: vi.fn(),
+        renderStream: vi.fn(),
+        addNote: (role: string, text: string) => notes.push({ role, text }),
+        getCurrentAiErrorContext: () => ({}),
+      },
+      liveGrowth: { hasMilestoneCandidate: () => false, beginTurn: vi.fn(), finishTurn: vi.fn() },
+    } as unknown as Parameters<typeof createTurnController>[0]);
+
+    try {
+      const samplePayload = {
+        captureStartedAtMs: performance.now(),
+        croppedPngDataUrl: VALID_PNG_DATA_URL,
+        sample: {
+          projectSessionId: preview.projectSessionId,
+          mountGeneration: 10,
+          artifactDigestHex: digest,
+          revision: 1,
+          coordSpace: "game-content" as const,
+          interactionKind: "point" as const,
+          viewportCss: { width: 800, height: 450, dpr: 2, pageZoom: 1 },
+          imagePx: { width: 1600, height: 900 },
+          normalizedRect: { x: 0.43, y: 0.43, w: 0.08, h: 0.08 },
+          normalizedPoint: { x: 0.47, y: 0.47 },
+          sceneId: "arena-main",
+          seed: 77,
+          snapshotTick: 14,
+          phase: "playing" as const,
+          appliedRevision: 0,
+          selectedObject: {
+            sceneId: "arena-main",
+            stableObjectId: "hero-actor",
+            label: "主角",
+            kind: "player",
+          },
+        },
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        verifiedEntityBinding: verifiedBinding,
+      };
+
+      // The epoch arrives after capture started but before the screenshot is attached.
+      await creatorSession.syncFromProject(state.project.snapshot);
+      expect(controller.attachPointEditSample(samplePayload)).toEqual({ ok: true });
+      expect((dom.composerInput as unknown as { placeholder: string }).placeholder).toContain("位置参考图");
+      // Submitting that old pre-epoch attachment still treats it as a pixel reference (never forges live binding)
+      dom.composerInput!.value = "改成红色";
+      await controller.handleComposerSubmit();
+      expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+      expect(desktop.dispatchEditCommand).not.toHaveBeenCalled();
+      expect(syncEntityCalls).toBe(0);
+      controller.resetComposerAttachments();
+
+      // 2. Capture AFTER epoch is proven, while Host doc STILL has 0 entities =>
+      // first submit triggers ONE cold on-demand sync, re-verifies frame, dispatches live EditCommand, 0 extra AI turns!
+      controller.resetLocalEditDiagnostics();
+      expect(controller.attachPointEditSample({ ...samplePayload, captureStartedAtMs: performance.now() })).toEqual({ ok: true });
+      expect((dom.composerInput as unknown as { placeholder: string }).placeholder).toContain("正在同步对象");
+      dom.composerInput!.value = "改成红色";
+      await controller.handleComposerSubmit();
+
+      expect(syncEntityCalls).toBe(1);
+      expect(submitAgentTurn).toHaveBeenCalledTimes(1);
+      expect(desktop.dispatchEditCommand).toHaveBeenCalledTimes(1);
+      expect(desktop.ackStageRevision).toHaveBeenCalledTimes(1);
+      expect(notes.some((n) => n.text.includes("舞台已更新"))).toBe(true);
+      expect(controller.getLocalEditDiagnostics()).toMatchObject({
+        confirmedLive: 1,
+        coldProjectionSyncCount: 1,
+        runtimeUndeclared: 0,
+        frameOrProjectInvalidated: 0,
+        ackMismatch: 0,
+      });
+
+      // 3. Unmatched sentence increments sentenceUnmatched and falls back cleanly to AI
+      const nextFrame: StageProjectionSnapshot = { ...runtimeFrame, appliedRevision: docRev, tick: 15 };
+      runtimeFrame = nextFrame;
+      (stage.bridge.readPointEditFrame as ReturnType<typeof vi.fn>).mockResolvedValue(nextFrame);
+      (stage.bridge.getLastProjection as ReturnType<typeof vi.fn>) = vi.fn(() => nextFrame);
+      const nextBinding = buildVerifiedPointEditEntityBinding({
+        hit: nextFrame.objects[0]!,
+        stableObjectRef: { sceneId: "arena-main", objectId: "hero-actor", label: "主角", kind: "player" },
+        projectSessionId: preview.projectSessionId,
+        preview,
+        mountGeneration: 10,
+        coordSpace: "game-content",
+        normalizedPoint: { x: 0.47, y: 0.47 },
+        projection: nextFrame,
+      })!;
+      expect(
+        controller.attachPointEditSample({
+          ...samplePayload,
+          captureStartedAtMs: performance.now(),
+          sample: { ...samplePayload.sample, snapshotTick: 15, appliedRevision: docRev },
+          verifiedEntityBinding: nextBinding,
+        }),
+      ).toEqual({ ok: true });
+      dom.composerInput!.value = "改成红色并且顺便加一个连击系统";
+      await controller.handleComposerSubmit();
+      expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+      expect(controller.getLocalEditDiagnostics().sentenceUnmatched).toBe(1);
     } finally {
       controller.disposePromptQueueAndRetry();
     }
