@@ -14,6 +14,7 @@ import {
   type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
+import { hasCompleteStageObjectList } from "./bridge-client.js";
 import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   appendComposerAttachment,
@@ -1117,6 +1118,10 @@ export function createTurnController(context: TurnControllerContext) {
     if (stage.getBridgeMode() !== "connected") {
       return { ok: false, reason: "舞台实时连接已断开，请重新加载舞台后再试。" };
     }
+    const latestProjection = stage.bridge?.getLastProjection?.();
+    if (stage.bridge?.hasIncompleteObjectList?.() || (latestProjection && !hasCompleteStageObjectList(latestProjection))) {
+      return { ok: false, reason: "舞台对象暂无法唯一确认，请重新点选。" };
+    }
     const cs = context.creatorSession;
     if (!cs || !cs.isSupported() || cs.getRecoveryState().degraded ||
         (check.requireLiveEdit !== false && !cs.canEditLive())) {
@@ -1157,6 +1162,7 @@ export function createTurnController(context: TurnControllerContext) {
     observedProjection: StageProjectionSnapshot | null | undefined,
   ): boolean {
     const latest = stage.bridge.getLastProjection?.();
+    if (stage.bridge.hasIncompleteObjectList?.()) return false;
     // An unchanged cached broadcast precedes the frame read. Any new broadcast
     // must preserve the frame, allowing only forward ticks and the omitted canvas rect.
     return latest === observedProjection || matchesStablePointEditProjection(latest, frame, { broadcast: true });
@@ -1381,6 +1387,10 @@ export function createTurnController(context: TurnControllerContext) {
       localEditDiagnostics.frameOrProjectInvalidated += 1;
       return { handled: true, kind: "not_declared", rejected: true, rejectReason: "舞台画面或项目已变化，请重试。" };
     }
+    if (stage.bridge?.hasIncompleteObjectList?.() || (liveFrame && !hasCompleteStageObjectList(liveFrame))) {
+      localEditDiagnostics.frameOrProjectInvalidated += 1;
+      return { handled: true, kind: "not_declared", rejected: true, rejectReason: "舞台对象暂无法唯一确认，已保留输入，请重试。" };
+    }
 
     if (liveFrame) {
       await ensureProjectionSyncedOnDemand(liveFrame, {
@@ -1396,6 +1406,7 @@ export function createTurnController(context: TurnControllerContext) {
     const origin = creatorSession.getSnapshot()!;
     const signature = liveFrame ? buildStageProjectionDeclarationSignature(liveFrame) : null;
     const isFrameCurrent = (latest: StageProjectionSnapshot | null | undefined) => !latest || !liveFrame || (
+      hasCompleteStageObjectList(latest) &&
       latest.sceneId === liveFrame.sceneId && latest.seed === liveFrame.seed && latest.phase === liveFrame.phase &&
       latest.appliedRevision === liveFrame.appliedRevision && buildStageProjectionDeclarationSignature(latest) === signature
     );
@@ -1418,16 +1429,17 @@ export function createTurnController(context: TurnControllerContext) {
       beforeDispatch: async () => {
         const observed = stage.bridge?.getLastProjection?.();
         const currentFrame = await stage.bridge?.readPointEditFrame?.() ?? observed;
-        if (!isCurrent() || !isFrameCurrent(currentFrame)) {
+        if (!isCurrent() || stage.bridge?.hasIncompleteObjectList?.() || !isFrameCurrent(currentFrame)) {
           return { ok: false, reason: "舞台画面或项目已变化，请重试。" };
         }
         return {
           ok: true,
           recheck: () => {
             const latest = stage.bridge?.getLastProjection?.();
-            const stillSameFrame = latest === observed || (latest?.appliedRevision !== undefined &&
-              currentFrame?.appliedRevision !== undefined && latest.appliedRevision < currentFrame.appliedRevision) ||
-              isFrameCurrent(latest);
+            const stillSameFrame = !stage.bridge?.hasIncompleteObjectList?.() && (!latest || hasCompleteStageObjectList(latest)) && (
+              latest === observed || (latest?.appliedRevision !== undefined && currentFrame?.appliedRevision !== undefined &&
+                latest.appliedRevision < currentFrame.appliedRevision) || isFrameCurrent(latest)
+            );
             return isCurrent() && stillSameFrame
               ? { ok: true }
               : { ok: false, reason: "舞台画面或项目已变化，请重试。" };

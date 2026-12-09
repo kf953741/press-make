@@ -14,6 +14,7 @@ import type {
   NaturalLanguageEditResolution,
   StagePatchAck,
 } from "@pressmake/protocol";
+import { hasCompleteStageObjectList } from "../bridge-client.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type {
   PressMakeDesktopBridge,
@@ -599,7 +600,7 @@ export class CreatorSessionClient {
       return this.snapshot;
     }
     const annotated = getAnnotatedProjectionEntities(projection);
-    if (annotated.length === 0 || new Set(projection.objects.map((object) => object.objectId.trim())).size !== projection.objects.length) {
+    if (annotated.length === 0 || !hasCompleteStageObjectList(projection)) {
       return this.snapshot;
     }
     const mountGeneration = options?.expectedMountGeneration ?? this.opts.stage.getMountGeneration?.();
@@ -623,6 +624,7 @@ export class CreatorSessionClient {
           this.opts.canEdit?.() !== false &&
           !this.opts.stage.isCandidatePreview?.() &&
           !this.opts.stage.getAbState?.()?.active &&
+        !this.opts.stage.bridge?.hasIncompleteObjectList?.() &&
           !this.getRecoveryState().degraded &&
           mountGeneration === this.opts.stage.getMountGeneration?.() &&
           preview?.artifactDigestHex === this.opts.stage.getCurrentPreview?.()?.artifactDigestHex &&
@@ -651,7 +653,7 @@ export class CreatorSessionClient {
       if (this.pendingProjectionSync?.promise !== tracked || !checkStillOwned(epoch)) return this.snapshot;
       const latest = this.opts.stage.bridge?.getLastProjection?.();
       if (latest && latest !== projection && latest.tick >= projection.tick &&
-          buildStageProjectionDeclarationSignature(latest) !== sig) return this.snapshot;
+          (!hasCompleteStageObjectList(latest) || buildStageProjectionDeclarationSignature(latest) !== sig)) return this.snapshot;
       const before = this.snapshot!;
       const fallbackSceneId = projection.sceneId || "main";
       if (scopeKey === this.lastSyncedScopeKey || documentAlreadyMatchesProjection(before, annotated, fallbackSceneId)) {
@@ -816,7 +818,7 @@ export class CreatorSessionClient {
       // The SDK's ACK echoes the requested patch. Verify the stage's own projected
       // state, which also catches setters returning success without changing it.
       const matches = runtimeFrame?.objects.filter((object) => object.objectId === expectedEntityId);
-      if (runtimeFrame?.appliedRevision !== meta.documentRevision ||
+      if (!runtimeFrame || !hasCompleteStageObjectList(runtimeFrame) || runtimeFrame.appliedRevision !== meta.documentRevision ||
           matches?.length !== 1 || !hasProjectedPatchValues(matches[0]!, normalizedPatch)) {
         return { stageAck: null, confirmed: false, reason: "STAGE_VALUE_MISMATCH" };
       }

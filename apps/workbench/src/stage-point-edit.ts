@@ -6,7 +6,11 @@ import {
   type NaturalLanguageEditResolution,
   type StableObjectRef,
 } from "@pressmake/protocol";
-import type { PointEditFrameIdentity } from "./bridge-client.js";
+import {
+  hasCompleteStageObjectList,
+  type BridgeProjectedStageObject,
+  type PointEditFrameIdentity,
+} from "./bridge-client.js";
 import { canonicalizeEditablePropSpec } from "./session/creator-session-client.js";
 import {
   computeScaledDimensions,
@@ -570,18 +574,18 @@ export function buildVerifiedSelectedObject(
 }
 
 export function isCrossVerifiedPointEditHit(
-  hit: ProjectedStageObject | null | undefined,
-  frozen: ProjectedStageObject | null | undefined,
+  hit: BridgeProjectedStageObject | null | undefined,
+  frozen: BridgeProjectedStageObject | null | undefined,
   expectedSceneId: string | undefined,
   point: { readonly x: number; readonly y: number },
-): hit is ProjectedStageObject {
+): hit is BridgeProjectedStageObject {
   if (!hit || !frozen || !expectedSceneId) return false;
   if (hit.objectId !== frozen.objectId) return false;
   if (hit.sceneId !== undefined && hit.sceneId !== expectedSceneId) return false;
   if (frozen.sceneId !== undefined && frozen.sceneId !== expectedSceneId) return false;
   if (frozen.kind !== hit.kind || frozen.label !== hit.label) return false;
   if (frozen.assetSlotId !== hit.assetSlotId) return false;
-  if (hit.visible === false || frozen.visible === false) return false;
+  if (hit.visible === false || frozen.visible === false || hit.pickable === false || frozen.pickable === false) return false;
   if (JSON.stringify(canonicalStableProjectedObject(hit, expectedSceneId)) !==
       JSON.stringify(canonicalStableProjectedObject(frozen, expectedSceneId))) return false;
   const bounds = frozen.screenBounds;
@@ -592,7 +596,7 @@ export function isCrossVerifiedPointEditHit(
     point.x >= bounds.x && point.x <= bounds.x + bounds.w && point.y >= bounds.y && point.y <= bounds.y + bounds.h);
 }
 
-function canonicalStableProjectedObject(obj: ProjectedStageObject, fallbackSceneId: string) {
+function canonicalStableProjectedObject(obj: BridgeProjectedStageObject, fallbackSceneId: string) {
   const visibleKeys = new Set(obj.kind === "camera" ? Object.keys(obj.props ?? {}) :
     (obj.editableProps ?? []).filter((spec) => spec.group === "transform" || spec.group === "material" ||
       spec.key === "scale" || POINT_EDIT_MATERIAL_KEY_RE.test(spec.key)).map((spec) => spec.key));
@@ -611,6 +615,9 @@ function canonicalStableProjectedObject(obj: ProjectedStageObject, fallbackScene
     label: obj.label,
     kind: obj.kind,
     visible: obj.visible ?? true,
+    pickable: obj.pickable ?? true,
+    zIndex: obj.zIndex ?? null,
+    depth: obj.depth ?? null,
     assetSlotId: obj.assetSlotId ?? null,
     screenBounds: obj.screenBounds
       ? [obj.screenBounds.x, obj.screenBounds.y, obj.screenBounds.w, obj.screenBounds.h]
@@ -628,30 +635,23 @@ function canonicalStableProjectedObject(obj: ProjectedStageObject, fallbackScene
 }
 
 function hasAmbiguousOcclusionAtPoint(
-  objects: readonly ProjectedStageObject[],
-  frozen: ProjectedStageObject,
+  objects: readonly BridgeProjectedStageObject[],
+  frozen: BridgeProjectedStageObject,
   point: { readonly x: number; readonly y: number },
 ): boolean {
-  const ancestorIds = new Set<string>();
-  const byId = new Map(objects.map((o) => [o.objectId, o]));
-  for (let cur = frozen.parentId; cur && !ancestorIds.has(cur); cur = byId.get(cur)?.parentId) {
-    ancestorIds.add(cur);
-  }
   for (const other of objects) {
     if (other.objectId === frozen.objectId) continue;
     if (other.visible === false || other.kind === "scene" || other.kind === "camera") continue;
-    if (ancestorIds.has(other.objectId)) continue;
     const b = other.screenBounds;
     if (!b) continue;
     if (point.x < b.x || point.x > b.x + b.w || point.y < b.y || point.y > b.y + b.h) continue;
     const target = frozen.screenBounds!;
     const surroundsTarget = b.x < target.x && b.y < target.y &&
       b.x + b.w > target.x + target.w && b.y + b.h > target.y + target.h;
-    // The exact stage pick resolves layering over a surrounding 3D backdrop,
-    // such as the Clockwork case behind its separately projected gears.
-    const separateOrigin = frozen.worldPos?.z !== undefined && other.worldPos?.z !== undefined &&
-      (frozen.worldPos.x !== other.worldPos.x || frozen.worldPos.y !== other.worldPos.y || frozen.worldPos.z !== other.worldPos.z);
-    if (!surroundsTarget || !separateOrigin) return true;
+    // A surrounding backdrop such as the Clockwork case needs an explicit
+    // lower render layer. Parents and different world positions can occlude.
+    if (!surroundsTarget || frozen.zIndex === undefined || other.zIndex === undefined ||
+        frozen.zIndex <= other.zIndex) return true;
   }
   return false;
 }
@@ -667,7 +667,7 @@ export function matchesStablePointEditProjection(
   expected: StageProjectionSnapshot,
   options?: { readonly broadcast?: boolean },
 ): boolean {
-  if (!projection) return false;
+  if (!projection || !hasCompleteStageObjectList(projection) || !hasCompleteStageObjectList(expected)) return false;
   if (
     projection.sceneId !== expected.sceneId ||
     projection.seed !== expected.seed ||
@@ -696,13 +696,7 @@ export function matchesStablePointEditProjection(
     return false;
   }
   if (projection.objects.length !== expected.objects.length) return false;
-  const seenIds = new Set<string>();
-  for (const obj of projection.objects) {
-    if (seenIds.has(obj.objectId)) return false;
-    seenIds.add(obj.objectId);
-  }
   const expectedById = new Map(expected.objects.map((o) => [o.objectId, o]));
-  if (expectedById.size !== expected.objects.length) return false;
   for (const actualObj of projection.objects) {
     const expectedObj = expectedById.get(actualObj.objectId);
     if (!expectedObj) return false;
@@ -730,7 +724,7 @@ export function buildVerifiedPointEditEntityBinding(params: {
   if (coordSpace !== "game-content" || !normalizedPoint || !projection) return null;
   if (preview.projectSessionId !== projectSessionId || !preview.artifactDigestHex) return null;
   if (stableObjectRef.sceneId !== projection.sceneId || !stableObjectRef.objectId.trim()) return null;
-  if (new Set(projection.objects.map((object) => object.objectId.trim())).size !== projection.objects.length) return null;
+  if (!hasCompleteStageObjectList(projection)) return null;
   const matchingFrozen = projection.objects.filter((object) => object.objectId === stableObjectRef.objectId);
   if (matchingFrozen.length !== 1) return null;
   const frozen = matchingFrozen[0]!;
@@ -1203,7 +1197,7 @@ export function validatePointEditResolutionScope(input: {
   const target = command.target;
   const matchingDocEntities = documentView.entities.filter((e) => e.entityId === expectedEntityId);
   const matchingStageEntities = stageProjection.objects.filter((o) => o.objectId === expectedEntityId);
-  if (matchingDocEntities.length !== 1 || matchingStageEntities.length !== 1) {
+  if (matchingDocEntities.length !== 1 || matchingStageEntities.length !== 1 || !hasCompleteStageObjectList(stageProjection)) {
     return { ok: false, reason: "entity_missing_or_ambiguous_in_doc_or_stage" };
   }
   const docEntity = matchingDocEntities[0]!;
@@ -1516,6 +1510,7 @@ export function createStagePointEditController(
         return false;
       }
       deps.stageFrameBox.classList.remove("point-edit-capturing");
+      const objectListIncomplete = (before && !hasCompleteStageObjectList(before)) || (after && !hasCompleteStageObjectList(after));
       const projection = before && after && matchesStablePointEditProjection(after, before) ? after : null;
       if (!capture.dataUrl || !capture.boundsCss) throw new Error("无法截取当前游戏画面");
       const bounds = capture.boundsCss;
@@ -1540,7 +1535,7 @@ export function createStagePointEditController(
 
       session = {
         ...expected, projection, captureRect, contentRect, coordSpace, imagePx, baseImage,
-        projectionChangedDuringCapture: Boolean(before && after && !projection),
+        projectionChangedDuringCapture: Boolean(before && after && !projection && !objectListIncomplete),
         overlayRect, iframeRect, devicePixelRatio, visibleContentRect: captureRect,
         viewportCss: {
           width: contentRect.width,
@@ -1564,7 +1559,9 @@ export function createStagePointEditController(
       );
       deps.hintText.textContent = hasEditableTargets
         ? "单击想调整的物体，或拖框附上位置参考图 · Esc 取消"
-        : "当前画面未声明可点改物体：单击或拖框将作为位置参考图 · Esc 取消";
+        : objectListIncomplete
+          ? "当前画面无法确认点选目标：单击或拖框将作为位置参考图 · Esc 取消"
+          : "当前画面未声明可点改物体：单击或拖框将作为位置参考图 · Esc 取消";
       return true;
     } catch {
       if (seq === sessionSeq) cancel({ toastMessage: "未能截取当前游戏画面，请重试。" });

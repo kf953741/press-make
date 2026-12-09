@@ -105,7 +105,29 @@ function isNormalizedCoordinate(value: number): boolean {
 
 const GAME_PHASES = new Set(["menu", "playing", "upgrade", "cleared", "failed"]);
 
-export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | null {
+export interface BridgeProjectedStageObject extends ProjectedStageObject {
+  readonly zIndex?: number;
+  readonly depth?: number;
+  readonly pickable?: boolean;
+}
+
+export interface BridgeStageProjectionSnapshot extends StageProjectionSnapshot {
+  readonly objectListIncomplete?: true;
+  objects: BridgeProjectedStageObject[];
+}
+
+export function hasCompleteStageObjectList(projection: BridgeStageProjectionSnapshot): boolean {
+  if (projection.objectListIncomplete) return false;
+  const seen = new Set<string>();
+  for (const object of projection.objects) {
+    const id = object.objectId.trim();
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
+export function parseProjectedStageObject(raw: unknown): BridgeProjectedStageObject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   const objectId = parseStageObjectId(o.objectId);
@@ -145,11 +167,14 @@ export function parseProjectedStageObject(raw: unknown): ProjectedStageObject | 
     label: o.label.slice(0, MAX_INSPECT_LABEL_LENGTH),
     kind: o.kind.slice(0, MAX_INSPECT_KIND_LENGTH),
     ...(screenBounds ? { screenBounds } : {}),
+    ...(typeof o.zIndex === "number" && Number.isFinite(o.zIndex) ? { zIndex: o.zIndex } : {}),
+    ...(typeof o.depth === "number" && Number.isFinite(o.depth) ? { depth: o.depth } : {}),
+    ...(typeof o.pickable === "boolean" ? { pickable: o.pickable } : {}),
     ...parseExtendedProjectedFields(o),
   };
 }
 
-export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnapshot | null {
+export function parseStageProjectionSnapshot(raw: unknown): BridgeStageProjectionSnapshot | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const m = raw as Record<string, unknown>;
   if (
@@ -189,14 +214,20 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
   ) {
     return null;
   }
-  const objects: ProjectedStageObject[] = [];
+  const objects: BridgeProjectedStageObject[] = [];
   const seen = new Set<string>();
+  let objectListIncomplete = m.objects.length > MAX_INSPECT_OBJECTS;
   for (const item of m.objects.slice(0, MAX_INSPECT_OBJECTS)) {
     const parsed = parseProjectedStageObject(item);
-    if (parsed && !seen.has(parsed.objectId)) {
-      seen.add(parsed.objectId);
-      objects.push(parsed);
+    const id = parsed?.objectId.trim();
+    if (!parsed || !id || seen.has(id)) {
+      // Keep the bounded inspector view usable and tell edit consumers that
+      // omitted rows can hide a conflicting identity or an occluding object.
+      objectListIncomplete = true;
+      continue;
     }
+    seen.add(id);
+    objects.push(parsed);
   }
   const appliedRevision =
     typeof m.appliedRevision === "number" &&
@@ -225,6 +256,7 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     ...(appliedRevision !== undefined ? { appliedRevision } : {}),
     viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr, ...(contentRect ? { contentRect } : {}) },
     objects,
+    ...(objectListIncomplete ? { objectListIncomplete: true } : {}),
     ...(perf ? { perf } : {}),
   };
 }
@@ -377,7 +409,8 @@ export function matchesPointEditFrame(left: Partial<PointEditFrameIdentity> | nu
 export class PreviewBridgeClient {
   private port: MessagePort | null = null;
   private mode: BridgeMode = "disconnected";
-  private lastProjection: StageProjectionSnapshot | null = null;
+  private lastProjection: BridgeStageProjectionSnapshot | null = null;
+  private objectListIncomplete = false;
   private supportsPointEditFrame = false;
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
@@ -391,8 +424,12 @@ export class PreviewBridgeClient {
     return this.mode;
   }
 
-  getLastProjection(): StageProjectionSnapshot | null {
+  getLastProjection(): BridgeStageProjectionSnapshot | null {
     return this.lastProjection;
+  }
+
+  hasIncompleteObjectList(): boolean {
+    return this.objectListIncomplete;
   }
 
   onProjection(listener: (snap: StageProjectionSnapshot) => void): () => void {
@@ -557,6 +594,7 @@ export class PreviewBridgeClient {
 
     if (msg.type === "pm:bridge:projection") {
       const snap = parseStageProjectionSnapshot(msg);
+      this.objectListIncomplete = !snap || snap.objectListIncomplete === true;
       if (!snap) return;
       this.lastProjection = snap;
       for (const listener of this.onProjectionListeners) {
@@ -660,7 +698,7 @@ export class PreviewBridgeClient {
     ack: StagePatchAck;
     error?: string;
   } | null> {
-    if (!objectId.trim() || !patch || typeof patch !== "object" || Array.isArray(patch)) return null;
+    if (this.objectListIncomplete || !objectId.trim() || !patch || typeof patch !== "object" || Array.isArray(patch)) return null;
     const res = await this.callPort({
       type: "pm:bridge:patch_object",
       objectId,
@@ -669,7 +707,7 @@ export class PreviewBridgeClient {
       ...(opts?.operationId ? { operationId: opts.operationId } : {}),
       ...(opts?.applyPolicy ? { applyPolicy: opts.applyPolicy } : {}),
     });
-    if (!res || res.type !== "pm:bridge:object_patched" || typeof res.ok !== "boolean") return null;
+    if (this.objectListIncomplete || !res || res.type !== "pm:bridge:object_patched" || typeof res.ok !== "boolean") return null;
     const appliedKeys = Array.isArray(res.appliedKeys)
       ? res.appliedKeys.filter((k): k is string => typeof k === "string")
       : [];
@@ -715,9 +753,9 @@ export class PreviewBridgeClient {
     };
   }
 
-  async pick(normX: number, normY: number, expectedFrame?: PointEditFrameIdentity): Promise<ProjectedStageObject | null> {
+  async pick(normX: number, normY: number, expectedFrame?: PointEditFrameIdentity): Promise<BridgeProjectedStageObject | null> {
     if (!isNormalizedCoordinate(normX) || !isNormalizedCoordinate(normY)) return null;
-    if (expectedFrame && !this.supportsPointEditFrame) return null;
+    if (expectedFrame && (!this.supportsPointEditFrame || this.objectListIncomplete)) return null;
     const res = await this.callPort({
       type: "pm:bridge:pick", normX, normY,
       ...(expectedFrame ? { expectedFrame } : {}),
@@ -736,10 +774,14 @@ export class PreviewBridgeClient {
     return parseProjectedStageObject(res.object);
   }
 
-  async readPointEditFrame(): Promise<StageProjectionSnapshot | null> {
+  async readPointEditFrame(): Promise<BridgeStageProjectionSnapshot | null> {
     if (!this.supportsPointEditFrame) return null;
+    const generation = this.connectSeq;
     const result = await this.callPort({ type: "pm:bridge:point_edit_frame" }, 250);
-    return result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
+    if (generation !== this.connectSeq) return null;
+    const snap = result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
+    this.objectListIncomplete = !snap || snap.objectListIncomplete === true;
+    return snap;
   }
 
   async select(objectId: string | null): Promise<string | null> {
@@ -817,6 +859,7 @@ export class PreviewBridgeClient {
       this.port = null;
     }
     this.lastProjection = null;
+    this.objectListIncomplete = false;
     this.tuningSpecs = undefined;
   }
 }

@@ -237,6 +237,7 @@ interface ComposerTiming {
 type StageFaultMode =
   | null
   | "duplicate_id"
+  | "layer_changed"
   | "exact_overlap"
   | "policy_next_restart";
 
@@ -860,7 +861,10 @@ async function createWorkbenchHostHarness(
           if (!objs || objs.length === 0) return proj;
           const hero = objs.find((o) => o.kind === "player" || o.kind === "hero") ?? objs[0]!;
           if (faultMode === "duplicate_id") {
-            return { ...proj, objects: [{ ...hero, screenBounds: { x: 0.05, y: 0.05, w: 0.08, h: 0.08 } }, ...objs] };
+            return { ...proj, objects: [...objs, { ...hero, zIndex: Number(hero.zIndex ?? 0) + 10 }] };
+          }
+          if (faultMode === "layer_changed") {
+            return { ...proj, objects: objs.map((o) => o === hero ? { ...hero, zIndex: Number(hero.zIndex ?? 0) + 1 } : o) };
           }
           if (faultMode === "exact_overlap") {
             return {
@@ -1928,10 +1932,10 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       expect(afterCommitSession.postCommitHandoff).not.toBeNull();
       expect(["replayed", "archived_conflict"]).toContain(afterCommitSession.postCommitHandoff?.status);
 
-      // Re-mount rev 2 preview in Workbench for the 26 negative / race cases
+      // Re-mount rev 2 preview in Workbench for the negative and race cases.
       await harness.mountActiveProjectPreview();
 
-      // === 26 NEGATIVE / RACE CASES (0 bad writes, 0 false success notes!) ===
+      // Negative and race cases must produce zero bad writes and false confirmations.
       let negativeTotal = 0;
       let negativeBadWrites = 0;
       let negativeFalseSuccess = 0;
@@ -2049,27 +2053,45 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       recordNeg("same_key_policy_downgrade", await harness.submitComposerExpectNoLocalWrite("改成红色"));
       await harness.setStageFault(null);
 
-      // 23. Ambiguous duplicate objectId in projection -> rejected, 0 writes
+      // An identical projected sibling with a different layer makes the ID ambiguous.
       await harness.pointClickEntity(params.heroEntityId);
       await harness.setStageFault("duplicate_id");
-      recordNeg("duplicate_object_id", await harness.submitComposerExpectNoLocalWrite("改成红色"));
+      const duplicatePoint = await harness.submitComposerExpectNoLocalWrite("改成红色");
+      expect(duplicatePoint.composerValueAfter).toBe("改成红色");
+      recordNeg("duplicate_object_id", duplicatePoint);
+      const duplicatePlain = await harness.submitComposerExpectNoLocalWrite("让主角跑快一点");
+      expect(duplicatePlain.composerValueAfter).toBe("让主角跑快一点");
+      recordNeg("duplicate_object_id_plain", duplicatePlain);
+      const duplicateClick = await harness.pointClickEntity(params.heroEntityId);
+      expect(duplicateClick.mode).toBe("pixel_reference");
+      const duplicateFallback = await harness.submitComposerExpectNoLocalWrite("改成红色", { expectAgentFallback: true });
+      expect(duplicateFallback.newAgentCalls).toBe(1);
+      recordNeg("duplicate_object_id_pixel_reference", duplicateFallback);
       await harness.setStageFault(null);
 
-      // 24. Exact-overlap depth-uncertain sibling at clicked point -> rejected, 0 writes
+      // Layer drift invalidates an attachment even when coordinates and declarations are unchanged.
+      await harness.pointClickEntity(params.heroEntityId);
+      await harness.setStageFault("layer_changed");
+      const layerDrift = await harness.submitComposerExpectNoLocalWrite("改成红色");
+      expect(layerDrift.composerValueAfter).toBe("改成红色");
+      recordNeg("layer_changed_without_bounds_drift", layerDrift);
+      await harness.setStageFault(null);
+
+      // Exact-overlap depth-uncertain sibling at the clicked point stays a pixel reference.
       await harness.setStageFault("exact_overlap");
       const overlapClick = await harness.pointClickEntity(params.heroEntityId);
       expect(overlapClick.mode).toBe("pixel_reference");
       recordNeg("exact_overlap_occlusion", await harness.submitComposerExpectNoLocalWrite("改成蓝色"));
       await harness.setStageFault(null);
 
-      // 25. Restart / tick regression between click & submit -> rejected, 0 writes
+      // Restart or tick regression between click and submit.
       await harness.pointClickEntity(params.heroEntityId);
       await harness.getStageFrame().evaluate(() => {
         (window as unknown as { __PRESSMAKE__?: { reset?: () => void } }).__PRESSMAKE__?.reset?.();
       });
       recordNeg("restart_tick_regression", await harness.submitComposerExpectNoLocalWrite("改成金色"));
 
-      // 26. Wrong Host ACK (ACK_COMMAND_MISMATCH) -> 0 false "舞台已更新" success notes, ackMismatch incremented!
+      // A mismatched Host ACK increments the diagnostic and cannot show a live success.
       const diagBeforeAckFault = await harness.getDiagnostics();
       const notesBeforeAckFault = await harness.page.evaluate(() => {
         const text = document.querySelector("#chat-scroll")?.textContent ?? "";
@@ -2141,7 +2163,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     }
   }
 
-  it("Phaser 2D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 26 negative/race cases", async () => {
+  it("Phaser 2D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
     const report = await runOriginalEngineAcceptance({
       engine: "phaser-2d",
       heroEntityId: "hero-actor",
@@ -2153,7 +2175,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     expect(report.warmHits).toBe(report.warmTotal);
   }, 120_000);
 
-  it("Three 3D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 26 negative/race cases", async () => {
+  it("Three 3D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
     const report = await runOriginalEngineAcceptance({
       engine: "three-3d",
       heroEntityId: "hero-focus",

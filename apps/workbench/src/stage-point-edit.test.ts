@@ -2163,6 +2163,35 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
     expect(matchesStablePointEditProjection(nextTickSameLayout, baseProj)).toBe(true);
     expect(matchesStablePointEditProjection({ ...nextTickSameLayout, viewport: { ...baseViewport, dpr: 1 } }, baseProj)).toBe(false);
 
+    const front = { ...heroObj, parentId: "backdrop", zIndex: 10, depth: 4, pickable: true };
+    const backdrop = {
+      ...heroObj, objectId: "backdrop", zIndex: 1, pickable: false,
+      screenBounds: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+    };
+    const layered = { ...baseProj, objects: [front, backdrop] };
+    const bindLayeredPoint = (projection: StageProjectionSnapshot) => buildVerifiedPointEditEntityBinding({
+      hit: front,
+      stableObjectRef: { sceneId: baseProj.sceneId, objectId: front.objectId, label: front.label, kind: front.kind },
+      projectSessionId: preview.projectSessionId,
+      preview,
+      mountGeneration: 10,
+      coordSpace: "game-content",
+      normalizedPoint: { x: 0.48, y: 0.49 },
+      projection,
+    });
+    expect(bindLayeredPoint(layered)?.entityId).toBe(front.objectId);
+    const unknownBackdrop = { ...layered, objects: [front, { ...backdrop, zIndex: undefined }] };
+    expect(bindLayeredPoint(unknownBackdrop)).toBeNull();
+    const occludingParent = { ...layered, objects: [front, { ...backdrop, zIndex: 11 }] };
+    expect(bindLayeredPoint(occludingParent)).toBeNull();
+    const incomplete = { ...layered, objectListIncomplete: true as const };
+    expect(bindLayeredPoint(incomplete)).toBeNull();
+    expect(matchesStablePointEditProjection(incomplete, layered)).toBe(false);
+    for (const changed of [{ ...front, zIndex: 11 }, { ...front, depth: 3 }, { ...front, pickable: false }]) {
+      expect(matchesStablePointEditProjection({ ...layered, objects: [changed, backdrop] }, layered)).toBe(false);
+      expect(isCrossVerifiedPointEditHit(changed, front, baseProj.sceneId, { x: 0.48, y: 0.49 })).toBe(false);
+    }
+
     // Moved layout or changed declared prop value or declaration schema invalidates frame stability
     expect(
       matchesStablePointEditProjection({
