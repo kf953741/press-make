@@ -787,4 +787,52 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       },
     });
   });
+
+  it("attaches bounded schema hints from @pressmake/protocol on invalid design-constraints.json and src/assets.manifest.json without echoing caller values", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "schema-hints-3d");
+    await engine.scaffold(ws, "blank", "Schema Hints 3D");
+
+    const secretMarker = "SECRET_USER_VALUE_DO_NOT_ECHO_999";
+    await writeFile(
+      path.join(ws, "design-constraints.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        gameTitle: "Schema Hints 3D",
+        engineId: "three-3d",
+        coreFantasy: "Test schema hints",
+        coreLoop: "Loop",
+        keyChoices: ["Choice"],
+        lockedRules: [],
+        experienceProbe: {
+          action: "Boost",
+          expected: "Boost activates",
+          metric: { name: "boostActive", value: secretMarker },
+          desktop: [{ type: "key", code: "Space", holdMs: 200, until: { condition: { operator: "eq", metric: "boostActive", value: true }, timeoutMs: 500 } }],
+          mobile: [{ type: "tap", at: { target: "boost" }, holdMs: 120 }],
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(ws, "src", "assets.manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        slots: [{ slotId: "car", kind: "sfx", label: secretMarker, adoptedHash: "not-a-hash", adoptedPath: "assets/car.glb" }],
+      }),
+      "utf8",
+    );
+
+    const validation = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validation.ok).toBe(false);
+    const designIssues = validation.issues.filter((i) => i.file === "design-constraints.json" && i.code === "SCHEMA_INVALID");
+    expect(designIssues.length).toBeGreaterThan(0);
+    expect(designIssues.some((i) => i.message.includes("metric.equals") && i.message.includes("until.condition.value"))).toBe(true);
+    expect(designIssues.every((i) => !i.message.includes(secretMarker))).toBe(true);
+
+    const manifestIssues = validation.issues.filter((i) => i.file === "src/assets.manifest.json" && i.code === "SCHEMA_INVALID");
+    expect(manifestIssues.length).toBeGreaterThan(0);
+    expect(manifestIssues.some((i) => i.message.includes('"schemaVersion":1') || i.message.includes("adoptedHash"))).toBe(true);
+    expect(manifestIssues.every((i) => !i.message.includes(secretMarker))).toBe(true);
+  });
 });

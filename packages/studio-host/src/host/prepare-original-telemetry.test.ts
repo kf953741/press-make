@@ -10,6 +10,10 @@ import {
 } from "@pressmake/protocol";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { StudioHost } from "../host.js";
+import {
+  clearFirstPlayableTimelineHistoryForTest,
+  getFirstPlayableTimelineByTurnToken,
+} from "./turn-helpers/agent-turn.js";
 import { PrepareOriginalTelemetryStore, telemetryCorrelationId } from "./prepare-original-telemetry.js";
 
 const tempDirs: string[] = [];
@@ -571,5 +575,125 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
     expect(concRuns).toHaveLength(2);
     expect(new Set(concRuns.map((r) => r.operationId)).size).toBe(2);
     expect(new Set(concRuns.map((r) => r.requestId))).toEqual(new Set(["conc-1", "conc-2"].map(telemetryCorrelationId)));
+  });
+
+  it("wires real measured Clock 1 (prepare-original) alongside Clock 2 on first turn and never fabricates zero prep time when absent", async () => {
+    clearFirstPlayableTimelineHistoryForTest();
+    const tmpRoot = await makeTempDir("pm-prep-clock1-clock2-");
+    const telemetryDir = path.join(tmpRoot, "telemetry");
+    const preparedProjDir = path.join(tmpRoot, "prepared-proj");
+    const directProjDir = path.join(tmpRoot, "direct-proj");
+
+    const host = new StudioHost({
+      playtest: makeStubPlaytest(),
+      prepareTelemetryDir: telemetryDir,
+      codingSessionFactory: (): CodingSession => ({
+        adapterKind: "mock",
+        async run(req) {
+          if (req.workspaceDir.includes("pressmake-enhance-")) {
+            await new Promise((r) => setTimeout(r, 35));
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: makeBriefJson("F1 时钟测试", "3d"),
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock-v1",
+              snapshot: makeMockSnapshot(),
+            };
+          }
+          // Immediate turn exit on execute so we can inspect the recorded timeline clocks cleanly.
+          return {
+            attemptId: req.attemptId,
+            disposition: "cancelled",
+            settled: true,
+            cancelled: true,
+            finalText: "",
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            provider: "mock",
+            modelId: "mock-v1",
+            snapshot: makeMockSnapshot(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return makeMockSnapshot();
+        },
+        async restore() {},
+      }),
+    });
+    hosts.push(host);
+
+    // 1. Prepared original project records REAL measured Clock 1 + Clock 2
+    const prepared = await host.enhancePrompt({
+      prompt: "做一个 3D F1 赛车游戏",
+      scope: "prepare-original",
+    });
+    expect(prepared.preparationId).toBeTruthy();
+
+    const createdPrepared = await host.createProject({
+      targetDir: preparedProjDir,
+      name: "Prepared F1",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "做一个 3D F1 赛车游戏",
+      preparationId: prepared.preparationId,
+      autoBootstrapV1: false,
+    });
+    const preparedTurnToken = "turn-prepared-clock1";
+    await host.submitAgentTurn(
+      {
+        projectId: createdPrepared.project.projectId,
+        projectSessionId: createdPrepared.projectSessionId,
+        expectedRevision: 0,
+        expectedCasVersion: createdPrepared.pointers.casVersion,
+        prompt: "做一个 3D F1 赛车游戏",
+        maxAiRepairRounds: 0,
+        turnToken: preparedTurnToken,
+      },
+      { turnToken: preparedTurnToken },
+    );
+    const preparedTimeline = getFirstPlayableTimelineByTurnToken(preparedTurnToken);
+    expect(preparedTimeline).toBeDefined();
+    expect(preparedTimeline?.prepareOriginalClock).toBeDefined();
+    expect(preparedTimeline!.prepareOriginalClock!.durationMs).toBeGreaterThanOrEqual(20);
+    expect(preparedTimeline!.prepareOriginalClock!.finishedAtMs!).toBeGreaterThanOrEqual(
+      preparedTimeline!.prepareOriginalClock!.submittedAtMs,
+    );
+    expect(preparedTimeline!.agentAcceptedWallMs).toBeGreaterThanOrEqual(
+      preparedTimeline!.prepareOriginalClock!.finishedAtMs!,
+    );
+
+    // 2. Direct project without prepare-original MUST NOT fabricate zero Clock 1!
+    const createdDirect = await host.createProject({
+      targetDir: directProjDir,
+      name: "Direct Blank",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      autoBootstrapV1: false,
+    });
+    const directTurnToken = "turn-direct-no-clock1";
+    await host.submitAgentTurn(
+      {
+        projectId: createdDirect.project.projectId,
+        projectSessionId: createdDirect.projectSessionId,
+        expectedRevision: 0,
+        expectedCasVersion: createdDirect.pointers.casVersion,
+        prompt: "Build a direct 3D arena",
+        maxAiRepairRounds: 0,
+        turnToken: directTurnToken,
+      },
+      { turnToken: directTurnToken },
+    );
+    const directTimeline = getFirstPlayableTimelineByTurnToken(directTurnToken);
+    expect(directTimeline).toBeDefined();
+    expect(directTimeline?.prepareOriginalClock).toBeUndefined();
   });
 });

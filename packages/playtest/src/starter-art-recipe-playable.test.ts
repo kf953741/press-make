@@ -757,12 +757,17 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         // Action input triggers audible cue verified by BOTH game telemetry AND host AnalyserNode probe
         await page.keyboard.press("Space");
         let peakTelemetry = 0;
-        for (let i = 0; i < 8; i += 1) {
+        let hostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
+        for (let i = 0; i < 28; i += 1) {
           await page.waitForTimeout(35);
           const snap = await readSnapshot(page);
           const p = Number(snap.metrics.audioOutputPeak ?? 0);
           const d = Number(snap.metrics.audioPeakDelta ?? 0);
           peakTelemetry = Math.max(peakTelemetry, p, d);
+          hostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
+          if (peakTelemetry > 0.02 && (hostAudio?.peak ?? 0) >= HOST_AUDIO_SILENCE_PEAK && (hostAudio?.runningSamples ?? 0) >= 4) {
+            break;
+          }
         }
         const afterActionSnap = await readSnapshot(page);
         expect(afterActionSnap.metrics.audioUnlocked).toBe(true);
@@ -770,7 +775,6 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         expect(Number(afterActionSnap.metrics.audioCueCount ?? 0)).toBeGreaterThanOrEqual(1);
         expect(peakTelemetry).toBeGreaterThan(0.02);
 
-        const hostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
         expect(hostAudio).toBeDefined();
         expect(hostAudio!.contextsCreated).toBe(1);
         expect(hostAudio!.runningSamples).toBeGreaterThanOrEqual(4);
@@ -909,10 +913,14 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
 
         // Tapping touch action button triggers audible cue on mobile
         await page.tap('[data-pm-action="action"]');
-        await page.waitForTimeout(180);
+        let mobileHostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
+        for (let i = 0; i < 28; i += 1) {
+          await page.waitForTimeout(35);
+          mobileHostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
+          if ((mobileHostAudio?.peak ?? 0) >= HOST_AUDIO_SILENCE_PEAK) break;
+        }
         const afterTap = await readSnapshot(page);
         expect(Number(afterTap.metrics.audioCueCount ?? 0)).toBeGreaterThanOrEqual(1);
-        const mobileHostAudio = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
         expect(mobileHostAudio?.peak ?? 0).toBeGreaterThanOrEqual(HOST_AUDIO_SILENCE_PEAK);
 
         expect(blockedExternal).toEqual([]);

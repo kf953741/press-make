@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +8,7 @@ import {
   GameplayModeSchema,
   LookPresetIdSchema,
   MOBILE_LANDSCAPE_VIEWPORT_PRESET,
+  PLAYTEST_SUITE_VERSION,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
   SceneAuditPolicySchema,
@@ -257,25 +258,41 @@ export interface FastTrackDriftStatus {
 
 export function buildPlaytestProfileWithDesignProbes(
   profile: PlaytestProfile,
-  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
 ): PlaytestProfile {
   const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
-  if (!design?.experienceProbe && !regressionProbes) return profile;
+  const designTerminal = design?.terminalPlaytest;
+  // Never allow a candidate design-constraints edit to weaken a policy-bound finite terminal contract to endless.
+  const terminalPlaytest =
+    profile.terminalPlaytest?.kind === "finite" && designTerminal?.kind === "endless"
+      ? profile.terminalPlaytest
+      : designTerminal;
+  if (!design?.experienceProbe && !regressionProbes && !terminalPlaytest) return profile;
   return {
     ...profile,
     ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}),
     ...(regressionProbes ? { regressionProbes } : {}),
+    ...(terminalPlaytest ? { terminalPlaytest } : {}),
   };
 }
 
 export function canReuseParentEvidenceForDesignProbes(
-  candidate?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
-  baseline?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  candidate?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
+  baseline?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
 ): boolean {
   return (
     canonicalJson(candidate?.experienceProbe ?? null) === canonicalJson(baseline?.experienceProbe ?? null) &&
-    canonicalJson(candidate?.regressionProbes ?? []) === canonicalJson(baseline?.regressionProbes ?? [])
+    canonicalJson(candidate?.regressionProbes ?? []) === canonicalJson(baseline?.regressionProbes ?? []) &&
+    canonicalJson(candidate?.terminalPlaytest ?? null) === canonicalJson(baseline?.terminalPlaytest ?? null)
   );
+}
+
+const SAFE_POLICY_SUITE_UPGRADES: Readonly<Record<string, readonly string[]>> = {
+  "1.0.0": [PLAYTEST_SUITE_VERSION],
+};
+
+function isSafePolicySuiteUpgrade(fromSuite: string, toSuite: string): boolean {
+  return Boolean(SAFE_POLICY_SUITE_UPGRADES[fromSuite]?.includes(toSuite));
 }
 
 function readCommitDesign(snapshot: ReturnType<typeof openSourceSnapshotForCommit>): DesignConstraints | null {
@@ -1204,26 +1221,42 @@ export class LocalLedger {
         const canonicalExisting = canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile)));
         const sameProfile = canonicalExisting === canonicalJson(stripUndefinedForJson(explicitProfile));
         const sameSuite = existing.expectedSuiteVersion === expectedSuiteVersion;
+        const safeSuiteUpgrade = !sameSuite && isSafePolicySuiteUpgrade(existing.expectedSuiteVersion, expectedSuiteVersion);
         if (sameProfile && sameSuite) {
           return;
         }
         // Read-only compatibility branch for already-bound strict fighting projects:
-        // accept the original unbound adapter profile ONLY when same suite AND the full
-        // deterministic fighting merge reproduces the exact already-bound policy.
+        // accept the original unbound adapter profile ONLY when same suite (or safe forward suite
+        // upgrade) AND the full deterministic fighting merge reproduces the exact already-bound policy.
+        let matchesBoundFightingProfile = false;
         if (
-          sameSuite &&
+          (sameSuite || safeSuiteUpgrade) &&
           existing.profile.uiCraftProfile === "fighting-ui-v1" &&
           existing.profile.fighterUiEvidence &&
           !hasFightingUiBinding(explicitProfile)
         ) {
           try {
             const merged = mergeFightingUiCraftProfile(explicitProfile, existing.profile.fighterUiEvidence);
-            if (canonicalJson(stripUndefinedForJson(merged)) === canonicalExisting) {
-              return;
-            }
+            matchesBoundFightingProfile = canonicalJson(stripUndefinedForJson(merged)) === canonicalExisting;
           } catch {
             // Fall through to immutable replacement rejection
           }
+        }
+        if (sameSuite && matchesBoundFightingProfile) {
+          return;
+        }
+        // Explicit safe one-way suite upgrade (e.g. 1.0.0 -> 1.1.0) preserving the bound profile
+        // and keeping historical 1.0.0 evidence readable while requiring fresh 1.1.0 evidence for promotion.
+        if (safeSuiteUpgrade && (sameProfile || matchesBoundFightingProfile)) {
+          const now = new Date().toISOString();
+          this.db
+            .prepare(
+              `UPDATE projects
+               SET expected_suite_version = ?, updated_at = ?
+               WHERE project_id = ? AND expected_suite_version = ?`,
+            )
+            .run(expectedSuiteVersion, now, projectId, existing.expectedSuiteVersion);
+          return;
         }
         throw new PromotionGateError(
           `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
@@ -2765,7 +2798,15 @@ export class LocalLedger {
           throw new PromotionGateError("Fast smoke cannot promote changes to gameplay mode or playtest probes");
         }
       }
-      const gate = evaluatePromotionGate(evidence, policy.profile, {
+      const casRoot = this.dbPath !== ":memory:" ? path.join(path.dirname(this.dbPath), "cas") : null;
+      const hasSealedCandidateSource = Boolean(
+        casRoot && existsSync(path.join(casRoot, "sources", attRow.candidate_source_rev, "sealed.json")),
+      );
+      const candidateCommitDesign = hasSealedCandidateSource && casRoot
+        ? readCommitDesign(openSourceSnapshotForCommit(casRoot, attRow.candidate_source_rev))
+        : null;
+      const effectiveProfile = buildPlaytestProfileWithDesignProbes(policy.profile, candidateCommitDesign);
+      const gate = evaluatePromotionGate(evidence, effectiveProfile, {
         artifactDigestHex: attRow.candidate_digest_hex,
         testSuiteVersion: policy.expectedSuiteVersion,
         seed: Number(attRow.expected_seed),
@@ -2780,11 +2821,11 @@ export class LocalLedger {
       }
 
       if (dbFastTrackAuthorized) {
-        this.verifyFastSmokeFrame(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
+        this.verifyFastSmokeFrame(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
       }
 
       this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
-      this.verifyUiCraftFiles(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
+      this.verifyUiCraftFiles(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
 
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = sanitizeSessionSnapshotVisibleText(
@@ -2799,6 +2840,16 @@ export class LocalLedger {
         if (!parent || !storedEvidence || parent.artifactDigestHex !== params.artifactDigestHex ||
             canonicalJson(stripUndefinedForJson(storedEvidence)) !== canonicalJson(stripUndefinedForJson(evidence))) {
           throw new PromotionGateError("Reused evidence must match the current revision's verified artifact and evidence");
+        }
+        if (
+          hasSealedCandidateSource &&
+          casRoot &&
+          existsSync(path.join(casRoot, "sources", parent.sourceRev, "sealed.json"))
+        ) {
+          const parentCommitDesign = readCommitDesign(openSourceSnapshotForCommit(casRoot, parent.sourceRev));
+          if (!canReuseParentEvidenceForDesignProbes(candidateCommitDesign, parentCommitDesign)) {
+            throw new PromotionGateError("Cannot reuse parent evidence when design playtest probes changed");
+          }
         }
         artifactSourceRev = parent.artifactSourceRev ?? parent.sourceRev;
       }

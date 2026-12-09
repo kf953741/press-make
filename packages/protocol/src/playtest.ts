@@ -50,6 +50,9 @@ import { FailedCandidateBaselineSchema, ResolvedVerificationTrackSchema } from "
 
 export * from "./scene-audit.js";
 
+/** Authoritative Playtest evidence suite version shared by Playwright, Electron, and the Studio worker proxy. */
+export const PLAYTEST_SUITE_VERSION = "1.1.0" as const;
+
 export const VerificationLevelSchema = z.enum([
   "gameplay_verified",
   "boot_smoke_only",

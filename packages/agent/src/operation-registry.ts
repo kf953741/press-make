@@ -273,14 +273,32 @@ function describeSchemaViolation(
   const property = knownField || missing || "";
   let path = property ? `/${property}` : "/";
   let propSchema = property ? schema.properties[property] : undefined;
+  let currentValue: unknown = property ? asRecord(value)?.[property] : value;
   for (const segment of nested) {
     const properties = asRecord(propSchema?.properties);
+    const isArrayIndex = propSchema?.type === "array" && /^(?:0|[1-9][0-9]{0,5})$/.test(segment);
     const child = properties && Object.hasOwn(properties, segment) ? asRecord(properties[segment])
-      : propSchema?.type === "array" && /^(?:0|[1-9][0-9]{0,5})$/.test(segment) ? asRecord(propSchema.items)
+      : isArrayIndex ? asRecord(propSchema?.items)
       : null;
     if (!child) break;
     propSchema = child;
     path += `/${segment}`;
+    currentValue = isArrayIndex
+      ? (Array.isArray(currentValue) ? currentValue[Number(segment)] : undefined)
+      : asRecord(currentValue)?.[segment];
+  }
+  if (error?.keyword === "required" && Array.isArray(propSchema?.required)) {
+    const currentRecord = asRecord(currentValue) ?? {};
+    const nestedMissing = propSchema.required.find(
+      (key): key is string => typeof key === "string" && !Object.hasOwn(currentRecord, key),
+    );
+    if (nestedMissing) {
+      path += `/${nestedMissing}`;
+      const nestedProps = asRecord(propSchema.properties);
+      if (nestedProps && Object.hasOwn(nestedProps, nestedMissing)) {
+        propSchema = asRecord(nestedProps[nestedMissing]) ?? propSchema;
+      }
+    }
   }
   const expected = describePropertyExpectation(propSchema);
   const guidance = propSchema?.validationMessage;

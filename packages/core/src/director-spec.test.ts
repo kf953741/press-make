@@ -453,6 +453,51 @@ describe("Director Production Spec prompt wiring, pixel-diorama skills, and pres
       ),
     ).toBe(false);
 
+    const finiteTerminal = {
+      kind: "finite" as const,
+      requireRestartAfterOutcome: true,
+      outcomes: [
+        {
+          outcome: "cleared" as const,
+          action: "Cross finish line",
+          expected: "Cleared dialog appears",
+          desktop: [{ type: "key" as const, code: "KeyW", holdMs: 400 }],
+          mobile: [{ type: "tap" as const, at: { target: "throttle" }, holdMs: 400 }],
+          metric: { name: "ringsPassed", equals: 3 },
+        },
+      ],
+    };
+    const withTerminal = buildPlaytestProfileWithDesignProbes(baseProfile, {
+      experienceProbe: probe1,
+      terminalPlaytest: finiteTerminal,
+    });
+    expect(withTerminal.terminalPlaytest).toEqual(finiteTerminal);
+    // A candidate endless design cannot downgrade a policy-bound finite contract.
+    expect(
+      buildPlaytestProfileWithDesignProbes(
+        { ...baseProfile, terminalPlaytest: finiteTerminal },
+        { terminalPlaytest: { kind: "endless" } },
+      ).terminalPlaytest,
+    ).toEqual(finiteTerminal);
+    expect(
+      canReuseParentEvidenceForDesignProbes(
+        { experienceProbe: probe1, terminalPlaytest: finiteTerminal },
+        { experienceProbe: probe1, terminalPlaytest: finiteTerminal },
+      ),
+    ).toBe(true);
+    expect(
+      canReuseParentEvidenceForDesignProbes(
+        { experienceProbe: probe1, terminalPlaytest: finiteTerminal },
+        { experienceProbe: probe1 },
+      ),
+    ).toBe(false);
+    expect(
+      canReuseParentEvidenceForDesignProbes(
+        { experienceProbe: probe1, terminalPlaytest: { kind: "endless" } },
+        { experienceProbe: probe1, terminalPlaytest: finiteTerminal },
+      ),
+    ).toBe(false);
+
     const root = await mkdtemp(path.join(os.tmpdir(), "pm-orch-reg-probes-"));
     const ledger = new LocalLedger(path.join(root, "ledger.sqlite"));
     try {

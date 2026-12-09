@@ -302,7 +302,9 @@ import {
   updateArtDirectionOp,
   updateLockedRulesOp,
 } from "./host/turn-helpers.js";
+import { registerPrepareOriginalClockSample } from "./host/turn-helpers/agent-turn.js";
 import type { LiveGrowthMedia } from "./host/turn-helpers/live-growth-media.js";
+import type { PrepareOriginalClockSample } from "./host/turn-helpers/live-growth-watcher.js";
 import {
   compactChatSessionOp,
   deriveProjectPreviewPort,
@@ -460,6 +462,7 @@ export class StudioHost {
     expiresAt: number;
     workspaceDir?: string;
     operationId: string;
+    clockSample: PrepareOriginalClockSample;
     telemetryLinkTemplate: Omit<ProjectPrepareOriginalTelemetryLink, "projectId" | "linkedAtUtc">;
   }>();
   private readonly prepareTelemetryStore: PrepareOriginalTelemetryStore;
@@ -1174,6 +1177,7 @@ export class StudioHost {
   private linkPreparedIdeaTelemetryToProject(
     preparation: {
       operationId: string;
+      clockSample: PrepareOriginalClockSample;
       telemetryLinkTemplate: Omit<ProjectPrepareOriginalTelemetryLink, "projectId" | "linkedAtUtc">;
     },
     preparationId: string,
@@ -1181,6 +1185,7 @@ export class StudioHost {
     cacheHit = false,
   ): void {
     try {
+      registerPrepareOriginalClockSample(ctx.project.projectId, preparation.clockSample);
       ctx.ledger.recordPrepareOriginalLink({
         ...preparation.telemetryLinkTemplate,
         projectId: ctx.project.projectId,
@@ -2949,8 +2954,10 @@ export class StudioHost {
 
     const operationId = `prep-op-${randomUUID()}`;
     const requestId = rawReq.requestId?.trim() || opts?.turnToken || operationId;
-    const startedAtUtc = new Date().toISOString();
+    const submittedAtWallMs = Date.now();
+    const startedAtUtc = new Date(submittedAtWallMs).toISOString();
     const totalStartMs = performance.now();
+    let serviceEntryWallMs: number | undefined;
 
     let enhanceAttemptId: string | null = null;
     let providerKind: string | null = null;
@@ -2972,6 +2979,7 @@ export class StudioHost {
     const telemetryObserver: PrepareOriginalStageObserver = {
       onServiceEntry(info) {
         timingsMs.serviceEntryMs = info.durationMs;
+        if (serviceEntryWallMs === undefined) serviceEntryWallMs = Date.now();
         enhanceAttemptId = info.enhanceAttemptId;
         providerKind = info.providerKind;
       },
@@ -3028,7 +3036,14 @@ export class StudioHost {
       }
       timingsMs.preparationRegisterMs = performance.now() - registerStartMs;
       timingsMs.totalMs = performance.now() - totalStartMs;
-      const finishedAtUtc = new Date().toISOString();
+      const finishedAtWallMs = Date.now();
+      const finishedAtUtc = new Date(finishedAtWallMs).toISOString();
+      const clockSample: PrepareOriginalClockSample = {
+        submittedAtMs: submittedAtWallMs,
+        startedAtMs: serviceEntryWallMs ?? submittedAtWallMs,
+        finishedAtMs: finishedAtWallMs,
+        durationMs: Math.max(0, Math.round(timingsMs.totalMs)),
+      };
 
       const nonFatalCleanupCategory: PrepareOriginalErrorCategory | null =
         cleanupFailed ? "system_cleanup_error" : null;
@@ -3069,6 +3084,7 @@ export class StudioHost {
         brief,
         expiresAt: Date.now() + 15 * 60_000,
         operationId,
+        clockSample,
         telemetryLinkTemplate,
       });
       return {

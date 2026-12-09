@@ -12,6 +12,7 @@ import {
   STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
+  formatCreatorJsonFileSchemaHint,
   isLocalPlayablePilotSkeleton,
   isOfflineArtSourcePath,
   type BuiltArtifact,
@@ -1053,11 +1054,17 @@ async function validateJsonSchema(
     const parsed = JSON.parse(raw);
     const res = schema.safeParse(parsed);
     if (!res.success) {
+      const seenHints = new Set<string>();
       for (const issue of res.error.issues) {
+        const hint = formatCreatorJsonFileSchemaHint(relPath, issue.path);
+        const includeHint = Boolean(hint && !seenHints.has(hint));
+        if (includeHint && hint) seenHints.add(hint);
         issues.push({
           severity: "error",
           code: "SCHEMA_INVALID",
-          message: `${issue.path.join(".") || "(root)"}: ${issue.message}`,
+          message: includeHint && hint
+            ? `${issue.path.join(".") || "(root)"}: ${issue.message} — ${hint}`
+            : `${issue.path.join(".") || "(root)"}: ${issue.message}`,
           file: relPath,
         });
       }

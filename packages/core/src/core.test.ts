@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MOBILE_PORTRAIT_VIEWPORT_PRESET,
+  PLAYTEST_SUITE_VERSION,
   PlaytestEvidenceSchema,
   type BuiltArtifact,
   type CodingRunRequest,
@@ -4954,6 +4955,259 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
           expectedTestSuiteVersion: suiteVersion,
         });
         expect(committed.revision.revision).toBe(1);
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Item 99: safely upgrades existing 1.0.0 project policy to 1.1.0, preserves historical 1.0.0 evidence, rejects stale 1.0.0 promotion/fast-track, and enforces CAS finite terminalPlaytest", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-suite-upgrade-110-"));
+    try {
+      const dbPath = path.join(root, "ledger.sqlite");
+      const casDir = path.join(root, "cas");
+      const wsDir = path.join(root, "ws");
+      await mkdir(wsDir, { recursive: true });
+      const store = new LocalCasStore(casDir);
+      await store.init();
+      const ledger = new LocalLedger(dbPath);
+      try {
+        const meta: ProjectMeta = {
+          projectId: "proj-suite-upgrade-110",
+          name: "Legacy 1.0.0 Project",
+          engineId: "three-3d",
+          skeletonId: "blank",
+          servingProfile: "standard-static",
+          createdAt: "2026-12-01T00:00:00.000Z",
+        };
+        const baseProfile: PlaytestProfile = {
+          engineId: "three-3d",
+          skeletonId: "blank",
+          gameplayMode: "action",
+          viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+          bootTimeoutMs: 8_000,
+          requiresWebGL: false,
+          requiresPressMakeHook: true,
+          allowSmokePromotion: false,
+          mandatoryAssertions: ["boot_no_errors"],
+          defaultSeed: 42,
+          defaultSceneId: "circuit",
+        };
+
+        ledger.createProject(meta, { profile: baseProfile, expectedSuiteVersion: "1.0.0" });
+        await writeFile(path.join(wsDir, "src.txt"), "v1", "utf8");
+        const snap1 = await store.snapshotSource(wsDir);
+        const digest1 = sha256Hex("artifact-v1-100");
+        const epoch1 = ledger.bumpWorkerEpoch(meta.projectId);
+        const att1 = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-legacy-v1",
+            projectId: meta.projectId,
+            kind: "create",
+            prompt: "v1 under 1.0.0",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epoch1,
+            createdAt: "2026-12-01T00:00:00.000Z",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+          "att-legacy-v1",
+        );
+        ledger.recordAttemptBuildCandidate({
+          projectId: meta.projectId,
+          attemptId: att1.attempt.attemptId,
+          expectedWorkerEpoch: epoch1,
+          sourceRev: snap1.sourceRev,
+          artifactDigestHex: digest1,
+          seed: 42,
+          startSceneId: "circuit",
+        });
+        const ev100: PlaytestEvidence = PlaytestEvidenceSchema.parse({
+          evidenceId: "ev-legacy-100",
+          artifactDigestHex: digest1,
+          testSuiteVersion: "1.0.0",
+          seed: 42,
+          startSceneId: "circuit",
+          gameplayMode: "action",
+          hookDetected: true,
+          smokePromotionAuthorized: false,
+          verificationLevel: "gameplay_verified",
+          promotable: true,
+          environments: [{
+            browserName: "chromium",
+            browserVersion: "136.0.0.0",
+            gpuBackend: "angle-metal",
+            renderMode: "hardware",
+            webgl2Available: true,
+            viewportId: "desktop",
+            viewportWidth: 1280,
+            viewportHeight: 720,
+          }],
+          assertions: [{
+            id: "boot_no_errors",
+            viewportId: "desktop",
+            name: "boot",
+            mandatory: true,
+            passed: true,
+            screenshotPath: "evidence/01-desktop-menu.png",
+          }],
+          contactSheetPaths: ["evidence/01-desktop-menu.png"],
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          durationMs: 25,
+          createdAt: "2026-12-01T00:00:01.000Z",
+        });
+        const sessionSnap: SessionSnapshot = {
+          formatVersion: 1,
+          adapterKind: "mock",
+          provider: "mock",
+          modelId: "mock-v1",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: "2026-12-01T00:00:01.000Z",
+        };
+        const rev1 = ledger.commitVerifiedRevision({
+          projectId: meta.projectId,
+          attemptId: att1.attempt.attemptId,
+          commandId: att1.attempt.commandId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          expectedWorkerEpoch: epoch1,
+          sourceRev: snap1.sourceRev,
+          artifactDigestHex: digest1,
+          artifactDigestLabel: sha256Base32("artifact-v1-100"),
+          evidence: ev100,
+          sessionSnapshot: sessionSnap,
+          summary: "Legacy v1",
+          expectedTestSuiteVersion: "1.0.0",
+        });
+        expect(rev1.revision.revision).toBe(1);
+        expect(ledger.getFastTrackDriftStatus(meta.projectId, 1).hasVerifiedAncestor).toBe(true);
+
+        // Safe forward policy upgrade 1.0.0 -> 1.1.0 succeeds without mutating profile or dropping history.
+        expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, PLAYTEST_SUITE_VERSION)).not.toThrow();
+        expect(ledger.getProjectPolicy(meta.projectId)?.expectedSuiteVersion).toBe(PLAYTEST_SUITE_VERSION);
+        expect(ledger.getEvidence("ev-legacy-100")?.testSuiteVersion).toBe("1.0.0");
+
+        // Downgrade 1.1.0 -> 1.0.0 and arbitrary suite changes MUST STILL be rejected.
+        expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, "1.0.0")).toThrow(PromotionGateError);
+        expect(() => ledger.registerProjectPolicy(meta.projectId, baseProfile, "9.9.9")).toThrow(PromotionGateError);
+
+        // After upgrading to 1.1.0, stale 1.0.0 ancestor CANNOT authorize fast-track smoke!
+        expect(ledger.getFastTrackDriftStatus(meta.projectId, 1).hasVerifiedAncestor).toBe(false);
+
+        // Candidate commit with finite terminalPlaytest in design-constraints.json rejects stale 1.0.0 AND missing terminalEvidence!
+        await writeFile(
+          path.join(wsDir, "design-constraints.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            gameTitle: "Grand Prix",
+            engineId: "three-3d",
+            coreFantasy: "Race to checkered flag",
+            coreLoop: "Drive 3 laps",
+            keyChoices: ["Late braking"],
+            lockedRules: [],
+            visualDirection: {
+              palette: ["#ef4444", "#0f172a"],
+              camera: "Chase camera",
+              readabilityHierarchy: ["Hero car", "Circuit"],
+              uiSafeZones: "Keep center clear",
+              referenceAssetHashes: [],
+            },
+            audioDirection: {
+              mood: "High-rev F1",
+              eventCues: ["engine", "finish"],
+            },
+            terminalPlaytest: {
+              kind: "finite",
+              outcomes: [
+                {
+                  outcome: "cleared",
+                  action: "Cross finish line",
+                  expected: "Checkered flag dialog",
+                  desktop: [{ type: "key", code: "KeyW", holdMs: 300 }],
+                  mobile: [{ type: "tap", at: { target: "throttle" }, holdMs: 300 }],
+                  metric: { name: "ringsPassed", equals: 3 },
+                },
+              ],
+            },
+          }),
+          "utf8",
+        );
+        const snap2 = await store.snapshotSource(wsDir);
+        const epoch2 = ledger.bumpWorkerEpoch(meta.projectId);
+        const p1 = ledger.getProject(meta.projectId)!.pointers;
+        const att2 = ledger.beginOrReplayAttempt(
+          {
+            commandId: "cmd-upgrade-v2",
+            projectId: meta.projectId,
+            kind: "edit",
+            prompt: "Add finite terminal contract",
+            expectedRevision: p1.previewRev!,
+            expectedCasVersion: p1.casVersion,
+            workerEpoch: epoch2,
+            createdAt: "2026-12-09T00:00:00.000Z",
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          },
+          "att-upgrade-v2",
+        );
+        ledger.recordAttemptBuildCandidate({
+          projectId: meta.projectId,
+          attemptId: att2.attempt.attemptId,
+          expectedWorkerEpoch: epoch2,
+          sourceRev: snap2.sourceRev,
+          artifactDigestHex: digest1,
+          seed: 42,
+          startSceneId: "circuit",
+        });
+
+        // Stale 1.0.0 receipt reuse is rejected!
+        expect(() =>
+          ledger.commitVerifiedRevision({
+            projectId: meta.projectId,
+            attemptId: att2.attempt.attemptId,
+            commandId: att2.attempt.commandId,
+            expectedRevision: p1.previewRev!,
+            expectedCasVersion: p1.casVersion,
+            expectedWorkerEpoch: epoch2,
+            sourceRev: snap2.sourceRev,
+            artifactDigestHex: digest1,
+            artifactDigestLabel: sha256Base32("artifact-v1-100"),
+            evidence: ev100,
+            reuseParentEvidence: true,
+            sessionSnapshot: sessionSnap,
+            summary: "Stale 1.0.0 reuse",
+            expectedTestSuiteVersion: PLAYTEST_SUITE_VERSION,
+          }),
+        ).toThrow(PromotionGateError);
+
+        // Even a 1.1.0 receipt without terminalEvidence is rejected because CAS design-constraints.json declares finite terminalPlaytest!
+        const ev110MissingTerminal: PlaytestEvidence = PlaytestEvidenceSchema.parse({
+          ...ev100,
+          evidenceId: "ev-110-missing-terminal",
+          testSuiteVersion: PLAYTEST_SUITE_VERSION,
+        });
+        expect(() =>
+          ledger.commitVerifiedRevision({
+            projectId: meta.projectId,
+            attemptId: att2.attempt.attemptId,
+            commandId: att2.attempt.commandId,
+            expectedRevision: p1.previewRev!,
+            expectedCasVersion: p1.casVersion,
+            expectedWorkerEpoch: epoch2,
+            sourceRev: snap2.sourceRev,
+            artifactDigestHex: digest1,
+            artifactDigestLabel: sha256Base32("artifact-v1-100"),
+            evidence: ev110MissingTerminal,
+            sessionSnapshot: sessionSnap,
+            summary: "Missing terminal evidence",
+            expectedTestSuiteVersion: PLAYTEST_SUITE_VERSION,
+          }),
+        ).toThrow(/terminal_outcome_reachable|terminalPlaytest/);
       } finally {
         ledger.close();
       }

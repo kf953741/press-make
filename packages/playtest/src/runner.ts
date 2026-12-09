@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import {
   GameSnapshotSchema,
+  PLAYTEST_SUITE_VERSION,
   PlaytestEvidenceSchema,
   canonicalArtifactRoute,
   canonicalJson,
@@ -184,7 +185,7 @@ export interface PlaytestRunParams {
  * - Converts real gameplay UI interaction failures (e.g. unclickable start button) into structured failed assertions
  */
 export class PlaywrightPlaytestRunner {
-  readonly suiteVersion = "1.1.0" as const;
+  readonly suiteVersion = PLAYTEST_SUITE_VERSION;
 
   constructor(private readonly options: PlaywrightPlaytestRunnerOptions = {}) {}
 
@@ -2069,7 +2070,7 @@ export class PlaywrightPlaytestRunner {
         parentWaivedConsoleErrors: waivedConsoleErrors,
         parentPageErrors: pageErrors,
         hosts: {
-          openIsolatedPage: async (targetVp) => {
+          openIsolatedSession: async (targetVp) => {
             const localConsoleErrors: string[] = [];
             const localWaived: string[] = [];
             const localPageErrors: string[] = [];
@@ -2090,18 +2091,38 @@ export class PlaywrightPlaytestRunner {
               waivedConsoleErrors: localWaived,
               pageErrors: localPageErrors,
             });
+            let cdpSession: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
             return {
-              context: ctx,
-              page,
               consoleErrors: localConsoleErrors,
               waivedConsoleErrors: localWaived,
               pageErrors: localPageErrors,
-              close: () => ctx.close().catch(() => {}),
+              navigate: async (targetUrl, timeoutMs) => {
+                await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+              },
+              waitForBootReady: (timeoutMs) => waitForPlaytestBootReady(page, true, timeoutMs),
+              triggerRealStart: (targetTrace) => triggerRealStart(ctx, page, targetVp, targetTrace),
+              evaluate: <T = unknown>(expression: string) => page.evaluate(expression) as Promise<T>,
+              readSnapshot: async () => {
+                const res = await readSnapshotSafe(page);
+                return res.ok ? res.snapshot : null;
+              },
+              sendCdp: async (method, args) => {
+                cdpSession ??= await ctx.newCDPSession(page);
+                return cdpSession.send(method as Parameters<typeof cdpSession.send>[0], args as never);
+              },
+              pause: (ms) => page.waitForTimeout(ms),
+              clickPoint: (x, y) => page.mouse.click(x, y),
+              tapPoint: (x, y) => nativeTouchTapAt(ctx, page, x, y),
+              capturePngBytes: () => page.screenshot({ scale: "css" }),
+              close: async () => {
+                if (cdpSession) {
+                  await cdpSession.detach().catch(() => {});
+                  cdpSession = null;
+                }
+                await ctx.close().catch(() => {});
+              },
             };
           },
-          triggerRealStart,
-          tapPoint: nativeTouchTapAt,
-          waitForBootReady: (p, timeoutMs) => waitForPlaytestBootReady(p, true, timeoutMs),
         },
         ...(params.signal ? { signal: params.signal } : {}),
       });

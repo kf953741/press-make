@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { afterEach, describe, expect, it } from "vitest";
-import type { BuiltArtifact, ProjectMeta, RunLimits, ValidationReport } from "@pressmake/protocol";
+import { PLAYTEST_SUITE_VERSION, type BuiltArtifact, type PlaytestProfile, type ProjectMeta, type RunLimits, type ValidationReport } from "@pressmake/protocol";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { PlaywrightPlaytestRunner } from "./runner.js";
 
 interface CoreTestModule {
   processActorGlbInWorkspace: (opts: Record<string, unknown>) => Promise<{
@@ -612,6 +613,378 @@ describe("Lane C Browser Verification — Offline Draco F1 Fidelity & Real 4-Whe
     } finally {
       await browser.close();
       await server.close();
+    }
+  }, 180_000);
+
+  it("A+C end-to-end: Lane C createVehicleWheelRigController + __PRESSMAKE_VEHICLE_WHEEL_RIGS__ passes Lane A PlaywrightPlaytestRunner 1.1.0 requiresFourWheelRotation in desktop & mobile", async () => {
+    const [coreMod, fixturesMod, studioHostMod, threeEngineMod] = await Promise.all([
+      loadCoreModule(),
+      loadVehicleFixtures(),
+      loadStudioHostModule(),
+      loadThreeEngineModule(),
+    ]);
+
+    const workRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-ac-wheel-gate-"));
+    tempDirs.push(workRoot);
+
+    const projectDir = path.join(workRoot, "f1-ac-project");
+    const init = await studioHostMod.initStudioProject({
+      targetDir: projectDir,
+      name: "F1 AC Wheel Gate",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "3D F1 racing car with articulated four-wheel rig",
+      playtestSuiteVersion: PLAYTEST_SUITE_VERSION,
+    });
+
+    const modelsDir = path.join(init.workspaceDir, "assets", "models");
+    await mkdir(modelsDir, { recursive: true });
+    const rawArticulated = await fixturesMod.buildRealisticF1ArticulatedGlb({ includeCalipers: true });
+    await writeFile(path.join(modelsDir, "f1-source.glb"), rawArticulated);
+    await coreMod.processActorGlbInWorkspace({
+      workspaceDir: init.workspaceDir,
+      inputRelPath: "assets/models/f1-source.glb",
+      outputRelPath: "assets/models/f1-hero.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.25,
+      useBlender: false,
+      separateDiscreteWheels: true,
+    });
+
+    const acMainTs = /* ts */ `
+import * as THREE from "three";
+import { loadActorWithContract, type RuntimeActorContract } from "@pressmake/three-runtime/actor-loader";
+import {
+  createVehicleWheelRigController,
+  type VehicleWheelRigController,
+} from "@pressmake/three-runtime/capabilities/action-driving";
+
+const qs = new URLSearchParams(location.search);
+const initialSeed = Number.parseInt(qs.get("seed") ?? "42", 10) || 42;
+const sceneId = qs.get("scene") || "circuit";
+
+const style = document.createElement("style");
+style.textContent = \`
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #102034; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #btn-start { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 140px; height: 48px; z-index: 20; background: #22d3ee; color: #04131c; border: none; border-radius: 10px; font-weight: 700; }
+  #btn-hud-restart { position: fixed; top: 14px; right: 14px; min-width: 78px; height: 38px; z-index: 20; border-radius: 8px; background: #0f172a; color: #f8fafc; border: 1px solid #64748b; }
+  .pm-orig-touch { position: fixed; left: 16px; right: 16px; bottom: 20px; display: flex; justify-content: space-between; pointer-events: none; z-index: 18; }
+  .pm-orig-touch[hidden] { display: none !important; }
+  .touch-btn { pointer-events: auto; min-width: 58px; min-height: 54px; border-radius: 12px; background: #0f172a; color: #f8fafc; border: 1px solid #38bdf8; touch-action: none; font-weight: 700; }
+\`;
+document.head.appendChild(style);
+
+const canvas = document.createElement("canvas");
+(document.getElementById("three-root") ?? document.body).appendChild(canvas);
+
+const btnStart = document.createElement("button");
+btnStart.id = "btn-start";
+btnStart.type = "button";
+btnStart.textContent = "Start";
+document.body.appendChild(btnStart);
+
+const btnRestart = document.createElement("button");
+btnRestart.id = "btn-hud-restart";
+btnRestart.type = "button";
+btnRestart.textContent = "Restart";
+btnRestart.hidden = true;
+document.body.appendChild(btnRestart);
+
+const touchBar = document.createElement("div");
+touchBar.id = "touch-controls";
+touchBar.className = "pm-orig-touch";
+touchBar.hidden = true;
+const btnSteerRight = document.createElement("button");
+btnSteerRight.id = "touch-right";
+btnSteerRight.type = "button";
+btnSteerRight.className = "touch-btn";
+btnSteerRight.dataset.pmAction = "move-right";
+btnSteerRight.textContent = "RIGHT";
+const btnGas = document.createElement("button");
+btnGas.id = "touch-gas";
+btnGas.type = "button";
+btnGas.className = "touch-btn";
+btnGas.dataset.pmAction = "move-forward";
+btnGas.dataset.pmControl = "throttle";
+btnGas.textContent = "GAS";
+touchBar.append(btnSteerRight, btnGas);
+document.body.appendChild(touchBar);
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+renderer.setSize(window.innerWidth || 1280, window.innerHeight || 720, false);
+renderer.setClearColor(0x162b44, 1);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, (window.innerWidth || 1280) / (window.innerHeight || 720), 0.1, 200);
+camera.position.set(0, 3.8, 7.5);
+scene.add(new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.5));
+const key = new THREE.DirectionalLight(0xfff5e6, 2.2);
+key.position.set(6, 10, 5);
+scene.add(key);
+
+const road = new THREE.Mesh(
+  new THREE.PlaneGeometry(40, 260),
+  new THREE.MeshStandardMaterial({ color: 0x2a3444, roughness: 0.78 }),
+);
+road.rotation.x = -Math.PI / 2;
+scene.add(road);
+
+const ambientTrackMarkers: THREE.Mesh[] = [];
+const curbColors = [0xef4444, 0xf8fafc, 0xf59e0b, 0x10b981, 0x38bdf8, 0xa855f7];
+for (let i = 0; i < 16; i++) {
+  const matL = new THREE.MeshStandardMaterial({ color: curbColors[i % curbColors.length], roughness: 0.45 });
+  const matR = new THREE.MeshStandardMaterial({ color: curbColors[(i + 2) % curbColors.length], roughness: 0.45 });
+  const curbL = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.35, 3.2), matL);
+  curbL.position.set(-5.8, 0.18, 4 - i * 4.5);
+  const curbR = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.35, 3.2), matR);
+  curbR.position.set(5.8, 0.18, 4 - i * 4.5);
+  scene.add(curbL, curbR);
+  const banner = new THREE.Mesh(
+    new THREE.BoxGeometry(2.6, 1.4, 0.3),
+    new THREE.MeshStandardMaterial({ color: curbColors[(i + 3) % curbColors.length], emissive: curbColors[(i + 1) % curbColors.length], emissiveIntensity: 0.25 }),
+  );
+  banner.position.set((i % 2 === 0 ? -1 : 1) * 4.2, 2.2 + (i % 3) * 0.7, -2 - i * 3.8);
+  scene.add(banner);
+  ambientTrackMarkers.push(banner);
+}
+const skySun = new THREE.Mesh(
+  new THREE.SphereGeometry(2.2, 20, 16),
+  new THREE.MeshBasicMaterial({ color: 0xfde047 }),
+);
+skySun.position.set(-4.5, 6.2, -32);
+scene.add(skySun);
+
+const heroGroup = new THREE.Group();
+scene.add(heroGroup);
+
+let wheelController: VehicleWheelRigController | null = null;
+let rigReady = false;
+
+const actor = loadActorWithContract({
+  glbUrl: "./assets/models/f1-hero.glb",
+  contractUrl: "./assets/models/f1-hero.actor.json",
+  draco: true,
+  meshopt: true,
+});
+heroGroup.add(actor.container);
+void actor.ready.then((loaded) => {
+  wheelController = createVehicleWheelRigController({
+    modelRoot: loaded.root,
+    contract: loaded.contract as RuntimeActorContract | null,
+    wheelMode: "auto",
+    attachStationaryCalipers: true,
+  });
+  rigReady = true;
+});
+
+(window as unknown as Record<string, unknown>).__PRESSMAKE_SCENE_PROBE__ = {
+  scene,
+  camera,
+  renderer,
+  getHeroObject: () => heroGroup,
+};
+
+const state = {
+  phase: "menu" as "menu" | "playing",
+  tick: 0,
+  seed: initialSeed,
+  sceneId,
+  score: 0,
+  hull: 3,
+  maxHull: 3,
+  ringsPassed: 0,
+  upgradeCount: 0,
+  boostCharge: 1,
+  playerX: 160,
+  playerY: 220,
+  carZ: 0,
+  steerRad: 0,
+  recentEvents: [] as string[],
+};
+const input = { gas: false, right: false };
+
+const hasTouch = () =>
+  (navigator.maxTouchPoints || 0) > 0 ||
+  (typeof window.matchMedia === "function" &&
+    (window.matchMedia("(pointer: coarse)").matches || window.matchMedia("(any-pointer: coarse)").matches));
+
+const syncTouchVisibility = () => {
+  touchBar.hidden = state.phase !== "playing" || !hasTouch();
+};
+
+const resetState = () => {
+  state.phase = "playing";
+  state.tick = 0;
+  state.score = 0;
+  state.hull = 3;
+  state.ringsPassed = 0;
+  state.upgradeCount = 0;
+  state.boostCharge = 1;
+  state.playerX = 160;
+  state.playerY = 220;
+  state.carZ = 0;
+  state.steerRad = 0;
+  state.recentEvents = ["game_restart"];
+  input.gas = false;
+  input.right = false;
+  heroGroup.position.set(0, 0, 0);
+  wheelController?.reset();
+  btnStart.hidden = true;
+  btnRestart.hidden = false;
+  syncTouchVisibility();
+};
+
+btnStart.addEventListener("click", () => {
+  state.phase = "playing";
+  btnStart.hidden = true;
+  btnRestart.hidden = false;
+  syncTouchVisibility();
+});
+btnRestart.addEventListener("click", resetState);
+
+window.addEventListener("keydown", (e) => {
+  if (e.code === "KeyW" || e.code === "ArrowUp" || e.code === "Space") input.gas = true;
+  if (e.code === "KeyD" || e.code === "ArrowRight") input.right = true;
+});
+window.addEventListener("keyup", (e) => {
+  if (e.code === "KeyW" || e.code === "ArrowUp" || e.code === "Space") input.gas = false;
+  if (e.code === "KeyD" || e.code === "ArrowRight") input.right = false;
+});
+const bindHold = (el: HTMLElement, keyName: "gas" | "right") => {
+  el.addEventListener("pointerdown", (e) => { e.preventDefault(); input[keyName] = true; });
+  el.addEventListener("pointerup", () => { input[keyName] = false; });
+  el.addEventListener("pointercancel", () => { input[keyName] = false; });
+  el.addEventListener("touchstart", (e) => { e.preventDefault(); input[keyName] = true; }, { passive: false });
+  el.addEventListener("touchend", () => { input[keyName] = false; });
+};
+bindHold(btnGas, "gas");
+bindHold(btnSteerRight, "right");
+
+const loop = () => {
+  if (state.phase === "playing") {
+    state.tick += 1;
+    let deltaDist = 0;
+    if (input.gas) {
+      deltaDist = 0.28;
+      state.carZ -= deltaDist;
+      state.playerY -= 1.2;
+      state.score += 5;
+    }
+    if (input.right) {
+      state.playerX += 3.2;
+      state.steerRad = Math.min(0.36, state.steerRad + 0.08);
+    } else {
+      state.steerRad *= 0.85;
+    }
+    heroGroup.position.set((state.playerX - 160) * 0.02, 0, state.carZ);
+    wheelController?.step({ deltaDistance: deltaDist, steerAngle: state.steerRad });
+    for (let i = 0; i < ambientTrackMarkers.length; i++) {
+      const m = ambientTrackMarkers[i]!;
+      m.position.x = Math.sin(state.tick * 0.14 + i) * 4.5;
+      m.rotation.y = state.tick * 0.09 + i * 0.5;
+    }
+    skySun.position.x = Math.sin(state.tick * 0.08) * 6;
+    camera.position.set(heroGroup.position.x, 3.8, heroGroup.position.z + 7.5);
+    camera.lookAt(heroGroup.position.x, 0.5, heroGroup.position.z);
+  }
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+};
+requestAnimationFrame(loop);
+
+(window as unknown as Record<string, unknown>).__PRESSMAKE__ = {
+  schemaVersion: 1,
+  isReady: () => rigReady,
+  getSnapshot: () => ({
+    schemaVersion: 1,
+    phase: state.phase,
+    tick: state.tick,
+    seed: state.seed,
+    sceneId: state.sceneId,
+    recentEvents: [...state.recentEvents],
+    metrics: {
+      score: state.score,
+      hull: state.hull,
+      maxHull: state.maxHull,
+      ringsPassed: state.ringsPassed,
+      upgradeCount: state.upgradeCount,
+      boostCharge: state.boostCharge,
+      playerX: state.playerX,
+      playerY: state.playerY,
+      carZ: state.carZ,
+      audioMuted: false,
+      audioUnlocked: true,
+      audioContextState: "running",
+      audioCueCount: 1,
+      audioPeakDelta: 0.2,
+    },
+    objects: [],
+  }),
+};
+`;
+
+    await writeFile(path.join(init.workspaceDir, "src", "main.ts"), acMainTs, "utf8");
+    const adapter = new threeEngineMod.Three3DEngineAdapter();
+    const validation = await adapter.validate(init.workspaceDir, DEFAULT_LIMITS);
+    expect(validation.ok, JSON.stringify(validation.issues)).toBe(true);
+
+    const outDir = path.join(workRoot, "dist");
+    const artifact = await adapter.build(init.workspaceDir, outDir, DEFAULT_LIMITS);
+
+    const profile: PlaytestProfile = {
+      engineId: "three-3d",
+      viewports: [
+        { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+        { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+      ],
+      bootTimeoutMs: 14_000,
+      requiresWebGL: false,
+      requireHardware3D: false,
+      requireAudioResponse: false,
+      requiresPressMakeHook: true,
+      allowSmokePromotion: false,
+      enforceDesktopNoTouchControls: true,
+      requiresFourWheelRotation: true,
+      mandatoryAssertions: [
+        "boot_no_errors",
+        "seed_and_scene_bound",
+        "start_transitions_to_playing",
+        "real_input_moves_player",
+        "restart_resets_state_cleanly",
+        "no_horizontal_overflow",
+      ],
+      defaultSeed: 42,
+      defaultSceneId: "circuit",
+    };
+
+    const runner = new PlaywrightPlaytestRunner();
+    const ev = await runner.run({
+      artifact,
+      profile,
+      seed: 42,
+      startSceneId: "circuit",
+      evidenceOutputDir: path.join(workRoot, "evidence"),
+      evidenceBaseDir: workRoot,
+    });
+
+    expect(ev.testSuiteVersion).toBe("1.1.0");
+    expect(ev.promotable, JSON.stringify({ assertions: ev.assertions, wheel: ev.wheelRotationEvidence, quality: ev.qualityAssessment, consoleErrors: ev.consoleErrors, pageErrors: ev.pageErrors })).toBe(true);
+    expect(ev.wheelRotationEvidence).toHaveLength(2);
+    for (const vpId of ["desktop", "mobile"] as const) {
+      const wheelEv = ev.wheelRotationEvidence?.find((w) => w.viewportId === vpId);
+      expect(wheelEv).toMatchObject({
+        viewportId: vpId,
+        wheelCount: 4,
+        usedFallbackOrAccentOnly: false,
+        passed: true,
+      });
+      expect(wheelEv!.straightDisplacementMeters).toBeGreaterThanOrEqual(0.35);
+      expect(wheelEv!.frontSteerDeflectionRad).toBeGreaterThanOrEqual(0.06);
+      expect(wheelEv!.caliperMaxSpinDeltaRad ?? 0).toBeLessThanOrEqual(0.05);
+      expect(wheelEv!.caliperSteerFollowsFront).toBe(true);
     }
   }, 180_000);
 });

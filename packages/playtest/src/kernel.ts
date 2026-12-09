@@ -9,3 +9,10 @@ export { executeGameSelfTests } from "./game-self-tests.js";
 export * from "./delivery-health-gate.js";
 export * from "./smoke-helpers.js";
 export * from "./play-session.js";
+export {
+  IN_PAGE_INSPECT_OUTCOME_UI_FN,
+  runTerminalPlaytestForViewport,
+  type InspectedOutcomeDialog,
+  type TerminalProbeHostHooks,
+  type TerminalProbeSession,
+} from "./terminal-probe.js";

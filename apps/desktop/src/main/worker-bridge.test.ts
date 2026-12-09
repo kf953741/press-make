@@ -4,7 +4,7 @@ import path from "node:path";
 import type { UnifiedHostToolCallbacks } from "@pressmake/agent";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
-import { PlaytestEvidenceSchema } from "@pressmake/protocol";
+import { PLAYTEST_SUITE_VERSION, PlaytestEvidenceSchema } from "@pressmake/protocol";
 import {
   CasVerificationEvidenceStore,
   makeInitialEmptySessionSnapshot,
@@ -115,7 +115,7 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
   } as unknown as DesktopAiRuntime;
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "fixture", engineOptions: {}, aiRuntime: runtime,
-    playtest: { suiteVersion: "1.0.0", run: playtest },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, run: playtest },
   });
   const orphan = path.join(fixture.root, "candidate-staging", "run-old");
   let buildSignal: AbortSignal | undefined;
@@ -204,7 +204,7 @@ it("routes an editing agent's play session through the worker using its staging 
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "fixture", engineOptions: {},
     aiRuntime: { releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}), runAgentTurn: run } as unknown as DesktopAiRuntime,
-    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, async run() { throw new Error("Unexpected Playtest"); } },
   });
   try {
     await bridge.start();
@@ -241,7 +241,7 @@ it("reuses the desktop agent's full candidate playtest when committing the same 
     return PlaytestEvidenceSchema.parse({
       evidenceId: "ev-desktop-fixture",
       artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: "1.0.0",
+      testSuiteVersion: PLAYTEST_SUITE_VERSION,
       seed: params.seed,
       startSceneId: params.startSceneId,
       gameplayMode: params.profile.gameplayMode ?? "action",
@@ -288,7 +288,7 @@ it("reuses the desktop agent's full candidate playtest when committing the same 
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "fixture", engineOptions: {},
     aiRuntime: { releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}), runAgentTurn: run } as unknown as DesktopAiRuntime,
-    playtest: { suiteVersion: "1.0.0", run: playtest },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, run: playtest },
   });
   try {
     await bridge.start();
@@ -334,7 +334,7 @@ it.each([
   };
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "fixture", engineOptions: {},
-    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, async run() { throw new Error("Unexpected Playtest"); } },
   });
   try {
     await bridge.start();
@@ -365,7 +365,7 @@ it.each(["processWorkspaceImage", "synthesizeProceduralAudio"] as const)(
     fixture.attach = attachStudioHost;
     const playtest = vi.fn<PlaytestExecutor["run"]>(async () => { throw new Error("Unexpected Playtest"); });
     const bridge = new StudioWorkerBridge({
-      workerEntryPath: "fixture", engineOptions: {}, playtest: { suiteVersion: "1.0.0", run: playtest },
+      workerEntryPath: "fixture", engineOptions: {}, playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, run: playtest },
     });
     const build = vi.spyOn(Phaser2DEngineAdapter.prototype, "build");
     try {
@@ -459,7 +459,7 @@ it("M5: bridges run_tts_gen, LAN preview RPCs, and chat session reset/compact be
     workerEntryPath: "fixture",
     engineOptions: {},
     aiRuntime: runtime,
-    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, async run() { throw new Error("Unexpected Playtest"); } },
   });
   try {
     await bridge.start();
@@ -549,7 +549,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
     return {
       evidenceId: `ev-${recordedFastSmoke.length}`,
       artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: "1.0.0",
+      testSuiteVersion: PLAYTEST_SUITE_VERSION,
       seed: params.seed,
       startSceneId: params.startSceneId,
       gameplayMode: params.profile.gameplayMode ?? "action",
@@ -573,7 +573,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "fixture",
     engineOptions: {},
-    playtest: { suiteVersion: "1.0.0", run: playtest },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, run: playtest },
     aiRuntime: { generateImage, recoverWorkerImage, releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}) } as unknown as DesktopAiRuntime,
   });
   try {
@@ -703,7 +703,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
     return PlaytestEvidenceSchema.parse({
       evidenceId: `ev-${Math.random().toString(36).slice(2)}`,
       artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: "1.0.0",
+      testSuiteVersion: PLAYTEST_SUITE_VERSION,
       seed: params.seed,
       startSceneId: params.startSceneId,
       gameplayMode: params.profile.gameplayMode ?? "action",
@@ -782,7 +782,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
   const bridge = new StudioWorkerBridge({
     workerEntryPath: "unused-in-mock",
     engineOptions: {},
-    playtest: { suiteVersion: "1.0.0", run: playtestRun },
+    playtest: { suiteVersion: PLAYTEST_SUITE_VERSION, run: playtestRun },
     sharedVerificationTransport,
   });
 
