@@ -1,7 +1,12 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProjectMeta } from "@pressmake/protocol";
-import { buildSystemPrompt, resolvePromptToolSurface } from "./prompt-budget.js";
+import {
+  CREATOR_REPORTING_PROMPT_BLOCK,
+  buildCreatorReportingPromptBlock,
+  buildSystemPrompt,
+  resolvePromptToolSurface,
+} from "./prompt-budget.js";
 import { listAvailableSkills, resolveInvokedSkills } from "./skills.js";
 
 function makeProject(overrides: Partial<ProjectMeta> = {}): ProjectMeta {
@@ -183,5 +188,101 @@ describe("prompt-budget — KV-cache layering, turnKind scoping & unified tool s
     expect(phaserEditInvoked.promptMeta.truncated).toBe(false);
     // >= 35% reduction vs 29,043 BEFORE baseline (<= 18,877 chars)
     expect(phaserEditSys.length).toBeLessThanOrEqual(18_877);
+
+    // Creator reporting constraint injected into Layer 1 (stable prefix) still meets ALL budgets!
+    const threeCreateCreatorSys = buildSystemPrompt(
+      threeBlank,
+      "## Versioned Design Constraints (Sunlit Drift 3D)",
+      [threeCreateInvoked.block, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "create" },
+    );
+    const threeEditCreatorSys = buildSystemPrompt(
+      threeBlank,
+      "## Versioned Design Constraints (Sunlit Drift 3D)",
+      [threeEditInvoked.block, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "edit" },
+    );
+    const phaserEditCreatorSys = buildSystemPrompt(
+      phaserTemplate,
+      "## Versioned Design Constraints (Sunlit Cove)",
+      [phaserEditInvoked.block, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "edit" },
+    );
+    expect(threeCreateCreatorSys.length).toBeLessThanOrEqual(40_039);
+    expect(threeEditCreatorSys.length).toBeLessThanOrEqual(25_286);
+    expect(phaserEditCreatorSys.length).toBeLessThanOrEqual(18_877);
+  });
+
+  it("injects the short fixed Creator reporting constraint into Layer 1 ONLY when opted in, keeping Developer/CLI output untouched and KV-cache prefix byte-identical", () => {
+    const snippet = buildCreatorReportingPromptBlock();
+    expect(snippet).toBe(CREATOR_REPORTING_PROMPT_BLOCK);
+    expect(snippet.length).toBeLessThanOrEqual(240);
+    expect(snippet).toContain("3-5");
+    expect(snippet).toContain("file://");
+    expect(snippet).toContain("paths");
+    expect(snippet).toContain("source filenames");
+    expect(snippet).toContain("function names");
+    expect(snippet).toContain("internal gate");
+
+    const project = makeProject({ sceneAuditPolicy: { lighting: "daylight", setting: "land" } });
+    const skillBlock = "## Project Craft Skills\n### $three-3d-creator (three-3d-creator · engine)\nKeep 60 Hz sim.";
+    const constraints = "## Versioned Design Constraints (Sunlit Drift 3D)\nCore Loop: Drift and boost.";
+    const dynamicHint = "Pending media receipt: op-999";
+
+    // Default Developer/CLI call does NOT inject the Creator reporting snippet
+    const devPrompt = buildSystemPrompt(project, constraints, [skillBlock, dynamicHint], { turnKind: "create" });
+    expect(devPrompt).not.toContain(CREATOR_REPORTING_PROMPT_BLOCK);
+
+    // Creator flow via extraSystemPromptBlocks OR creatorReporting option promotes snippet into Layer 1 once
+    const creatorCreateViaBlock = buildSystemPrompt(
+      project,
+      constraints,
+      [skillBlock, dynamicHint, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "create" },
+    );
+    const creatorCreateViaOpt = buildSystemPrompt(project, constraints, [skillBlock, dynamicHint], {
+      turnKind: "create",
+      creatorReporting: true,
+    });
+    const creatorEditViaBlock = buildSystemPrompt(
+      project,
+      constraints,
+      [skillBlock, dynamicHint, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "edit" },
+    );
+    const creatorRepairViaBlock = buildSystemPrompt(
+      project,
+      constraints,
+      [skillBlock, dynamicHint, CREATOR_REPORTING_PROMPT_BLOCK],
+      { turnKind: "repair" },
+    );
+
+    expect(creatorCreateViaBlock).toBe(creatorCreateViaOpt);
+    // Appears strictly once, inside Layer 1 (before Layer 2 skills and Layer 3 dynamic constraints)
+    expect(creatorCreateViaBlock.split(CREATOR_REPORTING_PROMPT_BLOCK)).toHaveLength(2);
+    const layer1End = creatorCreateViaBlock.indexOf("\n\n");
+    const layer1Prefix = creatorCreateViaBlock.slice(0, layer1End);
+    const developerLayer1 = devPrompt.slice(0, devPrompt.indexOf("\n\n"));
+    expect(layer1Prefix).toBe(`${developerLayer1}\n${CREATOR_REPORTING_PROMPT_BLOCK}`);
+    expect(layer1Prefix).toContain(CREATOR_REPORTING_PROMPT_BLOCK);
+    expect(creatorEditViaBlock.startsWith(layer1Prefix)).toBe(true);
+    expect(creatorRepairViaBlock.startsWith(layer1Prefix)).toBe(true);
+    expect(creatorCreateViaBlock.indexOf(CREATOR_REPORTING_PROMPT_BLOCK)).toBeLessThan(
+      creatorCreateViaBlock.indexOf("## Project Craft Skills"),
+    );
+    expect(creatorCreateViaBlock.indexOf("## Project Craft Skills")).toBeLessThan(
+      creatorCreateViaBlock.indexOf("## Versioned Design Constraints"),
+    );
+    expect(creatorCreateViaBlock.indexOf("## Versioned Design Constraints")).toBeLessThan(
+      creatorCreateViaBlock.indexOf(dynamicHint),
+    );
+    // Edit follow-up stays well under 0.55x create budget
+    const createBare = buildSystemPrompt(project, "## Constraints", [CREATOR_REPORTING_PROMPT_BLOCK], {
+      turnKind: "create",
+    });
+    const editBare = buildSystemPrompt(project, "## Constraints", [CREATOR_REPORTING_PROMPT_BLOCK], {
+      turnKind: "edit",
+    });
+    expect(editBare.length).toBeLessThan(createBare.length * 0.55);
   });
 });
