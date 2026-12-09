@@ -6,6 +6,15 @@ export type PromptTurnKind = "create" | "edit" | "repair";
 export interface BuildSystemPromptOptions {
   toolSurface?: PromptToolSurface;
   turnKind?: PromptTurnKind;
+  /** Injects the fixed Creator natural-language reporting constraint into Layer 1 (stable prefix). */
+  creatorReporting?: boolean;
+}
+
+export const CREATOR_REPORTING_PROMPT_BLOCK =
+  "Creator reply: write 3-5 sentences in the user's language on what is playable now, how to play, and any known limit. Omit file:// links, paths, source filenames, function names, and internal gate fields.";
+
+export function buildCreatorReportingPromptBlock(): string {
+  return CREATOR_REPORTING_PROMPT_BLOCK;
 }
 
 export function resolvePromptToolSurface(explicit?: PromptToolSurface): PromptToolSurface {
@@ -36,7 +45,7 @@ function isSkillGuidanceBlock(block: string): boolean {
   );
 }
 
-function buildStableContractLayer(project: ProjectMeta): string {
+function buildStableContractLayer(project: ProjectMeta, includeCreatorReporting = false): string {
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
     "Use ONLY the provided workspace tools; edit in small coherent steps (<=1 substantial or <=2 small files per step; wait for write results) and finish in the same turn.",
@@ -46,6 +55,7 @@ function buildStableContractLayer(project: ProjectMeta): string {
     project.sceneAuditPolicy
       ? `Live scene audit required on both viewports (${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting}): register gameplay renderer/scene/camera and keep the playable subject readable.`
       : "",
+    includeCreatorReporting ? CREATOR_REPORTING_PROMPT_BLOCK : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -230,9 +240,14 @@ export function buildSystemPrompt(
 
   const skillBlocks: string[] = [];
   const dynamicExtraBlocks: string[] = [];
+  let includeCreatorReporting = Boolean(options?.creatorReporting);
   for (const rawBlock of extraSystemPromptBlocks) {
     const trimmed = rawBlock.trim();
     if (!trimmed) continue;
+    if (trimmed === CREATOR_REPORTING_PROMPT_BLOCK) {
+      includeCreatorReporting = true;
+      continue;
+    }
     if (isSkillGuidanceBlock(trimmed)) {
       skillBlocks.push(trimmed);
     } else {
@@ -241,7 +256,7 @@ export function buildSystemPrompt(
   }
 
   // Layer 1: Stable safety / quality / contract prefix
-  const layer1 = buildStableContractLayer(project);
+  const layer1 = buildStableContractLayer(project, includeCreatorReporting);
 
   // Layer 2: Engine + turn-scoped guidance + scoped skill guidance
   const hasLookSpec = skillBlocks.some((block) => block.includes("<pressmake-look-spec"));

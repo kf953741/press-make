@@ -391,6 +391,44 @@ export const ExperienceProbeSchema = z.object({
 }).strict();
 export type ExperienceProbe = z.infer<typeof ExperienceProbeSchema>;
 
+export const TerminalOutcomeKindSchema = z.enum(["cleared", "failed"]);
+export type TerminalOutcomeKind = z.infer<typeof TerminalOutcomeKindSchema>;
+
+export const TerminalNearFinishSetupSchema = z.object({
+  hookId: z.string().trim().min(1).max(80).default("near_finish"),
+  params: z.record(z.union([z.string().max(120), z.boolean(), z.number().finite()])).optional(),
+}).strict();
+export type TerminalNearFinishSetup = z.infer<typeof TerminalNearFinishSetupSchema>;
+
+export const TerminalOutcomeProbeSpecSchema = z.object({
+  outcome: TerminalOutcomeKindSchema,
+  action: z.string().trim().min(1).max(320),
+  expected: z.string().trim().min(1).max(500),
+  setup: TerminalNearFinishSetupSchema.optional(),
+  metric: z.object({ name: z.string().trim().min(1).max(80), equals: replayMetricValue }).strict().optional(),
+  settleMs: z.number().int().min(0).max(1500).optional(),
+  desktop: replaySequence.refine(inputs => inputs.every(input => input.type !== "drag" || !input.cancel), "Touch cancellation requires a mobile viewport"),
+  mobile: mobileReplaySequence,
+  "mobile-landscape": mobileReplaySequence.optional(),
+}).strict();
+export type TerminalOutcomeProbeSpec = z.infer<typeof TerminalOutcomeProbeSpecSchema>;
+
+export const TerminalPlaytestSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("endless"),
+    reason: z.string().trim().min(1).max(240).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("finite"),
+    outcomes: z.array(TerminalOutcomeProbeSpecSchema).min(1).max(2).refine(
+      (list) => new Set(list.map((item) => item.outcome)).size === list.length,
+      "Terminal playtest outcomes must have unique outcome kinds",
+    ),
+    requireRestartAfterOutcome: z.boolean().default(true),
+  }).strict(),
+]);
+export type TerminalPlaytest = z.infer<typeof TerminalPlaytestSchema>;
+
 const optionalProse = z.string().trim().min(1).optional();
 const proseList = (max: number) => z.array(z.string().trim().min(1)).max(max);
 
@@ -756,6 +794,8 @@ export const DesignConstraintsSchema = z
     /** Optional full Game Director Specification locked from Plan Mode or first-turn bootstrap. */
     directorSpec: DirectorSpecSchema.optional(),
     experienceProbe: ExperienceProbeSchema.optional(),
+    /** Optional terminal reachability contract (`finite` requires real outcome + single dialog + clean restart; `endless` skips terminal probe). */
+    terminalPlaytest: TerminalPlaytestSchema.optional(),
     /** Optional top-level genre anchor (mirrors directorSpec.genreAnchor for non-plan bootstraps). */
     genreAnchor: GenreAnchorSchema.optional(),
     /** Optional top-level progression arc. */

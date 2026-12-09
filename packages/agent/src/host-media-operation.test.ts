@@ -171,10 +171,13 @@ it("returns the verified model hash that the creator uses in the asset manifest"
       "pressmake_generate_3d_model",
       { prompt: "A new landmark", outputPath },
     );
+    const published = await readFile(path.join(workspaceDir, outputPath));
+    const publishedReport = inspectGlbBuffer(published);
+    expect(publishedReport.valid).toBe(true);
+    expect(publishedReport.extensionsUsed).toContain("KHR_draco_mesh_compression");
     expect(result).toMatchObject({
-      ok: true, details: { outputPath, provider: "voxa3d", sha256: sha256Hex(glb) },
+      ok: true, details: { outputPath, provider: "voxa3d", sha256: sha256Hex(published) },
     });
-    expect(await readFile(path.join(workspaceDir, outputPath))).toEqual(glb);
   } finally {
     await rm(workspaceDir, { recursive: true, force: true });
   }

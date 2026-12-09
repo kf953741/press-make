@@ -30,6 +30,7 @@ export type AudioIntentReasonCode =
   | "ok_builtin_explicit"
   | "ok_builtin_auto"
   | "ok_builtin_preview"
+  | "ok_ambient_loop_fallback"
   | "provider_not_found"
   | "provider_disabled"
   | "capability_unsupported"
@@ -51,6 +52,32 @@ export type AudioIntentReasonCode =
   | "playback_decode_failed"
   | "no_provider_available";
 
+export const AUDIO_PROVIDER_ERROR_CODES = [
+  "subscription_required",
+  "feature_not_available",
+  "model_access_denied",
+  "insufficient_credits",
+  "quota_exceeded",
+  "rate_limit_exceeded",
+  "concurrent_limit_exceeded",
+] as const;
+
+export type AudioProviderErrorCode = (typeof AUDIO_PROVIDER_ERROR_CODES)[number];
+
+export const AUDIO_PROVIDER_ERROR_CATEGORIES = [
+  "auth_or_plan",
+  "model_unavailable",
+  "credits_or_quota",
+  "rate_or_concurrency",
+  "payment_unknown",
+  "validation",
+  "server_or_network_unknown",
+] as const;
+
+export type AudioProviderErrorCategory = (typeof AUDIO_PROVIDER_ERROR_CATEGORIES)[number];
+
+export type AudioFallbackKind = "model_fallback" | "ambient_loop" | "builtin_preview";
+
 export interface AudioProvenanceReceipt {
   readonly projectId: string;
   readonly sessionId?: string;
@@ -71,6 +98,15 @@ export interface AudioProvenanceReceipt {
   readonly userNotice?: string;
   readonly originExternalProvider?: string;
   readonly originExternalOperationId?: string;
+  readonly httpStatus?: number;
+  readonly providerErrorCode?: AudioProviderErrorCode;
+  readonly providerErrorCategory?: AudioProviderErrorCategory;
+  readonly providerRequestId?: string;
+  readonly safeDiagnostic?: string;
+  readonly fallbackKind?: AudioFallbackKind;
+  readonly firstFailureDiagnostic?: string;
+  readonly firstFailureCode?: AudioProviderErrorCode;
+  readonly firstFailureHttpStatus?: number;
 }
 
 export interface ProceduralAudioConsent {
@@ -80,6 +116,7 @@ export interface ProceduralAudioConsent {
   readonly sessionId?: string;
   readonly operationId: string;
   readonly capability: AudioCapability | "procedural";
+  readonly alternativeKind?: "builtin_preview" | "ambient_loop";
   readonly originExternalProvider?: string;
   readonly originExternalOperationId?: string;
   readonly issuedAtMs?: number;
@@ -127,6 +164,11 @@ export interface AudioProviderErrorClassification {
   readonly httpStatus?: number;
   readonly confirmedNotExecuted: boolean;
   readonly safeDiagnostic: string;
+  readonly providerErrorCode?: AudioProviderErrorCode;
+  readonly providerErrorCategory?: AudioProviderErrorCategory;
+  readonly safeProviderReason?: string;
+  readonly providerRequestId?: string;
+  readonly retryAfterMs?: number;
 }
 
 export class AudioIntentPolicyError extends Error {
@@ -158,6 +200,11 @@ export interface TaggedAudioProviderError extends Error {
   audioReasonCode?: AudioIntentReasonCode;
   httpStatus?: number;
   confirmedNotExecuted?: boolean;
+  providerErrorCode?: AudioProviderErrorCode;
+  providerErrorCategory?: AudioProviderErrorCategory;
+  safeProviderReason?: string;
+  providerRequestId?: string;
+  retryAfterMs?: number;
 }
 
 export const PROCEDURAL_AUDIO_PROVIDER_ID = "pressmake-procedural";
@@ -195,6 +242,16 @@ const EXTRA_HEADER_SECRET_RE =
 const EXTRA_AUTH_SCHEME_RE = /(\b(?:Bearer|Key)\s+)(?:\[REDACTED_SECRET\]|[A-Za-z0-9._~+/=-]{4,})/gi;
 const EXTRA_TOKEN_PREFIX_RE = /\b(?:(?:sk|tsk|msy)[_-]|xi_|xi-(?!api-key\b))[A-Za-z0-9._-]{6,}\b/gi;
 const SAFE_REMOTE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_PROVIDER_REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$/;
+const DIAGNOSTIC_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const DIAGNOSTIC_ACCOUNT_KV_RE =
+  /\b(?:account|user|org|organization|workspace|customer|team|tenant|subscription)[_-]?id["']?\s*[:=]\s*["']?[^\s,;}"']+/gi;
+const DIAGNOSTIC_LOCAL_PATH_RE =
+  /(?:[A-Za-z]:\\[^\s"'<>)}\]]+|\\\\[^\s\\"'<>)}\]]+\\[^\s"'<>)}\]]+|(?:^|[\s("'`])\/(?:Users|home|var|tmp|private|etc|opt|Library|Applications|Volumes)\/[^\s"'<>)}\]]+)/gi;
+const DIAGNOSTIC_HTML_TAG_RE = /<[^>]{1,200}>/g;
+const AUDIO_PROVIDER_ERROR_CODE_SET: ReadonlySet<string> = new Set(AUDIO_PROVIDER_ERROR_CODES);
+const AUDIO_PROVIDER_ERROR_CATEGORY_SET: ReadonlySet<string> = new Set(AUDIO_PROVIDER_ERROR_CATEGORIES);
+const AUDIO_FALLBACK_KIND_SET: ReadonlySet<string> = new Set(["model_fallback", "ambient_loop", "builtin_preview"]);
 
 export function isProceduralAudioProviderId(providerId: string | null | undefined): boolean {
   const normalized = providerId?.trim().toLowerCase();
@@ -275,6 +332,116 @@ export function formatAudioPlaybackFallbackWarning(cueLabel: string): string {
   return `本局的「${safeLabel}」音效读取失败，暂用内置音效。`;
 }
 
+export function formatAmbientLoopFallbackBadge(originExternalProviderName?: string): string {
+  const cleanOrigin = originExternalProviderName?.trim();
+  const safeOrigin = cleanOrigin ? redactAudioDiagnostics(cleanOrigin) : "ElevenLabs";
+  return `连续氛围声 · ${safeOrigin} 音效循环（原 ${safeOrigin} 音乐未完成）`;
+}
+
+export function formatAudioProviderDetailedUnavailableNotice(params: {
+  providerName: string;
+  capability: AudioCapability;
+  classification: AudioProviderErrorClassification;
+  canOfferAmbientLoop?: boolean;
+}): string {
+  const { providerName, capability, classification, canOfferAmbientLoop } = params;
+  const safeName = redactAudioDiagnostics(providerName.trim() || "外部音频服务商");
+  const capLabel = audioCapabilityLabelZh(capability);
+  const altHint =
+    capability === "music" && canOfferAmbientLoop
+      ? "或选择「连续氛围声」/「试用内置音乐」"
+      : `或选择「试用内置${capLabel}」`;
+
+  switch (classification.providerErrorCode) {
+    case "subscription_required":
+      return `${safeName} ${capLabel}需要更高订阅套餐（subscription_required），${altHint}。`;
+    case "feature_not_available":
+      return `${safeName} 当前账号未开放此${capLabel}功能（feature_not_available），${altHint}。`;
+    case "model_access_denied":
+      return `${safeName} 所选${capLabel}模型暂不可用（model_access_denied），请切换模型，${altHint}。`;
+    case "insufficient_credits":
+      return `${safeName} 账户额度不足（insufficient_credits），请充值后重试，${altHint}。`;
+    case "quota_exceeded":
+      return `${safeName} 已达账户配额上限（quota_exceeded），请检查额度，${altHint}。`;
+    case "rate_limit_exceeded":
+      return `${safeName} 请求频率受限（rate_limit_exceeded），请稍后重试，${altHint}。`;
+    case "concurrent_limit_exceeded":
+      return `${safeName} 并发请求数达上限（concurrent_limit_exceeded），请稍后重试，${altHint}。`;
+    default:
+      if (classification.httpStatus === 402 || classification.providerErrorCategory === "payment_unknown") {
+        return `${safeName} ${capLabel}暂不可用（HTTP 402，服务商未提供具体原因）。请检查账户或订阅状态，${altHint}。`;
+      }
+      if (classification.httpStatus === 429) {
+        return `${safeName} 暂时限制${capLabel}请求（HTTP 429），请稍后重试，${altHint}。`;
+      }
+      return formatAudioProviderUnavailableNotice(providerName, capability);
+  }
+}
+
+export function isKnownAudioProviderErrorCode(value: unknown): value is AudioProviderErrorCode {
+  return typeof value === "string" && AUDIO_PROVIDER_ERROR_CODE_SET.has(value);
+}
+
+export function isKnownAudioProviderErrorCategory(value: unknown): value is AudioProviderErrorCategory {
+  return typeof value === "string" && AUDIO_PROVIDER_ERROR_CATEGORY_SET.has(value);
+}
+
+export function sanitizeAudioProviderDiagnosticText(
+  text: string,
+  secrets: readonly (string | null | undefined)[] = [],
+  maxChars = 180,
+): string {
+  if (!text) return "";
+  let out = redactAudioDiagnostics(text, secrets);
+  out = out.replace(DIAGNOSTIC_HTML_TAG_RE, " ");
+  out = out.replace(DIAGNOSTIC_EMAIL_RE, "[REDACTED_ACCOUNT]");
+  out = out.replace(DIAGNOSTIC_ACCOUNT_KV_RE, "[REDACTED_ACCOUNT]");
+  out = out.replace(DIAGNOSTIC_LOCAL_PATH_RE, (match) => (match.startsWith(" ") ? " [REDACTED_PATH]" : "[REDACTED_PATH]"));
+  out = out.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  const limit = Math.max(16, Math.min(300, Math.floor(maxChars)));
+  return out.length > limit ? `${out.slice(0, limit - 1).trimEnd()}…` : out;
+}
+
+export function sanitizeProviderRequestId(
+  rawId: string | null | undefined,
+  secrets: readonly (string | null | undefined)[] = [],
+): string | undefined {
+  const clean = rawId?.trim();
+  if (!clean || !SAFE_PROVIDER_REQUEST_ID_RE.test(clean)) return undefined;
+  if (clean.includes("@") || clean.includes("/") || clean.includes("\\")) return undefined;
+  if (/^(?:sk|tsk|msy|xi)[_-]/i.test(clean)) return undefined;
+  const redacted = redactAudioDiagnostics(clean, secrets);
+  if (redacted !== clean || redacted.includes("[REDACTED")) return undefined;
+  return clean;
+}
+
+export function parseRetryAfterHeaderMs(
+  headerValue: string | null | undefined,
+  nowMs = Date.now(),
+): number | undefined {
+  const raw = headerValue?.trim();
+  if (!raw || raw.length > 64) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.min(3_600_000, Math.round(seconds * 1000));
+  }
+  const parsedDate = Date.parse(raw);
+  if (!Number.isFinite(parsedDate)) return undefined;
+  return Math.min(3_600_000, Math.max(0, Math.round(parsedDate - nowMs)));
+}
+
+export function deriveAudioFallbackSubKey(
+  rootOperationId: string,
+  kind: "model" | "ambient",
+  discriminator: string,
+): string {
+  const cleanRoot = rootOperationId.trim();
+  const digest = sha256Hex(Buffer.from(`${cleanRoot}\0${kind}\0${discriminator.trim()}`)).slice(0, 16);
+  const safePrefix = cleanRoot.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 72) || "op";
+  return `${safePrefix}-fb-${kind}-${digest}`;
+}
+
 /**
  * Strict redaction utility for all audio notices, receipts, media journal records,
  * turn events, IPC payloads, and logs. Strips API keys, auth headers, query tokens,
@@ -346,6 +513,36 @@ export function sanitizeAudioReceipt(
     typeof receipt.artifactSha256 === "string" && /^[0-9a-f]{64}$/i.test(receipt.artifactSha256.trim())
       ? receipt.artifactSha256.trim().toLowerCase()
       : undefined;
+  const safeHttpStatus =
+    typeof receipt.httpStatus === "number" && Number.isInteger(receipt.httpStatus) &&
+    receipt.httpStatus >= 100 && receipt.httpStatus <= 599
+      ? receipt.httpStatus
+      : undefined;
+  const safeProviderErrorCode = isKnownAudioProviderErrorCode(receipt.providerErrorCode)
+    ? receipt.providerErrorCode
+    : undefined;
+  const safeProviderErrorCategory = isKnownAudioProviderErrorCategory(receipt.providerErrorCategory)
+    ? receipt.providerErrorCategory
+    : undefined;
+  const safeProviderRequestId = sanitizeProviderRequestId(receipt.providerRequestId, secrets);
+  const safeDiagnostic = receipt.safeDiagnostic
+    ? sanitizeAudioProviderDiagnosticText(receipt.safeDiagnostic, secrets, 180) || undefined
+    : undefined;
+  const safeFallbackKind =
+    typeof receipt.fallbackKind === "string" && AUDIO_FALLBACK_KIND_SET.has(receipt.fallbackKind)
+      ? receipt.fallbackKind
+      : undefined;
+  const safeFirstFailureDiagnostic = receipt.firstFailureDiagnostic
+    ? sanitizeAudioProviderDiagnosticText(receipt.firstFailureDiagnostic, secrets, 180) || undefined
+    : undefined;
+  const safeFirstFailureCode = isKnownAudioProviderErrorCode(receipt.firstFailureCode)
+    ? receipt.firstFailureCode
+    : undefined;
+  const safeFirstFailureHttpStatus =
+    typeof receipt.firstFailureHttpStatus === "number" && Number.isInteger(receipt.firstFailureHttpStatus) &&
+    receipt.firstFailureHttpStatus >= 100 && receipt.firstFailureHttpStatus <= 599
+      ? receipt.firstFailureHttpStatus
+      : undefined;
 
   return {
     projectId: cleanText(receipt.projectId) ?? "unknown-project",
@@ -369,6 +566,15 @@ export function sanitizeAudioReceipt(
     ...(safeNotice ? { userNotice: safeNotice } : {}),
     ...(safeOriginProvider ? { originExternalProvider: safeOriginProvider } : {}),
     ...(safeOriginOperationId ? { originExternalOperationId: safeOriginOperationId } : {}),
+    ...(safeHttpStatus !== undefined ? { httpStatus: safeHttpStatus } : {}),
+    ...(safeProviderErrorCode ? { providerErrorCode: safeProviderErrorCode } : {}),
+    ...(safeProviderErrorCategory ? { providerErrorCategory: safeProviderErrorCategory } : {}),
+    ...(safeProviderRequestId ? { providerRequestId: safeProviderRequestId } : {}),
+    ...(safeDiagnostic ? { safeDiagnostic } : {}),
+    ...(safeFallbackKind ? { fallbackKind: safeFallbackKind } : {}),
+    ...(safeFirstFailureDiagnostic ? { firstFailureDiagnostic: safeFirstFailureDiagnostic } : {}),
+    ...(safeFirstFailureCode ? { firstFailureCode: safeFirstFailureCode } : {}),
+    ...(safeFirstFailureHttpStatus !== undefined ? { firstFailureHttpStatus: safeFirstFailureHttpStatus } : {}),
   };
 }
 
@@ -378,12 +584,24 @@ export function tagAudioProviderError<T extends Error>(
     reasonCode: AudioIntentReasonCode;
     httpStatus?: number;
     confirmedNotExecuted?: boolean;
+    providerErrorCode?: AudioProviderErrorCode;
+    providerErrorCategory?: AudioProviderErrorCategory;
+    safeProviderReason?: string;
+    providerRequestId?: string;
+    retryAfterMs?: number;
   },
 ): T & TaggedAudioProviderError {
   const tagged = error as T & TaggedAudioProviderError;
   tagged.audioReasonCode = meta.reasonCode;
   if (meta.httpStatus !== undefined) tagged.httpStatus = meta.httpStatus;
   if (meta.confirmedNotExecuted !== undefined) tagged.confirmedNotExecuted = meta.confirmedNotExecuted;
+  if (meta.providerErrorCode) tagged.providerErrorCode = meta.providerErrorCode;
+  if (meta.providerErrorCategory) tagged.providerErrorCategory = meta.providerErrorCategory;
+  if (meta.safeProviderReason) tagged.safeProviderReason = meta.safeProviderReason;
+  if (meta.providerRequestId) tagged.providerRequestId = meta.providerRequestId;
+  if (meta.retryAfterMs !== undefined && Number.isFinite(meta.retryAfterMs) && meta.retryAfterMs >= 0) {
+    tagged.retryAfterMs = meta.retryAfterMs;
+  }
   return tagged;
 }
 
@@ -416,11 +634,33 @@ export function classifyAudioProviderError(
   const safeMessage = redactAudioDiagnostics(rawMessage, secrets);
 
   if (tagged?.audioReasonCode) {
+    const providerErrorCode = isKnownAudioProviderErrorCode(tagged.providerErrorCode)
+      ? tagged.providerErrorCode
+      : undefined;
+    const providerErrorCategory = isKnownAudioProviderErrorCategory(tagged.providerErrorCategory)
+      ? tagged.providerErrorCategory
+      : undefined;
+    const safeProviderReason = tagged.safeProviderReason
+      ? sanitizeAudioProviderDiagnosticText(tagged.safeProviderReason, secrets, 140) || undefined
+      : undefined;
+    const providerRequestId = sanitizeProviderRequestId(tagged.providerRequestId, secrets);
+    const retryAfterMs =
+      typeof tagged.retryAfterMs === "number" && Number.isFinite(tagged.retryAfterMs) && tagged.retryAfterMs >= 0
+        ? tagged.retryAfterMs
+        : undefined;
+    const baseDiag = safeProviderReason
+      ? `${safeProviderReason}${providerErrorCode ? ` [${providerErrorCode}]` : ""}${tagged.httpStatus ? ` (HTTP ${tagged.httpStatus}${providerRequestId ? `, request-id: ${providerRequestId}` : ""})` : providerRequestId ? ` (request-id: ${providerRequestId})` : ""}`
+      : `${safeDiagnosticForReason(tagged.audioReasonCode, tagged.httpStatus)}${providerRequestId ? ` [request-id: ${providerRequestId}]` : ""}`;
     return {
       reasonCode: tagged.audioReasonCode,
       ...(tagged.httpStatus !== undefined ? { httpStatus: tagged.httpStatus } : {}),
       confirmedNotExecuted: tagged.confirmedNotExecuted ?? false,
-      safeDiagnostic: safeDiagnosticForReason(tagged.audioReasonCode, tagged.httpStatus),
+      safeDiagnostic: sanitizeAudioProviderDiagnosticText(baseDiag, secrets, 180),
+      ...(providerErrorCode ? { providerErrorCode } : {}),
+      ...(providerErrorCategory ? { providerErrorCategory } : {}),
+      ...(safeProviderReason ? { safeProviderReason } : {}),
+      ...(providerRequestId ? { providerRequestId } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
 
@@ -750,6 +990,306 @@ function validateBoundConsent(params: {
     return { ok: false, reasonCode: "procedural_consent_mismatch" };
   }
   return { ok: true };
+}
+
+export interface AssertAmbientLoopFallbackParams {
+  readonly capability: AudioCapability;
+  readonly projectId?: string;
+  readonly sessionId?: string;
+  readonly operationId?: string;
+  readonly consent?: ProceduralAudioConsent | null;
+  readonly originExternalProvider?: string;
+  readonly originExternalOperationId?: string;
+  readonly providers?: readonly ProviderCatalogEntry[];
+}
+
+export interface AmbientLoopFallbackAuthorizationResult {
+  readonly authorized: true;
+  readonly alternativeKind: "ambient_loop";
+  readonly reasonCode: "ok_ambient_loop_fallback";
+  readonly badgeLabel: string;
+  readonly originExternalProvider?: string;
+  readonly originExternalOperationId?: string;
+}
+
+/**
+ * Verifies explicit, scope-bound user consent before substituting a failed music request
+ * with an ElevenLabs `/v1/sound-generation` looping ambient bed (`loop: true`).
+ * Never allows silently substituting music or shadowing the original operation ID.
+ */
+export function assertAmbientLoopFallbackAuthorized(
+  params: AssertAmbientLoopFallbackParams,
+): AmbientLoopFallbackAuthorizationResult {
+  const { capability, consent, providers } = params;
+  const originProvider = consent?.originExternalProvider ?? params.originExternalProvider;
+  const originOperationId = consent?.originExternalOperationId ?? params.originExternalOperationId;
+  const originName = originProvider
+    ? resolveAudioProviderDisplayName(originProvider, providers)
+    : "ElevenLabs";
+
+  if (capability !== "music" || !consent || consent.alternativeKind !== "ambient_loop") {
+    const notice = formatAudioProviderUnavailableNotice(originName, capability);
+    throw new AudioIntentPolicyError({
+      message: `${safeDiagnosticForReason("procedural_consent_required")}: ${notice}`,
+      reasonCode: "procedural_consent_required",
+      capability,
+      userNotice: notice,
+      ...(originProvider ? { requestedProvider: originProvider } : {}),
+      canOfferBuiltinPreview: true,
+    });
+  }
+
+  const check = validateBoundConsent({
+    consent,
+    capability: "music",
+    ...(params.projectId !== undefined ? { projectId: params.projectId } : {}),
+    ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+    ...(params.operationId !== undefined ? { operationId: params.operationId } : {}),
+  });
+  if (!check.ok || !originOperationId?.trim() || originOperationId.trim() === params.operationId?.trim()) {
+    const notice = formatAudioProviderUnavailableNotice(originName, "music");
+    throw new AudioIntentPolicyError({
+      message: `${safeDiagnosticForReason("procedural_consent_mismatch")}: ${notice}`,
+      reasonCode: check.ok ? "procedural_consent_mismatch" : check.reasonCode,
+      capability: "music",
+      userNotice: notice,
+      ...(originProvider ? { requestedProvider: originProvider } : {}),
+      canOfferBuiltinPreview: true,
+    });
+  }
+
+  return {
+    authorized: true,
+    alternativeKind: "ambient_loop",
+    reasonCode: "ok_ambient_loop_fallback",
+    badgeLabel: formatAmbientLoopFallbackBadge(originName),
+    ...(originProvider ? { originExternalProvider: originProvider } : {}),
+    originExternalOperationId: originOperationId.trim(),
+  };
+}
+
+export const DEFAULT_MAX_AUDIO_RATE_LIMIT_RETRIES = 1;
+export const DEFAULT_MAX_AUDIO_RETRY_AFTER_MS = 5_000;
+
+export interface MusicFailureRecoveryPlanParams {
+  readonly capability: AudioCapability;
+  readonly protocol?: SfxAdapterProtocol | MusicAdapterProtocol;
+  readonly providerId: string;
+  readonly operationId: string;
+  readonly requestedModel: string;
+  readonly availableModels?: readonly string[];
+  readonly classification: AudioProviderErrorClassification;
+  /** True when the user explicitly pinned a specific model/track and forbids automatic substitution. */
+  readonly strictModelRequired?: boolean;
+  /** True when caller permits a single bounded model-level fallback on explicit model_access_denied. */
+  readonly acceptModelFallback?: boolean;
+  readonly priorModelFallbackCount?: number;
+  readonly priorRateLimitRetries?: number;
+  readonly maxRateLimitRetries?: number;
+  readonly maxRetryAfterMs?: number;
+  readonly supportsAmbientLoopAlternative?: boolean;
+  readonly canOfferBuiltinPreview?: boolean;
+}
+
+export type MusicFailureRecoveryPlan =
+  | {
+      readonly action: "retry_same_request_after_delay";
+      readonly delayMs: number;
+      readonly attemptIndex: number;
+    }
+  | {
+      readonly action: "retry_alternate_model";
+      readonly fallbackModelId: string;
+      readonly fallbackIdempotencyKey: string;
+      readonly maxAttempts: 1;
+      readonly firstFailureCode: "model_access_denied";
+    }
+  | {
+      readonly action: "fail";
+      readonly canOfferAmbientLoopFallback: boolean;
+      readonly canOfferBuiltinPreview: boolean;
+      readonly reason:
+        | "strict_model_pinned"
+        | "fallback_not_accepted"
+        | "fallback_budget_exhausted"
+        | "endpoint_or_plan_denied"
+        | "credits_or_quota_exhausted"
+        | "rate_limit_exhausted"
+        | "unconfirmed_or_unknown_state"
+        | "no_alternate_model"
+        | "not_eligible";
+    };
+
+/**
+ * Pure recovery planner after an external audio generation failure:
+ * - Preserves the user's selected model first.
+ * - Allows bounded 429 Retry-After retry of the SAME request only (never cross-model billing).
+ * - Allows at most 1 alternate-model attempt with a distinct deterministic idempotency sub-key
+ *   ONLY when the failure is explicitly `model_access_denied`, confirmedNotExecuted === true,
+ *   not strictly pinned, and caller accepts model fallback.
+ * - Never retries paid models on subscription_required, feature_not_available, insufficient_credits,
+ *   quota_exceeded, 429 rate/concurrency, unknown 402, 5xx, or unconfirmed network/timeout states.
+ */
+export function resolveMusicFailureRecoveryPlan(
+  params: MusicFailureRecoveryPlanParams,
+): MusicFailureRecoveryPlan {
+  const {
+    capability,
+    protocol,
+    operationId,
+    requestedModel,
+    availableModels = [],
+    classification,
+    strictModelRequired = false,
+    acceptModelFallback = false,
+    priorModelFallbackCount = 0,
+    priorRateLimitRetries = 0,
+    maxRateLimitRetries = DEFAULT_MAX_AUDIO_RATE_LIMIT_RETRIES,
+    maxRetryAfterMs = DEFAULT_MAX_AUDIO_RETRY_AFTER_MS,
+    supportsAmbientLoopAlternative = false,
+    canOfferBuiltinPreview = true,
+  } = params;
+
+  const canOfferAmbient =
+    capability === "music" &&
+    protocol === "elevenlabs-music" &&
+    supportsAmbientLoopAlternative &&
+    classification.confirmedNotExecuted &&
+    classification.providerErrorCategory !== "credits_or_quota";
+
+  // 1. HTTP 429 bounded Retry-After retry on the SAME model only (zero cross-model billing).
+  if (classification.httpStatus === 429) {
+    if (
+      capability === "music" &&
+      protocol === "elevenlabs-music" &&
+      classification.confirmedNotExecuted &&
+      classification.providerErrorCategory === "rate_or_concurrency" &&
+      (classification.providerErrorCode === "rate_limit_exceeded" ||
+        classification.providerErrorCode === "concurrent_limit_exceeded") &&
+      classification.retryAfterMs !== undefined &&
+      classification.retryAfterMs >= 0 &&
+      classification.retryAfterMs <= Math.min(maxRetryAfterMs, DEFAULT_MAX_AUDIO_RETRY_AFTER_MS) &&
+      priorRateLimitRetries < Math.min(maxRateLimitRetries, DEFAULT_MAX_AUDIO_RATE_LIMIT_RETRIES)
+    ) {
+      return {
+        action: "retry_same_request_after_delay",
+        delayMs: classification.retryAfterMs,
+        attemptIndex: priorRateLimitRetries + 1,
+      };
+    }
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: false,
+      canOfferBuiltinPreview,
+      reason: "rate_limit_exhausted",
+    };
+  }
+
+  // 2. Never retry paid models when execution state is unknown/unconfirmed.
+  if (!classification.confirmedNotExecuted) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: false,
+      canOfferBuiltinPreview,
+      reason: "unconfirmed_or_unknown_state",
+    };
+  }
+
+  // 3. Explicitly block cross-model probing for plan/endpoint denial, credits/quota, or unspecified 402.
+  if (
+    classification.providerErrorCode === "subscription_required" ||
+    classification.providerErrorCode === "feature_not_available" ||
+    classification.providerErrorCategory === "auth_or_plan"
+  ) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason: "endpoint_or_plan_denied",
+    };
+  }
+  if (
+    classification.providerErrorCode === "insufficient_credits" ||
+    classification.providerErrorCode === "quota_exceeded" ||
+    classification.providerErrorCategory === "credits_or_quota"
+  ) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: false,
+      canOfferBuiltinPreview,
+      reason: "credits_or_quota_exhausted",
+    };
+  }
+  if (
+    classification.providerErrorCode !== "model_access_denied" ||
+    classification.providerErrorCategory !== "model_unavailable" ||
+    (classification.httpStatus !== 402 && classification.httpStatus !== 403)
+  ) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason:
+        classification.providerErrorCategory === "payment_unknown"
+          ? "unconfirmed_or_unknown_state"
+          : "not_eligible",
+    };
+  }
+
+  // 4. Model-level unavailability (`model_access_denied`) with confirmedNotExecuted === true:
+  if (capability !== "music" || protocol !== "elevenlabs-music") {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: false,
+      canOfferBuiltinPreview,
+      reason: "not_eligible",
+    };
+  }
+  if (strictModelRequired) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason: "strict_model_pinned",
+    };
+  }
+  if (!acceptModelFallback) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason: "fallback_not_accepted",
+    };
+  }
+  if (priorModelFallbackCount >= 1) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason: "fallback_budget_exhausted",
+    };
+  }
+
+  const normalizedRequested = requestedModel.trim();
+  const alternateModel = availableModels
+    .map((m) => m.trim())
+    .find((m) => m.length > 0 && m !== normalizedRequested);
+  if (!alternateModel) {
+    return {
+      action: "fail",
+      canOfferAmbientLoopFallback: canOfferAmbient,
+      canOfferBuiltinPreview,
+      reason: "no_alternate_model",
+    };
+  }
+
+  return {
+    action: "retry_alternate_model",
+    fallbackModelId: alternateModel,
+    fallbackIdempotencyKey: deriveAudioFallbackSubKey(operationId, "model", alternateModel),
+    maxAttempts: 1,
+    firstFailureCode: "model_access_denied",
+  };
 }
 
 /**
@@ -1272,6 +1812,11 @@ export function verifyExternalAudioTruth(
     !receipt.actualProvider || receipt.actualProvider === "none" || isProceduralAudioProviderId(receipt.actualProvider)
   ) {
     reasons.push("not_external_provider");
+  }
+  if (receipt.fallbackKind === "ambient_loop") {
+    reasons.push("ambient_loop_fallback_not_music");
+  } else if (receipt.fallbackKind === "builtin_preview") {
+    reasons.push("builtin_preview_not_external");
   }
   if (receipt.state !== "verified") {
     reasons.push(`receipt_state_${receipt.state}`);

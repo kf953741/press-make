@@ -60,8 +60,11 @@ function syncUI(): void {
   upgradeEl.hidden = s.phase !== "upgrade";
   endEl.hidden = s.phase !== "cleared" && s.phase !== "failed";
 
-  const showTouch =
-    s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0);
+  const hasTouchCap =
+    navigator.maxTouchPoints > 0 ||
+    window.matchMedia?.("(pointer: coarse)")?.matches ||
+    window.matchMedia?.("(any-pointer: coarse)")?.matches;
+  const showTouch = s.phase === "playing" && Boolean(hasTouchCap);
   touchEl.hidden = !showTouch;
 
   ringsEl.textContent = `${s.passedRingIds.length} / ${sim.rings.length}`;

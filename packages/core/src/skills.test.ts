@@ -272,6 +272,7 @@ describe("Project skill mutation and discovery", () => {
       "custom-vfx-authoring",
       "driving-presets",
       "live-growth-workflow",
+      "racing-audio",
       "three-runtime-api",
       "vib3-visual-kits",
     ]);

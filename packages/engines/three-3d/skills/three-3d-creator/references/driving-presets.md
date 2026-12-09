@@ -230,4 +230,5 @@ export function mountNightStreet(
 ## Driving guardrails
 - Banked clearance: anchor cliffs/buildings deep (`y <= -12m` / `-35m`), tilt/lower bridge crossbeams under banked turns (`roadHalfWidth * Math.sin(|bank|) + 0.9m`).
 - Kart rivals must reuse the hero GLB via `cloneHeroAssetForOpponent` with distinct livery/numbers; open cockpits always show a driver.
+- Articulated hero vehicles (zero-Blender 100K/2K/Draco): generate with `assetProfile: "articulated-vehicle"` + `assetTier: "hero"`, process with `role: "vehicle_prop"` + `budgetTier: "hero"`, and bind rolling/steering via `createVehicleWheelRigController` / `mountVehicleWheelRig` (`deltaDistance / radius`, front-only `steerPivot`, spinning `spinPivot`, stationary brake calipers on `steerPivot`). Never drive welded wheels (`readyForAnimation: false`); mount `wheelMode: "pbr-replacement"` wheels only onto clean wheel-less chassis using `wheelFit`.
 - Call `breakTrack()` / `fx.reset()` on drift end or respawn.

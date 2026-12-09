@@ -1,5 +1,6 @@
 import { cp, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire, isBuiltin } from "node:module";
@@ -132,6 +133,108 @@ export async function stageThreePackage(sourceDir, destinationDir) {
     if ([...directories].some((dir) => file.startsWith(`${dir}/`))) continue;
     await stageRegularFile(path.join(canonicalRoot, file), path.join(destinationDir, file), canonicalRoot);
   }
+}
+
+function isDeclarationPayloadFile(filePath) {
+  const base = path.basename(filePath);
+  const lower = base.toLowerCase();
+  return (
+    base === "package.json" ||
+    lower === "license" ||
+    lower === "license.txt" ||
+    lower === "license.md" ||
+    lower.endsWith(".d.ts") ||
+    lower.endsWith(".d.mts") ||
+    lower.endsWith(".d.cts")
+  );
+}
+
+async function resolveDependencyPackageRoot(req, parentPkgRoot, depName) {
+  try {
+    return path.dirname(await realpath(req.resolve(`${depName}/package.json`)));
+  } catch {
+    // Package may define "exports" without "./package.json" (e.g. @tweenjs/tween.js).
+  }
+  try {
+    let dir = path.dirname(await realpath(req.resolve(depName)));
+    while (dir !== path.dirname(dir) && !existsSync(path.join(dir, "package.json"))) {
+      dir = path.dirname(dir);
+    }
+    if (existsSync(path.join(dir, "package.json"))) {
+      return dir;
+    }
+  } catch {
+    // Types-only packages may have no JS entry point.
+  }
+  let searchDir = parentPkgRoot;
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(searchDir, "node_modules", ...depName.split("/"), "package.json");
+    if (existsSync(candidate)) {
+      return path.dirname(await realpath(candidate));
+    }
+    const parent = path.dirname(searchDir);
+    if (parent === searchDir) break;
+    searchDir = parent;
+  }
+  throw new Error(`Could not locate package root for type dependency "${depName}" from ${parentPkgRoot}`);
+}
+
+export async function stageThreeTypecheckPayload(threePkgDir, destinationNodeModulesDir) {
+  const threeRequire = createRequire(path.join(threePkgDir, "package.json"));
+  const tsCanonicalRoot = path.dirname(await realpath(threeRequire.resolve("typescript/package.json")));
+  const typesThreePkgJsonPath = await realpath(threeRequire.resolve("@types/three/package.json"));
+  const typesThreeCanonicalRoot = path.dirname(typesThreePkgJsonPath);
+
+  // 1. Minimal TypeScript Compiler API + standard lib.*.d.ts only (exclude tsc/tsserver/locales).
+  const tsDest = path.join(destinationNodeModulesDir, "typescript");
+  await stageRegularFile(path.join(tsCanonicalRoot, "package.json"), path.join(tsDest, "package.json"), tsCanonicalRoot);
+  for (const licenseName of ["LICENSE.txt", "ThirdPartyNoticeText.txt"]) {
+    const srcLicense = path.join(tsCanonicalRoot, licenseName);
+    if (existsSync(srcLicense)) {
+      await stageRegularFile(srcLicense, path.join(tsDest, licenseName), tsCanonicalRoot);
+    }
+  }
+  await stagePayloadTree(
+    path.join(tsCanonicalRoot, "lib"),
+    path.join(tsDest, "lib"),
+    tsCanonicalRoot,
+    (file) => {
+      const base = path.basename(file);
+      return base === "typescript.js" || /^lib(?:\.[^/\\]+)?\.d\.ts$/.test(base);
+    },
+  );
+
+  // 2. Locked @types/three declaration tree.
+  const typesThreeDest = path.join(destinationNodeModulesDir, "@types", "three");
+  await stagePayloadTree(typesThreeCanonicalRoot, typesThreeDest, typesThreeCanonicalRoot);
+
+  // 3. Transitive declaration closure referenced by @types/three (declarations + package.json + license only).
+  const typesThreePkg = JSON.parse(await readFile(typesThreePkgJsonPath, "utf8"));
+  const typesThreeRequire = createRequire(typesThreePkgJsonPath);
+  const depNames = Object.keys(typesThreePkg.dependencies ?? {}).sort();
+  for (const depName of depNames) {
+    const depCanonicalRoot = await resolveDependencyPackageRoot(typesThreeRequire, typesThreeCanonicalRoot, depName);
+    const depDest = path.join(destinationNodeModulesDir, ...depName.split("/"));
+    await stagePayloadTree(
+      depCanonicalRoot,
+      depDest,
+      depCanonicalRoot,
+      (file) => {
+        const rel = path.relative(depCanonicalRoot, file);
+        return isDeclarationPayloadFile(file) && !rel.split(path.sep).includes("node_modules");
+      },
+    );
+  }
+
+  await assertRegularPayloadTree(destinationNodeModulesDir);
+  const files = {};
+  const entries = await readdir(destinationNodeModulesDir, { recursive: true, withFileTypes: true });
+  const stagedFiles = entries.filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name));
+  for (const file of stagedFiles.sort()) {
+    const rel = path.relative(destinationNodeModulesDir, file).split(path.sep).join("/");
+    files[rel] = createHash("sha256").update(await readFile(file)).digest("hex");
+  }
+  await writeFile(path.join(destinationNodeModulesDir, "..", "manifest.json"), JSON.stringify({ schemaVersion: 1, files }) + "\n");
 }
 
 async function runStageApp() {
@@ -387,6 +490,7 @@ function assertAllowedMetafileBundle(
   const inputPaths = Object.keys(metafile.inputs);
   const forbiddenInputs = inputPaths.filter((inputPath) =>
     /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath) ||
+    /(^|[\\/])typescript([\\/]|$)/i.test(inputPath) ||
     ((bundleName === "main.mjs" || bundleName === "packaged-smoke.mjs") &&
       /(^|[\\/])(?:esbuild|@esbuild)([\\/]|$)/i.test(inputPath)) ||
     (options.forbiddenInputSubstrings ?? []).some((forbiddenSubstr) =>
@@ -627,6 +731,10 @@ await stageRegularFile(
 await stagePayloadTree(threeRuntimeDistDir, path.join(threeRuntimeStageDir, "dist"), repoRoot);
 await assertRegularPayloadTree(engineLibsStageDir);
 
+const typecheckStageDir = path.join(extraRuntimeDir, "typecheck", "node_modules");
+await mkdir(typecheckStageDir, { recursive: true });
+await stageThreeTypecheckPayload(threePkgDir, typecheckStageDir);
+
 const actorScriptsDir = path.join(extraRuntimeDir, "scripts");
 await mkdir(actorScriptsDir, { recursive: true });
 await stageRegularFile(
@@ -677,7 +785,7 @@ await writeFile(
 );
 await writeFile(
   path.join(stageDir, "stage-meta.json"),
-  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName, sharpNativePkg: sharpTarget.native, dracoWasmStaged: true }, null, 2)}\n`,
+  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName, sharpNativePkg: sharpTarget.native, dracoWasmStaged: true, threeTypecheckStaged: true }, null, 2)}\n`,
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));
@@ -711,6 +819,8 @@ if (!releaseCheck.ok) {
 for (const warning of releaseCheck.warnings) console.warn(warning);
 const engineLibsCheck = releaseCheck.checks.find((c) => c.id === "staged_budget:engine-libs");
 if (engineLibsCheck) console.log(engineLibsCheck.message);
+const typecheckCheck = releaseCheck.checks.find((c) => c.id === "staged_budget:typecheck");
+if (typecheckCheck) console.log(typecheckCheck.message);
 
 console.log(
   `Staged self-contained Press Make Desktop app in ${stageDir} (target=${targetPlatform}/${targetArch}, esbuild=${subPkgName})`,

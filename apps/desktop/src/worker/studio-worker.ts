@@ -9,14 +9,15 @@ import type {
   OpenPlaytestSessionResult,
   PlaySessionBackend,
 } from "@pressmake/playtest/kernel";
-import type {
-  CodingRunResult,
-  CodingSession,
-  ImageAssetGenerationOutcome,
-  PlaytestEvidence,
-  RuntimeEvent,
-  SessionSnapshot,
-  TtsGenerationResult,
+import {
+  PLAYTEST_SUITE_VERSION,
+  type CodingRunResult,
+  type CodingSession,
+  type ImageAssetGenerationOutcome,
+  type PlaytestEvidence,
+  type RuntimeEvent,
+  type SessionSnapshot,
+  type TtsGenerationResult,
 } from "@pressmake/protocol";
 import {
   ProduceUiSkinRequestSchema,
@@ -282,7 +283,7 @@ export function attachStudioHost(
     listSessionIds: () => [...interactiveSessionIds],
   };
   const proxyPlaytest: PlaytestExecutor = {
-    suiteVersion: "1.0.0",
+    suiteVersion: PLAYTEST_SUITE_VERSION,
     run(params) {
       if (params.signal?.aborted) {
         const err = new Error("Playtest cancelled");

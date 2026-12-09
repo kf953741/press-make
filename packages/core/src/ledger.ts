@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +8,7 @@ import {
   GameplayModeSchema,
   LookPresetIdSchema,
   MOBILE_LANDSCAPE_VIEWPORT_PRESET,
+  PLAYTEST_SUITE_VERSION,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
   SceneAuditPolicySchema,
@@ -41,7 +42,16 @@ import {
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, decodeStandardPngRgba, sha256Hex } from "@pressmake/protocol/node";
 import { extractChatHistoryFromSnapshot } from "./chat-history.js";
+import {
+  sanitizeCreatorDisplayText,
+  sanitizeSessionSnapshotVisibleText,
+  sanitizeVisibleChatItems,
+} from "./chat-sanitize.js";
 import { isProcessAlive } from "./lock.js";
+import {
+  CREATOR_REPORTING_PROMPT_BLOCK,
+  buildCreatorReportingPromptBlock,
+} from "./prompt-budget.js";
 import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
 import {
   DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS,
@@ -51,195 +61,27 @@ import {
 } from "./track-classifier.js";
 import { listChangedSourceEntries, openSourceSnapshotForCommit, readBoundedCasFileSync } from "./store.js";
 
+export * from "./chat-sanitize.js";
+export { CREATOR_REPORTING_PROMPT_BLOCK, buildCreatorReportingPromptBlock };
+
 const LIVE_CHAT_REVISION = -1;
 
-const STAGING_WORK_MARKER_RE =
-  /(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\]|(?=$|[\s)'"\]`<>,;:!?，。；：！？、）]|\.(?=$|\s)))/gi;
-
-const STAGING_TARGET_EXTRACT_RE =
-  /(?:^|[/\\])(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\](.*))?$/i;
-
-const STAGING_HARD_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
-const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》]/;
-
-function safeDecodeUriComponent(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function extractStagingRelativeTarget(rawUrlOrPath: string): string | null {
-  let working = rawUrlOrPath.trim();
-  if (/^file:\/\//i.test(working)) {
-    working = working.replace(/^file:\/\/(?:localhost(?=[/\\]))?/i, "");
-  } else if (!/^(?:\/|\\\\|[A-Za-z]:[/\\])/.test(working)) {
-    return null;
-  }
-  const hashIdx = working.indexOf("#");
-  const fragment = hashIdx >= 0 ? working.slice(hashIdx) : "";
-  const withoutHash = hashIdx >= 0 ? working.slice(0, hashIdx) : working;
-  const queryIdx = withoutHash.indexOf("?");
-  const rawPath = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
-  const decodedPath = safeDecodeUriComponent(rawPath);
-  const match = STAGING_TARGET_EXTRACT_RE.exec(decodedPath);
-  if (!match) return null;
-  const rawRel = (match[1] ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  const normalizedRel = rawRel || ".";
-  return `${normalizedRel}${fragment}`;
-}
-
-function findBareStagingPrefixStart(text: string, markerStart: number): number | null {
-  for (let pos = markerStart - 1; pos >= 0; pos -= 1) {
-    const ch = text[pos]!;
-    if (STAGING_HARD_STOP_RE.test(ch)) return null;
-    if (ch === "/" || ch === "\\") {
-      // Windows drive root: C:\ or C:/
-      if (
-        pos >= 2 &&
-        text[pos - 1] === ":" &&
-        /[A-Za-z]/.test(text[pos - 2]!) &&
-        (pos === 2 || STAGING_ROOT_BOUNDARY_RE.test(text[pos - 3]!))
-      ) {
-        return pos - 2;
-      }
-      // Skip URI schemes reached by the backwards scan, including ordinary HTTPS links.
-      if (text[pos - 1] === ":" && text[pos + 1] === "/" && /[A-Za-z][\w+.-]*:$/.test(text.slice(0, pos))) {
-        return null;
-      }
-      // POSIX root preceded by start-of-string or a delimiter/whitespace
-      if (pos === 0 || STAGING_ROOT_BOUNDARY_RE.test(text[pos - 1]!)) {
-        return pos;
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Strips ephemeral candidate staging prefixes (both `file://` links and bare POSIX/Windows paths
- * under `pressmake-staging/run-.../work/`, `candidate-staging/run-.../work/`, and
- * `.pressmake/staging/build-.../work/`) into durable project-relative paths before persisting
- * assistant replies into `visible_chat_entries`.
- */
-export function sanitizeStagingPathsInChatText(text: string): string {
-  if (!text) return text;
-  if (!/pressmake-staging|candidate-staging|\.pressmake|file:\/\//i.test(text)) {
-    return text;
-  }
-
-  // 1. Rewrite Markdown links pointing at ephemeral staging locations.
-  let out = text.replace(
-    /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|([^\s)]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g,
-    (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
-      const relTarget = extractStagingRelativeTarget(angleUrl ?? bareUrl ?? "");
-      if (!relTarget) return full;
-      const cleanedLabel = sanitizeStagingPathsInChatText(rawLabel).trim();
-      const hadBackticks = /^`[^`]+`$/.test(cleanedLabel);
-      const unwrapped = hadBackticks ? cleanedLabel.slice(1, -1).trim() : cleanedLabel;
-      const relNoFragment = relTarget.replace(/#.*$/, "");
-      const relBase = relNoFragment.split("/").pop() ?? relNoFragment;
-      if (
-        !unwrapped ||
-        unwrapped === relTarget ||
-        unwrapped === relNoFragment ||
-        (unwrapped === relBase && relTarget.includes("/"))
-      ) {
-        return hadBackticks ? `\`${relTarget}\`` : relTarget;
-      }
-      return `${cleanedLabel} (${relTarget})`;
-    },
-  );
-
-  // 2. Rewrite angle-bracket autolinks `<file://...>` pointing at staging paths.
-  out = out.replace(/<(file:\/\/[^<>\r\n]+)>/gi, (full, rawUrl: string) => {
-    const relTarget = extractStagingRelativeTarget(rawUrl);
-    return relTarget ?? full;
-  });
-
-  // 3. Rewrite bare `file://` staging URLs while keeping trailing sentence punctuation intact.
-  out = out.replace(/file:\/\/[^\s)'"\]`<>，。；：！？、）]+/gi, (rawUrl) => {
-    const punctMatch = /[.,;!?]+$/.exec(rawUrl);
-    const trailingPunct = punctMatch ? punctMatch[0] : "";
-    const core = trailingPunct ? rawUrl.slice(0, -trailingPunct.length) : rawUrl;
-    const relTarget = extractStagingRelativeTarget(core);
-    return relTarget ? `${relTarget}${trailingPunct}` : rawUrl;
-  });
-
-  // 4. Rewrite bare POSIX/Windows staging filesystem paths using a backward-anchored scan.
-  const replacements: Array<{ start: number; end: number; value: string }> = [];
-  STAGING_WORK_MARKER_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = STAGING_WORK_MARKER_RE.exec(out)) !== null) {
-    const markerStart = match.index;
-    const markerEnd = markerStart + match[0].length;
-    if (markerStart === 0) continue;
-    const prevCh = out[markerStart - 1];
-    if (prevCh !== "/" && prevCh !== "\\") continue;
-    const prefixStart = findBareStagingPrefixStart(out, markerStart);
-    if (prefixStart === null) continue;
-    const lastMatchedChar = match[0][match[0].length - 1];
-    const hasTrailingSlash = lastMatchedChar === "/" || lastMatchedChar === "\\";
-    if (!hasTrailingSlash) {
-      replacements.push({ start: prefixStart, end: markerEnd, value: "." });
-      continue;
-    }
-    if (lastMatchedChar === "\\") {
-      // Normalize Windows backslashes inside the relative path token immediately following `work\`.
-      let relEnd = markerEnd;
-      while (relEnd < out.length && !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd]!)) {
-        relEnd += 1;
-      }
-      // Allow dots inside file paths (e.g. `src\main.ts`), stopping only at trailing sentence punctuation.
-      while (
-        relEnd < out.length &&
-        out[relEnd] === "." &&
-        relEnd + 1 < out.length &&
-        !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd + 1]!)
-      ) {
-        relEnd += 1;
-        while (relEnd < out.length && !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd]!)) {
-          relEnd += 1;
-        }
-      }
-      const normalizedRel = out.slice(markerEnd, relEnd).replace(/\\/g, "/");
-      replacements.push({ start: prefixStart, end: relEnd, value: normalizedRel });
-    } else {
-      replacements.push({ start: prefixStart, end: markerEnd, value: "" });
-    }
-  }
-
-  if (replacements.length > 0) {
-    let rebuilt = "";
-    let cursor = 0;
-    for (const rep of replacements) {
-      if (rep.start < cursor) continue;
-      rebuilt += out.slice(cursor, rep.start) + rep.value;
-      cursor = rep.end;
-    }
-    rebuilt += out.slice(cursor);
-    out = rebuilt;
-  }
-
-  return out;
-}
-
-export function sanitizeVisibleChatItems(items: readonly ChatHistoryItem[]): ChatHistoryItem[] {
-  return items.map((item) => {
-    const cleanedText = sanitizeStagingPathsInChatText(item.text);
-    const cleanedToolSummary = item.toolSummary
-      ? sanitizeStagingPathsInChatText(item.toolSummary)
-      : undefined;
-    if (cleanedText === item.text && cleanedToolSummary === item.toolSummary) {
-      return item;
-    }
-    return {
-      ...item,
-      text: cleanedText,
-      ...(cleanedToolSummary !== undefined ? { toolSummary: cleanedToolSummary } : {}),
-    };
-  });
+export interface ProjectPrepareOriginalTelemetryLink {
+  preparationId: string;
+  projectId: string;
+  requestId: string;
+  operationId: string;
+  firstAttemptId?: string;
+  providerKind?: string;
+  provider?: string;
+  modelId?: string;
+  status: string;
+  errorCategory?: string;
+  totalDurationMs: number;
+  stageTimings: Record<string, number>;
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  linkedAtUtc: string;
 }
 
 function alignSnapshotRevision(snapshot: SessionSnapshot, revision: number): SessionSnapshot {
@@ -416,25 +258,34 @@ export interface FastTrackDriftStatus {
 
 export function buildPlaytestProfileWithDesignProbes(
   profile: PlaytestProfile,
-  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
 ): PlaytestProfile {
   const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
-  if (!design?.experienceProbe && !regressionProbes) return profile;
+  const designTerminal = design?.terminalPlaytest;
+  // The candidate can supply a contract when the engine has no bound finite policy.
+  const terminalPlaytest = profile.terminalPlaytest?.kind === "finite" ? profile.terminalPlaytest : designTerminal;
+  if (!design?.experienceProbe && !regressionProbes && !terminalPlaytest) return profile;
   return {
     ...profile,
     ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}),
     ...(regressionProbes ? { regressionProbes } : {}),
+    ...(terminalPlaytest ? { terminalPlaytest } : {}),
   };
 }
 
 export function canReuseParentEvidenceForDesignProbes(
-  candidate?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
-  baseline?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  candidate?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
+  baseline?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes" | "terminalPlaytest"> | null,
 ): boolean {
   return (
     canonicalJson(candidate?.experienceProbe ?? null) === canonicalJson(baseline?.experienceProbe ?? null) &&
-    canonicalJson(candidate?.regressionProbes ?? []) === canonicalJson(baseline?.regressionProbes ?? [])
+    canonicalJson(candidate?.regressionProbes ?? []) === canonicalJson(baseline?.regressionProbes ?? []) &&
+    canonicalJson(candidate?.terminalPlaytest ?? null) === canonicalJson(baseline?.terminalPlaytest ?? null)
   );
+}
+
+function isSafePolicySuiteUpgrade(fromSuite: string, toSuite: string): boolean {
+  return fromSuite === "1.0.0" && toSuite === "1.1.0";
 }
 
 function readCommitDesign(snapshot: ReturnType<typeof openSourceSnapshotForCommit>): DesignConstraints | null {
@@ -847,11 +698,35 @@ export class LocalLedger {
         PRIMARY KEY (project_id, provider_account_id, idempotency_key)
       );
 
+      CREATE TABLE IF NOT EXISTS ledger_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS prepare_original_telemetry (
+        preparation_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(project_id),
+        request_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        first_attempt_id TEXT,
+        provider_kind TEXT,
+        provider TEXT,
+        model_id TEXT,
+        status TEXT NOT NULL,
+        error_category TEXT,
+        total_duration_ms REAL NOT NULL,
+        stage_timings_json TEXT NOT NULL,
+        started_at_utc TEXT NOT NULL,
+        finished_at_utc TEXT,
+        linked_at_utc TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_attempts_project ON attempts(project_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_attempts_committed_command ON attempts(project_id, command_id)
         WHERE status = 'committed' AND committed_revision IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, revision DESC);
       CREATE INDEX IF NOT EXISTS idx_cost_project ON cost_ledger(project_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_prepare_telemetry_project ON prepare_original_telemetry(project_id, linked_at_utc DESC);
     `);
 
     const cols = this.db
@@ -942,6 +817,91 @@ export class LocalLedger {
       } finally {
         this.db.exec(`PRAGMA foreign_keys = ON`);
       }
+    }
+
+    // Idempotent one-time historical cleanup of known human-visible text fields while preserving
+    // revision numbers, CAS versions, source_rev/artifact digests, snapshot identity, and chat entry links.
+    const sanitizedMarker = this.db
+      .prepare(`SELECT value FROM ledger_meta WHERE key = 'chat_sanitize_v2'`)
+      .get() as { value: string } | undefined;
+    if (!sanitizedMarker) {
+      this.runTransaction(() => {
+        const entryRows = this.db
+          .prepare(`SELECT entry_id, items_json FROM visible_chat_entries`)
+          .all() as Array<{ entry_id: number; items_json: string }>;
+        const updateEntry = this.db.prepare(
+          `UPDATE visible_chat_entries SET items_json = ? WHERE entry_id = ?`,
+        );
+        for (const row of entryRows) {
+          try {
+            const parsed = JSON.parse(row.items_json) as ChatHistoryItem[];
+            if (!Array.isArray(parsed)) continue;
+            const cleaned = sanitizeVisibleChatItems(parsed, "storage");
+            const nextJson = JSON.stringify(cleaned);
+            if (cleaned.some((item, index) => item !== parsed[index])) {
+              updateEntry.run(nextJson, row.entry_id);
+            }
+          } catch {
+            // Preserve unreadable legacy rows without corrupting history linkage
+          }
+        }
+
+        const revRows = this.db
+          .prepare(`SELECT project_id, revision, summary FROM revisions`)
+          .all() as Array<{ project_id: string; revision: number; summary: string }>;
+        const updateRevSummary = this.db.prepare(
+          `UPDATE revisions SET summary = ? WHERE project_id = ? AND revision = ?`,
+        );
+        for (const row of revRows) {
+          const cleaned = sanitizeCreatorDisplayText(row.summary, true);
+          if (cleaned !== row.summary) {
+            updateRevSummary.run(cleaned, row.project_id, row.revision);
+          }
+        }
+
+        const snapRows = this.db
+          .prepare(`SELECT project_id, revision, snapshot_json FROM session_snapshots`)
+          .all() as Array<{ project_id: string; revision: number; snapshot_json: string }>;
+        const updateSnap = this.db.prepare(
+          `UPDATE session_snapshots SET snapshot_json = ? WHERE project_id = ? AND revision = ?`,
+        );
+        for (const row of snapRows) {
+          try {
+            const parsed = SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json));
+            const cleaned = sanitizeSessionSnapshotVisibleText(parsed, "storage");
+            if (cleaned !== parsed) {
+              updateSnap.run(JSON.stringify(cleaned), row.project_id, row.revision);
+            }
+          } catch {
+            // Preserve unreadable legacy snapshots without breaking project open
+          }
+        }
+
+        const baselineRows = this.db
+          .prepare(`SELECT project_id, baseline_session_json FROM projects WHERE baseline_session_json IS NOT NULL`)
+          .all() as Array<{ project_id: string; baseline_session_json: string }>;
+        const updateBaseline = this.db.prepare(
+          `UPDATE projects SET baseline_session_json = ? WHERE project_id = ?`,
+        );
+        for (const row of baselineRows) {
+          try {
+            const parsed = SessionSnapshotSchema.parse(JSON.parse(row.baseline_session_json));
+            const cleaned = sanitizeSessionSnapshotVisibleText(parsed, "storage");
+            if (cleaned !== parsed) {
+              updateBaseline.run(JSON.stringify(cleaned), row.project_id);
+            }
+          } catch {
+            // Preserve unreadable baseline snapshot
+          }
+        }
+
+        this.db
+          .prepare(
+            `INSERT INTO ledger_meta (key, value) VALUES ('chat_sanitize_v2', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          )
+          .run(new Date().toISOString());
+      });
     }
   }
 
@@ -1254,26 +1214,42 @@ export class LocalLedger {
         const canonicalExisting = canonicalJson(stripUndefinedForJson(withExplicitGameplayMode(existing.profile)));
         const sameProfile = canonicalExisting === canonicalJson(stripUndefinedForJson(explicitProfile));
         const sameSuite = existing.expectedSuiteVersion === expectedSuiteVersion;
+        const safeSuiteUpgrade = !sameSuite && isSafePolicySuiteUpgrade(existing.expectedSuiteVersion, expectedSuiteVersion);
         if (sameProfile && sameSuite) {
           return;
         }
         // Read-only compatibility branch for already-bound strict fighting projects:
-        // accept the original unbound adapter profile ONLY when same suite AND the full
-        // deterministic fighting merge reproduces the exact already-bound policy.
+        // accept the original unbound adapter profile ONLY when same suite (or safe forward suite
+        // upgrade) AND the full deterministic fighting merge reproduces the exact already-bound policy.
+        let matchesBoundFightingProfile = false;
         if (
-          sameSuite &&
+          (sameSuite || safeSuiteUpgrade) &&
           existing.profile.uiCraftProfile === "fighting-ui-v1" &&
           existing.profile.fighterUiEvidence &&
           !hasFightingUiBinding(explicitProfile)
         ) {
           try {
             const merged = mergeFightingUiCraftProfile(explicitProfile, existing.profile.fighterUiEvidence);
-            if (canonicalJson(stripUndefinedForJson(merged)) === canonicalExisting) {
-              return;
-            }
+            matchesBoundFightingProfile = canonicalJson(stripUndefinedForJson(merged)) === canonicalExisting;
           } catch {
             // Fall through to immutable replacement rejection
           }
+        }
+        if (sameSuite && matchesBoundFightingProfile) {
+          return;
+        }
+        // Explicit safe one-way suite upgrade (e.g. 1.0.0 -> 1.1.0) preserving the bound profile
+        // and keeping historical 1.0.0 evidence readable while requiring fresh 1.1.0 evidence for promotion.
+        if (safeSuiteUpgrade && (sameProfile || matchesBoundFightingProfile)) {
+          const now = new Date().toISOString();
+          this.db
+            .prepare(
+              `UPDATE projects
+               SET expected_suite_version = ?, updated_at = ?
+               WHERE project_id = ? AND expected_suite_version = ?`,
+            )
+            .run(expectedSuiteVersion, now, projectId, existing.expectedSuiteVersion);
+          return;
         }
         throw new PromotionGateError(
           `Refusing to overwrite immutable PlaytestPolicy on project "${projectId}" (existing suite=${existing.expectedSuiteVersion}, attempted suite=${expectedSuiteVersion})`,
@@ -1654,7 +1630,10 @@ export class LocalLedger {
     sourceRev: string,
     sessionSnapshot: SessionSnapshot,
   ): void {
-    const parsedSnap = SessionSnapshotSchema.parse(sessionSnapshot);
+    const parsedSnap = sanitizeSessionSnapshotVisibleText(
+      SessionSnapshotSchema.parse(sessionSnapshot),
+      "storage",
+    );
     this.runTransaction(() => {
       const now = new Date().toISOString();
       this.db
@@ -1711,7 +1690,10 @@ export class LocalLedger {
       baselineSessionSnapshot:
         row.baseline_session_json === null
           ? null
-          : SessionSnapshotSchema.parse(JSON.parse(String(row.baseline_session_json))),
+          : sanitizeSessionSnapshotVisibleText(
+              SessionSnapshotSchema.parse(JSON.parse(String(row.baseline_session_json))),
+              "storage",
+            ),
     };
   }
 
@@ -2132,7 +2114,7 @@ export class LocalLedger {
       prompt,
       ...(errorCode ? { errorCode } : {}),
       ...(typeof row.error_message === "string" && row.error_message.trim()
-        ? { errorMessage: row.error_message.trim() }
+        ? { errorMessage: sanitizeCreatorDisplayText(row.error_message, true) }
         : {}),
       startedAt: String(row.started_at),
       ...(typeof row.finished_at === "string" ? { finishedAt: row.finished_at } : {}),
@@ -2224,7 +2206,7 @@ export class LocalLedger {
           params.failureCandidate?.candidateSourceRev ?? null,
           params.failureCandidate?.baseSourceRev ?? null,
           params.errorCode,
-          params.errorMessage,
+          sanitizeCreatorDisplayText(params.errorMessage, true),
           now,
           params.attemptId,
           params.projectId,
@@ -2371,24 +2353,45 @@ export class LocalLedger {
   private verifyFastSmokeFrame(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
     const viewport = resolveFastSmokeViewport(profile);
     const frame = evidence.assertions.find((a) => a.id === "fast_smoke_render" && a.viewportId === viewport.id);
+    this.verifyViewportPng(frame?.screenshotPath, frame?.screenshotSha256Hex, viewport, "Fast smoke", attemptId);
+  }
+
+  private verifyTerminalFrames(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
+    if (profile.terminalPlaytest?.kind !== "finite" && evidence.terminalPlaytest?.kind !== "finite") return;
+    for (const run of evidence.terminalEvidence ?? []) {
+      const viewport = profile.viewports.find((view) => view.id === run.viewportId);
+      if (!viewport) throw new PromotionGateError(`Unexpected terminal evidence viewport: ${run.viewportId}`);
+      this.verifyViewportPng(run.beforeScreenshotPath, run.beforeScreenshotSha256Hex, viewport, "Terminal before-input", attemptId);
+      this.verifyViewportPng(run.outcomeScreenshotPath, run.outcomeScreenshotSha256Hex, viewport, "Terminal outcome", attemptId);
+      this.verifyViewportPng(run.postRestartScreenshotPath, run.postRestartScreenshotSha256Hex, viewport, "Terminal restart", attemptId);
+    }
+  }
+
+  private verifyViewportPng(
+    screenshotPath: string | undefined,
+    digest: string | undefined,
+    viewport: Pick<PlaytestProfile["viewports"][number], "id" | "width" | "height">,
+    label: string,
+    attemptId?: string,
+  ): void {
     try {
-      if (this.dbPath === ":memory:" || !frame?.screenshotPath || !frame.screenshotSha256Hex) {
+      if (this.dbPath === ":memory:" || !screenshotPath || !digest) {
         throw new Error("Missing digest-bound PNG");
       }
-      const relative = assertSafeRelativePosixPath(frame.screenshotPath);
+      const relative = assertSafeRelativePosixPath(screenshotPath);
       const [dir, owner] = relative.split("/");
       if (dir !== "evidence" || !owner || (attemptId && owner !== attemptId &&
           !(owner.startsWith(`${attemptId}-r`) && /^\d+$/.test(owner.slice(attemptId.length + 2))))) {
         throw new Error("PNG does not belong to this playtest attempt");
       }
       const bytes = readBoundedCasFileSync(path.join(path.dirname(this.dbPath), "cas", relative), 64 * 1024 * 1024);
-      if (sha256Hex(bytes) !== frame.screenshotSha256Hex) throw new Error("PNG digest mismatch");
+      if (sha256Hex(bytes) !== digest) throw new Error("PNG digest mismatch");
       const png = decodeStandardPngRgba(bytes);
       if (png.width !== viewport.width || png.height !== viewport.height) {
         throw new Error(`PNG dimensions ${png.width}x${png.height} do not match ${viewport.width}x${viewport.height}`);
       }
     } catch (err) {
-      throw new PromotionGateError(`Fast smoke screenshot verification failed for ${viewport.id}: ${String(err)}`);
+      throw new PromotionGateError(`${label} screenshot verification failed for ${viewport.id}: ${String(err)}`);
     }
   }
 
@@ -2642,6 +2645,7 @@ export class LocalLedger {
       }
       this.verifyVisualAssessmentFiles(evidence, params.attemptId);
       this.verifyUiCraftFiles(evidence, profile, params.attemptId);
+      this.verifyTerminalFrames(evidence, profile, params.attemptId);
       const normalizedEvidence = PlaytestEvidenceSchema.parse({
         ...evidence,
         verificationTrack: "full_gate",
@@ -2809,7 +2813,16 @@ export class LocalLedger {
           throw new PromotionGateError("Fast smoke cannot promote changes to gameplay mode or playtest probes");
         }
       }
-      const gate = evaluatePromotionGate(evidence, policy.profile, {
+      const casRoot = this.dbPath !== ":memory:" ? path.join(path.dirname(this.dbPath), "cas") : null;
+      // The app uses the adjacent CAS. Older standalone ledgers may use a separate store.
+      const useSealedSources = casRoot !== null && (existsSync(path.join(casRoot, "sources", attRow.candidate_source_rev, "sealed.json")) ||
+        (policy.expectedSuiteVersion === PLAYTEST_SUITE_VERSION &&
+          (path.basename(path.dirname(this.dbPath)) === ".pressmake" || existsSync(path.join(casRoot, "sources")))));
+      const candidateCommitDesign = useSealedSources
+        ? readCommitDesign(openSourceSnapshotForCommit(casRoot, attRow.candidate_source_rev))
+        : null;
+      const effectiveProfile = buildPlaytestProfileWithDesignProbes(policy.profile, candidateCommitDesign);
+      const gate = evaluatePromotionGate(evidence, effectiveProfile, {
         artifactDigestHex: attRow.candidate_digest_hex,
         testSuiteVersion: policy.expectedSuiteVersion,
         seed: Number(attRow.expected_seed),
@@ -2824,14 +2837,19 @@ export class LocalLedger {
       }
 
       if (dbFastTrackAuthorized) {
-        this.verifyFastSmokeFrame(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
+        this.verifyFastSmokeFrame(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
       }
 
       this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
-      this.verifyUiCraftFiles(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
+      this.verifyUiCraftFiles(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
+      this.verifyTerminalFrames(evidence, effectiveProfile, params.reuseParentEvidence ? undefined : params.attemptId);
 
       const nextRev = this.getNextRevision(params.projectId);
-      const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);
+      const storedSnapshot = sanitizeSessionSnapshotVisibleText(
+        alignSnapshotRevision(snapshot, nextRev),
+        "storage",
+      );
+      const sanitizedSummary = sanitizeCreatorDisplayText(params.summary, true) || "Game updated.";
       let artifactSourceRev: string | undefined;
       if (params.reuseParentEvidence) {
         const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
@@ -2839,6 +2857,12 @@ export class LocalLedger {
         if (!parent || !storedEvidence || parent.artifactDigestHex !== params.artifactDigestHex ||
             canonicalJson(stripUndefinedForJson(storedEvidence)) !== canonicalJson(stripUndefinedForJson(evidence))) {
           throw new PromotionGateError("Reused evidence must match the current revision's verified artifact and evidence");
+        }
+        if (useSealedSources) {
+          const parentCommitDesign = readCommitDesign(openSourceSnapshotForCommit(casRoot, parent.sourceRev));
+          if (!canReuseParentEvidenceForDesignProbes(candidateCommitDesign, parentCommitDesign)) {
+            throw new PromotionGateError("Cannot reuse parent evidence when design playtest probes changed");
+          }
         }
         artifactSourceRev = parent.artifactSourceRev ?? parent.sourceRev;
       }
@@ -2864,7 +2888,7 @@ export class LocalLedger {
         artifactDigestLabel: params.artifactDigestLabel,
         evidenceId: evidence.evidenceId,
         piActiveLeafId: snapshot.activeLeafId,
-        summary: params.summary,
+        summary: sanitizedSummary,
         verificationTrack: resolvedVerificationTrack,
         needsFullShipCheck,
         createdAt: now,
@@ -3201,7 +3225,10 @@ export class LocalLedger {
       .prepare(`SELECT snapshot_json FROM session_snapshots WHERE project_id = ? AND revision = ?`)
       .get(projectId, revision) as { snapshot_json: string } | undefined;
     if (!row) return null;
-    return alignSnapshotRevision(SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json)), revision);
+    return sanitizeSessionSnapshotVisibleText(
+      alignSnapshotRevision(SessionSnapshotSchema.parse(JSON.parse(row.snapshot_json)), revision),
+      "storage",
+    );
   }
 
   getVisibleChat(projectId: string, revision = LIVE_CHAT_REVISION): ChatHistoryItem[] | null {
@@ -3216,7 +3243,7 @@ export class LocalLedger {
       items.unshift(...JSON.parse(row.items_json) as ChatHistoryItem[]);
       entryId = row.previous_entry_id;
     }
-    return items.slice(-80);
+    return sanitizeVisibleChatItems(items.slice(-80), "storage");
   }
 
   appendVisibleChat(
@@ -3269,7 +3296,7 @@ export class LocalLedger {
 
   private insertVisibleChatEntries(previous: number | null, items: readonly ChatHistoryItem[]): number | null {
     if (!items.length) return previous;
-    const sanitized = sanitizeVisibleChatItems(items);
+    const sanitized = sanitizeVisibleChatItems(items, "storage");
     const row = this.db.prepare("INSERT INTO visible_chat_entries(previous_entry_id, items_json) VALUES (?, ?)")
       .run(previous, JSON.stringify(sanitized));
     return Number(row.lastInsertRowid);
@@ -3284,7 +3311,7 @@ export class LocalLedger {
     if (!Number.isInteger(revision) || revision < 0) {
       throw new Error(`Invalid revision for updateSessionSnapshot: ${revision}`);
     }
-    const parsed = SessionSnapshotSchema.parse(snapshot);
+    const parsed = sanitizeSessionSnapshotVisibleText(SessionSnapshotSchema.parse(snapshot), "storage");
     this.runTransaction(() => {
       if (visibleChat) {
         this.assertVisibleChatBaseline(projectId, revision, visibleChat.expectedCasVersion);
@@ -4004,6 +4031,126 @@ export class LocalLedger {
     return row ? mapCandidateRow(row) : null;
   }
 
+  recordPrepareOriginalLink(link: ProjectPrepareOriginalTelemetryLink): boolean {
+    return this.writePrepareOriginalTelemetry(() => {
+      const safeTimings: Record<string, number> = {};
+      for (const [key, val] of Object.entries(link.stageTimings)) {
+        if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+          safeTimings[key] = Math.round(val * 100) / 100;
+        }
+      }
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO prepare_original_telemetry (
+            preparation_id, project_id, request_id, operation_id, first_attempt_id,
+            provider_kind, provider, model_id, status, error_category,
+            total_duration_ms, stage_timings_json, started_at_utc, finished_at_utc, linked_at_utc
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM prepare_original_telemetry WHERE project_id = ?)`,
+        )
+        .run(
+          link.preparationId,
+          link.projectId,
+          link.requestId,
+          link.operationId,
+          link.firstAttemptId ?? null,
+          link.providerKind ?? null,
+          link.provider ?? null,
+          link.modelId ?? null,
+          link.status,
+          link.errorCategory ?? null,
+          Math.max(0, Math.round(link.totalDurationMs * 100) / 100),
+          JSON.stringify(safeTimings),
+          link.startedAtUtc,
+          link.finishedAtUtc ?? null,
+          link.linkedAtUtc,
+          link.projectId,
+        );
+      return res.changes === 1;
+    });
+  }
+
+  attachFirstAttemptToPrepareOriginal(projectId: string, attemptId: string): boolean {
+    if (!attemptId.trim()) return false;
+    return this.writePrepareOriginalTelemetry(() => {
+      const latest = this.db
+        .prepare(
+          `SELECT preparation_id, first_attempt_id
+           FROM prepare_original_telemetry
+           WHERE project_id = ?
+           ORDER BY linked_at_utc DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(projectId) as { preparation_id: string; first_attempt_id: string | null } | undefined;
+      if (!latest || latest.first_attempt_id !== null) return false;
+      const res = this.db
+        .prepare(
+          `UPDATE prepare_original_telemetry
+           SET first_attempt_id = ?
+           WHERE preparation_id = ? AND project_id = ? AND first_attempt_id IS NULL`,
+        )
+        .run(attemptId, latest.preparation_id, projectId);
+      return res.changes === 1;
+    });
+  }
+
+  private writePrepareOriginalTelemetry(write: () => boolean): boolean {
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      return write();
+    } finally {
+      this.db.exec("PRAGMA busy_timeout = 5000");
+    }
+  }
+
+  listPrepareOriginalLinks(projectId: string): ProjectPrepareOriginalTelemetryLink[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM prepare_original_telemetry
+         WHERE project_id = ?
+         ORDER BY linked_at_utc DESC, rowid DESC`,
+      )
+      .all(projectId) as Record<string, unknown>[];
+    return rows.map((row) => {
+      let stageTimings: Record<string, number> = {};
+      try {
+        const parsed = JSON.parse(String(row.stage_timings_json)) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === "number" && Number.isFinite(v) && v >= 0) stageTimings[k] = v;
+          }
+        }
+      } catch {
+        stageTimings = {};
+      }
+      return {
+        preparationId: String(row.preparation_id),
+        projectId: String(row.project_id),
+        requestId: String(row.request_id),
+        operationId: String(row.operation_id),
+        ...(typeof row.first_attempt_id === "string" && row.first_attempt_id
+          ? { firstAttemptId: row.first_attempt_id }
+          : {}),
+        ...(typeof row.provider_kind === "string" && row.provider_kind
+          ? { providerKind: row.provider_kind }
+          : {}),
+        ...(typeof row.provider === "string" && row.provider ? { provider: row.provider } : {}),
+        ...(typeof row.model_id === "string" && row.model_id ? { modelId: row.model_id } : {}),
+        status: String(row.status),
+        ...(typeof row.error_category === "string" && row.error_category
+          ? { errorCategory: row.error_category }
+          : {}),
+        totalDurationMs: Number(row.total_duration_ms),
+        stageTimings,
+        startedAtUtc: String(row.started_at_utc),
+        ...(typeof row.finished_at_utc === "string" && row.finished_at_utc
+          ? { finishedAtUtc: row.finished_at_utc }
+          : {}),
+        linkedAtUtc: String(row.linked_at_utc),
+      };
+    });
+  }
+
   private insertEvidenceImmutable(
     projectId: string,
     attemptId: string,
@@ -4088,7 +4235,7 @@ function mapRevisionRow(row: Record<string, unknown>): RevisionRecord {
     artifactDigestLabel: String(row.artifact_digest_label),
     evidenceId: String(row.evidence_id),
     piActiveLeafId: row.pi_active_leaf_id === null ? null : String(row.pi_active_leaf_id),
-    summary: String(row.summary),
+    summary: sanitizeCreatorDisplayText(String(row.summary), true),
     ...(row.verification_track === "fast_tweak" || row.verification_track === "full_gate"
       ? { verificationTrack: row.verification_track }
       : {}),

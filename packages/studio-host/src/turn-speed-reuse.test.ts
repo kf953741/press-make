@@ -829,6 +829,45 @@ async function createFighting3ViewportCandidateFixture(opts?: {
 }
 
 describe("relocateVerifiedPlaytestEvidence uiCraft & layout full relocation + fail-closed invariants", () => {
+  it("relocates the three terminal checkpoint references and rejects a tampered restart frame", async () => {
+    const fixture = await createFighting3ViewportCandidateFixture();
+    const evidence = fixture.cached.evidence;
+    const writeTerminalPng = async (phase: string, index: number) => {
+      const file = `terminal-${phase}.png`;
+      const bytes = makeDistinctPng(index);
+      await writeFile(path.join(fixture.tempEvDir, file), bytes);
+      const relative = path.relative(fixture.tempBaseDir, path.join(fixture.tempEvDir, file)).split(path.sep).join("/");
+      return { file, relative, sha: sha256Hex(bytes) };
+    };
+    const [before, outcome, restart] = await Promise.all([
+      writeTerminalPng("before", 100), writeTerminalPng("outcome", 101), writeTerminalPng("restart", 102),
+    ]);
+    evidence.contactSheetPaths.push(before.relative, outcome.relative, restart.relative);
+    evidence.terminalEvidence = [{
+      viewportId: "desktop", outcome: "cleared", seed: evidence.seed, sceneId: evidence.startSceneId,
+      baselineTick: 1, transitionTick: 10, reachedPhase: "cleared", idleComparedTicks: 10,
+      visibleOutcomeDialogCount: 1, outcomeOwner: "shell", outcomeRestartClickable: true,
+      restartedCleanly: true, postRestartSeed: evidence.seed, postRestartTickAfterReset: 1,
+      postRestartAdvancedTick: 4, consoleErrorCount: 0, pageErrorCount: 0, passed: true,
+      beforeScreenshotPath: before.relative, beforeScreenshotSha256Hex: before.sha,
+      outcomeScreenshotPath: outcome.relative, outcomeScreenshotSha256Hex: outcome.sha,
+      postRestartScreenshotPath: restart.relative, postRestartScreenshotSha256Hex: restart.sha,
+    }];
+    const target = await makeTempDir("pm-cas-terminal-");
+    const relocated = await relocateVerifiedPlaytestEvidence(fixture.cached, path.join(target, "evidence", "verified"), target);
+    const run = relocated?.terminalEvidence?.[0];
+    expect(run).toMatchObject({
+      beforeScreenshotPath: `evidence/verified/${before.file}`,
+      outcomeScreenshotPath: `evidence/verified/${outcome.file}`,
+      postRestartScreenshotPath: `evidence/verified/${restart.file}`,
+    });
+    expect(sha256Hex(await readFile(path.join(target, run!.postRestartScreenshotPath!)))).toBe(restart.sha);
+    await writeFile(path.join(fixture.tempEvDir, restart.file), makeDistinctPng(200));
+    const rejectedDir = path.join(target, "evidence", "rejected");
+    expect(await relocateVerifiedPlaytestEvidence(fixture.cached, rejectedDir, target)).toBeNull();
+    expect(existsSync(rejectedDir)).toBe(false);
+  });
+
   it("relocates all 3-viewport fighting-ui-v1 ui-craft-*.png frames, finding refs, and layout refs, survives temp-dir deletion with exact SHA-256 parity, and harmonizes top-level & visualAssessment.uiCraft", async () => {
     for (const placement of ["both", "visualAssessment-only", "top-level-only"] as const) {
       const fixture = await createFighting3ViewportCandidateFixture({ uiCraftPlacement: placement });

@@ -16,10 +16,14 @@ import {
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import {
   classifyAudioHttpStatus,
+  parseRetryAfterHeaderMs,
   redactAudioDiagnostics,
   resolveAudioResponseMime,
+  sanitizeProviderRequestId,
   tagAudioProviderError,
   type AudioIntentReasonCode,
+  type AudioProviderErrorCategory,
+  type AudioProviderErrorCode,
 } from "./audio-intent-policy.js";
 import {
   generateAudioWithOpenAiCompat,
@@ -49,6 +53,8 @@ export const DEFAULT_ELEVENLABS_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb";
 
 const ELEVENLABS_OUTPUT_FORMAT = "mp3_44100_128";
 const DEFAULT_ELEVENLABS_TIMEOUT_MS = 120_000;
+export const MAX_ELEVENLABS_ERROR_BODY_BYTES = 8 * 1024;
+export const DEFAULT_ELEVENLABS_ERROR_READ_TIMEOUT_MS = 3_000;
 
 export interface ElevenLabsTtsRequest {
   baseUrl?: string;
@@ -63,6 +69,7 @@ export interface ElevenLabsTtsRequest {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  errorReadTimeoutMs?: number;
 }
 
 export interface ElevenLabsSfxRequest {
@@ -77,6 +84,7 @@ export interface ElevenLabsSfxRequest {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  errorReadTimeoutMs?: number;
 }
 
 export interface ElevenLabsMusicRequest {
@@ -91,6 +99,7 @@ export interface ElevenLabsMusicRequest {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  errorReadTimeoutMs?: number;
 }
 
 export interface ProtocolSfxDispatchRequest {
@@ -142,11 +151,24 @@ export interface AudioBudgetSummary {
   recommendation?: string;
 }
 
+interface ElevenLabsErrorMeta {
+  reasonCode?: AudioIntentReasonCode;
+  httpStatus?: number;
+  confirmedNotExecuted?: boolean;
+  providerErrorCode?: AudioProviderErrorCode;
+  providerErrorCategory?: AudioProviderErrorCategory;
+  safeProviderReason?: string;
+  providerRequestId?: string;
+  retryAfterMs?: number;
+}
+
+type ElevenLabsOperation = "ElevenLabs TTS" | "ElevenLabs SFX" | "ElevenLabs Music";
+
 function makeRedactedError(
   message: string,
   apiKey?: string,
   cause?: unknown,
-  meta?: { reasonCode?: AudioIntentReasonCode; httpStatus?: number; confirmedNotExecuted?: boolean },
+  meta?: ElevenLabsErrorMeta,
 ): Error {
   const safeMsg = redactAudioDiagnostics(message, apiKey ? [apiKey] : []);
   const err = new Error(safeMsg);
@@ -158,6 +180,11 @@ function makeRedactedError(
       reasonCode: meta.reasonCode,
       ...(meta.httpStatus !== undefined ? { httpStatus: meta.httpStatus } : {}),
       ...(meta.confirmedNotExecuted !== undefined ? { confirmedNotExecuted: meta.confirmedNotExecuted } : {}),
+      ...(meta.providerErrorCode ? { providerErrorCode: meta.providerErrorCode } : {}),
+      ...(meta.providerErrorCategory ? { providerErrorCategory: meta.providerErrorCategory } : {}),
+      ...(meta.safeProviderReason ? { safeProviderReason: meta.safeProviderReason } : {}),
+      ...(meta.providerRequestId ? { providerRequestId: meta.providerRequestId } : {}),
+      ...(meta.retryAfterMs !== undefined ? { retryAfterMs: meta.retryAfterMs } : {}),
     });
   }
   return err;
@@ -172,6 +199,11 @@ export class ElevenLabsPreExecutionError extends Error {
   audioReasonCode?: AudioIntentReasonCode;
   httpStatus?: number;
   confirmedNotExecuted = true;
+  providerErrorCode?: AudioProviderErrorCode;
+  providerErrorCategory?: AudioProviderErrorCategory;
+  safeProviderReason?: string;
+  providerRequestId?: string;
+  retryAfterMs?: number;
 }
 
 function makePreExecutionError(
@@ -179,11 +211,350 @@ function makePreExecutionError(
   apiKey: string | undefined,
   reasonCode: AudioIntentReasonCode,
   httpStatus?: number,
+  extra?: Omit<ElevenLabsErrorMeta, "reasonCode" | "httpStatus" | "confirmedNotExecuted">,
 ): ElevenLabsPreExecutionError {
   const err = new ElevenLabsPreExecutionError(redactAudioDiagnostics(message, apiKey ? [apiKey] : []));
   err.audioReasonCode = reasonCode;
   if (httpStatus !== undefined) err.httpStatus = httpStatus;
+  if (extra?.providerErrorCode) err.providerErrorCode = extra.providerErrorCode;
+  if (extra?.providerErrorCategory) err.providerErrorCategory = extra.providerErrorCategory;
+  if (extra?.safeProviderReason) err.safeProviderReason = extra.safeProviderReason;
+  if (extra?.providerRequestId) err.providerRequestId = extra.providerRequestId;
+  if (extra?.retryAfterMs !== undefined) err.retryAfterMs = extra.retryAfterMs;
   return err;
+}
+
+export interface ParsedElevenLabsErrorResponse {
+  readonly httpStatus: number;
+  readonly reasonCode: AudioIntentReasonCode;
+  readonly confirmedNotExecuted: boolean;
+  readonly providerErrorCode?: AudioProviderErrorCode;
+  readonly providerErrorCategory: AudioProviderErrorCategory;
+  readonly safeProviderReason?: string;
+  readonly providerRequestId?: string;
+  readonly retryAfterMs?: number;
+  readonly message: string;
+}
+
+interface KnownElevenLabsCodeSpec {
+  readonly code: AudioProviderErrorCode;
+  readonly category: AudioProviderErrorCategory;
+  readonly reasonCode: AudioIntentReasonCode;
+  readonly confirmedNotExecuted: boolean;
+  readonly safeReason: string;
+}
+
+const KNOWN_ELEVENLABS_CODES: Readonly<Record<string, KnownElevenLabsCodeSpec>> = {
+  subscription_required: {
+    code: "subscription_required",
+    category: "auth_or_plan",
+    reasonCode: "auth_failed",
+    confirmedNotExecuted: true,
+    safeReason: "subscription upgrade required for this feature",
+  },
+  paid_plan_required: {
+    code: "subscription_required",
+    category: "auth_or_plan",
+    reasonCode: "auth_failed",
+    confirmedNotExecuted: true,
+    safeReason: "subscription upgrade required for this feature",
+  },
+  "only_for_creator+": {
+    code: "subscription_required",
+    category: "auth_or_plan",
+    reasonCode: "auth_failed",
+    confirmedNotExecuted: true,
+    safeReason: "subscription upgrade required for this feature",
+  },
+  feature_not_available: {
+    code: "feature_not_available",
+    category: "auth_or_plan",
+    reasonCode: "capability_unsupported",
+    confirmedNotExecuted: true,
+    safeReason: "feature is not available on this plan",
+  },
+  feature_unavailable: {
+    code: "feature_not_available",
+    category: "auth_or_plan",
+    reasonCode: "capability_unsupported",
+    confirmedNotExecuted: true,
+    safeReason: "feature is not available on this plan",
+  },
+  model_access_denied: {
+    code: "model_access_denied",
+    category: "model_unavailable",
+    reasonCode: "model_invalid",
+    confirmedNotExecuted: true,
+    safeReason: "requested model is not available for this account",
+  },
+  model_not_available: {
+    code: "model_access_denied",
+    category: "model_unavailable",
+    reasonCode: "model_invalid",
+    confirmedNotExecuted: true,
+    safeReason: "requested model is not available for this account",
+  },
+  insufficient_credits: {
+    code: "insufficient_credits",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "insufficient credits",
+  },
+  out_of_credits: {
+    code: "insufficient_credits",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "insufficient credits",
+  },
+  credit_limit_exceeded: {
+    code: "insufficient_credits",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "insufficient credits",
+  },
+  quota_exceeded: {
+    code: "quota_exceeded",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "account quota exceeded",
+  },
+  character_limit_exceeded: {
+    code: "quota_exceeded",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "account quota exceeded",
+  },
+  rate_limit_exceeded: {
+    code: "rate_limit_exceeded",
+    category: "rate_or_concurrency",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "rate limit exceeded",
+  },
+  too_many_requests: {
+    code: "rate_limit_exceeded",
+    category: "rate_or_concurrency",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "rate limit exceeded",
+  },
+  concurrent_limit_exceeded: {
+    code: "concurrent_limit_exceeded",
+    category: "rate_or_concurrency",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "concurrent request limit exceeded",
+  },
+  too_many_concurrent_requests: {
+    code: "concurrent_limit_exceeded",
+    category: "rate_or_concurrency",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "concurrent request limit exceeded",
+  },
+  daily_generation_limit_reached: {
+    code: "quota_exceeded",
+    category: "credits_or_quota",
+    reasonCode: "quota_or_rate_limited",
+    confirmedNotExecuted: true,
+    safeReason: "daily generation quota exceeded",
+  },
+};
+
+function readStringField(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key];
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function extractElevenLabsErrorFields(bodyText: string): {
+  code?: string | undefined;
+  status?: string | undefined;
+  type?: string | undefined;
+  requestId?: string | undefined;
+} {
+  try {
+    const detail: unknown = JSON.parse(bodyText)?.detail;
+    if (!detail || typeof detail !== "object" || Array.isArray(detail)) return {};
+    const fields = detail as Record<string, unknown>;
+    const code = readStringField(fields, "code")?.toLowerCase();
+    const status = readStringField(fields, "status")?.toLowerCase();
+    const type = readStringField(fields, "type")?.toLowerCase();
+    const requestId = readStringField(fields, "request_id") ?? readStringField(fields, "requestId");
+    return { code, status, type, requestId };
+  } catch {
+    return {};
+  }
+}
+
+function knownElevenLabsCode(code: string | undefined): KnownElevenLabsCodeSpec | undefined {
+  return code && Object.hasOwn(KNOWN_ELEVENLABS_CODES, code) ? KNOWN_ELEVENLABS_CODES[code] : undefined;
+}
+
+function matchesElevenLabsStatus(spec: KnownElevenLabsCodeSpec, status: number, type?: string): boolean {
+  // The current API documents authorization as 403. Older Music responses also use 402.
+  if (spec.category === "model_unavailable" || spec.category === "auth_or_plan") {
+    return (status === 402 || status === 403) &&
+      (!type || type === "payment_required" || type === "authorization_error");
+  }
+  if (spec.category === "credits_or_quota") return status === 402 || status === 429;
+  return spec.category === "rate_or_concurrency" && status === 429 && (!type || type === "rate_limit_error");
+}
+
+function defaultCategoryForHttpStatus(status: number): AudioProviderErrorCategory {
+  if (status === 401 || status === 403) return "auth_or_plan";
+  if (status === 402) return "payment_unknown";
+  if (status === 429) return "rate_or_concurrency";
+  if (status === 400 || status === 422) return "validation";
+  return "server_or_network_unknown";
+}
+
+/**
+ * Parses a bounded ElevenLabs HTTP error response (current `detail.type/code/message` and
+ * legacy `detail.status/message`) into strictly sanitized, allowlisted diagnostic fields.
+ * Never echoes raw provider prose, API keys, accounts, local paths, or HTML.
+ */
+export function parseElevenLabsErrorResponse(params: {
+  operation: ElevenLabsOperation;
+  status: number;
+  bodyText: string;
+  headers?: Headers;
+  apiKey?: string;
+  truncated?: boolean;
+}): ParsedElevenLabsErrorResponse {
+  const secrets = params.apiKey ? [params.apiKey] : [];
+  const isHtml = /(?:text\/html|application\/xhtml)/i.test(params.headers?.get("content-type") ?? "");
+  const fields = params.truncated || isHtml || Buffer.byteLength(params.bodyText) > MAX_ELEVENLABS_ERROR_BODY_BYTES
+    ? {}
+    : extractElevenLabsErrorFields(params.bodyText);
+  const providerRequestId = [
+    fields.requestId,
+    params.headers?.get("request-id"),
+    params.headers?.get("x-request-id"),
+    params.headers?.get("elevenlabs-request-id"),
+  ].map((value) => sanitizeProviderRequestId(value, secrets)).find((value) =>
+    value && /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(value),
+  );
+  const retryAfterMs = parseRetryAfterHeaderMs(params.headers?.get("retry-after"));
+
+  const candidate = knownElevenLabsCode(fields.code ?? fields.status);
+  const legacy = knownElevenLabsCode(fields.status);
+  const matched = candidate &&
+    (!legacy || legacy.code === candidate.code) &&
+    matchesElevenLabsStatus(candidate, params.status, fields.type)
+    ? candidate
+    : undefined;
+
+  const reqSuffix = providerRequestId ? `, request-id: ${providerRequestId}` : "";
+  if (matched) {
+    const confirmedNotExecuted = matched.confirmedNotExecuted;
+    return {
+      httpStatus: params.status,
+      reasonCode: matched.reasonCode,
+      confirmedNotExecuted,
+      providerErrorCode: matched.code,
+      providerErrorCategory: matched.category,
+      safeProviderReason: matched.safeReason,
+      ...(providerRequestId ? { providerRequestId } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      message: `${params.operation}: ${matched.safeReason} [${matched.code}] (HTTP ${params.status}${reqSuffix})`,
+    };
+  }
+
+  const classified = classifyAudioHttpStatus(params.status);
+  const category = defaultCategoryForHttpStatus(params.status);
+  if (params.status === 402) {
+    const safeReason = "payment or entitlement rejected (provider reason unspecified)";
+    return {
+      httpStatus: params.status,
+      reasonCode: "provider_error",
+      confirmedNotExecuted: classified.confirmedNotExecuted,
+      providerErrorCategory: "payment_unknown",
+      safeProviderReason: safeReason,
+      ...(providerRequestId ? { providerRequestId } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      message: `${params.operation}: ${safeReason} (HTTP 402${reqSuffix})`,
+    };
+  }
+
+  const labelWithReq = providerRequestId
+    ? classified.label.replace(/\)$/, `${reqSuffix})`)
+    : classified.label;
+  return {
+    httpStatus: params.status,
+    reasonCode: classified.reasonCode,
+    confirmedNotExecuted: classified.confirmedNotExecuted,
+    providerErrorCategory: category,
+    ...(providerRequestId ? { providerRequestId } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    message: `${params.operation}: ${labelWithReq}`,
+  };
+}
+
+/**
+ * Reads at most `maxBytes` (default 8 KiB) from an error response stream under the shared
+ * caller signal and a bounded read timeout, cancelling any unread tail immediately.
+ */
+async function readBoundedElevenLabsErrorBody(
+  response: Response,
+  options: { maxBytes: number; signal: AbortSignal; readTimeoutMs: number },
+): Promise<{ text: string; truncated: boolean }> {
+  const body = response.body;
+  if (!body) return { text: "", truncated: false };
+  let byteReader: ReadableStreamBYOBReader | undefined;
+  try {
+    byteReader = body.getReader({ mode: "byob" });
+  } catch {
+    // Node's HTTP bridge exposes a default stream instead of a byte stream.
+  }
+  const reader = byteReader ?? body.getReader();
+  const readSignal = combineSignal(options.signal, Math.max(1, Math.floor(options.readTimeoutMs)));
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  readSignal.addEventListener("abort", onAbort, { once: true });
+
+  // Node HTTP can hand us a whole transport chunk. Copy only the allowed prefix and never
+  // retain or decode the chunk tail. An incomplete envelope cannot authorize a paid retry.
+  const bytes = new Uint8Array(options.maxBytes);
+  let total = 0;
+  let complete = false;
+  try {
+    while (!readSignal.aborted && total < bytes.length) {
+      const { done, value } = byteReader
+        ? await byteReader.read(new Uint8Array(Math.min(2048, bytes.length - total)))
+        : await (reader as ReadableStreamDefaultReader<Uint8Array>).read();
+      if (readSignal.aborted) break;
+      if (done) {
+        complete = true;
+        break;
+      }
+      const prefix = value!.subarray(0, bytes.length - total);
+      bytes.set(prefix, total);
+      total += prefix.byteLength;
+    }
+  } catch {
+    // An interrupted error stream still supplies its HTTP status.
+  } finally {
+    readSignal.removeEventListener("abort", onAbort);
+    // The underlying cancel promise need not settle (for example a tee awaiting its other
+    // reader). Issue cancellation immediately without extending the caller deadline.
+    onAbort();
+    reader.releaseLock();
+  }
+
+  if (complete) {
+    try {
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, total)), truncated: false };
+    } catch {
+      // Reject an invalid UTF-8 envelope instead of interpreting replacement characters.
+    }
+  }
+  return { text: "", truncated: true };
 }
 
 function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: string; headers: Record<string, string> } {
@@ -206,7 +577,7 @@ function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: 
 }
 
 async function requestElevenLabsAudio(params: {
-  operation: string;
+  operation: ElevenLabsOperation;
   provider: string;
   baseUrl?: string;
   path: string;
@@ -216,6 +587,7 @@ async function requestElevenLabsAudio(params: {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  errorReadTimeoutMs?: number;
 }): Promise<{
   bytesBase64: string;
   mediaType: AudioAssetMediaType;
@@ -276,16 +648,45 @@ async function requestElevenLabsAudio(params: {
     );
   }
   if (!response.ok) {
-    cancelAudioBody(response);
-    const classified = classifyAudioHttpStatus(response.status);
-    const message = `${params.operation}: ${classified.label}`;
-    if (classified.confirmedNotExecuted) {
-      throw makePreExecutionError(message, apiKey, classified.reasonCode, response.status);
+    const readTimeoutMs = Math.min(
+      params.errorReadTimeoutMs ?? DEFAULT_ELEVENLABS_ERROR_READ_TIMEOUT_MS,
+      params.timeoutMs ?? DEFAULT_ELEVENLABS_TIMEOUT_MS,
+    );
+    const { text: errorBodyText, truncated } = await readBoundedElevenLabsErrorBody(response, {
+      maxBytes: MAX_ELEVENLABS_ERROR_BODY_BYTES,
+      signal,
+      readTimeoutMs,
+    });
+    if (params.signal?.aborted) {
+      throw makeRedactedError(`${params.operation} aborted`, apiKey, params.signal.reason, {
+        reasonCode: "timeout",
+        httpStatus: response.status,
+        confirmedNotExecuted: classifyAudioHttpStatus(response.status).confirmedNotExecuted,
+      });
     }
-    throw makeRedactedError(message, apiKey, undefined, {
-      reasonCode: classified.reasonCode,
+    const parsed = parseElevenLabsErrorResponse({
+      operation: params.operation,
+      status: response.status,
+      bodyText: errorBodyText,
+      headers: response.headers,
+      apiKey,
+      truncated,
+    });
+    const extraMeta = {
+      ...(parsed.providerErrorCode ? { providerErrorCode: parsed.providerErrorCode } : {}),
+      providerErrorCategory: parsed.providerErrorCategory,
+      ...(parsed.safeProviderReason ? { safeProviderReason: parsed.safeProviderReason } : {}),
+      ...(parsed.providerRequestId ? { providerRequestId: parsed.providerRequestId } : {}),
+      ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),
+    };
+    if (parsed.confirmedNotExecuted) {
+      throw makePreExecutionError(parsed.message, apiKey, parsed.reasonCode, response.status, extraMeta);
+    }
+    throw makeRedactedError(parsed.message, apiKey, undefined, {
+      reasonCode: parsed.reasonCode,
       httpStatus: response.status,
       confirmedNotExecuted: false,
+      ...extraMeta,
     });
   }
 
@@ -376,6 +777,7 @@ export async function generateTtsWithElevenLabs(
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
     ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+    ...(req.errorReadTimeoutMs !== undefined ? { errorReadTimeoutMs: req.errorReadTimeoutMs } : {}),
   });
 
   return TtsGenerationResultSchema.parse({
@@ -430,6 +832,7 @@ export async function generateSfxWithElevenLabs(
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
     ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+    ...(req.errorReadTimeoutMs !== undefined ? { errorReadTimeoutMs: req.errorReadTimeoutMs } : {}),
   });
 
   return SfxGenerationResultSchema.parse({
@@ -479,6 +882,7 @@ export async function generateMusicWithElevenLabs(
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
     ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+    ...(req.errorReadTimeoutMs !== undefined ? { errorReadTimeoutMs: req.errorReadTimeoutMs } : {}),
   });
 
   return MusicGenerationResultSchema.parse({

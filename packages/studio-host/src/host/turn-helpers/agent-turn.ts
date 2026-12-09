@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   formatDirectorSpecPromptBlock,
   formatQuestionnaireAnswers,
@@ -35,18 +36,109 @@ import {
   createInTurnEvidenceCache,
   recordVerifiedInlineImages,
 } from "./director-and-media.js";
-import { LiveGrowthWatcher } from "./live-growth-watcher.js";
+import {
+  LiveGrowthWatcher,
+  type FirstPlayableTimelineSnapshot,
+  type PrepareOriginalClockSample,
+} from "./live-growth-watcher.js";
 import { playtestCandidateWorkspaceOp } from "./playtest-evidence.js";
 import {
   resolveHostToolSurface,
   toCodingSkills,
 } from "./session-compaction.js";
 
+const MAX_RECORDED_FIRST_PLAYABLE_TIMELINES = 64;
+const MAX_PREPARE_ORIGINAL_CLOCKS = 16;
+const PREPARE_ORIGINAL_CLOCK_TTL_MS = 15 * 60_000;
+
+const recentFirstPlayableTimelines = new Map<string, FirstPlayableTimelineSnapshot>();
+const timelineAttemptByTurnToken = new Map<string, string>();
+const prepareOriginalClockByProject = new Map<
+  string,
+  { readonly sample: PrepareOriginalClockSample; readonly expiresAt: number }
+>();
+
+/**
+ * Registers an independent Clock 1 (`prepare-original`) sample for a project before or
+ * alongside initial creation so `agent-turn.ts` reports both clocks separately without
+ * conflating pre-creation preparation latency with the 60s agent-accepted SLO.
+ */
+export function registerPrepareOriginalClockSample(
+  projectId: string,
+  sample: PrepareOriginalClockSample,
+): void {
+  const now = Date.now();
+  for (const [id, entry] of prepareOriginalClockByProject) {
+    if (entry.expiresAt <= now) prepareOriginalClockByProject.delete(id);
+  }
+  while (prepareOriginalClockByProject.size >= MAX_PREPARE_ORIGINAL_CLOCKS) {
+    const oldest = prepareOriginalClockByProject.keys().next().value;
+    if (!oldest) break;
+    prepareOriginalClockByProject.delete(oldest);
+  }
+  prepareOriginalClockByProject.set(projectId, {
+    sample,
+    expiresAt: now + PREPARE_ORIGINAL_CLOCK_TTL_MS,
+  });
+}
+
+function consumePrepareOriginalClock(projectId: string): PrepareOriginalClockSample | undefined {
+  const entry = prepareOriginalClockByProject.get(projectId);
+  prepareOriginalClockByProject.delete(projectId);
+  return entry && entry.expiresAt > Date.now() ? entry.sample : undefined;
+}
+
+function recordFirstPlayableTimeline(snapshot: FirstPlayableTimelineSnapshot): void {
+  if (!recentFirstPlayableTimelines.has(snapshot.attemptId)) {
+    while (recentFirstPlayableTimelines.size >= MAX_RECORDED_FIRST_PLAYABLE_TIMELINES) {
+      const oldest = recentFirstPlayableTimelines.keys().next().value;
+      if (!oldest) break;
+      const evicted = recentFirstPlayableTimelines.get(oldest);
+      recentFirstPlayableTimelines.delete(oldest);
+      if (evicted?.turnToken && timelineAttemptByTurnToken.get(evicted.turnToken) === oldest) {
+        timelineAttemptByTurnToken.delete(evicted.turnToken);
+      }
+    }
+  }
+  recentFirstPlayableTimelines.set(snapshot.attemptId, snapshot);
+  if (snapshot.turnToken) {
+    timelineAttemptByTurnToken.set(snapshot.turnToken, snapshot.attemptId);
+  }
+}
+
+export function getFirstPlayableTimelineByAttemptId(
+  attemptId: string,
+): FirstPlayableTimelineSnapshot | undefined {
+  return recentFirstPlayableTimelines.get(attemptId);
+}
+
+export function getFirstPlayableTimelineByTurnToken(
+  turnToken: string,
+): FirstPlayableTimelineSnapshot | undefined {
+  const attemptId = timelineAttemptByTurnToken.get(turnToken);
+  return attemptId ? recentFirstPlayableTimelines.get(attemptId) : undefined;
+}
+
+export function getRecentFirstPlayableTimelines(
+  projectId?: string,
+): readonly FirstPlayableTimelineSnapshot[] {
+  const all = [...recentFirstPlayableTimelines.values()];
+  return projectId ? all.filter((entry) => entry.projectId === projectId) : all;
+}
+
+export function clearFirstPlayableTimelineHistoryForTest(): void {
+  recentFirstPlayableTimelines.clear();
+  timelineAttemptByTurnToken.clear();
+  prepareOriginalClockByProject.clear();
+}
+
 export async function submitAgentTurnOp(
   host: StudioHostOpsContext,
   rawReq: SubmitAgentTurnRequest,
   turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
 ): Promise<TurnExecutionResult> {
+  const agentAcceptedAtMs = performance.now();
+  const agentAcceptedWallMs = Date.now();
   const toolSurface = resolveHostToolSurface(turnOpts?.toolSurface);
   const req = SubmitAgentTurnRequestSchema.parse(rawReq);
   if (req.approvedPlanId && !host.getActiveProject()) throw new PlanStaleError();
@@ -161,12 +253,17 @@ export async function submitAgentTurnOp(
       );
     }
 
+    const prepareOriginalClock = revisionMatches && casMatches && req.expectedRevision === 0
+      ? consumePrepareOriginalClock(ctx.project.projectId)
+      : undefined;
     const evidenceCache = createInTurnEvidenceCache();
     const turnPlaySessionIds = new Set<string>();
     const playSessionLifetime = new AbortController();
     const pendingCandidatePlaytests = new Set<ReturnType<typeof playtestCandidateWorkspaceOp>>();
     let interactiveOrder = 0;
     let activeWatcher: LiveGrowthWatcher | null = null;
+    let activeLiveCandidateKey: string | undefined = turnToken;
+    let activeAttemptId: string | undefined;
     const retainCandidate = (workspaceDir: string | undefined) => {
       const watcher = activeWatcher;
       if (!watcher || !turnToken || !sync || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
@@ -192,7 +289,8 @@ export async function submitAgentTurnOp(
     };
     const onAbortPlaySessions = () => {
       activeWatcher?.fence();
-      if (turnToken) host.discardInteractiveCandidate(turnToken);
+      if (activeLiveCandidateKey) host.discardInteractiveCandidate(activeLiveCandidateKey);
+      if (turnToken && turnToken !== activeLiveCandidateKey) host.discardInteractiveCandidate(turnToken);
       void cleanupTurnPlaySessions();
     };
     abortController.signal.addEventListener("abort", onAbortPlaySessions, { once: true });
@@ -293,6 +391,8 @@ export async function submitAgentTurnOp(
           activeWatcher?.fence();
           const attemptWorkDir = input.workspaceDir;
           const liveCandidateKey = turnToken ?? input.attemptId;
+          activeLiveCandidateKey = liveCandidateKey;
+          activeAttemptId = input.attemptId;
           const canTrackAttemptWork =
             Boolean(attemptWorkDir) && attemptWorkDir !== ctx.canonicalWorkspaceDir;
           const watcher = canTrackAttemptWork
@@ -303,6 +403,10 @@ export async function submitAgentTurnOp(
                 attemptId: input.attemptId,
                 expectedRevision: req.expectedRevision,
                 ...(turnToken ? { turnToken } : {}),
+                agentAcceptedAtMs,
+                agentAcceptedWallMs,
+                ...(prepareOriginalClock ? { prepareOriginalClock } : {}),
+                onFirstPlayableTimelineUpdate: recordFirstPlayableTimeline,
                 ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
                 ...(sync
                   ? {
@@ -328,13 +432,17 @@ export async function submitAgentTurnOp(
               })
             : null;
           activeWatcher = watcher;
-          const onInputAbort = () => watcher?.fence();
+          const onInputAbort = () => {
+            watcher?.fence();
+            host.discardInteractiveCandidate(liveCandidateKey);
+          };
           input.signal?.addEventListener("abort", onInputAbort, { once: true });
           const unregisterFence = watcher ? host.registerTurnFence(() => watcher.fence()) : undefined;
           const unregisterMedia = watcher && turnToken ? host.registerTurnMedia(ctx, turnToken, watcher.media) : undefined;
+          let settled = false;
           try {
             await watcher?.start();
-            return await session.run(input, (event) => {
+            const result = await session.run(input, (event) => {
               onEvent?.(event);
               try {
                 watcher?.handleRuntimeEvent(event);
@@ -342,8 +450,10 @@ export async function submitAgentTurnOp(
                 // Isolate live-growth observer failures from provider stream forwarding
               }
             });
+            settled = !result.cancelled && !input.signal?.aborted && !abortController.signal.aborted;
+            return result;
           } finally {
-            watcher?.fence();
+            watcher?.fence(settled ? "settled" : "cancel");
             unregisterFence?.();
             unregisterMedia?.();
             input.signal?.removeEventListener("abort", onInputAbort);
@@ -352,11 +462,14 @@ export async function submitAgentTurnOp(
           }
         },
         cancel: (attemptId) => {
-          activeWatcher?.fence();
+          if (activeAttemptId === attemptId) {
+            activeWatcher?.fence();
+            if (activeLiveCandidateKey) host.discardInteractiveCandidate(activeLiveCandidateKey);
+          }
           return session.cancel(attemptId);
         },
         awaitSettled: (attemptId) => {
-          activeWatcher?.fence();
+          if (activeAttemptId === attemptId) activeWatcher?.fence();
           return session.awaitSettled(attemptId);
         },
         exportSnapshot: () => session.exportSnapshot(),

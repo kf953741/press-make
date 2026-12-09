@@ -11,17 +11,20 @@ import {
   type EngineAdapter,
 } from "@pressmake/core";
 import {
+  PLAYTEST_SUITE_VERSION,
   evaluatePromotionGate,
   type BuiltArtifact,
   type PlaytestProfile,
   type ProjectMeta,
   type SessionSnapshot,
+  type TerminalPlaytest,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 
 const mockPngBytes = vi.hoisted(() => ({ bytes: Buffer.alloc(0), clamped: undefined as Buffer | undefined }));
 const browserWindowInstances = vi.hoisted(() => ({
   count: 0,
+  destroyedCount: 0,
   viewports: [] as Array<{ w: number; h: number }>,
   restoredViewports: [] as Array<{ w: number; h: number }>,
 }));
@@ -38,6 +41,12 @@ const mockBehavior = vi.hoisted(() => ({
     columnNumber: number;
     exception: { className?: string; description?: string; value?: unknown };
   },
+  customHarness: null as null | {
+    evaluate?: (expr: string, win: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) => { handled: boolean; value?: unknown };
+    cdp?: (method: string, params: Record<string, unknown> | undefined, win: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) => void;
+    paintOverride?: (win: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) => Buffer | null | undefined;
+    onWindowCreated?: (win: { id: number; width: number; height: number }) => void;
+  },
 }));
 const mockWebRequestListeners = vi.hoisted(() => ({
   onCompleted: null as null | ((details: { url: string; statusCode: number; responseHeaders?: Record<string, string[]>; resourceType?: string }) => void),
@@ -47,12 +56,20 @@ vi.mock("electron", async () => {
   const { EventEmitter } = await import("node:events");
   class MockDebugger extends EventEmitter {
     private attached = false;
+    constructor(private readonly owner: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) {
+      super();
+    }
     attach() { this.attached = true; }
     detach() { this.attached = false; }
     isAttached() { return this.attached; }
     async sendCommand(method: string, params?: Record<string, unknown>) {
+      mockBehavior.customHarness?.cdp?.(method, params, this.owner);
       if (method === "Runtime.evaluate") {
         const expr = String(params?.expression ?? "");
+        const custom = mockBehavior.customHarness?.evaluate?.(expr, this.owner);
+        if (custom?.handled) {
+          return { result: { value: custom.value } };
+        }
         if (expr.includes("webgl2Available")) {
           return { result: { value: { webgl2Available: true, vendor: "MockGPU", renderer: "MockGL", scrollW: 64, clientW: 64, hasCanvas: true, hasHook: true } } };
         }
@@ -113,13 +130,18 @@ vi.mock("electron", async () => {
   }
 
   class MockWebContents extends EventEmitter {
-    debugger = new MockDebugger();
+    debugger: MockDebugger;
     useClampedSurface = true;
+    constructor(private readonly owner: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) {
+      super();
+      this.debugger = new MockDebugger(owner);
+    }
     setFrameRate() {}
     setAudioMuted() {}
     setWebRTCIPHandlingPolicy() {}
     setWindowOpenHandler() {}
     async loadURL(targetUrl?: string) {
+      if (targetUrl) this.owner.url = targetUrl;
       if (targetUrl && targetUrl !== "about:blank") {
         let origin = "http://127.0.0.1:40000";
         try {
@@ -150,25 +172,36 @@ vi.mock("electron", async () => {
     }
     invalidate() {
       queueMicrotask(() => {
-        const png = this.useClampedSurface ? mockPngBytes.clamped ?? mockPngBytes.bytes : mockPngBytes.bytes;
+        const overridden = mockBehavior.customHarness?.paintOverride?.(this.owner);
+        if (overridden === null) return;
+        const png = overridden ?? (this.useClampedSurface ? mockPngBytes.clamped ?? mockPngBytes.bytes : mockPngBytes.bytes);
         this.emit("paint", {}, {}, {
-          isEmpty: () => false,
-          getSize: () => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }),
+          isEmpty: () => png.byteLength === 0,
+          getSize: () => (png.byteLength >= 24 ? { width: png.readUInt32BE(16), height: png.readUInt32BE(20) } : { width: 0, height: 0 }),
           toPNG: () => png,
         });
       });
     }
     async capturePage() {
-      return { isEmpty: () => false, toPNG: () => mockPngBytes.bytes };
+      const overridden = mockBehavior.customHarness?.paintOverride?.(this.owner);
+      if (overridden === null) {
+        return { isEmpty: () => true, toPNG: () => Buffer.alloc(0) };
+      }
+      const png = overridden ?? mockPngBytes.bytes;
+      return { isEmpty: () => png.byteLength === 0, toPNG: () => png };
     }
   }
 
   class MockBrowserWindow {
-    webContents = new MockWebContents();
+    webContents: MockWebContents;
     private destroyed = false;
+    private readonly owner: { id: number; url: string; width: number; height: number; state: Record<string, unknown> };
     constructor(private readonly opts: { width: number; height: number; enableLargerThanScreen?: boolean }) {
       browserWindowInstances.count += 1;
+      this.owner = { id: browserWindowInstances.count, url: "", width: opts.width, height: opts.height, state: {} };
+      this.webContents = new MockWebContents(this.owner);
       browserWindowInstances.viewports.push({ w: opts.width, h: opts.height });
+      mockBehavior.customHarness?.onWindowCreated?.({ id: this.owner.id, width: opts.width, height: opts.height });
     }
     setContentSize(w: number, h: number) {
       browserWindowInstances.restoredViewports.push({ w, h });
@@ -178,7 +211,12 @@ vi.mock("electron", async () => {
     }
     loadURL(url?: string) { return this.webContents.loadURL(url); }
     isDestroyed() { return this.destroyed; }
-    destroy() { this.destroyed = true; }
+    destroy() {
+      if (!this.destroyed) {
+        this.destroyed = true;
+        browserWindowInstances.destroyedCount += 1;
+      }
+    }
   }
 
   return {
@@ -291,6 +329,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
         requiresPressMakeHook: true,
         requiresWebGL: false,
         requireHardware3D: false,
+        requireAudioResponse: false,
         allowSmokePromotion: false,
         bootTimeoutMs: 5000,
         defaultSeed: 42,
@@ -397,6 +436,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
         requiresPressMakeHook: true,
         requiresWebGL: false,
         requireHardware3D: false,
+        requireAudioResponse: false,
         allowSmokePromotion: false,
         bootTimeoutMs: 5000,
         defaultSeed: 42,
@@ -510,6 +550,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
         requiresPressMakeHook: true,
         requiresWebGL: false,
         requireHardware3D: false,
+        requireAudioResponse: false,
         allowSmokePromotion: false,
         bootTimeoutMs: 5000,
         defaultSeed: 42,
@@ -850,6 +891,482 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       mockBehavior.webglContextLost = false;
       mockBehavior.completedRequests = [];
       mockBehavior.cdpException = null;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Suite 1.1.0: routes finite terminal/wheel profiles away from fastSmoke, aggregates 1.1.0 terminal+wheel evidence, fails on missing checkpoint PNGs, and cleans up all windows on cancellation", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-electron-110-"));
+    const outDir = path.join(root, "artifact");
+    try {
+      const html = "<!doctype html><html><body><canvas></canvas></body></html>";
+      const htmlBytes = Buffer.from(html, "utf8");
+      await mkdir(outDir, { recursive: true });
+      await writeFile(path.join(outDir, "index.html"), htmlBytes);
+      const { canonicalManifest, artifactDigestHex, artifactDigestLabel } = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "three-3d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [{ path: "index.html", bytes: htmlBytes.byteLength, sha256Hex: sha256Hex(htmlBytes), contentType: "text/html; charset=utf-8" }],
+        totalBytes: htmlBytes.byteLength,
+      });
+      const artifact: BuiltArtifact = { manifest: canonicalManifest, artifactDigestHex, artifactDigestLabel, outDir, durationMs: 1, warnings: [] };
+
+      const finiteContract: TerminalPlaytest = {
+        kind: "finite",
+        requireRestartAfterOutcome: true,
+        outcomes: [
+          {
+            outcome: "cleared",
+            action: "Accelerate across finish line",
+            expected: "Crosses finish line and opens outcome dialog",
+            setup: { hookId: "near_finish" },
+            desktop: [{ type: "key", code: "KeyW", holdMs: 60 }],
+            mobile: [{ type: "tap", at: { target: "throttle" }, holdMs: 60 }],
+            metric: { name: "ringsPassed", equals: 3 },
+            settleMs: 50,
+          },
+        ],
+      };
+
+      const runner = new ElectronPlaytestRunner();
+      expect(runner.suiteVersion).toBe(PLAYTEST_SUITE_VERSION);
+      expect(runner.suiteVersion).toBe("1.1.0");
+
+      // 1. Endless terminalPlaytest STILL allows fastSmoke!
+      mockPngBytes.bytes = makeRichPng(1280, 720);
+      browserWindowInstances.count = 0;
+      browserWindowInstances.destroyedCount = 0;
+      const endlessProfile: PlaytestProfile = {
+        engineId: "three-3d",
+        gameplayMode: "action",
+        requiresPressMakeHook: true,
+        requiresWebGL: false,
+        requireHardware3D: false,
+        requireAudioResponse: false,
+        allowSmokePromotion: false,
+        bootTimeoutMs: 5000,
+        defaultSeed: 42,
+        defaultSceneId: "main",
+        viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+        mandatoryAssertions: ["boot_no_errors"],
+        terminalPlaytest: { kind: "endless" },
+        waivedConsolePatterns: [],
+      };
+      const endlessSmoke = await runner.run({
+        artifact,
+        profile: endlessProfile,
+        seed: 42,
+        startSceneId: "main",
+        evidenceOutputDir: path.join(root, "ev-endless-smoke"),
+        evidenceBaseDir: root,
+        fastSmoke: true,
+      });
+      expect(endlessSmoke.testSuiteVersion).toBe("1.1.0");
+      expect(endlessSmoke.verificationLevel).toBe("boot_smoke_only");
+      expect(browserWindowInstances.count).toBe(1);
+
+      // Helper harness simulating full-gate control + input + terminal active/idle + wheel windows
+      const makeFullGateHarness = (opts: {
+        failOutcomeCapture?: boolean;
+        abortOnWindowCount?: { count: number; ac: AbortController };
+      }) => {
+        const frameA = makeRichPng(1280, 720);
+        const frameB = (() => {
+          const rgba = new Uint8Array(1280 * 720 * 4);
+          for (let y = 0; y < 720; y++) {
+            for (let x = 0; x < 1280; x++) {
+              const idx = (y * 1280 + x) * 4;
+              rgba[idx] = ((x + 90) * 5) & 255;
+              rgba[idx + 1] = ((y + 60) * 3) & 255;
+              rgba[idx + 2] = 60;
+              rgba[idx + 3] = 255;
+            }
+          }
+          return encodePngRgba({ width: 1280, height: 720, rgba });
+        })();
+        let paintFlip = 0;
+        const quatFromAxis = (axis: "x" | "y", angle: number): [number, number, number, number] => {
+          const half = angle / 2;
+          const s = Math.sin(half);
+          const c = Math.cos(half);
+          return axis === "x" ? [s, 0, 0, c] : [0, s, 0, c];
+        };
+        const getWinState = (win: { state: Record<string, unknown> }) => {
+          if (!win.state.init) {
+            win.state.init = true;
+            win.state.phase = "menu";
+            win.state.tick = 0;
+            win.state.playerX = 160;
+            win.state.playerY = 220;
+            win.state.ringsPassed = 0;
+            win.state.carZ = 0;
+            win.state.spinRad = 0;
+            win.state.steerRad = 0;
+            win.state.gasHeld = false;
+            win.state.rightHeld = false;
+            win.state.setupDone = false;
+            win.state.outcomeDialogOpen = false;
+            win.state.recentEvents = [] as string[];
+            win.state.deliveryTick = null as number | null;
+          }
+          return win.state as {
+            phase: "menu" | "playing" | "cleared";
+            tick: number;
+            playerX: number;
+            playerY: number;
+            ringsPassed: number;
+            carZ: number;
+            spinRad: number;
+            steerRad: number;
+            gasHeld: boolean;
+            rightHeld: boolean;
+            setupDone: boolean;
+            outcomeDialogOpen: boolean;
+            recentEvents: string[];
+            deliveryTick: number | null;
+          };
+        };
+        const stepWin = (st: ReturnType<typeof getWinState>, ticks = 1) => {
+          if (st.phase !== "playing") return;
+          for (let i = 0; i < ticks; i++) {
+            st.tick += 1;
+            if (st.gasHeld) {
+              st.carZ -= 0.25;
+              st.spinRad += 0.35;
+              st.playerY -= 1.2;
+            }
+            if (st.rightHeld) {
+              st.playerX += 3.5;
+              st.steerRad = 0.32;
+            }
+            if (st.setupDone && st.gasHeld && st.tick >= 6) {
+              st.phase = "cleared";
+              st.ringsPassed = 3;
+              st.recentEvents = ["finish_crossed"];
+              st.outcomeDialogOpen = true;
+              break;
+            }
+          }
+        };
+        const makeSnap = (st: ReturnType<typeof getWinState>) => ({
+          schemaVersion: 1,
+          phase: st.phase,
+          tick: st.tick,
+          seed: 42,
+          sceneId: "circuit",
+          metrics: {
+            score: st.gasHeld ? 10 : 0,
+            hull: 3,
+            maxHull: 3,
+            ringsPassed: st.ringsPassed,
+            upgradeCount: 0,
+            boostCharge: 1,
+            playerX: st.playerX,
+            playerY: st.playerY,
+            audioMuted: false,
+            audioUnlocked: true,
+            audioContextState: "running",
+            audioCueCount: 1,
+            audioPeakDelta: 0.2,
+          },
+          recentEvents: [...st.recentEvents],
+          objects: [],
+        });
+
+        return {
+          onWindowCreated: (w: { id: number }) => {
+            if (opts.abortOnWindowCount && w.id >= opts.abortOnWindowCount.count) {
+              opts.abortOnWindowCount.ac.abort();
+            }
+          },
+          paintOverride: (win: { state: Record<string, unknown> }) => {
+            const st = getWinState(win);
+            if (opts.failOutcomeCapture && st.outcomeDialogOpen) {
+              return null;
+            }
+            if (st.setupDone || st.recentEvents.includes("game_restart")) {
+              return st.outcomeDialogOpen ? frameB : frameA;
+            }
+            paintFlip += 1;
+            return paintFlip % 2 === 0 ? frameB : frameA;
+          },
+          cdp: (method: string, params: Record<string, unknown> | undefined, win: { state: Record<string, unknown> }) => {
+            const st = getWinState(win);
+            if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
+              const x = Number(params.x ?? 0);
+              const y = Number(params.y ?? 0);
+              if (st.phase === "menu") {
+                st.phase = "playing";
+                st.tick = 1;
+              } else if (st.outcomeDialogOpen && x === 640 && y === 420) {
+                st.phase = "playing";
+                st.tick = 1;
+                st.ringsPassed = 0;
+                st.carZ = 0;
+                st.setupDone = false;
+                st.gasHeld = false;
+                st.rightHeld = false;
+                st.outcomeDialogOpen = false;
+                st.recentEvents = ["game_restart"];
+              }
+            }
+            if (method === "Input.dispatchKeyEvent") {
+              const code = String(params?.code ?? "");
+              const down = params?.type === "rawKeyDown";
+              if (down && st.phase === "playing" && st.deliveryTick === null) {
+                st.deliveryTick = st.tick;
+              }
+              if (code === "KeyW" || code === "ArrowUp" || code === "Space") {
+                st.gasHeld = down;
+                if (down && st.setupDone) stepWin(st, 6);
+              }
+              if (code === "KeyD" || code === "ArrowRight") st.rightHeld = down;
+              if (code === "KeyR" && down) {
+                st.phase = "playing";
+                st.tick = 1;
+                st.playerX = 160;
+                st.playerY = 220;
+                st.gasHeld = false;
+                st.rightHeld = false;
+                st.deliveryTick = null;
+                st.recentEvents = [];
+              }
+            }
+          },
+          evaluate: (expr: string, win: { state: Record<string, unknown> }) => {
+            const st = getWinState(win);
+            if (expr.includes("webgl2Available") || expr.includes("__pmReadDeliveryHealth") || expr.includes("await h.isReady()")) {
+              return { handled: false };
+            }
+            if (expr.includes("prepareTerminalScenario")) {
+              st.setupDone = true;
+              return { handled: true, value: { invoked: true, snapshot: makeSnap(st) } };
+            }
+            if (expr.includes("visibleOutcomeDialogCount")) {
+              return {
+                handled: true,
+                value: {
+                  visibleOutcomeDialogCount: st.outcomeDialogOpen ? 1 : 0,
+                  outcomeOwner: st.outcomeDialogOpen ? "shell" : "unknown",
+                  visibleErrorOverlay: false,
+                  restartButton: st.outcomeDialogOpen
+                    ? { found: true, clickable: true, x: 640, y: 420, selectorHint: "#btn-restart" }
+                    : { found: false, clickable: false, x: 0, y: 0, selectorHint: "" },
+                  dialogTags: st.outcomeDialogOpen ? ["#shell-outcome"] : [],
+                },
+              };
+            }
+            if (expr.includes("__PRESSMAKE_VEHICLE_WHEEL_RIGS__")) {
+              const positions: Record<string, [number, number, number]> = {
+                fl: [-0.85, 0.35, st.carZ - 1.5],
+                fr: [0.85, 0.35, st.carZ - 1.5],
+                rl: [-0.88, 0.35, st.carZ + 1.45],
+                rr: [0.88, 0.35, st.carZ + 1.45],
+              };
+              return {
+                handled: true,
+                value: {
+                  probeDetected: true,
+                  heroDetected: true,
+                  heroWorldPos: [0, 0, st.carZ],
+                  heroWorldQuat: [0, 0, 0, 1],
+                  usedFallbackOrAccentOnly: false,
+                  wheels: (["fl", "fr", "rl", "rr"] as const).map((role) => {
+                    const isFront = role.startsWith("f");
+                    const steerQ = isFront ? quatFromAxis("y", st.steerRad) : [0, 0, 0, 1];
+                    const spinQ = quatFromAxis("x", st.spinRad);
+                    return {
+                      role,
+                      spinNodeName: `Wheel_${role}_spin_pivot`,
+                      steerNodeName: `Wheel_${role}_steer_pivot`,
+                      spinNodeId: `spin-${role}`,
+                      steerNodeId: `steer-${role}`,
+                      hasVisibleGeometry: true,
+                      isFallbackOrAccent: false,
+                      spinLocalQuat: spinQ,
+                      steerLocalQuat: steerQ,
+                      spinWorldQuat: spinQ,
+                      steerWorldQuat: steerQ,
+                      spinWorldPos: positions[role],
+                      caliper: {
+                        id: `caliper-${role}`,
+                        name: `caliper_${role}`,
+                        hasVisibleGeometry: true,
+                        localQuat: [0, 0, 0, 1],
+                        worldQuat: steerQ,
+                      },
+                    };
+                  }),
+                },
+              };
+            }
+            if (expr.includes("__pmSamples?.at(-1)")) {
+              stepWin(st, 35);
+              return { handled: true, value: { tick: st.tick, phase: st.phase } };
+            }
+            if (expr.includes("__pmSampleNow")) {
+              const pts = Array.from({ length: 30 }, (_, idx) => {
+                const tick = idx + 1;
+                const moved = st.deliveryTick !== null && tick > st.deliveryTick;
+                return {
+                  schemaVersion: 1,
+                  phase: "playing",
+                  tick,
+                  seed: 42,
+                  sceneId: "circuit",
+                  metrics: {
+                    score: moved ? 15 : 0,
+                    hull: 3,
+                    maxHull: 3,
+                    ringsPassed: 0,
+                    upgradeCount: 0,
+                    boostCharge: 1,
+                    playerX: moved ? 160 + (tick - st.deliveryTick!) * 4 : 160,
+                    playerY: 220,
+                  },
+                  recentEvents: [],
+                  objects: [],
+                };
+              });
+              return { handled: true, value: { samples: pts, errors: [] } };
+            }
+            if (expr.includes("window.__pmInputDelivery")) {
+              return {
+                handled: true,
+                value: st.deliveryTick !== null ? { tick: st.deliveryTick, recentEvents: [], snapshot: makeSnap(st) } : null,
+              };
+            }
+            if (expr.includes("elementFromPoint")) {
+              if (expr.includes("#btn-start")) {
+                return { handled: true, value: { found: true, visible: st.phase === "menu", enabled: true, x: 640, y: 360 } };
+              }
+              return { handled: true, value: { found: false, visible: false, enabled: false, x: 0, y: 0 } };
+            }
+            if (expr.includes("window.__pmInputDelivery = null") || expr.includes("window.__pmRecActive") || expr.includes("__pmStopQualityWindow") || expr.includes("window.__pmSamples = []")) {
+              return { handled: true, value: undefined };
+            }
+            if (expr.includes("typeof window.__PRESSMAKE__.step") || expr.includes("typeof window.__pmCaptureGameplayAuditFrame")) {
+              return { handled: true, value: false };
+            }
+            if (expr.includes("window.__PRESSMAKE__ && window.__PRESSMAKE__.getSnapshot") || expr.includes("window.__PRESSMAKE__?.getSnapshot?.()")) {
+              stepWin(st, 2);
+              return { handled: true, value: makeSnap(st) };
+            }
+            return { handled: false };
+          },
+        };
+      };
+
+      // 2. Finite terminalPlaytest + requiresFourWheelRotation routes away from fastSmoke into full_gate and aggregates 1.1.0 evidence!
+      mockPngBytes.bytes = makeRichPng(1280, 720);
+      browserWindowInstances.count = 0;
+      browserWindowInstances.destroyedCount = 0;
+      mockBehavior.customHarness = makeFullGateHarness({});
+      const strictProfile: PlaytestProfile = {
+        engineId: "three-3d",
+        gameplayMode: "action",
+        requiresPressMakeHook: true,
+        requiresWebGL: false,
+        requireHardware3D: false,
+        requireAudioResponse: false,
+        allowSmokePromotion: false,
+        bootTimeoutMs: 5000,
+        defaultSeed: 42,
+        defaultSceneId: "circuit",
+        viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+        mandatoryAssertions: [
+          "boot_no_errors",
+          "seed_and_scene_bound",
+          "start_transitions_to_playing",
+          "real_input_moves_player",
+          "restart_resets_state_cleanly",
+          "no_horizontal_overflow",
+        ],
+        terminalPlaytest: finiteContract,
+        requiresFourWheelRotation: true,
+        waivedConsolePatterns: [],
+      };
+      const fullEvidence = await runner.run({
+        artifact,
+        profile: strictProfile,
+        seed: 42,
+        startSceneId: "circuit",
+        evidenceOutputDir: path.join(root, "ev-full-110"),
+        evidenceBaseDir: root,
+        // Even when caller requests fastSmoke: true, finite terminal + wheel profile MUST route to full_gate!
+        fastSmoke: true,
+      });
+      expect(fullEvidence.testSuiteVersion).toBe("1.1.0");
+      expect(
+        fullEvidence.verificationLevel,
+        JSON.stringify({
+          assertions: fullEvidence.assertions,
+          terminal: fullEvidence.terminalEvidence,
+          wheel: fullEvidence.wheelRotationEvidence,
+          consoleErrors: fullEvidence.consoleErrors,
+          pageErrors: fullEvidence.pageErrors,
+        }),
+      ).toBe("gameplay_verified");
+      expect(fullEvidence.promotable).toBe(true);
+      expect(fullEvidence.terminalEvidence).toHaveLength(1);
+      expect(fullEvidence.terminalEvidence?.[0]).toMatchObject({
+        viewportId: "desktop",
+        outcome: "cleared",
+        passed: true,
+        restartedCleanly: true,
+        visibleOutcomeDialogCount: 1,
+      });
+      expect(fullEvidence.wheelRotationEvidence).toHaveLength(1);
+      expect(fullEvidence.wheelRotationEvidence?.[0]).toMatchObject({
+        viewportId: "desktop",
+        wheelCount: 4,
+        passed: true,
+        usedFallbackOrAccentOnly: false,
+      });
+      expect(fullEvidence.assertions.find((a) => a.id === "terminal_outcome_reachable")?.passed).toBe(true);
+      expect(fullEvidence.assertions.find((a) => a.id === "vehicle_wheel_rotation")?.passed).toBe(true);
+      expect(browserWindowInstances.destroyedCount).toBe(browserWindowInstances.count);
+
+      // 3. Missing outcome PNG capture MUST fail terminal run and MUST NOT append missing frame to contactSheetPaths!
+      browserWindowInstances.count = 0;
+      browserWindowInstances.destroyedCount = 0;
+      mockBehavior.customHarness = makeFullGateHarness({ failOutcomeCapture: true });
+      const missingPngEv = await runner.run({
+        artifact,
+        profile: strictProfile,
+        seed: 42,
+        startSceneId: "circuit",
+        evidenceOutputDir: path.join(root, "ev-missing-png"),
+        evidenceBaseDir: root,
+      });
+      expect(missingPngEv.promotable).toBe(false);
+      expect(missingPngEv.terminalEvidence?.[0]?.passed).toBe(false);
+      expect(missingPngEv.terminalEvidence?.[0]?.outcomeScreenshotPath).toBeUndefined();
+      expect(missingPngEv.contactSheetPaths.some((p) => p.includes("terminal-cleared-outcome.png"))).toBe(false);
+      expect(browserWindowInstances.destroyedCount).toBe(browserWindowInstances.count);
+
+      // 4. Mid-run AbortSignal cancellation MUST reject with AbortError and destroy EVERY opened BrowserWindow!
+      browserWindowInstances.count = 0;
+      browserWindowInstances.destroyedCount = 0;
+      const cancelAc = new AbortController();
+      mockBehavior.customHarness = makeFullGateHarness({ abortOnWindowCount: { count: 3, ac: cancelAc } });
+      await expect(
+        runner.run({
+          artifact,
+          profile: strictProfile,
+          seed: 42,
+          startSceneId: "circuit",
+          evidenceOutputDir: path.join(root, "ev-cancel"),
+          evidenceBaseDir: root,
+          signal: cancelAc.signal,
+        }),
+      ).rejects.toThrow(/cancelled/i);
+      expect(browserWindowInstances.count).toBeGreaterThanOrEqual(3);
+      expect(browserWindowInstances.destroyedCount).toBe(browserWindowInstances.count);
+    } finally {
+      mockBehavior.customHarness = null;
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -10,6 +10,7 @@ import {
   stagePhaserPackage,
   stageRegularFile,
   stageThreePackage,
+  stageThreeTypecheckPayload,
 } from "../../scripts/stage-app.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -231,6 +232,20 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     const threeRuntimeDir = path.join(repoRoot, "packages", "three-runtime");
     await stageRegularFile(path.join(threeRuntimeDir, "package.json"), path.join(engineLibsDir, "@pressmake", "three-runtime", "package.json"), threeRuntimeDir);
     await stagePayloadTree(path.join(threeRuntimeDir, "dist"), path.join(engineLibsDir, "@pressmake", "three-runtime", "dist"), threeRuntimeDir);
+    await stageThreeTypecheckPayload(threePkgDir, path.join(temp, "typecheck", "node_modules"));
+    for (const rel of [
+      "typescript/lib/typescript.js",
+      "@types/three/index.d.ts",
+      "@types/webxr/package.json",
+      "@webgpu/types/package.json",
+      "@types/stats.js/package.json",
+      "fflate/package.json",
+      "meshoptimizer/package.json",
+      "@tweenjs/tween.js/package.json",
+    ]) {
+      const stagedPath = path.join(temp, "typecheck", "node_modules", ...rel.split("/"));
+      await expect(readFile(stagedPath, "utf8")).resolves.toBeTruthy();
+    }
 
     const limits = { timeoutMs: 30_000 };
 
@@ -274,9 +289,10 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     const threeBundle = await readFile(path.join(threeBuilt.outDir, "assets", "main.js"), "utf8");
     expect(threeBundle.length).toBeGreaterThan(50_000);
 
-    const customThree = path.join(temp, "custom-three");
+    const customThree = path.join(temp, "custom three 中文");
     await threeAdapter.scaffold(customThree, "blank", "Custom Three Imports");
     await writeFile(path.join(customThree, "src", "main.ts"), [
+      'declare const require: (id: "three") => typeof import("three");',
       'const threeCjs = require("three");',
       'import { WaterMesh } from "three/addons/objects/WaterMesh.js";',
       'import { Vector3 } from "three/src/math/Vector3.js";',
@@ -293,6 +309,23 @@ describe("Desktop staging whitelist, symlink protection, and smoke extraction", 
     await writeFile(modulePath, bundle);
     const probe = await import(/* @vite-ignore */ pathToFileURL(modulePath).href) as { decodeReady(): Promise<boolean> };
     expect(await probe.decodeReady()).toBe(true);
+
+    // Confirm staged Three typecheck catches hallucinated APIs offline and excludes tsserver/tsc binaries
+    const stagedTypecheckFiles = await listFilesRecursive(path.join(temp, "typecheck", "node_modules"));
+    expect(stagedTypecheckFiles).toContain("typescript/lib/typescript.js");
+    expect(stagedTypecheckFiles).not.toContain("typescript/lib/tsserver.js");
+    expect(stagedTypecheckFiles).not.toContain("typescript/lib/tsc.js");
+
+    const badThree = path.join(temp, "bad-three-typecheck");
+    await threeAdapter.scaffold(badThree, "blank", "Bad Three API");
+    await writeFile(path.join(badThree, "src", "main.ts"), [
+      'import { createOriginalThreeGame } from "@pressmake/three-runtime";',
+      'createOriginalThreeGame({ title: "Broken", onFixedStep(ctx) { ctx.setResult("win"); } });',
+    ].join("\n"));
+    const badVal = await threeAdapter.validate(badThree, limits);
+    expect(badVal.ok).toBe(false);
+    expect(badVal.issues.some((i) => i.code === "TYPECHECK_ERROR" && /TS2339/.test(i.message))).toBe(true);
+    await expect(threeAdapter.build(badThree, path.join(temp, "bad-three-out"), limits)).rejects.toThrow(/TS2339/);
   }, 60_000);
 
   it("keeps apps/desktop/src/main/index.ts lean and loads packaged-smoke lazily", async () => {

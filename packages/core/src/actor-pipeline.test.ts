@@ -1,4 +1,11 @@
-import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
+import {
+  buildFourWheelGlb,
+  buildFusedWeldedVehicleGlb,
+  buildRealisticF1ArticulatedGlb,
+  buildSingleMeshDiscreteWheelVehicleGlb,
+  buildWheellessChassisGlb,
+} from "./vehicle-glb.fixture.js";
+import { extractGlbBinSha256, inspectGlbDracoCoverage, inspectGlbTextureAudit, optimizeGlbZeroBlender } from "./glb-wasm-optimizer.js";
 import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { withGlbFixtureDocument as withDocument } from "./test-fixtures.js";
 import { execFile } from "node:child_process";
@@ -31,6 +38,42 @@ afterEach(async () => {
     await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+it("uses 50K/2K/Draco for new static derivatives, honors 22K/1K, and handles WebP styling without Blender discovery", async () => {
+  const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pm-actor-default-budget-"));
+  tempDirs.push(workspaceDir);
+  const discover = vi.spyOn(blenderTools, "discoverBlenderCli");
+  try {
+    const inputRelPath = "raw.glb";
+    const input = await buildRealisticF1ArticulatedGlb({
+      targetTriangles: 23_600,
+      textureSize: 2048,
+      textureFormat: "webp",
+      includeTextures: true,
+    });
+    await writeFile(path.join(workspaceDir, inputRelPath), input);
+    const request = { workspaceDir, inputRelPath, role: "environment_prop" as const, styleMode: "stylized-cel" as const };
+    const standard = await processActorGlbInWorkspace({ ...request, outputRelPath: "assets/models/static.glb", textureEncoding: "webp" });
+    expect(standard.metrics).toMatchObject({
+      requestedMaxTriangles: 50_000, requestedMaxTextureDimension: 2048, outputTriangles: 23_600,
+      dracoCoverage: { fullCoverage: true },
+    });
+    expect(standard.metrics.textures.map(texture => texture.sha256)).toEqual(inspectGlbTextureAudit(input).map(texture => texture.sha256));
+    const explicit = await processActorGlbInWorkspace({
+      ...request, outputRelPath: "assets/models/custom.glb", maxTriangles: 22_000, maxTextureDimension: 1024,
+    });
+    expect(explicit.metrics).toMatchObject({
+      requestedMaxTriangles: 22_000, requestedMaxTextureDimension: 1024, dracoCoverage: { fullCoverage: true },
+    });
+    expect(explicit.metrics.outputTriangles).toBeLessThanOrEqual(22_000);
+    expect(explicit.metrics.textures).toHaveLength(3);
+    expect(explicit.metrics.textures.every(texture => Math.max(texture.width, texture.height) === 1024)).toBe(true);
+    expect(discover).not.toHaveBeenCalled();
+    expect(await readFile(path.join(workspaceDir, inputRelPath))).toEqual(input);
+  } finally {
+    discover.mockRestore();
+  }
+}, 30_000);
 
 describe("Layer 2 — 3D Actor Inspection & Normalization Pipeline", () => {
   it("reports skeletal readiness metrics on procedural unrigged GLBs and skinned 36-bone humanoid GLBs", async () => {
@@ -1332,3 +1375,277 @@ it("enforces zero-Blender WASM normalization when preferWasm=true is combined wi
     discovery.mockRestore();
   }
 });
+
+it("preserves F1-scale 99,994-tri + 3x2K WebP + Draco via byte-exact passthrough and BIN-preserving JSON root-TRS without ever probing Blender", async () => {
+  const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
+    found: true,
+    compatible: true,
+    version: "4.3.0",
+    binaryPath: "/fake/blender-must-never-be-called",
+    realPath: "/fake/blender-must-never-be-called",
+    source: "path",
+    diagnostic: null,
+  });
+  try {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-f1-fidelity-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+
+    // Path A: Already grounded at exact natural height, 99,994 tris, 3x2K WebP, Draco -> byte-identical passthrough
+    const exactF1 = await buildRealisticF1ArticulatedGlb({
+      targetTriangles: 99_994,
+      textureSize: 2048,
+      textureFormat: "webp",
+      includeTextures: true,
+      draco: true,
+      scale: 1.0,
+      offset: [0, 0, 0],
+    });
+    const exactInspect = inspectGlbBuffer(exactF1);
+    const naturalHeight = exactInspect.heightMeters!;
+    const exactSha = sha256Hex(exactF1);
+    const exactBinSha = extractGlbBinSha256(exactF1);
+    const exactTexShas = inspectGlbTextureAudit(exactF1).map((t) => t.sha256);
+    await writeFile(path.join(ws, "art-source/f1_exact_raw.glb"), exactF1);
+
+    const resA = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/f1_exact_raw.glb",
+      outputRelPath: "assets/models/f1_exact.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: naturalHeight,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(resA.processingRoute).toBe("passthrough-copy");
+    expect(resA.outputSha256).toBe(exactSha);
+    expect(resA.blenderVersion).toBeNull();
+    expect(resA.readyForAnimation).toBe(true);
+    expect(resA.metrics.outputTriangles).toBe(99_994);
+    expect(resA.metrics.binPreserved).toBe(true);
+    expect(resA.metrics.outputBinSha256).toBe(exactBinSha);
+    expect(resA.metrics.dracoCoverage.fullCoverage).toBe(true);
+    expect(resA.metrics.textures).toHaveLength(3);
+    expect(resA.metrics.textures.map((t) => t.sha256)).toEqual(exactTexShas);
+
+    // Path B: Same 99,994-tri + 3x2K WebP + Draco F1 shifted & off-height -> safe JSON root-node TRS keeping BIN bit-identical
+    const shiftedF1 = await buildRealisticF1ArticulatedGlb({
+      targetTriangles: 99_994,
+      textureSize: 2048,
+      textureFormat: "webp",
+      includeTextures: true,
+      draco: true,
+      scale: 1.65,
+      offset: [0.6, -0.32, 0.4],
+    });
+    const shiftedBinSha = extractGlbBinSha256(shiftedF1);
+    const shiftedTexShas = inspectGlbTextureAudit(shiftedF1).map((t) => t.sha256);
+    await writeFile(path.join(ws, "art-source/f1_shifted_raw.glb"), shiftedF1);
+
+    const resB = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/f1_shifted_raw.glb",
+      outputRelPath: "assets/models/f1_shifted.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(resB.processingRoute).toBe("json-root-trs");
+    expect(resB.mode).toBe("wasm-normalized");
+    expect(resB.blenderVersion).toBeNull();
+    expect(resB.metrics.binPreserved).toBe(true);
+    expect(resB.metrics.inputBinSha256).toBe(shiftedBinSha);
+    expect(resB.metrics.outputBinSha256).toBe(shiftedBinSha);
+    expect(resB.metrics.outputTriangles).toBe(99_994);
+    expect(resB.metrics.dracoCoverage.fullCoverage).toBe(true);
+    expect(resB.metrics.textures.map((t) => t.sha256)).toEqual(shiftedTexShas);
+    expect(resB.inspection.bounds!.min[1]).toBeCloseTo(0, 2);
+    expect(resB.inspection.bounds!.max[1]).toBeCloseTo(1.15, 2);
+    expect(resB.readyForAnimation).toBe(true);
+    expect(resB.contract.wheelNodes).toHaveLength(4);
+    expect(resB.contract.wheelFit?.articulated).toBe(true);
+
+    // Repeated processing on the already-normalized F1 is idempotent (passthrough-copy)
+    const resRepeat = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "assets/models/f1_shifted.glb",
+      outputRelPath: "assets/models/f1_shifted_copy.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(resRepeat.processingRoute).toBe("passthrough-copy");
+    expect(resRepeat.outputSha256).toBe(resB.outputSha256);
+  } finally {
+    discovery.mockRestore();
+  }
+}, 45_000);
+
+it("honors explicit user caps, fails closed when Draco is required but unavailable, and runs post-Blender Draco finalization", async () => {
+  const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
+    found: true,
+    compatible: true,
+    version: "4.3.0",
+    binaryPath: "/fake/blender",
+    realPath: "/fake/blender",
+    source: "path",
+    diagnostic: null,
+  });
+  try {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-caps-draco-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+
+    const hiPolyCar = buildFourWheelGlb(60); // > 25,000 tris
+    await writeFile(path.join(ws, "art-source/car_hi.glb"), hiPolyCar);
+
+    // 1. Explicit maxTriangles=8000 is honored even with budgetTier="hero"
+    const capped = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/car_hi.glb",
+      outputRelPath: "assets/models/car_8k.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      maxTriangles: 8_000,
+      maxTextureDimension: 1024,
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(capped.processingRoute).toBe("wasm-optimize");
+    expect(capped.metrics.requestedMaxTriangles).toBe(8_000);
+    expect(capped.metrics.requestedMaxTextureDimension).toBe(1024);
+    expect(capped.metrics.outputTriangles).toBeLessThanOrEqual(8_000);
+    expect(capped.metrics.dracoCoverage.fullCoverage).toBe(true);
+
+    // 2. Forced Draco fails closed without publishing uncompressed artifact when encoder is unavailable
+    await expect(
+      processActorGlbInWorkspace({
+        workspaceDir: ws,
+        inputRelPath: "art-source/car_hi.glb",
+        outputRelPath: "assets/models/car_draco_fail.glb",
+        role: "vehicle_prop",
+        budgetTier: "hero",
+        draco: true,
+        _dracoEncoderOverride: null,
+      }),
+    ).rejects.toThrow(/Draco/i);
+    await expect(readFile(path.join(ws, "assets/models/car_draco_fail.glb"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(readFile(path.join(ws, "assets/models/car_draco_fail.actor.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 3. Explicit Blender fallback (spawnSpec) that outputs uncompressed GLB gets Node-side Draco finalized
+    const copyUncompressed = [
+      "const fs = require('node:fs');",
+      "const args = process.argv.slice(process.argv.indexOf('--') + 1);",
+      "fs.copyFileSync(args[0], args[1]);",
+    ].join("\n");
+    const groundedCar = await optimizeGlbZeroBlender(buildFourWheelGlb(6), {
+      targetHeightMeters: 1.15,
+      groundAndCenter: true,
+      draco: false,
+      skipSimplify: true,
+    });
+    await writeFile(path.join(ws, "art-source/car_blender.glb"), groundedCar.bytes);
+    const blenderOut = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/car_blender.glb",
+      outputRelPath: "assets/models/car_blender_out.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      draco: true,
+      targetHeightMeters: 1.15,
+      spawnSpec: { command: process.execPath, args: ["-e", copyUncompressed, "copy-helper"] },
+    });
+    expect(blenderOut.processingRoute).toBe("blender-normalize");
+    const finalBytes = await readFile(path.join(ws, blenderOut.outputPath));
+    expect(inspectGlbDracoCoverage(finalBytes).fullCoverage).toBe(true);
+    expect(blenderOut.metrics.dracoCoverage.fullCoverage).toBe(true);
+  } finally {
+    discovery.mockRestore();
+  }
+}, 45_000);
+
+it("enforces honest readyForAnimation=false on fused/wheel-less vehicles and auto-separates discrete 4-wheel meshes zero-Blender", async () => {
+  const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
+    found: true,
+    compatible: true,
+    version: "4.3.0",
+    binaryPath: "/fake/blender",
+    realPath: "/fake/blender",
+    source: "path",
+    diagnostic: null,
+  });
+  try {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-p1-wheels-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+
+    // 1. Welded single-mesh vehicle -> readyForAnimation: false + wheelFit bound to outputSha256
+    const welded = await buildFusedWeldedVehicleGlb();
+    await writeFile(path.join(ws, "art-source/welded_car.glb"), welded);
+    const weldedRes = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/welded_car.glb",
+      outputRelPath: "assets/models/welded_car.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(weldedRes.readyForAnimation).toBe(false);
+    expect(weldedRes.contract.readyForAnimation).toBe(false);
+    expect(weldedRes.contract.rigStatus).toBe("fused-single-mesh");
+    expect(weldedRes.contract.wheelNodes).toEqual([]);
+    expect(weldedRes.contract.wheelFit?.articulated).toBe(false);
+    expect(weldedRes.contract.wheelFit?.glbSha256).toBe(weldedRes.outputSha256);
+    expect(weldedRes.contract.wheelFit?.wheels).toHaveLength(4);
+
+    // 2. Multi-mesh chassis without wheels -> ALSO readyForAnimation: false (never falsely true!)
+    const wheelless = await buildWheellessChassisGlb();
+    await writeFile(path.join(ws, "art-source/chassis_only.glb"), wheelless);
+    const chassisRes = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/chassis_only.glb",
+      outputRelPath: "assets/models/chassis_only.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(chassisRes.readyForAnimation).toBe(false);
+    expect(chassisRes.contract.readyForAnimation).toBe(false);
+    expect(chassisRes.contract.rigStatus).toBe("static-prop");
+    expect(chassisRes.contract.wheelNodes).toEqual([]);
+    expect(chassisRes.contract.wheelFit?.articulated).toBe(false);
+    expect(chassisRes.contract.wheelFit?.glbSha256).toBe(chassisRes.outputSha256);
+
+    // 3. Single-mesh vehicle with 4 discrete wheel components -> auto-separates zero-Blender to Wheel_FL/FR/RL/RR!
+    const discrete = await buildSingleMeshDiscreteWheelVehicleGlb({ draco: true, includeTextures: true, includeTangent: true, includeVertexColor: true });
+    await writeFile(path.join(ws, "art-source/discrete_f1.glb"), discrete);
+    const separatedRes = await processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/discrete_f1.glb",
+      outputRelPath: "assets/models/discrete_f1.glb",
+      role: "vehicle_prop",
+      budgetTier: "hero",
+      targetHeightMeters: 1.15,
+    });
+    expect(discovery).not.toHaveBeenCalled();
+    expect(separatedRes.readyForAnimation).toBe(true);
+    expect(separatedRes.contract.readyForAnimation).toBe(true);
+    expect(separatedRes.contract.rigStatus).toBe("articulated-wheels");
+    expect(separatedRes.contract.wheelNodes).toEqual(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]);
+    expect(separatedRes.contract.wheelFit?.articulated).toBe(true);
+    expect(separatedRes.contract.wheelFit?.source).toBe("separated-wheel-nodes");
+    expect(separatedRes.contract.wheelFit?.glbSha256).toBe(separatedRes.outputSha256);
+    expect(separatedRes.metrics.dracoCoverage.fullCoverage).toBe(true);
+
+    const savedSidecar = validateActorContractFile(
+      JSON.parse(await readFile(path.join(ws, separatedRes.contractPath), "utf8")),
+    );
+    expect(savedSidecar.wheelFit).toEqual(separatedRes.contract.wheelFit);
+  } finally {
+    discovery.mockRestore();
+  }
+}, 45_000);

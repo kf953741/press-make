@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   PlaytestEvidenceSchema,
+  TerminalPlaytestSchema,
   UI_CRAFT_REPORT_VERSION,
+  UNWAIVABLE_SHELL_ERROR_CODES,
+  UiAuditIssueCodeSchema,
   collectUiCraftFindings,
   evaluatePromotionGate,
   formatPlaytestFailureDiagnosisZh,
   hasCompleteFightingUiCraftFrames,
+  isConsoleErrorWaived,
   resolveCanonicalUiCraftReport,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -562,5 +566,228 @@ describe("protocol playtest uiCraft canonical helpers & promotion gate", () => {
       ],
     });
     expect(diag.itemsZh.every((line) => line.startsWith("游戏界面待调整："))).toBe(true);
+  });
+
+  it("enforces DESKTOP_TOUCH_CONTROLS_LEAKED, unwaivable shell frame/render error codes, terminalPlaytest (finite/endless), and requiresFourWheelRotation promotion gates", () => {
+    // 1. DESKTOP_TOUCH_CONTROLS_LEAKED schema & Chinese diagnosis
+    expect(UiAuditIssueCodeSchema.parse("DESKTOP_TOUCH_CONTROLS_LEAKED")).toBe("DESKTOP_TOUCH_CONTROLS_LEAKED");
+    const touchDiag = formatPlaytestFailureDiagnosisZh({
+      stage: "playtest",
+      reasons: ["DESKTOP_TOUCH_CONTROLS_LEAKED: visible virtual touch bar on desktop"],
+    });
+    expect(touchDiag.itemsZh.some((line) => line.includes("触控"))).toBe(true);
+
+    // 2. Shell frame/render error codes are strictly unwaivable even against broad wildcard patterns
+    expect(UNWAIVABLE_SHELL_ERROR_CODES).toContain("PM_SHELL_FRAME_ERROR");
+    expect(UNWAIVABLE_SHELL_ERROR_CODES).toContain("PM_SHELL_RENDER_ERROR");
+    expect(isConsoleErrorWaived("[PM_SHELL_FRAME_ERROR] TypeError: ctx.setResult is not a function", [".*", "PM_SHELL_FRAME_ERROR"])).toBe(false);
+    expect(isConsoleErrorWaived("[PM_SHELL_RENDER_ERROR] WebGL context lost", [".*", "PM_SHELL_RENDER_ERROR"])).toBe(false);
+    expect(isConsoleErrorWaived("harmless deprecation notice", ["deprecation"])).toBe(true);
+
+    // 3. TerminalPlaytestSchema & PlaytestProfileSchema parse finite & endless terminalPlaytest
+    const finiteTerminal = TerminalPlaytestSchema.parse({
+      kind: "finite",
+      outcomes: [
+        {
+          outcome: "cleared",
+          action: "Hold throttle across the checkered finish line",
+          expected: "Cross finish line into cleared outcome dialog and restart cleanly",
+          desktop: [{ type: "key", code: "KeyW", holdMs: 800 }],
+          mobile: [{ type: "tap", at: { target: "touch-gas" }, holdMs: 800 }],
+        },
+      ],
+    });
+    expect(finiteTerminal.kind).toBe("finite");
+
+    const endlessTerminal = TerminalPlaytestSchema.parse({
+      kind: "endless",
+      reason: "Endless score survival mode",
+    });
+    expect(endlessTerminal.kind).toBe("endless");
+
+    const finiteProfile: PlaytestProfile = {
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "street-racer-3d",
+      viewports: [
+        { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+        { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+      ],
+      bootTimeoutMs: 10_000,
+      requiresWebGL: true,
+      requiresPressMakeHook: true,
+      mandatoryAssertions: ["boot_no_errors"],
+      defaultSeed: 42,
+      defaultSceneId: "circuit",
+      enforceDesktopNoTouchControls: true,
+      requiresFourWheelRotation: true,
+      terminalPlaytest: finiteTerminal,
+    };
+    const expected = {
+      artifactDigestHex: DIGEST,
+      testSuiteVersion: "2.0.0",
+      seed: 42,
+      startSceneId: "circuit",
+    };
+
+    // Old evidence missing terminalEvidence & wheelRotationEvidence MUST BE REJECTED!
+    const oldEvidenceWithoutNewGates = makeBaseEvidence(finiteProfile, { startSceneId: "circuit" });
+    const oldGate = evaluatePromotionGate(oldEvidenceWithoutNewGates, finiteProfile, expected);
+    expect(oldGate.promotable).toBe(false);
+    expect(oldGate.reasons.some((r) => r.includes("terminal_outcome_reachable") || r.includes("terminalEvidence"))).toBe(true);
+    expect(oldGate.reasons.some((r) => r.includes("vehicle_wheel_rotation") || r.includes("wheelRotationEvidence"))).toBe(true);
+
+    const makeValidTerminalRun = (viewportId: ViewportId) => ({
+      viewportId,
+      outcome: "cleared" as const,
+      seed: 42,
+      sceneId: "circuit",
+      baselineTick: 12,
+      idleComparedTicks: 54,
+      transitionTick: 54,
+      reachedPhase: "cleared" as const,
+      visibleOutcomeDialogCount: 1,
+      outcomeOwner: "shell" as const,
+      outcomeRestartClickable: true,
+      restartedCleanly: true,
+      postRestartSeed: 42,
+      postRestartTickAfterReset: 0,
+      postRestartAdvancedTick: 18,
+      beforeScreenshotPath: `evidence/${viewportId}-before.png`,
+      beforeScreenshotSha256Hex: HASH(1),
+      outcomeScreenshotPath: `evidence/${viewportId}-outcome.png`,
+      outcomeScreenshotSha256Hex: HASH(2),
+      postRestartScreenshotPath: `evidence/${viewportId}-restart.png`,
+      postRestartScreenshotSha256Hex: HASH(3),
+      consoleErrorCount: 0,
+      pageErrorCount: 0,
+      passed: true,
+    });
+    const makeValidWheelEv = (viewportId: ViewportId) => ({
+      viewportId,
+      wheelCount: 4,
+      detectedRoles: ["fl", "fr", "rl", "rr"] as Array<"fl" | "fr" | "rl" | "rr">,
+      usedFallbackOrAccentOnly: false,
+      straightDisplacementMeters: 4.8,
+      spinAngleDeltasRad: { fl: 2.4, fr: 2.4, rl: 2.4, rr: 2.4 },
+      frontSteerDeflectionRad: 0.28,
+      rearSteerDeflectionRad: 0.0,
+      caliperMaxSpinDeltaRad: 0.0,
+      caliperSteerFollowsFront: true,
+      passed: true,
+    });
+
+    const fullPassingEv = makeBaseEvidence(finiteProfile, {
+      startSceneId: "circuit",
+      terminalPlaytest: finiteTerminal,
+      contactSheetPaths: [
+        ...finiteProfile.viewports.map((vp) => `evidence/${vp.id}-frame.png`),
+        ...finiteProfile.viewports.flatMap((vp) => ["before", "outcome", "restart"].map((stage) => `evidence/${vp.id}-${stage}.png`)),
+      ],
+      assertions: [
+        ...finiteProfile.viewports.map((vp) => ({
+          id: "boot_no_errors",
+          viewportId: vp.id,
+          name: "boot_no_errors",
+          mandatory: true,
+          passed: true,
+          screenshotPath: `evidence/${vp.id}-frame.png`,
+        })),
+        ...finiteProfile.viewports.map((vp) => ({
+          id: "terminal_outcome_reachable",
+          viewportId: vp.id,
+          name: "terminal_outcome_reachable",
+          mandatory: true,
+          passed: true,
+          screenshotPath: `evidence/${vp.id}-outcome.png`,
+          screenshotSha256Hex: HASH(2),
+        })),
+        ...finiteProfile.viewports.map((vp) => ({
+          id: "vehicle_wheel_rotation",
+          viewportId: vp.id,
+          name: "vehicle_wheel_rotation",
+          mandatory: true,
+          passed: true,
+        })),
+      ],
+      terminalEvidence: [makeValidTerminalRun("desktop"), makeValidTerminalRun("mobile")],
+      wheelRotationEvidence: [makeValidWheelEv("desktop"), makeValidWheelEv("mobile")],
+    });
+    expect(evaluatePromotionGate(fullPassingEv, finiteProfile, expected)).toEqual({ promotable: true, reasons: [] });
+    const repeatedFrame = {
+      ...fullPassingEv,
+      terminalEvidence: [
+        { ...makeValidTerminalRun("desktop"), beforeScreenshotSha256Hex: HASH(2) },
+        makeValidTerminalRun("mobile"),
+      ],
+    };
+    expect(evaluatePromotionGate(repeatedFrame, finiteProfile, expected).reasons).toContain(
+      'Terminal outcome screenshot repeats a playing frame on "desktop"',
+    );
+
+    // Duplicate outcome dialogs (2 visible popups) MUST FAIL gate even if passed=true was forged
+    const dupDialogEv = makeBaseEvidence(finiteProfile, {
+      ...fullPassingEv,
+      terminalEvidence: [
+        { ...makeValidTerminalRun("desktop"), visibleOutcomeDialogCount: 2 },
+        makeValidTerminalRun("mobile"),
+      ],
+    });
+    expect(evaluatePromotionGate(dupDialogEv, finiteProfile, expected).promotable).toBe(false);
+
+    // Fallback/accent wheel rig MUST FAIL gate even if passed=true was forged
+    const fallbackWheelEv = makeBaseEvidence(finiteProfile, {
+      ...fullPassingEv,
+      wheelRotationEvidence: [
+        { ...makeValidWheelEv("desktop"), usedFallbackOrAccentOnly: true },
+        makeValidWheelEv("mobile"),
+      ],
+    });
+    expect(evaluatePromotionGate(fallbackWheelEv, finiteProfile, expected).promotable).toBe(false);
+
+    const staleOrIncomplete = {
+      ...fullPassingEv,
+      terminalEvidence: [
+        { ...makeValidTerminalRun("desktop"), idleComparedTicks: 1, restartedCleanly: false },
+        makeValidTerminalRun("mobile"),
+      ],
+      wheelRotationEvidence: [makeValidWheelEv("desktop")],
+    };
+    const incomplete = evaluatePromotionGate(staleOrIncomplete, finiteProfile, expected);
+    expect(incomplete.reasons).toEqual(expect.arrayContaining([
+      expect.stringContaining("idle control"),
+      expect.stringContaining("restart did not cleanly reset"),
+      expect.stringContaining('Four-wheel rotation gate failed on "mobile"'),
+    ]));
+
+    // Endless profile without requiresFourWheelRotation does NOT require terminalEvidence
+    const endlessProfile: PlaytestProfile = {
+      ...finiteProfile,
+      requiresFourWheelRotation: false,
+      terminalPlaytest: { kind: "endless", reason: "Infinite track runner" },
+    };
+    expect(
+      evaluatePromotionGate(makeBaseEvidence(endlessProfile, { startSceneId: "circuit" }), endlessProfile, expected),
+    ).toEqual({ promotable: true, reasons: [] });
+
+    // Fast-smoke is strictly forbidden when terminalPlaytest.mode === "finite"
+    const smokeOnFinite = makeBaseEvidence(finiteProfile, {
+      startSceneId: "circuit",
+      verificationLevel: "boot_smoke_only",
+      verificationTrack: "fast_tweak",
+      smokePromotionAuthorized: true,
+      environments: [fullPassingEv.environments[0]!],
+      assertions: [
+        { id: "boot_no_errors", viewportId: "desktop", name: "boot_no_errors", mandatory: true, passed: true, screenshotPath: "evidence/desktop-smoke.png" },
+        { id: "fast_smoke_render", viewportId: "desktop", name: "fast_smoke_render", mandatory: true, passed: true, screenshotPath: "evidence/desktop-smoke.png", screenshotSha256Hex: HASH("e") },
+      ],
+      contactSheetPaths: ["evidence/desktop-smoke.png"],
+    });
+    const smokeFiniteGate = evaluatePromotionGate(smokeOnFinite, finiteProfile, {
+      ...expected,
+      allowFastTrackSmoke: true,
+    });
+    expect(smokeFiniteGate.promotable).toBe(false);
+    expect(smokeFiniteGate.reasons.some((r) => /boot_smoke_only is forbidden/.test(r))).toBe(true);
   });
 });

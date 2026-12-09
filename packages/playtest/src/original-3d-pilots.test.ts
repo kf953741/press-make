@@ -768,7 +768,7 @@ if (root) {
       audioOutputPeak = 0;
       ctx.setStatusText("助跑跳过空隙 · 送达亮灯窗口");
       syncVisuals(ctx.camera, 0);
-      ctx.shell.world.update({ focus: { x: playerX, y: playerY + 1, z: 0 } });
+      ctx.shell.world.update({ focus: [playerX, playerY + 1, 0] });
     },
     onFixedStep(ctx, dt) {
       rainOffset += dt;
@@ -866,7 +866,7 @@ if (root) {
         rainOffset += dt * 0.5;
       }
       syncVisuals(ctx.camera, dt);
-      ctx.shell.world.update({ focus: { x: playerX, y: playerY + 1, z: 0 } });
+      ctx.shell.world.update({ focus: [playerX, playerY + 1, 0] });
     },
     getState(ctx) {
       return {

@@ -22,7 +22,14 @@ import {
   parseHostAudioObservation,
   type HostAudioObservation,
 } from "./representative-audio.js";
-import { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
+import {
+  IN_PAGE_RUN_SCENE_AUDIT_FN,
+  IN_PAGE_SAMPLE_WHEEL_RIG_FN,
+  createEmptySceneAuditReport,
+  evaluateWheelRotationSamples,
+  parseSceneAuditViewportReport,
+  type SampledWheelRigSnapshot,
+} from "./scene-audit.js";
 import {
   IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
   IN_PAGE_SAMPLE_PURE_CANVAS_FN,
@@ -46,7 +53,14 @@ import {
 } from "./ui-craft-audit.js";
 import { collectUiCraftFrames, type CapturedUiCraftFrame } from "./ui-craft-capture.js";
 export * from "./ui-craft-audit.js";
-export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport };
+export {
+  IN_PAGE_RUN_SCENE_AUDIT_FN,
+  IN_PAGE_SAMPLE_WHEEL_RIG_FN,
+  createEmptySceneAuditReport,
+  evaluateWheelRotationSamples,
+  parseSceneAuditViewportReport,
+  type SampledWheelRigSnapshot,
+};
 export {
   IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
   IN_PAGE_SAMPLE_PURE_CANVAS_FN,
@@ -1263,6 +1277,7 @@ function summarizeQualityWindow(
 /** Captures both gameplay frames, audio changes, pure-canvas credibility, UI layout audit, and paired tuning trials in one live page. */
 export async function collectViewportQuality(options: {
   viewport: ViewportId; profile: PlaytestProfile; seed: number;
+  hasTouch?: boolean;
   artifactDigestHex?: string;
   injectedSafeAreaInsets?: SafeAreaInsets;
   gameplayTouchProbe?: InputDeliveryBoundary["nativeTouch"];
@@ -1466,10 +1481,16 @@ export async function collectViewportQuality(options: {
     };
 
     const refreshUiLayoutAudit = () => {
+      const vpPreset = profile.viewports.find((v) => v.id === viewport);
+      const effectiveHasTouch = options.hasTouch ?? vpPreset?.hasTouch;
+      const enforceDesktopNoTouchControls =
+        profile.enforceDesktopNoTouchControls ?? (profile.engineId === "three-3d");
       const evaluated = evaluateUiLayoutAudit(rawUiAuditSnapshot, {
         viewport,
         phase: lastPlaying.phase,
         tick: lastPlaying.tick,
+        ...(effectiveHasTouch !== undefined ? { hasTouch: effectiveHasTouch } : {}),
+        ...(enforceDesktopNoTouchControls ? { enforceDesktopNoTouchControls: true } : {}),
         ...(options.artifactDigestHex ? { artifactDigestHex: options.artifactDigestHex } : {}),
         ...(options.screenshotRef ? { screenshotRef: options.screenshotRef } : {}),
         ...(effectiveInjectedSafeArea ? { injectedSafeAreaInsets: effectiveInjectedSafeArea } : {}),

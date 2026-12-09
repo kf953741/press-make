@@ -67,6 +67,22 @@ export interface StagePicker {
   pickAll(coords: StagePickCoordinates, opts?: StagePickOptions): StagePickHit[];
 }
 
+export type ThreeGameShellErrorSource = "frame" | "render";
+export type ThreeGameShellErrorCode = "PM_SHELL_FRAME_ERROR" | "PM_SHELL_RENDER_ERROR";
+
+export const SHELL_FRAME_ERROR_CODE: ThreeGameShellErrorCode = "PM_SHELL_FRAME_ERROR";
+export const SHELL_RENDER_ERROR_CODE: ThreeGameShellErrorCode = "PM_SHELL_RENDER_ERROR";
+
+export interface ThreeGameShellFrameError {
+  readonly code: ThreeGameShellErrorCode;
+  readonly source: ThreeGameShellErrorSource;
+  readonly message: string;
+  readonly error: unknown;
+  readonly consecutiveRenderErrors: number;
+  readonly renderHalted: boolean;
+  readonly timestamp: number;
+}
+
 export interface ThreeGameShellOptions extends Omit<WorldPresentationOptions, "width" | "height" | "dpr"> {
   /** Host DOM element where a new WebGL2 canvas is mounted when `renderer` is omitted. */
   readonly container?: HTMLElement | null;
@@ -106,6 +122,10 @@ export interface ThreeGameShellOptions extends Omit<WorldPresentationOptions, "w
   readonly world?: Omit<WorldPresentationOptions, "width" | "height" | "dpr">;
   /** Optional initial hero object passed to `world.setHeroObject`. */
   readonly heroObject?: THREE.Object3D | null;
+  /** Optional observer invoked when a gameplay `onFrame` or WebGL `render` callback throws inside the RAF loop. */
+  readonly onFrameError?: (info: ThreeGameShellFrameError) => void;
+  /** Optional restart action wired into the shell's fallback non-Canvas error overlay when `onFrameError` is omitted. */
+  readonly onRestartRequest?: () => void;
 }
 
 export interface ThreeGameShellHandle extends StagePicker {
@@ -124,6 +144,9 @@ export interface ThreeGameShellHandle extends StagePicker {
   setReducedMotion(reduced: boolean): void;
   start(onFrame?: (dt: number, elapsed: number) => void | boolean): void;
   stop(): void;
+  getFrameError(): ThreeGameShellFrameError | null;
+  clearFrameError(): void;
+  isSimulationLocked(): boolean;
   getTelemetry(): WorldPresentationTelemetry;
   dispose(): void;
 }
@@ -364,6 +387,8 @@ function extractWorldOptions(opts: ThreeGameShellOptions): Omit<WorldPresentatio
     lookSpec,
     world,
     heroObject: _heroObject,
+    onFrameError: _onFrameError,
+    onRestartRequest: _onRestartRequest,
     ...topLevelWorld
   } = opts;
   const resolvedLook = lookSpec ? resolveShellOptionsFromLookSpec(lookSpec) : {};
@@ -512,6 +537,95 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
   let disposed = false;
   let rafId = 0;
   let loopRunning = false;
+  let loopGeneration = 0;
+  let frameError: ThreeGameShellFrameError | null = null;
+  let simulationLocked = false;
+  let renderHalted = false;
+  let consecutiveRenderErrors = 0;
+  let reportedFrameErrorInWindow = false;
+  let reportedRenderErrorInWindow = false;
+  let fallbackErrorEl: HTMLDivElement | null = null;
+  const RENDER_HALT_THRESHOLD = 2;
+
+  const removeFallbackErrorOverlay = (): void => {
+    if (!fallbackErrorEl) return;
+    try {
+      fallbackErrorEl.parentNode?.removeChild(fallbackErrorEl);
+    } catch {
+      // Ignore partial DOM mock cleanup failures
+    }
+    fallbackErrorEl = null;
+  };
+
+  const showFallbackErrorOverlay = (info: ThreeGameShellFrameError): void => {
+    const container = options.container;
+    const doc = container?.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    if (!container || !doc || typeof doc.createElement !== "function") return;
+    if (!fallbackErrorEl) {
+      const overlay = doc.createElement("div");
+      overlay.setAttribute("role", "alert");
+      overlay.setAttribute("aria-live", "assertive");
+      overlay.setAttribute("data-pm-shell-error", "true");
+      overlay.style.position = "absolute";
+      overlay.style.inset = "0";
+      overlay.style.zIndex = "40";
+      overlay.style.display = "flex";
+      overlay.style.alignItems = "center";
+      overlay.style.justifyContent = "center";
+      overlay.style.padding = "20px";
+      overlay.style.background = "rgba(11, 18, 34, 0.92)";
+      overlay.style.color = "#f8fafc";
+      overlay.style.fontFamily = "-apple-system, BlinkMacSystemFont, sans-serif";
+      const card = doc.createElement("div");
+      card.style.maxWidth = "380px";
+      card.style.padding = "18px 20px";
+      card.style.borderRadius = "14px";
+      card.style.border = "1px solid rgba(248, 113, 113, 0.5)";
+      card.style.background = "rgba(15, 23, 42, 0.96)";
+      card.style.textAlign = "center";
+      const heading = doc.createElement("h2");
+      heading.textContent = "运行发生异常";
+      heading.style.margin = "0 0 8px";
+      heading.style.fontSize = "18px";
+      const detail = doc.createElement("p");
+      detail.setAttribute("data-pm-shell-error-message", "true");
+      detail.style.margin = "0 0 12px";
+      detail.style.fontSize = "13px";
+      card.appendChild(heading);
+      card.appendChild(detail);
+      if (options.onRestartRequest) {
+        const btn = doc.createElement("button");
+        btn.id = "btn-error-restart";
+        btn.type = "button";
+        btn.textContent = "重新开始";
+        btn.style.minWidth = "128px";
+        btn.style.minHeight = "44px";
+        btn.style.cursor = "pointer";
+        btn.addEventListener("click", () => {
+          options.onRestartRequest?.();
+        });
+        card.appendChild(btn);
+      }
+      overlay.appendChild(card);
+      container.appendChild(overlay);
+      fallbackErrorEl = overlay;
+    }
+    fallbackErrorEl.setAttribute("data-pm-error-code", info.code);
+    const msgEl = fallbackErrorEl.querySelector?.("[data-pm-shell-error-message='true']");
+    if (msgEl) {
+      msgEl.textContent = `[${info.code}] ${info.message}`;
+    }
+  };
+
+  const clearFrameError = (): void => {
+    frameError = null;
+    simulationLocked = false;
+    renderHalted = false;
+    consecutiveRenderErrors = 0;
+    reportedFrameErrorInWindow = false;
+    reportedRenderErrorInWindow = false;
+    removeFallbackErrorOverlay();
+  };
 
   const resize = (width?: number, height?: number, dpr?: number): void => {
     if (disposed) return;
@@ -561,6 +675,7 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
   };
 
   const stop = (): void => {
+    loopGeneration += 1;
     loopRunning = false;
     if (rafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafId);
@@ -572,20 +687,84 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     if (disposed) return;
     stop();
     if (typeof requestAnimationFrame !== "function") return;
+    const generation = loopGeneration;
     loopRunning = true;
     let lastMs = typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
       : Date.now();
     let elapsed = 0;
     const tick = (nowMs: number) => {
-      if (!loopRunning || disposed) return;
+      if (!loopRunning || disposed || generation !== loopGeneration) return;
+      rafId = 0;
       const dt = Math.min(0.1, Math.max(0, (nowMs - lastMs) / 1000));
       lastMs = nowMs;
       elapsed += dt;
-      const keepRendering = onFrame?.(dt, elapsed);
-      if (!loopRunning || disposed) return;
-      if (keepRendering !== false) render(dt);
-      if (loopRunning && !disposed) rafId = requestAnimationFrame(tick);
+      let keepRendering: void | boolean = undefined;
+      if (!simulationLocked && onFrame) {
+        try {
+          keepRendering = onFrame(dt, elapsed);
+        } catch (err) {
+          simulationLocked = true;
+          const message = err instanceof Error ? err.message : String(err);
+          const info: ThreeGameShellFrameError = {
+            code: SHELL_FRAME_ERROR_CODE,
+            source: "frame",
+            message,
+            error: err,
+            consecutiveRenderErrors,
+            renderHalted,
+            timestamp: Date.now(),
+          };
+          frameError = info;
+          if (!reportedFrameErrorInWindow) {
+            reportedFrameErrorInWindow = true;
+            console.error(`[${SHELL_FRAME_ERROR_CODE}] Unhandled gameplay frame error: ${message}`, err);
+          }
+          try {
+            if (options.onFrameError) options.onFrameError(info);
+            else showFallbackErrorOverlay(info);
+          } catch {
+            if (options.onFrameError && !disposed) showFallbackErrorOverlay(info);
+          }
+        }
+      }
+      if (!loopRunning || disposed || generation !== loopGeneration) return;
+      if (keepRendering !== false && !renderHalted) {
+        try {
+          render(dt);
+          consecutiveRenderErrors = 0;
+        } catch (err) {
+          consecutiveRenderErrors += 1;
+          if (consecutiveRenderErrors >= RENDER_HALT_THRESHOLD) {
+            renderHalted = true;
+            simulationLocked = true;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          const info: ThreeGameShellFrameError = {
+            code: SHELL_RENDER_ERROR_CODE,
+            source: "render",
+            message,
+            error: err,
+            consecutiveRenderErrors,
+            renderHalted,
+            timestamp: Date.now(),
+          };
+          frameError = info;
+          if (!reportedRenderErrorInWindow) {
+            reportedRenderErrorInWindow = true;
+            console.error(`[${SHELL_RENDER_ERROR_CODE}] Unhandled WebGL render error: ${message}`, err);
+          }
+          try {
+            if (options.onFrameError) options.onFrameError(info);
+            else if (renderHalted) showFallbackErrorOverlay(info);
+          } catch {
+            if (options.onFrameError && renderHalted && !disposed) showFallbackErrorOverlay(info);
+          }
+        }
+      }
+      if (loopRunning && !disposed && generation === loopGeneration && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
     rafId = requestAnimationFrame(tick);
   };
@@ -595,6 +774,7 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     disposed = true;
     occluders = Object.freeze([]);
     stop();
+    removeFallbackErrorOverlay();
     resizeObserver?.disconnect();
     resizeObserver = null;
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
@@ -630,6 +810,9 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     setReducedMotion: (reduced) => world.setReducedMotion(reduced),
     start,
     stop,
+    getFrameError: () => frameError,
+    clearFrameError,
+    isSimulationLocked: () => simulationLocked,
     getTelemetry: () => world.getTelemetry(),
     dispose,
     ...picker,

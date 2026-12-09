@@ -1336,7 +1336,10 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
           let moveRight = false;
           const btnStart = document.getElementById("btn-start");
           const btnRestart = document.getElementById("btn-hud-restart");
+          const mobileControls = document.querySelector(".mobile-controls");
           const btnPadRight = document.querySelector(".touch-btn.right");
+          const hasTouchCap = (navigator.maxTouchPoints || 0) > 0 || (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches);
+          if (mobileControls && !hasTouchCap) mobileControls.hidden = true;
           btnStart.addEventListener("click", () => { state.phase = "playing"; btnStart.hidden = true; btnRestart.hidden = false; });
           btnRestart.addEventListener("click", () => {
             state.phase = "playing"; state.tick = 0; state.score = 0; state.hull = 3; state.ringsPassed = 0;

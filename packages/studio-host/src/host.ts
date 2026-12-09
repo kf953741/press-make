@@ -28,6 +28,7 @@ import {
   type ViewportId,
 } from "@pressmake/protocol";
 import {
+  CREATOR_REPORTING_PROMPT_BLOCK,
   LocalCasStore,
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
@@ -37,6 +38,8 @@ import {
   isProcessAlive,
   listAvailableSkills,
   readDesignConstraintsFromSourceRev,
+  sanitizeCreatorDisplayText,
+  sanitizeVisibleErrorMessage,
   saveProjectCustomSkill,
   type CasPruneResult,
   type CasStorageUsage,
@@ -44,6 +47,7 @@ import {
   type DiscoverPluginManifestsResult,
   type LoadedSkillEntry,
   type PlaytestExecutor,
+  type ProjectPrepareOriginalTelemetryLink,
   type TurnExecutionResult,
   type UseAssetFromLibraryResult,
 } from "@pressmake/core";
@@ -60,6 +64,23 @@ import {
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
 import { DraftPreviewManager, type BuildDraftPreviewResult } from "./dev-preview.js";
 import { prepareOriginalIdea } from "./host/original-idea.js";
+import {
+  createCreatorChatSession,
+  sanitizeDirectorSpecDisplay,
+  sanitizePlanText,
+  sanitizeRuntimeEventForDisplay,
+  throwVisibleTurnError,
+} from "./host/creator-chat-session.js";
+import {
+  PrepareOriginalTelemetryStore,
+  buildLedgerPrepareOriginalLink,
+  classifyPrepareOriginalFailure,
+  resolvePrepareOriginalTelemetryDbPath,
+  type PrepareOriginalErrorCategory,
+  type PrepareOriginalStageObserver,
+  type PrepareOriginalStageTimingsMs,
+  type PrepareOriginalTelemetryRecord,
+} from "./host/prepare-original-telemetry.js";
 import {
   CompilationReceiptCache,
   CreatorSession,
@@ -281,7 +302,9 @@ import {
   updateArtDirectionOp,
   updateLockedRulesOp,
 } from "./host/turn-helpers.js";
+import { registerPrepareOriginalClockSample } from "./host/turn-helpers/agent-turn.js";
 import type { LiveGrowthMedia } from "./host/turn-helpers/live-growth-media.js";
+import type { PrepareOriginalClockSample } from "./host/turn-helpers/live-growth-watcher.js";
 import {
   compactChatSessionOp,
   deriveProjectPreviewPort,
@@ -412,6 +435,15 @@ function preparedProjectError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
+type StudioHostInitOptions = StudioHostOptions & {
+  /** Optional explicit directory or SQLite file path for pre-project `prepare-original` telemetry. */
+  prepareTelemetryDir?: string;
+  /** Optional pre-configured `PrepareOriginalTelemetryStore` (primarily for tests). */
+  prepareTelemetryStore?: PrepareOriginalTelemetryStore;
+  /** Optional injectable cleanup callback for testing `prepare-original` temp cleanup failures. */
+  prepareTelemetryCleanupFn?: (tmpRoot: string) => Promise<void>;
+};
+
 export class StudioHost {
   private readonly hostInstanceId = randomUUID();
   private readonly playtest: PlaytestExecutor;
@@ -429,7 +461,12 @@ export class StudioHost {
     brief: ReturnType<typeof prepareOriginalIdea>;
     expiresAt: number;
     workspaceDir?: string;
+    operationId: string;
+    clockSample: PrepareOriginalClockSample;
+    telemetryLinkTemplate: Omit<ProjectPrepareOriginalTelemetryLink, "projectId" | "linkedAtUtc">;
   }>();
+  private readonly prepareTelemetryStore: PrepareOriginalTelemetryStore;
+  private readonly prepareTelemetryCleanupFn?: (tmpRoot: string) => Promise<void>;
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
   private readonly simulateGame?: StudioHostOptions["simulateGame"];
@@ -504,7 +541,7 @@ export class StudioHost {
   private readonly opsCtx: StudioHostOpsContext;
   private readonly creatorSessionBridge: HostCreatorSessionBridge;
 
-  constructor(options: StudioHostOptions) {
+  constructor(options: StudioHostInitOptions) {
     this.playtest = options.playtest;
     if (options.browserVerificationTransport) {
       this.browserVerificationTransport = options.browserVerificationTransport;
@@ -526,6 +563,19 @@ export class StudioHost {
     }
     if (options.externalStagingBaseDir) this.externalStagingBaseDir = options.externalStagingBaseDir;
     if (options.mediaJobsDbPath) this.mediaJobsDbPath = options.mediaJobsDbPath;
+    if (options.prepareTelemetryCleanupFn) {
+      this.prepareTelemetryCleanupFn = options.prepareTelemetryCleanupFn;
+    }
+    this.prepareTelemetryStore =
+      options.prepareTelemetryStore ??
+      new PrepareOriginalTelemetryStore({
+        storagePath: resolvePrepareOriginalTelemetryDbPath({
+          ...(options.prepareTelemetryDir ? { explicitPath: options.prepareTelemetryDir } : {}),
+          ...(options.mediaJobsDbPath ? { mediaJobsDbPath: options.mediaJobsDbPath } : {}),
+          hostInstanceId: this.hostInstanceId,
+        }),
+        hostInstanceId: this.hostInstanceId,
+      });
     const defaultStudioSkillsDir = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       "../../agent/skills",
@@ -1060,7 +1110,11 @@ export class StudioHost {
                 snap.pointers.previewRev !== disk.previewRev) {
               throw new Error("Prepared project changed during open");
             }
-            if (preparation) preparation.workspaceDir = snap.workspaceDir;
+            if (preparation?.workspaceDir === snap.workspaceDir) {
+              if (this.activeProject?.project.projectId === snap.project.projectId) {
+                this.linkPreparedIdeaTelemetryToProject(preparation, req.preparationId, this.activeProject, true);
+              }
+            }
             return snap.pointers.previewRev === null ? { ...snap, constraints: disk.constraints } : snap;
           } catch {
             if (!alreadyOpen && this.activeProject?.canonicalWorkspaceDir === disk.canonicalDir) {
@@ -1104,11 +1158,54 @@ export class StudioHost {
       });
 
       if (preparation) preparation.workspaceDir = created.canonicalWorkspaceDir;
-      return this.openProjectUnlocked({
+      const openedSnap = await this.openProjectUnlocked({
         projectDir: created.canonicalWorkspaceDir,
         autoBootstrapV1: req.autoBootstrapV1,
       });
+      if (
+        preparation &&
+        req.preparationId &&
+        this.activeProject &&
+        this.activeProject.project.projectId === openedSnap.project.projectId
+      ) {
+        this.linkPreparedIdeaTelemetryToProject(preparation, req.preparationId, this.activeProject);
+      }
+      return openedSnap;
     });
+  }
+
+  private linkPreparedIdeaTelemetryToProject(
+    preparation: {
+      operationId: string;
+      clockSample: PrepareOriginalClockSample;
+      telemetryLinkTemplate: Omit<ProjectPrepareOriginalTelemetryLink, "projectId" | "linkedAtUtc">;
+    },
+    preparationId: string,
+    ctx: OpenProjectSession,
+    cacheHit = false,
+  ): void {
+    try {
+      registerPrepareOriginalClockSample(ctx.project.projectId, preparation.clockSample);
+      ctx.ledger.recordPrepareOriginalLink({
+        ...preparation.telemetryLinkTemplate,
+        projectId: ctx.project.projectId,
+        linkedAtUtc: new Date().toISOString(),
+      });
+      const link = ctx.ledger.listPrepareOriginalLinks(ctx.project.projectId)
+        .find((entry) => entry.preparationId === preparationId && entry.operationId === preparation.operationId);
+      if (link) this.syncPrepareOriginalLink(link, cacheHit);
+    } catch {
+      // Telemetry linkage failure must never block project creation or recovery.
+    }
+  }
+
+  private syncPrepareOriginalLink(link: ProjectPrepareOriginalTelemetryLink, cacheHit = false): void {
+    this.prepareTelemetryStore.markLinkedToProject(
+      link.operationId, link.preparationId, link.projectId, link.linkedAtUtc, cacheHit,
+    );
+    if (link.firstAttemptId) {
+      this.prepareTelemetryStore.attachFirstTurnAttempt(link.operationId, link.projectId, link.firstAttemptId);
+    }
   }
 
   private async prevalidateOpenProjectDir(projectDir: string): Promise<void> {
@@ -1149,6 +1246,14 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
+    if (opened.project.preparedOriginal) {
+      try {
+        const link = opened.ledger.listPrepareOriginalLinks(opened.project.projectId).at(-1);
+        if (link) this.syncPrepareOriginalLink(link);
+      } catch {
+        // A project can be opened even if telemetry synchronization fails.
+      }
+    }
     try {
       this.activeMediaContext = createHostProjectMediaContext(
         this.activeProject,
@@ -2029,7 +2134,7 @@ export class StudioHost {
     return compactChatSessionOp(this.opsCtx, rawReq);
   }
 
-  getChatHistory(rawReq: GetChatHistoryRequest): Promise<{
+  async getChatHistory(rawReq: GetChatHistoryRequest): Promise<{
     items: ChatHistoryItem[];
     adapterKind: string;
     revision: number;
@@ -2048,7 +2153,25 @@ export class StudioHost {
       finishedAt?: string;
     };
   }> {
-    return getChatHistoryOp(this.opsCtx, rawReq);
+    const res = await getChatHistoryOp(this.opsCtx, rawReq);
+    const items = res.items.map((item) => item.role === "user" ? item : {
+      ...item,
+      text: sanitizePlanText(item.text),
+      ...(item.toolSummary ? { toolSummary: sanitizePlanText(item.toolSummary) } : {}),
+    });
+    const interruptedTurn = res.interruptedTurn
+      ? {
+          ...res.interruptedTurn,
+          ...(res.interruptedTurn.errorMessage
+            ? { errorMessage: sanitizeVisibleErrorMessage(res.interruptedTurn.errorMessage, "creator") }
+            : {}),
+        }
+      : undefined;
+    return {
+      ...res,
+      items,
+      ...(interruptedTurn ? { interruptedTurn } : {}),
+    };
   }
 
   async submitTuningSave(
@@ -2800,38 +2923,231 @@ export class StudioHost {
     return handlePlaySessionActionOp(this.opsCtx, params, turnContext);
   }
 
+  listPrepareOriginalTelemetry(limit = 50): PrepareOriginalTelemetryRecord[] {
+    return this.prepareTelemetryStore.listRecent(limit);
+  }
+
+  getProjectPrepareOriginalTelemetry(projectId?: string): ProjectPrepareOriginalTelemetryLink[] {
+    const ctx = this.activeProject;
+    if (!ctx || this.closingProjects.has(ctx)) return [];
+    const targetProjectId = projectId ?? ctx.project.projectId;
+    if (targetProjectId !== ctx.project.projectId) return [];
+    try {
+      return ctx.ledger.listPrepareOriginalLinks(targetProjectId);
+    } catch {
+      return [];
+    }
+  }
+
+  reconcilePrepareOriginalTelemetry(opts?: { includeOtherHostInstancesOnSamePid?: boolean }): number {
+    return this.prepareTelemetryStore.reconcileInterruptedPreparations(opts);
+  }
+
   async enhancePrompt(
     rawReq: EnhancePromptRequest,
     opts?: { signal?: AbortSignal; turnToken?: string },
   ): Promise<EnhancePromptResult> {
     if (rawReq.scope !== "prepare-original") return enhancePromptOp(this.opsCtx, rawReq, opts);
-    if (rawReq.projectId || rawReq.projectSessionId || rawReq.engineId) throw new Error("原创游戏方案必须在建项前准备。");
-    const brief = prepareOriginalIdea(await enhancePromptOp(this.opsCtx, rawReq, opts));
-    opts?.signal?.throwIfAborted();
-    const preparationId = randomUUID();
-    for (const [id, preparation] of this.preparedIdeas) {
-      if (preparation.expiresAt <= Date.now()) this.preparedIdeas.delete(id);
+    if (rawReq.projectId || rawReq.projectSessionId || rawReq.engineId) {
+      throw new Error("原创游戏方案必须在建项前准备。");
     }
-    if (this.preparedIdeas.size >= 8) {
-      const oldest = this.preparedIdeas.keys().next().value;
-      if (oldest) this.preparedIdeas.delete(oldest);
+
+    const operationId = `prep-op-${randomUUID()}`;
+    const requestId = rawReq.requestId?.trim() || opts?.turnToken || operationId;
+    const submittedAtWallMs = Date.now();
+    const startedAtUtc = new Date(submittedAtWallMs).toISOString();
+    const totalStartMs = performance.now();
+    let serviceEntryWallMs: number | undefined;
+
+    let enhanceAttemptId: string | null = null;
+    let providerKind: string | null = null;
+    let provider: string | null = null;
+    let modelId: string | null = null;
+    let errorPhase: "service" | "provider" | "parse" | "system" = "service";
+    let cleanupFailed = false;
+    const timingsMs: PrepareOriginalStageTimingsMs = { totalMs: 0 };
+
+    // Persist `started` in app-data telemetry immediately (independent of activeProject!) so
+    // an unexpected process crash leaves a detectable `incomplete` record on next startup.
+    this.prepareTelemetryStore.recordStarted({
+      operationId,
+      requestId,
+      ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
+      startedAtUtc,
+    });
+
+    const telemetryObserver: PrepareOriginalStageObserver = {
+      onServiceEntry(info) {
+        timingsMs.serviceEntryMs = info.durationMs;
+        serviceEntryWallMs ??= Math.round(performance.timeOrigin + performance.now() - info.durationMs);
+        enhanceAttemptId = info.enhanceAttemptId;
+        providerKind = info.providerKind;
+      },
+      onProviderFirstChunk(durationMs) {
+        if (timingsMs.providerFirstChunkMs === undefined) {
+          timingsMs.providerFirstChunkMs = durationMs;
+        }
+      },
+      onProviderSettled(info) {
+        timingsMs.providerSettleMs = info.durationMs;
+        if (info.provider) provider = info.provider;
+        if (info.modelId) modelId = info.modelId;
+      },
+      onEnhanceParsed(durationMs) {
+        timingsMs.enhanceParseMs = durationMs;
+      },
+      onCleanup(durationMs, failed) {
+        timingsMs.cleanupMs = durationMs;
+        cleanupFailed = failed;
+      },
+      onStageError(phase) {
+        errorPhase = phase;
+      },
+    };
+
+    try {
+      const enhanced = await enhancePromptOp(this.opsCtx, rawReq, {
+        ...opts,
+        telemetryObserver,
+        ...(this.prepareTelemetryCleanupFn ? { cleanupFn: this.prepareTelemetryCleanupFn } : {}),
+      });
+
+      const interpretStartMs = performance.now();
+      let brief: ReturnType<typeof prepareOriginalIdea>;
+      try {
+        brief = prepareOriginalIdea(enhanced);
+      } catch (parseErr) {
+        errorPhase = "parse";
+        throw parseErr;
+      } finally {
+        timingsMs.briefInterpretMs = performance.now() - interpretStartMs;
+      }
+
+      opts?.signal?.throwIfAborted();
+
+      const registerStartMs = performance.now();
+      const preparationId = randomUUID();
+      for (const [id, preparation] of this.preparedIdeas) {
+        if (preparation.expiresAt <= Date.now()) this.preparedIdeas.delete(id);
+      }
+      if (this.preparedIdeas.size >= 8) {
+        const oldest = this.preparedIdeas.keys().next().value;
+        if (oldest) this.preparedIdeas.delete(oldest);
+      }
+      timingsMs.preparationRegisterMs = performance.now() - registerStartMs;
+      timingsMs.totalMs = performance.now() - totalStartMs;
+      const finishedAtWallMs = Date.now();
+      const finishedAtUtc = new Date(finishedAtWallMs).toISOString();
+      const clockSample: PrepareOriginalClockSample = {
+        submittedAtMs: submittedAtWallMs,
+        ...(serviceEntryWallMs === undefined ? {} : { startedAtMs: serviceEntryWallMs }),
+        finishedAtMs: finishedAtWallMs,
+        durationMs: Math.max(0, Math.round(timingsMs.totalMs)),
+      };
+
+      const nonFatalCleanupCategory: PrepareOriginalErrorCategory | null =
+        cleanupFailed ? "system_cleanup_error" : null;
+      this.prepareTelemetryStore.recordFinished({
+        operationId,
+        requestId,
+        preparationId,
+        enhanceAttemptId,
+        turnToken: opts?.turnToken ?? null,
+        providerKind,
+        provider: provider ?? brief.provider ?? null,
+        modelId: modelId ?? brief.modelId ?? null,
+        resolvedEngineId: brief.engineId,
+        status: "succeeded",
+        errorCategory: nonFatalCleanupCategory,
+        timingsMs,
+        startedAtUtc,
+        finishedAtUtc,
+      });
+
+      const { projectId: _omitProject, linkedAtUtc: _omitLinked, ...telemetryLinkTemplate } =
+        buildLedgerPrepareOriginalLink({
+          preparationId,
+          projectId: "__pending__",
+          requestId,
+          operationId,
+          providerKind,
+          provider: provider ?? brief.provider ?? null,
+          modelId: modelId ?? brief.modelId ?? null,
+          status: "succeeded",
+          errorCategory: nonFatalCleanupCategory,
+          timingsMs,
+          startedAtUtc,
+          finishedAtUtc,
+        });
+
+      this.preparedIdeas.set(preparationId, {
+        brief,
+        expiresAt: Date.now() + 15 * 60_000,
+        operationId,
+        clockSample,
+        telemetryLinkTemplate,
+      });
+      return {
+        ...brief,
+        enhancedPrompt: sanitizePlanText(brief.enhancedPrompt) || brief.originalPrompt,
+        ...(brief.direction ? {
+          direction: {
+            ...brief.direction,
+            title: sanitizePlanText(brief.direction.title) || "原创游戏",
+            playerAction: sanitizePlanText(brief.direction.playerAction) || "开始游戏",
+            outcome: sanitizePlanText(brief.direction.outcome) || "体验游戏目标",
+            requirements: brief.direction.requirements.map(sanitizePlanText).filter(Boolean),
+            references: brief.direction.references.map(sanitizePlanText).filter(Boolean),
+            directorSpec: sanitizeDirectorSpecDisplay(brief.direction.directorSpec),
+          },
+        } : {}),
+        preparationId,
+      };
+    } catch (err) {
+      timingsMs.totalMs = performance.now() - totalStartMs;
+      const classified = classifyPrepareOriginalFailure(
+        err,
+        errorPhase,
+        Boolean(opts?.signal?.aborted),
+      );
+      this.prepareTelemetryStore.recordFinished({
+        operationId,
+        requestId,
+        preparationId: null,
+        enhanceAttemptId,
+        turnToken: opts?.turnToken ?? null,
+        providerKind,
+        provider,
+        modelId,
+        resolvedEngineId: null,
+        status: classified.status,
+        errorCategory: classified.errorCategory,
+        timingsMs,
+        startedAtUtc,
+        finishedAtUtc: new Date().toISOString(),
+      });
+      if (classified.status === "cancelled") {
+        throw Object.assign(new Error("已取消 Prompt 扩写"), { name: "AbortError" });
+      }
+      if (classified.errorCategory === "parse_error") {
+        throw new Error("AI 扩写结果无法读取，请重新准备。");
+      }
+      throwVisibleTurnError(err);
     }
-    this.preparedIdeas.set(preparationId, { brief, expiresAt: Date.now() + 15 * 60_000 });
-    return { ...brief, preparationId };
   }
 
   submitPlanTurn(
     rawReq: SubmitPlanTurnRequest,
     turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<StudioPlanTurnResult> {
-    return submitPlanTurnOp(this.opsCtx, rawReq, turnOpts);
+    return submitPlanTurnOp(this.opsCtx, rawReq, turnOpts).catch(throwVisibleTurnError);
   }
 
   submitAgentTurn(
     rawReq: SubmitAgentTurnRequest,
     turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<TurnExecutionResult> {
-    return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts);
+    return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts).catch(throwVisibleTurnError);
   }
 
   runFullShipVerification(
@@ -3089,6 +3405,21 @@ export class StudioHost {
       cancellable: true,
     };
 
+    const isCreatorVisibleExecute = Boolean(
+      params.recordVisibleChat && (params.kind === "create" || params.kind === "edit"),
+    );
+    const rawSession = params.sessionOverride ?? createDeterministicStudioSession(existingSnap);
+    const effectiveSession = isCreatorVisibleExecute
+      ? createCreatorChatSession(rawSession, {
+          mode: "creator-execute",
+          projectName: ctx.project.name,
+          engineId: ctx.project.engineId,
+        })
+      : rawSession;
+    const effectiveExtraSystemPromptBlocks = isCreatorVisibleExecute
+      ? [...(params.extraSystemPromptBlocks ?? []), CREATOR_REPORTING_PROMPT_BLOCK]
+      : params.extraSystemPromptBlocks;
+
     const orch = new TurnOrchestrator({
       project: ctx.project,
       workspaceDir: ctx.canonicalWorkspaceDir,
@@ -3096,7 +3427,7 @@ export class StudioHost {
       store: ctx.store,
       engine: ctx.engine,
       ...(ctx.engine.getCompilationFingerprint ? { compilationProvider: this.compilationCache.asOrchestratorProvider() } : {}),
-      session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
+      session: effectiveSession,
       ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       playtest: {
         suiteVersion: this.playtest.suiteVersion,
@@ -3129,6 +3460,15 @@ export class StudioHost {
           if (ev.type === "turn_started") {
             turnState.attemptId = ev.attemptId;
             turnState.phase = "running";
+            if (params.kind === "create" && ctx.project.preparedOriginal) {
+              try {
+                ctx.ledger.attachFirstAttemptToPrepareOriginal(ctx.project.projectId, ev.attemptId);
+                const link = ctx.ledger.listPrepareOriginalLinks(ctx.project.projectId).at(-1);
+                if (link) this.syncPrepareOriginalLink(link);
+              } catch {
+                // Telemetry correlation must never disrupt the first execute turn
+              }
+            }
           } else if (ev.type === "ai_repair_started") {
             turnState.phase = "repairing";
             this.fenceActiveTurnCallbacks();
@@ -3145,7 +3485,10 @@ export class StudioHost {
           }
           const turnBoundary = ev.type === "turn_started" || ev.type === "turn_cancelled" ||
             ev.type === "turn_failed" || ev.type === "turn_settled";
-          this.emit(ev, ev.attemptId, turnBoundary ? params.turnToken : undefined);
+          const outboundEvent = isCreatorVisibleExecute
+            ? sanitizeRuntimeEventForDisplay(ev, "creator")
+            : ev;
+          this.emit(outboundEvent, ev.attemptId, turnBoundary ? params.turnToken : undefined);
         },
         {
           signal: abortController.signal,
@@ -3166,8 +3509,8 @@ export class StudioHost {
           ...(params.allowCustomInstructionsChange ? { allowCustomInstructionsChange: true } : {}),
           ...(params.allowArtDirectionChange ? { allowArtDirectionChange: true } : {}),
           ...(params.skills ? { skills: params.skills } : {}),
-          ...(params.extraSystemPromptBlocks?.length
-            ? { extraSystemPromptBlocks: params.extraSystemPromptBlocks }
+          ...(effectiveExtraSystemPromptBlocks?.length
+            ? { extraSystemPromptBlocks: effectiveExtraSystemPromptBlocks }
             : {}),
           ...(params.originalRequest ? { originalRequest: params.originalRequest } : {}),
           ...(params.recordVisibleChat ? { recordVisibleChat: true } : {}),
@@ -3290,7 +3633,40 @@ export class StudioHost {
             casVersion: latest.pointers.casVersion,
           });
         }
-        return res;
+        if (!isCreatorVisibleExecute) {
+          return res;
+        }
+        const safeErrorMessage = res.errorMessage
+          ? sanitizeVisibleErrorMessage(res.errorMessage, "creator")
+          : undefined;
+        const safeFailedDiagnosis = res.failedDiagnosis
+          ? {
+              ...res.failedDiagnosis,
+              headlineZh: sanitizeCreatorDisplayText(res.failedDiagnosis.headlineZh),
+              summaryZh: sanitizeCreatorDisplayText(res.failedDiagnosis.summaryZh),
+              itemsZh: res.failedDiagnosis.itemsZh.map((item) => sanitizeCreatorDisplayText(item)).filter(Boolean),
+              rawReasons: res.failedDiagnosis.rawReasons.map((reason) => sanitizeCreatorDisplayText(reason)).filter(Boolean),
+              failedAssertions: res.failedDiagnosis.failedAssertions.map((assertion) => ({
+                ...assertion,
+                name: sanitizeCreatorDisplayText(assertion.name) || "未通过的试玩检查",
+                ...(assertion.message ? { message: sanitizeCreatorDisplayText(assertion.message) } : {}),
+              })),
+              consoleErrors: res.failedDiagnosis.consoleErrors.map((line) => sanitizeCreatorDisplayText(line)).filter(Boolean),
+              pageErrors: res.failedDiagnosis.pageErrors.map((line) => sanitizeCreatorDisplayText(line)).filter(Boolean),
+            }
+          : undefined;
+        return {
+          ...res,
+          ...(res.generatedImages ? {
+            generatedImages: res.generatedImages.map((image) => ({
+              ...image,
+              filename: sanitizePlanText(image.filename) || "生成的图片",
+              ...(image.prompt ? { prompt: sanitizePlanText(image.prompt) } : {}),
+            })),
+          } : {}),
+          ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
+          ...(safeFailedDiagnosis ? { failedDiagnosis: safeFailedDiagnosis } : {}),
+        };
       })
       .finally(async () => {
         this.fenceActiveTurnCallbacks();

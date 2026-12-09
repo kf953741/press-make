@@ -1,8 +1,8 @@
-import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
+import { buildFourWheelGlb, buildRealisticF1ArticulatedGlb } from "./vehicle-glb.fixture.js";
 import { NodeIO } from "@gltf-transform/core";
 import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { expect, it } from "vitest";
-import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
+import { assessGlbRuntimeIntake, resolveActorPipelineBudget } from "./glb-runtime-intake.js";
 import { buildMinimalValidGlb, readGlbDocument } from "./glb.js";
 
 it("classifies the same GLB by intended use rather than equating a successful download with a rig", () => {
@@ -170,4 +170,79 @@ it("does not advertise empty clips or accept skin weights the renderer would sil
   const unbound = assessGlbRuntimeIntake(Buffer.from(await io.writeBinary(doc)));
   expect(unbound.status).toBe("source-only");
   expect(unbound.issues).toContain("invalid-skinning");
+});
+
+it("resolves unified 50K standard / 100K hero / 2K texture budgets without overriding explicit user caps", async () => {
+  const heroVehicle = resolveActorPipelineBudget({
+    role: "vehicle_prop",
+    budgetTier: "hero",
+    outputPath: "assets/models/f1_car.glb",
+  });
+  expect(heroVehicle).toMatchObject({
+    role: "vehicle_prop",
+    budgetTier: "hero",
+    assetTier: "hero",
+    maxTriangles: 100_000,
+    maxTextureDimension: 2048,
+    maxBytes: 12 * 1024 * 1024,
+    draco: true,
+    textureEncoding: "preserve",
+  });
+
+  const standardProp = resolveActorPipelineBudget({
+    role: "environment_prop",
+    outputPath: "assets/models/tire_barrier.glb",
+  });
+  expect(standardProp).toMatchObject({
+    role: "environment_prop",
+    budgetTier: "environment_prop",
+    assetTier: "standard",
+    maxTriangles: 50_000,
+    maxTextureDimension: 2048,
+    maxBytes: 8 * 1024 * 1024,
+    draco: true,
+  });
+
+  const explicitCap = resolveActorPipelineBudget({
+    role: "vehicle_prop",
+    budgetTier: "hero",
+    maxTriangles: 22_000,
+    maxTextureDimension: 1024,
+    draco: false,
+  });
+  expect(explicitCap).toMatchObject({
+    maxTriangles: 22_000,
+    maxTextureDimension: 1024,
+    draco: false,
+    explicitTriangles: true,
+    explicitTextureDimension: true,
+    explicitDraco: true,
+  });
+
+  const f1Ok = await buildRealisticF1ArticulatedGlb({
+    targetTriangles: 6_000,
+    textureSize: 2048,
+    includeTextures: true,
+    draco: false,
+  });
+  const intakeHeroOk = assessGlbRuntimeIntake(Buffer.from(f1Ok), {
+    profile: "articulated-vehicle",
+    role: "vehicle_prop",
+    budgetTier: "hero",
+  });
+  expect(intakeHeroOk.status).toBe("eligible-for-scene-review");
+  expect(intakeHeroOk.budget).toEqual({
+    triangles: 100_000,
+    bytes: 12 * 1024 * 1024,
+    maxTextureDimension: 2048,
+  });
+
+  const intake1kCap = assessGlbRuntimeIntake(Buffer.from(f1Ok), {
+    profile: "articulated-vehicle",
+    role: "vehicle_prop",
+    budgetTier: "hero",
+    maxTextureDimension: 1024,
+  });
+  expect(intake1kCap.status).toBe("source-only");
+  expect(intake1kCap.issues).toContain("texture-dimension-budget");
 });
