@@ -710,12 +710,14 @@ export const CreateManagedProjectRequestSchema = z
   .strict();
 export type CreateManagedProjectRequest = z.infer<typeof CreateManagedProjectRequestSchema>;
 
+const ExpectedProjectNameSchema = z.string().trim().min(1).max(80).optional();
+
 const RenameActiveProjectIpcRequestSchema = z
   .object({
     projectId: z.string().min(1).max(128),
     projectSessionId: z.string().uuid().optional(),
     name: IpcProjectDisplayNameSchema,
-    expectedName: IpcProjectDisplayNameSchema.optional(),
+    expectedName: ExpectedProjectNameSchema,
   })
   .strict();
 
@@ -724,7 +726,7 @@ const RenameInactiveProjectIpcRequestSchema = z
     projectId: z.string().min(1).max(128),
     workspaceDir: z.string().min(1).max(1024),
     name: IpcProjectDisplayNameSchema,
-    expectedName: IpcProjectDisplayNameSchema.optional(),
+    expectedName: ExpectedProjectNameSchema,
   })
   .strict();
 

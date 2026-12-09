@@ -11,6 +11,7 @@ import { createProjectsWorkspace } from "./projects-workspace.js";
 import { AI_SETTINGS_UPDATED_EVENT, enqueueAiSettingsWrite } from "./settings/ai-settings-sync.js";
 import {
   INSTANT_ORIGINAL_DRAFTS_STORAGE_KEY,
+  MAX_INSTANT_ORIGINAL_DRAFTS,
   WELCOME_ORIGINAL_DRAFT_STORAGE_KEY,
   WELCOME_ORIGINAL_DRAFT_TTL_MS,
   computeAiConnectionFingerprint,
@@ -1936,7 +1937,10 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     //    and first turn waits for AI settings to settle AFTER entering workspace!
     const settingsWriteGate = deferred<void>();
     const hSettings = makeR5AHarness({ aiReady: true });
-    void enqueueAiSettingsWrite(hSettings.state.settings, () => settingsWriteGate.promise);
+    void enqueueAiSettingsWrite(hSettings.state.settings, async () => {
+      await settingsWriteGate.promise;
+      hSettings.state.settings.aiSettings = { ...hSettings.state.settings.aiSettings };
+    });
     hSettings.dom.inpWelcomeHeroIdea.value = "做一个折纸风滑翔冒险";
     hSettings.submitSync();
     await vi.waitFor(() => expect(hSettings.createCalls).toHaveLength(1));
@@ -1947,6 +1951,38 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     settingsWriteGate.resolve();
     await vi.waitFor(() => expect(hSettings.composerSubmitSpy).toHaveBeenCalledTimes(1));
     expect(hSettings.enhanceCalls).toHaveLength(0);
+
+    const changedSettings = makeR5AHarness({ aiReady: true });
+    const changedGate = deferred<void>();
+    void enqueueAiSettingsWrite(changedSettings.state.settings, async () => {
+      await changedGate.promise;
+      const settings = changedSettings.state.settings.aiSettings;
+      changedSettings.state.settings.aiSettings = {
+        ...settings,
+        byok: { ...settings.byok, modelId: "different-model" },
+      };
+    });
+    changedSettings.dom.inpWelcomeHeroIdea.value = "做一个休闲网球游戏";
+    changedSettings.submitSync();
+    await vi.waitFor(() => expect(changedSettings.state.project.snapshot?.project.name).toBe("休闲网球游戏"));
+    changedGate.resolve();
+    await vi.waitFor(() => expect(changedSettings.state.turn.isBootstrapping).toBe(false));
+    expect(changedSettings.composerSubmitSpy).not.toHaveBeenCalled();
+    expect(changedSettings.dom.composerInput.value).toBe("做一个休闲网球游戏");
+
+    const failedSettings = makeR5AHarness({ aiReady: true });
+    const failedGate = deferred<void>();
+    void enqueueAiSettingsWrite(failedSettings.state.settings, async () => {
+      await failedGate.promise;
+      throw new Error("settings write failed");
+    }).catch(() => {});
+    failedSettings.dom.inpWelcomeHeroIdea.value = "做一个水彩画解谜游戏";
+    failedSettings.submitSync();
+    await vi.waitFor(() => expect(failedSettings.state.project.snapshot?.project.name).toBe("水彩画解谜游戏"));
+    failedGate.resolve();
+    await vi.waitFor(() => expect(failedSettings.state.turn.isBootstrapping).toBe(false));
+    expect(failedSettings.composerSubmitSpy).not.toHaveBeenCalled();
+    expect(failedSettings.dom.composerInput.value).toBe("做一个水彩画解谜游戏");
 
     // 3. Cancel DURING local instant project creation revokes auto-switch & 0 turns, restores previous selection, and preserves v2 recovery!
     const saveGate = deferred<StudioProjectSnapshot>();
@@ -1987,6 +2023,42 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(savedV2[0]!.state).toBe("saved_pending");
     expect(savedV2[0]!.workspaceDir).toBe(`/tmp/pressmake-managed/alchemy-${creationId}`);
     expect(hSave.recoveryEl.dataset.recoveryStage).toBe("v0");
+  });
+
+  it("retains in-memory recovery after a failed write and keeps healthy drafts at the storage limit", () => {
+    const storage = createMemoryStorage();
+    const now = Date.now();
+    const record: InstantOriginalDraftRecord = {
+      schemaVersion: 2,
+      creationId: "00000000-0000-4000-8000-000000000000",
+      rawPrompt: "A coastal climbing game",
+      decoratedPrompt: "A coastal climbing game",
+      style: null,
+      initialName: "Coastal Climbing",
+      engineId: "three-3d",
+      createdAtMs: now,
+      updatedAtMs: now,
+      expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+      state: "saved_pending",
+      attachmentState: "none",
+    };
+    upsertInstantOriginalDraft(record, storage, now);
+    const unavailable = vi.spyOn(storage, "setItem").mockImplementationOnce(() => { throw new Error("quota"); });
+    const recovered = { ...record, projectId: "saved-after-storage-failure" };
+    expect(upsertInstantOriginalDraft(recovered, storage, now).savedToStorage).toBe(false);
+    expect(readInstantOriginalDrafts(storage, now)).toEqual([recovered]);
+    unavailable.mockRestore();
+
+    for (let n = 1; n < MAX_INSTANT_ORIGINAL_DRAFTS; n += 1) {
+      const creationId = `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      expect(upsertInstantOriginalDraft({ ...record, creationId }, storage, now).savedToStorage).toBe(true);
+    }
+    expect(upsertInstantOriginalDraft({
+      ...record, creationId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    }, storage, now).savedToStorage).toBe(false);
+    const drafts = readInstantOriginalDrafts(storage, now);
+    expect(drafts).toHaveLength(MAX_INSTANT_ORIGINAL_DRAFTS);
+    expect(drafts).toContainEqual(recovered);
   });
 
   it("supports legacy v1 disk-verified stage recovery: reuses 15m prepared plan on same Host/AI, pauses on half-finished dir, handles v0/v1 restart recovery with zero automatic outbound requests, and expires >24h drafts", async () => {

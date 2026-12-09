@@ -5,6 +5,7 @@ import {
   LocalCasStore,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   readDesignConstraintsFromSourceRev,
   readRegularFileBounded,
 } from "@pressmake/core";
@@ -41,8 +42,7 @@ export type InspectInstantOriginalTargetResult =
       projectId: string;
       engineId: string;
       previewRev: number | null;
-      dev: bigint;
-      ino: bigint;
+      assertUnchanged: () => Promise<void>;
     };
 
 const MAX_MARKER_BYTES = 256 * 1024;
@@ -97,8 +97,7 @@ export async function inspectInstantOriginalTargetDir(
     );
 
   let canonicalDir: string;
-  let dirDev: bigint;
-  let dirIno: bigint;
+  let assertUnchanged: () => Promise<void>;
   let projectId: string;
   let markerEngineId: string;
   let markerSkeletonId: string;
@@ -118,9 +117,6 @@ export async function inspectInstantOriginalTargetDir(
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
       throw incomplete();
     }
-    dirDev = dirStat.dev;
-    dirIno = dirStat.ino;
-
     const metaDir = path.join(canonicalDir, ".pressmake");
     const projectJson = path.join(metaDir, "project.json");
     const ledgerPath = path.join(metaDir, "ledger.sqlite");
@@ -149,10 +145,40 @@ export async function inspectInstantOriginalTargetDir(
     if (!markerStat.isFile() || markerStat.size <= 0 || markerStat.size > MAX_MARKER_BYTES) {
       throw incomplete();
     }
-    const ledgerStat = await lstat(ledgerPath);
-    if (!ledgerStat.isFile() || ledgerStat.size === 0) {
+    const ledgerStat = await lstat(ledgerPath, { bigint: true });
+    if (!ledgerStat.isFile() || ledgerStat.size === 0n) {
       throw incomplete();
     }
+    const casStat = await lstat(casDir, { bigint: true });
+    assertUnchanged = async () => {
+      try {
+        for (const [entry, leaf, before] of [
+          [canonicalDir, "directory", dirStat],
+          [ledgerPath, "file", ledgerStat],
+          [casDir, "directory", casStat],
+        ] as const) {
+          await assertNoSymlinkPath(entry, { leaf });
+          const now = await lstat(entry, { bigint: true });
+          if (now.dev !== before.dev || (before.ino > 0n && now.ino !== before.ino)) {
+            throw new Error("Project filesystem identity changed");
+          }
+        }
+        await assertNoSymlinkPath(projectJson, { leaf: "file" });
+        const marker = JSON.parse((await readRegularFileBounded(projectJson, MAX_MARKER_BYTES)).toString("utf8"));
+        if (marker?.projectId !== projectId || marker.engineId !== markerEngineId ||
+            marker.skeletonId !== markerSkeletonId || (marker.preparedOriginal === true) !== markerPreparedOriginal) {
+          throw new Error("Project marker identity changed");
+        }
+        for (const suffix of ["-wal", "-shm", "-journal"]) {
+          await assertNoSymlinkPath(ledgerPath + suffix, { leaf: "file", allowMissing: true });
+        }
+      } catch {
+        throw instantOriginalError(
+          "INSTANT_PROJECT_DISK_UNVERIFIED",
+          "目标项目的磁盘目录或文件已变化，已中止恢复。",
+        );
+      }
+    };
 
     const metaRaw = (await readRegularFileBounded(projectJson, MAX_MARKER_BYTES)).toString("utf8");
     const meta = JSON.parse(metaRaw) as {
@@ -178,6 +204,9 @@ export async function inspectInstantOriginalTargetDir(
     markerSkeletonId = meta.skeletonId;
     markerPreparedOriginal = meta.preparedOriginal === true;
 
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      assertNoSymlinkPathSync(ledgerPath + suffix, { leaf: "file", allowMissing: suffix !== "" });
+    }
     const db = new DatabaseSync(ledgerPath, { readOnly: true });
     let row:
       | {
@@ -228,10 +257,9 @@ export async function inspectInstantOriginalTargetDir(
 
     const store = new LocalCasStore(casDir);
     await store.verifySealedSource(row.baselineSourceRev);
-    if (previewRev === null) {
-      if (typeof row.baselineSession !== "string") throw incomplete();
-      SessionSnapshotSchema.parse(JSON.parse(row.baselineSession));
-    } else if (row.currentSourceRev !== row.baselineSourceRev) {
+    if (typeof row.baselineSession !== "string") throw incomplete();
+    SessionSnapshotSchema.parse(JSON.parse(row.baselineSession));
+    if (row.currentSourceRev !== row.baselineSourceRev) {
       await store.verifySealedSource(row.currentSourceRev);
     }
 
@@ -239,6 +267,7 @@ export async function inspectInstantOriginalTargetDir(
     if (!baselineConstraints?.creatorRequest) {
       throw incomplete();
     }
+    await assertUnchanged();
   } catch (err) {
     if (isCodedInstantError(err)) throw err;
     throw incomplete();
@@ -275,7 +304,6 @@ export async function inspectInstantOriginalTargetDir(
     projectId,
     engineId: rowEngineId,
     previewRev,
-    dev: dirDev,
-    ino: dirIno,
+    assertUnchanged,
   };
 }

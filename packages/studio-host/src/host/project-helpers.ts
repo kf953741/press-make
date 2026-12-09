@@ -1,4 +1,4 @@
-import { renameSync } from "node:fs";
+import { lstatSync, renameSync } from "node:fs";
 import { lstat, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,9 +12,11 @@ import type {
 import {
   LedgerConflictError,
   LocalLedger,
+  LocalCasStore,
   WorkspaceEditConflictError,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   createRestrictedWorkspaceOps,
   discoverPluginManifests,
   extractChatHistoryFromSnapshot,
@@ -120,15 +122,23 @@ function projectMetaFingerprint(project: ProjectMeta): string {
   });
 }
 
-async function readMarkerPreparedOriginalFlag(projectJsonPath: string): Promise<boolean> {
-  try {
-    await assertNoSymlinkPath(projectJsonPath, { leaf: "file" });
-    const raw = await readRegularFileBounded(projectJsonPath, 256 * 1024);
-    const parsed = JSON.parse(raw.toString("utf8")) as { preparedOriginal?: unknown };
-    return parsed?.preparedOriginal === true;
-  } catch {
-    return false;
+async function readRenameMarker(projectJsonPath: string, projectId: string) {
+  await assertNoSymlinkPath(projectJsonPath, { leaf: "file" });
+  const markerStat = await lstat(projectJsonPath, { bigint: true });
+  const raw = await readRegularFileBounded(projectJsonPath, 256 * 1024);
+  const marker = JSON.parse(raw.toString("utf8")) as Record<string, unknown> | null;
+  if (!marker || marker.projectId !== projectId) {
+    throw new Error(`Project marker identity mismatch for "${projectId}"`);
   }
+  const assertUnchanged = () => {
+    assertNoSymlinkPathSync(projectJsonPath, { leaf: "file" });
+    const latest = lstatSync(projectJsonPath, { bigint: true });
+    if (latest.dev !== markerStat.dev || latest.ino !== markerStat.ino || latest.ctimeNs !== markerStat.ctimeNs) {
+      throw new LedgerConflictError("Project marker changed during rename; please retry");
+    }
+  };
+  assertUnchanged();
+  return { marker, assertUnchanged };
 }
 
 function isTrustedSameHostActiveAgentTurn(
@@ -235,6 +245,7 @@ export async function renameProjectOp(
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (ctx.needsRepair) throw new Error("Project needs repair before it can be renamed");
   return host.trackMaintenanceOp(ctx, async () => {
     const trimmedName = req.name.trim();
     const expectedName = req.expectedName?.trim();
@@ -262,17 +273,12 @@ export async function renameProjectOp(
           );
         }
 
-        const diskPreparedOriginal = await readMarkerPreparedOriginalFlag(projectJsonPath);
-        const preparedOriginalFlag = ctx.project.preparedOriginal === true || diskPreparedOriginal;
+        const { marker, assertUnchanged } = await readRenameMarker(projectJsonPath, ctx.project.projectId);
+        const preparedOriginalFlag = ctx.project.preparedOriginal === true || marker.preparedOriginal === true;
         const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
 
         if (previous.name === trimmedName) {
           host.assertNotClosing(ctx);
-          const { pointers: _p, ...prevMeta } = previous;
-          ctx.project = {
-            ...prevMeta,
-            ...(preparedOriginalFlag ? { preparedOriginal: true } : {}),
-          };
           const unchanged = host.buildProjectSnapshot(ctx, meta);
           if (guard.mode === "maintenance_lease") {
             return {
@@ -292,7 +298,7 @@ export async function renameProjectOp(
         const preparedFingerprint = projectMetaFingerprint(mirrorProject);
 
         tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
-        await writeFile(tmpPath, `${JSON.stringify(mirrorProject, null, 2)}\n`, {
+        await writeFile(tmpPath, `${JSON.stringify({ ...marker, ...mirrorProject }, null, 2)}\n`, {
           encoding: "utf8",
           flag: "wx",
         });
@@ -308,6 +314,9 @@ export async function renameProjectOp(
         const latestProject = ctx.ledger.getProject(ctx.project.projectId);
         if (!latestSync || !latestProject) {
           throw new Error("Project missing from ledger before rename commit");
+        }
+        if (latestSync.pendingSyncSourceRev !== null || latestSync.syncedCasVersion !== latestSync.casVersion) {
+          throw new LedgerConflictError("Project needs workspace synchronization before it can be renamed");
         }
 
         if (guard.mode === "maintenance_lease") {
@@ -350,6 +359,7 @@ export async function renameProjectOp(
           throw new LedgerConflictError("Project metadata changed concurrently during rename; please retry");
         }
 
+        assertUnchanged();
         const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
         try {
           renameSync(tmpPath, projectJsonPath);
@@ -413,20 +423,7 @@ export async function renameInactiveProjectAtDirOp(
     await assertNoSymlinkPath(ledgerPath + suffix, { leaf: "file", allowMissing: true });
   }
 
-  let parsedMarker: { projectId?: unknown; preparedOriginal?: unknown };
-  try {
-    const markerBytes = await readRegularFileBounded(projectJsonPath, 256 * 1024);
-    parsedMarker = JSON.parse(markerBytes.toString("utf8")) as {
-      projectId?: unknown;
-      preparedOriginal?: unknown;
-    };
-  } catch {
-    throw new Error("Target directory has an invalid Press Make project marker (.pressmake/project.json)");
-  }
-  if (typeof parsedMarker?.projectId !== "string" || parsedMarker.projectId !== req.projectId) {
-    throw new Error(`Project identity mismatch: expected "${req.projectId}"`);
-  }
-  const markerPreparedOriginal = parsedMarker.preparedOriginal === true;
+  const { marker, assertUnchanged } = await readRenameMarker(projectJsonPath, req.projectId);
 
   const ledgerStat = await lstat(ledgerPath);
   if (!ledgerStat.isFile() || ledgerStat.size <= 0) {
@@ -438,8 +435,8 @@ export async function renameInactiveProjectAtDirOp(
   let tmpPath: string | null = null;
   try {
     const exists = ledger.getProject(req.projectId);
-    if (!exists) {
-      throw new Error(`Project "${req.projectId}" missing from ledger`);
+    if (!exists || exists.engineId !== marker.engineId || exists.skeletonId !== marker.skeletonId) {
+      throw new Error(`Project "${req.projectId}" marker does not match the ledger`);
     }
     const lease = ledger.acquireMaintenanceLease(req.projectId);
     leaseId = lease.leaseId;
@@ -447,6 +444,10 @@ export async function renameInactiveProjectAtDirOp(
     const previous = ledger.getProject(req.projectId);
     if (!previous) {
       throw new Error(`Project "${req.projectId}" missing from ledger`);
+    }
+    const sync = ledger.getProjectSyncState(req.projectId);
+    if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion !== sync.casVersion) {
+      throw new Error("Project needs workspace synchronization before it can be renamed");
     }
     if (expectedName !== undefined && previous.name !== expectedName) {
       throw codedRenameError(
@@ -463,15 +464,19 @@ export async function renameInactiveProjectAtDirOp(
       };
     }
 
+    if (previous.pointers.previewRev !== null) {
+      const revision = ledger.getRevision(req.projectId, previous.pointers.previewRev);
+      if (!revision) throw new Error("Project needs repair before it can be renamed");
+      await new LocalCasStore(path.join(metaDir, "cas")).verifySealedSource(revision.sourceRev);
+    }
     const { pointers: _pointers, ...ledgerProject } = previous;
     const mirrorProject: ProjectMeta = {
       ...ledgerProject,
       name: trimmedName,
-      ...(markerPreparedOriginal ? { preparedOriginal: true } : {}),
     };
 
     tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
-    await writeFile(tmpPath, `${JSON.stringify(mirrorProject, null, 2)}\n`, {
+    await writeFile(tmpPath, `${JSON.stringify({ ...marker, ...mirrorProject }, null, 2)}\n`, {
       encoding: "utf8",
       flag: "wx",
     });
@@ -489,6 +494,11 @@ export async function renameInactiveProjectAtDirOp(
       );
     }
 
+    assertUnchanged();
+    const latestLedgerStat = lstatSync(ledgerPath);
+    if (latestLedgerStat.dev !== ledgerStat.dev || latestLedgerStat.ino !== ledgerStat.ino) {
+      throw new LedgerConflictError("Project ledger changed during rename; please retry");
+    }
     const updated = ledger.renameProject(req.projectId, trimmedName);
     try {
       renameSync(tmpPath, projectJsonPath);

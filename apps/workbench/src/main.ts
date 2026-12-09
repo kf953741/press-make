@@ -1264,6 +1264,12 @@ function startWorkbench(): void {
           mediaCaps: settingsState.mediaCaps,
           consoleCount: stage.getConsoleEntries().length,
           communityOpen: communityGallery.isOpen(),
+          projectIdentity: projectState.snapshot && {
+            id: projectState.snapshot.project.projectId,
+            name: projectState.snapshot.project.name,
+            sessionId: projectState.snapshot.projectSessionId,
+            previewRev: projectState.snapshot.pointers.previewRev,
+          },
           instantCreateTimings: projects.getInstantCreateTimings(),
         };
       },

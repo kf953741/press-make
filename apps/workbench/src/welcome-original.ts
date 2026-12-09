@@ -778,7 +778,7 @@ export function readInstantOriginalDrafts(
     if (expired.length > 0) onExpired?.(expired);
     return live.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   };
-  if (!storage) return fromMemory();
+  if (!storage || memState.degraded) return fromMemory();
   let raw: string | null = null;
   try {
     raw = storage.getItem(INSTANT_ORIGINAL_DRAFTS_STORAGE_KEY);
@@ -786,7 +786,6 @@ export function readInstantOriginalDrafts(
     return fromMemory();
   }
   if (!raw) {
-    if (memState.degraded) return fromMemory();
     memState.map.clear();
     return [];
   }
@@ -845,27 +844,16 @@ export function upsertInstantOriginalDraft(
   record: InstantOriginalDraftRecord,
   storage: Storage | null = getDefaultStorage(),
   nowMs: number = Date.now(),
-): { savedToStorage: boolean; record: InstantOriginalDraftRecord; evicted: InstantOriginalDraftRecord[] } {
+): { savedToStorage: boolean; record: InstantOriginalDraftRecord } {
   const existing = readInstantOriginalDrafts(storage, nowMs).filter(
     (item) => item.creationId !== record.creationId,
   );
-  const next = [record, ...existing].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-  const evicted: InstantOriginalDraftRecord[] = [];
-  while (next.length > MAX_INSTANT_ORIGINAL_DRAFTS) {
-    // Evict oldest already-started drafts first so pending/creating recovery records are preserved.
-    let evictIdx = -1;
-    for (let i = next.length - 1; i >= 0; i -= 1) {
-      if (next[i]!.state === "started" && next[i]!.creationId !== record.creationId) {
-        evictIdx = i;
-        break;
-      }
-    }
-    if (evictIdx < 0) evictIdx = next.length - 1;
-    const [removed] = next.splice(evictIdx, 1);
-    if (removed) evicted.push(removed);
+  if (existing.length >= MAX_INSTANT_ORIGINAL_DRAFTS) {
+    return { savedToStorage: false, record };
   }
+  const next = [record, ...existing].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   const savedToStorage = writeInstantOriginalDraftsRaw(next, storage);
-  return { savedToStorage, record, evicted };
+  return { savedToStorage, record };
 }
 
 export function removeInstantOriginalDraft(
@@ -907,8 +895,9 @@ export function findInstantOriginalDraftByProject(
   if (normDir) {
     const byDir = drafts.find(
       (item) =>
-        normalizePathForCompare(item.workspaceDir) === normDir ||
-        normalizePathForCompare(item.expectedWorkspaceDir) === normDir,
+        (!item.projectId || !params.projectId || item.projectId === params.projectId) &&
+        (normalizePathForCompare(item.workspaceDir) === normDir ||
+          normalizePathForCompare(item.expectedWorkspaceDir) === normDir),
     );
     if (byDir) return byDir;
   }
@@ -1012,47 +1001,7 @@ export function resolveInterruptedTurnOriginalAttachments(
       };
     }
 
-    // Strict crash-window fallback: process crashed after submitAgentTurn was accepted but before attemptId persisted.
-    const crashWindowMatches = v2Candidates.filter(
-      (d) =>
-        !d.attemptId &&
-        d.state === "dispatching" &&
-        Boolean(d.turnToken) &&
-        params.interruptedBaseRevision === 0 &&
-        (d.decoratedPrompt === params.interruptedPrompt || d.rawPrompt === params.interruptedPrompt),
-    );
-    if (crashWindowMatches.length === 1) {
-      const only = crashWindowMatches[0]!;
-      if (only.attachmentState === "none" && !only.attachmentCount) {
-        return { status: "no_attachments" };
-      }
-      if (only.attachmentState === "failed") {
-        return {
-          status: "missing_or_ambiguous",
-          reason: "storage_failed",
-          ...(only.attachmentCount ? { expectedCount: only.attachmentCount } : {}),
-          source: "v2",
-          creationId: only.creationId,
-        };
-      }
-      if (only.attachmentDraftKey) {
-        return {
-          status: "matched",
-          attachmentDraftKey: only.attachmentDraftKey,
-          ...(only.attachmentCount ? { attachmentCount: only.attachmentCount } : {}),
-          source: "v2",
-          creationId: only.creationId,
-        };
-      }
-      return {
-        status: "missing_or_ambiguous",
-        reason: "missing_key",
-        ...(only.attachmentCount ? { expectedCount: only.attachmentCount } : {}),
-        source: "v2",
-        creationId: only.creationId,
-      };
-    }
-
+    // History does not carry the renderer turn token. The prompt alone cannot identify the attempt.
     const withAttachments = v2Candidates.filter(
       (d) => d.attachmentState !== "none" || Boolean(d.attachmentCount) || Boolean(d.attachmentDraftKey),
     );
@@ -1066,7 +1015,6 @@ export function resolveInterruptedTurnOriginalAttachments(
         creationId: first.creationId,
       };
     }
-    return { status: "no_attachments" };
   }
 
   // Fallback to legacy v1 prepared-original record.
@@ -2354,7 +2302,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       createdAtMs: prev?.createdAtMs ?? now,
       updatedAtMs: now,
       expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
-      state: "creating",
+      state: params.verifying ? prev?.state ?? "creating" : "creating",
       attachmentState: params.attachmentState,
       ...(params.managedRootHint ? { managedRootHint: params.managedRootHint } : prev?.managedRootHint ? { managedRootHint: prev.managedRootHint } : {}),
       ...(prev?.projectId ? { projectId: prev.projectId } : {}),
@@ -2362,9 +2310,10 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       ...(params.expectedWorkspaceDir ? { expectedWorkspaceDir: params.expectedWorkspaceDir } : prev?.expectedWorkspaceDir ? { expectedWorkspaceDir: prev.expectedWorkspaceDir } : {}),
       ...(params.attachmentDraftKey ? { attachmentDraftKey: params.attachmentDraftKey } : {}),
       ...(params.attachmentCount && params.attachmentCount > 0 ? { attachmentCount: params.attachmentCount } : {}),
+      ...(params.verifying && prev?.turnToken ? { turnToken: prev.turnToken } : {}),
+      ...(params.verifying && prev?.attemptId ? { attemptId: prev.attemptId } : {}),
     };
-    const { savedToStorage, evicted } = upsertInstantOriginalDraft(nextRecord, resolveStorage(), now);
-    for (const item of evicted) options.onInstantDraftCleared?.(item);
+    const { savedToStorage } = upsertInstantOriginalDraft(nextRecord, resolveStorage(), now);
     startElapsedTimer();
     render();
     return { epoch, savedToStorage, record: nextRecord };
@@ -2379,7 +2328,6 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     if (!prev) return null;
     const next = updater({ ...prev, updatedAtMs: now });
     const res = upsertInstantOriginalDraft(next, resolveStorage(), now);
-    for (const item of res.evicted) options.onInstantDraftCleared?.(item);
     renderRecovery();
     return { savedToStorage: res.savedToStorage, record: res.record };
   }
@@ -2491,9 +2439,9 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     const instantDrafts = loadInstantDrafts();
     let instantChanged = false;
     for (const v2 of instantDrafts) {
-      const v2Matches =
-        v2.projectId === snap.project.projectId ||
-        (snapNorm &&
+      const v2Matches = v2.projectId
+        ? v2.projectId === snap.project.projectId
+        : (snapNorm &&
           (normalizePathForCompare(v2.workspaceDir) === snapNorm ||
             normalizePathForCompare(v2.expectedWorkspaceDir) === snapNorm));
       if (v2Matches) {

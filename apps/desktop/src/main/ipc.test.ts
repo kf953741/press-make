@@ -3649,6 +3649,14 @@ it("Item 95: instantOriginal strict schema, same-UUID re-entry & verifier, activ
     expect(reused.projectSessionId).toBe(created.projectSessionId);
     const reuseMethods = workerCallLog.slice(logLenBeforeReuse).map((c) => c.method);
     expect(reuseMethods).toEqual(["getProjectState"]);
+    await expect(invoke(IPC_CHANNELS.createManagedProject, {
+      name: "Different Directory Name",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: prompt,
+      instantOriginal: { creationId: creationId.toUpperCase() },
+    })).rejects.toMatchObject({ code: "INSTANT_PROJECT_MISMATCH" });
+    expect(workerCallLog.slice(logLenBeforeReuse).map((c) => c.method)).toEqual(["getProjectState"]);
 
     // 5. Active rename via IPC + expectedName conflict + Recent authoritative update
     await expect(

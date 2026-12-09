@@ -259,6 +259,40 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     );
   }
 
+  function recordInstantComposerDispatch(
+    creationId: string,
+    turnToken: string,
+    attachments: readonly UserPromptImageAttachment[],
+  ): void {
+    const key = attachments.length ? createWelcomeAttachmentDraftKey() : undefined;
+    const updated = welcomeOriginal.updateInstantDraft(creationId, ({
+      attachmentDraftKey: _oldKey, attachmentCount: _oldCount, attemptId: _oldAttempt, ...prev
+    }) => ({
+      ...prev,
+      turnToken,
+      state: "dispatching",
+      attachmentState: key ? "pending" : "none",
+      ...(key ? { attachmentDraftKey: key, attachmentCount: attachments.length } : {}),
+    }));
+    if (!updated?.savedToStorage) {
+      shell.showToast("本轮恢复记录未能写入本地，重启后可能无法恢复。", 4200);
+    }
+    if (!key || !updated) return;
+    void saveWelcomeDraftAttachments(key, attachments).then((result) => {
+      const draft = welcomeOriginal.updateInstantDraft(creationId, (prev) =>
+        prev.attachmentDraftKey === key
+          ? { ...prev, attachmentState: result.ok ? "ready" : "failed" }
+          : prev,
+      );
+      if (!draft || draft.record.attachmentDraftKey !== key) {
+        void deleteWelcomeDraftAttachments(key);
+      } else if (!result.ok) {
+        shell.showToast("本轮参考图无法写入本地恢复，重启后可能无法恢复。", 4200);
+      }
+      void pruneWelcomeDraftAttachments();
+    });
+  }
+
   async function resolveHostSignature(): Promise<string | undefined> {
     try {
       const status = await desktop.getHostStatus?.();
@@ -402,7 +436,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function openTitlebarRenameEditor(): void {
     const snap = projectState.snapshot;
-    if (getSurface() !== "workspace" || !snap || projectState.projectSwitching) return;
+    if (getSurface() !== "workspace" || !snap || projectState.projectSwitching || titlebarRenameSaving) return;
     titlebarRenaming = true;
     titlebarRenameContext = {
       projectId: snap.project.projectId,
@@ -550,6 +584,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         Boolean(target.projectSessionId) &&
         projectState.snapshot?.projectSessionId === target.projectSessionId &&
         projectState.snapshot?.project.projectId === target.projectId;
+      if (target.isActive && !stillActive) {
+        return { ok: false, message: formatRenameErrorMessage(new Error("Project session has changed")) };
+      }
       if (stillActive && target.projectSessionId) {
         const updated = await desktop.renameProject({
           projectId: target.projectId,
@@ -603,12 +640,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         code === "NAME_CONFLICT" ||
         /RENAME_NAME_CONFLICT|NAME_CONFLICT|项目名称已变更|name has changed|expectedName/i.test(raw);
       if (isConflict) {
+        const refreshes: Promise<unknown>[] = [];
         if (target.isActive && target.projectSessionId) {
-          void refreshSnapshot(target.projectSessionId, { skipWhileSwitching: true });
+          refreshes.push(refreshSnapshot(target.projectSessionId, { skipWhileSwitching: true }));
         }
-        void refreshManagedProjects({
+        refreshes.push(refreshManagedProjects({
           mode: dom.projectsHubModal?.classList?.contains("open") ? "full" : "rail",
-        });
+        }));
+        await Promise.all(refreshes);
       }
       return { ok: false, message: formatRenameErrorMessage(err), isConflict };
     } finally {
@@ -648,7 +687,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       titlebarRenameSaving = false;
       if (!res.ok) {
         if (res.busy) return;
-        if (projectState.snapshot?.projectSessionId === ctx.projectSessionId) {
+        if (getSurface() === "workspace" && projectState.snapshot?.projectSessionId === ctx.projectSessionId) {
           titlebarRenaming = true;
           if (res.isConflict && projectState.snapshot) {
             titlebarRenameContext = { ...ctx, expectedName: projectState.snapshot.project.name };
@@ -670,9 +709,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const savedMsg = context.settings?.t
         ? context.settings.t("titlebar.renameSuccess", { name: res.name })
         : `已重命名为「${res.name}」`;
-      setTitlebarRenameFeedback(savedMsg, "saved", 2400);
       shell.showToast(savedMsg, 2400);
-      dom.btnOpenProjectTop?.focus?.();
+      if (getSurface() === "workspace" && projectState.snapshot?.projectSessionId === ctx.projectSessionId) {
+        setTitlebarRenameFeedback(savedMsg, "saved", 2400);
+        dom.btnOpenProjectTop?.focus?.();
+      }
     } finally {
       titlebarRenameSaving = false;
       syncTitlebarRenameUi();
@@ -776,14 +817,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         }
       }
       let restoredAttachments: UserPromptImageAttachment[] = [];
-      if (
-        action === "restore_input" &&
-        draft.attachmentDraftKey &&
-        draft.attachmentState !== "failed" &&
-        !recoveryOpts?.dropMissingAttachments
-      ) {
+      if (!recoveryOpts?.dropMissingAttachments && draft.attachmentCount) {
+        if (!draft.attachmentDraftKey || draft.attachmentState === "failed") {
+          welcomeOriginal.reportInstantRecoveryAttachmentIssue(action, draft, "storage_failed");
+          return;
+        }
         const loaded = await loadWelcomeDraftAttachments(draft.attachmentDraftKey, {
-          ...(draft.attachmentCount ? { expectedCount: draft.attachmentCount } : {}),
+          expectedCount: draft.attachmentCount,
         });
         if (!canApply()) return;
         if (!loaded.ok) {
@@ -1276,6 +1316,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             isActive: renameTarget.isActive,
             rawName: rawVal,
           });
+          if (localState.hubRenameContext !== renameTarget) return;
           if (!res.ok) {
             if (res.busy) return;
             localState.hubRenameDraft = rawVal;
@@ -1309,6 +1350,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           );
         } finally {
           hubSaving = false;
+          inp.disabled = false;
+          saveBtn.disabled = false;
         }
       };
       inp.addEventListener("input", () => {
@@ -2411,9 +2454,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         if (snap.pointers.casVersion < current.pointers.casVersion) {
           return current;
         }
-        // Protect same-CAS authoritative rename projection against a pre-rename getProjectState reply.
+        // A revision can commit between taking the snapshot and renaming the project.
         if (
-          snap.pointers.casVersion === current.pointers.casVersion &&
           activeProjectNameGen > nameGenAtStart &&
           snap.project.name !== current.project.name
         ) {
@@ -2857,7 +2899,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         savedToStorage: boolean;
         idbWritePromise?: Promise<{ ok: true } | { ok: false; reason: string }>;
         timingSample?: InstantCreateTimingSample;
-        initialAiFingerprint: string;
+        initialAiFingerprint?: string;
+        pendingAiSettingsBeforeSubmit?: typeof settingsState.aiSettings;
       };
 
   async function activateNewProjectSnapshot(
@@ -2873,7 +2916,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const isInstantOriginal = original?.mode === "instant";
     const isCurrent = () =>
       switchGen === projectSwitchGen &&
-      projectState.snapshot?.projectSessionId === snap.projectSessionId;
+      projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+      projectState.snapshot.project.projectId === snap.project.projectId;
     setProjectSnapshot(snap);
     const activationEpoch = welcomeOriginal.getEpoch();
     if (shell.enterWorkspace && claimForeground) {
@@ -2902,17 +2946,19 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     if (isInstantOriginal) {
       const submissionKey = `instant-${original.creationId}`;
+      const pendingAiSettingsBeforeDispatch = original.pendingAiSettingsBeforeSubmit ??
+        (getPendingAiSettingsWrite(settingsState) ? settingsState.aiSettings : undefined);
       const willAttemptAutoDispatch = Boolean(
         claimForeground &&
           snap.pointers.previewRev === null &&
           !original.recovered &&
-          (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState)) &&
+          original.initialAiFingerprint &&
           (snap.project.engineId !== "godot-4" || settingsState.godotStatus?.available),
       );
       let handoffCancelled = false;
       if (willAttemptAutoDispatch) {
         turnState.isBootstrapping = true;
-        turnState.activeTurnPhase = "正在理解你的创意";
+        turnState.activeTurnPhase = context.settings.t?.("stream.understandingIdea") ?? "正在理解你的创意";
         context.turns.registerPendingHandoffCancel?.(() => {
           handoffCancelled = true;
           turnState.isBootstrapping = false;
@@ -2927,6 +2973,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         context.stream.addNote("user", original.rawPrompt, {
           submissionKey,
           ...(initialAttachments?.length ? { userAttachments: [...initialAttachments] } : {}),
+        });
+      } else if (claimForeground && snap.pointers.previewRev === null) {
+        dom.composerInput.focus?.();
+        context.turns.setPendingInstantFirstDraft?.({
+          projectSessionId: snap.projectSessionId,
+          rawPrompt: original.rawPrompt,
+          creationId: original.creationId,
         });
       }
       context.tuning.syncDraftFromSnapshot();
@@ -2965,14 +3018,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         getPendingAiSettingsWrite(settingsState) ? waitForAiSettingsWrites(settingsState) : Promise.resolve(),
         idbCheckpointPromise,
       ]);
-      if (!isCurrent()) {
-        context.turns.registerPendingHandoffCancel?.(null);
-        if (turnState.isBootstrapping && turnState.activeTurnPhase === "正在理解你的创意") {
-          turnState.isBootstrapping = false;
-          turnState.activeTurnPhase = null;
-        }
-        return;
-      }
+      if (!isCurrent()) return;
 
       void refreshManagedProjects({ mode: "rail" });
       void refreshStorageUsage();
@@ -2990,9 +3036,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const aiStillValid =
         aiNowReady &&
         !dom.aiSettingsModal?.classList.contains("open") &&
-        (!original.initialAiFingerprint ||
-          aiFingerprintNow === original.initialAiFingerprint ||
-          !original.recovered);
+        // A failed settings write leaves the previously saved settings object intact.
+        pendingAiSettingsBeforeDispatch !== settingsState.aiSettings &&
+        aiFingerprintNow === original.initialAiFingerprint;
 
       const restorePendingDraftInComposer = (opts?: { focus?: boolean; cancelled?: boolean }) => {
         if (!isCurrent()) return;
@@ -3020,11 +3066,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         }));
       };
 
+      let storageNoticeShown = false;
       const emitStorageDegradationNotice = (dispatched: boolean) => {
         const hasAtt = Boolean(initialAttachments && initialAttachments.length > 0);
         const attFailed = hasAtt && (idbStatus === "failed" || idbStatus === "timed_out");
         const storageFailed = !original.savedToStorage;
-        if (!attFailed && !storageFailed) return;
+        if (storageNoticeShown || (!attFailed && !storageFailed)) return;
+        storageNoticeShown = true;
         let msg: string;
         if (attFailed && storageFailed) {
           msg = dispatched
@@ -3083,6 +3131,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             context.settings.isAiReady() &&
             dom.composerInput.value === original.rawPrompt &&
             !context.turns.isReadingDraftAttachments?.(snap.projectSessionId) &&
+            getCurrentAiFingerprint() === original.initialAiFingerprint &&
             curAtt.length === (initialAttachments?.length ?? 0) &&
             curAtt.every((img, idx) => img === initialAttachments?.[idx]) &&
             (snap.project.engineId !== "godot-4" || settingsState.godotStatus?.available),
@@ -3091,17 +3140,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
       if (willAttemptAutoDispatch && surfaceOk && aiStillValid && canStartInstantTurn() && !shell.isAnyWriteRunning()) {
         const turnToken = makeTurnToken("ai");
-        welcomeOriginal.updateInstantDraft(original.creationId, (prev) => ({
-          ...prev,
-          state: "dispatching",
-          projectId: snap.project.projectId,
-          workspaceDir: snap.workspaceDir,
-          turnToken,
-        }));
-        emitStorageDegradationNotice(true);
-        if (timingSample) {
-          timingSample.turnDispatchedMs = Math.round((performance.now() - timingSample.t0) * 100) / 100;
-        }
         await context.turns.submitWelcomeOriginalFirstTurn(snap, canStartInstantTurn, {
           mode: "instant",
           rawPrompt: original.rawPrompt,
@@ -3110,11 +3148,23 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           submissionKey,
           turnToken,
           ...(initialAttachments?.length ? { userAttachments: [...initialAttachments] } : {}),
+          onTurnTokenAssigned: (dispatchedToken) => {
+            welcomeOriginal.updateInstantDraft(original.creationId, ({ attemptId: _attempt, ...prev }) => ({
+              ...prev,
+              state: "dispatching",
+              turnToken: dispatchedToken,
+            }));
+            if (timingSample) {
+              timingSample.turnDispatchedMs = Math.round((performance.now() - timingSample.t0) * 100) / 100;
+            }
+          },
           onAttemptStarted: (attemptId) => {
             welcomeOriginal.recordFirstTurnAttemptId(snap.project.projectId, attemptId, original.creationId);
+            emitStorageDegradationNotice(true);
           },
           onCancelledOrFailedBeforeCommit: () => {
             restorePendingDraftInComposer({ focus: false });
+            emitStorageDegradationNotice(false);
           },
         });
         return;
@@ -3498,31 +3548,42 @@ ${reason}`, 5400);
           if (instantDraft.style !== null) {
             shell.setComposerPromptStyle?.(instantDraft.style);
           }
-          context.turns.setPendingInstantFirstDraft?.({
+          const pendingDraft = {
             projectSessionId: snap.projectSessionId,
             rawPrompt: instantDraft.rawPrompt,
             creationId: instantDraft.creationId,
-          });
+          };
+          const reportMissingAttachments = () => {
+            context.turns.setPendingInstantFirstDraft?.({ ...pendingDraft, confirmMissingAttachments: true });
+            const msg = "上次附带的参考图未能恢复。请重新添加参考图，或选择仅用文字继续。";
+            context.stream.addNote("agent", msg, {
+              actionLabel: "仅用文字继续",
+              onAction: () => {
+                if (isCurrentSwitch(snap.projectSessionId) && snap.pointers.previewRev === null) {
+                  context.turns.setPendingInstantFirstDraft?.(pendingDraft);
+                  dom.composerInput.focus?.();
+                }
+              },
+            });
+            shell.showToast(msg, 4200);
+          };
           if (instantDraft.attachmentDraftKey && instantDraft.attachmentState !== "failed") {
+            context.turns.setPendingInstantFirstDraft?.({ ...pendingDraft, attachmentsLoading: true });
             void loadWelcomeDraftAttachments(instantDraft.attachmentDraftKey, {
               ...(instantDraft.attachmentCount ? { expectedCount: instantDraft.attachmentCount } : {}),
             }).then((loaded) => {
               if (!isCurrentSwitch(snap.projectSessionId)) return;
               if (loaded.ok) {
+                context.turns.setPendingInstantFirstDraft?.(pendingDraft);
                 if ((context.turns.getDraftAttachments?.(snap.projectSessionId)?.length ?? 0) === 0) {
                   context.turns.setDraftAttachments?.(snap.projectSessionId, loaded.attachments);
                 }
-              } else {
-                const msg = "上次附带的参考图未能自动恢复，你可以重新添加参考图，或直接发送文字。";
-                context.stream.addNote("agent", msg);
-                shell.showToast(msg, 4200);
-              }
+              } else reportMissingAttachments();
             });
-          } else if (instantDraft.attachmentState === "failed" && instantDraft.attachmentCount) {
-            context.stream.addNote(
-              "agent",
-              "上次附带的参考图未能持久化保存，你可以重新添加参考图，或直接发送文字。",
-            );
+          } else if (instantDraft.attachmentCount) {
+            reportMissingAttachments();
+          } else {
+            context.turns.setPendingInstantFirstDraft?.(pendingDraft);
           }
           void Promise.resolve()
             .then(() =>
@@ -3690,15 +3751,14 @@ ${reason}`, 5400);
         ? [...(opts.attachments ?? [])]
         : [...(context.turns.getDraftAttachments?.("home") ?? [])];
 
-      // Determine whether this submission belongs to a LEGACY v1 prepared-original record.
-      const legacyLatestDraft = opts?.draft ?? (!opts?.instantDraft ? welcomeOriginal.getDraft() : null);
-      const legacyDraft =
-        legacyLatestDraft &&
-        legacyLatestDraft.rawPrompt === rawIdea &&
-        legacyLatestDraft.style === style &&
-        Boolean(opts?.draft || legacyLatestDraft.preparationId || hasWelcomeOriginalDiskTarget(legacyLatestDraft))
-          ? legacyLatestDraft
-          : null;
+      const matchingLegacyDraft = opts ? null : welcomeOriginal.getDraft();
+      const legacyDraft = opts?.draft ?? (
+        matchingLegacyDraft?.rawPrompt === rawIdea &&
+        matchingLegacyDraft.style === style &&
+        hasWelcomeOriginalDiskTarget(matchingLegacyDraft)
+          ? matchingLegacyDraft
+          : null
+      );
       const legacyDiskDraft = legacyDraft && hasWelcomeOriginalDiskTarget(legacyDraft) ? legacyDraft : null;
       if (legacyDraft && needsWelcomeOriginalDiskCheck(legacyDraft) && !legacyDiskDraft) return;
       const useLegacyPreparedFlow = Boolean(opts?.draft || legacyDraft);
@@ -3735,6 +3795,9 @@ ${reason}`, 5400);
         const t0 = performance.now();
         let plannerMs: number | undefined;
         let localPlayable: FastFirstPlayablePlanResponse["localPlayable"];
+        const creationId = opts?.instantDraft?.creationId ?? createWelcomeOriginalRequestId(welcomeOriginal.getEpoch());
+        const initialAiFingerprint = context.settings.isAiReady() ? getCurrentAiFingerprint() : undefined;
+        const pendingAiSettingsBeforeSubmit = getPendingAiSettingsWrite(settingsState) ? settingsState.aiSettings : undefined;
         let activeEpoch = welcomeOriginal.beginLocalCreatingStatus(opts?.instantVerifyOnly === true).epoch;
         let handedOff = false;
         let instantCreationId: string | undefined;
@@ -3822,14 +3885,12 @@ ${reason}`, 5400);
 
           // 2. Ordinary Original -> Local Instant v0 Creation (ZERO remote prepare/settings/IDB awaits on Home!)
           const instantDraft = opts?.instantDraft;
-          const creationId = instantDraft?.creationId ?? createWelcomeOriginalRequestId(activeEpoch + 1);
           instantCreationId = creationId;
           const initialName =
             instantDraft?.initialName ??
             deriveInstantOriginalTitle(rawIdea, { locale: currentLocale() });
           const effectiveEngineId: "phaser-2d" | "three-3d" | "godot-4" =
-            instantDraft?.engineId ??
-            (route.engineId === "godot-4" && !isGodotVisible() ? "three-3d" : route.engineId);
+            instantDraft?.engineId ?? route.engineId;
           const managedRootHint =
             instantDraft?.managedRootHint ?? shellState.desktopInfo?.managedProjectsRoot;
           const expectedWorkspaceDir =
@@ -3846,21 +3907,16 @@ ${reason}`, 5400);
               attKey = createWelcomeAttachmentDraftKey();
               initialAttachmentState = "pending";
               const targetKey = attKey;
-              idbWritePromise = saveWelcomeDraftAttachments(targetKey, frozenAttachments).then((res) => {
-                if (res.ok) {
-                  welcomeOriginal.updateInstantDraft(creationId, (prev) => ({
-                    ...prev,
-                    attachmentDraftKey: targetKey,
-                    attachmentCount: frozenAttachments.length,
-                    attachmentState: "ready",
-                  }));
-                  void pruneWelcomeDraftAttachments();
-                } else {
-                  welcomeOriginal.updateInstantDraft(creationId, (prev) => ({
-                    ...prev,
-                    attachmentState: "failed",
-                  }));
+              idbWritePromise = Promise.resolve().then(() => saveWelcomeDraftAttachments(targetKey, frozenAttachments)).then((res) => {
+                const updated = welcomeOriginal.updateInstantDraft(creationId, (prev) =>
+                  prev.attachmentDraftKey === targetKey
+                    ? { ...prev, attachmentState: res.ok ? "ready" : "failed" }
+                    : prev,
+                );
+                if (res.ok && (!updated || updated.record.attachmentDraftKey !== targetKey)) {
+                  void deleteWelcomeDraftAttachments(targetKey);
                 }
+                void pruneWelcomeDraftAttachments();
                 return res;
               });
             } else {
@@ -3884,7 +3940,6 @@ ${reason}`, 5400);
             keepEpoch: activeEpoch,
           });
           activeEpoch = started.epoch;
-          const initialAiFingerprint = getCurrentAiFingerprint();
 
           const timingSample: InstantCreateTimingSample = {
             creationId,
@@ -3989,7 +4044,8 @@ ${reason}`, 5400);
               savedToStorage: started.savedToStorage,
               ...(idbWritePromise ? { idbWritePromise } : {}),
               timingSample,
-              initialAiFingerprint,
+              ...(initialAiFingerprint ? { initialAiFingerprint } : {}),
+              ...(pendingAiSettingsBeforeSubmit ? { pendingAiSettingsBeforeSubmit } : {}),
             },
             frozenAttachments,
           );
@@ -4691,6 +4747,7 @@ ${reason}`, 5400);
       welcomeOriginal.handleEnhanceDelta(requestId, delta, totalChars),
     getWelcomeOriginalState: () => welcomeOriginal.getState(),
     recordWelcomeOriginalAttemptId: welcomeOriginal.recordFirstTurnAttemptId,
+    recordInstantComposerDispatch,
     refreshWelcomeOriginalRecovery: () => {
       welcomeOriginal.refreshRecoveryView();
       syncWelcomeHeroIdeaPlaceholder();

@@ -141,11 +141,14 @@ export const CreateProjectRequestSchema = z
   .strict();
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
 
+// Optimistic comparison must also accept names saved by older versions.
+const ExpectedProjectNameSchema = z.string().trim().min(1).max(80).optional();
+
 export const RenameProjectRequestSchema = z
   .object({
     ...ProjectSessionFields,
     name: ProjectDisplayNameSchema,
-    expectedName: ProjectDisplayNameSchema.optional(),
+    expectedName: ExpectedProjectNameSchema,
   })
   .strict();
 export type RenameProjectRequest = z.infer<typeof RenameProjectRequestSchema>;
@@ -155,7 +158,7 @@ export const RenameInactiveProjectRequestSchema = z
     projectId: z.string().min(1).max(128),
     workspaceDir: z.string().min(1).max(1024),
     name: ProjectDisplayNameSchema,
-    expectedName: ProjectDisplayNameSchema.optional(),
+    expectedName: ExpectedProjectNameSchema,
   })
   .strict();
 export type RenameInactiveProjectRequest = z.infer<typeof RenameInactiveProjectRequestSchema>;

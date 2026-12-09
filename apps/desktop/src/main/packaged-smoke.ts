@@ -486,6 +486,7 @@ async function measureInstantEntryInWindow(
     prompt: string;
     expectedTitle: string;
     returnHomeFirst: boolean;
+    submitWithEnter?: boolean;
     attachPngBase64?: string;
     attachFileName?: string;
     previousProjectId?: string | null;
@@ -499,7 +500,7 @@ async function measureInstantEntryInWindow(
   name: string;
   previewRev: number | null;
 }> {
-  return (await win.webContents.executeJavaScript(`(async () => {
+  const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
     const appWin = document.getElementById("appWindow");
     if (opts.returnHomeFirst && appWin?.getAttribute("data-surface") !== "home") {
@@ -541,41 +542,79 @@ async function measureInstantEntryInWindow(
     input.dispatchEvent(new Event("input", { bubbles: true }));
     const createBtn = document.getElementById("btn-welcome-hero-create");
     if (!(createBtn instanceof HTMLButtonElement)) throw new Error("Missing #btn-welcome-hero-create");
-    const t0 = performance.now();
-    createBtn.click();
-    const workspaceMs = await new Promise((resolve, reject) => {
-      const deadline = performance.now() + 5000;
-      const pollFrame = () => {
-        const ws = document.getElementById("creator-workspace");
-        const topName = document.getElementById("top-project-name")?.textContent?.trim();
-        const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
-        const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
-        if (
-          appWin?.getAttribute("data-surface") === "workspace" &&
-          ws &&
-          !ws.hidden &&
-          !ws.hasAttribute("inert") &&
-          topName === opts.expectedTitle &&
-          (chatRect?.width ?? 0) > 100 &&
-          (chatRect?.height ?? 0) > 100 &&
-          (stageRect?.width ?? 0) > 100 &&
-          (stageRect?.height ?? 0) > 100
-        ) {
-          resolve(Math.round((performance.now() - t0) * 100) / 100);
-          return;
-        }
-        if (performance.now() > deadline) {
-          reject(new Error("Timed out waiting for instant workspace paint: surface=" + appWin?.getAttribute("data-surface") + " topName=" + topName));
-          return;
-        }
+    const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
+    const rect = createBtn.getBoundingClientRect();
+    const trigger = opts.submitWithEnter ? input : createBtn;
+    const triggerType = opts.submitWithEnter ? "keydown" : "click";
+    window.__pmItem95WorkspaceFrame = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("No trusted Item 95 submit/workspace frame")), 5000);
+      const start = (event) => {
+        if (!event.isTrusted || (opts.submitWithEnter && event.key !== "Enter")) return;
+        trigger.removeEventListener(triggerType, start, true);
+        const t0 = performance.now();
+        const deadline = performance.now() + 5000;
+        const pollFrame = () => {
+          const ws = document.getElementById("creator-workspace");
+          const topName = document.getElementById("top-project-name")?.textContent?.trim();
+          const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
+          const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+          const identity = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
+          if (
+            appWin?.getAttribute("data-surface") === "workspace" &&
+            ws &&
+            !ws.hidden &&
+            !ws.hasAttribute("inert") &&
+            topName === opts.expectedTitle &&
+            identity?.id && identity.id !== previous?.id &&
+            identity.name === opts.expectedTitle && identity.previewRev === null &&
+            (chatRect?.width ?? 0) > 100 &&
+            (chatRect?.height ?? 0) > 100 &&
+            (stageRect?.width ?? 0) > 100 &&
+            (stageRect?.height ?? 0) > 100
+          ) {
+            clearTimeout(timeout);
+            resolve({ ms: Math.round((performance.now() - t0) * 100) / 100, identity });
+            return;
+          }
+          if (performance.now() > deadline) {
+            clearTimeout(timeout);
+            reject(new Error("Timed out waiting for instant workspace paint: surface=" + appWin?.getAttribute("data-surface") + " topName=" + topName));
+            return;
+          }
+          requestAnimationFrame(pollFrame);
+        };
         requestAnimationFrame(pollFrame);
       };
-      requestAnimationFrame(pollFrame);
+      trigger.addEventListener(triggerType, start, true);
     });
+    window.__pmItem95WorkspaceFrame.catch(() => {});
+    if (opts.submitWithEnter) input.focus();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  })()`)) as { x: number; y: number };
+
+  const devtools = win.webContents.debugger;
+  devtools.attach("1.3");
+  try {
+    if (opts.submitWithEnter) {
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyDown" });
+      await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
+    } else {
+      const mouse = { ...inputPoint, button: "left", clickCount: 1 };
+      await devtools.sendCommand("Input.dispatchMouseEvent", { ...mouse, type: "mousePressed" });
+      await devtools.sendCommand("Input.dispatchMouseEvent", { ...mouse, type: "mouseReleased" });
+    }
+  } finally {
+    devtools.detach();
+  }
+  return (await win.webContents.executeJavaScript(`(async () => {
+    const { ms: workspaceMs, identity } = await window.__pmItem95WorkspaceFrame;
+    delete window.__pmItem95WorkspaceFrame;
     const snap = await window.pressmakeDesktop.getProjectState();
     if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
-    if (opts.previousProjectId && snap.project.projectId === opts.previousProjectId) {
-      throw new Error("Active project did not advance to newly created v0");
+    if (snap.project.projectId !== identity.id || snap.projectSessionId !== identity.sessionId ||
+        snap.project.projectId === ${JSON.stringify(opts.previousProjectId ?? null)} || snap.pointers.previewRev !== null) {
+      throw new Error("Active project does not match the v0 shown in the first Workspace frame");
     }
     return {
       workspaceMs,
@@ -702,6 +741,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     const s2 = await measureInstantEntryInWindow(win, {
       prompt: "帮我做个写实f1赛车游戏",
       expectedTitle: "写实 F1 赛车游戏",
+      submitWithEnter: true,
       returnHomeFirst: true,
       previousProjectId: s1.projectId,
     });

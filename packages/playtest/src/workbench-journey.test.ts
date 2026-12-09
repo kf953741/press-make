@@ -783,7 +783,8 @@ it("restores a cancelled workspace-entry Home reference from IndexedDB after rel
     await recovery.waitFor({ state: "visible" });
     await recovery.locator('[data-welcome-recovery-action="open_project"]').click();
     await expect.poll(() => page.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("workspace");
-    await page.getByText("上次附带的参考图未能自动恢复，你可以重新添加参考图，或直接发送文字。", { exact: true }).first().waitFor();
+    await page.getByText("上次附带的参考图未能恢复。请重新添加参考图，或选择仅用文字继续。", { exact: true }).first().waitFor();
+    await page.getByRole("button", { name: "仅用文字继续", exact: true }).click();
     expect(await page.locator("#composer-input").inputValue()).toBe(prompt);
     expect(await wsAttachments.count()).toBe(0);
     expect(activity.filter((entry) => entry.kind === "turn")).toHaveLength(1);
@@ -912,7 +913,8 @@ async function installWelcomeOriginalFixtureHost(
     holdAfterDelta?: boolean;
     connected?: boolean;
     holdTurn?: boolean;
-    holdTurnMs?: number;
+    holdTurnMs?: number | null;
+    holdBeforeTurnAccepted?: boolean;
     emitEarlyTurnEvents?: boolean;
     emitLateAfterCancel?: boolean;
     persistProjectsInSession?: boolean;
@@ -1328,12 +1330,16 @@ async function installWelcomeOriginalFixtureHost(
             if (activeTurnState) {
               const target = activeTurnState;
               target.cancel();
-              return { ok: true, cancelled: true };
+              return { outcome: "cancelled" };
             }
-            return { ok: true, cancelled: false, reason: "no_active_turn" };
+            return { outcome: "no_active_turn" };
           },
           submitAgentTurn: async (request: TurnRequest) => {
+            const registration = fixture.holdBeforeTurnAccepted
+              ? new Promise<void>((resolve) => window.addEventListener("accept-turn-fixture", () => resolve(), { once: true }))
+              : Promise.resolve();
             await record({ kind: "turn", request });
+            await registration;
             const proj = activeDir ? storedProjects.get(activeDir) : null;
             if (!proj) throw new Error("No active project");
             const sessionId = `${scope.projectSessionId}-${proj.projectId}`;
@@ -1361,7 +1367,7 @@ async function installWelcomeOriginalFixtureHost(
                     turnToken: request.turnToken,
                     event: { type: "turn_failed", code: "CANCELLED", message: "已取消本轮生成" },
                   });
-                  resolve({ committed: false, cancelled: true, errorMessage: "已取消本轮生成" });
+                  resolve({ committed: false, errorCode: "CANCELLED", errorMessage: "已取消本轮生成" });
                   if (fixture.emitLateAfterCancel) {
                     setTimeout(() => {
                       onEvent?.({
@@ -1442,7 +1448,9 @@ async function installWelcomeOriginalFixtureHost(
                     });
                   }, 40);
                 }
-                timer = setTimeout(() => finishCommitted(), fixture.holdTurnMs);
+                if (fixture.holdTurnMs !== null) {
+                  timer = setTimeout(() => finishCommitted(), fixture.holdTurnMs);
+                }
               });
             }
             const revNum = proj.revisions.length + 1;
@@ -1475,7 +1483,8 @@ async function installWelcomeOriginalFixtureHost(
       holdAfterDelta: opts.holdAfterDelta ?? false,
       connected: opts.connected ?? true,
       holdTurn: opts.holdTurn ?? false,
-      holdTurnMs: opts.holdTurnMs ?? 47_000,
+      holdTurnMs: opts.holdTurnMs === undefined ? 47_000 : opts.holdTurnMs,
+      holdBeforeTurnAccepted: opts.holdBeforeTurnAccepted ?? false,
       emitEarlyTurnEvents: opts.emitEarlyTurnEvents ?? false,
       emitLateAfterCancel: opts.emitLateAfterCancel ?? false,
       persistProjectsInSession: opts.persistProjectsInSession ?? false,
@@ -1610,7 +1619,7 @@ it("Item 95: enters workspace < 1000ms with 0 prepare-original, survives 47s tur
       installWelcomeOriginalFixtureHost(stallPage, stallActivity, {
         hangEnhance: true,
         holdTurn: true,
-        holdTurnMs: 47_000,
+        holdTurnMs: null,
         emitEarlyTurnEvents: true,
         emitLateAfterCancel: true,
         initialProjects: [
@@ -1639,6 +1648,7 @@ it("Item 95: enters workspace < 1000ms with 0 prepare-original, survives 47s tur
 
     // Scoped early delta + verifiable candidate preview mount while the 47s turn is still stalled!
     await stallPage.getByText("正在搭建写实 F1 赛道与车辆物理…", { exact: false }).waitFor({ state: "visible" });
+    const observedProviderStallAt = performance.now();
     await expect.poll(() => stallActivity.filter((a) => a.kind === "draft" && a.candidateId === "11111111-1111-4111-8111-111111111112").length).toBe(1);
     const stallStage = stallPage.frameLocator("#stage-frame");
     await expect.poll(() => stallStage.locator("#game-revision").textContent(), { timeout: 6000 }).toBe("Draft");
@@ -1717,6 +1727,13 @@ it("Item 95: enters workspace < 1000ms with 0 prepare-original, survives 47s tur
     expect(await stallPage.locator("#btn-cancel-turn").isVisible()).toBe(true);
 
     // Real cancel during the 47s stall + terminal fence drops late assistant_delta & candidate_preview_ready!
+    while (performance.now() - observedProviderStallAt < 47_000) {
+      expect(await stallPage.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
+      expect(await stallPage.locator("#btn-cancel-turn").isVisible()).toBe(true);
+      const remainingMs = 47_000 - (performance.now() - observedProviderStallAt);
+      if (remainingMs > 0) await stallPage.waitForTimeout(Math.min(1000, remainingMs + 1));
+    }
+    console.info(`[Item 95 browser provider stall] ${Math.round(performance.now() - observedProviderStallAt)}ms before cancellation`);
     const draftsBeforeCancel = stallActivity.filter((a) => a.kind === "draft").length;
     await stallPage.locator("#btn-cancel-turn").click();
     await expect.poll(() => stallActivity.filter((a) => a.kind === "cancel-turn").length).toBe(1);
@@ -1729,6 +1746,33 @@ it("Item 95: enters workspace < 1000ms with 0 prepare-original, survives 47s tur
     expect(stallActivity.filter((a) => a.kind === "enhance")).toHaveLength(0);
     expect(stallErrors).toEqual([]);
     await stallPage.close();
+
+    const preAcceptPage = await browser.newPage({ viewport: { width: 1080, height: 700 } });
+    const preAcceptActivity: Activity[] = [];
+    await Promise.all([
+      routeBuiltWorkbench(preAcceptPage, preAcceptActivity),
+      installWelcomeOriginalFixtureHost(preAcceptPage, preAcceptActivity, {
+        holdTurn: true,
+        holdBeforeTurnAccepted: true,
+        emitLateAfterCancel: true,
+      }),
+    ]);
+    await preAcceptPage.goto(WORKBENCH_ORIGIN);
+    const prompt = "做一个 2D 山谷观鸟游戏";
+    await preAcceptPage.locator("#inp-welcome-hero-idea").fill(prompt);
+    await preAcceptPage.locator("#btn-welcome-hero-create").click();
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "turn").length).toBe(1);
+    await preAcceptPage.locator("#btn-cancel-turn").click();
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "cancel-turn").length).toBe(1);
+    await preAcceptPage.evaluate(() => window.dispatchEvent(new Event("accept-turn-fixture")));
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "cancel-turn").length).toBe(2);
+    const submit = preAcceptActivity.find((a) => a.kind === "turn");
+    expect(submit?.request.turnToken).toBeTruthy();
+    expect(preAcceptActivity.filter((a) => a.kind === "cancel-turn").map((a) => a.turnToken))
+      .toEqual([submit?.request.turnToken, submit?.request.turnToken]);
+    await expect.poll(() => preAcceptPage.locator("#composer-input").inputValue()).toBe(prompt);
+    expect(preAcceptActivity.filter((a) => a.kind === "turn")).toHaveLength(1);
+    await preAcceptPage.close();
   } finally {
     await browser.close();
   }
