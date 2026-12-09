@@ -6,10 +6,13 @@ import * as esbuild from "esbuild";
 import { z } from "zod";
 import {
   AssetsManifestSchema,
+  LOCAL_PLAYABLE_PILOTS,
+  LOCAL_PLAYABLE_PILOT_SKELETON_IDS,
   PersistedEditableDocumentSchema,
   STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
+  isLocalPlayablePilotSkeleton,
   isOfflineArtSourcePath,
   type BuiltArtifact,
   type EngineAdapter,
@@ -51,14 +54,14 @@ export interface Three3DEngineOptions {
   nodeModulesDir?: string;
 }
 
-const ALLOWED_SKELETONS = new Set([
+const ALLOWED_SKELETONS = new Set<string>([
   "blank",
   "skyward-drift",
   "voxel-arena",
   "reedlight-post",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
-  "clockwork-puzzle-pilot",
+  ...LOCAL_PLAYABLE_PILOT_SKELETON_IDS,
 ]);
 
 const fingerprintFileCache = new Map<string, { sig: string; sha256Hex: string }>();
@@ -111,7 +114,12 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "reedlight-post": "main",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
-  "clockwork-puzzle-pilot": "main",
+  ...Object.fromEntries(
+    LOCAL_PLAYABLE_PILOT_SKELETON_IDS.map((skeletonId) => [
+      skeletonId,
+      LOCAL_PLAYABLE_PILOTS[skeletonId].defaultSceneId,
+    ]),
+  ),
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
 const GAME_SDK_IMPORTS = new Set([
@@ -825,7 +833,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       bootTimeoutMs: 14_000,
       requiresWebGL:
         project.skeletonId === "toy-warehouse-night-race" ||
-        project.skeletonId === "clockwork-puzzle-pilot",
+        isLocalPlayablePilotSkeleton(project.skeletonId),
       requiresPressMakeHook: true,
       allowSmokePromotion: false,
       mandatoryAssertions: [
@@ -838,7 +846,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       ],
       ...((project.skeletonId === "blank" && project.archetypeId) ||
       project.skeletonId === "toy-warehouse-night-race" ||
-      project.skeletonId === "clockwork-puzzle-pilot"
+      isLocalPlayablePilotSkeleton(project.skeletonId)
         ? { gameplayMode: "generic-interactive" as const }
         : {}),
       ...(project.skeletonId === "toy-warehouse-night-race" ? { experienceProbe: {

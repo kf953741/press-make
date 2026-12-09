@@ -71,6 +71,7 @@ class FakeNode {
   classList = new FakeClassList();
   textContent = "";
   value = "";
+  placeholder = "";
   title = "";
   src = "";
   alt = "";
@@ -686,7 +687,8 @@ function createWelcomeHarness(opts?: {
   const planCalls: Array<Record<string, unknown>> = [];
   const ensureV1Calls: Array<Record<string, unknown>> = [];
   const mountCalls: Array<Record<string, unknown>> = [];
-  const streamNotes: Array<{ role: string; text: string; actionLabel?: string; onAction?: () => void }> = [];
+  const streamNotes: Array<{ role: string; text: string; subtext?: string; actionLabel?: string; onAction?: () => void }> = [];
+  let mountedDigestHex = PILOT_ARTIFACT_DIGEST;
   const toasts: string[] = [];
   const composerSubmitSpy = vi.fn(async () => {});
   const openAiSettingsSpy = vi.fn(async () => {});
@@ -851,8 +853,8 @@ function createWelcomeHarness(opts?: {
           isPrebuiltSample: false,
           baseUrl: "http://127.0.0.1:41234",
           origin: "http://127.0.0.1:41234",
-          artifactDigestHex: PILOT_ARTIFACT_DIGEST,
-          artifactDigestLabel: "aaaaaaaa",
+          artifactDigestHex: mountedDigestHex,
+          artifactDigestLabel: mountedDigestHex.slice(0, 8),
           bridgeNonce: "nonce",
           frameAncestorsOrigin: "pressmake://workbench",
           seed: 42,
@@ -884,10 +886,11 @@ function createWelcomeHarness(opts?: {
       showWorkspaceRecoveryBackup: vi.fn(),
       renderStream: vi.fn(),
       refreshChatHistory: vi.fn(async () => {}),
-      addNote: vi.fn((role: string, text: string, extra?: { actionLabel?: string; onAction?: () => void }) => {
+      addNote: vi.fn((role: string, text: string, extra?: { subtext?: string; actionLabel?: string; onAction?: () => void }) => {
         streamNotes.push({
           role,
           text,
+          ...(extra?.subtext ? { subtext: extra.subtext } : {}),
           ...(extra?.actionLabel ? { actionLabel: extra.actionLabel } : {}),
           ...(extra?.onAction ? { onAction: extra.onAction } : {}),
         });
@@ -940,6 +943,7 @@ function createWelcomeHarness(opts?: {
       welcomeStyle = next;
     },
     setBridgeMode: (next: string) => { bridgeMode = next; },
+    setMountedDigestHex: (next: string) => { mountedDigestHex = next; },
     getComposerStyle: () => composerStyle,
     setActiveSnapshot: (snap: StudioProjectSnapshot | null) => {
       activeSnapshot = snap;
@@ -2496,5 +2500,196 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(hOffline.dom.composerInput.value).toBe("做一款海边卡丁车漂移");
     expect(hOffline.setComposerPromptStyleSpy).toHaveBeenCalledWith("atmospheric-twilight-noir");
     expect(hOffline.composerSubmitSpy).toHaveBeenCalledTimes(0);
+  });
+});
+
+describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channel", () => {
+  beforeAll(async () => {
+    await ensureRealFastPlannerLoaded();
+  });
+
+  beforeEach(() => {
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new FakeNode(tag),
+      createTextNode: (text: string) => {
+        const n = new FakeNode("#text");
+        n.textContent = text;
+        return n;
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("routes bilingual Harbor Post positive prompts offline (both disconnected and AI-connected) with 0 enhancePrompt calls and Harbor-specific ready hint", async () => {
+    const cases = [
+      {
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        expectedInitialPrompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        expectedTitle: "港湾送信",
+        aiReady: false,
+        style: null,
+      },
+      {
+        prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock",
+        expectedInitialPrompt: "make a game where you steer a boat through buoys and deliver a letter to the dock",
+        expectedTitle: "Harbor Post",
+        aiReady: false,
+        style: null,
+      },
+      {
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        expectedInitialPrompt: "做个开小艇穿过浮标把信送到码头的游戏；画风：明快卡通。",
+        expectedTitle: "港湾送信",
+        aiReady: true,
+        style: "kinetic-arcade-coastal" as ArtRecipeFamilyId,
+      },
+    ];
+
+    for (const tc of cases) {
+      const h = createWelcomeHarness({ aiReady: tc.aiReady, initialStyle: tc.style });
+      h.dom.inpWelcomeHeroIdea.value = tc.prompt;
+      await h.submitWelcome();
+
+      expect(h.planCalls).toHaveLength(1);
+      expect(h.enhanceCalls).toHaveLength(0);
+      expect(h.composerSubmitSpy).toHaveBeenCalledTimes(0);
+      expect(h.createdRequests).toHaveLength(1);
+      expect(h.createdRequests[0]).toEqual({
+        name: tc.expectedTitle,
+        engineId: "three-3d",
+        skeletonId: "harbor-post-pilot",
+        initialPrompt: tc.expectedInitialPrompt,
+        autoBootstrapV1: false,
+      });
+      expect(h.ensureV1Calls).toHaveLength(1);
+      expect(h.mountCalls).toHaveLength(1);
+      expect(h.mountCalls[0]).toMatchObject({ revision: 1 });
+      const readyNote = h.streamNotes.find((n) => n.text.includes("舞台已就绪"));
+      expect(readyNote).toBeDefined();
+      expect(readyNote?.subtext).toContain("小艇");
+      expect(readyNote?.subtext).toContain("镜头");
+    }
+  });
+
+  it("rejects Harbor negative prompts, cross-genre mashups, incompatible styles, and template remixes on Welcome", async () => {
+    const negatives = [
+      "做个不要浮标的开小艇把信送到码头的游戏",
+      "做个开小艇穿过浮标把信送到码头的游戏，还要 5 个关卡和多人联机",
+      "做个开小艇穿过浮标把信送到码头顺便旋转齿轮打开机关盒的游戏",
+      "做个开小艇穿过浮标把信送到码头的游戏；画风：温暖粘土。",
+      "做个 2D 开小艇穿过浮标把信送到码头的游戏",
+      "make a game without buoys where you steer a boat and deliver a letter to the dock",
+    ];
+    for (const prompt of negatives) {
+      const h = createWelcomeHarness({ aiReady: false });
+      h.dom.inpWelcomeHeroIdea.value = prompt;
+      await h.submitWelcome();
+      expect(h.createdRequests).toHaveLength(1);
+      expect(h.createdRequests[0]!.skeletonId).not.toBe("harbor-post-pilot");
+      expect(h.createdRequests[0]!.skeletonId).not.toBe("clockwork-puzzle-pilot");
+      expect(h.ensureV1Calls).toHaveLength(0);
+      expect(h.dom.composerInput.value).toBe(prompt);
+    }
+
+    // Connected user with Harbor prompt + incompatible picker style falls through to enhancePrompt
+    const wrongStyle = createWelcomeHarness({ aiReady: true, initialStyle: "tactile-clockwork-diorama" });
+    wrongStyle.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏";
+    await wrongStyle.submitWelcome();
+    expect(wrongStyle.enhanceCalls).toHaveLength(1);
+    expect(wrongStyle.createdRequests[0]!.skeletonId).toBe("blank");
+
+    // Explicit reedlight-post template remix keeps template path and skips fast planner
+    const remix = createWelcomeHarness({ aiReady: false });
+    remix.dom.inpWelcomeHeroIdea.value = "改编 reedlight-post 模板，开小艇穿过浮标把信送到码头";
+    await remix.submitWelcome();
+    expect(remix.planCalls).toHaveLength(0);
+    expect(remix.createdRequests[0]!.skeletonId).toBe("reedlight-post");
+  });
+
+  it("displays bilingual Harbor example placeholder ONLY when welcome input is empty and no R5-A recovery draft exists", () => {
+    // 1. Clean ZH Welcome -> Harbor ZH example placeholder
+    const hZh = makeR5AHarness({ aiReady: false, locale: "zh-CN" });
+    expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toContain("做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头");
+    hZh.setLocale("en-US");
+    expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toContain("Make a 3D harbor mail delivery game");
+
+    // 2. When R5-A recovery draft exists on boot -> NEVER overwrite placeholder (draft takes precedence!)
+    const storageWithDraft = createMemoryStorage();
+    const now = Date.now();
+    writeWelcomeOriginalDraft(
+      {
+        schemaVersion: 1,
+        rawPrompt: "做一个星港货运无人机解谜游戏",
+        decoratedPrompt: "做一个星港货运无人机解谜游戏",
+        style: null,
+        stage: "creating",
+        createdAtMs: now - 10_000,
+        updatedAtMs: now - 5_000,
+        expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+        preparationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        engineId: "three-3d",
+        projectName: "星港货运无人机",
+      },
+      storageWithDraft,
+    );
+    const hDraft = makeR5AHarness({ aiReady: true, locale: "zh-CN", storage: storageWithDraft });
+    expect(hDraft.dom.inpWelcomeHeroIdea.placeholder).toBe("");
+    // Dismissing the draft restores the Harbor example placeholder
+    hDraft.clickRecoveryAction("dismiss");
+    expect(hDraft.dom.inpWelcomeHeroIdea.placeholder).toContain("做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头");
+  });
+
+  it("distinguishes Harbor unsealed v1 retry from post-seal digest mismatch mount retry without creating a second project", async () => {
+    // 1. Unsealed v1 failure -> offers "重试构建 v1" and seals inside the SAME project
+    let bootstrapAttempt = 0;
+    const hUnsealed = createWelcomeHarness({
+      aiReady: false,
+      ensureV1Impl: async () => {
+        bootstrapAttempt += 1;
+        if (bootstrapAttempt === 1) {
+          return { committed: false, errorMessage: "simulated harbor v1 failure" } as unknown as TurnExecutionResult;
+        }
+        return {
+          committed: true,
+          revision: { revision: 1, artifactDigestHex: PILOT_ARTIFACT_DIGEST },
+        } as TurnExecutionResult;
+      },
+    });
+    hUnsealed.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏";
+    await hUnsealed.submitWelcome();
+    expect(hUnsealed.createdRequests).toHaveLength(1);
+    expect(hUnsealed.ensureV1Calls).toHaveLength(1);
+    expect(hUnsealed.mountCalls).toHaveLength(0);
+    const retryV1 = hUnsealed.streamNotes.find((n) => n.actionLabel === "重试构建 v1");
+    expect(retryV1?.onAction).toBeTypeOf("function");
+
+    retryV1!.onAction!();
+    await vi.waitFor(() => expect(hUnsealed.mountCalls).toHaveLength(1));
+    expect(hUnsealed.createdRequests).toHaveLength(1);
+    expect(hUnsealed.ensureV1Calls).toHaveLength(2);
+    expect(hUnsealed.streamNotes.some((n) => n.text.includes("舞台已就绪") && n.subtext?.includes("小艇"))).toBe(true);
+
+    // 2. Sealed v1 + Stage/Ledger digest mismatch -> offers "重新挂载舞台" and NEVER rebuilds v1!
+    const hDigest = createWelcomeHarness({ aiReady: false });
+    hDigest.setMountedDigestHex("b".repeat(64));
+    hDigest.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏";
+    await hDigest.submitWelcome();
+    expect(hDigest.createdRequests).toHaveLength(1);
+    expect(hDigest.ensureV1Calls).toHaveLength(1);
+    expect(hDigest.mountCalls).toHaveLength(1);
+    expect(hDigest.streamNotes.some((n) => n.text.includes("舞台已就绪"))).toBe(false);
+    const retryMount = hDigest.streamNotes.find((n) => n.actionLabel === "重新挂载舞台");
+    expect(retryMount?.onAction).toBeTypeOf("function");
+
+    // Once digest matches ledger (even uppercase vs lowercase normalization), retry mount succeeds without re-running ensureV1Bootstrapped
+    hDigest.setMountedDigestHex(PILOT_ARTIFACT_DIGEST.toUpperCase());
+    retryMount!.onAction!();
+    await vi.waitFor(() => expect(hDigest.streamNotes.some((n) => n.text.includes("舞台已就绪"))).toBe(true));
+    expect(hDigest.createdRequests).toHaveLength(1);
+    expect(hDigest.ensureV1Calls).toHaveLength(1);
+    expect(hDigest.mountCalls).toHaveLength(2);
   });
 });

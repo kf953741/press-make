@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "id": "harbor-post-coastal",
+  "family": "kinetic-arcade-coastal",
+  "displayName": "明快港湾海滨 (Kinetic Arcade Coastal · Harbor)",
+  "lookSpec": {
+    "schemaVersion": 1,
+    "presetId": "stylized-cel",
+    "iblPreset": "golden-coast",
+    "worldTheme": "coastal",
+    "lighting": "daylight",
+    "setting": "open-water",
+    "postProcess": {
+      "bloom": false,
+      "grade": "warm-anime"
+    },
+    "outlines": "hero-and-landmarks",
+    "wetReflections": "ibl-only",
+    "directorBrief": "Harbor Post Coastal variant of Kinetic Arcade Coastal: bounded reactive coastal water, sunlit harbor lighthouse & timber docks, vermilion mail boat, amber buoy gates, zero external assets."
+  },
+  "palette": {
+    "primary": "#2563eb",
+    "secondary": "#e0533c",
+    "accent": "#f59e0b",
+    "surfaceBase": "#f4efe6",
+    "shadowTint": "#31496e",
+    "highlightWarmth": "#fff4d6",
+    "skyZenith": "#4c9be8",
+    "skyHorizon": "#d6edf8",
+    "fogColor": "#cbe6f6",
+    "hudInk": "#111827",
+    "hudSurface": "#f8fafc"
+  },
+  "materialRules": {
+    "shadingModel": "stylized-cel",
+    "baseRoughnessRange": [0.35, 0.72],
+    "baseMetalnessRange": [0.05, 0.25],
+    "outlines": "hero-and-landmarks",
+    "wetReflections": "ibl-only",
+    "textureScale": 1,
+    "surfaceSignature": "Sunlit coastal painted timber & lacquer hull contrasted cleanly against turquoise-to-sapphire reactive water."
+  },
+  "lightingRig": {
+    "lighting": "daylight",
+    "iblPreset": "golden-coast",
+    "sunDirection": [0.48, 0.65, -0.58],
+    "sunColor": "#fff4d6",
+    "sunIntensity": 2.5,
+    "hemiSkyColor": "#d9eeff",
+    "hemiGroundColor": "#426a7d",
+    "hemiIntensity": 0.96,
+    "shadowTint": "#31496e",
+    "fogColor": "#cbe6f6",
+    "fogDensity": 0.0042,
+    "fogWarmColor": "#dceff9",
+    "fogCoolColor": "#8ec3e6",
+    "iblIntensity": 0.95,
+    "exposure": 1,
+    "bloom": false,
+    "useSkyDome": true
+  },
+  "cameraComposition": {
+    "opening": {
+      "shotRole": "opening",
+      "fov": 50,
+      "distance": 11,
+      "height": 4.8,
+      "pitchDeg": 22,
+      "yawOffsetDeg": 24,
+      "portraitPullback": 2.6,
+      "compositionRule": "Sunlit coastal harbor establishing vista framing the moored mail launch at the origin pier with twin buoy gates and lighthouse ahead."
+    },
+    "coreAction": {
+      "shotRole": "core_action",
+      "fov": 54,
+      "distance": 9.5,
+      "height": 4.4,
+      "pitchDeg": 23,
+      "yawOffsetDeg": 0,
+      "portraitPullback": 2.6,
+      "compositionRule": "Responsive coastal chase framing keeping the mail launch, next buoy gate, and breakwater channel legible above bottom driving controls."
+    },
+    "climax": {
+      "shotRole": "climax",
+      "fov": 48,
+      "distance": 8.2,
+      "height": 3.6,
+      "pitchDeg": 18,
+      "yawOffsetDeg": -22,
+      "portraitPullback": 2,
+      "compositionRule": "Warm coastal post-dock arrival shot framing the moored launch beside the glowing harbor post lantern."
+    }
+  },
+  "hudTypography": {
+    "displayFont": "'Space Grotesk', 'PingFang SC', sans-serif",
+    "bodyFont": "'Inter', 'PingFang SC', sans-serif",
+    "numericFont": "'JetBrains Mono', monospace",
+    "frameStyle": "arcade-bezel",
+    "cornerRadiusPx": 10,
+    "highContrastMinRatio": 7.5
+  },
+  "shapeLanguage": {
+    "silhouetteStyle": "Chunky coastal mail launch, striped conical channel buoys, stone lighthouse cape, and timber post piers",
+    "bevelProfile": "sculpted-wedge",
+    "proportionScale": "heroic-stylized",
+    "detailDensity": "balanced",
+    "primaryMotifs": ["coastal-mail-launch", "buoy-gates", "lighthouse-cape", "timber-post-pier"]
+  },
+  "motionAndAudioCues": {
+    "primaryImpulseCurve": "snappy-arcade",
+    "secondaryMotionLagSec": 0.1,
+    "audioPalette": "Crisp harbor launch chime, upbeat buoy bell pass, damped wooden fender thump, warm dock delivery chord",
+    "impactSoundSignature": "Damped timber fender knock with quick water splash recovery",
+    "ambientBed": "Calm sunlit coastal cove air"
+  },
+  "assetFamilyConstraints": {
+    "scaleUnitMeters": 1,
+    "maxForegroundBoxRatio": 0.25,
+    "allowedAssetRoles": ["hero-boat", "buoy-gate", "harbor-dock", "lighthouse-landmark", "reactive-water"],
+    "heroSilhouetteRatioRange": [0.16, 0.36],
+    "recommendedArtKit": ["hdri/golden-coast.hdr"],
+    "forbiddenArtKits": ["models/city_kit.glb", "models/hero_coupe.glb"],
+    "materialCohesionRule": "Keep the vermilion mail launch, golden buoy gates, and warm timber post dock clearly separated from turquoise coastal water."
+  }
+}

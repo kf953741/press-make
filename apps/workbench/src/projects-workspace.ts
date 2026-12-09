@@ -1,4 +1,15 @@
-import { STUDIO_ENGINE_CATALOG, meetsGodotMinimumVersion, minimumGodotVersionForTemplate, resolvePromptStart, type ArtRecipeFamilyId } from "@pressmake/protocol";
+import {
+  LOCAL_HARBOR_POST_SKELETON_ID,
+  LOCAL_PLAYABLE_PILOTS,
+  STUDIO_ENGINE_CATALOG,
+  findLocalPlayablePilot,
+  isLocalPlayablePilotSkeleton,
+  meetsGodotMinimumVersion,
+  minimumGodotVersionForTemplate,
+  parseLocalPlayablePlanMetadata,
+  resolvePromptStart,
+  type ArtRecipeFamilyId,
+} from "@pressmake/protocol";
 import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
@@ -64,11 +75,10 @@ type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
   | "stage" | "state" | "stream" | "tuning" | "turns"
 > & Partial<Pick<WorkbenchAppContext, "creatorSession" | "liveGrowth">>;
 
-const LOCAL_PLAYABLE_PILOT_SKELETON_ID = "clockwork-puzzle-pilot";
 const FAST_PLAN_MAX_PROMPT_CHARS = 4000;
 
 export function isLocalPlayablePilotProject(snap: StudioProjectSnapshot | null): boolean {
-  return Boolean(snap && snap.project.skeletonId === LOCAL_PLAYABLE_PILOT_SKELETON_ID);
+  return Boolean(snap && isLocalPlayablePilotSkeleton(snap.project.skeletonId));
 }
 
 export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
@@ -209,12 +219,23 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
+  function syncWelcomeHeroIdeaPlaceholder(): void {
+    const input = dom.inpWelcomeHeroIdea;
+    if (!input || input.value.trim() || welcomeOriginal.getDraft()) return;
+    const harborPilot = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
+    const locale = context.settings?.getLocale?.() ?? "zh-CN";
+    input.placeholder = /^en/i.test(locale)
+      ? `Try: "${harborPilot.welcomeExampleEn}"`
+      : `例如「${harborPilot.welcomeExampleZh}」`;
+  }
+
   function handleWelcomeRecoveryAction(
     action: WelcomeOriginalRecoveryAction,
     draft: WelcomeOriginalDraftRecord,
   ): void {
     if (action === "dismiss") {
       welcomeOriginal.dismissDraft();
+      syncWelcomeHeroIdeaPlaceholder();
       return;
     }
     if (
@@ -1844,12 +1865,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       if (!canPublish() || !isPilot) return;
       if (!mounted || mounted !== stage.getCurrentPreview() || mounted.projectSessionId !== sessionId ||
           mounted.revision !== revision || mounted.isPrebuiltSample || mounted.isDraft ||
-          mounted.artifactDigestHex !== sealedRevision?.artifactDigestHex || stage.getBridgeMode() !== "connected") {
+          !sealedRevision?.artifactDigestHex ||
+          mounted.artifactDigestHex.toLowerCase() !== sealedRevision.artifactDigestHex.toLowerCase() ||
+          stage.getBridgeMode() !== "connected") {
         throw new Error("舞台尚未就绪");
       }
       if (announcePilotReady) {
+        const pilot = findLocalPlayablePilot(snap.project.skeletonId);
         context.stream.addNote("agent", `已锁定首个可回退版本 v${revision}（双视口试玩验收全部通过），舞台已就绪。`, {
-          subtext: "点击开始即可试玩。也可以点选齿轮来改颜色和大小，或调整镜头。",
+          subtext: pilot?.readyHintZh ?? "点击开始即可试玩。",
         });
       }
     } catch (err) {
@@ -2052,9 +2076,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
 
-    context.stream.addNote("agent", `正在构建首版机关解谜「${current.project.name}」（v1）…`, {
-      subtext: "桌面与竖屏试玩验收通过后，舞台会自动加载。",
-    });
+    const pilot = findLocalPlayablePilot(current.project.skeletonId);
+    context.stream.addNote(
+      "agent",
+      `正在构建首版${pilot?.bootstrappingLabelZh ?? "本地可玩"}「${current.project.name}」（v1）…`,
+      {
+        subtext: "桌面与竖屏试玩验收通过后，舞台会自动加载。",
+      },
+    );
     await runBackgroundV1Bootstrap(current);
   }
 
@@ -2631,11 +2660,8 @@ ${reason}`, 5400);
             prompt: idea, ...(style ? { preferredArtRecipeFamily: style } : {}),
           }).catch(() => undefined);
           if (!canContinue()) return;
-          const candidate = plan?.localPlayable;
-          if (candidate?.eligible === true && candidate.engineId === "three-3d" &&
-              candidate.skeletonId === LOCAL_PLAYABLE_PILOT_SKELETON_ID &&
-              (candidate.presetId === "puzzle-box" || candidate.presetId === "brass-clock") &&
-              candidate.artRecipeFamily === "tactile-clockwork-diorama" && candidate.title?.trim()) {
+          const candidate = parseLocalPlayablePlanMetadata(plan?.localPlayable);
+          if (candidate) {
             localPlayable = candidate;
           }
         }
@@ -2832,7 +2858,11 @@ ${reason}`, 5400);
         }
       });
     }
-    dom.selStudioLocale?.addEventListener?.("change", () => welcomeOriginal.render());
+    syncWelcomeHeroIdeaPlaceholder();
+    dom.selStudioLocale?.addEventListener?.("change", () => {
+      welcomeOriginal.render();
+      syncWelcomeHeroIdeaPlaceholder();
+    });
     let welcomeImeComposing = false;
     let welcomeImeEnter = false;
     dom.inpWelcomeHeroIdea?.addEventListener("compositionstart", () => {
@@ -2894,6 +2924,7 @@ ${reason}`, 5400);
       dom.welcomeOverlay.scrollTop = 0;
       renderWelcomeRemixGalleryView();
       welcomeOriginal.refreshRecoveryView();
+      syncWelcomeHeroIdeaPlaceholder();
       if (!context.settings.isAiReady()) {
         void context.settings.refreshOnboardingCapabilities?.().catch(() => {});
       }
@@ -3077,7 +3108,10 @@ ${reason}`, 5400);
     handleWelcomeOriginalEnhanceDelta: (requestId: string, delta: string, totalChars: number) =>
       welcomeOriginal.handleEnhanceDelta(requestId, delta, totalChars),
     getWelcomeOriginalState: () => welcomeOriginal.getState(),
-    refreshWelcomeOriginalRecovery: () => welcomeOriginal.refreshRecoveryView(),
+    refreshWelcomeOriginalRecovery: () => {
+      welcomeOriginal.refreshRecoveryView();
+      syncWelcomeHeroIdeaPlaceholder();
+    },
     disposeWelcomeOriginal: () => welcomeOriginal.dispose(),
     closeProjectsHub,
     hydrateRailFromCache,

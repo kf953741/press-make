@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "港湾送信",
+  "engineId": "three-3d",
+  "creatorRequest": "做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头",
+  "coreFantasy": "做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头",
+  "coreLoop": "从起始泊位驾驶邮递小艇出航，依次穿过两座高辨识度浮标门，绕过灯塔岬角弯道并减速切弯，最终稳停在目标码头泊位送达信件；错过浮标或擦碰防波堤可安全掉头补过。",
+  "keyChoices": [
+    "绕过灯塔岬角弯道前收油减速切入内弯，避免高速外漂错过二号浮标门或擦碰防波堤",
+    "临近目标码头泊位提前减速稳停，在保证过标完整的前提下争取更高星级与更短航时"
+  ],
+  "lockedRules": [],
+  "visualDirection": {
+    "palette": ["#2563eb", "#e0533c", "#f59e0b", "#38b2c4", "#f8fafc"],
+    "camera": "明快海滨追尾三机位（开场总览 / 航行追尾 / 靠泊特写），竖屏自动拉远并让开底部紧凑驾驶触控区。",
+    "readabilityHierarchy": [
+      "朱红色邮递小艇与船头信袋（最高前景对比度）",
+      "双座带发光顶灯的金色浮标门与灯塔岬角转弯路标",
+      "有界响应式青蓝港湾水面与温暖木质邮局码头"
+    ],
+    "uiSafeZones": "顶部紧凑显示浮标进度、航速与计时，底部保留左右舵/减速/油门单行触控区，中部完整让给港湾航道与小艇。",
+    "referenceAssetHashes": []
+  },
+  "audioDirection": {
+    "mood": "明快港湾启航提示、清脆浮标过门钟声、沉稳木质护舷擦碰与温暖靠泊送达和弦",
+    "eventCues": ["启航推进音效", "浮标过门钟鸣", "护舷擦碰低响", "码头送达和弦"]
+  },
+  "accessibility": {
+    "reducedMotionDefault": false,
+    "reducedFlashDefault": false
+  },
+  "archetypeId": "harbor-delivery-pilot",
+  "signatureMoment": "穿过两座金色浮标门后切弯驶入东侧海湾，小艇在温暖灯笼亮起的目标码头泊位稳稳停靠并响起港湾邮铃和弦。",
+  "experienceProbe": {
+    "action": "按住推进油门离开起始泊位（桌面按住上方向键，手机按住油门按钮）",
+    "expected": "邮递小艇驶离起始泊位、航速提升并触发出航提示音与尾流波纹",
+    "desktop": [{ "type": "key", "code": "ArrowUp", "holdMs": 600 }],
+    "mobile": [{ "type": "multiTap", "points": [{ "target": "throttle" }], "holdMs": 600 }],
+    "metric": { "name": "departedBerth", "equals": true },
+    "settleMs": 140
+  },
+  "regressionProbes": [
+    {
+      "action": "持续推进直航穿过一号浮标门",
+      "expected": "小艇穿过一号浮标门，浮标进度推进至 1/2 并触发过标清脆钟声",
+      "desktop": [
+        {
+          "type": "key",
+          "code": "ArrowUp",
+          "until": { "condition": { "operator": "eq", "metric": "gate1Cleared", "value": true }, "timeoutMs": 4500 }
+        }
+      ],
+      "mobile": [
+        {
+          "type": "multiTap",
+          "points": [{ "target": "throttle" }],
+          "until": { "condition": { "operator": "eq", "metric": "gate1Cleared", "value": true }, "timeoutMs": 4500 }
+        }
+      ],
+      "metric": { "name": "gate1Cleared", "equals": true },
+      "settleMs": 140
+    }
+  ],
+  "productionStage": "vertical-slice"
+}

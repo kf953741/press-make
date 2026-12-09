@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#4c9be8" />
+  <title>港湾送信</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./assets/style.css" />
+</head>
+<body>
+  <main id="game-shell" class="game-shell" data-phase="menu" data-preset="harbor-delivery">
+    <div id="three-root" class="three-root"></div>
+
+    <header class="top-bar">
+      <div class="brand-badge">
+        <span class="brand-glyph" aria-hidden="true">⚓</span>
+        <span id="hud-title">港湾送信</span>
+      </div>
+
+      <div class="dial-readout" id="harbor-readout" hidden>
+        <div class="readout-cell">
+          <small>浮标</small>
+          <strong id="hud-buoys">0/2</strong>
+        </div>
+        <div class="readout-cell">
+          <small>航速</small>
+          <strong id="hud-speed">0.0 kn</strong>
+        </div>
+        <div class="readout-cell">
+          <small>计时</small>
+          <strong id="hud-time">00.0s</strong>
+        </div>
+      </div>
+
+      <div class="utility-actions">
+        <button id="btn-mute" type="button" aria-pressed="false" aria-label="静音切换" title="静音">♪</button>
+        <button id="btn-hud-restart" type="button" aria-label="重新开始" title="重新开始" hidden>↻</button>
+      </div>
+    </header>
+
+    <section id="menu" class="overlay-card menu-card">
+      <p id="menu-eyebrow" class="eyebrow">HARBOR POST / COASTAL DELIVERY</p>
+      <h1 id="menu-title">港湾送信</h1>
+      <p id="menu-subtitle" class="subtitle">开小艇依次穿过 2 座浮标门，切弯减速将信件送到目标码头</p>
+      <div id="menu-rule-summary" class="rule-strip">方向键 / WASD 或底部舵钮驾驶 · 错过浮标可掉头补过</div>
+      <button id="btn-start" type="button" class="primary-btn">
+        <span>启航送信</span>
+        <span aria-hidden="true">→</span>
+      </button>
+    </section>
+
+    <div class="game-feedback">
+      <div id="status-banner" class="status-banner" role="status" hidden>
+        <span id="status-text"></span>
+      </div>
+
+      <div id="control-bar" class="control-bar" hidden>
+        <div class="control-cluster">
+          <button
+            id="btn-left"
+            type="button"
+            class="action-btn steer-btn"
+            data-pm-action="steer-left"
+            aria-label="向左转舵"
+          >
+            <span class="btn-title">◀ 左舵</span>
+            <span class="btn-sub">← / A</span>
+          </button>
+          <button
+            id="btn-right"
+            type="button"
+            class="action-btn steer-btn"
+            data-pm-action="steer-right"
+            aria-label="向右转舵"
+          >
+            <span class="btn-title">右舵 ▶</span>
+            <span class="btn-sub">→ / D</span>
+          </button>
+        </div>
+
+        <div class="control-cluster">
+          <button
+            id="btn-brake"
+            type="button"
+            class="action-btn brake-btn"
+            data-pm-action="brake"
+            aria-label="减速倒船"
+          >
+            <span class="btn-title">减速</span>
+            <span class="btn-sub">↓ / S</span>
+          </button>
+          <button
+            id="btn-throttle"
+            type="button"
+            class="action-btn throttle-btn"
+            data-pm-action="throttle"
+            aria-label="向前推进"
+          >
+            <span class="btn-title">油门 ▲</span>
+            <span class="btn-sub">↑ / W</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <section id="result" class="overlay-card result-card" hidden>
+      <p id="result-eyebrow" class="eyebrow">HARBOR POST / DELIVERED</p>
+      <h2 id="result-title">信件已送达码头</h2>
+      <p id="result-detail" class="subtitle"></p>
+      <button id="btn-restart" type="button" class="primary-btn">
+        <span>再送一趟</span>
+        <span aria-hidden="true">↻</span>
+      </button>
+    </section>
+
+    <p id="unavailable" class="overlay-card" hidden>当前设备无法初始化 WebGL2 3D 舞台，请检查显卡或浏览器设置。</p>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

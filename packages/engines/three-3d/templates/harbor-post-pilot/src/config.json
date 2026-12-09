@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "playtestMode": "generic-interactive",
+  "touchControls": "auto",
+  "specs": [
+    {
+      "key": "boatTopSpeed",
+      "label": "小艇最大航速",
+      "type": "number",
+      "unit": "m/s",
+      "min": 5.5,
+      "max": 12.5,
+      "step": 0.5,
+      "defaultValue": 8.5,
+      "category": "feel"
+    },
+    {
+      "key": "rudderTurnRate",
+      "label": "舵向转向灵敏度",
+      "type": "number",
+      "unit": "rad/s",
+      "min": 1.4,
+      "max": 3.4,
+      "step": 0.1,
+      "defaultValue": 2.2,
+      "category": "feel"
+    },
+    {
+      "key": "chaseDistance",
+      "label": "追尾镜头距离",
+      "type": "number",
+      "unit": "m",
+      "min": 6,
+      "max": 20,
+      "step": 0.5,
+      "defaultValue": 9.5,
+      "category": "camera"
+    },
+    {
+      "key": "waterWaveStrength",
+      "label": "港湾波纹强度",
+      "type": "number",
+      "unit": "x",
+      "min": 0,
+      "max": 1.5,
+      "step": 0.05,
+      "defaultValue": 0.85,
+      "category": "presentation"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱船体摇晃与镜头动效",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "boatTopSpeed": 8.5,
+    "rudderTurnRate": 2.2,
+    "chaseDistance": 9.5,
+    "waterWaveStrength": 0.85,
+    "reducedMotion": false
+  }
+}

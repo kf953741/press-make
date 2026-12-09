@@ -13,6 +13,8 @@ import net from "node:net";
 export type OsFileCacheState = "cold" | "warm" | "mixed" | "unknown";
 
 export type ClockworkJourneyPresetId = "puzzle-box" | "brass-clock";
+export type HarborJourneyPresetId = "harbor-delivery";
+export type NoviceJourneyPresetId = ClockworkJourneyPresetId | HarborJourneyPresetId;
 
 export interface RenderBackendInfo {
   readonly backend: string;
@@ -71,7 +73,7 @@ export interface StartupSampleRecord {
 
 export interface CreateFlowSampleRecord {
   readonly sampleIndex: number;
-  readonly presetId: ClockworkJourneyPresetId;
+  readonly presetId: NoviceJourneyPresetId;
   readonly prompt: string;
   readonly ok: boolean;
   readonly submitToPlanningMs: number | null;
@@ -96,7 +98,7 @@ export interface WarmEditSampleRecord {
 }
 
 export interface PointEditCheckResult {
-  readonly kind: "color" | "scale" | "camera_zoom";
+  readonly kind: "color" | "scale" | "camera_zoom" | "camera_distance";
   readonly prompt: string;
   readonly targetEntityId: string;
   readonly expectedValue: string | number;
@@ -132,7 +134,8 @@ export interface ReopenVerificationResult {
 }
 
 export interface JourneyPresetVerification {
-  readonly presetId: ClockworkJourneyPresetId;
+  readonly presetId: NoviceJourneyPresetId;
+  readonly skeletonId?: string;
   readonly prompt: string;
   readonly projectId: string;
   readonly projectSessionId: string;
@@ -147,6 +150,8 @@ export interface JourneyPresetVerification {
   readonly dualViewportMandatoryGatesPassed: boolean;
   readonly playStartVerified: boolean;
   readonly gearInputChangedState: boolean;
+  readonly buoysPassedVerified?: boolean;
+  readonly deliveryVerified?: boolean;
   readonly pointEdits: readonly PointEditCheckResult[];
   readonly undoVerified: boolean;
   readonly redoVerified: boolean;
@@ -204,6 +209,42 @@ export interface BaselineRegressionCheck {
   readonly deltaMs: number | null;
   readonly allowedMaxP95Ms: number;
   readonly passed: boolean;
+}
+
+export interface HarborRelativeComparisonCheck {
+  readonly metric: "harbor_first_frame_vs_clockwork_p95";
+  readonly rendering: "hardware" | "software";
+  readonly clockworkBaselineP95Ms: number;
+  readonly harborP95Ms: number | null;
+  readonly allowedMaxP95Ms: number;
+  readonly passed: boolean;
+}
+
+export interface HarborJourneyBucket {
+  readonly createFlow: {
+    readonly requestedSamples: number;
+    readonly succeededSamples: number;
+    readonly failedSamples: number;
+    readonly all: CreateFlowDistributions;
+    readonly hardware: CreateFlowDistributions;
+    readonly software: CreateFlowDistributions;
+    readonly softwareSampleCount: number;
+    readonly unclassifiedSampleCount: number;
+  };
+  readonly warmPointEdits: {
+    readonly requestedSamples: number;
+    readonly succeededSamples: number;
+    readonly failedSamples: number;
+    readonly submitToHostAck: MetricDistribution;
+    readonly hardware: MetricDistribution;
+    readonly software: MetricDistribution;
+    readonly softwareSampleCount: number;
+    readonly unclassifiedSampleCount: number;
+  };
+  readonly journeyVerification: JourneyPresetVerification | null;
+  readonly journeyError?: string;
+  readonly zeroCallAudit: ZeroCallAuditSummary;
+  readonly relativeFirstFrameComparison: readonly HarborRelativeComparisonCheck[];
 }
 
 export interface NoviceJourneyGateVerdict {
@@ -271,6 +312,7 @@ export interface NoviceJourneyBenchmarkReport {
   readonly outboundAudit: OutboundAuditSummary;
   readonly zeroCallAudit: ZeroCallAuditSummary;
   readonly baselineComparison: readonly BaselineRegressionCheck[];
+  readonly harbor?: HarborJourneyBucket;
   readonly thresholds: NoviceJourneyThresholds;
   readonly gates: readonly NoviceJourneyGateVerdict[];
   readonly ok: boolean;
@@ -291,6 +333,12 @@ export interface BuildNoviceJourneyReportInput {
   readonly baselineReport?: Pick<NoviceJourneyBenchmarkReport, "startup" | "createFlow"> | null;
   readonly thresholds?: Partial<NoviceJourneyThresholds>;
   readonly enforcePerformanceThresholds?: boolean;
+  readonly includeHarbor?: boolean;
+  readonly harborCreateSamples?: readonly CreateFlowSampleRecord[];
+  readonly harborWarmEditSamples?: readonly WarmEditSampleRecord[];
+  readonly harborJourneyVerification?: JourneyPresetVerification | null;
+  readonly harborJourneyError?: string;
+  readonly harborZeroCallAudit?: Omit<ZeroCallAuditSummary, "passed"> | null;
 }
 
 const SOFTWARE_RENDERER_RE =
@@ -654,10 +702,29 @@ export function buildNoviceJourneyReport(
   const warmHardware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
   const warmSoftware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
 
+  const includeHarbor = Boolean(
+    input.includeHarbor ||
+      (input.harborCreateSamples && input.harborCreateSamples.length > 0) ||
+      (input.harborWarmEditSamples && input.harborWarmEditSamples.length > 0) ||
+      input.harborJourneyVerification ||
+      input.harborJourneyError,
+  );
+  const rawHarborCreate = input.harborCreateSamples ?? [];
+  const rawHarborWarm = input.harborWarmEditSamples ?? [];
+  const harborCreateOk = rawHarborCreate.filter(validCreate);
+  const harborCreateFailed = rawHarborCreate.filter((s) => !validCreate(s));
+  const harborCreateHardware = harborCreateOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
+  const harborCreateSoftware = harborCreateOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
+  const harborWarmOk = rawHarborWarm.filter(validWarmEdit);
+  const harborWarmFailed = rawHarborWarm.filter((s) => !validWarmEdit(s));
+  const harborWarmHardware = harborWarmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
+  const harborWarmSoftware = harborWarmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
+
   const allOutboundAttempts: OutboundRequestAttempt[] = [
     ...input.outboundAttempts,
     ...input.startupSamples.flatMap((s) => s.outboundAttempts ?? []),
     ...input.createSamples.flatMap((s) => s.outboundAttempts ?? []),
+    ...rawHarborCreate.flatMap((s) => s.outboundAttempts ?? []),
   ];
   const outboundAudit = summarizeOutboundAudit(allOutboundAttempts);
   const zeroCallAudit = summarizeZeroCallAudit(input.zeroCallAudit);
@@ -678,7 +745,9 @@ export function buildNoviceJourneyReport(
     input.renderBackend.softwareRendering ||
     startupSoftware.length > 0 ||
     createSoftware.length > 0 ||
-    warmSoftware.length > 0;
+    warmSoftware.length > 0 ||
+    harborCreateSoftware.length > 0 ||
+    harborWarmSoftware.length > 0;
 
   const failureDetails: string[] = [
     ...startupFailed.map((s) => `startup#${s.sampleIndex}: ${s.error ?? "invalid or missing timing"}`),
@@ -822,7 +891,167 @@ export function buildNoviceJourneyReport(
     });
   }
 
-  // 8. Software rendering advisory flag
+  // 8. Opt-in Harbor Post bucket & gates (completely omitted when --novice-harbor is not active)
+  let harborBucket: HarborJourneyBucket | undefined;
+  if (includeHarbor) {
+    const harborCreateAllDist = summarizeCreateFlowDistributions(harborCreateOk);
+    const harborCreateHwDist = summarizeCreateFlowDistributions(harborCreateHardware);
+    const harborCreateSwDist = summarizeCreateFlowDistributions(harborCreateSoftware);
+    const harborWarmDist = summarizeLatencies(harborWarmOk.map((s) => s.submitToHostAckMs!));
+    const harborWarmHwDist = summarizeLatencies(harborWarmHardware.map((s) => s.submitToHostAckMs!));
+    const harborWarmSwDist = summarizeLatencies(harborWarmSoftware.map((s) => s.submitToHostAckMs!));
+    const harborZeroAudit = summarizeZeroCallAudit(
+      input.harborZeroCallAudit ??
+        input.harborJourneyVerification?.zeroCallAudit ?? {
+          builds: null,
+          agentCalls: null,
+          remoteMediaCalls: null,
+          modelCalls: null,
+        },
+    );
+
+    const relativeFirstFrameComparison: HarborRelativeComparisonCheck[] = [];
+    for (const rendering of ["hardware", "software"] as const) {
+      const clockworkRef =
+        (rendering === "hardware"
+          ? createHwDist.submitToFirstFrame.p95Ms
+          : createSwDist.submitToFirstFrame.p95Ms) ??
+        baseline?.createFlow?.[rendering]?.submitToFirstFrame.p95Ms ??
+        null;
+      const harborP95 =
+        rendering === "hardware"
+          ? harborCreateHwDist.submitToFirstFrame.p95Ms
+          : harborCreateSwDist.submitToFirstFrame.p95Ms;
+      if (isLatency(clockworkRef) && harborP95 !== null) {
+        const allowedMaxP95Ms = roundMs(clockworkRef * 1.25 + 1000);
+        relativeFirstFrameComparison.push({
+          metric: "harbor_first_frame_vs_clockwork_p95",
+          rendering,
+          clockworkBaselineP95Ms: roundMs(clockworkRef),
+          harborP95Ms: roundMs(harborP95),
+          allowedMaxP95Ms,
+          passed: roundMs(harborP95) <= allowedMaxP95Ms,
+        });
+      }
+    }
+
+    const harborVerification = input.harborJourneyVerification ?? null;
+    const harborJourneyPassed = Boolean(
+      !input.harborJourneyError &&
+        harborVerification &&
+        harborVerification.presetId === "harbor-delivery" &&
+        harborVerification.passed &&
+        harborVerification.reopenVerification?.relaunchedProcess,
+    );
+    gates.push({
+      id: "e2e_harbor_preset",
+      label: "E2E Harbor Post Journey (harbor-delivery + reopen)",
+      status: harborJourneyPassed ? "pass" : "fail",
+      actual: harborVerification ? `${harborVerification.passed ? "1" : "0"}/1 passed (harbor-delivery)` : "0/1 (missing)",
+      threshold: "harbor-delivery journey + reopen passed",
+      detail: harborJourneyPassed
+        ? "Welcome -> sealed v1 -> boat launch/buoys/delivery -> hull color & camera chaseDistance edits -> undo/redo -> restart -> quit/reopen verified"
+        : input.harborJourneyError || harborVerification?.failures.join("; ") || "Missing harbor-delivery journey verification",
+    });
+
+    const harborFailedCount = harborCreateFailed.length + harborWarmFailed.length;
+    gates.push({
+      id: "harbor_zero_failed_samples",
+      label: "Harbor Failed Benchmark Samples",
+      status: harborFailedCount === 0 ? "pass" : "fail",
+      actual: String(harborFailedCount),
+      threshold: "0",
+      detail:
+        harborFailedCount === 0
+          ? "All harbor benchmark samples succeeded"
+          : [
+              ...harborCreateFailed.map((s) => `harbor-create#${s.sampleIndex}: ${s.error ?? "invalid"}`),
+              ...harborWarmFailed.map((s) => `harbor-warmEdit#${s.sampleIndex}: ${s.error ?? "invalid"}`),
+            ].join("; "),
+    });
+
+    gates.push({
+      id: "harbor_zero_local_edit_side_calls",
+      label: "Harbor Zero Builds / Agent / Remote Media / Model Calls During Point-Edits",
+      status: harborZeroAudit.passed ? "pass" : "fail",
+      actual: `builds=${harborZeroAudit.builds}, agent=${harborZeroAudit.agentCalls}, media=${harborZeroAudit.remoteMediaCalls}, model=${harborZeroAudit.modelCalls}`,
+      threshold: "0 / 0 / 0 / 0",
+      detail: harborZeroAudit.passed
+        ? "Strictly zero builds, coding agent turns, remote media fetches, or LLM calls during harbor point-edits"
+        : "Missing, invalid, or non-zero harbor local edit call counts",
+    });
+
+    const harborPlanP95 = harborCreateAllDist.submitToPlanning.p95Ms;
+    const harborPlanPassed = harborPlanP95 !== null && harborPlanP95 <= thresholds.planningP95MaxMs;
+    gates.push({
+      id: "harbor_planning_p95",
+      label: "Harbor Submit -> Planning Complete p95",
+      status: harborPlanPassed ? "pass" : enforcePerf ? "fail" : "warn",
+      actual: harborPlanP95 !== null ? `${harborPlanP95} ms (n=${harborCreateAllDist.submitToPlanning.count})` : "n/a",
+      threshold: `<= ${thresholds.planningP95MaxMs} ms`,
+      detail:
+        harborPlanP95 !== null
+          ? `p50=${harborCreateAllDist.submitToPlanning.p50Ms} ms, p95=${harborPlanP95} ms`
+          : "No harbor create flow planning samples recorded",
+    });
+
+    const harborWarmP95 = harborWarmDist.p95Ms;
+    const harborWarmCountOk = harborWarmDist.count >= thresholds.minWarmEditSamples;
+    const harborWarmLatencyOk = harborWarmP95 !== null && harborWarmP95 <= thresholds.warmEditP95MaxMs;
+    gates.push({
+      id: "harbor_warm_point_edit_ack_p95",
+      label: `Harbor Warm 2nd-Sentence Point-to-Edit -> Host ACK p95 (>= ${thresholds.minWarmEditSamples} runs)`,
+      status: harborWarmCountOk && harborWarmLatencyOk ? "pass" : !harborWarmCountOk || enforcePerf ? "fail" : "warn",
+      actual: harborWarmP95 !== null ? `${harborWarmP95} ms (n=${harborWarmDist.count})` : `n/a (n=${harborWarmDist.count})`,
+      threshold: `n >= ${thresholds.minWarmEditSamples}, p95 <= ${thresholds.warmEditP95MaxMs} ms`,
+      detail:
+        harborWarmP95 !== null
+          ? `p50=${harborWarmDist.p50Ms} ms, p95=${harborWarmP95} ms, max=${harborWarmDist.maxMs} ms`
+          : "No harbor warm point-to-edit samples recorded",
+    });
+
+    for (const rel of relativeFirstFrameComparison) {
+      gates.push({
+        id: `harbor_first_frame_vs_clockwork${rel.rendering === "software" ? "_software" : ""}`,
+        label: `Harbor First-Frame p95 vs Same-Machine Clockwork (${rel.rendering})`,
+        status: rel.passed ? "pass" : enforcePerf ? "fail" : "warn",
+        actual: rel.harborP95Ms !== null ? `${rel.harborP95Ms} ms` : "n/a",
+        threshold: `<= ${rel.allowedMaxP95Ms} ms (1.25x ${rel.clockworkBaselineP95Ms} ms + 1000 ms)`,
+        detail: rel.passed
+          ? "Harbor first-frame latency within 1.25x Clockwork + 1s budget"
+          : "Harbor first-frame latency exceeded 1.25x Clockwork + 1s budget",
+      });
+    }
+
+    harborBucket = {
+      createFlow: {
+        requestedSamples: rawHarborCreate.length,
+        succeededSamples: harborCreateOk.length,
+        failedSamples: harborCreateFailed.length,
+        all: harborCreateAllDist,
+        hardware: harborCreateHwDist,
+        software: harborCreateSwDist,
+        softwareSampleCount: harborCreateSoftware.length,
+        unclassifiedSampleCount: harborCreateOk.length - harborCreateHardware.length - harborCreateSoftware.length,
+      },
+      warmPointEdits: {
+        requestedSamples: rawHarborWarm.length,
+        succeededSamples: harborWarmOk.length,
+        failedSamples: harborWarmFailed.length,
+        submitToHostAck: harborWarmDist,
+        hardware: harborWarmHwDist,
+        software: harborWarmSwDist,
+        softwareSampleCount: harborWarmSoftware.length,
+        unclassifiedSampleCount: harborWarmOk.length - harborWarmHardware.length - harborWarmSoftware.length,
+      },
+      journeyVerification: harborVerification,
+      ...(input.harborJourneyError ? { journeyError: input.harborJourneyError } : {}),
+      zeroCallAudit: harborZeroAudit,
+      relativeFirstFrameComparison,
+    };
+  }
+
+  // 9. Software rendering advisory flag
   if (softwareRenderingDetected) {
     gates.push({
       id: "software_rendering_flagged",
@@ -885,6 +1114,7 @@ export function buildNoviceJourneyReport(
     outboundAudit,
     zeroCallAudit,
     baselineComparison,
+    ...(harborBucket ? { harbor: harborBucket } : {}),
     thresholds,
     gates,
     ok,
@@ -1016,6 +1246,57 @@ export function formatNoviceJourneyMarkdown(report: NoviceJourneyBenchmarkReport
       lines.push(`- Failures: ${markdownText(j.failures.join(" / "))}`);
     }
     lines.push("");
+  }
+
+  if (report.harbor) {
+    lines.push("## Harbor Post Pilot Bucket (`--novice-harbor`)");
+    lines.push("");
+    lines.push("| Metric | Samples | p50 | p95 | min | max |");
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: |");
+    lines.push(distRow("Harbor Submit -> Planning Complete", report.harbor.createFlow.all.submitToPlanning));
+    lines.push(distRow("Harbor Submit -> Host Sealed v1", report.harbor.createFlow.all.submitToHostSealedV1));
+    lines.push(distRow("Harbor Submit -> Real First Frame", report.harbor.createFlow.all.submitToFirstFrame));
+    lines.push(distRow("Harbor Submit -> First Effective Game Input", report.harbor.createFlow.all.submitToFirstEffectiveInput));
+    lines.push(distRow("Harbor Warm Point-to-Edit -> Host ACK", report.harbor.warmPointEdits.submitToHostAck));
+    lines.push("");
+    if (report.harbor.relativeFirstFrameComparison.length > 0) {
+      lines.push("| Metric | Rendering | Clockwork Baseline p95 | Harbor p95 | Allowed Max p95 | Verdict |");
+      lines.push("| --- | --- | ---: | ---: | ---: | --- |");
+      for (const rel of report.harbor.relativeFirstFrameComparison) {
+        lines.push(`| ${rel.metric} | ${rel.rendering} | ${fmtMs(rel.clockworkBaselineP95Ms)} | ${fmtMs(rel.harborP95Ms)} | ${fmtMs(rel.allowedMaxP95Ms)} | ${rel.passed ? "PASS" : "FAIL"} |`);
+      }
+      lines.push("");
+    }
+    if (report.harbor.journeyError) {
+      lines.push(`- ${markdownText(report.harbor.journeyError)}`);
+      lines.push("");
+    }
+    if (report.harbor.journeyVerification) {
+      const hj = report.harbor.journeyVerification;
+      lines.push(`### Preset \`${hj.presetId}\` — ${hj.passed ? "PASS" : "FAIL"}`);
+      lines.push(`- Prompt: ${markdownText(hj.prompt)}`);
+      lines.push(`- Sealed v1: rev=${hj.v1Revision}, ledgerCount=${hj.ledgerRevisionCount}, seed=${hj.seed}, scene=\`${hj.sceneId}\`, bridge=\`${hj.bridgeMode}\`, frameReady=${hj.frameReady}, dualViewportMandatoryGates=${hj.dualViewportMandatoryGatesPassed}`);
+      lines.push(`- Digest: \`${hj.v1ArtifactDigestHex}\``);
+      lines.push(`- Playtest: start=${hj.playStartVerified}, launchInput=${hj.gearInputChangedState}, buoysPassed=${hj.buoysPassedVerified ?? false}, delivered=${hj.deliveryVerified ?? false}, undo=${hj.undoVerified}, redo=${hj.redoVerified}, inGameRestart=${hj.inGameRestartVerified}`);
+      lines.push(`- Guards: staleSelectionRejected=${hj.staleSelectionRejected}, postSwitchLateAckRejected=${hj.postSwitchLateAckRejected}`);
+      if (hj.pointEdits.length > 0) {
+        lines.push("");
+        lines.push("| Point-Edit | Prompt | Target | Observed | Host ACK | Pixel Delta | Sibling Untouched | Feedback | Latency |");
+        lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | ---: |");
+        for (const e of hj.pointEdits) {
+          lines.push(`| ${e.kind} | ${markdownText(e.prompt)} | ${markdownText(e.targetEntityId)} | ${markdownText(String(e.observedValue))} | ${e.hostAckConfirmed ? "YES" : "NO"} | ${e.pixelDeltaVerified ? "YES" : "NO"} | ${e.siblingUntouched ? "YES" : "NO"} | ${e.visibleFeedbackVerified ? "YES" : "NO"} | ${fmtMs(e.latencyMs)} |`);
+        }
+      }
+      if (hj.reopenVerification) {
+        const r = hj.reopenVerification;
+        lines.push("");
+        lines.push(`- Reopen After Full Process Quit: recentProjects=${r.reopenedFromRecentProjects}, newSession=${r.newSessionIdConfirmed}, sameV1Digest=${r.sameV1Digest}, ledgerCount=${r.ledgerRevisionCount}, draftReplayedAllAcked=${r.draftReplayedAllAcked} (rev ${r.activeRuntimeRevision}/${r.documentRevision}), editedPropsPreserved=${r.editedPropsPreserved}, pixelsVerified=${r.renderedPixelsVerified}, playable=${r.stillPlayableAfterReopen}`);
+      }
+      if (hj.failures.length > 0) {
+        lines.push(`- Failures: ${markdownText(hj.failures.join(" / "))}`);
+      }
+      lines.push("");
+    }
   }
 
   lines.push("## Outbound Network & Zero-Call Audits");

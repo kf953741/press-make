@@ -22,7 +22,9 @@ import {
   summarizeZeroCallAudit,
   type ClockworkJourneyPresetId,
   type CreateFlowSampleRecord,
+  type HarborJourneyPresetId,
   type JourneyPresetVerification,
+  type NoviceJourneyPresetId,
   type OutboundRequestAttempt,
   type PointEditCheckResult,
   type RenderBackendInfo,
@@ -36,6 +38,9 @@ export const NOVICE_JOURNEY_PROMPTS: Readonly<Record<ClockworkJourneyPresetId, s
   "puzzle-box": "make a game where you rotate gears to open a puzzle box",
   "brass-clock": "做个转动齿轮修好黄铜座钟的游戏",
 };
+
+export const NOVICE_HARBOR_PROMPT =
+  "做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头";
 
 export interface NoviceOfflineGuard {
   markSubmitted(): void;
@@ -66,8 +71,24 @@ interface PersistedPresetJourneyState {
   readonly expectedGearBColor: string;
 }
 
+interface PersistedHarborJourneyState {
+  readonly presetId: HarborJourneyPresetId;
+  readonly prompt: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly projectSessionId: string;
+  readonly projectSessionEpoch: number;
+  readonly workspaceDir: string;
+  readonly v1ArtifactDigestHex: string;
+  readonly expectedDocumentRevision: number;
+  readonly expectedBoatColor: string;
+  readonly expectedChaseDistance: number;
+  readonly expectedBuoy1Color: string;
+}
+
 interface PersistedJourneyStateFile {
   readonly presets: readonly PersistedPresetJourneyState[];
+  readonly harbor?: PersistedHarborJourneyState;
 }
 
 interface CapturedFrameBitmap {
@@ -1868,6 +1889,652 @@ async function runPresetFullJourney(params: {
   };
 }
 
+async function holdIframeElementUntil(
+  win: BrowserWindow,
+  gameFrame: WebFrameMain,
+  selector: string,
+  predicate: () => Promise<boolean>,
+  timeoutMs = 10_000,
+): Promise<boolean> {
+  const stageRect = await getStageFrameRectCss(win);
+  const local = await waitForCondition(
+    `visible iframe element ${selector}`,
+    async () => {
+      return (await gameFrame.executeJavaScript(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.hidden || el.disabled) return null;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return null;
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`)) as { x: number; y: number } | null;
+    },
+    10_000,
+    25,
+  );
+  await ensureCdpAttached(win);
+  const zoom = win.webContents.getZoomFactor();
+  const x = Math.round((stageRect.left + stageRect.borderLeft + local.x) * zoom);
+  const y = Math.round((stageRect.top + stageRect.borderTop + local.y) * zoom);
+  await win.webContents.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await sleep(10);
+  await win.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    buttons: 1,
+    clickCount: 1,
+  });
+  try {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (await predicate()) return true;
+      await sleep(30);
+    }
+    return false;
+  } finally {
+    await win.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+  }
+}
+
+async function driveHarborDeliveryWithNativeKeys(
+  win: BrowserWindow,
+  gameFrame: WebFrameMain,
+  timeoutMs = 35_000,
+): Promise<{ buoysPassed: number; delivered: boolean }> {
+  const waypoints = [
+    { x: -12, z: 3, gateReq: 0, maxSpeed: 8.5, radius: 2.4 },
+    { x: -11.5, z: -11.5, gateReq: 1, maxSpeed: 5.2, radius: 3.4 },
+    { x: 2, z: -13, gateReq: 1, maxSpeed: 7.2, radius: 2.4 },
+    { x: 14.8, z: -4.0, gateReq: 2, maxSpeed: 3.0, radius: 3.0 },
+  ];
+  const held = new Set<string>();
+  const setKey = (code: string, down: boolean) => {
+    if (down && !held.has(code)) {
+      held.add(code);
+      win.webContents.sendInputEvent({ type: "keyDown", keyCode: code });
+    } else if (!down && held.has(code)) {
+      held.delete(code);
+      win.webContents.sendInputEvent({ type: "keyUp", keyCode: code });
+    }
+  };
+  const releaseAll = () => {
+    for (const code of [...held]) setKey(code, false);
+  };
+
+  let wpIdx = 0;
+  const deadline = performance.now() + timeoutMs;
+  try {
+    while (performance.now() < deadline) {
+      const snap = await readGameSnapshot(gameFrame);
+      if (!snap) break;
+      const buoys = Number(snap.metrics.buoysPassed ?? 0);
+      const delivered = Boolean(snap.metrics.delivered);
+      if (delivered || snap.phase === "cleared") {
+        return { buoysPassed: buoys, delivered: true };
+      }
+      if (buoys >= 1 && wpIdx < 1) wpIdx = 1;
+      if (buoys >= 2 && wpIdx < 3) wpIdx = 3;
+
+      const x = Number(snap.metrics.boatX ?? -12);
+      const z = Number(snap.metrics.boatZ ?? 14);
+      const heading = Number(snap.metrics.boatHeading ?? 0);
+      const speed = Number(snap.metrics.speed ?? 0);
+      const target = waypoints[Math.min(wpIdx, waypoints.length - 1)]!;
+      const dx = target.x - x;
+      const dz = target.z - z;
+      const dist = Math.hypot(dx, dz);
+      if (wpIdx === 1 && dist < target.radius) {
+        wpIdx = 2;
+      }
+
+      const desiredHeading = Math.atan2(dx, -dz);
+      let angleErr = desiredHeading - heading;
+      while (angleErr > Math.PI) angleErr -= Math.PI * 2;
+      while (angleErr < -Math.PI) angleErr += Math.PI * 2;
+
+      const wantLeft = angleErr < -0.14;
+      const wantRight = angleErr > 0.14;
+      const isDockApproach = wpIdx === 3 && dist < 6.0;
+      const speedCap = isDockApproach ? 2.4 : Math.abs(angleErr) > 0.65 ? 3.5 : target.maxSpeed;
+      const wantBrake = speed > speedCap + 0.6;
+      const wantThrottle = !wantBrake && speed < speedCap;
+
+      setKey("Left", wantLeft);
+      setKey("Right", wantRight);
+      setKey("Down", wantBrake);
+      setKey("Up", wantThrottle);
+      await sleep(50);
+    }
+    const finalSnap = await readGameSnapshot(gameFrame);
+    return {
+      buoysPassed: Number(finalSnap?.metrics.buoysPassed ?? 0),
+      delivered: Boolean(finalSnap?.metrics.delivered),
+    };
+  } finally {
+    releaseAll();
+  }
+}
+
+async function executeHarborCreateAndStart(params: {
+  readonly win: BrowserWindow;
+  readonly observer: HostObservationBridge;
+  readonly outboundGuard: NoviceOfflineGuard;
+  readonly prompt: string;
+}): Promise<{
+  readonly snap: ProjectSnapshotView;
+  readonly preview: PreviewInfoView;
+  readonly gameFrame: WebFrameMain;
+  readonly renderBackend: RenderBackendInfo;
+  readonly ledgerAudit: ReturnType<typeof inspectV1LedgerReadOnly>;
+  readonly submitToPlanningMs: number;
+  readonly submitToHostSealedV1Ms: number;
+  readonly submitToFirstFrameMs: number;
+  readonly submitToFirstEffectiveInputMs: number;
+  readonly playStartVerified: boolean;
+  readonly launchInputChangedState: boolean;
+}> {
+  const { win, observer, outboundGuard, prompt } = params;
+  await waitForWelcomeInteractive(win, false);
+  await fillInputNative(win, "#inp-welcome-hero-idea", prompt);
+  observer.resetPlanningTimestamp();
+
+  console.log(`[novice-journey] Submitting harbor welcome prompt: ${prompt}`);
+  const tSubmit = await clickElementAndTimeReleaseNative(win, "#btn-welcome-hero-create", () => outboundGuard.markSubmitted());
+  const planCompletedPerfMs = await waitForCondition(
+    "harbor planFastFirstPlayable completion",
+    async () => observer.getLastPlanCompletedPerfMs(),
+    15_000,
+    10,
+  );
+  const submitToPlanningMs = submitLatencyMs(tSubmit, planCompletedPerfMs);
+
+  const mounted = await waitForCondition(
+    "harbor sealed v1 mounted with connected bridge",
+    async () => {
+      const wb = await readWorkbenchState(win);
+      const preview = wb.currentPreview;
+      if (!preview || preview.revision !== 1 || preview.isPrebuiltSample || preview.isDraft || wb.bridgeMode !== "connected") {
+        return null;
+      }
+      const snap = await readProjectSnapshot(win);
+      if (!snap || snap.pointers.previewRev !== 1 || preview.projectSessionId !== snap.projectSessionId) return null;
+      const frame = findGameFrame(win, preview.origin);
+      if (!frame) return null;
+      const ready = (await frame.executeJavaScript(`(async () => {
+        const canvas = document.querySelector("canvas");
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0) return false;
+        const snap = window.__PRESSMAKE__?.getSnapshot?.();
+        if (!snap || !window.__PRESSMAKE__?.isReady?.()) return false;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return true;
+      })()`)) as boolean;
+      if (!ready) return null;
+      return { snap, preview, gameFrame: frame };
+    },
+    180_000,
+    40,
+  );
+  const submitToFirstFrameMs = submitLatencyMs(tSubmit, performance.now());
+  const v1SealedPerfMs = observer.getLastV1SealedPerfMs();
+  if (v1SealedPerfMs === null) throw new Error("Harbor sealed v1 is missing its Host commit observation");
+  const submitToHostSealedV1Ms = submitLatencyMs(tSubmit, v1SealedPerfMs);
+
+  await clickIframeElementNative(win, mounted.gameFrame, "#btn-start");
+  const playingSnap = await waitForCondition(
+    "harbor game phase === playing",
+    async () => {
+      const s = await readGameSnapshot(mounted.gameFrame);
+      return s && s.phase === "playing" ? s : null;
+    },
+    10_000,
+    25,
+  );
+
+  const launchInputChangedState = await holdIframeElementUntil(
+    win,
+    mounted.gameFrame,
+    "#btn-throttle",
+    async () => {
+      const s = await readGameSnapshot(mounted.gameFrame);
+      return Boolean(s && s.metrics.departedBerth === true);
+    },
+    10_000,
+  );
+  const submitToFirstEffectiveInputMs = submitLatencyMs(tSubmit, performance.now());
+  const ledgerAudit = inspectV1LedgerReadOnly(mounted.snap.workspaceDir, mounted.preview.artifactDigestHex);
+  const renderBackend = await probeRenderBackend(win, mounted.gameFrame);
+
+  return {
+    snap: mounted.snap,
+    preview: mounted.preview,
+    gameFrame: mounted.gameFrame,
+    renderBackend,
+    ledgerAudit,
+    submitToPlanningMs,
+    submitToHostSealedV1Ms,
+    submitToFirstFrameMs,
+    submitToFirstEffectiveInputMs,
+    playStartVerified: playingSnap.phase === "playing",
+    launchInputChangedState,
+  };
+}
+
+async function runHarborFullJourney(params: {
+  readonly win: BrowserWindow;
+  readonly observer: HostObservationBridge;
+  readonly outboundGuard: NoviceOfflineGuard;
+  readonly warmBenchmarkCount: number;
+  readonly previousPresetSession: {
+    readonly projectId: string;
+    readonly projectSessionId: string;
+    readonly projectSessionEpoch: number;
+  } | null;
+}): Promise<{
+  readonly verification: JourneyPresetVerification;
+  readonly persistedState: PersistedHarborJourneyState;
+  readonly createSample: CreateFlowSampleRecord;
+  readonly warmEditSamples: WarmEditSampleRecord[];
+  readonly renderBackend: RenderBackendInfo;
+}> {
+  const { win, observer, outboundGuard } = params;
+  const prompt = NOVICE_HARBOR_PROMPT;
+  const failures: string[] = [];
+
+  const created = await executeHarborCreateAndStart({ win, observer, outboundGuard, prompt });
+  if (!created.ledgerAudit.digestMatches || created.ledgerAudit.ledgerRevisionCount !== 1) {
+    failures.push(`Ledger v1 check failed: ${created.ledgerAudit.detail}`);
+  }
+  if (!created.ledgerAudit.dualViewportMandatoryGatesPassed) {
+    failures.push(`Dual-viewport mandatory gates check failed: ${created.ledgerAudit.detail}`);
+  }
+  if (!created.launchInputChangedState) {
+    failures.push("Harbor throttle input did not move boat out of start berth");
+  }
+
+  // Steer through both buoy gates and deliver to dock with real native keyboard inputs
+  const deliveryRun = await driveHarborDeliveryWithNativeKeys(win, created.gameFrame, 35_000);
+  const buoysPassedVerified = deliveryRun.buoysPassed >= 2;
+  const deliveryVerified = deliveryRun.delivered;
+  if (!buoysPassedVerified) failures.push(`Harbor delivery passed only ${deliveryRun.buoysPassed}/2 buoys`);
+  if (!deliveryVerified) failures.push("Harbor boat did not complete dock delivery");
+
+  // Restart to stationary start berth for deterministic point-to-edit verification
+  await clickWorkbenchElementNative(win, "#btn-stage-restart");
+  await waitForCondition(
+    "harbor restarted at stationary berth",
+    async () => {
+      const s = await readGameSnapshot(created.gameFrame);
+      return s && s.phase === "playing" && Number(s.metrics.buoysPassed ?? -1) === 0 && Number(s.metrics.speed ?? 1) === 0 ? s : null;
+    },
+    10_000,
+    25,
+  );
+  await sleep(350);
+
+  const baseEntities = await readGameEntities(created.gameFrame);
+  const baseBoat = baseEntities.find((e) => e.objectId === "boat-hull");
+  const baseBuoy1 = baseEntities.find((e) => e.objectId === "buoy-gate-1");
+  const baseBuoy1Color = String(baseBuoy1?.props?.color ?? "#f59e0b");
+  if (!baseBoat?.screenBounds) {
+    throw new Error("Missing projected screenBounds for boat-hull in harbor-delivery");
+  }
+
+  observer.armZeroCallAudit();
+  const pointEdits: PointEditCheckResult[] = [];
+  const submitHarborPointEdit = async (spec: {
+    readonly kind: "color" | "camera_distance";
+    readonly editPrompt: string;
+    readonly targetEntityId: string;
+    readonly expectedPropKey: string;
+    readonly expectedValue: string | number;
+  }): Promise<void> => {
+    const beforeSession = await readCreatorSessionState(win, created.snap);
+    const beforeEntities = await readGameEntities(created.gameFrame);
+    const beforeBoatBounds = beforeEntities.find((e) => e.objectId === "boat-hull")?.screenBounds ?? baseBoat.screenBounds!;
+    const beforeBitmap = await captureStagePixels(win, created.gameFrame);
+    const beforeConfirmations = await countStageEditConfirmations(win);
+
+    await performRealPointEditSelection(win, created.gameFrame, "boat-hull");
+    await fillInputNative(win, "#composer-input", spec.editPrompt);
+
+    const [acked, tEditSubmit] = await Promise.all([
+      observer.waitForHostAck(beforeSession.documentRevision + 1, 10_000),
+      clickElementAndTimeReleaseNative(win, "#btn-composer-send"),
+    ]);
+    const latencyMs = submitLatencyMs(tEditSubmit, acked.completedAtPerfMs);
+
+    const visibleFeedbackVerified = await waitForCondition(
+      `harbor visible feedback for ${spec.editPrompt}`,
+      async () => {
+        const inputVal = (await win.webContents.executeJavaScript(
+          `document.getElementById("composer-input")?.value ?? ""`,
+        )) as string;
+        return inputVal === "" && await countStageEditConfirmations(win) > beforeConfirmations;
+      },
+      8_000,
+      25,
+    );
+    await waitTwoGameFrames(created.gameFrame);
+
+    const afterBitmap = await captureStagePixels(win, created.gameFrame);
+    const afterEntities = await readGameEntities(created.gameFrame);
+    const targetEnt = afterEntities.find((e) => e.objectId === spec.targetEntityId);
+    const siblingBuoy1 = afterEntities.find((e) => e.objectId === "buoy-gate-1");
+    const observedValue = (targetEnt?.props?.[spec.expectedPropKey] ?? null) as string | number | null;
+    const valueMatches =
+      typeof spec.expectedValue === "number"
+        ? typeof observedValue === "number" && Math.abs(observedValue - spec.expectedValue) < 0.05
+        : String(observedValue ?? "").toLowerCase() === spec.expectedValue.toLowerCase();
+    const siblingUntouched =
+      String(siblingBuoy1?.props?.color ?? "").toLowerCase() === baseBuoy1Color.toLowerCase();
+
+    let pixelDeltaVerified = false;
+    let pixelDetail = "";
+    if (spec.kind === "color") {
+      const beforeRgb = sampleRegionRgbStats(beforeBitmap, beforeBoatBounds);
+      const afterRgb = sampleRegionRgbStats(afterBitmap, beforeBoatBounds);
+      const boatDiff = computeRegionDiffRatio(beforeBitmap, afterBitmap, beforeBoatBounds);
+      pixelDeltaVerified = boatDiff >= 0.04 && afterRgb.meanB > beforeRgb.meanB + 12;
+      pixelDetail = `boatDiff=${boatDiff}, B ${beforeRgb.meanB}->${afterRgb.meanB}`;
+    } else {
+      const viewportDiff = computeRegionDiffRatio(beforeBitmap, afterBitmap, { x: 0.05, y: 0.14, w: 0.9, h: 0.72 });
+      pixelDeltaVerified = viewportDiff >= 0.05;
+      pixelDetail = `cameraViewportDiff=${viewportDiff}`;
+    }
+
+    const hostAckConfirmed =
+      acked.snapshot.lastStageAckRevision === acked.snapshot.documentRevision &&
+      acked.snapshot.activeRuntimeRevision === acked.snapshot.documentRevision &&
+      acked.appliedRevision === acked.snapshot.documentRevision;
+
+    if (!valueMatches) failures.push(`Harbor point-edit ${spec.kind} value mismatch: expected ${spec.expectedValue}, got ${String(observedValue)}`);
+    if (!hostAckConfirmed) failures.push(`Harbor point-edit ${spec.kind} Host ACK not confirmed`);
+    if (!pixelDeltaVerified) failures.push(`Harbor point-edit ${spec.kind} pixel delta failed (${pixelDetail})`);
+    if (!siblingUntouched) failures.push(`Harbor point-edit ${spec.kind} mutated sibling buoy-gate-1`);
+    if (!visibleFeedbackVerified) failures.push(`Harbor point-edit ${spec.kind} missing visible feedback`);
+
+    pointEdits.push({
+      kind: spec.kind,
+      prompt: spec.editPrompt,
+      targetEntityId: spec.targetEntityId,
+      expectedValue: spec.expectedValue,
+      observedValue,
+      operationId: acked.operationId,
+      documentRevision: acked.appliedRevision,
+      hostAckConfirmed,
+      pixelDeltaVerified,
+      siblingUntouched,
+      visibleFeedbackVerified,
+      latencyMs,
+      detail: pixelDetail,
+    });
+  };
+
+  // 1. Hull color edit ("把这个改成蓝色")
+  await submitHarborPointEdit({
+    kind: "color",
+    editPrompt: "把这个改成蓝色",
+    targetEntityId: "boat-hull",
+    expectedPropKey: "color",
+    expectedValue: "#3b82f6",
+  });
+
+  // 2. Main camera chaseDistance edit ("把镜头拉远一点" -> 9.5 + 1.5 = 11.0)
+  await submitHarborPointEdit({
+    kind: "camera_distance",
+    editPrompt: "把镜头拉远一点",
+    targetEntityId: "main-camera",
+    expectedPropKey: "chaseDistance",
+    expectedValue: 11,
+  });
+
+  // 3. Native Undo & Redo
+  const modKey: "meta" | "control" = process.platform === "darwin" ? "meta" : "control";
+  const beforeUndoSession = await readCreatorSessionState(win, created.snap);
+  await clickWorkbenchElementNative(win, '#stage-tabs .tab[data-tab="game"]');
+  const [undoAck] = await Promise.all([
+    observer.waitForHostAck(beforeUndoSession.documentRevision + 1, 8_000),
+    sendKeyNative(win, "z", [modKey]),
+  ]);
+  await waitTwoGameFrames(created.gameFrame);
+  const afterUndoCam = (await readGameEntities(created.gameFrame)).find((e) => e.objectId === "main-camera");
+  const undoVerified =
+    Math.abs(Number(afterUndoCam?.props?.chaseDistance ?? 0) - 9.5) < 0.05 &&
+    undoAck.snapshot.activeRuntimeRevision === undoAck.snapshot.documentRevision;
+  if (!undoVerified) failures.push(`Harbor undo did not revert chaseDistance to 9.5 (got ${String(afterUndoCam?.props?.chaseDistance)})`);
+
+  const [redoAck] = await Promise.all([
+    observer.waitForHostAck(undoAck.snapshot.documentRevision + 1, 8_000),
+    sendKeyNative(win, "z", [modKey, "shift"]),
+  ]);
+  await waitTwoGameFrames(created.gameFrame);
+  const afterRedoCam = (await readGameEntities(created.gameFrame)).find((e) => e.objectId === "main-camera");
+  const redoVerified =
+    Math.abs(Number(afterRedoCam?.props?.chaseDistance ?? 0) - 11) < 0.05 &&
+    redoAck.snapshot.activeRuntimeRevision === redoAck.snapshot.documentRevision;
+  if (!redoVerified) failures.push(`Harbor redo did not restore chaseDistance to 11 (got ${String(afterRedoCam?.props?.chaseDistance)})`);
+
+  // 4. In-game restart preserves boat color & chaseDistance AND rejects stale selection
+  await performRealPointEditSelection(win, created.gameFrame, "boat-hull");
+  await clickWorkbenchElementNative(win, "#btn-stage-restart");
+  const restartedSnap = await waitForCondition(
+    "harbor restart reset buoysPassed to 0",
+    async () => {
+      const s = await readGameSnapshot(created.gameFrame);
+      return s && s.phase === "playing" && Number(s.metrics.buoysPassed ?? -1) === 0 ? s : null;
+    },
+    10_000,
+    25,
+  );
+  await sleep(300);
+  const entitiesAfterRestart = await readGameEntities(created.gameFrame);
+  const boatAfterRestart = entitiesAfterRestart.find((e) => e.objectId === "boat-hull");
+  const camAfterRestart = entitiesAfterRestart.find((e) => e.objectId === "main-camera");
+  const inGameRestartVerified =
+    restartedSnap.phase === "playing" &&
+    String(boatAfterRestart?.props?.color ?? "").toLowerCase() === "#3b82f6" &&
+    Math.abs(Number(camAfterRestart?.props?.chaseDistance ?? 0) - 11) < 0.05;
+  if (!inGameRestartVerified) failures.push("Harbor in-game restart failed to preserve live draft edits");
+
+  const revBeforeStale = (await readCreatorSessionState(win, created.snap)).documentRevision;
+  await fillInputNative(win, "#composer-input", "把这个改成金色");
+  await clickElementAndTimeReleaseNative(win, "#btn-composer-send");
+  await sleep(250);
+  const revAfterStale = (await readCreatorSessionState(win, created.snap)).documentRevision;
+  const staleToast = await readToastText(win);
+  const staleSelectionRejected =
+    revAfterStale === revBeforeStale &&
+    (staleToast.includes("重新") || staleToast.includes("失效"));
+  if (!staleSelectionRejected) failures.push("Harbor stale pre-restart selection was not cleanly rejected");
+  await clickWorkbenchElementNative(win, "#composer-attachments-row .composer-att-remove");
+  await clickWorkbenchElementNative(win, "#composer-input");
+  await clearFocusedInputNative(win);
+
+  // 5. 30+ Warm point-to-edit samples on boat-hull (ending on "#3b82f6" for reopen check!)
+  const warmEditSamples: WarmEditSampleRecord[] = [];
+  const totalWarmRuns = Math.max(30, params.warmBenchmarkCount);
+  const warmPrompts = ["把这个改成翠绿色", "把这个改成金色", "把这个改成橙色", "把这个改成紫色"];
+  for (let i = 0; i < totalWarmRuns; i += 1) {
+    const editPrompt = i === totalWarmRuns - 1 ? "把这个改成蓝色" : warmPrompts[i % warmPrompts.length]!;
+    try {
+      const pre = await readCreatorSessionState(win, created.snap);
+      await performRealPointEditSelection(win, created.gameFrame, "boat-hull");
+      await fillInputNative(win, "#composer-input", editPrompt);
+      const [acked, tWarmSubmit] = await Promise.all([
+        observer.waitForHostAck(pre.documentRevision + 1, 10_000),
+        clickElementAndTimeReleaseNative(win, "#btn-composer-send"),
+      ]);
+      const submitToHostAckMs = submitLatencyMs(tWarmSubmit, acked.completedAtPerfMs);
+      await waitForCondition(
+        `harbor warm edit #${i + 1} cleared`,
+        async () => ((await win.webContents.executeJavaScript(`document.getElementById("composer-input")?.value === ""`)) as boolean) || null,
+        5_000,
+        15,
+      );
+      warmEditSamples.push({
+        sampleIndex: i + 1,
+        prompt: editPrompt,
+        entityId: "boat-hull",
+        ok: true,
+        submitToHostAckMs,
+        documentRevision: acked.appliedRevision,
+        ...(acked.operationId ? { operationId: acked.operationId } : {}),
+        renderBackend: created.renderBackend,
+      });
+    } catch (err) {
+      warmEditSamples.push({
+        sampleIndex: i + 1,
+        prompt: editPrompt,
+        entityId: "boat-hull",
+        ok: false,
+        submitToHostAckMs: null,
+        renderBackend: created.renderBackend,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // 6. Late/forged ACK guard + Zero-call audit + Ledger v1 invariant
+  const sessionBeforeLateAck = await readCreatorSessionState(win, created.snap);
+  const lateAckProbe = (await win.webContents.executeJavaScript(`(async () => {
+    const active = ${JSON.stringify({
+      projectId: created.snap.project.projectId,
+      projectSessionId: created.snap.projectSessionId,
+      activeEpoch: sessionBeforeLateAck.projectSessionEpoch,
+      activeDocRev: sessionBeforeLateAck.documentRevision,
+    })};
+    const prev = ${JSON.stringify(params.previousPresetSession)};
+    let crossSessionRejected = true;
+    if (prev) {
+      try {
+        const res = await window.pressmakeDesktop.ackStageRevision({
+          projectId: prev.projectId,
+          projectSessionId: prev.projectSessionId,
+          projectSessionEpoch: prev.projectSessionEpoch,
+          appliedRevision: 1,
+          ok: true,
+          operationId: "late-ack-from-switched-project-harbor",
+          entityId: "boat-hull",
+          appliedProps: { color: "#00ff00" },
+          applyPolicy: "live",
+        });
+        crossSessionRejected = res?.accepted === false;
+      } catch {
+        crossSessionRejected = true;
+      }
+    }
+    const staleEpochRes = await window.pressmakeDesktop.ackStageRevision({
+      projectId: active.projectId,
+      projectSessionId: active.projectSessionId,
+      projectSessionEpoch: active.activeEpoch + 999,
+      appliedRevision: active.activeDocRev,
+      ok: true,
+      operationId: "late-ack-stale-epoch-harbor",
+      entityId: "boat-hull",
+      appliedProps: { color: "#00ff00" },
+      applyPolicy: "live",
+    });
+    return {
+      crossSessionRejected,
+      staleEpochRejected: staleEpochRes?.accepted === false && staleEpochRes?.reason === "STALE_EPOCH",
+    };
+  })()`)) as { crossSessionRejected: boolean; staleEpochRejected: boolean };
+  const postSwitchLateAckRejected = lateAckProbe.crossSessionRejected && lateAckProbe.staleEpochRejected;
+  if (!postSwitchLateAckRejected) failures.push("Harbor late/stale ACK rejection failed");
+
+  const zeroCallsRaw = observer.getZeroCallCounts();
+  observer.disarmZeroCallAudit();
+  const zeroCallAudit = summarizeZeroCallAudit(zeroCallsRaw);
+  if (!zeroCallAudit.passed) failures.push(`Harbor non-zero side calls: ${JSON.stringify(zeroCallAudit)}`);
+
+  const postEditLedger = inspectV1LedgerReadOnly(created.snap.workspaceDir, created.preview.artifactDigestHex);
+  if (postEditLedger.ledgerRevisionCount !== 1 || !postEditLedger.digestMatches) {
+    failures.push(`Harbor post-edit ledger check failed: ${postEditLedger.detail}`);
+  }
+
+  const finalSession = await readCreatorSessionState(win, created.snap);
+  const persistedState: PersistedHarborJourneyState = {
+    presetId: "harbor-delivery",
+    prompt,
+    projectId: created.snap.project.projectId,
+    projectName: created.snap.project.name,
+    projectSessionId: created.snap.projectSessionId,
+    projectSessionEpoch: finalSession.projectSessionEpoch,
+    workspaceDir: created.snap.workspaceDir,
+    v1ArtifactDigestHex: created.preview.artifactDigestHex,
+    expectedDocumentRevision: finalSession.documentRevision,
+    expectedBoatColor: "#3b82f6",
+    expectedChaseDistance: 11,
+    expectedBuoy1Color: baseBuoy1Color,
+  };
+
+  const verification: JourneyPresetVerification = {
+    presetId: "harbor-delivery",
+    skeletonId: "harbor-post-pilot",
+    prompt,
+    projectId: created.snap.project.projectId,
+    projectSessionId: created.snap.projectSessionId,
+    workspaceDir: created.snap.workspaceDir,
+    v1Revision: postEditLedger.v1Revision,
+    ledgerRevisionCount: postEditLedger.ledgerRevisionCount,
+    v1ArtifactDigestHex: created.preview.artifactDigestHex,
+    seed: created.preview.seed,
+    sceneId: created.preview.sceneId,
+    bridgeMode: "connected",
+    frameReady: true,
+    dualViewportMandatoryGatesPassed: created.ledgerAudit.dualViewportMandatoryGatesPassed,
+    playStartVerified: created.playStartVerified,
+    gearInputChangedState: created.launchInputChangedState,
+    buoysPassedVerified,
+    deliveryVerified,
+    pointEdits,
+    undoVerified,
+    redoVerified,
+    inGameRestartVerified,
+    staleSelectionRejected,
+    postSwitchLateAckRejected,
+    reopenVerification: null,
+    zeroCallAudit,
+    passed: failures.length === 0,
+    failures,
+  };
+
+  const createSample: CreateFlowSampleRecord = {
+    sampleIndex: 1,
+    presetId: "harbor-delivery",
+    prompt,
+    ok:
+      created.ledgerAudit.digestMatches &&
+      created.ledgerAudit.ledgerRevisionCount === 1 &&
+      created.ledgerAudit.dualViewportMandatoryGatesPassed &&
+      created.playStartVerified &&
+      created.launchInputChangedState,
+    submitToPlanningMs: created.submitToPlanningMs,
+    submitToHostSealedV1Ms: created.submitToHostSealedV1Ms,
+    submitToFirstFrameMs: created.submitToFirstFrameMs,
+    submitToFirstEffectiveInputMs: created.submitToFirstEffectiveInputMs,
+    renderBackend: created.renderBackend,
+  };
+
+  return {
+    verification,
+    persistedState,
+    createSample,
+    warmEditSamples,
+    renderBackend: created.renderBackend,
+  };
+}
+
 async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<string, unknown>> {
   const statePath = process.env.PRESSMAKE_NOVICE_STATE_PATH;
   if (!statePath) {
@@ -2025,11 +2692,134 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
     };
   }
 
+  let reopenHarbor: ReopenVerificationResult | null = null;
+  if (persisted.harbor) {
+    const saved = persisted.harbor;
+    await clickWorkbenchElementNative(params.win, "#btn-rail-home");
+    await waitForWelcomeInteractive(params.win, false);
+    const recentBtnCenter = await waitForCondition(
+      `recent project button for harbor ${saved.projectName}`,
+      async () => {
+        return (await params.win.webContents.executeJavaScript(`(() => {
+          const items = Array.from(document.querySelectorAll("#welcome-recents-list .welcome-recent-item"));
+          const match = items.find((btn) => {
+            const name = btn.querySelector(".welcome-recent-name")?.textContent?.trim();
+            return name === ${JSON.stringify(saved.projectName)};
+          });
+          if (!match) return null;
+          const r = match.getBoundingClientRect();
+          if (r.width < 10 || r.height < 10) return null;
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`)) as { x: number; y: number } | null;
+      },
+      15_000,
+      40,
+    );
+    params.outboundGuard.markSubmitted();
+    await clickViewportCss(params.win, recentBtnCenter.x, recentBtnCenter.y);
+
+    const reopened = await waitForCondition(
+      "reopened harbor-delivery mounted and draft replayed",
+      async () => {
+        const wb = await readWorkbenchState(params.win);
+        if (!wb.currentPreview || wb.currentPreview.revision !== 1 || wb.bridgeMode !== "connected") return null;
+        const snap = await readProjectSnapshot(params.win);
+        if (!snap || snap.project.projectId !== saved.projectId || wb.currentPreview.projectSessionId !== snap.projectSessionId) {
+          return null;
+        }
+        const cs = await readCreatorSessionState(params.win, snap);
+        if (
+          cs.documentRevision < saved.expectedDocumentRevision ||
+          cs.activeRuntimeRevision !== cs.documentRevision ||
+          cs.lastStageAckRevision !== cs.documentRevision
+        ) {
+          return null;
+        }
+        const frame = findGameFrame(params.win, wb.currentPreview.origin);
+        if (!frame) return null;
+        const entities = await readGameEntities(frame);
+        const boat = entities.find((e) => e.objectId === "boat-hull");
+        if (!boat?.screenBounds) return null;
+        return { snap, preview: wb.currentPreview, cs, frame, entities };
+      },
+      30_000,
+      50,
+    );
+    await waitTwoGameFrames(reopened.frame);
+    await sleep(250);
+    renderBackend = await probeRenderBackend(params.win, reopened.frame);
+    const ledgerAudit = inspectV1LedgerReadOnly(reopened.snap.workspaceDir, reopened.preview.artifactDigestHex);
+    const entities = await readGameEntities(reopened.frame);
+    const boat = entities.find((e) => e.objectId === "boat-hull");
+    const buoy1 = entities.find((e) => e.objectId === "buoy-gate-1");
+    const cam = entities.find((e) => e.objectId === "main-camera");
+    const editedPropsPreserved =
+      String(boat?.props?.color ?? "").toLowerCase() === saved.expectedBoatColor.toLowerCase() &&
+      Math.abs(Number(cam?.props?.chaseDistance ?? 0) - saved.expectedChaseDistance) < 0.05 &&
+      String(buoy1?.props?.color ?? "").toLowerCase() === saved.expectedBuoy1Color.toLowerCase();
+
+    await clickIframeElementNative(params.win, reopened.frame, "#btn-start");
+    await waitForCondition(
+      "reopened harbor phase === playing",
+      async () => {
+        const s = await readGameSnapshot(reopened.frame);
+        return s?.phase === "playing" ? s : null;
+      },
+      10_000,
+      25,
+    );
+    await waitTwoGameFrames(reopened.frame);
+    await sleep(150);
+
+    const playingBoat = (await readGameEntities(reopened.frame)).find((e) => e.objectId === "boat-hull");
+    const captured = await captureStagePixels(params.win, reopened.frame);
+    const boatRgb = playingBoat?.screenBounds
+      ? sampleRegionRgbStats(captured, playingBoat.screenBounds)
+      : { meanR: 0, meanG: 0, meanB: 0, redMinusGreen: 0, pixelCount: 0 };
+    const renderedPixelsVerified = boatRgb.meanB > boatRgb.meanR + 12;
+
+    const stillPlayableAfterReopen = await holdIframeElementUntil(
+      params.win,
+      reopened.frame,
+      "#btn-throttle",
+      async () => {
+        const s = await readGameSnapshot(reopened.frame);
+        return Boolean(s && s.metrics.departedBerth === true);
+      },
+      10_000,
+    );
+
+    reopenHarbor = {
+      relaunchedProcess: true,
+      reopenedFromRecentProjects: true,
+      previousProjectSessionId: saved.projectSessionId,
+      reopenedProjectSessionId: reopened.snap.projectSessionId,
+      newSessionIdConfirmed: reopened.snap.projectSessionId !== saved.projectSessionId,
+      previousV1DigestHex: saved.v1ArtifactDigestHex,
+      reopenedV1DigestHex: reopened.preview.artifactDigestHex,
+      sameV1Digest:
+        reopened.preview.artifactDigestHex.toLowerCase() === saved.v1ArtifactDigestHex.toLowerCase() &&
+        ledgerAudit.digestMatches,
+      ledgerRevisionCount: ledgerAudit.ledgerRevisionCount,
+      draftReplayedAllAcked:
+        reopened.cs.activeRuntimeRevision === reopened.cs.documentRevision &&
+        reopened.cs.lastStageAckRevision === reopened.cs.documentRevision,
+      activeRuntimeRevision: reopened.cs.activeRuntimeRevision,
+      lastStageAckRevision: reopened.cs.lastStageAckRevision,
+      documentRevision: reopened.cs.documentRevision,
+      editedPropsPreserved,
+      renderedPixelsVerified,
+      stillPlayableAfterReopen,
+      detail: `boatRgb=${JSON.stringify(boatRgb)}, ledger=${ledgerAudit.detail}`,
+    };
+  }
+
   return {
     ok: true,
     phase: "reopen",
     renderBackend,
     reopenByPreset,
+    ...(reopenHarbor ? { reopenHarbor } : {}),
   };
 }
 
@@ -2037,11 +2827,45 @@ async function runCreateSamplePhase(
   params: NoviceJourneySmokeParams,
   observer: HostObservationBridge,
 ): Promise<Record<string, unknown>> {
-  const presetId: ClockworkJourneyPresetId =
-    process.env.PRESSMAKE_NOVICE_PRESET === "brass-clock" ? "brass-clock" : "puzzle-box";
-  const prompt = NOVICE_JOURNEY_PROMPTS[presetId];
+  const rawPreset = process.env.PRESSMAKE_NOVICE_PRESET;
   const sampleIndex = Number.parseInt(process.env.PRESSMAKE_NOVICE_SAMPLE_INDEX ?? "1", 10) || 1;
   await ensureCapturableWindow(params.win);
+  if (rawPreset === "harbor-delivery") {
+    const prompt = NOVICE_HARBOR_PROMPT;
+    const created = await executeHarborCreateAndStart({
+      win: params.win,
+      observer,
+      outboundGuard: params.outboundGuard,
+      prompt,
+    });
+    const ok =
+      created.ledgerAudit.ledgerRevisionCount === 1 &&
+      created.ledgerAudit.digestMatches &&
+      created.ledgerAudit.dualViewportMandatoryGatesPassed &&
+      created.playStartVerified &&
+      created.launchInputChangedState;
+    const sample: CreateFlowSampleRecord = {
+      sampleIndex,
+      presetId: "harbor-delivery",
+      prompt,
+      ok,
+      submitToPlanningMs: created.submitToPlanningMs,
+      submitToHostSealedV1Ms: created.submitToHostSealedV1Ms,
+      submitToFirstFrameMs: created.submitToFirstFrameMs,
+      submitToFirstEffectiveInputMs: created.submitToFirstEffectiveInputMs,
+      renderBackend: created.renderBackend,
+      ...(ok ? {} : { error: `harbor v1/play check failed: ${created.ledgerAudit.detail}` }),
+    };
+    return {
+      ok,
+      phase: "create-sample",
+      sample,
+      renderBackend: created.renderBackend,
+    };
+  }
+  const presetId: NoviceJourneyPresetId =
+    rawPreset === "brass-clock" ? "brass-clock" : "puzzle-box";
+  const prompt = NOVICE_JOURNEY_PROMPTS[presetId];
   const created = await executeWelcomeCreateAndStart({
     win: params.win,
     observer,
@@ -2119,10 +2943,29 @@ export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): P
         },
       });
 
+      const includeHarbor = process.env.PRESSMAKE_NOVICE_INCLUDE_HARBOR === "1";
+      let harborResult: Awaited<ReturnType<typeof runHarborFullJourney>> | null = null;
+      if (includeHarbor) {
+        await clickWorkbenchElementNative(params.win, "#btn-rail-home");
+        await waitForWelcomeInteractive(params.win, false);
+        harborResult = await runHarborFullJourney({
+          win: params.win,
+          observer,
+          outboundGuard: params.outboundGuard,
+          warmBenchmarkCount,
+          previousPresetSession: {
+            projectId: preset2.persistedState.projectId,
+            projectSessionId: preset2.persistedState.projectSessionId,
+            projectSessionEpoch: preset2.persistedState.projectSessionEpoch,
+          },
+        });
+      }
+
       const statePath = process.env.PRESSMAKE_NOVICE_STATE_PATH;
       if (statePath) {
         const persistedFile: PersistedJourneyStateFile = {
           presets: [preset1.persistedState, preset2.persistedState],
+          ...(harborResult ? { harbor: harborResult.persistedState } : {}),
         };
         await mkdir(path.dirname(path.resolve(statePath)), { recursive: true });
         await writeFile(statePath, `${JSON.stringify(persistedFile, null, 2)}\n`, "utf8");
@@ -2140,13 +2983,25 @@ export async function runNoviceJourneySmoke(params: NoviceJourneySmokeParams): P
       });
 
       return {
-        ok: preset1.verification.passed && preset2.verification.passed && combinedZeroCalls.passed,
+        ok:
+          preset1.verification.passed &&
+          preset2.verification.passed &&
+          combinedZeroCalls.passed &&
+          (!harborResult || (harborResult.verification.passed && harborResult.verification.zeroCallAudit.passed)),
         phase: "journey",
         renderBackend: preset1.renderBackend,
         journeyVerifications: [preset1.verification, preset2.verification],
         createSamples: [preset1.createSample, preset2.createSample],
         warmEditSamples: preset1.warmEditSamples,
         zeroCallAudit: combinedZeroCalls,
+        ...(harborResult
+          ? {
+              harborJourneyVerification: harborResult.verification,
+              harborCreateSamples: [harborResult.createSample],
+              harborWarmEditSamples: harborResult.warmEditSamples,
+              harborZeroCallAudit: harborResult.verification.zeroCallAudit,
+            }
+          : {}),
       };
     }
   } catch (err) {

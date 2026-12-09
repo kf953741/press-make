@@ -15,7 +15,10 @@ import type { PlaytestExecutor } from "@pressmake/core";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
 import { StudioHost } from "./host.js";
 import { initStudioProject } from "./project-lifecycle.js";
-import { LOCAL_RULE_PUZZLE_SKELETON_ID } from "./director/fast-first-playable-director.js";
+import {
+  LOCAL_HARBOR_POST_SKELETON_ID,
+  LOCAL_RULE_PUZZLE_SKELETON_ID,
+} from "./director/fast-first-playable-director.js";
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
@@ -356,6 +359,228 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
       expect(gearA?.props.roughness).toBe(0.84);
       const cam = reopenedCreator.documentView.entities.find((e) => e.entityId === "main-camera");
       expect(Number(cam?.props.zoom)).toBeGreaterThan(1);
+    } finally {
+      await host.closeProject().catch(() => {});
+    }
+  });
+
+  it("re-verifies Harbor Post prompt, engine, and skeleton alignment BEFORE creating targetDir on disk", async () => {
+    const root = await makeTempRoot("pm-r6a-harbor-reject-");
+    const badCases = [
+      { name: "harbor-wrong-engine", engineId: "phaser-2d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏" },
+      { name: "harbor-missing-prompt", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: undefined },
+      { name: "harbor-cross-clockwork-prompt", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个旋转齿轮打开机关盒的游戏" },
+      { name: "clockwork-cross-harbor-prompt", engineId: "three-3d", skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏" },
+      { name: "harbor-negation", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个不要浮标的开小艇把信送到码头的游戏" },
+      { name: "harbor-extra-scope", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏，还要 5 个关卡和多人联机" },
+      { name: "harbor-wrong-style", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏；画风：温暖粘土。" },
+      { name: "harbor-look-override", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏", lookPreset: "unbound-neon" },
+      { name: "harbor-prepared-original", engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID, initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏", preparedOriginal: { expandedPrompt: "Make it a multiplayer pirate battle" } },
+    ] as const;
+
+    for (const tc of badCases) {
+      const targetDir = path.join(root, tc.name);
+      await expect(
+        initStudioProject({
+          targetDir,
+          name: tc.name,
+          engineId: tc.engineId,
+          skeletonId: tc.skeletonId,
+          ...(tc.initialPrompt !== undefined ? { initialPrompt: tc.initialPrompt } : {}),
+          ...("lookPreset" in tc ? { lookPreset: tc.lookPreset } : {}),
+          ...("preparedOriginal" in tc ? { preparedOriginal: tc.preparedOriginal } : {}),
+          playtestSuiteVersion: "test@1",
+        }),
+      ).rejects.toThrow();
+      expect(await pathExists(targetDir), `Directory must NOT be created for rejected case "${tc.name}"`).toBe(false);
+    }
+  });
+
+  it("scaffolds and builds Harbor Post pilot offline with schema-valid metadata, zero external URLs, and full zero-key StudioHost lifecycle", async () => {
+    const root = await makeTempRoot("pm-r6a-harbor-host-");
+    const adapter = new Three3DEngineAdapter();
+    const prompt = "做个开小艇穿过浮标把信送到码头的游戏";
+    const scaffoldDir = path.join(root, "harbor-scaffold");
+
+    const init = await initStudioProject({
+      targetDir: scaffoldDir,
+      name: "港湾送信",
+      engineId: "three-3d",
+      skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+      initialPrompt: prompt,
+      playtestSuiteVersion: "test@1",
+    });
+    expect(init.project.engineId).toBe("three-3d");
+    expect(init.project.skeletonId).toBe(LOCAL_HARBOR_POST_SKELETON_ID);
+
+    const design = DesignConstraintsSchema.parse(
+      JSON.parse(await readFile(path.join(scaffoldDir, "design-constraints.json"), "utf8")),
+    );
+    expect(design.creatorRequest).toBe(prompt);
+    expect(design.experienceProbe?.metric).toEqual({ name: "departedBerth", equals: true });
+    expect(design.regressionProbes?.[0]?.metric).toEqual({ name: "gate1Cleared", equals: true });
+    expect(design.assetPlan?.every((item) => item.targetPath === "src/harbor-run.ts")).toBe(true);
+
+    const editableDoc = PersistedEditableDocumentSchema.parse(
+      JSON.parse(await readFile(path.join(scaffoldDir, "src/editable-document.json"), "utf8")),
+    );
+    expect(editableDoc.cameraEntityId).toBe("main-camera");
+    expect(editableDoc.entities.map((e) => e.entityId)).toEqual([
+      "boat-hull",
+      "buoy-gate-1",
+      "buoy-gate-2",
+      "target-dock",
+      "main-camera",
+    ]);
+    const camPropKeys = editableDoc.entities.find((e) => e.entityId === "main-camera")?.editableProps.map((p) => p.key);
+    expect(camPropKeys).toEqual(["chaseDistance"]);
+
+    const artRecipeRaw = JSON.parse(await readFile(path.join(scaffoldDir, "src/art-recipe.json"), "utf8"));
+    expect(artRecipeRaw.family).toBe("kinetic-arcade-coastal");
+    expect(artRecipeRaw.lightingRig.lighting).toBe("daylight");
+    expect(artRecipeRaw.palette.skyZenith).toBe("#4c9be8");
+
+    expect(GameConfigSchema.parse(JSON.parse(await readFile(path.join(scaffoldDir, "src/config.json"), "utf8"))).playtestMode).toBe("generic-interactive");
+    expect(AssetsManifestSchema.parse(JSON.parse(await readFile(path.join(scaffoldDir, "src/assets.manifest.json"), "utf8"))).slots).toEqual([]);
+
+    const outDir = path.join(root, "out-harbor");
+    const buildRes = await adapter.validateAndBuild(scaffoldDir, outDir, {
+      timeoutMs: 45_000,
+      maxOutputBytes: 32 * 1024 * 1024,
+    });
+    expect(buildRes.validation.ok).toBe(true);
+    expect(buildRes.artifact?.artifactDigestHex).toMatch(/^[0-9a-f]{64}$/);
+    const builtHtml = await readFile(path.join(outDir, "index.html"), "utf8");
+    const builtCss = await readFile(path.join(outDir, "assets/style.css"), "utf8");
+    expect(builtHtml).toContain('id="pm-editable-document"');
+    expect(builtHtml).not.toMatch(/https?:\/\//i);
+    expect(builtCss).not.toMatch(/https?:\/\//i);
+
+    const profile = adapter.playtestProfile(init.project);
+    expect(profile.requiresWebGL).toBe(true);
+    expect(profile.gameplayMode).toBe("generic-interactive");
+    expect(profile.defaultSceneId).toBe("main");
+    expect(profile.viewports.map((v) => v.id)).toEqual(["desktop", "mobile"]);
+
+    // Full zero-key StudioHost lifecycle: plan -> create -> ensureV1Bootstrapped -> NL color & chaseDistance edits -> undo/redo -> reopen
+    const hostDir = path.join(root, "harbor-host-proj");
+    const { executor, runProfiles } = createFakePassingPlaytest();
+    const host = new StudioHost({ playtest: executor });
+    try {
+      const plan = host.planFastFirstPlayable({ prompt });
+      expect(plan.localPlayable).toMatchObject({
+        eligible: true,
+        engineId: "three-3d",
+        skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+        presetId: "harbor-delivery",
+        artRecipeFamily: "kinetic-arcade-coastal",
+      });
+
+      const created = await host.createProject({
+        targetDir: hostDir,
+        name: plan.localPlayable!.title,
+        engineId: "three-3d",
+        skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+        initialPrompt: prompt,
+        autoBootstrapV1: false,
+      });
+      expect(created.pointers.previewRev).toBeNull();
+      expect(created.constraints?.creatorRequest).toBe(prompt);
+
+      const v1Res = await host.ensureV1Bootstrapped({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(v1Res?.committed).toBe(true);
+      expect(v1Res?.revision?.revision).toBe(1);
+      expect(runProfiles).toHaveLength(1);
+      expect(runProfiles[0]?.requiresWebGL).toBe(true);
+      expect(runProfiles[0]?.experienceProbe?.metric).toEqual({ name: "departedBerth", equals: true });
+      expect(runProfiles[0]?.regressionProbes?.[0]?.metric).toEqual({ name: "gate1Cleared", equals: true });
+
+      // Duplicate ensureV1Bootstrapped is a no-op
+      expect(
+        await host.ensureV1Bootstrapped({
+          projectId: created.project.projectId,
+          projectSessionId: created.projectSessionId,
+        }),
+      ).toBeNull();
+      expect(runProfiles).toHaveLength(1);
+
+      // Baseline 2nd-sentence NL edit #1: normalized pronoun ("改成蓝色" with selected boat-hull) & named ("把小艇改成蓝色")
+      const colorResolution = await host.resolveDeclaredNaturalLanguageEdit({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        selectedEntityId: "boat-hull",
+        text: "改成蓝色",
+      });
+      expect(colorResolution.kind).toBe("edit_command");
+      if (colorResolution.kind === "edit_command") {
+        expect(colorResolution.command.target).toEqual({ kind: "material", entityId: "boat-hull" });
+        expect(colorResolution.command.patch.color).toBe("#3b82f6");
+        const colorAck = await host.dispatchEditCommand({
+          projectId: created.project.projectId,
+          projectSessionId: created.projectSessionId,
+          command: colorResolution.command,
+        });
+        expect(colorAck.result.status).toBe("accepted");
+      }
+      const namedColorResolution = await host.resolveDeclaredNaturalLanguageEdit({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        text: "把小艇改成蓝色",
+      });
+      expect(namedColorResolution.kind).toBe("edit_command");
+
+      // Baseline 2nd-sentence NL edit #2: "把镜头拉远一点" on main-camera chaseDistance (9.5 -> 11)
+      const camResolution = await host.resolveDeclaredNaturalLanguageEdit({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        text: "把镜头拉远一点",
+      });
+      expect(camResolution.kind).toBe("edit_command");
+      if (camResolution.kind === "edit_command") {
+        expect(camResolution.command.target).toEqual({ kind: "camera", entityId: "main-camera" });
+        expect(Number(camResolution.command.patch.chaseDistance)).toBeGreaterThan(9.5);
+        const camAck = await host.dispatchEditCommand({
+          projectId: created.project.projectId,
+          projectSessionId: created.projectSessionId,
+          command: camResolution.command,
+        });
+        expect(camAck.result.status).toBe("accepted");
+      }
+
+      // Undo + Redo
+      const undone = await host.undoEditCommand({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(undone.result.status).toBe("accepted");
+      const afterUndo = await host.getCreatorSessionState({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(afterUndo.documentView.entities.find((e) => e.entityId === "main-camera")?.props.chaseDistance).toBe(9.5);
+
+      const redone = await host.redoEditCommand({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      });
+      expect(redone.result.status).toBe("accepted");
+
+      // Close & cold-reopen offline -> v1 + creatorRequest + edited hull color & chaseDistance survive!
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir: hostDir, autoBootstrapV1: false });
+      expect(reopened.pointers.previewRev).toBe(1);
+      expect(reopened.constraints?.creatorRequest).toBe(prompt);
+      const reopenedCreator = await host.getCreatorSessionState({
+        projectId: reopened.project.projectId,
+        projectSessionId: reopened.projectSessionId,
+      });
+      expect(reopenedCreator.documentView.entities.find((e) => e.entityId === "boat-hull")?.props.color).toBe("#3b82f6");
+      expect(
+        Number(reopenedCreator.documentView.entities.find((e) => e.entityId === "main-camera")?.props.chaseDistance),
+      ).toBeGreaterThan(9.5);
     } finally {
       await host.closeProject().catch(() => {});
     }
