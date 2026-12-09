@@ -1,16 +1,19 @@
+import { createHash } from "node:crypto";
 import { linkSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodePngRgba } from "@pressmake/core";
-import { CANONICAL_TEMPLATE_CATALOG } from "@pressmake/protocol";
+import { CANONICAL_TEMPLATE_CATALOG, PlaytestEvidenceSchema } from "@pressmake/protocol";
 import {
   KNOWN_TEMPLATE_COVER_FILES,
   RecentProjectsStore,
   listAllProjects,
   resolveProjectCoverDataUrl,
 } from "./recent-projects.js";
+import { RecentProjectsCache } from "./recent-projects-cache.js";
 import { writeProjectCoverFile } from "./project-cover-files.js";
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -343,5 +346,384 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     await writeFile(path.join(projectDir, "assets", "title-backdrop.png"), fallback);
     expect(await resolveProjectCoverDataUrl(projectDir, { persistThumbnail: false }))
       .toBe(`data:image/png;base64,${fallback.toString("base64")}`);
+  });
+
+  function createEvidenceLedger(
+    ledgerPath: string,
+    opts: {
+      projectId: string;
+      previewRev: number | null;
+      revisions: Array<{
+        revision: number;
+        artifactDigestHex: string;
+        evidenceId: string;
+        evidenceProjectId?: string;
+        evidenceArtifactDigestHex?: string;
+        evidenceJson: string;
+      }>;
+    },
+  ): void {
+    const db = new DatabaseSync(ledgerPath);
+    try {
+      db.exec(`
+        CREATE TABLE projects (
+          project_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          preview_rev INTEGER,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE playtest_evidence (
+          evidence_id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          attempt_id TEXT NOT NULL DEFAULT '',
+          artifact_digest_hex TEXT NOT NULL,
+          verification_level TEXT NOT NULL,
+          promotable INTEGER NOT NULL,
+          evidence_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE revisions (
+          project_id TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          artifact_digest_hex TEXT NOT NULL,
+          evidence_id TEXT NOT NULL,
+          PRIMARY KEY (project_id, revision)
+        );
+      `);
+      db.prepare("INSERT INTO projects (project_id, name, preview_rev, updated_at) VALUES (?, ?, ?, ?)").run(
+        opts.projectId,
+        "Evidence Game",
+        opts.previewRev,
+        "2026-12-09T00:00:00.000Z",
+      );
+      for (const rev of opts.revisions) {
+        db.prepare(
+          "INSERT INTO playtest_evidence (evidence_id, project_id, attempt_id, artifact_digest_hex, verification_level, promotable, evidence_json, created_at) VALUES (?, ?, '', ?, 'full', 1, ?, ?)",
+        ).run(
+          rev.evidenceId,
+          rev.evidenceProjectId ?? opts.projectId,
+          rev.evidenceArtifactDigestHex ?? rev.artifactDigestHex,
+          rev.evidenceJson,
+          "2026-12-09T00:00:00.000Z",
+        );
+        db.prepare(
+          "INSERT INTO revisions (project_id, revision, artifact_digest_hex, evidence_id) VALUES (?, ?, ?, ?)",
+        ).run(opts.projectId, rev.revision, rev.artifactDigestHex, rev.evidenceId);
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  function makeValidEvidenceJson(opts: {
+    evidenceId: string;
+    artifactDigestHex: string;
+    desktopAction?: { path: string; sha256Hex: string };
+    desktopPlaying?: { path: string; sha256Hex: string };
+    desktopAssertion?: { path: string; sha256Hex: string; passed?: boolean };
+  }): string {
+    const ev = PlaytestEvidenceSchema.parse({
+      evidenceId: opts.evidenceId,
+      artifactDigestHex: opts.artifactDigestHex,
+      testSuiteVersion: "1.0.0",
+      seed: 42,
+      startSceneId: "main",
+      hookDetected: true,
+      verificationLevel: "gameplay_verified",
+      promotable: true,
+      environments: [
+        {
+          browserName: "chromium",
+          browserVersion: "130.0.0.0",
+          gpuBackend: "angle-metal",
+          renderMode: "hardware",
+          webgl2Available: true,
+          viewportId: "desktop",
+          viewportWidth: 1280,
+          viewportHeight: 720,
+        },
+      ],
+      assertions: opts.desktopAssertion
+        ? [
+            {
+              id: "gameplay_playing_frame",
+              viewportId: "desktop",
+              name: "Desktop gameplay",
+              mandatory: true,
+              passed: opts.desktopAssertion.passed ?? true,
+              screenshotPath: opts.desktopAssertion.path,
+              screenshotSha256Hex: opts.desktopAssertion.sha256Hex,
+              tick: 12,
+            },
+          ]
+        : [
+            {
+              id: "boot_ok",
+              viewportId: "desktop",
+              name: "Boot",
+              mandatory: true,
+              passed: true,
+            },
+          ],
+      contactSheetPaths: [],
+      consoleErrors: [],
+      pageErrors: [],
+      durationMs: 250,
+      ...(opts.desktopAction || opts.desktopPlaying
+        ? {
+            visualAssessment: {
+              schemaVersion: 1,
+              artifactDigestHex: opts.artifactDigestHex,
+              rubricVersion: "v1",
+              score0to100: 88,
+              threshold0to100: 70,
+              verdict: "ship",
+              subscores: {
+                heroSilhouette: 88,
+                worldComposition: 88,
+                lightingMaterials: 88,
+                artCohesion: 88,
+                motionEffects: 88,
+                gameplayReadability: 88,
+              },
+              blockingIssues: [],
+              viewportEvidence: [
+                {
+                  viewportId: "desktop",
+                  telemetry: {
+                    lookPreset: "harbor-daylight",
+                    postProcessActive: true,
+                    iblLoaded: true,
+                    renderCapabilityTier: "high",
+                  },
+                  ...(opts.desktopPlaying
+                    ? { playing: { path: opts.desktopPlaying.path, sha256Hex: opts.desktopPlaying.sha256Hex, tick: 8 } }
+                    : {}),
+                  ...(opts.desktopAction
+                    ? { action: { path: opts.desktopAction.path, sha256Hex: opts.desktopAction.sha256Hex, tick: 16 } }
+                    : {}),
+                },
+              ],
+              createdAt: "2026-12-09T00:00:00.000Z",
+            },
+          }
+        : {}),
+      createdAt: "2026-12-09T00:00:00.000Z",
+    });
+    return JSON.stringify(ev);
+  }
+
+  it("resolves Home covers from verified current-revision desktop evidence without faking template/generic assets or writing project files", async () => {
+    const projectDir = path.join(root, "proj-home-evidence");
+    const metaDir = path.join(projectDir, ".pressmake");
+    const evDir = path.join(metaDir, "cas", "evidence", "att-1");
+    await mkdir(evDir, { recursive: true });
+    await mkdir(path.join(projectDir, "assets"), { recursive: true });
+
+    // Put a generic asset and a template cover — Home mode MUST ignore both!
+    await writeFile(path.join(projectDir, "assets", "hero-boat.png"), makeSolidPng(120, 90, 200, 100, 50));
+    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), makeSolidPng(320, 180, 10, 40, 200));
+
+    const v1Action = makeSolidPng(64, 36, 30, 180, 220);
+    const v1Playing = makeSolidPng(64, 36, 40, 140, 190);
+    const v2Action = makeSolidPng(64, 36, 220, 50, 90);
+    const v1ActionSha = createHash("sha256").update(v1Action).digest("hex");
+    const v1PlayingSha = createHash("sha256").update(v1Playing).digest("hex");
+    const v2ActionSha = createHash("sha256").update(v2Action).digest("hex");
+    await writeFile(path.join(evDir, "quality-desktop-action.png"), v1Action);
+    await writeFile(path.join(evDir, "quality-desktop-playing.png"), v1Playing);
+    await writeFile(path.join(evDir, "v2-action.png"), v2Action);
+
+    const digest1 = "a".repeat(64);
+    const digest2 = "b".repeat(64);
+    const ledgerPath = path.join(metaDir, "ledger.sqlite");
+    // Simulate rolled-back project where previewRev is 1 while revision 2 also exists.
+    createEvidenceLedger(ledgerPath, {
+      projectId: "proj-ev-1",
+      previewRev: 1,
+      revisions: [
+        {
+          revision: 1,
+          artifactDigestHex: digest1,
+          evidenceId: "ev-1",
+          evidenceJson: makeValidEvidenceJson({
+            evidenceId: "ev-1",
+            artifactDigestHex: digest1,
+            desktopAction: { path: "evidence/att-1/quality-desktop-action.png", sha256Hex: v1ActionSha },
+            desktopPlaying: { path: "evidence/att-1/quality-desktop-playing.png", sha256Hex: v1PlayingSha },
+          }),
+        },
+        {
+          revision: 2,
+          artifactDigestHex: digest2,
+          evidenceId: "ev-2",
+          evidenceJson: makeValidEvidenceJson({
+            evidenceId: "ev-2",
+            artifactDigestHex: digest2,
+            desktopAction: { path: "evidence/att-1/v2-action.png", sha256Hex: v2ActionSha },
+          }),
+        },
+      ],
+    });
+
+    const localCache = new RecentProjectsCache();
+    const url = await resolveProjectCoverDataUrl(projectDir, {
+      skeletonId: "sunlit-cove",
+      templateMediaDirs: [mediaDir],
+      coverPurpose: "home",
+      projectId: "proj-ev-1",
+      previewRev: 1,
+      persistThumbnail: true, // Home must force no-write even if caller passed true!
+      cache: localCache,
+    });
+    expect(url).toBe(`data:image/png;base64,${v1Action.toString("base64")}`);
+    // Must not persist cover.png into the project directory
+    const metaFiles = await readdir(metaDir);
+    expect(metaFiles).not.toContain("cover.png");
+
+    // Rollback check: asking for rev 2 when DB preview_rev is 1 must return null (no borrowing higher revision!).
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        skeletonId: "sunlit-cove",
+        templateMediaDirs: [mediaDir],
+        coverPurpose: "home",
+        projectId: "proj-ev-1",
+        previewRev: 2,
+        cache: localCache,
+      }),
+    ).toBeNull();
+
+    // v0 draft with no explicit/named cover must return null in Home mode (never borrow template or generic assets!).
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        skeletonId: "sunlit-cove",
+        templateMediaDirs: [mediaDir],
+        coverPurpose: "home",
+        projectId: "proj-ev-1",
+        previewRev: null,
+        cache: localCache,
+      }),
+    ).toBeNull();
+  });
+
+  it("supports passed desktop assertion fallback with legacy relocated path and rejects tampered, corrupt, or escaping evidence", async () => {
+    const projectDir = path.join(root, "proj-home-reloc");
+    const metaDir = path.join(projectDir, ".pressmake");
+    const evDir = path.join(metaDir, "cas", "evidence", "att-reloc");
+    await mkdir(evDir, { recursive: true });
+
+    const frame = makeSolidPng(80, 45, 70, 210, 120);
+    const frameSha = createHash("sha256").update(frame).digest("hex");
+    const framePath = path.join(evDir, "desktop-gameplay.png");
+    await writeFile(framePath, frame);
+
+    const digest = "c".repeat(64);
+    const ledgerPath = path.join(metaDir, "ledger.sqlite");
+    // 1. Legacy absolute path from moved project directory -> re-rooted safely inside evidence dir.
+    createEvidenceLedger(ledgerPath, {
+      projectId: "proj-reloc",
+      previewRev: 1,
+      revisions: [
+        {
+          revision: 1,
+          artifactDigestHex: digest,
+          evidenceId: "ev-reloc",
+          evidenceJson: makeValidEvidenceJson({
+            evidenceId: "ev-reloc",
+            artifactDigestHex: digest,
+            desktopAssertion: {
+              path: "/old/location/proj/.pressmake/cas/evidence/att-reloc/desktop-gameplay.png",
+              sha256Hex: frameSha,
+            },
+          }),
+        },
+      ],
+    });
+    const cache = new RecentProjectsCache();
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        coverPurpose: "home",
+        projectId: "proj-reloc",
+        previewRev: 1,
+        cache,
+      }),
+    ).toBe(`data:image/png;base64,${frame.toString("base64")}`);
+
+    // 2. Wrong digest (tampered evidence PNG) -> must return null.
+    await writeFile(framePath, makeSolidPng(80, 45, 255, 0, 0));
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        coverPurpose: "home",
+        projectId: "proj-reloc",
+        previewRev: 1,
+        cache,
+      }),
+    ).toBeNull();
+
+    // 3. Corrupt PNG bytes matching digest -> must fail PNG decode and return null.
+    const corrupt = Buffer.from("not-a-valid-png-payload");
+    const corruptSha = createHash("sha256").update(corrupt).digest("hex");
+    await writeFile(framePath, corrupt);
+    await rm(ledgerPath);
+    createEvidenceLedger(ledgerPath, {
+      projectId: "proj-reloc",
+      previewRev: 1,
+      revisions: [
+        {
+          revision: 1,
+          artifactDigestHex: digest,
+          evidenceId: "ev-corrupt",
+          evidenceJson: makeValidEvidenceJson({
+            evidenceId: "ev-corrupt",
+            artifactDigestHex: digest,
+            desktopAssertion: {
+              path: "evidence/att-reloc/desktop-gameplay.png",
+              sha256Hex: corruptSha,
+            },
+          }),
+        },
+      ],
+    });
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        coverPurpose: "home",
+        projectId: "proj-reloc",
+        previewRev: 1,
+        cache,
+      }),
+    ).toBeNull();
+
+    // 4. Out-of-bounds path traversal -> must return null.
+    const outsidePng = makeSolidPng(40, 22, 12, 34, 56);
+    const outsideSha = createHash("sha256").update(outsidePng).digest("hex");
+    await writeFile(path.join(root, "escape.png"), outsidePng);
+    await rm(ledgerPath);
+    createEvidenceLedger(ledgerPath, {
+      projectId: "proj-reloc",
+      previewRev: 1,
+      revisions: [
+        {
+          revision: 1,
+          artifactDigestHex: digest,
+          evidenceId: "ev-escape",
+          evidenceJson: makeValidEvidenceJson({
+            evidenceId: "ev-escape",
+            artifactDigestHex: digest,
+            desktopAssertion: {
+              path: path.join(root, "escape.png"),
+              sha256Hex: outsideSha,
+            },
+          }),
+        },
+      ],
+    });
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        coverPurpose: "home",
+        projectId: "proj-reloc",
+        previewRev: 1,
+        cache,
+      }),
+    ).toBeNull();
   });
 });

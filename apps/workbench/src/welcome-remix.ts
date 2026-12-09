@@ -1,9 +1,13 @@
-import { CANONICAL_TEMPLATE_CATALOG, type CanonicalTemplateSpec } from "@pressmake/protocol";
+import {
+  CANONICAL_TEMPLATE_CATALOG,
+  LOCAL_HARBOR_POST_SKELETON_ID,
+  LOCAL_PLAYABLE_PILOTS,
+  type CanonicalTemplateSpec,
+} from "@pressmake/protocol";
 import type { WorkbenchLocale } from "./i18n.js";
 import {
   KNOWN_TEMPLATE_COVER_IMAGES,
   clearElementChildren,
-  createBlankStartCard,
   engineShortDimensionLabel,
   resolveTemplateCoverImage,
 } from "./rail-templates-craft/index.js";
@@ -25,6 +29,7 @@ export interface WelcomeRemixCardSpec {
   coverImage: string | null;
   palette: readonly [string, string, string];
   remixPrompt: string;
+  initialPrompt?: string;
   engineLabel: string;
   badgeText: string;
   featuredRank: number;
@@ -35,6 +40,8 @@ export interface BuildWelcomeRemixOptions {
   godotEnabled?: boolean;
   filter?: WelcomeRemixFilter;
   maxFeaturedAll?: number;
+  maxPerFilter?: number;
+  locale?: WorkbenchLocale;
 }
 
 export interface RenderWelcomeRemixCallbacks {
@@ -42,13 +49,41 @@ export interface RenderWelcomeRemixCallbacks {
   locale?: WorkbenchLocale;
   onPlay: (card: WelcomeRemixCardSpec) => void;
   onRemix: (card: WelcomeRemixCardSpec) => void;
-  onBlankStart?: () => void;
+}
+
+const HARBOR_PILOT_SPEC = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
+
+export const HARBOR_POST_PILOT_TEMPLATE: StudioTemplateCatalogItem & {
+  readonly initialPromptZh: string;
+  readonly initialPromptEn: string;
+} = Object.freeze({
+  skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+  engineId: "three-3d" as const,
+  name: HARBOR_PILOT_SPEC.defaultTitleEn,
+  nameZh: HARBOR_PILOT_SPEC.defaultTitleZh,
+  genre: "轻艇航行 · 浮标投递",
+  aspect: "16:9" as const,
+  tagline: "开小艇穿梭浮标、把信送到港湾码头，离线零配置即玩",
+  defaultSceneId: HARBOR_PILOT_SPEC.defaultSceneId,
+  coverImage: KNOWN_TEMPLATE_COVER_IMAGES[LOCAL_HARBOR_POST_SKELETON_ID]!,
+  palette: ["#1E4E6E", "#2E86AB", "#F59E0B"] as const,
+  highlights: ["3D 轻艇航行", "浮标投递", "离线即玩"] as const,
+  starterPromptRecipes: [
+    "把小艇改成红白帆船配色，加入海鸥与更明媚的晨光海湾",
+  ] as const,
+  initialPromptZh: HARBOR_PILOT_SPEC.welcomeExampleZh,
+  initialPromptEn: HARBOR_PILOT_SPEC.welcomeExampleEn,
+});
+
+export function getHarborPilotInitialPrompt(locale: WorkbenchLocale = "zh-CN"): string {
+  return locale === "en-US" ? HARBOR_POST_PILOT_TEMPLATE.initialPromptEn : HARBOR_POST_PILOT_TEMPLATE.initialPromptZh;
 }
 
 const FEATURED_SKELETON_ORDER: readonly string[] = [
-  "sunlit-cove",
+  LOCAL_HARBOR_POST_SKELETON_ID,
   "toy-warehouse-night-race",
   "reedlight-post",
+  "sunlit-cove",
   "neon-survivor",
   "voxel-arena",
   "gate-rush",
@@ -71,7 +106,7 @@ export function resolveRemixPromptSuggestion(
   return `基于「${template.nameZh}」${FALLBACK_REMIX_PROMPT}`;
 }
 
-function collectTemplates(catalog?: readonly StudioEngineCatalogItem[]): StudioTemplateCatalogItem[] {
+function collectBaseTemplates(catalog?: readonly StudioEngineCatalogItem[]): StudioTemplateCatalogItem[] {
   if (catalog && catalog.length > 0) {
     const merged: StudioTemplateCatalogItem[] = [];
     const seen = new Set<string>();
@@ -100,6 +135,32 @@ function collectTemplates(catalog?: readonly StudioEngineCatalogItem[]): StudioT
   }));
 }
 
+/**
+ * Deduplicated selectable template catalog including the offline Harbor Post 3D pilot card.
+ * Excludes blank starters; includes Godot templates only when `godotEnabled` is true.
+ */
+export function collectSelectableTemplates(
+  catalog?: readonly StudioEngineCatalogItem[],
+  godotEnabled = false,
+): StudioTemplateCatalogItem[] {
+  const base = collectBaseTemplates(catalog).filter((tpl) => godotEnabled || tpl.engineId !== "godot-4");
+  const merged: StudioTemplateCatalogItem[] = [];
+  const seen = new Set<string>();
+  for (const tpl of [HARBOR_POST_PILOT_TEMPLATE, ...base]) {
+    if (seen.has(tpl.skeletonId)) continue;
+    seen.add(tpl.skeletonId);
+    merged.push(tpl);
+  }
+  return merged;
+}
+
+export function countSelectableTemplates(
+  catalog?: readonly StudioEngineCatalogItem[],
+  godotEnabled = false,
+): number {
+  return collectSelectableTemplates(catalog, godotEnabled).length;
+}
+
 function featuredRankFor(skeletonId: string): number {
   const idx = FEATURED_SKELETON_ORDER.indexOf(skeletonId);
   return idx === -1 ? FEATURED_SKELETON_ORDER.length + 100 : idx;
@@ -108,8 +169,8 @@ function featuredRankFor(skeletonId: string): number {
 export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): WelcomeRemixCardSpec[] {
   const godotEnabled = Boolean(options.godotEnabled);
   const filter: WelcomeRemixFilter = options.filter ?? "all";
-  const templates = collectTemplates(options.catalog)
-    .filter((tpl) => godotEnabled || tpl.engineId !== "godot-4");
+  const locale: WorkbenchLocale = options.locale ?? "zh-CN";
+  const templates = collectSelectableTemplates(options.catalog, godotEnabled);
 
   const cards: WelcomeRemixCardSpec[] = templates.map((tpl) => {
     const engineShort = tpl.engineId === "three-3d" ? "3D" : tpl.engineId === "godot-4" ? "Godot 4" : "2D";
@@ -124,6 +185,9 @@ export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): 
       coverImage: resolveTemplateCoverImage(tpl),
       palette: tpl.palette,
       remixPrompt: resolveRemixPromptSuggestion(tpl),
+      ...(tpl.skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
+        ? { initialPrompt: getHarborPilotInitialPrompt(locale) }
+        : {}),
       engineLabel: engineDisplayName(tpl.engineId),
       badgeText: `${engineShort} · ${tpl.aspect}`,
       featuredRank: featuredRankFor(tpl.skeletonId),
@@ -131,34 +195,31 @@ export function buildWelcomeRemixCards(options: BuildWelcomeRemixOptions = {}): 
   });
 
   cards.sort((a, b) => a.featuredRank - b.featuredRank);
-  return filterWelcomeRemixCards(cards, filter, options.maxFeaturedAll);
+  return filterWelcomeRemixCards(cards, filter, options.maxFeaturedAll, options.maxPerFilter);
 }
 
 export function filterWelcomeRemixCards(
   cards: readonly WelcomeRemixCardSpec[],
   filter: WelcomeRemixFilter = "all",
-  maxFeaturedAll = 3,
+  maxFeaturedAll = 4,
+  maxPerFilter = 4,
 ): WelcomeRemixCardSpec[] {
   if (filter === "all") {
     return cards.slice(0, Math.max(1, maxFeaturedAll));
   }
-  return cards.filter((card) => card.engineId === filter);
+  return cards.filter((card) => card.engineId === filter).slice(0, Math.max(1, maxPerFilter));
 }
 
 export function getWelcomeRemixFilterOptions(
-  godotEnabled: boolean,
+  _godotEnabled: boolean,
   locale: WorkbenchLocale = "zh-CN",
 ): Array<{ id: WelcomeRemixFilter; label: string; i18nKey: string }> {
   const isEn = locale === "en-US";
-  const base: Array<{ id: WelcomeRemixFilter; label: string; i18nKey: string }> = [
-    { id: "all", label: isEn ? "Featured" : "精选推荐", i18nKey: "tpl.filterAll" },
-    { id: "three-3d", label: isEn ? "3D" : "3D 精选", i18nKey: "tpl.filter3d" },
-    { id: "phaser-2d", label: isEn ? "2D" : "2D 精选", i18nKey: "tpl.filter2d" },
+  return [
+    { id: "all", label: isEn ? "Featured" : "推荐", i18nKey: "tpl.filterAll" },
+    { id: "three-3d", label: "3D", i18nKey: "tpl.filter3d" },
+    { id: "phaser-2d", label: "2D", i18nKey: "tpl.filter2d" },
   ];
-  if (godotEnabled) {
-    base.push({ id: "godot-4", label: "Godot 4", i18nKey: "tpl.filterGodot" });
-  }
-  return base;
 }
 
 export function renderWelcomeRemixFilters(
@@ -173,7 +234,7 @@ export function renderWelcomeRemixFilters(
   for (const option of getWelcomeRemixFilterOptions(godotEnabled, options?.locale ?? "zh-CN")) {
     const pill = document.createElement("button");
     pill.type = "button";
-    pill.className = `welcome-remix-filter-pill${activeFilter === option.id ? " active" : ""}`;
+    pill.className = `welcome-remix-filter-pill pm-filter-link${activeFilter === option.id ? " active is-active" : ""}`;
     pill.dataset.remixFilter = option.id;
     pill.setAttribute("aria-pressed", String(activeFilter === option.id));
     pill.setAttribute("data-i18n", option.i18nKey);
@@ -211,19 +272,20 @@ export function renderWelcomeRemixGallery(
 
   for (const card of cards) {
     const article = document.createElement("article");
-    article.className = "welcome-remix-card welcome-quick-card";
+    article.className = "welcome-remix-card welcome-quick-card pm-card";
     article.dataset.remixSkeleton = card.skeletonId;
     article.dataset.quickSkeleton = card.skeletonId;
     article.dataset.remixEngine = card.engineId;
 
     const media = document.createElement("div");
-    media.className = "welcome-remix-media pm-arcade-cover";
+    media.className = "welcome-remix-media pm-arcade-cover pm-art";
     if (card.coverImage) {
       const img = document.createElement("img");
       img.className = "welcome-remix-thumb pm-arcade-cover-img";
       img.src = card.coverImage;
       img.alt = isEn ? `${card.name} live artwork` : `${card.nameZh}实机画面`;
       img.loading = "lazy";
+      img.decoding = "async";
       img.addEventListener("error", () => {
         img.remove();
         if (!media.querySelector(".welcome-remix-fallback-cover")) {
@@ -235,35 +297,13 @@ export function renderWelcomeRemixGallery(
       media.appendChild(buildCoverFallback(card));
     }
 
-    // Apple Arcade hover scrim (zero plastic corner badges obstructing artwork)
-    const scrim = document.createElement("div");
-    scrim.className = "pm-arcade-hover-scrim";
-
-    const desc = document.createElement("p");
-    desc.className = "pm-arcade-hover-desc welcome-remix-desc";
-    desc.textContent = card.tagline;
-
+    // Calm Plan A frosted-glass hover/focus actions (no solid white CTA, no corner badges)
     const actions = document.createElement("div");
-    actions.className = "pm-arcade-hover-actions welcome-remix-actions";
-
-    const playBtn = document.createElement("button");
-    playBtn.type = "button";
-    playBtn.className = "outline-btn welcome-remix-play-btn welcome-quick-play-cta pm-arcade-play-pill";
-    playBtn.dataset.quickEngine = card.engineId;
-    playBtn.dataset.quickSkeleton = card.skeletonId;
-    playBtn.dataset.quickName = card.name;
-    playBtn.dataset.remixAction = "play";
-    playBtn.setAttribute("data-i18n", "tpl.playNow");
-    playBtn.disabled = disabled;
-    playBtn.textContent = isEn ? "▶ Play Now" : "▶ 立刻开玩";
-    playBtn.addEventListener("click", (ev) => {
-      ev?.stopPropagation?.();
-      callbacks.onPlay(card);
-    });
+    actions.className = "pm-card-actions welcome-remix-actions";
 
     const remixBtn = document.createElement("button");
     remixBtn.type = "button";
-    remixBtn.className = "primary-btn welcome-remix-cta pm-arcade-remix-pill";
+    remixBtn.className = "welcome-remix-cta pm-glass-pill pm-remix-pill";
     remixBtn.dataset.quickEngine = card.engineId;
     remixBtn.dataset.quickSkeleton = card.skeletonId;
     remixBtn.dataset.quickName = card.name;
@@ -272,52 +312,49 @@ export function renderWelcomeRemixGallery(
     remixBtn.setAttribute("data-i18n", "tpl.remixAction");
     remixBtn.title = card.remixPrompt;
     remixBtn.disabled = disabled;
-    remixBtn.textContent = isEn ? "Remix" : "一键 Remix";
+    remixBtn.textContent = isEn ? "Remix" : "改编";
     remixBtn.addEventListener("click", (ev) => {
       ev?.stopPropagation?.();
       callbacks.onRemix(card);
     });
 
-    actions.append(playBtn, remixBtn);
-    scrim.append(desc, actions);
-    media.appendChild(scrim);
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "welcome-remix-play-btn welcome-quick-play-cta pm-glass-pill pm-play-pill";
+    playBtn.dataset.quickEngine = card.engineId;
+    playBtn.dataset.quickSkeleton = card.skeletonId;
+    playBtn.dataset.quickName = card.name;
+    playBtn.dataset.remixAction = "play";
+    playBtn.setAttribute("data-i18n", "tpl.playNow");
+    playBtn.disabled = disabled;
+    playBtn.textContent = isEn ? "Play" : "立即试玩";
+    playBtn.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      callbacks.onPlay(card);
+    });
+
+    actions.append(remixBtn, playBtn);
+    media.appendChild(actions);
     media.addEventListener("click", () => {
       if (!disabled) callbacks.onPlay(card);
     });
 
-    // Quiet below-canvas Apple Arcade typography
+    // Quiet below-canvas Plan A typography
     const body = document.createElement("div");
-    body.className = "welcome-remix-body pm-arcade-meta";
+    body.className = "welcome-remix-body pm-card-meta";
 
-    const titleRow = document.createElement("div");
-    titleRow.className = "welcome-remix-title-row pm-arcade-meta-row1";
-    const title = document.createElement("strong");
-    title.className = "welcome-remix-title pm-arcade-title";
+    const title = document.createElement("div");
+    title.className = "welcome-remix-title pm-card-title";
     title.textContent = isEn ? card.name : card.nameZh;
-    const dim = document.createElement("span");
-    dim.className = "pm-arcade-dim";
-    dim.textContent = engineShortDimensionLabel(card.engineId);
-    titleRow.append(title, dim);
 
-    const subRow = document.createElement("div");
-    subRow.className = "pm-arcade-meta-row2";
-    const tag = document.createElement("span");
-    tag.className = "welcome-remix-tag";
-    tag.textContent = card.genre;
-    subRow.appendChild(tag);
+    const sub = document.createElement("div");
+    sub.className = "welcome-remix-tag pm-card-sub";
+    const dimLabel = engineShortDimensionLabel(card.engineId);
+    const cleanGenre = card.genre.replace(new RegExp(`^${dimLabel}\\s*[·\\-]?\\s*`, "i"), "").trim() || card.genre;
+    sub.textContent = `${dimLabel} · ${cleanGenre}`;
 
-    body.append(titleRow, subRow);
+    body.append(title, sub);
     article.append(media, body);
     container.appendChild(article);
-  }
-
-  if (callbacks.onBlankStart) {
-    container.appendChild(
-      createBlankStartCard({
-        locale,
-        disabled,
-        onClick: callbacks.onBlankStart,
-      }),
-    );
   }
 }

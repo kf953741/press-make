@@ -32,6 +32,7 @@ export interface CoverFileStat {
   mtimeKey: string;
   size: number;
   fileIdentity?: string;
+  verifiedSourceSha256Hex?: string;
 }
 
 export interface DirectoryRegularFiles {
@@ -160,7 +161,7 @@ async function isDiskSnapshotCurrent(root: string, snapshot: CachedDiskBytesEntr
   }
 }
 
-function ledgerSignature(ledgerPath: string): string {
+export function ledgerSignature(ledgerPath: string): string {
   // SQLite also opens the WAL/SHM by name, so validate them even on a cache hit.
   assertNoSymlinkPathSync(ledgerPath, { leaf: "file" });
   const ledger = lstatSync(ledgerPath, { bigint: true });
@@ -212,7 +213,10 @@ class BoundedLruCache<K, V> {
 }
 
 export function computeCoverCacheKey(stat: CoverFileStat, bundledInAsar = false): string {
-  return `${bundledInAsar ? "asar" : "fs"}\0${stat.canonicalPath}\0${stat.mtimeKey}\0${stat.size}\0${stat.fileIdentity ?? ""}`;
+  const base = `${bundledInAsar ? "asar" : "fs"}\0${stat.canonicalPath}\0${stat.mtimeKey}\0${stat.size}\0${stat.fileIdentity ?? ""}`;
+  return stat.verifiedSourceSha256Hex
+    ? `${base}\0sha256:${stat.verifiedSourceSha256Hex.toLowerCase()}`
+    : base;
 }
 
 export function computeCoverDiskHash(stat: CoverFileStat): string {

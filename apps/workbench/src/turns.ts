@@ -1698,6 +1698,77 @@ export function createTurnController(context: TurnControllerContext) {
     return [...locations, ...promptLines.filter((line) => !locations.includes(line))].join("\n");
   }
 
+  const attachmentsByOwner = new Map<string, UserPromptImageAttachment[]>();
+  const attachmentReadGenByOwner = new Map<string, number>();
+  const readingCountByOwner = new Map<string, number>();
+  let activeAttachmentOwner = "workspace";
+  let onHomeAttachmentsChanged: (() => void) | null = null;
+
+  function getAttachmentReadGen(owner: string): number {
+    return attachmentReadGenByOwner.get(owner) ?? 0;
+  }
+
+  function bumpAttachmentReadGen(owner: string): number {
+    const next = getAttachmentReadGen(owner) + 1;
+    attachmentReadGenByOwner.set(owner, next);
+    return next;
+  }
+
+  function syncActiveOwnerStore(): void {
+    if (localState.composerAttachments.length === 0) {
+      attachmentsByOwner.delete(activeAttachmentOwner);
+    } else {
+      attachmentsByOwner.set(activeAttachmentOwner, [...localState.composerAttachments]);
+    }
+  }
+
+  function setAttachmentOwner(owner: string): void {
+    syncActiveOwnerStore();
+    if (activeAttachmentOwner === owner) {
+      renderComposerAttachments();
+      return;
+    }
+    activeAttachmentOwner = owner;
+    const saved = attachmentsByOwner.get(owner);
+    localState.composerAttachments = saved ? [...saved] : [];
+    if (owner === "home") {
+      // Point-edit bindings are strictly workspace-exclusive.
+      localState.composerAttachments = localState.composerAttachments.filter((item) => !pointEditSamples.has(item.id));
+    }
+    renderComposerAttachments();
+  }
+
+  function getDraftAttachments(owner: string): UserPromptImageAttachment[] {
+    if (owner === activeAttachmentOwner) {
+      return [...localState.composerAttachments];
+    }
+    return [...(attachmentsByOwner.get(owner) ?? [])];
+  }
+
+  function setDraftAttachments(owner: string, items: readonly UserPromptImageAttachment[]): void {
+    bumpAttachmentReadGen(owner);
+    const copy = [...items].slice(0, MAX_COMPOSER_ATTACHMENTS);
+    if (copy.length === 0) attachmentsByOwner.delete(owner);
+    else attachmentsByOwner.set(owner, copy);
+    if (owner === activeAttachmentOwner) {
+      localState.composerAttachments = [...copy];
+      renderComposerAttachments();
+    }
+  }
+
+  function clearDraftAttachments(owner: string): void {
+    setDraftAttachments(owner, []);
+  }
+
+  function isReadingDraftAttachments(owner?: string): boolean {
+    const target = owner ?? activeAttachmentOwner;
+    return (readingCountByOwner.get(target) ?? 0) > 0;
+  }
+
+  function setOnHomeAttachmentsChanged(listener: (() => void) | null): void {
+    onHomeAttachmentsChanged = listener;
+  }
+
   function syncComposerPlaceholder(): void {
     const items = localState.composerAttachments;
     if (hasPointEditAttachments(items)) {
@@ -1717,6 +1788,7 @@ export function createTurnController(context: TurnControllerContext) {
   }
 
   function renderComposerAttachments(): void {
+    syncActiveOwnerStore();
     syncComposerPlaceholder();
     dom.composerAttachmentsRow.innerHTML = "";
     const items = localState.composerAttachments;
@@ -1753,11 +1825,14 @@ export function createTurnController(context: TurnControllerContext) {
       rm.type = "button";
       rm.className = "composer-att-remove";
       rm.title = "移除此参考图";
+      rm.setAttribute("aria-label", `移除参考图 ${att.name ?? ""}`.trim());
       rm.textContent = "×";
       rm.addEventListener("click", () => {
+        const ownerAtClick = activeAttachmentOwner;
         localState.composerAttachments = localState.composerAttachments.filter((item) => item.id !== att.id);
         pointEditSamples.delete(att.id);
         renderComposerAttachments();
+        if (ownerAtClick === "home") onHomeAttachmentsChanged?.();
       });
 
       chip.append(img, name, rm);
@@ -1828,32 +1903,68 @@ export function createTurnController(context: TurnControllerContext) {
     };
   }
 
-  async function addComposerImageFiles(files: readonly File[]): Promise<void> {
+  async function addComposerImageFiles(files: readonly File[], explicitOwner?: string): Promise<void> {
+    const owner = explicitOwner ?? activeAttachmentOwner;
+    const initialSessionId = projectState.snapshot?.projectSessionId ?? null;
+    const readGen = getAttachmentReadGen(owner);
+    const isOwnerStillValid = (): boolean => {
+      if (getAttachmentReadGen(owner) !== readGen) return false;
+      if (owner !== "home") {
+        const currentSessionId = projectState.snapshot?.projectSessionId ?? null;
+        if (owner === "workspace") {
+          if (currentSessionId !== initialSessionId) return false;
+        } else if (currentSessionId !== owner) {
+          return false;
+        }
+      }
+      return true;
+    };
+    readingCountByOwner.set(owner, (readingCountByOwner.get(owner) ?? 0) + 1);
     let added = 0;
-    for (const file of files) {
-      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(file.type.toLowerCase() as UserPromptImageAttachment["mediaType"])) {
-        shell.showToast(`跳过不支持的格式：${file.name || file.type}（仅支持 PNG / JPEG / WebP）`);
-        continue;
-      }
-      if (localState.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
-        shell.showToast(`最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张参考图`);
-        break;
-      }
-      try {
-        const att = await downscaleImageFileToAttachment(file);
-        const res = appendComposerAttachment(localState.composerAttachments, att);
-        if (!res.ok) {
-          shell.showToast(res.reason);
+    try {
+      for (const file of files) {
+        if (!isOwnerStillValid()) break;
+        if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(file.type.toLowerCase() as UserPromptImageAttachment["mediaType"])) {
+          shell.showToast(`跳过不支持的格式：${file.name || file.type}（仅支持 PNG / JPEG / WebP）`);
           continue;
         }
-        localState.composerAttachments = res.next;
-        added++;
-      } catch (err) {
-        shell.showToast(`添加图片失败：${err instanceof Error ? err.message : String(err)}`);
+        const currentList = getDraftAttachments(owner);
+        if (currentList.length >= MAX_COMPOSER_ATTACHMENTS) {
+          shell.showToast(`最多附带 ${MAX_COMPOSER_ATTACHMENTS} 张参考图`);
+          break;
+        }
+        try {
+          const att = await downscaleImageFileToAttachment(file);
+          if (!isOwnerStillValid()) break;
+          const latestList = getDraftAttachments(owner);
+          const res = appendComposerAttachment(latestList, att);
+          if (!res.ok) {
+            shell.showToast(res.reason);
+            continue;
+          }
+          attachmentsByOwner.set(owner, res.next);
+          if (owner === activeAttachmentOwner) {
+            localState.composerAttachments = [...res.next];
+          }
+          added++;
+        } catch (err) {
+          if (isOwnerStillValid()) {
+            shell.showToast(`添加图片失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
       }
+    } finally {
+      const remaining = Math.max(0, (readingCountByOwner.get(owner) ?? 1) - 1);
+      if (remaining === 0) readingCountByOwner.delete(owner);
+      else readingCountByOwner.set(owner, remaining);
     }
-    if (added > 0) {
-      renderComposerAttachments();
+    if (added > 0 && isOwnerStillValid()) {
+      if (owner === activeAttachmentOwner) {
+        renderComposerAttachments();
+      }
+      if (owner === "home") {
+        onHomeAttachmentsChanged?.();
+      }
       shell.showToast(`已添加 ${added} 张参考图`);
     }
   }
@@ -2008,13 +2119,20 @@ export function createTurnController(context: TurnControllerContext) {
     return null;
   }
 
-  let pendingComposerTurn: { turnToken: string; onStarted: () => void } | null = null;
+  let pendingComposerTurn: {
+    turnToken: string;
+    onStarted: () => void;
+    onAttemptStarted?: (attemptId: string) => void;
+  } | null = null;
 
-  function settleComposerTurnStart(turnToken: string, started: boolean): void {
+  function settleComposerTurnStart(turnToken: string, started: boolean, attemptId?: string): void {
     if (pendingComposerTurn?.turnToken !== turnToken) return;
-    const { onStarted } = pendingComposerTurn;
+    const { onStarted, onAttemptStarted } = pendingComposerTurn;
     pendingComposerTurn = null;
-    if (started) onStarted();
+    if (started) {
+      if (attemptId) onAttemptStarted?.(attemptId);
+      onStarted();
+    }
   }
 
   async function runAiPlanTurn(
@@ -2214,6 +2332,7 @@ export function createTurnController(context: TurnControllerContext) {
       authorizedRuleChangeIds?: string[];
       approvedPlanId?: string;
       onStarted?: () => void;
+      onAttemptStarted?: (attemptId: string) => void;
       beforeSubmit?: () => boolean;
       retryAttempt?: number;
     },
@@ -2339,7 +2458,13 @@ export function createTurnController(context: TurnControllerContext) {
             (!approvingLockedRules && !context.settings.isAiReady())) return;
       }
       if (opts?.retryAttempt === undefined && opts?.beforeSubmit && !opts.beforeSubmit()) return;
-      if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
+      if (opts?.onStarted || opts?.onAttemptStarted) {
+        pendingComposerTurn = {
+          turnToken,
+          onStarted: opts.onStarted ?? (() => {}),
+          ...(opts.onAttemptStarted ? { onAttemptStarted: opts.onAttemptStarted } : {}),
+        };
+      }
       const effectiveEffortMode: TurnEffortMode = creatorPolicies?.autoEffortMode ? "auto" : localState.composerEffortMode;
       const res = await desktop.submitAgentTurn({
         projectId: snap.project.projectId,
@@ -3129,6 +3254,42 @@ export function createTurnController(context: TurnControllerContext) {
         void addComposerImageFiles(images);
       }
     });
+    // Home Hero Composer Reference Image Paste / Drag-and-Drop (shared pipeline, pinned to "home" owner)
+    dom.welcomeHeroForm?.addEventListener("paste", (ev) => {
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length > 0) {
+        ev.preventDefault();
+        void addComposerImageFiles(imageFiles, "home");
+      }
+    });
+    dom.welcomeHeroForm?.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types && Array.from(ev.dataTransfer.types).includes("Files")) {
+        ev.preventDefault();
+        dom.welcomeHeroForm.classList.add("is-drag-over");
+      }
+    });
+    dom.welcomeHeroForm?.addEventListener("dragleave", (ev) => {
+      if (!dom.welcomeHeroForm.contains(ev.relatedTarget as Node | null)) {
+        dom.welcomeHeroForm.classList.remove("is-drag-over");
+      }
+    });
+    dom.welcomeHeroForm?.addEventListener("drop", (ev) => {
+      dom.welcomeHeroForm.classList.remove("is-drag-over");
+      const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+      const images = files.filter((f) => f.type.startsWith("image/"));
+      if (images.length > 0) {
+        ev.preventDefault();
+        void addComposerImageFiles(images, "home");
+      }
+    });
     dom.btnCancelTurn.addEventListener("click", () => {
       if (localState.enhancingPrompt && localState.activeEnhanceSilent && !turnState.isMutatingTurn) {
         cancelComposerEnhance(true);
@@ -3523,14 +3684,15 @@ export function createTurnController(context: TurnControllerContext) {
         if (!seqEv.turnToken?.startsWith("ext-")) {
           turnState.pendingConflictRetry = null;
         }
-        if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken) {
-          settleComposerTurnStart(seqEv.turnToken, true);
-        }
+        const startedAttemptId = typeof ev.attemptId === "string" ? ev.attemptId : undefined;
         if (
-          typeof ev.attemptId === "string" &&
+          startedAttemptId &&
           (!seqEv.turnToken || !turnState.activeTurnToken || seqEv.turnToken === turnState.activeTurnToken)
         ) {
-          turnState.activeAttemptId = ev.attemptId;
+          turnState.activeAttemptId = startedAttemptId;
+        }
+        if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken) {
+          settleComposerTurnStart(seqEv.turnToken, true, startedAttemptId);
         }
         turnState.activeTurnPhase = "准备更新";
         if (turnState.isMutatingTurn) {
@@ -3999,25 +4161,51 @@ export function createTurnController(context: TurnControllerContext) {
     }
   }
 
-  async function submitWelcomeOriginalFirstTurn(snap: StudioProjectSnapshot, isCurrent: () => boolean): Promise<void> {
+  async function submitWelcomeOriginalFirstTurn(
+    snap: StudioProjectSnapshot,
+    isCurrent: () => boolean,
+    opts?: {
+      userAttachments?: UserPromptImageAttachment[];
+      onAttemptStarted?: (attemptId: string) => void;
+    },
+  ): Promise<void> {
     const request = snap.constraints?.creatorRequest;
     const prompt = snap.constraints?.firstPlayablePrompt;
     if (!request || !prompt || !snap.project.preparedOriginal || snap.pointers.previewRev !== null || !isCurrent()) return;
+    const submittedAttachments = opts?.userAttachments?.length ? [...opts.userAttachments] : undefined;
     await runAiAgentTurn(prompt, {
       originalIntent: request,
+      ...(submittedAttachments ? { userAttachments: submittedAttachments } : {}),
+      ...(opts?.onAttemptStarted ? { onAttemptStarted: opts.onAttemptStarted } : {}),
       beforeSubmit: isCurrent,
       onStarted: () => {
         if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
         if (dom.composerInput.value === request) setComposerPromptText("", false);
-        context.stream.addNote("user", request);
+        if (submittedAttachments) {
+          const submittedIds = new Set(submittedAttachments.map((item) => item.id));
+          const remaining = getDraftAttachments(snap.projectSessionId).filter((item) => !submittedIds.has(item.id));
+          setDraftAttachments(snap.projectSessionId, remaining);
+        }
+        context.stream.addNote("user", request, {
+          ...(submittedAttachments ? { userAttachments: submittedAttachments } : {}),
+        });
       },
     });
   }
 
   function resetComposerAttachments(): void {
-    localState.composerAttachments = [];
+    const projectOwner = projectState.snapshot?.projectSessionId;
+    if (projectOwner) {
+      bumpAttachmentReadGen(projectOwner);
+      attachmentsByOwner.delete(projectOwner);
+    }
     pointEditSamples.clear();
-    renderComposerAttachments();
+    if (activeAttachmentOwner !== "home") {
+      bumpAttachmentReadGen(activeAttachmentOwner);
+      attachmentsByOwner.delete(activeAttachmentOwner);
+      localState.composerAttachments = [];
+      renderComposerAttachments();
+    }
   }
 
   function clearPromptQueueAndRetry(reason = "workspace_reset"): void {
@@ -4076,6 +4264,12 @@ export function createTurnController(context: TurnControllerContext) {
     disposePromptQueueAndRetry,
     drainPromptQueueIfIdle,
     resetComposerAttachments,
+    setAttachmentOwner,
+    getDraftAttachments,
+    setDraftAttachments,
+    clearDraftAttachments,
+    isReadingDraftAttachments,
+    setOnHomeAttachmentsChanged,
     setComposerPromptText,
     submitWelcomeOriginalFirstTurn,
     beginTurnTimeline,

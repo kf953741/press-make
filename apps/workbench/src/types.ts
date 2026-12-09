@@ -121,6 +121,7 @@ export type {
 };
 
 export type WorkbenchTheme = "dark" | "light";
+export type WorkbenchSurface = "home" | "community" | "workspace";
 export type WorkbenchTab = "game" | "tuning" | "assets" | "code" | "diff";
 
 export interface WorkspaceFileEntry {
@@ -254,6 +255,7 @@ export interface ListManagedProjectsOptions {
   includeDiskBytes?: boolean;
   coverLimit?: number;
   bypassDiskBytesCache?: boolean;
+  coverPurpose?: "home";
 }
 
 export interface CasStorageUsage {

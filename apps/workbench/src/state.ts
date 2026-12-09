@@ -20,6 +20,7 @@ import type {
   ProjectedStageObject,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
+  WorkbenchSurface,
   WorkbenchTab,
   WorkbenchTheme,
 } from "./types.js";
@@ -103,21 +104,54 @@ export function formatBytes(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function formatRelativeTime(iso: string): string {
+export function formatRelativeTime(iso: string, locale?: string): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return "";
+  const isEn = typeof locale === "string" && /^en/i.test(locale);
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`;
-  return new Date(ts).toLocaleDateString();
+  if (diffSec < 60) return isEn ? "Just now" : "刚刚";
+  if (diffSec < 3600) {
+    const mins = Math.floor(diffSec / 60);
+    return isEn ? `${mins}m ago` : `${mins} 分钟前`;
+  }
+  if (diffSec < 86400) {
+    const hrs = Math.floor(diffSec / 3600);
+    return isEn ? `${hrs}h ago` : `${hrs} 小时前`;
+  }
+  if (diffSec < 86400 * 30) {
+    const days = Math.floor(diffSec / 86400);
+    return isEn ? `${days}d ago` : `${days} 天前`;
+  }
+  try {
+    return new Date(ts).toLocaleDateString(isEn ? "en-US" : "zh-CN");
+  } catch {
+    return new Date(ts).toLocaleDateString();
+  }
+}
+
+export function formatAbsoluteTimestamp(iso: string, locale?: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const isEn = typeof locale === "string" && /^en/i.test(locale);
+  try {
+    return new Date(ts).toLocaleString(isEn ? "en-US" : "zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return new Date(ts).toISOString();
+  }
 }
 
 export function createWorkbenchState() {
   return {
     shell: {
       theme: "dark" as WorkbenchTheme,
+      surface: "home" as WorkbenchSurface,
+      surfaceNavGen: 0,
       desktopInfo: null as DesktopInfo | null,
       activeTab: "game" as WorkbenchTab,
     },

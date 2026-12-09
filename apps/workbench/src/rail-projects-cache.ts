@@ -191,7 +191,7 @@ export async function runWorkbenchStartupHydration<TDesktopInfo, TEngineCatalogI
   engineCatalog: TEngineCatalogItem[];
 }> {
   const hydratedFromCache = hooks.hydrateRailFromCache();
-  const projectsPromise = hooks.refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
+  const projectsPromise = hooks.refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 0 });
   const aiConfigPromise = hooks.refreshAiConfiguration().catch(() => {});
   void aiConfigPromise.then(async () => {
     if (!hooks.isAiReady()) await hooks.refreshOnboardingCapabilities();

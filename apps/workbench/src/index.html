@@ -18,10 +18,13 @@
     <link rel="stylesheet" href="./workshop/vfx-workshop.css" />
     <link rel="stylesheet" href="./workshop/ui-skin-workshop.css" />
     <link rel="stylesheet" href="./live-growth/live-growth.css" />
+    <link rel="stylesheet" href="./styles/home-lobby.css" />
   </head>
   <body>
-    <div class="window" id="appWindow" data-theme="dark" data-platform="darwin">
+    <div class="window" id="appWindow" data-theme="dark" data-platform="darwin" data-surface="home">
       <!-- @include partials/titlebar-rail.html -->
+      <!-- @include partials/home-lobby.html -->
+      <div class="workspace" id="creator-workspace" role="region" aria-label="项目工作台" hidden inert>
         <!-- @include partials/chat-composer.html -->
         <!-- @include partials/stage-pane.html -->
       </div>

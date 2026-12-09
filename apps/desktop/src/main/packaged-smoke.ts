@@ -467,7 +467,7 @@ export async function runPackagedSmokeVerification(
       JSON.stringify(newProjectDraftProbe),
     );
 
-    // 3b. Exercise both theme transitions through the native titlebar hit region.
+    // 3b. Exercise Home CSS load, titlebar safe bounds, and both theme transitions via Settings -> Diagnostics.
     const contents = params.win.webContents;
     const uiThemeProbe = (await contents.executeJavaScript(`(async () => {
       const api = window.__PM_WORKBENCH_TEST__;
@@ -484,13 +484,28 @@ export async function runPackagedSmokeVerification(
           : initial?.platform === "win32"
             ? window.innerWidth - 138
             : window.innerWidth;
-      const buttons = ["verBtn", "btn-theme-toggle", "btn-export-zip"].map((id) => {
+      const homeCssLoaded = Array.from(document.styleSheets).some((sheet) => {
+        try {
+          return typeof sheet.href === "string" && sheet.href.includes("styles/home-lobby.css") && sheet.cssRules.length > 0;
+        } catch {
+          return false;
+        }
+      });
+      const buttons = ["nav-mode-create", "nav-mode-community", "btn-welcome-open", "btn-rail-ai-settings"].map((id) => {
         const r = document.getElementById(id)?.getBoundingClientRect();
         return r
           ? { id, w: r.width, h: r.height, inBounds: r.left >= safeLeft && r.right <= safeRight && r.top >= 0 }
           : null;
       });
+      // Open Settings -> Diagnostics to exercise the migrated theme toggle button with real native clicks.
+      document.getElementById("btn-rail-ai-settings")?.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const diagTab = document.querySelector('#ai-modal-tabs [data-settings-tab="diagnostics"]');
+      if (diagTab instanceof HTMLElement) diagTab.click();
+      await new Promise((r) => setTimeout(r, 80));
       const button = document.getElementById("btn-theme-toggle");
+      button?.scrollIntoView?.({ block: "center", inline: "center" });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const rect = button?.getBoundingClientRect();
       const center = rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
       const hit = Boolean(center && document.elementFromPoint(center.x, center.y)?.closest("#btn-theme-toggle"));
@@ -501,7 +516,16 @@ export async function runPackagedSmokeVerification(
         });
       }
       return {
-        ok: Boolean(initial?.platform && document.getElementById("quick-turnRate") && document.getElementById("quick-boostMultiplier")),
+        ok: Boolean(
+          initial?.platform &&
+            initial?.surface === "home" &&
+            homeCssLoaded &&
+            !document.getElementById("rail-projects") &&
+            !document.getElementById("btn-welcome-ai-pill") &&
+            document.getElementById("quick-turnRate") &&
+            document.getElementById("quick-boostMultiplier"),
+        ),
+        homeCssLoaded,
         iframeCount: initial?.iframeCount,
         initialTheme: initial?.theme,
         safeLeft,
@@ -511,6 +535,7 @@ export async function runPackagedSmokeVerification(
       };
     })()`)) as {
       ok: boolean;
+      homeCssLoaded: boolean;
       iframeCount: number;
       initialTheme: string;
       safeLeft: number;
@@ -541,9 +566,11 @@ export async function runPackagedSmokeVerification(
     const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
     const darkClicked = lightClicked && await clickTheme("dark", 2);
     const nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
+    await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__?.closeAiSettings?.()`);
     record(
       "quiet_workbench_ui_and_theme_switch",
       uiThemeProbe.ok &&
+        uiThemeProbe.homeCssLoaded &&
         uiThemeProbe.iframeCount === 1 &&
         uiThemeProbe.initialTheme === "dark" &&
         lightClicked &&

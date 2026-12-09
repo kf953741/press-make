@@ -422,7 +422,25 @@ async function openStudioUxWorkbench(opts: {
           listConfiguredProviders: async () => [],
           getByokPresets: async () => [],
           listEngineCatalog: async () => [],
-          listManagedProjects: async () => managedProjects ?? [],
+          listManagedProjects: async () => {
+            if (managedProjects && managedProjects.length > 0) return managedProjects;
+            if (!hasProject) return [];
+            const snap = makeProjectSnap();
+            return [{
+              projectId: snap.project.projectId,
+              name: snap.project.name,
+              engineId: snap.project.engineId,
+              skeletonId: snap.project.skeletonId,
+              workspaceDir: snap.workspaceDir,
+              updatedAt: snap.pointers.updatedAt,
+              previewRev: snap.pointers.previewRev,
+              revisionCount: snap.revisions.length,
+              diskBytes: 0,
+              isExternal: false,
+              missing: false,
+              coverDataUrl: null,
+            }];
+          },
           createManagedProject: async (req: { name?: string; skeletonId?: string; initialPrompt?: string }) => {
             uxQa.createdProjects.push({
               ...(req.name !== undefined ? { name: req.name } : {}),
@@ -763,7 +781,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
   it("keeps Welcome & Composer inputs 0-jump and 0-flicker while typing with a calm plain-language style pill and zero internal jargon", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: false });
 
-    const welcomePill = p.locator("#welcome-fast-brief-bar");
+    const welcomePill = p.locator("#home-composer-tools-slot #composer-fast-brief-bar");
     await welcomePill.waitFor({ state: "visible" });
     const welcomeTrigger = welcomePill.locator('[data-art-pill-trigger="true"]');
     expect(await welcomeTrigger.textContent()).toContain("画风：自动");
@@ -777,7 +795,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await p.keyboard.type("做一款海边卡丁车漂移竞速", { delay: 15 });
     const cdp = await p.context().newCDPSession(p);
     await cdp.send("Input.imeSetComposition", { text: "saiche", selectionStart: 6, selectionEnd: 6 });
-    await welcomeInput.evaluate((el) => (el as HTMLInputElement).form!.requestSubmit());
+    await welcomeInput.evaluate((el) => (el as HTMLTextAreaElement).form!.requestSubmit());
     expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
     await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
     await p.keyboard.press("Backspace");
@@ -787,7 +805,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(afterWelcomeRect?.y).toBe(beforeWelcomeRect?.y);
     expect(afterWelcomeRect?.height).toBe(beforeWelcomeRect?.height);
     const sameWelcomeTrigger = await p.evaluate(
-      (prev) => document.querySelector('#welcome-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
+      (prev) => document.querySelector('#home-composer-tools-slot #composer-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
       beforeTriggerHandle,
     );
     expect(sameWelcomeTrigger).toBe(true);
@@ -833,7 +851,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await welcomeTrigger.textContent()).toContain("画风：暮光氛围");
     expect(await welcomeInput.inputValue()).toBe("做一款海边卡丁车漂移");
 
-    // Submit form -> style preference cleanly attached to outgoing prompt & pill resets to auto
+    // Submit form -> style preference cleanly attached to outgoing prompt & migrated to Workspace composer pill
     await p.locator("#btn-welcome-hero-create").click();
     await expect.poll(() =>
       p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects.length),
@@ -841,13 +859,12 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const created = await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects[0]);
     expect(created?.initialPrompt).toContain("做一款海边卡丁车漂移");
     expect(created?.initialPrompt).toContain("画风：暮光氛围");
-    expect(await welcomeTrigger.textContent()).toContain("画风：自动");
 
-    // Also verify Composer calm pill inside .composer-foot-left: 0px jump while typing + Esc + clean binding
+    // Also verify shared Composer calm pill inside #ws-composer-tools-slot: 0px jump while typing + Esc + clean binding
     const composerInput = p.locator("#composer-input");
     expect(await composerInput.inputValue()).toBe("做一款海边卡丁车漂移");
     await composerInput.fill("");
-    const composerPill = p.locator("#composer-fast-brief-bar");
+    const composerPill = p.locator("#ws-composer-tools-slot #composer-fast-brief-bar");
     const composerTrigger = composerPill.locator('[data-art-pill-trigger="true"]');
     await composerTrigger.waitFor({ state: "visible" });
     expect(await composerTrigger.textContent()).toContain("画风：暮光氛围");
@@ -903,7 +920,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
   it("opens a named template with the chosen style kept in the Composer pill", async () => {
     const { page: p } = await openStudioUxWorkbench({ hasProject: false, aiReady: true });
-    const welcome = p.locator("#welcome-fast-brief-bar");
+    const welcome = p.locator("#home-composer-tools-slot #composer-fast-brief-bar");
     await p.locator("#inp-welcome-hero-idea").fill("reedlight-post");
     await welcome.locator("[data-art-pill-trigger]").click();
     await welcome.locator('[data-brief-recipe="tactile-clockwork-diorama"]').click();
@@ -912,7 +929,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       .toBe("reedlight-post");
     const composer = p.locator("#composer-input");
     await expect.poll(() => composer.inputValue()).toBe("reedlight-post");
-    const trigger = p.locator("#composer-fast-brief-bar [data-art-pill-trigger]");
+    const trigger = p.locator("#ws-composer-tools-slot #composer-fast-brief-bar [data-art-pill-trigger]");
     expect(await trigger.textContent()).toContain("精致微缩");
     await composer.fill("让邮船经过木桥时响起一声铃铛");
     const height = (await composer.boundingBox())?.height;
@@ -1546,10 +1563,15 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     const pillBox = await pill.boundingBox();
     const popBox = await popover.boundingBox();
+    const viewport = page.viewportSize()!;
     expect(pillBox).not.toBeNull();
     expect(popBox).not.toBeNull();
     expect(popBox!.y).toBeGreaterThanOrEqual(0);
-    expect(popBox!.y + popBox!.height).toBeLessThanOrEqual(pillBox!.y + 1);
+    expect(popBox!.y + popBox!.height).toBeLessThanOrEqual(viewport.height - 4);
+    // Home composer sits near top-center so the popover opens cleanly downward; Workspace bottom bar opens upward.
+    const opensAbove = popBox!.y + popBox!.height <= pillBox!.y + 1;
+    const opensBelow = popBox!.y >= pillBox!.y + pillBox!.height - 1;
+    expect(opensAbove || opensBelow).toBe(true);
     expect(popBox!.x).toBeGreaterThanOrEqual(8);
 
     // Row 2 segmented thinking pills match Antigravity Gemini 4 Neon efforts (低 | 中 | 高 | 极高)
@@ -1673,38 +1695,50 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("supports Plan A titlebar segmented switch (创作 | 社区) with pure project rail collapse and Apple Craft gallery", async () => {
+  it("supports Plan A 3-surface navigation (Workspace -> Home -> Community -> Home -> Workspace) with rail-free layout", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true });
 
-    // Left rail is strictly pure projects (NO Safari compass #btn-rail-community)
+    // Left rail is completely removed in Plan A
+    expect(await p.locator(".rail").count()).toBe(0);
     expect(await p.locator("#btn-rail-community").count()).toBe(0);
-    const railWidthCreate = await p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width);
-    expect(railWidthCreate).toBeGreaterThanOrEqual(48);
+    expect(await p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
+    expect(await p.locator("#tb-ws-left").isVisible()).toBe(true);
+    expect(await p.locator("#workspace-mode-seg").isVisible()).toBe(false);
+    expect(await p.locator("#stage-tabs").isVisible()).toBe(true);
 
-    // Titlebar segmented switch defaults to 创作 active
+    // Return to Home via ‹ 首页 -> segmented switch (创作 | 社区) appears in Home titlebar
+    await p.locator("#btn-rail-home").click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("home");
     const createBtn = p.locator("#nav-mode-create");
     const communityBtn = p.locator("#nav-mode-community");
     expect(await createBtn.getAttribute("aria-selected")).toBe("true");
     expect(await communityBtn.getAttribute("aria-selected")).toBe("false");
-    expect(await p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    expect(await p.locator("#welcome-overlay").isVisible()).toBe(true);
+    expect(await p.locator("#creator-workspace").isVisible()).toBe(false);
 
-    // Switch to 社区 -> collapses left rail, hides creation titlebar buttons, opens full-width community overlay
+    // Switch to 社区 -> full-width community overlay below 48px titlebar
     await communityBtn.click();
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("community");
     expect(await communityBtn.getAttribute("aria-selected")).toBe("true");
     expect(await createBtn.getAttribute("aria-selected")).toBe("false");
-    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
     expect(await p.locator("#btn-export-zip").isVisible()).toBe(false);
     expect(await p.locator("#verBtn").isVisible()).toBe(false);
     expect(await p.locator("#stage-tabs").isVisible()).toBe(false);
     expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(true);
-    const overlayLeft = await p.locator("#cloud-community-overlay").evaluate((el) => el.getBoundingClientRect().left);
-    expect(overlayLeft).toBe(0);
+    const overlayRect = await p.locator("#cloud-community-overlay").evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top };
+    });
+    expect(overlayRect.left).toBe(0);
+    expect(overlayRect.top).toBeGreaterThanOrEqual(46);
 
-    // Switch back to 创作 -> restores left rail and creation workspace without reloading stage
+    // Switch back to 创作 -> Home lobby -> click recent project card to restore Workspace without reloading stage
     await createBtn.click();
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
-    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("home");
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(false);
+    expect(await p.locator("#welcome-overlay").isVisible()).toBe(true);
+    await p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]').click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     expect(await p.locator("#btn-export-zip").isVisible()).toBe(true);
     expect(await p.locator("#verBtn").isVisible()).toBe(true);
     expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(false);
@@ -1722,7 +1756,10 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const community = p.locator("#nav-mode-community");
     const gallery = p.locator("#cloud-community-overlay");
     const composer = p.locator("#composer-input");
+    await p.locator("#btn-rail-home").click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("home");
     await community.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("community");
     await composer.evaluate((el: HTMLTextAreaElement) => el.focus());
     expect(await composer.evaluate((el) => document.activeElement === el)).toBe(false);
 
@@ -1761,6 +1798,8 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await create.click();
     expect(await gallery.isVisible()).toBe(false);
     expect(await accountMenu.count()).toBe(0);
+    await p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]').click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     await composer.focus();
     expect(await composer.evaluate((el) => document.activeElement === el)).toBe(true);
 
@@ -1768,21 +1807,24 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("closes creator suggestions and gates stage undo and redo while browsing the community", async () => {
+  it("closes creator suggestions and gates stage undo and redo while browsing Home or Community", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
       hasProject: true,
       aiReady: true,
       communityFixture: true,
     });
+    const backHome = p.locator("#btn-rail-home");
     const create = p.locator("#nav-mode-create");
     const community = p.locator("#nav-mode-community");
     const gallery = p.locator("#cloud-community-overlay");
+    const resumeRecent = p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]');
     const skillMention = p.locator("#skill-mention-popover");
     await p.locator("#composer-input").fill("$fixture");
     await skillMention.waitFor({ state: "visible" });
-    await community.evaluate((button: HTMLButtonElement) => button.click());
+    await backHome.click();
     expect(await skillMention.evaluate((el) => el.classList.contains("hidden"))).toBe(true);
-    await create.click();
+    await resumeRecent.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
 
     await p.locator("#btn-stage-more").click();
     await p.locator("#btn-more-annotate").click();
@@ -1796,19 +1838,25 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const annotationUndo = p.locator("#btn-ann-undo");
     await expect.poll(() => annotationUndo.isEnabled()).toBe(true);
 
+    await backHome.click();
     await community.click();
     await p.keyboard.press("ControlOrMeta+z");
     expect(await annotationUndo.isEnabled()).toBe(true);
     await p.keyboard.press("ControlOrMeta+2");
     expect(await gallery.isVisible()).toBe(true);
     await create.click();
+    await resumeRecent.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     await p.keyboard.press("ControlOrMeta+z");
     expect(await annotationUndo.isEnabled()).toBe(false);
 
+    await backHome.click();
     await community.click();
     await p.keyboard.press("ControlOrMeta+Shift+z");
     expect(await annotationUndo.isEnabled()).toBe(false);
     await create.click();
+    await resumeRecent.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     await p.keyboard.press("ControlOrMeta+Shift+z");
     expect(await annotationUndo.isEnabled()).toBe(true);
 
@@ -1816,19 +1864,21 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("coexists version capsule & model switcher with Plan A community switch without center jitter or popover residue", async () => {
+  it("coexists version capsule & model switcher with Plan A 3-surface transitions without center jitter or popover residue", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
 
     const verBtn = p.locator("#verBtn");
     const verPopover = p.locator("#verPopover");
-    const seg = p.locator("#workspace-mode-seg");
+    const stageTabs = p.locator("#stage-tabs");
+    const backHome = p.locator("#btn-rail-home");
     const createBtn = p.locator("#nav-mode-create");
     const communityBtn = p.locator("#nav-mode-community");
     const modelPill = p.locator("#btn-composer-ai");
     const modelPopover = p.locator("#model-switcher-popover");
+    const resumeRecent = p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]');
 
     await verBtn.waitFor({ state: "visible" });
-    await seg.waitFor({ state: "visible" });
+    await stageTabs.waitFor({ state: "visible" });
     expect(await p.locator("#btn-rail-community").count()).toBe(0);
 
     // .tb-center stays horizontally stable even when left project name + version label grow wide
@@ -1844,27 +1894,25 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(tbCenterAfter).not.toBeNull();
     expect(Math.abs(tbCenterAfter!.x - tbCenterBefore!.x)).toBeLessThanOrEqual(0.5);
 
-    // #verPopover anchors directly below #verBtn without overlapping #workspace-mode-seg
+    // #verPopover anchors directly below #verBtn without overlapping #stage-tabs
     await verBtn.click();
     await verPopover.waitFor({ state: "visible" });
     const verBtnBox = await verBtn.boundingBox();
     const verPopBox = await verPopover.boundingBox();
-    const segBox = await seg.boundingBox();
-    expect(verBtnBox && verPopBox && segBox).toBeTruthy();
+    const tabsBox = await stageTabs.boundingBox();
+    expect(verBtnBox && verPopBox && tabsBox).toBeTruthy();
     expect(verPopBox!.y).toBeGreaterThanOrEqual(verBtnBox!.y + verBtnBox!.height + 2);
-    expect(verPopBox!.y).toBeGreaterThanOrEqual(segBox!.y + segBox!.height);
+    expect(verPopBox!.y).toBeGreaterThanOrEqual(tabsBox!.y + tabsBox!.height);
     expect(Math.abs(verPopBox!.x - verBtnBox!.x)).toBeLessThanOrEqual(24);
 
-    // Switching to Community mode while #verPopover is open auto-closes #verPopover cleanly
-    await communityBtn.click();
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    // Returning to Home while #verPopover is open auto-closes #verPopover cleanly
+    await backHome.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("home");
     expect(await verPopover.isVisible()).toBe(false);
     expect(await verBtn.getAttribute("aria-expanded")).toBe("false");
     expect(await verBtn.isVisible()).toBe(false);
 
-    // Return to Create, open model switcher popover, then switch to Community via keyboard ArrowRight (no pointerdown!)
-    await createBtn.click();
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    // On Home, open shared model switcher popover, then switch to Community via keyboard ArrowRight (no pointerdown!)
     await modelPill.click();
     await modelPopover.waitFor({ state: "visible" });
     expect(await modelPill.getAttribute("aria-expanded")).toBe("true");
@@ -1874,16 +1922,17 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
         new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
       );
     });
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("community");
     expect(await modelPopover.isVisible()).toBe(false);
     expect(await modelPopover.evaluate((el) => el.classList.contains("hidden"))).toBe(true);
     expect(await modelPill.getAttribute("aria-expanded")).toBe("false");
     expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(true);
 
-    // Switch back to Create: left rail, version pill, and popovers restore smoothly
+    // Switch back to Home -> resume Workspace: version pill and popovers restore smoothly
     await createBtn.click();
-    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
-    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("home");
+    await resumeRecent.click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     expect(await verBtn.isVisible()).toBe(true);
     await verBtn.click();
     await verPopover.waitFor({ state: "visible" });
@@ -1894,8 +1943,9 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("Wave 1A: renders pure project rail covers, dark-titanium monograms, frosted hover cards, and Apple Arcade 16:9 template gallery", async () => {
+  it("Wave 1A / Plan A: renders borderless 16:9 Home template & recent galleries with procedural fallbacks and warm light parity", async () => {
     const now = Date.now();
+    const realCoverDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1kAAAAASUVORK5CYII=";
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
       hasProject: false,
       aiReady: true,
@@ -1912,7 +1962,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
           diskBytes: 420_000,
           isExternal: false,
           missing: false,
-          coverDataUrl: null,
+          coverDataUrl: realCoverDataUrl,
         },
         {
           projectId: "proj-rail-blank",
@@ -1945,76 +1995,52 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       ],
     });
 
-    // 1. Left rail: template project resolves real <img> cover; blank project renders titanium monogram without SVG clutter
-    const railBtns = p.locator("#rail-projects .game-thumb");
-    await expect.poll(() => railBtns.count()).toBe(8);
-    const tplBtn = railBtns.nth(0);
-    const blankBtn = railBtns.nth(1);
-    await expect.poll(() => tplBtn.locator("img.rail-proj-cover").count()).toBe(1);
-    expect(await tplBtn.locator("img.rail-proj-cover").getAttribute("src")).toContain("tpl-toy-warehouse-night-race.webp");
-    await expect.poll(() => blankBtn.locator(".pm-rail-titanium").count()).toBe(1);
-    expect(await blankBtn.locator("svg").count()).toBe(0);
-    expect(await blankBtn.locator(".rail-proj-initial").textContent()).toBe("深");
+    // 1. Rail-free Home: up to 4 borderless 16:9 recent cards; real cover loads asynchronously, coverless uses calm procedural art (no monogram/SVG clutter)
+    expect(await p.locator(".rail").count()).toBe(0);
+    const recentCards = p.locator("#welcome-recents-list .pm-recent-card");
+    await expect.poll(() => recentCards.count()).toBe(4);
+    const coveredCard = recentCards.nth(0);
+    const blankCard = recentCards.nth(1);
+    await expect.poll(() => coveredCard.locator("img.pm-recent-cover-img").count()).toBe(1);
+    expect(await coveredCard.locator("img.pm-recent-cover-img").getAttribute("src")).toBe(realCoverDataUrl);
+    expect(await blankCard.locator("img.pm-recent-cover-img").count()).toBe(0);
+    expect(await blankCard.locator(".pm-recent-procedural").count()).toBe(1);
+    expect(await blankCard.locator(".rail-proj-initial").count()).toBe(0);
+    expect(await blankCard.locator("svg").count()).toBe(0);
+    expect(await blankCard.locator(".welcome-recent-name").textContent()).toBe("深夜修表铺");
 
-    // 2. Hovering rail thumbnail displays dynamically anchored macOS frosted glass card within viewport bounds
-    await tplBtn.hover();
-    const hoverCard = p.locator("#pm-rail-hover-card");
-    await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(true);
-    const [btnRect, cardRect] = await Promise.all([tplBtn.boundingBox(), hoverCard.boundingBox()]);
-    expect(btnRect && cardRect).toBeTruthy();
-    expect(cardRect!.x).toBeGreaterThanOrEqual(btnRect!.x + btnRect!.width + 4);
-    expect(cardRect!.y).toBeGreaterThanOrEqual(8);
-    expect(cardRect!.y + cardRect!.height).toBeLessThanOrEqual(900 - 8);
-    expect(await hoverCard.textContent()).toContain("Toy Warehouse Night Race");
-    expect(await hoverCard.textContent()).toContain("3D · Three.js");
-    await p.keyboard.press("Escape");
-    await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(false);
-
-    await p.setViewportSize({ width: 960, height: 620 });
-    const railTop = p.locator(".rail-top");
-    await railTop.evaluate((node) => { (node as HTMLElement).style.maxHeight = "170px"; });
-    await p.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    await p.mouse.move(300, 60);
-    await tplBtn.evaluate((node) => (node as HTMLButtonElement).focus({ preventScroll: true }));
-    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("false");
-    await railTop.evaluate((node) => { node.scrollTop = node.scrollHeight; });
-    expect(await tplBtn.evaluate((node) => node.getBoundingClientRect().bottom <=
-      node.closest(".rail-top")!.getBoundingClientRect().top)).toBe(true);
-    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("true");
-    await railTop.evaluate((node) => {
-      node.scrollTop = 0;
-      (node as HTMLElement).style.maxHeight = "";
+    // 2. Plan A Home featured 4-card 16:9 gallery includes real Harbor Post cover & zero blank card or corner badges
+    const welcomeInputInsetLeft = await p.locator("#inp-welcome-hero-idea").evaluate((el) => {
+      const form = el.closest("#welcome-hero-form")!;
+      return (el.getBoundingClientRect().left - form.getBoundingClientRect().left) + parseFloat(getComputedStyle(el).paddingLeft);
     });
-
-    await p.mouse.move(300, 60);
-    await tplBtn.hover();
-    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("false");
-    // Keyboard activation can change mode while the pointer remains over the project.
-    await p.locator("#nav-mode-community").evaluate((node) => (node as HTMLButtonElement).click());
-    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("true");
-    await p.locator("#nav-mode-create").click();
-    expect(await hoverCard.isVisible()).toBe(false);
-
-    // 3. Welcome overlay & New Project Modal Apple Arcade 16:9 borderless poster wall
-    const welcomeInputPaddingLeft = await p.locator("#inp-welcome-hero-idea").evaluate((el) =>
-      parseFloat(getComputedStyle(el).paddingLeft),
-    );
-    expect(welcomeInputPaddingLeft).toBeGreaterThanOrEqual(12);
+    expect(welcomeInputInsetLeft).toBeGreaterThanOrEqual(16);
+    expect(await p.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(4);
     expect(await p.locator("#welcome-quick-templates .welcome-remix-badge").count()).toBe(0);
-    expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(1);
+    expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(0);
+    expect(await p.locator('[data-quick-skeleton="harbor-post-pilot"] img.pm-arcade-cover-img').getAttribute("src"))
+      .toContain("tpl-harbor-post-pilot.webp");
+
     const noHorizontalOverflow = (node: Element) => node.scrollWidth <= node.clientWidth + 1;
+    await p.setViewportSize({ width: 960, height: 620 });
     expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
+
+    // Toggle warm light theme via real Settings Diagnostics panel
+    await p.locator("#btn-rail-ai-settings").click();
+    await p.locator('[data-settings-tab="diagnostics"]').click();
     await p.locator("#btn-theme-toggle").click();
     await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("light");
+    await p.locator("#btn-close-ai-modal").click();
     expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
 
+    // 3. New Project Modal still renders full 16:9 template wall with decoded covers + blank starter card
     await p.locator("#btn-welcome-start").click();
     const modal = p.locator("#new-project-modal");
     await expect.poll(() => modal.evaluate((el) => el.classList.contains("open"))).toBe(true);
     const tplCards = modal.locator("#new-proj-template-grid .template-card");
     expect(await modal.locator(".modal-card-new-proj").evaluate(noHorizontalOverflow)).toBe(true);
     const tplCount = await tplCards.count();
-    expect(tplCount).toBeGreaterThanOrEqual(10);
+    expect(tplCount).toBeGreaterThanOrEqual(11);
     const loadedImgCount = await modal.locator("#new-proj-template-grid .template-card img.pm-arcade-cover-img").count();
     expect(loadedImgCount).toBe(tplCount);
     const decodedCoverCount = await modal.evaluate(async () => {
@@ -2096,7 +2122,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await brief.press("Enter");
     await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("preparing");
     expect(await cancelBtn.isVisible()).toBe(true);
-    await p.locator("#btn-welcome-resume").click();
+    await p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]').click();
     await p.locator("#btn-rail-home").click();
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
     expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(2);
@@ -2106,7 +2132,8 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await brief.inputValue()).toBe(idea);
 
     const openCustomLocation = async () => {
-      await p.locator("#btn-welcome-new").click();
+      await p.locator("#btn-welcome-start").click();
+      await p.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
       const details = p.locator("#new-proj-loc-details");
       if (!await details.evaluate((node) => (node as HTMLDetailsElement).open)) {
         await details.locator("summary").click();
@@ -2170,13 +2197,16 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await p.locator("#btn-stage-more").click();
     await p.locator("#btn-capture-cover").click();
     await expect.poll(() => p.evaluate(() => Boolean((window as UxFixtureWindow).waveOneRace.finishCapture))).toBe(true);
-    await p.locator("#rail-projects .game-thumb").click();
+    await p.locator("#btn-open-project-top").click();
+    const hubCopiedCard = p.locator('#hub-project-grid [data-hub-project-dir="/fixture/copied-game"]');
+    await hubCopiedCard.waitFor({ state: "visible" });
+    await hubCopiedCard.getByRole("button", { name: "打开", exact: true }).click();
     await expect.poll(() => p.evaluate(() => Boolean((window as UxFixtureWindow).waveOneRace.finishOpen))).toBe(true);
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCapture?.());
     expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.savedCovers)).toBe(0);
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishOpen?.());
     await expect.poll(() => p.locator("#composer-input").inputValue()).toBe("");
-    await expect.poll(() => p.locator("#rail-projects .game-thumb.active").count()).toBe(1);
+    await expect.poll(() => p.locator("#top-project-name").textContent()).toBe("Copied Game");
     expect(pageErrors).toEqual([]);
   });
 
@@ -2242,8 +2272,15 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(bubbleStyle.borderWidth).toBe("0px");
     expect(bubbleStyle.bg).toContain("rgba(255, 255, 255");
 
-    // 3. Light theme preserves readable contrast on chat pane & composer
-    await p.locator("#btn-theme-toggle").click();
+    // 3. Light theme preserves readable contrast on chat pane & composer (toggled via real Settings)
+    const toggleThemeViaSettings = async () => {
+      await p.locator("#btn-stage-more").click();
+      await p.locator("#btn-rail-ai-settings").click();
+      await p.locator('[data-settings-tab="diagnostics"]').click();
+      await p.locator("#btn-theme-toggle").click();
+      await p.locator("#btn-close-ai-modal").click();
+    };
+    await toggleThemeViaSettings();
     await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("light");
     const lightMetrics = await p.evaluate(() => ({
       chatBg: getComputedStyle(document.querySelector(".chat-pane")!).backgroundColor,
@@ -2254,7 +2291,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       () => p.locator("#composer-box").evaluate((el) => getComputedStyle(el).backgroundColor),
     ).toBe("rgb(255, 255, 255)");
     expect(lightMetrics.hudBg).toContain("rgba(246, 246, 244");
-    await p.locator("#btn-theme-toggle").click();
+    await toggleThemeViaSettings();
     await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("dark");
 
     // 4. 960x720 narrow window: zero horizontal overflow & every stage HUD + More popover stays in bounds
@@ -2279,9 +2316,13 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       };
     });
     expect(narrowCheck.docOverflow).toBeLessThanOrEqual(1);
-    expect(narrowCheck.hudDensity).toBe("compact");
+    // Rail-free Plan A gives the Stage more room at 960px, keeping buttons comfortably inside the HUD.
+    expect(["regular", "compact"]).toContain(narrowCheck.hudDensity);
     expect(narrowCheck.buttonCount).toBeGreaterThanOrEqual(4);
     expect(narrowCheck.allInsideHud).toBe(true);
+    await p.setViewportSize({ width: 760, height: 720 });
+    await p.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect(await p.locator("#stage-floating-hud").getAttribute("data-hud-density")).toBe("compact");
 
     // Stage More popover opens anchored cleanly inside 960x720 viewport
     await p.locator("#btn-stage-more").click();

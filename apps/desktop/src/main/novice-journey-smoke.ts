@@ -351,11 +351,16 @@ async function waitForWelcomeInteractive(win: BrowserWindow, requireVisibleWindo
         const api = window.__PM_WORKBENCH_TEST__;
         if (!api || typeof api.waitForInit !== "function") return null;
         await api.waitForInit();
+        const appWindow = document.getElementById("appWindow");
         const overlay = document.getElementById("welcome-overlay");
         const input = document.getElementById("inp-welcome-hero-idea");
         const submit = document.getElementById("btn-welcome-hero-create");
-        if (!overlay || overlay.classList.contains("hidden")) return null;
+        if (!appWindow || appWindow.getAttribute("data-surface") !== "home") return null;
+        if (!overlay || overlay.hidden || overlay.classList.contains("hidden")) return null;
         if (!input || !submit || input.disabled || submit.disabled) return null;
+        const wsLeft = document.getElementById("tb-ws-left");
+        const wsRight = document.getElementById("tb-ws-right");
+        if ((wsLeft && !wsLeft.hidden) || (wsRight && !wsRight.hidden)) return null;
         const oRect = overlay.getBoundingClientRect();
         const iRect = input.getBoundingClientRect();
         const sRect = submit.getBoundingClientRect();
@@ -2561,13 +2566,19 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
         return (await params.win.webContents.executeJavaScript(`(() => {
           const items = Array.from(document.querySelectorAll("#welcome-recents-list .welcome-recent-item"));
           const match = items.find((btn) => {
+            if (btn.dataset.projectId && btn.dataset.projectId === ${JSON.stringify(saved.projectId)}) return true;
             const name = btn.querySelector(".welcome-recent-name")?.textContent?.trim();
             return name === ${JSON.stringify(saved.projectName)};
           });
           if (!match) return null;
+          match.scrollIntoView({ block: "center", inline: "center" });
           const r = match.getBoundingClientRect();
           if (r.width < 10 || r.height < 10) return null;
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          const x = r.left + r.width / 2;
+          const y = r.top + r.height / 2;
+          const hit = document.elementFromPoint(x, y)?.closest(".welcome-recent-item");
+          if (hit !== match) return null;
+          return { x, y };
         })()`)) as { x: number; y: number } | null;
       },
       15_000,
@@ -2705,13 +2716,19 @@ async function runReopenPhase(params: NoviceJourneySmokeParams): Promise<Record<
           return (await params.win.webContents.executeJavaScript(`(() => {
             const items = Array.from(document.querySelectorAll("#welcome-recents-list .welcome-recent-item"));
             const match = items.find((btn) => {
+              if (btn.dataset.projectId && btn.dataset.projectId === ${JSON.stringify(saved.projectId)}) return true;
               const name = btn.querySelector(".welcome-recent-name")?.textContent?.trim();
               return name === ${JSON.stringify(saved.projectName)};
             });
             if (!match) return null;
+            match.scrollIntoView({ block: "center", inline: "center" });
             const r = match.getBoundingClientRect();
             if (r.width < 10 || r.height < 10) return null;
-            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            const hit = document.elementFromPoint(x, y)?.closest(".welcome-recent-item");
+            if (hit !== match) return null;
+            return { x, y };
           })()`)) as { x: number; y: number } | null;
         },
         15_000,

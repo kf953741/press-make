@@ -1274,7 +1274,7 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     expect(h.dom.welcomeOverlay.classList.contains("hidden")).toBe(false);
     expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(false);
 
-    h.dom.btnWelcomeResume.dispatchEvent({ type: "click" });
+    h.dom.welcomeOverlay.classList.add("hidden");
     h.workspace.resumeWorkspaceStage();
     await vi.waitFor(() => expect(h.streamNotes.some((note) => note.text.includes("舞台已就绪"))).toBe(true));
     expect(h.createdRequests).toHaveLength(1);

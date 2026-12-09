@@ -229,11 +229,23 @@ export class FastBriefBarController {
     this.triggerBtn?.setAttribute("aria-expanded", String(open));
   }
 
-  selectRecipeFamily(family: ArtRecipeFamilyId | null): void {
+  setPlacement(placement: "composer" | "welcome"): void {
+    if (!this.wrapEl) return;
+    this.wrapEl.classList.toggle("is-welcome", placement === "welcome");
+    this.wrapEl.classList.toggle("is-composer", placement === "composer");
+  }
+
+  setSelectedRecipeFamily(family: ArtRecipeFamilyId | null, opts?: { silent?: boolean }): void {
     this.selectedRecipeOverride = family;
     this.syncTriggerAndOptions();
     this.setMenuOpen(false);
-    this.opts.onSelectRecipeFamily?.(family);
+    if (!opts?.silent) {
+      this.opts.onSelectRecipeFamily?.(family);
+    }
+  }
+
+  selectRecipeFamily(family: ArtRecipeFamilyId | null): void {
+    this.setSelectedRecipeFamily(family, { silent: false });
   }
 
   clear(): void {

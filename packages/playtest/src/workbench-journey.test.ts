@@ -419,29 +419,30 @@ it("completes a creator journey through the built Workbench using Chromium UI an
 
     const welcome = page.locator("#welcome-overlay");
     const heading = welcome.getByRole("heading", { name: "今天想做什么游戏？" });
-    const quickPlay = welcome.locator('[data-quick-skeleton="sunlit-cove"] .welcome-quick-play-cta');
+    const firstQuickCard = welcome.locator('article[data-quick-skeleton="harbor-post-pilot"]');
     await heading.waitFor();
+    await firstQuickCard.waitFor();
+    expect(await welcome.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(4);
     const [welcomeBounds, titleBounds, quickBounds] = await Promise.all(
-      [welcome, heading, quickPlay].map((el) => el.boundingBox()),
+      [welcome, heading, firstQuickCard].map((el) => el.boundingBox()),
     );
     expect(titleBounds!.y).toBeGreaterThanOrEqual(welcomeBounds!.y);
-    expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
-      Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
-    );
+    expect(quickBounds!.y).toBeLessThan(Math.min(620, welcomeBounds!.y + welcomeBounds!.height));
     const webTemplateCount = (id?: string) => STUDIO_ENGINE_CATALOG
       .filter(engine => (id ? engine.engineId === id : engine.engineId !== "godot-4"))
-      .reduce((n, engine) => n + engine.templates.length, 0);
+      .reduce((n, engine) => n + engine.templates.length, 0) + (!id || id === "three-3d" ? 1 : 0);
     const templateCount = (id?: string) => STUDIO_ENGINE_CATALOG
-      .filter(engine => !id || engine.engineId === id).reduce((n, engine) => n + engine.templates.length, 0);
-    // In Creator Mode (default), Godot 4 is hidden as an optional plugin; Web 2D + 3D templates are shown first.
-    await welcome.getByRole("button", { name: `浏览全部 ${webTemplateCount()} 套可玩模板` }).waitFor();
-    // Enable Godot 4 optional plugin + switch to Developer Mode to exercise the full journey (incl. Godot & Code Explorer).
-    await page.locator("#btn-ui-mode-toggle").click();
+      .filter(engine => !id || engine.engineId === id)
+      .reduce((n, engine) => n + engine.templates.length, 0) + (!id || id === "three-3d" ? 1 : 0);
+    // In Creator Mode (default), Godot 4 is hidden as an optional plugin; Web 2D + 3D templates (incl. Harbor Post) are shown first.
+    await welcome.getByRole("button", { name: `全部 ${webTemplateCount()} 套 ›` }).waitFor();
+    // Enable Godot 4 optional plugin + switch to Developer Mode via real Settings to exercise the full journey (incl. Godot & Code Explorer).
     await page.locator("#btn-rail-ai-settings").click();
     await page.locator('[data-settings-tab="studio"]').click();
+    await page.locator("#studio-dev-mode-switch").click();
     await page.locator("#chk-plugin-godot4").check();
     await page.locator("#btn-close-ai-modal").click();
-    const gallery = welcome.getByRole("button", { name: `浏览全部 ${templateCount()} 套可玩模板` });
+    const gallery = welcome.getByRole("button", { name: `全部 ${templateCount()} 套 ›` });
     await gallery.waitFor();
     await gallery.click();
     const templates = page.locator("#new-proj-template-grid .template-card");
@@ -611,7 +612,8 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(await moreTools.isVisible()).toBe(false);
     await more.click();
     expect(await more.getAttribute("aria-expanded")).toBe("true");
-    for (const name of ["手机扫码", "抓拍封面", "录制", "控制台", "诊断"]) {
+    expect(await page.locator("#tb-ws-right #btn-lan-preview").isVisible()).toBe(true);
+    for (const name of ["抓拍封面", "录制", "控制台", "诊断", "设置"]) {
       expect(await moreTools.getByRole("button", { name, exact: true }).isVisible()).toBe(true);
     }
     await more.click();
@@ -705,7 +707,10 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     const activity: Activity[] = [];
     await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity, () => promise)]);
     await page.goto(WORKBENCH_ORIGIN);
-    await page.locator(mode === "blank" ? "#btn-welcome-new" : "#btn-welcome-start").click();
+    await page.locator("#btn-welcome-start").click();
+    if (mode === "blank") {
+      await page.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
+    }
     const idea = page.locator("#inp-new-proj-prompt");
     const prompt = "做一个在沙丘里滑沙救人的 3D 游戏";
     await idea.fill(prompt);
@@ -760,7 +765,8 @@ it("starts the original AI turn once when a connected creator submits a brief", 
     const activity: Activity[] = [];
     await Promise.all([routeBuiltWorkbench(page, activity), installFixtureHost(page, activity, undefined, true)]);
     await page.goto(WORKBENCH_ORIGIN);
-    await page.locator("#btn-welcome-new").click();
+    await page.locator("#btn-welcome-start").click();
+    await page.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
     const prompt = "做一个小型 3D 雕塑工作室";
     await page.locator("#inp-new-proj-prompt").fill(prompt);
     await page.getByRole("button", { name: "创建并开始生成", exact: true }).click();
@@ -1132,6 +1138,19 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
       const statusText = page.locator("#welcome-original-status-text");
       const cancelBtn = page.locator("#btn-welcome-original-cancel");
 
+      // Attach a reference image on Home via the shared #inp-composer-file slot for the 2D test case
+      if (tc.expectedEngine === "phaser-2d") {
+        await page.locator("#home-composer-tools-slot #inp-composer-file").setInputFiles({
+          name: "home-ref.png",
+          mimeType: "image/png",
+          buffer: Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1kAAAAASUVORK5CYII=",
+            "base64",
+          ),
+        });
+        await page.locator("#home-attachments-slot .composer-att-chip").waitFor({ state: "visible" });
+      }
+
       await input.fill(tc.prompt);
       // Rapid double-submit via click + synchronous second form submit must deduplicate to strictly 1 prepare-original
       await page.locator("#btn-welcome-hero-create").click();
@@ -1158,6 +1177,9 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
       const turns = activity.filter((a) => a.kind === "turn");
       expect(turns).toHaveLength(1);
       expect(turns[0]!.request.prompt).toContain(`Sealed first-playable plan for ${tc.expectedTitle}`);
+      if (tc.expectedEngine === "phaser-2d") {
+        expect(turns[0]!.request.userAttachments?.map((a) => a.name)).toEqual(["home-ref.png"]);
+      }
 
       // Real stage input changes live game state!
       await stage.getByRole("button", { name: "Play", exact: true }).click();

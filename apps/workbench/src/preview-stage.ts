@@ -751,6 +751,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function handleAnnotatorUndo(redo: boolean): boolean {
+    if (shell.getSurface && shell.getSurface() !== "workspace") return false;
     if (!localState.annotatorOpen) return false;
     if (redo) annotator.redo();
     else annotator.undo();
@@ -768,6 +769,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   let inspectorRefreshFrame: number | null = null;
 
   function isSceneInspectorVisible(): boolean {
+    if (shell.getSurface && shell.getSurface() !== "workspace") return false;
     return localState.inspectorOpen && !localState.stageTransitioning &&
       !stageState.stageFullscreen && !projectState.projectSwitching &&
       shellState.activeTab === "game" && stage.getCurrentPreview() !== null;
@@ -1165,6 +1167,61 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  let surfaceSuspendedAudio: { previewIdentity: string; prevMuted: boolean } | null = null;
+
+  function previewIdentityFor(preview: PreviewSessionInfo | null): string | null {
+    if (!preview) return null;
+    return `${preview.projectSessionId}:${preview.revision ?? "draft"}:${preview.baseUrl}:${preview.bridgeNonce}`;
+  }
+
+  function suspendForBackgroundSurface(): void {
+    // Pause in-progress pointer stroke without calling closeStageAnnotator so
+    // same-session annotation strokes and undo/redo stack survive parent hide.
+    localState.annotatorDrawing = false;
+    if (!localState.annotatorOpen && annotator.getSession()) {
+      closeStageAnnotator();
+    }
+    setPickMode(false);
+    pointEdit.cancel({ restoreFocus: false });
+    cancelStageRecording();
+    setStageMoreOpen(false);
+    slotAdoption.pauseForInactiveTab();
+    syncSceneInspectorVisibility();
+    deferMountForInactiveTab();
+    const activePreview = stage.getCurrentPreview();
+    const identity = previewIdentityFor(activePreview);
+    if (activePreview && identity) {
+      if (stage.getBridgeMode() === "connected") {
+        if (!surfaceSuspendedAudio || surfaceSuspendedAudio.previewIdentity !== identity) {
+          surfaceSuspendedAudio = {
+            previewIdentity: identity,
+            prevMuted: stage.isPreviewMuted(),
+          };
+        }
+        stage.setPreviewMuted(true);
+      } else {
+        // Legacy preview without bridge mute channel: unmount safely so audio cannot leak in background;
+        // returning to Workspace remounts the exact same revision.
+        surfaceSuspendedAudio = null;
+        void stage.unmount(dom.stageFrame).catch(() => {});
+      }
+    }
+  }
+
+  function resumeFromBackgroundSurface(): void {
+    const activePreview = stage.getCurrentPreview();
+    const identity = previewIdentityFor(activePreview);
+    if (surfaceSuspendedAudio) {
+      const suspended = surfaceSuspendedAudio;
+      surfaceSuspendedAudio = null;
+      if (identity && suspended.previewIdentity === identity && !suspended.prevMuted) {
+        stage.setPreviewMuted(false);
+      }
+    }
+    syncSceneInspectorVisibility();
+    resumeDeferredMount();
+  }
+
   function pauseWave3ForInactiveTab(): void {
     closeStageAnnotator();
     pointEdit.cancel({ restoreFocus: false });
@@ -1256,6 +1313,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function isLiveStageUnderlayVisible(): boolean {
+    if (shell.getSurface && shell.getSurface() !== "workspace") return false;
     return (
       shellState.activeTab === "game" ||
       (shellState.activeTab === "tuning" &&
@@ -3347,7 +3405,6 @@ export function createPreviewStage(context: PreviewStageContext) {
 
     const deferStageCommit = Boolean(request.deferStageCommit || request.settleCandidate || request.isLiveGrowth);
     if (!deferStageCommit) {
-      dom.welcomeOverlay.classList.add("hidden");
       dom.godotStageBanner.classList.add("hidden");
       if (preview.isDraft) dom.blankStageBanner.classList.add("hidden");
       clearSelectionUi();
@@ -3417,7 +3474,6 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
     if (deferStageCommit) {
-      dom.welcomeOverlay.classList.add("hidden");
       dom.godotStageBanner.classList.add("hidden");
       if (request.isLiveGrowth || preview.isDraft) dom.blankStageBanner.classList.add("hidden");
       clearSelectionUi();
@@ -4310,6 +4366,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     closeStageAnnotator,
     closeClipStudioModal,
     pauseWave3ForInactiveTab,
+    suspendForBackgroundSurface,
+    resumeFromBackgroundSurface,
     resetWave3Tools,
     disposeWave3Tools,
     setStageTheatreMode,

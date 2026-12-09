@@ -2797,6 +2797,22 @@ it("supports listManagedProjects fast rail mode vs default full mode over IPC", 
     expect(full).toHaveLength(10);
     expect(full.every((p) => typeof p.diskBytes === "number" && p.diskBytes > 0)).toBe(true);
     expect(full.every((p) => typeof p.coverDataUrl === "string")).toBe(true);
+
+    // coverPurpose: "home" enforces includeDiskBytes=false and coverLimit<=4 even if caller asks for more.
+    const home = (await invoke(IPC_CHANNELS.listManagedProjects, {
+      mode: "rail",
+      includeDiskBytes: true,
+      coverLimit: 12,
+      coverPurpose: "home",
+    })) as Array<{
+      projectId: string;
+      diskBytes?: number;
+      coverDataUrl?: string | null;
+    }>;
+    expect(home).toHaveLength(10);
+    expect(home.every((p) => p.diskBytes === undefined)).toBe(true);
+    expect(home.slice(0, 4).every((p) => typeof p.coverDataUrl === "string")).toBe(true);
+    expect(home.slice(4).every((p) => p.coverDataUrl === null)).toBe(true);
   } finally {
     controller.dispose();
     getAppPathMock.mockReset();

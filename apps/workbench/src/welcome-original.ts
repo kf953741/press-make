@@ -20,6 +20,7 @@ export type WelcomeOriginalCancelReason =
   | "button"
   | "input"
   | "style"
+  | "attachments"
   | "project_switch"
   | "ai_config"
   | "leave"
@@ -74,6 +75,9 @@ export interface WelcomeOriginalDraftRecord {
   readonly expectedWorkspaceDir?: string;
   readonly lastErrorCode?: string;
   readonly lastErrorMessage?: string;
+  readonly attachmentDraftKey?: string;
+  readonly attachmentCount?: number;
+  readonly attemptId?: string;
 }
 
 export interface WelcomeOriginalCopy {
@@ -437,6 +441,15 @@ export function readWelcomeOriginalDraft(
     ...(typeof rec.lastErrorMessage === "string" && rec.lastErrorMessage.trim()
       ? { lastErrorMessage: rec.lastErrorMessage }
       : {}),
+    ...(typeof rec.attachmentDraftKey === "string" && rec.attachmentDraftKey.trim() && rec.attachmentDraftKey.trim().length <= 128
+      ? { attachmentDraftKey: rec.attachmentDraftKey.trim() }
+      : {}),
+    ...(typeof rec.attachmentCount === "number" && Number.isSafeInteger(rec.attachmentCount) && rec.attachmentCount >= 1 && rec.attachmentCount <= 4
+      ? { attachmentCount: rec.attachmentCount }
+      : {}),
+    ...(typeof rec.attemptId === "string" && rec.attemptId.trim() && rec.attemptId.trim().length <= 128
+      ? { attemptId: rec.attemptId.trim() }
+      : {}),
   };
 }
 
@@ -565,7 +578,9 @@ export interface WelcomeOriginalControllerOptions {
   readonly onRecoveryAction: (
     action: WelcomeOriginalRecoveryAction,
     draft: WelcomeOriginalDraftRecord,
+    opts?: { forceReplace?: boolean; dropMissingAttachments?: boolean },
   ) => void;
+  readonly onDraftCleared?: (prev: WelcomeOriginalDraftRecord) => void;
   readonly storage?: Storage | null;
   readonly now?: () => number;
   readonly slowThresholdMs?: number;
@@ -680,6 +695,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
   let errorMessage: string | null = null;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
   let cachedDraft: WelcomeOriginalDraftRecord | null = null;
+  let pendingConflictAction: { action: WelcomeOriginalRecoveryAction; draft: WelcomeOriginalDraftRecord } | null = null;
+  let pendingAttachmentIssue: { action: WelcomeOriginalRecoveryAction; draft: WelcomeOriginalDraftRecord; reason: string } | null = null;
 
   function stopElapsedTimer(): void {
     if (elapsedTimer !== null) {
@@ -779,12 +796,22 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
   }
 
   function saveDraft(draft: WelcomeOriginalDraftRecord): void {
+    const prev = cachedDraft;
     cachedDraft = draft;
     writeWelcomeOriginalDraft(draft, resolveStorage());
+    if (prev?.attachmentDraftKey && prev.attachmentDraftKey !== draft.attachmentDraftKey) {
+      options.onDraftCleared?.(prev);
+    }
   }
 
   function loadDraft(): WelcomeOriginalDraftRecord | null {
     const loaded = readWelcomeOriginalDraft(resolveStorage(), nowFn());
+    if (!loaded && cachedDraft?.attachmentDraftKey) {
+      const expiredPrev = cachedDraft;
+      cachedDraft = null;
+      options.onDraftCleared?.(expiredPrev);
+      return null;
+    }
     cachedDraft = loaded;
     return loaded;
   }
@@ -922,6 +949,14 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       styleChip.textContent = ART_RECIPE_SHORT_NAMES[draft.style] ?? draft.style;
       promptRow.appendChild(styleChip);
     }
+    if (draft.attachmentCount && draft.attachmentCount > 0) {
+      const attChip = document.createElement("span");
+      attChip.className = "welcome-original-recovery-style";
+      attChip.textContent = isEnglishLocale(options.getLocale())
+        ? `${draft.attachmentCount} ref image${draft.attachmentCount > 1 ? "s" : ""}`
+        : `${draft.attachmentCount} 张参考图`;
+      promptRow.appendChild(attChip);
+    }
 
     const descEl = document.createElement("div");
     descEl.className = "welcome-original-recovery-desc";
@@ -929,16 +964,98 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
 
     const actions = document.createElement("div");
     actions.className = "welcome-original-recovery-actions";
-    for (const def of buttons) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `${def.variant} welcome-original-recovery-btn`;
-      btn.dataset.welcomeRecoveryAction = def.action;
-      btn.textContent = def.label;
-      btn.addEventListener("click", () => {
-        options.onRecoveryAction(def.action, draft);
+
+    const isEn = isEnglishLocale(options.getLocale());
+    if (pendingConflictAction && pendingConflictAction.draft.updatedAtMs === draft.updatedAtMs) {
+      const conflictAction = pendingConflictAction.action;
+      descEl.textContent = isEn
+        ? "Your current input has unsent text. Keep it or replace it with this unfinished draft?"
+        : "输入框中已有未发送内容，是否用这条旧稿替换当前内容？";
+      const replaceBtn = document.createElement("button");
+      replaceBtn.type = "button";
+      replaceBtn.className = "primary-btn welcome-original-recovery-btn";
+      replaceBtn.dataset.welcomeRecoveryAction = "confirm_replace";
+      replaceBtn.textContent = isEn ? "Replace current draft" : "用旧稿替换当前内容";
+      replaceBtn.addEventListener("click", () => {
+        pendingConflictAction = null;
+        options.onRecoveryAction(conflictAction, draft, { forceReplace: true });
+        renderRecovery();
       });
-      actions.appendChild(btn);
+      const keepBtn = document.createElement("button");
+      keepBtn.type = "button";
+      keepBtn.className = "outline-btn welcome-original-recovery-btn";
+      keepBtn.dataset.welcomeRecoveryAction = "cancel_replace";
+      keepBtn.textContent = isEn ? "Keep current input" : "保留当前内容";
+      keepBtn.addEventListener("click", () => {
+        pendingConflictAction = null;
+        renderRecovery();
+      });
+      actions.append(replaceBtn, keepBtn);
+    } else if (pendingAttachmentIssue && pendingAttachmentIssue.draft.updatedAtMs === draft.updatedAtMs) {
+      const issueAction = pendingAttachmentIssue.action;
+      descEl.textContent = isEn
+        ? "Saved reference images for this draft could not be read. Re-attach images or continue with text only?"
+        : "上次附带的参考图暂存不可读或已失效。你可以恢复文字后重新添加参考图，或明确仅用文字继续。";
+      const reattachBtn = document.createElement("button");
+      reattachBtn.type = "button";
+      reattachBtn.className = "primary-btn welcome-original-recovery-btn";
+      reattachBtn.dataset.welcomeRecoveryAction = "reattach_images";
+      reattachBtn.textContent = isEn ? "Restore text to re-attach" : "恢复文字并重新添加参考图";
+      reattachBtn.addEventListener("click", () => {
+        pendingAttachmentIssue = null;
+        options.onRecoveryAction("restore_input", draft, { forceReplace: true, dropMissingAttachments: true });
+        renderRecovery();
+      });
+      const textOnlyBtn = document.createElement("button");
+      textOnlyBtn.type = "button";
+      textOnlyBtn.className = "outline-btn welcome-original-recovery-btn";
+      textOnlyBtn.dataset.welcomeRecoveryAction = "continue_without_images";
+      textOnlyBtn.textContent = isEn ? "Continue without images" : "仅用文字继续";
+      textOnlyBtn.addEventListener("click", () => {
+        pendingAttachmentIssue = null;
+        const stripped: WelcomeOriginalDraftRecord = {
+          ...draft,
+          updatedAtMs: nowFn(),
+        };
+        delete (stripped as { attachmentDraftKey?: string }).attachmentDraftKey;
+        delete (stripped as { attachmentCount?: number }).attachmentCount;
+        saveDraft(stripped);
+        options.onRecoveryAction(issueAction, stripped, { forceReplace: true, dropMissingAttachments: true });
+        renderRecovery();
+      });
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "text-link welcome-original-recovery-btn";
+      cancelBtn.textContent = copy.btnCancel;
+      cancelBtn.addEventListener("click", () => {
+        pendingAttachmentIssue = null;
+        renderRecovery();
+      });
+      actions.append(reattachBtn, textOnlyBtn, cancelBtn);
+    } else {
+      for (const def of buttons) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `${def.variant} welcome-original-recovery-btn`;
+        btn.dataset.welcomeRecoveryAction = def.action;
+        btn.textContent = def.label;
+        btn.addEventListener("click", () => {
+          const currentInput = options.inputEl?.value.trim() ?? "";
+          const overwritesInput =
+            def.action === "restore_input" ||
+            def.action === "retry" ||
+            def.action === "reprepare" ||
+            def.action === "continue_create" ||
+            def.action === "verify_create";
+          if (overwritesInput && currentInput.length > 0 && currentInput !== draft.rawPrompt.trim()) {
+            pendingConflictAction = { action: def.action, draft };
+            renderRecovery();
+            return;
+          }
+          options.onRecoveryAction(def.action, draft);
+        });
+        actions.appendChild(btn);
+      }
     }
 
     domRefs.recoveryEl.append(head, promptRow, descEl, actions);
@@ -966,8 +1083,12 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     return { epoch };
   }
 
-  function rememberSubmittedIdea(idea: Pick<WelcomeOriginalDraftRecord, "rawPrompt" | "decoratedPrompt" | "style">): void {
+  function rememberSubmittedIdea(
+    idea: Pick<WelcomeOriginalDraftRecord, "rawPrompt" | "decoratedPrompt" | "style" | "attachmentDraftKey" | "attachmentCount">,
+  ): void {
     const now = nowFn();
+    pendingConflictAction = null;
+    pendingAttachmentIssue = null;
     saveDraft({
       schemaVersion: 1,
       ...idea,
@@ -987,6 +1108,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       style: ArtRecipeFamilyId | null;
       aiFingerprint: string;
       hostSignature?: string;
+      attachmentDraftKey?: string;
+      attachmentCount?: number;
       recoveryTarget?: WelcomeOriginalDraftRecord;
     },
   ): boolean {
@@ -1000,18 +1123,28 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     slowHintActive = false;
     savingCancelled = false;
     errorMessage = null;
-    saveDraft(params.recoveryTarget ?? {
-      schemaVersion: 1,
-      rawPrompt: params.rawPrompt,
-      decoratedPrompt: params.decoratedPrompt,
-      style: params.style,
-      stage: "preparing",
-      createdAtMs: now,
-      updatedAtMs: now,
-      expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
-      aiFingerprint: params.aiFingerprint,
-      ...(params.hostSignature ? { hostSignature: params.hostSignature } : {}),
-    });
+    const attachmentKey = params.attachmentDraftKey ?? params.recoveryTarget?.attachmentDraftKey ?? cachedDraft?.attachmentDraftKey;
+    const attachmentCount = params.attachmentCount ?? params.recoveryTarget?.attachmentCount ?? cachedDraft?.attachmentCount;
+    saveDraft(params.recoveryTarget
+      ? {
+          ...params.recoveryTarget,
+          ...(attachmentKey ? { attachmentDraftKey: attachmentKey } : {}),
+          ...(attachmentCount ? { attachmentCount } : {}),
+        }
+      : {
+          schemaVersion: 1,
+          rawPrompt: params.rawPrompt,
+          decoratedPrompt: params.decoratedPrompt,
+          style: params.style,
+          stage: "preparing",
+          createdAtMs: now,
+          updatedAtMs: now,
+          expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+          aiFingerprint: params.aiFingerprint,
+          ...(params.hostSignature ? { hostSignature: params.hostSignature } : {}),
+          ...(attachmentKey ? { attachmentDraftKey: attachmentKey } : {}),
+          ...(attachmentCount ? { attachmentCount } : {}),
+        });
     startElapsedTimer();
     render();
     return true;
@@ -1041,11 +1174,15 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       hostSignature?: string;
       expectedWorkspaceDir?: string;
       creationId?: string;
+      attachmentDraftKey?: string;
+      attachmentCount?: number;
     },
   ): boolean {
     if (targetEpoch !== epoch) return false;
     const now = nowFn();
     const prev = cachedDraft;
+    const attachmentKey = params.attachmentDraftKey ?? (prev?.rawPrompt === params.rawPrompt ? prev.attachmentDraftKey : undefined);
+    const attachmentCount = params.attachmentCount ?? (prev?.rawPrompt === params.rawPrompt ? prev.attachmentCount : undefined);
     saveDraft({
       schemaVersion: 1,
       rawPrompt: params.rawPrompt,
@@ -1064,6 +1201,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       engineId: params.engineId,
       projectName: params.projectName,
       ...(params.expectedWorkspaceDir ? { expectedWorkspaceDir: params.expectedWorkspaceDir } : {}),
+      ...(attachmentKey ? { attachmentDraftKey: attachmentKey } : {}),
+      ...(attachmentCount ? { attachmentCount } : {}),
     });
     return true;
   }
@@ -1085,6 +1224,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         expectedWorkspaceDir?: string;
         creationId?: string;
         projectId?: string;
+        attachmentDraftKey?: string;
+        attachmentCount?: number;
       };
     },
   ): boolean {
@@ -1100,6 +1241,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       const now = nowFn();
       const prev = cachedDraft;
       const sameTarget = Boolean(p.preparationId && (p.creationId ?? p.preparationId) === (prev?.creationId ?? prev?.preparationId));
+      const attachmentKey = p.attachmentDraftKey ?? (sameTarget || prev?.rawPrompt === p.rawPrompt ? prev?.attachmentDraftKey : undefined);
+      const attachmentCount = p.attachmentCount ?? (sameTarget || prev?.rawPrompt === p.rawPrompt ? prev?.attachmentCount : undefined);
       saveDraft({
         schemaVersion: 1,
         rawPrompt: p.rawPrompt,
@@ -1120,6 +1263,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         engineId: p.engineId,
         projectName: p.projectName,
         ...(p.expectedWorkspaceDir ? { expectedWorkspaceDir: p.expectedWorkspaceDir } : {}),
+        ...(attachmentKey ? { attachmentDraftKey: attachmentKey } : {}),
+        ...(attachmentCount ? { attachmentCount } : {}),
       });
     }
     render();
@@ -1161,8 +1306,10 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     if (params?.isOriginal) {
       phase = "handoff";
       if (params.previewRev != null && params.previewRev >= 1) {
+        const prev = loadDraft();
         clearWelcomeOriginalDraft(resolveStorage());
         cachedDraft = null;
+        if (prev) options.onDraftCleared?.(prev);
       } else if (params.workspaceDir && params.projectId) {
         const prev = loadDraft();
         if (prev) saveDraft({
@@ -1333,13 +1480,43 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     if (matches) {
       clearWelcomeOriginalDraft(resolveStorage());
       cachedDraft = null;
+      pendingConflictAction = null;
+      pendingAttachmentIssue = null;
+      options.onDraftCleared?.(draft);
       renderRecovery();
     }
   }
 
+  function recordFirstTurnAttemptId(projectId: string, attemptId: string): void {
+    const cleanAttempt = attemptId.trim();
+    if (!projectId || !cleanAttempt) return;
+    const draft = loadDraft();
+    if (!draft || draft.projectId !== projectId) return;
+    if (draft.attemptId === cleanAttempt) return;
+    saveDraft({
+      ...draft,
+      attemptId: cleanAttempt,
+      updatedAtMs: nowFn(),
+    });
+  }
+
+  function reportRecoveryAttachmentIssue(
+    action: WelcomeOriginalRecoveryAction,
+    draft: WelcomeOriginalDraftRecord,
+    reason: string,
+  ): void {
+    pendingConflictAction = null;
+    pendingAttachmentIssue = { action, draft, reason };
+    renderRecovery();
+  }
+
   function dismissDraft(): void {
+    const prev = loadDraft();
     clearWelcomeOriginalDraft(resolveStorage());
     cachedDraft = null;
+    pendingConflictAction = null;
+    pendingAttachmentIssue = null;
+    if (prev) options.onDraftCleared?.(prev);
     if (!isBusy() && (phase === "failed" || phase === "cancelled")) {
       phase = "idle";
     }
@@ -1378,6 +1555,8 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     markFailed,
     cancel,
     reconcileWithSnapshot,
+    recordFirstTurnAttemptId,
+    reportRecoveryAttachmentIssue,
     dismissDraft,
     refreshRecoveryView: () => renderRecovery(),
     render,

@@ -100,7 +100,9 @@
         <span id="composer-selection-label">已选对象</span>
         <button class="text-link" id="btn-clear-composer-selection" type="button">清除</button>
       </div>
-      <div class="composer-attachments-row hidden" id="composer-attachments-row"></div>
+      <div class="ws-attachments-slot" id="ws-attachments-slot">
+        <div class="composer-attachments-row hidden" id="composer-attachments-row"></div>
+      </div>
       <textarea
         id="composer-input"
         class="composer-input"
@@ -110,38 +112,42 @@
       ></textarea>
       <div class="composer-foot">
         <div class="composer-foot-left">
-          <input
-            id="inp-composer-file"
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            multiple
-            class="hidden"
-          />
-          <button
-            class="icon-btn composer-attach-btn"
-            id="btn-composer-attach"
-            type="button"
-            title="添加参考图片或截图（最多 4 张，支持粘贴或拖拽）"
-            aria-label="添加参考图片或截图"
-          >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M8 3.2v9.6M3.2 8h9.6" />
-            </svg>
-          </button>
-          <button class="composer-ai-btn pm-model-pill" id="btn-composer-ai" type="button" title="切换 AI 模型或打开设置" aria-haspopup="dialog" aria-controls="model-switcher-popover" aria-expanded="false">
-            <span class="status-dot composer-ai-dot-subtle" id="composer-ai-dot"></span>
-            <span class="pm-model-pill-icon hidden" id="composer-model-vendor-icon" aria-hidden="true"></span>
-            <span class="pm-model-pill-name" id="composer-model-name">未连接 AI · 点击设置</span>
-            <span class="pm-model-pill-effort hidden" id="composer-model-effort"></span>
-            <span class="pm-model-pill-speed hidden" id="composer-model-speed"></span>
-            <span id="composer-mode-label" class="pm-sr-only">未连接 AI · 点击设置</span>
-            <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4.2 6.2L8 10l3.8-3.8" />
+          <div class="ws-composer-tools-slot" id="ws-composer-tools-slot">
+            <input
+              id="inp-composer-file"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              class="hidden"
+            />
+            <button
+              class="icon-btn composer-attach-btn"
+              id="btn-composer-attach"
+              type="button"
+              title="添加参考图片或截图（最多 4 张，支持粘贴或拖拽）"
+              aria-label="添加参考图片或截图"
+              data-i18n-title="home.attachRefTitle"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3.2v9.6M3.2 8h9.6" />
               </svg>
-            </span>
-          </button>
-          <div class="pm-art-pill-host pm-art-pill-composer" id="composer-fast-brief-bar"></div>
+              <span class="pm-attach-label" data-i18n="home.attachRef">参考图</span>
+            </button>
+            <button class="composer-ai-btn pm-model-pill is-disconnected" id="btn-composer-ai" type="button" title="切换 AI 模型或打开设置" aria-haspopup="dialog" aria-controls="model-switcher-popover" aria-expanded="false">
+              <span class="status-dot composer-ai-dot-subtle" id="composer-ai-dot"></span>
+              <span class="pm-model-pill-icon hidden" id="composer-model-vendor-icon" aria-hidden="true"></span>
+              <span class="pm-model-pill-name" id="composer-model-name">连接 AI</span>
+              <span class="pm-model-pill-effort hidden" id="composer-model-effort"></span>
+              <span class="pm-model-pill-speed hidden" id="composer-model-speed"></span>
+              <span id="composer-mode-label" class="pm-sr-only">连接 AI</span>
+              <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4.2 6.2L8 10l3.8-3.8" />
+                </svg>
+              </span>
+            </button>
+            <div class="pm-art-pill-host pm-art-pill-composer" id="composer-fast-brief-bar"></div>
+          </div>
           <span class="composer-cost" id="composer-cost-label" data-dev-only="true"></span>
         </div>
         <div class="composer-foot-right">

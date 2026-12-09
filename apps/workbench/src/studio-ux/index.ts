@@ -1,3 +1,4 @@
+import type { ArtRecipeFamilyId } from "@pressmake/protocol";
 import type { ProjectedStageObject, PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "../session/object-inspector.js";
@@ -29,6 +30,7 @@ export interface StudioUxCoordinatorOptions {
   readonly closePublishModals: () => void;
   readonly onStatusChange: () => void;
   readonly onQualificationDirty?: () => void;
+  readonly onDraftStyleChange?: (owner: string, family: ArtRecipeFamilyId | null) => void;
   readonly copyText?: (text: string) => Promise<void> | void;
   readonly showToast?: (msg: string, durationMs?: number) => void;
 }
@@ -39,6 +41,10 @@ export interface StudioUxCoordinator {
   readonly artRecipeSwitcher: ArtRecipeSwitcherPanel;
   readonly feelAbPanel: FeelABPanel;
   readonly shareFeedbackPanel: ShareFeedbackPanel;
+  setActiveDraftOwner(owner: string, placement: "welcome" | "composer"): void;
+  getDraftStyle(owner: string): ArtRecipeFamilyId | null;
+  setDraftStyle(owner: string, family: ArtRecipeFamilyId | null, opts?: { silent?: boolean }): void;
+  clearDraftStyle(owner: string): void;
   decorateComposerPrompt(prompt: string): string;
   clearWelcomePromptStyle(): void;
   clearComposerPromptStyle(): void;
@@ -51,25 +57,56 @@ export interface StudioUxCoordinator {
 export function createStudioUxCoordinator(
   opts: StudioUxCoordinatorOptions,
 ): StudioUxCoordinator {
-  const welcomeInput = document.getElementById("inp-welcome-hero-idea") as HTMLInputElement | null;
   const composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+  const draftStyles = new Map<string, ArtRecipeFamilyId | null>();
+  let activeDraftOwner = "home";
 
-  const welcomeBrief = createFastBriefBar({
-    container: document.getElementById("welcome-fast-brief-bar"),
-    inputEl: welcomeInput,
-    desktop: opts.desktop,
-    placement: "welcome",
-  });
-
-  const composerBrief = createFastBriefBar({
+  const sharedBrief = createFastBriefBar({
     container: document.getElementById("composer-fast-brief-bar"),
     inputEl: composerInputEl,
     desktop: opts.desktop,
-    placement: "composer",
+    placement: "welcome",
+    onSelectRecipeFamily: (family) => {
+      if (family === null) draftStyles.delete(activeDraftOwner);
+      else draftStyles.set(activeDraftOwner, family);
+      opts.onDraftStyleChange?.(activeDraftOwner, family);
+    },
   });
 
+  const getCurrentProjectOwner = (): string | null => opts.getProjectSnapshot()?.projectSessionId ?? null;
+
+  const setActiveDraftOwner = (owner: string, placement: "welcome" | "composer"): void => {
+    activeDraftOwner = owner;
+    sharedBrief.setMenuOpen(false);
+    sharedBrief.setPlacement(placement);
+    sharedBrief.setSelectedRecipeFamily(draftStyles.get(owner) ?? null, { silent: true });
+  };
+
+  const getDraftStyle = (owner: string): ArtRecipeFamilyId | null => draftStyles.get(owner) ?? null;
+
+  const setDraftStyle = (
+    owner: string,
+    family: ArtRecipeFamilyId | null,
+    styleOpts?: { silent?: boolean },
+  ): void => {
+    if (family === null) draftStyles.delete(owner);
+    else draftStyles.set(owner, family);
+    if (owner === activeDraftOwner) {
+      sharedBrief.setSelectedRecipeFamily(family, { silent: styleOpts?.silent ?? true });
+    } else if (styleOpts?.silent === false) {
+      opts.onDraftStyleChange?.(owner, family);
+    }
+  };
+
+  const clearDraftStyle = (owner: string): void => {
+    setDraftStyle(owner, null, { silent: true });
+  };
+
   const chatNewBtn = document.getElementById("btn-chat-new");
-  const onChatNew = () => composerBrief.clear();
+  const onChatNew = () => {
+    const projectOwner = getCurrentProjectOwner();
+    if (projectOwner) clearDraftStyle(projectOwner);
+  };
   chatNewBtn?.addEventListener("click", onChatNew);
 
   const isStageBindingLive = () =>
@@ -164,27 +201,38 @@ export function createStudioUxCoordinator(
   let lastAvailability = "";
 
   return {
-    welcomeBrief,
-    composerBrief,
+    welcomeBrief: sharedBrief,
+    composerBrief: sharedBrief,
     artRecipeSwitcher,
     feelAbPanel,
     shareFeedbackPanel,
+    setActiveDraftOwner,
+    getDraftStyle,
+    setDraftStyle,
+    clearDraftStyle,
     decorateComposerPrompt(prompt) {
-      return composerBrief.decoratePrompt(prompt);
+      const owner = getCurrentProjectOwner();
+      const style = owner ? getDraftStyle(owner) : sharedBrief.getSelectedRecipeFamily();
+      return style ? sharedBrief.decoratePrompt(prompt) : prompt;
     },
     clearWelcomePromptStyle() {
-      welcomeBrief.clear();
+      clearDraftStyle("home");
     },
     clearComposerPromptStyle() {
-      composerBrief.clear();
+      const projectOwner = getCurrentProjectOwner();
+      if (projectOwner) clearDraftStyle(projectOwner);
+      else sharedBrief.clear();
     },
     syncProjectState(snap) {
       const nextSessionId = snap?.projectSessionId ?? null;
       if (nextSessionId !== lastSessionId) {
+        const previousSessionId = lastSessionId;
         lastSessionId = nextSessionId;
         wasStageArtLive = isStageBindingLive();
-        welcomeBrief.clear();
-        composerBrief.clear();
+        if (previousSessionId) draftStyles.delete(previousSessionId);
+        if (activeDraftOwner !== "home") {
+          setActiveDraftOwner(nextSessionId ?? "home", nextSessionId ? "composer" : "welcome");
+        }
         feelAbPanel.reset();
         artRecipeSwitcher.reset();
         shareFeedbackPanel.reset();
@@ -213,8 +261,7 @@ export function createStudioUxCoordinator(
     dispose() {
       chatNewBtn?.removeEventListener("click", onChatNew);
       unsubscribeProjection?.();
-      welcomeBrief.dispose();
-      composerBrief.dispose();
+      sharedBrief.dispose();
       artRecipeSwitcher.dispose();
       feelAbPanel.reset();
       shareFeedbackPanel.reset();

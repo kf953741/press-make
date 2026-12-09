@@ -235,8 +235,10 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     expect(await cover.getAttribute("src")).toBe(png);
     await page.evaluate(() => (window as unknown as TestWindow).__PM_WORKBENCH_TEST__.closeProjectsHub());
 
-    await page.locator("#btn-ui-mode-toggle").click();
+    await showMore();
     await page.locator("#btn-rail-ai-settings").click();
+    await page.locator('[data-settings-tab="studio"]').click();
+    await page.locator("#studio-dev-mode-switch").click();
     await page.locator('[data-settings-tab="mcp"]').click();
     const prerequisite = page.locator("#mcp-cli-prerequisite");
     expect(await prerequisite.isVisible()).toBe(true);

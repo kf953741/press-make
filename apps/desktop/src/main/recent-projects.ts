@@ -1,6 +1,6 @@
 import { lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
@@ -8,6 +8,7 @@ import {
   decodeImageRgba,
   decodePngRgba,
   encodePngRgba,
+  extractEvidenceRetentionTopDir,
   isOutsideRoot,
   MAX_IMAGE_BYTES,
   probeImageBytes,
@@ -16,11 +17,13 @@ import {
   type DecodedRgbaImage,
   type ProbedImageInfo,
 } from "@pressmake/core";
+import { PlaytestEvidenceSchema, type PlaytestEvidence } from "@pressmake/protocol";
 import type { ManagedProjectSummary } from "../shared/ipc-contract.js";
 import { PROJECT_COVER_EXTENSIONS, writeProjectCoverFile } from "./project-cover-files.js";
 import {
   computeCoverCacheKey,
   COVER_THUMBNAIL_CACHE_DIRNAME,
+  ledgerSignature,
   listRegularFilesInVerifiedDir,
   resolveExistingFilename,
   sharedRecentProjectsCache,
@@ -49,6 +52,7 @@ export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
 
 const MAX_INLINE_COVER_BYTES = 192 * 1024;
 const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
+const MAX_EVIDENCE_COVER_SOURCE_BYTES = 4 * 1024 * 1024;
 const MAX_RECENT_PROJECTS = 64;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
 const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
@@ -506,6 +510,300 @@ export interface ResolveProjectCoverOptions {
   persistThumbnail?: boolean;
   coverCacheUserDataDir?: string;
   cache?: RecentProjectsCache;
+  coverPurpose?: "home";
+  projectId?: string;
+  previewRev?: number | null;
+}
+
+interface VerifiedEvidenceFrameRef {
+  rawPath: string;
+  sha256Hex: string;
+}
+
+function selectDesktopEvidenceFrame(
+  evidence: PlaytestEvidence,
+  expectedArtifactDigestHex: string,
+): VerifiedEvidenceFrameRef | null {
+  const expectedDigest = expectedArtifactDigestHex.toLowerCase();
+  const assessment = evidence.visualAssessment;
+  if (
+    assessment &&
+    assessment.artifactDigestHex.toLowerCase() === expectedDigest &&
+    Array.isArray(assessment.viewportEvidence)
+  ) {
+    const desktopVp = assessment.viewportEvidence.find((vp) => vp.viewportId === "desktop");
+    if (desktopVp?.action?.path && desktopVp.action.sha256Hex) {
+      return { rawPath: desktopVp.action.path, sha256Hex: desktopVp.action.sha256Hex.toLowerCase() };
+    }
+    if (desktopVp?.playing?.path && desktopVp.playing.sha256Hex) {
+      return { rawPath: desktopVp.playing.path, sha256Hex: desktopVp.playing.sha256Hex.toLowerCase() };
+    }
+  }
+
+  const passedDesktop = evidence.assertions.filter(
+    (assertion): assertion is typeof assertion & { screenshotPath: string; screenshotSha256Hex: string } =>
+      assertion.passed === true &&
+      assertion.viewportId === "desktop" &&
+      typeof assertion.screenshotPath === "string" &&
+      assertion.screenshotPath.trim().length > 0 &&
+      typeof assertion.screenshotSha256Hex === "string" &&
+      assertion.screenshotSha256Hex.trim().length > 0,
+  );
+  if (passedDesktop.length === 0) return null;
+  const preferred =
+    passedDesktop.find((assertion) => /(?:action|playing|gameplay|fast_smoke_render)/i.test(assertion.id)) ??
+    passedDesktop[0]!;
+  return {
+    rawPath: preferred.screenshotPath,
+    sha256Hex: preferred.screenshotSha256Hex.toLowerCase(),
+  };
+}
+
+async function resolveEvidenceScreenshotPath(
+  canonicalProjectDir: string,
+  realEvidenceRoot: string,
+  rawPath: string,
+): Promise<string | null> {
+  if (typeof rawPath !== "string" || /[\x00-\x1f]/.test(rawPath)) return null;
+  const normalizedInput = rawPath.replace(/\\/g, "/").trim();
+  if (!normalizedInput || !/\.png$/i.test(normalizedInput)) return null;
+
+  const storeRoot = path.join(canonicalProjectDir, ".pressmake", "cas");
+  let chosen: string | null = null;
+  if (!path.isAbsolute(rawPath) && !/^[a-zA-Z]:[\\/]/.test(rawPath) && !normalizedInput.startsWith("/")) {
+    const fromStore = path.resolve(storeRoot, normalizedInput);
+    if (isInsideDir(realEvidenceRoot, fromStore)) {
+      chosen = fromStore;
+    } else {
+      const fromEvidence = path.resolve(realEvidenceRoot, normalizedInput);
+      if (isInsideDir(realEvidenceRoot, fromEvidence)) {
+        chosen = fromEvidence;
+      }
+    }
+  } else {
+    const directAbs = path.resolve(rawPath);
+    if (isInsideDir(realEvidenceRoot, directAbs)) {
+      chosen = directAbs;
+    } else if (extractEvidenceRetentionTopDir(rawPath)) {
+      const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
+      if (legacyMarker?.[1]) {
+        const rerooted = path.resolve(realEvidenceRoot, legacyMarker[1]);
+        if (isInsideDir(realEvidenceRoot, rerooted)) {
+          chosen = rerooted;
+        }
+      }
+    }
+  }
+  if (!chosen) return null;
+  try {
+    await assertNoSymlinkPath(chosen, { leaf: "file" });
+    const realFile = await realpath(chosen);
+    return isInsideDir(realEvidenceRoot, realFile) ? realFile : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readVerifiedEvidenceCover(
+  file: string,
+  expectedSha256Hex: string,
+  options: Omit<ReadSafeImageOptions, "bundledInAsar">,
+): Promise<CoverCandidate | null> {
+  const cache = options.cache ?? sharedRecentProjectsCache;
+  const normalizedSha = expectedSha256Hex.toLowerCase();
+  try {
+    const baseStat = await statSafeCoverFile(file, MAX_EVIDENCE_COVER_SOURCE_BYTES, false);
+    if (!baseStat) return null;
+    const fileStat: CoverFileStat = {
+      ...baseStat,
+      verifiedSourceSha256Hex: normalizedSha,
+    };
+
+    const memHit = cache.getMemoryCover(fileStat, false);
+    if (memHit) return { ...memHit };
+
+    if (options.coverCacheUserDataDir && fileStat.size > MAX_PERSISTED_PNG_BYTES) {
+      const diskHit = await cache.readDiskThumbnail(
+        options.coverCacheUserDataDir,
+        fileStat,
+        MAX_PERSISTED_PNG_BYTES,
+        COVER_PROBE_OPTIONS,
+      );
+      if (diskHit) {
+        cache.setMemoryCover(fileStat, diskHit, false);
+        return { ...diskHit };
+      }
+    }
+
+    const rawBuf = await readRegularFileBounded(file, MAX_EVIDENCE_COVER_SOURCE_BYTES);
+    const currentBase = await statSafeCoverFile(file, MAX_EVIDENCE_COVER_SOURCE_BYTES, false);
+    if (
+      !currentBase ||
+      computeCoverCacheKey({ ...currentBase, verifiedSourceSha256Hex: normalizedSha }) !== computeCoverCacheKey(fileStat) ||
+      rawBuf.length !== fileStat.size
+    ) {
+      return null;
+    }
+
+    const actualSha = createHash("sha256").update(rawBuf).digest("hex");
+    if (actualSha !== normalizedSha) return null;
+
+    const meta = probeImageBytes(rawBuf, COVER_PROBE_OPTIONS);
+    if (meta.extension !== ".png") return null;
+
+    let decoded: DecodedRgbaImage | null = null;
+    try {
+      decoded = decodePngRgba(rawBuf);
+    } catch {
+      decoded = null;
+    }
+
+    let outBuf = rawBuf;
+    let wasResized = false;
+    if (rawBuf.byteLength > MAX_PERSISTED_PNG_BYTES) {
+      const thumbnail = decoded ? encodeCoverThumbnail(decoded) : await tryResizeCoverWithElectron(rawBuf);
+      if (!thumbnail || thumbnail.byteLength > MAX_INLINE_COVER_BYTES) return null;
+      outBuf = thumbnail;
+      wasResized = true;
+    } else if (!decoded) {
+      const fallback = await tryResizeCoverWithElectron(rawBuf);
+      if (!fallback || fallback.byteLength > MAX_INLINE_COVER_BYTES) return null;
+      outBuf = fallback;
+      wasResized = true;
+    }
+
+    if (outBuf.byteLength > MAX_INLINE_COVER_BYTES) return null;
+    const entry: CachedCoverEntry = {
+      extension: ".png",
+      dataUrl: `data:image/png;base64,${outBuf.toString("base64")}`,
+      width: meta.width,
+    };
+    cache.setMemoryCover(fileStat, entry, false);
+    if (wasResized && options.coverCacheUserDataDir) {
+      await cache.writeDiskThumbnail(options.coverCacheUserDataDir, fileStat, outBuf);
+    }
+    return { ...entry };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveHomeEvidenceCoverDataUrl(
+  canonicalProjectDir: string,
+  options: ResolveProjectCoverOptions,
+  readOpts: Omit<ReadSafeImageOptions, "bundledInAsar">,
+): Promise<string | null> {
+  const projectId = typeof options.projectId === "string" ? options.projectId.trim() : "";
+  const previewRev = options.previewRev;
+  if (!projectId || typeof previewRev !== "number" || !Number.isSafeInteger(previewRev) || previewRev < 1) {
+    return null;
+  }
+  const ledgerPath = path.join(canonicalProjectDir, ".pressmake", "ledger.sqlite");
+  const evidenceDir = path.join(canonicalProjectDir, ".pressmake", "cas", "evidence");
+  let row:
+    | {
+        preview_rev: number;
+        revision: number;
+        rev_project_id: string;
+        rev_artifact_digest_hex: string;
+        evidence_id: string;
+        ev_project_id: string;
+        ev_artifact_digest_hex: string;
+        evidence_json: string;
+      }
+    | undefined;
+  let db: DatabaseSync | null = null;
+  try {
+    ledgerSignature(ledgerPath);
+    db = new DatabaseSync(ledgerPath, { readOnly: true });
+    row = db
+      .prepare(`
+        SELECT
+          p.preview_rev AS preview_rev,
+          r.revision AS revision,
+          r.project_id AS rev_project_id,
+          r.artifact_digest_hex AS rev_artifact_digest_hex,
+          r.evidence_id AS evidence_id,
+          pe.project_id AS ev_project_id,
+          pe.artifact_digest_hex AS ev_artifact_digest_hex,
+          pe.evidence_json AS evidence_json
+        FROM projects p
+        JOIN revisions r
+          ON r.project_id = p.project_id
+         AND r.revision = p.preview_rev
+        JOIN playtest_evidence pe
+          ON pe.evidence_id = r.evidence_id
+         AND pe.project_id = r.project_id
+         AND pe.artifact_digest_hex = r.artifact_digest_hex
+        WHERE p.project_id = ?
+          AND p.preview_rev = ?
+        LIMIT 1
+      `)
+      .get(projectId, previewRev) as typeof row;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  if (
+    !row ||
+    row.preview_rev !== previewRev ||
+    row.revision !== previewRev ||
+    row.rev_project_id !== projectId ||
+    row.ev_project_id !== projectId ||
+    typeof row.rev_artifact_digest_hex !== "string" ||
+    typeof row.ev_artifact_digest_hex !== "string" ||
+    row.rev_artifact_digest_hex.toLowerCase() !== row.ev_artifact_digest_hex.toLowerCase() ||
+    typeof row.evidence_json !== "string"
+  ) {
+    return null;
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(row.evidence_json);
+  } catch {
+    return null;
+  }
+  const parsedEvidence = PlaytestEvidenceSchema.safeParse(parsedJson);
+  if (!parsedEvidence.success) return null;
+  const evidence = parsedEvidence.data;
+  if (
+    evidence.evidenceId !== row.evidence_id ||
+    evidence.artifactDigestHex.toLowerCase() !== row.rev_artifact_digest_hex.toLowerCase()
+  ) {
+    return null;
+  }
+
+  const candidate = selectDesktopEvidenceFrame(evidence, row.rev_artifact_digest_hex);
+  if (!candidate) return null;
+
+  let realEvidenceRoot: string;
+  try {
+    await assertNoSymlinkPath(evidenceDir, { leaf: "directory" });
+    realEvidenceRoot = await realpath(evidenceDir);
+    if (!isInsideDir(canonicalProjectDir, realEvidenceRoot)) return null;
+  } catch {
+    return null;
+  }
+
+  const resolvedFile = await resolveEvidenceScreenshotPath(
+    canonicalProjectDir,
+    realEvidenceRoot,
+    candidate.rawPath,
+  );
+  if (!resolvedFile) return null;
+
+  const cover = await readVerifiedEvidenceCover(resolvedFile, candidate.sha256Hex, {
+    ...readOpts,
+    needBuffer: false,
+  });
+  return cover?.dataUrl ?? null;
 }
 
 export async function resolveProjectCoverDataUrl(
@@ -513,24 +811,33 @@ export async function resolveProjectCoverDataUrl(
   options: ResolveProjectCoverOptions = {},
 ): Promise<string | null> {
   projectDir = path.resolve(projectDir);
+  let canonicalProjectDir: string;
   try {
     await assertNoSymlinkPath(projectDir, { leaf: "directory" });
+    canonicalProjectDir = await realpath(projectDir);
   } catch {
     return null;
   }
+  const isHomePurpose = options.coverPurpose === "home";
   const cache = options.cache ?? sharedRecentProjectsCache;
-  const persist = options.persistThumbnail !== false;
+  const persist = !isHomePurpose && options.persistThumbnail !== false;
   const userDataDir = options.coverCacheUserDataDir;
+  const canonicalUserDataDir = userDataDir ? await realpath(userDataDir).catch(() => userDataDir) : undefined;
+  const cacheInsideProject = Boolean(
+    userDataDir &&
+      (projectContainsCoverCache(projectDir, userDataDir) ||
+        projectContainsCoverCache(canonicalProjectDir, canonicalUserDataDir!)),
+  );
   const readOpts: Omit<ReadSafeImageOptions, "bundledInAsar"> = {
     cache,
-    ...(userDataDir && !projectContainsCoverCache(projectDir, userDataDir) ? { coverCacheUserDataDir: userDataDir } : {}),
+    ...(userDataDir && !cacheInsideProject ? { coverCacheUserDataDir: userDataDir } : {}),
     needBuffer: persist,
   };
 
   // 1. Persisted cover inside `.pressmake/` always takes absolute priority (single `readdir`).
   // Prefer `.pressmake/cloud-cover.webp` first so compact (<= 192 KiB) HD WebP covers
   // inline directly without decoding/resizing a larger `.pressmake/cover.png`.
-  const metaDir = path.join(projectDir, ".pressmake");
+  const metaDir = path.join(canonicalProjectDir, ".pressmake");
   const metaListing = await listRegularFilesInVerifiedDir(metaDir);
   if (metaListing) {
     const cloudWebpName = resolveExistingFilename(metaListing, "cloud-cover.webp");
@@ -550,7 +857,7 @@ export async function resolveProjectCoverDataUrl(
   }
 
   const knownTemplateKey = Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, options.skeletonId?.trim() ?? "");
-  const assetsDir = path.join(projectDir, "assets");
+  const assetsDir = path.join(canonicalProjectDir, "assets");
   // Single `readdir(assets)` reused for both priority stems and generic fallback.
   const assetsListing = await listRegularFilesInVerifiedDir(assetsDir);
 
@@ -562,28 +869,34 @@ export async function resolveProjectCoverDataUrl(
         if (!actual) continue;
         const found = await readSafeImageCandidate(path.join(assetsDir, actual), {
           ...readOpts,
-          // Give bundled art priority over a low-resolution engine placeholder.
+          // Give bundled art (or real evidence frames in Home mode) priority over low-res engine placeholders.
           ...(knownTemplateKey && stem === "title-backdrop" ? { minSourceWidth: MIN_CUSTOM_BACKDROP_WIDTH } : {}),
         });
         if (!found) continue;
-        if (persist) await persistCoverThumbnail(projectDir, found);
+        if (persist) await persistCoverThumbnail(canonicalProjectDir, found);
         return found.dataUrl;
       }
     }
+  }
+
+  // Home recent cards NEVER fake a project screenshot with template art or generic asset parts.
+  // Instead they read a verified desktop playtest evidence frame for the active `previewRev`, or return null.
+  if (isHomePurpose) {
+    return resolveHomeEvidenceCoverDataUrl(canonicalProjectDir, options, readOpts);
   }
 
   // 3. Built-in known template 16:9 artwork matched by `skeletonId` (never applied to blank projects).
   const mediaDirs = options.templateMediaDirs ?? getDefaultTemplateMediaDirs();
   const templateCover = await findTemplateCoverCandidate(options.skeletonId, mediaDirs, readOpts);
   if (templateCover) {
-    if (persist) await persistCoverThumbnail(projectDir, templateCover);
+    if (persist) await persistCoverThumbnail(canonicalProjectDir, templateCover);
     return templateCover.dataUrl;
   }
 
   // 4. Fallback to any remaining project hero/asset cover image inside `assets/`.
   const assetFallback = assetsListing ? await findGenericAssetCover(assetsDir, assetsListing, readOpts) : null;
   if (assetFallback) {
-    if (persist) await persistCoverThumbnail(projectDir, assetFallback);
+    if (persist) await persistCoverThumbnail(canonicalProjectDir, assetFallback);
     return assetFallback.dataUrl;
   }
 
@@ -666,6 +979,7 @@ export interface ListAllProjectsParams {
   includeDiskBytes?: boolean;
   bypassDiskBytesCache?: boolean;
   coverLimit?: number;
+  coverPurpose?: "home";
   coverCacheUserDataDir?: string;
   cache?: RecentProjectsCache;
 }
@@ -675,8 +989,9 @@ export async function listAllProjects(
 ): Promise<{ projects: ManagedProjectSummary[]; validExternalDirs: string[] }> {
   const byDir = new Map<string, InspectedProjectRecord>();
   const validExternalDirs: string[] = [];
-  const includeDiskBytes = params.includeDiskBytes !== false;
-  const persistCoverThumbnails = params.persistCoverThumbnails === true;
+  const isHomePurpose = params.coverPurpose === "home";
+  const includeDiskBytes = isHomePurpose ? false : params.includeDiskBytes !== false;
+  const persistCoverThumbnails = !isHomePurpose && params.persistCoverThumbnails === true;
   const cache = params.cache ?? sharedRecentProjectsCache;
   const SCAN_CONCURRENCY = 6;
 
@@ -751,8 +1066,11 @@ export async function listAllProjects(
     .slice(0, MAX_RECENT_PROJECTS);
 
   const nonMissing = sorted.filter((record) => !record.summary.missing);
+  const effectiveCoverLimit = isHomePurpose
+    ? Math.min(Math.max(0, params.coverLimit ?? 4), 4)
+    : params.coverLimit;
   const coverTargets =
-    params.coverLimit !== undefined ? nonMissing.slice(0, Math.max(0, params.coverLimit)) : nonMissing;
+    effectiveCoverLimit !== undefined ? nonMissing.slice(0, Math.max(0, effectiveCoverLimit)) : nonMissing;
 
   const coverTargetSet = new Set(coverTargets);
   const userDataDir = params.coverCacheUserDataDir;
@@ -766,6 +1084,13 @@ export async function listAllProjects(
       ...(record.explicitSkeletonId ? { skeletonId: record.explicitSkeletonId } : {}),
       ...(params.templateMediaDirs ? { templateMediaDirs: params.templateMediaDirs } : {}),
       persistThumbnail: persistCoverThumbnails,
+      ...(isHomePurpose
+        ? {
+            coverPurpose: "home" as const,
+            projectId: summary.projectId,
+            previewRev: summary.previewRev ?? null,
+          }
+        : {}),
       ...(userDataDir && !cacheIsInsideProject ? { coverCacheUserDataDir: userDataDir } : {}),
       cache,
     }) : null;

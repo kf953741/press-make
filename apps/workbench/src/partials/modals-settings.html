@@ -699,6 +699,38 @@
             <h1 class="settings-page-title">通用与诊断</h1>
             <p class="settings-section-caption">查看本机运行环境、导出不含密钥与源码的脱敏诊断包，以及检查应用版本更新。</p>
 
+          <section class="settings-group-card settings-section-card" id="settings-appearance-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="settings.appearanceTitle">外观与主题</span>
+            </div>
+            <p class="agent-muted" data-i18n="settings.appearanceDesc">
+              在沉静暗色与暖白浅色主题之间切换，即时同步系统标题栏外观。
+            </p>
+            <div class="test-conn-row">
+              <button class="outline-btn settings-theme-toggle-btn" id="btn-theme-toggle" type="button" title="切换暖白主题" aria-label="切换暖白主题">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4.2" />
+                  <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+                </svg>
+                <span>切换暖白主题</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="settings-group-card settings-section-card" id="settings-help-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="settings.helpTitle">快捷键与使用帮助</span>
+            </div>
+            <p class="agent-muted" data-i18n="settings.helpDesc">
+              查看全部键盘快捷键与常用操作提示（快捷键 ⌘/）。
+            </p>
+            <div class="test-conn-row">
+              <button class="outline-btn" id="btn-rail-help" type="button" title="快捷键与使用帮助（⌘/）" aria-label="快捷键与使用帮助（⌘/）" data-i18n="settings.helpOpen">
+                查看快捷键与帮助
+              </button>
+            </div>
+          </section>
+
           <section class="settings-group-card diag-summary-card">
             <div class="settings-section-head">
               <span class="settings-section-title">本机运行摘要</span>
@@ -783,7 +815,6 @@
                   <input type="checkbox" id="chk-studio-dev-mode" aria-label="开启开发者模式" />
                   <span class="pm-switch-track"></span>
                 </label>
-                <button class="outline-btn" id="btn-studio-ui-mode-toggle" type="button"><span>切换为开发者模式</span></button>
               </div>
             </div>
           </section>

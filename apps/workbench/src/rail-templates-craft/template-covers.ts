@@ -5,6 +5,7 @@ import type { StudioTemplateCatalogItem } from "../types.js";
  * under `./media/` (assembled by `apps/workbench/scripts/build.mjs`).
  */
 export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
+  "harbor-post-pilot": "tpl-harbor-post-pilot.webp",
   "sunlit-cove": "tpl-sunlit-cove.png",
   "neon-survivor": "tpl-neon-survivor.png",
   "pixel-dash": "tpl-pixel-dash.webp",

@@ -1,0 +1,1212 @@
+/* ============================================================================
+ * Press Make · Item 93 Plan A: Pure Centered Home Lobby & 3-Surface Shell
+ * Loaded LAST in index.html; strictly scoped to #appWindow[data-surface=...]
+ * and Home Lobby components. Zero changes to Frozen styles.css.
+ * ============================================================================ */
+
+/* ---------- 0. Local Tokens (Apple Craft Dark + Warm Light) ---------- */
+#appWindow {
+  --hl-bg: #0d0e11;
+  --hl-sidebar: #13151a;
+  --hl-surface: #16181f;
+  --hl-surface-hover: #1c1f28;
+  --hl-glass: rgba(24, 26, 33, 0.88);
+  --hl-glass-pill: rgba(18, 20, 26, 0.72);
+  --hl-glass-pill-hover: rgba(24, 27, 35, 0.88);
+  --hl-line: rgba(255, 255, 255, 0.068);
+  --hl-line-strong: rgba(255, 255, 255, 0.115);
+  --hl-ink: rgba(255, 255, 255, 0.93);
+  --hl-ink-2: rgba(255, 255, 255, 0.62);
+  --hl-ink-3: rgba(255, 255, 255, 0.44);
+  --hl-cta-bg: #f3f4f6;
+  --hl-cta-hover: #ffffff;
+  --hl-cta-ink: #0d0e11;
+  --hl-green: #34d399;
+  --hl-titlebar-h: 48px;
+  --hl-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --hl-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+}
+
+#appWindow[data-theme="light"] {
+  --hl-bg: #f6f5f2;
+  --hl-sidebar: #efeee9;
+  --hl-surface: #ffffff;
+  --hl-surface-hover: #f9f8f5;
+  --hl-glass: rgba(255, 255, 255, 0.9);
+  --hl-glass-pill: rgba(20, 22, 27, 0.72);
+  --hl-glass-pill-hover: rgba(20, 22, 27, 0.88);
+  --hl-line: rgba(18, 22, 30, 0.08);
+  --hl-line-strong: rgba(18, 22, 30, 0.14);
+  --hl-ink: #16171a;
+  --hl-ink-2: rgba(22, 23, 26, 0.64);
+  --hl-ink-3: rgba(22, 23, 26, 0.46);
+  --hl-cta-bg: #16171a;
+  --hl-cta-hover: #26282e;
+  --hl-cta-ink: #f8f8f6;
+  --hl-green: #10b981;
+}
+
+/* ---------- 1. Screen-reader helper ---------- */
+.pm-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* ---------- 2. Strict 3-Surface Visibility Matrix ---------- */
+#appWindow {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+#appWindow[data-surface="home"],
+#appWindow[data-surface="community"] {
+  background: var(--hl-bg);
+}
+
+#appWindow > #welcome-overlay[hidden],
+#appWindow > #creator-workspace[hidden],
+#appWindow > #cloud-community-overlay[hidden],
+#appWindow #workbench-titlebar [hidden] {
+  display: none !important;
+}
+
+#appWindow[data-surface="home"] > #welcome-overlay:not([hidden]) {
+  display: block;
+}
+
+#appWindow[data-surface="home"] > #creator-workspace,
+#appWindow[data-surface="home"] > #cloud-community-overlay {
+  display: none !important;
+}
+
+#appWindow[data-surface="community"] > #welcome-overlay,
+#appWindow[data-surface="community"] > #creator-workspace {
+  display: none !important;
+}
+
+#appWindow[data-surface="community"] > #cloud-community-overlay:not([hidden]) {
+  display: flex;
+}
+
+#appWindow[data-surface="workspace"] > #welcome-overlay,
+#appWindow[data-surface="workspace"] > #cloud-community-overlay {
+  display: none !important;
+}
+
+#appWindow[data-surface="workspace"] > #creator-workspace:not([hidden]) {
+  display: grid;
+}
+
+/* ---------- 3. Unified Single-Row 48px Frameless Title Bar ---------- */
+#appWindow > #workbench-titlebar.titlebar {
+  height: var(--hl-titlebar-h);
+  min-height: var(--hl-titlebar-h);
+  padding: 0 18px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  background: rgba(13, 14, 17, 0.94);
+  border-bottom: 1px solid var(--hl-line);
+  font-family: var(--hl-font);
+  position: relative;
+  z-index: 30;
+  flex-shrink: 0;
+  -webkit-app-region: drag;
+}
+
+#appWindow[data-theme="light"] > #workbench-titlebar.titlebar {
+  background: rgba(246, 245, 242, 0.94);
+}
+
+#appWindow[data-platform="darwin"] > #workbench-titlebar.titlebar {
+  padding-left: 80px;
+}
+
+#appWindow[data-platform="win32"] > #workbench-titlebar.titlebar {
+  padding-right: var(--pm-win-overlay-right, 146px);
+}
+
+#appWindow #workbench-titlebar .tb-left,
+#appWindow #workbench-titlebar .tb-center,
+#appWindow #workbench-titlebar .tb-right {
+  min-width: 0;
+  -webkit-app-region: no-drag;
+}
+
+#appWindow #workbench-titlebar .tb-left {
+  justify-self: start;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+
+#appWindow #workbench-titlebar .tb-center {
+  justify-self: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#appWindow #workbench-titlebar .tb-right {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+#appWindow #tb-brand-group,
+#appWindow #tb-ws-left,
+#appWindow #tb-home-right,
+#appWindow #tb-ws-right,
+#appWindow #tb-settings-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#appWindow #tb-community-account-slot {
+  display: none;
+  align-items: center;
+  gap: 6px;
+}
+
+#appWindow[data-surface="community"] #tb-community-account-slot:not([hidden]) {
+  display: inline-flex;
+}
+
+#appWindow .pm-brand {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--hl-ink);
+  white-space: nowrap;
+  user-select: none;
+}
+
+#appWindow .pm-back-home {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px 0 7px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hl-ink-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#appWindow .pm-back-home:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] .pm-back-home:hover {
+  background: rgba(18, 22, 30, 0.06);
+}
+
+#appWindow .pm-back-chevron {
+  font-size: 15px;
+  line-height: 1;
+  transform: translateY(-0.5px);
+}
+
+#appWindow #tb-ws-left .proj-trigger {
+  max-width: 220px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+#appWindow #tb-ws-left #top-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#appWindow .pm-tb-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hl-ink-2);
+  white-space: nowrap;
+}
+
+#appWindow .pm-tb-open-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] .pm-tb-open-btn:hover {
+  background: rgba(18, 22, 30, 0.06);
+}
+
+#appWindow #tb-settings-slot .pm-tb-settings-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--hl-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#appWindow #tb-settings-slot .pm-tb-settings-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #tb-settings-slot .pm-tb-settings-btn:hover {
+  background: rgba(18, 22, 30, 0.07);
+}
+
+#appWindow #tb-settings-slot .pm-settings-btn-label {
+  display: none;
+}
+
+/* Settings button when reparented into Workspace Stage More popover */
+#appWindow #stage-more-settings-slot {
+  display: flex;
+  flex-direction: column;
+}
+
+#appWindow #stage-more-settings-slot .pm-tb-settings-btn {
+  width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--pm-text-2, var(--hl-ink-2));
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+}
+
+#appWindow #stage-more-settings-slot .pm-tb-settings-btn:hover {
+  background: var(--pm-hover, rgba(255, 255, 255, 0.08));
+  color: var(--pm-text, var(--hl-ink));
+}
+
+#appWindow #stage-more-settings-slot .pm-settings-btn-label {
+  display: inline;
+}
+
+/* Segmented Control (Create / Community) */
+#appWindow #workspace-mode-seg.pm-workspace-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 0;
+  box-shadow: none;
+}
+
+#appWindow[data-theme="light"] #workspace-mode-seg.pm-workspace-seg {
+  background: rgba(18, 22, 30, 0.065);
+}
+
+#appWindow #workspace-mode-seg .pm-workspace-seg-btn {
+  height: 26px;
+  padding: 0 15px;
+  border-radius: 6.5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hl-ink-2);
+  background: transparent;
+  border: 0;
+  transition: background 160ms ease, color 160ms ease, box-shadow 160ms ease;
+}
+
+#appWindow #workspace-mode-seg .pm-workspace-seg-btn:hover {
+  color: var(--hl-ink);
+}
+
+#appWindow #workspace-mode-seg .pm-workspace-seg-btn.is-active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--hl-ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+}
+
+#appWindow[data-theme="light"] #workspace-mode-seg .pm-workspace-seg-btn.is-active {
+  background: #ffffff;
+  color: #16171a;
+  box-shadow: 0 1px 3px rgba(18, 22, 30, 0.12);
+}
+
+/* Workspace Titlebar Right Actions (Pick / QR / Publish) */
+#appWindow #tb-ws-right .tb-pick-btn,
+#appWindow #tb-ws-right .tb-lan-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+#appWindow #tb-ws-right .tb-lan-btn.is-live {
+  color: var(--hl-green);
+}
+
+/* Align Community Overlay below 48px titlebar */
+#appWindow > #cloud-community-overlay.pm-community-overlay {
+  top: var(--hl-titlebar-h);
+}
+
+/* ---------- 4. Rail-Free 2-Column Workspace Overrides ---------- */
+#appWindow[data-surface="workspace"] > #creator-workspace.workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(300px, 26vw, 360px) minmax(0, 1fr);
+}
+
+#appWindow[data-surface="workspace"].stage-theatre > #creator-workspace.workspace,
+#appWindow[data-surface="workspace"].stage-fullscreen > #creator-workspace.workspace {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+html[data-ui-mode="creator"] #appWindow[data-surface="workspace"][data-active-tab="assets"]:not(.stage-fullscreen):not(.stage-theatre) > #creator-workspace.workspace {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 1120px) {
+  #appWindow[data-surface="workspace"] > #creator-workspace.workspace {
+    grid-template-columns: clamp(264px, 29vw, 320px) minmax(0, 1fr);
+  }
+}
+
+/* Workspace composer shared tools wrapper */
+#appWindow #ws-composer-tools-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+#appWindow #ws-composer-tools-slot .pm-attach-label {
+  display: none;
+}
+
+#appWindow #ws-attachments-slot {
+  display: block;
+}
+
+/* ---------- 5. Plan A: Pure Centered Single-Column Home Lobby ---------- */
+#appWindow > #welcome-overlay.home-lobby-surface {
+  position: relative;
+  inset: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--hl-bg);
+  color: var(--hl-ink);
+  font-family: var(--hl-font);
+  -webkit-font-smoothing: antialiased;
+  z-index: 1;
+}
+
+#appWindow #welcome-overlay .pm-lobby {
+  width: 100%;
+  max-width: 1020px;
+  margin: 0 auto;
+  padding: 52px 44px 56px;
+  box-sizing: border-box;
+}
+
+/* Hero Composer */
+#appWindow #welcome-overlay .pm-hero {
+  max-width: 680px;
+  margin: 0 auto 48px;
+  text-align: center;
+}
+
+#appWindow #welcome-overlay .pm-hero-title {
+  margin: 0 0 22px;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.028em;
+  line-height: 1.24;
+  color: var(--hl-ink);
+}
+
+#appWindow #welcome-overlay #welcome-hero-form.pm-composer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--hl-surface);
+  border-radius: 16px;
+  border: 1px solid var(--hl-line-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  padding: 16px 16px 12px;
+  text-align: left;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+#appWindow[data-theme="light"] #welcome-overlay #welcome-hero-form.pm-composer {
+  box-shadow: 0 10px 28px rgba(18, 22, 30, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+#appWindow #welcome-overlay #welcome-hero-form.pm-composer:focus-within {
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45), 0 0 0 3px rgba(255, 255, 255, 0.05);
+}
+
+#appWindow[data-theme="light"] #welcome-overlay #welcome-hero-form.pm-composer:focus-within {
+  border-color: rgba(18, 22, 30, 0.28);
+  box-shadow: 0 12px 32px rgba(18, 22, 30, 0.1), 0 0 0 3px rgba(18, 22, 30, 0.05);
+}
+
+#appWindow #welcome-overlay #welcome-hero-form.is-drag-over {
+  border-color: rgba(52, 211, 153, 0.55);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.45), 0 0 0 3px rgba(52, 211, 153, 0.16);
+}
+
+#appWindow #welcome-overlay .pm-home-attachments-slot {
+  display: block;
+}
+
+#appWindow #welcome-overlay .pm-home-attachments-slot .composer-attachments-row:not(.hidden) {
+  margin-bottom: 10px;
+}
+
+#appWindow #welcome-overlay #inp-welcome-hero-idea.pm-composer-input {
+  width: 100%;
+  min-height: 54px;
+  max-height: 180px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--hl-ink);
+  font-family: inherit;
+  font-size: 14.5px;
+  line-height: 1.55;
+  padding: 0 2px;
+  box-shadow: none;
+}
+
+#appWindow #welcome-overlay #inp-welcome-hero-idea.pm-composer-input::placeholder {
+  color: var(--hl-ink-3);
+}
+
+#appWindow #welcome-overlay .pm-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+
+#appWindow #welcome-overlay #home-composer-tools-slot.pm-composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* Shared Tool Nodes Styled Calmly Inside Home Composer (Zero Heavy Nested Borders) */
+#appWindow #home-composer-tools-slot #btn-composer-attach.composer-attach-btn {
+  width: auto;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hl-ink-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-attach.composer-attach-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #home-composer-tools-slot #btn-composer-attach.composer-attach-btn:hover {
+  background: rgba(18, 22, 30, 0.06);
+}
+
+#appWindow #home-composer-tools-slot .pm-attach-label {
+  display: inline;
+  white-space: nowrap;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill {
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hl-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  gap: 6px;
+  max-width: 280px;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill:hover,
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill.open {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill:hover,
+#appWindow[data-theme="light"] #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill.open {
+  background: rgba(18, 22, 30, 0.06);
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai .pm-model-pill-name {
+  color: inherit;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai .pm-model-pill-effort,
+#appWindow #home-composer-tools-slot #btn-composer-ai .pm-model-pill-speed,
+#appWindow #home-composer-tools-slot #btn-composer-ai .composer-ai-caret {
+  color: var(--hl-ink-3);
+}
+
+/* Home small green dot: ONLY visible when active model is truly ready; clear .has-vendor-icon occlusion */
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill .pm-model-pill-icon {
+  display: none;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill #composer-ai-dot {
+  display: none;
+}
+
+#appWindow #home-composer-tools-slot #btn-composer-ai.composer-ai-btn.pm-model-pill:not(.is-disconnected) #composer-ai-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--hl-green);
+  opacity: 1;
+  flex-shrink: 0;
+}
+
+/* Shared Style Pill (FastBriefBar) Inside Home Composer */
+#appWindow #home-composer-tools-slot #composer-fast-brief-bar.pm-art-pill-host {
+  position: relative;
+}
+
+#appWindow #home-composer-tools-slot .pm-art-pill-wrap {
+  position: relative;
+}
+
+#appWindow #home-composer-tools-slot .pm-art-pill-btn {
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--hl-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#appWindow #home-composer-tools-slot .pm-art-pill-btn:hover,
+#appWindow #home-composer-tools-slot .pm-art-pill-btn.open {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn:hover,
+#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn.open {
+  background: rgba(18, 22, 30, 0.06);
+}
+
+#appWindow #home-composer-tools-slot .pm-art-pill-btn.is-selected {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn.is-selected {
+  background: rgba(18, 22, 30, 0.08);
+  color: var(--hl-ink);
+}
+
+/* Style popover drops cleanly BELOW button on Home */
+#appWindow #home-composer-tools-slot .pm-art-pill-wrap .pm-art-pill-menu {
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: 0;
+  transform: none;
+  width: min(268px, calc(100vw - 32px));
+  background: var(--hl-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--hl-line-strong);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.48);
+  z-index: 80;
+}
+
+#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-wrap .pm-art-pill-menu {
+  box-shadow: 0 14px 32px rgba(18, 22, 30, 0.14);
+}
+
+/* Sole High-Emphasis White CTA on Home */
+#appWindow #welcome-overlay #btn-welcome-hero-create.pm-send-btn {
+  border: 0;
+  background: var(--hl-cta-bg);
+  color: var(--hl-cta-ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  transition: transform 150ms var(--hl-ease), background 150ms ease, opacity 150ms ease;
+}
+
+#appWindow #welcome-overlay #btn-welcome-hero-create.pm-send-btn:hover:not(:disabled) {
+  background: var(--hl-cta-hover);
+  transform: scale(1.022);
+}
+
+#appWindow #welcome-overlay #btn-welcome-hero-create.pm-send-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* R5-A Status & Recovery inside Hero */
+#appWindow #welcome-overlay #welcome-original-status:not(.hidden) {
+  margin-top: 12px;
+  text-align: left;
+  border-radius: 12px;
+}
+
+#appWindow #welcome-overlay #welcome-original-recovery:not(.hidden) {
+  margin-top: 12px;
+  text-align: left;
+  border-radius: 12px;
+}
+
+/* 3 Quiet Inspiration Chips */
+#appWindow #welcome-overlay .pm-inspo-row {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#appWindow #welcome-overlay .pm-inspo-chip {
+  border: 0;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--hl-ink-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  padding: 5.5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+#appWindow[data-theme="light"] #welcome-overlay .pm-inspo-chip {
+  background: rgba(18, 22, 30, 0.055);
+}
+
+#appWindow #welcome-overlay .pm-inspo-chip:hover {
+  background: rgba(255, 255, 255, 0.095);
+  color: var(--hl-ink);
+}
+
+#appWindow[data-theme="light"] #welcome-overlay .pm-inspo-chip:hover {
+  background: rgba(18, 22, 30, 0.1);
+}
+
+/* ---------- 6. Borderless Sections & 16:9 Artwork Galleries ---------- */
+#appWindow #welcome-overlay .pm-section {
+  margin-bottom: 40px;
+}
+
+#appWindow #welcome-overlay .pm-section:last-child {
+  margin-bottom: 0;
+}
+
+#appWindow #welcome-overlay .pm-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+#appWindow #welcome-overlay .pm-sec-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--hl-ink);
+}
+
+#appWindow #welcome-overlay .pm-sec-controls {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+#appWindow #welcome-overlay .pm-filter-strip.welcome-remix-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+}
+
+#appWindow #welcome-overlay .welcome-remix-filter-pill.pm-filter-link {
+  border: 0;
+  background: transparent;
+  height: auto;
+  padding: 2px 0;
+  border-radius: 0;
+  color: var(--hl-ink-3);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+#appWindow #welcome-overlay .welcome-remix-filter-pill.pm-filter-link:hover {
+  background: transparent;
+  color: var(--hl-ink-2);
+}
+
+#appWindow #welcome-overlay .welcome-remix-filter-pill.pm-filter-link.active,
+#appWindow #welcome-overlay .welcome-remix-filter-pill.pm-filter-link.is-active {
+  background: transparent;
+  color: var(--hl-ink);
+  font-weight: 560;
+}
+
+#appWindow #welcome-overlay .pm-more-link {
+  border: 0;
+  background: transparent;
+  color: var(--hl-ink-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  cursor: pointer;
+  padding: 2px 0;
+  transition: color 140ms ease;
+  white-space: nowrap;
+}
+
+#appWindow #welcome-overlay .pm-more-link:hover {
+  color: var(--hl-ink);
+}
+
+/* 4-Column Grid (min 24px col gap, 32px row gap) */
+#appWindow #welcome-overlay #welcome-quick-templates.welcome-remix-grid,
+#appWindow #welcome-overlay #welcome-recents-list.pm-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  column-gap: 24px;
+  row-gap: 32px;
+}
+
+#appWindow #welcome-overlay #welcome-recents-list.hidden {
+  display: none;
+}
+
+/* Borderless Card Base (Templates & Recents) */
+#appWindow #welcome-overlay .welcome-remix-card.welcome-quick-card,
+#appWindow #welcome-overlay .welcome-recent-item.pm-recent-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  cursor: pointer;
+  overflow: visible;
+  min-width: 0;
+}
+
+#appWindow #welcome-overlay .welcome-remix-card.welcome-quick-card:hover,
+#appWindow #welcome-overlay .welcome-recent-item.pm-recent-card:hover {
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+/* 16:9 Full-Bleed Art Container */
+#appWindow #welcome-overlay .welcome-remix-media.pm-arcade-cover,
+#appWindow #welcome-overlay .pm-recent-art {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 0;
+  background: #171a22;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 10px 24px rgba(0, 0, 0, 0.34);
+  transition: transform 200ms var(--hl-ease), box-shadow 200ms ease;
+}
+
+#appWindow[data-theme="light"] #welcome-overlay .welcome-remix-media.pm-arcade-cover,
+#appWindow[data-theme="light"] #welcome-overlay .pm-recent-art {
+  background: #e9e8e3;
+  box-shadow: inset 0 0 0 1px rgba(18, 22, 30, 0.08), 0 8px 20px rgba(18, 22, 30, 0.09);
+}
+
+#appWindow #welcome-overlay .welcome-remix-media.pm-arcade-cover::after,
+#appWindow #welcome-overlay .pm-recent-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 11px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+  z-index: 2;
+}
+
+#appWindow[data-theme="light"] #welcome-overlay .welcome-remix-media.pm-arcade-cover::after,
+#appWindow[data-theme="light"] #welcome-overlay .pm-recent-art::after {
+  box-shadow: inset 0 0 0 1px rgba(18, 22, 30, 0.08);
+}
+
+#appWindow #welcome-overlay .welcome-remix-card:hover .welcome-remix-media.pm-arcade-cover,
+#appWindow #welcome-overlay .welcome-remix-card:focus-within .welcome-remix-media.pm-arcade-cover,
+#appWindow #welcome-overlay .welcome-recent-item:hover .pm-recent-art,
+#appWindow #welcome-overlay .welcome-recent-item:focus-visible .pm-recent-art,
+#appWindow #welcome-overlay .welcome-recent-item:focus-within .pm-recent-art {
+  transform: scale(1.02);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 16px 34px rgba(0, 0, 0, 0.48);
+}
+
+#appWindow[data-theme="light"] #welcome-overlay .welcome-remix-card:hover .welcome-remix-media.pm-arcade-cover,
+#appWindow[data-theme="light"] #welcome-overlay .welcome-remix-card:focus-within .welcome-remix-media.pm-arcade-cover,
+#appWindow[data-theme="light"] #welcome-overlay .welcome-recent-item:hover .pm-recent-art,
+#appWindow[data-theme="light"] #welcome-overlay .welcome-recent-item:focus-visible .pm-recent-art {
+  box-shadow: inset 0 0 0 1px rgba(18, 22, 30, 0.16), 0 14px 28px rgba(18, 22, 30, 0.15);
+}
+
+#appWindow #welcome-overlay .welcome-remix-thumb,
+#appWindow #welcome-overlay .pm-recent-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Frosted-Glass Hover / Focus Pills (No solid white CTA on cards) */
+#appWindow #welcome-overlay .pm-card-actions {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+#appWindow #welcome-overlay .welcome-remix-card:hover .pm-card-actions,
+#appWindow #welcome-overlay .welcome-remix-card:focus-within .pm-card-actions,
+#appWindow #welcome-overlay .welcome-recent-item:hover .pm-card-actions,
+#appWindow #welcome-overlay .welcome-recent-item:focus-visible .pm-card-actions,
+#appWindow #welcome-overlay .welcome-recent-item:focus-within .pm-card-actions {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+#appWindow #welcome-overlay .pm-glass-pill {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: var(--hl-glass-pill);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: rgba(255, 255, 255, 0.94);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 5.5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+#appWindow #welcome-overlay .pm-glass-pill:hover:not(:disabled) {
+  background: var(--hl-glass-pill-hover);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+#appWindow #welcome-overlay .pm-glass-pill.pm-remix-pill {
+  background: rgba(18, 20, 26, 0.56);
+  color: rgba(255, 255, 255, 0.84);
+}
+
+#appWindow #welcome-overlay .pm-glass-pill.pm-remix-pill:hover:not(:disabled) {
+  background: var(--hl-glass-pill-hover);
+  color: #ffffff;
+}
+
+/* Below-Canvas Calm Metadata */
+#appWindow #welcome-overlay .pm-card-meta,
+#appWindow #welcome-overlay .welcome-remix-body.pm-card-meta,
+#appWindow #welcome-overlay .welcome-recent-meta.pm-card-meta {
+  padding: 9px 2px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  width: 100%;
+  gap: 2px;
+  min-width: 0;
+}
+
+#appWindow #welcome-overlay .pm-card-title,
+#appWindow #welcome-overlay .welcome-recent-name {
+  font-size: 13px;
+  font-weight: 520;
+  line-height: 1.35;
+  color: var(--hl-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#appWindow #welcome-overlay .pm-card-sub,
+#appWindow #welcome-overlay .welcome-recent-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--hl-ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 7. Procedural Atmospheric Art for Coverless Recents (No Monograms) ---------- */
+#appWindow #welcome-overlay .pm-recent-procedural {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural::before,
+#appWindow #welcome-overlay .pm-recent-procedural::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+
+/* Horizon glow */
+#appWindow #welcome-overlay .pm-recent-procedural::before {
+  inset: -15% -10% 24% -10%;
+  background: radial-gradient(65% 65% at 62% 38%, var(--proc-glow, rgba(148, 163, 184, 0.32)) 0%, transparent 72%);
+}
+
+/* Subtle architectural ridge silhouette */
+#appWindow #welcome-overlay .pm-recent-procedural::after {
+  left: -8%;
+  right: -8%;
+  bottom: -18%;
+  height: 52%;
+  border-radius: 52% 48% 0 0 / 60% 56% 0 0;
+  background: linear-gradient(180deg, var(--proc-ridge, rgba(255, 255, 255, 0.08)) 0%, rgba(10, 12, 16, 0.42) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="0"] {
+  background: linear-gradient(150deg, #162436 0%, #1d354d 54%, #101924 100%);
+  --proc-glow: rgba(125, 211, 252, 0.28);
+  --proc-ridge: rgba(56, 189, 248, 0.14);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="1"] {
+  background: linear-gradient(150deg, #271f1a 0%, #3a2b20 54%, #181412 100%);
+  --proc-glow: rgba(251, 191, 36, 0.26);
+  --proc-ridge: rgba(245, 158, 11, 0.14);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="2"] {
+  background: linear-gradient(150deg, #172722 0%, #203932 54%, #101917 100%);
+  --proc-glow: rgba(52, 211, 153, 0.24);
+  --proc-ridge: rgba(16, 185, 129, 0.14);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="3"] {
+  background: linear-gradient(150deg, #211d30 0%, #2f2644 54%, #13111c 100%);
+  --proc-glow: rgba(167, 139, 250, 0.26);
+  --proc-ridge: rgba(139, 92, 246, 0.15);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="4"] {
+  background: linear-gradient(150deg, #2b1d24 0%, #3d2531 54%, #171216 100%);
+  --proc-glow: rgba(251, 113, 133, 0.24);
+  --proc-ridge: rgba(244, 63, 94, 0.13);
+}
+
+#appWindow #welcome-overlay .pm-recent-procedural[data-tone="5"] {
+  background: linear-gradient(150deg, #1c222b 0%, #28313e 54%, #12151a 100%);
+  --proc-glow: rgba(203, 213, 225, 0.22);
+  --proc-ridge: rgba(148, 163, 184, 0.14);
+}
+
+/* ---------- 8. Settings Migrated Controls (Appearance & Help) ---------- */
+#appWindow #settings-appearance-card .pm-settings-inline-row,
+#appWindow #settings-help-card .pm-settings-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+#appWindow #settings-appearance-card #btn-theme-toggle,
+#appWindow #settings-help-card #btn-rail-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------- 9. Model Switcher Popover in Home Lobby ---------- */
+#appWindow[data-surface="home"] #model-switcher-popover.model-switcher-popover {
+  z-index: 220;
+}
+
+/* ---------- 10. Focus Rings, Reduced Motion & Responsive Breakpoints ---------- */
+#appWindow #welcome-overlay .welcome-recent-item:focus-visible,
+#appWindow #welcome-overlay .pm-inspo-chip:focus-visible,
+#appWindow #welcome-overlay .pm-more-link:focus-visible,
+#appWindow #welcome-overlay .pm-filter-link:focus-visible,
+#appWindow #welcome-overlay .pm-send-btn:focus-visible,
+#appWindow #welcome-overlay .pm-glass-pill:focus-visible {
+  outline: 2px solid var(--pm-switch-on, #3b82f6);
+  outline-offset: 2px;
+}
+
+@media (max-width: 1020px) {
+  #appWindow #welcome-overlay .pm-lobby {
+    padding: 36px 28px 40px;
+  }
+
+  #appWindow #welcome-overlay #welcome-quick-templates.welcome-remix-grid,
+  #appWindow #welcome-overlay #welcome-recents-list.pm-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 20px;
+    row-gap: 28px;
+  }
+}
+
+@media (max-width: 680px) {
+  #appWindow > #workbench-titlebar.titlebar {
+    padding: 0 12px;
+    gap: 6px;
+  }
+
+  #appWindow[data-platform="darwin"] > #workbench-titlebar.titlebar {
+    padding-left: 74px;
+  }
+
+  #appWindow #welcome-overlay .pm-lobby {
+    padding: 24px 16px 32px;
+  }
+
+  #appWindow #welcome-overlay .pm-hero {
+    margin-bottom: 32px;
+  }
+
+  #appWindow #welcome-overlay .pm-hero-title {
+    font-size: 23px;
+    margin-bottom: 16px;
+  }
+
+  #appWindow #welcome-overlay .pm-sec-head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}
+
+@media (max-width: 520px) {
+  #appWindow #welcome-overlay #welcome-quick-templates.welcome-remix-grid,
+  #appWindow #welcome-overlay #welcome-recents-list.pm-grid-4 {
+    grid-template-columns: 1fr;
+    row-gap: 22px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #appWindow #welcome-overlay .welcome-remix-media.pm-arcade-cover,
+  #appWindow #welcome-overlay .pm-recent-art,
+  #appWindow #welcome-overlay .pm-card-actions,
+  #appWindow #welcome-overlay .pm-send-btn,
+  #appWindow #welcome-overlay #welcome-hero-form.pm-composer,
+  #appWindow #workspace-mode-seg .pm-workspace-seg-btn {
+    transition: none !important;
+  }
+
+  #appWindow #welcome-overlay .welcome-remix-card:hover .welcome-remix-media.pm-arcade-cover,
+  #appWindow #welcome-overlay .welcome-remix-card:focus-within .welcome-remix-media.pm-arcade-cover,
+  #appWindow #welcome-overlay .welcome-recent-item:hover .pm-recent-art,
+  #appWindow #welcome-overlay .welcome-recent-item:focus-visible .pm-recent-art {
+    transform: none !important;
+  }
+}

@@ -381,27 +381,25 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
         turns: makeNoopProxy() as never,
       });
 
-      // 1. Synchronous optimistic hydration paints rail & unhides welcome recents immediately!
+      // 1. Synchronous optimistic hydration paints Home recent cards immediately!
       expect(workspace.hydrateRailFromCache(storage)).toBe(true);
-      expect(railProjects.children).toHaveLength(2);
-      expect(welcomeRecents.classList.contains("hidden")).toBe(false);
+      expect(welcomeRecentsList.classList.contains("hidden")).toBe(false);
       expect(welcomeRecentsList.children).toHaveLength(2);
       expect(listManagedProjects).not.toHaveBeenCalled();
 
-      // The cached button opens immediately, even with the startup reply still pending.
-      const refreshPromise = workspace.refreshManagedProjects({ mode: "rail" });
+      // The cached recent project card opens immediately, even with the startup reply still pending.
+      const refreshPromise = workspace.refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 0 });
       expect(listManagedProjects).toHaveBeenCalledWith({
         mode: "rail",
         includeDiskBytes: false,
-        coverLimit: 8,
+        coverLimit: 0,
       });
-      const clickOpenPromise = workspace.openProjectByPath(cachedSeed[0]!.workspaceDir);
-      expect(openProject).toHaveBeenCalledWith({
+      welcomeRecentsList.children[0]!.click();
+      await vi.waitFor(() => expect(openProject).toHaveBeenCalledWith({
         projectDir: cachedSeed[0]!.workspaceDir,
         autoBootstrapV1: false,
-      });
-      await clickOpenPromise;
-      expect(state.project.managedProjects.map((p) => p.name)).toEqual(["Live Project 0", "Live Project 2"]);
+      }));
+      await vi.waitFor(() => expect(state.project.managedProjects.map((p) => p.name)).toEqual(["Live Project 0", "Live Project 2"]));
       expect(readCachedRailProjects(storage).some((project) => project.projectId === "proj-1")).toBe(false);
 
       // 3. Opening Projects Hub immediately renders existing metadata and fires full mode with includeDiskBytes: true.
@@ -429,8 +427,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
       projectsHubModal.classList.remove("open");
       await workspace.refreshManagedProjects({ mode: "rail" });
       expect(state.project.managedProjects).toEqual([]);
-      expect(railProjects.children).toHaveLength(0);
-      expect(welcomeRecents.classList.contains("hidden")).toBe(true);
+      expect(welcomeRecentsList.classList.contains("hidden")).toBe(true);
       expect(welcomeRecentsList.children).toHaveLength(0);
       expect(storage.getItem(RAIL_PROJECTS_CACHE_KEY)).toBeNull();
     } finally {
@@ -484,7 +481,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
     expect(refreshManagedProjects).toHaveBeenCalledWith({
       mode: "rail",
       includeDiskBytes: false,
-      coverLimit: 8,
+      coverLimit: 0,
     });
     // Onboarding probe ran asynchronously in background because AI was not ready, without blocking startup!
     expect(refreshOnboardingCapabilities).toHaveBeenCalledTimes(1);

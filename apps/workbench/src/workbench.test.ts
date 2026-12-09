@@ -2815,7 +2815,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     const html = assembleHtmlEntry();
     expect(html).not.toContain("@include");
     for (const id of [
-      "btn-ui-mode-toggle",
+      "chk-studio-dev-mode",
       "btn-export-zip",
       "export-ship-check-banner",
       "btn-export-lan-share",
@@ -2823,15 +2823,28 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       "welcome-hero-form",
       "inp-welcome-hero-idea",
       "btn-welcome-hero-create",
+      "home-composer-tools-slot",
+      "home-inspo-row",
       "welcome-remix-filters",
       "welcome-quick-templates",
-      "btn-welcome-ai-pill",
       "welcome-recents",
+      "btn-welcome-see-all",
+      "btn-welcome-open",
       "chk-plugin-godot4",
       "plugin-godot4-badge",
       "ai-nav-group-local-engines",
     ]) {
       expect(html).toContain(`id="${id}"`);
+    }
+    for (const removedId of [
+      "btn-ui-mode-toggle",
+      "btn-welcome-ai-pill",
+      "welcome-ai-dot",
+      "welcome-ai-text",
+      "btn-welcome-ai",
+      "rail-projects",
+    ]) {
+      expect(html).not.toContain(`id="${removedId}"`);
     }
   });
 

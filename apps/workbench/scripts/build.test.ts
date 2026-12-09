@@ -20,10 +20,11 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await writeFile(path.join(outDir, "vfx-webgl.js.map"), "stale vfx dev map");
   await exec(process.execPath, [script, "--outdir", outDir]);
 
-  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "live-growth", "media", "model-switcher", "rail-templates-craft", "session", "slot-adoption", "studio-ux", "styles.css", "version-history", "vfx-webgl.js", "workshop"]);
+  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "live-growth", "media", "model-switcher", "rail-templates-craft", "session", "slot-adoption", "studio-ux", "styles", "styles.css", "version-history", "vfx-webgl.js", "workshop"]);
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
   for (const cover of [
+    "tpl-harbor-post-pilot.webp",
     "tpl-cozy-garden.webp",
     "tpl-forward-plus-3d.webp",
     "tpl-gate-rush.webp",
@@ -48,9 +49,14 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("vfx-workshop.css");
   expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("ui-skin-workshop.css");
   expect((await readdir(path.join(outDir, "live-growth"))).sort()).toContain("live-growth.css");
+  expect((await readdir(path.join(outDir, "styles"))).sort()).toContain("home-lobby.css");
   const builtIndexHtml = await readFile(path.join(outDir, "index.html"), "utf8");
   expect(builtIndexHtml).toContain("./live-growth/live-growth.css");
   expect(builtIndexHtml).toContain("./workshop/vfx-workshop.css");
+  expect(builtIndexHtml).toContain("./styles/home-lobby.css");
+  expect(builtIndexHtml).toContain('data-surface="home"');
+  const stylesheetLinks = [...builtIndexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"]+)"\s*\/>/g)].map((m) => m[1]);
+  expect(stylesheetLinks.at(-1)).toBe("./styles/home-lobby.css");
   const appBundle = await readFile(path.join(outDir, "app.js"), "utf8");
   const webglBundle = await readFile(path.join(outDir, "glb-webgl.js"), "utf8");
   const vfxWebglBundle = await readFile(path.join(outDir, "vfx-webgl.js"), "utf8");
@@ -76,8 +82,18 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await rm(path.join(outDir, "vfx-webgl.js"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/vfx-webgl\.js/);
   await writeFile(path.join(outDir, "vfx-webgl.js"), vfxWebglBundle);
+  const cozyCoverBuf = await readFile(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
+  await writeFile(path.join(outDir, "media", "tpl-cozy-garden.webp"), cozyCoverBuf);
+  const harborCoverBuf = await readFile(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"));
+  await rm(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-harbor-post-pilot\.webp/);
+  await writeFile(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"), harborCoverBuf);
+  const homeLobbyCss = await readFile(path.join(outDir, "styles", "home-lobby.css"));
+  await rm(path.join(outDir, "styles", "home-lobby.css"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/home-lobby\.css/);
+  await writeFile(path.join(outDir, "styles", "home-lobby.css"), homeLobbyCss);
   await rm(path.join(outDir, "live-growth", "live-growth.css"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/live-growth\.css/);
   await rm(path.join(outDir, "workshop", "vfx-workshop.css"));

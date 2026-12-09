@@ -651,6 +651,7 @@ export const ListManagedProjectsRequestSchema = z
     includeDiskBytes: z.boolean().optional(),
     coverLimit: z.number().int().min(0).max(64).optional(),
     bypassDiskBytesCache: z.boolean().optional(),
+    coverPurpose: z.enum(["home"]).optional(),
   })
   .strict()
   .optional();

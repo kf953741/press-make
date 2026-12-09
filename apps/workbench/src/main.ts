@@ -9,6 +9,7 @@ import {
 import { createCodeDiff } from "./code-diff.js";
 import { bindWorkbenchDom, el } from "./dom.js";
 import { createExportPopover } from "./exports.js";
+import { createHomeSharedToolsController } from "./home-lobby.js";
 import { createLiveGrowthController } from "./live-growth/index.js";
 import { MODEL_SWITCHER_DISMISS_EVENT } from "./model-switcher/index.js";
 import { createPreviewStage, formatQrSvgDataUrl } from "./preview-stage.js";
@@ -24,7 +25,13 @@ import { createStreamView } from "./stream-view.js";
 import { createStudioUxCoordinator } from "./studio-ux/index.js";
 import { createTuningPanel } from "./tuning.js";
 import { createTurnController } from "./turns.js";
-import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
+import type {
+  PreviewSessionInfo,
+  StudioProjectSnapshot,
+  WorkbenchSurface,
+  WorkbenchTab,
+  WorkbenchTheme,
+} from "./types.js";
 import { createUiModeController, type UiMode } from "./ui-mode.js";
 import { createVersionHistoryController } from "./version-history/index.js";
 import { appendPromptToComposerDraft } from "./workshop-helpers.js";
@@ -128,19 +135,27 @@ function startWorkbench(): void {
     if (!controllersReady) return;
     const isCreator = uiMode.isCreatorMode();
     const isEn = settings.getLocale() === "en-US";
-    if (isCreator) {
-      const raw = settings.t("titlebar.sharePublish");
-      dom.btnExportZip.textContent = raw.includes("/") ? (isEn ? "Publish" : "发布") : raw;
-    } else {
-      dom.btnExportZip.textContent = isEn ? "Export / Publish ▾" : "导出 / 发布 ▾";
-    }
+    // Unified concise topbar Publish label across Creator and Developer modes (Dev menu retains full export options).
+    dom.btnExportZip.textContent = isEn ? "Publish" : "发布";
     dom.btnExportZip.title = settings.t(isCreator ? "titlebar.sharePublishTitle" : "titlebar.exportTitle");
   }
 
   const uiMode = createUiModeController({
-    toggleButton: dom.btnUiModeToggle,
+    toggleButton: null,
     getActiveTab: () => shellState.activeTab,
-    onSwitchToSafeTab: (tab) => setActiveTab(tab),
+    onSwitchToSafeTab: (tab) => {
+      if (shellState.surface === "workspace") {
+        setActiveTab(tab);
+      } else {
+        // Update background workspace pending tab without stealing foreground surface.
+        shellState.activeTab = tab;
+        dom.stagePane.dataset.activeTab = tab;
+        syncTopbarTabChrome();
+        for (const btn of dom.stageTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
+          btn.classList.toggle("active", btn.dataset.tab === tab);
+        }
+      }
+    },
     getLocale: () => (controllersReady ? settings.getLocale() : "zh-CN"),
     bindShortcutTarget: document,
     onModeChange: (mode, policies) => {
@@ -163,15 +178,27 @@ function startWorkbench(): void {
   const shell: WorkbenchShell = {
     isAnyWriteRunning,
     showToast,
+    getSurface: () => shellState.surface,
+    getSurfaceNavGen: () => shellState.surfaceNavGen,
+    showHome: (opts) => transitionSurface("home", opts),
+    showCommunity: () => transitionSurface("community"),
+    enterWorkspace: (opts) => transitionSurface("workspace", opts),
     updateStatusChrome,
     isCurrentWorkspaceRevision,
     setActiveTab,
     isSyncPendingSnapshot,
     copyTextWithToast,
     writeClipboardText,
-    getWelcomePromptStyle: () => (controllersReady ? studioUx.welcomeBrief.getSelectedRecipeFamily() : null),
+    getWelcomePromptStyle: () => (controllersReady ? studioUx.getDraftStyle("home") : null),
+    setWelcomePromptStyle: (family, opts) => {
+      if (controllersReady) studioUx.setDraftStyle("home", family, opts);
+    },
     decorateComposerPrompt: (prompt) => (controllersReady ? studioUx.decorateComposerPrompt(prompt) : prompt),
-    setComposerPromptStyle: (family) => { if (controllersReady) studioUx.composerBrief.selectRecipeFamily(family); },
+    setComposerPromptStyle: (family, opts) => {
+      if (!controllersReady) return;
+      const owner = projectState.snapshot?.projectSessionId ?? "home";
+      studioUx.setDraftStyle(owner, family, opts);
+    },
     clearWelcomePromptStyle: () => { if (controllersReady) studioUx.clearWelcomePromptStyle(); },
     clearComposerPromptStyle: () => { if (controllersReady) studioUx.clearComposerPromptStyle(); },
   };
@@ -330,9 +357,39 @@ function startWorkbench(): void {
     onQualificationDirty: () => {
       exporter.refreshStudioUxPublishSurfaces();
     },
+    onDraftStyleChange: (owner) => {
+      if (owner === "home" && controllersReady) {
+        projects.cancelWelcomePreparation("style");
+      }
+    },
     copyText: (text) => writeClipboardText(text),
     showToast,
   });
+  const homeSharedTools = createHomeSharedToolsController(
+    {
+      homeAttachmentsSlot: dom.homeAttachmentsSlot,
+      homeComposerToolsSlot: dom.homeComposerToolsSlot,
+      welcomeHeroForm: dom.welcomeHeroForm,
+      wsAttachmentsSlot: dom.wsAttachmentsSlot,
+      wsComposerToolsSlot: dom.wsComposerToolsSlot,
+      composerWrap: dom.composerBox.parentElement,
+      tbSettingsSlot: dom.tbSettingsSlot,
+      stageMoreSettingsSlot: dom.stageMoreSettingsSlot,
+      composerAttachmentsRow: dom.composerAttachmentsRow,
+      inpComposerFile: dom.inpComposerFile,
+      btnComposerAttach: dom.btnComposerAttach,
+      btnComposerAi: dom.btnComposerAi,
+      composerFastBriefBar: dom.composerFastBriefBar,
+      modelSwitcherPopover: dom.modelSwitcherPopover,
+      btnRailAiSettings: dom.btnRailAiSettings,
+    },
+    {
+      closePopoversBeforeMove: () => {
+        dismissModelSwitcherPopover();
+        studioUx.composerBrief.setMenuOpen(false);
+      },
+    },
+  );
   const versionHistory = createVersionHistoryController({
     getRevisionThumbnail: (revision, digest) => controllersReady ? liveGrowth.getCommittedThumbnail(revision, digest) : undefined,
     verBtn: dom.verBtn,
@@ -504,9 +561,11 @@ function startWorkbench(): void {
     },
     onClose: () => {
       communityPlayerModal.close();
-      syncWorkspaceModeUi(false);
-      projects.resumeWorkspaceStage();
-      if (document.activeElement === document.body) dom.navModeCreate.focus();
+      dom.workbenchTitlebar.inert = false;
+      if (shellState.surface === "community") {
+        transitionSurface("home", { preserveWelcomePrep: true });
+        if (document.activeElement === document.body) dom.navModeCreate.focus();
+      }
     },
     showToast,
     openExternalUrl: (url) => {
@@ -523,43 +582,125 @@ function startWorkbench(): void {
     }
   }
 
-  function syncWorkspaceModeUi(isCommunity: boolean): void {
-    dom.appWindow.classList.toggle("mode-community", isCommunity);
-    dom.creatorWorkspace.inert = isCommunity;
-    dom.navModeCreate.tabIndex = isCommunity ? -1 : 0;
-    dom.navModeCommunity.tabIndex = isCommunity ? 0 : -1;
-    dom.navModeCreate.classList.toggle("is-active", !isCommunity);
-    dom.navModeCreate.setAttribute("aria-selected", isCommunity ? "false" : "true");
-    dom.navModeCommunity.classList.toggle("is-active", isCommunity);
-    dom.navModeCommunity.setAttribute("aria-selected", isCommunity ? "true" : "false");
-  }
-
-  function openCommunityGallery(): void {
-    projects.cancelWelcomePreparation();
-    projects.closeNewProjectModal();
-    projects.hideRailHoverCard();
+  function closeAllTransientPopovers(): void {
     versionHistory.closePopover();
     liveGrowth.closeMilestonePopover();
     dismissModelSwitcherPopover();
+    studioUx.composerBrief.setMenuOpen(false);
     skills.closeSkillMentionPopover();
     dom.bridgePopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
     preview.setStageMoreOpen(false);
-    if (stageState.stageFullscreen) preview.setStageFullscreen(false);
-    if (stageState.theatreMode) preview.setStageTheatreMode(false);
-    syncWorkspaceModeUi(true);
-    projects.suspendWorkspaceStageMount();
-    communityGallery.open();
+  }
+
+  let syncingSurface = false;
+
+  function transitionSurface(
+    requested: WorkbenchSurface,
+    opts?: { tab?: WorkbenchTab; focus?: boolean; preserveWelcomePrep?: boolean },
+  ): void {
+    const next: WorkbenchSurface = requested === "workspace" && !projectState.snapshot ? "home" : requested;
+    const prev = shellState.surface;
+    if (syncingSurface) return;
+    syncingSurface = true;
+    try {
+      if (prev !== next) {
+        shellState.surfaceNavGen += 1;
+      }
+      closeAllTransientPopovers();
+
+      if (prev === "workspace" && next !== "workspace") {
+        if (stageState.stageFullscreen) preview.setStageFullscreen(false);
+        if (stageState.theatreMode) preview.setStageTheatreMode(false);
+        projects.suspendWorkspaceStageMount();
+        preview.suspendForBackgroundSurface();
+        assets.setTabActive(false);
+      }
+      if (prev === "home" && next !== "home" && !opts?.preserveWelcomePrep) {
+        projects.cancelWelcomePreparation("leave");
+      }
+      if (next === "community") {
+        projects.closeNewProjectModal();
+        projects.closeProjectsHub();
+      }
+
+      shellState.surface = next;
+      dom.appWindow.setAttribute("data-surface", next);
+      dom.appWindow.classList.remove("mode-community");
+
+      // Strict top-level visibility and inert matrix (single source of truth)
+      const onHome = next === "home";
+      const onCommunity = next === "community";
+      const onWorkspace = next === "workspace";
+
+      dom.welcomeOverlay.hidden = !onHome;
+      dom.welcomeOverlay.inert = !onHome;
+      dom.welcomeOverlay.classList.toggle("hidden", !onHome);
+
+      dom.creatorWorkspace.hidden = !onWorkspace;
+      dom.creatorWorkspace.inert = !onWorkspace;
+
+      dom.cloudCommunityOverlay.hidden = !onCommunity;
+      dom.cloudCommunityOverlay.inert = !onCommunity;
+
+      // Single-row titlebar semantic groups
+      dom.tbBrandGroup.hidden = onWorkspace;
+      dom.tbWsLeft.hidden = !onWorkspace;
+      dom.workspaceModeSeg.hidden = onWorkspace;
+      dom.stageTabs.hidden = !onWorkspace;
+      dom.tbHomeRight.hidden = !onHome;
+      dom.tbCommunityAccountSlot.hidden = !onCommunity;
+      dom.tbSettingsSlot.hidden = onWorkspace;
+      dom.tbWsRight.hidden = !onWorkspace;
+
+      // Segmented control ARIA state
+      dom.navModeCreate.tabIndex = onHome ? 0 : -1;
+      dom.navModeCommunity.tabIndex = onCommunity ? 0 : -1;
+      dom.navModeCreate.classList.toggle("is-active", onHome);
+      dom.navModeCreate.setAttribute("aria-selected", onHome ? "true" : "false");
+      dom.navModeCommunity.classList.toggle("is-active", onCommunity);
+      dom.navModeCommunity.setAttribute("aria-selected", onCommunity ? "true" : "false");
+
+      // Reparent shared composer tools & settings button before entering target surface
+      homeSharedTools.mountForSurface(next);
+      const draftOwner = onWorkspace && projectState.snapshot ? projectState.snapshot.projectSessionId : "home";
+      studioUx.setActiveDraftOwner(draftOwner, onWorkspace ? "composer" : "welcome");
+      turns.setAttachmentOwner(draftOwner);
+
+      if (prev === "community" && !onCommunity && communityGallery.isOpen()) {
+        communityGallery.close();
+      }
+      if (!onCommunity) {
+        communityPlayerModal.close();
+        dom.workbenchTitlebar.inert = false;
+      }
+
+      if (onCommunity) {
+        projects.onHomeSurfaceChange("community");
+        if (!communityGallery.isOpen()) communityGallery.open();
+      } else if (onHome) {
+        projects.enterHomeSurface();
+        if (opts?.focus) {
+          dom.inpWelcomeHeroIdea.focus();
+        }
+      } else {
+        projects.onHomeSurfaceChange("workspace");
+        setActiveTab(opts?.tab ?? shellState.activeTab);
+        preview.resumeFromBackgroundSurface();
+        projects.resumeWorkspaceStage();
+        updateStatusChrome();
+      }
+    } finally {
+      syncingSurface = false;
+    }
+  }
+
+  function openCommunityGallery(): void {
+    transitionSurface("community");
   }
 
   function closeCommunityGallery(): void {
-    if (communityGallery.isOpen()) {
-      communityGallery.close();
-    } else {
-      communityPlayerModal.close();
-      syncWorkspaceModeUi(false);
-      projects.resumeWorkspaceStage();
-    }
+    transitionSurface("home");
   }
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -758,8 +899,11 @@ function startWorkbench(): void {
     shellState.theme = res.theme;
     dom.appWindow.setAttribute("data-theme", res.theme);
     const toLight = res.theme === "dark";
-    const themeLabel = toLight ? "切换暖白主题" : "切换暗色主题";
-    dom.btnThemeToggle.innerHTML = toLight ? THEME_SUN_ICON_SVG : THEME_MOON_ICON_SVG;
+    const isEn = controllersReady && settings.getLocale() === "en-US";
+    const themeLabel = toLight
+      ? (isEn ? "Switch to Warm Light" : "切换暖白主题")
+      : (isEn ? "Switch to Dark" : "切换暗色主题");
+    dom.btnThemeToggle.innerHTML = `${toLight ? THEME_SUN_ICON_SVG : THEME_MOON_ICON_SVG}<span>${themeLabel}</span>`;
     dom.btnThemeToggle.title = themeLabel;
     dom.btnThemeToggle.setAttribute("aria-label", themeLabel);
     revisions.setEditorTheme(res.theme);
@@ -772,25 +916,20 @@ function startWorkbench(): void {
   }
 
   function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
-    if (controllersReady && communityGallery.isOpen()) {
-      closeCommunityGallery();
-    }
     const prevTab = shellState.activeTab;
     shellState.activeTab = tab;
     dom.stagePane.dataset.activeTab = tab;
     syncTopbarTabChrome();
+    const isWorkspaceForeground = shellState.surface === "workspace";
     if (controllersReady) {
-      assets.setTabActive(tab === "assets");
+      assets.setTabActive(isWorkspaceForeground && tab === "assets");
       if (tab === "assets") {
         preview.setPickMode(false);
       }
       tuning.syncFloatingTuningLayout();
-      if (prevTab === "tuning" && tab === "game" && tuningState.dirtyKeys.size > 0 && !stage.getAbState()?.active) {
+      if (isWorkspaceForeground && prevTab === "tuning" && tab === "game" && tuningState.dirtyKeys.size > 0 && !stage.getAbState()?.active) {
         showToast("手感草稿仍在生效中，可随时点「调手感」还原或保存", 3200);
       }
-    }
-    if (projectState.snapshot) {
-      projects.closeWelcome();
     }
     const isFloatingTuning =
       tab === "tuning" &&
@@ -820,6 +959,7 @@ function startWorkbench(): void {
       el(id).classList.toggle("active", k === tab || (isFloatingTuning && k === "game"));
     }
     preview.syncSceneInspectorVisibility();
+    if (!isWorkspaceForeground) return;
     if (tab === "game" || isFloatingTuning) preview.resumeDeferredMount();
     if (tab === "game") projects.resumeWorkspaceStage();
     if (tab === "assets") {
@@ -882,13 +1022,10 @@ function startWorkbench(): void {
         !snap.needsRepair,
     );
 
-    dom.btnWelcomeResume.classList.toggle("hidden", !hasProject);
-    if (hasProject && snap) {
-      dom.btnWelcomeResume.textContent = `← 返回当前项目（${snap.project.name}）`;
-    }
     dom.stagePane.dataset.hasProject = String(hasProject);
     dom.quickTuneStrip.classList.toggle("hidden", !hasProject);
     dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
+    dom.btnOpenProjectTop.setAttribute("aria-label", snap ? `${snap.project.name} · 管理与切换项目` : "管理与切换全部项目");
     dom.topProjectEngine.textContent = snap ? engineDisplayName(snap.project.engineId) : "多引擎";
     const showGodotStageControls = snap?.project.engineId === "godot-4" && settings.isGodotSurfaceVisible();
     dom.btnOpenInGodot.classList.toggle("hidden", !showGodotStageControls);
@@ -909,12 +1046,7 @@ function startWorkbench(): void {
     dom.btnStageRestart.disabled = !currentPreview;
     dom.btnStageFullscreen.disabled = !currentPreview;
     dom.btnStageFullscreen.classList.toggle("active", stageState.stageFullscreen);
-    const lanButtonAnchor = uiMode.isCreatorMode() ? dom.btnStageRestart : dom.btnCaptureCover;
-    if (dom.btnLanPreview.parentElement !== lanButtonAnchor.parentElement) {
-      lanButtonAnchor.before(dom.btnLanPreview);
-      dom.btnLanPreview.classList.toggle("stage-hud-btn", uiMode.isCreatorMode());
-      dom.btnLanPreview.classList.toggle("quiet-btn", uiMode.isDeveloperMode());
-    }
+    dom.btnLanPreview.classList.toggle("is-live", Boolean(stageState.lanPreview?.active));
     dom.btnLanPreview.disabled =
       !hasProject ||
       projectState.projectSwitching ||
@@ -1057,13 +1189,7 @@ function startWorkbench(): void {
 
     projects.renderBlankStageBanner();
     if (controllersReady) liveGrowth.syncProjectSnapshot(snap, currentPreview);
-    const welcomeStyle = !dom.welcomeOverlay.classList.contains("hidden") && dom.inpWelcomeHeroIdea.value.trim()
-      ? studioUx.welcomeBrief.getSelectedRecipeFamily()
-      : null;
     studioUx.syncProjectState(snap);
-    if (welcomeStyle && studioUx.welcomeBrief.getSelectedRecipeFamily() !== welcomeStyle) {
-      studioUx.welcomeBrief.selectRecipeFamily(welcomeStyle);
-    }
     settings.updateAiFooterChrome();
   }
 
@@ -1097,6 +1223,7 @@ function startWorkbench(): void {
         const firstSlider = dom.quickSliders.querySelector<HTMLInputElement>("input[type='range']");
         return {
           theme: shellState.theme,
+          surface: shellState.surface,
           uiMode: uiMode.getMode(),
           platform: dom.appWindow.getAttribute("data-platform"),
           activeTab: shellState.activeTab,
@@ -1146,7 +1273,9 @@ function startWorkbench(): void {
       closeCloudPublish: () => exporter.closeCloudPublishModal(),
       openCommunity: () => openCommunityGallery(),
       closeCommunity: () => closeCommunityGallery(),
-      isCommunityOpen: () => communityGallery.isOpen(),
+      isCommunityOpen: () => shellState.surface === "community" && communityGallery.isOpen(),
+      showHome: () => transitionSurface("home"),
+      enterWorkspace: (tab?: WorkbenchTab) => transitionSurface("workspace", tab ? { tab } : undefined),
       openNewProjectModal: (
         engine?: "phaser-2d" | "three-3d" | "godot-4",
         mode?: "blank" | "template",
@@ -1161,10 +1290,14 @@ function startWorkbench(): void {
         preview.applyStageViewportPreset(enabled ? "mobile-9x16" : "desktop-16x9"),
       setPickMode: (active: boolean) => preview.setPickMode(active),
       clearSelection: () => preview.clearSelectionUi(),
-      mountPreview: async (preview: PreviewSessionInfo, enableBridge = true) => {
-        dom.welcomeOverlay.classList.add("hidden");
+      mountPreview: async (previewInfo: PreviewSessionInfo, enableBridge = true) => {
+        if (projectState.snapshot && projectState.snapshot.projectSessionId === previewInfo.projectSessionId) {
+          transitionSurface("workspace", { tab: "game" });
+        } else if (projectState.snapshot && shellState.surface !== "workspace") {
+          transitionSurface("workspace", { tab: "game" });
+        }
         return stage.mount(dom.stageFrame, {
-          preview,
+          preview: previewInfo,
           enableBridge,
           captureFreezeFrame: false,
         });
@@ -1177,7 +1310,11 @@ function startWorkbench(): void {
         return { left: r.left, top: r.top, width: r.width, height: r.height };
       },
       swapAb: async (session: PreviewSessionInfo) => {
-        dom.welcomeOverlay.classList.add("hidden");
+        if (projectState.snapshot && projectState.snapshot.projectSessionId === session.projectSessionId) {
+          transitionSurface("workspace", { tab: "game" });
+        } else if (projectState.snapshot && shellState.surface !== "workspace") {
+          transitionSurface("workspace", { tab: "game" });
+        }
         return stage.mount(dom.stageFrame, {
           preview: session,
           enableBridge: true,
@@ -1190,8 +1327,12 @@ function startWorkbench(): void {
       switchAbSide: (side: "A" | "B") => preview.switchAbSide(side),
       exitAbCompare: () => preview.exitAbCompare(),
       syncFromHost: async () => {
+        const hadProject = Boolean(projectState.snapshot);
         const snap = await projects.refreshSnapshot();
         if (snap) {
+          if (!hadProject && shellState.surface === "home") {
+            transitionSurface("workspace");
+          }
           tuning.syncDraftFromSnapshot();
           projects.renderRail();
           tuning.renderTuningPanel();
@@ -1217,6 +1358,9 @@ function startWorkbench(): void {
     revisions.initializeEditor();
     assets.initializeViewers();
       wireEvents();
+      homeSharedTools.mountForSurface("home");
+      studioUx.setActiveDraftOwner("home", "welcome");
+      turns.setAttachmentOwner("home");
       settings.applySavedLocale();
       uiMode.refreshLabels();
       if (uiMode.isCreatorMode()) {
@@ -1228,6 +1372,8 @@ function startWorkbench(): void {
       projects.updateWelcomeTemplateCount();
       projects.renderWelcomeRemixGallery();
       exposeTestHook();
+
+      const startupNavGen = shellState.surfaceNavGen;
 
       const savedTheme: WorkbenchTheme = (() => {
         try {
@@ -1267,11 +1413,20 @@ function startWorkbench(): void {
       settings.syncGodotPluginVisibility();
       projects.updateWelcomeTemplateCount();
       projects.renderWelcomeRemixGallery();
-      const isStartupProjectCurrent = () => Boolean(existing && !projectState.projectSwitching &&
-        projectState.snapshot?.projectSessionId === existing.projectSessionId);
+      const isStartupProjectCurrent = () => Boolean(
+        existing &&
+        !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === existing.projectSessionId,
+      );
+      const canClaimStartupForeground = () =>
+        isStartupProjectCurrent() &&
+        shellState.surface === "home" &&
+        shellState.surfaceNavGen === startupNavGen;
       if (existing && isStartupProjectCurrent()) {
         const isStartupPilot = projects.isLocalPlayablePilot(existing);
-        if (isStartupPilot && !communityGallery.isOpen()) projects.closeWelcome();
+        if (canClaimStartupForeground()) {
+          transitionSurface("workspace", { tab: "game", preserveWelcomePrep: true });
+        }
         projects.renderRail();
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
         if (isStartupPilot) {
@@ -1288,8 +1443,11 @@ function startWorkbench(): void {
         stream.renderStream();
         updateStatusChrome();
         void projects.refreshStorageUsage();
+        if (shellState.surface !== "workspace") {
+          // User already navigated away (e.g. to Community) during startup hydration; keep snapshot in background.
+          return;
+        }
         if (isBlankUninitializedProject(existing)) {
-          projects.closeWelcome();
           if (existing.project.engineId === "godot-4") {
             await settings.refreshGodotStatus();
             if (!isStartupProjectCurrent()) return;
@@ -1297,7 +1455,6 @@ function startWorkbench(): void {
           updateStatusChrome();
           settings.renderGodotUi();
         } else if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
-          projects.closeWelcome();
           await settings.refreshGodotStatus();
           if (!isStartupProjectCurrent()) return;
           updateStatusChrome();
@@ -1310,6 +1467,9 @@ function startWorkbench(): void {
       } else {
         stream.renderStream();
         updateStatusChrome();
+        if (shellState.surface === "home") {
+          projects.onHomeSurfaceChange("home");
+        }
       }
     } finally {
       resolveInitReady();
@@ -1331,7 +1491,7 @@ function startWorkbench(): void {
     });
     dom.verBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (communityGallery.isOpen()) return;
+      if (shellState.surface !== "workspace") return;
       versionHistory.togglePopover();
     });
     dom.bridgeIcon.addEventListener("click", (e) => {
@@ -1341,6 +1501,17 @@ function startWorkbench(): void {
       dom.exportPopover.classList.remove("open");
       dom.bridgePopover.classList.toggle("open");
       if (dom.bridgePopover.classList.contains("open")) {
+        const rect = dom.bridgeIcon.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          const popWidth = dom.bridgePopover.offsetWidth || 300;
+          const left = Math.max(12, Math.min(rect.right - popWidth, window.innerWidth - popWidth - 12));
+          const top = Math.min(rect.bottom + 8, window.innerHeight - 160);
+          dom.bridgePopover.style.position = "fixed";
+          dom.bridgePopover.style.left = `${Math.round(left)}px`;
+          dom.bridgePopover.style.top = `${Math.round(top)}px`;
+          dom.bridgePopover.style.right = "auto";
+          dom.bridgePopover.style.bottom = "auto";
+        }
         void projects.refreshStorageUsage();
       }
     });
@@ -1357,51 +1528,38 @@ function startWorkbench(): void {
       }
     });
     dom.navModeCreate.addEventListener("click", () => {
-      closeCommunityGallery();
+      if (shellState.surface !== "home") {
+        transitionSurface("home");
+      }
     });
     dom.navModeCommunity.addEventListener("click", () => {
-      if (!communityGallery.isOpen()) {
-        openCommunityGallery();
+      if (shellState.surface !== "community") {
+        transitionSurface("community");
       }
     });
     dom.workspaceModeSeg.addEventListener("keydown", (ev: KeyboardEvent) => {
       if (ev.key === "ArrowRight") {
         ev.preventDefault();
-        if (!communityGallery.isOpen()) openCommunityGallery();
+        if (shellState.surface !== "community") transitionSurface("community");
         dom.navModeCommunity.focus();
       } else if (ev.key === "ArrowLeft") {
         ev.preventDefault();
-        closeCommunityGallery();
+        if (shellState.surface !== "home") transitionSurface("home");
         dom.navModeCreate.focus();
       }
     });
-    dom.btnRailHome.addEventListener("click", () => {
-      closeCommunityGallery();
-    });
-    dom.btnHubHome.addEventListener("click", () => {
-      closeCommunityGallery();
-    });
-    dom.railProjects.addEventListener("click", (ev) => {
-      if ((ev.target as HTMLElement | null)?.closest("button")) {
-        closeCommunityGallery();
-      }
-    });
-    dom.btnRailHub.addEventListener("click", () => {
-      closeCommunityGallery();
-    });
-    dom.btnRailNew.addEventListener("click", () => {
-      closeCommunityGallery();
-    });
-    dom.btnOpenProjectTop.addEventListener("click", () => {
-      closeCommunityGallery();
-    });
     dom.selStudioLocale.addEventListener("change", () => {
       versionHistory.syncPill();
+      syncExportTopButtonLabel();
+      void applyTheme(shellState.theme).catch(() => {});
       if (communityGallery.isOpen()) communityGallery.render();
       if (communityPlayerModal.isOpen()) communityPlayerModal.render();
     });
-    document.getElementById("btn-rail-help")?.addEventListener("click", () => {
-      toggleShortcutsHelpModal();
+    dom.btnRailHelp.addEventListener("click", () => {
+      if (dom.aiSettingsModal.classList.contains("open")) {
+        settings.closeAiSettingsModal();
+      }
+      openShortcutsHelpModal();
     });
     document.getElementById("btn-close-shortcuts-help")?.addEventListener("click", () => {
       closeShortcutsHelpModal();
@@ -1433,19 +1591,30 @@ function startWorkbench(): void {
       if (ev.key === "Escape") {
         if (ev.defaultPrevented) return;
         // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
+        const isElementFocusableInSurface = (candidate: HTMLElement | null | undefined): candidate is HTMLElement =>
+          Boolean(
+            candidate &&
+            candidate.isConnected &&
+            !candidate.closest(".modal-backdrop") &&
+            !candidate.closest("[hidden], [inert]") &&
+            !(candidate as HTMLButtonElement).disabled,
+          );
         const modalLayers: ReadonlyArray<readonly [HTMLElement | null, () => void, () => HTMLElement | null]> = [
-          [getShortcutsHelpModal(), () => closeShortcutsHelpModal(), () => document.getElementById("btn-rail-help")],
+          [getShortcutsHelpModal(), () => closeShortcutsHelpModal(), () => (shellState.surface === "home" ? dom.inpWelcomeHeroIdea : dom.btnStageMore)],
           [dom.cloudCommunityPlayerModal, () => communityPlayerModal.close(), () => dom.navModeCommunity],
           [dom.cloudPublishModal, () => exporter.closeCloudPublishModal(), () => dom.btnExportZip],
           [dom.exportFactoryModal, () => exporter.closeExportFactoryModal(), () => dom.btnExportZip],
           [dom.clipStudioModal, () => preview.closeClipStudioModal(), () => dom.btnStageMore],
           [dom.skillsStudioModal, () => skills.closeSkillsStudioModal(), () => dom.btnComposerSkills],
           [dom.lanPreviewModal, () => preview.closeLanPreviewModal(), () =>
-            uiMode.isDeveloperMode() ? dom.btnStageMore : dom.btnLanPreview.disabled ? dom.btnExportZip : dom.btnLanPreview],
-          [dom.newProjectModal, () => projects.closeNewProjectModal(), () => dom.btnRailNew],
-          [dom.projectsHubModal, () => projects.closeProjectsHub(), () => dom.btnOpenProjectTop],
+            (!dom.btnLanPreview.disabled && isElementFocusableInSurface(dom.btnLanPreview)) ? dom.btnLanPreview : dom.btnExportZip],
+          [dom.newProjectModal, () => projects.closeNewProjectModal(), () =>
+            (shellState.surface === "home" ? dom.btnWelcomeStart : dom.btnOpenProjectTop)],
+          [dom.projectsHubModal, () => projects.closeProjectsHub(), () =>
+            (shellState.surface === "home" ? dom.btnWelcomeSeeAll : dom.btnOpenProjectTop)],
           [dom.assetLightboxModal, () => assets.closeAssetLightbox(), () => null],
-          [dom.aiSettingsModal, () => settings.closeAiSettingsModal(), () => dom.btnRailAiSettings],
+          [dom.aiSettingsModal, () => settings.closeAiSettingsModal(), () =>
+            (shellState.surface === "workspace" ? dom.btnStageMore : dom.btnRailAiSettings)],
         ];
         const openModal = modalLayers.find(([element]) => Boolean(element?.classList.contains("open")));
         if (openModal) {
@@ -1456,13 +1625,16 @@ function startWorkbench(): void {
           const activeEl = document.activeElement as HTMLElement | null;
           const needsFocusRestore = !activeEl || activeEl === document.body || Boolean(modalEl?.contains(activeEl));
           if (needsFocusRestore) {
-            const trigger =
-              (lastNonModalFocusEl && lastNonModalFocusEl.isConnected && !lastNonModalFocusEl.closest(".modal-backdrop")
-                ? lastNonModalFocusEl
-                : null) ??
-              getFallbackTrigger() ??
-              dom.composerInput;
-            trigger?.focus?.();
+            const preferred = isElementFocusableInSurface(lastNonModalFocusEl)
+              ? lastNonModalFocusEl
+              : isElementFocusableInSurface(getFallbackTrigger())
+                ? getFallbackTrigger()
+                : shellState.surface === "home"
+                  ? dom.inpWelcomeHeroIdea
+                  : shellState.surface === "community"
+                    ? dom.navModeCommunity
+                    : dom.composerInput;
+            preferred?.focus?.();
           }
           return;
         }
@@ -1503,46 +1675,48 @@ function startWorkbench(): void {
           openPopover[1]();
           return;
         }
-        // Priority 3: Active community overlay / annotation / pick mode / fullscreen / theatre
-        if (communityGallery.isOpen()) {
+        // Priority 3: Active community overlay / workspace stage modes
+        if (shellState.surface === "community") {
           ev.preventDefault();
           if (communityGallery.closeActivePopovers()) {
             return;
           }
-          closeCommunityGallery();
+          transitionSurface("home");
           dom.navModeCreate.focus();
           return;
         }
-        if (preview.isPointEditActive()) {
-          ev.preventDefault();
-          preview.cancelPointEdit({ restoreFocus: true });
-          return;
-        }
-        if (preview.isAnnotatorOpen()) {
-          ev.preventDefault();
-          preview.closeStageAnnotator();
-          return;
-        }
-        if (dom.pickOverlay.classList.contains("active") || dom.btnPickMode.classList.contains("active")) {
-          ev.preventDefault();
-          preview.setPickMode(false);
-          dom.btnPickMode.focus();
-          return;
-        }
-        if (stageState.stageFullscreen) {
-          ev.preventDefault();
-          preview.setStageFullscreen(false);
-          return;
-        }
-        if (stageState.theatreMode) {
-          ev.preventDefault();
-          preview.setStageTheatreMode(false);
-          return;
-        }
-        // Priority 4: ONLY when no modal/popover/overlay is open -> cancel pending auto-retry
-        if (turns.cancelVisibleRetry()) {
-          ev.preventDefault();
-          return;
+        if (shellState.surface === "workspace") {
+          if (preview.isPointEditActive()) {
+            ev.preventDefault();
+            preview.cancelPointEdit({ restoreFocus: true });
+            return;
+          }
+          if (preview.isAnnotatorOpen()) {
+            ev.preventDefault();
+            preview.closeStageAnnotator();
+            return;
+          }
+          if (dom.pickOverlay.classList.contains("active") || dom.btnPickMode.classList.contains("active")) {
+            ev.preventDefault();
+            preview.setPickMode(false);
+            dom.btnPickMode.focus();
+            return;
+          }
+          if (stageState.stageFullscreen) {
+            ev.preventDefault();
+            preview.setStageFullscreen(false);
+            return;
+          }
+          if (stageState.theatreMode) {
+            ev.preventDefault();
+            preview.setStageTheatreMode(false);
+            return;
+          }
+          // Priority 4: ONLY when no modal/popover/overlay is open -> cancel pending auto-retry
+          if (turns.cancelVisibleRetry()) {
+            ev.preventDefault();
+            return;
+          }
         }
       }
       const target = ev.target as HTMLElement | null;
@@ -1562,7 +1736,7 @@ function startWorkbench(): void {
 
       // Cmd/Ctrl + K : Focus community spotlight search when browsing community
       if (mod && !ev.altKey && !ev.shiftKey && keyLower === "k") {
-        if (communityGallery.isOpen() && !hasOpenModal()) {
+        if (shellState.surface === "community" && !hasOpenModal()) {
           ev.preventDefault();
           communityGallery.focusSearch();
           return;
@@ -1608,14 +1782,14 @@ function startWorkbench(): void {
         return;
       }
 
-      // Cmd/Ctrl + 1/2/3 (+ 4/5 in Developer Mode) : Switch Stage Tabs
+      // Cmd/Ctrl + 1/2/3 (+ 4/5 in Developer Mode) : Switch Stage Tabs (Workspace foreground only)
       if (
         mod &&
         !ev.altKey &&
         !ev.shiftKey &&
         (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4" || ev.key === "5")
       ) {
-        if (!hasOpenModal() && !communityGallery.isOpen() && projectState.snapshot) {
+        if (shellState.surface === "workspace" && !hasOpenModal() && projectState.snapshot) {
           const tabMap: Record<string, WorkbenchTab | null> = {
             "1": "game",
             "2": "tuning",
@@ -1632,9 +1806,9 @@ function startWorkbench(): void {
         return;
       }
 
-      // Cmd/Ctrl + R : Restart Current Playtest
+      // Cmd/Ctrl + R : Restart Current Playtest (Workspace foreground only)
       if (mod && !ev.altKey && !ev.shiftKey && keyLower === "r") {
-        if (!hasOpenModal() && !communityGallery.isOpen() && stage.getCurrentPreview() && !dom.btnStageRestart.disabled) {
+        if (shellState.surface === "workspace" && !hasOpenModal() && stage.getCurrentPreview() && !dom.btnStageRestart.disabled) {
           ev.preventDefault();
           if (shellState.activeTab !== "game") {
             setActiveTab("game");
@@ -1659,13 +1833,13 @@ function startWorkbench(): void {
         return;
       }
 
-      // Cmd/Ctrl + Z (Undo) & Cmd/Ctrl + Shift + Z / Ctrl + Y (Redo)
+      // Cmd/Ctrl + Z (Undo) & Cmd/Ctrl + Shift + Z / Ctrl + Y (Redo) (Workspace foreground only)
       const isUndo = mod && !ev.altKey && !ev.shiftKey && keyLower === "z";
       const isRedo =
         (mod && !ev.altKey && ev.shiftKey && keyLower === "z") ||
         (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && keyLower === "y");
       if (isUndo || isRedo) {
-        if (communityGallery.isOpen()) return;
+        if (shellState.surface !== "workspace") return;
         if (preview.handleAnnotatorUndo(isRedo)) {
           ev.preventDefault();
           return;

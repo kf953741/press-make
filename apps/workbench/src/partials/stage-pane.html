@@ -17,6 +17,13 @@
       </button>
       <button class="quiet-btn" id="btn-stage-title" data-dev-only="true" type="button" title="回到游戏开始界面（查看封面海报与标题画面）" disabled>开始界面</button>
       <button class="quiet-btn" id="btn-ab-toggle" data-dev-only="true" title="用相同开局对比两个版本的手感与画面" disabled>对比</button>
+      <button class="quiet-btn stage-env-btn" id="bridgeIcon" data-dev-only="true" type="button" title="本机运行环境与存储缓存">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2" />
+          <path d="M1.2 12.5h13.6" />
+        </svg>
+        <span>环境</span>
+      </button>
     </div>
   </div>
   <div class="popover stage-more-popover" id="stage-more-popover" popover="manual" role="group" aria-label="更多舞台工具">
@@ -36,6 +43,8 @@
       <span class="console-badge warn hidden" id="console-warn-badge">0</span>
     </button>
     <button class="quiet-btn" id="btn-diagnostics-toggle" data-dev-only="true" title="查看帧数、分数与场景状态等技术参数">诊断</button>
+    <div class="stage-more-sep" id="stage-more-settings-sep" aria-hidden="true"></div>
+    <div class="stage-more-settings-slot" id="stage-more-settings-slot"></div>
   </div>
 
   <!-- TAB 1: FULL-BLEED LIVE GAME -->
@@ -171,131 +180,6 @@
         </div>
       </div>
 
-      <div class="welcome-overlay" id="welcome-overlay">
-        <div class="welcome-card">
-          <div class="welcome-hero-banner welcome-hero-minimal">
-            <div class="welcome-hero-top">
-              <button class="welcome-ai-pill" id="btn-welcome-ai-pill" type="button" title="查看或连接 AI 引擎">
-                <span class="status-dot amber" id="welcome-ai-dot"></span>
-                <span id="welcome-ai-text">连接 AI 引擎</span>
-              </button>
-            </div>
-            <div class="welcome-hero-copy">
-              <h2>今天想做什么游戏？</h2>
-              <p>一句话开始从零制作，或选一个模板直接试玩改编</p>
-              <form class="welcome-hero-idea-form" id="welcome-hero-form">
-                <input
-                  id="inp-welcome-hero-idea"
-                  class="welcome-hero-idea-input"
-                  type="text"
-                  placeholder="描述你想做的游戏，例如「极光雪山夜路上的机甲竞速」…"
-                  aria-label="用一句话创意开始制作游戏"
-                />
-                <button class="primary-btn welcome-hero-idea-submit" id="btn-welcome-hero-create" type="submit">开始创作</button>
-              </form>
-              <div class="pm-art-pill-host pm-art-pill-welcome" id="welcome-fast-brief-bar"></div>
-              <div
-                class="welcome-original-status hidden"
-                id="welcome-original-status"
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-                data-stage="idle"
-              >
-                <div class="welcome-original-status-main">
-                  <span class="welcome-original-status-dot" aria-hidden="true"></span>
-                  <span class="welcome-original-status-text" id="welcome-original-status-text"></span>
-                  <span class="welcome-original-status-elapsed" id="welcome-original-status-elapsed"></span>
-                </div>
-                <button
-                  class="outline-btn welcome-original-cancel-btn hidden"
-                  id="btn-welcome-original-cancel"
-                  type="button"
-                >取消</button>
-              </div>
-              <div
-                class="welcome-original-recovery hidden"
-                id="welcome-original-recovery"
-                role="region"
-                aria-label="未完成创意恢复"
-              ></div>
-            </div>
-          </div>
-
-          <div class="welcome-quick-section welcome-remix-section">
-            <div class="welcome-remix-header">
-              <div class="welcome-section-label">
-                <span>精选可玩模板</span>
-              </div>
-              <div class="welcome-remix-header-right">
-                <div class="welcome-remix-filters" id="welcome-remix-filters" role="group" aria-label="按引擎筛选精选模板"></div>
-                <button class="primary-btn" id="btn-welcome-start" type="button">全部模板 →</button>
-              </div>
-            </div>
-            <div class="welcome-quick-grid welcome-remix-grid" id="welcome-quick-templates">
-              <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
-                <div class="welcome-quick-media">
-                  <img class="welcome-quick-thumb" src="./media/tpl-sunlit-cove.png" alt="阳光海湾实机画面" />
-                </div>
-                <div class="welcome-quick-meta">
-                  <div class="welcome-quick-meta-head">
-                    <strong>阳光海湾</strong>
-                    <span class="welcome-quick-play-cta">试玩 →</span>
-                  </div>
-                  <span class="welcome-quick-tag">航道竞速 · Phaser 2D</span>
-                  <span class="welcome-quick-desc">驾驶小帆船冲浪过环、收集星光，手感丝滑解压</span>
-                </div>
-              </button>
-              <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="neon-survivor" data-quick-name="Neon Survivor">
-                <div class="welcome-quick-media">
-                  <img class="welcome-quick-thumb" src="./media/tpl-neon-survivor.png" alt="霓虹幸存者实机画面" />
-                </div>
-                <div class="welcome-quick-meta">
-                  <div class="welcome-quick-meta-head">
-                    <strong>霓虹幸存者</strong>
-                    <span class="welcome-quick-play-cta">试玩 →</span>
-                  </div>
-                  <span class="welcome-quick-tag">生存竞技 · Phaser 2D</span>
-                  <span class="welcome-quick-desc">自动射击割草弹幕，清屏脉冲与多波次升级</span>
-                </div>
-              </button>
-              <button class="welcome-quick-card" type="button" data-quick-engine="three-3d" data-quick-skeleton="voxel-arena" data-quick-name="Voxel Arena">
-                <div class="welcome-quick-media">
-                  <img class="welcome-quick-thumb" src="./media/tpl-voxel-arena.png" alt="方块竞技场实机画面" />
-                </div>
-                <div class="welcome-quick-meta">
-                  <div class="welcome-quick-meta-head">
-                    <strong>方块竞技场</strong>
-                    <span class="welcome-quick-play-cta">试玩 →</span>
-                  </div>
-                  <span class="welcome-quick-tag">机甲防守 · Three.js 3D</span>
-                  <span class="welcome-quick-desc">立体 3D 机甲双摇杆防御战，支持 3D 道具工坊</span>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          <div class="welcome-recents hidden" id="welcome-recents">
-            <div class="welcome-recents-head">
-              <span>最近项目</span>
-              <button class="text-link" id="btn-welcome-see-all" type="button">管理全部项目 →</button>
-            </div>
-            <div class="welcome-recents-list" id="welcome-recents-list"></div>
-          </div>
-
-          <div class="welcome-actions">
-            <div class="welcome-actions-primary">
-              <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
-              <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
-              <button class="outline-btn hidden" id="btn-welcome-resume" type="button">← 返回当前项目</button>
-            </div>
-            <div class="welcome-actions-secondary">
-              <button class="text-link" id="btn-welcome-hub" type="button">全部项目</button>
-              <button class="text-link" id="btn-welcome-ai" type="button">连接 AI 引擎</button>
-            </div>
-          </div>
-        </div>
-      </div>
       <button class="fullscreen-exit-pill hidden" id="btn-exit-fullscreen" type="button" title="退出全屏试玩 (Esc)">
         退出全屏 · Esc
       </button>
@@ -313,15 +197,6 @@
             <path d="M8 1.8v1.8M8 12.4v1.8M1.8 8h1.8M12.4 8h1.8" />
           </svg>
           <span class="stage-hud-btn-label">指哪改哪</span>
-        </button>
-        <button class="stage-hud-btn" id="btn-lan-preview" type="button" title="生成同 Wi-Fi 二维码，手机扫码直接试玩" disabled>
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2" y="2" width="4.5" height="4.5" rx="0.8" />
-            <rect x="9.5" y="2" width="4.5" height="4.5" rx="0.8" />
-            <rect x="2" y="9.5" width="4.5" height="4.5" rx="0.8" />
-            <path d="M9.5 9.5h2v2h-2zM13.5 9.5h.5M9.5 13.5h2M13.5 12v2h-.5" />
-          </svg>
-          <span class="stage-hud-btn-label">手机扫码</span>
         </button>
         <button class="stage-hud-btn" id="btn-stage-restart" type="button" title="重开当前试玩关卡" disabled>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

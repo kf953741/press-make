@@ -28,6 +28,7 @@ const staticFiles = [
   "workshop/vfx-workshop.css",
   "workshop/ui-skin-workshop.css",
   "live-growth/live-growth.css",
+  "styles/home-lobby.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js", "vfx-webgl.js"];
 

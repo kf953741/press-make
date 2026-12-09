@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildWelcomeRemixCards,
+  countSelectableTemplates,
   getWelcomeRemixFilterOptions,
   renderWelcomeRemixFilters,
   renderWelcomeRemixGallery,
@@ -97,21 +98,28 @@ describe("Welcome Remix-First Playable Gallery", () => {
     vi.unstubAllGlobals();
   });
 
-  it("filters out godot-4 templates by default and includes them only when godot plugin is enabled", () => {
+  it("orders Plan A curated 4-card gallery with Harbor first, keeps Home filters to 推荐/3D/2D, and counts selectable templates accurately", () => {
+    const featured4 = buildWelcomeRemixCards({ godotEnabled: false, filter: "all" });
+    expect(featured4.map((c) => c.skeletonId)).toEqual([
+      "harbor-post-pilot",
+      "toy-warehouse-night-race",
+      "reedlight-post",
+      "sunlit-cove",
+    ]);
+    expect(featured4[0]!.initialPrompt).toBeTruthy();
+
     const defaultAll = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 20 });
-    expect(defaultAll.length).toBeGreaterThanOrEqual(6);
+    expect(defaultAll.length).toBe(11);
     expect(defaultAll.every((c) => c.engineId !== "godot-4")).toBe(true);
+    expect(countSelectableTemplates(undefined, false)).toBe(11);
+    expect(countSelectableTemplates(undefined, true)).toBe(14);
     expect(getWelcomeRemixFilterOptions(false).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);
+    // Home filter strip stays strictly Featured / 3D / 2D even when Godot plugin is enabled (Godot stays in full modal catalog).
+    expect(getWelcomeRemixFilterOptions(true).map((o) => o.id)).toEqual(["all", "three-3d", "phaser-2d"]);
 
     const withGodot = buildWelcomeRemixCards({ godotEnabled: true, filter: "godot-4" });
     expect(withGodot.length).toBeGreaterThan(0);
     expect(withGodot.every((c) => c.engineId === "godot-4")).toBe(true);
-    expect(getWelcomeRemixFilterOptions(true).map((o) => o.id)).toEqual([
-      "all",
-      "three-3d",
-      "phaser-2d",
-      "godot-4",
-    ]);
   });
 
   it("pairs ALL built-in Web 2D/3D and Godot templates with real 16:9 cover thumbnails and curated remix prompts", () => {
@@ -129,7 +137,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
     expect(resolveTemplateCoverImage({ skeletonId: "unknown-custom-skeleton" })).toBeNull();
   });
 
-  it("renders borderless Apple Arcade cards with Play Now, Remix, gradient fallback, zero corner badges, and blank-start entry", () => {
+  it("renders borderless Plan A 4-card gallery with frosted Play/Remix actions, zero corner badges, and no blank-start card", () => {
     vi.stubGlobal("document", {
       createElement: (tag: string) => new FakeNode(tag),
     });
@@ -139,7 +147,6 @@ describe("Welcome Remix-First Playable Gallery", () => {
     const played: WelcomeRemixCardSpec[] = [];
     const remixed: WelcomeRemixCardSpec[] = [];
     const selectedFilters: string[] = [];
-    let blankClicks = 0;
 
     renderWelcomeRemixFilters(filterBar as unknown as HTMLElement, "all", false, (f) => selectedFilters.push(f));
     const filterBtns = filterBar.findAll((n) => n.tagName === "BUTTON");
@@ -147,36 +154,34 @@ describe("Welcome Remix-First Playable Gallery", () => {
     filterBtns[1]!.click();
     expect(selectedFilters).toEqual(["three-3d"]);
 
-    const baseCards = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 3 });
+    const baseCards = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 4 });
     const cards: WelcomeRemixCardSpec[] = [
-      { ...baseCards[0]!, nameZh: "<em>落日港</em>", tagline: "<b>小船沿海岸出发</b>" },
+      { ...baseCards[0]!, nameZh: "<em>落日港</em>" },
       baseCards[1]!,
       { ...baseCards[2]!, coverImage: null },
+      baseCards[3]!,
     ];
     renderWelcomeRemixGallery(container as unknown as HTMLElement, cards, {
       onPlay: (c) => played.push(c),
       onRemix: (c) => remixed.push(c),
-      onBlankStart: () => {
-        blankClicks += 1;
-      },
     });
 
     const articles = container.findAll((n) => n.tagName === "ARTICLE");
-    expect(articles).toHaveLength(3);
+    expect(articles).toHaveLength(4);
     expect(articles[0]!.querySelector(".welcome-remix-title")?.textContent).toBe("<em>落日港</em>");
-    expect(articles[0]!.querySelector(".welcome-remix-desc")?.textContent).toBe("<b>小船沿海岸出发</b>");
-    // Zero plastic corner badges obstructing artwork
+    // Zero plastic corner badges obstructing artwork and zero blank-start card on Home
     expect(container.querySelector(".welcome-remix-badge")).toBeNull();
+    expect(container.findAll((n) => n.dataset.action === "start-blank")).toHaveLength(0);
     // Real image on first card, palette fallback on card with null coverImage
     expect(articles[0]!.findAll((n) => n.tagName === "IMG")).toHaveLength(1);
     expect(articles[2]!.querySelector(".welcome-remix-fallback-cover")).not.toBeNull();
 
     const playBtns = container.findAll((n) => n.dataset.remixAction === "play");
     const remixBtns = container.findAll((n) => n.dataset.remixAction === "remix");
-    expect(playBtns).toHaveLength(3);
-    expect(remixBtns).toHaveLength(3);
-    expect(playBtns[0]!.textContent).toBe("▶ 立刻开玩");
-    expect(remixBtns[0]!.textContent).toBe("一键 Remix");
+    expect(playBtns).toHaveLength(4);
+    expect(remixBtns).toHaveLength(4);
+    expect(playBtns[0]!.textContent).toBe("立即试玩");
+    expect(remixBtns[0]!.textContent).toBe("改编");
 
     playBtns[0]!.click();
     remixBtns[1]!.click();
@@ -185,10 +190,5 @@ describe("Welcome Remix-First Playable Gallery", () => {
     expect(remixed).toHaveLength(1);
     expect(remixed[0]!.skeletonId).toBe(cards[1]!.skeletonId);
     expect(remixed[0]!.remixPrompt).toBe(cards[1]!.remixPrompt);
-
-    const blankBtn = container.findAll((n) => n.dataset.action === "start-blank")[0];
-    expect(blankBtn).toBeDefined();
-    blankBtn!.click();
-    expect(blankClicks).toBe(1);
   });
 });

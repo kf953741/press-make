@@ -548,7 +548,12 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
 
 it("settles chat actions against the original project, preserves live compaction notes, and saves blank-project instructions", async () => {
   await withM6Workbench(2, async (page) => {
-    const switchProject = page.locator('#rail-projects button[title^="Project B"]');
+    const trySwitchToProjectB = async () => {
+      await page.locator("#btn-open-project-top").click();
+      const hubCard = page.locator('#hub-project-grid [data-hub-project-dir="/fixture/b"]');
+      await hubCard.waitFor({ state: "visible" });
+      await hubCard.getByRole("button", { name: "打开", exact: true }).click();
+    };
     const compaction = page.locator("#btn-chat-compact");
     const reset = page.locator("#btn-chat-new");
     await page.getByText("A saved turn", { exact: true }).waitFor();
@@ -557,7 +562,7 @@ it("settles chat actions against the original project, preserves live compaction
     for (const reduce of [false, true]) {
       await compaction.click();
       await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.compactHold));
-      await switchProject.click();
+      await trySwitchToProjectB();
       expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
       await page.evaluate((reduce) => (window as unknown as M6Window).m6.compactHold!(reduce), reduce);
       await expect.poll(() => compaction.isEnabled()).toBe(true);
@@ -568,7 +573,7 @@ it("settles chat actions against the original project, preserves live compaction
 
     await reset.click();
     await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.resetHold));
-    await switchProject.click();
+    await trySwitchToProjectB();
     expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
     await page.evaluate(() => (window as unknown as M6Window).m6.resetHold!());
     await page.getByText("已开启新对话，当前游戏版本已保留", { exact: true }).waitFor();
@@ -577,12 +582,12 @@ it("settles chat actions against the original project, preserves live compaction
 
     await page.getByRole("button", { name: "撤销回 v1", exact: true }).click();
     await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.rollbackMountHold));
-    await switchProject.click();
+    await trySwitchToProjectB();
     expect(await page.evaluate(() => (window as unknown as M6Window).m6.opens)).toEqual([]);
     await page.evaluate(() => (window as unknown as M6Window).m6.rollbackMountHold!());
     await page.getByText("A restored checkpoint v1", { exact: true }).waitFor();
     await expect.poll(() => reset.isEnabled()).toBe(true);
-    await switchProject.click();
+    await trySwitchToProjectB();
     await page.getByText("B saved planning turn", { exact: true }).waitFor();
     expect(await page.getByText("A restored checkpoint v1", { exact: true }).count()).toBe(0);
     expect(await page.evaluate(() => (window as unknown as M6Window).m6.historyReads)).toEqual([
@@ -642,7 +647,10 @@ it("caps cached diffs, requests lightweight A/B metadata, and binds opening a hi
     });
     await openFile.click();
     await page.waitForFunction(() => Boolean((window as unknown as M6Window).m6.fileListHold));
-    await page.locator('#rail-projects button[title^="Project B"]').click();
+    await page.locator("#btn-open-project-top").click();
+    const hubCardB = page.locator('#hub-project-grid [data-hub-project-dir="/fixture/b"]');
+    await hubCardB.waitFor({ state: "visible" });
+    await hubCardB.getByRole("button", { name: "打开", exact: true }).click();
     await page.getByText("B saved planning turn", { exact: true }).waitFor();
     await page.evaluate(async () => {
       (window as unknown as M6Window).m6.fileListHold!();

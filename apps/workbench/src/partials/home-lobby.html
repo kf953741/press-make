@@ -1,0 +1,99 @@
+<!-- Plan A: Pure Centered Single-Column Home Lobby -->
+<section
+  class="home-lobby-surface"
+  id="welcome-overlay"
+  role="tabpanel"
+  aria-labelledby="nav-mode-create"
+>
+  <div class="pm-lobby">
+    <!-- Single Unified Hero Composer -->
+    <div class="pm-hero">
+      <h1 class="pm-hero-title" data-i18n="home.heroTitle">今天想做什么游戏？</h1>
+      <form class="pm-composer" id="welcome-hero-form" novalidate>
+        <div class="pm-home-attachments-slot" id="home-attachments-slot"></div>
+        <label class="pm-sr-only" for="inp-welcome-hero-idea" data-i18n="home.heroInputAria">用一句话创意开始制作游戏</label>
+        <textarea
+          id="inp-welcome-hero-idea"
+          class="pm-composer-input"
+          rows="2"
+          placeholder="用一句话描述你想做的玩法或画面，直接生成可玩版本…"
+          aria-label="用一句话创意开始制作游戏"
+          data-i18n-placeholder="home.heroPlaceholder"
+          data-i18n-aria-label="home.heroInputAria"
+        ></textarea>
+        <div class="pm-composer-foot">
+          <div class="pm-composer-tools" id="home-composer-tools-slot"></div>
+          <button class="pm-send-btn" id="btn-welcome-hero-create" type="submit"><span data-i18n="home.heroCreate">开始创作</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg></button>
+        </div>
+      </form>
+
+      <div
+        class="welcome-original-status hidden"
+        id="welcome-original-status"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-stage="idle"
+      >
+        <div class="welcome-original-status-main">
+          <span class="welcome-original-status-dot" aria-hidden="true"></span>
+          <span class="welcome-original-status-text" id="welcome-original-status-text"></span>
+          <span class="welcome-original-status-elapsed" id="welcome-original-status-elapsed"></span>
+        </div>
+        <button
+          class="outline-btn welcome-original-cancel-btn hidden"
+          id="btn-welcome-original-cancel"
+          type="button"
+        >取消</button>
+      </div>
+      <div
+        class="welcome-original-recovery hidden"
+        id="welcome-original-recovery"
+        role="region"
+        aria-label="未完成创意恢复"
+      ></div>
+
+      <div class="pm-inspo-row" id="home-inspo-row" role="group" aria-label="灵感示例">
+        <button
+          class="pm-inspo-chip"
+          type="button"
+          data-home-inspo="harbor"
+          data-i18n="home.inspoHarbor"
+        >港湾送信 3D 小艇</button>
+        <button
+          class="pm-inspo-chip"
+          type="button"
+          data-home-inspo="clockwork"
+          data-i18n="home.inspoClockwork"
+        >黄铜钟表机关解谜</button>
+        <button
+          class="pm-inspo-chip"
+          type="button"
+          data-home-inspo="neon"
+          data-i18n="home.inspoNeon"
+        >霓虹战机弹幕生存</button>
+      </div>
+    </div>
+
+    <!-- Section 1: Curated Templates (Borderless 16:9) -->
+    <section class="pm-section" id="home-templates-section" aria-labelledby="home-templates-heading">
+      <div class="pm-sec-head">
+        <h2 class="pm-sec-title" id="home-templates-heading" data-i18n="home.templatesTitle">精选模板</h2>
+        <div class="pm-sec-controls">
+          <div class="pm-filter-strip welcome-remix-filters" id="welcome-remix-filters" role="group" aria-label="按引擎筛选精选模板"></div>
+          <button class="pm-more-link" id="btn-welcome-start" type="button">全部 11 套 ›</button>
+        </div>
+      </div>
+      <div class="pm-grid-4 welcome-quick-grid welcome-remix-grid" id="welcome-quick-templates"></div>
+    </section>
+
+    <!-- Section 2: Recent Projects (Single Location, Borderless 16:9) -->
+    <section class="pm-section" id="welcome-recents" aria-labelledby="home-recents-heading">
+      <div class="pm-sec-head">
+        <h2 class="pm-sec-title" id="home-recents-heading" data-i18n="home.recentsTitle">最近作品</h2>
+        <button class="pm-more-link" id="btn-welcome-see-all" type="button" data-i18n="home.recentsAll">全部作品 ›</button>
+      </div>
+      <div class="pm-grid-4 welcome-recents-list hidden" id="welcome-recents-list"></div>
+    </section>
+  </div>
+</section>

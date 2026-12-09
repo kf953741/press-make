@@ -2503,9 +2503,12 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.listManagedProjects, async (_ev, rawReq): Promise<ManagedProjectSummary[]> => {
     const req = ListManagedProjectsRequestSchema.parse(rawReq);
+    const isHomeCover = req?.coverPurpose === "home";
     const isRailMode = req?.mode === "rail";
-    const includeDiskBytes = req?.includeDiskBytes ?? !isRailMode;
-    const coverLimit = req?.coverLimit ?? (isRailMode ? 8 : undefined);
+    const includeDiskBytes = isHomeCover ? false : (req?.includeDiskBytes ?? !isRailMode);
+    const coverLimit = isHomeCover
+      ? Math.min(req?.coverLimit ?? 4, 4)
+      : (req?.coverLimit ?? (isRailMode ? 8 : undefined));
     const canonicalRootFs = await getCanonicalManagedRootFs();
     const { projects, validExternalDirs } = await listAllProjects({
       canonicalManagedRoot: canonicalRootFs,
@@ -2513,6 +2516,7 @@ export function registerDesktopIpc(params: {
       includeDiskBytes,
       bypassDiskBytesCache: req?.bypassDiskBytesCache === true,
       ...(coverLimit !== undefined ? { coverLimit } : {}),
+      ...(isHomeCover ? { coverPurpose: "home" as const } : {}),
       persistCoverThumbnails: false,
       ...(appUserDataDir ? { coverCacheUserDataDir: appUserDataDir } : {}),
     });

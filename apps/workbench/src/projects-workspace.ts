@@ -9,10 +9,22 @@ import {
   parseLocalPlayablePlanMetadata,
   resolvePromptStart,
   type ArtRecipeFamilyId,
+  type UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
+import {
+  createWelcomeAttachmentDraftKey,
+  deleteWelcomeDraftAttachments,
+  loadWelcomeDraftAttachments,
+  pruneWelcomeDraftAttachments,
+  saveWelcomeDraftAttachments,
+} from "./composer-attachments.js";
 import { el } from "./dom.js";
+import {
+  bindHomeInspirationChips,
+  createHomeRecentsController,
+} from "./home-lobby.js";
 import {
   engineDisplayName,
   formatBytes,
@@ -31,20 +43,23 @@ import type {
   ManagedProjectSummary,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
+  StudioTemplateCatalogItem,
+  WorkbenchSurface,
 } from "./types.js";
 import { readCachedRailProjects, writeCachedRailProjects } from "./rail-projects-cache.js";
 import {
-  buildRailMonogramTile,
   clearElementChildren,
   createBlankStartCard,
-  createRailHoverCardController,
   createSelectedCheckBadge,
   engineShortDimensionLabel,
   resolveProjectCoverUrl,
   resolveTemplateCoverImage,
 } from "./rail-templates-craft/index.js";
 import {
+  HARBOR_POST_PILOT_TEMPLATE,
   buildWelcomeRemixCards,
+  countSelectableTemplates,
+  getHarborPilotInitialPrompt,
   renderWelcomeRemixFilters,
   renderWelcomeRemixGallery,
   type WelcomeRemixFilter,
@@ -150,11 +165,38 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   let cachedHostSignature: string | null = null;
   let restoringWelcomeDraft = false;
   let welcomeSubmitHandler:
-    | ((opts?: { reprepare: boolean; draft: WelcomeOriginalDraftRecord }) => Promise<void>)
+    | ((opts?: {
+        reprepare: boolean;
+        draft: WelcomeOriginalDraftRecord;
+        attachments?: UserPromptImageAttachment[];
+      }) => Promise<void>)
     | null = null;
   let deferredWorkspaceStage: { sessionId: string; announcePilotReady: boolean } | null = null;
   let workspaceStageMount: { sessionId: string; controller: AbortController; announcePilotReady: boolean } | null = null;
   const hubCardCache = new Map<string, HubCardHandle>();
+
+  function getSurface(): WorkbenchSurface {
+    if (shell.getSurface) return shell.getSurface();
+    return dom.welcomeOverlay.classList.contains("hidden") ? "workspace" : "home";
+  }
+
+  function currentLocale(): "zh-CN" | "en-US" {
+    return /^en/i.test(context.settings?.getLocale?.() ?? "zh-CN") ? "en-US" : "zh-CN";
+  }
+
+  function autoResizeWelcomeHeroInput(): void {
+    const input = dom.inpWelcomeHeroIdea;
+    if (!input || !input.style) return;
+    input.style.height = "auto";
+    if (!input.value) {
+      input.style.height = "";
+      return;
+    }
+    const scrollH = input.scrollHeight;
+    if (scrollH > 0) {
+      input.style.height = `${Math.min(180, Math.max(54, scrollH))}px`;
+    }
+  }
 
   function getCurrentAiFingerprint(): string {
     return computeAiConnectionFingerprint(
@@ -185,10 +227,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         shell.clearWelcomePromptStyle?.();
         return;
       }
+      if (shell.setWelcomePromptStyle) {
+        shell.setWelcomePromptStyle(style, { silent: true });
+        return;
+      }
       const option =
         typeof document !== "undefined" && typeof document.getElementById === "function"
           ? document
-              .getElementById("welcome-fast-brief-bar")
+              .getElementById("composer-fast-brief-bar")
               ?.querySelector<HTMLButtonElement>(`[data-brief-recipe="${style}"]`)
           : null;
       if (option && typeof option.click === "function") {
@@ -209,6 +255,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     getManagedProjects: () => projectState.managedProjects,
     onCancelClick: () => cancelWelcomePreparation("button"),
     onRecoveryAction: handleWelcomeRecoveryAction,
+    onDraftCleared: (prev) => {
+      if (prev.attachmentDraftKey) {
+        void deleteWelcomeDraftAttachments(prev.attachmentDraftKey);
+      }
+    },
   });
 
   function cancelWelcomePreparation(reason: WelcomeOriginalCancelReason = "other"): void {
@@ -237,6 +288,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function handleWelcomeRecoveryAction(
     action: WelcomeOriginalRecoveryAction,
     draft: WelcomeOriginalDraftRecord,
+    recoveryOpts?: { forceReplace?: boolean; dropMissingAttachments?: boolean },
   ): void {
     if (action === "dismiss") {
       welcomeOriginal.dismissDraft();
@@ -251,29 +303,72 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     ) {
       return;
     }
-    restoringWelcomeDraft = true;
-    try {
-      if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
-      restoreWelcomePromptStyle(draft.style);
-    } finally {
-      restoringWelcomeDraft = false;
-    }
-    if (action === "restore_input") {
-      dom.inpWelcomeHeroIdea?.focus?.();
-      return;
-    }
-    void welcomeSubmitHandler?.({ draft, reprepare: action === "reprepare" });
+    void (async () => {
+      let restoredAttachments: UserPromptImageAttachment[] = [];
+      const matched = draft.projectId
+        ? projectState.managedProjects.find((p) => !p.missing && p.projectId === draft.projectId)
+        : undefined;
+      const isAlreadyV1 = action === "open_project" && Boolean(matched && matched.previewRev != null && matched.previewRev >= 1);
+      if (draft.attachmentDraftKey && !recoveryOpts?.dropMissingAttachments && !isAlreadyV1) {
+        const loaded = await loadWelcomeDraftAttachments(draft.attachmentDraftKey, {
+          ...(draft.attachmentCount ? { expectedCount: draft.attachmentCount } : {}),
+        });
+        if (!loaded.ok) {
+          welcomeOriginal.reportRecoveryAttachmentIssue(action, draft, loaded.reason);
+          return;
+        }
+        restoredAttachments = loaded.attachments;
+      }
+      if (
+        pendingWelcomeRequest ||
+        welcomeOriginal.isBusy() ||
+        shell.isAnyWriteRunning() ||
+        projectState.projectSwitching
+      ) {
+        return;
+      }
+      restoringWelcomeDraft = true;
+      try {
+        if (dom.inpWelcomeHeroIdea) {
+          dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
+          autoResizeWelcomeHeroInput();
+        }
+        restoreWelcomePromptStyle(draft.style);
+        if (restoredAttachments.length > 0) {
+          context.turns.setDraftAttachments?.("home", restoredAttachments);
+        } else if (recoveryOpts?.dropMissingAttachments) {
+          context.turns.clearDraftAttachments?.("home");
+        }
+      } finally {
+        restoringWelcomeDraft = false;
+      }
+      if (action === "restore_input") {
+        dom.inpWelcomeHeroIdea?.focus?.();
+        return;
+      }
+      await welcomeSubmitHandler?.({
+        draft,
+        reprepare: action === "reprepare",
+        ...(restoredAttachments.length > 0 ? { attachments: restoredAttachments } : {}),
+      });
+    })();
   }
 
-  function closeWelcome(): void {
-    cancelWelcomePreparation("leave");
-    dom.welcomeOverlay.classList.add("hidden");
+  function closeWelcome(opts?: { preserveWelcomePrep?: boolean }): void {
+    if (!opts?.preserveWelcomePrep) {
+      cancelWelcomePreparation("leave");
+    }
+    if (shell.enterWorkspace && projectState.snapshot) {
+      if (getSurface() !== "workspace") {
+        shell.enterWorkspace({ tab: shellState.activeTab, preserveWelcomePrep: Boolean(opts?.preserveWelcomePrep) });
+      }
+    } else {
+      dom.welcomeOverlay.classList.add("hidden");
+    }
   }
 
   function canShowWorkspaceStage(): boolean {
-    return dom.welcomeOverlay.classList.contains("hidden") &&
-      !dom.appWindow.classList.contains("mode-community") &&
-      shellState.activeTab === "game";
+    return getSurface() === "workspace" && shellState.activeTab === "game";
   }
 
   function suspendWorkspaceStageMount(): void {
@@ -297,85 +392,29 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  const railHoverCard = createRailHoverCardController({
-    host: dom?.appWindow ?? null,
-    scrollContainer: (dom?.railProjects?.parentElement as HTMLElement | null) ?? null,
-    getLocale: () => context.settings?.getLocale?.() ?? "zh-CN",
-    t: (key, params) =>
-      context.settings?.t ? context.settings.t(key, params) : key === "rail.hoverActive" ? "当前" : key,
-  });
-
-  function applyRailTitaniumMonogram(btn: HTMLButtonElement, projName: string, engineId: string): void {
-    btn.classList.add("has-cover");
-    btn.classList.remove("rail-proj-emblem");
-    btn.style.width = "";
-    btn.style.height = "";
-    btn.style.borderRadius = "";
-    btn.style.background = "";
-    clearElementChildren(btn);
-    btn.appendChild(buildRailMonogramTile(projName, engineId));
-  }
-
-  function renderRail(): void {
-    railHoverCard.hide();
-    clearElementChildren(dom.railProjects);
-    for (const proj of projectState.managedProjects.filter((p) => !p.missing).slice(0, 8)) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "game-thumb";
-      btn.dataset.engine = proj.engineId;
-      btn.dataset.projectId = proj.projectId;
-      const isActive = proj.workspaceDir === projectState.snapshot?.workspaceDir;
-      if (isActive) btn.classList.add("active");
-      btn.title =
-        proj.diskBytes !== undefined
-          ? `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`
-          : `${proj.name} · ${engineDisplayName(proj.engineId)}`;
-      btn.setAttribute("aria-label", proj.name);
-
-      const coverSrc = resolveProjectCoverUrl({
-        coverDataUrl: proj.coverDataUrl,
-        previewImage: (proj as { previewImage?: string | null }).previewImage,
-        skeletonId: proj.skeletonId,
-      });
-      if (coverSrc) {
-        btn.classList.add("has-cover");
-        btn.style.background = "";
-        const wrap = document.createElement("span");
-        wrap.className = "rail-proj-cover-wrap";
-        const img = document.createElement("img");
-        img.className = "rail-proj-cover";
-        img.alt = proj.name;
-        img.width = 36;
-        img.height = 36;
-        setProjectCoverImage(img, coverSrc, proj.skeletonId, () => {
-          applyRailTitaniumMonogram(btn, proj.name, proj.engineId);
-        });
-        wrap.appendChild(img);
-        btn.appendChild(wrap);
-      } else {
-        applyRailTitaniumMonogram(btn, proj.name, proj.engineId);
-      }
-
-      railHoverCard.attach(btn, {
-        projectId: proj.projectId,
-        name: proj.name,
-        engineId: proj.engineId,
-        updatedAt: proj.updatedAt,
-        isActive,
-      });
-
-      btn.addEventListener("click", () => {
-        if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
+  const homeRecents = createHomeRecentsController({
+    sectionEl: dom?.welcomeRecents,
+    listEl: dom?.welcomeRecentsList,
+    getSurface,
+    getLocale: currentLocale,
+    getManagedProjects: () => projectState.managedProjects,
+    listHomeCovers: (opts) => desktop.listManagedProjects(opts).catch(() => null),
+    onOpenProject: (proj) => {
+      if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
+        if (shell.enterWorkspace) {
+          shell.enterWorkspace({ tab: shellState.activeTab });
+        } else {
           closeWelcome();
           shell.setActiveTab("game");
-          return;
         }
-        void openProjectByPath(proj.workspaceDir);
-      });
-      dom.railProjects.appendChild(btn);
-    }
-    renderWelcomeRecents();
+        return;
+      }
+      void openProjectByPath(proj.workspaceDir);
+    },
+  });
+
+  function renderRail(opts?: { notifyOrdinaryRefresh?: boolean }): void {
+    homeRecents.render(opts);
     if (dom.projectsHubModal.classList.contains("open")) {
       renderProjectsHubGrid();
     }
@@ -394,41 +433,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function renderWelcomeRecents(): void {
-    const valid = projectState.managedProjects.filter((p) => !p.missing);
-    dom.welcomeRecents.classList.toggle("hidden", valid.length === 0);
-    clearElementChildren(dom.welcomeRecentsList);
-    for (const proj of valid.slice(0, 4)) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "welcome-recent-item";
-      const meta = document.createElement("div");
-      meta.className = "welcome-recent-meta";
-      const nameEl = document.createElement("span");
-      nameEl.className = "welcome-recent-name";
-      nameEl.textContent = proj.name;
-      const subEl = document.createElement("span");
-      subEl.className = "welcome-recent-sub";
-      const revStr = proj.previewRev ? `v${proj.previewRev}` : "草稿";
-      const relTime = formatRelativeTime(proj.updatedAt);
-      const sizeHint = proj.diskBytes !== undefined ? formatBytes(proj.diskBytes) : "";
-      subEl.textContent = [engineDisplayName(proj.engineId), revStr, relTime || sizeHint]
-        .filter(Boolean)
-        .join(" · ");
-      btn.title = [proj.name, engineDisplayName(proj.engineId), revStr, sizeHint]
-        .filter(Boolean)
-        .join(" · ");
-      meta.append(nameEl, subEl);
-      btn.appendChild(meta);
-      btn.addEventListener("click", () => {
-        if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
-          closeWelcome();
-          shell.setActiveTab("game");
-          return;
-        }
-        void openProjectByPath(proj.workspaceDir);
-      });
-      dom.welcomeRecentsList.appendChild(btn);
-    }
+    homeRecents.render();
   }
 
   function renderStoragePopoverSection(): void {
@@ -1009,17 +1014,26 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return "Sunlit Cove";
   }
 
+  function selectableTemplatesForEngine(
+    catalog: readonly StudioEngineCatalogItem[],
+    engineId: StudioEngineCatalogItem["engineId"],
+  ): StudioTemplateCatalogItem[] {
+    const base = [...resolveTemplatesForEngine(catalog, engineId)];
+    if (engineId === "three-3d" && !base.some((item) => item.skeletonId === LOCAL_HARBOR_POST_SKELETON_ID)) {
+      base.unshift(HARBOR_POST_PILOT_TEMPLATE);
+    }
+    return base;
+  }
+
   function updateWelcomeTemplateCount(): void {
-    const engines: ReadonlyArray<"phaser-2d" | "three-3d" | "godot-4"> = isGodotVisible()
-      ? ["phaser-2d", "three-3d", "godot-4"]
-      : ["phaser-2d", "three-3d"];
-    const count = engines.reduce((total, id) => total + resolveTemplatesForEngine(projectState.engineCatalog, id).length, 0);
-    dom.btnWelcomeStart.textContent = `浏览全部 ${count} 套可玩模板`;
+    const count = countSelectableTemplates(projectState.engineCatalog, isGodotVisible());
+    const isEn = currentLocale() === "en-US";
+    dom.btnWelcomeStart.textContent = isEn ? `All ${count} ›` : `全部 ${count} 套 ›`;
   }
 
   function renderWelcomeRemixGalleryView(): void {
     const godotVisible = isGodotVisible();
-    const locale = context.settings.getLocale?.() ?? "zh-CN";
+    const locale = currentLocale();
     if (!godotVisible && localState.welcomeRemixFilter === "godot-4") {
       localState.welcomeRemixFilter = "all";
     }
@@ -1038,6 +1052,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       catalog: projectState.engineCatalog,
       godotEnabled: godotVisible,
       filter: localState.welcomeRemixFilter,
+      locale,
     });
     const disabled = projectState.projectSwitching || turnState.isBootstrapping;
     renderWelcomeRemixGallery(dom.welcomeQuickTemplates, cards, {
@@ -1048,6 +1063,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           engineId: card.engineId,
           skeletonId: card.skeletonId,
           name: card.name,
+          ...(card.initialPrompt ? { initialPrompt: card.initialPrompt } : {}),
         });
       },
       onRemix: (card) => {
@@ -1056,10 +1072,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           skeletonId: card.skeletonId,
           name: card.name,
           remixPrompt: card.remixPrompt,
+          ...(card.initialPrompt ? { initialPrompt: card.initialPrompt } : {}),
         });
-      },
-      onBlankStart: () => {
-        void openNewProjectModal(undefined, "blank", true);
       },
     });
   }
@@ -1094,7 +1108,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const isBlank = localState.newProjStarterMode === "blank";
     const modalCard = dom.newProjectModal.querySelector?.<HTMLElement>(".modal-card-new-proj");
     modalCard?.setAttribute("data-modal-starter-mode", localState.newProjStarterMode);
-    const engineTemplates = resolveTemplatesForEngine(catalog, localState.newProjEngineId);
+    const engineTemplates = selectableTemplatesForEngine(catalog, localState.newProjEngineId);
     if (!isBlank && !engineTemplates.some((t) => t.skeletonId === localState.newProjSkeletonId)) {
       localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
     }
@@ -1105,13 +1119,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
     clearElementChildren(dom.newProjEngineGrid);
     dom.newProjEngineGrid.classList.toggle("template-engine-filters", !isBlank);
-    const templates = catalog.flatMap((item) => resolveTemplatesForEngine(catalog, item.engineId));
+    const templates = catalog.flatMap((item) => selectableTemplatesForEngine(catalog, item.engineId));
     if (!isBlank) {
       const filters = [
         { id: "all" as const, label: `全部 (${templates.length})` },
         ...catalog.map((item) => ({
           id: item.engineId,
-          label: `${item.displayName} (${resolveTemplatesForEngine(catalog, item.engineId).length})`,
+          label: `${item.displayName} (${selectableTemplatesForEngine(catalog, item.engineId).length})`,
         })),
       ];
       for (const { id, label } of filters) {
@@ -1185,7 +1199,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const locale = context.settings.getLocale?.() ?? "zh-CN";
       const isEn = locale === "en-US";
       const filter = localState.newProjTemplateFilter;
-      const visibleTemplates = filter === "all" ? templates : resolveTemplatesForEngine(catalog, filter);
+      const visibleTemplates = filter === "all" ? templates : selectableTemplatesForEngine(catalog, filter);
       el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
       for (const tpl of visibleTemplates) {
         const isSelected = localState.newProjSkeletonId === tpl.skeletonId;
@@ -1750,7 +1764,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.preview.clearSelectionUi();
     dom.godotStageBanner.classList.add("hidden");
     dom.blankStageBanner.classList.add("hidden");
-    dom.welcomeOverlay.classList.remove("hidden");
+    if (shell.showHome) {
+      shell.showHome();
+    } else {
+      dom.welcomeOverlay.classList.remove("hidden");
+    }
     welcomeOriginal.refreshRecoveryView();
     renderStoragePopoverSection();
     renderRail();
@@ -1828,7 +1846,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (isHubDetail) lastAppliedHubDetailSeq = seq;
     liveManagedProjectsLoaded = true;
     writeCachedRailProjects(projectState.managedProjects);
-    renderRail();
+    renderRail({ notifyOrdinaryRefresh: requestOptions.coverPurpose !== "home" });
     welcomeOriginal.refreshRecoveryView();
   }
 
@@ -2097,6 +2115,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     initialPrompt?: string,
     initialComposerStyle?: ArtRecipeFamilyId | null,
     original?: { isAiConnectionCurrent: () => boolean; recovered: boolean },
+    initialAttachments?: readonly UserPromptImageAttachment[],
   ): Promise<void> {
     const switchGen = ++projectSwitchGen;
     const isPilot = isLocalPlayablePilotProject(snap);
@@ -2105,9 +2124,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       projectState.snapshot?.projectSessionId === snap.projectSessionId;
     setProjectSnapshot(snap);
     const activationEpoch = welcomeOriginal.getEpoch();
-    if (isPilot) {
-      closeWelcome();
+    if (shell.enterWorkspace) {
+      shell.enterWorkspace({ tab: "game", preserveWelcomePrep: true });
+    } else if (isPilot) {
+      closeWelcome({ preserveWelcomePrep: true });
       shell.setActiveTab("game");
+    }
+    const handoffNavGen = shell.getSurfaceNavGen?.() ?? 0;
+    if (initialAttachments && initialAttachments.length > 0) {
+      context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
     }
     if (initialComposerStyle !== undefined) {
       shell.updateStatusChrome();
@@ -2127,7 +2152,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (original && activationEpoch !== welcomeOriginal.getEpoch()) return;
     context.tuning.syncDraftFromSnapshot();
     context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
-    if (!isPilot) shell.setActiveTab("game");
+    if (!isPilot && !shell.enterWorkspace) shell.setActiveTab("game");
     context.tuning.renderTuningPanel();
     context.assets.renderAssetsPanel();
     context.stream.renderStream();
@@ -2135,7 +2160,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     void refreshStorageUsage();
 
     if (isBlankUninitializedProject(snap)) {
-      closeWelcome();
+      if (!shell.enterWorkspace) closeWelcome({ preserveWelcomePrep: true });
       const firstTurnEpoch = welcomeOriginal.getEpoch();
       turnState.isBootstrapping = false;
       turnState.activeTurnPhase = null;
@@ -2148,8 +2173,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       if (original && initialPrompt) {
         const canStart = () => {
           const latest = projectState.snapshot;
+          const surfaceOk =
+            getSurface() === "workspace" &&
+            (shell.getSurfaceNavGen ? shell.getSurfaceNavGen() === handoffNavGen : true);
           return Boolean(
-            isCurrent() && latest && latest.pointers.previewRev === null &&
+            isCurrent() && surfaceOk && latest && latest.pointers.previewRev === null &&
             latest.pointers.casVersion === snap.pointers.casVersion && !latest.activeTurn &&
             !latest.needsRepair && !latest.busyByOtherProcess && !shell.isSyncPendingSnapshot(latest) &&
             welcomeOriginal.getEpoch() === firstTurnEpoch && !projectState.projectSwitching &&
@@ -2170,7 +2198,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             return;
           }
         }
-        await context.turns.submitWelcomeOriginalFirstTurn(snap, canStart);
+        await context.turns.submitWelcomeOriginalFirstTurn(snap, canStart, {
+          ...(initialAttachments?.length ? { userAttachments: [...initialAttachments] } : {}),
+          onAttemptStarted: (attemptId) => {
+            welcomeOriginal.recordFirstTurnAttemptId(snap.project.projectId, attemptId);
+          },
+        });
         return;
       }
       if (initialPrompt && context.settings.isAiReady() &&
@@ -2206,7 +2239,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
 
     if (snap.project.engineId === "godot-4") {
-      closeWelcome();
+      if (!shell.enterWorkspace) closeWelcome();
       await context.settings.refreshGodotStatus();
       if (!isCurrent()) return;
       turnState.isBootstrapping = false;
@@ -2247,6 +2280,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
     remixPrompt?: string;
+    initialPrompt?: string;
   }): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     cancelWelcomePreparation();
@@ -2262,10 +2296,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       turnState.activeTurnPhase = "准备试玩舞台";
       shell.updateStatusChrome();
 
+      const engineId = opts?.engineId ?? "phaser-2d";
+      const skeletonId = opts?.skeletonId ?? defaultSkeleton(engineId);
+      const pilotInitialPrompt = skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
+        ? (opts?.initialPrompt?.trim() || getHarborPilotInitialPrompt(currentLocale()))
+        : undefined;
       const snap = await desktop.createManagedProject({
         name: opts?.name ?? "Sunlit Cove",
-        engineId: opts?.engineId ?? "phaser-2d",
-        skeletonId: opts?.skeletonId ?? defaultSkeleton(opts?.engineId ?? "phaser-2d"),
+        engineId,
+        skeletonId,
+        ...(pilotInitialPrompt ? { initialPrompt: pilotInitialPrompt } : {}),
         autoBootstrapV1: false,
       });
       projectState.projectSwitching = false;
@@ -2296,14 +2336,24 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
     const engineId = localState.newProjEngineId;
-    const engineTemplates = resolveTemplatesForEngine(projectState.engineCatalog, engineId);
+    const engineTemplates = selectableTemplatesForEngine(availableEngines(), engineId);
     const selectedTemplate = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
     const skeletonId =
       localState.newProjStarterMode === "blank"
         ? "blank"
         : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId);
     const initialPrompt = dom.inpNewProjPrompt.value.trim();
-    const selection = { engineId, skeletonId, ...(initialPrompt && skeletonId === "blank" ? { initialPrompt } : {}) };
+    const createInitialPrompt =
+      skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
+        ? getHarborPilotInitialPrompt(currentLocale())
+        : initialPrompt && skeletonId === "blank"
+          ? initialPrompt
+          : undefined;
+    const selection = {
+      engineId,
+      skeletonId,
+      ...(createInitialPrompt ? { initialPrompt: createInitialPrompt } : {}),
+    };
     if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
       showNewProjectCreateError("请先选择一个空文件夹，或改用默认项目目录。");
       dom.newProjLocDetails.open = true;
@@ -2395,7 +2445,14 @@ ${reason}`, 5400);
       stage.setAbState(null);
       context.tuning.syncDraftFromSnapshot();
       context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
-      if (!opts?.preserveView) shell.setActiveTab("game");
+      if (!opts?.preserveView) {
+        if (shell.enterWorkspace) {
+          shell.enterWorkspace({ tab: "game", preserveWelcomePrep: true });
+        } else {
+          closeWelcome();
+          shell.setActiveTab("game");
+        }
+      }
 
       // Launch chat history, lightweight rail refresh, and storage stats asynchronously in parallel
       // under strict generation + session fencing so first-frame preview mounting is NEVER blocked.
@@ -2530,13 +2587,26 @@ ${reason}`, 5400);
 
   function bindEvents(): void {
     dom.btnWelcomeStart.addEventListener("click", () => void openNewProjectModal(undefined, "template"));
-    dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank", true));
-    dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
     dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
-    const handleWelcomeHeroSubmit = async (opts?: { draft: WelcomeOriginalDraftRecord; reprepare: boolean }) => {
+    bindHomeInspirationChips({
+      container: dom.homeInspoRow,
+      inputEl: dom.inpWelcomeHeroIdea,
+      getLocale: currentLocale,
+      onBeforeFill: () => cancelWelcomePreparation("input"),
+    });
+    context.turns.setOnHomeAttachmentsChanged?.(() => cancelWelcomePreparation("attachments"));
+    const handleWelcomeHeroSubmit = async (opts?: {
+      draft: WelcomeOriginalDraftRecord;
+      reprepare: boolean;
+      attachments?: UserPromptImageAttachment[];
+    }) => {
       if (pendingWelcomeRequest || welcomeOriginal.isBusy() || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
-      const welcomeIsActive = () => !dom.welcomeOverlay.classList.contains("hidden") &&
-        !dom.appWindow.classList.contains("mode-community") &&
+      if (!opts && context.turns.isReadingDraftAttachments?.("home")) {
+        shell.showToast("正在读取参考图，请稍候再试。", 2400);
+        return;
+      }
+      const welcomeIsActive = () =>
+        getSurface() === "home" &&
         !dom.projectsHubModal.classList.contains("open") &&
         !dom.newProjectModal.classList.contains("open") &&
         !dom.aiSettingsModal?.classList.contains("open");
@@ -2551,6 +2621,9 @@ ${reason}`, 5400);
       const style = opts ? opts.draft.style : observedStyle;
       const idea = applyArtRecipePreferenceToPrompt(rawIdea, style);
       const route = resolvePromptStart(rawIdea);
+      const homeAttachments = opts
+        ? [...(opts.attachments ?? [])]
+        : [...(context.turns.getDraftAttachments?.("home") ?? [])];
       const latestDraft = opts?.draft ?? welcomeOriginal.getDraft();
       const draft = latestDraft?.rawPrompt === rawIdea && latestDraft.style === style ? latestDraft : null;
       const diskDraft = draft && hasWelcomeOriginalDiskTarget(draft) ? draft : null;
@@ -2588,6 +2661,8 @@ ${reason}`, 5400);
       let localPlayable: FastFirstPlayablePlanResponse["localPlayable"];
       let saved: StudioProjectSnapshot | undefined;
       let handedOff = false;
+      let persistedAttachmentKey: string | undefined = draft?.attachmentDraftKey;
+      let newlyWrittenAttachmentKey: string | undefined;
       const failure = { stage: "preparing" as "preparing" | "creating" };
 
       async function saveProject(target?: PreparedTarget, verifyOnly = false): Promise<StudioProjectSnapshot> {
@@ -2607,6 +2682,8 @@ ${reason}`, 5400);
               rawPrompt: rawIdea,
               style,
               ...(expectedWorkspaceDir ? { expectedWorkspaceDir } : {}),
+              ...(persistedAttachmentKey ? { attachmentDraftKey: persistedAttachmentKey } : {}),
+              ...(homeAttachments.length > 0 ? { attachmentCount: homeAttachments.length } : {}),
             } } : {}),
           });
         }
@@ -2672,8 +2749,37 @@ ${reason}`, 5400);
         }
 
         if (!localPlayable && tracksOriginal) {
+          // Persist reference image payloads under an immutable key BEFORE updating text record or calling enhancePrompt.
+          if (homeAttachments.length > 0 && !persistedAttachmentKey && (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
+            const freshKey = createWelcomeAttachmentDraftKey();
+            const stored = await saveWelcomeDraftAttachments(freshKey, homeAttachments);
+            if (!canContinue()) {
+              if (stored.ok) void deleteWelcomeDraftAttachments(freshKey);
+              return;
+            }
+            if (!stored.ok) {
+              welcomeOriginal.markFailed(epoch, {
+                stage: "preparing",
+                message: stored.reason,
+                isOriginal: false,
+              });
+              return;
+            }
+            persistedAttachmentKey = freshKey;
+            newlyWrittenAttachmentKey = freshKey;
+          }
           if (!draft && (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
-            welcomeOriginal.rememberSubmittedIdea({ rawPrompt: rawIdea, decoratedPrompt: idea, style });
+            welcomeOriginal.rememberSubmittedIdea({
+              rawPrompt: rawIdea,
+              decoratedPrompt: idea,
+              style,
+              ...(persistedAttachmentKey ? { attachmentDraftKey: persistedAttachmentKey } : {}),
+              ...(homeAttachments.length > 0 ? { attachmentCount: homeAttachments.length } : {}),
+            });
+            if (newlyWrittenAttachmentKey) {
+              void pruneWelcomeDraftAttachments(newlyWrittenAttachmentKey);
+              newlyWrittenAttachmentKey = undefined;
+            }
           }
           if (getPendingAiSettingsWrite(settingsState)) await waitForAiSettingsWrites(settingsState);
           if (!canContinue()) return;
@@ -2734,6 +2840,8 @@ ${reason}`, 5400);
                 style,
                 aiFingerprint,
                 ...(hostSignature ? { hostSignature } : {}),
+                ...(persistedAttachmentKey ? { attachmentDraftKey: persistedAttachmentKey } : {}),
+                ...(homeAttachments.length > 0 ? { attachmentCount: homeAttachments.length } : {}),
                 ...(recoveryTarget ? { recoveryTarget } : {}),
               });
               const preparation = await desktop.enhancePrompt!({ prompt: idea, scope: "prepare-original", requestId });
@@ -2760,6 +2868,8 @@ ${reason}`, 5400);
               welcomeOriginal.markPrepared(epoch, {
                 ...prepared, rawPrompt: rawIdea, style, aiFingerprint,
                 ...(expectedWorkspaceDir ? { expectedWorkspaceDir } : {}),
+                ...(persistedAttachmentKey ? { attachmentDraftKey: persistedAttachmentKey } : {}),
+                ...(homeAttachments.length > 0 ? { attachmentCount: homeAttachments.length } : {}),
               });
             }
           }
@@ -2789,23 +2899,39 @@ ${reason}`, 5400);
             previewRev: saved.pointers.previewRev,
           });
         }
-        if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = "";
+        if (dom.inpWelcomeHeroIdea) {
+          dom.inpWelcomeHeroIdea.value = "";
+          autoResizeWelcomeHeroInput();
+        }
         shell.clearWelcomePromptStyle?.();
+        context.turns.clearDraftAttachments?.("home");
         context.turns.clearPromptQueueAndRetry("project_switch");
         context.exporter.closeExportFactoryModal();
         context.exporter.closeCloudPublishModal();
         context.preview.closeClipStudioModal();
         context.skills.resetProjectSkillContext();
         if (prepared) {
-          await activateNewProjectSnapshot(saved, saved.pointers.previewRev === null ? saved.constraints?.creatorRequest : undefined, null, {
-            isAiConnectionCurrent,
-            recovered: Boolean(diskDraft),
-          });
+          await activateNewProjectSnapshot(
+            saved,
+            saved.pointers.previewRev === null ? saved.constraints?.creatorRequest : undefined,
+            null,
+            {
+              isAiConnectionCurrent,
+              recovered: Boolean(diskDraft),
+            },
+            homeAttachments,
+          );
         } else if (localPlayable) {
-          await activateNewProjectSnapshot(saved);
+          await activateNewProjectSnapshot(saved, undefined, undefined, undefined, homeAttachments);
         } else {
           const willKeepDraft = saved.project.skeletonId !== "blank" || !context.settings.isAiReady();
-          await activateNewProjectSnapshot(saved, willKeepDraft ? rawIdea : idea, willKeepDraft ? style : undefined);
+          await activateNewProjectSnapshot(
+            saved,
+            willKeepDraft ? rawIdea : idea,
+            willKeepDraft ? style : undefined,
+            undefined,
+            homeAttachments,
+          );
           if (willKeepDraft && projectState.snapshot?.projectSessionId === saved.projectSessionId &&
               !projectState.projectSwitching && dom.composerInput.value === rawIdea) {
             context.turns.setComposerPromptText?.(rawIdea, true);
@@ -2831,6 +2957,10 @@ ${reason}`, 5400);
           }
         }
       } finally {
+        if (newlyWrittenAttachmentKey) {
+          void deleteWelcomeDraftAttachments(newlyWrittenAttachmentKey);
+          newlyWrittenAttachmentKey = undefined;
+        }
         if (pendingWelcomeRequest === token) {
           pendingWelcomeRequest = null;
           welcomeAiFingerprintInUse = undefined;
@@ -2842,10 +2972,11 @@ ${reason}`, 5400);
     };
     welcomeSubmitHandler = handleWelcomeHeroSubmit;
     dom.inpWelcomeHeroIdea?.addEventListener("input", () => {
+      autoResizeWelcomeHeroInput();
       if (!restoringWelcomeDraft) cancelWelcomePreparation("input");
       syncWelcomeHeroIdeaPlaceholder();
     });
-    for (const button of [dom.btnWelcomeAiPill, dom.btnWelcomeAi, dom.btnRailAiSettings, dom.btnComposerAi, dom.btnSwitcherOpenSettings]) {
+    for (const button of [dom.btnRailAiSettings, dom.btnComposerAi, dom.btnSwitcherOpenSettings]) {
       button?.addEventListener("click", () => cancelWelcomePreparation("ai_config"));
     }
     dom.welcomeOverlay?.addEventListener("click", (e) => {
@@ -2869,6 +3000,9 @@ ${reason}`, 5400);
     dom.selStudioLocale?.addEventListener?.("change", () => {
       welcomeOriginal.render();
       syncWelcomeHeroIdeaPlaceholder();
+      updateWelcomeTemplateCount();
+      renderWelcomeRemixGalleryView();
+      renderWelcomeRecents();
     });
     let welcomeImeComposing = false;
     let welcomeImeEnter = false;
@@ -2884,7 +3018,18 @@ ${reason}`, 5400);
         keyCode: e.keyCode,
         imeComposingState: welcomeImeComposing,
       });
-      if (welcomeImeEnter && !e.isComposing && !welcomeImeComposing) e.preventDefault();
+      if (welcomeImeEnter) {
+        if (!e.isComposing && !welcomeImeComposing) e.preventDefault();
+        return;
+      }
+      // Shift+Enter inserts a newline inside the Home textarea; plain Enter submits once via requestSubmit.
+      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      if (typeof dom.welcomeHeroForm?.requestSubmit === "function") {
+        dom.welcomeHeroForm.requestSubmit();
+      } else {
+        dom.welcomeHeroForm?.dispatchEvent(new Event("submit", { cancelable: true }));
+      }
     });
     dom.inpWelcomeHeroIdea?.addEventListener("keyup", (e) => {
       if (e.key === "Enter") welcomeImeEnter = false;
@@ -2920,34 +3065,22 @@ ${reason}`, 5400);
       });
     }
     const showWelcomeHome = () => {
-      cancelWelcomePreparation("leave");
       closeProjectsHub();
       closeNewProjectModal();
-      context.preview.setStageMoreOpen(false);
-      if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
-      shell.setActiveTab("game");
-      dom.welcomeOverlay.classList.remove("hidden");
-      suspendWorkspaceStageMount();
-      dom.welcomeOverlay.scrollTop = 0;
-      renderWelcomeRemixGalleryView();
-      welcomeOriginal.refreshRecoveryView();
-      syncWelcomeHeroIdeaPlaceholder();
-      if (!context.settings.isAiReady()) {
-        void context.settings.refreshOnboardingCapabilities?.().catch(() => {});
+      if (shell.showHome) {
+        shell.showHome({ focus: true });
+      } else {
+        cancelWelcomePreparation("leave");
+        context.preview.setStageMoreOpen(false);
+        if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
+        shell.setActiveTab("game");
+        dom.welcomeOverlay.classList.remove("hidden");
+        suspendWorkspaceStageMount();
+        enterHomeSurface();
       }
-      void refreshManagedProjects({ mode: "rail" });
-      shell.updateStatusChrome();
     };
     dom.btnRailHome.addEventListener("click", () => showWelcomeHome());
     dom.btnHubHome.addEventListener("click", () => showWelcomeHome());
-    dom.btnWelcomeResume.addEventListener("click", () => {
-      if (projectState.snapshot) {
-        closeWelcome();
-        shell.setActiveTab("game");
-      }
-    });
-    dom.btnRailHub.addEventListener("click", () => openProjectsHub());
-    dom.btnRailNew.addEventListener("click", () => void openNewProjectModal());
     const openPickerFlow = async () => {
       cancelWelcomePreparation();
       const picked = await desktop.pickProjectDirectory();
@@ -2957,7 +3090,6 @@ ${reason}`, 5400);
       }
     };
     dom.btnWelcomeOpen.addEventListener("click", () => void openPickerFlow());
-    dom.btnRailOpen.addEventListener("click", () => void openPickerFlow());
     dom.btnOpenProjectTop.addEventListener("click", () => openProjectsHub());
     // Projects Hub events
     dom.btnCloseHubModal.addEventListener("click", () => closeProjectsHub());
@@ -3104,10 +3236,26 @@ ${reason}`, 5400);
     welcomeOriginal.refreshRecoveryView();
   }
 
+  function enterHomeSurface(): void {
+    dom.welcomeOverlay.scrollTop = 0;
+    renderWelcomeRemixGalleryView();
+    welcomeOriginal.refreshRecoveryView();
+    syncWelcomeHeroIdeaPlaceholder();
+    homeRecents.onSurfaceChange("home");
+    if (!context.settings.isAiReady()) {
+      void context.settings.refreshOnboardingCapabilities?.().catch(() => {});
+    }
+    void refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 0 });
+    shell.updateStatusChrome();
+  }
+
   return {
     bindEvents,
     cancelWelcomePreparation,
     closeWelcome,
+    enterHomeSurface,
+    onHomeSurfaceChange: (surface: WorkbenchSurface) => homeRecents.onSurfaceChange(surface),
+    invalidateHomeCover: (workspaceDir: string, projectId?: string) => homeRecents.invalidateProjectCover(workspaceDir, projectId),
     closeNewProjectModal,
     handleNewProjectEnhance,
     handleNewProjectEnhanceDelta,
@@ -3119,7 +3267,10 @@ ${reason}`, 5400);
       welcomeOriginal.refreshRecoveryView();
       syncWelcomeHeroIdeaPlaceholder();
     },
-    disposeWelcomeOriginal: () => welcomeOriginal.dispose(),
+    disposeWelcomeOriginal: () => {
+      homeRecents.dispose();
+      welcomeOriginal.dispose();
+    },
     closeProjectsHub,
     hydrateRailFromCache,
     openNewProjectModal,
@@ -3133,7 +3284,7 @@ ${reason}`, 5400);
     renderBlankStageBanner,
     renderProjectsHubGrid,
     renderRail,
-    hideRailHoverCard: railHoverCard.hide,
+    hideRailHoverCard: () => {},
     runBackgroundV1Bootstrap,
     ensureLocalPilotReady,
     isLocalPlayablePilot: isLocalPlayablePilotProject,

@@ -877,8 +877,8 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
   it("renders creator-visible 1-click Stage LAN QR button, reuses active session, preserves desktop stage, and syncs multi-NIC QR + Copy Link", async () => {
     const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({ lanMode: "single", uiMode: "creator" });
 
-    // #btn-lan-preview MUST be directly visible in Creator Mode Stage toolbar (NOT buried in #stage-more-popover!)
-    const lanBtn = p.locator("#stage-floating-hud #btn-lan-preview");
+    // #btn-lan-preview MUST be directly visible in Creator Mode Workspace titlebar (NOT buried in #stage-more-popover!)
+    const lanBtn = p.locator("#tb-ws-right #btn-lan-preview");
     await lanBtn.waitFor({ state: "visible" });
     expect(await lanBtn.isDisabled()).toBe(false);
 
@@ -1345,7 +1345,7 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
           observer.observe(card, { attributes: true, attributeFilter: ["class"] });
         });
 
-        const open = p.locator("#stage-floating-hud #btn-lan-preview");
+        const open = p.locator("#tb-ws-right #btn-lan-preview");
         const close = p.locator("#btn-lan-close-keep");
         const stop = p.locator("#btn-lan-stop");
         const qr = p.locator("#lan-qr-card");
@@ -1406,7 +1406,7 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
       needsFullShipCheck: false,
     });
 
-    const lanBtn = p.locator("#stage-floating-hud #btn-lan-preview");
+    const lanBtn = p.locator("#tb-ws-right #btn-lan-preview");
     await lanBtn.waitFor({ state: "visible" });
     const iframeSrcBefore = await p.locator("#stage-frame").getAttribute("src");
     await p.locator("#stage-frame").evaluate((el: HTMLIFrameElement) => {
@@ -1541,7 +1541,7 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
         needsFullShipCheck: true,
       });
 
-      await p.locator("#stage-floating-hud #btn-lan-preview").click();
+      await p.locator("#tb-ws-right #btn-lan-preview").click();
       await p.locator("#lan-qr-card").waitFor({ state: "visible" });
       await p.locator("#btn-lan-create-public-link").click();
       await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
@@ -1599,7 +1599,7 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
         existingPublicRelease: true,
       });
 
-      await p.locator("#stage-floating-hud #btn-lan-preview").click();
+      await p.locator("#tb-ws-right #btn-lan-preview").click();
       await p.locator("#lan-qr-card").waitFor({ state: "visible" });
       await p.locator("#btn-lan-create-public-link").click();
       await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });

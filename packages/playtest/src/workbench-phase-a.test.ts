@@ -249,7 +249,20 @@ async function openWorkbench(opts: {
         listConfiguredProviders: async () => opts.imageReady ? ["openai"] : [],
         getByokPresets: async () => [],
         listEngineCatalog: async () => [],
-        listManagedProjects: async () => [],
+        listManagedProjects: async () => qa.hasProject ? [{
+          projectId: "fixture-project",
+          name: "Fixture",
+          engineId: qa.engine,
+          skeletonId: "sunlit-cove",
+          workspaceDir: "/fixture",
+          updatedAt: now(),
+          previewRev: qa.revision,
+          revisionCount: qa.revision,
+          diskBytes: 0,
+          isExternal: false,
+          missing: false,
+          coverDataUrl: null,
+        }] : [],
         getProjectStorageStats: async () => null,
         probeCodexStatus: async () => cliStatus(opts.readyCli === "codex"),
         probeClaudeCodeStatus: async () => cliStatus(opts.readyCli === "claude"),
@@ -589,26 +602,38 @@ it("keeps 3D controls available only on 3D-capable projects or when a GLB is pre
   }
 });
 
-it("keeps the welcome card top visible at 960×620 and centers it at taller sizes", async () => {
+it("keeps the Plan A Home lobby top visible at 960×620 and centered with 4 columns at taller sizes", async () => {
   await openWorkbench({ hasProject: false, width: 960, height: 620 });
   const measure = () => page.locator("#welcome-overlay").evaluate((overlay) => {
     overlay.scrollTop = 0;
     const port = overlay.getBoundingClientRect();
-    const card = overlay.querySelector(".welcome-card")!.getBoundingClientRect();
-    const padding = Number.parseFloat(getComputedStyle(overlay).paddingTop);
+    const lobby = overlay.querySelector(".pm-lobby")!.getBoundingClientRect();
+    const hero = overlay.querySelector(".pm-hero")!.getBoundingClientRect();
+    const grid = overlay.querySelector("#welcome-quick-templates")!;
+    const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length;
     return {
-      padding, gapAbove: card.top - port.top, gapBelow: port.bottom - card.bottom,
-      scrollHeight: overlay.scrollHeight, clientHeight: overlay.clientHeight, scrollTop: overlay.scrollTop,
+      surface: document.getElementById("appWindow")?.getAttribute("data-surface"),
+      heroTopGap: hero.top - port.top,
+      lobbyLeftGap: lobby.left - port.left,
+      lobbyRightGap: port.right - lobby.right,
+      lobbyWidth: lobby.width,
+      overflowX: overlay.scrollWidth - overlay.clientWidth,
+      scrollTop: overlay.scrollTop,
+      cols,
     };
   });
   const short = await measure();
-  expect(short.scrollHeight).toBeGreaterThanOrEqual(short.clientHeight);
+  expect(short.surface).toBe("home");
   expect(short.scrollTop).toBe(0);
-  expect(short.gapAbove).toBeGreaterThanOrEqual(short.padding - 1);
+  expect(short.heroTopGap).toBeGreaterThanOrEqual(0);
+  expect(short.overflowX).toBeLessThanOrEqual(1);
+  expect(short.cols).toBe(2);
   await page.setViewportSize({ width: 1440, height: 1100 });
   const tall = await measure();
-  expect(tall.gapAbove).toBeGreaterThan(tall.padding);
-  expect(tall.gapAbove).toBeCloseTo(tall.gapBelow, 0);
+  expect(tall.cols).toBe(4);
+  expect(tall.lobbyWidth).toBeLessThanOrEqual(1060);
+  expect(Math.abs(tall.lobbyLeftGap - tall.lobbyRightGap)).toBeLessThanOrEqual(2);
+  expect(tall.overflowX).toBeLessThanOrEqual(1);
 });
 
 it("exports the same revision in all four formats on each A/B side", async () => {
@@ -687,16 +712,17 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await openWorkbench({ uiMode: "developer" });
     const more = page.locator("#btn-stage-more");
     const popover = page.locator("#stage-more-popover");
-    const secondary = ["more-annotate", "lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
+    const secondary = ["btn-more-annotate", "btn-capture-cover", "btn-record-clip", "btn-console-toggle", "btn-diagnostics-toggle", "btn-rail-ai-settings"];
     const visibleDevToolbar = page.locator(".stage-icons > button:visible");
     const visibleStageHud = page.locator("#stage-floating-hud .stage-hud-actions > button:visible");
     expect(await visibleDevToolbar.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
-      "btn-stage-title", "btn-ab-toggle",
+      "btn-stage-title", "btn-ab-toggle", "bridgeIcon",
     ]);
     expect(await visibleStageHud.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
       "btn-stage-point-edit", "btn-stage-restart", "btn-aspect-toggle", "btn-stage-fullscreen", "btn-stage-more",
     ]);
     expect(await page.locator("#btn-pick-mode").isVisible()).toBe(true);
+    expect(await page.locator("#btn-lan-preview").isVisible()).toBe(true);
     expect(await popover.isVisible()).toBe(false);
     await gameFrame().evaluate(() => {
       parent.postMessage({ type: "pm:preview:console", level: "error", message: "Game fixture error" }, "*");
@@ -708,15 +734,19 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await more.click();
     expect(await more.getAttribute("aria-expanded")).toBe("true");
     expect(await popover.locator("button").evaluateAll((buttons) => buttons.map((button) => button.id)))
-      .toEqual(secondary.map((id) => "btn-" + id));
+      .toEqual(secondary);
     // Flush Chromium's cross-origin iframe hit-test regions after showing the overlay.
     await page.screenshot();
     await page.locator("#btn-console-toggle").click();
     expect(await popover.isVisible()).toBe(false);
     await expect.poll(() => page.locator("#stage-console-drawer").textContent()).toContain("Game fixture error");
 
+    await more.click();
+    await page.locator("#btn-rail-ai-settings").click();
+    await page.locator('[data-settings-tab="diagnostics"]').click();
     await page.locator("#btn-theme-toggle").click();
     await expect.poll(() => page.locator("#appWindow").getAttribute("data-theme")).toBe("light");
+    await page.locator("#btn-close-ai-modal").click();
     await more.click();
     expect(await popover.isVisible()).toBe(true);
     await page.keyboard.press("Escape");
@@ -724,22 +754,25 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     expect(await more.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("opens the full template gallery from the primary play-first action", async () => {
+  it("opens the full template gallery from Plan A Home with a single primary CTA and filters cleanly", async () => {
     await openWorkbench({ hasProject: false, godotEnabled: true });
-    expect(await page.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(3);
-    expect(await page.locator("#btn-welcome-start").getAttribute("class")).toBe("primary-btn");
-    expect(await page.locator("#btn-welcome-new").getAttribute("class")).toBe("outline-btn");
+    expect(await page.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(4);
+    expect(await page.locator("#btn-welcome-hero-create").isVisible()).toBe(true);
+    expect(await page.locator("#btn-welcome-new").count()).toBe(0);
+    expect(await page.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(0);
+    expect(await page.locator("#btn-welcome-start").getAttribute("class")).toContain("pm-more-link");
     await page.locator("#btn-welcome-start").click();
     const modal = page.locator("#new-project-modal");
     const cards = modal.locator("[data-skeleton-id]");
-    const totalTemplates = CANONICAL_TEMPLATE_CATALOG.length;
+    const totalTemplates = CANONICAL_TEMPLATE_CATALOG.length + 1;
     const phaserCount = CANONICAL_TEMPLATE_CATALOG.filter((t) => t.engineId === "phaser-2d").length;
-    const threeCount = CANONICAL_TEMPLATE_CATALOG.filter((t) => t.engineId === "three-3d").length;
+    const threeCount = CANONICAL_TEMPLATE_CATALOG.filter((t) => t.engineId === "three-3d").length + 1;
     await expect.poll(() => cards.count()).toBe(totalTemplates);
     expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe(`全部 (${totalTemplates})`);
     expect(await modal.locator('[data-template-engine="all"]').getAttribute("aria-pressed")).toBe("true");
     expect(await cards.locator("text=Phaser 2D").count()).toBe(phaserCount);
     expect(await cards.locator("text=Three.js 3D").count()).toBe(threeCount);
+    expect(await modal.locator('[data-skeleton-id="harbor-post-pilot"]').count()).toBe(1);
     expect(await modal.locator('[data-skeleton-id="lantern-hopper"]').textContent()).toContain("本机 Godot 4.3+");
     expect(await modal.locator('[data-skeleton-id="forward-plus-3d"]').textContent()).toContain("本机 Godot 4.7+");
     expect(await modal.locator('[data-starter-mode="blank"]').textContent()).not.toContain("推荐");
@@ -911,15 +944,17 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
 
   it("returns to Welcome home and game title screen in one click and surfaces inline adopt errors", async () => {
     await openWorkbench({ assets: true, imageReady: true, uiMode: "developer" });
-    // 1. One-click return to Press Make Welcome home screen & resume current project
+    // 1. One-click return to Press Make Home lobby & resume same session via recent project card
     await page.locator("#btn-rail-home").click();
+    await expect.poll(() => page.locator("#appWindow").getAttribute("data-surface")).toBe("home");
     await expect.poll(() => page.locator("#welcome-overlay").isVisible()).toBe(true);
+    expect(await page.locator("#btn-welcome-resume").count()).toBe(0);
     // Flush the game iframe's OOPIF hit-test surface after covering it with the welcome overlay.
     await page.screenshot();
-    const resumeBtn = page.locator("#btn-welcome-resume");
-    expect(await resumeBtn.isVisible()).toBe(true);
-    expect(await resumeBtn.textContent()).toContain("返回当前项目");
-    await resumeBtn.click();
+    const recentCard = page.locator('#welcome-recents-list .pm-recent-card[data-project-id="fixture-project"]');
+    await recentCard.waitFor({ state: "visible" });
+    await recentCard.click();
+    await expect.poll(() => page.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
     await expect.poll(() => page.locator("#welcome-overlay").isVisible()).toBe(false);
 
     // 2. One-click return to the game's own start/title screen via #btn-stage-title
@@ -1122,12 +1157,19 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     expect(await page.locator("#btn-composer-attach").isVisible()).toBe(true);
     expect(await page.locator("#btn-export-zip").textContent()).toContain("发布");
 
-    await page.locator("#btn-ui-mode-toggle").click();
+    await page.locator("#btn-stage-more").click();
+    await page.locator("#btn-rail-ai-settings").click();
+    await page.locator('[data-settings-tab="studio"]').click();
+    await page.locator("#studio-dev-mode-switch").click();
+    await page.locator("#btn-close-ai-modal").click();
     expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("developer");
     expect(await page.locator('[data-tab="code"]').isVisible()).toBe(true);
     expect(await page.locator("#btn-composer-skills").isVisible()).toBe(true);
     await page.locator('[data-tab="code"]').click();
-    await page.locator("#btn-ui-mode-toggle").click();
+    await page.keyboard.press("ControlOrMeta+,");
+    await page.locator('[data-settings-tab="studio"]').click();
+    await page.locator("#studio-dev-mode-switch").click();
+    await page.locator("#btn-close-ai-modal").click();
     expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("creator");
     expect(await page.locator('[data-tab="game"]').getAttribute("class")).toContain("active");
   });

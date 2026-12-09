@@ -100,6 +100,8 @@ export interface PopoverRectLike {
 export interface UpwardPopoverPosition {
   left: number;
   bottom: number;
+  top?: number;
+  placement?: "up" | "down";
   maxHeight: number;
 }
 
@@ -117,10 +119,22 @@ export function computeModelSwitcherPosition(
   const maxLeft = Math.max(margin, viewportWidth - effectiveWidth - margin);
   const left = Math.round(Math.min(Math.max(anchorRect.left, margin), maxLeft));
   const anchorTop = Math.max(margin, Math.min(anchorRect.top - gap, viewportHeight - margin));
-  const availableAbove = anchorTop - margin;
+  const availableAbove = Math.max(0, anchorTop - margin);
+  const anchorBottom = Math.max(margin, Math.min(anchorRect.bottom + gap, viewportHeight - margin));
+  const availableBelow = Math.max(0, viewportHeight - anchorBottom - margin);
+  const preferDown = availableAbove < 240 && availableBelow > availableAbove;
+  if (preferDown) {
+    return {
+      left,
+      top: Math.round(anchorBottom),
+      bottom: Math.round(viewportHeight - anchorTop),
+      placement: "down",
+      maxHeight: Math.min(maxPanelHeight, availableBelow),
+    };
+  }
   const bottom = Math.round(viewportHeight - anchorTop);
   const maxHeight = Math.min(maxPanelHeight, availableAbove);
-  return { left, bottom, maxHeight };
+  return { left, bottom, placement: "up", maxHeight };
 }
 
 function readDocumentLocale(): WorkbenchLocale {
@@ -392,15 +406,32 @@ export function createCompactModelSwitcherController(
     if (!dom.modelSwitcherPopover.style) return;
     dom.modelSwitcherPopover.style.left = `${pos.left}px`;
     dom.modelSwitcherPopover.style.right = "auto";
-    dom.modelSwitcherPopover.style.bottom = `${pos.bottom}px`;
-    dom.modelSwitcherPopover.style.top = "auto";
+    if (pos.placement === "down" && pos.top !== undefined) {
+      dom.modelSwitcherPopover.style.top = `${pos.top}px`;
+      dom.modelSwitcherPopover.style.bottom = "auto";
+    } else {
+      dom.modelSwitcherPopover.style.bottom = `${pos.bottom}px`;
+      dom.modelSwitcherPopover.style.top = "auto";
+    }
     dom.modelSwitcherPopover.style.maxHeight = `${pos.maxHeight}px`;
   }
 
   function handleWindowResize(): void {
-    if (localState.modelSwitcherOpen) {
-      positionPopover();
+    if (!localState.modelSwitcherOpen) return;
+    if (typeof window !== "undefined" && typeof dom.btnComposerAi?.getBoundingClientRect === "function") {
+      const rect = dom.btnComposerAi.getBoundingClientRect();
+      const hiddenOrOffscreen =
+        (rect.width === 0 && rect.height === 0) ||
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth;
+      if (hiddenOrOffscreen) {
+        closeModelSwitcher({ restoreFocus: false });
+        return;
+      }
     }
+    positionPopover();
   }
 
   function closeModelSwitcher(opts?: { restoreFocus?: boolean }): void {
@@ -416,9 +447,15 @@ export function createCompactModelSwitcherController(
     dom.btnComposerAi?.setAttribute?.("aria-expanded", "false");
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", handleWindowResize);
+      window.removeEventListener("scroll", handleWindowResize, true);
     }
     if (opts?.restoreFocus && focusedInside) {
-      dom.btnComposerAi?.focus?.({ preventScroll: true });
+      const isTriggerVisible =
+        typeof dom.btnComposerAi?.closest !== "function" ||
+        !dom.btnComposerAi.closest("[hidden], [inert]");
+      if (isTriggerVisible) {
+        dom.btnComposerAi?.focus?.({ preventScroll: true });
+      }
     }
   }
 
@@ -607,6 +644,7 @@ export function createCompactModelSwitcherController(
     dom.inpSwitcherSearch?.focus?.({ preventScroll: true });
     if (typeof window !== "undefined") {
       window.addEventListener("resize", handleWindowResize);
+      window.addEventListener("scroll", handleWindowResize, true);
     }
 
     refreshLocalModelSources(false);

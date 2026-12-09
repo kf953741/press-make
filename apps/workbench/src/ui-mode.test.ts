@@ -315,8 +315,13 @@ describe("workbench HTML partials assembly & declarative Creator Mode attributes
     const html = assembleHtmlEntry();
 
     expect(html).not.toMatch(/<!--\s*@include\b/);
-    expect(html).toContain('id="btn-ui-mode-toggle"');
-    expect(html).toContain(">创作模式<");
+    expect(html).toContain('data-surface="home"');
+    expect(html).toContain('id="chk-studio-dev-mode"');
+    expect(html).toContain('id="btn-welcome-open"');
+    expect(html).not.toContain('id="btn-ui-mode-toggle"');
+    expect(html).not.toContain('id="btn-studio-ui-mode-toggle"');
+    expect(html).not.toContain('id="rail-projects"');
+    expect(html).not.toContain('id="btn-welcome-ai-pill"');
 
     // Verify every required dev-only control carries data-dev-only="true"
     const devOnlyIds = [
@@ -335,7 +340,6 @@ describe("workbench HTML partials assembly & declarative Creator Mode attributes
       "btn-console-toggle",
       "btn-diagnostics-toggle",
       "bridgeIcon",
-      "btn-rail-open",
     ];
     for (const id of devOnlyIds) {
       const tagRe = new RegExp(`<[^>]*\\bid="${id}"[^>]*>`);

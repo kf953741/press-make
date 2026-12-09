@@ -22,6 +22,8 @@ import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
 import { applyStarterPrompt, resolveStarterPromptRecipes } from "./template-catalog.js";
 import { buildFailureDiagnosisRepairPayload, buildFriendlyDiagnosisItems, humanizeDiagnosisItemZh } from "./turn-diagnosis.js";
+import { loadWelcomeDraftAttachments } from "./composer-attachments.js";
+import { readWelcomeOriginalDraft } from "./welcome-original.js";
 import type { RevisionEvidenceResponse, StudioProjectSnapshot } from "./types.js";
 
 type StreamViewContext = Pick<WorkbenchAppContext,
@@ -1546,6 +1548,42 @@ export function createStreamView(context: StreamViewContext) {
       promptBox.textContent = interrupted.prompt;
       card.appendChild(promptBox);
 
+      const matchedOriginalDraft = (() => {
+        if (snap.pointers.previewRev !== null) return null;
+        const stored = readWelcomeOriginalDraft();
+        if (
+          !stored ||
+          !stored.attachmentDraftKey ||
+          stored.projectId !== snap.project.projectId ||
+          !stored.attemptId ||
+          stored.attemptId !== interrupted.attemptId
+        ) {
+          return null;
+        }
+        return stored;
+      })();
+
+      if (matchedOriginalDraft?.attachmentCount) {
+        const attHint = document.createElement("div");
+        attHint.className = "interrupted-turn-meta";
+        attHint.textContent = `包含 ${matchedOriginalDraft.attachmentCount} 张参考图（点击重试或填入后恢复）`;
+        card.appendChild(attHint);
+      }
+
+      const resolveInterruptedAttachments = async (): Promise<
+        { ok: true; attachments?: UserPromptImageAttachment[] } | { ok: false }
+      > => {
+        if (!matchedOriginalDraft?.attachmentDraftKey) return { ok: true };
+        const loaded = await loadWelcomeDraftAttachments(matchedOriginalDraft.attachmentDraftKey, {
+          ...(matchedOriginalDraft.attachmentCount ? { expectedCount: matchedOriginalDraft.attachmentCount } : {}),
+        });
+        if (loaded.ok) {
+          return { ok: true, attachments: loaded.attachments };
+        }
+        shell.showToast("上次首轮附带的参考图暂存不可读或已失效，已保留原提示词，可填入输入框后重新添加参考图。", 4800);
+        return { ok: false };
+      };
+
       const actions = document.createElement("div");
       actions.className = "card-quick-actions";
       const canResumeDraft = Boolean(
@@ -1565,18 +1603,23 @@ export function createStreamView(context: StreamViewContext) {
         resumeBtn.textContent = "继续上次进度";
         resumeBtn.disabled = shell.isAnyWriteRunning();
         resumeBtn.addEventListener("click", () => {
-          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-          localState.restoredInterruptedTurn = null;
-          renderStream();
-          void context.turns.runAiAgentTurn(interrupted.prompt, {
-            resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
-            resumeCandidateBaseline: {
-              attemptId: interrupted.attemptId,
-              baseRevision: interrupted.baseRevision,
-              baseCasVersion: interrupted.baseCasVersion!,
-              baseSourceRev: interrupted.baseSourceRev!,
-            },
-          });
+          void (async () => {
+            const attRes = await resolveInterruptedAttachments();
+            if (!attRes.ok || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+            localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+            localState.restoredInterruptedTurn = null;
+            renderStream();
+            void context.turns.runAiAgentTurn(interrupted.prompt, {
+              ...(attRes.attachments?.length ? { userAttachments: attRes.attachments } : {}),
+              resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
+              resumeCandidateBaseline: {
+                attemptId: interrupted.attemptId,
+                baseRevision: interrupted.baseRevision,
+                baseCasVersion: interrupted.baseCasVersion!,
+                baseSourceRev: interrupted.baseSourceRev!,
+              },
+            });
+          })();
         });
         actions.appendChild(resumeBtn);
       }
@@ -1594,10 +1637,16 @@ export function createStreamView(context: StreamViewContext) {
           : "重新发送";
       retryBtn.disabled = shell.isAnyWriteRunning();
       retryBtn.addEventListener("click", () => {
-        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-        localState.restoredInterruptedTurn = null;
-        renderStream();
-        void context.turns.runAiAgentTurn(interrupted.prompt);
+        void (async () => {
+          const attRes = await resolveInterruptedAttachments();
+          if (!attRes.ok || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+          localState.restoredInterruptedTurn = null;
+          renderStream();
+          void context.turns.runAiAgentTurn(interrupted.prompt, {
+            ...(attRes.attachments?.length ? { userAttachments: attRes.attachments } : {}),
+          });
+        })();
       });
 
       const fillBtn = document.createElement("button");
@@ -1607,12 +1656,24 @@ export function createStreamView(context: StreamViewContext) {
       fillBtn.style.fontSize = "11px";
       fillBtn.textContent = "填入输入框";
       fillBtn.addEventListener("click", () => {
-        dom.composerInput.value = interrupted.prompt;
-        dom.composerInput.focus();
-        dom.composerInput.setSelectionRange(interrupted.prompt.length, interrupted.prompt.length);
-        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-        localState.restoredInterruptedTurn = null;
-        renderStream();
+        void (async () => {
+          dom.composerInput.value = interrupted.prompt;
+          dom.composerInput.focus();
+          dom.composerInput.setSelectionRange(interrupted.prompt.length, interrupted.prompt.length);
+          if (matchedOriginalDraft?.attachmentDraftKey) {
+            const loaded = await loadWelcomeDraftAttachments(matchedOriginalDraft.attachmentDraftKey, {
+              ...(matchedOriginalDraft.attachmentCount ? { expectedCount: matchedOriginalDraft.attachmentCount } : {}),
+            });
+            if (loaded.ok && projectState.snapshot?.projectSessionId === snap.projectSessionId) {
+              context.turns.setDraftAttachments?.(snap.projectSessionId, loaded.attachments);
+            } else if (!loaded.ok) {
+              shell.showToast("文字已填入，但上次参考图暂存已失效，请重新添加参考图。", 4200);
+            }
+          }
+          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+          localState.restoredInterruptedTurn = null;
+          renderStream();
+        })();
       });
 
       const dismissBtn = document.createElement("button");
