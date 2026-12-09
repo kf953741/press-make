@@ -185,6 +185,7 @@ const SAMPLE_QUOTAS: CloudAccountQuotaSnapshot = {
 
 async function startMockCloudPortal(opts: {
   readonly accessToken: string;
+  readonly onPublishSessionCreate?: () => void;
   readonly onStagingFilePut?: (relPath: string, signalHold?: boolean) => Promise<void> | void;
 }) {
   const issuedCodes = new Map<string, { codeChallenge: string; used: boolean }>();
@@ -258,6 +259,7 @@ async function startMockCloudPortal(opts: {
       }
 
       if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
+        opts.onPublishSessionCreate?.();
         const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
           manifest: {
             engineId: "phaser-2d" | "three-3d";
@@ -1880,13 +1882,15 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     await writeFile(path.join(filesDir, "index.html"), htmlBuf);
 
     const verifiedDigestHex = "a".repeat(64);
-    const mismatchedDigestHex = "b".repeat(64);
+    const mismatchedDigestHex = "a".repeat(63) + "b";
     const projectSessionId = "33333333-3333-4333-8333-333333333333";
     const accessToken = "pm_digest_lock_token_abcdef1234567890";
 
     let stagingUploads = 0;
+    let sessionCreates = 0;
     const portal = await startMockCloudPortal({
       accessToken,
+      onPublishSessionCreate: () => { sessionCreates += 1; },
       onStagingFilePut: async () => {
         stagingUploads += 1;
       },
@@ -1905,6 +1909,8 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     });
 
     let prepareCalls = 0;
+    let preparedRevision = 2;
+    let pausePreparation: () => Promise<void> = async () => {};
     const workerCall = vi.fn(async (method: string) => {
       if (method === "openProject") {
         return {
@@ -1918,8 +1924,9 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       }
       if (method === "prepareSealedArtifactForCloudPublish") {
         prepareCalls += 1;
+        await pausePreparation();
         const prepared: PrepareSealedArtifactForCloudPublishResult = {
-          revision: 2,
+          revision: preparedRevision,
           projectId: "proj-digest",
           projectName: "Digest Quest",
           workspaceDir: root,
@@ -2006,7 +2013,21 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       ).rejects.toThrow(/ARTIFACT_DIGEST_MISMATCH/i);
       expect(prepareCalls).toBe(1);
       expect(stagingUploads).toBe(0);
+      expect(sessionCreates).toBe(0);
       expect(pushedProgress.at(-1)?.stage).toBe("error");
+
+      preparedRevision = 3;
+      await expect(invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+        publishOpId: "op-digest-wrong-revision",
+        projectId: "proj-digest",
+        projectSessionId,
+        revision: 2,
+        expectedArtifactDigestHex: verifiedDigestHex,
+        title: "Digest Quest",
+        visibility: "unlisted",
+      })).rejects.toThrow(/ARTIFACT_DIGEST_MISMATCH/i);
+      expect(sessionCreates).toBe(0);
+      preparedRevision = 2;
 
       // 3) Matching expectedArtifactDigestHex (even uppercase) passes and writes normalized receipt
       const matchedRes = (await invoke(CLOUD_IPC_CHANNELS.publishRevision, {
@@ -2036,6 +2057,36 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       })) as { ok: true; receipt: CloudLocalReleaseReceipt };
       expect(legacyRes.ok).toBe(true);
       expect(legacyRes.receipt.artifactDigestHex).toBe(verifiedDigestHex);
+      expect(stagingUploads).toBe(2);
+
+      // A cached author token cannot start a Cloud session after logout during Host preflight.
+      let enterPreparation!: () => void;
+      let finishPreparation!: () => void;
+      const preparing = new Promise<void>((resolve) => { enterPreparation = resolve; });
+      const resume = new Promise<void>((resolve) => { finishPreparation = resolve; });
+      pausePreparation = () => {
+        enterPreparation();
+        return resume;
+      };
+      const signedOutPublish = invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+        publishOpId: "op-digest-signed-out",
+        projectId: "proj-digest",
+        projectSessionId,
+        expectedCloudAuthorId: SAMPLE_USER.id,
+        revision: 2,
+        expectedArtifactDigestHex: verifiedDigestHex,
+        title: "Digest Quest",
+        visibility: "unlisted",
+      });
+      const rejected = expect(signedOutPublish).rejects.toThrow(/UNAUTHORIZED/);
+      await preparing;
+      try {
+        await invoke(CLOUD_IPC_CHANNELS.logout);
+      } finally {
+        finishPreparation();
+      }
+      await rejected;
+      expect(sessionCreates).toBe(2);
       expect(stagingUploads).toBe(2);
     } finally {
       controller.dispose();

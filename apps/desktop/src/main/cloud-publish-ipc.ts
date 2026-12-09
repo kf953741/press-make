@@ -420,24 +420,26 @@ export function registerCloudPublishIpc(
       }
       const targetWorkspaceDir = activeProject.workspaceDir;
 
-      const creds = await authManager.getActiveCredentials();
-      if (!creds) {
-        throw new Error("请先登录 PressMake Cloud 账号后再发布 (Sign in to PressMake Cloud first)");
-      }
-      if (req.expectedCloudAuthorId && creds.user.id !== req.expectedCloudAuthorId) {
-        throw new Error("[UNAUTHORIZED] 登录账号已切换，请刷新后再发布");
-      }
-      const secrets = [creds.accessToken];
-
       if (activePublishes.has(req.publishOpId)) {
         throw new Error(`Publish operation "${req.publishOpId}" is already in progress`);
       }
 
       const ac = new AbortController();
       activePublishes.set(req.publishOpId, ac);
+      const secrets: string[] = [];
       let delegatedToClient = false;
 
       try {
+        const creds = await authManager.getActiveCredentials();
+        ac.signal.throwIfAborted();
+        params.currentSessionFor(req);
+        if (!creds) {
+          throw new Error("请先登录 PressMake Cloud 账号后再发布 (Sign in to PressMake Cloud first)");
+        }
+        secrets.push(creds.accessToken);
+        if (req.expectedCloudAuthorId && creds.user.id !== req.expectedCloudAuthorId) {
+          throw new Error("[UNAUTHORIZED] 登录账号已切换，请刷新后再发布");
+        }
         pushProgress({
           publishOpId: req.publishOpId,
           projectId: req.projectId,
@@ -465,7 +467,7 @@ export function registerCloudPublishIpc(
 
         const preparedDigestHex =
           typeof prepared.artifactDigestHex === "string"
-            ? prepared.artifactDigestHex.trim().toLowerCase()
+            ? prepared.artifactDigestHex.toLowerCase()
             : "";
         if (
           prepared.projectId !== req.projectId ||
@@ -478,12 +480,7 @@ export function registerCloudPublishIpc(
         }
         if (req.expectedArtifactDigestHex !== undefined) {
           const expectedDigestHex = req.expectedArtifactDigestHex.toLowerCase();
-          const expectedBuf = Buffer.from(expectedDigestHex, "utf8");
-          const actualBuf = Buffer.from(preparedDigestHex, "utf8");
-          if (
-            expectedBuf.length !== actualBuf.length ||
-            !timingSafeEqual(expectedBuf, actualBuf)
-          ) {
+          if (!timingSafeEqual(Buffer.from(expectedDigestHex, "hex"), Buffer.from(preparedDigestHex, "hex"))) {
             throw new Error(
               `[ARTIFACT_DIGEST_MISMATCH] Sealed artifact digest for v${req.revision} changed before upload (expected ${expectedDigestHex.slice(0, 12)}, host verified ${preparedDigestHex.slice(0, 12)})`,
             );
@@ -502,6 +499,14 @@ export function registerCloudPublishIpc(
           if (attribution) {
             remixedFromReleaseId = attribution.remixedFromReleaseId;
           }
+        }
+
+        const currentCreds = await authManager.getActiveCredentials();
+        params.currentSessionFor(req);
+        ac.signal.throwIfAborted();
+        if (!currentCreds || currentCreds.user.id !== creds.user.id ||
+            currentCreds.portalOrigin !== creds.portalOrigin || currentCreds.accessToken !== creds.accessToken) {
+          throw new Error("[UNAUTHORIZED] 登录账号已切换，请刷新后再发布");
         }
 
         delegatedToClient = true;

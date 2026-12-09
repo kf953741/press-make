@@ -1133,6 +1133,11 @@
   white-space: nowrap;
 }
 
+.lan-public-link-scope {
+  margin: 0;
+  text-align: center;
+}
+
 .pm-cloud-stage-guard {
   display: flex;
   flex-direction: column;

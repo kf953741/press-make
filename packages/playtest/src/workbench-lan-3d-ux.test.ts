@@ -72,17 +72,20 @@ interface Lan3dQaState {
   copiedTexts: string[];
   lanMode: "single" | "multi" | "legacy" | "no-nic";
   saveOutcome: "pass" | "fail" | "cancel";
-  shipCheckOutcome: "pass" | "fail";
+  shipCheckOutcome: "pass" | "fail" | "mismatched-receipt";
   cloudSignedIn: boolean;
   startLanCalls: Array<{ revision?: number; seed?: number; sceneId?: string }>;
   stopLanCalls: number;
   getLanStatusCalls: number;
   aiCalls: number;
   cloudAuthCalls: number;
+  cloudListCalls: number;
+  cloudLoginCalls: number;
   cloudPublishCalls: Array<Record<string, unknown>>;
   shipCheckCalls: Array<Record<string, unknown>>;
   saveCalls: number;
   paints: number;
+  lanOpenSamplesMs?: number[];
   controlKeyListeners?: Set<EventListenerOrEventListenerObject>;
 }
 
@@ -277,7 +280,7 @@ async function openLan3dWorkbench(opts: {
   cloudSignedIn?: boolean;
   needsFullShipCheck?: boolean;
   existingPublicRelease?: boolean;
-} = {}) {
+} = {}, dist = workbenchDist) {
   page = await browser.newPage({ viewport: { width: 1360, height: 880 } });
   page.setDefaultTimeout(ACTION_TIMEOUT_MS);
   const pageErrors: string[] = [];
@@ -299,7 +302,7 @@ async function openLan3dWorkbench(opts: {
     if (url.pathname.startsWith("/media/")) {
       return route.fulfill({ contentType: "image/png", body: TINY_PNG_BUF });
     }
-    return workbenchDist.fulfillRoute(route, url.pathname);
+    return dist.fulfillRoute(route, url.pathname);
   });
 
   await page.addInitScript(
@@ -326,6 +329,8 @@ async function openLan3dWorkbench(opts: {
         getLanStatusCalls: 0,
         aiCalls: 0,
         cloudAuthCalls: 0,
+        cloudListCalls: 0,
+        cloudLoginCalls: 0,
         cloudPublishCalls: [],
         shipCheckCalls: [],
         saveCalls: 0,
@@ -364,6 +369,7 @@ async function openLan3dWorkbench(opts: {
             tags: ["3d"],
             engineId: "three-3d",
             servingProfile: "standard-static",
+            artifactDigestHex: "e".repeat(64),
             revisionNumber: 3,
             isLatestRelease: true,
             allowRemix: false,
@@ -596,18 +602,23 @@ async function openLan3dWorkbench(opts: {
               expiresAt: new Date(Date.now() + 3600_000).toISOString(),
             };
           },
-          cloudBeginBrowserLogin: async () => ({
-            state: "e2e-login-state-0123456789abcdef",
-            authorizeUrl: "https://play.bigsmart.cc/auth/desktop?state=e2e-login-state-0123456789abcdef",
-            loopbackListening: true,
-            expiresAt: new Date(Date.now() + 600_000).toISOString(),
-          }),
-          cloudListMyReleases: async () => ({
-            items: [...cloudReleases],
-            nextCursor: null,
-            projectLatestRelease: cloudPointer,
-          }),
-          cloudListLocalReceipts: async () => [...localCloudReceipts],
+          cloudBeginBrowserLogin: async () => {
+            qaLan3d.cloudLoginCalls += 1;
+            return {
+              state: "e2e-login-state-0123456789abcdef",
+              authorizeUrl: "https://play.bigsmart.cc/auth/desktop?state=e2e-login-state-0123456789abcdef",
+              loopbackListening: true,
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            };
+          },
+          cloudListMyReleases: async () => {
+            qaLan3d.cloudListCalls += 1;
+            return { items: [...cloudReleases], nextCursor: null, projectLatestRelease: cloudPointer };
+          },
+          cloudListLocalReceipts: async () => {
+            qaLan3d.cloudListCalls += 1;
+            return [...localCloudReceipts];
+          },
           cloudPublishRevision: async (req: Record<string, unknown>) => {
             qaLan3d.cloudPublishCalls.push(req);
             const rev = Number(req.revision ?? currentRev);
@@ -638,6 +649,7 @@ async function openLan3dWorkbench(opts: {
               tags: Array.isArray(req.tags) ? req.tags : [],
               engineId: "three-3d",
               servingProfile: "standard-static",
+              artifactDigestHex: expectedHex,
               revisionNumber: cloudRevSeq,
               ...(previousReleaseId ? { previousReleaseId } : {}),
               isLatestRelease: true,
@@ -707,12 +719,15 @@ async function openLan3dWorkbench(opts: {
                 reasons: ["移动端触控门禁未通过"],
               };
             }
-            if (req.revision === 1) v1NeedsFullShipCheck = false;
-            if (req.revision === 2) v2NeedsFullShipCheck = false;
+            const digest = req.revision === 1 ? V1_HEX : V2_HEX;
+            const mismatched = qaLan3d.shipCheckOutcome === "mismatched-receipt";
+            if (!mismatched && req.revision === 1) v1NeedsFullShipCheck = false;
+            if (!mismatched && req.revision === 2) v2NeedsFullShipCheck = false;
             return {
               ok: true,
               promotable: true,
               revision: req.revision,
+              revisionRecord: { artifactDigestHex: mismatched ? "f".repeat(64) : digest },
               verificationLevel: "gameplay_verified",
               verificationTrack: "full_gate",
               needsFullShipCheck: false,
@@ -1307,7 +1322,83 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.readMediaCalls)).toEqual([]);
   }, SUITE_TIMEOUT_MS);
 
-  it("R5-B E2E: LAN QR secondary CTA 「生成公网链接」 keeps LAN & stage alive, publishes clean v1 in 1 click with exact decoded /p/<slug> QR, reuses same artifact with 0 upload, and keeps pure LAN QR fast with 0 Cloud/AI calls", async () => {
+  it("R5-B E2E: measures pure LAN QR entry with zero Cloud or AI calls", async () => {
+    const warmupCount = 3;
+    const sampleCount = 20;
+    const measure = async (dist = workbenchDist) => {
+      const fixture = await openLan3dWorkbench({ lanMode: "single", uiMode: "creator" }, dist);
+      const p = fixture.page;
+      try {
+        await p.evaluate(() => {
+          const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+          const samples: number[] = [];
+          qa.lanOpenSamplesMs = samples;
+          const btn = document.getElementById("btn-lan-preview")!;
+          const card = document.getElementById("lan-qr-card")!;
+          let clickAt: number | null = null;
+          btn.addEventListener("click", () => { clickAt = performance.now(); }, { capture: true });
+          const observer = new MutationObserver(() => {
+            if (clickAt === null || card.classList.contains("hidden")) return;
+            samples.push(performance.now() - clickAt);
+            clickAt = null;
+          });
+          observer.observe(card, { attributes: true, attributeFilter: ["class"] });
+        });
+
+        const open = p.locator("#stage-floating-hud #btn-lan-preview");
+        const close = p.locator("#btn-lan-close-keep");
+        const stop = p.locator("#btn-lan-stop");
+        const qr = p.locator("#lan-qr-card");
+        for (const afterOpen of [stop, close]) {
+          for (let i = 0; i < warmupCount + sampleCount; i += 1) {
+            await open.click();
+            await qr.waitFor({ state: "visible" });
+            await afterOpen.click();
+            await p.locator("#lan-preview-modal").waitFor({ state: "hidden" });
+          }
+        }
+        const pureLan = await p.evaluate(() => {
+          const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+          return {
+            samples: qa.lanOpenSamplesMs!,
+            cloud: qa.cloudAuthCalls + qa.cloudListCalls + qa.cloudLoginCalls + qa.cloudPublishCalls.length,
+            ai: qa.aiCalls,
+          };
+        });
+        expect(pureLan.cloud).toBe(0);
+        expect(pureLan.ai).toBe(0);
+        expect(fixture.pageErrors).toEqual([]);
+        expect(fixture.consoleErrors).toEqual([]);
+        expect(pureLan.samples).toHaveLength((warmupCount + sampleCount) * 2);
+        const percentile = (offset: number, fraction: number) => {
+          const start = offset + warmupCount;
+          const sorted = pureLan.samples.slice(start, start + sampleCount).sort((a, b) => a - b);
+          return sorted[Math.ceil(sampleCount * fraction) - 1]!;
+        };
+        return {
+          fresh: { p50: percentile(0, 0.5), p95: percentile(0, 0.95) },
+          reused: {
+            p50: percentile(warmupCount + sampleCount, 0.5),
+            p95: percentile(warmupCount + sampleCount, 0.95),
+          },
+        };
+      } finally {
+        await p.close();
+      }
+    };
+
+    const baselineDist = process.env.PRESSMAKE_R5B_BASELINE_DIST;
+    const baseline = baselineDist ? await measure(createBuiltWorkbenchDistLoader(baselineDist)) : null;
+    const current = await measure();
+    console.info(`[R5-B LAN QR] n=${sampleCount} per path, renderer click-to-ready ms`, { baseline, current });
+    if (baseline) {
+      for (const path of ["fresh", "reused"] as const) {
+        expect(current[path].p95 - baseline[path].p95, path).toBeLessThanOrEqual(Math.max(15, baseline[path].p95 * 0.1));
+      }
+    }
+  }, SUITE_TIMEOUT_MS);
+
+  it("R5-B E2E: LAN QR secondary CTA keeps LAN and stage alive, publishes sealed v1 once, and reuses its exact /p/ link", async () => {
     const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({
       lanMode: "single",
       uiMode: "creator",
@@ -1322,32 +1413,13 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
       el.dataset.desktopStateMarker = "r5b-live-v1";
     });
 
-    // Measure pure LAN QR open latency across 20 runs with strictly 0 Cloud & 0 AI calls
-    const samplesMs: number[] = [];
-    for (let i = 0; i < 20; i += 1) {
-      const t0 = performance.now();
-      await lanBtn.click();
-      await p.locator("#lan-qr-card").waitFor({ state: "visible" });
-      samplesMs.push(performance.now() - t0);
-      await p.locator("#btn-lan-close-keep").click();
-      await p.locator("#lan-preview-modal").waitFor({ state: "hidden" });
-    }
-    const sorted = [...samplesMs].sort((a, b) => a - b);
-    const p50 = sorted[Math.floor(sorted.length * 0.5)]!;
-    const p95 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]!;
-    console.info(`[R5-B bench] Pure LAN QR open (n=20): p50=${p50.toFixed(2)}ms p95=${p95.toFixed(2)}ms`);
-
-    expect(await p.evaluate(() => {
-      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
-      return { cloudAuthCalls: qa.cloudAuthCalls, cloudPublishCalls: qa.cloudPublishCalls.length, aiCalls: qa.aiCalls };
-    })).toEqual({ cloudAuthCalls: 0, cloudPublishCalls: 0, aiCalls: 0 });
-
     // Open LAN QR modal -> click secondary CTA 「生成公网链接」 once
     await lanBtn.click();
     await p.locator("#lan-qr-card").waitFor({ state: "visible" });
     const createPublicBtn = p.locator("#btn-lan-create-public-link");
     await createPublicBtn.waitFor({ state: "visible" });
     expect(await createPublicBtn.textContent()).toContain("生成公网链接");
+    expect(await p.locator("#lan-public-link-scope").textContent()).toContain("仅链接可见");
 
     await createPublicBtn.click();
 
@@ -1490,6 +1562,18 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
         publishes: (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length,
       }))).toEqual({ checks: 1, publishes: 0 });
 
+      // A success flag for an unrelated artifact cannot authorize an upload.
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckOutcome = "mismatched-receipt";
+      });
+      await verifyBtn.click();
+      await expect.poll(() => p.locator('[data-cloud-ship-check="failed"]').textContent())
+        .toContain("体检回执未确认当前封存产物");
+      expect(await p.evaluate(() => ({
+        checks: (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckCalls.length,
+        publishes: (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length,
+      }))).toEqual({ checks: 2, publishes: 0 });
+
       // Retry passes -> 1 check + 1 upload
       await p.evaluate(() => {
         (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckOutcome = "pass";
@@ -1499,7 +1583,7 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
       expect(await p.evaluate(() => ({
         checks: (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckCalls.length,
         publishes: (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length,
-      }))).toEqual({ checks: 2, publishes: 1 });
+      }))).toEqual({ checks: 3, publishes: 1 });
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
       await p.close();

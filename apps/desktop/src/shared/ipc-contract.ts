@@ -441,7 +441,6 @@ export const CloudDesktopPublishRequestSchema = z
     revision: z.number().int().positive(),
     expectedArtifactDigestHex: z
       .string()
-      .trim()
       .regex(CLOUD_ARTIFACT_DIGEST_PATTERN, "expectedArtifactDigestHex must be a 64-character SHA-256 hex digest")
       .transform((hex) => hex.toLowerCase())
       .optional(),

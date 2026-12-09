@@ -1291,6 +1291,7 @@ function createLanPreviewHarness() {
     v1Preview,
     v2Preview,
     toasts,
+    startPreview,
     startLanPreview,
     stopLanPreview,
     getLanPreviewStatus,
@@ -1925,6 +1926,24 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
     }
   });
 
+  it("refuses a Cloud handoff when the QR card's CAS no longer matches the stage", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      await h.previewStage.openLanPreviewModal();
+      h.state.project.snapshot!.pointers.casVersion += 1;
+
+      h.extraById.get("btn-lan-create-public-link")!.dispatchEvent(new Event("click"));
+
+      expect(h.openCloudPublishModal).not.toHaveBeenCalled();
+      expect(h.dom.lanPreviewModal.classList.contains("open")).toBe(true);
+      expect(h.extraById.get("lan-action-title")!.textContent).toContain("舞台状态已更新");
+      expect(h.stopLanPreview).not.toHaveBeenCalled();
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
   it("evaluates shared sealed stage target guard accurately across Creator and Developer modes", async () => {
     const h = createLanPreviewHarness();
     try {
@@ -1955,7 +1974,7 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
       expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("dirty_draft");
       h.setCreatorEntityOverlay(false);
 
-      // 3) Historical revision: blocked in Creator mode, allowed in Developer mode bound to v1 digest
+      // 3) Advancing the ledger does not implicitly select the older mounted preview for Cloud.
       h.state.project.snapshot!.revisions = [
         makeLanRevisionRecord(1, h.V1_HEX, h.V1_LABEL),
         makeLanRevisionRecord(2, h.V2_HEX, h.V2_LABEL),
@@ -1964,6 +1983,19 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
       expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false }).kind).toBe(
         "historical_revision",
       );
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true }).kind).toBe(
+        "historical_revision",
+      );
+
+      // A deliberate developer selection stays blocked until the selected build is mounted.
+      let finishSelection!: (preview: PreviewSessionInfo) => void;
+      h.startPreview.mockReturnValueOnce(new Promise((resolve) => { finishSelection = resolve; }));
+      const selectHistory = h.previewStage.mountPreviewRevision({ revision: 1, captureFreeze: false });
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true }).kind).toBe(
+        "mount_mismatch",
+      );
+      finishSelection(h.v1Preview);
+      await selectHistory;
       const devHist = h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true });
       expect(devHist.kind).toBe("ready");
       if (devHist.kind === "ready") {
@@ -1984,6 +2016,10 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
       expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false }).kind).toBe(
         "ab_compare",
       );
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true }).kind).toBe(
+        "mount_mismatch",
+      );
+      await h.previewStage.mountPreviewRevision({ preview: h.v2Preview, captureFreeze: false });
       const devAb = h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true });
       expect(devAb.kind).toBe("ready");
       if (devAb.kind === "ready") {

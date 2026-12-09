@@ -294,8 +294,9 @@
         <input id="lan-url-input" class="hidden" type="text" readonly aria-hidden="true" tabindex="-1" />
         <div class="lan-primary-actions">
           <button class="primary-btn lan-copy-btn" id="btn-lan-copy-url" type="button">复制链接</button>
-          <button class="outline-btn lan-public-link-btn" id="btn-lan-create-public-link" type="button" data-i18n="lan.createPublicLink">生成公网链接</button>
+          <button class="outline-btn lan-public-link-btn" id="btn-lan-create-public-link" type="button" data-i18n="lan.createPublicLink" aria-describedby="lan-public-link-scope">生成公网链接</button>
         </div>
+        <p class="agent-muted lan-public-link-scope" id="lan-public-link-scope" data-i18n="lan.publicLinkScope">首次发布仅链接可见</p>
         <details class="lan-alt-details hidden" id="lan-alt-ip-details">
           <summary class="lan-alt-summary" id="lan-alt-ip-summary">扫码打不开？切换网络地址</summary>
           <div class="lan-alt-panel">

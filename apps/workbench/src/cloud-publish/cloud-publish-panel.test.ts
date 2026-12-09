@@ -3,6 +3,7 @@ import {
   CLOUD_CLEAN_COVER_BRIDGE_EVENTS,
   type CloudBeginBrowserLoginResult,
   type CloudDesktopAuthStatus,
+  type CloudDesktopPublishRequest,
   type CloudDesktopPublishResult,
   type CloudDesktopSaveCoverResult,
   type CloudLocalReleaseReceipt,
@@ -356,6 +357,27 @@ function makePublishResult(overrides?: Partial<CloudDesktopPublishResult>): Clou
   };
 }
 
+function makeBoundPublishResult(req: CloudDesktopPublishRequest): CloudDesktopPublishResult {
+  const projectSlug = req.projectSlug ?? "sunlit-cove";
+  const projectUrl = `https://play.bigsmart.cc/p/${projectSlug}`;
+  const metadata = {
+    projectSlug,
+    projectUrl,
+    artifactDigestHex: req.expectedArtifactDigestHex!,
+    visibility: req.visibility,
+    allowRemix: Boolean(req.allowRemix),
+  };
+  return makePublishResult({
+    projectUrl,
+    release: makeRelease({
+      ...metadata,
+      projectKey: req.projectId,
+      author: { ...makeRelease().author, id: req.expectedCloudAuthorId! },
+    }),
+    receipt: makeReceipt({ ...metadata, revision: req.revision }),
+  });
+}
+
 function makeTarget(overrides?: Partial<CloudPublishTargetInfo>): CloudPublishTargetInfo {
   return {
     projectId: "proj-a",
@@ -424,7 +446,9 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       })),
       cloudCompleteDesktopLogin: vi.fn(async () => makeSignedInStatus()),
       cloudLogout: vi.fn(async () => ({ ok: true as const })),
-      cloudPublishRevision: vi.fn(async () => makePublishResult()),
+      cloudPublishRevision: vi.fn(async (req) => req.expectedArtifactDigestHex
+        ? makeBoundPublishResult(req)
+        : makePublishResult()),
       cloudCancelPublish: vi.fn(async () => ({ canceled: true })),
       cloudListMyReleases: vi.fn(async () => ({ items: [], nextCursor: null })),
       cloudListLocalReceipts: vi.fn(async () => []),
@@ -720,6 +744,8 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     const publishPromise = h.panel.publish();
     expect(h.panel.isPublishBusy()).toBe(true);
     expect(h.container.querySelector('[data-cloud-section="progress"]')).not.toBeNull();
+    await flushMicrotasks();
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledTimes(1);
 
     // Emit staged progress for active op
     h.emitProgress({
@@ -921,6 +947,8 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     const releasesPromise = h.panel.refreshReleases();
     const publishPromise = h.panel.publish();
     expect(h.panel.isPublishBusy()).toBe(true);
+    await flushMicrotasks();
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledTimes(1);
 
     // Switch to Project B and reset panel
     h.setTarget(
@@ -1719,6 +1747,13 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
           projectSlug: "authoritative-slug",
           projectUrl: "https://play.bigsmart.cc/p/authoritative-slug",
           revisionNumber: 6,
+          artifactDigestHex: "f".repeat(64),
+        }),
+        receipt: makeReceipt({
+          releaseId: "relauth000000002",
+          projectSlug: "authoritative-slug",
+          revision: 6,
+          artifactDigestHex: "f".repeat(64),
         }),
       });
     });
@@ -1810,6 +1845,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
           projectSlug: "sunlit-cove-v2",
           projectUrl: stableUrl,
           revisionNumber: 5,
+          artifactDigestHex: V2_HEX,
           visibility: "unlisted",
           allowRemix: false,
         }),
@@ -1923,7 +1959,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       artifactDigestHex: V1_HEX,
       visibility: "public",
     });
-    const targetV1 = makeTarget({ revision: 1, artifactDigestHex: V1_HEX });
+    const targetV1 = makeTarget({ revision: 1, casVersion: 4, artifactDigestHex: V1_HEX });
     const hReuse = setupHarness({
       target: targetV1,
       getStageGuard: () => ({ kind: "ready", target: targetV1 }),
@@ -1939,6 +1975,15 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     hReuse.panel.syncTargetAndRefresh({
       defaultMode: "pressmake-cloud",
       quickPublicLinkFromLan: true,
+      expectedHandoff: {
+        source: "lan_qr_quick_link",
+        projectId: targetV1.projectId,
+        projectSessionId: targetV1.projectSessionId,
+        revision: 1,
+        casVersion: 4,
+        artifactDigestHex: V1_HEX,
+        artifactDigestLabel: V1_HEX.slice(0, 16),
+      },
     });
     await flushMicrotasks();
     await flushMicrotasks();
@@ -1951,7 +1996,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     expect(reusedCard.querySelector(".pm-cloud-result-qr")?.dataset.cloudQrUrl).toBe(existingUrl);
 
     // Case 2: Existing public community work with newer sealed artifact V2_HEX -> MUST confirm, preserve Public!
-    const targetV2 = makeTarget({ revision: 2, artifactDigestHex: V2_HEX });
+    const targetV2 = makeTarget({ revision: 2, casVersion: 5, artifactDigestHex: V2_HEX });
     const hPublicConfirm = setupHarness({
       target: targetV2,
       getStageGuard: () => ({ kind: "ready", target: targetV2 }),
@@ -1967,6 +2012,15 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     hPublicConfirm.panel.syncTargetAndRefresh({
       defaultMode: "pressmake-cloud",
       quickPublicLinkFromLan: true,
+      expectedHandoff: {
+        source: "lan_qr_quick_link",
+        projectId: targetV2.projectId,
+        projectSessionId: targetV2.projectSessionId,
+        revision: 2,
+        casVersion: 5,
+        artifactDigestHex: V2_HEX,
+        artifactDigestLabel: V2_HEX.slice(0, 16),
+      },
     });
     await flushMicrotasks();
     await flushMicrotasks();
@@ -1986,6 +2040,127 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       }),
     );
   });
+
+  it.each(["missing", "snapshot rejected", "target changed", "account changed"] as const)(
+    "R5-B: a %s LAN handoff or lookup cannot reuse or upload a release",
+    async (failure) => {
+      const digest = "a".repeat(64);
+      const target = makeTarget({ revision: 1, casVersion: 4, artifactDigestHex: digest });
+      const response = deferred<{ items: CloudPublishedRelease[]; nextCursor: null; projectLatestRelease: CloudPublishedRelease }>();
+      const pointer = makeRelease({ projectSlug: "sunlit-cove", artifactDigestHex: digest });
+      let current = target;
+      let switchedAccount = false;
+      const h = setupHarness({
+        target,
+        getStageGuard: () => ({ kind: "ready", target: current }),
+        onPrepareBeforePublish: async () => failure === "snapshot rejected"
+          ? { ok: false, reason: "Snapshot unavailable" }
+          : { ok: true, target: current },
+        bridge: {
+          cloudGetAuthStatus: async () => {
+            const status = makeSignedInStatus();
+            return switchedAccount ? { ...status, user: { ...status.user!, id: "other-author" } } : status;
+          },
+          cloudListMyReleases: vi.fn(() => response.promise),
+          cloudListLocalReceipts: vi.fn(async () => [makeReceipt({ revision: 1, projectSlug: "sunlit-cove" })]),
+        },
+      });
+      h.panel.syncTargetAndRefresh({
+        quickPublicLinkFromLan: true,
+        ...(failure !== "missing" ? {
+          expectedHandoff: {
+            source: "lan_qr_quick_link",
+            projectId: target.projectId,
+            projectSessionId: target.projectSessionId,
+            revision: target.revision,
+            casVersion: 4,
+            artifactDigestHex: digest,
+            artifactDigestLabel: digest.slice(0, 16),
+          },
+        } : {}),
+      });
+      await flushMicrotasks();
+      if (failure === "target changed") {
+        current = { ...target, revision: 2, casVersion: 5, artifactDigestHex: "b".repeat(64) };
+        h.setTarget(current);
+      }
+      if (failure === "account changed") switchedAccount = true;
+      response.resolve({ items: [pointer], nextCursor: null, projectLatestRelease: pointer });
+      await flushMicrotasks();
+
+      expect(h.panel.getLastPublishResult()).toBeNull();
+      expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    },
+  );
+
+  it("R5-B: never retargets an accepted save while waiting for the author pointer", async () => {
+    const v2 = makeTarget({ revision: 2, casVersion: 5, artifactDigestHex: "b".repeat(64) });
+    const dirty: CloudStageGuardEvaluation = {
+      kind: "blocked",
+      reason: "dirty_draft",
+      tone: "warn",
+      title: "Dirty draft",
+      description: "Save first",
+      revision: 1,
+      nextRevision: 2,
+      action: { id: "save-and-publish", label: "Save and publish" },
+    };
+    const response = deferred<{ items: []; nextCursor: null; projectLatestRelease: null }>();
+    let guard: CloudStageGuardEvaluation = dirty;
+    const h = setupHarness({
+      target: null,
+      getStageGuard: () => guard,
+      onStageGuardAction: async () => {
+        h.setTarget(v2);
+        guard = { kind: "ready", target: v2 };
+        return { ok: true, target: v2, continuePublish: true };
+      },
+      bridge: { cloudListMyReleases: vi.fn(() => response.promise) },
+    });
+    await h.panel.refreshAuthStatus();
+    const saving = h.panel.runStageGuardAction(dirty);
+    await flushMicrotasks();
+    expect(h.bridge.cloudListMyReleases).toHaveBeenCalledTimes(1);
+
+    const v3 = { ...v2, revision: 3, casVersion: 6, artifactDigestHex: "c".repeat(64) };
+    guard = { kind: "ready", target: v3 };
+    h.setTarget(v3);
+    response.resolve({ items: [], nextCursor: null, projectLatestRelease: null });
+    await saving;
+
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    expect(h.panel.getLastPublishResult()).toBeNull();
+  });
+
+  it.each(["digest", "visibility", "source revision"] as const)(
+    "R5-B: withholds the copy link and QR when the local receipt has the wrong %s",
+    async (field) => {
+      const target = makeTarget({ artifactDigestHex: "a".repeat(64) });
+      const h = setupHarness({
+        target,
+        bridge: {
+          cloudPublishRevision: vi.fn(async (req) => {
+            const result = makeBoundPublishResult(req);
+            const receipt = {
+              ...result.receipt,
+              ...(field === "digest" ? { artifactDigestHex: "a".repeat(63) + "b" } : {}),
+              ...(field === "visibility" ? { visibility: "public" as const } : {}),
+              ...(field === "source revision" ? { revision: target.revision + 1 } : {}),
+            };
+            return { ...result, receipt };
+          }),
+        },
+      });
+      await h.panel.refreshAll();
+
+      expect(await h.panel.publish()).toBeNull();
+      expect(h.container.querySelector('[data-cloud-action="result-copy-link"]')).toBeNull();
+      expect(h.container.querySelector(".pm-cloud-result-qr")).toBeNull();
+      expect(h.container.querySelector('[data-cloud-alert="form-error"]')?.textContent)
+        .toContain("无法确认本次公网发布回执");
+      expect(h.onPublished).not.toHaveBeenCalled();
+    },
+  );
 
   it("R5-B: one-click 「体检并发布」 runs 1 ship check, blocks upload on failure or post-check drift/modal-close/account-switch, and publishes once when clean", async () => {
     const V3_HEX = "c".repeat(64);
@@ -2144,6 +2319,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
               projectSlug: "saved-v2",
               projectUrl: v2PublishUrl,
               revisionNumber: 2,
+              artifactDigestHex: V2_HEX,
             }),
             receipt: makeReceipt({
               releaseId: "relsaved00000002",
@@ -2216,6 +2392,15 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       expect(hAuthReturn.container.querySelector('[data-cloud-manual-fallback="true"]')).not.toBeNull();
       expect(hAuthReturn.container.querySelector('[data-cloud-action="check-login-status"]')).not.toBeNull();
 
+      // Separate browser events can arrive after the first auth check has already settled.
+      fakeDoc.dispatchEvent(new Event("visibilitychange"));
+      await flushMicrotasks();
+      fakeWin.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+      expect(authSpy).toHaveBeenCalledTimes(2);
+      expect(hAuthReturn.panel.getAuthStatus()?.signedIn).toBe(false);
+      hAuthReturn.container.querySelector('[data-cloud-action="reopen-auth-browser"]')!.click();
+
       // Browser completes login -> window regains visibility & focus simultaneously
       signedInNow = true;
       fakeDoc.dispatchEvent(new Event("visibilitychange"));
@@ -2224,7 +2409,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       await flushMicrotasks();
 
       // Auto-checked auth exactly ONCE (deduped), refreshed UI, preserved draft, and 0 background uploads!
-      expect(authSpy).toHaveBeenCalledTimes(2);
+      expect(authSpy).toHaveBeenCalledTimes(3);
       expect(hAuthReturn.panel.getAuthStatus()?.signedIn).toBe(true);
       expect(hAuthReturn.container.querySelector('[data-cloud-input="title"]')?.value).toBe(
         "Draft Kept Across Login",
@@ -2283,31 +2468,37 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     });
     const captured: Array<Record<string, unknown>> = [];
     let attemptNum = 0;
+    let latestRelease = prevRelease;
+    let retryModalOpen = true;
+    const firstCommit = deferred<CloudDesktopPublishResult>();
     const hRetry = setupHarness({
       target,
       getStageGuard: () => ({ kind: "ready", target }),
+      isModalOpen: () => retryModalOpen,
       bridge: {
         cloudListMyReleases: vi.fn(async () => ({
           items: [prevRelease],
           nextCursor: null,
-          projectLatestRelease: prevRelease,
+          projectLatestRelease: latestRelease,
         })),
         cloudPublishRevision: vi.fn(async (req: Record<string, unknown>) => {
           attemptNum += 1;
           captured.push(req);
           if (attemptNum === 1) {
-            throw new Error("[PUBLISH_COMMIT_IN_PROGRESS] Response dropped after commit");
+            return firstCommit.promise;
           }
           if (attemptNum === 2) {
+            latestRelease = makeRelease({
+              releaseId: "relprev000000002",
+              previousReleaseId: "relprev000000001",
+              projectSlug: "idempotent-game",
+              projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
+              revisionNumber: 3,
+              artifactDigestHex: V3_HEX,
+            });
             return makePublishResult({
               projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
-              release: makeRelease({
-                releaseId: "relprev000000002",
-                previousReleaseId: "relprev000000001",
-                projectSlug: "idempotent-game",
-                projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
-                revisionNumber: 3,
-              }),
+              release: latestRelease,
               receipt: makeReceipt({
                 releaseId: "relprev000000002",
                 projectSlug: "idempotent-game",
@@ -2322,7 +2513,25 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       },
     });
     await hRetry.panel.refreshAll();
-    expect(await hRetry.panel.publish()).toBeNull();
+    const firstAttempt = hRetry.panel.publish();
+    await flushMicrotasks();
+    expect(captured).toHaveLength(1);
+    hRetry.emitProgress({
+      publishOpId: "op-1",
+      projectId: target.projectId,
+      revision: target.revision,
+      stage: "committing",
+      completedFiles: 1,
+      totalFiles: 1,
+      uploadedBytes: 500,
+      totalBytes: 500,
+    });
+    retryModalOpen = false;
+    hRetry.panel.notifyModalClosed();
+    expect(hRetry.bridge.cloudCancelPublish).not.toHaveBeenCalled();
+    firstCommit.reject(new Error("[PUBLISH_COMMIT_IN_PROGRESS] Response dropped after commit"));
+    expect(await firstAttempt).toBeNull();
+    retryModalOpen = true;
     const okRetry = await hRetry.panel.publish();
     expect(okRetry).not.toBeNull();
     expect(captured[0]).toMatchObject({
