@@ -1891,11 +1891,19 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
         action: "在固定转盘前塑形坯体并施釉",
         expected: "坯体轮廓发生真实形变且釉色切换生效",
         desktop: [
-          { type: "key", code: "ArrowRight", holdMs: 420 },
+          {
+            type: "key",
+            code: "ArrowRight",
+            until: { condition: { metric: "profileDeformation", operator: "gte", value: 0.05 }, timeoutMs: 4500 },
+          },
           { type: "key", code: "KeyG", holdMs: 90 },
         ],
         mobile: [
-          { type: "multiTap", points: [{ target: "sculpt" }], holdMs: 420 },
+          {
+            type: "multiTap",
+            points: [{ target: "sculpt" }],
+            until: { condition: { metric: "profileDeformation", operator: "gte", value: 0.05 }, timeoutMs: 4500 },
+          },
           { type: "tap", at: { target: "glaze" } },
         ],
         metric: { name: "vesselShapedAndGlazed", equals: true },

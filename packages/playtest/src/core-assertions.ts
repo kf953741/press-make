@@ -1507,11 +1507,30 @@ export async function withQualityGameplayInput(
     await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
     let release: Promise<unknown> | undefined;
     const endTouch = () => send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
+    if (target.heldMovement) {
+      // Keep held movement buttons pressed through the entire observation window (and at least 340ms)
+      // so slow software-WebGL CI runners never release gas/steering before the first RAF step fires.
+      let observeFailed = false;
+      const minHold = new Promise<void>(resolve => setTimeout(resolve, 340));
+      try {
+        if (x !== endX || y !== endY) {
+          await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
+        }
+        await observe();
+      } catch (err) {
+        observeFailed = true;
+        throw err;
+      } finally {
+        if (!observeFailed) await minHold;
+        await endTouch();
+      }
+      return;
+    }
     try {
       if (x !== endX || y !== endY) {
         await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
       }
-      release = new Promise<void>(resolve => setTimeout(resolve, target.heldMovement ? 340 : 260)).then(endTouch);
+      release = new Promise<void>(resolve => setTimeout(resolve, 260)).then(endTouch);
       await observe();
     } finally {
       await (release ?? endTouch());

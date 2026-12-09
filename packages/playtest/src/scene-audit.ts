@@ -571,30 +571,73 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return 0;
   };
 
-  const primitiveFingerprintCache = new WeakMap();
-  const classifyPrimitiveFingerprint = (geom, vCount, triCount, localBox) => {
-    if (primitiveFingerprintCache.has(geom)) return primitiveFingerprintCache.get(geom);
-    const aspect = normalizeAspectKey(localBox);
-    const rawType = typeof geom.type === "string" ? geom.type : "";
-    const vertexCount = triCount <= 320
-      ? countUniqueSpatialVertices(geom.attributes?.position, localBox)
-      : -1;
-    let fingerprint = null;
-    if (vertexCount === -8 || (triCount === 12 && hasBoxTopology(geom, vCount, triCount, localBox))) {
-      fingerprint = "box:" + aspect;
-    } else if (vertexCount > 0 && vertexCount <= 260) {
-      // Position count ignores duplicated index vertices and material or geometry labels.
-      fingerprint = "lowpoly:" + vertexCount + ":" + triCount + ":" + aspect;
-    } else if (vertexCount === -1) {
-      const polyVerts = canonicalPolyVertCount(vCount, triCount, vertexCount);
-      if (polyVerts > 0) {
-        fingerprint = "lowpoly:" + polyVerts + ":" + triCount + ":" + aspect;
-      } else if (KNOWN_PRIMITIVE_RE.test(rawType)) {
-        fingerprint = "primitive:" + rawType.replace(/BufferGeometry$/i, "Geometry") + ":" + triCount + ":" + aspect;
-      }
+  const isSphericalShellGeometry = (pos) => {
+    const arr = pos?.array;
+    const getPosition = typeof pos?.getX === "function"
+      ? (i) => [pos.getX(i), pos.getY(i), pos.getZ(i)]
+      : arr ? (i) => [arr[i * (pos.itemSize || 3)], arr[i * (pos.itemSize || 3) + 1], arr[i * (pos.itemSize || 3) + 2]]
+        : null;
+    const count = pos?.count ?? 0;
+    if (!getPosition || count < 4 || count > 1024) return false;
+    const step = Math.max(1, Math.floor(count / 64));
+    let cx = 0, cy = 0, cz = 0, n = 0;
+    for (let i = 0; i < count; i += step) {
+      const [x, y, z] = getPosition(i);
+      cx += x; cy += y; cz += z;
+      n += 1;
     }
-    primitiveFingerprintCache.set(geom, fingerprint);
-    return fingerprint;
+    if (n < 4) return false;
+    cx /= n; cy /= n; cz /= n;
+    let minR = Infinity, maxR = 0;
+    for (let i = 0; i < count; i += step) {
+      const [x, y, z] = getPosition(i);
+      const r = Math.hypot(x - cx, y - cy, z - cz);
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+    }
+    return maxR > 1e-5 && (maxR - minR) / maxR < 0.08;
+  };
+
+  const primitiveFingerprintCache = new WeakMap();
+  const classifyPrimitiveFingerprint = (geom, vCount, triCount, localBox, hasTex) => {
+    let cached = primitiveFingerprintCache.get(geom);
+    if (!cached) {
+      const aspect = normalizeAspectKey(localBox);
+      const rawType = typeof geom.type === "string" ? geom.type : "";
+      const pos = geom.attributes?.position;
+      const rawUnique = triCount <= 320
+        ? countUniqueSpatialVertices(pos, localBox)
+        : -1;
+      const isExactBoxHull = rawUnique === -8;
+      const uniqueVerts = isExactBoxHull ? 8 : rawUnique;
+      let strictFp = null;
+      if (/^Box(?:Buffer)?Geometry$/i.test(rawType) || isExactBoxHull || hasBoxTopology(geom, vCount, triCount, localBox)) {
+        strictFp = "box:" + aspect;
+      } else {
+        const polyVerts = canonicalPolyVertCount(vCount, triCount, uniqueVerts);
+        if (polyVerts > 0) {
+          strictFp = "lowpoly:" + polyVerts + ":" + triCount + ":" + aspect;
+        } else if (KNOWN_PRIMITIVE_RE.test(rawType)) {
+          const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
+          strictFp = "primitive:" + rawType.replace(/BufferGeometry$/i, "Geometry") + ":" + topoCount + ":" + triCount + ":" + aspect;
+        } else if (
+          triCount <= 320 &&
+          ((uniqueVerts >= 4 && uniqueVerts <= 260) || (uniqueVerts === -1 && vCount >= 4 && vCount <= 260)) &&
+          isSphericalShellGeometry(pos)
+        ) {
+          const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
+          strictFp = "sphere:" + topoCount + ":" + triCount + ":" + aspect;
+        }
+      }
+      const effVerts = uniqueVerts > 0 ? uniqueVerts : vCount;
+      const untexturedLowPolyFp =
+        !strictFp && effVerts >= 4 && effVerts <= 96 && triCount > 0 && triCount <= 128
+          ? "buf-lowpoly:" + effVerts + ":" + triCount + ":" + aspect
+          : null;
+      cached = { strictFp, untexturedLowPolyFp };
+      primitiveFingerprintCache.set(geom, cached);
+    }
+    return cached.strictFp ?? (!hasTex ? cached.untexturedLowPolyFp : null);
   };
 
   const recordStructureLocations = (group, obj, instances, localBox) => {
@@ -715,7 +758,8 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
           const isHeroSubpart = heroNodes.has(obj);
           if (!isHeroSubpart && !isPureBackSide && vCount > 0) {
-            const fp = classifyPrimitiveFingerprint(geom, vCount, baseTris, localBox);
+            const hasTex = mats.some(hasActiveTexture);
+            const fp = classifyPrimitiveFingerprint(geom, vCount, baseTris, localBox, hasTex);
             if (fp) {
               const lengths = localBox ? [
                 Math.abs(localBox.maxX - localBox.minX),

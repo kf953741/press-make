@@ -517,6 +517,7 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
         "custom-vfx-authoring.md",
         "driving-presets.md",
         "live-growth-workflow.md",
+        "racing-audio.md",
         "three-runtime-api.md",
         "vib3-visual-kits.md",
       ]);

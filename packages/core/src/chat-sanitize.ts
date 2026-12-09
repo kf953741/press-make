@@ -92,7 +92,10 @@ const INTERNAL_GATE_KV_RE =
   /\b(?:promotable|score0to10|score_0_to_10|verificationLevel|verification_level|verificationTrack|verification_track|needsFullShipCheck|passedCount|totalCount|artifactDigestHex|artifactDigestLabel|sourceRev|casVersion|workerEpoch|evidenceId|action|sessionAction|playtestMode)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)）\]}，。；：！？]+)/gi;
 
 const INTERNAL_TOOL_OR_GATE_TOKEN_RE =
-  /\b(?:pressmake_[a-z0-9_]+|playtest_candidate|play_session|process_3d_actor|generate_3d_model|materialize_art_kit|resume_media(?:_operation)?|library_search|image_process|check_pixel_art|generate_image|generate_sfx|generate_music|generate_audio|submit_plan|ask_questionnaire|promotable|score0to10|score_0_to_10|verificationLevel|verification_level|verificationTrack|verification_track|gameplay_verified|boot_smoke_only|fast_tweak|full_gate|needsFullShipCheck|experienceProbe|regressionProbes|sceneAuditPolicy|briefFidelity|directorSpec|lockedRules|sourceRev|artifactDigestHex|artifactDigestLabel|casVersion|workerEpoch|evidenceId|passedCount|totalCount|failedAssertions|waivedConsoleErrors|runSelfTests|__PRESSMAKE_GODOT__|data-pm-action|ContactBus|AudioDirector|Juice2D|FrameTimeTracker|ProceduralHeightfield|SlopeGlideController|mountVehicleWheelRig|deriveRigStatus|buildActorContractFromInspection|create(?:ThreeGameShell|OriginalThreeGame|StageDirectEditBridge|WorldPresentation|ActorAnimationGraph|HumanoidPoseController|HeroPresentation|SignatureEffects|FollowCamera3C|ThirdPersonOrbitCamera|TopDownCamera|LayeredAudioEngine|AudioDirector|Juice2D|PixelDioramaPipeline|CutawayController|MirrorWaterSurface|StylizedCelMaterial|ComicOnomatopoeiaSystem|CheckpointRetryNotice|GameUndoHistory)|PRIMITIVE_DRESSING_SPAM|SHADOWLESS_SUNLIT_WORLD|UNLIT_WORLD_MATERIALS|OFF_BRIEF_THEME_KIT|HERO_OR_FLEET_COHESION|DESKTOP_TOUCH_CONTROLS_LEAKED|TYPECHECK_ERROR|PLAYTEST_REJECTED|PROMOTION_GATE_FAILED|CAS_CONFLICT|LOCKED_RULE_VIOLATION|MANUAL_EDIT_CONFLICT|TS\d{4})\b/gi;
+  /\b(?:pressmake_[a-z0-9_]+|playtest_candidate|play_session|process_3d_actor|generate_3d_model|materialize_art_kit|resume_media(?:_operation)?|library_search|image_process|check_pixel_art|generate_image|generate_sfx|generate_music|generate_audio|submit_plan|ask_questionnaire|promotable|score0to10|score_0_to_10|verificationLevel|verification_level|verificationTrack|verification_track|gameplay_verified|boot_smoke_only|fast_tweak|full_gate|needsFullShipCheck|experienceProbe|regressionProbes|sceneAuditPolicy|briefFidelity|directorSpec|lockedRules|sourceRev|artifactDigestHex|artifactDigestLabel|casVersion|workerEpoch|evidenceId|passedCount|totalCount|failedAssertions|waivedConsoleErrors|runSelfTests|__PRESSMAKE_GODOT__|data-pm-action|PRIMITIVE_DRESSING_SPAM|SHADOWLESS_SUNLIT_WORLD|UNLIT_WORLD_MATERIALS|OFF_BRIEF_THEME_KIT|HERO_OR_FLEET_COHESION|DESKTOP_TOUCH_CONTROLS_LEAKED|TYPECHECK_ERROR|PLAYTEST_REJECTED|PROMOTION_GATE_FAILED|CAS_CONFLICT|LOCKED_RULE_VIOLATION|MANUAL_EDIT_CONFLICT|TS\d{4})\b/gi;
+
+const RUNTIME_API_TOKEN_RE =
+  /\b(?:ContactBus|AudioDirector|Juice2D|FrameTimeTracker|ProceduralHeightfield|SlopeGlideController|mountVehicleWheelRig|deriveRigStatus|buildActorContractFromInspection|create(?:ThreeGameShell|OriginalThreeGame|StageDirectEditBridge|WorldPresentation|ActorAnimationGraph|HumanoidPoseController|HeroPresentation|SignatureEffects|FollowCamera3C|ThirdPersonOrbitCamera|TopDownCamera|LayeredAudioEngine|AudioDirector|Juice2D|PixelDioramaPipeline|CutawayController|MirrorWaterSurface|StylizedCelMaterial|ComicOnomatopoeiaSystem|CheckpointRetryNotice|GameUndoHistory))\b/gi;
 
 const INTERNAL_WINDOW_OR_BTN_RE =
   /window\.__PRESSMAKE__(?:\.[A-Za-z0-9_$]+(?:\([^)]*\))?)*|#btn-(?:start|restart|hud-restart)\b/gi;
@@ -678,6 +681,8 @@ function looksLikeRelativeSourceOrInternalToken(label: string): boolean {
   if (fullFileMatch.test(unwrapped)) return true;
   INTERNAL_TOOL_OR_GATE_TOKEN_RE.lastIndex = 0;
   if (INTERNAL_TOOL_OR_GATE_TOKEN_RE.test(unwrapped)) return true;
+  RUNTIME_API_TOKEN_RE.lastIndex = 0;
+  if (RUNTIME_API_TOKEN_RE.test(unwrapped)) return true;
   return false;
 }
 
@@ -913,6 +918,7 @@ function projectCreatorText(raw: string, keepProjectRelative: boolean): string {
   if (!keepProjectRelative) {
     out = out.replace(RELATIVE_SOURCE_DIR_RE, "");
     out = out.replace(STANDALONE_SOURCE_FILE_RE, "");
+    out = out.replace(RUNTIME_API_TOKEN_RE, "");
   }
   out = out.replace(INTERNAL_TOOL_OR_GATE_TOKEN_RE, "");
   out = out.replace(INTERNAL_DIAGNOSTIC_RE, "");
@@ -1151,18 +1157,62 @@ export function sanitizeSessionSnapshotVisibleText(
   return snapshot;
 }
 
+export interface SafePrefixStreamBufferOptions {
+  /**
+   * When true, incrementally emits provably safe prefixes during `push()` while holding back any
+   * buffer containing potential paths, URLs, Markdown links, code spans/fences, credentials, or
+   * incomplete ASCII tokens. Defaults to false (hold all prose until `flush()`).
+   */
+  readonly streamSafePrefixes?: boolean;
+}
+
+const STREAM_HOLD_CHAR_RE = /[\/\\:%~$[\]()<>`"']/;
+const STREAM_TRAILING_ASCII_TOKEN_RE = /[A-Za-z0-9._-]$/;
+const STREAM_CREDENTIAL_LEAD_RE = /(?:bearer|authorization|api[_-]?key|secret|token|password)\s*$/i;
+
+function isSafeToStreamImmediately(pending: string, mode: ChatSanitizeMode): boolean {
+  if (!pending) return false;
+  if (STREAM_HOLD_CHAR_RE.test(pending)) return false;
+  if (STREAM_TRAILING_ASCII_TOKEN_RE.test(pending)) return false;
+  if (STREAM_CREDENTIAL_LEAD_RE.test(pending)) return false;
+  if (scrubCredentialPatterns(pending) !== pending) return false;
+  if (QUICK_STAGING_HINT_RE.test(pending) || STAGING_DIRECTORY_RE.test(pending)) return false;
+  if (mode === "creator") {
+    INTERNAL_TOOL_OR_GATE_TOKEN_RE.lastIndex = 0;
+    if (INTERNAL_TOOL_OR_GATE_TOKEN_RE.test(pending)) return false;
+    INTERNAL_DIAGNOSTIC_RE.lastIndex = 0;
+    if (INTERNAL_DIAGNOSTIC_RE.test(pending)) return false;
+    INTERNAL_WINDOW_OR_BTN_RE.lastIndex = 0;
+    if (INTERNAL_WINDOW_OR_BTN_RE.test(pending)) return false;
+  }
+  return true;
+}
+
 /**
- * Holds display prose until the typed success boundary. Chunk boundaries cannot
- * prove that a URL, quoted path, or Markdown construct is complete.
+ * Holds display prose until the typed success boundary (or, when `streamSafePrefixes` is enabled,
+ * emits only provably safe prefixes that cannot be part of a split URL, path, or secret).
  */
 export class SafePrefixStreamBuffer {
   private chunks: string[] = [];
   private closed = false;
+  private readonly streamSafePrefixes: boolean;
 
-  constructor(private readonly mode: ChatSanitizeMode = "storage") {}
+  constructor(
+    private readonly mode: ChatSanitizeMode = "storage",
+    options?: SafePrefixStreamBufferOptions,
+  ) {
+    this.streamSafePrefixes = options?.streamSafePrefixes === true;
+  }
 
-  push(chunk: string): "" {
-    if (!this.closed && chunk) this.chunks.push(chunk);
+  push(chunk: string): string {
+    if (this.closed || !chunk) return "";
+    this.chunks.push(chunk);
+    if (!this.streamSafePrefixes) return "";
+    const pending = this.chunks.join("");
+    if (isSafeToStreamImmediately(pending, this.mode)) {
+      this.chunks = [];
+      return pending;
+    }
     return "";
   }
 
@@ -1170,6 +1220,7 @@ export class SafePrefixStreamBuffer {
     if (this.closed) return "";
     const text = this.chunks.join("");
     this.discard();
+    if (!text) return "";
     return this.mode === "creator"
       ? sanitizeCreatorDisplayText(text, true)
       : sanitizeLocalPathsForStorage(text);

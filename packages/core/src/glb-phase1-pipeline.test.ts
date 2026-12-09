@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildMinimalValidGlb,
@@ -497,7 +498,7 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       });
       await writeFile(path.join(ws, "actor.glb"), bytes);
       const request = { workspaceDir: ws, inputRelPath: "actor.glb", outputRelPath: "out.glb", role: "environment_prop",
-        textureEncoding: "webp" } as const;
+        textureEncoding: "webp", useBlender: true } as const;
       if (blender.version?.startsWith("4.0.")) {
         await expect(processActorGlbInWorkspace(request)).rejects.toThrow(/Blender 4\.1\+ is required.*pbrSpecularGlossiness/);
         expect(await readdir(ws)).toEqual(["actor.glb"]);
@@ -560,7 +561,32 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
         role: "environment_prop" as const, budgetTier: "environment_prop" as const };
       const inputFile = path.join(ws, opts.inputRelPath);
       const envMaxBytes = ACTOR_ROLE_BUDGETS.environment_prop.maxBytes;
-      await writeFile(inputFile, editGlb(buildMinimalValidGlb(), (_, bin) => Buffer.concat([bin, Buffer.alloc(envMaxBytes)])));
+      const baseWebp = await sharp({
+        create: { width: 4, height: 4, channels: 4, background: { r: 120, g: 140, b: 160, alpha: 1 } },
+      })
+        .webp({ quality: 80 })
+        .toBuffer();
+      const evenBase = baseWebp.length % 2 === 1 ? Buffer.concat([baseWebp, Buffer.alloc(1)]) : baseWebp;
+      const junkLen = Math.max(0, envMaxBytes + 4096 - evenBase.length - 8);
+      const evenJunkLen = junkLen + (junkLen & 1);
+      const junkHeader = Buffer.alloc(8);
+      junkHeader.write("JUNK", 0, "ascii");
+      junkHeader.writeUInt32LE(evenJunkLen, 4);
+      const oversizedWebp = Buffer.concat([evenBase, junkHeader, Buffer.alloc(evenJunkLen)]);
+      oversizedWebp.writeUInt32LE(oversizedWebp.length - 8, 4);
+      const oversizedGlb = editGlb(buildMinimalValidGlb(), (doc, bin) => {
+        const alignPad = (4 - (bin.length % 4)) % 4;
+        const webpOffset = bin.length + alignPad;
+        doc.extensionsUsed = ["EXT_texture_webp"];
+        doc.extensionsRequired = ["EXT_texture_webp"];
+        doc.bufferViews.push({ buffer: 0, byteOffset: webpOffset, byteLength: oversizedWebp.length });
+        doc.images = [{ mimeType: "image/webp", bufferView: doc.bufferViews.length - 1 }];
+        doc.textures = [{ extensions: { EXT_texture_webp: { source: 0 } } }];
+        doc.materials = [{ name: "OversizedEnvMat", pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }];
+        doc.meshes[0].primitives[0].material = 0;
+        return Buffer.concat([bin, Buffer.alloc(alignPad), oversizedWebp]);
+      });
+      await writeFile(inputFile, oversizedGlb);
       await expect(processActorGlbInWorkspace(opts)).rejects.toThrow(/file byte budget/);
       expect(await readdir(ws)).toEqual(["actor.glb"]);
       const relaxed = await processActorGlbInWorkspace({ ...opts, preserveOriginalGeometry: true });
@@ -600,7 +626,7 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
         return Buffer.concat([bin, data]);
       });
       await writeFile(path.join(ws, "actor.glb"), bytes);
-      const opts = { workspaceDir: ws, inputRelPath: "actor.glb", role: "environment_prop" as const, textureEncoding: "webp" as const };
+      const opts = { workspaceDir: ws, inputRelPath: "actor.glb", role: "environment_prop" as const, textureEncoding: "webp" as const, useBlender: true, draco: false };
       await processActorGlbInWorkspace({ ...opts, outputRelPath: "derived.glb" });
       await processActorGlbInWorkspace({ ...opts, outputRelPath: "repeat.glb" });
       const output = await readFile(path.join(ws, "derived.glb"));
@@ -642,7 +668,7 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       });
       await writeFile(path.join(ws, "actor.glb"), bytes);
       await processActorGlbInWorkspace({
-        workspaceDir: ws, inputRelPath: "actor.glb", outputRelPath: "out.glb", role: "environment_prop", textureEncoding: "webp",
+        workspaceDir: ws, inputRelPath: "actor.glb", outputRelPath: "out.glb", role: "environment_prop", textureEncoding: "webp", useBlender: true, draco: false,
       });
       const { doc } = readGlbDocument(await readFile(path.join(ws, "out.glb")));
       expect((doc.textures as unknown[])[0]).toEqual({ source: 0, extensions: { EXT_texture_webp: { source: 3 } } });
@@ -669,6 +695,8 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
         role: "environment_prop",
         styleMode: "stylized-cel",
         maxTextureDimension: 256,
+        useBlender: true,
+        draco: false,
       });
 
       expect(res.mode).toBe("blender-normalized");

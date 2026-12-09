@@ -303,6 +303,39 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
     cancelGate.discard();
     expect(cancelGate.push("/work/src/main.ts")).toBe("");
     expect(cancelGate.flush()).toBe("");
+
+    // 4. Incremental safe-prefix streaming mode emits clean chunks live while still guaranteeing ZERO leaky frames on every 1-char & 2-way split
+    const liveClean = new SafePrefixStreamBuffer("creator", { streamSafePrefixes: true });
+    expect(liveClean.push("# 首帧镜头")).toBe("# 首帧镜头");
+    expect(liveClean.push("\n像素微缩网球场")).toBe("\n像素微缩网球场");
+    expect(liveClean.flush()).toBe("");
+
+    for (const sample of samples) {
+      for (const mode of ["storage", "creator"] as const) {
+        const liveGate = new SafePrefixStreamBuffer(mode, { streamSafePrefixes: true });
+        let cumulative = "";
+        for (const ch of sample) {
+          const piece = liveGate.push(ch);
+          if (piece) {
+            cumulative += piece;
+            expect(piece).not.toMatch(forbiddenRe);
+            expect(cumulative).not.toMatch(forbiddenRe);
+          }
+        }
+        cumulative += liveGate.flush();
+        expect(cumulative).not.toMatch(forbiddenRe);
+      }
+      for (let split = 1; split < sample.length; split += 1) {
+        const liveGate = new SafePrefixStreamBuffer("creator", { streamSafePrefixes: true });
+        const p1 = liveGate.push(sample.slice(0, split));
+        const p2 = liveGate.push(sample.slice(split));
+        const p3 = liveGate.flush();
+        expect(p1).not.toMatch(forbiddenRe);
+        expect(p2).not.toMatch(forbiddenRe);
+        expect(p3).not.toMatch(forbiddenRe);
+        expect(p1 + p2 + p3).not.toMatch(forbiddenRe);
+      }
+    }
   });
 
   it("preserves user messages verbatim and keeps Pi/ACP snapshot recovery semantics intact while cleaning assistant text", () => {

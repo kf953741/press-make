@@ -2624,6 +2624,50 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     })));
     expect(unbatchedGuardrails.repeatedPrimitiveDressingInstances).toBe(36);
     expect(unbatchedGuardrails.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    // Sculpted beveled ExtrudeGeometry warehouse props, textured PlaneGeometry labels, and sculpted GLB sub-meshes
+    // (>128 tris, non-box, non-spherical, non-polyhedron) MUST NOT false-positive PRIMITIVE_DRESSING_SPAM!
+    const makeBeveledExtrude = () => {
+      const pts: number[] = [];
+      for (let i = 0; i < 115; i++) {
+        const a = (i / 115) * Math.PI * 2;
+        const r = 1.1 + 0.35 * Math.cos(a * 4);
+        pts.push(Math.cos(a) * r, (i % 5) * 0.45, Math.sin(a) * r * 0.8);
+      }
+      return {
+        type: "ExtrudeGeometry",
+        attributes: { position: { count: 115, itemSize: 3, array: new Float32Array(pts) } },
+        index: { count: 188 * 3 },
+        boundingBox: { min: { x: -1.55, y: 0, z: -1.25 }, max: { x: 1.55, y: 2.3, z: 1.25 } },
+      };
+    };
+    const sculptedWarehouse = runVariant([
+      {
+        type: "InstancedMesh", isInstancedMesh: true, name: "storage_Part0", visible: true, count: 17,
+        castShadow: true, receiveShadow: true,
+        geometry: makeBeveledExtrude(),
+        material: { type: "MeshStandardMaterial" },
+      },
+      {
+        type: "InstancedMesh", isInstancedMesh: true, name: "storage_Part1", visible: true, count: 17,
+        castShadow: true, receiveShadow: true,
+        geometry: {
+          type: "PlaneGeometry",
+          attributes: { position: { count: 117 } },
+          index: { count: 192 * 3 },
+          boundingBox: { min: { x: -1.27, y: -0.74, z: 0 }, max: { x: 1.27, y: 0.74, z: 0 } },
+        },
+        material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+      },
+      {
+        type: "InstancedMesh", isInstancedMesh: true, name: "RivalWheelSpokes", visible: true, count: 72,
+        castShadow: true, receiveShadow: true,
+        geometry: { ...makeBeveledExtrude(), type: "BufferGeometry" },
+        material: { type: "MeshStandardMaterial" },
+      },
+    ]);
+    expect(sculptedWarehouse.repeatedPrimitiveDressingInstances).toBe(0);
+    expect(sculptedWarehouse.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM")).toBe(false);
   });
 
   it("P1 4-wheel rotation contract: verifies real articulated 4-wheel spin, front-only steer, stationary calipers, and rejects static/fallback/rear-steer/spinning-caliper rigs", () => {

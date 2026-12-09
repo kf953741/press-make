@@ -265,7 +265,8 @@ export async function enhancePromptOp(
   }
   const isolatedWorkspaceDir = path.join(tmpRoot, "workspace");
   const isolatedPrivateTmpDir = path.join(tmpRoot, "tmp");
-  const enhanceStreamGate = new SafePrefixStreamBuffer("creator");
+  const enhanceStreamGate = new SafePrefixStreamBuffer("creator", { streamSafePrefixes: true });
+  let emittedEnhanceChars = 0;
   const onAbortStream = () => enhanceStreamGate.discard();
   opts?.signal?.addEventListener("abort", onAbortStream, { once: true });
   try {
@@ -354,7 +355,16 @@ export async function enhancePromptOp(
               recordedFirstChunk = true;
               opts?.telemetryObserver?.onProviderFirstChunk(performance.now() - providerRunStartMs);
             }
-            enhanceStreamGate.push(ev.text);
+            const safeDelta = enhanceStreamGate.push(ev.text);
+            if (safeDelta && !preparingOriginal) {
+              emittedEnhanceChars += safeDelta.length;
+              host.emit({
+                type: "enhance_prompt_delta",
+                requestId: enhanceRequestId,
+                delta: safeDelta,
+                totalChars: emittedEnhanceChars,
+              }, attemptId, enhanceRequestId);
+            }
           }
         },
       );
@@ -425,11 +435,12 @@ export async function enhancePromptOp(
     // Preparation receives a structured JSON brief. Its display text is projected
     // after interpretation in StudioHost, so the draft never displays raw JSON.
     if (tailDelta && !preparingOriginal) {
+      emittedEnhanceChars += tailDelta.length;
       host.emit({
         type: "enhance_prompt_delta",
         requestId: enhanceRequestId,
         delta: tailDelta,
-        totalChars: tailDelta.length,
+        totalChars: emittedEnhanceChars,
       }, attemptId, enhanceRequestId);
     }
     return parsedResult;

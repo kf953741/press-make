@@ -48,6 +48,20 @@ it("exercises a visible author-defined touch movement control instead of an iner
     await probe;
     expect(send).toHaveBeenLastCalledWith("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     send.mockClear();
+
+    // Slow software-WebGL observation (>340ms) MUST keep held movement pressed until observe() completes!
+    let finishSlowObserve!: () => void;
+    const slowObserve = vi.fn(() => new Promise<void>((resolve) => { finishSlowObserve = resolve; }));
+    const slowProbe = withQualityGameplayInput(send, target, true, slowObserve);
+    await vi.advanceTimersByTimeAsync(900);
+    expect(slowObserve).toHaveBeenCalledOnce();
+    expect(send.mock.calls).toEqual([["Input.dispatchTouchEvent", {
+      type: "touchStart", touchPoints: [{ x: 80, y: 622, id: 1 }],
+    }]]);
+    finishSlowObserve();
+    await slowProbe;
+    expect(send).toHaveBeenLastCalledWith("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    send.mockClear();
     observe.mockClear();
     await withQualityGameplayInput(send, null, true, observe);
     expect(send).not.toHaveBeenCalled();

@@ -1118,8 +1118,10 @@ rl.on("line", (line) => {
     });
     expect(unknownKey.ok).toBe(false);
     expect(unknownKey.text).toContain("Unsupported parameter(s)");
-    expect(unknownKey.text).toContain("targetPolycount");
-    expect(unknownKey.text).toContain("decimateRatio");
+    expect(unknownKey.text).toContain("<unknown field>");
+    expect(unknownKey.text).toContain("Allowed parameters:");
+    expect(unknownKey.text).not.toContain("targetPolycount");
+    expect(unknownKey.text).not.toContain("decimateRatio");
     expect(treeReport.valid).toBe(true);
   });
 });

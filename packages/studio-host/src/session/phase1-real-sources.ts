@@ -294,7 +294,7 @@ const threeScene = new SkywardThreeScene(
   handleEvents,
 );
 
-const declaredEntities = (editableDocFile.entities ?? []) as Array<{
+const declaredEntities = (editableDocFile.entities ?? []) as unknown as Array<{
   entityId: string;
   sceneId?: string;
   label: string;
@@ -354,7 +354,7 @@ const getBridgeObjects = (): StageDirectEditObject[] => {
 
 const stageBridge = createStageDirectEditBridge({
   getObjects: getBridgeObjects,
-  tuningSpecs: configFile.specs as StageTuningParamSpec[],
+  tuningSpecs: configFile.specs as unknown as StageTuningParamSpec[],
   getTuning: () => ({ ...tuningValues }),
   trustedOrigins: resolveTrustedBridgeOrigins(),
   onLiveTuningPatch: (patch) => {
@@ -488,7 +488,7 @@ type CeramicTuning = {
   reducedMotion: boolean;
 };
 
-const declaredEntities = (editableDocFile.entities ?? []) as Array<{
+const declaredEntities = (editableDocFile.entities ?? []) as unknown as Array<{
   entityId: string;
   sceneId?: string;
   label: string;
@@ -551,7 +551,7 @@ const game = createOriginalThreeGame<CeramicTuning>({
   title: "Ceramic Pottery Studio 3D",
   subtitle: "旋转陶艺拉坯与实时釉面/镜头直操工坊",
   defaultSceneId: "main",
-  config: configFile as { schemaVersion: 1; specs: Array<{ key: string; type: "number" | "boolean"; min?: number; max?: number; step?: number }>; values: CeramicTuning },
+  config: configFile as unknown as { schemaVersion: 1; specs: Array<{ key: string; type: "number" | "boolean"; min?: number; max?: number; step?: number }>; values: CeramicTuning },
   cameraEntityId: "studio-camera",
   cameraLabel: camDecl?.label ?? "工坊主镜头",
   cameraTuningKeys: camDecl?.tuningKeys ?? ["orbitDamping", "reducedMotion"],
@@ -708,7 +708,7 @@ const stageBridge = createStageDirectEditBridge({
       ...(obj.editableProps ? { editableProps: obj.editableProps as StageEditablePropSpec[] } : {}),
       ...(obj.props ? { props: obj.props as Record<string, StageEditablePropValue> } : {}),
     })) as StageDirectEditObject[],
-  tuningSpecs: configFile.specs as StageTuningParamSpec[],
+  tuningSpecs: configFile.specs as unknown as StageTuningParamSpec[],
   getTuning: () => ({ ...game.getTuning() }),
   trustedOrigins: resolveTrustedBridgeOrigins(),
   applyInitialEditableDocument: false, // createOriginalThreeGame already hydrated #pm-editable-document before first frame!
@@ -800,7 +800,7 @@ function hexToNumber(hex: string): number {
   return Number.isFinite(parsed) ? parsed : 0xffffff;
 }
 
-const declaredEntities = (editableDocFile.entities ?? []) as Array<{
+const declaredEntities = (editableDocFile.entities ?? []) as unknown as Array<{
   entityId: string;
   sceneId?: string;
   label: string;
@@ -977,7 +977,7 @@ function getBridgeObjects(): StageDirectEditObject[] {
 
 const stageBridge = createStageDirectEditBridge({
   getObjects: getBridgeObjects,
-  tuningSpecs: configFile.specs as StageTuningParamSpec[],
+  tuningSpecs: configFile.specs as unknown as StageTuningParamSpec[],
   getTuning: () => ({ ...tuningValues }),
   trustedOrigins: resolveTrustedBridgeOrigins(),
   onLiveTuningPatch: (patch) => {

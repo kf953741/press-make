@@ -466,7 +466,7 @@ it("renders cel point and spot lights with real WebGL attenuation", async () => 
       gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
       return pixel[0];
     }
-    function sample(light) {
+    function sample(light: THREE.PointLight | THREE.SpotLight) {
       scene.add(light);
       light.position.z = 1;
       const near = red();
@@ -480,7 +480,7 @@ it("renders cel point and spot lights with real WebGL attenuation", async () => 
       scene.remove(light);
       return { near, far, outOfRange, extinguished };
     }
-    window.__celLightResult = [
+    (window as Window & { __celLightResult?: Array<{ near: number; far: number; outOfRange: number; extinguished: number }> }).__celLightResult = [
       sample(new THREE.PointLight(0xffffff, 1.2, 8, 2)),
       sample(new THREE.SpotLight(0xffffff, 1.2, 8, Math.PI / 4, 0.2, 2)),
     ];

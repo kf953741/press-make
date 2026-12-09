@@ -188,7 +188,7 @@ describe("Hero presentation, drift camera framing, and signature VFX", () => {
     }
   });
 
-  it("detects fused single-mesh Corsa-style vehicles honestly and supports rotating rim fallback accents", async () => {
+  it("detects fused single-mesh Corsa-style vehicles honestly and keeps fallback rim accents static", async () => {
     const sceneA = new THREE.Scene();
     const fusedDefault = buildTexturedVoxaCorsaFixture();
     const heroDefault = createHeroPresentation(sceneA, {
@@ -217,17 +217,20 @@ describe("Hero presentation, drift camera framing, and signature VFX", () => {
     await heroAccents.ready;
 
     expect(heroAccents.getHeroInfo().rigStatus).toBe("fused-single-mesh");
+    expect(heroAccents.getHeroInfo().articulatedWheels).toBe(false);
     expect(heroAccents.wheelRig.articulated).toBe(false);
+    expect(heroAccents.wheelRig.wheelCount).toBe(0);
     expect(heroAccents.wheelRig.usingFallbackAccents).toBe(true);
-    expect(heroAccents.wheelRig.frontSteerPivots).toHaveLength(2);
-    expect(heroAccents.wheelRig.wheelSpinPivots).toHaveLength(4);
+    expect(heroAccents.wheelRig.frontSteerPivots).toHaveLength(0);
+    expect(heroAccents.wheelRig.wheelSpinPivots).toHaveLength(0);
+    expect(heroAccents.wheelGroundGroup.children).toHaveLength(4);
 
     heroAccents.setMotion({ speed: 22, steer: 0.28, slip: 0.35, brake: 0, boost: 0.5, dt: 0.1 });
-    for (const sp of heroAccents.wheelRig.frontSteerPivots) {
-      expect(sp.rotation.y).toBeCloseTo(0.28, 4);
-    }
-    for (const wp of heroAccents.wheelRig.wheelSpinPivots) {
-      expect(wp.rotation.x).toBeLessThan(-1.0);
+    for (const steerPivot of heroAccents.wheelGroundGroup.children) {
+      expect(steerPivot.rotation.y).toBe(0);
+      for (const spinPivot of steerPivot.children) {
+        expect(spinPivot.rotation.x).toBe(0);
+      }
     }
 
     heroAccents.dispose();
