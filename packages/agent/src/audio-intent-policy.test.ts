@@ -8,19 +8,27 @@ import {
   AudioIntentPolicyError,
   BUILTIN_AUDIO_LABEL_ZH,
   PROCEDURAL_AUDIO_PROVIDER_ID,
+  assertAmbientLoopFallbackAuthorized,
   assertProceduralAudioAuthorized,
   classifyAudioHttpStatus,
   classifyAudioProviderError,
+  deriveAudioFallbackSubKey,
+  formatAmbientLoopFallbackBadge,
   formatAudioExternalPendingNotice,
   formatAudioPlaybackFallbackWarning,
+  formatAudioProviderDetailedUnavailableNotice,
   formatAudioProviderUnavailableNotice,
   formatAudioUnknownOutcomeNotice,
   formatBuiltinPreviewCompletedBadge,
   formatBuiltinPreviewPendingNotice,
   formatExternalAudioVerifiedBadge,
+  parseRetryAfterHeaderMs,
   redactAudioDiagnostics,
   resolveAudioIntentPolicy,
+  resolveMusicFailureRecoveryPlan,
+  sanitizeAudioProviderDiagnosticText,
   sanitizeAudioReceipt,
+  sanitizeProviderRequestId,
   sanitizeRemoteJobId,
   verifyExternalAudioTruth,
   type AudioProvenanceReceipt,
@@ -727,6 +735,300 @@ describe("Item 68 · Explicit Audio Intent Policy & Zero Silent Procedural Fallb
         const src = await readFile(path.join(pkgRoot, rel), "utf8");
         expect(src).not.toMatch(/playwright-core/);
       }
+    });
+  });
+
+  describe("Item 99 · Music 402/429 recovery policy, ambient loop consent & anti-spoofing", () => {
+    it("allows at most one model fallback with a distinct sub-key ONLY on confirmed model_access_denied when accepted", () => {
+      const base = {
+        capability: "music" as const,
+        protocol: "elevenlabs-music" as const,
+        providerId: "elevenlabs",
+        operationId: "op-f1-race-bgm",
+        requestedModel: "music_v2_5",
+        availableModels: ["music_v2_5", "music_v1"],
+        supportsAmbientLoopAlternative: true,
+        acceptModelFallback: true,
+      };
+
+      // Allowed: explicit model_access_denied + confirmedNotExecuted + accepted + not strictly pinned
+      const allowed = resolveMusicFailureRecoveryPlan({
+        ...base,
+        classification: {
+          reasonCode: "model_invalid",
+          httpStatus: 402,
+          confirmedNotExecuted: true,
+          providerErrorCode: "model_access_denied",
+          providerErrorCategory: "model_unavailable",
+          safeDiagnostic: "requested model is not available [model_access_denied] (HTTP 402)",
+        },
+      });
+      expect(allowed.action).toBe("retry_alternate_model");
+      if (allowed.action === "retry_alternate_model") {
+        expect(allowed.fallbackModelId).toBe("music_v1");
+        expect(allowed.maxAttempts).toBe(1);
+        expect(allowed.fallbackIdempotencyKey).not.toBe(base.operationId);
+        expect(allowed.fallbackIdempotencyKey).toMatch(/^[A-Za-z0-9_-]{1,128}$/);
+        expect(allowed.fallbackIdempotencyKey).toBe(deriveAudioFallbackSubKey(base.operationId, "model", "music_v1"));
+      }
+
+      // Blocked when budget already spent (priorModelFallbackCount >= 1)
+      const exhausted = resolveMusicFailureRecoveryPlan({
+        ...base,
+        priorModelFallbackCount: 1,
+        classification: {
+          reasonCode: "model_invalid",
+          httpStatus: 402,
+          confirmedNotExecuted: true,
+          providerErrorCode: "model_access_denied",
+          providerErrorCategory: "model_unavailable",
+          safeDiagnostic: "model_access_denied",
+        },
+      });
+      expect(exhausted).toMatchObject({ action: "fail", reason: "fallback_budget_exhausted" });
+
+      // Blocked when user strictly pinned model or did not accept model fallback
+      expect(
+        resolveMusicFailureRecoveryPlan({
+          ...base,
+          strictModelRequired: true,
+          classification: {
+            reasonCode: "model_invalid",
+            httpStatus: 402,
+            confirmedNotExecuted: true,
+            providerErrorCode: "model_access_denied",
+            providerErrorCategory: "model_unavailable",
+            safeDiagnostic: "model_access_denied",
+          },
+        }),
+      ).toMatchObject({ action: "fail", reason: "strict_model_pinned", canOfferAmbientLoopFallback: true });
+
+      expect(
+        resolveMusicFailureRecoveryPlan({
+          ...base,
+          acceptModelFallback: false,
+          classification: {
+            reasonCode: "model_invalid",
+            httpStatus: 402,
+            confirmedNotExecuted: true,
+            providerErrorCode: "model_access_denied",
+            providerErrorCategory: "model_unavailable",
+            safeDiagnostic: "model_access_denied",
+          },
+        }),
+      ).toMatchObject({ action: "fail", reason: "fallback_not_accepted" });
+
+      // Blocked on endpoint/plan denial, credits/quota exhaustion, unknown 402, and unconfirmed 5xx/network
+      const forbiddenCases = [
+        { code: "subscription_required" as const, cat: "auth_or_plan" as const, status: 402, confirmed: true, reason: "endpoint_or_plan_denied", ambient: true },
+        { code: "feature_not_available" as const, cat: "auth_or_plan" as const, status: 402, confirmed: true, reason: "endpoint_or_plan_denied", ambient: true },
+        { code: "insufficient_credits" as const, cat: "credits_or_quota" as const, status: 402, confirmed: true, reason: "credits_or_quota_exhausted", ambient: false },
+        { code: "quota_exceeded" as const, cat: "credits_or_quota" as const, status: 402, confirmed: true, reason: "credits_or_quota_exhausted", ambient: false },
+        { code: undefined, cat: "payment_unknown" as const, status: 402, confirmed: true, reason: "unconfirmed_or_unknown_state", ambient: true },
+        { code: "model_access_denied" as const, cat: "model_unavailable" as const, status: 500, confirmed: false, reason: "unconfirmed_or_unknown_state", ambient: false },
+      ];
+      for (const c of forbiddenCases) {
+        const res = resolveMusicFailureRecoveryPlan({
+          ...base,
+          classification: {
+            reasonCode: "quota_or_rate_limited",
+            httpStatus: c.status,
+            confirmedNotExecuted: c.confirmed,
+            ...(c.code ? { providerErrorCode: c.code } : {}),
+            providerErrorCategory: c.cat,
+            safeDiagnostic: "diagnostic",
+          },
+        });
+        expect(res).toMatchObject({
+          action: "fail",
+          reason: c.reason,
+          canOfferAmbientLoopFallback: c.ambient,
+        });
+      }
+    });
+
+    it("handles HTTP 429 strictly via bounded Retry-After on the same model and never switches models", () => {
+      const retry = resolveMusicFailureRecoveryPlan({
+        capability: "music",
+        protocol: "elevenlabs-music",
+        providerId: "elevenlabs",
+        operationId: "op-429-test",
+        requestedModel: "music_v2_5",
+        availableModels: ["music_v2_5", "music_v1"],
+        acceptModelFallback: true,
+        classification: {
+          reasonCode: "quota_or_rate_limited",
+          httpStatus: 429,
+          confirmedNotExecuted: true,
+          providerErrorCode: "rate_limit_exceeded",
+          providerErrorCategory: "rate_or_concurrency",
+          retryAfterMs: 1200,
+          safeDiagnostic: "rate limit exceeded",
+        },
+      });
+      expect(retry).toEqual({
+        action: "retry_same_request_after_delay",
+        delayMs: 1200,
+        attemptIndex: 1,
+      });
+
+      // Excessive Retry-After or already retried fails cleanly without switching to music_v1
+      const tooLong = resolveMusicFailureRecoveryPlan({
+        capability: "music",
+        protocol: "elevenlabs-music",
+        providerId: "elevenlabs",
+        operationId: "op-429-test",
+        requestedModel: "music_v2_5",
+        availableModels: ["music_v2_5", "music_v1"],
+        acceptModelFallback: true,
+        classification: {
+          reasonCode: "quota_or_rate_limited",
+          httpStatus: 429,
+          confirmedNotExecuted: true,
+          providerErrorCode: "concurrent_limit_exceeded",
+          providerErrorCategory: "rate_or_concurrency",
+          retryAfterMs: 60_000,
+          safeDiagnostic: "concurrent limit",
+        },
+      });
+      expect(tooLong).toMatchObject({ action: "fail", reason: "rate_limit_exhausted" });
+
+      for (const providerErrorCode of ["insufficient_credits", "model_access_denied"] as const) {
+        const conflicting = resolveMusicFailureRecoveryPlan({
+          capability: "music",
+          protocol: "elevenlabs-music",
+          providerId: "elevenlabs",
+          operationId: "op-429-conflict",
+          requestedModel: "music_v2_5",
+          availableModels: ["music_v2_5", "music_v1"],
+          acceptModelFallback: true,
+          classification: {
+            reasonCode: "quota_or_rate_limited",
+            httpStatus: 429,
+            confirmedNotExecuted: true,
+            providerErrorCode,
+            providerErrorCategory: providerErrorCode === "insufficient_credits" ? "credits_or_quota" : "model_unavailable",
+            retryAfterMs: 0,
+            safeDiagnostic: "provider response",
+          },
+        });
+        expect(conflicting).toMatchObject({ action: "fail", canOfferAmbientLoopFallback: false });
+      }
+    });
+
+    it("enforces explicit scope-bound consent for ambient loop replacement and prevents it from spoofing Music verification", () => {
+      const validConsent: ProceduralAudioConsent = {
+        grantedByUser: true,
+        source: "workbench_ui",
+        projectId: "proj-f1",
+        sessionId: "sess-f1",
+        operationId: "op-f1-ambient-1",
+        capability: "music",
+        alternativeKind: "ambient_loop",
+        originExternalProvider: "elevenlabs",
+        originExternalOperationId: "op-f1-music-origin",
+      };
+
+      const auth = assertAmbientLoopFallbackAuthorized({
+        capability: "music",
+        projectId: "proj-f1",
+        sessionId: "sess-f1",
+        operationId: "op-f1-ambient-1",
+        consent: validConsent,
+      });
+      expect(auth).toMatchObject({
+        authorized: true,
+        alternativeKind: "ambient_loop",
+        reasonCode: "ok_ambient_loop_fallback",
+        originExternalProvider: "elevenlabs",
+        originExternalOperationId: "op-f1-music-origin",
+      });
+      expect(auth.badgeLabel).toContain("连续氛围声");
+      expect(formatAmbientLoopFallbackBadge("ElevenLabs")).toContain("连续氛围声");
+
+      // Missing consent, wrong alternativeKind, or shadowing same operationId must throw
+      expect(() =>
+        assertAmbientLoopFallbackAuthorized({
+          capability: "music",
+          projectId: "proj-f1",
+          sessionId: "sess-f1",
+          operationId: "op-f1-ambient-1",
+        }),
+      ).toThrowError(AudioIntentPolicyError);
+      expect(() =>
+        assertAmbientLoopFallbackAuthorized({
+          capability: "music",
+          projectId: "proj-f1",
+          sessionId: "sess-f1",
+          operationId: "op-f1-music-origin",
+          consent: { ...validConsent, operationId: "op-f1-music-origin" },
+        }),
+      ).toThrowError(AudioIntentPolicyError);
+
+      // Ambient loop receipt MUST NEVER pass verifyExternalAudioTruth as verified Music
+      const wav = synthesizeProceduralWavBuffer({ preset: "bgm_ambient", seed: 7 }).wavBuffer;
+      const ambientReceipt: AudioProvenanceReceipt = {
+        projectId: "proj-f1",
+        operationId: "op-f1-ambient-1",
+        capability: "music",
+        requestedProvider: "elevenlabs",
+        requestedModel: "music_v2_5",
+        actualProvider: "elevenlabs",
+        actualModel: "eleven_text_to_sound_v3",
+        actualSource: "external",
+        state: "fallback_preview",
+        reasonCode: "ok_ambient_loop_fallback",
+        fallbackKind: "ambient_loop",
+        artifactSha256: sha256Hex(wav),
+        format: "audio/wav",
+        durationSec: 2,
+        originExternalProvider: "elevenlabs",
+        originExternalOperationId: "op-f1-music-origin",
+        firstFailureCode: "subscription_required",
+        firstFailureHttpStatus: 402,
+        firstFailureDiagnostic: "subscription upgrade required [subscription_required] (HTTP 402)",
+      };
+      const truth = verifyExternalAudioTruth({
+        receipt: ambientReceipt,
+        bytes: wav,
+        expectedProjectId: "proj-f1",
+        expectedCapability: "music",
+      });
+      expect(truth.ok).toBe(false);
+      expect(truth.reasons).toEqual(expect.arrayContaining([
+        "not_external_provider",
+        "ambient_loop_fallback_not_music",
+        "receipt_state_fallback_preview",
+      ]));
+    });
+
+    it("scrubs accounts, paths, HTML, and secrets in diagnostic sanitizer and parses Retry-After headers", () => {
+      const dirty = "<b>Failed</b> for alice@corp.test account_id=acc_123 at /Users/alice/dev/key.txt and C:\\Users\\dev\\k.txt sk_canary_secret_999";
+      const clean = sanitizeAudioProviderDiagnosticText(dirty, CANARIES, 120);
+      expect(clean).not.toMatch(/alice@corp\.test|acc_123|\/Users\/alice|C:\\Users|sk_canary_secret_999|<b>/i);
+      expect(clean.length).toBeLessThanOrEqual(120);
+      expect(sanitizeProviderRequestId("req_abc-123.45", CANARIES)).toBe("req_abc-123.45");
+      expect(sanitizeProviderRequestId("sk_canary_secret_999", CANARIES)).toBeUndefined();
+      expect(sanitizeProviderRequestId("alice@corp.test", CANARIES)).toBeUndefined();
+      expect(parseRetryAfterHeaderMs("2.5")).toBe(2500);
+      expect(parseRetryAfterHeaderMs("Thu, 09 Dec 2026 12:00:05 GMT", Date.parse("Thu, 09 Dec 2026 12:00:00 GMT"))).toBe(5000);
+      expect(parseRetryAfterHeaderMs("not-a-date")).toBeUndefined();
+
+      const unknown402Notice = formatAudioProviderDetailedUnavailableNotice({
+        providerName: "ElevenLabs",
+        capability: "music",
+        classification: {
+          reasonCode: "quota_or_rate_limited",
+          httpStatus: 402,
+          confirmedNotExecuted: true,
+          providerErrorCategory: "payment_unknown",
+          safeDiagnostic: "payment rejected (HTTP 402)",
+        },
+        canOfferAmbientLoop: true,
+      });
+      expect(unknown402Notice).toContain("HTTP 402");
+      expect(unknown402Notice).toContain("未提供具体原因");
+      expect(unknown402Notice).toContain("连续氛围声");
     });
   });
 });
