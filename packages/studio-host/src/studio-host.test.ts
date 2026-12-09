@@ -28,6 +28,7 @@ import {
   computeUnifiedTextDiff,
   extractChatHistoryFromSnapshot,
   extractZipEntries,
+  renameInactiveProjectAtDirOp,
   verifyItchHtml5Zip,
   type SecretCipherBackend,
   type StudioMediaProviderHandle,
@@ -4323,6 +4324,231 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(lastMsg?.text).not.toContain("file://");
       expect(lastMsg?.text).not.toContain("pressmake-staging");
     } finally {
+      await host.closeProject().catch(() => {});
+    }
+  }, 60_000);
+
+  it("Item 95: safely renames during an active same-Host Agent turn without releasing its lease, enforces expectedName/fake-lease/other-PID/session guards, repairs stale mirror without CAS bump, and supports inactive project rename", async () => {
+    const projectDir = path.join(tmpRoot, "item95-active-turn-rename");
+    const turnCtrl: { inside: (() => void) | null; release: (() => void) | null } = {
+      inside: null,
+      release: null,
+    };
+    const turnInsideGate = new Promise<void>((resolve) => {
+      turnCtrl.inside = resolve;
+    });
+    const releaseTurn = new Promise<void>((resolve) => {
+      turnCtrl.release = resolve;
+    });
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: ({ project, initialSnapshot }) => {
+        const snapshot: SessionSnapshot = initialSnapshot ?? {
+          formatVersion: 1,
+          adapterKind: "mock",
+          provider: "mock",
+          modelId: "mock-1",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        };
+        return {
+          adapterKind: "mock",
+          async run(req: CodingRunRequest): Promise<CodingRunResult> {
+            turnCtrl.inside?.();
+            await releaseTurn;
+            return {
+              attemptId: req.attemptId,
+              disposition: "settled",
+              settled: true,
+              cancelled: false,
+              finalText: `Completed for ${project.projectId}`,
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0.001,
+              provider: "mock",
+              modelId: "mock-1",
+              snapshot: { ...snapshot, savedAt: new Date().toISOString() },
+            };
+          },
+          async cancel() {},
+          async awaitSettled() {},
+          async exportSnapshot() {
+            return snapshot;
+          },
+          async restore() {},
+        };
+      },
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "写实 F1 赛车游戏",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const v1 = await host.ensureV1Bootstrapped(base);
+      expect(v1?.committed).toBe(true);
+      const beforeTurn = await host.getProjectState();
+      const dirStatBefore = await lstat(projectDir, { bigint: true });
+      const casBefore = beforeTurn.pointers.casVersion;
+      const revBefore = beforeTurn.pointers.previewRev;
+
+      const turnPromise = host.submitAgentTurn({
+        projectId: beforeTurn.project.projectId,
+        projectSessionId: beforeTurn.projectSessionId,
+        prompt: "调整一点玩家速度",
+        expectedRevision: beforeTurn.pointers.previewRev!,
+        expectedCasVersion: beforeTurn.pointers.casVersion,
+      });
+      await turnInsideGate;
+
+      const metaDir = path.join(projectDir, ".pressmake");
+      const observer = new LocalLedger(path.join(metaDir, "ledger.sqlite"));
+      try {
+        const activeSyncBefore = observer.getProjectSyncState(beforeTurn.project.projectId);
+        expect(activeSyncBefore?.activeAttemptId).toBeTruthy();
+        expect(activeSyncBefore?.activeOwnerPid).toBe(process.pid);
+
+        // 1. Validation & conflict guards during active turn
+        await expect(host.renameProject({ ...base, name: "   " })).rejects.toThrow();
+        await expect(host.renameProject({ ...base, name: "a".repeat(81) })).rejects.toThrow();
+        await expect(host.renameProject({ ...base, name: "Bad\nName" })).rejects.toThrow();
+        await expect(host.renameProject({ ...base, name: `Bad\ud800Surrogate` })).rejects.toThrow();
+        await expect(
+          host.renameProject({ projectId: base.projectId, projectSessionId: "00000000-0000-4000-8000-000000000000", name: "Wrong Session" }),
+        ).rejects.toThrow();
+        await expect(
+          host.renameProject({ ...base, name: "New Name", expectedName: "Stale Expected Name" }),
+        ).rejects.toMatchObject({ code: "RENAME_NAME_CONFLICT" });
+
+        // 2. Rename DURING active Agent turn succeeds while keeping activeAttemptId & lease intact!
+        const renamedDuringTurn = await host.renameProject({
+          ...base,
+          name: "摩纳哥夜赛 🏎️ <img>",
+          expectedName: "写实 F1 赛车游戏",
+        });
+        expect(renamedDuringTurn.project.name).toBe("摩纳哥夜赛 🏎️ <img>");
+        expect(renamedDuringTurn.syncState.activeAttemptId).toBe(activeSyncBefore!.activeAttemptId);
+        expect(renamedDuringTurn.activeTurn?.attemptId).toBe(activeSyncBefore!.activeAttemptId);
+        expect(renamedDuringTurn.pointers.casVersion).toBe(casBefore);
+        expect(renamedDuringTurn.pointers.previewRev).toBe(revBefore);
+
+        const activeSyncAfter = observer.getProjectSyncState(beforeTurn.project.projectId);
+        expect(activeSyncAfter?.activeAttemptId).toBe(activeSyncBefore!.activeAttemptId);
+        expect(activeSyncAfter?.activeOwnerPid).toBe(process.pid);
+        expect(observer.getProject(beforeTurn.project.projectId)?.name).toBe("摩纳哥夜赛 🏎️ <img>");
+        const mirrorAfter = JSON.parse(await readFile(path.join(metaDir, "project.json"), "utf8"));
+        expect(mirrorAfter.name).toBe("摩纳哥夜赛 🏎️ <img>");
+      } finally {
+        observer.close();
+      }
+
+      // Release the active Agent turn -> turn completes normally without losing the new name!
+      turnCtrl.release?.();
+      const turnRes = await turnPromise;
+      expect(turnRes.committed, turnRes.errorMessage).toBe(true);
+      const afterTurn = await host.getProjectState();
+      expect(afterTurn.project.name).toBe("摩纳哥夜赛 🏎️ <img>");
+      const dirStatAfter = await lstat(projectDir, { bigint: true });
+      expect(dirStatAfter.dev).toBe(dirStatBefore.dev);
+      expect(dirStatAfter.ino).toBe(dirStatBefore.ino);
+
+      // 3. Reject fake same-PID maintenance lease held externally (not a trusted Host Agent turn!)
+      const externalLedger = new LocalLedger(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+      const fakeLease = externalLedger.acquireMaintenanceLease(beforeTurn.project.projectId);
+      expect(fakeLease.leaseId).toBeTruthy();
+      try {
+        await expect(host.renameProject({ ...base, name: "Should Reject Fake Lease" })).rejects.toThrow();
+      } finally {
+        externalLedger.releaseMaintenanceLease(beforeTurn.project.projectId, fakeLease.leaseId);
+        externalLedger.close();
+      }
+
+      // 4. Reject another live process's active lease (use process.ppid so OS PID liveness check confirms alive)
+      const otherLivePid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : 1;
+      const db = new DatabaseSync(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+      try {
+        db.prepare(
+          `UPDATE projects SET active_attempt_id = ?, active_owner_pid = ?, updated_at = ? WHERE project_id = ?`,
+        ).run("other-proc-att", otherLivePid, new Date().toISOString(), beforeTurn.project.projectId);
+      } finally {
+        db.close();
+      }
+      await expect(host.renameProject({ ...base, name: "Should Reject Other Pid" })).rejects.toThrow();
+      const dbClean = new DatabaseSync(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+      try {
+        dbClean.prepare(
+          `UPDATE projects SET active_attempt_id = NULL, active_owner_pid = NULL WHERE project_id = ?`,
+        ).run(beforeTurn.project.projectId);
+      } finally {
+        dbClean.close();
+      }
+
+      // 5. Crash between ledger commit & mirror replace: stale project.json heals on reopen without CAS bump, preserving preparedOriginal!
+      const markerPath = path.join(projectDir, ".pressmake", "project.json");
+      const markerObj = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+      await writeFile(markerPath, JSON.stringify({ ...markerObj, name: "Stale Crash Mirror", preparedOriginal: true }, null, 2), "utf8");
+      const casBeforeReopen = (await host.getProjectState()).pointers.casVersion;
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(reopened.project.name).toBe("摩纳哥夜赛 🏎️ <img>");
+      expect(reopened.pointers.casVersion).toBe(casBeforeReopen);
+      const healedMirror = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+      expect(healedMirror.name).toBe("摩纳哥夜赛 🏎️ <img>");
+      expect(healedMirror.preparedOriginal).toBe(true);
+      await host.closeProject();
+
+      // 6. Inactive project rename via renameInactiveProjectAtDirOp (never opens project in Host!)
+      const inactiveRes = await renameInactiveProjectAtDirOp({
+        projectId: beforeTurn.project.projectId,
+        workspaceDir: projectDir,
+        name: "离线改名 🏁",
+        expectedName: "摩纳哥夜赛 🏎️ <img>",
+      });
+      expect(inactiveRes.name).toBe("离线改名 🏁");
+      const mirrorInactive = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+      expect(mirrorInactive.name).toBe("离线改名 🏁");
+      expect(mirrorInactive.preparedOriginal).toBe(true);
+      await expect(
+        renameInactiveProjectAtDirOp({
+          projectId: beforeTurn.project.projectId,
+          workspaceDir: projectDir,
+          name: "冲突改名",
+          expectedName: "摩纳哥夜赛 🏎️ <img>",
+        }),
+      ).rejects.toMatchObject({ code: "RENAME_NAME_CONFLICT" });
+      await expect(
+        renameInactiveProjectAtDirOp({
+          projectId: "wrong-project-id",
+          workspaceDir: projectDir,
+          name: "Wrong ID",
+        }),
+      ).rejects.toThrow();
+
+      // Inactive rename rejects active live lease
+      const liveLockLedger = new LocalLedger(path.join(projectDir, ".pressmake", "ledger.sqlite"));
+      const liveLease = liveLockLedger.acquireMaintenanceLease(beforeTurn.project.projectId);
+      expect(liveLease.leaseId).toBeTruthy();
+      try {
+        await expect(
+          renameInactiveProjectAtDirOp({
+            projectId: beforeTurn.project.projectId,
+            workspaceDir: projectDir,
+            name: "Should Fail Busy",
+          }),
+        ).rejects.toThrow();
+      } finally {
+        liveLockLedger.releaseMaintenanceLease(beforeTurn.project.projectId, liveLease.leaseId);
+        liveLockLedger.close();
+      }
+    } finally {
+      turnCtrl.release?.();
       await host.closeProject().catch(() => {});
     }
   }, 60_000);

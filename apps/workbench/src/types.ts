@@ -749,6 +749,20 @@ export interface SlotPreviewExpectation {
   adoptedPath: string;
 }
 
+export interface InstantOriginalRequest {
+  creationId: string;
+  verifyOnly?: boolean;
+  projectId?: string;
+  expectedManagedRoot?: string;
+}
+
+export interface RenameInactiveProjectResult {
+  projectId: string;
+  workspaceDir: string;
+  name: string;
+  updatedAt: string;
+}
+
 export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBridge> {
   getDesktopInfo(): Promise<DesktopInfo>;
   getHostStatus(): Promise<Record<string, unknown>>;
@@ -759,6 +773,13 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     skeletonId?: string;
     initialPrompt?: string;
     preparationId?: string;
+    instantOriginal?: InstantOriginalRequest;
+    originalRecovery?: {
+      creationId: string;
+      verifyOnly?: boolean;
+      projectId?: string;
+      expectedWorkspaceDir?: string;
+    };
     autoBootstrapV1?: boolean;
   }): Promise<StudioProjectSnapshot>;
   createProjectAtAuthorizedDir(req: {
@@ -969,6 +990,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectId: string;
     projectSessionId: string;
     prompt: string;
+    originalPrompt?: string;
     expectedRevision: number;
     expectedCasVersion: number;
     selectedObject?: StableObjectRef;
@@ -1460,7 +1482,14 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectId: string;
     projectSessionId: string;
     name: string;
+    expectedName?: string;
   }): Promise<StudioProjectSnapshot>;
+  renameProject(req: {
+    projectId: string;
+    workspaceDir: string;
+    name: string;
+    expectedName?: string;
+  }): Promise<RenameInactiveProjectResult>;
   deleteProject(req: {
     workspaceDir: string;
     projectId?: string;

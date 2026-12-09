@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
@@ -353,9 +354,956 @@ export interface PackagedSmokeVerificationParams {
   registerDesktopIpc: typeof registerDesktopIpc;
 }
 
+interface Item95TimingSample {
+  label: string;
+  tier: "cold" | "warm" | "after_previous";
+  connected: boolean;
+  hasImage: boolean;
+  engineId: string;
+  workspaceMs: number;
+  projectId: string;
+  workspaceDir: string;
+  name: string;
+}
+
+interface Item95Phase1Report {
+  ok: boolean;
+  error?: string;
+  samples: Item95TimingSample[];
+  enhancePromptCalls: number;
+  agentTurnCalls: number;
+  receivedAttachmentNames: string[];
+  activeRenameChecks: {
+    escapeCancelled: boolean;
+    imeEnterIgnored: boolean;
+    doubleTriggerSingleRename: boolean;
+    literalImgZeroNodes: boolean;
+    topNameMatches: boolean;
+    documentTitleMatches: boolean;
+    nativeTitleMatches: boolean;
+    survivedTurnCancel: boolean;
+    abortSignalFired: boolean;
+    sameDevIno: boolean;
+    ledgerNameMatches: boolean;
+    markerNameMatches: boolean;
+    recentNameMatches: boolean;
+  };
+  inactiveRenameChecks: {
+    hubCardUpdated: boolean;
+    activePreservedDuringInactiveRename: boolean;
+    ledgerNameMatches: boolean;
+    markerNameMatches: boolean;
+  };
+  activeProject: {
+    projectId: string;
+    workspaceDir: string;
+    expectedName: string;
+    dev: number;
+    ino: number;
+  };
+  inactiveProject: {
+    projectId: string;
+    workspaceDir: string;
+    expectedName: string;
+  };
+  keylessWithImageProject: {
+    projectId: string;
+    workspaceDir: string;
+    expectedPrompt: string;
+    expectedName: string;
+    composerAttachmentRestoredInPhase1: boolean;
+  };
+}
+
+interface Item95Phase2Report {
+  ok: boolean;
+  error?: string;
+  bootEnhanceCalls: number;
+  bootAgentTurnCalls: number;
+  ledgerNameMatches: boolean;
+  markerNameMatches: boolean;
+  sameDevIno: boolean;
+  recentListsRenamedActive: boolean;
+  recentListsRenamedInactive: boolean;
+  hubActiveNameMatches: boolean;
+  hubActiveLiteralImgZeroNodes: boolean;
+  hubInactiveNameMatches: boolean;
+  reopenedSameIdentity: boolean;
+  reopenedTopNameMatches: boolean;
+  reopenedDocumentTitleMatches: boolean;
+  reopenedNativeTitleMatches: boolean;
+  keylessImageRestoredAcrossRestart: boolean;
+  keylessPromptRestoredAcrossRestart: boolean;
+  zeroAutoAiCallsAfterReopen: boolean;
+}
+
+function computeSmokePercentile(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[idx]!;
+}
+
+async function waitForWorkbenchReady(win: BrowserWindow): Promise<void> {
+  await win.webContents.executeJavaScript(`(async () => {
+    const deadline = Date.now() + 15000;
+    while (!window.__PM_WORKBENCH_TEST__?.waitForInit && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await window.__PM_WORKBENCH_TEST__?.waitForInit?.();
+  })()`);
+}
+
+async function waitForNativeWindowTitle(win: BrowserWindow, expected: string, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (win.getTitle() === expected) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return win.getTitle() === expected;
+}
+
+function readLedgerProjectRow(workspaceDir: string): { project_id: string; name: string } | null {
+  const db = new DatabaseSync(path.join(workspaceDir, ".pressmake", "ledger.sqlite"), { readOnly: true });
+  try {
+    return (db.prepare("SELECT project_id, name FROM projects LIMIT 1").get() as { project_id: string; name: string } | undefined) ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+async function readMarkerProjectJson(workspaceDir: string): Promise<{ projectId?: string; name?: string } | null> {
+  try {
+    const raw = await readFile(path.join(workspaceDir, ".pressmake", "project.json"), "utf8");
+    return JSON.parse(raw) as { projectId?: string; name?: string };
+  } catch {
+    return null;
+  }
+}
+
+async function measureInstantEntryInWindow(
+  win: BrowserWindow,
+  opts: {
+    prompt: string;
+    expectedTitle: string;
+    returnHomeFirst: boolean;
+    attachPngBase64?: string;
+    attachFileName?: string;
+    previousProjectId?: string | null;
+  },
+): Promise<{
+  workspaceMs: number;
+  projectId: string;
+  projectSessionId: string;
+  workspaceDir: string;
+  engineId: string;
+  name: string;
+  previewRev: number | null;
+}> {
+  return (await win.webContents.executeJavaScript(`(async () => {
+    const opts = ${JSON.stringify(opts)};
+    const appWin = document.getElementById("appWindow");
+    if (opts.returnHomeFirst && appWin?.getAttribute("data-surface") !== "home") {
+      document.getElementById("btn-rail-home")?.click();
+      const homeDeadline = performance.now() + 5000;
+      while (appWin?.getAttribute("data-surface") !== "home" && performance.now() < homeDeadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      if (appWin?.getAttribute("data-surface") !== "home") {
+        throw new Error("Failed to return to Home surface");
+      }
+      // Let home settle one frame.
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    const input = document.getElementById("inp-welcome-hero-idea");
+    if (!(input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement)) {
+      throw new Error("Missing #inp-welcome-hero-idea");
+    }
+    if (opts.attachPngBase64) {
+      const fileInput = document.querySelector("#home-composer-tools-slot #inp-composer-file");
+      if (!(fileInput instanceof HTMLInputElement)) throw new Error("Missing Home #inp-composer-file");
+      const bin = atob(opts.attachPngBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const file = new File([bytes], opts.attachFileName || "smoke-ref.png", { type: "image/png" });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      fileInput.files = dt.files;
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      const attDeadline = performance.now() + 4000;
+      while (!document.querySelector("#home-attachments-slot .composer-att-chip") && performance.now() < attDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (!document.querySelector("#home-attachments-slot .composer-att-chip")) {
+        throw new Error("Home reference attachment chip did not render");
+      }
+    }
+    input.value = opts.prompt;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    const createBtn = document.getElementById("btn-welcome-hero-create");
+    if (!(createBtn instanceof HTMLButtonElement)) throw new Error("Missing #btn-welcome-hero-create");
+    const t0 = performance.now();
+    createBtn.click();
+    const workspaceMs = await new Promise((resolve, reject) => {
+      const deadline = performance.now() + 5000;
+      const pollFrame = () => {
+        const ws = document.getElementById("creator-workspace");
+        const topName = document.getElementById("top-project-name")?.textContent?.trim();
+        const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
+        const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+        if (
+          appWin?.getAttribute("data-surface") === "workspace" &&
+          ws &&
+          !ws.hidden &&
+          !ws.hasAttribute("inert") &&
+          topName === opts.expectedTitle &&
+          (chatRect?.width ?? 0) > 100 &&
+          (chatRect?.height ?? 0) > 100 &&
+          (stageRect?.width ?? 0) > 100 &&
+          (stageRect?.height ?? 0) > 100
+        ) {
+          resolve(Math.round((performance.now() - t0) * 100) / 100);
+          return;
+        }
+        if (performance.now() > deadline) {
+          reject(new Error("Timed out waiting for instant workspace paint: surface=" + appWin?.getAttribute("data-surface") + " topName=" + topName));
+          return;
+        }
+        requestAnimationFrame(pollFrame);
+      };
+      requestAnimationFrame(pollFrame);
+    });
+    const snap = await window.pressmakeDesktop.getProjectState();
+    if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
+    if (opts.previousProjectId && snap.project.projectId === opts.previousProjectId) {
+      throw new Error("Active project did not advance to newly created v0");
+    }
+    return {
+      workspaceMs,
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      workspaceDir: snap.workspaceDir,
+      engineId: snap.project.engineId,
+      name: snap.project.name,
+      previewRev: snap.pointers.previewRev,
+    };
+  })()`)) as {
+    workspaceMs: number;
+    projectId: string;
+    projectSessionId: string;
+    workspaceDir: string;
+    engineId: string;
+    name: string;
+    previewRev: number | null;
+  };
+}
+
+async function openItem95PersistentWindow(params: PackagedSmokeVerificationParams): Promise<{
+  win: BrowserWindow;
+  sess: Session;
+  dispose: () => Promise<void>;
+}> {
+  params.ipc.dispose();
+  const sess = session.fromPartition("persist:pressmake-workbench-item95");
+  params.lockWorkbenchSession(sess, () => null);
+  params.registerWorkbenchProtocol(sess, params.rendererDir);
+  const win = new BrowserWindow({
+    show: false,
+    width: 1360,
+    height: 860,
+    title: "Press Make",
+    webPreferences: {
+      session: sess,
+      preload: params.preloadPath,
+      webgl: !params.forceCanvas2d,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      backgroundThrottling: false,
+    },
+  });
+  const ipc = params.registerDesktopIpc({
+    mainWindow: win,
+    worker: params.worker,
+    secretStore: params.secretStore,
+    aiRuntime: params.aiRuntime,
+    managedProjectsRoot: params.managedProjectsRoot,
+    isPackaged: params.isPackaged,
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+  });
+  await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+  await waitForWorkbenchReady(win);
+  return {
+    win,
+    sess,
+    dispose: async () => {
+      ipc.dispose();
+      if (!win.isDestroyed()) win.destroy();
+      sess.flushStorageData();
+      await new Promise((r) => setTimeout(r, 150));
+    },
+  };
+}
+
+async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Promise<void> {
+  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+  const origWorkerCall = params.worker.call.bind(params.worker);
+  const origRunAgentTurn = params.aiRuntime.runAgentTurn.bind(params.aiRuntime);
+  let enhancePromptCalls = 0;
+  let agentTurnCalls = 0;
+  let receivedAttachmentNames: string[] = [];
+  let turnStartedResolve: (() => void) | null = null;
+  const turnStartedPromise = new Promise<void>((r) => { turnStartedResolve = r; });
+  const liveTurnCtrl: { release: (() => void) | null } = { release: null };
+  let abortSignalFired = false;
+
+  params.worker.call = (async <T = unknown>(
+    method: Parameters<StudioWorkerBridge["call"]>[0],
+    reqParams?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> => {
+    if (method === "enhancePrompt") {
+      enhancePromptCalls += 1;
+      throw new Error("Item 95 instant original must NEVER call enhancePrompt");
+    }
+    return origWorkerCall<T>(method, reqParams, timeoutMs);
+  }) as typeof params.worker.call;
+  params.aiRuntime.runAgentTurn = async (turn) => {
+    agentTurnCalls += 1;
+    throw new Error(`Unexpected keyless runAgentTurn before connected sample (attempt=${turn.request.attemptId})`);
+  };
+
+  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  try {
+    persistHandle = await openItem95PersistentWindow(params);
+    const win = persistHandle.win;
+    const pngBase64 = makeSmokePng(4, 4, [220, 48, 38]).toString("base64");
+    const samples: Item95TimingSample[] = [];
+
+    // Sample 1: Cold keyless 2D
+    const s1 = await measureInstantEntryInWindow(win, {
+      prompt: "做一个 2D 像素风霓虹屋顶跳跃游戏",
+      expectedTitle: "2D 像素风霓虹屋顶跳跃游戏",
+      returnHomeFirst: false,
+    });
+    samples.push({
+      label: "cold-keyless-2d",
+      tier: "cold",
+      connected: false,
+      hasImage: false,
+      engineId: s1.engineId,
+      workspaceMs: s1.workspaceMs,
+      projectId: s1.projectId,
+      workspaceDir: s1.workspaceDir,
+      name: s1.name,
+    });
+
+    // Sample 2: Warm keyless F1 3D (after previous project)
+    const s2 = await measureInstantEntryInWindow(win, {
+      prompt: "帮我做个写实f1赛车游戏",
+      expectedTitle: "写实 F1 赛车游戏",
+      returnHomeFirst: true,
+      previousProjectId: s1.projectId,
+    });
+    samples.push({
+      label: "warm-keyless-f1-3d",
+      tier: "after_previous",
+      connected: false,
+      hasImage: false,
+      engineId: s2.engineId,
+      workspaceMs: s2.workspaceMs,
+      projectId: s2.projectId,
+      workspaceDir: s2.workspaceDir,
+      name: s2.name,
+    });
+
+    // Sample 3: Warm keyless 2D with real PNG attachment (persisted to IDB for Phase 2 restart verification)
+    const keylessImgPrompt = "做一个 2D 海岛送货冒险游戏";
+    const s3 = await measureInstantEntryInWindow(win, {
+      prompt: keylessImgPrompt,
+      expectedTitle: "2D 海岛送货冒险游戏",
+      returnHomeFirst: true,
+      attachPngBase64: pngBase64,
+      attachFileName: "item95-keyless-ref.png",
+      previousProjectId: s2.projectId,
+    });
+    const keylessImgState = (await win.webContents.executeJavaScript(`(async () => {
+      const deadline = Date.now() + 4000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        const chip = document.querySelector("#composer-attachments-row .composer-att-chip");
+        const rawDrafts = localStorage.getItem("pressmake.instantOriginalDrafts.v2");
+        const parsed = rawDrafts ? JSON.parse(rawDrafts) : null;
+        const matched = parsed?.records?.find?.((r) => r.projectId === ${JSON.stringify(s3.projectId)});
+        if (chip && matched && matched.attachmentState === "ready") {
+          ready = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return {
+        ready,
+        composerValue: document.getElementById("composer-input")?.value ?? "",
+        chipCount: document.querySelectorAll("#composer-attachments-row .composer-att-chip").length,
+      };
+    })()`)) as { ready: boolean; composerValue: string; chipCount: number };
+    samples.push({
+      label: "warm-keyless-2d-image",
+      tier: "after_previous",
+      connected: false,
+      hasImage: true,
+      engineId: s3.engineId,
+      workspaceMs: s3.workspaceMs,
+      projectId: s3.projectId,
+      workspaceDir: s3.workspaceDir,
+      name: s3.name,
+    });
+
+    // Sample 4 & 5: Additional warm after-previous-project samples (2D & 3D)
+    const s4 = await measureInstantEntryInWindow(win, {
+      prompt: "做一个横版像素跑酷游戏",
+      expectedTitle: "横版像素跑酷游戏",
+      returnHomeFirst: true,
+      previousProjectId: s3.projectId,
+    });
+    samples.push({
+      label: "warm-keyless-2d-2",
+      tier: "warm",
+      connected: false,
+      hasImage: false,
+      engineId: s4.engineId,
+      workspaceMs: s4.workspaceMs,
+      projectId: s4.projectId,
+      workspaceDir: s4.workspaceDir,
+      name: s4.name,
+    });
+
+    const s5 = await measureInstantEntryInWindow(win, {
+      prompt: "做一个 3D 雪山滑雪竞速游戏",
+      expectedTitle: "3D 雪山滑雪竞速游戏",
+      returnHomeFirst: true,
+      previousProjectId: s4.projectId,
+    });
+    samples.push({
+      label: "warm-keyless-3d-2",
+      tier: "warm",
+      connected: false,
+      hasImage: false,
+      engineId: s5.engineId,
+      workspaceMs: s5.workspaceMs,
+      projectId: s5.projectId,
+      workspaceDir: s5.workspaceDir,
+      name: s5.name,
+    });
+
+    // Configure local BYOK credentials + reload workbench so isAiReady() is genuinely true without external network!
+    await win.webContents.executeJavaScript(`(async () => {
+      await window.pressmakeDesktop.setProviderSecret({
+        providerId: "custom-openai",
+        secret: "sk-item95-smoke-local-only",
+      });
+      const settings = await window.pressmakeDesktop.getAiSettings();
+      await window.pressmakeDesktop.saveAiSettings({
+        ...settings,
+        activeEngine: "pi-byok",
+        byok: {
+          presetId: "custom-openai",
+          providerId: "custom-openai",
+          modelId: "gpt-4o-mini",
+          baseUrl: "http://127.0.0.1:9/v1",
+          apiProtocol: "openai-completions",
+        },
+      });
+      await window.pressmakeDesktop.closeProject();
+    })()`);
+    await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+    await waitForWorkbenchReady(win);
+
+    // Intercept runAgentTurn in-process (zero network) and hold the real SQLite activeAttemptId lease open while we rename!
+    params.aiRuntime.runAgentTurn = async (turn, onEvent, signal) => {
+      agentTurnCalls += 1;
+      receivedAttachmentNames = (turn.request.userAttachments ?? [])
+        .map((a) => a.name)
+        .filter((name): name is string => typeof name === "string");
+      onEvent({
+        type: "assistant_delta",
+        attemptId: turn.request.attemptId,
+        text: "正在搭建写实 F1 赛车原型…",
+        timestamp: new Date().toISOString(),
+      });
+      turnStartedResolve?.();
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          abortSignalFired = true;
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          abortSignalFired = true;
+          resolve();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        liveTurnCtrl.release = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+      });
+      return {
+        attemptId: turn.request.attemptId,
+        disposition: "cancelled",
+        settled: false,
+        cancelled: true,
+        finalText: "",
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        provider: "smoke",
+        modelId: "smoke",
+        snapshot: turn.initialSnapshot ?? {
+          provider: "smoke",
+          modelId: "smoke",
+          adapterKind: "pi-sdk",
+          formatVersion: 1,
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        },
+      };
+    };
+
+    // Sample 6: Connected AI + real PNG image + F1 prompt -> instant workspace entry -> live Agent turn!
+    const s6 = await measureInstantEntryInWindow(win, {
+      prompt: "帮我做个写实f1赛车游戏",
+      expectedTitle: "写实 F1 赛车游戏",
+      returnHomeFirst: false,
+      attachPngBase64: pngBase64,
+      attachFileName: "item95-connected-ref.png",
+    });
+    samples.push({
+      label: "connected-f1-3d-image",
+      tier: "warm",
+      connected: true,
+      hasImage: true,
+      engineId: s6.engineId,
+      workspaceMs: s6.workspaceMs,
+      projectId: s6.projectId,
+      workspaceDir: s6.workspaceDir,
+      name: s6.name,
+    });
+
+    await Promise.race([
+      turnStartedPromise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Connected first turn did not start in time")), 8000)),
+    ]);
+
+    const statBeforeRename = await stat(s6.workspaceDir);
+    const complexName = "摩纳哥夜赛 F1 🏎️ <img>  特辑";
+    // Per HTML spec, document.title getter (and Electron page-title-updated) collapses consecutive ASCII spaces.
+    const expectedTitle = `${complexName.replace(/\s+/g, " ")} — Press Make`;
+    const inactiveNewName = "霓虹屋顶 2D 改名版";
+
+    // Exercise Titlebar rename DURING live Agent turn (Escape cancel, IME Enter ignored, double-trigger dedup, literal <img>)
+    const activeRenameUi = (await win.webContents.executeJavaScript(`(async () => {
+      const complexName = ${JSON.stringify(complexName)};
+      const btn = document.getElementById("btn-rename-project-top");
+      const editor = document.getElementById("tb-rename-editor");
+      const inp = document.getElementById("inp-rename-project-top");
+      const saveBtn = document.getElementById("btn-rename-project-save");
+      const topName = document.getElementById("top-project-name");
+      if (!btn || !editor || !(inp instanceof HTMLInputElement) || !saveBtn || !topName) {
+        throw new Error("Missing titlebar rename elements");
+      }
+
+      // 1. Escape cancels without saving
+      btn.click();
+      inp.value = "临时放弃名";
+      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      const escapeCancelled = editor.hidden && topName.textContent?.trim() === "写实 F1 赛车游戏";
+
+      // 2. IME Enter (keyCode 229) must be ignored
+      btn.click();
+      inp.value = complexName;
+      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const imeEnterIgnored = !editor.hidden && topName.textContent?.trim() === "写实 F1 赛车游戏";
+
+      // 3. Rapid double-trigger (Enter + Save click in same tick)
+      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      saveBtn.click();
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && topName.textContent !== complexName) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return {
+        escapeCancelled,
+        imeEnterIgnored,
+        doubleTriggerSingleRename: topName.textContent === complexName && editor.hidden,
+        literalImgZeroNodes: topName.querySelectorAll("img").length === 0,
+        topNameMatches: topName.textContent === complexName,
+        documentTitleMatches: document.title === ${JSON.stringify(expectedTitle)},
+      };
+    })()`)) as {
+      escapeCancelled: boolean;
+      imeEnterIgnored: boolean;
+      doubleTriggerSingleRename: boolean;
+      literalImgZeroNodes: boolean;
+      topNameMatches: boolean;
+      documentTitleMatches: boolean;
+    };
+    const nativeTitleMatches = await waitForNativeWindowTitle(win, expectedTitle, 2000);
+
+    // Rename INACTIVE project (s1) inside Projects Hub while active F1 project & live Agent turn stay open and running!
+    const inactiveRenameUi = (await win.webContents.executeJavaScript(`(async () => {
+      const inactiveDir = ${JSON.stringify(s1.workspaceDir)};
+      const inactiveNewName = ${JSON.stringify(inactiveNewName)};
+      const activeExpectedName = ${JSON.stringify(complexName)};
+      document.getElementById("btn-open-project-top")?.click();
+      const deadline = Date.now() + 4000;
+      let card = null;
+      while (Date.now() < deadline) {
+        const cards = Array.from(document.querySelectorAll("#hub-project-grid .proj-card"));
+        card = cards.find((el) => el.dataset.hubProjectDir === inactiveDir) || null;
+        if (card) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      if (!card) throw new Error("Inactive project card not found in Hub");
+      const renameBtn = Array.from(card.querySelectorAll("button")).find((b) => b.textContent?.trim() === "重命名");
+      if (!renameBtn) throw new Error("Rename button missing on inactive Hub card");
+      renameBtn.click();
+      await new Promise((r) => requestAnimationFrame(r));
+      const freshCard = Array.from(document.querySelectorAll("#hub-project-grid .proj-card"))
+        .find((el) => el.dataset.hubProjectDir === inactiveDir);
+      const inp = freshCard?.querySelector(".proj-rename-row input");
+      if (!(inp instanceof HTMLInputElement)) throw new Error("Hub rename input missing");
+      inp.value = inactiveNewName;
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      const saveDeadline = Date.now() + 4000;
+      let updatedTitle = "";
+      while (Date.now() < saveDeadline) {
+        const curCard = Array.from(document.querySelectorAll("#hub-project-grid .proj-card"))
+          .find((el) => el.dataset.hubProjectDir === inactiveDir);
+        updatedTitle = curCard?.querySelector(".proj-card-title")?.textContent ?? "";
+        if (updatedTitle === inactiveNewName) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      document.getElementById("btn-close-hub-modal")?.click();
+      const cancelBtn = document.getElementById("btn-cancel-turn");
+      return {
+        hubCardUpdated: updatedTitle === inactiveNewName,
+        activePreservedDuringInactiveRename:
+          document.getElementById("top-project-name")?.textContent === activeExpectedName &&
+          Boolean(cancelBtn && !cancelBtn.classList.contains("hidden")),
+      };
+    })()`)) as { hubCardUpdated: boolean; activePreservedDuringInactiveRename: boolean };
+
+    // Cancel the running live Agent turn via real #btn-cancel-turn button and confirm AbortSignal + name preserved!
+    const survivedTurnCancel = (await win.webContents.executeJavaScript(`(async () => {
+      const cancelBtn = document.getElementById("btn-cancel-turn");
+      cancelBtn?.click();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && cancelBtn && !cancelBtn.classList.contains("hidden")) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      return document.getElementById("top-project-name")?.textContent === ${JSON.stringify(complexName)};
+    })()`)) as boolean;
+
+    // Close active project cleanly so SQLite WAL checkpoints cleanly before Phase 2 process launches.
+    await win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
+
+    const statAfterRename = await stat(s6.workspaceDir);
+    const activeLedger = readLedgerProjectRow(s6.workspaceDir);
+    const activeMarker = await readMarkerProjectJson(s6.workspaceDir);
+    const inactiveLedger = readLedgerProjectRow(s1.workspaceDir);
+    const inactiveMarker = await readMarkerProjectJson(s1.workspaceDir);
+    const recentAfterPhase1 = (await win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.listManagedProjects()`,
+    )) as Array<{ projectId: string; workspaceDir: string; name: string }>;
+
+    const report: Item95Phase1Report = {
+      ok: true,
+      samples,
+      enhancePromptCalls,
+      agentTurnCalls,
+      receivedAttachmentNames,
+      activeRenameChecks: {
+        ...activeRenameUi,
+        nativeTitleMatches,
+        survivedTurnCancel,
+        abortSignalFired,
+        sameDevIno: statBeforeRename.dev === statAfterRename.dev && statBeforeRename.ino === statAfterRename.ino,
+        ledgerNameMatches: activeLedger?.name === complexName && activeLedger?.project_id === s6.projectId,
+        markerNameMatches: activeMarker?.name === complexName && activeMarker?.projectId === s6.projectId,
+        recentNameMatches: recentAfterPhase1.some((p) => p.projectId === s6.projectId && p.name === complexName),
+      },
+      inactiveRenameChecks: {
+        ...inactiveRenameUi,
+        ledgerNameMatches: inactiveLedger?.name === inactiveNewName && inactiveLedger?.project_id === s1.projectId,
+        markerNameMatches: inactiveMarker?.name === inactiveNewName && inactiveMarker?.projectId === s1.projectId,
+      },
+      activeProject: {
+        projectId: s6.projectId,
+        workspaceDir: s6.workspaceDir,
+        expectedName: complexName,
+        dev: Number(statBeforeRename.dev),
+        ino: Number(statBeforeRename.ino),
+      },
+      inactiveProject: {
+        projectId: s1.projectId,
+        workspaceDir: s1.workspaceDir,
+        expectedName: inactiveNewName,
+      },
+      keylessWithImageProject: {
+        projectId: s3.projectId,
+        workspaceDir: s3.workspaceDir,
+        expectedPrompt: keylessImgPrompt,
+        expectedName: s3.name,
+        composerAttachmentRestoredInPhase1:
+          keylessImgState.ready && keylessImgState.composerValue === keylessImgPrompt && keylessImgState.chipCount === 1,
+      },
+    };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+  } catch (err) {
+    liveTurnCtrl.release?.();
+    const report = { ok: false, error: err instanceof Error ? err.stack || err.message : String(err) };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+    process.exitCode = 1;
+  } finally {
+    if (persistHandle) await persistHandle.dispose();
+    params.worker.call = origWorkerCall;
+    params.aiRuntime.runAgentTurn = origRunAgentTurn;
+  }
+}
+
+async function runItem95Phase2Smoke(params: PackagedSmokeVerificationParams): Promise<void> {
+  const outPath = process.env.PRESSMAKE_SMOKE_OUT;
+  const expectPath = process.env.PRESSMAKE_SMOKE_ITEM95_EXPECT;
+  const origWorkerCall = params.worker.call.bind(params.worker);
+  const origRunAgentTurn = params.aiRuntime.runAgentTurn.bind(params.aiRuntime);
+  let bootEnhanceCalls = 0;
+  let bootAgentTurnCalls = 0;
+  params.worker.call = (async <T = unknown>(
+    method: Parameters<StudioWorkerBridge["call"]>[0],
+    reqParams?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> => {
+    if (method === "enhancePrompt") {
+      bootEnhanceCalls += 1;
+      throw new Error("Phase 2 restart must NEVER auto-call enhancePrompt");
+    }
+    return origWorkerCall<T>(method, reqParams, timeoutMs);
+  }) as typeof params.worker.call;
+  params.aiRuntime.runAgentTurn = async () => {
+    bootAgentTurnCalls += 1;
+    throw new Error("Phase 2 restart must NEVER auto-call runAgentTurn");
+  };
+  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  try {
+    if (!expectPath) throw new Error("Missing PRESSMAKE_SMOKE_ITEM95_EXPECT");
+    const phase1 = JSON.parse(await readFile(expectPath, "utf8")) as Item95Phase1Report;
+    persistHandle = await openItem95PersistentWindow(params);
+    const win = persistHandle.win;
+    // Give boot a moment to confirm 0 automatic outbound calls.
+    await new Promise((r) => setTimeout(r, 150));
+
+    const st = await stat(phase1.activeProject.workspaceDir);
+    const ledgerRow = readLedgerProjectRow(phase1.activeProject.workspaceDir);
+    const markerJson = await readMarkerProjectJson(phase1.activeProject.workspaceDir);
+    const recentList = (await win.webContents.executeJavaScript(
+      `window.pressmakeDesktop.listManagedProjects()`,
+    )) as Array<{ projectId: string; workspaceDir: string; name: string }>;
+
+    const expectedTitle = `${phase1.activeProject.expectedName.replace(/\s+/g, " ")} — Press Make`;
+    const uiReopen = (await win.webContents.executeJavaScript(`(async () => {
+      const activeDir = ${JSON.stringify(phase1.activeProject.workspaceDir)};
+      const activeId = ${JSON.stringify(phase1.activeProject.projectId)};
+      const activeExpectedName = ${JSON.stringify(phase1.activeProject.expectedName)};
+      const inactiveDir = ${JSON.stringify(phase1.inactiveProject.workspaceDir)};
+      const inactiveExpectedName = ${JSON.stringify(phase1.inactiveProject.expectedName)};
+      const expectedTitle = ${JSON.stringify(expectedTitle)};
+
+      window.__PM_WORKBENCH_TEST__?.openProjectsHub?.();
+      const hubDeadline = Date.now() + 5000;
+      let activeCard = null;
+      let inactiveCard = null;
+      while (Date.now() < hubDeadline) {
+        const cards = Array.from(document.querySelectorAll("#hub-project-grid .proj-card"));
+        activeCard = cards.find((el) => el.dataset.hubProjectDir === activeDir) || null;
+        inactiveCard = cards.find((el) => el.dataset.hubProjectDir === inactiveDir) || null;
+        if (activeCard && inactiveCard) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      if (!activeCard || !inactiveCard) {
+        throw new Error("Expected renamed active & inactive cards in Hub after restart");
+      }
+      const activeTitleEl = activeCard.querySelector(".proj-card-title");
+      const inactiveTitleEl = inactiveCard.querySelector(".proj-card-title");
+      const hubActiveNameMatches = activeTitleEl?.textContent === activeExpectedName;
+      const hubActiveLiteralImgZeroNodes = (activeTitleEl?.querySelectorAll("img").length ?? 0) === 0;
+      const hubInactiveNameMatches = inactiveTitleEl?.textContent === inactiveExpectedName;
+
+      // Open the renamed active project from Hub
+      const openBtn = Array.from(activeCard.querySelectorAll("button")).find((b) => b.textContent?.trim() === "打开");
+      if (!openBtn) throw new Error("Open button missing on Hub card");
+      openBtn.click();
+      const wsDeadline = Date.now() + 5000;
+      while (Date.now() < wsDeadline && document.getElementById("appWindow")?.getAttribute("data-surface") !== "workspace") {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+      const snap = await window.pressmakeDesktop.getProjectState();
+      return {
+        hubActiveNameMatches,
+        hubActiveLiteralImgZeroNodes,
+        hubInactiveNameMatches,
+        reopenedSameIdentity: Boolean(snap && snap.project.projectId === activeId && snap.workspaceDir === activeDir),
+        reopenedTopNameMatches: document.getElementById("top-project-name")?.textContent === activeExpectedName,
+        reopenedDocumentTitleMatches: document.title === expectedTitle,
+      };
+    })()`)) as {
+      hubActiveNameMatches: boolean;
+      hubActiveLiteralImgZeroNodes: boolean;
+      hubInactiveNameMatches: boolean;
+      reopenedSameIdentity: boolean;
+      reopenedTopNameMatches: boolean;
+      reopenedDocumentTitleMatches: boolean;
+    };
+    const reopenedNativeTitleMatches = await waitForNativeWindowTitle(win, expectedTitle, 2000);
+
+    // Also reopen the keyless-with-image v0 project across process restart and verify IDB PNG attachment recovery!
+    const keylessReopen = (await win.webContents.executeJavaScript(`(async () => {
+      const targetDir = ${JSON.stringify(phase1.keylessWithImageProject.workspaceDir)};
+      const expectedPrompt = ${JSON.stringify(phase1.keylessWithImageProject.expectedPrompt)};
+      window.__PM_WORKBENCH_TEST__?.openProjectsHub?.();
+      const deadline = Date.now() + 5000;
+      let card = null;
+      while (Date.now() < deadline) {
+        card = Array.from(document.querySelectorAll("#hub-project-grid .proj-card"))
+          .find((el) => el.dataset.hubProjectDir === targetDir) || null;
+        if (card) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      if (!card) throw new Error("Keyless-with-image project card not found after restart");
+      const openBtn = Array.from(card.querySelectorAll("button")).find((b) => b.textContent?.trim() === "打开");
+      openBtn?.click();
+      const restoreDeadline = Date.now() + 5000;
+      let restoredImgSrc = "";
+      let composerVal = "";
+      while (Date.now() < restoreDeadline) {
+        composerVal = document.getElementById("composer-input")?.value ?? "";
+        restoredImgSrc = document.querySelector("#composer-attachments-row .composer-att-chip img")?.getAttribute("src") ?? "";
+        if (composerVal === expectedPrompt && restoredImgSrc.startsWith("data:image/png;base64,")) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return {
+        promptRestored: composerVal === expectedPrompt,
+        imageRestored: restoredImgSrc.startsWith("data:image/png;base64,"),
+      };
+    })()`)) as { promptRestored: boolean; imageRestored: boolean };
+
+    await win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
+
+    const report: Item95Phase2Report = {
+      ok: true,
+      bootEnhanceCalls,
+      bootAgentTurnCalls,
+      ledgerNameMatches: ledgerRow?.name === phase1.activeProject.expectedName && ledgerRow?.project_id === phase1.activeProject.projectId,
+      markerNameMatches: markerJson?.name === phase1.activeProject.expectedName && markerJson?.projectId === phase1.activeProject.projectId,
+      sameDevIno: Number(st.dev) === phase1.activeProject.dev && Number(st.ino) === phase1.activeProject.ino,
+      recentListsRenamedActive: recentList.some(
+        (p) => p.projectId === phase1.activeProject.projectId && p.name === phase1.activeProject.expectedName,
+      ),
+      recentListsRenamedInactive: recentList.some(
+        (p) => p.projectId === phase1.inactiveProject.projectId && p.name === phase1.inactiveProject.expectedName,
+      ),
+      ...uiReopen,
+      reopenedNativeTitleMatches,
+      keylessImageRestoredAcrossRestart: keylessReopen.imageRestored,
+      keylessPromptRestoredAcrossRestart: keylessReopen.promptRestored,
+      zeroAutoAiCallsAfterReopen: bootEnhanceCalls === 0 && bootAgentTurnCalls === 0,
+    };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+  } catch (err) {
+    const report = { ok: false, error: err instanceof Error ? err.stack || err.message : String(err) };
+    if (outPath) {
+      await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+    process.exitCode = 1;
+  } finally {
+    if (persistHandle) await persistHandle.dispose();
+    params.worker.call = origWorkerCall;
+    params.aiRuntime.runAgentTurn = origRunAgentTurn;
+  }
+}
+
+async function spawnItem95SmokeChild(opts: {
+  isPackaged: boolean;
+  phase: "phase1" | "phase2";
+  userDataDir: string;
+  projectsRoot: string;
+  reportPath: string;
+  expectPath?: string;
+}): Promise<number> {
+  const args = opts.isPackaged
+    ? (process.platform === "darwin" ? ["--use-mock-keychain"] : [])
+    : [app.getAppPath(), ...(process.platform === "darwin" ? ["--use-mock-keychain"] : [])];
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PRESSMAKE_SMOKE_TEST: "1",
+    PRESSMAKE_SMOKE_ITEM95_PHASE: opts.phase,
+    PRESSMAKE_USER_DATA_DIR: opts.userDataDir,
+    PRESSMAKE_MANAGED_PROJECTS_ROOT: opts.projectsRoot,
+    PRESSMAKE_SMOKE_OUT: opts.reportPath,
+    ...(opts.expectPath ? { PRESSMAKE_SMOKE_ITEM95_EXPECT: opts.expectPath } : {}),
+  };
+  delete env.ELECTRON_RUN_AS_NODE;
+  return await new Promise<number>((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      env,
+      stdio: "inherit",
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`Item 95 smoke child (${opts.phase}) timed out after 60s`));
+    }, 60_000);
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code ?? 1);
+    });
+  });
+}
+
 export async function runPackagedSmokeVerification(
   params: PackagedSmokeVerificationParams,
 ): Promise<void> {
+  if (process.env.PRESSMAKE_SMOKE_ITEM95_PHASE === "phase1") {
+    await runItem95Phase1Smoke(params);
+    return;
+  }
+  if (process.env.PRESSMAKE_SMOKE_ITEM95_PHASE === "phase2") {
+    await runItem95Phase2Smoke(params);
+    return;
+  }
   const outPath = process.env.PRESSMAKE_SMOKE_OUT;
   const smokeTempRoot = path.join(os.tmpdir(), `pressmake-desktop-smoke-${Date.now().toString(36)}`);
   await mkdir(smokeTempRoot, { recursive: true });
@@ -2072,6 +3020,104 @@ export async function runPackagedSmokeVerification(
     const sharedShipCheck = startCheck("desktop_shared_ship_verification");
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
     record(sharedShipCheck, true, sharedShip);
+
+    // 25. Item 95: Real Electron instant workspace entry (< 1000ms rAF across cold/warm/after-previous/image/F1),
+    // live active-turn titlebar rename + inactive Hub rename + genuine 2nd Electron process persistence verification!
+    const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
+    const item95Root = path.join(smokeTempRoot, "item95-e2e");
+    const item95UserData = path.join(item95Root, "userData");
+    const item95Projects = path.join(item95Root, "projects");
+    const phase1Out = path.join(item95Root, "phase1-report.json");
+    const phase2Out = path.join(item95Root, "phase2-report.json");
+    await Promise.all([
+      mkdir(item95UserData, { recursive: true }),
+      mkdir(item95Projects, { recursive: true }),
+    ]);
+    const phase1Exit = await spawnItem95SmokeChild({
+      isPackaged: params.isPackaged,
+      phase: "phase1",
+      userDataDir: item95UserData,
+      projectsRoot: item95Projects,
+      reportPath: phase1Out,
+    });
+    const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
+    if (phase1Exit !== 0 || !phase1Report.ok) {
+      throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
+    }
+    const phase2Exit = await spawnItem95SmokeChild({
+      isPackaged: params.isPackaged,
+      phase: "phase2",
+      userDataDir: item95UserData,
+      projectsRoot: item95Projects,
+      reportPath: phase2Out,
+      expectPath: phase1Out,
+    });
+    const phase2Report = JSON.parse(await readFile(phase2Out, "utf8")) as Item95Phase2Report;
+    if (phase2Exit !== 0 || !phase2Report.ok) {
+      throw new Error(`Item 95 phase2 failed (exit=${phase2Exit}): ${phase2Report.error ?? "unknown"}`);
+    }
+    const rawMs = phase1Report.samples.map((s) => s.workspaceMs);
+    const sortedMs = [...rawMs].sort((a, b) => a - b);
+    const maxMs = sortedMs.at(-1) ?? Infinity;
+    const p50Ms = computeSmokePercentile(sortedMs, 0.5);
+    const p95Ms = computeSmokePercentile(sortedMs, 0.95);
+    const allUnder1000ms = rawMs.length >= 6 && rawMs.every((ms) => ms > 0 && ms < 1000);
+    const f1Samples = phase1Report.samples.filter((s) => s.label.includes("f1"));
+    const f1RoutingOk = f1Samples.length >= 2 && f1Samples.every((s) => s.engineId === "three-3d" && s.name === "写实 F1 赛车游戏");
+    const activeRenameAllOk = Object.values(phase1Report.activeRenameChecks).every(Boolean);
+    const inactiveRenameAllOk = Object.values(phase1Report.inactiveRenameChecks).every(Boolean);
+    const phase2AllOk =
+      phase2Report.bootEnhanceCalls === 0 &&
+      phase2Report.bootAgentTurnCalls === 0 &&
+      phase2Report.ledgerNameMatches &&
+      phase2Report.markerNameMatches &&
+      phase2Report.sameDevIno &&
+      phase2Report.recentListsRenamedActive &&
+      phase2Report.recentListsRenamedInactive &&
+      phase2Report.hubActiveNameMatches &&
+      phase2Report.hubActiveLiteralImgZeroNodes &&
+      phase2Report.hubInactiveNameMatches &&
+      phase2Report.reopenedSameIdentity &&
+      phase2Report.reopenedTopNameMatches &&
+      phase2Report.reopenedDocumentTitleMatches &&
+      phase2Report.reopenedNativeTitleMatches &&
+      phase2Report.keylessImageRestoredAcrossRestart &&
+      phase2Report.keylessPromptRestoredAcrossRestart &&
+      phase2Report.zeroAutoAiCallsAfterReopen;
+    const item95Summary = {
+      samples: phase1Report.samples.map((s) => ({
+        label: s.label,
+        tier: s.tier,
+        connected: s.connected,
+        hasImage: s.hasImage,
+        engineId: s.engineId,
+        workspaceMs: s.workspaceMs,
+      })),
+      maxMs,
+      p50Ms,
+      p95Ms,
+      enhancePromptCalls: phase1Report.enhancePromptCalls,
+      agentTurnCalls: phase1Report.agentTurnCalls,
+      receivedAttachmentNames: phase1Report.receivedAttachmentNames,
+      f1RoutingOk,
+      keylessPhase1Ok: phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1,
+      activeRenameChecks: phase1Report.activeRenameChecks,
+      inactiveRenameChecks: phase1Report.inactiveRenameChecks,
+      phase2Report,
+    };
+    record(
+      item95Check,
+      allUnder1000ms &&
+        f1RoutingOk &&
+        phase1Report.enhancePromptCalls === 0 &&
+        phase1Report.agentTurnCalls === 1 &&
+        phase1Report.receivedAttachmentNames.includes("item95-connected-ref.png") &&
+        phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1 &&
+        activeRenameAllOk &&
+        inactiveRenameAllOk &&
+        phase2AllOk,
+      JSON.stringify(item95Summary),
+    );
 
     const summary = {
       ok: true,

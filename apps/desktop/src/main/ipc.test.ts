@@ -8,6 +8,7 @@ import { CodexCodingSession, type CodexCodingSessionOptions, type MediaJobReadyN
 import { encodePngRgba, extractChatHistoryFromSnapshot, generateProceduralGlbBuffer, optimizeGlbZeroBlender } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
 import { CloudflarePagesDeployAdapter, DEFAULT_CLOUDFLARE_API_BASE, InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
+import { StudioHost, renameInactiveProjectAtDirOp, type RenameInactiveProjectRequest } from "@pressmake/studio-host";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
@@ -3497,3 +3498,294 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("Item 95: instantOriginal strict schema, same-UUID re-entry & verifier, active reuse without closing Agent, and active/inactive rename IPC boundaries", async () => {
+  handlers.clear();
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-item95-ipc-"));
+  const externalRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-item95-ext-"));
+  const recentFile = path.join(root, "recent-projects.json");
+  const managedRoot = path.join(root, "managed");
+  await mkdir(managedRoot, { recursive: true });
+  const host = new StudioHost({
+    playtest: {
+      suiteVersion: "test",
+      async run() {
+        throw new Error("not used");
+      },
+    },
+  });
+
+  const workerCallLog: Array<{ method: string; params: unknown }> = [];
+  const fakeWorker = {
+    onEvent: () => () => {},
+    onRestart: () => () => {},
+    call: vi.fn(async (method: string, params?: unknown) => {
+      workerCallLog.push({ method, params });
+      if (method === "createProject") return host.createProject(params as never);
+      if (method === "openProject") return host.openProject(params as never);
+      if (method === "closeProject") {
+        await host.closeProject();
+        return { ok: true };
+      }
+      if (method === "getProjectState") return host.getProjectState();
+      if (method === "renameProject") {
+        const raw = params as Record<string, unknown>;
+        if (typeof raw?.workspaceDir === "string") {
+          return renameInactiveProjectAtDirOp(raw as unknown as RenameInactiveProjectRequest);
+        }
+        return host.renameProject(params as never);
+      }
+      if (method === "getHostStatus") return host.getHostStatus();
+      return { ok: true };
+    }),
+  } as unknown as StudioWorkerBridge;
+
+  const mainFrame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+  const fakeWindow = {
+    isDestroyed: () => false,
+    webContents: { mainFrame },
+  } as unknown as BrowserWindow;
+  const invoke = (channel: string, ...args: unknown[]) => {
+    const fn = handlers.get(channel);
+    if (!fn) throw new Error(`Missing handler for ${channel}`);
+    return fn({ sender: fakeWindow.webContents, senderFrame: mainFrame }, ...args);
+  };
+
+  const controller = registerDesktopIpc({
+    mainWindow: fakeWindow,
+    worker: fakeWorker,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: managedRoot,
+    recentProjectsFilePath: recentFile,
+    isPackaged: false,
+  });
+
+  try {
+    const creationId = "12121212-3434-4567-89ab-cdef01234567";
+    const prompt = "帮我做个写实f1赛车游戏";
+
+    // 1. Strict schema & mutual exclusion
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        initialPrompt: prompt,
+        preparationId: "11111111-1111-4111-8111-111111111111",
+        instantOriginal: { creationId },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_MISMATCH" });
+
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "sunlit-cove",
+        initialPrompt: prompt,
+        instantOriginal: { creationId },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_MISMATCH" });
+
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        initialPrompt: prompt,
+        instantOriginal: { creationId, expectedManagedRoot: externalRoot },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_ROOT_MISMATCH" });
+
+    // 2. verifyOnly on absent directory returns INSTANT_PROJECT_ABSENT without creating anything
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        initialPrompt: prompt,
+        instantOriginal: { creationId, verifyOnly: true },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_ABSENT" });
+
+    // Missing known projectId returns INSTANT_PROJECT_MISSING
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        initialPrompt: prompt,
+        instantOriginal: { creationId, projectId: "proj-missing" },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_MISSING" });
+
+    // 3. Brand-new instant create (fast path) succeeds and uses canonical root + UUID slug
+    const created = (await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "写实 F1 赛车游戏",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: prompt,
+      instantOriginal: { creationId, expectedManagedRoot: managedRoot },
+      autoBootstrapV1: false,
+    })) as { project: { projectId: string; name: string }; projectSessionId: string; workspaceDir: string };
+    expect(created.project.name).toBe("写实 F1 赛车游戏");
+    expect(created.workspaceDir.endsWith(`f1-${creationId}`)).toBe(true);
+
+    // 4. Same-UUID re-entry while ALREADY active reuses live session via getProjectState (NO closeProject / openProject!)
+    const logLenBeforeReuse = workerCallLog.length;
+    const reused = (await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "写实 F1 赛车游戏",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: prompt,
+      instantOriginal: { creationId, verifyOnly: true },
+      autoBootstrapV1: false,
+    })) as { project: { projectId: string }; projectSessionId: string };
+    expect(reused.project.projectId).toBe(created.project.projectId);
+    expect(reused.projectSessionId).toBe(created.projectSessionId);
+    const reuseMethods = workerCallLog.slice(logLenBeforeReuse).map((c) => c.method);
+    expect(reuseMethods).toEqual(["getProjectState"]);
+
+    // 5. Active rename via IPC + expectedName conflict + Recent authoritative update
+    await expect(
+      invoke(IPC_CHANNELS.renameProject, {
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        name: "错误预期名",
+        expectedName: "不匹配的旧名",
+      }),
+    ).rejects.toMatchObject({ code: "RENAME_NAME_CONFLICT" });
+
+    const renamedActive = (await invoke(IPC_CHANNELS.renameProject, {
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      name: "摩纳哥大奖赛 🏎️ <img>",
+      expectedName: "写实 F1 赛车游戏",
+    })) as { project: { name: string } };
+    expect(renamedActive.project.name).toBe("摩纳哥大奖赛 🏎️ <img>");
+
+    // 6. Close active project, then verify lost-reply recovery:
+    //    - Wrong initialPrompt with unknown projectId -> INSTANT_PROJECT_MISMATCH
+    //    - Known projectId AFTER rename -> succeeds and reads back renamed name!
+    await invoke(IPC_CHANNELS.closeProject);
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "写实 F1 赛车游戏",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        initialPrompt: "完全不同的另一个创意",
+        instantOriginal: { creationId, verifyOnly: true },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_MISMATCH" });
+
+    const recoveredAfterRename = (await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "写实 F1 赛车游戏",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "even edited prompt allowed when projectId is known",
+      instantOriginal: { creationId, verifyOnly: true, projectId: created.project.projectId },
+      autoBootstrapV1: false,
+    })) as { project: { projectId: string; name: string }; projectSessionId: string; workspaceDir: string };
+    expect(recoveredAfterRename.project.projectId).toBe(created.project.projectId);
+    expect(recoveredAfterRename.project.name).toBe("摩纳哥大奖赛 🏎️ <img>");
+
+    // 7. Create a SECOND managed project (which becomes active), then rename the FIRST (now inactive) project
+    //    WITHOUT closing or switching the active second project!
+    const secondId = "23232323-4545-4567-89ab-cdef01234567";
+    const secondProj = (await invoke(IPC_CHANNELS.createManagedProject, {
+      name: "Second Active Game",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      initialPrompt: "做一个 2D 平台跳跃",
+      instantOriginal: { creationId: secondId },
+      autoBootstrapV1: false,
+    })) as { project: { projectId: string; name: string }; projectSessionId: string; workspaceDir: string };
+
+    // Unauthorized external directory rejected cleanly
+    const unauthDir = path.join(externalRoot, "unauth-proj");
+    await mkdir(path.join(unauthDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(unauthDir, ".pressmake", "project.json"), JSON.stringify({ projectId: "p-ext" }), "utf8");
+    await expect(
+      invoke(IPC_CHANNELS.renameProject, {
+        projectId: "p-ext",
+        workspaceDir: unauthDir,
+        name: "Should Fail Unauth",
+      }),
+    ).rejects.toThrow(/not authorized/i);
+
+    // Wrong projectId on managed dir rejected cleanly
+    await expect(
+      invoke(IPC_CHANNELS.renameProject, {
+        projectId: "wrong-id",
+        workspaceDir: created.workspaceDir,
+        name: "Wrong ID",
+      }),
+    ).rejects.toThrow(/mismatch/i);
+
+    // Inactive rename succeeds and keeps secondProj active without calling closeProject!
+    const callsBeforeInactive = workerCallLog.length;
+    const inactiveRenamed = (await invoke(IPC_CHANNELS.renameProject, {
+      projectId: created.project.projectId,
+      workspaceDir: created.workspaceDir,
+      name: "极速 F1 离线重命名",
+      expectedName: "摩纳哥大奖赛 🏎️ <img>",
+    })) as { projectId: string; name: string; workspaceDir: string };
+    expect(inactiveRenamed.name).toBe("极速 F1 离线重命名");
+    const inactiveCallMethods = workerCallLog.slice(callsBeforeInactive).map((c) => c.method);
+    expect(inactiveCallMethods).not.toContain("closeProject");
+    const activeStill = (await invoke(IPC_CHANNELS.getProjectState)) as { project: { projectId: string } };
+    expect(activeStill.project.projectId).toBe(secondProj.project.projectId);
+
+    // Stale marker on disk still shows authoritative ledger name in listManagedProjects!
+    const markerPath = path.join(created.workspaceDir, ".pressmake", "project.json");
+    const markerData = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+    await writeFile(markerPath, JSON.stringify({ ...markerData, name: "Stale Marker" }, null, 2), "utf8");
+    const listed = (await invoke(IPC_CHANNELS.listManagedProjects, { mode: "full", includeDiskBytes: false })) as Array<{
+      projectId: string;
+      name: string;
+    }>;
+    expect(listed.find((p) => p.projectId === created.project.projectId)?.name).toBe("极速 F1 离线重命名");
+
+    // 8. Half-written directory & symlink directory rejected cleanly without overwriting disk
+    const halfId = "34343434-5656-4567-89ab-cdef01234567";
+    const halfDir = path.join(managedRoot, `half-game-${halfId}`);
+    await mkdir(path.join(halfDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(halfDir, ".pressmake", "project.json"), JSON.stringify({ projectId: "p-half", engineId: "phaser-2d", skeletonId: "blank" }), "utf8");
+    await writeFile(path.join(halfDir, ".pressmake", "ledger.sqlite"), "", "utf8");
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "Half Game",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        initialPrompt: "做一个 2D 半成品测试",
+        instantOriginal: { creationId: halfId },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_INCOMPLETE" });
+
+    const symId = "45454545-6767-4567-89ab-cdef01234567";
+    const symTarget = path.join(externalRoot, "symlink-real");
+    await mkdir(symTarget, { recursive: true });
+    await symlink(symTarget, path.join(managedRoot, `sym-game-${symId}`));
+    await expect(
+      invoke(IPC_CHANNELS.createManagedProject, {
+        name: "Sym Game",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        initialPrompt: "做一个 2D 符号链接测试",
+        instantOriginal: { creationId: symId },
+        autoBootstrapV1: false,
+      }),
+    ).rejects.toMatchObject({ code: "INSTANT_PROJECT_DISK_UNVERIFIED" });
+  } finally {
+    await host.closeProject().catch(() => {});
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+    await rm(externalRoot, { recursive: true, force: true });
+  }
+}, 60_000);

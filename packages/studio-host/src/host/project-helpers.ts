@@ -6,17 +6,21 @@ import type {
   ChatHistoryItem,
   CodingSession,
   PlaytestEvidence,
+  ProjectMeta,
   RevisionRecord,
 } from "@pressmake/protocol";
 import {
   LedgerConflictError,
+  LocalLedger,
   WorkspaceEditConflictError,
+  assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
   discoverPluginManifests,
   extractChatHistoryFromSnapshot,
   extractEvidenceRetentionTopDir,
   pruneOrphanedExternalStaging,
+  readRegularFileBounded,
   resolveWorkspacePath,
   withExclusiveWorkspaceLock,
   type CasPruneResult,
@@ -44,6 +48,7 @@ import {
   MAX_MANUAL_EDIT_BYTES,
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
+  RenameInactiveProjectRequestSchema,
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
   ResolveExternalWorkspaceChangesRequestSchema,
@@ -58,6 +63,8 @@ import {
   type ListWorkspaceFilesRequest,
   type PruneProjectCacheRequest,
   type ReadWorkspaceFileRequest,
+  type RenameInactiveProjectRequest,
+  type RenameInactiveProjectResult,
   type RenameProjectRequest,
   type ResetChatSessionRequest,
   type ResolveExternalWorkspaceChangesRequest,
@@ -95,6 +102,131 @@ export {
   lanIpv4Priority,
 } from "../share/lan-network.js";
 
+function codedRenameError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function projectMetaFingerprint(project: ProjectMeta): string {
+  return JSON.stringify({
+    projectId: project.projectId,
+    engineId: project.engineId,
+    skeletonId: project.skeletonId,
+    archetypeId: project.archetypeId ?? null,
+    lookPreset: project.lookPreset ?? null,
+    worldTheme: project.worldTheme ?? null,
+    sceneAuditPolicy: project.sceneAuditPolicy ?? null,
+    servingProfile: project.servingProfile,
+    preparedOriginal: project.preparedOriginal === true,
+  });
+}
+
+async function readMarkerPreparedOriginalFlag(projectJsonPath: string): Promise<boolean> {
+  try {
+    await assertNoSymlinkPath(projectJsonPath, { leaf: "file" });
+    const raw = await readRegularFileBounded(projectJsonPath, 256 * 1024);
+    const parsed = JSON.parse(raw.toString("utf8")) as { preparedOriginal?: unknown };
+    return parsed?.preparedOriginal === true;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedSameHostActiveAgentTurn(
+  host: StudioHostOpsContext,
+  ctx: OpenProjectSession,
+): { attemptId: string } | null {
+  if (host.getActiveProject() !== ctx || host.closingProjects.has(ctx)) return null;
+  const activeTurn = host.getActiveTurnCtx();
+  if (!activeTurn) return null;
+  if (activeTurn.state.kind !== "create" && activeTurn.state.kind !== "edit") return null;
+  if (
+    activeTurn.state.sqlCommitted ||
+    activeTurn.state.phase === "committing" ||
+    activeTurn.state.phase === "syncing" ||
+    activeTurn.abortController.signal.aborted
+  ) {
+    return null;
+  }
+  const attemptId = activeTurn.state.attemptId;
+  if (!attemptId || attemptId === "pending" || attemptId.startsWith("maint-")) return null;
+  const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+  if (
+    !sync ||
+    sync.projectId !== ctx.project.projectId ||
+    sync.activeAttemptId !== attemptId ||
+    sync.activeOwnerPid !== process.pid ||
+    sync.pendingSyncSourceRev !== null ||
+    sync.syncedCasVersion !== sync.casVersion
+  ) {
+    return null;
+  }
+  return { attemptId };
+}
+
+function isTransientSameHostPolicyBind(
+  host: StudioHostOpsContext,
+  ctx: OpenProjectSession,
+): boolean {
+  if (host.getActiveProject() !== ctx || host.closingProjects.has(ctx) || host.getPruningCache()) {
+    return false;
+  }
+  const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+  if (!sync || sync.activeOwnerPid !== process.pid || !sync.activeAttemptId?.startsWith("maint-")) {
+    return false;
+  }
+  return [...host.pendingWrites].some((write) => write.ctx === ctx && write.writesProject === true);
+}
+
+type ActiveRenameGuard =
+  | { mode: "maintenance_lease"; leaseId: string }
+  | { mode: "active_agent_turn"; attemptId: string };
+
+async function acquireActiveRenameGuard(
+  host: StudioHostOpsContext,
+  ctx: OpenProjectSession,
+): Promise<ActiveRenameGuard> {
+  const tryOnce = (): ActiveRenameGuard | { retryForPolicyBind: true } => {
+    host.assertNotClosing(ctx);
+    if (host.getActiveProject() !== ctx) {
+      throw new Error("Active project changed before rename");
+    }
+    try {
+      const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      return { mode: "maintenance_lease", leaseId: lease.leaseId };
+    } catch (err) {
+      if (!(err instanceof LedgerConflictError)) throw err;
+      const trustedTurn = isTrustedSameHostActiveAgentTurn(host, ctx);
+      if (trustedTurn) {
+        return { mode: "active_agent_turn", attemptId: trustedTurn.attemptId };
+      }
+      if (isTransientSameHostPolicyBind(host, ctx)) {
+        return { retryForPolicyBind: true };
+      }
+      throw err;
+    }
+  };
+
+  const first = tryOnce();
+  if (!("retryForPolicyBind" in first)) return first;
+
+  // Wait briefly for a transient in-process policy bind to settle, then retry once.
+  const deadline = Date.now() + 200;
+  while (Date.now() < deadline && isTransientSameHostPolicyBind(host, ctx)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    host.assertNotClosing(ctx);
+    if (host.getActiveProject() !== ctx) {
+      throw new Error("Active project changed before rename");
+    }
+  }
+  const second = tryOnce();
+  if ("retryForPolicyBind" in second) {
+    throw new LedgerConflictError(
+      `Project "${ctx.project.projectId}" is busy with a local maintenance operation; please retry`,
+    );
+  }
+  return second;
+}
+
 export async function renameProjectOp(
   host: StudioHostOpsContext,
   rawReq: RenameProjectRequest,
@@ -105,40 +237,288 @@ export async function renameProjectOp(
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   return host.trackMaintenanceOp(ctx, async () => {
     const trimmedName = req.name.trim();
-    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+    const expectedName = req.expectedName?.trim();
     const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
-    const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
-    try {
-      const previous = ctx.ledger.getProject(ctx.project.projectId);
-      if (!previous) throw new Error("Project missing from ledger");
-      const { pointers: _pointers, ...project } = previous;
-      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-      await writeFile(tmpPath, `${JSON.stringify({ ...project, name: trimmedName }, null, 2)}\n`, {
-        encoding: "utf8",
-        flag: "wx",
-      });
-      host.assertNotClosing(ctx);
 
-      const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
-      try {
-        renameSync(tmpPath, projectJsonPath);
-      } catch (err) {
-        ctx.ledger.renameProject(ctx.project.projectId, previous.name);
-        throw err;
-      }
-      ctx.project = updated;
-      const committed = host.buildProjectSnapshot(ctx, meta);
-      return {
-        ...committed,
-        syncState: { ...committed.syncState, activeAttemptId: null, activeOwnerPid: null },
+    await assertNoSymlinkPath(ctx.canonicalWorkspaceDir, { leaf: "directory" });
+    await assertNoSymlinkPath(path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME), { leaf: "directory" });
+    await assertNoSymlinkPath(projectJsonPath, { leaf: "file", allowMissing: true });
+    const canonicalDirCheck = await realpath(ctx.canonicalWorkspaceDir);
+    if (canonicalDirCheck !== ctx.canonicalWorkspaceDir) {
+      throw new Error("Active project canonical directory changed before rename");
+    }
+
+    let guard = await acquireActiveRenameGuard(host, ctx);
+    let tmpPath: string | null = null;
+    try {
+      const executeAttempt = async (allowMetadataRetry: boolean): Promise<StudioProjectSnapshot> => {
+        host.assertNotClosing(ctx);
+        const previous = ctx.ledger.getProject(ctx.project.projectId);
+        if (!previous) throw new Error("Project missing from ledger");
+        if (expectedName !== undefined && previous.name !== expectedName) {
+          throw codedRenameError(
+            "RENAME_NAME_CONFLICT",
+            `项目名称已变更为「${previous.name}」，请刷新确认后重试。`,
+          );
+        }
+
+        const diskPreparedOriginal = await readMarkerPreparedOriginalFlag(projectJsonPath);
+        const preparedOriginalFlag = ctx.project.preparedOriginal === true || diskPreparedOriginal;
+        const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+
+        if (previous.name === trimmedName) {
+          host.assertNotClosing(ctx);
+          const { pointers: _p, ...prevMeta } = previous;
+          ctx.project = {
+            ...prevMeta,
+            ...(preparedOriginalFlag ? { preparedOriginal: true } : {}),
+          };
+          const unchanged = host.buildProjectSnapshot(ctx, meta);
+          if (guard.mode === "maintenance_lease") {
+            return {
+              ...unchanged,
+              syncState: { ...unchanged.syncState, activeAttemptId: null, activeOwnerPid: null },
+            };
+          }
+          return unchanged;
+        }
+
+        const { pointers: _pointers, ...ledgerProject } = previous;
+        const mirrorProject: ProjectMeta = {
+          ...ledgerProject,
+          name: trimmedName,
+          ...(preparedOriginalFlag ? { preparedOriginal: true } : {}),
+        };
+        const preparedFingerprint = projectMetaFingerprint(mirrorProject);
+
+        tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+        await writeFile(tmpPath, `${JSON.stringify(mirrorProject, null, 2)}\n`, {
+          encoding: "utf8",
+          flag: "wx",
+        });
+
+        // --- Final synchronous validation + commit section (ZERO awaits below!) ---
+        host.assertNotClosing(ctx);
+        if (host.getActiveProject() !== ctx) {
+          throw new Error("Active project changed before rename commit");
+        }
+        host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+
+        const latestSync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+        const latestProject = ctx.ledger.getProject(ctx.project.projectId);
+        if (!latestSync || !latestProject) {
+          throw new Error("Project missing from ledger before rename commit");
+        }
+
+        if (guard.mode === "maintenance_lease") {
+          if (latestSync.activeAttemptId !== guard.leaseId || latestSync.activeOwnerPid !== process.pid) {
+            throw new LedgerConflictError("Maintenance lease lost before rename commit");
+          }
+        } else {
+          const liveTurn = isTrustedSameHostActiveAgentTurn(host, ctx);
+          if (liveTurn && liveTurn.attemptId === guard.attemptId) {
+            // Still protected by the exact same active in-process Agent turn.
+          } else if (!host.getActiveTurnCtx() && latestSync.activeAttemptId === null) {
+            // Same-process Agent turn settled cleanly before our commit; acquire a fresh lease synchronously.
+            const freshLease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+            guard = { mode: "maintenance_lease", leaseId: freshLease.leaseId };
+          } else {
+            throw new LedgerConflictError("Active turn state changed during rename; please retry");
+          }
+        }
+
+        if (expectedName !== undefined && latestProject.name !== expectedName) {
+          throw codedRenameError(
+            "RENAME_NAME_CONFLICT",
+            `项目名称已变更为「${latestProject.name}」，请刷新确认后重试。`,
+          );
+        }
+
+        const { pointers: _latestPointers, ...latestMetaOnly } = latestProject;
+        const latestFingerprint = projectMetaFingerprint({
+          ...latestMetaOnly,
+          name: trimmedName,
+          ...(preparedOriginalFlag ? { preparedOriginal: true } : {}),
+        });
+        if (latestFingerprint !== preparedFingerprint) {
+          const staleTmp = tmpPath;
+          tmpPath = null;
+          await rm(staleTmp, { force: true }).catch(() => {});
+          if (allowMetadataRetry) {
+            return executeAttempt(false);
+          }
+          throw new LedgerConflictError("Project metadata changed concurrently during rename; please retry");
+        }
+
+        const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
+        try {
+          renameSync(tmpPath, projectJsonPath);
+          tmpPath = null;
+        } catch (err) {
+          ctx.ledger.renameProject(ctx.project.projectId, latestProject.name);
+          throw err;
+        }
+        ctx.project = {
+          ...updated,
+          ...(preparedOriginalFlag ? { preparedOriginal: true } : {}),
+        };
+        const committed = host.buildProjectSnapshot(ctx, meta);
+        if (guard.mode === "maintenance_lease") {
+          return {
+            ...committed,
+            syncState: { ...committed.syncState, activeAttemptId: null, activeOwnerPid: null },
+          };
+        }
+        return committed;
       };
+
+      return await executeAttempt(true);
     } catch (err) {
-      await rm(tmpPath, { force: true }).catch(() => {});
+      if (tmpPath) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+      }
       throw err;
     } finally {
-      host.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+      if (guard.mode === "maintenance_lease") {
+        host.safeReleaseMaintenanceLease(ctx, guard.leaseId);
+      }
     }
   });
+}
+
+export async function renameInactiveProjectAtDirOp(
+  rawReq: RenameInactiveProjectRequest,
+  opts?: { driveHelperPath?: string },
+): Promise<RenameInactiveProjectResult> {
+  const req = RenameInactiveProjectRequestSchema.parse(rawReq);
+  const trimmedName = req.name.trim();
+  const expectedName = req.expectedName?.trim();
+
+  const absDir = await assertLocalNonNetworkRootAsync(req.workspaceDir, {
+    ...(opts?.driveHelperPath ? { driveHelperPath: opts.driveHelperPath } : {}),
+  });
+  await assertNoSymlinkPath(absDir, { leaf: "directory" });
+  const canonicalDir = await realpath(absDir);
+  await assertLocalNonNetworkRootAsync(canonicalDir, {
+    ...(opts?.driveHelperPath ? { driveHelperPath: opts.driveHelperPath } : {}),
+  });
+
+  const metaDir = path.join(canonicalDir, META_DIR_NAME);
+  const projectJsonPath = path.join(metaDir, PROJECT_JSON);
+  const ledgerPath = path.join(metaDir, "ledger.sqlite");
+  await assertNoSymlinkPath(metaDir, { leaf: "directory" });
+  await assertNoSymlinkPath(projectJsonPath, { leaf: "file" });
+  await assertNoSymlinkPath(ledgerPath, { leaf: "file" });
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    await assertNoSymlinkPath(ledgerPath + suffix, { leaf: "file", allowMissing: true });
+  }
+
+  let parsedMarker: { projectId?: unknown; preparedOriginal?: unknown };
+  try {
+    const markerBytes = await readRegularFileBounded(projectJsonPath, 256 * 1024);
+    parsedMarker = JSON.parse(markerBytes.toString("utf8")) as {
+      projectId?: unknown;
+      preparedOriginal?: unknown;
+    };
+  } catch {
+    throw new Error("Target directory has an invalid Press Make project marker (.pressmake/project.json)");
+  }
+  if (typeof parsedMarker?.projectId !== "string" || parsedMarker.projectId !== req.projectId) {
+    throw new Error(`Project identity mismatch: expected "${req.projectId}"`);
+  }
+  const markerPreparedOriginal = parsedMarker.preparedOriginal === true;
+
+  const ledgerStat = await lstat(ledgerPath);
+  if (!ledgerStat.isFile() || ledgerStat.size <= 0) {
+    throw new Error("Target project ledger is missing or unreadable");
+  }
+
+  const ledger = new LocalLedger(ledgerPath);
+  let leaseId: string | null = null;
+  let tmpPath: string | null = null;
+  try {
+    const exists = ledger.getProject(req.projectId);
+    if (!exists) {
+      throw new Error(`Project "${req.projectId}" missing from ledger`);
+    }
+    const lease = ledger.acquireMaintenanceLease(req.projectId);
+    leaseId = lease.leaseId;
+
+    const previous = ledger.getProject(req.projectId);
+    if (!previous) {
+      throw new Error(`Project "${req.projectId}" missing from ledger`);
+    }
+    if (expectedName !== undefined && previous.name !== expectedName) {
+      throw codedRenameError(
+        "RENAME_NAME_CONFLICT",
+        `项目名称已变更为「${previous.name}」，请刷新确认后重试。`,
+      );
+    }
+    if (previous.name === trimmedName) {
+      return {
+        projectId: previous.projectId,
+        workspaceDir: canonicalDir,
+        name: previous.name,
+        updatedAt: previous.pointers.updatedAt,
+      };
+    }
+
+    const { pointers: _pointers, ...ledgerProject } = previous;
+    const mirrorProject: ProjectMeta = {
+      ...ledgerProject,
+      name: trimmedName,
+      ...(markerPreparedOriginal ? { preparedOriginal: true } : {}),
+    };
+
+    tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+    await writeFile(tmpPath, `${JSON.stringify(mirrorProject, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+
+    // Final synchronous verification + atomic commit
+    const latestSync = ledger.getProjectSyncState(req.projectId);
+    const latestProject = ledger.getProject(req.projectId);
+    if (!latestSync || !latestProject || latestSync.activeAttemptId !== leaseId || latestSync.activeOwnerPid !== process.pid) {
+      throw new LedgerConflictError("Maintenance lease lost before inactive rename commit");
+    }
+    if (expectedName !== undefined && latestProject.name !== expectedName) {
+      throw codedRenameError(
+        "RENAME_NAME_CONFLICT",
+        `项目名称已变更为「${latestProject.name}」，请刷新确认后重试。`,
+      );
+    }
+
+    const updated = ledger.renameProject(req.projectId, trimmedName);
+    try {
+      renameSync(tmpPath, projectJsonPath);
+      tmpPath = null;
+    } catch (err) {
+      ledger.renameProject(req.projectId, latestProject.name);
+      throw err;
+    }
+    const after = ledger.getProject(req.projectId);
+    return {
+      projectId: updated.projectId,
+      workspaceDir: canonicalDir,
+      name: updated.name,
+      updatedAt: after?.pointers.updatedAt ?? new Date().toISOString(),
+    };
+  } catch (err) {
+    if (tmpPath) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (leaseId) {
+      try {
+        ledger.releaseMaintenanceLease(req.projectId, leaseId);
+      } catch {
+        // ignore if ledger already closed
+      }
+    }
+    ledger.close();
+  }
 }
 
 async function protectCreatorCheckpoints(ctx: OpenProjectSession, protectedSourceRevs: Set<string>): Promise<void> {

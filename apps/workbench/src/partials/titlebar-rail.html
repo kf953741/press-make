@@ -15,10 +15,41 @@
         <span class="pm-back-chevron" aria-hidden="true">‹</span>
         <span data-i18n="titlebar.backHome">首页</span>
       </button>
-      <button class="proj-trigger" id="btn-open-project-top" type="button" title="管理与切换全部项目" data-i18n-title="titlebar.manageProjectsTitle">
-        <span id="top-project-name">Press Make</span>
-        <span class="proj-engine" id="top-project-engine" data-dev-only="true">Phaser 2D</span>
-      </button>
+      <div class="tb-proj-rename-group" id="tb-proj-rename-group">
+        <button class="proj-trigger" id="btn-open-project-top" type="button" title="管理与切换全部项目" data-i18n-title="titlebar.manageProjectsTitle">
+          <span id="top-project-name">Press Make</span>
+          <span class="proj-engine" id="top-project-engine" data-dev-only="true">Phaser 2D</span>
+        </button>
+        <button
+          class="quiet-btn tb-rename-trigger"
+          id="btn-rename-project-top"
+          type="button"
+          title="重命名当前项目"
+          aria-label="重命名当前项目"
+          data-i18n-title="titlebar.renameProjectTitle"
+          data-i18n-aria-label="titlebar.renameProjectTitle"
+          hidden
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11.6 2.4a1.6 1.6 0 0 1 2.3 2.3l-7.4 7.4-3.1.8.8-3.1 7.4-7.4z" />
+          </svg>
+        </button>
+        <div class="tb-rename-editor" id="tb-rename-editor" hidden>
+          <input
+            class="text-field tb-rename-input"
+            id="inp-rename-project-top"
+            type="text"
+            maxlength="80"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="重命名项目"
+            data-i18n-aria-label="titlebar.renameInputAria"
+          />
+          <button class="primary-btn tb-rename-save" id="btn-rename-project-save" type="button" data-i18n="titlebar.renameSave">保存</button>
+          <button class="quiet-btn tb-rename-cancel" id="btn-rename-project-cancel" type="button" data-i18n="titlebar.renameCancel">取消</button>
+        </div>
+        <span class="tb-rename-feedback" id="tb-rename-feedback" role="status" aria-live="polite" hidden></span>
+      </div>
       <button class="quiet-btn tb-ver-pill" id="verBtn" type="button" title="版本历史与一键撤销" aria-haspopup="dialog" aria-controls="verPopover" aria-expanded="false" disabled>
         <span class="tb-ver-pill-icon" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
