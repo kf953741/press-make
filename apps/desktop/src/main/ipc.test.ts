@@ -3285,6 +3285,8 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
 
   const secretsGate = gate();
   let gateSecretsOnce = true;
+  let failCredentials = false;
+  let failEnhancement = false;
   const secretStore = new InMemorySecretStore();
   await secretStore.setSecret("openai", "sk-secret-r5a-token");
   const wrappedSecretStore = {
@@ -3296,7 +3298,10 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
       }
       return secretStore.listConfiguredProviders();
     },
-    getSecret: (id: string) => secretStore.getSecret(id),
+    getSecret: async (id: string) => {
+      if (failCredentials) throw new Error("Failed reading sk-secret-r5a-token");
+      return secretStore.getSecret(id);
+    },
     setSecret: (id: string, val: string) => secretStore.setSecret(id, val),
     deleteSecret: (id: string) => secretStore.deleteSecret(id),
   };
@@ -3317,6 +3322,11 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
         const err = new Error("已取消 Prompt 扩写");
         err.name = "AbortError";
         throw err;
+      }
+      if (failEnhancement) {
+        const error = new Error("Provider rejected sk-secret-r5a-token");
+        error.name = "sk-secret-r5a-token";
+        throw error;
       }
       return {
         originalPrompt: req.prompt,
@@ -3408,8 +3418,21 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
     expect(workerEnhanceSignals[1]!.signal!.aborted).toBe(true);
     workerEnhanceSignals[1]!.release();
     await expect(run2).rejects.toMatchObject({ name: "AbortError" });
+    expect(workerCancelSpy).not.toHaveBeenCalled();
 
-    // 3. Deterministic targetDir reuse on createManagedProject with the same preparationId + name
+    const redactionRequest = { prompt: "做一个独立项目", scope: "prepare-original", requestId: "redaction" };
+    failCredentials = true;
+    await expect(invoke(IPC_CHANNELS.enhancePrompt, redactionRequest)).rejects
+      .toThrow("Could not load stored credentials for chat redaction");
+    expect(workerEnhanceSignals).toHaveLength(2);
+    failCredentials = false;
+    failEnhancement = true;
+    const rejected = invoke(IPC_CHANNELS.enhancePrompt, redactionRequest);
+    await vi.waitFor(() => expect(workerEnhanceSignals).toHaveLength(3));
+    workerEnhanceSignals[2]!.release();
+    await expect(rejected).rejects.toMatchObject({ name: "Error", message: expect.not.stringContaining("sk-secret-r5a-token") });
+
+    // A replacement plan may have a new cache key but must keep the original project directory.
     const prepId = "33333333-3333-4333-8333-333333333333";
     await invoke(IPC_CHANNELS.createManagedProject, {
       name: "Aurora Mech",
@@ -3424,9 +3447,27 @@ it("R5-A: registers enhancePrompt AbortController before the first await, cancel
       engineId: "three-3d",
       skeletonId: "blank",
       initialPrompt: "做一个极光机甲竞速",
-      preparationId: prepId,
+      preparationId: "44444444-4444-4444-8444-444444444444",
+      originalRecovery: {
+        creationId: prepId,
+        verifyOnly: true,
+        projectId: "proj-r5a",
+        expectedWorkspaceDir: path.join(root, `aurora-mech-${prepId}`),
+      },
       autoBootstrapV1: false,
     });
+    await expect(invoke(IPC_CHANNELS.createManagedProject, {
+      name: "Aurora Mech",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      initialPrompt: "做一个极光机甲竞速",
+      preparationId: prepId,
+      originalRecovery: {
+        creationId: prepId,
+        verifyOnly: true,
+        expectedWorkspaceDir: path.join(root, "prior-library", `aurora-mech-${prepId}`),
+      },
+    })).rejects.toThrow(/原目录与当前项目库不一致/);
     const createCalls = workerCallSpy.mock.calls.filter(([m]) => m === "createProject");
     expect(createCalls).toHaveLength(2);
     const dir1 = (createCalls[0]![1] as { targetDir: string }).targetDir;

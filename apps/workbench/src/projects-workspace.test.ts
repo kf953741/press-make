@@ -6,6 +6,7 @@ import {
   WELCOME_ORIGINAL_DRAFT_STORAGE_KEY,
   WELCOME_ORIGINAL_DRAFT_TTL_MS,
   computeAiConnectionFingerprint,
+  computeExpectedManagedWorkspaceDir,
   readWelcomeOriginalDraft,
   writeWelcomeOriginalDraft,
   type WelcomeOriginalDraftRecord,
@@ -903,6 +904,7 @@ function createWelcomeHarness(opts?: {
       resetComposerAttachments: vi.fn(),
       drainPromptQueueIfIdle: vi.fn(),
       handleComposerSubmit: composerSubmitSpy,
+      submitWelcomeOriginalFirstTurn: composerSubmitSpy,
     } as never,
   });
 
@@ -1378,6 +1380,7 @@ function makeR5AHarness(opts?: {
   createImpl?: (req: Record<string, unknown>) => Promise<StudioProjectSnapshot>;
   openImpl?: (req: { projectDir: string }) => Promise<StudioProjectSnapshot>;
   chatHistoryImpl?: (req: { projectId: string; projectSessionId: string }) => Promise<Record<string, unknown>>;
+  unmountImpl?: () => Promise<void>;
 }) {
   const storage = opts?.storage ?? createMemoryStorage();
   vi.stubGlobal("localStorage", storage);
@@ -1504,13 +1507,32 @@ function makeR5AHarness(opts?: {
         projectsByPath.set(snap.workspaceDir, snap);
         return snap;
       }
+      const recovery = req.originalRecovery as { creationId?: string; projectId?: string; verifyOnly?: boolean } | undefined;
+      const slug = String(req.name ?? "Original Game").toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "sunlit-cove";
+      const workspaceDir = `/tmp/pressmake-managed/${slug}-${recovery?.creationId ?? req.preparationId ?? (projectCounter + 1)}`;
+      const existing = projectsByPath.get(workspaceDir);
+      if (existing && req.preparationId) {
+        if (!existing.project.preparedOriginal || existing.project.engineId !== req.engineId ||
+            existing.constraints?.creatorRequest !== req.initialPrompt ||
+            (recovery?.projectId && existing.project.projectId !== recovery.projectId)) {
+          throw Object.assign(new Error("目标项目不匹配"), { code: "PREPARED_PROJECT_MISMATCH" });
+        }
+        activeSnapshot = { ...existing, projectSessionId: `${existing.projectSessionId}-verified` };
+        return activeSnapshot;
+      }
+      if (recovery?.verifyOnly) {
+        throw Object.assign(new Error("游戏方案需要重新准备"), {
+          code: recovery.projectId ? "PREPARED_PROJECT_MISSING" : "PREPARATION_EXPIRED",
+        });
+      }
       projectCounter += 1;
       const snap = {
         ...makePilotSnapshot({
           projectId: `orig-${projectCounter}`,
           projectSessionId: `orig-sess-${projectCounter}`,
           name: String(req.name ?? "Original Game"),
-          workspaceDir: `/tmp/pressmake-managed/game-${String(req.preparationId ?? projectCounter)}`,
+          workspaceDir,
           engineId: (req.engineId as "phaser-2d" | "three-3d" | "godot-4") ?? "three-3d",
           skeletonId: String(req.skeletonId ?? "blank"),
           previewRev: null,
@@ -1580,6 +1602,7 @@ function makeR5AHarness(opts?: {
       setAbState: vi.fn(),
       unmount: vi.fn(async () => {
         currentPreview = null;
+        await opts?.unmountImpl?.();
       }),
       getCurrentPreview: () => currentPreview,
       getBridgeMode: () => "connected",
@@ -1692,6 +1715,7 @@ function makeR5AHarness(opts?: {
       resetComposerAttachments: vi.fn(),
       drainPromptQueueIfIdle: vi.fn(),
       handleComposerSubmit: composerSubmitSpy,
+      submitWelcomeOriginalFirstTurn: composerSubmitSpy,
     } as never,
   });
 
@@ -1948,6 +1972,11 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     await new Promise<void>((r) => setTimeout(r, 15));
     // Must wait for pending AI settings write BEFORE firing enhancePrompt!
     expect(h3.enhanceCalls).toHaveLength(0);
+    h3.state.settings.aiSettings = {
+      ...h3.state.settings.aiSettings,
+      byok: { ...h3.state.settings.aiSettings.byok, modelId: "saved-before-prepare" },
+    };
+    window.dispatchEvent({ type: AI_SETTINGS_UPDATED_EVENT } as Event);
     settingsWriteGate.resolve();
     await vi.waitFor(() => expect(h3.enhanceCalls).toHaveLength(1));
 
@@ -2111,7 +2140,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
             projectId: "proj-drone",
             projectSessionId: "sess-drone",
             name: String(req.name),
-            workspaceDir: `/tmp/pressmake-managed/game-${prepId}`,
+            workspaceDir: `/tmp/pressmake-managed/sunlit-cove-${prepId}`,
             engineId: "three-3d",
             skeletonId: "blank",
             previewRev: null,
@@ -2159,7 +2188,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(h1.composerSubmitSpy).toHaveBeenCalledTimes(1);
 
     // 4. v0 Restart Recovery: ZERO automatic outbound calls on boot; clicking "打开并继续" checks interruptedTurn & uses sealed firstPlayablePrompt
-    const v0WorkspaceDir = `/tmp/pressmake-managed/game-${prepId}`;
+    const v0WorkspaceDir = `/tmp/pressmake-managed/sunlit-cove-${prepId}`;
     const v0Snap = {
       ...makePilotSnapshot({
         projectId: "proj-drone",
@@ -2210,12 +2239,14 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(hRestartV0.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(hRestartV0.recoveryEl.dataset.recoveryStage).toBe("v0");
 
-    // Explicit click on "打开并继续" -> opens v0 and resumes first turn with sealed prompt (0 enhanceCalls!)
+    // Explicit recovery verifies the existing project before resuming the sealed first turn.
     hRestartV0.clickRecoveryAction("open_project");
-    await vi.waitFor(() => expect(hRestartV0.openCalls).toHaveLength(1));
     await vi.waitFor(() => expect(hRestartV0.composerSubmitSpy).toHaveBeenCalledTimes(1));
     expect(hRestartV0.enhanceCalls).toHaveLength(0);
-    expect(hRestartV0.createCalls).toHaveLength(0);
+    expect(hRestartV0.openCalls).toHaveLength(0);
+    expect(hRestartV0.createCalls).toMatchObject([{
+      originalRecovery: { creationId: prepId, verifyOnly: true, projectId: "proj-drone" },
+    }]);
 
     // 5. v1 Restart Recovery: project now has sealed previewRev: 1 -> ZERO auto outbound on boot, clicking "打开试玩" mounts v1 directly with 0 AI calls!
     const v1Storage = createMemoryStorage();
@@ -2267,7 +2298,10 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     hRestartV1.clickRecoveryAction("open_project");
     await vi.waitFor(() => expect(hRestartV1.mountCalls).toHaveLength(1));
     expect(hRestartV1.enhanceCalls).toHaveLength(0);
-    expect(hRestartV1.createCalls).toHaveLength(0);
+    expect(hRestartV1.openCalls).toHaveLength(0);
+    expect(hRestartV1.createCalls).toMatchObject([{
+      originalRecovery: { creationId: prepId, verifyOnly: true, projectId: "proj-drone" },
+    }]);
     expect(hRestartV1.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(readWelcomeOriginalDraft(v1Storage)).toBeNull();
 
@@ -2338,5 +2372,85 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
         h.workspace.disposeWelcomeOriginal();
       }
     }
+  });
+
+  it("checks the same disk target before a plan can be replaced and keeps its UUID, name and directory", async () => {
+    const storage = createMemoryStorage();
+    const rawPrompt = "做一个星港货运无人机解谜游戏";
+    const oldId = "88888888-8888-4888-8888-888888888888";
+    const newId = "99999999-9999-4999-8999-999999999999";
+    const name = "星港货运无人机";
+    const workspaceDir = `/tmp/pressmake-managed/sunlit-cove-${oldId}`;
+    const now = Date.now();
+    writeWelcomeOriginalDraft({
+      schemaVersion: 1, rawPrompt, decoratedPrompt: rawPrompt, style: null, stage: "creating",
+      createdAtMs: now - 60_000, updatedAtMs: now, expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+      preparationId: oldId, projectName: name, engineId: "three-3d", expectedWorkspaceDir: workspaceDir,
+      hostSignature: "prior-host",
+    }, storage);
+    let outcome: "incomplete" | "absent" | "saved" = "incomplete";
+    const h = makeR5AHarness({
+      storage,
+      enhanceImpl: async () => {
+        outcome = "saved";
+        return {
+          originalPrompt: rawPrompt, enhancedPrompt: "A replacement plan", preparationId: newId,
+          engineId: "three-3d", direction: { title: "New model title" },
+        };
+      },
+      createImpl: async (request) => {
+        if (outcome === "incomplete") throw Object.assign(new Error("项目不完整"), { code: "PREPARED_PROJECT_INCOMPLETE" });
+        if (outcome === "absent") throw Object.assign(new Error("游戏方案需要重新准备"), { code: "PREPARATION_EXPIRED" });
+        return {
+          ...makePilotSnapshot({
+            projectId: "reprepared", projectSessionId: "new-session", name: String(request.name),
+            workspaceDir, skeletonId: "blank", previewRev: null, creatorRequest: rawPrompt,
+          }),
+          project: { projectId: "reprepared", name, engineId: "three-3d", skeletonId: "blank", preparedOriginal: true },
+          constraints: { creatorRequest: rawPrompt, firstPlayablePrompt: "A replacement plan" },
+        } as StudioProjectSnapshot;
+      },
+    });
+
+    // Ordinary Enter on a matching pending idea cannot circumvent verification.
+    h.dom.inpWelcomeHeroIdea.value = rawPrompt;
+    h.submitSync();
+    await vi.waitFor(() => expect(h.recoveryEl.dataset.recoveryStage).toBe("disk_recovery"));
+    expect(h.enhanceCalls).toHaveLength(0);
+    expect(findNodeByAttr(h.recoveryEl, "welcomeRecoveryAction", "reprepare")).toBeNull();
+    expect(h.createCalls[0]).toMatchObject({
+      preparationId: oldId, name, originalRecovery: { creationId: oldId, verifyOnly: true },
+    });
+
+    outcome = "absent";
+    h.clickRecoveryAction("verify_create");
+    await vi.waitFor(() => expect(h.recoveryEl.dataset.recoveryStage).toBe("prepared_expired"));
+    expect(h.enhanceCalls).toHaveLength(0);
+
+    // Check again on re-prepare, then reuse the original folder when saving the new plan.
+    h.clickRecoveryAction("reprepare");
+    await vi.waitFor(() => expect(h.composerSubmitSpy).toHaveBeenCalledTimes(1));
+    expect(h.enhanceCalls).toHaveLength(1);
+    expect(h.createCalls.slice(2)).toMatchObject([
+      { preparationId: oldId, name, originalRecovery: { creationId: oldId, verifyOnly: true } },
+      { preparationId: newId, name, originalRecovery: { creationId: oldId, verifyOnly: false } },
+    ]);
+    expect(readWelcomeOriginalDraft(storage)).toMatchObject({ creationId: oldId, preparationId: newId, workspaceDir });
+    expect(computeExpectedManagedWorkspaceDir("D:/PressMake/Projects/", name, oldId))
+      .toBe(`D:/PressMake/Projects/sunlit-cove-${oldId}`);
+  });
+
+  it("does not submit the first turn if Welcome closes while the saved project's stage is unmounting", async () => {
+    const unmount = deferred<void>();
+    const h = makeR5AHarness({ unmountImpl: () => unmount.promise });
+    h.dom.inpWelcomeHeroIdea.value = "做一个星港货运无人机解谜游戏";
+    h.submitSync();
+    await vi.waitFor(() => expect(h.state.project.snapshot?.project.preparedOriginal).toBe(true));
+    h.workspace.closeWelcome();
+    unmount.resolve();
+    await unmount.promise;
+    expect(h.createCalls).toHaveLength(1);
+    expect(h.composerSubmitSpy).toHaveBeenCalledTimes(0);
+    expect(readWelcomeOriginalDraft(h.storage)?.stage).toBe("handed_off");
   });
 });

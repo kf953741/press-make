@@ -577,42 +577,14 @@ export function registerDesktopIpc(params: {
   let activePreviewIsDraft = false;
   let pendingPreview: { origin: string; draftGeneration: number; expiresAt: number } | null = null;
   const inFlightMutatingTurns = new Set<symbol>();
-  interface ActiveEnhanceEntry {
-    readonly key: string;
-    readonly requestId?: string;
-    readonly ac: AbortController;
-    dispatchedToWorker: boolean;
-  }
-  const activeEnhanceRuns = new Map<string, Set<ActiveEnhanceEntry>>();
+  const activeEnhanceRuns = new Set<{
+    requestId: string | undefined;
+    controller: AbortController;
+  }>();
   const makeEnhanceAbortError = (): Error => {
     const err = new Error("已取消 Prompt 扩写");
     err.name = "AbortError";
     return err;
-  };
-  const registerActiveEnhance = (requestId?: string): ActiveEnhanceEntry => {
-    const trimmed = requestId?.trim() || undefined;
-    const key = trimmed ?? `ipc-enhance-${randomUUID()}`;
-    const entry: ActiveEnhanceEntry = {
-      key,
-      ...(trimmed ? { requestId: trimmed } : {}),
-      ac: new AbortController(),
-      dispatchedToWorker: false,
-    };
-    let bucket = activeEnhanceRuns.get(key);
-    if (!bucket) {
-      bucket = new Set();
-      activeEnhanceRuns.set(key, bucket);
-    }
-    bucket.add(entry);
-    return entry;
-  };
-  const unregisterActiveEnhance = (entry: ActiveEnhanceEntry): void => {
-    const bucket = activeEnhanceRuns.get(entry.key);
-    if (!bucket) return;
-    bucket.delete(entry);
-    if (bucket.size === 0) {
-      activeEnhanceRuns.delete(entry.key);
-    }
   };
   const trackMutatingTurn = <T>(run: () => Promise<T>): Promise<T> => {
     const id = Symbol("turn");
@@ -915,7 +887,17 @@ export function registerDesktopIpc(params: {
   );
 
   handle(IPC_CHANNELS.createManagedProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
-    const req = CreateManagedProjectRequestSchema.parse(rawReq ?? {});
+    const req = CreateManagedProjectRequestSchema.extend({
+      originalRecovery: z.object({
+        creationId: z.string().uuid(),
+        verifyOnly: z.boolean().optional(),
+        projectId: z.string().min(1).max(128).optional(),
+        expectedWorkspaceDir: z.string().min(1).max(1024).optional(),
+      }).strict().optional(),
+    }).parse(rawReq ?? {});
+    if (req.originalRecovery && (!req.preparationId || req.skeletonId !== "blank" || !req.initialPrompt)) {
+      throw new Error("Prepared original recovery requires a plan, prompt and blank project");
+    }
     const managedRootFs = await getCanonicalManagedRootFs();
     const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
     const resolvedSkeleton = req.skeletonId
@@ -923,13 +905,24 @@ export function registerDesktopIpc(params: {
         ? defaultSkeletonForEngine(req.engineId)
         : req.skeletonId
       : defaultSkeletonForEngine(resolvedEngine);
-    const stamp = req.preparationId ?? Date.now().toString(36);
+    const stamp = req.originalRecovery?.creationId ?? req.preparationId ?? Date.now().toString(36);
     const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.name)}-${stamp}`);
-    authorizedProjectDirs.add(await canonicalize(targetDir));
+    if (req.originalRecovery?.expectedWorkspaceDir) {
+      const originalRoot = await canonicalizeRealFs(path.dirname(req.originalRecovery.expectedWorkspaceDir)).catch(() => null);
+      if (!originalRoot || normalizePathKey(originalRoot) !== normalizePathKey(managedRootFs)) {
+        throw new Error("无法确认原项目的落盘状态，原目录与当前项目库不一致。");
+      }
+    }
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
       ...(req.preparationId ? { preparationId: req.preparationId } : {}),
+      ...(req.originalRecovery ? {
+        preparedRecovery: {
+          ...(req.originalRecovery.verifyOnly ? { verifyOnly: true } : {}),
+          ...(req.originalRecovery.projectId ? { projectId: req.originalRecovery.projectId } : {}),
+        },
+      } : {}),
       ...(req.initialPrompt && !req.skeletonId
         ? { initialPrompt: req.initialPrompt, ...(req.engineId ? { engineId: req.engineId } : {}) }
         : { engineId: resolvedEngine, skeletonId: resolvedSkeleton, ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}) }),
@@ -1266,17 +1259,16 @@ export function registerDesktopIpc(params: {
     const projectSessionId = req.projectId
       ? currentSessionFor({ projectId: req.projectId, projectSessionId: req.projectSessionId })
       : undefined;
-    // Register AbortController synchronously before the first `await` so cancellation
-    // arriving during secret lookup cancels immediately (never returns cancelled: 0).
-    const activeRun = registerActiveEnhance(req.requestId);
-    const { signal } = activeRun.ac;
+    const activeRun = { requestId: req.requestId, controller: new AbortController() };
+    activeEnhanceRuns.add(activeRun);
+    const { signal } = activeRun.controller;
     try {
-      const secrets = await readChatSecrets();
-      if (signal.aborted) {
-        throw makeEnhanceAbortError();
-      }
+      const secrets = await readChatSecrets().catch(() => {
+        signal.throwIfAborted();
+        throw new Error("Could not load stored credentials for chat redaction");
+      });
+      signal.throwIfAborted();
       try {
-        activeRun.dispatchedToWorker = true;
         const res = await params.worker.call<EnhancePromptResult>(
           "enhancePrompt",
           {
@@ -1286,64 +1278,28 @@ export function registerDesktopIpc(params: {
           300_000,
           signal,
         );
-        if (signal.aborted) {
-          throw makeEnhanceAbortError();
-        }
+        signal.throwIfAborted();
         return redactStructuredStrings(res, secrets);
       } catch (err) {
-        if (signal.aborted) {
-          throw makeEnhanceAbortError();
-        }
-        const wrapped = new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
-        if (err instanceof Error && err.name) {
-          wrapped.name = err.name;
-        }
-        throw wrapped;
+        signal.throwIfAborted();
+        if (err instanceof Error && err.name === "AbortError") throw makeEnhanceAbortError();
+        throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
       }
     } finally {
-      unregisterActiveEnhance(activeRun);
+      activeEnhanceRuns.delete(activeRun);
     }
   });
 
   handle(IPC_CHANNELS.cancelEnhancePrompt, async (_ev, rawReq) => {
     const req = CancelEnhancePromptRequestSchema.parse(rawReq ?? {});
-    const targetId = req.requestId?.trim() || undefined;
-    let cancelledPreWorker = 0;
-    let cancelledDispatched = 0;
-
-    const abortEntry = (entry: ActiveEnhanceEntry): void => {
-      if (entry.ac.signal.aborted) return;
-      const wasDispatched = entry.dispatchedToWorker;
-      unregisterActiveEnhance(entry);
-      entry.ac.abort(makeEnhanceAbortError());
-      if (wasDispatched) cancelledDispatched += 1;
-      else cancelledPreWorker += 1;
-    };
-
-    if (targetId) {
-      const bucket = activeEnhanceRuns.get(targetId);
-      if (bucket) {
-        for (const entry of [...bucket]) {
-          abortEntry(entry);
-        }
-      }
-    } else {
-      for (const bucket of [...activeEnhanceRuns.values()]) {
-        for (const entry of [...bucket]) {
-          abortEntry(entry);
-        }
-      }
+    let cancelled = 0;
+    for (const entry of [...activeEnhanceRuns]) {
+      if (req.requestId && entry.requestId !== req.requestId) continue;
+      activeEnhanceRuns.delete(entry);
+      entry.controller.abort(makeEnhanceAbortError());
+      cancelled += 1;
     }
-
-    const shouldCallWorker = !targetId || cancelledPreWorker === 0 || cancelledDispatched > 0;
-    const workerRes =
-      shouldCallWorker && typeof params.worker.cancelEnhancePrompt === "function"
-        ? await Promise.resolve(params.worker.cancelEnhancePrompt(targetId))
-        : { cancelled: 0 };
-    const workerCancelled = typeof workerRes?.cancelled === "number" ? workerRes.cancelled : 0;
-    return {
-      cancelled: cancelledPreWorker + Math.max(cancelledDispatched, workerCancelled),
-    };
+    return cancelled > 0 ? { cancelled } : params.worker.cancelEnhancePrompt(req.requestId);
   });
 
   handle(IPC_CHANNELS.resetChatSession, async (_ev, rawReq) => {
@@ -3558,11 +3514,7 @@ export function registerDesktopIpc(params: {
       }
       unsubscribeEvents();
       unsubscribeMediaReady?.();
-      for (const bucket of [...activeEnhanceRuns.values()]) {
-        for (const entry of [...bucket]) {
-          if (!entry.ac.signal.aborted) entry.ac.abort(makeEnhanceAbortError());
-        }
-      }
+      for (const entry of activeEnhanceRuns) entry.controller.abort(makeEnhanceAbortError());
       activeEnhanceRuns.clear();
       authorizedExportPaths.clear();
       authorizedDiagnosticsExportPaths.clear();

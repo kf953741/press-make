@@ -30,6 +30,7 @@ export type WelcomeOriginalRecoveryStage =
   | "cancelled"
   | "failed"
   | "prepared"
+  | "reprepare_required"
   | "creating"
   | "disk_recovery"
   | "created"
@@ -63,6 +64,7 @@ export interface WelcomeOriginalDraftRecord {
   readonly aiFingerprint?: string;
   readonly hostSignature?: string;
   readonly preparationId?: string;
+  readonly creationId?: string;
   readonly preparedAtMs?: number;
   readonly preparationExpiresAtMs?: number;
   readonly engineId?: "phaser-2d" | "three-3d" | "godot-4";
@@ -81,12 +83,14 @@ export interface WelcomeOriginalCopy {
   readonly stagePreparingSlow: string;
   readonly stageCreating: string;
   readonly stageSaving: string;
+  readonly stageVerifying: string;
   readonly stageHandoff: string;
   readonly stageCancelled: string;
   readonly stageSavingCancelled: string;
   readonly stagePrepareFailedPrefix: string;
   readonly stageCreateFailedPrefix: string;
   readonly stagePlanExpired: string;
+  readonly needsAi: string;
   readonly btnCancel: string;
   readonly btnRetry: string;
   readonly btnReprepare: string;
@@ -121,6 +125,7 @@ const VALID_STAGES = new Set<WelcomeOriginalRecoveryStage>([
   "cancelled",
   "failed",
   "prepared",
+  "reprepare_required",
   "creating",
   "disk_recovery",
   "created",
@@ -158,12 +163,14 @@ export function getWelcomeOriginalCopy(locale?: string): WelcomeOriginalCopy {
       stagePreparingSlow: "Preparing game plan · Model is taking longer than usual, still waiting…",
       stageCreating: "Creating project",
       stageSaving: "Creating project · Saving project",
+      stageVerifying: "Verifying saved project",
       stageHandoff: "Handed off to creator stream",
       stageCancelled: "Cancelled · Input is ready to edit",
       stageSavingCancelled: "Auto-open stopped · If saved, open it from Recovery below",
       stagePrepareFailedPrefix: "Plan preparation failed: ",
       stageCreateFailedPrefix: "Project creation failed: ",
       stagePlanExpired: "The prepared plan has expired or was evicted. Click Prepare again.",
+      needsAi: "Connect AI to prepare the game plan again.",
       btnCancel: "Cancel",
       btnRetry: "Retry",
       btnReprepare: "Prepare again",
@@ -200,12 +207,14 @@ export function getWelcomeOriginalCopy(locale?: string): WelcomeOriginalCopy {
     stagePreparingSlow: "正在准备方案 · 模型响应较慢，仍在等待方案…",
     stageCreating: "正在创建项目",
     stageSaving: "正在创建项目 · 正在保存项目",
+    stageVerifying: "正在核验已保存的项目",
     stageHandoff: "已转交创作流",
-    stageCancelled: "已取消准备，输入框已恢复可编辑",
+    stageCancelled: "已取消，输入框已恢复可编辑",
     stageSavingCancelled: "已停止自动切换；项目若保存完成可从下方恢复区打开",
     stagePrepareFailedPrefix: "准备方案失败：",
     stageCreateFailedPrefix: "创建项目失败：",
     stagePlanExpired: "上次准备的游戏方案已过期或被清理，请点击「重新准备」。",
+    needsAi: "连接 AI 后即可重试创作方案。",
     btnCancel: "取消",
     btnRetry: "重试",
     btnReprepare: "重新准备",
@@ -236,33 +245,34 @@ export function getWelcomeOriginalCopy(locale?: string): WelcomeOriginalCopy {
   };
 }
 
-export function computeAiConnectionFingerprint(settings: AiSettings, aiReady: boolean): string {
+function getAiConnection(settings: AiSettings, aiReady: boolean) {
   const engine = settings.activeEngine;
-  if (!aiReady) return JSON.stringify({ ready: false, engine });
+  if (!aiReady) return { ready: false, engine };
   if (engine === "codex-cli") {
-    return JSON.stringify({
+    return {
       ready: true,
       engine,
       enabled: Boolean(settings.codex?.enabled),
       modelId: settings.codex?.modelId ?? "",
       binaryPath: settings.codex?.binaryPath ?? "",
       reasoningEffort: settings.codex?.reasoningEffort ?? "",
-    });
+      serviceTier: settings.codex?.serviceTier ?? "",
+    };
   }
   if (engine === "claude-code") {
-    return JSON.stringify({
+    return {
       ready: true,
       engine,
       enabled: Boolean(settings.claudeCode?.enabled),
       modelId: settings.claudeCode?.modelId ?? "",
       binaryPath: settings.claudeCode?.binaryPath ?? "",
       effort: settings.claudeCode?.effort ?? "",
-    });
+    };
   }
   if (engine === "acp-cli") {
     const agentId = settings.acp?.activeAgentId || "antigravity";
     const agent = settings.acp?.agents?.[agentId];
-    return JSON.stringify({
+    return {
       ready: true,
       engine,
       agentId,
@@ -270,20 +280,43 @@ export function computeAiConnectionFingerprint(settings: AiSettings, aiReady: bo
       modelId: agent?.modelId ?? "",
       binaryPath: agent?.binaryPath ?? "",
       effort: agent?.effort ?? "",
-    });
+    };
   }
   const providerId = settings.byok.providerId || settings.byok.presetId;
   const custom = (settings.customProviders ?? []).find((c) => c.id === providerId);
-  return JSON.stringify({
+  const override = settings.providers?.[settings.byok.presetId];
+  return {
     ready: true,
     engine,
     presetId: settings.byok.presetId,
     providerId,
     modelId: settings.byok.modelId ?? "",
-    baseUrl: custom?.baseUrl ?? settings.byok.baseUrl ?? "",
+    enabled: custom?.enabled ?? override?.enabled ?? true,
+    baseUrl: custom?.baseUrl ?? (settings.byok.presetId === "custom-openai" ? settings.byok.baseUrl : override?.baseUrl) ?? "",
     apiProtocol: custom?.llmProtocol ?? settings.byok.apiProtocol ?? "",
     thinkingLevel: settings.byok.thinkingLevel ?? "",
-  });
+  };
+}
+
+export function computeAiConnectionFingerprint(settings: AiSettings, aiReady: boolean): string {
+  // The local cache needs an equality key without retaining raw endpoint or binary paths.
+  // This hash is a cache discriminator. Host still verifies the plan and disk identity.
+  const connection = JSON.stringify(getAiConnection(settings, aiReady));
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < connection.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(connection.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return hash.toString(16);
+}
+
+export function createWelcomeOriginalRequestId(epoch: number): string {
+  const random = globalThis.crypto;
+  if (typeof random?.randomUUID === "function") return random.randomUUID();
+  if (typeof random?.getRandomValues === "function") {
+    const bytes = random.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return `welcome-orig-${Date.now()}-${epoch}-${Math.random().toString(36).slice(2)}`;
 }
 
 export function sanitizeManagedProjectSlug(name: string): string {
@@ -292,7 +325,7 @@ export function sanitizeManagedProjectSlug(name: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
-  return slug || "game";
+  return slug || "sunlit-cove";
 }
 
 export function computeExpectedManagedWorkspaceDir(
@@ -372,18 +405,23 @@ export function readWelcomeOriginalDraft(
     typeof rec.engineId === "string" && VALID_ENGINES.has(rec.engineId as "phaser-2d" | "three-3d" | "godot-4")
       ? (rec.engineId as "phaser-2d" | "three-3d" | "godot-4")
       : undefined;
+  const stage = rec.stage === "prepared" && rec.lastErrorCode === "PREPARATION_EXPIRED"
+    ? "reprepare_required"
+    : rec.stage as WelcomeOriginalRecoveryStage;
   return {
     schemaVersion: 1,
     rawPrompt: rec.rawPrompt,
     decoratedPrompt: rec.decoratedPrompt,
     style,
-    stage: rec.stage as WelcomeOriginalRecoveryStage,
+    stage,
     createdAtMs: rec.createdAtMs,
     updatedAtMs: rec.updatedAtMs,
     expiresAtMs: rec.expiresAtMs,
-    ...(typeof rec.aiFingerprint === "string" ? { aiFingerprint: rec.aiFingerprint } : {}),
+    ...(typeof rec.aiFingerprint === "string" && /^[0-9a-f]{1,16}$/.test(rec.aiFingerprint)
+      ? { aiFingerprint: rec.aiFingerprint } : {}),
     ...(typeof rec.hostSignature === "string" ? { hostSignature: rec.hostSignature } : {}),
     ...(typeof rec.preparationId === "string" && rec.preparationId.trim() ? { preparationId: rec.preparationId } : {}),
+    ...(typeof rec.creationId === "string" && rec.creationId.trim() ? { creationId: rec.creationId } : {}),
     ...(typeof rec.preparedAtMs === "number" && Number.isFinite(rec.preparedAtMs) ? { preparedAtMs: rec.preparedAtMs } : {}),
     ...(typeof rec.preparationExpiresAtMs === "number" && Number.isFinite(rec.preparationExpiresAtMs)
       ? { preparationExpiresAtMs: rec.preparationExpiresAtMs }
@@ -437,11 +475,10 @@ export function canReusePreparedOriginalDraft(
   if (!draft.preparationId || !draft.engineId) return false;
   if (draft.rawPrompt.trim() !== params.rawPrompt.trim()) return false;
   if (draft.style !== params.style) return false;
-  if (draft.aiFingerprint && draft.aiFingerprint !== params.aiFingerprint) return false;
+  if (draft.aiFingerprint !== params.aiFingerprint) return false;
   if (draft.hostSignature && params.hostSignature && draft.hostSignature !== params.hostSignature) return false;
   const now = params.nowMs ?? Date.now();
-  if (draft.preparationExpiresAtMs !== undefined && now >= draft.preparationExpiresAtMs) return false;
-  return true;
+  return draft.preparationExpiresAtMs !== undefined && now < draft.preparationExpiresAtMs;
 }
 
 export function classifyWelcomeOriginalCreateError(err: unknown): WelcomeOriginalCreateErrorKind {
@@ -449,8 +486,11 @@ export function classifyWelcomeOriginalCreateError(err: unknown): WelcomeOrigina
     ? String((err as { code: string }).code)
     : "";
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  if (code === "PREPARATION_EXPIRED" || /已过期|缓存已失效|expired/i.test(msg)) {
+  if (code === "PREPARATION_EXPIRED" || /游戏方案需要重新准备/.test(msg)) {
     return "expired";
+  }
+  if (code === "PREPARED_PROJECT_DISK_UNVERIFIED" || code === "PREPARED_PROJECT_MISSING" || /无法确认.*落盘状态/i.test(msg)) {
+    return "disk_unverified";
   }
   if (code === "PREPARED_PROJECT_INCOMPLETE" || /半成品|残留|未完成|不完整|already an initialized/i.test(msg)) {
     return "incomplete";
@@ -458,15 +498,28 @@ export function classifyWelcomeOriginalCreateError(err: unknown): WelcomeOrigina
   if (code === "PREPARED_PROJECT_MISMATCH" || /不匹配|不一致/i.test(msg)) {
     return "mismatch";
   }
-  if (code === "PREPARED_PROJECT_DISK_UNVERIFIED" || /无法确认.*落盘状态/i.test(msg)) {
-    return "disk_unverified";
-  }
   return "other";
 }
 
 function normalizePathForCompare(p: string | undefined): string {
   if (!p) return "";
-  return p.replace(/[\\/]+$/, "").toLowerCase();
+  const trimmed = p.replace(/[\\/]+$/, "");
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(p) ? trimmed.replaceAll("\\", "/").toLowerCase() : trimmed;
+}
+
+export function needsWelcomeOriginalDiskCheck(draft: WelcomeOriginalDraftRecord): boolean {
+  return Boolean(
+    draft.creationId || draft.stage === "creating" || draft.stage === "disk_recovery" ||
+    draft.stage === "created" || draft.stage === "handed_off" || draft.stage === "reprepare_required"
+  );
+}
+
+export function hasWelcomeOriginalDiskTarget(draft: WelcomeOriginalDraftRecord): draft is WelcomeOriginalDraftRecord & {
+  preparationId: string;
+  engineId: NonNullable<WelcomeOriginalDraftRecord["engineId"]>;
+  projectName: string;
+} {
+  return Boolean(draft.preparationId && draft.engineId && draft.projectName && needsWelcomeOriginalDiskCheck(draft));
 }
 
 export function findManagedProjectForDraft(
@@ -475,14 +528,13 @@ export function findManagedProjectForDraft(
 ): ManagedProjectSummary | undefined {
   const exactWorkspace = normalizePathForCompare(draft.workspaceDir);
   const expectedWorkspace = normalizePathForCompare(draft.expectedWorkspaceDir);
-  const prepSuffix = draft.preparationId ? `-${draft.preparationId.toLowerCase()}` : "";
   for (const proj of managedProjects) {
-    if (proj.missing) continue;
+    if (proj.missing || proj.engineId !== draft.engineId || proj.skeletonId !== "blank" ||
+        (draft.projectId && proj.projectId !== draft.projectId)) continue;
     const norm = normalizePathForCompare(proj.workspaceDir);
     if (exactWorkspace && norm === exactWorkspace) return proj;
     if (draft.projectId && proj.projectId === draft.projectId) return proj;
     if (expectedWorkspace && norm === expectedWorkspace) return proj;
-    if (prepSuffix && norm.endsWith(prepSuffix)) return proj;
   }
   return undefined;
 }
@@ -513,7 +565,6 @@ export interface WelcomeOriginalControllerOptions {
   readonly onRecoveryAction: (
     action: WelcomeOriginalRecoveryAction,
     draft: WelcomeOriginalDraftRecord,
-    matchedProject?: ManagedProjectSummary,
   ) => void;
   readonly storage?: Storage | null;
   readonly now?: () => number;
@@ -618,6 +669,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
   let epoch = 0;
   let phase: WelcomeOriginalPhase = "idle";
   let saving = false;
+  let verifying = false;
   let activeRequestId: string | null = null;
   let startedAtMs = 0;
   let preparingStartedAtMs: number | null = null;
@@ -673,7 +725,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         if (slowHintActive) return copy.stagePreparingSlow;
         return copy.stagePreparing;
       case "creating":
-        return saving ? copy.stageSaving : copy.stageCreating;
+        return verifying ? copy.stageVerifying : saving ? copy.stageSaving : copy.stageCreating;
       case "handoff":
         return copy.stageHandoff;
       case "cancelled":
@@ -769,16 +821,27 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       variant: "primary-btn" | "outline-btn" | "text-link";
     }> = [];
 
-    if (draft.stage === "disk_recovery") {
+    if (needsWelcomeOriginalDiskCheck(draft) && !hasWelcomeOriginalDiskTarget(draft)) {
+      stageKey = "disk_recovery";
+      badgeText = copy.badgeRecovery;
+      detailText = copy.recoveryDiskIncomplete;
+      buttons.push({ action: "dismiss", label: copy.btnDismiss, variant: "text-link" });
+    } else if (draft.stage === "disk_recovery" && hasWelcomeOriginalDiskTarget(draft)) {
       stageKey = "disk_recovery";
       badgeText = copy.badgeRecovery;
       detailText = draft.lastErrorMessage || copy.recoveryDiskIncomplete;
       buttons.push(
         { action: "verify_create", label: copy.btnReverify, variant: "outline-btn" },
-        { action: "reprepare", label: copy.btnReprepare, variant: "outline-btn" },
         { action: "dismiss", label: copy.btnDismiss, variant: "text-link" },
       );
-    } else if (hasV1 && matched) {
+    } else if (draft.stage === "reprepare_required" && hasWelcomeOriginalDiskTarget(draft)) {
+      stageKey = "prepared_expired";
+      detailText = draft.lastErrorMessage || copy.recoveryPreparedExpired;
+      buttons.push(
+        { action: "reprepare", label: copy.btnReprepare, variant: "primary-btn" },
+        { action: "dismiss", label: copy.btnDismiss, variant: "text-link" },
+      );
+    } else if (hasV1 && hasWelcomeOriginalDiskTarget(draft)) {
       stageKey = "v1";
       badgeText = copy.badgeV1;
       detailText = copy.recoveryV1;
@@ -786,7 +849,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         { action: "open_project", label: copy.btnOpenAndPlay, variant: "primary-btn" },
         { action: "dismiss", label: copy.btnDismiss, variant: "text-link" },
       );
-    } else if (hasOpenableProject && (draft.stage === "created" || draft.stage === "handed_off" || matched)) {
+    } else if (hasOpenableProject && hasWelcomeOriginalDiskTarget(draft)) {
       stageKey = "v0";
       badgeText = copy.badgeV0;
       detailText = copy.recoveryV0;
@@ -794,7 +857,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         { action: "open_project", label: copy.btnOpenAndContinue, variant: "primary-btn" },
         { action: "dismiss", label: copy.btnDismiss, variant: "text-link" },
       );
-    } else if (draft.stage === "creating") {
+    } else if (hasWelcomeOriginalDiskTarget(draft)) {
       stageKey = "creating";
       badgeText = copy.badgeRecovery;
       detailText = copy.recoveryCreating;
@@ -873,7 +936,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       btn.dataset.welcomeRecoveryAction = def.action;
       btn.textContent = def.label;
       btn.addEventListener("click", () => {
-        options.onRecoveryAction(def.action, draft, matched);
+        options.onRecoveryAction(def.action, draft);
       });
       actions.appendChild(btn);
     }
@@ -890,6 +953,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     epoch += 1;
     phase = "received";
     saving = false;
+    verifying = false;
     activeRequestId = null;
     startedAtMs = nowFn();
     preparingStartedAtMs = null;
@@ -902,6 +966,18 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     return { epoch };
   }
 
+  function rememberSubmittedIdea(idea: Pick<WelcomeOriginalDraftRecord, "rawPrompt" | "decoratedPrompt" | "style">): void {
+    const now = nowFn();
+    saveDraft({
+      schemaVersion: 1,
+      ...idea,
+      stage: "preparing",
+      createdAtMs: now,
+      updatedAtMs: now,
+      expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+    });
+  }
+
   function enterPreparing(
     targetEpoch: number,
     params: {
@@ -911,6 +987,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       style: ArtRecipeFamilyId | null;
       aiFingerprint: string;
       hostSignature?: string;
+      recoveryTarget?: WelcomeOriginalDraftRecord;
     },
   ): boolean {
     if (targetEpoch !== epoch) return false;
@@ -923,7 +1000,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     slowHintActive = false;
     savingCancelled = false;
     errorMessage = null;
-    saveDraft({
+    saveDraft(params.recoveryTarget ?? {
       schemaVersion: 1,
       rawPrompt: params.rawPrompt,
       decoratedPrompt: params.decoratedPrompt,
@@ -963,6 +1040,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       aiFingerprint: string;
       hostSignature?: string;
       expectedWorkspaceDir?: string;
+      creationId?: string;
     },
   ): boolean {
     if (targetEpoch !== epoch) return false;
@@ -980,6 +1058,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       aiFingerprint: params.aiFingerprint,
       ...(params.hostSignature ? { hostSignature: params.hostSignature } : {}),
       preparationId: params.preparationId,
+      ...(params.creationId ? { creationId: params.creationId } : {}),
       preparedAtMs: now,
       preparationExpiresAtMs: now + WELCOME_ORIGINAL_PREPARATION_TTL_MS,
       engineId: params.engineId,
@@ -993,6 +1072,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     targetEpoch: number,
     params: {
       saving: boolean;
+      verifying?: boolean;
       persistOriginal?: {
         preparationId?: string;
         engineId: "phaser-2d" | "three-3d" | "godot-4";
@@ -1003,12 +1083,15 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         aiFingerprint?: string;
         hostSignature?: string;
         expectedWorkspaceDir?: string;
+        creationId?: string;
+        projectId?: string;
       };
     },
   ): boolean {
     if (targetEpoch !== epoch) return false;
     phase = "creating";
     saving = params.saving;
+    verifying = params.verifying === true;
     activeRequestId = null;
     savingCancelled = false;
     errorMessage = null;
@@ -1016,6 +1099,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       const p = params.persistOriginal;
       const now = nowFn();
       const prev = cachedDraft;
+      const sameTarget = Boolean(p.preparationId && (p.creationId ?? p.preparationId) === (prev?.creationId ?? prev?.preparationId));
       saveDraft({
         schemaVersion: 1,
         rawPrompt: p.rawPrompt,
@@ -1028,8 +1112,11 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         ...(p.aiFingerprint ? { aiFingerprint: p.aiFingerprint } : {}),
         ...(p.hostSignature ? { hostSignature: p.hostSignature } : {}),
         ...(p.preparationId ? { preparationId: p.preparationId } : {}),
-        ...(prev?.preparedAtMs ? { preparedAtMs: prev.preparedAtMs } : {}),
-        ...(prev?.preparationExpiresAtMs ? { preparationExpiresAtMs: prev.preparationExpiresAtMs } : {}),
+        ...(sameTarget && prev?.preparedAtMs !== undefined ? { preparedAtMs: prev.preparedAtMs } : {}),
+        ...(sameTarget && prev?.preparationExpiresAtMs !== undefined ? { preparationExpiresAtMs: prev.preparationExpiresAtMs } : {}),
+        ...(p.creationId ? { creationId: p.creationId } : {}),
+        ...(p.projectId ? { projectId: p.projectId } : {}),
+        ...(sameTarget && prev?.workspaceDir ? { workspaceDir: prev.workspaceDir } : {}),
         engineId: p.engineId,
         projectName: p.projectName,
         ...(p.expectedWorkspaceDir ? { expectedWorkspaceDir: p.expectedWorkspaceDir } : {}),
@@ -1042,29 +1129,14 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
   function markCreatedAfterCancel(params: {
     projectId: string;
     workspaceDir: string;
-    projectName: string;
-    engineId: "phaser-2d" | "three-3d" | "godot-4";
-    rawPrompt: string;
-    decoratedPrompt: string;
-    style: ArtRecipeFamilyId | null;
-    preparationId?: string;
+    preparationId: string;
   }): void {
-    const now = nowFn();
     const prev = loadDraft();
+    if (!prev || prev.preparationId !== params.preparationId || prev.stage !== "creating") return;
     saveDraft({
-      schemaVersion: 1,
-      rawPrompt: params.rawPrompt,
-      decoratedPrompt: params.decoratedPrompt,
-      style: params.style,
+      ...prev,
       stage: "created",
-      createdAtMs: prev?.createdAtMs ?? now,
-      updatedAtMs: now,
-      expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
-      ...(prev?.aiFingerprint ? { aiFingerprint: prev.aiFingerprint } : {}),
-      ...(prev?.hostSignature ? { hostSignature: prev.hostSignature } : {}),
-      ...(params.preparationId ? { preparationId: params.preparationId } : {}),
-      engineId: params.engineId,
-      projectName: params.projectName,
+      updatedAtMs: nowFn(),
       projectId: params.projectId,
       workspaceDir: params.workspaceDir,
     });
@@ -1077,13 +1149,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       isOriginal: boolean;
       projectId?: string;
       workspaceDir?: string;
-      projectName?: string;
-      engineId?: "phaser-2d" | "three-3d" | "godot-4";
       previewRev?: number | null;
-      rawPrompt?: string;
-      decoratedPrompt?: string;
-      style?: ArtRecipeFamilyId | null;
-      preparationId?: string;
     },
   ): boolean {
     if (targetEpoch !== epoch) return false;
@@ -1097,24 +1163,13 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       if (params.previewRev != null && params.previewRev >= 1) {
         clearWelcomeOriginalDraft(resolveStorage());
         cachedDraft = null;
-      } else if (params.workspaceDir && params.rawPrompt && params.decoratedPrompt) {
-        const now = nowFn();
+      } else if (params.workspaceDir && params.projectId) {
         const prev = loadDraft();
-        saveDraft({
-          schemaVersion: 1,
-          rawPrompt: params.rawPrompt,
-          decoratedPrompt: params.decoratedPrompt,
-          style: params.style ?? null,
+        if (prev) saveDraft({
+          ...prev,
           stage: "handed_off",
-          createdAtMs: prev?.createdAtMs ?? now,
-          updatedAtMs: now,
-          expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
-          ...(prev?.aiFingerprint ? { aiFingerprint: prev.aiFingerprint } : {}),
-          ...(prev?.hostSignature ? { hostSignature: prev.hostSignature } : {}),
-          ...(params.preparationId ? { preparationId: params.preparationId } : {}),
-          ...(params.engineId ? { engineId: params.engineId } : {}),
-          ...(params.projectName ? { projectName: params.projectName } : {}),
-          ...(params.projectId ? { projectId: params.projectId } : {}),
+          updatedAtMs: nowFn(),
+          projectId: params.projectId,
           workspaceDir: params.workspaceDir,
         });
       }
@@ -1136,7 +1191,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     errorMessage = null;
     saveDraft({
       ...draft,
-      stage: "prepared",
+      stage: "reprepare_required",
       updatedAtMs: now,
       preparationExpiresAtMs: 0,
       lastErrorCode: "PREPARATION_EXPIRED",
@@ -1167,7 +1222,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         errorMessage = params.message;
         saveDraft({
           ...prev,
-          stage: "prepared",
+          stage: "reprepare_required",
           updatedAtMs: now,
           preparationExpiresAtMs: 0,
           lastErrorCode: "PREPARATION_EXPIRED",
@@ -1202,7 +1257,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
         errorMessage = params.message;
         saveDraft({
           ...prev,
-          stage: "failed",
+          stage: hasWelcomeOriginalDiskTarget(prev) ? "reprepare_required" : "failed",
           updatedAtMs: now,
           lastErrorCode: "PREPARE_FAILED",
           lastErrorMessage: params.message,
@@ -1268,11 +1323,13 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     const draft = loadDraft();
     if (!draft) return;
     const snapNorm = normalizePathForCompare(snap.workspaceDir);
-    const matches =
-      (draft.projectId && draft.projectId === snap.project.projectId) ||
-      (draft.workspaceDir && normalizePathForCompare(draft.workspaceDir) === snapNorm) ||
-      (draft.expectedWorkspaceDir && normalizePathForCompare(draft.expectedWorkspaceDir) === snapNorm) ||
-      (draft.preparationId && snapNorm.endsWith(`-${draft.preparationId.toLowerCase()}`));
+    const matches = snap.project.preparedOriginal && snap.project.engineId === draft.engineId && (
+      draft.projectId
+        ? draft.projectId === snap.project.projectId
+        : snap.constraints?.creatorRequest === draft.decoratedPrompt && snapNorm &&
+          (normalizePathForCompare(draft.workspaceDir) === snapNorm ||
+           normalizePathForCompare(draft.expectedWorkspaceDir) === snapNorm)
+    );
     if (matches) {
       clearWelcomeOriginalDraft(resolveStorage());
       cachedDraft = null;
@@ -1310,6 +1367,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     getDraft: () => loadDraft(),
     getState,
     beginSubmit,
+    rememberSubmittedIdea,
     enterPreparing,
     handleEnhanceDelta,
     markPrepared,

@@ -765,6 +765,10 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     expect(created.constraints?.creatorRequest).toBe(prompt);
     expect(created.constraints?.firstPlayablePrompt).toBe(expandedPrompt);
     expect(created.pointers.previewRev).toBeNull();
+    const unusedDir = path.join(baseRoot, "verify-only");
+    await expect(first.host.createProject({ ...createReq, targetDir: unusedDir })).rejects
+      .toMatchObject({ code: "PREPARED_PROJECT_MISSING" });
+    expect(existsSync(unusedDir)).toBe(false);
 
     // Retry while ANOTHER project is active on same host -> opens existing complete project cleanly without duplicating!
     const otherDir = path.join(baseRoot, "other-project");
@@ -785,11 +789,25 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     const status2 = await restarted.host.getHostStatus();
     expect(status2.hostInstanceId).not.toBe(status1.hostInstanceId);
 
-    // Disk-first recovery opens the existing complete project cleanly (NO duplicate creation, NO PREPARATION_EXPIRED)!
-    const recoveredAfterRestart = await restarted.host.createProject(createReq);
+    // Restore from sealed constraints even if the live working copy has a local edit.
+    const constraintsPath = path.join(targetDir, "design-constraints.json");
+    const originalConstraints = await readFile(constraintsPath, "utf8");
+    await writeFile(constraintsPath, JSON.stringify({
+      ...JSON.parse(originalConstraints),
+      creatorRequest: "Unsealed local edit",
+      firstPlayablePrompt: "Unsealed local plan",
+    }));
+    const recoveredAfterRestart = await restarted.host.createProject({
+      ...createReq,
+      preparedRecovery: { verifyOnly: true, projectId: created.project.projectId },
+    });
     expect(recoveredAfterRestart.project.projectId).toBe(created.project.projectId);
     expect(recoveredAfterRestart.project.preparedOriginal).toBe(true);
     expect(recoveredAfterRestart.pointers.previewRev).toBeNull();
+    expect(recoveredAfterRestart.constraints).toMatchObject({
+      creatorRequest: prompt, firstPlayablePrompt: expandedPrompt,
+    });
+    await writeFile(constraintsPath, originalConstraints);
 
     // Resuming v0 first turn uses sealed firstPlayablePrompt without re-preparing!
     await expect(
@@ -812,6 +830,9 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     await expect(
       restarted.host.createProject({ ...createReq, initialPrompt: "完全不同的另一个创意" }),
     ).rejects.toMatchObject({ code: "PREPARED_PROJECT_MISMATCH" });
+    await expect(restarted.host.createProject({
+      ...createReq, preparedRecovery: { verifyOnly: true, projectId: "another-project" },
+    })).rejects.toMatchObject({ code: "PREPARED_PROJECT_MISMATCH" });
 
     // 3. Confirmed absent directory on restarted host (empty cache) -> explicit PREPARATION_EXPIRED!
     const absentDir = path.join(baseRoot, `game-absent-${prepared.preparationId}`);
@@ -839,5 +860,15 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
       restarted.host.createProject({ ...createReq, targetDir: strayDir }),
     ).rejects.toMatchObject({ code: "PREPARED_PROJECT_INCOMPLETE" });
     expect(existsSync(path.join(strayDir, "stray.txt"))).toBe(true);
+
+    const corruptDir = path.join(baseRoot, "corrupt-ledger");
+    const corruptMeta = path.join(corruptDir, ".pressmake");
+    await mkdir(corruptMeta, { recursive: true });
+    await writeFile(path.join(corruptMeta, "project.json"), await readFile(path.join(targetDir, ".pressmake", "project.json")));
+    await writeFile(path.join(corruptMeta, "ledger.sqlite"), "not sqlite");
+    await expect(restarted.host.createProject({ ...createReq, targetDir: corruptDir }))
+      .rejects.toMatchObject({ code: "PREPARED_PROJECT_INCOMPLETE" });
+    expect((await restarted.host.getProjectState()).projectSessionId).toBe(recoveredAfterRestart.projectSessionId);
+    expect(await readFile(path.join(corruptMeta, "ledger.sqlite"), "utf8")).toBe("not sqlite");
   });
 });

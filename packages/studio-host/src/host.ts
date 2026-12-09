@@ -4,7 +4,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import {
+  SessionSnapshotSchema,
   isDeployCredentialId,
   type BuiltArtifact,
   type ChatHistoryItem,
@@ -25,6 +28,7 @@ import {
   type ViewportId,
 } from "@pressmake/protocol";
 import {
+  LocalCasStore,
   TurnOrchestrator,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
@@ -396,6 +400,18 @@ type InteractiveCandidate = BuiltInteractiveCandidate & {
 
 const MAX_IN_TURN_ARTIFACT_BYTES = 192 * 1024 * 1024;
 
+const CreateProjectWithRecoverySchema = CreateProjectRequestSchema.extend({
+  preparedRecovery: z.object({
+    verifyOnly: z.boolean().optional(),
+    projectId: z.string().min(1).max(128).optional(),
+  }).strict().optional(),
+});
+type CreateProjectWithRecovery = z.input<typeof CreateProjectWithRecoverySchema> & CreateProjectRequest;
+
+function preparedProjectError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
 export class StudioHost {
   private readonly hostInstanceId = randomUUID();
   private readonly playtest: PlaytestExecutor;
@@ -412,7 +428,6 @@ export class StudioHost {
   private readonly preparedIdeas = new Map<string, {
     brief: ReturnType<typeof prepareOriginalIdea>;
     expiresAt: number;
-    targetDir?: string;
     workspaceDir?: string;
   }>();
   private readonly playSessionTmpDirs = new Map<string, string>();
@@ -911,323 +926,156 @@ export class StudioHost {
     };
   }
 
-  private makeCodedHostError(code: string, message: string): Error {
-    const err = new Error(message);
-    (err as { code?: string }).code = code;
-    return err;
-  }
-
   private async inspectPreparedTargetDir(
     targetDir: string,
-    expected: { engineId?: string; initialPrompt: string },
-  ): Promise<
-    | { readonly status: "absent_or_empty" }
-    | { readonly status: "complete_match"; readonly canonicalDir: string; readonly projectId: string }
-    | { readonly status: "mismatch"; readonly reason: string }
-    | { readonly status: "incomplete"; readonly reason: string }
-    | { readonly status: "unverifiable"; readonly reason: string }
-  > {
+    expected: { engineId: string | undefined; initialPrompt: string; projectId?: string },
+  ) {
+    const unverified = () => preparedProjectError(
+      "PREPARED_PROJECT_DISK_UNVERIFIED",
+      "无法确认目标目录的落盘状态，已暂停建项以避免覆盖。",
+    );
     let absDir: string;
     try {
       absDir = await assertLocalNonNetworkRootAsync(targetDir, {
         ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
       });
       await assertNoSymlinkPath(absDir, { leaf: "directory", allowMissing: true });
-    } catch (err) {
-      return {
-        status: "unverifiable",
-        reason: err instanceof Error ? err.message : String(err),
-      };
+    } catch {
+      throw unverified();
+    }
+    try {
+      if ((await readdir(absDir)).every((entry) => entry === ".DS_Store")) return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw unverified();
     }
 
-    let dirStat: Awaited<ReturnType<typeof lstat>>;
+    const incomplete = () => preparedProjectError(
+      "PREPARED_PROJECT_INCOMPLETE",
+      "检测到目标目录的项目不完整或无法验证，已保留现场并暂停建项。",
+    );
+    let disk;
     try {
-      dirStat = await lstat(absDir);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return { status: "absent_or_empty" };
-      }
-      return {
-        status: "unverifiable",
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-      return { status: "incomplete", reason: "目标路径不是普通目录。" };
-    }
-
-    let rawEntries: string[];
-    try {
-      rawEntries = await readdir(absDir);
-    } catch (err) {
-      return {
-        status: "unverifiable",
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-    const entries = rawEntries.filter((e) => e !== ".DS_Store");
-    if (entries.length === 0) {
-      return { status: "absent_or_empty" };
-    }
-
-    let canonicalDir: string;
-    try {
-      canonicalDir = await realpath(absDir);
+      const canonicalDir = await realpath(absDir);
       await assertLocalNonNetworkRootAsync(canonicalDir, {
         ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
       });
-    } catch (err) {
-      return {
-        status: "unverifiable",
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-
-    const metaDir = path.join(canonicalDir, META_DIR_NAME);
-    const projectJsonPath = path.join(metaDir, PROJECT_JSON);
-    const ledgerPath = path.join(metaDir, "ledger.sqlite");
-    try {
-      await assertNoSymlinkPath(metaDir, { leaf: "directory" });
-      const metaStat = await lstat(metaDir);
-      if (!metaStat.isDirectory()) {
-        return { status: "incomplete", reason: "缺少有效的 .pressmake 元数据目录。" };
+      const metaDir = path.join(canonicalDir, META_DIR_NAME);
+      const projectJson = path.join(metaDir, PROJECT_JSON);
+      const ledgerPath = path.join(metaDir, "ledger.sqlite");
+      await assertNoSymlinkPath(projectJson, { leaf: "file" });
+      await assertNoSymlinkPath(ledgerPath, { leaf: "file" });
+      for (const suffix of ["-wal", "-shm", "-journal"]) {
+        await assertNoSymlinkPath(ledgerPath + suffix, { leaf: "file", allowMissing: true });
       }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return { status: "incomplete", reason: "目标目录非空但缺少 .pressmake 元数据目录。" };
-      }
-      return {
-        status: "unverifiable",
-        reason: err instanceof Error ? err.message : String(err),
+      if ((await lstat(ledgerPath)).size === 0) throw incomplete();
+      const meta = JSON.parse(await readFile(projectJson, "utf8")) as {
+        projectId?: string;
+        engineId?: string;
+        skeletonId?: string;
+        preparedOriginal?: boolean;
       };
-    }
+      if (typeof meta?.projectId !== "string" || !meta.projectId.trim() || !meta.engineId || !meta.skeletonId) {
+        throw incomplete();
+      }
 
-    for (const [label, filePath] of [
-      [PROJECT_JSON, projectJsonPath],
-      ["ledger.sqlite", ledgerPath],
-    ] as const) {
+      // Inspect the ledger and sealed source before normal open can recover the working
+      // files or displace the active project. The working copy may contain local edits.
+      const db = new DatabaseSync(ledgerPath, { readOnly: true });
+      let row;
       try {
-        await assertNoSymlinkPath(filePath, { leaf: "file" });
-        const st = await lstat(filePath);
-        if (!st.isFile() || st.size <= 0) {
-          return { status: "incomplete", reason: `项目文件 ${label} 缺失或为空。` };
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return { status: "incomplete", reason: `项目尚未落盘完成（缺少 ${label}）。` };
-        }
-        return {
-          status: "unverifiable",
-          reason: err instanceof Error ? err.message : String(err),
-        };
+        row = db.prepare(`
+          SELECT projects.engine_id AS engineId, projects.skeleton_id AS skeletonId,
+            projects.preview_rev AS previewRev, projects.baseline_session_json AS baselineSession,
+            CASE WHEN projects.preview_rev IS NULL THEN projects.baseline_source_rev
+                 ELSE revisions.source_rev END AS sourceRev
+          FROM projects LEFT JOIN revisions ON revisions.project_id = projects.project_id
+            AND revisions.revision = projects.preview_rev
+          WHERE projects.project_id = ?
+        `).get(meta.projectId);
+      } finally {
+        db.close();
       }
-    }
-
-    let parsedMeta: {
-      projectId?: unknown;
-      engineId?: unknown;
-      skeletonId?: unknown;
-      preparedOriginal?: unknown;
-    };
-    try {
-      parsedMeta = JSON.parse(await readFile(projectJsonPath, "utf8")) as typeof parsedMeta;
+      if (!row || typeof row.sourceRev !== "string") throw incomplete();
+      const store = new LocalCasStore(path.join(metaDir, "cas"));
+      const constraints = await readDesignConstraintsFromSourceRev(store, row.sourceRev);
+      if (!constraints?.creatorRequest) throw incomplete();
+      if (row.previewRev === null) {
+        if (typeof row.baselineSession !== "string" || !constraints.firstPlayablePrompt) throw incomplete();
+        SessionSnapshotSchema.parse(JSON.parse(row.baselineSession));
+        await store.verifySealedSource(row.sourceRev);
+      }
+      disk = { canonicalDir, projectId: meta.projectId, meta, row, constraints };
     } catch {
-      return { status: "incomplete", reason: "project.json 损坏或无法解析。" };
+      throw incomplete();
     }
+
+    const { canonicalDir, projectId, meta, row, constraints } = disk;
     if (
-      typeof parsedMeta?.projectId !== "string" ||
-      !parsedMeta.projectId.trim() ||
-      typeof parsedMeta?.engineId !== "string" ||
-      typeof parsedMeta?.skeletonId !== "string"
+      meta.preparedOriginal !== true || meta.skeletonId !== "blank" || row.skeletonId !== "blank" ||
+      meta.engineId !== expected.engineId || row.engineId !== expected.engineId || constraints.engineId !== expected.engineId ||
+      constraints.creatorRequest !== expected.initialPrompt ||
+      (expected.projectId && projectId !== expected.projectId)
     ) {
-      return { status: "incomplete", reason: "project.json 缺少必需字段。" };
+      throw preparedProjectError("PREPARED_PROJECT_MISMATCH", "目标目录的项目与当前创意、引擎或身份不匹配，已暂停建项。");
     }
-
-    if (parsedMeta.preparedOriginal !== true || parsedMeta.skeletonId !== "blank") {
-      return { status: "mismatch", reason: "现有项目不是匹配的原创准备项目。" };
-    }
-    if (expected.engineId && parsedMeta.engineId !== expected.engineId) {
-      return {
-        status: "mismatch",
-        reason: `现有项目引擎（${parsedMeta.engineId}）与预期（${expected.engineId}）不一致。`,
-      };
-    }
-
-    const { constraints } = await readWorkspaceMetadataFiles(canonicalDir);
-    if (!constraints) {
-      return { status: "incomplete", reason: "缺少或无法解析 design-constraints.json。" };
-    }
-    if (constraints.creatorRequest?.trim() !== expected.initialPrompt.trim()) {
-      return { status: "mismatch", reason: "现有项目封存的原始创意与当前请求不一致。" };
-    }
-
-    return {
-      status: "complete_match",
-      canonicalDir,
-      projectId: parsedMeta.projectId,
-    };
+    return { canonicalDir, projectId, previewRev: row.previewRev, constraints };
   }
 
-  private async verifyOpenedPreparedOriginal(
-    ctx: OpenProjectSession,
-    expected: { engineId?: string; initialPrompt: string },
-  ): Promise<{ ok: true } | { ok: false; code: "PREPARED_PROJECT_INCOMPLETE" | "PREPARED_PROJECT_MISMATCH"; reason: string }> {
-    if (ctx.needsRepair) {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_INCOMPLETE",
-        reason: ctx.repairReason ?? "项目账本或快照需要修复",
-      };
-    }
-    if (ctx.project.preparedOriginal !== true || ctx.project.skeletonId !== "blank") {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_MISMATCH",
-        reason: "已打开项目不是原创准备项目",
-      };
-    }
-    if (expected.engineId && ctx.project.engineId !== expected.engineId) {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_MISMATCH",
-        reason: `项目引擎（${ctx.project.engineId}）与方案（${expected.engineId}）不一致`,
-      };
-    }
-    const syncState = ctx.ledger.getProjectSyncState(ctx.project.projectId);
-    const sealedSourceRev = syncState
-      ? syncState.previewRev !== null
-        ? ctx.ledger.getRevision(ctx.project.projectId, syncState.previewRev)?.sourceRev ?? syncState.baselineSourceRev
-        : syncState.baselineSourceRev
-      : null;
-    if (!sealedSourceRev) {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_INCOMPLETE",
-        reason: "项目账本缺少已封存的基线快照",
-      };
-    }
-    const sealedConstraints = await readDesignConstraintsFromSourceRev(ctx.store, sealedSourceRev);
-    if (!sealedConstraints) {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_INCOMPLETE",
-        reason: "封存快照中缺少 design-constraints.json",
-      };
-    }
-    if (sealedConstraints.creatorRequest?.trim() !== expected.initialPrompt.trim()) {
-      return {
-        ok: false,
-        code: "PREPARED_PROJECT_MISMATCH",
-        reason: "封存快照中的 creatorRequest 与当前创意不一致",
-      };
-    }
-    return { ok: true };
-  }
-
-  async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
-    const req = CreateProjectRequestSchema.parse(rawReq);
-    const preparation = req.preparationId ? this.preparedIdeas.get(req.preparationId) : undefined;
-    if (req.preparationId) {
-      if (req.skeletonId !== "blank" || req.autoBootstrapV1 || !req.initialPrompt) {
-        throw new Error("游戏方案已过期或与当前创意不匹配，请重新准备。");
-      }
-      if (
-        preparation &&
-        (preparation.brief.originalPrompt !== req.initialPrompt ||
-          (req.engineId !== undefined && req.engineId !== preparation.brief.engineId))
-      ) {
-        throw new Error("游戏方案已过期或与当前创意不匹配，请重新准备。");
-      }
+  async createProject(rawReq: CreateProjectWithRecovery): Promise<StudioProjectSnapshot> {
+    const req = CreateProjectWithRecoverySchema.parse(rawReq);
+    if (req.preparedRecovery && !req.preparationId) {
+      throw new Error("Prepared original recovery requires a plan");
     }
     if (!req.preparationId && !this.lifecycleChain && this.activeProject) {
       this.closingProjects.add(this.activeProject);
     }
     return this.withLifecycleLock(async () => {
+      let preparation = req.preparationId ? this.preparedIdeas.get(req.preparationId) : undefined;
       if (req.preparationId) {
-        const expectedEngineId = req.engineId ?? preparation?.brief.engineId;
-        const diskState = await this.inspectPreparedTargetDir(req.targetDir, {
-          ...(expectedEngineId ? { engineId: expectedEngineId } : {}),
-          initialPrompt: req.initialPrompt!,
+        if (req.skeletonId !== "blank" || req.autoBootstrapV1 || !req.initialPrompt) {
+          throw preparedProjectError("PREPARED_PROJECT_MISMATCH", "建项请求与原创游戏方案不匹配。");
+        }
+        if (preparation && (preparation.brief.originalPrompt !== req.initialPrompt ||
+            req.engineId !== preparation.brief.engineId)) {
+          throw preparedProjectError("PREPARED_PROJECT_MISMATCH", "建项请求与原创游戏方案不匹配。");
+        }
+        const disk = await this.inspectPreparedTargetDir(req.targetDir, {
+          engineId: req.engineId,
+          initialPrompt: req.initialPrompt,
+          ...(req.preparedRecovery?.projectId ? { projectId: req.preparedRecovery.projectId } : {}),
         });
-        if (diskState.status === "complete_match") {
-          if (this.activeProject?.canonicalWorkspaceDir === diskState.canonicalDir) {
-            const verification = await this.verifyOpenedPreparedOriginal(this.activeProject, {
-              ...(expectedEngineId ? { engineId: expectedEngineId } : {}),
-              initialPrompt: req.initialPrompt!,
+        if (disk) {
+          if (preparation?.workspaceDir && preparation.workspaceDir !== disk.canonicalDir) {
+            throw preparedProjectError("PREPARED_PROJECT_MISMATCH", "这份方案已用于另一个项目。");
+          }
+          const alreadyOpen = this.activeProject?.canonicalWorkspaceDir === disk.canonicalDir;
+          try {
+            const snap = alreadyOpen ? await this.getProjectState() : await this.openProjectUnlocked({
+              projectDir: disk.canonicalDir,
+              autoBootstrapV1: false,
             });
-            if (!verification.ok) {
-              throw this.makeCodedHostError(
-                verification.code,
-                verification.code === "PREPARED_PROJECT_INCOMPLETE"
-                  ? `检测到目标目录的项目残留不完整（${verification.reason}），已暂停建项避免覆盖。`
-                  : `目标目录已存在与当前创意或引擎不匹配的项目（${verification.reason}），已取消建项。`,
-              );
+            if (snap.needsRepair || snap.project.projectId !== disk.projectId ||
+                snap.project.engineId !== req.engineId || !snap.project.preparedOriginal ||
+                snap.pointers.previewRev !== disk.previewRev) {
+              throw new Error("Prepared project changed during open");
             }
-            if (preparation) {
-              preparation.targetDir = req.targetDir;
-              preparation.workspaceDir = this.activeProject.canonicalWorkspaceDir;
+            if (preparation) preparation.workspaceDir = snap.workspaceDir;
+            return snap.pointers.previewRev === null ? { ...snap, constraints: disk.constraints } : snap;
+          } catch {
+            if (!alreadyOpen && this.activeProject?.canonicalWorkspaceDir === disk.canonicalDir) {
+              await this.closeProjectUnlocked();
             }
-            return this.getProjectState();
+            throw preparedProjectError("PREPARED_PROJECT_INCOMPLETE", "目标项目已保存，但无法验证或打开，已暂停建项。");
           }
-          await this.prevalidateOpenProjectDir(diskState.canonicalDir);
-          const openedSnap = await this.openProjectUnlocked({
-            projectDir: diskState.canonicalDir,
-            autoBootstrapV1: false,
-          });
-          const openedCtx = this.activeProject;
-          if (!openedCtx) {
-            throw this.makeCodedHostError("PREPARED_PROJECT_INCOMPLETE", "无法打开目标目录中的完整项目。");
-          }
-          const verification = await this.verifyOpenedPreparedOriginal(openedCtx, {
-            ...(expectedEngineId ? { engineId: expectedEngineId } : {}),
-            initialPrompt: req.initialPrompt!,
-          });
-          if (!verification.ok) {
-            await this.closeProjectUnlocked();
-            throw this.makeCodedHostError(
-              verification.code,
-              verification.code === "PREPARED_PROJECT_INCOMPLETE"
-                ? `检测到目标目录的项目残留不完整（${verification.reason}），已暂停建项避免覆盖。`
-                : `目标目录已存在与当前创意或引擎不匹配的项目（${verification.reason}），已取消建项。`,
-            );
-          }
-          if (preparation) {
-            preparation.targetDir = req.targetDir;
-            preparation.workspaceDir = openedSnap.workspaceDir;
-          }
-          return openedSnap;
-        }
-        if (diskState.status === "incomplete") {
-          throw this.makeCodedHostError(
-            "PREPARED_PROJECT_INCOMPLETE",
-            `检测到目标目录存在未完成的项目残留（半成品），已保留现场并暂停建项。${diskState.reason}`,
-          );
-        }
-        if (diskState.status === "mismatch") {
-          throw this.makeCodedHostError(
-            "PREPARED_PROJECT_MISMATCH",
-            `目标目录已存在与当前创意或引擎不匹配的项目，已取消建项。${diskState.reason}`,
-          );
-        }
-        if (diskState.status === "unverifiable") {
-          throw this.makeCodedHostError(
-            "PREPARED_PROJECT_DISK_UNVERIFIED",
-            `无法确认目标目录的落盘状态，已暂停建项以避免覆盖。${diskState.reason}`,
-          );
         }
 
-        // Confirmed absent or empty on disk: validate cached preparation before creating.
-        if (!preparation || preparation.expiresAt <= Date.now()) {
-          throw this.makeCodedHostError("PREPARATION_EXPIRED", "游戏方案已过期或缓存已失效，请重新准备。");
+        if (req.preparedRecovery?.projectId || preparation?.workspaceDir) {
+          throw preparedProjectError("PREPARED_PROJECT_MISSING", "无法确认原项目的落盘状态，请检查原目录。");
         }
-        if (preparation.workspaceDir) {
-          throw new Error("这份方案已用于创建项目。");
-        }
-        if (
-          preparation.brief.originalPrompt !== req.initialPrompt ||
-          req.engineId !== preparation.brief.engineId
-        ) {
-          throw new Error("游戏方案已过期或与当前创意不匹配，请重新准备。");
+        preparation = this.preparedIdeas.get(req.preparationId);
+        if (req.preparedRecovery?.verifyOnly || !preparation || preparation.expiresAt <= Date.now()) {
+          throw preparedProjectError("PREPARATION_EXPIRED", "目标目录尚未建项，游戏方案需要重新准备。");
         }
         if (preparation.brief.engineId === "godot-4") {
           const engine = createStudioEngineAdapter("godot-4", this.enginesOptions ? { enginesOptions: this.enginesOptions } : {});
@@ -1236,9 +1084,7 @@ export class StudioHost {
         }
       }
 
-      if (this.activeProject) {
-        this.closingProjects.add(this.activeProject);
-      }
+      if (this.activeProject) this.closingProjects.add(this.activeProject);
       await this.closeProjectUnlocked();
 
       const created = await initStudioProject({
@@ -1257,10 +1103,7 @@ export class StudioHost {
         ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
       });
 
-      if (preparation) {
-        preparation.targetDir = req.targetDir;
-        preparation.workspaceDir = created.canonicalWorkspaceDir;
-      }
+      if (preparation) preparation.workspaceDir = created.canonicalWorkspaceDir;
       return this.openProjectUnlocked({
         projectDir: created.canonicalWorkspaceDir,
         autoBootstrapV1: req.autoBootstrapV1,

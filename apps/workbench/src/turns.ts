@@ -1838,6 +1838,7 @@ export function createTurnController(context: TurnControllerContext) {
       authorizedRuleChangeIds?: string[];
       approvedPlanId?: string;
       onStarted?: () => void;
+      beforeSubmit?: () => boolean;
       retryAttempt?: number;
     },
   ): Promise<void> {
@@ -1961,6 +1962,7 @@ export function createTurnController(context: TurnControllerContext) {
         if (!validatePointEditAttachments(opts?.userAttachments, latestSnapshot) ||
             (!approvingLockedRules && !context.settings.isAiReady())) return;
       }
+      if (opts?.retryAttempt === undefined && opts?.beforeSubmit && !opts.beforeSubmit()) return;
       if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
       const effectiveEffortMode: TurnEffortMode = creatorPolicies?.autoEffortMode ? "auto" : localState.composerEffortMode;
       const res = await desktop.submitAgentTurn({
@@ -3553,6 +3555,21 @@ export function createTurnController(context: TurnControllerContext) {
     }
   }
 
+  async function submitWelcomeOriginalFirstTurn(snap: StudioProjectSnapshot, isCurrent: () => boolean): Promise<void> {
+    const request = snap.constraints?.creatorRequest;
+    const prompt = snap.constraints?.firstPlayablePrompt;
+    if (!request || !prompt || !snap.project.preparedOriginal || snap.pointers.previewRev !== null || !isCurrent()) return;
+    await runAiAgentTurn(prompt, {
+      originalIntent: request,
+      beforeSubmit: isCurrent,
+      onStarted: () => {
+        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+        if (dom.composerInput.value === request) setComposerPromptText("", false);
+        context.stream.addNote("user", request);
+      },
+    });
+  }
+
   function resetComposerAttachments(): void {
     localState.composerAttachments = [];
     pointEditSamples.clear();
@@ -3614,6 +3631,7 @@ export function createTurnController(context: TurnControllerContext) {
     drainPromptQueueIfIdle,
     resetComposerAttachments,
     setComposerPromptText,
+    submitWelcomeOriginalFirstTurn,
     beginTurnTimeline,
     bindEvents,
     getTurnReadyProject,
