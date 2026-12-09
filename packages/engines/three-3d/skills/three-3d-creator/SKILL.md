@@ -6,11 +6,9 @@ description: Three.js ArtRecipe, RuntimeSession, offline assets, live edits and 
 # Three.js 3D Creator
 
 ## 0. First-60-Second Vertical Slice Order
-1. **Queue slow media non-blocking first**: dispatch 3D/image/audio jobs with `waitSeconds: 0`; never wait on `resume_media` before writing `src/main.ts`.
-2. **First coordinated write MUST land a runnable `src/main.ts`** (via coordinated write/edit tools, not shell writes, before authoring large off-screen modules):
-   - real game camera, lit playfield, controllable genre subject (blank `hero-focus` spinner is NOT first playable; keep attract-mode separate from player-controlled post-Start input),
-   - trusted desktop/mobile input changing live state + minimal HUD + deterministic `onReset(ctx, seed)` restart, keeping `src/config.json`, offline imports, and render contract intact.
-3. **Iterate after first screen is live**: split track/HUD/AI modules, hot-swap `.glb`/textures (`resume_media` → `process_3d_actor`) with graybox fallback, add VFX/audio, verify. Ref: `references/live-growth-workflow.md`.
+1. **Land a minimal `src/main.ts` with the first coordinated write**. Use a real game camera, lit playfield, playable genre subject, desktop/mobile input that changes game state, HUD, and seeded reset. Keep config, offline imports, and the render contract. Separate attract mode from play.
+2. **Dispatch slow 3D/image/audio jobs in parallel** with `waitSeconds: 0`. Write the entry without waiting for `resume_media`.
+3. Once the slice runs, split track/HUD/AI modules, adopt assets with playable fallbacks, add VFX/audio, and verify. Ref: `references/live-growth-workflow.md`.
 
 ## 1. Imports (offline only)
 Relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/reactive-water`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
@@ -29,7 +27,12 @@ import { attachSmoothOutline, createActorAnimationGraph, createOriginalThreeGame
 import { createCraftMaterial } from "@pressmake/three-runtime/craft";
 
 export function mountOriginalSample(container: HTMLElement, clips: readonly AnimationClip[] = []) {
-  const h = new Group(); let t = 0, z = 0, drive = false, g: ReturnType<typeof createActorAnimationGraph> | null = null;
+  container.tabIndex = 0;
+  let held = false, touch = false;
+  container.onkeydown = e => { if (e.code === "KeyW") held = true; };
+  container.onkeyup = e => { if (e.code === "KeyW") held = false; };
+  container.onblur = () => { held = false; };
+  const h = new Group(); let t = 0, z = 0, g: ReturnType<typeof createActorAnimationGraph> | null = null;
   return createOriginalThreeGame({
     container, title: "3D",
     touchActions: [{ id: "boost", label: "Boost", kind: "button", side: "right", accent: true }],
@@ -40,9 +43,10 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
       markStageSelectable(h, { objectId: "hero", kind: "hero", label: "Hero" });
       ctx.scene.add(h); ctx.setFocalObject(h); g = createActorAnimationGraph(h, clips);
     },
-    onTouchAction(id, active) { if (id === "boost") drive = active; },
-    onReset(_c, s) { void s; t = 0; z = 0; drive = false; h.position.set(0, 0, 0); },
-    onFixedStep(c, dt) { if (c.phase !== "playing") return; t += dt; if (drive) z -= dt * 4; h.position.z = z; g?.update(dt); },
+    onStart() { container.focus(); },
+    onTouchAction(id, active) { if (id === "boost") touch = active; },
+    onReset() { t = 0; z = 0; held = touch = false; h.position.set(0, 0, 0); },
+    onFixedStep(c, dt) { if (c.phase !== "playing") return; t += dt; if (held || touch) z = Math.max(-4, z - dt * 4); g?.update(dt); },
     onFrame(_c, dt) { void dt; h.position.z = z; },
     getState() { return { metrics: { t: Number(t.toFixed(3)), z: Number(z.toFixed(2)) }, objects: [{ objectId: "hero", kind: "hero", label: "Hero", aliases: ["player", "主角"], object3d: h }] }; },
   });

@@ -65,6 +65,7 @@ interface SequencedStudioEventLike {
 
 interface DraftPreviewLike {
   readonly superseded?: boolean;
+  readonly draftGeneration: number;
   readonly baseUrl: string;
   readonly candidateId?: string;
   readonly artifactDigestHex: string;
@@ -106,7 +107,14 @@ interface StudioHostLike {
     expectedBaseCasVersion: number;
     frameAncestorsOrigin: string;
     candidateId?: string;
+    deferActivation: boolean;
   }): Promise<DraftPreviewLike>;
+  settleDraftPreview(req: {
+    projectId: string;
+    projectSessionId: string;
+    draftGeneration: number;
+    accept: boolean;
+  }): Promise<boolean>;
   closeProject(): Promise<void>;
 }
 
@@ -347,15 +355,7 @@ async function startStageParentServer(): Promise<{
 <html>
 <head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b1020;}iframe{border:0;width:1280px;height:720px;display:block;}</style></head>
 <body>
-  <script>
-    window.__readyFrames = [];
-    window.addEventListener("message", (ev) => {
-      if (ev.data && ev.data.type === "pm:preview:frameReady") {
-        window.__readyFrames.push(ev.data);
-      }
-    });
-  </script>
-  <iframe id="stage" src="${frameSrc}"></iframe>
+  <iframe id="stage" src="${frameSrc}" sandbox="allow-scripts allow-same-origin"></iframe>
 </body>
 </html>`);
   });
@@ -391,27 +391,32 @@ async function mountDraftInStage(
   });
 
   parentServer.setFrameSrc(`${draft.baseUrl}/?pm_muted=1`);
-  await page.goto(`${parentServer.origin}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${parentServer.origin}/`, { waitUntil: "load" });
   const frame = await waitForCondition(
     () => page.frames().find((f) => f.url().startsWith(draft.baseUrl)),
     15_000,
     "stage iframe",
   );
-  await frame.waitForFunction(
-    async () => {
-      const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean> } }).__PRESSMAKE__;
-      if (!hook?.isReady) return false;
-      const ready = await hook.isReady();
-      const canvas = document.querySelector("canvas");
-      return Boolean(ready && canvas && canvas.width > 0 && canvas.height > 0);
-    },
-    undefined,
-    { timeout: 15_000 },
-  );
-  // Wait two RAF ticks so WebGL draws the live frame before capture
-  await frame.evaluate(
-    () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
-  );
+  // This is the same origin, source, nonce and digest check used before
+  // activating a deferred candidate in the Workbench.
+  await page.evaluate(({ origin, nonce, artifactDigestHex }) => new Promise<void>((resolve, reject) => {
+    const target = document.querySelector<HTMLIFrameElement>("#stage")!.contentWindow!;
+    const timeout = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      reject(new Error("No digest-bound non-empty candidate frame"));
+    }, 10_000);
+    function onMessage(event: MessageEvent) {
+      if (event.source !== target || event.origin !== origin || event.data?.type !== "pm:preview:frameReady" ||
+          event.data.protocolVersion !== 1 || event.data.nonce !== nonce || event.data.artifactDigestHex !== artifactDigestHex) {
+        return;
+      }
+      clearTimeout(timeout);
+      window.removeEventListener("message", onMessage);
+      resolve();
+    }
+    window.addEventListener("message", onMessage);
+    target.postMessage({ type: "pm:preview:checkFrame", protocolVersion: 1, nonce }, origin);
+  }), { origin: new URL(draft.baseUrl).origin, nonce: draft.bridgeNonce, artifactDigestHex: draft.artifactDigestHex });
   const firstCanvasAtMs = performance.now();
   return { frame, pageErrors, consoleErrors, firstCanvasAtMs };
 }
@@ -733,6 +738,9 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
       args: [
         ...chromiumPlatformArgs(),
         ...chromiumRenderingArgs(true, false),
+        ...(process.env.CI === "true" && process.platform === "darwin"
+          ? ["--use-gl=angle", "--use-angle=swiftshader"]
+          : []),
         "--autoplay-policy=no-user-gesture-required",
       ],
       ...(executablePath ? { executablePath } : {}),
@@ -852,6 +860,15 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
     let slowMediaCompleted = false;
     const slowMediaTimer = setTimeout(() => {
       slowMediaCompleted = true;
+      emitRuntimeEvent?.({
+        type: "tool_finished",
+        attemptId,
+        callId: "bg-3d-car-135s",
+        toolName: "pressmake_asset",
+        ok: true,
+        durationMs: SIMULATED_SLOW_3D_MEDIA_MS,
+        timestamp: new Date().toISOString(),
+      });
     }, SIMULATED_SLOW_3D_MEDIA_MS);
     slowMediaTimer.unref?.();
     timers.push(slowMediaTimer);
@@ -936,12 +953,19 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
       expectedBaseCasVersion: snap.pointers.casVersion,
       frameAncestorsOrigin: parentServer.origin,
       candidateId: firstCandidate.candidateId,
+      deferActivation: true,
     });
     expect(draft.superseded).toBeUndefined();
 
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     try {
       const { frame, pageErrors, consoleErrors, firstCanvasAtMs } = await mountDraftInStage(page, parentServer, draft);
+      expect(await host.settleDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        draftGeneration: draft.draftGeneration,
+        accept: true,
+      })).toBe(true);
       const firstCanvasElapsedMs = Math.round(firstCanvasAtMs - clock2StartMono);
       expect(firstCanvasElapsedMs).toBeLessThan(FIRST_PLAYABLE_SLO_MS);
 
@@ -969,7 +993,16 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
       await page.keyboard.down("KeyW");
       await page.keyboard.down("Space");
       await page.keyboard.down("ArrowRight");
-      await page.waitForTimeout(420);
+      await frame.waitForFunction(
+        ({ distance, steer }) => {
+          const { metrics } = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => PressMakeSnapshot } }).__PRESSMAKE__.getSnapshot();
+          return Number(metrics.distance) > distance + 2 && Number(metrics.steerX) > steer + 0.4 && metrics.boostActive === true;
+        },
+        { distance: Number(beforeInputSnap.metrics.distance), steer: Number(beforeInputSnap.metrics.steerX) },
+        { timeout: 5_000 },
+      );
+      const trustedInputEffectElapsedMs = Math.round(performance.now() - clock2StartMono);
+      const afterInputSnap = await readPressMakeSnapshot(frame);
       await page.keyboard.up("ArrowRight");
       await page.keyboard.up("Space");
       await page.keyboard.up("KeyW");
@@ -977,8 +1010,6 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
       );
 
-      const trustedInputEffectElapsedMs = Math.round(performance.now() - clock2StartMono);
-      const afterInputSnap = await readPressMakeSnapshot(frame);
       const afterInputPng = await page.locator("iframe#stage").screenshot();
 
       expect(trustedInputEffectElapsedMs).toBeLessThan(FIRST_PLAYABLE_SLO_MS);
@@ -998,6 +1029,23 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
 
       // Background >120s 3D media job is STILL pending — proving zero black-screen blocking!
       expect(slowMediaCompleted).toBe(false);
+      const renderer = await frame.locator("canvas").first().evaluate((element) => {
+        const gl = (element as HTMLCanvasElement).getContext("webgl2");
+        const info = gl?.getExtension("WEBGL_debug_renderer_info");
+        return info ? String(gl!.getParameter(info.UNMASKED_RENDERER_WEBGL)) : null;
+      });
+      if (process.env.CI === "true") expect(renderer).toMatch(/swiftshader/i);
+      console.info("First playable F1 (ms)", JSON.stringify({
+        renderer,
+        prepareOriginalFixtureMs: timeline!.prepareOriginalClock!.durationMs,
+        entryWrite: timeline!.firstCoordinatedEntryWriteOffsetMs,
+        compileStart: timeline!.firstCompileStartOffsetMs,
+        compileFinish: timeline!.firstCompileFinishOffsetMs,
+        candidateReady: timeline!.candidateReadyOffsetMs,
+        firstCanvas: firstCanvasElapsedMs,
+        trustedInputEffect: trustedInputEffectElapsedMs,
+        pendingMediaFixtureMs: SIMULATED_SLOW_3D_MEDIA_MS,
+      }));
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {
@@ -1037,6 +1085,7 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         writeMain: (orig) => `${orig}\nexport const __laneETemplateProbe = 1;\n`,
         keyToHold: "ArrowRight",
         verifyMetricDelta: (before, after) => {
+          expect(Number(after.metrics.playerX)).toBeGreaterThan(Number(before.metrics.playerX) + 0.5);
           expect(after.tick).toBeGreaterThan(before.tick);
         },
       },
@@ -1164,11 +1213,18 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         expectedBaseCasVersion: snap.pointers.casVersion,
         frameAncestorsOrigin: parentServer.origin,
         candidateId: firstCandidate.candidateId,
+        deferActivation: true,
       });
 
       const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
       try {
-        const { frame, pageErrors, consoleErrors } = await mountDraftInStage(page, parentServer, draft);
+        const { frame, pageErrors, consoleErrors, firstCanvasAtMs } = await mountDraftInStage(page, parentServer, draft);
+        expect(await host.settleDraftPreview({
+          projectId: created.project.projectId,
+          projectSessionId: created.projectSessionId,
+          draftGeneration: draft.draftGeneration,
+          accept: true,
+        })).toBe(true);
         const menuSnap = await readPressMakeSnapshot(frame);
         if (scenario.expectedObjectId) {
           expect(menuSnap.objects?.some((o) => o.objectId === scenario.expectedObjectId)).toBe(true);
@@ -1196,6 +1252,12 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         const elapsedMs = Math.round(performance.now() - t0);
         expect(elapsedMs).toBeLessThan(FIRST_PLAYABLE_SLO_MS);
         sampleBrowserInteractiveOffsets.push(elapsedMs);
+        console.info("First playable sample (ms)", JSON.stringify({
+          scenario: scenario.label,
+          candidateReady: timeline.candidateReadyOffsetMs,
+          firstCanvas: Math.round(firstCanvasAtMs - t0),
+          trustedInputEffect: elapsedMs,
+        }));
         expect(pageErrors).toEqual([]);
         expect(consoleErrors).toEqual([]);
       } finally {
@@ -1213,6 +1275,10 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
     expect(hostStats.p95Ms).toBeLessThan(FIRST_PLAYABLE_SLO_MS);
     expect(browserStats.count).toBe(2);
     expect(browserStats.p95Ms).toBeLessThan(FIRST_PLAYABLE_SLO_MS);
+    console.info("First playable original/template sample percentiles (ms)", JSON.stringify({
+      host: hostStats,
+      interactive: browserStats,
+    }));
   }, 90_000);
 
   it("blocks late frames from taking over after turn cancellation or project switching", async () => {
@@ -1317,8 +1383,31 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
       "Project A candidate 1",
     );
 
-    // Cancel Project A turn and immediately fire a late edit event
+    const parentServer = await startStageParentServer();
+    servers.push(parentServer);
+    const scopeA = { projectId: createdA.project.projectId, projectSessionId: createdA.projectSessionId };
+    const pendingA = await host.startDraftPreview({
+      ...scopeA,
+      expectedBaseRevision: 0,
+      expectedBaseCasVersion: snapA.pointers.casVersion,
+      frameAncestorsOrigin: parentServer.origin,
+      candidateId: candA1.candidateId,
+      deferActivation: true,
+    });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    try {
+      await mountDraftInStage(page, parentServer, pendingA);
+    } finally {
+      await page.close();
+    }
+
+    // A verified frame can still become stale before its activation ACK.
     await host.cancelActiveTurn();
+    expect(await host.settleDraftPreview({
+      ...scopeA,
+      draftGeneration: pendingA.draftGeneration,
+      accept: true,
+    })).toBe(false);
     await turnA.catch(() => {});
     const countAfterCancel = events.filter((e) => e.event.type === "live_preview_updated").length;
     await writeFile(
@@ -1347,6 +1436,7 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         expectedBaseCasVersion: snapA.pointers.casVersion,
         frameAncestorsOrigin: "http://127.0.0.1:1",
         candidateId: candA1.candidateId,
+        deferActivation: true,
       }),
     ).rejects.toThrow(/不可用/);
 
@@ -1400,12 +1490,11 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         expectedBaseCasVersion: snapB.pointers.casVersion,
         frameAncestorsOrigin: "http://127.0.0.1:1",
         candidateId: candA1.candidateId,
+        deferActivation: true,
       }),
     ).rejects.toThrow(/不可用/);
 
-    // Project B mounts its own prism scene cleanly with zero contamination from Project A's F1 scene
-    const parentServer = await startStageParentServer();
-    servers.push(parentServer);
+    // Project B mounts its own prism scene cleanly.
     const draftB = await host.startDraftPreview({
       projectId: createdB.project.projectId,
       projectSessionId: createdB.projectSessionId,
@@ -1413,15 +1502,28 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
       expectedBaseCasVersion: snapB.pointers.casVersion,
       frameAncestorsOrigin: parentServer.origin,
       candidateId: candB1.candidateId,
+      deferActivation: true,
     });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const pageB = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     try {
-      const { frame } = await mountDraftInStage(page, parentServer, draftB);
+      const { frame } = await mountDraftInStage(pageB, parentServer, draftB);
+      expect(await host.settleDraftPreview({
+        projectId: createdB.project.projectId,
+        projectSessionId: createdB.projectSessionId,
+        draftGeneration: pendingA.draftGeneration,
+        accept: true,
+      })).toBe(false);
+      expect(await host.settleDraftPreview({
+        projectId: createdB.project.projectId,
+        projectSessionId: createdB.projectSessionId,
+        draftGeneration: draftB.draftGeneration,
+        accept: true,
+      })).toBe(true);
       const snapOnStage = await readPressMakeSnapshot(frame);
       expect(snapOnStage.objects?.some((o) => o.objectId === "sun-prism")).toBe(true);
       expect(snapOnStage.objects?.some((o) => o.objectId === "f1-car")).toBe(false);
     } finally {
-      await page.close();
+      await pageB.close();
     }
 
     await host.cancelActiveTurn();

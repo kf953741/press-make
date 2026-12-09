@@ -1176,7 +1176,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     await watcher.stop();
   });
 
-  it("classifies ACP/Pi/Codex/Claude/unified/legacy tools, extracts dirty paths safely, and detects semantic src/main.ts changes", () => {
+  it("classifies ACP/Pi/Codex/Claude/unified/legacy tools, extracts dirty paths safely, and detects semantic src/main.ts changes", async () => {
     // Coordinated code writes across adapters
     for (const tool of [
       "write",
@@ -1191,8 +1191,6 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       "multi_replace_file_content",
       "fileChange",
       "apply_patch",
-      "pressmake_tuning",
-      "pressmake_update_tuning_config",
     ]) {
       expect(classifyLiveGrowthTool(tool, "src/main.ts"), tool).toBe("code_write");
     }
@@ -1205,6 +1203,13 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(classifyLiveGrowthTool("pressmake_audio", "music · assets/audio/bgm.mp3")).toBe("async_media");
     expect(classifyLiveGrowthTool("pressmake_generate_3d_model")).toBe("async_media");
     expect(classifyLiveGrowthTool("pressmake_resume_media_operation")).toBe("async_media");
+
+    expect(classifyLiveGrowthTool("pressmake_tuning")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_update_tuning_config")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_asset", "art-source/player-car.glb")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_asset", "create_vfx_recipe · src/vfx/sparks.vfx.json")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("godot_export_web")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_godot", "export_web")).toBe("local_asset_write");
 
     // Read-only asset inspections do not disrupt probes
     expect(classifyLiveGrowthTool("pressmake_asset", "library_search · car")).toBe("other");
@@ -1222,13 +1227,26 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(extractDirtyRelativePath(`write_file · ${path.join(ws, "src", "main.ts")}`, ws)).toBe("src/main.ts");
     expect(extractDirtyRelativePath("../escape.ts", ws)).toBeNull();
     expect(extractDirtyRelativePath("/etc/passwd", ws)).toBeNull();
+    expect(extractDirtyRelativePath("C:/Apex Project/src/main.ts", "c:/Apex Project")).toBe("src/main.ts");
+    expect(extractDirtyRelativePath("D:/Apex Project/src/main.ts", "c:/Apex Project")).toBeNull();
+    expect(extractDirtyRelativePath("C:/Apex Project/src/main.ts", "/tmp/Apex Project")).toBeNull();
 
     // Semantic digest ignores comments & formatting while preserving string literals and real code diffs
     const base = 'const url = "https://example.com/a//b";\nexport const speed = 10;\n';
     const commentAndSpaces = '  // header comment\n  const   url = "https://example.com/a//b"; /* inline */\n\texport const speed = 10;\n';
     const semanticEdit = 'const url = "https://example.com/a//b";\nexport const speed = 12;\n';
-    expect(computeEntrySemanticDigest(base)).toBe(computeEntrySemanticDigest(commentAndSpaces));
-    expect(computeEntrySemanticDigest(base)).not.toBe(computeEntrySemanticDigest(semanticEdit));
+    const [original, formatted, changed, returned, asi, regexp] = await Promise.all([
+      base,
+      commentAndSpaces,
+      semanticEdit,
+      "function f() { return 3; }",
+      "function f() { return /*\n*/ 3; }",
+      "export const r = /https?:\\/\\//; // regex",
+    ].map(computeEntrySemanticDigest));
+    expect(original).toBe(formatted);
+    expect(original).not.toBe(changed);
+    expect(returned).not.toBe(asi);
+    expect(regexp).toBe(await computeEntrySemanticDigest("export const r=/https?:\\/\\//;"));
 
     expect(computeWallClockPercentiles([120, 40, 200, 80, 160])).toEqual({
       count: 5,
@@ -1555,12 +1573,10 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
 
     const fakeHost = {
       compilationCache: {
-        validateAndBuildWithReceipt: async (_engine: unknown, _workCopy: string, _outDir: string, opts?: { signal?: AbortSignal }) => {
+        validateAndBuildWithReceipt: async (_engine: unknown, _workCopy: string, _outDir: string) => {
           compileCount += 1;
-          await new Promise<void>((resolve, reject) => {
-            resolveCompile = resolve;
-            opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-          });
+          // Exercise a late result from a compiler that has already started.
+          await new Promise<void>((resolve) => { resolveCompile = resolve; });
           return {
             validation: { ok: true, issues: [] },
             artifact: {
@@ -1603,7 +1619,22 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
 
     await watcher.start();
     try {
-      // 1. Formal verification priority holds background probes until released
+      const beforeCompiles = compileCount;
+      await writeFile(path.join(workDir, "src", "main.ts"), "export const raw = 1;\n", "utf8");
+      watcher.handleRuntimeEvent({
+        type: "tool_finished",
+        attemptId: "att-coord",
+        callId: "independent-asset",
+        toolName: "pressmake_generate_3d_model",
+        ok: true,
+        durationMs: 10,
+        timestamp: new Date().toISOString(),
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      expect(compileCount).toBe(beforeCompiles);
+      expect(watcher.getFirstPlayableTimeline().firstCoordinatedEntryWriteAtMs).toBeNull();
+
+      // Formal verification priority holds background probes until released
       const releaseVerify = watcher.prioritizeVerification();
       await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 1;\n", "utf8");
       watcher.notifyCoordinatedWrite(["src/main.ts"], "acp_snapshot");
@@ -1614,10 +1645,21 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       releaseVerify();
       await waitForCondition(() => (compileCount === 1 ? true : undefined), 5_000, "compile after verify release");
 
-      // 2. Fence/cancel while compile is in flight -> late compile completion MUST NOT emit live_preview_updated
+      // A newer coordinated edit invalidates the old result without starting
+      // another background compile until the first has returned.
+      await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 2;\n", "utf8");
+      watcher.notifyCoordinatedWrite(["src/main.ts"], "acp_snapshot");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(compileCount).toBe(1);
+      resolveCompile();
+      await waitForCondition(() => compileCount === 2 ? true : undefined, 5_000, "newer compile after old compile drains");
+      expect(emitted.some((e) => e.type === "live_preview_updated")).toBe(false);
+
+      // The newer compile can also complete after cancellation without
+      // offering a candidate or emitting an event.
       watcher.fence();
       resolveCompile();
-      await new Promise((r) => setTimeout(r, 80));
+      await watcher.stop();
       expect(emitted.some((e) => e.type === "live_preview_updated")).toBe(false);
       const finalSnap = watcher.getFirstPlayableTimeline();
       expect(finalSnap.fencedAtMs).not.toBeNull();
@@ -1626,6 +1668,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       expect(finalSnap.missStage).toBe("cancelled_before_ready");
       expect(timelines.length).toBeGreaterThan(0);
     } finally {
+      resolveCompile?.();
       await watcher.stop();
     }
 
@@ -1642,7 +1685,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     await shellWatcher.start();
     try {
       const beforeCompiles = compileCount;
-      await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 2;\n", "utf8");
+      await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 3;\n", "utf8");
       shellWatcher.handleRuntimeEvent({
         type: "tool_started",
         attemptId: "att-shell",

@@ -82,31 +82,10 @@ export function registerPrepareOriginalClockSample(
   });
 }
 
-function consumePrepareOriginalClock(
-  projectId: string,
-  projectCreatedAtIso: string,
-  isPreparedOriginal: boolean | undefined,
-  expectedRevision: number,
-  turnAcceptedWallMs: number,
-): PrepareOriginalClockSample | undefined {
+function consumePrepareOriginalClock(projectId: string): PrepareOriginalClockSample | undefined {
   const entry = prepareOriginalClockByProject.get(projectId);
-  if (entry) {
-    prepareOriginalClockByProject.delete(projectId);
-    if (entry.expiresAt > Date.now()) {
-      return entry.sample;
-    }
-  }
-  if (isPreparedOriginal && expectedRevision === 0) {
-    const createdAtMs = Date.parse(projectCreatedAtIso);
-    if (Number.isFinite(createdAtMs) && createdAtMs <= turnAcceptedWallMs) {
-      return {
-        submittedAtMs: createdAtMs,
-        finishedAtMs: createdAtMs,
-        durationMs: 0,
-      };
-    }
-  }
-  return undefined;
+  prepareOriginalClockByProject.delete(projectId);
+  return entry && entry.expiresAt > Date.now() ? entry.sample : undefined;
 }
 
 function recordFirstPlayableTimeline(snapshot: FirstPlayableTimelineSnapshot): void {
@@ -274,13 +253,9 @@ export async function submitAgentTurnOp(
       );
     }
 
-    const prepareOriginalClock = consumePrepareOriginalClock(
-      ctx.project.projectId,
-      ctx.project.createdAt,
-      ctx.project.preparedOriginal,
-      req.expectedRevision,
-      agentAcceptedWallMs,
-    );
+    const prepareOriginalClock = revisionMatches && casMatches && req.expectedRevision === 0
+      ? consumePrepareOriginalClock(ctx.project.projectId)
+      : undefined;
     const evidenceCache = createInTurnEvidenceCache();
     const turnPlaySessionIds = new Set<string>();
     const playSessionLifetime = new AbortController();
@@ -288,6 +263,7 @@ export async function submitAgentTurnOp(
     let interactiveOrder = 0;
     let activeWatcher: LiveGrowthWatcher | null = null;
     let activeLiveCandidateKey: string | undefined = turnToken;
+    let activeAttemptId: string | undefined;
     const retainCandidate = (workspaceDir: string | undefined) => {
       const watcher = activeWatcher;
       if (!watcher || !turnToken || !sync || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
@@ -416,6 +392,7 @@ export async function submitAgentTurnOp(
           const attemptWorkDir = input.workspaceDir;
           const liveCandidateKey = turnToken ?? input.attemptId;
           activeLiveCandidateKey = liveCandidateKey;
+          activeAttemptId = input.attemptId;
           const canTrackAttemptWork =
             Boolean(attemptWorkDir) && attemptWorkDir !== ctx.canonicalWorkspaceDir;
           const watcher = canTrackAttemptWork
@@ -462,9 +439,10 @@ export async function submitAgentTurnOp(
           input.signal?.addEventListener("abort", onInputAbort, { once: true });
           const unregisterFence = watcher ? host.registerTurnFence(() => watcher.fence()) : undefined;
           const unregisterMedia = watcher && turnToken ? host.registerTurnMedia(ctx, turnToken, watcher.media) : undefined;
+          let settled = false;
           try {
             await watcher?.start();
-            return await session.run(input, (event) => {
+            const result = await session.run(input, (event) => {
               onEvent?.(event);
               try {
                 watcher?.handleRuntimeEvent(event);
@@ -472,8 +450,10 @@ export async function submitAgentTurnOp(
                 // Isolate live-growth observer failures from provider stream forwarding
               }
             });
+            settled = !result.cancelled && !input.signal?.aborted && !abortController.signal.aborted;
+            return result;
           } finally {
-            watcher?.fence();
+            watcher?.fence(settled ? "settled" : "cancel");
             unregisterFence?.();
             unregisterMedia?.();
             input.signal?.removeEventListener("abort", onInputAbort);
@@ -482,12 +462,14 @@ export async function submitAgentTurnOp(
           }
         },
         cancel: (attemptId) => {
-          activeWatcher?.fence();
-          if (activeLiveCandidateKey) host.discardInteractiveCandidate(activeLiveCandidateKey);
+          if (activeAttemptId === attemptId) {
+            activeWatcher?.fence();
+            if (activeLiveCandidateKey) host.discardInteractiveCandidate(activeLiveCandidateKey);
+          }
           return session.cancel(attemptId);
         },
         awaitSettled: (attemptId) => {
-          activeWatcher?.fence();
+          if (activeAttemptId === attemptId) activeWatcher?.fence();
           return session.awaitSettled(attemptId);
         },
         exportSnapshot: () => session.exportSnapshot(),

@@ -3,6 +3,7 @@ import { lstat, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { transform } from "esbuild";
 import {
   VFX_RECIPE_LIMITS,
   canonicalJson,
@@ -60,13 +61,13 @@ const AUDIO_BUBBLE_RE = /\.(?:wav|mp3|ogg)$/i;
 const ASSETS_AUDIO_CHANGED_RE = /^assets\/.+\.(?:wav|mp3|ogg|m4a)$/i;
 const GAMEPLAY_SCRIPT_RE = /^src\/.+\.ts$/i;
 const DATA_URL_IMAGE_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
-const CODE_WRITE_TOOL_RE = /^(?:write(?:_file|_to_file)?|create_file|edit(?:_file)?|multi_?edit|apply_?patch|patch_file|file_?change|replace_file_content|multi_replace_file_content|str_replace_editor|notebook_?edit|pressmake_(?:tuning|update_tuning_config|update_design_constraints|apply_art_recipe))$/i;
+const CODE_WRITE_TOOL_RE = /^(?:write(?:_file|_to_file)?|create_file|write_file_content|edit(?:_file)?|multi_?edit|apply_?patch|patch_file|file_?change|replace_file_content|multi_replace_file_content|str_replace_editor|notebook_?edit)$/i;
 const ASYNC_MEDIA_TOOL_RE = /^(?:generate_image|choose_imagegen|pressmake_(?:generate_image|generate_ui_skin|generate_3d_model|resume_media_operation|generate_sfx|generate_music|generate_tts))$/i;
-const LOCAL_ASSET_WRITE_TOOL_RE = /^pressmake_(?:asset|audio|library_use|library_import|image_process|generate_3d_prop|generate_kitbash|materialize_art_kit|process_3d_actor|blend_to_glb|generate_audio)$/i;
-const UNIFIED_ASYNC_ASSET_ACTION_RE = /^(?:generate_3d_model|generate_image|generate_ui_skin|resume_media)(?:\b|\s|·|$)/i;
-const UNIFIED_READONLY_ASSET_ACTION_RE = /^(?:library_search|check_pixel_art|inspect_glb)(?:\b|\s|·|$)/i;
-const UNIFIED_ASYNC_AUDIO_ACTION_RE = /^(?:sfx|music|tts)(?:\b|\s|·|$)/i;
-const UNCOORDINATED_WRITE_TOOL_RE = /^(?:bash|shell|exec_command|command_execution|commandExecution)$/i;
+const LOCAL_ASSET_WRITE_TOOL_RE = /^pressmake_(?:tuning|update_tuning_config|update_design_constraints|apply_art_recipe|library_use|library_import|image_process|generate_3d_prop|generate_kitbash|materialize_art_kit|process_3d_actor|blend_to_glb|generate_audio)$/i;
+const UNIFIED_ASYNC_ASSET_ACTIONS = new Set(["generate_3d_model", "generate_image", "generate_ui_skin", "resume_media"]);
+const UNIFIED_READONLY_ASSET_ACTIONS = new Set(["library_search", "check_pixel_art", "inspect_glb"]);
+const UNIFIED_ASYNC_AUDIO_ACTIONS = new Set(["sfx", "music", "tts"]);
+const UNCOORDINATED_WRITE_TOOL_RE = /^(?:bash|shell|exec_command|command_?execution|run_?command|terminal)$/i;
 
 export type LiveGrowthToolKind =
   | "code_write"
@@ -82,14 +83,20 @@ export function classifyLiveGrowthTool(toolName: string, target?: string): LiveG
   if (CODE_WRITE_TOOL_RE.test(normalizedName)) return "code_write";
   if (ASYNC_MEDIA_TOOL_RE.test(normalizedName)) return "async_media";
   const lower = normalizedName.toLowerCase();
-  const trimmedTarget = target?.trim() ?? "";
+  // ACP includes the action in its target. Pi/Codex targets can contain only a
+  // path. Preserve the write barrier when the multiplexed operation is opaque.
+  const action = target?.split(" · ", 1)[0]?.trim().toLowerCase() ?? "";
+  if (lower === "pressmake_godot") {
+    return action === "status" || action === "run_headless" ? "other" : "local_asset_write";
+  }
+  if (lower === "godot_export_web") return "local_asset_write";
   if (lower === "pressmake_asset") {
-    if (trimmedTarget && UNIFIED_READONLY_ASSET_ACTION_RE.test(trimmedTarget)) return "other";
-    if (trimmedTarget && UNIFIED_ASYNC_ASSET_ACTION_RE.test(trimmedTarget)) return "async_media";
+    if (UNIFIED_READONLY_ASSET_ACTIONS.has(action)) return "other";
+    if (UNIFIED_ASYNC_ASSET_ACTIONS.has(action)) return "async_media";
     return "local_asset_write";
   }
   if (lower === "pressmake_audio") {
-    if (trimmedTarget && UNIFIED_ASYNC_AUDIO_ACTION_RE.test(trimmedTarget)) return "async_media";
+    if (UNIFIED_ASYNC_AUDIO_ACTIONS.has(action)) return "async_media";
     return "local_asset_write";
   }
   if (LOCAL_ASSET_WRITE_TOOL_RE.test(normalizedName)) return "local_asset_write";
@@ -103,99 +110,45 @@ export function extractDirtyRelativePath(
   if (!target) return null;
   let raw = target.trim();
   if (!raw) return null;
-  const separatorIdx = raw.indexOf("·");
+  const separatorIdx = raw.indexOf(" · ");
   if (separatorIdx >= 0) {
-    raw = raw.slice(separatorIdx + 1).trim();
+    raw = raw.slice(separatorIdx + 3).trim();
   }
   raw = raw.replace(/^['"`]|['"`]$/g, "").trim();
   if (!raw) return null;
 
-  const isAbs = path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw);
-  let rel: string;
-  if (isAbs) {
-    const resolvedWorkspace = path.resolve(workspaceDir);
-    const resolvedTarget = path.resolve(raw);
-    const computed = path.relative(resolvedWorkspace, resolvedTarget);
-    if (!computed || computed.startsWith("..") || path.isAbsolute(computed)) return null;
-    rel = computed;
-  } else {
-    rel = raw;
+  const pathApi = path.win32.isAbsolute(workspaceDir) && !path.posix.isAbsolute(workspaceDir)
+    ? path.win32
+    : path;
+  let rel = raw;
+  if (pathApi.isAbsolute(raw)) {
+    rel = pathApi.relative(pathApi.resolve(workspaceDir), pathApi.resolve(raw));
+    if (pathApi.isAbsolute(rel)) return null;
+  } else if (path.win32.isAbsolute(raw) || /^[a-z]:/i.test(raw)) {
+    return null;
   }
-  const posixRel = rel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
-  if (!posixRel || posixRel.startsWith("/") || posixRel.split("/").includes("..")) return null;
+  const parts = rel.replace(/\\/g, "/").split("/");
+  if (parts[0] === "" || parts.includes("..")) return null;
+  const posixRel = parts.filter((part) => part && part !== ".").join("/");
+  if (!posixRel) return null;
   return posixRel;
 }
 
-/**
- * Computes a comment- and formatting-insensitive semantic digest of TypeScript source
- * so comment/whitespace-only edits never trigger spurious first-entry rebuilds.
- */
-export function computeEntrySemanticDigest(source: string): string {
-  const out: string[] = [];
-  let i = 0;
-  const len = source.length;
-  let inWhitespace = false;
-
-  const pushSpace = () => {
-    if (out.length > 0 && !inWhitespace) {
-      out.push(" ");
-      inWhitespace = true;
-    }
-  };
-
-  while (i < len) {
-    const ch = source[i]!;
-    const next = i + 1 < len ? source[i + 1] : "";
-
-    // String literals (preserve contents verbatim)
-    if (ch === "'" || ch === '"' || ch === "`") {
-      inWhitespace = false;
-      const quote = ch;
-      out.push(quote);
-      i += 1;
-      while (i < len) {
-        const cur = source[i]!;
-        out.push(cur);
-        if (cur === "\\" && i + 1 < len) {
-          out.push(source[i + 1]!);
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (cur === quote) break;
-      }
-      continue;
-    }
-
-    // Line comment
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") i += 1;
-      pushSpace();
-      continue;
-    }
-
-    // Block comment
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
-      i = Math.min(len, i + 2);
-      pushSpace();
-      continue;
-    }
-
-    if (/\s/.test(ch)) {
-      pushSpace();
-      i += 1;
-      continue;
-    }
-
-    inWhitespace = false;
-    out.push(ch);
-    i += 1;
+/** Compare emitted game code before launching a full candidate build. */
+export async function computeEntrySemanticDigest(source: string): Promise<string> {
+  try {
+    const { code } = await transform(source, {
+      loader: "ts",
+      target: "esnext",
+      minifyWhitespace: true,
+      legalComments: "none",
+      tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
+    });
+    return sha256Hex(code);
+  } catch {
+    // A syntax error can still become a valid candidate after a later edit.
+    return sha256Hex(source);
   }
-
-  return sha256Hex(out.join("").trim());
 }
 
 export interface PrepareOriginalClockSample {
@@ -212,6 +165,7 @@ export type FirstPlayableMissStage =
   | "compile_slow"
   | "uncoordinated_writes"
   | "cancelled_before_ready"
+  | "ended_before_ready"
   | "pending";
 
 export interface FirstPlayableTimelineSnapshot {
@@ -528,7 +482,7 @@ export class LiveGrowthWatcher {
   private baselineDigest = "";
   private baselineEntryFileHash: string | null = null;
   private baselineEntrySemanticDigest: string | null = null;
-  private lastGoodEntrySemanticDigest: string | null = null;
+  private coordinatedEntryHash: string | null = null;
   private lastObservedFiles = new Map<string, WorkspaceFileFinger>();
   private lastGoodFiles = new Map<string, WorkspaceFileFinger>();
   private lastProbedDigest = "";
@@ -539,13 +493,10 @@ export class LiveGrowthWatcher {
   private started = false;
   private writeGeneration = 0;
   private uncoordinatedWrites = false;
-  private readonly writeCalls = new Map<string, { kind: LiveGrowthToolKind; toolName: string; dirtyPath: string | null }>();
-  private readonly asyncMediaCalls = new Map<string, { toolName: string; dirtyPath: string | null }>();
-  private readonly dirtyPaths = new Set<string>();
-  private sawCoordinatedWriteSinceStart = false;
-  private lastCoordinatedWriteTool: string | null = null;
+  private readonly writeCalls = new Map<string, { kind: LiveGrowthToolKind; dirtyPath: string | null }>();
+  private readonly asyncMediaCalls = new Set<string>();
+  private coordinatedEntryWrite: { readonly tool: string; readonly atMs: number } | null = null;
   private firstEntryPreviewSucceeded = false;
-  private firstEntryFastProbeAttempted = false;
   private usedFirstEntryFastPath = false;
   private foregroundVerifications = 0;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -562,6 +513,7 @@ export class LiveGrowthWatcher {
   private candidateId: string | null = null;
   private candidateArtifactDigestHex: string | null = null;
   private fencedAtMs: number | null = null;
+  private endedNormally = false;
   private lateFramesBlockedCount = 0;
   private totalCompilesStarted = 0;
 
@@ -602,8 +554,10 @@ export class LiveGrowthWatcher {
       const entryFinger = baseline.files.get(ENTRY_SCRIPT_REL_PATH);
       if (entryFinger) {
         this.baselineEntryFileHash = entryFinger.sha256Hex;
-        this.baselineEntrySemanticDigest = await this.readEntrySemanticDigest(entryFinger.sha256Hex, this.signal);
-        this.lastGoodEntrySemanticDigest = this.baselineEntrySemanticDigest;
+        const entry = await this.readEntryVersion(this.signal);
+        this.baselineEntrySemanticDigest = entry?.hash === entryFinger.sha256Hex
+          ? entry.semanticDigest
+          : entryFinger.sha256Hex;
       }
       for (const [rel, finger] of baseline.files) {
         this.emittedAssetHashes.set(rel, finger.sha256Hex);
@@ -639,15 +593,17 @@ export class LiveGrowthWatcher {
     } else if (this.uncoordinatedWrites) {
       firstPlayableSloMet = false;
       missStage = "uncoordinated_writes";
+    } else if (this.firstCompileOk === false) {
+      firstPlayableSloMet = this.fencedAtMs !== null || performance.now() - this.agentAcceptedAtMs >= this.sloBudgetMs
+        ? false
+        : null;
+      missStage = "compile_failed";
+    } else if ((this.fencedAtMs ?? performance.now()) - this.agentAcceptedAtMs >= this.sloBudgetMs) {
+      firstPlayableSloMet = false;
+      missStage = entryOffset === null || entryOffset >= this.sloBudgetMs ? "late_first_entry_write" : "compile_slow";
     } else if (this.fencedAtMs !== null) {
       firstPlayableSloMet = false;
-      missStage = "cancelled_before_ready";
-    } else if (this.firstCompileOk === false) {
-      firstPlayableSloMet = null;
-      missStage = "compile_failed";
-    } else if (performance.now() - this.agentAcceptedAtMs >= this.sloBudgetMs) {
-      firstPlayableSloMet = false;
-      missStage = this.firstCoordinatedEntryWriteAtMs === null ? "late_first_entry_write" : "compile_slow";
+      missStage = this.endedNormally ? "ended_before_ready" : "cancelled_before_ready";
     }
 
     const prep = this.prepareOriginalClock;
@@ -706,13 +662,8 @@ export class LiveGrowthWatcher {
    */
   notifyCoordinatedWrite(paths?: readonly string[], sourceTool = "coordinated_snapshot"): void {
     if (!this.started || this.signal.aborted || !this.isStillActiveContext()) return;
-    this.sawCoordinatedWriteSinceStart = true;
-    this.lastCoordinatedWriteTool = sourceTool;
-    if (paths) {
-      for (const rawPath of paths) {
-        const rel = extractDirtyRelativePath(rawPath, this.workspaceDir);
-        if (rel) this.dirtyPaths.add(rel);
-      }
+    if (!paths?.length || paths.some((rawPath) => extractDirtyRelativePath(rawPath, this.workspaceDir) === ENTRY_SCRIPT_REL_PATH)) {
+      this.coordinatedEntryWrite = { tool: sourceTool, atMs: performance.now() };
     }
     this.invalidateProbe();
     this.checkpointQueued = true;
@@ -723,52 +674,49 @@ export class LiveGrowthWatcher {
     if (!this.started || this.signal.aborted || event.attemptId !== this.attemptId) return;
     if (event.type === "tool_started") {
       const kind = classifyLiveGrowthTool(event.toolName, event.target);
-      const dirtyPath = extractDirtyRelativePath(event.target, this.workspaceDir);
+      const dirtyPath = event.target?.includes("…") || /^(?:file_?change|multi_?edit|apply_?patch)$/i.test(event.toolName)
+        ? null
+        : extractDirtyRelativePath(event.target, this.workspaceDir);
       if (kind === "uncoordinated") {
         this.uncoordinatedWrites = true;
-        this.writeCalls.set(event.callId, { kind, toolName: event.toolName, dirtyPath });
-        this.invalidateProbe();
+        this.writeCalls.set(event.callId, { kind, dirtyPath });
+        this.invalidateProbe(true);
         this.publishTimeline();
       } else if (kind === "code_write" || kind === "local_asset_write") {
-        this.writeCalls.set(event.callId, { kind, toolName: event.toolName, dirtyPath });
+        this.writeCalls.set(event.callId, { kind, dirtyPath });
         this.invalidateProbe();
       } else if (kind === "async_media") {
         // Long-running remote media jobs (e.g., >120s 3D model generation) run asynchronously
         // and must NEVER block or abort the first-entry `src/main.ts` single-flight compile.
-        this.asyncMediaCalls.set(event.callId, { toolName: event.toolName, dirtyPath });
+        this.asyncMediaCalls.add(event.callId);
       }
     } else if (event.type === "tool_finished") {
       const trackedWrite = this.writeCalls.get(event.callId);
       if (trackedWrite) this.writeCalls.delete(event.callId);
-      const trackedAsync = this.asyncMediaCalls.get(event.callId);
-      if (trackedAsync) this.asyncMediaCalls.delete(event.callId);
+      const trackedAsync = this.asyncMediaCalls.delete(event.callId);
 
       const kind = trackedWrite?.kind ?? (trackedAsync ? "async_media" : classifyLiveGrowthTool(event.toolName));
       if (kind === "uncoordinated") {
         this.uncoordinatedWrites = true;
-        this.invalidateProbe();
+        this.invalidateProbe(true);
         this.checkpointQueued = true;
         this.publishTimeline();
         this.scheduleCheckpoint();
         return;
       }
       if (kind === "code_write" || kind === "local_asset_write") {
-        if (event.ok) {
-          this.sawCoordinatedWriteSinceStart = true;
-          this.lastCoordinatedWriteTool = trackedWrite?.toolName ?? event.toolName;
-          if (trackedWrite?.dirtyPath) this.dirtyPaths.add(trackedWrite.dirtyPath);
+        if (kind === "code_write" && event.ok &&
+            (!trackedWrite?.dirtyPath || trackedWrite.dirtyPath === ENTRY_SCRIPT_REL_PATH)) {
+          this.coordinatedEntryWrite = { tool: event.toolName, atMs: performance.now() };
         }
         this.invalidateProbe();
         this.checkpointQueued = true;
         this.scheduleCheckpoint();
       } else if (kind === "async_media" && event.ok) {
-        if (trackedAsync?.dirtyPath) this.dirtyPaths.add(trackedAsync.dirtyPath);
         this.checkpointQueued = true;
         this.scheduleCheckpoint();
       }
     } else if (event.type === "asset_generated") {
-      const dirtyPath = extractDirtyRelativePath(event.filename, this.workspaceDir);
-      if (dirtyPath) this.dirtyPaths.add(dirtyPath);
       this.checkpointQueued = true;
       this.scheduleCheckpoint();
     }
@@ -777,7 +725,7 @@ export class LiveGrowthWatcher {
   prioritizeVerification(): () => void {
     this.foregroundVerifications += 1;
     if (this.inFlight) this.checkpointQueued = true;
-    this.invalidateProbe();
+    this.invalidateProbe(true);
     return () => {
       this.foregroundVerifications -= 1;
       this.scheduleCheckpoint();
@@ -831,24 +779,27 @@ export class LiveGrowthWatcher {
     this.emitEvent({ type: "live_growth_bubble", bubble });
   }
 
-  fence(): void {
+  fence(reason: "cancel" | "settled" = "cancel"): void {
     if (this.fencedAtMs === null) {
+      this.endedNormally = reason === "settled";
       this.fencedAtMs = performance.now();
     }
     this.media.fence();
     this.lifetime.abort();
     this.checkpointQueued = false;
-    this.invalidateProbe();
+    this.invalidateProbe(true);
     this.publishTimeline();
   }
 
-  private invalidateProbe(): void {
+  private invalidateProbe(abortInFlight = false): void {
     this.writeGeneration += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    this.inFlight?.controller.abort();
+    // A routine edit invalidates the result but lets the isolated compile
+    // drain before starting another. Cancellation and foreground gates preempt.
+    if (abortInFlight) this.inFlight?.controller.abort();
   }
 
   async stop(): Promise<void> {
@@ -886,18 +837,13 @@ export class LiveGrowthWatcher {
     }
   }
 
-  private async readEntrySemanticDigest(
-    expectedSha256Hex: string,
-    signal: AbortSignal,
-  ): Promise<string | null> {
+  private async readEntryVersion(signal: AbortSignal): Promise<{ hash: string; semanticDigest: string } | null> {
     try {
-      const ops = createRestrictedWorkspaceOps(this.workspaceDir);
-      const bytes = await ops.readBytes(ENTRY_SCRIPT_REL_PATH, {
+      const bytes = await createRestrictedWorkspaceOps(this.workspaceDir).readBytes(ENTRY_SCRIPT_REL_PATH, {
         maxFileBytes: MAX_ENTRY_SEMANTIC_BYTES,
         signal,
       });
-      if (sha256Hex(bytes) !== expectedSha256Hex) return null;
-      return computeEntrySemanticDigest(bytes.toString("utf8"));
+      return { hash: sha256Hex(bytes), semanticDigest: await computeEntrySemanticDigest(bytes.toString("utf8")) };
     } catch {
       return null;
     }
@@ -916,10 +862,7 @@ export class LiveGrowthWatcher {
     if (!this.autoProbeEnabled || this.uncoordinatedWrites || this.firstEntryPreviewSucceeded) {
       return false;
     }
-    if (this.dirtyPaths.has(ENTRY_SCRIPT_REL_PATH)) {
-      return true;
-    }
-    return this.dirtyPaths.size === 0 && this.sawCoordinatedWriteSinceStart && !this.firstEntryFastProbeAttempted;
+    return this.coordinatedEntryWrite !== null;
   }
 
   private scheduleCheckpoint(): void {
@@ -950,37 +893,33 @@ export class LiveGrowthWatcher {
       return;
     }
     const generation = this.writeGeneration;
-    const checkpointDirtyPaths = new Set(this.dirtyPaths);
-    this.dirtyPaths.clear();
+    const entryWrite = this.coordinatedEntryWrite;
+    const fastEntry = fastPathAttempt ? await this.readEntryVersion(signal) : null;
+    signal.throwIfAborted();
 
     const snapshot = await captureWorkspaceSnapshot(this.workspaceDir, this.lastObservedFiles, signal);
     signal.throwIfAborted();
+    if (generation !== this.writeGeneration) return;
     this.lastObservedFiles = snapshot.files;
 
-    const entryFinger = snapshot.files.get(ENTRY_SCRIPT_REL_PATH);
-    let currentEntrySemanticDigest: string | null = this.baselineEntrySemanticDigest;
-    let entrySemanticallyChangedFromBaseline = false;
-    let entrySemanticallyChangedFromLastGood = false;
-    if (entryFinger) {
-      if (entryFinger.sha256Hex !== this.baselineEntryFileHash || this.baselineEntrySemanticDigest === null) {
-        currentEntrySemanticDigest = await this.readEntrySemanticDigest(entryFinger.sha256Hex, signal);
-        signal.throwIfAborted();
-      }
-      if (currentEntrySemanticDigest !== null) {
-        entrySemanticallyChangedFromBaseline =
-          this.baselineEntrySemanticDigest === null ||
-          currentEntrySemanticDigest !== this.baselineEntrySemanticDigest;
-        entrySemanticallyChangedFromLastGood =
-          this.lastGoodEntrySemanticDigest === null ||
-          currentEntrySemanticDigest !== this.lastGoodEntrySemanticDigest;
-      }
+    const entryHash = snapshot.files.get(ENTRY_SCRIPT_REL_PATH)?.sha256Hex ?? null;
+    let entrySemanticallyChanged = false;
+    if (!this.firstEntryPreviewSucceeded && entryHash !== null && entryHash !== this.baselineEntryFileHash) {
+      const entry = fastEntry?.hash === entryHash ? fastEntry : await this.readEntryVersion(signal);
+      signal.throwIfAborted();
+      if (generation !== this.writeGeneration || (entry && entry.hash !== entryHash)) return;
+      entrySemanticallyChanged = (entry?.semanticDigest ?? entryHash) !== this.baselineEntrySemanticDigest;
     }
 
-    if (entrySemanticallyChangedFromBaseline && this.firstCoordinatedEntryWriteAtMs === null) {
-      this.firstCoordinatedEntryWriteAtMs = performance.now();
-      this.firstCoordinatedWriteTool = this.lastCoordinatedWriteTool ?? "coordinated_write";
-      this.publishTimeline();
+    if (entryWrite && !this.uncoordinatedWrites && entrySemanticallyChanged) {
+      this.coordinatedEntryHash = entryHash;
+      if (this.firstCoordinatedEntryWriteAtMs === null) {
+        this.firstCoordinatedEntryWriteAtMs = entryWrite.atMs;
+        this.firstCoordinatedWriteTool = entryWrite.tool;
+        this.publishTimeline();
+      }
     }
+    const coordinatedEntryChanged = entrySemanticallyChanged && this.coordinatedEntryHash === entryHash;
 
     const canAutoProbe =
       this.autoProbeEnabled &&
@@ -989,32 +928,18 @@ export class LiveGrowthWatcher {
       snapshot.digest !== this.lastProbedDigest;
     const changedFiles = canAutoProbe ? diffChangedPaths(this.lastGoodFiles, snapshot.files) : [];
 
-    // Before first preview on a blank revision-0 project, never waste a compile or emit a false
-    // first-playable milestone for untouched blank `src/main.ts` when only off-screen modules changed.
+    // Skip untouched blank scaffolds. An asset event alone cannot authorize an
+    // undisclosed change to the entry script.
     const isBlankUntouchedEntry =
       !this.firstEntryPreviewSucceeded &&
       this.expectedRevision === 0 &&
       this.ctx.project.skeletonId === "blank" &&
-      !entrySemanticallyChangedFromBaseline;
-
-    // Skip no-op whitespace/comment-only edits when only `src/main.ts` changed.
-    const isCommentOnlyEntryTouch =
-      changedFiles.length === 1 &&
-      changedFiles[0] === ENTRY_SCRIPT_REL_PATH &&
-      !entrySemanticallyChangedFromLastGood;
-
-    const shouldProbe = canAutoProbe && changedFiles.length > 0 && !isBlankUntouchedEntry && !isCommentOnlyEntryTouch;
-    const prioritizeFirstEntryBuild =
-      shouldProbe &&
-      !this.firstEntryPreviewSucceeded &&
-      entrySemanticallyChangedFromBaseline;
-
-    if (fastPathAttempt) {
-      this.firstEntryFastProbeAttempted = true;
-    }
+      !coordinatedEntryChanged;
+    const shouldProbe = canAutoProbe && changedFiles.length > 0 && !isBlankUntouchedEntry;
+    const prioritizeFirstEntryBuild = shouldProbe && !this.firstEntryPreviewSucceeded && coordinatedEntryChanged;
 
     if (prioritizeFirstEntryBuild) {
-      this.usedFirstEntryFastPath = true;
+      this.usedFirstEntryFastPath ||= fastPathAttempt;
       const retainCandidate = this.beginCandidate?.();
       if (retainCandidate) {
         await this.executeSingleProbe(
@@ -1023,7 +948,7 @@ export class LiveGrowthWatcher {
           signal,
           generation,
           retainCandidate,
-          currentEntrySemanticDigest,
+          true,
         );
       }
       signal.throwIfAborted();
@@ -1034,13 +959,7 @@ export class LiveGrowthWatcher {
     await this.extractAndEmitAssetBubbles(snapshot.files, signal);
     signal.throwIfAborted();
     if (!shouldProbe) {
-      if (canAutoProbe && (isBlankUntouchedEntry || isCommentOnlyEntryTouch)) {
-        this.lastProbedDigest = snapshot.digest;
-      }
-      if (checkpointDirtyPaths.size > 0 && !this.isStillActiveContext()) {
-        this.lateFramesBlockedCount += 1;
-        this.publishTimeline();
-      }
+      if (entryWrite === this.coordinatedEntryWrite) this.coordinatedEntryWrite = null;
       return;
     }
     const retainCandidate = this.beginCandidate?.();
@@ -1051,7 +970,7 @@ export class LiveGrowthWatcher {
       signal,
       generation,
       retainCandidate,
-      currentEntrySemanticDigest,
+      false,
     );
   }
 
@@ -1061,7 +980,7 @@ export class LiveGrowthWatcher {
     probeSignal: AbortSignal,
     generation: number,
     retainCandidate: (candidate: BuiltInteractiveCandidate) => string | null,
-    entrySemanticDigest: string | null,
+    isFirstEntryCandidate: boolean,
   ): Promise<void> {
     const cappedChangedFiles = changedFiles.slice(0, 12).map((rel) => truncateText(rel, 260));
     this.emitEvent({
@@ -1113,6 +1032,7 @@ export class LiveGrowthWatcher {
         this.publishTimeline();
         return;
       }
+      if (generation !== this.writeGeneration) return;
       const latest = await captureWorkspaceSnapshot(this.workspaceDir, afterCopy.files, probeSignal);
       if (latest.digest !== snapshot.digest || generation !== this.writeGeneration || !this.isStillActiveContext()) {
         if (!this.isStillActiveContext()) {
@@ -1123,10 +1043,11 @@ export class LiveGrowthWatcher {
       }
       probeSignal.throwIfAborted();
 
-      this.lastProbedDigest = snapshot.digest;
       const buildDurationMs = Math.max(0, Math.round(Date.now() - startedAt));
 
       if (!compiled.validation.ok || !compiled.artifact) {
+        this.lastProbedDigest = snapshot.digest;
+        this.coordinatedEntryWrite = null;
         this.emitEvent({
           type: "live_preview_building",
           probeState: "editing_in_progress",
@@ -1141,9 +1062,11 @@ export class LiveGrowthWatcher {
       const artifact = compiled.artifact;
       await rm(workCopy, { recursive: true, force: true });
       probeSignal.throwIfAborted();
+      if (generation !== this.writeGeneration) return;
       if (artifact.artifactDigestHex === this.lastGoodDigestRef.value) {
+        this.lastProbedDigest = snapshot.digest;
+        this.coordinatedEntryWrite = null;
         this.lastGoodFiles = new Map(snapshot.files);
-        if (entrySemanticDigest !== null) this.lastGoodEntrySemanticDigest = entrySemanticDigest;
         return;
       }
 
@@ -1167,15 +1090,15 @@ export class LiveGrowthWatcher {
         return;
       }
       retainedByHost = true;
+      this.lastProbedDigest = snapshot.digest;
+      this.coordinatedEntryWrite = null;
 
       this.milestoneCounter.value += 1;
       const milestoneIndex = this.milestoneCounter.value;
       this.lastGoodDigestRef.value = artifact.artifactDigestHex;
       this.lastGoodFiles = new Map(snapshot.files);
-      if (entrySemanticDigest !== null) this.lastGoodEntrySemanticDigest = entrySemanticDigest;
-      this.firstEntryPreviewSucceeded = true;
-
-      if (this.candidateReadyAtMs === null) {
+      if (isFirstEntryCandidate) {
+        this.firstEntryPreviewSucceeded = true;
         this.candidateReadyAtMs = performance.now();
         this.candidateReadyWallMs = Date.now();
         this.candidateId = candidateId;
@@ -1209,15 +1132,15 @@ export class LiveGrowthWatcher {
         timestamp: new Date().toISOString(),
       });
     } catch {
+      if (isFirstCompile && this.firstCompileStartAtMs !== null && this.firstCompileFinishAtMs === null) {
+        this.firstCompileFinishAtMs = performance.now();
+        this.firstCompileOk = probeSignal.aborted ? null : false;
+        this.publishTimeline();
+      }
       if (probeSignal.aborted || !this.isStillActiveContext()) {
         this.lateFramesBlockedCount += 1;
         this.publishTimeline();
         return;
-      }
-      if (isFirstCompile && this.firstCompileStartAtMs !== null && this.firstCompileFinishAtMs === null) {
-        this.firstCompileFinishAtMs = performance.now();
-        this.firstCompileOk = false;
-        this.publishTimeline();
       }
       this.emitEvent({
         type: "live_preview_building",

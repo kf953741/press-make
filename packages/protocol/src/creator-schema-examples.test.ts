@@ -13,12 +13,9 @@ import {
   CREATOR_ASSETS_MANIFEST_MINIMAL_EXAMPLE,
   CREATOR_AUDIO_PRESETS,
   CREATOR_EXPERIENCE_PROBE_EXAMPLE,
-  CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS,
-  CREATOR_GENERATE_3D_MODEL_VEHICLE_ARGS,
   CREATOR_GLB_RUNTIME_PROFILES,
   CREATOR_MANIFEST_ASSET_KINDS,
   CREATOR_MEDIA_OPERATION_KINDS,
-  Generate3dModelToolArgsSchema,
   MAX_CREATOR_SCHEMA_HINT_CHARS,
   buildGenerate3dModelToolCallPayload,
   createAudioSfxManifestSlotExample,
@@ -107,28 +104,7 @@ describe("creator-schema-examples (Lane E minimal schema-locked examples)", () =
     ).toBe(false);
   });
 
-  it("parses minimal and articulated-vehicle generate_3d_model arguments and rejects stylePreset / unknown keys", () => {
-    expect(Generate3dModelToolArgsSchema.parse(CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS)).toEqual({
-      prompt: "写实赛车底盘",
-      outputPath: "art-source/player-car.glb",
-      waitSeconds: 0,
-    });
-    expect(Generate3dModelToolArgsSchema.parse(CREATOR_GENERATE_3D_MODEL_VEHICLE_ARGS)).toEqual({
-      prompt: "写实赛车底盘",
-      outputPath: "art-source/player-car.glb",
-      waitSeconds: 0,
-      assetProfile: "articulated-vehicle",
-    });
-
-    // stylePreset belongs to process_3d_actor and must be rejected here
-    expect(
-      Generate3dModelToolArgsSchema.safeParse({
-        ...CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS,
-        stylePreset: "pbr",
-      }).success,
-    ).toBe(false);
-
-    // Preserves unified vs legacy outer call topology
+  it("preserves unified and legacy generate_3d_model call topology", () => {
     expect(buildGenerate3dModelToolCallPayload("unified")).toEqual({
       action: "generate_3d_model",
       prompt: "写实赛车底盘",
@@ -254,6 +230,16 @@ describe("creator-schema-examples (Lane E minimal schema-locked examples)", () =
     expect(resumeHint.length).toBeLessThanOrEqual(MAX_CREATOR_SCHEMA_HINT_CHARS);
     for (const kind of MediaOperationKindSchema.options) {
       expect(resumeHint).toContain(kind);
+    }
+
+    const sensitiveKey = "USER_SECRET_THAT_IS_ALSO_A_VALID_IDENTIFIER";
+    for (const hint of [
+      formatExperienceProbeSchemaHint(["experienceProbe", "desktop", 0, sensitiveKey]),
+      formatAssetsManifestSchemaHint(["slots", 0, sensitiveKey]),
+      formatGenerate3dModelSchemaHint({ fieldPath: `/${sensitiveKey}` }),
+      formatAudioOrMediaEnumHint({ operation: "audio.sfx", fieldPath: `/${sensitiveKey}` }),
+    ]) {
+      expect(hint).not.toContain(sensitiveKey);
     }
 
     // Engine JSON-file selector attaches hints ONLY on matching fields

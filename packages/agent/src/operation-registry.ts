@@ -233,17 +233,12 @@ function deepFreeze<T>(value: T): T {
   return Object.freeze(value);
 }
 
-const SAFE_PARAM_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const EXPLAINED_UNSUPPORTED_PARAMS = new Set(["kind", "stylePreset"]);
 
 interface SchemaViolationDetail {
   readonly path: string;
   readonly field: string;
-  readonly expected?: string;
   readonly message: string;
-}
-
-function sanitizeParamKeyLabel(key: string): string {
-  return SAFE_PARAM_KEY_RE.test(key) ? key : "<invalid-key>";
 }
 
 function describePropertyExpectation(propSchema: Record<string, unknown> | undefined): string | undefined {
@@ -261,23 +256,6 @@ function describePropertyExpectation(propSchema: Record<string, unknown> | undef
   return bounds.length > 0 ? `${type} (${bounds.join(", ")})` : type;
 }
 
-function extractMissingRequiredField(error: {
-  readonly instancePath: string;
-  readonly keyword?: string;
-  readonly message: string;
-  readonly params?: Record<string, unknown>;
-}): string {
-  const params = error.params;
-  if (params && typeof params.missingProperty === "string" && params.missingProperty) {
-    return params.missingProperty;
-  }
-  if (params && Array.isArray(params.requiredProperties) && typeof params.requiredProperties[0] === "string") {
-    return params.requiredProperties[0];
-  }
-  const match = /\b(?:required property|must have required property)\s+['"]?([A-Za-z0-9_.-]+)['"]?/i.exec(error.message);
-  return match?.[1] ?? "";
-}
-
 function describeSchemaViolation(
   schema: OperationJsonSchema,
   value: unknown,
@@ -285,30 +263,34 @@ function describeSchemaViolation(
   const [valid, errors] = Errors(schema, value);
   if (valid) return null;
   const error = errors[0];
-  if (!error) {
-    return { path: "/", field: "", message: "Value does not match the operation schema" };
+  const [field = "", ...nested] = error?.instancePath.split("/").slice(1, 8) ?? [];
+  // The validator's messages, instance paths and params can contain caller
+  // data. Derive diagnostics from the registered schema and fixed wording.
+  const knownField = Object.hasOwn(schema.properties, field) ? field : "";
+  const missing = error?.keyword === "required" && !knownField
+    ? schema.required?.find((key) => !Object.hasOwn(asRecord(value) ?? {}, key))
+    : undefined;
+  const property = knownField || missing || "";
+  let path = property ? `/${property}` : "/";
+  let propSchema = property ? schema.properties[property] : undefined;
+  for (const segment of nested) {
+    const properties = asRecord(propSchema?.properties);
+    const child = properties && Object.hasOwn(properties, segment) ? asRecord(properties[segment])
+      : propSchema?.type === "array" && /^(?:0|[1-9][0-9]{0,5})$/.test(segment) ? asRecord(propSchema.items)
+      : null;
+    if (!child) break;
+    propSchema = child;
+    path += `/${segment}`;
   }
-  const rawField = error.instancePath ? error.instancePath.slice(1).split("/")[0] ?? "" : "";
-  const field = rawField || extractMissingRequiredField(error);
-  const path = error.instancePath || (field ? `/${field}` : "/");
-  const propSchema = field ? schema.properties[field] : undefined;
   const expected = describePropertyExpectation(propSchema);
   const guidance = propSchema?.validationMessage;
-  if (typeof guidance === "string") {
-    return {
-      path,
-      field,
-      ...(expected ? { expected } : {}),
-      message: expected ? `${guidance} (path: ${path}; expected ${expected})` : `${guidance} (path: ${path})`,
-    };
-  }
-  const baseMessage = `${path}: ${error.message}`;
-  return {
-    path,
-    field,
-    ...(expected ? { expected } : {}),
-    message: expected ? `${baseMessage} (expected ${expected})` : baseMessage,
-  };
+  let message = "Value does not match the operation schema";
+  if (typeof guidance === "string") message = guidance;
+  else if (error?.keyword === "required") message = "Missing required argument";
+  else if (error?.keyword === "minItems" && typeof propSchema?.minItems === "number") {
+    message = `must not have fewer than ${propSchema.minItems} items`;
+  } else if (error?.keyword === "enum") message = "must be equal to one of the allowed values";
+  return { path, field: property, message: `${path}: ${message}${expected ? ` (expected ${expected})` : ""}` };
 }
 
 function schemaViolation(schema: OperationJsonSchema, value: unknown): string | null {
@@ -789,18 +771,19 @@ export class OperationRegistry {
         (key) => normalizedArgs[key] !== undefined && !allowedKeys.has(key),
       );
       if (unknownKeys.length > 0) {
-        const safeUnknown = unknownKeys.map(sanitizeParamKeyLabel);
+        const safeUnknown = unknownKeys.filter((key) => EXPLAINED_UNSUPPORTED_PARAMS.has(key));
         const toolLabel = invocation.viaQuarantinedLegacySurface
           ? (invocation.legacyToolName ?? operation.unifiedTool)
           : operation.unifiedTool;
         const actionLabel = operation.action ?? operation.operationId;
-        const firstPath = `/${safeUnknown[0]!}`;
+        const firstPath = safeUnknown[0] ? `/${safeUnknown[0]}` : "/";
+        const extraFields = [...safeUnknown, ...(safeUnknown.length < unknownKeys.length ? ["<unknown field>"] : [])];
         const base = invocation.viaQuarantinedLegacySurface
-          ? `Unsupported parameter(s) for ${toolLabel} (path: ${firstPath}): ${safeUnknown.join(", ")}. Allowed parameters: ${[...allowedKeys].join(", ")}`
-          : `Unsupported parameter(s) for ${toolLabel} action "${actionLabel}" (path: ${firstPath}): ${safeUnknown.join(", ")}. Allowed parameters: ${[...allowedKeys].join(", ")}`;
+          ? `Unsupported parameter(s) for ${toolLabel} (path: ${firstPath}): ${extraFields.join(", ")}. Allowed parameters: ${[...allowedKeys].join(", ")}`
+          : `Unsupported parameter(s) for ${toolLabel} action "${actionLabel}" (path: ${firstPath}): ${extraFields.join(", ")}. Allowed parameters: ${[...allowedKeys].join(", ")}`;
         const hint = formatOperationValidationHint(invocation, {
           path: firstPath,
-          unknownKeys: safeUnknown,
+          unknownKeys: extraFields,
         });
         return hint ? `${base}. ${hint}` : base;
       }
@@ -1044,45 +1027,12 @@ export class OperationRegistry {
     missingKey: string,
     args: Record<string, unknown>,
   ): string | null {
-    if (toolName === "pressmake_generate_3d_model") {
-      return formatGenerate3dModelSchemaHint({ surface: "legacy", fieldPath: `/${missingKey}` });
+    try {
+      const invocation = this.resolveAnyInvocation(toolName, args);
+      return invocation ? formatOperationValidationHint(invocation, { field: missingKey }) : null;
+    } catch {
+      return null;
     }
-    if (toolName === "pressmake_generate_audio") {
-      return formatAudioOrMediaEnumHint({ operation: "audio.procedural", surface: "legacy", fieldPath: `/${missingKey}` });
-    }
-    if (toolName === "pressmake_generate_sfx") {
-      return formatAudioOrMediaEnumHint({ operation: "audio.sfx", surface: "legacy", fieldPath: `/${missingKey}` });
-    }
-    if (toolName === "pressmake_generate_music") {
-      return formatAudioOrMediaEnumHint({ operation: "audio.music", surface: "legacy", fieldPath: `/${missingKey}` });
-    }
-    if (toolName === "pressmake_generate_tts") {
-      return formatAudioOrMediaEnumHint({ operation: "audio.tts", surface: "legacy", fieldPath: `/${missingKey}` });
-    }
-    if (toolName === "pressmake_resume_media_operation") {
-      return formatAudioOrMediaEnumHint({ operation: "asset.resume_media", surface: "legacy", fieldPath: `/${missingKey}` });
-    }
-    if (toolName === "pressmake_audio") {
-      const action = readActionString(args);
-      if (action === "procedural" || action === "sfx" || action === "music" || action === "tts") {
-        return formatAudioOrMediaEnumHint({
-          operation: `audio.${action}`,
-          surface: "unified",
-          fieldPath: `/${missingKey}`,
-        });
-      }
-      if (missingKey === "action") {
-        return formatAudioOrMediaEnumHint({
-          operation: "audio.sfx",
-          surface: "unified",
-          fieldPath: "/action",
-        });
-      }
-    }
-    if (toolName === "pressmake_asset" && missingKey === "action") {
-      return formatGenerate3dModelSchemaHint({ surface: "unified", fieldPath: "/action" });
-    }
-    return null;
   }
 
   /**

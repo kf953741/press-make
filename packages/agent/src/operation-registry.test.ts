@@ -8,6 +8,7 @@ import {
   GLB_RUNTIME_PROFILES,
   MediaOperationKindSchema,
   buildGenerate3dModelToolCallPayload,
+  formatAudioOrMediaEnumHint,
 } from "@pressmake/protocol";
 import {
   DEFAULT_OPERATION_REGISTRY,
@@ -304,6 +305,7 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
           resumeMediaOperation: async () => ({}),
           generateSfx: async () => ({}),
           generateMusic: async () => ({}),
+          generateTts: async () => ({}),
         },
       };
       const unifiedSpecs = DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(availability);
@@ -435,6 +437,39 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
       }
       expect(badResumeKind).not.toContain("SECRET_BAD_KIND");
       expect(badResumeKind).not.toContain("op_secret_123");
+
+      const keySecret = "SECRET_HIDDEN_IN_A_PARAM_KEY";
+      const invalidNumber = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        ...buildGenerate3dModelToolCallPayload("unified"),
+        waitSeconds: secretPrompt,
+      });
+      expect(invalidNumber).toContain("/waitSeconds");
+      expect(invalidNumber).toContain("number");
+      expect(invalidNumber).not.toContain(secretPrompt);
+
+      const invalidKey = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        ...buildGenerate3dModelToolCallPayload("unified"), [keySecret]: secretPrompt,
+      });
+      expect(invalidKey).toContain("Unsupported parameter(s)");
+      expect(invalidKey).not.toContain(keySecret);
+      expect(invalidKey).not.toContain(secretPrompt);
+
+      for (const [operation, alias] of [
+        ["audio.procedural", "pressmake_generate_audio"],
+        ["audio.sfx", "pressmake_generate_sfx"],
+        ["audio.music", "pressmake_generate_music"],
+        ["audio.tts", "pressmake_generate_tts"],
+        ["asset.resume_media", "pressmake_resume_media_operation"],
+        ["asset.library_search", "pressmake_library_search"],
+      ] as const) {
+        for (const surface of ["unified", "legacy"] as const) {
+          const hint = formatAudioOrMediaEnumHint({ operation, surface });
+          const args = JSON.parse(hint.slice(hint.indexOf("{")));
+          const spec = surface === "legacy" ? legacySpecs.find((entry) => entry.name === alias)!
+            : operation.startsWith("audio.") ? unifiedAudioSpec : unifiedAssetSpec;
+          expect(DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(spec, "execute", args), hint).toBeNull();
+        }
+      }
 
       // 6. validateHostMcpToolArguments delegates through the exact same strict transport boundary
       expect(

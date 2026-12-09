@@ -1,5 +1,4 @@
-import { z } from "zod";
-import { assertSafeRelativePosixPath, isValidSha256Hex } from "./codec.js";
+import { isValidSha256Hex } from "./codec.js";
 import {
   AssetKindSchema,
   AssetSlotEntrySchema,
@@ -50,44 +49,6 @@ export const CREATOR_GLB_RUNTIME_PROFILES: readonly GlbRuntimeProfile[] = Object
 export type CreatorToolSurface = "unified" | "legacy";
 
 /**
- * Strict Zod schema for the inner arguments of `generate_3d_model`
- * (`pressmake_asset` action `"generate_3d_model"` or legacy `pressmake_generate_3d_model`).
- * Intentionally excludes `stylePreset`, which belongs strictly to `process_3d_actor`.
- */
-export const Generate3dModelToolArgsSchema = z
-  .object({
-    prompt: z.string().trim().min(1),
-    outputPath: z
-      .string()
-      .trim()
-      .min(1)
-      .refine((value) => {
-        try {
-          assertSafeRelativePosixPath(value);
-          return true;
-        } catch {
-          return false;
-        }
-      }, "outputPath must be a safe workspace-relative POSIX path"),
-    operationId: z.string().min(1).optional(),
-    waitSeconds: z.number().finite().min(0).max(90).optional(),
-    providerId: z.string().min(1).optional(),
-    modelId: z.string().min(1).optional(),
-    mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
-    referencePath: z.string().min(1).optional(),
-    targetPolycount: z.number().int().min(100).max(300_000).optional(),
-    assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
-    posePreset: z.enum(["a-pose", "t-pose"]).optional(),
-    maxGameTriangles: z.number().int().min(100).max(300_000).optional(),
-    assetUsage: z.enum(["realtime", "source"]).optional(),
-    texture: z.boolean().optional(),
-    pbr: z.boolean().optional(),
-    rig: z.boolean().optional(),
-  })
-  .strict();
-export type Generate3dModelToolArgs = z.infer<typeof Generate3dModelToolArgsSchema>;
-
-/**
  * 1. Minimal valid `design-constraints.json.experienceProbe` snippet.
  * Explicitly distinguishes `metric.equals` from `until.condition.value`,
  * and keeps `until` mutually exclusive with `holdMs` on each step.
@@ -124,24 +85,16 @@ export const CREATOR_EXPERIENCE_PROBE_EXAMPLE: Readonly<ExperienceProbe> = Objec
  * 2. Minimal valid inner arguments for `generate_3d_model`.
  * Wrap with `{ action: "generate_3d_model", ... }` on the unified `pressmake_asset` tool.
  */
-export const CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS: Readonly<Generate3dModelToolArgs> =
-  Object.freeze(
-    Generate3dModelToolArgsSchema.parse({
-      prompt: "写实赛车底盘",
-      outputPath: "art-source/player-car.glb",
-      waitSeconds: 0,
-    }),
-  );
+export const CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS = Object.freeze({
+  prompt: "写实赛车底盘",
+  outputPath: "art-source/player-car.glb",
+  waitSeconds: 0,
+});
 
-export const CREATOR_GENERATE_3D_MODEL_VEHICLE_ARGS: Readonly<Generate3dModelToolArgs> =
-  Object.freeze(
-    Generate3dModelToolArgsSchema.parse({
-      prompt: "写实赛车底盘",
-      outputPath: "art-source/player-car.glb",
-      waitSeconds: 0,
-      assetProfile: "articulated-vehicle",
-    }),
-  );
+export const CREATOR_GENERATE_3D_MODEL_VEHICLE_ARGS = Object.freeze({
+  ...CREATOR_GENERATE_3D_MODEL_MINIMAL_ARGS,
+  assetProfile: "articulated-vehicle",
+});
 
 /**
  * 3. Minimal valid body for a new `src/assets.manifest.json`.
@@ -243,10 +196,26 @@ function capSchemaHint(hint: string): string {
   return `${hint.slice(0, MAX_CREATOR_SCHEMA_HINT_CHARS - 1)}…`;
 }
 
+// Only schema-defined fields and array indices can occur in hint paths.
+const HINT_FIELDS = new Set([
+  "experienceProbe", "regressionProbes", "action", "expected", "metric", "name", "equals", "settleMs",
+  "desktop", "mobile", "mobile-landscape", "type", "at", "from", "to", "points", "target", "x", "y",
+  "holdMs", "durationMs", "steps", "cancel", "code", "codes", "until", "condition", "operator", "value",
+  "timeoutMs", "schemaVersion", "slots", "slotId", "kind", "label", "adoptedHash", "adoptedPath",
+  "provenance", "source", "license", "prompt", "text", "outputPath", "operationId", "waitSeconds",
+  "providerId", "modelId", "mode", "referencePath", "targetPolycount", "assetProfile", "posePreset",
+  "maxGameTriangles", "assetUsage", "texture", "pbr", "rig", "stylePreset", "preset", "durationSec",
+  "query", "limit", "inputPath", "role", "budgetTier",
+]);
+
 function normalizeIssuePath(issuePath?: readonly (string | number)[] | string): string {
-  if (!issuePath) return "";
-  if (typeof issuePath === "string") return issuePath.trim();
-  return issuePath.map(String).join(".");
+  const parts = typeof issuePath === "string" ? issuePath.split(/[/.]/).filter(Boolean) : issuePath ?? [];
+  const safe = parts.slice(0, 8).map((part) => {
+    if (typeof part === "number" || /^(?:0|[1-9][0-9]{0,5})$/.test(part)) return String(part);
+    return HINT_FIELDS.has(part) ? part : "?";
+  });
+  if (safe.length === 0) return "";
+  return typeof issuePath === "string" && issuePath.startsWith("/") ? `/${safe.join("/")}` : safe.join(".");
 }
 
 /**
@@ -257,13 +226,10 @@ export function formatExperienceProbeSchemaHint(
   issuePath?: readonly (string | number)[] | string,
 ): string {
   const pathStr = normalizeIssuePath(issuePath);
-  const pathNote = pathStr ? ` (${pathStr})` : "";
-  const hint =
-    `experienceProbe${pathNote}: keep all other design-constraints.json fields; ` +
-    `use metric.equals (not metric.value) and until.condition.value (not equals); ` +
-    `never combine holdMs and until on the same step. Minimal valid experienceProbe: ` +
-    JSON.stringify(CREATOR_EXPERIENCE_PROBE_EXAMPLE);
-  return capSchemaHint(hint);
+  const example = JSON.stringify(CREATOR_EXPERIENCE_PROBE_EXAMPLE);
+  const hint = "Keep the other design-constraints.json fields. Use metric.equals and until.condition.value. " +
+    "Choose either holdMs or until for each step. Minimal experienceProbe: " + example;
+  return capSchemaHint(pathStr ? `${hint} (path: ${pathStr})` : hint);
 }
 
 /**
@@ -287,7 +253,8 @@ export function formatGenerate3dModelSchemaHint(options?: {
     notes.push("stylePreset is only for process_3d_actor");
   }
   notes.push(`optional assetProfile: ${CREATOR_GLB_RUNTIME_PROFILES.join("|")} (e.g. "articulated-vehicle")`);
-  const pathNote = options?.fieldPath ? ` (path: ${options.fieldPath})` : "";
+  const issuePath = normalizeIssuePath(options?.fieldPath);
+  const pathNote = issuePath ? ` (path: ${issuePath})` : "";
   const toolLabel = surface === "unified" ? 'pressmake_asset (action: "generate_3d_model")' : "pressmake_generate_3d_model";
   return capSchemaHint(
     `${toolLabel}${pathNote}: ${notes.join("; ")}. Minimal valid call: ${JSON.stringify(payload)}`,
@@ -323,7 +290,8 @@ export function formatAudioOrMediaEnumHint(options: {
   readonly fieldPath?: string;
 }): string {
   const surface: CreatorToolSurface = options.surface ?? "unified";
-  const pathNote = options.fieldPath ? ` (path: ${options.fieldPath})` : "";
+  const issuePath = normalizeIssuePath(options.fieldPath);
+  const pathNote = issuePath ? ` (path: ${issuePath})` : "";
   if (options.operation === "audio.procedural") {
     const payload =
       surface === "unified"
