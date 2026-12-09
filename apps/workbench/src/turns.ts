@@ -2887,7 +2887,7 @@ export function createTurnController(context: TurnControllerContext) {
         if (oldest) fencedTurnTokens.delete(oldest);
       }
     }
-    context.liveGrowth?.fenceTurn(clean);
+    context.liveGrowth?.fenceTurn?.(clean);
   }
 
   function registerPendingHandoffCancel(fn: (() => boolean) | null): void {
@@ -3452,7 +3452,7 @@ export function createTurnController(context: TurnControllerContext) {
       if (!snap) return;
       const token = turnState.activeTurnToken;
       if (token) {
-        context.liveGrowth?.fenceTurn(token);
+        context.liveGrowth?.fenceTurn?.(token);
         if (agentTurnBeforeSubmitToken === token) return;
         pendingCancelTokens.add(token);
       }

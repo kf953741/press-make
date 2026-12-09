@@ -231,7 +231,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function getSurface(): WorkbenchSurface {
     if (shell.getSurface) return shell.getSurface();
-    return dom.welcomeOverlay.classList.contains("hidden") ? "workspace" : "home";
+    return dom.welcomeOverlay?.classList?.contains("hidden") ? "workspace" : "home";
   }
 
   function currentLocale(): "zh-CN" | "en-US" {
@@ -382,13 +382,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (!message) {
       elNode.hidden = true;
       elNode.textContent = "";
-      elNode.classList.remove("is-error", "is-saved");
+      elNode.classList?.remove("is-error", "is-saved");
       return;
     }
     elNode.hidden = false;
     elNode.textContent = message;
-    elNode.classList.toggle("is-error", tone === "error");
-    elNode.classList.toggle("is-saved", tone === "saved");
+    elNode.classList?.toggle("is-error", tone === "error");
+    elNode.classList?.toggle("is-saved", tone === "saved");
     if (autoClearMs && autoClearMs > 0) {
       titlebarFeedbackTimer = setTimeout(() => {
         titlebarFeedbackTimer = null;
@@ -933,7 +933,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         shell.enterWorkspace({ tab: shellState.activeTab, preserveWelcomePrep: Boolean(opts?.preserveWelcomePrep) });
       }
     } else {
-      dom.welcomeOverlay.classList.add("hidden");
+      dom.welcomeOverlay?.classList?.add("hidden");
     }
   }
 
@@ -977,7 +977,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function renderRail(opts?: { notifyOrdinaryRefresh?: boolean }): void {
     homeRecents.render(opts);
-    if (dom.projectsHubModal.classList.contains("open")) {
+    if (dom.projectsHubModal?.classList?.contains("open")) {
       renderProjectsHubGrid();
     }
   }
@@ -2508,7 +2508,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (shell.showHome) {
       if (getSurface() === "workspace") shell.showHome();
     } else {
-      dom.welcomeOverlay.classList.remove("hidden");
+      dom.welcomeOverlay?.classList?.remove("hidden");
     }
     welcomeOriginal.refreshRecoveryView();
     renderStoragePopoverSection();
@@ -3035,7 +3035,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const aiFingerprintNow = getCurrentAiFingerprint();
       const aiStillValid =
         aiNowReady &&
-        !dom.aiSettingsModal?.classList.contains("open") &&
+        !dom.aiSettingsModal?.classList?.contains("open") &&
         // A failed settings write leaves the previously saved settings object intact.
         pendingAiSettingsBeforeDispatch !== settingsState.aiSettings &&
         aiFingerprintNow === original.initialAiFingerprint;
@@ -3127,7 +3127,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             !latest.busyByOtherProcess &&
             !shell.isSyncPendingSnapshot(latest) &&
             !projectState.projectSwitching &&
-            !dom.aiSettingsModal?.classList.contains("open") &&
+            !dom.aiSettingsModal?.classList?.contains("open") &&
             context.settings.isAiReady() &&
             dom.composerInput.value === original.rawPrompt &&
             !context.turns.isReadingDraftAttachments?.(snap.projectSessionId) &&
@@ -3221,7 +3221,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             latest.pointers.casVersion === snap.pointers.casVersion && !latest.activeTurn &&
             !latest.needsRepair && !latest.busyByOtherProcess && !shell.isSyncPendingSnapshot(latest) &&
             welcomeOriginal.getEpoch() === firstTurnEpoch && !projectState.projectSwitching &&
-            !dom.aiSettingsModal?.classList.contains("open") && original.isAiConnectionCurrent() &&
+            !dom.aiSettingsModal?.classList?.contains("open") && original.isAiConnectionCurrent() &&
             context.settings.isAiReady() && dom.composerInput.value === initialPrompt &&
             !context.turns.isReadingDraftAttachments?.(snap.projectSessionId) &&
             attachments.length === (initialAttachments?.length ?? 0) &&
@@ -3728,9 +3728,9 @@ ${reason}`, 5400);
       }
       const welcomeIsActive = () =>
         getSurface() === "home" &&
-        !dom.projectsHubModal.classList.contains("open") &&
-        !dom.newProjectModal.classList.contains("open") &&
-        !dom.aiSettingsModal?.classList.contains("open");
+        !dom.projectsHubModal?.classList?.contains("open") &&
+        !dom.newProjectModal?.classList?.contains("open") &&
+        !dom.aiSettingsModal?.classList?.contains("open");
       if (!welcomeIsActive()) return;
       const observedInput = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
       const rawIdea = opts?.instantDraft?.rawPrompt ?? opts?.draft?.rawPrompt ?? observedInput;
@@ -4513,7 +4513,7 @@ ${reason}`, 5400);
         context.preview.setStageMoreOpen(false);
         if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
         shell.setActiveTab("game");
-        dom.welcomeOverlay.classList.remove("hidden");
+        dom.welcomeOverlay?.classList?.remove("hidden");
         suspendWorkspaceStageMount();
         enterHomeSurface();
       }
@@ -4720,7 +4720,7 @@ ${reason}`, 5400);
   }
 
   function enterHomeSurface(): void {
-    dom.welcomeOverlay.scrollTop = 0;
+    if (dom.welcomeOverlay) dom.welcomeOverlay.scrollTop = 0;
     renderWelcomeRemixGalleryView();
     welcomeOriginal.refreshRecoveryView();
     syncWelcomeHeroIdeaPlaceholder();
