@@ -1,6 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRestrictedWorkspaceOps } from "@pressmake/core";
+import {
+  AUDIO_PRESETS,
+  GLB_RUNTIME_PROFILES,
+  MediaOperationKindSchema,
+  buildGenerate3dModelToolCallPayload,
+} from "@pressmake/protocol";
 import {
   DEFAULT_OPERATION_REGISTRY,
+  HostMcpBridge,
   LEGACY_SURFACE_RETIREMENT_POLICY,
   LEGACY_TO_UNIFIED_TOOL_MAP,
   OperationRegistry,
@@ -11,6 +22,7 @@ import {
   inspectToolSurfaceResolution,
   isQuarantinedLegacyToolName,
   resolveQuarantinedLegacyAlias,
+  validateHostMcpToolArguments,
   type UnifiedHostToolContext,
 } from "./index.js";
 
@@ -272,5 +284,266 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
     expect(spec?.unifiedActionDoc).toContain("omit `viewports`");
     const viewportsProp = (spec?.inputSchema?.properties as Record<string, { items?: { enum?: string[] } }> | undefined)?.viewports;
     expect(viewportsProp?.items?.enum).toEqual(["desktop", "mobile", "mobile-landscape"]);
+  });
+
+  describe("Lane E: field-scoped minimal schema examples on validation failures (zero relaxation, zero user-data echo)", () => {
+    const tempDirs: string[] = [];
+
+    afterEach(async () => {
+      while (tempDirs.length > 0) {
+        await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+
+    it("rejects stylePreset on generate_3d_model across unified and legacy surfaces, preserves topology, and emits schema-valid examples without echoing user values", () => {
+      const availability = {
+        mode: "execute" as const,
+        engineId: "three-3d",
+        callbacks: {
+          generateModel3d: async () => ({}),
+          resumeMediaOperation: async () => ({}),
+          generateSfx: async () => ({}),
+          generateMusic: async () => ({}),
+        },
+      };
+      const unifiedSpecs = DEFAULT_OPERATION_REGISTRY.buildUnifiedToolSpecs(availability);
+      const legacySpecs = DEFAULT_OPERATION_REGISTRY.buildLegacyToolSpecs(availability);
+      const unifiedAssetSpec = unifiedSpecs.find((s) => s.name === "pressmake_asset")!;
+      const legacyGen3dSpec = legacySpecs.find((s) => s.name === "pressmake_generate_3d_model")!;
+      const unifiedAudioSpec = unifiedSpecs.find((s) => s.name === "pressmake_audio")!;
+      const legacyAudioSpec = legacySpecs.find((s) => s.name === "pressmake_generate_audio")!;
+
+      const secretPrompt = "TOP_SECRET_USER_PROMPT_VALUE_98765";
+      const secretStyle = "TOP_SECRET_STYLE_VALUE_43210";
+
+      // 1. Unified generate_3d_model with stylePreset -> rejected, explains stylePreset belongs to process_3d_actor, includes unified minimal valid call
+      const unifiedErr = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "generate_3d_model",
+        prompt: secretPrompt,
+        outputPath: "art-source/car.glb",
+        waitSeconds: 0,
+        stylePreset: secretStyle,
+      });
+      expect(unifiedErr).not.toBeNull();
+      expect(unifiedErr).toContain("/stylePreset");
+      expect(unifiedErr).toContain("process_3d_actor");
+      expect(unifiedErr).toContain("articulated-vehicle");
+      expect(unifiedErr).toContain('"action":"generate_3d_model"');
+      expect(unifiedErr).toContain('"waitSeconds":0');
+      expect(unifiedErr).not.toContain(secretPrompt);
+      expect(unifiedErr).not.toContain(secretStyle);
+
+      // The minimal valid unified payload itself passes strict validation
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(
+          unifiedAssetSpec,
+          "execute",
+          buildGenerate3dModelToolCallPayload("unified"),
+        ),
+      ).toBeNull();
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(
+          unifiedAssetSpec,
+          "execute",
+          buildGenerate3dModelToolCallPayload("unified", { articulatedVehicle: true }),
+        ),
+      ).toBeNull();
+
+      // 2. Legacy pressmake_generate_3d_model with stylePreset -> rejected with legacy topology (no outer action key)
+      const legacyErr = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(legacyGen3dSpec, "execute", {
+        prompt: secretPrompt,
+        outputPath: "art-source/car.glb",
+        waitSeconds: 0,
+        stylePreset: secretStyle,
+      });
+      expect(legacyErr).not.toBeNull();
+      expect(legacyErr).toContain("/stylePreset");
+      expect(legacyErr).toContain("process_3d_actor");
+      expect(legacyErr).not.toContain('"action":"generate_3d_model"');
+      expect(legacyErr).toContain('"outputPath":"art-source/player-car.glb"');
+      expect(legacyErr).not.toContain(secretPrompt);
+      expect(legacyErr).not.toContain(secretStyle);
+
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(
+          legacyGen3dSpec,
+          "execute",
+          buildGenerate3dModelToolCallPayload("legacy"),
+        ),
+      ).toBeNull();
+
+      // 3. Invalid assetProfile enum -> reports allowed GLB_RUNTIME_PROFILES without echoing user value
+      const badProfileErr = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "generate_3d_model",
+        prompt: secretPrompt,
+        outputPath: "art-source/car.glb",
+        assetProfile: "SECRET_BAD_PROFILE",
+      });
+      expect(badProfileErr).not.toBeNull();
+      expect(badProfileErr).toContain("/assetProfile");
+      for (const profile of GLB_RUNTIME_PROFILES) {
+        expect(badProfileErr).toContain(profile);
+      }
+      expect(badProfileErr).not.toContain("SECRET_BAD_PROFILE");
+      expect(badProfileErr).not.toContain(secretPrompt);
+
+      // 4. Audio preset & unknown key rejections on pressmake_audio (unknown fields must NOT be swallowed)
+      const badAudioPresetErr = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAudioSpec, "execute", {
+        action: "procedural",
+        preset: "SECRET_FAKE_PRESET",
+        outputPath: "assets/audio/boost.wav",
+      });
+      expect(badAudioPresetErr).not.toBeNull();
+      expect(badAudioPresetErr).toContain("Unknown audio preset");
+      expect(badAudioPresetErr).toContain("/preset");
+      for (const preset of AUDIO_PRESETS) {
+        expect(badAudioPresetErr).toContain(preset);
+      }
+      expect(badAudioPresetErr).not.toContain("SECRET_FAKE_PRESET");
+
+      const unknownAudioKeyErr = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAudioSpec, "execute", {
+        action: "sfx",
+        prompt: secretPrompt,
+        outputPath: "assets/audio/boost.mp3",
+        kind: "sfx",
+      });
+      expect(unknownAudioKeyErr).not.toBeNull();
+      expect(unknownAudioKeyErr).toContain("Unsupported parameter(s)");
+      expect(unknownAudioKeyErr).toContain("/kind");
+      expect(unknownAudioKeyErr).toContain('kind:"audio"');
+      expect(unknownAudioKeyErr).not.toContain(secretPrompt);
+
+      // Legacy audio missing required outputPath includes legacy example without action
+      const legacyAudioMissing = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(legacyAudioSpec, "execute", {
+        preset: "powerup",
+      });
+      expect(legacyAudioMissing).not.toBeNull();
+      expect(legacyAudioMissing).toContain("/outputPath");
+      expect(legacyAudioMissing).not.toContain('"action":"procedural"');
+
+      // 5. resume_media invalid kind lists real MediaOperationKindSchema options without echoing user value
+      const badResumeKind = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "resume_media",
+        operationId: "op_secret_123",
+        kind: "SECRET_BAD_KIND",
+        outputPath: "art-source/car.glb",
+      });
+      expect(badResumeKind).not.toBeNull();
+      expect(badResumeKind).toContain("/kind");
+      for (const kind of MediaOperationKindSchema.options) {
+        expect(badResumeKind).toContain(kind);
+      }
+      expect(badResumeKind).not.toContain("SECRET_BAD_KIND");
+      expect(badResumeKind).not.toContain("op_secret_123");
+
+      // 6. validateHostMcpToolArguments delegates through the exact same strict transport boundary
+      expect(
+        validateHostMcpToolArguments(unifiedAssetSpec, {
+          action: "generate_3d_model",
+          prompt: secretPrompt,
+          outputPath: "art-source/car.glb",
+          stylePreset: secretStyle,
+        }, "execute"),
+      ).toBe(unifiedErr);
+    });
+
+    it("returns field-scoped minimal schema examples over real HostMcpBridge HTTP tools/call on both unified and legacy surfaces", async () => {
+      const ws = await mkdtemp(path.join(os.tmpdir(), "pm-mcp-schema-hints-"));
+      tempDirs.push(ws);
+      const ops = createRestrictedWorkspaceOps(ws);
+      const callbacks = {
+        generateModel3d: vi.fn(async () => ({
+          outcome: "pending" as const,
+          operationId: "op-3d",
+          provider: "test",
+          model: "m3d",
+        })),
+        generateSfx: vi.fn(async () => ({
+          outcome: "pending" as const,
+          operationId: "op-sfx",
+          provider: "test",
+          model: "sfx",
+        })),
+      };
+
+      const unifiedBridge = await HostMcpBridge.start({
+        workspaceDir: ws,
+        ops,
+        mode: "execute",
+        engineId: "three-3d",
+        toolSurface: "unified",
+        callbacks,
+        writeConfigFile: false,
+      });
+      const legacyBridge = await HostMcpBridge.start({
+        workspaceDir: ws,
+        ops,
+        mode: "execute",
+        engineId: "three-3d",
+        toolSurface: "legacy",
+        callbacks,
+        writeConfigFile: false,
+      });
+
+      const callMcp = async (bridge: HostMcpBridge, name: string, args: Record<string, unknown>) => {
+        const res = await fetch(bridge.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bridge.authToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        return (await res.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+      };
+
+      try {
+        const secretPrompt = "SENSITIVE_MCP_PROMPT_XYZ";
+        const uRes = await callMcp(unifiedBridge, "pressmake_asset", {
+          action: "generate_3d_model",
+          prompt: secretPrompt,
+          outputPath: "art-source/car.glb",
+          stylePreset: "pbr",
+        });
+        expect(uRes.result.isError).toBe(true);
+        const uText = uRes.result.content[0]?.text ?? "";
+        expect(uText).toContain("/stylePreset");
+        expect(uText).toContain("process_3d_actor");
+        expect(uText).toContain('"action":"generate_3d_model"');
+        expect(uText).not.toContain(secretPrompt);
+        expect(uText).not.toContain(unifiedBridge.authToken);
+
+        const lRes = await callMcp(legacyBridge, "pressmake_generate_3d_model", {
+          prompt: secretPrompt,
+          outputPath: "art-source/car.glb",
+          stylePreset: "pbr",
+        });
+        expect(lRes.result.isError).toBe(true);
+        const lText = lRes.result.content[0]?.text ?? "";
+        expect(lText).toContain("/stylePreset");
+        expect(lText).toContain("process_3d_actor");
+        expect(lText).not.toContain('"action":"generate_3d_model"');
+        expect(lText).not.toContain(secretPrompt);
+
+        // Neither invalid call ever reached the external media callback
+        expect(callbacks.generateModel3d).not.toHaveBeenCalled();
+
+        // Unsupported action does NOT echo raw user action data
+        const badAction = await callMcp(unifiedBridge, "pressmake_asset", {
+          action: "SECRET_UNSUPPORTED_ACTION",
+        });
+        expect(badAction.result.isError).toBe(true);
+        expect(badAction.result.content[0]?.text).toContain("not permitted");
+        expect(badAction.result.content[0]?.text).not.toContain("SECRET_UNSUPPORTED_ACTION");
+      } finally {
+        await unifiedBridge.close();
+        await legacyBridge.close();
+      }
+    });
   });
 });

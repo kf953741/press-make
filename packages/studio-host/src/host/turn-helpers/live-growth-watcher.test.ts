@@ -12,6 +12,7 @@ import {
   type PlaytestExecutor,
 } from "@pressmake/core";
 import {
+  CREATOR_EXPERIENCE_PROBE_EXAMPLE,
   LiveGrowthEventSchema,
   PlaytestEvidenceSchema,
   type CodingRunRequest,
@@ -21,7 +22,20 @@ import {
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { MAX_IN_TURN_CANDIDATES, StudioHost, type SequencedStudioEvent } from "../../host.js";
-import { classifyLiveGrowthChange, LiveGrowthWatcher } from "./live-growth-watcher.js";
+import {
+  classifyLiveGrowthChange,
+  classifyLiveGrowthTool,
+  computeEntrySemanticDigest,
+  computeWallClockPercentiles,
+  extractDirtyRelativePath,
+  LiveGrowthWatcher,
+  type FirstPlayableTimelineSnapshot,
+} from "./live-growth-watcher.js";
+import {
+  clearFirstPlayableTimelineHistoryForTest,
+  getFirstPlayableTimelineByTurnToken,
+  registerPrepareOriginalClockSample,
+} from "./agent-turn.js";
 import { LiveGrowthMedia } from "./live-growth-media.js";
 import { buildCandidateInspectionOp } from "./candidate-build.js";
 
@@ -72,6 +86,7 @@ function makePassingPlaytestExecutor(): PlaytestExecutor {
         seed: params.seed,
         startSceneId: params.startSceneId,
         gameplayMode: params.profile.gameplayMode ?? "action",
+        ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
         hookDetected: true,
         smokePromotionAuthorized: false,
         verificationLevel: "gameplay_verified",
@@ -87,7 +102,10 @@ function makePassingPlaytestExecutor(): PlaytestExecutor {
           viewportHeight: vp.height,
         })),
         assertions: params.profile.viewports.flatMap((vp) =>
-          params.profile.mandatoryAssertions.map((id) => ({
+          [
+            ...params.profile.mandatoryAssertions,
+            ...(params.profile.experienceProbe ? ["representative_action_replayed"] : []),
+          ].map((id) => ({
             id,
             viewportId: vp.id,
             name: id,
@@ -135,6 +153,7 @@ async function waitForCondition<T>(
 }
 
 afterEach(async () => {
+  clearFirstPlayableTimelineHistoryForTest();
   while (hosts.length > 0) {
     await hosts.pop()!.closeProject().catch(() => {});
   }
@@ -1155,5 +1174,500 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     });
     expect(emitted).toHaveLength(1);
     await watcher.stop();
+  });
+
+  it("classifies ACP/Pi/Codex/Claude/unified/legacy tools, extracts dirty paths safely, and detects semantic src/main.ts changes", () => {
+    // Coordinated code writes across adapters
+    for (const tool of [
+      "write",
+      "edit",
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "write_file",
+      "edit_file",
+      "write_to_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "fileChange",
+      "apply_patch",
+      "pressmake_tuning",
+      "pressmake_update_tuning_config",
+    ]) {
+      expect(classifyLiveGrowthTool(tool, "src/main.ts"), tool).toBe("code_write");
+    }
+
+    // Async remote media calls must not block coordinated first-entry code builds
+    expect(classifyLiveGrowthTool("pressmake_asset", "generate_3d_model · art-source/player-car.glb")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_asset", "generate_image · assets/bg.png")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_asset", "resume_media · art-source/player-car.glb")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_audio", "sfx · assets/audio/boost.mp3")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_audio", "music · assets/audio/bgm.mp3")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_generate_3d_model")).toBe("async_media");
+    expect(classifyLiveGrowthTool("pressmake_resume_media_operation")).toBe("async_media");
+
+    // Read-only asset inspections do not disrupt probes
+    expect(classifyLiveGrowthTool("pressmake_asset", "library_search · car")).toBe("other");
+    expect(classifyLiveGrowthTool("pressmake_asset", "inspect_glb · assets/models/car.glb")).toBe("other");
+
+    // Uncoordinated shell commands remain strictly blocked
+    for (const tool of ["bash", "shell", "exec_command", "commandExecution"]) {
+      expect(classifyLiveGrowthTool(tool), tool).toBe("uncoordinated");
+    }
+
+    // Dirty path normalization
+    const ws = path.join(os.tmpdir(), "pm-dirty-ws");
+    expect(extractDirtyRelativePath("src/main.ts", ws)).toBe("src/main.ts");
+    expect(extractDirtyRelativePath("./src\\main.ts", ws)).toBe("src/main.ts");
+    expect(extractDirtyRelativePath(`write_file · ${path.join(ws, "src", "main.ts")}`, ws)).toBe("src/main.ts");
+    expect(extractDirtyRelativePath("../escape.ts", ws)).toBeNull();
+    expect(extractDirtyRelativePath("/etc/passwd", ws)).toBeNull();
+
+    // Semantic digest ignores comments & formatting while preserving string literals and real code diffs
+    const base = 'const url = "https://example.com/a//b";\nexport const speed = 10;\n';
+    const commentAndSpaces = '  // header comment\n  const   url = "https://example.com/a//b"; /* inline */\n\texport const speed = 10;\n';
+    const semanticEdit = 'const url = "https://example.com/a//b";\nexport const speed = 12;\n';
+    expect(computeEntrySemanticDigest(base)).toBe(computeEntrySemanticDigest(commentAndSpaces));
+    expect(computeEntrySemanticDigest(base)).not.toBe(computeEntrySemanticDigest(semanticEdit));
+
+    expect(computeWallClockPercentiles([120, 40, 200, 80, 160])).toEqual({
+      count: 5,
+      p50Ms: 120,
+      p95Ms: 200,
+      maxMs: 200,
+    });
+  });
+
+  it("prioritizes first src/main.ts semantic build while slow 3D media is in flight, ignores blank off-screen modules, restores debounce, and records dual clocks", async () => {
+    const projectDir = await makeTempDir("pm-lg-first-entry-");
+    const turnToken = "live-growth-first-entry-turn";
+    const events: SequencedStudioEvent[] = [];
+    const liveEvents = (): LiveGrowthEvent[] =>
+      events
+        .map((e) => e.event)
+        .filter(
+          (ev): ev is LiveGrowthEvent =>
+            ev.type === "live_preview_building" ||
+            ev.type === "live_preview_updated" ||
+            ev.type === "live_growth_bubble",
+        );
+
+    let releaseTurn!: () => void;
+    const waitTurn = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    let readyResolve!: () => void;
+    const readyPromise = new Promise<void>((r) => {
+      readyResolve = r;
+    });
+    let sessionWorkspaceDir = "";
+    let emitRuntimeEvent: ((ev: RuntimeEvent) => void) | undefined;
+    let attemptId = "";
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: () => ({
+        adapterKind: "mock",
+        async run(req: CodingRunRequest, onEvent?: (ev: RuntimeEvent) => void) {
+          sessionWorkspaceDir = req.workspaceDir;
+          emitRuntimeEvent = onEvent;
+          attemptId = req.attemptId;
+          readyResolve();
+          await waitTurn;
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "First playable landed.",
+            inputTokens: 100,
+            outputTokens: 50,
+            costUsd: 0,
+            provider: "mock",
+            modelId: "mock-lg",
+            snapshot: makeMockSnapshot(),
+          };
+        },
+        async cancel() {
+          releaseTurn();
+        },
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return makeMockSnapshot();
+        },
+        async restore() {},
+      }),
+    });
+    hosts.push(host);
+
+    const submittedAtMs = Date.now() - 1_250;
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "F1 First Playable",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      autoBootstrapV1: false,
+    });
+    registerPrepareOriginalClockSample(created.project.projectId, {
+      submittedAtMs,
+      startedAtMs: submittedAtMs + 50,
+      finishedAtMs: submittedAtMs + 1_150,
+      durationMs: 1_100,
+    });
+
+    const snap = await host.getProjectState();
+    host.subscribe((ev) => events.push(ev));
+
+    const turnPromise = host.submitAgentTurn({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedRevision: 0,
+      expectedCasVersion: snap.pointers.casVersion,
+      prompt: "Make a 3D F1 racing game",
+      maxAiRepairRounds: 0,
+      turnToken,
+    });
+    await readyPromise;
+
+    // 1. Kick off a long-running async 3D media tool call that stays pending (>120s simulation)
+    emitRuntimeEvent?.({
+      type: "tool_started",
+      attemptId,
+      callId: "slow-3d-media-1",
+      toolName: "pressmake_asset",
+      target: "generate_3d_model · art-source/player-car.glb",
+      timestamp: new Date().toISOString(),
+    });
+
+    // 2. Writing ONLY off-screen helper modules before touching src/main.ts must NOT emit blank placeholder preview!
+    await writeFile(path.join(sessionWorkspaceDir, "src", "track-data.ts"), "export const LAP_LENGTH = 800;\n", "utf8");
+    emitRuntimeEvent?.({
+      type: "tool_started",
+      attemptId,
+      callId: "write-offscreen-1",
+      toolName: "edit",
+      target: "src/track-data.ts",
+      timestamp: new Date().toISOString(),
+    });
+    emitRuntimeEvent?.({
+      type: "tool_finished",
+      attemptId,
+      callId: "write-offscreen-1",
+      toolName: "edit",
+      ok: true,
+      durationMs: 8,
+      timestamp: new Date().toISOString(),
+    });
+
+    // 3. Comment-only edit to src/main.ts must also NOT trigger a premature compile on untouched blank skeleton!
+    const mainPath = path.join(sessionWorkspaceDir, "src", "main.ts");
+    const origMain = await readFile(mainPath, "utf8");
+    await writeFile(mainPath, `// planning comment only\n${origMain}`, "utf8");
+    emitRuntimeEvent?.({
+      type: "tool_started",
+      attemptId,
+      callId: "write-comment-only",
+      toolName: "edit_file",
+      target: "src/main.ts",
+      timestamp: new Date().toISOString(),
+    });
+    emitRuntimeEvent?.({
+      type: "tool_finished",
+      attemptId,
+      callId: "write-comment-only",
+      toolName: "edit_file",
+      ok: true,
+      durationMs: 5,
+      timestamp: new Date().toISOString(),
+    });
+    await new Promise((r) => setTimeout(r, 650));
+    expect(liveEvents().filter((e) => e.type === "live_preview_updated")).toHaveLength(0);
+
+    // 4. Write a real asset alongside the first semantic src/main.ts edit while slow 3D media is STILL in flight
+    await mkdir(path.join(sessionWorkspaceDir, "assets", "sprites"), { recursive: true });
+    const png = encodePngRgba({ width: 4, height: 4, rgba: new Uint8Array(4 * 4 * 4).fill(180) });
+    await writeFile(path.join(sessionWorkspaceDir, "assets", "sprites", "hud.png"), png);
+    await writeFile(mainPath, `${origMain}\nexport const __f1VerticalSlice = "playable-v1";\n`, "utf8");
+    emitRuntimeEvent?.({
+      type: "tool_started",
+      attemptId,
+      callId: "write-main-first",
+      toolName: "write_file",
+      target: "src/main.ts",
+      timestamp: new Date().toISOString(),
+    });
+    emitRuntimeEvent?.({
+      type: "tool_finished",
+      attemptId,
+      callId: "write-main-first",
+      toolName: "write_file",
+      ok: true,
+      durationMs: 14,
+      timestamp: new Date().toISOString(),
+    });
+
+    const firstUpdated = await waitForCondition(
+      () =>
+        liveEvents().find(
+          (ev): ev is Extract<LiveGrowthEvent, { type: "live_preview_updated" }> =>
+            ev.type === "live_preview_updated" && ev.milestoneIndex === 1,
+        ),
+      15_000,
+      "first-entry live_preview_updated",
+    );
+    expect(firstUpdated.changedFiles).toContain("src/main.ts");
+
+    // Mount the first-playable draft preview while slow 3D media is STILL in flight
+    const draft1 = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 0,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+      candidateId: firstUpdated.candidateId,
+    });
+    expect(draft1.superseded).toBeUndefined();
+    if (draft1.superseded) throw new Error("Expected first playable draft preview");
+    expect((await fetch(`${draft1.baseUrl}/`)).status).toBe(200);
+
+    // Verify the build event fired BEFORE the asset bubble (compile prioritized over asset scan)
+    const firstUpdatedIdx = events.findIndex((e) => e.event.type === "live_preview_updated");
+    await waitForCondition(
+      () => liveEvents().find((ev) => ev.type === "live_growth_bubble"),
+      5_000,
+      "post-build asset bubble",
+    );
+    const firstBubbleIdx = events.findIndex((e) => e.event.type === "live_growth_bubble");
+    expect(firstUpdatedIdx).toBeGreaterThanOrEqual(0);
+    expect(firstBubbleIdx).toBeGreaterThan(firstUpdatedIdx);
+
+    // Verify dual-clock timeline recorded both prepare-original and agent-accepted clocks independently
+    const timeline = getFirstPlayableTimelineByTurnToken(turnToken);
+    expect(timeline).toBeDefined();
+    expect(timeline!.prepareOriginalClock).toMatchObject({
+      submittedAtMs,
+      durationMs: 1_100,
+    });
+    expect(timeline!.prepareOriginalClock!.totalSinceSubmitToCandidateReadyMs).toBeGreaterThanOrEqual(1_100);
+    expect(timeline!.usedFirstEntryFastPath).toBe(true);
+    expect(timeline!.firstCoordinatedEntryWriteOffsetMs).not.toBeNull();
+    expect(timeline!.firstCompileStartOffsetMs).not.toBeNull();
+    expect(timeline!.firstCompileFinishOffsetMs).not.toBeNull();
+    expect(timeline!.candidateReadyOffsetMs).not.toBeNull();
+    expect(timeline!.candidateReadyOffsetMs!).toBeLessThan(60_000);
+    expect(timeline!.firstCompileOk).toBe(true);
+    expect(timeline!.firstPlayableSloMet).toBe(true);
+    expect(timeline!.missStage).toBe("none");
+    expect(timeline!.totalCompilesStarted).toBe(1);
+    expect(timeline!.candidateId).toBe(firstUpdated.candidateId);
+
+    // 5. After first preview, rapid multi-module burst MUST coalesce via restored debounce (no parallel compile storm!)
+    for (let i = 1; i <= 4; i++) {
+      const modRel = `src/mod-${i}.ts`;
+      await writeFile(path.join(sessionWorkspaceDir, modRel), `export const m${i} = ${i};\n`, "utf8");
+      emitRuntimeEvent?.({
+        type: "tool_started",
+        attemptId,
+        callId: `burst-${i}`,
+        toolName: "write_file",
+        target: modRel,
+        timestamp: new Date().toISOString(),
+      });
+      emitRuntimeEvent?.({
+        type: "tool_finished",
+        attemptId,
+        callId: `burst-${i}`,
+        toolName: "write_file",
+        ok: true,
+        durationMs: 4,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    await writeFile(
+      mainPath,
+      `import { m4 } from "./mod-4";\n${origMain}\nexport const __f1VerticalSlice = "playable-v2-" + m4;\n`,
+      "utf8",
+    );
+    emitRuntimeEvent?.({
+      type: "tool_started",
+      attemptId,
+      callId: "burst-main",
+      toolName: "edit_file",
+      target: "src/main.ts",
+      timestamp: new Date().toISOString(),
+    });
+    emitRuntimeEvent?.({
+      type: "tool_finished",
+      attemptId,
+      callId: "burst-main",
+      toolName: "edit_file",
+      ok: true,
+      durationMs: 5,
+      timestamp: new Date().toISOString(),
+    });
+
+    await waitForCondition(
+      () =>
+        liveEvents().find(
+          (ev): ev is Extract<LiveGrowthEvent, { type: "live_preview_updated" }> =>
+            ev.type === "live_preview_updated" && ev.milestoneIndex === 2,
+        ),
+      15_000,
+      "debounced milestone 2",
+    );
+    const afterBurst = getFirstPlayableTimelineByTurnToken(turnToken)!;
+    // Only 2 total compiles (1 first-entry + 1 coalesced burst), NEVER 5!
+    expect(afterBurst.totalCompilesStarted).toBe(2);
+
+    // Write valid experienceProbe from Lane E schema examples before turn settles
+    const constraintsPath = path.join(sessionWorkspaceDir, "design-constraints.json");
+    const constraints = JSON.parse(await readFile(constraintsPath, "utf8")) as Record<string, unknown>;
+    await writeFile(
+      constraintsPath,
+      JSON.stringify({ ...constraints, experienceProbe: CREATOR_EXPERIENCE_PROBE_EXAMPLE }, null, 2),
+      "utf8",
+    );
+
+    // Mid-turn live-growth previews never weaken formal commit playtest/visual-craft gates
+    releaseTurn();
+    const res = await turnPromise;
+    expect(res.committed).toBe(false);
+    expect(res.errorMessage).toContain("Playtest gate rejected candidate");
+  }, 45_000);
+
+  it("supports notifyCoordinatedWrite fallback, prioritizes formal verification, blocks uncoordinated shell writes, and prevents late frames after cancel", async () => {
+    const workDir = await makeTempDir("pm-lg-coord-cancel-");
+    await mkdir(path.join(workDir, "src"), { recursive: true });
+    await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 0;\n", "utf8");
+
+    const store = new LocalCasStore(path.join(workDir, ".cas-test"));
+    let resolveCompile!: () => void;
+    let compileCount = 0;
+    const emitted: Array<SequencedStudioEvent["event"]> = [];
+    const timelines: FirstPlayableTimelineSnapshot[] = [];
+
+    const fakeCtx = {
+      project: { projectId: "proj-coord", engineId: "three-3d", skeletonId: "blank" },
+      engine: { id: "three-3d" },
+      store,
+      ledger: { getProjectPolicy: () => null },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["ctx"];
+
+    const fakeHost = {
+      compilationCache: {
+        validateAndBuildWithReceipt: async (_engine: unknown, _workCopy: string, _outDir: string, opts?: { signal?: AbortSignal }) => {
+          compileCount += 1;
+          await new Promise<void>((resolve, reject) => {
+            resolveCompile = resolve;
+            opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          });
+          return {
+            validation: { ok: true, issues: [] },
+            artifact: {
+              artifactDigestHex: sha256Hex(`art-${compileCount}`),
+              artifactDigestLabel: "a".repeat(52),
+              outDir: _outDir,
+              durationMs: 5,
+              warnings: [],
+              manifest: { schemaVersion: 1, engineId: "three-3d", entry: "index.html", servingProfile: "standard-static", files: [], totalBytes: 10 },
+            },
+            receipt: { sourceRev: sha256Hex(`rev-${compileCount}`) },
+            cacheHit: false,
+            materializeDurationMs: 1,
+          };
+        },
+      },
+      emit: (event: SequencedStudioEvent["event"]) => {
+        emitted.push(event);
+        return {
+          seq: emitted.length,
+          projectId: "proj-coord",
+          projectSessionId: "sess-coord",
+          timestamp: new Date().toISOString(),
+          event,
+        };
+      },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["host"];
+
+    const watcher = new LiveGrowthWatcher({
+      host: fakeHost,
+      ctx: fakeCtx,
+      workspaceDir: workDir,
+      attemptId: "att-coord",
+      expectedRevision: 0,
+      turnToken: "tok-coord",
+      debounceMs: 40,
+      beginCandidate: () => () => "11111111-1111-4111-8111-111111111111",
+      onFirstPlayableTimelineUpdate: (snap) => timelines.push(snap),
+    });
+
+    await watcher.start();
+    try {
+      // 1. Formal verification priority holds background probes until released
+      const releaseVerify = watcher.prioritizeVerification();
+      await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 1;\n", "utf8");
+      watcher.notifyCoordinatedWrite(["src/main.ts"], "acp_snapshot");
+      await new Promise((r) => setTimeout(r, 80));
+      expect(compileCount).toBe(0);
+
+      // Releasing verification allows the queued coordinated write to compile
+      releaseVerify();
+      await waitForCondition(() => (compileCount === 1 ? true : undefined), 5_000, "compile after verify release");
+
+      // 2. Fence/cancel while compile is in flight -> late compile completion MUST NOT emit live_preview_updated
+      watcher.fence();
+      resolveCompile();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(emitted.some((e) => e.type === "live_preview_updated")).toBe(false);
+      const finalSnap = watcher.getFirstPlayableTimeline();
+      expect(finalSnap.fencedAtMs).not.toBeNull();
+      expect(finalSnap.lateFramesBlockedCount).toBeGreaterThanOrEqual(1);
+      expect(finalSnap.firstPlayableSloMet).toBe(false);
+      expect(finalSnap.missStage).toBe("cancelled_before_ready");
+      expect(timelines.length).toBeGreaterThan(0);
+    } finally {
+      await watcher.stop();
+    }
+
+    // 3. Uncoordinated shell write disables background auto-probe cleanly
+    const shellWatcher = new LiveGrowthWatcher({
+      host: fakeHost,
+      ctx: fakeCtx,
+      workspaceDir: workDir,
+      attemptId: "att-shell",
+      expectedRevision: 0,
+      debounceMs: 20,
+      beginCandidate: () => () => "22222222-2222-4222-8222-222222222222",
+    });
+    await shellWatcher.start();
+    try {
+      const beforeCompiles = compileCount;
+      await writeFile(path.join(workDir, "src", "main.ts"), "export const v = 2;\n", "utf8");
+      shellWatcher.handleRuntimeEvent({
+        type: "tool_started",
+        attemptId: "att-shell",
+        callId: "sh-1",
+        toolName: "bash",
+        timestamp: new Date().toISOString(),
+      });
+      shellWatcher.handleRuntimeEvent({
+        type: "tool_finished",
+        attemptId: "att-shell",
+        callId: "sh-1",
+        toolName: "bash",
+        ok: true,
+        durationMs: 10,
+        timestamp: new Date().toISOString(),
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(compileCount).toBe(beforeCompiles);
+      expect(shellWatcher.getFirstPlayableTimeline()).toMatchObject({
+        uncoordinatedWriteBlocked: true,
+        firstPlayableSloMet: false,
+        missStage: "uncoordinated_writes",
+      });
+    } finally {
+      await shellWatcher.stop();
+    }
   });
 });

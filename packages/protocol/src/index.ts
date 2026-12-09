@@ -20,3 +20,4 @@ export * from "./ui-skin.js";
 export * from "./ui-skin-rpc.js";
 export * from "./export-profiles.js";
 export * from "./local-playable-pilots.js";
+export * from "./creator-schema-examples.js";
