@@ -275,7 +275,7 @@ function resolveStdioRelayScriptPath(): { command: string; args: string[] } {
   return { command: process.execPath, args: [jsCandidate] };
 }
 
-function validateToolArgumentsAgainstSpec(
+export function validateHostMcpToolArguments(
   spec: CodexDynamicToolSpec,
   args: Record<string, unknown>,
   mode: "execute" | "plan",
@@ -756,14 +756,14 @@ export class HostMcpBridge {
         };
       }
       const args = asRecord(params.arguments) ?? {};
-      const validationError = validateToolArgumentsAgainstSpec(spec, args, this.options.mode);
+      const validationError = validateHostMcpToolArguments(spec, args, this.options.mode);
       if (validationError) {
         return {
           jsonrpc: "2.0",
           id,
           result: {
             isError: true,
-            content: [{ type: "text", text: validationError }],
+            content: [{ type: "text", text: this.redactToken(validationError) }],
           },
         };
       }
