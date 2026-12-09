@@ -1,6 +1,7 @@
 import {
   composeModel3dPromptForProfile,
   MAX_VOXA_PROMPT_CHARS,
+  MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MODEL3D_STANDARD_POLYCOUNT,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
@@ -23,6 +24,10 @@ export const DEFAULT_VOXA_MAX_WAIT_MS = 900_000;
 export const DEFAULT_VOXA_EXPORT_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const DEFAULT_VOXA_EXPORT_MAX_WAIT_MS = 600_000;
 export const VOXA_MAX_CONCURRENT_TASKS = 2;
+export const VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION = "vehicle-articulation-v1";
+export const MAX_VOXA_VEHICLE_PROMPT_CHARS = MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
+export const CANONICAL_ARTICULATED_VEHICLE_CLAUSE =
+  "Separate chassis body and four detached wheels (Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR) with clear gaps from wheel arches, each wheel centered on its local rotation pivot, front facing -Z and rear +Z, stationary brake calipers inside hubs.";
 
 export type Voxa3dTaskPhase = "queued" | "generating" | "exporting";
 
@@ -667,6 +672,80 @@ function mediaTypeToFileName(mediaType: string): string {
   return "reference.png";
 }
 
+export interface ComposeVoxaVehiclePromptResult {
+  readonly prompt: string;
+  readonly vehicleClauseApplied: boolean;
+  readonly vehiclePromptVersion?: string;
+  readonly truncatedBasePrompt: boolean;
+  readonly codeUnits: number;
+}
+
+function trimVehicleBaseAtBoundary(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  const slice = text.slice(0, end).trimEnd();
+  const lastSep = Math.max(
+    slice.lastIndexOf(" "),
+    slice.lastIndexOf(","),
+    slice.lastIndexOf("，"),
+    slice.lastIndexOf(";"),
+  );
+  if (lastSep >= Math.floor(end * 0.7)) {
+    return slice.slice(0, lastSep).replace(/[,;，；\s]+$/, "");
+  }
+  return slice.replace(/[,;，；\s]+$/, "");
+}
+
+/**
+ * Composes an articulated-vehicle prompt for Voxa3D while reserving the full structural clause
+ * (independent 4 wheels, chassis, local rotation pivots, front/rear orientation, stationary calipers)
+ * inside the strict 1,024 UTF-16 character budget.
+ */
+export function composeVoxaArticulatedVehiclePrompt(input: {
+  prompt: string;
+  maxChars?: number;
+}): ComposeVoxaVehiclePromptResult {
+  const maxChars = input.maxChars ?? MAX_VOXA_VEHICLE_PROMPT_CHARS;
+  const clause = CANONICAL_ARTICULATED_VEHICLE_CLAUSE;
+  if (!Number.isSafeInteger(maxChars) || maxChars < clause.length) {
+    throw new RangeError("Voxa vehicle prompt budget cannot contain the full articulated-vehicle clause");
+  }
+  const base = input.prompt
+    .replaceAll(clause, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const baseBudget = Math.max(0, maxChars - clause.length - 1);
+  let chosenBase = base;
+  let truncatedBasePrompt = false;
+  if (chosenBase.length > baseBudget) {
+    chosenBase = trimVehicleBaseAtBoundary(chosenBase, baseBudget);
+    truncatedBasePrompt = true;
+  }
+  const finalPrompt = chosenBase.length > 0 ? `${chosenBase} ${clause}` : clause;
+  return {
+    prompt: finalPrompt,
+    vehicleClauseApplied: true,
+    vehiclePromptVersion: VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION,
+    truncatedBasePrompt,
+    codeUnits: finalPrompt.length,
+  };
+}
+
+export function prepareVoxaVehicleRequest(req: Model3dGenerationRequest): Model3dGenerationRequest {
+  if (req.assetProfile !== "articulated-vehicle") return req;
+  const composed = composeVoxaArticulatedVehiclePrompt({
+    prompt: req.prompt,
+    maxChars: MAX_VOXA_VEHICLE_PROMPT_CHARS,
+  });
+  return {
+    ...req,
+    prompt: composed.prompt,
+  };
+}
+
 export function prepareVoxaHumanoidTextRequest(req: Model3dGenerationRequest): Model3dGenerationRequest {
   if (req.mode !== "text-to-3d" || req.assetProfile !== "animated-humanoid") return req;
   const composed = composeModel3dPromptForProfile({
@@ -750,6 +829,10 @@ export async function submitVoxaMcpModel3dJob(
         ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
       });
     }
+    const vehicleImagePrompt =
+      req.assetProfile === "articulated-vehicle"
+        ? prepareVoxaVehicleRequest(req).prompt.trim()
+        : undefined;
     const created = await callVoxaMcpTool(
       cfg,
       "image_to_3d",
@@ -757,6 +840,7 @@ export async function submitVoxaMcpModel3dJob(
         image_id: imageId,
         mode,
         idempotency_key: req.idempotencyKey,
+        ...(vehicleImagePrompt ? { prompt: vehicleImagePrompt } : {}),
         ...(faceCount !== undefined ? { face_count: faceCount } : {}),
       },
       signal,
@@ -773,10 +857,14 @@ export async function submitVoxaMcpModel3dJob(
     return { providerJobId: taskId, provider, model: mode };
   }
 
-  const prompt = (promptMode === "claimed" ? req : prepareVoxaHumanoidTextRequest(req)).prompt.trim();
-  if (prompt.length > MAX_VOXA_PROMPT_CHARS) {
+  const isArticulatedVehicle = req.assetProfile === "articulated-vehicle";
+  const prompt = isArticulatedVehicle
+    ? prepareVoxaVehicleRequest(req).prompt.trim()
+    : (promptMode === "claimed" ? req : prepareVoxaHumanoidTextRequest(req)).prompt.trim();
+  const maxPromptChars = isArticulatedVehicle ? MAX_VOXA_VEHICLE_PROMPT_CHARS : MAX_VOXA_PROMPT_CHARS;
+  if (prompt.length > maxPromptChars) {
     throw new Model3dProviderError(
-      `Voxa3D text-to-3D prompt is ${prompt.length} characters (limit ${MAX_VOXA_PROMPT_CHARS}). Shorten it and keep essential pose, shape, and exclusions. No request was sent.`,
+      `Voxa3D text-to-3D prompt is ${prompt.length} characters (limit ${maxPromptChars}). Shorten it and keep essential pose, shape, and exclusions. No request was sent.`,
       { category: "bad_request", confirmedNotExecuted: true, retryable: false },
     );
   }

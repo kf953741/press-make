@@ -34,8 +34,10 @@ import {
   type Model3dAssetTier,
 } from "@pressmake/protocol";
 import { MAX_DRACO_OUTPUT_BYTES, MAX_DRACO_TRIANGLES, MAX_DRACO_VERTICES } from "@pressmake/protocol/draco";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { decodeDracoPrimitive, DRACO_EXTENSION, getDracoDecoderModule, getDracoEncoderModule, inspectGlbBuffer,
-  multiplyGltfMatrices, readGlbDocument, transformGltfCoordinate } from "./glb.js";
+  inspectGlbTextures, multiplyGltfMatrices, readGlbDocument, transformGltfCoordinate,
+  type GlbInspectionReport } from "./glb.js";
 import { MESHOPT_EXTENSIONS } from "./gltf-accessors.js";
 import { MAX_IMAGE_PIXELS, probeImageBytes } from "./image-probe.js";
 import { validatePrimitiveSkinning, verifyRiggedGlbEquivalence, type RiggedGlbEquivalenceResult } from "./glb-deformation-equivalence.js";
@@ -84,9 +86,9 @@ const MOBA_CHAMPION_EN_RE = /(?:^|[^a-z0-9])(champion|valkyrie|moba[-_\s]?hero)(
 const MOBA_CHAMPION_CJK_RE = /英雄|战姬/;
 
 const HERO_VEHICLE_EN_RE =
-  /(?:^|[^a-z0-9])(race[-_\s]?car|racing[-_\s]?car|sports[-_\s]?car|supercar|kart|go[-_\s]?kart|racer|starfighter|spaceship|starship|battleship|warship|flagship|speedboat|sailboat|yacht|pirate[-_\s]?ship|mecha|mech|fighter[-_\s]?jet|chariot|hovercraft|player[-_\s]?(?:car|vehicle|ship|boat|craft|bike|tank)|hero[-_\s]?(?:car|vehicle|ship|boat|craft|bike|tank))(?:$|[^a-z0-9])/i;
+  /(?:^|[^a-z0-9])(f1|formula[-_\s]?1|formula[-_\s]?one|grand[-_\s]?prix|race[-_\s]?car|racing[-_\s]?car|sports[-_\s]?car|supercar|kart|go[-_\s]?kart|racer|starfighter|spaceship|starship|battleship|warship|flagship|speedboat|sailboat|yacht|pirate[-_\s]?ship|mecha|mech|fighter[-_\s]?jet|chariot|hovercraft|player[-_\s]?(?:car|vehicle|ship|boat|craft|bike|tank)|hero[-_\s]?(?:car|vehicle|ship|boat|craft|bike|tank))(?:$|[^a-z0-9])/i;
 const HERO_VEHICLE_CJK_RE =
-  /赛车|跑车|超跑|卡丁车|战车|飞船|星舰|战机|战舰|旗舰|帆船|快艇|海盗船|机甲|座驾|摩托艇|主舰/;
+  /方程式|赛车|跑车|超跑|卡丁车|战车|飞船|星舰|战机|战舰|旗舰|帆船|快艇|海盗船|机甲|座驾|摩托艇|主舰/;
 
 const STRUCTURAL_PROP_SUFFIX_RE = /(?:^|[/_\s-])(prop|props|obstacle|barrier|barricade|crate|barrel|debris|wreck|env|environment|bg|background)(?:$|[/_.\s-])/i;
 
@@ -179,14 +181,26 @@ interface SharpPipelineLike {
     withoutEnlargement: boolean;
     kernel?: string;
   }): SharpPipelineLike;
+  ensureAlpha(): SharpPipelineLike;
+  raw(): SharpPipelineLike;
   webp(opts: { quality: number; effort?: number; lossless?: boolean; exact?: boolean }): SharpPipelineLike;
   png(opts?: { compressionLevel?: number }): SharpPipelineLike;
   jpeg(opts?: { quality?: number }): SharpPipelineLike;
   toBuffer(): Promise<Buffer>;
+  toBuffer(opts: { resolveWithObject: true }): Promise<{
+    data: Buffer;
+    info: { width: number; height: number; channels: number };
+  }>;
 }
 
 interface SharpFactoryLike {
-  (input: Buffer | Uint8Array, opts?: { limitInputPixels: number }): SharpPipelineLike;
+  (
+    input: Buffer | Uint8Array,
+    opts?: {
+      limitInputPixels?: number;
+      raw?: { width: number; height: number; channels: number };
+    },
+  ): SharpPipelineLike;
   kernel?: { lanczos3?: string };
 }
 
@@ -296,7 +310,7 @@ class BoundedDracoMeshCompression extends KHRDracoMeshCompression {
 
 // glTF Transform can skip a primitive after an encoder error. Scope its owned
 // C++ wrappers to the write so skipped primitives still release their memory.
-function scopeDracoEncoder(module: object) {
+export function scopeDracoEncoder(module: object) {
   const owned = new Set<object>();
   const constructors = new Set(["MeshBuilder", "Mesh", "ExpertEncoder", "DracoInt8Array"]);
   const destroy = (value: object) => (module as { destroy(value: object): void }).destroy(value);
@@ -328,7 +342,7 @@ function scopeDracoEncoder(module: object) {
   };
 }
 
-async function createConfiguredNodeIO(wantEncoder: boolean): Promise<{
+export async function createConfiguredNodeIO(wantEncoder: boolean): Promise<{
   io: NodeIO;
   dracoEncoder: unknown;
 }> {
@@ -421,7 +435,7 @@ function checkOptimizationLayout(json: GLTF.IGLTF, binBytes: number): void {
   }
 }
 
-async function readOptimizationDocument(io: NodeIO, bytes: Uint8Array): Promise<Document> {
+export async function readOptimizationDocument(io: NodeIO, bytes: Uint8Array): Promise<Document> {
   const { doc, binary } = readGlbDocument(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   const json = doc as unknown as GLTF.IGLTF;
   checkOptimizationLayout(json, binary?.length ?? 0);
@@ -431,7 +445,7 @@ async function readOptimizationDocument(io: NodeIO, bytes: Uint8Array): Promise<
   return io.readJSON({ json, resources: bin ? { [GLB_BUFFER]: bin } : {} });
 }
 
-function validateOptimizationGeometry(doc: Document): void {
+export function validateOptimizationGeometry(doc: Document): void {
   let vertices = 0;
   let elements = 0;
   const smallestPalette = new Map<Mesh, number>();
@@ -485,7 +499,7 @@ function countPrimitiveTriangles(prim: Primitive): number {
   return 0;
 }
 
-function countDocumentTriangles(doc: Document): number {
+export function countDocumentTriangles(doc: Document): number {
   const root = doc.getRoot();
   const scene = root.getDefaultScene() ?? root.listScenes()[0];
   if (!scene) {
@@ -737,21 +751,269 @@ function listDataTextures(doc: Document): Set<Texture> {
   return dataOrNormalTextures;
 }
 
+function listNormalTextures(doc: Document): Set<Texture> {
+  const normals = new Set<Texture>();
+  const mark = (tex: Texture | null | undefined) => {
+    if (tex) normals.add(tex);
+  };
+  for (const mat of doc.getRoot().listMaterials() as Material[]) {
+    mark(mat.getNormalTexture());
+    for (const ext of mat.listExtensions()) {
+      const rec = ext as unknown as Record<string, unknown>;
+      const fn = rec.getClearcoatNormalTexture;
+      if (typeof fn === "function") mark((fn as () => Texture | null).call(ext));
+    }
+  }
+  return normals;
+}
+
+export interface GlbDracoCoverageReport {
+  readonly totalPrimitives: number;
+  readonly compressedPrimitives: number;
+  readonly ratio: number;
+  readonly fullCoverage: boolean;
+}
+
+export interface GlbTextureAuditEntry {
+  readonly imageIndex: number;
+  readonly width: number;
+  readonly height: number;
+  readonly mimeType: string;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+
+/** Computes SHA-256 of the raw GLB BIN chunk (returns null if the GLB has no BIN chunk). */
+export function extractGlbBinSha256(bytes: Uint8Array): string | null {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const { binary } = readGlbDocument(buf);
+  return binary ? sha256Hex(binary) : null;
+}
+
+/** Measures KHR_draco_mesh_compression coverage across all triangle primitives in a GLB. */
+export function inspectGlbDracoCoverage(bytes: Uint8Array): GlbDracoCoverageReport {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const { doc } = readGlbDocument(buf);
+  const meshes = Array.isArray(doc.meshes) ? doc.meshes : [];
+  let totalPrimitives = 0;
+  let compressedPrimitives = 0;
+  for (const mesh of meshes) {
+    const prims = Array.isArray((mesh as { primitives?: unknown[] })?.primitives)
+      ? ((mesh as { primitives: Array<Record<string, unknown>> }).primitives)
+      : [];
+    for (const prim of prims) {
+      const mode = typeof prim.mode === "number" ? prim.mode : 4;
+      if (mode !== 4 && mode !== 5 && mode !== 6) continue;
+      totalPrimitives += 1;
+      const ext = prim.extensions as Record<string, unknown> | undefined;
+      if (ext && Object.hasOwn(ext, DRACO_EXTENSION)) compressedPrimitives += 1;
+    }
+  }
+  const ratio = totalPrimitives === 0 ? 1 : Number((compressedPrimitives / totalPrimitives).toFixed(4));
+  return {
+    totalPrimitives,
+    compressedPrimitives,
+    ratio,
+    fullCoverage: totalPrimitives > 0 && compressedPrimitives === totalPrimitives,
+  };
+}
+
+/** Audits every embedded image in a GLB with dimensions, MIME type, byte size, and SHA-256 hash. */
+export function inspectGlbTextureAudit(bytes: Uint8Array): readonly GlbTextureAuditEntry[] {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const { doc, binary } = readGlbDocument(buf);
+  const meta = inspectGlbTextures(buf);
+  const views = Array.isArray(doc.bufferViews) ? (doc.bufferViews as Array<Record<string, unknown>>) : [];
+  const rawImages = Array.isArray(doc.images) ? (doc.images as Array<Record<string, unknown>>) : [];
+  return meta.images.map((img, imageIndex) => {
+    const raw = rawImages[imageIndex];
+    let imgBuf: Buffer | undefined;
+    if (raw && typeof raw.uri === "string") {
+      const comma = raw.uri.indexOf(",");
+      if (comma >= 0) imgBuf = Buffer.from(raw.uri.slice(comma + 1), "base64");
+    } else if (raw && typeof raw.bufferView === "number" && binary) {
+      const view = views[raw.bufferView];
+      if (view && typeof view.byteLength === "number") {
+        const start = typeof view.byteOffset === "number" ? view.byteOffset : 0;
+        imgBuf = binary.subarray(start, start + view.byteLength);
+      }
+    }
+    return {
+      imageIndex,
+      width: img.width,
+      height: img.height,
+      mimeType: img.mimeType,
+      bytes: imgBuf?.byteLength ?? img.bytes,
+      sha256: imgBuf ? sha256Hex(imgBuf) : "",
+    };
+  });
+}
+
+export interface JsonRootTrsNormalizationResult {
+  readonly applied: boolean;
+  readonly bytes: Buffer;
+  readonly reason?: string;
+  readonly scale?: number;
+  readonly translation?: readonly [number, number, number];
+}
+
+/**
+ * Safely scales/grounds/centers a static Draco-compressed GLB by wrapping scene root nodes
+ * under a single `pm_normalized_root` TRS node in the JSON chunk while keeping the BIN chunk
+ * byte-for-byte identical (zero recompression, zero texture/PBR degradation).
+ * Returns `{ applied: false, reason }` whenever the scene graph is unsafe for root TRS wrapping
+ * so callers transparently fall back to the full WASM optimizer.
+ */
+export function normalizeDracoGlbViaJsonRootTrs(
+  inputBytes: Uint8Array,
+  opts: {
+    targetHeightMeters?: number;
+    groundAndCenter: boolean;
+    centerXZ?: boolean;
+    inspection?: GlbInspectionReport;
+  },
+): JsonRootTrsNormalizationResult {
+  const buf = Buffer.isBuffer(inputBytes)
+    ? inputBytes
+    : Buffer.from(inputBytes.buffer, inputBytes.byteOffset, inputBytes.byteLength);
+  const inspection = opts.inspection ?? inspectGlbBuffer(buf);
+  if (!inspection.valid || !inspection.selfContained || inspection.geometryVerified !== true) {
+    return { applied: false, bytes: buf, reason: "unverified-geometry" };
+  }
+  if (inspection.skinCount > 0 || inspection.hasSkinningAttributes || inspection.hasMorphTargets || inspection.animationCount > 0) {
+    return { applied: false, bytes: buf, reason: "has-deformation-or-animation" };
+  }
+  if (!inspection.bounds) {
+    return { applied: false, bytes: buf, reason: "missing-bounds" };
+  }
+  const { min, max } = inspection.bounds;
+  const curHeight = max[1] - min[1];
+  if (!Number.isFinite(curHeight) || curHeight <= 1e-6) {
+    return { applied: false, bytes: buf, reason: "degenerate-height" };
+  }
+
+  const scale = opts.targetHeightMeters !== undefined ? opts.targetHeightMeters / curHeight : 1;
+  const centerXZ = opts.centerXZ ?? opts.groundAndCenter;
+  const cx = (min[0] + max[0]) * 0.5;
+  const cz = (min[2] + max[2]) * 0.5;
+  const tx = centerXZ ? -cx * scale : 0;
+  const ty = opts.groundAndCenter ? -min[1] * scale : 0;
+  const tz = centerXZ ? -cz * scale : 0;
+  if (Math.fround(scale) <= 0 || ![scale, tx, ty, tz].every((v) => Number.isFinite(Math.fround(v)))) {
+    return { applied: false, bytes: buf, reason: "invalid-transform" };
+  }
+  if (Math.abs(scale - 1) <= 1e-5 && Math.abs(tx) <= 1e-5 && Math.abs(ty) <= 1e-5 && Math.abs(tz) <= 1e-5) {
+    return { applied: true, bytes: buf, scale: 1, translation: [0, 0, 0] };
+  }
+
+  const { doc, binary } = readGlbDocument(buf);
+  if (!binary) {
+    return { applied: false, bytes: buf, reason: "missing-binary-chunk" };
+  }
+  const scenes = Array.isArray(doc.scenes) ? (doc.scenes as Array<Record<string, unknown>>) : [];
+  const nodes = Array.isArray(doc.nodes) ? (doc.nodes as Array<Record<string, unknown>>) : [];
+  if (scenes.length === 0 || nodes.length === 0) {
+    return { applied: false, bytes: buf, reason: "empty-scene-graph" };
+  }
+  if (Array.isArray(doc.cameras) && doc.cameras.length > 0) {
+    return { applied: false, bytes: buf, reason: "has-cameras" };
+  }
+  const extObj = doc.extensions as Record<string, unknown> | undefined;
+  if (extObj && Object.hasOwn(extObj, "KHR_lights_punctual")) {
+    return { applied: false, bytes: buf, reason: "has-punctual-lights" };
+  }
+  // Ensure every scene uses valid, distinct root node indices that are not referenced as children elsewhere.
+  const childRefs = new Set<number>();
+  for (const node of nodes) {
+    if (!Array.isArray(node.children)) continue;
+    for (const c of node.children) {
+      if (typeof c !== "number" || !Number.isSafeInteger(c) || c < 0 || c >= nodes.length || childRefs.has(c)) {
+        return { applied: false, bytes: buf, reason: "invalid-child-hierarchy" };
+      }
+      childRefs.add(c);
+    }
+  }
+  const sceneNodeLists: number[][] = [];
+  for (const scene of scenes) {
+    const roots = Array.isArray(scene.nodes) ? scene.nodes : [];
+    if (roots.length === 0) return { applied: false, bytes: buf, reason: "empty-scene-roots" };
+    const validated: number[] = [];
+    for (const r of roots) {
+      if (typeof r !== "number" || !Number.isSafeInteger(r) || r < 0 || r >= nodes.length || childRefs.has(r)) {
+        return { applied: false, bytes: buf, reason: "invalid-scene-root" };
+      }
+      validated.push(r);
+    }
+    sceneNodeLists.push(validated);
+  }
+  const firstRoots = sceneNodeLists[0]!;
+  const allIdentical = sceneNodeLists.every(
+    (list) => list.length === firstRoots.length && list.every((idx, k) => idx === firstRoots[k]),
+  );
+  if (!allIdentical) {
+    return { applied: false, bytes: buf, reason: "divergent-multi-scene-roots" };
+  }
+
+  // Append a single wrapper root node at the end of `doc.nodes` so existing node indices never shift.
+  const nextDoc = structuredClone(doc) as Record<string, unknown>;
+  const nextNodes = nextDoc.nodes as Array<Record<string, unknown>>;
+  const nextScenes = nextDoc.scenes as Array<Record<string, unknown>>;
+  const wrapperIndex = nextNodes.length;
+  nextNodes.push({
+    name: "pm_normalized_root",
+    scale: [scale, scale, scale],
+    translation: [tx, ty, tz],
+    children: [...firstRoots],
+  });
+  for (const scene of nextScenes) {
+    scene.nodes = [wrapperIndex];
+  }
+
+  const rawJson = Buffer.from(JSON.stringify(nextDoc), "utf8");
+  const jsonPadLen = (4 - (rawJson.length % 4)) % 4;
+  const jsonChunk = jsonPadLen ? Buffer.concat([rawJson, Buffer.alloc(jsonPadLen, 0x20)]) : rawJson;
+  const binPadLen = (4 - (binary.length % 4)) % 4;
+  const binChunk = binPadLen ? Buffer.concat([binary, Buffer.alloc(binPadLen)]) : binary;
+  const totalLength = 12 + 8 + jsonChunk.length + 8 + binChunk.length;
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLength, 8);
+  header.writeUInt32LE(jsonChunk.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(binChunk.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  const packed = Buffer.concat([header, jsonChunk, binHeader, binChunk]);
+  return {
+    applied: true,
+    bytes: packed,
+    scale,
+    translation: [tx, ty, tz],
+  };
+}
+
 export interface OptimizeGlbZeroBlenderOptions {
   targetPolycount?: number | undefined;
   maxTextureDimension?: number | undefined;
   draco?: boolean | undefined;
+  /** When true on non-deforming geometry, fail hard if Draco encoding is unavailable or incomplete. */
+  requireDraco?: boolean | undefined;
   targetHeightMeters?: number | undefined;
   groundAndCenter?: boolean | undefined;
   forceSimplify?: boolean | undefined;
   /** Retains existing topology when only normalizing dimensions or processing textures. */
   skipSimplify?: boolean | undefined;
   textureEncoding?: "webp" | "preserve" | undefined;
+  /** When `textureEncoding === "preserve"`, still convert textures that actually get resized to purpose-aware WebP. */
+  convertResizedToWebp?: boolean | undefined;
   simplifyError?: number | undefined;
   preserveDeformationGeometry?: boolean | undefined;
   signal?: AbortSignal | undefined;
   /** Internal test hook to simulate sharp unavailability (`null`) or inject a custom sharp factory. */
   _sharpOverride?: SharpFactoryLike | null | undefined;
+  /** Internal test hook to simulate Draco encoder unavailability (`null`) or inject a custom encoder. */
+  _dracoEncoderOverride?: unknown | null | undefined;
 }
 
 export interface OptimizeGlbZeroBlenderResult {
@@ -761,6 +1023,8 @@ export interface OptimizeGlbZeroBlenderResult {
   originalBytes: number;
   outputBytes: number;
   dracoEncoded: boolean;
+  dracoCoverage: GlbDracoCoverageReport;
+  textures: readonly GlbTextureAuditEntry[];
   simplified: boolean;
   texturesResized: number;
   texturesEncodedWebp: number;
@@ -868,10 +1132,11 @@ export async function optimizeGlbZeroBlender(
         );
         // If tight error threshold stopped far above targetPolycount on a coarse/aggressive mesh,
         // relax error progressively while still letting meshoptimizer lock seam positions together.
+        const acceptanceLimit = options.forceSimplify ? targetPolycount : Math.ceil(targetPolycount * 1.15);
         for (const fallbackError of [0.01, 0.05]) {
           if (fallbackError <= simplifyError) continue;
           const currentTris = countDocumentTriangles(doc);
-          if (currentTris <= Math.ceil(targetPolycount * 1.15)) break;
+          if (currentTris <= acceptanceLimit) break;
           options.signal?.throwIfAborted();
           const nextRatio = Math.min(1, Math.max(0.001, targetPolycount / currentTris));
           await doc.transform(
@@ -908,12 +1173,11 @@ export async function optimizeGlbZeroBlender(
   const sharpFn = options._sharpOverride !== undefined ? options._sharpOverride : loadSharpModule();
   const textures = doc.getRoot().listTextures();
   const dataTextures = listDataTextures(doc);
+  const normalTextures = listNormalTextures(doc);
   let texturesResized = 0;
   let texturesEncodedWebp = 0;
   let observedMaxTextureDim = 0;
-  if (!sharpFn && textures.length > 0) {
-    warnings.push("sharp native module unavailable; preserved original embedded textures.");
-  }
+  let warnedMissingSharp = false;
   for (const tex of textures) {
     options.signal?.throwIfAborted();
     const rawImage = tex.getImage();
@@ -924,8 +1188,18 @@ export async function optimizeGlbZeroBlender(
       inputDimension = Math.max(probe.width, probe.height);
       if (probe.mediaType !== tex.getMimeType().toLowerCase()) throw new Error("Embedded image MIME mismatch");
       const needsResize = inputDimension > maxTextureDimension;
-      const wantsWebp = textureEncoding === "webp" && (probe.mediaType !== "image/webp" || needsResize);
-      if (!sharpFn || (!needsResize && !wantsWebp)) {
+      const wantsWebp =
+        (textureEncoding === "webp" && (probe.mediaType !== "image/webp" || needsResize)) ||
+        (options.convertResizedToWebp === true && needsResize);
+      if (!needsResize && !wantsWebp) {
+        observedMaxTextureDim = Math.max(observedMaxTextureDim, inputDimension);
+        continue;
+      }
+      if (!sharpFn) {
+        if (!warnedMissingSharp) {
+          warnings.push("sharp native module unavailable; preserved original embedded textures.");
+          warnedMissingSharp = true;
+        }
         observedMaxTextureDim = Math.max(observedMaxTextureDim, inputDimension);
         continue;
       }
@@ -942,10 +1216,28 @@ export async function optimizeGlbZeroBlender(
         });
       }
       const mime = wantsWebp ? "image/webp" : probe.mediaType;
+      const isDataTexture = dataTextures.has(tex);
+      const isNormalTexture = normalTextures.has(tex);
+      // Renormalize resized normal-only maps so Lanczos filtering does not shrink tangent-space unit vectors.
+      if (needsResize && isNormalTexture && typeof pipeline.ensureAlpha === "function" && typeof pipeline.raw === "function") {
+        const rawDecoded = await pipeline.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        const px = new Uint8Array(rawDecoded.data.buffer, rawDecoded.data.byteOffset, rawDecoded.data.byteLength);
+        for (let o = 0; o < px.length; o += 4) {
+          const nx = (px[o]! / 255) * 2 - 1;
+          const ny = (px[o + 1]! / 255) * 2 - 1;
+          const nz = Math.max(1e-4, (px[o + 2]! / 255) * 2 - 1);
+          const invLen = 1 / Math.hypot(nx, ny, nz);
+          px[o] = Math.max(0, Math.min(255, Math.round((nx * invLen * 0.5 + 0.5) * 255)));
+          px[o + 1] = Math.max(0, Math.min(255, Math.round((ny * invLen * 0.5 + 0.5) * 255)));
+          px[o + 2] = Math.max(0, Math.min(255, Math.round((nz * invLen * 0.5 + 0.5) * 255)));
+        }
+        pipeline = sharpFn(px, {
+          raw: { width: rawDecoded.info.width, height: rawDecoded.info.height, channels: rawDecoded.info.channels },
+        });
+      }
       let outBuf: Buffer;
       if (mime === "image/webp") {
-        const dataTexture = dataTextures.has(tex);
-        outBuf = await pipeline.webp({ quality: 85, effort: 4, lossless: dataTexture, exact: dataTexture }).toBuffer();
+        outBuf = await pipeline.webp({ quality: 85, effort: 4, lossless: isDataTexture, exact: isDataTexture }).toBuffer();
       } else if (mime === "image/jpeg") {
         outBuf = await pipeline.jpeg({ quality: 90 }).toBuffer();
       } else {
@@ -985,12 +1277,14 @@ export async function optimizeGlbZeroBlender(
   if (doc.getRoot().listBuffers().length > 1) await doc.transform(unpartition());
 
   const outputTriangles = countDocumentTriangles(doc);
+  const effectiveDracoEncoder =
+    options._dracoEncoderOverride !== undefined ? options._dracoEncoderOverride : dracoEncoder;
   let outBytes: Uint8Array | undefined;
   let rigEquivalence: RiggedGlbEquivalenceResult | undefined;
   let dracoFallbackReason: string | null = null;
   if (wantDraco && outputTriangles > 0) {
-    if (typeof dracoEncoder === "object" && dracoEncoder) {
-      const scope = scopeDracoEncoder(dracoEncoder);
+    if (typeof effectiveDracoEncoder === "object" && effectiveDracoEncoder) {
+      const scope = scopeDracoEncoder(effectiveDracoEncoder);
       io.registerDependencies({ "draco3d.encoder": scope.binding });
       try {
         // The Draco transform welds/reindexes the working document before encoding.
@@ -1000,8 +1294,9 @@ export async function optimizeGlbZeroBlender(
         options.signal?.throwIfAborted();
         const candidate = await io.writeBinary(candidateDoc);
         const report = inspectGlbBuffer(candidate);
+        const coverage = inspectGlbDracoCoverage(candidate);
         if (report.geometryVerified && report.extensionsUsed?.includes(DRACO_EXTENSION) &&
-            report.triangleCount === outputTriangles) {
+            report.triangleCount === outputTriangles && (!options.requireDraco || coverage.fullCoverage)) {
           if (sourceDocForEquivalence) {
             const decodedCandidate = await readOptimizationDocument(io, candidate);
             validateOptimizationGeometry(decodedCandidate);
@@ -1020,11 +1315,16 @@ export async function optimizeGlbZeroBlender(
         }
       } catch (error) {
         options.signal?.throwIfAborted();
-        if (sourceDocForEquivalence && error instanceof Error) dracoFallbackReason = error.message;
+        if (error instanceof Error) dracoFallbackReason = error.message;
       } finally {
         scope.release();
       }
       if (!outBytes) {
+        if (options.requireDraco && !sourceDocForEquivalence) {
+          throw new Error(
+            `Required Draco compression failed to produce verified full-coverage output${dracoFallbackReason ? `: ${dracoFallbackReason}` : ""}`,
+          );
+        }
         warnings.push(
           dracoFallbackReason
             ? `Kept uncompressed geometry because Draco failed rigged/animated equivalence gate: ${dracoFallbackReason}`
@@ -1032,6 +1332,9 @@ export async function optimizeGlbZeroBlender(
         );
       }
     } else {
+      if (options.requireDraco && !sourceDocForEquivalence) {
+        throw new Error("Draco WASM encoder is unavailable; cannot produce required Draco-compressed GLB");
+      }
       warnings.push("Draco WASM encoder unavailable; wrote uncompressed GLB geometry.");
     }
   }
@@ -1053,6 +1356,8 @@ export async function optimizeGlbZeroBlender(
     }
   }
   options.signal?.throwIfAborted();
+  const dracoCoverage = inspectGlbDracoCoverage(outBytes);
+  const textureAudit = inspectGlbTextureAudit(outBytes);
 
   return {
     bytes: outBytes,
@@ -1061,6 +1366,8 @@ export async function optimizeGlbZeroBlender(
     originalBytes: inputUint8.byteLength,
     outputBytes: outBytes.byteLength,
     dracoEncoded,
+    dracoCoverage,
+    textures: textureAudit,
     simplified,
     texturesResized,
     texturesEncodedWebp,

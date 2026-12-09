@@ -1,11 +1,18 @@
-import { existsSync, lstatSync, renameSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ACTOR_BUDGET_TIERS, assertSafeRelativePosixPath, assertTrackedSourcePath, AssetsManifestSchema,
-  isOfflineArtSourcePath, type ActorBudgetTier,
+  ACTOR_BUDGET_TIERS,
+  MODEL3D_DRACO_DEFAULT,
+  assertSafeRelativePosixPath,
+  assertTrackedSourcePath,
+  AssetsManifestSchema,
+  isOfflineArtSourcePath,
+  type ActorBudgetTier,
+  type GlbRuntimeProfile,
+  type Model3dAssetTier,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -16,11 +23,47 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import {
-  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBufferAsync, inspectGlbTextures,
-  readGlbDocument, visitGltfPositionBounds, type GlbInspectionReport,
+  DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBufferAsync, inspectGlbTextures,
+  readGlbDocument, type GlbInspectionReport,
 } from "./glb.js";
-import { optimizeGlbZeroBlender } from "./glb-wasm-optimizer.js";
-import { createAccessorReader } from "./gltf-accessors.js";
+import {
+  classifyModel3dAssetTier,
+  createConfiguredNodeIO,
+  extractGlbBinSha256,
+  inspectGlbDracoCoverage,
+  inspectGlbTextureAudit,
+  normalizeDracoGlbViaJsonRootTrs,
+  optimizeGlbZeroBlender,
+  readOptimizationDocument,
+  type GlbDracoCoverageReport,
+  type GlbTextureAuditEntry,
+} from "./glb-wasm-optimizer.js";
+import {
+  buildWheelFitFromDetectedNodes,
+  estimateVehicleWheelFitFromDoc,
+  findGlbWheelNodes,
+  separateVehicleWheelsZeroBlender,
+  type ActorWheelFit,
+  type ActorWheelFitEntry,
+  type SeparateVehicleWheelsOptions,
+  type SeparateVehicleWheelsResult,
+  type VehicleWheelFitSource,
+  type VehicleWheelSeparationStatus,
+  type VehicleWheelSlotId,
+} from "./vehicle-wheel-separation.js";
+
+export {
+  buildWheelFitFromDetectedNodes,
+  estimateVehicleWheelFitFromDoc,
+  separateVehicleWheelsZeroBlender,
+  type ActorWheelFit,
+  type ActorWheelFitEntry,
+  type SeparateVehicleWheelsOptions,
+  type SeparateVehicleWheelsResult,
+  type VehicleWheelFitSource,
+  type VehicleWheelSeparationStatus,
+  type VehicleWheelSlotId,
+};
 import {
   runLocalHumanoidAutoRig,
   runLocalHumanoidAutoRigInWorker,
@@ -35,6 +78,7 @@ import {
   assertNoSymlinkPathSync,
   createRestrictedWorkspaceOps,
   readRegularFileBounded,
+  renameWithWindowsRetry,
   withWorkspaceFileLocks,
   resolveWorkspacePath,
   WorkspaceFileHashConflictError,
@@ -75,6 +119,7 @@ export interface ActorContractFile {
   hasSmoothNormals?: boolean;
   wheelNodes?: string[];
   wheelNodeIndices?: number[];
+  wheelFit?: ActorWheelFit;
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
@@ -232,6 +277,47 @@ export function validateActorContractFile(raw: unknown): ActorContractFile {
       seenMeshes.add(item.meshName);
     }
   }
+  if (c.wheelFit !== undefined) {
+    if (!c.wheelFit || typeof c.wheelFit !== "object" || Array.isArray(c.wheelFit)) {
+      throw new Error("Invalid actor contract wheelFit");
+    }
+    const wf = c.wheelFit as Record<string, unknown>;
+    const validSources = ["separated-wheel-nodes", "glb-wheel-nodes", "connected-component-analysis", "lower-quadrant-estimate"];
+    const validSlots = ["FL", "FR", "RL", "RR", "F", "R", "ML", "MR", "M1L", "M1R", "M2L", "M2R"];
+    if (
+      wf.coordinateSpace !== "actor-local" ||
+      typeof wf.glbSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(wf.glbSha256) ||
+      wf.glbSha256.toLowerCase() !== String(c.sourceGlbSha256).toLowerCase() ||
+      typeof wf.articulated !== "boolean" ||
+      !validSources.includes(String(wf.source)) ||
+      !finite(wf.confidence) || wf.confidence < 0 || wf.confidence > 1 ||
+      !Array.isArray(wf.wheels)
+    ) {
+      throw new Error("Invalid actor contract wheelFit metadata");
+    }
+    for (const entry of wf.wheels) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error("Invalid actor contract wheelFit entry");
+      }
+      const w = entry as Record<string, unknown>;
+      const aabb = w.aabb as Record<string, unknown> | undefined;
+      const vec3Ok = (v: unknown): boolean => Array.isArray(v) && v.length === 3 && v.every(finite);
+      if (
+        !validSlots.includes(String(w.slot)) ||
+        typeof w.front !== "boolean" ||
+        !["left", "right", "center"].includes(String(w.side)) ||
+        !vec3Ok(w.center) ||
+        !finite(w.radius) || w.radius <= 0 ||
+        !finite(w.width) || w.width <= 0 ||
+        !vec3Ok(w.axis) || Math.hypot(...(w.axis as [number, number, number])) < 1e-4 ||
+        !aabb || !vec3Ok(aabb.min) || !vec3Ok(aabb.max) ||
+        !finite(w.confidence) || w.confidence < 0 || w.confidence > 1 ||
+        !validSources.includes(String(w.source))
+      ) {
+        throw new Error("Invalid actor contract wheelFit wheel entry");
+      }
+    }
+  }
   const names = Object.values(c.boneMap);
   if (names.some(v => typeof v !== "string" || !v) || new Set(names).size !== names.length) throw new Error("Duplicate or invalid actor bone");
   return c as unknown as ActorContractFile;
@@ -262,19 +348,17 @@ function cleanBoneToken(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9_]/g, "");
 }
 
-const WHEEL_EXCLUDE_SUBSTRINGS = [
-  "steering", "wheel_well", "wheelwell", "wheel_arch", "wheelarch", "wheelhouse", "fender", "spoiler", "trim",
-];
-const WHEEL_TOKEN_PATTERN = /^(?:wheel|wheels|tire|tires|tyre|tyres|rim|rims|whl)(?:fl|fr|rl|rr|lf|rf|lr|l|r|\d+)?$/;
-function isWheelNodeName(name: string): boolean {
-  const n = name.trim().toLowerCase();
-  if (!n || WHEEL_EXCLUDE_SUBSTRINGS.some(bad => n.includes(bad))) return false;
-  return n.split(/[^a-z0-9]+/).some(tok => tok.length > 0 && WHEEL_TOKEN_PATTERN.test(tok));
+export interface GlbDetectedWheelNodeBounds {
+  readonly name: string;
+  readonly nodeIndex: number;
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
 }
 
 export interface GlbRigMetadata {
   wheelNodes: string[];
   wheelNodeIndices: number[];
+  wheelBounds?: GlbDetectedWheelNodeBounds[];
   meshCount: number;
   materialCount: number;
   rigStatus: ActorRigStatus;
@@ -301,158 +385,6 @@ function deriveRigStatus(params: {
     return "fused-single-mesh";
   }
   return "static-prop";
-}
-
-type WheelBounds = { min: [number, number, number]; max: [number, number, number] };
-
-function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer | undefined, inspection: GlbInspectionReport, role: ActorRole) {
-  if (!inspection.bounds || inspection.geometryVerified === false) return [];
-  const meshBounds = new Map<number, WheelBounds>();
-  const nodes = collectGltfSceneNodes(doc);
-  const meshes = Array.isArray(doc.meshes) ? doc.meshes : [];
-  const accessors = Array.isArray(doc.accessors) ? doc.accessors : [];
-  const readAccessor = createAccessorReader(accessors,
-    Array.isArray(doc.bufferViews) ? doc.bufferViews : [], Array.isArray(doc.buffers) ? doc.buffers : [], binary);
-  const asset = doc.asset as { extras?: { pressmake?: { wheelNodes?: unknown; wheelNodeIndices?: unknown } } } | undefined;
-  const hints = asset?.extras?.pressmake;
-  const names = new Set(Array.isArray(hints?.wheelNodes) ? hints.wheelNodes : []);
-  const indices = new Set(Array.isArray(hints?.wheelNodeIndices) ? hints.wheelNodeIndices : []);
-
-  const emptyBox = (): WheelBounds => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
-  // Assemble subtree bounds bottom-up, including ancestor scale and orientation.
-  for (const [index, { node, matrix, parentIndex }] of [...nodes].reverse()) {
-    const box = meshBounds.get(index) ?? emptyBox();
-    const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
-    for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
-      const position = prim?.attributes?.POSITION;
-      if (typeof position !== "number") continue;
-      visitGltfPositionBounds(accessors[position], matrix, () => readAccessor(position, "VEC3"), (x, y, z) => {
-        const point = [x, y, z];
-        for (const axis of [0, 1, 2] as const) {
-          box.min[axis] = Math.min(box.min[axis], point[axis]!);
-          box.max[axis] = Math.max(box.max[axis], point[axis]!);
-        }
-      });
-    }
-    if (!Number.isFinite(box.min[0])) continue;
-    meshBounds.set(index, box);
-    if (parentIndex !== null) {
-      const parent = meshBounds.get(parentIndex) ?? emptyBox();
-      for (const axis of [0, 1, 2] as const) {
-        parent.min[axis] = Math.min(parent.min[axis], box.min[axis]);
-        parent.max[axis] = Math.max(parent.max[axis], box.max[axis]);
-      }
-      meshBounds.set(parentIndex, parent);
-    }
-  }
-
-  const { min, size: [width, height, length] } = inspection.bounds;
-  if (Math.min(width, height, length) <= 1e-4) return [];
-  type Hub = { index: number; name: string; x: number; z: number; height: number; priority: number };
-  const candidates = new Map<number, Hub>();
-  const select = (geometric: boolean) => {
-    const hintsByNode = new Map<number, boolean>();
-    const selectedGroups = new Set<number>();
-    for (const [index, { node, parentIndex }] of nodes) {
-      if (parentIndex !== null && selectedGroups.has(parentIndex)) {
-        selectedGroups.add(index);
-        continue;
-      }
-      const box = meshBounds.get(index);
-      if (!box) continue;
-      const mesh = typeof node.mesh === "number" ? meshes[node.mesh] : undefined;
-      const nodeName = typeof node.name === "string" ? node.name.trim() : "";
-      const meshName = typeof mesh?.name === "string" ? mesh.name.trim() : "";
-      const explicit = indices.has(index) || (!indices.size && (names.has(nodeName) || names.has(meshName)));
-      const named = isWheelNodeName(nodeName) || isWheelNodeName(meshName);
-      const hinted = explicit || named || (parentIndex !== null && hintsByNode.get(parentIndex) === true);
-      hintsByNode.set(index, hinted);
-      if (!hinted && !(geometric && mesh)) continue;
-
-      const x = (box.min[0] + box.max[0] - width) * 0.5 - min[0];
-      const y = (box.min[1] + box.max[1] - height) * 0.5 - min[1];
-      const z = (box.min[2] + box.max[2] - length) * 0.5 - min[2];
-      const sx = box.max[0] - box.min[0], sy = box.max[1] - box.min[1], sz = box.max[2] - box.min[2];
-      const isInline = Math.abs(x) <= width * 0.28 && Math.abs(z) >= length * 0.12;
-      const isLateral = Math.abs(x) >= width * 0.12;
-      const maxWidthRatio = isInline ? 0.85 : 0.52;
-      if ((!isInline && !isLateral) ||
-          sx > width * maxWidthRatio || sz > length * 0.52 || sy < height * 0.10 || sy > height * 0.75 ||
-          box.min[1] > min[1] + height * 0.32 || y >= 0) continue;
-      const priority = explicit ? 3 : named ? 2 : hinted ? 1 : 0;
-      const previous = candidates.get(index);
-      if (!previous || priority > previous.priority || (priority === previous.priority && sy > previous.height)) {
-        candidates.set(index, { index, name: nodeName || meshName || `node_${index}`, x, z, height: sy, priority });
-      }
-      if (hinted && (!indices.size || explicit)) selectedGroups.add(index);
-    }
-  };
-
-  const selectSymmetricLayout = (raw: Hub[]): Hub[] => {
-    if (raw.length === 0) return [];
-    const ordered = [...raw].sort((a, b) =>
-      b.priority - a.priority || b.height - a.height || a.index - b.index,
-    );
-    const deduped: Hub[] = [];
-    for (const hub of ordered) {
-      if (deduped.some(kept =>
-        Math.abs(hub.x - kept.x) <= Math.max(width * 0.10, 0.05) &&
-        Math.abs(hub.z - kept.z) <= Math.max(length * 0.10, 0.05))) {
-        continue;
-      }
-      deduped.push(hub);
-    }
-
-    const lateral = deduped.filter(h => Math.abs(h.x) >= width * 0.12);
-    const inline = deduped.filter(h => Math.abs(h.x) < width * 0.12 && Math.abs(h.z) >= length * 0.12);
-
-    // 4/6/8-wheel paired-axle vehicles (left/right matched along longitudinal Z).
-    if (lateral.length >= 4 && !inline.some(h => h.priority >= 2)) {
-      const left = lateral.filter(h => h.x < 0).sort((a, b) => a.z - b.z);
-      const right = lateral.filter(h => h.x > 0).sort((a, b) => a.z - b.z);
-      if (left.length === right.length && left.length >= 2 && left.length <= 4) {
-        const axles: Array<{ z: number; left: Hub; right: Hub }> = [];
-        let ok = true;
-        for (let k = 0; k < left.length; k++) {
-          const l = left[k]!;
-          const r = right[k]!;
-          if (Math.abs(l.z - r.z) > length * 0.22) {
-            ok = false;
-            break;
-          }
-          axles.push({ z: 0.5 * (l.z + r.z), left: l, right: r });
-        }
-        if (ok && axles[0]!.z <= -length * 0.12 && axles[axles.length - 1]!.z >= length * 0.12 &&
-            axles.every((axle, k) => k === 0 || axle.z - axles[k - 1]!.z >= length * 0.12)) {
-          return axles.flatMap(axle => [axle.left, axle.right]);
-        }
-      }
-    }
-
-    // 2-wheel motorcycles (front + rear inline) or coaxial 2-wheelers.
-    if (deduped.length === 2) {
-      const [a, b] = [...deduped].sort((u, v) => u.z - v.z) as [Hub, Hub];
-      if (a.z <= -length * 0.12 && b.z >= length * 0.12 &&
-          Math.abs(a.x) <= width * 0.28 && Math.abs(b.x) <= width * 0.28 &&
-          Math.abs(a.x - b.x) <= width * 0.25) {
-        return [a, b];
-      }
-      if (a.x * b.x < 0 && Math.abs(a.x) >= width * 0.12 && Math.abs(b.x) >= width * 0.12 &&
-          Math.abs(a.z - b.z) <= length * 0.22) {
-        return a.x < b.x ? [a, b] : [b, a];
-      }
-    }
-    return [];
-  };
-
-  select(false);
-  const explicitLayout = selectSymmetricLayout([...candidates.values()]);
-  if (explicitLayout.length > 0) return explicitLayout;
-  if (role === "vehicle_prop") {
-    select(true);
-    return selectSymmetricLayout([...candidates.values()]);
-  }
-  return [];
 }
 
 function extractRigidAttachmentsFromGlb(doc: Record<string, unknown>): RigidAttachmentBinding[] {
@@ -482,15 +414,22 @@ export function inspectGlbRigMetadata(
   let rigidAttachments: RigidAttachmentBinding[] = [];
   try {
     const { doc, binary } = readGlbDocument(bytes);
-    wheels = findGlbWheelNodes(doc, binary, inspection, role);
+    wheels = findGlbWheelNodes(doc, binary, inspection, role === "vehicle_prop");
     rigidAttachments = extractRigidAttachmentsFromGlb(doc);
   } catch {
     // Derive static or skinned status from the validated GLB inspection.
   }
   const wheelNodes = wheels.map(wheel => wheel.name);
+  const wheelBounds: GlbDetectedWheelNodeBounds[] = wheels.map(wheel => ({
+    name: wheel.name,
+    nodeIndex: wheel.index,
+    min: [wheel.box.min[0], wheel.box.min[1], wheel.box.min[2]],
+    max: [wheel.box.max[0], wheel.box.max[1], wheel.box.max[2]],
+  }));
   return {
     wheelNodes,
     wheelNodeIndices: wheels.map(wheel => wheel.index),
+    ...(wheelBounds.length > 0 ? { wheelBounds } : {}),
     meshCount: inspection.meshCount,
     materialCount: inspection.materialCount,
     rigStatus: deriveRigStatus({ role, inspection, wheelNodes }),
@@ -506,6 +445,7 @@ export function buildActorContractFromInspection(params: {
   hasSmoothNormals?: boolean;
   wheelNodes?: string[];
   wheelNodeIndices?: number[];
+  wheelFit?: ActorWheelFit;
   meshCount?: number;
   materialCount?: number;
   rigStatus?: ActorRigStatus;
@@ -558,31 +498,40 @@ export function buildActorContractFromInspection(params: {
   const radius = Number(Math.max(0.18, Math.min(width, depth) * 0.45).toFixed(3));
 
   const warnings = [...inspection.warnings];
-  const readyForAnimation = inspection.geometryVerified !== false && inspection.vertexCount > 0 && (inspection.heightMeters ?? 0) > 0 && (
-    role !== "humanoid_actor" ||
-    (inspection.skinCount > 0 &&
-      inspection.hasSkinningAttributes &&
-      inspection.jointCount >= 12 &&
-      inspection.humanoidRigCoverage >= 0.65));
+  const wheelNodes = params.wheelNodes ? [...params.wheelNodes] : [];
+  const meshCount = params.meshCount ?? inspection.meshCount;
+  const materialCount = params.materialCount ?? inspection.materialCount;
+  const rigStatus = params.rigStatus ?? deriveRigStatus({ role, inspection, wheelNodes });
+
+  const hasVerifiedGeometry =
+    inspection.geometryVerified !== false &&
+    inspection.vertexCount > 0 &&
+    (inspection.heightMeters ?? 0) > 0;
+  const readyForAnimation = hasVerifiedGeometry && (
+    role === "humanoid_actor"
+      ? inspection.skinCount > 0 &&
+        inspection.hasSkinningAttributes &&
+        inspection.jointCount >= 12 &&
+        inspection.humanoidRigCoverage >= 0.65
+      : role === "vehicle_prop"
+        ? rigStatus === "articulated-wheels" && isValidWheelCount(wheelNodes.length)
+        : true
+  );
 
   if (role === "humanoid_actor" && !readyForAnimation) {
     warnings.push(
       `Humanoid actor lacks animation-ready skinning (skins=${inspection.skinCount}, joints=${inspection.jointCount}, coverage=${Math.round(inspection.humanoidRigCoverage * 100)}%). Use cloud auto-rigging (Meshy/Tripo), import a rigged GLB, or drive with the zero-Blender runtime character controller.`,
     );
   }
-  const wheelNodes = params.wheelNodes ? [...params.wheelNodes] : [];
-  const meshCount = params.meshCount ?? inspection.meshCount;
-  const materialCount = params.materialCount ?? inspection.materialCount;
-  const rigStatus = params.rigStatus ?? deriveRigStatus({ role, inspection, wheelNodes });
 
   if (!inspection.pivotGrounded) {
     warnings.push(
       `Actor pivot is not grounded (minY=${minY.toFixed(3)}m); apply pivotOffsetY=${pivotOffsetY}m at runtime or normalize with zero-Blender WASM optimization.`,
     );
   }
-  if (role === "vehicle_prop" && rigStatus === "fused-single-mesh") {
+  if (role === "vehicle_prop" && !readyForAnimation) {
     warnings.push(
-      `Vehicle actor is a fused single mesh with 0 separated wheel nodes (rigStatus=${rigStatus}); runtime should preserve PBR maps and enable wheelFallback/static-body presentation or use an articulated vehicle asset.`,
+      `Vehicle actor lacks independent wheel nodes (rigStatus=${rigStatus}, wheelNodes=${wheelNodes.length}, readyForAnimation=false); preserve PBR maps, do not drive dead wheels as articulated, and either supply an articulated 4-wheel GLB or mount replacement PBR wheels on a clean wheel-less chassis.`,
     );
   }
 
@@ -595,6 +544,7 @@ export function buildActorContractFromInspection(params: {
     ...(params.hasSmoothNormals !== undefined ? { hasSmoothNormals: params.hasSmoothNormals } : {}),
     wheelNodes,
     ...(params.wheelNodeIndices ? { wheelNodeIndices: [...params.wheelNodeIndices] } : {}),
+    ...(params.wheelFit ? { wheelFit: params.wheelFit } : {}),
     meshCount,
     materialCount,
     rigStatus,
@@ -663,6 +613,158 @@ export function resolveActorRuntimeBudget(role: ActorRole, budgetTier?: ActorBud
   return ACTOR_ROLE_BUDGETS[tier];
 }
 
+export interface ResolveActorBudgetInput {
+  readonly role?: ActorRole | undefined;
+  readonly budgetTier?: ActorBudgetTier | undefined;
+  readonly assetTier?: Model3dAssetTier | undefined;
+  readonly profile?: GlbRuntimeProfile | undefined;
+  readonly slotId?: string | null | undefined;
+  readonly slotLabel?: string | null | undefined;
+  readonly actorId?: string | null | undefined;
+  readonly outputPath?: string | null | undefined;
+  readonly inputPath?: string | null | undefined;
+  readonly prompt?: string | null | undefined;
+  readonly maxTriangles?: number | undefined;
+  readonly maxTextureDimension?: number | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly draco?: boolean | undefined;
+  readonly preserveOriginalGeometry?: boolean | undefined;
+  readonly textureEncoding?: "webp" | "preserve" | undefined;
+}
+
+export interface ResolvedActorBudget {
+  readonly role: ActorRole;
+  readonly budgetTier: ActorBudgetTier;
+  readonly assetTier: Model3dAssetTier;
+  readonly maxTriangles: number;
+  readonly maxTextureDimension: number;
+  readonly maxBytes: number;
+  readonly draco: boolean;
+  readonly textureEncoding: "webp" | "preserve";
+  readonly explicitTriangles: boolean;
+  readonly explicitTextureDimension: boolean;
+  readonly explicitBytes: boolean;
+  readonly explicitDraco: boolean;
+  readonly preserveOriginalGeometry: boolean;
+}
+
+/**
+ * Single authoritative budget resolver shared across generation, recovery, runtime intake,
+ * actor normalization, and slot adoption:
+ * - Standard runtime models: 50,000 tris / 2,048 px / Draco
+ * - Hero / player-controlled subjects (racing car, character, ship, spacecraft): 100,000 tris / 2,048 px / Draco
+ * - Role stays decoupled from usage tier (`role: "vehicle_prop"` + `budgetTier: "hero"` -> 100K).
+ * - Explicit caller overrides (`maxTriangles`, `maxTextureDimension`, `maxBytes`, `draco`, `preserveOriginalGeometry`)
+ *   are always preserved and never silently reverted to defaults.
+ */
+export function resolveActorPipelineBudget(input: ResolveActorBudgetInput = {}): ResolvedActorBudget {
+  const role: ActorRole =
+    input.role ??
+    (input.profile === "articulated-vehicle"
+      ? "vehicle_prop"
+      : input.profile === "animated-humanoid"
+        ? "humanoid_actor"
+        : "environment_prop");
+  if (!["humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"].includes(role)) {
+    throw new Error(`Invalid actor role: ${String(role)}`);
+  }
+  if (input.budgetTier !== undefined && !ACTOR_BUDGET_TIERS.includes(input.budgetTier)) {
+    throw new Error(`Unknown actor budgetTier: ${String(input.budgetTier)}`);
+  }
+  if (input.assetTier !== undefined && input.assetTier !== "standard" && input.assetTier !== "hero") {
+    throw new Error(`Unknown assetTier: ${String(input.assetTier)}`);
+  }
+
+  let budgetTier: ActorBudgetTier;
+  let assetTier: Model3dAssetTier;
+  if (input.budgetTier !== undefined) {
+    budgetTier = input.budgetTier;
+    assetTier = input.assetTier ?? (budgetTier === "hero" ? "hero" : "standard");
+  } else if (input.assetTier !== undefined) {
+    assetTier = input.assetTier;
+    budgetTier = assetTier === "hero" ? "hero" : role;
+  } else {
+    const inferred = classifyModel3dAssetTier({
+      slotId: input.slotId ?? input.actorId,
+      slotLabel: input.slotLabel,
+      outputPath: input.outputPath ?? input.inputPath,
+      prompt: input.prompt,
+    });
+    // Environment props never silently promote to hero unless explicitly opted in via budgetTier/assetTier.
+    if (inferred === "hero" && input.role !== "environment_prop") {
+      assetTier = "hero";
+      budgetTier = "hero";
+    } else {
+      assetTier = "standard";
+      budgetTier = role;
+    }
+  }
+
+  const base = resolveActorRuntimeBudget(role, budgetTier);
+  const explicitTriangles = input.maxTriangles !== undefined;
+  const maxTriangles = input.maxTriangles ?? base.maxTriangles;
+  if (!Number.isSafeInteger(maxTriangles) || maxTriangles < 100 || maxTriangles > 300_000) {
+    throw new Error("Actor maxTriangles must be an integer from 100 to 300000");
+  }
+  const explicitTextureDimension = input.maxTextureDimension !== undefined;
+  const maxTextureDimension = input.maxTextureDimension ?? base.maxTextureDimension;
+  if (!Number.isSafeInteger(maxTextureDimension) || maxTextureDimension < 256 || maxTextureDimension > 4096) {
+    throw new Error("Actor maxTextureDimension must be an integer from 256 to 4096");
+  }
+  const explicitBytes = input.maxBytes !== undefined;
+  const maxBytes = input.maxBytes ?? base.maxBytes;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error("Runtime byte budget must be a positive integer");
+  }
+  const preserveOriginalGeometry = input.preserveOriginalGeometry === true;
+  const explicitDraco = input.draco !== undefined;
+  const draco = input.draco ?? (preserveOriginalGeometry ? false : MODEL3D_DRACO_DEFAULT);
+  const textureEncoding: "webp" | "preserve" = input.textureEncoding ?? "preserve";
+
+  return {
+    role,
+    budgetTier,
+    assetTier,
+    maxTriangles,
+    maxTextureDimension,
+    maxBytes,
+    draco,
+    textureEncoding,
+    explicitTriangles,
+    explicitTextureDimension,
+    explicitBytes,
+    explicitDraco,
+    preserveOriginalGeometry,
+  };
+}
+
+export type ActorProcessingRoute =
+  | "passthrough-copy"
+  | "json-root-trs"
+  | "wasm-optimize"
+  | "local-autorig"
+  | "blender-normalize"
+  | "contract-sidecar";
+
+export interface ActorFidelityMetrics {
+  readonly route: ActorProcessingRoute;
+  readonly budgetTier: ActorBudgetTier;
+  readonly assetTier: Model3dAssetTier;
+  readonly requestedMaxTriangles: number | null;
+  readonly inputTriangles: number;
+  readonly outputTriangles: number;
+  readonly requestedMaxTextureDimension: number | null;
+  readonly textureEncoding: "webp" | "preserve";
+  readonly inputBytes: number;
+  readonly outputBytes: number;
+  readonly inputBinSha256: string | null;
+  readonly outputBinSha256: string | null;
+  readonly binPreserved: boolean;
+  readonly dracoRequested: boolean;
+  readonly dracoCoverage: GlbDracoCoverageReport;
+  readonly textures: readonly GlbTextureAuditEntry[];
+}
+
 export interface ProcessActorGlbOptions {
   workspaceDir: string;
   inputRelPath: string;
@@ -675,20 +777,26 @@ export interface ProcessActorGlbOptions {
   bakeSmoothNormals?: boolean;
   targetHeightMeters?: number;
   budgetTier?: ActorBudgetTier;
+  /** Optional usage tier alias (`"hero"` -> 100K/2K/Draco, `"standard"` -> 50K/2K/Draco). */
+  assetTier?: Model3dAssetTier;
   maxTriangles?: number;
   maxTextureDimension?: number;
-  /** Encode runtime textures to EXT_texture_webp (Color q85; Normal/ORM lossless VP8L) when derived or requested. */
+  /** Default `"preserve"` keeps compliant embedded textures byte-identical; `"webp"` forces WebP encoding. */
   textureEncoding?: "webp" | "preserve";
   /** Skip automatic role-based geometry/texture reduction when explicitly keeping source detail. */
   preserveOriginalGeometry?: boolean;
   autoRig?: boolean;
+  /** Enable/disable zero-Blender discrete connected-component four-wheel separation on vehicle_prop (default true when writing to a separate output). */
+  detachWheels?: boolean;
   rigidAttachments?: boolean;
   smoothWeights?: boolean;
   configuredBlenderPath?: string;
+  /** Explicit opt-in to use Blender for special repairs (legacy materials or offline baking). */
+  useBlender?: boolean;
   scriptPath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
-  /** Prefer WASM normalization and runtime styling when offline rigging or material conversion is unnecessary. */
+  /** Prefer zero-Blender WASM normalization (defaults to true for unrigged static/vehicle assets). */
   preferWasm?: boolean;
   /** Center an off-axis model even if its height and ground plane already match. */
   centerOnOrigin?: boolean;
@@ -704,11 +812,14 @@ export interface ProcessActorGlbOptions {
   useWorkerThread?: boolean;
   /** Optional test hook to invoke a controlled helper instead of system Blender. */
   spawnSpec?: BlenderSpawnSpec;
+  /** Internal test hook to simulate Draco encoder unavailability (`null`). */
+  _dracoEncoderOverride?: unknown | null;
 }
 
 export interface ProcessActorGlbResult {
   ok: true;
   mode: "blender-normalized" | "wasm-normalized" | "local-autorig" | "contract-sidecar";
+  processingRoute: ActorProcessingRoute;
   inputPath: string;
   outputPath: string;
   contractPath: string;
@@ -718,6 +829,8 @@ export interface ProcessActorGlbResult {
   readyForAnimation: boolean;
   inspection: GlbInspectionReport;
   contract: ActorContractFile;
+  metrics: ActorFidelityMetrics;
+  wheelSeparation?: Omit<SeparateVehicleWheelsResult, "bytes">;
   rigResult?: Omit<LocalHumanoidRigResult, "bytes">;
   warnings: string[];
 }
@@ -732,6 +845,7 @@ function validateDestination(file: string): void {
 
 async function publishActorFiles(root: string, files: Map<string, Buffer>, signal?: AbortSignal): Promise<void> {
   const staged: { destination: string; directory: string; next: string; backup?: string; published: boolean }[] = [];
+  const keepRecovery = new Set<string>();
   try {
     for (const [relative, bytes] of files) {
       const destination = await resolveWorkspacePath(root, relative, { allowMissingLeaf: true });
@@ -752,25 +866,40 @@ async function publishActorFiles(root: string, files: Map<string, Buffer>, signa
     }
     signal?.throwIfAborted();
     for (const entry of staged) {
-      validateDestination(entry.destination);
-      validateDestination(entry.next);
-      renameSync(entry.next, entry.destination);
+      await renameWithWindowsRetry(entry.next, entry.destination, undefined, () => {
+        validateDestination(entry.destination);
+        validateDestination(entry.next);
+      });
       entry.published = true;
     }
   } catch (err) {
+    const rollbackFailures: unknown[] = [];
     for (const entry of staged.reverse()) {
       if (!entry.published) continue;
-      validateDestination(entry.destination);
-      if (entry.backup) {
-        validateDestination(entry.backup);
-        renameSync(entry.backup, entry.destination);
-      } else unlinkSync(entry.destination);
+      try {
+        if (entry.backup) {
+          const backup = entry.backup;
+          await renameWithWindowsRetry(backup, entry.destination, undefined, () => {
+            validateDestination(entry.destination);
+            validateDestination(backup);
+          });
+        } else {
+          validateDestination(entry.destination);
+          unlinkSync(entry.destination);
+        }
+      } catch (rollbackError) {
+        keepRecovery.add(entry.directory);
+        rollbackFailures.push(rollbackError);
+      }
     }
+    if (rollbackFailures.length) throw new AggregateError([err, ...rollbackFailures],
+      `Actor publication rollback failed. Recovery files retained in ${[...keepRecovery].join(", ")}`);
     throw err;
   } finally {
     for (const { directory } of staged) {
+      if (keepRecovery.has(directory)) continue;
       assertNoSymlinkPathSync(directory, { leaf: "directory" });
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
   }
 }
@@ -891,7 +1020,26 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   if (options.textureEncoding !== undefined && options.textureEncoding !== "webp" && options.textureEncoding !== "preserve") {
     throw new Error("Invalid actor textureEncoding");
   }
-  const roleBudget = isSourceMaster || options.budgetTier !== undefined ? resolveActorRuntimeBudget(role, options.budgetTier) : undefined;
+  const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
+  const resolvedBudget = resolveActorPipelineBudget({
+    role,
+    budgetTier: options.budgetTier,
+    assetTier: options.assetTier,
+    actorId,
+    outputPath,
+    inputPath,
+    maxTriangles: options.maxTriangles,
+    maxTextureDimension: options.maxTextureDimension,
+    draco: options.draco,
+    preserveOriginalGeometry: options.preserveOriginalGeometry,
+    textureEncoding: options.textureEncoding,
+  });
+  // In-place processing also serves older assets that only need a contract.
+  const isRuntimeDerivation = outputPath !== inputPath;
+  const useTierBudget = isRuntimeDerivation || options.budgetTier !== undefined || options.assetTier !== undefined;
+  const roleBudget = useTierBudget
+    ? resolveActorRuntimeBudget(role, resolvedBudget.budgetTier)
+    : undefined;
   const defaultBudget = options.preserveOriginalGeometry ? undefined : roleBudget;
   const styleMode = options.styleMode ?? (options.stylePreset === "cel-stylized" ? "stylized-cel" : "pbr");
   if (!["stylized-cel", "unbound-neon", "pbr"].includes(styleMode)) {
@@ -900,12 +1048,28 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const stylePreset: ActorStylePreset = styleMode === "stylized-cel" ? "cel-stylized" : "pbr";
   const targetHeight = options.targetHeightMeters ?? (role === "humanoid_actor" ? 1.75 : role === "creature_actor" ? 1.4 : 1.0);
   if (!Number.isFinite(targetHeight) || targetHeight <= 0) throw new Error("Invalid actor target height");
-  const actorId = options.actorId?.trim() || path.basename(outputPath, path.extname(outputPath));
   const signal = options.signal;
+  const readsDestination = async (rel: string): Promise<string | null> => {
+    const absolute = await resolveWorkspacePath(root, rel, { allowMissingLeaf: true });
+    validateDestination(absolute);
+    try {
+      return sha256Hex(await readRegularFileBounded(absolute, DEFAULT_MAX_GLB_FILE_BYTES, signal));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  const initialOutputHash = outputPath === inputPath ? null : await readsDestination(outputPath);
+  const initialContractHash = isRuntimeDerivation ? await readsDestination(contractPath) : null;
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
   const inputSha256 = sha256Hex(input);
+  const inputBinSha256 = extractGlbBinSha256(input);
   let bytes = input;
   let inspection = await inspectActorAsync(input, signal);
+  const inputTriangles = inspection.triangleCount;
+  const inputDracoCoverage = inspectGlbDracoCoverage(input);
+  const inputHasDraco = inputDracoCoverage.compressedPrimitives > 0 || inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
+  const inputFullDraco = inputDracoCoverage.fullCoverage;
   let previousLocalRig: ActorContractFile | undefined;
   if (inspection.hasSkinningAttributes) {
     const inputContractPath = inputPath.replace(/\.glb$/i, ".actor.json");
@@ -946,8 +1110,9 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   if (textureLimit !== undefined && (!Number.isSafeInteger(textureLimit) || textureLimit < 256 || textureLimit > 4096)) {
     throw new Error("Actor maxTextureDimension must be an integer from 256 to 4096");
   }
-  const textureEncoding: "webp" | "preserve" =
-    options.textureEncoding ?? (defaultBudget ? "webp" : "preserve");
+  // Default `textureEncoding: "preserve"` keeps compliant embedded textures byte-identical;
+  // only explicit `webp`, texture resize, or legacy material conversion transcodes textures.
+  const textureEncoding: "webp" | "preserve" = options.textureEncoding ?? "preserve";
   const needsMaterialUpgrade = inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness") === true;
   if (needsMaterialUpgrade && outputPath === inputPath) {
     throw new Error(`Converting legacy specular-glossiness materials requires a separate output path. ${separateOutputHint}`);
@@ -970,8 +1135,17 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   if (needsDecompress && outputPath === inputPath) {
     throw new Error(`Decoding a compressed source GLB requires a separate output path; original source is preserved. ${separateOutputHint}`);
   }
+  const wantDraco = options.draco ?? (inputHasDraco || needsSimplify ||
+    (resolvedBudget.draco && isRuntimeDerivation && !options.spawnSpec));
+  const needsDracoEncode = wantDraco && !inputFullDraco && !hasDeformation && inspection.triangleCount > 0;
+  const requireDraco = wantDraco && !hasDeformation && inspection.triangleCount > 0;
+  if (options.draco === true && needsDracoEncode && outputPath === inputPath) {
+    throw new Error(`Draco compression requires a separate output path; original source is preserved. ${separateOutputHint}`);
+  }
+
   let hasSmoothNormals = inspectGlbSmoothNormals(input);
   let mode: ProcessActorGlbResult["mode"] = "contract-sidecar";
+  let processingRoute: ActorProcessingRoute = outputPath === inputPath ? "contract-sidecar" : "passthrough-copy";
   let blenderVersion: string | null = null;
   const wantsSmoothNormals = options.bakeSmoothNormals ?? (styleMode === "stylized-cel");
   const needsStylePass = Boolean(
@@ -990,40 +1164,64 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     needsBoundsNormalization ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
-  const needsBlender = needsGeometryPass || needsTextureResize || needsTextureEncode;
-  if (needsBlender && (options.budgetTier !== undefined || options.textureEncoding === "webp") && outputPath === inputPath) {
+  const needsProcessing = needsGeometryPass || needsTextureResize || needsTextureEncode || needsDracoEncode;
+  if (
+    (needsBoundsNormalization || needsSimplify || needsTextureResize || needsTextureEncode || needsDecompress || needsMaterialUpgrade) &&
+    (options.budgetTier !== undefined || options.assetTier !== undefined || options.textureEncoding === "webp") &&
+    outputPath === inputPath
+  ) {
     throw new Error(`Actor optimization requires a separate output path; original source is preserved. ${separateOutputHint}`);
   }
-  const inputHasDraco = inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
   const canUseWasmFallback = !options.spawnSpec && !needsMaterialUpgrade;
+  const explicitBlenderRequested = Boolean(
+    options.useBlender === true ||
+    options.preferWasm === false ||
+    options.spawnSpec ||
+    (options.configuredBlenderPath && options.preferWasm !== true) ||
+    (hasDeformation && wantsSmoothNormals && !hasSmoothNormals && options.preferWasm !== true),
+  );
+  if (needsMaterialUpgrade && !explicitBlenderRequested) {
+    throw new Error(
+      "该 GLB 使用了已废弃的旧版 KHR_materials_pbrSpecularGlossiness 材质扩展，请重新导出为标准 glTF 2.0 PBR Metallic-Roughness 格式的 GLB 后导入。",
+    );
+  }
   const needsWasmTransform = Boolean(
     needsBoundsNormalization ||
     needsSimplify ||
     needsDecompress ||
     needsTextureResize ||
-    needsTextureEncode,
+    needsTextureEncode ||
+    needsDracoEncode,
   );
 
-  const runWasmNormalization = async (): Promise<void> => {
-    const wasmDraco =
-      options.draco ?? (inputHasDraco || (needsSimplify && !options.preserveOriginalGeometry));
+  const runWasmNormalization = async (overrideTextureEncoding?: "webp" | "preserve"): Promise<void> => {
+    const effectiveTextureEncoding = overrideTextureEncoding ?? textureEncoding;
+    const convertResizedToWebp =
+      effectiveTextureEncoding === "preserve" && needsTextureResize && options.textureEncoding !== "preserve";
     const wasmTargetPolycount = needsSimplify && hardTriangleLimit !== undefined
       ? hardTriangleLimit
       : Math.max(inspection.triangleCount, 50_000);
     const wasmRes = await optimizeGlbZeroBlender(input, {
       targetPolycount: wasmTargetPolycount,
       maxTextureDimension: textureLimit ?? 4096,
-      draco: wasmDraco,
+      draco: wantDraco,
+      requireDraco,
       ...(needsBoundsNormalization ? { targetHeightMeters: targetHeight, groundAndCenter: true } : {}),
-      textureEncoding,
+      textureEncoding: effectiveTextureEncoding,
+      convertResizedToWebp,
       skipSimplify: !needsSimplify,
+      forceSimplify: needsSimplify,
       preserveDeformationGeometry: true,
+      ...(options._dracoEncoderOverride !== undefined ? { _dracoEncoderOverride: options._dracoEncoderOverride } : {}),
       ...(signal ? { signal } : {}),
     });
     bytes = Buffer.from(wasmRes.bytes.buffer, wasmRes.bytes.byteOffset, wasmRes.bytes.byteLength);
     inspection = await inspectActorAsync(bytes, signal);
     if (inspection.geometryVerified === false) {
       throw new Error("WASM actor normalization did not produce verified runtime geometry");
+    }
+    if (requireDraco && !inspectGlbDracoCoverage(bytes).fullCoverage) {
+      throw new Error("WASM actor normalization failed to produce full Draco coverage");
     }
     hasSmoothNormals = inspectGlbSmoothNormals(bytes);
     if (needsBoundsNormalization) {
@@ -1034,6 +1232,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     }
     warnings.push(...wasmRes.warnings);
     mode = "wasm-normalized";
+    processingRoute = "wasm-optimize";
     blenderVersion = null;
   };
 
@@ -1043,13 +1242,11 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const wantsLocalAutoRig = Boolean(
     role === "humanoid_actor" &&
     !hasAuthoredMotion &&
-    !options.spawnSpec &&
-    !options.configuredBlenderPath &&
-    !needsMaterialUpgrade &&
+    !explicitBlenderRequested &&
     (autoRig || options.landmarkOverrides !== undefined),
   );
 
-  if (needsBlender) {
+  if (needsProcessing) {
     let handledByLocalAutoRig = false;
     if (wantsLocalAutoRig) {
       // Tier 2 · Zero-Blender local auto-rigging: simplify static mesh first only when explicitly over budget.
@@ -1061,6 +1258,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           draco: false,
           textureEncoding: "preserve",
           skipSimplify: false,
+          forceSimplify: true,
           preserveDeformationGeometry: true,
           ...(signal ? { signal } : {}),
         });
@@ -1108,6 +1306,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
               maxTextureDimension: textureLimit ?? 4096,
               draco: options.draco ?? (defaultBudget ? derivedBytes.length > defaultBudget.maxBytes : false),
               textureEncoding,
+              convertResizedToWebp: textureEncoding === "preserve" && needsTextureResize && options.textureEncoding !== "preserve",
               skipSimplify: true,
               preserveDeformationGeometry: true,
               ...(signal ? { signal } : {}),
@@ -1136,6 +1335,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         }
         warnings.push(...localRes.warnings);
         mode = "local-autorig";
+        processingRoute = "local-autorig";
         rigRoute = "local-autorig";
         blenderVersion = null;
         localRigSummary = { ...localRigSummary, derivedGlbSha256: sha256Hex(bytes) };
@@ -1149,13 +1349,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     }
 
     if (!handledByLocalAutoRig) {
-      // autoRig: true NO LONGER disables the zero-Blender WASM/local path!
-      const preferWasm = wantsLocalAutoRig || Boolean(
-        options.preferWasm &&
-        canUseWasmFallback &&
-        !(options.bakeSmoothNormals === true && !hasSmoothNormals),
-      );
-      const blender = preferWasm
+      // Zero-Blender is the default for unrigged vehicle/static actors: NEVER probe or spawn Blender
+      // unless explicitly opted in (useBlender / preferWasm=false / configuredBlenderPath / spawnSpec / legacy material repair).
+      const useZeroBlenderRoute = !explicitBlenderRequested && canUseWasmFallback;
+      const blender = useZeroBlenderRoute
         ? undefined
         : options.spawnSpec
           ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
@@ -1183,7 +1380,9 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           if (!needsGeometryPass) extraFlags.push("--texture-only");
           if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
           if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
-          if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
+          if (textureEncoding === "webp" || (needsTextureResize && options.textureEncoding !== "preserve")) {
+            extraFlags.push("--texture-encoding", "webp");
+          }
           const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), autoRig ? "1" : "0", stylePreset, ...extraFlags], {
             cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
           });
@@ -1200,7 +1399,36 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
           if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1] - targetHeight) > tolerance) {
             throw new Error("Exported actor world bounds do not match the requested ground and height");
           }
+          // Blender Python GLB is an uncompressed intermediate artifact: finalize Draco & quality checks in Node.
+          const blenderOutputDeforming =
+            inspection.skinCount > 0 || inspection.hasSkinningAttributes || inspection.hasMorphTargets === true;
+          const wantsPostBlenderDraco = Boolean(
+            wantDraco &&
+            (!options.spawnSpec || options.draco === true || inputHasDraco) &&
+            (!blenderOutputDeforming || options.draco === true),
+          );
+          if (wantsPostBlenderDraco && !inspectGlbDracoCoverage(bytes).fullCoverage) {
+            const postDraco = await optimizeGlbZeroBlender(bytes, {
+              targetPolycount: Math.max(inspection.triangleCount, 100_000),
+              maxTextureDimension: 4096,
+              draco: true,
+              requireDraco: !blenderOutputDeforming,
+              textureEncoding: "preserve",
+              skipSimplify: true,
+              preserveDeformationGeometry: true,
+              ...(options._dracoEncoderOverride !== undefined ? { _dracoEncoderOverride: options._dracoEncoderOverride } : {}),
+              ...(signal ? { signal } : {}),
+            });
+            bytes = Buffer.from(postDraco.bytes.buffer, postDraco.bytes.byteOffset, postDraco.bytes.byteLength);
+            inspection = await inspectActorAsync(bytes, signal);
+            if (!inspection.geometryVerified || (!blenderOutputDeforming && !inspectGlbDracoCoverage(bytes).fullCoverage)) {
+              throw new Error("Post-Blender Node Draco finalization did not produce verified Draco output");
+            }
+            hasSmoothNormals = inspectGlbSmoothNormals(bytes);
+            warnings.push(...postDraco.warnings);
+          }
           mode = "blender-normalized";
+          processingRoute = "blender-normalize";
           rigRoute = inspection.hasSkinningAttributes ? (rigRoute ?? "blender-rig") : "static-preview";
           blenderVersion = blender.version;
         } finally { await rm(temp, { recursive: true, force: true }); }
@@ -1219,11 +1447,120 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
             "零 Blender WASM/契约路径将风格化着色与描边交由运行时材质接管。",
           );
         }
-        if (needsWasmTransform || (preferWasm && !needsStylePass)) {
+        // Fast path 1: Already-compliant Draco static GLB needing ONLY scale/ground/center -> safe GLB JSON root TRS (BIN unchanged!).
+        let handledByJsonRootTrs = false;
+        if (
+          inputFullDraco &&
+          inspection.geometryVerified === true &&
+          !needsDecompress &&
+          !needsSimplify &&
+          !needsTextureResize &&
+          !needsTextureEncode &&
+          !hasDeformation &&
+          inspection.animationCount === 0 &&
+          needsBoundsNormalization
+        ) {
+          const trs = normalizeDracoGlbViaJsonRootTrs(input, {
+            targetHeightMeters: targetHeight,
+            groundAndCenter: true,
+            centerXZ: true,
+            inspection,
+          });
+          if (trs.applied) {
+            const candidateInspection = await inspectActorAsync(trs.bytes, signal);
+            const tolerance = Math.max(0.002, targetHeight * 0.005);
+            const boundsOk = Boolean(
+              candidateInspection.bounds &&
+              Math.abs(candidateInspection.bounds.min[1]) <= tolerance &&
+              Math.abs(candidateInspection.bounds.max[1] - targetHeight) <= tolerance,
+            );
+            if (
+              candidateInspection.geometryVerified === true &&
+              candidateInspection.triangleCount === inspection.triangleCount &&
+              boundsOk &&
+              inspectGlbDracoCoverage(trs.bytes).fullCoverage
+            ) {
+              bytes = trs.bytes;
+              inspection = candidateInspection;
+              hasSmoothNormals = inspectGlbSmoothNormals(bytes);
+              mode = "wasm-normalized";
+              processingRoute = "json-root-trs";
+              blenderVersion = null;
+              handledByJsonRootTrs = true;
+            }
+          }
+        }
+        if (!handledByJsonRootTrs && needsWasmTransform) {
           await runWasmNormalization();
+          // If an uncompressed-texture asset exceeds byte budget under default preserve mode, try purpose-aware WebP encoding.
+          if (defaultBudget && bytes.length > defaultBudget.maxBytes && options.textureEncoding === undefined && sourceTextures?.canEncodeWebp) {
+            await runWasmNormalization("webp");
+          }
         }
       } else {
         warnings.push("已生成角色契约并在运行时进行尺寸与朝向规范化（无需安装外部 3D 软件）。");
+      }
+    }
+  }
+
+  // P1 · Zero-Blender vehicle wheel separation & honest actor-local wheelFit metadata.
+  let rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
+  let wheelFit: ActorWheelFit | undefined;
+  let wheelSeparationSummary: Omit<SeparateVehicleWheelsResult, "bytes"> | undefined;
+  if (role === "vehicle_prop") {
+    const vehicleCenter: readonly [number, number, number] = inspection.bounds
+      ? [
+          (inspection.bounds.min[0] + inspection.bounds.max[0]) * 0.5,
+          (inspection.bounds.min[1] + inspection.bounds.max[1]) * 0.5,
+          (inspection.bounds.min[2] + inspection.bounds.max[2]) * 0.5,
+        ]
+      : [0, 0, 0];
+    if (rigMeta.wheelNodes.length > 0 && rigMeta.wheelBounds && rigMeta.wheelBounds.length === rigMeta.wheelNodes.length) {
+      wheelFit = buildWheelFitFromDetectedNodes({
+        glbSha256: sha256Hex(bytes),
+        source: "glb-wheel-nodes",
+        vehicleCenter,
+        wheels: rigMeta.wheelBounds,
+      });
+    } else if (!hasDeformation && inspection.geometryVerified !== false && inspection.triangleCount >= 16) {
+      const canAttemptSeparation =
+        options.detachWheels !== false &&
+        outputPath !== inputPath &&
+        (!options.preserveOriginalGeometry || options.detachWheels === true) &&
+        !options.spawnSpec;
+      if (canAttemptSeparation) {
+        const sep = await separateVehicleWheelsZeroBlender(bytes, {
+          draco: wantDraco,
+          requireDraco,
+          ...(options._dracoEncoderOverride !== undefined ? { _dracoEncoderOverride: options._dracoEncoderOverride } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        const { bytes: separatedBytes, ...sepMeta } = sep;
+        wheelSeparationSummary = sepMeta;
+        if (sep.separated) {
+          bytes = separatedBytes;
+          inspection = await inspectActorAsync(bytes, signal);
+          rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
+          wheelFit = sep.wheelFit;
+          if (mode === "contract-sidecar") {
+            mode = "wasm-normalized";
+            processingRoute = "wasm-optimize";
+          }
+        } else {
+          wheelFit = sep.wheelFit;
+        }
+      } else {
+        try {
+          const { io } = await createConfiguredNodeIO(false);
+          const estDoc = await readOptimizationDocument(io, bytes);
+          wheelFit = estimateVehicleWheelFitFromDoc(
+            estDoc,
+            sha256Hex(bytes),
+            outputPath === inputPath ? "in-place-sidecar-estimate" : "wheel-separation-disabled",
+          );
+        } catch {
+          signal?.throwIfAborted();
+        }
       }
     }
   }
@@ -1238,6 +1575,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   if (defaultBudget && bytes.length > defaultBudget.maxBytes) {
     throw new Error(`Processed actor did not meet its file byte budget: ${bytes.length} bytes, limit ${defaultBudget.maxBytes}`);
   }
+  const outputDeforming = inspection.skinCount > 0 || inspection.hasSkinningAttributes || inspection.hasMorphTargets;
+  if (requireDraco && !outputDeforming && !inspectGlbDracoCoverage(bytes).fullCoverage) {
+    throw new Error("Processed actor failed required Draco compression coverage check");
+  }
   if (sourceTextures) {
     const out = bytes === input ? sourceTextures : inspectGlbTextures(bytes);
     const lostSlot = findLostTextureSlot(sourceTextures, out);
@@ -1251,7 +1592,27 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     }
   }
   const outputSha256 = sha256Hex(bytes);
-  const rigMeta = inspectGlbRigMetadata(bytes, role, inspection);
+  const outputBinSha256 = extractGlbBinSha256(bytes);
+  const outputDracoCoverage = inspectGlbDracoCoverage(bytes);
+  const outputTexturesAudit = inspectGlbTextureAudit(bytes);
+  const metrics: ActorFidelityMetrics = {
+    route: processingRoute,
+    budgetTier: resolvedBudget.budgetTier,
+    assetTier: resolvedBudget.assetTier,
+    requestedMaxTriangles: maxTriangles ?? null,
+    inputTriangles,
+    outputTriangles: inspection.triangleCount,
+    requestedMaxTextureDimension: textureLimit ?? null,
+    textureEncoding,
+    inputBytes: input.byteLength,
+    outputBytes: bytes.byteLength,
+    inputBinSha256,
+    outputBinSha256,
+    binPreserved: inputBinSha256 !== null && outputBinSha256 === inputBinSha256,
+    dracoRequested: wantDraco,
+    dracoCoverage: outputDracoCoverage,
+    textures: outputTexturesAudit,
+  };
   const rigProvenance = localRigSummary ? {
     rigOutcome: localRigSummary.status,
     rigReasonCodes: localRigSummary.reasonCodes,
@@ -1278,6 +1639,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     hasSmoothNormals,
     wheelNodes: rigMeta.wheelNodes,
     wheelNodeIndices: rigMeta.wheelNodeIndices,
+    ...(wheelFit ? { wheelFit } : {}),
     meshCount: rigMeta.meshCount,
     materialCount: rigMeta.materialCount,
     rigStatus: rigMeta.rigStatus,
@@ -1310,6 +1672,14 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     const files = new Map<string, Buffer>();
     if (inputPath !== outputPath || bytes !== input) files.set(outputPath, bytes);
     files.set(contractPath, Buffer.from(JSON.stringify(contract, null, 2) + "\n"));
+    if (isRuntimeDerivation) {
+      for (const [relative, expected] of [[outputPath, initialOutputHash], [contractPath, initialContractHash]] as const) {
+        const current = await readsDestination(relative);
+        if (current !== expected && current !== sha256Hex(files.get(relative)!)) {
+          throw new WorkspaceFileHashConflictError(relative);
+        }
+      }
+    }
     const manifestAbs = await resolveWorkspacePath(root, manifestPath, { allowMissingLeaf: true });
     if (existsSync(manifestAbs)) {
       const manifest = AssetsManifestSchema.parse(JSON.parse((await readRegularFileBounded(manifestAbs, 2 * 1024 * 1024)).toString("utf8")));
@@ -1321,6 +1691,22 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     }
     await publishActorFiles(root, files, signal);
   });
-  return { ok: true, mode, inputPath, outputPath, contractPath, outputSha256, originalSourceGlbSha256, blenderVersion,
-    readyForAnimation: contract.readyForAnimation, inspection, contract, ...(localRigSummary ? { rigResult: localRigSummary } : {}), warnings: contract.warnings };
+  return {
+    ok: true,
+    mode,
+    processingRoute,
+    inputPath,
+    outputPath,
+    contractPath,
+    outputSha256,
+    originalSourceGlbSha256,
+    blenderVersion,
+    readyForAnimation: contract.readyForAnimation,
+    inspection,
+    contract,
+    metrics,
+    ...(wheelSeparationSummary ? { wheelSeparation: wheelSeparationSummary } : {}),
+    ...(localRigSummary ? { rigResult: localRigSummary } : {}),
+    warnings: contract.warnings,
+  };
 }

@@ -22,6 +22,13 @@ import {
   type HumanoidPoseController,
 } from "./index.js";
 import { sampleRenderedOceanHeight } from "./ocean-surface.js";
+import {
+  buildFallbackVehicleModel,
+  createVehicleWheelRigController,
+  getRegisteredVehicleWheelRigs,
+  type VehicleWheelFitContract,
+} from "./capabilities/action-driving/index.js";
+import type { RuntimeActorContract } from "./actor-loader.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -556,5 +563,237 @@ describe("@pressmake/three-runtime — Ocean Hydrofoil & Arcade Street Racing", 
     scenery.dispose();
     expect(disposeInstances.every(dispose => dispose.mock.calls.length === 1)).toBe(true);
     expect(scene.children).toHaveLength(0);
+  });
+
+  it("binds GLB 4-wheel rigs with exact deltaDistance/radius spin, front-only steer, stationary calipers, duplicate-mount protection, and clean disposal", () => {
+    const vehicle = buildFallbackVehicleModel(0xe11d48);
+    const controller = createVehicleWheelRigController({
+      modelRoot: vehicle,
+      attachStationaryCalipers: true,
+    });
+    expect(controller.mode).toBe("glb-wheels");
+    expect(controller.articulated).toBe(true);
+    expect(controller.wheelRig.wheelCount).toBe(4);
+    expect(controller.wheelRig.frontWheelCount).toBe(2);
+    expect(controller.wheelRig.rearWheelCount).toBe(2);
+    expect(controller.mount.caliperGroups).toHaveLength(4);
+    expect(getRegisteredVehicleWheelRigs().some((r) => r.wheelGroundGroup === controller.wheelGroundGroup)).toBe(true);
+
+    // Duplicate mount onto another wheelGroundGroup must throw rather than corrupt pivots
+    expect(() =>
+      createVehicleWheelRigController({
+        modelRoot: vehicle,
+        wheelGroundGroup: new THREE.Group(),
+      }),
+    ).toThrow(/already mounted/i);
+
+    // Straight forward + front left turn
+    const s1 = controller.step({ deltaDistance: 3.4, steerAngle: 0.34 });
+    expect(s1.steerAngleRad).toBeCloseTo(0.34, 5);
+    expect(s1.wheels).toHaveLength(4);
+    for (const w of s1.wheels) {
+      expect(w.spinRad).toBeCloseTo(3.4 / w.radius, 4);
+      expect(w.steerRad).toBeCloseTo(w.isFront ? 0.34 : 0, 5);
+      expect(w.hasStationaryCaliper).toBe(true);
+      expect(w.caliperSpinRad).toBe(0);
+    }
+
+    // Verify stationary calipers sit on steerPivot (NOT spinPivot) and front calipers steer without spinning
+    const reg = controller.mount.registryEntry!;
+    for (const w of reg.wheels) {
+      expect(w.caliperGroup?.parent).toBe(w.steerPivot);
+      expect(w.spinPivot.children).not.toContain(w.caliperGroup);
+      expect(w.spinPivot.rotation.x).toBeCloseTo(-(3.4 / w.radius), 4);
+      expect(w.caliperGroup!.rotation.x).toBe(0);
+      expect(w.steerPivot.rotation.y).toBeCloseTo(w.isFront ? 0.34 : 0, 5);
+    }
+
+    // Reverse travel decrements spin cleanly and updates front steer only
+    const s2 = controller.step({ deltaDistance: -1.7, steerAngle: -0.25 });
+    for (const w of s2.wheels) {
+      expect(w.spinRad).toBeCloseTo(1.7 / w.radius, 4);
+      expect(w.steerRad).toBeCloseTo(w.isFront ? -0.25 : 0, 5);
+      expect(w.caliperSpinRad).toBe(0);
+    }
+
+    // Disable freezes motion; enable resumes
+    controller.setEnabled(false);
+    const frozen = controller.step({ deltaDistance: 5.0, steerAngle: 0.5 });
+    expect(frozen.steerAngleRad).toBeCloseTo(-0.25, 5);
+    expect(frozen.wheels[0]!.spinRad).toBeCloseTo(s2.wheels[0]!.spinRad, 5);
+
+    // Reset returns all steer & spin pivots to zero
+    controller.setEnabled(true);
+    const resetSnap = controller.reset();
+    expect(resetSnap.steerAngleRad).toBe(0);
+    for (const w of resetSnap.wheels) {
+      expect(w.steerRad).toBe(0);
+      expect(w.spinRad).toBe(0);
+    }
+
+    // Dispose restores original wheel nodes, unregisters observable handle, and is idempotent
+    controller.dispose();
+    controller.dispose();
+    expect(getRegisteredVehicleWheelRigs().some((r) => r.wheelGroundGroup === controller.wheelGroundGroup)).toBe(false);
+    for (const name of ["wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"]) {
+      const restored = vehicle.getObjectByName(name);
+      expect(restored?.parent).toBe(vehicle);
+      expect(restored?.userData.pressmakeWheelMounted).toBeUndefined();
+    }
+  });
+
+  it("mounts high-detail rounded-shoulder PBR replacement wheels from wheelFit with independent per-axle radii and stationary calipers", () => {
+    const chassis = new THREE.Group();
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.7, 4.6), new THREE.MeshStandardMaterial({ color: 0xdc2626 }));
+    hull.position.set(0, 0.55, 0);
+    chassis.add(hull);
+
+    const wheelFit: VehicleWheelFitContract = {
+      coordinateSpace: "actor-local",
+      source: "lower-quadrant-estimate",
+      articulated: false,
+      glbSha256: "a".repeat(64),
+      confidence: 0.72,
+      wheels: [
+        { slot: "FL", front: true, side: "left", center: [-0.88, 0.33, -1.52], radius: 0.33, width: 0.30, axis: [1, 0, 0], aabb: { min: [-1.03, 0, -1.85], max: [-0.73, 0.66, -1.19] }, confidence: 0.72, source: "lower-quadrant-estimate" },
+        { slot: "FR", front: true, side: "right", center: [0.88, 0.33, -1.52], radius: 0.33, width: 0.30, axis: [1, 0, 0], aabb: { min: [0.73, 0, -1.85], max: [1.03, 0.66, -1.19] }, confidence: 0.72, source: "lower-quadrant-estimate" },
+        { slot: "RL", front: false, side: "left", center: [-0.92, 0.36, 1.48], radius: 0.36, width: 0.40, axis: [1, 0, 0], aabb: { min: [-1.12, 0, 1.12], max: [-0.72, 0.72, 1.84] }, confidence: 0.72, source: "lower-quadrant-estimate" },
+        { slot: "RR", front: false, side: "right", center: [0.92, 0.36, 1.48], radius: 0.36, width: 0.40, axis: [1, 0, 0], aabb: { min: [0.72, 0, 1.12], max: [1.12, 0.72, 1.84] }, confidence: 0.72, source: "lower-quadrant-estimate" },
+      ],
+    };
+
+    const controller = createVehicleWheelRigController({
+      modelRoot: chassis,
+      wheelMode: "pbr-replacement",
+      wheelFit,
+      sidewallAccentColor: 0xe11d48,
+      caliperColor: 0xf59e0b,
+    });
+    expect(controller.mode).toBe("pbr-replacement");
+    expect(controller.articulated).toBe(true);
+    expect(controller.mount.caliperGroups).toHaveLength(4);
+
+    // Step 3.6m forward -> front (r=0.33) and rear (r=0.36) spin at their exact per-wheel radii
+    const snap = controller.step({ deltaDistance: 3.6, steerAngle: 0.28 });
+    const fl = snap.wheels.find((w) => w.slot === "FL")!;
+    const rl = snap.wheels.find((w) => w.slot === "RL")!;
+    expect(fl.spinRad).toBeCloseTo(3.6 / 0.33, 4);
+    expect(rl.spinRad).toBeCloseTo(3.6 / 0.36, 4);
+    expect(fl.steerRad).toBeCloseTo(0.28, 5);
+    expect(rl.steerRad).toBe(0);
+    expect(fl.caliperSpinRad).toBe(0);
+    expect(rl.caliperSpinRad).toBe(0);
+
+    const geoDisposers = controller.mount.ownedGeometries.map((g) => vi.spyOn(g, "dispose"));
+    const matDisposers = controller.mount.ownedMaterials.map((m) => vi.spyOn(m, "dispose"));
+    controller.dispose();
+    expect(geoDisposers.length).toBeGreaterThan(8);
+    expect(geoDisposers.every((spy) => spy.mock.calls.length === 1)).toBe(true);
+    expect(matDisposers.every((spy) => spy.mock.calls.length === 1)).toBe(true);
+  });
+
+  it("preserves the world pose of scaled donor wheels and moves authored calipers out of the spin pivots", () => {
+    const vehicle = buildFallbackVehicleModel(0xe11d48);
+    vehicle.scale.setScalar(1.6);
+    vehicle.position.set(3, 1, 2);
+    const wheel = vehicle.getObjectByName("wheel_fl")!;
+    const authoredCaliper = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.05, 0.04), new THREE.MeshStandardMaterial());
+    authoredCaliper.name = "Brake_Caliper_FL";
+    authoredCaliper.position.z = 0.04;
+    wheel.add(authoredCaliper);
+    vehicle.updateWorldMatrix(true, true);
+    const wheelBefore = wheel.matrixWorld.clone();
+    const caliperBefore = authoredCaliper.matrixWorld.clone();
+
+    const controller = createVehicleWheelRigController({ modelRoot: vehicle, wheelMode: "pbr-replacement" });
+    expect(controller.mode).toBe("glb-wheels");
+    expect(() => vehicle.clone()).not.toThrow();
+    expect(() => createVehicleWheelRigController({ modelRoot: vehicle, wheelGroundGroup: controller.wheelGroundGroup }))
+      .toThrow(/already mounted/i);
+    vehicle.updateWorldMatrix(true, true);
+    for (const [actual, expected] of [[wheel.matrixWorld, wheelBefore], [authoredCaliper.matrixWorld, caliperBefore]] as const) {
+      actual.elements.forEach((value, i) => expect(value).toBeCloseTo(expected.elements[i]!, 8));
+    }
+    const front = controller.mount.registryEntry!.wheels.find(entry => entry.slot === "FL")!;
+    expect(authoredCaliper.parent).toBe(front.caliperGroup);
+    expect(front.caliperGroup!.parent).toBe(front.steerPivot);
+    const step = controller.step({ deltaDistance: 0.4 });
+    expect(step.wheels.find(entry => entry.slot === "FL")!.radius).toBeCloseTo(front.radius * 1.6, 8);
+    expect(front.spinPivot.rotation.x).toBeCloseTo(-0.4 / (front.radius * 1.6), 8);
+    authoredCaliper.matrixWorld.elements.forEach((value, i) => expect(value).toBeCloseTo(caliperBefore.elements[i]!, 8));
+    controller.dispose();
+    expect(authoredCaliper.parent).toBe(wheel);
+    expect(wheel.parent).toBe(vehicle);
+  });
+
+  it("honestly downgrades legacy vehicle_prop sidecars claiming readyForAnimation=true on fused single-mesh GLBs and rejects malformed wheelFit", async () => {
+    vi.stubGlobal("window", {});
+    const fusedScene = new THREE.Group();
+    const singleMesh = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.0, 4.4), new THREE.MeshStandardMaterial());
+    singleMesh.name = "FusedCarBody";
+    fusedScene.add(singleMesh);
+    const fusedGltf: GLTF = {
+      animations: [],
+      scene: fusedScene,
+      scenes: [fusedScene],
+      cameras: [],
+      asset: {},
+      parser: {} as GLTF["parser"],
+      userData: {},
+    };
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockResolvedValue(fusedGltf);
+
+    const buggyLegacyContract: RuntimeActorContract = {
+      ...contract,
+      actorId: "legacy-f1",
+      role: "vehicle_prop",
+      recommendedScale: 1,
+      pivotOffsetY: 0,
+      pivotGrounded: true,
+      jointCount: 0,
+      readyForAnimation: true,
+      rigStatus: "articulated-wheels",
+      wheelNodes: ["Ghost_Wheel_FL", "Ghost_Wheel_FR", "Ghost_Wheel_RL", "Ghost_Wheel_RR"],
+      wheelFit: {
+        coordinateSpace: "actor-local",
+        source: "glb-wheel-nodes",
+        articulated: true,
+        glbSha256: "b".repeat(64),
+        confidence: 0.9,
+        wheels: [],
+      },
+    };
+    const actor = loadActorWithContract({ glbUrl: "legacy-f1.glb", contract: buggyLegacyContract });
+    const loaded = await actor.ready;
+    expect(loaded.status).toBe("loaded");
+    const loadedContract = loaded.contract as RuntimeActorContract;
+    expect(loadedContract.readyForAnimation).toBe(false);
+    expect(loadedContract.rigStatus).toBe("fused-single-mesh");
+    expect(loadedContract.wheelNodes).toEqual([]);
+    expect(loadedContract.wheelFit?.articulated).toBe(false);
+    actor.dispose();
+
+    // Malformed wheelFit (negative radius) is rejected before replacing fallback
+    const badContract = {
+      ...buggyLegacyContract,
+      wheelFit: {
+        coordinateSpace: "actor-local",
+        source: "lower-quadrant-estimate",
+        articulated: false,
+        glbSha256: "c".repeat(64),
+        confidence: 0.5,
+        wheels: [
+          { slot: "FL", front: true, side: "left", center: [0, 0, 0], radius: -0.3, width: 0.25, axis: [1, 0, 0], aabb: { min: [0, 0, 0], max: [1, 1, 1] }, confidence: 0.5, source: "lower-quadrant-estimate" },
+        ],
+      },
+    } as unknown as ActorContract;
+    const fallback = new THREE.Group();
+    const badActor = loadActorWithContract({
+      glbUrl: "bad.glb",
+      contract: badContract,
+      fallbackBuilder: () => ({ root: fallback }),
+    });
+    expect(await badActor.ready).toMatchObject({ status: "fallback", root: fallback, contract: null });
+    badActor.dispose();
   });
 });
