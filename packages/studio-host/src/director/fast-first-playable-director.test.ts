@@ -85,6 +85,9 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
 
     const seenFamilies = new Set<string>();
 
+    // Warm up once before measuring steady-state routing latency to avoid V8 JIT cold-start jitter on CI.
+    planFastFirstPlayable({ prompt: samples[0]!.prompt });
+
     for (const s of samples) {
       const plan = planFastFirstPlayable({ prompt: s.prompt });
       expect(plan.routingDurationMs).toBeLessThan(25);
@@ -280,6 +283,9 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       { prompt: "Build a brass clockwork game where you rotate gears to fix a brass clock.", presetId: "brass-clock" },
       { prompt: "Turn the coupled brass gears to repair a brass mantel clock.", presetId: "brass-clock" },
     ] as const;
+
+    // Warm up once before collecting p95 samples so isolated test runs avoid cold-start JIT skew.
+    planFastFirstPlayable({ prompt: positiveCases[0]!.prompt });
 
     const durations: number[] = [];
     for (let round = 0; round < 3; round += 1) {

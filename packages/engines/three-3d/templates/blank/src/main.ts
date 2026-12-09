@@ -103,7 +103,9 @@ if (root) {
         heroGroup = hero;
         heroVisual = visual;
       },
-      onReset() {
+      onReset(ctx, seed) {
+        void ctx;
+        void seed;
         simTime = 0;
         heroYaw = 0;
         heroLift = 0;
@@ -120,7 +122,8 @@ if (root) {
         heroYaw = simTime * 0.55 + pulseEnergy * 0.4;
         heroLift = Math.sin(simTime * 1.8) * 0.08 + pulseEnergy * 0.14;
       },
-      onFrame(ctx) {
+      onFrame(ctx, dt) {
+        void dt;
         if (!heroVisual) return;
         heroVisual.rotation.y = ctx.reducedMotion ? 0 : heroYaw;
         heroVisual.position.y = ctx.reducedMotion ? 0 : heroLift;
