@@ -245,6 +245,30 @@ export async function runGpuPathProbeSmoke(params: {
     const created = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: "GPU Probe Cove", skeletonId: "sunlit-cove", autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
+    const workspaceReady = (await params.win.webContents.executeJavaScript(
+      `(async () => {
+        const api = window.__PM_WORKBENCH_TEST__;
+        await api.syncFromHost();
+        api.enterWorkspace?.("game");
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const state = api.getState();
+        const rect = api.getStageBoxRect();
+        return {
+          surface: state.surface,
+          activeTab: state.activeTab,
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        };
+      })()`,
+    )) as { surface?: string; activeTab?: string; width: number; height: number };
+    if (
+      workspaceReady.surface !== "workspace" ||
+      workspaceReady.activeTab !== "game" ||
+      workspaceReady.width < 16 ||
+      workspaceReady.height < 16
+    ) {
+      throw new Error(`GPU probe workspace stage did not become visible: ${JSON.stringify(workspaceReady)}`);
+    }
     const preview = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(created.project.projectId)}, projectSessionId: ${JSON.stringify(created.projectSessionId)} })`,
     )) as PreviewSessionInfo;
@@ -298,7 +322,13 @@ export async function runGpuPathProbeSmoke(params: {
           gpuProbe.phase === "playing" &&
           gpuProbe.tick >= 4,
       ),
-      JSON.stringify({ mounted: mounted?.bridge?.mode, ...gpuProbe }),
+      JSON.stringify({
+        mounted: mounted?.bridge?.mode,
+        surface: workspaceReady.surface,
+        stageWidth: workspaceReady.width,
+        stageHeight: workspaceReady.height,
+        ...gpuProbe,
+      }),
     );
     const summary = {
       ok: true,

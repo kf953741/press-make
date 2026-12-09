@@ -1221,6 +1221,37 @@ function startWorkbench(): void {
   }
 
   function exposeTestHook(): void {
+    const syncFromHost = async (opts?: { workspaceTab?: WorkbenchTab }): Promise<StudioProjectSnapshot | null> => {
+      const hadProject = Boolean(projectState.snapshot);
+      const snap = await projects.refreshSnapshot();
+      if (snap) {
+        if (!hadProject && shellState.surface === "home") {
+          transitionSurface("workspace", opts?.workspaceTab ? { tab: opts.workspaceTab } : undefined);
+        }
+        tuning.syncDraftFromSnapshot();
+        projects.renderRail();
+        tuning.renderTuningPanel();
+        assets.renderAssetsPanel();
+        revisions.renderVersionPopover();
+        stream.renderStream();
+        updateStatusChrome();
+      }
+      return snap;
+    };
+
+    const ensureWorkspaceStageForTestMount = async (): Promise<void> => {
+      if (!projectState.snapshot) {
+        await syncFromHost({ workspaceTab: "game" });
+      }
+      if (projectState.snapshot) {
+        if (shellState.surface !== "workspace" || shellState.activeTab !== "game") {
+          transitionSurface("workspace", { tab: "game" });
+        }
+        // Flush CSS grid layout so #stage-frame has non-zero dimensions before iframe navigation.
+        dom.stageFrameBox.getBoundingClientRect();
+      }
+    };
+
     window.__PM_WORKBENCH_TEST__ = {
       getState: () => {
         const firstSlider = dom.quickSliders.querySelector<HTMLInputElement>("input[type='range']");
@@ -1294,11 +1325,7 @@ function startWorkbench(): void {
       setPickMode: (active: boolean) => preview.setPickMode(active),
       clearSelection: () => preview.clearSelectionUi(),
       mountPreview: async (previewInfo: PreviewSessionInfo, enableBridge = true) => {
-        if (projectState.snapshot && projectState.snapshot.projectSessionId === previewInfo.projectSessionId) {
-          transitionSurface("workspace", { tab: "game" });
-        } else if (projectState.snapshot && shellState.surface !== "workspace") {
-          transitionSurface("workspace", { tab: "game" });
-        }
+        await ensureWorkspaceStageForTestMount();
         return stage.mount(dom.stageFrame, {
           preview: previewInfo,
           enableBridge,
@@ -1313,11 +1340,7 @@ function startWorkbench(): void {
         return { left: r.left, top: r.top, width: r.width, height: r.height };
       },
       swapAb: async (session: PreviewSessionInfo) => {
-        if (projectState.snapshot && projectState.snapshot.projectSessionId === session.projectSessionId) {
-          transitionSurface("workspace", { tab: "game" });
-        } else if (projectState.snapshot && shellState.surface !== "workspace") {
-          transitionSurface("workspace", { tab: "game" });
-        }
+        await ensureWorkspaceStageForTestMount();
         return stage.mount(dom.stageFrame, {
           preview: session,
           enableBridge: true,
@@ -1329,23 +1352,7 @@ function startWorkbench(): void {
       startAbCompare: (revA: number, revB: number) => preview.startAbCompare(revA, revB),
       switchAbSide: (side: "A" | "B") => preview.switchAbSide(side),
       exitAbCompare: () => preview.exitAbCompare(),
-      syncFromHost: async () => {
-        const hadProject = Boolean(projectState.snapshot);
-        const snap = await projects.refreshSnapshot();
-        if (snap) {
-          if (!hadProject && shellState.surface === "home") {
-            transitionSurface("workspace");
-          }
-          tuning.syncDraftFromSnapshot();
-          projects.renderRail();
-          tuning.renderTuningPanel();
-          assets.renderAssetsPanel();
-          revisions.renderVersionPopover();
-          stream.renderStream();
-          updateStatusChrome();
-        }
-        return snap;
-      },
+      syncFromHost: () => syncFromHost(),
       waitForInit: () => initReadyPromise,
     };
   }
