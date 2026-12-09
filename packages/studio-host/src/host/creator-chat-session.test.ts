@@ -236,6 +236,12 @@ describe("creator-chat-session — zero-Frozen-5 CodingSession wrapper", () => {
         const ts = new Date().toISOString();
         const stream =
           "计划修改 [主入口](file:///Users/alice/Library/Application Support/PressMake/candidate-staging/run-2/work/src/main.ts#L5) 完成。";
+        onEvent?.({
+          type: "assistant_delta",
+          attemptId: "unrelated-attempt",
+          text: "This text belongs to a different turn.",
+          timestamp: ts,
+        });
         // Feed 2 chars at a time to stress streaming boundary
         for (let i = 0; i < stream.length; i += 2) {
           onEvent?.({ type: "assistant_delta", attemptId: req.attemptId, text: stream.slice(i, i + 2), timestamp: ts });
@@ -273,6 +279,7 @@ describe("creator-chat-session — zero-Frozen-5 CodingSession wrapper", () => {
     for (const d of deltas) {
       expect(d).not.toMatch(/file:|candidate-staging|\/Users\/alice/i);
     }
+    expect(deltas).toHaveLength(1);
     expect(deltas.join("")).toBe("计划修改 主入口 (src/main.ts#L5) 完成。");
     expect(res.finalText).toBe("计划修改 主入口 (src/main.ts#L5) 完成。");
 

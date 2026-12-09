@@ -262,6 +262,8 @@ describe("prompt-budget — KV-cache layering, turnKind scoping & unified tool s
     expect(creatorCreateViaBlock.split(CREATOR_REPORTING_PROMPT_BLOCK)).toHaveLength(2);
     const layer1End = creatorCreateViaBlock.indexOf("\n\n");
     const layer1Prefix = creatorCreateViaBlock.slice(0, layer1End);
+    const developerLayer1 = devPrompt.slice(0, devPrompt.indexOf("\n\n"));
+    expect(layer1Prefix).toBe(`${developerLayer1}\n${CREATOR_REPORTING_PROMPT_BLOCK}`);
     expect(layer1Prefix).toContain(CREATOR_REPORTING_PROMPT_BLOCK);
     expect(creatorEditViaBlock.startsWith(layer1Prefix)).toBe(true);
     expect(creatorRepairViaBlock.startsWith(layer1Prefix)).toBe(true);

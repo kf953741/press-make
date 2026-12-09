@@ -42,9 +42,8 @@ import {
 import { computeCanonicalFingerprint, decodeStandardPngRgba, sha256Hex } from "@pressmake/protocol/node";
 import { extractChatHistoryFromSnapshot } from "./chat-history.js";
 import {
-  sanitizeLocalPathsForStorage,
+  sanitizeCreatorDisplayText,
   sanitizeSessionSnapshotVisibleText,
-  sanitizeStagingPathsInChatText,
   sanitizeVisibleChatItems,
 } from "./chat-sanitize.js";
 import { isProcessAlive } from "./lock.js";
@@ -813,7 +812,7 @@ export class LocalLedger {
     // Idempotent one-time historical cleanup of known human-visible text fields while preserving
     // revision numbers, CAS versions, source_rev/artifact digests, snapshot identity, and chat entry links.
     const sanitizedMarker = this.db
-      .prepare(`SELECT value FROM ledger_meta WHERE key = 'chat_sanitize_v1'`)
+      .prepare(`SELECT value FROM ledger_meta WHERE key = 'chat_sanitize_v2'`)
       .get() as { value: string } | undefined;
     if (!sanitizedMarker) {
       this.runTransaction(() => {
@@ -829,7 +828,7 @@ export class LocalLedger {
             if (!Array.isArray(parsed)) continue;
             const cleaned = sanitizeVisibleChatItems(parsed, "storage");
             const nextJson = JSON.stringify(cleaned);
-            if (nextJson !== row.items_json) {
+            if (cleaned.some((item, index) => item !== parsed[index])) {
               updateEntry.run(nextJson, row.entry_id);
             }
           } catch {
@@ -844,7 +843,7 @@ export class LocalLedger {
           `UPDATE revisions SET summary = ? WHERE project_id = ? AND revision = ?`,
         );
         for (const row of revRows) {
-          const cleaned = sanitizeLocalPathsForStorage(row.summary);
+          const cleaned = sanitizeCreatorDisplayText(row.summary, true);
           if (cleaned !== row.summary) {
             updateRevSummary.run(cleaned, row.project_id, row.revision);
           }
@@ -888,7 +887,7 @@ export class LocalLedger {
 
         this.db
           .prepare(
-            `INSERT INTO ledger_meta (key, value) VALUES ('chat_sanitize_v1', ?)
+            `INSERT INTO ledger_meta (key, value) VALUES ('chat_sanitize_v2', ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
           )
           .run(new Date().toISOString());
@@ -2089,7 +2088,7 @@ export class LocalLedger {
       prompt,
       ...(errorCode ? { errorCode } : {}),
       ...(typeof row.error_message === "string" && row.error_message.trim()
-        ? { errorMessage: sanitizeLocalPathsForStorage(row.error_message.trim()) }
+        ? { errorMessage: sanitizeCreatorDisplayText(row.error_message, true) }
         : {}),
       startedAt: String(row.started_at),
       ...(typeof row.finished_at === "string" ? { finishedAt: row.finished_at } : {}),
@@ -2181,7 +2180,7 @@ export class LocalLedger {
           params.failureCandidate?.candidateSourceRev ?? null,
           params.failureCandidate?.baseSourceRev ?? null,
           params.errorCode,
-          sanitizeLocalPathsForStorage(params.errorMessage),
+          sanitizeCreatorDisplayText(params.errorMessage, true),
           now,
           params.attemptId,
           params.projectId,
@@ -2792,7 +2791,7 @@ export class LocalLedger {
         alignSnapshotRevision(snapshot, nextRev),
         "storage",
       );
-      const sanitizedSummary = sanitizeLocalPathsForStorage(params.summary);
+      const sanitizedSummary = sanitizeCreatorDisplayText(params.summary, true) || "Game updated.";
       let artifactSourceRev: string | undefined;
       if (params.reuseParentEvidence) {
         const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
@@ -3969,7 +3968,7 @@ export class LocalLedger {
   }
 
   recordPrepareOriginalLink(link: ProjectPrepareOriginalTelemetryLink): boolean {
-    return this.runTransaction(() => {
+    return this.writePrepareOriginalTelemetry(() => {
       const safeTimings: Record<string, number> = {};
       for (const [key, val] of Object.entries(link.stageTimings)) {
         if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
@@ -3982,7 +3981,8 @@ export class LocalLedger {
             preparation_id, project_id, request_id, operation_id, first_attempt_id,
             provider_kind, provider, model_id, status, error_category,
             total_duration_ms, stage_timings_json, started_at_utc, finished_at_utc, linked_at_utc
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM prepare_original_telemetry WHERE project_id = ?)`,
         )
         .run(
           link.preparationId,
@@ -4000,6 +4000,7 @@ export class LocalLedger {
           link.startedAtUtc,
           link.finishedAtUtc ?? null,
           link.linkedAtUtc,
+          link.projectId,
         );
       return res.changes === 1;
     });
@@ -4007,7 +4008,7 @@ export class LocalLedger {
 
   attachFirstAttemptToPrepareOriginal(projectId: string, attemptId: string): boolean {
     if (!attemptId.trim()) return false;
-    return this.runTransaction(() => {
+    return this.writePrepareOriginalTelemetry(() => {
       const latest = this.db
         .prepare(
           `SELECT preparation_id, first_attempt_id
@@ -4027,6 +4028,15 @@ export class LocalLedger {
         .run(attemptId, latest.preparation_id, projectId);
       return res.changes === 1;
     });
+  }
+
+  private writePrepareOriginalTelemetry(write: () => boolean): boolean {
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      return write();
+    } finally {
+      this.db.exec("PRAGMA busy_timeout = 5000");
+    }
   }
 
   listPrepareOriginalLinks(projectId: string): ProjectPrepareOriginalTelemetryLink[] {
@@ -4161,7 +4171,7 @@ function mapRevisionRow(row: Record<string, unknown>): RevisionRecord {
     artifactDigestLabel: String(row.artifact_digest_label),
     evidenceId: String(row.evidence_id),
     piActiveLeafId: row.pi_active_leaf_id === null ? null : String(row.pi_active_leaf_id),
-    summary: sanitizeLocalPathsForStorage(String(row.summary)),
+    summary: sanitizeCreatorDisplayText(String(row.summary), true),
     ...(row.verification_track === "fast_tweak" || row.verification_track === "full_gate"
       ? { verificationTrack: row.verification_track }
       : {}),

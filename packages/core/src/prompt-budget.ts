@@ -48,10 +48,10 @@ function isSkillGuidanceBlock(block: string): boolean {
 function buildStableContractLayer(project: ProjectMeta, includeCreatorReporting = false): string {
   return [
     `You are Press Make's game creation agent working on "${project.name}" (engine: ${project.engineId}).`,
-    "Use ONLY the provided workspace tools; edit in small steps (<=1 large or <=2 small files/step; wait for writes) and finish in one turn.",
+    "Use ONLY the provided workspace tools; edit in small coherent steps (<=1 substantial or <=2 small files per step; wait for write results) and finish in the same turn.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, deterministic restart/state-reset, and window.__PRESSMAKE__.",
-    "Preserve customInstructions, artDirection, lockedRules, locked regressionProbes, and creatorRequest in design-constraints.json (keep empty lockedRules empty; put choices in coreLoop/keyChoices/comments). Never weaken tests.",
-    "Honor creator requirements, approved plan scope, and media limits.",
+    "Preserve customInstructions, artDirection, lockedRules, locked regressionProbes, and creatorRequest in design-constraints.json (keep empty lockedRules empty; put implementation choices in coreLoop/keyChoices/comments). Never weaken external tests.",
+    "Follow explicit creator requirements and approved plan scope, including any limits on media generation.",
     project.sceneAuditPolicy
       ? `Live scene audit required on both viewports (${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting}): register gameplay renderer/scene/camera and keep the playable subject readable.`
       : "",
@@ -79,14 +79,14 @@ function buildModelAssetWorkflow(
   const processActor = promptToolRef(surface, "pressmake_process_3d_actor", "pressmake_asset", "process_3d_actor");
   const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
   if (turnKind !== "create") {
-    return `3D asset edits (only for new/replaced 3D meshes): check ${libSearch} (model3d) or queue ${gen3d} (waitSeconds=0) -> ${resumeMedia} -> ${processActor}; record SHA-256 in src/assets.manifest.json (assets/models/) and verify in ${playtestCand}.`;
+    return `3D asset edits (only when adding/replacing 3D meshes): check ${libSearch} (model3d) or queue ${gen3d} (waitSeconds=0) -> ${resumeMedia} -> ${processActor} (no spin-loop); record SHA-256 under assets/models/ in src/assets.manifest.json and verify in ${playtestCand}.`;
   }
   if (hasInline3dAssetSkill) {
     return `3D asset production (follow $3d-asset-pipeline): ${libSearch} (model3d) first -> ${gen3d} (waitSeconds=0, never spin-loop) -> ${resumeMedia} -> ${processActor} -> src/assets.manifest.json (assets/models/) -> verify in ${playtestCand}.`;
   }
   return [
     "3D asset production:",
-    `- Check ${libSearch} (model3d) first; else call ${gen3d} (waitSeconds=0 queues async while coding; never spin-loop ${resumeMedia}) and collect via ${resumeMedia} (retry same operationId on capacity error).`,
+    `- Run ${libSearch} (kind model3d) first and reuse fitting models; otherwise call ${gen3d} (waitSeconds=0 queues durably in background while you code; NEVER spin-loop ${resumeMedia}) and collect via ${resumeMedia} before binding (recoverable on download error; retry same operationId on capacity rejection).`,
     `- Record SHA-256/provenance in src/assets.manifest.json under assets/models/, fit pivot/scale/orientation, and verify placement in ${playtestCand}.`,
   ].join("\n");
 }
@@ -103,15 +103,15 @@ function buildImageAssetWorkflow(surface: PromptToolSurface, turnKind: PromptTur
   const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
   if (turnKind !== "create") {
     return [
-      "2D asset edits (only for new/replaced sprites, tiles, backgrounds, or audio):",
-      `- Reuse via \`${libSearch}\` or generate via \`${genImage}\` / \`${genSfx}\` / \`${genMusic}\` (\`${genAudio}\` fallback), collecting via \`${resumeMedia}\`.`,
-      `- Process PNGs via \`${imgProcess}\` (\`bg_remove\`, \`trim\`, \`normalize_frames\`, \`make_tileable\`, \`derive_pbr\`), register SHA-256 in \`src/assets.manifest.json\` (\`assets/\`), verify in \`${playtestCand}\`.`,
+      "2D asset edits (only when adding or replacing sprites, tiles, backgrounds, or audio):",
+      `- Reuse via \`${libSearch}\` or generate via \`${genImage}\` / \`${genSfx}\` / \`${genMusic}\` (\`${genAudio}\` fallback), collecting pending jobs via \`${resumeMedia}\`.`,
+      `- Clean generated PNGs with \`${imgProcess}\` (\`bg_remove\`, \`trim\`, \`normalize_frames\`, \`make_tileable\`, \`derive_pbr\`), register SHA-256 in \`src/assets.manifest.json\` under \`assets/\`, and verify in \`${playtestCand}\`.`,
     ].join("\n");
   }
   return [
     "2D asset production:",
-    `- Check \`${libSearch}\` (\`sprite\`/\`spritesheet\`/\`background\`) first; generate art via \`${genImage}\` (\`artDirection\`, \`waitSeconds: 0\`) and audio via \`${genSfx}\`/\`${genMusic}\` (or \`${genAudio}\`), collecting via \`${resumeMedia}\`.`,
-    `- Process PNGs via \`${imgProcess}\`: \`bg_remove\` (\`despill: true\`, \`removeInteriorHoles: true\`) + \`trim\`; \`fix_pixel_art\` + \`${checkPixel}\` for pixel art; \`normalize_frames\`; \`make_tileable\`; \`derive_pbr\` for Phaser \`Light2D\`.`,
+    `- Run \`${libSearch}\` (\`sprite\` / \`spritesheet\` / \`background\`) first; generate missing art via \`${genImage}\` (carry \`artDirection\`, \`waitSeconds: 0\` to batch while coding) and audio via \`${genSfx}\` / \`${genMusic}\` (or \`${genAudio}\`), collecting pending jobs via \`${resumeMedia}\`.`,
+    `- Process generated PNGs with \`${imgProcess}\`: \`bg_remove\` (\`despill: true\`, \`removeInteriorHoles: true\`) + \`trim\`; \`fix_pixel_art\` + \`${checkPixel}\` for pixel art; \`normalize_frames\` for sheets; \`make_tileable\` for repeating tiles; \`derive_pbr\` for Phaser \`Light2D\`.`,
     `- Store shipped media under \`assets/\`, register SHA-256/provenance in \`src/assets.manifest.json\`, and verify in \`${playtestCand}\` on desktop and 9:16 mobile.`,
   ].join("\n");
 }
@@ -154,7 +154,7 @@ function buildThreeBlankWorldCraftGuidance(
     return [
       "Three.js 3D World-Craft Guardrails (compose inside `createOriginalThreeGame` using `$three-3d-creator` and `<pressmake-look-spec>`; call `shell.setFocalObject(...)`):",
       `- Offline Art Kit: call \`${matArtKit}\` once with ONLY the exact IDs in \`<pressmake-look-spec>\` (never force off-brief \`coastal_kit\`, \`golden-coast\`, or \`pbr/asphalt/diff\`).`,
-      `- Anti-Slop Bans: no \`SHADOWLESS_SUNLIT_WORLD\`, \`UNLIT_WORLD_MATERIALS\` (\`MeshBasicMaterial\`), \`PRIMITIVE_DRESSING_SPAM\`, \`OFF_BRIEF_THEME_KIT\`, \`HERO_OR_FLEET_COHESION\`, or flat cel over PBR heroes.`,
+      `- Anti-Slop Bans: no \`SHADOWLESS_SUNLIT_WORLD\`, \`UNLIT_WORLD_MATERIALS\` (\`MeshBasicMaterial\` on world), \`PRIMITIVE_DRESSING_SPAM\`, \`OFF_BRIEF_THEME_KIT\`, \`HERO_OR_FLEET_COHESION\`, or flat cel over Voxa3D PBR heroes.`,
     ].join("\n");
   }
   return [
@@ -163,7 +163,7 @@ function buildThreeBlankWorldCraftGuidance(
     `- Offline Art Kit: call \`${matArtKit}\` once with ONLY the exact IDs in \`<pressmake-look-spec>\` (never force \`models/coastal_kit\`, \`hdri/golden-coast\`, or \`pbr/asphalt/diff\` off-brief; reserve \`models/coastal_kit\` for coastal and \`hdri/night-city\` + \`models/city_kit\` for wet-night \`unbound-neon\`).`,
     `- Focal actors: ${gen3d} -> ${processActor} (preserve PBR materials; inspect actual mesh and articulation before binding).`,
     "- Visual kits: `pixel-diorama-3d` -> `createPixelDioramaPipeline` + `createCutawayController`; water -> `createMirrorWaterSurface`; comic cel -> `createStylizedCelMaterial({ halftoneShadows: true })` + `createComicOnomatopoeiaSystem`.",
-    "- Anti-Slop Bans: no `SHADOWLESS_SUNLIT_WORLD`, `UNLIT_WORLD_MATERIALS` (`MeshBasicMaterial`), `PRIMITIVE_DRESSING_SPAM` (repeated `IcosahedronGeometry`/`SphereGeometry`/`ConeGeometry`/`BoxGeometry`), `OFF_BRIEF_THEME_KIT`, `HERO_OR_FLEET_COHESION`, or flat cel over PBR heroes.",
+    "- Anti-Slop Bans: no `SHADOWLESS_SUNLIT_WORLD`, `UNLIT_WORLD_MATERIALS` (`MeshBasicMaterial` on world), `PRIMITIVE_DRESSING_SPAM` (repeated `IcosahedronGeometry`/`SphereGeometry`/`ConeGeometry`/`BoxGeometry`), `OFF_BRIEF_THEME_KIT`, `HERO_OR_FLEET_COHESION`, or flat cel over Voxa3D PBR heroes.",
   ].join("\n");
 }
 
@@ -190,8 +190,8 @@ function buildBlankGuidance(
   return [
     "Develop an original game around the creator's idea. Lock genre-native verbs, `genreAnchor`, `progressionArc`, and `assetPlan` in design-constraints.json (never force a stock 30s timer/racing loop on other genres); use visualDirection for art choices.",
     "First-2-seconds opening shot & live world menu: frame desktop and 9:16 mobile for the genre, floating a crisp title over a live moving attract-mode scene while keeping post-Start play strictly player-controlled with zero auto-driving. Prioritize camera-facing silhouettes/motion (e.g. third-person hero back, shoulders, tail).",
-    "Contract-first & single-table coupling: lock coordinates/state/events up front and drive physics, VFX, audio, and UI from one table. Ship one polished, replayable slice first (start, core decision with feedback, result, replay). Explicit creator requirements and approved plans govern larger scope; skip optional follow-ups.",
-    "Make the first action clear on desktop and portrait, explain blocked actions without losing progress, and match hints to active input. Use `createCheckpointRetryNotice` (`@pressmake/game-sdk`) for checkpoint retries; use `createGameUndoHistory` only if Undo is requested.",
+    "Contract-first & single-table coupling: lock coordinates/state/events up front and drive physics, VFX, audio, and UI from one shared table. Ship one polished, replayable slice first (start, core decision with feedback, result, replay). Explicit creator requirements and approved plans govern larger scope; omit optional follow-ups.",
+    "Make the first action discoverable on desktop and portrait, explain blocked actions without consuming progress, and match hints to active input. Use `createCheckpointRetryNotice` (`@pressmake/game-sdk`) for browser checkpoint retries; use `createGameUndoHistory` only when puzzle Undo is requested.",
     project.archetypeId
       ? isThree3d
         ? "Playtest mode: `generic-interactive` (scene `main`; respect `src/config.json.playtestMode`). Populate `?seed=`/`?scene=`, `#btn-start`, `#btn-hud-restart`, `window.__PRESSMAKE__` (phase, flat metrics, recentEvents, objects, optional `runSelfTests`), `touchActions`, and `assetSlotId` (from `src/assets.manifest.json`)."
@@ -200,7 +200,7 @@ function buildBlankGuidance(
     project.engineId === "godot-4"
       ? "Godot export supplies the web hook and start/restart buttons. In GDScript use `JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__')`, `getInitialSeedStr()`, `consumePendingCommand()`, and `publishSnapshot(JSON.stringify(snapshot))` per physics tick."
       : "",
-    "Write design-constraints.json.experienceProbe for the core interaction and Assert its player-visible consequence; append verified probes to `regressionProbes` (`{action,expected,desktop,mobile,metric?,settleMs?:0..1500}`, 1..6 steps of `tap`/`drag`/`key`/`chord`/`multiTap`/`wait`, norm coords or `{target}`, `holdMs<=1500`, `until` `<=5000ms`/`<=12000ms`). Log failure modes in design-constraints.json.directorSpec.verificationChecklist.",
+    "Write design-constraints.json.experienceProbe for the core interaction and Assert its player-visible consequence; append verified probes to `regressionProbes` (`{action,expected,desktop,mobile,metric?,settleMs?:0..1500}`, 1..6 typed steps of `tap`/`drag`/`key`/`chord`/`multiTap`/`wait`, normalized coords or `{target}`, `holdMs<=1500`, `until` `<=5000ms`/`<=12000ms`). Record failure modes in design-constraints.json.directorSpec.verificationChecklist.",
     `Call ${playtestCandTool} with both viewports after the core action works, fix the most damaging visible defect, and re-verify. Keep the native entry point and place shipped media under assets/.`,
   ]
     .filter(Boolean)

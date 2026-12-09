@@ -26,6 +26,7 @@ import {
   readDesignConstraintsFromSourceRev,
   resolveInvokedSkills,
   sanitizeLocalPathsForStorage,
+  sanitizeVisibleErrorMessage,
   type TurnExecutionResult,
 } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -55,7 +56,9 @@ import {
 import {
   createCreatorChatSession,
   sanitizePlanDisplayFields,
+  sanitizePlanText,
   sanitizeQuestionnaireDisplayFields,
+  throwVisibleTurnError,
 } from "../creator-chat-session.js";
 import type { PrepareOriginalStageObserver } from "../prepare-original-telemetry.js";
 
@@ -183,7 +186,7 @@ export async function enhancePromptOp(
   const req = EnhancePromptRequestSchema.parse(rawReq);
   if (!host.codingSessionFactory) {
     const err = new Error("未配置 AI 引擎：请在设置中连接本机 Codex、Claude Code 或填写模型 API Key。");
-    opts?.telemetryObserver?.onStageError("provider", err);
+    opts?.telemetryObserver?.onStageError("provider");
     throw err;
   }
   opts?.signal?.throwIfAborted();
@@ -257,12 +260,12 @@ export async function enhancePromptOp(
   try {
     tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-enhance-"));
   } catch (err) {
-    opts?.telemetryObserver?.onStageError("cleanup", err);
+    opts?.telemetryObserver?.onStageError("system");
     throw err;
   }
   const isolatedWorkspaceDir = path.join(tmpRoot, "workspace");
   const isolatedPrivateTmpDir = path.join(tmpRoot, "tmp");
-  const enhanceStreamGate = new SafePrefixStreamBuffer("storage");
+  const enhanceStreamGate = new SafePrefixStreamBuffer("creator");
   const onAbortStream = () => enhanceStreamGate.discard();
   opts?.signal?.addEventListener("abort", onAbortStream, { once: true });
   try {
@@ -270,7 +273,7 @@ export async function enhancePromptOp(
       await mkdir(isolatedWorkspaceDir, { recursive: true, mode: 0o700 });
       await mkdir(isolatedPrivateTmpDir, { recursive: true, mode: 0o700 });
     } catch (err) {
-      opts?.telemetryObserver?.onStageError("cleanup", err);
+      opts?.telemetryObserver?.onStageError("system");
       throw err;
     }
     opts?.signal?.throwIfAborted();
@@ -306,7 +309,7 @@ export async function enhancePromptOp(
         ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
       });
     } catch (err) {
-      opts?.telemetryObserver?.onStageError("provider", err);
+      opts?.telemetryObserver?.onStageError("provider");
       throw err;
     }
     opts?.telemetryObserver?.onServiceEntry({
@@ -317,7 +320,6 @@ export async function enhancePromptOp(
     });
     opts?.signal?.throwIfAborted();
 
-    let streamedChars = 0;
     const providerRunStartMs = performance.now();
     let recordedFirstChunk = false;
     let res: Awaited<ReturnType<CodingSession["run"]>>;
@@ -347,41 +349,28 @@ export async function enhancePromptOp(
           ...(opts?.signal ? { signal: opts.signal } : {}),
         },
         (ev) => {
-          if (ev.type === "assistant_delta" && ev.text) {
+          if (ev.type === "assistant_delta" && ev.attemptId === attemptId && ev.text) {
             if (!recordedFirstChunk) {
               recordedFirstChunk = true;
               opts?.telemetryObserver?.onProviderFirstChunk(performance.now() - providerRunStartMs);
             }
-            const safeDelta = enhanceStreamGate.push(ev.text);
-            if (safeDelta) {
-              streamedChars += safeDelta.length;
-              host.emit(
-                {
-                  type: "enhance_prompt_delta",
-                  requestId: enhanceRequestId,
-                  delta: safeDelta,
-                  totalChars: streamedChars,
-                },
-                attemptId,
-                enhanceRequestId,
-              );
-            }
+            enhanceStreamGate.push(ev.text);
           }
         },
       );
       await session.awaitSettled(attemptId);
     } catch (err) {
       enhanceStreamGate.discard();
-      opts?.telemetryObserver?.onStageError("provider", err);
-      throw err;
+      opts?.telemetryObserver?.onStageError("provider");
+      opts?.telemetryObserver?.onProviderSettled({ durationMs: performance.now() - providerRunStartMs });
+      if (opts?.signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+      throwVisibleTurnError(err);
     }
 
     opts?.telemetryObserver?.onProviderSettled({
       durationMs: performance.now() - providerRunStartMs,
       ...(res.provider ? { provider: res.provider } : {}),
       ...(res.modelId ? { modelId: res.modelId } : {}),
-      cancelled: Boolean(opts?.signal?.aborted || res.cancelled),
-      ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
     });
 
     if (opts?.signal?.aborted || res.cancelled) {
@@ -392,30 +381,15 @@ export async function enhancePromptOp(
     }
     if (res.errorMessage) {
       enhanceStreamGate.discard();
-      const err = new Error(sanitizeLocalPathsForStorage(res.errorMessage));
-      opts?.telemetryObserver?.onStageError("provider", err);
+      const err = new Error(sanitizeVisibleErrorMessage(res.errorMessage, "creator"));
+      opts?.telemetryObserver?.onStageError("provider");
       throw err;
     }
     if (!res.settled || res.disposition !== "settled") {
       enhanceStreamGate.discard();
       const err = new Error("AI 扩写未完整结束。");
-      opts?.telemetryObserver?.onStageError("provider", err);
+      opts?.telemetryObserver?.onStageError("provider");
       throw err;
-    }
-
-    const tailDelta = enhanceStreamGate.flush();
-    if (tailDelta) {
-      streamedChars += tailDelta.length;
-      host.emit(
-        {
-          type: "enhance_prompt_delta",
-          requestId: enhanceRequestId,
-          delta: tailDelta,
-          totalChars: streamedChars,
-        },
-        attemptId,
-        enhanceRequestId,
-      );
     }
 
     const parseStartMs = performance.now();
@@ -428,7 +402,7 @@ export async function enhancePromptOp(
 
       parsedResult = EnhancePromptResultSchema.parse({
         originalPrompt: req.prompt,
-        enhancedPrompt,
+        enhancedPrompt: preparingOriginal ? enhancedPrompt : sanitizePlanText(enhancedPrompt) || req.prompt,
         ...(res.provider ? { provider: res.provider } : {}),
         ...(res.modelId ? { modelId: res.modelId } : {}),
         ...(typeof res.costUsd === "number" && Number.isFinite(res.costUsd) && res.costUsd >= 0
@@ -442,10 +416,22 @@ export async function enhancePromptOp(
           : {}),
       });
     } catch (err) {
-      opts?.telemetryObserver?.onStageError("parse", err);
+      opts?.telemetryObserver?.onStageError("parse");
       throw err;
+    } finally {
+      opts?.telemetryObserver?.onEnhanceParsed(performance.now() - parseStartMs);
     }
-    opts?.telemetryObserver?.onEnhanceParsed(performance.now() - parseStartMs);
+    const tailDelta = enhanceStreamGate.flush();
+    // Preparation receives a structured JSON brief. Its display text is projected
+    // after interpretation in StudioHost, so the draft never displays raw JSON.
+    if (tailDelta && !preparingOriginal) {
+      host.emit({
+        type: "enhance_prompt_delta",
+        requestId: enhanceRequestId,
+        delta: tailDelta,
+        totalChars: tailDelta.length,
+      }, attemptId, enhanceRequestId);
+    }
     return parsedResult;
   } finally {
     opts?.signal?.removeEventListener("abort", onAbortStream);
@@ -457,11 +443,45 @@ export async function enhancePromptOp(
       } else {
         await rm(tmpRoot, { recursive: true, force: true });
       }
-      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs);
-    } catch (cleanupErr) {
-      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs, cleanupErr);
+      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs, false);
+    } catch {
+      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs, true);
     }
   }
+}
+
+type PlanQuestionnaire = NonNullable<StudioPlanTurnResult["questionnaire"]>;
+const planQuestionnaires = new WeakMap<object, Array<{
+  prompt: string;
+  baseSourceRev: string;
+  original: PlanQuestionnaire;
+  displayed: PlanQuestionnaire;
+}>>();
+
+function restoreQuestionnaireAnswers(
+  req: SubmitPlanTurnRequest,
+  ctx: object,
+  baseSourceRev: string,
+): Pick<SubmitPlanTurnRequest, "questionnaireAnswers" | "questionnaireQuestions"> {
+  const { questionnaireAnswers, questionnaireQuestions } = req;
+  if (!questionnaireAnswers || !questionnaireQuestions) return { questionnaireAnswers, questionnaireQuestions };
+  const prior = planQuestionnaires.get(ctx)?.findLast(({ prompt, baseSourceRev: rev, displayed }) =>
+    prompt === req.prompt && rev === baseSourceRev &&
+    displayed.questions.every((q) => questionnaireQuestions[q.id] === q.question),
+  );
+  if (!prior) return { questionnaireAnswers, questionnaireQuestions };
+  const answers = { ...questionnaireAnswers };
+  const questions = { ...questionnaireQuestions };
+  prior.displayed.questions.forEach((question, index) => {
+    const original = prior.original.questions[index]!;
+    const restore = (label: string) => original.options[question.options.indexOf(label)] ?? label;
+    const answer = answers[question.id];
+    if (answer !== undefined) {
+      answers[question.id] = typeof answer === "string" ? restore(answer) : answer.map(restore);
+    }
+    questions[question.id] = original.question;
+  });
+  return { questionnaireAnswers: answers, questionnaireQuestions: questions };
 }
 
 export async function submitPlanTurnOp(
@@ -482,6 +502,7 @@ export async function submitPlanTurnOp(
     const { revision: baseRevision, sourceRev: baseSourceRev } = assertPlanBaselineOp(
       host, ctx, req.expectedRevision, req.expectedCasVersion,
     );
+    const { questionnaireAnswers, questionnaireQuestions } = restoreQuestionnaireAnswers(req, ctx, baseSourceRev);
     const attemptId = `plan-${randomUUID().slice(0, 8)}`;
     const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
     const artDirectionHint = formatArtDirectionHint(constraints?.artDirection);
@@ -518,8 +539,7 @@ export async function submitPlanTurnOp(
       });
       const session = createCreatorChatSession(rawSession, {
         mode: "plan",
-        projectName: ctx.project.name,
-        engineId: ctx.project.engineId,
+        preservePlanData: true,
       });
       abortController.signal.throwIfAborted();
       host.assertNotClosing(ctx);
@@ -536,8 +556,8 @@ export async function submitPlanTurnOp(
           baseSourceRev,
           baselineArtDirection: constraints?.artDirection ?? null,
           skills: toCodingSkills(skills),
-          ...(req.questionnaireAnswers ? { questionnaireAnswers: req.questionnaireAnswers } : {}),
-          ...(req.questionnaireQuestions ? { questionnaireQuestions: req.questionnaireQuestions } : {}),
+          ...(questionnaireAnswers ? { questionnaireAnswers } : {}),
+          ...(questionnaireQuestions ? { questionnaireQuestions } : {}),
           workspaceDir: staging.stagingWorkspace,
           privateTmpDir: staging.privateTmpDir,
           systemPrompt: [
@@ -595,19 +615,23 @@ export async function submitPlanTurnOp(
     host.assertNotClosing(ctx);
     assertPlanBaselineOp(host, ctx, req.expectedRevision, req.expectedCasVersion);
     const ok = res.settled && !res.cancelled && !res.errorMessage;
-    const boundPlan = ok && res.plan
-      ? sanitizePlanDisplayFields(
-          ExecutionPlanProposalSchema.parse({
-            ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
-          }),
-        )
+    const rawPlan = ok && res.plan
+      ? ExecutionPlanProposalSchema.parse({
+          ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
+        })
       : undefined;
+    const boundPlan = rawPlan ? sanitizePlanDisplayFields(rawPlan) : undefined;
     const boundQuestionnaire = ok && res.questionnaire
       ? sanitizeQuestionnaireDisplayFields({ ...res.questionnaire, baseSourceRev })
       : undefined;
-    const sanitizedFinalText = sanitizeLocalPathsForStorage(res.finalText);
+    if (res.questionnaire && boundQuestionnaire) {
+      const recent = planQuestionnaires.get(ctx) ?? [];
+      recent.push({ prompt: req.prompt, baseSourceRev, original: res.questionnaire, displayed: boundQuestionnaire });
+      planQuestionnaires.set(ctx, recent.slice(-16));
+    }
+    const sanitizedFinalText = sanitizePlanText(res.finalText);
     const sanitizedErrorMessage = res.errorMessage
-      ? sanitizeLocalPathsForStorage(res.errorMessage)
+      ? sanitizeVisibleErrorMessage(res.errorMessage, "creator")
       : undefined;
     if (ok) {
       const reply = sanitizeLocalPathsForStorage([
@@ -620,16 +644,16 @@ export async function submitPlanTurnOp(
         createVisibleChatTurn(req.prompt, reply || "规划完成（未提出修改步骤）。", res.snapshot.adapterKind),
       );
     }
-    if (boundPlan) {
-      host.pendingPlans.set(boundPlan.planId, {
+    if (rawPlan) {
+      host.pendingPlans.set(rawPlan.planId, {
         projectId: ctx.project.projectId,
         projectSessionId: ctx.projectSessionId,
         baseCasVersion: req.expectedCasVersion,
-        plan: structuredClone(boundPlan),
+        plan: rawPlan,
         invokedSkillsFingerprint: invoked.fingerprint,
         selectedObject: req.selectedObject,
-        questionnaireAnswers: req.questionnaireAnswers,
-        questionnaireQuestions: req.questionnaireQuestions,
+        questionnaireAnswers,
+        questionnaireQuestions,
       });
       if (host.pendingPlans.size > 16) {
         const oldest = host.pendingPlans.keys().next().value;

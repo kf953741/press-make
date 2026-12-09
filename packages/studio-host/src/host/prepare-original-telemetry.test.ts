@@ -10,7 +10,7 @@ import {
 } from "@pressmake/protocol";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { StudioHost } from "../host.js";
-import { PrepareOriginalTelemetryStore } from "./prepare-original-telemetry.js";
+import { PrepareOriginalTelemetryStore, telemetryCorrelationId } from "./prepare-original-telemetry.js";
 
 const tempDirs: string[] = [];
 const hosts: StudioHost[] = [];
@@ -191,12 +191,12 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
     expect(runs).toHaveLength(1);
     const run = runs[0]!;
     expect(run.status).toBe("succeeded");
-    expect(run.requestId).toBe("req-f1-prep-1");
+    expect(run.requestId).toBe(telemetryCorrelationId("req-f1-prep-1"));
     expect(run.preparationId).toBe(prepared.preparationId);
-    expect(run.turnToken).toBe("tok-prep-1");
+    expect(run.turnToken).toBe(telemetryCorrelationId("tok-prep-1"));
     expect(run.providerKind).toBe("acp-cli");
     expect(run.provider).toBe("antigravity");
-    expect(run.modelId).toBe("gemini-4-neon");
+    expect(run.modelId).toBe(telemetryCorrelationId("gemini-4-neon"));
     expect(run.resolvedEngineId).toBe("three-3d");
     expect(run.linkedProjectId).toBeNull();
     expect(run.timingsMs.serviceEntryMs).toBeGreaterThanOrEqual(0);
@@ -222,6 +222,12 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
     // Re-calling createProject (idempotent recovery / cache hit) MUST NOT create duplicate records!
     const recovered = await host.createProject(createReq);
     expect(recovered.project.projectId).toBe(created.project.projectId);
+    const otherPreparation = await host.enhancePrompt({
+      prompt: secretPrompt, scope: "prepare-original", requestId: "same-prompt-new-run",
+    });
+    await host.createProject({ ...createReq, preparationId: otherPreparation.preparationId! });
+    expect(host.listPrepareOriginalTelemetry().find((row) =>
+      row.preparationId === otherPreparation.preparationId)?.linkedProjectId).toBeNull();
 
     const linkedRecords = host.getProjectPrepareOriginalTelemetry(created.project.projectId);
     expect(linkedRecords).toHaveLength(1);
@@ -244,7 +250,7 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
     expect(afterTurnLedger).toHaveLength(1);
     expect(afterTurnLedger[0]!.firstAttemptId).toBe(capturedFirstExecuteAttemptId);
 
-    const afterTurnAppData = host.listPrepareOriginalTelemetry(10)[0]!;
+    const afterTurnAppData = host.listPrepareOriginalTelemetry(10).find((row) => row.operationId === run.operationId)!;
     expect(afterTurnAppData.linkedProjectId).toBe(created.project.projectId);
     expect(afterTurnAppData.firstTurnAttemptId).toBe(capturedFirstExecuteAttemptId);
 
@@ -303,7 +309,7 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
           }
           if (mode === "provider-error") {
             throw new Error(
-              "Provider failed with Bearer sk-ant-secret1234567890 at /Users/alice/pressmake-enhance-abc/workspace",
+              `Provider failed with Bearer sk-ant-secret1234567890 at /Users/alice/pressmake-enhance-abc/workspace. Input: ${req.userPrompt}`,
             );
           }
           if (mode === "parse-error") {
@@ -375,28 +381,29 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
 
     const records = host.listPrepareOriginalTelemetry(10);
     const byReq = new Map(records.map((r) => [r.requestId, r]));
-    expect(byReq.get("req-cancel")).toMatchObject({
+    expect(byReq.get(telemetryCorrelationId("req-cancel"))).toMatchObject({
       status: "cancelled",
       errorCategory: "user_cancelled",
       preparationId: null,
     });
-    expect(byReq.get("req-provider")).toMatchObject({
+    expect(byReq.get(telemetryCorrelationId("req-provider"))).toMatchObject({
       status: "failed",
       errorCategory: "provider_error",
       preparationId: null,
     });
-    expect(byReq.get("req-provider")!.safeErrorSummary).not.toContain("sk-ant-secret1234567890");
-    expect(byReq.get("req-provider")!.safeErrorSummary).not.toContain("/Users/alice");
-    expect(byReq.get("req-parse")).toMatchObject({
+    expect(byReq.get(telemetryCorrelationId("req-provider"))!.safeErrorSummary).not.toContain("sk-ant-secret1234567890");
+    expect(byReq.get(telemetryCorrelationId("req-provider"))!.safeErrorSummary).not.toContain("/Users/alice");
+    expect(byReq.get(telemetryCorrelationId("req-provider"))!.safeErrorSummary).not.toContain("失败的创意");
+    expect(byReq.get(telemetryCorrelationId("req-parse"))).toMatchObject({
       status: "failed",
       errorCategory: "parse_error",
       preparationId: null,
     });
-    expect(byReq.get("req-cleanup")).toMatchObject({
+    expect(byReq.get(telemetryCorrelationId("req-cleanup"))).toMatchObject({
       status: "succeeded",
       errorCategory: "system_cleanup_error",
     });
-    expect(byReq.get("req-cleanup")!.safeErrorSummary).not.toContain("pressmake-enhance-");
+    expect(byReq.get(telemetryCorrelationId("req-cleanup"))!.safeErrorSummary).not.toContain("pressmake-enhance-");
 
     // 5. Simulate a crashed process that left a `started` row behind with a dead PID -> reconciled as `incomplete`!
     const deadStore = new PrepareOriginalTelemetryStore({
@@ -427,6 +434,35 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
       errorCategory: "process_crash_incomplete",
     });
     expect(recoveredCrash?.finishedAtUtc).toBeTruthy();
+  });
+
+  it("fails fast under a contended SQLite writer and persists only bounded diagnostic metadata", async () => {
+    const appDataDir = await makeTempDir("pm-prep-contended-");
+    const store = new PrepareOriginalTelemetryStore({ storagePath: appDataDir, baseBackoffMs: 0 });
+    stores.push(store);
+    expect(store.listRecent()).toEqual([]);
+    const locker = new DatabaseSync(store.dbPath);
+    const now = new Date().toISOString();
+    try {
+      locker.exec("BEGIN IMMEDIATE");
+      const start = performance.now();
+      expect(store.recordStarted({ operationId: "locked", requestId: "request", startedAtUtc: now })).toBe(false);
+      expect(performance.now() - start).toBeLessThan(1_000);
+      locker.exec("ROLLBACK");
+      const rawIdentifier = "prompt with arbitrary secret at /tmp/private";
+      expect(store.recordFinished({
+        operationId: "recovered", requestId: rawIdentifier, turnToken: rawIdentifier,
+        providerKind: rawIdentifier, provider: rawIdentifier, modelId: rawIdentifier,
+        status: "failed", errorCategory: "provider_error", timingsMs: { totalMs: 1 },
+        startedAtUtc: now, finishedAtUtc: now,
+      })).toBe(true);
+      const record = store.getByOperationId("recovered");
+      expect(record?.requestId).toBe(telemetryCorrelationId(rawIdentifier));
+      expect(record?.provider).toBeNull();
+      expect(JSON.stringify(record)).not.toContain(rawIdentifier);
+    } finally {
+      locker.close();
+    }
   });
 
   it("isolates storage failures with backoff without blocking preparation, supports concurrent runs, and never misattributes to the last opened project", async () => {
@@ -534,6 +570,6 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
     const concRuns = host2.listPrepareOriginalTelemetry(10);
     expect(concRuns).toHaveLength(2);
     expect(new Set(concRuns.map((r) => r.operationId)).size).toBe(2);
-    expect(new Set(concRuns.map((r) => r.requestId))).toEqual(new Set(["conc-1", "conc-2"]));
+    expect(new Set(concRuns.map((r) => r.requestId))).toEqual(new Set(["conc-1", "conc-2"].map(telemetryCorrelationId)));
   });
 });

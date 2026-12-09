@@ -38,8 +38,7 @@ import {
   isProcessAlive,
   listAvailableSkills,
   readDesignConstraintsFromSourceRev,
-  sanitizeLocalPathsForStorage,
-  sanitizeVisibleChatItems,
+  sanitizeCreatorDisplayText,
   sanitizeVisibleErrorMessage,
   saveProjectCustomSkill,
   type CasPruneResult,
@@ -67,14 +66,16 @@ import { DraftPreviewManager, type BuildDraftPreviewResult } from "./dev-preview
 import { prepareOriginalIdea } from "./host/original-idea.js";
 import {
   createCreatorChatSession,
+  sanitizeDirectorSpecDisplay,
+  sanitizePlanText,
   sanitizeRuntimeEventForDisplay,
+  throwVisibleTurnError,
 } from "./host/creator-chat-session.js";
 import {
   PrepareOriginalTelemetryStore,
   buildLedgerPrepareOriginalLink,
   classifyPrepareOriginalFailure,
   resolvePrepareOriginalTelemetryDbPath,
-  sanitizeTelemetryErrorSummary,
   type PrepareOriginalErrorCategory,
   type PrepareOriginalStageObserver,
   type PrepareOriginalStageTimingsMs,
@@ -1106,10 +1107,9 @@ export class StudioHost {
                 snap.pointers.previewRev !== disk.previewRev) {
               throw new Error("Prepared project changed during open");
             }
-            if (preparation) {
-              preparation.workspaceDir = snap.workspaceDir;
-              if (this.activeProject && this.activeProject.project.projectId === snap.project.projectId) {
-                this.linkPreparedIdeaTelemetryToProject(preparation, req.preparationId, this.activeProject);
+            if (preparation?.workspaceDir === snap.workspaceDir) {
+              if (this.activeProject?.project.projectId === snap.project.projectId) {
+                this.linkPreparedIdeaTelemetryToProject(preparation, req.preparationId, this.activeProject, true);
               }
             }
             return snap.pointers.previewRev === null ? { ...snap, constraints: disk.constraints } : snap;
@@ -1178,26 +1178,28 @@ export class StudioHost {
     },
     preparationId: string,
     ctx: OpenProjectSession,
+    cacheHit = false,
   ): void {
-    const linkedAtUtc = new Date().toISOString();
     try {
       ctx.ledger.recordPrepareOriginalLink({
         ...preparation.telemetryLinkTemplate,
         projectId: ctx.project.projectId,
-        linkedAtUtc,
+        linkedAtUtc: new Date().toISOString(),
       });
+      const link = ctx.ledger.listPrepareOriginalLinks(ctx.project.projectId)
+        .find((entry) => entry.preparationId === preparationId && entry.operationId === preparation.operationId);
+      if (link) this.syncPrepareOriginalLink(link, cacheHit);
     } catch {
-      // Telemetry linkage failure must never block project creation or recovery
+      // Telemetry linkage failure must never block project creation or recovery.
     }
-    try {
-      this.prepareTelemetryStore.markLinkedToProject(
-        preparation.operationId,
-        preparationId,
-        ctx.project.projectId,
-        linkedAtUtc,
-      );
-    } catch {
-      // Storage failure in app-data telemetry store must never block project creation
+  }
+
+  private syncPrepareOriginalLink(link: ProjectPrepareOriginalTelemetryLink, cacheHit = false): void {
+    this.prepareTelemetryStore.markLinkedToProject(
+      link.operationId, link.preparationId, link.projectId, link.linkedAtUtc, cacheHit,
+    );
+    if (link.firstAttemptId) {
+      this.prepareTelemetryStore.attachFirstTurnAttempt(link.operationId, link.projectId, link.firstAttemptId);
     }
   }
 
@@ -1239,6 +1241,14 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
+    if (opened.project.preparedOriginal) {
+      try {
+        const link = opened.ledger.listPrepareOriginalLinks(opened.project.projectId).at(-1);
+        if (link) this.syncPrepareOriginalLink(link);
+      } catch {
+        // A project can be opened even if telemetry synchronization fails.
+      }
+    }
     try {
       this.activeMediaContext = createHostProjectMediaContext(
         this.activeProject,
@@ -2139,12 +2149,16 @@ export class StudioHost {
     };
   }> {
     const res = await getChatHistoryOp(this.opsCtx, rawReq);
-    const items = sanitizeVisibleChatItems(res.items, "storage");
+    const items = res.items.map((item) => item.role === "user" ? item : {
+      ...item,
+      text: sanitizePlanText(item.text),
+      ...(item.toolSummary ? { toolSummary: sanitizePlanText(item.toolSummary) } : {}),
+    });
     const interruptedTurn = res.interruptedTurn
       ? {
           ...res.interruptedTurn,
           ...(res.interruptedTurn.errorMessage
-            ? { errorMessage: sanitizeLocalPathsForStorage(res.interruptedTurn.errorMessage) }
+            ? { errorMessage: sanitizeVisibleErrorMessage(res.interruptedTurn.errorMessage, "creator") }
             : {}),
         }
       : undefined;
@@ -2942,8 +2956,8 @@ export class StudioHost {
     let providerKind: string | null = null;
     let provider: string | null = null;
     let modelId: string | null = null;
-    let errorPhase: "service" | "provider" | "parse" | "cleanup" | "system" = "service";
-    let cleanupError: unknown = null;
+    let errorPhase: "service" | "provider" | "parse" | "system" = "service";
+    let cleanupFailed = false;
     const timingsMs: PrepareOriginalStageTimingsMs = { totalMs: 0 };
 
     // Persist `started` in app-data telemetry immediately (independent of activeProject!) so
@@ -2974,11 +2988,9 @@ export class StudioHost {
       onEnhanceParsed(durationMs) {
         timingsMs.enhanceParseMs = durationMs;
       },
-      onCleanup(durationMs, err) {
+      onCleanup(durationMs, failed) {
         timingsMs.cleanupMs = durationMs;
-        if (err !== undefined) {
-          cleanupError = err;
-        }
+        cleanupFailed = failed;
       },
       onStageError(phase) {
         errorPhase = phase;
@@ -2999,8 +3011,9 @@ export class StudioHost {
       } catch (parseErr) {
         errorPhase = "parse";
         throw parseErr;
+      } finally {
+        timingsMs.briefInterpretMs = performance.now() - interpretStartMs;
       }
-      timingsMs.briefInterpretMs = performance.now() - interpretStartMs;
 
       opts?.signal?.throwIfAborted();
 
@@ -3018,10 +3031,7 @@ export class StudioHost {
       const finishedAtUtc = new Date().toISOString();
 
       const nonFatalCleanupCategory: PrepareOriginalErrorCategory | null =
-        cleanupError !== null ? "system_cleanup_error" : null;
-      const nonFatalCleanupSummary =
-        cleanupError !== null ? sanitizeTelemetryErrorSummary(cleanupError) : null;
-
+        cleanupFailed ? "system_cleanup_error" : null;
       this.prepareTelemetryStore.recordFinished({
         operationId,
         requestId,
@@ -3034,7 +3044,6 @@ export class StudioHost {
         resolvedEngineId: brief.engineId,
         status: "succeeded",
         errorCategory: nonFatalCleanupCategory,
-        safeErrorSummary: nonFatalCleanupSummary,
         timingsMs,
         startedAtUtc,
         finishedAtUtc,
@@ -3062,14 +3071,27 @@ export class StudioHost {
         operationId,
         telemetryLinkTemplate,
       });
-      return { ...brief, preparationId };
+      return {
+        ...brief,
+        enhancedPrompt: sanitizePlanText(brief.enhancedPrompt) || brief.originalPrompt,
+        ...(brief.direction ? {
+          direction: {
+            ...brief.direction,
+            title: sanitizePlanText(brief.direction.title) || "原创游戏",
+            playerAction: sanitizePlanText(brief.direction.playerAction) || "开始游戏",
+            outcome: sanitizePlanText(brief.direction.outcome) || "体验游戏目标",
+            requirements: brief.direction.requirements.map(sanitizePlanText).filter(Boolean),
+            references: brief.direction.references.map(sanitizePlanText).filter(Boolean),
+            directorSpec: sanitizeDirectorSpecDisplay(brief.direction.directorSpec),
+          },
+        } : {}),
+        preparationId,
+      };
     } catch (err) {
       timingsMs.totalMs = performance.now() - totalStartMs;
-      const effectivePhase =
-        errorPhase === "service" && cleanupError !== null ? "cleanup" : errorPhase;
       const classified = classifyPrepareOriginalFailure(
         err,
-        effectivePhase,
+        errorPhase,
         Boolean(opts?.signal?.aborted),
       );
       this.prepareTelemetryStore.recordFinished({
@@ -3084,12 +3106,17 @@ export class StudioHost {
         resolvedEngineId: null,
         status: classified.status,
         errorCategory: classified.errorCategory,
-        safeErrorSummary: sanitizeTelemetryErrorSummary(err),
         timingsMs,
         startedAtUtc,
         finishedAtUtc: new Date().toISOString(),
       });
-      throw err;
+      if (classified.status === "cancelled") {
+        throw Object.assign(new Error("已取消 Prompt 扩写"), { name: "AbortError" });
+      }
+      if (classified.errorCategory === "parse_error") {
+        throw new Error("AI 扩写结果无法读取，请重新准备。");
+      }
+      throwVisibleTurnError(err);
     }
   }
 
@@ -3097,14 +3124,14 @@ export class StudioHost {
     rawReq: SubmitPlanTurnRequest,
     turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<StudioPlanTurnResult> {
-    return submitPlanTurnOp(this.opsCtx, rawReq, turnOpts);
+    return submitPlanTurnOp(this.opsCtx, rawReq, turnOpts).catch(throwVisibleTurnError);
   }
 
   submitAgentTurn(
     rawReq: SubmitAgentTurnRequest,
     turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<TurnExecutionResult> {
-    return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts);
+    return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts).catch(throwVisibleTurnError);
   }
 
   runFullShipVerification(
@@ -3420,7 +3447,8 @@ export class StudioHost {
             if (params.kind === "create" && ctx.project.preparedOriginal) {
               try {
                 ctx.ledger.attachFirstAttemptToPrepareOriginal(ctx.project.projectId, ev.attemptId);
-                this.prepareTelemetryStore.attachFirstTurnAttempt(ctx.project.projectId, ev.attemptId);
+                const link = ctx.ledger.listPrepareOriginalLinks(ctx.project.projectId).at(-1);
+                if (link) this.syncPrepareOriginalLink(link);
               } catch {
                 // Telemetry correlation must never disrupt the first execute turn
               }
@@ -3598,14 +3626,28 @@ export class StudioHost {
         const safeFailedDiagnosis = res.failedDiagnosis
           ? {
               ...res.failedDiagnosis,
-              headlineZh: sanitizeLocalPathsForStorage(res.failedDiagnosis.headlineZh),
-              summaryZh: sanitizeLocalPathsForStorage(res.failedDiagnosis.summaryZh),
-              itemsZh: res.failedDiagnosis.itemsZh.map((item) => sanitizeLocalPathsForStorage(item)),
-              rawReasons: res.failedDiagnosis.rawReasons.map((reason) => sanitizeLocalPathsForStorage(reason)),
+              headlineZh: sanitizeCreatorDisplayText(res.failedDiagnosis.headlineZh),
+              summaryZh: sanitizeCreatorDisplayText(res.failedDiagnosis.summaryZh),
+              itemsZh: res.failedDiagnosis.itemsZh.map((item) => sanitizeCreatorDisplayText(item)).filter(Boolean),
+              rawReasons: res.failedDiagnosis.rawReasons.map((reason) => sanitizeCreatorDisplayText(reason)).filter(Boolean),
+              failedAssertions: res.failedDiagnosis.failedAssertions.map((assertion) => ({
+                ...assertion,
+                name: sanitizeCreatorDisplayText(assertion.name) || "未通过的试玩检查",
+                ...(assertion.message ? { message: sanitizeCreatorDisplayText(assertion.message) } : {}),
+              })),
+              consoleErrors: res.failedDiagnosis.consoleErrors.map((line) => sanitizeCreatorDisplayText(line)).filter(Boolean),
+              pageErrors: res.failedDiagnosis.pageErrors.map((line) => sanitizeCreatorDisplayText(line)).filter(Boolean),
             }
           : undefined;
         return {
           ...res,
+          ...(res.generatedImages ? {
+            generatedImages: res.generatedImages.map((image) => ({
+              ...image,
+              filename: sanitizePlanText(image.filename) || "生成的图片",
+              ...(image.prompt ? { prompt: sanitizePlanText(image.prompt) } : {}),
+            })),
+          } : {}),
           ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
           ...(safeFailedDiagnosis ? { failedDiagnosis: safeFailedDiagnosis } : {}),
         };

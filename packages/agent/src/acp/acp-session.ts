@@ -324,9 +324,9 @@ function parseStoredAcpSnapshot(
 } {
   if (!snapshot) return { cliSessionId: null, revision: null, transcript: [] };
   const transcript = sanitizeAcpTranscriptEntries(
-    extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: 800 }),
+    extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: Number.MAX_SAFE_INTEGER }),
     800,
-  );
+  ).map((entry) => entry.role === "user" ? { ...entry, text: entry.text.slice(0, 800) } : entry);
   if (snapshot.adapterKind === "acp-cli") {
     try {
       const parsed = JSON.parse(snapshot.payloadJson) as Partial<AcpStoredPayload>;

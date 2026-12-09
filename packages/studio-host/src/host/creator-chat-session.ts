@@ -2,6 +2,7 @@ import type {
   CodingRunRequest,
   CodingRunResult,
   CodingSession,
+  DirectorSpec,
   ExecutionPlanProposal,
   RuntimeEvent,
   SessionSnapshot,
@@ -10,6 +11,7 @@ import type {
 import {
   SafePrefixStreamBuffer,
   sanitizeCreatorChatText,
+  sanitizeCreatorDisplayText,
   sanitizeLocalPathsForStorage,
   sanitizeSessionSnapshotVisibleText,
   sanitizeVisibleErrorMessage,
@@ -30,6 +32,8 @@ export interface CreatorChatSessionOptions {
     mode: CreatorChatSessionMode;
     suppressedProseChunks: number;
   }) => void;
+  /** Lets the host retain the exact plan and choices for approval or follow-up. */
+  preservePlanData?: boolean;
 }
 
 function inferReplyLanguage(userPrompt: string | undefined, rawText: string | undefined): "zh" | "en" {
@@ -41,6 +45,34 @@ function sanitizeDisplayMode(mode: CreatorChatSessionMode): ChatSanitizeMode {
   return mode === "creator-execute" ? "creator" : "storage";
 }
 
+export function sanitizePlanText(text: string): string {
+  return sanitizeCreatorDisplayText(text, true);
+}
+
+export function throwVisibleTurnError(error: unknown): never {
+  const message = sanitizeVisibleErrorMessage(error instanceof Error ? error.message : String(error), "creator");
+  if (error instanceof Error) {
+    if (message === error.message) throw error;
+    if (error instanceof DOMException) throw new DOMException(message, error.name);
+    Object.defineProperty(error, "message", { value: message, configurable: true, writable: true });
+    throw error;
+  }
+  throw new Error(message);
+}
+
+export function sanitizeDirectorSpecDisplay(spec: DirectorSpec): DirectorSpec {
+  const projected = { ...spec };
+  for (const key of ["openingShot", "paletteAndLighting", "moduleContract", "feelAndSecondaryMotion"] as const) {
+    const cleaned = spec[key] ? sanitizePlanText(spec[key]) : "";
+    if (cleaned) projected[key] = cleaned;
+    else delete projected[key];
+  }
+  for (const key of ["landmarksAndLife", "distinctSilhouettes", "verificationChecklist"] as const) {
+    projected[key] = spec[key].map(sanitizePlanText).filter(Boolean);
+  }
+  return projected;
+}
+
 /**
  * Sanitizes ONLY human-visible display fields of an `ExecutionPlanProposal` (`title`, `summary`,
  * `steps[*].title`, `steps[*].detail`) while strictly preserving machine-consumed approval/execution
@@ -48,71 +80,43 @@ function sanitizeDisplayMode(mode: CreatorChatSessionMode): ChatSanitizeMode {
  * `steps[*].files`, `directorSpec`).
  */
 export function sanitizePlanDisplayFields(plan: ExecutionPlanProposal): ExecutionPlanProposal {
-  const title = sanitizeLocalPathsForStorage(plan.title);
-  const summary = sanitizeLocalPathsForStorage(plan.summary);
-  let stepsChanged = false;
-  const steps = plan.steps.map((step) => {
-    const nextTitle = sanitizeLocalPathsForStorage(step.title);
-    const nextDetail = sanitizeLocalPathsForStorage(step.detail);
-    if (nextTitle === step.title && nextDetail === step.detail) {
-      return step;
-    }
-    stepsChanged = true;
-    return {
-      ...step,
-      title: nextTitle,
-      detail: nextDetail,
-    };
-  });
-  if (title === plan.title && summary === plan.summary && !stepsChanged) {
-    return plan;
-  }
   return {
     ...plan,
-    title,
-    summary,
-    steps,
+    title: sanitizePlanText(plan.title) || "实施计划",
+    summary: sanitizePlanText(plan.summary) || "请查看下方计划步骤。",
+    ...(plan.directorSpec ? { directorSpec: sanitizeDirectorSpecDisplay(plan.directorSpec) } : {}),
+    steps: plan.steps.map((step, index) => ({
+      ...step,
+      title: sanitizePlanText(step.title) || `步骤 ${index + 1}`,
+      detail: sanitizePlanText(step.detail) || "按已批准的范围实施。",
+    })),
   };
 }
 
 /**
- * Sanitizes ONLY human-visible display text of a `TurnQuestionnaire` while preserving all machine IDs,
- * option values, multi-select flags, and `baseSourceRev`.
+ * Projects the questionnaire for display. The host resolves the displayed choice back to its
+ * original value on the next Plan request.
  */
 export function sanitizeQuestionnaireDisplayFields(
   questionnaire: TurnQuestionnaire,
 ): TurnQuestionnaire {
-  const nextTitle =
-    questionnaire.title !== undefined
-      ? sanitizeLocalPathsForStorage(questionnaire.title)
-      : undefined;
-  let questionsChanged = false;
+  const title = questionnaire.title === undefined
+    ? undefined
+    : sanitizePlanText(questionnaire.title) || "请确认偏好";
   const questions = questionnaire.questions.map((q) => {
-    const nextQuestion = sanitizeLocalPathsForStorage(q.question);
-    let optionsChanged = false;
-    const options = q.options.map((opt) => {
-      const nextOpt = sanitizeLocalPathsForStorage(opt);
-      if (nextOpt !== opt) {
-        optionsChanged = true;
-      }
-      return nextOpt;
-    });
-    if (nextQuestion === q.question && !optionsChanged) {
-      return q;
-    }
-    questionsChanged = true;
+    const labels = q.options.map(sanitizePlanText);
     return {
       ...q,
-      question: nextQuestion,
-      options,
+      question: sanitizePlanText(q.question) || "请选择一个选项。",
+      options: labels.map((label, index) =>
+        label && labels.indexOf(label) === labels.lastIndexOf(label) && !/^选项 \d+$/.test(label)
+          ? label
+          : `选项 ${index + 1}`),
     };
   });
-  if (nextTitle === questionnaire.title && !questionsChanged) {
-    return questionnaire;
-  }
   return {
     ...questionnaire,
-    ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+    ...(title !== undefined ? { title } : {}),
     questions,
   };
 }
@@ -131,7 +135,7 @@ export function sanitizeRuntimeEventForDisplay(
       const cleaned =
         mode === "creator"
           ? sanitizeCreatorChatText(event.thinkingSnippet, { allowFallback: false })
-          : sanitizeLocalPathsForStorage(event.thinkingSnippet);
+          : sanitizePlanText(event.thinkingSnippet);
       const bounded = cleaned.trim().slice(0, 400);
       if (bounded === event.thinkingSnippet) return event;
       if (!bounded) {
@@ -141,29 +145,29 @@ export function sanitizeRuntimeEventForDisplay(
       return { ...event, thinkingSnippet: bounded };
     }
     case "tool_started": {
-      if (!event.target) return event;
-      const cleaned = sanitizeLocalPathsForStorage(event.target).trim().slice(0, 180);
-      if (cleaned === event.target) return event;
-      if (!cleaned) {
-        const { target: _drop, ...rest } = event;
-        return rest;
-      }
-      return { ...event, target: cleaned };
+      const toolName = sanitizeLocalPathsForStorage(event.toolName).trim() || "tool";
+      const target = event.target ? sanitizePlanText(event.target).slice(0, 180) : undefined;
+      if (toolName === event.toolName && target === event.target) return event;
+      const { target: _drop, ...rest } = event;
+      return { ...rest, toolName, ...(target ? { target } : {}) };
     }
     case "tool_finished": {
+      const toolName = sanitizeLocalPathsForStorage(event.toolName).trim() || "tool";
       const isAudioNotice = event.callId.startsWith("audio-notice:");
       const nextSummary =
         event.summary !== undefined
-          ? sanitizeLocalPathsForStorage(event.summary).trim().slice(0, 240)
+          ? sanitizePlanText(event.summary).slice(0, 240)
           : undefined;
       const nextError =
         event.errorMessage !== undefined
-          ? sanitizeVisibleErrorMessage(event.errorMessage, isAudioNotice ? "storage" : mode)
+          ? isAudioNotice
+            ? sanitizeVisibleErrorMessage(event.errorMessage, "storage")
+            : sanitizeVisibleErrorMessage(event.errorMessage, "creator")
           : undefined;
-      if (nextSummary === event.summary && nextError === event.errorMessage) {
+      if (toolName === event.toolName && nextSummary === event.summary && nextError === event.errorMessage) {
         return event;
       }
-      const next: RuntimeEvent = { ...event };
+      const next: RuntimeEvent = { ...event, toolName };
       if (nextSummary !== undefined) {
         if (nextSummary) next.summary = nextSummary;
         else delete next.summary;
@@ -175,9 +179,9 @@ export function sanitizeRuntimeEventForDisplay(
       return next;
     }
     case "asset_generated": {
-      const nextFilename = sanitizeLocalPathsForStorage(event.filename).trim() || event.filename;
+      const nextFilename = sanitizePlanText(event.filename) || "生成的素材";
       const nextPrompt =
-        event.prompt !== undefined ? sanitizeLocalPathsForStorage(event.prompt) : undefined;
+        event.prompt !== undefined ? sanitizePlanText(event.prompt) : undefined;
       if (nextFilename === event.filename && nextPrompt === event.prompt) return event;
       return {
         ...event,
@@ -186,22 +190,22 @@ export function sanitizeRuntimeEventForDisplay(
       };
     }
     case "turn_settled": {
-      const cleaned = sanitizeVisibleSummaryLine(event.summary, 140, mode);
-      const safeSummary =
-        cleaned ||
-        (mode === "creator" ? "已完成本轮游戏更新。" : event.summary);
+      const cleaned = mode === "creator"
+        ? sanitizeVisibleSummaryLine(event.summary, 140, mode)
+        : sanitizeVisibleSummaryLine(sanitizePlanText(event.summary));
+      const safeSummary = cleaned || "已完成本轮游戏更新。";
       return safeSummary === event.summary ? event : { ...event, summary: safeSummary };
     }
     case "turn_failed": {
-      const cleaned = sanitizeVisibleErrorMessage(event.message, mode);
+      const cleaned = sanitizeVisibleErrorMessage(event.message, "creator");
       return cleaned === event.message ? event : { ...event, message: cleaned };
     }
     case "ai_repair_started": {
-      const cleaned = sanitizeVisibleErrorMessage(event.reason, mode);
+      const cleaned = sanitizeVisibleErrorMessage(event.reason, "creator");
       return cleaned === event.reason ? event : { ...event, reason: cleaned };
     }
     case "plan_proposed": {
-      const cleaned = sanitizeLocalPathsForStorage(event.title).trim() || event.title;
+      const cleaned = sanitizePlanText(event.title) || "实施计划";
       return cleaned === event.title ? event : { ...event, title: cleaned };
     }
     default:
@@ -265,7 +269,7 @@ export function createCreatorChatSession(
         round,
         fenced: false,
         suppressedProseChunks: 0,
-        planStreamBuffer: options.mode === "plan" ? new SafePrefixStreamBuffer("storage") : null,
+        planStreamBuffer: options.mode === "plan" ? new SafePrefixStreamBuffer("creator") : null,
         fence() {
           if (this.fenced) return;
           this.fenced = true;
@@ -275,10 +279,11 @@ export function createCreatorChatSession(
       const unregister = registerStream(request.attemptId, streamState);
       const onAbort = () => streamState.fence();
       request.signal?.addEventListener("abort", onAbort, { once: true });
+      if (request.signal?.aborted) onAbort();
 
       const forwardEvent = onEvent
         ? (rawEvent: RuntimeEvent) => {
-            if (streamState.fenced) return;
+            if (streamState.fenced || rawEvent.attemptId !== request.attemptId) return;
             if (rawEvent.type === "assistant_delta") {
               if (options.mode === "creator-execute") {
                 // Deterministic P0 guarantee: hold raw Creator Execute prose so no split local path
@@ -288,10 +293,7 @@ export function createCreatorChatSession(
                 streamState.suppressedProseChunks += 1;
                 return;
               }
-              const safeDelta = streamState.planStreamBuffer?.push(rawEvent.text) ?? "";
-              if (safeDelta) {
-                onEvent({ ...rawEvent, text: safeDelta });
-              }
+              streamState.planStreamBuffer?.push(rawEvent.text);
               return;
             }
 
@@ -322,11 +324,14 @@ export function createCreatorChatSession(
           suppressedProseChunks: streamState.suppressedProseChunks,
         });
 
-        if (rawResult.cancelled || request.signal?.aborted) {
+        if (rawResult.cancelled || request.signal?.aborted || streamState.fenced) {
           streamState.fence();
           return {
             ...rawResult,
             finalText: "",
+            ...(rawResult.errorMessage
+              ? { errorMessage: sanitizeVisibleErrorMessage(rawResult.errorMessage, "creator") }
+              : {}),
             snapshot: sanitizedSnapshot,
           };
         }
@@ -334,7 +339,7 @@ export function createCreatorChatSession(
         if (!rawResult.settled || rawResult.errorMessage) {
           streamState.fence();
           const sanitizedError = rawResult.errorMessage
-            ? sanitizeVisibleErrorMessage(rawResult.errorMessage, displayMode)
+            ? sanitizeVisibleErrorMessage(rawResult.errorMessage, "creator")
             : undefined;
           const sanitizedFinalText = rawResult.finalText.trim()
             ? options.mode === "creator-execute"
@@ -347,7 +352,7 @@ export function createCreatorChatSession(
                     language: lang,
                   },
                 })
-              : sanitizeLocalPathsForStorage(rawResult.finalText)
+              : sanitizePlanText(rawResult.finalText)
             : "";
           return {
             ...rawResult,
@@ -370,9 +375,9 @@ export function createCreatorChatSession(
               });
             }
           }
-          const sanitizedFinalText = sanitizeLocalPathsForStorage(rawResult.finalText);
-          const sanitizedPlan = rawResult.plan ? sanitizePlanDisplayFields(rawResult.plan) : undefined;
-          const sanitizedQuestionnaire = rawResult.questionnaire
+          const sanitizedFinalText = sanitizePlanText(rawResult.finalText);
+          const sanitizedPlan = rawResult.plan && !options.preservePlanData ? sanitizePlanDisplayFields(rawResult.plan) : undefined;
+          const sanitizedQuestionnaire = rawResult.questionnaire && !options.preservePlanData
             ? sanitizeQuestionnaireDisplayFields(rawResult.questionnaire)
             : undefined;
           return {
@@ -384,29 +389,22 @@ export function createCreatorChatSession(
           };
         }
 
-        // Creator Execute settled success: sanitize prose & fallback cleanly if raw non-empty text
-        // was pure engineering/path output; never claim playtest verified before orchestrator runs gate.
-        const rawTrimmed = rawResult.finalText.trim();
-        const sanitizedFinalText = rawTrimmed
-          ? sanitizeCreatorChatText(rawTrimmed, {
-              fallbackFacts: {
-                outcome: "settled",
-                ...(options.projectName ? { projectName: options.projectName } : {}),
-                ...(options.engineId ? { engineId: options.engineId } : {}),
-                gameplayVerified: false,
-                language: lang,
-              },
-            })
-          : "";
+        // The orchestrator writes this reply only after promotion succeeds.
+        const sanitizedFinalText = sanitizeCreatorChatText(rawResult.finalText, {
+          fallbackFacts: {
+            outcome: "settled",
+            ...(options.projectName ? { projectName: options.projectName } : {}),
+            ...(options.engineId ? { engineId: options.engineId } : {}),
+            gameplayVerified: false,
+            language: lang,
+          },
+        });
 
         return {
           ...rawResult,
           finalText: sanitizedFinalText,
           snapshot: sanitizedSnapshot,
         };
-      } catch (err) {
-        streamState.fence();
-        throw err;
       } finally {
         request.signal?.removeEventListener("abort", onAbort);
         streamState.fence();

@@ -22,7 +22,7 @@ const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
 
 const FORBIDDEN_PATH_RE =
-  /file:|candidate-staging|pressmake-staging|\.pressmake\/staging|\/Users\/alice|\/private\/var\/folders|C:\\Users\\Alice|\\\\fileserver\\share/i;
+  /file:|file%3a|candidate-staging|pressmake-staging|\.pressmake\/staging|\/Users\/alice|\/private\/var\/folders|C:\\+Users\\+Alice|\\{2,}fileserver\\+share|private-fragment/i;
 const FORBIDDEN_CREATOR_JARGON_RE =
   /\b(?:playtest_candidate|promotable|score0to10|verificationLevel|gameplay_verified|PRIMITIVE_DRESSING_SPAM)\b/i;
 
@@ -56,7 +56,7 @@ async function loadStudioHostModule(): Promise<StudioHostModuleLike> {
   return (await import(modUrl)) as StudioHostModuleLike;
 }
 
-function makeFastStubPlaytest() {
+function makeFastStubPlaytest(shouldReject: () => boolean) {
   const pngBytes = Buffer.from(TINY_PNG_BASE64, "base64");
   return {
     suiteVersion: "2.0.0",
@@ -72,6 +72,7 @@ function makeFastStubPlaytest() {
       startSceneId: string;
     }) {
       const frameDir = path.join(params.evidenceOutputDir, "frames");
+      const passed = !shouldReject();
       await mkdir(frameDir, { recursive: true });
       const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
       await Promise.all(params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), pngBytes)));
@@ -84,8 +85,8 @@ function makeFastStubPlaytest() {
         gameplayMode: params.profile.gameplayMode ?? "action",
         hookDetected: true,
         smokePromotionAuthorized: false,
-        verificationLevel: "gameplay_verified",
-        promotable: true,
+        verificationLevel: passed ? "gameplay_verified" : "failed",
+        promotable: passed,
         environments: params.profile.viewports.map((vp) => ({
           browserName: "chromium",
           browserVersion: "136.0.0.0",
@@ -102,7 +103,8 @@ function makeFastStubPlaytest() {
             viewportId: vp.id,
             name: id,
             mandatory: true,
-            passed: true,
+            passed,
+            ...(!passed ? { message: "TYPECHECK_ERROR at %2Ftmp%2Fprivate-fragment.ts" } : {}),
             screenshotPath: frameFor(vp.id),
           })),
         ),
@@ -193,11 +195,13 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
       String.raw`\\fileserver\share\PressMake\pressmake-staging\run-42-deadbeef\work\src\track.ts`;
     const userPrompt = "请参考 /Users/me/f1-ref.png 把漂移做顺滑，并保留 https://example.com/f1-guide";
 
-    type TurnMode = "success-fragmented" | "cancel-mid-stream" | "fail-dirty";
+    type TurnMode = "success-fragmented" | "cancel-mid-stream" | "fail-dirty" | "gate-rejected";
     let nextTurnMode: TurnMode = "success-fragmented";
+    let markCancelFragmentReceived!: () => void;
+    const cancelFragmentReceived = new Promise<void>((resolve) => { markCancelFragmentReceived = resolve; });
 
     const host = new StudioHost({
-      playtest: makeFastStubPlaytest(),
+      playtest: makeFastStubPlaytest(() => nextTurnMode === "gate-rejected"),
       codingSessionFactory: ({ initialSnapshot }: { initialSnapshot?: SessionSnapshot }): CodingSession => {
         const base = createDeterministicStudioSession(initialSnapshot);
         return {
@@ -206,14 +210,18 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
             const ts = new Date().toISOString();
             if (nextTurnMode === "cancel-mid-stream") {
               const partial = `正在修改 [src/main.ts](${leakyMacPath.slice(0, 62)}`;
-              for (let i = 0; i < partial.length; i += 3) {
+              for (const text of partial) {
                 onEvent?.({
                   type: "assistant_delta",
                   attemptId: req.attemptId,
-                  text: partial.slice(i, i + 3),
+                  text,
                   timestamp: ts,
                 });
-                await new Promise((r) => setTimeout(r, 2));
+              }
+              markCancelFragmentReceived();
+              const signal = req.signal!;
+              if (!signal.aborted) {
+                await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
               }
               return {
                 attemptId: req.attemptId,
@@ -268,9 +276,10 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
               };
             }
 
-            // Fragmented streaming Execute turn (3 chars per chunk with async yields so Chromium renders frames!)
+            // Send even encoded and truncated paths one character at a time.
             const leakyReply = [
               `已修改 [src/main.ts](${leakyMacPath})、${leakyWinPath} 和 ${leakyUncPath}。`,
+              "另一条路径 file%3A%2F%2F%2FUsers%2Falice%2Fprivate-fragment%2Fwor。",
               "通过 `pressmake_verify` (`playtest_candidate`) 检查：promotable=true, score0to10=9.5。",
               "```ts\nctx.setPhase('cleared', { title: 'Win' });\n```",
               "现在可以按方向键或 `WASD` 操控小船与弯道漂移，按 `Space` 冲刺，查看 [玩法指南](https://example.com/f1-guide)。",
@@ -284,11 +293,11 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
               target: `${req.workspaceDir}/src/main.ts`,
               timestamp: ts,
             });
-            for (let i = 0; i < leakyReply.length; i += 4) {
+            for (let i = 0; i < leakyReply.length; i += 1) {
               onEvent?.({
                 type: "assistant_delta",
                 attemptId: req.attemptId,
-                text: leakyReply.slice(i, i + 4),
+                text: leakyReply[i]!,
                 timestamp: ts,
               });
               if (i % 24 === 0) {
@@ -308,6 +317,7 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
 
             const cfgPath = path.join(req.workspaceDir, "src", "config.json");
             const cfg = JSON.parse(await readFile(cfgPath, "utf8")) as Record<string, unknown>;
+            if (nextTurnMode === "gate-rejected") cfg.title = "Gate rejection fixture";
             await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
             const baseRes = await base.run(req);
             return {
@@ -356,6 +366,7 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
 
     const openedExternalUrls: string[] = [];
     const forwardedHostEvents: Array<Record<string, unknown>> = [];
+    const executedTurns: Array<Record<string, unknown>> = [];
 
     await page.exposeFunction("__pmHostRpc", async (method: string, arg?: unknown) => {
       const req = (arg ?? {}) as Record<string, unknown>;
@@ -365,7 +376,9 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
         case "getChatHistory":
           return host.getChatHistory(req);
         case "submitAgentTurn":
-          return host.submitAgentTurn(req);
+          const result = await host.submitAgentTurn(req);
+          executedTurns.push(result);
+          return result;
         case "cancelActiveTurn":
           return host.cancelActiveTurn(req);
         case "getRevisionSummary":
@@ -532,9 +545,12 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
       nextTurnMode = "cancel-mid-stream";
       await page.locator("#composer-input").fill("取消这次漂移调整");
       await page.locator("#btn-composer-send").click();
+      await cancelFragmentReceived;
+      await page.locator("#btn-cancel-turn").click();
       await expect
         .poll(() => page.locator("#chat-scroll").textContent(), { timeout: 15_000 })
         .toContain("已取消");
+      await expect.poll(() => executedTurns.length).toBe(2);
       await eventDeliveryChain;
 
       // 3. Failed execute turn with dirty paths in tool & errorMessage
@@ -544,6 +560,17 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
       await expect
         .poll(() => page.locator("#chat-scroll").textContent(), { timeout: 15_000 })
         .toContain("未能完成");
+      await expect.poll(() => executedTurns.length).toBe(3);
+      await eventDeliveryChain;
+
+      nextTurnMode = "gate-rejected";
+      await page.locator("#composer-input").fill("验证试玩失败后的提示");
+      await page.locator("#btn-composer-send").click();
+      await expect.poll(() => executedTurns.length, { timeout: 15_000 }).toBe(4);
+      expect(executedTurns[3]).toMatchObject({ committed: false, failedDiagnosis: { stage: "playtest" } });
+      const diagnosis = executedTurns[3]!.failedDiagnosis as { failedAssertions: Array<{ message?: string }> };
+      expect(diagnosis.failedAssertions.length).toBeGreaterThan(0);
+      expect(diagnosis.failedAssertions.map((item) => item.message).join(" ")).not.toMatch(FORBIDDEN_PATH_RE);
       await eventDeliveryChain;
 
       // 4. Close project, inject legacy pre-fix dirty rows in SQLite, reopen, and reload Workbench!
@@ -551,23 +578,19 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
       const dbPath = path.join(projectDir, ".pressmake", "ledger.sqlite");
       const rawDb = new DatabaseSync(dbPath);
       try {
-        rawDb.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v1'`);
+        rawDb.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v2'`);
         rawDb
           .prepare(`UPDATE revisions SET summary = ? WHERE revision = 2`)
           .run(`旧快照摘要 ${leakyMacPath}`);
-        rawDb
-          .prepare(`UPDATE visible_chat_entries SET items_json = ?`)
-          .run(
-            JSON.stringify([
-              { id: "u-legacy", role: "user", text: userPrompt, adapterKind: "acp-cli" },
-              {
-                id: "a-legacy",
-                role: "assistant",
-                text: `历史回复：${leakyMacPath} 与 ${leakyWinPath}，说明在 [玩法指南](https://example.com/f1-guide)。`,
-                adapterKind: "acp-cli",
-              },
-            ]),
-          );
+        rawDb.exec("DELETE FROM visible_chat_heads");
+        rawDb.prepare("UPDATE session_snapshots SET snapshot_json = ? WHERE revision = 2").run(
+          JSON.stringify(makeAcpSnapshot({
+            cliSessionId: "legacy-acp-browser",
+            revision: 2,
+            userPrompt,
+            assistantText: `历史回复：${leakyMacPath} 与 ${leakyWinPath}，playtest_candidate，说明在 [玩法指南](https://example.com/f1-guide)。`,
+          })),
+        );
       } finally {
         rawDb.close();
       }

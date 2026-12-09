@@ -37,9 +37,9 @@ const TRUNCATED_STAGING_MARKER_RE =
   /(?:(?:pressmake-staging|candidate-staging)(?:[/\\](?:run-[A-Za-z0-9._-]*(?:[/\\](?:w|wo|wor))?)?)?|\.pressmake(?:[/\\]cas)?[/\\]staging(?:[/\\](?:build-[A-Za-z0-9._-]*(?:[/\\](?:w|wo|wor))?)?)?|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[A-Za-z0-9._-]*(?:[/\\][^\s)'"\]`<>,;!?，。；：！？、）]*)?)(?:…|\.\.\.)?(?=$|[\s)'"\]`<>,;:!?，。；：！？、）])/gi;
 
 const STAGING_HARD_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
-const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》]/;
-const PATH_TOKEN_STOP_RE = /[\s)'"\]`<>,;!?，。；：！？、）]/;
-const HARD_LINE_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
+const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》\u2e80-\u9fff]/;
+const PATH_TOKEN_STOP_RE = /[\s\0)'"\]`<>,;!?，。；：！？、）]/;
+const HARD_LINE_STOP_RE = /[\r\n\0'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
 
 const POSIX_LOCAL_ROOTS = [
   "Users",
@@ -67,13 +67,13 @@ const POSIX_LOCAL_ROOT_RE = new RegExp(
 const QUICK_STAGING_HINT_RE =
   /pressmake-staging|candidate-staging|\.pressmake|pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills|file:|%70ressmake|%63andidate/i;
 
-const QUICK_LOCAL_PATH_HINT_RE =
-  /file:|pressmake-staging|candidate-staging|\.pressmake|pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills|(?:^|[\s(`"'[<=,:;：，。、！？（）【】《》])(?:\/(?:Users|home|private|var\/folders|var\/tmp|tmp|Applications|Library|System|Volumes|opt|etc|mnt|root|usr)(?:\/|$)|~\/|\$HOME\/|[A-Za-z]:[/\\]|\\\\[^\s\\]+\\|\/\/[^\s/]+\/)/i;
-
-const SAFE_EXTERNAL_URL_RE = /https?:\/\/[^\s)'"\]`<>，。；：！？、）]+/gi;
+const SAFE_EXTERNAL_URL_RE = /https?:\/\/(?:[^\s()'"\]`<>，。；：！？、）]|\([^\s()<>]*\))+/gi;
+const STAGING_DIRECTORY_RE =
+  /(?:^|[/\\=:])(?:\.pressmake[/\\](?:cas[/\\])?staging|(?:pressmake|candidate)-staging|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]+)(?=$|[/\\\s).])/i;
+const PATH_CANDIDATE_TOKEN_RE = /[^\s"'\x60()[\]<>=，。；：！？、）\u2e80-\u9fff]+/g;
 
 const MARKDOWN_LINK_RE =
-  /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|([^\r\n)]+?))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
+  /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^\r\n()]|\([^\r\n()]*\))+?))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
 
 const SOURCE_FILE_EXT_PATTERN =
   "(?:ts|tsx|js|jsx|mjs|cjs|json|html|css|scss|gd|tscn|tres|cfg|godot|glsl|gdshader|wgsl|vert|frag|glb|gltf|blend|obj|fbx|png|jpg|jpeg|webp|svg|wav|mp3|ogg|sqlite|md|yaml|yml|toml)";
@@ -97,6 +97,9 @@ const INTERNAL_TOOL_OR_GATE_TOKEN_RE =
 const INTERNAL_WINDOW_OR_BTN_RE =
   /window\.__PRESSMAKE__(?:\.[A-Za-z0-9_$]+(?:\([^)]*\))?)*|#btn-(?:start|restart|hud-restart)\b/gi;
 
+const INTERNAL_DIAGNOSTIC_RE =
+  /\b(?:ARTIFACT_DIGEST_MISMATCH|START_SCENE_MISMATCH|REGRESSION_PROBE_FAILED|BUILD_FAILED|PLAYTEST_FAILED|TURN_ERROR)\b/g;
+
 const CODE_CALL_EXPRESSION_RE =
   /\b(?:ctx|shell|scene|renderer|camera|audio|world|player|rig|hud)\.[A-Za-z_][A-Za-z0-9_]*\([^()\r\n]{0,160}\)|\b(?:[a-z][a-zA-Z0-9]*_[a-zA-Z0-9_]+|[a-z]{2,}[A-Z][a-zA-Z0-9]*)\([^()\r\n]{0,160}\)/g;
 
@@ -110,7 +113,15 @@ function safeDecodeUriComponent(raw: string): string {
   try {
     return decodeURIComponent(raw);
   } catch {
-    return raw;
+    // A truncated escape must not prevent decoding the path prefix.
+    return raw.replace(/(?:%[\da-f]{2})+/gi, (escapes) => {
+      try {
+        return decodeURIComponent(escapes);
+      } catch {
+        return escapes.replace(/%([0-7][\da-f])/gi, (_, hex: string) =>
+          String.fromCharCode(Number.parseInt(hex, 16)));
+      }
+    });
   }
 }
 
@@ -137,11 +148,11 @@ function isAbsoluteLocalTarget(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (/^https?:\/\//i.test(trimmed)) return false;
-  if (/^file:/i.test(trimmed)) return true;
   const decoded = safeDecodeUriComponent(trimmed);
-  if (/^(?:\\\\|\/\/)[^/\\\s]+[/\\][^/\\\s]+/.test(decoded)) return true;
+  if (/^file:/i.test(decoded)) return true;
+  if (/^(?:\\\\|\/\/)[^/\\\s]+/.test(decoded)) return true;
   if (/^\/?[A-Za-z]:[/\\]/.test(decoded)) return true;
-  if (POSIX_LOCAL_ROOT_RE.test(decoded)) return true;
+  if (POSIX_LOCAL_ROOT_RE.test(decoded) || /^\/(?:[^\s/]+\/)+[^\s]*/.test(decoded)) return true;
   return false;
 }
 
@@ -168,6 +179,9 @@ function extractStagingRelativeTarget(rawUrlOrPath: string): {
   const fullMatch = STAGING_TARGET_EXTRACT_RE.exec(decodedPath);
   if (fullMatch) {
     const rawRel = (fullMatch[1] ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (rawRel.split("/").includes("..") || STAGING_DIRECTORY_RE.test(rawRel)) {
+      return { kind: "truncated", value: "" };
+    }
     const normalizedRel = rawRel || ".";
     return { kind: "relative", value: `${normalizedRel}${fragment}` };
   }
@@ -283,6 +297,13 @@ function scanBareFilesystemPathEnd(text: string, start: number, sep: "/" | "\\")
   const advanceNonSpaceSegment = () => {
     while (pos < len) {
       const ch = text[pos]!;
+      if (ch === "(") {
+        const parenthesized = /^\([^\r\n()]*\)(?=[/\\.]|\s*[/\\])/.exec(text.slice(pos));
+        if (parenthesized) {
+          pos += parenthesized[0].length;
+          continue;
+        }
+      }
       if (PATH_TOKEN_STOP_RE.test(ch) || HARD_LINE_STOP_RE.test(ch)) break;
       pos += 1;
     }
@@ -306,6 +327,11 @@ function scanBareFilesystemPathEnd(text: string, start: number, sep: "/" | "\\")
     if (/^(?:\/|\\|file:|[A-Za-z]:[/\\]|(?:and|or|to|from|with|in|on|at|vs)\s+(?:\/|\\|file:|[A-Za-z]:[/\\]))/i.test(afterSpace)) {
       break;
     }
+    if (/^\([^\r\n()]*\)(?=[/\\.])/.test(afterSpace)) {
+      pos += 1;
+      advanceNonSpaceSegment();
+      continue;
+    }
     let probe = pos + 1;
     let sawSep = false;
     let spaceCount = 1;
@@ -324,7 +350,13 @@ function scanBareFilesystemPathEnd(text: string, start: number, sep: "/" | "\\")
       }
       probe += 1;
     }
-    if (!sawSep) break;
+    if (!sawSep) {
+      // Bare filenames can contain spaces. Stop at a recognizable filename extension
+      // on the same line instead of emitting the remainder of that filename as prose.
+      const filenameTail = /^(?: +[\w-]+){1,8}\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s.,;!?)，。；！？）])/.exec(text.slice(pos));
+      if (filenameTail) pos += filenameTail[0].length;
+      break;
+    }
     pos = probe + 1;
     advanceNonSpaceSegment();
   }
@@ -459,10 +491,11 @@ export function sanitizeStagingPathsInChatText(text: string): string {
  * Preserves safe external `http(s)://` URLs and durable project-relative paths.
  */
 export function sanitizeLocalPathsForStorage(text: string): string {
-  if (!text) return text;
-  if (!QUICK_LOCAL_PATH_HINT_RE.test(text)) {
-    return text;
-  }
+  return sanitizeLocalPaths(text, true);
+}
+
+function sanitizeLocalPaths(text: string, keepProjectRelative: boolean): string {
+  if (!/[/%\\]|file:/i.test(text) && !STAGING_DIRECTORY_RE.test(text)) return text;
 
   // Protect safe http(s) URLs so absolute-path regexes never match inside external URLs.
   const externalUrls: string[] = [];
@@ -474,12 +507,17 @@ export function sanitizeLocalPathsForStorage(text: string): string {
   const restoreExternalUrls = (input: string): string =>
     input.replace(/\u0000PMURL(\d+)\u0000/g, (_full, idxStr: string) => externalUrls[Number(idxStr)] ?? "");
 
-  // Step 1: Convert staging paths (and strip truncated staging tails) first.
-  let out = sanitizeStagingPathsInChatText(text);
-  const beforeLocalStrip = out;
-
-  // Step 2: Protect http(s) URLs before stripping local absolute paths and `file:` URLs.
-  out = protectExternalUrls(out);
+  let out = protectExternalUrls(text);
+  if (out.includes("%")) {
+    out = out.replace(PATH_CANDIDATE_TOKEN_RE, (token) => {
+      if (!/%[a-f\d]{2}/i.test(token)) return token;
+      const decoded = safeDecodeUriComponent(safeDecodeUriComponent(token));
+      const colon = decoded.indexOf(":");
+      return isAbsoluteLocalTarget(decoded) || STAGING_DIRECTORY_RE.test(decoded) ||
+        (colon >= 0 && isAbsoluteLocalTarget(decoded.slice(colon + 1))) ? decoded : token;
+    });
+  }
+  if (keepProjectRelative) out = sanitizeStagingPathsInChatText(out);
 
   // Step 3: Strip Markdown links whose target is any `file:` URL or local absolute path.
   out = out.replace(
@@ -487,7 +525,7 @@ export function sanitizeLocalPathsForStorage(text: string): string {
     (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
       const target = (angleUrl ?? bareUrl ?? "").trim();
       if (!isAbsoluteLocalTarget(target)) return full;
-      const cleanedLabel = sanitizeLocalPathsForStorage(restoreExternalUrls(rawLabel)).trim();
+      const cleanedLabel = sanitizeLocalPaths(rawLabel, keepProjectRelative).trim();
       if (!cleanedLabel || isAbsoluteLocalTarget(cleanedLabel)) return "";
       return cleanedLabel;
     },
@@ -508,8 +546,8 @@ export function sanitizeLocalPathsForStorage(text: string): string {
   );
 
   // Step 6: Strip bare `file:` URLs (complete or truncated, including spaces in macOS/Win dirs).
-  out = out.replace(/file:(?:\/\/[^\r\n'"`()[\]<>，。；：！？、）]*|\/[^\r\n'"`()[\]<>，。；：！？、）]*)/gi, (rawMatch) => {
-    const pathEnd = scanBareFilesystemPathEnd(rawMatch, 0, "/");
+  out = out.replace(/\bfile:(?:[^\s'"`[\]<>，。；：！？、）][^\r\n'"`[\]<>，。；：！？、）]*)?/gi, (rawMatch) => {
+    const pathEnd = scanBareFilesystemPathEnd(rawMatch, 0, rawMatch.includes("\\") ? "\\" : "/");
     const candidate = rawMatch.slice(0, pathEnd);
     const rest = rawMatch.slice(pathEnd);
     const { trailing } = splitTrailingSentencePunct(candidate);
@@ -521,7 +559,7 @@ export function sanitizeLocalPathsForStorage(text: string): string {
   // Step 7: Strip bare Windows UNC paths (`\\server\share\...` or `//server/share/...`).
   {
     const uncMatches: Array<{ start: number; end: number; value: string }> = [];
-    const uncRe = /(?:\\\\|\/\/)[^\s\\/'`"()[\]<>,;!?，。；：！？、）]+[/\\][^\s\\/'`"()[\]<>,;!?，。；：！？、）]*/g;
+    const uncRe = /(?:\\\\|\/\/)(?=[^\s\\/'`"()[\]<>,;!?，。；：！？、）])/g;
     let m: RegExpExecArray | null;
     while ((m = uncRe.exec(out)) !== null) {
       const start = m.index;
@@ -553,21 +591,25 @@ export function sanitizeLocalPathsForStorage(text: string): string {
   {
     const posixMatches: Array<{ start: number; end: number; value: string }> = [];
     const posixRe = new RegExp(
-      `(?:\\/(?:${POSIX_LOCAL_ROOTS.join("|")})(?:\\/|$)|~\\/|\\$HOME\\/)`,
+      `(?:\\/(?:${POSIX_LOCAL_ROOTS.join("|")})(?=\\/|$)|\\/(?=[^/\\s)]+\\/)|~\\/|\\$HOME\\/)`,
       "gi",
     );
     let m: RegExpExecArray | null;
     while ((m = posixRe.exec(out)) !== null) {
       const start = m.index;
       if (start > 0 && !STAGING_ROOT_BOUNDARY_RE.test(out[start - 1]!)) continue;
+      if (isPrecededByUriScheme(out, start)) continue;
       const end = scanBareFilesystemPathEnd(out, start, "/");
       posixMatches.push({ start, end, value: "" });
     }
     out = applyReplacements(out, posixMatches);
   }
 
+  // Relative staging references can survive legacy persistence.
+  out = out.replace(/[^\s'"`()[\]<>,;!?，。；：！？、）]+/g, (token) =>
+    STAGING_DIRECTORY_RE.test(token) ? "" : token);
   out = restoreExternalUrls(out);
-  if (out !== beforeLocalStrip) {
+  if (out !== text) {
     out = cleanupResidualPunctuation(out);
   }
   return out;
@@ -684,7 +726,7 @@ function looksLikeEngineeringDumpOrEmpty(cleaned: string): boolean {
 export function buildCreatorFallbackSummary(facts: CreatorTurnFallbackFacts): string {
   const lang = facts.language ?? "zh";
   const safeName = facts.projectName?.trim()
-    ? sanitizeLocalPathsForStorage(facts.projectName.trim())
+    ? sanitizeCreatorDisplayText(facts.projectName)
     : undefined;
   const safeIssue = facts.knownIssue?.trim()
     ? sanitizeVisibleErrorMessage(facts.knownIssue.trim(), "creator")
@@ -699,27 +741,27 @@ export function buildCreatorFallbackSummary(facts: CreatorTurnFallbackFacts): st
 
   if (facts.outcome === "cancelled") {
     return lang === "zh"
-      ? "已取消本轮更新，当前游戏仍保留上一版可玩内容。你可以随时调整想法后重新生成。"
-      : "This update was cancelled and your previous playable version has been kept. You can adjust your request and try again anytime.";
+      ? "已取消本轮更新，未保存本轮修改。你可以调整需求后重试。"
+      : "This update was cancelled and its changes were not saved. You can adjust your request and try again.";
   }
 
   if (facts.outcome === "failed" || facts.outcome === "rejected") {
     if (lang === "zh") {
       const s1 = safeName
-        ? `本轮对《${safeName}》的更新尚未应用，游戏已安全保留上一个可用版本。`
-        : "本轮游戏更新尚未应用，已安全保留上一个可用版本。";
+        ? `本轮对《${safeName}》的更新尚未应用。`
+        : "本轮游戏更新尚未应用。";
       const s2 = safeIssue
         ? `当前遇到的问题：${safeIssue.replace(/[。.]$/, "")}。`
-        : "本轮修改在自动检查中未能通过，因此没有覆盖现有版本。";
+        : "本轮修改未能完成。";
       const s3 = "你可以补充或简化本次需求后再试一次。";
       return [s1, s2, s3].join("");
     }
     const s1 = safeName
-      ? `This update for ${safeName} was not applied, and your previous playable version is still intact.`
-      : "This update was not applied, and your previous playable version is still intact.";
+      ? `This update for ${safeName} was not applied.`
+      : "This game update was not applied.";
     const s2 = safeIssue
       ? `Current issue: ${safeIssue.replace(/\.$/, "")}.`
-      : "The candidate did not pass automated checks, so the existing version was preserved.";
+      : "The changes could not be completed.";
     const s3 = "Try refining or simplifying your request and run it again.";
     return [s1, s2, s3].join(" ");
   }
@@ -742,7 +784,7 @@ export function buildCreatorFallbackSummary(facts: CreatorTurnFallbackFacts): st
     if (safeControls) {
       sentences.push(`操作方式：${safeControls.replace(/[。.]$/, "")}。`);
     } else {
-      sentences.push("你可以直接通过画面中的开始按钮和键盘或触屏控件上手游玩，并随时重开测试手感。");
+      sentences.push("进入预览后，可以按游戏中的提示操作。");
     }
     if (safeIssue) {
       sentences.push(`已知限制：${safeIssue.replace(/[。.]$/, "")}。`);
@@ -766,7 +808,7 @@ export function buildCreatorFallbackSummary(facts: CreatorTurnFallbackFacts): st
   if (safeControls) {
     sentences.push(`Controls: ${safeControls.replace(/\.$/, "")}.`);
   } else {
-    sentences.push("Press Start on the stage to play with keyboard or touch controls, and restart anytime to test the feel.");
+    sentences.push("Follow the on-screen instructions in the preview.");
   }
   if (safeIssue) {
     sentences.push(`Known limitation: ${safeIssue.replace(/\.$/, "")}.`);
@@ -787,13 +829,25 @@ export function sanitizeCreatorChatText(
   options?: CreatorChatSanitizeOptions,
 ): string {
   const raw = text ?? "";
-  if (!raw.trim()) {
+  const out = projectCreatorText(raw, false)
+    .split("\n")
+    .filter((line) => !isEmptyBoilerplateLine(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (looksLikeEngineeringDumpOrEmpty(out) && !out.match(SAFE_EXTERNAL_URL_RE)) {
     if (options?.fallbackFacts && options.allowFallback !== false) {
-      return buildCreatorFallbackSummary(options.fallbackFacts);
+      return buildCreatorFallbackSummary({
+        ...options.fallbackFacts,
+        language: detectLanguage(raw, options.fallbackFacts.language),
+      });
     }
     return "";
   }
+  return out;
+}
 
+function projectCreatorText(raw: string, keepProjectRelative: boolean): string {
   const scrubbed = scrubCredentialPatterns(raw);
 
   // 1. Protect safe external http(s) URLs (both bare and Markdown links) before stripping code/filenames.
@@ -809,15 +863,7 @@ export function sanitizeCreatorChatText(
   let out = scrubbed.replace(/```[^\n]*\n[\s\S]*?(?:```|$)/g, "\n");
   out = out.replace(/```[^\n]*/g, "");
 
-  // Protect safe external Markdown links `[label](https://...)` first (cleaning label recursively if needed).
-  out = out.replace(
-    /\[([^\r\n\]]+)\]\([ \t]*(https?:\/\/[^\s)]+)(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/gi,
-    (_full, rawLabel: string, url: string) => {
-      const cleanLabel = rawLabel.trim();
-      return stashExternal(`[${cleanLabel}](${url})`);
-    },
-  );
-  // Protect bare safe external http(s) URLs.
+  // Protect URL destinations. Labels and Markdown titles still need cleaning.
   out = out.replace(SAFE_EXTERNAL_URL_RE, (url) => stashExternal(url));
 
   // 3. Rewrite Markdown links pointing to staging/local/source paths: keep ONLY human label (drop path!).
@@ -827,10 +873,11 @@ export function sanitizeCreatorChatText(
       const target = (angleUrl ?? bareUrl ?? "").trim();
       if (/^\u0000PMEXT\d+\u0000$/.test(target)) return full;
       const isStaging = extractStagingRelativeTarget(target) !== null;
+      if (keepProjectRelative && isStaging) return full;
       const isLocal = isAbsoluteLocalTarget(target);
-      const isSource = looksLikeRelativeSourceOrInternalToken(target);
+      const isSource = !keepProjectRelative && looksLikeRelativeSourceOrInternalToken(target);
       if (!isStaging && !isLocal && !isSource) return full;
-      const cleanedLabel = sanitizeLocalPathsForStorage(rawLabel).trim();
+      const cleanedLabel = sanitizeLocalPaths(rawLabel, keepProjectRelative).trim();
       if (!cleanedLabel || looksLikeRelativeSourceOrInternalToken(cleanedLabel)) {
         return "";
       }
@@ -839,13 +886,14 @@ export function sanitizeCreatorChatText(
   );
 
   // 4. Strip all staging paths, `file:` URLs, and local absolute paths (POSIX/Win/UNC/quoted/truncated).
-  out = sanitizeLocalPathsForStorage(out);
+  out = sanitizeLocalPaths(out, keepProjectRelative);
 
   // 5. Strip inline code spans that hold paths, filenames, code calls, JSON, or internal identifiers;
   // preserve simple player control keycaps like `WASD` or `Space`.
-  out = out.replace(/`([^`\r\n]+)`/g, (_full, inner: string) => {
+  out = out.replace(/`([^`\r\n]+)`/g, (full, inner: string) => {
     const trimmed = inner.trim();
     if (!trimmed) return "";
+    if (keepProjectRelative) return full;
     if (SAFE_KEYCAP_CODE_RE.test(trimmed)) return trimmed;
     if (
       looksLikeRelativeSourceOrInternalToken(trimmed) ||
@@ -862,32 +910,13 @@ export function sanitizeCreatorChatText(
   out = out.replace(INTERNAL_WINDOW_OR_BTN_RE, "");
   out = out.replace(INTERNAL_GATE_KV_RE, "");
   out = out.replace(CODE_CALL_EXPRESSION_RE, "");
-  out = out.replace(RELATIVE_SOURCE_DIR_RE, "");
-  out = out.replace(STANDALONE_SOURCE_FILE_RE, "");
-  out = out.replace(INTERNAL_TOOL_OR_GATE_TOKEN_RE, "");
-
-  // 7. Restore protected safe external http(s) URLs, drop lines reduced to empty connector shells, and polish whitespace.
-  out = restoreExternal(out);
-  out = cleanupResidualPunctuation(out);
-  out = out
-    .split("\n")
-    .filter((line) => !isEmptyBoilerplateLine(line))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  // 8. If empty or still engineering noise, use truthful structured fallback when allowed.
-  if (looksLikeEngineeringDumpOrEmpty(out)) {
-    if (options?.fallbackFacts && options.allowFallback !== false) {
-      return buildCreatorFallbackSummary({
-        ...options.fallbackFacts,
-        language: detectLanguage(raw, options.fallbackFacts.language),
-      });
-    }
-    return "";
+  if (!keepProjectRelative) {
+    out = out.replace(RELATIVE_SOURCE_DIR_RE, "");
+    out = out.replace(STANDALONE_SOURCE_FILE_RE, "");
   }
-
-  return out;
+  out = out.replace(INTERNAL_TOOL_OR_GATE_TOKEN_RE, "");
+  out = out.replace(INTERNAL_DIAGNOSTIC_RE, "");
+  return restoreExternal(cleanupResidualPunctuation(out));
 }
 
 /**
@@ -899,21 +928,18 @@ export function sanitizeVisibleErrorMessage(
   mode: ChatSanitizeMode = "storage",
 ): string {
   if (!message) return message;
-  const scrubbed = scrubCredentialPatterns(message);
-  let out = sanitizeLocalPathsForStorage(scrubbed);
-  if (mode === "creator") {
-    out = out.replace(INTERNAL_WINDOW_OR_BTN_RE, "");
-    out = out.replace(INTERNAL_GATE_KV_RE, "");
-    out = out.replace(RELATIVE_SOURCE_DIR_RE, "");
-    out = out.replace(STANDALONE_SOURCE_FILE_RE, "");
-    out = out.replace(INTERNAL_TOOL_OR_GATE_TOKEN_RE, "");
-    out = cleanupResidualPunctuation(out);
-    if (!out.trim()) {
-      const lang = detectLanguage(message);
-      return lang === "zh" ? "本轮执行遇到异常，请稍后重试。" : "The turn encountered an error. Please try again.";
-    }
-  }
-  return out;
+  const cleaned = mode === "creator"
+    ? sanitizeCreatorDisplayText(message)
+    : sanitizeLocalPathsForStorage(scrubCredentialPatterns(message));
+  if (cleaned.trim()) return cleaned;
+  return detectLanguage(message) === "zh"
+    ? "本轮执行遇到异常，请稍后重试。"
+    : "The turn encountered an error. Please try again.";
+}
+
+/** Cleaner for display labels and diagnostics where short fragments are meaningful. */
+export function sanitizeCreatorDisplayText(text: string, keepProjectRelative = false): string {
+  return projectCreatorText(text, keepProjectRelative);
 }
 
 /**
@@ -958,7 +984,7 @@ export function sanitizeVisibleChatItems(
               language: detectLanguage(val),
             },
           })
-        : sanitizeLocalPathsForStorage(val);
+        : sanitizeCreatorDisplayText(val, true);
     const cleanedText = cleanFn(item.text);
     const cleanedToolSummary = item.toolSummary
       ? cleanFn(item.toolSummary)
@@ -977,22 +1003,10 @@ export function sanitizeVisibleChatItems(
 function sanitizeAssistantTextForSnapshot(
   text: string,
   mode: ChatSanitizeMode,
-  maxChars?: number,
 ): string {
-  const cleaned =
-    mode === "creator"
-      ? sanitizeCreatorChatText(text, {
-          fallbackFacts: {
-            outcome: "settled",
-            gameplayVerified: false,
-            language: detectLanguage(text),
-          },
-        })
-      : sanitizeLocalPathsForStorage(text);
-  if (maxChars !== undefined && cleaned.length > maxChars) {
-    return cleaned.slice(0, maxChars).trimEnd();
-  }
-  return cleaned;
+  return mode === "creator"
+    ? sanitizeCreatorDisplayText(text)
+    : sanitizeLocalPathsForStorage(text);
 }
 
 /**
@@ -1042,10 +1056,10 @@ export function sanitizeSessionSnapshotVisibleText(
         if (entryRec.role !== "assistant") return entry;
         let entryChanged = false;
         const nextEntry: Record<string, unknown> = { ...entryRec };
-        for (const textKey of ["text", "content", "summary"] as const) {
+        for (const textKey of ["text", "content", "summary", "prompt"] as const) {
           const val = entryRec[textKey];
           if (typeof val === "string") {
-            const cleaned = sanitizeAssistantTextForSnapshot(val, mode, 1200);
+            const cleaned = sanitizeAssistantTextForSnapshot(val, mode);
             if (cleaned !== val) {
               nextEntry[textKey] = cleaned;
               entryChanged = true;
@@ -1137,314 +1151,32 @@ export function sanitizeSessionSnapshotVisibleText(
   return snapshot;
 }
 
-function isPotentialFileSchemePrefix(token: string): boolean {
-  const lower = token.toLowerCase();
-  if (!lower) return false;
-  if ("file://".startsWith(lower)) return true;
-  if (lower.startsWith("file:")) return true;
-  return false;
-}
-
-function isPotentialPathStarterAt(buf: string, idx: number, mode: ChatSanitizeMode): boolean {
-  const ch = buf[idx]!;
-  const atBoundary = idx === 0 || STAGING_ROOT_BOUNDARY_RE.test(buf[idx - 1]!);
-  if (!atBoundary) return false;
-
-  // `file:` or prefix `f`/`fi`/`fil`/`file`
-  const rest = buf.slice(idx);
-  if (/^f(?:i(?:l(?:e(?::(?:\/.*)?)?)?)?)?$/i.test(rest)) return true;
-  if (/^file:/i.test(rest)) return true;
-
-  // POSIX root `/` or `~` or `$HOME`
-  if (ch === "/" || ch === "\\" || ch === "~" || ch === "$") return true;
-
-  // Windows drive letter `C`, `C:`, `C:\`, `C:/`
-  if (/^[A-Za-z](?::(?:[/\\].*)?)?$/.test(rest) || /^[A-Za-z]:[/\\]/.test(rest)) return true;
-
-  // Creator mode also holds trailing ASCII tokens that could become source filenames or internal identifiers
-  if (mode === "creator" && /^[A-Za-z0-9_.#-]+$/.test(rest)) return true;
-
-  return false;
-}
-
 /**
- * Computes the largest prefix index `0..buf.length` that is guaranteed not to contain an unclosed
- * Markdown link/autolink/code span/fence or an in-progress local/staging path token.
- */
-function findSafeStreamEmitBoundary(buf: string, mode: ChatSanitizeMode): number {
-  let limit = buf.length;
-
-  // 1. Scan structural Markdown / quote constructs from left to right.
-  let i = 0;
-  let inCodeFence = false;
-  let codeFenceStart = -1;
-  let inInlineCode = false;
-  let inlineCodeStart = -1;
-  let openBracketStart = -1;
-  let awaitingLinkParenAt = -1;
-  let inLinkParen = false;
-  let openAngleStart = -1;
-  let openQuoteChar: '"' | "'" | null = null;
-  let openQuoteStart = -1;
-
-  while (i < buf.length) {
-    const ch = buf[i]!;
-
-    // Code fence ```
-    if (!inInlineCode && buf.startsWith("```", i)) {
-      if (!inCodeFence) {
-        inCodeFence = true;
-        codeFenceStart = i;
-      } else {
-        inCodeFence = false;
-        codeFenceStart = -1;
-      }
-      i += 3;
-      continue;
-    }
-    if (inCodeFence) {
-      i += 1;
-      continue;
-    }
-
-    // Trailing 1-2 backticks at very end of buffer might become ```
-    if (!inInlineCode && ch === "`" && i >= buf.length - 2 && /^`+$/.test(buf.slice(i))) {
-      limit = Math.min(limit, i);
-      break;
-    }
-
-    // Inline code `...`
-    if (ch === "`") {
-      if (!inInlineCode) {
-        inInlineCode = true;
-        inlineCodeStart = i;
-      } else {
-        inInlineCode = false;
-        inlineCodeStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (inInlineCode) {
-      if (ch === "\n") {
-        // Inline code doesn't span paragraphs; close safely at newline
-        inInlineCode = false;
-        inlineCodeStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-
-    // Markdown link `[label](url)`
-    if (inLinkParen) {
-      if (ch === ")" || ch === "\n") {
-        inLinkParen = false;
-        openBracketStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (awaitingLinkParenAt >= 0) {
-      if (ch === "(") {
-        inLinkParen = true;
-        awaitingLinkParenAt = -1;
-        i += 1;
-        continue;
-      }
-      // Not a markdown link `[foo]` followed by non-`(`
-      openBracketStart = -1;
-      awaitingLinkParenAt = -1;
-    }
-    if (openBracketStart >= 0) {
-      if (ch === "]") {
-        awaitingLinkParenAt = i;
-      } else if (ch === "\n") {
-        openBracketStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      openBracketStart = i;
-      i += 1;
-      continue;
-    }
-
-    // Angle-bracket autolink `<...>`
-    if (openAngleStart >= 0) {
-      if (ch === ">" || ch === "\n") {
-        openAngleStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "<") {
-      openAngleStart = i;
-      i += 1;
-      continue;
-    }
-
-    // Quoted path `"..."` or `'...'` (only hold if it might be a path/file URL)
-    if (openQuoteChar !== null) {
-      if (ch === openQuoteChar || ch === "\n") {
-        openQuoteChar = null;
-        openQuoteStart = -1;
-      }
-      i += 1;
-      continue;
-    }
-    if (
-      (ch === '"' || ch === "'") &&
-      (i === 0 || STAGING_ROOT_BOUNDARY_RE.test(buf[i - 1]!))
-    ) {
-      // Peek ahead: if remaining tail inside quote is empty or looks like a path starter, track it
-      const nextSlice = buf.slice(i + 1);
-      if (
-        !nextSlice ||
-        /^(?:f(?:i(?:l(?:e(?::.*)?)?)?)?|[A-Za-z](?::.*)?|[/\\~$])/.test(nextSlice)
-      ) {
-        openQuoteChar = ch;
-        openQuoteStart = i;
-      }
-      i += 1;
-      continue;
-    }
-
-    i += 1;
-  }
-
-  if (inCodeFence && codeFenceStart >= 0) limit = Math.min(limit, codeFenceStart);
-  if (inInlineCode && inlineCodeStart >= 0) limit = Math.min(limit, inlineCodeStart);
-  if ((openBracketStart >= 0 || awaitingLinkParenAt >= 0 || inLinkParen) && openBracketStart >= 0) {
-    limit = Math.min(limit, openBracketStart);
-  }
-  if (openAngleStart >= 0) limit = Math.min(limit, openAngleStart);
-  if (openQuoteChar !== null && openQuoteStart >= 0) limit = Math.min(limit, openQuoteStart);
-
-  // 2. Inspect the current trailing line up to `limit` for any active local/staging path starter
-  // that hasn't hit a hard terminator yet (crucial for paths with spaces like `Application Support`).
-  const prefix = buf.slice(0, limit);
-  const lastHardBreak = Math.max(
-    prefix.lastIndexOf("\n"),
-    prefix.lastIndexOf("。"),
-    prefix.lastIndexOf("，"),
-    prefix.lastIndexOf("；"),
-    prefix.lastIndexOf("！"),
-    prefix.lastIndexOf("？"),
-    prefix.lastIndexOf("、"),
-    prefix.lastIndexOf("）"),
-    prefix.lastIndexOf(","),
-    prefix.lastIndexOf(";"),
-    prefix.lastIndexOf("!"),
-    prefix.lastIndexOf("?"),
-    prefix.lastIndexOf(")"),
-    prefix.lastIndexOf(">"),
-  );
-  const lineSegmentStart = lastHardBreak + 1;
-  const lineSegment = prefix.slice(lineSegmentStart);
-
-  // Check for an active path starter anywhere inside `lineSegment` (outside `https?://` URLs).
-  // Mask `https?://...` tokens inside `lineSegment` first so `https://example.com/Users` doesn't hold.
-  const maskedLine = lineSegment.replace(/https?:\/\/[^\s)'"\]`<>，。；：！？、）]+/gi, (m) => " ".repeat(m.length));
-
-  const activeStarterRe =
-    /(?:^|[\s(`"'[<=,:;：，。、！？（）【】《》])(file:|\/[A-Za-z0-9._-]+\/|~\/|\$HOME\/|[A-Za-z]:[/\\]|\\\\|\/\/)/gi;
-  let starterMatch: RegExpExecArray | null;
-  while ((starterMatch = activeStarterRe.exec(maskedLine)) !== null) {
-    const tokenOffset = starterMatch.index + starterMatch[0].length - starterMatch[1]!.length;
-    const absIdx = lineSegmentStart + tokenOffset;
-    if (!isPrecededByUriScheme(prefix, absIdx)) {
-      limit = Math.min(limit, absIdx);
-      break;
-    }
-  }
-
-  // 3. Check the immediate trailing non-boundary token at `limit` for partial prefixes
-  // (e.g., `f`, `fi`, `fil`, `file`, `file:`, `C`, `C:`, `/`, `\`, `~`, `$`, `/U`, `/Us`, etc.).
-  const safePrefix = buf.slice(0, limit);
-  let tokenStart = safePrefix.length;
-  while (tokenStart > 0) {
-    const prev = safePrefix[tokenStart - 1]!;
-    if (/[\u4e00-\u9fff)\]>]/.test(prev)) break;
-    if (prev === ":") {
-      // Keep `:` attached when it belongs to `file:`, `http:`, `https:`, or a Windows drive prefix `C:`
-      const beforeColon = safePrefix.slice(0, tokenStart - 1);
-      if (/(?:^|[\s(`"'[<=,:;：，。、！？（）【】《》\u4e00-\u9fff])(?:https?|file|[A-Za-z])$/i.test(beforeColon)) {
-        tokenStart -= 1;
-        continue;
-      }
-      break;
-    }
-    if (STAGING_ROOT_BOUNDARY_RE.test(prev)) break;
-    tokenStart -= 1;
-  }
-  const trailingToken = safePrefix.slice(tokenStart);
-  if (trailingToken) {
-    // Never hold a completed `https://...` URL that doesn't end in a trailing dot/ambiguous char,
-    // EXCEPT hold if `trailingToken` could be a prefix of `file:`, drive, POSIX/UNC root, or creator code token.
-    if (
-      !/^https?:\/\//i.test(trailingToken) &&
-      (isPotentialFileSchemePrefix(trailingToken) ||
-        isPotentialPathStarterAt(safePrefix, tokenStart, mode) ||
-        /^(?:\/[A-Za-z0-9._-]*|\\.*|~.*|\$[A-Za-z_]*|[A-Za-z]:?)$/.test(trailingToken))
-    ) {
-      limit = Math.min(limit, tokenStart);
-    }
-  }
-
-  return Math.max(0, limit);
-}
-
-/**
- * Deterministic safe-prefix streaming gate for chat/plan/enhance text streams.
- * Holds unclosed Markdown constructs and potential local/staging path prefixes until a safe
- * boundary is reached, sanitizes before emitting, and discards buffered fragments on cancel/abort.
+ * Holds display prose until the typed success boundary. Chunk boundaries cannot
+ * prove that a URL, quoted path, or Markdown construct is complete.
  */
 export class SafePrefixStreamBuffer {
-  private buffer = "";
+  private chunks: string[] = [];
   private closed = false;
-  private flushed = false;
-  private emittedAny = false;
 
   constructor(private readonly mode: ChatSanitizeMode = "storage") {}
 
-  push(chunk: string): string {
-    if (this.closed || !chunk) return "";
-    this.buffer += chunk;
-    const safeEnd = findSafeStreamEmitBoundary(this.buffer, this.mode);
-    if (safeEnd <= 0) return "";
-    const rawReady = this.buffer.slice(0, safeEnd);
-    this.buffer = this.buffer.slice(safeEnd);
-    const sanitized = this.sanitizePiece(rawReady);
-    if (sanitized) this.emittedAny = true;
-    return sanitized;
+  push(chunk: string): "" {
+    if (!this.closed && chunk) this.chunks.push(chunk);
+    return "";
   }
 
   flush(): string {
-    if (this.closed || this.flushed) return "";
-    this.flushed = true;
-    const remaining = this.buffer;
-    this.buffer = "";
-    if (!remaining) return "";
-    const sanitized = this.sanitizePiece(remaining);
-    if (sanitized) this.emittedAny = true;
-    return sanitized;
+    if (this.closed) return "";
+    const text = this.chunks.join("");
+    this.discard();
+    return this.mode === "creator"
+      ? sanitizeCreatorDisplayText(text, true)
+      : sanitizeLocalPathsForStorage(text);
   }
 
   discard(): void {
     this.closed = true;
-    this.buffer = "";
-  }
-
-  hasEmitted(): boolean {
-    return this.emittedAny;
-  }
-
-  private sanitizePiece(piece: string): string {
-    if (!piece) return "";
-    if (this.mode === "creator") {
-      return sanitizeCreatorChatText(piece, { allowFallback: false });
-    }
-    return sanitizeLocalPathsForStorage(piece);
+    this.chunks = [];
   }
 }

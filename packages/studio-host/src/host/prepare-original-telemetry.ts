@@ -1,12 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { scrubCredentialPatterns } from "@pressmake/protocol";
 import {
   isProcessAlive,
-  sanitizeLocalPathsForStorage,
   type ProjectPrepareOriginalTelemetryLink,
 } from "@pressmake/core";
 
@@ -72,12 +70,10 @@ export interface PrepareOriginalStageObserver {
     durationMs: number;
     provider?: string;
     modelId?: string;
-    cancelled?: boolean;
-    errorMessage?: string;
   }): void;
   onEnhanceParsed(durationMs: number): void;
-  onCleanup(durationMs: number, error?: unknown): void;
-  onStageError(phase: "provider" | "parse" | "cleanup" | "system", error: unknown): void;
+  onCleanup(durationMs: number, failed: boolean): void;
+  onStageError(phase: "provider" | "parse" | "system"): void;
 }
 
 export interface PrepareOriginalTelemetryStoreOptions {
@@ -120,19 +116,30 @@ function sanitizeStageTimings(raw: PrepareOriginalStageTimingsMs): PrepareOrigin
   return out;
 }
 
-/**
- * Strips credentials, local/staging paths, and excessive echoes so telemetry NEVER persists
- * prompts, API keys, or filesystem paths.
- */
-export function sanitizeTelemetryErrorSummary(error: unknown): string | null {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const cleaned = sanitizeLocalPathsForStorage(scrubCredentialPatterns(trimmed))
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return null;
-  return cleaned.slice(0, 160);
+const PROVIDER_IDS = new Set([
+  "antigravity", "claude-code", "codex", "codex-cli", "opencode", "openai", "anthropic",
+  "google", "deepseek", "openrouter", "custom-openai", "gemini", "local-fast-director",
+]);
+const ADAPTER_KINDS = new Set(["acp-cli", "pi-sdk", "codex-cli", "claude-code", "opencode"]);
+const SUMMARY_BY_CATEGORY: Record<PrepareOriginalErrorCategory, string> = {
+  user_cancelled: "Preparation cancelled.",
+  provider_error: "The model provider did not complete preparation.",
+  parse_error: "The preparation response could not be interpreted.",
+  system_cleanup_error: "Temporary preparation files could not be removed.",
+  system_error: "Preparation could not be completed.",
+  process_crash_incomplete: "The preparation process exited before completion.",
+};
+
+export function telemetryCorrelationId(value: string): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+function telemetryProvider(value: string | null | undefined): string | null {
+  return value && PROVIDER_IDS.has(value) ? value : null;
+}
+
+function telemetryAdapter(value: string | null | undefined): string | null {
+  return value && ADAPTER_KINDS.has(value) ? value : null;
 }
 
 export function classifyPrepareOriginalFailure(
@@ -317,7 +324,7 @@ export class PrepareOriginalTelemetryStore {
       const db = new DatabaseSync(this.dbPath);
       try {
         db.exec(`
-          PRAGMA busy_timeout = 2000;
+          PRAGMA busy_timeout = 0;
           PRAGMA journal_mode = WAL;
           PRAGMA synchronous = NORMAL;
           CREATE TABLE IF NOT EXISTS prepare_original_runs (
@@ -353,10 +360,9 @@ export class PrepareOriginalTelemetryStore {
         throw err;
       }
       this.db = db;
-      this.recordSuccess();
       if (!this.reconciledOnOpen) {
-        this.reconciledOnOpen = true;
         this.reconcileInterruptedPreparationsInternal(db);
+        this.reconciledOnOpen = true;
       }
       return db;
     } catch {
@@ -427,8 +433,8 @@ export class PrepareOriginalTelemetryStore {
         `)
         .run(
           params.operationId,
-          params.requestId,
-          params.turnToken ?? null,
+          telemetryCorrelationId(params.requestId),
+          params.turnToken ? telemetryCorrelationId(params.turnToken) : null,
           params.startedAtUtc,
           this.ownerPid,
           this.hostInstanceId,
@@ -453,7 +459,6 @@ export class PrepareOriginalTelemetryStore {
     resolvedEngineId?: string | null;
     status: Exclude<PrepareOriginalStatus, "started">;
     errorCategory?: PrepareOriginalErrorCategory | null;
-    safeErrorSummary?: string | null;
     timingsMs: PrepareOriginalStageTimingsMs;
     startedAtUtc: string;
     finishedAtUtc: string;
@@ -463,9 +468,7 @@ export class PrepareOriginalTelemetryStore {
     if (!db) return false;
     try {
       const timings = sanitizeStageTimings(params.timingsMs);
-      const safeErr = params.safeErrorSummary
-        ? sanitizeTelemetryErrorSummary(params.safeErrorSummary)
-        : null;
+      const safeErr = params.errorCategory ? SUMMARY_BY_CATEGORY[params.errorCategory] : null;
       const res = db
         .prepare(`
           INSERT INTO prepare_original_runs (
@@ -493,13 +496,13 @@ export class PrepareOriginalTelemetryStore {
         `)
         .run(
           params.operationId,
-          params.requestId,
+          telemetryCorrelationId(params.requestId),
           params.preparationId ?? null,
           params.enhanceAttemptId ?? null,
-          params.turnToken ?? null,
-          params.providerKind ?? null,
-          params.provider ?? null,
-          params.modelId ?? null,
+          params.turnToken ? telemetryCorrelationId(params.turnToken) : null,
+          telemetryAdapter(params.providerKind),
+          telemetryProvider(params.provider),
+          params.modelId ? telemetryCorrelationId(params.modelId) : null,
           params.resolvedEngineId ?? null,
           params.status,
           params.errorCategory ?? null,
@@ -529,6 +532,7 @@ export class PrepareOriginalTelemetryStore {
     preparationId: string,
     projectId: string,
     linkedAtUtc = new Date().toISOString(),
+    cacheHit = false,
   ): boolean {
     const db = this.ensureDb();
     if (!db) return false;
@@ -536,12 +540,14 @@ export class PrepareOriginalTelemetryStore {
       const res = db
         .prepare(`
           UPDATE prepare_original_runs
-          SET linked_project_id = ?, linked_at_utc = ?
+          SET linked_project_id = ?, linked_at_utc = COALESCE(linked_at_utc, ?),
+              cache_hit = MAX(cache_hit, ?)
           WHERE operation_id = ?
             AND preparation_id = ?
-            AND linked_project_id IS NULL
+            AND status = 'succeeded'
+            AND (linked_project_id IS NULL OR (linked_project_id = ? AND cache_hit = 0 AND ? = 1))
         `)
-        .run(projectId, linkedAtUtc, operationId, preparationId);
+        .run(projectId, linkedAtUtc, cacheHit ? 1 : 0, operationId, preparationId, projectId, cacheHit ? 1 : 0);
       this.recordSuccess();
       return res.changes === 1;
     } catch {
@@ -554,28 +560,18 @@ export class PrepareOriginalTelemetryStore {
    * Idempotently correlates the project's first execute turn (`firstTurnAttemptId`, independent
    * of `enhanceAttemptId`) onto its linked preparation record.
    */
-  attachFirstTurnAttempt(projectId: string, firstTurnAttemptId: string): boolean {
+  attachFirstTurnAttempt(operationId: string, projectId: string, firstTurnAttemptId: string): boolean {
     if (!projectId.trim() || !firstTurnAttemptId.trim()) return false;
     const db = this.ensureDb();
     if (!db) return false;
     try {
-      const latest = db
-        .prepare(`
-          SELECT operation_id, first_turn_attempt_id
-          FROM prepare_original_runs
-          WHERE linked_project_id = ?
-          ORDER BY linked_at_utc DESC, rowid DESC
-          LIMIT 1
-        `)
-        .get(projectId) as { operation_id: string; first_turn_attempt_id: string | null } | undefined;
-      if (!latest || latest.first_turn_attempt_id !== null) return false;
       const res = db
         .prepare(`
           UPDATE prepare_original_runs
           SET first_turn_attempt_id = ?
           WHERE operation_id = ? AND linked_project_id = ? AND first_turn_attempt_id IS NULL
         `)
-        .run(firstTurnAttemptId, latest.operation_id, projectId);
+        .run(firstTurnAttemptId, operationId, projectId);
       this.recordSuccess();
       return res.changes === 1;
     } catch {
@@ -674,11 +670,11 @@ export function buildLedgerPrepareOriginalLink(params: {
   return {
     preparationId: params.preparationId,
     projectId: params.projectId,
-    requestId: params.requestId,
+    requestId: telemetryCorrelationId(params.requestId),
     operationId: params.operationId,
-    ...(params.providerKind ? { providerKind: params.providerKind } : {}),
-    ...(params.provider ? { provider: params.provider } : {}),
-    ...(params.modelId ? { modelId: params.modelId } : {}),
+    ...(telemetryAdapter(params.providerKind) ? { providerKind: params.providerKind! } : {}),
+    ...(telemetryProvider(params.provider) ? { provider: params.provider! } : {}),
+    ...(params.modelId ? { modelId: telemetryCorrelationId(params.modelId) } : {}),
     status: params.status,
     ...(params.errorCategory ? { errorCategory: params.errorCategory } : {}),
     totalDurationMs: sanitized.totalMs,

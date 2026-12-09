@@ -122,6 +122,97 @@ afterEach(async () => {
 });
 
 describe("creator-chat-boundary — end-to-end StudioHost.subscribe, Execute/Plan/Enhance, Cancel/Fail/Repair & Legacy Snapshot", () => {
+  it("projects Plan display data while round-tripping the original choices and approved implementation context", async () => {
+    const privatePath = "file%3A%2F%2F%2FUsers%2Falice%2Fprivate-fragment.ts";
+    const originalChoice = `Use ${privatePath}`;
+    const originalQuestion = `Choose the path ${privatePath}`;
+    let planRounds = 0;
+    let executePrompt = "";
+    const host = new StudioHost({
+      playtest: makeControllablePlaytest(() => true),
+      codingSessionFactory: () => {
+        const base = createDeterministicStudioSession();
+        return {
+          ...base,
+          async run(req, onEvent) {
+            if (req.mode !== "plan") {
+              executePrompt = req.userPrompt;
+              return base.run(req, onEvent);
+            }
+            const result = await base.run(req);
+            const savedAt = new Date().toISOString();
+            if (++planRounds === 1) {
+              return {
+                ...result,
+                questionnaire: {
+                  questionnaireId: "q-unique-round",
+                  createdAt: savedAt,
+                  questions: [{
+                    id: "pick",
+                    question: originalQuestion,
+                    options: [originalChoice, "Skip"],
+                    multiSelect: false,
+                  }],
+                },
+              };
+            }
+            expect(req.questionnaireAnswers).toEqual({ pick: originalChoice });
+            expect(req.questionnaireQuestions).toEqual({ pick: originalQuestion });
+            return {
+              ...result,
+              plan: {
+                planId: "unbound",
+                baseSourceRev: req.baseSourceRev!,
+                baseRevision: req.baseRevision!,
+                prompt: req.userPrompt,
+                createdAt: savedAt,
+                title: "Adjust the course",
+                summary: "Improve the corners",
+                steps: [{ id: "step", title: "Improve steering", detail: originalChoice }],
+                directorSpec: {
+                  openingShot: `Open on the course ${privatePath} TYPECHECK_ERROR`,
+                  landmarksAndLife: [privatePath],
+                  distinctSilhouettes: [],
+                  verificationChecklist: ["Steer through the first corner"],
+                },
+              },
+            };
+          },
+        };
+      },
+    });
+    hosts.push(host);
+    const created = await host.createProject({
+      targetDir: await makeTempDir("pm-plan-projection-"),
+      name: "Plan boundary",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    expect((await host.ensureV1Bootstrapped({ projectId: created.project.projectId }))?.committed).toBe(true);
+    const state = await host.getProjectState();
+    const request = {
+      projectId: state.project.projectId, projectSessionId: state.projectSessionId,
+      expectedRevision: state.pointers.previewRev!, expectedCasVersion: state.pointers.casVersion,
+      prompt: "Make cornering smoother",
+    };
+    const first = await host.submitPlanTurn(request);
+    const choice = first.questionnaire?.questions[0];
+    expect(choice?.options).toEqual(["Use", "Skip"]);
+    expect(choice?.question).toBe("Choose the path");
+    const second = await host.submitPlanTurn({
+      ...request,
+      questionnaireAnswers: { pick: choice!.options[0]! },
+      questionnaireQuestions: { pick: choice!.question },
+    });
+    expect(second.plan?.directorSpec?.openingShot).toBe("Open on the course");
+    expect(JSON.stringify(second.plan)).not.toMatch(/file%3a|private-fragment|TYPECHECK_ERROR/i);
+    expect(second.plan?.steps[0]?.detail).toBe("Use");
+    await host.submitAgentTurn({ ...request, approvedPlanId: second.plan!.planId });
+    expect(executePrompt).toContain(originalChoice);
+    expect(executePrompt).toContain(originalQuestion);
+  });
+
   it("blocks EVERY split staging/local/Win/UNC path & internal gate jargon across StudioHost.subscribe frames, committed revision, SQLite ledger, and reopen while preserving user input & HTTPS links", async () => {
     const projectDir = await makeTempDir("pm-boundary-e2e-");
     let playtestPasses = true;
@@ -319,7 +410,7 @@ describe("creator-chat-boundary — end-to-end StudioHost.subscribe, Execute/Pla
     await host.closeProject();
     const dirtyDb = new DatabaseSync(dbPath);
     try {
-      dirtyDb.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v1'`);
+      dirtyDb.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v2'`);
       dirtyDb
         .prepare(`UPDATE revisions SET summary = ? WHERE revision = 2`)
         .run(`旧摘要含 ${leakyMacPath} 和 ${leakyWinPath}`);

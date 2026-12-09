@@ -107,6 +107,43 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
     expect(cleaned).toContain("then tuned steering.");
   });
 
+  it("removes encoded and clipped roots, nested staging tokens and private filename segments", () => {
+    const encoded = [
+      "file%3A%2F%2F%2FUsers%2Falice%2Fprivate-notes.txt",
+      "file:%2Ftmp%2Fprivate-notes.txt",
+      "%252FUsers%252Falice%252Fprivate-notes.txt",
+      "C%3A%5CUsers%5CAlice%5Cprivate-notes.txt",
+      "%5C%5Cfileserver%5Cshare%5Cprivate-notes.txt",
+      "file:///Users/alice/private%20notes/%E6%",
+    ];
+    for (const target of [
+      ...encoded,
+      "file:C:/Users/Alice/private-notes.txt",
+      "修好/Users/alice/private-notes.txt",
+      "/workspace/builds/private-notes.txt",
+      "/tmp/staging/Very Private Screenshot.png",
+      "file:///Users/Alice (Personal)/private-notes.txt",
+      String.raw`\\fileserver`,
+      "candidate-staging/run-secret/work/src/main.ts",
+    ]) {
+      for (const sanitize of [sanitizeLocalPathsForStorage, sanitizeCreatorChatText]) {
+        const result = sanitize(`调整转向，位置：${target}。游戏可以重新开始。`);
+        expect(result).not.toMatch(/file:|%2[f5]|private|fileserver|candidate-staging|personal|screenshot/i);
+        expect(result).toContain("游戏可以重新开始");
+      }
+    }
+  });
+
+  it("keeps complete HTTPS destinations without retaining a dirty link label or error metadata", () => {
+    const url = "https://example.com/guide(section)?promotable=true&file=src/main.ts";
+    const reply = `玩法指南：[file:///tmp/private-notes.txt](${url})。`;
+    const cleaned = sanitizeCreatorChatText(reply);
+    expect(cleaned).toContain(url);
+    expect(cleaned).not.toContain("private-notes");
+    expect(sanitizeCreatorChatText(url)).toBe(url);
+    expect(sanitizeVisibleErrorMessage(`TYPECHECK_ERROR: see ${url}`, "creator")).toContain(url);
+  });
+
   it("projects Creator chat replies into clean player language, stripping relative filenames, code blocks, and internal gate jargon while preserving product names and HTTPS links", () => {
     const leaky = [
       "已更新 [src/main.ts](file:///Users/alice/Library/Application Support/PressMake/candidate-staging/run-99/work/src/main.ts#L12) 和 `src/config.json`。",
@@ -211,6 +248,7 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
       String.raw`Windows 路径 C:\Users\Alice Smith\AppData\Local\PressMake\candidate-staging\run-7\work\src\car.ts 已同步。`,
       String.raw`UNC 路径 \\fileserver\share\PressMake\candidate-staging\run-7\work\src\car.ts 已同步。`,
       "可查看安全文档 [文档](https://example.com/docs) 与 <file:///Users/alice/secret.txt>。",
+      "可查看 https://example.com/docs(pad)?input=touch，路径是 file%3A%2F%2F%2FUsers%2Falice%2Fcandidate-staging%2Frun-7%2Fwor。",
     ];
     const forbiddenRe = /file:|candidate-staging|pressmake-staging|\/Users\/alice|\/private\/var|C:\\Users|\\\\fileserver/i;
 
@@ -238,7 +276,9 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
         // Second flush is idempotent no-op
         expect(gate.flush()).toBe("");
         if (sample.includes("https://example.com/docs")) {
-          expect(cumulative).toContain("https://example.com/docs");
+          expect(cumulative).toContain(sample.includes("?input=")
+            ? "https://example.com/docs(pad)?input=touch"
+            : "https://example.com/docs");
         }
       }
 
@@ -388,7 +428,7 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
       const raw = new DatabaseSync(dbPath);
       try {
         // Delete migration marker to simulate upgrading an existing pre-fix database
-        raw.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v1'`);
+        raw.exec(`DELETE FROM ledger_meta WHERE key = 'chat_sanitize_v2'`);
         const dirtyBaseline: SessionSnapshot = {
           formatVersion: 1,
           adapterKind: "acp-cli",
