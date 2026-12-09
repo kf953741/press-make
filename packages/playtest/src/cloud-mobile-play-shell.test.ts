@@ -36,6 +36,11 @@ const PRE_R6C_PLAY_SHELL_HTML_GZIP_BYTES = 8876;
 const MAX_PORTAL_GZIP_DELTA_BYTES = 5 * 1024;
 const DEFAULT_LIMITS: RunLimits = { timeoutMs: 60_000, maxOutputBytes: 32 * 1024 * 1024 };
 const WEBGL_PROFILE = { engineId: "three-3d", requiresWebGL: true } as const;
+// Test the same CSS viewport in the portal and the cross-origin frame.
+// Chromium's high-DPR mobile emulation can scale the child viewport twice on Linux.
+const MOBILE_CONTEXT = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 };
+const PORTRAIT_INSETS = { top: 59, right: 0, bottom: 34, left: 0 };
+const LANDSCAPE_INSETS = { top: 0, right: 59, bottom: 21, left: 59 };
 
 interface TestCloudHarnessLike {
   readonly env: { readonly ADMIN_TOKEN: string };
@@ -125,6 +130,11 @@ interface GameSnapshot {
   readonly tick: number;
   readonly metrics: Record<string, number | boolean | string | undefined>;
 }
+
+type GameWindow = Window & { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } };
+type PortalWindow = Window & {
+  liveIframe?: { element: HTMLIFrameElement; context: Window | null; src: string; loads: number };
+};
 
 interface TimingSummary {
   readonly label: string;
@@ -513,22 +523,42 @@ function computePngDiffRatio(pngA: Buffer, pngB: Buffer): number {
   return total > 0 ? changed / total : 0;
 }
 
-async function waitForSandboxFrame(page: Page, sandboxOrigin: string, timeoutMs = 15_000): Promise<Frame> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const found = page.frames().find((frame) => frame.url().startsWith(sandboxOrigin));
-    if (found) return found;
-    await page.waitForTimeout(40);
-  }
-  throw new Error(
-    `Timed out waiting for cross-origin sandbox frame ${sandboxOrigin}; frames=${JSON.stringify(page.frames().map((f) => f.url()))}`,
-  );
+async function waitForSandboxFrame(page: Page, sandboxOrigin: string): Promise<Frame> {
+  const predicate = (frame: Frame) => URL.canParse(frame.url()) && new URL(frame.url()).origin === sandboxOrigin;
+  return page.frames().find(predicate) ?? page.waitForEvent("framenavigated", { predicate, timeout: 15_000 });
+}
+
+async function trackLiveIframe(page: Page): Promise<() => Promise<void>> {
+  await page.locator("#pm-game-iframe").evaluate((el) => {
+    const element = el as HTMLIFrameElement;
+    const tracker = { element, context: element.contentWindow, src: element.src, loads: 0 };
+    (window as PortalWindow).liveIframe = tracker;
+    element.addEventListener("load", () => { tracker.loads += 1; });
+  });
+  return async () => {
+    const unchanged = await page.locator("#pm-game-iframe").evaluate((el) => {
+      const iframe = el as HTMLIFrameElement;
+      const live = (window as PortalWindow).liveIframe;
+      return {
+        sameElement: iframe === live?.element,
+        sameContext: iframe.contentWindow === live?.context,
+        sameSrc: iframe.src === live?.src,
+        extraLoads: live?.loads,
+      };
+    });
+    expect(unchanged).toEqual({ sameElement: true, sameContext: true, sameSrc: true, extraLoads: 0 });
+  };
 }
 
 async function readFrameSnapshot(frame: Frame): Promise<GameSnapshot> {
   return frame.evaluate(() =>
-    (window as unknown as { __PRESSMAKE__: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__.getSnapshot(),
+    (window as GameWindow).__PRESSMAKE__!.getSnapshot(),
   );
+}
+
+async function waitForGamePhase(frame: Frame, phase: "menu" | "playing"): Promise<void> {
+  await frame.waitForFunction((expected) => (window as GameWindow).__PRESSMAKE__?.getSnapshot().phase === expected,
+    phase, { timeout: 10_000 });
 }
 
 async function auditPlayShellLayout(page: Page): Promise<LayoutAudit> {
@@ -558,7 +588,7 @@ async function auditPlayShellLayout(page: Page): Promise<LayoutAudit> {
       right: number;
       bottom: number;
     }> = [];
-    for (const node of Array.from(document.querySelectorAll(".pm-play-nav a, .pm-play-nav button, .pm-stage-fs-bar button, .pm-cinema-meta a, .pm-cinema-meta button"))) {
+    for (const node of Array.from(document.querySelectorAll(".pm-page-play a, .pm-page-play button"))) {
       const el = node as HTMLElement;
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden" || el.closest("[hidden]")) continue;
@@ -627,54 +657,76 @@ async function getFrameElementPageCenter(
   frame: Frame,
   selector: string,
 ): Promise<{ x: number; y: number; rect: { left: number; top: number; right: number; bottom: number; width: number; height: number } }> {
-  const iframeBox = await page.locator("#pm-game-iframe").boundingBox();
-  expect(iframeBox).not.toBeNull();
-  const localBox = await frame.locator(selector).boundingBox();
-  expect(localBox, `Expected visible element ${selector} inside sandbox iframe`).not.toBeNull();
-  // Playwright's frame.locator().boundingBox() already returns page-level coordinates relative to the top-level viewport.
-  return {
-    x: localBox!.x + localBox!.width / 2,
-    y: localBox!.y + localBox!.height / 2,
-    rect: {
-      left: localBox!.x,
-      top: localBox!.y,
-      right: localBox!.x + localBox!.width,
-      bottom: localBox!.y + localBox!.height,
-      width: localBox!.width,
-      height: localBox!.height,
-    },
-  };
+  const iframe = page.locator("#pm-game-iframe");
+  const size = await iframe.evaluate((el) => ({ width: el.clientWidth, height: el.clientHeight }));
+  await frame.waitForFunction(({ width, height }) => innerWidth === width && innerHeight === height, size, {
+    timeout: 10_000,
+  });
+  const el = frame.locator(selector);
+  await el.waitFor({ state: "visible", timeout: 10_000 });
+  const box = await el.boundingBox();
+  expect(box, `Expected a visible ${selector} inside the sandbox`).not.toBeNull();
+  const { x: left, y: top, width, height } = box!;
+  const x = left + width / 2;
+  const y = top + height / 2;
+  expect(await iframe.evaluate((iframe, { x, y }) => document.elementFromPoint(x, y) === iframe, { x, y }), selector).toBe(true);
+  expect(await el.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return element.contains(hit);
+  }), selector).toBe(true);
+  return { x, y, rect: { left, top, right: left + width, bottom: top + height, width, height } };
 }
 
-async function dispatchCdpTouchHold(page: Page, x: number, y: number, holdMs: number): Promise<void> {
+async function holdTouchUntil(page: Page, x: number, y: number, observeMovement: () => Promise<unknown>): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   try {
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchStart",
       touchPoints: [{ x, y, id: 1 }],
     });
-    await page.waitForTimeout(holdMs);
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
-    });
+    try {
+      await observeMovement();
+    } finally {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
   } finally {
     await cdp.detach();
   }
 }
 
 async function waitForNonBlankIframeFirstFrame(page: Page, frame: Frame, navStartMs: number): Promise<number> {
+  await frame.waitForFunction(() => {
+    const snapshot = (window as GameWindow).__PRESSMAKE__?.getSnapshot();
+    return snapshot?.metrics.rendererBackend === "webgl2" || snapshot?.metrics.heroTextureLoaded === true;
+  }, undefined, { timeout: 15_000 });
   await frame.locator("canvas").first().waitFor({ state: "visible", timeout: 15_000 });
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    const shot = await page.locator("#pm-game-iframe").screenshot({ type: "png" });
+  let capturedMs = 0;
+  await expect.poll(async () => {
+    const shot = await page.locator("#pm-game-iframe").screenshot({ type: "png", timeout: 10_000 });
+    capturedMs = Math.round(performance.now() - navStartMs);
     const stats = measureNonBlankPng(shot);
-    if (stats.uniqueBuckets >= 6 && stats.nonBackgroundRatio >= 0.03) {
-      return Math.round(performance.now() - navStartMs);
-    }
-    await page.waitForTimeout(50);
-  }
-  throw new Error("Timed out waiting for non-blank rendered game frame inside sandbox iframe");
+    return stats.uniqueBuckets >= 6 && stats.nonBackgroundRatio >= 0.03;
+  }, { timeout: 15_000 }).toBe(true);
+  return capturedMs;
+}
+
+async function tapStartAndMeasureFeedback(page: Page, frame: Frame, minPixelDifference: number): Promise<number> {
+  const iframe = page.locator("#pm-game-iframe");
+  const before = await iframe.screenshot({ type: "png", timeout: 10_000 });
+  const start = await getFrameElementPageCenter(page, frame, "#btn-start");
+  expect(start.rect.top).toBeGreaterThanOrEqual(0);
+  expect(start.rect.bottom).toBeLessThanOrEqual(page.viewportSize()!.height);
+  const tapTime = performance.now();
+  await page.touchscreen.tap(start.x, start.y);
+  await waitForGamePhase(frame, "playing");
+  let capturedMs = 0;
+  await expect.poll(async () => {
+    const after = await iframe.screenshot({ type: "png", timeout: 10_000 });
+    capturedMs = Math.round(performance.now() - tapTime);
+    return computePngDiffRatio(before, after);
+  }, { timeout: 10_000 }).toBeGreaterThan(minPixelDifference);
+  return capturedMs;
 }
 
 describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (dual-origin Chromium)", () => {
@@ -789,40 +841,22 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         url: gateRushRelease.playUrl,
         sandboxOrigin: gateRushRelease.sandboxOrigin,
         verifyTouchGameplay: async (page: Page, frame: Frame) => {
-          const beforePng = await page.locator("#pm-game-iframe").screenshot({ type: "png" });
-          const startPos = await getFrameElementPageCenter(page, frame, "#btn-start");
-          expect(startPos.rect.bottom).toBeLessThanOrEqual(844);
-          expect(startPos.rect.top).toBeGreaterThanOrEqual(0);
-
-          const touchStartMs = performance.now();
-          await page.touchscreen.tap(startPos.x, startPos.y);
-          await frame.waitForFunction(
-            () => (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().phase === "playing",
-            undefined,
-            { timeout: 10_000 },
-          );
-          await frame.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
-          const firstTouchFeedbackMs = Math.round(performance.now() - touchStartMs);
-          const afterStartPng = await page.locator("#pm-game-iframe").screenshot({ type: "png" });
-          expect(computePngDiffRatio(beforePng, afterStartPng)).toBeGreaterThan(0.05);
-
-          // In-game touch controls must be visible inside viewport without scrolling
-          const rightBtn = await getFrameElementPageCenter(page, frame, "#touch-right");
-          expect(rightBtn.rect.bottom).toBeLessThanOrEqual(844);
-          expect(await page.evaluate(() => window.scrollY)).toBe(0);
+          const firstTouchFeedbackMs = await tapStartAndMeasureFeedback(page, frame, 0.05);
+          const right = await getFrameElementPageCenter(page, frame, "#touch-right");
+          expect(right.rect.bottom).toBeLessThanOrEqual(844 - PORTRAIT_INSETS.bottom);
+          expect(await page.evaluate(() => scrollY)).toBe(0);
 
           const beforeMove = await readFrameSnapshot(frame);
-          await dispatchCdpTouchHold(page, rightBtn.x, rightBtn.y, 240);
-          await page.waitForTimeout(120);
-          const afterMove = await readFrameSnapshot(frame);
-          expect(afterMove.tick).toBeGreaterThan(beforeMove.tick);
-          expect(Number(afterMove.metrics.playerX)).toBeGreaterThan(Number(beforeMove.metrics.playerX));
-
-          // Verify touch release does not stick: wait briefly and confirm playerX stops drifting right
-          const settledX = Number(afterMove.metrics.playerX);
-          await page.waitForTimeout(180);
-          const laterSnap = await readFrameSnapshot(frame);
-          expect(Math.abs(Number(laterSnap.metrics.playerX) - settledX)).toBeLessThan(8);
+          await holdTouchUntil(page, right.x, right.y, () => frame.waitForFunction((before) => {
+            const snapshot = (window as GameWindow).__PRESSMAKE__!.getSnapshot();
+            return snapshot.tick > before.tick && Number(snapshot.metrics.playerX) > Number(before.metrics.playerX);
+          }, beforeMove, { timeout: 10_000 }));
+          const released = await readFrameSnapshot(frame);
+          await frame.waitForFunction((tick) => (window as GameWindow).__PRESSMAKE__!.getSnapshot().tick >= tick + 12,
+            released.tick, { timeout: 10_000 });
+          const settled = await readFrameSnapshot(frame);
+          expect(Math.abs(Number(settled.metrics.playerX) - Number(released.metrics.playerX))).toBeLessThan(8);
+          expect(await page.evaluate(() => scrollY)).toBe(0);
 
           return firstTouchFeedbackMs;
         },
@@ -832,31 +866,26 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         url: clockworkRelease.projectUrl!,
         sandboxOrigin: clockworkRelease.sandboxOrigin,
         verifyTouchGameplay: async (page: Page, frame: Frame) => {
-          const beforePng = await page.locator("#pm-game-iframe").screenshot({ type: "png" });
-          const startPos = await getFrameElementPageCenter(page, frame, "#btn-start");
-          expect(startPos.rect.bottom).toBeLessThanOrEqual(844);
-          expect(startPos.rect.top).toBeGreaterThanOrEqual(0);
+          const firstTouchFeedbackMs = await tapStartAndMeasureFeedback(page, frame, 0.02);
+          const renderer = await frame.evaluate(() => {
+            const gl = document.querySelector("canvas")?.getContext("webgl2");
+            if (!gl) return null;
+            const debug = gl.getExtension("WEBGL_debug_renderer_info");
+            return String(gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER));
+          });
+          expect(renderer).toBeTruthy();
+          if (process.platform === "linux" && resolveRunnerWebglPolicy(WEBGL_PROFILE).softwareWebgl) {
+            expect(renderer).toMatch(/SwiftShader/i);
+          }
+          console.info("[R6-C renderer]", { platform: process.platform, arch: process.arch, chromium: browser.version(), renderer });
 
-          const touchStartMs = performance.now();
-          await page.touchscreen.tap(startPos.x, startPos.y);
-          await frame.waitForFunction(
-            () => (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().phase === "playing",
-            undefined,
-            { timeout: 10_000 },
-          );
-          await frame.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
-          const firstTouchFeedbackMs = Math.round(performance.now() - touchStartMs);
-          const afterStartPng = await page.locator("#pm-game-iframe").screenshot({ type: "png" });
-          expect(computePngDiffRatio(beforePng, afterStartPng)).toBeGreaterThan(0.02);
-
-          // Gear A button reachable without scrolling and advances real 3D puzzle state
           const gearAPos = await getFrameElementPageCenter(page, frame, "#btn-gear-a");
-          expect(gearAPos.rect.bottom).toBeLessThanOrEqual(844);
+          expect(gearAPos.rect.bottom).toBeLessThanOrEqual(844 - PORTRAIT_INSETS.bottom);
           expect(await page.evaluate(() => window.scrollY)).toBe(0);
 
           await page.touchscreen.tap(gearAPos.x, gearAPos.y);
           await frame.waitForFunction(
-            () => Number((window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().metrics.movesUsed) === 1,
+            () => Number((window as GameWindow).__PRESSMAKE__?.getSnapshot().metrics.movesUsed) === 1,
             undefined,
             { timeout: 10_000 },
           );
@@ -871,13 +900,10 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
     for (const c of cases) {
       let context: BrowserContext | undefined;
       try {
-        context = await browser.newContext({
-          viewport: { width: 390, height: 844 },
-          hasTouch: true,
-          isMobile: true,
-          deviceScaleFactor: 2,
-        });
+        context = await browser.newContext(MOBILE_CONTEXT);
         const page = await context.newPage();
+        const cdp = await context.newCDPSession(page);
+        await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: PORTRAIT_INSETS });
         const pageErrors: string[] = [];
         const consoleErrors: Array<{ text: string; url: string }> = [];
         const externalRequests: string[] = [];
@@ -902,8 +928,7 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         page.on("request", (req) => {
           const reqUrl = req.url();
           if (
-            !reqUrl.startsWith(cloud.portalOrigin) &&
-            !reqUrl.startsWith(c.sandboxOrigin) &&
+            !([cloud.portalOrigin, c.sandboxOrigin].includes(new URL(reqUrl).origin)) &&
             !reqUrl.startsWith("data:") &&
             !reqUrl.startsWith("blob:")
           ) {
@@ -916,9 +941,12 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         expect(response?.status()).toBe(200);
 
         const frame = await waitForSandboxFrame(page, c.sandboxOrigin);
-        const firstFrameMs = await waitForNonBlankIframeFirstFrame(page, frame, navStart);
-        await frame.locator("#btn-start:enabled").waitFor({ state: "visible", timeout: 15_000 });
-        const interactiveMs = Math.round(performance.now() - navStart);
+        const [firstFrameMs, interactiveMs] = await Promise.all([
+          waitForNonBlankIframeFirstFrame(page, frame, navStart),
+          waitForGamePhase(frame, "menu")
+            .then(() => getFrameElementPageCenter(page, frame, "#btn-start:enabled"))
+            .then(() => Math.round(performance.now() - navStart)),
+        ]);
 
         const audit = await auditPlayShellLayout(page);
         expect(audit.hasPlayBodyClass).toBe(true);
@@ -927,7 +955,9 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         expect(audit.stageHeightRatio, c.label).toBeGreaterThanOrEqual(0.7);
         expect(audit.iframeHeightRatio, c.label).toBeGreaterThanOrEqual(0.7);
         expect(audit.stageRect.top).toBeLessThan(audit.metaRect.top);
-        expect(audit.iframeRect.bottom).toBeLessThanOrEqual(844);
+        expect(audit.navRect.bottom).toBeGreaterThanOrEqual(PORTRAIT_INSETS.top + 44);
+        expect(audit.iframeRect.top).toBeCloseTo(audit.navRect.bottom);
+        expect(audit.iframeRect.bottom).toBeCloseTo(844 - PORTRAIT_INSETS.bottom);
         expect(audit.iframeAttrs.loading).toBe("eager");
         expect(audit.iframeAttrs.sandbox).toBe("allow-scripts allow-same-origin");
         expect(audit.iframeAttrs.referrerpolicy).toBe("no-referrer");
@@ -943,8 +973,21 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         await page.setViewportSize({ width: 390, height: 664 });
         const toolbarAudit = await auditPlayShellLayout(page);
         expect(toolbarAudit.overflowX, c.label).toBe(0);
-        expect(toolbarAudit.stageHeightRatio, c.label).toBeGreaterThanOrEqual(0.7);
-        expect(toolbarAudit.iframeRect.bottom, c.label).toBeLessThanOrEqual(664);
+        expect(toolbarAudit.iframeRect.height / (664 - PORTRAIT_INSETS.top - PORTRAIT_INSETS.bottom), c.label)
+          .toBeGreaterThanOrEqual(0.7);
+        expect(toolbarAudit.iframeRect.bottom, c.label).toBeCloseTo(664 - PORTRAIT_INSETS.bottom);
+
+        // A wrap in the real toolbar must reduce the stage height without pushing its bottom offscreen.
+        await page.evaluate(() => {
+          for (const el of Array.from(document.querySelectorAll("[data-play-view-count], .pm-like-count"))) {
+            el.textContent = String(Number.MAX_SAFE_INTEGER);
+          }
+        });
+        const wrapped = await auditPlayShellLayout(page);
+        expect(wrapped.navRect.height).toBeGreaterThan(toolbarAudit.navRect.height);
+        expect(wrapped.overflowX).toBe(0);
+        expect(wrapped.iframeRect.bottom).toBeCloseTo(664 - PORTRAIT_INSETS.bottom);
+        expect(wrapped.iframeRect.height / (664 - PORTRAIT_INSETS.top - PORTRAIT_INSETS.bottom)).toBeGreaterThanOrEqual(0.7);
         await page.setViewportSize({ width: 390, height: 844 });
 
         expect(pageErrors, c.label).toEqual([]);
@@ -969,14 +1012,11 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
 
   it("preserves the exact same iframe with zero reloads and zero progress loss across unavailable/rejected Fullscreen fallback, landscape rotation, and native desktop Fullscreen", async () => {
     // 1. Mobile portrait 390x844: Fullscreen API unavailable (iPhone Safari) & rejected Promise fallback + rotation
-    const mobileCtx = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-      isMobile: true,
-      deviceScaleFactor: 2,
-    });
+    const mobileCtx = await browser.newContext(MOBILE_CONTEXT);
     try {
       const page = await mobileCtx.newPage();
+      const cdp = await mobileCtx.newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: PORTRAIT_INSETS });
       let sandboxNavCount = 0;
       page.on("framenavigated", (frame) => {
         if (frame !== page.mainFrame() && frame.url().startsWith(clockworkRelease.sandboxOrigin)) {
@@ -992,67 +1032,46 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       // Start game and advance live state (movesUsed = 1, gearAStep = 1, gearBStep = 1)
       const startPos = await getFrameElementPageCenter(page, frame, "#btn-start");
       await page.touchscreen.tap(startPos.x, startPos.y);
-      await frame.waitForFunction(
-        () => (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().phase === "playing",
-        undefined,
-        { timeout: 10_000 },
-      );
+      await waitForGamePhase(frame, "playing");
       const gearAPos = await getFrameElementPageCenter(page, frame, "#btn-gear-a");
       await page.touchscreen.tap(gearAPos.x, gearAPos.y);
       await frame.waitForFunction(() => {
-        const s = (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot();
+        const s = (window as GameWindow).__PRESSMAKE__?.getSnapshot();
         return s && Number(s.metrics.movesUsed) === 1 && Number(s.metrics.cooldownTicksRemaining) === 0;
       }, undefined, { timeout: 10_000 });
 
-      // Pin exact DOM reference to the live iframe & simulate iPhone Safari (no Fullscreen API)
+      const expectSameIframe = await trackLiveIframe(page);
       await page.evaluate(() => {
-        const iframe = document.getElementById("pm-game-iframe") as HTMLIFrameElement & {
-          requestFullscreen?: unknown;
-          webkitRequestFullscreen?: unknown;
-        };
-        (window as unknown as { __pmOriginalIframe?: HTMLIFrameElement }).__pmOriginalIframe = iframe;
+        const stage = document.getElementById("pm-play-stage")!;
         Object.defineProperty(document, "fullscreenEnabled", { configurable: true, value: false });
-        Object.defineProperty(iframe, "requestFullscreen", { configurable: true, value: undefined });
-        Object.defineProperty(iframe, "webkitRequestFullscreen", { configurable: true, value: undefined });
+        Object.defineProperty(stage, "requestFullscreen", { configurable: true, value: undefined });
+        Object.defineProperty(stage, "webkitRequestFullscreen", { configurable: true, value: undefined });
         window.scrollTo(0, 36);
       });
-      const preExpandScrollY = await page.evaluate(() => window.scrollY);
-      expect(preExpandScrollY).toBeGreaterThan(0);
-      const preExpandLoadCount = await page.locator("#pm-play-stage").getAttribute("data-iframe-load-count");
+      const preExpandScrollY = await page.evaluate(() => scrollY);
+      expect(preExpandScrollY).toBe(36);
 
-      // Tap Fullscreen button -> must enter same-iframe in-page expanded fullscreen
-      await page.locator("[data-fullscreen-target]").tap();
-      const expandedState = await page.evaluate(() => {
-        const stage = document.getElementById("pm-play-stage")!;
-        const iframe = document.getElementById("pm-game-iframe")!;
-        const exitBar = document.querySelector("[data-expanded-bar]") as HTMLElement;
-        const exitBtn = document.querySelector("[data-exit-expanded]") as HTMLElement;
-        const exitBarRect = exitBar.getBoundingClientRect();
-        const exitBtnRect = exitBtn.getBoundingClientRect();
-        const iframeRect = iframe.getBoundingClientRect();
-        return {
-          sameDomNode: iframe === (window as unknown as { __pmOriginalIframe?: Element }).__pmOriginalIframe,
-          isExpanded: stage.classList.contains("is-expanded"),
-          mode: stage.getAttribute("data-fullscreen-state"),
-          scrollLocked: document.documentElement.classList.contains("pm-fs-open") && document.body.classList.contains("pm-fs-open"),
-          navInert: (document.querySelector(".pm-play-nav") as HTMLElement & { inert?: boolean })?.inert === true,
-          exitVisible: !exitBar.hidden && exitBtnRect.width >= 44 && exitBtnRect.height >= 44,
-          exitBarBottom: exitBarRect.bottom,
-          iframeTop: iframeRect.top,
-          iframeWidth: iframeRect.width,
-          iframeHeight: iframeRect.height,
-          overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-        };
-      });
-      expect(expandedState.sameDomNode).toBe(true);
-      expect(expandedState.isExpanded).toBe(true);
-      expect(expandedState.mode).toBe("expanded");
-      expect(expandedState.scrollLocked).toBe(true);
-      expect(expandedState.navInert).toBe(true);
-      expect(expandedState.exitVisible).toBe(true);
-      expect(expandedState.exitBarBottom).toBeLessThanOrEqual(expandedState.iframeTop + 1);
-      expect(expandedState.iframeHeight).toBeGreaterThanOrEqual(700);
-      expect(expandedState.overflowX).toBe(0);
+      const fullscreen = page.locator("[data-fullscreen-target]");
+      const exit = page.locator("[data-exit-expanded]");
+      await fullscreen.tap();
+      expect(await page.locator("#pm-play-stage").getAttribute("data-fullscreen-state")).toBe("expanded");
+      const expanded = await auditPlayShellLayout(page);
+      expect(expanded.overflowX).toBe(0);
+      expect(expanded.iframeRect.height).toBeGreaterThanOrEqual(690);
+      expect(expanded.iframeRect.bottom).toBeCloseTo(844 - PORTRAIT_INSETS.bottom);
+      expect(expanded.interactiveControls).toHaveLength(1);
+      expect(expanded.minTouchWidth).toBeGreaterThanOrEqual(44);
+      expect(expanded.minTouchHeight).toBeGreaterThanOrEqual(44);
+      const exitBox = await exit.boundingBox();
+      expect(exitBox!.y).toBeGreaterThanOrEqual(PORTRAIT_INSETS.top);
+      expect(exitBox!.y + exitBox!.height).toBeLessThanOrEqual(expanded.iframeRect.top);
+      expect(await exit.evaluate((el) => document.activeElement === el)).toBe(true);
+      expect(await page.evaluate(() => {
+        window.scrollTo(0, 90);
+        return document.querySelector<HTMLElement>(".pm-play-nav")!.inert &&
+          getComputedStyle(document.body).position === "fixed" && scrollY === 0;
+      })).toBe(true);
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
 
       // In-game progress survived entering expanded mode; complete the puzzle inside expanded mode
@@ -1063,61 +1082,86 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       const gearBPos = await getFrameElementPageCenter(page, frame, "#btn-gear-b");
       await page.touchscreen.tap(gearBPos.x, gearBPos.y);
       await frame.waitForFunction(
-        () => (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().metrics.solved === true,
+        () => (window as GameWindow).__PRESSMAKE__?.getSnapshot().metrics.solved === true,
         undefined,
         { timeout: 10_000 },
       );
 
-      // Rotate to landscape 844x390 WHILE in expanded mode -> smooth resize, 0 overflow, 0 reload
+      // Exercise suspension/resumption and rotation without navigating the live game.
+      await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+      await cdp.send("Page.setWebLifecycleState", { state: "active" });
       await page.setViewportSize({ width: 844, height: 390 });
-      await page.waitForTimeout(80);
-      const landscapeExpanded = await page.evaluate(() => ({
-        overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-        iframeHeight: document.getElementById("pm-game-iframe")!.getBoundingClientRect().height,
-        sameDomNode: document.getElementById("pm-game-iframe") === (window as unknown as { __pmOriginalIframe?: Element }).__pmOriginalIframe,
-      }));
-      expect(landscapeExpanded.overflowX).toBe(0);
-      expect(landscapeExpanded.iframeHeight).toBeGreaterThanOrEqual(300);
-      expect(landscapeExpanded.sameDomNode).toBe(true);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: LANDSCAPE_INSETS });
+      const landscape = await auditPlayShellLayout(page);
+      expect(landscape.overflowX).toBe(0);
+      expect(landscape.iframeRect.height).toBeGreaterThanOrEqual(300);
+      expect(landscape.iframeRect.left).toBeCloseTo(LANDSCAPE_INSETS.left);
+      expect(landscape.iframeRect.right).toBeCloseTo(844 - LANDSCAPE_INSETS.right);
+      expect(landscape.iframeRect.bottom).toBeCloseTo(390 - LANDSCAPE_INSETS.bottom);
+      const rotatedExit = await exit.boundingBox();
+      expect(rotatedExit!.x + rotatedExit!.width).toBeLessThanOrEqual(844 - LANDSCAPE_INSETS.right);
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
 
-      // Rotate back to portrait and tap Exit Fullscreen -> restores scroll, focus, and keeps solved state
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.waitForTimeout(60);
-      await page.locator("[data-exit-expanded]").tap();
-      const afterExit = await page.evaluate(() => ({
-        sameDomNode: document.getElementById("pm-game-iframe") === (window as unknown as { __pmOriginalIframe?: Element }).__pmOriginalIframe,
-        isExpanded: document.getElementById("pm-play-stage")!.classList.contains("is-expanded"),
-        mode: document.getElementById("pm-play-stage")!.getAttribute("data-fullscreen-state"),
-        scrollLocked: document.documentElement.classList.contains("pm-fs-open"),
-        scrollY: window.scrollY,
-        activeIsFsBtn: document.activeElement === document.querySelector("[data-fullscreen-target]"),
-        loadCount: document.getElementById("pm-play-stage")!.getAttribute("data-iframe-load-count"),
-      }));
-      expect(afterExit.sameDomNode).toBe(true);
-      expect(afterExit.isExpanded).toBe(false);
-      expect(afterExit.mode).toBe("idle");
-      expect(afterExit.scrollLocked).toBe(false);
-      expect(Math.abs(afterExit.scrollY - preExpandScrollY)).toBeLessThanOrEqual(4);
-      expect(afterExit.activeIsFsBtn).toBe(true);
-      expect(afterExit.loadCount).toBe(preExpandLoadCount);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: PORTRAIT_INSETS });
+      await page.setViewportSize(MOBILE_CONTEXT.viewport);
+      await exit.tap();
+      expect(await page.locator("#pm-play-stage").getAttribute("data-fullscreen-state")).toBe("idle");
+      expect(await fullscreen.evaluate((el) => document.activeElement === el)).toBe(true);
+      expect(await page.evaluate(() => ({
+        scrollY,
+        fixed: getComputedStyle(document.body).position === "fixed",
+        navInert: document.querySelector<HTMLElement>(".pm-play-nav")!.inert,
+      }))).toEqual({ scrollY: preExpandScrollY, fixed: false, navInert: false });
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
       expect((await readFrameSnapshot(frame)).metrics.solved).toBe(true);
 
       // 2. Rejected requestFullscreen() Promise fallback + Escape key exit
       await page.evaluate(() => {
-        const iframe = document.getElementById("pm-game-iframe")!;
+        const stage = document.getElementById("pm-play-stage")!;
         Object.defineProperty(document, "fullscreenEnabled", { configurable: true, value: true });
-        Object.defineProperty(iframe, "requestFullscreen", {
+        Object.defineProperty(stage, "requestFullscreen", {
           configurable: true,
           value: () => Promise.reject(new DOMException("Denied", "NotAllowedError")),
         });
       });
-      await page.locator("[data-fullscreen-target]").tap();
+      await fullscreen.tap();
       await page.waitForFunction(() => document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "expanded");
       expect(sandboxNavCount).toBe(1);
+      expect(await exit.evaluate((el) => document.activeElement === el)).toBe(true);
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "idle");
+      expect(sandboxNavCount).toBe(1);
+      await expectSameIframe();
+      expect(await fullscreen.evaluate((el) => document.activeElement === el)).toBe(true);
+      expect(await page.evaluate(() => scrollY)).toBe(preExpandScrollY);
+      expect((await readFrameSnapshot(frame)).metrics.solved).toBe(true);
+
+      // Restore the real API and verify that it also works from a trusted mobile touch.
+      await page.evaluate(() => {
+        const stage = document.getElementById("pm-play-stage")!;
+        Reflect.deleteProperty(document, "fullscreenEnabled");
+        Reflect.deleteProperty(stage, "requestFullscreen");
+        Reflect.deleteProperty(stage, "webkitRequestFullscreen");
+      });
+      await fullscreen.tap();
+      await page.waitForFunction(() =>
+        document.fullscreenElement === document.getElementById("pm-play-stage") &&
+        document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "native");
+      const nativeAudit = await auditPlayShellLayout(page);
+      expect(nativeAudit.iframeRect.bottom).toBeCloseTo(844 - PORTRAIT_INSETS.bottom);
+      const nativeExit = await exit.boundingBox();
+      expect(nativeExit!.y).toBeGreaterThanOrEqual(PORTRAIT_INSETS.top);
+      expect(nativeExit!.width).toBeGreaterThanOrEqual(44);
+      expect(nativeExit!.height).toBeGreaterThanOrEqual(44);
+      expect(nativeExit!.y + nativeExit!.height).toBeLessThanOrEqual(nativeAudit.iframeRect.top);
+      await expectSameIframe();
+      await exit.tap();
+      await page.waitForFunction(() => document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "idle");
+      expect(await fullscreen.evaluate((el) => document.activeElement === el)).toBe(true);
+      expect(await page.evaluate(() => scrollY)).toBe(preExpandScrollY);
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
       expect((await readFrameSnapshot(frame)).metrics.solved).toBe(true);
     } finally {
@@ -1125,14 +1169,11 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
     }
 
     // 3. Normal mobile landscape (844x390) layout & touch check
-    const landscapeCtx = await browser.newContext({
-      viewport: { width: 844, height: 390 },
-      hasTouch: true,
-      isMobile: true,
-      deviceScaleFactor: 2,
-    });
+    const landscapeCtx = await browser.newContext({ ...MOBILE_CONTEXT, viewport: { width: 844, height: 390 } });
     try {
       const page = await landscapeCtx.newPage();
+      const cdp = await landscapeCtx.newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: LANDSCAPE_INSETS });
       await page.goto(gateRushRelease.playUrl, { waitUntil: "domcontentloaded" });
       const frame = await waitForSandboxFrame(page, gateRushRelease.sandboxOrigin);
       await frame.locator("#btn-start:enabled").waitFor({ state: "visible", timeout: 15_000 });
@@ -1142,7 +1183,12 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       expect(audit.minTouchWidth).toBeGreaterThanOrEqual(44);
       expect(audit.minTouchHeight).toBeGreaterThanOrEqual(44);
       const startPos = await getFrameElementPageCenter(page, frame, "#btn-start");
-      expect(startPos.rect.bottom).toBeLessThanOrEqual(390);
+      expect(startPos.rect.bottom).toBeLessThanOrEqual(390 - LANDSCAPE_INSETS.bottom);
+      expect(audit.iframeRect.left).toBeCloseTo(LANDSCAPE_INSETS.left);
+      expect(audit.iframeRect.bottom).toBeCloseTo(390 - LANDSCAPE_INSETS.bottom);
+      await page.touchscreen.tap(startPos.x, startPos.y);
+      await waitForGamePhase(frame, "playing");
+      expect(await page.evaluate(() => scrollY)).toBe(0);
     } finally {
       await landscapeCtx.close();
     }
@@ -1165,36 +1211,27 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
 
       const desktopAudit = await auditPlayShellLayout(page);
       expect(desktopAudit.overflowX).toBe(0);
-      const ratio = desktopAudit.stageRect.width / desktopAudit.stageRect.height;
-      expect(Math.abs(ratio - 16 / 9)).toBeLessThan(0.08);
-      expect(desktopAudit.stageRect.left).toBeGreaterThan(40);
+      expect(desktopAudit.stageRect.height).toBeCloseTo(584, 0);
+      expect(desktopAudit.stageRect.width).toBeCloseTo(584 * 16 / 9, 0);
+      expect(desktopAudit.stageRect.top).toBe(69);
+      const expectSameIframe = await trackLiveIframe(page);
 
-      // Start game so live state is active before native fullscreen
       await frame.locator("#btn-start").click();
-      await frame.waitForFunction(
-        () => (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => GameSnapshot } }).__PRESSMAKE__?.getSnapshot().phase === "playing",
-        undefined,
-        { timeout: 10_000 },
-      );
-      await page.evaluate(() => {
-        (window as unknown as { __pmDesktopIframe?: Element }).__pmDesktopIframe = document.getElementById("pm-game-iframe")!;
-      });
+      await waitForGamePhase(frame, "playing");
 
-      // Native requestFullscreen() succeeds in Chromium without entering expanded fallback
-      await page.locator("[data-fullscreen-target]").click();
-      await page.waitForFunction(() => document.fullscreenElement === document.getElementById("pm-game-iframe"));
-      const nativeFs = await page.evaluate(() => ({
-        sameDomNode: document.getElementById("pm-game-iframe") === (window as unknown as { __pmDesktopIframe?: Element }).__pmDesktopIframe,
-        mode: document.getElementById("pm-play-stage")!.getAttribute("data-fullscreen-state"),
-        isExpanded: document.getElementById("pm-play-stage")!.classList.contains("is-expanded"),
-      }));
-      expect(nativeFs.sameDomNode).toBe(true);
-      expect(nativeFs.mode).toBe("native");
-      expect(nativeFs.isExpanded).toBe(false);
+      // Native desktop fullscreen retains the original iframe as the fullscreen element.
+      const fullscreen = page.locator("[data-fullscreen-target]");
+      await fullscreen.click();
+      await page.waitForFunction(() =>
+        document.fullscreenElement === document.getElementById("pm-game-iframe") &&
+        document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "native");
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
 
       await page.evaluate(() => document.exitFullscreen());
       await page.waitForFunction(() => document.fullscreenElement === null && document.getElementById("pm-play-stage")?.getAttribute("data-fullscreen-state") === "idle");
+      expect(await fullscreen.evaluate((el) => document.activeElement === el)).toBe(true);
+      await expectSameIframe();
       expect(sandboxNavCount).toBe(1);
       expect((await readFrameSnapshot(frame)).phase).toBe("playing");
     } finally {
@@ -1204,11 +1241,7 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
 
   it("enforces unlisted anonymous access, hidden/takedown fail-closed, desktop embed shell, and Portal <= 5 KiB gzip budget", async () => {
     // 1. Unlisted link plays anonymously in Chromium, carries noindex, and never leaks into `/`
-    const unlistedCtx = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-      isMobile: true,
-    });
+    const unlistedCtx = await browser.newContext(MOBILE_CONTEXT);
     try {
       const page = await unlistedCtx.newPage();
       const res = await page.goto(unlistedRelease.playUrl, { waitUntil: "domcontentloaded" });
@@ -1216,6 +1249,10 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       expect(res?.headers()["x-robots-tag"]).toBe("noindex, nofollow");
       const frame = await waitForSandboxFrame(page, unlistedRelease.sandboxOrigin);
       await frame.locator("#btn-start:enabled").waitFor({ state: "visible", timeout: 15_000 });
+      const start = await getFrameElementPageCenter(page, frame, "#btn-start");
+      await page.touchscreen.tap(start.x, start.y);
+      await waitForGamePhase(frame, "playing");
+      expect(await page.evaluate(() => scrollY)).toBe(0);
       const galleryHtml = await (await cloud.harness.fetch(`${cloud.portalOrigin}/`)).text();
       expect(galleryHtml).not.toContain(unlistedRelease.releaseId);
     } finally {
@@ -1277,7 +1314,7 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
 
     // 4. Portal gzip budget check (play shell HTML + external portal-client.js delta <= 5 KiB gzip)
     const playHtml = await (await cloud.harness.fetch(gateRushRelease.playUrl)).text();
-    const portalJs = await (await cloud.harness.fetch(`${cloud.portalOrigin}/assets/portal-client.js?v=2`)).text();
+    const portalJs = await (await cloud.harness.fetch(`${cloud.portalOrigin}/assets/portal-client.js?v=3`)).text();
     const playHtmlGz = gzipSync(Buffer.from(playHtml, "utf8")).byteLength;
     const portalJsGz = gzipSync(Buffer.from(portalJs, "utf8")).byteLength;
     const estimatedDeltaGz =

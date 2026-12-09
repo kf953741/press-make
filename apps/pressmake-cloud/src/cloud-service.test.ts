@@ -2339,7 +2339,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       expect(playHtml).toContain('id="pm-report-modal"');
       expect(playHtml).toContain('data-popover-toggle="pm-login-pop"');
       expect(playHtml).toContain(`return_to=${encodeURIComponent(playPath)}`);
-      expect(playHtml).toContain('src="/assets/portal-client.js?v=2"');
+      expect(playHtml).toContain('src="/assets/portal-client.js?v=3"');
       expect(playHtml).not.toContain('src="https://challenges.cloudflare.com/turnstile/');
       expect(playHtml).toContain('data-report-turnstile data-sitekey="test-turnstile-site-key"');
       expect(playHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
@@ -2356,7 +2356,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     );
 
     // 5. Portal client script parses as valid JS and contains like, view, and #report auto-open wiring
-    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js?v=2`)).text();
+    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js?v=3`)).text();
     expect(() => new Function(clientJs)).not.toThrow();
     expect(clientJs).toContain("/like");
     expect(clientJs).toContain("/view");
@@ -2530,6 +2530,7 @@ describe("external portal client", () => {
         classes,
         add: (name: string) => classes.add(name),
         remove: (name: string) => classes.delete(name),
+        toggle: (name: string, force: boolean) => force ? classes.add(name) : classes.delete(name),
         contains: (name: string) => classes.has(name),
       };
     };
@@ -2567,6 +2568,7 @@ describe("external portal client", () => {
     const iframe = Object.assign(new EventTarget(), {
       src: "https://g-release0000001.bigsmart.cc/index.html",
       requestFullscreen: undefined as (() => Promise<void>) | undefined,
+      webkitRequestFullscreen: undefined as (() => void) | undefined,
     });
     const reportModal = Object.assign(new EventTarget(), { hidden: true });
     const openReportBtn = Object.assign(new EventTarget(), { focus: vi.fn() });
@@ -2575,6 +2577,7 @@ describe("external portal client", () => {
     const scrollTo = vi.fn();
     const mockWin = Object.assign(new EventTarget(), {
       location: { hash: "" },
+      matchMedia: () => ({ matches: false }),
       scrollX: 0,
       scrollY: 140,
       scrollTo: (x: number, y: number) => {
@@ -2583,7 +2586,6 @@ describe("external portal client", () => {
         mockWin.scrollY = y;
       },
       sessionStorage: { getItem: () => "web_unit_nonce_1234", setItem: () => {} },
-      performance: { mark: vi.fn() },
     });
 
     const mockDoc = Object.assign(new EventTarget(), {
@@ -2592,9 +2594,14 @@ describe("external portal client", () => {
       activeElement: fsBtn as object | null,
       fullscreenEnabled: false as boolean | undefined,
       fullscreenElement: null as object | null,
+      webkitFullscreenElement: null as object | null,
       exitFullscreen: vi.fn(async () => {
         mockDoc.fullscreenElement = null;
         mockDoc.dispatchEvent(new Event("fullscreenchange"));
+      }),
+      webkitExitFullscreen: vi.fn(() => {
+        mockDoc.webkitFullscreenElement = null;
+        mockDoc.dispatchEvent(new Event("webkitfullscreenchange"));
       }),
       getElementById: (id: string) =>
         ({
@@ -2630,13 +2637,9 @@ describe("external portal client", () => {
       clearTimeout: () => {},
     });
 
-    // Initial iframe load increments load counter once
-    iframe.dispatchEvent(new Event("load"));
-    expect(stageAttrs.map.get("data-iframe-load-count")).toBe("1");
-    expect(stageAttrs.map.get("data-iframe-loaded")).toBe("true");
-    expect(mockWin.performance.mark).toHaveBeenCalledWith("pm:portal:iframe_load");
-
     // 1. iPhone Safari case: requestFullscreen absent + fullscreenEnabled=false -> immediate expanded fallback
+    mockDoc.activeElement = iframe;
+    metaBg.inert = true;
     fsBtn.dispatchEvent(new Event("click"));
     expect(stageClassList.contains("is-expanded")).toBe(true);
     expect(stageAttrs.map.get("data-fullscreen-state")).toBe("expanded");
@@ -2661,9 +2664,10 @@ describe("external portal client", () => {
     expect(docRoot.classList.contains("pm-fs-open")).toBe(false);
     expect(docBody.classList.contains("pm-fs-open")).toBe(false);
     expect(navBg.inert).toBe(false);
-    expect(metaBg.inert).toBe(false);
+    expect(metaBg.inert).toBe(true);
+    metaBg.inert = false;
     expect(scrollTo).toHaveBeenCalledWith(0, 140);
-    expect(fsBtn.focus).toHaveBeenCalled();
+    expect(fsBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
 
     // 2. Rejected requestFullscreen() Promise -> fallback to expanded + Escape key exits cleanly
     mockDoc.fullscreenEnabled = true;
@@ -2678,6 +2682,24 @@ describe("external portal client", () => {
     expect(stageClassList.contains("is-expanded")).toBe(false);
     expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
     expect(scrollTo).toHaveBeenLastCalledWith(0, 88);
+    mockDoc.dispatchEvent(new Event("fullscreenerror"));
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+
+    // A second tap and the report modal must not race a pending native request.
+    let rejectFullscreen!: (error: Error) => void;
+    iframe.requestFullscreen = vi.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectFullscreen = reject;
+    }));
+    fsBtn.dispatchEvent(new Event("click"));
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(iframe.requestFullscreen).toHaveBeenCalledTimes(1);
+    openReportBtn.dispatchEvent(new Event("click"));
+    expect(reportModal.hidden).toBe(false);
+    rejectFullscreen(new Error("NotAllowedError"));
+    await Promise.resolve();
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+    expect(docRoot.classList.contains("pm-fs-open")).toBe(false);
+    closeReportBtn.dispatchEvent(new Event("click"));
 
     // 3. Native requestFullscreen() succeeds -> stays in native mode (no expanded bar) and tracks exit
     iframe.requestFullscreen = vi.fn(async () => {
@@ -2696,15 +2718,26 @@ describe("external portal client", () => {
     await vi.waitFor(() => expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle"));
     expect(fsBtnAttrs.map.get("aria-pressed")).toBe("false");
 
+    mockDoc.fullscreenEnabled = false;
+    iframe.webkitRequestFullscreen = () => {
+      mockDoc.webkitFullscreenElement = iframe;
+      mockDoc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("native");
+    fsBtn.dispatchEvent(new Event("click"));
+    expect(mockDoc.webkitExitFullscreen).toHaveBeenCalledTimes(1);
+    expect(stageAttrs.map.get("data-fullscreen-state")).toBe("idle");
+
     // 4. Opening report modal while expanded exits expanded mode first without leaving inert stuck
     iframe.requestFullscreen = undefined;
+    iframe.webkitRequestFullscreen = undefined;
     fsBtn.dispatchEvent(new Event("click"));
     expect(stageClassList.contains("is-expanded")).toBe(true);
     openReportBtn.dispatchEvent(new Event("click"));
     expect(stageClassList.contains("is-expanded")).toBe(false);
     expect(reportModal.hidden).toBe(false);
     expect(metaBg.inert).toBe(false);
-    expect(stageAttrs.map.get("data-iframe-load-count")).toBe("1");
   });
 });
 
@@ -4049,7 +4082,7 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       expect(html.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
       expect(html.match(/\son[a-z]+\s*=/gi)).toBeNull();
       const scriptSrcs = Array.from(html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/gi), (m) => m[1]);
-      expect(scriptSrcs).toEqual(["/assets/portal-client.js?v=2"]);
+      expect(scriptSrcs).toEqual(["/assets/portal-client.js?v=3"]);
     }
 
     // Gallery `/` and `/auth/desktop` do NOT receive mobile play shell body class or viewport-fit=cover
