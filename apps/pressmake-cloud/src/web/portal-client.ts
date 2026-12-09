@@ -263,15 +263,241 @@ export const PORTAL_CLIENT_JS = `(function () {
     }
   }
 
-  // 7. Fullscreen toggle on /g/{releaseId}
+  // 7. Fullscreen toggle with same-iframe in-page expanded fallback on /g/{releaseId} & /p/{slug}
   var fsBtn = qs("[data-fullscreen-target]");
-  if (fsBtn) {
-    fsBtn.addEventListener("click", function () {
-      var id = fsBtn.getAttribute("data-fullscreen-target");
-      var el = id ? document.getElementById(id) : null;
-      if (el && el.requestFullscreen) {
-        el.requestFullscreen().catch(function () {});
+  var playStage = document.getElementById("pm-play-stage") || playShell;
+  var fsExitBar = qs("[data-expanded-bar]");
+  var fsExitBtn = qs("[data-exit-expanded]");
+  var fsTargetId = fsBtn ? fsBtn.getAttribute("data-fullscreen-target") : "pm-game-iframe";
+  var fsTargetEl = fsTargetId ? document.getElementById(fsTargetId) : null;
+  var isExpandedFs = false;
+  var savedScrollX = 0;
+  var savedScrollY = 0;
+  var savedFocusEl = null;
+  var webkitFsFallbackTimer = null;
+  var expandedBackground = playStage ? qsa(".pm-play-nav, .pm-cinema-meta") : [];
+
+  if (fsTargetEl && playStage) {
+    var iframeLoadCount = 0;
+    playStage.setAttribute("data-iframe-load-count", "0");
+    if (typeof fsTargetEl.addEventListener === "function") {
+      fsTargetEl.addEventListener("load", function () {
+        iframeLoadCount += 1;
+        playStage.setAttribute("data-iframe-load-count", String(iframeLoadCount));
+        playStage.setAttribute("data-iframe-loaded", "true");
+        if (window.performance && typeof window.performance.mark === "function") {
+          try { window.performance.mark("pm:portal:iframe_load"); } catch (_e) {}
+        }
+      });
+    }
+  }
+
+  function getNativeFullscreenEl() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function setFullscreenState(mode) {
+    if (playStage && typeof playStage.setAttribute === "function") {
+      playStage.setAttribute("data-fullscreen-state", mode);
+    }
+    if (fsBtn && typeof fsBtn.setAttribute === "function") {
+      var active = mode !== "idle";
+      fsBtn.setAttribute("aria-pressed", active ? "true" : "false");
+      fsBtn.setAttribute("data-fullscreen-state", mode);
+      var label = typeof fsBtn.querySelector === "function" ? qs("[data-fullscreen-label]", fsBtn) : null;
+      if (label) {
+        label.textContent = active ? "退出全屏" : "全屏";
       }
+    }
+  }
+
+  function setScrollLocked(locked) {
+    var root = document.documentElement;
+    var body = document.body;
+    if (root && root.classList) {
+      if (locked) root.classList.add("pm-fs-open");
+      else root.classList.remove("pm-fs-open");
+    }
+    if (body && body.classList) {
+      if (locked) body.classList.add("pm-fs-open");
+      else body.classList.remove("pm-fs-open");
+    }
+  }
+
+  function setExpandedBackgroundInert(isInert) {
+    expandedBackground.forEach(function (el) {
+      el.inert = isInert;
+    });
+  }
+
+  function clearWebkitFsTimer() {
+    if (webkitFsFallbackTimer) {
+      clearTimeout(webkitFsFallbackTimer);
+      webkitFsFallbackTimer = null;
+    }
+  }
+
+  function focusSafely(target, preventScroll) {
+    if (!target || typeof target.focus !== "function") return;
+    if (preventScroll) {
+      try {
+        target.focus({ preventScroll: true });
+        return;
+      } catch (_e) {}
+    }
+    try { target.focus(); } catch (_e2) {}
+  }
+
+  function enterExpandedFullscreen() {
+    clearWebkitFsTimer();
+    if (!playStage || isExpandedFs) return;
+    closeAllPopovers(null);
+    savedScrollX = typeof window.scrollX === "number" ? window.scrollX : 0;
+    savedScrollY = typeof window.scrollY === "number" ? window.scrollY : 0;
+    savedFocusEl = document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : fsBtn;
+    isExpandedFs = true;
+    setScrollLocked(true);
+    setExpandedBackgroundInert(true);
+    if (playStage.classList) playStage.classList.add("is-expanded");
+    if (fsExitBar) fsExitBar.hidden = false;
+    setFullscreenState("expanded");
+    focusSafely(fsExitBtn, false);
+  }
+
+  function exitExpandedFullscreen(restoreFocus) {
+    clearWebkitFsTimer();
+    if (!playStage || !isExpandedFs) return;
+    isExpandedFs = false;
+    if (playStage.classList) playStage.classList.remove("is-expanded");
+    if (fsExitBar) fsExitBar.hidden = true;
+    setScrollLocked(false);
+    setExpandedBackgroundInert(false);
+    setFullscreenState(getNativeFullscreenEl() ? "native" : "idle");
+    if (typeof window.scrollTo === "function") {
+      try { window.scrollTo(savedScrollX, savedScrollY); } catch (_e) {}
+    }
+    var focusTarget = restoreFocus === false ? null : (savedFocusEl || fsBtn);
+    savedFocusEl = null;
+    focusSafely(focusTarget, true);
+  }
+
+  function onNativeFullscreenChange() {
+    clearWebkitFsTimer();
+    var active = getNativeFullscreenEl();
+    if (active) {
+      if (isExpandedFs) exitExpandedFullscreen(false);
+      setFullscreenState("native");
+    } else if (!isExpandedFs) {
+      setFullscreenState("idle");
+      if (!document.activeElement || document.activeElement === document.body) {
+        focusSafely(fsBtn, true);
+      }
+    }
+  }
+
+  if (playStage && fsBtn) {
+    document.addEventListener("fullscreenchange", onNativeFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onNativeFullscreenChange);
+    document.addEventListener("fullscreenerror", function () {
+      if (!getNativeFullscreenEl() && !isExpandedFs) enterExpandedFullscreen();
+    });
+    document.addEventListener("webkitfullscreenerror", function () {
+      if (!getNativeFullscreenEl() && !isExpandedFs) enterExpandedFullscreen();
+    });
+
+    if (fsExitBtn) {
+      fsExitBtn.addEventListener("click", function () {
+        exitExpandedFullscreen(true);
+      });
+    }
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && isExpandedFs && (!reportModal || reportModal.hidden)) {
+        ev.preventDefault();
+        exitExpandedFullscreen(true);
+      }
+    });
+
+    fsBtn.addEventListener("click", function () {
+      if (isExpandedFs) {
+        exitExpandedFullscreen(true);
+        return;
+      }
+      if (getNativeFullscreenEl()) {
+        var exitNative = document.exitFullscreen || document.webkitExitFullscreen;
+        if (typeof exitNative === "function") {
+          try {
+            var exitRes = exitNative.call(document);
+            if (exitRes && typeof exitRes.catch === "function") exitRes.catch(function () {});
+          } catch (_e) {}
+        }
+        return;
+      }
+      var id = fsBtn.getAttribute("data-fullscreen-target");
+      var el = id ? document.getElementById(id) : fsTargetEl;
+      if (!el) {
+        enterExpandedFullscreen();
+        return;
+      }
+      var stdDisabled = document.fullscreenEnabled === false;
+      var wkDisabled = document.webkitFullscreenEnabled === false;
+      if (typeof el.requestFullscreen === "function" && !stdDisabled) {
+        try {
+          var req = el.requestFullscreen();
+          if (req && typeof req.then === "function") {
+            req.then(
+              function () {
+                if (getNativeFullscreenEl()) setFullscreenState("native");
+                else enterExpandedFullscreen();
+              },
+              function () {
+                enterExpandedFullscreen();
+              }
+            );
+            return;
+          }
+          if (getNativeFullscreenEl()) {
+            setFullscreenState("native");
+            return;
+          }
+        } catch (_err) {
+          enterExpandedFullscreen();
+          return;
+        }
+      }
+      if (typeof el.webkitRequestFullscreen === "function" && !wkDisabled) {
+        try {
+          var wkReq = el.webkitRequestFullscreen();
+          if (wkReq && typeof wkReq.then === "function") {
+            wkReq.then(
+              function () {
+                if (getNativeFullscreenEl()) setFullscreenState("native");
+                else enterExpandedFullscreen();
+              },
+              function () {
+                enterExpandedFullscreen();
+              }
+            );
+            return;
+          }
+          if (getNativeFullscreenEl()) {
+            setFullscreenState("native");
+            return;
+          }
+          clearWebkitFsTimer();
+          webkitFsFallbackTimer = setTimeout(function () {
+            webkitFsFallbackTimer = null;
+            if (!getNativeFullscreenEl() && !isExpandedFs) enterExpandedFullscreen();
+          }, 180);
+          return;
+        } catch (_wkErr) {
+          enterExpandedFullscreen();
+          return;
+        }
+      }
+      enterExpandedFullscreen();
     });
   }
 
@@ -328,6 +554,7 @@ export const PORTAL_CLIENT_JS = `(function () {
   }
   function openReportModal() {
     if (!reportModal || !reportModal.hidden) return;
+    if (isExpandedFs) exitExpandedFullscreen(false);
     closeAllPopovers(null);
     reportModal.hidden = false;
     reportBackground.forEach(function (el) { el.inert = true; });

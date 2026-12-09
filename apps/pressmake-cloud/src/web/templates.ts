@@ -704,13 +704,20 @@ button,input,select,textarea{font:inherit;color:inherit}
   display:flex;
   align-items:center;
   justify-content:space-between;
-  gap:16px;
+  gap:6px;
 }
 .pm-play-left{
   display:flex;
   align-items:center;
   gap:12px;
   min-width:0;
+  margin-right:auto;
+  padding-right:10px;
+}
+.pm-play-auth{
+  display:inline-flex;
+  align-items:center;
+  flex-shrink:0;
 }
 .pm-back-link{
   display:inline-flex;
@@ -998,6 +1005,52 @@ button,input,select,textarea{font:inherit;color:inherit}
 }
 .pm-stable-slug-link:hover{color:#fff}
 
+html.pm-fs-open,body.pm-fs-open{overflow:hidden !important;overscroll-behavior:none}
+.pm-stage-frame:fullscreen,.pm-stage-frame:-webkit-full-screen{width:100%;height:100%;background:#000}
+.pm-stage-fs-bar{
+  flex:0 0 auto;
+  min-height:48px;
+  padding:4px 12px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  background:rgba(11,12,15,0.94);
+  border-bottom:1px solid var(--c-line);
+  touch-action:none;
+}
+.pm-stage-fs-title{
+  font-size:13.5px;
+  font-weight:600;
+  color:var(--c-text);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  min-width:0;
+}
+.pm-stage-fs-exit{
+  appearance:none;
+  border:none;
+  min-width:44px;
+  min-height:44px;
+  padding:0 14px;
+  border-radius:10px;
+  background:rgba(255,255,255,0.14);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.18);
+  color:#fff;
+  font-size:13px;
+  font-weight:600;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  cursor:pointer;
+  flex-shrink:0;
+  touch-action:manipulation;
+  transition:background 150ms ease;
+}
+.pm-stage-fs-exit:hover{background:rgba(255,255,255,0.22)}
+
 @media (max-width:820px){
   .pm-play-nav-in{height:auto;min-height:48px;padding:8px 0;flex-wrap:wrap;gap:8px 12px}
   .pm-play-by{display:none}
@@ -1005,6 +1058,214 @@ button,input,select,textarea{font:inherit;color:inherit}
   .pm-cinema-stage,.pm-cinema-meta{width:100%}
   .pm-cinema-meta-right{align-items:flex-start}
   .pm-quiet-tags{justify-content:flex-start}
+  .pm-page-play .pm-play-nav{
+    position:relative;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .pm-page-play .pm-play-nav-in{
+    height:auto;
+    min-height:0;
+    padding:6px 10px;
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+    gap:4px 8px;
+  }
+  .pm-page-play .pm-play-left{
+    grid-column:1;
+    grid-row:1;
+    margin-right:0;
+    padding-right:0;
+    gap:6px;
+    min-width:0;
+  }
+  .pm-page-play .pm-play-auth{grid-column:2;grid-row:1}
+  .pm-page-play .pm-v-div,.pm-page-play .pm-play-by{display:none}
+  .pm-page-play .pm-back-link{
+    min-width:44px;
+    min-height:44px;
+    padding:0 10px;
+    margin-left:0;
+    justify-content:center;
+    border-radius:10px;
+  }
+  .pm-page-play .pm-signin-btn{
+    min-width:44px;
+    min-height:44px;
+    height:auto;
+    padding:0 14px;
+    font-size:13px;
+  }
+  .pm-page-play .pm-avatar-trigger{width:44px;height:44px}
+  .pm-page-play .pm-play-actions{
+    grid-column:1 / -1;
+    grid-row:2;
+    width:100%;
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    justify-content:space-between;
+    gap:4px;
+  }
+  .pm-page-play .pm-play-stat{height:44px;padding:0 4px;font-size:12px}
+  .pm-page-play .pm-play-act,.pm-page-play .pm-play-act.pm-like-btn{
+    min-width:44px;
+    min-height:44px;
+    height:auto;
+    padding:0 10px;
+    border-radius:10px;
+    font-size:12px;
+    justify-content:center;
+    touch-action:manipulation;
+  }
+  .pm-page-play .pm-play-page-main{max-width:none;padding:0}
+  .pm-page-play .pm-play-main{padding:0 0 calc(28px + env(safe-area-inset-bottom))}
+  .pm-page-play .pm-cinema-stage{
+    width:100%;
+    max-width:none;
+    aspect-ratio:auto;
+    height:calc(100vh - 112px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    height:calc(100svh - 112px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    height:calc(100dvh - 112px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    min-height:300px;
+    border-radius:0;
+    box-shadow:none;
+    padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .pm-page-play .pm-cinema-stage::after{display:none}
+  .pm-page-play .pm-cinema-meta{
+    width:100%;
+    margin-top:12px;
+    padding:16px max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));
+  }
+  .pm-page-play .pm-cinema-meta-left{flex:1 1 100%}
+  .pm-page-play .pm-cinema-meta-right{align-items:flex-start;max-width:100%;min-width:0;width:100%}
+  .pm-page-play .pm-quiet-tags,.pm-page-play .pm-cinema-links{justify-content:flex-start}
+  .pm-page-play .pm-quiet-tag,.pm-page-play .pm-inline-copy,.pm-page-play .pm-attribution-bar,.pm-page-play .pm-stable-slug-link{
+    min-height:44px;
+    min-width:44px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    padding:0 12px;
+  }
+  .pm-page-play .pm-attribution-bar{justify-content:flex-start;max-width:100%}
+  .pm-page-play .pm-stable-slug-link{justify-content:flex-start;padding:0 6px;overflow-wrap:anywhere}
+  .pm-page-play .pm-pop-item,.pm-page-play .pm-pop-cta{min-height:44px}
+  .pm-page-play .pm-icon-close{width:44px;height:44px}
+  .pm-page-play .pm-btn{min-height:44px}
+  .pm-page-play .pm-toast{
+    bottom:max(20px,calc(12px + env(safe-area-inset-bottom)));
+    max-width:calc(100vw - 24px);
+  }
+}
+
+@media (max-height:540px) and (max-width:960px) and (orientation:landscape){
+  .pm-page-play .pm-play-nav{
+    position:relative;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .pm-page-play .pm-play-nav-in{
+    height:auto;
+    min-height:50px;
+    padding:3px 12px;
+    display:flex;
+    flex-wrap:nowrap;
+    align-items:center;
+    justify-content:space-between;
+    gap:6px;
+  }
+  .pm-page-play .pm-play-left{
+    flex:1 1 auto;
+    min-width:0;
+    margin-right:auto;
+    padding-right:4px;
+    gap:6px;
+  }
+  .pm-page-play .pm-v-div,.pm-page-play .pm-play-by,.pm-page-play .pm-back-label{display:none}
+  .pm-page-play .pm-back-link,.pm-page-play .pm-signin-btn,.pm-page-play .pm-play-act,.pm-page-play .pm-play-act.pm-like-btn{
+    min-width:44px;
+    min-height:44px;
+    height:auto;
+    padding:0 10px;
+    border-radius:10px;
+    justify-content:center;
+    touch-action:manipulation;
+  }
+  .pm-page-play .pm-back-link{margin-left:0;padding:0}
+  .pm-page-play .pm-avatar-trigger{width:44px;height:44px}
+  .pm-page-play .pm-play-actions{
+    width:auto;
+    display:flex;
+    flex-wrap:nowrap;
+    align-items:center;
+    gap:4px;
+    flex-shrink:0;
+  }
+  .pm-page-play .pm-play-stat{height:44px;padding:0 4px}
+  .pm-page-play .pm-play-page-main{max-width:none;padding:0}
+  .pm-page-play .pm-play-main{padding:0 0 calc(20px + env(safe-area-inset-bottom))}
+  .pm-page-play .pm-cinema-stage{
+    width:100%;
+    max-width:none;
+    aspect-ratio:auto;
+    height:calc(100vh - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    height:calc(100svh - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    height:calc(100dvh - 54px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    min-height:220px;
+    border-radius:0;
+    box-shadow:none;
+    padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .pm-page-play .pm-cinema-stage::after{display:none}
+  .pm-page-play .pm-cinema-meta{
+    width:100%;
+    margin-top:12px;
+    padding:14px max(16px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));
+  }
+  .pm-page-play .pm-cinema-meta-left{flex:1 1 280px}
+  .pm-page-play .pm-cinema-meta-right{align-items:flex-start;max-width:100%;min-width:0}
+  .pm-page-play .pm-quiet-tags,.pm-page-play .pm-cinema-links{justify-content:flex-start}
+  .pm-page-play .pm-quiet-tag,.pm-page-play .pm-inline-copy,.pm-page-play .pm-attribution-bar,.pm-page-play .pm-stable-slug-link{
+    min-height:44px;
+    min-width:44px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    padding:0 12px;
+  }
+  .pm-page-play .pm-pop-item,.pm-page-play .pm-pop-cta{min-height:44px}
+  .pm-page-play .pm-icon-close{width:44px;height:44px}
+  .pm-page-play .pm-btn{min-height:44px}
+}
+
+.pm-page-play .pm-cinema-stage.is-expanded,.pm-cinema-stage.is-expanded{
+  position:fixed;
+  inset:0;
+  z-index:80;
+  width:100% !important;
+  max-width:none !important;
+  height:100vh !important;
+  height:100svh !important;
+  height:100dvh !important;
+  max-height:none !important;
+  min-height:0 !important;
+  margin:0 !important;
+  border-radius:0 !important;
+  aspect-ratio:auto !important;
+  background:#000;
+  box-shadow:none;
+  display:flex;
+  flex-direction:column;
+  overscroll-behavior:contain;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.pm-page-play .pm-cinema-stage.is-expanded::after,.pm-cinema-stage.is-expanded::after{display:none}
+.pm-page-play .pm-cinema-stage.is-expanded .pm-stage-frame,.pm-cinema-stage.is-expanded .pm-stage-frame{
+  flex:1 1 0%;
+  min-height:0;
+  width:100%;
+  height:auto;
 }
 
 /* macOS Frosted-Glass Modals, Auth & Empty States */
@@ -1175,6 +1436,8 @@ const GITHUB_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="c
 
 const FULLSCREEN_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10"/></svg>`;
 
+const EXIT_FULLSCREEN_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10H13.5M2.5 10H6V13.5"/></svg>`;
+
 const LINK_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.7 9.3L9.3 6.7M6 10.6L4.9 11.7a2.1 2.1 0 0 1-3-3L3 7.6M10 5.4l1.1-1.1a2.1 2.1 0 0 1 3 3L13 8.4"/></svg>`;
 
 function computeInitials(displayName: string, handle: string): string {
@@ -1245,6 +1508,8 @@ function renderLayout(params: {
   readonly loginReturnTo?: string;
   readonly renderHeader?: (authControlHtml: string) => string;
   readonly mainClass?: string;
+  readonly bodyClass?: string;
+  readonly viewportFitCover?: boolean;
   readonly bodyHtml: string;
 }): string {
   const robotsTag = params.noindex ? '<meta name="robots" content="noindex, nofollow" />' : "";
@@ -1300,13 +1565,13 @@ function renderLayout(params: {
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1${params.viewportFitCover ? ", viewport-fit=cover" : ""}" />
   ${robotsTag}${extraHeadMeta}
   <title>${escapeHtmlText(params.title)}</title>
   <style>${SHARED_STYLES}</style>
   ${turnstileScript}
 </head>
-<body>
+<body${params.bodyClass ? ` class="${escapeHtmlText(params.bodyClass)}"` : ""}>
   ${headerHtml}
   <main class="${escapeHtmlText(params.mainClass ?? "pm-wrap")}">
     ${params.bodyHtml}
@@ -1643,7 +1908,7 @@ export function renderPlayShellHtml(params: {
   const renderCinemaHeader = (authControlHtml: string) => `<header class="pm-nav pm-play-nav">
     <div class="pm-wrap pm-play-nav-in">
       <div class="pm-play-left">
-        <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span>社区</span></a>
+        <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span class="pm-back-label">社区</span></a>
         <span class="pm-v-div" aria-hidden="true"></span>
         <div class="pm-play-heading">
           <h1 class="pm-play-title" title="${escapeHtmlText(release.title)}">${escapeHtmlText(release.title)}</h1>
@@ -1655,10 +1920,10 @@ export function renderPlayShellHtml(params: {
         <span class="pm-play-stat" title="浏览量">${EYE_ICON_SVG}<span data-play-view-count="true">${viewCount}</span></span>
         ${renderLikeButtonHtml({ releaseId: release.releaseId, likeCount, liked, extraClass: "pm-play-act" })}
         <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(primaryCopyUrl)}" data-copy-kind="${primaryCopyKind}"${stableShareUrl ? ' data-copy-project-url="true"' : ""}>${LINK_ICON_SVG}<span data-copy-label="true">${primaryCopyLabel}</span></button>
-        <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe">${FULLSCREEN_ICON_SVG}<span>全屏</span></button>
+        <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe" aria-pressed="false">${FULLSCREEN_ICON_SVG}<span data-fullscreen-label="true">全屏</span></button>
         <button class="pm-play-act pm-play-report" type="button" data-open-report="true">举报</button>
-        ${authControlHtml}
       </div>
+      ${authControlHtml ? `<div class="pm-play-auth">${authControlHtml}</div>` : ""}
     </div>
   </header>`;
 
@@ -1677,7 +1942,11 @@ export function renderPlayShellHtml(params: {
 
   const bodyHtml = `
     <div class="pm-play-main">
-      <section class="pm-cinema-stage" data-play-release-id="${escapeHtmlText(release.releaseId)}">
+      <section class="pm-cinema-stage" id="pm-play-stage" data-play-release-id="${escapeHtmlText(release.releaseId)}" data-fullscreen-state="idle">
+        <div class="pm-stage-fs-bar" data-expanded-bar="true" hidden>
+          <span class="pm-stage-fs-title">${escapeHtmlText(release.title)}</span>
+          <button class="pm-stage-fs-exit" type="button" data-exit-expanded="true" aria-label="退出全屏">${EXIT_FULLSCREEN_ICON_SVG}<span>退出全屏</span></button>
+        </div>
         <iframe
           id="pm-game-iframe"
           class="pm-stage-frame"
@@ -1752,6 +2021,9 @@ export function renderPlayShellHtml(params: {
       ? CLOUD_API_ROUTES.portalProject(stableSlug)
       : CLOUD_API_ROUTES.portalPlay(release.releaseId),
     renderHeader: renderCinemaHeader,
+    mainClass: "pm-wrap pm-play-page-main",
+    bodyClass: "pm-page-play",
+    viewportFitCover: true,
     bodyHtml,
   });
 }
