@@ -1513,6 +1513,7 @@ export function createStagePointEditController(
       deps.stageFrameBox.classList.remove("point-edit-capturing");
       const objectListIncomplete = (before && !hasCompleteStageObjectList(before)) || (after && !hasCompleteStageObjectList(after));
       const projection = before && after && matchesStablePointEditProjection(after, before) ? after : null;
+      const projectionChangedDuringCapture = Boolean(before && after && !projection && !objectListIncomplete);
       if (!capture.dataUrl || !capture.boundsCss) throw new Error("无法截取当前游戏画面");
       const bounds = capture.boundsCss;
       const captureRect = { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height };
@@ -1535,8 +1536,7 @@ export function createStagePointEditController(
       ctx.drawImage(baseImage as CanvasImageSource, 0, 0, imagePx.width, imagePx.height);
 
       session = {
-        ...expected, projection, captureRect, contentRect, coordSpace, imagePx, baseImage,
-        projectionChangedDuringCapture: Boolean(before && after && !projection && !objectListIncomplete),
+        ...expected, projection, captureRect, contentRect, coordSpace, imagePx, baseImage, projectionChangedDuringCapture,
         overlayRect, iframeRect, devicePixelRatio, visibleContentRect: captureRect,
         viewportCss: {
           width: contentRect.width,
@@ -1558,11 +1558,15 @@ export function createStagePointEditController(
           (o) => o.visible !== false && Boolean(o.screenBounds) && hasDeclaredLivePointEditProps(o),
         ),
       );
-      deps.hintText.textContent = hasEditableTargets
-        ? "单击想调整的物体，或拖框附上位置参考图 · Esc 取消"
-        : objectListIncomplete
-          ? "当前画面无法确认点选目标：单击或拖框将作为位置参考图 · Esc 取消"
-          : "当前画面未声明可点改物体：单击或拖框将作为位置参考图 · Esc 取消";
+      if (projectionChangedDuringCapture) {
+        deps.hintText.textContent = "截取时画面已变化：拖框可附上位置参考图，点选物体请重新截取 · Esc 取消";
+      } else {
+        deps.hintText.textContent = hasEditableTargets
+          ? "单击想调整的物体，或拖框附上位置参考图 · Esc 取消"
+          : objectListIncomplete
+            ? "当前画面无法确认点选目标：单击或拖框将作为位置参考图 · Esc 取消"
+            : "当前画面未声明可点改物体：单击或拖框将作为位置参考图 · Esc 取消";
+      }
       return true;
     } catch {
       if (seq === sessionSeq) cancel({ toastMessage: "未能截取当前游戏画面，请重试。" });

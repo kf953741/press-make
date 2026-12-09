@@ -1222,10 +1222,10 @@ async function createWorkbenchHostHarness(
             (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.mountPreview(info, true),
           finalPreview as unknown as Record<string, unknown>,
         );
+        await page.evaluate(() =>
+          (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.syncFromHost(),
+        );
       }
-      await page.evaluate(() =>
-        (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.syncFromHost(),
-      );
       try {
         await page.waitForFunction(() => {
           const api = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__;
@@ -1303,9 +1303,7 @@ async function createWorkbenchHostHarness(
       await frame.evaluate(
         () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
       );
-      const canvas = frame.locator("canvas").first();
-      await canvas.waitFor({ state: "visible" });
-      return canvas.screenshot({ type: "png" });
+      return frame.locator("canvas").first().screenshot({ type: "png" });
     },
     async pointClickEntity(entityId: string) {
       await clearComposerAttachments();
@@ -1532,6 +1530,25 @@ async function measureKeyboardVelocity(
   }
 }
 
+async function waitForStationaryPointTargets(frame: Frame): Promise<void> {
+  await frame.waitForFunction(() => {
+    const runtime = window as unknown as {
+      __PRESSMAKE__?: { getSnapshot: () => StageGameSnap };
+      __PM_IDLE_LAYOUT__?: { key: string; tick: number };
+    };
+    const snapshot = runtime.__PRESSMAKE__?.getSnapshot();
+    if (!snapshot || Number(snapshot.metrics.score) <= 0 || snapshot.metrics.effectsSettled === false) {
+      delete runtime.__PM_IDLE_LAYOUT__;
+      return false;
+    }
+    const key = JSON.stringify(snapshot.objects.map(({ objectId, screenBounds, worldPos }) => [objectId, screenBounds, worldPos]));
+    if (runtime.__PM_IDLE_LAYOUT__?.key !== key) runtime.__PM_IDLE_LAYOUT__ = { key, tick: snapshot.tick };
+    if (snapshot.tick - runtime.__PM_IDLE_LAYOUT__.tick < 8) return false;
+    delete runtime.__PM_IDLE_LAYOUT__;
+    return true;
+  });
+}
+
 interface EngineReport {
   readonly engine: "phaser-2d" | "three-3d";
   readonly coldSyncMs: number;
@@ -1675,17 +1692,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         }
       });
       await harness.page.keyboard.press("Space");
-      await frame.waitForFunction(() => {
-        const runtime = window as unknown as {
-          __PRESSMAKE__?: { getSnapshot: () => StageGameSnap };
-          __PM_IDLE_LAYOUT__?: { key: string; tick: number };
-        };
-        const snapshot = runtime.__PRESSMAKE__?.getSnapshot();
-        if (!snapshot || Number(snapshot.metrics.score) <= 0 || snapshot.metrics.effectsSettled === false) return false;
-        const key = JSON.stringify(snapshot.objects.map(({ objectId, screenBounds, worldPos }) => [objectId, screenBounds, worldPos]));
-        if (runtime.__PM_IDLE_LAYOUT__?.key !== key) runtime.__PM_IDLE_LAYOUT__ = { key, tick: snapshot.tick };
-        return snapshot.tick - runtime.__PM_IDLE_LAYOUT__.tick >= 8;
-      });
+      await waitForStationaryPointTargets(frame);
       const timingGate = await readStageTimingGate(frame);
       console.info(`[R6-B renderer ${params.engine}]`, process.platform, process.arch, timingGate.renderer, timingGate.tier);
       const snapStart = await harness.readGameSnap();
@@ -1959,6 +1966,9 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       expect(chk.ok).toBe(true);
       expect(chk.snapshot.dirty).toBe(false);
 
+      // Scoring updates immediately. Space can still be shaking the camera and
+      // squashing the hero after eight broadcasts on a slow renderer.
+      await waitForStationaryPointTargets(frame);
       // Make one more edit, verify close & reopen preserves it and rehydrates onto reopened stage
       await harness.pointClickEntity(params.heroEntityId);
       await harness.submitComposerAndAwaitLiveAck("改成紫色");
@@ -2267,6 +2277,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     expect(report.warmHits).toBe(report.warmTotal);
   }, 120_000);
 
+  // Linux CI uses SwiftShader for the full-size DPR 2 stage and pixel readbacks.
   it("Three 3D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
     const report = await runOriginalEngineAcceptance({
       engine: "three-3d",
@@ -2277,7 +2288,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       playerXReadout: (snap) => Number(snap.metrics.playerX ?? 0),
     });
     expect(report.warmHits).toBe(report.warmTotal);
-  }, 120_000);
+  }, process.platform === "linux" && process.env.CI === "true" ? 180_000 : 120_000);
 
   it("preserves honest pixel-reference fallback on undeclared legacy originals and keeps Clockwork 3D warm point-edit green", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "pm-r6b-legacy-clockwork-"));

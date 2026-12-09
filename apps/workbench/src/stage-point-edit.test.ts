@@ -432,6 +432,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       return {
         controller,
         overlay,
+        hintText,
         selectionBox,
         toggleButton,
         stageFrame,
@@ -546,6 +547,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       h.advanceProjection();
       await h.resolveCapture(VALID_PNG_DATA_URL);
       expect(await newer).toBe(true);
+      expect(h.hintText.textContent).toBe("截取时画面已变化：拖框可附上位置参考图，点选物体请重新截取 · Esc 取消");
       h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
       h.overlay.dispatch("pointerdown", { pointerId: 2, button: 0, clientX: 300, clientY: 200 });
       h.overlay.dispatch("pointerup", { pointerId: 2, clientX: 300, clientY: 200 });
@@ -560,6 +562,23 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(sample.snapshotTick).toBeUndefined();
       expect(stableObjectRef).toBeUndefined();
       expect(isPointEditSampleStale(sample, { projectSessionId: sample.projectSessionId, currentDigestHex: null }).stale).toBe(true);
+      h.controller.dispose();
+    });
+
+    it("rejects point selection when a target moves during capture even if the viewport stays fixed", async () => {
+      const h = buildControllerHarness();
+      const opening = h.controller.open();
+      await vi.waitFor(() => expect(h.captureStageFrame).toHaveBeenCalledTimes(1));
+      h.advanceProjection();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, clientX: 500, clientY: 285 });
+      expect(h.controller.isActive()).toBe(false);
+      expect(h.pickBridgeObject).not.toHaveBeenCalled();
+      expect(h.onAttachSample).not.toHaveBeenCalled();
+      expect(h.showToast).toHaveBeenCalledWith("画面或项目已变化，请重新选取。", 3200);
       h.controller.dispose();
     });
 
