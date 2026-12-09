@@ -56,6 +56,7 @@ import {
   readDesignConstraintsFromSourceRev,
   readGlbDocument,
   readRegularFileBounded,
+  resolveActorPipelineBudget,
   synthesizeProceduralWavBuffer,
   useAssetFromLibrary,
   upsertCreditsMarkdown,
@@ -464,13 +465,20 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
   if (fit.status === "rejected" || (fit.category === "static-prop" && fit.status !== "ok" && (!fit.needsNormalization || fit.needsActorRigAdapt))) {
     throw new ModelSlotFitError(fit);
   }
-  const role = previousContract?.role ?? fit.recommendedActorRole ?? "humanoid_actor";
-  if (role === "vehicle_prop") {
-    const previousWheels = inspectGlbRigMetadata(beforeBytes, role, beforeInspection).wheelNodes.length;
-    const nextWheels = inspectGlbRigMetadata(afterBytes, role, afterInspection).wheelNodes.length;
-    if (previousWheels >= 2 && nextWheels < previousWheels) throw new Error("新模型缺少原车辆所需的独立车轮");
-  }
-  if (fit.status === "ok" && !previousContract) {
+  const inferredVehicleFromBefore =
+    !previousContract &&
+    inspectGlbRigMetadata(beforeBytes, "vehicle_prop", beforeInspection).wheelNodes.length >= 2;
+  const role = previousContract?.role ?? (inferredVehicleFromBefore ? "vehicle_prop" : (fit.recommendedActorRole ?? "humanoid_actor"));
+  const previousWheels =
+    role === "vehicle_prop"
+      ? inspectGlbRigMetadata(beforeBytes, role, beforeInspection).wheelNodes.length
+      : 0;
+  const nextWheels =
+    role === "vehicle_prop"
+      ? inspectGlbRigMetadata(afterBytes, role, afterInspection).wheelNodes.length
+      : 0;
+  const needsVehicleWheelSeparation = role === "vehicle_prop" && previousWheels >= 2 && nextWheels < previousWheels;
+  if (fit.status === "ok" && !previousContract && !needsVehicleWheelSeparation) {
     return { bytes: afterBytes, contract: null };
   }
   const mustPreserveRig = beforeInspection.hasSkinningAttributes ||
@@ -494,15 +502,25 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
   const ops = createRestrictedWorkspaceOps(workspaceDir);
   try {
     await ops.writeBytes(stagedRelPath, afterBytes, { maxFileBytes, ...(signal ? { signal } : {}) });
+    const resolvedBudget = resolveActorPipelineBudget({
+      role,
+      slotId: slot.slotId,
+      slotLabel: slot.label,
+      outputPath: slot.adoptedPath,
+      preserveOriginalGeometry: true,
+      textureEncoding: "preserve",
+    });
     const processed = await processActorGlbInWorkspace({
       workspaceDir,
       inputRelPath: stagedRelPath,
       outputRelPath: slot.adoptedPath,
       actorId: slot.slotId,
       role,
+      budgetTier: resolvedBudget.budgetTier,
       targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
       autoRig,
       preferWasm: true,
+      ...(role === "vehicle_prop" ? { detachWheels: true } : {}),
       centerOnOrigin: fit.needsNormalization,
       preserveOriginalGeometry: true,
       textureEncoding: "preserve",
@@ -527,6 +545,12 @@ export async function adaptLocalModelForSlotIfNeeded(params: {
     // Stage 2: enforce final semantic slot, rig, and clip requirements on the adapted GLB bytes.
     const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, ...(signal ? { signal } : {}) });
     const adapted = await inspectGlbBufferAsync(adaptedBytes, inspectionOpts);
+    if (role === "vehicle_prop" && previousWheels >= 2) {
+      const adaptedWheels = inspectGlbRigMetadata(adaptedBytes, role, adapted).wheelNodes.length;
+      if (adaptedWheels < previousWheels) {
+        throw new Error("新模型缺少原车辆所需的独立车轮");
+      }
+    }
     const adaptedClipCount = adapted.playableAnimationCount ?? adapted.animationCount;
     if (adaptedClipCount < (beforeInspection.playableAnimationCount ?? beforeInspection.animationCount) ||
         (mustPreserveRig && !adapted.hasSkinningAttributes) ||

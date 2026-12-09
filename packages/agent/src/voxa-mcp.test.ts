@@ -28,6 +28,13 @@ import {
   submitVoxaMcpModel3dJob,
   testVoxaMcpConnection,
 } from "./index.js";
+import {
+  CANONICAL_ARTICULATED_VEHICLE_CLAUSE,
+  composeVoxaArticulatedVehiclePrompt,
+  MAX_VOXA_VEHICLE_PROMPT_CHARS,
+  prepareVoxaVehicleRequest,
+  VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION,
+} from "./voxa-mcp.js";
 
 function makeTinyGlb(payloadBytes = 32): Buffer {
   const header = Buffer.alloc(12);
@@ -1223,5 +1230,107 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       journal.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("composes articulated-vehicle prompts with 4-wheel/chassis/pivot/direction/caliper cues within 1,024 chars across text and image-to-3d", async () => {
+    const composed = composeVoxaArticulatedVehiclePrompt({
+      prompt: "Formula 1 racing car in scarlet livery with carbon wings",
+    });
+    expect(composed.vehicleClauseApplied).toBe(true);
+    expect(composed.vehiclePromptVersion).toBe(VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION);
+    expect(composed.truncatedBasePrompt).toBe(false);
+    expect(composed.codeUnits).toBeLessThanOrEqual(MAX_VOXA_VEHICLE_PROMPT_CHARS);
+    expect(composed.prompt).toContain("Wheel_FL");
+    expect(composed.prompt).toContain("Wheel_FR");
+    expect(composed.prompt).toContain("Wheel_RL");
+    expect(composed.prompt).toContain("Wheel_RR");
+    expect(composed.prompt).toContain("chassis");
+    expect(composed.prompt).toContain("local rotation pivot");
+    expect(composed.prompt).toContain("front facing -Z");
+    expect(composed.prompt).toContain("stationary brake calipers");
+
+    // Idempotent when called twice
+    const twice = composeVoxaArticulatedVehiclePrompt({ prompt: composed.prompt });
+    expect(twice.prompt).toBe(composed.prompt);
+
+    // Long description > 1,024 chars is trimmed cleanly while keeping the entire canonical clause intact
+    const longDesc = "Red Formula 1 racing car with detailed aero bargeboards, ".repeat(30);
+    const bounded = composeVoxaArticulatedVehiclePrompt({ prompt: longDesc });
+    expect(bounded.truncatedBasePrompt).toBe(true);
+    expect(bounded.prompt.length).toBeLessThanOrEqual(1024);
+    expect(bounded.prompt.endsWith(CANONICAL_ARTICULATED_VEHICLE_CLAUSE)).toBe(true);
+
+    // Non-vehicle requests are returned untouched by prepareVoxaVehicleRequest
+    const staticReq = {
+      idempotencyKey: "static-prop-1",
+      providerAccountId: "default",
+      prompt: "Stone barrier",
+      mode: "text-to-3d" as const,
+      assetProfile: "static" as const,
+      texture: true,
+      pbr: true,
+      rig: false,
+    };
+    expect(prepareVoxaVehicleRequest(staticReq)).toBe(staticReq);
+
+    const seenCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      seenCalls.push({ name: rpc.params.name, args: rpc.params.arguments });
+      if (rpc.params.name === "upload_image") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "img_f1_ref" }));
+      }
+      return mcpJsonResponse(rpc.id, mcpToolResult({ id: `task_${seenCalls.length}`, status: "PENDING" }));
+    });
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_test_vehicle", fetchImpl };
+
+    await submitVoxaMcpModel3dJob(
+      cfg,
+      {
+        idempotencyKey: "f1-text-claimed",
+        providerAccountId: "default",
+        prompt: "Formula 1 race car " + "aerodynamic detail ".repeat(45),
+        mode: "text-to-3d",
+        assetProfile: "articulated-vehicle",
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      undefined,
+      "claimed",
+    );
+    const textCall = seenCalls.find((c) => c.name === "text_to_3d")!;
+    expect(typeof textCall.args.prompt).toBe("string");
+    expect((textCall.args.prompt as string).length).toBeLessThanOrEqual(1024);
+    expect(textCall.args.prompt as string).toContain(CANONICAL_ARTICULATED_VEHICLE_CLAUSE);
+
+    const png1x1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+      "base64",
+    ).toString("base64");
+    await submitVoxaMcpModel3dJob(
+      cfg,
+      {
+        idempotencyKey: "f1-img-1",
+        providerAccountId: "default",
+        prompt: "F1 racing car side-front reference",
+        mode: "image-to-3d",
+        assetProfile: "articulated-vehicle",
+        referenceImage: { mediaType: "image/png", bytesBase64: png1x1, role: "concept-mockup" },
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      undefined,
+      "claimed",
+    );
+    const imgCall = seenCalls.find((c) => c.name === "image_to_3d")!;
+    expect(imgCall.args.image_id).toBe("img_f1_ref");
+    expect(typeof imgCall.args.prompt).toBe("string");
+    expect((imgCall.args.prompt as string).length).toBeLessThanOrEqual(1024);
+    expect(imgCall.args.prompt as string).toContain(CANONICAL_ARTICULATED_VEHICLE_CLAUSE);
   });
 });

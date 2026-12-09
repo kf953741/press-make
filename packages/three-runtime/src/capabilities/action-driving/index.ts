@@ -55,3 +55,28 @@ export {
   type VehicleWheelHub,
   type VerifiedVehicleMaterialRole,
 } from "./vehicle-presentation.js";
+
+export {
+  buildPbrWheelAssembly,
+  buildStationaryBrakeCaliper,
+  createVehicleWheelRigController,
+  getRegisteredVehicleWheelRigs,
+  mountReplacementPbrWheels,
+  mountVehicleWheelRig,
+  unregisterVehicleWheelRig,
+  type PbrWheelAssemblyOptions,
+  type PbrWheelAssemblyResult,
+  type RegisteredVehicleWheelEntry,
+  type RegisteredVehicleWheelRig,
+  type StationaryBrakeCaliperOptions,
+  type StationaryBrakeCaliperResult,
+  type VehicleWheelFitContract,
+  type VehicleWheelFitEntry,
+  type VehicleWheelRigController,
+  type VehicleWheelRigControllerOptions,
+  type VehicleWheelRigMode,
+  type VehicleWheelRigMountResult,
+  type VehicleWheelRigSnapshot,
+  type VehicleWheelSlot,
+  type VehicleWheelStepInput,
+} from "./vehicle-materials.js";

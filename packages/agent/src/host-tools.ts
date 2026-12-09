@@ -5,7 +5,6 @@ import {
   KITBASH_RECIPES,
   assessGlbRuntimeIntake,
   buildActorContractFromInspection,
-  classifyModel3dAssetTier,
   MAX_MEDIA_FILE_BYTES,
   MODEL3D_MAX_TARGET_POLYCOUNT,
   MAX_MODEL3D_FILE_BYTES,
@@ -23,7 +22,7 @@ import {
   proceduralGlbProvenance,
   publishCollectedActor,
   reconcileWrittenImages,
-  resolveModel3dTargetPolycount,
+  resolveActorPipelineBudget,
   runLocalHumanoidAutoRigInWorker,
   WorkspaceFileHashConflictError,
   type ActorContractFile,
@@ -35,6 +34,7 @@ import {
   ACTOR_BUDGET_TIERS,
   AUDIO_ASSET_EXTENSIONS,
   AssetsManifestSchema,
+  type ActorBudgetTier,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
   GameConfigSchema,
@@ -778,6 +778,18 @@ function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
   if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 100 || n > 300_000)) {
     throw new Error("maxGameTriangles must be an integer from 100 through 300000");
   }
+  const rawTex = args.maxTextureDimension;
+  if (rawTex !== undefined && (typeof rawTex !== "number" || !Number.isSafeInteger(rawTex) || rawTex < 256 || rawTex > 4096)) {
+    throw new Error("maxTextureDimension must be an integer from 256 through 4096");
+  }
+  const rawAssetTier = args.assetTier;
+  if (rawAssetTier !== undefined && rawAssetTier !== "standard" && rawAssetTier !== "hero") {
+    throw new Error("assetTier must be standard or hero");
+  }
+  const budgetTier = ACTOR_BUDGET_TIERS.find(tier => tier === args.budgetTier);
+  if (args.budgetTier !== undefined && budgetTier === undefined) {
+    throw new Error(`budgetTier must be one of ${ACTOR_BUDGET_TIERS.join(", ")}`);
+  }
   const isOfflineSource = isOfflineArtSourcePath(outputPath);
   const usage: "realtime" | "source" =
     args.assetUsage === "source"
@@ -790,7 +802,14 @@ function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
   if (usage === "source" && !isOfflineSource) {
     throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
   }
-  return { usage, profile: modelAssetProfile(args.assetProfile), ...(typeof n === "number" ? { maxTriangles: n } : {}) };
+  return {
+    usage,
+    profile: modelAssetProfile(args.assetProfile),
+    ...(typeof n === "number" ? { maxTriangles: n } : {}),
+    ...(typeof rawTex === "number" ? { maxTextureDimension: rawTex } : {}),
+    ...(rawAssetTier !== undefined ? { assetTier: rawAssetTier as "standard" | "hero" } : {}),
+    ...(budgetTier !== undefined ? { budgetTier: budgetTier as ActorBudgetTier } : {}),
+  };
 }
 
 async function finishMediaTool(
@@ -805,6 +824,8 @@ async function finishMediaTool(
       explicitUsage?: boolean;
       explicitProfile?: boolean;
       explicitMaxTriangles?: boolean;
+      explicitAssetTier?: boolean;
+      explicitBudgetTier?: boolean;
     };
     imageOptions?: {
       transparentBackground?: boolean;
@@ -825,6 +846,10 @@ async function finishMediaTool(
     const maxTriangles = opts?.isResume && intakeInput?.explicitMaxTriangles
       ? intakeInput.maxTriangles : persistedOpts?.maxGameTriangles ?? intakeInput?.maxTriangles;
     const requestedPolycount = persistedOpts?.requestedPolycount ?? intakeInput?.requestedPolycount;
+    const assetTier = opts?.isResume && intakeInput?.explicitAssetTier
+      ? intakeInput.assetTier : persistedOpts?.assetTier ?? intakeInput?.assetTier;
+    const budgetTier = intakeInput?.budgetTier;
+    const maxTextureDimension = intakeInput?.maxTextureDimension;
     const modelIntake =
       result.kind === "model3d"
         ? {
@@ -838,6 +863,9 @@ async function finishMediaTool(
                 ? intakeInput.profile
                 : (persistedOpts?.assetProfile ?? intakeInput?.profile ?? "static"),
             maxTriangles,
+            maxTextureDimension,
+            assetTier,
+            budgetTier,
             requestedPolycount,
           }
         : undefined;
@@ -1027,8 +1055,12 @@ async function finishMediaTool(
         : undefined);
     const readiness = assessGlbRuntimeIntake(bytes, {
       inspection: report,
+      outputPath,
       ...(modelIntake ? { profile: modelIntake.profile } : {}),
+      ...(modelIntake?.assetTier ? { assetTier: modelIntake.assetTier } : {}),
+      ...(modelIntake?.budgetTier ? { budgetTier: modelIntake.budgetTier } : {}),
       ...(runtimeTriangleLimit === undefined ? {} : { maxTriangles: runtimeTriangleLimit }),
+      ...(modelIntake?.maxTextureDimension === undefined ? {} : { maxTextureDimension: modelIntake.maxTextureDimension }),
     });
     let finalBytes = bytes;
     let finalReport = report;
@@ -1083,8 +1115,12 @@ async function finishMediaTool(
         const candidateReport = await inspectGlbBufferAsync(candidateBytes, ctx.signal ? { signal: ctx.signal } : {});
         const candidateReadiness = assessGlbRuntimeIntake(candidateBytes, {
           inspection: candidateReport,
+          outputPath,
           profile: modelIntake.profile,
+          ...(modelIntake.assetTier ? { assetTier: modelIntake.assetTier } : {}),
+          ...(modelIntake.budgetTier ? { budgetTier: modelIntake.budgetTier } : {}),
           ...(runtimeTriangleLimit === undefined ? {} : { maxTriangles: runtimeTriangleLimit }),
+          ...(modelIntake.maxTextureDimension === undefined ? {} : { maxTextureDimension: modelIntake.maxTextureDimension }),
         });
         if (candidateReadiness.status === "eligible-for-scene-review" && candidateReport.playableAnimationCount === 10) {
           finalBytes = candidateBytes;
@@ -1128,6 +1164,7 @@ async function finishMediaTool(
 
     if (finalReadiness.status === "source-only" && modelIntake?.usage === "realtime") {
       const budget = finalReadiness.issues.includes("triangle-budget") || finalReadiness.issues.includes("byte-budget") ||
+        finalReadiness.issues.includes("texture-dimension-budget") ||
         localRigReasonCodes?.includes("budget_exceeded") === true;
       const summary = {
         operationId,
@@ -1758,6 +1795,8 @@ async function executeHostOperation(
                 explicitUsage: rawArgs.assetUsage !== undefined,
                 explicitProfile: rawArgs.assetProfile !== undefined,
                 explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
+                explicitAssetTier: rawArgs.assetTier !== undefined,
+                explicitBudgetTier: rawArgs.budgetTier !== undefined,
               },
             }
           : {}),
@@ -1824,21 +1863,23 @@ async function executeHostOperation(
       const requested = rawArgs.targetPolycount;
       if (requested !== undefined && (typeof requested !== "number" || !Number.isSafeInteger(requested) ||
           requested < 100 || requested > 300_000)) throw new Error("targetPolycount must be between 100 and 300000");
-      const rawAssetTier = rawArgs.assetTier;
-      if (rawAssetTier !== undefined && rawAssetTier !== "standard" && rawAssetTier !== "hero") {
-        throw new Error("assetTier must be standard or hero");
-      }
-      const resolvedAssetTier = rawAssetTier ?? classifyModel3dAssetTier({
-        outputPath,
-        prompt,
-      });
-      const explicitPolycount = typeof requested === "number" ? requested : rawAssetTier ? undefined : intake.maxTriangles;
-      const requestedPolycount = resolveModel3dTargetPolycount({
-        targetPolycount: explicitPolycount,
+      const rawAssetTier = intake.assetTier;
+      const explicitPolycount = typeof requested === "number"
+        ? requested
+        : (rawAssetTier || intake.budgetTier)
+          ? undefined
+          : intake.maxTriangles;
+      const resolvedBudget = resolveActorPipelineBudget({
+        profile: intake.profile,
+        budgetTier: intake.budgetTier,
         assetTier: rawAssetTier,
         outputPath,
         prompt,
+        ...(explicitPolycount !== undefined ? { maxTriangles: explicitPolycount } : {}),
+        ...(intake.maxTextureDimension !== undefined ? { maxTextureDimension: intake.maxTextureDimension } : {}),
       });
+      const resolvedAssetTier = resolvedBudget.assetTier;
+      const requestedPolycount = resolvedBudget.maxTriangles;
       let referenceImage: UnifiedHostGenerateModel3dArgs["referenceImage"];
       if (typeof rawArgs.referencePath === "string" && rawArgs.referencePath.trim()) {
         const safeRef = assertSafeRelativePosixPath(rawArgs.referencePath.trim());
@@ -1889,10 +1930,14 @@ async function executeHostOperation(
         {
           modelIntake: {
             ...intake,
+            assetTier: resolvedAssetTier,
+            budgetTier: resolvedBudget.budgetTier,
             requestedPolycount,
             explicitUsage: rawArgs.assetUsage !== undefined,
             explicitProfile: rawArgs.assetProfile !== undefined,
             explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
+            explicitAssetTier: rawArgs.assetTier !== undefined,
+            explicitBudgetTier: rawArgs.budgetTier !== undefined,
           },
         },
       );
@@ -2078,12 +2123,23 @@ async function executeHostOperation(
       const relPath = String(rawArgs.path ?? "").trim().replace(/\\/g, "/");
       if (!relPath) throw new Error("path is required");
       const intake = modelIntakeOptions(rawArgs, relPath);
-      if (rawArgs.assetProfile !== undefined || rawArgs.maxGameTriangles !== undefined) {
+      if (
+        rawArgs.assetProfile !== undefined ||
+        rawArgs.maxGameTriangles !== undefined ||
+        rawArgs.maxTextureDimension !== undefined ||
+        rawArgs.budgetTier !== undefined ||
+        rawArgs.assetTier !== undefined
+      ) {
         const bytes = await ctx.ops.readBytes(relPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES });
         const report = await inspectGlbBufferAsync(bytes);
         const readiness = assessGlbRuntimeIntake(bytes, {
-          inspection: report, profile: intake.profile,
+          inspection: report,
+          outputPath: relPath,
+          profile: intake.profile,
+          ...(intake.budgetTier ? { budgetTier: intake.budgetTier } : {}),
+          ...(intake.assetTier ? { assetTier: intake.assetTier } : {}),
           ...(intake.maxTriangles === undefined ? {} : { maxTriangles: intake.maxTriangles }),
+          ...(intake.maxTextureDimension === undefined ? {} : { maxTextureDimension: intake.maxTextureDimension }),
         });
         const details = { path: relPath, ...report, readiness };
         return { ok: true, text: JSON.stringify(details, null, 2), details };
@@ -2197,6 +2253,10 @@ async function executeHostOperation(
       if (rawArgs.budgetTier !== undefined && budgetTier === undefined) {
         throw new Error(`budgetTier must be one of ${ACTOR_BUDGET_TIERS.join(", ")}`);
       }
+      const assetTier = rawArgs.assetTier === "standard" || rawArgs.assetTier === "hero" ? rawArgs.assetTier : undefined;
+      if (rawArgs.assetTier !== undefined && assetTier === undefined) {
+        throw new Error("assetTier must be standard or hero");
+      }
       const textureEncoding = rawArgs.textureEncoding;
       if (textureEncoding !== undefined && textureEncoding !== "webp" && textureEncoding !== "preserve") {
         throw new Error("textureEncoding must be webp or preserve");
@@ -2204,6 +2264,26 @@ async function executeHostOperation(
       const preserveOriginalGeometry = rawArgs.preserveOriginalGeometry;
       if (preserveOriginalGeometry !== undefined && typeof preserveOriginalGeometry !== "boolean") {
         throw new Error("preserveOriginalGeometry must be a boolean");
+      }
+      const draco = rawArgs.draco;
+      if (draco !== undefined && typeof draco !== "boolean") {
+        throw new Error("draco must be a boolean");
+      }
+      const detachWheels = rawArgs.detachWheels;
+      if (detachWheels !== undefined && typeof detachWheels !== "boolean") {
+        throw new Error("detachWheels must be a boolean");
+      }
+      const useBlender = rawArgs.useBlender;
+      if (useBlender !== undefined && typeof useBlender !== "boolean") {
+        throw new Error("useBlender must be a boolean");
+      }
+      const preferWasm = rawArgs.preferWasm;
+      if (preferWasm !== undefined && typeof preferWasm !== "boolean") {
+        throw new Error("preferWasm must be a boolean");
+      }
+      const centerOnOrigin = rawArgs.centerOnOrigin;
+      if (centerOnOrigin !== undefined && typeof centerOnOrigin !== "boolean") {
+        throw new Error("centerOnOrigin must be a boolean");
       }
       const maxTriangles = rawArgs.maxTriangles ?? rawArgs.maxGameTriangles;
       const facingYawDeg =
@@ -2225,6 +2305,7 @@ async function executeHostOperation(
         ...(actorId ? { actorId } : {}),
         role,
         ...(budgetTier ? { budgetTier } : {}),
+        ...(assetTier ? { assetTier } : {}),
         ...(stylePreset ? { stylePreset } : {}),
         ...(styleMode ? { styleMode } : {}),
         ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
@@ -2233,6 +2314,11 @@ async function executeHostOperation(
         ...(rawArgs.maxTextureDimension !== undefined ? { maxTextureDimension: typeof rawArgs.maxTextureDimension === "number" ? rawArgs.maxTextureDimension : NaN } : {}),
         ...(textureEncoding ? { textureEncoding } : {}),
         ...(preserveOriginalGeometry !== undefined ? { preserveOriginalGeometry } : {}),
+        ...(draco !== undefined ? { draco } : {}),
+        ...(detachWheels !== undefined ? { detachWheels } : {}),
+        ...(useBlender !== undefined ? { useBlender } : {}),
+        ...(preferWasm !== undefined ? { preferWasm } : {}),
+        ...(centerOnOrigin !== undefined ? { centerOnOrigin } : {}),
         ...(facingYawDeg !== undefined ? { facingYawDeg } : {}),
         ...(posePreset ? { posePreset } : {}),
         ...(landmarkOverrides ? { landmarkOverrides } : {}),

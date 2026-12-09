@@ -6,6 +6,20 @@ import {
   type ActorContract,
   type HumanoidPoseController,
 } from "./rig-ik.js";
+import {
+  isWheelName,
+  type VehicleWheelFitContract,
+} from "./capabilities/action-driving/vehicle-materials.js";
+
+export interface RuntimeActorContract extends ActorContract {
+  readonly wheelNodes?: readonly string[];
+  readonly wheelNodeIndices?: readonly number[];
+  readonly wheelFit?: VehicleWheelFitContract;
+  readonly meshCount?: number;
+  readonly materialCount?: number;
+  readonly rigStatus?: "articulated-wheels" | "skinned-rig" | "fused-single-mesh" | "static-prop";
+  readonly readyForAnimation?: boolean;
+}
 
 export {
   cloneCharacterVisual,
@@ -272,13 +286,102 @@ function validateActorContract(value: unknown): ActorContract {
       new Set(value.wheelNodeIndices).size !== value.wheelNodeIndices.length)) {
     throw new Error("Invalid actor contract wheel node identities");
   }
+  if (value.wheelFit !== undefined) {
+    const wf = value.wheelFit;
+    const vec3 = (v: unknown): boolean => Array.isArray(v) && v.length === 3 && v.every(finite);
+    const validSources = new Set([
+      "separated-wheel-nodes",
+      "glb-wheel-nodes",
+      "connected-component-analysis",
+      "lower-quadrant-estimate",
+    ]);
+    const validSlots = new Set(["FL", "FR", "RL", "RR", "F", "R", "ML", "MR", "M1L", "M1R", "M2L", "M2R"]);
+    if (!record(wf) ||
+        wf.coordinateSpace !== "actor-local" ||
+        !validSources.has(String(wf.source)) ||
+        typeof wf.articulated !== "boolean" ||
+        typeof wf.glbSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(wf.glbSha256) ||
+        !finite(wf.confidence) || wf.confidence < 0 || wf.confidence > 1 ||
+        !Array.isArray(wf.wheels)) {
+      throw new Error("Invalid actor contract wheelFit");
+    }
+    for (const w of wf.wheels) {
+      const aabb = record(w) ? w.aabb : undefined;
+      if (!record(w) ||
+          typeof w.slot !== "string" || !validSlots.has(w.slot) ||
+          typeof w.front !== "boolean" ||
+          (w.side !== "left" && w.side !== "right" && w.side !== "center") ||
+          !vec3(w.center) || !finite(w.radius) || w.radius <= 0 ||
+          !finite(w.width) || w.width <= 0 ||
+          !vec3(w.axis) || Math.hypot(...(w.axis as [number, number, number])) < 1e-4 ||
+          !record(aabb) || !vec3(aabb.min) || !vec3(aabb.max) ||
+          !finite(w.confidence) || w.confidence < 0 || w.confidence > 1 ||
+          !validSources.has(String(w.source))) {
+        throw new Error("Invalid actor contract wheelFit entry");
+      }
+    }
+  }
   for (const name of ["footLeft", "footRight", "backpack", "handRight", "head"]) {
     const socket = value.sockets[name];
     if (!Array.isArray(socket) || socket.length !== 3 || ![socket[0], socket[1], socket[2]].every(finite)) {
       throw new Error("Invalid actor contract socket: " + name);
     }
   }
-  return value as unknown as ActorContract;
+  return value as unknown as RuntimeActorContract;
+}
+
+/**
+ * Verifies loaded vehicle GLB geometry against its contract so legacy/buggy sidecars that marked
+ * fused single-mesh or wheel-less vehicles as `readyForAnimation: true` are honestly downgraded
+ * instead of driving dead wheels.
+ */
+function reconcileVehicleContractWithLoadedScene(
+  contract: RuntimeActorContract | null,
+  inner: THREE.Object3D,
+): RuntimeActorContract | null {
+  if (!contract || contract.role !== "vehicle_prop") return contract;
+  let meshCount = 0;
+  let hasSkinnedMesh = false;
+  const wheelNodeIndices = new Set(Array.isArray(contract.wheelNodeIndices) ? contract.wheelNodeIndices : []);
+  const wheelNodeNames = new Set(Array.isArray(contract.wheelNodes) ? contract.wheelNodes : []);
+  const matchedWheelObjects = new Set<THREE.Object3D>();
+  inner.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.isMesh) meshCount += 1;
+    if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinnedMesh = true;
+    if (obj === inner) return;
+    const nodeIdx = obj.userData.pressmakeGlbNodeIndex;
+    const authoredName = typeof obj.userData.pressmakeGlbNodeName === "string"
+      ? obj.userData.pressmakeGlbNodeName
+      : obj.name;
+    if (
+      (typeof nodeIdx === "number" && wheelNodeIndices.has(nodeIdx)) ||
+      (wheelNodeNames.size > 0 && (wheelNodeNames.has(authoredName) || wheelNodeNames.has(obj.name))) ||
+      isWheelName(obj.name) ||
+      isWheelName(authoredName)
+    ) {
+      matchedWheelObjects.add(obj);
+    }
+  });
+  const hasRealArticulatedWheels = meshCount > 1 && matchedWheelObjects.size >= 2;
+  if (hasRealArticulatedWheels || hasSkinnedMesh) {
+    return contract;
+  }
+  const honestRigStatus = meshCount <= 1 ? "fused-single-mesh" : "static-prop";
+  const needsDowngrade =
+    contract.readyForAnimation === true ||
+    contract.rigStatus === "articulated-wheels" ||
+    contract.wheelFit?.articulated === true ||
+    (contract.wheelNodes?.length ?? 0) > 0;
+  if (!needsDowngrade) return contract;
+  return {
+    ...contract,
+    readyForAnimation: false,
+    rigStatus: honestRigStatus,
+    wheelNodes: [],
+    wheelNodeIndices: [],
+    ...(contract.wheelFit ? { wheelFit: { ...contract.wheelFit, articulated: false } } : {}),
+  };
 }
 
 /**
@@ -391,13 +494,14 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
 
       modelRoot.add(inner);
 
+      const reconciledContract = reconcileVehicleContractWithLoadedScene(contract as RuntimeActorContract | null, inner);
       const boneCount = countSceneBones(inner);
       const poseController = opts.bindHumanoidPose && boneCount >= 6
-        ? createHumanoidPoseController(modelRoot, contract ?? undefined)
+        ? createHumanoidPoseController(modelRoot, reconciledContract ?? undefined)
         : null;
-      if (!poseController && contract) {
-        modelRoot.scale.setScalar(contract.recommendedScale);
-        modelRoot.position.y = contract.pivotOffsetY;
+      if (!poseController && reconciledContract) {
+        modelRoot.scale.setScalar(reconciledContract.recommendedScale);
+        modelRoot.position.y = reconciledContract.pivotOffsetY;
       }
       const root = poseController?.root ?? modelRoot;
       const nextState: LoadedGlbAsset = {
@@ -406,7 +510,7 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
         sockets: collectNamedSockets(root),
         boneCount: poseController ? Math.max(boneCount, poseController.bones.size) : boneCount,
         poseController,
-        contract,
+        contract: reconciledContract,
         animations: Array.isArray(gltf.animations) ? [...gltf.animations] : [],
         dispose: disposeOnce([root, ...preparedScenes]),
       };

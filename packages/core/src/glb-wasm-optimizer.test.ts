@@ -19,6 +19,10 @@ import { assessGlbRuntimeIntake, assessGlbRuntimeIntakeAsync } from "./glb-runti
 import {
   classifyModel3dAssetTier,
   countGlbGeoOpenEdges,
+  extractGlbBinSha256,
+  inspectGlbDracoCoverage,
+  inspectGlbTextureAudit,
+  normalizeDracoGlbViaJsonRootTrs,
   optimizeGlbZeroBlender,
   resolveModel3dTargetPolycount,
   verifyRiggedGlbEquivalence,
@@ -190,6 +194,8 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
       { prompt: "player-driven starfighter spaceship" },
       { prompt: "高精细度航海海盗船主载具" },
       { slotId: "player-kart", prompt: "neon street racer" },
+      { prompt: "Formula 1 Grand Prix racing car" },
+      { prompt: "F1 方程式赛车主角车" },
       { prompt: "宇宙星舰战舰" },
     ]) {
       expect(classifyModel3dAssetTier(heroCase)).toBe("hero");
@@ -650,5 +656,111 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
     expect(report.bounds?.min[1]).toBeCloseTo(0, 3);
     expect(report.bounds?.max[1]).toBeCloseTo(1.8, 3);
     expect(optimized.rigEquivalence?.equivalent).toBe(true);
+  });
+
+  it("normalizes a Draco GLB via safe JSON root-node TRS while keeping BIN bytes and Draco stream bit-identical", async () => {
+    const raw = await buildWatertightHighPolyUvSeamGlb({
+      subdiv: 10,
+      radius: 0.35,
+      offset: [1.2, 0.5, -0.8],
+      textureSize: 128,
+    });
+    const dracoSource = await optimizeGlbZeroBlender(raw, {
+      targetPolycount: 50_000,
+      draco: true,
+      textureEncoding: "preserve",
+    });
+    const beforeBinSha = extractGlbBinSha256(dracoSource.bytes);
+    expect(beforeBinSha).not.toBeNull();
+    expect(inspectGlbDracoCoverage(dracoSource.bytes).fullCoverage).toBe(true);
+
+    const normalized = await normalizeDracoGlbViaJsonRootTrs(dracoSource.bytes, {
+      targetHeightMeters: 1.15,
+      groundAndCenter: true,
+    });
+    expect(normalized.applied).toBe(true);
+    expect(extractGlbBinSha256(normalized.bytes)).toBe(beforeBinSha);
+    expect(inspectGlbDracoCoverage(normalized.bytes).fullCoverage).toBe(true);
+
+    const report = await inspectGlbBufferAsync(normalized.bytes, {
+      strictGeometry: { maxTriangles: 200_000, maxVertices: 600_000 },
+    });
+    expect(report.valid).toBe(true);
+    expect(report.geometryVerified).toBe(true);
+    expect(report.triangleCount).toBe(dracoSource.outputTriangles);
+    expect(report.bounds!.min[1]).toBeCloseTo(0, 2);
+    expect(report.bounds!.max[1]).toBeCloseTo(1.15, 2);
+    expect((report.bounds!.min[0] + report.bounds!.max[0]) * 0.5).toBeCloseTo(0, 2);
+    expect((report.bounds!.min[2] + report.bounds!.max[2]) * 0.5).toBeCloseTo(0, 2);
+    expect(inspectGlbTextureAudit(normalized.bytes).map((t) => t.sha256)).toEqual(
+      inspectGlbTextureAudit(dracoSource.bytes).map((t) => t.sha256),
+    );
+  });
+
+  it("renormalizes resized tangent-space normal maps to unit length and fails closed when requireDraco encoder is unavailable", async () => {
+    const raw = await buildWatertightHighPolyUvSeamGlb({
+      subdiv: 6,
+      textureSize: 512,
+    });
+    const io = new NodeIO();
+    const doc = await io.readBinary(raw);
+    const sz = 512;
+    const steepRgba = new Uint8Array(sz * sz * 4);
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        const o = (y * sz + x) * 4;
+        const flip = (x + y) & 1;
+        steepRgba[o] = flip ? 245 : 10;
+        steepRgba[o + 1] = flip ? 245 : 10;
+        steepRgba[o + 2] = 180;
+        steepRgba[o + 3] = 255;
+      }
+    }
+    const steepPng = await sharp(Buffer.from(steepRgba.buffer), {
+      raw: { width: sz, height: sz, channels: 4 },
+    }).png().toBuffer();
+    const normalTex = doc.getRoot().listMaterials()[0]!.getNormalTexture()!;
+    normalTex.setImage(new Uint8Array(steepPng.buffer, steepPng.byteOffset, steepPng.byteLength)).setMimeType("image/png");
+    const withSteepNormal = await io.writeBinary(doc);
+
+    const opt = await optimizeGlbZeroBlender(withSteepNormal, {
+      targetPolycount: 50_000,
+      maxTextureDimension: 256,
+      draco: true,
+      requireDraco: true,
+      textureEncoding: "preserve",
+      convertResizedToWebp: false,
+    });
+    expect(opt.texturesResized).toBe(2);
+    expect(opt.dracoCoverage.fullCoverage).toBe(true);
+    const { io: outIo } = await (await import("./glb-wasm-optimizer.js")).createConfiguredNodeIO(false);
+    const outDoc = await outIo.readBinary(opt.bytes);
+    const outNormBytes = outDoc.getRoot().listMaterials()[0]!.getNormalTexture()!.getImage()!;
+    const { data, info } = await sharp(Buffer.from(outNormBytes.buffer, outNormBytes.byteOffset, outNormBytes.byteLength))
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    expect(info.width).toBe(256);
+    expect(info.height).toBe(256);
+    let lenSum = 0;
+    let samples = 0;
+    for (let i = 0; i < data.length; i += 4 * 17) {
+      const nx = (data[i]! / 255) * 2 - 1;
+      const ny = (data[i + 1]! / 255) * 2 - 1;
+      const nz = (data[i + 2]! / 255) * 2 - 1;
+      lenSum += Math.hypot(nx, ny, nz);
+      samples += 1;
+    }
+    expect(lenSum / samples).toBeGreaterThan(0.95);
+    expect(lenSum / samples).toBeLessThan(1.05);
+
+    await expect(
+      optimizeGlbZeroBlender(raw, {
+        targetPolycount: 50_000,
+        draco: true,
+        requireDraco: true,
+        _dracoEncoderOverride: null,
+      }),
+    ).rejects.toThrow(/required Draco/i);
   });
 });
