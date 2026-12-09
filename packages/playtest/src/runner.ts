@@ -4,7 +4,16 @@ import {
   summarizeFrameCadence, summarizeRepresentativeCadence,
 } from "./frame-cadence.js";
 import { assessExperienceResult, findDeclaredMobileGesture, replayControlDuration, replayExperience, runMobileGestureProbe } from "./experience-replay.js";
-import { applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality } from "./quality-gate.js";
+import {
+  applyRepresentativeAudioFallback,
+  collectViewportQuality,
+  evaluateWheelRotationSamples,
+  IN_PAGE_SAMPLE_WHEEL_RIG_FN,
+  persistViewportQualityFrames,
+  type SampledWheelRigSnapshot,
+  type ViewportQuality,
+} from "./quality-gate.js";
+import { runTerminalPlaytestForViewport } from "./terminal-probe.js";
 import {
   IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
   IN_PAGE_READ_HOST_AUDIO_PROBE_FN,
@@ -33,7 +42,9 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
   type RuntimeEnvironmentInfo,
+  type TerminalOutcomeRunEvidence,
   type ViewportPreset,
+  type WheelRotationEvidence,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { chromiumPlatformArgs, resolveChromiumBinary, resolveRunnerWebglPolicy } from "./browser.js";
@@ -173,7 +184,7 @@ export interface PlaytestRunParams {
  * - Converts real gameplay UI interaction failures (e.g. unclickable start button) into structured failed assertions
  */
 export class PlaywrightPlaytestRunner {
-  readonly suiteVersion = "1.0.0" as const;
+  readonly suiteVersion = "1.1.0" as const;
 
   constructor(private readonly options: PlaywrightPlaytestRunnerOptions = {}) {}
 
@@ -283,6 +294,8 @@ export class PlaywrightPlaytestRunner {
       const environments: RuntimeEnvironmentInfo[] = [];
       const qualityRuns: ViewportQuality[] = [];
       const assertions: AssertionResult[] = [];
+      const terminalEvidence: TerminalOutcomeRunEvidence[] = [];
+      const wheelRotationEvidence: WheelRotationEvidence[] = [];
       const contactSheetPaths: string[] = [];
       const allConsoleErrors: string[] = [];
       const allWaivedConsoleErrors: string[] = [];
@@ -322,6 +335,8 @@ export class PlaywrightPlaytestRunner {
         environments.push(vpResult.env);
         if (vpResult.quality) qualityRuns.push(vpResult.quality);
         assertions.push(...vpResult.assertions);
+        if (vpResult.terminalEvidence?.length) terminalEvidence.push(...vpResult.terminalEvidence);
+        if (vpResult.wheelRotationEvidence) wheelRotationEvidence.push(vpResult.wheelRotationEvidence);
         contactSheetPaths.push(...vpResult.frames);
         allConsoleErrors.push(...vpResult.consoleErrors);
         allWaivedConsoleErrors.push(...vpResult.waivedConsoleErrors);
@@ -369,6 +384,8 @@ export class PlaywrightPlaytestRunner {
         pageErrors: allPageErrors,
         allViewportsDetectedHook,
         durationMs: Math.max(0, Date.now() - startMs),
+        ...(terminalEvidence.length ? { terminalEvidence } : {}),
+        ...(wheelRotationEvidence.length ? { wheelRotationEvidence } : {}),
         ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
       });
       if (lockedRegressionProbes?.length) {
@@ -1036,6 +1053,8 @@ export class PlaywrightPlaytestRunner {
   }): Promise<{
     env: RuntimeEnvironmentInfo;
     assertions: AssertionResult[];
+    terminalEvidence?: TerminalOutcomeRunEvidence[];
+    wheelRotationEvidence?: WheelRotationEvidence;
     frames: string[];
     quality?: ViewportQuality;
     consoleErrors: string[];
@@ -1879,7 +1898,7 @@ export class PlaywrightPlaytestRunner {
       });
 
       quality = await collectViewportQuality({
-        viewport: vp.id, profile: params.profile, seed: params.seed,
+        viewport: vp.id, hasTouch: vp.hasTouch, profile: params.profile, seed: params.seed,
         ...(params.artifact?.artifactDigestHex ? { artifactDigestHex: params.artifact.artifactDigestHex } : {}),
         ...(vp.hasTouch && inputCheck.ok && inputDelivery?.nativeTouch ? { gameplayTouchProbe: inputDelivery.nativeTouch } : {}),
         ...(gestureEvidence && inputDelivery?.nativeTouch ? { gestureProbeEvidence: { ...gestureEvidence, stateChanged: inputCheck.ok } } : {}),
@@ -2033,10 +2052,219 @@ export class PlaywrightPlaytestRunner {
       assertions.push(regressionAssertion);
     }
 
+    let vpTerminalEvidence: TerminalOutcomeRunEvidence[] = [];
+    if (params.profile.terminalPlaytest) {
+      const terminalRes = await runTerminalPlaytestForViewport({
+        terminalPlaytest: params.profile.terminalPlaytest,
+        viewport: vp,
+        url,
+        seed: params.seed,
+        startSceneId: params.startSceneId,
+        bootTimeoutMs: effectiveBootTimeoutMs,
+        framesDir: params.framesDir,
+        ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
+        frames,
+        trace,
+        parentConsoleErrors: consoleErrors,
+        parentWaivedConsoleErrors: waivedConsoleErrors,
+        parentPageErrors: pageErrors,
+        hosts: {
+          openIsolatedPage: async (targetVp) => {
+            const localConsoleErrors: string[] = [];
+            const localWaived: string[] = [];
+            const localPageErrors: string[] = [];
+            const ctx = await this.createHardenedContext({
+              browser: params.browser,
+              viewport: targetVp,
+              allowedOrigin,
+              consoleErrors: localConsoleErrors,
+              ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
+            });
+            const page = await this.openObservedPage({
+              context: ctx,
+              viewport: targetVp,
+              allowedOrigin,
+              profile: params.profile,
+              ...(params.artifact ? { artifact: params.artifact } : {}),
+              consoleErrors: localConsoleErrors,
+              waivedConsoleErrors: localWaived,
+              pageErrors: localPageErrors,
+            });
+            return {
+              context: ctx,
+              page,
+              consoleErrors: localConsoleErrors,
+              waivedConsoleErrors: localWaived,
+              pageErrors: localPageErrors,
+              close: () => ctx.close().catch(() => {}),
+            };
+          },
+          triggerRealStart,
+          tapPoint: nativeTouchTapAt,
+          waitForBootReady: (p, timeoutMs) => waitForPlaytestBootReady(p, true, timeoutMs),
+        },
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      if (terminalRes.assertion) {
+        assertions.push(terminalRes.assertion);
+      }
+      vpTerminalEvidence = terminalRes.runs;
+    }
+
+    let vpWheelRotationEvidence: WheelRotationEvidence | undefined;
+    if (params.profile.requiresFourWheelRotation) {
+      const wheelCtx = await this.createHardenedContext({
+        browser: params.browser,
+        viewport: vp,
+        allowedOrigin,
+        consoleErrors,
+        ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
+      });
+      try {
+        const wheelPage = await this.openObservedPage({
+          context: wheelCtx,
+          viewport: vp,
+          allowedOrigin,
+          profile: params.profile,
+          ...(params.artifact ? { artifact: params.artifact } : {}),
+          consoleErrors,
+          waivedConsoleErrors,
+          pageErrors,
+        });
+        await wheelPage.goto(url, { waitUntil: "domcontentloaded", timeout: effectiveBootTimeoutMs });
+        await waitForPlaytestBootReady(wheelPage, true, effectiveBootTimeoutMs);
+        await triggerRealStart(wheelCtx, wheelPage, vp, trace);
+        const advanceWheelTicks = async (ticks: number): Promise<void> => {
+          const start = await readSnapshotSafe(wheelPage);
+          if (!start.ok || start.snapshot.phase !== "playing") throw new Error("Wheel probe requires an active simulation");
+          const deadline = Date.now() + effectiveBootTimeoutMs;
+          while (Date.now() < deadline) {
+            params.signal?.throwIfAborted();
+            const current = await readSnapshotSafe(wheelPage);
+            if (!current.ok || current.snapshot.phase !== "playing" || current.snapshot.seed !== params.seed ||
+              current.snapshot.sceneId !== params.startSceneId) throw new Error("Wheel probe lost the active seed or scene");
+            if (current.snapshot.tick >= start.snapshot.tick + ticks) return;
+            await wheelPage.waitForTimeout(16);
+          }
+          throw new Error("Wheel probe simulation stopped advancing");
+        };
+        await advanceWheelTicks(1);
+
+        const emptySample: SampledWheelRigSnapshot = {
+          probeDetected: false,
+          heroDetected: false,
+          heroWorldPos: [0, 0, 0],
+          heroWorldQuat: [0, 0, 0, 1],
+          usedFallbackOrAccentOnly: false,
+          wheels: [],
+        };
+        const sampleWheelRig = async (): Promise<SampledWheelRigSnapshot> => {
+          try {
+            const raw = await wheelPage.evaluate(IN_PAGE_SAMPLE_WHEEL_RIG_FN);
+            if (raw && typeof raw === "object" && "probeDetected" in raw) {
+              return raw as SampledWheelRigSnapshot;
+            }
+          } catch {
+            // fallback to empty
+          }
+          return emptySample;
+        };
+
+        const baseline = await sampleWheelRig();
+        const cdp = vp.hasTouch ? await wheelCtx.newCDPSession(wheelPage) : null;
+        const wheelTouchPoint = async (selector: string, id: number) => {
+          const target = wheelPage.locator(selector).first();
+          const box = await target.boundingBox({ timeout: effectiveBootTimeoutMs });
+          if (!box || await target.isDisabled()) throw new Error(`Wheel probe touch target unavailable: ${selector}`);
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          if (!(await target.evaluate((element, point) => element.contains(document.elementFromPoint(point.x, point.y)), { x, y }))) {
+            throw new Error(`Wheel probe touch target obstructed: ${selector}`);
+          }
+          return { x, y, id };
+        };
+        const straightSamples: SampledWheelRigSnapshot[] = [];
+        let steer: SampledWheelRigSnapshot;
+        try {
+          const throttle = cdp && await wheelTouchPoint('[data-pm-action="move-forward"], [data-pm-control="throttle"], #touch-gas, #touch-forward', 1);
+          if (cdp && throttle) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [throttle] });
+          } else {
+            await wheelPage.keyboard.down("KeyW");
+            await wheelPage.keyboard.down("ArrowUp");
+          }
+          // Sample by gameplay ticks so a slower software renderer sees comparable motion.
+          for (let slice = 0; slice < 4; slice++) {
+            await advanceWheelTicks(6);
+            straightSamples.push(await sampleWheelRig());
+          }
+          if (cdp && throttle) {
+            const steerRight = await wheelTouchPoint('[data-pm-action="steer-right"], [data-pm-action="move-right"], #touch-right', 2);
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [throttle, steerRight] });
+          } else {
+            await wheelPage.keyboard.down("KeyD");
+            await wheelPage.keyboard.down("ArrowRight");
+          }
+          await advanceWheelTicks(12);
+          steer = await sampleWheelRig();
+        } finally {
+          if (cdp) {
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
+            await cdp.detach().catch(() => {});
+          } else {
+            for (const key of ["KeyD", "ArrowRight", "KeyW", "ArrowUp"]) await wheelPage.keyboard.up(key).catch(() => {});
+          }
+        }
+        const straight = straightSamples[straightSamples.length - 1] ?? baseline;
+
+        vpWheelRotationEvidence = evaluateWheelRotationSamples({
+          viewportId: vp.id,
+          baseline,
+          straight,
+          straightSamples,
+          steer,
+        });
+        assertions.push({
+          id: "vehicle_wheel_rotation",
+          viewportId: vp.id,
+          name: "4 visible wheel pivots spin proportionally with travel, front wheels steer, and calipers stay stationary",
+          mandatory: true,
+          passed: vpWheelRotationEvidence.passed,
+          message: vpWheelRotationEvidence.passed
+            ? `displacement=${vpWheelRotationEvidence.straightDisplacementMeters}m, spin=${JSON.stringify(vpWheelRotationEvidence.spinAngleDeltasRad)}, frontSteer=${vpWheelRotationEvidence.frontSteerDeflectionRad}rad`
+            : vpWheelRotationEvidence.failureReason ?? "4-wheel rotation check failed",
+        });
+      } catch (err) {
+        if (params.signal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        vpWheelRotationEvidence = {
+          viewportId: vp.id,
+          wheelCount: 0,
+          detectedRoles: [],
+          usedFallbackOrAccentOnly: false,
+          straightDisplacementMeters: 0,
+          passed: false,
+          failureReason: msg.slice(0, 400),
+        };
+        assertions.push({
+          id: "vehicle_wheel_rotation",
+          viewportId: vp.id,
+          name: "4 visible wheel pivots spin proportionally with travel, front wheels steer, and calipers stay stationary",
+          mandatory: true,
+          passed: false,
+          message: msg,
+        });
+      } finally {
+        await wheelCtx.close().catch(() => {});
+      }
+    }
+
     return {
       env,
       ...(quality ? { quality } : {}),
       assertions,
+      ...(vpTerminalEvidence.length ? { terminalEvidence: vpTerminalEvidence } : {}),
+      ...(vpWheelRotationEvidence ? { wheelRotationEvidence: vpWheelRotationEvidence } : {}),
       frames,
       consoleErrors,
       waivedConsoleErrors,

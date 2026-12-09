@@ -38,6 +38,14 @@ import {
   readVerifiedBuildSource,
   type BuildSourceEntry,
 } from "@pressmake/protocol/node";
+import {
+  CANDIDATE_TYPECHECK_RULE_VERSION,
+  CANDIDATE_TYPESCRIPT_VERSION,
+  candidateModulePaths,
+  CandidateTypecheckError,
+  getTypecheckToolchainFingerprint,
+  typecheckThreeCandidate,
+} from "./candidate-typecheck.js";
 
 const RAW_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PKG_ROOT =
@@ -388,7 +396,7 @@ function createConstrainedResolverPlugin(
 export class Three3DEngineAdapter implements EngineAdapter {
   readonly id = "three-3d" as const;
   readonly displayName = "Three.js 3D";
-  readonly compilerVersion = `esbuild@${esbuild.version}`;
+  readonly compilerVersion = `esbuild@${esbuild.version}+ts@${CANDIDATE_TYPESCRIPT_VERSION}+${CANDIDATE_TYPECHECK_RULE_VERSION}`;
   readonly runtimePackVersion = "three-3d@0.1.0+three-runtime@0.1.0+game-sdk@0.1.0";
   private readonly templatesRoot: string;
   private readonly skillsRoot: string;
@@ -398,7 +406,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
   constructor(options?: Three3DEngineOptions) {
     this.templatesRoot = options?.templatesDir ?? DEFAULT_TEMPLATES_DIR;
     this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
-    this.engineNodeModules = options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES;
+    this.engineNodeModules = path.resolve(options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES);
     this.resolveBaseDir = path.dirname(this.engineNodeModules);
   }
 
@@ -410,6 +418,9 @@ export class Three3DEngineAdapter implements EngineAdapter {
     const gameSdkRoot = path.join(this.engineNodeModules, "@pressmake/game-sdk");
     const threeRuntimeRoot = path.join(this.engineNodeModules, "@pressmake/three-runtime");
     const hasJsm = await stat(threeJsm).then((st) => st.isDirectory(), () => false);
+    const canonicalThree = await realpath(threeRoot);
+    const canonicalSdkRoot = await realpath(gameSdkRoot).catch(() => null);
+    const canonicalRuntimeRoot = await realpath(threeRuntimeRoot).catch(() => null);
     const entries = await Promise.all([
       cachedFileSha256(fileURLToPath(import.meta.url)),
       cachedFileSha256(threePkg),
@@ -419,6 +430,15 @@ export class Three3DEngineAdapter implements EngineAdapter {
       cachedWorkspaceTreeSha256(path.join(gameSdkRoot, "dist")),
       cachedFileSha256(path.join(threeRuntimeRoot, "package.json")),
       cachedWorkspaceTreeSha256(path.join(threeRuntimeRoot, "dist")),
+      getTypecheckToolchainFingerprint({
+        engineNodeModules: this.engineNodeModules,
+        defaultEngineNodeModules: DEFAULT_ENGINE_NODE_MODULES,
+        canonicalThreeRoot: canonicalThree,
+        canonicalRuntimeRoot,
+        canonicalSdkRoot,
+        allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
+        allowedSdkImports: GAME_SDK_IMPORTS,
+      }).then((tc) => `${tc.tsVersion}:${tc.fingerprint}`),
     ]);
     return sha256Hex(JSON.stringify(entries));
   }
@@ -581,6 +601,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
           format: "esm",
           platform: "browser",
           target: ["es2022"],
+          tsconfigRaw: {},
           nodePaths: [this.engineNodeModules],
           plugins: [
             createConstrainedResolverPlugin(
@@ -595,26 +616,47 @@ export class Three3DEngineAdapter implements EngineAdapter {
         },
         limits,
       );
+      const tc = await typecheckThreeCandidate({
+        canonicalSourceRoot: canonicalRoot,
+        engineNodeModules: this.engineNodeModules,
+        defaultEngineNodeModules: DEFAULT_ENGINE_NODE_MODULES,
+        canonicalThreeRoot: canonicalThree,
+        canonicalRuntimeRoot,
+        canonicalSdkRoot,
+        allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
+        allowedSdkImports: GAME_SDK_IMPORTS,
+        limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
+      });
+      if (!tc.ok) {
+        issues.push(...tc.issues);
+      }
     } catch (err) {
-      const esbErr = err as {
-        errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
-      };
-      if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
-        for (const e of esbErr.errors) {
+      if (limits.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      if (err instanceof CandidateTypecheckError) {
+        issues.push(...err.issues);
+      } else {
+        const esbErr = err as {
+          errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
+        };
+        if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
+          for (const e of esbErr.errors) {
+            issues.push({
+              severity: "error",
+              code: "BUNDLE_ERROR",
+              message: e.text,
+              ...(e.location?.file ? { file: e.location.file } : {}),
+              ...(e.location?.line ? { line: e.location.line } : {}),
+            });
+          }
+        } else {
           issues.push({
             severity: "error",
             code: "BUNDLE_ERROR",
-            message: e.text,
-            ...(e.location?.file ? { file: e.location.file } : {}),
-            ...(e.location?.line ? { line: e.location.line } : {}),
+            message: err instanceof Error ? err.message : String(err),
           });
         }
-      } else {
-        issues.push({
-          severity: "error",
-          code: "BUNDLE_ERROR",
-          message: err instanceof Error ? err.message : String(err),
-        });
       }
     }
 
@@ -668,11 +710,13 @@ export class Three3DEngineAdapter implements EngineAdapter {
         entryPoints: [path.join(canonicalStaging, "src/main.ts")],
         outfile: path.join(assetsOut, "main.js"),
         bundle: true,
+        write: false,
         minify: true,
         metafile: true,
         format: "esm",
         platform: "browser",
         target: ["es2022"],
+        tsconfigRaw: {},
         nodePaths: [this.engineNodeModules],
         plugins: [
           createConstrainedResolverPlugin(
@@ -713,6 +757,31 @@ export class Three3DEngineAdapter implements EngineAdapter {
       );
     }
 
+    const typecheckResult = await typecheckThreeCandidate({
+      canonicalSourceRoot: canonicalStaging,
+      engineNodeModules: this.engineNodeModules,
+      defaultEngineNodeModules: DEFAULT_ENGINE_NODE_MODULES,
+      canonicalThreeRoot: canonicalThree,
+      canonicalRuntimeRoot,
+      canonicalSdkRoot,
+      allowedRuntimeImports: THREE_RUNTIME_IMPORTS,
+      allowedSdkImports: GAME_SDK_IMPORTS,
+      immutableSourceFiles,
+      limits: { ...limits, timeoutMs: Math.max(0, limits.timeoutMs - (Date.now() - start)) },
+    });
+    if (!typecheckResult.ok) {
+      throw new CandidateTypecheckError(typecheckResult.issues);
+    }
+
+    const mainOutputFile = result.outputFiles?.find(
+      (f) => path.resolve(f.path) === path.resolve(assetsOut, "main.js"),
+    ) ?? result.outputFiles?.[0];
+    if (!mainOutputFile) {
+      throw new Error("esbuild did not produce assets/main.js output");
+    }
+    const mainBundleBytes = Buffer.from(mainOutputFile.contents);
+    const mainBundleDigest = sha256Hex(mainBundleBytes);
+
     for (const w of result.warnings) {
       warnings.push(w.text);
     }
@@ -731,10 +800,11 @@ export class Three3DEngineAdapter implements EngineAdapter {
       indexDigest = sha256Hex(indexBytes);
     }
     const generated = [
+      { relative: "assets/main.js", data: mainBundleBytes, digest: mainBundleDigest },
       { relative: "index.html", data: indexBytes, digest: indexDigest },
       { relative: "assets/style.css", data: styleBytes, digest: styleCss.sha256Hex },
     ];
-    await runBoundedParallel(generated, 2, async ({ relative, data, digest }) => {
+    await runBoundedParallel(generated, 3, async ({ relative, data, digest }) => {
       writtenOutputs.set(relative, await writeFileExclusiveTracked(path.join(canonicalOutDir, relative), data, digest));
     }, limits.signal);
 
@@ -789,26 +859,30 @@ export class Three3DEngineAdapter implements EngineAdapter {
         runtimePackVersion: this.runtimePackVersion,
       };
     } catch (err) {
-      if (limits.signal?.aborted) throw err;
-      const esbErr = err as {
-        errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
-      };
-      if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
-        for (const e of esbErr.errors) {
+      if (limits.signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+      if (err instanceof CandidateTypecheckError) {
+        issues.push(...err.issues);
+      } else {
+        const esbErr = err as {
+          errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
+        };
+        if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
+          for (const e of esbErr.errors) {
+            issues.push({
+              severity: "error",
+              code: "BUNDLE_ERROR",
+              message: e.text,
+              ...(e.location?.file ? { file: e.location.file } : {}),
+              ...(e.location?.line ? { line: e.location.line } : {}),
+            });
+          }
+        } else {
           issues.push({
             severity: "error",
             code: "BUNDLE_ERROR",
-            message: e.text,
-            ...(e.location?.file ? { file: e.location.file } : {}),
-            ...(e.location?.line ? { line: e.location.line } : {}),
+            message: err instanceof Error ? err.message : String(err),
           });
         }
-      } else {
-        issues.push({
-          severity: "error",
-          code: "BUNDLE_ERROR",
-          message: err instanceof Error ? err.message : String(err),
-        });
       }
       return {
         validation: { ok: false, issues, durationMs: Date.now() - start },
@@ -873,20 +947,7 @@ function resolveImmutableRelativePath(
     throw new Error(`Import path escapes immutable source snapshot root: ${candidate}`);
   }
   const baseRel = path.relative(canonicalRoot, resolved).split(path.sep).join("/");
-  const candidates: string[] = [baseRel];
-  if (baseRel.endsWith(".js")) {
-    candidates.unshift(`${baseRel.slice(0, -3)}.ts`);
-    candidates.push(`${baseRel.slice(0, -3)}.tsx`);
-  } else if (!path.extname(baseRel)) {
-    candidates.push(
-      `${baseRel}.ts`,
-      `${baseRel}.js`,
-      `${baseRel}.json`,
-      `${baseRel}/index.ts`,
-      `${baseRel}/index.js`,
-    );
-  }
-  for (const rel of candidates) {
+  for (const rel of candidateModulePaths(baseRel)) {
     if (immutableSourceFiles.has(rel)) {
       return rel;
     }
@@ -926,20 +987,7 @@ async function resolveExistingModulePath(
   canonicalRoot: string,
   forbidSymlinks: boolean,
 ): Promise<string> {
-  const candidates: string[] = [baseCandidate];
-  if (baseCandidate.endsWith(".js")) {
-    candidates.unshift(`${baseCandidate.slice(0, -3)}.ts`);
-    candidates.push(`${baseCandidate.slice(0, -3)}.tsx`);
-  } else if (!path.extname(baseCandidate)) {
-    candidates.push(
-      `${baseCandidate}.ts`,
-      `${baseCandidate}.js`,
-      `${baseCandidate}.json`,
-      path.join(baseCandidate, "index.ts"),
-      path.join(baseCandidate, "index.js"),
-    );
-  }
-  for (const c of candidates) {
+  for (const c of candidateModulePaths(baseCandidate)) {
     try {
       const st = await stat(c);
       if (!st.isFile()) continue;

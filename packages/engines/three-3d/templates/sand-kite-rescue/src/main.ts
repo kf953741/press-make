@@ -162,10 +162,33 @@ function applyConfigPatch(patch: Record<string, unknown>): SandKiteTuning {
     const val = patch[spec.key];
     if (spec.type === "boolean") {
       if (typeof val === "boolean") nextPatch.reducedMotion = val;
-    } else if (typeof val === "number" && Number.isFinite(val)) {
+    } else if (
+      spec.type === "number" &&
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      "min" in spec &&
+      typeof spec.min === "number" &&
+      typeof spec.max === "number" &&
+      typeof spec.step === "number" &&
+      spec.step > 0
+    ) {
       const clamped = Math.max(spec.min, Math.min(spec.max, val));
       const snapped = Number((spec.min + Math.round((clamped - spec.min) / spec.step) * spec.step).toFixed(4));
-      (nextPatch as Record<string, number>)[spec.key] = Math.max(spec.min, Math.min(spec.max, snapped));
+      const bounded = Math.max(spec.min, Math.min(spec.max, snapped));
+      switch (spec.key) {
+        case "carveSpeed":
+          nextPatch.carveSpeed = bounded;
+          break;
+        case "turnGrip":
+          nextPatch.turnGrip = bounded;
+          break;
+        case "kiteLift":
+          nextPatch.kiteLift = bounded;
+          break;
+        case "vfxIntensity":
+          nextPatch.vfxIntensity = bounded;
+          break;
+      }
     }
   }
   const tuning = sim.applyTuningPatch(nextPatch);

@@ -70,6 +70,7 @@ export interface RawAuditElementSummary {
   readonly label: string;
   readonly rectCss: CssRectTuple;
   readonly isTouch: boolean;
+  readonly isVirtualTouchControl?: boolean;
   readonly isControl: boolean;
   readonly explicitControl: boolean;
   readonly explicitHud: boolean;
@@ -238,6 +239,10 @@ export interface UiLayoutAuditPolicyOptions {
   readonly localizedInteractionVerified?: boolean;
   readonly expectsCanvasMotion?: boolean;
   readonly strictMobileTouchTarget44?: boolean;
+  /** Authoritative Playwright viewport touch capability (`ViewportPreset.hasTouch`). Distinguishes narrow mouse windows from wide hybrid touchscreens. */
+  readonly hasTouch?: boolean;
+  /** Enforce zero visible virtual touch buttons/joysticks on non-touch desktop viewports (enabled for Three.js delivery profiles). */
+  readonly enforceDesktopNoTouchControls?: boolean;
   /** Enforces hard mobile ergonomics caps (portrait <=2 buttons, fighting <=1, landscape <=3, ban dual portrait pads, <=15% chrome, >=8px gaps, 65-90% thumb reach). */
   readonly enforceMobileErgonomics?: boolean;
   /** Optional mobile control profile for paradigm-aware ergonomics validation. */
@@ -284,6 +289,7 @@ const ISSUE_CODE_PRIORITY: Readonly<Record<UiAuditIssueCode, number>> = {
   CANVAS_BLACK_OR_FROZEN: 100,
   CANVAS_OVEREXPOSED: 95,
   TOUCH_CONTROL_OCCLUDED: 90,
+  DESKTOP_TOUCH_CONTROLS_LEAKED: 88,
   CONTROL_OVERLAP_BLOCKED: 85,
   HUD_OFFSCREEN_CLIPPED: 80,
   SAFE_AREA_VIOLATION: 75,
@@ -300,6 +306,7 @@ const UI_LAYOUT_HINTS: Readonly<Record<UiAuditIssueCode, string>> = {
   CANVAS_BLACK_OR_FROZEN: "Check camera, lighting and the gameplay render loop. Verify that the canvas draws the changed game state.",
   CANVAS_OVEREXPOSED: "Check tone mapping and exposure, and verify that hit flashes reset after the effect.",
   TOUCH_CONTROL_OCCLUDED: "Move the obstacle away from the touch target and keep the action reachable inside the safe area.",
+  DESKTOP_TOUCH_CONTROLS_LEAKED: "Hide virtual touch controls on non-touch desktop viewports by gating them on real touch capability (navigator.maxTouchPoints > 0 or coarse pointer), not viewport width <= 768px.",
   CONTROL_OVERLAP_BLOCKED: "Give the control a clear hit target by adjusting the position or stacking order of the obstacle.",
   HUD_OFFSCREEN_CLIPPED: "Bring the required UI fully inside the visible viewport and safe area while keeping the control available.",
   SAFE_AREA_VIOLATION: "Apply the appropriate safe-area inset padding and keep the whole element within the safe rectangle.",
@@ -1213,13 +1220,59 @@ export function evaluateUiLayoutAudit(
   });
   findings.push(...canvasEval.issues);
 
-  // Mobile Ergonomics Policy Evaluation (portrait & landscape mobile)
+  // Mobile Ergonomics Policy Evaluation (portrait & landscape mobile) & Desktop Virtual Touch Leak Gate
   const rawControls = parsedRaw?.controls ?? [];
   const gameplayTouchControls = rawControls.filter((c) => c.isTouch && !isShellChromeControlSummary(c));
   const declaredGestureRegions = (parsedRaw?.declaredGestureRegions ?? []).filter((g) => g.visible !== false &&
     Boolean(g.actionIds?.length) && g.rectCss[2] >= 44 && g.rectCss[3] >= 44 &&
     (!options.mobileControlProfile || g.paradigm === options.mobileControlProfile.paradigm ||
       (viewport === "mobile-landscape" && options.mobileControlProfile.paradigm === "one-thumb-gesture" && g.paradigm === "split-gesture-fighter")));
+
+  const effectiveHasTouch = options.hasTouch !== undefined ? options.hasTouch : isMobileVp;
+  if (options.enforceDesktopNoTouchControls && !effectiveHasTouch && parsedRaw?.probeDetected) {
+    const VIRTUAL_TOUCH_FALLBACK_RE =
+      /(?:^|[.#_-])(?:pm-orig-touch|touch-btn|touch_btn|touch-controls|touch-pad|touchbar|dpad|joystick|virtual-pad|mobile-btn|mobile-ctrl|mobile-pad|touch-(?:left|right|up|down|boost|gas|brake|jump|fire|forward|reverse|action|drift|dash))/i;
+    const leakedDomOrCanvasControls = rawControls.filter((c) => {
+      if (isShellChromeControlSummary(c)) return false;
+      if (c.isVirtualTouchControl === true) return true;
+      if (c.isVirtualTouchControl === false) return false;
+      return c.isTouch && VIRTUAL_TOUCH_FALLBACK_RE.test(`${c.target} ${c.label}`);
+    });
+    const leakedGestureRegions = (parsedRaw.declaredGestureRegions ?? []).filter((g) => g.visible !== false);
+    const seenLeakTargets = new Set<string>();
+    for (const leaked of leakedDomOrCanvasControls) {
+      const target = sanitizeDomToken(leaked.target || leaked.label, "touch-control");
+      if (seenLeakTargets.has(target)) continue;
+      seenLeakTargets.add(target);
+      findings.push({
+        ...baseIssueFields,
+        code: "DESKTOP_TOUCH_CONTROLS_LEAKED",
+        severity: "blocking",
+        confidence: "confirmed",
+        target,
+        rectCss: leaked.rectCss,
+        hint: sanitizeDiagnosticText(
+          `Virtual touch control "${target}" is visible on non-touch desktop (${clientWidth}x${clientHeight}); hide mobile touch controls unless navigator.maxTouchPoints > 0 or coarse pointer is active.`,
+        ),
+      });
+    }
+    for (const region of leakedGestureRegions) {
+      const target = sanitizeDomToken(region.id, "gesture-zone");
+      if (seenLeakTargets.has(target)) continue;
+      seenLeakTargets.add(target);
+      findings.push({
+        ...baseIssueFields,
+        code: "DESKTOP_TOUCH_CONTROLS_LEAKED",
+        severity: "blocking",
+        confidence: "confirmed",
+        target,
+        rectCss: region.rectCss,
+        hint: sanitizeDiagnosticText(
+          `Virtual touch/gesture zone "${target}" is visible on non-touch desktop (${clientWidth}x${clientHeight}); mount touch zones only when real touch capability is present.`,
+        ),
+      });
+    }
+  }
 
   if (isMobileVp && parsedRaw?.probeDetected) {
     const isPortrait = viewport === "mobile";
@@ -1388,7 +1441,8 @@ export function evaluateUiLayoutAudit(
       f.code === "MOBILE_BUTTON_CAP_EXCEEDED" ||
       f.code === "MOBILE_CHROME_BUDGET_EXCEEDED" ||
       f.code === "TOUCH_TARGET_SPACING_TOO_TIGHT" ||
-      f.code === "TOUCH_REACH_ZONE_VIOLATION",
+      f.code === "TOUCH_REACH_ZONE_VIOLATION" ||
+      f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED",
   );
   const safeAreaFailed = blockingFindings.some((f) => f.code === "SAFE_AREA_VIOLATION");
 
@@ -1417,12 +1471,14 @@ export function evaluateUiLayoutAudit(
       : occlusionFailed
         ? "failed"
         : domVerified && (hasHitSample || hasDeclaredGestureControl) ? "passed" : "unverified",
-    touchErgonomics: !hasDomProbe || !isMobileVp
+    touchErgonomics: !hasDomProbe
       ? "unverified"
       : touchFailed
         ? "failed"
-        : touchErgonomicsPassed
-          ? "passed" : "unverified",
+        : !isMobileVp
+          ? "unverified"
+          : touchErgonomicsPassed
+            ? "passed" : "unverified",
     safeArea: !hasDomProbe
       ? "unverified"
       : safeAreaFailed
@@ -1489,6 +1545,7 @@ export function evaluateUiLayoutAudit(
       f.code === "CANVAS_BLACK_OR_FROZEN" ||
       f.code === "CANVAS_OVEREXPOSED" ||
       f.code === "HUD_OFFSCREEN_CLIPPED" ||
+      f.code === "DESKTOP_TOUCH_CONTROLS_LEAKED" ||
       legacyIssues.length === 0
     ) {
       if (!legacyIssues.includes(tagged)) legacyIssues.push(tagged);
@@ -1693,6 +1750,7 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
         label: sanitizeDomToken(x.label ?? x.target, "element"),
         rectCss: normalizeRectTuple(x.rectCss),
         isTouch: Boolean(x.isTouch),
+        ...(typeof x.isVirtualTouchControl === "boolean" ? { isVirtualTouchControl: x.isVirtualTouchControl } : {}),
         isControl: Boolean(x.isControl),
         explicitControl: Boolean(x.explicitControl),
         explicitHud: Boolean(x.explicitHud),
@@ -2270,6 +2328,8 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       return labelOf(el);
     };
 
+    const SHELL_CHROME_CONTROL_RE_INLINE =
+      /^(?:btn-)?(?:hud-)?(?:start|restart|replay|pause|resume|mute|audio|sound|settings|menu|close|back|replay-hint)(?:-btn)?$/i;
     const isShellChromeControl = (el) => {
       const id = String(el.id || "").toLowerCase();
       const ctrl = String(getAttr(el, "data-pm-control") || "").toLowerCase();
@@ -2278,6 +2338,45 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       if (/^(?:btn-)?(?:hud-)?(?:start|restart|replay|pause|resume|mute|replay-hint)(?:-btn)?$/.test(id)) return true;
       if (/^(?:hud-)?(?:start|restart|replay|pause|resume|mute|replay-hint)(?:-btn)?$/.test(ctrl)) return true;
       if (cls.includes("hud-icon-btn")) return true;
+      return false;
+    };
+
+    const isVirtualTouchControl = (el, st) => {
+      if (isShellChromeControl(el)) return false;
+      const tag = String(el.tagName || "").toUpperCase();
+      const role = String(getAttr(el, "role") || "").toLowerCase();
+      const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button" ||
+        hasAttr(el, "data-touch") || hasAttr(el, "data-pm-touch") || hasAttr(el, "data-pm-gesture-zone") ||
+        hasAttr(el, "data-pm-gesture-surface") || hasAttr(el, "data-pm-action");
+      if (!interactive) return false;
+      const id = String(el.id || "").toLowerCase();
+      const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
+      if (typeof el.closest === "function" && el.closest(
+        ".pm-orig-touchbar, [data-pm-touchbar], .touch-controls, #touch-controls, .touch-pad, #touch-pad, .dpad, .touch-dpad, .mobile-controls, [data-mobile-controls], .virtual-pad, .virtual-controls, .joystick, [data-pm-touch], [data-touch]"
+      )) {
+        return true;
+      }
+      if (
+        hasAttr(el, "data-touch") ||
+        hasAttr(el, "data-pm-touch") ||
+        hasAttr(el, "data-pm-gesture-zone") ||
+        hasAttr(el, "data-pm-gesture-surface") ||
+        hasAttr(el, "data-dir") ||
+        hasAttr(el, "data-direction")
+      ) {
+        return true;
+      }
+      if (/^(?:touch-|dpad-|joystick-|vpad-|mobile-btn-|mobile-ctrl-)/i.test(id)) return true;
+      if (/\b(?:pm-orig-touch-btn|touch-btn|touch_btn|dpad|touch-dpad|joystick|virtual-pad|mobile-btn|mobile-ctrl|mobile-pad)\b/.test(cls)) {
+        return true;
+      }
+      // Preserve ordinary desktop clickable action buttons inside #control-bar.control-bar (e.g. clockwork/harbor pilots).
+      const isDesktopActionBarBtn = cls.includes("action-btn") &&
+        typeof el.closest === "function" && Boolean(el.closest("#control-bar, .control-bar"));
+      if (isDesktopActionBarBtn) return false;
+      if (hasAttr(el, "data-pm-action") && (String(getAttr(el, "data-pm-kind") || "").toLowerCase() === "hold" || (st && st.touchAction === "none"))) {
+        return true;
+      }
       return false;
     };
 
@@ -2371,6 +2470,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       if (isDecorative(el)) continue;
       const active = !el.disabled && getAttr(el, "aria-disabled") !== "true" && !pointerEventsNone;
       const shellChrome = isShellChromeControl(el);
+      const virtualTouch = active && isVirtualTouchControl(el, st);
       const touch = active && isTouchControl(el, st);
       const isButtonLike = tag === "BUTTON" || (tag === "A" && hasAttr(el, "href")) ||
         ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || String(getAttr(el, "role") || "").toLowerCase() === "button";
@@ -2406,9 +2506,9 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
             explicitControl,
           });
         }
-        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: true, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
+        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: true, isVirtualTouchControl: virtualTouch, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
       } else if (isControl) {
-        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
+        controlRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isVirtualTouchControl: virtualTouch, isControl: true, explicitControl, explicitHud, isShellChrome: shellChrome });
       }
 
       const hasDirectText = hasOwnText(el);
@@ -2528,7 +2628,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
             });
             continue;
           }
-          const isTouch = item.kind === "touch" || item.isTouch === true;
+          const isTouch = item.kind === "touch" || item.kind === "touch-control" || item.isTouch === true || item.touchControl === true;
           const isControl = isTouch || item.kind === "control" || Boolean(item.actionId);
           if (isControl && controlRects.some((control) => control.el && control.target === target &&
             control.rectCss.every((value, index) => Math.abs(value - rectCss[index]) <= 1))) continue;
@@ -2563,6 +2663,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
             target,
             group: sanitizeId(item.group || ""),
             isTouch,
+            isVirtualTouchControl: isTouch && !SHELL_CHROME_CONTROL_RE_INLINE.test(target),
             isControl,
             explicitControl: isControl,
             explicitHud: !isControl,
@@ -2774,6 +2875,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       label: entry.label,
       rectCss: entry.rectCss,
       isTouch: entry.isTouch,
+      ...(typeof entry.isVirtualTouchControl === "boolean" ? { isVirtualTouchControl: entry.isVirtualTouchControl } : {}),
       isControl: entry.isControl,
       explicitControl: entry.explicitControl,
       explicitHud: entry.explicitHud,
@@ -2808,7 +2910,7 @@ const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
       overlappingControls: overlappingControls.slice(0, 32),
       offscreenElements: offscreenElements.slice(0, 32),
       safeAreaViolations: safeAreaViolations.slice(0, 32),
-      controls: controlRects.slice(0, 48).map(toSummary),
+      controls: [...controlRects.filter((control) => control.isVirtualTouchControl), ...controlRects.filter((control) => !control.isVirtualTouchControl)].slice(0, 48).map(toSummary),
       hudElements: hudRects.slice(0, 48).map(toSummary),
       ...(declaredGestureRegions.length > 0 ? { declaredGestureRegions: declaredGestureRegions.slice(0, 16) } : {}),
       issues,

@@ -75,6 +75,8 @@ export const SceneAuditViewportReportSchema = z
     unlitOpaqueWorldMeshRatio: z.number().finite().min(0).max(1),
     unlitOpaqueWorldTriangleRatio: z.number().finite().min(0).max(1),
     repeatedPrimitiveDressingInstances: z.number().int().min(0),
+    /** Verified lit, textured, thin/elongated, cleanly batched track/arena structure instances separated from primitive spam. */
+    verifiedTrackStructureInstances: z.number().int().min(0).optional(),
     texturedWorldSurfaceCount: z.number().int().min(0),
     heroViewportWidthRatio: z.number().finite().min(0).max(1).optional(),
     focalGeometry: z.enum(["detailed", "plain-box", "missing"]).optional(),
@@ -434,6 +436,9 @@ export function normalizeSceneAuditViewportReport(
     unlitOpaqueWorldMeshRatio: audit.unlitOpaqueWorldMeshRatio,
     unlitOpaqueWorldTriangleRatio: audit.unlitOpaqueWorldTriangleRatio,
     repeatedPrimitiveDressingInstances: audit.repeatedPrimitiveDressingInstances,
+    ...(audit.verifiedTrackStructureInstances !== undefined
+      ? { verifiedTrackStructureInstances: audit.verifiedTrackStructureInstances }
+      : {}),
     texturedWorldSurfaceCount: audit.texturedWorldSurfaceCount,
     ...(audit.focalGeometry !== undefined ? { focalGeometry: audit.focalGeometry } : {}),
     ...(audit.foregroundBoxScreenCoverage !== undefined ? { foregroundBoxScreenCoverage: audit.foregroundBoxScreenCoverage } : {}),

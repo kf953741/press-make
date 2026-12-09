@@ -16,7 +16,9 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
   type RuntimeEnvironmentInfo,
+  type TerminalOutcomeRunEvidence,
   type VisualAssessment,
+  type WheelRotationEvidence,
 } from "@pressmake/protocol";
 
 import {
@@ -1062,6 +1064,8 @@ export function finalizeGatedEvidence(params: {
   visualAssessment?: VisualAssessment;
   uiCraft?: import("@pressmake/protocol").UiCraftReport;
   gestureProbeEvidence?: readonly import("@pressmake/protocol").MobileGestureProbeEvidence[];
+  terminalEvidence?: readonly TerminalOutcomeRunEvidence[];
+  wheelRotationEvidence?: readonly WheelRotationEvidence[];
 }): PlaytestEvidence {
   const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
@@ -1186,6 +1190,9 @@ export function finalizeGatedEvidence(params: {
     ...(effectiveUiCraft ? { uiCraft: effectiveUiCraft } : {}),
     ...(params.profile.mobileControlProfile ? { mobileControlProfile: params.profile.mobileControlProfile } : {}),
     ...(gestureProbeEvidence.length ? { gestureProbeEvidence: [...gestureProbeEvidence].slice(0, 24) } : {}),
+    ...(params.profile.terminalPlaytest ? { terminalPlaytest: params.profile.terminalPlaytest } : {}),
+    ...(params.terminalEvidence?.length ? { terminalEvidence: [...params.terminalEvidence].slice(0, 12) } : {}),
+    ...(params.wheelRotationEvidence?.length ? { wheelRotationEvidence: [...params.wheelRotationEvidence].slice(0, 6) } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,
