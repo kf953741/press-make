@@ -15,6 +15,7 @@ import {
   DEFAULT_ELEVENLABS_TTS_MODEL,
   DEFAULT_ELEVENLABS_VOICE_ID,
   ElevenLabsPreExecutionError,
+  MAX_ELEVENLABS_ERROR_BODY_BYTES,
   ProviderDnsError,
   classifyAudioProviderError,
   estimateAudioBudgetSummary,
@@ -27,6 +28,7 @@ import {
   getSpeechVoicesForProtocol,
   isMp3Buffer,
   isWavBuffer,
+  parseElevenLabsErrorResponse,
   resolveMediaCapabilitiesStatus,
 } from "./index.js";
 
@@ -636,3 +638,395 @@ it.each(["reset", "mid-response", "abort", "timeout"])(
     }
   },
 );
+
+describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation", () => {
+  it.each([
+    {
+      label: "current detail.type/code subscription_required",
+      status: 402,
+      body: { detail: { type: "payment_required", code: "subscription_required", message: "Upgrade plan for user@corp.test /Users/alice/key.txt" } },
+      expectedCode: "subscription_required",
+      expectedCategory: "auth_or_plan",
+      expectedReason: "auth_failed",
+    },
+    {
+      label: "current detail.code feature_not_available",
+      status: 402,
+      body: { detail: { type: "payment_required", code: "feature_not_available", message: "Music API disabled for account_id=acct_9912" } },
+      expectedCode: "feature_not_available",
+      expectedCategory: "auth_or_plan",
+      expectedReason: "capability_unsupported",
+    },
+    {
+      label: "current detail.code model_access_denied",
+      status: 402,
+      body: { detail: { type: "payment_required", code: "model_access_denied", message: "music_v2_5 unavailable for org_id=org_77" } },
+      expectedCode: "model_access_denied",
+      expectedCategory: "model_unavailable",
+      expectedReason: "model_invalid",
+    },
+    {
+      label: "legacy detail.status insufficient_credits",
+      status: 402,
+      body: { detail: { status: "insufficient_credits", message: "Balance 0 for alice@example.com with xi-secret-canary-402" } },
+      expectedCode: "insufficient_credits",
+      expectedCategory: "credits_or_quota",
+      expectedReason: "quota_or_rate_limited",
+    },
+    {
+      label: "legacy detail.status quota_exceeded",
+      status: 402,
+      body: { detail: { status: "quota_exceeded", message: "Monthly quota exceeded at C:\\Users\\dev\\secret.env" } },
+      expectedCode: "quota_exceeded",
+      expectedCategory: "credits_or_quota",
+      expectedReason: "quota_or_rate_limited",
+    },
+    {
+      label: "429 rate_limit_exceeded with Retry-After",
+      status: 429,
+      headers: { "retry-after": "2", "request-id": "req_el_429_ok" },
+      body: { detail: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Too fast for xi-secret-canary-402" } },
+      expectedCode: "rate_limit_exceeded",
+      expectedCategory: "rate_or_concurrency",
+      expectedReason: "quota_or_rate_limited",
+      expectedRetryAfterMs: 2000,
+      expectedRequestId: "req_el_429_ok",
+    },
+    {
+      label: "429 concurrent_limit_exceeded",
+      status: 429,
+      headers: { "x-request-id": "req-el-conc-09" },
+      body: { detail: { status: "concurrent_limit_exceeded", message: "Too many parallel jobs" } },
+      expectedCode: "concurrent_limit_exceeded",
+      expectedCategory: "rate_or_concurrency",
+      expectedReason: "quota_or_rate_limited",
+      expectedRequestId: "req-el-conc-09",
+    },
+  ])("parses $label cleanly without leaking secrets, accounts, or paths", async ({
+    status,
+    headers,
+    body,
+    expectedCode,
+    expectedCategory,
+    expectedReason,
+    expectedRetryAfterMs,
+    expectedRequestId,
+  }) => {
+    const secret = "xi-secret-canary-402";
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json", ...(headers ?? {}) },
+      }),
+    );
+
+    await expect(
+      generateMusicWithElevenLabs({ apiKey: secret, prompt: "f1 qualifying tension loop", fetchImpl }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.reasonCode).toBe(expectedReason);
+      expect(classified.httpStatus).toBe(status);
+      expect(classified.confirmedNotExecuted).toBe(true);
+      expect(classified.providerErrorCode).toBe(expectedCode);
+      expect(classified.providerErrorCategory).toBe(expectedCategory);
+      if (expectedRetryAfterMs !== undefined) {
+        expect(classified.retryAfterMs).toBe(expectedRetryAfterMs);
+      }
+      if (expectedRequestId !== undefined) {
+        expect(classified.providerRequestId).toBe(expectedRequestId);
+      }
+      const msg = (err as Error).message;
+      expect(msg).toContain(expectedCode);
+      expect(msg).toContain(`HTTP ${status}`);
+      expect(msg).not.toMatch(/xi-secret-canary-402|user@corp\.test|alice@example\.com|acct_9912|org_77|\/Users\/alice|C:\\Users/i);
+      return true;
+    });
+  });
+
+  it("never fabricates account status on unknown 402 (HTML, malformed JSON, empty, or unknown code) and drops poisoned request IDs", async () => {
+    const secret = "xi-secret-unknown-402";
+    const cases = [
+      { body: "<html><body>402 Payment Required for admin@corp.test</body></html>", contentType: "text/html" },
+      { body: "{malformed json detail: xi-secret-unknown-402", contentType: "application/json" },
+      { body: "", contentType: "application/json" },
+      { body: JSON.stringify({ detail: { code: "unknown_future_billing_code", message: `secret ${secret}` } }), contentType: "application/json" },
+    ];
+
+    for (const c of cases) {
+      const fetchImpl = vi.fn<typeof fetch>(async () =>
+        new Response(c.body, {
+          status: 402,
+          headers: {
+            "content-type": c.contentType,
+            "request-id": `sk_poisoned_${secret}`,
+          },
+        }),
+      );
+      await expect(
+        generateMusicWithElevenLabs({ apiKey: secret, prompt: "ambient race loop", fetchImpl }),
+      ).rejects.toSatisfy((err: unknown) => {
+        expect(err).toBeInstanceOf(ElevenLabsPreExecutionError);
+        const classified = classifyAudioProviderError(err, [secret]);
+        expect(classified.httpStatus).toBe(402);
+        expect(classified.providerErrorCode).toBeUndefined();
+        expect(classified.providerErrorCategory).toBe("payment_unknown");
+        expect(classified.providerRequestId).toBeUndefined();
+        expect(classified.confirmedNotExecuted).toBe(true);
+        const msg = (err as Error).message;
+        expect(msg).toContain("HTTP 402");
+        expect(msg).not.toMatch(/insufficient_credits|subscription_required|model_access_denied|admin@corp\.test|xi-secret-unknown-402|<html>/i);
+        return true;
+      });
+    }
+  });
+
+  it("caps error stream reads at 8 KiB, cancels remaining tail immediately, and handles heartbeat stalls cleanly", async () => {
+    const secret = "xi-secret-stream-8kib";
+
+    // 1. Oversized 64 KiB JSON error stream -> reads <= 8 KiB, cancels immediately, still extracts known code!
+    let chunksPulled = 0;
+    let bytesPulled = 0;
+    const cancelOversized = vi.fn();
+    const prefix = Buffer.from(
+      `{"detail":{"type":"payment_required","code":"insufficient_credits","request_id":"req_trunc_ok_1","message":"`,
+      "utf8",
+    );
+    const filler = Buffer.alloc(4096, 0x41); // 4 KiB chunks of 'A'
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled === 1) {
+          bytesPulled += prefix.byteLength;
+          controller.enqueue(prefix);
+          return;
+        }
+        if (chunksPulled <= 16) {
+          bytesPulled += filler.byteLength;
+          controller.enqueue(filler);
+          return;
+        }
+        controller.enqueue(Buffer.from(`${secret}"}}`, "utf8"));
+        controller.close();
+      },
+      cancel() {
+        cancelOversized();
+      },
+    }, new CountQueuingStrategy({ highWaterMark: 0 }));
+    const oversizedFetch = vi.fn<typeof fetch>(async () =>
+      new Response(oversizedStream, {
+        status: 402,
+        headers: { "content-type": "application/json", "content-length": String(64 * 1024) },
+      }),
+    );
+    await expect(
+      generateMusicWithElevenLabs({ apiKey: secret, prompt: "race bgm", fetchImpl: oversizedFetch }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.providerErrorCode).toBe("insufficient_credits");
+      expect(classified.providerRequestId).toBe("req_trunc_ok_1");
+      expect((err as Error).message).not.toContain(secret);
+      expect((err as Error).message.length).toBeLessThan(200);
+      return true;
+    });
+    expect(cancelOversized).toHaveBeenCalledOnce();
+    expect(bytesPulled).toBeLessThanOrEqual(MAX_ELEVENLABS_ERROR_BODY_BYTES + 4096);
+    expect(chunksPulled).toBeLessThan(6); // Never drained all 16 chunks!
+
+    // 2. Slow heartbeat stream on HTTP 402 -> bounded by errorReadTimeoutMs, cancels cleanly, still classifies HTTP 402!
+    const cancelHeartbeat = vi.fn();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const heartbeatStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from("   ", "utf8"));
+        timer = setInterval(() => {
+          try {
+            controller.enqueue(Buffer.from(" ", "utf8"));
+          } catch {
+            if (timer) clearInterval(timer);
+          }
+        }, 15);
+      },
+      cancel() {
+        if (timer) clearInterval(timer);
+        cancelHeartbeat();
+      },
+    });
+    const heartbeatFetch = vi.fn<typeof fetch>(async () =>
+      new Response(heartbeatStream, { status: 402, headers: { "content-type": "application/json" } }),
+    );
+    const started = Date.now();
+    await expect(
+      generateMusicWithElevenLabs({
+        apiKey: secret,
+        prompt: "race bgm",
+        fetchImpl: heartbeatFetch,
+        errorReadTimeoutMs: 80,
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const classified = classifyAudioProviderError(err, [secret]);
+      expect(classified.httpStatus).toBe(402);
+      expect(classified.providerErrorCategory).toBe("payment_unknown");
+      return true;
+    });
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(cancelHeartbeat).toHaveBeenCalledOnce();
+
+    // 3. Caller AbortSignal aborts while reading slow error stream -> cancels stream immediately and rejects aborted
+    const cancelAbort = vi.fn();
+    const callerAbort = new AbortController();
+    let streamStarted!: () => void;
+    const waitStarted = new Promise<void>((resolve) => { streamStarted = resolve; });
+    const abortableStream = new ReadableStream<Uint8Array>({
+      start() {
+        streamStarted();
+      },
+      cancel() {
+        cancelAbort();
+      },
+    });
+    const abortFetch = vi.fn<typeof fetch>(async () =>
+      new Response(abortableStream, { status: 402, headers: { "content-type": "application/json" } }),
+    );
+    const pending = generateMusicWithElevenLabs({
+      apiKey: secret,
+      prompt: "race bgm",
+      signal: callerAbort.signal,
+      fetchImpl: abortFetch,
+      errorReadTimeoutMs: 5_000,
+    });
+    const rejection = expect(pending).rejects.toThrow(/aborted/i);
+    await waitStarted;
+    await Promise.resolve();
+    callerAbort.abort(new DOMException("user cancelled", "AbortError"));
+    await rejection;
+    expect(cancelAbort).toHaveBeenCalledOnce();
+  });
+
+  it("verifies 402, 403, 429, oversized body, and redirect non-forwarding over a real loopback HTTP stub", async () => {
+    const secret = "xi-loopback-stub-secret-999";
+    let mode: "402-sub" | "402-model" | "403" | "429" | "oversized" | "307" = "402-sub";
+    const seenHeaders: Array<{ url: string; xiKey: string | undefined }> = [];
+
+    const server = createServer((req, res) => {
+      seenHeaders.push({ url: req.url ?? "", xiKey: req.headers["xi-api-key"] as string | undefined });
+      req.resume();
+      if (mode === "307") {
+        res.writeHead(307, { location: "/redirected-target" });
+        res.end();
+        return;
+      }
+      if (mode === "402-sub") {
+        res.writeHead(402, { "content-type": "application/json", "request-id": "req_stub_402_sub" });
+        res.end(JSON.stringify({ detail: { type: "payment_required", code: "subscription_required", message: `Need Pro for ${secret}` } }));
+        return;
+      }
+      if (mode === "402-model") {
+        res.writeHead(402, { "content-type": "application/json", "request-id": "req_stub_402_model" });
+        res.end(JSON.stringify({ detail: { code: "model_access_denied", message: "music_v2_5 denied" } }));
+        return;
+      }
+      if (mode === "403") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ detail: { status: "feature_not_available", message: "forbidden" } }));
+        return;
+      }
+      if (mode === "429") {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "1.5" });
+        res.end(JSON.stringify({ detail: { code: "concurrent_limit_exceeded", message: "busy" } }));
+        return;
+      }
+      res.writeHead(402, { "content-type": "application/json" });
+      res.write(`{"detail":{"code":"quota_exceeded","message":"`);
+      res.end(`${"X".repeat(32 * 1024)}${secret}"}}`);
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    try {
+      mode = "402-sub";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toSatisfy((e: unknown) => {
+          const c = classifyAudioProviderError(e, [secret]);
+          expect(c).toMatchObject({
+            httpStatus: 402,
+            providerErrorCode: "subscription_required",
+            providerErrorCategory: "auth_or_plan",
+            providerRequestId: "req_stub_402_sub",
+            confirmedNotExecuted: true,
+          });
+          expect((e as Error).message).not.toContain(secret);
+          return true;
+        });
+
+      mode = "402-model";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toSatisfy((e: unknown) => {
+          expect(classifyAudioProviderError(e, [secret])).toMatchObject({
+            httpStatus: 402,
+            providerErrorCode: "model_access_denied",
+            providerErrorCategory: "model_unavailable",
+            providerRequestId: "req_stub_402_model",
+          });
+          return true;
+        });
+
+      mode = "403";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toSatisfy((e: unknown) => {
+          expect(classifyAudioProviderError(e, [secret])).toMatchObject({
+            httpStatus: 403,
+            providerErrorCode: "feature_not_available",
+            reasonCode: "capability_unsupported",
+          });
+          return true;
+        });
+
+      mode = "429";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toSatisfy((e: unknown) => {
+          expect(classifyAudioProviderError(e, [secret])).toMatchObject({
+            httpStatus: 429,
+            providerErrorCode: "concurrent_limit_exceeded",
+            retryAfterMs: 1500,
+          });
+          return true;
+        });
+
+      mode = "oversized";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toSatisfy((e: unknown) => {
+          expect(classifyAudioProviderError(e, [secret])).toMatchObject({
+            httpStatus: 402,
+            providerErrorCode: "quota_exceeded",
+          });
+          expect((e as Error).message).not.toContain(secret);
+          return true;
+        });
+
+      mode = "307";
+      await expect(generateMusicWithElevenLabs({ baseUrl, apiKey: secret, prompt: "f1 theme" }))
+        .rejects.toThrow(/refused an API redirect/);
+      expect(seenHeaders.some((h) => h.url === "/redirected-target")).toBe(false);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("parses direct error response unit cases safely via parseElevenLabsErrorResponse", () => {
+    const parsed = parseElevenLabsErrorResponse({
+      operation: "ElevenLabs Music",
+      status: 402,
+      bodyText: JSON.stringify({ detail: { status: "only_for_creator+", message: "secret" } }),
+      headers: new Headers({ "request-id": "req_alias_1" }),
+    });
+    expect(parsed).toMatchObject({
+      httpStatus: 402,
+      providerErrorCode: "subscription_required",
+      providerErrorCategory: "auth_or_plan",
+      providerRequestId: "req_alias_1",
+      confirmedNotExecuted: true,
+    });
+  });
+});

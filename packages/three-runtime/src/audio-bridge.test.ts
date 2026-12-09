@@ -12,6 +12,12 @@ import {
   type ThreeAudioGainNodeLike,
   type ThreeAudioParamLike,
 } from "./index.js";
+import {
+  analyzeAudioBufferDynamics,
+  buildSeamlessLoopBuffer,
+  computeLoudnessCompensation,
+  resolveBuiltinFallbackVoice,
+} from "./audio-bridge.js";
 
 function createMockThreeAudioContext(initialState: AudioContextState = "running") {
   let state: AudioContextState = initialState;
@@ -970,5 +976,295 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
     expect(newBgm.assetSha256).not.toBe(assetSha256);
     expect(newBgm.operationId).toBeUndefined();
     audio.dispose();
+  });
+});
+
+describe("Item 99 · Preload concurrency, critical start cues, active-window loudness & RPM engine loops", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeSignalAudioBuffer(samples: Float32Array, sr = 44100): AudioBuffer {
+    return {
+      length: samples.length,
+      sampleRate: sr,
+      duration: samples.length / sr,
+      numberOfChannels: 1,
+      getChannelData: () => samples,
+    } as unknown as AudioBuffer;
+  }
+
+  it("pre-fetches same-origin bytes with bounded concurrency BEFORE unlock() and decodes on first gesture without re-fetching", async () => {
+    const mock = createMockThreeAudioContext("suspended");
+    const factory = vi.fn(() => mock.ctx);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchedUrls: string[] = [];
+
+    const fetcher = vi.fn(async (url: string) => {
+      fetchedUrls.push(url);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 8));
+      inFlight -= 1;
+      return makeFakeBytes(fetchedUrls.length, 40);
+    });
+
+    const audio = createThreeAudioBridge({
+      bgmUrl: "assets/audio/bgm-f1.mp3",
+      sfxUrls: {
+        start_light: "assets/audio/start-light.mp3",
+        lights_out: "assets/audio/lights-out.mp3",
+        gear_shift: "assets/audio/gear-shift.mp3",
+        drs: "assets/audio/drs.mp3",
+        finish: "assets/audio/finish.mp3",
+        remote_only: "https://cdn.other-origin.example/remote.mp3",
+      },
+      maxPreloadConcurrency: 2,
+      audioContextFactory: factory,
+      fetcher,
+    });
+
+    // Preload BEFORE unlock() (ctx === null): fetches ONLY same-origin bytes under concurrency cap 2
+    await audio.preload();
+    expect(factory).not.toHaveBeenCalled();
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(fetchedUrls).toHaveLength(6); // 1 BGM + 5 same-origin SFX (cross-origin skipped before unlock)
+    expect(fetchedUrls).not.toContain("https://cdn.other-origin.example/remote.mp3");
+    expect(audio.getStats().preloadedByteAssets).toHaveLength(6);
+    expect(mock.decodeAudioData).not.toHaveBeenCalled();
+
+    // First trusted gesture unlock(): decodes cached bytes immediately with ZERO duplicate fetches for same-origin cues
+    await audio.unlock();
+    const readiness = await audio.whenReady(["start_light", "lights_out", "gear_shift", "drs", "finish", "bgm"], {
+      timeoutMs: 1000,
+    });
+    expect(readiness.ready).toBe(true);
+    expect(readiness.timedOut).toBe(false);
+    expect(fetchedUrls).toHaveLength(7); // only remote_only fetched on unlock; 0 re-fetches of preloaded cues!
+    expect(audio.getStats().hasActualAsset).toBe(true);
+    expect(audio.getAudioProvenanceSnapshot().hasActualAsset).toBe(true);
+
+    audio.dispose();
+    expect(mock.ctx.close).toHaveBeenCalledOnce();
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+  });
+
+  it("handles critical start-light cues within a short rhythm window, uses type-matched racing fallback on timeout (never combat 'hit'), and cancels on reset/mute", async () => {
+    expect(resolveBuiltinFallbackVoice("start_light")).toBe("countdown_beep");
+    expect(resolveBuiltinFallbackVoice("countdown_beep")).toBe("countdown_beep");
+    expect(resolveBuiltinFallbackVoice("lights_out")).toBe("lights_out");
+    expect(resolveBuiltinFallbackVoice("gear_shift")).toBe("gear_shift");
+    expect(resolveBuiltinFallbackVoice("drs_open")).toBe("drs");
+    expect(resolveBuiltinFallbackVoice("kerb_rumble")).toBe("kerb");
+    expect(resolveBuiltinFallbackVoice("race_finish")).toBe("finish");
+
+    const mock = createMockThreeAudioContext("running");
+    const combatSpy = {
+      play: vi.fn(() => true),
+      unlock: vi.fn(),
+      setMuted: vi.fn(),
+    };
+
+    // Case 1: Critical start_light finishes decoding INSIDE the short rhythm window -> plays real asset!
+    const fastStart = Promise.withResolvers<ArrayBuffer>();
+    const slowLight = Promise.withResolvers<ArrayBuffer>();
+    const cancelledCue = Promise.withResolvers<ArrayBuffer>();
+    const audio = createThreeAudioBridge({
+      audioContext: mock.ctx,
+      sfxUrls: {
+        start_light: "assets/audio/start-light.mp3",
+        lights_out: "assets/audio/lights-out.mp3",
+        finish: "assets/audio/finish.mp3",
+      },
+      criticalSfxCues: ["start_light", "lights_out", "finish"],
+      criticalWaitWindowMs: 45,
+      fallbackSynth: combatSpy,
+      autoUnlockOnGesture: false,
+      fetcher: (url) => {
+        if (url.includes("start-light")) return fastStart.promise;
+        if (url.includes("lights-out")) return slowLight.promise;
+        return cancelledCue.promise;
+      },
+    });
+
+    expect(audio.playSfx("start_light")).toBe(true);
+    expect(audio.getStats().pendingCriticalCueCount).toBe(1);
+    fastStart.resolve(makeFakeBytes(11, 32));
+    await vi.waitFor(() => expect(audio.getStats().bufferPlayedCount).toBe(1));
+    expect(audio.getStats().fallbackPlayedCount).toBe(0);
+    expect(audio.getAudioProvenanceSnapshot().cues.start_light?.source).toBe("asset");
+    expect(combatSpy.play).not.toHaveBeenCalled();
+
+    // Case 2: Critical lights_out misses window -> emits asset_not_loaded and plays built-in lights_out synth (NEVER combat 'hit'!)
+    expect(audio.playSfx("lights_out", { maxWaitMs: 30 })).toBe(true);
+    await vi.waitFor(() => expect(audio.getStats().fallbackPlayedCount).toBe(1));
+    expect(combatSpy.play).not.toHaveBeenCalled(); // MUST NOT route racing cue to combat fallbackSynth!
+    expect(audio.getAudioProvenanceSnapshot().cues.lights_out).toMatchObject({
+      source: "fallback",
+      fallbackReason: "asset_not_loaded",
+    });
+    // Late decode after window expiry must NOT play a duplicate stale cue!
+    slowLight.resolve(makeFakeBytes(12, 32));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(audio.getStats().bufferPlayedCount).toBe(1);
+
+    // Case 3: reset() cancels pending critical cues so nothing fires after restart
+    expect(audio.playSfx("finish", { maxWaitMs: 60 })).toBe(true);
+    expect(audio.getStats().pendingCriticalCueCount).toBe(1);
+    audio.reset();
+    expect(audio.getStats().pendingCriticalCueCount).toBe(0);
+    cancelledCue.resolve(makeFakeBytes(13, 32));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(audio.getStats().playedCount).toBe(0);
+
+    mock.finishNonLoopingSources();
+    audio.dispose();
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+  });
+
+  it("analyzes active-window RMS and true peak accurately, caps boost for near-0dB high-crest cues (DRS -29.8dB / shift -24.1dB), and ducks engine bus instead of clipping", async () => {
+    const sr = 44100;
+
+    // 1. Quiet low-peak cue with leading/trailing silence -> active window RMS excludes silence and gets safe positive boost
+    const quietSamples = new Float32Array(sr); // 1s
+    for (let i = Math.floor(sr * 0.4); i < Math.floor(sr * 0.55); i++) {
+      quietSamples[i] = 0.05 * Math.sin((2 * Math.PI * 660 * i) / sr); // peak ~ -26 dBFS, active RMS ~ -29 dBFS
+    }
+    const quietDyn = analyzeAudioBufferDynamics(makeSignalAudioBuffer(quietSamples, sr));
+    expect(quietDyn.measurementMethod).toBe("active_window_rms_dbfs");
+    expect(quietDyn.activeRmsDbfs).toBeGreaterThan(quietDyn.overallRmsDbfs + 5);
+    const quietProfile = computeLoudnessCompensation(quietDyn, "sfx_telemetry", true);
+    expect(quietProfile.appliedGainDb).toBeGreaterThan(8);
+    expect(quietProfile.appliedGainDb).toBeLessThanOrEqual(12);
+    expect(quietProfile.predictedTruePeakDbfs).toBeLessThanOrEqual(-1.5);
+
+    // 2. High-crest DRS cue: ~ -29.8 dB active RMS but sharp transient peak at -0.5 dBFS (0.944)
+    const drsSamples = new Float32Array(Math.floor(sr * 0.4));
+    for (let i = 0; i < drsSamples.length; i++) {
+      drsSamples[i] = 0.045 * Math.sin((2 * Math.PI * 1400 * i) / sr); // ~ -29.9 dB RMS
+    }
+    drsSamples[200] = 0.944; // -0.5 dBFS spike
+    drsSamples[201] = -0.944;
+    const drsDyn = analyzeAudioBufferDynamics(makeSignalAudioBuffer(drsSamples, sr));
+    expect(drsDyn.truePeakDbfs).toBeGreaterThan(-1.0);
+    expect(drsDyn.activeRmsDbfs).toBeLessThan(-24);
+    const drsProfile = computeLoudnessCompensation(drsDyn, "sfx_telemetry", true);
+    expect(drsProfile.peakLimited).toBe(true);
+    expect(drsProfile.predictedTruePeakDbfs).toBeLessThanOrEqual(-1.4); // Never pushes spike past 0 dBFS!
+    expect(drsProfile.recommendedEngineDuckDb).toBeGreaterThanOrEqual(3); // Uses engine ducking instead!
+
+    // 3. Verify live bridge automatically ducks engine bus when playing high-crest DRS asset
+    const mock = createMockThreeAudioContext("running");
+    const engineSamples = new Float32Array(Math.floor(sr * 0.5));
+    for (let i = 0; i < engineSamples.length; i++) {
+      engineSamples[i] = 0.25 * Math.sin((2 * Math.PI * 180 * i) / sr);
+    }
+    mock.decodeAudioData.mockImplementation(async (data: ArrayBuffer) => {
+      const marker = new Uint8Array(data)[0];
+      return marker === 1 ? makeSignalAudioBuffer(drsSamples, sr) : makeSignalAudioBuffer(engineSamples, sr);
+    });
+    const audio = createThreeAudioBridge({
+      audioContext: mock.ctx,
+      sfxUrls: { drs: "assets/audio/drs.mp3" },
+      engineLayers: [{ id: "engine_mid", url: "assets/audio/engine-mid.mp3", referenceRpm: 7000 }],
+      autoUnlockOnGesture: false,
+      fetcher: async (url) => makeFakeBytes(url.includes("drs") ? 1 : 2, 32),
+    });
+    await audio.preload();
+    expect(audio.getCueLoudnessProfile("drs")?.peakLimited).toBe(true);
+    audio.updateEngine({ rpm: 9500, throttle: 0.95, gear: 5, speedNormalized: 0.85, grounded: true });
+    expect(audio.getStats().enginePlaying).toBe(true);
+    expect(audio.getStats().engineDuckCount).toBe(0);
+
+    expect(audio.playSfx("drs")).toBe(true);
+    expect(audio.getStats().engineDuckCount).toBeGreaterThanOrEqual(1);
+
+    mock.finishNonLoopingSources();
+    audio.dispose();
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+  });
+
+  it("eliminates loop boundary pops via buildSeamlessLoopBuffer and drives RPM-mapped engine layers with independent tire/wind buses and BGM isolation", async () => {
+    const sr = 44100;
+    const mock = createMockThreeAudioContext("running");
+
+    // Create a discontinuous buffer (+0.65 at start, -0.65 at end -> 1.30 jump at naive wrap!)
+    const rawLoop = new Float32Array(Math.floor(sr * 0.5));
+    for (let i = 0; i < rawLoop.length; i++) {
+      rawLoop[i] = 0.65 * Math.cos((2 * Math.PI * 111.5 * i) / sr);
+    }
+    const rawJump = Math.abs(rawLoop[0]! - rawLoop[rawLoop.length - 1]!);
+    expect(rawJump).toBeGreaterThan(0.2);
+
+    const seamless = buildSeamlessLoopBuffer(mock.ctx, makeSignalAudioBuffer(rawLoop, sr), { crossfadeSec: 0.04 });
+    const out = seamless.getChannelData(0);
+    const wrapDelta = Math.abs(out[0]! - out[out.length - 1]!);
+    expect(wrapDelta).toBeLessThan(0.03); // Adjacent samples in original recording -> zero seam pop!
+
+    // Live multi-layer RPM crossfade + BGM isolation + offline fallback -> real asset transition + mute/reset/dispose
+    const lowEngineDeferred = Promise.withResolvers<ArrayBuffer>();
+    const highEngineDeferred = Promise.withResolvers<ArrayBuffer>();
+    const bgmDeferred = Promise.withResolvers<ArrayBuffer>();
+    mock.decodeAudioData.mockImplementation(async () => makeSignalAudioBuffer(rawLoop, sr));
+
+    const audio = createThreeAudioBridge({
+      audioContext: mock.ctx,
+      bgmUrl: "assets/audio/bgm-race.mp3",
+      engineLayers: [
+        { id: "low", url: "assets/audio/engine-low.mp3", referenceRpm: 4500, minRpm: 1000, maxRpm: 8000, minPlaybackRate: 0.55, maxPlaybackRate: 1.85 },
+        { id: "high", url: "assets/audio/engine-high.mp3", referenceRpm: 11000, minRpm: 6500, maxRpm: 16000, minPlaybackRate: 0.55, maxPlaybackRate: 1.85 },
+      ],
+      autoUnlockOnGesture: false,
+      fetcher: (url) => {
+        if (url.includes("bgm")) return bgmDeferred.promise;
+        if (url.includes("engine-low")) return lowEngineDeferred.promise;
+        return highEngineDeferred.promise;
+      },
+    });
+
+    const preloadPromise = audio.preload();
+
+    // Start engine before engine assets decode -> lightweight offline synth runs cleanly
+    audio.updateEngine({ rpm: 3200, throttle: 0.6, gear: 1, speedNormalized: 0.25, tireSlip: 0.35, grounded: true });
+    expect(audio.getStats().enginePlaying).toBe(true);
+    expect(audio.getStats().engineUsingAsset).toBe(false);
+
+    // Resolve BGM + engine layers -> seamless switch to decoded looped assets without stealing BGM
+    bgmDeferred.resolve(makeFakeBytes(1, 32));
+    lowEngineDeferred.resolve(makeFakeBytes(2, 32));
+    highEngineDeferred.resolve(makeFakeBytes(3, 32));
+    await preloadPromise;
+
+    expect(audio.getStats().bgmPlaying).toBe(true);
+    expect(audio.getStats().engineUsingAsset).toBe(true);
+
+    // Sweep RPM to extreme 22000 & shift gear 1 -> 2: playbackRate stays clamped <= 1.85, gear shift ducks briefly
+    const ducksBeforeShift = audio.getStats().engineDuckCount;
+    audio.updateEngine({ rpm: 22000, throttle: 1.0, gear: 2, speedNormalized: 1.0, tireSlip: 0.6, grounded: true, drsActive: true });
+    expect(audio.getStats().engineDuckCount).toBeGreaterThan(ducksBeforeShift);
+    const engineSources = mock.activeSources.filter((s) => s.kind === "buffer" && s.loop && !s.stopped);
+    for (const src of engineSources) {
+      expect(src.playbackRate!.value).toBeLessThanOrEqual(1.85);
+      expect(src.playbackRate!.value).toBeGreaterThanOrEqual(0.55);
+    }
+
+    // Provenance tracks engine layers truthfully
+    const snap = audio.getAudioProvenanceSnapshot();
+    expect(snap.cues["engine:low"]).toMatchObject({ kind: "engine", source: "asset", loaded: true });
+    expect(snap.cues["engine:high"]).toMatchObject({ kind: "engine", source: "asset", loaded: true });
+    expect(snap.cues.bgm).toMatchObject({ kind: "bgm", source: "asset", loaded: true });
+
+    // Immediate mute persists across reset(), silences engine & master
+    audio.setMuted(true);
+    expect(audio.getStats().enginePlaying).toBe(false);
+    expect(mock.gainNodes[0]!.gain.value).toBe(0);
+    audio.reset();
+    expect(audio.isMuted()).toBe(true);
+    expect(audio.getStats().bgmLoaded).toBe(true); // Decoded cache preserved across reset!
+
+    audio.dispose();
+    expect(mock.ctx.close).not.toHaveBeenCalled(); // Borrowed context not closed
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
   });
 });

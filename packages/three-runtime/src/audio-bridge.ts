@@ -106,6 +106,7 @@ function sha256HexBytes(input: ArrayBuffer | Uint8Array): string {
 export interface ThreeAudioParamLike extends CombatAudioParamLike {
   cancelScheduledValues?(cancelTime: number): unknown;
   cancelAndHoldAtTime?(cancelTime: number): unknown;
+  setTargetAtTime?(target: number, startTime: number, timeConstant: number): unknown;
 }
 
 export interface ThreeAudioGainNodeLike extends CombatGainNodeLike {
@@ -114,12 +115,23 @@ export interface ThreeAudioGainNodeLike extends CombatGainNodeLike {
 
 export interface ThreeAudioBufferSourceLike extends CombatBufferSourceLike {
   loop?: boolean;
+  loopStart?: number;
+  loopEnd?: number;
   playbackRate?: ThreeAudioParamLike;
 }
 
-export interface ThreeAudioContextLike extends Omit<CombatAudioContextLike, "createBufferSource" | "createGain"> {
+export interface ThreeAudioCompressorNodeLike extends CombatAudioNodeLike {
+  threshold?: ThreeAudioParamLike;
+  knee?: ThreeAudioParamLike;
+  ratio?: ThreeAudioParamLike;
+  attack?: ThreeAudioParamLike;
+  release?: ThreeAudioParamLike;
+}
+
+export interface ThreeAudioContextLike extends Omit<CombatAudioContextLike, "createBufferSource" | "createGain" | "createDynamicsCompressor"> {
   createGain(): ThreeAudioGainNodeLike;
   createBufferSource(): ThreeAudioBufferSourceLike;
+  createDynamicsCompressor?(): ThreeAudioCompressorNodeLike;
   decodeAudioData(
     audioData: ArrayBuffer,
     successCallback?: ((decodedData: AudioBuffer) => void) | null,
@@ -160,10 +172,103 @@ export type ThreeAudioFallbackReason =
   | "autoplay_blocked"
   | "muted";
 
+export type ThreeAudioAssetRole =
+  | "sfx_ui"
+  | "sfx_telemetry"
+  | "sfx_impact"
+  | "sfx_celebration"
+  | "engine_loop"
+  | "surface_loop"
+  | "bgm"
+  | "default";
+
+export type ThreeAudioFallbackCueStyle =
+  | CombatAudioCueId
+  | "countdown_beep"
+  | "lights_out"
+  | "gear_shift"
+  | "drs"
+  | "kerb"
+  | "finish";
+
+export interface ThreeAudioBufferDynamics {
+  readonly durationSec: number;
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly samplePeak: number;
+  readonly truePeak: number;
+  readonly samplePeakDbfs: number;
+  readonly truePeakDbfs: number;
+  readonly overallRms: number;
+  readonly overallRmsDbfs: number;
+  readonly activeWindowRms: number;
+  readonly activeRmsDbfs: number;
+  readonly crestFactorDb: number;
+  readonly activeWindowCount: number;
+  readonly totalWindowCount: number;
+  /** Explicitly active-window RMS in dBFS (not BS.1770 integrated LUFS). */
+  readonly measurementMethod: "active_window_rms_dbfs";
+}
+
+export interface ThreeAudioLoudnessProfile {
+  readonly role: ThreeAudioAssetRole;
+  readonly dynamics: ThreeAudioBufferDynamics;
+  readonly targetActiveRmsDbfs: number;
+  readonly desiredGainDb: number;
+  readonly appliedGainDb: number;
+  readonly gainLinear: number;
+  readonly peakLimited: boolean;
+  readonly predictedTruePeakDbfs: number;
+  readonly shortfallDb: number;
+  readonly recommendedEngineDuckDb: number;
+  readonly recommendedEngineDuckGain: number;
+  readonly recommendedEngineDuckDurationSec: number;
+}
+
+export interface ThreeAudioEngineLayerSpec {
+  readonly id: string;
+  /** Optional URL to a looping recorded/generated engine sample. */
+  readonly url?: string;
+  readonly label?: string;
+  readonly assetSha256?: string;
+  readonly operationId?: string;
+  /** Engine RPM corresponding to `playbackRate = 1.0`. */
+  readonly referenceRpm: number;
+  readonly minRpm?: number;
+  readonly maxRpm?: number;
+  readonly fadeWidthRpm?: number;
+  readonly minPlaybackRate?: number;
+  readonly maxPlaybackRate?: number;
+  readonly loopStartSec?: number;
+  readonly loopEndSec?: number;
+  readonly loopCrossfadeSec?: number;
+  readonly loadGainWeight?: number;
+  readonly gain?: number;
+}
+
+export interface ThreeAudioEngineState {
+  readonly rpm: number;
+  readonly throttle?: number;
+  readonly gear?: number;
+  readonly speedNormalized?: number;
+  readonly tireSlip?: number;
+  readonly grounded?: boolean;
+  readonly drsActive?: boolean;
+  readonly active?: boolean;
+}
+
+export interface ThreeAudioReadinessResult {
+  readonly ready: boolean;
+  readonly timedOut: boolean;
+  readonly loadedCues: readonly string[];
+  readonly pendingCues: readonly string[];
+  readonly failedCues: readonly string[];
+}
+
 export interface ThreeAudioCueProvenance {
   readonly cueId: string;
   readonly label: string;
-  readonly kind: "sfx" | "bgm";
+  readonly kind: "sfx" | "bgm" | "engine";
   readonly source: ThreeAudioCuePlaybackSource;
   readonly assetPath?: string;
   readonly assetSha256?: string;
@@ -175,12 +280,15 @@ export interface ThreeAudioCueProvenance {
   readonly playCount: number;
   readonly assetPlayCount: number;
   readonly fallbackPlayCount: number;
+  readonly appliedGainDb?: number;
+  readonly activeRmsDbfs?: number;
+  readonly truePeakDbfs?: number;
 }
 
 export interface ThreeAudioPlaybackFallbackEvent {
   readonly cueId: string;
   readonly label: string;
-  readonly kind: "sfx" | "bgm";
+  readonly kind: "sfx" | "bgm" | "engine";
   readonly source: "fallback" | "blocked" | "muted";
   readonly assetPath?: string;
   readonly assetSha256?: string;
@@ -197,6 +305,7 @@ export interface ThreeAudioProvenanceSnapshot {
   readonly muted: boolean;
   readonly contextState: AudioContextState | "unavailable";
   readonly allConfiguredAssetsLoaded: boolean;
+  readonly hasActualAsset: boolean;
   readonly anyFallbackTriggered: boolean;
   readonly cues: Readonly<Record<string, ThreeAudioCueProvenance>>;
   readonly warnings: readonly ThreeAudioPlaybackFallbackEvent[];
@@ -247,6 +356,30 @@ export interface ThreeAudioBridgeOptions {
   readonly audioContextFactory?: () => AudioContext | ThreeAudioContextLike | null;
   /** Optional asset fetcher (defaults to `globalThis.fetch`). */
   readonly fetcher?: ThreeAudioBridgeFetcher;
+  /** Pre-fetch same-origin audio bytes before `unlock()` (defaults to `true` in browsers). */
+  readonly preloadBytes?: boolean;
+  /** Maximum concurrent asset byte fetches during preload (default `4`, clamped `1..8`). */
+  readonly maxPreloadConcurrency?: number;
+  /** Cue IDs treated as critical (bounded short rhythm wait before type-matched fallback). */
+  readonly criticalSfxCues?: readonly string[];
+  /** Default rhythm wait window in ms for critical cues still decoding (default `120`, clamped `10..500`). */
+  readonly criticalWaitWindowMs?: number;
+  /** Enable post-decode active-window loudness balancing & true-peak guard (default `true`). */
+  readonly loudnessBalancing?: boolean;
+  /** Optional explicit role map per cue ID for loudness targeting. */
+  readonly cueRoles?: Readonly<Record<string, ThreeAudioAssetRole>>;
+  /** Optional loopable recorded/generated engine layers for RPM-tracked vehicle audio. */
+  readonly engineLayers?: readonly ThreeAudioEngineLayerSpec[];
+  /** Engine bus gain (default `0.42`, clamped `0..1.5`). */
+  readonly engineVolume?: number;
+  /** Independent tire scrub bus gain (default `0.28`, clamped `0..1.5`). */
+  readonly tireVolume?: number;
+  /** Independent wind/aero bus gain (default `0.24`, clamped `0..1.5`). */
+  readonly windVolume?: number;
+  /** Optional looping tire scrub audio URL (falls back to filtered noise bus when omitted). */
+  readonly tireLoopUrl?: string | null;
+  /** Optional looping wind/aero audio URL (falls back to filtered noise bus when omitted). */
+  readonly windLoopUrl?: string | null;
 }
 
 export interface ThreeAudioBridgePlaySfxOptions {
@@ -262,8 +395,22 @@ export interface ThreeAudioBridgePlaySfxOptions {
   readonly duckDurationSec?: number;
   /** Optional override for BGM duck gain multiplier (0.05..1). */
   readonly duckLevel?: number;
+  /** Explicitly duck the continuous engine bus so high-crest cues stay crisp without clipping. */
+  readonly duckEngine?: boolean;
+  /** Optional override for engine bus duck duration in seconds. */
+  readonly engineDuckDurationSec?: number;
+  /** Optional override for engine bus duck gain multiplier (0.1..1). */
+  readonly engineDuckLevel?: number;
+  /** Treat this cue as timing-critical: wait up to `maxWaitMs` for in-flight decode before type-matched fallback. */
+  readonly critical?: boolean;
+  /** Bounded rhythm window in ms to wait for in-flight decode of a critical cue (10..500). */
+  readonly maxWaitMs?: number;
+  /** Optional loudness role override for this playback. */
+  readonly role?: ThreeAudioAssetRole;
   /** Explicit fallback procedural cue when playing through `fallbackSynth` or built-in synth. */
   readonly fallbackCue?: CombatAudioCueId;
+  /** Explicit non-combat or racing built-in fallback voice style. */
+  readonly fallbackStyle?: ThreeAudioFallbackCueStyle;
 }
 
 export interface ThreeAudioBridgeStats {
@@ -277,6 +424,13 @@ export interface ThreeAudioBridgeStats {
   readonly bgmPlaying: boolean;
   readonly loadedSfxCues: readonly string[];
   readonly failedSfxCues: readonly string[];
+  readonly preloadedByteAssets: readonly string[];
+  readonly hasActualAsset: boolean;
+  readonly enginePlaying: boolean;
+  readonly engineUsingAsset: boolean;
+  readonly engineRpm: number;
+  readonly engineDuckCount: number;
+  readonly pendingCriticalCueCount: number;
   readonly cueCount: number;
   readonly playedCount: number;
   readonly bufferPlayedCount: number;
@@ -290,11 +444,19 @@ export interface ThreeAudioBridgeStats {
 export interface ThreeAudioBridge {
   unlock(externalContext?: AudioContext | ThreeAudioContextLike | null): Promise<void>;
   preload(): Promise<void>;
+  whenReady(cueIds?: readonly string[], opts?: { readonly timeoutMs?: number }): Promise<ThreeAudioReadinessResult>;
   playSfx(cueId: string, opts?: ThreeAudioBridgePlaySfxOptions): boolean;
   startBgm(opts?: { readonly fadeInSec?: number }): boolean;
   /** Select a loop. Returns whether it is playing now. Pending loads start when ready. */
   playBgm(url: string, opts?: { readonly fadeInSec?: number }): boolean;
   stopBgm(): void;
+  updateEngine(state: ThreeAudioEngineState): void;
+  stopEngine(): void;
+  duckEngine(opts?: { readonly duckLevel?: number; readonly duckDurationSec?: number }): void;
+  setEngineVolume(volume: number): void;
+  setTireVolume(volume: number): void;
+  setWindVolume(volume: number): void;
+  getCueLoudnessProfile(cueId: string): ThreeAudioLoudnessProfile | undefined;
   setMuted(muted: boolean): void;
   isMuted(): boolean;
   setBgmVolume(volume: number): void;
@@ -322,6 +484,12 @@ interface ActiveVoiceRecord {
 const KILL_CUE_RE = /kill|ko|victory|win|clear|level|announce|fanfare|triumph|pickup|coin|chime|reward|score/i;
 const HEAVY_CUE_RE = /ult|heavy|skill|blast|boom|explod|slam|meteor|beam|boss|super|crit|smash|thunder|fire/i;
 const SWING_CUE_RE = /swing|whoosh|dash|dodge|jump|step|slide|glide|boost|wind|cast|throw|shoot/i;
+const LIGHTS_OUT_CUE_RE = /lights?[_-]?out|race[_-]?start|go[_-]?signal|green[_-]?light|launch[_-]?go/i;
+const COUNTDOWN_CUE_RE = /start[_-]?light|countdown|red[_-]?light|grid[_-]?beep|beep|ready[_-]?tone/i;
+const GEAR_SHIFT_CUE_RE = /gear|shift|upshift|downshift|paddle/i;
+const DRS_CUE_RE = /\bdrs\b|drs[_-]|[_-]drs|flap|aero|overtake|\bers\b/i;
+const KERB_CUE_RE = /kerb|curb|rumble|gravel|offtrack|skid|tire/i;
+const FINISH_CUE_RE = /finish|checkered|chequered|lap[_-]?complete|podium|race[_-]?end/i;
 
 /** Map any semantic cue name (e.g. `"ult"`, `"victory"`, `"dash"`) to a procedural combat voice. */
 export function resolveFallbackCombatCue(
@@ -338,6 +506,357 @@ export function resolveFallbackCombatCue(
   if (HEAVY_CUE_RE.test(cueId)) return "heavy_skill";
   if (SWING_CUE_RE.test(cueId)) return "swing";
   return "hit";
+}
+
+/**
+ * Resolves a semantic cue name into either a specialized racing/countdown voice or a combat voice
+ * so critical cues like start lights, DRS, gear shifts, kerbs, or race finishes never degrade
+ * into a generic combat `"hit"`.
+ */
+export function resolveBuiltinFallbackVoice(
+  cueId: string,
+  explicitStyle?: ThreeAudioFallbackCueStyle,
+  explicitCombatCue?: CombatAudioCueId,
+): ThreeAudioFallbackCueStyle {
+  if (explicitStyle) return explicitStyle;
+  if (explicitCombatCue && COMBAT_AUDIO_CUE_IDS.includes(explicitCombatCue)) {
+    return explicitCombatCue;
+  }
+  if (LIGHTS_OUT_CUE_RE.test(cueId)) return "lights_out";
+  if (COUNTDOWN_CUE_RE.test(cueId)) return "countdown_beep";
+  if (GEAR_SHIFT_CUE_RE.test(cueId)) return "gear_shift";
+  if (DRS_CUE_RE.test(cueId)) return "drs";
+  if (KERB_CUE_RE.test(cueId)) return "kerb";
+  if (FINISH_CUE_RE.test(cueId)) return "finish";
+  return resolveFallbackCombatCue(cueId);
+}
+
+function isRacingNonCombatVoice(voice: ThreeAudioFallbackCueStyle): boolean {
+  return (
+    voice === "countdown_beep" ||
+    voice === "lights_out" ||
+    voice === "gear_shift" ||
+    voice === "drs" ||
+    voice === "kerb" ||
+    voice === "finish"
+  );
+}
+
+const ROLE_LOUDNESS_SPECS: Readonly<
+  Record<
+    ThreeAudioAssetRole,
+    { readonly targetActiveRmsDbfs: number; readonly maxBoostDb: number; readonly maxCutDb: number; readonly truePeakCeilingDbfs: number }
+  >
+> = {
+  sfx_ui: { targetActiveRmsDbfs: -13, maxBoostDb: 12, maxCutDb: 12, truePeakCeilingDbfs: -1.5 },
+  sfx_telemetry: { targetActiveRmsDbfs: -14, maxBoostDb: 12, maxCutDb: 10, truePeakCeilingDbfs: -1.5 },
+  sfx_impact: { targetActiveRmsDbfs: -12, maxBoostDb: 9, maxCutDb: 12, truePeakCeilingDbfs: -1.0 },
+  sfx_celebration: { targetActiveRmsDbfs: -13, maxBoostDb: 10, maxCutDb: 12, truePeakCeilingDbfs: -1.0 },
+  engine_loop: { targetActiveRmsDbfs: -20, maxBoostDb: 6, maxCutDb: 18, truePeakCeilingDbfs: -3.0 },
+  surface_loop: { targetActiveRmsDbfs: -23, maxBoostDb: 6, maxCutDb: 18, truePeakCeilingDbfs: -4.0 },
+  bgm: { targetActiveRmsDbfs: -21, maxBoostDb: 6, maxCutDb: 18, truePeakCeilingDbfs: -3.0 },
+  default: { targetActiveRmsDbfs: -15, maxBoostDb: 9, maxCutDb: 12, truePeakCeilingDbfs: -1.5 },
+};
+
+export function inferAudioAssetRole(cueId: string): ThreeAudioAssetRole {
+  if (cueId === "bgm") return "bgm";
+  if (LIGHTS_OUT_CUE_RE.test(cueId) || COUNTDOWN_CUE_RE.test(cueId) || /\b(?:ui|click|menu)\b/i.test(cueId)) {
+    return "sfx_ui";
+  }
+  if (DRS_CUE_RE.test(cueId) || GEAR_SHIFT_CUE_RE.test(cueId) || /boost|turbo/i.test(cueId)) {
+    return "sfx_telemetry";
+  }
+  if (FINISH_CUE_RE.test(cueId) || KILL_CUE_RE.test(cueId)) {
+    return "sfx_celebration";
+  }
+  if (KERB_CUE_RE.test(cueId) || HEAVY_CUE_RE.test(cueId) || /hit|crash|collision|impact/i.test(cueId)) {
+    return "sfx_impact";
+  }
+  return "default";
+}
+
+function linearToDbfs(amp: number): number {
+  return amp > 1e-7 ? 20 * Math.log10(amp) : -140;
+}
+
+function dbfsToLinear(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+/**
+ * Single-pass post-decode analysis measuring sample peak, cubic-interpolated true peak,
+ * whole-buffer RMS, and active-window RMS (20ms windows within 20 dB of peak window).
+ * Explicitly reports active-window RMS in dBFS rather than claiming BS.1770 LUFS.
+ */
+export function analyzeAudioBufferDynamics(buffer: {
+  readonly length: number;
+  readonly sampleRate: number;
+  readonly duration?: number;
+  readonly numberOfChannels: number;
+  getChannelData(channel: number): Float32Array;
+}): ThreeAudioBufferDynamics {
+  const sampleRate = Math.max(8000, Number.isFinite(buffer.sampleRate) ? buffer.sampleRate : 44100);
+  const length = Math.max(0, Math.floor(buffer.length || 0));
+  const channels = Math.max(1, Math.floor(buffer.numberOfChannels || 1));
+  const durationSec =
+    typeof buffer.duration === "number" && Number.isFinite(buffer.duration) && buffer.duration > 0
+      ? buffer.duration
+      : length / sampleRate;
+
+  const channelArrays: Float32Array[] = [];
+  for (let c = 0; c < channels; c++) {
+    try {
+      const arr = buffer.getChannelData(c);
+      if (arr && arr.length > 0) channelArrays.push(arr);
+    } catch {
+      // Ignore unavailable channels on minimal mock buffers
+    }
+  }
+  if (channelArrays.length === 0 || length === 0) {
+    return {
+      durationSec,
+      sampleRate,
+      channels,
+      samplePeak: 0,
+      truePeak: 0,
+      samplePeakDbfs: -140,
+      truePeakDbfs: -140,
+      overallRms: 0,
+      overallRmsDbfs: -140,
+      activeWindowRms: 0,
+      activeRmsDbfs: -140,
+      crestFactorDb: 0,
+      activeWindowCount: 0,
+      totalWindowCount: 0,
+      measurementMethod: "active_window_rms_dbfs",
+    };
+  }
+
+  const effectiveLen = Math.min(length, ...channelArrays.map((a) => a.length));
+  const windowSize = Math.max(32, Math.min(effectiveLen, Math.floor(sampleRate * 0.02)));
+  const totalWindowCount = Math.max(1, Math.ceil(effectiveLen / windowSize));
+  const windowMeanSquares = new Float64Array(totalWindowCount);
+
+  let samplePeak = 0;
+  let truePeak = 0;
+  let totalSumSq = 0;
+  let totalCount = 0;
+
+  for (let w = 0; w < totalWindowCount; w++) {
+    const start = w * windowSize;
+    const end = Math.min(effectiveLen, start + windowSize);
+    let winSumSq = 0;
+    let winCount = 0;
+    for (let c = 0; c < channelArrays.length; c++) {
+      const data = channelArrays[c]!;
+      for (let i = start; i < end; i++) {
+        const s = data[i]!;
+        if (!Number.isFinite(s)) continue;
+        const abs = Math.abs(s);
+        if (abs > samplePeak) samplePeak = abs;
+        if (abs > truePeak) truePeak = abs;
+        // 4-point Catmull-Rom midpoint oversampling catches inter-sample true peaks cleanly.
+        if (i >= 1 && i + 2 < effectiveLen) {
+          const mid = (-data[i - 1]! + 9 * s + 9 * data[i + 1]! - data[i + 2]!) * 0.0625;
+          const midAbs = Math.abs(mid);
+          if (midAbs > truePeak) truePeak = midAbs;
+        }
+        winSumSq += s * s;
+        winCount += 1;
+      }
+    }
+    if (winCount > 0) {
+      windowMeanSquares[w] = winSumSq / winCount;
+      totalSumSq += winSumSq;
+      totalCount += winCount;
+    }
+  }
+
+  let maxWinMs = 0;
+  for (let w = 0; w < totalWindowCount; w++) {
+    if (windowMeanSquares[w]! > maxWinMs) maxWinMs = windowMeanSquares[w]!;
+  }
+  const activeGateMs = Math.max(1e-8, maxWinMs * 0.01); // -20 dB below peak active window
+  let activeSumMs = 0;
+  let activeWindowCount = 0;
+  for (let w = 0; w < totalWindowCount; w++) {
+    const ms = windowMeanSquares[w]!;
+    if (ms >= activeGateMs) {
+      activeSumMs += ms;
+      activeWindowCount += 1;
+    }
+  }
+
+  const overallRms = totalCount > 0 ? Math.sqrt(totalSumSq / totalCount) : 0;
+  const activeWindowRms = activeWindowCount > 0 ? Math.sqrt(activeSumMs / activeWindowCount) : overallRms;
+  const samplePeakDbfs = linearToDbfs(samplePeak);
+  const truePeakDbfs = linearToDbfs(truePeak);
+  const overallRmsDbfs = linearToDbfs(overallRms);
+  const activeRmsDbfs = linearToDbfs(activeWindowRms);
+  const crestFactorDb = activeWindowRms > 1e-7 ? Math.max(0, truePeakDbfs - activeRmsDbfs) : 0;
+
+  return {
+    durationSec,
+    sampleRate,
+    channels,
+    samplePeak: Number(samplePeak.toFixed(6)),
+    truePeak: Number(truePeak.toFixed(6)),
+    samplePeakDbfs: Number(samplePeakDbfs.toFixed(2)),
+    truePeakDbfs: Number(truePeakDbfs.toFixed(2)),
+    overallRms: Number(overallRms.toFixed(6)),
+    overallRmsDbfs: Number(overallRmsDbfs.toFixed(2)),
+    activeWindowRms: Number(activeWindowRms.toFixed(6)),
+    activeRmsDbfs: Number(activeRmsDbfs.toFixed(2)),
+    crestFactorDb: Number(crestFactorDb.toFixed(2)),
+    activeWindowCount,
+    totalWindowCount,
+    measurementMethod: "active_window_rms_dbfs",
+  };
+}
+
+/**
+ * Computes bounded role-based gain compensation with strict true-peak headroom protection.
+ * High-crest cues whose transient peaks already sit near 0 dBFS (e.g. DRS at -29.8 dB or
+ * gear shift at -24.1 dB) are never pushed past 0 dBFS; instead the shortfall drives
+ * smooth engine-bus ducking so the cue stays intelligible without clipping.
+ */
+export function computeLoudnessCompensation(
+  dynamics: ThreeAudioBufferDynamics,
+  role: ThreeAudioAssetRole = "default",
+  enabled = true,
+): ThreeAudioLoudnessProfile {
+  const spec = ROLE_LOUDNESS_SPECS[role] ?? ROLE_LOUDNESS_SPECS.default;
+  if (!enabled || dynamics.activeWindowRms <= 1e-6 || dynamics.truePeak <= 1e-6) {
+    return {
+      role,
+      dynamics,
+      targetActiveRmsDbfs: spec.targetActiveRmsDbfs,
+      desiredGainDb: 0,
+      appliedGainDb: 0,
+      gainLinear: 1,
+      peakLimited: false,
+      predictedTruePeakDbfs: dynamics.truePeakDbfs,
+      shortfallDb: 0,
+      recommendedEngineDuckDb: 0,
+      recommendedEngineDuckGain: 1,
+      recommendedEngineDuckDurationSec: 0,
+    };
+  }
+
+  const desiredGainDb = spec.targetActiveRmsDbfs - dynamics.activeRmsDbfs;
+  const clampedDesiredDb = clamp(desiredGainDb, -spec.maxCutDb, spec.maxBoostDb);
+  const maxHeadroomGainDb = spec.truePeakCeilingDbfs - dynamics.truePeakDbfs;
+  const appliedGainDb = Math.min(clampedDesiredDb, maxHeadroomGainDb);
+  const peakLimited = clampedDesiredDb > maxHeadroomGainDb + 0.05;
+  const shortfallDb = Math.max(0, desiredGainDb - appliedGainDb);
+  const isOneShotSfx =
+    role === "sfx_ui" || role === "sfx_telemetry" || role === "sfx_impact" || role === "sfx_celebration" || role === "default";
+  const recommendedEngineDuckDb =
+    isOneShotSfx && (shortfallDb >= 2.0 || (peakLimited && shortfallDb >= 1.0))
+      ? clamp(shortfallDb * 0.65, 3, 10)
+      : 0;
+  const recommendedEngineDuckGain =
+    recommendedEngineDuckDb > 0 ? clamp(dbfsToLinear(-recommendedEngineDuckDb), 0.28, 0.78) : 1;
+  const recommendedEngineDuckDurationSec =
+    recommendedEngineDuckDb > 0 ? clamp(Math.max(0.22, Math.min(0.42, dynamics.durationSec * 0.85)), 0.18, 0.45) : 0;
+
+  return {
+    role,
+    dynamics,
+    targetActiveRmsDbfs: spec.targetActiveRmsDbfs,
+    desiredGainDb: Number(desiredGainDb.toFixed(2)),
+    appliedGainDb: Number(appliedGainDb.toFixed(2)),
+    gainLinear: Number(clamp(dbfsToLinear(appliedGainDb), 0.08, 4.0).toFixed(5)),
+    peakLimited,
+    predictedTruePeakDbfs: Number((dynamics.truePeakDbfs + appliedGainDb).toFixed(2)),
+    shortfallDb: Number(shortfallDb.toFixed(2)),
+    recommendedEngineDuckDb: Number(recommendedEngineDuckDb.toFixed(2)),
+    recommendedEngineDuckGain: Number(recommendedEngineDuckGain.toFixed(4)),
+    recommendedEngineDuckDurationSec: Number(recommendedEngineDuckDurationSec.toFixed(3)),
+  };
+}
+
+/**
+ * Eliminates loop-boundary pops/clicks in recorded/generated engine loops by trimming
+ * near-silent MP3 padding (when explicit loop points aren't provided) and applying an
+ * equal-power `sin/cos` overlap-add crossfade so sample `out[M-1]` transitions seamlessly
+ * into `out[0]` (adjacent samples in the original recording).
+ */
+export function buildSeamlessLoopBuffer(
+  audio: ThreeAudioContextLike,
+  source: AudioBuffer,
+  opts?: {
+    readonly loopStartSec?: number;
+    readonly loopEndSec?: number;
+    readonly crossfadeSec?: number;
+  },
+): AudioBuffer {
+  const sr = Math.max(8000, source.sampleRate || 44100);
+  const channels = Math.max(1, source.numberOfChannels || 1);
+  const totalLen = source.length;
+  if (totalLen < 64) return source;
+
+  let startSample =
+    opts?.loopStartSec !== undefined && Number.isFinite(opts.loopStartSec)
+      ? clamp(Math.floor(opts.loopStartSec * sr), 0, totalLen - 32)
+      : 0;
+  let endSample =
+    opts?.loopEndSec !== undefined && Number.isFinite(opts.loopEndSec)
+      ? clamp(Math.floor(opts.loopEndSec * sr), startSample + 32, totalLen)
+      : totalLen;
+
+  // Auto-trim near-silent encoder padding (< -55 dBFS) only when explicit loop bounds are omitted.
+  if (opts?.loopStartSec === undefined && opts?.loopEndSec === undefined) {
+    const padThreshold = 0.0018;
+    let firstActive = 0;
+    let lastActive = totalLen - 1;
+    const ch0 = source.getChannelData(0);
+    while (firstActive < totalLen - 32 && Math.abs(ch0[firstActive]!) < padThreshold) firstActive += 1;
+    while (lastActive > firstActive + 32 && Math.abs(ch0[lastActive]!) < padThreshold) lastActive -= 1;
+    const trimmedLen = lastActive - firstActive + 1;
+    if (trimmedLen >= Math.floor(totalLen * 0.6) && trimmedLen >= 64) {
+      startSample = firstActive;
+      endSample = lastActive + 1;
+    }
+  }
+
+  const regionLen = endSample - startSample;
+  const requestedFade = clamp(finiteOr(opts?.crossfadeSec, 0.04), 0.005, 0.25);
+  const fadeSamples = Math.min(Math.floor(requestedFade * sr), Math.floor(regionLen * 0.2));
+  if (fadeSamples < 8 || regionLen - fadeSamples < 32) {
+    return source;
+  }
+
+  const outLen = regionLen - fadeSamples;
+  const outBuf = audio.createBuffer(channels, outLen, sr);
+  for (let c = 0; c < channels; c++) {
+    const srcData = source.getChannelData(c);
+    const dstData = outBuf.getChannelData(c);
+    for (let i = 0; i < fadeSamples; i++) {
+      const t = i / fadeSamples;
+      const fadeIn = Math.sin(t * Math.PI * 0.5);
+      const fadeOut = Math.cos(t * Math.PI * 0.5);
+      dstData[i] = srcData[startSample + i]! * fadeIn + srcData[startSample + outLen + i]! * fadeOut;
+    }
+    for (let i = fadeSamples; i < outLen; i++) {
+      dstData[i] = srcData[startSample + i]!;
+    }
+  }
+  return outBuf;
+}
+
+function isSameOriginAudioUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (!/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(trimmed)) return true;
+  if (typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null") {
+    try {
+      return new URL(trimmed, window.location.href).origin === window.location.origin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function getGlobalAudioCtor(): (new () => ThreeAudioContextLike) | undefined {
@@ -393,6 +912,12 @@ const DEFAULT_AUDIO_CUE_LABELS: Readonly<Record<string, string>> = {
   heavy_skill: "重击",
   swing: "挥击",
   kill_announce: "终结",
+  start_light: "起步红灯",
+  lights_out: "发车绿灯",
+  gear_shift: "换挡",
+  drs: "DRS",
+  kerb: "路肩",
+  finish: "冲线",
   bgm: "背景音乐",
 };
 
@@ -408,13 +933,12 @@ class AudioDecodeStageError extends Error {
   }
 }
 
-async function decodeAudioAsset(
-  audio: ThreeAudioContextLike,
+async function fetchAudioAssetBytes(
   url: string,
   signal: AbortSignal,
   fetcher?: ThreeAudioBridgeFetcher,
   expectedSha256?: string,
-): Promise<{ buffer: AudioBuffer; sha256: string }> {
+): Promise<{ bytes: ArrayBuffer; sha256: string }> {
   signal.throwIfAborted();
   let res: ArrayBuffer | { readonly ok: boolean; readonly status?: number; arrayBuffer(): Promise<ArrayBuffer> };
   try {
@@ -444,12 +968,21 @@ async function decodeAudioAsset(
   if (expectedSha256 && sha256 !== expectedSha256.trim().toLowerCase()) {
     throw new AudioDecodeStageError("asset_digest_mismatch", "Audio asset SHA-256 mismatch");
   }
+  return { bytes: raw, sha256 };
+}
+
+async function decodeFetchedAudioBytes(
+  audio: ThreeAudioContextLike,
+  fetched: { bytes: ArrayBuffer; sha256: string },
+  signal: AbortSignal,
+): Promise<{ buffer: AudioBuffer; sha256: string }> {
+  signal.throwIfAborted();
   try {
-    const buffer = await untilAborted(decodeAudioBuffer(audio, raw), signal);
+    const buffer = await untilAborted(decodeAudioBuffer(audio, fetched.bytes), signal);
     if (!(buffer.duration > 0) || !Number.isFinite(buffer.duration)) {
       throw new AudioDecodeStageError("asset_decode_failed", "Decoded audio buffer is empty");
     }
-    return { buffer, sha256 };
+    return { buffer, sha256: fetched.sha256 };
   } catch (err) {
     if (signal.aborted) throw err;
     throw new AudioDecodeStageError("asset_decode_failed", "Audio asset decode failed");
@@ -499,25 +1032,99 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   const defaultDuckLevel = clamp(finiteOr(options.duckLevel, 0.32), 0.05, 1);
   const defaultDuckDurationSec = clamp(finiteOr(options.duckDurationSec, 0.45), 0.08, 3);
   const autoUnlockOnGesture = options.autoUnlockOnGesture ?? true;
+  const maxPreloadConcurrency = clamp(Math.floor(finiteOr(options.maxPreloadConcurrency, 4)), 1, 8);
+  const loudnessBalancing = options.loudnessBalancing ?? true;
+  const cueRoles = options.cueRoles ?? {};
+  const criticalSfxCues = new Set((options.criticalSfxCues ?? []).map((id) => id.trim()).filter(Boolean));
+  const defaultCriticalWaitWindowMs = clamp(finiteOr(options.criticalWaitWindowMs, 120), 10, 500);
+  const engineLayerSpecs: readonly ThreeAudioEngineLayerSpec[] = (options.engineLayers ?? [])
+    .filter((layer) => layer && typeof layer.id === "string" && layer.id.trim().length > 0 && Number.isFinite(layer.referenceRpm) && layer.referenceRpm > 0)
+    .map((layer) => ({
+      ...layer,
+      id: layer.id.trim(),
+      ...(layer.url?.trim() ? { url: layer.url.trim() } : {}),
+    }));
+  const tireLoopUrl = options.tireLoopUrl?.trim() || null;
+  const windLoopUrl = options.windLoopUrl?.trim() || null;
 
   let bgmVolume = clamp(finiteOr(options.bgmVolume, 0.34), 0, 1.5);
   let sfxVolume = clamp(finiteOr(options.sfxVolume, 0.85), 0, 1.5);
   let masterVolume = clamp(finiteOr(options.masterVolume, 0.85), 0, 1.5);
+  let engineVolume = clamp(finiteOr(options.engineVolume, 0.42), 0, 1.5);
+  let tireVolume = clamp(finiteOr(options.tireVolume, 0.28), 0, 1.5);
+  let windVolume = clamp(finiteOr(options.windVolume, 0.24), 0, 1.5);
   let muted = Boolean(options.muted);
   let disposed = false;
   let wantsAudio = true;
+  let resetGeneration = 0;
 
   let ctx: ThreeAudioContextLike | null = asContextLike(options.audioContext);
   let ownsContext = !ctx;
   let masterGain: ThreeAudioGainNodeLike | null = null;
   let bgmGain: ThreeAudioGainNodeLike | null = null;
   let sfxGain: ThreeAudioGainNodeLike | null = null;
+  let engineGain: ThreeAudioGainNodeLike | null = null;
+  let tireGain: ThreeAudioGainNodeLike | null = null;
+  let windGain: ThreeAudioGainNodeLike | null = null;
   let analyser: CombatAnalyserNodeLike | null = null;
   const analyserSamples = new Float32Array(256);
   let noiseBuffer: AudioBuffer | null = null;
   const busNodes: CombatAudioNodeLike[] = [];
 
-  // Decoded buffer caches (preserved across reset())
+  // Bounded-concurrency same-origin byte pre-fetch cache (works BEFORE AudioContext exists!)
+  let activeFetches = 0;
+  const fetchWaitQueue: Array<{
+    readonly signal: AbortSignal;
+    readonly onAbort: () => void;
+    readonly run: () => void;
+  }> = [];
+
+  function runWithFetchConcurrency<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const execute = async (): Promise<T> => {
+      try {
+        signal.throwIfAborted();
+        return await task();
+      } finally {
+        activeFetches = Math.max(0, activeFetches - 1);
+        while (fetchWaitQueue.length > 0 && activeFetches < maxPreloadConcurrency) {
+          const next = fetchWaitQueue.shift()!;
+          next.signal.removeEventListener("abort", next.onAbort);
+          if (next.signal.aborted) {
+            next.onAbort();
+            continue;
+          }
+          activeFetches += 1;
+          next.run();
+        }
+      }
+    };
+    if (activeFetches < maxPreloadConcurrency) {
+      activeFetches += 1;
+      return execute();
+    }
+    return new Promise<T>((resolve, reject) => {
+      const waiter = {
+        signal,
+        onAbort: () => {
+          const idx = fetchWaitQueue.indexOf(waiter);
+          if (idx >= 0) fetchWaitQueue.splice(idx, 1);
+          reject(signal.reason);
+        },
+        run: () => {
+          void execute().then(resolve, reject);
+        },
+      };
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
+      fetchWaitQueue.push(waiter);
+    });
+  }
+
+  // Raw pre-fetched byte caches + decoded buffer & loudness caches (preserved across reset())
+  const rawBytesCache = new Map<string, { bytes: ArrayBuffer; sha256: string }>();
+  const rawBytesPromises = new Map<string, Promise<{ bytes: ArrayBuffer; sha256: string }>>();
+  const loudnessProfiles = new Map<string, ThreeAudioLoudnessProfile>();
+
   let bgmBuffer: AudioBuffer | null = null;
   let bgmFailed = false;
   let bgmFadeInSec = defaultBgmFadeInSec;
@@ -526,6 +1133,54 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   const sfxBuffers = new Map<string, AudioBuffer>();
   const failedSfx = new Set<string>();
   const sfxLoadPromises = new Map<string, Promise<void>>();
+
+  // Continuous engine / tire / wind buffers and active nodes
+  const engineBuffers = new Map<string, AudioBuffer>();
+  const failedEngineLayers = new Set<string>();
+  const engineLoadPromises = new Map<string, Promise<void>>();
+  let tireBuffer: AudioBuffer | null = null;
+  let windBuffer: AudioBuffer | null = null;
+  let tireLoadPromise: Promise<void> | null = null;
+  let windLoadPromise: Promise<void> | null = null;
+
+  interface ActiveEngineLayerInstance {
+    readonly spec: ThreeAudioEngineLayerSpec;
+    readonly source: ThreeAudioBufferSourceLike;
+    readonly gain: ThreeAudioGainNodeLike;
+  }
+  interface ActiveFallbackEngineSynth {
+    readonly osc1: CombatOscillatorLike;
+    readonly osc2: CombatOscillatorLike;
+    readonly filter: ReturnType<ThreeAudioContextLike["createBiquadFilter"]>;
+    readonly gain: ThreeAudioGainNodeLike;
+  }
+  interface ActiveSurfaceBusLoop {
+    readonly source: ThreeAudioBufferSourceLike;
+    readonly filter: ReturnType<ThreeAudioContextLike["createBiquadFilter"]> | null;
+    readonly gain: ThreeAudioGainNodeLike;
+    readonly usingAsset: boolean;
+  }
+
+  let enginePlaying = false;
+  let engineDesiredState: ThreeAudioEngineState | null = null;
+  let lastEngineGear: number | undefined;
+  let lastEngineRpm = 0;
+  let engineDuckUntilTime = 0;
+  let engineDuckCount = 0;
+  const activeEngineLayers = new Map<string, ActiveEngineLayerInstance>();
+  let fallbackEngineSynth: ActiveFallbackEngineSynth | null = null;
+  let activeTireLoop: ActiveSurfaceBusLoop | null = null;
+  let activeWindLoop: ActiveSurfaceBusLoop | null = null;
+
+  // Pending critical-cue short rhythm waits (cleared on reset / dispose / mute)
+  interface PendingCriticalCue {
+    readonly cueId: string;
+    readonly generation: number;
+    readonly timer: ReturnType<typeof setTimeout>;
+    settled: boolean;
+    cancel: () => void;
+  }
+  const pendingCriticalCues = new Set<PendingCriticalCue>();
 
   // Active playback state
   let bgmSource: ThreeAudioBufferSourceLike | null = null;
@@ -539,7 +1194,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   interface MutableCueProvenance {
     readonly cueId: string;
     readonly label: string;
-    readonly kind: "sfx" | "bgm";
+    readonly kind: "sfx" | "bgm" | "engine";
     assetPath?: string;
     assetSha256?: string;
     operationId?: string;
@@ -551,6 +1206,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     playCount: number;
     assetPlayCount: number;
     fallbackPlayCount: number;
+    appliedGainDb?: number;
+    activeRmsDbfs?: number;
+    truePeakDbfs?: number;
   }
 
   const cueLabels = options.cueLabels ?? {};
@@ -568,25 +1226,31 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     return label || (Object.hasOwn(DEFAULT_AUDIO_CUE_LABELS, cueId) ? DEFAULT_AUDIO_CUE_LABELS[cueId]! : cueId);
   }
 
-  const cueKey = (cueId: string, kind: "sfx" | "bgm"): string =>
-    kind === "sfx" && (cueId === "bgm" || cueId.startsWith("sfx:")) ? `sfx:${cueId}` : cueId;
+  const cueKey = (cueId: string, kind: "sfx" | "bgm" | "engine"): string =>
+    kind === "engine"
+      ? `engine:${cueId}`
+      : kind === "sfx" && (cueId === "bgm" || cueId.startsWith("sfx:") || cueId.startsWith("engine:"))
+        ? `sfx:${cueId}`
+        : cueId;
   const evidencePath = (url: string | undefined): string | undefined =>
     url && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(url) ? url.split(/[?#]/, 1)[0] : undefined;
 
   function getOrCreateCueProvenance(
     cueId: string,
-    kind: "sfx" | "bgm",
+    kind: "sfx" | "bgm" | "engine",
     assetPath?: string,
+    explicitLabel?: string,
+    explicitOperationId?: string,
   ): MutableCueProvenance {
     const key = cueKey(cueId, kind);
     const existing = cueProvenanceMap.get(key);
     if (existing && (assetPath === undefined || evidencePath(assetPath) === existing.assetPath)) return existing;
     const bound = kind !== "bgm" || assetPath === manifestBgmPath;
-    const operationId = bound ? options.cueOperationIds?.[cueId] : undefined;
+    const operationId = explicitOperationId ?? (bound ? options.cueOperationIds?.[cueId] : undefined);
     const safePath = evidencePath(assetPath);
     const created: MutableCueProvenance = {
       cueId,
-      label: resolveCueLabel(cueId),
+      label: explicitLabel?.trim() || resolveCueLabel(cueId),
       kind,
       ...(safePath ? { assetPath: safePath } : {}),
       ...(typeof operationId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(operationId) ? { operationId } : {}),
@@ -604,6 +1268,11 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   }
   for (const [cueId, url] of sfxUrlMap.entries()) {
     getOrCreateCueProvenance(cueId, "sfx", url);
+  }
+  for (const layer of engineLayerSpecs) {
+    if (layer.url) {
+      getOrCreateCueProvenance(layer.id, "engine", layer.url, layer.label, layer.operationId);
+    }
   }
 
   function isAudioUnlockedNow(): boolean {
@@ -760,6 +1429,17 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       if (audio.createDynamicsCompressor) {
         const comp = audio.createDynamicsCompressor();
         busNodes.push(comp);
+        // Configure as a transparent fast true-peak safety limiter on real Web Audio nodes.
+        const now = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        try {
+          if (comp.threshold && typeof comp.threshold.setValueAtTime === "function") comp.threshold.setValueAtTime(-2, now);
+          if (comp.knee && typeof comp.knee.setValueAtTime === "function") comp.knee.setValueAtTime(4, now);
+          if (comp.ratio && typeof comp.ratio.setValueAtTime === "function") comp.ratio.setValueAtTime(12, now);
+          if (comp.attack && typeof comp.attack.setValueAtTime === "function") comp.attack.setValueAtTime(0.002, now);
+          if (comp.release && typeof comp.release.setValueAtTime === "function") comp.release.setValueAtTime(0.08, now);
+        } catch {
+          // Minimal test compressors without AudioParams keep default routing.
+        }
         outputTail.connect(comp);
         outputTail = comp;
       }
@@ -802,10 +1482,356 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         }
       }
       busNodes.length = 0;
-      masterGain = bgmGain = sfxGain = null;
+      masterGain = bgmGain = sfxGain = engineGain = tireGain = windGain = null;
       analyser = null;
       noiseBuffer = null;
       return false;
+    }
+  }
+
+  function ensureVehicleBuses(audio: ThreeAudioContextLike): boolean {
+    if (!ensureBus(audio) || !masterGain) return false;
+    if (engineGain && tireGain && windGain) return true;
+    try {
+      const eng = audio.createGain();
+      busNodes.push(eng);
+      eng.gain.value = engineVolume;
+      eng.connect(masterGain);
+
+      const tire = audio.createGain();
+      busNodes.push(tire);
+      tire.gain.value = tireVolume;
+      tire.connect(masterGain);
+
+      const wind = audio.createGain();
+      busNodes.push(wind);
+      wind.gain.value = windVolume;
+      wind.connect(masterGain);
+
+      engineGain = eng;
+      tireGain = tire;
+      windGain = wind;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearPendingCriticalCues(): void {
+    for (const pending of [...pendingCriticalCues]) {
+      pending.cancel();
+    }
+    pendingCriticalCues.clear();
+  }
+
+  function stopEngineSources(): void {
+    enginePlaying = false;
+    engineDuckUntilTime = 0;
+    lastEngineGear = undefined;
+    for (const inst of activeEngineLayers.values()) {
+      inst.source.onended = null;
+      try { inst.source.stop(); } catch { /* ignore */ }
+      try { inst.source.disconnect(); } catch { /* ignore */ }
+      try { inst.gain.disconnect(); } catch { /* ignore */ }
+    }
+    activeEngineLayers.clear();
+    if (fallbackEngineSynth) {
+      const fb = fallbackEngineSynth;
+      fallbackEngineSynth = null;
+      try { fb.osc1.stop(); } catch { /* ignore */ }
+      try { fb.osc2.stop(); } catch { /* ignore */ }
+      try { fb.osc1.disconnect(); } catch { /* ignore */ }
+      try { fb.osc2.disconnect(); } catch { /* ignore */ }
+      try { fb.filter.disconnect(); } catch { /* ignore */ }
+      try { fb.gain.disconnect(); } catch { /* ignore */ }
+    }
+    for (const surfaceLoop of [activeTireLoop, activeWindLoop]) {
+      if (!surfaceLoop) continue;
+      surfaceLoop.source.onended = null;
+      try { surfaceLoop.source.stop(); } catch { /* ignore */ }
+      try { surfaceLoop.source.disconnect(); } catch { /* ignore */ }
+      try { surfaceLoop.filter?.disconnect(); } catch { /* ignore */ }
+      try { surfaceLoop.gain.disconnect(); } catch { /* ignore */ }
+    }
+    activeTireLoop = null;
+    activeWindLoop = null;
+  }
+
+  function smoothParam(param: ThreeAudioParamLike, target: number, now: number, timeConstant = 0.035): void {
+    if (typeof param.setTargetAtTime === "function") {
+      param.setTargetAtTime(target, now, timeConstant);
+      param.value = target;
+    } else if (typeof param.linearRampToValueAtTime === "function") {
+      param.linearRampToValueAtTime(target, now + Math.max(0.015, timeConstant * 1.4));
+      param.value = target;
+    } else {
+      param.setValueAtTime(target, now);
+    }
+  }
+
+  function applyEngineDuck(duckLevel = 0.52, duckDurationSec = 0.28): void {
+    if (!enginePlaying || muted || !engineVolume || !engineGain || !ctx || ctx.state !== "running") return;
+    const now = ctx.currentTime;
+    if (!Number.isFinite(now)) return;
+    const dur = clamp(finiteOr(duckDurationSec, 0.28), 0.08, 2.0);
+    const level = clamp(finiteOr(duckLevel, 0.52), 0.12, 1.0);
+    if (level >= 0.99) return;
+    const duckedGain = Math.max(0.0001, engineVolume * level);
+    const attackSec = Math.min(0.02, dur * 0.2);
+    const holdSec = Math.min(0.1, dur * 0.35);
+    const restoreTime = Math.max(engineDuckUntilTime, now + dur);
+
+    try {
+      const currentVal =
+        Number.isFinite(engineGain.gain.value) && engineGain.gain.value > 0
+          ? Math.min(engineVolume, engineGain.gain.value)
+          : engineVolume;
+      if (engineGain.gain.cancelAndHoldAtTime) {
+        engineGain.gain.cancelAndHoldAtTime(now);
+      } else {
+        engineGain.gain.cancelScheduledValues?.(now);
+        engineGain.gain.setValueAtTime(Math.max(0.0001, currentVal), now);
+      }
+      scheduleRamp(engineGain.gain, duckedGain, now + attackSec);
+      if (holdSec > attackSec && now + holdSec < restoreTime) {
+        engineGain.gain.setValueAtTime(duckedGain, now + holdSec);
+      }
+      scheduleRamp(engineGain.gain, engineVolume, restoreTime);
+      engineDuckUntilTime = restoreTime;
+      engineDuckCount += 1;
+    } catch {
+      // Never throw on ducking param ramps
+    }
+  }
+
+  function computeEngineLayerWeight(spec: ThreeAudioEngineLayerSpec, rpm: number): number {
+    const fade = Math.max(200, finiteOr(spec.fadeWidthRpm, 1500));
+    let weight = 1;
+    if (spec.minRpm !== undefined && Number.isFinite(spec.minRpm)) {
+      if (rpm <= spec.minRpm - fade) return 0;
+      if (rpm < spec.minRpm) {
+        const t = clamp((rpm - (spec.minRpm - fade)) / fade, 0, 1);
+        weight *= Math.sin(t * Math.PI * 0.5);
+      }
+    }
+    if (spec.maxRpm !== undefined && Number.isFinite(spec.maxRpm)) {
+      if (rpm >= spec.maxRpm + fade) return 0;
+      if (rpm > spec.maxRpm) {
+        const t = clamp((spec.maxRpm + fade - rpm) / fade, 0, 1);
+        weight *= Math.sin(t * Math.PI * 0.5);
+      }
+    }
+    return weight;
+  }
+
+  function ensureRunningEngineGraphs(audio: ThreeAudioContextLike): void {
+    if (disposed || muted || !wantsAudio || audio.state !== "running") return;
+    if (!ensureVehicleBuses(audio) || !engineGain || !tireGain || !windGain) return;
+    const now = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+
+    // 1. Start decoded real/generated looping engine layers
+    let hasDecodedEngineLayer = false;
+    for (const spec of engineLayerSpecs) {
+      const buf = engineBuffers.get(spec.id);
+      if (!buf) continue;
+      hasDecodedEngineLayer = true;
+      if (activeEngineLayers.has(spec.id)) continue;
+      try {
+        const src = audio.createBufferSource();
+        const g = audio.createGain();
+        src.buffer = buf;
+        src.loop = true;
+        g.gain.setValueAtTime(0.0001, now);
+        src.connect(g);
+        g.connect(engineGain);
+        src.start(now);
+        activeEngineLayers.set(spec.id, { spec, source: src, gain: g });
+        const rec = getOrCreateCueProvenance(spec.id, "engine", spec.url, spec.label, spec.operationId);
+        rec.loaded = true;
+        rec.lastOutcome = "asset";
+        delete rec.fallbackReason;
+        delete rec.warningMessage;
+        rec.playCount += 1;
+        rec.assetPlayCount += 1;
+      } catch {
+        // Isolate individual layer startup failure
+      }
+    }
+
+    // 2. Smoothly retire offline fallback engine synth once real engine assets are running,
+    // or start lightweight offline harmonic engine synth when no real engine layer is ready yet.
+    if (hasDecodedEngineLayer && fallbackEngineSynth) {
+      const fb = fallbackEngineSynth;
+      fallbackEngineSynth = null;
+      try { fb.gain.gain.setValueAtTime(0, now); } catch { /* ignore */ }
+      try { fb.osc1.stop(); } catch { /* ignore */ }
+      try { fb.osc2.stop(); } catch { /* ignore */ }
+      try { fb.osc1.disconnect(); } catch { /* ignore */ }
+      try { fb.osc2.disconnect(); } catch { /* ignore */ }
+      try { fb.filter.disconnect(); } catch { /* ignore */ }
+      try { fb.gain.disconnect(); } catch { /* ignore */ }
+    } else if (!hasDecodedEngineLayer && !fallbackEngineSynth) {
+      try {
+        const osc1 = audio.createOscillator();
+        const osc2 = audio.createOscillator();
+        const flt = audio.createBiquadFilter();
+        const g = audio.createGain();
+        osc1.type = "sawtooth";
+        osc2.type = "triangle";
+        osc1.frequency.setValueAtTime(95, now);
+        osc2.frequency.setValueAtTime(190, now);
+        flt.type = "lowpass";
+        flt.frequency.setValueAtTime(420, now);
+        flt.Q.setValueAtTime(1.8, now);
+        g.gain.setValueAtTime(0.0001, now);
+        osc1.connect(flt);
+        osc2.connect(flt);
+        flt.connect(g);
+        g.connect(engineGain);
+        osc1.start(now);
+        osc2.start(now);
+        fallbackEngineSynth = { osc1, osc2, filter: flt, gain: g };
+        for (const spec of engineLayerSpecs) {
+          if (!spec.url) continue;
+          const rec = getOrCreateCueProvenance(spec.id, "engine", spec.url, spec.label, spec.operationId);
+          rec.lastOutcome = "fallback";
+          rec.playCount += 1;
+          rec.fallbackPlayCount += 1;
+          const reason = rec.loadErrorReason ?? "asset_not_loaded";
+          emitPlaybackFallback(rec, reason, "fallback");
+        }
+      } catch {
+        // Keep resilient on minimal contexts
+      }
+    }
+
+    // 3. Independent tire scrub bus (decoded tire loop asset or filtered noise loop)
+    if (!activeTireLoop && (tireBuffer || noiseBuffer)) {
+      try {
+        const src = audio.createBufferSource();
+        const g = audio.createGain();
+        const usingAsset = Boolean(tireBuffer);
+        src.buffer = tireBuffer ?? noiseBuffer!;
+        src.loop = true;
+        g.gain.setValueAtTime(0.0001, now);
+        let filter: ReturnType<ThreeAudioContextLike["createBiquadFilter"]> | null = null;
+        if (!usingAsset) {
+          filter = audio.createBiquadFilter();
+          filter.type = "bandpass";
+          filter.frequency.setValueAtTime(1150, now);
+          filter.Q.setValueAtTime(2.4, now);
+          src.connect(filter);
+          filter.connect(g);
+        } else {
+          src.connect(g);
+        }
+        g.connect(tireGain);
+        src.start(now);
+        activeTireLoop = { source: src, filter, gain: g, usingAsset };
+      } catch {
+        // Ignore
+      }
+    }
+
+    // 4. Independent wind/aero bus (decoded wind loop asset or bandpass noise loop)
+    if (!activeWindLoop && (windBuffer || noiseBuffer)) {
+      try {
+        const src = audio.createBufferSource();
+        const g = audio.createGain();
+        const usingAsset = Boolean(windBuffer);
+        src.buffer = windBuffer ?? noiseBuffer!;
+        src.loop = true;
+        g.gain.setValueAtTime(0.0001, now);
+        let filter: ReturnType<ThreeAudioContextLike["createBiquadFilter"]> | null = null;
+        if (!usingAsset) {
+          filter = audio.createBiquadFilter();
+          filter.type = "bandpass";
+          filter.frequency.setValueAtTime(420, now);
+          filter.Q.setValueAtTime(1.1, now);
+          src.connect(filter);
+          filter.connect(g);
+        } else {
+          src.connect(g);
+        }
+        g.connect(windGain);
+        src.start(now);
+        activeWindLoop = { source: src, filter, gain: g, usingAsset };
+      } catch {
+        // Ignore
+      }
+    }
+
+    enginePlaying = activeEngineLayers.size > 0 || Boolean(fallbackEngineSynth);
+  }
+
+  function applyEngineParameters(state: ThreeAudioEngineState): void {
+    engineDesiredState = state;
+    if (disposed || state.active === false) {
+      stopEngineSources();
+      return;
+    }
+    const rpm = clamp(finiteOr(state.rpm, 1800), 600, 22000);
+    lastEngineRpm = rpm;
+    const throttle = clamp(finiteOr(state.throttle, 0.5), 0, 1);
+    const speedNorm = clamp(finiteOr(state.speedNormalized, 0), 0, 1);
+    const tireSlip = state.grounded === false ? 0 : clamp(finiteOr(state.tireSlip, 0), 0, 1);
+    const drsActive = Boolean(state.drsActive);
+    const gearChanged =
+      state.gear !== undefined && lastEngineGear !== undefined && state.gear !== lastEngineGear;
+    if (state.gear !== undefined) lastEngineGear = state.gear;
+
+    if (muted || !wantsAudio || !ctx || ctx.state !== "running") return;
+    ensureRunningEngineGraphs(ctx);
+    if (!enginePlaying) return;
+
+    const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+    resetQuietUntilAudioTime = 0;
+
+    // Brief seamless-shift torque-cut dip when changing gear so shift SFX reads crisply
+    if (gearChanged) {
+      applyEngineDuck(0.68, 0.085);
+    }
+
+    if (activeEngineLayers.size > 0) {
+      for (const inst of activeEngineLayers.values()) {
+        const minRate = clamp(finiteOr(inst.spec.minPlaybackRate, 0.55), 0.25, 1.0);
+        const maxRate = clamp(finiteOr(inst.spec.maxPlaybackRate, 1.85), 1.0, 3.0);
+        const targetRate = clamp(rpm / inst.spec.referenceRpm, minRate, maxRate);
+        if (inst.source.playbackRate) {
+          smoothParam(inst.source.playbackRate, targetRate, now, 0.035);
+        }
+        const weight = computeEngineLayerWeight(inst.spec, rpm);
+        const loadWeight = clamp(finiteOr(inst.spec.loadGainWeight, 0.35), 0, 0.8);
+        const loadFactor = (1 - loadWeight) + loadWeight * throttle;
+        const baseGain = clamp(finiteOr(inst.spec.gain, 1.0), 0, 2.0);
+        const profile = loudnessProfiles.get(`engine:${inst.spec.id}`);
+        const compGain = profile ? profile.gainLinear : 1.0;
+        const targetGain = clamp(weight * loadFactor * baseGain * compGain, 0.0001, 1.5);
+        smoothParam(inst.gain.gain, targetGain, now, 0.04);
+      }
+    } else if (fallbackEngineSynth) {
+      const fundamentalHz = clamp(55 + (rpm / 15000) * 380, 48, 520);
+      smoothParam(fallbackEngineSynth.osc1.frequency, fundamentalHz, now, 0.035);
+      smoothParam(fallbackEngineSynth.osc2.frequency, fundamentalHz * 1.995, now, 0.035);
+      smoothParam(fallbackEngineSynth.filter.frequency, 280 + fundamentalHz * (1.8 + throttle * 1.6), now, 0.04);
+      smoothParam(fallbackEngineSynth.gain.gain, clamp(0.12 + throttle * 0.16, 0.0001, 0.35), now, 0.04);
+    }
+
+    if (activeTireLoop) {
+      const tireLevel = tireSlip > 0.03 ? clamp(tireSlip * tireSlip * 0.85, 0.0001, 0.9) : 0.0001;
+      smoothParam(activeTireLoop.gain.gain, tireLevel, now, 0.035);
+      if (activeTireLoop.filter) {
+        smoothParam(activeTireLoop.filter.frequency, 820 + tireSlip * 1350, now, 0.04);
+      }
+    }
+
+    if (activeWindLoop) {
+      const aeroBoost = drsActive ? 1.22 : 1.0;
+      const windLevel = speedNorm > 0.05 ? clamp(Math.pow(speedNorm, 1.6) * 0.72 * aeroBoost, 0.0001, 0.9) : 0.0001;
+      smoothParam(activeWindLoop.gain.gain, windLevel, now, 0.05);
+      if (activeWindLoop.filter) {
+        smoothParam(activeWindLoop.filter.frequency, 260 + speedNorm * (drsActive ? 1400 : 950), now, 0.05);
+      }
     }
   }
 
@@ -824,11 +1850,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       src.connect(bgmGain);
 
       bgmGain.gain.cancelScheduledValues?.(now);
-      if (bgmFadeInSec > 0.01 && bgmVolume > 0) {
+      const bgmCompGain = loudnessProfiles.get("bgm")?.gainLinear ?? 1.0;
+      const effectiveBgmVol = clamp(bgmVolume * bgmCompGain, 0, 1.5);
+      if (bgmFadeInSec > 0.01 && effectiveBgmVol > 0) {
         bgmGain.gain.setValueAtTime(0.0001, now);
-        scheduleRamp(bgmGain.gain, bgmVolume, now + bgmFadeInSec);
+        scheduleRamp(bgmGain.gain, effectiveBgmVol, now + bgmFadeInSec);
       } else {
-        bgmGain.gain.setValueAtTime(bgmVolume, now);
+        bgmGain.gain.setValueAtTime(effectiveBgmVol, now);
       }
 
       src.onended = () => {
@@ -866,13 +1894,19 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     }
   }
 
+  function getEffectiveBgmVolume(): number {
+    const bgmCompGain = loudnessProfiles.get("bgm")?.gainLinear ?? 1.0;
+    return clamp(bgmVolume * bgmCompGain, 0, 1.5);
+  }
+
   function applyBgmDuck(opts?: ThreeAudioBridgePlaySfxOptions): void {
-    if (!opts?.duckBgm || !bgmPlaying || muted || !bgmVolume || !bgmGain || !ctx || ctx.state !== "running") return;
+    const effectiveBgmVol = getEffectiveBgmVolume();
+    if (!opts?.duckBgm || !bgmPlaying || muted || !effectiveBgmVol || !bgmGain || !ctx || ctx.state !== "running") return;
     const now = ctx.currentTime;
     if (!Number.isFinite(now)) return;
     const dur = clamp(finiteOr(opts.duckDurationSec, defaultDuckDurationSec), 0.08, 3);
     const level = clamp(finiteOr(opts.duckLevel, defaultDuckLevel), 0.05, 1);
-    const duckedGain = Math.max(0.0001, bgmVolume * level);
+    const duckedGain = Math.max(0.0001, effectiveBgmVol * level);
     const attackSec = Math.min(0.03, dur * 0.25);
     const holdSec = Math.min(0.14, dur * 0.35);
     const restoreTime = Math.max(bgmDuckUntilTime, now + dur);
@@ -880,8 +1914,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     try {
       // Read live computed value BEFORE cancelling scheduled automation to avoid audible snaps
       const currentVal = Number.isFinite(bgmGain.gain.value) && bgmGain.gain.value > 0
-        ? Math.min(bgmVolume, bgmGain.gain.value)
-        : bgmVolume;
+        ? Math.min(effectiveBgmVol, bgmGain.gain.value)
+        : effectiveBgmVol;
       if (bgmGain.gain.cancelAndHoldAtTime) {
         bgmGain.gain.cancelAndHoldAtTime(now);
       } else {
@@ -892,7 +1926,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       if (holdSec > attackSec && now + holdSec < restoreTime) {
         bgmGain.gain.setValueAtTime(duckedGain, now + holdSec);
       }
-      scheduleRamp(bgmGain.gain, bgmVolume, restoreTime);
+      scheduleRamp(bgmGain.gain, effectiveBgmVol, restoreTime);
       bgmDuckUntilTime = restoreTime;
       duckCount += 1;
     } catch {
@@ -900,20 +1934,111 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     }
   }
 
+  function fetchCachedAssetBytes(
+    cacheKey: string,
+    url: string,
+    signal: AbortSignal,
+    expectedSha256?: string,
+  ): Promise<{ bytes: ArrayBuffer; sha256: string }> {
+    const cached = rawBytesCache.get(cacheKey);
+    if (cached) return Promise.resolve(cached);
+    const inflight = rawBytesPromises.get(cacheKey);
+    if (inflight) return inflight;
+    const p = runWithFetchConcurrency(signal, () =>
+      fetchAudioAssetBytes(url, signal, options.fetcher, expectedSha256),
+    ).then(
+      (result) => {
+        if (!disposed && !signal.aborted) {
+          rawBytesCache.set(cacheKey, result);
+        }
+        rawBytesPromises.delete(cacheKey);
+        return result;
+      },
+      (err) => {
+        rawBytesPromises.delete(cacheKey);
+        throw err;
+      },
+    );
+    rawBytesPromises.set(cacheKey, p);
+    return p;
+  }
+
+  function preloadBgmBytesOnly(): Promise<void> {
+    if (!bgmUrl || bgmBuffer || bgmFailed) return Promise.resolve();
+    const cacheKey = `bgm:${bgmUrl}`;
+    if (rawBytesCache.has(cacheKey)) return Promise.resolve();
+    const expectedSha = bgmUrl === manifestBgmPath ? options.bgmAssetSha256 ?? cueAssetDigests.bgm : undefined;
+    return fetchCachedAssetBytes(cacheKey, bgmUrl, sfxLoadController.signal, expectedSha)
+      .then(() => undefined)
+      .catch(() => {
+        // Defer error reporting until decode/play so transient pre-unlock failures surface cleanly on loadBgmAsset.
+      });
+  }
+
+  function preloadSfxBytesOnly(cueId: string, url: string): Promise<void> {
+    if (sfxBuffers.has(cueId) || failedSfx.has(cueId)) return Promise.resolve();
+    const cacheKey = `sfx:${cueId}:${url}`;
+    if (rawBytesCache.has(cacheKey)) return Promise.resolve();
+    const digest = Object.hasOwn(cueAssetDigests, cueId) ? cueAssetDigests[cueId] : undefined;
+    return fetchCachedAssetBytes(cacheKey, url, sfxLoadController.signal, digest)
+      .then(() => undefined)
+      .catch(() => {
+        // Defer error reporting until decode/play.
+      });
+  }
+
+  function preloadEngineBytesOnly(spec: ThreeAudioEngineLayerSpec): Promise<void> {
+    if (!spec.url || engineBuffers.has(spec.id) || failedEngineLayers.has(spec.id)) return Promise.resolve();
+    const cacheKey = `engine:${spec.id}:${spec.url}`;
+    if (rawBytesCache.has(cacheKey)) return Promise.resolve();
+    return fetchCachedAssetBytes(cacheKey, spec.url, sfxLoadController.signal, spec.assetSha256)
+      .then(() => undefined)
+      .catch(() => {
+        // Defer error reporting until decode/play.
+      });
+  }
+
+  function preloadAllSameOriginBytes(): Promise<void> {
+    if (disposed) return Promise.resolve();
+    const tasks: Promise<void>[] = [];
+    if (bgmUrl && isSameOriginAudioUrl(bgmUrl)) tasks.push(preloadBgmBytesOnly());
+    for (const [cueId, url] of sfxUrlMap.entries()) {
+      if (isSameOriginAudioUrl(url)) tasks.push(preloadSfxBytesOnly(cueId, url));
+    }
+    for (const spec of engineLayerSpecs) {
+      if (spec.url && isSameOriginAudioUrl(spec.url)) tasks.push(preloadEngineBytesOnly(spec));
+    }
+    if (tireLoopUrl && isSameOriginAudioUrl(tireLoopUrl)) {
+      tasks.push(fetchCachedAssetBytes(`surface:tire:${tireLoopUrl}`, tireLoopUrl, sfxLoadController.signal).then(() => undefined).catch(() => {}));
+    }
+    if (windLoopUrl && isSameOriginAudioUrl(windLoopUrl)) {
+      tasks.push(fetchCachedAssetBytes(`surface:wind:${windLoopUrl}`, windLoopUrl, sfxLoadController.signal).then(() => undefined).catch(() => {}));
+    }
+    return Promise.all(tasks).then(() => undefined);
+  }
+
   function loadBgmAsset(audio: ThreeAudioContextLike): Promise<void> {
     if (!bgmUrl || bgmBuffer || bgmFailed) return Promise.resolve();
     if (bgmLoad) return bgmLoad.promise;
     const controller = new AbortController();
     const url = bgmUrl;
+    const cacheKey = `bgm:${url}`;
     const bgmRec = getOrCreateCueProvenance("bgm", "bgm", url);
     const promise = (async () => {
       try {
         const expectedSha = url === manifestBgmPath ? options.bgmAssetSha256 ?? cueAssetDigests.bgm : undefined;
-        const decoded = await decodeAudioAsset(audio, url, controller.signal, options.fetcher, expectedSha);
+        const fetched = await fetchCachedAssetBytes(cacheKey, url, controller.signal, expectedSha);
+        const decoded = await decodeFetchedAudioBytes(audio, fetched, controller.signal);
         if (controller.signal.aborted || disposed || isContextClosed(audio)) return;
+        const dynamics = analyzeAudioBufferDynamics(decoded.buffer);
+        const profile = computeLoudnessCompensation(dynamics, cueRoles.bgm ?? "bgm", loudnessBalancing);
+        loudnessProfiles.set("bgm", profile);
         bgmBuffer = decoded.buffer;
         bgmRec.loaded = true;
         bgmRec.assetSha256 = decoded.sha256;
+        bgmRec.appliedGainDb = profile.appliedGainDb;
+        bgmRec.activeRmsDbfs = dynamics.activeRmsDbfs;
+        bgmRec.truePeakDbfs = dynamics.truePeakDbfs;
         delete bgmRec.loadErrorReason;
         if (ctx === audio) startBgmInternal();
       } catch (err) {
@@ -939,14 +2064,23 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const inflight = sfxLoadPromises.get(cueId);
     if (inflight) return inflight;
     const rec = getOrCreateCueProvenance(cueId, "sfx", url);
+    const cacheKey = `sfx:${cueId}:${url}`;
     const p = (async () => {
       try {
         const digest = Object.hasOwn(cueAssetDigests, cueId) ? cueAssetDigests[cueId] : undefined;
-        const decoded = await decodeAudioAsset(audio, url, sfxLoadController.signal, options.fetcher, digest);
+        const fetched = await fetchCachedAssetBytes(cacheKey, url, sfxLoadController.signal, digest);
+        const decoded = await decodeFetchedAudioBytes(audio, fetched, sfxLoadController.signal);
         if (disposed || isContextClosed(audio)) return;
+        const role = Object.hasOwn(cueRoles, cueId) ? cueRoles[cueId]! : inferAudioAssetRole(cueId);
+        const dynamics = analyzeAudioBufferDynamics(decoded.buffer);
+        const profile = computeLoudnessCompensation(dynamics, role, loudnessBalancing);
+        loudnessProfiles.set(cueId, profile);
         sfxBuffers.set(cueId, decoded.buffer);
         rec.loaded = true;
         rec.assetSha256 = decoded.sha256;
+        rec.appliedGainDb = profile.appliedGainDb;
+        rec.activeRmsDbfs = dynamics.activeRmsDbfs;
+        rec.truePeakDbfs = dynamics.truePeakDbfs;
         delete rec.loadErrorReason;
       } catch (err) {
         if (!disposed) {
@@ -966,6 +2100,81 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     return p;
   }
 
+  function loadEngineLayerAsset(audio: ThreeAudioContextLike, spec: ThreeAudioEngineLayerSpec): Promise<void> {
+    if (!spec.url || engineBuffers.has(spec.id) || failedEngineLayers.has(spec.id)) return Promise.resolve();
+    const inflight = engineLoadPromises.get(spec.id);
+    if (inflight) return inflight;
+    const rec = getOrCreateCueProvenance(spec.id, "engine", spec.url, spec.label, spec.operationId);
+    const cacheKey = `engine:${spec.id}:${spec.url}`;
+    const p = (async () => {
+      try {
+        const fetched = await fetchCachedAssetBytes(cacheKey, spec.url!, sfxLoadController.signal, spec.assetSha256);
+        const decoded = await decodeFetchedAudioBytes(audio, fetched, sfxLoadController.signal);
+        if (disposed || isContextClosed(audio)) return;
+        const seamless = buildSeamlessLoopBuffer(audio, decoded.buffer, {
+          ...(spec.loopStartSec !== undefined ? { loopStartSec: spec.loopStartSec } : {}),
+          ...(spec.loopEndSec !== undefined ? { loopEndSec: spec.loopEndSec } : {}),
+          ...(spec.loopCrossfadeSec !== undefined ? { crossfadeSec: spec.loopCrossfadeSec } : {}),
+        });
+        const dynamics = analyzeAudioBufferDynamics(seamless);
+        const profile = computeLoudnessCompensation(dynamics, "engine_loop", loudnessBalancing);
+        loudnessProfiles.set(`engine:${spec.id}`, profile);
+        engineBuffers.set(spec.id, seamless);
+        rec.loaded = true;
+        rec.assetSha256 = decoded.sha256;
+        rec.appliedGainDb = profile.appliedGainDb;
+        rec.activeRmsDbfs = dynamics.activeRmsDbfs;
+        rec.truePeakDbfs = dynamics.truePeakDbfs;
+        delete rec.loadErrorReason;
+        if (ctx === audio && engineDesiredState && engineDesiredState.active !== false && !muted) {
+          applyEngineParameters(engineDesiredState);
+        }
+      } catch (err) {
+        if (!disposed) {
+          failedEngineLayers.add(spec.id);
+          const reason: ThreeAudioFallbackReason =
+            err instanceof AudioDecodeStageError ? err.reason : "asset_decode_failed";
+          rec.loaded = false;
+          rec.loadErrorReason = reason;
+          rec.lastOutcome = "fallback";
+          emitPlaybackFallback(rec, reason, "fallback");
+        }
+      } finally {
+        engineLoadPromises.delete(spec.id);
+      }
+    })();
+    engineLoadPromises.set(spec.id, p);
+    return p;
+  }
+
+  function loadSurfaceLoopAsset(audio: ThreeAudioContextLike, kind: "tire" | "wind", url: string): Promise<void> {
+    if (kind === "tire" && (tireBuffer || tireLoadPromise)) return tireLoadPromise ?? Promise.resolve();
+    if (kind === "wind" && (windBuffer || windLoadPromise)) return windLoadPromise ?? Promise.resolve();
+    const cacheKey = `surface:${kind}:${url}`;
+    const p = (async () => {
+      try {
+        const fetched = await fetchCachedAssetBytes(cacheKey, url, sfxLoadController.signal);
+        const decoded = await decodeFetchedAudioBytes(audio, fetched, sfxLoadController.signal);
+        if (disposed || isContextClosed(audio)) return;
+        const seamless = buildSeamlessLoopBuffer(audio, decoded.buffer);
+        if (kind === "tire") tireBuffer = seamless;
+        else windBuffer = seamless;
+        if (ctx === audio && engineDesiredState && engineDesiredState.active !== false && !muted) {
+          stopEngineSources();
+          applyEngineParameters(engineDesiredState);
+        }
+      } catch {
+        // Fallback filtered noise surface bus remains active seamlessly
+      } finally {
+        if (kind === "tire") tireLoadPromise = null;
+        else windLoadPromise = null;
+      }
+    })();
+    if (kind === "tire") tireLoadPromise = p;
+    else windLoadPromise = p;
+    return p;
+  }
+
   function loadAllConfiguredAssets(audio: ThreeAudioContextLike): Promise<void> {
     if (disposed || audio.state === "closed") return Promise.resolve();
     const tasks: Promise<void>[] = [];
@@ -973,6 +2182,11 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     for (const [cueId, url] of sfxUrlMap.entries()) {
       tasks.push(loadSfxAsset(audio, cueId, url));
     }
+    for (const spec of engineLayerSpecs) {
+      if (spec.url) tasks.push(loadEngineLayerAsset(audio, spec));
+    }
+    if (tireLoopUrl) tasks.push(loadSurfaceLoopAsset(audio, "tire", tireLoopUrl));
+    if (windLoopUrl) tasks.push(loadSurfaceLoopAsset(audio, "wind", windLoopUrl));
     return Promise.all(tasks).then(() => undefined);
   }
 
@@ -1034,7 +2248,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
   function playBuiltinSynth(
     audio: ThreeAudioContextLike,
-    cue: CombatAudioCueId,
+    cue: ThreeAudioFallbackCueStyle,
     intensity: number,
     pitch: number,
   ): boolean {
@@ -1148,6 +2362,32 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
           addTone("triangle", 659.25, 659.25, 0.24, 0.2, 0.065, 4600);
           addTone("sine", 1046.5, 1046.5, 0.36, 0.22, 0.13);
           break;
+        case "countdown_beep":
+          addTone("sine", 587.33, 587.33, 0.14, 0.28, 0);
+          addTone("triangle", 1174.66, 1174.66, 0.09, 0.08, 0, 3200);
+          break;
+        case "lights_out":
+          addTone("sine", 880, 880, 0.18, 0.3, 0);
+          addTone("triangle", 1318.5, 1318.5, 0.22, 0.22, 0.015, 4800);
+          break;
+        case "gear_shift":
+          addTone("triangle", 260, 125, 0.055, 0.24, 0, 1800);
+          addNoise("bandpass", 1900, 950, 2.2, 0.045, 0.18);
+          break;
+        case "drs":
+          addNoise("bandpass", 900, 2900, 2.0, 0.14, 0.22);
+          addTone("sine", 740, 1180, 0.11, 0.16, 0);
+          break;
+        case "kerb":
+          addTone("triangle", 115, 72, 0.09, 0.24, 0, 720);
+          addNoise("bandpass", 460, 280, 1.4, 0.085, 0.18);
+          break;
+        case "finish":
+          addTone("triangle", 523.25, 523.25, 0.18, 0.22, 0, 4400);
+          addTone("triangle", 659.25, 659.25, 0.2, 0.22, 0.07, 4600);
+          addTone("triangle", 783.99, 783.99, 0.24, 0.24, 0.14, 4800);
+          addTone("sine", 1046.5, 1046.5, 0.38, 0.26, 0.21);
+          break;
       }
       activeVoices.push(voice);
       return true;
@@ -1198,6 +2438,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       if (bgmBuffer) {
         startBgmInternal();
       }
+      if (engineDesiredState && engineDesiredState.active !== false && !muted) {
+        applyEngineParameters(engineDesiredState);
+      }
       void loadAllConfiguredAssets(audio);
     };
 
@@ -1207,6 +2450,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     }
 
     try {
+      // Begin decoding pre-fetched bytes immediately while resume() settles on the user gesture.
+      void loadAllConfiguredAssets(audio);
       return Promise.resolve(audio.resume())
         .then(() => {
           finishActivation();
@@ -1220,8 +2465,104 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   }
 
   function preload(): Promise<void> {
-    if (disposed || !ctx || ctx.state === "closed") return Promise.resolve();
+    if (disposed) return Promise.resolve();
+    if (!ctx || ctx.state === "closed") {
+      // Pre-fetch same-origin audio bytes before AudioContext creation so first gesture decodes immediately!
+      return preloadAllSameOriginBytes();
+    }
     return loadAllConfiguredAssets(ctx);
+  }
+
+  function whenReady(
+    cueIds?: readonly string[],
+    readyOpts?: { readonly timeoutMs?: number },
+  ): Promise<ThreeAudioReadinessResult> {
+    if (disposed) {
+      return Promise.resolve({ ready: false, timedOut: false, loadedCues: [], pendingCues: [], failedCues: [] });
+    }
+    const targets =
+      cueIds && cueIds.length > 0
+        ? [...new Set(cueIds.map((c) => c.trim()).filter(Boolean))]
+        : [
+            ...(bgmUrl ? ["bgm"] : []),
+            ...sfxUrlMap.keys(),
+            ...engineLayerSpecs.filter((l) => Boolean(l.url)).map((l) => `engine:${l.id}`),
+          ];
+
+    const collectStatus = (timedOut: boolean): ThreeAudioReadinessResult => {
+      const loadedCues: string[] = [];
+      const pendingCues: string[] = [];
+      const failedCues: string[] = [];
+      for (const id of targets) {
+        if (id === "bgm") {
+          if (bgmBuffer) loadedCues.push(id);
+          else if (bgmFailed || !bgmUrl) failedCues.push(id);
+          else pendingCues.push(id);
+        } else if (id.startsWith("engine:")) {
+          const layerId = id.slice("engine:".length);
+          if (engineBuffers.has(layerId)) loadedCues.push(id);
+          else if (failedEngineLayers.has(layerId)) failedCues.push(id);
+          else pendingCues.push(id);
+        } else if (sfxBuffers.has(id)) {
+          loadedCues.push(id);
+        } else if (failedSfx.has(id) || !sfxUrlMap.has(id)) {
+          failedCues.push(id);
+        } else {
+          pendingCues.push(id);
+        }
+      }
+      return {
+        ready: pendingCues.length === 0 && failedCues.length === 0,
+        timedOut,
+        loadedCues,
+        pendingCues,
+        failedCues,
+      };
+    };
+
+    const initial = collectStatus(false);
+    if (initial.pendingCues.length === 0) return Promise.resolve(initial);
+
+    const tasks: Promise<void>[] = [];
+    for (const id of initial.pendingCues) {
+      if (ctx && ctx.state !== "closed") {
+        if (id === "bgm") tasks.push(loadBgmAsset(ctx));
+        else if (id.startsWith("engine:")) {
+          const spec = engineLayerSpecs.find((l) => l.id === id.slice("engine:".length));
+          if (spec?.url) tasks.push(loadEngineLayerAsset(ctx, spec));
+        } else if (sfxUrlMap.has(id)) {
+          tasks.push(loadSfxAsset(ctx, id, sfxUrlMap.get(id)!));
+        }
+      } else {
+        if (id === "bgm") tasks.push(preloadBgmBytesOnly());
+        else if (id.startsWith("engine:")) {
+          const spec = engineLayerSpecs.find((l) => l.id === id.slice("engine:".length));
+          if (spec) tasks.push(preloadEngineBytesOnly(spec));
+        } else if (sfxUrlMap.has(id)) {
+          tasks.push(preloadSfxBytesOnly(id, sfxUrlMap.get(id)!));
+        }
+      }
+    }
+
+    const timeoutMs = clamp(finiteOr(readyOpts?.timeoutMs, 300), 0, 10_000);
+    const allSettled = Promise.allSettled(tasks).then(() => collectStatus(false));
+    if (timeoutMs === 0) return Promise.resolve(collectStatus(true));
+
+    return new Promise<ThreeAudioReadinessResult>((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        resolve(collectStatus(true));
+      }, timeoutMs);
+      timer.unref?.();
+      void allSettled.then((res) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res);
+      });
+    });
   }
 
   function startBgm(opts?: { readonly fadeInSec?: number }): boolean {
@@ -1289,11 +2630,74 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const basePitch = clamp(finiteOr(opts.pitchScale, 1.0), 0.5, 2.0);
     const pitch = clamp(basePitch * (1 + (rng.next() * 2 - 1) * jitterRange), 0.5, 2.0);
 
-    // 1. Decoded AudioBuffer fast path
-    const decoded = sfxBuffers.get(normalizedCue);
-    let bufferPlayFailed = false;
-    if (decoded && bridgeRunning && audio) {
-      if (playDecodedBuffer(audio, decoded, volumeScale, pitch)) {
+    const playFallbackVoice = (fallbackReason: ThreeAudioFallbackReason): boolean => {
+      const builtinVoice = resolveBuiltinFallbackVoice(normalizedCue, opts.fallbackStyle, opts.fallbackCue);
+      const useCombatExternalSynth = Boolean(fallbackSynth) && (Boolean(opts.fallbackCue) || !isRacingNonCombatVoice(builtinVoice));
+      if (useCombatExternalSynth && fallbackSynth) {
+        const fallbackCue = resolveFallbackCombatCue(normalizedCue, opts.fallbackCue);
+        try {
+          const beforeFallbackCues = readFallbackTelemetry()?.audioCueCount;
+          const ok = fallbackSynth.play(fallbackCue, {
+            intensity: clamp(volumeScale, 0.1, 1.5),
+            pitchScale: pitch,
+          });
+          if (ok) {
+            const afterFallbackCues = readFallbackTelemetry()?.audioCueCount;
+            if (
+              typeof beforeFallbackCues === "number" &&
+              typeof afterFallbackCues === "number" &&
+              afterFallbackCues > beforeFallbackCues
+            ) {
+              fallbackCuesTriggeredByBridge += afterFallbackCues - beforeFallbackCues;
+            } else {
+              fallbackCuesTriggeredByBridge += 1;
+            }
+            playedCount += 1;
+            fallbackPlayedCount += 1;
+            rec.lastOutcome = "fallback";
+            rec.playCount += 1;
+            rec.fallbackPlayCount += 1;
+            emitPlaybackFallback(rec, fallbackReason, "fallback");
+            resetQuietUntilAudioTime = 0;
+            applyBgmDuck(opts);
+            if (opts.duckEngine) applyEngineDuck(opts.engineDuckLevel, opts.engineDuckDurationSec);
+            return true;
+          }
+        } catch {
+          // Fall through to built-in synth
+        }
+      }
+
+      // Built-in zero-asset procedural Web Audio fallback (supports racing & combat voices cleanly)
+      if (bridgeRunning && audio) {
+        if (playBuiltinSynth(audio, builtinVoice, clamp(volumeScale, 0.1, 1.5), pitch)) {
+          playedCount += 1;
+          fallbackPlayedCount += 1;
+          rec.lastOutcome = "fallback";
+          rec.playCount += 1;
+          rec.fallbackPlayCount += 1;
+          emitPlaybackFallback(rec, fallbackReason, "fallback");
+          resetQuietUntilAudioTime = 0;
+          applyBgmDuck(opts);
+          if (opts.duckEngine) applyEngineDuck(opts.engineDuckLevel, opts.engineDuckDurationSec);
+          return true;
+        }
+      }
+
+      rec.lastOutcome = "blocked";
+      rec.fallbackReason = fallbackReason;
+      return false;
+    };
+
+    const playDecodedCue = (decodedBuf: AudioBuffer): boolean => {
+      if (!audio || audio.state !== "running") return false;
+      const baseProfile = loudnessProfiles.get(normalizedCue);
+      const profile =
+        baseProfile && opts.role && baseProfile.role !== opts.role
+          ? computeLoudnessCompensation(baseProfile.dynamics, opts.role, loudnessBalancing)
+          : baseProfile;
+      const effectiveGain = clamp(volumeScale * (profile ? profile.gainLinear : 1.0), 0, 3.0);
+      if (playDecodedBuffer(audio, decodedBuf, effectiveGain, pitch)) {
         playedCount += 1;
         bufferPlayedCount += 1;
         rec.loaded = true;
@@ -1304,12 +2708,68 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         rec.assetPlayCount += 1;
         resetQuietUntilAudioTime = 0;
         applyBgmDuck(opts);
+        if (opts.duckEngine) {
+          applyEngineDuck(opts.engineDuckLevel, opts.engineDuckDurationSec);
+        } else if (profile && profile.recommendedEngineDuckDb > 0) {
+          applyEngineDuck(profile.recommendedEngineDuckGain, profile.recommendedEngineDuckDurationSec);
+        }
         return true;
       }
+      return false;
+    };
+
+    // 1. Decoded AudioBuffer fast path
+    const decoded = sfxBuffers.get(normalizedCue);
+    let bufferPlayFailed = false;
+    if (decoded && bridgeRunning && audio) {
+      if (playDecodedCue(decoded)) return true;
       bufferPlayFailed = true;
     } else if (bridgeRunning && audio && sfxUrlMap.has(normalizedCue) && !failedSfx.has(normalizedCue)) {
-      // Opportunistically kick off lazy decode if preload wasn't triggered yet
-      void loadSfxAsset(audio, normalizedCue, sfxUrlMap.get(normalizedCue)!);
+      const loadTask = loadSfxAsset(audio, normalizedCue, sfxUrlMap.get(normalizedCue)!);
+      const isCriticalCue = Boolean(opts.critical) || criticalSfxCues.has(normalizedCue) || (opts.maxWaitMs !== undefined && opts.maxWaitMs > 0);
+      if (isCriticalCue) {
+        // Bounded rhythm wait window: preserve exact cue identity, play real asset if decode
+        // finishes in time, otherwise emit asset_not_loaded and play type-matched fallback.
+        const windowMs = clamp(finiteOr(opts.maxWaitMs, defaultCriticalWaitWindowMs), 10, 500);
+        const gen = resetGeneration;
+        const pending: PendingCriticalCue = {
+          cueId: normalizedCue,
+          generation: gen,
+          settled: false,
+          timer: setTimeout(() => {
+            if (pending.settled) return;
+            pending.settled = true;
+            pendingCriticalCues.delete(pending);
+            if (disposed || muted || !wantsAudio || gen !== resetGeneration) return;
+            const readyBuf = sfxBuffers.get(normalizedCue);
+            if (readyBuf && ctx === audio && audio.state === "running" && playDecodedCue(readyBuf)) {
+              return;
+            }
+            playFallbackVoice(rec.loadErrorReason ?? "asset_not_loaded");
+          }, windowMs),
+          cancel: () => {
+            if (pending.settled) return;
+            pending.settled = true;
+            clearTimeout(pending.timer);
+            pendingCriticalCues.delete(pending);
+          },
+        };
+        pending.timer.unref?.();
+        pendingCriticalCues.add(pending);
+        void loadTask.then(() => {
+          if (pending.settled) return;
+          pending.settled = true;
+          clearTimeout(pending.timer);
+          pendingCriticalCues.delete(pending);
+          if (disposed || muted || !wantsAudio || gen !== resetGeneration || ctx !== audio || audio.state !== "running") {
+            return;
+          }
+          const readyBuf = sfxBuffers.get(normalizedCue);
+          if (readyBuf && playDecodedCue(readyBuf)) return;
+          playFallbackVoice(rec.loadErrorReason ?? "asset_not_loaded");
+        });
+        return true;
+      }
     }
 
     // 2. Seamless fallback path (external fallbackSynth -> built-in lightweight synth)
@@ -1320,65 +2780,23 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         : sfxUrlMap.has(normalizedCue)
           ? "asset_not_loaded"
           : "asset_unconfigured";
-    const fallbackCue = resolveFallbackCombatCue(normalizedCue, opts.fallbackCue);
-    if (fallbackSynth) {
-      try {
-        const beforeFallbackCues = readFallbackTelemetry()?.audioCueCount;
-        const ok = fallbackSynth.play(fallbackCue, {
-          intensity: clamp(volumeScale, 0.1, 1.5),
-          pitchScale: pitch,
-        });
-        if (ok) {
-          const afterFallbackCues = readFallbackTelemetry()?.audioCueCount;
-          if (
-            typeof beforeFallbackCues === "number" &&
-            typeof afterFallbackCues === "number" &&
-            afterFallbackCues > beforeFallbackCues
-          ) {
-            fallbackCuesTriggeredByBridge += afterFallbackCues - beforeFallbackCues;
-          } else {
-            fallbackCuesTriggeredByBridge += 1;
-          }
-          playedCount += 1;
-          fallbackPlayedCount += 1;
-          rec.lastOutcome = "fallback";
-          rec.playCount += 1;
-          rec.fallbackPlayCount += 1;
-          emitPlaybackFallback(rec, fallbackReason, "fallback");
-          resetQuietUntilAudioTime = 0;
-          applyBgmDuck(opts);
-          return true;
-        }
-      } catch {
-        // Fall through to built-in synth
-      }
-    }
-
-    // 3. Built-in zero-asset procedural Web Audio fallback routed through bridge master & analyser
-    if (bridgeRunning && audio) {
-      if (playBuiltinSynth(audio, fallbackCue, clamp(volumeScale, 0.1, 1.5), pitch)) {
-        playedCount += 1;
-        fallbackPlayedCount += 1;
-        rec.lastOutcome = "fallback";
-        rec.playCount += 1;
-        rec.fallbackPlayCount += 1;
-        emitPlaybackFallback(rec, fallbackReason, "fallback");
-        resetQuietUntilAudioTime = 0;
-        applyBgmDuck(opts);
-        return true;
-      }
-    }
-
-    rec.lastOutcome = "blocked";
-    rec.fallbackReason = fallbackReason;
-    return false;
+    return playFallbackVoice(fallbackReason);
   }
 
   attachGestureListeners();
+  const inBrowserOrigin =
+    typeof window !== "undefined" &&
+    typeof window.location === "object" &&
+    Boolean(window.location?.origin) &&
+    window.location.origin !== "null";
+  if (options.preloadBytes === true || (options.preloadBytes !== false && inBrowserOrigin)) {
+    void preloadAllSameOriginBytes();
+  }
 
   return {
     unlock,
     preload,
+    whenReady,
     playSfx,
     startBgm,
 
@@ -1390,6 +2808,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         bgmLoad?.controller.abort();
         bgmLoad = null;
         bgmBuffer = null;
+        loudnessProfiles.delete("bgm");
         bgmUrl = nextUrl;
         manifestBgmPath ??= nextUrl;
         cueProvenanceMap.delete("bgm");
@@ -1404,13 +2823,60 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       stopBgmSource();
     },
 
+    updateEngine(state: ThreeAudioEngineState): void {
+      applyEngineParameters(state);
+    },
+
+    stopEngine(): void {
+      engineDesiredState = null;
+      stopEngineSources();
+    },
+
+    duckEngine(duckOpts): void {
+      applyEngineDuck(duckOpts?.duckLevel, duckOpts?.duckDurationSec);
+    },
+
+    setEngineVolume(volume: number): void {
+      if (!Number.isFinite(volume)) return;
+      engineVolume = clamp(volume, 0, 1.5);
+      if (engineGain) {
+        const now = ctx && Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+        engineGain.gain.cancelScheduledValues?.(now);
+        engineGain.gain.setValueAtTime(engineVolume, now);
+        engineGain.gain.value = engineVolume;
+        engineDuckUntilTime = 0;
+      }
+    },
+
+    setTireVolume(volume: number): void {
+      if (!Number.isFinite(volume)) return;
+      tireVolume = clamp(volume, 0, 1.5);
+      if (tireGain) {
+        tireGain.gain.value = tireVolume;
+      }
+    },
+
+    setWindVolume(volume: number): void {
+      if (!Number.isFinite(volume)) return;
+      windVolume = clamp(volume, 0, 1.5);
+      if (windGain) {
+        windGain.gain.value = windVolume;
+      }
+    },
+
+    getCueLoudnessProfile(cueId: string): ThreeAudioLoudnessProfile | undefined {
+      return loudnessProfiles.get(cueId) ?? loudnessProfiles.get(`engine:${cueId}`);
+    },
+
     setMuted(nextMuted: boolean): void {
       if (disposed) return;
       muted = Boolean(nextMuted);
       if (muted) {
         previousPeak = 0;
         lastRms = 0;
+        clearPendingCriticalCues();
         for (const voice of [...activeVoices]) cleanupVoice(voice, true);
+        stopEngineSources();
         lastCueTime.clear();
       }
       if (masterGain) {
@@ -1425,8 +2891,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       } catch {
         // Ignore fallback mute errors
       }
-      if (!muted && wantsAudio && !bgmExplicitlyStopped && bgmBuffer && !bgmPlaying && ctx?.state === "running") {
-        startBgmInternal();
+      if (!muted && wantsAudio && ctx?.state === "running") {
+        if (!bgmExplicitlyStopped && bgmBuffer && !bgmPlaying) {
+          startBgmInternal();
+        }
+        if (engineDesiredState && engineDesiredState.active !== false) {
+          applyEngineParameters(engineDesiredState);
+        }
       }
     },
 
@@ -1439,9 +2910,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       bgmVolume = clamp(volume, 0, 1.5);
       if (bgmGain) {
         const now = ctx && Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+        const effectiveBgmVol = getEffectiveBgmVolume();
         bgmGain.gain.cancelScheduledValues?.(now);
-        bgmGain.gain.setValueAtTime(bgmVolume, now);
-        bgmGain.gain.value = bgmVolume;
+        bgmGain.gain.setValueAtTime(effectiveBgmVol, now);
+        bgmGain.gain.value = effectiveBgmVol;
         bgmDuckUntilTime = 0;
       }
     },
@@ -1547,16 +3019,17 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       const cues: Record<string, ThreeAudioCueProvenance> = Object.create(null);
       for (const [key, rec] of cueProvenanceMap) {
         const music = rec.kind === "bgm";
-        const loaded = music ? bgmBuffer !== null : sfxBuffers.has(rec.cueId);
+        const engine = rec.kind === "engine";
+        const loaded = music ? bgmBuffer !== null : engine ? engineBuffers.has(rec.cueId) : sfxBuffers.has(rec.cueId);
         const cueUnlocked = rec.lastOutcome === "fallback" ? unlocked : assetUnlocked;
         let source: ThreeAudioCuePlaybackSource = "blocked";
         let fallbackReason: ThreeAudioFallbackReason | undefined = rec.fallbackReason ?? rec.loadErrorReason;
-        if (muted || masterVolume === 0 || (music ? bgmVolume === 0 : sfxVolume === 0) || rec.lastOutcome === "muted") {
+        if (muted || masterVolume === 0 || (music ? bgmVolume === 0 : engine ? engineVolume === 0 : sfxVolume === 0) || rec.lastOutcome === "muted") {
           source = "muted";
           fallbackReason = "muted";
         } else if (rec.lastOutcome === "fallback" && (unlocked || rec.loadErrorReason)) {
           source = "fallback";
-        } else if (rec.lastOutcome === "asset" && assetUnlocked && loaded && (!music || bgmPlaying)) {
+        } else if (rec.lastOutcome === "asset" && assetUnlocked && loaded && (!music || bgmPlaying) && (!engine || activeEngineLayers.has(rec.cueId))) {
           source = "asset";
           fallbackReason = undefined;
         } else if (!fallbackReason) {
@@ -1577,16 +3050,22 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
           playCount: rec.playCount,
           assetPlayCount: rec.assetPlayCount,
           fallbackPlayCount: rec.fallbackPlayCount,
+          ...(rec.appliedGainDb !== undefined ? { appliedGainDb: rec.appliedGainDb } : {}),
+          ...(rec.activeRmsDbfs !== undefined ? { activeRmsDbfs: rec.activeRmsDbfs } : {}),
+          ...(rec.truePeakDbfs !== undefined ? { truePeakDbfs: rec.truePeakDbfs } : {}),
         };
       }
       const allSfxLoaded = [...sfxUrlMap.keys()].every((cueId) => sfxBuffers.has(cueId));
-      const allConfiguredAssetsLoaded = (bgmUrl ? bgmBuffer !== null : true) && allSfxLoaded;
+      const allEngineLoaded = engineLayerSpecs.filter((l) => Boolean(l.url)).every((l) => engineBuffers.has(l.id));
+      const allConfiguredAssetsLoaded = (bgmUrl ? bgmBuffer !== null : true) && allSfxLoaded && allEngineLoaded;
+      const hasActualAsset = bgmBuffer !== null || sfxBuffers.size > 0 || engineBuffers.size > 0 || tireBuffer !== null || windBuffer !== null;
       return {
         unlocked,
         muted,
         contextState,
         allConfiguredAssetsLoaded,
-        anyFallbackTriggered: fallbackPlayedCount > 0 || bgmFailed || failedSfx.size > 0 || fallbackWarnings.length > 0,
+        hasActualAsset,
+        anyFallbackTriggered: fallbackPlayedCount > 0 || bgmFailed || failedSfx.size > 0 || failedEngineLayers.size > 0 || fallbackWarnings.length > 0,
         cues,
         warnings: [...fallbackWarnings],
       };
@@ -1617,6 +3096,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         bgmPlaying,
         loadedSfxCues: [...sfxBuffers.keys()],
         failedSfxCues: [...failedSfx.values()],
+        preloadedByteAssets: [...rawBytesCache.keys()],
+        hasActualAsset: bgmBuffer !== null || sfxBuffers.size > 0 || engineBuffers.size > 0 || tireBuffer !== null || windBuffer !== null,
+        enginePlaying,
+        engineUsingAsset: activeEngineLayers.size > 0,
+        engineRpm: lastEngineRpm,
+        engineDuckCount,
+        pendingCriticalCueCount: pendingCriticalCues.size,
         cueCount,
         playedCount,
         bufferPlayedCount,
@@ -1630,18 +3116,33 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
     reset(seed?: number): void {
       if (disposed) return;
+      resetGeneration += 1;
       rng.reset(seed ?? initialSeed);
+      clearPendingCriticalCues();
       lastCueTime.clear();
       for (const voice of [...activeVoices]) {
         cleanupVoice(voice, true);
       }
-      // Restore BGM gain cleanly if a duck ramp was active, while preserving decoded buffer caches
+      engineDesiredState = null;
+      stopEngineSources();
+      lastEngineRpm = 0;
+      engineDuckCount = 0;
+      // Restore BGM & engine gain cleanly if a duck ramp was active, while preserving decoded buffer caches
       if (bgmGain && bgmPlaying && ctx && ctx.state === "running") {
         const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+        const bgmCompGain = loudnessProfiles.get("bgm")?.gainLinear ?? 1.0;
+        const effectiveBgmVol = clamp(bgmVolume * bgmCompGain, 0, 1.5);
         bgmGain.gain.cancelScheduledValues?.(now);
-        bgmGain.gain.setValueAtTime(bgmVolume, now);
-        bgmGain.gain.value = bgmVolume;
+        bgmGain.gain.setValueAtTime(effectiveBgmVol, now);
+        bgmGain.gain.value = effectiveBgmVol;
         bgmDuckUntilTime = 0;
+      }
+      if (engineGain && ctx && ctx.state === "running") {
+        const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+        engineGain.gain.cancelScheduledValues?.(now);
+        engineGain.gain.setValueAtTime(engineVolume, now);
+        engineGain.gain.value = engineVolume;
+        engineDuckUntilTime = 0;
       }
       cueCount = 0;
       playedCount = 0;
@@ -1676,11 +3177,15 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      resetGeneration += 1;
       wantsAudio = false;
       removeGestureListeners();
+      clearPendingCriticalCues();
       bgmLoad?.controller.abort();
       sfxLoadController.abort();
       stopBgmSource();
+      engineDesiredState = null;
+      stopEngineSources();
       for (const voice of [...activeVoices]) {
         cleanupVoice(voice, true);
       }
@@ -1692,13 +3197,21 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         }
       }
       busNodes.length = 0;
-      masterGain = bgmGain = sfxGain = null;
+      masterGain = bgmGain = sfxGain = engineGain = tireGain = windGain = null;
       analyser = null;
       noiseBuffer = null;
       bgmBuffer = null;
+      tireBuffer = null;
+      windBuffer = null;
       sfxBuffers.clear();
+      engineBuffers.clear();
+      rawBytesCache.clear();
+      rawBytesPromises.clear();
+      loudnessProfiles.clear();
       failedSfx.clear();
+      failedEngineLayers.clear();
       sfxLoadPromises.clear();
+      engineLoadPromises.clear();
       bgmLoad = null;
       lastCueTime.clear();
       peakDelta = 0;
