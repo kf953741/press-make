@@ -194,9 +194,45 @@ async function startF1AudioHarnessServer(opts?: {
         const seamJump = Math.abs(out[0] - out[out.length - 1]);
         return { rawJump, seamJump, length: out.length };
       },
+      verifyMixOutputInBrowser: async () => {
+        const sampleRate = 44100;
+        const offline = new OfflineAudioContext(1, sampleRate / 2, sampleRate);
+        const audioContext = new Proxy(offline, {
+          get(target, key) {
+            // Allow the bridge to schedule sources before startRendering() runs the graph.
+            if (key === "state") return "running";
+            const value = Reflect.get(target, key, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const bytes = await fetch("assets/audio/start-light.wav").then((res) => res.arrayBuffer());
+        const mix = createThreeAudioBridge({
+          audioContext,
+          autoUnlockOnGesture: false,
+          preloadBytes: false,
+          maxVoices: 16,
+          masterVolume: 1.5,
+          sfxVolume: 1.5,
+          sfxUrls: { start_light: "assets/audio/start-light.wav" },
+          fetcher: async () => bytes,
+        });
+        await mix.preload();
+        for (let i = 0; i < 16; i++) mix.playSfx("start_light", { volume: 2, pitchJitter: 0 });
+        const scheduledMute = offline.suspend(0.08).then(() => {
+          const muteFrame = Math.round(offline.currentTime * sampleRate);
+          mix.setMuted(true);
+          void offline.resume();
+          return muteFrame;
+        });
+        const [rendered, muteFrame] = await Promise.all([offline.startRendering(), scheduledMute]);
+        const samples = rendered.getChannelData(0);
+        const peak = (range) => range.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
+        mix.dispose();
+        return { maxBeforeMute: peak(samples.subarray(0, muteFrame)), maxAfterMute: peak(samples.subarray(muteFrame)) };
+      },
     };
 
-    document.getElementById("btn-start").addEventListener("click", () => {
+    document.getElementById("btn-start").addEventListener("click", (event) => {
       window.__f1Audio.startPromise = (async () => {
         await audio.unlock();
         if (params.get("skipReadyWait") === "1") {
@@ -208,7 +244,7 @@ async function startF1AudioHarnessServer(opts?: {
           { timeoutMs: 4000 },
         );
         const firstOk = audio.playSfx("start_light", { critical: true });
-        return { ready, firstOk };
+        return { ready, firstOk, trusted: event.isTrusted };
       })();
     });
 
@@ -327,7 +363,7 @@ describe("Item 99 · F1 Audio Browser Verification (Real Chromium Trusted Gestur
       const consoleErrors: string[] = [];
 
       try {
-        const context = await browser.newContext({ viewport, hasTouch });
+        const context = await browser.newContext({ viewport, hasTouch, isMobile: hasTouch });
         const page = await context.newPage();
         page.on("pageerror", (err) => pageErrors.push(err.message));
         page.on("console", (msg) => {
@@ -362,7 +398,7 @@ describe("Item 99 · F1 Audio Browser Verification (Real Chromium Trusted Gestur
         }
         const startResult = await page.evaluate(async () => {
           const f1 = (window as unknown as { __f1Audio: {
-            startPromise: Promise<{ ready: { ready: boolean }; firstOk: boolean }>;
+            startPromise: Promise<{ ready: { ready: boolean }; firstOk: boolean; trusted: boolean }>;
             bridge: {
               getStats: () => Record<string, unknown>;
               getAudioProvenanceSnapshot: () => {
@@ -378,6 +414,7 @@ describe("Item 99 · F1 Audio Browser Verification (Real Chromium Trusted Gestur
         });
         expect(startResult.out.ready.ready).toBe(true);
         expect(startResult.out.firstOk).toBe(true);
+        expect(startResult.out.trusted).toBe(true);
         expect(startResult.provenance.unlocked).toBe(true);
         expect(startResult.provenance.hasActualAsset).toBe(true);
         expect(startResult.provenance.anyFallbackTriggered).toBe(false);
@@ -502,6 +539,15 @@ describe("Item 99 · F1 Audio Browser Verification (Real Chromium Trusted Gestur
         );
         expect(loopCheck.rawJump).toBeGreaterThan(0.05);
         expect(loopCheck.seamJump).toBeLessThan(0.03);
+
+        const renderedMix = await page.evaluate(() =>
+          (window as unknown as { __f1Audio: { verifyMixOutputInBrowser: () => Promise<{
+            maxBeforeMute: number; maxAfterMute: number;
+          }> } }).__f1Audio.verifyMixOutputInBrowser(),
+        );
+        expect(renderedMix.maxBeforeMute).toBeGreaterThan(0.7);
+        expect(renderedMix.maxBeforeMute).toBeLessThan(0.95);
+        expect(renderedMix.maxAfterMute).toBe(0);
 
         // 6. Unmount / dispose closes owned AudioContext cleanly with zero errors
         const disposedState = await page.evaluate(() => {

@@ -248,6 +248,11 @@ function createMockThreeAudioContext(initialState: AudioContextState = "running"
     decodeAudioData,
     gainNodes,
     activeSources,
+    getOutputGate() {
+      const gate = gainNodes.find((node) => vi.mocked(node.connect).mock.calls.some(([target]) => target === ctx.destination));
+      if (!gate) throw new Error("Missing output gain node");
+      return gate;
+    },
     advanceTime(deltaSec: number) {
       currentTime += deltaSec;
     },
@@ -590,10 +595,10 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
     mock.setOutputSamples([Infinity, Number.NaN, -Infinity]);
     expect(audio.getAudioTelemetry()).toMatchObject({ audioOutputPeak: 0, audioPeakDelta: 0.5 });
 
-    // Global mute zeroes master gain & telemetry output peak and blocks playback
+    // Global mute zeroes the gain feeding the destination and blocks playback.
     audio.setMuted(true);
     expect(audio.isMuted()).toBe(true);
-    expect(mock.gainNodes[0]!.gain.value).toBe(0);
+    expect(mock.getOutputGate().gain.value).toBe(0);
     expect(audio.playSfx("hit")).toBe(false);
     expect(audio.getAudioTelemetry()).toMatchObject({
       audioMuted: true,
@@ -602,7 +607,7 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
 
     audio.setMuted(false);
     expect(audio.isMuted()).toBe(false);
-    expect(mock.gainNodes[0]!.gain.value).toBeCloseTo(0.85, 5);
+    expect(mock.getOutputGate().gain.value).toBe(1);
 
     // reset() clears counters & peak tracking while keeping decoded AudioBuffer cache (zero re-fetch)
     audio.reset();
@@ -774,6 +779,29 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
     expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
   });
 
+  it("reopens a BGM track while its cancelled fetch is still settling", async () => {
+    const mock = createMockThreeAudioContext("running");
+    const signals: AbortSignal[] = [];
+    const audio = createThreeAudioBridge({
+      audioContext: mock.ctx,
+      autoUnlockOnGesture: false,
+      preloadBytes: false,
+      fetcher: (_url, signal) => {
+        signals.push(signal);
+        return signals.length < 3 ? new Promise<ArrayBuffer>(() => {}) : Promise.resolve(makeFakeBytes(1));
+      },
+    });
+    audio.playBgm("assets/first.wav");
+    audio.playBgm("assets/second.wav");
+    audio.playBgm("assets/first.wav");
+    await audio.preload();
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true, false]);
+    expect(audio.getStats()).toMatchObject({ bgmUrl: "assets/first.wav", bgmLoaded: true, bgmPlaying: true });
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(1);
+    audio.dispose();
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+  });
+
   it("cancels native fetches on disposal and settles preload without accepting late assets", async () => {
     const mock = createMockThreeAudioContext("running");
     const pendingFetch = Promise.withResolvers<Response>();
@@ -892,13 +920,13 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
           cueId: "corrupt_slash",
           label: "挥砍",
           fallbackReason: "asset_decode_failed",
-          warningMessage: "本局的「挥砍」音效读取失败，暂用内置音效。",
+          warningMessage: "本局的「挥砍」暂未播放。",
         }),
         expect.objectContaining({
           cueId: "missing_guard",
           label: "格挡",
           fallbackReason: "asset_fetch_failed",
-          warningMessage: "本局的「格挡」音效读取失败，暂用内置音效。",
+          warningMessage: "本局的「格挡」暂未播放。",
         }),
       ]),
     );
@@ -961,13 +989,16 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
       source: "asset", assetSha256, operationId: "original-bgm-task", assetPlayCount: 1,
     });
     expect(audio.getAudioProvenanceSnapshot().cues.hit).toMatchObject({
-      source: "fallback", loaded: false, fallbackReason: "asset_digest_mismatch",
+      source: "blocked", loaded: false, fallbackReason: "asset_digest_mismatch",
     });
     expect(warned).toHaveBeenCalledWith(expect.objectContaining({
-      cueId: "hit", operationId: "original-hit-task", warningMessage: "本局的「命中」音效读取失败，暂用内置音效。",
+      cueId: "hit", operationId: "original-hit-task", source: "blocked", warningMessage: "本局的「命中」暂未播放。",
     }));
     audio.playSfx("hit");
-    expect(warned).toHaveBeenCalledTimes(1);
+    expect(warned).toHaveBeenCalledTimes(2);
+    expect(warned).toHaveBeenLastCalledWith(expect.objectContaining({
+      cueId: "hit", operationId: "original-hit-task", source: "fallback", warningMessage: "本局的「命中」音效读取失败，暂用内置音效。",
+    }));
     audio.playBgm("assets/audio/other.mp3");
     expect(audio.getAudioProvenanceSnapshot().cues.bgm).toMatchObject({ source: "blocked", assetPlayCount: 0 });
     await audio.preload();
@@ -1052,6 +1083,7 @@ describe("Item 99 · Preload concurrency, critical start cues, active-window lou
 
   it("handles critical start-light cues within a short rhythm window, uses type-matched racing fallback on timeout (never combat 'hit'), and cancels on reset/mute", async () => {
     expect(resolveBuiltinFallbackVoice("start_light")).toBe("countdown_beep");
+    expect(resolveBuiltinFallbackVoice("起步红灯", undefined, "hit")).toBe("countdown_beep");
     expect(resolveBuiltinFallbackVoice("countdown_beep")).toBe("countdown_beep");
     expect(resolveBuiltinFallbackVoice("lights_out")).toBe("lights_out");
     expect(resolveBuiltinFallbackVoice("gear_shift")).toBe("gear_shift");
@@ -1097,7 +1129,7 @@ describe("Item 99 · Preload concurrency, critical start cues, active-window lou
     expect(combatSpy.play).not.toHaveBeenCalled();
 
     // Case 2: Critical lights_out misses window -> emits asset_not_loaded and plays built-in lights_out synth (NEVER combat 'hit'!)
-    expect(audio.playSfx("lights_out", { maxWaitMs: 30 })).toBe(true);
+    expect(audio.playSfx("lights_out", { maxWaitMs: 30, fallbackCue: "hit" })).toBe(true);
     await vi.waitFor(() => expect(audio.getStats().fallbackPlayedCount).toBe(1));
     expect(combatSpy.play).not.toHaveBeenCalled(); // MUST NOT route racing cue to combat fallbackSynth!
     expect(audio.getAudioProvenanceSnapshot().cues.lights_out).toMatchObject({
@@ -1255,10 +1287,16 @@ describe("Item 99 · Preload concurrency, critical start cues, active-window lou
     expect(snap.cues["engine:high"]).toMatchObject({ kind: "engine", source: "asset", loaded: true });
     expect(snap.cues.bgm).toMatchObject({ kind: "bgm", source: "asset", loaded: true });
 
-    // Immediate mute persists across reset(), silences engine & master
+    const oldLoops = mock.activeSources.filter((source) => source.loop && !source.stopped);
+    audio.reset();
+    expect(oldLoops.every((source) => source.stopped)).toBe(true);
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(1);
+
+    // Immediate mute persists across reset() and stops the remaining BGM.
     audio.setMuted(true);
     expect(audio.getStats().enginePlaying).toBe(false);
-    expect(mock.gainNodes[0]!.gain.value).toBe(0);
+    expect(mock.getOutputGate().gain.value).toBe(0);
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(0);
     audio.reset();
     expect(audio.isMuted()).toBe(true);
     expect(audio.getStats().bgmLoaded).toBe(true); // Decoded cache preserved across reset!

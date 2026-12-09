@@ -892,6 +892,28 @@ describe("Item 68 · Explicit Audio Intent Policy & Zero Silent Procedural Fallb
         },
       });
       expect(tooLong).toMatchObject({ action: "fail", reason: "rate_limit_exhausted" });
+
+      for (const providerErrorCode of ["insufficient_credits", "model_access_denied"] as const) {
+        const conflicting = resolveMusicFailureRecoveryPlan({
+          capability: "music",
+          protocol: "elevenlabs-music",
+          providerId: "elevenlabs",
+          operationId: "op-429-conflict",
+          requestedModel: "music_v2_5",
+          availableModels: ["music_v2_5", "music_v1"],
+          acceptModelFallback: true,
+          classification: {
+            reasonCode: "quota_or_rate_limited",
+            httpStatus: 429,
+            confirmedNotExecuted: true,
+            providerErrorCode,
+            providerErrorCategory: providerErrorCode === "insufficient_credits" ? "credits_or_quota" : "model_unavailable",
+            retryAfterMs: 0,
+            safeDiagnostic: "provider response",
+          },
+        });
+        expect(conflicting).toMatchObject({ action: "fail", canOfferAmbientLoopFallback: false });
+      }
     });
 
     it("enforces explicit scope-bound consent for ambient loop replacement and prevents it from spoofing Music verification", () => {

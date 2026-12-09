@@ -148,9 +148,11 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
         expect(res.userNotice).toBe(
           expectedOutcome === "unknown_outcome"
             ? "ElevenLabs 任务状态暂无法确认。请先查看原任务结果。"
-            : kind === "sfx"
-              ? "ElevenLabs 音效暂不可用。请检查服务商连接，或选择「试用内置音效」。"
-              : "ElevenLabs 音乐暂不可用。请检查服务商连接，或选择「试用内置音乐」。",
+            : status === 429
+              ? `ElevenLabs 暂时限制${kind === "sfx" ? "音效" : "音乐"}请求（HTTP 429），请稍后重试，或选择「试用内置${kind === "sfx" ? "音效" : "音乐"}」。`
+              : kind === "sfx"
+                ? "ElevenLabs 音效暂不可用。请检查服务商连接，或选择「试用内置音效」。"
+                : "ElevenLabs 音乐暂不可用。请检查服务商连接，或选择「试用内置音乐」。",
         );
 
         const serialized = JSON.stringify(res);
@@ -677,10 +679,8 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
 
     const opId = "op-f1-music-model-fallback";
     const rt1 = openRuntime(fetchImpl);
-    const first = await rt1.generateMusic(
-      { projectId: "proj-f1", idempotencyKey: opId, prompt: "f1 qualifying tension loop", durationSec: 12 },
-      signal,
-    );
+    const request = { projectId: "proj-f1", idempotencyKey: opId, prompt: "f1 qualifying tension loop", durationSec: 12 };
+    const first = await rt1["mediaExecutor"].generateMusic(request, signal, { acceptModelFallback: true });
     expect(first.outcome).toBe("completed");
     expect(seenModels).toEqual(["music_v2_5", "music_v1"]);
     if (first.outcome === "completed") {
@@ -718,19 +718,22 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     expect(replayed.outcome).toBe("completed");
     expect(replayed.provenance).toEqual(first.provenance);
     expect(resumed.result.outcome).toBe("completed");
+    await expect(rt2.generateMusic({ ...request, prompt: "different music" }, signal))
+      .rejects.toThrow(/belongs to a different request/);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     for (const canary of CANARIES) {
       expect(JSON.stringify({ first, replayed })).not.toContain(canary);
     }
   });
 
-  it("never cross-tries music_v1 on subscription_required, insufficient_credits, unknown 402 HTML, or explicitly pinned model", async () => {
+  it("never cross-tries music_v1 on plan denial, insufficient credits, unknown 402 or default model denial without consent", async () => {
     const cases: Array<{
       name: string;
       explicitModel?: string;
       response: () => Response;
       expectedCode?: string;
       expectedCategory: string;
+      acceptModelFallback?: boolean;
     }> = [
       {
         name: "subscription_required",
@@ -741,6 +744,7 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
           ),
         expectedCode: "subscription_required",
         expectedCategory: "auth_or_plan",
+        acceptModelFallback: true,
       },
       {
         name: "insufficient_credits",
@@ -751,11 +755,27 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
           ),
         expectedCode: "insufficient_credits",
         expectedCategory: "credits_or_quota",
+        acceptModelFallback: true,
       },
       {
         name: "unknown_402_html",
         response: () => new Response("<html>402 Payment Required</html>", { status: 402, headers: { "content-type": "text/html" } }),
         expectedCategory: "payment_unknown",
+        acceptModelFallback: true,
+      },
+      {
+        name: "oversized_ambiguous_402",
+        response: () => new Response(JSON.stringify({ detail: { code: "model_access_denied", message: "x".repeat(9000) } }), {
+          status: 402, headers: { "content-type": "application/json" },
+        }),
+        expectedCategory: "payment_unknown",
+        acceptModelFallback: true,
+      },
+      {
+        name: "default_model_denied_without_consent",
+        response: () => new Response(JSON.stringify({ detail: { code: "model_access_denied" } }), { status: 402 }),
+        expectedCode: "model_access_denied",
+        expectedCategory: "model_unavailable",
       },
       {
         name: "explicitly_pinned_model_strict",
@@ -774,16 +794,16 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
       const { openRuntime } = await makeFixture();
       const fetchImpl = vi.fn<typeof fetch>(async () => c.response());
       const rt = openRuntime(fetchImpl);
-      const res = await rt.generateMusic(
-        {
+      const request = {
           projectId: "proj-strict",
           idempotencyKey: `op-${c.name}`,
           prompt: "monaco night qualifying",
           ...(c.explicitModel ? { model: c.explicitModel } : {}),
           durationSec: 10,
-        },
-        signal,
-      );
+      };
+      const res = c.acceptModelFallback
+        ? await rt["mediaExecutor"].generateMusic(request, signal, { acceptModelFallback: true })
+        : await rt.generateMusic(request, signal);
       expect(res.outcome).toBe("failed");
       expect(fetchImpl).toHaveBeenCalledTimes(1);
       expect(res.provenance?.providerErrorCategory).toBe(c.expectedCategory);
@@ -796,7 +816,51 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
       for (const canary of CANARIES) {
         expect(JSON.stringify(res)).not.toContain(canary);
       }
+      expect((await openRuntime(fetchImpl).generateMusic(request, signal)).provenance).toEqual(res.provenance);
+      expect(fetchImpl).toHaveBeenCalledOnce();
     }
+  });
+
+  it("sends at most one alternate POST even when the alternate returns a retryable 429", async () => {
+    const { openRuntime, noticesPath } = await makeFixture();
+    const models: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      const { model_id: model } = JSON.parse(String(init?.body)) as { model_id: string };
+      models.push(model);
+      const primary = model === "music_v2_5";
+      return new Response(JSON.stringify({ detail: { code: primary ? "model_access_denied" : "rate_limit_exceeded" } }), {
+        status: primary ? 403 : 429, headers: { "retry-after": "0" },
+      });
+    });
+    const request = { projectId: "proj-alt-rate", idempotencyKey: "op-alt-rate", prompt: "race bed" };
+    const first = await openRuntime(fetchImpl)["mediaExecutor"].generateMusic(request, signal, { acceptModelFallback: true });
+    expect(first.outcome).toBe("failed");
+    expect(first.provenance).toMatchObject({
+      actualModel: "music_v1",
+      firstFailureCode: "model_access_denied",
+      providerErrorCode: "rate_limit_exceeded",
+    });
+    // The bounded UI notice history can age out. The operation receipt must survive it.
+    await rm(noticesPath);
+    expect((await openRuntime(fetchImpl).generateMusic(request, signal)).provenance).toEqual(first.provenance);
+    expect(models).toEqual(["music_v2_5", "music_v1"]);
+  });
+
+  it("records unknown outcome when a paid response arrives but artifact persistence fails", async () => {
+    const { root, openRuntime, readJob } = await makeFixture();
+    await writeFile(path.join(root, "media-artifacts"), "blocks directory creation");
+    const wav = synthesizeProceduralWavBuffer({ preset: "bgm_ambient", durationSec: 2, seed: 44 }).wavBuffer;
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(new Uint8Array(wav), {
+      headers: { "content-type": "audio/wav" },
+    }));
+    const request = { projectId: "proj-local-save", idempotencyKey: "op-local-save", prompt: "race bed" };
+    const initial = await openRuntime(fetchImpl).generateMusic(request, signal);
+    expect(initial.outcome).toBe("unknown_outcome");
+    expect(readJob(request.projectId, "music", request.idempotencyKey)).toMatchObject({
+      status: "unknown_outcome", confirmedNotExecuted: false,
+    });
+    expect((await openRuntime(fetchImpl).generateMusic(request, signal)).provenance).toEqual(initial.provenance);
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("retries HTTP 429 once on the same model respecting bounded Retry-After and never switches models on excessive Retry-After", async () => {
@@ -840,6 +904,19 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     expect(failRes.outcome).toBe("failed");
     expect(failRes.provenance?.providerErrorCode).toBe("concurrent_limit_exceeded");
     expect(tooLongFetch).toHaveBeenCalledTimes(1);
+
+    const after429 = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: { code: "rate_limit_exceeded" } }), {
+        status: 429, headers: { "retry-after": "0" },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: { code: "model_access_denied" } }), { status: 403 }));
+    const mixed = await f1.openRuntime(after429)["mediaExecutor"].generateMusic(
+      { projectId: "proj-429", idempotencyKey: "op-429-then-denied", prompt: "grid synth" },
+      signal,
+      { acceptModelFallback: true },
+    );
+    expect(mixed.provenance).toMatchObject({ actualModel: "music_v2_5", providerErrorCode: "model_access_denied" });
+    expect(after429).toHaveBeenCalledTimes(2);
   });
 
   it("prevents duplicate charges after abort/relaunch during an in-flight music_v1 fallback", async () => {
@@ -866,10 +943,10 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
 
     const opId = "op-f1-fallback-abort";
     const rt1 = openRuntime(fetchImpl);
-    const pending = rt1.generateMusic(
+    const pending = rt1["mediaExecutor"].generateMusic(
       { projectId: "proj-abort", idempotencyKey: opId, prompt: "race track", durationSec: 10 },
       signal,
-      { waitBudgetMs: 0 },
+      { waitBudgetMs: 0, acceptModelFallback: true },
     );
     expect((await pending).outcome).toBe("pending");
     await fallbackStarted;
@@ -889,7 +966,7 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
   });
 
   it("supports explicitly consented ElevenLabs /v1/sound-generation + v3 + loop:true ambient loop fallback without masquerading as ElevenLabs Music", async () => {
-    const { openRuntime, readJob } = await makeFixture();
+    const { openRuntime, readJob, noticesPath } = await makeFixture();
     const ambientWav = synthesizeProceduralWavBuffer({ preset: "bgm_ambient", durationSec: 2, seed: 55 }).wavBuffer;
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
     const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
@@ -934,18 +1011,25 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     expect(calls).toHaveLength(1);
 
     // 3. Explicitly consented Workbench ambient loop executes /v1/sound-generation + v3 + loop:true
-    const ambient = await rt1.generateMusic(
-      {
+    const ambientRequest = {
         projectId,
         sessionId,
-        caller: "workbench",
+        caller: "workbench" as const,
         retainForAdoption: true,
         idempotencyKey: ambientOpId,
         prompt: "seamless motorsport crowd and distant engine paddock bed",
         durationSec: 20,
-      },
-      signal,
-    );
+    };
+    const wrongSession = "33333333-3333-4333-8333-333333333333";
+    const deniedOtherSession = await rt1.generateMusic({
+      ...ambientRequest,
+      sessionId: wrongSession,
+      idempotencyKey: ambientOpId.replace(sessionId, wrongSession),
+    }, signal);
+    expect(deniedOtherSession.reasonCode).toBe("procedural_consent_mismatch");
+    expect(calls).toHaveLength(1);
+    await rm(noticesPath);
+    const ambient = await openRuntime(fetchImpl).generateMusic(ambientRequest, signal);
     expect(ambient.outcome).toBe("completed");
     expect(calls).toHaveLength(2);
     expect(calls[1]!.url).toContain("/sound-generation");
@@ -983,6 +1067,9 @@ describe("Item 68 · Main Desktop Audio Execution, Fault Isolation & Secret Reda
     expect(readJob(projectId, "music", originOpId)).toMatchObject({ status: "failed", model: "music_v2_5" });
     const rt2 = openRuntime(fetchImpl);
     const replayed = await rt2.resumeMediaOperation(projectId, "music", ambientOpId, signal);
+    expect((await rt2.generateMusic(ambientRequest, signal)).provenance).toEqual(ambient.provenance);
+    expect(rt2["mediaExecutor"].getAudioIntentNoticeForOperation(projectId, "music", ambientOpId)?.badgeLabel)
+      .toBe("连续氛围声");
     expect(replayed.result.outcome).toBe("completed");
     expect(replayed.result).toMatchObject({
       provenance: ambient.provenance,

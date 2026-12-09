@@ -10,19 +10,19 @@ Use for motorsport/driving games that combine looping RPM engine audio, tire/win
 
 ## A. Pre-unlock byte preload & critical start cues
 - Construct `createThreeAudioBridge` from `@pressmake/three-runtime` (or `@pressmake/three-runtime/audio-bridge`) at scene init with `preloadBytes: true` (default in browsers) and `maxPreloadConcurrency: 4`.
-- Same-origin audio bytes fetch **before** the first gesture without creating an `AudioContext` early. On the first trusted gesture (`onAudioUnlock`), `audio.unlock(audioCtx)` resumes and immediately decodes pre-cached bytes with zero duplicate network round-trips.
+- Same-origin byte requests start before the first gesture without creating an `AudioContext` early. Critical cues enter the bounded fetch queue first. On the first trusted gesture (`onAudioUnlock`), `audio.unlock(audioCtx)` resumes and decodes the cached bytes.
 - Mark countdown/start/finish cues in `criticalSfxCues` (e.g. `["start_light", "lights_out", "finish"]`) and await `audio.whenReady(["start_light", "lights_out"], { timeoutMs: 250 })` before starting the start-light sequence.
-- If a critical cue is still decoding when triggered, the bridge holds it within `criticalWaitWindowMs` (default `120 ms`), plays the real decoded asset if it lands in time, or falls back to a **type-matched** racing tone (`countdown_beep`, `lights_out`, `gear_shift`, `drs`, `kerb`, `finish`) and reports `asset_not_loaded`—never combat `"hit"`.
+- If a critical cue is still decoding, the bridge waits up to `criticalWaitWindowMs` (default `120 ms`). It plays the decoded asset within that window or uses a type-matched racing tone and reports `asset_not_loaded`. Supply `fallbackStyle` for custom cue IDs. A stalled tab discards cues that are already too late.
 
 ## B. Active-window loudness, true-peak guard & engine-bus ducking
-- `loudnessBalancing: true` (default) analyzes each decoded `AudioBuffer` once using **active-window RMS (dBFS)** and cubic-interpolated true peak (explicitly active-window RMS dBFS, not BS.1770 LUFS).
-- Mechanical racing cues (such as DRS at ~`-29.8 dB` or gear shifts at ~`-24.1 dB`) often have sharp transient peaks already near `0 dBFS`. Never push peaks past `0 dBFS`: the bridge caps positive gain at role true-peak headroom (`-1.5 dBFS`) plus a fast master limiter, and automatically ducks the continuous engine bus so high-crest cues remain crisp over full-throttle engine roar.
+- `loudnessBalancing: true` (default) analyzes each decoded `AudioBuffer` once using active-window RMS in dBFS and a cubic-interpolated estimate of inter-sample peaks.
+- Mechanical cues such as DRS at `-29.8 dBFS` active RMS or gear shifts at `-24.1 dBFS` can have peaks near full scale. The bridge caps telemetry cues at estimated `-1.5 dBFS` before mixing and ducks the engine bus to preserve their transient. The output graph uses a compressor and a soft peak guard to contain summed samples. Mute gates the output after these nodes.
 - Assign explicit roles via `cueRoles` when cue IDs are non-standard: `"sfx_ui"` (start lights), `"sfx_telemetry"` (DRS/shift/ERS), `"sfx_impact"` (kerb/collision), `"sfx_celebration"` (lap/finish), `"bgm"`.
 
 ## C. Loopable RPM engine layers, seamless crossfade & surface buses
 - Provide recorded/generated engine loops in `engineLayers` with `referenceRpm`, optional `minRpm`/`maxRpm` bands for multi-layer crossfading, clamped `[minPlaybackRate, maxPlaybackRate]` (`0.55..1.85`), and `loopCrossfadeSec: 0.04` (equal-power overlap-add removes MP3 padding and loop-boundary pops).
 - Keep BGM (`bgmGain`), engine (`engineGain`), tire scrub (`tireGain`), and wind/aero (`windGain`) on independent buses so BGM and engine never steal each other's source.
-- Drive continuous telemetry inside `onFixedStep` via `audio.updateEngine(...)`. When no engine asset is decoded yet (or offline), a lightweight harmonic fallback engine runs and hands off seamlessly once assets decode.
+- Drive continuous telemetry inside `onFixedStep` via `audio.updateEngine(...)`. The harmonic engine fallback fades out as a decoded layer fades in. Tire and wind assets replace only their own noise loops.
 
 ```ts
 import { createOriginalThreeGame, createThreeAudioBridge } from "@pressmake/three-runtime";
@@ -68,7 +68,7 @@ const game = createOriginalThreeGame({
   },
   audioTelemetry: () => audio.getAudioTelemetry(),
   onReset() {
-    audio.reset(); // stops engine/voices & pending critical cues, keeps decoded cache & mute state
+    audio.reset(); // clears old sources and cues, restarts active BGM, retains cache and mute state
   },
   onFixedStep(ctx, dt) {
     audio.updateEngine({

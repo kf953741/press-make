@@ -162,6 +162,8 @@ interface ElevenLabsErrorMeta {
   retryAfterMs?: number;
 }
 
+type ElevenLabsOperation = "ElevenLabs TTS" | "ElevenLabs SFX" | "ElevenLabs Music";
+
 function makeRedactedError(
   message: string,
   apiKey?: string,
@@ -355,74 +357,52 @@ const KNOWN_ELEVENLABS_CODES: Readonly<Record<string, KnownElevenLabsCodeSpec>> 
     confirmedNotExecuted: true,
     safeReason: "concurrent request limit exceeded",
   },
-  system_busy: {
-    code: "concurrent_limit_exceeded",
-    category: "rate_or_concurrency",
+  daily_generation_limit_reached: {
+    code: "quota_exceeded",
+    category: "credits_or_quota",
     reasonCode: "quota_or_rate_limited",
     confirmedNotExecuted: true,
-    safeReason: "concurrent request limit exceeded",
+    safeReason: "daily generation quota exceeded",
   },
 };
 
 function readStringField(obj: Record<string, unknown>, key: string): string | undefined {
   const value = obj[key];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
-function extractElevenLabsErrorFields(bodyText: string, truncated: boolean): {
-  code?: string;
-  status?: string;
-  type?: string;
-  requestId?: string;
+function extractElevenLabsErrorFields(bodyText: string): {
+  code?: string | undefined;
+  status?: string | undefined;
+  type?: string | undefined;
+  requestId?: string | undefined;
 } {
-  const trimmed = bodyText.trim();
-  if (!trimmed || trimmed.startsWith("<")) return {};
-
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const root = parsed as Record<string, unknown>;
-    const detail = root.detail;
-    const errObj = root.error;
-    let source: Record<string, unknown> = root;
-    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-      source = detail as Record<string, unknown>;
-    } else if (errObj && typeof errObj === "object" && !Array.isArray(errObj)) {
-      source = errObj as Record<string, unknown>;
-    }
-    const code = readStringField(source, "code") ?? readStringField(root, "code");
-    const status = readStringField(source, "status") ?? readStringField(root, "status");
-    const type = readStringField(source, "type") ?? readStringField(root, "type");
-    const requestId =
-      readStringField(source, "request_id") ??
-      readStringField(source, "requestId") ??
-      readStringField(root, "request_id") ??
-      readStringField(root, "requestId");
-    return {
-      ...(code ? { code } : {}),
-      ...(status ? { status } : {}),
-      ...(type ? { type } : {}),
-      ...(requestId ? { requestId } : {}),
-    };
+    const detail: unknown = JSON.parse(bodyText)?.detail;
+    if (!detail || typeof detail !== "object" || Array.isArray(detail)) return {};
+    const fields = detail as Record<string, unknown>;
+    const code = readStringField(fields, "code")?.toLowerCase();
+    const status = readStringField(fields, "status")?.toLowerCase();
+    const type = readStringField(fields, "type")?.toLowerCase();
+    const requestId = readStringField(fields, "request_id") ?? readStringField(fields, "requestId");
+    return { code, status, type, requestId };
   } catch {
-    // If an oversized JSON response was truncated at 8 KiB before its closing brace,
-    // recover only strictly allowlisted machine fields without ever echoing raw text.
-    if (!truncated || !trimmed.startsWith("{")) return {};
-    const extractJsonField = (field: string): string | undefined => {
-      const match = new RegExp(`"${field}"\\s*:\\s*"([A-Za-z0-9._:+-]{2,96})"`).exec(trimmed);
-      return match?.[1];
-    };
-    const code = extractJsonField("code");
-    const status = extractJsonField("status");
-    const type = extractJsonField("type");
-    const requestId = extractJsonField("request_id") ?? extractJsonField("requestId");
-    return {
-      ...(code ? { code } : {}),
-      ...(status ? { status } : {}),
-      ...(type ? { type } : {}),
-      ...(requestId ? { requestId } : {}),
-    };
+    return {};
   }
+}
+
+function knownElevenLabsCode(code: string | undefined): KnownElevenLabsCodeSpec | undefined {
+  return code && Object.hasOwn(KNOWN_ELEVENLABS_CODES, code) ? KNOWN_ELEVENLABS_CODES[code] : undefined;
+}
+
+function matchesElevenLabsStatus(spec: KnownElevenLabsCodeSpec, status: number, type?: string): boolean {
+  // The current API documents authorization as 403. Older Music responses also use 402.
+  if (spec.category === "model_unavailable" || spec.category === "auth_or_plan") {
+    return (status === 402 || status === 403) &&
+      (!type || type === "payment_required" || type === "authorization_error");
+  }
+  if (spec.category === "credits_or_quota") return status === 402 || status === 429;
+  return spec.category === "rate_or_concurrency" && status === 429 && (!type || type === "rate_limit_error");
 }
 
 function defaultCategoryForHttpStatus(status: number): AudioProviderErrorCategory {
@@ -439,7 +419,7 @@ function defaultCategoryForHttpStatus(status: number): AudioProviderErrorCategor
  * Never echoes raw provider prose, API keys, accounts, local paths, or HTML.
  */
 export function parseElevenLabsErrorResponse(params: {
-  operation: string;
+  operation: ElevenLabsOperation;
   status: number;
   bodyText: string;
   headers?: Headers;
@@ -447,32 +427,31 @@ export function parseElevenLabsErrorResponse(params: {
   truncated?: boolean;
 }): ParsedElevenLabsErrorResponse {
   const secrets = params.apiKey ? [params.apiKey] : [];
-  const fields = extractElevenLabsErrorFields(params.bodyText, Boolean(params.truncated));
-  const rawRequestId =
-    params.headers?.get("request-id") ??
-    params.headers?.get("x-request-id") ??
-    params.headers?.get("elevenlabs-request-id") ??
-    fields.requestId;
-  const providerRequestId = sanitizeProviderRequestId(rawRequestId, secrets);
+  const isHtml = /(?:text\/html|application\/xhtml)/i.test(params.headers?.get("content-type") ?? "");
+  const fields = params.truncated || isHtml || Buffer.byteLength(params.bodyText) > MAX_ELEVENLABS_ERROR_BODY_BYTES
+    ? {}
+    : extractElevenLabsErrorFields(params.bodyText);
+  const providerRequestId = [
+    fields.requestId,
+    params.headers?.get("request-id"),
+    params.headers?.get("x-request-id"),
+    params.headers?.get("elevenlabs-request-id"),
+  ].map((value) => sanitizeProviderRequestId(value, secrets)).find((value) =>
+    value && /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(value),
+  );
   const retryAfterMs = parseRetryAfterHeaderMs(params.headers?.get("retry-after"));
 
-  const normalizedCandidates = [fields.code, fields.status, fields.type]
-    .filter((v): v is string => typeof v === "string" && v.length > 0)
-    .map((v) => v.toLowerCase());
-  let matched: KnownElevenLabsCodeSpec | undefined;
-  for (const candidate of normalizedCandidates) {
-    if (Object.hasOwn(KNOWN_ELEVENLABS_CODES, candidate)) {
-      matched = KNOWN_ELEVENLABS_CODES[candidate];
-      break;
-    }
-  }
-  if (!matched && params.status === 429 && fields.type?.toLowerCase() === "rate_limit_error") {
-    matched = KNOWN_ELEVENLABS_CODES.rate_limit_exceeded;
-  }
+  const candidate = knownElevenLabsCode(fields.code ?? fields.status);
+  const legacy = knownElevenLabsCode(fields.status);
+  const matched = candidate &&
+    (!legacy || legacy.code === candidate.code) &&
+    matchesElevenLabsStatus(candidate, params.status, fields.type)
+    ? candidate
+    : undefined;
 
   const reqSuffix = providerRequestId ? `, request-id: ${providerRequestId}` : "";
   if (matched) {
-    const confirmedNotExecuted = params.status >= 500 ? false : matched.confirmedNotExecuted;
+    const confirmedNotExecuted = matched.confirmedNotExecuted;
     return {
       httpStatus: params.status,
       reasonCode: matched.reasonCode,
@@ -492,7 +471,7 @@ export function parseElevenLabsErrorResponse(params: {
     const safeReason = "payment or entitlement rejected (provider reason unspecified)";
     return {
       httpStatus: params.status,
-      reasonCode: classified.reasonCode,
+      reasonCode: "provider_error",
       confirmedNotExecuted: classified.confirmedNotExecuted,
       providerErrorCategory: "payment_unknown",
       safeProviderReason: safeReason,
@@ -524,70 +503,58 @@ async function readBoundedElevenLabsErrorBody(
   response: Response,
   options: { maxBytes: number; signal: AbortSignal; readTimeoutMs: number },
 ): Promise<{ text: string; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) return { text: "", truncated: false };
-  const readSignal = combineSignal(options.signal, Math.max(25, options.readTimeoutMs));
+  const body = response.body;
+  if (!body) return { text: "", truncated: false };
+  let byteReader: ReadableStreamBYOBReader | undefined;
+  try {
+    byteReader = body.getReader({ mode: "byob" });
+  } catch {
+    // Node's HTTP bridge exposes a default stream instead of a byte stream.
+  }
+  const reader = byteReader ?? body.getReader();
+  const readSignal = combineSignal(options.signal, Math.max(1, Math.floor(options.readTimeoutMs)));
   const onAbort = () => {
     void reader.cancel().catch(() => {});
   };
   readSignal.addEventListener("abort", onAbort, { once: true });
 
-  const chunks: Uint8Array[] = [];
+  // Node HTTP can hand us a whole transport chunk. Copy only the allowed prefix and never
+  // retain or decode the chunk tail. An incomplete envelope cannot authorize a paid retry.
+  const bytes = new Uint8Array(options.maxBytes);
   let total = 0;
-  let truncated = false;
-  let streamDone = false;
+  let complete = false;
   try {
-    while (!readSignal.aborted) {
-      const { done, value } = await reader.read();
+    while (!readSignal.aborted && total < bytes.length) {
+      const { done, value } = byteReader
+        ? await byteReader.read(new Uint8Array(Math.min(2048, bytes.length - total)))
+        : await (reader as ReadableStreamDefaultReader<Uint8Array>).read();
+      if (readSignal.aborted) break;
       if (done) {
-        streamDone = true;
+        complete = true;
         break;
       }
-      if (!value || value.byteLength === 0) continue;
-      const remaining = options.maxBytes - total;
-      if (value.byteLength >= remaining) {
-        chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
-        total += remaining;
-        if (value.byteLength > remaining) {
-          truncated = true;
-          await reader.cancel().catch(() => {});
-          streamDone = true;
-          break;
-        }
-        // Exactly reached cap: peek-free stop and cancel any remaining unread tail.
-        truncated = true;
-        await reader.cancel().catch(() => {});
-        streamDone = true;
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
+      const prefix = value!.subarray(0, bytes.length - total);
+      bytes.set(prefix, total);
+      total += prefix.byteLength;
     }
   } catch {
-    // Error-body read timeouts, heartbeats, or broken error streams must never mask HTTP status.
+    // An interrupted error stream still supplies its HTTP status.
   } finally {
     readSignal.removeEventListener("abort", onAbort);
-    if (!streamDone) {
-      await reader.cancel().catch(() => {});
-    }
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore already-released reader locks.
-    }
+    // The underlying cancel promise need not settle (for example a tee awaiting its other
+    // reader). Issue cancellation immediately without extending the caller deadline.
+    onAbort();
+    reader.releaseLock();
   }
 
-  if (total === 0) return { text: "", truncated };
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
+  if (complete) {
+    try {
+      return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, total)), truncated: false };
+    } catch {
+      // Reject an invalid UTF-8 envelope instead of interpreting replacement characters.
+    }
   }
-  return {
-    text: new TextDecoder("utf-8", { fatal: false }).decode(combined),
-    truncated,
-  };
+  return { text: "", truncated: true };
 }
 
 function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: string; headers: Record<string, string> } {
@@ -610,7 +577,7 @@ function buildElevenLabsHeaders(baseUrl: string, rawApiKey?: string): { apiKey: 
 }
 
 async function requestElevenLabsAudio(params: {
-  operation: string;
+  operation: ElevenLabsOperation;
   provider: string;
   baseUrl?: string;
   path: string;
@@ -694,7 +661,7 @@ async function requestElevenLabsAudio(params: {
       throw makeRedactedError(`${params.operation} aborted`, apiKey, params.signal.reason, {
         reasonCode: "timeout",
         httpStatus: response.status,
-        confirmedNotExecuted: response.status >= 400 && response.status < 500 && response.status !== 408,
+        confirmedNotExecuted: classifyAudioHttpStatus(response.status).confirmedNotExecuted,
       });
     }
     const parsed = parseElevenLabsErrorResponse({

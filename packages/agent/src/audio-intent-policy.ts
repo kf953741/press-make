@@ -371,6 +371,9 @@ export function formatAudioProviderDetailedUnavailableNotice(params: {
       if (classification.httpStatus === 402 || classification.providerErrorCategory === "payment_unknown") {
         return `${safeName} ${capLabel}暂不可用（HTTP 402，服务商未提供具体原因）。请检查账户或订阅状态，${altHint}。`;
       }
+      if (classification.httpStatus === 429) {
+        return `${safeName} 暂时限制${capLabel}请求（HTTP 429），请稍后重试，${altHint}。`;
+      }
       return formatAudioProviderUnavailableNotice(providerName, capability);
   }
 }
@@ -1155,19 +1158,18 @@ export function resolveMusicFailureRecoveryPlan(
     classification.providerErrorCategory !== "credits_or_quota";
 
   // 1. HTTP 429 bounded Retry-After retry on the SAME model only (zero cross-model billing).
-  if (
-    classification.httpStatus === 429 &&
-    classification.confirmedNotExecuted &&
-    (classification.providerErrorCategory === "rate_or_concurrency" ||
-      classification.providerErrorCode === "rate_limit_exceeded" ||
-      classification.providerErrorCode === "concurrent_limit_exceeded" ||
-      classification.reasonCode === "quota_or_rate_limited")
-  ) {
+  if (classification.httpStatus === 429) {
     if (
+      capability === "music" &&
+      protocol === "elevenlabs-music" &&
+      classification.confirmedNotExecuted &&
+      classification.providerErrorCategory === "rate_or_concurrency" &&
+      (classification.providerErrorCode === "rate_limit_exceeded" ||
+        classification.providerErrorCode === "concurrent_limit_exceeded") &&
       classification.retryAfterMs !== undefined &&
       classification.retryAfterMs >= 0 &&
-      classification.retryAfterMs <= maxRetryAfterMs &&
-      priorRateLimitRetries < maxRateLimitRetries
+      classification.retryAfterMs <= Math.min(maxRetryAfterMs, DEFAULT_MAX_AUDIO_RETRY_AFTER_MS) &&
+      priorRateLimitRetries < Math.min(maxRateLimitRetries, DEFAULT_MAX_AUDIO_RATE_LIMIT_RETRIES)
     ) {
       return {
         action: "retry_same_request_after_delay",
@@ -1218,7 +1220,11 @@ export function resolveMusicFailureRecoveryPlan(
       reason: "credits_or_quota_exhausted",
     };
   }
-  if (classification.providerErrorCode !== "model_access_denied") {
+  if (
+    classification.providerErrorCode !== "model_access_denied" ||
+    classification.providerErrorCategory !== "model_unavailable" ||
+    (classification.httpStatus !== 402 && classification.httpStatus !== 403)
+  ) {
     return {
       action: "fail",
       canOfferAmbientLoopFallback: canOfferAmbient,

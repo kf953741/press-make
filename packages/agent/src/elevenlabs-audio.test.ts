@@ -684,23 +684,23 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
     {
       label: "429 rate_limit_exceeded with Retry-After",
       status: 429,
-      headers: { "retry-after": "2", "request-id": "req_el_429_ok" },
+      headers: { "retry-after": "2", "request-id": "3c807fc4c3a1705f9638ecc764a91c01" },
       body: { detail: { type: "rate_limit_error", code: "rate_limit_exceeded", message: "Too fast for xi-secret-canary-402" } },
       expectedCode: "rate_limit_exceeded",
       expectedCategory: "rate_or_concurrency",
       expectedReason: "quota_or_rate_limited",
       expectedRetryAfterMs: 2000,
-      expectedRequestId: "req_el_429_ok",
+      expectedRequestId: "3c807fc4c3a1705f9638ecc764a91c01",
     },
     {
       label: "429 concurrent_limit_exceeded",
       status: 429,
-      headers: { "x-request-id": "req-el-conc-09" },
+      headers: { "x-request-id": "359d14ac-67b4-4716-ab03-76719a2f85aa" },
       body: { detail: { status: "concurrent_limit_exceeded", message: "Too many parallel jobs" } },
       expectedCode: "concurrent_limit_exceeded",
       expectedCategory: "rate_or_concurrency",
       expectedReason: "quota_or_rate_limited",
-      expectedRequestId: "req-el-conc-09",
+      expectedRequestId: "359d14ac-67b4-4716-ab03-76719a2f85aa",
     },
   ])("parses $label cleanly without leaking secrets, accounts, or paths", async ({
     status,
@@ -784,7 +784,7 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
   it("caps error stream reads at 8 KiB, cancels remaining tail immediately, and handles heartbeat stalls cleanly", async () => {
     const secret = "xi-secret-stream-8kib";
 
-    // 1. Oversized 64 KiB JSON error stream -> reads <= 8 KiB, cancels immediately, still extracts known code!
+    // 1. Cap the parsed prefix at 8 KiB and cancel without trusting unclosed JSON.
     let chunksPulled = 0;
     let bytesPulled = 0;
     const cancelOversized = vi.fn();
@@ -823,8 +823,9 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
       generateMusicWithElevenLabs({ apiKey: secret, prompt: "race bgm", fetchImpl: oversizedFetch }),
     ).rejects.toSatisfy((err: unknown) => {
       const classified = classifyAudioProviderError(err, [secret]);
-      expect(classified.providerErrorCode).toBe("insufficient_credits");
-      expect(classified.providerRequestId).toBe("req_trunc_ok_1");
+      expect(classified.providerErrorCategory).toBe("payment_unknown");
+      expect(classified.providerErrorCode).toBeUndefined();
+      expect(classified.providerRequestId).toBeUndefined();
       expect((err as Error).message).not.toContain(secret);
       expect((err as Error).message.length).toBeLessThan(200);
       return true;
@@ -917,12 +918,12 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
         return;
       }
       if (mode === "402-sub") {
-        res.writeHead(402, { "content-type": "application/json", "request-id": "req_stub_402_sub" });
+        res.writeHead(402, { "content-type": "application/json", "request-id": "a3beb1c4c3a1705f9638ecc764a94952" });
         res.end(JSON.stringify({ detail: { type: "payment_required", code: "subscription_required", message: `Need Pro for ${secret}` } }));
         return;
       }
       if (mode === "402-model") {
-        res.writeHead(402, { "content-type": "application/json", "request-id": "req_stub_402_model" });
+        res.writeHead(402, { "content-type": "application/json", "request-id": "a3beb1c4c3a1705f9638ecc764a94953" });
         res.end(JSON.stringify({ detail: { code: "model_access_denied", message: "music_v2_5 denied" } }));
         return;
       }
@@ -952,7 +953,7 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
             httpStatus: 402,
             providerErrorCode: "subscription_required",
             providerErrorCategory: "auth_or_plan",
-            providerRequestId: "req_stub_402_sub",
+            providerRequestId: "a3beb1c4c3a1705f9638ecc764a94952",
             confirmedNotExecuted: true,
           });
           expect((e as Error).message).not.toContain(secret);
@@ -966,7 +967,7 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
             httpStatus: 402,
             providerErrorCode: "model_access_denied",
             providerErrorCategory: "model_unavailable",
-            providerRequestId: "req_stub_402_model",
+            providerRequestId: "a3beb1c4c3a1705f9638ecc764a94953",
           });
           return true;
         });
@@ -998,8 +999,9 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
         .rejects.toSatisfy((e: unknown) => {
           expect(classifyAudioProviderError(e, [secret])).toMatchObject({
             httpStatus: 402,
-            providerErrorCode: "quota_exceeded",
+            providerErrorCategory: "payment_unknown",
           });
+          expect(classifyAudioProviderError(e).providerErrorCode).toBeUndefined();
           expect((e as Error).message).not.toContain(secret);
           return true;
         });
@@ -1019,14 +1021,57 @@ describe("Item 99 · ElevenLabs bounded safe error parsing & stream cancellation
       operation: "ElevenLabs Music",
       status: 402,
       bodyText: JSON.stringify({ detail: { status: "only_for_creator+", message: "secret" } }),
-      headers: new Headers({ "request-id": "req_alias_1" }),
+      headers: new Headers({ "request-id": "account_handle", "x-request-id": "a3beb1c4c3a1705f9638ecc764a94955" }),
     });
     expect(parsed).toMatchObject({
       httpStatus: 402,
       providerErrorCode: "subscription_required",
       providerErrorCategory: "auth_or_plan",
-      providerRequestId: "req_alias_1",
+      providerRequestId: "a3beb1c4c3a1705f9638ecc764a94955",
       confirmedNotExecuted: true,
     });
+  });
+
+  it.each([409, 429, 503])("does not turn an incompatible HTTP %s into a confirmed model rejection", (status) => {
+    const parsed = parseElevenLabsErrorResponse({
+      operation: "ElevenLabs Music",
+      status,
+      bodyText: JSON.stringify({ detail: { code: "model_access_denied", message: "opaque" } }),
+    });
+    expect(parsed.providerErrorCode).toBeUndefined();
+    expect(parsed.confirmedNotExecuted).toBe(status === 429);
+  });
+
+  it("does not infer denial from conflicting current and legacy fields", () => {
+    const parsed = parseElevenLabsErrorResponse({
+      operation: "ElevenLabs Music",
+      status: 402,
+      bodyText: JSON.stringify({ detail: { code: "model_access_denied", status: "insufficient_credits" } }),
+    });
+    expect(parsed.providerErrorCategory).toBe("payment_unknown");
+    expect(parsed.providerErrorCode).toBeUndefined();
+  });
+
+  it("reads an error byte stream up to exactly 8 KiB and does not wait for pending cancellation", async () => {
+    let bytesRead = 0;
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const stream = new ReadableStream({
+      type: "bytes",
+      pull(controller) {
+        const request = controller.byobRequest!;
+        const view = request.view!;
+        new Uint8Array(view.buffer, view.byteOffset, view.byteLength).fill(0x20);
+        bytesRead += view.byteLength;
+        request.respond(view.byteLength);
+      },
+      cancel,
+    });
+    await expect(generateMusicWithElevenLabs({
+      apiKey: "fixture",
+      prompt: "race ambience",
+      fetchImpl: async () => new Response(stream, { status: 402 }),
+    })).rejects.toThrow(/provider reason unspecified/);
+    expect(bytesRead).toBe(MAX_ELEVENLABS_ERROR_BODY_BYTES);
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });
