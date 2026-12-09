@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import {
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
@@ -19,11 +20,12 @@ import {
   type ProjectMeta,
 } from "@pressmake/protocol";
 import {
+  SafePrefixStreamBuffer,
   createVisibleChatTurn,
   formatDesignConstraintsPromptBlock,
   readDesignConstraintsFromSourceRev,
   resolveInvokedSkills,
-  sanitizeStagingPathsInChatText,
+  sanitizeLocalPathsForStorage,
   type TurnExecutionResult,
 } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -50,6 +52,12 @@ import {
   stripOuterMarkdownFence,
   toCodingSkills,
 } from "./session-compaction.js";
+import {
+  createCreatorChatSession,
+  sanitizePlanDisplayFields,
+  sanitizeQuestionnaireDisplayFields,
+} from "../creator-chat-session.js";
+import type { PrepareOriginalStageObserver } from "../prepare-original-telemetry.js";
 
 export interface InTurnEvidenceCacheController {
   recordVerifiedEvidence: (verified: {
@@ -164,11 +172,19 @@ export function recordVerifiedInlineImages(
 export async function enhancePromptOp(
   host: StudioHostOpsContext,
   rawReq: EnhancePromptRequest,
-  opts?: { signal?: AbortSignal; turnToken?: string },
+  opts?: {
+    signal?: AbortSignal;
+    turnToken?: string;
+    telemetryObserver?: PrepareOriginalStageObserver;
+    cleanupFn?: (tmpRoot: string) => Promise<void>;
+  },
 ): Promise<EnhancePromptResult> {
+  const serviceEntryStartMs = performance.now();
   const req = EnhancePromptRequestSchema.parse(rawReq);
   if (!host.codingSessionFactory) {
-    throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex、Claude Code 或填写模型 API Key。");
+    const err = new Error("未配置 AI 引擎：请在设置中连接本机 Codex、Claude Code 或填写模型 API Key。");
+    opts?.telemetryObserver?.onStageError("provider", err);
+    throw err;
   }
   opts?.signal?.throwIfAborted();
 
@@ -237,12 +253,26 @@ export async function enhancePromptOp(
     ...(existingSummary ? { existingSummary } : {}),
   });
 
-  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-enhance-"));
+  let tmpRoot: string;
+  try {
+    tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pressmake-enhance-"));
+  } catch (err) {
+    opts?.telemetryObserver?.onStageError("cleanup", err);
+    throw err;
+  }
   const isolatedWorkspaceDir = path.join(tmpRoot, "workspace");
   const isolatedPrivateTmpDir = path.join(tmpRoot, "tmp");
+  const enhanceStreamGate = new SafePrefixStreamBuffer("storage");
+  const onAbortStream = () => enhanceStreamGate.discard();
+  opts?.signal?.addEventListener("abort", onAbortStream, { once: true });
   try {
-    await mkdir(isolatedWorkspaceDir, { recursive: true, mode: 0o700 });
-    await mkdir(isolatedPrivateTmpDir, { recursive: true, mode: 0o700 });
+    try {
+      await mkdir(isolatedWorkspaceDir, { recursive: true, mode: 0o700 });
+      await mkdir(isolatedPrivateTmpDir, { recursive: true, mode: 0o700 });
+    } catch (err) {
+      opts?.telemetryObserver?.onStageError("cleanup", err);
+      throw err;
+    }
     opts?.signal?.throwIfAborted();
 
     const sessionProject: ProjectMeta = matchedCtx
@@ -264,93 +294,173 @@ export async function enhancePromptOp(
           createdAt: new Date().toISOString(),
         };
 
-    const session = await host.codingSessionFactory({
-      project: sessionProject,
-      workspaceDir: isolatedWorkspaceDir,
+    const attemptId = `enhance-${randomUUID().slice(0, 8)}`;
+    const commandId = `studio-enhance-${randomUUID().slice(0, 8)}`;
+    const enhanceRequestId = req.requestId?.trim() || opts?.turnToken || attemptId;
+
+    let session: CodingSession;
+    try {
+      session = await host.codingSessionFactory({
+        project: sessionProject,
+        workspaceDir: isolatedWorkspaceDir,
+        ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
+      });
+    } catch (err) {
+      opts?.telemetryObserver?.onStageError("provider", err);
+      throw err;
+    }
+    opts?.telemetryObserver?.onServiceEntry({
+      durationMs: performance.now() - serviceEntryStartMs,
+      enhanceAttemptId: attemptId,
+      providerKind: session.adapterKind,
       ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
     });
     opts?.signal?.throwIfAborted();
 
-    const attemptId = `enhance-${randomUUID().slice(0, 8)}`;
-    const commandId = `studio-enhance-${randomUUID().slice(0, 8)}`;
-    const enhanceRequestId = req.requestId?.trim() || opts?.turnToken || attemptId;
     let streamedChars = 0;
-    const res = await session.run(
-      {
-        attemptId,
-        mode: "text",
-        baseRevision: 0,
-        baselineArtDirection: artDirection,
-        skills: [],
-        workspaceDir: isolatedWorkspaceDir,
-        privateTmpDir: isolatedPrivateTmpDir,
-        systemPrompt,
-        userPrompt,
-        command: {
-          commandId,
-          projectId: sessionProject.projectId,
-          expectedRevision: 0,
-          expectedCasVersion: 0,
-          workerEpoch: 1,
-          kind: "edit",
-          prompt: req.prompt,
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    const providerRunStartMs = performance.now();
+    let recordedFirstChunk = false;
+    let res: Awaited<ReturnType<CodingSession["run"]>>;
+    try {
+      res = await session.run(
+        {
+          attemptId,
+          mode: "text",
+          baseRevision: 0,
+          baselineArtDirection: artDirection,
+          skills: [],
+          workspaceDir: isolatedWorkspaceDir,
+          privateTmpDir: isolatedPrivateTmpDir,
+          systemPrompt,
+          userPrompt,
+          command: {
+            commandId,
+            projectId: sessionProject.projectId,
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: 1,
+            kind: "edit",
+            prompt: req.prompt,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+          },
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         },
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      },
-      (ev) => {
-        if (ev.type === "assistant_delta" && ev.text) {
-          streamedChars += ev.text.length;
-          host.emit(
-            {
-              type: "enhance_prompt_delta",
-              requestId: enhanceRequestId,
-              delta: ev.text,
-              totalChars: streamedChars,
-            },
-            attemptId,
-            enhanceRequestId,
-          );
-        }
-      },
-    );
-    await session.awaitSettled(attemptId);
+        (ev) => {
+          if (ev.type === "assistant_delta" && ev.text) {
+            if (!recordedFirstChunk) {
+              recordedFirstChunk = true;
+              opts?.telemetryObserver?.onProviderFirstChunk(performance.now() - providerRunStartMs);
+            }
+            const safeDelta = enhanceStreamGate.push(ev.text);
+            if (safeDelta) {
+              streamedChars += safeDelta.length;
+              host.emit(
+                {
+                  type: "enhance_prompt_delta",
+                  requestId: enhanceRequestId,
+                  delta: safeDelta,
+                  totalChars: streamedChars,
+                },
+                attemptId,
+                enhanceRequestId,
+              );
+            }
+          }
+        },
+      );
+      await session.awaitSettled(attemptId);
+    } catch (err) {
+      enhanceStreamGate.discard();
+      opts?.telemetryObserver?.onStageError("provider", err);
+      throw err;
+    }
+
+    opts?.telemetryObserver?.onProviderSettled({
+      durationMs: performance.now() - providerRunStartMs,
+      ...(res.provider ? { provider: res.provider } : {}),
+      ...(res.modelId ? { modelId: res.modelId } : {}),
+      cancelled: Boolean(opts?.signal?.aborted || res.cancelled),
+      ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+    });
 
     if (opts?.signal?.aborted || res.cancelled) {
+      enhanceStreamGate.discard();
       const abortErr = new Error("已取消 Prompt 扩写");
       abortErr.name = "AbortError";
       throw abortErr;
     }
     if (res.errorMessage) {
-      throw new Error(res.errorMessage);
+      enhanceStreamGate.discard();
+      const err = new Error(sanitizeLocalPathsForStorage(res.errorMessage));
+      opts?.telemetryObserver?.onStageError("provider", err);
+      throw err;
     }
     if (!res.settled || res.disposition !== "settled") {
-      throw new Error("AI 扩写未完整结束。");
+      enhanceStreamGate.discard();
+      const err = new Error("AI 扩写未完整结束。");
+      opts?.telemetryObserver?.onStageError("provider", err);
+      throw err;
     }
 
-    const enhancedPrompt = stripOuterMarkdownFence(res.finalText);
-    if (!enhancedPrompt) {
-      throw new Error("AI 未返回扩写结果，请稍后重试。");
+    const tailDelta = enhanceStreamGate.flush();
+    if (tailDelta) {
+      streamedChars += tailDelta.length;
+      host.emit(
+        {
+          type: "enhance_prompt_delta",
+          requestId: enhanceRequestId,
+          delta: tailDelta,
+          totalChars: streamedChars,
+        },
+        attemptId,
+        enhanceRequestId,
+      );
     }
 
-    return EnhancePromptResultSchema.parse({
-      originalPrompt: req.prompt,
-      enhancedPrompt,
-      ...(res.provider ? { provider: res.provider } : {}),
-      ...(res.modelId ? { modelId: res.modelId } : {}),
-      ...(typeof res.costUsd === "number" && Number.isFinite(res.costUsd) && res.costUsd >= 0
-        ? { costUsd: res.costUsd }
-        : {}),
-      ...(typeof res.inputTokens === "number" && Number.isInteger(res.inputTokens) && res.inputTokens >= 0
-        ? { inputTokens: res.inputTokens }
-        : {}),
-      ...(typeof res.outputTokens === "number" && Number.isInteger(res.outputTokens) && res.outputTokens >= 0
-        ? { outputTokens: res.outputTokens }
-        : {}),
-    });
+    const parseStartMs = performance.now();
+    let parsedResult: EnhancePromptResult;
+    try {
+      const enhancedPrompt = stripOuterMarkdownFence(res.finalText);
+      if (!enhancedPrompt) {
+        throw new Error("AI 未返回扩写结果，请稍后重试。");
+      }
+
+      parsedResult = EnhancePromptResultSchema.parse({
+        originalPrompt: req.prompt,
+        enhancedPrompt,
+        ...(res.provider ? { provider: res.provider } : {}),
+        ...(res.modelId ? { modelId: res.modelId } : {}),
+        ...(typeof res.costUsd === "number" && Number.isFinite(res.costUsd) && res.costUsd >= 0
+          ? { costUsd: res.costUsd }
+          : {}),
+        ...(typeof res.inputTokens === "number" && Number.isInteger(res.inputTokens) && res.inputTokens >= 0
+          ? { inputTokens: res.inputTokens }
+          : {}),
+        ...(typeof res.outputTokens === "number" && Number.isInteger(res.outputTokens) && res.outputTokens >= 0
+          ? { outputTokens: res.outputTokens }
+          : {}),
+      });
+    } catch (err) {
+      opts?.telemetryObserver?.onStageError("parse", err);
+      throw err;
+    }
+    opts?.telemetryObserver?.onEnhanceParsed(performance.now() - parseStartMs);
+    return parsedResult;
   } finally {
-    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    opts?.signal?.removeEventListener("abort", onAbortStream);
+    enhanceStreamGate.discard();
+    const cleanupStartMs = performance.now();
+    try {
+      if (opts?.cleanupFn) {
+        await opts.cleanupFn(tmpRoot);
+      } else {
+        await rm(tmpRoot, { recursive: true, force: true });
+      }
+      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs);
+    } catch (cleanupErr) {
+      opts?.telemetryObserver?.onCleanup(performance.now() - cleanupStartMs, cleanupErr);
+    }
   }
 }
 
@@ -399,12 +509,17 @@ export async function submitPlanTurnOp(
       const existingSnap = baseRevision > 0
         ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, baseRevision) ?? undefined)
         : undefined;
-      const session = await host.codingSessionFactory!({
+      const rawSession = await host.codingSessionFactory!({
         project: planProject,
         workspaceDir: ctx.canonicalWorkspaceDir,
         toolSurface,
         ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+      });
+      const session = createCreatorChatSession(rawSession, {
+        mode: "plan",
+        projectName: ctx.project.name,
+        engineId: ctx.project.engineId,
       });
       abortController.signal.throwIfAborted();
       host.assertNotClosing(ctx);
@@ -481,16 +596,24 @@ export async function submitPlanTurnOp(
     assertPlanBaselineOp(host, ctx, req.expectedRevision, req.expectedCasVersion);
     const ok = res.settled && !res.cancelled && !res.errorMessage;
     const boundPlan = ok && res.plan
-      ? ExecutionPlanProposalSchema.parse({
-          ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
-        })
+      ? sanitizePlanDisplayFields(
+          ExecutionPlanProposalSchema.parse({
+            ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
+          }),
+        )
       : undefined;
-    const sanitizedFinalText = sanitizeStagingPathsInChatText(res.finalText);
+    const boundQuestionnaire = ok && res.questionnaire
+      ? sanitizeQuestionnaireDisplayFields({ ...res.questionnaire, baseSourceRev })
+      : undefined;
+    const sanitizedFinalText = sanitizeLocalPathsForStorage(res.finalText);
+    const sanitizedErrorMessage = res.errorMessage
+      ? sanitizeLocalPathsForStorage(res.errorMessage)
+      : undefined;
     if (ok) {
-      const reply = sanitizeStagingPathsInChatText([
+      const reply = sanitizeLocalPathsForStorage([
         sanitizedFinalText.trim(),
         ...(boundPlan ? [boundPlan.title, boundPlan.summary, ...boundPlan.steps.map((step) => `${step.title} — ${step.detail}`)] : []),
-        ...(res.questionnaire?.questions.map((question) => question.question) ?? []),
+        ...(boundQuestionnaire?.questions.map((question) => question.question) ?? []),
       ].filter(Boolean).join("\n"));
       ctx.ledger.appendVisibleChat(
         ctx.project.projectId, baseRevision, req.expectedCasVersion,
@@ -522,7 +645,7 @@ export async function submitPlanTurnOp(
       baseSourceRev,
       finalText: sanitizedFinalText,
       ...(boundPlan ? { plan: boundPlan } : {}),
-      ...(ok && res.questionnaire ? { questionnaire: { ...res.questionnaire, baseSourceRev } } : {}),
+      ...(boundQuestionnaire ? { questionnaire: boundQuestionnaire } : {}),
       usage: {
         provider: res.provider,
         modelId: res.modelId,
@@ -532,7 +655,7 @@ export async function submitPlanTurnOp(
         outputTokens: res.outputTokens,
         costUsd: res.costUsd,
       },
-      ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+      ...(sanitizedErrorMessage ? { errorMessage: sanitizedErrorMessage } : {}),
     };
   });
 }

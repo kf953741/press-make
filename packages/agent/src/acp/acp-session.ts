@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { assertNoSymlinkPath, createRestrictedWorkspaceOps } from "@pressmake/core";
+import {
+  assertNoSymlinkPath,
+  createRestrictedWorkspaceOps,
+  sanitizeLocalPathsForStorage,
+} from "@pressmake/core";
 import {
   DirectorSpecSchema,
   ExecutionPlanProposalSchema,
@@ -298,6 +302,18 @@ export function extractAcpPlanAndQuestionnaire(
   };
 }
 
+function sanitizeAcpTranscriptEntries(
+  entries: readonly PortableTranscriptEntry[],
+  maxEntryChars: number,
+): PortableTranscriptEntry[] {
+  return entries.map((entry) => {
+    if (entry.role !== "assistant") return entry;
+    const limit = entry.kind === "compaction" ? Math.max(maxEntryChars, 2000) : maxEntryChars;
+    const cleaned = sanitizeLocalPathsForStorage(entry.text).trim().slice(0, limit).trim();
+    return cleaned === entry.text ? entry : { ...entry, text: cleaned };
+  });
+}
+
 function parseStoredAcpSnapshot(
   snapshot: SessionSnapshot | undefined,
   agentId: string,
@@ -307,7 +323,10 @@ function parseStoredAcpSnapshot(
   transcript: PortableTranscriptEntry[];
 } {
   if (!snapshot) return { cliSessionId: null, revision: null, transcript: [] };
-  const transcript = extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: 800 });
+  const transcript = sanitizeAcpTranscriptEntries(
+    extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: 800 }),
+    800,
+  );
   if (snapshot.adapterKind === "acp-cli") {
     try {
       const parsed = JSON.parse(snapshot.payloadJson) as Partial<AcpStoredPayload>;
@@ -1439,11 +1458,14 @@ export class AcpCodingSession implements CodingSession {
       // Update provisional snapshot state ONLY on completed execute turns (never pollute committed state on plan/text!)
       if (mode === "execute") {
         const now = new Date().toISOString();
+        const sanitizedAssistantTranscript = finalText
+          ? sanitizeLocalPathsForStorage(finalText).trim().slice(0, 1200).trim()
+          : "";
         this.transcript = [
           ...this.transcript,
           { role: "user" as const, text: redactSecrets(request.userPrompt, []).slice(0, 1000), at: now },
-          ...(finalText
-            ? [{ role: "assistant" as const, text: finalText.slice(0, 1200), at: now }]
+          ...(sanitizedAssistantTranscript
+            ? [{ role: "assistant" as const, text: sanitizedAssistantTranscript, at: now }]
             : []),
         ].slice(-16);
         if (canUsePersistentFork && activeSessionId) {
@@ -1552,7 +1574,7 @@ export class AcpCodingSession implements CodingSession {
   async exportSnapshot(): Promise<SessionSnapshot> {
     const payload: AcpStoredPayload = {
       agentId: this.profile.id,
-      transcript: this.transcript.slice(-16),
+      transcript: sanitizeAcpTranscriptEntries(this.transcript.slice(-16), 1200),
       ...(this.committedRevision !== null ? { revision: this.committedRevision } : {}),
     };
     return ExternalCliSnapshotSchema.parse({
