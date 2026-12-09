@@ -522,7 +522,7 @@ const ZH_HARBOR_STYLE_AND_3D =
 const ZH_HARBOR_THEME_OPT =
   "(?:(?:港湾|海港|海湾|码头)?送信(?:的)?\\s*(?:(?:3d|三维)\\s*)?(?:(?:小)?游戏)?\\s*[，,、]?\\s*)?";
 const ZH_HARBOR_BOAT_BUOY =
-  "(?:驾驶|开着|开|操控)(?:一艘|一只|一条)?(?:邮递|送信)?(?:小艇|小船|快艇|邮船|轻艇)(?:依次)?(?:穿过|绕过|通过|过)(?:两座|两个|双)?浮标(?:门)?\\s*(?:[，,、]|并|再|然后)?\\s*";
+  "(?:驾驶|开着|开|操控)(?:一艘|一只|一条)?(?:邮递|送信)?(?:小艇|小船|快艇|邮船|轻艇)(?:依次)?(?:(?:穿过|通过|过)(?:两座|两个|双)?浮标(?:门)?|绕过(?:两座|两个|双)?浮标)\\s*(?:[，,、]|并|再|然后)?\\s*";
 const ZH_HARBOR_DELIVER_DOCK =
   "(?:把|将)?(?:信件|邮件|包裹|信)(?:送达|送到|投递到?|寄到|送至)(?:目标|终点)?(?:邮局)?码头";
 const ZH_HARBOR_TAIL =
@@ -538,7 +538,7 @@ const EN_HARBOR_ENGINE = "(?:3d|three\\.js)";
 const EN_HARBOR_WRAPPER =
   `(?:(?:please\\s+)?(?:(?:make|build|create)\\s+)?(?:(?:a|an)\\s+)?(?:${EN_HARBOR_ENGINE}\\s+)?(?:${EN_HARBOR_STYLE}(?:\\s+style)?\\s+)?(?:${EN_HARBOR_ENGINE}\\s+)?(?:(?:harbor|harbour|coastal)\\s+)?(?:(?:mail|post|letter)\\s+)?(?:delivery\\s+)?(?:(?:mini[- ]?)?game\\s+)?(?:(?:using|with|in)\\s+(?:three\\.js|3d|${EN_HARBOR_STYLE}(?:\\s+style)?)\\s+)?(?:(?:where|in\\s+which)\\s+(?:i|you|the\\s+player|players)\\s+|to\\s+)?)`;
 const EN_HARBOR_BOAT_BUOY =
-  "(?:steer|pilot|drive|sail|guide)\\s+(?:(?:a|the)\\s+)?(?:(?:small|little|coastal|mail|post)\\s+)?(?:boat|skiff|launch)\\s+(?:through|past)\\s+(?:(?:the|two|2)\\s+)?(?:buoy\\s+gates?|buoys)\\s+(?:and|to)\\s+";
+  "(?:steer|pilot|drive|sail|guide)\\s+(?:(?:a|the)\\s+)?(?:(?:small|little|coastal|mail|post)\\s+)?(?:boat|skiff|launch)\\s+(?:through\\s+(?:(?:the|two|2)\\s+)?(?:buoy\\s+gates?|buoys)|past\\s+(?:(?:the|two|2)\\s+)?buoys)\\s+(?:and|to)\\s+";
 const EN_HARBOR_DELIVER_DOCK =
   "deliver\\s+(?:(?:a|the)\\s+)?(?:letter|mail|post|parcel)\\s+to\\s+(?:(?:a|the)\\s+)?(?:(?:target|harbor|harbour|post|mail)\\s+)?dock";
 const EN_HARBOR_TAIL =
@@ -659,16 +659,14 @@ export function matchLocalHarborPostGrammar(
 export function matchLocalPlayablePilotGrammar(
   input: LocalRulePuzzleGrammarInput,
 ): LocalPlayablePilotGrammarMatch | null {
-  const matches: LocalPlayablePilotGrammarMatch[] = [];
-  const clockwork = matchLocalRulePuzzleGrammar(input);
-  if (clockwork) {
-    matches.push({ ...clockwork, skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID });
+  let match: LocalPlayablePilotGrammarMatch | null = null;
+  for (const entry of Object.values(HOST_PILOT_REGISTRY)) {
+    const candidate = entry.matchGrammar(input);
+    if (!candidate) continue;
+    if (match) return null;
+    match = candidate;
   }
-  const harbor = matchLocalHarborPostGrammar(input);
-  if (harbor) {
-    matches.push(harbor);
-  }
-  return matches.length === 1 ? matches[0]! : null;
+  return match;
 }
 
 export function verifyLocalHarborPostPlanEligibility(
@@ -748,8 +746,8 @@ export function getLocalPlayablePilotPreset(
 }
 
 interface HostPilotRegistryEntry {
-  readonly skeletonId: LocalPlayablePilotSkeletonId;
   readonly assetPlan: readonly AssetPlanItem[];
+  matchGrammar(input: LocalRulePuzzleGrammarInput): LocalPlayablePilotGrammarMatch | null;
   applyScopedScaffoldHook(scaffoldTmp: string, preset: LocalPlayablePilotPresetSpec): Promise<void>;
 }
 
@@ -763,7 +761,7 @@ const CLOCKWORK_LOCAL_ASSET_PLAN: readonly AssetPlanItem[] = Object.freeze([
   }),
 ]);
 
-const HARBOR_LOCAL_ASSET_PLAN: readonly AssetPlanItem[] = Object.freeze([
+export const HARBOR_LOCAL_ASSET_PLAN: readonly AssetPlanItem[] = Object.freeze([
   Object.freeze({
     id: "procedural-harbor-post",
     kind: "procedural" as const,
@@ -776,15 +774,18 @@ const HARBOR_LOCAL_ASSET_PLAN: readonly AssetPlanItem[] = Object.freeze([
 const HOST_PILOT_REGISTRY: Readonly<Record<LocalPlayablePilotSkeletonId, HostPilotRegistryEntry>> =
   Object.freeze({
     [LOCAL_RULE_PUZZLE_SKELETON_ID]: Object.freeze({
-      skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID,
       assetPlan: CLOCKWORK_LOCAL_ASSET_PLAN,
+      matchGrammar(input: LocalRulePuzzleGrammarInput): LocalPlayablePilotGrammarMatch | null {
+        const match = matchLocalRulePuzzleGrammar(input);
+        return match ? { ...match, skeletonId: LOCAL_RULE_PUZZLE_SKELETON_ID } : null;
+      },
       async applyScopedScaffoldHook(scaffoldTmp: string, preset: LocalPlayablePilotPresetSpec): Promise<void> {
         await applyClockworkBoardScaffoldHook(scaffoldTmp, preset as LocalRulePuzzlePresetSpec);
       },
     }),
     [LOCAL_HARBOR_POST_SKELETON_ID]: Object.freeze({
-      skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
       assetPlan: HARBOR_LOCAL_ASSET_PLAN,
+      matchGrammar: matchLocalHarborPostGrammar,
       async applyScopedScaffoldHook(scaffoldTmp: string): Promise<void> {
         const simPath = path.join(scaffoldTmp, "src/harbor-run.ts");
         await access(simPath);

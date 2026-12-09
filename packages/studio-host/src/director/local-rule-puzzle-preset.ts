@@ -486,7 +486,7 @@ export function matchLocalRulePuzzleGrammar(
     return null;
   }
   const strippedBrief = normalizeBriefWhitespace(preference ? preference.brief : trimmed);
-  if (!strippedBrief || /[\r\n]/.test(preference ? preference.brief : trimmed)) {
+  if (!strippedBrief) {
     return null;
   }
 

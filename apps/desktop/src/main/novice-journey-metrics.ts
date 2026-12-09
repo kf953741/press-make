@@ -702,15 +702,9 @@ export function buildNoviceJourneyReport(
   const warmHardware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");
   const warmSoftware = warmOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "software");
 
-  const includeHarbor = Boolean(
-    input.includeHarbor ||
-      (input.harborCreateSamples && input.harborCreateSamples.length > 0) ||
-      (input.harborWarmEditSamples && input.harborWarmEditSamples.length > 0) ||
-      input.harborJourneyVerification ||
-      input.harborJourneyError,
-  );
-  const rawHarborCreate = input.harborCreateSamples ?? [];
-  const rawHarborWarm = input.harborWarmEditSamples ?? [];
+  const includeHarbor = input.includeHarbor === true;
+  const rawHarborCreate = includeHarbor ? input.harborCreateSamples ?? [] : [];
+  const rawHarborWarm = includeHarbor ? input.harborWarmEditSamples ?? [] : [];
   const harborCreateOk = rawHarborCreate.filter(validCreate);
   const harborCreateFailed = rawHarborCreate.filter((s) => !validCreate(s));
   const harborCreateHardware = harborCreateOk.filter((s) => sampleRendering(s.renderBackend, input.renderBackend) === "hardware");

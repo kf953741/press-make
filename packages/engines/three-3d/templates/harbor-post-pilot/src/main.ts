@@ -56,6 +56,7 @@ const GAME_TITLE =
 
 type GamePhase = "menu" | "playing" | "cleared";
 type ControlKey = "throttle" | "reverse" | "left" | "right";
+const RGB_HEX_RE = /^#(?:[\da-f]{3}|[\da-f]{6})$/i;
 
 interface TuningValues {
   boatTopSpeed: number;
@@ -103,24 +104,28 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return node as T;
 }
 
+const projectionBox = new THREE.Box3();
+const projectionCorner = new THREE.Vector3();
+
 function projectObjectBounds(
   camera: THREE.PerspectiveCamera,
   object: THREE.Object3D,
 ): StageNormalizedRect | undefined {
-  camera.updateMatrixWorld();
-  object.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(object);
+  const box = projectionBox.setFromObject(object);
   if (box.isEmpty()) return undefined;
-  const corner = new THREE.Vector3();
   let minX = 1;
   let maxX = 0;
   let minY = 1;
   let maxY = 0;
   let anyInFrustum = false;
-  for (const x of [box.min.x, box.max.x]) {
-    for (const y of [box.min.y, box.max.y]) {
-      for (const z of [box.min.z, box.max.z]) {
-        corner.set(x, y, z).project(camera);
+  for (let ix = 0; ix < 2; ix += 1) {
+    for (let iy = 0; iy < 2; iy += 1) {
+      for (let iz = 0; iz < 2; iz += 1) {
+        const corner = projectionCorner.set(
+          ix === 0 ? box.min.x : box.max.x,
+          iy === 0 ? box.min.y : box.max.y,
+          iz === 0 ? box.min.z : box.max.z,
+        ).project(camera);
         if (corner.z < -1 || corner.z > 1) continue;
         anyInFrustum = true;
         const nx = (corner.x + 1) * 0.5;
@@ -300,6 +305,7 @@ function bootHarborPostPilot(): void {
   let automaticStep = true;
   let accumulator = 0;
   let lastFrameMs = performance.now();
+  // The preview server controls Workbench mute through its authenticated parent channel.
   let muted = false;
   let recentEvents: string[] = [];
   let statusMessage = "";
@@ -427,8 +433,7 @@ function bootHarborPostPilot(): void {
   });
 
   // --- Starter 3-Shot Camera Stager ---
-  let activeCameraRecipe = withChaseDistanceRecipe(activeArtRecipe, tuning.chaseDistance);
-  const cameraStager = createStarterCameraStager(activeCameraRecipe, {
+  const cameraStager = createStarterCameraStager(withChaseDistanceRecipe(activeArtRecipe, tuning.chaseDistance), {
     initialShot: "opening",
     viewport: { width, height },
     anchorPosition: [-12, 0.55, 14],
@@ -799,13 +804,11 @@ function bootHarborPostPilot(): void {
 
   let simState: HarborRunState = createHarborRunState(currentSeed);
   let cameraHeading = simState.heading;
-  let appliedEntityRevision = 0;
 
   function applyChaseDistance(nextDistance: number, snapCamera: boolean): number {
     const clamped = Number(clamp(nextDistance, 6, 20).toFixed(2));
     tuning.chaseDistance = clamped;
-    activeCameraRecipe = withChaseDistanceRecipe(activeArtRecipe, clamped);
-    cameraStager.setRecipe(activeCameraRecipe);
+    cameraStager.setRecipe(withChaseDistanceRecipe(activeArtRecipe, clamped));
     const camRec = entityMap.get("main-camera");
     if (camRec) camRec.props.chaseDistance = clamped;
     if (snapCamera) {
@@ -836,20 +839,14 @@ function bootHarborPostPilot(): void {
       applied.push("scale");
     }
     if (rec.primaryMaterials && rec.primaryMaterials.length > 0) {
-      if (typeof patch.color === "string") {
-        for (const mat of rec.primaryMaterials) {
-          mat.color.set(patch.color);
-          mat.needsUpdate = true;
-        }
-        rec.props.color = patch.color.toLowerCase();
+      if (typeof patch.color === "string" && RGB_HEX_RE.test(patch.color)) {
+        for (const mat of rec.primaryMaterials) mat.color.set(patch.color);
+        rec.props.color = patch.color;
         applied.push("color");
       }
       if (typeof patch.roughness === "number" && Number.isFinite(patch.roughness)) {
         const clampedRough = clamp(patch.roughness, 0.12, 0.92);
-        for (const mat of rec.primaryMaterials) {
-          mat.roughness = clampedRough;
-          mat.needsUpdate = true;
-        }
+        for (const mat of rec.primaryMaterials) mat.roughness = clampedRough;
         rec.props.roughness = clampedRough;
         applied.push("roughness");
       }
@@ -927,12 +924,9 @@ function bootHarborPostPilot(): void {
   }
   setMuted(muted);
 
-  function unlockAudioFromTrustedInput(ev?: Event): void {
-    if (ev && ev.isTrusted === false) return;
+  function unlockAudioFromTrustedInput(ev: Event): void {
+    if (!ev.isTrusted || ownedAudioCtx?.state === "running") return;
     eventAudio.unlock();
-    if (ownedAudioCtx && ownedAudioCtx.state === "suspended") {
-      void ownedAudioCtx.resume().catch(() => {});
-    }
   }
 
   function handleSimEvents(events: readonly HarborRunEvent[]): void {
@@ -949,7 +943,7 @@ function bootHarborPostPilot(): void {
         statusKind = "normal";
         statusHoldTicks = 120;
       } else if (ev.kind === "buoy_cleared") {
-        eventAudio.triggerEvent("collect", { intensity: 1.0, pitchScale: simState.buoysPassed >= 2 ? 1.28 : 1.12 });
+        eventAudio.triggerEvent("objective_hit", { intensity: 0.85, pitchScale: simState.buoysPassed >= 2 ? 1.28 : 1.12 });
         reactiveWater.addImpulse(ev.x, ev.z, 0.35, 1.1, { ring: true, time: simState.elapsedSec });
         statusMessage =
           simState.buoysPassed >= 2
@@ -966,7 +960,7 @@ function bootHarborPostPilot(): void {
         statusKind = "warn";
         statusHoldTicks = 180;
       } else if (ev.kind === "hull_bump") {
-        eventAudio.triggerEvent("failure", { intensity: 0.9, pitchScale: 0.82 });
+        eventAudio.triggerEvent("hazard_hit", { intensity: 0.9, pitchScale: 0.82 });
         reactiveWater.addImpulse(ev.x, ev.z, 0.32, 0.9, { ring: true, time: simState.elapsedSec });
         statusMessage = "擦碰护舷 · 减速转向回到航道";
         statusKind = "warn";
@@ -1128,7 +1122,6 @@ function bootHarborPostPilot(): void {
 
     cameraStager.step(HARBOR_FIXED_DT);
     syncCameraAndVisuals(false, HARBOR_FIXED_DT);
-    syncHud();
     samplePlaytestSimulationTick();
   }
 
@@ -1174,6 +1167,7 @@ function bootHarborPostPilot(): void {
     syncCameraAndVisuals(true, 0);
     syncHud();
     renderFrame();
+    lastFrameMs = performance.now();
   }
 
   function applyTuningPatch(rawPatch: Readonly<Record<string, unknown>>): Record<string, number | boolean> {
@@ -1198,11 +1192,10 @@ function bootHarborPostPilot(): void {
     return { ...tuning };
   }
 
-  function buildSceneObjects(includeCamera: boolean): StageDirectEditObject[] {
-    syncCameraAndVisuals(false, 0);
+  function buildSceneObjects(): StageDirectEditObject[] {
+    camera.updateMatrixWorld();
     const out: StageDirectEditObject[] = [];
     for (const rec of entityMap.values()) {
-      if (!includeCamera && rec.kind === "camera") continue;
       const bounds = rec.object3D ? projectObjectBounds(camera, rec.object3D) : undefined;
       const worldPos = rec.object3D
         ? {
@@ -1230,120 +1223,22 @@ function bootHarborPostPilot(): void {
     return out;
   }
 
-  function applyEntityObjectPatch(
-    objectId: string,
-    rawPatch: Readonly<Record<string, unknown>>,
-    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
-  ) {
-    const rec = entityMap.get(objectId);
-    const applyPolicy = meta?.applyPolicy ?? "live";
-    if (!rec) {
-      return {
-        ok: false,
-        objectId,
-        appliedKeys: [] as string[],
-        rejectedKeys: Object.keys(rawPatch ?? {}),
-        props: {} as Record<string, StageEditablePropValue>,
-        appliedRevision: appliedEntityRevision,
-        applyPolicy,
-        error: `Unknown entity "${objectId}"`,
-        ack: {
-          ok: false,
-          ...(meta?.operationId ? { operationId: meta.operationId } : {}),
-          appliedRevision: appliedEntityRevision,
-          entityId: objectId,
-          appliedProps: {} as Record<string, StageEditablePropValue>,
-          applyPolicy,
-          error: `Unknown entity "${objectId}"`,
-        },
-      };
-    }
-
-    const sanitized = sanitizeRuntimePropPatch(
-      rawPatch,
-      rec.editableProps as readonly RuntimeEditablePropSpec[],
-    );
-    if (sanitized.rejectedKeys.length > 0 || Object.keys(sanitized.clean).length === 0) {
-      return {
-        ok: false,
-        objectId,
-        appliedKeys: [] as string[],
-        rejectedKeys: sanitized.rejectedKeys,
-        props: { ...rec.props },
-        appliedRevision: appliedEntityRevision,
-        applyPolicy,
-        error: `Invalid or undeclared prop(s) for "${objectId}": ${sanitized.rejectedKeys.join(", ") || "empty patch"}`,
-        ack: {
-          ok: false,
-          ...(meta?.operationId ? { operationId: meta.operationId } : {}),
-          appliedRevision: appliedEntityRevision,
-          entityId: objectId,
-          appliedProps: {} as Record<string, StageEditablePropValue>,
-          applyPolicy,
-          error: `Invalid or undeclared prop(s) for "${objectId}"`,
-        },
-      };
-    }
-
-    // Apply actual Three.js setter BEFORE updating revision & emitting ACK!
-    const appliedKeys = applyEntityPropsDirect(rec, sanitized.clean);
-    if (appliedKeys.length === 0) {
-      return {
-        ok: false,
-        objectId,
-        appliedKeys: [] as string[],
-        rejectedKeys: Object.keys(sanitized.clean),
-        props: { ...rec.props },
-        appliedRevision: appliedEntityRevision,
-        applyPolicy,
-        error: `No live setter applied for "${objectId}"`,
-        ack: {
-          ok: false,
-          ...(meta?.operationId ? { operationId: meta.operationId } : {}),
-          appliedRevision: appliedEntityRevision,
-          entityId: objectId,
-          appliedProps: {} as Record<string, StageEditablePropValue>,
-          applyPolicy,
-          error: `No live setter applied for "${objectId}"`,
-        },
-      };
-    }
-
-    if (typeof meta?.documentRevision === "number" && Number.isSafeInteger(meta.documentRevision)) {
-      appliedEntityRevision = Math.max(appliedEntityRevision, meta.documentRevision);
-    }
-    syncCameraAndVisuals(false, 0);
-    renderFrame();
-
-    const appliedProps: Record<string, StageEditablePropValue> = {};
-    for (const k of appliedKeys) {
-      appliedProps[k] = rec.props[k] ?? null;
-    }
-
-    return {
-      ok: true,
-      objectId,
-      appliedKeys,
-      rejectedKeys: [] as string[],
-      props: { ...rec.props },
-      appliedRevision: appliedEntityRevision,
-      applyPolicy: sanitized.effectivePolicy,
-      ...(meta?.operationId ? { operationId: meta.operationId } : {}),
-      ack: {
-        ok: true,
-        ...(meta?.operationId ? { operationId: meta.operationId } : {}),
-        appliedRevision: appliedEntityRevision,
-        entityId: objectId,
-        appliedProps,
-        applyPolicy: sanitized.effectivePolicy,
-      },
-    };
-  }
-
   function getSnapshot() {
     const audio = eventAudio.getAudioTelemetry();
     const waterStatus = reactiveWater.getStatus();
-    const boatProps = entityMap.get("boat-hull")?.props;
+    camera.updateMatrixWorld();
+    const objects = [];
+    for (const rec of entityMap.values()) {
+      if (!rec.object3D) continue;
+      const screenBounds = projectObjectBounds(camera, rec.object3D);
+      objects.push({
+        sceneId: currentSceneId,
+        objectId: rec.entityId,
+        kind: rec.kind,
+        label: rec.label,
+        ...(screenBounds ? { screenBounds } : {}),
+      });
+    }
     return {
       schemaVersion: 1 as const,
       sceneId: currentSceneId,
@@ -1371,7 +1266,7 @@ function bootHarborPostPilot(): void {
         starsEarned: simState.starsEarned,
         score: simState.score,
         chaseDistance: tuning.chaseDistance,
-        boatColor: String(boatProps?.color ?? "#e0533c"),
+        boatColor: `#${hullMaterial.color.getHexString()}`,
         rendererBackend: "webgl2",
         waterBackend: waterStatus.backend,
         waterTier: waterStatus.tier,
@@ -1379,13 +1274,7 @@ function bootHarborPostPilot(): void {
         ...audio,
       },
       recentEvents: [...recentEvents],
-      objects: buildSceneObjects(false).map((obj) => ({
-        sceneId: obj.sceneId,
-        objectId: obj.objectId,
-        kind: obj.kind,
-        label: obj.label,
-        ...(obj.screenBounds ? { screenBounds: obj.screenBounds } : {}),
-      })),
+      objects,
     };
   }
 
@@ -1399,36 +1288,41 @@ function bootHarborPostPilot(): void {
   }));
 
   const stageBridge = createStageDirectEditBridge({
-    getObjects: () => buildSceneObjects(true),
+    getObjects: buildSceneObjects,
     tuningSpecs,
     getTuning: () => ({ ...tuning }),
     initialEditableDocument: baseEditableDoc,
     onLiveTuningPatch: (patch) => applyTuningPatch(patch),
     onLiveObjectPatch: (objectId, patch, meta) => {
-      const res = applyEntityObjectPatch(objectId, patch, {
-        ...(meta.documentRevision !== undefined ? { documentRevision: meta.documentRevision } : {}),
-        ...(meta.operationId ? { operationId: meta.operationId } : {}),
-        applyPolicy: meta.applyPolicy,
-      });
+      const rec = entityMap.get(objectId);
+      if (!rec || meta.applyPolicy !== "live") {
+        return { ok: false, error: `No live setter for "${objectId}" with policy "${meta.applyPolicy}"` };
+      }
+      if (typeof patch.color === "string" && !RGB_HEX_RE.test(patch.color)) {
+        return { ok: false, error: "The material accepts RGB hex colors without alpha" };
+      }
+      const applied = applyEntityPropsDirect(rec, patch);
+      if (applied.length !== meta.appliedKeys.length || applied.some((key) => rec.props[key] !== patch[key])) {
+        return { ok: false, error: `Live setter did not apply the declared values for "${objectId}"` };
+      }
+      // Apply the camera pose before ACK. The next animation frame presents the updated scene.
+      syncCameraAndVisuals(false, 0);
       return {
-        ok: res.ok,
-        appliedRevision: res.appliedRevision,
-        applyPolicy: res.applyPolicy,
-        props: res.props,
-        ...(res.error ? { error: res.error } : {}),
+        ok: true,
+        applyPolicy: "live",
+        props: { ...rec.props },
       };
     },
     onRestart: (seed, autoPlay) => {
       resetRun(seed, autoPlay ?? true);
     },
     getStateSummary: () => {
-      const snap = getSnapshot();
       return {
-        sceneId: snap.sceneId,
-        seed: snap.seed,
-        phase: snap.phase,
-        tick: snap.tick,
-        score: snap.metrics.score,
+        sceneId: currentSceneId,
+        seed: currentSeed,
+        phase,
+        tick: simState.tick,
+        score: simState.score,
         viewport: {
           cssWidth: renderer.domElement.clientWidth || window.innerWidth || 1280,
           cssHeight: renderer.domElement.clientHeight || window.innerHeight || 720,
@@ -1470,8 +1364,8 @@ function bootHarborPostPilot(): void {
     isReady: () => true,
     getSnapshot,
     getState: getSnapshot,
-    getProjectionObjects: () => buildSceneObjects(true),
-    applyObjectPatch: applyEntityObjectPatch,
+    getProjectionObjects: buildSceneObjects,
+    applyObjectPatch: stageBridge.applyObjectPatch,
     applyConfigPatch: applyTuningPatch,
     setConfig: (next: Record<string, unknown>) =>
       applyTuningPatch(
@@ -1506,6 +1400,7 @@ function bootHarborPostPilot(): void {
     setAutomaticStep: (enabled: boolean) => {
       automaticStep = Boolean(enabled);
       accumulator = 0;
+      lastFrameMs = performance.now();
     },
     step: (ticks = 1, rawInput?: string | Partial<HarborControlInput> | Record<string, unknown>) => {
       const count = Number.isFinite(ticks) ? clamp(Math.floor(ticks), 0, 1200) : 0;
@@ -1513,6 +1408,7 @@ function bootHarborPostPilot(): void {
       for (let i = 0; i < count; i += 1) {
         stepSimulationOnce(override);
       }
+      syncHud();
       renderFrame();
       return getSnapshot();
     },
@@ -1573,7 +1469,7 @@ function bootHarborPostPilot(): void {
     button.addEventListener("touchcancel", releaseTouches, listenerOptions);
 
     button.addEventListener("pointerdown", (ev) => {
-      if (ev.pointerType === "touch") return;
+      if (ev.pointerType === "touch" || ev.button !== 0) return;
       unlockAudioFromTrustedInput(ev);
       ev.preventDefault();
       pointerButtonsHeld.set(ev.pointerId, key);
@@ -1691,6 +1587,7 @@ function bootHarborPostPilot(): void {
 
     if (phase === "playing" && automaticStep) {
       accumulator = Math.min(accumulator + rawDt, HARBOR_FIXED_DT * 5);
+      const previousTick = simState.tick;
       while (accumulator >= HARBOR_FIXED_DT) {
         accumulator -= HARBOR_FIXED_DT;
         stepSimulationOnce();
@@ -1699,6 +1596,7 @@ function bootHarborPostPilot(): void {
           break;
         }
       }
+      if (simState.tick !== previousTick) syncHud();
     } else if (phase !== "playing") {
       cameraStager.step(rawDt);
       syncCameraAndVisuals(false, rawDt);

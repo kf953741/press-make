@@ -1,5 +1,12 @@
+import { access, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ArtRecipeFamilyId } from "@pressmake/protocol";
+import {
+  LOCAL_HARBOR_POST_SKELETON_ID,
+  LOCAL_PLAYABLE_PILOTS,
+  type ArtRecipeFamilyId,
+} from "@pressmake/protocol";
 import { createProjectsWorkspace } from "./projects-workspace.js";
 import { AI_SETTINGS_UPDATED_EVENT, enqueueAiSettingsWrite } from "./settings/ai-settings-sync.js";
 import {
@@ -2523,6 +2530,90 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
     vi.unstubAllGlobals();
   });
 
+  it("agrees with the planner and disk initializer across bilingual positives and disjoint negatives", async () => {
+    const moduleUrl = new URL("../../../packages/studio-host/dist/project-lifecycle.js", import.meta.url).href;
+    const { initStudioProject } = (await import(moduleUrl)) as {
+      initStudioProject(params: {
+        targetDir: string; name: string; engineId: string; skeletonId: string;
+        initialPrompt: string; playtestSuiteVersion: string;
+      }): Promise<{ project: { skeletonId: string; engineId: string } }>;
+    };
+    const harbor = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
+    const zh = "做个开小艇穿过浮标把信送到码头的游戏";
+    const en = "Make a game where you steer a boat through buoys and deliver a letter to the dock";
+    const positives = [
+      harbor.welcomeExampleZh,
+      zh,
+      "做一个驾驶小艇依次穿过两座浮标门把信件送到目标码头的 3D 游戏",
+      "请帮我做一款港湾送信游戏，开小艇穿过浮标把信送到码头",
+      "用 Three.js 做一个驾驶邮递小艇穿过两个浮标门并将信件送达邮局码头的 3D 小游戏",
+      "做一个开着送信小船通过双浮标门再将包裹寄到码头的游戏",
+      harbor.welcomeExampleEn,
+      en,
+      "Create a 3D Three.js harbor mail delivery game where you pilot a small boat through two buoy gates to deliver the mail to the target dock.",
+      "Build a coastal arcade 3D game where players drive a mail launch through the buoy gates and deliver a parcel to the post dock",
+      "Steer a little boat past buoys and deliver mail to the harbor dock in 3D.",
+      "Make a 3D game where you sail a coastal skiff through 2 buoy gates and deliver the letter to the dock",
+    ];
+    const negatives = [
+      ...["多人联机", "氮气漂移", "排行榜", "第二章", "钓鱼", "黄铜齿轮机关", "海盗追逐", "岸上射击", "付费商店", "参考图", "钟表解谜", "三座浮标门"]
+        .map((scope) => `${zh}，再加上${scope}`),
+      ...["split-screen", "a leaderboard", "nitro", "a fishing quest", "a gear puzzle", "keyboard remapping", "a score shop", "a reference image", "custom characters", "more levels", "boss combat", "a weather system"]
+        .map((scope) => `${en} and add ${scope}`),
+      `不要做${zh}`,
+      `用 Godot ${zh}`,
+      `改编 reedlight-post 模板，${zh}`,
+      `${zh}；画风：温暖粘土。`,
+      "做个开小艇绕过浮标门把信送到码头的游戏",
+      "Make a game where you steer a boat past two buoy gates and deliver a letter to the dock",
+      "Make a 2D game where you steer a boat through buoys and deliver a letter to the dock",
+      "Do not make a game where you steer a boat through buoys and deliver a letter to the dock",
+      "Make a noir game where you steer a boat through buoys and deliver a letter to the dock",
+    ];
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-welcome-pilots-"));
+    try {
+      for (const [i, prompt] of positives.entries()) {
+        const style = i % 2 === 0 ? null : harbor.artRecipeFamily;
+        const title = i < 6 ? harbor.defaultTitleZh : harbor.defaultTitleEn;
+        for (const aiReady of [false, true]) {
+          const h = createWelcomeHarness({ aiReady, initialStyle: style });
+          h.dom.inpWelcomeHeroIdea.value = prompt;
+          await h.submitWelcome();
+          expect(h.enhanceCalls, prompt).toHaveLength(0);
+          expect(h.createdRequests[0], prompt).toMatchObject({ engineId: harbor.engineId, skeletonId: harbor.skeletonId, name: title });
+          expect(h.ensureV1Calls, prompt).toHaveLength(1);
+          if (!aiReady) {
+            const initialPrompt = h.createdRequests[0]!.initialPrompt as string;
+            const plan = await runRealFastPlanner({ prompt: initialPrompt });
+            expect(plan.localPlayable, prompt).toMatchObject({ skeletonId: harbor.skeletonId, title });
+            const { project } = await initStudioProject({
+              targetDir: path.join(root, `valid-${i}`), name: title, engineId: harbor.engineId,
+              skeletonId: harbor.skeletonId, initialPrompt, playtestSuiteVersion: "test@1",
+            });
+            expect(project).toMatchObject({ engineId: harbor.engineId, skeletonId: harbor.skeletonId });
+          }
+        }
+      }
+      for (const [i, prompt] of negatives.entries()) {
+        expect((await runRealFastPlanner({ prompt })).localPlayable, prompt).toBeUndefined();
+        const h = createWelcomeHarness({ aiReady: false });
+        h.dom.inpWelcomeHeroIdea.value = prompt;
+        await h.submitWelcome();
+        expect(h.createdRequests, prompt).toHaveLength(1);
+        expect(h.ensureV1Calls, prompt).toHaveLength(0);
+        expect(h.dom.composerInput.value).toBe(prompt);
+        const targetDir = path.join(root, `invalid-${i}`);
+        await expect(initStudioProject({
+          targetDir, name: `Rejected ${i}`, engineId: harbor.engineId, skeletonId: harbor.skeletonId,
+          initialPrompt: prompt, playtestSuiteVersion: "test@1",
+        })).rejects.toThrow(/not eligible/);
+        await expect(access(targetDir)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("routes bilingual Harbor Post positive prompts offline (both disconnected and AI-connected) with 0 enhancePrompt calls and Harbor-specific ready hint", async () => {
     const cases = [
       {
@@ -2615,6 +2706,12 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
     expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toContain("做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头");
     hZh.setLocale("en-US");
     expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toContain("Make a 3D harbor mail delivery game");
+    hZh.dom.inpWelcomeHeroIdea.value = "用户已经写好的创意";
+    hZh.setLocale("zh-CN");
+    expect(hZh.dom.inpWelcomeHeroIdea.value).toBe("用户已经写好的创意");
+    hZh.dom.inpWelcomeHeroIdea.value = "";
+    hZh.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "input" });
+    expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toContain("港湾送信小游戏");
 
     // 2. When R5-A recovery draft exists on boot -> NEVER overwrite placeholder (draft takes precedence!)
     const storageWithDraft = createMemoryStorage();
@@ -2637,6 +2734,10 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
     );
     const hDraft = makeR5AHarness({ aiReady: true, locale: "zh-CN", storage: storageWithDraft });
     expect(hDraft.dom.inpWelcomeHeroIdea.placeholder).toBe("");
+    const recoveredDraft = readWelcomeOriginalDraft(storageWithDraft)!;
+    writeWelcomeOriginalDraft(recoveredDraft, hZh.storage);
+    hZh.workspace.refreshWelcomeOriginalRecovery();
+    expect(hZh.dom.inpWelcomeHeroIdea.placeholder).toBe("");
     // Dismissing the draft restores the Harbor example placeholder
     hDraft.clickRecoveryAction("dismiss");
     expect(hDraft.dom.inpWelcomeHeroIdea.placeholder).toContain("做一个 3D 港湾送信小游戏，开小艇过浮标，把信送到码头");

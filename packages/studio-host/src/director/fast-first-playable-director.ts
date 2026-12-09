@@ -49,6 +49,7 @@ import {
   HARBOR_POST_ART_RECIPE,
   HARBOR_POST_CAPABILITY_MODULES,
   HARBOR_POST_DECLARED_PARAMETERS,
+  HARBOR_LOCAL_ASSET_PLAN,
   LOCAL_HARBOR_POST_PRESET,
   getLocalPlayablePilotPreset,
   matchLocalHarborPostGrammar,
@@ -826,7 +827,8 @@ function buildCompactFirstPlayablePromptBlock(params: {
     `Title: ${intentRecord.normalizedTitle}`,
     `Original Creator Prompt (verbatim; authoritative):\n${intentRecord.rawPrompt}`,
     `Creation Lane: ${creationLane}`,
-    `Matched Capability Packs: ${matchedPacks.length > 0 ? matchedPacks.join(", ") : capabilityModules && capabilityModules.length > 0 ? `pilot modules (${capabilityModules.join(", ")})` : "none (brand-new controlled module)"}`,
+    `Matched Capability Packs: ${matchedPacks.length > 0 ? matchedPacks.join(", ") : capabilityModules?.length ? "none" : "none (brand-new controlled module)"}`,
+    ...(capabilityModules?.length ? [`Capability Modules: ${capabilityModules.join(", ")}`] : []),
     ...(customModuleIds.length > 0 ? [`Custom Behavior Modules: ${customModuleIds.join(", ")}`] : []),
     `ArtRecipe Family: ${recipe.family} (${recipe.displayName})`,
     `Camera Shots:`,
@@ -905,7 +907,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     : routeCreationLane(positiveText, classificationBrief, engineId, inferredDimension);
 
   const artRecipe = localHarborMatch
-    ? localHarborMatch.preset.artRecipe
+    ? ArtRecipeSchema.parse(localHarborMatch.preset.artRecipe)
     : ArtRecipeSchema.parse(
         resolveCuratedArtRecipe({
           prompt: rawPrompt,
@@ -925,7 +927,9 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     : Object.freeze(
         routing.matchedCapabilityPacks.flatMap((id) => [...CAPABILITY_PACK_CATALOG[id].moduleIds]),
       );
-  const starterAssetPlan = buildStarterAssetPlan(artRecipe, normalizedTitle, inferredDimension);
+  const starterAssetPlan = localHarborMatch
+    ? HARBOR_LOCAL_ASSET_PLAN
+    : buildStarterAssetPlan(artRecipe, normalizedTitle, inferredDimension);
 
   const inferredChoices: InferredChoice[] = [
     {

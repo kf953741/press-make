@@ -83,6 +83,7 @@ export function isLocalPlayablePilotProject(snap: StudioProjectSnapshot | null):
 
 export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   const { dom, desktop, stage, shell, state } = context;
+  const defaultWelcomeHeroPlaceholder = dom.inpWelcomeHeroIdea?.placeholder ?? "";
 
   const {
     project: projectState,
@@ -221,7 +222,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function syncWelcomeHeroIdeaPlaceholder(): void {
     const input = dom.inpWelcomeHeroIdea;
-    if (!input || input.value.trim() || welcomeOriginal.getDraft()) return;
+    if (!input || input.value) return;
+    if (welcomeOriginal.getDraft()) {
+      input.placeholder = defaultWelcomeHeroPlaceholder;
+      return;
+    }
     const harborPilot = LOCAL_PLAYABLE_PILOTS[LOCAL_HARBOR_POST_SKELETON_ID];
     const locale = context.settings?.getLocale?.() ?? "zh-CN";
     input.placeholder = /^en/i.test(locale)
@@ -2654,7 +2659,7 @@ ${reason}`, 5400);
 
       try {
         // The local planner handles the zero-key pilots before any AI or credential work.
-        if (!opts && !diskDraft && route.skeletonId === "blank" &&
+        if (!opts && !draft && route.skeletonId === "blank" &&
             idea.length <= FAST_PLAN_MAX_PROMPT_CHARS && typeof desktop.planFastFirstPlayable === "function") {
           const plan = await desktop.planFastFirstPlayable({
             prompt: idea, ...(style ? { preferredArtRecipeFamily: style } : {}),
@@ -2838,6 +2843,7 @@ ${reason}`, 5400);
     welcomeSubmitHandler = handleWelcomeHeroSubmit;
     dom.inpWelcomeHeroIdea?.addEventListener("input", () => {
       if (!restoringWelcomeDraft) cancelWelcomePreparation("input");
+      syncWelcomeHeroIdeaPlaceholder();
     });
     for (const button of [dom.btnWelcomeAiPill, dom.btnWelcomeAi, dom.btnRailAiSettings, dom.btnComposerAi, dom.btnSwitcherOpenSettings]) {
       button?.addEventListener("click", () => cancelWelcomePreparation("ai_config"));
@@ -2855,6 +2861,7 @@ ${reason}`, 5400);
           cancelWelcomePreparation("ai_config");
         } else {
           welcomeOriginal.refreshRecoveryView();
+          syncWelcomeHeroIdeaPlaceholder();
         }
       });
     }

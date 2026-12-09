@@ -154,7 +154,6 @@ export interface HarborRunState {
 const BOAT_COLLISION_RADIUS = 1.05;
 const BUOY_POST_RADIUS = 0.45;
 const DEPART_BERTH_DISTANCE = 0.75;
-const GATE_CORRIDOR_HALF_DEPTH = 1.65;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -448,16 +447,19 @@ export function stepHarborRun(
 
     const prevAlong = prevDx * activeGate.normalX + prevDz * activeGate.normalZ;
     const curAlong = curDx * activeGate.normalX + curDz * activeGate.normalZ;
-    const curLateral = curDx * activeGate.tangentX + curDz * activeGate.tangentZ;
+    const crossedForward = prevAlong < 0 && curAlong >= 0;
+    const crossedBackward = prevAlong > 0 && curAlong <= 0;
+    let passedBetweenPosts = false;
+    if (crossedForward || crossedBackward) {
+      const crossingFraction = -prevAlong / (curAlong - prevAlong);
+      const crossX = prevDx + (curDx - prevDx) * crossingFraction;
+      const crossZ = prevDz + (curDz - prevDz) * crossingFraction;
+      const lateral = crossX * activeGate.tangentX + crossZ * activeGate.tangentZ;
+      passedBetweenPosts =
+        Math.abs(lateral) <= activeGate.halfWidth - BOAT_COLLISION_RADIUS - BUOY_POST_RADIUS;
+    }
 
-    const inOpening = Math.abs(curLateral) <= activeGate.halfWidth;
-    const crossedCorridor =
-      inOpening &&
-      (Math.abs(curAlong) <= GATE_CORRIDOR_HALF_DEPTH ||
-        (prevAlong < -GATE_CORRIDOR_HALF_DEPTH && curAlong > GATE_CORRIDOR_HALF_DEPTH) ||
-        (prevAlong > GATE_CORRIDOR_HALF_DEPTH && curAlong < -GATE_CORRIDOR_HALF_DEPTH));
-
-    if (crossedCorridor) {
+    if (passedBetweenPosts) {
       if (state.missedCurrentGate) {
         state.gateRecoveryCount += 1;
         state.missedCurrentGate = false;
@@ -472,12 +474,7 @@ export function stepHarborRun(
         z: activeGate.centerZ,
         detail: activeGate.id,
       });
-    } else if (
-      !state.missedCurrentGate &&
-      prevAlong <= 2.1 &&
-      curAlong > 2.1 &&
-      Math.abs(curLateral) > activeGate.halfWidth + 0.55
-    ) {
+    } else if (crossedForward && !state.missedCurrentGate) {
       state.missedCurrentGate = true;
       state.gateMissedCount += 1;
       events.push({
@@ -492,6 +489,7 @@ export function stepHarborRun(
 
   // Target Post Dock delivery check (requires both buoy gates cleared + safe docking speed)
   const dockDist = Math.hypot(state.x - HARBOR_TARGET_DOCK.x, state.z - HARBOR_TARGET_DOCK.z);
+  const dockingSpeed = Math.max(Math.abs(state.speed), Math.hypot(state.vx, state.vz));
   state.inDockZone = dockDist <= HARBOR_TARGET_DOCK.radius;
   state.dockTooFast = false;
   state.dockNeedsBuoys = false;
@@ -499,9 +497,9 @@ export function stepHarborRun(
     if (state.buoysPassed < HARBOR_BUOY_GATES.length) {
       state.dockNeedsBuoys = true;
       state.dockHoldTicks = 0;
-    } else if (Math.abs(state.speed) <= HARBOR_TARGET_DOCK.maxDockSpeed) {
+    } else if (dockingSpeed <= HARBOR_TARGET_DOCK.maxDockSpeed) {
       state.dockHoldTicks += 1;
-      if (Math.abs(state.speed) <= 2.8 || state.dockHoldTicks >= 12) {
+      if (dockingSpeed <= 2.8 || state.dockHoldTicks >= 12) {
         state.delivered = true;
         state.speed = 0;
         state.vx = 0;

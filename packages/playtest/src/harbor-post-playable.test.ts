@@ -3,13 +3,20 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type Frame, type Page } from "playwright-core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   evaluatePromotionGate,
+  StagePatchAckSchema,
+  type CreatorCheckpointResult,
+  type CreatorSessionSnapshot,
+  type DispatchEditCommandResponse,
+  type EditCommand,
+  type EditCommandResult,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
+  type StagePatchAck,
 } from "@pressmake/protocol";
 import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import { decodeStandardPngRgba } from "./png.js";
@@ -24,6 +31,18 @@ import { PlaywrightPlaytestRunner } from "./runner.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HARBOR_TEMPLATE_DIR = path.resolve(__dirname, "../../engines/three-3d/templates/harbor-post-pilot");
 const MAX_HARBOR_TEMPLATE_BYTES = 192 * 1024;
+const HARBOR_SIM_URL = new URL("../../engines/three-3d/templates/harbor-post-pilot/src/harbor-run.ts", import.meta.url).href;
+
+interface HarborSimulation {
+  createHarborRunState(seed: number): { buoysPassed: number };
+  readonly HARBOR_TARGET_DOCK: { x: number; z: number };
+  stepHarborRun(
+    state: { buoysPassed: number },
+    input: { throttle: boolean; reverse: boolean; left: boolean; right: boolean },
+    tuning: { boatTopSpeed: number; rudderTurnRate: number },
+  ): Array<{ kind: string }>;
+}
+
 const FORBIDDEN_BINARY_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -103,33 +122,37 @@ interface StudioHostLike {
   getCreatorSessionState(req: {
     projectId: string;
     projectSessionId: string;
-  }): Promise<{
-    projectSessionEpoch: number;
-    documentRevision: number;
-    documentView: {
-      cameraEntityId: string;
-      entities: Array<{ entityId: string; props: Record<string, unknown> }>;
-    };
-  }>;
+  }): Promise<CreatorSessionSnapshot>;
   resolveDeclaredNaturalLanguageEdit(req: {
     projectId: string;
     projectSessionId: string;
     selectedEntityId?: string;
     text: string;
-  }): Promise<{ kind: string; command?: Record<string, unknown> }>;
+  }): Promise<{ kind: string; command?: EditCommand }>;
   dispatchEditCommand(req: {
     projectId: string;
     projectSessionId: string;
-    command: Record<string, unknown>;
-  }): Promise<{ result: { status: string } }>;
+    command: EditCommand;
+  }): Promise<DispatchEditCommandResponse>;
+  ackStageRevision(req: StagePatchAck & {
+    projectId: string;
+    projectSessionId: string;
+    projectSessionEpoch: number;
+  }): Promise<{ accepted: boolean; snapshot: CreatorSessionSnapshot; reason?: string }>;
   undoEditCommand(req: {
     projectId: string;
     projectSessionId: string;
-  }): Promise<{ result: { status: string } }>;
+  }): Promise<DispatchEditCommandResponse>;
   redoEditCommand(req: {
     projectId: string;
     projectSessionId: string;
-  }): Promise<{ result: { status: string } }>;
+  }): Promise<DispatchEditCommandResponse>;
+  createCreatorCheckpoint(req: {
+    projectId: string;
+    projectSessionId: string;
+    projectSessionEpoch: number;
+    promoteToRevision: boolean;
+  }): Promise<CreatorCheckpointResult>;
   closeProject(): Promise<void>;
   openProject(req: {
     projectDir: string;
@@ -267,7 +290,7 @@ function computePngDiffRatio(pngA: Buffer, pngB: Buffer): number {
   return total > 0 ? changed / total : 0;
 }
 
-function readSnap(page: Page): Promise<HarborSnap> {
+function readSnap(page: Page | Frame): Promise<HarborSnap> {
   return page.evaluate(() =>
     (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } }).__PRESSMAKE__.getSnapshot(),
   );
@@ -341,7 +364,7 @@ async function measureHudContrastRatios(page: Page, selectors: readonly string[]
   }, [...selectors]);
 }
 
-async function driveTowardsWaypointWithKeyboard(
+async function driveTowardsWaypoint(
   page: Page,
   targetX: number,
   targetZ: number,
@@ -350,10 +373,11 @@ async function driveTowardsWaypointWithKeyboard(
     maxMs: number;
     brakeNear?: boolean;
     stopWhen?: (snap: HarborSnap) => boolean;
+    touchControls?: (keys: ReadonlySet<string>) => Promise<void>;
   },
 ): Promise<HarborSnap> {
   const held = new Set<string>();
-  const syncKeys = async (next: Set<string>) => {
+  const syncKeys = opts.touchControls ?? (async (next: ReadonlySet<string>) => {
     for (const k of held) {
       if (!next.has(k)) {
         await page.keyboard.up(k);
@@ -366,7 +390,7 @@ async function driveTowardsWaypointWithKeyboard(
         held.add(k);
       }
     }
-  };
+  });
 
   const deadline = performance.now() + opts.maxMs;
   let snap = await readSnap(page);
@@ -409,9 +433,12 @@ async function driveTowardsWaypointWithKeyboard(
   return readSnap(page);
 }
 
+type SendStagePatch = (objectId: string, result: EditCommandResult) => Promise<StagePatchAck>;
+
 async function verifyStageBridgeAndMute(
   browser: Browser,
   startPreview: (parentOrigin: string) => ReturnType<StudioHostLike["startPreview"]>,
+  exerciseLiveEdits: (frame: Frame, sendPatch: SendStagePatch) => Promise<void>,
 ): Promise<{ preview: Awaited<ReturnType<StudioHostLike["startPreview"]>>; mountPreviewMs: number }> {
   let stageUrl = "";
   const parent = createServer((_req, res) => {
@@ -434,6 +461,7 @@ async function verifyStageBridgeAndMute(
     expect(preview).toMatchObject({ revision: 1, isPrebuiltSample: false });
     stageUrl = `${preview.baseUrl}/?pm_bridge=1&amp;pm_muted=1`;
     page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await page.addInitScript(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN);
     await page.route(`${preview.origin}/__pm_bridge_nonce`, (route) =>
       route.fulfill({
         json: { protocolVersion: 1, nonce: preview.bridgeNonce, parentOrigin: "pressmake://workbench" },
@@ -493,7 +521,8 @@ async function verifyStageBridgeAndMute(
               if (data?.type === "pm:bridge:ready" && data.nonce === nonce && data.pointEditFrame) {
                 port?.postMessage({ type: "pm:bridge:point_edit_frame", reqId: "harbor-edit-frame" });
               } else if (data?.type === "pm:bridge:point_edit_frame" && data.reqId === "harbor-edit-frame") {
-                cleanup();
+                cleanup(false);
+                (window as Window & { harborStagePort?: MessagePort }).harborStagePort = channel.port1;
                 resolve(data);
               }
             };
@@ -506,14 +535,14 @@ async function verifyStageBridgeAndMute(
               }),
             );
           };
-          const cleanup = () => {
+          const cleanup = (closePort: boolean) => {
             window.clearInterval(retry);
             window.clearTimeout(timeout);
-            port?.close();
+            if (closePort) port?.close();
           };
           const retry = window.setInterval(connect, 250);
           const timeout = window.setTimeout(() => {
-            cleanup();
+            cleanup(true);
             reject(new Error("No Stage point-edit frame for Harbor Post"));
           }, 10_000);
           connect();
@@ -532,25 +561,48 @@ async function verifyStageBridgeAndMute(
       editableProps: [expect.objectContaining({ key: "chaseDistance", applyPolicy: "live" })],
     });
 
-    // Muted launch MUST keep audioOutputPeak strictly === 0
-    await frame!.locator("#btn-start").click();
-    const throttleBtn = frame!.locator("#btn-throttle");
-    await throttleBtn.dispatchEvent("pointerdown", { pointerId: 1, pointerType: "mouse", isPrimary: true });
-    await frame!.waitForFunction(
-      () =>
-        (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } }).__PRESSMAKE__.getSnapshot()
-          .metrics.departedBerth === true,
-      undefined,
-      { timeout: 6_000, polling: 25 },
+    const sendPatch: SendStagePatch = async (objectId, result) => StagePatchAckSchema.parse(
+      await frame!.evaluate(({ objectId, revision, operationId, applyPolicy, patch }) => {
+        const port = (window as Window & { harborStagePort?: MessagePort }).harborStagePort!;
+        return new Promise<unknown>((resolve, reject) => {
+          const timeout = window.setTimeout(() => {
+            port.removeEventListener("message", receive);
+            reject(new Error(`No Stage ACK for ${operationId}`));
+          }, 5_000);
+          function receive({ data }: MessageEvent) {
+            if (data?.type !== "pm:bridge:object_patched" || data.reqId !== operationId) return;
+            window.clearTimeout(timeout);
+            port.removeEventListener("message", receive);
+            resolve(data.ack);
+          }
+          port.addEventListener("message", receive);
+          port.postMessage({
+            type: "pm:bridge:patch_object", reqId: operationId, documentRevision: revision,
+            operationId, applyPolicy, objectId, patch,
+          });
+        });
+      }, {
+        objectId, revision: result.documentRevision, operationId: result.operationId,
+        applyPolicy: result.applyPolicy, patch: result.normalizedPatch,
+      }),
     );
-    await throttleBtn.dispatchEvent("pointerup", { pointerId: 1, pointerType: "mouse", isPrimary: true });
-    expect(
-      await frame!.evaluate(
-        () =>
-          (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } }).__PRESSMAKE__.getSnapshot()
-            .metrics.audioOutputPeak,
-      ),
-    ).toBe(0);
+    await exerciseLiveEdits(frame!, sendPatch);
+
+    // Muted launch with trusted input must keep in-game telemetry and destination PCM at zero.
+    await frame!.locator("#btn-start").click();
+    await page.keyboard.down("ArrowUp");
+    try {
+      await frame!.waitForFunction(
+        () => (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } })
+          .__PRESSMAKE__.getSnapshot().metrics.departedBerth,
+        undefined,
+        { timeout: 6_000, polling: 25 },
+      );
+    } finally {
+      await page.keyboard.up("ArrowUp");
+    }
+    expect((await readSnap(frame!)).metrics.audioOutputPeak).toBe(0);
+    expect(parseHostAudioObservation(await frame!.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN))?.peak).toBe(0);
 
     // Unmute via pm:preview:setMuted -> ACK + measurable non-clipping audio peak on restart & launch
     await page.evaluate(
@@ -582,23 +634,23 @@ async function verifyStageBridgeAndMute(
       { origin: preview.origin, nonce: preview.bridgeNonce },
     );
     await frame!.locator("#btn-hud-restart").click();
-    await frame!.locator("#btn-throttle").click();
-    await frame!.evaluate(() => {
-      // Trigger keyboard throttle cleanly after trusted click unlocked AudioContext
-      window.dispatchEvent(new KeyboardEvent("keydown", { code: "ArrowUp", bubbles: true }));
-    });
     await frame!.waitForFunction(
-      () => {
-        const peak = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } }).__PRESSMAKE__.getSnapshot()
-          .metrics.audioOutputPeak;
-        return peak > 0.001 && peak <= 1.0;
-      },
+      () => (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } })
+        .__PRESSMAKE__.getSnapshot().metrics.audioContextState === "running",
       undefined,
       { polling: 15, timeout: 5_000 },
     );
-    await frame!.evaluate(() => {
-      window.dispatchEvent(new KeyboardEvent("keyup", { code: "ArrowUp", bubbles: true }));
-    });
+    await page.keyboard.down("ArrowUp");
+    try {
+      // The host probe retains peaks across slow render frames and samples the output PCM.
+      await expect.poll(async () => parseHostAudioObservation(
+        await frame!.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN),
+      )?.peak, { timeout: 5_000 }).toBeGreaterThan(0.001);
+      expect(parseHostAudioObservation(await frame!.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN))?.peak)
+        .toBeLessThan(1);
+    } finally {
+      await page.keyboard.up("ArrowUp");
+    }
 
     return { preview, mountPreviewMs };
   } finally {
@@ -618,6 +670,57 @@ afterEach(async () => {
 });
 
 describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit & Dual-Viewport Chromium E2E", () => {
+  it("requires a crossing between the posts and accepts a turn back through a missed gate", async () => {
+    const { createHarborRunState, stepHarborRun } = (await import(HARBOR_SIM_URL)) as HarborSimulation;
+    const idle = { throttle: false, reverse: false, left: false, right: false };
+    const tuning = { boatTopSpeed: 8.5, rudderTurnRate: 2.2 };
+    const state = createHarborRunState(42);
+    // A sideways approach inside the old proximity band cannot clear the gate.
+    Object.assign(state, { x: -13, z: 3.6, heading: Math.PI / 2, speed: 4, vx: 4, vz: 0 });
+    expect(stepHarborRun(state, idle, tuning).some((event) => event.kind === "buoy_cleared")).toBe(false);
+    expect(state.buoysPassed).toBe(0);
+    // Crossing outside the posts keeps the current gate active.
+    Object.assign(state, { x: -17, z: 3.02, heading: 0, speed: 4, vx: 0, vz: -4 });
+    expect(stepHarborRun(state, idle, tuning)).toContainEqual(expect.objectContaining({ kind: "buoy_missed" }));
+    expect(state.buoysPassed).toBe(0);
+    Object.assign(state, { x: -12, z: 2.98, heading: Math.PI, speed: 4, vx: 0, vz: 4 });
+    expect(stepHarborRun(state, idle, tuning)).toContainEqual(expect.objectContaining({ kind: "buoy_cleared" }));
+    expect(state).toMatchObject({ buoysPassed: 1, gateRecoveryCount: 1, missedCurrentGate: false });
+  });
+
+  it("requires low actual water speed in the berth even when the throttle has slowed", async () => {
+    const { createHarborRunState, HARBOR_TARGET_DOCK, stepHarborRun } = (await import(HARBOR_SIM_URL)) as HarborSimulation;
+    const state = createHarborRunState(42);
+    Object.assign(state, { x: HARBOR_TARGET_DOCK.x, z: HARBOR_TARGET_DOCK.z, buoysPassed: 2, speed: 2.5, vx: 5 });
+    stepHarborRun(
+      state,
+      { throttle: false, reverse: false, left: false, right: false },
+      { boatTopSpeed: 8.5, rudderTurnRate: 2.2 },
+    );
+    expect(state).toMatchObject({ inDockZone: true, dockTooFast: true, delivered: false });
+  });
+
+  it("matches every physics tick and event over three runs from the same seed", async () => {
+    const { createHarborRunState, stepHarborRun } = (await import(HARBOR_SIM_URL)) as HarborSimulation;
+    const tuning = { boatTopSpeed: 8.5, rudderTurnRate: 2.2 };
+    const replay = () => {
+      const state = createHarborRunState(42);
+      return Array.from({ length: 360 }, (_, tick) => {
+        const events = stepHarborRun(state, {
+          throttle: tick < 275,
+          reverse: tick >= 275 && tick < 315,
+          left: tick >= 225 && tick < 275,
+          right: tick >= 142 && tick < 195,
+        }, tuning);
+        return { state: { ...state }, events };
+      });
+    };
+    const trace = replay();
+    expect(trace.some(({ state }) => state.buoysPassed === 1)).toBe(true);
+    expect(replay()).toEqual(trace);
+    expect(replay()).toEqual(trace);
+  });
+
   it("keeps template strictly at 0 B binary assets and <= 192 KiB uncompressed source payload", async () => {
     const files = await collectFilesRecursively(HARBOR_TEMPLATE_DIR);
     expect(files.length).toBeGreaterThanOrEqual(9);
@@ -649,7 +752,7 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
       "做个开小艇穿过浮标把信送到码头的游戏",
       "make a game where you steer a boat through buoys and deliver a letter to the dock",
     ];
-    planHost.planFastFirstPlayable({ prompt: harborPrompts[0]! }); // single warm-up against CI JIT jitter
+    for (const prompt of harborPrompts) planHost.planFastFirstPlayable({ prompt });
     const planLatenciesMs: number[] = [];
     for (let i = 0; i < 25; i += 1) {
       const prompt = harborPrompts[i % harborPrompts.length]!;
@@ -761,13 +864,62 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
       ).toHaveLength(2);
 
       // 3. Stage iframe bridge, point-edit frame, and pm_muted=1 -> unmute audio verification
-      const { preview, mountPreviewMs } = await verifyStageBridgeAndMute(browser, (frameAncestorsOrigin) =>
-        host.startPreview({
-          projectId: created.project.projectId,
-          projectSessionId: created.projectSessionId,
-          revision: 1,
-          frameAncestorsOrigin,
-        }),
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const { preview, mountPreviewMs } = await verifyStageBridgeAndMute(
+        browser,
+        (frameAncestorsOrigin) => host.startPreview({ ...ids, revision: 1, frameAncestorsOrigin }),
+        async (frame, sendPatch) => {
+          const { projectSessionEpoch } = await host.getCreatorSessionState(ids);
+          const confirmEdit = async (entityId: string, result: EditCommandResult) => {
+            expect(result.status, result.reason).toBe("accepted");
+            expect(result.requiresBuild).toBe(false);
+            const ack = await sendPatch(entityId, result);
+            expect(ack).toMatchObject({
+              ok: true,
+              operationId: result.operationId,
+              appliedRevision: result.documentRevision,
+              entityId,
+              appliedProps: result.normalizedPatch,
+              applyPolicy: "live",
+            });
+            const hostAck = await host.ackStageRevision({ ...ids, projectSessionEpoch, ...ack });
+            expect(hostAck.accepted, hostAck.reason).toBe(true);
+            expect(hostAck.snapshot.lastStageAckRevision).toBe(ack.appliedRevision);
+          };
+
+          const color = await host.resolveDeclaredNaturalLanguageEdit({ ...ids, selectedEntityId: "boat-hull", text: "改成蓝色" });
+          expect(color.kind).toBe("edit_command");
+          expect((await host.resolveDeclaredNaturalLanguageEdit({ ...ids, text: "把小艇改成蓝色" })).kind)
+            .toBe("edit_command");
+          const colorResult = (await host.dispatchEditCommand({ ...ids, command: color.command! })).result;
+          await confirmEdit("boat-hull", colorResult);
+          expect((await readSnap(frame)).metrics.boatColor).toBe("#3b82f6");
+
+          const camera = await host.resolveDeclaredNaturalLanguageEdit({ ...ids, text: "把镜头拉远一点" });
+          expect(camera.kind).toBe("edit_command");
+          const cameraResult = (await host.dispatchEditCommand({ ...ids, command: camera.command! })).result;
+          await confirmEdit("main-camera", cameraResult);
+          expect((await readSnap(frame)).metrics.chaseDistance).toBe(11);
+
+          const stale = await sendPatch("boat-hull", { ...colorResult, normalizedPatch: { color: "#00ff00" } });
+          expect(stale).toMatchObject({ ok: false, appliedRevision: cameraResult.documentRevision, appliedProps: {} });
+          const wrongPolicy = await sendPatch("boat-hull", {
+            ...cameraResult,
+            applyPolicy: "next_restart",
+            normalizedPatch: { color: "#00ff00" },
+          });
+          expect(wrongPolicy).toMatchObject({ ok: false, appliedProps: {} });
+          expect((await readSnap(frame)).metrics.boatColor).toBe("#3b82f6");
+
+          await confirmEdit("main-camera", (await host.undoEditCommand(ids)).result);
+          expect((await readSnap(frame)).metrics.chaseDistance).toBe(9.5);
+          await confirmEdit("boat-hull", (await host.undoEditCommand(ids)).result);
+          expect((await readSnap(frame)).metrics.boatColor).toBe("#e0533c");
+          await confirmEdit("boat-hull", (await host.redoEditCommand(ids)).result);
+          expect((await readSnap(frame)).metrics.boatColor).toBe("#3b82f6");
+          await confirmEdit("main-camera", (await host.redoEditCommand(ids)).result);
+          expect((await readSnap(frame)).metrics.chaseDistance).toBe(11);
+        },
       );
 
       // 4. Desktop (1280x720) E2E: determinism (3 runs), WCAG contrast, stationary & mid-run live point-edit,
@@ -965,13 +1117,13 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         await desktopPage.keyboard.up("ArrowUp");
 
         // Real keyboard loop: clear start pier -> steer west past Gate 1 (triggers buoy_missed) -> graze west breakwater -> loop back & recover Gate 1!
-        await driveTowardsWaypointWithKeyboard(desktopPage, -12.0, 10.0, {
+        await driveTowardsWaypoint(desktopPage, -12.0, 10.0, {
           arriveRadius: 1.5,
           maxMs: 4_000,
           stopWhen: (s) => s.metrics.boatZ <= 11.2,
         });
-        await driveTowardsWaypointWithKeyboard(desktopPage, -20.5, 9.2, { arriveRadius: 2.0, maxMs: 6_000 });
-        await driveTowardsWaypointWithKeyboard(desktopPage, -21.0, -1.5, {
+        await driveTowardsWaypoint(desktopPage, -20.5, 9.2, { arriveRadius: 2.0, maxMs: 6_000 });
+        await driveTowardsWaypoint(desktopPage, -21.0, -1.5, {
           arriveRadius: 2.0,
           maxMs: 8_000,
           stopWhen: (s) => s.metrics.gateMissedCount >= 1,
@@ -979,7 +1131,7 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         // Nudge briefly into west breakwater to verify non-trapping fender bounce & zero world escape
         let postMiss = await readSnap(desktopPage);
         if (postMiss.metrics.bumpCount < 1) {
-          postMiss = await driveTowardsWaypointWithKeyboard(desktopPage, -24.5, postMiss.metrics.boatZ, {
+          postMiss = await driveTowardsWaypoint(desktopPage, -24.5, postMiss.metrics.boatZ, {
             arriveRadius: 0.5,
             maxMs: 5_000,
             stopWhen: (s) => s.metrics.bumpCount >= 1,
@@ -991,8 +1143,8 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         expect(postMiss.metrics.boatX).toBeLessThanOrEqual(23.0);
 
         // Loop back south-east of Gate 1 then sail straight north through Gate 1 (recovery!)
-        await driveTowardsWaypointWithKeyboard(desktopPage, -12, 8.2, { arriveRadius: 2.6, maxMs: 9_000 });
-        const afterGate1 = await driveTowardsWaypointWithKeyboard(desktopPage, -12, 1.5, {
+        await driveTowardsWaypoint(desktopPage, -12, 8.2, { arriveRadius: 2.6, maxMs: 9_000 });
+        const afterGate1 = await driveTowardsWaypoint(desktopPage, -12, 0, {
           arriveRadius: 1.6,
           maxMs: 7_000,
           stopWhen: (s) => s.metrics.gate1Cleared,
@@ -1027,8 +1179,8 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         expect(midAfterSnap.metrics.chaseDistance).toBe(11);
 
         // Continue SAME live run around lighthouse headland bend -> Gate 2 -> decelerate into Target Dock -> Delivery!
-        await driveTowardsWaypointWithKeyboard(desktopPage, -10.5, -13.0, { arriveRadius: 2.8, maxMs: 9_000 });
-        const afterGate2 = await driveTowardsWaypointWithKeyboard(desktopPage, 5.2, -13.0, {
+        await driveTowardsWaypoint(desktopPage, -10.5, -13.0, { arriveRadius: 2.8, maxMs: 9_000 });
+        const afterGate2 = await driveTowardsWaypoint(desktopPage, 5.2, -13.0, {
           arriveRadius: 2.2,
           maxMs: 9_000,
           stopWhen: (s) => s.metrics.gate2Cleared,
@@ -1036,7 +1188,7 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         expect(afterGate2.metrics.gate2Cleared).toBe(true);
         expect(afterGate2.metrics.buoysPassed).toBe(2);
 
-        const deliveredSnap = await driveTowardsWaypointWithKeyboard(desktopPage, 14.5, -4.0, {
+        const deliveredSnap = await driveTowardsWaypoint(desktopPage, 14.5, -4.0, {
           arriveRadius: 2.0,
           maxMs: 14_000,
           brakeNear: true,
@@ -1096,7 +1248,7 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
       }
 
       // 5. Mobile Portrait (390x844) Real Touch E2E: >= 44px non-overlapping touch controls, 0 overflow,
-      //    WCAG contrast >= 4.5:1, real touch depart -> pass Gate 1 -> 1-tap restart
+      //    WCAG contrast >= 4.5:1 and real touch delivery through both gates.
       const mobileCtx = await browser.newContext({
         viewport: { width: 390, height: 844 },
         isMobile: true,
@@ -1207,9 +1359,40 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
           });
         }
         expect((await readSnap(mobilePage)).metrics.buoysPassed).toBe(1);
+        expect(await mobilePage.locator("#btn-throttle").evaluate((el) => el.classList.contains("is-active"))).toBe(false);
+
+        const keyButtons: Readonly<Record<string, string>> = {
+          ArrowUp: "btn-throttle", ArrowDown: "btn-brake", ArrowLeft: "btn-left", ArrowRight: "btn-right",
+        };
+        let touchSignature = "";
+        const touchControls = async (keys: ReadonlySet<string>) => {
+          const next = [...keys].sort().join(",");
+          if (next === touchSignature) return;
+          if (touchSignature) await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          touchSignature = next;
+          if (!next) return;
+          const touchPoints = [...keys].sort().map((key, id) => {
+            const rect = mobileLayout.rects.find((item) => item.id === keyButtons[key])!;
+            return { id: id + 1, x: Math.round(rect.x + rect.w / 2), y: Math.round(rect.y + rect.h / 2) };
+          });
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints });
+        };
+        try {
+          await driveTowardsWaypoint(mobilePage, -11, -13, { arriveRadius: 2.4, maxMs: 9_000, touchControls });
+          const gate2 = await driveTowardsWaypoint(mobilePage, 5.2, -13, {
+            arriveRadius: 2.2, maxMs: 9_000, stopWhen: (s) => s.metrics.gate2Cleared, touchControls,
+          });
+          expect(gate2.metrics.buoysPassed, JSON.stringify(gate2.metrics)).toBe(2);
+          const delivered = await driveTowardsWaypoint(mobilePage, 14.8, -4, {
+            arriveRadius: 2, maxMs: 14_000, brakeNear: true, stopWhen: (s) => s.metrics.delivered, touchControls,
+          });
+          expect(delivered, JSON.stringify(delivered.metrics)).toMatchObject({ phase: "cleared", metrics: { delivered: true } });
+        } finally {
+          await cdp.detach();
+        }
 
         // One-tap restart on mobile
-        await mobilePage.locator("#btn-hud-restart").tap();
+        await mobilePage.locator("#btn-restart").tap();
         await mobilePage.waitForFunction(
           () => {
             const s = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => HarborSnap } }).__PRESSMAKE__.getSnapshot();
@@ -1226,56 +1409,38 @@ describe("Harbor Post Pilot — Zero-Key StudioHost v1 Promotion, Budget Audit &
         await mobileCtx.close().catch(() => {});
       }
 
-      // 6. Real CreatorSession NL edits ("把这个改成蓝色" -> normalized "改成蓝色" + "把小艇改成蓝色" & "把镜头拉远一点"), Undo/Redo, and Offline Cold Reopen Persistence
-      const colorNl = await host.resolveDeclaredNaturalLanguageEdit({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        selectedEntityId: "boat-hull",
-        text: "改成蓝色",
-      });
-      expect(colorNl.kind).toBe("edit_command");
-      expect((await host.resolveDeclaredNaturalLanguageEdit({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        text: "把小艇改成蓝色",
-      })).kind).toBe("edit_command");
-      expect((await host.dispatchEditCommand({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        command: colorNl.command!,
-      })).result.status).toBe("accepted");
-
-      const camNl = await host.resolveDeclaredNaturalLanguageEdit({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        text: "把镜头拉远一点",
-      });
-      expect(camNl.kind).toBe("edit_command");
-      expect((await host.dispatchEditCommand({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        command: camNl.command!,
-      })).result.status).toBe("accepted");
-
-      expect((await host.undoEditCommand({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-      })).result.status).toBe("accepted");
-      expect((await host.redoEditCommand({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-      })).result.status).toBe("accepted");
-
+      // A new Host instance must read back the draft after the live commands and their ACKs.
       await host.closeProject();
-      const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
-      expect(reopened.pointers.previewRev).toBe(1);
-      expect(reopened.constraints?.creatorRequest).toBe(prompt);
-      const creatorAfter = await host.getCreatorSessionState({
-        projectId: reopened.project.projectId,
-        projectSessionId: reopened.projectSessionId,
-      });
-      expect(creatorAfter.documentView.entities.find((e) => e.entityId === "boat-hull")?.props.color).toBe("#3b82f6");
-      expect(Number(creatorAfter.documentView.entities.find((e) => e.entityId === "main-camera")?.props.chaseDistance)).toBe(11);
+      const reopenedHost = new StudioHost({ playtest: runner });
+      try {
+        const reopened = await reopenedHost.openProject({ projectDir, autoBootstrapV1: false });
+        expect(reopened.pointers.previewRev).toBe(1);
+        expect(reopened.constraints?.creatorRequest).toBe(prompt);
+        const reopenIds = { projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId };
+        const creatorAfter = await reopenedHost.getCreatorSessionState(reopenIds);
+        expect(creatorAfter.documentView.entities.find((e) => e.entityId === "boat-hull")?.props.color).toBe("#3b82f6");
+        expect(creatorAfter.documentView.entities.find((e) => e.entityId === "main-camera")?.props.chaseDistance).toBe(11);
+
+        const saved = await reopenedHost.createCreatorCheckpoint({
+          ...reopenIds, projectSessionEpoch: creatorAfter.projectSessionEpoch, promoteToRevision: true,
+        });
+        expect(saved.ok, saved.reason).toBe(true);
+        expect(saved.committedRevision).toBe(2);
+        const savedPreview = await reopenedHost.startPreview({
+          ...reopenIds, revision: 2, frameAncestorsOrigin: "pressmake://workbench",
+        });
+        expect(savedPreview.artifactDigestHex).not.toBe(preview.artifactDigestHex);
+        const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+        try {
+          await page.goto(savedPreview.baseUrl);
+          await page.locator("#btn-start:enabled").waitFor();
+          expect((await readSnap(page)).metrics).toMatchObject({ boatColor: "#3b82f6", chaseDistance: 11, buoysPassed: 0 });
+        } finally {
+          await page.close();
+        }
+      } finally {
+        await reopenedHost.closeProject();
+      }
 
       console.info(
         `[R6-A harbor-delivery] planP50=${planP50.toFixed(2)}ms planP95=${planP95.toFixed(2)}ms v1Bootstrap=${Math.round(bootstrapV1Ms)}ms mount=${Math.round(mountPreviewMs)}ms desktopFirstFrame=${Math.round(desktopFirstFrameMs)}ms desktopFirstInput=${Math.round(desktopFirstInputMs)}ms mobileFirstFrame=${Math.round(mobileFirstFrameMs)}ms quality=${evidence.qualityAssessment?.tier ?? "n/a"}(${evidence.qualityAssessment?.score0to10 ?? "n/a"}/10)`,

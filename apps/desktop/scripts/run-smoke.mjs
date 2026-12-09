@@ -32,8 +32,8 @@ const execIdx = args.indexOf("--executable");
 const explicitExec = execIdx >= 0 && args[execIdx + 1] ? path.resolve(args[execIdx + 1]) : null;
 const isGpuProbe = args.includes("--gpu-probe");
 const forceCanvas2d = args.includes("--force-canvas2d");
-const isNoviceJourney = args.includes("--novice-journey");
 const isNoviceHarbor = args.includes("--novice-harbor");
+const isNoviceJourney = args.includes("--novice-journey") || isNoviceHarbor;
 // Keep headroom for the full 3D playtest and both shared-verification viewports
 // on Windows CI's software renderer. The standalone GPU probe keeps its budget.
 const timeoutMs = process.platform === "win32" && mode === "packaged" && !isGpuProbe ? 300_000 : 180_000;
@@ -385,6 +385,7 @@ async function runNoviceJourneySuite() {
     if (journeyJson.zeroCallAudit) zeroCallAudit = journeyJson.zeroCallAudit;
     if (isNoviceHarbor) {
       if (journeyJson.harborJourneyVerification) harborJourneyVerification = journeyJson.harborJourneyVerification;
+      if (typeof journeyJson.harborJourneyError === "string") harborJourneyError = journeyJson.harborJourneyError;
       if (Array.isArray(journeyJson.harborCreateSamples)) stage2HarborCreateSamples = journeyJson.harborCreateSamples;
       if (Array.isArray(journeyJson.harborWarmEditSamples)) harborWarmEditSamples = journeyJson.harborWarmEditSamples;
       if (journeyJson.harborZeroCallAudit) harborZeroCallAudit = journeyJson.harborZeroCallAudit;
@@ -420,6 +421,7 @@ async function runNoviceJourneySuite() {
     }
     const reopenJson = JSON.parse(await readFile(reopenOutPath, "utf8"));
     if (Array.isArray(reopenJson.outboundAttempts)) allOutboundAttempts.push(...reopenJson.outboundAttempts);
+    if (isNoviceHarbor && typeof reopenJson.harborReopenError === "string") harborJourneyError = reopenJson.harborReopenError;
     if (reopenRes.exitCode !== 0 || reopenJson.ok !== true) {
       throw new Error(`Reopen phase failed: ${reopenJson.error || "unknown reopen failure"}`);
     }
@@ -474,7 +476,7 @@ async function runNoviceJourneySuite() {
     }
   } catch (err) {
     journeyError = err instanceof Error ? err.message : String(err);
-    if (isNoviceHarbor) harborJourneyError = journeyError;
+    if (isNoviceHarbor && !harborJourneyError) harborJourneyError = journeyError;
     console.error(`  [journey] ${journeyError}`);
   } finally {
     await rm(journeyRoot, { recursive: true, force: true }).catch(() => {});

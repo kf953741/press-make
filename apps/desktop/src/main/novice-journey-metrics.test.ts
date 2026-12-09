@@ -602,6 +602,21 @@ describe("novice-journey-metrics", () => {
     expect(clockworkOnly.harbor).toBeUndefined();
     expect(clockworkOnly.gates.some((g) => g.id.includes("harbor"))).toBe(false);
     expect(formatNoviceJourneyMarkdown(clockworkOnly)).not.toContain("Harbor Post Pilot Bucket");
+    const unrequestedHarbor = buildNoviceJourneyReport({
+      generatedAt: clockworkOnly.generatedAt,
+      environment: env,
+      osFileCacheState: "warm",
+      renderBackend: hwBackend,
+      startupSamples: makeStartupSamples(Array.from({ length: 10 }, (_, i) => 900 + i * 10)),
+      createSamples: makeCreateSamples(10, { firstFrameMs: 3200 }),
+      warmEditSamples: makeWarmEditSamples(30, 20),
+      journeyVerifications: [makePassingJourney("puzzle-box"), makePassingJourney("brass-clock")],
+      outboundAttempts: [],
+      zeroCallAudit: { builds: 0, agentCalls: 0, remoteMediaCalls: 0, modelCalls: 0 },
+      harborJourneyError: "Harbor was not selected",
+      harborCreateSamples: makeHarborCreateSamples(10, { firstFrameMs: 3600 }),
+    });
+    expect(unrequestedHarbor).toEqual(clockworkOnly);
 
     // 2. Opt-in --novice-harbor passing report (Clockwork p95 = 3290ms -> allowed harbor <= 1.25*3290 + 1000 = 5112.5ms)
     const withHarbor = buildNoviceJourneyReport({

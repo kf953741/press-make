@@ -1,6 +1,7 @@
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AssetsManifestSchema,
@@ -394,6 +395,34 @@ describe("Local Rule-Puzzle Pilot — Studio Host Lifecycle, Pre-Creation Guards
       ).rejects.toThrow();
       expect(await pathExists(targetDir), `Directory must NOT be created for rejected case "${tc.name}"`).toBe(false);
     }
+  });
+
+  it("cleans up a failed Harbor scaffold write and retries at the same path", async () => {
+    const root = await makeTempRoot("pm-r6a-harbor-write-failure-");
+    const templatesDir = path.join(root, "templates");
+    const template = path.join(templatesDir, LOCAL_HARBOR_POST_SKELETON_ID);
+    const original = fileURLToPath(new URL("../../engines/three-3d/templates/harbor-post-pilot", import.meta.url));
+    await cp(original, template, { recursive: true });
+    const bindingPath = path.join(template, "src/art-recipe.json");
+    await rm(bindingPath);
+    await mkdir(bindingPath);
+
+    const targetDir = path.join(root, "harbor");
+    const request = {
+      targetDir,
+      name: "港湾送信",
+      skeletonId: LOCAL_HARBOR_POST_SKELETON_ID,
+      initialPrompt: "做个开小艇穿过浮标把信送到码头的游戏",
+      playtestSuiteVersion: "test@1",
+    };
+    await expect(initStudioProject({
+      ...request, enginesOptions: { three: { templatesDir } },
+    })).rejects.toThrow(/art-recipe\.json/);
+    expect(await pathExists(targetDir)).toBe(false);
+
+    const project = await initStudioProject(request);
+    expect(project.project).toMatchObject({ engineId: "three-3d", skeletonId: LOCAL_HARBOR_POST_SKELETON_ID });
+    expect(await pathExists(path.join(targetDir, ".pressmake", ".scaffold-tmp"))).toBe(false);
   });
 
   it("scaffolds and builds Harbor Post pilot offline with schema-valid metadata, zero external URLs, and full zero-key StudioHost lifecycle", async () => {

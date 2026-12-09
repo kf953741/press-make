@@ -292,7 +292,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     ] as const;
 
     // Warm up once before collecting p95 samples so isolated test runs avoid cold-start JIT skew.
-    planFastFirstPlayable({ prompt: positiveCases[0]!.prompt });
+    for (const { prompt } of positiveCases) planFastFirstPlayable({ prompt });
 
     const durations: number[] = [];
     for (let round = 0; round < 3; round += 1) {
@@ -405,8 +405,8 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       { prompt: "make a game where you steer a boat through buoys and deliver a letter to the dock；画风：明快卡通。", title: "Harbor Post" },
     ] as const;
 
-    // Warm up once before measuring steady-state routing p95 (avoids CI JIT jitter).
-    planFastFirstPlayable({ prompt: positiveHarborCases[0]!.prompt });
+    // Warm both language and style paths before measuring steady-state routing p95.
+    for (const { prompt } of positiveHarborCases) planFastFirstPlayable({ prompt });
 
     const durations: number[] = [];
     for (let round = 0; round < 3; round += 1) {
@@ -433,6 +433,9 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
         expect(plan.artRecipeFamily).toBe("kinetic-arcade-coastal");
         expect(plan.artRecipe.worldTheme).toBe("coastal");
         expect(plan.artRecipe.setting).toBe("open-water");
+        expect(plan.starterAssetPlan.every((asset) => asset.kind === "procedural")).toBe(true);
+        expect(plan.firstPlayablePromptBlock).toContain("Matched Capability Packs: none\n");
+        expect(plan.firstPlayablePromptBlock).toContain("Capability Modules: pilot.harbor-post.boat-sim");
         expect(plan.localPlayable).toEqual({
           eligible: true,
           engineId: "three-3d",
@@ -506,6 +509,8 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
       "港湾送信",
       "开小艇穿过浮标",
       "harbor post boat delivery",
+      "做个开小艇绕过浮标门把信送到码头的游戏",
+      "Make a game where you steer a boat past two buoy gates and deliver a letter to the dock",
       "做个开小艇穿过浮标把信送到码头的游戏。\n顺便再做一个弹幕射击模式",
     ];
 
