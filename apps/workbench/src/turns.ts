@@ -1181,6 +1181,9 @@ export function createTurnController(context: TurnControllerContext) {
     if (!initial.ok) return initial;
     const observedProjection = stage.bridge.getLastProjection?.();
     const frame = await stage.bridge.readPointEditFrame?.();
+    // Records on the same MessagePort are ordered. This broadcast, if updated
+    // during the read, preceded the exact reply and may have a lower tick.
+    const broadcastAtReply = stage.bridge.getLastProjection?.();
     const current = checkPointEditStaticSessionState(snap, entry, binding, {
       ...check,
       expectedEpoch: initial.sessionSnap.projectSessionEpoch,
@@ -1188,7 +1191,8 @@ export function createTurnController(context: TurnControllerContext) {
     });
     if (!current.ok) return current;
     if (!frame) return { ok: false, reason: "舞台帧已不可用，请重新点选目标。" };
-    if (frame.tick < (entry.maxSeenTick ?? binding.tick)) {
+    const lastVerifiedTick = entry.maxSeenTick ?? binding.tick;
+    if (frame.tick < lastVerifiedTick) {
       entry.invalidatedReason = "游戏已重新开始，圈选画面已失效，请重新点选目标。";
       return { ok: false, reason: entry.invalidatedReason };
     }
@@ -1200,12 +1204,16 @@ export function createTurnController(context: TurnControllerContext) {
     // normalized coordinate remains on that object as the game tick advances.
     const stageEntity = frame.objects.find((object) => object.objectId === binding.entityId);
     const capturedEntity = binding.projection.objects.find((object) => object.objectId === binding.entityId);
+    const broadcastStillMatches = broadcastAtReply === observedProjection || (
+      broadcastAtReply && broadcastAtReply.tick >= lastVerifiedTick && broadcastAtReply.tick <= frame.tick &&
+      matchesStablePointEditProjection(broadcastAtReply, binding.projection, { broadcast: true })
+    );
     if (!isCrossVerifiedPointEditHit(stageEntity, capturedEntity, frame.sceneId, binding.normalizedPoint) ||
-        !isPointEditPickCurrent(frame, observedProjection)) {
+        !broadcastStillMatches || stage.bridge.hasIncompleteObjectList?.()) {
       return { ok: false, reason: "未能确认原位置对象，请重新点选。" };
     }
     entry.maxSeenTick = frame.tick;
-    return { ok: true, sessionSnap: current.sessionSnap, frame, observedProjection };
+    return { ok: true, sessionSnap: current.sessionSnap, frame, observedProjection: broadcastAtReply };
   }
 
   function hasAnnotatedProjectionEntities(frame: StageProjectionSnapshot | null | undefined): boolean {
@@ -3854,20 +3862,20 @@ export function createTurnController(context: TurnControllerContext) {
     name = "stage-annotation.png",
     id = makeTurnToken("att"),
   ): { ok: true; attachmentId: string } | { ok: false; reason: string } {
-    const mediaMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(dataUrl.trim());
+    const trimmedDataUrl = dataUrl.trim();
+    const mediaMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(trimmedDataUrl);
     const mediaType = (mediaMatch?.[1]?.toLowerCase() ?? "image/png") as UserPromptImageAttachment["mediaType"];
     const att: UserPromptImageAttachment = {
       id,
       name,
       mediaType,
-      dataUrl: dataUrl.trim(),
+      dataUrl: trimmedDataUrl,
     };
     const res = appendComposerAttachment(localState.composerAttachments, att);
     if (!res.ok) {
       return { ok: false, reason: res.reason };
     }
     localState.composerAttachments = res.next;
-    renderComposerAttachments();
     return { ok: true, attachmentId: att.id };
   }
 
@@ -3876,7 +3884,9 @@ export function createTurnController(context: TurnControllerContext) {
     name = "stage-annotation.png",
   ): { ok: true } | { ok: false; reason: string } {
     const res = addComposerDataUrlAttachmentInternal(dataUrl, name);
-    return res.ok ? { ok: true } : res;
+    if (!res.ok) return res;
+    renderComposerAttachments();
+    return { ok: true };
   }
 
   function attachPointEditSample(

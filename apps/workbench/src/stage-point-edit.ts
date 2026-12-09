@@ -150,7 +150,7 @@ export interface PointEditCropCanvasContextLike {
 export interface PointEditCropCanvasLike {
   width: number;
   height: number;
-  getContext(type: "2d"): PointEditCropCanvasContextLike | null;
+  getContext(type: "2d", options?: CanvasRenderingContext2DSettings): PointEditCropCanvasContextLike | null;
   toDataURL(type?: string): string;
 }
 
@@ -486,7 +486,8 @@ export function renderPointEditCroppedPng(params: {
   const canvas = (params.createCanvas ?? defaultCreatePointEditCanvas)(width, height);
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d");
+  // Keep the scratch crop CPU-backed because PNG encoding reads its pixels immediately.
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) {
     throw new Error("2D canvas context unavailable for point-and-edit crop");
   }
