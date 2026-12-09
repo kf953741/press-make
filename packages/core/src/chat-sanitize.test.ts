@@ -8,6 +8,7 @@ import {
   SafePrefixStreamBuffer,
   buildCreatorFallbackSummary,
   sanitizeCreatorChatText,
+  sanitizeCreatorDisplayText,
   sanitizeLocalPathsForStorage,
   sanitizeSessionSnapshotVisibleText,
   sanitizeStagingPathsInChatText,
@@ -336,6 +337,53 @@ describe("chat-sanitize — POSIX/Windows/UNC/file://, truncated tails, Creator 
         expect(p1 + p2 + p3).not.toMatch(forbiddenRe);
       }
     }
+  });
+
+  it("keeps split credential fields, internal tokens and Unicode-adjacent paths out of live display", () => {
+    const cases = [
+      { privateText: "file:///tmp/pm-private-note.txt", forbidden: /file:|pm-private-note/i },
+      { privateText: "file%3A%2F%2F%2Ftmp%2Fpm-private-note.txt", forbidden: /file%|pm-private-note/i },
+      { privateText: "/tmp/candidate-staging/run-fixture/work/src/main.ts", forbidden: /\/tmp|candidate-staging/i },
+      { privateText: String.raw`C:\Studio\pm-private-note.txt`, forbidden: /C:|pm-private-note/i },
+      { privateText: String.raw`\\fixture-server\share\pm-private-note.txt`, forbidden: /fixture-server|pm-private-note/i },
+      { privateText: "key \n = fixture-value", forbidden: /fixture-value/i },
+      { privateText: "x-api-key \t : fixture-value", forbidden: /fixture-value/i },
+      { privateText: "Bearer\n fixture-value", forbidden: /fixture-value/i },
+      { privateText: "sk-fixture_1234567890", forbidden: /fixture_1234567890/i },
+      { privateText: "action \n = fixture_internal_value", forbidden: /fixture_internal_value/i },
+      { privateText: "TYPECHECK_ERROR", forbidden: /TYPECHECK_ERROR/i },
+      { privateText: "#btn-restart", forbidden: /#btn-restart/i },
+    ];
+    for (const { privateText, forbidden } of cases) {
+      const prefix = "镜头🎮";
+      const sample = `${prefix}${privateText} 。玩法提示`;
+      const inputs = [sample.split(""), [...sample]];
+      for (let i = 1; i < sample.length; i++) inputs.push([sample.slice(0, i), sample.slice(i)]);
+      for (const mode of ["storage", "creator"] as const) {
+        for (const chunks of inputs) {
+          const gate = new SafePrefixStreamBuffer(mode, { streamSafePrefixes: true });
+          let visible = "";
+          for (const chunk of chunks) {
+            visible += gate.push(chunk);
+            expect(prefix.startsWith(visible), privateText).toBe(true);
+            expect(visible, privateText).not.toMatch(/[\uD800-\uDBFF]$/);
+          }
+          visible += gate.flush();
+          expect(visible, privateText).not.toMatch(forbidden);
+          expect(visible).toContain("玩法提示");
+        }
+      }
+    }
+
+    const contract = "用 `ContactBus` 和 AudioDirector 处理接触。TYPECHECK_ERROR，key = fixture-value";
+    expect(sanitizeCreatorDisplayText(contract, true)).toContain("`ContactBus` 和 AudioDirector");
+    expect(sanitizeCreatorDisplayText(contract, true)).not.toMatch(/TYPECHECK_ERROR|fixture-value/);
+    expect(sanitizeCreatorChatText(contract)).not.toMatch(/ContactBus|AudioDirector|TYPECHECK_ERROR|fixture-value/);
+    const planLinks = "参考 https://example.com/guide?input=touch " +
+      "https://example.com/preview?target=file%3A%2F%2F%2Ftmp%2Fprivate.txt " +
+      "https://example.com/preview?api%5Fkey=fixture-value https://example.com/TYPECHECK_ERROR";
+    expect(sanitizeCreatorDisplayText(planLinks, true)).toContain("https://example.com/guide?input=touch");
+    expect(sanitizeCreatorDisplayText(planLinks, true)).not.toMatch(/private\.txt|fixture-value|TYPECHECK_ERROR/);
   });
 
   it("preserves user messages verbatim and keeps Pi/ACP snapshot recovery semantics intact while cleaning assistant text", () => {

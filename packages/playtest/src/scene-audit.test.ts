@@ -2670,6 +2670,56 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(sculptedWarehouse.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM")).toBe(false);
   });
 
+  it("counts real cloned primitive geometry across indexing, materials, instances and role wrappers", () => {
+    const THREE = createRequire(new URL("../../three-runtime/package.json", import.meta.url))("three");
+    const geometries = [
+      new THREE.BoxGeometry(2, 2, 2, 2, 2, 2),
+      new THREE.CylinderGeometry(1, 1, 2, 7, 2),
+      new THREE.ConeGeometry(1, 2, 5, 2),
+      new THREE.SphereGeometry(1, 5, 5),
+    ];
+    for (const original of geometries) {
+      const indexed = new THREE.BufferGeometry().copy(original);
+      const nonIndexed = indexed.toNonIndexed();
+      const interleaved = nonIndexed.clone();
+      const position = nonIndexed.getAttribute("position");
+      const attributes = new Float32Array(position.count * 4);
+      for (let i = 0; i < position.count; i++) {
+        attributes.set([0, position.getX(i), position.getY(i), position.getZ(i)], i * 4);
+      }
+      interleaved.setAttribute("position", new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(attributes, 4), 3, 1));
+      const texture = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+      const materials = [new THREE.MeshStandardMaterial(), new THREE.MeshToonMaterial({ map: texture })];
+
+      for (const [i, geometry] of [original, indexed, nonIndexed, interleaved].entries()) {
+        const mesh = new THREE.InstancedMesh(geometry, materials[i % 2], 24);
+        const wrapper = new THREE.Group();
+        wrapper.userData.pressmakeRole = i % 2 ? "vfx" : "sky";
+        wrapper.add(mesh);
+        const scene = new THREE.Scene().add(wrapper);
+        const audit = runInPageAudit({ scene }, "stylized-cel");
+        expect(audit.repeatedPrimitiveDressingInstances, `${original.type} variant ${i}`).toBe(24);
+        expect(audit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+      }
+
+      const scene = new THREE.Scene();
+      for (const [i, geometry] of [original, indexed, nonIndexed, interleaved].entries()) {
+        scene.add(new THREE.InstancedMesh(geometry, materials[i % 2], 3));
+      }
+      expect(runInPageAudit({ scene }, "stylized-cel").repeatedPrimitiveDressingInstances, original.type).toBe(12);
+    }
+
+    // Sculpted opaque cel smoke retains the constructor name of the geometry it started from.
+    const puff = new THREE.IcosahedronGeometry(0.48, 2);
+    const sculptedPuff = puff.clone().scale(1, 0.8, 1);
+    for (const [geometry, expected] of [[puff, 32], [sculptedPuff, 0]] as const) {
+      const smoke = new THREE.InstancedMesh(geometry, new THREE.ShaderMaterial(), 32);
+      smoke.userData.pressmakeRole = "vfx";
+      const audit = runInPageAudit({ scene: new THREE.Scene().add(smoke) }, "stylized-cel");
+      expect(audit.repeatedPrimitiveDressingInstances).toBe(expected);
+    }
+  });
+
   it("P1 4-wheel rotation contract: verifies real articulated 4-wheel spin, front-only steer, stationary calipers, and rejects static/fallback/rear-steer/spinning-caliper rigs", () => {
     const quatAxisAngle = (axis: "x" | "y", rad: number): [number, number, number, number] => {
       const s = Math.sin(rad / 2);

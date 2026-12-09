@@ -1492,48 +1492,41 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
 export async function withQualityGameplayInput(
   send: (...command: QualityInputCommand) => Promise<unknown>,
   target: QualityInputTarget | null, hasTouch: boolean, observe: () => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   if (hasTouch) {
     if (!target) return;
     const { x, y, endX, endY, boostPoint } = target;
-    if (boostPoint) {
-      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: boostPoint.x, y: boostPoint.y, id: 1 }] });
+    let rejectAbort: (reason: unknown) => void = () => {};
+    const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+    const onAbort = () => rejectAbort(signal?.reason);
+    const runTouch = async (start: { x: number; y: number }, duration: number, inspect?: () => Promise<void>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let release: Promise<unknown> | undefined;
+      const endTouch = () => release ??= send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
       try {
-        await new Promise<void>(resolve => setTimeout(resolve, 65));
-      } finally {
-        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
-      }
-    }
-    await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
-    let release: Promise<unknown> | undefined;
-    const endTouch = () => send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
-    if (target.heldMovement) {
-      // Keep held movement buttons pressed through the entire observation window (and at least 340ms)
-      // so slow software-WebGL CI runners never release gas/steering before the first RAF step fires.
-      let observeFailed = false;
-      const minHold = new Promise<void>(resolve => setTimeout(resolve, 340));
-      try {
-        if (x !== endX || y !== endY) {
-          await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
+        await Promise.race([aborted, send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ ...start, id: 1 }] })]);
+        if (inspect && (x !== endX || y !== endY)) {
+          await Promise.race([aborted, send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] })]);
         }
-        await observe();
-      } catch (err) {
-        observeFailed = true;
-        throw err;
+        const elapsed = new Promise<void>(resolve => { timer = setTimeout(resolve, duration); });
+        // Gestures must end while the game is observed. Movement buttons stay held through
+        // observation so a slow first rendered frame still receives the input.
+        const hold = inspect && !target.heldMovement ? elapsed.then(endTouch) : elapsed;
+        await Promise.race([aborted, Promise.all([hold, inspect?.()])]);
       } finally {
-        if (!observeFailed) await minHold;
+        clearTimeout(timer);
         await endTouch();
       }
-      return;
-    }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      if (x !== endX || y !== endY) {
-        await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
-      }
-      release = new Promise<void>(resolve => setTimeout(resolve, 260)).then(endTouch);
-      await observe();
+      if (boostPoint) await runTouch(boostPoint, 65);
+      signal?.throwIfAborted();
+      await runTouch({ x, y }, target.heldMovement ? 340 : 260, observe);
     } finally {
-      await (release ?? endTouch());
+      signal?.removeEventListener("abort", onAbort);
     }
     return;
   }

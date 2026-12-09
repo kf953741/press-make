@@ -71,6 +71,39 @@ it("exercises a visible author-defined touch movement control instead of an iner
   }
 });
 
+it("releases mobile input and clears its timer on rejected or cancelled observations", async () => {
+  vi.useFakeTimers();
+  try {
+    const target = { x: 80, y: 622, endX: 80, endY: 622, heldMovement: true };
+    const end = ["Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }];
+    const send = vi.fn(async () => {});
+    const error = new Error("capture timed out");
+    await expect(withQualityGameplayInput(send, target, true, async () => { throw error; })).rejects.toBe(error);
+    expect(send.mock.calls.at(-1)).toEqual(end);
+    expect(vi.getTimerCount()).toBe(0);
+
+    send.mockClear();
+    const abort = new AbortController();
+    const observe = vi.fn(() => new Promise<void>(() => {}));
+    const probe = withQualityGameplayInput(send, target, true, observe, abort.signal);
+    const rejected = expect(probe).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(80);
+    expect(observe).toHaveBeenCalledOnce();
+    abort.abort();
+    await rejected;
+    expect(send.mock.calls.at(-1)).toEqual(end);
+    expect(vi.getTimerCount()).toBe(0);
+
+    send.mockClear();
+    send.mockRejectedValueOnce(error);
+    await expect(withQualityGameplayInput(send, target, true, observe)).rejects.toBe(error);
+    expect(send.mock.calls.at(-1)).toEqual(end);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {

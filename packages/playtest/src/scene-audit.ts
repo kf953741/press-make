@@ -352,7 +352,6 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     getRoleTag(obj) === "outline" ||
     /outline|ink[_-]?shell|silhouette[_-]?hull/i.test(obj.name || "");
   const LAMP_ROLE_SET = new Set(["lamp", "emissive", "headlight", "taillight", "beacon", "sign-bulb", "emissive-lamp"]);
-  const WORLD_STRUCT_ROLE_SET = new Set(["hero", "road", "terrain", "ocean", "water"]);
   const COASTAL_KIT_NAME_RE = /(?:Mediterranean_Villa|Cliff_Voussoir_Arch|Coastal_Gantry_Arch|Pine_Cluster_A|Cypress_Tall_B|coastal[_-]?kit)/i;
   const COASTAL_KIT_MAT_RE = /(?:mat_bougainvillea|mat_coastal_banner|mat_terracotta_roof|mat_foliage_cypress|mat_foliage_pine|mat_shutter_blue)/i;
   const DRIVER_NODE_NAME_RE = /(?:driver|pilot|rider|racer)/i;
@@ -512,14 +511,14 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return dims.map((d) => Math.round((d / maxD) * 10)).join("x");
   };
 
-  const countUniqueSpatialVertices = (pos, localBox) => {
+  const getUniqueSpatialVertices = (pos, localBox) => {
     const arr = pos?.array;
     const getPosition = typeof pos?.getX === "function"
       ? (i) => [pos.getX(i), pos.getY(i), pos.getZ(i)]
       : arr ? (i) => [arr[i * (pos.itemSize || 3)], arr[i * (pos.itemSize || 3) + 1], arr[i * (pos.itemSize || 3) + 2]]
         : null;
     const count = pos?.count ?? 0;
-    if (!getPosition || count <= 0 || count > 1024) return -1;
+    if (!getPosition || count <= 0 || count > 1024) return null;
     const extent = localBox
       ? Math.max(
           Math.abs(localBox.maxX - localBox.minX),
@@ -529,27 +528,36 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         )
       : 1;
     const scale = 1000 / extent;
-    const seen = new Set();
-    let allOnBoxCorners = Boolean(localBox);
-    const tol = extent * 0.005;
+    const seen = new Map();
     for (let i = 0; i < count; i++) {
       const [x, y, z] = getPosition(i);
-      seen.add(Math.round(x * scale) + "," + Math.round(y * scale) + "," + Math.round(z * scale));
-      if (allOnBoxCorners && localBox) {
-        const onX = Math.abs(x - localBox.minX) <= tol || Math.abs(x - localBox.maxX) <= tol;
-        const onY = Math.abs(y - localBox.minY) <= tol || Math.abs(y - localBox.maxY) <= tol;
-        const onZ = Math.abs(z - localBox.minZ) <= tol || Math.abs(z - localBox.maxZ) <= tol;
-        if (!onX || !onY || !onZ) allOnBoxCorners = false;
-      }
-      if (seen.size > 300) return seen.size;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+      seen.set(Math.round(x * scale) + "," + Math.round(y * scale) + "," + Math.round(z * scale), [x, y, z]);
     }
-    return allOnBoxCorners && seen.size === 8 ? -8 : seen.size;
+    return [...seen.values()];
+  };
+
+  const boxAxes = (b) => [[b.minX, b.maxX], [b.minY, b.maxY], [b.minZ, b.maxZ]];
+  const hasBoxHull = (points, box) => {
+    if (!points || points.length < 8 || !box) return false;
+    const axes = boxAxes(box);
+    if (axes.some(([min, max]) => max - min <= 1e-6)) return false;
+    const corners = new Set();
+    for (const p of points) {
+      const sides = axes.map(([min, max], i) => {
+        const tol = (max - min) * 0.005;
+        return Math.abs(p[i] - min) <= tol ? 0 : Math.abs(p[i] - max) <= tol ? 1 : -1;
+      });
+      if (sides.every(side => side < 0)) return false;
+      if (sides.every(side => side >= 0)) corners.add(sides.join(""));
+    }
+    return corners.size === 8;
   };
 
   const hasBoxTopology = (geom, vCount, triCount, localBox) => {
     if (triCount !== 12) return false;
-    const vertices = countUniqueSpatialVertices(geom?.attributes?.position, localBox);
-    if (vertices !== -1) return vertices === -8;
+    const vertices = getUniqueSpatialVertices(geom?.attributes?.position, localBox);
+    if (vertices) return vertices.length === 8 && hasBoxHull(vertices, localBox);
     return vCount === 8 || vCount === 24 || vCount === 36;
   };
 
@@ -571,62 +579,88 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return 0;
   };
 
-  const isSphericalShellGeometry = (pos) => {
-    const arr = pos?.array;
-    const getPosition = typeof pos?.getX === "function"
-      ? (i) => [pos.getX(i), pos.getY(i), pos.getZ(i)]
-      : arr ? (i) => [arr[i * (pos.itemSize || 3)], arr[i * (pos.itemSize || 3) + 1], arr[i * (pos.itemSize || 3) + 2]]
-        : null;
-    const count = pos?.count ?? 0;
-    if (!getPosition || count < 4 || count > 1024) return false;
-    const step = Math.max(1, Math.floor(count / 64));
-    let cx = 0, cy = 0, cz = 0, n = 0;
-    for (let i = 0; i < count; i += step) {
-      const [x, y, z] = getPosition(i);
-      cx += x; cy += y; cz += z;
-      n += 1;
-    }
-    if (n < 4) return false;
-    cx /= n; cy /= n; cz /= n;
-    let minR = Infinity, maxR = 0;
-    for (let i = 0; i < count; i += step) {
-      const [x, y, z] = getPosition(i);
-      const r = Math.hypot(x - cx, y - cy, z - cz);
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-    }
-    return maxR > 1e-5 && (maxR - minR) / maxR < 0.08;
+  const isSphericalShellGeometry = (points, box) => {
+    if (!box || !points || points.length < 4 || points.length > 260) return false;
+    const axes = boxAxes(box);
+    const fitsRadius = (center, radius) => radius > 1e-5 && points.every(([x, y, z]) =>
+      Math.abs(Math.hypot(x - center[0], y - center[1], z - center[2]) - radius) <= radius * 0.015);
+    const boxCenter = axes.map(([min, max]) => (min + max) * 0.5);
+    const boxCenterRadius = Math.hypot(...points[0].map((value, i) => value - boxCenter[i]));
+    if (fitsRadius(boxCenter, boxCenterRadius)) return true;
+    // The polar axis supplies antipodal vertices even when an odd sector count
+    // makes the sampled bounds asymmetric in the other axes.
+    return axes.some(([min, max], i) => {
+      const size = max - min;
+      if (size <= 1e-5) return false;
+      const a = points.find(p => p[i] === min);
+      const b = points.find(p => p[i] === max);
+      if (!a || !b || a.some((value, j) => i !== j && Math.abs(value - b[j]) > size * 0.002)) return false;
+      const center = a.map((value, j) => (value + b[j]) * 0.5);
+      return fitsRadius(center, size * 0.5);
+    });
+  };
+
+  const hasCircularFrustumHull = (points, box) => {
+    if (!box || !points || points.length < 4 || points.length > 260) return false;
+    return boxAxes(box).some(([min, max], axis) => {
+      const height = max - min;
+      if (height <= 1e-5) return false;
+      const rings = new Map();
+      const u = (axis + 1) % 3;
+      const v = (axis + 2) % 3;
+      for (const p of points) {
+        const level = Math.round((p[axis] - min) / height * 1000);
+        if (!rings.has(level)) rings.set(level, []);
+        rings.get(level).push(p);
+      }
+      if (rings.size < 2 || rings.size > 17 || !rings.has(0) || !rings.has(1000)) return false;
+      const largestRing = [...rings.values()].reduce((a, b) => a.length >= b.length ? a : b);
+      if (largestRing.length < 3) return false;
+      const cu = largestRing.reduce((sum, p) => sum + p[u], 0) / largestRing.length;
+      const cv = largestRing.reduce((sum, p) => sum + p[v], 0) / largestRing.length;
+      const radius = (p) => Math.hypot(p[u] - cu, p[v] - cv);
+      const first = Math.max(...rings.get(0).map(radius));
+      const last = Math.max(...rings.get(1000).map(radius));
+      const tolerance = Math.max(first, last) * 0.005;
+      if (tolerance <= 1e-6) return false;
+      for (const [level, ring] of rings) {
+        const expected = first + (last - first) * level / 1000;
+        const edgeCount = ring.filter(p => Math.abs(radius(p) - expected) <= tolerance).length;
+        // A cap may add one vertex at the center, and a cone may end in a tip.
+        if (expected <= tolerance ? edgeCount !== ring.length : edgeCount < 3 || ring.length - edgeCount > 1 ||
+          ring.some(p => Math.abs(radius(p) - expected) > tolerance && (radius(p) > tolerance || (level !== 0 && level !== 1000)))) return false;
+      }
+      return true;
+    });
   };
 
   const primitiveFingerprintCache = new WeakMap();
-  const classifyPrimitiveFingerprint = (geom, vCount, triCount, localBox, hasTex) => {
+  const classifyPrimitiveFingerprint = (geom, vCount, triCount, localBox, hasTex, specialPresentation) => {
     let cached = primitiveFingerprintCache.get(geom);
     if (!cached) {
       const aspect = normalizeAspectKey(localBox);
       const rawType = typeof geom.type === "string" ? geom.type : "";
       const pos = geom.attributes?.position;
-      const rawUnique = triCount <= 320
-        ? countUniqueSpatialVertices(pos, localBox)
-        : -1;
-      const isExactBoxHull = rawUnique === -8;
-      const uniqueVerts = isExactBoxHull ? 8 : rawUnique;
+      const points = triCount <= 320 ? getUniqueSpatialVertices(pos, localBox) : null;
+      const uniqueVerts = points?.length ?? -1;
+      const isBox = hasBoxHull(points, localBox);
+      const isFrustum = !isBox && hasCircularFrustumHull(points, localBox);
+      const isSphere = !isBox && !isFrustum && isSphericalShellGeometry(points, localBox);
       let strictFp = null;
-      if (/^Box(?:Buffer)?Geometry$/i.test(rawType) || isExactBoxHull || hasBoxTopology(geom, vCount, triCount, localBox)) {
+      if (/^Box(?:Buffer)?Geometry$/i.test(rawType) || isBox ||
+          (!points && triCount === 12 && [8, 24, 36].includes(vCount))) {
         strictFp = "box:" + aspect;
       } else {
         const polyVerts = canonicalPolyVertCount(vCount, triCount, uniqueVerts);
         if (polyVerts > 0) {
           strictFp = "lowpoly:" + polyVerts + ":" + triCount + ":" + aspect;
+        } else if (/^(?:Cone|Cylinder)(?:Buffer)?Geometry$/i.test(rawType) || isFrustum) {
+          strictFp = "frustum:" + (uniqueVerts > 0 ? uniqueVerts : triCount) + ":" + triCount + ":" + aspect;
+        } else if (/^Sphere(?:Buffer)?Geometry$/i.test(rawType) || isSphere) {
+          strictFp = "sphere:" + (uniqueVerts > 0 ? uniqueVerts : triCount) + ":" + triCount + ":" + aspect;
         } else if (KNOWN_PRIMITIVE_RE.test(rawType)) {
           const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
           strictFp = "primitive:" + rawType.replace(/BufferGeometry$/i, "Geometry") + ":" + topoCount + ":" + triCount + ":" + aspect;
-        } else if (
-          triCount <= 320 &&
-          ((uniqueVerts >= 4 && uniqueVerts <= 260) || (uniqueVerts === -1 && vCount >= 4 && vCount <= 260)) &&
-          isSphericalShellGeometry(pos)
-        ) {
-          const topoCount = uniqueVerts > 0 ? uniqueVerts : triCount;
-          strictFp = "sphere:" + topoCount + ":" + triCount + ":" + aspect;
         }
       }
       const effVerts = uniqueVerts > 0 ? uniqueVerts : vCount;
@@ -634,9 +668,12 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         !strictFp && effVerts >= 4 && effVerts <= 96 && triCount > 0 && triCount <= 128
           ? "buf-lowpoly:" + effVerts + ":" + triCount + ":" + aspect
           : null;
-      cached = { strictFp, untexturedLowPolyFp };
+      cached = { strictFp, untexturedLowPolyFp, matchesPrimitiveHull: !points || isBox || isFrustum || isSphere };
       primitiveFingerprintCache.set(geom, cached);
     }
+    // Effect meshes can retain their source geometry type after vertex sculpting.
+    // A role or name alone never exempts a mesh that still has a primitive hull.
+    if (specialPresentation) return cached.matchesPrimitiveHull ? cached.strictFp : null;
     return cached.strictFp ?? (!hasTex ? cached.untexturedLowPolyFp : null);
   };
 
@@ -678,16 +715,17 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   const verifiedTrackStructureGroups = new Map();
   const litMaterials = new Set();
 
-  const visit = (obj) => {
+  const visit = (obj, ancestorVfx = false) => {
     if (!obj || typeof obj !== "object") return;
-    if (!isVisible(obj) || isVfx(obj)) return;
+    if (!isVisible(obj)) return;
+    const vfx = ancestorVfx || isVfx(obj);
 
     const isShadowLight =
       obj.isDirectionalLight === true ||
       obj.isSpotLight === true ||
       obj.isPointLight === true ||
       /^(Directional|Spot|Point)Light$/i.test(obj.type || "");
-    if (isShadowLight && obj.castShadow === true && (obj.intensity === undefined || obj.intensity > 0.01)) {
+    if (!vfx && isShadowLight && obj.castShadow === true && (obj.intensity === undefined || obj.intensity > 0.01)) {
       activeShadowLightCount += 1;
     }
 
@@ -708,9 +746,9 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         const localBox = getLocalBox(geom);
         const worldRadius = getWorldRadius(obj, localBox);
 
-        for (const mat of mats) if (!isNonShadowMaterial(mat)) litMaterials.add(mat);
+        for (const mat of mats) if (!vfx && !isNonShadowMaterial(mat)) litMaterials.add(mat);
         const outline = isOutline(obj) || (mats.length > 0 && mats.every((m) => m.name === "PressMakeSmoothOutline"));
-        if (!outline && hasCoastalKitAncestry(obj, mats)) {
+        if (!vfx && !outline && hasCoastalKitAncestry(obj, mats)) {
           detectedCoastalKitInstances += countVisibleInstancesInCameraFrustum(obj, localBox, isInstanced, instances);
         }
 
@@ -728,18 +766,18 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
           LAMP_ROLE_SET.has(role) ||
           (worldRadius > 0 && worldRadius <= 1.5 && /(?:headlight|taillight|brake[_-]?light|street[_-]?lamp|lamp|bulb|led|beacon|signal|neon[_-]?tube|emissive)/i.test(name));
 
-        if (!outline && !isSkyOrCloud && !transparent) {
+        const posAttr = geom.attributes?.position;
+        const vCount = posAttr && typeof posAttr.count === "number" ? posAttr.count : 0;
+        const iCount = geom.index && typeof geom.index.count === "number" ? geom.index.count : 0;
+        const baseTris = iCount > 0 ? Math.floor(iCount / 3) : Math.floor(vCount / 3);
+        const specialPresentation = vfx || outline || isSkyOrCloud;
+        if (!specialPresentation && !transparent) {
           if (obj.castShadow === true && !isPureBackSide) {
             visibleShadowCasterCount += 1;
           }
           if (obj.receiveShadow === true && !isPureBackSide && mats.some((m) => !isNonShadowMaterial(m))) {
             visibleShadowReceiverCount += 1;
           }
-
-          const posAttr = geom.attributes && geom.attributes.position;
-          const vCount = posAttr && typeof posAttr.count === "number" ? posAttr.count : 0;
-          const iCount = geom.index && typeof geom.index.count === "number" ? geom.index.count : 0;
-          const baseTris = iCount > 0 ? Math.floor(iCount / 3) : Math.floor(vCount / 3);
 
           if (!isPureBackSide && !isSmallEmissiveLamp && mats.length > 0) {
             const basicCount = mats.filter(isBasicMaterial).length;
@@ -756,32 +794,24 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
             }
           }
 
-          const isHeroSubpart = heroNodes.has(obj);
-          if (!isHeroSubpart && !isPureBackSide && vCount > 0) {
-            const hasTex = mats.some(hasActiveTexture);
-            const fp = classifyPrimitiveFingerprint(geom, vCount, baseTris, localBox, hasTex);
-            if (fp) {
-              const lengths = localBox ? [
-                Math.abs(localBox.maxX - localBox.minX),
-                Math.abs(localBox.maxY - localBox.minY),
-                Math.abs(localBox.maxZ - localBox.minZ),
-              ] : [1, 1, 1];
-              const slenderness = Math.min(...lengths) / Math.max(...lengths, 1e-6);
-              const surface = WORLD_STRUCT_ROLE_SET.has(role) && lengths[1] <= Math.min(lengths[0], lengths[2]) * 0.05 &&
-                Math.min(lengths[0], lengths[2]) >= 1.5;
-              if (!surface) {
-                const fullyTexturedAndLit = mats.length > 0 && mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
-                if (localBox && slenderness <= 0.35 && fullyTexturedAndLit) {
-                  const group = verifiedTrackStructureGroups.get(fp) || { instances: 0, drawCalls: 0, cells: new Set() };
-                  group.instances += instances;
-                  group.drawCalls += Math.max(1, mats.length);
-                  recordStructureLocations(group, obj, instances, localBox);
-                  verifiedTrackStructureGroups.set(fp, group);
-                } else {
-                  const counts = slenderness <= 0.67 ? structuralPrimitiveCounts : primitiveCounts;
-                  counts.set(fp, (counts.get(fp) || 0) + instances);
-                }
-              }
+        }
+
+        // Presentation names and inherited role tags cannot exempt opaque, front-facing primitive topology.
+        if (!heroNodes.has(obj) && !transparent && !isPureBackSide && vCount > 0) {
+          const fp = classifyPrimitiveFingerprint(geom, vCount, baseTris, localBox, mats.some(hasActiveTexture), specialPresentation);
+          if (fp) {
+            const lengths = localBox ? boxAxes(localBox).map(([min, max]) => max - min) : [1, 1, 1];
+            const slenderness = Math.min(...lengths) / Math.max(...lengths, 1e-6);
+            const fullyTexturedAndLit = mats.length > 0 && mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
+            if (localBox && slenderness <= 0.35 && fullyTexturedAndLit) {
+              const group = verifiedTrackStructureGroups.get(fp) || { instances: 0, drawCalls: 0, cells: new Set() };
+              group.instances += instances;
+              group.drawCalls += Math.max(1, mats.length);
+              recordStructureLocations(group, obj, instances, localBox);
+              verifiedTrackStructureGroups.set(fp, group);
+            } else {
+              const counts = slenderness <= 0.67 ? structuralPrimitiveCounts : primitiveCounts;
+              counts.set(fp, (counts.get(fp) || 0) + instances);
             }
           }
         }
@@ -789,7 +819,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     }
 
     if (Array.isArray(obj.children)) {
-      for (const child of obj.children) visit(child);
+      for (const child of obj.children) visit(child, vfx);
     }
   };
 

@@ -355,8 +355,10 @@ export async function enhancePromptOp(
               recordedFirstChunk = true;
               opts?.telemetryObserver?.onProviderFirstChunk(performance.now() - providerRunStartMs);
             }
+            // Preparation receives structured JSON. Its draft is displayed after interpretation.
+            if (preparingOriginal) return;
             const safeDelta = enhanceStreamGate.push(ev.text);
-            if (safeDelta && !preparingOriginal) {
+            if (safeDelta) {
               emittedEnhanceChars += safeDelta.length;
               host.emit({
                 type: "enhance_prompt_delta",
@@ -432,9 +434,7 @@ export async function enhancePromptOp(
       opts?.telemetryObserver?.onEnhanceParsed(performance.now() - parseStartMs);
     }
     const tailDelta = enhanceStreamGate.flush();
-    // Preparation receives a structured JSON brief. Its display text is projected
-    // after interpretation in StudioHost, so the draft never displays raw JSON.
-    if (tailDelta && !preparingOriginal) {
+    if (tailDelta) {
       emittedEnhanceChars += tailDelta.length;
       host.emit({
         type: "enhance_prompt_delta",

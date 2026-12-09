@@ -1936,7 +1936,7 @@ export class PlaywrightPlaytestRunner {
           const target = await page.evaluate<Parameters<typeof withQualityGameplayInput>[1]>(inPageQualityInputTarget(vp.hasTouch));
           const cdp = await inputContext.newCDPSession(page);
           try {
-            await withQualityGameplayInput((method, args) => cdp.send(method, args), target, vp.hasTouch, observe);
+            await withQualityGameplayInput((method, args) => cdp.send(method, args), target, vp.hasTouch, observe, params.signal);
           } finally {
             await cdp.detach().catch(() => {});
           }

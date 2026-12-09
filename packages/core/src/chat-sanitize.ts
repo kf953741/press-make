@@ -37,7 +37,7 @@ const TRUNCATED_STAGING_MARKER_RE =
   /(?:(?:pressmake-staging|candidate-staging)(?:[/\\](?:run-[A-Za-z0-9._-]*(?:[/\\](?:w|wo|wor))?)?)?|\.pressmake(?:[/\\]cas)?[/\\]staging(?:[/\\](?:build-[A-Za-z0-9._-]*(?:[/\\](?:w|wo|wor))?)?)?|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[A-Za-z0-9._-]*(?:[/\\][^\s)'"\]`<>,;!?，。；：！？、）]*)?)(?:…|\.\.\.)?(?=$|[\s)'"\]`<>,;:!?，。；：！？、）])/gi;
 
 const STAGING_HARD_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
-const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》\u2e80-\u9fff]/;
+const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;#*\u0080-\uffff]/;
 const PATH_TOKEN_STOP_RE = /[\s\0)'"\]`<>,;!?，。；：！？、）]/;
 const HARD_LINE_STOP_RE = /[\r\n\0'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
 
@@ -70,7 +70,7 @@ const QUICK_STAGING_HINT_RE =
 const SAFE_EXTERNAL_URL_RE = /https?:\/\/(?:[^\s()'"\]`<>，。；：！？、）]|\([^\s()<>]*\))+/gi;
 const STAGING_DIRECTORY_RE =
   /(?:^|[/\\=:])(?:\.pressmake[/\\](?:cas[/\\])?staging|(?:pressmake|candidate)-staging|(?:pressmake-enhance|pm-inturn-pt-cache|pressmake-acp|pressmake-skills)-[\w.-]+)(?=$|[/\\\s).])/i;
-const PATH_CANDIDATE_TOKEN_RE = /[^\s"'\x60()[\]<>=，。；：！？、）\u2e80-\u9fff]+/g;
+const PATH_CANDIDATE_TOKEN_RE = /[^\s"'\x60()[\]<>=，。；：！？、）\u2e80-\u9fff\p{Extended_Pictographic}]+/gu;
 
 const MARKDOWN_LINK_RE =
   /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|((?:[^\r\n()]|\([^\r\n()]*\))+?))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g;
@@ -868,15 +868,25 @@ function projectCreatorText(raw: string, keepProjectRelative: boolean): string {
   let out = scrubbed.replace(/```[^\n]*\n[\s\S]*?(?:```|$)/g, "\n");
   out = out.replace(/```[^\n]*/g, "");
 
-  // Protect URL destinations. Labels and Markdown titles still need cleaning.
-  out = out.replace(SAFE_EXTERNAL_URL_RE, (url) => stashExternal(url));
+  // Protect public destinations after checking for encoded credentials or embedded local targets.
+  // Keep the raw URL in the placeholder so percent escapes in legitimate links survive intact.
+  out = out.replace(SAFE_EXTERNAL_URL_RE, (url) => {
+    const decoded = safeDecodeUriComponent(safeDecodeUriComponent(url));
+    const destination = decoded.replace(/^https?:\/\//i, "");
+    const hasLocalTarget = /\bfile:|(?:^|[=/#?&])[A-Za-z]:[/\\]|\\\\/i.test(destination) || STAGING_DIRECTORY_RE.test(destination);
+    const hasPlanDiagnostics = keepProjectRelative && (destination.search(INTERNAL_TOOL_OR_GATE_TOKEN_RE) >= 0 ||
+      destination.search(INTERNAL_DIAGNOSTIC_RE) >= 0 || destination.search(INTERNAL_WINDOW_OR_BTN_RE) >= 0 ||
+      destination.search(INTERNAL_GATE_KV_RE) >= 0);
+    return stashExternal(hasLocalTarget || hasPlanDiagnostics || scrubCredentialPatterns(decoded) !== decoded ? "" : url);
+  });
 
   // 3. Rewrite Markdown links pointing to staging/local/source paths: keep ONLY human label (drop path!).
   out = out.replace(
     MARKDOWN_LINK_RE,
     (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
       const target = (angleUrl ?? bareUrl ?? "").trim();
-      if (/^\u0000PMEXT\d+\u0000$/.test(target)) return full;
+      const external = /^\u0000PMEXT(\d+)\u0000$/.exec(target);
+      if (external) return externalPlaceholders[Number(external[1])] ? full : rawLabel;
       const isStaging = extractStagingRelativeTarget(target) !== null;
       if (keepProjectRelative && isStaging) return full;
       const isLocal = isAbsoluteLocalTarget(target);
@@ -1166,26 +1176,18 @@ export interface SafePrefixStreamBufferOptions {
   readonly streamSafePrefixes?: boolean;
 }
 
-const STREAM_HOLD_CHAR_RE = /[\/\\:%~$[\]()<>`"']/;
-const STREAM_TRAILING_ASCII_TOKEN_RE = /[A-Za-z0-9._-]$/;
-const STREAM_CREDENTIAL_LEAD_RE = /(?:bearer|authorization|api[_-]?key|secret|token|password)\s*$/i;
+const STREAM_HOLD_CHAR_RE = /[\/\\:%~$=[\]()<>`"']/;
+const STREAM_INCOMPLETE_TAIL_RE = /[A-Za-z0-9._#\uD800-\uDBFF-]/;
 
-function isSafeToStreamImmediately(pending: string, mode: ChatSanitizeMode): boolean {
-  if (!pending) return false;
-  if (STREAM_HOLD_CHAR_RE.test(pending)) return false;
-  if (STREAM_TRAILING_ASCII_TOKEN_RE.test(pending)) return false;
-  if (STREAM_CREDENTIAL_LEAD_RE.test(pending)) return false;
-  if (scrubCredentialPatterns(pending) !== pending) return false;
-  if (QUICK_STAGING_HINT_RE.test(pending) || STAGING_DIRECTORY_RE.test(pending)) return false;
-  if (mode === "creator") {
-    INTERNAL_TOOL_OR_GATE_TOKEN_RE.lastIndex = 0;
-    if (INTERNAL_TOOL_OR_GATE_TOKEN_RE.test(pending)) return false;
-    INTERNAL_DIAGNOSTIC_RE.lastIndex = 0;
-    if (INTERNAL_DIAGNOSTIC_RE.test(pending)) return false;
-    INTERNAL_WINDOW_OR_BTN_RE.lastIndex = 0;
-    if (INTERNAL_WINDOW_OR_BTN_RE.test(pending)) return false;
-  }
-  return true;
+function isSafeToStreamImmediately(pending: string): boolean {
+  if (sanitizeCreatorDisplayText(pending, true) !== cleanupResidualPunctuation(pending)) return false;
+
+  // Credential and gate fields can span arbitrary whitespace before a value. Ask the
+  // same projector about both continuations so its rules and the streaming boundary agree.
+  const assignment = pending + "=placeholder";
+  const bareValue = pending + " placeholder";
+  return sanitizeCreatorDisplayText(assignment, true) === cleanupResidualPunctuation(assignment) &&
+    scrubCredentialPatterns(bareValue) === bareValue;
 }
 
 /**
@@ -1195,6 +1197,7 @@ function isSafeToStreamImmediately(pending: string, mode: ChatSanitizeMode): boo
 export class SafePrefixStreamBuffer {
   private chunks: string[] = [];
   private closed = false;
+  private holdingSensitiveSyntax = false;
   private readonly streamSafePrefixes: boolean;
 
   constructor(
@@ -1207,9 +1210,14 @@ export class SafePrefixStreamBuffer {
   push(chunk: string): string {
     if (this.closed || !chunk) return "";
     this.chunks.push(chunk);
-    if (!this.streamSafePrefixes) return "";
+    if (!this.streamSafePrefixes || this.holdingSensitiveSyntax) return "";
+    if (STREAM_HOLD_CHAR_RE.test(chunk)) {
+      this.holdingSensitiveSyntax = true;
+      return "";
+    }
+    if (STREAM_INCOMPLETE_TAIL_RE.test(chunk.slice(-1))) return "";
     const pending = this.chunks.join("");
-    if (isSafeToStreamImmediately(pending, this.mode)) {
+    if (isSafeToStreamImmediately(pending)) {
       this.chunks = [];
       return pending;
     }
@@ -1221,7 +1229,7 @@ export class SafePrefixStreamBuffer {
     const text = this.chunks.join("");
     this.discard();
     if (!text) return "";
-    return this.mode === "creator"
+    return this.mode === "creator" || this.streamSafePrefixes
       ? sanitizeCreatorDisplayText(text, true)
       : sanitizeLocalPathsForStorage(text);
   }
