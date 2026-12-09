@@ -934,23 +934,20 @@ export function mountUniversalUiSurface(
   };
 
   const win = doc.defaultView;
-  const canFocusWithoutPolicyViolation = (): boolean => {
-    if (!win) return true;
-    let isFramed = false;
-    try {
-      isFramed = Boolean(win.top && win.top !== win);
-    } catch {
-      isFramed = true;
-    }
-    if (!isFramed) return true;
-    if (typeof doc.hasFocus === "function" && doc.hasFocus()) return true;
-    const activation = (win.navigator as (Navigator & { userActivation?: { isActive?: boolean } }) | undefined)?.userActivation;
-    return activation?.isActive === true;
+  type FocusPolicy = { features(): string[]; allowsFeature(feature: string): boolean };
+  const policyDocument = doc as Document & { permissionsPolicy?: FocusPolicy; featurePolicy?: FocusPolicy };
+  const canFocus = (): boolean => {
+    if (!win || doc.hasFocus?.() || win.navigator?.userActivation?.isActive) return true;
+    const policy = policyDocument.permissionsPolicy ?? policyDocument.featurePolicy;
+    const feature = "focus-without-user-activation";
+    if (policy?.features().includes(feature)) return policy.allowsFeature(feature);
+    const frame = win.frameElement;
+    return !win.top || win.top === win || Boolean(frame && !frame.hasAttribute("sandbox"));
   };
-  const focusIfAllowed = (el: HTMLElement | null | undefined, focusOpts?: FocusOptions): void => {
-    if (!el || typeof el.focus !== "function" || !canFocusWithoutPolicyViolation()) return;
-    if (focusOpts) el.focus(focusOpts);
-    else el.focus();
+  const focusIfAllowed = (el: HTMLElement, focusOpts?: FocusOptions): boolean => {
+    if (!canFocus()) return false;
+    el.focus(focusOpts);
+    return true;
   };
 
   // Keyboard Escape toggle & focus restoration for Pause
@@ -964,8 +961,7 @@ export function mountUniversalUiSurface(
       const last = controls.at(-1);
       const focus = doc.activeElement;
       if (first && last && (!modal.contains(focus) || (keyEv.shiftKey ? focus === first : focus === last))) {
-        keyEv.preventDefault();
-        focusIfAllowed(keyEv.shiftKey ? last : first);
+        if (focusIfAllowed(keyEv.shiftKey ? last : first)) keyEv.preventDefault();
       }
       return;
     }

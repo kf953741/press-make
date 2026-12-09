@@ -111,66 +111,51 @@ const COMBAT_FEEL_DIST_REL = path.join("dist", "combat-feel-2d.js");
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 const PHASER_SHIM_NAMESPACE = "pressmake-phaser-shim";
 const PHASER_RAW_IMPORT = "__pressmake_raw_phaser__";
-const PHASER_SAFE_FOCUS_SHIM_SOURCE = `const Phaser = require("${PHASER_RAW_IMPORT}");
+const PHASER_DIST_RUNTIME = /^dist\/phaser(?:-arcade-physics|-ie9)?(?:\.esm)?(?:\.min)?\.js$/;
+const PHASER_SAFE_FOCUS_SHIM_SOURCE = `function allowsUnactivatedFocus(win) {
+  const policy = win.document.permissionsPolicy ?? win.document.featurePolicy;
+  const feature = "focus-without-user-activation";
+  if (policy?.features().includes(feature)) {
+    return policy.allowsFeature(feature);
+  }
+  // Older browsers may not expose this policy. Keep ordinary same-origin embeds working.
+  const frame = win.frameElement;
+  return win.top === win || Boolean(frame && !frame.hasAttribute("sandbox"));
+}
+
 const gameProto = Phaser && Phaser.Game && Phaser.Game.prototype;
 const origBoot = gameProto && gameProto.boot;
 if (typeof origBoot === "function" && !origBoot.__pmSafeFocusGuarded) {
   const safeBoot = function pressmakeSafeBoot() {
     const win = typeof window !== "undefined" ? window : undefined;
-    let isFramed = false;
-    if (win) {
-      try {
-        isFramed = Boolean(win.top && win.top !== win);
-      } catch {
-        isFramed = true;
-      }
+    if (!win || !this.config.autoFocus || allowsUnactivatedFocus(win)) {
+      return origBoot.apply(this, arguments);
     }
-    const wantAutoFocus = Boolean(this && this.config && this.config.autoFocus === true);
-    if (isFramed && wantAutoFocus) {
-      // Suppress Phaser's unguarded boot-time VisibilityHandler, MouseManager, and
-      // TouchManager window.focus() calls so sandboxed/cross-origin iframes never emit
-      // \`Permissions policy violation: focus-without-user-activation\`.
-      this.config.autoFocus = false;
-    }
+
+    // The input managers snapshot autoFocus at boot, and VisibilityHandler reads it at start.
+    this.config.autoFocus = false;
     const result = origBoot.apply(this, arguments);
-    if (
-      isFramed &&
-      wantAutoFocus &&
-      this &&
-      this.canvas &&
-      typeof this.canvas.addEventListener === "function" &&
-      win &&
-      typeof win.focus === "function"
-    ) {
-      const canvas = this.canvas;
-      const tryUserActivatedFocus = () => {
-        if (
-          typeof document !== "undefined" &&
-          typeof document.hasFocus === "function" &&
-          document.hasFocus()
-        ) {
-          return;
-        }
-        const activation = typeof navigator !== "undefined" ? navigator.userActivation : undefined;
-        if (activation && activation.isActive === true) {
-          win.focus();
-        }
-      };
-      canvas.addEventListener("mousedown", tryUserActivatedFocus, { capture: true, passive: true });
-      canvas.addEventListener("touchend", tryUserActivatedFocus, { capture: true, passive: true });
-      if (this.events && typeof this.events.once === "function") {
-        this.events.once("destroy", () => {
-          canvas.removeEventListener("mousedown", tryUserActivatedFocus, { capture: true });
-          canvas.removeEventListener("touchend", tryUserActivatedFocus, { capture: true });
-        });
+
+    // Phaser may route input to elements other than its canvas. Touch activation starts on release.
+    const mouseTarget = this.input.mouse?.target;
+    const touchTarget = this.input.touch?.target;
+    const tryUserActivatedFocus = () => {
+      if (win.navigator.userActivation?.isActive && !win.document.hasFocus()) {
+        win.focus();
       }
-    }
+    };
+    const listenerOptions = { capture: true, passive: true };
+    mouseTarget?.addEventListener("mousedown", tryUserActivatedFocus, listenerOptions);
+    touchTarget?.addEventListener("touchend", tryUserActivatedFocus, listenerOptions);
+    this.events.once("destroy", () => {
+      mouseTarget?.removeEventListener("mousedown", tryUserActivatedFocus, listenerOptions);
+      touchTarget?.removeEventListener("touchend", tryUserActivatedFocus, listenerOptions);
+    });
     return result;
   };
   safeBoot.__pmSafeFocusGuarded = true;
   gameProto.boot = safeBoot;
 }
-module.exports = Phaser;
 `;
 const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
@@ -294,9 +279,10 @@ function createConstrainedResolverPlugin(
           }
           return { path: canonicalCombatFeelFile };
         }
+        const isPhaserImport = args.path.split("/")[0] === "phaser";
         const allowedRoot = GAME_SDK_IMPORTS.has(args.path)
           ? canonicalSdkRoot
-          : args.path.split("/")[0] === "phaser" ? canonicalPhaserRoot : null;
+          : isPhaserImport ? canonicalPhaserRoot : null;
         if (!allowedRoot) {
           return {
             errors: [
@@ -320,21 +306,31 @@ function createConstrainedResolverPlugin(
             errors: [{ text: `Whitelisted package resolved outside engine runtime: ${args.path}` }],
           };
         }
-        if (args.path === "phaser") {
-          return {
-            path: "phaser",
-            namespace: PHASER_SHIM_NAMESPACE,
-            pluginData: { __pmRawPhaserTarget: realTarget },
-          };
+        if (isPhaserImport) {
+          const runtimePath = path.relative(canonicalPhaserRoot, realTarget).split(path.sep).join("/");
+          if (args.path === "phaser" || PHASER_DIST_RUNTIME.test(runtimePath)) {
+            // Both entry aliases share one virtual module when they resolve to the same file.
+            return {
+              path: runtimePath,
+              namespace: PHASER_SHIM_NAMESPACE,
+              pluginData: { __pmRawPhaserTarget: realTarget },
+            };
+          }
         }
         return { path: realTarget };
       });
 
-      build.onLoad({ filter: /^phaser$/, namespace: PHASER_SHIM_NAMESPACE }, (args) => ({
-        contents: PHASER_SAFE_FOCUS_SHIM_SOURCE,
-        loader: "js",
-        pluginData: args.pluginData,
-      }));
+      build.onLoad({ filter: /.*/, namespace: PHASER_SHIM_NAMESPACE }, (args) => {
+        const nativeEsm = /\.esm(?:\.min)?\.js$/.test(args.path);
+        const raw = JSON.stringify(PHASER_RAW_IMPORT);
+        return {
+          contents: nativeEsm
+            ? `import * as Phaser from ${raw};\n${PHASER_SAFE_FOCUS_SHIM_SOURCE}\nexport * from ${raw};\n`
+            : `const Phaser = require(${raw});\n${PHASER_SAFE_FOCUS_SHIM_SOURCE}\nmodule.exports = Phaser;\n`,
+          loader: "js",
+          pluginData: args.pluginData,
+        };
+      });
 
       if (immutableSourceFiles) {
         build.onLoad({ filter: /.*/, namespace: "pressmake-immutable-src" }, async (args) => {
@@ -674,7 +670,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       const externalInputs = Object.keys(result.metafile.inputs).filter(
         (inputKey) =>
           !inputKey.startsWith("pressmake-immutable-src:") &&
-          inputKey !== `${PHASER_SHIM_NAMESPACE}:phaser`,
+          !inputKey.startsWith(`${PHASER_SHIM_NAMESPACE}:`),
       );
       await runBoundedParallel(
         externalInputs,

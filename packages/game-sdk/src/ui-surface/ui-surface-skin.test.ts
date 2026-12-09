@@ -328,12 +328,19 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
     mounted.dispose();
   });
 
-  it("skips unactivated focus() calls inside framed documents and restores focus once activated or focused", () => {
+  it("preserves focus in permitted frames and waits for activation or document focus in restricted frames", () => {
     const doc = new MockDocument() as MockDocument & { hasFocus?: () => boolean };
     const topWindow = {};
+    let policyAllowsFocus = false;
     let isActive = false;
     let docFocused = false;
     doc.hasFocus = () => docFocused;
+    Object.assign(doc, {
+      featurePolicy: {
+        features: () => ["focus-without-user-activation"],
+        allowsFeature: (feature: string) => feature === "focus-without-user-activation" && policyAllowsFocus,
+      },
+    });
     Object.assign(doc.defaultView, {
       top: topWindow,
       navigator: {
@@ -373,6 +380,12 @@ describe("@pressmake/game-sdk/ui-surface — Safe 9-Slice & ornament-only Fallba
     docFocused = true;
     surface.update({ phase: "menu" });
     expect(startBtn.focusCount).toBe(1);
+
+    // A normal embed can move focus before receiving its first user gesture.
+    docFocused = false;
+    policyAllowsFocus = true;
+    surface.update({ phase: "failed" });
+    expect(replayBtn.focusCount).toBe(2);
 
     surface.unmount();
   });

@@ -689,9 +689,9 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
 
   it("bundles the framed Phaser safe-focus shim deterministically and still blocks internal raw shim imports", async () => {
     const adapter = new Phaser2DEngineAdapter();
-    const workspaceDir = path.join(tmpRoot, "gate-rush-work");
-    const out1 = path.join(tmpRoot, "gate-rush-out-1");
-    const out2 = path.join(tmpRoot, "gate-rush-out-2");
+    const workspaceDir = path.join(tmpRoot, "gate rush work");
+    const out1 = path.join(tmpRoot, "gate rush out 1");
+    const out2 = path.join(tmpRoot, "gate rush out 2");
 
     await adapter.scaffold(workspaceDir, "gate-rush", "Gate Rush Focus Test");
     const built1 = await adapter.build(workspaceDir, out1, { timeoutMs: 30_000 });
@@ -707,6 +707,14 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     await writeFile(mainPath, `import raw from "__pressmake_raw_phaser__";\nvoid raw;\n${origMain}`, "utf8");
     const badVal = await adapter.validate(workspaceDir, { timeoutMs: 30_000 });
     expect(badVal.ok).toBe(false);
-    await writeFile(mainPath, origMain, "utf8");
+    expect(badVal.issues).toContainEqual(expect.objectContaining({
+      message: expect.stringContaining('Disallowed package import "__pressmake_raw_phaser__"'),
+    }));
+
+    // Explicit ESM imports expose the same guard while retaining Phaser's named exports.
+    await writeFile(mainPath, `import { CANVAS, Game } from "phaser/dist/phaser.esm.js";\nnew Game({ type: CANVAS });\n`, "utf8");
+    const esmOutput = path.join(tmpRoot, "gate rush esm");
+    await adapter.build(workspaceDir, esmOutput, { timeoutMs: 30_000 });
+    expect(await readFile(path.join(esmOutput, "assets/main.js"), "utf8")).toContain("__pmSafeFocusGuarded");
   });
 });
