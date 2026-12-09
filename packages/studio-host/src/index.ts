@@ -16,3 +16,4 @@ export * from "./session/index.js";
 export * from "./verification/index.js";
 export * from "./share/index.js";
 export * from "./host.js";
+export { renameInactiveProjectAtDirOp } from "./host/project-helpers.js";

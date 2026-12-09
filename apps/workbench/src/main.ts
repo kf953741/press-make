@@ -693,9 +693,18 @@ function startWorkbench(): void {
         projects.resumeWorkspaceStage();
         updateStatusChrome();
       }
+      syncDocumentTitle();
+      projects.syncTitlebarRenameUi?.();
     } finally {
       syncingSurface = false;
     }
+  }
+
+  function syncDocumentTitle(): void {
+    if (typeof document === "undefined") return;
+    const snap = projectState.snapshot;
+    document.title =
+      shellState.surface === "workspace" && snap ? `${snap.project.name} — Press Make` : "Press Make";
   }
 
   function openCommunityGallery(): void {
@@ -1029,6 +1038,8 @@ function startWorkbench(): void {
     dom.quickTuneStrip.classList.toggle("hidden", !hasProject);
     dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
     dom.btnOpenProjectTop.setAttribute("aria-label", snap ? `${snap.project.name} · 管理与切换项目` : "管理与切换全部项目");
+    syncDocumentTitle();
+    if (controllersReady) projects.syncTitlebarRenameUi?.();
     dom.topProjectEngine.textContent = snap ? engineDisplayName(snap.project.engineId) : "多引擎";
     const showGodotStageControls = snap?.project.engineId === "godot-4" && settings.isGodotSurfaceVisible();
     dom.btnOpenInGodot.classList.toggle("hidden", !showGodotStageControls);
@@ -1120,11 +1131,17 @@ function startWorkbench(): void {
     const showProgress = isAnyWriteRunning();
     dom.turnProgressBanner.classList.toggle("open", showProgress);
     if (showProgress) {
-      dom.turnProgressLabel.textContent = isPilot && !currentPreview
-        ? (turnState.activeTurnPhase ? `${turnState.activeTurnPhase}…` : "正在构建与验收首版 v1…")
-        : turnState.activeTurnPhase
+      if (!currentPreview) {
+        dom.turnProgressLabel.textContent = turnState.activeTurnPhase
+          ? `${turnState.activeTurnPhase}…`
+          : isPilot
+            ? "正在构建与验收首版 v1…"
+            : settings.t("stream.turnRunningBlank");
+      } else {
+        dom.turnProgressLabel.textContent = turnState.activeTurnPhase
           ? `${turnState.activeTurnPhase}（当前游戏仍可继续试玩）`
           : "正在后台生成与检查，当前游戏仍可继续试玩…";
+      }
     }
 
     // Live tuning sliders stay ENABLED during background v1 bootstrap (`isBootstrapping`)!
@@ -1278,6 +1295,13 @@ function startWorkbench(): void {
           mediaCaps: settingsState.mediaCaps,
           consoleCount: stage.getConsoleEntries().length,
           communityOpen: communityGallery.isOpen(),
+          projectIdentity: projectState.snapshot && {
+            id: projectState.snapshot.project.projectId,
+            name: projectState.snapshot.project.name,
+            sessionId: projectState.snapshot.projectSessionId,
+            previewRev: projectState.snapshot.pointers.previewRev,
+          },
+          instantCreateTimings: projects.getInstantCreateTimings(),
         };
       },
       setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
@@ -1595,6 +1619,11 @@ function startWorkbench(): void {
       if (ev.isComposing) return;
       if (ev.key === "Escape") {
         if (ev.defaultPrevented) return;
+        if (projects.handleTitlebarRenameEscape?.()) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
         // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
         const isElementFocusableInSurface = (candidate: HTMLElement | null | undefined): candidate is HTMLElement =>
           Boolean(

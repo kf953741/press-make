@@ -102,10 +102,36 @@ const ProjectSessionFields = {
   projectSessionId: z.string().uuid().optional(),
 };
 
+const PROJECT_NAME_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+export function hasLoneSurrogateInProjectName(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const ProjectDisplayNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Project name must be 1..80 non-whitespace characters")
+  .max(80, "Project name must be 1..80 non-whitespace characters")
+  .refine(
+    (name) => !PROJECT_NAME_CONTROL_CHARS_RE.test(name) && !hasLoneSurrogateInProjectName(name),
+    "Project name cannot contain control characters, line breaks, or incomplete surrogates",
+  );
+
 export const CreateProjectRequestSchema = z
   .object({
     targetDir: z.string().min(1).max(1024),
-    name: z.string().trim().min(1).max(80),
+    name: ProjectDisplayNameSchema,
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
     initialPrompt: z.string().trim().min(1).optional(),
@@ -115,13 +141,34 @@ export const CreateProjectRequestSchema = z
   .strict();
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
 
+// Optimistic comparison must also accept names saved by older versions.
+const ExpectedProjectNameSchema = z.string().trim().min(1).max(80).optional();
+
 export const RenameProjectRequestSchema = z
   .object({
     ...ProjectSessionFields,
-    name: z.string().trim().min(1).max(80),
+    name: ProjectDisplayNameSchema,
+    expectedName: ExpectedProjectNameSchema,
   })
   .strict();
 export type RenameProjectRequest = z.infer<typeof RenameProjectRequestSchema>;
+
+export const RenameInactiveProjectRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    workspaceDir: z.string().min(1).max(1024),
+    name: ProjectDisplayNameSchema,
+    expectedName: ExpectedProjectNameSchema,
+  })
+  .strict();
+export type RenameInactiveProjectRequest = z.infer<typeof RenameInactiveProjectRequestSchema>;
+
+export interface RenameInactiveProjectResult {
+  projectId: string;
+  workspaceDir: string;
+  name: string;
+  updatedAt: string;
+}
 
 export const GetProjectStorageStatsRequestSchema = z
   .object({

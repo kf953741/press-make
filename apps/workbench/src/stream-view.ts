@@ -23,7 +23,7 @@ import type { StreamNote, TurnTimelineStep } from "./state.js";
 import { applyStarterPrompt, resolveStarterPromptRecipes } from "./template-catalog.js";
 import { buildFailureDiagnosisRepairPayload, buildFriendlyDiagnosisItems, humanizeDiagnosisItemZh } from "./turn-diagnosis.js";
 import { loadWelcomeDraftAttachments } from "./composer-attachments.js";
-import { readWelcomeOriginalDraft } from "./welcome-original.js";
+import { resolveInterruptedTurnOriginalAttachments } from "./welcome-original.js";
 import type { RevisionEvidenceResponse, StudioProjectSnapshot } from "./types.js";
 
 type StreamViewContext = Pick<WorkbenchAppContext,
@@ -133,6 +133,9 @@ export function createStreamView(context: StreamViewContext) {
     questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
     submittedQuestionnaireIds: new Set<string>(),
     approvedPlanIds: new Set<string>(),
+    submissionNoteIds: new Map<string, string>(),
+    noteSubmissionKeyById: new Map<string, string>(),
+    interruptedMissingAttachmentAttempts: new Set<string>(),
   };
 
   function addNote(
@@ -164,10 +167,34 @@ export function createStreamView(context: StreamViewContext) {
         | "onSecondaryAction"
         | "extraActions"
       >
-    >,
+    > & { submissionKey?: string },
   ): void {
+    const submissionKey = opts?.submissionKey?.trim() || undefined;
+    if (submissionKey) {
+      const existingId = localState.submissionNoteIds.get(submissionKey);
+      if (existingId) {
+        const existingIdx = localState.streamNotes.findIndex((n) => n.id === existingId);
+        if (existingIdx >= 0) {
+          const prev = localState.streamNotes[existingIdx]!;
+          localState.streamNotes[existingIdx] = {
+            ...prev,
+            role,
+            text,
+            ...(opts?.subtext ? { subtext: opts.subtext } : {}),
+            ...(opts?.userAttachments?.length
+              ? { userAttachments: opts.userAttachments }
+              : prev.userAttachments
+                ? { userAttachments: prev.userAttachments }
+                : {}),
+          };
+          renderStream();
+          return;
+        }
+      }
+    }
+    const id = `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     localState.streamNotes.push({
-      id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id,
       role,
       text,
       ...(opts?.subtext ? { subtext: opts.subtext } : {}),
@@ -194,10 +221,37 @@ export function createStreamView(context: StreamViewContext) {
         : {}),
       ...(opts?.extraActions?.length ? { extraActions: opts.extraActions } : {}),
     });
+    if (submissionKey) {
+      localState.submissionNoteIds.set(submissionKey, id);
+      localState.noteSubmissionKeyById.set(id, submissionKey);
+    }
     if (localState.streamNotes.length > 40) {
-      localState.streamNotes.splice(0, localState.streamNotes.length - 40);
+      const removed = localState.streamNotes.splice(0, localState.streamNotes.length - 40);
+      for (const note of removed) {
+        const key = localState.noteSubmissionKeyById.get(note.id);
+        if (key) {
+          localState.noteSubmissionKeyById.delete(note.id);
+          if (localState.submissionNoteIds.get(key) === note.id) {
+            localState.submissionNoteIds.delete(key);
+          }
+        }
+      }
     }
     renderStream();
+  }
+
+  function removeNoteBySubmissionKey(submissionKey: string): void {
+    const clean = submissionKey.trim();
+    if (!clean) return;
+    const id = localState.submissionNoteIds.get(clean);
+    if (!id) return;
+    localState.submissionNoteIds.delete(clean);
+    localState.noteSubmissionKeyById.delete(id);
+    const idx = localState.streamNotes.findIndex((n) => n.id === id);
+    if (idx >= 0) {
+      localState.streamNotes.splice(idx, 1);
+      renderStream();
+    }
   }
 
   function showWorkspaceEditConflict(snap: StudioProjectSnapshot, conflict: WorkspaceEditConflict): void {
@@ -421,6 +475,26 @@ export function createStreamView(context: StreamViewContext) {
       }
       localState.restoredChatHistory = Array.isArray(res.items) ? res.items : [];
       localState.restoredInterruptedTurn = res.interruptedTurn ?? null;
+      // Reconcile any provisional submission-keyed user bubbles against authoritative chat history
+      // so the same submission never appears twice after history reload.
+      if (localState.restoredChatHistory.length > 0 && localState.submissionNoteIds.size > 0) {
+        const restoredUserTexts = new Set(
+          localState.restoredChatHistory
+            .filter((item) => item.role === "user")
+            .map((item) => item.text.trim()),
+        );
+        localState.streamNotes = localState.streamNotes.filter((note) => {
+          if (note.role !== "user") return true;
+          const key = localState.noteSubmissionKeyById.get(note.id);
+          if (!key) return true;
+          if (!restoredUserTexts.has(note.text.trim())) return true;
+          localState.noteSubmissionKeyById.delete(note.id);
+          if (localState.submissionNoteIds.get(key) === note.id) {
+            localState.submissionNoteIds.delete(key);
+          }
+          return false;
+        });
+      }
       renderStream();
     } catch {
       // Keep any conversation already visible when a history read fails.
@@ -922,17 +996,34 @@ export function createStreamView(context: StreamViewContext) {
     const el = live.timelineWait;
     if (!el) return;
     const wait = turnState.liveWaitState;
-    if (!wait) {
-      el.hidden = true;
-      el.classList.remove("is-extended");
-      el.textContent = "";
+    if (wait) {
+      el.hidden = false;
+      el.classList.toggle("is-extended", wait.state === "extended");
+      el.dataset.waitState = wait.state;
+      el.dataset.waitPhase = wait.phase;
+      el.textContent = formatAgentWaitLabel(wait);
       return;
     }
-    el.hidden = false;
-    el.classList.toggle("is-extended", wait.state === "extended");
-    el.dataset.waitState = wait.state;
-    el.dataset.waitPhase = wait.phase;
-    el.textContent = formatAgentWaitLabel(wait);
+    if (turnState.isMutatingTurn && !turnState.liveStreamText) {
+      const refMs = turnState.lastActivityAtMs ?? turnState.activeTurnStartedAtMs;
+      const silentMs = refMs ? Math.max(0, Date.now() - refMs) : 0;
+      if (silentMs >= 10_000) {
+        const isExtended = silentMs >= 30_000;
+        el.hidden = false;
+        el.classList.toggle("is-extended", isExtended);
+        el.dataset.waitState = isExtended ? "extended" : "quiet";
+        el.dataset.waitPhase = "provider";
+        el.textContent = isExtended
+          ? "这一步耗时较长，仍在等待结果"
+          : "正在等待 AI 返回，可能在生成代码或工具参数…";
+        return;
+      }
+    }
+    el.hidden = true;
+    el.classList.remove("is-extended");
+    delete el.dataset.waitState;
+    delete el.dataset.waitPhase;
+    el.textContent = "";
   }
 
   function isChatNearBottom(): boolean {
@@ -1048,6 +1139,7 @@ export function createStreamView(context: StreamViewContext) {
 
     if (update === "tick" && live.timeline && live.timelineTimer) {
       live.timelineTimer.textContent = formatLiveTimerWithActivity(elapsedSec);
+      syncLiveWaitBanner(live);
       if (reattached) syncLiveTimelineBodyScroll(live);
       return;
     }
@@ -1548,34 +1640,43 @@ export function createStreamView(context: StreamViewContext) {
       promptBox.textContent = interrupted.prompt;
       card.appendChild(promptBox);
 
-      const matchedOriginalDraft = (() => {
-        if (snap.pointers.previewRev !== null) return null;
-        const stored = readWelcomeOriginalDraft();
-        if (
-          !stored ||
-          !stored.attachmentDraftKey ||
-          stored.projectId !== snap.project.projectId ||
-          (stored.attemptId && stored.attemptId !== interrupted.attemptId)
-        ) {
-          return null;
-        }
-        return stored;
-      })();
+      const attachmentMatch = resolveInterruptedTurnOriginalAttachments({
+        projectId: snap.project.projectId,
+        workspaceDir: snap.workspaceDir,
+        previewRev: snap.pointers.previewRev,
+        interruptedAttemptId: interrupted.attemptId,
+        interruptedBaseRevision: interrupted.baseRevision,
+        interruptedPrompt: interrupted.prompt,
+      });
+      const attachmentMissingConfirmed =
+        attachmentMatch.status === "missing_or_ambiguous" ||
+        localState.interruptedMissingAttachmentAttempts.has(interrupted.attemptId);
 
-      if (matchedOriginalDraft?.attachmentCount) {
-        const attHint = document.createElement("div");
-        attHint.className = "interrupted-turn-meta";
-        attHint.textContent = `包含 ${matchedOriginalDraft.attachmentCount} 张参考图（点击重试或填入后恢复）`;
-        card.appendChild(attHint);
+      if (attachmentMatch.status === "matched" && !attachmentMissingConfirmed) {
+        if (attachmentMatch.attachmentCount) {
+          const attHint = document.createElement("div");
+          attHint.className = "interrupted-turn-meta";
+          attHint.textContent = `包含 ${attachmentMatch.attachmentCount} 张参考图（点击重试或填入后恢复）`;
+          card.appendChild(attHint);
+        }
+      } else if (attachmentMissingConfirmed) {
+        const missingHint = document.createElement("div");
+        missingHint.className = "interrupted-turn-meta is-warning";
+        const countSuffix =
+          attachmentMatch.status === "missing_or_ambiguous" && attachmentMatch.expectedCount
+            ? `（原 ${attachmentMatch.expectedCount} 张）`
+            : "";
+        missingHint.textContent = `原请求包含参考图${countSuffix}，但未能自动恢复或匹配。可填入输入框后重新添加参考图，或明确选择仅用文字重试。`;
+        card.appendChild(missingHint);
       }
 
       const resolveInterruptedAttachments = async (): Promise<
         { ok: true; attachments?: UserPromptImageAttachment[] } | { ok: false }
       > => {
-        if (!matchedOriginalDraft?.attachmentDraftKey) return { ok: true };
-        if (matchedOriginalDraft.attemptId !== interrupted.attemptId) return { ok: false };
-        const loaded = await loadWelcomeDraftAttachments(matchedOriginalDraft.attachmentDraftKey, {
-          ...(matchedOriginalDraft.attachmentCount ? { expectedCount: matchedOriginalDraft.attachmentCount } : {}),
+        if (attachmentMatch.status === "no_attachments") return { ok: true };
+        if (attachmentMatch.status === "missing_or_ambiguous") return { ok: false };
+        const loaded = await loadWelcomeDraftAttachments(attachmentMatch.attachmentDraftKey, {
+          ...(attachmentMatch.attachmentCount ? { expectedCount: attachmentMatch.attachmentCount } : {}),
         });
         if (loaded.ok) {
           return { ok: true, attachments: loaded.attachments };
@@ -1584,6 +1685,7 @@ export function createStreamView(context: StreamViewContext) {
       };
 
       const dismissInterrupted = () => {
+        localState.interruptedMissingAttachmentAttempts.delete(interrupted.attemptId);
         localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
         localState.restoredInterruptedTurn = null;
         renderStream();
@@ -1600,10 +1702,28 @@ export function createStreamView(context: StreamViewContext) {
           apply(result);
         });
       };
-      const sendInterrupted = (opts?: Parameters<typeof context.turns.runAiAgentTurn>[1]) => {
+      const sendInterrupted = (
+        opts?: Parameters<typeof context.turns.runAiAgentTurn>[1],
+        allowTextOnlyFallback = false,
+      ) => {
+        if (allowTextOnlyFallback) {
+          dismissInterrupted();
+          void context.turns.runAiAgentTurn(interrupted.prompt, {
+            ...opts,
+            onAttemptStarted: (attemptId: string) =>
+              context.projects.recordWelcomeOriginalAttemptId(
+                snap.project.projectId,
+                attemptId,
+                attachmentMatch.status !== "no_attachments" ? attachmentMatch.creationId : undefined,
+              ),
+          });
+          return;
+        }
         withInterruptedAttachments((result) => {
           if (!result.ok) {
-            shell.showToast("上次参考图暂时无法恢复。可填入文字后重新添加参考图，或手动发送文字。", 4800);
+            localState.interruptedMissingAttachmentAttempts.add(interrupted.attemptId);
+            shell.showToast("上次参考图暂时无法恢复。可填入输入框重新添加参考图，或明确点击「仅用文字重试」。", 4800);
+            renderStream();
             return;
           }
           dismissInterrupted();
@@ -1611,7 +1731,12 @@ export function createStreamView(context: StreamViewContext) {
             ...opts,
             ...(result.attachments?.length ? {
               userAttachments: result.attachments,
-              onAttemptStarted: (attemptId: string) => context.projects.recordWelcomeOriginalAttemptId(snap.project.projectId, attemptId),
+              onAttemptStarted: (attemptId: string) =>
+                context.projects.recordWelcomeOriginalAttemptId(
+                  snap.project.projectId,
+                  attemptId,
+                  attachmentMatch.status !== "no_attachments" ? attachmentMatch.creationId : undefined,
+                ),
             } : {}),
           });
         });
@@ -1627,7 +1752,7 @@ export function createStreamView(context: StreamViewContext) {
         snap.pointers.casVersion === interrupted.baseCasVersion &&
         !localState.staleFailureAttemptIds.has(interrupted.attemptId),
       );
-      if (canResumeDraft) {
+      if (canResumeDraft && !attachmentMissingConfirmed) {
         const resumeBtn = document.createElement("button");
         resumeBtn.type = "button";
         resumeBtn.className = "primary-btn";
@@ -1649,51 +1774,94 @@ export function createStreamView(context: StreamViewContext) {
         actions.appendChild(resumeBtn);
       }
 
-      const retryBtn = document.createElement("button");
-      retryBtn.type = "button";
-      retryBtn.className = canResumeDraft ? "outline-btn" : "primary-btn";
-      retryBtn.style.height = "24px";
-      retryBtn.style.fontSize = "11px";
-      retryBtn.textContent =
-        currentRev > 0
-          ? currentRev !== interrupted.baseRevision
-            ? `基于当前 v${currentRev} 重试`
-            : `重新发送（基于 v${currentRev}）`
-          : "重新发送";
-      retryBtn.disabled = shell.isAnyWriteRunning();
-      retryBtn.addEventListener("click", () => sendInterrupted());
-
-      const fillBtn = document.createElement("button");
-      fillBtn.type = "button";
-      fillBtn.className = "outline-btn";
-      fillBtn.style.height = "24px";
-      fillBtn.style.fontSize = "11px";
-      fillBtn.textContent = "填入输入框";
-      fillBtn.addEventListener("click", () => {
-        const originalText = dom.composerInput.value;
-        const originalImages = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
-        withInterruptedAttachments((result) => {
-          const images = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
-          if (dom.composerInput.value !== originalText || images.length !== originalImages.length ||
-              images.some((image, index) => image !== originalImages[index]) ||
-              context.turns.isReadingDraftAttachments?.(snap.projectSessionId)) return;
-          context.turns.setComposerPromptText(interrupted.prompt);
-          if (result.ok && result.attachments?.length) {
-            context.turns.setDraftAttachments?.(snap.projectSessionId, result.attachments);
-          } else if (!result.ok) {
-            shell.showToast("文字已填入。若要沿用上次参考图，请重新添加。", 4200);
-          }
+      if (attachmentMissingConfirmed) {
+        const refillBtn = document.createElement("button");
+        refillBtn.type = "button";
+        refillBtn.className = "primary-btn";
+        refillBtn.style.height = "24px";
+        refillBtn.style.fontSize = "11px";
+        refillBtn.textContent = "填入输入框并重新添加参考图";
+        refillBtn.addEventListener("click", () => {
+          context.turns.setComposerPromptText(interrupted.prompt, true);
+          shell.showToast("文字已填入输入框，请重新添加参考图后发送。", 4200);
           dismissInterrupted();
         });
-      });
+        const textOnlyRetryBtn = document.createElement("button");
+        textOnlyRetryBtn.type = "button";
+        textOnlyRetryBtn.className = "outline-btn";
+        textOnlyRetryBtn.style.height = "24px";
+        textOnlyRetryBtn.style.fontSize = "11px";
+        textOnlyRetryBtn.textContent = "仅用文字重试";
+        textOnlyRetryBtn.disabled = shell.isAnyWriteRunning();
+        textOnlyRetryBtn.addEventListener("click", () => {
+          sendInterrupted(
+            canResumeDraft
+              ? {
+                  resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
+                  resumeCandidateBaseline: {
+                    attemptId: interrupted.attemptId,
+                    baseRevision: interrupted.baseRevision,
+                    baseCasVersion: interrupted.baseCasVersion!,
+                    baseSourceRev: interrupted.baseSourceRev!,
+                  },
+                }
+              : undefined,
+            true,
+          );
+        });
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "text-link";
+        dismissBtn.textContent = "忽略";
+        dismissBtn.addEventListener("click", dismissInterrupted);
+        actions.append(refillBtn, textOnlyRetryBtn, dismissBtn);
+      } else {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = canResumeDraft ? "outline-btn" : "primary-btn";
+        retryBtn.style.height = "24px";
+        retryBtn.style.fontSize = "11px";
+        retryBtn.textContent =
+          currentRev > 0
+            ? currentRev !== interrupted.baseRevision
+              ? `基于当前 v${currentRev} 重试`
+              : `重新发送（基于 v${currentRev}）`
+            : "重新发送";
+        retryBtn.disabled = shell.isAnyWriteRunning();
+        retryBtn.addEventListener("click", () => sendInterrupted());
 
-      const dismissBtn = document.createElement("button");
-      dismissBtn.type = "button";
-      dismissBtn.className = "text-link";
-      dismissBtn.textContent = "忽略";
-      dismissBtn.addEventListener("click", dismissInterrupted);
+        const fillBtn = document.createElement("button");
+        fillBtn.type = "button";
+        fillBtn.className = "outline-btn";
+        fillBtn.style.height = "24px";
+        fillBtn.style.fontSize = "11px";
+        fillBtn.textContent = "填入输入框";
+        fillBtn.addEventListener("click", () => {
+          const originalText = dom.composerInput.value;
+          const originalImages = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
+          withInterruptedAttachments((result) => {
+            const images = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
+            if (dom.composerInput.value !== originalText || images.length !== originalImages.length ||
+                images.some((image, index) => image !== originalImages[index]) ||
+                context.turns.isReadingDraftAttachments?.(snap.projectSessionId)) return;
+            context.turns.setComposerPromptText(interrupted.prompt);
+            if (result.ok && result.attachments?.length) {
+              context.turns.setDraftAttachments?.(snap.projectSessionId, result.attachments);
+            } else if (!result.ok) {
+              shell.showToast("文字已填入。若要沿用上次参考图，请重新添加。", 4200);
+            }
+            dismissInterrupted();
+          });
+        });
 
-      actions.append(retryBtn, fillBtn, dismissBtn);
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "text-link";
+        dismissBtn.textContent = "忽略";
+        dismissBtn.addEventListener("click", dismissInterrupted);
+
+        actions.append(retryBtn, fillBtn, dismissBtn);
+      }
       card.appendChild(actions);
       dom.chatScroll.appendChild(card);
     }
@@ -2168,8 +2336,11 @@ export function createStreamView(context: StreamViewContext) {
 
   function clearNotes(): void {
     localState.streamNotes = [];
+    localState.submissionNoteIds.clear();
+    localState.noteSubmissionKeyById.clear();
     localState.expandedTurnVerifyNoteIds.clear();
     localState.turnVerifyEvidenceCache.clear();
+    localState.interruptedMissingAttachmentAttempts.clear();
   }
 
   function collapseSavedTimelines(): void {
@@ -2198,6 +2369,7 @@ export function createStreamView(context: StreamViewContext) {
     markStaleFailureAttempt,
     clearStaleFailureAttempts,
     addNote,
+    removeNoteBySubmissionKey,
     getCurrentAiErrorContext,
     refreshChatHistory,
     renderLiveStream,

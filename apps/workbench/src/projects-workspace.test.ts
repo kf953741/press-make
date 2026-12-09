@@ -10,14 +10,21 @@ import {
 import { createProjectsWorkspace } from "./projects-workspace.js";
 import { AI_SETTINGS_UPDATED_EVENT, enqueueAiSettingsWrite } from "./settings/ai-settings-sync.js";
 import {
+  INSTANT_ORIGINAL_DRAFTS_STORAGE_KEY,
+  MAX_INSTANT_ORIGINAL_DRAFTS,
   WELCOME_ORIGINAL_DRAFT_STORAGE_KEY,
   WELCOME_ORIGINAL_DRAFT_TTL_MS,
   computeAiConnectionFingerprint,
   computeExpectedManagedWorkspaceDir,
+  readInstantOriginalDrafts,
   readWelcomeOriginalDraft,
+  resolveInterruptedTurnOriginalAttachments,
+  upsertInstantOriginalDraft,
   writeWelcomeOriginalDraft,
+  type InstantOriginalDraftRecord,
   type WelcomeOriginalDraftRecord,
 } from "./welcome-original.js";
+import { readCachedRailProjects } from "./rail-projects-cache.js";
 
 type RealFastPlannerFn = (req: {
   prompt: string;
@@ -1057,17 +1064,16 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
       expect(h.openAiSettingsSpy).toHaveBeenCalledWith("agent");
     }
 
-    // Connected: negative prompt falls through verbatim to enhancePrompt with original text
+    // Connected: negative prompt falls through to Item 95 instant blank original (0 enhancePrompt, 1 create)
     const connected = createWelcomeHarness({ aiReady: true });
     connected.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏，还要三关和联机";
     await connected.submitWelcome();
     expect(connected.planCalls).toHaveLength(1);
-    expect(connected.enhanceCalls).toHaveLength(1);
-    expect(connected.enhanceCalls[0]).toMatchObject({
-      prompt: "做个旋转齿轮打开机关盒的游戏，还要三关和联机",
-      scope: "prepare-original",
-    });
+    expect(connected.enhanceCalls).toHaveLength(0);
     expect(connected.createdRequests[0]!.skeletonId).toBe("blank");
+    expect((connected.createdRequests[0] as { instantOriginal?: { creationId?: string } }).instantOriginal?.creationId).toMatch(
+      /^[0-9a-f-]{36}$/i,
+    );
   });
 
   it("keeps explicit template adaptation intact and falls through safely on missing bridge or overlong prompt", async () => {
@@ -1397,6 +1403,7 @@ function makeR5AHarness(opts?: {
   vi.stubGlobal("localStorage", storage);
   const windowListeners = new Map<string, Array<(ev: unknown) => void>>();
   vi.stubGlobal("window", {
+    localStorage: storage,
     addEventListener: (type: string, fn: (ev: unknown) => void) => {
       const list = windowListeners.get(type) ?? [];
       list.push(fn);
@@ -1795,355 +1802,301 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     vi.unstubAllGlobals();
   });
 
-  it("renders same-frame role=status feedback, reacts to first valid delta, switches to honest >10s slow hint without fake percentages, and completes 2D & 3D original flows with 1 prepare / 1 create / 1 turn each", async () => {
+  it("completes 2D & F1 instant originals with 0 enhance / 1 create / 1 turn, same-frame local status, non-blocking AI settings, and keeps legacy v1 prepare-original delta/slow-hint compatibility", async () => {
     vi.useFakeTimers();
 
-    // 1. Streaming 3D original flow (first delta triggers "模型已开始返回")
-    const prepareGate3d = deferred<Record<string, unknown>>();
-    const createGate3d = deferred<StudioProjectSnapshot>();
-    const h3d = makeR5AHarness({
+    // 1. New Scheme 1 F1 3D instant original: 0 enhance / 1 create / 1 turn, derived display title
+    const createGateF1 = deferred<StudioProjectSnapshot>();
+    const hF1 = makeR5AHarness({
       aiReady: true,
-      enhanceImpl: () => prepareGate3d.promise,
-      createImpl: () => createGate3d.promise,
+      createImpl: () => createGateF1.promise,
     });
 
-    h3d.dom.inpWelcomeHeroIdea.value = "做一个在极光雪山夜路上的 3D 机甲竞速游戏";
-    h3d.submitSync();
+    hF1.dom.inpWelcomeHeroIdea.value = "帮我做个写实f1赛车游戏";
+    hF1.submitSync();
 
-    // Same synchronous submit frame: role="status" immediately visible with "已收到" and independent Cancel button!
-    expect(h3d.statusEl.classList.contains("hidden")).toBe(false);
-    expect(h3d.statusEl.getAttribute("role")).toBe("status");
-    expect(h3d.statusEl.getAttribute("aria-live")).toBe("polite");
-    expect(h3d.statusTextEl.textContent).toBe("已收到");
-    expect(h3d.cancelBtn.classList.contains("hidden")).toBe(false);
-    expect(h3d.dom.btnWelcomeHeroCreate.disabled).toBe(true);
+    // Same synchronous submit frame: local role="status" feedback ("正在创建项目") & independent Cancel button!
+    expect(hF1.statusEl.classList.contains("hidden")).toBe(false);
+    expect(hF1.statusEl.getAttribute("role")).toBe("status");
+    expect(hF1.statusEl.getAttribute("aria-live")).toBe("polite");
+    expect(hF1.statusTextEl.textContent).toBe("正在创建项目");
+    expect(hF1.statusTextEl.textContent).not.toContain("%");
+    expect(hF1.cancelBtn.classList.contains("hidden")).toBe(false);
+    expect(hF1.dom.btnWelcomeHeroCreate.disabled).toBe(true);
 
-    // Advance microtasks into preparing
     await vi.advanceTimersByTimeAsync(10);
-    expect(h3d.enhanceCalls).toHaveLength(1);
-    const reqId = String(h3d.enhanceCalls[0]!.requestId);
-    expect(h3d.statusEl.dataset.stage).toBe("preparing");
-    expect(h3d.statusTextEl.textContent).toBe("正在准备方案");
-    expect(h3d.statusTextEl.textContent).not.toContain("%");
+    expect(hF1.enhanceCalls).toHaveLength(0);
+    expect(hF1.createCalls).toHaveLength(1);
+    expect(hF1.createCalls[0]!.name).toBe("写实 F1 赛车游戏");
+    expect(hF1.createCalls[0]!.engineId).toBe("three-3d");
+    expect(hF1.createCalls[0]!.skeletonId).toBe("blank");
+    const f1CreationId = (hF1.createCalls[0]!.instantOriginal as { creationId: string }).creationId;
+    expect(f1CreationId).toMatch(/^[0-9a-f-]{36}$/i);
 
-    // Mismatched requestId or whitespace-only delta MUST NOT claim model started responding
-    expect(h3d.workspace.handleWelcomeOriginalEnhanceDelta("other-request-id", "hello", 5)).toBe(false);
-    expect(h3d.workspace.handleWelcomeOriginalEnhanceDelta(reqId, "   \n ", 5)).toBe(false);
-    expect(h3d.statusTextEl.textContent).toBe("正在准备方案");
-
-    // First non-empty delta for active requestId -> immediately marks "模型已开始返回" (never leaks raw text or fake %)
-    expect(h3d.workspace.handleWelcomeOriginalEnhanceDelta(reqId, '{"expandedPrompt":', 18)).toBe(true);
-    expect(h3d.statusTextEl.textContent).toBe("正在准备方案 · 模型已开始返回");
-    expect(h3d.statusTextEl.textContent).not.toContain("expandedPrompt");
-    expect(h3d.statusTextEl.textContent).not.toContain("%");
-
-    // Settle prepare -> enters atomic saving phase ("正在创建项目 · 正在保存项目")
-    prepareGate3d.resolve({
-      originalPrompt: "做一个在极光雪山夜路上的 3D 机甲竞速游戏",
-      enhancedPrompt: "Expanded 3D mech brief",
-      preparationId: "11111111-1111-4111-8111-111111111111",
-      engineId: "three-3d",
-      direction: { title: "极光机甲竞速" },
-    });
-    await vi.advanceTimersByTimeAsync(10);
-    expect(h3d.createCalls).toHaveLength(1);
-    expect(h3d.statusEl.dataset.stage).toBe("creating");
-    expect(h3d.statusTextEl.textContent).toContain("正在保存项目");
-
-    // Settle create -> handoff + exactly 1 first-turn composer submit
-    createGate3d.resolve({
-      ...makePilotSnapshot({
-        projectId: "proj-3d",
-        projectSessionId: "sess-3d",
-        name: "极光机甲竞速",
-        workspaceDir: "/tmp/pressmake-managed/game-11111111-1111-4111-8111-111111111111",
+    createGateF1.resolve(
+      makePilotSnapshot({
+        projectId: "proj-f1",
+        projectSessionId: "sess-f1",
+        name: "写实 F1 赛车游戏",
+        workspaceDir: `/tmp/pressmake-managed/f1-${f1CreationId}`,
         engineId: "three-3d",
         skeletonId: "blank",
         previewRev: null,
-        creatorRequest: "做一个在极光雪山夜路上的 3D 机甲竞速游戏",
+        creatorRequest: "帮我做个写实f1赛车游戏",
       }),
-      project: {
-        projectId: "proj-3d",
-        name: "极光机甲竞速",
-        engineId: "three-3d",
-        skeletonId: "blank",
-        preparedOriginal: true,
-        createdAt: "2026-12-09T00:00:00.000Z",
-      },
-      constraints: {
-        creatorRequest: "做一个在极光雪山夜路上的 3D 机甲竞速游戏",
-        firstPlayablePrompt: "Expanded 3D mech brief",
-      },
-    } as unknown as StudioProjectSnapshot);
-    await vi.advanceTimersByTimeAsync(10);
-    expect(h3d.enhanceCalls).toHaveLength(1);
-    expect(h3d.createCalls).toHaveLength(1);
-    expect(h3d.createCalls[0]!.engineId).toBe("three-3d");
-    expect(h3d.composerSubmitSpy).toHaveBeenCalledTimes(1);
-    h3d.workspace.disposeWelcomeOriginal();
-
-    // 2. Non-streaming 2D original flow (>10s honest slow hint without fake %, then completes with phaser-2d)
-    const prepareGate2d = deferred<Record<string, unknown>>();
-    const h2d = makeR5AHarness({
-      aiReady: true,
-      enhanceImpl: () => prepareGate2d.promise,
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    expect(hF1.enhanceCalls).toHaveLength(0);
+    expect(hF1.createCalls).toHaveLength(1);
+    expect(hF1.composerSubmitSpy).toHaveBeenCalledTimes(1);
+    expect((hF1.composerSubmitSpy.mock.calls[0] as unknown[] | undefined)?.[2]).toMatchObject({
+      mode: "instant",
+      rawPrompt: "帮我做个写实f1赛车游戏",
+      decoratedPrompt: "帮我做个写实f1赛车游戏",
+      creationId: f1CreationId,
     });
+    expect(hF1.dom.welcomeOverlay.classList.contains("hidden")).toBe(true);
+    hF1.workspace.disposeWelcomeOriginal();
+
+    // 2. 2D instant original: 0 enhance / 1 create / 1 turn, phaser-2d
+    const h2d = makeR5AHarness({ aiReady: true });
     h2d.dom.inpWelcomeHeroIdea.value = "做一个 2D 像素风屋顶跳跃躲避激光的游戏";
     h2d.submitSync();
-    await vi.advanceTimersByTimeAsync(10);
-    expect(h2d.statusTextEl.textContent).toBe("正在准备方案");
-
-    // Advance 10 seconds with NO delta -> switches to honest slow hint
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(h2d.statusEl.dataset.slow).toBe("true");
-    expect(h2d.statusTextEl.textContent).toContain("模型响应较慢");
-    expect(h2d.statusTextEl.textContent).not.toContain("%");
-
-    prepareGate2d.resolve({
-      originalPrompt: "做一个 2D 像素风屋顶跳跃躲避激光的游戏",
-      enhancedPrompt: "Expanded 2D pixel rooftop brief",
-      preparationId: "22222222-2222-4222-8222-222222222222",
-      engineId: "phaser-2d",
-      direction: { title: "像素屋顶跑酷" },
-    });
     await vi.advanceTimersByTimeAsync(20);
-    expect(h2d.enhanceCalls).toHaveLength(1);
+    expect(h2d.enhanceCalls).toHaveLength(0);
     expect(h2d.createCalls).toHaveLength(1);
     expect(h2d.createCalls[0]!.engineId).toBe("phaser-2d");
+    expect(h2d.createCalls[0]!.skeletonId).toBe("blank");
     expect(h2d.composerSubmitSpy).toHaveBeenCalledTimes(1);
     h2d.workspace.disposeWelcomeOriginal();
+
+    // 3. Legacy v1 prepared recovery fixture still supports requestId delta + >10s honest slow hint
+    const legacyStorage = createMemoryStorage();
+    const now = Date.now();
+    const oldPrepId = "11111111-1111-4111-8111-111111111111";
+    writeWelcomeOriginalDraft(
+      {
+        schemaVersion: 1,
+        rawPrompt: "做一个 2D 像素风屋顶跳跃躲避激光的游戏",
+        decoratedPrompt: "做一个 2D 像素风屋顶跳跃躲避激光的游戏",
+        style: null,
+        stage: "prepared",
+        createdAtMs: now - 60_000,
+        updatedAtMs: now - 5_000,
+        expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+        preparationId: oldPrepId,
+        preparationExpiresAtMs: 0,
+        engineId: "phaser-2d",
+        projectName: "像素屋顶跑酷",
+      },
+      legacyStorage,
+    );
+    const legacyPrepGate = deferred<Record<string, unknown>>();
+    const hLegacy = makeR5AHarness({
+      aiReady: true,
+      storage: legacyStorage,
+      enhanceImpl: () => legacyPrepGate.promise,
+    });
+    hLegacy.clickRecoveryAction("reprepare");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(hLegacy.enhanceCalls).toHaveLength(1);
+    const reqId = String(hLegacy.enhanceCalls[0]!.requestId);
+    expect(hLegacy.statusEl.dataset.stage).toBe("preparing");
+    expect(hLegacy.statusTextEl.textContent).toBe("正在准备方案");
+    expect(hLegacy.workspace.handleWelcomeOriginalEnhanceDelta("other-id", "hello", 5)).toBe(false);
+    expect(hLegacy.workspace.handleWelcomeOriginalEnhanceDelta(reqId, "  \n ", 5)).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(hLegacy.statusEl.dataset.slow).toBe("true");
+    expect(hLegacy.statusTextEl.textContent).toContain("模型响应较慢");
+    expect(hLegacy.statusTextEl.textContent).not.toContain("%");
+    expect(hLegacy.workspace.handleWelcomeOriginalEnhanceDelta(reqId, '{"expandedPrompt":', 18)).toBe(true);
+    expect(hLegacy.statusTextEl.textContent).toBe("正在准备方案 · 模型已开始返回");
+    hLegacy.cancelBtn.dispatchEvent({ type: "click" });
+    expect(hLegacy.cancelEnhanceCalls).toEqual([{ requestId: reqId }]);
+    hLegacy.workspace.disposeWelcomeOriginal();
   });
 
-  it("enforces true cancel before first delta / before settle, discards late results, deduplicates double-click & IME, and fences project switch / style / AI config changes (0 creates, 0 turns)", async () => {
-    // 1. Independent Cancel button BEFORE first delta -> immediate editable UI independent of slow provider settle; late resolve strictly discarded
-    const slowPrepare = deferred<Record<string, unknown>>();
+  it("does not block Home create on pending AI settings write, deduplicates double-click & IME, and revokes takeover on Home cancel while saving v2 recovery", async () => {
+    // 1. Rapid double-submit & IME composing deduplication -> strictly 1 create, 0 enhance!
+    const createGate1 = deferred<StudioProjectSnapshot>();
     const h1 = makeR5AHarness({
       aiReady: true,
-      enhanceImpl: () => slowPrepare.promise,
+      createImpl: () => createGate1.promise,
     });
     h1.dom.inpWelcomeHeroIdea.value = "做一个海底潜艇探险游戏";
+    h1.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionstart" });
     h1.submitSync();
-    // Rapid double-submit MUST deduplicate (never cancel, never issue 2 prepare-original calls!)
-    h1.submitSync();
-    await vi.waitFor(() => expect(h1.enhanceCalls).toHaveLength(1));
-    const reqId1 = String(h1.enhanceCalls[0]!.requestId);
-
-    // Click independent Cancel button BEFORE any delta or settle
-    h1.cancelBtn.dispatchEvent({ type: "click" });
-    expect(h1.dom.btnWelcomeHeroCreate.disabled).toBe(false);
-    expect(h1.dom.inpWelcomeHeroIdea.getAttribute("aria-busy")).toBe("false");
-    expect(h1.cancelEnhanceCalls).toEqual([{ requestId: reqId1 }]);
-
-    // Slow provider resolves late -> strictly discarded (0 creates, 0 turns!)
-    slowPrepare.resolve({
-      originalPrompt: "做一个海底潜艇探险游戏",
-      enhancedPrompt: "Late result",
-      preparationId: "33333333-3333-4333-8333-333333333333",
-      engineId: "three-3d",
-      direction: { title: "Late Sub" },
-    });
-    await new Promise<void>((r) => setTimeout(r, 20));
     expect(h1.createCalls).toHaveLength(0);
-    expect(h1.composerSubmitSpy).toHaveBeenCalledTimes(0);
+    h1.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionend" });
+    h1.submitSync();
+    h1.submitSync();
+    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(1));
+    expect(h1.enhanceCalls).toHaveLength(0);
 
-    // 2. Cancel AFTER first delta, BEFORE settle -> 0 creates, 0 turns
-    const slowAfterDelta = deferred<Record<string, unknown>>();
-    const h2 = makeR5AHarness({
-      aiReady: true,
-      enhanceImpl: () => slowAfterDelta.promise,
-    });
-    h2.dom.inpWelcomeHeroIdea.value = "做一个霓虹太空弹珠游戏";
-    h2.submitSync();
-    await vi.waitFor(() => expect(h2.enhanceCalls).toHaveLength(1));
-    const reqId2 = String(h2.enhanceCalls[0]!.requestId);
-    h2.workspace.handleWelcomeOriginalEnhanceDelta(reqId2, "partial", 7);
-    expect(h2.statusTextEl.textContent).toContain("模型已开始返回");
-
-    h2.cancelBtn.dispatchEvent({ type: "click" });
-    expect(h2.dom.btnWelcomeHeroCreate.disabled).toBe(false);
-    slowAfterDelta.resolve({
-      originalPrompt: "做一个霓虹太空弹珠游戏",
-      enhancedPrompt: "Late after delta",
-      preparationId: "44444444-4444-4444-8444-444444444444",
-      engineId: "phaser-2d",
-      direction: { title: "Late Pinball" },
-    });
-    await new Promise<void>((r) => setTimeout(r, 20));
-    expect(h2.createCalls).toHaveLength(0);
-    expect(h2.composerSubmitSpy).toHaveBeenCalledTimes(0);
-
-    // 3. Pending ai-settings-sync write barrier + AI config change invalidation
+    // 2. Pending ai-settings-sync write does NOT block Home createManagedProject or entering workspace,
+    //    and first turn waits for AI settings to settle AFTER entering workspace!
     const settingsWriteGate = deferred<void>();
-    const aiChangePrepare = deferred<Record<string, unknown>>();
-    const h3 = makeR5AHarness({
-      aiReady: true,
-      enhanceImpl: () => aiChangePrepare.promise,
+    const hSettings = makeR5AHarness({ aiReady: true });
+    void enqueueAiSettingsWrite(hSettings.state.settings, async () => {
+      await settingsWriteGate.promise;
+      hSettings.state.settings.aiSettings = { ...hSettings.state.settings.aiSettings };
     });
-    void enqueueAiSettingsWrite(h3.state.settings, () => settingsWriteGate.promise);
-    h3.dom.inpWelcomeHeroIdea.value = "做一个折纸风滑翔冒险";
-    h3.submitSync();
-    await new Promise<void>((r) => setTimeout(r, 15));
-    // Must wait for pending AI settings write BEFORE firing enhancePrompt!
-    expect(h3.enhanceCalls).toHaveLength(0);
-    h3.state.settings.aiSettings = {
-      ...h3.state.settings.aiSettings,
-      byok: { ...h3.state.settings.aiSettings.byok, modelId: "saved-before-prepare" },
-    };
-    window.dispatchEvent({ type: AI_SETTINGS_UPDATED_EVENT } as Event);
+    hSettings.dom.inpWelcomeHeroIdea.value = "做一个折纸风滑翔冒险";
+    hSettings.submitSync();
+    await vi.waitFor(() => expect(hSettings.createCalls).toHaveLength(1));
+    // Workspace is ALREADY entered before AI settings write finishes!
+    expect(hSettings.dom.welcomeOverlay.classList.contains("hidden")).toBe(true);
+    expect(hSettings.state.project.snapshot?.project.name).toBe("折纸风滑翔冒险");
+    expect(hSettings.composerSubmitSpy).toHaveBeenCalledTimes(0);
     settingsWriteGate.resolve();
-    await vi.waitFor(() => expect(h3.enhanceCalls).toHaveLength(1));
+    await vi.waitFor(() => expect(hSettings.composerSubmitSpy).toHaveBeenCalledTimes(1));
+    expect(hSettings.enhanceCalls).toHaveLength(0);
 
-    // Change AI model and emit AI_SETTINGS_UPDATED_EVENT -> immediately cancels & invalidates epoch!
-    h3.state.settings.aiSettings = {
-      ...h3.state.settings.aiSettings,
-      byok: { ...h3.state.settings.aiSettings.byok, modelId: "different-model-v2" },
-    };
-    window.dispatchEvent({ type: AI_SETTINGS_UPDATED_EVENT } as Event);
-    expect(h3.dom.btnWelcomeHeroCreate.disabled).toBe(false);
-    aiChangePrepare.resolve({
-      originalPrompt: "做一个折纸风滑翔冒险",
-      enhancedPrompt: "Stale model result",
-      preparationId: "55555555-5555-4555-8555-555555555555",
-      engineId: "three-3d",
-      direction: { title: "Stale Origami" },
+    const changedSettings = makeR5AHarness({ aiReady: true });
+    const changedGate = deferred<void>();
+    void enqueueAiSettingsWrite(changedSettings.state.settings, async () => {
+      await changedGate.promise;
+      const settings = changedSettings.state.settings.aiSettings;
+      changedSettings.state.settings.aiSettings = {
+        ...settings,
+        byok: { ...settings.byok, modelId: "different-model" },
+      };
     });
-    await new Promise<void>((r) => setTimeout(r, 20));
-    expect(h3.createCalls).toHaveLength(0);
-    expect(h3.composerSubmitSpy).toHaveBeenCalledTimes(0);
+    changedSettings.dom.inpWelcomeHeroIdea.value = "做一个休闲网球游戏";
+    changedSettings.submitSync();
+    await vi.waitFor(() => expect(changedSettings.state.project.snapshot?.project.name).toBe("休闲网球游戏"));
+    changedGate.resolve();
+    await vi.waitFor(() => expect(changedSettings.state.turn.isBootstrapping).toBe(false));
+    expect(changedSettings.composerSubmitSpy).not.toHaveBeenCalled();
+    expect(changedSettings.dom.composerInput.value).toBe("做一个休闲网球游戏");
 
-    // 4. Style switch & Project switch & IME composing invalidation
-    const styleGate = deferred<Record<string, unknown>>();
-    const h4 = makeR5AHarness({
-      aiReady: true,
-      initialStyle: "sunlit-craft-ceramic",
-      enhanceImpl: () => styleGate.promise,
-    });
-    // IME composing blocks submit
-    h4.dom.inpWelcomeHeroIdea.value = "做一个云端漂流岛游戏";
-    h4.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionstart" });
-    h4.submitSync();
-    expect(h4.enhanceCalls).toHaveLength(0);
-    h4.dom.inpWelcomeHeroIdea.dispatchEvent({ type: "compositionend" });
-    h4.submitSync();
-    await vi.waitFor(() => expect(h4.enhanceCalls).toHaveLength(1));
-    h4.setWelcomeStyle("atmospheric-twilight-noir");
-    styleGate.resolve({
-      originalPrompt: "做一个云端漂流岛游戏",
-      enhancedPrompt: "Stale style",
-      preparationId: "66666666-6666-4666-8666-666666666666",
-      engineId: "three-3d",
-    });
-    await new Promise<void>((r) => setTimeout(r, 20));
-    expect(h4.createCalls).toHaveLength(0);
+    const failedSettings = makeR5AHarness({ aiReady: true });
+    const failedGate = deferred<void>();
+    void enqueueAiSettingsWrite(failedSettings.state.settings, async () => {
+      await failedGate.promise;
+      throw new Error("settings write failed");
+    }).catch(() => {});
+    failedSettings.dom.inpWelcomeHeroIdea.value = "做一个水彩画解谜游戏";
+    failedSettings.submitSync();
+    await vi.waitFor(() => expect(failedSettings.state.project.snapshot?.project.name).toBe("水彩画解谜游戏"));
+    failedGate.resolve();
+    await vi.waitFor(() => expect(failedSettings.state.turn.isBootstrapping).toBe(false));
+    expect(failedSettings.composerSubmitSpy).not.toHaveBeenCalled();
+    expect(failedSettings.dom.composerInput.value).toBe("做一个水彩画解谜游戏");
 
-    // Project switch invalidation
-    const existingOther = makePilotSnapshot({
-      projectId: "other-proj",
-      projectSessionId: "other-sess",
-      name: "Other",
-      workspaceDir: "/tmp/other-proj",
-      skeletonId: "sunlit-cove",
-      previewRev: 1,
-    });
-    const switchGate = deferred<Record<string, unknown>>();
-    const h5 = makeR5AHarness({
-      aiReady: true,
-      enhanceImpl: () => switchGate.promise,
-    });
-    h5.registerProject(existingOther);
-    h5.dom.inpWelcomeHeroIdea.value = "做一个微缩火车调度游戏";
-    h5.submitSync();
-    await vi.waitFor(() => expect(h5.enhanceCalls).toHaveLength(1));
-    await h5.workspace.openProjectByPath("/tmp/other-proj");
-    switchGate.resolve({
-      originalPrompt: "做一个微缩火车调度游戏",
-      enhancedPrompt: "Stale after project switch",
-      preparationId: "77777777-7777-4777-8777-777777777777",
-      engineId: "three-3d",
-    });
-    await new Promise<void>((r) => setTimeout(r, 20));
-    expect(h5.createCalls).toHaveLength(0);
-    expect(h5.composerSubmitSpy).toHaveBeenCalledTimes(0);
-
-    // 5. Cancel DURING atomic project save ("正在保存项目") revokes auto-switch & first-turn auto-submit while keeping completed disk project openable!
+    // 3. Cancel DURING local instant project creation revokes auto-switch & 0 turns, restores previous selection, and preserves v2 recovery!
     const saveGate = deferred<StudioProjectSnapshot>();
     const saveStorage = createMemoryStorage();
     const hSave = makeR5AHarness({
       aiReady: true,
       storage: saveStorage,
-      enhanceImpl: async () => ({
-        originalPrompt: "做一个古堡炼金合成游戏",
-        enhancedPrompt: "Expanded alchemy brief",
-        preparationId: "77777777-8888-4777-8777-777777777777",
-        engineId: "phaser-2d",
-        direction: { title: "古堡炼金工坊" },
-      }),
       createImpl: () => saveGate.promise,
     });
     hSave.dom.inpWelcomeHeroIdea.value = "做一个古堡炼金合成游戏";
     hSave.submitSync();
     await vi.waitFor(() => expect(hSave.createCalls).toHaveLength(1));
+    const creationId = (hSave.createCalls[0]!.instantOriginal as { creationId: string }).creationId;
     expect(hSave.statusEl.dataset.stage).toBe("creating");
-    expect(hSave.statusEl.dataset.saving).toBe("true");
-    expect(hSave.statusTextEl.textContent).toContain("正在保存项目");
 
-    // Cancel mid-save: UI unlocks immediately; when disk save completes, no auto-switch and 0 first turns, yet disk project is preserved in recovery!
     hSave.cancelBtn.dispatchEvent({ type: "click" });
     expect(hSave.dom.btnWelcomeHeroCreate.disabled).toBe(false);
     expect(hSave.statusTextEl.textContent).toContain("已停止自动切换");
-    saveGate.resolve({
-      ...makePilotSnapshot({
+    saveGate.resolve(
+      makePilotSnapshot({
         projectId: "proj-alchemy",
         projectSessionId: "sess-alchemy",
-        name: "古堡炼金工坊",
-        workspaceDir: "/tmp/pressmake-managed/alchemy-77777777-8888-4777-8777-777777777777",
+        name: "古堡炼金合成游戏",
+        workspaceDir: `/tmp/pressmake-managed/alchemy-${creationId}`,
         engineId: "phaser-2d",
         skeletonId: "blank",
         previewRev: null,
         creatorRequest: "做一个古堡炼金合成游戏",
       }),
-      project: {
-        projectId: "proj-alchemy",
-        name: "古堡炼金工坊",
-        engineId: "phaser-2d",
-        skeletonId: "blank",
-        preparedOriginal: true,
-        createdAt: "2026-12-09T00:00:00.000Z",
-      },
-    } as unknown as StudioProjectSnapshot);
+    );
     await new Promise<void>((r) => setTimeout(r, 25));
     expect(hSave.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(hSave.state.project.snapshot).toBeNull();
     expect(hSave.desktop.closeProject).toHaveBeenCalledTimes(1);
-    const savedAfterCancel = readWelcomeOriginalDraft(saveStorage);
-    expect(savedAfterCancel?.stage).toBe("created");
-    expect(savedAfterCancel?.workspaceDir).toBe("/tmp/pressmake-managed/alchemy-77777777-8888-4777-8777-777777777777");
+    const savedV2 = readInstantOriginalDrafts(saveStorage);
+    expect(savedV2).toHaveLength(1);
+    expect(savedV2[0]!.creationId).toBe(creationId);
+    expect(savedV2[0]!.state).toBe("saved_pending");
+    expect(savedV2[0]!.workspaceDir).toBe(`/tmp/pressmake-managed/alchemy-${creationId}`);
     expect(hSave.recoveryEl.dataset.recoveryStage).toBe("v0");
   });
 
-  it("supports disk-verified stage recovery: reuses 15m prepared plan on same Host/AI, pauses on half-finished dir, handles v0/v1 restart recovery with zero automatic outbound requests, and expires >24h drafts", async () => {
+  it("retains in-memory recovery after a failed write and keeps healthy drafts at the storage limit", () => {
+    const storage = createMemoryStorage();
+    const now = Date.now();
+    const record: InstantOriginalDraftRecord = {
+      schemaVersion: 2,
+      creationId: "00000000-0000-4000-8000-000000000000",
+      rawPrompt: "A coastal climbing game",
+      decoratedPrompt: "A coastal climbing game",
+      style: null,
+      initialName: "Coastal Climbing",
+      engineId: "three-3d",
+      createdAtMs: now,
+      updatedAtMs: now,
+      expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+      state: "saved_pending",
+      attachmentState: "none",
+    };
+    upsertInstantOriginalDraft(record, storage, now);
+    const unavailable = vi.spyOn(storage, "setItem").mockImplementationOnce(() => { throw new Error("quota"); });
+    const recovered = { ...record, projectId: "saved-after-storage-failure" };
+    expect(upsertInstantOriginalDraft(recovered, storage, now).savedToStorage).toBe(false);
+    expect(readInstantOriginalDrafts(storage, now)).toEqual([recovered]);
+    unavailable.mockRestore();
+
+    for (let n = 1; n < MAX_INSTANT_ORIGINAL_DRAFTS; n += 1) {
+      const creationId = `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      expect(upsertInstantOriginalDraft({ ...record, creationId }, storage, now).savedToStorage).toBe(true);
+    }
+    expect(upsertInstantOriginalDraft({
+      ...record, creationId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    }, storage, now).savedToStorage).toBe(false);
+    const drafts = readInstantOriginalDrafts(storage, now);
+    expect(drafts).toHaveLength(MAX_INSTANT_ORIGINAL_DRAFTS);
+    expect(drafts).toContainEqual(recovered);
+  });
+
+  it("supports legacy v1 disk-verified stage recovery: reuses 15m prepared plan on same Host/AI, pauses on half-finished dir, handles v0/v1 restart recovery with zero automatic outbound requests, and expires >24h drafts", async () => {
     const sharedStorage = createMemoryStorage();
     const prepId = "88888888-8888-4888-8888-888888888888";
+    const dummyState0 = createWorkbenchState();
+    const now0 = Date.now();
+    // Seed a legacy v1 prepared draft in `creating` state (simulating lost create reply on legacy flow)
+    writeWelcomeOriginalDraft(
+      {
+        schemaVersion: 1,
+        rawPrompt: "做一个星港货运无人机解谜游戏",
+        decoratedPrompt: "做一个星港货运无人机解谜游戏",
+        style: null,
+        stage: "creating",
+        createdAtMs: now0 - 20_000,
+        updatedAtMs: now0 - 5_000,
+        expiresAtMs: now0 + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+        aiFingerprint: computeAiConnectionFingerprint(dummyState0.settings.aiSettings, true),
+        hostSignature: "host-a",
+        preparationId: prepId,
+        preparedAtMs: now0 - 20_000,
+        preparationExpiresAtMs: now0 + 10 * 60_000,
+        engineId: "three-3d",
+        projectName: "星港货运无人机",
+        expectedWorkspaceDir: `/tmp/pressmake-managed/sunlit-cove-${prepId}`,
+      },
+      sharedStorage,
+    );
     let createAttempt = 0;
 
-    // 1. First attempt: prepare succeeds, create response is LOST (simulated interrupted create)
     const h1 = makeR5AHarness({
       aiReady: true,
       storage: sharedStorage,
       hostInstanceId: "host-a",
-      enhanceImpl: async () => ({
-        originalPrompt: "做一个星港货运无人机解谜游戏",
-        enhancedPrompt: "Expanded drone puzzle",
-        preparationId: prepId,
-        engineId: "three-3d",
-        direction: { title: "星港货运无人机" },
-      }),
       createImpl: async (req) => {
         createAttempt += 1;
         if (createAttempt === 1) {
-          throw new Error("IPC connection interrupted while saving");
-        }
-        if (createAttempt === 2) {
           const incompleteErr = new Error("检测到目标目录存在未完成的项目残留（半成品），已保留现场并暂停建项。");
           (incompleteErr as { code?: string }).code = "PREPARED_PROJECT_INCOMPLETE";
           throw incompleteErr;
@@ -2175,32 +2128,25 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
       },
     });
 
-    h1.dom.inpWelcomeHeroIdea.value = "做一个星港货运无人机解谜游戏";
-    h1.submitSync();
-    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(1));
-    expect(h1.enhanceCalls).toHaveLength(1);
-    const savedAfterLostCreate = readWelcomeOriginalDraft(sharedStorage);
-    expect(savedAfterLostCreate?.stage).toBe("creating");
-    expect(savedAfterLostCreate?.preparationId).toBe(prepId);
     expect(h1.recoveryEl.classList.contains("hidden")).toBe(false);
     expect(h1.recoveryEl.dataset.recoveryStage).toBe("creating");
 
-    // 2. Click "检查并继续" -> reuses EXACT preparationId (0 extra enhancePrompt calls!) -> hits half-finished dir -> stays in explicit disk_recovery state!
+    // 1. Click "检查并继续" -> reuses EXACT preparationId (0 extra enhancePrompt calls!) -> hits half-finished dir -> stays in explicit disk_recovery state!
     h1.clickRecoveryAction("verify_create");
-    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(2));
-    expect(h1.enhanceCalls).toHaveLength(1);
-    expect(h1.createCalls[1]!.preparationId).toBe(prepId);
+    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(1));
+    expect(h1.enhanceCalls).toHaveLength(0);
+    expect(h1.createCalls[0]!.preparationId).toBe(prepId);
     expect(readWelcomeOriginalDraft(sharedStorage)?.stage).toBe("disk_recovery");
     expect(h1.recoveryEl.dataset.recoveryStage).toBe("disk_recovery");
 
-    // 3. After user resolves dir, click "重新核验" -> opens existing complete project cleanly (still 1 enhancePrompt, deterministic preparationId!)
+    // 2. After user resolves dir, click "重新核验" -> opens existing complete project cleanly (0 enhancePrompt, deterministic preparationId!)
     h1.clickRecoveryAction("verify_create");
-    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(3));
-    expect(h1.enhanceCalls).toHaveLength(1);
-    expect(h1.createCalls[2]!.preparationId).toBe(prepId);
+    await vi.waitFor(() => expect(h1.createCalls).toHaveLength(2));
+    expect(h1.enhanceCalls).toHaveLength(0);
+    expect(h1.createCalls[1]!.preparationId).toBe(prepId);
     expect(h1.composerSubmitSpy).toHaveBeenCalledTimes(1);
 
-    // 4. v0 Restart Recovery: ZERO automatic outbound calls on boot; clicking "打开并继续" checks interruptedTurn & uses sealed firstPlayablePrompt
+    // 3. v0 Restart Recovery: ZERO automatic outbound calls on boot; clicking "打开并继续" checks interruptedTurn & uses sealed firstPlayablePrompt
     const v0WorkspaceDir = `/tmp/pressmake-managed/sunlit-cove-${prepId}`;
     const v0Snap = {
       ...makePilotSnapshot({
@@ -2261,7 +2207,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
       originalRecovery: { creationId: prepId, verifyOnly: true, projectId: "proj-drone" },
     }]);
 
-    // 5. v1 Restart Recovery: project now has sealed previewRev: 1 -> ZERO auto outbound on boot, clicking "打开试玩" mounts v1 directly with 0 AI calls!
+    // 4. v1 Restart Recovery: project now has sealed previewRev: 1 -> ZERO auto outbound on boot, clicking "打开试玩" mounts v1 directly with 0 AI calls!
     const v1Storage = createMemoryStorage();
     const now = Date.now();
     const v1Draft: WelcomeOriginalDraftRecord = {
@@ -2318,7 +2264,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(hRestartV1.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(readWelcomeOriginalDraft(v1Storage)).toBeNull();
 
-    // 6. Expired (>24h) local draft is automatically discarded on read
+    // 5. Expired (>24h) local draft is automatically discarded on read
     const expiredStorage = createMemoryStorage();
     expiredStorage.setItem(
       WELCOME_ORIGINAL_DRAFT_STORAGE_KEY,
@@ -2330,7 +2276,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(readWelcomeOriginalDraft(expiredStorage)).toBeNull();
     expect(expiredStorage.getItem(WELCOME_ORIGINAL_DRAFT_STORAGE_KEY)).toBeNull();
 
-    // 7. Cache expired / evicted on Host change prompts explicit re-prepare without auto AI call
+    // 6. Cache expired / evicted on Host change prompts explicit re-prepare without auto AI call
     const expiredPlanStorage = createMemoryStorage();
     const dummyState = createWorkbenchState();
     writeWelcomeOriginalDraft(
@@ -2458,13 +2404,311 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     const h = makeR5AHarness({ unmountImpl: () => unmount.promise });
     h.dom.inpWelcomeHeroIdea.value = "做一个星港货运无人机解谜游戏";
     h.submitSync();
-    await vi.waitFor(() => expect(h.state.project.snapshot?.project.preparedOriginal).toBe(true));
+    await vi.waitFor(() => expect(h.state.project.snapshot?.project.skeletonId).toBe("blank"));
     h.workspace.closeWelcome();
     unmount.resolve();
     await unmount.promise;
+    await new Promise<void>((r) => setTimeout(r, 15));
     expect(h.createCalls).toHaveLength(1);
     expect(h.composerSubmitSpy).toHaveBeenCalledTimes(0);
-    expect(readWelcomeOriginalDraft(h.storage)?.stage).toBe("handed_off");
+    expect(readInstantOriginalDrafts(h.storage)[0]?.state).toBe("saved_pending");
+  });
+
+  it("supports Item 95 v2 instant UUID recovery (lost reply, incomplete dir, absent retry, multi-project isolation, dual interrupted-turn matching) and keyless 0-outbound workspace draft", async () => {
+    const sharedStorage = createMemoryStorage();
+    let createAttempt = 0;
+
+    // 1. Lost create reply -> preserves v2 creating draft with same creationId; verify_create checks disk first
+    const hLost = makeR5AHarness({
+      aiReady: true,
+      storage: sharedStorage,
+      createImpl: async (req) => {
+        createAttempt += 1;
+        const instant = req.instantOriginal as { creationId: string; verifyOnly?: boolean };
+        if (createAttempt === 1) {
+          throw new Error("IPC connection interrupted");
+        }
+        if (createAttempt === 2) {
+          throw Object.assign(new Error("目标目录半成品 [INSTANT_PROJECT_INCOMPLETE]"), {
+            code: "INSTANT_PROJECT_INCOMPLETE",
+          });
+        }
+        if (createAttempt === 3 && instant.verifyOnly) {
+          throw Object.assign(new Error("目标目录尚未创建 [INSTANT_PROJECT_ABSENT]"), {
+            code: "INSTANT_PROJECT_ABSENT",
+          });
+        }
+        return makePilotSnapshot({
+          projectId: "proj-instant-rec",
+          projectSessionId: "sess-instant-rec",
+          name: String(req.name),
+          workspaceDir: `/tmp/pressmake-managed/rec-${instant.creationId}`,
+          engineId: "three-3d",
+          skeletonId: "blank",
+          previewRev: null,
+          creatorRequest: String(req.initialPrompt),
+        });
+      },
+    });
+    hLost.dom.inpWelcomeHeroIdea.value = "帮我做个写实f1赛车游戏";
+    hLost.submitSync();
+    await vi.waitFor(() => expect(hLost.createCalls).toHaveLength(1));
+    const uuid1 = (hLost.createCalls[0]!.instantOriginal as { creationId: string }).creationId;
+    expect(readInstantOriginalDrafts(sharedStorage)).toHaveLength(1);
+    expect(hLost.recoveryEl.dataset.recoveryStage).toBe("creating");
+
+    // Verify -> hits half-written dir -> disk_recovery (0 extra enhance)
+    hLost.clickRecoveryAction("verify_create");
+    await vi.waitFor(() => expect(hLost.recoveryEl.dataset.recoveryStage).toBe("disk_recovery"));
+    expect(hLost.createCalls).toHaveLength(2);
+    expect(hLost.createCalls[1]!.instantOriginal).toMatchObject({ creationId: uuid1, verifyOnly: true });
+
+    // Re-verify -> absent -> explicit user retry creates under SAME UUID!
+    hLost.clickRecoveryAction("verify_create");
+    await vi.waitFor(() => expect(hLost.createCalls).toHaveLength(4));
+    expect(hLost.createCalls[2]!.instantOriginal).toMatchObject({ creationId: uuid1, verifyOnly: true });
+    expect(hLost.createCalls[3]!.instantOriginal).toMatchObject({ creationId: uuid1 });
+    expect((hLost.createCalls[3]!.instantOriginal as { verifyOnly?: boolean }).verifyOnly).toBeUndefined();
+    expect(hLost.enhanceCalls).toHaveLength(0);
+    // Recovery open does NOT auto-dispatch AI turn!
+    expect(hLost.composerSubmitSpy).toHaveBeenCalledTimes(0);
+
+    // 2. Multi-project isolation: submitting a second project NEVER wipes an existing healthy v2 draft
+    const now = Date.now();
+    const secondId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    upsertInstantOriginalDraft(
+      {
+        schemaVersion: 2,
+        creationId: secondId,
+        rawPrompt: "做一个 2D 地牢卡牌游戏",
+        decoratedPrompt: "做一个 2D 地牢卡牌游戏",
+        style: null,
+        initialName: "2D 地牢卡牌游戏",
+        engineId: "phaser-2d",
+        createdAtMs: now,
+        updatedAtMs: now + 10,
+        expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
+        state: "saved_pending",
+        projectId: "proj-card",
+        workspaceDir: `/tmp/pressmake-managed/card-${secondId}`,
+        attachmentState: "ready",
+        attachmentDraftKey: "att-key-card",
+        attachmentCount: 2,
+        attemptId: "att-123",
+      },
+      sharedStorage,
+      now,
+    );
+    expect(readInstantOriginalDrafts(sharedStorage, now)).toHaveLength(2);
+    expect(sharedStorage.getItem(INSTANT_ORIGINAL_DRAFTS_STORAGE_KEY)).toContain(uuid1);
+    expect(sharedStorage.getItem(INSTANT_ORIGINAL_DRAFTS_STORAGE_KEY)).toContain(secondId);
+
+    // 3. Interrupted turn attachment resolution distinguishes exact match vs missing/ambiguous vs no_attachments
+    expect(
+      resolveInterruptedTurnOriginalAttachments(
+        {
+          projectId: "proj-card",
+          previewRev: null,
+          interruptedAttemptId: "att-123",
+          interruptedBaseRevision: 0,
+          interruptedPrompt: "做一个 2D 地牢卡牌游戏",
+        },
+        sharedStorage,
+        now,
+      ),
+    ).toMatchObject({ status: "matched", attachmentDraftKey: "att-key-card", attachmentCount: 2, source: "v2" });
+
+    expect(
+      resolveInterruptedTurnOriginalAttachments(
+        {
+          projectId: "proj-card",
+          previewRev: null,
+          interruptedAttemptId: "different-attempt",
+          interruptedBaseRevision: 0,
+          interruptedPrompt: "做一个 2D 地牢卡牌游戏",
+        },
+        sharedStorage,
+        now,
+      ),
+    ).toMatchObject({ status: "missing_or_ambiguous", reason: "ambiguous_attempt", expectedCount: 2 });
+
+    // 4. Keyless ordinary original enters workspace immediately with 0 outbound calls and keeps prompt+style
+    const hKeyless = makeR5AHarness({ aiReady: false, initialStyle: "sunlit-craft-ceramic" });
+    hKeyless.dom.inpWelcomeHeroIdea.value = "帮我做个写实f1赛车游戏";
+    hKeyless.submitSync();
+    await vi.waitFor(() => expect(hKeyless.createCalls).toHaveLength(1));
+    expect(hKeyless.enhanceCalls).toHaveLength(0);
+    expect(hKeyless.composerSubmitSpy).toHaveBeenCalledTimes(0);
+    expect(hKeyless.createCalls[0]!.name).toBe("写实 F1 赛车游戏");
+    expect(hKeyless.dom.composerInput.value).toBe("帮我做个写实f1赛车游戏");
+    expect(hKeyless.setComposerPromptStyleSpy).toHaveBeenCalledWith("sunlit-craft-ceramic");
+    expect(hKeyless.dom.welcomeOverlay.classList.contains("hidden")).toBe(true);
+  });
+
+  it("supports titlebar & Hub active/inactive rename (including during an active turn) and suppresses stale pre-rename snapshot & list callbacks", async () => {
+    const storage = createMemoryStorage();
+    const activeSnap = makePilotSnapshot({
+      projectId: "proj-active",
+      projectSessionId: "sess-active",
+      name: "写实 F1 赛车游戏",
+      workspaceDir: "/tmp/pressmake-managed/f1-active",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      previewRev: null,
+      creatorRequest: "帮我做个写实f1赛车游戏",
+    });
+    const inactiveProj: ManagedProjectSummary = {
+      projectId: "proj-inactive",
+      name: "旧名字项目",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      workspaceDir: "/tmp/pressmake-managed/inactive-proj",
+      updatedAt: "2026-12-09T01:00:00.000Z",
+      previewRev: 1,
+      revisionCount: 1,
+      diskBytes: 1024,
+    };
+    const activeSummary: ManagedProjectSummary = {
+      projectId: "proj-active",
+      name: "写实 F1 赛车游戏",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      workspaceDir: "/tmp/pressmake-managed/f1-active",
+      updatedAt: "2026-12-09T02:00:00.000Z",
+      previewRev: null,
+      revisionCount: 0,
+      diskBytes: 512,
+    };
+
+    const h = makeR5AHarness({
+      aiReady: true,
+      storage,
+      initialProject: activeSnap,
+      managedProjects: [activeSummary, inactiveProj],
+    });
+    // Add titlebar rename nodes to the mock DOM & re-bind
+    const btnRenameTop = new FakeNode("button");
+    const tbRenameEditor = new FakeNode("div");
+    const inpRenameTop = new FakeNode("input");
+    const btnRenameSave = new FakeNode("button");
+    const btnRenameCancel = new FakeNode("button");
+    const tbRenameFeedback = new FakeNode("span");
+    Object.assign(h.dom, {
+      btnRenameProjectTop: btnRenameTop,
+      tbRenameEditor,
+      inpRenameProjectTop: inpRenameTop,
+      btnRenameProjectSave: btnRenameSave,
+      btnRenameProjectCancel: btnRenameCancel,
+      tbRenameFeedback,
+    });
+    h.workspace.bindEvents();
+    h.dom.welcomeOverlay.classList.add("hidden");
+
+    const staleListGate = deferred<ManagedProjectSummary[]>();
+    const staleSnapGate = deferred<StudioProjectSnapshot>();
+    const renameCalls: Array<Record<string, unknown>> = [];
+    let currentActiveName = activeSummary.name;
+    let currentInactiveName = inactiveProj.name;
+    let listCallIdx = 0;
+    h.desktop.listManagedProjects = vi.fn(async () => {
+      listCallIdx += 1;
+      if (listCallIdx === 1) return await staleListGate.promise;
+      return [
+        { ...activeSummary, name: currentActiveName, updatedAt: "2026-12-09T03:00:00.000Z" },
+        { ...inactiveProj, name: currentInactiveName, updatedAt: "2026-12-09T03:05:00.000Z" },
+      ];
+    });
+    h.desktop.getProjectState = vi.fn(async () => await staleSnapGate.promise);
+    h.desktop.renameProject = vi.fn(async (req: Record<string, unknown>) => {
+      renameCalls.push(req);
+      if ("workspaceDir" in req) {
+        currentInactiveName = String(req.name);
+        return {
+          projectId: String(req.projectId),
+          workspaceDir: String(req.workspaceDir),
+          name: String(req.name),
+          updatedAt: "2026-12-09T03:05:00.000Z",
+        };
+      }
+      currentActiveName = String(req.name);
+      return {
+        ...activeSnap,
+        project: { ...activeSnap.project, name: String(req.name) },
+        pointers: { ...activeSnap.pointers, updatedAt: "2026-12-09T03:00:00.000Z" },
+      };
+    });
+
+    // Simulate an active Agent turn AND a stale in-flight listManagedProjects + getProjectState started BEFORE rename!
+    h.state.turn.isMutatingTurn = true;
+    const staleListPromise = h.workspace.refreshManagedProjects({ mode: "rail" });
+    const staleSnapPromise = h.workspace.refreshSnapshot("sess-active");
+
+    // Open titlebar inline rename -> IME Enter is ignored -> normal Enter saves with expectedName!
+    btnRenameTop.dispatchEvent({ type: "click" });
+    expect((tbRenameEditor as unknown as { hidden?: boolean }).hidden).toBe(false);
+    inpRenameTop.value = "摩纳哥夜赛 🏎️ <img>";
+    inpRenameTop.dispatchEvent({ type: "compositionstart" });
+    inpRenameTop.dispatchEvent({ type: "keydown", key: "Enter", isComposing: true, keyCode: 229, preventDefault: () => {} });
+    expect(renameCalls).toHaveLength(0);
+    inpRenameTop.dispatchEvent({ type: "compositionend" });
+    inpRenameTop.dispatchEvent({ type: "keydown", key: "Enter", isComposing: false, preventDefault: () => {} });
+    await vi.waitFor(() => expect(renameCalls).toHaveLength(1));
+    expect(renameCalls[0]).toEqual({
+      projectId: "proj-active",
+      projectSessionId: "sess-active",
+      name: "摩纳哥夜赛 🏎️ <img>",
+      expectedName: "写实 F1 赛车游戏",
+    });
+    expect(h.state.project.snapshot?.project.name).toBe("摩纳哥夜赛 🏎️ <img>");
+    expect(h.state.turn.isMutatingTurn).toBe(true);
+    expect(readCachedRailProjects(storage)?.find((p) => p.projectId === "proj-active")?.name).toBe("摩纳哥夜赛 🏎️ <img>");
+
+    // Delayed pre-rename getProjectState (same CAS) & pre-rename listManagedProjects resolve late -> MUST NOT revert!
+    staleSnapGate.resolve(activeSnap);
+    staleListGate.resolve([activeSummary, inactiveProj]);
+    await Promise.all([staleSnapPromise, staleListPromise]);
+    expect(h.state.project.snapshot?.project.name).toBe("摩纳哥夜赛 🏎️ <img>");
+    expect(h.state.project.managedProjects.find((p) => p.projectId === "proj-active")?.name).toBe("摩纳哥夜赛 🏎️ <img>");
+
+    // Rename INACTIVE project in Hub -> uses workspaceDir branch, does NOT close/switch active project or stop active turn!
+    h.workspace.openProjectsHub();
+    const inactiveCard = h.dom.hubProjectGrid.children.find(
+      (c) => c.dataset.hubProjectDir === "/tmp/pressmake-managed/inactive-proj",
+    )!;
+    const findButtonByText = (node: FakeNode, text: string): FakeNode | null => {
+      if (node.tagName === "BUTTON" && node.textContent === text) return node;
+      for (const ch of node.children) {
+        const hit = findButtonByText(ch, text);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const findInput = (node: FakeNode): FakeNode | null => {
+      if (node.tagName === "INPUT") return node;
+      for (const ch of node.children) {
+        const hit = findInput(ch);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    findButtonByText(inactiveCard, "重命名")!.dispatchEvent({ type: "click" });
+    const updatedInactiveCard = h.dom.hubProjectGrid.children.find(
+      (c) => c.dataset.hubProjectDir === "/tmp/pressmake-managed/inactive-proj",
+    )!;
+    const hubInp = findInput(updatedInactiveCard)!;
+    hubInp.value = "未打开新名";
+    hubInp.dispatchEvent({ type: "keydown", key: "Enter", isComposing: false, preventDefault: () => {} });
+    await vi.waitFor(() => expect(renameCalls).toHaveLength(2));
+    expect(renameCalls[1]).toEqual({
+      projectId: "proj-inactive",
+      workspaceDir: "/tmp/pressmake-managed/inactive-proj",
+      name: "未打开新名",
+      expectedName: "旧名字项目",
+    });
+    expect(h.desktop.closeProject).not.toHaveBeenCalled();
+    expect(h.state.project.snapshot?.project.projectId).toBe("proj-active");
+    expect(h.state.turn.isMutatingTurn).toBe(true);
+    expect(h.state.project.managedProjects.find((p) => p.projectId === "proj-inactive")?.name).toBe("未打开新名");
   });
 
   it("preserves Welcome prompt draft and chosen art style in Composer when opening a named template or offline blank idea even if snapshot has previewRev", async () => {
@@ -2685,12 +2929,21 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
       expect(h.dom.composerInput.value).toBe(prompt);
     }
 
-    // Connected user with Harbor prompt + incompatible picker style falls through to enhancePrompt
+    // Connected user with Harbor prompt + incompatible picker style falls through to Item 95 instant blank original (0 enhancePrompt)
     const wrongStyle = createWelcomeHarness({ aiReady: true, initialStyle: "tactile-clockwork-diorama" });
     wrongStyle.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏";
     await wrongStyle.submitWelcome();
-    expect(wrongStyle.enhanceCalls).toHaveLength(1);
+    expect(wrongStyle.enhanceCalls).toHaveLength(0);
     expect(wrongStyle.createdRequests[0]!.skeletonId).toBe("blank");
+
+    // F1 prompt NEVER routes to Harbor or Clockwork Pilot
+    const f1 = createWelcomeHarness({ aiReady: true });
+    f1.dom.inpWelcomeHeroIdea.value = "帮我做个写实f1赛车游戏";
+    await f1.submitWelcome();
+    expect(f1.enhanceCalls).toHaveLength(0);
+    expect(f1.createdRequests[0]!.skeletonId).toBe("blank");
+    expect(f1.createdRequests[0]!.engineId).toBe("three-3d");
+    expect(f1.createdRequests[0]!.name).toBe("写实 F1 赛车游戏");
 
     // Explicit reedlight-post template remix keeps template path and skips fast planner
     const remix = createWelcomeHarness({ aiReady: false });

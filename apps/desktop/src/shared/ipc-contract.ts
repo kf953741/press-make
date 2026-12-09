@@ -57,6 +57,9 @@ import type {
 import type {
   CompactChatSessionResult,
   LanPreviewSessionInfo,
+  RenameInactiveProjectRequest,
+  RenameInactiveProjectResult,
+  RenameProjectRequest,
   SequencedStudioEvent,
   SharedBrowserVerificationTransportRequest,
   VerificationEnvironmentProfile,
@@ -658,17 +661,81 @@ export const ListManagedProjectsRequestSchema = z
   .optional();
 export type ListManagedProjectsRequest = z.infer<typeof ListManagedProjectsRequestSchema>;
 
+const IPC_PROJECT_NAME_CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+function hasLoneSurrogateInIpcProjectName(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const IpcProjectDisplayNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Project name must be 1..80 non-whitespace characters")
+  .max(80, "Project name must be 1..80 non-whitespace characters")
+  .refine(
+    (name) => !IPC_PROJECT_NAME_CONTROL_CHARS_RE.test(name) && !hasLoneSurrogateInIpcProjectName(name),
+    "Project name cannot contain control characters, line breaks, or incomplete surrogates",
+  );
+
+export const InstantOriginalRequestSchema = z
+  .object({
+    creationId: z.string().uuid(),
+    verifyOnly: z.boolean().optional(),
+    projectId: z.string().min(1).max(128).optional(),
+    expectedManagedRoot: z.string().min(1).max(1024).optional(),
+  })
+  .strict();
+export type InstantOriginalRequest = z.infer<typeof InstantOriginalRequestSchema>;
+
 export const CreateManagedProjectRequestSchema = z
   .object({
-    name: z.string().trim().min(1).max(80).default("Sunlit Cove"),
+    name: IpcProjectDisplayNameSchema.default("Sunlit Cove"),
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
     initialPrompt: z.string().trim().min(1).optional(),
     preparationId: z.string().uuid().optional(),
+    instantOriginal: InstantOriginalRequestSchema.optional(),
     autoBootstrapV1: z.boolean().default(false),
   })
   .strict();
 export type CreateManagedProjectRequest = z.infer<typeof CreateManagedProjectRequestSchema>;
+
+const ExpectedProjectNameSchema = z.string().trim().min(1).max(80).optional();
+
+const RenameActiveProjectIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    name: IpcProjectDisplayNameSchema,
+    expectedName: ExpectedProjectNameSchema,
+  })
+  .strict();
+
+const RenameInactiveProjectIpcRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    workspaceDir: z.string().min(1).max(1024),
+    name: IpcProjectDisplayNameSchema,
+    expectedName: ExpectedProjectNameSchema,
+  })
+  .strict();
+
+export const RenameProjectIpcRequestSchema = z.union([
+  RenameActiveProjectIpcRequestSchema,
+  RenameInactiveProjectIpcRequestSchema,
+]);
+export type RenameProjectIpcRequest = z.infer<typeof RenameProjectIpcRequestSchema>;
+export type { RenameInactiveProjectRequest, RenameInactiveProjectResult, RenameProjectRequest };
 
 export const DeleteProjectRequestSchema = z
   .object({

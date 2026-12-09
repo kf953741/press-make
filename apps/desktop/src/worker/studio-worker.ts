@@ -22,6 +22,8 @@ import {
   ProduceUiSkinRequestSchema,
   StudioHost,
   makeInitialEmptySessionSnapshot,
+  renameInactiveProjectAtDirOp,
+  type RenameInactiveProjectRequest,
   type SharedBrowserVerificationTransport,
   type StudioCodingSessionFactoryParams,
   type StudioEnginesOptions,
@@ -922,8 +924,24 @@ export function attachStudioHost(
         return host.resolveExternalWorkspaceChanges(
           req.params as Parameters<StudioHost["resolveExternalWorkspaceChanges"]>[0],
         );
-      case "renameProject":
+      case "renameProject": {
+        const raw = req.params as Record<string, unknown> | undefined;
+        if (raw && typeof raw === "object" && typeof raw.workspaceDir === "string") {
+          const status = await host.getHostStatus();
+          if (status.activeWorkspaceDir) {
+            const norm = (p: string) =>
+              process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+            if (norm(status.activeWorkspaceDir) === norm(raw.workspaceDir)) {
+              throw new Error("Target project is currently open; use active project rename");
+            }
+          }
+          return renameInactiveProjectAtDirOp(
+            raw as unknown as RenameInactiveProjectRequest,
+            driveHelperPath ? { driveHelperPath } : undefined,
+          );
+        }
         return host.renameProject(req.params as Parameters<StudioHost["renameProject"]>[0]);
+      }
       case "getProjectStorageStats":
         return host.getProjectStorageStats(
           req.params as Parameters<StudioHost["getProjectStorageStats"]>[0],

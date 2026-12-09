@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Notification, app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
@@ -168,6 +168,7 @@ import {
   OpenProjectInGodotRequestSchema,
   ProbeGodotRequestSchema,
   PublishProjectToCloudRequestSchema,
+  RenameProjectIpcRequestSchema,
   RevealProjectInFolderRequestSchema,
   SaveGodotPathRequestSchema,
   SaveProjectCoverRequestSchema,
@@ -182,7 +183,9 @@ import {
   isTrustedWorkbenchUrl,
   type DesktopInfo,
   type ManagedProjectSummary,
+  type RenameInactiveProjectResult,
 } from "../shared/ipc-contract.js";
+import { inspectInstantOriginalTargetDir, instantOriginalError } from "./instant-original-recovery.js";
 import { StageFrameCaptureSession, type FrameSubscriptionWebContents } from "./stage-capture.js";
 import {
   detectManagedCloudGateway,
@@ -204,7 +207,7 @@ import {
 } from "./diagnostics.js";
 import { CLOUD_SESSION_SECRET_KEY } from "./cloud-auth-manager.js";
 import type { DesktopGodotService } from "./godot-service.js";
-import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
+import { RecentProjectsStore, listAllProjects, type RecentProjectRecord } from "./recent-projects.js";
 import { registerCloudPublishIpc } from "./cloud-publish-ipc.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -308,7 +311,14 @@ async function canonicalizePathForAuth(targetPath: string, driveHelperPath?: str
 async function readVerifiedProjectMarker(
   targetDirFs: string,
   expectedProjectId?: string,
-): Promise<{ projectId: string; dev: bigint; ino: bigint }> {
+  operationLabel = "deletion",
+): Promise<{
+  projectId: string;
+  engineId?: string;
+  skeletonId?: string;
+  dev: bigint;
+  ino: bigint;
+}> {
   await assertNoSymlinkPath(targetDirFs, { leaf: "directory" });
   const dirStat = await lstat(targetDirFs, { bigint: true });
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
@@ -334,14 +344,19 @@ async function readVerifiedProjectMarker(
   ) {
     throw new Error("Target directory marker is missing a valid projectId");
   }
-  const actualProjectId = (parsed as { projectId: string }).projectId;
+  const meta = parsed as { projectId: string; engineId?: unknown; skeletonId?: unknown };
+  const actualProjectId = meta.projectId;
   if (expectedProjectId !== undefined && actualProjectId !== expectedProjectId) {
     throw new Error(
-      `Project identity mismatch before deletion: expected "${expectedProjectId}", found "${actualProjectId}"`,
+      `Project identity mismatch before ${operationLabel}: expected "${expectedProjectId}", found "${actualProjectId}"`,
     );
   }
   return {
     projectId: actualProjectId,
+    ...(typeof meta.engineId === "string" && meta.engineId.trim().length > 0 ? { engineId: meta.engineId } : {}),
+    ...(typeof meta.skeletonId === "string" && meta.skeletonId.trim().length > 0
+      ? { skeletonId: meta.skeletonId }
+      : {}),
     dev: dirStat.dev,
     ino: dirStat.ino,
   };
@@ -701,9 +716,9 @@ export function registerDesktopIpc(params: {
     return realPath;
   };
 
-  const getCanonicalManagedRootFs = async (): Promise<string> => {
+  const getCanonicalManagedRootFs = async (create = true): Promise<string> => {
     const rootFs = await canonicalizeRealFs(params.managedProjectsRoot);
-    await mkdir(rootFs, { recursive: true });
+    if (create) await mkdir(rootFs, { recursive: true });
     return rootFs;
   };
 
@@ -895,16 +910,177 @@ export function registerDesktopIpc(params: {
         expectedWorkspaceDir: z.string().min(1).max(1024).optional(),
       }).strict().optional(),
     }).parse(rawReq ?? {});
+    if (req.instantOriginal && (req.preparationId || req.originalRecovery)) {
+      throw instantOriginalError(
+        "INSTANT_PROJECT_MISMATCH",
+        "即时原创建项不能与旧准备方案或恢复参数同时使用。",
+      );
+    }
     if (req.originalRecovery && (!req.preparationId || req.skeletonId !== "blank" || !req.initialPrompt)) {
       throw new Error("Prepared original recovery requires a plan, prompt and blank project");
     }
-    const managedRootFs = await getCanonicalManagedRootFs();
+    const managedRootFs = await getCanonicalManagedRootFs(!req.instantOriginal);
     const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
     const resolvedSkeleton = req.skeletonId
       ? req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
         ? defaultSkeletonForEngine(req.engineId)
         : req.skeletonId
       : defaultSkeletonForEngine(resolvedEngine);
+
+    if (req.instantOriginal) {
+      if (req.skeletonId !== "blank" || req.autoBootstrapV1 !== false || !req.initialPrompt) {
+        throw instantOriginalError(
+          "INSTANT_PROJECT_MISMATCH",
+          "即时原创建项仅适用于空白原创且带初始创意的工程。",
+        );
+      }
+      if (req.instantOriginal.expectedManagedRoot) {
+        const expectedRootFs = await canonicalizeRealFs(req.instantOriginal.expectedManagedRoot).catch(() => null);
+        if (!expectedRootFs || normalizePathKey(expectedRootFs) !== normalizePathKey(managedRootFs)) {
+          throw instantOriginalError(
+            "INSTANT_PROJECT_ROOT_MISMATCH",
+            "无法确认原项目的落盘状态，当前项目库根目录与原记录不一致。",
+          );
+        }
+      }
+      const uuidSuffix = `-${req.instantOriginal.creationId.toLowerCase()}`;
+      const targetName = `${sanitizeSlug(req.name)}${uuidSuffix}`;
+      const targetDir = path.join(managedRootFs, targetName);
+      const rootEntries = await readdir(managedRootFs).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return [];
+        throw err;
+      });
+      if (rootEntries.some((entry) => entry !== targetName && entry.toLowerCase().endsWith(uuidSuffix))) {
+        throw instantOriginalError(
+          "INSTANT_PROJECT_MISMATCH",
+          "该创建标识已关联另一个项目目录，已暂停重复建项。",
+        );
+      }
+
+      // Fast path for normal brand-new instant creation: zero full-tree CAS/SQLite inspection when absent.
+      let fastAbsent = false;
+      if (!req.instantOriginal.verifyOnly && !req.instantOriginal.projectId) {
+        try {
+          await assertNoSymlinkPath(targetDir, { leaf: "directory", allowMissing: true });
+          await lstat(targetDir);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            fastAbsent = true;
+          }
+        }
+      }
+      if (fastAbsent) {
+        return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
+          targetDir,
+          name: req.name,
+          engineId: resolvedEngine,
+          skeletonId: "blank",
+          initialPrompt: req.initialPrompt,
+          autoBootstrapV1: false,
+        }));
+      }
+
+      const inspected = await inspectInstantOriginalTargetDir({
+        targetDir,
+        expectedEngineId: resolvedEngine,
+        expectedInitialPrompt: req.initialPrompt,
+        ...(req.instantOriginal.projectId ? { expectedProjectId: req.instantOriginal.projectId } : {}),
+        ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+      });
+      if (inspected.status === "absent") {
+        if (req.instantOriginal.projectId) {
+          throw instantOriginalError(
+            "INSTANT_PROJECT_MISSING",
+            "无法找到已创建的原项目目录，已暂停重复建项。",
+          );
+        }
+        if (req.instantOriginal.verifyOnly) {
+          throw instantOriginalError(
+            "INSTANT_PROJECT_ABSENT",
+            "目标目录尚未创建项目，未执行写入。",
+          );
+        }
+        return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
+          targetDir,
+          name: req.name,
+          engineId: resolvedEngine,
+          skeletonId: "blank",
+          initialPrompt: req.initialPrompt,
+          autoBootstrapV1: false,
+        }));
+      }
+
+      const inspectedKey = normalizePathKey(inspected.canonicalDir);
+      const activeCanonical = activeProject
+        ? await canonicalize(activeProject.workspaceDir).catch(() => normalizePathKey(activeProject!.workspaceDir))
+        : null;
+      if (
+        activeProject &&
+        activeCanonical === inspectedKey &&
+        activeProject.project.projectId === inspected.projectId
+      ) {
+        // Reuse the live project session without closing or disrupting a running Agent turn!
+        await inspected.assertUnchanged();
+        const fresh = await params.worker.call<StudioProjectSnapshot>("getProjectState");
+        const freshCanonical = await canonicalize(fresh.workspaceDir).catch(() => null);
+        await inspected.assertUnchanged();
+        if (
+          fresh.needsRepair ||
+          fresh.project.projectId !== inspected.projectId ||
+          fresh.project.engineId !== resolvedEngine ||
+          fresh.project.skeletonId !== "blank" ||
+          freshCanonical !== inspectedKey
+        ) {
+          throw instantOriginalError(
+            "INSTANT_PROJECT_INCOMPLETE",
+            "当前活动项目状态不一致或需要修复，已暂停恢复。",
+          );
+        }
+        activeProject = fresh;
+        return fresh;
+      }
+
+      const previousActiveDir = activeProject?.workspaceDir;
+      try {
+        return await switchProject(async () => {
+          await inspected.assertUnchanged();
+          const snap = await params.worker.call<StudioProjectSnapshot>("openProject", {
+            projectDir: inspected.canonicalDir,
+            autoBootstrapV1: false,
+          });
+          const postOpenCanonical = await canonicalize(snap.workspaceDir).catch(() => null);
+          await inspected.assertUnchanged();
+          if (
+            snap.needsRepair ||
+            snap.project.projectId !== inspected.projectId ||
+            snap.project.engineId !== resolvedEngine ||
+            snap.project.skeletonId !== "blank" ||
+            snap.pointers.previewRev !== inspected.previewRev ||
+            postOpenCanonical !== inspectedKey
+          ) {
+            throw instantOriginalError(
+              snap.needsRepair ? "INSTANT_PROJECT_INCOMPLETE" : "INSTANT_PROJECT_MISMATCH",
+              "打开后的项目与核验身份不一致或需要修复，已中止自动接管。",
+            );
+          }
+          return snap;
+        });
+      } catch (err) {
+        if (activeProject && activeProject.workspaceDir !== previousActiveDir) {
+          await params.worker.call("closeProject").catch(() => {});
+          activeProject = null;
+          clearPreview();
+        }
+        if (!activeProject && previousActiveDir) {
+          await switchProject(() => params.worker.call<StudioProjectSnapshot>("openProject", {
+            projectDir: previousActiveDir,
+            autoBootstrapV1: false,
+          })).catch(() => {});
+        }
+        throw err;
+      }
+    }
+
     const stamp = req.originalRecovery?.creationId ?? req.preparationId ?? Date.now().toString(36);
     const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.name)}-${stamp}`);
     if (req.originalRecovery?.expectedWorkspaceDir) {
@@ -2529,28 +2705,143 @@ export function registerDesktopIpc(params: {
     return projects;
   });
 
-  handle(IPC_CHANNELS.renameProject, async (_ev, rawReq) => {
-    const req = RenameProjectRequestSchema.parse(rawReq);
-    const projectSessionId = currentSessionFor(req);
-    const snap = await params.worker.call<StudioProjectSnapshot>("renameProject", {
-      ...req,
-      projectSessionId,
-    });
-    if (activeProject?.projectSessionId === snap.projectSessionId) {
-      activeProject = snap;
-    }
+  const recordRenameToRecent = async (entry: RecentProjectRecord): Promise<void> => {
     await recentStore
-      .record({
+      .record(entry)
+      .catch((err: unknown) => {
+        console.warn("[desktop-ipc] failed to record renamed project in recent store", {
+          projectId: entry.projectId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  };
+
+  const mergeActiveRenamedSnapshot = (snap: StudioProjectSnapshot): void => {
+    if (activeProject?.projectSessionId !== snap.projectSessionId) return;
+    if (snap.pointers.casVersion > activeProject.pointers.casVersion) {
+      activeProject = snap;
+    } else {
+      activeProject = {
+        ...activeProject,
+        project: {
+          ...activeProject.project,
+          name: snap.project.name,
+        },
+        pointers: {
+          ...activeProject.pointers,
+          updatedAt:
+            snap.pointers.updatedAt > activeProject.pointers.updatedAt
+              ? snap.pointers.updatedAt
+              : activeProject.pointers.updatedAt,
+        },
+      };
+    }
+  };
+
+  handle(IPC_CHANNELS.renameProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
+    const req = RenameProjectIpcRequestSchema.parse(rawReq);
+    if (!("workspaceDir" in req)) {
+      const projectSessionId = currentSessionFor(req);
+      const snap = await params.worker.call<StudioProjectSnapshot>("renameProject", {
+        ...req,
+        projectSessionId,
+      });
+      mergeActiveRenamedSnapshot(snap);
+      await recordRenameToRecent({
         workspaceDir: snap.workspaceDir,
         projectId: snap.project.projectId,
         name: snap.project.name,
         engineId: snap.project.engineId,
         skeletonId: snap.project.skeletonId,
         updatedAt: snap.pointers?.updatedAt ?? snap.project?.createdAt ?? new Date().toISOString(),
-      })
-      .catch(() => {});
-    return snap;
-  });
+      });
+      return snap;
+    }
+
+    {
+      const canonicalManagedRoot = await getCanonicalManagedRoot();
+      const targetFsPath = await canonicalizeRealFs(req.workspaceDir);
+      const targetKey = normalizePathKey(targetFsPath);
+      if (targetKey === canonicalManagedRoot) {
+        throw new Error("Refusing to rename the managed projects root directory");
+      }
+      const isManaged = isInsideCanonicalDir(canonicalManagedRoot, targetKey);
+      let matchedRecent: RecentProjectRecord | undefined;
+      if (!isManaged && !authorizedProjectDirs.has(targetKey)) {
+        // Verify external Recent entries without mutating authorizedProjectDirs (zero authorization side effects).
+        matchedRecent = (await recentStore.readEntries()).find(
+          (entry) => normalizePathKey(entry.workspaceDir) === targetKey,
+        );
+        if (!matchedRecent) {
+          throw new Error("Project directory is not authorized");
+        }
+      }
+      const marker = await readVerifiedProjectMarker(targetFsPath, req.projectId, "rename");
+      if (!isManaged && !authorizedProjectDirs.has(targetKey) && matchedRecent?.projectId !== marker.projectId) {
+        throw new Error("Project directory is not authorized");
+      }
+
+      const activeCanonical = activeProject
+        ? await canonicalize(activeProject.workspaceDir).catch(() =>
+            normalizePathKey(activeProject!.workspaceDir),
+          )
+        : null;
+      if (activeProject && activeCanonical === targetKey) {
+        if (activeProject.project.projectId !== req.projectId) {
+          throw new Error(`Project identity mismatch before rename: expected "${req.projectId}"`);
+        }
+        const projectSessionId = currentSessionFor({
+          projectId: req.projectId,
+          projectSessionId: activeProject.projectSessionId,
+        });
+        const snap = await params.worker.call<StudioProjectSnapshot>("renameProject", {
+          projectId: req.projectId,
+          projectSessionId,
+          name: req.name,
+          ...(req.expectedName !== undefined ? { expectedName: req.expectedName } : {}),
+        });
+        mergeActiveRenamedSnapshot(snap);
+        const updatedAt = snap.pointers?.updatedAt ?? snap.project?.createdAt ?? new Date().toISOString();
+        await recordRenameToRecent({
+          workspaceDir: snap.workspaceDir,
+          projectId: snap.project.projectId,
+          name: snap.project.name,
+          engineId: snap.project.engineId,
+          skeletonId: snap.project.skeletonId,
+          updatedAt,
+        });
+        return {
+          projectId: snap.project.projectId,
+          workspaceDir: snap.workspaceDir,
+          name: snap.project.name,
+          updatedAt,
+        } satisfies RenameInactiveProjectResult;
+      }
+
+      const result = await params.worker.call<RenameInactiveProjectResult>("renameProject", {
+        projectId: req.projectId,
+        workspaceDir: targetFsPath,
+        name: req.name,
+        ...(req.expectedName !== undefined ? { expectedName: req.expectedName } : {}),
+      });
+      const existingRecent =
+        matchedRecent ??
+        (await recentStore.readEntries().catch(() => [])).find((entry) => normalizePathKey(entry.workspaceDir) === targetKey);
+      const engineId = marker.engineId ?? existingRecent?.engineId;
+      const skeletonId = marker.skeletonId ?? existingRecent?.skeletonId;
+      if (engineId && skeletonId) {
+        await recordRenameToRecent({
+          workspaceDir: result.workspaceDir,
+          projectId: result.projectId,
+          name: result.name,
+          engineId,
+          skeletonId,
+          updatedAt: result.updatedAt,
+        });
+      }
+      return result;
+    }
+  }));
 
   handle(IPC_CHANNELS.deleteProject, (_ev, rawReq) =>
     runLifecycleSerialized(async () => {

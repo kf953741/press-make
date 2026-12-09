@@ -35,16 +35,19 @@ type UxFixtureWindow = typeof window & {
   pressmakeDesktop: {
     enhancePrompt(request: { prompt: string }): Promise<EnhancePromptResult>;
     cancelEnhancePrompt(): Promise<{ cancelled: number }>;
+    createManagedProject(request: { name?: string; skeletonId?: string; initialPrompt?: string; engineId?: string }): Promise<object>;
     pickProjectDirectory(): Promise<{ canceled: false; path: string }>;
     getProjectState(): Promise<{ project: object; pointers: object }>;
-    openProject(): Promise<object>;
+    openProject(request?: { projectDir?: string }): Promise<object>;
     captureStageFrame(): Promise<{ dataUrl: string }>;
     saveProjectCover(request: { pngDataUrl: string }): Promise<{ ok: true; coverDataUrl: string }>;
   };
   uxQa: UxQaState;
   waveOneRace: {
     cancelled: number;
+    enhanceCalls?: number;
     savedCovers: number;
+    finishCreate?: () => void;
     finishPreparation?: () => void;
     finishPicker?: () => void;
     finishCapture?: () => void;
@@ -2150,23 +2153,44 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("discards pending welcome preparation and custom folders when their surfaces reopen", async () => {
+  it("discards pending welcome instant creation and custom folders when their surfaces reopen", async () => {
     const { page: p, pageErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
     await p.evaluate(() => {
       const w = window as UxFixtureWindow;
       if (!crypto.randomUUID) {
         Object.defineProperty(crypto, "randomUUID", { value: () => "f3beb8ea-7f58-4856-a19e-28e550cb3a60" });
       }
-      const pending = w.waveOneRace = { cancelled: 0, savedCovers: 0 } as UxFixtureWindow["waveOneRace"];
-      w.pressmakeDesktop.enhancePrompt = ({ prompt }) => new Promise((resolve) => {
-        pending.finishPreparation = () => resolve({
+      const pending = w.waveOneRace = { cancelled: 0, enhanceCalls: 0, savedCovers: 0 } as UxFixtureWindow["waveOneRace"];
+      const origCreate = w.pressmakeDesktop.createManagedProject.bind(w.pressmakeDesktop);
+      w.pressmakeDesktop.enhancePrompt = async ({ prompt }) => {
+        pending.enhanceCalls = (pending.enhanceCalls ?? 0) + 1;
+        return {
           originalPrompt: prompt,
-          enhancedPrompt: "Earlier welcome brief",
+          enhancedPrompt: "Unexpected prepare-original",
           preparationId: crypto.randomUUID(),
           engineId: "phaser-2d",
-        });
-      });
+        };
+      };
       w.pressmakeDesktop.cancelEnhancePrompt = async () => ({ cancelled: ++pending.cancelled });
+      w.pressmakeDesktop.createManagedProject = (req) => new Promise((resolve) => {
+        pending.finishCreate = () => {
+          void origCreate(req).then((snap) => {
+            resolve({
+              ...(snap as Record<string, unknown>),
+              projectSessionId: `instant-sess-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+              project: {
+                ...((snap as { project: Record<string, unknown> }).project),
+                projectId: `instant-proj-${w.uxQa.createdProjects.length}`,
+                name: req.name ?? "用影子交换时间的原创谜题",
+                skeletonId: "blank",
+              },
+              workspaceDir: `/fixture/instant-${w.uxQa.createdProjects.length}`,
+              pointers: { previewRev: null, casVersion: 0, updatedAt: new Date().toISOString() },
+              revisions: [],
+            });
+          });
+        };
+      });
       w.pressmakeDesktop.pickProjectDirectory = () => new Promise((resolve) => {
         pending.finishPicker = () => resolve({ canceled: false, path: "/fixture/earlier-folder" });
       });
@@ -2181,9 +2205,9 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const idea = "做一款用影子交换时间的原创谜题";
     await brief.fill(idea);
 
-    // Dedicated cancel button cancels an in-flight preparation cleanly while keeping the primary button label stable.
+    // Dedicated cancel button cancels an in-flight instant local creation takeover while keeping the primary button label stable and calling 0 prepare-original.
     await brief.press("Enter");
-    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("preparing");
+    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("creating");
     expect(await createBtn.textContent()).toBe("开始创作");
     expect(await createBtn.isDisabled()).toBe(true);
     expect(await cancelBtn.isVisible()).toBe(true);
@@ -2192,22 +2216,28 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("cancelled");
     expect(await cancelBtn.isHidden()).toBe(true);
     expect(await createBtn.isDisabled()).toBe(false);
-    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
-    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(1);
-    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCreate?.());
+    await p.waitForTimeout(40);
+    expect(await p.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("home");
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.enhanceCalls)).toBe(0);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.submittedTurns)).toEqual([]);
     expect(await brief.inputValue()).toBe(idea);
 
-    // Leaving and reopening Welcome also discards pending preparation without creating a project.
+    // Leaving and reopening Welcome also discards pending instant-creation foreground takeover without auto-sending a turn.
     await brief.press("Enter");
-    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("preparing");
+    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("creating");
     expect(await cancelBtn.isVisible()).toBe(true);
-    await p.locator('#welcome-recents-list .pm-recent-card[data-project-id="ux-proj-1"]').click();
-    await p.locator("#btn-rail-home").click();
-    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
-    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(2);
+    await p.locator("#nav-mode-community").click();
+    await expect.poll(() => p.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("community");
+    await p.locator("#nav-mode-create").click();
+    await expect.poll(() => p.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("home");
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCreate?.());
+    await p.waitForTimeout(40);
+    expect(await p.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("home");
     expect(await cancelBtn.isHidden()).toBe(true);
     expect(await createBtn.isDisabled()).toBe(false);
-    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.enhanceCalls)).toBe(0);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.submittedTurns)).toEqual([]);
     expect(await brief.inputValue()).toBe(idea);
 
     const openCustomLocation = async () => {

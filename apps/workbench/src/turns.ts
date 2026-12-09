@@ -2329,6 +2329,11 @@ export function createTurnController(context: TurnControllerContext) {
       resumeFromCandidateSourceRev?: string;
       resumeCandidateBaseline?: FailedCandidateBaseline;
       originalIntent?: string;
+      initialPhaseLabel?: string;
+      turnToken?: string;
+      disableAutoRetry?: boolean;
+      onTurnTokenAssigned?: (turnToken: string) => void;
+      onCancelledOrFailedBeforeCommit?: (outcome: "cancelled" | "failed") => void;
       resumeFailureContext?: {
         stage?: "validation" | "build" | "playtest";
         summary: string;
@@ -2357,18 +2362,31 @@ export function createTurnController(context: TurnControllerContext) {
       return;
     }
 
-    const turnToken = makeTurnToken("ai");
+    const suppliedToken = opts?.turnToken?.trim();
+    const isExplicitRetry = Boolean(suppliedToken && fencedTurnTokens.has(suppliedToken));
+    const turnToken = suppliedToken && !isExplicitRetry ? suppliedToken : makeTurnToken("ai");
     const origSessionId = snap.projectSessionId;
+    const isBlankPreV1Turn = snap.project.skeletonId === "blank" && (snap.pointers.previewRev ?? 0) === 0;
+    const cancelledNoPlayableCopy = isBlankPreV1Turn && !stage.getCurrentPreview()
+      ? "已取消本轮 AI 创作，已保留你的项目与输入草稿。"
+      : "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。";
     let turnCancelled = false;
     let turnOutcome: "committed" | "cancelled" | "failed" = "failed";
     let pendingRetry: ScheduledRetry | null = null;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
+    agentTurnBeforeSubmitToken = turnToken;
     turnState.activeTurnCancelledLocally = false;
-    turnState.activeTurnPhase = approvingLockedRules ? "继续验收已有候选" :
-      opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码";
+    turnState.activeTurnPhase = opts?.initialPhaseLabel ?? (
+      approvingLockedRules ? "继续验收已有候选" :
+        opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码"
+    );
     beginTurnTimeline(
-      opts?.resumeFromCandidateSourceRev ? "载入失败候选快照并准备定向修复" : "准备隔离候选环境",
+      opts?.initialPhaseLabel
+        ? opts.initialPhaseLabel
+        : opts?.resumeFromCandidateSourceRev
+          ? "载入失败候选快照并准备定向修复"
+          : "准备隔离候选环境",
     );
     context.liveGrowth?.beginTurn(turnToken, origSessionId);
     shell.updateStatusChrome();
@@ -2389,8 +2407,9 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.activeTurnToken !== turnToken ||
         projectState.snapshot?.projectSessionId !== origSessionId
       ) {
+        turnCancelled = true;
         turnOutcome = "cancelled";
-        context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
+        context.stream.addNote("agent", cancelledNoPlayableCopy, captureTimelineSnapshot("cancelled"));
         return;
       }
       if (!shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(projectState.snapshot) ||
@@ -2400,7 +2419,7 @@ export function createTurnController(context: TurnControllerContext) {
       }
       const creatorPolicies = getCreatorPolicies();
       if (
-        !approvingLockedRules && creatorPolicies?.silentAutoCompact &&
+        !approvingLockedRules && !opts?.initialPhaseLabel && creatorPolicies?.silentAutoCompact &&
         localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS &&
         typeof desktop.compactChatSession === "function"
       ) {
@@ -2463,7 +2482,7 @@ export function createTurnController(context: TurnControllerContext) {
         if (!validatePointEditAttachments(opts?.userAttachments, latestSnapshot) ||
             (!approvingLockedRules && !context.settings.isAiReady())) return;
       }
-      if (opts?.retryAttempt === undefined && opts?.beforeSubmit && !opts.beforeSubmit()) return;
+      if (opts?.retryAttempt === undefined && !isExplicitRetry && opts?.beforeSubmit && !opts.beforeSubmit()) return;
       if (opts?.onStarted || opts?.onAttemptStarted) {
         pendingComposerTurn = {
           turnToken,
@@ -2472,6 +2491,8 @@ export function createTurnController(context: TurnControllerContext) {
         };
       }
       const effectiveEffortMode: TurnEffortMode = creatorPolicies?.autoEffortMode ? "auto" : localState.composerEffortMode;
+      opts?.onTurnTokenAssigned?.(turnToken);
+      agentTurnBeforeSubmitToken = null;
       const res = await desktop.submitAgentTurn({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
@@ -2650,7 +2671,9 @@ export function createTurnController(context: TurnControllerContext) {
           const { candidateSourceRev, ...baseline } = res.resumableCandidate;
           context.stream.addNote("agent", "已停止本轮 AI 修改，已自动保存已落盘的候选进度。", {
             ...settledTimeline,
-            subtext: "当前可玩版本与参数草稿均已保留，可直接从已写出的候选进度继续，或重新发送。",
+            subtext: isBlankPreV1Turn
+              ? "已保留项目和输入草稿，可从候选进度继续，或重新发送。"
+              : "当前可玩版本与参数草稿均已保留，可直接从已写出的候选进度继续，或重新发送。",
             actionLabel: "继续上次进度",
             onAction: () => {
               if (projectState.snapshot?.projectSessionId !== origSessionId) return;
@@ -2673,7 +2696,7 @@ export function createTurnController(context: TurnControllerContext) {
             },
           });
         } else {
-          context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", {
+          context.stream.addNote("agent", cancelledNoPlayableCopy, {
             ...settledTimeline,
             secondaryActionLabel: "重新发送",
             onSecondaryAction: () => {
@@ -2712,7 +2735,7 @@ export function createTurnController(context: TurnControllerContext) {
                     : inferredStage === "validation"
                       ? "候选代码静态校验未通过"
                       : "自动试玩验收未通过",
-                summaryZh: `${errText}。当前可玩版本已安全保留。`,
+              summaryZh: isBlankPreV1Turn ? errText : `${errText}。当前可玩版本已安全保留。`,
                 itemsZh: [errText],
                 rawReasons: [errText],
                 failedAssertions: [],
@@ -2723,7 +2746,7 @@ export function createTurnController(context: TurnControllerContext) {
             : undefined);
 
         if (diagnosis) {
-          context.stream.addNote("agent", "本轮候选未通过验收，当前可玩版本已安全保留：", {
+          context.stream.addNote("agent", isBlankPreV1Turn ? "本轮候选未通过验收。" : "本轮候选未通过验收，当前可玩版本已安全保留。", {
             ...settledTimeline,
             failedDiagnosis: diagnosis,
             failedIntent: opts?.originalIntent ?? prompt,
@@ -2783,14 +2806,16 @@ export function createTurnController(context: TurnControllerContext) {
       } else if (turnState.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
         turnCancelled = true;
         turnOutcome = "cancelled";
-        context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
+        context.stream.addNote("agent", cancelledNoPlayableCopy, captureTimelineSnapshot("cancelled"));
       } else {
         const aiDiag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
         const retryDelayMs = resolveRateLimitRetryDelayMs(err, aiDiag.category);
         const nextAttempt = (opts?.retryAttempt ?? 0) + 1;
         const retry = prepareTurnRetry(origSessionId, msg, retryDelayMs, nextAttempt,
-          (retryAttempt) => void runAiAgentTurn(prompt, { ...opts, retryAttempt }));
-        pendingRetry = retry.scheduled;
+          (retryAttempt) => {
+            void runAiAgentTurn(prompt, { ...opts, retryAttempt });
+          });
+        pendingRetry = opts?.disableAutoRetry ? null : retry.scheduled;
         context.stream.addNote("agent", aiDiag.titleZh, {
           ...captureTimelineSnapshot("error"),
           aiErrorDiagnosis: aiDiag,
@@ -2798,6 +2823,9 @@ export function createTurnController(context: TurnControllerContext) {
         });
       }
     } finally {
+      if (agentTurnBeforeSubmitToken === turnToken) agentTurnBeforeSubmitToken = null;
+      fenceTurnToken(turnToken);
+      pendingCancelTokens.delete(turnToken);
       settleComposerTurnStart(turnToken, false);
       if (turnState.activeTurnToken === turnToken) {
         turnState.isMutatingTurn = false;
@@ -2818,24 +2846,76 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.liveTimeline = [];
         context.liveGrowth?.finishTurn(turnOutcome, projectState.snapshot, stage.getCurrentPreview());
       }
+      if (
+        turnOutcome !== "committed" &&
+        opts?.onCancelledOrFailedBeforeCommit &&
+        projectState.snapshot?.projectSessionId === origSessionId &&
+        projectState.snapshot.pointers.previewRev === null
+      ) {
+        opts.onCancelledOrFailedBeforeCommit(turnOutcome);
+      }
       shell.updateStatusChrome();
       context.tuning.renderTuningPanel();
       context.assets.renderAssetsPanel();
       context.stream.renderStream();
-      scheduleTurnRetry(origSessionId, pendingRetry, turnCancelled);
+      scheduleTurnRetry(origSessionId, opts?.disableAutoRetry ? null : pendingRetry, turnCancelled);
     }
   }
 
   let localTuningPending = false;
   let localEditPending = false;
   let waitingToSubmit = false;
+  let pendingHandoffCancel: (() => boolean) | null = null;
+  let pendingInstantFirstDraft: {
+    projectSessionId: string;
+    rawPrompt: string;
+    creationId: string;
+    attachmentsLoading?: boolean;
+    confirmMissingAttachments?: boolean;
+  } | null = null;
+  const fencedTurnTokens = new Set<string>();
+  const pendingCancelTokens = new Set<string>();
+  let agentTurnBeforeSubmitToken: string | null = null;
+
+  function fenceTurnToken(token: string | null | undefined): void {
+    const clean = token?.trim();
+    if (!clean) return;
+    if (!fencedTurnTokens.has(clean)) {
+      fencedTurnTokens.add(clean);
+      if (fencedTurnTokens.size > 32) {
+        const oldest = fencedTurnTokens.values().next().value;
+        if (oldest) fencedTurnTokens.delete(oldest);
+      }
+    }
+    context.liveGrowth?.fenceTurn(clean);
+  }
+
+  function registerPendingHandoffCancel(fn: (() => boolean) | null): void {
+    pendingHandoffCancel = fn;
+  }
+
+  function setPendingInstantFirstDraft(
+    draft: typeof pendingInstantFirstDraft,
+  ): void {
+    pendingInstantFirstDraft = draft;
+  }
 
   async function handleComposerSubmit(): Promise<void> {
-    if (waitingToSubmit || localEditPending || (localState.enhancingPrompt && localState.activeEnhanceSilent)) return;
+    if (pendingHandoffCancel || waitingToSubmit || localEditPending || (localState.enhancingPrompt && localState.activeEnhanceSilent)) return;
     const draft = dom.composerInput.value;
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
     if (!rawInput && attachments.length === 0) return;
+    if (pendingInstantFirstDraft?.projectSessionId === projectState.snapshot?.projectSessionId) {
+      if (pendingInstantFirstDraft?.attachmentsLoading) {
+        shell.showToast("正在恢复参考图，请稍候再试。");
+        return;
+      }
+      if (pendingInstantFirstDraft?.confirmMissingAttachments && attachments.length === 0) {
+        shell.showToast("请重新添加参考图，或先点击「仅用文字继续」。");
+        return;
+      }
+    }
     if (getPendingAiSettingsWrite(state.settings)) {
       const sessionId = projectState.snapshot?.projectSessionId;
       waitingToSubmit = true;
@@ -2844,7 +2924,10 @@ export function createTurnController(context: TurnControllerContext) {
       } finally {
         waitingToSubmit = false;
       }
-      if (sessionId !== projectState.snapshot?.projectSessionId || projectState.projectSwitching) return;
+      if (sessionId !== projectState.snapshot?.projectSessionId || projectState.projectSwitching ||
+          dom.composerInput.value !== draft ||
+          attachments.length !== localState.composerAttachments.length ||
+          attachments.some((item, index) => localState.composerAttachments[index] !== item)) return;
     }
     const hasPointEdit = hasPointEditAttachments(attachments);
     if (hasPointEdit && !rawInput) {
@@ -2949,6 +3032,66 @@ export function createTurnController(context: TurnControllerContext) {
     const isBlankFirstTurn =
       isBlankUninitializedProject(snap) ||
       (snap.project.skeletonId === "blank" && (snap.pointers.previewRev ?? 0) === 0);
+    const matchedInstantFirstDraft =
+      !hasPointEdit &&
+      isBlankFirstTurn &&
+      pendingInstantFirstDraft?.projectSessionId === snap.projectSessionId &&
+      rawInput === pendingInstantFirstDraft.rawPrompt.trim()
+        ? pendingInstantFirstDraft
+        : null;
+    if (matchedInstantFirstDraft) {
+      if (!context.settings.isAiReady()) {
+        shell.showToast("请先连接 AI 引擎。");
+        void context.settings.openAiSettingsModal();
+        return;
+      }
+      const instantCreationId = matchedInstantFirstDraft.creationId;
+      const submissionKey = `instant-composer-${instantCreationId}-${Date.now().toString(36)}`;
+      await runAiAgentTurn(raw, {
+        originalIntent: rawInput,
+        initialPhaseLabel: context.settings.t("stream.understandingIdea"),
+        disableAutoRetry: true,
+        ...(attachments.length ? { userAttachments: attachments } : {}),
+        onTurnTokenAssigned: (turnToken) => {
+          context.projects.recordInstantComposerDispatch(instantCreationId, turnToken, attachments);
+        },
+        onAttemptStarted: (attemptId) => {
+          context.projects.recordWelcomeOriginalAttemptId(snap.project.projectId, attemptId, instantCreationId);
+        },
+        onStarted: () => {
+          if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+          pendingInstantFirstDraft = null;
+          if (dom.composerInput.value === draft) {
+            dom.composerInput.value = "";
+            autoResizeComposerInput();
+            clearComposerEnhanceUndo();
+            context.skills.closeSkillMentionPopover();
+            clearStyleIfConsumed();
+          }
+          localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+          renderComposerAttachments();
+          context.stream.addNote("user", rawInput, {
+            submissionKey,
+            ...(attachments.length ? { userAttachments: attachments } : {}),
+          });
+        },
+        onCancelledOrFailedBeforeCommit: () => {
+          if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+          if (!dom.composerInput.value.trim()) {
+            setComposerPromptText(rawInput, false);
+          }
+          if (attachments.length && getDraftAttachments(snap.projectSessionId).length === 0) {
+            setDraftAttachments(snap.projectSessionId, attachments);
+          }
+          pendingInstantFirstDraft = {
+            projectSessionId: snap.projectSessionId,
+            rawPrompt: rawInput,
+            creationId: instantCreationId,
+          };
+        },
+      });
+      return;
+    }
     const shouldAutoEnhance =
       !hasPointEdit && (localState.autoEnhanceFirstTurn || silentEnhance) &&
       isBlankFirstTurn &&
@@ -3297,6 +3440,9 @@ export function createTurnController(context: TurnControllerContext) {
       }
     });
     dom.btnCancelTurn.addEventListener("click", () => {
+      if (pendingHandoffCancel && pendingHandoffCancel()) {
+        return;
+      }
       if (localState.enhancingPrompt && localState.activeEnhanceSilent && !turnState.isMutatingTurn) {
         cancelComposerEnhance(true);
         return;
@@ -3304,17 +3450,34 @@ export function createTurnController(context: TurnControllerContext) {
       turnState.activeTurnCancelledLocally = true;
       const snap = projectState.snapshot;
       if (!snap) return;
+      const token = turnState.activeTurnToken;
+      if (token) {
+        context.liveGrowth?.fenceTurn(token);
+        if (agentTurnBeforeSubmitToken === token) return;
+        pendingCancelTokens.add(token);
+      }
       void desktop
         .cancelActiveTurn({
           projectId: snap.project.projectId,
           projectSessionId: snap.projectSessionId,
-          ...(turnState.activeTurnToken ? { turnToken: turnState.activeTurnToken } : {}),
+          ...(token ? { turnToken: token } : {}),
         })
         .then((res) => {
           if (res.outcome === "cancelled") {
+            if (token) {
+              fenceTurnToken(token);
+              pendingCancelTokens.delete(token);
+            }
             shell.showToast("已取消当前更新任务");
           } else if (res.outcome === "already_committed_syncing") {
+            if (token) pendingCancelTokens.delete(token);
             shell.showToast("新版本已完成保存，正在完成最后同步");
+          } else if (res.outcome === "no_active_turn") {
+            // Keep pendingCancelTokens[token] alive while submitAgentTurn is still in-flight
+            // so `turn_started` reconciles and immediately cancels the turn on the Host.
+            if (!turnState.isMutatingTurn || turnState.activeTurnToken !== token) {
+              if (token) pendingCancelTokens.delete(token);
+            }
           }
         })
         .catch((err) => {
@@ -3609,11 +3772,34 @@ export function createTurnController(context: TurnControllerContext) {
       }
       const snap = projectState.snapshot;
       if (!snap || projectState.projectSwitching || seqEv.projectSessionId !== snap.projectSessionId) return;
+      if (seqEv.turnToken && fencedTurnTokens.has(seqEv.turnToken)) return;
+      if (
+        seqEv.turnToken && pendingCancelTokens.has(seqEv.turnToken) &&
+        type !== "turn_started" && type !== "turn_cancelled" && type !== "turn_failed" &&
+        type !== "turn_committed" && type !== "turn_settled" && type !== "turn_sync_pending"
+      ) return;
+      const evAttemptIdTop = typeof ev.attemptId === "string" ? ev.attemptId : undefined;
+      if (
+        seqEv.turnToken &&
+        turnState.activeTurnToken &&
+        seqEv.turnToken !== turnState.activeTurnToken
+      ) {
+        return;
+      }
+      if (
+        type !== "turn_started" &&
+        evAttemptIdTop &&
+        turnState.activeAttemptId &&
+        evAttemptIdTop !== turnState.activeAttemptId
+      ) {
+        return;
+      }
       if (
         type === "live_preview_building" ||
         type === "live_preview_updated" ||
         type === "live_growth_bubble"
       ) {
+        if (seqEv.turnToken && (!turnState.isMutatingTurn || seqEv.turnToken !== turnState.activeTurnToken)) return;
         context.liveGrowth?.handleStudioEvent(seqEv);
         return;
       }
@@ -3622,6 +3808,7 @@ export function createTurnController(context: TurnControllerContext) {
         return;
       }
       if (type === "candidate_preview_ready" && seqEv.turnToken === turnState.activeTurnToken &&
+          turnState.isMutatingTurn && !turnState.activeTurnCancelledLocally &&
           typeof ev.candidateId === "string") {
         const candidateId = ev.candidateId;
         const artifactDigestHex = typeof ev.artifactDigestHex === "string" ? ev.artifactDigestHex : undefined;
@@ -3681,9 +3868,12 @@ export function createTurnController(context: TurnControllerContext) {
         if (conflict.success) context.stream.showWorkspaceEditConflict(snap, conflict.data);
         return;
       }
-      if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken &&
-          (type === "turn_cancelled" || type === "turn_failed" || type === "turn_committed" || type === "turn_settled" || type === "turn_sync_pending")) {
-        context.liveGrowth?.fenceTurn(seqEv.turnToken);
+      if (
+        seqEv.turnToken &&
+        (type === "turn_cancelled" || type === "turn_failed" || type === "turn_committed" || type === "turn_settled" || type === "turn_sync_pending")
+      ) {
+        fenceTurnToken(seqEv.turnToken);
+        pendingCancelTokens.delete(seqEv.turnToken);
       }
 
       if (type === "turn_started") {
@@ -3699,6 +3889,27 @@ export function createTurnController(context: TurnControllerContext) {
         }
         if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken) {
           settleComposerTurnStart(seqEv.turnToken, true, startedAttemptId);
+        }
+        if (seqEv.turnToken && pendingCancelTokens.has(seqEv.turnToken)) {
+          // Reconcile cancel intent from the narrow pre-registration `no_active_turn` window!
+          turnState.activeTurnCancelledLocally = true;
+          const cancelToken = seqEv.turnToken;
+          void desktop
+            .cancelActiveTurn({
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+              turnToken: cancelToken,
+            })
+            .then((res) => {
+              if (res.outcome === "cancelled") {
+                fenceTurnToken(cancelToken);
+                pendingCancelTokens.delete(cancelToken);
+              } else if (res.outcome === "already_committed_syncing") {
+                pendingCancelTokens.delete(cancelToken);
+              }
+            })
+            .catch(() => {});
+          return;
         }
         turnState.activeTurnPhase = "准备更新";
         if (turnState.isMutatingTurn) {
@@ -4171,10 +4382,55 @@ export function createTurnController(context: TurnControllerContext) {
     snap: StudioProjectSnapshot,
     isCurrent: () => boolean,
     opts?: {
+      mode?: "legacy" | "instant";
+      rawPrompt?: string;
+      decoratedPrompt?: string;
+      creationId?: string;
+      submissionKey?: string;
+      turnToken?: string;
       userAttachments?: UserPromptImageAttachment[];
+      onTurnTokenAssigned?: (turnToken: string) => void;
       onAttemptStarted?: (attemptId: string) => void;
+      onCancelledOrFailedBeforeCommit?: (outcome: "cancelled" | "failed") => void;
     },
   ): Promise<void> {
+    if (opts?.mode === "instant") {
+      const rawPrompt = opts.rawPrompt?.trim();
+      const decoratedPrompt = opts.decoratedPrompt?.trim();
+      if (!rawPrompt || !decoratedPrompt || snap.project.skeletonId !== "blank" || snap.pointers.previewRev !== null || !isCurrent()) {
+        return;
+      }
+      const submittedAttachments = opts.userAttachments?.length ? [...opts.userAttachments] : undefined;
+      const submissionKey = opts.submissionKey || `instant-${opts.creationId ?? snap.project.projectId}`;
+      await runAiAgentTurn(decoratedPrompt, {
+        originalIntent: rawPrompt,
+        initialPhaseLabel: context.settings.t("stream.understandingIdea"),
+        disableAutoRetry: true,
+        ...(opts.turnToken ? { turnToken: opts.turnToken } : {}),
+        ...(submittedAttachments ? { userAttachments: submittedAttachments } : {}),
+        ...(opts.onTurnTokenAssigned ? { onTurnTokenAssigned: opts.onTurnTokenAssigned } : {}),
+        ...(opts.onAttemptStarted ? { onAttemptStarted: opts.onAttemptStarted } : {}),
+        ...(opts.onCancelledOrFailedBeforeCommit
+          ? { onCancelledOrFailedBeforeCommit: opts.onCancelledOrFailedBeforeCommit }
+          : {}),
+        beforeSubmit: isCurrent,
+        onStarted: () => {
+          if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+          if (dom.composerInput.value === rawPrompt) setComposerPromptText("", false);
+          if (submittedAttachments) {
+            const submittedIds = new Set(submittedAttachments.map((item) => item.id));
+            const remaining = getDraftAttachments(snap.projectSessionId).filter((item) => !submittedIds.has(item.id));
+            setDraftAttachments(snap.projectSessionId, remaining);
+          }
+          context.stream.addNote("user", rawPrompt, {
+            submissionKey,
+            ...(submittedAttachments ? { userAttachments: submittedAttachments } : {}),
+          });
+        },
+      });
+      return;
+    }
+
     const request = snap.constraints?.creatorRequest;
     const prompt = snap.constraints?.firstPlayablePrompt;
     if (!request || !prompt || !snap.project.preparedOriginal || snap.pointers.previewRev !== null || !isCurrent()) return;
@@ -4217,6 +4473,8 @@ export function createTurnController(context: TurnControllerContext) {
   function clearPromptQueueAndRetry(reason = "workspace_reset"): void {
     dispatchingQueuedPrompt = null;
     pendingComposerTurn = null;
+    pendingHandoffCancel = null;
+    pendingInstantFirstDraft = null;
     cancelComposerEnhance(false);
     localState.enhanceRequestSeq += 1;
     localState.enhancingPrompt = false;
@@ -4278,6 +4536,8 @@ export function createTurnController(context: TurnControllerContext) {
     setOnHomeAttachmentsChanged,
     setComposerPromptText,
     submitWelcomeOriginalFirstTurn,
+    registerPendingHandoffCancel,
+    setPendingInstantFirstDraft,
     beginTurnTimeline,
     bindEvents,
     getTurnReadyProject,

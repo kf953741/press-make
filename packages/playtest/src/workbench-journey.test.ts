@@ -44,6 +44,7 @@ type CreateRequest = {
   initialPrompt?: string;
   preparationId?: string;
   originalRecovery?: { creationId: string; verifyOnly?: boolean; projectId?: string };
+  instantOriginal?: { creationId: string; verifyOnly?: boolean; projectId?: string; expectedManagedRoot?: string };
 };
 type EnhanceRequest = {
   prompt: string;
@@ -61,6 +62,13 @@ type TurnRequest = {
   resumeCandidateBaseline?: FailedCandidateBaseline;
   resumeFailureContext?: { stage: string; summary: string; details: string[] };
 };
+type RenameActivityRequest = {
+  projectId: string;
+  projectSessionId?: string;
+  workspaceDir?: string;
+  name: string;
+  expectedName?: string;
+};
 type ExportFormat = "web" | "standard" | "mraid" | "source";
 type Activity =
   | { kind: "create"; request: CreateRequest }
@@ -70,8 +78,10 @@ type Activity =
   | { kind: "preview"; revision: number | null; seed: number; sceneId: string; values: TuningValues }
   | { kind: "tune"; expectedRevision: number; expectedCasVersion: number; tuningPatch: TuningValues }
   | { kind: "turn"; request: TurnRequest }
+  | { kind: "cancel-turn"; projectId?: string; projectSessionId?: string; turnToken?: string }
+  | { kind: "rename"; request: RenameActivityRequest }
   | { kind: "export"; format: ExportFormat; revision: number; ctaUrl?: string }
-  | { kind: "draft"; expectedBaseRevision: number; expectedBaseCasVersion: number }
+  | { kind: "draft"; expectedBaseRevision: number; expectedBaseCasVersion: number; candidateId?: string }
   | { kind: "stop-draft" }
   | { kind: "bootstrap" };
 
@@ -372,7 +382,17 @@ async function routeBuiltWorkbench(page: Page, activity: Activity[]): Promise<vo
       const match = /^\/(draft|v\d+)\/(game\.js)?$/.exec(url.pathname);
       if (match) {
         const revision = match[1] === "draft" ? null : Number(match[1]!.slice(1));
-        const preview = activity.findLast((call) => call.kind === "preview" && call.revision === revision);
+        const preview =
+          activity.findLast((call) => call.kind === "preview" && call.revision === revision) ??
+          (revision === null && activity.some((call) => call.kind === "draft")
+            ? {
+                kind: "preview" as const,
+                revision: null,
+                seed: SEED,
+                sceneId: SCENE,
+                values: Object.fromEntries(SPECS.map((spec) => [spec.key, spec.defaultValue])),
+              }
+            : undefined);
         if (preview?.kind === "preview") {
           return match[2]
             ? route.fulfill({ contentType: "text/javascript", body: gameScript(preview) })
@@ -678,58 +698,101 @@ it("completes a creator journey through the built Workbench using Chromium UI an
   }
 }, 60_000);
 
-it("restores a cancelled Home reference from IndexedDB after reload and degrades explicitly when it is missing", async () => {
+it("restores a cancelled workspace-entry Home reference from IndexedDB after reload and degrades explicitly when it is missing", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
     const page = await browser.newPage({ viewport: { width: 1080, height: 700 } });
-    page.setDefaultTimeout(5000);
+    page.setDefaultTimeout(8000);
     const activity: Activity[] = [];
     await Promise.all([
       routeBuiltWorkbench(page, activity),
-      installWelcomeOriginalFixtureHost(page, activity, { hangEnhance: true }),
+      installWelcomeOriginalFixtureHost(page, activity, {
+        hangEnhance: true,
+        holdTurn: true,
+        persistProjectsInSession: true,
+      }),
     ]);
     await page.goto(WORKBENCH_ORIGIN);
+    await page.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
     const prompt = "做一个 2D 像素风霓虹屋顶跳跃游戏";
     const input = page.locator("#inp-welcome-hero-idea");
     await input.fill(prompt);
     const file = { name: "keep-home-reference.png", mimeType: "image/png", buffer: REFERENCE_PNG };
     const fileInput = page.locator("#home-composer-tools-slot #inp-composer-file");
-    const attachments = page.locator("#home-attachments-slot .composer-att-chip");
+    const homeAttachments = page.locator("#home-attachments-slot .composer-att-chip");
     await fileInput.setInputFiles(file);
-    await attachments.waitFor();
+    await homeAttachments.waitFor();
     await fileInput.setInputFiles(file);
     await page.getByText("这张参考图已添加", { exact: true }).waitFor();
-    expect(await attachments.count()).toBe(1);
-    await page.locator("#btn-welcome-hero-create").click();
-    await expect.poll(() => activity.filter((entry) => entry.kind === "enhance").length).toBe(1);
-    await page.locator("#btn-welcome-original-cancel").click();
-    const recovery = page.locator("#welcome-original-recovery");
-    await page.reload();
-    await recovery.waitFor();
-    await recovery.locator('[data-welcome-recovery-action="restore_input"]').click();
-    await attachments.waitFor();
-    expect(await input.inputValue()).toBe(prompt);
-    expect(await attachments.locator("img").getAttribute("src")).toBe(`data:image/png;base64,${REFERENCE_PNG.toString("base64")}`);
-    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(1);
-    expect(activity.filter((entry) => entry.kind === "create" || entry.kind === "turn")).toEqual([]);
+    expect(await homeAttachments.count()).toBe(1);
 
+    // Item 95: enters workspace immediately (0 enhance, 1 create, 1 turn carrying the reference PNG).
+    await page.locator("#btn-welcome-hero-create").click();
+    await expect.poll(() => page.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("workspace");
+    await expect.poll(() => activity.filter((entry) => entry.kind === "turn").length).toBe(1);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(0);
+    expect(activity.filter((entry) => entry.kind === "create")).toHaveLength(1);
+    expect(activity.find((entry) => entry.kind === "turn")?.request.userAttachments?.map((a) => a.name)).toEqual([
+      "keep-home-reference.png",
+    ]);
+
+    // Cancel the running first turn inside the workspace; draft text & image are restored cleanly.
+    const cancelTurnBtn = page.locator("#btn-cancel-turn");
+    await cancelTurnBtn.waitFor({ state: "visible" });
+    await cancelTurnBtn.click();
+    await expect.poll(() => activity.filter((entry) => entry.kind === "cancel-turn").length).toBe(1);
+    await expect.poll(() => page.locator("#composer-input").inputValue()).toBe(prompt);
+    const wsAttachments = page.locator("#composer-attachments-row .composer-att-chip");
+    await wsAttachments.waitFor({ state: "visible" });
+
+    // Reload: Home recovery card offers v0 reopen with 0 automatic outbound calls; reopening restores IDB image!
+    await page.reload();
+    await page.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
+    const recovery = page.locator("#welcome-original-recovery");
+    await recovery.waitFor({ state: "visible" });
+    expect(await recovery.getAttribute("data-recovery-stage")).toBe("v0");
+    expect(await recovery.getAttribute("data-recovery-schema")).toBe("2");
+    expect(activity.filter((entry) => entry.kind === "turn")).toHaveLength(1);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(0);
+
+    await recovery.locator('[data-welcome-recovery-action="open_project"]').click();
+    await expect.poll(() => page.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("workspace");
+    await wsAttachments.waitFor({ state: "visible" });
+    expect(await page.locator("#composer-input").inputValue()).toBe(prompt);
+    expect(await wsAttachments.locator("img").getAttribute("src")).toBe(
+      `data:image/png;base64,${REFERENCE_PNG.toString("base64")}`,
+    );
+    expect(activity.filter((entry) => entry.kind === "turn")).toHaveLength(1);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(0);
+
+    // Delete underlying IndexedDB attachment payload -> reload -> reopen degrades explicitly without silent auto-send!
     await page.evaluate(() => new Promise<void>((resolve, reject) => {
       const request = indexedDB.deleteDatabase("pressmake-welcome-attachments-v1");
       request.onsuccess = () => resolve();
       request.onerror = () => reject(request.error);
     }));
     await page.reload();
-    await recovery.locator('[data-welcome-recovery-action="restore_input"]').click();
-    await recovery.locator('[data-welcome-recovery-action="continue_without_images"]').waitFor();
-    await recovery.locator('[data-welcome-recovery-action="reattach_images"]').click();
-    await expect.poll(() => input.inputValue()).toBe(prompt);
-    expect(await attachments.count()).toBe(0);
-    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(1);
+    await page.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
+    await recovery.waitFor({ state: "visible" });
+    await recovery.locator('[data-welcome-recovery-action="open_project"]').click();
+    await expect.poll(() => page.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("workspace");
+    await page.getByText("上次附带的参考图未能恢复。请重新添加参考图，或选择仅用文字继续。", { exact: true }).first().waitFor();
+    await page.getByRole("button", { name: "仅用文字继续", exact: true }).click();
+    expect(await page.locator("#composer-input").inputValue()).toBe(prompt);
+    expect(await wsAttachments.count()).toBe(0);
+    expect(activity.filter((entry) => entry.kind === "turn")).toHaveLength(1);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(0);
   } finally {
     await browser.close();
   }
-});
+}, 45_000);
 
 it("keeps a new 3D brief original and sends it to project storage through preload", async () => {
   const { executablePath } = await resolveChromiumBinary();
@@ -848,6 +911,13 @@ async function installWelcomeOriginalFixtureHost(
     emitDelta?: boolean;
     hangEnhance?: boolean;
     holdAfterDelta?: boolean;
+    connected?: boolean;
+    holdTurn?: boolean;
+    holdTurnMs?: number | null;
+    holdBeforeTurnAccepted?: boolean;
+    emitEarlyTurnEvents?: boolean;
+    emitLateAfterCancel?: boolean;
+    persistProjectsInSession?: boolean;
     initialProjects?: Array<{
       projectId: string;
       name: string;
@@ -857,6 +927,7 @@ async function installWelcomeOriginalFixtureHost(
       previewRev: number | null;
       creatorRequest?: string;
       firstPlayablePrompt?: string;
+      preparedOriginal?: boolean;
     }>;
   } = {},
 ): Promise<void> {
@@ -872,21 +943,40 @@ async function installWelcomeOriginalFixtureHost(
       const scope = { projectId: "welcome-orig-proj", projectSessionId: "welcome-orig-sess" };
       const values: TuningValues = Object.fromEntries(fixture.specs.map((spec) => [spec.key, spec.defaultValue]));
       type Revision = { revision: number; parentRevision: number | null; summary: string; sourceRev: string; createdAt: string };
-      const storedProjects = new Map<
-        string,
-        {
-          projectId: string;
-          name: string;
-          engineId: "phaser-2d" | "three-3d";
-          skeletonId: string;
-          workspaceDir: string;
-          revisions: Revision[];
-          preparedOriginal?: true;
-          creatorRequest?: string;
-          firstPlayablePrompt?: string;
+      type StoredProject = {
+        projectId: string;
+        name: string;
+        engineId: "phaser-2d" | "three-3d";
+        skeletonId: string;
+        workspaceDir: string;
+        revisions: Revision[];
+        preparedOriginal?: true;
+        creatorRequest?: string;
+        firstPlayablePrompt?: string;
+      };
+      const SESSION_STORAGE_KEY = "__pm_fixture_welcome_projects_v1__";
+      const storedProjects = new Map<string, StoredProject>();
+      const persistStoredProjects = () => {
+        if (!fixture.persistProjectsInSession) return;
+        try {
+          sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify([...storedProjects.entries()]));
+        } catch {
+          // ignore
         }
-      >();
+      };
+      if (fixture.persistProjectsInSession) {
+        try {
+          const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) as Array<[string, StoredProject]>;
+            for (const [k, v] of parsed) storedProjects.set(k, v);
+          }
+        } catch {
+          // ignore
+        }
+      }
       for (const proj of fixture.initialProjects) {
+        if (storedProjects.has(proj.workspaceDir)) continue;
         const revs: Revision[] = proj.previewRev
           ? [{ revision: proj.previewRev, parentRevision: null, summary: "Sealed v1", sourceRev: "1".padStart(64, "0"), createdAt: new Date().toISOString() }]
           : [];
@@ -897,12 +987,21 @@ async function installWelcomeOriginalFixtureHost(
           skeletonId: proj.skeletonId,
           workspaceDir: proj.workspaceDir,
           revisions: revs,
-          preparedOriginal: true,
+          ...(proj.preparedOriginal !== false ? { preparedOriginal: true as const } : {}),
           ...(proj.creatorRequest ? { creatorRequest: proj.creatorRequest } : {}),
           ...(proj.firstPlayablePrompt ? { firstPlayablePrompt: proj.firstPlayablePrompt } : {}),
         });
       }
+      persistStoredProjects();
+
       let activeDir: string | null = null;
+      let activeTurnState: {
+        attemptId: string;
+        turnToken: string;
+        projectId: string;
+        projectSessionId: string;
+        cancel: () => void;
+      } | null = null;
       let settings: AiSettings = {
         activeEngine: "pi-byok",
         byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
@@ -920,8 +1019,9 @@ async function installWelcomeOriginalFixtureHost(
         const proj = storedProjects.get(activeDir);
         if (!proj) return null;
         const revision = proj.revisions.length;
+        const sessionId = `${scope.projectSessionId}-${proj.projectId}`;
         return {
-          projectSessionId: `${scope.projectSessionId}-${proj.projectId}`,
+          projectSessionId: sessionId,
           project: {
             projectId: proj.projectId,
             name: proj.name,
@@ -946,7 +1046,15 @@ async function installWelcomeOriginalFixtureHost(
           preview: null,
           busyByOtherProcess: false,
           needsRepair: false,
-          activeTurn: null,
+          activeTurn: activeTurnState && activeTurnState.projectId === proj.projectId
+            ? {
+                attemptId: activeTurnState.attemptId,
+                kind: "create" as const,
+                startedAt: new Date().toISOString(),
+                status: "running" as const,
+                turnToken: activeTurnState.turnToken,
+              }
+            : null,
           costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalUsd: 0 },
         };
       }
@@ -970,12 +1078,12 @@ async function installWelcomeOriginalFixtureHost(
           getAiSettings: async () => settings,
           saveAiSettings: async (patch: Partial<AiSettings>) => (settings = { ...settings, ...patch }),
           getByokPresets: async () => [],
-          listConfiguredProviders: async () => ["openai"],
+          listConfiguredProviders: async () => (fixture.connected ? ["openai"] : []),
           probeCodexStatus: async () => null,
           probeClaudeCodeStatus: async () => null,
           listEngineCatalog: async () => [],
-          listManagedProjects: async () =>
-            [...storedProjects.values()].map((p) => ({
+          listManagedProjects: async () => {
+            const items = [...storedProjects.values()].map((p) => ({
               projectId: p.projectId,
               name: p.name,
               engineId: p.engineId,
@@ -983,9 +1091,21 @@ async function installWelcomeOriginalFixtureHost(
               workspaceDir: p.workspaceDir,
               updatedAt: new Date().toISOString(),
               previewRev: p.revisions.length || null,
-            })),
+            }));
+            const winFlag = window as unknown as { __PM_FIXTURE_HOLD_NEXT_LIST__?: boolean };
+            if (winFlag.__PM_FIXTURE_HOLD_NEXT_LIST__) {
+              winFlag.__PM_FIXTURE_HOLD_NEXT_LIST__ = false;
+              await new Promise<void>((resolve) => {
+                window.addEventListener("release-stale-list-fixture", () => resolve(), { once: true });
+              });
+            }
+            return items;
+          },
           getProjectState: async () => snapshot(),
-          getChatHistory: async () => ({ items: [], adapterKind: "mock", revision: 0 }),
+          getChatHistory: async () => {
+            const proj = activeDir ? storedProjects.get(activeDir) : null;
+            return { items: [], adapterKind: "mock", revision: proj?.revisions.length ?? 0 };
+          },
           listProjectSkills: async () => [],
           listWorkspaceFiles: async () => [],
           getProjectStorageStats: async () => null,
@@ -1064,21 +1184,31 @@ async function installWelcomeOriginalFixtureHost(
           createManagedProject: async (request: CreateRequest) => {
             const prep = request.preparationId ? preparedPlans.get(request.preparationId) : undefined;
             const slug = request.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "sunlit-cove";
-            const dir = `/fixture/managed/${slug}-${request.originalRecovery?.creationId ?? request.preparationId ?? Date.now().toString(36)}`;
+            const idSuffix = request.instantOriginal?.creationId ?? request.originalRecovery?.creationId ?? request.preparationId ?? Date.now().toString(36);
+            const dir = `/fixture/managed/${slug}-${idSuffix}`;
             const existing = storedProjects.get(dir);
             if (existing) {
-              if (!existing.preparedOriginal || existing.engineId !== request.engineId ||
+              if (request.instantOriginal) {
+                const idMatches = !request.instantOriginal.projectId || existing.projectId === request.instantOriginal.projectId;
+                const promptMatches = Boolean(request.instantOriginal.projectId) || existing.creatorRequest === request.initialPrompt;
+                if (existing.engineId !== request.engineId || !idMatches || !promptMatches) {
+                  throw new Error("Instant original identity mismatch [INSTANT_PROJECT_MISMATCH]");
+                }
+              } else if (!existing.preparedOriginal || existing.engineId !== request.engineId ||
                   existing.creatorRequest !== request.initialPrompt ||
                   (request.originalRecovery?.projectId && existing.projectId !== request.originalRecovery.projectId)) {
                 throw new Error("Existing project does not match the prepared original");
               }
               await record({ kind: "open", projectDir: dir });
             } else {
+              if (request.instantOriginal?.verifyOnly) {
+                throw new Error("Instant original project absent [INSTANT_PROJECT_ABSENT]");
+              }
               if (request.originalRecovery?.verifyOnly || (request.preparationId && !prep)) {
                 throw new Error("Prepared project could not be verified");
               }
               await record({ kind: "create", request });
-              await new Promise((r) => setTimeout(r, 15));
+              await new Promise((r) => setTimeout(r, 8));
               storedProjects.set(dir, {
                 projectId: `proj-${storedProjects.size + 1}`,
                 name: request.name,
@@ -1090,6 +1220,7 @@ async function installWelcomeOriginalFixtureHost(
                 ...(request.initialPrompt ? { creatorRequest: request.initialPrompt } : {}),
                 ...(prep ? { firstPlayablePrompt: prep.expandedPrompt } : {}),
               });
+              persistStoredProjects();
             }
             activeDir = dir;
             return snapshot();
@@ -1103,6 +1234,41 @@ async function installWelcomeOriginalFixtureHost(
           closeProject: async () => {
             activeDir = null;
             return { ok: true };
+          },
+          renameProject: async (request: RenameActivityRequest) => {
+            await record({ kind: "rename", request });
+            if (request.projectSessionId) {
+              const proj = activeDir ? storedProjects.get(activeDir) : null;
+              if (!proj || proj.projectId !== request.projectId) {
+                throw new Error("Active project session mismatch");
+              }
+              if (request.expectedName !== undefined && proj.name !== request.expectedName) {
+                const err = new Error(`项目名称已变更为「${proj.name}」，请刷新确认后重试。`) as Error & { code?: string };
+                err.code = "RENAME_NAME_CONFLICT";
+                throw err;
+              }
+              proj.name = request.name;
+              persistStoredProjects();
+              return snapshot();
+            }
+            if (!request.workspaceDir) throw new Error("Missing workspaceDir for inactive rename");
+            const proj = storedProjects.get(request.workspaceDir);
+            if (!proj || proj.projectId !== request.projectId) {
+              throw new Error("Inactive project not found");
+            }
+            if (request.expectedName !== undefined && proj.name !== request.expectedName) {
+              const err = new Error(`项目名称已变更为「${proj.name}」，请刷新确认后重试。`) as Error & { code?: string };
+              err.code = "RENAME_NAME_CONFLICT";
+              throw err;
+            }
+            proj.name = request.name;
+            persistStoredProjects();
+            return {
+              projectId: proj.projectId,
+              workspaceDir: proj.workspaceDir,
+              name: proj.name,
+              updatedAt: new Date().toISOString(),
+            };
           },
           startPreview: async (req: { revision?: number; seed?: number; sceneId?: string }) => {
             const proj = activeDir ? storedProjects.get(activeDir) : null;
@@ -1121,10 +1287,172 @@ async function installWelcomeOriginalFixtureHost(
               isPrebuiltSample: revision === null,
             };
           },
+          startDraftPreview: async (request: {
+            expectedBaseRevision: number;
+            expectedBaseCasVersion: number;
+            candidateId?: string;
+          }) => {
+            await record({
+              kind: "draft",
+              expectedBaseRevision: request.expectedBaseRevision,
+              expectedBaseCasVersion: request.expectedBaseCasVersion,
+              ...(request.candidateId ? { candidateId: request.candidateId } : {}),
+            });
+            const proj = activeDir ? storedProjects.get(activeDir) : null;
+            const baseRevision = proj?.revisions.length || null;
+            return {
+              isDraft: true,
+              draftId: request.candidateId ?? "draft-test",
+              draftGeneration: 1,
+              baseRevision,
+              projectSessionId: `${scope.projectSessionId}-${proj?.projectId ?? "none"}`,
+              seed: fixture.seed,
+              sceneId: fixture.scene,
+              baseUrl: `${fixture.stageOrigin}/draft`,
+              origin: fixture.stageOrigin,
+              bridgeNonce: "creator-journey-nonce",
+              frameAncestorsOrigin: location.origin,
+              artifactDigestHex: "c".repeat(64),
+            };
+          },
+          stopDraftPreview: async () => {
+            await record({ kind: "stop-draft" });
+            return { ok: true, stoppedActiveDraft: true };
+          },
+          settleDraftPreview: async () => ({ ok: true }),
+          cancelActiveTurn: async (req?: { projectId?: string; projectSessionId?: string; turnToken?: string }) => {
+            await record({
+              kind: "cancel-turn",
+              ...(req?.projectId ? { projectId: req.projectId } : {}),
+              ...(req?.projectSessionId ? { projectSessionId: req.projectSessionId } : {}),
+              ...(req?.turnToken ? { turnToken: req.turnToken } : {}),
+            });
+            if (activeTurnState) {
+              const target = activeTurnState;
+              target.cancel();
+              return { outcome: "cancelled" };
+            }
+            return { outcome: "no_active_turn" };
+          },
           submitAgentTurn: async (request: TurnRequest) => {
+            const registration = fixture.holdBeforeTurnAccepted
+              ? new Promise<void>((resolve) => window.addEventListener("accept-turn-fixture", () => resolve(), { once: true }))
+              : Promise.resolve();
             await record({ kind: "turn", request });
+            await registration;
             const proj = activeDir ? storedProjects.get(activeDir) : null;
             if (!proj) throw new Error("No active project");
+            const sessionId = `${scope.projectSessionId}-${proj.projectId}`;
+            const attemptId = `attempt-${++seq}`;
+            onEvent?.({
+              projectId: proj.projectId,
+              projectSessionId: sessionId,
+              seq: ++seq,
+              turnToken: request.turnToken,
+              event: { type: "turn_started", attemptId },
+            });
+            if (fixture.holdTurn) {
+              return await new Promise((resolve) => {
+                let settled = false;
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                const finishCancelled = () => {
+                  if (settled) return;
+                  settled = true;
+                  if (timer) clearTimeout(timer);
+                  activeTurnState = null;
+                  onEvent?.({
+                    projectId: proj.projectId,
+                    projectSessionId: sessionId,
+                    seq: ++seq,
+                    turnToken: request.turnToken,
+                    event: { type: "turn_failed", code: "CANCELLED", message: "已取消本轮生成" },
+                  });
+                  resolve({ committed: false, errorCode: "CANCELLED", errorMessage: "已取消本轮生成" });
+                  if (fixture.emitLateAfterCancel) {
+                    setTimeout(() => {
+                      onEvent?.({
+                        projectId: proj.projectId,
+                        projectSessionId: sessionId,
+                        seq: ++seq,
+                        turnToken: request.turnToken,
+                        event: { type: "assistant_delta", text: "LATE_FENCED_SHOULD_NOT_APPEAR" },
+                      });
+                      onEvent?.({
+                        projectId: proj.projectId,
+                        projectSessionId: sessionId,
+                        seq: ++seq,
+                        turnToken: request.turnToken,
+                        event: {
+                          type: "candidate_preview_ready",
+                          candidateId: "22222222-2222-4222-8222-222222222222",
+                          artifactDigestHex: "f".repeat(64),
+                          verified: true,
+                        },
+                      });
+                    }, 30);
+                  }
+                };
+                const finishCommitted = () => {
+                  if (settled) return;
+                  settled = true;
+                  if (timer) clearTimeout(timer);
+                  activeTurnState = null;
+                  const revNum = proj.revisions.length + 1;
+                  const entry = {
+                    revision: revNum,
+                    parentRevision: revNum === 1 ? null : revNum - 1,
+                    sourceRev: String(revNum).padStart(64, "0"),
+                    summary: "First playable committed",
+                    createdAt: new Date().toISOString(),
+                  };
+                  proj.revisions.push(entry);
+                  persistStoredProjects();
+                  onEvent?.({
+                    projectId: proj.projectId,
+                    projectSessionId: sessionId,
+                    seq: ++seq,
+                    turnToken: request.turnToken,
+                    event: { type: "turn_committed" },
+                  });
+                  resolve({ committed: true, revision: entry, assistantMessage: "首版可玩原型已完成" });
+                };
+                activeTurnState = {
+                  attemptId,
+                  turnToken: request.turnToken,
+                  projectId: proj.projectId,
+                  projectSessionId: sessionId,
+                  cancel: finishCancelled,
+                };
+                window.addEventListener("release-turn-fixture", () => finishCommitted(), { once: true });
+                if (fixture.emitEarlyTurnEvents) {
+                  setTimeout(() => {
+                    if (settled) return;
+                    onEvent?.({
+                      projectId: proj.projectId,
+                      projectSessionId: sessionId,
+                      seq: ++seq,
+                      turnToken: request.turnToken,
+                      event: { type: "assistant_delta", text: "正在搭建写实 F1 赛道与车辆物理…" },
+                    });
+                    onEvent?.({
+                      projectId: proj.projectId,
+                      projectSessionId: sessionId,
+                      seq: ++seq,
+                      turnToken: request.turnToken,
+                      event: {
+                        type: "candidate_preview_ready",
+                        candidateId: "11111111-1111-4111-8111-111111111112",
+                        artifactDigestHex: "c".repeat(64),
+                        verified: true,
+                      },
+                    });
+                  }, 40);
+                }
+                if (fixture.holdTurnMs !== null) {
+                  timer = setTimeout(() => finishCommitted(), fixture.holdTurnMs);
+                }
+              });
+            }
             const revNum = proj.revisions.length + 1;
             const entry = {
               revision: revNum,
@@ -1134,8 +1462,7 @@ async function installWelcomeOriginalFixtureHost(
               createdAt: new Date().toISOString(),
             };
             proj.revisions.push(entry);
-            const sessionId = `${scope.projectSessionId}-${proj.projectId}`;
-            onEvent?.({ projectId: proj.projectId, projectSessionId: sessionId, seq: ++seq, turnToken: request.turnToken, event: { type: "turn_started" } });
+            persistStoredProjects();
             onEvent?.({ projectId: proj.projectId, projectSessionId: sessionId, seq: ++seq, turnToken: request.turnToken, event: { type: "turn_committed" } });
             return { committed: true, revision: entry, assistantMessage: "首版可玩原型已完成" };
           },
@@ -1154,12 +1481,19 @@ async function installWelcomeOriginalFixtureHost(
       emitDelta: opts.emitDelta ?? true,
       hangEnhance: opts.hangEnhance ?? false,
       holdAfterDelta: opts.holdAfterDelta ?? false,
+      connected: opts.connected ?? true,
+      holdTurn: opts.holdTurn ?? false,
+      holdTurnMs: opts.holdTurnMs === undefined ? 47_000 : opts.holdTurnMs,
+      holdBeforeTurnAccepted: opts.holdBeforeTurnAccepted ?? false,
+      emitEarlyTurnEvents: opts.emitEarlyTurnEvents ?? false,
+      emitLateAfterCancel: opts.emitLateAfterCancel ?? false,
+      persistProjectsInSession: opts.persistProjectsInSession ?? false,
       initialProjects: opts.initialProjects ?? [],
     },
   );
 }
 
-it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cancels, and opens sealed v1 without another turn", async () => {
+it("Item 95: enters workspace < 1000ms with 0 prepare-original, survives 47s turn stall with scoped delta/candidate & real cancel + terminal fence, and renames safely in titlebar & Hub", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({
     headless: true,
@@ -1167,10 +1501,11 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
     ...(executablePath ? { executablePath } : {}),
   });
   try {
-    // 1. Original 2D AND 3D full journey with fixed-delay provider + streaming delta + real gameplay input
+    // 1. Instant 2D (with reference PNG) AND F1 3D creation -> < 1000ms workspace paint, 0 enhance calls, real gameplay input!
+    const workspaceEntrySamplesMs: number[] = [];
     for (const tc of [
-      { prompt: "做一个 2D 像素风霓虹屋顶跳跃游戏", expectedEngine: "phaser-2d", expectedTitle: "Neon Rooftop 2D" },
-      { prompt: "做一个 3D 极光雪山机甲竞速游戏", expectedEngine: "three-3d", expectedTitle: "Aurora Mech 3D" },
+      { prompt: "做一个 2D 像素风霓虹屋顶跳跃游戏", expectedEngine: "phaser-2d", expectedTitle: "2D 像素风霓虹屋顶跳跃游戏", attachImage: true },
+      { prompt: "帮我做个写实f1赛车游戏", expectedEngine: "three-3d", expectedTitle: "写实 F1 赛车游戏", attachImage: false },
     ] as const) {
       const page = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
       page.setDefaultTimeout(8000);
@@ -1179,70 +1514,279 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
       page.on("pageerror", (error) => pageErrors.push(error.message));
       await Promise.all([
         routeBuiltWorkbench(page, activity),
-        installWelcomeOriginalFixtureHost(page, activity, { delayMs: 140, holdAfterDelta: true }),
+        // Hang enhancePrompt forever: if the new path ever calls prepare-original, this test will fail!
+        installWelcomeOriginalFixtureHost(page, activity, { hangEnhance: true }),
       ]);
       await page.goto(WORKBENCH_ORIGIN);
       await page.evaluate(() =>
         (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
       );
 
-      const input = page.locator("#inp-welcome-hero-idea");
-      const status = page.locator("#welcome-original-status");
-      const statusText = page.locator("#welcome-original-status-text");
-      const cancelBtn = page.locator("#btn-welcome-original-cancel");
-
-      // Attach a reference image on Home via the shared #inp-composer-file slot for the 2D test case
-      if (tc.expectedEngine === "phaser-2d") {
+      if (tc.attachImage) {
         await page.locator("#home-composer-tools-slot #inp-composer-file").setInputFiles({
           name: "home-ref.png",
           mimeType: "image/png",
-          buffer: Buffer.from(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1kAAAAASUVORK5CYII=",
-            "base64",
-          ),
+          buffer: REFERENCE_PNG,
         });
         await page.locator("#home-attachments-slot .composer-att-chip").waitFor({ state: "visible" });
       }
 
-      await input.fill(tc.prompt);
-      // Rapid double-submit via click + synchronous second form submit must deduplicate to strictly 1 prepare-original
-      await page.locator("#btn-welcome-hero-create").click();
-      await page.evaluate(() => {
+      await page.locator("#inp-welcome-hero-idea").fill(tc.prompt);
+
+      // Measure real tWorkspace - t0 via rAF until workspace surface, non-hidden/inert panes, and derived project name are painted.
+      const workspaceMs = await page.evaluate(async (expectedTitle: string) => {
+        const t0 = performance.now();
+        document.getElementById("btn-welcome-hero-create")?.click();
+        // Rapid double-submit in same tick must deduplicate to strictly 1 create & 1 turn.
         document.getElementById("welcome-hero-form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-      });
-      await status.waitFor({ state: "visible" });
-      expect(await status.getAttribute("role")).toBe("status");
-      expect(await cancelBtn.isVisible()).toBe(true);
+        return await new Promise<number>((resolve, reject) => {
+          const deadline = performance.now() + 5000;
+          const check = () => {
+            const appWin = document.getElementById("appWindow");
+            const ws = document.getElementById("creator-workspace");
+            const topName = document.getElementById("top-project-name")?.textContent?.trim();
+            const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
+            const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+            if (
+              appWin?.getAttribute("data-surface") === "workspace" &&
+              ws &&
+              !ws.hidden &&
+              !ws.hasAttribute("inert") &&
+              topName === expectedTitle &&
+              (chatRect?.width ?? 0) > 100 &&
+              (stageRect?.width ?? 0) > 100
+            ) {
+              resolve(performance.now() - t0);
+              return;
+            }
+            if (performance.now() > deadline) {
+              reject(new Error(`Timed out waiting for workspace paint (surface=${appWin?.getAttribute("data-surface")}, topName=${topName})`));
+              return;
+            }
+            requestAnimationFrame(check);
+          };
+          requestAnimationFrame(check);
+        });
+      }, tc.expectedTitle);
 
-      // First valid delta updates status text honestly to "模型已开始返回" without fake percentages
-      await expect.poll(() => statusText.textContent(), { timeout: 4000 }).toContain("模型已开始返回");
-      expect(await statusText.textContent()).not.toContain("%");
-      await page.evaluate(() => window.dispatchEvent(new Event("release-plan-fixture")));
+      workspaceEntrySamplesMs.push(workspaceMs);
+      expect(workspaceMs).toBeLessThan(1000);
 
-      // Completes with strictly 1 prepare-original, 1 createManagedProject (correct engine), 1 submitAgentTurn (sealed firstPlayablePrompt)
+      // Wait for first turn commit and verify real gameplay input on stage!
       const stage = page.frameLocator("#stage-frame");
       await expect.poll(() => stage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
-      expect(activity.filter((a) => a.kind === "enhance")).toHaveLength(1);
+      expect(activity.filter((a) => a.kind === "enhance")).toHaveLength(0);
       expect(activity.filter((a) => a.kind === "create")).toHaveLength(1);
       expect(activity.find((a) => a.kind === "create")).toMatchObject({
-        request: { engineId: tc.expectedEngine, skeletonId: "blank", name: tc.expectedTitle },
+        request: {
+          engineId: tc.expectedEngine,
+          skeletonId: "blank",
+          name: tc.expectedTitle,
+          autoBootstrapV1: false,
+          instantOriginal: { creationId: expect.stringMatching(/^[0-9a-f-]{36}$/i) },
+        },
       });
       const turns = activity.filter((a) => a.kind === "turn");
       expect(turns).toHaveLength(1);
-      expect(turns[0]!.request.prompt).toContain(`Sealed first-playable plan for ${tc.expectedTitle}`);
-      if (tc.expectedEngine === "phaser-2d") {
+      expect(turns[0]!.request.prompt).toContain(tc.prompt);
+      expect(turns[0]!.request.originalPrompt).toBe(tc.prompt);
+      if (tc.attachImage) {
         expect(turns[0]!.request.userAttachments?.map((a) => a.name)).toEqual(["home-ref.png"]);
       }
 
-      // Real stage input changes live game state!
+      // Publish compositor hit-test regions after the iframe mounts from newly unhidden workspace.
+      await page.screenshot();
       await stage.getByRole("button", { name: "Play", exact: true }).click();
       await stage.getByRole("button", { name: "Move", exact: true }).click();
       await expect.poll(() => stage.locator("#game-run").textContent()).toBe("playing / moves: 1");
       expect(pageErrors).toEqual([]);
       await page.close();
     }
+    const sortedWs = [...workspaceEntrySamplesMs].sort((a, b) => a - b);
+    console.info(
+      `[Item 95 browser workspace entry n=${sortedWs.length}] samples=${sortedWs.map((v) => `${v.toFixed(1)}ms`).join(", ")} max=${sortedWs.at(-1)!.toFixed(1)}ms p95=${percentile(sortedWs, 0.95).toFixed(1)}ms`,
+    );
 
-    // 2. v1 restart recovery: zero automatic outbound calls on boot; clicking "打开试玩" opens v1 directly with 0 AI calls!
+    // 2. 47s provider stall in workspace + scoped early delta & verifiable candidate preview + in-flight active/inactive rename + stale list protection + real cancel + terminal fence!
+    const stallPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
+    stallPage.setDefaultTimeout(8000);
+    const stallActivity: Activity[] = [];
+    const stallErrors: string[] = [];
+    stallPage.on("pageerror", (error) => stallErrors.push(error.message));
+    const inactiveDir = "/fixture/managed/harbor-other-11111111-1111-4111-8111-111111111111";
+    await Promise.all([
+      routeBuiltWorkbench(stallPage, stallActivity),
+      installWelcomeOriginalFixtureHost(stallPage, stallActivity, {
+        hangEnhance: true,
+        holdTurn: true,
+        holdTurnMs: null,
+        emitEarlyTurnEvents: true,
+        emitLateAfterCancel: true,
+        initialProjects: [
+          {
+            projectId: "proj-inactive-hub",
+            name: "旧海港草稿",
+            engineId: "phaser-2d",
+            skeletonId: "sunlit-cove",
+            workspaceDir: inactiveDir,
+            previewRev: 1,
+            preparedOriginal: false,
+          },
+        ],
+      }),
+    ]);
+    await stallPage.goto(WORKBENCH_ORIGIN);
+    await stallPage.evaluate(() =>
+      (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
+    );
+
+    await stallPage.locator("#inp-welcome-hero-idea").fill("帮我做个写实f1赛车游戏");
+    await stallPage.locator("#btn-welcome-hero-create").click();
+    await expect.poll(() => stallPage.evaluate(() => document.getElementById("appWindow")?.getAttribute("data-surface"))).toBe("workspace");
+    await expect.poll(() => stallPage.locator("#top-project-name").textContent()).toBe("写实 F1 赛车游戏");
+    expect(stallActivity.filter((a) => a.kind === "enhance")).toHaveLength(0);
+
+    // Scoped early delta + verifiable candidate preview mount while the 47s turn is still stalled!
+    await stallPage.getByText("正在搭建写实 F1 赛道与车辆物理…", { exact: false }).waitFor({ state: "visible" });
+    const observedProviderStallAt = performance.now();
+    await expect.poll(() => stallActivity.filter((a) => a.kind === "draft" && a.candidateId === "11111111-1111-4111-8111-111111111112").length).toBe(1);
+    const stallStage = stallPage.frameLocator("#stage-frame");
+    await expect.poll(() => stallStage.locator("#game-revision").textContent(), { timeout: 6000 }).toBe("Draft");
+
+    // Active-turn Titlebar rename: Escape cancel, IME Enter ignored, literal <img> + emoji + F1 + spaces, double-trigger dedup, and stale listManagedProjects protection!
+    const complexName = "摩纳哥夜赛 F1 🏎️ <img>  特辑";
+    await stallPage.locator("#btn-rename-project-top").click();
+    const titlebarInput = stallPage.locator("#inp-rename-project-top");
+    await titlebarInput.waitFor({ state: "visible" });
+    await titlebarInput.fill("临时放弃名字");
+    await titlebarInput.press("Escape");
+    await expect.poll(() => stallPage.locator("#tb-rename-editor").isHidden()).toBe(true);
+    expect(await stallPage.locator("#top-project-name").textContent()).toBe("写实 F1 赛车游戏");
+    expect(stallActivity.filter((a) => a.kind === "rename")).toHaveLength(0);
+
+    await stallPage.locator("#btn-rename-project-top").click();
+    await titlebarInput.fill(complexName);
+    // Simulate IME Enter (keyCode 229) -> must NOT submit rename.
+    await titlebarInput.evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    await stallPage.waitForTimeout(40);
+    expect(stallActivity.filter((a) => a.kind === "rename")).toHaveLength(0);
+
+    // Hold the workbench's REAL refreshManagedProjects() list response (with OLD name) BEFORE committing rename so it arrives stale AFTER rename completes!
+    await stallPage.evaluate(() => {
+      (window as unknown as { __PM_FIXTURE_HOLD_NEXT_LIST__?: boolean }).__PM_FIXTURE_HOLD_NEXT_LIST__ = true;
+      void (window as unknown as { __PM_WORKBENCH_TEST__?: { refreshManagedProjects?: () => Promise<void> } })
+        .__PM_WORKBENCH_TEST__?.refreshManagedProjects?.();
+    });
+    // Rapid double-trigger (Enter + click Save in same turn) must send strictly 1 rename IPC!
+    await stallPage.evaluate(() => {
+      const inp = document.getElementById("inp-rename-project-top");
+      const btn = document.getElementById("btn-rename-project-save");
+      inp?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      btn?.click();
+    });
+    await expect.poll(() => stallPage.locator("#top-project-name").textContent()).toBe(complexName);
+    expect(stallActivity.filter((a) => a.kind === "rename")).toHaveLength(1);
+    expect(stallActivity.find((a) => a.kind === "rename")?.request).toMatchObject({
+      name: complexName,
+      expectedName: "写实 F1 赛车游戏",
+    });
+    // Literal <img> must be rendered as textContent with 0 injected <img> nodes, and document.title updated!
+    // Note: HTML spec collapses runs of ASCII whitespace in document.title getter.
+    expect(await stallPage.locator("#top-project-name img").count()).toBe(0);
+    expect(await stallPage.title()).toBe(`${complexName.replace(/\s+/g, " ")} — Press Make`);
+
+    // Release delayed stale listManagedProjects response -> must NOT revert the renamed project title in topbar OR Hub!
+    await stallPage.evaluate(() => window.dispatchEvent(new Event("release-stale-list-fixture")));
+    await stallPage.waitForTimeout(80);
+    expect(await stallPage.locator("#top-project-name").textContent()).toBe(complexName);
+
+    // Projects Hub: verify active card kept complexName AND rename the INACTIVE project card without switching away from the active project or cancelling its running turn!
+    await stallPage.locator("#btn-open-project-top").click();
+    const hubModal = stallPage.locator("#projects-hub-modal");
+    await expect.poll(() => hubModal.evaluate((el) => el.classList.contains("open"))).toBe(true);
+    expect(await stallPage.locator("#hub-project-grid .proj-card.active .proj-card-title").textContent()).toBe(complexName);
+    expect(await stallPage.locator("#hub-project-grid .proj-card.active .proj-card-title img").count()).toBe(0);
+    const inactiveCard = stallPage.locator(`[data-hub-project-dir="${inactiveDir}"]`);
+    await inactiveCard.getByRole("button", { name: "重命名", exact: true }).click();
+    const hubRenameInput = inactiveCard.locator(".proj-rename-row input");
+    await hubRenameInput.fill("海港灯塔 2D ⚓");
+    await hubRenameInput.press("Enter");
+    await expect.poll(() => inactiveCard.locator(".proj-card-title").textContent()).toBe("海港灯塔 2D ⚓");
+    expect(stallActivity.filter((a) => a.kind === "rename")).toHaveLength(2);
+    expect(stallActivity.filter((a) => a.kind === "rename")[1]!.request).toEqual({
+      projectId: "proj-inactive-hub",
+      workspaceDir: inactiveDir,
+      name: "海港灯塔 2D ⚓",
+      expectedName: "旧海港草稿",
+    });
+    await stallPage.locator("#btn-close-hub-modal").click();
+    // Active project & running turn are completely undisturbed!
+    expect(await stallPage.locator("#top-project-name").textContent()).toBe(complexName);
+    expect(await stallPage.locator("#btn-cancel-turn").isVisible()).toBe(true);
+
+    // Real cancel during the 47s stall + terminal fence drops late assistant_delta & candidate_preview_ready!
+    while (performance.now() - observedProviderStallAt < 47_000) {
+      expect(await stallPage.locator("#appWindow").getAttribute("data-surface")).toBe("workspace");
+      expect(await stallPage.locator("#btn-cancel-turn").isVisible()).toBe(true);
+      const remainingMs = 47_000 - (performance.now() - observedProviderStallAt);
+      if (remainingMs > 0) await stallPage.waitForTimeout(Math.min(1000, remainingMs + 1));
+    }
+    console.info(`[Item 95 browser provider stall] ${Math.round(performance.now() - observedProviderStallAt)}ms before cancellation`);
+    const draftsBeforeCancel = stallActivity.filter((a) => a.kind === "draft").length;
+    await stallPage.locator("#btn-cancel-turn").click();
+    await expect.poll(() => stallActivity.filter((a) => a.kind === "cancel-turn").length).toBe(1);
+    await expect.poll(() => stallPage.locator("#btn-cancel-turn").isHidden()).toBe(true);
+    // Wait past the fixture's 30ms late-event injection window.
+    await stallPage.waitForTimeout(160);
+    expect(await stallPage.locator("body").textContent()).not.toContain("LATE_FENCED_SHOULD_NOT_APPEAR");
+    expect(stallActivity.filter((a) => a.kind === "draft").length).toBe(draftsBeforeCancel);
+    expect(await stallPage.locator("#top-project-name").textContent()).toBe(complexName);
+    expect(stallActivity.filter((a) => a.kind === "enhance")).toHaveLength(0);
+    expect(stallErrors).toEqual([]);
+    await stallPage.close();
+
+    const preAcceptPage = await browser.newPage({ viewport: { width: 1080, height: 700 } });
+    const preAcceptActivity: Activity[] = [];
+    await Promise.all([
+      routeBuiltWorkbench(preAcceptPage, preAcceptActivity),
+      installWelcomeOriginalFixtureHost(preAcceptPage, preAcceptActivity, {
+        holdTurn: true,
+        holdBeforeTurnAccepted: true,
+        emitLateAfterCancel: true,
+      }),
+    ]);
+    await preAcceptPage.goto(WORKBENCH_ORIGIN);
+    const prompt = "做一个 2D 山谷观鸟游戏";
+    await preAcceptPage.locator("#inp-welcome-hero-idea").fill(prompt);
+    await preAcceptPage.locator("#btn-welcome-hero-create").click();
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "turn").length).toBe(1);
+    await preAcceptPage.locator("#btn-cancel-turn").click();
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "cancel-turn").length).toBe(1);
+    await preAcceptPage.evaluate(() => window.dispatchEvent(new Event("accept-turn-fixture")));
+    await expect.poll(() => preAcceptActivity.filter((a) => a.kind === "cancel-turn").length).toBe(2);
+    const submit = preAcceptActivity.find((a) => a.kind === "turn");
+    expect(submit?.request.turnToken).toBeTruthy();
+    expect(preAcceptActivity.filter((a) => a.kind === "cancel-turn").map((a) => a.turnToken))
+      .toEqual([submit?.request.turnToken, submit?.request.turnToken]);
+    await expect.poll(() => preAcceptPage.locator("#composer-input").inputValue()).toBe(prompt);
+    expect(preAcceptActivity.filter((a) => a.kind === "turn")).toHaveLength(1);
+    await preAcceptPage.close();
+  } finally {
+    await browser.close();
+  }
+}, 60_000);
+
+it("Legacy R5-A compatibility: seeded v1 restart recovery opens sealed v1 with 0 AI calls, and seeded reprepare_required still uses prepare-original", async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+  try {
+    // 1. Seeded schemaVersion: 1 v1 restart recovery: zero automatic outbound calls on boot; clicking "打开试玩" opens v1 directly with 0 AI calls!
     const recoveryPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
     const recoveryActivity: Activity[] = [];
     const savedDir = "/fixture/managed/aurora-mech-3d-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -1290,7 +1834,6 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
     const recoveryCard = recoveryPage.locator("#welcome-original-recovery");
     await recoveryCard.waitFor({ state: "visible" });
     await expect.poll(() => recoveryCard.getAttribute("data-recovery-stage")).toBe("v1");
-    // Zero automatic outbound AI, create, open, or turn calls on restart!
     expect(recoveryActivity.filter((a) => a.kind === "enhance" || a.kind === "create" || a.kind === "open" || a.kind === "turn")).toHaveLength(0);
 
     const currentHomeIdea = "Keep this unrelated idea in Home";
@@ -1304,82 +1847,46 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
     expect(await recoveryPage.locator("#inp-welcome-hero-idea").inputValue()).toBe(currentHomeIdea);
     await recoveryPage.close();
 
-    // 3. Assert same-frame DOM updates and sample frame latency on a warmed page.
-    const timingPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
-    const timingActivity: Activity[] = [];
+    // 2. Seeded schemaVersion: 1 expired prepared draft still supports explicit legacy prepare-original RPC!
+    const legacyPage = await browser.newPage({ viewport: { width: 1080, height: 700 }, reducedMotion: "reduce" });
+    const legacyActivity: Activity[] = [];
     await Promise.all([
-      routeBuiltWorkbench(timingPage, timingActivity),
-      installWelcomeOriginalFixtureHost(timingPage, timingActivity, { hangEnhance: true }),
+      routeBuiltWorkbench(legacyPage, legacyActivity),
+      installWelcomeOriginalFixtureHost(legacyPage, legacyActivity, { delayMs: 80 }),
     ]);
-    await timingPage.goto(WORKBENCH_ORIGIN);
-    await timingPage.evaluate(() =>
+    await legacyPage.addInitScript(() => {
+      localStorage.setItem(
+        "pressmake.welcomeOriginalDraft.v1",
+        JSON.stringify({
+          schemaVersion: 1,
+          rawPrompt: "做一个 2D 像素风霓虹屋顶跳跃游戏",
+          decoratedPrompt: "做一个 2D 像素风霓虹屋顶跳跃游戏",
+          style: null,
+          stage: "prepared",
+          createdAtMs: Date.now() - 20 * 60 * 1000,
+          updatedAtMs: Date.now() - 20 * 60 * 1000,
+          expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+          preparedAtMs: Date.now() - 20 * 60 * 1000,
+          preparationExpiresAtMs: Date.now() - 60 * 1000,
+          preparationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          engineId: "phaser-2d",
+          projectName: "Neon Rooftop 2D",
+        }),
+      );
+    });
+    await legacyPage.goto(WORKBENCH_ORIGIN);
+    await legacyPage.evaluate(() =>
       (window as unknown as { __PM_WORKBENCH_TEST__?: { waitForInit?: () => Promise<void> } }).__PM_WORKBENCH_TEST__?.waitForInit?.(),
     );
-    await timingPage.locator("#inp-welcome-hero-idea").waitFor({ state: "visible" });
-
-    const samples = await timingPage.evaluate(async () => {
-      const input = document.getElementById("inp-welcome-hero-idea") as HTMLInputElement;
-      const form = document.getElementById("welcome-hero-form") as HTMLFormElement;
-      const submitBtn = document.getElementById("btn-welcome-hero-create") as HTMLButtonElement;
-      const status = document.getElementById("welcome-original-status") as HTMLElement;
-      const cancelBtn = document.getElementById("btn-welcome-original-cancel") as HTMLButtonElement;
-
-      const submitLatencies: number[] = [];
-      const cancelLatencies: number[] = [];
-
-      for (let i = 0; i < 24; i += 1) {
-        input.value = `做一个极光轨道解谜游戏 样本 ${i + 1}`;
-        const t0 = performance.now();
-        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-        if (status.classList.contains("hidden") || status.getAttribute("role") !== "status" ||
-            !status.getBoundingClientRect().height || cancelBtn.classList.contains("hidden")) {
-          throw new Error("Welcome feedback was not visible in the submit event");
-        }
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        submitLatencies.push(performance.now() - t0);
-
-        // On half the samples, let prepare-original enter in-flight "preparing" before cancelling so IPC cancel is also exercised.
-        if (i % 2 === 1) {
-          await new Promise<void>((resolve) => {
-            const waitPrep = () => {
-              if (status.getAttribute("data-stage") === "preparing") resolve();
-              else setTimeout(waitPrep, 2);
-            };
-            waitPrep();
-          });
-        }
-
-        const c0 = performance.now();
-        cancelBtn.click();
-        if (submitBtn.disabled || input.disabled || input.getAttribute("aria-busy") !== "false" ||
-            !cancelBtn.classList.contains("hidden") || status.getAttribute("data-stage") !== "cancelled") {
-          throw new Error("Welcome input did not unlock in the cancel event");
-        }
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        cancelLatencies.push(performance.now() - c0);
-      }
-      return { submitLatencies, cancelLatencies };
-    });
-
-    const sortedSubmit = [...samples.submitLatencies].sort((a, b) => a - b);
-    const sortedCancel = [...samples.cancelLatencies].sort((a, b) => a - b);
-    const submitP50 = percentile(sortedSubmit, 0.5);
-    const submitP95 = percentile(sortedSubmit, 0.95);
-    const cancelP50 = percentile(sortedCancel, 0.5);
-    const cancelP95 = percentile(sortedCancel, 0.95);
-    console.info(
-      `[R5-A timing n=${sortedSubmit.length}] submit->status p50=${submitP50.toFixed(2)}ms p95=${submitP95.toFixed(2)}ms | cancel->editable p50=${cancelP50.toFixed(2)}ms p95=${cancelP95.toFixed(2)}ms`,
-    );
-    expect(sortedSubmit.length).toBeGreaterThanOrEqual(20);
-    // Hosted CI gates the same-frame behavior above. Enforce frame scheduling latency
-    // in the isolated benchmark, where shared-runner frame throttling is out of scope.
-    if (process.env.PM_R5A_REQUIRE_TIMING === "1") {
-      expect(submitP95).toBeLessThanOrEqual(100);
-      expect(cancelP95).toBeLessThanOrEqual(100);
-    }
-    expect(timingActivity.filter((a) => a.kind === "cancel-enhance").length).toBeGreaterThanOrEqual(12);
-    expect(timingActivity.filter((a) => a.kind === "create" || a.kind === "turn")).toHaveLength(0);
-    await timingPage.close();
+    const legacyRecovery = legacyPage.locator("#welcome-original-recovery");
+    await legacyRecovery.waitFor({ state: "visible" });
+    await legacyRecovery.locator('[data-welcome-recovery-action="reprepare"]').click();
+    const legacyStage = legacyPage.frameLocator("#stage-frame");
+    await expect.poll(() => legacyStage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
+    expect(legacyActivity.filter((a) => a.kind === "enhance")).toHaveLength(1);
+    expect(legacyActivity.filter((a) => a.kind === "create")).toHaveLength(1);
+    expect(legacyActivity.filter((a) => a.kind === "turn")).toHaveLength(1);
+    await legacyPage.close();
   } finally {
     await browser.close();
   }
