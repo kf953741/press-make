@@ -176,7 +176,15 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
       try {
         const analyser = origCreateAnalyser.call(ctx);
         analyser.fftSize = 2048;
-        const rec = { ctx, analyser, buf: new Float32Array(analyser.fftSize), firstTime: null, lastTime: null, audible: false };
+        let peakAnalyser = null;
+        let peakBuf = null;
+        try {
+          const wide = origCreateAnalyser.call(ctx);
+          wide.fftSize = 32768;
+          peakAnalyser = wide;
+          peakBuf = new Float32Array(wide.fftSize);
+        } catch {}
+        const rec = { ctx, analyser, buf: new Float32Array(analyser.fftSize), peakAnalyser, peakBuf, firstTime: null, lastTime: null, audible: false };
         tracked.set(ctx, rec);
         records.push(rec);
         stats.contextsCreated++;
@@ -202,8 +210,12 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
         const ctx = this && this.context;
         if (destination && ctx && destination === ctx.destination) {
           const rec = track(ctx);
-          if (rec && this !== rec.analyser) {
-            origConnect.call(this, rec.analyser, typeof output === "number" ? output : 0);
+          if (rec && this !== rec.analyser && this !== rec.peakAnalyser) {
+            const outIdx = typeof output === "number" ? output : 0;
+            origConnect.call(this, rec.analyser, outIdx);
+            if (rec.peakAnalyser) {
+              try { origConnect.call(this, rec.peakAnalyser, outIdx); } catch {}
+            }
             stats.destinationConnections++;
           }
         }
@@ -216,8 +228,13 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
         const ctx = this.context;
         const rec = tracked.get(ctx);
         if (rec && destination === ctx.destination) {
-          if (typeof output === "number") origDisconnect.call(this, rec.analyser, output);
-          else origDisconnect.call(this, rec.analyser);
+          if (typeof output === "number") {
+            origDisconnect.call(this, rec.analyser, output);
+            if (rec.peakAnalyser) { try { origDisconnect.call(this, rec.peakAnalyser, output); } catch {} }
+          } else {
+            origDisconnect.call(this, rec.analyser);
+            if (rec.peakAnalyser) { try { origDisconnect.call(this, rec.peakAnalyser); } catch {} }
+          }
         }
       } catch {}
       return result;
@@ -238,13 +255,24 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
           if (rec.firstTime === null) rec.firstTime = t;
           rec.lastTime = t;
           origRead.call(rec.analyser, rec.buf);
-          let peak = 0;
+          let windowPeak = 0;
           let sq = 0;
           for (let i = 0; i < rec.buf.length; i++) {
             const v = rec.buf[i];
             const a = v < 0 ? -v : v;
-            if (a > peak) peak = a;
+            if (a > windowPeak) windowPeak = a;
             sq += v * v;
+          }
+          let peak = windowPeak;
+          if (rec.peakAnalyser && rec.peakBuf) {
+            try {
+              origRead.call(rec.peakAnalyser, rec.peakBuf);
+              for (let i = 0; i < rec.peakBuf.length; i++) {
+                const v = rec.peakBuf[i];
+                const a = v < 0 ? -v : v;
+                if (a > peak) peak = a;
+              }
+            } catch {}
           }
           if (!Number.isFinite(peak) || !Number.isFinite(sq)) continue;
           const rms = Math.sqrt(sq / rec.buf.length);
@@ -252,8 +280,8 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
           if (peak > stats.peak) stats.peak = peak;
           stats.sumRms += rms;
           if (rms > stats.maxRms) stats.maxRms = rms;
-          const audible = peak >= 0.005;
-          if (audible && !rec.audible) stats.activeTriggers++;
+          const audible = windowPeak >= 0.005;
+          if ((audible && !rec.audible) || (peak >= 0.005 && stats.activeTriggers === 0)) stats.activeTriggers++;
           rec.audible = audible;
         } catch {}
       }

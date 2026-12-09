@@ -2070,14 +2070,38 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     await p.locator("#btn-rail-home").click();
     const brief = p.locator("#inp-welcome-hero-idea");
+    const createBtn = p.locator("#btn-welcome-hero-create");
+    const statusBar = p.locator("#welcome-original-status");
+    const cancelBtn = p.locator("#btn-welcome-original-cancel");
     const idea = "做一款用影子交换时间的原创谜题";
     await brief.fill(idea);
+
+    // Dedicated cancel button cancels an in-flight preparation cleanly while keeping the primary button label stable.
     await brief.press("Enter");
-    await expect.poll(() => p.locator("#btn-welcome-hero-create").textContent()).toBe("取消准备");
+    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("preparing");
+    expect(await createBtn.textContent()).toBe("开始创作");
+    expect(await createBtn.isDisabled()).toBe(true);
+    expect(await cancelBtn.isVisible()).toBe(true);
+    expect(await cancelBtn.textContent()).toBe("取消");
+    await cancelBtn.click();
+    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("cancelled");
+    expect(await cancelBtn.isHidden()).toBe(true);
+    expect(await createBtn.isDisabled()).toBe(false);
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(1);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
+    expect(await brief.inputValue()).toBe(idea);
+
+    // Leaving and reopening Welcome also discards pending preparation without creating a project.
+    await brief.press("Enter");
+    await expect.poll(() => statusBar.getAttribute("data-stage")).toBe("preparing");
+    expect(await cancelBtn.isVisible()).toBe(true);
     await p.locator("#btn-welcome-resume").click();
     await p.locator("#btn-rail-home").click();
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
-    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(1);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(2);
+    expect(await cancelBtn.isHidden()).toBe(true);
+    expect(await createBtn.isDisabled()).toBe(false);
     expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
     expect(await brief.inputValue()).toBe(idea);
 

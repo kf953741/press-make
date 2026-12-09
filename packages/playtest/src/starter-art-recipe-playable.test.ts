@@ -1031,6 +1031,10 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
 
         if (vp.mobile) await page.tap("#btn-start");
         else await page.click("#btn-start");
+        await page.waitForFunction(() => {
+          const snap = (window as unknown as { __PRESSMAKE__?: { getSnapshot(): StarterSnap } }).__PRESSMAKE__?.getSnapshot();
+          return snap?.phase === "playing" && snap.metrics.audioUnlocked === true;
+        }, undefined, { timeout: 5_000, polling: 20 });
         await page.waitForTimeout(180);
 
         const playAudit = await auditHudDom(page);
@@ -1041,12 +1045,13 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         const quietPeak = Number((await readSnapshot(page)).metrics.audioOutputPeak ?? 0);
 
         // Trigger real gear turn and verify SwiftShader audio headroom & strict mute silence.
-        // Start an in-page 10ms sampler BEFORE the click/tap and align the 360ms capture
-        // window to movesUsed===1 so slow SwiftShader frames and Playwright IPC latency
-        // never miss the live audio resonance window.
+        // Start an in-page 10ms sampler BEFORE the click/tap, sample both the game snapshot and
+        // the wide-window host audio probe on every tick, and align the 360ms capture window to
+        // movesUsed===1 so slow SwiftShader frames and Playwright IPC latency never miss the peak.
         await page.evaluate(() => {
           const w = window as unknown as {
             __PRESSMAKE__: { getSnapshot(): StarterSnap };
+            __PRESSMAKE_HOST_AUDIO_PROBE__?: { read?: () => { peak?: number } };
             __PM_AUDIO_PEAK_CAPTURE__?: Promise<number>;
           };
           w.__PM_AUDIO_PEAK_CAPTURE__ = new Promise<number>((resolve) => {
@@ -1056,6 +1061,8 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
             const timer = window.setInterval(() => {
               const snap = w.__PRESSMAKE__.getSnapshot();
               peak = Math.max(peak, Number(snap.metrics.audioOutputPeak ?? 0));
+              const hostPeak = Number(w.__PRESSMAKE_HOST_AUDIO_PROBE__?.read?.()?.peak ?? 0);
+              if (Number.isFinite(hostPeak)) peak = Math.max(peak, hostPeak);
               const now = performance.now();
               if (moveObservedAt === null && Number(snap.metrics.movesUsed ?? 0) >= 1) {
                 moveObservedAt = now;

@@ -2770,7 +2770,7 @@ ${reason}`, 5400);
             isAiConnectionCurrent,
             recovered: Boolean(diskDraft),
           });
-        } else if (localPlayable || saved.pointers.previewRev !== null) {
+        } else if (localPlayable) {
           await activateNewProjectSnapshot(saved);
         } else {
           const willKeepDraft = saved.project.skeletonId !== "blank" || !context.settings.isAiReady();

@@ -138,3 +138,65 @@ test("prefers host-measured AnalyserNode audio and flags silent self-reported au
   expect(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN).toContain("__PRESSMAKE_HOST_AUDIO_PROBE__");
   expect(IN_PAGE_READ_HOST_AUDIO_PROBE_FN).toContain("__PRESSMAKE_HOST_AUDIO_PROBE__");
 });
+
+test("host audio probe retains wide-window peak across long main-thread stalls without fabricating silence", () => {
+  const runProbeCase = (samplesByFftSize: Record<number, number>) => {
+    const connected: unknown[] = [];
+    class FakeAudioNode {
+      context: FakeAudioContext;
+      constructor(ctx: FakeAudioContext) {
+        this.context = ctx;
+      }
+      connect(destination: unknown) {
+        connected.push(destination);
+        return destination;
+      }
+      disconnect() {}
+    }
+    class FakeAnalyserNode extends FakeAudioNode {
+      fftSize = 2048;
+      getFloatTimeDomainData(buf: Float32Array) {
+        buf.fill(0);
+        const val = samplesByFftSize[this.fftSize] ?? 0;
+        if (val !== 0) buf[0] = val;
+      }
+    }
+    class FakeAudioContext {
+      state = "running";
+      currentTime = 0.5;
+      destination: FakeAudioNode;
+      constructor() {
+        this.destination = new FakeAudioNode(this);
+      }
+      createAnalyser() {
+        return new FakeAnalyserNode(this);
+      }
+    }
+    const fakeWindow: Record<string, unknown> = {
+      AudioNode: FakeAudioNode,
+      AnalyserNode: FakeAnalyserNode,
+      BaseAudioContext: FakeAudioContext,
+      AudioContext: FakeAudioContext,
+      setInterval: () => 0,
+    };
+    const install = new Function("window", IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN) as (w: Record<string, unknown>) => void;
+    install(fakeWindow);
+    const Ctor = fakeWindow.AudioContext as typeof FakeAudioContext;
+    const ctx = new Ctor();
+    const gain = new FakeAudioNode(ctx);
+    gain.connect(ctx.destination);
+    const probe = fakeWindow.__PRESSMAKE_HOST_AUDIO_PROBE__ as { read: () => HostAudioObservation };
+    return { reading: probe.read(), connectedCount: connected.length };
+  };
+
+  // Short 42.7ms window decayed to 0.02 during a SwiftShader stall, while 32768-sample audio-thread buffer kept 0.42 peak.
+  const stalled = runProbeCase({ 2048: 0.02, 32768: 0.42 });
+  expect(stalled.connectedCount).toBe(3); // destination + 2048 analyser + 32768 peakAnalyser
+  expect(stalled.reading.peak).toBeCloseTo(0.42, 5);
+  expect(stalled.reading.activeTriggers).toBe(1);
+
+  // Silent / muted audio still reports exact zero peak and zero triggers.
+  const silent = runProbeCase({ 2048: 0, 32768: 0 });
+  expect(silent.reading.peak).toBe(0);
+  expect(silent.reading.activeTriggers).toBe(0);
+});

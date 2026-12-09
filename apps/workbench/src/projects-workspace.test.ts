@@ -1594,6 +1594,7 @@ function makeR5AHarness(opts?: {
   };
 
   let currentPreview: PreviewSessionInfo | null = null;
+  const setComposerPromptStyleSpy = vi.fn();
   const workspace = createProjectsWorkspace({
     dom: dom as never,
     state,
@@ -1622,7 +1623,7 @@ function makeR5AHarness(opts?: {
       clearWelcomePromptStyle: () => {
         welcomeStyle = null;
       },
-      setComposerPromptStyle: vi.fn(),
+      setComposerPromptStyle: setComposerPromptStyleSpy,
     } as never,
     settings: {
       t: (key: string) => key,
@@ -1740,6 +1741,7 @@ function makeR5AHarness(opts?: {
     ensureV1Calls,
     mountCalls,
     composerSubmitSpy,
+    setComposerPromptStyleSpy,
     toasts,
     setAiReady: (next: boolean) => {
       aiReady = next;
@@ -2452,5 +2454,47 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(h.createCalls).toHaveLength(1);
     expect(h.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(readWelcomeOriginalDraft(h.storage)?.stage).toBe("handed_off");
+  });
+
+  it("preserves Welcome prompt draft and chosen art style in Composer when opening a named template or offline blank idea even if snapshot has previewRev", async () => {
+    const templateSnap = makePilotSnapshot({
+      projectId: "proj-reedlight",
+      projectSessionId: "sess-reedlight",
+      name: "Reedlight Post",
+      workspaceDir: "/tmp/pressmake-managed/reedlight-post",
+      skeletonId: "reedlight-post",
+      previewRev: 1,
+    });
+    const hTpl = makeR5AHarness({
+      aiReady: true,
+      createImpl: async () => templateSnap,
+    });
+    hTpl.dom.inpWelcomeHeroIdea.value = "reedlight-post";
+    hTpl.setWelcomeStyle("tactile-clockwork-diorama");
+    hTpl.submitSync();
+    await vi.waitFor(() => expect(hTpl.mountCalls).toHaveLength(1));
+    expect(hTpl.dom.composerInput.value).toBe("reedlight-post");
+    expect(hTpl.setComposerPromptStyleSpy).toHaveBeenCalledWith("tactile-clockwork-diorama");
+    expect(hTpl.composerSubmitSpy).toHaveBeenCalledTimes(0);
+
+    const offlineSnap = makePilotSnapshot({
+      projectId: "proj-offline",
+      projectSessionId: "sess-offline",
+      name: "Coastal Kart",
+      workspaceDir: "/tmp/pressmake-managed/coastal-kart",
+      skeletonId: "skyward-drift",
+      previewRev: 1,
+    });
+    const hOffline = makeR5AHarness({
+      aiReady: false,
+      createImpl: async () => offlineSnap,
+    });
+    hOffline.dom.inpWelcomeHeroIdea.value = "做一款海边卡丁车漂移";
+    hOffline.setWelcomeStyle("atmospheric-twilight-noir");
+    hOffline.submitSync();
+    await vi.waitFor(() => expect(hOffline.mountCalls).toHaveLength(1));
+    expect(hOffline.dom.composerInput.value).toBe("做一款海边卡丁车漂移");
+    expect(hOffline.setComposerPromptStyleSpy).toHaveBeenCalledWith("atmospheric-twilight-noir");
+    expect(hOffline.composerSubmitSpy).toHaveBeenCalledTimes(0);
   });
 });
