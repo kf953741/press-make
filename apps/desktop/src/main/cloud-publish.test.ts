@@ -1870,4 +1870,175 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     expect(collided.projectQr).toBeUndefined();
     expect(collided.warnings.some((w) => w.includes("validation failed"))).toBe(true);
   });
+
+  it("enforces expectedArtifactDigestHex fail-closed before Cloud upload while remaining backward-compatible when omitted", async () => {
+    const root = await makeTempDir("pm-cloud-digest-lock-proj-");
+    const filesDir = await makeTempDir("pm-cloud-digest-lock-files-");
+    getAppPathMock.mockReturnValue(root);
+
+    const htmlBuf = Buffer.from("<!doctype html><html><body>digest-lock</body></html>");
+    await writeFile(path.join(filesDir, "index.html"), htmlBuf);
+
+    const verifiedDigestHex = "a".repeat(64);
+    const mismatchedDigestHex = "b".repeat(64);
+    const projectSessionId = "33333333-3333-4333-8333-333333333333";
+    const accessToken = "pm_digest_lock_token_abcdef1234567890";
+
+    let stagingUploads = 0;
+    const portal = await startMockCloudPortal({
+      accessToken,
+      onStagingFilePut: async () => {
+        stagingUploads += 1;
+      },
+    });
+
+    const pushedProgress: CloudUploadProgressEvent[] = [];
+    const frame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+    const sender = Object.assign(new EventEmitter(), {
+      mainFrame: frame,
+      isDestroyed: () => false,
+      send: vi.fn((channel: string, payload: unknown) => {
+        if (channel === CLOUD_IPC_CHANNELS.publishProgressPush) {
+          pushedProgress.push(payload as CloudUploadProgressEvent);
+        }
+      }),
+    });
+
+    let prepareCalls = 0;
+    const workerCall = vi.fn(async (method: string) => {
+      if (method === "openProject") {
+        return {
+          project: { projectId: "proj-digest", name: "Digest Quest", engineId: "phaser-2d", skeletonId: "cozy-garden", createdAt: "2026-12-01" },
+          projectSessionId,
+          workspaceDir: root,
+          pointers: { previewRev: 2, publishedRev: null },
+          revisions: [],
+          bootstrapState: "ready",
+        };
+      }
+      if (method === "prepareSealedArtifactForCloudPublish") {
+        prepareCalls += 1;
+        const prepared: PrepareSealedArtifactForCloudPublishResult = {
+          revision: 2,
+          projectId: "proj-digest",
+          projectName: "Digest Quest",
+          workspaceDir: root,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          sourceRev: "c".repeat(64),
+          entry: "index.html",
+          artifactDigestHex: verifiedDigestHex,
+          artifactDigestLabel: "a".repeat(16),
+          filesDir,
+          totalBytes: htmlBuf.byteLength,
+          files: [
+            { path: "index.html", bytes: htmlBuf.byteLength, sha256Hex: sha256(htmlBuf), contentType: "text/html; charset=utf-8" },
+          ],
+        };
+        return prepared;
+      }
+      if (method === "markRevisionPublished") {
+        return {
+          project: { projectId: "proj-digest", name: "Digest Quest", engineId: "phaser-2d", skeletonId: "cozy-garden", createdAt: "2026-12-01" },
+          projectSessionId,
+          workspaceDir: root,
+          pointers: { previewRev: 2, publishedRev: 2 },
+          revisions: [],
+          bootstrapState: "ready",
+        };
+      }
+      throw new Error(`Unexpected worker RPC method: ${method}`);
+    });
+
+    const controller = registerDesktopIpc({
+      mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+      worker: { call: workerCall, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+      secretStore: new InMemorySecretStore(),
+      cloudSecretStore: new InMemorySecretStore(),
+      cloudEnv: { PRESSMAKE_CLOUD_PORTAL_ORIGIN: portal.origin },
+      cloudOpenExternal: openExternalMock,
+      isPackaged: false,
+      managedProjectsRoot: root,
+    });
+
+    const invoke = (channel: string, args?: unknown) =>
+      handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+    try {
+      await controller.authorizeProjectDir(root);
+      await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+      const begun = (await invoke(CLOUD_IPC_CHANNELS.beginBrowserLogin, {
+        provider: "github",
+      })) as { state: string; authorizeUrl: string };
+      const challenge = new URL(begun.authorizeUrl).searchParams.get("code_challenge")!;
+      await invoke(CLOUD_IPC_CHANNELS.completeDesktopLogin, {
+        code: portal.issueDesktopCode(challenge),
+        state: begun.state,
+      });
+
+      // 1) Malformed expectedArtifactDigestHex rejected at Zod boundary (0 worker, 0 upload)
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+          publishOpId: "op-digest-invalid",
+          projectId: "proj-digest",
+          projectSessionId,
+          revision: 2,
+          expectedArtifactDigestHex: "not-a-sha256",
+          title: "Digest Quest",
+          visibility: "unlisted",
+        }),
+      ).rejects.toThrow(/64-character SHA-256/i);
+      expect(prepareCalls).toBe(0);
+      expect(stagingUploads).toBe(0);
+
+      // 2) Mismatched expectedArtifactDigestHex fails closed BEFORE any Cloud upload (0 uploads)
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+          publishOpId: "op-digest-mismatch",
+          projectId: "proj-digest",
+          projectSessionId,
+          revision: 2,
+          expectedArtifactDigestHex: mismatchedDigestHex,
+          title: "Digest Quest",
+          visibility: "unlisted",
+          includeCover: false,
+        }),
+      ).rejects.toThrow(/ARTIFACT_DIGEST_MISMATCH/i);
+      expect(prepareCalls).toBe(1);
+      expect(stagingUploads).toBe(0);
+      expect(pushedProgress.at(-1)?.stage).toBe("error");
+
+      // 3) Matching expectedArtifactDigestHex (even uppercase) passes and writes normalized receipt
+      const matchedRes = (await invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+        publishOpId: "op-digest-matched-01",
+        projectId: "proj-digest",
+        projectSessionId,
+        revision: 2,
+        expectedArtifactDigestHex: verifiedDigestHex.toUpperCase(),
+        title: "Digest Quest",
+        visibility: "unlisted",
+        includeCover: false,
+      })) as { ok: true; receipt: CloudLocalReleaseReceipt; release: CloudPublishedRelease };
+      expect(matchedRes.ok).toBe(true);
+      expect(matchedRes.receipt.artifactDigestHex).toBe(verifiedDigestHex);
+      expect(stagingUploads).toBe(1);
+
+      // 4) Omitting expectedArtifactDigestHex stays backward-compatible for legacy callers
+      const legacyRes = (await invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+        publishOpId: "op-digest-legacy-02",
+        projectId: "proj-digest",
+        projectSessionId,
+        revision: 2,
+        expectedLatestReleaseId: matchedRes.release.releaseId,
+        title: "Digest Quest Legacy",
+        visibility: "unlisted",
+        includeCover: false,
+      })) as { ok: true; receipt: CloudLocalReleaseReceipt };
+      expect(legacyRes.ok).toBe(true);
+      expect(legacyRes.receipt.artifactDigestHex).toBe(verifiedDigestHex);
+      expect(stagingUploads).toBe(2);
+    } finally {
+      controller.dispose();
+    }
+  });
 });

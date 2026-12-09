@@ -411,6 +411,7 @@ export const PublishProjectToCloudRequestSchema = z
 export type PublishProjectToCloudRequest = z.infer<typeof PublishProjectToCloudRequestSchema>;
 
 const CLOUD_RELEASE_ID_PATTERN = /^[a-z0-9]{12,32}$/;
+const CLOUD_ARTIFACT_DIGEST_PATTERN = /^[0-9a-f]{64}$/i;
 const CLOUD_PROJECT_SLUG_SCHEMA = z
   .string()
   .trim()
@@ -438,6 +439,12 @@ export const CloudDesktopPublishRequestSchema = z
     projectSessionId: z.string().uuid().optional(),
     expectedCloudAuthorId: z.string().min(1).max(128).optional(),
     revision: z.number().int().positive(),
+    expectedArtifactDigestHex: z
+      .string()
+      .trim()
+      .regex(CLOUD_ARTIFACT_DIGEST_PATTERN, "expectedArtifactDigestHex must be a 64-character SHA-256 hex digest")
+      .transform((hex) => hex.toLowerCase())
+      .optional(),
     title: z.string().trim().min(1).max(80),
     description: z.string().trim().max(500).optional(),
     tags: z.array(z.string().trim().min(1).max(24)).max(6).optional(),

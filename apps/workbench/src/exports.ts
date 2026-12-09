@@ -11,7 +11,13 @@ import {
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import { setLocalizedText, type I18nKey, type I18nParams } from "./i18n.js";
-import { formatQrSvgDataUrl } from "./preview-stage.js";
+import {
+  evaluateSealedStageTargetSnapshot,
+  formatQrSvgDataUrl,
+  isValidFullSha256Hex,
+  type CloudPublishHandoffContext,
+  type SharedStageTargetEvaluation,
+} from "./preview-stage.js";
 import { engineDisplayName, formatBytes } from "./state.js";
 import { isPortraitSkeleton } from "./template-catalog.js";
 import { formatPlayableAdBudgetBadge, validatePlayableCtaUrlInput } from "./workshop-helpers.js";
@@ -23,9 +29,14 @@ import {
 } from "./studio-ux/qualification-badge.js";
 import {
   createCloudPublishPanel,
+  type CloudPrepareBeforePublishResult,
   type CloudPublishPanel,
   type CloudPublishTargetInfo,
   type CloudShipCheckState,
+  type CloudStageGuardActionId,
+  type CloudStageGuardActionResult,
+  type CloudStageGuardBlocked,
+  type CloudStageGuardEvaluation,
 } from "./cloud-publish/cloud-publish-panel.js";
 import { captureCleanCloudCover } from "./cloud-publish/clean-cover-capture.js";
 import type {
@@ -36,7 +47,12 @@ import type {
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "settings" | "shell" | "stage" | "state" | "stream"
-> & { uiMode?: WorkbenchAppContext["uiMode"] };
+> & { uiMode?: WorkbenchAppContext["uiMode"] } & Partial<Pick<WorkbenchAppContext, "tuning" | "creatorSession">>;
+
+export interface OpenCloudPublishModalOptions {
+  readonly source?: "default" | "lan_qr_quick_link";
+  readonly handoff?: CloudPublishHandoffContext;
+}
 
 const DEFAULT_EXPORT_PROFILE = EXPORT_TARGET_PROFILES.mraid;
 
@@ -336,6 +352,10 @@ export function createExportPopover(
     }
 
     if (!current()) return;
+    const verifiedDigestHex = projectState.snapshot?.revisions
+      .find((r) => r.revision === target.revision)
+      ?.artifactDigestHex?.trim()
+      .toLowerCase();
     if (failureMessage) {
       shipCheckVerifiedKeys.delete(revKey);
       shipCheckFailureMessages.set(revKey, failureMessage);
@@ -348,6 +368,7 @@ export function createExportPopover(
         revKey,
         status: "failed",
         message: failureMessage,
+        ...(verifiedDigestHex ? { artifactDigestHex: verifiedDigestHex } : {}),
         ...(failureReasons && failureReasons.length > 0 ? { reasons: failureReasons } : {}),
       });
     } else {
@@ -358,6 +379,7 @@ export function createExportPopover(
         revKey,
         status: "passed",
         message: "已通过双视口发布体检，可直接在线分享",
+        ...(verifiedDigestHex ? { artifactDigestHex: verifiedDigestHex } : {}),
       });
     }
 
@@ -385,6 +407,97 @@ export function createExportPopover(
     if (!current() || getExportTarget()?.revision !== target.revision) return;
     shell.updateStatusChrome();
     shell.showToast("已通过双视口发布体检，可直接在线分享", 3600);
+  }
+
+  function applyShareSummaryReadiness(
+    target: { readonly projectSessionId: string; readonly revision: number; readonly artifactDigestHex?: string },
+    summary: {
+      readonly readiness: {
+        readonly status: string;
+        readonly reasonZh?: string;
+        readonly recommendsFullShipCheck?: boolean;
+        readonly readyForInstantShare?: boolean;
+      };
+    },
+  ): {
+    readonly tone: "pass" | "warn" | "fail";
+    readonly message: string;
+    readonly showRunButton: boolean;
+    readonly runButtonLabel?: string;
+  } | null {
+    const revKey = `${target.projectSessionId}:${target.revision}`;
+    const digestHex =
+      target.artifactDigestHex?.trim().toLowerCase() ??
+      projectState.snapshot?.revisions
+        .find((r) => r.revision === target.revision)
+        ?.artifactDigestHex?.trim()
+        .toLowerCase();
+    const readinessStatus = summary.readiness.status;
+    if (readinessStatus === "failed") {
+      shipCheckVerifiedKeys.delete(revKey);
+      const failMessage =
+        shipCheckFailureMessages.get(revKey) ??
+        formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+      const reasons =
+        shipCheckFailureReasons.get(revKey) ?? (summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: "failed",
+        message: failMessage,
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+        ...(reasons && reasons.length > 0 ? { reasons } : {}),
+      });
+      return {
+        tone: "fail",
+        message: failMessage,
+        showRunButton: true,
+        runButtonLabel: "重试发布前全量体检",
+      };
+    }
+    if (readinessStatus === "unverified") {
+      shipCheckVerifiedKeys.delete(revKey);
+      const msg = summary.readiness.reasonZh || "尚未记录当前版本的试玩验收证据，建议先运行发布前全量体检";
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: "needs_check",
+        message: msg,
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      });
+      return { tone: "warn", message: msg, showRunButton: true };
+    }
+    if (summary.readiness.recommendsFullShipCheck) {
+      shipCheckVerifiedKeys.delete(revKey);
+      const isFail = !summary.readiness.readyForInstantShare;
+      const failMessage =
+        shipCheckFailureMessages.get(revKey) ??
+        formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+      const msg = isFail ? failMessage : "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）";
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: isFail ? "failed" : "needs_check",
+        message: msg,
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      });
+      return {
+        tone: isFail ? "fail" : "warn",
+        message: msg,
+        showRunButton: true,
+        ...(isFail ? { runButtonLabel: "重试发布前全量体检" } : {}),
+      };
+    }
+    if (summary.readiness.readyForInstantShare) {
+      shipCheckVerifiedKeys.add(revKey);
+      shipCheckFailureMessages.delete(revKey);
+      shipCheckFailureReasons.delete(revKey);
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: "passed",
+        message: "已通过双视口发布体检，可直接在线分享",
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      });
+      return { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false };
+    }
+    return null;
   }
 
   function refreshExportShipReadiness(target: ReturnType<typeof getExportTarget>): void {
@@ -462,74 +575,12 @@ export function createExportPopover(
       .then((summary) => {
         if (!current() || getExportTarget()?.revision !== target.revision) return;
         if (fullShipCheckBusy && shipCheckOwnerKey === revKey) return;
-        const readinessStatus = summary.readiness.status;
-        if (readinessStatus === "failed") {
-          shipCheckVerifiedKeys.delete(revKey);
-          const failMessage =
-            shipCheckFailureMessages.get(revKey) ??
-            formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
-          const reasons = shipCheckFailureReasons.get(revKey) ?? (summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
-          shipCheckStateByKey.set(revKey, {
-            revKey,
-            status: "failed",
-            message: failMessage,
-            ...(reasons && reasons.length > 0 ? { reasons } : {}),
-          });
-          renderShipCheckBannerState(
-            {
-              tone: "fail",
-              message: failMessage,
-              showRunButton: true,
-              runButtonLabel: "重试发布前全量体检",
-            },
-            target,
-          );
-        } else if (readinessStatus === "unverified") {
-          shipCheckVerifiedKeys.delete(revKey);
-          const msg = summary.readiness.reasonZh || "尚未记录当前版本的试玩验收证据，建议先运行发布前全量体检";
-          shipCheckStateByKey.set(revKey, { revKey, status: "needs_check", message: msg });
-          renderShipCheckBannerState(
-            {
-              tone: "warn",
-              message: msg,
-              showRunButton: true,
-            },
-            target,
-          );
-        } else if (summary.readiness.recommendsFullShipCheck) {
-          shipCheckVerifiedKeys.delete(revKey);
-          const isFail = !summary.readiness.readyForInstantShare;
-          const failMessage =
-            shipCheckFailureMessages.get(revKey) ??
-            formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
-          const msg = isFail ? failMessage : "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）";
-          shipCheckStateByKey.set(revKey, {
-            revKey,
-            status: isFail ? "failed" : "needs_check",
-            message: msg,
-          });
-          renderShipCheckBannerState(
-            {
-              tone: isFail ? "fail" : "warn",
-              message: msg,
-              showRunButton: true,
-              ...(isFail ? { runButtonLabel: "重试发布前全量体检" } : {}),
-            },
-            target,
-          );
-        } else if (summary.readiness.readyForInstantShare) {
-          shipCheckVerifiedKeys.add(revKey);
-          shipCheckFailureMessages.delete(revKey);
-          shipCheckFailureReasons.delete(revKey);
-          shipCheckStateByKey.set(revKey, {
-            revKey,
-            status: "passed",
-            message: "已通过双视口发布体检，可直接在线分享",
-          });
-          renderShipCheckBannerState(
-            { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false },
-            target,
-          );
+        const bannerState = applyShareSummaryReadiness(
+          { projectSessionId: target.scope.projectSessionId, revision: target.revision },
+          summary,
+        );
+        if (bannerState) {
+          renderShipCheckBannerState(bannerState, target);
         }
       })
       .catch(() => {
@@ -738,24 +789,38 @@ export function createExportPopover(
   ): CloudShipCheckState | null {
     if (!target.revision) return null;
     const revKey = `${target.projectSessionId}:${target.revision}`;
+    const digestHex = target.artifactDigestHex?.trim().toLowerCase();
     if (fullShipCheckBusy && shipCheckOwnerKey === revKey) {
-      return { revKey, status: "running", message: "正在运行发布前全量体检…" };
+      return {
+        revKey,
+        status: "running",
+        message: "正在运行发布前全量体检…",
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      };
     }
-    if (shipCheckVerifiedKeys.has(revKey)) {
-      return { revKey, status: "passed", message: "已通过双视口发布体检，可直接在线分享" };
+    const tracked = shipCheckStateByKey.get(revKey);
+    const trackedMatchesDigest =
+      !tracked?.artifactDigestHex || !digestHex || tracked.artifactDigestHex === digestHex;
+    if (shipCheckVerifiedKeys.has(revKey) && trackedMatchesDigest) {
+      return {
+        revKey,
+        status: "passed",
+        message: "已通过双视口发布体检，可直接在线分享",
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      };
     }
     const cachedFail = shipCheckFailureMessages.get(revKey);
-    if (cachedFail) {
+    if (cachedFail && trackedMatchesDigest) {
       const reasons = shipCheckFailureReasons.get(revKey);
       return {
         revKey,
         status: "failed",
         message: cachedFail,
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
         ...(reasons && reasons.length > 0 ? { reasons } : {}),
       };
     }
-    const tracked = shipCheckStateByKey.get(revKey);
-    if (tracked && tracked.revKey === revKey) {
+    if (tracked && tracked.revKey === revKey && trackedMatchesDigest) {
       return tracked;
     }
 
@@ -794,34 +859,522 @@ export function createExportPopover(
         revVerificationLevel !== "failed" &&
         revVerificationLevel !== "boot_smoke_only");
     if (hasConfirmedFullEvidence) {
-      return { revKey, status: "passed", message: "已通过双视口发布体检，可直接在线分享" };
+      return {
+        revKey,
+        status: "passed",
+        message: "已通过双视口发布体检，可直接在线分享",
+        ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+      };
     }
     return {
       revKey,
       status: "needs_check",
       message: "当前版本尚未完成发布前全量体检，建议先运行检查后再公开发布",
+      ...(digestHex ? { artifactDigestHex: digestHex } : {}),
+    };
+  }
+
+  function hasUnsavedLiveDraftFallback(): boolean {
+    if (state.tuning.dirtyKeys.size > 0) return true;
+    if (context.tuning && Object.keys(context.tuning.getDirtyPatch()).length > 0) return true;
+    if (context.creatorSession?.hasDirtyDraft?.()) return true;
+    if (context.creatorSession?.hasEntityOverlayChanges?.()) return true;
+    return false;
+  }
+
+  function evaluateRawSharedStageTarget(): SharedStageTargetEvaluation {
+    const allowDeveloperExplicitRevision = !isCreatorUiMode();
+    if (typeof context.preview.evaluateSealedStageTarget === "function") {
+      return context.preview.evaluateSealedStageTarget({ allowDeveloperExplicitRevision });
+    }
+    const snap = projectState.snapshot;
+    const canBootstrapV1 = Boolean(
+      snap &&
+        snap.project.engineId !== "godot-4" &&
+        (typeof context.projects.runBackgroundV1Bootstrap === "function" ||
+          typeof desktop.ensureV1Bootstrapped === "function"),
+    );
+    return evaluateSealedStageTargetSnapshot({
+      snapshot: snap,
+      projectSwitching: projectState.projectSwitching,
+      isSyncPending: Boolean(snap && shell.isSyncPendingSnapshot(snap)),
+      isAnyWriteRunning: shell.isAnyWriteRunning(),
+      abState: stage.getAbState(),
+      mountedPreview: stage.getCurrentPreview(),
+      hasDraftRequest: false,
+      creatorSessionDegraded: Boolean(context.creatorSession?.getRecoveryState?.().degraded),
+      hasUnsavedLiveDraft: hasUnsavedLiveDraftFallback(),
+      aiPreviewPending: state.stage.aiPreviewPending,
+      canBootstrapV1,
+      allowDeveloperExplicitRevision,
+    });
+  }
+
+  function evaluateCloudStageGuard(): CloudStageGuardEvaluation {
+    const snap = projectState.snapshot;
+    const evaluated = evaluateRawSharedStageTarget();
+    if (evaluated.kind === "ready") {
+      if (!snap) {
+        return {
+          kind: "blocked",
+          reason: "no_project",
+          tone: "warn",
+          title: t("pmCloud.preflight.noRevision"),
+          description: t("pmCloud.preflight.noRevision"),
+          revision: null,
+        };
+      }
+      const managed = projectState.managedProjects.find((p) => p.projectId === evaluated.target.projectId);
+      const revRecord = snap.revisions.find((r) => r.revision === evaluated.target.revision);
+      const servingProfile = (snap.project as { servingProfile?: string }).servingProfile;
+      const remixAttribution = resolveSnapshotRemixAttribution(evaluated.target.projectId, snap, managed);
+      return {
+        kind: "ready",
+        target: {
+          projectId: evaluated.target.projectId,
+          projectSessionId: evaluated.target.projectSessionId,
+          projectName: snap.project.name,
+          revision: evaluated.target.revision,
+          casVersion: evaluated.target.casVersion,
+          engineId: snap.project.engineId,
+          ...(servingProfile ? { servingProfile } : {}),
+          artifactDigestHex: evaluated.target.artifactDigestHex,
+          artifactDigestLabel: evaluated.target.artifactDigestLabel,
+          ...(managed?.coverDataUrl ? { hasCover: true, coverDataUrl: managed.coverDataUrl } : {}),
+          abSide: evaluated.target.abSide,
+          needsFullShipCheck: Boolean(revRecord?.needsFullShipCheck),
+          ...(remixAttribution ? { remixAttribution } : {}),
+        },
+      };
+    }
+
+    if (evaluated.kind === "no_project" || !snap) {
+      return {
+        kind: "blocked",
+        reason: "no_project",
+        tone: "warn",
+        title: t("pmCloud.preflight.noRevision"),
+        description: t("pmCloud.preflight.noRevision"),
+        revision: null,
+      };
+    }
+    if (evaluated.kind === "project_switching") {
+      return {
+        kind: "blocked",
+        reason: "project_switching",
+        tone: "info",
+        title: t("pmCloud.guard.switchingTitle"),
+        description: t("pmCloud.guard.switchingDesc"),
+        revision: evaluated.revision,
+        action: { id: "retry-check", label: t("pmCloud.guard.retryCheckBtn") },
+      };
+    }
+    if (evaluated.kind === "needs_repair") {
+      return {
+        kind: "blocked",
+        reason: "needs_repair",
+        tone: "error",
+        title: t("pmCloud.guard.needsRepairTitle"),
+        description: t("pmCloud.guard.needsRepairDesc"),
+        revision: evaluated.revision,
+        action: { id: "reopen-sync", label: t("pmCloud.guard.reopenSyncBtn") },
+      };
+    }
+    if (evaluated.kind === "sync_pending") {
+      return {
+        kind: "blocked",
+        reason: "sync_pending",
+        tone: "warn",
+        title: t("pmCloud.guard.syncPendingTitle"),
+        description: t("pmCloud.guard.syncPendingDesc"),
+        revision: evaluated.revision,
+        action: { id: "reopen-sync", label: t("pmCloud.guard.reopenSyncBtn") },
+      };
+    }
+    if (evaluated.kind === "busy") {
+      return {
+        kind: "blocked",
+        reason: "busy",
+        tone: "info",
+        title: t("pmCloud.guard.busyTitle"),
+        description: t("pmCloud.guard.busyDesc"),
+        revision: evaluated.revision,
+        action: { id: "retry-check", label: t("pmCloud.guard.retryCheckBtn") },
+      };
+    }
+    if (evaluated.kind === "ab_compare") {
+      const abState = evaluated.abState ?? { revA: 1, revB: 2, showing: "A" as const };
+      const showingRev = abState.showing === "A" ? abState.revA : abState.revB;
+      return {
+        kind: "blocked",
+        reason: "ab_compare",
+        tone: "warn",
+        title: t("pmCloud.guard.abTitle"),
+        description: t("pmCloud.guard.abDesc", {
+          revA: abState.revA,
+          revB: abState.revB,
+          side: abState.showing,
+          showingRev,
+        }),
+        revision: showingRev,
+        action: { id: "exit-ab", label: t("pmCloud.guard.exitAbBtn") },
+      };
+    }
+    if (evaluated.kind === "historical_revision") {
+      const rev = evaluated.revision ?? 1;
+      const mountedRev = evaluated.mountedRevision ?? rev;
+      return {
+        kind: "blocked",
+        reason: "historical_revision",
+        tone: "warn",
+        title: t("pmCloud.guard.historicalTitle", { mountedRev }),
+        description: t("pmCloud.guard.historicalDesc", { mountedRev, rev }),
+        revision: rev,
+        action: { id: "mount-latest", label: t("pmCloud.guard.switchLatestBtn", { rev }) },
+      };
+    }
+    if (evaluated.kind === "unsealed_draft_preview") {
+      return {
+        kind: "blocked",
+        reason: "unsealed_draft_preview",
+        tone: "warn",
+        title: t("pmCloud.guard.draftPreviewTitle"),
+        description: t("pmCloud.guard.draftPreviewDesc"),
+        revision: evaluated.revision,
+        action: { id: "exit-draft-preview", label: t("pmCloud.guard.exitDraftBtn") },
+      };
+    }
+    if (evaluated.kind === "creator_session_degraded") {
+      return {
+        kind: "blocked",
+        reason: "creator_session_degraded",
+        tone: "warn",
+        title: t("pmCloud.guard.degradedSessionTitle"),
+        description: t("pmCloud.guard.degradedSessionDesc"),
+        revision: evaluated.revision,
+        action: { id: "reopen-sync", label: t("pmCloud.guard.reopenSyncBtn") },
+      };
+    }
+    if (evaluated.kind === "dirty_draft") {
+      const baseRev = evaluated.revision;
+      const nextRev = evaluated.nextRevision ?? Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+      return {
+        kind: "blocked",
+        reason: "dirty_draft",
+        tone: "warn",
+        title:
+          baseRev !== null
+            ? t("pmCloud.guard.dirtyTitle", { rev: baseRev })
+            : t("pmCloud.guard.dirtyTitleNoBase"),
+        description:
+          baseRev !== null
+            ? t("pmCloud.guard.dirtyDesc", { rev: baseRev, nextRev })
+            : t("pmCloud.guard.dirtyDescNoBase", { nextRev }),
+        revision: baseRev,
+        nextRevision: nextRev,
+        action: { id: "save-and-publish", label: t("pmCloud.guard.saveAndPublishBtn") },
+      };
+    }
+    if (evaluated.kind === "blank_project") {
+      return {
+        kind: "blocked",
+        reason: "blank_project",
+        tone: "info",
+        title: t("pmCloud.guard.blankTitle"),
+        description: t("pmCloud.guard.blankDesc"),
+        revision: null,
+      };
+    }
+    if (evaluated.kind === "preset_demo") {
+      return {
+        kind: "blocked",
+        reason: "preset_demo",
+        tone: "warn",
+        title: t("pmCloud.guard.presetTitle"),
+        description: t("pmCloud.guard.presetDesc"),
+        revision: null,
+        ...(evaluated.canBootstrapV1
+          ? { action: { id: "verify-v1", label: t("pmCloud.guard.verifyV1Btn") } }
+          : {}),
+      };
+    }
+    if (evaluated.kind === "ai_preview_pending") {
+      const rev = evaluated.revision ?? 1;
+      return {
+        kind: "blocked",
+        reason: "ai_preview_pending",
+        tone: "info",
+        title: t("pmCloud.guard.aiPendingTitle", { rev }),
+        description: t("pmCloud.guard.aiPendingDesc", { rev }),
+        revision: rev,
+        action: { id: "mount-latest", label: t("pmCloud.guard.switchLatestBtn", { rev }) },
+      };
+    }
+    if (evaluated.kind === "mount_mismatch") {
+      const rev = evaluated.revision ?? 1;
+      const currentDesc = evaluated.mountedIsPrebuiltSample
+        ? t("pmCloud.guard.sampleLabel")
+        : evaluated.mountedRevision
+          ? `v${evaluated.mountedRevision}`
+          : t("pmCloud.guard.unmountedLabel");
+      return {
+        kind: "blocked",
+        reason: "mount_mismatch",
+        tone: "info",
+        title: t("pmCloud.guard.mountMismatchTitle", { rev }),
+        description: t("pmCloud.guard.mountMismatchDesc", { rev, current: currentDesc }),
+        revision: rev,
+        action: { id: "mount-latest", label: t("pmCloud.guard.mountLatestBtn", { rev }) },
+      };
+    }
+    const rev = evaluated.revision ?? 1;
+    return {
+      kind: "blocked",
+      reason: "digest_mismatch",
+      tone: "error",
+      title: t("pmCloud.guard.digestMismatchTitle", { rev }),
+      description: t("pmCloud.guard.digestMismatchDesc", { rev }),
+      revision: rev,
+      action: { id: "mount-latest", label: t("pmCloud.guard.remountBtn", { rev }) },
     };
   }
 
   function getCloudPublishTargetInfo(): CloudPublishTargetInfo | null {
-    const target = getExportTarget();
+    const guard = evaluateCloudStageGuard();
+    return guard.kind === "ready" ? guard.target : null;
+  }
+
+  async function prepareBeforeCloudPublish(
+    expectedTarget?: CloudPublishTargetInfo | null,
+  ): Promise<CloudPrepareBeforePublishResult> {
+    await context.creatorSession?.flushPendingEdits();
+    const sessionId = expectedTarget?.projectSessionId ?? projectState.snapshot?.projectSessionId;
+    if (sessionId && typeof context.projects.refreshSnapshot === "function") {
+      await context.projects.refreshSnapshot(sessionId, { skipWhileSwitching: true }).catch(() => null);
+      await context.creatorSession?.flushPendingEdits();
+    }
+    const guard = evaluateCloudStageGuard();
+    if (guard.kind !== "ready") {
+      return { ok: false, guard, reason: guard.description };
+    }
+    if (expectedTarget) {
+      const expectedDigest = expectedTarget.artifactDigestHex?.trim().toLowerCase();
+      const actualDigest = guard.target.artifactDigestHex?.trim().toLowerCase();
+      if (
+        guard.target.projectId !== expectedTarget.projectId ||
+        guard.target.projectSessionId !== expectedTarget.projectSessionId ||
+        guard.target.revision !== expectedTarget.revision ||
+        (expectedDigest && actualDigest !== expectedDigest) ||
+        (expectedTarget.casVersion !== undefined &&
+          guard.target.casVersion !== undefined &&
+          guard.target.casVersion !== expectedTarget.casVersion)
+      ) {
+        return { ok: false, guard, reason: t("pmCloud.quick.targetChanged") };
+      }
+    }
+    return { ok: true, target: guard.target, guard };
+  }
+
+  async function ensureShipCheckReadinessForCloudTarget(
+    cloudTarget: CloudPublishTargetInfo,
+  ): Promise<CloudShipCheckState | null> {
+    if (typeof desktop.getShareSummary === "function") {
+      try {
+        const summary = await desktop.getShareSummary({
+          projectId: cloudTarget.projectId,
+          projectSessionId: cloudTarget.projectSessionId,
+          revision: cloudTarget.revision,
+        });
+        if (projectState.snapshot?.projectSessionId !== cloudTarget.projectSessionId) {
+          return null;
+        }
+        applyShareSummaryReadiness(
+          {
+            projectSessionId: cloudTarget.projectSessionId,
+            revision: cloudTarget.revision,
+            ...(cloudTarget.artifactDigestHex ? { artifactDigestHex: cloudTarget.artifactDigestHex } : {}),
+          },
+          summary,
+        );
+      } catch {
+        // Fall back to snapshot-derived readiness when share summary is unavailable.
+      }
+    }
+    return getShipCheckStateForCloudTarget(cloudTarget);
+  }
+
+  async function handleCloudStageGuardAction(
+    actionId: CloudStageGuardActionId,
+    _guard: CloudStageGuardBlocked,
+  ): Promise<CloudStageGuardActionResult> {
     const snap = projectState.snapshot;
-    if (!target || !snap) return null;
-    const managed = projectState.managedProjects.find((p) => p.projectId === target.scope.projectId);
-    const revRecord = snap.revisions.find((r) => r.revision === target.revision);
-    const servingProfile = (snap.project as { servingProfile?: string }).servingProfile;
-    const remixAttribution = resolveSnapshotRemixAttribution(target.scope.projectId, snap, managed);
+    if (!snap) return { ok: false };
+    const origSessionId = snap.projectSessionId;
+
+    if (actionId === "save-and-publish") {
+      if (typeof context.tuning?.handleSaveTuning !== "function") {
+        return { ok: false, errorMessage: t("pmCloud.guard.saveFailed", { reason: "当前宿主暂不支持保存修改" }) };
+      }
+      const expectedCasVersion = snap.pointers.casVersion + 1;
+      const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+      let receipt;
+      try {
+        receipt = await context.tuning.handleSaveTuning();
+      } catch (err) {
+        return {
+          ok: false,
+          errorMessage: t("pmCloud.guard.saveFailed", {
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+        };
+      }
+      if (
+        !dom.cloudPublishModal.classList.contains("open") ||
+        projectState.projectSwitching ||
+        projectState.snapshot?.projectSessionId !== origSessionId
+      ) {
+        return { ok: false };
+      }
+      if (receipt.status === "committed" && receipt.revision !== null) {
+        const latestSnap = projectState.snapshot;
+        if (
+          !latestSnap ||
+          receipt.projectSessionId !== origSessionId ||
+          receipt.revision !== nextRev ||
+          latestSnap.pointers.previewRev !== receipt.revision ||
+          receipt.casVersion !== expectedCasVersion ||
+          latestSnap.pointers.casVersion !== receipt.casVersion ||
+          shell.isSyncPendingSnapshot(latestSnap)
+        ) {
+          return {
+            ok: false,
+            guard: evaluateCloudStageGuard(),
+            errorMessage: t("pmCloud.quick.targetChanged"),
+          };
+        }
+        const postSaveGuard = evaluateCloudStageGuard();
+        if (postSaveGuard.kind !== "ready") {
+          return {
+            ok: false,
+            guard: postSaveGuard,
+            errorMessage: postSaveGuard.description,
+          };
+        }
+        if (
+          !receipt.mountedPreview ||
+          stage.getCurrentPreview() !== receipt.mountedPreview ||
+          !isValidFullSha256Hex(receipt.artifactDigestHex) ||
+          postSaveGuard.target.artifactDigestHex !== receipt.artifactDigestHex.toLowerCase() ||
+          (receipt.artifactDigestLabel &&
+            postSaveGuard.target.artifactDigestLabel !== receipt.artifactDigestLabel)
+        ) {
+          return {
+            ok: false,
+            guard: postSaveGuard,
+            errorMessage: t("pmCloud.guard.digestMismatchDesc", { rev: receipt.revision }),
+          };
+        }
+        const exportTarget = getExportTarget();
+        renderConfirmedTargetMeta(dom.cloudPublishTargetMeta, exportTarget, "cloud.noRevision");
+        refreshExportShipReadiness(exportTarget);
+        return {
+          ok: true,
+          target: postSaveGuard.target,
+          guard: postSaveGuard,
+          continuePublish: true,
+        };
+      }
+      if (receipt.status === "cancelled") {
+        return { ok: false, errorMessage: t("pmCloud.guard.saveCanceled") };
+      }
+      if (receipt.status === "sync_pending") {
+        return {
+          ok: false,
+          guard: evaluateCloudStageGuard(),
+          errorMessage: t("pmCloud.guard.syncPendingDesc"),
+        };
+      }
+      if (receipt.status === "noop" || receipt.status === "superseded") {
+        return {
+          ok: false,
+          guard: evaluateCloudStageGuard(),
+          errorMessage: receipt.reason || t("pmCloud.quick.targetChanged"),
+        };
+      }
+      return {
+        ok: false,
+        errorMessage: t("pmCloud.guard.saveFailed", { reason: receipt.reason ?? "试玩门禁未通过" }),
+      };
+    }
+
+    if (actionId === "exit-ab") {
+      await context.preview.exitAbCompare?.();
+    } else if (actionId === "exit-draft-preview") {
+      await context.preview.stopDraftPreview?.();
+    } else if (actionId === "reopen-sync") {
+      closeCloudPublishModal();
+      if (typeof context.projects.openProjectByPath === "function") {
+        void context.projects.openProjectByPath(snap.workspaceDir);
+      }
+      return { ok: false };
+    } else if (actionId === "verify-v1") {
+      if (typeof context.projects.runBackgroundV1Bootstrap === "function") {
+        await context.projects.runBackgroundV1Bootstrap(snap);
+      } else if (typeof desktop.ensureV1Bootstrapped === "function") {
+        await desktop.ensureV1Bootstrapped({
+          projectId: snap.project.projectId,
+          projectSessionId: origSessionId,
+        });
+        await context.projects.refreshSnapshot(origSessionId);
+      }
+      if (
+        !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === origSessionId &&
+        projectState.snapshot.pointers.previewRev !== null
+      ) {
+        const afterBootstrap = evaluateCloudStageGuard();
+        if (afterBootstrap.kind === "blocked" && afterBootstrap.reason === "mount_mismatch") {
+          shell.setActiveTab("game");
+          await context.preview.mountPreviewRevision?.({
+            projectSessionId: origSessionId,
+            revision: projectState.snapshot.pointers.previewRev,
+            captureFreeze: true,
+          });
+        }
+      }
+    } else if (actionId === "mount-latest") {
+      if (snap.pointers.previewRev === null) return { ok: false };
+      if (state.stage.aiPreviewPending) {
+        await context.preview.playLatestAiRevision?.(snap);
+      } else {
+        shell.setActiveTab("game");
+        await context.projects.refreshSnapshot?.(origSessionId);
+        if (projectState.projectSwitching || projectState.snapshot?.projectSessionId !== origSessionId) {
+          return { ok: false };
+        }
+        const latestRev = projectState.snapshot?.pointers.previewRev ?? snap.pointers.previewRev;
+        await context.preview.mountPreviewRevision?.({
+          projectSessionId: origSessionId,
+          revision: latestRev,
+          captureFreeze: true,
+        });
+      }
+    } else if (actionId === "retry-check") {
+      await context.creatorSession?.flushPendingEdits();
+      await context.projects.refreshSnapshot?.(origSessionId, { skipWhileSwitching: true }).catch(() => null);
+    }
+
+    if (projectState.projectSwitching || projectState.snapshot?.projectSessionId !== origSessionId) {
+      return { ok: false };
+    }
+    const exportTarget = getExportTarget();
+    renderConfirmedTargetMeta(dom.cloudPublishTargetMeta, exportTarget, "cloud.noRevision");
+    refreshExportShipReadiness(exportTarget);
+    const nextGuard = evaluateCloudStageGuard();
     return {
-      projectId: target.scope.projectId,
-      projectSessionId: target.scope.projectSessionId,
-      projectName: target.projectName,
-      revision: target.revision,
-      engineId: target.engineId,
-      ...(servingProfile ? { servingProfile } : {}),
-      ...(managed?.coverDataUrl ? { hasCover: true, coverDataUrl: managed.coverDataUrl } : {}),
-      abSide: target.abSide,
-      needsFullShipCheck: Boolean(revRecord?.needsFullShipCheck),
-      ...(remixAttribution ? { remixAttribution } : {}),
+      ok: nextGuard.kind === "ready",
+      ...(nextGuard.kind === "ready" ? { target: nextGuard.target } : {}),
+      guard: nextGuard,
     };
   }
 
@@ -899,16 +1452,38 @@ export function createExportPopover(
           }
         : {}),
       getShipCheckState: (cloudTarget) => getShipCheckStateForCloudTarget(cloudTarget),
+      onEnsureShipCheckReadiness: (cloudTarget) => ensureShipCheckReadinessForCloudTarget(cloudTarget),
+      getStageGuard: () => evaluateCloudStageGuard(),
+      onPrepareBeforePublish: (expectedTarget) => prepareBeforeCloudPublish(expectedTarget),
+      onStageGuardAction: (actionId, guard) => handleCloudStageGuardAction(actionId, guard),
+      isModalOpen: () => dom.cloudPublishModal.classList.contains("open"),
       onRunFullShipCheck: async (cloudTarget) => {
-        const exportTarget = getExportTarget();
+        const guard = evaluateCloudStageGuard();
         if (
-          !exportTarget ||
-          exportTarget.scope.projectSessionId !== cloudTarget.projectSessionId ||
-          exportTarget.revision !== cloudTarget.revision
+          guard.kind !== "ready" ||
+          guard.target.projectSessionId !== cloudTarget.projectSessionId ||
+          guard.target.revision !== cloudTarget.revision ||
+          (cloudTarget.artifactDigestHex &&
+            guard.target.artifactDigestHex !== cloudTarget.artifactDigestHex.toLowerCase())
         ) {
           return;
         }
-        await handleRunFullShipVerification(exportTarget);
+        const snap = projectState.snapshot;
+        if (!snap) return;
+        await handleRunFullShipVerification({
+          scope: { projectId: guard.target.projectId, projectSessionId: guard.target.projectSessionId },
+          revision: guard.target.revision,
+          casVersion: guard.target.casVersion ?? snap.pointers.casVersion,
+          label: guard.target.abSide ? `${guard.target.abSide} 侧 · v${guard.target.revision}` : `v${guard.target.revision}`,
+          projectName: guard.target.projectName,
+          abSide: guard.target.abSide ?? null,
+          engineId: guard.target.engineId,
+          slug:
+            guard.target.projectName
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, "") || "pressmake-game",
+        });
       },
       onModeChange: () => {
         refreshExportShipReadiness(getExportTarget());
@@ -1385,7 +1960,7 @@ export function createExportPopover(
     }
   }
 
-  function openCloudPublishModal(): void {
+  function openCloudPublishModal(options?: OpenCloudPublishModalOptions): void {
     dom.exportPopover.classList.remove("open");
     const target = getExportTarget();
     renderConfirmedTargetMeta(dom.cloudPublishTargetMeta, target, "cloud.noRevision");
@@ -1419,8 +1994,11 @@ export function createExportPopover(
     dom.cloudPublishModal.setAttribute("aria-hidden", "false");
     const cloudPanel = ensurePressMakeCloudPanel();
     if (cloudPanel) {
+      const fromLanQuickLink = options?.source === "lan_qr_quick_link" && !liveUpload;
       cloudPanel.syncTargetAndRefresh({
         defaultMode: liveUpload ? "self-host" : "pressmake-cloud",
+        ...(fromLanQuickLink ? { quickPublicLinkFromLan: true } : {}),
+        ...(fromLanQuickLink && options?.handoff ? { expectedHandoff: options.handoff } : {}),
       });
     }
     refreshStudioUxPublishSurfaces(target);
@@ -1435,6 +2013,14 @@ export function createExportPopover(
     dom.cloudPublishModal.classList.remove("open");
     dom.cloudPublishModal.setAttribute("aria-hidden", "true");
     dom.inpCloudSecret.value = "";
+    pressmakeCloudPanel?.notifyModalClosed();
+  }
+
+  function syncCloudPublishModalWithWorkspace(): void {
+    if (!pressmakeCloudPanel || !dom.cloudPublishModal.classList.contains("open")) {
+      return;
+    }
+    pressmakeCloudPanel.notifyWorkspaceChanged();
   }
 
   async function saveCloudProviderSecretIfEntered(
@@ -1901,5 +2487,6 @@ export function createExportPopover(
     refreshStudioUxPublishSurfaces,
     renderExportPopover,
     setProjectRemixAttribution,
+    syncCloudPublishModalWithWorkspace,
   };
 }

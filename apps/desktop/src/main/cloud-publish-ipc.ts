@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
@@ -463,6 +463,33 @@ export function registerCloudPublishIpc(
         params.currentSessionFor({ projectId: req.projectId, projectSessionId });
         ac.signal.throwIfAborted();
 
+        const preparedDigestHex =
+          typeof prepared.artifactDigestHex === "string"
+            ? prepared.artifactDigestHex.trim().toLowerCase()
+            : "";
+        if (
+          prepared.projectId !== req.projectId ||
+          prepared.revision !== req.revision ||
+          !SHA256_HEX_RE.test(preparedDigestHex)
+        ) {
+          throw new Error(
+            `[ARTIFACT_DIGEST_MISMATCH] Host verified artifact metadata does not match requested target (project=${req.projectId}, revision=v${req.revision})`,
+          );
+        }
+        if (req.expectedArtifactDigestHex !== undefined) {
+          const expectedDigestHex = req.expectedArtifactDigestHex.toLowerCase();
+          const expectedBuf = Buffer.from(expectedDigestHex, "utf8");
+          const actualBuf = Buffer.from(preparedDigestHex, "utf8");
+          if (
+            expectedBuf.length !== actualBuf.length ||
+            !timingSafeEqual(expectedBuf, actualBuf)
+          ) {
+            throw new Error(
+              `[ARTIFACT_DIGEST_MISMATCH] Sealed artifact digest for v${req.revision} changed before upload (expected ${expectedDigestHex.slice(0, 12)}, host verified ${preparedDigestHex.slice(0, 12)})`,
+            );
+          }
+        }
+
         const { allowLocalhostHttp } = resolvePressMakeCloudPortalOrigin({
           portalOrigin: creds.portalOrigin,
         });
@@ -489,7 +516,7 @@ export function registerCloudPublishIpc(
           engineId: prepared.engineId,
           servingProfile: prepared.servingProfile,
           entry: prepared.entry,
-          artifactDigestHex: prepared.artifactDigestHex,
+          artifactDigestHex: preparedDigestHex,
           expectedFiles: prepared.files,
           metadata: {
             title: req.title,
@@ -539,7 +566,7 @@ export function registerCloudPublishIpc(
           description: published.release.description,
           tags: [...published.release.tags],
           revision: req.revision,
-          artifactDigestHex: prepared.artifactDigestHex,
+          artifactDigestHex: preparedDigestHex,
           fileCount: published.release.fileCount,
           totalBytes: published.release.totalBytes,
           publishedAt: published.release.publishedAt,
@@ -586,7 +613,7 @@ export function registerCloudPublishIpc(
                 projectId: req.projectId,
                 projectSessionId,
                 revision: req.revision,
-                expectedDigestHex: prepared.artifactDigestHex,
+                expectedDigestHex: preparedDigestHex,
               },
             );
             if (params.getActiveProject()?.projectSessionId === updatedSnapshot.projectSessionId) {

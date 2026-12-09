@@ -72,13 +72,172 @@ interface Lan3dQaState {
   copiedTexts: string[];
   lanMode: "single" | "multi" | "legacy" | "no-nic";
   saveOutcome: "pass" | "fail" | "cancel";
+  shipCheckOutcome: "pass" | "fail";
+  cloudSignedIn: boolean;
   startLanCalls: Array<{ revision?: number; seed?: number; sceneId?: string }>;
   stopLanCalls: number;
   getLanStatusCalls: number;
   aiCalls: number;
   cloudAuthCalls: number;
+  cloudPublishCalls: Array<Record<string, unknown>>;
+  shipCheckCalls: Array<Record<string, unknown>>;
+  saveCalls: number;
   paints: number;
   controlKeyListeners?: Set<EventListenerOrEventListenerObject>;
+}
+
+function decodeByteModeQrSvgDataUrl(svgDataUrl: string): string {
+  const prefix = "data:image/svg+xml;charset=utf-8,";
+  expect(svgDataUrl.startsWith(prefix)).toBe(true);
+  const svg = decodeURIComponent(svgDataUrl.slice(prefix.length));
+  const vb = /viewBox="0 0 (\d+) (\d+)"/.exec(svg);
+  expect(vb).not.toBeNull();
+  const total = Number(vb![1]);
+  const quietZone = 4;
+  const size = total - quietZone * 2;
+  const version = (size - 17) / 4;
+  expect(Number.isInteger(version) && version >= 1 && version <= 12).toBe(true);
+
+  const grid = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+  const pathMatch = /<path d="([^"]+)"/.exec(svg);
+  expect(pathMatch).not.toBeNull();
+  for (const m of pathMatch![1]!.matchAll(/M(\d+),(\d+)h(\d+)v1h-\d+z/g)) {
+    const x = Number(m[1]) - quietZone;
+    const y = Number(m[2]) - quietZone;
+    const len = Number(m[3]);
+    for (let dx = 0; dx < len; dx += 1) grid[y]![x + dx] = true;
+  }
+
+  let formatRaw = 0;
+  const fmtCoords: Array<[number, number]> = [
+    [0, 8], [1, 8], [2, 8], [3, 8], [4, 8], [5, 8], [7, 8], [8, 8],
+    [8, 7], [8, 5], [8, 4], [8, 3], [8, 2], [8, 1], [8, 0],
+  ];
+  for (let i = 0; i < 15; i += 1) {
+    const [r, c] = fmtCoords[i]!;
+    if (grid[r]![c]) formatRaw |= 1 << i;
+  }
+  const unmaskedFmt = formatRaw ^ 0x5412;
+  const mask = (unmaskedFmt >>> 10) & 0b111;
+
+  const isFunc = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+  const mark = (r: number, c: number) => {
+    if (r >= 0 && r < size && c >= 0 && c < size) isFunc[r]![c] = true;
+  };
+  for (let i = 0; i < size; i += 1) {
+    mark(6, i);
+    mark(i, 6);
+  }
+  for (const [tr, tc] of [[0, 0], [0, size - 7], [size - 7, 0]] as const) {
+    for (let dy = -1; dy <= 7; dy += 1) {
+      for (let dx = -1; dx <= 7; dx += 1) mark(tr + dy, tc + dx);
+    }
+  }
+  const alignMap: Record<number, readonly number[]> = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+    11: [6, 30, 54], 12: [6, 32, 58],
+  };
+  const centers = alignMap[version] ?? [];
+  for (let i = 0; i < centers.length; i += 1) {
+    for (let j = 0; j < centers.length; j += 1) {
+      if ((i === 0 && j === 0) || (i === 0 && j === centers.length - 1) || (i === centers.length - 1 && j === 0)) continue;
+      for (let dy = -2; dy <= 2; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) mark(centers[i]! + dy, centers[j]! + dx);
+      }
+    }
+  }
+  for (let i = 0; i <= 8; i += 1) { mark(8, i); mark(i, 8); }
+  for (let i = 0; i < 8; i += 1) { mark(8, size - 1 - i); mark(size - 1 - i, 8); }
+  mark(size - 8, 8);
+  if (version >= 7) {
+    for (let i = 0; i < 18; i += 1) {
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      mark(a, b);
+      mark(b, a);
+    }
+  }
+  const applyMask = (r: number, c: number): boolean => {
+    switch (mask) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default: return false;
+    }
+  };
+
+  const bits: number[] = [];
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    const upward = ((right + 1) & 2) === 0;
+    for (let vert = 0; vert < size; vert += 1) {
+      const r = upward ? size - 1 - vert : vert;
+      for (let j = 0; j < 2; j += 1) {
+        const c = right - j;
+        if (isFunc[r]![c]) continue;
+        const raw = grid[r]![c]!;
+        bits.push((applyMask(r, c) ? !raw : raw) ? 1 : 0);
+      }
+    }
+  }
+
+  const rawCodewords: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    let byte = 0;
+    for (let b = 0; b < 8; b += 1) byte = (byte << 1) | bits[i + b]!;
+    rawCodewords.push(byte);
+  }
+  const blockSpecs: Record<number, { g1: number; g1Data: number; g2: number; g2Data: number }> = {
+    1: { g1: 1, g1Data: 16, g2: 0, g2Data: 0 },
+    2: { g1: 1, g1Data: 28, g2: 0, g2Data: 0 },
+    3: { g1: 1, g1Data: 44, g2: 0, g2Data: 0 },
+    4: { g1: 2, g1Data: 32, g2: 0, g2Data: 0 },
+    5: { g1: 2, g1Data: 43, g2: 0, g2Data: 0 },
+    6: { g1: 4, g1Data: 27, g2: 0, g2Data: 0 },
+    7: { g1: 4, g1Data: 31, g2: 0, g2Data: 0 },
+    8: { g1: 2, g1Data: 38, g2: 2, g2Data: 39 },
+    9: { g1: 3, g1Data: 36, g2: 2, g2Data: 37 },
+    10: { g1: 4, g1Data: 43, g2: 1, g2Data: 44 },
+    11: { g1: 1, g1Data: 50, g2: 4, g2Data: 51 },
+    12: { g1: 6, g1Data: 36, g2: 2, g2Data: 37 },
+  };
+  const bs = blockSpecs[version]!;
+  const blocks: number[][] = [
+    ...Array.from({ length: bs.g1 }, () => [] as number[]),
+    ...Array.from({ length: bs.g2 }, () => [] as number[]),
+  ];
+  const blockLimits = [
+    ...Array<number>(bs.g1).fill(bs.g1Data),
+    ...Array<number>(bs.g2).fill(bs.g2Data),
+  ];
+  let cwIdx = 0;
+  const maxBlockData = Math.max(bs.g1Data, bs.g2Data);
+  for (let col = 0; col < maxBlockData; col += 1) {
+    for (let b = 0; b < blocks.length; b += 1) {
+      if (col < blockLimits[b]!) blocks[b]!.push(rawCodewords[cwIdx++]!);
+    }
+  }
+  const dataBits: number[] = [];
+  for (const byte of blocks.flat()) {
+    for (let b = 7; b >= 0; b -= 1) dataBits.push((byte >>> b) & 1);
+  }
+  let pos = 0;
+  const readBits = (n: number) => {
+    let v = 0;
+    for (let i = 0; i < n; i += 1) v = (v << 1) | dataBits[pos++]!;
+    return v;
+  };
+  expect(readBits(4)).toBe(0b0100);
+  const len = readBits(version <= 9 ? 8 : 16);
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) out[i] = readBits(8);
+  return new TextDecoder().decode(out);
 }
 
 type Lan3dFixtureWindow = typeof window & {
@@ -115,6 +274,9 @@ async function openLan3dWorkbench(opts: {
   lanMode?: Lan3dQaState["lanMode"];
   uiMode?: "creator" | "developer";
   rawOnly?: boolean;
+  cloudSignedIn?: boolean;
+  needsFullShipCheck?: boolean;
+  existingPublicRelease?: boolean;
 } = {}) {
   page = await browser.newPage({ viewport: { width: 1360, height: 880 } });
   page.setDefaultTimeout(ACTION_TIMEOUT_MS);
@@ -141,7 +303,15 @@ async function openLan3dWorkbench(opts: {
   });
 
   await page.addInitScript(
-    ({ gameOrigin, tinyGlbDataUrl, initialLanMode, rawOnly }) => {
+    ({
+      gameOrigin,
+      tinyGlbDataUrl,
+      initialLanMode,
+      rawOnly,
+      initialCloudSignedIn,
+      initialNeedsFullShipCheck,
+      initialExistingPublicRelease,
+    }) => {
       const qaLan3d: Lan3dQaState = {
         readMediaCalls: [],
         manualPreviewCalls: [],
@@ -149,11 +319,16 @@ async function openLan3dWorkbench(opts: {
         copiedTexts: [],
         lanMode: initialLanMode,
         saveOutcome: "pass",
+        shipCheckOutcome: "pass",
+        cloudSignedIn: initialCloudSignedIn,
         startLanCalls: [],
         stopLanCalls: 0,
         getLanStatusCalls: 0,
         aiCalls: 0,
         cloudAuthCalls: 0,
+        cloudPublishCalls: [],
+        shipCheckCalls: [],
+        saveCalls: 0,
         paints: 0,
       };
       const projectId = "proj-ux-3d";
@@ -171,6 +346,36 @@ async function openLan3dWorkbench(opts: {
       let creatorDirty = false;
       let activeHostLan: Record<string, unknown> | null = null;
       let lanTokenSeq = 0;
+      let v1NeedsFullShipCheck = initialNeedsFullShipCheck;
+      let v2NeedsFullShipCheck = false;
+      let cloudRevSeq = initialExistingPublicRelease ? 3 : 0;
+      let cloudPointer: Record<string, unknown> | null = initialExistingPublicRelease
+        ? {
+            releaseId: "relexist00000003",
+            projectKey: projectId,
+            projectSlug: "plush-brawl-3d",
+            projectUrl: "https://play.bigsmart.cc/p/plush-brawl-3d",
+            playUrl: "https://play.bigsmart.cc/g/relexist00000003",
+            sandboxOrigin: "https://sandbox.bigsmart.cc",
+            visibility: "public",
+            status: "active",
+            title: "萌宠大乱斗",
+            description: "Community showcase build",
+            tags: ["3d"],
+            engineId: "three-3d",
+            servingProfile: "standard-static",
+            revisionNumber: 3,
+            isLatestRelease: true,
+            allowRemix: false,
+            fileCount: 8,
+            totalBytes: 240_000,
+            publishedAt: new Date(now - 60_000).toISOString(),
+            updatedAt: new Date(now - 60_000).toISOString(),
+            author: { id: "usr-r5b-1", handle: "creator1", displayName: "Creator One", providers: ["github"] },
+          }
+        : null;
+      const cloudReleases: Array<Record<string, unknown>> = cloudPointer ? [cloudPointer] : [];
+      const localCloudReceipts: Array<Record<string, unknown>> = [];
 
       // Seed 4 completed zombie rows + 1 pending + 1 ready unimported task into localStorage
       localStorage.setItem(
@@ -186,19 +391,25 @@ async function openLan3dWorkbench(opts: {
       );
       localStorage.setItem(`pressmake.media-operation.${projectId}.model3d`, "z-1");
 
-      const makeRevision = (rev: number) => ({
-        revision: rev,
-        projectId,
-        parentRevision: rev > 1 ? rev - 1 : null,
-        commandId: `cmd-v${rev}`,
-        sourceRev: rev === 2 ? V2_HEX : V1_HEX,
-        artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
-        artifactDigestLabel: rev === 2 ? V2_LABEL : V1_LABEL,
-        evidenceId: `ev-v${rev}`,
-        piActiveLeafId: null,
-        createdAt: new Date().toISOString(),
-        summary: `v${rev}`,
-      });
+      const makeRevision = (rev: number) => {
+        const needsCheck = rev === 1 ? v1NeedsFullShipCheck : v2NeedsFullShipCheck;
+        return {
+          revision: rev,
+          projectId,
+          parentRevision: rev > 1 ? rev - 1 : null,
+          commandId: `cmd-v${rev}`,
+          sourceRev: rev === 2 ? V2_HEX : V1_HEX,
+          artifactDigestHex: rev === 2 ? V2_HEX : V1_HEX,
+          artifactDigestLabel: rev === 2 ? V2_LABEL : V1_LABEL,
+          evidenceId: `ev-v${rev}`,
+          piActiveLeafId: null,
+          createdAt: new Date().toISOString(),
+          summary: `v${rev}`,
+          verificationTrack: needsCheck ? "fast_tweak" : "full_gate",
+          verificationLevel: needsCheck ? "boot_smoke_only" : "gameplay_verified",
+          needsFullShipCheck: needsCheck,
+        };
+      };
 
       const buildSnapshot = () => ({
         projectSessionId: sessionId,
@@ -315,6 +526,7 @@ async function openLan3dWorkbench(opts: {
             };
           },
           createCreatorCheckpoint: async () => {
+            qaLan3d.saveCalls += 1;
             if (qaLan3d.saveOutcome === "fail") {
               return {
                 ok: false,
@@ -355,8 +567,160 @@ async function openLan3dWorkbench(opts: {
           },
           cloudGetAuthStatus: async () => {
             qaLan3d.cloudAuthCalls += 1;
-            return { signedIn: false, cloudBaseUrl: "https://play.bigsmart.cc" };
+            if (!qaLan3d.cloudSignedIn) {
+              return {
+                signedIn: false,
+                portalOrigin: "https://play.bigsmart.cc",
+                user: null,
+                quotas: null,
+                expiresAt: null,
+              };
+            }
+            return {
+              signedIn: true,
+              portalOrigin: "https://play.bigsmart.cc",
+              user: {
+                id: "usr-r5b-1",
+                handle: "creator1",
+                displayName: "Creator One",
+                providers: ["github"],
+              },
+              quotas: {
+                dailyPublishesUsed: qaLan3d.cloudPublishCalls.length,
+                dailyPublishesLimit: 20,
+                activeReleasesUsed: cloudReleases.length,
+                activeReleasesLimit: 50,
+                totalStorageBytesUsed: 240_000,
+                totalStorageBytesLimit: 100_000_000,
+              },
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            };
           },
+          cloudBeginBrowserLogin: async () => ({
+            state: "e2e-login-state-0123456789abcdef",
+            authorizeUrl: "https://play.bigsmart.cc/auth/desktop?state=e2e-login-state-0123456789abcdef",
+            loopbackListening: true,
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          }),
+          cloudListMyReleases: async () => ({
+            items: [...cloudReleases],
+            nextCursor: null,
+            projectLatestRelease: cloudPointer,
+          }),
+          cloudListLocalReceipts: async () => [...localCloudReceipts],
+          cloudPublishRevision: async (req: Record<string, unknown>) => {
+            qaLan3d.cloudPublishCalls.push(req);
+            const rev = Number(req.revision ?? currentRev);
+            const expectedHex =
+              typeof req.expectedArtifactDigestHex === "string"
+                ? req.expectedArtifactDigestHex.toLowerCase()
+                : rev === 2
+                  ? V2_HEX
+                  : V1_HEX;
+            cloudRevSeq += 1;
+            const releaseId = `relr5b00000000${String(cloudRevSeq).padStart(2, "0")}`;
+            const slug = (typeof req.projectSlug === "string" && req.projectSlug) || "plush-brawl-3d";
+            const projectUrl = `https://play.bigsmart.cc/p/${slug}`;
+            const playUrl = `https://play.bigsmart.cc/g/${releaseId}`;
+            const nowIso = new Date().toISOString();
+            const previousReleaseId = cloudPointer?.releaseId as string | undefined;
+            const release = {
+              releaseId,
+              projectKey: projectId,
+              projectSlug: slug,
+              projectUrl,
+              playUrl,
+              sandboxOrigin: "https://sandbox.bigsmart.cc",
+              visibility: req.visibility === "public" ? "public" : "unlisted",
+              status: "active",
+              title: String(req.title ?? "萌宠大乱斗"),
+              description: String(req.description ?? ""),
+              tags: Array.isArray(req.tags) ? req.tags : [],
+              engineId: "three-3d",
+              servingProfile: "standard-static",
+              revisionNumber: cloudRevSeq,
+              ...(previousReleaseId ? { previousReleaseId } : {}),
+              isLatestRelease: true,
+              allowRemix: Boolean(req.allowRemix),
+              fileCount: 8,
+              totalBytes: 240_000,
+              publishedAt: nowIso,
+              updatedAt: nowIso,
+              author: { id: "usr-r5b-1", handle: "creator1", displayName: "Creator One", providers: ["github"] },
+            };
+            const receipt = {
+              schemaVersion: 1,
+              releaseId,
+              portalOrigin: "https://play.bigsmart.cc",
+              playUrl,
+              sandboxOrigin: "https://sandbox.bigsmart.cc",
+              visibility: release.visibility,
+              status: "active",
+              title: release.title,
+              description: release.description,
+              tags: release.tags,
+              revision: rev,
+              artifactDigestHex: expectedHex,
+              fileCount: 8,
+              totalBytes: 240_000,
+              publishedAt: nowIso,
+              updatedAt: nowIso,
+              projectSlug: slug,
+              projectUrl,
+              ...(previousReleaseId ? { previousReleaseId } : {}),
+              allowRemix: release.allowRemix,
+            };
+            cloudPointer = release;
+            cloudReleases.unshift(release);
+            localCloudReceipts.unshift(receipt);
+            return { ok: true, release, receipt, projectUrl, warnings: [] };
+          },
+          getShareSummary: async (req: { revision: number }) => {
+            const needsCheck = req.revision === 1 ? v1NeedsFullShipCheck : v2NeedsFullShipCheck;
+            return {
+              revision: req.revision,
+              readiness: needsCheck
+                ? {
+                    status: "fast_track",
+                    readyForInstantShare: true,
+                    recommendsFullShipCheck: true,
+                    reasonZh: "当前版本经快轨微调生成（仅快速冒烟检查）",
+                  }
+                : {
+                    status: "passed",
+                    readyForInstantShare: true,
+                    recommendsFullShipCheck: false,
+                    reasonZh: "已通过双视口发布体检",
+                  },
+              options: { configuredProviders: [], oneClickCloudReady: true, primary: [] },
+            };
+          },
+          runFullShipVerification: async (req: { revision: number }) => {
+            qaLan3d.shipCheckCalls.push(req);
+            if (qaLan3d.shipCheckOutcome === "fail") {
+              return {
+                ok: false,
+                promotable: false,
+                revision: req.revision,
+                verificationLevel: "failed",
+                needsFullShipCheck: true,
+                reasons: ["移动端触控门禁未通过"],
+              };
+            }
+            if (req.revision === 1) v1NeedsFullShipCheck = false;
+            if (req.revision === 2) v2NeedsFullShipCheck = false;
+            return {
+              ok: true,
+              promotable: true,
+              revision: req.revision,
+              verificationLevel: "gameplay_verified",
+              verificationTrack: "full_gate",
+              needsFullShipCheck: false,
+              reasons: [],
+            };
+          },
+          onCloudPublishProgress: () => () => {},
+          listDeploySecrets: async () => [],
           listWorkspaceFiles: async () => workspaceFiles,
           readWorkspaceMediaAsset: async ({ relPath, allowLargeGlb }: { relPath: string; allowLargeGlb?: boolean }) => {
             qaLan3d.readMediaCalls.push(relPath);
@@ -473,7 +837,15 @@ async function openLan3dWorkbench(opts: {
         },
       });
     },
-    { gameOrigin: GAME_ORIGIN, tinyGlbDataUrl: TINY_GLB_DATA_URL, initialLanMode: opts.lanMode ?? "single", rawOnly: opts.rawOnly ?? false },
+    {
+      gameOrigin: GAME_ORIGIN,
+      tinyGlbDataUrl: TINY_GLB_DATA_URL,
+      initialLanMode: opts.lanMode ?? "single",
+      rawOnly: opts.rawOnly ?? false,
+      initialCloudSignedIn: opts.cloudSignedIn ?? false,
+      initialNeedsFullShipCheck: opts.needsFullShipCheck ?? false,
+      initialExistingPublicRelease: opts.existingPublicRelease ?? false,
+    },
   );
 
   const query = opts.uiMode === "developer" ? "/?uiMode=developer" : "/";
@@ -933,5 +1305,236 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     await details.locator('button[data-rel-path="art-source/char_bear_raw.glb"]').click();
     await p.locator("#studio3d-large-guard").waitFor();
     expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.readMediaCalls)).toEqual([]);
+  }, SUITE_TIMEOUT_MS);
+
+  it("R5-B E2E: LAN QR secondary CTA 「生成公网链接」 keeps LAN & stage alive, publishes clean v1 in 1 click with exact decoded /p/<slug> QR, reuses same artifact with 0 upload, and keeps pure LAN QR fast with 0 Cloud/AI calls", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({
+      lanMode: "single",
+      uiMode: "creator",
+      cloudSignedIn: true,
+      needsFullShipCheck: false,
+    });
+
+    const lanBtn = p.locator("#stage-floating-hud #btn-lan-preview");
+    await lanBtn.waitFor({ state: "visible" });
+    const iframeSrcBefore = await p.locator("#stage-frame").getAttribute("src");
+    await p.locator("#stage-frame").evaluate((el: HTMLIFrameElement) => {
+      el.dataset.desktopStateMarker = "r5b-live-v1";
+    });
+
+    // Measure pure LAN QR open latency across 20 runs with strictly 0 Cloud & 0 AI calls
+    const samplesMs: number[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      const t0 = performance.now();
+      await lanBtn.click();
+      await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+      samplesMs.push(performance.now() - t0);
+      await p.locator("#btn-lan-close-keep").click();
+      await p.locator("#lan-preview-modal").waitFor({ state: "hidden" });
+    }
+    const sorted = [...samplesMs].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor(sorted.length * 0.5)]!;
+    const p95 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]!;
+    console.info(`[R5-B bench] Pure LAN QR open (n=20): p50=${p50.toFixed(2)}ms p95=${p95.toFixed(2)}ms`);
+
+    expect(await p.evaluate(() => {
+      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+      return { cloudAuthCalls: qa.cloudAuthCalls, cloudPublishCalls: qa.cloudPublishCalls.length, aiCalls: qa.aiCalls };
+    })).toEqual({ cloudAuthCalls: 0, cloudPublishCalls: 0, aiCalls: 0 });
+
+    // Open LAN QR modal -> click secondary CTA 「生成公网链接」 once
+    await lanBtn.click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    const createPublicBtn = p.locator("#btn-lan-create-public-link");
+    await createPublicBtn.waitFor({ state: "visible" });
+    expect(await createPublicBtn.textContent()).toContain("生成公网链接");
+
+    await createPublicBtn.click();
+
+    // LAN QR modal closes while LAN server & desktop stage stay completely alive
+    await p.locator("#lan-preview-modal").waitFor({ state: "hidden" });
+    await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+    const resultCard = p.locator('[data-cloud-section="result"]');
+    await resultCard.waitFor({ state: "visible" });
+
+    // Exactly 1 publish, 0 saves, 0 ship checks, LAN never stopped, stage undisturbed
+    const statsAfterFirst = await p.evaluate(() => {
+      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+      return {
+        stopLanCalls: qa.stopLanCalls,
+        saveCalls: qa.saveCalls,
+        shipCheckCalls: qa.shipCheckCalls.length,
+        publishCount: qa.cloudPublishCalls.length,
+        firstPublishReq: qa.cloudPublishCalls[0] ?? null,
+        lanActiveClass: document.getElementById("btn-lan-preview")?.classList.contains("active") ?? false,
+      };
+    });
+    expect(statsAfterFirst.stopLanCalls).toBe(0);
+    expect(statsAfterFirst.saveCalls).toBe(0);
+    expect(statsAfterFirst.shipCheckCalls).toBe(0);
+    expect(statsAfterFirst.publishCount).toBe(1);
+    expect(statsAfterFirst.lanActiveClass).toBe(true);
+    expect(statsAfterFirst.firstPublishReq).toMatchObject({
+      revision: 1,
+      expectedArtifactDigestHex: "a".repeat(64),
+      visibility: "unlisted",
+    });
+    expect((statsAfterFirst.firstPublishReq as Record<string, unknown>).allowRemix).toBeUndefined();
+    expect(await p.locator("#stage-frame").getAttribute("src")).toBe(iframeSrcBefore);
+    expect(await p.locator("#stage-frame").getAttribute("data-desktop-state-marker")).toBe("r5b-live-v1");
+
+    // Copy Link URL strictly equals decoded ISO-18004 QR SVG payload (/p/<slug>)
+    await resultCard.locator('[data-cloud-action="result-copy-link"]').click();
+    const copiedUrl = await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.copiedTexts.at(-1)!);
+    expect(copiedUrl).toBe("https://play.bigsmart.cc/p/plush-brawl-3d");
+    const qrSrc = await resultCard.locator(".pm-cloud-result-qr").getAttribute("src");
+    expect(qrSrc).not.toBeNull();
+    expect(decodeByteModeQrSvgDataUrl(qrSrc!)).toBe(copiedUrl);
+
+    // Repeat share of identical sealed artifact from LAN QR -> 0 uploads, reuses existing /p/<slug> + QR!
+    await p.locator("#btn-close-cloud-publish").click();
+    await p.locator("#cloud-publish-modal").waitFor({ state: "hidden" });
+    await lanBtn.click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    await createPublicBtn.click();
+    await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+    await p.locator('[data-cloud-result-reused="true"]').waitFor({ state: "visible" });
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length)).toBe(1);
+    const reusedQrSrc = await p.locator('[data-cloud-section="result"] .pm-cloud-result-qr').getAttribute("src");
+    expect(decodeByteModeQrSvgDataUrl(reusedQrSrc!)).toBe("https://play.bigsmart.cc/p/plush-brawl-3d");
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  }, SUITE_TIMEOUT_MS);
+
+  it("R5-B E2E: enforces 「保存并生成公网链接」 (fail keeps draft / pass emits v2 only), 「体检并发布」 (fail 0 upload / pass 1 check + 1 upload), existing public community guard, and focus login return", async () => {
+    // 1) Dirty live draft -> 「保存并生成公网链接」 fails (0 upload, draft kept) -> passes (emits ONLY v2)
+    {
+      const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({
+        lanMode: "single",
+        uiMode: "creator",
+        cloudSignedIn: true,
+        needsFullShipCheck: false,
+      });
+
+      await p.locator("#quick-turnRate").evaluate((el: HTMLInputElement) => {
+        el.value = "4.4";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await expect.poll(() => p.locator("#btn-quick-save").isDisabled()).toBe(false);
+
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow & { __PM_WORKBENCH_TEST__: { openCloudPublish(): void } })
+          .__PM_WORKBENCH_TEST__.openCloudPublish();
+      });
+      await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+      await p.locator('[data-cloud-stage-guard="dirty_draft"]').waitFor({ state: "visible" });
+      const saveAndPubBtn = p.locator('[data-cloud-guard-action="save-and-publish"]');
+      expect(await saveAndPubBtn.textContent()).toBe("保存并生成公网链接");
+
+      // Save fails -> 0 upload, draft preserved
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.saveOutcome = "fail";
+      });
+      await saveAndPubBtn.click();
+      await p.locator('[data-cloud-alert="stage-guard-error"]').waitFor({ state: "visible" });
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length)).toBe(0);
+      expect(await p.locator("#btn-quick-save").isDisabled()).toBe(false);
+
+      // Save passes -> commits v2 and publishes ONLY v2 with V2_HEX
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.saveOutcome = "pass";
+      });
+      await saveAndPubBtn.click();
+      await p.locator('[data-cloud-section="result"]').waitFor({ state: "visible" });
+      const pubReqs = await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls);
+      expect(pubReqs).toHaveLength(1);
+      expect(pubReqs[0]).toMatchObject({
+        revision: 2,
+        expectedArtifactDigestHex: "b".repeat(64),
+      });
+      const qrSrc = await p.locator('[data-cloud-section="result"] .pm-cloud-result-qr').getAttribute("src");
+      expect(decodeByteModeQrSvgDataUrl(qrSrc!)).toBe("https://play.bigsmart.cc/p/plush-brawl-3d");
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      await p.close();
+    }
+
+    // 2) Fast-track unverified build -> 「体检并发布」 (fail = 0 upload; pass = 1 check + 1 upload)
+    {
+      const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({
+        lanMode: "single",
+        uiMode: "creator",
+        cloudSignedIn: true,
+        needsFullShipCheck: true,
+      });
+
+      await p.locator("#stage-floating-hud #btn-lan-preview").click();
+      await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+      await p.locator("#btn-lan-create-public-link").click();
+      await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+
+      const verifyBtn = p.locator('[data-cloud-action="verify-and-publish"]');
+      await verifyBtn.waitFor({ state: "visible" });
+      expect(await verifyBtn.textContent()).toBe("体检并发布");
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length)).toBe(0);
+
+      // Ship check fails -> 1 check, 0 upload
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckOutcome = "fail";
+      });
+      await verifyBtn.click();
+      await p.locator('[data-cloud-ship-check="failed"]').waitFor({ state: "visible" });
+      expect(await p.evaluate(() => ({
+        checks: (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckCalls.length,
+        publishes: (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length,
+      }))).toEqual({ checks: 1, publishes: 0 });
+
+      // Retry passes -> 1 check + 1 upload
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckOutcome = "pass";
+      });
+      await verifyBtn.click();
+      await p.locator('[data-cloud-section="result"]').waitFor({ state: "visible" });
+      expect(await p.evaluate(() => ({
+        checks: (window as unknown as Lan3dFixtureWindow).qaLan3d.shipCheckCalls.length,
+        publishes: (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length,
+      }))).toEqual({ checks: 2, publishes: 1 });
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      await p.close();
+    }
+
+    // 3) Signed-out + existing public community release -> focus return refreshes auth & preserves Public without auto-upload
+    {
+      const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({
+        lanMode: "single",
+        uiMode: "creator",
+        cloudSignedIn: false,
+        needsFullShipCheck: false,
+        existingPublicRelease: true,
+      });
+
+      await p.locator("#stage-floating-hud #btn-lan-preview").click();
+      await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+      await p.locator("#btn-lan-create-public-link").click();
+      await p.locator("#cloud-publish-modal").waitFor({ state: "visible" });
+      await p.locator('[data-cloud-action="login-github"]').waitFor({ state: "visible" });
+      expect(await p.locator('[data-cloud-manual-fallback="true"]').isVisible()).toBe(true);
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length)).toBe(0);
+
+      // Complete browser login and return focus to desktop window -> auto refreshes auth & preserves Public visibility, 0 auto-uploads
+      await p.evaluate(() => {
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudSignedIn = true;
+        window.dispatchEvent(new Event("focus"));
+      });
+      await p.locator('[data-cloud-action="logout"]').waitFor({ state: "visible" });
+      await expect
+        .poll(() => p.locator('[data-cloud-visibility="public"]').getAttribute("aria-checked"))
+        .toBe("true");
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.cloudPublishCalls.length)).toBe(0);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    }
   }, SUITE_TIMEOUT_MS);
 });

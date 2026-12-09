@@ -148,6 +148,8 @@ export interface CloudDesktopPublishRequest {
   readonly projectSessionId?: string;
   readonly expectedCloudAuthorId?: string;
   readonly revision: number;
+  /** Optional expected 64-hex SHA-256 digest of the sealed artifact (backward-compatible). */
+  readonly expectedArtifactDigestHex?: string;
   readonly title: string;
   readonly description?: string;
   readonly tags?: readonly string[];

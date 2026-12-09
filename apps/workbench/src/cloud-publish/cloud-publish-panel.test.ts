@@ -24,6 +24,7 @@ import {
 import {
   type CloudPublishPanelOptions,
   type CloudShipCheckState,
+  type CloudStageGuardEvaluation,
 } from "./cloud-publish-panel.js";
 import {
   createCloudPublishPanel,
@@ -388,6 +389,11 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     onCaptureCleanCover?: CloudPublishPanelOptions["onCaptureCleanCover"];
     onRunFullShipCheck?: CloudPublishPanelOptions["onRunFullShipCheck"];
     getShipCheckState?: CloudPublishPanelOptions["getShipCheckState"];
+    onEnsureShipCheckReadiness?: CloudPublishPanelOptions["onEnsureShipCheckReadiness"];
+    getStageGuard?: CloudPublishPanelOptions["getStageGuard"];
+    onPrepareBeforePublish?: CloudPublishPanelOptions["onPrepareBeforePublish"];
+    onStageGuardAction?: CloudPublishPanelOptions["onStageGuardAction"];
+    isModalOpen?: CloudPublishPanelOptions["isModalOpen"];
     renderQrSvg?: CloudPublishPanelOptions["renderQrSvg"];
   }) {
     let currentTarget: CloudPublishTargetInfo | null =
@@ -463,6 +469,13 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       ...(options?.onCaptureCleanCover ? { onCaptureCleanCover: options.onCaptureCleanCover } : {}),
       ...(options?.onRunFullShipCheck ? { onRunFullShipCheck: options.onRunFullShipCheck } : {}),
       ...(options?.getShipCheckState ? { getShipCheckState: options.getShipCheckState } : {}),
+      ...(options?.onEnsureShipCheckReadiness
+        ? { onEnsureShipCheckReadiness: options.onEnsureShipCheckReadiness }
+        : {}),
+      ...(options?.getStageGuard ? { getStageGuard: options.getStageGuard } : {}),
+      ...(options?.onPrepareBeforePublish ? { onPrepareBeforePublish: options.onPrepareBeforePublish } : {}),
+      ...(options?.onStageGuardAction ? { onStageGuardAction: options.onStageGuardAction } : {}),
+      ...(options?.isModalOpen ? { isModalOpen: options.isModalOpen } : {}),
       ...(options?.renderQrSvg ? { renderQrSvg: options.renderQrSvg } : {}),
       onPublished,
       createPublishOpId: () => `op-${++opSeq}`,
@@ -1773,6 +1786,561 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     expect(hConflict.container.querySelector('[data-cloud-alert="form-error"]')?.textContent).toBe(
       "另一台设备已更新此作品，查看最新状态后再发布",
     );
+  });
+
+  // ============================================================================
+  // Round 5-B Tests: LAN Quick Public Link, Same-Artifact 0-Upload Reuse,
+  // Public Community Confirmation, One-Click Verify-Then-Publish, Shared Stage
+  // Guard, Save-And-Publish, Browser Focus/Visibility Auth Return, Digest Lock
+  // ============================================================================
+
+  it("R5-B: LAN quick public link publishes clean verified v1 in 1 explicit click (0 saves, 0 ship checks), pins expectedArtifactDigestHex, and distinguishes cloud vs local revision", async () => {
+    const V2_HEX = "b".repeat(64);
+    const stableUrl = "https://play.bigsmart.cc/p/sunlit-cove-v2";
+    const onRunFullShipCheck = vi.fn(async () => {});
+    const onStageGuardAction = vi.fn(async () => ({ ok: true }));
+    const capturedReqs: Array<Record<string, unknown>> = [];
+    const cloudPublishRevision = vi.fn(async (req: Record<string, unknown>) => {
+      capturedReqs.push(req);
+      return makePublishResult({
+        projectUrl: stableUrl,
+        release: makeRelease({
+          releaseId: "relr5b0000000001",
+          projectKey: "proj-a",
+          projectSlug: "sunlit-cove-v2",
+          projectUrl: stableUrl,
+          revisionNumber: 5,
+          visibility: "unlisted",
+          allowRemix: false,
+        }),
+        receipt: makeReceipt({
+          releaseId: "relr5b0000000001",
+          projectSlug: "sunlit-cove-v2",
+          projectUrl: stableUrl,
+          revision: 2,
+          artifactDigestHex: V2_HEX,
+          visibility: "unlisted",
+        }),
+      });
+    });
+
+    const target = makeTarget({
+      revision: 2,
+      casVersion: 4,
+      artifactDigestHex: V2_HEX,
+      artifactDigestLabel: "b".repeat(16),
+    });
+
+    const h = setupHarness({
+      target,
+      getStageGuard: () => ({ kind: "ready", target }),
+      getShipCheckState: () => ({
+        revKey: "sess-a:2",
+        status: "passed",
+        message: "Passed",
+        artifactDigestHex: V2_HEX,
+      }),
+      onRunFullShipCheck,
+      onStageGuardAction,
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({
+          items: [],
+          nextCursor: null,
+          projectLatestRelease: null,
+        })),
+        cloudListLocalReceipts: vi.fn(async () => []),
+        cloudPublishRevision: cloudPublishRevision as unknown as PressMakeCloudDesktopBridge["cloudPublishRevision"],
+      },
+    });
+
+    h.panel.syncTargetAndRefresh({
+      defaultMode: "pressmake-cloud",
+      quickPublicLinkFromLan: true,
+      expectedHandoff: {
+        source: "lan_qr_quick_link",
+        projectId: "proj-a",
+        projectSessionId: "sess-a",
+        revision: 2,
+        casVersion: 4,
+        artifactDigestHex: V2_HEX,
+        artifactDigestLabel: "b".repeat(16),
+      },
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // Exactly 1 publish, 0 saves, 0 ship checks, defaults strictly Unlisted + Remix off + digest pinned
+    expect(cloudPublishRevision).toHaveBeenCalledTimes(1);
+    expect(onRunFullShipCheck).not.toHaveBeenCalled();
+    expect(onStageGuardAction).not.toHaveBeenCalled();
+    expect(cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: "proj-a",
+        projectSessionId: "sess-a",
+        revision: 2,
+        expectedArtifactDigestHex: V2_HEX,
+        visibility: "unlisted",
+        title: "Sunlit Cove",
+      }),
+    );
+    expect(capturedReqs[0]?.allowRemix).toBeUndefined();
+
+    // Result card renders /p/<slug>, exact QR bound to /p/<slug>, and distinct Cloud #5 vs local v2 + digest verified
+    const resultCard = h.container.querySelector('[data-cloud-section="result"]')!;
+    expect(resultCard).not.toBeNull();
+    expect(resultCard.querySelector('[data-cloud-result-primary-url]')?.textContent).toBe(stableUrl);
+    const qrImg = resultCard.querySelector(".pm-cloud-result-qr")!;
+    expect(qrImg.dataset.cloudQrUrl).toBe(stableUrl);
+    expect(qrImg.src).toContain(encodeURIComponent(renderLocalCloudQrSvg(stableUrl)));
+    const lineage = resultCard.querySelector(".pm-cloud-result-lineage")!;
+    expect(lineage.dataset.cloudResultCloudRevision).toBe("5");
+    expect(lineage.dataset.cloudResultSourceRevision).toBe("2");
+    expect(lineage.dataset.cloudResultDigestVerified).toBe("true");
+    expect(lineage.textContent).toContain("云端第 5 版");
+    expect(lineage.textContent).toContain("本地 v2");
+  });
+
+  it("R5-B: reuses identical sealed release with 0 uploads and forces confirmation without downgrading existing public community works", async () => {
+    const V1_HEX = "a".repeat(64);
+    const V2_HEX = "b".repeat(64);
+    const existingUrl = "https://play.bigsmart.cc/p/existing-game";
+
+    // Case 1: Active pointer + local receipt share exact releaseId + full SHA-256 -> 0 uploads!
+    const activePointer = makeRelease({
+      releaseId: "relsame000000001",
+      projectKey: "proj-a",
+      projectSlug: "existing-game",
+      projectUrl: existingUrl,
+      revisionNumber: 3,
+      visibility: "public",
+      status: "active",
+    });
+    const matchingReceipt = makeReceipt({
+      releaseId: "relsame000000001",
+      projectSlug: "existing-game",
+      projectUrl: existingUrl,
+      revision: 1,
+      artifactDigestHex: V1_HEX,
+      visibility: "public",
+    });
+    const targetV1 = makeTarget({ revision: 1, artifactDigestHex: V1_HEX });
+    const hReuse = setupHarness({
+      target: targetV1,
+      getStageGuard: () => ({ kind: "ready", target: targetV1 }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({
+          items: [activePointer],
+          nextCursor: null,
+          projectLatestRelease: activePointer,
+        })),
+        cloudListLocalReceipts: vi.fn(async () => [matchingReceipt]),
+      },
+    });
+    hReuse.panel.syncTargetAndRefresh({
+      defaultMode: "pressmake-cloud",
+      quickPublicLinkFromLan: true,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(hReuse.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    const reusedCard = hReuse.container.querySelector('[data-cloud-section="result"]')!;
+    expect(reusedCard).not.toBeNull();
+    expect(reusedCard.querySelector('[data-cloud-result-reused="true"]')).not.toBeNull();
+    expect(reusedCard.querySelector('[data-cloud-result-primary-url]')?.textContent).toBe(existingUrl);
+    expect(reusedCard.querySelector(".pm-cloud-result-qr")?.dataset.cloudQrUrl).toBe(existingUrl);
+
+    // Case 2: Existing public community work with newer sealed artifact V2_HEX -> MUST confirm, preserve Public!
+    const targetV2 = makeTarget({ revision: 2, artifactDigestHex: V2_HEX });
+    const hPublicConfirm = setupHarness({
+      target: targetV2,
+      getStageGuard: () => ({ kind: "ready", target: targetV2 }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({
+          items: [activePointer],
+          nextCursor: null,
+          projectLatestRelease: activePointer,
+        })),
+        cloudListLocalReceipts: vi.fn(async () => [matchingReceipt]),
+      },
+    });
+    hPublicConfirm.panel.syncTargetAndRefresh({
+      defaultMode: "pressmake-cloud",
+      quickPublicLinkFromLan: true,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    expect(hPublicConfirm.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    expect(hPublicConfirm.container.querySelector('[data-cloud-quick-notice="confirm-public"]')).not.toBeNull();
+    expect(
+      hPublicConfirm.container.querySelector('[data-cloud-visibility="public"]')?.getAttribute("aria-checked"),
+    ).toBe("true");
+    // Explicit confirmation submits with visibility preserved as public (never silently downgraded)
+    await hPublicConfirm.panel.publish();
+    expect(hPublicConfirm.bridge.cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        visibility: "public",
+        expectedLatestReleaseId: "relsame000000001",
+        expectedArtifactDigestHex: V2_HEX,
+      }),
+    );
+  });
+
+  it("R5-B: one-click 「体检并发布」 runs 1 ship check, blocks upload on failure or post-check drift/modal-close/account-switch, and publishes once when clean", async () => {
+    const V3_HEX = "c".repeat(64);
+    let modalOpen = true;
+    let currentTarget = makeTarget({ revision: 3, casVersion: 5, artifactDigestHex: V3_HEX });
+    let shipState: CloudShipCheckState = {
+      revKey: "sess-a:3",
+      status: "needs_check",
+      message: "Needs check",
+      artifactDigestHex: V3_HEX,
+    };
+    let shipOutcome: "fail" | "pass" | "drift_after_check" | "close_during_check" | "switch_account" = "fail";
+
+    const onRunFullShipCheck = vi.fn(async () => {
+      if (shipOutcome === "fail") {
+        shipState = {
+          revKey: "sess-a:3",
+          status: "failed",
+          message: "Gate failed",
+          reasons: ["Touch control unresponsive"],
+          artifactDigestHex: V3_HEX,
+        };
+      } else if (shipOutcome === "close_during_check") {
+        shipState = { revKey: "sess-a:3", status: "passed", message: "Passed", artifactDigestHex: V3_HEX };
+        modalOpen = false;
+        h.panel.notifyModalClosed();
+      } else if (shipOutcome === "drift_after_check") {
+        shipState = { revKey: "sess-a:3", status: "passed", message: "Passed", artifactDigestHex: V3_HEX };
+        currentTarget = makeTarget({ revision: 3, casVersion: 6, artifactDigestHex: "d".repeat(64) });
+      } else if (shipOutcome === "switch_account") {
+        shipState = { revKey: "sess-a:3", status: "passed", message: "Passed", artifactDigestHex: V3_HEX };
+        await h.panel.refreshAuthStatus();
+      } else {
+        shipState = { revKey: "sess-a:3", status: "passed", message: "Passed", artifactDigestHex: V3_HEX };
+      }
+      h.panel.notifyShipCheckChanged();
+    });
+
+    let activeAuthUserId = "usr-author-1";
+    const h = setupHarness({
+      target: currentTarget,
+      getStageGuard: () => ({ kind: "ready", target: currentTarget }),
+      getShipCheckState: () => shipState,
+      onRunFullShipCheck,
+      onPrepareBeforePublish: async (expected) => {
+        if (expected && expected.artifactDigestHex !== currentTarget.artifactDigestHex) {
+          return { ok: false, reason: "Digest drifted" };
+        }
+        return { ok: true, target: currentTarget };
+      },
+      isModalOpen: () => modalOpen,
+      bridge: {
+        cloudGetAuthStatus: vi.fn(async () => {
+          const base = makeSignedInStatus();
+          return {
+            ...base,
+            user: {
+              ...base.user!,
+              id: activeAuthUserId,
+              handle: activeAuthUserId,
+              displayName: activeAuthUserId,
+            },
+          };
+        }),
+      },
+    });
+    h.setTarget(currentTarget);
+    await h.panel.refreshAll();
+
+    // Button 「体检并发布」 is visible when clean target lacks full ship check
+    const btnVerifyPub = h.container.querySelector('[data-cloud-action="verify-and-publish"]')!;
+    expect(btnVerifyPub).not.toBeNull();
+    expect(btnVerifyPub.textContent).toBe("体检并发布");
+
+    // 1) Failure -> exactly 1 ship check, 0 uploads
+    await h.panel.verifyAndPublish();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(1);
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // 2) Modal closed during ship check -> 0 uploads
+    shipState = { revKey: "sess-a:3", status: "needs_check", message: "Needs check", artifactDigestHex: V3_HEX };
+    shipOutcome = "close_during_check";
+    await h.panel.verifyAndPublish();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(2);
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    modalOpen = true;
+
+    // 3) Digest/CAS drift after ship check -> 0 uploads
+    shipState = { revKey: "sess-a:3", status: "needs_check", message: "Needs check", artifactDigestHex: V3_HEX };
+    shipOutcome = "drift_after_check";
+    await h.panel.verifyAndPublish();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(3);
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    currentTarget = makeTarget({ revision: 3, casVersion: 5, artifactDigestHex: V3_HEX });
+    h.setTarget(currentTarget);
+
+    // 4) Cloud author switch during ship check -> 0 uploads
+    shipState = { revKey: "sess-a:3", status: "needs_check", message: "Needs check", artifactDigestHex: V3_HEX };
+    activeAuthUserId = "usr-other-author";
+    shipOutcome = "switch_account";
+    await h.panel.verifyAndPublish();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(4);
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // 5) Clean pass -> 1 ship check, 1 publish with pinned expectedArtifactDigestHex
+    shipState = { revKey: "sess-a:3", status: "needs_check", message: "Needs check", artifactDigestHex: V3_HEX };
+    shipOutcome = "pass";
+    const pubRes = await h.panel.verifyAndPublish();
+    expect(pubRes).not.toBeNull();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(5);
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledTimes(1);
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expectedCloudAuthorId: "usr-other-author",
+        expectedArtifactDigestHex: V3_HEX,
+      }),
+    );
+  });
+
+  it("R5-B: guards dirty drafts / queued edits / non-clean stage states, handles 「保存并生成公网链接」 pass & fail, and refreshes auth on focus/visibilitychange without auto-upload", async () => {
+    const V2_HEX = "2".repeat(64);
+    const v2Target = makeTarget({ revision: 2, casVersion: 4, artifactDigestHex: V2_HEX });
+    let guardState: CloudStageGuardEvaluation = {
+      kind: "blocked",
+      reason: "dirty_draft",
+      tone: "warn",
+      title: "当前有未保存的实时修改（基于 v1）",
+      description: "公网链接只会发布已保存并验收的正式版本。",
+      revision: 1,
+      nextRevision: 2,
+      action: { id: "save-and-publish", label: "保存并生成公网链接" },
+    };
+    let saveShouldPass = false;
+    const onStageGuardAction = vi.fn(async (actionId: string) => {
+      if (actionId !== "save-and-publish") return { ok: false };
+      if (!saveShouldPass) {
+        return { ok: false, errorMessage: "保存或验证未通过，草稿已保留" };
+      }
+      guardState = { kind: "ready", target: v2Target };
+      h.setTarget(v2Target);
+      return { ok: true, target: v2Target, guard: guardState, continuePublish: true };
+    });
+
+    const v2PublishUrl = "https://play.bigsmart.cc/p/saved-v2";
+    const h = setupHarness({
+      target: null,
+      getStageGuard: () => guardState,
+      onStageGuardAction,
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [], nextCursor: null, projectLatestRelease: null })),
+        cloudPublishRevision: vi.fn(async () =>
+          makePublishResult({
+            projectUrl: v2PublishUrl,
+            release: makeRelease({
+              releaseId: "relsaved00000002",
+              projectSlug: "saved-v2",
+              projectUrl: v2PublishUrl,
+              revisionNumber: 2,
+            }),
+            receipt: makeReceipt({
+              releaseId: "relsaved00000002",
+              projectSlug: "saved-v2",
+              projectUrl: v2PublishUrl,
+              revision: 2,
+              artifactDigestHex: V2_HEX,
+            }),
+          }),
+        ),
+      },
+    });
+    await h.panel.refreshAll();
+
+    // Dirty draft blocks upload & hides verify-and-publish; shows 「保存并生成公网链接」
+    expect(h.container.querySelector('[data-cloud-stage-guard="dirty_draft"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-guard-action="save-and-publish"]')?.textContent).toBe(
+      "保存并生成公网链接",
+    );
+    expect(h.container.querySelector('[data-cloud-action="verify-and-publish"]')).toBeNull();
+    await h.panel.publish();
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // Save fails -> preserves dirty guard & 0 upload
+    h.container.querySelector('[data-cloud-guard-action="save-and-publish"]')!.click();
+    await flushMicrotasks();
+    expect(onStageGuardAction).toHaveBeenCalledTimes(1);
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    expect(h.container.querySelector('[data-cloud-alert="stage-guard-error"]')?.textContent).toContain("草稿已保留");
+
+    // Save passes -> claims v2 and publishes ONLY v2 link/QR with V2_HEX
+    saveShouldPass = true;
+    h.container.querySelector('[data-cloud-guard-action="save-and-publish"]')!.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledTimes(1);
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 2, expectedArtifactDigestHex: V2_HEX }),
+    );
+    expect(h.container.querySelector('[data-cloud-result-primary-url]')?.textContent).toBe(v2PublishUrl);
+
+    // Browser login return: focus + visibilitychange refreshes auth ONCE without auto-uploading, preserving draft & manual code!
+    const fakeWin = new EventTarget();
+    const fakeDoc = Object.assign(new EventTarget(), {
+      visibilityState: "visible",
+      createElement: (tag: string) => new FakeElement(tag),
+    });
+    vi.stubGlobal("window", fakeWin);
+    vi.stubGlobal("document", fakeDoc);
+
+    let signedInNow = false;
+    const authSpy = vi.fn(async () => (signedInNow ? makeSignedInStatus() : makeSignedOutStatus()));
+    const hAuthReturn = setupHarness({
+      target: v2Target,
+      getStageGuard: () => ({ kind: "ready", target: v2Target }),
+      isModalOpen: () => true,
+      bridge: {
+        cloudGetAuthStatus: authSpy,
+      },
+    });
+    try {
+      await hAuthReturn.panel.refreshAll();
+      expect(authSpy).toHaveBeenCalledTimes(1);
+
+      // Edit draft title while signed out & start browser login -> manual code fallback remains available
+      const titleInput = hAuthReturn.container.querySelector('[data-cloud-input="title"]')!;
+      titleInput.value = "Draft Kept Across Login";
+      titleInput.dispatchEvent("input");
+      await hAuthReturn.panel.startBrowserLogin("github");
+      expect(hAuthReturn.container.querySelector('[data-cloud-manual-fallback="true"]')).not.toBeNull();
+      expect(hAuthReturn.container.querySelector('[data-cloud-action="check-login-status"]')).not.toBeNull();
+
+      // Browser completes login -> window regains visibility & focus simultaneously
+      signedInNow = true;
+      fakeDoc.dispatchEvent(new Event("visibilitychange"));
+      fakeWin.dispatchEvent(new Event("focus"));
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // Auto-checked auth exactly ONCE (deduped), refreshed UI, preserved draft, and 0 background uploads!
+      expect(authSpy).toHaveBeenCalledTimes(2);
+      expect(hAuthReturn.panel.getAuthStatus()?.signedIn).toBe(true);
+      expect(hAuthReturn.container.querySelector('[data-cloud-input="title"]')?.value).toBe(
+        "Draft Kept Across Login",
+      );
+      expect(hAuthReturn.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    } finally {
+      hAuthReturn.panel.dispose();
+    }
+  });
+
+  it("R5-B: aborts pre-commit on queued edit / modal close / project switch, preserves publishOpId + expectedLatestReleaseId + expectedArtifactDigestHex on lost commit retry, and clears attempt on terminal digest mismatch", async () => {
+    const V3_HEX = "3".repeat(64);
+    const target = makeTarget({ revision: 3, casVersion: 5, artifactDigestHex: V3_HEX });
+
+    // 1) Queued edit detected during onPrepareBeforePublish -> 0 uploads
+    const hQueued = setupHarness({
+      target,
+      getStageGuard: () => ({ kind: "ready", target }),
+      onPrepareBeforePublish: async () => ({
+        ok: false,
+        reason: "Detected queued edit after flush",
+      }),
+    });
+    await hQueued.panel.refreshAll();
+    const resQueued = await hQueued.panel.publish();
+    expect(resQueued).toBeNull();
+    expect(hQueued.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // 2) Closing unsubmitted modal while authoritative pointer fetch is in flight -> 0 uploads
+    let modalOpen = true;
+    const pointerDeferred = deferred<{ items: CloudPublishedRelease[]; nextCursor: null; projectLatestRelease: null }>();
+    const hClosePointer = setupHarness({
+      target,
+      getStageGuard: () => ({ kind: "ready", target }),
+      isModalOpen: () => modalOpen,
+      bridge: {
+        cloudListMyReleases: vi.fn(() => pointerDeferred.promise),
+      },
+    });
+    await hClosePointer.panel.refreshAuthStatus();
+    const pendingPub = hClosePointer.panel.publish();
+    modalOpen = false;
+    hClosePointer.panel.notifyModalClosed();
+    pointerDeferred.resolve({ items: [], nextCursor: null, projectLatestRelease: null });
+    expect(await pendingPub).toBeNull();
+    expect(hClosePointer.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // 3) Commit response dropped -> retry keeps exact publishOpId, expectedLatestReleaseId, expectedArtifactDigestHex
+    const prevRelease = makeRelease({
+      releaseId: "relprev000000001",
+      projectKey: "proj-a",
+      projectSlug: "idempotent-game",
+      projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
+      revisionNumber: 2,
+      visibility: "unlisted",
+    });
+    const captured: Array<Record<string, unknown>> = [];
+    let attemptNum = 0;
+    const hRetry = setupHarness({
+      target,
+      getStageGuard: () => ({ kind: "ready", target }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({
+          items: [prevRelease],
+          nextCursor: null,
+          projectLatestRelease: prevRelease,
+        })),
+        cloudPublishRevision: vi.fn(async (req: Record<string, unknown>) => {
+          attemptNum += 1;
+          captured.push(req);
+          if (attemptNum === 1) {
+            throw new Error("[PUBLISH_COMMIT_IN_PROGRESS] Response dropped after commit");
+          }
+          if (attemptNum === 2) {
+            return makePublishResult({
+              projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
+              release: makeRelease({
+                releaseId: "relprev000000002",
+                previousReleaseId: "relprev000000001",
+                projectSlug: "idempotent-game",
+                projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
+                revisionNumber: 3,
+              }),
+              receipt: makeReceipt({
+                releaseId: "relprev000000002",
+                projectSlug: "idempotent-game",
+                projectUrl: "https://play.bigsmart.cc/p/idempotent-game",
+                revision: 3,
+                artifactDigestHex: V3_HEX,
+              }),
+            });
+          }
+          throw new Error("[ARTIFACT_DIGEST_MISMATCH] Digest changed before upload");
+        }) as unknown as PressMakeCloudDesktopBridge["cloudPublishRevision"],
+      },
+    });
+    await hRetry.panel.refreshAll();
+    expect(await hRetry.panel.publish()).toBeNull();
+    const okRetry = await hRetry.panel.publish();
+    expect(okRetry).not.toBeNull();
+    expect(captured[0]).toMatchObject({
+      publishOpId: "op-1",
+      expectedLatestReleaseId: "relprev000000001",
+      expectedArtifactDigestHex: V3_HEX,
+    });
+    expect(captured[1]).toMatchObject({
+      publishOpId: "op-1",
+      expectedLatestReleaseId: "relprev000000001",
+      expectedArtifactDigestHex: V3_HEX,
+    });
+
+    // 4) Terminal [ARTIFACT_DIGEST_MISMATCH] clears pending attempt so next retry allocates fresh opId
+    expect(await hRetry.panel.publish()).toBeNull();
+    expect(captured[2]?.publishOpId).toBe("op-2");
+    expect(await hRetry.panel.publish()).toBeNull();
+    expect(captured[3]?.publishOpId).toBe("op-3");
   });
 });
 

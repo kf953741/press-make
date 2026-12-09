@@ -1161,6 +1161,8 @@ function createLanPreviewHarness() {
   const stopDraftPreview = vi.fn(async () => ({ ok: true, stoppedActiveDraft: true }));
   const openProjectByPath = vi.fn(async () => {});
   const runBackgroundV1Bootstrap = vi.fn(async () => {});
+  const openCloudPublishModal = vi.fn();
+  const syncCloudPublishModalWithWorkspace = vi.fn();
   const refreshSnapshot = vi.fn(async () => state.project.snapshot);
   const writeClipboardText = vi.fn(async () => {});
   const flushPendingEdits = vi.fn(async () => {});
@@ -1266,6 +1268,10 @@ function createLanPreviewHarness() {
       replayDraftStateToStage: vi.fn(async () => ({ allAcked: true })),
       syncStageProjection: vi.fn(async () => {}),
     },
+    exporter: {
+      openCloudPublishModal,
+      syncCloudPublishModalWithWorkspace,
+    },
   };
 
   const previewStage = createPreviewStage(context as never);
@@ -1291,6 +1297,8 @@ function createLanPreviewHarness() {
     handleSaveTuning,
     openProjectByPath,
     runBackgroundV1Bootstrap,
+    openCloudPublishModal,
+    syncCloudPublishModalWithWorkspace,
     refreshSnapshot,
     writeClipboardText,
     flushPendingEdits,
@@ -1870,6 +1878,149 @@ describe("createPreviewStage draft-safe LAN QR mobile play controller", () => {
       } finally {
         vi.useRealTimers();
       }
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("hands off verified stage target from LAN QR modal 「生成公网链接」 while keeping LAN server & desktop stage alive and 0 Cloud/AI calls on LAN open", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+      await h.previewStage.openLanPreviewModal();
+
+      // Opening LAN QR makes 0 Cloud / 0 AI calls and does not open Cloud Publish
+      expect(h.cloudAuthSpy).not.toHaveBeenCalled();
+      expect(h.aiSpy).not.toHaveBeenCalled();
+      expect(h.openCloudPublishModal).not.toHaveBeenCalled();
+      expect(h.dom.lanPreviewModal.classList.contains("open")).toBe(true);
+      expect(h.state.stage.lanPreview?.active).toBe(true);
+
+      // Click secondary CTA 「生成公网链接」 inside LAN QR modal
+      h.extraById.get("btn-lan-create-public-link")!.dispatchEvent(new Event("click"));
+
+      // LAN QR modal closes, but LAN server and desktop stage remain running uninterrupted
+      expect(h.dom.lanPreviewModal.classList.contains("open")).toBe(false);
+      expect(h.dom.lanPreviewModal.getAttribute("aria-hidden")).toBe("true");
+      expect(h.stopLanPreview).not.toHaveBeenCalled();
+      expect(h.state.stage.lanPreview?.active).toBe(true);
+      expect(h.stage.getCurrentPreview()).toBe(h.v1Preview);
+
+      // Verified stage target context (including casVersion + full 64-hex artifactDigestHex) is handed off
+      expect(h.openCloudPublishModal).toHaveBeenCalledTimes(1);
+      expect(h.openCloudPublishModal).toHaveBeenCalledWith({
+        source: "lan_qr_quick_link",
+        handoff: {
+          source: "lan_qr_quick_link",
+          projectId: "proj-test",
+          projectSessionId: "sess-1",
+          revision: 1,
+          casVersion: 2,
+          artifactDigestHex: h.V1_HEX,
+          artifactDigestLabel: h.V1_LABEL,
+        },
+      });
+    } finally {
+      h.previewStage.disposeWave3Tools();
+    }
+  });
+
+  it("evaluates shared sealed stage target guard accurately across Creator and Developer modes", async () => {
+    const h = createLanPreviewHarness();
+    try {
+      await h.previewStage.mountPreviewRevision({ preview: h.v1Preview, captureFreeze: false });
+
+      // 1) Clean sealed v1 is ready with lowercase full SHA-256 digest
+      const clean = h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false });
+      expect(clean).toEqual({
+        kind: "ready",
+        target: {
+          projectId: "proj-test",
+          projectSessionId: "sess-1",
+          revision: 1,
+          casVersion: 2,
+          artifactDigestHex: h.V1_HEX,
+          artifactDigestLabel: h.V1_LABEL,
+          abSide: null,
+          seed: 42,
+          sceneId: "sky-archipelago",
+        },
+      });
+
+      // 2) Dirty tuning draft & dirty entity overlay both block as dirty_draft
+      h.state.tuning.dirtyKeys.add("cruiseSpeed");
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("dirty_draft");
+      h.state.tuning.dirtyKeys.clear();
+      h.setCreatorEntityOverlay(true);
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("dirty_draft");
+      h.setCreatorEntityOverlay(false);
+
+      // 3) Historical revision: blocked in Creator mode, allowed in Developer mode bound to v1 digest
+      h.state.project.snapshot!.revisions = [
+        makeLanRevisionRecord(1, h.V1_HEX, h.V1_LABEL),
+        makeLanRevisionRecord(2, h.V2_HEX, h.V2_LABEL),
+      ];
+      h.state.project.snapshot!.pointers.previewRev = 2;
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false }).kind).toBe(
+        "historical_revision",
+      );
+      const devHist = h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true });
+      expect(devHist.kind).toBe("ready");
+      if (devHist.kind === "ready") {
+        expect(devHist.target.revision).toBe(1);
+        expect(devHist.target.artifactDigestHex).toBe(h.V1_HEX);
+      }
+
+      // 4) A/B compare: blocked in Creator mode, allowed in Developer mode bound to selected ledger digest
+      h.stage.setAbState({
+        active: true,
+        revA: 1,
+        revB: 2,
+        showing: "B",
+        seed: 42,
+        sceneId: "sky-archipelago",
+        displayedConfigValues: null,
+      });
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false }).kind).toBe(
+        "ab_compare",
+      );
+      const devAb = h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true });
+      expect(devAb.kind).toBe("ready");
+      if (devAb.kind === "ready") {
+        expect(devAb.target.revision).toBe(2);
+        expect(devAb.target.abSide).toBe("B");
+        expect(devAb.target.artifactDigestHex).toBe(h.V2_HEX);
+      }
+      h.stage.setAbState(null);
+
+      // 5) Unsealed candidate preview blocks in BOTH Creator and Developer modes
+      await h.previewStage.mountPreviewRevision({
+        preview: makePreview({ ...h.v2Preview, isDraft: true, candidateId: CAND_A }),
+        captureFreeze: false,
+      });
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false }).kind).toBe(
+        "unsealed_draft_preview",
+      );
+      expect(h.previewStage.evaluateSealedStageTarget({ allowDeveloperExplicitRevision: true }).kind).toBe(
+        "unsealed_draft_preview",
+      );
+
+      // 6) Digest mismatch, sync pending, and v0 blank/preset states block explicitly
+      await h.previewStage.mountPreviewRevision({
+        preview: makePreview({ ...h.v2Preview, artifactDigestHex: "f".repeat(64) }),
+        captureFreeze: false,
+      });
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("digest_mismatch");
+
+      h.setSyncPending(true);
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("sync_pending");
+      h.setSyncPending(false);
+
+      h.state.project.snapshot!.pointers.previewRev = null;
+      h.state.project.snapshot!.project.skeletonId = "blank";
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("blank_project");
+      h.state.project.snapshot!.project.skeletonId = "skyward-drift";
+      expect(h.previewStage.evaluateSealedStageTarget().kind).toBe("preset_demo");
     } finally {
       h.previewStage.disposeWave3Tools();
     }

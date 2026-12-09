@@ -103,8 +103,256 @@ export function isNoLanAddressError(err: unknown): boolean {
   return /non-loopback|ipv4|network interface|no usable|lan address|无可用.*地址|ENETUNREACH|EADDRNOTAVAIL/i.test(msg);
 }
 
-function isValidFullSha256Hex(value: unknown): value is string {
+export function isValidFullSha256Hex(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+}
+
+export interface VerifiedSealedStageTarget {
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly revision: number;
+  readonly casVersion: number;
+  readonly artifactDigestHex: string;
+  readonly artifactDigestLabel: string;
+  readonly abSide: "A" | "B" | null;
+  readonly seed?: number;
+  readonly sceneId?: string;
+}
+
+export type SharedStageTargetBlockKind =
+  | "no_project"
+  | "project_switching"
+  | "needs_repair"
+  | "sync_pending"
+  | "busy"
+  | "ab_compare"
+  | "historical_revision"
+  | "unsealed_draft_preview"
+  | "creator_session_degraded"
+  | "dirty_draft"
+  | "blank_project"
+  | "preset_demo"
+  | "ai_preview_pending"
+  | "mount_mismatch"
+  | "digest_mismatch";
+
+export type SharedStageTargetEvaluation =
+  | { readonly kind: "ready"; readonly target: VerifiedSealedStageTarget }
+  | {
+      readonly kind: SharedStageTargetBlockKind;
+      readonly revision: number | null;
+      readonly mountedRevision: number | null;
+      readonly mountedIsPrebuiltSample: boolean;
+      readonly nextRevision: number | null;
+      readonly abState?: {
+        readonly revA: number;
+        readonly revB: number;
+        readonly showing: "A" | "B";
+      } | null;
+      readonly canBootstrapV1?: boolean;
+    };
+
+export interface CloudPublishHandoffContext {
+  readonly source: "lan_qr_quick_link";
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly revision: number;
+  readonly casVersion: number;
+  readonly artifactDigestHex: string;
+  readonly artifactDigestLabel: string;
+}
+
+export interface EvaluateSealedStageTargetInput {
+  readonly snapshot: StudioProjectSnapshot | null;
+  readonly projectSwitching: boolean;
+  readonly isSyncPending: boolean;
+  readonly isAnyWriteRunning: boolean;
+  readonly abState: {
+    readonly active: boolean;
+    readonly revA: number;
+    readonly revB: number;
+    readonly showing: "A" | "B";
+  } | null;
+  readonly mountedPreview: PreviewSessionInfo | null;
+  readonly hasDraftRequest: boolean;
+  readonly creatorSessionDegraded: boolean;
+  readonly hasUnsavedLiveDraft: boolean;
+  readonly aiPreviewPending: boolean;
+  readonly canBootstrapV1: boolean;
+  readonly allowDeveloperExplicitRevision?: boolean;
+}
+
+export function evaluateSealedStageTargetSnapshot(
+  input: EvaluateSealedStageTargetInput,
+): SharedStageTargetEvaluation {
+  const { snapshot: snap, mountedPreview: mounted, abState: ab } = input;
+  const allowDevExplicit = Boolean(input.allowDeveloperExplicitRevision);
+  const blocked = (
+    kind: SharedStageTargetBlockKind,
+    extra?: {
+      revision?: number | null;
+      mountedRevision?: number | null;
+      mountedIsPrebuiltSample?: boolean;
+      nextRevision?: number | null;
+      abState?: { readonly revA: number; readonly revB: number; readonly showing: "A" | "B" } | null;
+      canBootstrapV1?: boolean;
+    },
+  ): SharedStageTargetEvaluation => ({
+    kind,
+    revision: extra?.revision ?? snap?.pointers.previewRev ?? null,
+    mountedRevision: extra?.mountedRevision ?? mounted?.revision ?? null,
+    mountedIsPrebuiltSample: extra?.mountedIsPrebuiltSample ?? Boolean(mounted?.isPrebuiltSample),
+    nextRevision: extra?.nextRevision ?? null,
+    ...(extra?.abState !== undefined ? { abState: extra.abState } : {}),
+    ...(extra?.canBootstrapV1 !== undefined ? { canBootstrapV1: extra.canBootstrapV1 } : {}),
+  });
+
+  if (!snap) return blocked("no_project", { revision: null, mountedRevision: null });
+  if (input.projectSwitching) return blocked("project_switching");
+  if (snap.needsRepair) return blocked("needs_repair");
+  if (input.isSyncPending) return blocked("sync_pending");
+  if (snap.busyByOtherProcess || Boolean(snap.activeTurn) || input.isAnyWriteRunning) {
+    return blocked("busy");
+  }
+  if (ab?.active) {
+    const abInfo = { revA: ab.revA, revB: ab.revB, showing: ab.showing };
+    if (!allowDevExplicit) {
+      return blocked("ab_compare", { abState: abInfo });
+    }
+    if (Boolean(mounted?.isDraft || mounted?.candidateId || input.hasDraftRequest)) {
+      return blocked("unsealed_draft_preview");
+    }
+    if (input.creatorSessionDegraded) {
+      return blocked("creator_session_degraded");
+    }
+    const selectedRev = ab.showing === "A" ? ab.revA : ab.revB;
+    const ledgerRecord = snap.revisions.find((r) => r.revision === selectedRev);
+    const ledgerHex = ledgerRecord?.artifactDigestHex;
+    const ledgerLabel = ledgerRecord?.artifactDigestLabel;
+    const mountedMatchesSelection = Boolean(
+      mounted &&
+        mounted.projectSessionId === snap.projectSessionId &&
+        !mounted.isPrebuiltSample &&
+        mounted.revision === selectedRev,
+    );
+    const mountHex = mountedMatchesSelection ? mounted?.artifactDigestHex : undefined;
+    const mountLabel = mountedMatchesSelection ? mounted?.artifactDigestLabel : undefined;
+    if (
+      !ledgerRecord ||
+      !isValidFullSha256Hex(ledgerHex) ||
+      !ledgerLabel ||
+      (mountHex !== undefined &&
+        (!isValidFullSha256Hex(mountHex) || mountHex.toLowerCase() !== ledgerHex.toLowerCase())) ||
+      (mountLabel && mountLabel !== ledgerLabel)
+    ) {
+      return blocked("digest_mismatch", { revision: selectedRev, abState: abInfo });
+    }
+    const seed = mountedMatchesSelection ? mounted?.seed : undefined;
+    const sceneId = mountedMatchesSelection && typeof mounted?.sceneId === "string"
+      ? mounted.sceneId.trim()
+      : "";
+    return {
+      kind: "ready",
+      target: {
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        revision: selectedRev,
+        casVersion: snap.pointers.casVersion,
+        artifactDigestHex: ledgerHex.toLowerCase(),
+        artifactDigestLabel: ledgerLabel,
+        abSide: ab.showing,
+        ...(typeof seed === "number" && Number.isFinite(seed) ? { seed } : {}),
+        ...(sceneId ? { sceneId } : {}),
+      },
+    };
+  }
+  if (Boolean(mounted?.isDraft || mounted?.candidateId || input.hasDraftRequest)) {
+    return blocked("unsealed_draft_preview");
+  }
+  if (input.creatorSessionDegraded) {
+    return blocked("creator_session_degraded");
+  }
+  if (
+    input.hasUnsavedLiveDraft &&
+    (snap.pointers.previewRev !== null || (snap.project.skeletonId !== "blank" && Boolean(mounted)))
+  ) {
+    const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+    return blocked("dirty_draft", {
+      revision: snap.pointers.previewRev,
+      nextRevision: nextRev,
+    });
+  }
+  const rev = snap.pointers.previewRev;
+  if (rev === null) {
+    if (snap.project.skeletonId === "blank") {
+      return blocked("blank_project", { revision: null });
+    }
+    return blocked("preset_demo", {
+      revision: null,
+      canBootstrapV1: input.canBootstrapV1,
+    });
+  }
+  if (input.aiPreviewPending) {
+    return blocked("ai_preview_pending", { revision: rev });
+  }
+  if (
+    !mounted ||
+    mounted.projectSessionId !== snap.projectSessionId ||
+    mounted.isPrebuiltSample ||
+    mounted.revision === null
+  ) {
+    return blocked("mount_mismatch", {
+      revision: rev,
+      mountedRevision: mounted?.revision ?? null,
+      mountedIsPrebuiltSample: Boolean(mounted?.isPrebuiltSample),
+    });
+  }
+  let targetRev = rev;
+  if (mounted.revision !== rev) {
+    if (!allowDevExplicit) {
+      return blocked("historical_revision", {
+        revision: rev,
+        mountedRevision: mounted.revision,
+        mountedIsPrebuiltSample: false,
+      });
+    }
+    targetRev = mounted.revision;
+  }
+  const ledgerRecord = snap.revisions.find((r) => r.revision === targetRev);
+  const ledgerHex = ledgerRecord?.artifactDigestHex;
+  const ledgerLabel = ledgerRecord?.artifactDigestLabel;
+  const mountHex = mounted.artifactDigestHex;
+  const mountLabel = mounted.artifactDigestLabel;
+  if (
+    !ledgerRecord ||
+    !isValidFullSha256Hex(ledgerHex) ||
+    !ledgerLabel ||
+    !isValidFullSha256Hex(mountHex) ||
+    mountHex.toLowerCase() !== ledgerHex.toLowerCase() ||
+    (mountLabel && mountLabel !== ledgerLabel)
+  ) {
+    return blocked("digest_mismatch", {
+      revision: targetRev,
+      mountedRevision: mounted.revision,
+      mountedIsPrebuiltSample: false,
+    });
+  }
+  const seed = mounted.seed;
+  const sceneId = typeof mounted.sceneId === "string" ? mounted.sceneId.trim() : "";
+  return {
+    kind: "ready",
+    target: {
+      projectId: snap.project.projectId,
+      projectSessionId: snap.projectSessionId,
+      revision: targetRev,
+      casVersion: snap.pointers.casVersion,
+      artifactDigestHex: ledgerHex.toLowerCase(),
+      artifactDigestLabel: ledgerLabel,
+      abSide: null,
+      ...(typeof seed === "number" && Number.isFinite(seed) ? { seed } : {}),
+      ...(sceneId ? { sceneId } : {}),
+    },
+  };
 }
 
 interface DeferredAbCommit {
@@ -203,7 +451,7 @@ interface ActiveStageRecording {
 type PreviewStageContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "stream" | "tuning" | "turns"
-> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "objectInspector" | "liveGrowth">>;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "exporter" | "objectInspector" | "liveGrowth">>;
 
 export function createPreviewStage(context: PreviewStageContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1383,6 +1631,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         troubleshootList: null,
         actionButtons: null,
         primaryActionBtn: null,
+        createPublicLinkBtn: null,
       };
     }
     return {
@@ -1395,6 +1644,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       troubleshootList: document.getElementById("lan-troubleshoot-list"),
       actionButtons: document.getElementById("lan-action-buttons"),
       primaryActionBtn: document.getElementById("btn-lan-primary-action") as HTMLButtonElement | null,
+      createPublicLinkBtn: document.getElementById("btn-lan-create-public-link") as HTMLButtonElement | null,
     };
   }
 
@@ -1525,9 +1775,35 @@ export function createPreviewStage(context: PreviewStageContext) {
     return false;
   }
 
-  function evaluateLanShareEligibility(): LanShareEligibility {
+  function evaluateSealedStageTarget(options?: {
+    readonly allowDeveloperExplicitRevision?: boolean;
+  }): SharedStageTargetEvaluation {
     const snap = projectState.snapshot;
-    if (!snap) {
+    const canBootstrapV1 = Boolean(
+      snap &&
+        snap.project.engineId !== "godot-4" &&
+        (typeof context.projects.runBackgroundV1Bootstrap === "function" ||
+          typeof desktop.ensureV1Bootstrapped === "function"),
+    );
+    return evaluateSealedStageTargetSnapshot({
+      snapshot: snap,
+      projectSwitching: projectState.projectSwitching,
+      isSyncPending: Boolean(snap && shell.isSyncPendingSnapshot(snap)),
+      isAnyWriteRunning: shell.isAnyWriteRunning(),
+      abState: stage.getAbState(),
+      mountedPreview: stage.getCurrentPreview(),
+      hasDraftRequest: Boolean(localState.draftRequest),
+      creatorSessionDegraded: Boolean(context.creatorSession?.getRecoveryState?.().degraded),
+      hasUnsavedLiveDraft: hasUnsavedLiveDraft(),
+      aiPreviewPending: stageState.aiPreviewPending,
+      canBootstrapV1,
+      allowDeveloperExplicitRevision: Boolean(options?.allowDeveloperExplicitRevision),
+    });
+  }
+
+  function evaluateLanShareEligibility(): LanShareEligibility {
+    const base = evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false });
+    if (base.kind === "no_project") {
       return {
         kind: "no_project",
         view: {
@@ -1538,7 +1814,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (projectState.projectSwitching) {
+    if (base.kind === "project_switching") {
       return {
         kind: "project_switching",
         view: {
@@ -1550,7 +1826,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (snap.needsRepair) {
+    if (base.kind === "needs_repair") {
       return {
         kind: "needs_repair",
         view: {
@@ -1562,7 +1838,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (shell.isSyncPendingSnapshot(snap)) {
+    if (base.kind === "sync_pending") {
       return {
         kind: "sync_pending",
         view: {
@@ -1574,7 +1850,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (snap.busyByOtherProcess || Boolean(snap.activeTurn) || shell.isAnyWriteRunning()) {
+    if (base.kind === "busy") {
       return {
         kind: "busy",
         view: {
@@ -1586,22 +1862,21 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    const ab = stage.getAbState();
-    if (ab?.active) {
-      const showingRev = ab.showing === "A" ? ab.revA : ab.revB;
+    if (base.kind === "ab_compare") {
+      const abState = base.abState ?? { revA: 1, revB: 2, showing: "A" as const };
+      const showingRev = abState.showing === "A" ? abState.revA : abState.revB;
       return {
         kind: "ab_compare",
         view: {
           tone: "warn",
           title: "当前处于 A/B 版本对比模式",
-          description: `正在对比 v${ab.revA} 与 v${ab.revB}（当前 ${ab.showing} · v${showingRev}）。请先退出对比回到主舞台，再生成对应版本的手机扫码二维码。`,
-          statusText: `A/B 对比模式中（v${ab.revA} ↔ v${ab.revB}），退出对比后即可生成二维码`,
+          description: `正在对比 v${abState.revA} 与 v${abState.revB}（当前 ${abState.showing} · v${showingRev}）。请先退出对比回到主舞台，再生成对应版本的手机扫码二维码。`,
+          statusText: `A/B 对比模式中（v${abState.revA} ↔ v${abState.revB}），退出对比后即可生成二维码`,
           primaryAction: { id: "exit-ab", label: "退出对比并继续" },
         },
       };
     }
-    const mounted = stage.getCurrentPreview();
-    if (Boolean(mounted?.isDraft || mounted?.candidateId || localState.draftRequest)) {
+    if (base.kind === "unsealed_draft_preview") {
       return {
         kind: "unsealed_draft_preview",
         view: {
@@ -1613,7 +1888,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (context.creatorSession?.getRecoveryState?.().degraded) {
+    if (base.kind === "creator_session_degraded") {
       return {
         kind: "creator_session_degraded",
         view: {
@@ -1625,9 +1900,9 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (hasUnsavedLiveDraft() && (snap.pointers.previewRev !== null || (snap.project.skeletonId !== "blank" && Boolean(mounted)))) {
-      const baseRev = snap.pointers.previewRev;
-      const nextRev = Math.max(0, ...snap.revisions.map((r) => r.revision)) + 1;
+    if (base.kind === "dirty_draft") {
+      const baseRev = base.revision;
+      const nextRev = base.nextRevision ?? 1;
       return {
         kind: "dirty_draft",
         view: {
@@ -1639,23 +1914,18 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    const rev = snap.pointers.previewRev;
-    if (rev === null) {
-      if (snap.project.skeletonId === "blank") {
-        return {
-          kind: "blank_project",
-          view: {
-            tone: "info",
-            title: "尚未生成首个可玩版本",
-            description: "当前为空白项目，还没有已封存的可玩版本。先生成并验收首版 v1 后，即可一键手机扫码试玩。",
-            statusText: "请先生成并保存首版 v1 后再扫码试玩",
-          },
-        };
-      }
-      const canBootstrapV1 =
-        snap.project.engineId !== "godot-4" &&
-        (typeof context.projects.runBackgroundV1Bootstrap === "function" ||
-          typeof desktop.ensureV1Bootstrapped === "function");
+    if (base.kind === "blank_project") {
+      return {
+        kind: "blank_project",
+        view: {
+          tone: "info",
+          title: "尚未生成首个可玩版本",
+          description: "当前为空白项目，还没有已封存的可玩版本。先生成并验收首版 v1 后，即可一键手机扫码试玩。",
+          statusText: "请先生成并保存首版 v1 后再扫码试玩",
+        },
+      };
+    }
+    if (base.kind === "preset_demo") {
       return {
         kind: "preset_demo",
         view: {
@@ -1663,13 +1933,14 @@ export function createPreviewStage(context: PreviewStageContext) {
           title: "当前为模板预置示例，尚未封存为 v1",
           description: "手机扫码试玩仅提供已验收封存的正式版本。点击下方按钮将完成验收并保存为 v1，随后立即生成二维码。",
           statusText: "当前为未封存的模板预置示例，验收生成 v1 后即可扫码",
-          ...(canBootstrapV1
+          ...(base.canBootstrapV1
             ? { primaryAction: { id: "verify-v1", label: "验收并生成 v1 二维码" } }
             : {}),
         },
       };
     }
-    if (stageState.aiPreviewPending) {
+    if (base.kind === "ai_preview_pending") {
+      const rev = base.revision ?? 1;
       return {
         kind: "ai_preview_pending",
         view: {
@@ -1681,11 +1952,12 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    if (!mounted || mounted.projectSessionId !== snap.projectSessionId || mounted.isPrebuiltSample || mounted.revision !== rev) {
-      const currentDesc = mounted?.isPrebuiltSample
+    if (base.kind === "mount_mismatch" || base.kind === "historical_revision") {
+      const rev = base.revision ?? 1;
+      const currentDesc = base.mountedIsPrebuiltSample
         ? "模板预置示例"
-        : mounted?.revision
-          ? `v${mounted.revision}`
+        : base.mountedRevision
+          ? `v${base.mountedRevision}`
           : "未挂载";
       return {
         kind: "mount_mismatch",
@@ -1698,19 +1970,8 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    const ledgerRecord = snap.revisions.find((r) => r.revision === rev);
-    const ledgerHex = ledgerRecord?.artifactDigestHex;
-    const ledgerLabel = ledgerRecord?.artifactDigestLabel;
-    const mountHex = mounted.artifactDigestHex;
-    const mountLabel = mounted.artifactDigestLabel;
-    if (
-      !ledgerRecord ||
-      !isValidFullSha256Hex(ledgerHex) ||
-      !ledgerLabel ||
-      !isValidFullSha256Hex(mountHex) ||
-      mountHex.toLowerCase() !== ledgerHex.toLowerCase() ||
-      (mountLabel && mountLabel !== ledgerLabel)
-    ) {
+    if (base.kind !== "ready") {
+      const rev = base.revision ?? 1;
       return {
         kind: "digest_mismatch",
         view: {
@@ -1722,33 +1983,66 @@ export function createPreviewStage(context: PreviewStageContext) {
         },
       };
     }
-    const seed = mounted.seed;
-    const sceneId = typeof mounted.sceneId === "string" ? mounted.sceneId.trim() : "";
-    if (typeof seed !== "number" || !Number.isFinite(seed) || !sceneId) {
+
+    const { target } = base;
+    if (typeof target.seed !== "number" || !Number.isFinite(target.seed) || !target.sceneId) {
       return {
         kind: "mount_mismatch",
         view: {
           tone: "info",
-          title: `正在等待 v${rev} 完整试玩上下文`,
-          description: `当前舞台尚未提供完整的关卡场景信息，请重新挂载 v${rev} 后再生成手机扫码二维码。`,
-          statusText: `缺少完整的 v${rev} 挂载信息，请重新挂载后重试`,
-          primaryAction: { id: "mount-latest", label: `重新挂载 v${rev} 并生成二维码` },
+          title: `正在等待 v${target.revision} 完整试玩上下文`,
+          description: `当前舞台尚未提供完整的关卡场景信息，请重新挂载 v${target.revision} 后再生成手机扫码二维码。`,
+          statusText: `缺少完整的 v${target.revision} 挂载信息，请重新挂载后重试`,
+          primaryAction: { id: "mount-latest", label: `重新挂载 v${target.revision} 并生成二维码` },
         },
       };
     }
     return {
       kind: "ready",
       target: {
-        projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
-        revision: rev,
-        casVersion: snap.pointers.casVersion,
-        artifactDigestHex: ledgerHex.toLowerCase(),
-        artifactDigestLabel: ledgerLabel,
-        seed,
-        sceneId,
+        projectId: target.projectId,
+        projectSessionId: target.projectSessionId,
+        revision: target.revision,
+        casVersion: target.casVersion,
+        artifactDigestHex: target.artifactDigestHex,
+        artifactDigestLabel: target.artifactDigestLabel,
+        seed: target.seed,
+        sceneId: target.sceneId,
       },
     };
+  }
+
+  function handleLanCreatePublicLink(): void {
+    if (!isLanModalOpen() || lanModalMode !== "ready") return;
+    const info = stageState.lanPreview;
+    if (!info || !info.active || isLanSessionExpired(info)) {
+      handleLanSessionExpired();
+      return;
+    }
+    const evaluated = evaluateSealedStageTarget({ allowDeveloperExplicitRevision: false });
+    const handoff: CloudPublishHandoffContext | undefined =
+      evaluated.kind === "ready" &&
+      activeLanBinding &&
+      evaluated.target.projectId === activeLanBinding.projectId &&
+      evaluated.target.projectSessionId === activeLanBinding.projectSessionId &&
+      evaluated.target.revision === activeLanBinding.revision &&
+      evaluated.target.artifactDigestHex === activeLanBinding.artifactDigestHex
+        ? {
+            source: "lan_qr_quick_link",
+            projectId: evaluated.target.projectId,
+            projectSessionId: evaluated.target.projectSessionId,
+            revision: evaluated.target.revision,
+            casVersion: evaluated.target.casVersion,
+            artifactDigestHex: evaluated.target.artifactDigestHex,
+            artifactDigestLabel: evaluated.target.artifactDigestLabel,
+          }
+        : undefined;
+    // Close QR modal only; preserve active LAN server and desktop stage uninterrupted.
+    closeLanPreviewModal();
+    context.exporter?.openCloudPublishModal?.({
+      source: "lan_qr_quick_link",
+      ...(handoff ? { handoff } : {}),
+    });
   }
 
   function handleLanSessionExpired(): void {
@@ -2444,6 +2738,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         !isLanSessionExpired(activeLanBinding.info),
     );
     dom.btnLanPreview.classList.toggle("active", isActiveValid);
+    context.exporter?.syncCloudPublishModalWithWorkspace?.();
 
     if (!isLanModalOpen() || lanModalMode === "loading" || lanModalMode === "saving" || lanSaveSeq !== null) {
       return;
@@ -3826,6 +4121,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     });
     dom.btnLanStop.addEventListener("click", () => void stopLanPreviewSession());
     getLanExtraNodes().primaryActionBtn?.addEventListener("click", () => void handleLanPrimaryAction());
+    getLanExtraNodes().createPublicLinkBtn?.addEventListener("click", () => handleLanCreatePublicLink());
     dom.lanUrlSelect.addEventListener("change", () => {
       const pickedUrl = dom.lanUrlSelect.value;
       if (!pickedUrl) return;
@@ -3989,6 +4285,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     openLanPreviewModal,
     stopLanPreviewSession,
     syncLanPreviewModalWithWorkspace,
+    hasUnsavedLiveDraft,
+    evaluateSealedStageTarget,
+    handleLanCreatePublicLink,
     discardDeferredMount,
     applyStageAspectForSkeleton,
     applyStageViewportPreset,

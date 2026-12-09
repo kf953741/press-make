@@ -1119,3 +1119,75 @@
 [data-theme="light"] .lan-action-card.is-info {
   background: rgba(37, 99, 235, 0.06);
 }
+
+/* R5-B: LAN QR Secondary Public Link CTA & Shared Stage Guard Banner */
+.lan-primary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lan-public-link-btn {
+  white-space: nowrap;
+}
+
+.pm-cloud-stage-guard {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+}
+
+.pm-cloud-stage-guard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pm-cloud-stage-guard-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+}
+
+.pm-cloud-stage-guard-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--pm-text-2, #a1a1aa);
+}
+
+.pm-cloud-stage-guard-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pm-cloud-result-lineage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--pm-text-2, #a1a1aa);
+}
+
+.pm-cloud-form-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+[data-theme="light"] .pm-cloud-stage-guard-desc,
+[data-theme="light"] .pm-cloud-result-lineage {
+  color: var(--pm-text-2, #52525b);
+}
