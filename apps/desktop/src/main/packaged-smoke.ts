@@ -239,7 +239,9 @@ export async function runGpuPathProbeSmoke(params: {
         while (!window.__PM_WORKBENCH_TEST__?.waitForInit && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 30));
         }
-        await window.__PM_WORKBENCH_TEST__?.waitForInit?.();
+        const api = window.__PM_WORKBENCH_TEST__;
+        if (!api?.waitForInit) throw new Error("GPU probe workbench test hook did not load");
+        await api.waitForInit();
       })()`,
     );
     const created = (await params.win.webContents.executeJavaScript(
@@ -248,20 +250,29 @@ export async function runGpuPathProbeSmoke(params: {
     const workspaceReady = (await params.win.webContents.executeJavaScript(
       `(async () => {
         const api = window.__PM_WORKBENCH_TEST__;
-        await api.syncFromHost();
-        api.enterWorkspace?.("game");
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const snapshot = await api.syncFromHost();
+        api.enterWorkspace("game");
         const state = api.getState();
-        const rect = api.getStageBoxRect();
+        const frame = document.getElementById("stage-frame");
+        if (!frame) throw new Error("GPU probe workspace stage iframe is missing");
+        // Read layout directly so a hidden CI window need not deliver a paint callback.
+        const deadline = performance.now() + 15000;
+        let rect = frame.getBoundingClientRect();
+        while ((rect.width < 16 || rect.height < 16) && performance.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 30));
+          rect = frame.getBoundingClientRect();
+        }
         return {
+          projectSessionId: snapshot?.projectSessionId ?? null,
           surface: state.surface,
           activeTab: state.activeTab,
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
+          width: rect.width,
+          height: rect.height,
         };
       })()`,
-    )) as { surface?: string; activeTab?: string; width: number; height: number };
+    )) as { projectSessionId: string | null; surface?: string; activeTab?: string; width: number; height: number };
     if (
+      workspaceReady.projectSessionId !== created.projectSessionId ||
       workspaceReady.surface !== "workspace" ||
       workspaceReady.activeTab !== "game" ||
       workspaceReady.width < 16 ||
@@ -276,22 +287,24 @@ export async function runGpuPathProbeSmoke(params: {
       `window.__PM_WORKBENCH_TEST__.mountPreview(${JSON.stringify(preview)}, true)`,
     )) as { mounted?: boolean; bridge?: { mode?: string } };
     const gameFrame = params.win.webContents.mainFrame.frames.find((f) =>
-      f.url.startsWith(preview.origin),
+      f.origin === preview.origin,
     );
     const gpuProbe = gameFrame
       ? ((await gameFrame.executeJavaScript(`(async () => {
-          const c = document.querySelector("canvas");
-          const actualCanvasIs2d = Boolean(c && c.getContext && c.getContext("2d"));
-          const gl = c?.getContext("webgl2") ?? c?.getContext("webgl");
-          const debug = gl?.getExtension("WEBGL_debug_renderer_info");
-          const webglRenderer = gl?.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) ?? null;
           document.getElementById("btn-start")?.click();
           let snap = window.__PRESSMAKE__?.getSnapshot?.();
-          const deadline = Date.now() + 15000;
-          while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 4)) {
+          const deadline = performance.now() + 15000;
+          while (performance.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 4)) {
             await new Promise((r) => setTimeout(r, 80));
             snap = window.__PRESSMAKE__?.getSnapshot?.();
           }
+          const c = document.querySelector("#phaser-root canvas");
+          const running = snap?.phase === "playing" && snap.tick >= 4;
+          // Phaser must acquire the canvas context before the probe inspects it.
+          const actualCanvasIs2d = Boolean(running && c?.getContext("2d"));
+          const gl = running ? (c?.getContext("webgl2") ?? c?.getContext("webgl")) : null;
+          const debug = gl?.getExtension("WEBGL_debug_renderer_info");
+          const webglRenderer = gl?.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) ?? null;
           return {
             hasCanvas: Boolean(c && c.width > 0 && c.height > 0),
             actualCanvasIs2d,
