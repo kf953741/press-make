@@ -720,8 +720,59 @@ describe("Web 3D rendering primitives (@pressmake/three-runtime)", () => {
         antialiasFallback: false,
       });
       expect(optedOut.aaPass).toBeNull();
+      expect(optedOut.outputPass?.needsSwap).toBe(false);
       expect(optedOut.getTelemetry()).toMatchObject({ msaaSamples: 0, aaFallback: "none" });
       optedOut.dispose();
+    });
+
+    it("avoids redundant final-pass buffer swaps and disables default autoDowngrade churn on software WebGL", () => {
+      const { renderer, gl } = createMockWebGL2Renderer({ maxSamples: 0, sampleCounts: [], width: 1280, height: 720, dpr: 1 });
+      (gl as unknown as { RENDERER: number }).RENDERER = 0x1f01;
+      gl.getParameter.mockImplementation((key: number) =>
+        key === 0x1f01 ? "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)" : null,
+      );
+
+      const pipeline = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "balanced-laptop",
+        width: 1280,
+        height: 720,
+        dpr: 1,
+        frameBudgetMs: 24,
+        downgradeWindowFrames: 10,
+        downgradeCooldownFrames: 10,
+      });
+      expect(pipeline.bloomPass).toBeNull();
+      expect(pipeline.aaPass).toBeNull();
+      expect(pipeline.outputPass?.needsSwap).toBe(false);
+      expect(pipeline.getTelemetry()).toMatchObject({
+        postProcessActive: true,
+        tier: "balanced-laptop",
+        adaptiveQuality: "disabled",
+      });
+      const setSizeSpy = vi.spyOn(pipeline.composer!, "setSize");
+      for (let i = 0; i < 60; i++) pipeline.recordFrameTimeMs(80);
+      expect(setSizeSpy).not.toHaveBeenCalled();
+      expect(pipeline.getTelemetry()).toMatchObject({
+        postProcessActive: true,
+        tier: "balanced-laptop",
+        adaptiveQuality: "disabled",
+      });
+      pipeline.dispose();
+
+      // Explicit autoDowngrade: true is still honored even on software WebGL.
+      const explicit = createCinemaPostPipeline(renderer, new THREE.Scene(), new THREE.PerspectiveCamera(), {
+        preset: "standard-pbr",
+        tier: "balanced-laptop",
+        autoDowngrade: true,
+        frameBudgetMs: 24,
+        downgradeWindowFrames: 10,
+        downgradeCooldownFrames: 10,
+      });
+      expect(explicit.getTelemetry().adaptiveQuality).toBe("sampling");
+      for (let i = 0; i < 10; i++) explicit.recordFrameTimeMs(80);
+      expect(explicit.getTelemetry().tier).toBe("mobile-portrait");
+      explicit.dispose();
     });
   });
 

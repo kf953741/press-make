@@ -805,17 +805,19 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         const memBaseline = await page.evaluate(() =>
           (window as unknown as { __PM_WEBGL_MEMORY__: () => { geometries: number; textures: number } }).__PM_WEBGL_MEMORY__(),
         );
-        for (let r = 0; r < 3; r += 1) {
+        for (let r = 1; r <= 5; r += 1) {
           await page.click("#btn-hud-restart");
           await page.waitForTimeout(80);
+          if (r === 1 || r === 3 || r === 5) {
+            const memAfterRestarts = await page.evaluate(() =>
+              (window as unknown as { __PM_WEBGL_MEMORY__: () => { geometries: number; textures: number } }).__PM_WEBGL_MEMORY__(),
+            );
+            expect(memAfterRestarts.geometries).toBe(memBaseline.geometries);
+            expect(memAfterRestarts.textures).toBe(memBaseline.textures);
+          }
         }
-        const memAfterRestarts = await page.evaluate(() =>
-          (window as unknown as { __PM_WEBGL_MEMORY__: () => { geometries: number; textures: number } }).__PM_WEBGL_MEMORY__(),
-        );
-        expect(memAfterRestarts.geometries).toBe(memBaseline.geometries);
-        expect(memAfterRestarts.textures).toBe(memBaseline.textures);
 
-        // Single action after 3 restarts produces exactly 1 cue (zero duplicate listeners/cues!)
+        // Single action after 5 restarts produces exactly 1 cue (zero duplicate listeners/cues!)
         await page.keyboard.press("Space");
         await page.waitForTimeout(80);
         const postRestartActionSnap = await readSnapshot(page);
@@ -1038,15 +1040,43 @@ describe("Starter ArtRecipe Playable Visuals, HUD & Procedural Event Audio (Zero
         expect(playAudit.overlapIssues).toEqual([]);
         const quietPeak = Number((await readSnapshot(page)).metrics.audioOutputPeak ?? 0);
 
-        // Trigger real gear turn and verify SwiftShader audio headroom & strict mute silence
+        // Trigger real gear turn and verify SwiftShader audio headroom & strict mute silence.
+        // Start an in-page 10ms sampler BEFORE the click/tap and align the 360ms capture
+        // window to movesUsed===1 so slow SwiftShader frames and Playwright IPC latency
+        // never miss the live audio resonance window.
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __PRESSMAKE__: { getSnapshot(): StarterSnap };
+            __PM_AUDIO_PEAK_CAPTURE__?: Promise<number>;
+          };
+          w.__PM_AUDIO_PEAK_CAPTURE__ = new Promise<number>((resolve) => {
+            let peak = 0;
+            let moveObservedAt: number | null = null;
+            const startedAt = performance.now();
+            const timer = window.setInterval(() => {
+              const snap = w.__PRESSMAKE__.getSnapshot();
+              peak = Math.max(peak, Number(snap.metrics.audioOutputPeak ?? 0));
+              const now = performance.now();
+              if (moveObservedAt === null && Number(snap.metrics.movesUsed ?? 0) >= 1) {
+                moveObservedAt = now;
+              }
+              if ((moveObservedAt !== null && now - moveObservedAt >= 360) || now - startedAt >= 5000) {
+                window.clearInterval(timer);
+                resolve(peak);
+              }
+            }, 10);
+          });
+        });
         if (vp.mobile) await page.tap("#btn-gear-a");
         else await page.click("#btn-gear-a");
-        let maxPeak = 0;
-        for (let i = 0; i < 10; i += 1) {
-          await page.waitForTimeout(30);
-          const snap = await readSnapshot(page);
-          maxPeak = Math.max(maxPeak, Number(snap.metrics.audioOutputPeak ?? 0));
-        }
+        const maxPeak = await page.evaluate(async () => {
+          const w = window as unknown as { __PM_AUDIO_PEAK_CAPTURE__?: Promise<number> };
+          try {
+            return (await w.__PM_AUDIO_PEAK_CAPTURE__) ?? 0;
+          } finally {
+            delete w.__PM_AUDIO_PEAK_CAPTURE__;
+          }
+        });
         const host = parseHostAudioObservation(await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN));
         expect((await readSnapshot(page)).metrics.movesUsed).toBe(1);
         expect(host?.peak ?? 0).toBeGreaterThanOrEqual(HOST_AUDIO_SILENCE_PEAK);

@@ -583,7 +583,10 @@ export function createCinemaPostPipeline(
   let fallbackReason: string | null = caps.reason;
   let currentBloomStrength = 0;
 
-  const autoDowngrade = opts?.autoDowngrade ?? true;
+  // Software WebGL (SwiftShader / llvmpipe) already runs at reduced softwareScale with
+  // MSAA, bloom, and FXAA disabled; skip default adaptive tier cycling so slow CPU frames
+  // do not trigger mid-run render-target disposal/reallocation churn or flip postProcessActive.
+  const autoDowngrade = opts?.autoDowngrade ?? !softwareRasterizer;
   const frameBudgetMs = Math.max(8, opts?.frameBudgetMs ?? 24.0);
   const windowFrames = Math.max(10, Math.floor(opts?.downgradeWindowFrames ?? 45));
   const cooldownFrames = Math.max(10, Math.floor(opts?.downgradeCooldownFrames ?? 45));
@@ -859,7 +862,13 @@ export function createCinemaPostPipeline(
       const enableAaFallback = !softwareRasterizer && samples === 0 && (opts?.antialiasFallback ?? preset !== "pixel-diorama-3d");
       if (enableAaFallback) {
         aaPass = new ShaderPass(FXAAShader);
+        aaPass.needsSwap = false;
         composer.addPass(aaPass);
+      } else {
+        // OutputPass renders directly to screen; disable its inherited buffer swap so
+        // two-pass pipelines (e.g. standard-pbr on SwiftShader) never lazily allocate
+        // an unused second full-screen render target on frame 2.
+        outputPass.needsSwap = false;
       }
       applySizes();
       fallbackReason = null;

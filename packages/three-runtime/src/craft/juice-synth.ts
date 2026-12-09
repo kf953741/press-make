@@ -86,7 +86,7 @@ export const CRAFT_JUICE_PRESETS: Readonly<Record<CraftJuiceCueId, CraftJuicePre
     particleSpread: 1.8,
     particleLifeSec: 0.32,
     colorSlot: "accent",
-    durationSec: 0.36,
+    durationSec: 0.42,
     pitchJitter: 0.04,
   },
   puzzle_solve_chime: {
@@ -533,11 +533,12 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
           addNoise("bandpass", 680, 520, 2.2, 0.12, 0.14);
           break;
         case "gear_lock_click":
-          // Tactile brass ratchet click + warm resonant mechanical spring & clockwork chime body (~360ms)
-          addTone("triangle", 1680, 1120, 0.075, 0.22, 0, 2800);
-          addTone("triangle", 587.33, 554.37, 0.355, 0.34, 0.008, 2200, 0.56);
-          addTone("sine", 880, 868, 0.345, 0.22, 0.016, undefined, 0.52);
-          addTone("sine", 2349.32, 2217.46, 0.22, 0.12, 0.01, undefined, 0.4);
+          // Tactile brass ratchet click + warm resonant mechanical spring & clockwork chime body (~420ms)
+          // Keeps clean audible headroom across slow 80-250ms software WebGL (SwiftShader) frames.
+          addTone("triangle", 1680, 1120, 0.075, 0.24, 0, 2800);
+          addTone("triangle", 587.33, 554.37, 0.42, 0.4, 0.008, 2200, 0.66);
+          addTone("sine", 880, 868, 0.405, 0.26, 0.016, undefined, 0.62);
+          addTone("sine", 2349.32, 2217.46, 0.26, 0.14, 0.01, undefined, 0.46);
           break;
         case "puzzle_solve_chime":
           // Warm brass music-box / mantel-clock victory arpeggio (~720ms)

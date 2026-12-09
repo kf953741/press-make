@@ -778,7 +778,11 @@ export function createWorldPresentation(
     ...(resolvedExposure !== undefined ? { exposure: resolvedExposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
     ...(opts.bloom !== undefined ? { bloom: opts.bloom } : {}),
-    autoDowngrade: isPixelDiorama ? false : (opts.autoDowngrade ?? true),
+    ...(isPixelDiorama
+      ? { autoDowngrade: false }
+      : opts.autoDowngrade !== undefined
+        ? { autoDowngrade: opts.autoDowngrade }
+        : {}),
   });
 
   const pixelDiorama: PixelDioramaPipelineHandle | null = isPixelDiorama
