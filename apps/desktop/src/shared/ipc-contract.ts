@@ -652,6 +652,7 @@ export const ListManagedProjectsRequestSchema = z
     coverLimit: z.number().int().min(0).max(64).optional(),
     bypassDiskBytesCache: z.boolean().optional(),
     coverPurpose: z.enum(["home"]).optional(),
+    metadataOnly: z.boolean().optional(),
   })
   .strict()
   .optional();

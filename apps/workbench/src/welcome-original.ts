@@ -456,12 +456,13 @@ export function readWelcomeOriginalDraft(
 export function writeWelcomeOriginalDraft(
   draft: WelcomeOriginalDraftRecord,
   storage: Storage | null = getDefaultStorage(),
-): void {
-  if (!storage) return;
+): boolean {
+  if (!storage) return false;
   try {
     storage.setItem(WELCOME_ORIGINAL_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    return true;
   } catch {
-    // Ignore restricted storage environments.
+    return false;
   }
 }
 
@@ -581,6 +582,7 @@ export interface WelcomeOriginalControllerOptions {
     opts?: { forceReplace?: boolean; dropMissingAttachments?: boolean },
   ) => void;
   readonly onDraftCleared?: (prev: WelcomeOriginalDraftRecord) => void;
+  readonly hasConflictingDraftOptions?: (draft: WelcomeOriginalDraftRecord) => boolean;
   readonly storage?: Storage | null;
   readonly now?: () => number;
   readonly slowThresholdMs?: number;
@@ -795,13 +797,14 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     }
   }
 
-  function saveDraft(draft: WelcomeOriginalDraftRecord): void {
+  function saveDraft(draft: WelcomeOriginalDraftRecord): boolean {
     const prev = cachedDraft;
     cachedDraft = draft;
-    writeWelcomeOriginalDraft(draft, resolveStorage());
-    if (prev?.attachmentDraftKey && prev.attachmentDraftKey !== draft.attachmentDraftKey) {
+    const saved = writeWelcomeOriginalDraft(draft, resolveStorage());
+    if (saved && prev?.attachmentDraftKey && prev.attachmentDraftKey !== draft.attachmentDraftKey) {
       options.onDraftCleared?.(prev);
     }
+    return saved;
   }
 
   function loadDraft(): WelcomeOriginalDraftRecord | null {
@@ -1046,8 +1049,9 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
             def.action === "retry" ||
             def.action === "reprepare" ||
             def.action === "continue_create" ||
-            def.action === "verify_create";
-          if (overwritesInput && currentInput.length > 0 && currentInput !== draft.rawPrompt.trim()) {
+            def.action === "verify_create" || (def.action === "open_project" && !hasV1);
+          if (overwritesInput && ((currentInput.length > 0 && currentInput !== draft.rawPrompt.trim()) ||
+              options.hasConflictingDraftOptions?.(draft))) {
             pendingConflictAction = { action: def.action, draft };
             renderRecovery();
             return;
@@ -1085,11 +1089,11 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
 
   function rememberSubmittedIdea(
     idea: Pick<WelcomeOriginalDraftRecord, "rawPrompt" | "decoratedPrompt" | "style" | "attachmentDraftKey" | "attachmentCount">,
-  ): void {
+  ): boolean {
     const now = nowFn();
     pendingConflictAction = null;
     pendingAttachmentIssue = null;
-    saveDraft({
+    return saveDraft({
       schemaVersion: 1,
       ...idea,
       stage: "preparing",
@@ -1097,6 +1101,17 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
       updatedAtMs: now,
       expiresAtMs: now + WELCOME_ORIGINAL_DRAFT_TTL_MS,
     });
+  }
+
+  function replaceDraftAttachments(key?: string, count?: number): boolean {
+    const current = loadDraft();
+    if (!current) return false;
+    const next = { ...current };
+    delete next.attachmentDraftKey;
+    delete next.attachmentCount;
+    if (key) next.attachmentDraftKey = key;
+    if (count) next.attachmentCount = count;
+    return saveDraft(next);
   }
 
   function enterPreparing(
@@ -1545,6 +1560,7 @@ export function createWelcomeOriginalController(options: WelcomeOriginalControll
     getState,
     beginSubmit,
     rememberSubmittedIdea,
+    replaceDraftAttachments,
     enterPreparing,
     handleEnhanceDelta,
     markPrepared,

@@ -256,6 +256,7 @@ export interface ListManagedProjectsOptions {
   coverLimit?: number;
   bypassDiskBytesCache?: boolean;
   coverPurpose?: "home";
+  metadataOnly?: boolean;
 }
 
 export interface CasStorageUsage {

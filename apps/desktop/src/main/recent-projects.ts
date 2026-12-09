@@ -53,6 +53,7 @@ export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
 const MAX_INLINE_COVER_BYTES = 192 * 1024;
 const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
 const MAX_EVIDENCE_COVER_SOURCE_BYTES = 4 * 1024 * 1024;
+const MAX_EVIDENCE_COVER_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_RECENT_PROJECTS = 64;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
 const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
@@ -713,9 +714,11 @@ async function resolveHomeEvidenceCoverDataUrl(
       }
     | undefined;
   let db: DatabaseSync | null = null;
+  let signature: string;
   try {
-    ledgerSignature(ledgerPath);
+    signature = ledgerSignature(ledgerPath);
     db = new DatabaseSync(ledgerPath, { readOnly: true });
+    db.exec("PRAGMA trusted_schema = OFF");
     row = db
       .prepare(`
         SELECT
@@ -737,9 +740,10 @@ async function resolveHomeEvidenceCoverDataUrl(
          AND pe.artifact_digest_hex = r.artifact_digest_hex
         WHERE p.project_id = ?
           AND p.preview_rev = ?
+          AND length(CAST(pe.evidence_json AS BLOB)) <= ?
         LIMIT 1
       `)
-      .get(projectId, previewRev) as typeof row;
+      .get(projectId, previewRev, MAX_EVIDENCE_COVER_JSON_BYTES) as typeof row;
   } catch {
     return null;
   } finally {
@@ -803,7 +807,12 @@ async function resolveHomeEvidenceCoverDataUrl(
     ...readOpts,
     needBuffer: false,
   });
-  return cover?.dataUrl ?? null;
+  if (!cover) return null;
+  try {
+    return ledgerSignature(ledgerPath) === signature ? cover.dataUrl : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function resolveProjectCoverDataUrl(
@@ -912,6 +921,7 @@ async function inspectProjectDir(
   dir: string,
   isExternal: boolean,
   cache: RecentProjectsCache,
+  metadataOnly: boolean,
 ): Promise<InspectedProjectRecord | null> {
   const projJsonPath = path.join(dir, ".pressmake", "project.json");
   try {
@@ -932,34 +942,28 @@ async function inspectProjectDir(
     };
     if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") return null;
     const ledgerPath = path.join(canonicalDir, ".pressmake", "ledger.sqlite");
-    let ledgerStats: LedgerQuickStats = {
-      previewRev: null,
-      revisionCount: 0,
-    };
-    try {
-      ledgerStats = cache.readLedgerStatsCached(
-        ledgerPath,
-        parsed.projectId,
-        readLedgerQuickStats,
-      );
-    } catch {
-      // missing or symlinked ledger -> skip read
+    let ledgerStats: LedgerQuickStats | undefined;
+    if (!metadataOnly) {
+      try {
+        ledgerStats = cache.readLedgerStatsCached(ledgerPath, parsed.projectId, readLedgerQuickStats);
+      } catch {
+        ledgerStats = { previewRev: null, revisionCount: 0 };
+      }
     }
     const explicitSkeletonId = typeof parsed.skeletonId === "string" ? parsed.skeletonId.trim() : undefined;
     return {
       summary: {
         projectId: parsed.projectId,
-        name: ledgerStats.name ?? parsed.name,
+        name: ledgerStats?.name ?? parsed.name,
         engineId: parsed.engineId ?? "phaser-2d",
         skeletonId: parsed.skeletonId ?? "sunlit-cove",
         workspaceDir: canonicalDir,
         updatedAt:
-          ledgerStats.updatedAt ??
+          ledgerStats?.updatedAt ??
           parsed.updatedAt ??
           parsed.createdAt ??
           new Date(st.mtimeMs).toISOString(),
-        previewRev: ledgerStats.previewRev,
-        revisionCount: ledgerStats.revisionCount,
+        ...(ledgerStats ? { previewRev: ledgerStats.previewRev, revisionCount: ledgerStats.revisionCount } : {}),
         isExternal,
         missing: false,
         coverDataUrl: null,
@@ -980,6 +984,7 @@ export interface ListAllProjectsParams {
   bypassDiskBytesCache?: boolean;
   coverLimit?: number;
   coverPurpose?: "home";
+  metadataOnly?: boolean;
   coverCacheUserDataDir?: string;
   cache?: RecentProjectsCache;
 }
@@ -991,6 +996,7 @@ export async function listAllProjects(
   const validExternalDirs: string[] = [];
   const isHomePurpose = params.coverPurpose === "home";
   const includeDiskBytes = isHomePurpose ? false : params.includeDiskBytes !== false;
+  const metadataOnly = !isHomePurpose && !includeDiskBytes && params.coverLimit === 0 && params.metadataOnly === true;
   const persistCoverThumbnails = !isHomePurpose && params.persistCoverThumbnails === true;
   const cache = params.cache ?? sharedRecentProjectsCache;
   const SCAN_CONCURRENCY = 6;
@@ -1005,7 +1011,7 @@ export async function listAllProjects(
   const managedRecords = await runWithConcurrency(
     candidateDirs,
     SCAN_CONCURRENCY,
-    (dir) => inspectProjectDir(dir, false, cache),
+    (dir) => inspectProjectDir(dir, false, cache, metadataOnly),
   );
   for (const record of managedRecords) {
     if (record) {
@@ -1027,7 +1033,7 @@ export async function listAllProjects(
   const recentResults = await runWithConcurrency(
     pendingRecents,
     SCAN_CONCURRENCY,
-    ({ rec, isExt }) => inspectProjectDir(rec.workspaceDir, isExt, cache),
+    ({ rec, isExt }) => inspectProjectDir(rec.workspaceDir, isExt, cache, metadataOnly),
   );
   for (let i = 0; i < pendingRecents.length; i++) {
     const { rec, key, isExt } = pendingRecents[i]!;

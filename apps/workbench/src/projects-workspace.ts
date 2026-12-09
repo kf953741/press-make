@@ -169,6 +169,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         reprepare: boolean;
         draft: WelcomeOriginalDraftRecord;
         attachments?: UserPromptImageAttachment[];
+        preserveHomeDraft?: boolean;
       }) => Promise<void>)
     | null = null;
   let deferredWorkspaceStage: { sessionId: string; announcePilotReady: boolean } | null = null;
@@ -255,6 +256,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     getManagedProjects: () => projectState.managedProjects,
     onCancelClick: () => cancelWelcomePreparation("button"),
     onRecoveryAction: handleWelcomeRecoveryAction,
+    hasConflictingDraftOptions: (draft) => {
+      const style = shell.getWelcomePromptStyle?.();
+      return Boolean((style && style !== draft.style) || context.turns.getDraftAttachments?.("home").length ||
+        context.turns.isReadingDraftAttachments?.("home"));
+    },
     onDraftCleared: (prev) => {
       if (prev.attachmentDraftKey) {
         void deleteWelcomeDraftAttachments(prev.attachmentDraftKey);
@@ -303,30 +309,32 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     ) {
       return;
     }
+    const navGen = shell.getSurfaceNavGen?.();
+    const epoch = welcomeOriginal.getEpoch();
+    const canApplyRecovery = () => getSurface() === "home" && shell.getSurfaceNavGen?.() === navGen &&
+      welcomeOriginal.getEpoch() === epoch && welcomeOriginal.getDraft()?.updatedAtMs === draft.updatedAtMs &&
+      !pendingWelcomeRequest && !welcomeOriginal.isBusy() && !shell.isAnyWriteRunning() && !projectState.projectSwitching;
     void (async () => {
       let restoredAttachments: UserPromptImageAttachment[] = [];
       const matched = draft.projectId
         ? projectState.managedProjects.find((p) => !p.missing && p.projectId === draft.projectId)
         : undefined;
-      const isAlreadyV1 = action === "open_project" && Boolean(matched && matched.previewRev != null && matched.previewRev >= 1);
-      if (draft.attachmentDraftKey && !recoveryOpts?.dropMissingAttachments && !isAlreadyV1) {
+      if (action === "open_project" && matched && matched.previewRev != null && matched.previewRev >= 1) {
+        if (canApplyRecovery()) await welcomeSubmitHandler?.({ draft, reprepare: false, preserveHomeDraft: true });
+        return;
+      }
+      if (draft.attachmentDraftKey && !recoveryOpts?.dropMissingAttachments) {
         const loaded = await loadWelcomeDraftAttachments(draft.attachmentDraftKey, {
           ...(draft.attachmentCount ? { expectedCount: draft.attachmentCount } : {}),
         });
+        if (!canApplyRecovery()) return;
         if (!loaded.ok) {
           welcomeOriginal.reportRecoveryAttachmentIssue(action, draft, loaded.reason);
           return;
         }
         restoredAttachments = loaded.attachments;
       }
-      if (
-        pendingWelcomeRequest ||
-        welcomeOriginal.isBusy() ||
-        shell.isAnyWriteRunning() ||
-        projectState.projectSwitching
-      ) {
-        return;
-      }
+      if (!canApplyRecovery()) return;
       restoringWelcomeDraft = true;
       try {
         if (dom.inpWelcomeHeroIdea) {
@@ -334,11 +342,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           autoResizeWelcomeHeroInput();
         }
         restoreWelcomePromptStyle(draft.style);
-        if (restoredAttachments.length > 0) {
-          context.turns.setDraftAttachments?.("home", restoredAttachments);
-        } else if (recoveryOpts?.dropMissingAttachments) {
-          context.turns.clearDraftAttachments?.("home");
-        }
+        context.turns.setDraftAttachments?.("home", restoredAttachments);
       } finally {
         restoringWelcomeDraft = false;
       }
@@ -398,18 +402,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     getSurface,
     getLocale: currentLocale,
     getManagedProjects: () => projectState.managedProjects,
+    canLoadCovers: () => liveManagedProjectsLoaded,
     listHomeCovers: (opts) => desktop.listManagedProjects(opts).catch(() => null),
     onOpenProject: (proj) => {
-      if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
-        if (shell.enterWorkspace) {
-          shell.enterWorkspace({ tab: shellState.activeTab });
-        } else {
-          closeWelcome();
-          shell.setActiveTab("game");
-        }
-        return;
-      }
-      void openProjectByPath(proj.workspaceDir);
+      void openProjectByPath(proj.workspaceDir, { resumeIfCurrent: true });
     },
   });
 
@@ -804,7 +800,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         openBtn.textContent = isActive ? "继续编辑" : "打开";
         openBtn.addEventListener("click", () => {
           closeProjectsHub();
-          if (!isActive) void openProjectByPath(handle.proj.workspaceDir);
+          void openProjectByPath(handle.proj.workspaceDir, { resumeIfCurrent: true });
         });
         actions.appendChild(openBtn);
 
@@ -1765,7 +1761,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.godotStageBanner.classList.add("hidden");
     dom.blankStageBanner.classList.add("hidden");
     if (shell.showHome) {
-      shell.showHome();
+      if (getSurface() === "workspace") shell.showHome();
     } else {
       dom.welcomeOverlay.classList.remove("hidden");
     }
@@ -1800,8 +1796,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return incoming.map((proj) => {
       const coverSkipped = !proj.missing && coverLimit !== undefined && coverIndex++ >= coverLimit;
       const prev = prevByDir.get(proj.workspaceDir);
-      if (!prev || prev.projectId !== proj.projectId || proj.missing || prev.missing ||
-          prev.updatedAt !== proj.updatedAt || prev.previewRev !== proj.previewRev) return proj;
+      if (!prev || prev.projectId !== proj.projectId || proj.missing || prev.missing) return proj;
+      if (requestOptions.metadataOnly && proj.previewRev === undefined) return prev;
+      if (prev.updatedAt !== proj.updatedAt || prev.previewRev !== proj.previewRev) return proj;
       return {
         ...proj,
         ...(preserveDiskBytes && proj.diskBytes === undefined && prev.diskBytes !== undefined
@@ -1844,8 +1841,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
     if (isHubDetail) lastAppliedHubDetailSeq = seq;
-    liveManagedProjectsLoaded = true;
-    writeCachedRailProjects(projectState.managedProjects);
+    if (!requestOptions.metadataOnly) {
+      liveManagedProjectsLoaded = true;
+      writeCachedRailProjects(projectState.managedProjects);
+    }
     renderRail({ notifyOrdinaryRefresh: requestOptions.coverPurpose !== "home" });
     welcomeOriginal.refreshRecoveryView();
   }
@@ -2094,6 +2093,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
 
+    if (!canShowWorkspaceStage()) {
+      deferredWorkspaceStage = { sessionId: current.projectSessionId, announcePilotReady: false };
+      return;
+    }
+
     if (current.pointers.previewRev !== null) {
       await mountWorkspaceStage(current);
       return;
@@ -2116,6 +2120,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     initialComposerStyle?: ArtRecipeFamilyId | null,
     original?: { isAiConnectionCurrent: () => boolean; recovered: boolean },
     initialAttachments?: readonly UserPromptImageAttachment[],
+    claimForeground = true,
   ): Promise<void> {
     const switchGen = ++projectSwitchGen;
     const isPilot = isLocalPlayablePilotProject(snap);
@@ -2124,9 +2129,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       projectState.snapshot?.projectSessionId === snap.projectSessionId;
     setProjectSnapshot(snap);
     const activationEpoch = welcomeOriginal.getEpoch();
-    if (shell.enterWorkspace) {
+    if (shell.enterWorkspace && claimForeground) {
       shell.enterWorkspace({ tab: "game", preserveWelcomePrep: true });
-    } else if (isPilot) {
+    } else if (!shell.enterWorkspace && isPilot) {
       closeWelcome({ preserveWelcomePrep: true });
       shell.setActiveTab("game");
     }
@@ -2173,6 +2178,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       if (original && initialPrompt) {
         const canStart = () => {
           const latest = projectState.snapshot;
+          const attachments = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? initialAttachments ?? [];
           const surfaceOk =
             getSurface() === "workspace" &&
             (shell.getSurfaceNavGen ? shell.getSurfaceNavGen() === handoffNavGen : true);
@@ -2183,6 +2189,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             welcomeOriginal.getEpoch() === firstTurnEpoch && !projectState.projectSwitching &&
             !dom.aiSettingsModal?.classList.contains("open") && original.isAiConnectionCurrent() &&
             context.settings.isAiReady() && dom.composerInput.value === initialPrompt &&
+            !context.turns.isReadingDraftAttachments?.(snap.projectSessionId) &&
+            attachments.length === (initialAttachments?.length ?? 0) &&
+            attachments.every((image, index) => image === initialAttachments?.[index]) &&
             (snap.project.engineId !== "godot-4" || settingsState.godotStatus?.available)
           );
         };
@@ -2206,7 +2215,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         });
         return;
       }
-      if (initialPrompt && context.settings.isAiReady() &&
+      if (initialPrompt && getSurface() === "workspace" && shell.getSurfaceNavGen?.() === handoffNavGen &&
+          context.settings.isAiReady() &&
           projectState.snapshot?.projectSessionId === snap.projectSessionId &&
           (snap.project.engineId !== "godot-4" || settingsState.godotStatus?.available)) {
         await context.turns.handleComposerSubmit();
@@ -2285,6 +2295,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     cancelWelcomePreparation();
     closeNewProjectModal();
+    const navGen = shell.getSurfaceNavGen?.();
     projectState.projectSwitching = true;
     context.turns.clearPromptQueueAndRetry("project_switch");
     context.exporter.closeExportFactoryModal();
@@ -2309,8 +2320,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         autoBootstrapV1: false,
       });
       projectState.projectSwitching = false;
-      await activateNewProjectSnapshot(snap, opts?.remixPrompt);
-      if (opts?.remixPrompt && projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+      const claimForeground = shell.getSurfaceNavGen?.() === navGen;
+      await activateNewProjectSnapshot(snap, opts?.remixPrompt, undefined, undefined, undefined, claimForeground);
+      if (opts?.remixPrompt && getSurface() === "workspace" && projectState.snapshot?.projectSessionId === snap.projectSessionId &&
           !projectState.projectSwitching && dom.composerInput.value === opts.remixPrompt) {
         context.turns.setComposerPromptText?.(opts.remixPrompt, true);
         shell.showToast("已加载可玩模板并填入改编灵感，直接按 Enter 即可一键改编", 3400);
@@ -2362,6 +2374,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
 
     setNewProjectCreatePending(true);
+    const navGen = shell.getSurfaceNavGen?.();
     projectState.projectSwitching = true;
     let created = false;
     try {
@@ -2390,7 +2403,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.preview.closeClipStudioModal();
       context.skills.resetProjectSkillContext();
       projectState.projectSwitching = false;
-      await activateNewProjectSnapshot(snap, initialPrompt);
+      await activateNewProjectSnapshot(snap, initialPrompt, undefined, undefined, undefined, shell.getSurfaceNavGen?.() === navGen);
     } catch (err) {
       projectState.projectSwitching = false;
       turnState.isBootstrapping = false;
@@ -2413,30 +2426,34 @@ ${reason}`, 5400);
     }
   }
 
-  async function openProjectByPath(projectDir: string, opts?: { preserveView: true }): Promise<void> {
+  async function openProjectByPath(projectDir: string, opts?: { preserveView?: true; resumeIfCurrent?: true }): Promise<void> {
     cancelWelcomePreparation("project_switch");
-    if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    if (projectState.projectSwitching) return;
+    if (opts?.resumeIfCurrent && projectDir === projectState.snapshot?.workspaceDir) {
+      if (getSurface() !== "workspace") closeWelcome();
+      return;
+    }
+    if (shell.isAnyWriteRunning()) return;
     if (!opts?.preserveView) closeNewProjectModal();
     const switchGen = ++projectSwitchGen;
+    const navGen = shell.getSurfaceNavGen?.();
+    const preserveView = () => opts?.preserveView || shell.getSurfaceNavGen?.() !== navGen;
     const isCurrentSwitch = (sessionId: string) =>
       switchGen === projectSwitchGen &&
       projectState.snapshot?.projectSessionId === sessionId;
 
     projectState.projectSwitching = true;
-    let unmount: Promise<void> | undefined;
     let opened = false;
     try {
       resetWorkspacePanels();
       workspaceStageMount?.controller.abort();
-      context.preview.discardDeferredMount();
-      context.stream.clearHistory();
-      unmount = stage.unmount(dom.stageFrame);
-      const [snap] = await Promise.all([
-        desktop.openProject({ projectDir, autoBootstrapV1: false }),
-        unmount,
-      ]);
+      const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
       if (switchGen !== projectSwitchGen) return;
       opened = true;
+      context.preview.discardDeferredMount();
+      context.stream.clearHistory();
+      await stage.unmount(dom.stageFrame);
+      if (switchGen !== projectSwitchGen) return;
       context.preview.clearSelectionUi();
       setProjectSnapshot(snap);
       context.revisions.clearRevisionDiffs();
@@ -2445,7 +2462,7 @@ ${reason}`, 5400);
       stage.setAbState(null);
       context.tuning.syncDraftFromSnapshot();
       context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
-      if (!opts?.preserveView) {
+      if (!preserveView()) {
         if (shell.enterWorkspace) {
           shell.enterWorkspace({ tab: "game", preserveWelcomePrep: true });
         } else {
@@ -2476,7 +2493,7 @@ ${reason}`, 5400);
         });
       };
 
-      if (opts?.preserveView && !canShowWorkspaceStage()) {
+      if (preserveView() && !canShowWorkspaceStage()) {
         launchParallelPostSwitchTasks();
         if (!isBlankUninitializedProject(snap) &&
             (snap.project.engineId !== "godot-4" || snap.pointers.previewRev !== null)) {
@@ -2518,7 +2535,7 @@ ${reason}`, 5400);
         return;
       }
 
-      if (opts?.preserveView) {
+      if (preserveView()) {
         launchParallelPostSwitchTasks();
         await mountWorkspaceStage(snap);
         return;
@@ -2536,8 +2553,6 @@ ${reason}`, 5400);
       context.settings.renderGodotUi();
     } catch (err) {
       if (switchGen !== projectSwitchGen) return;
-      await unmount?.catch(() => {});
-      if (switchGen !== projectSwitchGen) return;
       // A cancelled Welcome request may have left its newly created project
       // active in the host. Never activate it while recovering the previous view.
       if (opts?.preserveView && !opened) {
@@ -2552,7 +2567,7 @@ ${reason}`, 5400);
       if (!actual) {
         await resetToNoProjectState();
       } else {
-        if (!opened) {
+        if (!opened && stage.getCurrentPreview()?.projectSessionId !== actual.projectSessionId) {
           void context.stream.refreshChatHistory(actual).catch(() => {});
           if (actual.pointers.previewRev !== null && isLocalPlayablePilotProject(actual)) {
             await mountWorkspaceStage(actual);
@@ -2599,6 +2614,7 @@ ${reason}`, 5400);
       draft: WelcomeOriginalDraftRecord;
       reprepare: boolean;
       attachments?: UserPromptImageAttachment[];
+      preserveHomeDraft?: boolean;
     }) => {
       if (pendingWelcomeRequest || welcomeOriginal.isBusy() || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
       if (!opts && context.turns.isReadingDraftAttachments?.("home")) {
@@ -2611,7 +2627,8 @@ ${reason}`, 5400);
         !dom.newProjectModal.classList.contains("open") &&
         !dom.aiSettingsModal?.classList.contains("open");
       if (!welcomeIsActive()) return;
-      const rawIdea = opts?.draft.rawPrompt ?? dom.inpWelcomeHeroIdea?.value.trim() ?? "";
+      const observedInput = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
+      const rawIdea = opts?.draft.rawPrompt ?? observedInput;
       if (!rawIdea) {
         dom.inpWelcomeHeroIdea?.focus();
         shell.showToast("先用一句话描述你想做的游戏，或点击下方精选模板立即试玩！", 2800);
@@ -2639,7 +2656,7 @@ ${reason}`, 5400);
       const isWelcomeRequestCurrent = () => pendingWelcomeRequest === token &&
         welcomeOriginal.getEpoch() === epoch &&
         sameProjectSelection() && welcomeIsActive() &&
-        dom.inpWelcomeHeroIdea?.value.trim() === rawIdea &&
+        (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput &&
         (shell.getWelcomePromptStyle?.() ?? null) === observedStyle;
       let aiFingerprint = getCurrentAiFingerprint();
       const isAiConnectionCurrent = () => !getPendingAiSettingsWrite(settingsState) &&
@@ -2661,7 +2678,7 @@ ${reason}`, 5400);
       let localPlayable: FastFirstPlayablePlanResponse["localPlayable"];
       let saved: StudioProjectSnapshot | undefined;
       let handedOff = false;
-      let persistedAttachmentKey: string | undefined = draft?.attachmentDraftKey;
+      let persistedAttachmentKey = opts && homeAttachments.length ? draft?.attachmentDraftKey : undefined;
       let newlyWrittenAttachmentKey: string | undefined;
       const failure = { stage: "preparing" as "preparing" | "creating" };
 
@@ -2750,7 +2767,8 @@ ${reason}`, 5400);
 
         if (!localPlayable && tracksOriginal) {
           // Persist reference image payloads under an immutable key BEFORE updating text record or calling enhancePrompt.
-          if (homeAttachments.length > 0 && !persistedAttachmentKey && (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
+          if (homeAttachments.length > 0 && !persistedAttachmentKey &&
+              (diskDraft || context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
             const freshKey = createWelcomeAttachmentDraftKey();
             const stored = await saveWelcomeDraftAttachments(freshKey, homeAttachments);
             if (!canContinue()) {
@@ -2760,7 +2778,7 @@ ${reason}`, 5400);
             if (!stored.ok) {
               welcomeOriginal.markFailed(epoch, {
                 stage: "preparing",
-                message: stored.reason,
+                message: `${stored.reason}。参考图仍在当前输入中，可以重试，或移除参考图后用文字继续。`,
                 isOriginal: false,
               });
               return;
@@ -2768,18 +2786,29 @@ ${reason}`, 5400);
             persistedAttachmentKey = freshKey;
             newlyWrittenAttachmentKey = freshKey;
           }
-          if (!draft && (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
-            welcomeOriginal.rememberSubmittedIdea({
+          let recorded = true;
+          if (draft && !opts) {
+            recorded = welcomeOriginal.replaceDraftAttachments(persistedAttachmentKey, persistedAttachmentKey ? homeAttachments.length : undefined);
+          } else if (!draft && (context.settings.isAiReady() || getPendingAiSettingsWrite(settingsState))) {
+            recorded = welcomeOriginal.rememberSubmittedIdea({
               rawPrompt: rawIdea,
               decoratedPrompt: idea,
               style,
               ...(persistedAttachmentKey ? { attachmentDraftKey: persistedAttachmentKey } : {}),
               ...(homeAttachments.length > 0 ? { attachmentCount: homeAttachments.length } : {}),
             });
-            if (newlyWrittenAttachmentKey) {
-              void pruneWelcomeDraftAttachments(newlyWrittenAttachmentKey);
-              newlyWrittenAttachmentKey = undefined;
+          }
+          if (newlyWrittenAttachmentKey) {
+            if (!recorded) {
+              welcomeOriginal.markFailed(epoch, {
+                stage: "preparing",
+                message: "无法保存参考图的恢复记录。参考图仍在当前输入中，可以重试，或移除参考图后用文字继续。",
+                isOriginal: false,
+              });
+              return;
             }
+            void pruneWelcomeDraftAttachments();
+            newlyWrittenAttachmentKey = undefined;
           }
           if (getPendingAiSettingsWrite(settingsState)) await waitForAiSettingsWrites(settingsState);
           if (!canContinue()) return;
@@ -2813,7 +2842,7 @@ ${reason}`, 5400);
             if (!saved && (!canContinue() || !isAiConnectionCurrent())) return;
           } else if (draft?.stage === "prepared" && !reprepare) {
             if (!canReuse(draft) || !draft.preparationId || !draft.engineId || !draft.projectName) {
-              welcomeOriginal.markPreparedCacheExpired(draft);
+              welcomeOriginal.markPreparedCacheExpired(welcomeOriginal.getDraft() ?? draft);
               return;
             }
             prepared = {
@@ -2899,12 +2928,14 @@ ${reason}`, 5400);
             previewRev: saved.pointers.previewRev,
           });
         }
-        if (dom.inpWelcomeHeroIdea) {
-          dom.inpWelcomeHeroIdea.value = "";
-          autoResizeWelcomeHeroInput();
+        if (!opts?.preserveHomeDraft) {
+          if (dom.inpWelcomeHeroIdea) {
+            dom.inpWelcomeHeroIdea.value = "";
+            autoResizeWelcomeHeroInput();
+          }
+          shell.clearWelcomePromptStyle?.();
+          context.turns.clearDraftAttachments?.("home");
         }
-        shell.clearWelcomePromptStyle?.();
-        context.turns.clearDraftAttachments?.("home");
         context.turns.clearPromptQueueAndRetry("project_switch");
         context.exporter.closeExportFactoryModal();
         context.exporter.closeCloudPublishModal();
@@ -2913,7 +2944,7 @@ ${reason}`, 5400);
         if (prepared) {
           await activateNewProjectSnapshot(
             saved,
-            saved.pointers.previewRev === null ? saved.constraints?.creatorRequest : undefined,
+            saved.pointers.previewRev === null && !opts?.preserveHomeDraft ? saved.constraints?.creatorRequest : undefined,
             null,
             {
               isAiConnectionCurrent,
@@ -3035,6 +3066,7 @@ ${reason}`, 5400);
       if (e.key === "Enter") welcomeImeEnter = false;
     });
     dom.inpWelcomeHeroIdea?.addEventListener("blur", () => {
+      welcomeImeComposing = false;
       welcomeImeEnter = false;
     });
     dom.welcomeHeroForm?.addEventListener("submit", (e) => {
@@ -3081,12 +3113,22 @@ ${reason}`, 5400);
     };
     dom.btnRailHome.addEventListener("click", () => showWelcomeHome());
     dom.btnHubHome.addEventListener("click", () => showWelcomeHome());
+    let projectOpenPickerRequest = 0;
     const openPickerFlow = async () => {
       cancelWelcomePreparation();
-      const picked = await desktop.pickProjectDirectory();
-      if (!picked.canceled) {
-        closeProjectsHub();
-        await openProjectByPath(picked.path);
+      const pickerRequest = ++projectOpenPickerRequest;
+      const navGen = shell.getSurfaceNavGen?.();
+      const switchGen = projectSwitchGen;
+      const isCurrent = () => pickerRequest === projectOpenPickerRequest &&
+        navGen === shell.getSurfaceNavGen?.() && switchGen === projectSwitchGen;
+      try {
+        const picked = await desktop.pickProjectDirectory();
+        if (!picked.canceled && isCurrent()) {
+          closeProjectsHub();
+          await openProjectByPath(picked.path, { resumeIfCurrent: true });
+        }
+      } catch (err) {
+        if (isCurrent()) shell.showToast(`无法选择项目文件夹：${err instanceof Error ? err.message : String(err)}`);
       }
     };
     dom.btnWelcomeOpen.addEventListener("click", () => void openPickerFlow());
@@ -3263,6 +3305,7 @@ ${reason}`, 5400);
     handleWelcomeOriginalEnhanceDelta: (requestId: string, delta: string, totalChars: number) =>
       welcomeOriginal.handleEnhanceDelta(requestId, delta, totalChars),
     getWelcomeOriginalState: () => welcomeOriginal.getState(),
+    recordWelcomeOriginalAttemptId: welcomeOriginal.recordFirstTurnAttemptId,
     refreshWelcomeOriginalRecovery: () => {
       welcomeOriginal.refreshRecoveryView();
       syncWelcomeHeroIdeaPlaceholder();
@@ -3277,6 +3320,11 @@ ${reason}`, 5400);
     openProjectByPath,
     openProjectsHub,
     refreshManagedProjects,
+    backfillStartupProjectMetadata: () => {
+      if (!liveManagedProjectsLoaded && projectState.managedProjects.length > 0) {
+        void refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 0 });
+      }
+    },
     refreshSnapshot,
     refreshStorageUsage,
     updateWelcomeTemplateCount,

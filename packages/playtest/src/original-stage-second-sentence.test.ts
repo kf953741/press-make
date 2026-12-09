@@ -760,7 +760,7 @@ interface WorkbenchHostHarness {
   setAckFault(fault: "host_mismatch" | null): void;
   setActiveProjectOverride(snap: StudioProjectSnapshotLike | null): void;
   openBuiltWorkbench(): Promise<void>;
-  mountActiveProjectPreview(override?: Partial<PreviewInfoLike>): Promise<PreviewInfoLike>;
+  mountActiveProjectPreview(override?: Partial<PreviewInfoLike>, reuseStartupPreview?: boolean): Promise<PreviewInfoLike>;
   getStageFrame(): Frame;
   getDiagnostics(): Promise<LocalEditDiagnosticsLike>;
   resetDiagnostics(): Promise<void>;
@@ -1195,13 +1195,20 @@ async function createWorkbenchHostHarness(
         (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.waitForInit(),
       );
     },
-    async mountActiveProjectPreview(override) {
+    async mountActiveProjectPreview(override, reuseStartupPreview = false) {
       trackNavigations = false;
       await page.evaluate(() =>
         (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.syncFromHost(),
       );
       const snap = activeProjectOverride ?? (await host.getProjectState());
-      const preview = await host.startPreview({
+      const startupPreview = reuseStartupPreview && !override ? await page.evaluate(() => {
+        const api = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__;
+        const state = api.getState();
+        return state.bridgeMode === "connected" ? state.currentPreview : null;
+      }) : null;
+      const mounted = startupPreview?.projectSessionId === snap.projectSessionId &&
+        startupPreview.revision === snap.pointers.previewRev ? startupPreview : null;
+      const preview = mounted ?? await host.startPreview({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
         ...(typeof snap.pointers.previewRev === "number" ? { revision: snap.pointers.previewRev } : {}),
@@ -1209,11 +1216,13 @@ async function createWorkbenchHostHarness(
       });
       const finalPreview: PreviewInfoLike = { ...preview, ...(override ?? {}) };
       lastPreviewInfo = finalPreview;
-      await page.evaluate(
-        (info) =>
-          (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.mountPreview(info, true),
-        finalPreview as unknown as Record<string, unknown>,
-      );
+      if (!mounted) {
+        await page.evaluate(
+          (info) =>
+            (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.mountPreview(info, true),
+          finalPreview as unknown as Record<string, unknown>,
+        );
+      }
       await page.evaluate(() =>
         (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.syncFromHost(),
       );
@@ -1648,7 +1657,9 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
 
       // 3. Open actual built Workbench and mount real compiled preview iframe
       await harness.openBuiltWorkbench();
-      const preview = await harness.mountActiveProjectPreview();
+      // Cold startup already mounts the active host session. Avoid a second
+      // bridge handshake before measuring the first declaration write.
+      const preview = await harness.mountActiveProjectPreview(undefined, true);
       expect(preview.revision).toBeGreaterThanOrEqual(1);
       // At most 1 cold projection sync write happens across mount + first point-edit + first submit
       expect(harness.stats.syncWriteCount).toBeLessThanOrEqual(1);

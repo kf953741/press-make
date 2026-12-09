@@ -1962,18 +1962,26 @@ async function driveHarborDeliveryWithNativeKeys(
     { x: 5.2, z: -13, maxSpeed: 7.2, radius: 2.4 },
     { x: 14.8, z: -4.0, maxSpeed: 3.0, radius: 3.0 },
   ];
-  const held = new Set<string>();
-  const setKey = (code: string, down: boolean) => {
-    if (down && !held.has(code)) {
-      held.add(code);
-      win.webContents.sendInputEvent({ type: "keyDown", keyCode: code });
-    } else if (!down && held.has(code)) {
-      held.delete(code);
-      win.webContents.sendInputEvent({ type: "keyUp", keyCode: code });
-    }
-  };
-  const releaseAll = () => {
-    for (const code of [...held]) setKey(code, false);
+  await clickIframeElementNative(win, gameFrame, "canvas");
+  await waitForCondition("Harbor Stage keyboard focus", async () =>
+    (await gameFrame.executeJavaScript("document.hasFocus()")) as boolean,
+  );
+  const keyCodes = { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 } as const;
+  type ArrowKey = keyof typeof keyCodes;
+  const held = new Set<ArrowKey>();
+  const setKey = async (code: ArrowKey, down: boolean): Promise<void> => {
+    if (held.has(code) === down) return;
+    // CDP routes trusted keyboard input to the focused cross-origin iframe
+    // even when the smoke window was shown inactive by the native runner.
+    await win.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+      type: down ? "rawKeyDown" : "keyUp",
+      key: code,
+      code,
+      windowsVirtualKeyCode: keyCodes[code],
+      nativeVirtualKeyCode: keyCodes[code],
+    });
+    if (down) held.add(code);
+    else held.delete(code);
   };
 
   let wpIdx = 0;
@@ -2014,10 +2022,10 @@ async function driveHarborDeliveryWithNativeKeys(
       const wantBrake = speed > speedCap + 0.6;
       const wantThrottle = !wantBrake && speed < speedCap;
 
-      setKey("Left", wantLeft);
-      setKey("Right", wantRight);
-      setKey("Down", wantBrake);
-      setKey("Up", wantThrottle);
+      await setKey("ArrowLeft", wantLeft);
+      await setKey("ArrowRight", wantRight);
+      await setKey("ArrowDown", wantBrake);
+      await setKey("ArrowUp", wantThrottle);
       await sleep(50);
     }
     const finalSnap = await readGameSnapshot(gameFrame);
@@ -2026,7 +2034,7 @@ async function driveHarborDeliveryWithNativeKeys(
       delivered: Boolean(finalSnap?.metrics.delivered),
     };
   } finally {
-    releaseAll();
+    await Promise.allSettled([...held].map((code) => setKey(code, false)));
   }
 }
 

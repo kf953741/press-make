@@ -678,6 +678,59 @@ it("completes a creator journey through the built Workbench using Chromium UI an
   }
 }, 60_000);
 
+it("restores a cancelled Home reference from IndexedDB after reload and degrades explicitly when it is missing", async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1080, height: 700 } });
+    page.setDefaultTimeout(5000);
+    const activity: Activity[] = [];
+    await Promise.all([
+      routeBuiltWorkbench(page, activity),
+      installWelcomeOriginalFixtureHost(page, activity, { hangEnhance: true }),
+    ]);
+    await page.goto(WORKBENCH_ORIGIN);
+    const prompt = "做一个 2D 像素风霓虹屋顶跳跃游戏";
+    const input = page.locator("#inp-welcome-hero-idea");
+    await input.fill(prompt);
+    const file = { name: "keep-home-reference.png", mimeType: "image/png", buffer: REFERENCE_PNG };
+    const fileInput = page.locator("#home-composer-tools-slot #inp-composer-file");
+    const attachments = page.locator("#home-attachments-slot .composer-att-chip");
+    await fileInput.setInputFiles(file);
+    await attachments.waitFor();
+    await fileInput.setInputFiles(file);
+    await page.getByText("这张参考图已添加", { exact: true }).waitFor();
+    expect(await attachments.count()).toBe(1);
+    await page.locator("#btn-welcome-hero-create").click();
+    await expect.poll(() => activity.filter((entry) => entry.kind === "enhance").length).toBe(1);
+    await page.locator("#btn-welcome-original-cancel").click();
+    const recovery = page.locator("#welcome-original-recovery");
+    await page.reload();
+    await recovery.waitFor();
+    await recovery.locator('[data-welcome-recovery-action="restore_input"]').click();
+    await attachments.waitFor();
+    expect(await input.inputValue()).toBe(prompt);
+    expect(await attachments.locator("img").getAttribute("src")).toBe(`data:image/png;base64,${REFERENCE_PNG.toString("base64")}`);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(1);
+    expect(activity.filter((entry) => entry.kind === "create" || entry.kind === "turn")).toEqual([]);
+
+    await page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase("pressmake-welcome-attachments-v1");
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    }));
+    await page.reload();
+    await recovery.locator('[data-welcome-recovery-action="restore_input"]').click();
+    await recovery.locator('[data-welcome-recovery-action="continue_without_images"]').waitFor();
+    await recovery.locator('[data-welcome-recovery-action="reattach_images"]').click();
+    await expect.poll(() => input.inputValue()).toBe(prompt);
+    expect(await attachments.count()).toBe(0);
+    expect(activity.filter((entry) => entry.kind === "enhance")).toHaveLength(1);
+  } finally {
+    await browser.close();
+  }
+});
+
 it("keeps a new 3D brief original and sends it to project storage through preload", async () => {
   const { executablePath } = await resolveChromiumBinary();
   const browser = await chromium.launch({ chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
@@ -1240,11 +1293,15 @@ it("R5-A: shows same-frame feedback, hands off 2D and 3D original prompts, cance
     // Zero automatic outbound AI, create, open, or turn calls on restart!
     expect(recoveryActivity.filter((a) => a.kind === "enhance" || a.kind === "create" || a.kind === "open" || a.kind === "turn")).toHaveLength(0);
 
+    const currentHomeIdea = "Keep this unrelated idea in Home";
+    await recoveryPage.locator("#inp-welcome-hero-idea").fill(currentHomeIdea);
     await recoveryCard.locator('[data-welcome-recovery-action="open_project"]').click();
     const recoveryStage = recoveryPage.frameLocator("#stage-frame");
     await expect.poll(() => recoveryStage.locator("#game-revision").textContent(), { timeout: 8000 }).toBe("Revision 1");
     expect(recoveryActivity.filter((a) => a.kind === "enhance" || a.kind === "create" || a.kind === "turn")).toHaveLength(0);
     expect(recoveryActivity.filter((a) => a.kind === "open")).toHaveLength(1);
+    await recoveryPage.locator("#btn-rail-home").click();
+    expect(await recoveryPage.locator("#inp-welcome-hero-idea").inputValue()).toBe(currentHomeIdea);
     await recoveryPage.close();
 
     // 3. Assert same-frame DOM updates and sample frame latency on a warmed page.

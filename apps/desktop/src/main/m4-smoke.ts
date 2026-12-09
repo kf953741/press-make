@@ -44,7 +44,7 @@ export async function verifyM4Workbench(
     if (!boot.committed) throw new Error(`Could not bootstrap ${name}: ${boot.errorMessage}`);
     return snap;
   };
-  await create("M4 Workspace B", 0.5);
+  const b = await create("M4 Workspace B", 0.5);
   const a = await create("M4 Workspace A", 1);
   const stateA = (await contents.executeJavaScript(
     "window.__PM_WORKBENCH_TEST__.syncFromHost()",
@@ -214,10 +214,11 @@ export async function verifyM4Workbench(
     }
     const switched = await contents.executeJavaScript(`(async () => {
       ${browserHelpers}
-      const b = [...document.querySelectorAll("#rail-projects button")]
-        .find((btn) => btn.title.startsWith("M4 Workspace B ·"));
-      if (!b) throw new Error("Missing B project in the rail");
-      b.click();
+      byId("btn-open-project-top").click();
+      const openB = await waitFor(() => [...document.querySelectorAll("#hub-project-grid [data-hub-project-dir]")]
+        .find((card) => card.dataset.hubProjectDir === ${JSON.stringify(b.workspaceDir)})
+        ?.querySelector(".proj-card-actions button.primary-btn"), "project B in Projects Hub");
+      openB.click();
       const synchronouslyCleared = getEditorValue() === "" && isEditorDisabled() && save.disabled &&
         !document.querySelector(".code-tree-item");
       await waitFor(() => byId("top-project-name").textContent === "M4 Workspace B" &&

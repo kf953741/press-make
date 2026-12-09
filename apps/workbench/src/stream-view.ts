@@ -1555,8 +1555,7 @@ export function createStreamView(context: StreamViewContext) {
           !stored ||
           !stored.attachmentDraftKey ||
           stored.projectId !== snap.project.projectId ||
-          !stored.attemptId ||
-          stored.attemptId !== interrupted.attemptId
+          (stored.attemptId && stored.attemptId !== interrupted.attemptId)
         ) {
           return null;
         }
@@ -1574,14 +1573,48 @@ export function createStreamView(context: StreamViewContext) {
         { ok: true; attachments?: UserPromptImageAttachment[] } | { ok: false }
       > => {
         if (!matchedOriginalDraft?.attachmentDraftKey) return { ok: true };
+        if (matchedOriginalDraft.attemptId !== interrupted.attemptId) return { ok: false };
         const loaded = await loadWelcomeDraftAttachments(matchedOriginalDraft.attachmentDraftKey, {
           ...(matchedOriginalDraft.attachmentCount ? { expectedCount: matchedOriginalDraft.attachmentCount } : {}),
         });
         if (loaded.ok) {
           return { ok: true, attachments: loaded.attachments };
         }
-        shell.showToast("上次首轮附带的参考图暂存不可读或已失效，已保留原提示词，可填入输入框后重新添加参考图。", 4800);
         return { ok: false };
+      };
+
+      const dismissInterrupted = () => {
+        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+        localState.restoredInterruptedTurn = null;
+        renderStream();
+      };
+      const withInterruptedAttachments = (
+        apply: (result: Awaited<ReturnType<typeof resolveInterruptedAttachments>>) => void,
+      ) => {
+        const navGen = shell.getSurfaceNavGen?.();
+        void resolveInterruptedAttachments().then((result) => {
+          if (shell.getSurface?.() !== undefined && shell.getSurface() !== "workspace") return;
+          if (shell.getSurfaceNavGen?.() !== navGen || !shell.isCurrentWorkspaceRevision(snap) ||
+              shell.isAnyWriteRunning() || localState.restoredInterruptedTurn?.attemptId !== interrupted.attemptId ||
+              localState.dismissedInterruptedAttemptIds.has(interrupted.attemptId)) return;
+          apply(result);
+        });
+      };
+      const sendInterrupted = (opts?: Parameters<typeof context.turns.runAiAgentTurn>[1]) => {
+        withInterruptedAttachments((result) => {
+          if (!result.ok) {
+            shell.showToast("上次参考图暂时无法恢复。可填入文字后重新添加参考图，或手动发送文字。", 4800);
+            return;
+          }
+          dismissInterrupted();
+          void context.turns.runAiAgentTurn(interrupted.prompt, {
+            ...opts,
+            ...(result.attachments?.length ? {
+              userAttachments: result.attachments,
+              onAttemptStarted: (attemptId: string) => context.projects.recordWelcomeOriginalAttemptId(snap.project.projectId, attemptId),
+            } : {}),
+          });
+        });
       };
 
       const actions = document.createElement("div");
@@ -1603,23 +1636,15 @@ export function createStreamView(context: StreamViewContext) {
         resumeBtn.textContent = "继续上次进度";
         resumeBtn.disabled = shell.isAnyWriteRunning();
         resumeBtn.addEventListener("click", () => {
-          void (async () => {
-            const attRes = await resolveInterruptedAttachments();
-            if (!attRes.ok || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
-            localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-            localState.restoredInterruptedTurn = null;
-            renderStream();
-            void context.turns.runAiAgentTurn(interrupted.prompt, {
-              ...(attRes.attachments?.length ? { userAttachments: attRes.attachments } : {}),
-              resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
-              resumeCandidateBaseline: {
-                attemptId: interrupted.attemptId,
-                baseRevision: interrupted.baseRevision,
-                baseCasVersion: interrupted.baseCasVersion!,
-                baseSourceRev: interrupted.baseSourceRev!,
-              },
-            });
-          })();
+          sendInterrupted({
+            resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
+            resumeCandidateBaseline: {
+              attemptId: interrupted.attemptId,
+              baseRevision: interrupted.baseRevision,
+              baseCasVersion: interrupted.baseCasVersion!,
+              baseSourceRev: interrupted.baseSourceRev!,
+            },
+          });
         });
         actions.appendChild(resumeBtn);
       }
@@ -1636,18 +1661,7 @@ export function createStreamView(context: StreamViewContext) {
             : `重新发送（基于 v${currentRev}）`
           : "重新发送";
       retryBtn.disabled = shell.isAnyWriteRunning();
-      retryBtn.addEventListener("click", () => {
-        void (async () => {
-          const attRes = await resolveInterruptedAttachments();
-          if (!attRes.ok || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
-          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-          localState.restoredInterruptedTurn = null;
-          renderStream();
-          void context.turns.runAiAgentTurn(interrupted.prompt, {
-            ...(attRes.attachments?.length ? { userAttachments: attRes.attachments } : {}),
-          });
-        })();
-      });
+      retryBtn.addEventListener("click", () => sendInterrupted());
 
       const fillBtn = document.createElement("button");
       fillBtn.type = "button";
@@ -1656,35 +1670,28 @@ export function createStreamView(context: StreamViewContext) {
       fillBtn.style.fontSize = "11px";
       fillBtn.textContent = "填入输入框";
       fillBtn.addEventListener("click", () => {
-        void (async () => {
-          dom.composerInput.value = interrupted.prompt;
-          dom.composerInput.focus();
-          dom.composerInput.setSelectionRange(interrupted.prompt.length, interrupted.prompt.length);
-          if (matchedOriginalDraft?.attachmentDraftKey) {
-            const loaded = await loadWelcomeDraftAttachments(matchedOriginalDraft.attachmentDraftKey, {
-              ...(matchedOriginalDraft.attachmentCount ? { expectedCount: matchedOriginalDraft.attachmentCount } : {}),
-            });
-            if (loaded.ok && projectState.snapshot?.projectSessionId === snap.projectSessionId) {
-              context.turns.setDraftAttachments?.(snap.projectSessionId, loaded.attachments);
-            } else if (!loaded.ok) {
-              shell.showToast("文字已填入，但上次参考图暂存已失效，请重新添加参考图。", 4200);
-            }
+        const originalText = dom.composerInput.value;
+        const originalImages = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
+        withInterruptedAttachments((result) => {
+          const images = context.turns.getDraftAttachments?.(snap.projectSessionId) ?? [];
+          if (dom.composerInput.value !== originalText || images.length !== originalImages.length ||
+              images.some((image, index) => image !== originalImages[index]) ||
+              context.turns.isReadingDraftAttachments?.(snap.projectSessionId)) return;
+          context.turns.setComposerPromptText(interrupted.prompt);
+          if (result.ok && result.attachments?.length) {
+            context.turns.setDraftAttachments?.(snap.projectSessionId, result.attachments);
+          } else if (!result.ok) {
+            shell.showToast("文字已填入。若要沿用上次参考图，请重新添加。", 4200);
           }
-          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-          localState.restoredInterruptedTurn = null;
-          renderStream();
-        })();
+          dismissInterrupted();
+        });
       });
 
       const dismissBtn = document.createElement("button");
       dismissBtn.type = "button";
       dismissBtn.className = "text-link";
       dismissBtn.textContent = "忽略";
-      dismissBtn.addEventListener("click", () => {
-        localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
-        localState.restoredInterruptedTurn = null;
-        renderStream();
-      });
+      dismissBtn.addEventListener("click", dismissInterrupted);
 
       actions.append(retryBtn, fillBtn, dismissBtn);
       card.appendChild(actions);

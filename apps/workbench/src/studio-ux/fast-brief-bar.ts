@@ -227,7 +227,39 @@ export class FastBriefBarController {
     this.menuEl?.classList.toggle("hidden", !open);
     this.triggerBtn?.classList.toggle("open", open);
     this.triggerBtn?.setAttribute("aria-expanded", String(open));
+    if (typeof window === "undefined") return;
+    if (open && this.wrapEl?.classList.contains("is-welcome")) {
+      this.positionWelcomeMenu();
+      window.addEventListener("resize", this.positionWelcomeMenu);
+      window.addEventListener("scroll", this.positionWelcomeMenu, true);
+    } else if (!open) {
+      window.removeEventListener("resize", this.positionWelcomeMenu);
+      window.removeEventListener("scroll", this.positionWelcomeMenu, true);
+      this.menuEl?.removeAttribute("style");
+    }
   }
+
+  private readonly positionWelcomeMenu = (): void => {
+    const menu = this.menuEl;
+    const trigger = this.triggerBtn;
+    if (!menu || typeof trigger?.getBoundingClientRect !== "function") return;
+    const anchor = trigger.getBoundingClientRect();
+    const home = trigger.closest("#welcome-overlay")?.getBoundingClientRect();
+    if (!anchor.width || !home || anchor.bottom <= home.top || anchor.top >= home.bottom) {
+      this.setMenuOpen(false);
+      return;
+    }
+    const margin = 12;
+    const gap = 6;
+    const width = Math.min(268, window.innerWidth - 2 * margin);
+    const below = window.innerHeight - margin - anchor.bottom - gap;
+    const above = anchor.top - gap - margin;
+    const opensAbove = menu.scrollHeight > below && above > below;
+    menu.style.left = `${Math.max(margin, Math.min(anchor.left, window.innerWidth - width - margin))}px`;
+    menu.style.top = opensAbove ? "auto" : `${anchor.bottom + gap}px`;
+    menu.style.bottom = opensAbove ? `${window.innerHeight - anchor.top + gap}px` : "auto";
+    menu.style.maxHeight = `${Math.max(0, opensAbove ? above : below)}px`;
+  };
 
   setPlacement(placement: "composer" | "welcome"): void {
     if (!this.wrapEl) return;
@@ -260,7 +292,7 @@ export class FastBriefBarController {
     this.setMenuOpen(true);
     const options = [...this.optionButtons.values()];
     const selected = this.optionButtons.get(this.selectedRecipeOverride ?? "auto");
-    (key === "ArrowDown" ? options[0] : key === "ArrowUp" ? options.at(-1) : selected)?.focus();
+    (key === "ArrowDown" ? options[0] : key === "ArrowUp" ? options.at(-1) : selected)?.focus({ preventScroll: true });
   }
 
   dispose(): void {

@@ -672,11 +672,11 @@ html[data-ui-mode="creator"] #appWindow[data-surface="workspace"][data-active-ta
 
 /* Style popover drops cleanly BELOW button on Home */
 #appWindow #home-composer-tools-slot .pm-art-pill-wrap .pm-art-pill-menu {
-  top: calc(100% + 6px);
-  bottom: auto;
-  left: 0;
+  position: fixed;
   transform: none;
-  width: min(268px, calc(100vw - 32px));
+  width: min(268px, calc(100vw - 24px));
+  box-sizing: border-box;
+  overflow-y: auto;
   background: var(--hl-glass);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
@@ -1145,14 +1145,40 @@ html[data-ui-mode="creator"] #appWindow[data-surface="workspace"][data-active-ta
 
 @media (max-width: 1020px) {
   #appWindow #welcome-overlay .pm-lobby {
-    padding: 36px 28px 40px;
+    max-width: 744px;
+    padding: 28px 28px 40px;
+  }
+
+  #appWindow #welcome-overlay .pm-hero {
+    margin-bottom: 32px;
   }
 
   #appWindow #welcome-overlay #welcome-quick-templates.welcome-remix-grid,
   #appWindow #welcome-overlay #welcome-recents-list.pm-grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 20px;
-    row-gap: 28px;
+    column-gap: 24px;
+    row-gap: 32px;
+  }
+}
+
+#appWindow #tb-ws-left #verBtn {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 1060px) {
+  #appWindow[data-surface="workspace"] #tb-ws-left #stage-state-pill {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  #appWindow #tb-ws-right #btn-pick-mode span,
+  #appWindow #tb-ws-right #btn-lan-preview span {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
   }
 }
 

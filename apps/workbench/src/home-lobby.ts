@@ -185,6 +185,7 @@ export interface HomeRecentsControllerOptions {
   readonly getSurface: () => WorkbenchSurface;
   readonly getLocale: () => WorkbenchLocale;
   readonly getManagedProjects: () => readonly ManagedProjectSummary[];
+  readonly canLoadCovers: () => boolean;
   readonly listHomeCovers: (opts: ListManagedProjectsOptions) => Promise<ManagedProjectSummary[] | null>;
   readonly onOpenProject: (proj: ManagedProjectSummary) => void;
 }
@@ -199,7 +200,8 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
   const lastOrdinaryCoverByKey = new Map<string, string | null>();
   let backfillGen = 0;
   let backfillInFlight = false;
-  let backfillQueuedAfterFlight = false;
+  let queuedBackfillGen: number | null = null;
+  let topFourIdentity = "";
   let idleHandle: number | ReturnType<typeof setTimeout> | null = null;
   let idleIsRic = false;
   let intersectionObserver: IntersectionObserver | null = null;
@@ -264,6 +266,7 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
         handle.img = null;
         handle.imgSrc = null;
       }
+      handle.procedural.classList.remove("hidden");
       const img = document.createElement("img");
       img.className = "pm-recent-cover-img";
       img.alt = "";
@@ -306,7 +309,8 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
   function formatSubline(proj: ManagedProjectSummary, locale: WorkbenchLocale): string {
     const isEn = locale === "en-US";
     const dim = engineShortDimensionLabel(proj.engineId);
-    const revStr = proj.previewRev != null ? `v${proj.previewRev}` : (isEn ? "Draft" : "草稿");
+    const revStr = proj.previewRev === undefined ? "" :
+      proj.previewRev === null ? (isEn ? "Draft" : "草稿") : `v${proj.previewRev}`;
     const relTime = formatRelativeTime(proj.updatedAt, locale);
     return [dim, revStr, relTime].filter(Boolean).join(" · ");
   }
@@ -381,19 +385,19 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
     syncCardCover(handle, getVerifiedHomeCover(proj));
   }
 
-  function invalidateIfOrdinaryCoverChanged(projects: readonly ManagedProjectSummary[]): void {
+  function invalidateIfOrdinaryCoverChanged(projects: readonly ManagedProjectSummary[]): boolean {
+    let invalidated = false;
     const activeKeys = new Set<string>();
     for (const proj of projects) {
       if (proj.missing) continue;
       const key = makeRecentKey(proj);
       activeKeys.add(key);
       const nextOrdinary = proj.coverDataUrl ?? null;
-      if (lastOrdinaryCoverByKey.has(key)) {
-        const prevOrdinary = lastOrdinaryCoverByKey.get(key) ?? null;
-        if (nextOrdinary !== null && prevOrdinary !== nextOrdinary) {
-          // Local/cloud cover capture or save changed ordinary coverDataUrl even if previewRev & updatedAt match.
-          homeCoverCache.delete(key);
-        }
+      if (nextOrdinary !== null && lastOrdinaryCoverByKey.get(key) !== nextOrdinary &&
+          homeCoverCache.get(key)?.coverDataUrl !== nextOrdinary) {
+        // Cover capture can change the image without touching revision or timestamp.
+        homeCoverCache.delete(key);
+        invalidated = true;
       }
       if (nextOrdinary !== null) {
         lastOrdinaryCoverByKey.set(key, nextOrdinary);
@@ -402,6 +406,7 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
     for (const key of lastOrdinaryCoverByKey.keys()) {
       if (!activeKeys.has(key)) lastOrdinaryCoverByKey.delete(key);
     }
+    return invalidated;
   }
 
   function render(opts?: { notifyOrdinaryRefresh?: boolean }): void {
@@ -409,10 +414,15 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
     if (!listEl || typeof document === "undefined") return;
     const locale = options.getLocale();
     const allProjects = options.getManagedProjects();
-    if (opts?.notifyOrdinaryRefresh) {
-      invalidateIfOrdinaryCoverChanged(allProjects);
-    }
     const topFour = allProjects.filter((p) => !p.missing).slice(0, 4);
+    const identity = JSON.stringify(topFour.map((p) => [makeRecentKey(p), p.previewRev ?? null, p.updatedAt]));
+    const coverChanged = opts?.notifyOrdinaryRefresh && invalidateIfOrdinaryCoverChanged(topFour);
+    if (identity !== topFourIdentity || coverChanged) {
+      topFourIdentity = identity;
+      backfillGen += 1;
+      cancelScheduledIdle();
+      disconnectObserver();
+    }
     listEl.classList.toggle("hidden", topFour.length === 0);
 
     const activeKeys = new Set(topFour.map(makeRecentKey));
@@ -458,11 +468,10 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
     if (typeof document === "undefined" || gen !== backfillGen || options.getSurface() !== "home") return;
     if (!needsBackfillForTopFour()) return;
     if (backfillInFlight) {
-      backfillQueuedAfterFlight = true;
+      queuedBackfillGen = gen;
       return;
     }
     backfillInFlight = true;
-    backfillQueuedAfterFlight = false;
     try {
       const rows = await options.listHomeCovers({
         mode: "rail",
@@ -497,9 +506,10 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
       }
     } finally {
       backfillInFlight = false;
-      if (backfillQueuedAfterFlight && gen === backfillGen && options.getSurface() === "home" && needsBackfillForTopFour()) {
-        backfillQueuedAfterFlight = false;
-        scheduleIdleBackfill(gen);
+      const nextGen = queuedBackfillGen;
+      queuedBackfillGen = null;
+      if (nextGen === backfillGen && options.getSurface() === "home" && needsBackfillForTopFour()) {
+        scheduleIdleBackfill(nextGen);
       }
     }
   }
@@ -522,9 +532,9 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
   }
 
   function scheduleBackfill(): void {
-    if (options.getSurface() !== "home" || !needsBackfillForTopFour()) return;
-    const gen = ++backfillGen;
-    cancelScheduledIdle();
+    if (options.getSurface() !== "home" || !options.canLoadCovers() || !needsBackfillForTopFour() ||
+        idleHandle !== null || intersectionObserver) return;
+    const gen = backfillGen;
     const target = options.sectionEl;
     if (
       !target ||
@@ -538,7 +548,7 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
     disconnectObserver();
     intersectionObserver = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
+        if (gen === backfillGen && entries.some((entry) => entry.isIntersecting)) {
           recentsIntersecting = true;
           disconnectObserver();
           if (gen === backfillGen && options.getSurface() === "home") {
@@ -569,6 +579,9 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
         homeCoverCache.delete(key);
       }
     }
+    backfillGen += 1;
+    cancelScheduledIdle();
+    disconnectObserver();
     if (options.getSurface() === "home") {
       render();
       scheduleBackfill();

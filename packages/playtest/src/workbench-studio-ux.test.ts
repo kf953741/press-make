@@ -27,6 +27,8 @@ interface UxQaState {
   stageArtPatches: Array<Record<string, unknown>>;
   createdProjects: Array<{ name?: string; skeletonId?: string; initialPrompt?: string }>;
   submittedTurns: Array<{ prompt?: string }>;
+  finishOpen?: () => void;
+  coverRequests?: Array<() => void>;
 }
 
 type UxFixtureWindow = typeof window & {
@@ -1747,6 +1749,66 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  it("keeps Community in front when a pending local project open completes", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: true, communityFixture: true });
+    await p.locator("#btn-rail-home").click();
+    await p.evaluate(() => {
+      const bridge = (window as unknown as { pressmakeDesktop: {
+        getProjectState(): Promise<{ project: { name: string } }>;
+        pickProjectDirectory(): Promise<{ canceled: boolean; path: string }>;
+        openProject(): Promise<unknown>;
+      } }).pressmakeDesktop;
+      const state = bridge.getProjectState();
+      const directory = "/fixture/late-open";
+      bridge.pickProjectDirectory = async () => ({ canceled: false, path: directory });
+      bridge.openProject = () => new Promise((resolve) => {
+        (window as UxFixtureWindow).uxQa.finishOpen = () => {
+          resolve(state.then((snapshot) => ({
+            ...snapshot, project: { ...snapshot.project, name: "Late Open" },
+            workspaceDir: directory, projectSessionId: "late-session",
+          })));
+        };
+      });
+    });
+    await p.locator("#btn-welcome-open").click();
+    await p.waitForFunction(() => Boolean((window as UxFixtureWindow).uxQa.finishOpen));
+    await p.locator("#nav-mode-community").click();
+    await p.evaluate(() => (window as UxFixtureWindow).uxQa.finishOpen!());
+    await expect.poll(() => p.locator("#top-project-name").textContent()).toBe("Late Open");
+    expect(await p.locator("#appWindow").getAttribute("data-surface")).toBe("community");
+  });
+
+  it("backs up a new Home cover request behind an older request across navigation", async () => {
+    const cover = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jr1kAAAAASUVORK5CYII=";
+    const { page: p } = await openStudioUxWorkbench({ hasProject: true });
+    await p.evaluate(async (cover) => {
+      const bridge = (window as unknown as { pressmakeDesktop: {
+        listManagedProjects(request?: { coverPurpose?: string }): Promise<Array<{ coverDataUrl: string | null }>>;
+      } }).pressmakeDesktop;
+      const { uxQa } = window as UxFixtureWindow;
+      const requests = uxQa.coverRequests = [] as Array<() => void>;
+      const rows = await bridge.listManagedProjects();
+      bridge.listManagedProjects = (request) => {
+        if (request?.coverPurpose !== "home") return Promise.resolve(rows);
+        const withCover = requests.length > 0;
+        return new Promise((resolve) => {
+          requests.push(() => resolve(rows.map((row) => ({ ...row, coverDataUrl: withCover ? cover : null }))));
+        });
+      };
+    }, cover);
+    await p.locator("#btn-rail-home").click();
+    await p.waitForFunction(() => (window as UxFixtureWindow).uxQa.coverRequests?.length === 1);
+    await p.locator("#nav-mode-community").click();
+    await p.locator("#nav-mode-create").click();
+    // Let the new Home generation's idle callback run while the old IPC stays pending.
+    await p.evaluate(() => new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 500 })));
+    await p.evaluate(() => (window as UxFixtureWindow).uxQa.coverRequests![0]!());
+    await p.waitForFunction(() => (window as UxFixtureWindow).uxQa.coverRequests?.length === 2);
+    await p.evaluate(() => (window as UxFixtureWindow).uxQa.coverRequests![1]!());
+    const image = p.locator("#welcome-recents-list img.pm-recent-cover-img");
+    await expect.poll(() => image.getAttribute("src")).toBe(cover);
+  });
+
   it("keeps focus in the active workspace and restores it after closing a community game", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
       hasProject: true,
@@ -2024,6 +2086,23 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const noHorizontalOverflow = (node: Element) => node.scrollWidth <= node.clientWidth + 1;
     await p.setViewportSize({ width: 960, height: 620 });
     expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
+    for (const width of [960, 560]) {
+      await p.setViewportSize({ width, height: 620 });
+      await p.locator("[data-art-pill-trigger]").click();
+      const menu = p.locator("#composer-fast-brief-bar .pm-art-pill-menu");
+      const bounds = await menu.boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.x).toBeGreaterThanOrEqual(12);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width - 12);
+      expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(608);
+      const lastOptionIsClickable = await menu.locator("[data-brief-recipe]").last().evaluate((option) => {
+        const rect = option.getBoundingClientRect();
+        return option.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      });
+      expect(lastOptionIsClickable).toBe(true);
+      await p.keyboard.press("Escape");
+    }
+    await p.setViewportSize({ width: 960, height: 620 });
 
     // Toggle warm light theme via real Settings Diagnostics panel
     await p.locator("#btn-rail-ai-settings").click();

@@ -197,7 +197,9 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     await page.evaluate(() => { (window as unknown as M10Window).fixture.holdCatalog = true; });
     await openSkills.click();
     await page.waitForFunction(() => Boolean((window as unknown as M10Window).fixture.releaseCatalog));
-    await page.evaluate(() => document.querySelector<HTMLButtonElement>("#btn-rail-open")!.click());
+    await page.locator("#btn-close-skills-modal").click();
+    await page.locator("#btn-open-project-top").click();
+    await page.locator("#btn-hub-open-folder").click();
     await page.waitForFunction(() => Boolean((window as unknown as M10Window).fixture.releaseOpen));
     expect(await editor.inputValue()).toBe("");
     expect(await page.locator("#inp-skill-slug").inputValue()).toBe("");

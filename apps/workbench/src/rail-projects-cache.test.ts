@@ -482,6 +482,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
       mode: "rail",
       includeDiskBytes: false,
       coverLimit: 0,
+      metadataOnly: true,
     });
     // Onboarding probe ran asynchronously in background because AI was not ready, without blocking startup!
     expect(refreshOnboardingCapabilities).toHaveBeenCalledTimes(1);

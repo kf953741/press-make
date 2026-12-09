@@ -2517,6 +2517,8 @@ export function registerDesktopIpc(params: {
       bypassDiskBytesCache: req?.bypassDiskBytesCache === true,
       ...(coverLimit !== undefined ? { coverLimit } : {}),
       ...(isHomeCover ? { coverPurpose: "home" as const } : {}),
+      ...(isRailMode && !isHomeCover && !includeDiskBytes && coverLimit === 0 && req?.metadataOnly === true
+        ? { metadataOnly: true } : {}),
       persistCoverThumbnails: false,
       ...(appUserDataDir ? { coverCacheUserDataDir: appUserDataDir } : {}),
     });

@@ -513,6 +513,26 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     return JSON.stringify(ev);
   }
 
+  it("returns selectable cold-start metadata without reading SQLite or resolving covers", async () => {
+    const projectDir = path.join(root, "startup-project");
+    const metaDir = path.join(projectDir, ".pressmake");
+    await mkdir(metaDir, { recursive: true });
+    await writeFile(path.join(metaDir, "project.json"), JSON.stringify({ projectId: "startup", name: "Startup Project" }));
+    await writeFile(path.join(metaDir, "cover.png"), makeSolidPng(64, 36, 30, 180, 220));
+    const cache = new RecentProjectsCache();
+    const readLedger = vi.spyOn(cache, "readLedgerStatsCached").mockReturnValue({ previewRev: 3, revisionCount: 3 });
+    const options = { canonicalManagedRoot: root, recentStore: new RecentProjectsStore(path.join(root, "recents.json")),
+      includeDiskBytes: false, coverLimit: 0, cache };
+    const cold = await listAllProjects({ ...options, metadataOnly: true });
+    expect(cold.projects).toHaveLength(1);
+    expect(cold.projects[0]).toMatchObject({ projectId: "startup", name: "Startup Project", coverDataUrl: null });
+    expect(cold.projects[0]?.previewRev).toBeUndefined();
+    expect(readLedger).not.toHaveBeenCalled();
+    const hydrated = await listAllProjects(options);
+    expect(hydrated.projects[0]).toMatchObject({ projectId: "startup", previewRev: 3, revisionCount: 3, coverDataUrl: null });
+    expect(readLedger).toHaveBeenCalledTimes(1);
+  });
+
   it("resolves Home covers from verified current-revision desktop evidence without faking template/generic assets or writing project files", async () => {
     const projectDir = path.join(root, "proj-home-evidence");
     const metaDir = path.join(projectDir, ".pressmake");

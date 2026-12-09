@@ -98,15 +98,27 @@ function openWelcomeAttachmentsDb(factoryOverride?: IDBFactory | null): Promise<
   return new Promise((resolve) => {
     try {
       const req = idb.open(WELCOME_ATTACHMENT_STORE_DB, 1);
+      let blocked = false;
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(WELCOME_ATTACHMENT_STORE_NAME)) {
           db.createObjectStore(WELCOME_ATTACHMENT_STORE_NAME, { keyPath: "key" });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        if (blocked) {
+          db.close();
+          return;
+        }
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
       req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onblocked = () => {
+        blocked = true;
+        resolve(null);
+      };
     } catch {
       resolve(null);
     }

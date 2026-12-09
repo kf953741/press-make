@@ -653,7 +653,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.stageAnnotatorCanvas.height = 0;
     annotator.unbindSession();
     syncStageFloatingHud();
-    if (wasOpen && shellState.activeTab === "game" && !stageState.theatreMode && !stageState.stageFullscreen) {
+    if (wasOpen && isLiveStageUnderlayVisible() && shellState.activeTab === "game" &&
+        !stageState.theatreMode && !stageState.stageFullscreen && !projectState.projectSwitching) {
       dom.stageFrame.focus({ preventScroll: true });
     }
   }
@@ -662,6 +663,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     return localState.annotatorGeneration === generation &&
       projectState.snapshot?.projectSessionId === projectSessionId &&
       !projectState.projectSwitching && !localState.stageTransitioning &&
+      isLiveStageUnderlayVisible() &&
       shellState.activeTab === "game" && stage.getCurrentPreview() !== null &&
       annotator.isSessionCurrent(projectSessionId, generation);
   }
@@ -1200,10 +1202,14 @@ export function createPreviewStage(context: PreviewStageContext) {
         }
         stage.setPreviewMuted(true);
       } else {
-        // Legacy preview without bridge mute channel: unmount safely so audio cannot leak in background;
-        // returning to Workspace remounts the exact same revision.
+        // Legacy frames cannot be muted via the bridge. Keep the exact preview
+        // descriptor so it can be mounted again without reopening the project.
         surfaceSuspendedAudio = null;
+        const muted = stage.isPreviewMuted();
         void stage.unmount(dom.stageFrame).catch(() => {});
+        if (!localState.pendingMount) {
+          void mountPreviewRevision({ preview: activePreview, projectSessionId: activePreview.projectSessionId, muted });
+        }
       }
     }
   }
@@ -3640,11 +3646,14 @@ export function createPreviewStage(context: PreviewStageContext) {
     const fixedProjectId = snap.project.projectId;
     const fixedSessionId = snap.projectSessionId;
     const isCurrent = () => !projectState.projectSwitching && projectState.snapshot?.projectSessionId === fixedSessionId;
+    const navGen = shell.getSurfaceNavGen?.();
+    const mountGen = stage.getMountGeneration();
     stageState.coverCaptureBusy = true;
     shell.updateStatusChrome();
     try {
       const pngDataUrl = await captureStageFreezeUrl();
-      if (!isCurrent()) return;
+      if (!isCurrent() || shell.getSurfaceNavGen?.() !== navGen || stage.getMountGeneration() !== mountGen ||
+          !hasUsableStageBox()) return;
       if (!pngDataUrl) {
         shell.showToast("未能截取到舞台画面，请确保游戏正在试玩页运行", 3200);
         return;
@@ -3654,6 +3663,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         projectSessionId: fixedSessionId,
         pngDataUrl,
       });
+      context.projects.invalidateHomeCover?.(snap.workspaceDir, fixedProjectId);
       await context.projects.refreshManagedProjects();
       if (dom.projectsHubModal.classList.contains("open")) context.projects.renderProjectsHubGrid();
       if (isCurrent()) {

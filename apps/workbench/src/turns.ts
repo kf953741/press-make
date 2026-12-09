@@ -1855,7 +1855,7 @@ export function createTurnController(context: TurnControllerContext) {
     });
 
     const maxLongEdge = 1400;
-    const finalDataUrl = await new Promise<string>((resolve) => {
+    const finalDataUrl = await new Promise<string>((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
         const w = img.naturalWidth || img.width;
@@ -1889,7 +1889,7 @@ export function createTurnController(context: TurnControllerContext) {
           resolve(rawDataUrl);
         }
       };
-      img.onerror = () => resolve(rawDataUrl);
+      img.onerror = () => reject(new Error("无法解码图片"));
       img.src = rawDataUrl;
     });
 
@@ -1919,6 +1919,11 @@ export function createTurnController(context: TurnControllerContext) {
       }
       return true;
     };
+    if (owner === "home" && files.some((file) =>
+      ALLOWED_ATTACHMENT_MIME_TYPES.has(file.type.toLowerCase() as UserPromptImageAttachment["mediaType"])) &&
+      getDraftAttachments(owner).length < MAX_COMPOSER_ATTACHMENTS) {
+      onHomeAttachmentsChanged?.();
+    }
     readingCountByOwner.set(owner, (readingCountByOwner.get(owner) ?? 0) + 1);
     let added = 0;
     try {
@@ -1937,6 +1942,10 @@ export function createTurnController(context: TurnControllerContext) {
           const att = await downscaleImageFileToAttachment(file);
           if (!isOwnerStillValid()) break;
           const latestList = getDraftAttachments(owner);
+          if (latestList.some((item) => item.dataUrl === att.dataUrl)) {
+            shell.showToast("这张参考图已添加");
+            continue;
+          }
           const res = appendComposerAttachment(latestList, att);
           if (!res.ok) {
             shell.showToast(res.reason);
@@ -1961,9 +1970,6 @@ export function createTurnController(context: TurnControllerContext) {
     if (added > 0 && isOwnerStillValid()) {
       if (owner === activeAttachmentOwner) {
         renderComposerAttachments();
-      }
-      if (owner === "home") {
-        onHomeAttachmentsChanged?.();
       }
       shell.showToast(`已添加 ${added} 张参考图`);
     }

@@ -613,8 +613,6 @@ function startWorkbench(): void {
         if (stageState.stageFullscreen) preview.setStageFullscreen(false);
         if (stageState.theatreMode) preview.setStageTheatreMode(false);
         projects.suspendWorkspaceStageMount();
-        preview.suspendForBackgroundSurface();
-        assets.setTabActive(false);
       }
       if (prev === "home" && next !== "home" && !opts?.preserveWelcomePrep) {
         projects.cancelWelcomePreparation("leave");
@@ -632,6 +630,11 @@ function startWorkbench(): void {
       const onHome = next === "home";
       const onCommunity = next === "community";
       const onWorkspace = next === "workspace";
+
+      if (prev === "workspace" && !onWorkspace) {
+        preview.suspendForBackgroundSurface();
+        assets.setTabActive(false);
+      }
 
       dom.welcomeOverlay.hidden = !onHome;
       dom.welcomeOverlay.inert = !onHome;
@@ -1395,6 +1398,9 @@ function startWorkbench(): void {
         refreshManagedProjects: (opts) => projects.refreshManagedProjects(opts),
       });
 
+      // Let the initial metadata-only list paint before asking Desktop for ledger stats.
+      requestAnimationFrame(() => requestAnimationFrame(projects.backfillStartupProjectMetadata));
+
       shellState.desktopInfo = info;
       if (info) {
         dom.appWindow.setAttribute("data-platform", info.platform);
@@ -1429,12 +1435,7 @@ function startWorkbench(): void {
         }
         projects.renderRail();
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
-        if (isStartupPilot) {
-          void stream.refreshChatHistory(existing).catch(() => {});
-        } else {
-          await stream.refreshChatHistory(existing);
-        }
-        if (!isStartupProjectCurrent()) return;
+        void stream.refreshChatHistory(existing).catch(() => {});
         tuning.syncDraftFromSnapshot();
         tuning.renderTuningPanel();
         assets.renderAssetsPanel();
@@ -1443,10 +1444,6 @@ function startWorkbench(): void {
         stream.renderStream();
         updateStatusChrome();
         void projects.refreshStorageUsage();
-        if (shellState.surface !== "workspace") {
-          // User already navigated away (e.g. to Community) during startup hydration; keep snapshot in background.
-          return;
-        }
         if (isBlankUninitializedProject(existing)) {
           if (existing.project.engineId === "godot-4") {
             await settings.refreshGodotStatus();
@@ -1585,6 +1582,7 @@ function startWorkbench(): void {
       communityGallery.dispose();
       versionHistory.dispose();
       liveGrowth.dispose();
+      projects.disposeWelcomeOriginal();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
@@ -1596,7 +1594,8 @@ function startWorkbench(): void {
             candidate &&
             candidate.isConnected &&
             !candidate.closest(".modal-backdrop") &&
-            !candidate.closest("[hidden], [inert]") &&
+            !candidate.closest("[hidden], [inert], .hidden") &&
+            candidate.getClientRects().length > 0 &&
             !(candidate as HTMLButtonElement).disabled,
           );
         const modalLayers: ReadonlyArray<readonly [HTMLElement | null, () => void, () => HTMLElement | null]> = [
