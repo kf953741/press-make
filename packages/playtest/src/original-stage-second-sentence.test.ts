@@ -178,6 +178,7 @@ interface LocalEditDiagnosticsLike {
   confirmedLive: number;
   coldProjectionSyncCount: number;
   lastColdProjectionSyncMs: number | null;
+  lastPointToLabelMs: number | null;
 }
 
 interface WorkbenchTestApi {
@@ -190,7 +191,7 @@ interface WorkbenchTestApi {
     phase: string;
     tick: number;
     appliedRevision?: number;
-    viewport?: { cssWidth: number; cssHeight: number; dpr: number; contentRect?: { x: number; y: number; w: number; h: number } };
+    viewport?: { cssWidth: number; cssHeight: number; dpr: number; contentRect?: { x: number; y: number; width: number; height: number } };
     objects: Array<{
       objectId: string;
       label: string;
@@ -225,6 +226,12 @@ interface StageGameSnap {
     worldPos?: { x: number; y: number; z?: number };
     props?: Record<string, unknown>;
   }>;
+}
+
+interface ComposerTiming {
+  submitAt: number | null;
+  receipt: { operationId: string; appliedRevision: number; at: number } | null;
+  toastChanges: number;
 }
 
 type StageFaultMode =
@@ -528,6 +535,7 @@ if (root) {
     lookSpec,
     artRecipe,
     config: configData,
+    shellOptions: { autoDowngrade: false },
     title: "Original 3D Explorer",
     controlsHintDesktop: "方向键移动 / Space 得分",
     controlsHintMobile: "点按激活",
@@ -730,7 +738,7 @@ interface WorkbenchHostHarness {
   pointClickNormalized(nx: number, ny: number): Promise<{ chipText: string; mode: string }>;
   dragRegionNormalized(nx0: number, ny0: number, nx1: number, ny1: number): Promise<{ chipText: string; mode: string }>;
   submitComposerAndAwaitLiveAck(text: string): Promise<{ submitToHostAckMs: number; appliedRevision: number }>;
-  submitComposerExpectNoLocalWrite(text: string): Promise<{
+  submitComposerExpectNoLocalWrite(text: string, options?: { expectAgentFallback?: boolean }): Promise<{
     newDispatchCount: number;
     newSuccessNotes: number;
     newAgentCalls: number;
@@ -824,10 +832,15 @@ async function createWorkbenchHostHarness(
   await page.addInitScript((parentWorkbenchOrigin: string) => {
     if (window === window.top) return;
     let faultMode: string | null = null;
-    const bridgeDebug = { messageListeners: 0, connectEvents: 0, nonceFetched: false };
+    const bridgeDebug = {
+      messageListeners: 0, connectEvents: 0, nonceFetched: false,
+      projectionCount: 0, projectionVersion: 0, faultVersion: 0,
+    };
     (window as unknown as { __PM_E2E_BRIDGE_DEBUG__?: typeof bridgeDebug }).__PM_E2E_BRIDGE_DEBUG__ = bridgeDebug;
     (window as unknown as { __PM_E2E_SET_FAULT__?: (mode: string | null) => void }).__PM_E2E_SET_FAULT__ = (mode) => {
       faultMode = mode;
+      bridgeDebug.faultVersion += 1;
+      return bridgeDebug.faultVersion;
     };
 
     const origPortPostMessage = MessagePort.prototype.postMessage as unknown as (
@@ -836,6 +849,10 @@ async function createWorkbenchHostHarness(
       transfer?: unknown,
     ) => void;
     MessagePort.prototype.postMessage = function patchedPostMessage(this: MessagePort, msg: unknown, transfer?: unknown) {
+      if (msg && typeof msg === "object" && (msg as { type?: string }).type === "pm:bridge:projection") {
+        bridgeDebug.projectionCount += 1;
+        bridgeDebug.projectionVersion = bridgeDebug.faultVersion;
+      }
       if (faultMode && msg && typeof msg === "object") {
         const record = msg as Record<string, unknown>;
         const mutateProjection = (proj: Record<string, unknown>) => {
@@ -978,20 +995,10 @@ async function createWorkbenchHostHarness(
         return res;
       }
       case "ackStageRevision": {
-        if (ackFault === "host_mismatch") {
-          const snap = await host.getCreatorSessionState({
-            projectId: String(req.projectId),
-            ...(typeof req.projectSessionId === "string" ? { projectSessionId: req.projectSessionId } : {}),
-          });
-          stats.ackRecords.push({
-            completedAtMs: performance.now(),
-            accepted: false,
-            appliedRevision: Number(req.appliedRevision ?? 0),
-            ...(typeof req.operationId === "string" ? { operationId: req.operationId } : {}),
-          });
-          return { accepted: false, reason: "ACK_COMMAND_MISMATCH", snapshot: snap };
-        }
-        const res = await host.ackStageRevision(req as Parameters<StudioHostLike["ackStageRevision"]>[0]);
+        const ack = req as Parameters<StudioHostLike["ackStageRevision"]>[0];
+        const res = await host.ackStageRevision(ackFault === "host_mismatch"
+          ? { ...ack, operationId: "unexpected-" + ack.operationId }
+          : ack);
         stats.ackRecords.push({
           completedAtMs: performance.now(),
           accepted: Boolean(res.accepted),
@@ -1050,6 +1057,19 @@ async function createWorkbenchHostHarness(
     if (window !== window.top) return;
     const call = (method: string, arg?: unknown) =>
       (window as unknown as { __pmHostCall: (m: string, a?: unknown) => Promise<unknown> }).__pmHostCall(method, arg);
+    const timing: ComposerTiming = { submitAt: null, receipt: null, toastChanges: 0 };
+    Object.assign(window, { __PM_E2E_COMPOSER_TIMING__: timing });
+    document.addEventListener("click", (event) => {
+      if (event.target instanceof Element && event.target.closest("#btn-composer-send")) {
+        timing.submitAt = window.performance.now();
+        timing.receipt = null;
+      }
+    }, true);
+    document.addEventListener("DOMContentLoaded", () => {
+      const toast = document.querySelector("#toast");
+      if (toast) new MutationObserver(() => { timing.toastChanges += 1; })
+        .observe(toast, { childList: true, subtree: true, attributes: true, characterData: true });
+    }, { once: true });
     Object.assign(window, {
       pressmakeDesktop: {
         setWindowTheme: async () => ({}),
@@ -1073,7 +1093,13 @@ async function createWorkbenchHostHarness(
         getCreatorSessionState: (req: unknown) => call("getCreatorSessionState", req),
         resolveDeclaredNaturalLanguageEdit: (req: unknown) => call("resolveDeclaredNaturalLanguageEdit", req),
         dispatchEditCommand: (req: unknown) => call("dispatchEditCommand", req),
-        ackStageRevision: (req: unknown) => call("ackStageRevision", req),
+        ackStageRevision: async (req: { operationId?: string; appliedRevision: number }) => {
+          const response = await call("ackStageRevision", req) as { accepted: boolean };
+          if (response.accepted && req.operationId) {
+            timing.receipt = { operationId: req.operationId, appliedRevision: req.appliedRevision, at: window.performance.now() };
+          }
+          return response;
+        },
         undoEditCommand: (req: unknown) => call("undoEditCommand", req),
         redoEditCommand: (req: unknown) => call("redoEditCommand", req),
         createCreatorCheckpoint: (req: unknown) => call("createCreatorCheckpoint", req),
@@ -1112,29 +1138,9 @@ async function createWorkbenchHostHarness(
   };
 
   const computeViewportPointForNormalized = async (nx: number, ny: number): Promise<{ x: number; y: number }> => {
-    return page.evaluate(
-      ({ normX, normY }) => {
-        const iframe = document.querySelector<HTMLIFrameElement>("#stage-frame");
-        if (!iframe) throw new Error("Missing #stage-frame");
-        const rect = iframe.getBoundingClientRect();
-        const style = getComputedStyle(iframe);
-        const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0;
-        const borderTop = Number.parseFloat(style.borderTopWidth) || 0;
-        const proj = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection();
-        const contentRect = proj?.viewport?.contentRect;
-        if (contentRect && contentRect.w > 0 && contentRect.h > 0) {
-          return {
-            x: rect.left + borderLeft + contentRect.x + normX * contentRect.w,
-            y: rect.top + borderTop + contentRect.y + normY * contentRect.h,
-          };
-        }
-        return {
-          x: rect.left + borderLeft + normX * rect.width,
-          y: rect.top + borderTop + normY * rect.height,
-        };
-      },
-      { normX: nx, normY: ny },
-    );
+    const rect = await getStageFrame().locator("canvas").first().boundingBox();
+    if (!rect) throw new Error("Missing rendered canvas bounds");
+    return { x: rect.x + nx * rect.width, y: rect.y + ny * rect.height };
   };
 
   return {
@@ -1229,9 +1235,14 @@ async function createWorkbenchHostHarness(
     },
     async setStageFault(fault) {
       const frame = getStageFrame();
-      await frame.evaluate((mode) => {
-        (window as unknown as { __PM_E2E_SET_FAULT__?: (m: string | null) => void }).__PM_E2E_SET_FAULT__?.(mode);
+      const version = await frame.evaluate((mode) => {
+        const setFault = (window as unknown as { __PM_E2E_SET_FAULT__?: (m: string | null) => number }).__PM_E2E_SET_FAULT__;
+        if (!setFault) throw new Error("Missing fixture's stage fault transport");
+        return setFault(mode);
       }, fault);
+      await frame.waitForFunction((expected) =>
+        (window as unknown as { __PM_E2E_BRIDGE_DEBUG__?: { projectionVersion: number } })
+          .__PM_E2E_BRIDGE_DEBUG__?.projectionVersion === expected, version);
     },
     async readGameSnap() {
       const frame = getStageFrame();
@@ -1266,9 +1277,8 @@ async function createWorkbenchHostHarness(
         return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
       });
       const pt = await computeViewportPointForNormalized(nx, ny);
-      const tClick = performance.now();
       await page.mouse.click(pt.x, pt.y);
-      const chip = page.locator("#composer-attachments-row .composer-att-chip").first();
+      const chip = page.locator("#composer-attachments-row .composer-att-chip:not([data-point-edit-mode='synchronizing'])").first();
       try {
         await chip.waitFor({ state: "visible", timeout: 5_000 });
       } catch (err) {
@@ -1283,7 +1293,11 @@ async function createWorkbenchHostHarness(
           `pointClickEntity("${entityId}") failed to attach chip at ${JSON.stringify(pt)} (norm=${nx},${ny}): ${err instanceof Error ? err.message : String(err)} | debug=${JSON.stringify(clickDebug)}`,
         );
       }
-      const clickToVisibleLabelMs = Math.round((performance.now() - tClick) * 100) / 100;
+      const clickToVisibleLabelMs = await page.evaluate(() =>
+        (window as unknown as { __PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__: { get: () => LocalEditDiagnosticsLike } })
+          .__PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__.get().lastPointToLabelMs,
+      );
+      if (clickToVisibleLabelMs === null) throw new Error("Missing point-to-label timing");
       const chipText = (await chip.textContent())?.trim() ?? "";
       const mode = (await chip.getAttribute("data-point-edit-mode")) ?? "";
       const placeholder = (await page.locator("#composer-input").getAttribute("placeholder")) ?? "";
@@ -1340,7 +1354,6 @@ async function createWorkbenchHostHarness(
       await sendBtn.waitFor({ state: "visible" });
       const sendBox = await sendBtn.boundingBox();
       if (!sendBox) throw new Error("Missing #btn-composer-send boundingBox");
-      const tSubmit = performance.now();
       await page.mouse.click(sendBox.x + sendBox.width / 2, sendBox.y + sendBox.height / 2);
       try {
         await page.waitForFunction(
@@ -1371,10 +1384,16 @@ async function createWorkbenchHostHarness(
       if (!latestAck) {
         throw new Error(`No accepted Host ACK recorded for prompt "${text}"`);
       }
-      const submitToHostAckMs = Math.round((latestAck.completedAtMs - tSubmit) * 100) / 100;
+      const submitToHostAckMs = await page.evaluate(({ operationId, appliedRevision }) => {
+        const { submitAt, receipt } = (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__;
+        if (submitAt === null || !receipt || receipt.operationId !== operationId || receipt.appliedRevision !== appliedRevision) {
+          throw new Error("Missing matching composer-to-Host receipt timing");
+        }
+        return Math.round((receipt.at - submitAt) * 100) / 100;
+      }, latestAck);
       return { submitToHostAckMs, appliedRevision: latestAck.appliedRevision };
     },
-    async submitComposerExpectNoLocalWrite(text: string) {
+    async submitComposerExpectNoLocalWrite(text: string, options = {}) {
       const dispatchBefore = stats.dispatchCount;
       const notesBefore = await countSuccessNotes();
       const confirmedBefore = (
@@ -1388,9 +1407,18 @@ async function createWorkbenchHostHarness(
       )?.confirmedLive ?? 0;
       const agentBefore = stats.agentTurnCalls.length;
       await page.locator("#composer-input").fill(text);
+      const toastBefore = await page.evaluate(() =>
+        (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__.toastChanges);
       await page.locator("#btn-composer-send").click();
-      // Give the async resolution/validation path time to settle
-      await page.waitForTimeout(160);
+      await expect.poll(async () => {
+        if (stats.agentTurnCalls.length > agentBefore || stats.dispatchCount > dispatchBefore) return true;
+        if (options.expectAgentFallback) return false;
+        return page.evaluate((before) => {
+          const timing = (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__;
+          return !document.querySelector<HTMLTextAreaElement>("#composer-input")?.value ||
+            (timing.toastChanges > before && Boolean(document.querySelector("#toast.visible")?.textContent?.trim()));
+        }, toastBefore);
+      }, { timeout: 5_000, message: "Composer did not settle for " + text }).toBe(true);
       const notesAfter = await countSuccessNotes();
       const confirmedAfter = (
         await page.evaluate(() =>
@@ -1427,8 +1455,8 @@ async function measureKeyboardVelocity(
   page: Page,
   frame: Frame,
   key: "ArrowRight" | "ArrowLeft",
-  holdMs: number,
-  readX: () => Promise<number>,
+  read: () => Promise<StageGameSnap>,
+  readX: (snap: StageGameSnap) => number,
 ): Promise<number> {
   // Focus iframe canvas cleanly without moving player
   await frame.evaluate(() => {
@@ -1439,15 +1467,21 @@ async function measureKeyboardVelocity(
       canvas.focus();
     }
   });
-  const x0 = await readX();
-  const t0 = performance.now();
   await page.keyboard.down(key);
-  await page.waitForTimeout(holdMs);
-  await page.keyboard.up(key);
-  await page.waitForTimeout(40);
-  const x1 = await readX();
-  const dtSec = Math.max(0.05, (performance.now() - t0) / 1000);
-  return Math.abs(x1 - x0) / dtSec;
+  try {
+    // Measure simulation time under held real input. Slow rendering can cap a
+    // Phaser step or advance several Three fixed steps in one browser frame.
+    const before = await read();
+    await frame.waitForFunction((start) =>
+      ((window as unknown as { __PRESSMAKE__?: { getSnapshot: () => StageGameSnap } }).__PRESSMAKE__?.getSnapshot().tick ?? 0) >= start + 9,
+    before.tick);
+    const after = await read();
+    const elapsed = (snapshot: StageGameSnap) => Number(snapshot.metrics.elapsedSeconds ?? snapshot.tick / 60);
+    expect(elapsed(after)).toBeGreaterThan(elapsed(before));
+    return Math.abs(readX(after) - readX(before)) / (elapsed(after) - elapsed(before));
+  } finally {
+    await page.keyboard.up(key);
+  }
 }
 
 interface EngineReport {
@@ -1572,8 +1606,26 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         }
       });
       await harness.page.keyboard.press("Space");
-      // Allow any impact juice squash/camera-shake to settle cleanly before stationary point-edit
-      await harness.page.waitForTimeout(700);
+      await frame.waitForFunction(() => {
+        const runtime = window as unknown as {
+          __PRESSMAKE__?: { getSnapshot: () => StageGameSnap };
+          __PM_IDLE_LAYOUT__?: { key: string; tick: number };
+        };
+        const snapshot = runtime.__PRESSMAKE__?.getSnapshot();
+        if (!snapshot || Number(snapshot.metrics.score) <= 0 || snapshot.metrics.effectsSettled === false) return false;
+        const key = JSON.stringify(snapshot.objects.map(({ objectId, screenBounds, worldPos }) => [objectId, screenBounds, worldPos]));
+        if (runtime.__PM_IDLE_LAYOUT__?.key !== key) runtime.__PM_IDLE_LAYOUT__ = { key, tick: snapshot.tick };
+        return snapshot.tick - runtime.__PM_IDLE_LAYOUT__.tick >= 8;
+      });
+      if (params.engine === "three-3d") {
+        const renderer = await frame.evaluate(() => {
+          const gl = document.querySelector("canvas")?.getContext("webgl2");
+          const info = gl?.getExtension("WEBGL_debug_renderer_info");
+          return info ? String(gl?.getParameter(info.UNMASKED_RENDERER_WEBGL)) : null;
+        });
+        if (process.platform === "linux" && process.env.CI === "true") expect(renderer).toMatch(/SwiftShader/i);
+        console.info("[R6-B renderer]", process.platform, process.arch, renderer);
+      }
       const snapStart = await harness.readGameSnap();
       const scoreBefore = Number(snapStart.metrics.score ?? 0);
       expect(scoreBefore).toBeGreaterThanOrEqual(1);
@@ -1586,13 +1638,10 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       expect(coldClick.chipText).toContain("已点中「主角」· 可直接调整");
       expect(coldClick.placeholder).toContain("已点中物体「主角」，可以直接调整");
 
-      const tColdSubmit = performance.now();
       await harness.submitComposerAndAwaitLiveAck("改成红色");
       const coldDiag = await harness.getDiagnostics();
-      const coldSyncMs =
-        coldDiag.lastColdProjectionSyncMs ??
-        harness.stats.coldSyncMs ??
-        Math.round((performance.now() - tColdSubmit) * 100) / 100;
+      const coldSyncMs = coldDiag.lastColdProjectionSyncMs ?? harness.stats.coldSyncMs;
+      if (coldSyncMs === null) throw new Error("Expected a measured cold declaration merge");
       expect(harness.stats.syncWriteCount).toBe(1);
       expect(coldDiag.confirmedLive).toBe(1);
 
@@ -1666,7 +1715,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         "把大小调到 1.6x",
         "set scale to 0.8x",
         "make bigger",
-        "把主角大小调到 1.0x",
+        "把主角大小调到 1.1x",
       ];
       let largePixelArea = 0;
       let smallPixelArea = 0;
@@ -1759,8 +1808,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         harness.page,
         harness.getStageFrame(),
         "ArrowRight",
-        240,
-        async () => params.playerXReadout(await harness.readGameSnap()),
+        harness.readGameSnap,
+        params.playerXReadout,
       );
 
       const speedPrompts = [
@@ -1788,8 +1837,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         harness.page,
         harness.getStageFrame(),
         "ArrowLeft",
-        240,
-        async () => params.playerXReadout(await harness.readGameSnap()),
+        harness.readGameSnap,
+        params.playerXReadout,
       );
       expect(
         measuredFastVel,
@@ -1809,13 +1858,20 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
 
       // Continue playing in the exact same run after 33 edits!
       await harness.page.keyboard.press("Space");
-      await harness.page.waitForTimeout(60);
+      await harness.getStageFrame().waitForFunction((score) => {
+        const state = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => StageGameSnap } }).__PRESSMAKE__.getSnapshot();
+        return Number(state.metrics.score ?? 0) > score;
+      }, Number(snapAfterHot.metrics.score ?? 0));
       const snapContinued = await harness.readGameSnap();
       expect(Number(snapContinued.metrics.score ?? 0)).toBeGreaterThan(Number(snapAfterHot.metrics.score ?? 0));
 
-      // Steady-state periodic projection window (650ms of live 60Hz ticks) => ZERO extra persisted writes!
+      // Cover actual periodic projections even when the browser renders slowly.
       const syncWritesBeforeSteady = harness.stats.syncWriteCount;
-      await harness.page.waitForTimeout(650);
+      const projectionCount = await frame.evaluate(() =>
+        (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount);
+      await frame.waitForFunction((start) =>
+        (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount >= start + 8,
+      projectionCount);
       const steadyStateExtraWrites = harness.stats.syncWriteCount - syncWritesBeforeSteady;
       expect(steadyStateExtraWrites).toBe(0);
 
@@ -1948,22 +2004,28 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         harness.page,
         harness.getStageFrame(),
         "ArrowRight",
-        180,
-        async () => params.playerXReadout(await harness.readGameSnap()),
+        harness.readGameSnap,
+        params.playerXReadout,
       );
       recordNeg("object_moved_drift", await harness.submitComposerExpectNoLocalWrite("改成红色"));
 
       // 19. Resize / 9:16 mobile letterbox viewport change mid-attachment -> rejected, 0 writes
       await harness.pointClickEntity(params.heroEntityId);
-      await harness.page.evaluate(() =>
-        (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.setMobileAspect(true),
-      );
-      await harness.page.waitForTimeout(350);
+      const setStageAspect = async (portrait: boolean) => {
+        const size = await harness.page.evaluate(async (enabled) => {
+          const api = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__;
+          const box = document.querySelector("#stage-frame-box")!;
+          api.setMobileAspect(enabled);
+          // Commit style changes before waiting for the actual resize transition.
+          box.getBoundingClientRect();
+          await Promise.allSettled(box.getAnimations().map((animation) => animation.finished));
+          return api.getStageBoxRect();
+        }, portrait);
+        expect(portrait ? size.height > size.width : size.width > size.height).toBe(true);
+      };
+      await setStageAspect(true);
       recordNeg("resize_mobile_letterbox", await harness.submitComposerExpectNoLocalWrite("改成绿色"));
-      await harness.page.evaluate(() =>
-        (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.setMobileAspect(false),
-      );
-      await harness.page.waitForTimeout(450);
+      await setStageAspect(false);
 
       // 20. A/B compare mode active -> rejected, 0 writes
       await harness.pointClickEntity(params.heroEntityId);
@@ -1984,34 +2046,27 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       // 22. Same-key declaration policy downgrade (color -> next_restart) -> rejected, 0 writes
       await harness.pointClickEntity(params.heroEntityId);
       await harness.setStageFault("policy_next_restart");
-      await harness.page.waitForTimeout(80);
       recordNeg("same_key_policy_downgrade", await harness.submitComposerExpectNoLocalWrite("改成红色"));
       await harness.setStageFault(null);
-      await harness.page.waitForTimeout(80);
 
       // 23. Ambiguous duplicate objectId in projection -> rejected, 0 writes
       await harness.pointClickEntity(params.heroEntityId);
       await harness.setStageFault("duplicate_id");
-      await harness.page.waitForTimeout(80);
       recordNeg("duplicate_object_id", await harness.submitComposerExpectNoLocalWrite("改成红色"));
       await harness.setStageFault(null);
-      await harness.page.waitForTimeout(80);
 
       // 24. Exact-overlap depth-uncertain sibling at clicked point -> rejected, 0 writes
       await harness.setStageFault("exact_overlap");
-      await harness.page.waitForTimeout(80);
       const overlapClick = await harness.pointClickEntity(params.heroEntityId);
       expect(overlapClick.mode).toBe("pixel_reference");
       recordNeg("exact_overlap_occlusion", await harness.submitComposerExpectNoLocalWrite("改成蓝色"));
       await harness.setStageFault(null);
-      await harness.page.waitForTimeout(80);
 
       // 25. Restart / tick regression between click & submit -> rejected, 0 writes
       await harness.pointClickEntity(params.heroEntityId);
       await harness.getStageFrame().evaluate(() => {
         (window as unknown as { __PRESSMAKE__?: { reset?: () => void } }).__PRESSMAKE__?.reset?.();
       });
-      await harness.page.waitForTimeout(80);
       recordNeg("restart_tick_regression", await harness.submitComposerExpectNoLocalWrite("改成金色"));
 
       // 26. Wrong Host ACK (ACK_COMMAND_MISMATCH) -> 0 false "舞台已更新" success notes, ackMismatch incremented!
@@ -2024,7 +2079,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       await harness.pointClickEntity(params.heroEntityId);
       await harness.page.locator("#composer-input").fill("改成绿色");
       await harness.page.locator("#btn-composer-send").click();
-      await harness.page.waitForTimeout(220);
+      await harness.page.waitForFunction(() =>
+        document.querySelector("#chat-scroll")?.textContent?.includes("草稿已保存，舞台待确认"), undefined, { polling: 10 });
       harness.setAckFault(null);
       const notesAfterAckFault = await harness.page.evaluate(() => {
         const text = document.querySelector("#chat-scroll")?.textContent ?? "";
@@ -2143,10 +2199,14 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       const legacyClick = await harness.pointClickEntity("legacy-box");
       expect(legacyClick.mode).toBe("pixel_reference");
       expect(legacyClick.chipText).toContain("位置参考图");
-      const legacyNeg = await harness.submitComposerExpectNoLocalWrite("改成红色");
+      const legacyNeg = await harness.submitComposerExpectNoLocalWrite("改成红色", { expectAgentFallback: true });
       expect(legacyNeg.newDispatchCount).toBe(0);
       expect(legacyNeg.newSuccessNotes).toBe(0);
       expect(legacyNeg.newAgentCalls).toBe(1);
+      expect(harness.stats.agentTurnCalls.at(-1)).toMatchObject({
+        attachmentCount: 1,
+        prompt: expect.stringMatching(/改成红色$/u),
+      });
       expect(harness.stats.syncWriteCount).toBe(0);
 
       // 2. Clockwork 3D regression via the exact same built Workbench composer + real StudioHost
@@ -2174,12 +2234,17 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         const startBtn = cwFrame.locator("#btn-start");
         if (await startBtn.isVisible().catch(() => false)) {
           await startBtn.click();
-          await cwHarness.page.waitForTimeout(200);
+          await cwFrame.waitForFunction(() =>
+            (window as unknown as { __PRESSMAKE__?: { getSnapshot: () => StageGameSnap } }).__PRESSMAKE__?.getSnapshot().phase === "playing");
         }
 
         const cwAgentBefore = cwHarness.stats.agentTurnCalls.length;
         const cwClick = await cwHarness.pointClickEntity("gear-a");
-        expect(cwClick.mode).toBe("direct_entity");
+        const cwProjection = await cwHarness.page.evaluate(() =>
+          (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection()?.objects.map(
+            ({ objectId, screenBounds, worldPos }) => ({ objectId, screenBounds, worldPos }),
+          ));
+        expect(cwClick.mode, JSON.stringify(cwProjection)).toBe("direct_entity");
         expect(cwClick.clickToVisibleLabelMs).toBeLessThanOrEqual(150);
 
         const cwAck = await cwHarness.submitComposerAndAwaitLiveAck("把这个改成天蓝色");

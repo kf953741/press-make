@@ -47,33 +47,21 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Touch targets ≥44×44 px, ≥8 px apart in bottom thumb zones, carrying `data-pm-action`; hide desktop key hints on touch.
 
 ## 8. Stage direct-edit bridge & 0-token real-time refinement
-- `createStageDirectEditBridge` (`@pressmake/game-sdk`): project primary pickable actors/props (`objectId`, `aliases`, `zIndex`, real camera-transformed `screenBounds`, `tuningKeys`, `assetSlotId`, `editableProps` with `applyPolicy: "live"`) and a single `main-camera` (`zoom`) so color/scale/speed/camera edits apply live at 0 tokens with honest ACK and persist across reloads (`bridge.hydrateInitialDocument()` after `create()`). Never hardcode `screenBounds` or return `ok: true` without mutating the live Phaser object.
+- Follow the Phaser blank template. Publish a stable, unique actor ID, aliases, depth and bounds normalized to the rendered canvas. Compute bounds from the last Phaser camera render using its matrix and object bounds, clipping to the camera viewport. Declare only fields with real setters. Keep visual scale separate from gameplay dimensions. Expose a single main-camera zoom and movement tuning only when the game uses those values.
 
 ```ts
-// Compute normalized [0..1] game-content bounds via cameras.main.matrix + getBounds(); wire real setters for ACK:
-const stageBridge = createStageDirectEditBridge({
-  getObjects: () => [
-    {
-      sceneId: "main", objectId: "hero-actor", label: "主角", kind: "player", aliases: ["hero", "player", "主角"],
-      zIndex: 10, pickable: true, screenBounds: projectBounds(scene, hero),
-      editableProps: [
-        { key: "color", label: "颜色", group: "material", type: "color", defaultValue: "#38bdf8", applyPolicy: "live" },
-        { key: "scale", label: "缩放", group: "transform", type: "number", min: 0.5, max: 2.5, step: 0.1, unit: "x", defaultValue: 1, applyPolicy: "live" },
-        { key: "moveSpeed", label: "移动速度", group: "prop", type: "number", min: 80, max: 520, step: 20, unit: "px/s", defaultValue: 240, applyPolicy: "live" },
-      ],
-      props: { color: heroColor, scale: heroScale, moveSpeed },
-    },
-    {
-      sceneId: "main", objectId: "main-camera", label: "主镜头", kind: "camera", aliases: ["camera", "镜头"],
-      pickable: false, editableProps: [{ key: "zoom", label: "镜头缩放", group: "camera", type: "number", min: 0.5, max: 2, step: 0.1, defaultValue: 1, applyPolicy: "live" }],
-      props: { zoom: scene.cameras.main.zoom },
-    },
-  ],
-  onLiveObjectPatch: (id, patch, meta) => applySafePhaserPatch(id, patch, meta.applyPolicy), // mutate real fill/tint, visual scale, moveSpeed, camera.setZoom before returning { ok: true, props, applyPolicy }
-  getStateSummary: () => ({ sceneId: "main", seed, phase, tick, score }),
-  isReady: () => ready,
+const bridge = createStageDirectEditBridge({
+  getObjects: () => [{
+    sceneId: "main", objectId: "hero-actor", label: "Hero", kind: "player",
+    zIndex: hero.depth, screenBounds: renderedHeroBounds,
+    editableProps: [{ key: "color", group: "material", type: "color", applyPolicy: "live" }],
+    props: { color: readHeroFill() },
+  }],
+  onLiveObjectPatch: applyDeclaredPhaserPatch,
 });
 ```
+
+- Apply fill/tint and visual scale to the live Phaser object before returning its current values. Return a failure for unsupported fields and targets. Call `bridge.hydrateInitialDocument()` after the scene objects exist so saved edits restore on mount.
 
 - Record fixed deterministic replay checkpoints/bookmarks (`initial`, `core_action`, `success`) so layout, palette, and feel tuning verify reproducibly while code edits stay inside small behavior modules. Keep picking depth-sorted.
 

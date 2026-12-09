@@ -857,6 +857,14 @@ describe("Phase 1 contract models: 30 edit commands over 3 document schemas, jou
     const failClosedInputs: ReadonlyArray<{ text: string; doc?: EditableDocumentView; selectedEntityId?: string }> = [
       { text: "把主角改成红色顺便放大一点", selectedEntityId: "hero-actor" },
       { text: "make the hero red bigger", selectedEntityId: "hero-actor" },
+      { text: "make the hero red set", selectedEntityId: "hero-actor" },
+      { text: "pull the camera back move the camera back" },
+      { text: "set camera zoom to 1.1 move the camera back" },
+      { text: "set camera zoom to 1.3 m" },
+      { text: "make the player faster make the player faster" },
+      { text: "turn music off turn music" },
+      { text: "把难度调高难度调高一点" },
+      { text: "让主角跑快一点", doc: { ...threeOriginalDoc, values: { ...threeOriginalDoc.values, moveSpeed: 14 } } },
       { text: "除了主角都改成蓝色", selectedEntityId: "hero-actor" },
       { text: "不要把主角改成红色", selectedEntityId: "hero-actor" },
       { text: "让主镜头跟随主角" },
@@ -864,6 +872,16 @@ describe("Phase 1 contract models: 30 edit commands over 3 document schemas, jou
       { text: "把主角大小调到 99", selectedEntityId: "hero-actor" },
       { text: "把主角速度调快 20%" },
       { text: "把主镜头拉远一点并把主角改成红色", selectedEntityId: "hero-actor" },
+      {
+        text: "让主角跑快一点",
+        doc: {
+          ...phaserOriginalDoc,
+          specs: [
+            ...phaserOriginalDoc.specs,
+            { key: "dashSpeed", label: "冲刺速度", type: "number", min: 80, max: 520, step: 10, defaultValue: 280, category: "feel" },
+          ],
+        },
+      },
       {
         text: "让主角跑快一点",
         doc: {

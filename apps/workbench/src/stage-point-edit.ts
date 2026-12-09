@@ -7,6 +7,7 @@ import {
   type StableObjectRef,
 } from "@pressmake/protocol";
 import type { PointEditFrameIdentity } from "./bridge-client.js";
+import { canonicalizeEditablePropSpec } from "./session/creator-session-client.js";
 import {
   computeScaledDimensions,
   resolveImageDimensions,
@@ -151,6 +152,8 @@ export interface PointEditCropCanvasLike {
 
 export interface StagePointEditAttachmentResult {
   readonly sample: StagePointEditSample;
+  readonly captureStartedAtMs?: number;
+  readonly selectionEndedAtMs?: number;
   readonly croppedPngDataUrl: string;
   readonly stableObjectRef?: StableObjectRef;
   readonly verifiedEntityBinding?: VerifiedPointEditEntityBinding;
@@ -579,6 +582,8 @@ export function isCrossVerifiedPointEditHit(
   if (frozen.kind !== hit.kind || frozen.label !== hit.label) return false;
   if (frozen.assetSlotId !== hit.assetSlotId) return false;
   if (hit.visible === false || frozen.visible === false) return false;
+  if (JSON.stringify(canonicalStableProjectedObject(hit, expectedSceneId)) !==
+      JSON.stringify(canonicalStableProjectedObject(frozen, expectedSceneId))) return false;
   const bounds = frozen.screenBounds;
   const hitBounds = hit.screenBounds;
   // The bridge's touch padding can pick a nearby object in otherwise empty space.
@@ -587,28 +592,13 @@ export function isCrossVerifiedPointEditHit(
     point.x >= bounds.x && point.x <= bounds.x + bounds.w && point.y >= bounds.y && point.y <= bounds.y + bounds.h);
 }
 
-function canonicalStableEditableProp(spec: EditablePropSpec, entityKind: string) {
-  return {
-    key: spec.key,
-    label: spec.label ?? null,
-    group: spec.group ?? (entityKind === "camera" ? "camera" : "prop"),
-    type: spec.type,
-    min: typeof spec.min === "number" && Number.isFinite(spec.min) ? spec.min : null,
-    max: typeof spec.max === "number" && Number.isFinite(spec.max) ? spec.max : null,
-    step: typeof spec.step === "number" && Number.isFinite(spec.step) ? spec.step : null,
-    unit: spec.unit ?? null,
-    options: spec.options ? [...spec.options] : null,
-    defaultValue: spec.defaultValue ?? null,
-    applyPolicy: spec.applyPolicy ?? "live",
-    aliases: spec.aliases ? [...new Set(spec.aliases.map((a) => a.trim()).filter(Boolean))].sort() : null,
-  };
-}
-
 function canonicalStableProjectedObject(obj: ProjectedStageObject, fallbackSceneId: string) {
-  const declaredKeys = new Set((obj.editableProps ?? []).map((p) => p.key));
+  const visibleKeys = new Set(obj.kind === "camera" ? Object.keys(obj.props ?? {}) :
+    (obj.editableProps ?? []).filter((spec) => spec.group === "transform" || spec.group === "material" ||
+      spec.key === "scale" || POINT_EDIT_MATERIAL_KEY_RE.test(spec.key)).map((spec) => spec.key));
   const declaredProps: Record<string, string | number | boolean | null> = {};
-  if (obj.props && declaredKeys.size > 0) {
-    for (const key of [...declaredKeys].sort()) {
+  if (obj.props && visibleKeys.size > 0) {
+    for (const key of [...visibleKeys].sort()) {
       if (Object.hasOwn(obj.props, key)) {
         declaredProps[key] = obj.props[key]!;
       }
@@ -631,23 +621,10 @@ function canonicalStableProjectedObject(obj: ProjectedStageObject, fallbackScene
     tuningKeys: [...new Set((obj.tuningKeys ?? []).map((k) => k.trim()).filter(Boolean))].sort(),
     aliases: [...new Set((obj.aliases ?? []).map((a) => a.trim()).filter(Boolean))].sort(),
     editableProps: [...(obj.editableProps ?? [])]
-      .map((spec) => canonicalStableEditableProp(spec, obj.kind))
+      .map((spec) => canonicalizeEditablePropSpec(spec, obj.kind))
       .sort((a, b) => a.key.localeCompare(b.key)),
     declaredProps,
   };
-}
-
-function sameScreenBoundsApprox(
-  a: StagePointEditNormalizedRect | undefined,
-  b: StagePointEditNormalizedRect | undefined,
-): boolean {
-  if (!a || !b) return false;
-  return (
-    Math.abs(a.x - b.x) <= 1e-4 &&
-    Math.abs(a.y - b.y) <= 1e-4 &&
-    Math.abs(a.w - b.w) <= 1e-4 &&
-    Math.abs(a.h - b.h) <= 1e-4
-  );
 }
 
 function hasAmbiguousOcclusionAtPoint(
@@ -663,19 +640,18 @@ function hasAmbiguousOcclusionAtPoint(
   for (const other of objects) {
     if (other.objectId === frozen.objectId) continue;
     if (other.visible === false || other.kind === "scene" || other.kind === "camera") continue;
-    if (ancestorIds.has(other.objectId) || other.parentId === frozen.objectId) continue;
+    if (ancestorIds.has(other.objectId)) continue;
     const b = other.screenBounds;
     if (!b) continue;
-    const coversPoint = point.x >= b.x && point.x <= b.x + b.w && point.y >= b.y && point.y <= b.y + b.h;
-    if (!coversPoint) continue;
-    if (!sameScreenBoundsApprox(b, frozen.screenBounds)) continue;
-    const sameWorldPos =
-      !frozen.worldPos ||
-      !other.worldPos ||
-      (frozen.worldPos.x === other.worldPos.x &&
-        frozen.worldPos.y === other.worldPos.y &&
-        frozen.worldPos.z === other.worldPos.z);
-    if (sameWorldPos) return true;
+    if (point.x < b.x || point.x > b.x + b.w || point.y < b.y || point.y > b.y + b.h) continue;
+    const target = frozen.screenBounds!;
+    const surroundsTarget = b.x < target.x && b.y < target.y &&
+      b.x + b.w > target.x + target.w && b.y + b.h > target.y + target.h;
+    // The exact stage pick resolves layering over a surrounding 3D backdrop,
+    // such as the Clockwork case behind its separately projected gears.
+    const separateOrigin = frozen.worldPos?.z !== undefined && other.worldPos?.z !== undefined &&
+      (frozen.worldPos.x !== other.worldPos.x || frozen.worldPos.y !== other.worldPos.y || frozen.worldPos.z !== other.worldPos.z);
+    if (!surroundsTarget || !separateOrigin) return true;
   }
   return false;
 }
@@ -707,6 +683,7 @@ export function matchesStablePointEditProjection(
   if (
     projection.viewport.cssWidth !== expected.viewport.cssWidth ||
     projection.viewport.cssHeight !== expected.viewport.cssHeight ||
+    projection.viewport.dpr !== expected.viewport.dpr ||
     !Number.isFinite(projection.viewport.dpr) ||
     projection.viewport.dpr <= 0
   ) {
@@ -753,6 +730,7 @@ export function buildVerifiedPointEditEntityBinding(params: {
   if (coordSpace !== "game-content" || !normalizedPoint || !projection) return null;
   if (preview.projectSessionId !== projectSessionId || !preview.artifactDigestHex) return null;
   if (stableObjectRef.sceneId !== projection.sceneId || !stableObjectRef.objectId.trim()) return null;
+  if (new Set(projection.objects.map((object) => object.objectId.trim())).size !== projection.objects.length) return null;
   const matchingFrozen = projection.objects.filter((object) => object.objectId === stableObjectRef.objectId);
   if (matchingFrozen.length !== 1) return null;
   const frozen = matchingFrozen[0]!;
@@ -767,7 +745,7 @@ export function buildVerifiedPointEditEntityBinding(params: {
     normalizedPoint.y < 0 ||
     normalizedPoint.y > 1 ||
     !Number.isSafeInteger(projection.seed) ||
-    !Number.isFinite(projection.tick) ||
+    !Number.isSafeInteger(projection.tick) || projection.tick < 0 ||
     !projection.phase
   ) {
     return null;
@@ -820,7 +798,7 @@ const POINT_EDIT_COMPOUND_RE =
   /[，,；;\n?？]|同时|并且|并|以及|然后|顺便|另外|而且|或者|还是|再加|加上|再给|顺带|如果|要是|只要|能否|是否|可以吗|能不能|都改成|全都|\b(?:and|also|then|but|or|plus|with|while|when|whenever|if|could|would|should)\b/i;
 
 const POINT_EDIT_NEGATION_RE =
-  /不要|别|不想|不是|不用|不必|无须|无需|勿|禁止|取消|\b(?:don't|dont|do\s+not|never|not|no\s+longer|without|instead)\b/i;
+  /不要|别|不想|不是|不用|不必|无须|无需|勿|禁止|取消|除了|除开|除外|以外|之外|\b(?:don't|dont|do\s+not|never|not|no\s+longer|without|except|excluding|instead)\b/i;
 
 const POINT_EDIT_UNDO_REDO_RE =
   /^(?:请\s*)?(?:帮我\s*)?(?:撤销|撤回|退回上一步|恢复上一步|重做|恢复撤销|取消撤销)|^(?:please\s+)?(?:undo|redo)\b/i;
@@ -852,7 +830,7 @@ const POINT_EDIT_GENERIC_NOUNS = [
 const POINT_EDIT_MATERIAL_KEY_RE = /^(?:color|tint|roughness|metalness|opacity|glazeFinish|emissive)$/i;
 
 export interface PointEditAttachmentHint {
-  readonly mode: "direct_entity" | "pixel_reference";
+  readonly mode: "direct_entity" | "pixel_reference" | "synchronizing";
   readonly chipLabel: string;
   readonly placeholder: string;
   readonly statusSummary: string;
@@ -876,23 +854,40 @@ export function describePointEditAttachmentHint(input: {
   readonly hasProvenEpoch: boolean;
   readonly docEntity?: EditableEntityBinding | null;
   readonly multipleAttachments?: boolean;
+  readonly synchronizing?: boolean;
 }): PointEditAttachmentHint {
   if (!input.multipleAttachments && input.verifiedEntityBinding && input.hasProvenEpoch) {
     const stageEntity = input.verifiedEntityBinding.projection.objects.find(
       (o) => o.objectId === input.verifiedEntityBinding!.entityId,
     );
     const stageDeclared = hasDeclaredLivePointEditProps(stageEntity);
-    const docDeclared = input.docEntity ? hasDeclaredLivePointEditProps(input.docEntity) : true;
-    if (stageDeclared && docDeclared) {
+    const doc = input.docEntity;
+    const liveProps = doc && doc.sceneId === input.verifiedEntityBinding.sceneId &&
+      doc.editableProps.filter((spec) => hasDeclaredLivePointEditProps({ kind: doc.kind, editableProps: [spec] }) &&
+        stageEntity?.editableProps?.some((stageSpec) =>
+          JSON.stringify(canonicalizeEditablePropSpec(spec, doc.kind)) ===
+          JSON.stringify(canonicalizeEditablePropSpec(stageSpec, stageEntity.kind))));
+    if (stageDeclared && liveProps && liveProps.length > 0) {
       const label =
         stageEntity?.label?.trim() ||
         input.verifiedEntityBinding.stableObjectRef.label.trim() ||
         input.verifiedEntityBinding.entityId;
+      const examples: string[] = [];
+      if (liveProps.some((spec) => spec.type === "color")) examples.push("改成红色");
+      if (liveProps.some((spec) => spec.key === "scale")) examples.push("放大一点");
       return {
         mode: "direct_entity",
         chipLabel: `已点中「${label}」· 可直接调整`,
-        placeholder: `已点中物体「${label}」，可以直接调整（如改成红色、放大一点）`,
+        placeholder: `已点中物体「${label}」，可以直接调整${examples.length ? `（如${examples.join("、")}）` : ""}`,
         statusSummary: "已点中物体，可以直接调整",
+      };
+    }
+    if (stageDeclared && input.synchronizing) {
+      return {
+        mode: "synchronizing",
+        chipLabel: "正在确认点选对象",
+        placeholder: "正在同步对象的可编辑属性，可以先输入想改的内容",
+        statusSummary: "正在确认点选对象",
       };
     }
   }
@@ -1039,22 +1034,12 @@ export function normalizePointEditPrompt(input: {
       );
 
     const exactCamEn =
-      /^(?:please\s+)?(?:set|make|change|adjust)\s+(?:the\s+)?(?:main\s+)?camera\s+(zoom|fov|distance)\s+(?:(?:to|at|=)\s*)?([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*(?:m|x|deg))?\.?$/i.exec(
+      /^(?:please\s+)?(?:set|make|change|adjust)\s+(?:the\s+)?(?:main\s+)?camera\s+(zoom|fov|distance)\s+(?:(?:to|at|=)\s*)?([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s*(m|x|deg))?\.?$/i.exec(
         normalized,
       );
     if (exactCamEn) {
       const propWord = exactCamEn[1]!.toLowerCase();
-      const valueStr = exactCamEn[2]!;
-      if (propWord === "distance") {
-        const distSpec = cam.editableProps.find((p) =>
-          /^(?:chaseDistance|orbitDistance|distance|posZ)$/i.test(p.key),
-        );
-        if (distSpec) {
-          normalized = `set camera ${distSpec.key} to ${valueStr}`;
-        }
-      } else {
-        normalized = `set camera ${propWord} to ${valueStr}`;
-      }
+      normalized = `set camera ${propWord} to ${exactCamEn[2]}${exactCamEn[3] ? ` ${exactCamEn[3]}` : ""}`;
     }
 
     if (!POINT_EDIT_CAMERA_PROMPT_RE.test(singleEditPhrase(normalized))) {
@@ -1223,16 +1208,19 @@ export function validatePointEditResolutionScope(input: {
   }
   const docEntity = matchingDocEntities[0]!;
   const stageEntity = matchingStageEntities[0]!;
-  if (stageEntity.sceneId !== undefined && stageEntity.sceneId !== stageProjection.sceneId) {
+  if (docEntity.sceneId !== stageProjection.sceneId ||
+      (stageEntity.sceneId !== undefined && stageEntity.sceneId !== stageProjection.sceneId)) {
     return { ok: false, reason: "entity_missing_in_doc_or_stage" };
   }
   const hasMatchingLiveSpec = (predicate: (spec: EditablePropSpec) => boolean): boolean => {
-    const docSpec = docEntity.editableProps.find((item) => item.key === fieldKey);
-    const stageSpec = stageEntity.editableProps?.find((item) => item.key === fieldKey);
+    const docSpecs = docEntity.editableProps.filter((item) => item.key === fieldKey);
+    const stageSpecs = stageEntity.editableProps?.filter((item) => item.key === fieldKey);
+    const docSpec = docSpecs[0];
+    const stageSpec = stageSpecs?.[0];
     return Boolean(
-      docSpec &&
-        stageSpec &&
-        docSpec.type === stageSpec.type &&
+      docSpecs.length === 1 && stageSpecs?.length === 1 && docSpec && stageSpec &&
+        JSON.stringify(canonicalizeEditablePropSpec(docSpec, docEntity.kind)) ===
+          JSON.stringify(canonicalizeEditablePropSpec(stageSpec, stageEntity.kind)) &&
         (docSpec.applyPolicy ?? "live") === "live" &&
         (stageSpec.applyPolicy ?? "live") === "live" &&
         predicate(docSpec) &&
@@ -1305,6 +1293,7 @@ export function isPointEditSampleStale(
 
 interface ActivePointEditSession {
   readonly sessionSeq: number;
+  readonly captureStartedAtMs: number;
   readonly projectSessionId: string;
   readonly mountGeneration: number;
   readonly preview: PreviewSessionInfo;
@@ -1478,7 +1467,7 @@ export function createStagePointEditController(
     previousFocusEl = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
       ? document.activeElement : null;
     const seq = ++sessionSeq;
-    const expected = { sessionSeq: seq, projectSessionId, mountGeneration: deps.getMountGeneration(), preview };
+    const expected = { sessionSeq: seq, captureStartedAtMs: performance.now(), projectSessionId, mountGeneration: deps.getMountGeneration(), preview };
     opening = true;
     deps.onBeforeOpen?.();
     deps.toggleButton.classList.add("active");
@@ -1574,7 +1563,7 @@ export function createStagePointEditController(
         ),
       );
       deps.hintText.textContent = hasEditableTargets
-        ? "已识别可点改物体：单击物体可直接调整，拖框可附位置参考图 · Esc 取消"
+        ? "单击想调整的物体，或拖框附上位置参考图 · Esc 取消"
         : "当前画面未声明可点改物体：单击或拖框将作为位置参考图 · Esc 取消";
       return true;
     } catch {
@@ -1588,6 +1577,7 @@ export function createStagePointEditController(
     start: { x: number; y: number },
     end: { x: number; y: number },
   ): Promise<void> {
+    const selectionEndedAtMs = performance.now();
     if (!isSelectionCurrent(activeSession)) {
       rejectStale(activeSession.sessionSeq);
       return;
@@ -1612,42 +1602,58 @@ export function createStagePointEditController(
     }
     if (selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content") {
       try {
-        let frame = projection;
+        const firstFrame = await deps.readBridgeFrame();
+        if (!isSelectionCurrent(activeSession) || (firstFrame && !matchesStablePointEditProjection(firstFrame, projection))) {
+          rejectStale(activeSession.sessionSeq);
+          return;
+        }
+        let frame: StageProjectionSnapshot = firstFrame ?? projection;
+        let previousTick = frame.tick;
         for (let attempt = 0; attempt < 12; attempt++) {
           if (attempt >= 4) {
             await new Promise<void>((resolve) => setTimeout(resolve, 4));
           }
           const { sceneId, seed, tick, phase, appliedRevision } = frame;
-          const hit = await deps.pickBridgeObject(point.x, point.y, {
-            sceneId, seed, tick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
-          });
+          // All requests are independently qualified by the bridge. A slow
+          // renderer may advance several ticks before servicing the same port.
+          const tickWindow = Math.max(2, Math.min(8, tick - previousTick + 1));
+          const ticks = Array.from({ length: tickWindow + 1 }, (_, i) => tick + i);
+          const hits = Promise.all(ticks.map(async (pickTick) => ({
+            pickTick,
+            hit: await deps.pickBridgeObject(point.x, point.y, {
+              sceneId, seed, tick: pickTick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
+            }),
+          })));
           if (!isSelectionCurrent(activeSession)) {
             rejectStale(activeSession.sessionSeq);
             return;
           }
-          const live = await deps.readBridgeFrame();
+          // The read is sent after the picks on the same ordered stage port.
+          const [candidates, live] = await Promise.all([hits, deps.readBridgeFrame()]);
+          const picked = candidates.find(({ hit }) => hit !== null);
           if (!isSelectionCurrent(activeSession) || (live && !matchesStablePointEditProjection(live, frame))) {
             rejectStale(activeSession.sessionSeq);
             return;
           }
           if (!live) break;
 
-          const selected = buildVerifiedSelectedObject(hit, sceneId, selection.normalizedRect, selection.interactionKind);
-          if (selected) {
+          const selected = buildVerifiedSelectedObject(picked?.hit ?? null, sceneId, selection.normalizedRect, selection.interactionKind);
+          if (picked && selected && live.tick >= picked.pickTick) {
+            const pickedFrame = picked.pickTick === tick ? frame : { ...frame, tick: picked.pickTick };
             const binding = buildVerifiedPointEditEntityBinding({
-              hit,
+              hit: picked.hit,
               stableObjectRef: selected.stableObjectRef,
               projectSessionId: activeSession.projectSessionId,
               preview: activeSession.preview,
               mountGeneration: activeSession.mountGeneration,
               coordSpace: activeSession.coordSpace,
               normalizedPoint: point,
-              projection: frame,
+              projection: pickedFrame,
             });
             if (binding) {
               selectedMatch = selected;
               verifiedEntityBinding = binding;
-              resolvedProjection = frame;
+              resolvedProjection = pickedFrame;
               break;
             }
           }
@@ -1660,7 +1666,8 @@ export function createStagePointEditController(
               point.y >= o.screenBounds.y &&
               point.y <= o.screenBounds.y + o.screenBounds.h,
           );
-          if (live.tick === tick || !hasCandidateAtPoint) break;
+          if (picked || live.tick === tick || !hasCandidateAtPoint) break;
+          previousTick = tick;
           frame = live;
         }
       } catch {
@@ -1721,6 +1728,8 @@ export function createStagePointEditController(
 
     const attached = deps.onAttachSample({
       sample,
+      captureStartedAtMs: activeSession.captureStartedAtMs,
+      selectionEndedAtMs,
       croppedPngDataUrl,
       ...(selectedMatch ? { stableObjectRef: selectedMatch.stableObjectRef } : {}),
       ...(verifiedEntityBinding ? { verifiedEntityBinding } : {}),

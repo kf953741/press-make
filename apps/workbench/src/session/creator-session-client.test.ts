@@ -373,8 +373,10 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
   it("enforces honest Stage + Host ACK matching, rejects forged/missing/ACK_COMMAND_MISMATCH/post-remount ACKs, and re-verifies beforeDispatch inside mutation chain", async () => {
     let currentSnap = makeSessionSnapshot({ documentRevision: 1 });
     let mountGeneration = 7;
+    let stageColor = "#38bdf8";
     let ackMode:
       | "ok"
+      | "no_op"
       | "missing_stage_ack"
       | "forged_op"
       | "wrong_entity"
@@ -460,6 +462,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
         if (ackMode === "remount_during_patch") {
           mountGeneration += 1;
         }
+        if (ackMode === "ok" && typeof patch.color === "string") stageColor = patch.color;
         return {
           ok: ackMode !== "contradictory_stage_status",
           objectId: entityId,
@@ -480,11 +483,15 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       },
     );
 
+    const readPointEditFrame = vi.fn(async () => ({
+      appliedRevision: currentSnap.documentRevision,
+      objects: [{ objectId: "hero-kart", props: { color: stageColor } }],
+    }));
     const stage = {
       getBridgeMode: () => "connected",
       getMountGeneration: () => mountGeneration,
       isCandidatePreview: () => false,
-      bridge: { tune: vi.fn(), patchObject },
+      bridge: { tune: vi.fn(), patchObject, readPointEditFrame },
     } as unknown as SingleStageController;
 
     const project = {
@@ -517,12 +524,25 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     ackMode = "ok";
     const okRes = await client.dispatchEdit({
       target: { kind: "material", entityId: "hero-kart" },
-      patch: { color: "#38bdf8" },
+      patch: { color: "#0ea5e9" },
       source: "chat",
+      verifyRuntimeValue: true,
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.stageAckConfirmed).toBe(true);
     expect(okRes.stageAck?.ok).toBe(true);
+
+    // Matching echoes and revision are insufficient when the setter is a no-op.
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    ackMode = "no_op";
+    const noOpRes = await client.dispatchEdit({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#ef4444" },
+      source: "chat",
+      verifyRuntimeValue: true,
+    });
+    expect(noOpRes).toMatchObject({ ok: true, stageAckConfirmed: false, stageAckReason: "STAGE_VALUE_MISMATCH" });
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
 
     // 2. Missing Stage ACK => journal persisted (ok: true), NOT confirmed, Host ackStageRevision NOT called
     (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
@@ -1085,7 +1105,7 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     expect(syncCalls).toHaveLength(2);
     const resyncedEntity = (syncCalls[1] as Array<Record<string, unknown>>)[0]!;
     // Persisted doc already had color & scale, so runtime values (#000000 / 0.5) must NOT overwrite persisted values (#ef4444 / 1.4)
-    expect(resyncedEntity.props).toEqual({ color: "#ef4444", scale: 1.4 });
+    expect(resyncedEntity).not.toHaveProperty("props");
     expect(client.getSnapshot()?.documentView.entities[0]?.props).toEqual({ color: "#ef4444", scale: 1.4 });
 
     // 5. Candidate preview mode blocks any projection sync writes
@@ -1102,5 +1122,20 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       expectedEpoch: epoch + 1,
     });
     expect(syncCalls).toHaveLength(2);
+
+    // An in-flight merge may finish, but queued declaration changes cannot race
+    // each other or overwrite the latest projection within the same mount.
+    holdSync = true;
+    const first = client.syncStageProjection(baseProj({ label: "First" }));
+    await vi.waitFor(() => expect(syncCalls).toHaveLength(3));
+    const superseded = client.syncStageProjection(baseProj({ label: "Superseded" }));
+    const latest = client.syncStageProjection(baseProj({ label: "Current" }));
+    const duplicate = client.syncStageProjection(baseProj({ label: "Current" }));
+    holdSync = false;
+    releaseSync();
+    await Promise.all([first, superseded, latest, duplicate]);
+    expect(syncCalls).toHaveLength(4);
+    expect(syncCalls[3]).toMatchObject([{ label: "Current" }]);
+    expect(client.getSnapshot()?.documentView.entities[0]?.label).toBe("Current");
   });
 });

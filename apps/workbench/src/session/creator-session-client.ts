@@ -49,6 +49,7 @@ export interface ClientDispatchEditOptions {
   readonly expectedDocumentRevision?: number;
   readonly projectSessionEpoch?: number;
   readonly beforeDispatch?: () => EditDispatchGate | Promise<EditDispatchGate>;
+  readonly verifyRuntimeValue?: boolean;
 }
 
 export interface ClientDispatchEditOutcome {
@@ -101,7 +102,27 @@ export function isMatchingStageAck(
   const expectedKeys = Object.keys(expected.normalizedPatch);
   const appliedKeys = Object.keys(ack.appliedProps);
   if (appliedKeys.length !== expectedKeys.length) return false;
-  return expectedKeys.every((key) => Object.is(expected.normalizedPatch[key], ack.appliedProps[key]));
+  return patchValuesMatch(ack.appliedProps, expected.normalizedPatch);
+}
+
+function patchValuesMatch(values: Readonly<Record<string, EditPatchValue>> | undefined, patch: Readonly<Record<string, EditPatchValue>>): boolean {
+  return Boolean(values && Object.entries(patch).every(([key, value]) => Object.hasOwn(values, key) && Object.is(values[key], value)));
+}
+
+function hasProjectedPatchValues(entity: ProjectedStageObject, patch: Readonly<Record<string, EditPatchValue>>): boolean {
+  const expandHex = (hex: string) => {
+    const color = hex.toLowerCase();
+    return color.length === 4 || color.length === 5
+      ? "#" + color.slice(1).replace(/./g, (digit) => digit + digit)
+      : color;
+  };
+  return Object.entries(patch).every(([key, value]) => {
+    const projected = entity.props?.[key];
+    if (Object.is(value, projected)) return true;
+    return typeof value === "string" && typeof projected === "string" &&
+      entity.editableProps?.some((spec) => spec.key === key && spec.type === "color") &&
+      expandHex(value) === expandHex(projected);
+  });
 }
 
 export interface CreatorSessionSyncError {
@@ -128,12 +149,12 @@ export interface CreatorSessionRecoveryState {
 export interface SyncStageProjectionOptions {
   readonly expectedEpoch?: number;
   readonly expectedMountGeneration?: number;
-  readonly onDemand?: boolean;
+  readonly expectedDocumentRevision?: number;
 }
 
 const PROJECTION_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
-function getAnnotatedProjectionEntities(
+export function getAnnotatedProjectionEntities(
   projection: Pick<StageProjectionSnapshot, "sceneId" | "objects">,
 ): ProjectedStageObject[] {
   return projection.objects.filter(
@@ -146,7 +167,7 @@ function getAnnotatedProjectionEntities(
   );
 }
 
-function canonicalizeEditablePropSpec(spec: EditablePropSpec, entityKind: string) {
+export function canonicalizeEditablePropSpec(spec: EditablePropSpec, entityKind: string) {
   return {
     key: spec.key,
     label: spec.label ?? null,
@@ -159,9 +180,7 @@ function canonicalizeEditablePropSpec(spec: EditablePropSpec, entityKind: string
     options: spec.options ? [...spec.options] : null,
     defaultValue: spec.defaultValue ?? null,
     applyPolicy: spec.applyPolicy ?? "live",
-    aliases: spec.aliases
-      ? [...new Set(spec.aliases.map((a) => a.trim()).filter(Boolean))].sort()
-      : null,
+    aliases: [...new Set((spec.aliases ?? []).map((a) => a.trim()).filter(Boolean))].sort(),
   };
 }
 
@@ -183,9 +202,9 @@ function canonicalizeEntityDeclaration(
   const kind = entity.kind || "prop";
   return {
     objectId,
-    sceneId: entity.sceneId ?? (fallbackSceneId || "main"),
+    sceneId: entity.sceneId?.trim() || fallbackSceneId || "main",
     parentId: entity.parentId ?? null,
-    label: entity.label || objectId,
+    label: entity.label.trim() || objectId,
     kind,
     assetSlotId: entity.assetSlotId ?? null,
     tuningKeys: [...new Set((entity.tuningKeys ?? []).map((k) => k.trim()).filter(Boolean))].sort(),
@@ -210,7 +229,7 @@ export function buildStageProjectionDeclarationSignature(
   const canonical = annotated
     .map((o) => canonicalizeEntityDeclaration(o, fallbackSceneId))
     .sort((a, b) => a.objectId.localeCompare(b.objectId));
-  return JSON.stringify(canonical);
+  return JSON.stringify([fallbackSceneId, canonical]);
 }
 
 function isPropValueCompatibleWithSpec(value: EditPatchValue, spec: EditablePropSpec): boolean {
@@ -227,9 +246,8 @@ function buildSeededDeclaredProps(
   runtimeEntity: ProjectedStageObject,
   existingDocEntity: EditableEntityBinding | undefined,
   overlay: Readonly<Record<string, EditPatchValue>> | undefined,
-): { readonly props: Record<string, EditPatchValue>; readonly hasNewSeed: boolean } {
+): Record<string, EditPatchValue> {
   const props: Record<string, EditPatchValue> = {};
-  let hasNewSeed = false;
   for (const spec of runtimeEntity.editableProps ?? []) {
     const key = spec.key;
     if (overlay && Object.hasOwn(overlay, key)) {
@@ -241,23 +259,20 @@ function buildSeededDeclaredProps(
       Object.hasOwn(existingDocEntity.props, key) &&
       isPropValueCompatibleWithSpec(existingDocEntity.props[key]!, spec)
     ) {
-      // Preserve authoritative persisted document values across ticks and remounts.
-      props[key] = existingDocEntity.props[key]!;
+      // The Host already owns this value. Echoing it could overwrite a newer edit.
       continue;
     }
-    if (
+    if (spec.defaultValue !== undefined && isPropValueCompatibleWithSpec(spec.defaultValue, spec)) {
+      props[key] = spec.defaultValue;
+    } else if (
       runtimeEntity.props &&
       Object.hasOwn(runtimeEntity.props, key) &&
       isPropValueCompatibleWithSpec(runtimeEntity.props[key]!, spec)
     ) {
       props[key] = runtimeEntity.props[key]!;
-      hasNewSeed = true;
-    } else if (spec.defaultValue !== undefined && isPropValueCompatibleWithSpec(spec.defaultValue, spec)) {
-      props[key] = spec.defaultValue;
-      hasNewSeed = true;
     }
   }
-  return { props, hasNewSeed };
+  return props;
 }
 
 function documentAlreadyMatchesProjection(
@@ -293,8 +308,7 @@ function documentAlreadyMatchesProjection(
     if (JSON.stringify(incomingCanon) !== JSON.stringify(existingCanon)) {
       return false;
     }
-    const { hasNewSeed } = buildSeededDeclaredProps(o, existing, overlayById[objectId]);
-    if (hasNewSeed) return false;
+    if (Object.keys(buildSeededDeclaredProps(o, existing, overlayById[objectId])).length > 0) return false;
   }
 
   if (hasCameraInProjection && !snapshot.documentView.cameraEntityId) {
@@ -320,12 +334,9 @@ export class CreatorSessionClient {
   private lastSyncError: CreatorSessionSyncError | null = null;
   private boundSessionId: string | null = null;
   private lastSyncedScopeKey = "";
-  private inFlightProjectionSync: { readonly key: string; readonly promise: Promise<CreatorSessionSnapshot | null> } | null = null;
-  private inFlightSessionSync: {
-    readonly projectId: string;
-    readonly sessionId: string;
-    readonly promise: Promise<CreatorSessionSnapshot | null>;
-  } | null = null;
+  private pendingProjectionSync: { readonly key: string; readonly promise: Promise<CreatorSessionSnapshot | null> } | null = null;
+  private inFlightSessionSync: { readonly key: string; readonly promise: Promise<CreatorSessionSnapshot | null> } | null = null;
+  private epochObservedAt = Number.POSITIVE_INFINITY;
   private syncSeq = 0;
   private mutationChain: Promise<unknown> = Promise.resolve();
 
@@ -341,7 +352,8 @@ export class CreatorSessionClient {
     const current = this.opts.getProjectSnapshot();
     return current?.projectSessionId === project.projectSessionId &&
       current.project.projectId === project.project.projectId &&
-      (epoch === undefined || this.snapshot?.projectSessionEpoch === epoch);
+      (epoch === undefined || (this.snapshot?.projectSessionEpoch === epoch &&
+        this.snapshot.projectId === project.project.projectId && this.snapshot.projectSessionId === project.projectSessionId));
   }
   private readonly listeners = new Set<(snap: CreatorSessionSnapshot | null) => void>();
 
@@ -349,6 +361,10 @@ export class CreatorSessionClient {
 
   getSnapshot(): CreatorSessionSnapshot | null {
     return this.snapshot;
+  }
+
+  wasSessionEpochObservedAt(captureStartedAtMs: number): boolean {
+    return this.snapshot !== null && this.epochObservedAt <= captureStartedAtMs;
   }
 
   getPostCommitHandoff(): CreatorSessionPostCommitHandoff | null {
@@ -407,7 +423,8 @@ export class CreatorSessionClient {
   }
 
   private setSnapshot(next: CreatorSessionSnapshot | null): void {
-    if (next && this.snapshot && next.projectSessionId === this.snapshot.projectSessionId &&
+    if (next && this.snapshot && next.projectId === this.snapshot.projectId &&
+        next.projectSessionId === this.snapshot.projectSessionId &&
         (next.projectSessionEpoch < this.snapshot.projectSessionEpoch ||
         (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return;
     if (
@@ -415,6 +432,10 @@ export class CreatorSessionClient {
       next?.projectSessionId !== this.snapshot?.projectSessionId ||
       next?.projectId !== this.snapshot?.projectId
     ) {
+      this.lastSyncedScopeKey = "";
+      this.epochObservedAt = next ? performance.now() : Number.POSITIVE_INFINITY;
+    } else if (next?.documentRevision !== this.snapshot?.documentRevision) {
+      // Discarding or restoring a draft may replace the editable document.
       this.lastSyncedScopeKey = "";
     }
     this.snapshot = next;
@@ -431,7 +452,7 @@ export class CreatorSessionClient {
     this.syncSeq += 1;
     this.boundSessionId = null;
     this.lastSyncedScopeKey = "";
-    this.inFlightProjectionSync = null;
+    this.pendingProjectionSync = null;
     this.inFlightSessionSync = null;
     this.lastSyncError = null;
     this.setSnapshot(null);
@@ -493,54 +514,47 @@ export class CreatorSessionClient {
     return patch;
   }
 
-  private ensureSessionSnapshot(projectSnap: StudioProjectSnapshot): Promise<CreatorSessionSnapshot | null> {
-    if (
-      this.snapshot &&
-      this.boundSessionId === projectSnap.projectSessionId &&
-      this.snapshot.projectId === projectSnap.project.projectId
-    ) {
-      return Promise.resolve(this.snapshot);
+  syncFromProject(projectSnap: StudioProjectSnapshot | null): Promise<CreatorSessionSnapshot | null> {
+    if (!projectSnap || !this.isSupported()) {
+      this.reset();
+      return Promise.resolve(null);
     }
-    if (
-      this.inFlightSessionSync &&
-      this.inFlightSessionSync.projectId === projectSnap.project.projectId &&
-      this.inFlightSessionSync.sessionId === projectSnap.projectSessionId
-    ) {
-      return this.inFlightSessionSync.promise;
-    }
-    const promise = this.syncFromProject(projectSnap).finally(() => {
+    const key = JSON.stringify([projectSnap.project.projectId, projectSnap.projectSessionId, projectSnap.pointers?.casVersion]);
+    if (this.inFlightSessionSync?.key === key) return this.inFlightSessionSync.promise;
+    const promise = this.fetchSessionSnapshot(projectSnap).finally(() => {
       if (this.inFlightSessionSync?.promise === promise) {
         this.inFlightSessionSync = null;
       }
     });
-    this.inFlightSessionSync = {
-      projectId: projectSnap.project.projectId,
-      sessionId: projectSnap.projectSessionId,
-      promise,
-    };
+    this.inFlightSessionSync = { key, promise };
     return promise;
   }
 
-  async syncFromProject(projectSnap: StudioProjectSnapshot | null): Promise<CreatorSessionSnapshot | null> {
-    if (!projectSnap || !this.isSupported()) {
-      this.reset();
-      return null;
-    }
+  private async fetchSessionSnapshot(projectSnap: StudioProjectSnapshot): Promise<CreatorSessionSnapshot | null> {
     const seq = ++this.syncSeq;
     const sessionId = projectSnap.projectSessionId;
-    if (this.boundSessionId !== sessionId) {
+    if (this.boundSessionId !== sessionId || (this.snapshot && this.snapshot.projectId !== projectSnap.project.projectId)) {
       this.setSnapshot(null);
       this.boundSessionId = sessionId;
-      this.lastSyncedScopeKey = "";
-      this.inFlightProjectionSync = null;
+      this.pendingProjectionSync = null;
     }
+    const before = this.snapshot;
     try {
       const next = await this.opts.desktop.getCreatorSessionState!({
         projectId: projectSnap.project.projectId,
         projectSessionId: sessionId,
       });
       if (seq !== this.syncSeq || this.boundSessionId !== sessionId || !this.isCurrent(projectSnap)) return this.snapshot;
+      if (next.projectId !== projectSnap.project.projectId || next.projectSessionId !== sessionId) {
+        throw new Error("CreatorSession snapshot belongs to another project session");
+      }
       this.lastSyncError = null;
+      if (this.snapshot && this.snapshot !== before && next.projectSessionEpoch === this.snapshot.projectSessionEpoch &&
+          next.documentRevision === this.snapshot.documentRevision) {
+        // A declaration merge or ACK completed while this read was in flight.
+        return this.snapshot;
+      }
+      this.lastSyncedScopeKey = "";
       this.setSnapshot(next);
       return this.snapshot;
     } catch (err) {
@@ -573,10 +587,19 @@ export class CreatorSessionClient {
       !projectSnap ||
       !this.isSupported() ||
       this.opts.canEdit?.() === false ||
-      this.opts.stage.isCandidatePreview?.() ||
+      this.opts.stage.isCandidatePreview?.() || this.opts.stage.getAbState?.()?.active ||
       this.getRecoveryState().degraded ||
       projection.objects.length === 0
     ) {
+      return this.snapshot;
+    }
+    const preview = this.opts.stage.getCurrentPreview?.();
+    if (preview && (preview.projectSessionId !== projectSnap.projectSessionId || preview.isPrebuiltSample ||
+        preview.isDraft || preview.candidateId || preview.revision !== projectSnap.pointers?.previewRev)) {
+      return this.snapshot;
+    }
+    const annotated = getAnnotatedProjectionEntities(projection);
+    if (annotated.length === 0 || new Set(projection.objects.map((object) => object.objectId.trim())).size !== projection.objects.length) {
       return this.snapshot;
     }
     const mountGeneration = options?.expectedMountGeneration ?? this.opts.stage.getMountGeneration?.();
@@ -591,7 +614,7 @@ export class CreatorSessionClient {
       this.boundSessionId !== projectSnap.projectSessionId ||
       this.snapshot.projectId !== projectSnap.project.projectId
     ) {
-      await this.ensureSessionSnapshot(projectSnap);
+      await this.syncFromProject(projectSnap);
     }
     const checkStillOwned = (expectedEpoch?: number): boolean =>
       Boolean(
@@ -599,13 +622,15 @@ export class CreatorSessionClient {
           this.isCurrent(projectSnap, expectedEpoch) &&
           this.opts.canEdit?.() !== false &&
           !this.opts.stage.isCandidatePreview?.() &&
+          !this.opts.stage.getAbState?.()?.active &&
           !this.getRecoveryState().degraded &&
-          mountGeneration === this.opts.stage.getMountGeneration?.(),
+          mountGeneration === this.opts.stage.getMountGeneration?.() &&
+          preview?.artifactDigestHex === this.opts.stage.getCurrentPreview?.()?.artifactDigestHex &&
+          preview?.revision === this.opts.stage.getCurrentPreview?.()?.revision &&
+          (options?.expectedDocumentRevision === undefined ||
+            this.snapshot.documentRevision === options.expectedDocumentRevision),
       );
     if (!checkStillOwned(options?.expectedEpoch)) return this.snapshot;
-
-    const annotated = getAnnotatedProjectionEntities(projection);
-    if (annotated.length === 0) return this.snapshot;
 
     const epoch = this.snapshot!.projectSessionEpoch;
     const sig = buildStageProjectionDeclarationSignature(projection);
@@ -614,50 +639,42 @@ export class CreatorSessionClient {
       projectSnap.projectSessionId,
       epoch,
       mountGeneration ?? null,
+      preview?.artifactDigestHex ?? null,
       sig,
     ]);
-    if (scopeKey === this.lastSyncedScopeKey) {
-      return this.snapshot;
-    }
-    if (this.inFlightProjectionSync) {
-      if (this.inFlightProjectionSync.key === scopeKey) {
-        return this.inFlightProjectionSync.promise;
+    if (this.pendingProjectionSync?.key === scopeKey) return this.pendingProjectionSync.promise;
+    if (!this.pendingProjectionSync && scopeKey === this.lastSyncedScopeKey) return this.snapshot;
+
+    // Use the edit queue so the merge cannot seed from a document that is about
+    // to change. A newer declaration supersedes any older merge still queued.
+    const tracked: Promise<CreatorSessionSnapshot | null> = this.mutationChain.then(async () => {
+      if (this.pendingProjectionSync?.promise !== tracked || !checkStillOwned(epoch)) return this.snapshot;
+      const latest = this.opts.stage.bridge?.getLastProjection?.();
+      if (latest && latest !== projection && latest.tick >= projection.tick &&
+          buildStageProjectionDeclarationSignature(latest) !== sig) return this.snapshot;
+      const before = this.snapshot!;
+      const fallbackSceneId = projection.sceneId || "main";
+      if (scopeKey === this.lastSyncedScopeKey || documentAlreadyMatchesProjection(before, annotated, fallbackSceneId)) {
+        this.lastSyncedScopeKey = scopeKey;
+        return before;
       }
-      await this.inFlightProjectionSync.promise.catch(() => null);
-      if (!checkStillOwned(epoch)) return this.snapshot;
-      if (scopeKey === this.lastSyncedScopeKey) return this.snapshot;
-      if (this.inFlightProjectionSync?.key === scopeKey) {
-        return this.inFlightProjectionSync.promise;
-      }
-    }
-
-    const fallbackSceneId = projection.sceneId || "main";
-    if (documentAlreadyMatchesProjection(this.snapshot!, annotated, fallbackSceneId)) {
-      this.lastSyncedScopeKey = scopeKey;
-      return this.snapshot;
-    }
-
-    const existingById = new Map(this.snapshot!.documentView.entities.map((e) => [e.entityId, e]));
-    const overlayById = this.snapshot!.entityPatchOverlay ?? {};
-    const syncEntities = annotated.map((o) => {
-      const objectId = o.objectId.trim();
-      const existing = existingById.get(objectId);
-      const { props } = buildSeededDeclaredProps(o, existing, overlayById[objectId]);
-      return {
-        objectId,
-        sceneId: o.sceneId ?? fallbackSceneId,
-        label: o.label,
-        kind: o.kind,
-        ...(o.parentId ? { parentId: o.parentId } : {}),
-        ...(o.tuningKeys ? { tuningKeys: [...o.tuningKeys] } : {}),
-        ...(o.assetSlotId !== undefined ? { assetSlotId: o.assetSlotId } : {}),
-        ...(o.editableProps ? { editableProps: o.editableProps } : {}),
-        ...(Object.keys(props).length > 0 ? { props } : {}),
-        ...(o.aliases ? { aliases: [...o.aliases] } : {}),
-      };
-    });
-
-    const syncPromise = (async (): Promise<CreatorSessionSnapshot | null> => {
+      const existingById = new Map(before.documentView.entities.map((entity) => [entity.entityId, entity]));
+      const syncEntities = annotated.map((object) => {
+        const objectId = object.objectId.trim();
+        const props = buildSeededDeclaredProps(object, existingById.get(objectId), before.entityPatchOverlay?.[objectId]);
+        return {
+          objectId,
+          sceneId: object.sceneId ?? fallbackSceneId,
+          label: object.label,
+          kind: object.kind,
+          ...(object.parentId ? { parentId: object.parentId } : {}),
+          ...(object.tuningKeys ? { tuningKeys: object.tuningKeys } : {}),
+          ...(object.assetSlotId !== undefined ? { assetSlotId: object.assetSlotId } : {}),
+          ...(object.editableProps ? { editableProps: object.editableProps } : {}),
+          ...(Object.keys(props).length > 0 ? { props } : {}),
+          ...(object.aliases ? { aliases: object.aliases } : {}),
+        };
+      });
       try {
         const next = await this.opts.desktop.getCreatorSessionState!({
           projectId: projectSnap.project.projectId,
@@ -665,13 +682,15 @@ export class CreatorSessionClient {
           projectSessionEpoch: epoch,
           syncEntities,
         });
-        if (!checkStillOwned(epoch) || next.projectSessionEpoch !== epoch) return this.snapshot;
+        if (!checkStillOwned(epoch) || next.projectSessionEpoch !== epoch ||
+            next.projectSessionId !== before.projectSessionId || next.projectId !== before.projectId ||
+            next.documentRevision < this.snapshot!.documentRevision) return this.snapshot;
         if (this.lastSyncError?.operation === "sync_stage_projection") {
           this.lastSyncError = null;
         }
-        this.lastSyncedScopeKey = scopeKey;
         this.setSnapshot(next);
-        return next;
+        this.lastSyncedScopeKey = scopeKey;
+        return this.snapshot;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.warn("[workbench] CreatorSessionClient.syncStageProjection failed", {
@@ -679,7 +698,7 @@ export class CreatorSessionClient {
           projectSessionId: projectSnap.projectSessionId,
           error: message,
         });
-        if (this.isCurrent(projectSnap, epoch)) {
+        if (checkStillOwned(epoch)) {
           this.lastSyncError = {
             operation: "sync_stage_projection",
             message,
@@ -688,14 +707,13 @@ export class CreatorSessionClient {
         }
         return this.snapshot;
       }
-    })();
-
-    const tracked = syncPromise.finally(() => {
-      if (this.inFlightProjectionSync?.promise === tracked) {
-        this.inFlightProjectionSync = null;
+    }).finally(() => {
+      if (this.pendingProjectionSync?.promise === tracked) {
+        this.pendingProjectionSync = null;
       }
     });
-    this.inFlightProjectionSync = { key: scopeKey, promise: tracked };
+    this.mutationChain = tracked.catch(() => null);
+    this.pendingProjectionSync = { key: scopeKey, promise: tracked };
     return tracked;
   }
 
@@ -706,6 +724,7 @@ export class CreatorSessionClient {
     normalizedPatch: Record<string, EditPatchValue>,
     meta: { documentRevision: number; operationId: string; applyPolicy: EditCommandApplyPolicy },
     mountGeneration: number | undefined,
+    verifyRuntimeValue = false,
   ): Promise<LiveStageConfirmation> {
     if (mountGeneration !== this.opts.stage.getMountGeneration?.()) {
       return { stageAck: null, confirmed: false, reason: "STAGE_REMOUNTED" };
@@ -724,6 +743,7 @@ export class CreatorSessionClient {
 
     let stageAck: StagePatchAck | null = null;
     let expectedEntityId: string | undefined;
+    let runtimeFrame: StageProjectionSnapshot | null | undefined;
     if (target.kind === "param") {
       const tuningPatch: Record<string, number | boolean> = {};
       for (const [k, v] of Object.entries(normalizedPatch)) {
@@ -732,6 +752,9 @@ export class CreatorSessionClient {
       if (Object.keys(tuningPatch).length > 0) {
         const res = await this.opts.stage.bridge.tune(tuningPatch, meta);
         if (res?.ack) {
+          if (verifyRuntimeValue && !patchValuesMatch(res.tuning, tuningPatch)) {
+            return { stageAck: null, confirmed: false, reason: "STAGE_VALUE_MISMATCH" };
+          }
           stageAck = res.ack;
         }
       }
@@ -745,11 +768,18 @@ export class CreatorSessionClient {
         target.kind === "camera"
           ? (target.entityId ?? target.cameraId ?? sessionSnap.documentView.cameraEntityId ?? "main-camera")
           : target.entityId;
-      const res = await this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, meta);
+      const patchRequest = this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, meta);
+      // Both requests use the same ordered stage port. Queue the independent
+      // read after the patch without waiting for a round trip through the editor.
+      const frameRequest = verifyRuntimeValue && meta.applyPolicy === "live"
+        ? this.opts.stage.bridge.readPointEditFrame?.()
+        : undefined;
+      const [res, frame] = await Promise.all([patchRequest, frameRequest]);
+      runtimeFrame = frame;
       if (res) {
         if (!res.ok) return { stageAck: null, confirmed: false, reason: res.error ?? "STAGE_PATCH_REJECTED" };
         stageAck = res.ack;
-      } else if (target.kind === "camera" && isStillMounted()) {
+      } else if (!verifyRuntimeValue && target.kind === "camera" && isStillMounted()) {
         // Fallback for legacy templates exposing camera tuning parameters via pm:bridge:tune
         const tuningPatch: Record<string, number | boolean> = {};
         for (const [k, v] of Object.entries(normalizedPatch)) {
@@ -781,6 +811,16 @@ export class CreatorSessionClient {
         reason: stageAckError ?? "STAGE_ACK_MISMATCH",
       };
     }
+
+    if (verifyRuntimeValue && expectedEntityId && meta.applyPolicy === "live") {
+      // The SDK's ACK echoes the requested patch. Verify the stage's own projected
+      // state, which also catches setters returning success without changing it.
+      const matches = runtimeFrame?.objects.filter((object) => object.objectId === expectedEntityId);
+      if (runtimeFrame?.appliedRevision !== meta.documentRevision ||
+          matches?.length !== 1 || !hasProjectedPatchValues(matches[0]!, normalizedPatch)) {
+        return { stageAck: null, confirmed: false, reason: "STAGE_VALUE_MISMATCH" };
+      }
+    }
     if (typeof this.opts.desktop.ackStageRevision !== "function") {
       return { stageAck: null, confirmed: false, reason: "ACK_IPC_UNAVAILABLE" };
     }
@@ -798,7 +838,10 @@ export class CreatorSessionClient {
         applyPolicy: stageAck.applyPolicy,
         ...(stageAck.error ? { error: stageAck.error } : {}),
       });
-      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
+          acked.snapshot.projectId !== projectSnap.project.projectId ||
+          acked.snapshot.projectSessionId !== projectSnap.projectSessionId ||
+          acked.snapshot.projectSessionEpoch !== sessionSnap.projectSessionEpoch) {
         return { stageAck: null, confirmed: false, reason: "PROJECT_SESSION_CHANGED" };
       }
       if (this.lastSyncError?.operation === "ack_stage_revision") {
@@ -1033,7 +1076,7 @@ export class CreatorSessionClient {
       projectSessionId: projectSnap.projectSessionId,
       command,
     });
-    return this.finishEdit(projectSnap, current, options.target, response, mountGeneration, command.operationId);
+    return this.finishEdit(projectSnap, current, options.target, response, mountGeneration, command.operationId, options.verifyRuntimeValue);
   }
 
   private async finishEdit(
@@ -1043,6 +1086,7 @@ export class CreatorSessionClient {
     response: DispatchEditCommandResponse,
     mountGeneration: number | undefined,
     expectedOperationId?: string,
+    verifyRuntimeValue?: boolean,
   ): Promise<ClientDispatchEditOutcome> {
     if (response.snapshot.projectId !== projectSnap.project.projectId ||
         response.snapshot.projectSessionId !== projectSnap.projectSessionId ||
@@ -1086,6 +1130,7 @@ export class CreatorSessionClient {
             applyPolicy: response.result.applyPolicy,
           },
           mountGeneration,
+          verifyRuntimeValue,
         );
       } catch (err) {
         // Host acceptance already represents a persisted edit.
@@ -1275,6 +1320,7 @@ export class CreatorSessionClient {
       projectSessionEpoch: resolution.command.projectSessionEpoch,
       ...(resolution.command.label ? { label: resolution.command.label } : {}),
       ...(options?.beforeDispatch ? { beforeDispatch: options.beforeDispatch } : {}),
+      ...(options?.validateResolution ? { verifyRuntimeValue: true } : {}),
     });
     return {
       handled: true,

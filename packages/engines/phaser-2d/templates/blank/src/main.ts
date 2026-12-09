@@ -64,7 +64,7 @@ const CAMERA_EDITABLE_PROPS: readonly StageEditablePropSpec[] = [
     step: 0.1,
     defaultValue: 1,
     applyPolicy: "live",
-    aliases: ["cameraZoom", "缩放", "距离"],
+    aliases: ["cameraZoom", "缩放"],
   },
 ];
 
@@ -105,9 +105,6 @@ function projectPhaserObjectBounds(
   const scaleH = scene.scale?.height ?? 0;
   if (!target || target.visible === false || !cam || cam.width <= 0 || cam.height <= 0 || scaleW <= 0 || scaleH <= 0) {
     return undefined;
-  }
-  if (cam.worldView.width <= 0 || cam.worldView.height <= 0) {
-    cam.preRender();
   }
   const rect = target.getBounds();
   if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
@@ -154,10 +151,13 @@ function projectPhaserObjectBounds(
 class BlankScene extends Phaser.Scene {
   private titleText: Phaser.GameObjects.Text | null = null;
   private heroBody: Phaser.GameObjects.Rectangle | null = null;
+  private renderedHeroBounds: StageNormalizedRect | undefined;
   private cursors: Phaser.Types.Input.Keyboard.CursorKeys | null = null;
   private wasd: Record<"W" | "A" | "S" | "D", Phaser.Input.Keyboard.Key> | null = null;
   private ready = false;
   private tick = 0;
+  private elapsedSeconds = 0;
+  private effectsSettled = true;
   private score = 0;
   private seed = 42;
   private heroColor = "#38bdf8";
@@ -197,6 +197,7 @@ class BlankScene extends Phaser.Scene {
 
     const triggerConfirm = () => {
       this.score += 1;
+      this.effectsSettled = false;
       void audio.unlock();
       audio.playSynthCue("confirm", 0.4);
       juice.triggerImpact("light", {
@@ -207,7 +208,9 @@ class BlankScene extends Phaser.Scene {
     };
     this.input.on("pointerdown", triggerConfirm);
     this.input.keyboard?.on("keydown-SPACE", triggerConfirm);
-    this.cameras.main.preRender();
+    this.events.on(Phaser.Scenes.Events.RENDER, () => {
+      this.renderedHeroBounds = projectPhaserObjectBounds(this, this.heroBody);
+    });
     this.ready = true;
     this.onCreated?.();
   }
@@ -215,6 +218,7 @@ class BlankScene extends Phaser.Scene {
   override update(_time: number, delta: number): void {
     this.tick += 1;
     const dtSec = Math.min(delta, 50) / 1000;
+    this.elapsedSeconds += dtSec;
     const snap = juice.step(dtSec);
     const cam = this.cameras.main;
     const targetScrollX = Math.abs(snap.camera.offsetX) > 1e-4 ? snap.camera.offsetX : 0;
@@ -225,6 +229,7 @@ class BlankScene extends Phaser.Scene {
 
     const squashScaleX = snap.squash.settled || Math.abs(snap.squash.scaleX - 1) < 0.004 ? 1 : snap.squash.scaleX;
     const squashScaleY = snap.squash.settled || Math.abs(snap.squash.scaleY - 1) < 0.004 ? 1 : snap.squash.scaleY;
+    this.effectsSettled = targetScrollX === 0 && targetScrollY === 0 && squashScaleX === 1 && squashScaleY === 1;
     if (this.heroBody) {
       const moveX =
         Number(Boolean(this.cursors?.right?.isDown || this.wasd?.D?.isDown)) -
@@ -234,8 +239,8 @@ class BlankScene extends Phaser.Scene {
         Number(Boolean(this.cursors?.up?.isDown || this.wasd?.W?.isDown));
       if (moveX !== 0 || moveY !== 0) {
         const len = Math.hypot(moveX, moveY) || 1;
-        const halfW = (this.heroBody.width * this.heroScale) / 2;
-        const halfH = (this.heroBody.height * this.heroScale) / 2;
+        const halfW = this.heroBody.width / 2;
+        const halfH = this.heroBody.height / 2;
         this.heroBody.x = clamp(this.heroBody.x + (moveX / len) * this.heroMoveSpeed * dtSec, halfW, this.scale.width - halfW);
         this.heroBody.y = clamp(this.heroBody.y + (moveY / len) * this.heroMoveSpeed * dtSec, halfH, this.scale.height - halfH);
       }
@@ -257,7 +262,7 @@ class BlankScene extends Phaser.Scene {
     patch: Record<string, StageEditablePropValue>,
     applyPolicy: "live" | "next_restart",
   ): LiveObjectPatchCallbackResult {
-    if (objectId === "hero-actor") {
+    if (objectId === "hero-actor" && this.heroBody) {
       let applied = false;
       if (typeof patch.color === "string") {
         const parsed = parseHexColorInt(patch.color);
@@ -265,12 +270,12 @@ class BlankScene extends Phaser.Scene {
           return { ok: false, error: `Invalid hex color: ${patch.color}` };
         }
         this.heroColor = patch.color.trim().toLowerCase();
-        this.heroBody?.setFillStyle(parsed);
+        this.heroBody.setFillStyle(parsed);
         applied = true;
       }
       if (typeof patch.scale === "number" && Number.isFinite(patch.scale)) {
         this.heroScale = clamp(patch.scale, 0.5, 2.5);
-        this.heroBody?.setScale(this.heroScale);
+        this.heroBody.setScale(this.heroScale);
         applied = true;
       }
       if (typeof patch.moveSpeed === "number" && Number.isFinite(patch.moveSpeed)) {
@@ -287,13 +292,10 @@ class BlankScene extends Phaser.Scene {
       };
     }
 
-    if (objectId === "main-camera") {
+    if (objectId === "main-camera" && this.cameras?.main) {
       if (typeof patch.zoom === "number" && Number.isFinite(patch.zoom)) {
         this.cameraZoom = clamp(patch.zoom, 0.5, 2);
-        if (this.cameras?.main) {
-          this.cameras.main.setZoom(this.cameraZoom);
-          this.cameras.main.preRender();
-        }
+        this.cameras.main.setZoom(this.cameraZoom);
         return { ok: true, props: { zoom: this.cameraZoom }, applyPolicy };
       }
       return { ok: false, error: "No supported main-camera properties in patch" };
@@ -307,7 +309,9 @@ class BlankScene extends Phaser.Scene {
       this.seed = nextSeed;
     }
     this.tick = 0;
+    this.elapsedSeconds = 0;
     this.score = 0;
+    this.renderedHeroBounds = undefined;
     if (this.heroBody) {
       this.heroBody.setPosition(this.scale.width / 2, this.scale.height / 2);
       this.heroBody.setScale(this.heroScale);
@@ -315,12 +319,11 @@ class BlankScene extends Phaser.Scene {
     if (this.cameras?.main) {
       this.cameras.main.setScroll(0, 0);
       this.cameras.main.setZoom(this.cameraZoom);
-      this.cameras.main.preRender();
     }
   }
 
   getBridgeObjects(): StageDirectEditObject[] {
-    const heroBounds = this.ready ? projectPhaserObjectBounds(this, this.heroBody) : undefined;
+    const heroBounds = this.renderedHeroBounds;
     return [
       {
         sceneId: "main",
@@ -393,6 +396,8 @@ class BlankScene extends Phaser.Scene {
     readonly heroScale: number;
     readonly moveSpeed: number;
     readonly cameraZoom: number;
+    readonly elapsedSeconds: number;
+    readonly effectsSettled: boolean;
   } {
     return {
       score: this.score,
@@ -402,6 +407,8 @@ class BlankScene extends Phaser.Scene {
       heroScale: this.heroScale,
       moveSpeed: this.heroMoveSpeed,
       cameraZoom: this.cameraZoom,
+      elapsedSeconds: this.elapsedSeconds,
+      effectsSettled: this.effectsSettled,
     };
   }
 }
