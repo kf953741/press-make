@@ -39,6 +39,7 @@ jobs:
     outputs:
       platforms: ${{ steps.matrix.outputs.platforms }}
       browser_shards: ${{ steps.matrix.outputs.browser_shards }}
+      macos_browser_shards: ${{ steps.matrix.outputs.macos_browser_shards }}
       macos_enabled: ${{ steps.matrix.outputs.macos_enabled }}
     steps:
       - name: Compute platform and browser-shard matrices
@@ -75,12 +76,8 @@ jobs:
               { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
             ];
             const browserShards = [
-              ...platforms.flatMap((p) => {
-                const shardsForPlatform = p.platform === "macos"
-                  ? [...platformShards, ...heavyWebglShards]
-                  : platformShards;
-                return shardsForPlatform.map((s) => ({ ...p, ...s }));
-              }),
+              ...platforms.filter((p) => p.platform !== "macos")
+                .flatMap((p) => platformShards.map((s) => ({ ...p, ...s }))),
               ...heavyWebglShards.map((s) => ({
                 label: "Linux x64",
                 os: "ubuntu-latest",
@@ -88,9 +85,12 @@ jobs:
                 ...s,
               })),
             ];
+            const macosBrowserShards = platforms.filter((p) => p.platform === "macos")
+              .flatMap((p) => [...platformShards, ...heavyWebglShards].map((s) => ({ ...p, ...s })));
 
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `macos_browser_shards=${JSON.stringify(macosBrowserShards)}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `macos_enabled=${incMac}\n`);
           '
 
@@ -141,12 +141,9 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
-      # On a full Mac run, limit competing Chromium workloads on the hosted pool.
-      # Keep the individual renderer, gameplay and wall-clock gates unchanged.
-      max-parallel: ${{ needs.plan.outputs.macos_enabled == 'true' && 2 || 12 }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.browser_shards) }}
-    steps:
+    steps: &browser-gate-steps
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -208,6 +205,20 @@ jobs:
           else
             pnpm run ${{ matrix.script }}
           fi
+
+  macos-browser-gates:
+    name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
+    needs: plan
+    if: needs.plan.outputs.macos_enabled == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      # Limit competing Chromium workloads on the Mac hosted pool.
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.macos_browser_shards) }}
+    steps: *browser-gate-steps
 
   package-and-smoke:
     name: Desktop Package & Smoke (${{ matrix.label }})
