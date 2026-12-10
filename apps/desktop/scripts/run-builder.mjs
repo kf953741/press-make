@@ -26,7 +26,7 @@ async function runNodeScript(scriptPath, scriptArgs, cwd, env, hideMacIdentity =
       env.CSC_NAME, env.CSC_LINK, env.CSC_KEY_PASSWORD, env.CSC_KEYCHAIN,
       env.CSC_INSTALLER_LINK, env.CSC_INSTALLER_KEY_PASSWORD, env.PRESSMAKE_MAC_EXPECTED_TEAM,
       env.APPLE_ID, env.APPLE_TEAM_ID, env.APPLE_APP_SPECIFIC_PASSWORD, env.APPLE_NOTARY_KEYCHAIN_PROFILE,
-    ].filter((value) => value?.length >= 4);
+    ].flatMap((value) => value?.trim().split(/\r?\n/) ?? []).filter(Boolean);
     for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
       createInterface({ input }).on("line", (line) => {
         if (/\bidentity(?:Name|Hash)?=|Developer ID Application:|\b[0-9a-f]{40}\b/i.test(line) ||
@@ -70,7 +70,7 @@ if (!env.CSC_LINK && !env.WIN_CSC_LINK) {
 // Always stage with the EXACT target `--platform` + `--arch` passed to electron-builder
 // and verify `stage-meta.json` matches before building so Electron & esbuild arch NEVER diverge!
 const stageEnv = platform === "darwin" ? Object.fromEntries(Object.entries(env).filter(([name]) =>
-  !/^(CSC_|APPLE_|PRESSMAKE_MAC_EXPECTED_TEAM$)/.test(name))) : env;
+  !/^(?:(?:WIN_)?CSC_|APPLE_|PRESSMAKE_MAC_EXPECTED_TEAM$)/.test(name))) : env;
 const stageArgs = ["--platform", platform, "--arch", arch];
 if (signing) stageArgs.push("--signed-mac");
 await runNodeScript(

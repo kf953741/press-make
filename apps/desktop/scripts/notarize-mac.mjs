@@ -7,7 +7,7 @@ import { verifyMacApp } from "./verify-mac-app.mjs";
 function scrubSecrets(text, secrets) {
   let out = String(text ?? "");
   for (const s of secrets) {
-    if (s && s.length >= 4) {
+    if (s) {
       out = out.split(s).join("[REDACTED_SECRET]");
     }
   }
