@@ -997,9 +997,8 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   win.setContentSize(1360, 860);
   win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
-  // Keep a window until app.exit on Windows, but unload its Workbench before the
-  // timed renderer starts. Otherwise two unthrottled Workbenches share the VM.
-  await params.win.loadURL("about:blank");
+  // The child's default window stays open without loading the Workbench.
+  // The offscreen window is the only Workbench renderer in this process.
   params.ipc.dispose();
   const ipc = params.registerDesktopIpc({
     mainWindow: win,

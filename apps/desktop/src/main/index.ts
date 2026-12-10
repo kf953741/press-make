@@ -44,6 +44,8 @@ const APP_USER_MODEL_ID = "com.pressmake.desktop";
   process.env.TMP = healthy;
 })();
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+const ITEM95_SMOKE_PHASE = process.env.PRESSMAKE_SMOKE_ITEM95_PHASE;
+const IS_ITEM95_SMOKE_CHILD = IS_SMOKE_TEST && (ITEM95_SMOKE_PHASE === "phase1" || ITEM95_SMOKE_PHASE === "phase2");
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
 const HAS_NOVICE_RUNNER = !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && app.commandLine.hasSwitch("pressmake-novice-smoke");
 const IS_NOVICE_JOURNEY = HAS_NOVICE_RUNNER && process.env.PRESSMAKE_NOVICE_JOURNEY === "1";
@@ -615,7 +617,9 @@ async function bootstrapDesktopApp(): Promise<void> {
     getGameServicesBroker: getOrStartGameServicesBroker,
   });
 
-  await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+  // An Item 95 child loads its fresh Workbench in its dedicated offscreen
+  // window. Its hidden default window exists to keep the process alive.
+  if (!IS_ITEM95_SMOKE_CHILD) await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
 
   if (!IS_ISOLATED_SMOKE) {
     void ipcController.probeGodotOnStartup().catch(() => {});
