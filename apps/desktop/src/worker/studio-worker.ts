@@ -128,6 +128,7 @@ function startWorker(): void {
       studioSkillsDir?: string;
       libraryRoots?: readonly string[];
       hasNativePlaySessions?: boolean;
+      traceProjectCreation?: boolean;
       sharedVerification?: {
         driverKind: "browser_electron" | "browser_playwright";
         driverVersion: string;
@@ -147,6 +148,7 @@ function startWorker(): void {
       msg.hasNativePlaySessions,
       msg.sharedVerification,
       msg.mediaJobsDbPath,
+      msg.traceProjectCreation === true,
     );
   });
 }
@@ -165,6 +167,7 @@ export function attachStudioHost(
     driverVersion: string;
   },
   mediaJobsDbPath?: string,
+  traceProjectCreation = false,
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
@@ -624,6 +627,9 @@ export function attachStudioHost(
     ...(externalStagingBaseDir ? { externalStagingBaseDir } : {}),
     ...(mediaJobsDbPath ? { mediaJobsDbPath } : {}),
     ...(studioSkillsDir ? { studioSkillsDir } : {}),
+    ...(traceProjectCreation ? {
+      traceProjectCreation: (timings) => console.log(`[item95] StudioHost createProject ${JSON.stringify(timings)}`),
+    } : {}),
   });
   host.subscribe((ev) => {
     post({ type: "studio_event", payload: ev });

@@ -796,7 +796,8 @@ async function measureInstantEntryInWindow(
                   fail("Workspace presentation preceded verified layout:");
                   return;
                 }
-                succeed({ presentedMs, domReadyMs, inputAtMs: performance.timeOrigin + t0,
+                succeed({ presentedMs, paintMs: entry.paintTime > 0 ? entry.paintTime - t0 : null,
+                  domReadyMs, inputAtMs: performance.timeOrigin + t0,
                   identity, rafCount, longestFrameGapMs });
               });
               elementObserver.observe({ type: "element" });
@@ -847,7 +848,7 @@ async function measureInstantEntryInWindow(
     const resultPromise = win.webContents.executeJavaScript(`(async () => {
       const pendingFrame = window.__pmItem95WorkspaceFrame;
       delete window.__pmItem95WorkspaceFrame;
-      const { presentedMs, domReadyMs, inputAtMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
+      const { presentedMs, paintMs, domReadyMs, inputAtMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
       const phases = window.__PM_WORKBENCH_TEST__?.getState()?.instantCreateTimings?.latest;
       const snap = await window.pressmakeDesktop.getProjectState();
       if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
@@ -859,6 +860,7 @@ async function measureInstantEntryInWindow(
         workspaceMs: Math.round(presentedMs * 100) / 100,
         inputAtMs,
         timings: { plannerMs: phases?.plannerMs, createIpcMs: phases?.createIpcMs,
+          paintMs: paintMs === null ? null : Math.round(paintMs * 100) / 100,
           rafCount, longestFrameGapMs: Math.round(longestFrameGapMs * 100) / 100,
           domReadyMs: Math.round(domReadyMs * 100) / 100 },
         projectId: snap.project.projectId,
@@ -877,7 +879,7 @@ async function measureInstantEntryInWindow(
       engineId: string;
       name: string;
       previewRev: number | null;
-      timings: { plannerMs?: number; createIpcMs?: number; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
+      timings: { plannerMs?: number; createIpcMs?: number; paintMs: number | null; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
     }>;
     const { inputAtMs, ...result } = await resultPromise;
     const bitmap = await win.webContents.capturePage(undefined, { stayHidden: true });
@@ -903,16 +905,40 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   sess: Session;
   dispose: () => Promise<void>;
 }> {
+  if (process.platform === "darwin") {
+    // These phases already start in dedicated processes with a persistent
+    // Workbench session. Use the application's real main window and avoid
+    // replacing the compositor and loading a second Workbench at startup.
+    const win = params.win;
+    const sess = win.webContents.session;
+    await waitForWorkbenchReady(win);
+    if (process.env.GITHUB_ACTIONS === "true") {
+      app.focus({ steal: true });
+      win.focus();
+      console.log("[item95] Native macOS window", {
+        visible: win.isVisible(),
+        focused: win.isFocused(),
+        viewport: win.getContentBounds(),
+        visibility: await win.webContents.executeJavaScript("document.visibilityState"),
+      });
+    }
+    return {
+      win,
+      sess,
+      dispose: async () => {
+        params.ipc.dispose();
+        if (!win.isDestroyed()) win.destroy();
+        sess.flushStorageData();
+      },
+    };
+  }
+
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
-  // Use the normal onscreen compositor in the dedicated GitHub Mac desktop session.
-  // Its hidden OSR windows can deliver one rAF per second even at a requested 60 Hz.
   // Keep OSR on Windows to avoid hidden-HWND throttling and viewport clamping.
-  const useMacPresentation = process.platform === "darwin";
-  const useMacDesktopWindow = useMacPresentation && process.env.GITHUB_ACTIONS === "true";
   const win = new BrowserWindow({
-    show: useMacDesktopWindow,
+    show: false,
     width: 1360,
     height: 860,
     useContentSize: true,
@@ -923,7 +949,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     webPreferences: {
       session: sess,
       preload: params.preloadPath,
-      ...(useMacPresentation ? {} : { offscreen: { useSharedTexture: false, deviceScaleFactor: 1 } }),
+      offscreen: { useSharedTexture: false, deviceScaleFactor: 1 },
       webgl: !params.forceCanvas2d,
       sandbox: true,
       contextIsolation: true,
@@ -933,7 +959,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     },
   });
   win.setContentSize(1360, 860);
-  if (!useMacPresentation) win.webContents.setFrameRate(60);
+  win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
   // Keep a window until app.exit on Windows, but unload its Workbench before the
   // timed renderer starts. Otherwise two unthrottled Workbenches share the VM.
@@ -957,12 +983,6 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   try {
     await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
     await waitForWorkbenchReady(win);
-    if (useMacDesktopWindow) {
-      app.focus({ steal: true });
-      win.focus();
-      const visibility = await win.webContents.executeJavaScript("document.visibilityState");
-      console.log("[item95] Native macOS window", { visible: win.isVisible(), focused: win.isFocused(), visibility });
-    }
   } catch (err) {
     await dispose();
     throw err;

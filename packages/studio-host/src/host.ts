@@ -442,6 +442,7 @@ type StudioHostInitOptions = StudioHostOptions & {
   prepareTelemetryStore?: PrepareOriginalTelemetryStore;
   /** Optional injectable cleanup callback for testing `prepare-original` temp cleanup failures. */
   prepareTelemetryCleanupFn?: (tmpRoot: string) => Promise<void>;
+  traceProjectCreation?: (timings: Readonly<Record<string, number>>) => void;
 };
 
 export class StudioHost {
@@ -467,6 +468,7 @@ export class StudioHost {
   }>();
   private readonly prepareTelemetryStore: PrepareOriginalTelemetryStore;
   private readonly prepareTelemetryCleanupFn?: (tmpRoot: string) => Promise<void>;
+  private readonly traceProjectCreation: StudioHostInitOptions["traceProjectCreation"];
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
   private readonly simulateGame?: StudioHostOptions["simulateGame"];
@@ -543,6 +545,7 @@ export class StudioHost {
 
   constructor(options: StudioHostInitOptions) {
     this.playtest = options.playtest;
+    this.traceProjectCreation = options.traceProjectCreation;
     if (options.browserVerificationTransport) {
       this.browserVerificationTransport = options.browserVerificationTransport;
     }
@@ -1074,6 +1077,11 @@ export class StudioHost {
 
   async createProject(rawReq: CreateProjectWithRecovery): Promise<StudioProjectSnapshot> {
     const req = CreateProjectWithRecoverySchema.parse(rawReq);
+    const timings: Record<string, number> | undefined = this.traceProjectCreation ? {} : undefined;
+    const start = timings ? performance.now() : 0;
+    const mark = timings && ((phase: string) => {
+      timings[phase] = Math.round((performance.now() - start) * 100) / 100;
+    });
     if (req.preparedRecovery && !req.preparationId) {
       throw new Error("Prepared original recovery requires a plan");
     }
@@ -1081,6 +1089,7 @@ export class StudioHost {
       this.closingProjects.add(this.activeProject);
     }
     return this.withLifecycleLock(async () => {
+      mark?.("lifecycleAcquiredMs");
       let preparation = req.preparationId ? this.preparedIdeas.get(req.preparationId) : undefined;
       if (req.preparationId) {
         if (req.skeletonId !== "blank" || req.autoBootstrapV1 || !req.initialPrompt) {
@@ -1140,10 +1149,12 @@ export class StudioHost {
 
       if (this.activeProject) this.closingProjects.add(this.activeProject);
       await this.closeProjectUnlocked();
+      mark?.("previousProjectClosedMs");
 
       const created = await initStudioProject({
         targetDir: req.targetDir,
         name: req.name,
+        ...(mark ? { tracePhase: mark } : {}),
         ...(req.engineId ? { engineId: req.engineId } : {}),
         ...(req.skeletonId ? { skeletonId: req.skeletonId } : {}),
         ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}),
@@ -1156,12 +1167,15 @@ export class StudioHost {
         ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
         ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
       });
+      mark?.("initializedMs");
 
       if (preparation) preparation.workspaceDir = created.canonicalWorkspaceDir;
       const openedSnap = await this.openProjectUnlocked({
         projectDir: created.canonicalWorkspaceDir,
         autoBootstrapV1: req.autoBootstrapV1,
       });
+      mark?.("openedMs");
+      if (timings) this.traceProjectCreation?.(timings);
       if (
         preparation &&
         req.preparationId &&

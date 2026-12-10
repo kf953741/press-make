@@ -323,6 +323,7 @@ export interface InitStudioProjectParams {
   enginesOptions?: StudioEnginesOptions;
   playtestSuiteVersion: string;
   driveHelperPath?: string;
+  tracePhase?: (phase: string) => void;
 }
 
 /**
@@ -373,6 +374,7 @@ export async function initStudioProject(
   const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir, {
     ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
   });
+  params.tracePhase?.("driveAuthorizedMs");
   await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
 
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
@@ -416,6 +418,7 @@ export async function initStudioProject(
     }
     throw err;
   }
+  params.tracePhase?.("workspaceClaimedMs");
 
   const prompt = params.initialPrompt?.trim();
   const preferred = params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
@@ -594,6 +597,7 @@ export async function initStudioProject(
 
     await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
     await rm(scaffoldTmp, { recursive: true, force: true });
+    params.tracePhase?.("scaffoldPublishedMs");
     const project: ProjectMeta = {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
@@ -636,6 +640,7 @@ export async function initStudioProject(
     } finally {
       ledger.close();
     }
+    params.tracePhase?.("baselineSavedMs");
 
     // Publish `.pressmake/project.json` LAST as the atomic readiness marker!
     const projectJsonPath = path.join(canonicalMetaDir, PROJECT_JSON);

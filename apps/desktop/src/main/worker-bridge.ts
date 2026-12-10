@@ -620,6 +620,7 @@ export class StudioWorkerBridge {
         studioSkillsDir: this.opts.studioSkillsDir,
         libraryRoots: this.opts.libraryRoots,
         hasNativePlaySessions: Boolean(playSessions),
+        traceProjectCreation: process.env.PRESSMAKE_SMOKE_TEST === "1",
         ...(this.opts.sharedVerificationTransport
           ? {
               sharedVerification: {
