@@ -905,38 +905,12 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   sess: Session;
   dispose: () => Promise<void>;
 }> {
-  if (process.platform === "darwin") {
-    // These phases already start in dedicated processes with a persistent
-    // Workbench session. Use the application's real main window and avoid
-    // replacing the compositor and loading a second Workbench at startup.
-    const win = params.win;
-    const sess = win.webContents.session;
-    await waitForWorkbenchReady(win);
-    if (process.env.GITHUB_ACTIONS === "true") {
-      app.focus({ steal: true });
-      win.focus();
-      console.log("[item95] Native macOS window", {
-        visible: win.isVisible(),
-        focused: win.isFocused(),
-        viewport: win.getContentBounds(),
-        visibility: await win.webContents.executeJavaScript("document.visibilityState"),
-      });
-    }
-    return {
-      win,
-      sess,
-      dispose: async () => {
-        params.ipc.dispose();
-        if (!win.isDestroyed()) win.destroy();
-        sess.flushStorageData();
-      },
-    };
-  }
-
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
-  // Keep OSR on Windows to avoid hidden-HWND throttling and viewport clamping.
+  // Exercise Chromium's installed Workbench compositor at the original
+  // offscreen test viewport and cadence. A virtual native display can delay
+  // acknowledging an already-rendered frame by seconds.
   const win = new BrowserWindow({
     show: false,
     width: 1360,

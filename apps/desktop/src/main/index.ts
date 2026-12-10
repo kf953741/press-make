@@ -449,11 +449,9 @@ async function bootstrapDesktopApp(): Promise<void> {
     process.env.PRESSMAKE_KITBASH_SCRIPT = paths.kitbashScriptPath;
   }
 
-  const usesPersistentItem95Session = process.platform === "darwin" && IS_SMOKE_TEST &&
-    ["phase1", "phase2"].includes(process.env.PRESSMAKE_SMOKE_ITEM95_PHASE ?? "");
-  const workbenchPartition = usesPersistentItem95Session
-    ? "persist:pressmake-workbench-item95"
-    : IS_ISOLATED_SMOKE ? "pressmake-workbench-smoke" : "persist:pressmake-workbench";
+  const workbenchPartition = IS_ISOLATED_SMOKE
+    ? "pressmake-workbench-smoke"
+    : "persist:pressmake-workbench";
   const workbench = session.fromPartition(workbenchPartition, { cache: false });
   const cloudOrigins = resolveDesktopCloudOriginConfigFromEnv(process.env);
   const blockedWorkbenchRequests = new Set<string>();
@@ -561,7 +559,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   const { win, titleBarOverlayEnabled } = createWorkbenchWindow({
     session: workbench,
     preloadPath: paths.preloadPath,
-    showWindow: !IS_ISOLATED_SMOKE || (usesPersistentItem95Session && process.env.GITHUB_ACTIONS === "true"),
+    showWindow: !IS_ISOLATED_SMOKE,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
     getPendingPreviewOrigin: () => ipcController?.getPendingPreviewOrigin() ?? null,
     cloudOrigins,
