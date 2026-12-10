@@ -142,13 +142,18 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       score: 0, hull: 3, playerX: 100, boostCharge: 1, boosts: 0, recentEvents: [],
     };
     const keys = { right: false, space: false };
+    const stepMs = 1000 / 30;
+    let simulationTime = 0;
     let boostPressed = false;
     document.getElementById("btn-start").addEventListener("click", () => {
       state.phase = "playing";
       state.tick = 1;
+      simulationTime = performance.now();
       document.getElementById("btn-start").hidden = true;
+      window.__pmSampleNow?.();
     });
     window.addEventListener("keydown", (e) => {
+      advanceSimulation();
       if (state.phase !== "playing") return;
       if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = true;
       if (e.code === "Space") {
@@ -157,6 +162,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       }
     });
     window.addEventListener("keyup", (e) => {
+      advanceSimulation();
       if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = false;
       if (e.code === "Space") keys.space = false;
     });
@@ -190,8 +196,10 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
         };
       },
     };
-    function loop() {
-      if (state.phase === "playing") {
+    function advanceSimulation() {
+      const now = performance.now();
+      while (state.phase === "playing" && now - simulationTime >= stepMs) {
+        simulationTime += stepMs;
         state.tick += 1;
         // The trusted key event can arrive between frames. Publish its gameplay effects
         // on the next simulation tick so the delivery tick remains a valid baseline.
@@ -219,10 +227,12 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
           // for the same-tick verifier to observe the response before the win screen.
           if (state.score >= 90 && state.tick >= 11) state.phase = "cleared";
         }
+        window.__pmSampleNow?.();
       }
-      requestAnimationFrame(loop);
     }
-    requestAnimationFrame(loop);
+    // The browser's display cadence varied between passes on the Mac runner.
+    // Advance the actual simulated rules at a fixed rate and publish each exact tick.
+    setInterval(advanceSimulation, stepMs / 2);
   </script>
 </body>
 </html>`;
@@ -252,7 +262,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       artifact: balanced,
       seeds: [1, 7],
       sceneId: "arena",
-      // The idle pass needs 15 frames to reach its loss, or 500 ms at 30 Hz.
+      // The idle pass sees its loss after 15 steps at 30 Hz.
       durationMsPerSeed: 900,
       gameplayMode: "action",
       strategies: ["reference", "weak", "idle"],
@@ -270,6 +280,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
     });
     const seed1 = balancedReport.perSeed[0]!;
     expect(seed1.strategies?.idle?.finalPhase).toBe("failed");
+    expect(balancedReport.perSeed[1]?.strategies?.idle?.finalPhase).toBe("failed");
     expect(seed1.strategies?.reference?.score!).toBeGreaterThan(seed1.strategies?.weak?.score ?? 0);
 
     const idleOnly = await runMultiSeedSimulation({
