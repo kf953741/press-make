@@ -1918,11 +1918,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
       for (const tpl of visibleTemplates) {
         const isSelected = localState.newProjSkeletonId === tpl.skeletonId;
+        const tile = document.createElement("div");
+        tile.className = "pm-arcade-template-tile";
         const card = document.createElement("button");
         card.type = "button";
         card.dataset.skeletonId = tpl.skeletonId;
         card.className = `template-card pm-arcade-tpl-card${isSelected ? " selected" : ""}`;
         card.setAttribute("aria-pressed", String(isSelected));
+        card.setAttribute("aria-description", tpl.tagline);
         if (tpl.palette[0]) {
           card.style.setProperty("--tpl-accent", tpl.palette[0]);
         }
@@ -1966,14 +1969,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         hoverDesc.textContent = tpl.tagline;
         const hoverActions = document.createElement("div");
         hoverActions.className = "pm-arcade-hover-actions";
-        const playPill = document.createElement("span");
+        const playPill = document.createElement("button");
+        playPill.type = "button";
         playPill.className = "pm-arcade-play-pill";
-        playPill.setAttribute("data-i18n", "tpl.playNow");
+        playPill.setAttribute("aria-label", isEn ? `Play ${tpl.name}` : `立刻开玩《${tpl.nameZh}》`);
         playPill.textContent = isEn ? "▶ Play Now" : "▶ 立刻开玩";
+        playPill.addEventListener("click", () => void handleCreateProjectFromModal(tpl));
         hoverActions.appendChild(playPill);
         scrim.append(hoverDesc, hoverActions);
 
-        coverFrame.append(scrim, createSelectedCheckBadge());
+        coverFrame.appendChild(createSelectedCheckBadge());
 
         // Quiet below-canvas Apple Arcade typography
         const metaWrap = document.createElement("div");
@@ -2035,7 +2040,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           }
           void handleCreateProjectFromModal();
         });
-        dom.newProjTemplateGrid.appendChild(card);
+        tile.append(card, scrim);
+        dom.newProjTemplateGrid.appendChild(tile);
       }
 
       dom.newProjTemplateGrid.appendChild(
@@ -3372,23 +3378,23 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  async function handleCreateProjectFromModal(): Promise<void> {
+  async function handleCreateProjectFromModal(playTemplate?: StudioTemplateCatalogItem): Promise<void> {
     if (newProjectCreatePending || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     showNewProjectCreateError(null);
-    const name = dom.inpNewProjName.value.trim();
+    const name = playTemplate?.name ?? dom.inpNewProjName.value.trim();
     if (!name) {
       showNewProjectCreateError("请填写项目名称。");
       dom.inpNewProjName.focus();
       return;
     }
-    const engineId = localState.newProjEngineId;
+    const engineId = playTemplate?.engineId ?? localState.newProjEngineId;
     const engineTemplates = selectableTemplatesForEngine(availableEngines(), engineId);
     const selectedTemplate = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
-    const skeletonId =
+    const skeletonId = playTemplate?.skeletonId ?? (
       localState.newProjStarterMode === "blank"
         ? "blank"
-        : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId);
-    const initialPrompt = dom.inpNewProjPrompt.value.trim();
+        : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId));
+    const initialPrompt = playTemplate ? "" : dom.inpNewProjPrompt.value.trim();
     const createInitialPrompt =
       skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
         ? getHarborPilotInitialPrompt(currentLocale())
@@ -3400,7 +3406,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       skeletonId,
       ...(createInitialPrompt ? { initialPrompt: createInitialPrompt } : {}),
     };
-    if (localState.newProjUseCustomDir && !localState.newProjCustomDir) {
+    const useCustomDir = !playTemplate && localState.newProjUseCustomDir;
+    if (useCustomDir && !localState.newProjCustomDir) {
       showNewProjectCreateError("请先选择一个空文件夹，或改用默认项目目录。");
       dom.newProjLocDetails.open = true;
       dom.btnPickNewProjDir.focus();
@@ -3416,7 +3423,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       turnState.activeTurnPhase = "创建项目";
       shell.updateStatusChrome();
 
-      const snap = localState.newProjUseCustomDir
+      const snap = useCustomDir
         ? await desktop.createProjectAtAuthorizedDir({
             targetDir: localState.newProjCustomDir,
             name,

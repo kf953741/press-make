@@ -1190,6 +1190,11 @@
 }
 
 /* ZERO outer card box, ZERO gray shell, ZERO colored top bar */
+#new-project-modal .pm-arcade-template-tile {
+  position: relative;
+  min-width: 0;
+}
+
 #new-project-modal .template-card.pm-arcade-tpl-card {
   display: flex;
   flex-direction: column;
@@ -1201,6 +1206,7 @@
   box-shadow: none;
   overflow: visible;
   min-width: 0;
+  width: 100%;
   outline: none;
 }
 
@@ -1216,8 +1222,8 @@
   transform: none;
 }
 
-#new-project-modal .template-card.pm-arcade-tpl-card:hover .pm-arcade-cover,
-#new-project-modal .template-card.pm-arcade-tpl-card:focus-visible .pm-arcade-cover {
+#new-project-modal .pm-arcade-template-tile:hover .pm-arcade-cover,
+#new-project-modal .pm-arcade-template-tile:focus-within .pm-arcade-cover {
   transform: translateY(-2px) scale(1.018);
   box-shadow: 0 18px 36px rgba(0, 0, 0, 0.58);
 }
@@ -1243,9 +1249,24 @@
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.26);
 }
 
-#new-project-modal .template-card.pm-arcade-tpl-card:hover .pm-arcade-hover-scrim,
-#new-project-modal .template-card.pm-arcade-tpl-card:focus-visible .pm-arcade-hover-scrim {
+#new-project-modal .pm-arcade-template-tile .pm-arcade-hover-scrim {
+  bottom: auto;
+  box-sizing: border-box;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#new-project-modal .pm-arcade-template-tile:hover .pm-arcade-hover-scrim,
+#new-project-modal .pm-arcade-template-tile:focus-within .pm-arcade-hover-scrim {
   opacity: 1;
+  transform: translateY(-2px) scale(1.018);
+}
+
+#new-project-modal .pm-arcade-template-tile:hover .pm-arcade-play-pill,
+#new-project-modal .pm-arcade-template-tile:focus-within .pm-arcade-play-pill {
+  pointer-events: auto;
 }
 
 /* Subtle selection checkmark badge (shown only on selected item, unobtrusive bottom-right) */

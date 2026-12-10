@@ -2153,6 +2153,52 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
+  it("plays an unselected modal template directly, keeps failures retryable, and blocks duplicate creation", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: false });
+    await p.evaluate(() => {
+      const w = window as UxFixtureWindow;
+      const pending = w.waveOneRace = { cancelled: 0, savedCovers: 0 } as UxFixtureWindow["waveOneRace"];
+      const create = w.pressmakeDesktop.createManagedProject.bind(w.pressmakeDesktop);
+      let failFirst = true;
+      w.pressmakeDesktop.createManagedProject = async (request) => {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("Project storage temporarily unavailable");
+        }
+        const snapshot = await create(request);
+        await new Promise<void>((resolve) => { pending.finishCreate = resolve; });
+        return snapshot;
+      };
+    });
+
+    await p.locator("#btn-welcome-start").click();
+    const modal = p.locator("#new-project-modal");
+    const pixelDash = modal.locator('[data-skeleton-id="pixel-dash"]');
+    await pixelDash.click();
+    expect(await pixelDash.getAttribute("aria-pressed")).toBe("true");
+    const garden = modal.locator('[data-skeleton-id="cozy-garden"]');
+    expect(await garden.getAttribute("aria-pressed")).toBe("false");
+    const play = modal.getByRole("button", { name: "立刻开玩《疗愈庭院》", exact: true });
+    expect(await garden.locator("button").count()).toBe(0);
+
+    await garden.hover();
+    await play.click();
+    const error = modal.locator("#new-proj-create-error");
+    await error.waitFor({ state: "visible" });
+    expect(await error.textContent()).toContain("Project storage temporarily unavailable");
+    expect(await pixelDash.getAttribute("aria-pressed")).toBe("true");
+
+    await play.focus();
+    await p.keyboard.press("Enter");
+    await expect.poll(() => modal.locator("#btn-confirm-new-proj").isDisabled()).toBe(true);
+    await play.dispatchEvent("click");
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([
+      { name: "Cozy Garden", skeletonId: "cozy-garden" },
+    ]);
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCreate?.());
+    await modal.waitFor({ state: "hidden" });
+  });
+
   it("discards pending welcome instant creation and custom folders when their surfaces reopen", async () => {
     const { page: p, pageErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
     await p.evaluate(() => {
