@@ -39,6 +39,7 @@ jobs:
     outputs:
       platforms: ${{ steps.matrix.outputs.platforms }}
       browser_shards: ${{ steps.matrix.outputs.browser_shards }}
+      macos_enabled: ${{ steps.matrix.outputs.macos_enabled }}
     steps:
       - name: Compute platform and browser-shard matrices
         id: matrix
@@ -90,6 +91,7 @@ jobs:
 
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `macos_enabled=${incMac}\n`);
           '
 
   unit-and-typecheck:
@@ -139,6 +141,9 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      # On a full Mac run, limit competing Chromium workloads on the hosted pool.
+      # Keep the individual renderer, gameplay and wall-clock gates unchanged.
+      max-parallel: ${{ needs.plan.outputs.macos_enabled == 'true' && 2 || 12 }}
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.browser_shards) }}
     steps:
