@@ -820,7 +820,13 @@ async function measureInstantEntryInWindow(
               });
               elementObserver.observe({ type: "element" });
               document.body.append(marker);
-              window.__pmRequestSmokeWorkspaceFrame?.("ready");
+              const requestSmokeFrame = window.__pmRequestSmokeWorkspaceFrame;
+              if (requestSmokeFrame) {
+                requestSmokeFrame("ready");
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                  if (marker.isConnected) requestSmokeFrame("readback");
+                }));
+              }
               return;
             }
           }
@@ -857,26 +863,37 @@ async function measureInstantEntryInWindow(
   const devtools = contents.debugger;
   const verifyOffscreenPaint = process.platform === "darwin" && contents.isOffscreen();
   devtools.attach("1.3");
+  type WorkspaceBitmap = { timestamp: number; source: "offscreen-paint" | "offscreen-readback" };
   let paintTimeout: NodeJS.Timeout | undefined;
-  let finishPaint: ((timestamp: number) => void) | undefined;
-  const paintedAt = verifyOffscreenPaint ? new Promise<number>((resolve, reject) => {
+  let finishPaint: ((bitmap: WorkspaceBitmap) => void) | undefined;
+  const paintedAt = verifyOffscreenPaint ? new Promise<WorkspaceBitmap>((resolve, reject) => {
     finishPaint = resolve;
     paintTimeout = setTimeout(() => reject(new Error("No verified offscreen Workspace bitmap within the smoke deadline")), 5000);
   }) : undefined;
   void paintedAt?.catch(() => {});
-  const onWorkspacePaint = (_event: unknown, _dirty: unknown, image: NativeImage) => {
+  const observeWorkspaceBitmap = (image: NativeImage, source: WorkspaceBitmap["source"]) => {
     const timestamp = performance.timeOrigin + performance.now();
-    if (!workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)) return;
+    if (!finishPaint || !workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)) return;
     contents.off("paint", onWorkspacePaint);
     clearTimeout(paintTimeout);
-    finishPaint?.(timestamp);
+    finishPaint({ timestamp, source });
+    finishPaint = undefined;
   };
-  const requestWorkspaceFrame = (_event: unknown, method: string, params: { name?: string }) => {
-    if (method === "Runtime.bindingCalled" && params.name === "__pmRequestSmokeWorkspaceFrame" && !win.isDestroyed()) {
-      // Observe the actual offscreen output once the verified layout exists.
-      // Starting here keeps frame readbacks out of the project creation path.
+  const onWorkspacePaint = (_event: unknown, _dirty: unknown, image: NativeImage) => {
+    observeWorkspaceBitmap(image, "offscreen-paint");
+  };
+  const requestWorkspaceFrame = (_event: unknown, method: string, params: { name?: string; payload?: string }) => {
+    if (method !== "Runtime.bindingCalled" || params.name !== "__pmRequestSmokeWorkspaceFrame" ||
+        win.isDestroyed() || !finishPaint) return;
+    if (params.payload === "ready") {
+      // Observe the first bitmap from the offscreen widget after the Workbench layout.
       contents.on("paint", onWorkspacePaint);
       contents.invalidate();
+    } else if (params.payload === "readback") {
+      // Give the renderer an opportunity to submit the marked frame. An early
+      // readback can still contain Home, which the pixel check rejects.
+      void contents.capturePage(undefined, { stayHidden: true })
+        .then((image) => observeWorkspaceBitmap(image, "offscreen-readback"), () => {});
     }
   };
   try {
@@ -928,14 +945,15 @@ async function measureInstantEntryInWindow(
       previewRev: number | null;
       timings: { plannerMs?: number; createIpcMs?: number; paintMs: number | null; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
     }>;
-    const [{ inputAtMs, ...result }, offscreenPaintAt] = await Promise.all([resultPromise, paintedAt]);
-    if (offscreenPaintAt !== undefined) {
-      const workspaceMs = Math.round((offscreenPaintAt - inputAtMs) * 100) / 100;
+    const [{ inputAtMs, ...result }, offscreenBitmap] = await Promise.all([resultPromise, paintedAt]);
+    if (offscreenBitmap !== undefined) {
+      const workspaceMs = Math.round((offscreenBitmap.timestamp - inputAtMs) * 100) / 100;
       if (workspaceMs + 1 < result.timings.domReadyMs) {
         throw new Error(`Item 95 ${opts.label}: offscreen Workspace bitmap preceded verified layout`);
       }
       console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify({
-        homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings, chromiumPresentationMs: result.workspaceMs,
+        homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings,
+        bitmapSource: offscreenBitmap.source, chromiumPresentationMs: result.workspaceMs,
       })}`);
       return { ...result, workspaceMs };
     }
@@ -949,6 +967,7 @@ async function measureInstantEntryInWindow(
     })}`);
     return result;
   } finally {
+    finishPaint = undefined;
     clearTimeout(paintTimeout);
     if (!contents.isDestroyed()) contents.off("paint", onWorkspacePaint);
     devtools.removeListener("message", requestWorkspaceFrame);
