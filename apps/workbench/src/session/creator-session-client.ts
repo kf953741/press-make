@@ -423,11 +423,11 @@ export class CreatorSessionClient {
     };
   }
 
-  private setSnapshot(next: CreatorSessionSnapshot | null): void {
+  private setSnapshot(next: CreatorSessionSnapshot | null, notify = true): boolean {
     if (next && this.snapshot && next.projectId === this.snapshot.projectId &&
         next.projectSessionId === this.snapshot.projectSessionId &&
         (next.projectSessionEpoch < this.snapshot.projectSessionEpoch ||
-        (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return;
+        (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return false;
     if (
       next?.projectSessionEpoch !== this.snapshot?.projectSessionEpoch ||
       next?.projectSessionId !== this.snapshot?.projectSessionId ||
@@ -440,6 +440,11 @@ export class CreatorSessionClient {
       this.lastSyncedScopeKey = "";
     }
     this.snapshot = next;
+    if (notify) this.notifySnapshot(next);
+    return true;
+  }
+
+  private notifySnapshot(next: CreatorSessionSnapshot | null): void {
     for (const listener of this.listeners) {
       try {
         listener(next);
@@ -1096,11 +1101,14 @@ export class CreatorSessionClient {
       return { ok: false, reason: "Project session changed" };
     }
     const sameEpoch = this.isCurrent(projectSnap, current.projectSessionEpoch);
-    if (sameEpoch) {
-      this.setSnapshot(response.snapshot);
-    }
+    let snapshotNeedsNotification = sameEpoch && this.setSnapshot(response.snapshot, false);
+    const notifyAcceptedSnapshot = () => {
+      if (snapshotNeedsNotification) this.notifySnapshot(response.snapshot);
+      snapshotNeedsNotification = false;
+    };
 
     if (response.result.status !== "accepted") {
+      notifyAcceptedSnapshot();
       return {
         ok: false,
         result: response.result,
@@ -1121,7 +1129,7 @@ export class CreatorSessionClient {
       ackOutcome = { stageAck: null, confirmed: false, reason: "READ_ONLY_MODE" };
     } else {
       try {
-        ackOutcome = await this.applyToLiveStageAndAck(
+        const pendingAck = this.applyToLiveStageAndAck(
           projectSnap,
           response.snapshot,
           target,
@@ -1134,11 +1142,15 @@ export class CreatorSessionClient {
           mountGeneration,
           verifyRuntimeValue,
         );
+        // Queue the stage request before updating subscribers that render editor panels.
+        notifyAcceptedSnapshot();
+        ackOutcome = await pendingAck;
       } catch (err) {
         // Host acceptance already represents a persisted edit.
         ackOutcome = { stageAck: null, confirmed: false, reason: err instanceof Error ? err.message : String(err) };
       }
     }
+    notifyAcceptedSnapshot();
     const confirmed = ackOutcome.confirmed &&
       this.isCurrent(projectSnap, current.projectSessionEpoch) &&
       this.snapshot?.documentRevision === response.result.documentRevision &&
