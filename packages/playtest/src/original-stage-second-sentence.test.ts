@@ -1348,6 +1348,19 @@ async function createWorkbenchHostHarness(
       const chipText = (await chip.textContent())?.trim() ?? "";
       const mode = (await chip.getAttribute("data-point-edit-mode")) ?? "";
       const placeholder = (await page.locator("#composer-input").getAttribute("placeholder")) ?? "";
+      if (mode !== "direct_entity") {
+        const diagnostic = await page.evaluate((objectId) => {
+          const api = (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__;
+          const projection = api.getLastProjection();
+          return {
+            hint: document.querySelector("#point-edit-hint-text")?.textContent,
+            tick: projection?.tick,
+            appliedRevision: projection?.appliedRevision,
+            target: projection?.objects.find((o) => o.objectId === objectId),
+          };
+        }, entityId);
+        console.info("[R6-B point fallback]", { entityId, mode, clickToVisibleLabelMs, expected: obj.screenBounds, diagnostic });
+      }
       return { clickToVisibleLabelMs, chipText, placeholder, mode };
     },
     async pointClickNormalized(nx: number, ny: number) {

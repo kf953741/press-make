@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,21 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
 
   const cliBin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const runCli = (args: string[]) => spawnSync(process.execPath, [cliBin, ...args], { encoding: "utf8", timeout: 45_000 });
+  // Let browser/server cleanup in the parent drain while the CLI subprocess plays.
+  const runPlaytestCli = (args: string[]) => new Promise<{
+    status: number | null; stdout: string; stderr: string; childError: string | undefined;
+  }>((resolve) => {
+    execFile(process.execPath, [cliBin, "playtest", ...args], {
+      encoding: "utf8", timeout: 45_000, maxBuffer: 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      resolve({
+        status: !error ? 0 : typeof error.code === "number" ? error.code : null,
+        stdout,
+        stderr,
+        childError: error?.message,
+      });
+    });
+  });
 
   it("rejects malformed prompt, quality, and JSON options before accessing a workspace", async () => {
     const absent = path.join(tmpDir, "absent");
@@ -139,8 +154,8 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
     for (const extra of [[], ["--require-quality=deliverable"]] as const) {
-      const json = runCli(["playtest", projDir, "--seed", "0", "--json", ...extra]);
-      expect(json.status, `playtest ${extra.join(" ")} failed:\nSTDOUT:\n${json.stdout}\nSTDERR:\n${json.stderr}`).toBe(0);
+      const json = await runPlaytestCli([projDir, "--seed", "0", "--json", ...extra]);
+      expect(json.status, `playtest ${extra.join(" ")} failed: ${json.childError ?? ""}\nSTDOUT:\n${json.stdout}\nSTDERR:\n${json.stderr}`).toBe(0);
       expect(JSON.parse(json.stdout)).toMatchObject({
         ok: true,
         promotable: true,
@@ -153,8 +168,8 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const origAudio = await readFile(audioPath, "utf8");
     try {
       await writeFile(audioPath, origAudio.replace("private muted = false;", "private muted = true;"), "utf8");
-      const unverifiedJson = runCli(["playtest", projDir, "--seed", "0", "--json", "--require-quality=deliverable"]);
-      expect(unverifiedJson.status, unverifiedJson.stderr).toBe(1);
+      const unverifiedJson = await runPlaytestCli([projDir, "--seed", "0", "--json", "--require-quality=deliverable"]);
+      expect(unverifiedJson.status, unverifiedJson.childError ?? unverifiedJson.stderr).toBe(1);
       expect(JSON.parse(unverifiedJson.stdout)).toMatchObject({
         ok: false,
         promotable: true,
