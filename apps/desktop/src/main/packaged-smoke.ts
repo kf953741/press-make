@@ -610,6 +610,25 @@ async function measureInstantEntryInWindow(
         appWin?.getAttribute("data-surface") + " buttonDisabled=" + createBtn.disabled);
     }
     targetEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    if (opts.submitWithEnter) input.focus();
+    // Preparing the prompt and changing surfaces can precede the Home form's
+    // first paint. Start with the same visible form a person can interact with.
+    const homePainted = await new Promise((resolve) => {
+      let frame;
+      const timer = setTimeout(() => {
+        cancelAnimationFrame(frame);
+        resolve(false);
+      }, Math.max(0, readyDeadline - performance.now()));
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+    });
+    if (!homePainted || !isHomeSubmitReady()) {
+      throw new Error("Item 95 " + opts.label + ": Home form did not paint before the trusted input");
+    }
     const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
     const rect = createBtn.getBoundingClientRect();
     const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -757,7 +776,6 @@ async function measureInstantEntryInWindow(
       trigger.addEventListener(triggerType, start, true);
     });
     window.__pmItem95WorkspaceFrame.catch(() => {});
-    if (opts.submitWithEnter) input.focus();
     return clickPoint;
   })()`)) as { x: number; y: number };
 
