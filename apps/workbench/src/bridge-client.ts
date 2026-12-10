@@ -799,11 +799,13 @@ export class PreviewBridgeClient {
     if (!this.supportsPointEditFrame) return null;
     const generation = this.connectSeq;
     const result = await this.callPort({ type: "pm:bridge:point_edit_frame", ...point }, 250);
-    if (generation !== this.connectSeq) return null;
-    const frame = result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
+    // A missing reply fails this read. Only a received frame can update the
+    // Stage object's completeness state used by subsequent edits.
+    if (generation !== this.connectSeq || !result) return null;
+    const frame = result.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
     this.objectListIncomplete = !frame || frame.objectListIncomplete === true;
     if (!frame) return null;
-    if (!point || !result || !("pointHit" in result)) return { frame };
+    if (!point || !("pointHit" in result)) return { frame };
     const hit = result.pointHit as { normX?: unknown; normY?: unknown; object?: unknown } | null;
     return {
       frame,

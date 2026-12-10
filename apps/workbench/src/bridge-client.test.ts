@@ -99,11 +99,24 @@ describe("Preview bridge object identity and layers", () => {
       expect(sameFrameHit?.hit).toEqual(sameFrameHit?.frame.objects[0]);
       expect(sameFrameHit?.hit).toMatchObject({ objectId: "hero", zIndex: 10 });
 
+      const receive = stagePort!.onmessage!;
+      const dropPointReads = (event: MessageEvent) => {
+        if (event.data?.type !== "pm:bridge:point_edit_frame") receive.call(stagePort!, event);
+      };
+      stagePort!.onmessage = dropPointReads;
+      await expect(bridge.readPointEditFrame()).resolves.toBeNull();
+      expect(bridge.hasIncompleteObjectList()).toBe(false);
+      stagePort!.onmessage = receive;
+
       objects = [background, actor];
       expect(runtime.pickAt(0.5, 0.5)?.zIndex).toBe(10);
       const frame = await bridge.readPointEditFrame();
       expect(frame?.objects[0]?.zIndex).toBe(0);
       expect(frame?.objectListIncomplete).toBe(true);
+      stagePort!.onmessage = dropPointReads;
+      await expect(bridge.readPointEditFrame()).resolves.toBeNull();
+      expect(bridge.hasIncompleteObjectList()).toBe(true);
+      stagePort!.onmessage = receive;
       await expect(bridge.readPointEditFrameWithHit({ normX: 0.5, normY: 0.5 }))
         .resolves.toMatchObject({ frame: { objectListIncomplete: true }, hit: null });
       // The last broadcast still describes the earlier, unambiguous frame.
