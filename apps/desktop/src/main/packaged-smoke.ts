@@ -628,24 +628,42 @@ async function measureInstantEntryInWindow(
     }
     targetEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     if (opts.submitWithEnter) input.focus();
-    // Preparing the prompt and changing surfaces can precede the Home form's
-    // first paint. Start with the same visible form a person can interact with.
+    // Start with a presented Home form. On macOS two rAF callbacks can run
+    // before the offscreen compositor has delivered its first frame.
+    const homePaintStartedAt = performance.now();
     const homePainted = await new Promise((resolve) => {
       let frame;
-      const timer = setTimeout(() => {
-        cancelAnimationFrame(frame);
-        resolve(false);
-      }, Math.max(0, readyDeadline - performance.now()));
-      frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(() => {
-          clearTimeout(timer);
-          resolve(true);
+      let observer;
+      let marker;
+      const finish = (ready) => {
+        clearTimeout(timer);
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        observer?.disconnect();
+        marker?.remove();
+        resolve(ready);
+      };
+      const timer = setTimeout(() => finish(false), Math.max(0, readyDeadline - performance.now()));
+      if (${process.platform === "darwin"}) {
+        marker = document.createElement("span");
+        marker.setAttribute("aria-hidden", "true");
+        marker.setAttribute("elementtiming", "pm-smoke-home-ready");
+        marker.textContent = "PM";
+        marker.style.cssText = "position:fixed;left:12px;top:8px;pointer-events:none;z-index:2147483646;color:white;font:6px sans-serif";
+        observer = new PerformanceObserver((list) => {
+          if (list.getEntries().some((entry) => entry.element === marker && entry.presentationTime > 0)) finish(true);
         });
-      });
+        observer.observe({ type: "element" });
+        document.body.append(marker);
+      } else {
+        frame = requestAnimationFrame(() => {
+          frame = requestAnimationFrame(() => finish(true));
+        });
+      }
     });
     if (!homePainted || !isHomeSubmitReady()) {
       throw new Error("Item 95 " + opts.label + ": Home form did not paint before the trusted input");
     }
+    const homePaintWaitMs = Math.round((performance.now() - homePaintStartedAt) * 100) / 100;
     const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
     const rect = createBtn.getBoundingClientRect();
     const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -832,8 +850,8 @@ async function measureInstantEntryInWindow(
       trigger.addEventListener(triggerType, start, true);
     });
     window.__pmItem95WorkspaceFrame.catch(() => {});
-    return { ...clickPoint, viewportWidth: innerWidth };
-  })()`)) as { x: number; y: number; viewportWidth: number };
+    return { ...clickPoint, viewportWidth: innerWidth, homePaintWaitMs };
+  })()`)) as { x: number; y: number; viewportWidth: number; homePaintWaitMs: number };
 
   const devtools = win.webContents.debugger;
   let frameRequested = false;
@@ -904,7 +922,9 @@ async function measureInstantEntryInWindow(
       throw new Error(`Item 95 ${opts.label}: the presented workspace marker was missing from the renderer bitmap`);
     }
     const bitmapAtMs = Math.round((performance.timeOrigin + performance.now() - inputAtMs) * 100) / 100;
-    console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify({ ...result.timings, bitmapAtMs })}`);
+    console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify({
+      homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings, bitmapAtMs,
+    })}`);
     return result;
   } finally {
     devtools.removeListener("message", requestWorkspaceFrame);
