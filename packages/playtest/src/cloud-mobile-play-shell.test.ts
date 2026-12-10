@@ -980,7 +980,7 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
         const externalRequests: string[] = [];
         const failedResponses: Array<{ url: string; status: number }> = [];
 
-        page.on("pageerror", (err) => pageErrors.push(err.message));
+        page.on("pageerror", (err) => pageErrors.push(err.stack ?? err.message));
         page.on("console", (msg) => {
           if (msg.type() === "error") {
             const url = msg.location().url || "";
@@ -1087,6 +1087,52 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       } finally {
         await context?.close();
       }
+    }
+  }, 90_000);
+
+  it("boots Gate Rush in a zero-size cross-origin iframe and presents a playable frame when resized", async () => {
+    const context = await browser.newContext(MOBILE_CONTEXT);
+    let resumeGameScripts!: () => void;
+    const viewportCollapsed = new Promise<void>((resolve) => { resumeGameScripts = resolve; });
+    try {
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.stack ?? err.message));
+      // Let the iframe navigate, then collapse it before the game initializes WebGL.
+      await page.route(`${gateRushRelease.sandboxOrigin}/assets/main.js`, async (route) => {
+        await viewportCollapsed;
+        await route.continue();
+      });
+
+      const response = await page.goto(gateRushRelease.playUrl, { waitUntil: "domcontentloaded" });
+      expect(response?.status()).toBe(200);
+      const frame = await waitForSandboxFrame(page, gateRushRelease.sandboxOrigin);
+      const iframe = page.locator("#pm-game-iframe");
+      await iframe.evaluate((el) => {
+        el.style.setProperty("width", "0", "important");
+        el.style.setProperty("height", "0", "important");
+      });
+      // A collapsed iframe may throttle RAF. Poll from Chromium until Phaser has booted.
+      const polling = { polling: 50, timeout: 15_000 };
+      await frame.waitForFunction(() => innerWidth === 0 && innerHeight === 0, undefined, polling);
+      resumeGameScripts();
+      await frame.waitForFunction(() => {
+        const metrics = (window as GameWindow).__PRESSMAKE__?.getSnapshot().metrics;
+        return metrics?.rendererType === "webgl" && metrics.heroTextureLoaded === true;
+      }, undefined, polling).catch((cause) => {
+        throw new Error(`Gate Rush did not boot at a zero-size viewport: ${pageErrors.join("\n")}`, { cause });
+      });
+
+      await iframe.evaluate((el) => {
+        el.style.removeProperty("width");
+        el.style.removeProperty("height");
+      });
+      await waitForNonBlankIframeFirstFrame(page, frame, performance.now());
+      await tapStartAndMeasureFeedback(page, frame, 0.05);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      resumeGameScripts();
+      await context.close();
     }
   }, 90_000);
 
