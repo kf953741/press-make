@@ -824,10 +824,12 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
-  // Offscreen rendering (OSR) with 60Hz frame pacing prevents Windows hidden-HWND 1Hz rAF
-  // throttling and 1024x768 work-area viewport clamping while staying invisible (`show: false`).
+  // Use the normal onscreen compositor in the dedicated GitHub Mac desktop session.
+  // Its hidden OSR windows can deliver one rAF per second even at a requested 60 Hz.
+  // Keep OSR on Windows to avoid hidden-HWND throttling and viewport clamping.
+  const useMacDesktopWindow = process.platform === "darwin" && process.env.GITHUB_ACTIONS === "true";
   const win = new BrowserWindow({
-    show: false,
+    show: useMacDesktopWindow,
     width: 1360,
     height: 860,
     useContentSize: true,
@@ -838,10 +840,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     webPreferences: {
       session: sess,
       preload: params.preloadPath,
-      offscreen: {
-        useSharedTexture: false,
-        deviceScaleFactor: 1,
-      },
+      ...(useMacDesktopWindow ? {} : { offscreen: { useSharedTexture: false, deviceScaleFactor: 1 } }),
       webgl: !params.forceCanvas2d,
       sandbox: true,
       contextIsolation: true,
@@ -851,7 +850,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     },
   });
   win.setContentSize(1360, 860);
-  win.webContents.setFrameRate(60);
+  if (!useMacDesktopWindow) win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
   // Keep a window until app.exit on Windows, but unload its Workbench before the
   // timed renderer starts. Otherwise two unthrottled Workbenches share the VM.

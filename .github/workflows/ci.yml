@@ -128,6 +128,9 @@ jobs:
 
       - name: Run fast unit, core, agent, desktop & script tests
         run: pnpm test:unit
+        env:
+          # The macOS rig gate times a real Draco worker against a fixed budget.
+          PRESSMAKE_VITEST_MAX_WORKERS: ${{ matrix.platform == 'macos' && '1' || '' }}
 
   browser-gates:
     name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
