@@ -5,7 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { deflateSync } from "node:zlib";
 import { chromium, type Browser, type Frame, type Page } from "playwright-core";
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import {
   PlaytestEvidenceSchema,
   type BuiltArtifact,
@@ -1620,7 +1620,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
   let browser: Browser;
   const tempDirs: string[] = [];
 
-  beforeAll(async () => {
+  // Each acceptance case owns its Chromium GPU process and its screenshot cache.
+  beforeEach(async () => {
     const { executablePath } = await resolveChromiumBinary();
     browser = await chromium.launch({
       headless: true,
@@ -1634,7 +1635,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     });
   }, 30_000);
 
-  afterAll(async () => {
+  afterEach(async () => {
     await browser?.close().catch(() => {});
     while (tempDirs.length > 0) {
       await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
@@ -2372,6 +2373,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       // 2. Clockwork 3D regression via the exact same built Workbench composer + real StudioHost
       await harness.dispose();
       const cwHarness = await createWorkbenchHostHarness(browser, new PlaywrightPlaytestRunner());
+      onTestFinished(() => cwHarness.dispose());
       try {
         const clockwork = await cwHarness.host.createProject({
           targetDir: clockworkDir,
