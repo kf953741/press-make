@@ -1082,6 +1082,9 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             ...(operationId ? { operationId } : {}),
             ...(applyPolicy ? { applyPolicy } : {}),
           });
+          // Read the running game once after the edit. The ACK alone contains the
+          // requested fields and cannot establish that the game applied them.
+          const projection = msg.verifyProjection === true ? api.buildProjection() : undefined;
           port.postMessage({
             type: "pm:bridge:object_patched",
             ...withReq,
@@ -1095,8 +1098,10 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             ...(res.operationId ? { operationId: res.operationId } : {}),
             ...(res.error ? { error: res.error } : {}),
             ack: res.ack,
+            ...(projection ? { projection } : {}),
           });
-          emitProjection();
+          if (projection) port.postMessage(projection);
+          else emitProjection();
           return;
         }
         if (msg.type === "pm:bridge:pick") {
@@ -1312,6 +1317,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
                 seed: summary.seed,
                 phase: summary.phase,
                 pointEditFrame: Boolean(options.getStateSummary),
+                patchProjection: Boolean(options.getStateSummary),
                 tuning: options.getTuning?.() ?? {},
               });
               emitIfChanged(true);

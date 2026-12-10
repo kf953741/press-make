@@ -471,6 +471,10 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
           props: patch,
           appliedRevision: meta.documentRevision,
           applyPolicy: meta.applyPolicy,
+          projection: {
+            appliedRevision: currentSnap.documentRevision,
+            objects: [{ objectId: "hero-kart", props: { color: stageColor } }],
+          },
           ack: {
             ok: true,
             operationId: ackMode === "forged_op" ? "forged-op" : meta.operationId,
@@ -483,15 +487,11 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       },
     );
 
-    const readPointEditFrame = vi.fn(async () => ({
-      appliedRevision: currentSnap.documentRevision,
-      objects: [{ objectId: "hero-kart", props: { color: stageColor } }],
-    }));
     const stage = {
       getBridgeMode: () => "connected",
       getMountGeneration: () => mountGeneration,
       isCandidatePreview: () => false,
-      bridge: { tune: vi.fn(), patchObject, readPointEditFrame },
+      bridge: { tune: vi.fn(), patchObject },
     } as unknown as SingleStageController;
 
     const project = {

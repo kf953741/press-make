@@ -775,14 +775,10 @@ export class CreatorSessionClient {
         target.kind === "camera"
           ? (target.entityId ?? target.cameraId ?? sessionSnap.documentView.cameraEntityId ?? "main-camera")
           : target.entityId;
-      const patchRequest = this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, meta);
-      // Both requests use the same ordered stage port. Queue the independent
-      // read after the patch without waiting for a round trip through the editor.
-      const frameRequest = verifyRuntimeValue && meta.applyPolicy === "live"
-        ? this.opts.stage.bridge.readPointEditFrame?.()
-        : undefined;
-      const [res, frame] = await Promise.all([patchRequest, frameRequest]);
-      runtimeFrame = frame;
+      const res = await this.opts.stage.bridge.patchObject(expectedEntityId, normalizedPatch, {
+        ...meta, verifyProjection: verifyRuntimeValue && meta.applyPolicy === "live",
+      });
+      runtimeFrame = res?.projection;
       if (res) {
         if (!res.ok) return { stageAck: null, confirmed: false, reason: res.error ?? "STAGE_PATCH_REJECTED" };
         stageAck = res.ack;

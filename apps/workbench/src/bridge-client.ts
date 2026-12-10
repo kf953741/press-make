@@ -418,6 +418,7 @@ export class PreviewBridgeClient {
   private lastProjection: BridgeStageProjectionSnapshot | null = null;
   private objectListIncomplete = false;
   private supportsPointEditFrame = false;
+  private supportsPatchProjection = false;
   private pending = new Map<string, PendingRpc>();
   private reqCounter = 0;
   private connectSeq = 0;
@@ -552,6 +553,7 @@ export class PreviewBridgeClient {
           }
           this.port = channel.port1;
           this.supportsPointEditFrame = msg.pointEditFrame === true;
+          this.supportsPatchProjection = this.supportsPointEditFrame && msg.patchProjection === true;
           channel.port1.onmessage = (portEv: MessageEvent) => {
             if (mySeq !== this.connectSeq) {
               closeChannel();
@@ -692,7 +694,7 @@ export class PreviewBridgeClient {
   async patchObject(
     objectId: string,
     patch: Record<string, EditPatchValue>,
-    opts?: { documentRevision?: number; operationId?: string; applyPolicy?: EditCommandApplyPolicy },
+    opts?: { documentRevision?: number; operationId?: string; applyPolicy?: EditCommandApplyPolicy; verifyProjection?: boolean },
   ): Promise<{
     ok: boolean;
     objectId: string;
@@ -702,17 +704,25 @@ export class PreviewBridgeClient {
     appliedRevision: number;
     applyPolicy: EditCommandApplyPolicy;
     ack: StagePatchAck;
+    projection?: BridgeStageProjectionSnapshot | null;
     error?: string;
   } | null> {
     if (this.objectListIncomplete || !objectId.trim() || !patch || typeof patch !== "object" || Array.isArray(patch)) return null;
-    const res = await this.callPort({
+    const verifyProjection = opts?.verifyProjection === true;
+    const inlineProjection = verifyProjection && this.supportsPatchProjection;
+    const patchRequest = this.callPort({
       type: "pm:bridge:patch_object",
       objectId,
       patch,
       ...(opts?.documentRevision !== undefined ? { documentRevision: opts.documentRevision } : {}),
       ...(opts?.operationId ? { operationId: opts.operationId } : {}),
       ...(opts?.applyPolicy ? { applyPolicy: opts.applyPolicy } : {}),
-    });
+      ...(inlineProjection ? { verifyProjection: true } : {}),
+    }, inlineProjection ? 250 : undefined);
+    // Saved previews with the older SDK still prove their actual frame via an
+    // ordered read after sending the patch on the same port.
+    const frameRequest = verifyProjection && !inlineProjection ? this.readPointEditFrame() : undefined;
+    const [res, frame] = await Promise.all([patchRequest, frameRequest]);
     if (this.objectListIncomplete || !res || res.type !== "pm:bridge:object_patched" || typeof res.ok !== "boolean") return null;
     const appliedKeys = Array.isArray(res.appliedKeys)
       ? res.appliedKeys.filter((k): k is string => typeof k === "string")
@@ -755,6 +765,7 @@ export class PreviewBridgeClient {
       appliedRevision,
       applyPolicy,
       ack,
+      ...(verifyProjection ? { projection: inlineProjection ? parseStageProjectionSnapshot(res.projection) : frame ?? null } : {}),
       ...(error ? { error } : {}),
     };
   }
@@ -862,6 +873,7 @@ export class PreviewBridgeClient {
   private clearActivePort(): void {
     this.cancelConnectWait?.();
     this.supportsPointEditFrame = false;
+    this.supportsPatchProjection = false;
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new Error("Bridge disconnected"));
