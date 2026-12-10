@@ -1611,7 +1611,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         async (
           objectId: string,
           patch: Record<string, EditPatchValue>,
-          meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+          meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart"; verifyProjection?: boolean },
         ) => {
           if (ackFault === "missing") return null;
           if (ackFault === "stage_patch_throws") throw new Error("IPC bridge disconnected");
@@ -1625,6 +1625,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
             props: patch,
             appliedRevision: meta.documentRevision,
             applyPolicy: meta.applyPolicy,
+            ...(meta.verifyProjection ? { projection: buildFrame() } : {}),
             ack: {
               ok: true,
               operationId: ackFault === "forged" ? "forged-op" : meta.operationId,
@@ -2561,26 +2562,27 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           async (
             objectId: string,
             patch: Record<string, EditPatchValue>,
-            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart"; verifyProjection?: boolean },
           ) => {
             runtimeFrame = { ...runtimeFrame, appliedRevision: meta.documentRevision,
               objects: [{ ...heroStageObj, props: { ...heroStageObj.props, ...patch } }] };
             return {
-            ok: true,
-            objectId,
-            appliedKeys: Object.keys(patch),
-            rejectedKeys: [],
-            props: patch,
-            appliedRevision: meta.documentRevision,
-            applyPolicy: meta.applyPolicy,
-            ack: {
               ok: true,
-              operationId: meta.operationId,
+              objectId,
+              appliedKeys: Object.keys(patch),
+              rejectedKeys: [],
+              props: patch,
               appliedRevision: meta.documentRevision,
-              entityId: objectId,
-              appliedProps: patch,
               applyPolicy: meta.applyPolicy,
-            },
+              ...(meta.verifyProjection ? { projection: runtimeFrame } : {}),
+              ack: {
+                ok: true,
+                operationId: meta.operationId,
+                appliedRevision: meta.documentRevision,
+                entityId: objectId,
+                appliedProps: patch,
+                applyPolicy: meta.applyPolicy,
+              },
             };
           },
         ),
