@@ -70,7 +70,6 @@ const ALLOWED_SKELETONS = new Set<string>([
   "reedlight-post",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
-  "rime-run",
   ...LOCAL_PLAYABLE_PILOT_SKELETON_IDS,
 ]);
 
@@ -124,7 +123,6 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "reedlight-post": "main",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
-  "rime-run": "main",
   ...Object.fromEntries(
     LOCAL_PLAYABLE_PILOT_SKELETON_IDS.map((skeletonId) => [
       skeletonId,

@@ -31,7 +31,6 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
     "tpl-lantern-hopper.webp",
     "tpl-pixel-dash.webp",
     "tpl-puzzle-room-3d.webp",
-    "tpl-rime-run.webp",
     "tpl-sand-kite-rescue.webp",
     "tpl-skyward-drift.webp",
   ]) {
