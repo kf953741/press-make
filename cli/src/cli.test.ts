@@ -36,6 +36,9 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const startedAt = performance.now();
     execFile(process.execPath, [cliBin, "playtest", ...args], {
       encoding: "utf8", timeout: 45_000, maxBuffer: 1024 * 1024,
+      ...(process.platform === "darwin" && process.env.CI === "true"
+        ? { env: { ...process.env, DEBUG: "pw:api" } }
+        : {}),
     }, (error, stdout, stderr) => {
       resolve({
         status: !error ? 0 : typeof error.code === "number" ? error.code : null,

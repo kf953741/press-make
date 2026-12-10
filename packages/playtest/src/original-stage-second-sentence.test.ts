@@ -1597,22 +1597,6 @@ async function waitForStationaryPointTargets(frame: Frame): Promise<void> {
   });
 }
 
-interface EngineReport {
-  readonly engine: "phaser-2d" | "three-3d";
-  readonly coldSyncMs: number;
-  readonly warmHits: number;
-  readonly warmTotal: number;
-  readonly submitAckP50Ms: number;
-  readonly submitAckP95Ms: number;
-  readonly clickLabelP50Ms: number;
-  readonly clickLabelP95Ms: number;
-  readonly steadyStateExtraWrites: number;
-  readonly negativeTotal: number;
-  readonly negativeBadWrites: number;
-  readonly negativeFalseSuccess: number;
-  readonly diagnostics: LocalEditDiagnosticsLike;
-}
-
 async function readStageTimingGate(frame: Frame) {
   const renderer = await frame.evaluate(() => {
     const canvas = document.querySelector("canvas");
@@ -1665,7 +1649,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     readonly speedReadout: (snap: StageGameSnap) => number;
     readonly cameraReadout: (snap: StageGameSnap) => number;
     readonly playerXReadout: (snap: StageGameSnap) => number;
-  }): Promise<EngineReport> {
+  }, scenario: "warm-edits" | "negative-cases"): Promise<void> {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), `pm-r6b-${params.engine}-`));
     tempDirs.push(rootDir);
     const projectDir = path.join(rootDir, "original-game");
@@ -1775,238 +1759,259 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       expect(redRgb.r, `Expected red canvas RGB, got ${JSON.stringify(redRgb)}`).toBeGreaterThan(redRgb.g + 40);
       expect(redRgb.r, `Expected red canvas RGB, got ${JSON.stringify(redRgb)}`).toBeGreaterThan(redRgb.b + 40);
 
-      // === 32 WARM HOT EDITS (Color + Scale + Camera + Speed, Bilingual ZH & EN) ===
-      const submitAckLatencies: number[] = [];
-      const clickLabelLatencies: number[] = [];
-      let warmHits = 0;
-      let warmTotal = 0;
+      if (scenario === "warm-edits") {
+        // === 32 WARM HOT EDITS (Color + Scale + Camera + Speed, Bilingual ZH & EN) ===
+        const submitAckLatencies: number[] = [];
+        const clickLabelLatencies: number[] = [];
+        let warmHits = 0;
+        let warmTotal = 0;
 
-      // A. 10 Color edits (all via real point-edit click + composer submit)
-      const colorPrompts: ReadonlyArray<{ text: string; verifyHue?: "green" | "blue" | "gold" | "cyan" | "purple" }> = [
-        { text: "改成绿色", verifyHue: "green" },
-        { text: "make it blue", verifyHue: "blue" },
-        { text: "换成金色", verifyHue: "gold" },
-        { text: "make this cyan", verifyHue: "cyan" },
-        { text: "涂成紫色", verifyHue: "purple" },
-        { text: "paint it orange" },
-        { text: "改成红色" },
-        { text: "set color to emerald" },
-        { text: "把主角改成粉色" },
-        { text: "make the hero yellow" },
-      ];
-      for (const item of colorPrompts) {
-        warmTotal += 1;
-        const click = await harness.pointClickEntity(params.heroEntityId);
-        expect(click.mode).toBe("direct_entity");
-        clickLabelLatencies.push(click.clickToVisibleLabelMs);
-        const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
-        submitAckLatencies.push(ack.submitToHostAckMs);
-        warmHits += 1;
+        // A. 10 Color edits (all via real point-edit click + composer submit)
+        const colorPrompts: ReadonlyArray<{ text: string; verifyHue?: "green" | "blue" | "gold" | "cyan" | "purple" }> = [
+          { text: "改成绿色", verifyHue: "green" },
+          { text: "make it blue", verifyHue: "blue" },
+          { text: "换成金色", verifyHue: "gold" },
+          { text: "make this cyan", verifyHue: "cyan" },
+          { text: "涂成紫色", verifyHue: "purple" },
+          { text: "paint it orange" },
+          { text: "改成红色" },
+          { text: "set color to emerald" },
+          { text: "把主角改成粉色" },
+          { text: "make the hero yellow" },
+        ];
+        for (const item of colorPrompts) {
+          warmTotal += 1;
+          const click = await harness.pointClickEntity(params.heroEntityId);
+          expect(click.mode).toBe("direct_entity");
+          clickLabelLatencies.push(click.clickToVisibleLabelMs);
+          const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
+          submitAckLatencies.push(ack.submitToHostAckMs);
+          warmHits += 1;
 
-        if (item.verifyHue) {
-          const curProj = await harness.page.evaluate(() =>
-            (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
-          );
-          const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
-          const shot = await harness.screenshotStageCanvas();
-          const rgb = sampleRegionRgb(shot, bounds);
-          if (item.verifyHue === "green") {
-            expect(rgb.g, `green RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 30);
-          } else if (item.verifyHue === "blue") {
-            expect(rgb.b, `blue RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 35);
-          } else if (item.verifyHue === "gold") {
-            expect(rgb.r, `gold RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.b + 45);
-            expect(rgb.g, `gold RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.b + 30);
-          } else if (item.verifyHue === "cyan") {
-            expect(rgb.b, `cyan RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 30);
-            expect(rgb.g, `cyan RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 20);
-          } else if (item.verifyHue === "purple") {
-            expect(rgb.b, `purple RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.g + 25);
+          if (item.verifyHue) {
+            const curProj = await harness.page.evaluate(() =>
+              (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
+            );
+            const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
+            const shot = await harness.screenshotStageCanvas();
+            const rgb = sampleRegionRgb(shot, bounds);
+            if (item.verifyHue === "green") {
+              expect(rgb.g, `green RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 30);
+            } else if (item.verifyHue === "blue") {
+              expect(rgb.b, `blue RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 35);
+            } else if (item.verifyHue === "gold") {
+              expect(rgb.r, `gold RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.b + 45);
+              expect(rgb.g, `gold RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.b + 30);
+            } else if (item.verifyHue === "cyan") {
+              expect(rgb.b, `cyan RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 30);
+              expect(rgb.g, `cyan RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.r + 20);
+            } else if (item.verifyHue === "purple") {
+              expect(rgb.b, `purple RGB=${JSON.stringify(rgb)}`).toBeGreaterThan(rgb.g + 25);
+            }
           }
         }
-      }
 
-      // B. 8 Scale edits (all via real point-edit click + composer submit + real pixel area check!)
-      const scalePrompts = [
-        "放大一点",
-        "放大一点",
-        "make the hero a bit smaller",
-        "缩小一点",
-        "把大小调到 1.6x",
-        "set scale to 0.8x",
-        "make bigger",
-        "把主角大小调到 1.1x",
-      ];
-      let largePixelArea = 0;
-      let smallPixelArea = 0;
-      for (const prompt of scalePrompts) {
-        warmTotal += 1;
-        const click = await harness.pointClickEntity(params.heroEntityId);
-        expect(click.mode).toBe("direct_entity");
-        clickLabelLatencies.push(click.clickToVisibleLabelMs);
-        const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
-        submitAckLatencies.push(ack.submitToHostAckMs);
-        warmHits += 1;
+        // B. 8 Scale edits (all via real point-edit click + composer submit + real pixel area check!)
+        const scalePrompts = [
+          "放大一点",
+          "放大一点",
+          "make the hero a bit smaller",
+          "缩小一点",
+          "把大小调到 1.6x",
+          "set scale to 0.8x",
+          "make bigger",
+          "把主角大小调到 1.1x",
+        ];
+        let largePixelArea = 0;
+        let smallPixelArea = 0;
+        for (const prompt of scalePrompts) {
+          warmTotal += 1;
+          const click = await harness.pointClickEntity(params.heroEntityId);
+          expect(click.mode).toBe("direct_entity");
+          clickLabelLatencies.push(click.clickToVisibleLabelMs);
+          const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
+          submitAckLatencies.push(ack.submitToHostAckMs);
+          warmHits += 1;
 
-        if (prompt === "把大小调到 1.6x") {
-          const curProj = await harness.page.evaluate(() =>
-            (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
-          );
-          const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
-          const shot = await harness.screenshotStageCanvas();
-          largePixelArea = countHeroColoredPixels(shot, bounds, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
-        } else if (prompt === "set scale to 0.8x") {
-          const curProj = await harness.page.evaluate(() =>
-            (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
-          );
-          const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
-          const shot = await harness.screenshotStageCanvas();
-          smallPixelArea = countHeroColoredPixels(shot, bounds, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
+          if (prompt === "把大小调到 1.6x") {
+            const curProj = await harness.page.evaluate(() =>
+              (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
+            );
+            const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
+            const shot = await harness.screenshotStageCanvas();
+            largePixelArea = countHeroColoredPixels(shot, bounds, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
+          } else if (prompt === "set scale to 0.8x") {
+            const curProj = await harness.page.evaluate(() =>
+              (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
+            );
+            const bounds = curProj!.objects.find((o) => o.objectId === params.heroEntityId)!.screenBounds!;
+            const shot = await harness.screenshotStageCanvas();
+            smallPixelArea = countHeroColoredPixels(shot, bounds, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
+          }
         }
-      }
-      expect(largePixelArea, `scale 1.6x (${largePixelArea}) must exceed 0.8x (${smallPixelArea})`).toBeGreaterThan(
-        smallPixelArea * 1.25,
-      );
+        expect(largePixelArea, `scale 1.6x (${largePixelArea}) must exceed 0.8x (${smallPixelArea})`).toBeGreaterThan(
+          smallPixelArea * 1.25,
+        );
 
-      // C. 7 Camera edits (mix of pointed + plain-text bilingual prompts + real rendered canvas diff check!)
-      const camSnapBefore = await harness.readGameSnap();
-      const camValBefore = params.cameraReadout(camSnapBefore);
-      const camPngBefore = await harness.screenshotStageCanvas();
-      const cameraPrompts: ReadonlyArray<{ text: string; pointed: boolean }> = [
-        { text: "把主镜头再拉远一点", pointed: true },
-        { text: "pull the camera back a bit", pointed: false },
-        { text: "把镜头拉近一点", pointed: true },
-        { text: "push the camera closer", pointed: false },
-        { text: "把主镜头拉远一点", pointed: true },
-        { text: "move the camera back a little", pointed: false },
-        { text: "把镜头拉近一点", pointed: true },
-      ];
-      let camPngAfterFirstPull: Buffer | null = null;
-      let camValAfterFirstPull = camValBefore;
-      for (let idx = 0; idx < cameraPrompts.length; idx += 1) {
-        const item = cameraPrompts[idx]!;
-        warmTotal += 1;
-        if (item.pointed) {
+        // C. 7 Camera edits (mix of pointed + plain-text bilingual prompts + real rendered canvas diff check!)
+        const camSnapBefore = await harness.readGameSnap();
+        const camValBefore = params.cameraReadout(camSnapBefore);
+        const camPngBefore = await harness.screenshotStageCanvas();
+        const cameraPrompts: ReadonlyArray<{ text: string; pointed: boolean }> = [
+          { text: "把主镜头再拉远一点", pointed: true },
+          { text: "pull the camera back a bit", pointed: false },
+          { text: "把镜头拉近一点", pointed: true },
+          { text: "push the camera closer", pointed: false },
+          { text: "把主镜头拉远一点", pointed: true },
+          { text: "move the camera back a little", pointed: false },
+          { text: "把镜头拉近一点", pointed: true },
+        ];
+        let camPngAfterFirstPull: Buffer | null = null;
+        let camValAfterFirstPull = camValBefore;
+        for (let idx = 0; idx < cameraPrompts.length; idx += 1) {
+          const item = cameraPrompts[idx]!;
+          warmTotal += 1;
+          if (item.pointed) {
+            const click = await harness.pointClickEntity(params.heroEntityId);
+            expect(click.mode).toBe("direct_entity");
+            clickLabelLatencies.push(click.clickToVisibleLabelMs);
+          }
+          const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
+          submitAckLatencies.push(ack.submitToHostAckMs);
+          warmHits += 1;
+
+          if (idx === 1) {
+            const snapAfterPull = await harness.readGameSnap();
+            camValAfterFirstPull = params.cameraReadout(snapAfterPull);
+            camPngAfterFirstPull = await harness.screenshotStageCanvas();
+            if (params.engine === "phaser-2d") {
+              expectPhaserBoundsMatchCanvas(camPngAfterFirstPull, await harness.readGameSnap(), params.heroEntityId);
+            }
+          }
+        }
+        if (params.cameraPropKey === "zoom") {
+          expect(camValAfterFirstPull).toBeLessThan(camValBefore);
+        } else {
+          expect(camValAfterFirstPull).toBeGreaterThan(camValBefore);
+        }
+        expect(computePngDiffRatio(camPngBefore, camPngAfterFirstPull!)).toBeGreaterThan(0.005);
+
+        // Extra warm point-clicks so we have >= 30 warm click-to-visible-label samples per engine
+        while (clickLabelLatencies.length < 30) {
           const click = await harness.pointClickEntity(params.heroEntityId);
           expect(click.mode).toBe("direct_entity");
           clickLabelLatencies.push(click.clickToVisibleLabelMs);
         }
-        const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
-        submitAckLatencies.push(ack.submitToHostAckMs);
-        warmHits += 1;
-
-        if (idx === 1) {
-          const snapAfterPull = await harness.readGameSnap();
-          camValAfterFirstPull = params.cameraReadout(snapAfterPull);
-          camPngAfterFirstPull = await harness.screenshotStageCanvas();
-          if (params.engine === "phaser-2d") {
-            expectPhaserBoundsMatchCanvas(camPngAfterFirstPull, await harness.readGameSnap(), params.heroEntityId);
+        // Clear chip before plain-text speed edits
+        await harness.page.evaluate(() => {
+          for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("#composer-attachments-row button"))) {
+            btn.click();
           }
+        });
+
+        // D. 7 Speed edits (plain-text bilingual + REAL keyboard-driven velocity measurement!)
+        const speedBeforeSnap = await harness.readGameSnap();
+        const speedValBefore = params.speedReadout(speedBeforeSnap);
+        const measuredSlowVel = await measureKeyboardVelocity(
+          harness.page,
+          harness.getStageFrame(),
+          "ArrowRight",
+          harness.readGameSnap,
+          params.playerXReadout,
+        );
+
+        const speedPrompts = [
+          "让主角跑快一点",
+          "make the player faster",
+          "让主角跑快一点",
+          "make the player faster",
+          "让角色慢一点",
+          "让主角跑快一点",
+          "make the player faster",
+        ];
+        for (const prompt of speedPrompts) {
+          warmTotal += 1;
+          const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
+          submitAckLatencies.push(ack.submitToHostAckMs);
+          warmHits += 1;
         }
+
+        const speedAfterSnap = await harness.readGameSnap();
+        const speedValAfter = params.speedReadout(speedAfterSnap);
+        expect(speedValAfter).toBeGreaterThan(speedValBefore);
+
+        // Measure real keyboard movement velocity back left at the new boosted speed!
+        const measuredFastVel = await measureKeyboardVelocity(
+          harness.page,
+          harness.getStageFrame(),
+          "ArrowLeft",
+          harness.readGameSnap,
+          params.playerXReadout,
+        );
+        expect(
+          measuredFastVel,
+          `Real keyboard speed after edit (${measuredFastVel.toFixed(2)}) must exceed baseline (${measuredSlowVel.toFixed(2)})`,
+        ).toBeGreaterThan(measuredSlowVel * 1.15);
+
+        // === VERIFY CONTINUOUS PLAY, ZERO BUILDS/AGENT/MEDIA/NAVIGATIONS, STEADY-STATE 0 WRITES ===
+        const snapAfterHot = await harness.readGameSnap();
+        expect(snapAfterHot.seed).toBe(snapStart.seed);
+        expect(snapAfterHot.phase).toBe("playing");
+        expect(Number(snapAfterHot.metrics.score ?? 0)).toBeGreaterThanOrEqual(scoreBefore);
+        expect(snapAfterHot.tick).toBeGreaterThan(snapStart.tick);
+        expect(harness.stats.iframeNavigations).toBe(0);
+        expect(harness.stats.agentTurnCalls).toHaveLength(0);
+        expect(harness.stats.buildCalls).toBe(0);
+        expect(harness.stats.mediaCalls).toBe(0);
+
+        // Continue playing in the exact same run after 33 edits!
+        await harness.page.keyboard.press("Space");
+        await harness.getStageFrame().waitForFunction((score) => {
+          const state = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => StageGameSnap } }).__PRESSMAKE__.getSnapshot();
+          return Number(state.metrics.score ?? 0) > score;
+        }, Number(snapAfterHot.metrics.score ?? 0));
+        const snapContinued = await harness.readGameSnap();
+        expect(Number(snapContinued.metrics.score ?? 0)).toBeGreaterThan(Number(snapAfterHot.metrics.score ?? 0));
+
+        // Cover actual periodic projections even when the browser renders slowly.
+        const syncWritesBeforeSteady = harness.stats.syncWriteCount;
+        const projectionCount = await frame.evaluate(() =>
+          (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount);
+        await frame.waitForFunction((start) =>
+          (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount >= start + 8,
+        projectionCount);
+        const steadyStateExtraWrites = harness.stats.syncWriteCount - syncWritesBeforeSteady;
+        expect(steadyStateExtraWrites).toBe(0);
+
+        // === UNDO / REDO / CHECKPOINT / SAVE / CLOSE & REOPEN / POST-COMMIT HANDOFF ===
+        const speedBeforeUndo = params.speedReadout(await harness.readGameSnap());
+        await harness.submitComposerAndAwaitLiveAck("撤销");
+        const speedAfterUndo = params.speedReadout(await harness.readGameSnap());
+        expect(speedAfterUndo).toBeLessThan(speedBeforeUndo);
+
+        await harness.submitComposerAndAwaitLiveAck("重做");
+        const speedAfterRedo = params.speedReadout(await harness.readGameSnap());
+        expect(speedAfterRedo).toBeCloseTo(speedBeforeUndo, 2);
+
+        const hitRate = warmHits / warmTotal;
+        const submitAckP50Ms = percentile(submitAckLatencies, 50);
+        const submitAckP95Ms = percentile(submitAckLatencies, 95);
+        const clickLabelP50Ms = percentile(clickLabelLatencies, 50);
+        const clickLabelP95Ms = percentile(clickLabelLatencies, 95);
+        console.info(
+          `[R6-B E2E ${params.engine}] warm=${warmHits}/${warmTotal} (${Math.round(hitRate * 100)}%) | ` +
+            `renderer=${timingGate.renderer} gate=${timingGate.tier} | ` +
+            `submitToHostAck p50=${submitAckP50Ms}ms p95=${submitAckP95Ms}ms (<=${timingGate.submitAckMs}ms) | ` +
+            `clickToLabel(n=${clickLabelLatencies.length}) p50=${clickLabelP50Ms}ms p95=${clickLabelP95Ms}ms (<=${timingGate.clickLabelMs}ms) | ` +
+            `coldSync=${coldSyncMs}ms | steadyWrites=${steadyStateExtraWrites}`,
+        );
+        expect(warmTotal).toBeGreaterThanOrEqual(30);
+        expect(clickLabelLatencies.length).toBeGreaterThanOrEqual(30);
+        expect(hitRate).toBeGreaterThanOrEqual(0.95);
+        expect(warmHits).toBe(warmTotal);
+        expect(submitAckP95Ms, `${timingGate.tier} submit-to-Host-ACK p95`).toBeLessThanOrEqual(timingGate.submitAckMs);
+        expect(clickLabelP95Ms, `${timingGate.tier} click-to-label p95`).toBeLessThanOrEqual(timingGate.clickLabelMs);
       }
-      if (params.cameraPropKey === "zoom") {
-        expect(camValAfterFirstPull).toBeLessThan(camValBefore);
-      } else {
-        expect(camValAfterFirstPull).toBeGreaterThan(camValBefore);
-      }
-      expect(computePngDiffRatio(camPngBefore, camPngAfterFirstPull!)).toBeGreaterThan(0.005);
-
-      // Extra warm point-clicks so we have >= 30 warm click-to-visible-label samples per engine
-      while (clickLabelLatencies.length < 30) {
-        const click = await harness.pointClickEntity(params.heroEntityId);
-        expect(click.mode).toBe("direct_entity");
-        clickLabelLatencies.push(click.clickToVisibleLabelMs);
-      }
-      // Clear chip before plain-text speed edits
-      await harness.page.evaluate(() => {
-        for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>("#composer-attachments-row button"))) {
-          btn.click();
-        }
-      });
-
-      // D. 7 Speed edits (plain-text bilingual + REAL keyboard-driven velocity measurement!)
-      const speedBeforeSnap = await harness.readGameSnap();
-      const speedValBefore = params.speedReadout(speedBeforeSnap);
-      const measuredSlowVel = await measureKeyboardVelocity(
-        harness.page,
-        harness.getStageFrame(),
-        "ArrowRight",
-        harness.readGameSnap,
-        params.playerXReadout,
-      );
-
-      const speedPrompts = [
-        "让主角跑快一点",
-        "make the player faster",
-        "让主角跑快一点",
-        "make the player faster",
-        "让角色慢一点",
-        "让主角跑快一点",
-        "make the player faster",
-      ];
-      for (const prompt of speedPrompts) {
-        warmTotal += 1;
-        const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
-        submitAckLatencies.push(ack.submitToHostAckMs);
-        warmHits += 1;
-      }
-
-      const speedAfterSnap = await harness.readGameSnap();
-      const speedValAfter = params.speedReadout(speedAfterSnap);
-      expect(speedValAfter).toBeGreaterThan(speedValBefore);
-
-      // Measure real keyboard movement velocity back left at the new boosted speed!
-      const measuredFastVel = await measureKeyboardVelocity(
-        harness.page,
-        harness.getStageFrame(),
-        "ArrowLeft",
-        harness.readGameSnap,
-        params.playerXReadout,
-      );
-      expect(
-        measuredFastVel,
-        `Real keyboard speed after edit (${measuredFastVel.toFixed(2)}) must exceed baseline (${measuredSlowVel.toFixed(2)})`,
-      ).toBeGreaterThan(measuredSlowVel * 1.15);
-
-      // === VERIFY CONTINUOUS PLAY, ZERO BUILDS/AGENT/MEDIA/NAVIGATIONS, STEADY-STATE 0 WRITES ===
-      const snapAfterHot = await harness.readGameSnap();
-      expect(snapAfterHot.seed).toBe(snapStart.seed);
-      expect(snapAfterHot.phase).toBe("playing");
-      expect(Number(snapAfterHot.metrics.score ?? 0)).toBeGreaterThanOrEqual(scoreBefore);
-      expect(snapAfterHot.tick).toBeGreaterThan(snapStart.tick);
-      expect(harness.stats.iframeNavigations).toBe(0);
-      expect(harness.stats.agentTurnCalls).toHaveLength(0);
-      expect(harness.stats.buildCalls).toBe(0);
-      expect(harness.stats.mediaCalls).toBe(0);
-
-      // Continue playing in the exact same run after 33 edits!
-      await harness.page.keyboard.press("Space");
-      await harness.getStageFrame().waitForFunction((score) => {
-        const state = (window as unknown as { __PRESSMAKE__: { getSnapshot: () => StageGameSnap } }).__PRESSMAKE__.getSnapshot();
-        return Number(state.metrics.score ?? 0) > score;
-      }, Number(snapAfterHot.metrics.score ?? 0));
-      const snapContinued = await harness.readGameSnap();
-      expect(Number(snapContinued.metrics.score ?? 0)).toBeGreaterThan(Number(snapAfterHot.metrics.score ?? 0));
-
-      // Cover actual periodic projections even when the browser renders slowly.
-      const syncWritesBeforeSteady = harness.stats.syncWriteCount;
-      const projectionCount = await frame.evaluate(() =>
-        (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount);
-      await frame.waitForFunction((start) =>
-        (window as unknown as { __PM_E2E_BRIDGE_DEBUG__: { projectionCount: number } }).__PM_E2E_BRIDGE_DEBUG__.projectionCount >= start + 8,
-      projectionCount);
-      const steadyStateExtraWrites = harness.stats.syncWriteCount - syncWritesBeforeSteady;
-      expect(steadyStateExtraWrites).toBe(0);
-
-      // === UNDO / REDO / CHECKPOINT / SAVE / CLOSE & REOPEN / POST-COMMIT HANDOFF ===
-      const speedBeforeUndo = params.speedReadout(await harness.readGameSnap());
-      await harness.submitComposerAndAwaitLiveAck("撤销");
-      const speedAfterUndo = params.speedReadout(await harness.readGameSnap());
-      expect(speedAfterUndo).toBeLessThan(speedBeforeUndo);
-
-      await harness.submitComposerAndAwaitLiveAck("重做");
-      const speedAfterRedo = params.speedReadout(await harness.readGameSnap());
-      expect(speedAfterRedo).toBeCloseTo(speedBeforeUndo, 2);
 
       // Checkpoint save clears dirty flag
       const chk = await harness.host.createCreatorCheckpoint({
@@ -2053,6 +2058,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       // (either replayed tuning draft or archived_conflict preserving the pre-commit journal).
       expect(afterCommitSession.postCommitHandoff).not.toBeNull();
       expect(["replayed", "archived_conflict"]).toContain(afterCommitSession.postCommitHandoff?.status);
+
+      if (scenario === "warm-edits") return;
 
       // Re-mount rev 2 preview in Workbench for the negative and race cases.
       await harness.mountActiveProjectPreview();
@@ -2270,76 +2277,49 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       expect(latestChatText).toContain("草稿已保存，舞台待确认");
       expect(diagAfterAckFault.ackMismatch).toBeGreaterThan(diagBeforeAckFault.ackMismatch);
 
-      // === FINAL LATENCY, HIT-RATE & DENOMINATOR ASSERTIONS ===
-      const hitRate = warmHits / warmTotal;
-      const submitAckP50Ms = percentile(submitAckLatencies, 50);
-      const submitAckP95Ms = percentile(submitAckLatencies, 95);
-      const clickLabelP50Ms = percentile(clickLabelLatencies, 50);
-      const clickLabelP95Ms = percentile(clickLabelLatencies, 95);
-
-      const report: EngineReport = {
-        engine: params.engine,
-        coldSyncMs,
-        warmHits,
-        warmTotal,
-        submitAckP50Ms,
-        submitAckP95Ms,
-        clickLabelP50Ms,
-        clickLabelP95Ms,
-        steadyStateExtraWrites,
-        negativeTotal,
-        negativeBadWrites,
-        negativeFalseSuccess,
-        diagnostics: diagAfterAckFault,
-      };
       console.info(
-        `[R6-B E2E ${params.engine}] warm=${warmHits}/${warmTotal} (${Math.round(hitRate * 100)}%) | ` +
-          `renderer=${timingGate.renderer} gate=${timingGate.tier} | ` +
-          `submitToHostAck p50=${submitAckP50Ms}ms p95=${submitAckP95Ms}ms (<=${timingGate.submitAckMs}ms) | ` +
-          `clickToLabel(n=${clickLabelLatencies.length}) p50=${clickLabelP50Ms}ms p95=${clickLabelP95Ms}ms (<=${timingGate.clickLabelMs}ms) | ` +
-          `coldSync=${coldSyncMs}ms | steadyWrites=${steadyStateExtraWrites} | ` +
-          `negatives=${negativeTotal} (badWrites=${negativeBadWrites}, falseSuccess=${negativeFalseSuccess}) | ` +
+        `[R6-B E2E ${params.engine}] negatives=${negativeTotal} (badWrites=${negativeBadWrites}, falseSuccess=${negativeFalseSuccess}) | ` +
           `diag=${JSON.stringify(diagAfterAckFault)}`,
       );
-
-      expect(warmTotal).toBeGreaterThanOrEqual(30);
-      expect(clickLabelLatencies.length).toBeGreaterThanOrEqual(30);
-      expect(hitRate).toBeGreaterThanOrEqual(0.95);
       expect(negativeTotal).toBeGreaterThanOrEqual(24);
       expect(negativeBadWrites).toBe(0);
       expect(negativeFalseSuccess).toBe(0);
-      expect(submitAckP95Ms, `${timingGate.tier} submit-to-Host-ACK p95`).toBeLessThanOrEqual(timingGate.submitAckMs);
-      expect(clickLabelP95Ms, `${timingGate.tier} click-to-label p95`).toBeLessThanOrEqual(timingGate.clickLabelMs);
-      return report;
     } finally {
       await harness.dispose();
     }
   }
 
-  it("Phaser 2D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
-    const report = await runOriginalEngineAcceptance({
+  const originalEngines = [
+    {
+      label: "Phaser 2D",
       engine: "phaser-2d",
       heroEntityId: "hero-actor",
       cameraPropKey: "zoom",
-      speedReadout: (snap) => Number(snap.metrics.moveSpeed ?? 0),
-      cameraReadout: (snap) => Number(snap.metrics.cameraZoom ?? 1),
-      playerXReadout: (snap) => Number(snap.metrics.playerX ?? 0),
-    });
-    expect(report.warmHits).toBe(report.warmTotal);
-  }, process.platform === "linux" && process.env.CI === "true" ? 180_000 : 120_000);
-
-  // Linux CI uses SwiftShader for the full-size DPR 2 stage and pixel readbacks.
-  it("Three 3D original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play + 29 negative/race cases", async () => {
-    const report = await runOriginalEngineAcceptance({
+      speedReadout: (snap: StageGameSnap) => Number(snap.metrics.moveSpeed ?? 0),
+      cameraReadout: (snap: StageGameSnap) => Number(snap.metrics.cameraZoom ?? 1),
+      playerXReadout: (snap: StageGameSnap) => Number(snap.metrics.playerX ?? 0),
+    },
+    {
+      label: "Three 3D",
       engine: "three-3d",
       heroEntityId: "hero-focus",
       cameraPropKey: "posZ",
-      speedReadout: (snap) => Number(snap.metrics.moveSpeed ?? 0),
-      cameraReadout: (snap) => Number(snap.metrics.cameraPosZ ?? 8.5),
-      playerXReadout: (snap) => Number(snap.metrics.playerX ?? 0),
-    });
-    expect(report.warmHits).toBe(report.warmTotal);
-  }, process.platform === "linux" && process.env.CI === "true" ? 180_000 : 120_000);
+      speedReadout: (snap: StageGameSnap) => Number(snap.metrics.moveSpeed ?? 0),
+      cameraReadout: (snap: StageGameSnap) => Number(snap.metrics.cameraPosZ ?? 8.5),
+      playerXReadout: (snap: StageGameSnap) => Number(snap.metrics.playerX ?? 0),
+    },
+  ] as const;
+  // Linux CI uses SwiftShader for the full-size DPR 2 stage and pixel readbacks.
+  const acceptanceTimeout = process.platform === "linux" && process.env.CI === "true" ? 180_000 : 120_000;
+  for (const params of originalEngines) {
+    it(`${params.label} original work: cold sync + 32 real hot edits (color/scale/camera/speed) + continuous play`, async () => {
+      await runOriginalEngineAcceptance(params, "warm-edits");
+    }, acceptanceTimeout);
+
+    it(`${params.label} original work: 29 negative and race cases on a committed preview`, async () => {
+      await runOriginalEngineAcceptance(params, "negative-cases");
+    }, acceptanceTimeout);
+  }
 
   it("preserves honest pixel-reference fallback on undeclared legacy originals and keeps Clockwork 3D warm point-edit green", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "pm-r6b-legacy-clockwork-"));
