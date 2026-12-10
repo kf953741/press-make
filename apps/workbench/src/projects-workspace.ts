@@ -2937,7 +2937,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
     }
     if (initialComposerStyle !== undefined) {
-      shell.updateStatusChrome();
+      // Instant activation updates the chrome after the prompt and panels are ready.
+      if (!isInstantOriginal) shell.updateStatusChrome();
       shell.setComposerPromptStyle?.(initialComposerStyle);
     }
     if (initialPrompt) {

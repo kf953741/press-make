@@ -1192,6 +1192,37 @@ async function createWorkbenchHostHarness(
     return { x: rect.x + nx * rect.width, y: rect.y + ny * rect.height };
   };
 
+  const openPointEditOverlay = async () => {
+    const toggle = page.locator("#btn-stage-point-edit");
+    await toggle.waitFor({ state: "visible" });
+    const click = await toggle.evaluate((button) => {
+      const box = button.getBoundingClientRect();
+      const x = box.left + box.width / 2;
+      const y = box.top + box.height / 2;
+      if (button.matches(":disabled") || !button.contains(document.elementFromPoint(x, y))) {
+        throw new Error("Point edit button is not ready for a click");
+      }
+      return { x, y };
+    });
+    // This toolbar does not move between edits. Hit-test its actual layout and
+    // send trusted input without waiting for two additional animation frames.
+    await page.mouse.click(click.x, click.y);
+    try {
+      await page.waitForFunction(() => {
+        const overlay = document.querySelector("#point-edit-overlay");
+        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
+        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
+      });
+    } catch (cause) {
+      const state = await page.evaluate(() => ({
+        overlayHidden: document.querySelector("#point-edit-overlay")?.classList.contains("hidden"),
+        hint: document.querySelector("#point-edit-hint-text")?.textContent,
+        toast: document.querySelector("#toast")?.textContent,
+      })).catch(() => null);
+      throw new Error(`Point edit overlay did not open: ${JSON.stringify(state)}`, { cause });
+    }
+  };
+
   let disposePromise: Promise<void> | undefined;
   return {
     host,
@@ -1321,12 +1352,7 @@ async function createWorkbenchHostHarness(
     },
     async pointClickEntity(entityId: string) {
       await clearComposerAttachments();
-      await page.locator("#btn-stage-point-edit").click();
-      await page.waitForFunction(() => {
-        const overlay = document.querySelector("#point-edit-overlay");
-        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
-        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
-      });
+      await openPointEditOverlay();
       // Locate the entity after capture. Opening the overlay and reading a
       // real stage screenshot can span several projections on a busy renderer.
       const proj = await page.evaluate(() =>
@@ -1380,12 +1406,7 @@ async function createWorkbenchHostHarness(
     },
     async pointClickNormalized(nx: number, ny: number) {
       await clearComposerAttachments();
-      await page.locator("#btn-stage-point-edit").click();
-      await page.waitForFunction(() => {
-        const overlay = document.querySelector("#point-edit-overlay");
-        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
-        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
-      });
+      await openPointEditOverlay();
       const pt = await computeViewportPointForNormalized(nx, ny);
       await page.mouse.click(pt.x, pt.y);
       const chip = page.locator("#composer-attachments-row .composer-att-chip").first();
@@ -1396,12 +1417,7 @@ async function createWorkbenchHostHarness(
     },
     async dragRegionNormalized(nx0: number, ny0: number, nx1: number, ny1: number) {
       await clearComposerAttachments();
-      await page.locator("#btn-stage-point-edit").click();
-      await page.waitForFunction(() => {
-        const overlay = document.querySelector("#point-edit-overlay");
-        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
-        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
-      });
+      await openPointEditOverlay();
       const p0 = await computeViewportPointForNormalized(nx0, ny0);
       const p1 = await computeViewportPointForNormalized(nx1, ny1);
       await page.mouse.move(p0.x, p0.y);
