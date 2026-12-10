@@ -41,7 +41,9 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
         status: !error ? 0 : typeof error.code === "number" ? error.code : null,
         stdout,
         stderr,
-        childError: error && `${error.message} (elapsed=${Math.round(performance.now() - startedAt)}ms, killed=${error.killed}, signal=${error.signal ?? "none"})`,
+        childError: error
+          ? `${error.message} (elapsed=${Math.round(performance.now() - startedAt)}ms, killed=${error.killed}, signal=${error.signal ?? "none"})`
+          : undefined,
       });
     });
   });
