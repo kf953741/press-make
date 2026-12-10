@@ -853,19 +853,34 @@ async function measureInstantEntryInWindow(
     return { ...clickPoint, viewportWidth: innerWidth, homePaintWaitMs };
   })()`)) as { x: number; y: number; viewportWidth: number; homePaintWaitMs: number };
 
-  const devtools = win.webContents.debugger;
-  let frameRequested = false;
+  const contents = win.webContents;
+  const devtools = contents.debugger;
+  const verifyOffscreenPaint = process.platform === "darwin" && contents.isOffscreen();
+  devtools.attach("1.3");
+  let paintTimeout: NodeJS.Timeout | undefined;
+  let finishPaint: ((timestamp: number) => void) | undefined;
+  const paintedAt = verifyOffscreenPaint ? new Promise<number>((resolve, reject) => {
+    finishPaint = resolve;
+    paintTimeout = setTimeout(() => reject(new Error("No verified offscreen Workspace bitmap within the smoke deadline")), 5000);
+  }) : undefined;
+  void paintedAt?.catch(() => {});
+  const onWorkspacePaint = (_event: unknown, _dirty: unknown, image: NativeImage) => {
+    const timestamp = performance.timeOrigin + performance.now();
+    if (!workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)) return;
+    contents.off("paint", onWorkspacePaint);
+    clearTimeout(paintTimeout);
+    finishPaint?.(timestamp);
+  };
   const requestWorkspaceFrame = (_event: unknown, method: string, params: { name?: string }) => {
     if (method === "Runtime.bindingCalled" && params.name === "__pmRequestSmokeWorkspaceFrame" && !win.isDestroyed()) {
-      // The hidden offscreen compositor does not have a native display refresh.
-      // Request a frame when the measured workspace is actually ready.
-      win.webContents.invalidate();
-      frameRequested = true;
+      // Observe the actual offscreen output once the verified layout exists.
+      // Starting here keeps frame readbacks out of the project creation path.
+      contents.on("paint", onWorkspacePaint);
+      contents.invalidate();
     }
   };
-  devtools.attach("1.3");
   try {
-    if (process.platform === "darwin") {
+    if (verifyOffscreenPaint) {
       devtools.on("message", requestWorkspaceFrame);
       await devtools.sendCommand("Runtime.addBinding", { name: "__pmRequestSmokeWorkspaceFrame" });
     }
@@ -913,9 +928,16 @@ async function measureInstantEntryInWindow(
       previewRev: number | null;
       timings: { plannerMs?: number; createIpcMs?: number; paintMs: number | null; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
     }>;
-    const { inputAtMs, ...result } = await resultPromise;
-    if (process.platform === "darwin" && !frameRequested) {
-      throw new Error(`Item 95 ${opts.label}: did not receive the offscreen frame request`);
+    const [{ inputAtMs, ...result }, offscreenPaintAt] = await Promise.all([resultPromise, paintedAt]);
+    if (offscreenPaintAt !== undefined) {
+      const workspaceMs = Math.round((offscreenPaintAt - inputAtMs) * 100) / 100;
+      if (workspaceMs + 1 < result.timings.domReadyMs) {
+        throw new Error(`Item 95 ${opts.label}: offscreen Workspace bitmap preceded verified layout`);
+      }
+      console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify({
+        homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings, chromiumPresentationMs: result.workspaceMs,
+      })}`);
+      return { ...result, workspaceMs };
     }
     const bitmap = await win.webContents.capturePage(undefined, { stayHidden: true });
     if (!workspaceFrameHasMarker(bitmap, inputPoint.viewportWidth, markerLeft)) {
@@ -927,6 +949,8 @@ async function measureInstantEntryInWindow(
     })}`);
     return result;
   } finally {
+    clearTimeout(paintTimeout);
+    if (!contents.isDestroyed()) contents.off("paint", onWorkspacePaint);
     devtools.removeListener("message", requestWorkspaceFrame);
     if (!win.isDestroyed()) {
       await win.webContents.executeJavaScript('document.getElementById("pm-smoke-workspace-presented")?.remove()').catch(() => {});
@@ -1972,28 +1996,65 @@ export async function runPackagedSmokeVerification(
       center: { x: number; y: number } | null;
     };
     const clickTheme = async (theme: "light" | "dark", trustedClicks: number) => {
-      if (!uiThemeProbe.center) return false;
-      const zoom = contents.getZoomFactor();
-      const x = Math.round(uiThemeProbe.center.x * zoom);
-      const y = Math.round(uiThemeProbe.center.y * zoom);
-      contents.sendInputEvent({ type: "mouseMove", x, y });
-      contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-      contents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
-      return (await contents.executeJavaScript(`(async () => {
-        const api = window.__PM_WORKBENCH_TEST__;
+      if (!uiThemeProbe.center) return { ok: false, theme: null, trustedClicks: 0 };
+      const center = (await contents.executeJavaScript(`(() => {
         const button = document.getElementById("btn-theme-toggle");
-        const deadline = Date.now() + 1500;
-        while (Date.now() < deadline) {
-          if (api.getState().theme === ${JSON.stringify(theme)} && Number(button.dataset.trustedClicks) === ${trustedClicks}) return true;
-          await new Promise((r) => setTimeout(r, 40));
-        }
-        return false;
-      })()`)) as boolean;
+        const appWindow = document.getElementById("appWindow");
+        if (!button || !appWindow) return null;
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        if (!document.elementFromPoint(x, y)?.closest("#btn-theme-toggle")) return null;
+        // Register before input. Renderer timer polling can lag behind the
+        // native theme IPC when the compositor and the main thread are busy.
+        window.__pmSmokeThemeChange = new Promise((resolve) => {
+          const read = () => ({
+            theme: window.__PM_WORKBENCH_TEST__?.getState().theme ?? null,
+            trustedClicks: Number(button.dataset.trustedClicks),
+          });
+          const finish = (ok) => {
+            clearTimeout(timer);
+            observer.disconnect();
+            resolve({ ok, ...read() });
+          };
+          const observer = new MutationObserver(() => {
+            const current = read();
+            if (current.theme === ${JSON.stringify(theme)} && current.trustedClicks === ${trustedClicks}) finish(true);
+          });
+          observer.observe(appWindow, { attributes: true, attributeFilter: ["data-theme"] });
+          observer.observe(button, { attributes: true, attributeFilter: ["data-trusted-clicks"] });
+          const timer = setTimeout(() => finish(false), 1500);
+        });
+        return { x, y };
+      })()`)) as { x: number; y: number } | null;
+      if (!center) return { ok: false, theme: null, trustedClicks: 0 };
+      await dispatchTrustedClick(params.win, center.x, center.y);
+      return await contents.executeJavaScript(`(() => {
+        const transition = window.__pmSmokeThemeChange;
+        delete window.__pmSmokeThemeChange;
+        return transition;
+      })()`) as { ok: boolean; theme: string | null; trustedClicks: number };
     };
-    const lightClicked = await clickTheme("light", 1);
-    const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
-    const darkClicked = lightClicked && await clickTheme("dark", 2);
-    const nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
+    const debuggerSession = contents.debugger;
+    debuggerSession.attach("1.3");
+    let lightTransition: Awaited<ReturnType<typeof clickTheme>>;
+    let darkTransition: Awaited<ReturnType<typeof clickTheme>> | null;
+    let nativeLightBg: string;
+    let nativeDarkBg: string;
+    try {
+      await debuggerSession.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+      lightTransition = await clickTheme("light", 1);
+      nativeLightBg = params.win.getBackgroundColor().toLowerCase();
+      darkTransition = lightTransition.ok ? await clickTheme("dark", 2) : null;
+      nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
+    } finally {
+      if (debuggerSession.isAttached()) {
+        await debuggerSession.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+        if (debuggerSession.isAttached()) debuggerSession.detach();
+      }
+    }
+    const lightClicked = lightTransition.ok;
+    const darkClicked = darkTransition?.ok === true;
     await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__?.closeAiSettings?.()`);
     record(
       "quiet_workbench_ui_and_theme_switch",
@@ -2006,7 +2067,7 @@ export async function runPackagedSmokeVerification(
         darkClicked &&
         nativeDarkBg === "#121212" &&
         uiThemeProbe.buttons.every((b) => Boolean(b && b.w > 10 && b.h > 10 && b.inBounds)),
-      JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, nativeLightBg, nativeDarkBg }),
+      JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, lightTransition, darkTransition, nativeLightBg, nativeDarkBg }),
     );
 
     // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
