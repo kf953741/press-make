@@ -1389,6 +1389,9 @@ export async function collectViewportQuality(options: {
     const hasStep = (isCustom3D || isCustom2DOrGodot) && await evaluate("typeof " + hook + ".step === 'function'") === true;
     const hasAuditCapturer = profile.engineId === "three-3d" &&
       await evaluate("typeof window.__pmCaptureGameplayAuditFrame === 'function'") === true;
+    const probe = profile.experienceProbe;
+    const usePuzzleGesture = profile.skeletonId === "clockwork-puzzle-pilot" && hasAuditCapturer &&
+      Boolean(probe?.metric && options.replayRepresentativeAction);
     let automaticStepDisabled = false;
     // Capture playing frame before disabling automatic stepping so live-rAF games render naturally,
     // and fall back to a 1-tick armed step for step-driven renderers that only draw inside step().
@@ -1513,7 +1516,9 @@ export async function collectViewportQuality(options: {
 
     await evaluate("(" + recordQualityWindow.toString() + ")()");
     try {
-      if (replay || hasStep) {
+      // Clockwork's step hook takes a named action. The generic steering object
+      // only advances idle ticks there, so capture its declared gesture below.
+      if ((replay || hasStep) && !usePuzzleGesture) {
         let stepped = 0;
         const target = replay ? 34 : 28;
         while (stepped < target) {
@@ -1534,7 +1539,7 @@ export async function collectViewportQuality(options: {
           await waitFrame();
         }
       }
-      if (!frames.inputExercised && options.withGameplayInput) {
+      if (!usePuzzleGesture && !frames.inputExercised && options.withGameplayInput) {
         if (automaticStepDisabled) {
           await evaluate(hook + ".setAutomaticStep(true)");
           automaticStepDisabled = false;
@@ -1594,7 +1599,6 @@ export async function collectViewportQuality(options: {
       });
       refreshUiLayoutAudit();
     }
-    const probe = profile.experienceProbe;
     if (isCustom3D && hasAuditCapturer && probe?.metric && options.replayRepresentativeAction &&
         (profile.gameplayMode === "generic-interactive" || profile.gameplayMode === "sandbox-pointer") &&
         (!frames.playingPng || !frames.actionPng || !hasGameplayMotion(computeViewportFrameMotionStats(frames.playingPng, frames.actionPng)))) {
