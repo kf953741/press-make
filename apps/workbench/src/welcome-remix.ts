@@ -84,6 +84,7 @@ const FEATURED_SKELETON_ORDER: readonly string[] = [
   "toy-warehouse-night-race",
   "reedlight-post",
   "sunlit-cove",
+  "rime-run",
   "neon-survivor",
   "voxel-arena",
   "gate-rush",

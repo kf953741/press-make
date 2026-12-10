@@ -1,0 +1,174 @@
+:root {
+  color-scheme: dark;
+  --paper: #f4f3eb;
+  --muted: #dce8eb;
+  --dark-ink: #243844;
+  --glow: #f2b67f;
+  --warm: #ffe4c0;
+  --control-bg: #152e4269;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body, #stage { width: 100%; height: 100%; margin: 0; }
+body { background: #263b52; overflow: hidden; color: var(--paper); }
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible { outline: 2px solid var(--glow); outline-offset: 5px; }
+#stage { position: relative; overflow: hidden; isolation: isolate; }
+#world, .ride-canvas, .edge-shade { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ride-canvas { display: block; touch-action: none; }
+.edge-shade {
+  pointer-events: none;
+  background: linear-gradient(0deg, #1728456b, transparent 24%, transparent 86%, #16304738);
+  transition: opacity .27s ease;
+}
+[data-phase="menu"] .edge-shade {
+  background:
+    linear-gradient(105deg, #18283cc0 0%, #162a4272 28%, #1e3a4d05 66%),
+    linear-gradient(0deg, #17284567, transparent 22%);
+}
+.intro, .results { position: absolute; inset: 0; }
+.intro {
+  display: flex;
+  align-items: flex-end;
+  padding: clamp(30px, 8.3vw, 104px) clamp(28px, 6.2vw, 110px);
+}
+.intro-copy { max-width: 590px; margin-bottom: clamp(4px, 6vh, 57px); }
+.trail-name {
+  margin: 0 0 12px;
+  color: var(--warm);
+  font-size: 14px;
+  font-weight: 640;
+  letter-spacing: .34em;
+  text-transform: uppercase;
+  text-shadow: 0 2px 18px #203249ba;
+}
+h1, h2 {
+  margin: 0;
+  font-family: "Songti SC", "Noto Serif CJK SC", "Georgia", serif;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  text-wrap: balance;
+}
+h1 {
+  font-size: clamp(62px, 8.9vw, 128px);
+  line-height: .95;
+  text-shadow: 0 4px 32px #2a476751;
+}
+.brief { margin: 24px 0 29px; font-size: clamp(13px, 1.38vw, 18px); line-height: 1.55; color: #f3f1eb; }
+.action {
+  border: 1px solid #faf2df8c;
+  min-width: 155px;
+  border-radius: 5px;
+  padding: 13px 17px;
+  display: inline-flex;
+  justify-content: space-between;
+  gap: 19px;
+  align-items: center;
+  background: #f1e8d5;
+  color: #243442;
+  font-weight: 750;
+  line-height: 1.25;
+}
+.action:hover { background: #fff5e1; }
+.action span { color: #a6633e; font-size: 20px; line-height: 1; }
+.keys { display: flex; flex-wrap: wrap; gap: 11px 17px; align-items: center; margin: 21px 0 0; color: #dce7e8; font-size: 11px; }
+.keys span { display: inline-flex; align-items: center; gap: 5px; }
+kbd {
+  padding: 2px 5px;
+  border: 1px solid #edf4ef4d;
+  border-radius: 3px;
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  background: #182d41a6;
+  color: #fbf4e1;
+}
+.hud { position: absolute; inset: 0; pointer-events: none; text-shadow: 0 2px 8px #0c1e389c; }
+[data-phase="menu"] .hud { visibility: hidden; }
+.checkpoints { position: absolute; left: max(26px, env(safe-area-inset-left)); top: max(25px, env(safe-area-inset-top)); width: min(232px, 56vw); }
+.checkpoint-name { display: flex; justify-content: space-between; gap: 16px; font-size: 12px; font-weight: 720; letter-spacing: .13em; }
+#post-count { font-variant-numeric: tabular-nums; color: var(--warm); }
+.record-bar, .energy-track { background: #1e3b5473; height: 4px; position: relative; margin-top: 11px; border-radius: 3px; }
+#travel, #energy-fill { height: 4px; border-radius: 3px; width: 100%; transform: scaleX(0); transform-origin: left; background: #f4b87c; }
+.record-bar span { position: absolute; left: var(--loc); top: -2.5px; transform: rotate(45deg); width: 9px; height: 9px; border: 1px solid #edf5f0; background: #37546b; border-radius: 1px; }
+.record-bar span.done { background: #ffd19a; border-color: #ffd19a; }
+.navigation {
+  position: absolute; top: max(22px, env(safe-area-inset-top)); left: 50%;
+  transform: translateX(-50%); min-width: 150px; text-align: center;
+}
+#zone-name { font-size: 15px; letter-spacing: .12em; font-weight: 750; color: var(--climate-accent, #b8e0f0); }
+#next-target {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px 4px;
+  margin-top: 5px; border-radius: 14px; background: #1d2c42b0;
+  font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+#next-target[hidden] { display: none; }
+#target-bearing { display: inline-block; color: var(--climate-accent, #b8e0f0); font-size: 17px; line-height: 1; }
+.ride-stat { position: absolute; left: max(31px, env(safe-area-inset-left)); bottom: max(27px, env(safe-area-inset-bottom)); display: flex; align-items: baseline; gap: 8px; }
+#speed { font-size: clamp(45px, 6vw, 76px); font-weight: 730; line-height: 1; letter-spacing: -.045em; font-variant-numeric: tabular-nums; }
+.unit { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: .07em; }
+.energy { position: absolute; right: max(34px, env(safe-area-inset-right)); bottom: max(37px, env(safe-area-inset-bottom)); width: min(185px, 32vw); }
+.energy-read { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 700; letter-spacing: .13em; }
+#energy-fill { transform: scaleX(1); background: linear-gradient(90deg, #ed9569, #f7d39c); }
+.notice {
+  position: absolute; left: 50%; top: max(100px, 15%); transform: translateX(-50%);
+  color: #fff0ce; font-size: clamp(14px, 1.5vw, 20px); font-weight: 730;
+  padding: 7px 12px; border-radius: 4px; white-space: nowrap;
+  background: #23364c8c; text-shadow: 0 1px 2px #12273a;
+}
+.notice:empty { visibility: hidden; }
+.game-actions {
+  position: absolute; right: max(20px, env(safe-area-inset-right)); top: max(17px, env(safe-area-inset-top));
+  display: flex; gap: 8px;
+}
+.game-actions button {
+  width: 40px; height: 40px; border-radius: 50%; padding: 0;
+  background: var(--control-bg); border: 1px solid #e3f5f37a; line-height: 1; font-size: 19px;
+  -webkit-touch-callout: none;
+}
+.game-actions button:hover, .game-actions button[aria-pressed="true"]:hover { background: #1c374fc4; }
+.game-actions button[aria-pressed="true"] { color: #b1c8d2; }
+[data-phase="menu"] #pause { display: none; }
+.results {
+  justify-items: start; align-content: end; display: grid;
+  padding: clamp(30px, 7vw, 100px);
+  background: linear-gradient(104deg, #152841c9, #172e4688 32%, transparent 78%);
+}
+#result-title { font-size: clamp(39px, 6vw, 85px); margin: 3px 0 23px; }
+#result-data { font-size: 14px; color: var(--warm); font-variant-numeric: tabular-nums; margin: 0; }
+#unsupported { position: absolute; top: 50%; width: 100%; text-align: center; padding: 14px; margin: 0; }
+.touch { display: none; }
+.touch, .touch *, .game-actions { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+@media (pointer: coarse), (max-width: 650px) {
+  .intro { padding: 26px 25px max(60px, calc(env(safe-area-inset-bottom) + 28px)); background: linear-gradient(0deg,#172840d9,transparent 64%); }
+  .intro-copy { margin: 0; }
+  h1 { font-size: clamp(46px, 14.5vw, 76px); }
+  .trail-name { font-size: 12px; }
+  .brief { margin: 20px 0 22px; }
+  .keys { display: none; }
+  .game-actions { gap: 6px; }
+  .game-actions button { width: 42px; height: 42px; }
+  .checkpoints { left: 17px; top: max(22px,env(safe-area-inset-top)); width: min(184px,43vw); }
+  .checkpoint-name { font-size: 11px; }
+  .navigation { top: max(70px, calc(env(safe-area-inset-top) + 55px)); }
+  .notice { top: max(131px, 19%); }
+  .ride-stat { left: 21px; bottom: max(164px,calc(env(safe-area-inset-bottom) + 142px)); }
+  .energy { right: 20px; bottom: max(169px,calc(env(safe-area-inset-bottom) + 147px)); }
+  .touch {
+    position: absolute; left: 13px; right: 13px; bottom: max(18px,env(safe-area-inset-bottom));
+    align-items: end; justify-content: space-between; gap: 8px; touch-action: none;
+  }
+  [data-phase="playing"] .touch { display: flex; }
+  .touch button {
+    border: 1px solid #e7f4fb8a; border-radius: 13px; width: clamp(46px,14.0vw,61px); height: 55px;
+    padding: 0; font-size: 26px; font-weight: 630; background: #253f5aa3; touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .touch button.is-down { background: #f3d3a9; color: var(--dark-ink); border-color: #fff3d3; }
+  .touch-stack { display: grid; gap: 7px; }
+  .touch-abilities, .touch-side { display: flex; gap: 7px; }
+  .touch-abilities button { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .edge-shade { transition: none; }
+}

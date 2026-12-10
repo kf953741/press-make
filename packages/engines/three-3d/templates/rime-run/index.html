@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#253b50">
+  <meta name="color-scheme" content="dark">
+  <title>折风雪道 · Rime Run</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <main id="stage" data-phase="menu">
+    <div id="world"></div>
+    <div class="edge-shade" aria-hidden="true"></div>
+    <section class="intro" id="intro" aria-labelledby="title">
+      <div class="intro-copy">
+        <p class="trail-name">Rime Run</p>
+        <h1 id="title">折风雪道</h1>
+        <p class="brief">沿气候环舱的内壁滑行，穿过雪地、草甸和沙地，记录三个测风点。</p>
+        <button class="action" id="btn-start" type="button" data-pressmake-start>出发 <span aria-hidden="true">↗</span></button>
+        <p class="keys">
+          <span><kbd>W A S D</kbd> 滑行</span>
+          <span><kbd>空格</kbd> 跳跃</span>
+          <span><kbd>Shift</kbd> 长按喷推</span>
+          <span><kbd>R</kbd> 重开</span>
+        </p>
+      </div>
+    </section>
+    <div class="hud" id="hud" aria-hidden="true">
+      <section class="checkpoints" aria-label="测风进度">
+        <div class="checkpoint-name">测风记录 <span id="post-count">0 / 3</span></div>
+        <div class="record-bar">
+          <div id="travel"></div>
+          <span style="--loc:24%"></span><span style="--loc:54%"></span><span style="--loc:81%"></span>
+        </div>
+      </section>
+      <div class="navigation">
+        <div id="zone-name">雪地</div>
+        <div id="next-target">
+          <span id="target-bearing" aria-hidden="true">↑</span>
+          <span id="target-name"></span>
+        </div>
+      </div>
+      <div class="notice" id="notice" aria-live="polite"></div>
+      <div class="ride-stat">
+        <span id="speed">0</span><span class="unit">km/h</span>
+      </div>
+      <div class="energy">
+        <div class="energy-read"><span>推力</span><span id="energy-number">100%</span></div>
+        <div class="energy-track"><div id="energy-fill"></div></div>
+      </div>
+    </div>
+    <div class="game-actions">
+      <button type="button" id="pause" aria-label="暂停" title="暂停">Ⅱ</button>
+      <button type="button" id="mute" aria-label="静音" title="静音">♫</button>
+    </div>
+    <section class="results" id="results" hidden aria-labelledby="result-title">
+      <p id="result-data"></p>
+      <h2 id="result-title"></h2>
+      <button type="button" class="action" id="continue">继续 <span aria-hidden="true">↗</span></button>
+    </section>
+    <div class="touch" id="touch">
+      <div class="touch-stack">
+        <button id="touch-go" data-control="go" type="button" title="前进" aria-label="前进">↑</button>
+        <button id="touch-brake" data-control="brake" type="button" title="刹车" aria-label="刹车">↓</button>
+      </div>
+      <div class="touch-abilities">
+        <button id="touch-jump" data-control="jump" type="button">跳</button>
+        <button id="touch-boost" data-control="boost" type="button">推</button>
+      </div>
+      <div class="touch-side">
+        <button id="touch-left" data-control="left" type="button" title="向左" aria-label="向左">←</button>
+        <button id="touch-right" data-control="right" type="button" title="向右" aria-label="向右">→</button>
+      </div>
+    </div>
+    <p id="unsupported" role="status" hidden>开启浏览器的 WebGL2 后即可进入环舱。</p>
+  </main>
+  <script type="module" src="./assets/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+Pine_1, Pine_2 and Pine_5 from Stylized Nature MegaKit Standard
+Quaternius — CC0 1.0 Universal
+https://quaternius.com/packs/stylizednaturemegakit.html
+https://creativecommons.org/publicdomain/zero/1.0/
+Repacked for local glTF loading. The game adds an original accumulated snow material.
