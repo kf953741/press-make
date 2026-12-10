@@ -30,10 +30,10 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
 
   const cliBin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const runCli = (args: string[]) => spawnSync(process.execPath, [cliBin, ...args], { encoding: "utf8", timeout: 45_000 });
-  // Let browser/server cleanup in the parent drain while the CLI subprocess plays.
   const runPlaytestCli = (args: string[]) => new Promise<{
     status: number | null; stdout: string; stderr: string; childError: string | undefined;
   }>((resolve) => {
+    const startedAt = performance.now();
     execFile(process.execPath, [cliBin, "playtest", ...args], {
       encoding: "utf8", timeout: 45_000, maxBuffer: 1024 * 1024,
     }, (error, stdout, stderr) => {
@@ -41,7 +41,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
         status: !error ? 0 : typeof error.code === "number" ? error.code : null,
         stdout,
         stderr,
-        childError: error?.message,
+        childError: error && `${error.message} (elapsed=${Math.round(performance.now() - startedAt)}ms, killed=${error.killed}, signal=${error.signal ?? "none"})`,
       });
     });
   });
@@ -149,10 +149,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(statusRes.exitCode).toBe(0);
     expect(statusRes.stdout).toContain("My Sunlit Cove");
 
-    // P1-4: Standalone `pressmake playtest` command with seed=0!
-    const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
-    expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
-    expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
+    // Start standalone Chromium runs before the in-process CLI creates its own browser.
     for (const extra of [[], ["--require-quality=deliverable"]] as const) {
       const json = await runPlaytestCli([projDir, "--seed", "0", "--json", ...extra]);
       expect(json.status, `playtest ${extra.join(" ")} failed: ${json.childError ?? ""}\nSTDOUT:\n${json.stdout}\nSTDERR:\n${json.stderr}`).toBe(0);
@@ -178,6 +175,10 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     } finally {
       await writeFile(audioPath, origAudio, "utf8");
     }
+
+    const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
+    expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
+    expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
 
     // Commit verified v1 (picks up user's edited index.html!)
     const commitRes = await runCliCommand(["commit", projDir, "--message", "Initial Sunlit Cove"]);

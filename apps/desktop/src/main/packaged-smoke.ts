@@ -5,7 +5,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { BrowserWindow, app, session, type Session } from "electron";
+import { BrowserWindow, app, session, type NativeImage, type Session } from "electron";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -535,10 +535,14 @@ async function dispatchTrustedClick(win: BrowserWindow, x: number, y: number): P
 }
 
 function watchWorkspacePresentation(win: BrowserWindow, viewportWidth: number, markerLeft: number) {
+  const contents = win.webContents;
+  const offscreen = contents.isOffscreen();
   let timeout: NodeJS.Timeout | undefined;
+  let onFrame: (image: NativeImage) => void;
+  const onPaint = (_event: unknown, _dirty: unknown, image: NativeImage) => onFrame(image);
   const presentedAt = new Promise<number>((resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error("No presented macOS workspace frame within the smoke deadline")), 5000);
-    win.webContents.beginFrameSubscription(false, (image) => {
+    timeout = setTimeout(() => reject(new Error("No presented workspace frame within the smoke deadline")), 5000);
+    onFrame = (image) => {
       const receivedAt = performance.timeOrigin + performance.now();
       const scale = image.getSize().width / viewportWidth;
       if (image.isEmpty() || scale <= 0) return;
@@ -551,14 +555,18 @@ function watchWorkspacePresentation(win: BrowserWindow, viewportWidth: number, m
         clearTimeout(timeout);
         resolve(receivedAt);
       }
-    });
+    };
+    if (offscreen) contents.on("paint", onPaint);
+    else contents.beginFrameSubscription(false, onFrame);
   });
   void presentedAt.catch(() => {});
   return {
     presentedAt,
     stop: () => {
       clearTimeout(timeout);
-      if (!win.isDestroyed()) win.webContents.endFrameSubscription();
+      if (contents.isDestroyed()) return;
+      if (offscreen) contents.off("paint", onPaint);
+      else contents.endFrameSubscription();
     },
   };
 }
@@ -587,13 +595,11 @@ async function measureInstantEntryInWindow(
   previewRev: number | null;
 }> {
   win.focus();
-  const nativePresentation = process.platform === "darwin";
   // Retain a distinct marker location even when a sample reloads the Workbench.
   const markerLeft = nextWorkspaceMarkerLeft;
-  if (nativePresentation) nextWorkspaceMarkerLeft += 32;
+  nextWorkspaceMarkerLeft += 32;
   const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
-    const nativePresentation = ${nativePresentation};
     const markerLeft = ${markerLeft};
     const appWin = document.getElementById("appWindow");
     if (opts.returnHomeFirst && appWin?.getAttribute("data-surface") !== "home") {
@@ -793,15 +799,13 @@ async function measureInstantEntryInWindow(
               (stageRect?.width ?? 0) > 100 &&
               (stageRect?.height ?? 0) > 100
             ) {
-              if (nativePresentation) {
-                // Only a frame of the verified workspace can display this marker.
-                const marker = document.createElement("div");
-                marker.id = "pm-smoke-workspace-presented";
-                marker.setAttribute("aria-hidden", "true");
-                marker.style.cssText = "position:fixed;left:" + markerLeft + "px;top:8px;width:24px;height:12px;" +
-                  "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646";
-                document.body.append(marker);
-              }
+              // Only a frame of the verified workspace can display this marker.
+              const marker = document.createElement("div");
+              marker.id = "pm-smoke-workspace-presented";
+              marker.setAttribute("aria-hidden", "true");
+              marker.style.cssText = "position:fixed;left:" + markerLeft + "px;top:8px;width:24px;height:12px;" +
+                "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646";
+              document.body.append(marker);
               succeed({
                 ms: Math.round((performance.now() - t0) * 100) / 100,
                 inputAtMs: performance.timeOrigin + t0, identity, rafCount, longestFrameGapMs,
@@ -823,7 +827,7 @@ async function measureInstantEntryInWindow(
           inspectWorkspace();
           if (!settled) workspaceFrame = requestAnimationFrame(pollFrame);
         };
-        if (nativePresentation && appWin) {
+        if (appWin) {
           workspaceObserver = new MutationObserver(inspectWorkspace);
           workspaceObserver.observe(appWin, { attributes: true, childList: true, characterData: true, subtree: true });
         }
@@ -843,7 +847,7 @@ async function measureInstantEntryInWindow(
   let presentation: ReturnType<typeof watchWorkspacePresentation> | undefined;
   try {
     await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
-    if (nativePresentation) presentation = watchWorkspacePresentation(win, inputPoint.viewportWidth, markerLeft);
+    presentation = watchWorkspacePresentation(win, inputPoint.viewportWidth, markerLeft);
     if (opts.submitWithEnter) {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
@@ -885,12 +889,12 @@ async function measureInstantEntryInWindow(
       previewRev: number | null;
       timings: { plannerMs?: number; createIpcMs?: number; rafCount: number; longestFrameGapMs: number };
     }>;
-    const [{ inputAtMs, ...result }, presentedAt] = await Promise.all([resultPromise, presentation?.presentedAt]);
-    const workspaceMs = presentedAt === undefined ? result.workspaceMs : Math.round((presentedAt - inputAtMs) * 100) / 100;
+    const [{ inputAtMs, ...result }, presentedAt] = await Promise.all([resultPromise, presentation.presentedAt]);
+    const workspaceMs = Math.round((presentedAt - inputAtMs) * 100) / 100;
     if (workspaceMs + 1 < result.workspaceMs) {
       throw new Error(`Item 95 ${opts.label}: presented frame ${workspaceMs}ms preceded the ${result.workspaceMs}ms workspace readiness`);
     }
-    const timings = presentedAt === undefined ? result.timings : { ...result.timings, domReadyMs: result.workspaceMs };
+    const timings = { ...result.timings, domReadyMs: result.workspaceMs };
     console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify(timings)}`);
     return { ...result, workspaceMs };
   } finally {

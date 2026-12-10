@@ -231,6 +231,7 @@ interface StageGameSnap {
 interface ComposerTiming {
   submitAt: number | null;
   receipt: { operationId: string; appliedRevision: number; at: number } | null;
+  hostCalls: Array<{ method: string; start: number; end: number }>;
   toastChanges: number;
 }
 
@@ -1091,14 +1092,26 @@ async function createWorkbenchHostHarness(
 
   await page.addInitScript(() => {
     if (window !== window.top) return;
-    const call = (method: string, arg?: unknown) =>
-      (window as unknown as { __pmHostCall: (m: string, a?: unknown) => Promise<unknown> }).__pmHostCall(method, arg);
-    const timing: ComposerTiming = { submitAt: null, receipt: null, toastChanges: 0 };
+    const timing: ComposerTiming = { submitAt: null, receipt: null, hostCalls: [], toastChanges: 0 };
+    const call = (method: string, arg?: unknown) => {
+      const pending = (window as unknown as { __pmHostCall: (m: string, a?: unknown) => Promise<unknown> }).__pmHostCall(method, arg);
+      if (timing.submitAt === null || timing.receipt || ![
+        "getCreatorSessionState", "resolveDeclaredNaturalLanguageEdit", "dispatchEditCommand", "ackStageRevision",
+      ].includes(method)) return pending;
+      const submittedAt = timing.submitAt;
+      const start = window.performance.now() - submittedAt;
+      return pending.finally(() => {
+        if (timing.submitAt !== submittedAt) return;
+        const end = window.performance.now() - submittedAt;
+        timing.hostCalls.push({ method, start: Math.round(start * 100) / 100, end: Math.round(end * 100) / 100 });
+      });
+    };
     Object.assign(window, { __PM_E2E_COMPOSER_TIMING__: timing });
     document.addEventListener("click", (event) => {
       if (event.target instanceof Element && event.target.closest("#btn-composer-send")) {
         timing.submitAt = window.performance.now();
         timing.receipt = null;
+        timing.hostCalls = [];
       }
     }, true);
     document.addEventListener("DOMContentLoaded", () => {
@@ -2393,10 +2406,13 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         expect(cwClick.mode, JSON.stringify(cwProjection)).toBe("direct_entity");
 
         const cwAck = await cwHarness.submitComposerAndAwaitLiveAck("把这个改成天蓝色");
+        const hostCalls = await cwHarness.page.evaluate(() =>
+          (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__.hostCalls);
         console.info(
           `[R6-B E2E Clockwork-Regression] renderer=${timingGate.renderer} gate=${timingGate.tier} | ` +
             `gear-a clickToLabel=${cwClick.clickToVisibleLabelMs}ms (<=${timingGate.clickLabelMs}ms) | ` +
-            `submitToHostAck=${cwAck.submitToHostAckMs}ms (<=${timingGate.submitAckMs}ms) | legacyUndeclaredFallback=ok`,
+            `submitToHostAck=${cwAck.submitToHostAckMs}ms (<=${timingGate.submitAckMs}ms) | legacyUndeclaredFallback=ok | ` +
+            `hostCalls=${JSON.stringify(hostCalls)}`,
         );
         expect(cwClick.clickToVisibleLabelMs).toBeLessThanOrEqual(timingGate.clickLabelMs);
         expect(cwAck.submitToHostAckMs).toBeLessThanOrEqual(timingGate.submitAckMs);
