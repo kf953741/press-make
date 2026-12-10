@@ -523,6 +523,17 @@ async function readMarkerProjectJson(workspaceDir: string): Promise<{ projectId?
   }
 }
 
+async function dispatchTrustedClick(win: BrowserWindow, x: number, y: number): Promise<void> {
+  const devtools = win.webContents.debugger;
+  await devtools.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await devtools.sendCommand("Input.dispatchMouseEvent", {
+    type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1,
+  });
+  await devtools.sendCommand("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1,
+  });
+}
+
 async function measureInstantEntryInWindow(
   win: BrowserWindow,
   opts: {
@@ -754,25 +765,7 @@ async function measureInstantEntryInWindow(
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
     } else {
-      const x = Math.round(inputPoint.x);
-      const y = Math.round(inputPoint.y);
-      await devtools.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      await devtools.sendCommand("Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x,
-        y,
-        button: "left",
-        buttons: 1,
-        clickCount: 1,
-      });
-      await devtools.sendCommand("Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x,
-        y,
-        button: "left",
-        buttons: 0,
-        clickCount: 1,
-      });
+      await dispatchTrustedClick(win, Math.round(inputPoint.x), Math.round(inputPoint.y));
     }
     const result = (await win.webContents.executeJavaScript(`(async () => {
       const pendingFrame = window.__pmItem95WorkspaceFrame;
@@ -2033,8 +2026,15 @@ export async function runPackagedSmokeVerification(
       iframeCount: number;
     };
 
-    const realClickMatrix: Array<{ zoom: number; mobile: boolean; clearedBefore: boolean; ratioOk: boolean; hitId: string | null }> = [];
+    const realClickMatrix: Array<{
+      zoom: number; mobile: boolean; clearedBefore: boolean; hitId: string | null; trustedClick: boolean;
+      target: { ok: boolean; ratioOk: boolean; zoomOk: boolean; cssX: number; cssY: number };
+    }> = [];
+    const baseDpr = (await params.win.webContents.executeJavaScript("window.devicePixelRatio")) as number;
+    const pickDebugger = params.win.webContents.debugger;
+    pickDebugger.attach("1.3");
     try {
+      await pickDebugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
       for (const zoom of [1, 1.25, 1.5]) {
         params.win.webContents.setZoomFactor(zoom);
         for (const mobile of [false, true]) {
@@ -2050,9 +2050,14 @@ export async function runPackagedSmokeVerification(
             const api = window.__PM_WORKBENCH_TEST__;
             const frame = document.getElementById("stage-frame");
             const frameBox = frame.parentElement;
+            const overlay = document.getElementById("pick-overlay");
             const deadline = Date.now() + 4000;
             let ratioOk = false;
+            let zoomOk = false;
+            window.__pmSmokeStageClick?.abort();
+            window.__pmSmokeTrustedStageClick = false;
             while (Date.now() < deadline) {
+              zoomOk = Math.abs(window.devicePixelRatio - ${baseDpr * zoom}) < 0.02;
               const rect = api.getStageBoxRect();
               const ratio = rect.height > 0 ? rect.width / rect.height : 0;
               ratioOk = Math.abs(ratio - (${mobile} ? 9 / 16 : 16 / 9)) <= 0.03;
@@ -2061,52 +2066,54 @@ export async function runPackagedSmokeVerification(
                 Math.abs(proj.viewport.cssWidth - frame.clientWidth) <= 2 &&
                 Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2;
               // Read the projection after the iframe has resized and its width transition has settled.
-              if (ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
+              if (zoomOk && ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
                 const boat = proj.objects.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
                 if (boat) {
                   const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
                   const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
-                  return { ok: true, ratioOk, cssX, cssY };
+                  if (document.elementFromPoint(cssX, cssY) === overlay) {
+                    const click = new AbortController();
+                    window.__pmSmokeStageClick = click;
+                    overlay.addEventListener("click", (event) => {
+                      window.__pmSmokeTrustedStageClick = event.isTrusted;
+                    }, { once: true, signal: click.signal });
+                    return { ok: true, ratioOk, zoomOk, cssX, cssY };
+                  }
                 }
               }
               await new Promise((r) => setTimeout(r, 40));
             }
-            return { ok: false, ratioOk, cssX: 0, cssY: 0 };
-          })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
+            return { ok: false, ratioOk, zoomOk, cssX: 0, cssY: 0 };
+          })()`)) as (typeof realClickMatrix)[number]["target"];
 
           let hitId: string | null = null;
+          let trustedClick = false;
           if (clearedBefore && targetCoords.ok) {
-            const dipX = Math.round(targetCoords.cssX * zoom);
-            const dipY = Math.round(targetCoords.cssY * zoom);
-            params.win.webContents.sendInputEvent({
-              type: "mouseDown",
-              x: dipX,
-              y: dipY,
-              button: "left",
-              clickCount: 1,
-            });
-            params.win.webContents.sendInputEvent({
-              type: "mouseUp",
-              x: dipX,
-              y: dipY,
-              button: "left",
-              clickCount: 1,
-            });
+            // CDP takes CSS viewport coordinates and acknowledges each input event.
+            await dispatchTrustedClick(params.win, targetCoords.cssX, targetCoords.cssY);
             const pickDeadline = Date.now() + 1200;
             while (Date.now() < pickDeadline && !hitId) {
               await new Promise((r) => setTimeout(r, 60));
-              hitId = (await params.win.webContents.executeJavaScript(
-                `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
-              )) as string | null;
+              ({ hitId, trustedClick } = (await params.win.webContents.executeJavaScript(`({
+                hitId: window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null,
+                trustedClick: window.__pmSmokeTrustedStageClick === true,
+              })`)) as { hitId: string | null; trustedClick: boolean });
             }
           }
-          realClickMatrix.push({ zoom, mobile, clearedBefore, ratioOk: targetCoords.ratioOk, hitId });
+          realClickMatrix.push({ zoom, mobile, clearedBefore, target: targetCoords, hitId, trustedClick });
         }
       }
     } finally {
+      if (pickDebugger.isAttached()) {
+        await pickDebugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+        if (pickDebugger.isAttached()) pickDebugger.detach();
+      }
       params.win.webContents.setZoomFactor(1);
       await params.win.webContents.executeJavaScript(`(() => {
         const api = window.__PM_WORKBENCH_TEST__;
+        window.__pmSmokeStageClick?.abort();
+        delete window.__pmSmokeStageClick;
+        delete window.__pmSmokeTrustedStageClick;
         api.clearSelection();
         api.setMobileAspect(false);
         api.setPickMode(false);
@@ -2123,7 +2130,8 @@ export async function runPackagedSmokeVerification(
         bridgeSetup.tunedBoost === 2.05 &&
         bridgeSetup.iframeCount === 1 &&
         realClickMatrix.length === 6 &&
-        realClickMatrix.every((c) => c.clearedBefore && c.ratioOk && c.hitId === "hero-sailboat"),
+        realClickMatrix.every((c) => c.clearedBefore && c.target.ok && c.target.ratioOk && c.target.zoomOk &&
+          c.trustedClick && c.hitId === "hero-sailboat"),
       JSON.stringify({ ...bridgeSetup, realClickMatrix }),
     );
 
