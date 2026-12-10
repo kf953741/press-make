@@ -105,14 +105,22 @@ it("waitForPlaytestBootReady genuinely waits in real Chromium until delayed 600m
     await syncPage.setContent(`<!doctype html><html><body><canvas id="c"></canvas><script>
       window.__pmReady = false;
       window.__pmReadyAt = 0;
+      let timerStarted = false;
       window.__PRESSMAKE__ = {
-        isReady: () => window.__pmReady,
+        isReady: () => {
+          // Start the fixture delay on the first poll so navigation and IPC
+          // scheduling before waitForPlaytestBootReady cannot spend its budget.
+          if (!timerStarted) {
+            timerStarted = true;
+            setTimeout(() => {
+              window.__pmReady = true;
+              window.__pmReadyAt = performance.now();
+            }, 600);
+          }
+          return window.__pmReady;
+        },
         getSnapshot: () => ({ phase: "menu", tick: 0 }),
       };
-      setTimeout(() => {
-        window.__pmReady = true;
-        window.__pmReadyAt = performance.now();
-      }, 600);
     </script></body></html>`);
 
     const syncStart = performance.now();
@@ -134,15 +142,15 @@ it("waitForPlaytestBootReady genuinely waits in real Chromium until delayed 600m
     await asyncPage.setContent(`<!doctype html><html><body><canvas id="c"></canvas><script>
       window.__pmAsyncResolved = false;
       window.__pmAsyncReadyAt = 0;
-      const pendingReady = new Promise((resolve) => {
-        setTimeout(() => {
-          window.__pmAsyncResolved = true;
-          window.__pmAsyncReadyAt = performance.now();
-          resolve(true);
-        }, 600);
-      });
+      let pendingReady;
       window.__PRESSMAKE__ = {
-        isReady: () => pendingReady,
+        isReady: () => pendingReady ??= new Promise((resolve) => {
+          setTimeout(() => {
+            window.__pmAsyncResolved = true;
+            window.__pmAsyncReadyAt = performance.now();
+            resolve(true);
+          }, 600);
+        }),
         getSnapshot: () => ({ phase: "menu", tick: 0 }),
       };
     </script></body></html>`);
