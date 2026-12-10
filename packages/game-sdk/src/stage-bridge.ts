@@ -1130,11 +1130,22 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         if (msg.type === "pm:bridge:point_edit_frame") {
           const projection = api.buildProjection();
           const contentRect = readGameCanvasRect(projection.viewport);
+          // Derive the hit from these exact objects, before the next simulation tick.
+          const { normX, normY } = msg;
+          const pointHit = typeof normX === "number" && typeof normY === "number" ? {
+            normX,
+            normY,
+            object: pickStageObjectsAt(projection.objects, normX, normY, {
+              hitPadding: defaultHitPadding,
+              depthOrder: defaultDepthOrder,
+            })[0] ?? null,
+          } : undefined;
           port.postMessage({
             ...projection,
             viewport: { ...projection.viewport, ...(contentRect ? { contentRect } : {}) },
             type: "pm:bridge:point_edit_frame",
             ...withReq,
+            ...(pointHit ? { pointHit } : {}),
           });
           return;
         }

@@ -116,6 +116,12 @@ export interface BridgeStageProjectionSnapshot extends StageProjectionSnapshot {
   objects: BridgeProjectedStageObject[];
 }
 
+export interface BridgePointEditFrame {
+  readonly frame: BridgeStageProjectionSnapshot;
+  // Older previews return the frame alone and use the existing tick-qualified pick.
+  readonly hit?: BridgeProjectedStageObject | null;
+}
+
 export function hasCompleteStageObjectList(projection: BridgeStageProjectionSnapshot): boolean {
   if (projection.objectListIncomplete) return false;
   const seen = new Set<string>();
@@ -775,13 +781,25 @@ export class PreviewBridgeClient {
   }
 
   async readPointEditFrame(): Promise<BridgeStageProjectionSnapshot | null> {
+    return (await this.readPointEditFrameWithHit())?.frame ?? null;
+  }
+
+  async readPointEditFrameWithHit(point?: { normX: number; normY: number }): Promise<BridgePointEditFrame | null> {
     if (!this.supportsPointEditFrame) return null;
     const generation = this.connectSeq;
-    const result = await this.callPort({ type: "pm:bridge:point_edit_frame" }, 250);
+    const result = await this.callPort({ type: "pm:bridge:point_edit_frame", ...point }, 250);
     if (generation !== this.connectSeq) return null;
-    const snap = result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
-    this.objectListIncomplete = !snap || snap.objectListIncomplete === true;
-    return snap;
+    const frame = result?.type === "pm:bridge:point_edit_frame" ? parseStageProjectionSnapshot(result) : null;
+    this.objectListIncomplete = !frame || frame.objectListIncomplete === true;
+    if (!frame) return null;
+    if (!point || !result || !("pointHit" in result)) return { frame };
+    const hit = result.pointHit as { normX?: unknown; normY?: unknown; object?: unknown } | null;
+    return {
+      frame,
+      hit: !this.objectListIncomplete && hit?.normX === point.normX && hit.normY === point.normY
+        ? parseProjectedStageObject(hit.object)
+        : null,
+    };
   }
 
   async select(objectId: string | null): Promise<string | null> {

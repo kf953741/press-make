@@ -95,12 +95,17 @@ describe("Preview bridge object identity and layers", () => {
       expect(await bridge.connect({ targetWindow, targetOrigin: "http://127.0.0.1", nonce: "review-proof" }))
         .toMatchObject({ mode: "connected" });
       await vi.waitFor(() => expect(bridge.getLastProjection()?.objects[0]?.zIndex).toBe(10));
+      const sameFrameHit = await bridge.readPointEditFrameWithHit({ normX: 0.5, normY: 0.5 });
+      expect(sameFrameHit?.hit).toEqual(sameFrameHit?.frame.objects[0]);
+      expect(sameFrameHit?.hit).toMatchObject({ objectId: "hero", zIndex: 10 });
 
       objects = [background, actor];
       expect(runtime.pickAt(0.5, 0.5)?.zIndex).toBe(10);
       const frame = await bridge.readPointEditFrame();
       expect(frame?.objects[0]?.zIndex).toBe(0);
       expect(frame?.objectListIncomplete).toBe(true);
+      await expect(bridge.readPointEditFrameWithHit({ normX: 0.5, normY: 0.5 }))
+        .resolves.toMatchObject({ frame: { objectListIncomplete: true }, hit: null });
       // The last broadcast still describes the earlier, unambiguous frame.
       expect(bridge.getLastProjection()?.objectListIncomplete).toBeUndefined();
       const patch = { color: "#ef4444" };

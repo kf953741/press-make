@@ -5,7 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { deflateSync } from "node:zlib";
 import { chromium, type Browser, type Frame, type Page } from "playwright-core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import {
   PlaytestEvidenceSchema,
   type BuiltArtifact,
@@ -1179,6 +1179,7 @@ async function createWorkbenchHostHarness(
     return { x: rect.x + nx * rect.width, y: rect.y + ny * rect.height };
   };
 
+  let disposePromise: Promise<void> | undefined;
   return {
     host,
     page,
@@ -1485,14 +1486,17 @@ async function createWorkbenchHostHarness(
         composerValueAfter,
       };
     },
-    async dispose() {
-      trackNavigations = false;
-      void getWorkbenchApi;
-      void lastPreviewInfo;
-      await page.close().catch(() => {});
-      await workbenchServer.close().catch(() => {});
-      await host.stopPreview().catch(() => {});
-      await host.closeProject().catch(() => {});
+    dispose() {
+      disposePromise ??= (async () => {
+        trackNavigations = false;
+        void getWorkbenchApi;
+        void lastPreviewInfo;
+        await page.close().catch(() => {});
+        await workbenchServer.close().catch(() => {});
+        await host.stopPreview().catch(() => {});
+        await host.closeProject().catch(() => {});
+      })();
+      return disposePromise;
     },
   };
 }
@@ -1623,6 +1627,8 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     const otherProjectDir = path.join(rootDir, "other-game");
 
     const harness = await createWorkbenchHostHarness(browser);
+    // Vitest can report a wall-clock timeout while the timed promise is still running.
+    onTestFinished(() => harness.dispose());
     try {
       // 1. Create a second project briefly so we have a real distinct projectSnapshot for project-switch race check
       const otherCreated = await harness.host.createProject({
@@ -2297,6 +2303,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
     const clockworkDir = path.join(rootDir, "clockwork-3d");
 
     const harness = await createWorkbenchHostHarness(browser);
+    onTestFinished(() => harness.dispose());
     try {
       // 1. Legacy undeclared original Phaser 2D project => pixel_reference, 0 local writes, clean AI fallback
       const legacy = await harness.host.createProject({

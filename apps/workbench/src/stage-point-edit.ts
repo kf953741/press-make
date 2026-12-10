@@ -8,6 +8,7 @@ import {
 } from "@pressmake/protocol";
 import {
   hasCompleteStageObjectList,
+  type BridgePointEditFrame,
   type BridgeProjectedStageObject,
   type PointEditFrameIdentity,
 } from "./bridge-client.js";
@@ -178,6 +179,7 @@ export interface StagePointEditControllerDeps {
   readonly getMountGeneration: () => number;
   readonly getCurrentPreview: () => PreviewSessionInfo | null;
   readonly readBridgeFrame: () => Promise<StageProjectionSnapshot | null>;
+  readonly readBridgeFrameWithHit?: (normX: number, normY: number) => Promise<BridgePointEditFrame | null>;
   readonly pickBridgeObject: (normX: number, normY: number, frame: PointEditFrameIdentity) => Promise<ProjectedStageObject | null>;
   readonly captureStageFrame: (rect: { x: number; y: number; width: number; height: number }) => Promise<{
     dataUrl: string | null;
@@ -1593,9 +1595,11 @@ export function createStagePointEditController(
       contentRect: activeSession.contentRect,
     });
 
-    let selectedMatch: ReturnType<typeof buildVerifiedSelectedObject> = null;
-    let verifiedEntityBinding: VerifiedPointEditEntityBinding | undefined;
-    let resolvedProjection = activeSession.projection;
+    let resolvedHit: {
+      selected: NonNullable<ReturnType<typeof buildVerifiedSelectedObject>>;
+      binding: VerifiedPointEditEntityBinding;
+      frame: StageProjectionSnapshot;
+    } | null = null;
     const projection = activeSession.projection;
     const point = selection.normalizedPoint;
     if (point && activeSession.projectionChangedDuringCapture) {
@@ -1603,8 +1607,10 @@ export function createStagePointEditController(
       return;
     }
     // Send the ordered stage read before encoding the independent reference crop.
-    const firstFrameRequest = selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content"
-      ? deps.readBridgeFrame()
+    const firstFrameRequest: Promise<BridgePointEditFrame | null> | undefined =
+      selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content"
+      ? (deps.readBridgeFrameWithHit?.(point.x, point.y) ??
+        deps.readBridgeFrame().then((frame) => frame ? { frame } : null))
       : undefined;
     // A crop error may exit before the read is awaited.
     void firstFrameRequest?.catch(() => {});
@@ -1632,74 +1638,80 @@ export function createStagePointEditController(
     }
 
     if (firstFrameRequest && point && projection) {
+      const bindHit = (hit: ProjectedStageObject | null, frame: StageProjectionSnapshot): typeof resolvedHit => {
+        const selected = buildVerifiedSelectedObject(hit, frame.sceneId, selection.normalizedRect, selection.interactionKind);
+        if (!selected) return null;
+        const binding = buildVerifiedPointEditEntityBinding({
+          hit,
+          stableObjectRef: selected.stableObjectRef,
+          projectSessionId: activeSession.projectSessionId,
+          preview: activeSession.preview,
+          mountGeneration: activeSession.mountGeneration,
+          coordSpace: activeSession.coordSpace,
+          normalizedPoint: point,
+          projection: frame,
+        });
+        return binding ? { selected, binding, frame } : null;
+      };
       try {
-        const firstFrame = await firstFrameRequest;
+        const frameRead = await firstFrameRequest;
+        const firstFrame = frameRead?.frame;
         if (!isSelectionCurrent(activeSession) || (firstFrame && !matchesStablePointEditProjection(firstFrame, projection))) {
           rejectStale(activeSession.sessionSeq);
           return;
         }
-        let frame: StageProjectionSnapshot = firstFrame ?? projection;
-        let previousTick = frame.tick;
-        for (let attempt = 0; attempt < 12; attempt++) {
-          if (attempt >= 4) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 4));
-          }
-          const { sceneId, seed, tick, phase, appliedRevision } = frame;
-          // All requests are independently qualified by the bridge. A slow
-          // renderer may advance several ticks before servicing the same port.
-          const tickWindow = Math.max(2, Math.min(8, tick - previousTick + 1));
-          const ticks = Array.from({ length: tickWindow + 1 }, (_, i) => tick + i);
-          const hits = Promise.all(ticks.map(async (pickTick) => ({
-            pickTick,
-            hit: await deps.pickBridgeObject(point.x, point.y, {
-              sceneId, seed, tick: pickTick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
-            }),
-          })));
-          if (!isSelectionCurrent(activeSession)) {
-            rejectStale(activeSession.sessionSeq);
-            return;
-          }
-          // The read is sent after the picks on the same ordered stage port.
-          const [candidates, live] = await Promise.all([hits, deps.readBridgeFrame()]);
-          const picked = candidates.find(({ hit }) => hit !== null);
-          if (!isSelectionCurrent(activeSession) || (live && !matchesStablePointEditProjection(live, frame))) {
-            rejectStale(activeSession.sessionSeq);
-            return;
-          }
-          if (!live) break;
-
-          const selected = buildVerifiedSelectedObject(picked?.hit ?? null, sceneId, selection.normalizedRect, selection.interactionKind);
-          if (picked && selected && live.tick >= picked.pickTick) {
-            const pickedFrame = picked.pickTick === tick ? frame : { ...frame, tick: picked.pickTick };
-            const binding = buildVerifiedPointEditEntityBinding({
-              hit: picked.hit,
-              stableObjectRef: selected.stableObjectRef,
-              projectSessionId: activeSession.projectSessionId,
-              preview: activeSession.preview,
-              mountGeneration: activeSession.mountGeneration,
-              coordSpace: activeSession.coordSpace,
-              normalizedPoint: point,
-              projection: pickedFrame,
-            });
-            if (binding) {
-              selectedMatch = selected;
-              verifiedEntityBinding = binding;
-              resolvedProjection = pickedFrame;
-              break;
+        if (frameRead?.hit !== undefined) {
+          resolvedHit = bindHit(frameRead.hit, frameRead.frame);
+        } else {
+          // Older exports do not return a hit with the projection.
+          let frame: StageProjectionSnapshot = firstFrame ?? projection;
+          let previousTick = frame.tick;
+          for (let attempt = 0; attempt < 12; attempt++) {
+            if (attempt >= 4) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 4));
             }
+            const { sceneId, seed, tick, phase, appliedRevision } = frame;
+            // All requests are independently qualified by the bridge. A slow
+            // renderer may advance several ticks before servicing the same port.
+            const tickWindow = Math.max(2, Math.min(8, tick - previousTick + 1));
+            const ticks = Array.from({ length: tickWindow + 1 }, (_, i) => tick + i);
+            const hits = Promise.all(ticks.map(async (pickTick) => ({
+              pickTick,
+              hit: await deps.pickBridgeObject(point.x, point.y, {
+                sceneId, seed, tick: pickTick, phase, ...(appliedRevision !== undefined ? { appliedRevision } : {}),
+              }),
+            })));
+            if (!isSelectionCurrent(activeSession)) {
+              rejectStale(activeSession.sessionSeq);
+              return;
+            }
+            // The read is sent after the picks on the same ordered stage port.
+            const [candidates, live] = await Promise.all([hits, deps.readBridgeFrame()]);
+            const picked = candidates.find(({ hit }) => hit !== null);
+            if (!isSelectionCurrent(activeSession) || (live && !matchesStablePointEditProjection(live, frame))) {
+              rejectStale(activeSession.sessionSeq);
+              return;
+            }
+            if (!live) break;
+
+            if (picked && live.tick >= picked.pickTick) {
+              const pickedFrame = picked.pickTick === tick ? frame : { ...frame, tick: picked.pickTick };
+              resolvedHit = bindHit(picked.hit, pickedFrame);
+              if (resolvedHit) break;
+            }
+            const hasCandidateAtPoint = live.objects.some(
+              (o) =>
+                o.visible !== false &&
+                o.screenBounds &&
+                point.x >= o.screenBounds.x &&
+                point.x <= o.screenBounds.x + o.screenBounds.w &&
+                point.y >= o.screenBounds.y &&
+                point.y <= o.screenBounds.y + o.screenBounds.h,
+            );
+            if (picked || live.tick === tick || !hasCandidateAtPoint) break;
+            previousTick = tick;
+            frame = live;
           }
-          const hasCandidateAtPoint = live.objects.some(
-            (o) =>
-              o.visible !== false &&
-              o.screenBounds &&
-              point.x >= o.screenBounds.x &&
-              point.x <= o.screenBounds.x + o.screenBounds.w &&
-              point.y >= o.screenBounds.y &&
-              point.y <= o.screenBounds.y + o.screenBounds.h,
-          );
-          if (picked || live.tick === tick || !hasCandidateAtPoint) break;
-          previousTick = tick;
-          frame = live;
         }
       } catch {
         // The crop remains useful when the frame-qualified bridge pick is unavailable.
@@ -1710,6 +1722,9 @@ export function createStagePointEditController(
       return;
     }
 
+    const resolvedProjection = resolvedHit?.frame ?? activeSession.projection;
+    const selectedMatch = resolvedHit?.selected;
+    const verifiedEntityBinding = resolvedHit?.binding;
     const sample: StagePointEditSample = {
       projectSessionId: activeSession.projectSessionId,
       mountGeneration: activeSession.mountGeneration,
