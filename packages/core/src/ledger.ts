@@ -921,7 +921,11 @@ export class LocalLedger {
     }
   }
 
-  createProject(meta: ProjectMeta, initialPolicy?: ProjectPlaytestPolicy): ProjectPointers {
+  createProject(
+    meta: ProjectMeta,
+    initialPolicy?: ProjectPlaytestPolicy,
+    initializationLeaseId?: string,
+  ): ProjectPointers {
     const now = meta.createdAt;
     this.db
       .prepare(
@@ -931,7 +935,7 @@ export class LocalLedger {
           active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
           playtest_profile_json, expected_suite_version,
           published_rev, published_digest_label, worker_epoch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, ?, ?, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
       )
       .run(
         meta.projectId,
@@ -943,6 +947,8 @@ export class LocalLedger {
         meta.worldTheme ?? null,
         meta.sceneAuditPolicy ? JSON.stringify(SceneAuditPolicySchema.parse(meta.sceneAuditPolicy)) : null,
         meta.servingProfile,
+        initializationLeaseId ?? null,
+        initializationLeaseId === undefined ? null : process.pid,
         initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
         now,
@@ -1646,6 +1652,26 @@ export class LocalLedger {
         )
         .run(sourceRev, JSON.stringify(parsedSnap), now, projectId);
     });
+  }
+
+  /** Saves the durable source baseline and releases the unpublished project's initialization lease atomically. */
+  completeProjectInitialization(
+    projectId: string,
+    leaseId: string,
+    sourceRev: string,
+    sessionSnapshot: SessionSnapshot,
+  ): void {
+    const snapshot = sanitizeSessionSnapshotVisibleText(SessionSnapshotSchema.parse(sessionSnapshot), "storage");
+    const updated = this.db.prepare(`
+      UPDATE projects
+      SET baseline_source_rev = ?, baseline_session_json = ?, active_attempt_id = NULL,
+          active_owner_pid = NULL, updated_at = ?
+      WHERE project_id = ? AND active_attempt_id = ? AND active_owner_pid = ? AND cas_version = 0
+        AND preview_rev IS NULL AND baseline_source_rev IS NULL AND baseline_session_json IS NULL
+    `).run(sourceRev, JSON.stringify(snapshot), new Date().toISOString(), projectId, leaseId, process.pid);
+    if (updated.changes !== 1) {
+      throw new LedgerConflictError(`Project "${projectId}" lost its initialization lease before saving the baseline`);
+    }
   }
 
   /** Advances an uninitialized project's source baseline under a maintenance lease. */
