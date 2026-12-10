@@ -719,24 +719,29 @@ async function measureInstantEntryInWindow(
           lastFrameAtMs = now;
           const ws = document.getElementById("creator-workspace");
           const topName = document.getElementById("top-project-name")?.textContent?.trim();
-          const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
-          const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
-          const identity = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
           if (
             appWin?.getAttribute("data-surface") === "workspace" &&
             ws &&
             !ws.hidden &&
             !ws.hasAttribute("inert") &&
-            topName === opts.expectedTitle &&
-            identity?.id && identity.id !== previous?.id &&
-            identity.name === opts.expectedTitle && identity.previewRev === null &&
-            (chatRect?.width ?? 0) > 100 &&
-            (chatRect?.height ?? 0) > 100 &&
-            (stageRect?.width ?? 0) > 100 &&
-            (stageRect?.height ?? 0) > 100
+            topName === opts.expectedTitle
           ) {
-            succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity, rafCount, longestFrameGapMs });
-            return;
+            // Avoid forcing layout or cloning the Workbench state while the form
+            // is still creating the project. Check both panes on the candidate frame.
+            const chatRect = ws.querySelector(".chat-pane")?.getBoundingClientRect();
+            const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+            const identity = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
+            if (
+              identity?.id && identity.id !== previous?.id &&
+              identity.name === opts.expectedTitle && identity.previewRev === null &&
+              (chatRect?.width ?? 0) > 100 &&
+              (chatRect?.height ?? 0) > 100 &&
+              (stageRect?.width ?? 0) > 100 &&
+              (stageRect?.height ?? 0) > 100
+            ) {
+              succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity, rafCount, longestFrameGapMs });
+              return;
+            }
           }
           if (performance.now() > deadline) {
             fail("Timed out waiting for instant workspace paint:");
@@ -867,6 +872,12 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   try {
     await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
     await waitForWorkbenchReady(win);
+    if (useMacDesktopWindow) {
+      app.focus({ steal: true });
+      win.focus();
+      const visibility = await win.webContents.executeJavaScript("document.visibilityState");
+      console.log("[item95] Native macOS window", { visible: win.isVisible(), focused: win.isFocused(), visibility });
+    }
   } catch (err) {
     await dispose();
     throw err;
@@ -1611,6 +1622,108 @@ export async function runPackagedSmokeVerification(
         !rendererProbe.hasProcess,
       JSON.stringify(rendererProbe),
     );
+
+    // Measure fresh-process entry before any of the real dual-viewport gameplay
+    // workloads run. Park the parent's Workbench while the child owns the desktop.
+    const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
+    const workbenchUrl = params.win.webContents.getURL();
+    await params.win.loadURL("about:blank");
+    const item95Root = path.join(smokeTempRoot, "item95-e2e");
+    const item95UserData = path.join(item95Root, "userData");
+    const item95Projects = path.join(item95Root, "projects");
+    const phase1Out = path.join(item95Root, "phase1-report.json");
+    const phase2Out = path.join(item95Root, "phase2-report.json");
+    await Promise.all([
+      mkdir(item95UserData, { recursive: true }),
+      mkdir(item95Projects, { recursive: true }),
+    ]);
+    const phase1Exit = await spawnItem95SmokeChild({
+      isPackaged: params.isPackaged,
+      phase: "phase1",
+      userDataDir: item95UserData,
+      projectsRoot: item95Projects,
+      reportPath: phase1Out,
+    });
+    const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
+    if (phase1Exit !== 0 || !phase1Report.ok) {
+      throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
+    }
+    const phase2Exit = await spawnItem95SmokeChild({
+      isPackaged: params.isPackaged,
+      phase: "phase2",
+      userDataDir: item95UserData,
+      projectsRoot: item95Projects,
+      reportPath: phase2Out,
+      expectPath: phase1Out,
+    });
+    const phase2Report = JSON.parse(await readFile(phase2Out, "utf8")) as Item95Phase2Report;
+    if (phase2Exit !== 0 || !phase2Report.ok) {
+      throw new Error(`Item 95 phase2 failed (exit=${phase2Exit}): ${phase2Report.error ?? "unknown"}`);
+    }
+    const rawMs = phase1Report.samples.map((s) => s.workspaceMs);
+    const sortedMs = [...rawMs].sort((a, b) => a - b);
+    const maxMs = sortedMs.at(-1) ?? Infinity;
+    const p50Ms = computeSmokePercentile(sortedMs, 0.5);
+    const p95Ms = computeSmokePercentile(sortedMs, 0.95);
+    const allUnder1000ms = rawMs.length >= 6 && rawMs.every((ms) => ms > 0 && ms < 1000);
+    const f1Samples = phase1Report.samples.filter((s) => s.label.includes("f1"));
+    const f1RoutingOk = f1Samples.length >= 2 && f1Samples.every((s) => s.engineId === "three-3d" && s.name === "写实 F1 赛车游戏");
+    const activeRenameAllOk = Object.values(phase1Report.activeRenameChecks).every(Boolean);
+    const inactiveRenameAllOk = Object.values(phase1Report.inactiveRenameChecks).every(Boolean);
+    const phase2AllOk =
+      phase2Report.bootEnhanceCalls === 0 &&
+      phase2Report.bootAgentTurnCalls === 0 &&
+      phase2Report.ledgerNameMatches &&
+      phase2Report.markerNameMatches &&
+      phase2Report.sameDevIno &&
+      phase2Report.recentListsRenamedActive &&
+      phase2Report.recentListsRenamedInactive &&
+      phase2Report.hubActiveNameMatches &&
+      phase2Report.hubActiveLiteralImgZeroNodes &&
+      phase2Report.hubInactiveNameMatches &&
+      phase2Report.reopenedSameIdentity &&
+      phase2Report.reopenedTopNameMatches &&
+      phase2Report.reopenedDocumentTitleMatches &&
+      phase2Report.reopenedNativeTitleMatches &&
+      phase2Report.keylessImageRestoredAcrossRestart &&
+      phase2Report.keylessPromptRestoredAcrossRestart &&
+      phase2Report.zeroAutoAiCallsAfterReopen;
+    const item95Summary = {
+      samples: phase1Report.samples.map((s) => ({
+        label: s.label,
+        tier: s.tier,
+        connected: s.connected,
+        hasImage: s.hasImage,
+        engineId: s.engineId,
+        workspaceMs: s.workspaceMs,
+      })),
+      maxMs,
+      p50Ms,
+      p95Ms,
+      enhancePromptCalls: phase1Report.enhancePromptCalls,
+      agentTurnCalls: phase1Report.agentTurnCalls,
+      receivedAttachmentNames: phase1Report.receivedAttachmentNames,
+      f1RoutingOk,
+      keylessPhase1Ok: phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1,
+      activeRenameChecks: phase1Report.activeRenameChecks,
+      inactiveRenameChecks: phase1Report.inactiveRenameChecks,
+      phase2Report,
+    };
+    record(
+      item95Check,
+      allUnder1000ms &&
+        f1RoutingOk &&
+        phase1Report.enhancePromptCalls === 0 &&
+        phase1Report.agentTurnCalls === 1 &&
+        phase1Report.receivedAttachmentNames.includes("item95-connected-ref.png") &&
+        phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1 &&
+        activeRenameAllOk &&
+        inactiveRenameAllOk &&
+        phase2AllOk,
+      JSON.stringify(item95Summary),
+    );
+    await params.win.loadURL(workbenchUrl);
+    await waitForWorkbenchReady(params.win);
 
     // Fail a real IPC create request before it can allocate a project. The renderer
     // must retain the draft and make the still-open dialog actionable after rejection.
@@ -3275,107 +3388,6 @@ export async function runPackagedSmokeVerification(
     const sharedShipCheck = startCheck("desktop_shared_ship_verification");
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
     record(sharedShipCheck, true, sharedShip);
-
-    // 25. Item 95: Real Electron instant workspace entry (< 1000ms rAF across cold/warm/after-previous/image/F1),
-    // live active-turn titlebar rename + inactive Hub rename + genuine 2nd Electron process persistence verification!
-    const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
-    // The remaining work runs in fresh Electron processes. Release the parent
-    // Workbench renderer before measuring trusted submit-to-workspace latency.
-    await params.win.loadURL("about:blank");
-    const item95Root = path.join(smokeTempRoot, "item95-e2e");
-    const item95UserData = path.join(item95Root, "userData");
-    const item95Projects = path.join(item95Root, "projects");
-    const phase1Out = path.join(item95Root, "phase1-report.json");
-    const phase2Out = path.join(item95Root, "phase2-report.json");
-    await Promise.all([
-      mkdir(item95UserData, { recursive: true }),
-      mkdir(item95Projects, { recursive: true }),
-    ]);
-    const phase1Exit = await spawnItem95SmokeChild({
-      isPackaged: params.isPackaged,
-      phase: "phase1",
-      userDataDir: item95UserData,
-      projectsRoot: item95Projects,
-      reportPath: phase1Out,
-    });
-    const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
-    if (phase1Exit !== 0 || !phase1Report.ok) {
-      throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
-    }
-    const phase2Exit = await spawnItem95SmokeChild({
-      isPackaged: params.isPackaged,
-      phase: "phase2",
-      userDataDir: item95UserData,
-      projectsRoot: item95Projects,
-      reportPath: phase2Out,
-      expectPath: phase1Out,
-    });
-    const phase2Report = JSON.parse(await readFile(phase2Out, "utf8")) as Item95Phase2Report;
-    if (phase2Exit !== 0 || !phase2Report.ok) {
-      throw new Error(`Item 95 phase2 failed (exit=${phase2Exit}): ${phase2Report.error ?? "unknown"}`);
-    }
-    const rawMs = phase1Report.samples.map((s) => s.workspaceMs);
-    const sortedMs = [...rawMs].sort((a, b) => a - b);
-    const maxMs = sortedMs.at(-1) ?? Infinity;
-    const p50Ms = computeSmokePercentile(sortedMs, 0.5);
-    const p95Ms = computeSmokePercentile(sortedMs, 0.95);
-    const allUnder1000ms = rawMs.length >= 6 && rawMs.every((ms) => ms > 0 && ms < 1000);
-    const f1Samples = phase1Report.samples.filter((s) => s.label.includes("f1"));
-    const f1RoutingOk = f1Samples.length >= 2 && f1Samples.every((s) => s.engineId === "three-3d" && s.name === "写实 F1 赛车游戏");
-    const activeRenameAllOk = Object.values(phase1Report.activeRenameChecks).every(Boolean);
-    const inactiveRenameAllOk = Object.values(phase1Report.inactiveRenameChecks).every(Boolean);
-    const phase2AllOk =
-      phase2Report.bootEnhanceCalls === 0 &&
-      phase2Report.bootAgentTurnCalls === 0 &&
-      phase2Report.ledgerNameMatches &&
-      phase2Report.markerNameMatches &&
-      phase2Report.sameDevIno &&
-      phase2Report.recentListsRenamedActive &&
-      phase2Report.recentListsRenamedInactive &&
-      phase2Report.hubActiveNameMatches &&
-      phase2Report.hubActiveLiteralImgZeroNodes &&
-      phase2Report.hubInactiveNameMatches &&
-      phase2Report.reopenedSameIdentity &&
-      phase2Report.reopenedTopNameMatches &&
-      phase2Report.reopenedDocumentTitleMatches &&
-      phase2Report.reopenedNativeTitleMatches &&
-      phase2Report.keylessImageRestoredAcrossRestart &&
-      phase2Report.keylessPromptRestoredAcrossRestart &&
-      phase2Report.zeroAutoAiCallsAfterReopen;
-    const item95Summary = {
-      samples: phase1Report.samples.map((s) => ({
-        label: s.label,
-        tier: s.tier,
-        connected: s.connected,
-        hasImage: s.hasImage,
-        engineId: s.engineId,
-        workspaceMs: s.workspaceMs,
-      })),
-      maxMs,
-      p50Ms,
-      p95Ms,
-      enhancePromptCalls: phase1Report.enhancePromptCalls,
-      agentTurnCalls: phase1Report.agentTurnCalls,
-      receivedAttachmentNames: phase1Report.receivedAttachmentNames,
-      f1RoutingOk,
-      keylessPhase1Ok: phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1,
-      activeRenameChecks: phase1Report.activeRenameChecks,
-      inactiveRenameChecks: phase1Report.inactiveRenameChecks,
-      phase2Report,
-    };
-    record(
-      item95Check,
-      allUnder1000ms &&
-        f1RoutingOk &&
-        phase1Report.enhancePromptCalls === 0 &&
-        phase1Report.agentTurnCalls === 1 &&
-        phase1Report.receivedAttachmentNames.includes("item95-connected-ref.png") &&
-        phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1 &&
-        activeRenameAllOk &&
-        inactiveRenameAllOk &&
-        phase2AllOk,
-      JSON.stringify(item95Summary),
-    );
 
     const summary = {
       ok: true,
