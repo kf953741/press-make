@@ -2667,9 +2667,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(failEv.verificationLevel).toBe("failed");
   }, 60_000);
 
-  it("verifies host AnalyserNode audio, flags silent fake audio, and blocks undersized (<36px) touch controls on custom 2D games", async () => {
-    const buildRichCustom2d = async (dirName: string, opts: { audioMode: "real" | "silent-fake"; tinyTouchButton?: boolean }) => {
-      const html = `<!doctype html>
+  async function buildRichCustom2d(dirName: string, opts: { audioMode: "real" | "silent-fake"; tinyTouchButton?: boolean }) {
+    const html = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
@@ -2799,16 +2798,18 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
   </script>
 </body>
 </html>`;
-      return buildArtifactFromHtml(path.join(tmpRoot, dirName), html);
-    };
+    return buildArtifactFromHtml(path.join(tmpRoot, dirName), html);
+  }
 
-    const custom2dProfile: PlaytestProfile = {
-      ...DUAL_PROFILE,
-      skeletonId: "blank",
-      archetypeId: "custom-2d-runtime",
-      defaultSeed: 42,
-      defaultSceneId: "custom-2d",
-    };
+  const custom2dProfile: PlaytestProfile = {
+    ...DUAL_PROFILE,
+    skeletonId: "blank",
+    archetypeId: "custom-2d-runtime",
+    defaultSeed: 42,
+    defaultSceneId: "custom-2d",
+  };
+
+  it("verifies real host AnalyserNode audio on a custom 2D game", async () => {
     const runner = new PlaywrightPlaytestRunner();
 
     const realAudioArt = await buildRichCustom2d("custom-2d-real-audio", { audioMode: "real" });
@@ -2820,7 +2821,10 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(realEv.qualityAssessment?.archetypeId).toBe("custom-2d-runtime");
     expect(realEv.qualityAssessment?.tier).toBe("deliverable");
     expect(realEv.qualityAssessment?.checks.find((c) => c.id === "audio_responsiveness")?.detail).toContain("hostAudioVerified=true");
+  }, 60_000);
 
+  it("rejects custom 2D audio telemetry without audible host AnalyserNode output", async () => {
+    const runner = new PlaywrightPlaytestRunner();
     const fakedAudioArt = await buildRichCustom2d("custom-2d-fake-audio", { audioMode: "silent-fake" });
     const fakeEv = await runner.run({
       artifact: fakedAudioArt, profile: custom2dProfile, seed: 42, startSceneId: "custom-2d",
@@ -2831,7 +2835,10 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(fakeAudioDetail).toMatch(/silent output/i);
     expect(fakeEv.qualityAssessment?.checks.find(c => c.id === "audio_responsiveness")?.passed).toBe(false);
     expect(fakeEv.promotable).toBe(false);
+  }, 60_000);
 
+  it("blocks undersized (<36px) touch controls on a custom 2D game", async () => {
+    const runner = new PlaywrightPlaytestRunner();
     const tinyTouchArt = await buildRichCustom2d("custom-2d-tiny-touch", { audioMode: "real", tinyTouchButton: true });
     const tinyEv = await runner.run({
       artifact: tinyTouchArt, profile: custom2dProfile, seed: 42, startSceneId: "custom-2d",
