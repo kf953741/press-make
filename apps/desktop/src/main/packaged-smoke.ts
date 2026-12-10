@@ -802,6 +802,7 @@ async function measureInstantEntryInWindow(
               });
               elementObserver.observe({ type: "element" });
               document.body.append(marker);
+              window.__pmRequestSmokeWorkspaceFrame?.("ready");
               return;
             }
           }
@@ -835,8 +836,21 @@ async function measureInstantEntryInWindow(
   })()`)) as { x: number; y: number; viewportWidth: number };
 
   const devtools = win.webContents.debugger;
+  let frameRequested = false;
+  const requestWorkspaceFrame = (_event: unknown, method: string, params: { name?: string }) => {
+    if (method === "Runtime.bindingCalled" && params.name === "__pmRequestSmokeWorkspaceFrame" && !win.isDestroyed()) {
+      // The hidden offscreen compositor does not have a native display refresh.
+      // Request a frame when the measured workspace is actually ready.
+      win.webContents.invalidate();
+      frameRequested = true;
+    }
+  };
   devtools.attach("1.3");
   try {
+    if (process.platform === "darwin") {
+      devtools.on("message", requestWorkspaceFrame);
+      await devtools.sendCommand("Runtime.addBinding", { name: "__pmRequestSmokeWorkspaceFrame" });
+    }
     await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     if (opts.submitWithEnter) {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
@@ -882,6 +896,9 @@ async function measureInstantEntryInWindow(
       timings: { plannerMs?: number; createIpcMs?: number; paintMs: number | null; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
     }>;
     const { inputAtMs, ...result } = await resultPromise;
+    if (process.platform === "darwin" && !frameRequested) {
+      throw new Error(`Item 95 ${opts.label}: did not receive the offscreen frame request`);
+    }
     const bitmap = await win.webContents.capturePage(undefined, { stayHidden: true });
     if (!workspaceFrameHasMarker(bitmap, inputPoint.viewportWidth, markerLeft)) {
       throw new Error(`Item 95 ${opts.label}: the presented workspace marker was missing from the renderer bitmap`);
@@ -890,6 +907,7 @@ async function measureInstantEntryInWindow(
     console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify({ ...result.timings, bitmapAtMs })}`);
     return result;
   } finally {
+    devtools.removeListener("message", requestWorkspaceFrame);
     if (!win.isDestroyed()) {
       await win.webContents.executeJavaScript('document.getElementById("pm-smoke-workspace-presented")?.remove()').catch(() => {});
     }
@@ -1659,10 +1677,10 @@ export async function runPackagedSmokeVerification(
   const redactSmokeError = (message: string) => params.redactSensitiveText(message, smokeSecrets);
 
   const checks: Record<string, { ok: boolean; detail: string }> = {};
-  const record = (name: string, ok: boolean, detail: string) => {
+  const record = (name: string, ok: boolean, detail: string, abortOnFailure = true) => {
     checks[name] = { ok, detail };
     traceStep(`${ok ? "PASS" : "FAIL"} ${name}: ${detail}`);
-    if (!ok) {
+    if (!ok && abortOnFailure) {
       throw new Error(`Smoke check "${name}" failed: ${detail}`);
     }
   };
@@ -1808,6 +1826,8 @@ export async function runPackagedSmokeVerification(
         inactiveRenameAllOk &&
         phase2AllOk,
       JSON.stringify(item95Summary),
+      // Keep the performance failure and collect the remaining installation evidence.
+      false,
     );
     await params.win.loadURL(workbenchUrl);
     await waitForWorkbenchReady(params.win);
@@ -3475,6 +3495,9 @@ export async function runPackagedSmokeVerification(
     const sharedShipCheck = startCheck("desktop_shared_ship_verification");
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
     record(sharedShipCheck, true, sharedShip);
+
+    const failedCheck = Object.entries(checks).find(([, check]) => !check.ok);
+    if (failedCheck) throw new Error(`Smoke check "${failedCheck[0]}" failed: ${failedCheck[1].detail}`);
 
     const summary = {
       ok: true,
