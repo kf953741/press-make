@@ -246,7 +246,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       gameplayMode: "action",
       strategies: ["reference", "weak", "idle"],
     });
-    expect(balancedReport.ok).toBe(true);
+    expect(balancedReport.ok, JSON.stringify(balancedReport.perSeed, null, 2)).toBe(true);
     expect(balancedReport.firstFeedbackTick).not.toBeNull();
     expect(balancedReport.firstFeedbackTick!).toBeGreaterThanOrEqual(1);
     expect(balancedReport.idleDegradedOrFailed).toBe(true);

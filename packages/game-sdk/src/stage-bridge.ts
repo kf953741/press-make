@@ -638,6 +638,13 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     return appliedCount;
   };
 
+  const readStateSummary = () => options.getStateSummary?.() ?? {
+    sceneId: "main",
+    seed: 0,
+    phase: "playing" as const,
+    tick: 0,
+  };
+
   const api: StageDirectEditBridge = {
     getObjects() {
       runInitialHydration();
@@ -1001,12 +1008,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     },
 
     buildProjection() {
-      const summary = options.getStateSummary?.() ?? {
-        sceneId: "main",
-        seed: 0,
-        phase: "playing",
-        tick: 0,
-      };
+      const summary = readStateSummary();
       const win = globalThis as unknown as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number };
       const viewport = summary.viewport ?? {
         cssWidth: typeof win.innerWidth === "number" && win.innerWidth > 0 ? win.innerWidth : 1280,
@@ -1101,10 +1103,13 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
           const normX = typeof msg.normX === "number" ? msg.normX : -1;
           const normY = typeof msg.normY === "number" ? msg.normY : -1;
           const expected = msg.expectedFrame as Partial<StageProjectionPayload> | undefined;
-          const projection = expected ? api.buildProjection() : undefined;
-          const frame = projection && {
-            sceneId: projection.sceneId, seed: projection.seed, tick: projection.tick,
-            phase: projection.phase, appliedRevision: projection.appliedRevision,
+          if (expected) runInitialHydration();
+          const summary = expected ? readStateSummary() : undefined;
+          // Frame-qualified requests often target an adjacent tick. Check the identity
+          // before projecting any objects, then project once for a matching pick.
+          const frame = summary && {
+            sceneId: summary.sceneId, seed: summary.seed, tick: summary.tick,
+            phase: summary.phase, appliedRevision: lastAppliedRevision,
           };
           const sameFrame = !expected || (frame &&
             frame.sceneId === expected.sceneId && frame.seed === expected.seed && frame.tick === expected.tick &&

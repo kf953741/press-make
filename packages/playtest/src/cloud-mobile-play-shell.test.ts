@@ -877,7 +877,8 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
     browser = await chromium.launch({
       headless: true,
       ...(resolved.executablePath ? { executablePath: resolved.executablePath } : {}),
-      args: [...chromiumPlatformArgs(), ...webglPolicy.renderingArgs],
+      // Chrome Headless Shell does not enable site isolation by default on every OS.
+      args: [...chromiumPlatformArgs(), ...webglPolicy.renderingArgs, "--site-per-process"],
     });
   }, 120_000);
 

@@ -398,9 +398,11 @@ describe("Browser-bound game UI evidence", () => {
       let tick = 0, hp = 100, trail = 100, damageTick = 0, phase = 'menu', attack = false;
       const renderAll = () => {
         const w = window.innerWidth, h = window.innerHeight;
-        renderer.setSize(w, h);
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
+        if (renderer.domElement.width !== w || renderer.domElement.height !== h) {
+          renderer.setSize(w, h);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+        }
         document.querySelector('#btn-start').hidden = phase !== 'menu';
         document.querySelector('#hud').hidden = phase !== 'playing';
         barrier.visible = phase === 'playing' && Boolean(window.__pmCoverFighters);
@@ -424,12 +426,14 @@ describe("Browser-bound game UI evidence", () => {
         setAutomaticStep() {},
         restart,
         step(count) {
+          const previousHp = hp, previousTrail = trail;
           for (let i = 0; i < count; i++) {
             tick++;
             if (attack) { hp = 62; damageTick = tick; attack = false; }
             if (hp < 100 && tick - damageTick >= 12) trail = hp;
-            renderAll();
           }
+          // These are the only simulated state changes that affect the fixture's pixels.
+          if (hp !== previousHp || trail !== previousTrail) renderAll();
         },
         getSnapshot() {
           // Intentionally report BOGUS oversized declared screenBounds (0.60 height) to prove 3D body check ignores declared boxes!

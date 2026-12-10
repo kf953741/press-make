@@ -176,11 +176,21 @@ jobs:
         run: pnpm build
 
       - name: Run browser gate shard (${{ matrix.shard }})
-        run: pnpm run ${{ matrix.script }}
+        shell: bash
+        run: |
+          # These shards run independent Chromium renderers and measure frame/tick evidence.
+          # Keep each file's browser workload on a single runner at a time on macOS CI.
+          if [ "$RUNNER_OS" = "macOS" ] && [[ "${{ matrix.shard }}" =~ ^(host-core|playtest-core|workbench-cli)$ ]]; then
+            pnpm run ${{ matrix.script }} --no-file-parallelism
+          else
+            pnpm run ${{ matrix.script }}
+          fi
 
   package-and-smoke:
     name: Desktop Package & Smoke (${{ matrix.label }})
-    needs: [plan, unit-and-typecheck, browser-gates]
+    # Packaging builds its own checkout. Run install smoke independently so a failed
+    # browser shard cannot hide its result. All jobs still determine workflow status.
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -219,18 +229,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dmg=$(ls apps/desktop/release/*.dmg | head -n 1)
+          sw_vers
+          test "$(uname -m)" = arm64
+          installers=(apps/desktop/release/*.dmg)
+          test "${#installers[@]}" -eq 1
+          dmg="${installers[0]}"
           test -f "$dmg"
           mount="$RUNNER_TEMP/pressmake-dmg"
           installed="$RUNNER_TEMP/pressmake-installed/Press Make.app"
           mkdir -p "$mount" "$(dirname "$installed")"
+          echo "Mounting $dmg"
           hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly
           trap 'hdiutil detach "$mount" || true' EXIT
           ditto "$mount/Press Make.app" "$installed"
-          if find "$installed" -iname "*playwright*" | grep -q .; then
+          echo "Copied Press Make.app to $installed"
+          hdiutil detach "$mount"
+          trap - EXIT
+          if [ -n "$(find "$installed" -iname "*playwright*" -print -quit)" ]; then
             echo "ERROR: playwright leaked into macOS .app bundle!"
             exit 1
           fi
+          echo "Launching the installed app with a new userData directory"
           node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$installed/Contents/MacOS/Press Make"
 
       - name: Verify Windows NSIS silent install, packaged smoke, overwrite upgrade & silent uninstall
