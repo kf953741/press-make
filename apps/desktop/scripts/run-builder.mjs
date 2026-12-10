@@ -4,11 +4,10 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { readLocalSigningIdentity } from "./verify-mac-app.mjs";
+import { resolveMacSigning } from "./verify-mac-app.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
-const stageDir = path.join(desktopDir, "build-stage");
 
 const args = process.argv.slice(2);
 const isDirOnly = args.includes("--dir");
@@ -24,7 +23,8 @@ async function runNodeScript(scriptPath, scriptArgs, cwd, env, hideMacIdentity =
   });
   if (hideMacIdentity) {
     const signingValues = [
-      env.CSC_NAME, env.CSC_LINK, env.CSC_KEY_PASSWORD, env.PRESSMAKE_MAC_EXPECTED_TEAM,
+      env.CSC_NAME, env.CSC_LINK, env.CSC_KEY_PASSWORD, env.CSC_KEYCHAIN,
+      env.CSC_INSTALLER_LINK, env.CSC_INSTALLER_KEY_PASSWORD, env.PRESSMAKE_MAC_EXPECTED_TEAM,
       env.APPLE_ID, env.APPLE_TEAM_ID, env.APPLE_APP_SPECIFIC_PASSWORD, env.APPLE_NOTARY_KEYCHAIN_PROFILE,
     ].filter((value) => value?.length >= 4);
     for (const [input, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
@@ -49,20 +49,12 @@ async function runNodeScript(scriptPath, scriptArgs, cwd, env, hideMacIdentity =
 
 const builderArgs = ["--config", "electron-builder.yml", "--publish", "never"];
 const env = { ...process.env };
-let signedMacBuild = false;
+const signing = platform === "darwin" ? await resolveMacSigning(env) : null;
+const stageDir = path.join(desktopDir, signing ? "build-stage-signed" : "build-stage");
 if (platform === "darwin") {
-  const explicitIdentity = env.CSC_LINK || env.CSC_NAME;
-  // The public packaging smoke already disables discovery and finds its DMG in release/.
-  signedMacBuild = Boolean(explicitIdentity) || env.CSC_IDENTITY_AUTO_DISCOVERY !== "false";
-  if (signedMacBuild) {
-    const identity = await readLocalSigningIdentity();
-    if (identity) env.PRESSMAKE_MAC_EXPECTED_TEAM = identity.team;
-    if (!explicitIdentity) {
-      if (!identity) {
-        throw new Error("Configure a Press Make Developer ID Application identity before packaging for macOS installation");
-      }
-      env.CSC_NAME = identity.certificate;
-    }
+  if (signing) {
+    if (signing.name) env.CSC_NAME = signing.name;
+    env.PRESSMAKE_MAC_EXPECTED_TEAM = signing.team;
     builderArgs.push("--config.forceCodeSigning=true", "--config.directories.output=../release/signed");
   }
   builderArgs.push("--mac", ...(isDirOnly ? ["dir"] : ["dmg", "zip"]), `--${arch}`);
@@ -77,11 +69,15 @@ if (!env.CSC_LINK && !env.WIN_CSC_LINK) {
 
 // Always stage with the EXACT target `--platform` + `--arch` passed to electron-builder
 // and verify `stage-meta.json` matches before building so Electron & esbuild arch NEVER diverge!
+const stageEnv = platform === "darwin" ? Object.fromEntries(Object.entries(env).filter(([name]) =>
+  !/^(CSC_|APPLE_|PRESSMAKE_MAC_EXPECTED_TEAM$)/.test(name))) : env;
+const stageArgs = ["--platform", platform, "--arch", arch];
+if (signing) stageArgs.push("--signed-mac");
 await runNodeScript(
   path.join(desktopDir, "scripts", "stage-app.mjs"),
-  ["--platform", platform, "--arch", arch],
+  stageArgs,
   desktopDir,
-  env,
+  stageEnv,
 );
 
 const metaPath = path.join(stageDir, "stage-meta.json");
@@ -100,4 +96,7 @@ if (!existsSync(expectedSubPkgDir)) {
 }
 
 const builderCli = path.join(desktopDir, "node_modules", "electron-builder", "cli.js");
-await runNodeScript(builderCli, builderArgs, stageDir, env, signedMacBuild);
+const builderEnv = platform === "darwin" && !signing
+  ? { ...stageEnv, CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+  : env;
+await runNodeScript(builderCli, builderArgs, stageDir, builderEnv, Boolean(signing));

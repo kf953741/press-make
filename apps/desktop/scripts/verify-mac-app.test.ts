@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import notarizeMacApp from "./notarize-mac.mjs";
-import { verifyMacApp } from "./verify-mac-app.mjs";
+import { resolveMacSigning, verifyMacApp } from "./verify-mac-app.mjs";
 
-const { run } = vi.hoisted(() => ({ run: vi.fn() }));
+const { run, readFile } = vi.hoisted(() => ({ run: vi.fn(), readFile: vi.fn() }));
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
+vi.mock("node:fs/promises", () => ({ readFile }));
 vi.mock("node:util", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:util")>()),
   promisify: () => run,
@@ -19,6 +20,7 @@ const stableRequirement =
 
 beforeEach(() => {
   run.mockReset();
+  readFile.mockReset();
   run.mockImplementation(async (_binary: string, args: string[]) => {
     if (args[0] === "-extract") return { stdout: "com.pressmake.desktop\n" };
     if (args[0] === "-dv") return { stderr: `TeamIdentifier=${team}\n` };
@@ -45,6 +47,11 @@ describe("macOS installation signature gate", () => {
     await expect(verifyMacApp(bundle, "BBBBB11111")).rejects.toThrow("Signing team mismatch");
   });
 
+  it("requires a trusted team before inspecting the incoming bundle", async () => {
+    await expect(verifyMacApp(bundle, undefined)).rejects.toThrow("Configure the expected");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("rejects an ad hoc signature or a requirement tied to one code hash", async () => {
     run.mockResolvedValueOnce({ stdout: "com.pressmake.desktop" })
       .mockResolvedValueOnce({ stderr: "Signature=adhoc\nTeamIdentifier=not set\n" });
@@ -69,6 +76,44 @@ describe("macOS installation signature gate", () => {
     vi.stubEnv("CSC_NAME", undefined);
     vi.stubEnv("CSC_LINK", undefined);
     await notarizeMacApp({ electronPlatformName: "darwin", packager: { forceCodeSigning: false } });
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe("macOS signing configuration", () => {
+  it("keeps the certificate-free path explicit and fails closed when release signing is unconfigured", async () => {
+    readFile.mockRejectedValue(Object.assign(new Error("missing"), { code: "ENOENT" }));
+    await expect(resolveMacSigning({ CSC_IDENTITY_AUTO_DISCOVERY: "false" })).resolves.toBeNull();
+    expect(readFile).not.toHaveBeenCalled();
+    await expect(resolveMacSigning({})).rejects.toThrow("Configure a Press Make Developer ID");
+    await expect(resolveMacSigning({ CSC_LINK: "fixture-p12" })).rejects.toThrow("Configure the expected");
+    await expect(resolveMacSigning({ CSC_NAME: "-" })).rejects.toThrow("require Developer ID");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("selects a rotated local certificate while keeping the trusted team", async () => {
+    const certificate = "B".repeat(40);
+    readFile.mockResolvedValue(certificate);
+    run.mockResolvedValueOnce({
+      stdout: `  1) ${certificate} "Developer ID Application: Fixture (${team})"\n`,
+    });
+    await expect(resolveMacSigning({ PRESSMAKE_MAC_EXPECTED_TEAM: team }))
+      .resolves.toEqual({ name: certificate, team });
+  });
+
+  it("rejects a local certificate from a different team", async () => {
+    const certificate = "C".repeat(40);
+    readFile.mockResolvedValue(certificate);
+    run.mockResolvedValueOnce({
+      stdout: `  1) ${certificate} "Developer ID Application: Fixture (BBBBB11111)"\n`,
+    });
+    await expect(resolveMacSigning({ PRESSMAKE_MAC_EXPECTED_TEAM: team })).rejects.toThrow("different Apple Developer team");
+  });
+
+  it("uses explicit credentials for a trusted team without requiring the previous certificate", async () => {
+    await expect(resolveMacSigning({ CSC_LINK: "fixture-p12", PRESSMAKE_MAC_EXPECTED_TEAM: team }))
+      .resolves.toEqual({ name: undefined, team });
+    expect(readFile).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
   });
 });

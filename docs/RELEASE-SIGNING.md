@@ -6,11 +6,13 @@ macOS 常规安装包由 electron-builder 用已配置的 Developer ID Applicati
 
 ## 1. macOS Developer ID 签名与 Apple 公证
 
-本机安装构建从当前用户的钥匙串选取证书。将 Press Make 获准使用的 Developer ID Application 证书 SHA-1 指纹保存在 `~/.config/pressmake-signing/certificate-sha1`。同一安装渠道应始终使用同一个 Apple Developer 团队。签名发布机也可以通过 `CSC_NAME` 选择已安装的证书，或用下列变量导入证书。签名和公证凭据保存在签名主机或 CI 的 secret 配置中。
+本机安装构建从当前用户的钥匙串选取证书。将 Press Make 获准使用的 Developer ID Application 证书 SHA-1 指纹保存在 `~/.config/pressmake-signing/certificate-sha1`。证书轮换时更新指纹，并继续使用原 Apple Developer Team ID。指定要求绑定团队和应用标识，允许同团队换证书。
+
+签名发布机可以通过 `CSC_NAME` 选择已安装的证书，或用下列变量导入证书。使用显式证书配置且没有本机指纹时，设置可信的 `PRESSMAKE_MAC_EXPECTED_TEAM`。只需验签的主机也可以只提供该团队 ID，无需安装签名私钥。签名和公证凭据保存在签名主机或 CI 的 secret 配置中。
 
 - `CSC_LINK`：Base64 编码的 Developer ID Application `.p12` 证书（或文件路径）
 - `CSC_KEY_PASSWORD`：`.p12` 证书密码
-- **推荐公证方式（Keychain Profile，命令行零密码暴露）**：先通过 `xcrun notarytool store-credentials "pressmake-notary" --apple-id ... --team-id ... --password ...` 存入系统钥匙串，再配置 `APPLE_NOTARY_KEYCHAIN_PROFILE=pressmake-notary`
+- **推荐公证方式（Keychain Profile）**：先通过 `xcrun notarytool store-credentials "pressmake-notary" --apple-id ... --team-id ...` 按安全提示录入，再配置 `APPLE_NOTARY_KEYCHAIN_PROFILE=pressmake-notary`
 - **CI 备用方式**：配置 `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`（`apps/desktop/electron-builder.yml` 已设 `mac.notarize: false` 确保仅走 `afterSign` 单通道，且失败日志自动脱敏）
 
 权限声明文件位于 `apps/desktop/packaging/entitlements.mac.plist`（已启用 `hardenedRuntime: true`）。构建命令：

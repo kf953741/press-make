@@ -56,7 +56,7 @@ function runRedactedCommand(command, args, opts = {}) {
         resolve({ stdout: scrubSecrets(stdout, secrets), stderr: scrubSecrets(stderr, secrets) });
         return;
       }
-      const tail = scrubSecrets(`${stderr}\n${stdout}`.trim().slice(-600), secrets);
+      const tail = scrubSecrets(`${stderr}\n${stdout}`, secrets).trim().slice(-600);
       const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
       reject(
         new Error(
@@ -101,7 +101,7 @@ export default async function notarizeMacApp(context) {
     return;
   }
 
-  const secrets = [password, appleId].filter(Boolean);
+  const secrets = [password, appleId, teamId, keychainProfile].filter(Boolean);
   const tmpZip = path.join(os.tmpdir(), `${appName}-${Date.now()}.notarize.zip`);
   try {
     console.log(`[notarize] Archiving ${appPath} for Apple notarization...`);
@@ -123,11 +123,7 @@ export default async function notarizeMacApp(context) {
           teamId,
           "--wait",
         ];
-    console.log(
-      keychainProfile
-        ? `[notarize] Submitting to Apple notarytool (keychain-profile=${keychainProfile})...`
-        : `[notarize] Submitting to Apple notarytool (team=${teamId})...`,
-    );
+    console.log("[notarize] Submitting to Apple notarytool...");
     await runRedactedCommand("xcrun", notaryArgs, {
       timeoutMs: 900_000,
       secrets,

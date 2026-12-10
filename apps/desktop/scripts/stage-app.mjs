@@ -12,7 +12,8 @@ import { assertBuiltWorkbenchAssets } from "../../workbench/scripts/build.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopDir, "../..");
-const stageDir = path.join(desktopDir, "build-stage");
+const signedMacStage = process.argv.includes("--signed-mac");
+const stageDir = path.join(desktopDir, signedMacStage ? "build-stage-signed" : "build-stage");
 const extraRuntimeDir = path.join(stageDir, "extra-runtime");
 const workerStageDir = path.join(extraRuntimeDir, "worker");
 
@@ -810,6 +811,7 @@ const releaseCheck = await runDesktopReleaseCheck({
   repoRoot,
   stageDir,
   platform: targetPlatform,
+  ...(signedMacStage ? { env: { ...process.env, CSC_NAME: "configured" } } : {}),
   verifySharedVerificationBundle: true,
 });
 if (!releaseCheck.ok) {
