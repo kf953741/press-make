@@ -696,11 +696,16 @@ async function measureInstantEntryInWindow(
         clearTimeout(trustedInputTimeout);
         trigger.removeEventListener(triggerType, start, true);
         t0 = performance.now();
+        let lastFrameAtMs = t0;
+        let longestFrameGapMs = 0;
         const deadline = t0 + 5000;
         workspacePaintTimeout = setTimeout(() => fail("Timed out waiting for instant workspace paint:"), 5000);
         const pollFrame = () => {
           if (settled) return;
           rafCount += 1;
+          const now = performance.now();
+          longestFrameGapMs = Math.max(longestFrameGapMs, now - lastFrameAtMs);
+          lastFrameAtMs = now;
           const ws = document.getElementById("creator-workspace");
           const topName = document.getElementById("top-project-name")?.textContent?.trim();
           const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
@@ -719,7 +724,7 @@ async function measureInstantEntryInWindow(
             (stageRect?.width ?? 0) > 100 &&
             (stageRect?.height ?? 0) > 100
           ) {
-            succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity });
+            succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity, rafCount, longestFrameGapMs });
             return;
           }
           if (performance.now() > deadline) {
@@ -769,10 +774,11 @@ async function measureInstantEntryInWindow(
         clickCount: 1,
       });
     }
-    return await win.webContents.executeJavaScript(`(async () => {
+    const result = (await win.webContents.executeJavaScript(`(async () => {
       const pendingFrame = window.__pmItem95WorkspaceFrame;
       delete window.__pmItem95WorkspaceFrame;
-      const { ms: workspaceMs, identity } = await pendingFrame;
+      const { ms: workspaceMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
+      const phases = window.__PM_WORKBENCH_TEST__?.getState()?.instantCreateTimings?.latest;
       const snap = await window.pressmakeDesktop.getProjectState();
       if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
       if (snap.project.projectId !== identity.id || snap.projectSessionId !== identity.sessionId ||
@@ -781,6 +787,8 @@ async function measureInstantEntryInWindow(
       }
       return {
         workspaceMs,
+        timings: { plannerMs: phases?.plannerMs, createIpcMs: phases?.createIpcMs,
+          rafCount, longestFrameGapMs: Math.round(longestFrameGapMs * 100) / 100 },
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
         workspaceDir: snap.workspaceDir,
@@ -788,7 +796,18 @@ async function measureInstantEntryInWindow(
         name: snap.project.name,
         previewRev: snap.pointers.previewRev,
       };
-    })()`);
+    })()`)) as {
+      workspaceMs: number;
+      projectId: string;
+      projectSessionId: string;
+      workspaceDir: string;
+      engineId: string;
+      name: string;
+      previewRev: number | null;
+      timings: { plannerMs?: number; createIpcMs?: number; rafCount: number; longestFrameGapMs: number };
+    };
+    console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify(result.timings)}`);
+    return result;
   } finally {
     if (devtools.isAttached()) {
       await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
@@ -802,8 +821,6 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   sess: Session;
   dispose: () => Promise<void>;
 }> {
-  // Keep the hidden bootstrap window alive until app.exit; closing the last window quits on Windows.
-  params.ipc.dispose();
   const sess = session.fromPartition("persist:pressmake-workbench-item95");
   params.lockWorkbenchSession(sess, () => null);
   params.registerWorkbenchProtocol(sess, params.rendererDir);
@@ -836,6 +853,10 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   win.setContentSize(1360, 860);
   win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
+  // Keep a window until app.exit on Windows, but unload its Workbench before the
+  // timed renderer starts. Otherwise two unthrottled Workbenches share the VM.
+  await params.win.loadURL("about:blank");
+  params.ipc.dispose();
   const ipc = params.registerDesktopIpc({
     mainWindow: win,
     worker: params.worker,
@@ -3251,6 +3272,9 @@ export async function runPackagedSmokeVerification(
     // 25. Item 95: Real Electron instant workspace entry (< 1000ms rAF across cold/warm/after-previous/image/F1),
     // live active-turn titlebar rename + inactive Hub rename + genuine 2nd Electron process persistence verification!
     const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
+    // The remaining work runs in fresh Electron processes. Release the parent
+    // Workbench renderer before measuring trusted submit-to-workspace latency.
+    await params.win.loadURL("about:blank");
     const item95Root = path.join(smokeTempRoot, "item95-e2e");
     const item95UserData = path.join(item95Root, "userData");
     const item95Projects = path.join(item95Root, "projects");

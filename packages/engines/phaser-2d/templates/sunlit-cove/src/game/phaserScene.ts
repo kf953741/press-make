@@ -163,6 +163,9 @@ export class SunlitCoveScene extends Phaser.Scene {
         this.onEvents(events);
       }
       this.stepJuice(FIXED_DT);
+      // Catch-up frames can advance several simulation ticks before a browser
+      // animation-frame callback. Offer each actual tick to the playtest recorder.
+      (window as Window & { __pmSampleNow?: () => void }).__pmSampleNow?.();
     }
 
     this.updateCamera(clampedDt);

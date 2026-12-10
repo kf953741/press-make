@@ -245,7 +245,8 @@ jobs:
           echo "Copied Press Make.app to $installed"
           hdiutil detach "$mount"
           trap - EXIT
-          if [ -n "$(find "$installed" -iname "*playwright*" -print -quit)" ]; then
+          playwright_files=$(find "$installed" -iname "*playwright*" -print -quit)
+          if [ -n "$playwright_files" ]; then
             echo "ERROR: playwright leaked into macOS .app bundle!"
             exit 1
           fi

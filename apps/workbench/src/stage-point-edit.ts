@@ -1602,9 +1602,38 @@ export function createStagePointEditController(
       rejectStale(activeSession.sessionSeq);
       return;
     }
-    if (selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content") {
+    // Send the ordered stage read before encoding the independent reference crop.
+    const firstFrameRequest = selection.interactionKind === "point" && point && projection && activeSession.coordSpace === "game-content"
+      ? deps.readBridgeFrame()
+      : undefined;
+    // A crop error may exit before the read is awaited.
+    void firstFrameRequest?.catch(() => {});
+    let croppedPngDataUrl: string;
+    try {
+      const layout = mapNormalizedRectToImageCrop({
+        normalizedRect: selection.normalizedRect,
+        ...(point ? { normalizedPoint: point } : {}),
+        contentRect: activeSession.contentRect,
+        captureRect: activeSession.captureRect,
+        imagePx: activeSession.imagePx,
+      });
+      croppedPngDataUrl = renderPointEditCroppedPng({
+        baseImage: activeSession.baseImage,
+        layout,
+        interactionKind: selection.interactionKind,
+        createCanvas: createCanvasFn,
+      });
+    } catch (err) {
+      cancel({
+        restoreFocus: true,
+        toastMessage: `裁剪选中区域失败：${err instanceof Error ? err.message : "请重试"}`,
+      });
+      return;
+    }
+
+    if (firstFrameRequest && point && projection) {
       try {
-        const firstFrame = await deps.readBridgeFrame();
+        const firstFrame = await firstFrameRequest;
         if (!isSelectionCurrent(activeSession) || (firstFrame && !matchesStablePointEditProjection(firstFrame, projection))) {
           rejectStale(activeSession.sessionSeq);
           return;
@@ -1678,29 +1707,6 @@ export function createStagePointEditController(
     }
     if (!isSelectionCurrent(activeSession)) {
       rejectStale(activeSession.sessionSeq);
-      return;
-    }
-
-    let croppedPngDataUrl: string;
-    try {
-      const layout = mapNormalizedRectToImageCrop({
-        normalizedRect: selection.normalizedRect,
-        ...(point ? { normalizedPoint: point } : {}),
-        contentRect: activeSession.contentRect,
-        captureRect: activeSession.captureRect,
-        imagePx: activeSession.imagePx,
-      });
-      croppedPngDataUrl = renderPointEditCroppedPng({
-        baseImage: activeSession.baseImage,
-        layout,
-        interactionKind: selection.interactionKind,
-        createCanvas: createCanvasFn,
-      });
-    } catch (err) {
-      cancel({
-        restoreFocus: true,
-        toastMessage: `裁剪选中区域失败：${err instanceof Error ? err.message : "请重试"}`,
-      });
       return;
     }
 

@@ -140,7 +140,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
     for (const extra of [[], ["--require-quality=deliverable"]] as const) {
       const json = runCli(["playtest", projDir, "--seed", "0", "--json", ...extra]);
-      expect(json.status, json.stderr).toBe(0);
+      expect(json.status, `playtest ${extra.join(" ")} failed:\nSTDOUT:\n${json.stdout}\nSTDERR:\n${json.stderr}`).toBe(0);
       expect(JSON.parse(json.stdout)).toMatchObject({
         ok: true,
         promotable: true,

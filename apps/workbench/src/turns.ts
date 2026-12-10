@@ -1231,11 +1231,13 @@ export function createTurnController(context: TurnControllerContext) {
       return cs?.getSnapshot() ?? null;
     }
     const beforeSnap = cs.getSnapshot();
-    const beforeEntitiesJson = beforeSnap ? JSON.stringify(beforeSnap.documentView.entities) : "";
-    const beforeCameraId = beforeSnap?.documentView.cameraEntityId ?? "";
     const t0 = performance.now();
     const afterSnap = await cs.syncStageProjection(frame, opts);
+    // A warm projection with unchanged declarations returns the current immutable snapshot.
+    if (beforeSnap === afterSnap) return afterSnap;
     const elapsedMs = Math.round((performance.now() - t0) * 100) / 100;
+    const beforeEntitiesJson = beforeSnap ? JSON.stringify(beforeSnap.documentView.entities) : "";
+    const beforeCameraId = beforeSnap?.documentView.cameraEntityId ?? "";
     const afterEntitiesJson = afterSnap ? JSON.stringify(afterSnap.documentView.entities) : "";
     const afterCameraId = afterSnap?.documentView.cameraEntityId ?? "";
     const afterDeclKey = afterSnap

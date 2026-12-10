@@ -2293,7 +2293,9 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       if (!await details.evaluate((node) => (node as HTMLDetailsElement).open)) {
         await details.locator("summary").click();
       }
-      await p.locator("#rad-loc-custom").check();
+      const customLocation = p.locator("#rad-loc-custom");
+      await details.locator("label").filter({ has: customLocation }).click();
+      await expect.poll(() => customLocation.isChecked()).toBe(true);
     };
     await openCustomLocation();
     await p.locator("#inp-new-proj-prompt").fill("Earlier project draft");

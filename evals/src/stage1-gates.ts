@@ -22,13 +22,10 @@ import { PiCodingSession, buildSessionManagerFromSnapshot } from "@pressmake/age
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { PlaywrightPlaytestRunner, verifyAdoptedAssetRendered } from "@pressmake/playtest";
 
-export interface Stage1GateReport {
+export interface Stage1ReliabilityReport {
   gate1CreateV1Passed: boolean;
   gate2ChildProcessRestartAndLineagePassed: boolean;
   gate3BadFixRejectedAndFullTreeRestored: boolean;
-  gate4MutationBrokenRestartCaught: boolean;
-  gate4MutationMissingHookCaught: boolean;
-  gate4MutationDisconnectedControlsCaught: boolean;
   gate5Compound10TurnAndAssetVisiblePassed: boolean;
   allPassed: boolean;
   v1DigestLabel?: string;
@@ -79,23 +76,8 @@ function makeRealValidPng(width: number, height: number, rgb: [number, number, n
   ]);
 }
 
-/**
- * Runs Press Make's Stage 1 Hard Gates strictly OUTSIDE the agent-writable workspace:
- * - Gate 1: Real Pi 1.3.0 edits BOTH `src/game/sim.ts` & `src/config.json` -> Phaser 3 -> dual-viewport Playwright -> v1
- * - Gate 2: Real separate child process restarts SQLite + Pi `activeLeafId` -> commits v2 -> verifies parent lineage!
- * - Gate 3: Bad fix rejected by Playwright -> verifies FULL workspace hash === v2.sourceRev + v2 artifact bytes + v2 Pi leaf!
- * - Gate 4: 3 real Phaser 3 mutation fault variants (broken restart, missing hook, disconnected auto-cruise controls!)
- * - Gate 5: 10-turn interleaved compound session (tuning, real PNG asset adoption verified in live DOM/Phaser, sim edit,
- *           locked-rule rejection, rollback & forward resume) ending in passing dual-viewport Playwright!
- */
-export async function runStage1HardGates(): Promise<Stage1GateReport> {
-  const startMs = Date.now();
-  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-stage1-evals-"));
-  const workspaceDir = path.join(root, "sunlit-workspace");
-  const dbPath = path.join(root, "eval-ledger.sqlite");
-  const casDir = path.join(root, "eval-cas");
-
-  const project: ProjectMeta = {
+function createStage1Project(): ProjectMeta {
+  return {
     projectId: "eval-sunlit-cove",
     name: "Sunlit Cove",
     engineId: "phaser-2d",
@@ -103,6 +85,24 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
     servingProfile: "standard-static",
     createdAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Runs Press Make's Stage 1 Hard Gates strictly OUTSIDE the agent-writable workspace:
+ * - Gate 1: Real Pi 1.3.0 edits BOTH `src/game/sim.ts` & `src/config.json` -> Phaser 3 -> dual-viewport Playwright -> v1
+ * - Gate 2: Real separate child process restarts SQLite + Pi `activeLeafId` -> commits v2 -> verifies parent lineage!
+ * - Gate 3: Bad fix rejected by Playwright -> verifies FULL workspace hash === v2.sourceRev + v2 artifact bytes + v2 Pi leaf!
+ * - Gate 5: 10-turn interleaved compound session (tuning, real PNG asset adoption verified in live DOM/Phaser, sim edit,
+ *           locked-rule rejection, rollback & forward resume) ending in passing dual-viewport Playwright!
+ */
+export async function runStage1ReliabilityGates(): Promise<Stage1ReliabilityReport> {
+  const startMs = Date.now();
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-stage1-evals-"));
+  const workspaceDir = path.join(root, "sunlit-workspace");
+  const dbPath = path.join(root, "eval-ledger.sqlite");
+  const casDir = path.join(root, "eval-cas");
+
+  const project = createStage1Project();
 
   const engine = new Phaser2DEngineAdapter();
   const playtest = new PlaywrightPlaytestRunner();
@@ -384,82 +384,6 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       costAfterBad.entryCount === 3;
 
     // =========================================================================
-    // GATE 4: 3 Mutation Fault Variants against real Sunlit Cove Phaser 3 bundle
-    // =========================================================================
-    const profile = engine.playtestProfile(project);
-
-    // Variant A: Broken restart
-    const mutADir = path.join(root, "mut-a-work");
-    await engine.scaffold(mutADir, "sunlit-cove", "Mutated Restart");
-    const origMain = await readFile(path.join(mutADir, "src/main.ts"), "utf8");
-    await writeFile(
-      path.join(mutADir, "src/main.ts"),
-      origMain.replace(
-        "const evs = sim.restart(sim.state.seed, true);",
-        "const evs: SimEvent[] = []; // mutated broken restart",
-      ),
-      "utf8",
-    );
-    const builtMutA = await engine.build(mutADir, path.join(root, "mut-a-out"), {
-      timeoutMs: 30_000,
-    });
-    const evMutA = await playtest.run({
-      artifact: builtMutA,
-      profile,
-      seed: 42,
-      startSceneId: "cove-main",
-      evidenceOutputDir: path.join(root, "ev-mut-a"),
-    });
-    const gate4MutationBrokenRestartCaught =
-      evMutA.promotable === false &&
-      evMutA.assertions.some((a) => a.id === "restart_resets_state_cleanly" && !a.passed);
-
-    // Variant B: Missing __PRESSMAKE__ hook
-    const mutBDir = path.join(root, "mut-b-work");
-    await engine.scaffold(mutBDir, "sunlit-cove", "Mutated No Hook");
-    const hookIdx = origMain.indexOf("window.__PRESSMAKE__ = {");
-    await writeFile(
-      path.join(mutBDir, "src/main.ts"),
-      `${origMain.slice(0, hookIdx)}\nvoid game;\n`,
-      "utf8",
-    );
-    const builtMutB = await engine.build(mutBDir, path.join(root, "mut-b-out"), {
-      timeoutMs: 30_000,
-    });
-    const evMutB = await playtest.run({
-      artifact: builtMutB,
-      profile,
-      seed: 42,
-      startSceneId: "cove-main",
-      evidenceOutputDir: path.join(root, "ev-mut-b"),
-    });
-    const gate4MutationMissingHookCaught =
-      evMutB.promotable === false && evMutB.hookDetected === false;
-
-    // Variant C (P0-2 / P1-4): Disconnected steering & boost controls (auto-cruise only!)
-    const mutCDir = path.join(root, "mut-c-work");
-    await engine.scaffold(mutCDir, "sunlit-cove", "Mutated AutoCruise");
-    const brokenCtrlMain = origMain
-      .replaceAll("input.left = true;", "// disconnected left")
-      .replaceAll("input.right = true;", "// disconnected right")
-      .replaceAll("input.boost = true;", "// disconnected boost")
-      .replace("input[key] = true;", "// disconnected touch");
-    await writeFile(path.join(mutCDir, "src/main.ts"), brokenCtrlMain, "utf8");
-    const builtMutC = await engine.build(mutCDir, path.join(root, "mut-c-out"), {
-      timeoutMs: 30_000,
-    });
-    const evMutC = await playtest.run({
-      artifact: builtMutC,
-      profile,
-      seed: 42,
-      startSceneId: "cove-main",
-      evidenceOutputDir: path.join(root, "ev-mut-c"),
-    });
-    const gate4MutationDisconnectedControlsCaught =
-      evMutC.promotable === false &&
-      evMutC.assertions.filter((a) => a.id === "real_input_moves_player" && !a.passed).length === 2;
-
-    // =========================================================================
     // GATE 5: Interleaved 10-Turn Compound Stability + Real Visible Asset Adoption
     // ALL committed turns run through REAL PlaywrightPlaytestRunner (zero mocked playtest!)
     // plus real Chromium HTTP/Phaser/canvas RGB verification of the adopted crimson boat PNG!
@@ -671,18 +595,12 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
       gate1CreateV1Passed &&
       gate2ChildProcessRestartAndLineagePassed &&
       gate3BadFixRejectedAndFullTreeRestored &&
-      gate4MutationBrokenRestartCaught &&
-      gate4MutationMissingHookCaught &&
-      gate4MutationDisconnectedControlsCaught &&
       gate5Compound10TurnAndAssetVisiblePassed;
 
     return {
       gate1CreateV1Passed,
       gate2ChildProcessRestartAndLineagePassed,
       gate3BadFixRejectedAndFullTreeRestored,
-      gate4MutationBrokenRestartCaught,
-      gate4MutationMissingHookCaught,
-      gate4MutationDisconnectedControlsCaught,
       gate5Compound10TurnAndAssetVisiblePassed,
       allPassed,
       v1DigestLabel: r1.revision.artifactDigestLabel,
@@ -697,6 +615,97 @@ export async function runStage1HardGates(): Promise<Stage1GateReport> {
     } catch {
       // Preserve primary failure if ledger was already closed before Gate 2 child spawn
     }
+    await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+  }
+}
+
+export async function runStage1MutationGates() {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-stage1-mutations-"));
+  const project = createStage1Project();
+  const engine = new Phaser2DEngineAdapter();
+  const playtest = new PlaywrightPlaytestRunner();
+  try {
+    // =========================================================================
+    // GATE 4: 3 Mutation Fault Variants against real Sunlit Cove Phaser 3 bundle
+    // =========================================================================
+    const profile = engine.playtestProfile(project);
+
+    // Variant A: Broken restart
+    const mutADir = path.join(root, "mut-a-work");
+    await engine.scaffold(mutADir, "sunlit-cove", "Mutated Restart");
+    const origMain = await readFile(path.join(mutADir, "src/main.ts"), "utf8");
+    await writeFile(
+      path.join(mutADir, "src/main.ts"),
+      origMain.replace(
+        "const evs = sim.restart(sim.state.seed, true);",
+        "const evs: SimEvent[] = []; // mutated broken restart",
+      ),
+      "utf8",
+    );
+    const builtMutA = await engine.build(mutADir, path.join(root, "mut-a-out"), {
+      timeoutMs: 30_000,
+    });
+    const evMutA = await playtest.run({
+      artifact: builtMutA,
+      profile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(root, "ev-mut-a"),
+    });
+    const gate4MutationBrokenRestartCaught =
+      evMutA.promotable === false &&
+      evMutA.assertions.some((a) => a.id === "restart_resets_state_cleanly" && !a.passed);
+
+    // Variant B: Missing __PRESSMAKE__ hook
+    const mutBDir = path.join(root, "mut-b-work");
+    await engine.scaffold(mutBDir, "sunlit-cove", "Mutated No Hook");
+    const hookIdx = origMain.indexOf("window.__PRESSMAKE__ = {");
+    await writeFile(
+      path.join(mutBDir, "src/main.ts"),
+      `${origMain.slice(0, hookIdx)}\nvoid game;\n`,
+      "utf8",
+    );
+    const builtMutB = await engine.build(mutBDir, path.join(root, "mut-b-out"), {
+      timeoutMs: 30_000,
+    });
+    const evMutB = await playtest.run({
+      artifact: builtMutB,
+      profile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(root, "ev-mut-b"),
+    });
+    const gate4MutationMissingHookCaught =
+      evMutB.promotable === false && evMutB.hookDetected === false;
+
+    // Variant C (P0-2 / P1-4): Disconnected steering & boost controls (auto-cruise only!)
+    const mutCDir = path.join(root, "mut-c-work");
+    await engine.scaffold(mutCDir, "sunlit-cove", "Mutated AutoCruise");
+    const brokenCtrlMain = origMain
+      .replaceAll("input.left = true;", "// disconnected left")
+      .replaceAll("input.right = true;", "// disconnected right")
+      .replaceAll("input.boost = true;", "// disconnected boost")
+      .replace("input[key] = true;", "// disconnected touch");
+    await writeFile(path.join(mutCDir, "src/main.ts"), brokenCtrlMain, "utf8");
+    const builtMutC = await engine.build(mutCDir, path.join(root, "mut-c-out"), {
+      timeoutMs: 30_000,
+    });
+    const evMutC = await playtest.run({
+      artifact: builtMutC,
+      profile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(root, "ev-mut-c"),
+    });
+    const gate4MutationDisconnectedControlsCaught =
+      evMutC.promotable === false &&
+      evMutC.assertions.filter((a) => a.id === "real_input_moves_player" && !a.passed).length === 2;
+    return {
+      gate4MutationBrokenRestartCaught,
+      gate4MutationMissingHookCaught,
+      gate4MutationDisconnectedControlsCaught,
+    };
+  } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 }
