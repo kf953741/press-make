@@ -195,9 +195,10 @@ jobs:
       - name: Run browser gate shard (${{ matrix.shard }})
         shell: bash
         run: |
-          # These shards run independent Chromium renderers and measure frame/tick evidence.
-          # Keep each file's browser workload on a single runner at a time on macOS CI.
-          if [ "$RUNNER_OS" = "macOS" ] && [[ "${{ matrix.shard }}" =~ ^(host-core|playtest-core|workbench-cli)$ ]]; then
+          # Host files share a busy runner while exercising multiple real project builds.
+          # On macOS also isolate each file's Chromium frame and tick measurements.
+          shard="${{ matrix.shard }}"
+          if [ "$shard" = "host-core" ] || { [ "$RUNNER_OS" = "macOS" ] && [[ "$shard" =~ ^(playtest-core|workbench-cli)$ ]]; }; then
             pnpm run ${{ matrix.script }} --no-file-parallelism
           else
             pnpm run ${{ matrix.script }}
