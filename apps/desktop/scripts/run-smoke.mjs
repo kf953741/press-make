@@ -227,6 +227,40 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
   });
 }
 
+async function runIsolatedItem95({ command, spawnArgs, env, tempRoot }) {
+  const root = path.join(tempRoot, "item95-e2e");
+  const userData = path.join(root, "userData");
+  const projects = path.join(root, "projects");
+  await Promise.all([mkdir(userData, { recursive: true }), mkdir(projects, { recursive: true })]);
+
+  const runPhase = async (phase, expectPath) => {
+    const reportPath = path.join(root, `${phase}-report.json`);
+    console.log(`Starting standalone Item 95 smoke process (${phase})`);
+    const { exitCode } = await spawnElectronProcess({
+      command,
+      spawnArgs,
+      stepTimeoutMs: 60_000,
+      env: {
+        ...env,
+        PRESSMAKE_SMOKE_ITEM95_PHASE: phase,
+        PRESSMAKE_USER_DATA_DIR: userData,
+        PRESSMAKE_MANAGED_PROJECTS_ROOT: projects,
+        PRESSMAKE_SMOKE_OUT: reportPath,
+        ...(expectPath ? { PRESSMAKE_SMOKE_ITEM95_EXPECT: expectPath } : {}),
+      },
+    });
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    if (exitCode !== 0 || report.ok !== true) {
+      throw new Error(`Item 95 ${phase} failed (exit=${exitCode}): ${report.error ?? "unknown"}`);
+    }
+    return reportPath;
+  };
+
+  const phase1 = await runPhase("phase1");
+  await runPhase("phase2", phase1);
+  return root;
+}
+
 async function runNoviceJourneySuite() {
   if (isGpuProbe || forceCanvas2d) throw new Error("--novice-journey requires the normal rendering path");
   const startupSamplesRequested = readNonNegativeIntArg("--startup-samples", 20);
@@ -726,6 +760,10 @@ if (isNoviceJourney) {
     // Bound time without a completed check, independently of the CI job's total deadline.
     const watchCheckProgress = process.platform === "darwin" && mode === "packaged" && !isGpuProbe;
     console.log(`Running Press Make Desktop smoke (${mode}${isGpuProbe ? "/gpu-probe" : ""}${forceCanvas2d ? "/canvas2d" : ""}): ${command}`);
+    // Start each cold/reopen phase with no other Electron GPU process alive.
+    if (process.platform === "darwin" && !isGpuProbe) {
+      env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR = await runIsolatedItem95({ command, spawnArgs, env, tempRoot });
+    }
     const child = spawn(command, spawnArgs, {
       cwd: desktopDir,
       env,

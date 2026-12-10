@@ -1790,32 +1790,37 @@ export async function runPackagedSmokeVerification(
       JSON.stringify(rendererProbe),
     );
 
-    // Measure fresh-process entry before any of the real dual-viewport gameplay
-    // workloads run. Park the parent's Workbench while the child owns the desktop.
+    // The macOS launcher runs these phases before it starts this process so
+    // the timed renderer has its own Electron compositor. Other platforms
+    // also support launching the phases from this smoke entry point.
     const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
-    const workbenchUrl = params.win.webContents.getURL();
-    await params.win.loadURL("about:blank");
-    const item95Root = path.join(smokeTempRoot, "item95-e2e");
+    const isolatedReports = process.platform === "darwin" ? process.env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR : undefined;
+    const workbenchUrl = isolatedReports ? undefined : params.win.webContents.getURL();
+    const item95Root = isolatedReports ?? path.join(smokeTempRoot, "item95-e2e");
     const item95UserData = path.join(item95Root, "userData");
     const item95Projects = path.join(item95Root, "projects");
     const phase1Out = path.join(item95Root, "phase1-report.json");
     const phase2Out = path.join(item95Root, "phase2-report.json");
-    await Promise.all([
-      mkdir(item95UserData, { recursive: true }),
-      mkdir(item95Projects, { recursive: true }),
-    ]);
-    const phase1Exit = await spawnItem95SmokeChild({
-      isPackaged: params.isPackaged,
-      phase: "phase1",
-      userDataDir: item95UserData,
-      projectsRoot: item95Projects,
-      reportPath: phase1Out,
-    });
+    let phase1Exit = 0;
+    if (!isolatedReports) {
+      await params.win.loadURL("about:blank");
+      await Promise.all([
+        mkdir(item95UserData, { recursive: true }),
+        mkdir(item95Projects, { recursive: true }),
+      ]);
+      phase1Exit = await spawnItem95SmokeChild({
+        isPackaged: params.isPackaged,
+        phase: "phase1",
+        userDataDir: item95UserData,
+        projectsRoot: item95Projects,
+        reportPath: phase1Out,
+      });
+    }
     const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
     if (phase1Exit !== 0 || !phase1Report.ok) {
       throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
     }
-    const phase2Exit = await spawnItem95SmokeChild({
+    const phase2Exit = isolatedReports ? 0 : await spawnItem95SmokeChild({
       isPackaged: params.isPackaged,
       phase: "phase2",
       userDataDir: item95UserData,
@@ -1891,7 +1896,7 @@ export async function runPackagedSmokeVerification(
       // Keep the performance failure and collect the remaining installation evidence.
       false,
     );
-    await params.win.loadURL(workbenchUrl);
+    if (workbenchUrl) await params.win.loadURL(workbenchUrl);
     await waitForWorkbenchReady(params.win);
 
     // Fail a real IPC create request before it can allocate a project. The renderer
