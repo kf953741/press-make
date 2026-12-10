@@ -534,6 +534,37 @@ async function dispatchTrustedClick(win: BrowserWindow, x: number, y: number): P
   });
 }
 
+function watchWorkspacePresentation(win: BrowserWindow, viewportWidth: number, markerLeft: number) {
+  let timeout: NodeJS.Timeout | undefined;
+  const presentedAt = new Promise<number>((resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error("No presented macOS workspace frame within the smoke deadline")), 5000);
+    win.webContents.beginFrameSubscription(false, (image) => {
+      const receivedAt = performance.timeOrigin + performance.now();
+      const scale = image.getSize().width / viewportWidth;
+      if (image.isEmpty() || scale <= 0) return;
+      const y = Math.floor(14 * scale);
+      const magenta = image.crop({ x: Math.floor((markerLeft + 6) * scale), y, width: 1, height: 1 }).toBitmap();
+      const green = image.crop({ x: Math.floor((markerLeft + 18) * scale), y, width: 1, height: 1 }).toBitmap();
+      // Accept the display profile's conversion of the two marker colors.
+      if (magenta[0]! > 150 && magenta[1]! < 120 && magenta[2]! > 150 &&
+          green[0]! < 130 && green[1]! > 160 && green[2]! < 150) {
+        clearTimeout(timeout);
+        resolve(receivedAt);
+      }
+    });
+  });
+  void presentedAt.catch(() => {});
+  return {
+    presentedAt,
+    stop: () => {
+      clearTimeout(timeout);
+      if (!win.isDestroyed()) win.webContents.endFrameSubscription();
+    },
+  };
+}
+
+let nextWorkspaceMarkerLeft = 8;
+
 async function measureInstantEntryInWindow(
   win: BrowserWindow,
   opts: {
@@ -556,8 +587,14 @@ async function measureInstantEntryInWindow(
   previewRev: number | null;
 }> {
   win.focus();
+  const nativePresentation = process.platform === "darwin";
+  // Retain a distinct marker location even when a sample reloads the Workbench.
+  const markerLeft = nextWorkspaceMarkerLeft;
+  if (nativePresentation) nextWorkspaceMarkerLeft += 32;
   const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
+    const nativePresentation = ${nativePresentation};
+    const markerLeft = ${markerLeft};
     const appWin = document.getElementById("appWindow");
     if (opts.returnHomeFirst && appWin?.getAttribute("data-surface") !== "home") {
       document.getElementById("btn-rail-home")?.click();
@@ -645,6 +682,7 @@ async function measureInstantEntryInWindow(
       let settled = false;
       let workspacePaintTimeout = null;
       let workspaceFrame = null;
+      let workspaceObserver = null;
       const onError = (ev) => {
         lastError = String(ev?.error?.message || ev?.message || "window error");
       };
@@ -701,6 +739,7 @@ async function measureInstantEntryInWindow(
         clearTimeout(trustedInputTimeout);
         if (workspacePaintTimeout !== null) clearTimeout(workspacePaintTimeout);
         if (workspaceFrame !== null) cancelAnimationFrame(workspaceFrame);
+        workspaceObserver?.disconnect();
         trigger.removeEventListener(triggerType, start, true);
         heroForm?.removeEventListener("submit", onFormSubmit, true);
         window.removeEventListener("error", onError);
@@ -730,12 +769,8 @@ async function measureInstantEntryInWindow(
         let longestFrameGapMs = 0;
         const deadline = t0 + 5000;
         workspacePaintTimeout = setTimeout(() => fail("Timed out waiting for instant workspace paint:"), 5000);
-        const pollFrame = () => {
+        const inspectWorkspace = () => {
           if (settled) return;
-          rafCount += 1;
-          const now = performance.now();
-          longestFrameGapMs = Math.max(longestFrameGapMs, now - lastFrameAtMs);
-          lastFrameAtMs = now;
           const ws = document.getElementById("creator-workspace");
           const topName = document.getElementById("top-project-name")?.textContent?.trim();
           if (
@@ -758,7 +793,19 @@ async function measureInstantEntryInWindow(
               (stageRect?.width ?? 0) > 100 &&
               (stageRect?.height ?? 0) > 100
             ) {
-              succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity, rafCount, longestFrameGapMs });
+              if (nativePresentation) {
+                // Only a frame of the verified workspace can display this marker.
+                const marker = document.createElement("div");
+                marker.id = "pm-smoke-workspace-presented";
+                marker.setAttribute("aria-hidden", "true");
+                marker.style.cssText = "position:fixed;left:" + markerLeft + "px;top:8px;width:24px;height:12px;" +
+                  "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646";
+                document.body.append(marker);
+              }
+              succeed({
+                ms: Math.round((performance.now() - t0) * 100) / 100,
+                inputAtMs: performance.timeOrigin + t0, identity, rafCount, longestFrameGapMs,
+              });
               return;
             }
           }
@@ -766,8 +813,20 @@ async function measureInstantEntryInWindow(
             fail("Timed out waiting for instant workspace paint:");
             return;
           }
-          workspaceFrame = requestAnimationFrame(pollFrame);
         };
+        const pollFrame = () => {
+          if (settled) return;
+          rafCount += 1;
+          const now = performance.now();
+          longestFrameGapMs = Math.max(longestFrameGapMs, now - lastFrameAtMs);
+          lastFrameAtMs = now;
+          inspectWorkspace();
+          if (!settled) workspaceFrame = requestAnimationFrame(pollFrame);
+        };
+        if (nativePresentation && appWin) {
+          workspaceObserver = new MutationObserver(inspectWorkspace);
+          workspaceObserver.observe(appWin, { attributes: true, childList: true, characterData: true, subtree: true });
+        }
         workspaceFrame = requestAnimationFrame(pollFrame);
       };
       window.addEventListener("error", onError);
@@ -776,13 +835,15 @@ async function measureInstantEntryInWindow(
       trigger.addEventListener(triggerType, start, true);
     });
     window.__pmItem95WorkspaceFrame.catch(() => {});
-    return clickPoint;
-  })()`)) as { x: number; y: number };
+    return { ...clickPoint, viewportWidth: innerWidth };
+  })()`)) as { x: number; y: number; viewportWidth: number };
 
   const devtools = win.webContents.debugger;
   devtools.attach("1.3");
+  let presentation: ReturnType<typeof watchWorkspacePresentation> | undefined;
   try {
     await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    if (nativePresentation) presentation = watchWorkspacePresentation(win, inputPoint.viewportWidth, markerLeft);
     if (opts.submitWithEnter) {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
@@ -790,10 +851,10 @@ async function measureInstantEntryInWindow(
     } else {
       await dispatchTrustedClick(win, Math.round(inputPoint.x), Math.round(inputPoint.y));
     }
-    const result = (await win.webContents.executeJavaScript(`(async () => {
+    const resultPromise = win.webContents.executeJavaScript(`(async () => {
       const pendingFrame = window.__pmItem95WorkspaceFrame;
       delete window.__pmItem95WorkspaceFrame;
-      const { ms: workspaceMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
+      const { ms: workspaceMs, inputAtMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
       const phases = window.__PM_WORKBENCH_TEST__?.getState()?.instantCreateTimings?.latest;
       const snap = await window.pressmakeDesktop.getProjectState();
       if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
@@ -803,6 +864,7 @@ async function measureInstantEntryInWindow(
       }
       return {
         workspaceMs,
+        inputAtMs,
         timings: { plannerMs: phases?.plannerMs, createIpcMs: phases?.createIpcMs,
           rafCount, longestFrameGapMs: Math.round(longestFrameGapMs * 100) / 100 },
         projectId: snap.project.projectId,
@@ -812,8 +874,9 @@ async function measureInstantEntryInWindow(
         name: snap.project.name,
         previewRev: snap.pointers.previewRev,
       };
-    })()`)) as {
+    })()`) as Promise<{
       workspaceMs: number;
+      inputAtMs: number;
       projectId: string;
       projectSessionId: string;
       workspaceDir: string;
@@ -821,10 +884,20 @@ async function measureInstantEntryInWindow(
       name: string;
       previewRev: number | null;
       timings: { plannerMs?: number; createIpcMs?: number; rafCount: number; longestFrameGapMs: number };
-    };
-    console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify(result.timings)}`);
-    return result;
+    }>;
+    const [{ inputAtMs, ...result }, presentedAt] = await Promise.all([resultPromise, presentation?.presentedAt]);
+    const workspaceMs = presentedAt === undefined ? result.workspaceMs : Math.round((presentedAt - inputAtMs) * 100) / 100;
+    if (workspaceMs + 1 < result.workspaceMs) {
+      throw new Error(`Item 95 ${opts.label}: presented frame ${workspaceMs}ms preceded the ${result.workspaceMs}ms workspace readiness`);
+    }
+    const timings = presentedAt === undefined ? result.timings : { ...result.timings, domReadyMs: result.workspaceMs };
+    console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify(timings)}`);
+    return { ...result, workspaceMs };
   } finally {
+    presentation?.stop();
+    if (presentation && !win.isDestroyed()) {
+      await win.webContents.executeJavaScript('document.getElementById("pm-smoke-workspace-presented")?.remove()').catch(() => {});
+    }
     if (devtools.isAttached()) {
       await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
       if (devtools.isAttached()) devtools.detach();
@@ -843,7 +916,8 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   // Use the normal onscreen compositor in the dedicated GitHub Mac desktop session.
   // Its hidden OSR windows can deliver one rAF per second even at a requested 60 Hz.
   // Keep OSR on Windows to avoid hidden-HWND throttling and viewport clamping.
-  const useMacDesktopWindow = process.platform === "darwin" && process.env.GITHUB_ACTIONS === "true";
+  const useMacPresentation = process.platform === "darwin";
+  const useMacDesktopWindow = useMacPresentation && process.env.GITHUB_ACTIONS === "true";
   const win = new BrowserWindow({
     show: useMacDesktopWindow,
     width: 1360,
@@ -856,7 +930,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     webPreferences: {
       session: sess,
       preload: params.preloadPath,
-      ...(useMacDesktopWindow ? {} : { offscreen: { useSharedTexture: false, deviceScaleFactor: 1 } }),
+      ...(useMacPresentation ? {} : { offscreen: { useSharedTexture: false, deviceScaleFactor: 1 } }),
       webgl: !params.forceCanvas2d,
       sandbox: true,
       contextIsolation: true,
@@ -866,7 +940,7 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
     },
   });
   win.setContentSize(1360, 860);
-  if (!useMacDesktopWindow) win.webContents.setFrameRate(60);
+  if (!useMacPresentation) win.webContents.setFrameRate(60);
   win.webContents.setAudioMuted(true);
   // Keep a window until app.exit on Windows, but unload its Workbench before the
   // timed renderer starts. Otherwise two unthrottled Workbenches share the VM.
