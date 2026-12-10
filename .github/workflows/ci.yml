@@ -164,6 +164,20 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
+            . /etc/os-release
+            ubuntu_indexes=$(apt-get indextargets --no-release-info --format '$(URI)' 'Identifier: Packages')
+            if [ "$ID" = "ubuntu" ] && ! grep -Fq "/dists/$VERSION_CODENAME/universe/binary-$(dpkg --print-architecture)/Packages" <<< "$ubuntu_indexes"; then
+              # Some runner images expose only third-party APT sources. Restore the
+              # signed archive for the runner's existing release before Playwright installs fonts.
+              test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
+              sudo tee /etc/apt/sources.list.d/pressmake-ubuntu.sources >/dev/null <<EOF
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu/
+          Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            fi
             pnpm --filter @pressmake/playtest exec playwright-core install --with-deps chromium
             if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
               sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
