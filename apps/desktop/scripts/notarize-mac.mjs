@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { verifyMacApp } from "./verify-mac-app.mjs";
 
 function scrubSecrets(text, secrets) {
   let out = String(text ?? "");
@@ -77,6 +78,16 @@ function runRedactedCommand(command, args, opts = {}) {
  */
 export default async function notarizeMacApp(context) {
   if (context.electronPlatformName !== "darwin") return;
+  // electron-builder 26 can call afterSign even when macOS signing was skipped.
+  const isUnsignedSmoke = !context.packager.forceCodeSigning &&
+    process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false" &&
+    !process.env.CSC_LINK && !process.env.CSC_NAME;
+  if (isUnsignedSmoke) return;
+
+  const appName = context.packager.appInfo.productFilename;
+  const appPath = path.join(context.appOutDir, `${appName}.app`);
+  await verifyMacApp(appPath, process.env.PRESSMAKE_MAC_EXPECTED_TEAM);
+  console.log("[macOS signing] Verified Developer ID signature and designated requirement");
 
   const keychainProfile = process.env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim();
   const appleId = process.env.APPLE_ID?.trim();
@@ -91,8 +102,6 @@ export default async function notarizeMacApp(context) {
   }
 
   const secrets = [password, appleId].filter(Boolean);
-  const appName = context.packager.appInfo.productFilename;
-  const appPath = path.join(context.appOutDir, `${appName}.app`);
   const tmpZip = path.join(os.tmpdir(), `${appName}-${Date.now()}.notarize.zip`);
   try {
     console.log(`[notarize] Archiving ${appPath} for Apple notarization...`);

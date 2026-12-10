@@ -799,10 +799,9 @@ await cp(
   path.join(stageDir, "packaging", "entitlements.mac.plist"),
 );
 await mkdir(path.join(stageDir, "scripts"), { recursive: true });
-await cp(
-  path.join(desktopDir, "scripts", "notarize-mac.mjs"),
-  path.join(stageDir, "scripts", "notarize-mac.mjs"),
-);
+for (const script of ["notarize-mac.mjs", "verify-mac-app.mjs"]) {
+  await cp(path.join(desktopDir, "scripts", script), path.join(stageDir, "scripts", script));
+}
 
 const { runDesktopReleaseCheck } = await import("../dist/main/release-check.js");
 const releaseCheck = await runDesktopReleaseCheck({
