@@ -745,6 +745,12 @@ new Phaser.Game({
 });
 `;
 
+interface HostAcknowledgementTiming {
+  submitToHostAckMs: number;
+  appliedRevision: number;
+  hostCalls: ComposerTiming["hostCalls"];
+}
+
 interface WorkbenchHostHarness {
   readonly host: StudioHostLike;
   readonly page: Page;
@@ -771,7 +777,7 @@ interface WorkbenchHostHarness {
   pointClickEntity(entityId: string): Promise<{ clickToVisibleLabelMs: number; chipText: string; placeholder: string; mode: string }>;
   pointClickNormalized(nx: number, ny: number): Promise<{ chipText: string; mode: string }>;
   dragRegionNormalized(nx0: number, ny0: number, nx1: number, ny1: number): Promise<{ chipText: string; mode: string }>;
-  submitComposerAndAwaitLiveAck(text: string): Promise<{ submitToHostAckMs: number; appliedRevision: number }>;
+  submitComposerAndAwaitLiveAck(text: string): Promise<HostAcknowledgementTiming>;
   submitComposerExpectNoLocalWrite(text: string, options?: { expectAgentFallback?: boolean }): Promise<{
     newDispatchCount: number;
     newSuccessNotes: number;
@@ -1475,14 +1481,14 @@ async function createWorkbenchHostHarness(
       if (!latestAck) {
         throw new Error(`No accepted Host ACK recorded for prompt "${text}"`);
       }
-      const submitToHostAckMs = await page.evaluate(({ operationId, appliedRevision }) => {
-        const { submitAt, receipt } = (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__;
+      const timing = await page.evaluate(({ operationId, appliedRevision }) => {
+        const { submitAt, receipt, hostCalls } = (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__;
         if (submitAt === null || !receipt || receipt.operationId !== operationId || receipt.appliedRevision !== appliedRevision) {
           throw new Error("Missing matching composer-to-Host receipt timing");
         }
-        return Math.round((receipt.at - submitAt) * 100) / 100;
+        return { submitToHostAckMs: Math.round((receipt.at - submitAt) * 100) / 100, hostCalls };
       }, latestAck);
-      return { submitToHostAckMs, appliedRevision: latestAck.appliedRevision };
+      return { ...timing, appliedRevision: latestAck.appliedRevision };
     },
     async submitComposerExpectNoLocalWrite(text: string, options = {}) {
       const dispatchBefore = stats.dispatchCount;
@@ -1762,6 +1768,11 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
       if (scenario === "warm-edits") {
         // === 32 WARM HOT EDITS (Color + Scale + Camera + Speed, Bilingual ZH & EN) ===
         const submitAckLatencies: number[] = [];
+        const slowHostAcknowledgements: HostAcknowledgementTiming[] = [];
+        const recordHostAcknowledgement = (ack: HostAcknowledgementTiming) => {
+          submitAckLatencies.push(ack.submitToHostAckMs);
+          if (ack.submitToHostAckMs > timingGate.submitAckMs) slowHostAcknowledgements.push(ack);
+        };
         const clickLabelLatencies: number[] = [];
         let warmHits = 0;
         let warmTotal = 0;
@@ -1785,7 +1796,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
           expect(click.mode).toBe("direct_entity");
           clickLabelLatencies.push(click.clickToVisibleLabelMs);
           const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
-          submitAckLatencies.push(ack.submitToHostAckMs);
+          recordHostAcknowledgement(ack);
           warmHits += 1;
 
           if (item.verifyHue) {
@@ -1830,7 +1841,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
           expect(click.mode).toBe("direct_entity");
           clickLabelLatencies.push(click.clickToVisibleLabelMs);
           const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
-          submitAckLatencies.push(ack.submitToHostAckMs);
+          recordHostAcknowledgement(ack);
           warmHits += 1;
 
           if (prompt === "把大小调到 1.6x") {
@@ -1877,7 +1888,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
             clickLabelLatencies.push(click.clickToVisibleLabelMs);
           }
           const ack = await harness.submitComposerAndAwaitLiveAck(item.text);
-          submitAckLatencies.push(ack.submitToHostAckMs);
+          recordHostAcknowledgement(ack);
           warmHits += 1;
 
           if (idx === 1) {
@@ -1932,7 +1943,7 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         for (const prompt of speedPrompts) {
           warmTotal += 1;
           const ack = await harness.submitComposerAndAwaitLiveAck(prompt);
-          submitAckLatencies.push(ack.submitToHostAckMs);
+          recordHostAcknowledgement(ack);
           warmHits += 1;
         }
 
@@ -1998,6 +2009,9 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         const submitAckP95Ms = percentile(submitAckLatencies, 95);
         const clickLabelP50Ms = percentile(clickLabelLatencies, 50);
         const clickLabelP95Ms = percentile(clickLabelLatencies, 95);
+        if (submitAckP95Ms > timingGate.submitAckMs) {
+          console.info(`[R6-B slow Host acknowledgements ${params.engine}]`, JSON.stringify(slowHostAcknowledgements));
+        }
         console.info(
           `[R6-B E2E ${params.engine}] warm=${warmHits}/${warmTotal} (${Math.round(hitRate * 100)}%) | ` +
             `renderer=${timingGate.renderer} gate=${timingGate.tier} | ` +
