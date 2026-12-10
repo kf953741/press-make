@@ -1013,7 +1013,12 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
 
         const frame = await waitForSandboxFrame(page, c.sandboxOrigin);
         const [firstFrameMs, interactiveMs] = await Promise.all([
-          waitForNonBlankIframeFirstFrame(page, frame, navStart),
+          waitForNonBlankIframeFirstFrame(page, frame, navStart).catch(async (cause) => {
+            const snapshot = await readFrameSnapshot(frame).catch(() => null);
+            throw new Error(`${c.label} first frame failed: ${JSON.stringify({
+              phase: snapshot?.phase, metrics: snapshot?.metrics, pageErrors, consoleErrors, failedResponses,
+            })}`, { cause });
+          }),
           waitForGamePhase(frame, "menu")
             .then(() => getFrameElementPageCenter(page, frame, "#btn-start:enabled"))
             .then(() => Math.round(performance.now() - navStart)),

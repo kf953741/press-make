@@ -1321,6 +1321,14 @@ async function createWorkbenchHostHarness(
     },
     async pointClickEntity(entityId: string) {
       await clearComposerAttachments();
+      await page.locator("#btn-stage-point-edit").click();
+      await page.waitForFunction(() => {
+        const overlay = document.querySelector("#point-edit-overlay");
+        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
+        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
+      });
+      // Locate the entity after capture. Opening the overlay and reading a
+      // real stage screenshot can span several projections on a busy renderer.
       const proj = await page.evaluate(() =>
         (window as unknown as { __PM_WORKBENCH_TEST__: WorkbenchTestApi }).__PM_WORKBENCH_TEST__.getLastProjection(),
       );
@@ -1330,12 +1338,6 @@ async function createWorkbenchHostHarness(
       }
       const nx = obj.screenBounds.x + obj.screenBounds.w / 2;
       const ny = obj.screenBounds.y + obj.screenBounds.h / 2;
-      await page.locator("#btn-stage-point-edit").click();
-      await page.waitForFunction(() => {
-        const overlay = document.querySelector("#point-edit-overlay");
-        const hint = document.querySelector("#point-edit-hint-text")?.textContent ?? "";
-        return Boolean(overlay && !overlay.classList.contains("hidden") && hint.length > 0 && !hint.includes("正在截取"));
-      });
       const pt = await computeViewportPointForNormalized(nx, ny);
       await page.mouse.click(pt.x, pt.y);
       const chip = page.locator("#composer-attachments-row .composer-att-chip:not([data-point-edit-mode='synchronizing'])").first();

@@ -1006,6 +1006,14 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
       enhancePromptCalls += 1;
       throw new Error("Item 95 instant original must NEVER call enhancePrompt");
     }
+    if (method === "createProject") {
+      const startedAt = performance.now();
+      try {
+        return await origWorkerCall<T>(method, reqParams, timeoutMs);
+      } finally {
+        console.log(`[item95] project creation worker: ${Math.round((performance.now() - startedAt) * 100) / 100}ms`);
+      }
+    }
     return origWorkerCall<T>(method, reqParams, timeoutMs);
   }) as typeof params.worker.call;
   params.aiRuntime.runAgentTurn = async (turn) => {

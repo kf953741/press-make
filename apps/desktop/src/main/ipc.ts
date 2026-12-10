@@ -935,8 +935,10 @@ export function registerDesktopIpc(params: {
           "即时原创建项仅适用于空白原创且带初始创意的工程。",
         );
       }
-      if (req.instantOriginal.expectedManagedRoot) {
-        const expectedRootFs = await canonicalizeRealFs(req.instantOriginal.expectedManagedRoot).catch(() => null);
+      const expectedManagedRoot = req.instantOriginal.expectedManagedRoot;
+      // Desktop info exposes this exact configured path. It was already checked above.
+      if (expectedManagedRoot && expectedManagedRoot !== params.managedProjectsRoot) {
+        const expectedRootFs = await canonicalizeRealFs(expectedManagedRoot).catch(() => null);
         if (!expectedRootFs || normalizePathKey(expectedRootFs) !== normalizePathKey(managedRootFs)) {
           throw instantOriginalError(
             "INSTANT_PROJECT_ROOT_MISMATCH",

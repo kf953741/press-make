@@ -1496,6 +1496,10 @@ function bootClockworkPilot(): void {
     };
   }
 
+  function scoreForRun(solved: boolean, movesRemaining: number, alignedRatio: number): number {
+    return solved ? 100 + movesRemaining * 25 : Math.round(alignedRatio * 60);
+  }
+
   function getSnapshot() {
     const mech = getMechState();
     const turn = getTurnState();
@@ -1528,7 +1532,7 @@ function bootClockworkPilot(): void {
         solved: mech.solved,
         alignedRatio,
         starsEarned: turn.starsEarned,
-        score: mech.solved ? 100 + turn.movesRemaining * 25 : Math.round(alignedRatio * 60),
+        score: scoreForRun(mech.solved, turn.movesRemaining, alignedRatio),
         cameraZoom,
         rendererBackend: "webgl2",
         degraded: false,
@@ -1578,13 +1582,14 @@ function bootClockworkPilot(): void {
       resetRun(seed, autoPlay ?? true);
     },
     getStateSummary: () => {
-      const snap = getSnapshot();
+      const mech = getMechState();
+      const turn = getTurnState();
       return {
-        sceneId: snap.sceneId,
-        seed: snap.seed,
-        phase: snap.phase,
-        tick: snap.tick,
-        score: snap.metrics.score,
+        sceneId: currentSceneId,
+        seed: currentSeed,
+        phase,
+        tick: simTick,
+        score: scoreForRun(mech.solved, turn.movesRemaining, mechCap.computeAlignedRatio(mech)),
         viewport: {
           cssWidth: renderer.domElement.clientWidth || window.innerWidth || 1280,
           cssHeight: renderer.domElement.clientHeight || window.innerHeight || 720,
