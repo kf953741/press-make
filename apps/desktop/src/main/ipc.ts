@@ -934,7 +934,7 @@ export function registerDesktopIpc(params: {
     const managedRootFs = await getCanonicalManagedRootFs(!req.instantOriginal);
     const resolvedEngine = req.engineId ?? inferEngineIdForSkeleton(req.skeletonId);
     const resolvedSkeleton = req.skeletonId
-      ? req.engineId && req.skeletonId === "sunlit-cove" && req.engineId !== "phaser-2d"
+      ? req.engineId && (req.skeletonId === "pixel-dash" || req.skeletonId === "sunlit-cove") && req.engineId !== "phaser-2d"
         ? defaultSkeletonForEngine(req.engineId)
         : req.skeletonId
       : defaultSkeletonForEngine(resolvedEngine);

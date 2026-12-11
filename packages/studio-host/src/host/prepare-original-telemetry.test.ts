@@ -177,7 +177,7 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
       targetDir: prevProjectDir,
       name: "Unrelated Previous Project",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
 
@@ -518,7 +518,7 @@ describe("prepare-original-telemetry — persistent app-data stage timing, failu
       targetDir: existingProjDir,
       name: "Already Open Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
 

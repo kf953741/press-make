@@ -132,7 +132,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           targetDir: projectDir,
           name: "Handoff Full Flow",
           engineId: "phaser-2d",
-          skeletonId: "sunlit-cove",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -143,7 +143,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           projectId,
           projectSessionId: created.projectSessionId,
         });
-        const baseCruiseSpeed = initialSnap.documentView.values.cruiseSpeed as number;
+        const baseCruiseSpeed = initialSnap.documentView.values.runSpeed as number;
         expect(typeof baseCruiseSpeed).toBe("number");
         const step1Speed = baseCruiseSpeed + 20;
         const step2Speed = baseCruiseSpeed + 40;
@@ -156,8 +156,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
             operationId: "tune-speed-step-1",
             projectSessionEpoch: initialSnap.projectSessionEpoch,
             expectedDocumentRevision: initialSnap.documentRevision,
-            target: { kind: "param", key: "cruiseSpeed" },
-            patch: { cruiseSpeed: step1Speed },
+            target: { kind: "param", key: "runSpeed" },
+            patch: { runSpeed: step1Speed },
             source: "slider",
             label: "Increase cruise speed (1)",
           },
@@ -171,8 +171,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
             operationId: "tune-speed-step-2",
             projectSessionEpoch: edit1.snapshot.projectSessionEpoch,
             expectedDocumentRevision: edit1.snapshot.documentRevision,
-            target: { kind: "param", key: "cruiseSpeed" },
-            patch: { cruiseSpeed: step2Speed },
+            target: { kind: "param", key: "runSpeed" },
+            patch: { runSpeed: step2Speed },
             source: "slider",
             label: "Increase cruise speed (2)",
           },
@@ -198,14 +198,14 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           projectSessionId: created.projectSessionId,
         });
         expect(afterCommit.projectSessionEpoch).toBeGreaterThan(edit2.snapshot.projectSessionEpoch);
-        expect(afterCommit.documentView.values.cruiseSpeed).toBe(step2Speed);
+        expect(afterCommit.documentView.values.runSpeed).toBe(step2Speed);
         expect(afterCommit.dirty).toBe(true);
         expect(afterCommit.canUndo).toBe(true);
         expect(afterCommit.undoCount).toBe(2);
         expect(afterCommit.postCommitHandoff).toMatchObject({
           status: "replayed",
           committedRevision: 2,
-          replayedParamKeys: ["cruiseSpeed"],
+          replayedParamKeys: ["runSpeed"],
           replayedStepCount: 2,
           conflicts: [],
         });
@@ -233,7 +233,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           projectId: reopened.project.projectId,
           projectSessionId: reopened.projectSessionId,
         });
-        expect(reopenedSession.documentView.values.cruiseSpeed).toBe(step2Speed);
+        expect(reopenedSession.documentView.values.runSpeed).toBe(step2Speed);
         expect(reopenedSession.dirty).toBe(true);
         expect(reopenedSession.canUndo).toBe(true);
         expect(reopenedSession.undoCount).toBe(2);
@@ -246,7 +246,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           projectSessionEpoch: reopenedSession.projectSessionEpoch,
         });
         expect(undo1.result.status).toBe("accepted");
-        expect(undo1.snapshot.documentView.values.cruiseSpeed).toBe(step1Speed);
+        expect(undo1.snapshot.documentView.values.runSpeed).toBe(step1Speed);
         expect(undo1.snapshot.undoCount).toBe(1);
         expect(undo1.snapshot.canRedo).toBe(true);
 
@@ -256,7 +256,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           projectSessionEpoch: undo1.snapshot.projectSessionEpoch,
         });
         expect(undo2.result.status).toBe("accepted");
-        expect(undo2.snapshot.documentView.values.cruiseSpeed).toBe(baseCruiseSpeed);
+        expect(undo2.snapshot.documentView.values.runSpeed).toBe(baseCruiseSpeed);
         expect(undo2.snapshot.undoCount).toBe(0);
       } finally {
         await host.closeProject();
@@ -281,8 +281,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
             const cfg = JSON.parse(await readFile(cfgPath, "utf8")) as {
               values: Record<string, number | boolean>;
             };
-            aiCommittedSpeed = (cfg.values.cruiseSpeed as number) - 20;
-            cfg.values.cruiseSpeed = aiCommittedSpeed;
+            aiCommittedSpeed = (cfg.values.runSpeed as number) - 20;
+            cfg.values.runSpeed = aiCommittedSpeed;
             await writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
             return base.run(req);
           },
@@ -295,14 +295,14 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         targetDir: projectDir,
         name: "Same Field Conflict",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
       await host.ensureV1Bootstrapped({ projectId, projectSessionId: created.projectSessionId });
 
       const s1 = await host.getCreatorSessionState({ projectId, projectSessionId: created.projectSessionId });
-      const userDraftSpeed = (s1.documentView.values.cruiseSpeed as number) + 30;
+      const userDraftSpeed = (s1.documentView.values.runSpeed as number) + 30;
       await host.dispatchEditCommand({
         projectId,
         projectSessionId: created.projectSessionId,
@@ -310,8 +310,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           operationId: "user-draft-speed",
           projectSessionEpoch: s1.projectSessionEpoch,
           expectedDocumentRevision: s1.documentRevision,
-          target: { kind: "param", key: "cruiseSpeed" },
-          patch: { cruiseSpeed: userDraftSpeed },
+          target: { kind: "param", key: "runSpeed" },
+          patch: { runSpeed: userDraftSpeed },
           source: "slider",
         },
       });
@@ -320,7 +320,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
       const turn = await host.submitAgentTurn({
         projectId,
         projectSessionId: created.projectSessionId,
-        prompt: "Lower cruiseSpeed for tighter handling",
+        prompt: "Lower runSpeed for tighter handling",
         expectedRevision: beforeTurn.pointers.previewRev ?? 1,
         expectedCasVersion: beforeTurn.pointers.casVersion,
       });
@@ -331,7 +331,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         projectSessionId: created.projectSessionId,
       });
       // AI's committed value is preserved, never clobbered by stale draft!
-      expect(afterCommit.documentView.values.cruiseSpeed).toBe(aiCommittedSpeed);
+      expect(afterCommit.documentView.values.runSpeed).toBe(aiCommittedSpeed);
       expect(afterCommit.dirty).toBe(false);
       expect(afterCommit.canUndo).toBe(false);
       expect(afterCommit.postCommitHandoff).toMatchObject({
@@ -342,7 +342,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         conflicts: [
           expect.objectContaining({
             kind: "same_field_edited",
-            key: "cruiseSpeed",
+            key: "runSpeed",
             previousValue: userDraftSpeed,
           }),
         ],
@@ -353,7 +353,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
       const archivedRaw = JSON.parse(
         await readFile(path.join(projectDir, ".pressmake", "creator-session", archiveFile!), "utf8"),
       ) as { documentView: { values: Record<string, number | boolean> } };
-      expect(archivedRaw.documentView.values.cruiseSpeed).toBe(userDraftSpeed);
+      expect(archivedRaw.documentView.values.runSpeed).toBe(userDraftSpeed);
     } finally {
       await host.closeProject();
     }
@@ -375,8 +375,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
               specs: Array<{ key: string }>;
               values: Record<string, number | boolean>;
             };
-            cfg.specs = cfg.specs.filter((s) => s.key !== "cruiseSpeed");
-            delete cfg.values.cruiseSpeed;
+            cfg.specs = cfg.specs.filter((s) => s.key !== "runSpeed");
+            delete cfg.values.runSpeed;
             await writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
             return base.run(req);
           },
@@ -389,14 +389,14 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         targetDir: projectDir,
         name: "Deleted Spec Conflict",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
       await host.ensureV1Bootstrapped({ projectId, projectSessionId: created.projectSessionId });
 
       const s1 = await host.getCreatorSessionState({ projectId, projectSessionId: created.projectSessionId });
-      const userDraftSpeed = (s1.documentView.values.cruiseSpeed as number) + 30;
+      const userDraftSpeed = (s1.documentView.values.runSpeed as number) + 30;
       const draftEdit = await host.dispatchEditCommand({
         projectId,
         projectSessionId: created.projectSessionId,
@@ -404,19 +404,19 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           operationId: "user-draft-deleted-spec",
           projectSessionEpoch: s1.projectSessionEpoch,
           expectedDocumentRevision: s1.documentRevision,
-          target: { kind: "param", key: "cruiseSpeed" },
-          patch: { cruiseSpeed: userDraftSpeed },
+          target: { kind: "param", key: "runSpeed" },
+          patch: { runSpeed: userDraftSpeed },
           source: "slider",
         },
       });
       expect(draftEdit.result.status).toBe("accepted");
-      const appliedDraftSpeed = draftEdit.result.normalizedPatch?.cruiseSpeed as number;
+      const appliedDraftSpeed = draftEdit.result.normalizedPatch?.runSpeed as number;
 
       const beforeTurn = await host.getProjectState();
       const turn = await host.submitAgentTurn({
         projectId,
         projectSessionId: created.projectSessionId,
-        prompt: "Remove legacy cruiseSpeed tuning parameter",
+        prompt: "Remove legacy runSpeed tuning parameter",
         expectedRevision: beforeTurn.pointers.previewRev ?? 1,
         expectedCasVersion: beforeTurn.pointers.casVersion,
       });
@@ -426,7 +426,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         projectId,
         projectSessionId: created.projectSessionId,
       });
-      expect(afterCommit.documentView.specs.some((s) => s.key === "cruiseSpeed")).toBe(false);
+      expect(afterCommit.documentView.specs.some((s) => s.key === "runSpeed")).toBe(false);
       expect(afterCommit.dirty).toBe(false);
       expect(afterCommit.postCommitHandoff).toMatchObject({
         status: "archived_conflict",
@@ -435,7 +435,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         conflicts: [
           expect.objectContaining({
             kind: "spec_deleted",
-            key: "cruiseSpeed",
+            key: "runSpeed",
             previousValue: appliedDraftSpeed,
           }),
         ],
@@ -906,7 +906,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         targetDir: projectDir,
         name: "Sync Entities Guard",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
@@ -984,7 +984,7 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
         targetDir: projectDir,
         name: "Host Reopen Fail",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
@@ -998,8 +998,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
           operationId: "draft-before-reopen-fail",
           projectSessionEpoch: s1.projectSessionEpoch,
           expectedDocumentRevision: s1.documentRevision,
-          target: { kind: "param", key: "cruiseSpeed" },
-          patch: { cruiseSpeed: (s1.documentView.values.cruiseSpeed as number) + 20 },
+          target: { kind: "param", key: "runSpeed" },
+          patch: { runSpeed: (s1.documentView.values.runSpeed as number) + 20 },
           source: "slider",
         },
       });
@@ -1051,8 +1051,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
             operationId: "edit-while-degraded",
             projectSessionEpoch: degraded.projectSessionEpoch,
             expectedDocumentRevision: degraded.documentRevision,
-            target: { kind: "param", key: "cruiseSpeed" },
-            patch: { cruiseSpeed: 260 },
+            target: { kind: "param", key: "runSpeed" },
+            patch: { runSpeed: 260 },
             source: "slider",
           },
         }),
@@ -1072,8 +1072,8 @@ describe("Post-AI-commit draft handoff in CreatorSession + StudioHost", () => {
             operationId: "edit-after-reopen-degraded",
             projectSessionEpoch: reopenedDegraded.projectSessionEpoch,
             expectedDocumentRevision: reopenedDegraded.documentRevision,
-            target: { kind: "param", key: "cruiseSpeed" },
-            patch: { cruiseSpeed: 260 },
+            target: { kind: "param", key: "runSpeed" },
+            patch: { runSpeed: 260 },
             source: "slider",
           },
         }),

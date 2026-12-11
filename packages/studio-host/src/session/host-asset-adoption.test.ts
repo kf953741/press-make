@@ -118,7 +118,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
     async () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "pm-host-asset-adopt-"));
       tempDirs.push(root);
-      const projectDir = path.join(root, "sunlit-cove");
+      const projectDir = path.join(root, "pixel-dash");
       const host = new StudioHost({ playtest: makePassingPlaytest() });
 
       try {
@@ -126,7 +126,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
           targetDir: projectDir,
           name: "Asset Adoption Studio",
           engineId: "phaser-2d",
-          skeletonId: "sunlit-cove",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -135,7 +135,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         expect(host.getMediaJobJournal()).not.toBeNull();
 
         const stateV1 = await host.getCreatorSessionState({ projectId });
-        const heroSlotV1 = stateV1.documentView.assetSlots.find((s) => s.slotId === "hero-boat");
+        const heroSlotV1 = stateV1.documentView.assetSlots.find((s) => s.slotId === "hero-fox");
         expect(heroSlotV1).toBeDefined();
 
         // 1. Raw unverified dispatchEditCommand({ target: { kind: "asset_slot" } }) MUST still be rejected!
@@ -145,7 +145,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
             operationId: "forged-raw-hash",
             projectSessionEpoch: stateV1.projectSessionEpoch,
             expectedDocumentRevision: stateV1.documentRevision,
-            target: { kind: "asset_slot", slotId: "hero-boat" },
+            target: { kind: "asset_slot", slotId: "hero-fox" },
             patch: { adoptedHash: sha256Hex("fake-bytes"), adoptedPath: heroSlotV1!.adoptedPath },
             applyPolicy: "live",
             source: "inspector",
@@ -162,7 +162,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         const snap1 = await host.getProjectState();
         const v2 = await host.importAndAdoptLocalAsset({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           sourceFilePath: boatBasePath,
           expectedRevision: snap1.pointers.previewRev!,
           expectedCasVersion: snap1.pointers.casVersion,
@@ -176,18 +176,18 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
 
         const undoImport = await host.undoEditCommand({ projectId });
         expect(undoImport.result.status).toBe("accepted");
-        expect(undoImport.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat"))
+        expect(undoImport.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox"))
           .toMatchObject({ adoptedHash: heroSlotV1!.adoptedHash, adoptedPath: heroSlotV1!.adoptedPath });
         expect((await host.redoEditCommand({ projectId })).result.status).toBe("accepted");
 
         const stateV2 = await host.getCreatorSessionState({ projectId });
-        const heroSlotV2 = stateV2.documentView.assetSlots.find((s) => s.slotId === "hero-boat")!;
+        const heroSlotV2 = stateV2.documentView.assetSlots.find((s) => s.slotId === "hero-fox")!;
         expect(heroSlotV2.adoptedHash).toBe(sha256Hex(boatBasePng));
-        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-boat", sourceFilePath: boatBasePath,
+        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-fox", sourceFilePath: boatBasePath,
           adoptedPath: "src/main.ts" })).rejects.toThrow(/assets\//);
         const invalidPngPath = path.join(root, "invalid.png");
         await writeFile(invalidPngPath, "not an image");
-        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-boat", sourceFilePath: invalidPngPath })).rejects.toThrow();
+        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-fox", sourceFilePath: invalidPngPath })).rejects.toThrow();
         expect((await host.getCreatorSessionState({ projectId })).documentRevision).toBe(stateV2.documentRevision);
 
         // 3. Adopt a verified local replacement through StudioHost -> CreatorSession.dispatchVerifiedAssetAdoption!
@@ -198,7 +198,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
 
         const adopted = await host.adoptVerifiedAssetToSession({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           sourceFilePath: boatRedPath,
           label: "Swap hero boat to crimson hull",
         });
@@ -206,20 +206,20 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         expect(adopted.contentHash).toBe(boatRedHash);
         expect(adopted.snapshot.undoCount).toBe(stateV2.undoCount + 1);
         expect(
-          adopted.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          adopted.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(boatRedHash);
 
         // 4. Undo & Redo re-verify exact on-disk SHA-256 bytes for both v2 baseline and staged crimson asset!
         const undone = await host.undoEditCommand({ projectId });
         expect(undone.result.status).toBe("accepted");
         expect(
-          undone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          undone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(sha256Hex(boatBasePng));
 
         const redone = await host.redoEditCommand({ projectId });
         expect(redone.result.status).toBe("accepted");
         expect(
-          redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(boatRedHash);
 
         // 5. Draft checkpoint seals staged asset bytes into CAS and passes verifyCheckpointAssetBindings
@@ -255,7 +255,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         });
         const incompleteRes = await host.adoptVerifiedAssetToSession({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           mediaJobId: unclaimedJob.job.jobId,
         });
         expect(incompleteRes.result.status).toBe("rejected");
@@ -278,13 +278,13 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         });
         const adoptedFromJournal = await host.adoptVerifiedAssetToSession({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           mediaJobId: completedClaim.job.jobId,
           label: "Adopt golden hull from MediaJobJournal",
         });
         expect(adoptedFromJournal.result.status).toBe("accepted");
         expect(
-          adoptedFromJournal.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          adoptedFromJournal.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(boatGoldHash);
 
         const promotedV4 = await host.createCreatorCheckpoint({
@@ -308,7 +308,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         await host.closeProject();
         const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
         expect(reopened.pointers.previewRev).toBe(4);
-        const manifestSlot = reopened.assetsManifest?.slots.find((s) => s.slotId === "hero-boat");
+        const manifestSlot = reopened.assetsManifest?.slots.find((s) => s.slotId === "hero-fox");
         expect(manifestSlot?.adoptedHash).toBe(boatGoldHash);
         const diskBytes = await readFile(path.join(projectDir, manifestSlot!.adoptedPath));
         expect(sha256Hex(diskBytes)).toBe(boatGoldHash);
@@ -322,7 +322,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
 
         const reopenedSession = await host.getCreatorSessionState({ projectId: reopened.project.projectId });
         expect(
-          reopenedSession.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          reopenedSession.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(boatGoldHash);
       } finally {
         await host.closeProject().catch(() => {});
@@ -357,7 +357,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
           targetDir: projectDir,
           name: "Entity Preserve Arena",
           engineId: "phaser-2d",
-          skeletonId: "sunlit-cove",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -557,7 +557,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
           targetDir: projectDir,
           name: "Shared Media DB Project",
           engineId: "phaser-2d",
-          skeletonId: "sunlit-cove",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -571,7 +571,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
 
         // 2. Desktop-side MediaJobJournal writes jobs into the shared DB for this project AND another project
         const stateV1 = await host.getCreatorSessionState({ projectId });
-        const heroSlot = stateV1.documentView.assetSlots.find((s) => s.slotId === "hero-boat")!;
+        const heroSlot = stateV1.documentView.assetSlots.find((s) => s.slotId === "hero-fox")!;
         const ownPng = makeSolidPng(32, 32, [35, 190, 95]);
         const ownPath = path.join(root, "desktop-own.png");
         await writeFile(ownPath, ownPng);
@@ -628,19 +628,19 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         // 3. Own project's job from shared global DB is verified & adoptable directly
         const adoptedOwn = await host.adoptVerifiedAssetToSession({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           mediaJobId: ownJobId,
           label: "Adopt desktop media job from unified journal",
         });
         expect(adoptedOwn.result.status).toBe("accepted");
         expect(
-          adoptedOwn.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
+          adoptedOwn.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash,
         ).toBe(ownHash);
 
         // 4. Foreign project's job in the SAME shared DB MUST be rejected by projectId isolation!
         const rejectedForeign = await host.adoptVerifiedAssetToSession({
           projectId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           mediaJobId: foreignJobId,
         });
         expect(rejectedForeign.result.status).toBe("rejected");

@@ -2123,7 +2123,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const tplCards = modal.locator("#new-proj-template-grid .template-card");
     expect(await modal.locator(".modal-card-new-proj").evaluate(noHorizontalOverflow)).toBe(true);
     const tplCount = await tplCards.count();
-    expect(tplCount).toBeGreaterThanOrEqual(11);
+    expect(tplCount).toBe(6);
     const loadedImgCount = await modal.locator("#new-proj-template-grid .template-card img.pm-arcade-cover-img").count();
     expect(loadedImgCount).toBe(tplCount);
     const decodedCoverCount = await modal.evaluate(async () => {
@@ -2177,12 +2177,12 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const pixelDash = modal.locator('[data-skeleton-id="pixel-dash"]');
     await pixelDash.click();
     expect(await pixelDash.getAttribute("aria-pressed")).toBe("true");
-    const garden = modal.locator('[data-skeleton-id="cozy-garden"]');
-    expect(await garden.getAttribute("aria-pressed")).toBe("false");
-    const play = modal.getByRole("button", { name: "立刻开玩《疗愈庭院》", exact: true });
-    expect(await garden.locator("button").count()).toBe(0);
+    const gateRush = modal.locator('[data-skeleton-id="gate-rush"]');
+    expect(await gateRush.getAttribute("aria-pressed")).toBe("false");
+    const play = modal.getByRole("button", { name: "立刻开玩《算术军团》", exact: true });
+    expect(await gateRush.locator("button").count()).toBe(0);
 
-    await garden.hover();
+    await gateRush.hover();
     await play.click();
     const error = modal.locator("#new-proj-create-error");
     await error.waitFor({ state: "visible" });
@@ -2194,7 +2194,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() => modal.locator("#btn-confirm-new-proj").isDisabled()).toBe(true);
     await play.dispatchEvent("click");
     expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([
-      { name: "Cozy Garden", skeletonId: "cozy-garden" },
+      { name: "Gate Rush", skeletonId: "gate-rush" },
     ]);
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCreate?.());
     await modal.waitFor({ state: "hidden" });

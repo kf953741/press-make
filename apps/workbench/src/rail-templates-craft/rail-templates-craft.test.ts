@@ -129,7 +129,7 @@ describe("Wave 1A: rail-templates-craft unit contracts", () => {
   });
 
   it("maps every canonical template to an existing bundled cover image file", () => {
-    expect(CANONICAL_TEMPLATE_CATALOG.length).toBeGreaterThanOrEqual(10);
+    expect(CANONICAL_TEMPLATE_CATALOG.length).toBe(9);
     for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
       const filename = KNOWN_TEMPLATE_COVER_FILES[tpl.skeletonId];
       expect(filename, `Missing cover mapping for ${tpl.skeletonId}`).toMatch(/^tpl-[a-z0-9-]+\.(png|webp)$/);
@@ -149,7 +149,7 @@ describe("Wave 1A: rail-templates-craft unit contracts", () => {
     expect(
       resolveProjectCoverUrl({
         coverDataUrl: "data:image/png;base64,AAA",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
       }),
     ).toBe("data:image/png;base64,AAA");
     expect(
@@ -167,12 +167,12 @@ describe("Wave 1A: rail-templates-craft unit contracts", () => {
     expect(resolveProjectCoverUrl({
       coverDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
       previewImage: "./media/../other.png",
-      skeletonId: "sunlit-cove",
-    })).toBe("./media/tpl-sunlit-cove.png");
+      skeletonId: "pixel-dash",
+    })).toBe("./media/tpl-pixel-dash.webp");
     expect(resolveTemplateCoverImage({
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       coverImage: "https://images.example.test/art.png",
-    })).toBe("./media/tpl-sunlit-cove.png");
+    })).toBe("./media/tpl-pixel-dash.webp");
     expect(engineShortDimensionLabel("three-3d")).toBe("3D");
     expect(engineShortDimensionLabel("phaser-2d")).toBe("2D");
     expect(engineShortDimensionLabel("godot-4")).toBe("Godot");

@@ -666,13 +666,13 @@ describe("Phase 1 contract models: 30 edit commands over 3 document schemas, jou
       expect(secondPhaser.artifact!.artifactDigestHex).toBe(firstPhaser.artifact!.artifactDigestHex);
       expect(phaserBuildSpy).toHaveBeenCalledTimes(1);
 
-      // 5. Verify untouched original baseline templates (skyward-drift + cozy-garden) remain valid baselines
-      const baselineThreeDir = await makeTempDir("pm-baseline-skyward-");
-      const baselinePhaserDir = await makeTempDir("pm-baseline-cozy-");
+      // 5. Verify untouched original baseline templates (reedlight-post + pixel-dash) remain valid baselines
+      const baselineThreeDir = await makeTempDir("pm-baseline-reedlight-");
+      const baselinePhaserDir = await makeTempDir("pm-baseline-pixel-dash-");
       const rawThree = new Three3DEngineAdapter();
       const rawPhaser = new Phaser2DEngineAdapter();
-      await rawThree.scaffold(baselineThreeDir, "skyward-drift", "Baseline Skyward");
-      await rawPhaser.scaffold(baselinePhaserDir, "cozy-garden", "Baseline Cozy");
+      await rawThree.scaffold(baselineThreeDir, "reedlight-post", "Baseline Reedlight");
+      await rawPhaser.scaffold(baselinePhaserDir, "pixel-dash", "Baseline Pixel Dash");
       expect((await rawThree.validate(baselineThreeDir, { timeoutMs: 60_000 })).ok).toBe(true);
       expect((await rawPhaser.validate(baselinePhaserDir, { timeoutMs: 60_000 })).ok).toBe(true);
 

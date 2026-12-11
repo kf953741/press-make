@@ -109,58 +109,14 @@ async function exercisePixelDashControls(artifact: Parameters<typeof startSealed
   }
 }
 
-async function exerciseSandFallback(artifact: Parameters<typeof startSealedArtifactServer>[0]) {
-  const server = await startSealedArtifactServer(artifact);
-  try {
-    const { executablePath } = await resolveChromiumBinary();
-    const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true,
-      args: [...chromiumPlatformArgs(), "--disable-webgl", "--disable-webgl2"] });
-    try {
-      const page = await browser.newPage();
-      await page.goto(server.baseUrl + "/?seed=42");
-      await page.locator("#btn-start").waitFor();
-      const emeraldPixels = await page.evaluate(() => {
-        const canvas = document.querySelector<HTMLCanvasElement>("#three-root canvas")!;
-        const rgba = canvas.getContext("2d")!.getImageData(0,0,canvas.width,canvas.height).data;
-        let count = 0;
-        for (let i=0;i<rgba.length;i+=4) if (rgba[i] === 33 && rgba[i+1] === 230 && rgba[i+2] === 161) count++;
-        return count;
-      });
-      expect(emeraldPixels).toBeGreaterThan(4);
-      await page.locator("#btn-start").click();
-      await page.keyboard.press("Escape");
-      expect(await page.locator("#btn-restart").textContent()).toBe("继续滑行 ▶");
-      await expect.poll(async () => (await page.evaluate(readGameSnapshot)).metrics.audioContextState).toBe("suspended");
-      await page.locator("#btn-restart").click();
-      await expect.poll(async () => (await page.evaluate(readGameSnapshot)).metrics.audioContextState).toBe("running");
-      const state = await page.evaluate(() => {
-        const hook = (window as unknown as { __PRESSMAKE__: { setAutomaticStep(on:boolean): void;
-          restart(seed:number): void; step(n:number,input:Record<string,boolean>): GameSnapshot } }).__PRESSMAKE__;
-        hook.setAutomaticStep(false);
-        hook.restart(42);
-        return hook.step(50,{throttle:true});
-      });
-      expect(state.metrics).toMatchObject({ renderer:"canvas2d", activeBoneCount:0, vfxSpawnedCount:0 });
-      expect(state.metrics).not.toHaveProperty("footSlipMeters");
-      expect(Number(state.metrics.surfaceTrailPoints)).toBeGreaterThan(0);
-    } finally { await browser.close(); }
-  } finally { await server.close(); }
-}
-
 describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
-  it("exposes the curated playable templates across Phaser 2D, Three.js 3D, and Godot 4", () => {
+  it("exposes the 6 curated flagship playable templates (plus Godot 4) across Phaser 2D, Three.js 3D, and Godot 4", () => {
     const ids = STUDIO_TEMPLATE_CATALOG.map((t) => t.skeletonId);
     expect(ids).toEqual([
-      "sunlit-cove",
-      "neon-survivor",
       "pixel-dash",
       "gate-rush",
-      "cozy-garden",
-      "skyward-drift",
-      "voxel-arena",
       "reedlight-post",
       "alpine-drift",
-      "sand-kite-rescue",
       "toy-warehouse-night-race",
       "unbound-nightline",
       "lantern-hopper",
@@ -168,15 +124,11 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "forward-plus-3d",
     ]);
 
-    expect(inferEngineIdForSkeleton("neon-survivor")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("pixel-dash")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("gate-rush")).toBe("phaser-2d");
-    expect(inferEngineIdForSkeleton("cozy-garden")).toBe("phaser-2d");
-    expect(inferEngineIdForSkeleton("voxel-arena")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("alpine-drift")).toBe("three-3d");
-    expect(inferEngineIdForSkeleton("sand-kite-rescue")).toBe("three-3d");
-    expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
+    expect(inferEngineIdForSkeleton("toy-warehouse-night-race")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("unbound-nightline")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
     expect(inferEngineIdForSkeleton("puzzle-room-3d")).toBe("godot-4");
@@ -189,16 +141,16 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
     });
-    expect(findStudioTemplate("sand-kite-rescue")).toMatchObject({
-      defaultSceneId: "dune-basin",
+    expect(findStudioTemplate("alpine-drift")).toMatchObject({
+      defaultSceneId: "alpine-ridge",
       archetypeId: "slope-glide-3d",
     });
 
     const phaserCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "phaser-2d");
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
-    expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(7);
+    expect(phaserCatalog?.templates.length).toBe(2);
+    expect(threeCatalog?.templates.length).toBe(4);
     expect(godotCatalog?.templates.map(template => template.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
@@ -214,12 +166,9 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
   });
 
   it.each([
-        { skeletonId: "neon-survivor", expectedEngine: "phaser-2d", expectedSceneId: "neon-arena" },
         { skeletonId: "pixel-dash", expectedEngine: "phaser-2d", expectedSceneId: "rooftop-run" },
         { skeletonId: "gate-rush", expectedEngine: "phaser-2d", expectedSceneId: "gate-highway" },
-        { skeletonId: "voxel-arena", expectedEngine: "three-3d", expectedSceneId: "voxel-bastion" },
         { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
-        { skeletonId: "sand-kite-rescue", expectedEngine: "three-3d", expectedSceneId: "dune-basin" },
       ])("scaffolds, validates, builds, playtests and exports $skeletonId", async (target) => {
       const playtest = new PlaywrightPlaytestRunner();
         const root = await makeTempDir(`pm-m9-${target.skeletonId}-`);
@@ -297,21 +246,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         expect(evidence.verificationLevel).toBe("gameplay_verified");
         expect(failures).toEqual([]);
 
-        if (target.skeletonId === "voxel-arena") {
-          for (const viewportId of ["desktop", "mobile"]) {
-            const assertion = (id: string) => evidence.assertions.find(a => a.viewportId === viewportId && a.id === id);
-            const movement = assertion("real_input_moves_player");
-            const restart = assertion("restart_resets_state_cleanly");
-            for (const result of [movement, restart]) {
-              expect(result?.passed).toBe(true);
-              const matches = /matchedDistinct=(\d+)/.exec(result?.message ?? "");
-              expect(Number(matches?.[1]), `${viewportId} ${result?.id}: ${result?.message}`).toBeGreaterThanOrEqual(8);
-            }
-            const distance = /movedDist=([\d.]+)/.exec(restart?.message ?? "");
-            expect(Number(distance?.[1])).toBeGreaterThan(20);
-          }
-        }
-
         if (target.skeletonId === "reedlight-post") {
           if (process.platform === "linux" && process.env.CI === "true" && process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1") {
             expect(evidence.environments).toEqual(["desktop", "mobile"].map(viewportId => expect.objectContaining({
@@ -338,81 +272,15 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
           expect(audio?.detail.match(/hostAudioVerified=true/g)).toHaveLength(2);
         }
 
-        if (target.skeletonId === "sand-kite-rescue") await exerciseSandFallback(sealed);
         if (target.skeletonId === "pixel-dash") await exercisePixelDashControls(sealed);
 
-        if (["gate-rush", "voxel-arena", "reedlight-post"].includes(target.skeletonId)) {
+        if (["gate-rush", "reedlight-post"].includes(target.skeletonId)) {
           const htmlOut = path.join(root, `${target.skeletonId}-offline.html`);
           const exported = await exportSealedArtifactToSingleHtml(sealed, htmlOut);
           expect(exported.htmlBytes).toBeGreaterThan(50_000);
           const minimumAssets = target.skeletonId === "reedlight-post" ? 1 : 2;
           expect(exported.embeddedAssetCount).toBeGreaterThanOrEqual(minimumAssets);
         }
-    },
-    480_000,
-  );
-
-  it(
-    "builds and gates the explicitly requested Sand Kite Rescue template on standalone runtime assets",
-    async () => {
-      const playtest = new PlaywrightPlaytestRunner();
-      const root = await makeTempDir("pm-one-sentence-kite-");
-      const projectDir = path.join(root, "desert-kite");
-      const { project, canonicalWorkspaceDir } = await initStudioProject({
-        targetDir: projectDir,
-        name: "沙海风筝救援",
-        initialPrompt: "使用沙海风筝救援模板",
-        playtestSuiteVersion: playtest.suiteVersion,
-      });
-
-      expect(project.engineId).toBe("three-3d");
-      expect(project.skeletonId).toBe("sand-kite-rescue");
-
-      const engine = createStudioEngineAdapter(project.engineId);
-      const profile = { ...engine.playtestProfile(project), requiresWebGL: true, requireHardware3D: process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1" };
-      const store = new LocalCasStore(path.join(canonicalWorkspaceDir, ".pressmake", "cas"));
-      await store.init();
-      const { sourceRev } = await store.snapshotSource(canonicalWorkspaceDir);
-      const staging = await store.createIsolatedStagingFromSourceRev(sourceRev);
-
-      let sealed;
-      try {
-        const val = await engine.validate(staging.stagingWorkspace, { timeoutMs: 45_000 });
-        expect(val.ok, `validation issues: ${JSON.stringify(val.issues)}`).toBe(true);
-        const built = await engine.build(staging.stagingWorkspace, staging.stagingOutDir, { timeoutMs: 45_000 });
-        // Prove 100% standalone bundle with no external CDN mirror assets
-        expect(built.manifest.files.some((f) => f.path.includes("assets/cdn/"))).toBe(false);
-        sealed = await store.sealBuiltOutput({
-          rawOutDir: built.outDir,
-          engineId: engine.id,
-          entry: built.manifest.entry,
-          servingProfile: built.manifest.servingProfile,
-          durationMs: built.durationMs,
-          warnings: built.warnings,
-          expectedArtifactDigestHex: built.artifactDigestHex,
-        });
-      } finally {
-        await staging.cleanup();
-      }
-
-      const evidenceDir = path.join(store.evidenceDir, "sand-kite-quality");
-      const evidence = await playtest.run({
-        artifact: sealed,
-        profile,
-        seed: 42,
-        startSceneId: profile.defaultSceneId,
-        evidenceOutputDir: evidenceDir,
-        evidenceBaseDir: store.storeRoot,
-        signal: AbortSignal.timeout(450_000),
-      });
-      expect(evidence.promotable, JSON.stringify({ failed: evidence.assertions.filter(a => !a.passed), console: evidence.consoleErrors, page: evidence.pageErrors })).toBe(true);
-      expect(evidence.verificationLevel).toBe("gameplay_verified");
-
-      const quality = evidence.qualityAssessment!;
-      expect(quality.artifactDigestHex).toBe(sealed.artifactDigestHex);
-      expect(quality.suiteVersion).toBe(playtest.suiteVersion);
-      expect(quality.tier, JSON.stringify(quality.rejectionReasons)).toBe("deliverable");
-      expect(quality.checks.filter(check => check.required).every(check => check.passed)).toBe(true);
     },
     480_000,
   );

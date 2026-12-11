@@ -215,7 +215,7 @@ describe("godot-editor-noise — harmless Godot 4.x editor open side-effects", (
         name: "Resolve Test",
         targetDir: projectDir,
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({
@@ -232,7 +232,7 @@ describe("godot-editor-noise — harmless Godot 4.x editor open side-effects", (
         projectSessionId: stateV1.projectSessionId,
         expectedRevision: 1,
         expectedCasVersion: stateV1.pointers.casVersion,
-        tuningPatch: { turnRate: 3.4 },
+        tuningPatch: { runSpeed: 310 },
       });
       expect(tuneWithDsStore.committed).toBe(true);
       expect(tuneWithDsStore.revision?.revision).toBe(2);
@@ -249,7 +249,7 @@ describe("godot-editor-noise — harmless Godot 4.x editor open side-effects", (
         projectSessionId: stateV2.projectSessionId,
         expectedRevision: 2,
         expectedCasVersion: stateV2.pointers.casVersion,
-        tuningPatch: { turnRate: 3.6 },
+        tuningPatch: { runSpeed: 330 },
       });
       expect(blocked.committed).toBe(false);
       expect(blocked.errorCode).toBe("MANUAL_EDIT_CONFLICT");

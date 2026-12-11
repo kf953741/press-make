@@ -101,7 +101,7 @@ describe("Wave 4 StudioHost RPCs — exportTargetPackage, readSealedArtifactEntr
         targetDir: projectDir,
         name: "Wave 4 Cove",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;

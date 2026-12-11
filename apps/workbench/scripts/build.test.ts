@@ -26,17 +26,26 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   for (const cover of [
     "tpl-alpine-drift.webp",
     "tpl-harbor-post-pilot.webp",
-    "tpl-cozy-garden.webp",
     "tpl-forward-plus-3d.webp",
     "tpl-gate-rush.webp",
     "tpl-lantern-hopper.webp",
     "tpl-pixel-dash.webp",
     "tpl-puzzle-room-3d.webp",
-    "tpl-sand-kite-rescue.webp",
-    "tpl-skyward-drift.webp",
+    "tpl-reedlight-post.webp",
+    "tpl-toy-warehouse-night-race.webp",
     "tpl-unbound-nightline.webp",
   ]) {
     expect(mediaFiles).toContain(cover);
+  }
+  for (const removed of [
+    "tpl-sunlit-cove.png",
+    "tpl-neon-survivor.png",
+    "tpl-cozy-garden.webp",
+    "tpl-skyward-drift.webp",
+    "tpl-voxel-arena.png",
+    "tpl-sand-kite-rescue.webp",
+  ]) {
+    expect(mediaFiles).not.toContain(removed);
   }
   expect((await readdir(path.join(outDir, "session"))).sort()).toContain("object-inspector.css");
   expect((await readdir(path.join(outDir, "studio-ux"))).sort()).toContain("studio-ux.css");
@@ -84,10 +93,10 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await rm(path.join(outDir, "vfx-webgl.js"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/vfx-webgl\.js/);
   await writeFile(path.join(outDir, "vfx-webgl.js"), vfxWebglBundle);
-  const cozyCoverBuf = await readFile(path.join(outDir, "media", "tpl-cozy-garden.webp"));
-  await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
-  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
-  await writeFile(path.join(outDir, "media", "tpl-cozy-garden.webp"), cozyCoverBuf);
+  const pixelDashCoverBuf = await readFile(path.join(outDir, "media", "tpl-pixel-dash.webp"));
+  await rm(path.join(outDir, "media", "tpl-pixel-dash.webp"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-pixel-dash\.webp/);
+  await writeFile(path.join(outDir, "media", "tpl-pixel-dash.webp"), pixelDashCoverBuf);
   const harborCoverBuf = await readFile(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"));
   await rm(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-harbor-post-pilot\.webp/);

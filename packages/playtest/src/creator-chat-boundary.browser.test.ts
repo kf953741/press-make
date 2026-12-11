@@ -344,7 +344,7 @@ describe("Lane B browser boundary — real StudioHost.subscribe + real Chromium 
       targetDir: projectDir,
       name: "浏览器边界测试",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     })) as { project: { projectId: string }; projectSessionId: string };
     const boot = await host.ensureV1Bootstrapped({

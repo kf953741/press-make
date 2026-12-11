@@ -78,7 +78,7 @@ describe("@pressmake/cli local stdio MCP server", () => {
       targetDir: projectDir,
       name: "MCP Test Game",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const v1 = await setupHost.ensureV1Bootstrapped({ projectId: created.project.projectId });
@@ -144,7 +144,7 @@ describe("@pressmake/cli local stdio MCP server", () => {
       const sim = await rpc(33, "tools/call", { name: "pressmake_simulate_game", arguments: { seeds: [1, 7] } });
       expect(sim.result).toMatchObject({ isError: false });
       expect(simulateGame).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        seeds: [1, 7], sceneId: "cove-main", gameplayMode: "action",
+        seeds: [1, 7], sceneId: "rooftop-run", gameplayMode: "action",
       }));
       expect(tools.map((t) => t.name)).toContain("pressmake_write_and_verify");
       expect(tools.map((t) => t.name)).toContain("pressmake_export_html");

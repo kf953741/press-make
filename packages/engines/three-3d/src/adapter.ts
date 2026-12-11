@@ -65,11 +65,8 @@ export interface Three3DEngineOptions {
 
 const ALLOWED_SKELETONS = new Set<string>([
   "blank",
-  "skyward-drift",
-  "voxel-arena",
   "reedlight-post",
   "alpine-drift",
-  "sand-kite-rescue",
   "toy-warehouse-night-race",
   "unbound-nightline",
   ...LOCAL_PLAYABLE_PILOT_SKELETON_IDS,
@@ -120,11 +117,8 @@ async function cachedWorkspaceTreeSha256(rootDir: string): Promise<string> {
 }
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
-  "skyward-drift": "sky-archipelago",
-  "voxel-arena": "voxel-bastion",
   "reedlight-post": "main",
   "alpine-drift": "alpine-ridge",
-  "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
   "unbound-nightline": "nightline",
   ...Object.fromEntries(
@@ -947,7 +941,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         settleMs: 100,
       } } : {}),
       defaultSeed: 42,
-      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "sky-archipelago",
+      defaultSceneId: DEFAULT_SCENE_BY_SKELETON[project.skeletonId] ?? "main",
     };
   }
 }

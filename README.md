@@ -78,7 +78,7 @@ In the app, open **Settings → External Agent (MCP)** to copy a client configur
 <summary>CLI commands</summary>
 
 ```text
-node cli/dist/index.js init <dir> [--name <title>] [--skeleton sunlit-cove]
+node cli/dist/index.js init <dir> [--name <title>] [--skeleton pixel-dash]
 node cli/dist/index.js status [dir]
 node cli/dist/index.js build [dir]
 node cli/dist/index.js playtest [dir] [--seed 42]

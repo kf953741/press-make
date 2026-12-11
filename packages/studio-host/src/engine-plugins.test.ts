@@ -154,9 +154,9 @@ describe("Cut 4 — Optional Godot 4 Engine Plugin Architecture", () => {
     expect(extended.isEngineEnabled("godot-4")).toBe(false);
 
     // Existing engine-catalog helpers remain unbroken
-    expect(inferEngineIdForSkeleton("sunlit-cove")).toBe("phaser-2d");
-    expect(inferEngineIdForSkeleton("sand-kite-rescue")).toBe("three-3d");
+    expect(inferEngineIdForSkeleton("pixel-dash")).toBe("phaser-2d");
+    expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
-    expect(defaultSkeletonForEngine("three-3d")).toBe("sand-kite-rescue");
+    expect(defaultSkeletonForEngine("three-3d")).toBe("reedlight-post");
   });
 });

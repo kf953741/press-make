@@ -1,30 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GameSnapshotSchema } from "../protocol/src/playtest.js";
-import { clippedScreenBounds } from "./three-3d/templates/sand-kite-rescue/src/game/view.js";
 import { webGpuPhysicsTuning } from "./three-3d/templates/alpine-drift/src/game/liveTuning.js";
 import { PreviewBridgeClient } from "../../apps/workbench/src/bridge-client.js";
 import { GameConfigSchema, type TuningParamSpec } from "../protocol/src/creative.js";
 import gateConfig from "./phaser-2d/templates/gate-rush/src/config.json";
 import { initDormantPreviewBridge as initGateBridge } from "./phaser-2d/templates/gate-rush/src/game/previewBridge.js";
 import { GateRushSim } from "./phaser-2d/templates/gate-rush/src/game/sim.js";
-import neonConfig from "./phaser-2d/templates/neon-survivor/src/config.json";
-import { initDormantPreviewBridge as initNeonBridge } from "./phaser-2d/templates/neon-survivor/src/game/previewBridge.js";
-import { NeonSurvivorSim } from "./phaser-2d/templates/neon-survivor/src/game/sim.js";
 import pixelConfig from "./phaser-2d/templates/pixel-dash/src/config.json";
 import { initDormantPreviewBridge as initPixelBridge } from "./phaser-2d/templates/pixel-dash/src/game/previewBridge.js";
 import { PixelDashSim } from "./phaser-2d/templates/pixel-dash/src/game/sim.js";
-import skywardConfig from "./three-3d/templates/skyward-drift/src/config.json";
-import { initDormantPreviewBridge as initSkywardBridge } from "./three-3d/templates/skyward-drift/src/game/previewBridge.js";
-import { SkywardDriftSim } from "./three-3d/templates/skyward-drift/src/game/sim.js";
-import kiteConfig from "./three-3d/templates/sand-kite-rescue/src/config.json";
-import { SandKiteRescueSim } from "./three-3d/templates/sand-kite-rescue/src/game/sim.js";
-import { initDormantPreviewBridge as initKiteBridge } from "./three-3d/templates/sand-kite-rescue/src/game/previewBridge.js";
 import alpineConfig from "./three-3d/templates/alpine-drift/src/config.json";
 import { initDormantPreviewBridge as initAlpineBridge } from "./three-3d/templates/alpine-drift/src/game/previewBridge.js";
 import { AlpineDriftSim } from "./three-3d/templates/alpine-drift/src/game/sim.js";
-import voxelConfig from "./three-3d/templates/voxel-arena/src/config.json";
-import { initDormantPreviewBridge as initVoxelBridge } from "./three-3d/templates/voxel-arena/src/game/previewBridge.js";
-import { VoxelArenaSim } from "./three-3d/templates/voxel-arena/src/game/sim.js";
 
 const WORKBENCH_ORIGIN = "pressmake://workbench";
 const PREVIEW_ORIGIN = "http://127.0.0.1:1337";
@@ -167,12 +153,8 @@ function testBridge<Sim extends Restartable>(
 afterEach(() => vi.unstubAllGlobals());
 
 describe("M9 live template bridges", () => {
-  testBridge("Neon Survivor", neonConfig, () => new NeonSurvivorSim(neonConfig.values, 0), initNeonBridge);
   testBridge("Pixel Dash", pixelConfig, () => new PixelDashSim(pixelConfig.values, 0), initPixelBridge);
   testBridge("Gate Rush", gateConfig, () => new GateRushSim(gateConfig.values, 0), initGateBridge);
-  testBridge("Voxel Arena", voxelConfig, () => new VoxelArenaSim(voxelConfig.values, 0), initVoxelBridge);
-  testBridge("Skyward Drift", skywardConfig, () => new SkywardDriftSim(skywardConfig.values, 0), initSkywardBridge);
-  testBridge("Sand Kite Rescue", kiteConfig, () => new SandKiteRescueSim(kiteConfig.values, 0), initKiteBridge);
   testBridge("Alpine Drift", alpineConfig, () => new AlpineDriftSim(alpineConfig.values, 0), initAlpineBridge, { expectRings: false });
 });
 
@@ -186,7 +168,7 @@ describe("M9 simulation regressions", () => {
       sim.step({ ...idle, jump: true });
       expect(sim.state.player.grounded).toBe(false);
       const before = { ...sim.state.player };
-      expect(sim.step({ ...idle, left: true, dash: true })).toContainEqual({ tick: 2, event: "boost" });
+      expect(sim.step({ ...idle, left: true, dash: true })).toContainEqual(expect.objectContaining({ tick: 2, event: "boost" }));
       expect(sim.state.player.x).toBeLessThan(before.x - pixelConfig.values.runSpeed / 60);
       expect(sim.state.player.y).toBe(before.y);
       expect(sim.boostCharge).toBe(0);
@@ -200,7 +182,7 @@ describe("M9 simulation regressions", () => {
     };
     expect(airDash()).toEqual(airDash());
     sim.restart(42);
-    expect(sim.step({ ...idle, dash: true })).toContainEqual({ tick: 1, event: "boost" });
+    expect(sim.step({ ...idle, dash: true })).toContainEqual(expect.objectContaining({ tick: 1, event: "boost" }));
     expect(sim.state.player.grounded).toBe(true);
     expect(sim.state.player.x).toBeGreaterThan(90 + pixelConfig.values.runSpeed / 60);
   });
@@ -219,35 +201,6 @@ describe("M9 simulation regressions", () => {
     sim.step(jump);
     expect(upgradedJump).toBeLessThan(sim.state.player.vy);
     expect(sim.state.player.vy).toBeCloseTo(-600 + pixelConfig.values.gravity / 60);
-  });
-
-  it("applies Neon Survivor's run-only magnet and damage bonuses and clears them on restart", () => {
-    const sim = new NeonSurvivorSim(neonConfig.values, 42);
-    for (const id of ["overclock-core", "magnet-aegis"]) {
-      sim.state.phase = "upgrade";
-      sim.selectUpgrade(id);
-    }
-    sim.applyTuningPatch({ bulletDamage: 6, magnetRadius: 260 });
-    const idle = { left: false, right: false, up: false, down: false, boost: false };
-    const spawn = () => {
-      sim.state.gems.push({ id: "test-gem", x: 290, y: 0, value: 1 });
-      sim.state.enemies.push({
-        id: "test-enemy", kind: "swarmer", x: 200, y: 0,
-        hp: 100, maxHp: 100, speed: 0, radius: 10, flashTicks: 0,
-      });
-      for (let i = 0; i < 16; i++) sim.step(idle);
-    };
-    spawn();
-    expect(sim.state.gems[0]?.x).toBeLessThan(290);
-    expect(sim.state.bullets[0]?.damage).toBe(7);
-    expect(GameConfigSchema.parse({ ...neonConfig, values: sim.getTuning() }).values)
-      .toMatchObject({ bulletDamage: 6, magnetRadius: 260 });
-    sim.restart(42);
-    expect(sim.state.fireRateBonus).toBe(1);
-    expect(sim.state.activeUpgradeIds).toEqual([]);
-    spawn();
-    expect(sim.state.gems[0]?.x).toBe(290);
-    expect(sim.state.bullets[0]?.damage).toBe(6);
   });
 
   it("starts Gate Rush with the current menu tuning and retains it on restart", () => {
@@ -274,34 +227,4 @@ it("maintains Alpine default WebGPU units and makes the speed endpoints change t
   const fast = webGpuPhysicsTuning({ ...alpineConfig.values, carveSpeed:52, turnGrip:2 });
   expect(fast.speedCapFlat / slow.speedCapFlat).toBeCloseTo(52/18);
   expect(fast.jetYawRate / slow.jetYawRate).toBeCloseTo(2/.6);
-});
-
-it("clips every projected edge and reports both desert endings through GameSnapshotSchema", () => {
-  const sim = new SandKiteRescueSim(kiteConfig.values,42);
-  expect(sim.travelers[0]).toMatchObject({ x:-6,z:-38,highRisk:false });
-  const metrics = { rendererBackend:"webgl2", degraded:false, activeBoneCount:0, animatedBoneDelta:0,
-    footSlipMeters:null, surfaceTrailPoints:0, vfxSpawnedCount:0, cameraFov:60, audioMuted:true, audioUnlocked:false,
-    audioContextState:"suspended", audioCueCount:0, audioPeakDelta:0, audioOutputPeak:0, audioActiveCues:0, audioWindLevel:0, frameTimeP95Ms:0 };
-  const objects = [[0, 0], [1, 1], [0, 1], [1, 0]].map(([x,y],i) => ({ ...hero, sceneId:sim.sceneId,
-    objectId:"edge-"+i, screenBounds:clippedScreenBounds(x!,y!,.06,.1)! }));
-  expect(clippedScreenBounds(1.1,.5,.05,.1)).toBeUndefined();
-  for (const obj of objects) {
-    expect(obj.screenBounds.x + obj.screenBounds.w).toBeLessThanOrEqual(1);
-    expect(obj.screenBounds.y + obj.screenBounds.h).toBeLessThanOrEqual(1);
-  }
-  const idle = { left:false,right:false,throttle:false,brake:false,boost:false,jump:false };
-  sim.restart();
-  sim.state.z=-490;
-  sim.step(idle);
-  expect(GameSnapshotSchema.parse(sim.getSnapshot(objects, metrics)).phase).toBe("failed");
-  sim.restart();
-  for (const person of sim.travelers) {
-    sim.state.x = person.x; sim.state.z = person.z;
-    sim.state.fuel = .4;
-    const before = sim.score, combo = sim.combo;
-    sim.step(idle);
-    expect(sim.score - before).toBe(combo * (person.highRisk ? 300 : 150));
-    expect(sim.state.fuel).toBeCloseTo(.75, 2);
-  }
-  expect(GameSnapshotSchema.parse(sim.getSnapshot(objects, metrics)).phase).toBe("cleared");
 });

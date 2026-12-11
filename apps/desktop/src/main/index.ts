@@ -478,8 +478,8 @@ async function bootstrapDesktopApp(): Promise<void> {
   const aiRuntime = new DesktopAiRuntime(secretStore, {
     libraryRoots: [
       userLibraryDir,
-      path.join(paths.enginesOptions.phaser!.templatesDir!, "sunlit-cove", "assets"),
-      path.join(paths.enginesOptions.three!.templatesDir!, "skyward-drift", "assets"),
+      path.join(paths.enginesOptions.phaser!.templatesDir!, "pixel-dash", "assets"),
+      path.join(paths.enginesOptions.three!.templatesDir!, "reedlight-post", "assets"),
       path.join(paths.enginesOptions.godot!.templatesDir!, "lantern-hopper", "assets"),
     ],
     godotToolsProvider: (workspaceDir, signal) => ({

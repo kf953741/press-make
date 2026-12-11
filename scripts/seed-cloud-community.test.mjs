@@ -237,15 +237,15 @@ async function startMockSeedCloudServer({ expectedToken, failUnauthorizedWithEch
   };
 }
 
-test("selects exactly 10 official 2D/3D templates (5 Phaser + 5 Three.js), excludes blank & godot-4, and validates metadata", () => {
+test("selects exactly 6 official 2D/3D flagship templates (2 Phaser + 4 Three.js), excludes blank & godot-4, and validates metadata", () => {
   const templates = selectOfficialSeedTemplates();
-  assert.equal(templates.length, 10);
+  assert.equal(templates.length, 6);
   assert.deepEqual(
     templates.map((t) => t.skeletonId),
     [...OFFICIAL_SEED_SKELETON_IDS],
   );
-  assert.equal(templates.filter((t) => t.engineId === "phaser-2d").length, 5);
-  assert.equal(templates.filter((t) => t.engineId === "three-3d").length, 5);
+  assert.equal(templates.filter((t) => t.engineId === "phaser-2d").length, 2);
+  assert.equal(templates.filter((t) => t.engineId === "three-3d").length, 4);
   assert.equal(templates.some((t) => t.skeletonId === "blank" || t.engineId === "godot-4"), false);
 
   for (const spec of templates) {
@@ -270,7 +270,7 @@ test("parseSeedArgs parses flags cleanly and rejects unsupported templates, inva
     "--portal",
     "https://play.bigsmart.cc",
     "--only",
-    "sunlit-cove,sand-kite-rescue",
+    "pixel-dash,reedlight-post",
     "--limit",
     "2",
     "--force",
@@ -279,7 +279,7 @@ test("parseSeedArgs parses flags cleanly and rejects unsupported templates, inva
   ]);
   assert.equal(custom.dryRun, true);
   assert.equal(custom.portal, "https://play.bigsmart.cc");
-  assert.deepEqual(custom.only, ["sunlit-cove", "sand-kite-rescue"]);
+  assert.deepEqual(custom.only, ["pixel-dash", "reedlight-post"]);
   assert.equal(custom.limit, 2);
   assert.equal(custom.skipExisting, false);
   assert.equal(custom.force, true);
@@ -292,7 +292,7 @@ test("parseSeedArgs parses flags cleanly and rejects unsupported templates, inva
   assert.throws(() => parseSeedArgs(["--token", "secret"]), /Unknown option/i);
 });
 
-test("resolves and validates compliant 16:9 covers for ALL 10 official templates", async (t) => {
+test("resolves and validates compliant 16:9 covers for ALL 6 official flagship templates", async (t) => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "pm-seed-covers-"));
   t.after(() => rm(tempDir, { recursive: true, force: true }));
 
@@ -308,14 +308,11 @@ test("resolves and validates compliant 16:9 covers for ALL 10 official templates
     seenSources.add(cover.coverSource);
   }
   assert.ok(seenSources.has("prebuilt_media"));
-  assert.ok(seenSources.has("title_backdrop_upscaled"));
-  assert.ok(seenSources.has("title_backdrop_letterboxed"));
-  assert.ok(seenSources.has("procedural_palette"));
 });
 
 test("runs real scaffold + compile + manifest scan + 16:9 cover validation in --dry-run (and via CLI)", async () => {
   const summary = await runSeedCloudCommunity({
-    argv: ["--dry-run", "--only", "sunlit-cove,gate-rush,sand-kite-rescue"],
+    argv: ["--dry-run", "--only", "pixel-dash,gate-rush,reedlight-post"],
     env: {},
   });
   assert.equal(summary.ok, true);
@@ -331,23 +328,23 @@ test("runs real scaffold + compile + manifest scan + 16:9 cover validation in --
     assert.ok(isApproximately16x9(item.cover.width, item.cover.height));
   }
 
-  // Verify standalone CLI invocation with `--dry-run --only sunlit-cove --json`
+  // Verify standalone CLI invocation with `--dry-run --only pixel-dash --json`
   const cli = spawnSync(
     process.execPath,
-    [SCRIPT_PATH, "--dry-run", "--only", "sunlit-cove", "--limit", "1", "--json"],
+    [SCRIPT_PATH, "--dry-run", "--only", "pixel-dash", "--limit", "1", "--json"],
     { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } },
   );
   assert.equal(cli.status, 0, cli.stderr);
   const parsed = JSON.parse(cli.stdout);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.counts.dryRun, 1);
-  assert.equal(parsed.results[0].skeletonId, "sunlit-cove");
+  assert.equal(parsed.results[0].skeletonId, "pixel-dash");
 });
 
 test("skips an existing seed found on a later creator-library page", async () => {
   const cursors = [];
   const result = await runSeedCloudCommunity({
-    argv: ["--only", "sunlit-cove"],
+    argv: ["--only", "pixel-dash"],
     env: { PRESSMAKE_CLOUD_TOKEN: "test-paginated-seed-credentials" },
     fetchImpl: async (input, init) => {
       const url = new URL(input);
@@ -357,7 +354,7 @@ test("skips an existing seed found on a later creator-library page", async () =>
       cursors.push(cursor);
       if (!cursor) return Response.json(cloudOk({ items: [], nextCursor: "second-page" }));
       return Response.json(cloudOk({ items: [{
-        projectKey: seedProjectKeyFor("sunlit-cove"),
+        projectKey: seedProjectKeyFor("pixel-dash"),
         releaseId: "relseed0000000001",
         playUrl: "https://play.bigsmart.cc/g/relseed0000000001",
         status: "active",
@@ -377,7 +374,7 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
   // Missing token fails fast in non-dry-run mode
   await assert.rejects(
     runSeedCloudCommunity({
-      argv: ["--portal", server.origin, "--only", "sunlit-cove"],
+      argv: ["--portal", server.origin, "--only", "pixel-dash"],
       env: {},
     }),
     /PRESSMAKE_CLOUD_TOKEN/,
@@ -386,12 +383,12 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
   // 1. Live publish of 2 curated templates (Phaser + Three.js), exercising --capture-live hook + fallback
   let captureAttempts = 0;
   const firstRun = await runSeedCloudCommunity({
-    argv: ["--portal", server.origin, "--only", "sunlit-cove,sand-kite-rescue", "--capture-live"],
+    argv: ["--portal", server.origin, "--only", "pixel-dash,reedlight-post", "--capture-live"],
     env: { PRESSMAKE_CLOUD_TOKEN: secretToken },
     liveCaptureImpl: async ({ spec, tempDir }) => {
       captureAttempts += 1;
-      if (spec.skeletonId === "sunlit-cove") {
-        // Produce valid 16:9 1280x720 live PNG
+      if (spec.skeletonId === "pixel-dash") {
+        // Produce valid 16:9 640x360 live PNG
         const rgba = new Uint8Array(640 * 360 * 4);
         rgba.fill(200);
         const livePath = path.join(tempDir, `${spec.skeletonId}-mock-live.png`);
@@ -407,7 +404,7 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
   assert.equal(firstRun.counts.published, 2);
   assert.equal(captureAttempts, 2);
   assert.equal(firstRun.results[0].cover.source, "live_capture");
-  assert.equal(firstRun.results[1].cover.source, "procedural_palette");
+  assert.equal(firstRun.results[1].cover.source, "prebuilt_media");
   assert.ok(firstRun.results[1].warnings.some((w) => w.includes("falling back")));
   assert.equal(server.stats.createSessionCalls, 2);
   assert.equal(server.stats.uploadedCovers.length, 2);
@@ -415,7 +412,7 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
 
   // 2. Second run with default `--skip-existing` skips both without creating new publish sessions
   const secondRun = await runSeedCloudCommunity({
-    argv: ["--portal", server.origin, "--only", "sunlit-cove,sand-kite-rescue"],
+    argv: ["--portal", server.origin, "--only", "pixel-dash,reedlight-post"],
     env: { PRESSMAKE_CLOUD_TOKEN: secretToken },
   });
   assert.equal(secondRun.ok, true);
@@ -424,9 +421,9 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
   assert.equal(server.stats.createSessionCalls, 2);
   assert.equal(secondRun.results[0].releaseId, firstRun.results[0].releaseId);
 
-  // 3. Third run with `--force --limit 1` publishes a new version for sunlit-cove
+  // 3. Third run with `--force --limit 1` publishes a new version for pixel-dash
   const thirdRun = await runSeedCloudCommunity({
-    argv: ["--portal", server.origin, "--only", "sunlit-cove,sand-kite-rescue", "--limit", "1", "--force"],
+    argv: ["--portal", server.origin, "--only", "pixel-dash,reedlight-post", "--limit", "1", "--force"],
     env: { PRESSMAKE_CLOUD_TOKEN: secretToken },
   });
   assert.equal(thirdRun.ok, true);
@@ -441,7 +438,7 @@ test("publishes end-to-end against loopback portal, skips existing idempotently,
   t.after(() => leakyServer.close());
 
   const failedRun = await runSeedCloudCommunity({
-    argv: ["--portal", leakyServer.origin, "--only", "sunlit-cove"],
+    argv: ["--portal", leakyServer.origin, "--only", "pixel-dash"],
     env: { PRESSMAKE_CLOUD_TOKEN: secretToken },
   });
   assert.equal(failedRun.ok, false);

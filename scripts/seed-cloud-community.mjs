@@ -2,7 +2,7 @@
 /**
  * Official curated template publisher for PressMake Cloud Community cold-start seeding.
  *
- * Scaffolds and compiles the 10 curated static 2D/3D templates (5 Phaser 2D + 5 Three.js 3D,
+ * Scaffolds and compiles the 6 flagship static 2D/3D templates (2 Phaser 2D + 4 Three.js 3D,
  * strictly excluding `blank` and `godot-4`), validates SHA-256 manifests + secret scans +
  * 16:9 cover images, supports idempotent `--skip-existing` checks, and publishes via
  * `publishArtifactToPressMakeCloud`.
@@ -46,18 +46,14 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 
 export const OFFICIAL_SEED_SKELETON_IDS = Object.freeze([
-  // Phaser 2D (5)
-  "sunlit-cove",
-  "neon-survivor",
+  // Phaser 2D (2)
   "pixel-dash",
   "gate-rush",
-  "cozy-garden",
-  // Three.js 3D (5)
-  "skyward-drift",
-  "voxel-arena",
+  // Three.js 3D (4)
   "reedlight-post",
-  "sand-kite-rescue",
+  "alpine-drift",
   "toy-warehouse-night-race",
+  "unbound-nightline",
 ]);
 
 const OFFICIAL_SEED_SET = new Set(OFFICIAL_SEED_SKELETON_IDS);
@@ -482,15 +478,19 @@ export async function resolveAndValidateTemplateCover({
     }
   }
 
-  // 2. High-res curated prebuilt workbench cover (`apps/workbench/src/media/tpl-*.{png,webp,jpg}`)
+  // 2. High-res curated prebuilt workbench cover (`apps/workbench/src/media/tpl-*.{png,webp,jpg}` & `rail-templates-craft/covers/`)
   const mediaDir = path.join(repoRoot, "apps", "workbench", "src", "media");
+  const craftCoversDir = path.join(repoRoot, "apps", "workbench", "src", "rail-templates-craft", "covers");
   const prebuiltCandidates = [];
   if (spec.coverImage) {
     prebuiltCandidates.push(path.join(mediaDir, path.basename(spec.coverImage)));
+    prebuiltCandidates.push(path.join(craftCoversDir, path.basename(spec.coverImage)));
   }
-  for (const ext of ["png", "webp", "jpg", "jpeg"]) {
-    const p = path.join(mediaDir, `tpl-${spec.skeletonId}.${ext}`);
-    if (!prebuiltCandidates.includes(p)) prebuiltCandidates.push(p);
+  for (const dir of [mediaDir, craftCoversDir]) {
+    for (const ext of ["png", "webp", "jpg", "jpeg"]) {
+      const p = path.join(dir, `tpl-${spec.skeletonId}.${ext}`);
+      if (!prebuiltCandidates.includes(p)) prebuiltCandidates.push(p);
+    }
   }
   for (const candidate of prebuiltCandidates) {
     if (!(await fileExists(candidate))) continue;

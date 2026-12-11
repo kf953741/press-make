@@ -22,11 +22,8 @@ const PHYSICAL_THREE_TEMPLATES = [
   "clockwork-puzzle-pilot",
   "harbor-post-pilot",
   "reedlight-post",
-  "sand-kite-rescue",
-  "skyward-drift",
   "toy-warehouse-night-race",
   "unbound-nightline",
-  "voxel-arena",
 ] as const;
 
 const LIMITS = { timeoutMs: 30_000 };

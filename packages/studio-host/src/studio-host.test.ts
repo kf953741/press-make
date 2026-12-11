@@ -206,7 +206,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const host = new StudioHost({ playtest });
     try {
       const created = await host.createProject(CreateProjectRequestSchema.parse({
-        targetDir, name: "Instant template", skeletonId: "sunlit-cove",
+        targetDir, name: "Instant template", skeletonId: "pixel-dash",
       }));
       const start = ({ project, projectSessionId }: typeof created) => host.startPreview({
         projectId: project.projectId, projectSessionId, frameAncestorsOrigin: "app://workbench",
@@ -224,12 +224,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       }));
       const save = () => host.submitTuningSave({
         projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId,
-        expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+        expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion, tuningPatch: { runSpeed: 310 },
       });
       await expect(save()).resolves.toMatchObject({ committed: false, errorCode: "PLAYTEST_REJECTED" });
       expect((await host.getProjectState()).pointers.previewRev).toBeNull();
       await expect(save()).resolves.toMatchObject({ committed: true, revision: { revision: 1 } });
-      expect((await host.getProjectState()).config?.values.turnRate).toBe(4.1);
+      expect((await host.getProjectState()).config?.values.runSpeed).toBe(310);
       expect(verify).toHaveBeenCalledTimes(2);
     } finally {
       await host.closeProject();
@@ -267,7 +267,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     });
     try {
       const created = await host.createProject({
-        targetDir, name: "Asset Write Meshes", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        targetDir, name: "Asset Write Meshes", skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
@@ -334,7 +334,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const host = new StudioHost({ playtest: makePassingPlaytestExecutor({ onRun }) });
     try {
       const created = await host.createProject({
-        targetDir, name: "External Edits", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        targetDir, name: "External Edits", skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
@@ -342,7 +342,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const original = await readFile(liveFile, "utf8");
       const external = original + "\n// saved outside Workbench\n";
       const tune = () => host.submitTuningSave({
-        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { runSpeed: 310 },
       });
       const conflict = {
         committed: false, keptRevision: 1, errorCode: "MANUAL_EDIT_CONFLICT",
@@ -401,12 +401,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     });
     try {
       const created = await host.createProject({
-        targetDir, name: "Stale Candidate", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        targetDir, name: "Stale Candidate", skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
       const v1 = await host.getProjectState();
-      expect(v1.config?.values.turnRate).toBe(3.1);
+      expect(v1.config?.values.runSpeed).toBe(270);
       play.mockImplementationOnce(async (params) => ({
         ...await pass(params), verificationLevel: "failed", promotable: false,
       }));
@@ -425,7 +425,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         },
       });
       const tuned = await host.submitTuningSave({
-        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { turnRate: 4.1 },
+        ...ids, expectedRevision: 1, expectedCasVersion: v1.pointers.casVersion, tuningPatch: { runSpeed: 310 },
       });
       expect(tuned.committed, tuned.errorMessage).toBe(true);
       const v2 = await host.getProjectState();
@@ -441,8 +441,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       }
       const current = await host.getProjectState();
       expect(current.pointers).toMatchObject({ previewRev: 2, casVersion: v2.pointers.casVersion });
-      expect(current.config?.values.turnRate).toBe(4.1);
-      expect(JSON.parse(await readFile(path.join(targetDir, "src", "config.json"), "utf8")).values.turnRate).toBe(4.1);
+      expect(current.config?.values.runSpeed).toBe(310);
+      expect(JSON.parse(await readFile(path.join(targetDir, "src", "config.json"), "utf8")).values.runSpeed).toBe(310);
       await expect(readFile(path.join(targetDir, "src", "failed-candidate.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       const rollback = await host.submitRollback({
         ...ids, targetRevision: 1, expectedRevision: 2, expectedCasVersion: v2.pointers.casVersion,
@@ -553,43 +553,43 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const projectDir = path.join(tmpRoot, "template-draft-v1");
     try {
       let project = await host.createProject({
-        targetDir: projectDir, name: "Template draft", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        targetDir: projectDir, name: "Template draft", skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       const ids = () => ({ projectId: project.project.projectId, projectSessionId: project.projectSessionId });
-      const editTurnRate = async (operationId: string, turnRate: number) => {
+      const editRunSpeed = async (operationId: string, runSpeed: number) => {
         const before = await host.getCreatorSessionState(ids());
         const result = await host.dispatchEditCommand({ ...ids(), command: {
           operationId, projectSessionEpoch: before.projectSessionEpoch, expectedDocumentRevision: before.documentRevision,
-          target: { kind: "param" }, patch: { turnRate }, source: "slider",
+          target: { kind: "param" }, patch: { runSpeed }, source: "slider",
         } });
         expect(result.result.status).toBe("accepted");
         return result.snapshot;
       };
-      const firstDraft = await editTurnRate("edit-v1", 4.1);
+      const firstDraft = await editRunSpeed("edit-v1", 310);
       const promoted = await host.createCreatorCheckpoint({
         ...ids(), projectSessionEpoch: firstDraft.projectSessionEpoch, promoteToRevision: true,
       });
       expect(promoted, promoted.reason).toMatchObject({ ok: true, committedRevision: 1 });
       const committed = await host.getProjectState();
-      expect(committed.config?.values.turnRate).toBe(4.1);
+      expect(committed.config?.values.runSpeed).toBe(310);
       expect(committed.pointers.previewRev).toBe(1);
       expect(committed.revisions.map((revision) => revision.revision)).toEqual([1]);
 
-      const secondDraft = await editTurnRate("edit-after-v1", 4.7);
+      const secondDraft = await editRunSpeed("edit-after-v1", 350);
       const stale = await host.undoEditCommand({ ...ids(), projectSessionEpoch: secondDraft.projectSessionEpoch,
         discardDraftAtRevision: secondDraft.documentRevision - 1 });
       expect(stale.result.status).toBe("rejected");
-      expect(stale.snapshot.documentView.values.turnRate).toBe(4.7);
+      expect(stale.snapshot.documentView.values.runSpeed).toBe(350);
 
       await host.closeProject();
       project = await host.openProject({ projectDir, autoBootstrapV1: false });
       const savedPointers = project.pointers;
       const reopened = await host.getCreatorSessionState(ids());
-      expect(reopened.documentView.values.turnRate).toBe(4.7);
+      expect(reopened.documentView.values.runSpeed).toBe(350);
       const discarded = await host.undoEditCommand({ ...ids(), projectSessionEpoch: reopened.projectSessionEpoch,
         discardDraftAtRevision: reopened.documentRevision });
       expect(discarded.result.status).toBe("accepted");
-      expect(discarded.snapshot).toMatchObject({ dirty: false, canUndo: false, documentView: { values: { turnRate: 4.1 } } });
+      expect(discarded.snapshot).toMatchObject({ dirty: false, canUndo: false, documentView: { values: { runSpeed: 310 } } });
       expect((await host.getProjectState()).pointers).toMatchObject({
         previewRev: savedPointers.previewRev, casVersion: savedPointers.casVersion,
         publishedRev: savedPointers.publishedRev,
@@ -597,7 +597,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
 
       await host.closeProject();
       project = await host.openProject({ projectDir, autoBootstrapV1: false });
-      expect(await host.getCreatorSessionState(ids())).toMatchObject({ dirty: false, documentView: { values: { turnRate: 4.1 } } });
+      expect(await host.getCreatorSessionState(ids())).toMatchObject({ dirty: false, documentView: { values: { runSpeed: 310 } } });
     } finally {
       await host.closeProject();
     }
@@ -636,7 +636,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const initial = await host.createProject({
       targetDir: projDir,
       name: "My Cove",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     expect(initial.bootstrapState).toBe("uninitialized");
@@ -651,7 +651,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const stateAfterV1 = await host.getProjectState();
     expect(stateAfterV1.bootstrapState).toBe("ready");
     expect(stateAfterV1.pointers.previewRev).toBe(1);
-    expect(stateAfterV1.config?.values.cruiseSpeed).toBeTypeOf("number");
+    expect(stateAfterV1.config?.values.runSpeed).toBeTypeOf("number");
 
     // 2. Start desktop-preview server with exact Workbench origin & per-mount random nonce
     const preview = await host.startPreview({
@@ -674,7 +674,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       projectId,
       expectedRevision: 1,
       expectedCasVersion: stateAfterV1.pointers.casVersion,
-      tuningPatch: { cruiseSpeed: 260, boostMultiplier: 1.75 },
+      tuningPatch: { runSpeed: 300, jumpVelocity: 560 },
     });
     expect(tuneRes.committed).toBe(true);
     expect(tuneRes.revision?.revision).toBe(2);
@@ -685,7 +685,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const s2 = await host.getProjectState();
     const adoptRes = await host.importAndAdoptLocalAsset({
       projectId,
-      slotId: "hero-boat",
+      slotId: "hero-fox",
       sourceFilePath: userBoatPath,
       expectedRevision: s2.pointers.previewRev!,
       expectedCasVersion: s2.pointers.casVersion,
@@ -693,7 +693,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(adoptRes.committed).toBe(true);
     expect(adoptRes.revision?.revision).toBe(3);
     const s3 = await host.getProjectState();
-    const heroSlot = s3.assetsManifest?.slots.find((s) => s.slotId === "hero-boat");
+    const heroSlot = s3.assetsManifest?.slots.find((s) => s.slotId === "hero-fox");
     expect(heroSlot?.provenance.source).toBe("user-upload");
     expect(heroSlot?.provenance.license).toBe("user-supplied");
 
@@ -717,7 +717,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectId,
         expectedRevision: s3.pointers.previewRev!,
         expectedCasVersion: s3.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 290 },
+        tuningPatch: { runSpeed: 290 },
       },
       { turnToken: "rpc-live-turn-1" },
     );
@@ -770,14 +770,14 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const originalWrite = LocalCasStore.prototype.writeCandidateAsset;
     const write = vi.spyOn(LocalCasStore.prototype, "writeCandidateAsset");
     try {
-      const created = await host.createProject({ targetDir: projectDir, name: "Import", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const created = await host.createProject({ targetDir: projectDir, name: "Import", skeletonId: "pixel-dash", autoBootstrapV1: false });
       const projectId = created.project.projectId;
       expect((await host.ensureV1Bootstrapped({ projectId }))?.committed).toBe(true);
       const v1 = await host.getProjectState();
       await writeFile(image, makeRealPng(64, 64, [10, 20, 30]));
       const req = {
         projectId,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         sourceFilePath: image,
         expectedRevision: 1,
         expectedCasVersion: v1.pointers.casVersion,
@@ -834,7 +834,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const originalVerify = LocalCasStore.prototype.verifySealedArtifact;
     const verify = vi.spyOn(LocalCasStore.prototype, "verifySealedArtifact");
     try {
-      const created = await host.createProject({ targetDir: projectDir, name: "Preview", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const created = await host.createProject({ targetDir: projectDir, name: "Preview", skeletonId: "pixel-dash", autoBootstrapV1: false });
       const { project, projectSessionId } = created;
       expect((await host.ensureV1Bootstrapped({ projectId: project.projectId }))?.committed).toBe(true);
       verify.mockImplementationOnce(async function (this: LocalCasStore, digest) {
@@ -929,7 +929,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     const createdCompat = await host.createProject({
       targetDir: projDir,
       name: "Legacy Compat",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const compatId = createdCompat.project.projectId;
@@ -948,7 +948,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       projectId: compatId,
       expectedRevision: 1,
       expectedCasVersion: s1.pointers.casVersion,
-      tuningPatch: { cruiseSpeed: 250 },
+      tuningPatch: { runSpeed: 250 },
     });
     expect(v2.committed).toBe(true);
     await expect(host.getRevisionEvidence({ projectId: compatId, revision: 2 })).rejects.toThrow(
@@ -976,7 +976,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectId: reopened.project.projectId,
         expectedRevision: 2,
         expectedCasVersion: reopened.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 260 },
+        tuningPatch: { runSpeed: 260 },
       }),
     ).rejects.toThrow(/Refusing to overwrite immutable PlaytestPolicy/i);
     await otherHost.closeProject();
@@ -1031,10 +1031,10 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     try {
       const dirA = path.join(tmpRoot, "proj-a");
       const dirB = path.join(tmpRoot, "proj-b");
-      const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const createdA = await host.createProject({ targetDir: dirA, name: "Proj A", skeletonId: "pixel-dash", autoBootstrapV1: false });
       const v1A = await host.ensureV1Bootstrapped({ projectId: createdA.project.projectId });
       expect(v1A?.committed, v1A?.errorMessage).toBe(true);
-      const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "sunlit-cove", autoBootstrapV1: false });
+      const createdB = await host.createProject({ targetDir: dirB, name: "Proj B", skeletonId: "pixel-dash", autoBootstrapV1: false });
       const v1B = await host.ensureV1Bootstrapped({ projectId: createdB.project.projectId });
       expect(v1B?.committed).toBe(true);
 
@@ -1073,7 +1073,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         host.submitTuningSave({
           expectedRevision: 1,
           expectedCasVersion: o2.pointers.casVersion,
-          tuningPatch: { cruiseSpeed: 260 },
+          tuningPatch: { runSpeed: 260 },
         } as never),
       ).rejects.toThrow();
       expect((await host.getProjectState()).pointers.previewRev).toBe(1);
@@ -1084,7 +1084,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           projectId: o1.project.projectId,
           expectedRevision: 1,
           expectedCasVersion: o2.pointers.casVersion,
-          tuningPatch: { cruiseSpeed: 260 },
+          tuningPatch: { runSpeed: 260 },
         }),
       ).rejects.toThrow(/Project handle mismatch/i);
 
@@ -1125,7 +1125,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           projectId: stB.project.projectId,
           expectedRevision: 1,
           expectedCasVersion: stB.pointers.casVersion,
-          tuningPatch: { cruiseSpeed: 250 },
+          tuningPatch: { runSpeed: 250 },
         }),
       ).rejects.toThrow(/closing or switching/i);
       releasePreviewClose.resolve();
@@ -1154,7 +1154,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectId: reopenedB.project.projectId,
         expectedRevision: reopenedB.pointers.previewRev!,
         expectedCasVersion: reopenedB.pointers.casVersion,
-        tuningPatch: { cruiseSpeed: 270 },
+        tuningPatch: { runSpeed: 280 },
       });
       expect(nextTune.committed).toBe(true);
 
@@ -1197,7 +1197,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const snap = await host.createProject({
         targetDir: path.join(tmpRoot, "preview-close-race"),
         name: "Preview Race",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const request = {
@@ -1249,7 +1249,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const snap = await host.createProject({
         targetDir: dir,
         name: "M1 Draft Cove",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       expect(snap.pointers.previewRev).toBeNull();
@@ -1283,7 +1283,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectSessionId: st1.projectSessionId,
         expectedRevision: 1,
         expectedCasVersion: st1.pointers.casVersion,
-        tuningPatch: { turnRate: 4.3, boostMultiplier: 2.0 },
+        tuningPatch: { runSpeed: 330, jumpVelocity: 580 },
       });
       expect(v2.committed).toBe(true);
 
@@ -1293,8 +1293,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         revision: 2,
       });
       expect(diffV2.previousRevision?.revision).toBe(1);
-      expect(diffV2.configValues.turnRate).toBe(4.3);
-      expect(diffV2.previousConfigValues?.turnRate).toBe(3.1);
+      expect(diffV2.configValues.runSpeed).toBe(330);
+      expect(diffV2.previousConfigValues?.runSpeed).toBe(270);
       expect(diffV2.assetSlots.length).toBeGreaterThanOrEqual(2);
 
       // 3. Warm rollback timing (<100ms SQL commit gate)
@@ -1472,7 +1472,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const created = await host.createProject({
         targetDir: path.join(tmpRoot, "image-turn-tokens"),
         name: "Image turn tokens",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const project = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -1481,7 +1481,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const before = await host.getProjectState();
       const req = {
         ...project,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         prompt: "Lantern boat",
         useCurrentSlotAsReference: false,
         expectedRevision: before.pointers.previewRev!,
@@ -1532,7 +1532,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const created = await host.createProject({
         targetDir: projectDir,
         name: "Image crash recovery",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
@@ -1541,7 +1541,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const dbPath = path.join(before.workspaceDir, ".pressmake", "ledger.sqlite");
       const req = {
         projectId,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         prompt: "Lantern boat",
         useCurrentSlotAsReference: false,
         idempotencyKey: "image-crash-key",
@@ -1670,12 +1670,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
             if (req.command.kind === "edit" && req.command.prompt.includes("unlock-rule")) {
               const dcPath = path.join(req.workspaceDir, "design-constraints.json");
               const dc = JSON.parse(await readFile(dcPath, "utf8"));
-              dc.lockedRules = dc.lockedRules.filter((r: { id: string }) => r.id !== "lock-steering-feel");
+              dc.lockedRules = dc.lockedRules.filter((r: { id: string }) => r.id !== "lock-platformer-3c");
               await writeFile(dcPath, JSON.stringify(dc, null, 2), "utf8");
-              cfg.values.turnRate = 4.5;
+              cfg.values.runSpeed = 350;
               await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
             } else {
-              cfg.values.turnRate = 4.4;
+              cfg.values.runSpeed = 340;
               await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
             }
             return {
@@ -1742,7 +1742,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const created = await host.createProject({
         targetDir: projectDir,
         name: "M2 Studio Test",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({
@@ -1776,7 +1776,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(blocked.committed).toBe(false);
       expect(blocked.errorCode).toBe("LOCKED_RULE_VIOLATION");
-      expect(blocked.violatedRuleIds).toContain("lock-steering-feel");
+      expect(blocked.violatedRuleIds).toContain("lock-platformer-3c");
       expect(blocked.lockedRuleCandidate?.attemptId).toBe(blocked.attemptId);
 
       const st2After = await host.getProjectState();
@@ -1794,7 +1794,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(unlocked.committed, unlocked.errorMessage).toBe(true);
       expect(codingSessionCalls).toBe(callsBeforeApproval);
-      expect((await host.getProjectState()).config?.values.turnRate).toBe(4.5);
+      expect((await host.getProjectState()).config?.values.runSpeed).toBe(350);
 
       // 3. Stale CAS on generateAndAdoptAsset MUST reject BEFORE invoking external media provider!
       const st3 = await host.getProjectState();
@@ -1802,7 +1802,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         host.generateAndAdoptAsset({
           projectId: st3.project.projectId,
           projectSessionId: st3.projectSessionId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           prompt: "Stale CAS request must never bill provider",
           useCurrentSlotAsReference: true,
           idempotencyKey: "idem-stale-cas",
@@ -1817,7 +1817,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const gen1 = await host.generateAndAdoptAsset({
         projectId: st3.project.projectId,
         projectSessionId: st3.projectSessionId,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         prompt: "Golden steampunk lantern sailboat",
         useCurrentSlotAsReference: true,
         idempotencyKey: "idem-boat-001",
@@ -1831,7 +1831,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const gen2 = await host.generateAndAdoptAsset({
         projectId: st4.project.projectId,
         projectSessionId: st4.projectSessionId,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         prompt: "Golden steampunk lantern sailboat",
         useCurrentSlotAsReference: true,
         idempotencyKey: "idem-boat-001",
@@ -1848,7 +1848,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         host.generateAndAdoptAsset({
           projectId: st4b.project.projectId,
           projectSessionId: st4b.projectSessionId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           prompt: "Different prompt reusing old key",
           useCurrentSlotAsReference: true,
           idempotencyKey: "idem-boat-001",
@@ -1865,7 +1865,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         host.adoptInlineGeneratedImage({
           projectId: st5.project.projectId,
           projectSessionId: st5.projectSessionId,
-          slotId: "hero-boat",
+          slotId: "hero-fox",
           dataBase64: unverifiedPng.toString("base64"),
           expectedRevision: st5.pointers.previewRev!,
           expectedCasVersion: st5.pointers.casVersion,
@@ -1875,7 +1875,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const inlineAdopted = await host.adoptInlineGeneratedImage({
         projectId: st5.project.projectId,
         projectSessionId: st5.projectSessionId,
-        slotId: "hero-boat",
+        slotId: "hero-fox",
         dataBase64: png64.toString("base64"),
         expectedRevision: st5.pointers.previewRev!,
         expectedCasVersion: st5.pointers.casVersion,
@@ -1883,7 +1883,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(inlineAdopted.committed, inlineAdopted.errorMessage).toBe(true);
 
       const st6 = await host.getProjectState();
-      const boatSlotAfterInline = st6.assetsManifest?.slots.find((s) => s.slotId === "hero-boat");
+      const boatSlotAfterInline = st6.assetsManifest?.slots.find((s) => s.slotId === "hero-fox");
       expect(boatSlotAfterInline?.provenance.source).toBe("generated");
       const rulePin = await host.updateLockedRules({
         projectId: st6.project.projectId,
@@ -1918,11 +1918,11 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: projectDir,
         name: "Skyward Drift",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       expect(created.project.engineId).toBe("three-3d");
-      expect(created.project.skeletonId).toBe("skyward-drift");
+      expect(created.project.skeletonId).toBe("reedlight-post");
 
       const v1 = await host.ensureV1Bootstrapped({
         projectId: created.project.projectId,
@@ -1937,7 +1937,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         projectSessionId: st1.projectSessionId,
         expectedRevision: st1.pointers.previewRev!,
         expectedCasVersion: st1.pointers.casVersion,
-        tuningPatch: { turnRate: 20, boostMultiplier: 1.85 },
+        tuningPatch: { paddlePower: 8.6, glow: 1.4 },
       });
       expect(tuned.committed, tuned.errorMessage).toBe(true);
       expect(tuned.revision?.revision).toBe(2);
@@ -1987,19 +1987,19 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: threeDir,
         name: "Cold Prune 3D",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
       expect((await host.ensureV1Bootstrapped(base))?.committed).toBe(true);
 
-      for (const turnRate of [18, 20, 22]) {
+      for (const paddlePower of [7.8, 8.2, 8.6]) {
         const st = await host.getProjectState();
         const res = await host.submitTuningSave({
           ...base,
           expectedRevision: st.pointers.previewRev!,
           expectedCasVersion: st.pointers.casVersion,
-          tuningPatch: { turnRate },
+          tuningPatch: { paddlePower },
         });
         expect(res.committed, res.errorMessage).toBe(true);
       }
@@ -2077,7 +2077,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: projectDir,
         name: "Prune Race",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -2424,7 +2424,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: projectDir,
         name: "Frame Keeper",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -2508,7 +2508,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: closeExportDir,
         name: "Export Lease Close",
         engineId: "three-3d",
-        skeletonId: "skyward-drift",
+        skeletonId: "reedlight-post",
         autoBootstrapV1: false,
       });
       const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -2686,7 +2686,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           prompts.push(req.userPrompt);
           const cfgPath = path.join(req.workspaceDir, "src", "config.json");
           const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
-          cfg.values.turnRate = 3.9;
+          cfg.values.runSpeed = 340;
           await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
           return {
             attemptId: req.attemptId,
@@ -2794,7 +2794,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         ...base,
         expectedRevision: 1,
         expectedCasVersion: snapV1.pointers.casVersion,
-        tuningPatch: { turnRate: 3.4 },
+        tuningPatch: { runSpeed: 310 },
       });
       expect(tuneRes.committed, tuneRes.errorMessage).toBe(true);
       const snapV2 = await host.getProjectState();
@@ -4295,7 +4295,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: projectDir,
         name: "Plan Sanitizer Test",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const v1 = await host.ensureV1Bootstrapped({ projectId: created.project.projectId });
@@ -4388,7 +4388,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         targetDir: projectDir,
         name: "写实 F1 赛车游戏",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const base = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };

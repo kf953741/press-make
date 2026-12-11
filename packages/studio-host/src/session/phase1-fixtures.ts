@@ -55,7 +55,7 @@ export const PHASE1_FIXTURES: Readonly<Record<Phase1FixtureId, Phase1FixtureDefi
     name: "Coastal Kart 3D",
     category: "racing_3d",
     engineId: "three-3d",
-    baselineSkeletonId: "skyward-drift",
+    baselineSkeletonId: "blank",
     cameraEntityId: "main-camera",
     config: GameConfigSchema.parse({
       schemaVersion: 1,
@@ -296,11 +296,11 @@ export const PHASE1_FIXTURES: Readonly<Record<Phase1FixtureId, Phase1FixtureDefi
     name: "Clockwork Mechanism Puzzle 2D",
     category: "puzzle_mechanism",
     engineId: "phaser-2d",
-    baselineSkeletonId: "cozy-garden",
+    baselineSkeletonId: "blank",
     cameraEntityId: "puzzle-camera",
     config: GameConfigSchema.parse({
       schemaVersion: 1,
-      playtestMode: "sandbox-pointer",
+      playtestMode: "generic-interactive",
       touchControls: "none",
       defaultSeed: 42,
       specs: [

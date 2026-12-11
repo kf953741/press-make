@@ -9,10 +9,10 @@ import { REGISTERED_PRESSMAKE_TOOLS, auditSkillMarkdownConsistency, resolveArche
 describe("Layer 5 — Registry-Driven Skill Selection & Doc-Code Drift Guard", () => {
   it("selects archetype-matched skills and @pressmake/three-runtime for 3D prompts while preserving explicit skills", () => {
     const res = resolveArchetypeSkills({
-      prompt: "做一个在沙海里用风筝滑沙救人的 3D 游戏",
+      prompt: "做一个 3D 雪山粉雪滑雪速降动作游戏",
       explicitSkills: ["game-ui-frontend"],
     });
-    expect(res.route.skeletonId).toBe("sand-kite-rescue");
+    expect(res.route.skeletonId).toBe("alpine-drift");
     expect(res.runtimePackages).toContain("@pressmake/three-runtime");
     expect(res.skillSlugs).toContain("three-3d-creator");
     expect(res.skillSlugs).toContain("3d-asset-pipeline");

@@ -476,8 +476,8 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await expect.poll(() => templates.count()).toBe(templateCount("three-3d"));
     await page.getByRole("button", { name: `Phaser 2D (${templateCount("phaser-2d")})`, exact: true }).click();
     await expect.poll(() => templates.count()).toBe(templateCount("phaser-2d"));
-    await templates.filter({ hasText: "疗愈庭院" }).waitFor();
-    await templates.filter({ hasText: "阳光海湾 · Sunlit Cove" }).click();
+    await templates.filter({ hasText: "算术军团" }).waitFor();
+    await templates.filter({ hasText: "像素跃迁 · Pixel Dash" }).click();
     await page.locator("#btn-confirm-new-proj").click();
     const stage = page.frameLocator("#stage-frame");
     const revisionLabel = page.locator("#verBtnLabel");
@@ -490,7 +490,7 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(activity.filter(call => call.kind === "bootstrap")).toHaveLength(1);
     await expect.poll(() => turnRate.isEnabled()).toBe(true);
     expect(activity.find((call) => call.kind === "create")).toMatchObject({
-      request: { name: "Sunlit Cove", engineId: "phaser-2d", skeletonId: "sunlit-cove", autoBootstrapV1: false },
+      request: { name: "Pixel Dash", engineId: "phaser-2d", skeletonId: "pixel-dash", autoBootstrapV1: false },
     });
     expect(await welcome.isVisible()).toBe(false);
     expect(await revisionLabel.textContent()).toBe("v1");
@@ -833,18 +833,18 @@ it.each(["blank", "template"] as const)("keeps the explicit %s starter and prefi
     await idea.fill(prompt);
     if (mode === "template") {
       await page.locator('[data-starter-mode="template"]').click();
-      await page.locator('[data-skeleton-id="sunlit-cove"]').click();
+      await page.locator('[data-skeleton-id="pixel-dash"]').click();
       await idea.fill(prompt + "，加上风筝");
-      expect(await page.locator('[data-skeleton-id="sunlit-cove"]').getAttribute("aria-pressed")).toBe("true");
+      expect(await page.locator('[data-skeleton-id="pixel-dash"]').getAttribute("aria-pressed")).toBe("true");
     } else {
       expect(await page.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
     }
     const expectedDraft = await idea.inputValue();
     await page.locator("#btn-confirm-new-proj").click();
     await expect.poll(() => activity.find(call => call.kind === "create")?.request).toEqual({
-      name: mode === "blank" ? "My 3D Game" : "Sunlit Cove",
+      name: mode === "blank" ? "My 3D Game" : "Pixel Dash",
       engineId: mode === "blank" ? "three-3d" : "phaser-2d",
-      skeletonId: mode === "blank" ? "blank" : "sunlit-cove", autoBootstrapV1: false,
+      skeletonId: mode === "blank" ? "blank" : "pixel-dash", autoBootstrapV1: false,
       ...(mode === "blank" ? { initialPrompt: expectedDraft } : {}),
     });
     const composer = page.locator("#composer-input");

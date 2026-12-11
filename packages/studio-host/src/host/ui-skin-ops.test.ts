@@ -224,7 +224,7 @@ describe("StudioHost 2-Asset 9-Slice UI Skin Lifecycle — Preview, Adopt (Compa
         targetDir: projectDir,
         name: "UI Skin Test Game",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;
@@ -324,8 +324,8 @@ describe("StudioHost 2-Asset 9-Slice UI Skin Lifecycle — Preview, Adopt (Compa
         projectId, projectSessionId: baseline.projectSessionId,
         command: {
           operationId: "tweak-before-skin-adopt", projectSessionEpoch: sessionBefore.projectSessionEpoch,
-          expectedDocumentRevision: sessionBefore.documentRevision, target: { kind: "param", key: "cruiseSpeed" },
-          patch: { cruiseSpeed: 250 }, source: "slider",
+          expectedDocumentRevision: sessionBefore.documentRevision, target: { kind: "param", key: "runSpeed" },
+          patch: { runSpeed: 310 }, source: "slider",
         },
       });
       expect(tweak.result.status).toBe("accepted");
@@ -336,7 +336,7 @@ describe("StudioHost 2-Asset 9-Slice UI Skin Lifecycle — Preview, Adopt (Compa
       await expect(host.produceUiSkin({
         ...baseline, action: "adopt", previewCandidateId: onDirty.candidateId!,
       })).rejects.toThrow(/先保存当前创作草稿/);
-      expect((await host.getCreatorSessionState({ projectId })).documentView.values.cruiseSpeed).toBe(250);
+      expect((await host.getCreatorSessionState({ projectId })).documentView.values.runSpeed).toBe(310);
       expect((await host.getProjectState()).pointers.previewRev).toBe(2);
       const reset = await host.undoEditCommand({ projectId, discardDraftAtRevision: tweak.snapshot.documentRevision });
       expect(reset.result.status).toBe("accepted");
@@ -520,7 +520,7 @@ describe("StudioHost 2-Asset 9-Slice UI Skin Lifecycle — Preview, Adopt (Compa
     try {
       const { project } = await host.createProject({
         targetDir: projectDir, name: "Compatibility skin", engineId: "phaser-2d",
-        skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       const uninitialized = await host.getProjectState();
       const unsaved = { projectId: project.projectId, projectSessionId: uninitialized.projectSessionId,

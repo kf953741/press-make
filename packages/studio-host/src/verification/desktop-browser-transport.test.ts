@@ -279,7 +279,7 @@ describe("Desktop SharedBrowserVerificationTransport & StudioHost production wir
   it("runs StudioHost.runFullShipVerification through injected browser_electron transport and verifies signed CAS evidence", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pm-desktop-transport-ship-"));
     tempDirs.push(root);
-    const projectDir = path.join(root, "sunlit-cove");
+    const projectDir = path.join(root, "pixel-dash");
 
     let scoreToReturn = 150;
     const resolveEnvSpy = vi.fn(async () => ({
@@ -335,7 +335,7 @@ describe("Desktop SharedBrowserVerificationTransport & StudioHost production wir
         targetDir: projectDir,
         name: "Desktop Shared Verify",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const projectId = created.project.projectId;

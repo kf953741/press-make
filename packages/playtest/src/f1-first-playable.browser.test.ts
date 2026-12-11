@@ -1080,12 +1080,16 @@ describe("Lane E: First-60s Playable Vertical Slice on Real Watcher & Chromium S
         },
       },
       {
-        label: "3d-template-skyward-drift",
-        skeletonId: "skyward-drift",
+        label: "3d-template-reedlight-post",
+        skeletonId: "reedlight-post",
         writeMain: (orig) => `${orig}\nexport const __laneETemplateProbe = 1;\n`,
-        keyToHold: "ArrowRight",
+        keyToHold: "ArrowUp",
         verifyMetricDelta: (before, after) => {
-          expect(Number(after.metrics.playerX)).toBeGreaterThan(Number(before.metrics.playerX) + 0.5);
+          const dist = Math.hypot(
+            Number(after.metrics.playerX) - Number(before.metrics.playerX),
+            Number(after.metrics.playerY) - Number(before.metrics.playerY),
+          );
+          expect(dist).toBeGreaterThan(0.5);
           expect(after.tick).toBeGreaterThan(before.tick);
         },
       },

@@ -290,8 +290,10 @@ export interface StudioTemplateCatalogItem {
   name: string;
   nameZh: string;
   genre: string;
+  genreEn?: string;
   aspect: "16:9" | "9:16";
   tagline: string;
+  taglineEn?: string;
   defaultSceneId: string;
   coverImage?: string;
   palette: readonly [string, string, string];

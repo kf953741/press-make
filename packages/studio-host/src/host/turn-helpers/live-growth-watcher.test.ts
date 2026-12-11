@@ -383,7 +383,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       targetDir: projectDir,
       name: "Live Growth Demo",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const snap = await host.getProjectState();
@@ -748,7 +748,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       targetDir: projectDir,
       name: "Ring Buffer Demo",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({
@@ -949,7 +949,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       targetDir: projectDir,
       name: "Pinned Ring Buffer Demo",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     await host.ensureV1Bootstrapped({

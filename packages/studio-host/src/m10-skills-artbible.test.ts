@@ -109,7 +109,7 @@ const expectedBaseline = (snap: StudioProjectSnapshot) => ({
 });
 const art = (stylePrompt: string) => ArtDirectionSchema.parse({ stylePrompt, lighting: "raking light" });
 
-async function createTestProject(options: Partial<StudioHostOptions> = {}, skeletonId = "sunlit-cove") {
+async function createTestProject(options: Partial<StudioHostOptions> = {}, skeletonId = "pixel-dash") {
   const root = await makeTempDir("pm-m10-regression-");
   const host = new StudioHost({ playtest: makePassingPlaytest(), ...options });
   hosts.push(host);
@@ -161,9 +161,9 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       let shouldTamperArtDirection = false;
 
       const samplePng = encodePngRgba({
-        width: 64,
+        width: 36,
         height: 64,
-        rgba: new Uint8Array(64 * 64 * 4).fill(255),
+        rgba: new Uint8Array(36 * 64 * 4).fill(255),
       });
 
       const fakeMediaProvider: MediaProvider = {
@@ -182,7 +182,7 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
             model: "mock-img-1",
             mediaType: "image/png",
             bytes: samplePng,
-            width: 64,
+            width: 36,
             height: 64,
             costUsd: 0.01,
           };
@@ -249,10 +249,10 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
       const initial = await host.createProject({
         targetDir: projectDir,
         name: "M10 Craft Studio",
-        initialPrompt: "Use the Sunlit Cove template",
+        initialPrompt: "Use the Gate Rush template",
         autoBootstrapV1: false,
       });
-      expect(initial.project.skeletonId).toBe("sunlit-cove");
+      expect(initial.project.skeletonId).toBe("gate-rush");
       const boot = await host.ensureV1Bootstrapped({
         projectId: initial.project.projectId,
         projectSessionId: initial.projectSessionId,
@@ -409,7 +409,7 @@ describe("M10 — $skill Studio, Project-Local Custom Skills & Art Style Bible",
     60_000,
   );
 
-  it.each(["blank", "sunlit-cove"])("rejects an Art Style Bible save over a dirty %s workspace", async (skeletonId) => {
+  it.each(["blank", "pixel-dash"])("rejects an Art Style Bible save over a dirty %s workspace", async (skeletonId) => {
     const { host, snap } = await createTestProject({}, skeletonId);
     const constraints = path.join(snap.workspaceDir, "design-constraints.json");
     const original = await readFile(constraints, "utf8");

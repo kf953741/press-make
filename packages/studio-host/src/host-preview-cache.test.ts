@@ -86,7 +86,7 @@ describe("Cut #3 StudioHost verified sealed preview reuse & integrity preservati
         targetDir: projectDir,
         name: "Cut3 Preview Reuse",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const ids = {

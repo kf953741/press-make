@@ -17,15 +17,13 @@ import {
 } from "@pressmake/three-runtime/vfx-presets";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
-import { VoxelArenaSim, type SimInput, type VoxelTuningValues } from "../templates/voxel-arena/src/game/sim.js";
-import { VoxelArenaThreeScene } from "../templates/voxel-arena/src/game/threeScene.js";
 import { createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue } from "@pressmake/game-sdk";
 import * as THREE from "three";
 import { getCircuitTrack } from "../templates/unbound-nightline/src/track.js";
 import { StreetRaceSimulation } from "../templates/unbound-nightline/src/race.js";
 import { createRaceCameraController } from "../templates/unbound-nightline/src/camera.js";
 
-describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
+describe("@pressmake/engine-three-3d — Flagship 3D scaffold, constrained Three.js build & sim propagation", () => {
   let root: string;
 
   beforeEach(async () => {
@@ -39,7 +37,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
   it("bundles the public RuntimeSession and all capability subpaths through the sealed resolver", async () => {
     const engine = new Three3DEngineAdapter();
     const ws = path.join(root, "capability-imports");
-    await engine.scaffold(ws, "skyward-drift", "Capability Imports");
+    await engine.scaffold(ws, "blank", "Capability Imports");
     await writeFile(path.join(ws, "src", "main.ts"), [
       'import { RuntimeSession } from "@pressmake/three-runtime/runtime-session";',
       'import { createDrivingPhysicsCapability } from "@pressmake/three-runtime/capabilities/action-driving";',
@@ -172,15 +170,16 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(fromSubpath).toBe(fromRoot);
   });
 
-  it("scaffolds Skyward Drift 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {
+  it("scaffolds Reedlight Post 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {
     const engine = new Three3DEngineAdapter();
     const env = await engine.detectEnvironment();
     expect(env.available).toBe(true);
 
-    const ws = path.join(root, "skyward-proj");
-    await engine.scaffold(ws, "skyward-drift", "My Skyward 3D");
+    const ws = path.join(root, "reedlight-proj");
+    await engine.scaffold(ws, "reedlight-post", "My Reedlight 3D");
+    await expect(engine.scaffold(path.join(root, "retired"), "skyward-drift", "Retired")).rejects.toThrow(/disallowed/);
     const dc = JSON.parse(await readFile(path.join(ws, "design-constraints.json"), "utf8"));
-    expect(dc.gameTitle).toBe("My Skyward 3D");
+    expect(dc.gameTitle).toBe("My Reedlight 3D");
     expect(dc.engineId).toBe("three-3d");
 
     const val = await engine.validate(ws, { timeoutMs: 30_000 });
@@ -191,7 +190,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(built1.manifest.engineId).toBe("three-3d");
     expect(built1.manifest.files.some((f) => f.path === "index.html")).toBe(true);
     expect(built1.manifest.files.some((f) => f.path === "assets/main.js")).toBe(true);
-    expect(built1.manifest.files.some((f) => f.path === "assets/hero-glider.png")).toBe(true);
+    expect(built1.manifest.files.some((f) => f.path === "assets/models/capybara.glb")).toBe(true);
 
     const bigPath = path.join(ws, "assets", "fixture.glb");
     await writeFile(bigPath, "glTF");
@@ -206,17 +205,15 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     );
     await rm(bigPath);
 
-    // Mutating sim.ts MUST propagate into built artifact digest!
-    const simPath = path.join(ws, "src", "game", "sim.ts");
-    const origSim = await readFile(simPath, "utf8");
-    await writeFile(simPath, origSim.replace("const COURSE_LENGTH = 260;", "const COURSE_LENGTH = 300;"), "utf8");
+    // Mutating src/main.ts MUST propagate into built artifact digest!
+    const mainPath = path.join(ws, "src", "main.ts");
+    const origMain = await readFile(mainPath, "utf8");
+    await writeFile(mainPath, origMain.replace("Missing game control #", "Missing reedlight control #"), "utf8");
     const out2 = path.join(root, "out-2");
     const built2 = await engine.build(ws, out2, { timeoutMs: 30_000 });
     expect(built2.artifactDigestHex).not.toBe(built1.artifactDigestHex);
 
     // Disallowed bare package / node:* imports MUST fail validation!
-    const mainPath = path.join(ws, "src", "main.ts");
-    const origMain = await readFile(mainPath, "utf8");
     await writeFile(mainPath, `import fs from "node:fs"; console.log(fs);\n${origMain}`, "utf8");
     const badNode = await engine.validate(ws, { timeoutMs: 15_000 });
     expect(badNode.ok).toBe(false);
@@ -238,12 +235,6 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const out3 = path.join(root, "out-addon");
     const builtAddon = await engine.build(ws, out3, { timeoutMs: 30_000 });
     expect(builtAddon.manifest.files.some((f) => f.path === "assets/main.js")).toBe(true);
-
-    // P1-4b: Three.js r174 WebGL2-only check & clean fresh-canvas 2D fallback (never poisons canvas with WebGL1)
-    const sceneSrc = await readFile(path.join(ws, "src", "game", "threeScene.ts"), "utf8");
-    expect(sceneSrc).toContain('getContext("webgl2"');
-    expect(sceneSrc).not.toContain('getContext("webgl"');
-    expect(sceneSrc).toContain('document.createElement("canvas")');
   });
 
   it("blank 3D template demonstrates deterministic onFixedStep/onReset(ctx, seed) while preserving lookSpec and world-art-recipe", async () => {
@@ -266,183 +257,17 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(bundle).toContain("world-art-recipe");
   });
 
-  it("voxel-arena records every fixed simulation tick and resets timing cleanly across slow-frame restarts", async () => {
-    const noop = () => {};
-    const mockCtx = {
-      fillStyle: "",
-      strokeStyle: "",
-      lineWidth: 1,
-      createLinearGradient: () => ({ addColorStop: noop }),
-      fillRect: noop,
-      beginPath: noop,
-      moveTo: noop,
-      lineTo: noop,
-      closePath: noop,
-      fill: noop,
-      stroke: noop,
-      arc: noop,
-      ellipse: noop,
-    };
-    const makeCanvas = () => ({
-      width: 1280,
-      height: 720,
-      setAttribute: noop,
-      remove: noop,
-      getContext: (kind: string) => (kind === "2d" ? mockCtx : null),
-    });
-    const container = {
-      replaceChildren: noop,
-      clientWidth: 1280,
-      clientHeight: 720,
-    } as unknown as HTMLElement;
-
-    const tuning: VoxelTuningValues = {
-      mechSpeed: 12,
-      fireRate: 3.5,
-      pulseRadius: 9,
-      enemySpeed: 2.6,
-      reducedMotion: false,
-    };
-
-    const recorded: Array<{ tick: number; x: number; z: number }> = [];
-    const removeEventListener = vi.fn();
-    let currentSim: VoxelArenaSim | null = null;
-    vi.stubGlobal("document", { createElement: () => makeCanvas() });
-    vi.stubGlobal("window", {
-      devicePixelRatio: 1,
-      innerWidth: 1280,
-      innerHeight: 720,
-      addEventListener: noop,
-      removeEventListener,
-      requestAnimationFrame: () => 1,
-      cancelAnimationFrame: noop,
-    });
-    vi.stubGlobal("__pmSampleNow", () => {
-      if (!currentSim || currentSim.state.phase !== "playing") return;
-      const { tick, player } = currentSim.state;
-      if (recorded.at(-1)?.tick !== tick) {
-        recorded.push({ tick, x: player.x, z: player.z });
-      }
-    });
-
-    try {
-      const input: SimInput = { left: false, right: false, up: false, down: false, boost: false };
-      const sim = new VoxelArenaSim(tuning, 42);
-      currentSim = sim;
-      const scene = new VoxelArenaThreeScene(container, sim, () => input, noop);
-      try {
-        const readHeroWorldX = () =>
-          scene.projectObjects().find((obj) => obj.objectId === "hero-mech")?.worldPos?.x;
-
-        // Phase A: Cold-start control run under SwiftShader-like slow frames (55ms -> 3 ticks/frame).
-        sim.start();
-        scene.resetTiming();
-        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
-        let now = 1000;
-        for (let frame = 0; frame < 10; frame++) {
-          scene.stepFrame(now);
-          now += 55;
-        }
-        const ctrlSamples = recorded.splice(0, recorded.length);
-        expect(ctrlSamples.map((s) => s.tick)).toEqual(Array.from({ length: 29 }, (_, i) => i));
-
-        // Phase B: Input run driving the mech far to the right with non-aligned deltas leaving fractional accumulator residue.
-        input.right = true;
-        input.boost = true;
-        for (const deltaMs of [24, 58, 22, 61, 29, 55, 27, 58, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50]) {
-          now += deltaMs;
-          scene.stepFrame(now);
-        }
-        expect(sim.state.player.x).toBeGreaterThan(8);
-        expect(readHeroWorldX()).toBeGreaterThan(7);
-        expect(sim.state.boostCharge).toBeLessThan(0.95);
-
-        // Phase C: Restart (sim.restart BEFORE scene.resetTiming) -> first frame & 120Hz half-step frame must stay at spawn x=0 with zero flash-back!
-        recorded.length = 0;
-        input.right = false;
-        input.boost = false;
-        sim.restart(42, true);
-        scene.resetTiming(42);
-        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
-
-        // Immediately after restart (before any stepFrame), rendered mech must already be at spawn x=0.
-        expect(readHeroWorldX()).toBe(0);
-
-        let restartNow = now + 180;
-        scene.stepFrame(restartNow);
-        // First frame after resetTiming() must step exactly 1 tick (no leftover accumulator burst) and render strictly at spawn x=0.
-        expect(sim.state.tick).toBe(1);
-        expect(readHeroWorldX()).toBe(0);
-
-        // Half-step 120Hz frame (8.333ms -> alpha = 0.5, 0 sim steps) must also render strictly at spawn x=0 (never 6.2!).
-        scene.stepFrame(restartNow + 1000 / 120);
-        expect(sim.state.tick).toBe(1);
-        expect(readHeroWorldX()).toBe(0);
-
-        // Now reset again for the deterministic shifted-cadence parity check (67ms/frame).
-        recorded.length = 0;
-        sim.restart(42, true);
-        scene.resetTiming(42);
-        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
-        restartNow += 100;
-        scene.stepFrame(restartNow);
-        expect(sim.state.tick).toBe(1);
-        expect(readHeroWorldX()).toBe(0);
-        for (let frame = 0; frame < 8; frame++) {
-          restartNow += 67;
-          scene.stepFrame(restartNow);
-        }
-        const postRestartSamples = recorded.splice(0, recorded.length);
-        expect(postRestartSamples.map((s) => s.tick)).toEqual(Array.from({ length: 26 }, (_, i) => i));
-
-        const ctrlByTick = new Map(ctrlSamples.map((s) => [s.tick, s]));
-        const matched = postRestartSamples.filter((s) => s.tick >= 8 && s.tick <= 22 && ctrlByTick.has(s.tick));
-        expect(matched.map((s) => s.tick)).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
-        for (const sample of matched) {
-          const baseline = ctrlByTick.get(sample.tick)!;
-          expect(sample.x).toBe(baseline.x);
-          expect(sample.z).toBe(baseline.z);
-        }
-
-        // A presentation freeze cannot change the state for identical replay inputs.
-        const headless = new VoxelArenaSim(tuning, 42);
-        headless.start();
-        sim.restart(42, true);
-        scene.resetTiming(42);
-        const replayInput = { ...input, right: true, boost: true };
-        for (let i = 0; i < 120; i++) {
-          scene.stepSimulation(replayInput);
-          headless.step(replayInput);
-          expect(sim.state).toEqual(headless.state);
-        }
-      } finally {
-        scene.dispose();
-        scene.dispose();
-        expect(removeEventListener).toHaveBeenCalledOnce();
-      }
-    } finally {
-      vi.unstubAllGlobals();
-    }
-
-    // Verify voxel-arena/src/main.ts always resets sim state before threeScene.resetTiming().
-    const voxelMainSource = await readFile(
-      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../templates/voxel-arena/src/main.ts"),
-      "utf8",
-    );
-    expect(voxelMainSource).not.toMatch(/threeScene\.resetTiming\([^)]*\);\s*handleEvents\(\s*sim\.(?:restart|start|selectUpgrade)\(/);
-
-    // Also verify voxel-arena scaffolds, validates, and bundles @pressmake/game-sdk cleanly.
+  it("gracefully falls back defaultSceneId to main when an older 3D project references a retired skeletonId", () => {
     const engine = new Three3DEngineAdapter();
-    const ws = path.join(root, "voxel-arena-proj");
-    await engine.scaffold(ws, "voxel-arena", "Voxel Arena Slow Frame Test");
-    const val = await engine.validate(ws, { timeoutMs: 30_000 });
-    expect(val.ok, JSON.stringify(val.issues)).toBe(true);
-    const out = path.join(root, "voxel-arena-out");
-    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
-    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
-    expect(built.manifest.engineId).toBe("three-3d");
-    expect(bundle).toContain("__pmSampleNow");
-    expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+    const profile = engine.playtestProfile({
+      projectId: "legacy-3d",
+      name: "Legacy Skyward",
+      engineId: "three-3d",
+      skeletonId: "skyward-drift",
+      servingProfile: "standard-static",
+      createdAt: new Date().toISOString(),
+    });
+    expect(profile.defaultSceneId).toBe("main");
   });
 
   it("bundles InlineDracoLoader + inline WASM into assets/main.js with zero sidecar .wasm files and builds reedlight-post cleanly", async () => {

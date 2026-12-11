@@ -149,7 +149,7 @@ describe("StudioHost CC0 ambientCG PBR search & CAS-verified fetch", () => {
       const created = await host.createProject({
         targetDir: projectDir,
         name: "AmbientCG Host Test",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const ids = {

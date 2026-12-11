@@ -252,7 +252,7 @@ describe("LAN IPv4 smart filtering, sorting & per-URL QR generation", () => {
         targetDir: projDir,
         name: "Multi NIC QR Test",
         engineId: "phaser-2d",
-        skeletonId: "sunlit-cove",
+        skeletonId: "pixel-dash",
         autoBootstrapV1: false,
       });
       const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };

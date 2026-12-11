@@ -29,13 +29,8 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); });
 
 it.for([
-  { template: "sunlit-cove", actor: "hero-sailboat", adapter: phaser },
-  { template: "cozy-garden", actor: "scene-root", adapter: phaser },
-  { template: "neon-survivor", actor: "hero-drone", adapter: phaser },
   { template: "gate-rush", actor: "hero-squad", adapter: phaser },
   { template: "pixel-dash", actor: "hero-fox", adapter: phaser },
-  { template: "skyward-drift", actor: "hero-glider", adapter: three },
-  { template: "voxel-arena", actor: "hero-mech", adapter: three },
   { template: "lantern-hopper", actor: "hero-lantern", adapter: godot },
   { template: "puzzle-room-3d", actor: "hero-explorer", adapter: godot },
 ])("$template publishes bounded hierarchy and real metadata from its built game", async ({ template, actor, adapter }, context) => {
@@ -126,26 +121,6 @@ it.for([
     });
     if (adapter !== phaser && template !== "lantern-hopper") {
       expect(child?.worldPos?.z).toEqual(expect.any(Number));
-    }
-    if (template === "voxel-arena" || template === "neon-survivor") {
-      const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      page.on("console", (message) => {
-        if (message.type() === "error") errors.push(message.text());
-      });
-      await frame!.locator("#btn-start").click();
-      const combat = await frame!.evaluate(async () => {
-        const hook = (window as unknown as {
-          __PRESSMAKE__: { step(ticks: number, input: { boost: boolean }): void; getSnapshot(): unknown };
-        }).__PRESSMAKE__;
-        hook.step(2, { boost: true });
-        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-        return hook.getSnapshot();
-      });
-      const state = GameSnapshotSchema.parse(combat);
-      expect(state.phase).toBe("playing");
-      expect(state.recentEvents).toContain(template === "voxel-arena" ? "pulse_burst" : "boost");
-      expect(errors).toEqual([]);
     }
   } finally {
     await page.close();

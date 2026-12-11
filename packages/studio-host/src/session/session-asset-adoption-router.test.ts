@@ -128,7 +128,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
     // Valid 64x64 PNG succeeds
     const validPng = makeSolidPng(64, 64, [240, 80, 120]);
     const validRes = validateRasterSlotCandidateBytes({
-      slotId: "hero-drone",
+      slotId: "hero-fox",
       declaredSlot: spriteSlot,
       manifestSlot,
       bytes: validPng,
@@ -139,18 +139,18 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
     // SVG / script disguise renamed as .png
     const svgPayload = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8");
     expect(() =>
-      validateRasterSlotCandidateBytes({ slotId: "hero-drone", declaredSlot: spriteSlot, manifestSlot, bytes: svgPayload }),
+      validateRasterSlotCandidateBytes({ slotId: "hero-fox", declaredSlot: spriteSlot, manifestSlot, bytes: svgPayload }),
     ).toThrow(AssetAdoptionError);
 
     const htmlScriptPayload = Buffer.from("  <!DOCTYPE html><script>alert(1)</script>", "utf8");
     expect(() =>
-      validateRasterSlotCandidateBytes({ slotId: "hero-drone", declaredSlot: spriteSlot, manifestSlot, bytes: htmlScriptPayload }),
+      validateRasterSlotCandidateBytes({ slotId: "hero-fox", declaredSlot: spriteSlot, manifestSlot, bytes: htmlScriptPayload }),
     ).toThrow(/unsafe markup\/script/i);
 
     // Corrupted binary bytes
     expect(() =>
       validateRasterSlotCandidateBytes({
-        slotId: "hero-drone",
+        slotId: "hero-fox",
         declaredSlot: spriteSlot,
         manifestSlot,
         bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
@@ -160,19 +160,19 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
     // PNG with trailing script bytes after IEND (stillOnly rejects polyglots)
     const polyglotPng = Buffer.concat([validPng, Buffer.from("<script>alert(1)</script>", "utf8")]);
     expect(() =>
-      validateRasterSlotCandidateBytes({ slotId: "hero-drone", declaredSlot: spriteSlot, manifestSlot, bytes: polyglotPng }),
+      validateRasterSlotCandidateBytes({ slotId: "hero-fox", declaredSlot: spriteSlot, manifestSlot, bytes: polyglotPng }),
     ).toThrow(AssetAdoptionError);
 
     // Oversized buffer (> 16 MiB)
     const oversized = Buffer.alloc(MAX_IMAGE_BYTES + 1, 0);
     expect(() =>
-      validateRasterSlotCandidateBytes({ slotId: "hero-drone", declaredSlot: spriteSlot, manifestSlot, bytes: oversized }),
+      validateRasterSlotCandidateBytes({ slotId: "hero-fox", declaredSlot: spriteSlot, manifestSlot, bytes: oversized }),
     ).toThrow(/limit/i);
 
     // Aspect ratio mismatch (128x32 = 4:1 vs 1:1 with maxAspectDelta 0.15)
     const wrongAspect = makeSolidPng(128, 32, [100, 200, 255]);
     expect(() =>
-      validateRasterSlotCandidateBytes({ slotId: "hero-drone", declaredSlot: spriteSlot, manifestSlot, bytes: wrongAspect }),
+      validateRasterSlotCandidateBytes({ slotId: "hero-fox", declaredSlot: spriteSlot, manifestSlot, bytes: wrongAspect }),
     ).toThrow(/aspect ratio/i);
 
     // Non-raster slots (model3d / audio)
@@ -197,7 +197,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           targetDir: projectDir,
           name: "Neon Survivor Craft",
           engineId: "phaser-2d",
-          skeletonId: "neon-survivor",
+          skeletonId: "pixel-dash",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
@@ -206,7 +206,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
 
         const snapV1 = await host.getProjectState();
         const sessionV1 = await host.getCreatorSessionState({ projectId });
-        const origSlot = snapV1.assetsManifest?.slots.find((s) => s.slotId === "hero-drone");
+        const origSlot = snapV1.assetsManifest?.slots.find((s) => s.slotId === "hero-fox");
         expect(origSlot).toBeDefined();
         const origFilePath = path.join(projectDir, origSlot!.adoptedPath);
         const origBytes = await readFile(origFilePath);
@@ -220,7 +220,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           host.importAndAdoptLocalAsset({
             projectId,
             projectSessionId: snapV1.projectSessionId,
-            slotId: "hero-drone",
+            slotId: "hero-fox",
             sourceFilePath: svgFakePath,
             expectedRevision: 1,
             expectedCasVersion: snapV1.pointers.casVersion,
@@ -234,7 +234,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           host.importAndAdoptLocalAsset({
             projectId,
             projectSessionId: snapV1.projectSessionId,
-            slotId: "hero-drone",
+            slotId: "hero-fox",
             sourceFilePath: wrongAspectPath,
             expectedRevision: 1,
             expectedCasVersion: snapV1.pointers.casVersion,
@@ -251,7 +251,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           host.importAndAdoptLocalAsset({
             projectId,
             projectSessionId: snapV1.projectSessionId,
-            slotId: "hero-drone",
+            slotId: "hero-fox",
             sourceFilePath: goodDronePath,
             expectedRevision: 1,
             expectedCasVersion: snapV1.pointers.casVersion + 99,
@@ -267,7 +267,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         const previewRes = await host.importAndAdoptLocalAsset({
           projectId,
           projectSessionId: snapV1.projectSessionId,
-          slotId: "hero-drone",
+          slotId: "hero-fox",
           sourceFilePath: goodDronePath,
           expectedRevision: 1,
           expectedCasVersion: snapV1.pointers.casVersion,
@@ -296,7 +296,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         });
         expect(undonePreview.result.status).toBe("accepted");
         expect(
-          undonePreview.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-drone"),
+          undonePreview.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox"),
         ).toMatchObject({ adoptedPath: origSlot!.adoptedPath, adoptedHash: origHash });
         expect(sha256Hex(await readFile(origFilePath))).toBe(origHash);
         expect(Buffer.compare(await readFile(origFilePath), origBytes)).toBe(0);
@@ -304,7 +304,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         const reference = {
           projectId,
           projectSessionId: snapV1.projectSessionId,
-          slotId: "hero-drone",
+          slotId: "hero-fox",
           expectedRevision: 1,
           expectedCasVersion: snapV1.pointers.casVersion,
           promoteToRevision: false,
@@ -367,7 +367,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         await host.closeProject();
         const reopenedV2 = await host.openProject({ projectDir, autoBootstrapV1: false });
         expect(reopenedV2.pointers.previewRev).toBe(2);
-        const v2Slot = reopenedV2.assetsManifest?.slots.find((s) => s.slotId === "hero-drone");
+        const v2Slot = reopenedV2.assetsManifest?.slots.find((s) => s.slotId === "hero-fox");
         expect(v2Slot?.adoptedHash).toBe(goodDroneHash);
         const v2DiskBytes = await readFile(path.join(projectDir, v2Slot!.adoptedPath));
         expect(sha256Hex(v2DiskBytes)).toBe(goodDroneHash);
@@ -380,7 +380,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         });
         expect(undoneAfterSave.result.status).toBe("accepted");
         expect(
-          undoneAfterSave.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-drone"),
+          undoneAfterSave.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox"),
         ).toMatchObject({ adoptedPath: origSlot!.adoptedPath, adoptedHash: origHash });
 
         const promotedV3 = await host.createCreatorCheckpoint({
@@ -416,13 +416,13 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           targetDir: projADir,
           name: "Skyward A",
           engineId: "three-3d",
-          skeletonId: "skyward-drift",
+          skeletonId: "unbound-nightline",
           autoBootstrapV1: false,
         });
         const projectIdA = createdA.project.projectId;
         expect((await host.ensureV1Bootstrapped({ projectId: projectIdA }))?.committed).toBe(true);
         const snapA = await host.getProjectState();
-        const gliderSlotA = snapA.assetsManifest?.slots.find((s) => s.slotId === "hero-glider")!;
+        const gliderSlotA = snapA.assetsManifest?.slots.find((s) => s.slotId === "wet-road-albedo")!;
         const origGliderBytes = await readFile(path.join(projADir, gliderSlotA.adoptedPath));
         const origGliderHash = sha256Hex(origGliderBytes);
 
@@ -435,7 +435,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         const previewA = await host.importAndAdoptLocalAsset({
           projectId: projectIdA,
           projectSessionId: snapA.projectSessionId,
-          slotId: "hero-glider",
+          slotId: "wet-road-albedo",
           sourceFilePath: nextGliderPath,
           expectedRevision: 1,
           expectedCasVersion: snapA.pointers.casVersion,
@@ -452,20 +452,20 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
           targetDir: projBDir,
           name: "Skyward B",
           engineId: "three-3d",
-          skeletonId: "skyward-drift",
+          skeletonId: "unbound-nightline",
           autoBootstrapV1: false,
         });
         const projectIdB = createdB.project.projectId;
         expect((await host.ensureV1Bootstrapped({ projectId: projectIdB }))?.committed).toBe(true);
         const snapB = await host.getProjectState();
-        const gliderSlotB = snapB.assetsManifest?.slots.find((s) => s.slotId === "hero-glider")!;
+        const gliderSlotB = snapB.assetsManifest?.slots.find((s) => s.slotId === "wet-road-albedo")!;
         const origGliderBytesB = await readFile(path.join(projBDir, gliderSlotB.adoptedPath));
 
         await expect(
           host.importAndAdoptLocalAsset({
             projectId: projectIdA,
             projectSessionId: snapA.projectSessionId,
-            slotId: "hero-glider",
+            slotId: "wet-road-albedo",
             sourceFilePath: nextGliderPath,
             expectedRevision: 1,
             expectedCasVersion: snapA.pointers.casVersion,
@@ -492,12 +492,12 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
             schemaVersion: 1 as const,
             projectId: projectIdB,
             engineId: "three-3d" as const,
-            skeletonId: "skyward-drift",
+            skeletonId: "unbound-nightline",
             documentRevision: 2,
             specs: [],
             values: {},
             entities: [],
-            assetSlots: [{ slotId: "hero-glider", kind: "sprite" as const, label: "滑翔翼机翼纹章", adoptedPath: gliderSlotB.adoptedPath, adoptedHash: gliderSlotB.adoptedHash }],
+            assetSlots: [{ slotId: "wet-road-albedo", kind: "sprite" as const, label: "滑翔翼机翼纹章", adoptedPath: gliderSlotB.adoptedPath, adoptedHash: gliderSlotB.adoptedHash }],
           },
         };
         let activeSessionRef: unknown;
@@ -540,7 +540,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
             adoptRequest: {
               projectId: projectIdB,
               projectSessionId: snapB.projectSessionId,
-              slotId: "hero-glider",
+              slotId: "wet-road-albedo",
               sourceFilePath: nextGliderPath,
             },
             adoptViaSession: async () => {

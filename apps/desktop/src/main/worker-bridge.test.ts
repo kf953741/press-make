@@ -294,7 +294,7 @@ it("reuses the desktop agent's full candidate playtest when committing the same 
     await bridge.start();
     const project = await bridge.call<StudioProjectSnapshot>("createProject", {
       targetDir: path.join(fixture.root, "project"), name: "Desktop evidence", engineId: "phaser-2d",
-      skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      skeletonId: "pixel-dash", autoBootstrapV1: false,
     });
     const result = await bridge.call<{ committed: boolean; errorMessage?: string; reusedCandidatePlaytest?: boolean }>("submitAgentTurn", {
       projectId: project.project.projectId, projectSessionId: project.projectSessionId,
@@ -372,7 +372,7 @@ it.each(["processWorkspaceImage", "synthesizeProceduralAudio"] as const)(
       await bridge.start();
       const workspaceDir = path.join(fixture.root, "project");
       const project = await bridge.call<StudioProjectSnapshot>("createProject", {
-        targetDir: workspaceDir, name: "Workshop timeout", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+        targetDir: workspaceDir, name: "Workshop timeout", skeletonId: "pixel-dash", autoBootstrapV1: false,
       });
       let reportBuild!: (signal: AbortSignal) => void;
       const building = new Promise<AbortSignal>((resolve) => { reportBuild = resolve; });
@@ -381,7 +381,7 @@ it.each(["processWorkspaceImage", "synthesizeProceduralAudio"] as const)(
         return untilAborted(limits.signal!);
       });
       const op = method === "processWorkspaceImage"
-        ? { op: "trim", inputPath: "assets/hero-boat.png", outputPath: "assets/new.png" }
+        ? { op: "trim", inputPath: "assets/hero-fox.png", outputPath: "assets/new.png" }
         : { adoptIntoProject: true, preset: "coin", outputPath: "assets/new.wav" };
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const call = bridge.call(method, {
@@ -590,7 +590,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
       targetDir: path.join(fixture.root, "project"),
       name: "Wave B Bridge",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const ids = { projectId: project.project.projectId, projectSessionId: project.projectSessionId };
@@ -612,7 +612,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
 
     const afterBootstrap = await bridge.call<StudioProjectSnapshot>("getProjectState");
     const request = {
-      ...ids, slotId: "hero-boat", expectedRevision: 1, expectedCasVersion: afterBootstrap.syncState!.casVersion,
+      ...ids, slotId: "hero-fox", expectedRevision: 1, expectedCasVersion: afterBootstrap.syncState!.casVersion,
       prompt: "an orange sailboat", previewOnly: true, idempotencyKey: "recover-workshop-image",
     };
     await expect(bridge.call("generateAndAdoptAsset", request)).rejects.toThrow(/timed out/);
@@ -622,7 +622,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
     });
     expect(generateImage).toHaveBeenCalledOnce();
     expect(recoverWorkerImage).toHaveBeenCalledWith(ids.projectId, request.idempotencyKey, expect.any(AbortSignal));
-    const originalSlot = afterBootstrap.assetsManifest?.slots.find((slot) => slot.slotId === "hero-boat");
+    const originalSlot = afterBootstrap.assetsManifest?.slots.find((slot) => slot.slotId === "hero-fox");
     expect(originalSlot).toBeDefined();
     await expect(bridge.call("generateAndAdoptAsset", {
       ...ids, slotId: request.slotId, expectedRevision: 1, expectedCasVersion: request.expectedCasVersion,
@@ -635,7 +635,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
     await expect(bridge.call("createCreatorCheckpoint", { ...ids, promoteToRevision: true }))
       .resolves.toMatchObject({ ok: true, committedRevision: 3 });
     const undone = await bridge.call<StudioProjectSnapshot>("getProjectState");
-    expect(undone.assetsManifest?.slots.find((slot) => slot.slotId === "hero-boat")).toEqual(originalSlot);
+    expect(undone.assetsManifest?.slots.find((slot) => slot.slotId === "hero-fox")).toEqual(originalSlot);
     expect(sha256Hex(await readFile(path.join(undone.workspaceDir, originalSlot!.adoptedPath))))
       .toBe(originalSlot!.adoptedHash);
   } finally {
@@ -792,7 +792,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
       targetDir: projectDir,
       name: "Worker Phase3 E2E",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -924,7 +924,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
 
     // 2. Desktop asset adoption routes through CreatorSession undo stack & matches promoteToRevision CAS sealing!
     const snapV2 = await bridge.call<StudioProjectSnapshot>("getProjectState");
-    const v2BoatHash = snapV2.assetsManifest!.slots.find((s) => s.slotId === "hero-boat")!.adoptedHash;
+    const v2BoatHash = snapV2.assetsManifest!.slots.find((s) => s.slotId === "hero-fox")!.adoptedHash;
 
     // Raw hash patch via dispatchEditCommand MUST still be rejected!
     const creatorBefore = await bridge.call<{
@@ -940,8 +940,8 @@ it("wires Electron shared verification transport and CreatorSession verified ass
           operationId: "forged-asset-hash",
           projectSessionEpoch: creatorBefore.projectSessionEpoch,
           expectedDocumentRevision: creatorBefore.documentRevision,
-          target: { kind: "asset_slot", slotId: "hero-boat" },
-          patch: { adoptedHash: sha256Hex("forged"), adoptedPath: "assets/hero-boat.png" },
+          target: { kind: "asset_slot", slotId: "hero-fox" },
+          patch: { adoptedHash: sha256Hex("forged"), adoptedPath: "assets/hero-fox.png" },
           applyPolicy: "live",
           source: "inspector",
         },
@@ -965,7 +965,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
       };
     }>("importAndAdoptLocalAsset", {
       ...ids,
-      slotId: "hero-boat",
+      slotId: "hero-fox",
       sourceFilePath: crimsonFile,
       expectedRevision: 2,
       expectedCasVersion: snapV2.pointers.casVersion,
@@ -983,14 +983,14 @@ it("wires Electron shared verification transport and CreatorSession verified ass
       snapshot: { undoCount: number; documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
     }>("undoEditCommand", ids);
     expect(undone.result.status).toBe("accepted");
-    expect(undone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(v2BoatHash);
+    expect(undone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash).toBe(v2BoatHash);
 
     const redone = await bridge.call<{
       result: { status: string };
       snapshot: { documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
     }>("redoEditCommand", ids);
     expect(redone.result.status).toBe("accepted");
-    expect(redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(crimsonHash);
+    expect(redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash).toBe(crimsonHash);
 
     // promoteToRevision seals the verified crimson boat atomically into CAS revision v3
     const promoted = await bridge.call<{ ok: boolean; committedRevision: number | null }>(
@@ -1010,7 +1010,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
       snapshot: { canUndo: boolean; undoCount: number };
     }>("adoptVerifiedAssetToSession", {
       ...ids,
-      slotId: "hero-boat",
+      slotId: "hero-fox",
       sourceFilePath: emeraldFile,
       label: "Direct session verified adoption",
     });
@@ -1025,7 +1025,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
       snapshot: { documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
     }>("undoEditCommand", ids);
     expect(undoneToV3.result.status).toBe("accepted");
-    expect(undoneToV3.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(crimsonHash);
+    expect(undoneToV3.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-fox")?.adoptedHash).toBe(crimsonHash);
 
     // P2-1: Desktop worker injects shared `<userData>/media-jobs.sqlite` and NEVER creates a project-local ghost DB!
     await expect(lstat(path.join(projectDir, ".pressmake", "media-jobs.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });

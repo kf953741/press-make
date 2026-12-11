@@ -186,7 +186,7 @@ describe("creator-chat-boundary — end-to-end StudioHost.subscribe, Execute/Pla
       targetDir: await makeTempDir("pm-plan-projection-"),
       name: "Plan boundary",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     expect((await host.ensureV1Bootstrapped({ projectId: created.project.projectId }))?.committed).toBe(true);
@@ -315,7 +315,7 @@ describe("creator-chat-boundary — end-to-end StudioHost.subscribe, Execute/Pla
       targetDir: projectDir,
       name: "极速湾",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
@@ -588,7 +588,7 @@ describe("creator-chat-boundary — end-to-end StudioHost.subscribe, Execute/Pla
       targetDir: projectDir,
       name: "边界测试游戏",
       engineId: "phaser-2d",
-      skeletonId: "sunlit-cove",
+      skeletonId: "pixel-dash",
       autoBootstrapV1: false,
     });
     const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
