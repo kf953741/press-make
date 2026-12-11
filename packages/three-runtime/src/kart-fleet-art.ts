@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
 import { loadActorWithContract } from "./actor-loader.js";
+import { resolveIndexedHumanoid52BonesInObject3D } from "./voxa-humanoid-three.js";
 import {
   createHeroPresentation,
   type HeroPresentationHandle,
@@ -279,6 +280,9 @@ function findAnimatedDriverPelvisBone(
 
   const patternHit = skeletonBones.find((b) => /(?:hips?|pelvis)/i.test(b.name));
   if (patternHit) return patternHit;
+
+  const voxa52Hips = resolveIndexedHumanoid52BonesInObject3D(driver)?.boneByRole.get("hips");
+  if (voxa52Hips) return voxa52Hips;
 
   const exactRoot = new Set(["root", "rootjoint", "armature", "bip01"]);
   return (

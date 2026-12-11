@@ -3,6 +3,7 @@ import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
 import { createActorAnimationGraph, type ActorAnimationGraph } from "./animation-graph.js";
 import type { ContactBus, ContactEvent, ContactEventKind, SurfaceMaterial, Vec3Tuple } from "./contact-bus.js";
 import { PRESSMAKE_HUMANOID_BONES, type HumanoidBoneName } from "./rig-ik.js";
+import { resolveIndexedHumanoid52BonesInObject3D } from "./voxa-humanoid-three.js";
 import {
   resolveActorSockets,
   STANDARD_ACTOR_SOCKETS,
@@ -426,13 +427,14 @@ function bindVisualClips(
 function makeLocomotionInPlace(
   clip: THREE.AnimationClip,
   root: THREE.Object3D,
+  hipsBone?: THREE.Object3D | null,
 ): THREE.AnimationClip {
   let copy: THREE.AnimationClip | undefined;
   for (const [index, track] of clip.tracks.entries()) {
     const { nodeName, objectName, propertyName } = THREE.PropertyBinding.parseTrackName(track.name);
     if (objectName || propertyName !== "position") continue;
     const node = THREE.PropertyBinding.findNode(root, nodeName);
-    if (!node || (node !== root && !ROOT_MOTION_NODE_RE.test(node.name))) continue;
+    if (!node || (node !== root && node !== hipsBone && !ROOT_MOTION_NODE_RE.test(node.name))) continue;
     const factory = track.createInterpolant as typeof track.createInterpolant & { isInterpolantFactoryMethodGLTFCubicSpline?: boolean };
     const cubic = factory.isInterpolantFactoryMethodGLTFCubicSpline === true;
     const stride = cubic ? 9 : 3;
@@ -564,6 +566,18 @@ function collectRigBones(
       restPositions.set(canonical, node.position.clone());
     }
   });
+
+  const voxa52 = resolveIndexedHumanoid52BonesInObject3D(root);
+  if (voxa52) {
+    for (const [canonicalName, bone] of voxa52.boneByPressMakeName.entries()) {
+      const canonical = canonicalName as HumanoidBoneName;
+      if (!bones.has(canonical)) {
+        bones.set(canonical, bone);
+        restRotations.set(canonical, bone.rotation.clone());
+        restPositions.set(canonical, bone.position.clone());
+      }
+    }
+  }
 
   return { bones, restRotations, restPositions };
 }
@@ -764,8 +778,9 @@ export function createCharacterAnimationController(
       if (clipName) graphClipMap[slot] = clipName;
     }
     const locomotionClips = new Set([clipBindings.move, clipBindings.run]);
+    const hipsBone = rigState.bones.get("hips") ?? null;
     const preparedClips = stripLocomotionRootMotion
-      ? boundClips.map((clip) => locomotionClips.has(clip.name) ? makeLocomotionInPlace(clip, mixerRoot) : clip)
+      ? boundClips.map((clip) => locomotionClips.has(clip.name) ? makeLocomotionInPlace(clip, mixerRoot, hipsBone) : clip)
       : boundClips;
     graph = preparedClips.length > 0
       ? createActorAnimationGraph(mixerRoot, preparedClips, {

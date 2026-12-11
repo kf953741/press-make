@@ -214,8 +214,15 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
     }
   }
 
-  const attrsMatch = (aIndex: number, bIndex: number) => attrs.every(({ a, b, epsilon, av, bv }) =>
-    errorBetween(a.getElement(aIndex, av), b.getElement(bIndex, bv)) <= epsilon);
+  const attrsMatchScore = (aIndex: number, bIndex: number): number => {
+    let total = 0;
+    for (const { a, b, epsilon, av, bv } of attrs) {
+      const diff = errorBetween(a.getElement(aIndex, av), b.getElement(bIndex, bv));
+      if (diff > epsilon) return Infinity;
+      if (epsilon > 0) total += diff / epsilon;
+    }
+    return total;
+  };
   const av = [0, 0, 0];
   const bv = [0, 0, 0];
 
@@ -238,6 +245,7 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
       const [x, y, z] = av.map((value) => Math.floor(value / positionTolerance)) as [number, number, number];
       let best = -1;
       let bestUsed = 1;
+      let bestScore = Infinity;
       let distance = Infinity;
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
         const candidates = derivedBuckets.get(`${x + dx},${y + dy},${z + dz}`);
@@ -246,14 +254,16 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
         for (const i of candidates) {
           bPos.getElement(i, bv);
           const error = Math.hypot(av[0]! - bv[0]!, av[1]! - bv[1]!, av[2]! - bv[2]!);
+          if (error > positionTolerance) continue;
           const used = derivedUsed[i]!;
-          if (
-            error <= positionTolerance &&
-            (used < bestUsed || (used === bestUsed && error < distance)) &&
-            attrsMatch(j, i)
-          ) {
+          if (used > bestUsed) continue;
+          const attrScore = attrsMatchScore(j, i);
+          if (!Number.isFinite(attrScore)) continue;
+          const score = error / positionTolerance + attrScore;
+          if (used < bestUsed || score < bestScore) {
             best = i;
             bestUsed = used;
+            bestScore = score;
             distance = error;
           }
         }
@@ -289,6 +299,7 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
     if (remap && claimed) {
       const [x, y, z] = bv.map((value) => Math.floor(value / positionTolerance)) as [number, number, number];
       let best = -1;
+      let bestScore = Infinity;
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
         const candidates = buckets.get(`${x + dx},${y + dy},${z + dz}`);
         if (!candidates) continue;
@@ -298,8 +309,13 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
           if (claimed[j]) continue;
           aPos.getElement(j, av);
           const error = Math.hypot(av[0]! - bv[0]!, av[1]! - bv[1]!, av[2]! - bv[2]!);
-          if (error <= positionTolerance && error < distance && attrsMatch(j, i)) {
+          if (error > positionTolerance) continue;
+          const attrScore = attrsMatchScore(j, i);
+          if (!Number.isFinite(attrScore)) continue;
+          const score = error / positionTolerance + attrScore;
+          if (score < bestScore) {
             best = j;
+            bestScore = score;
             distance = error;
           }
         }
@@ -309,7 +325,9 @@ function comparePrimitive(source: Primitive, derived: Primitive, draco: boolean,
       claimed[best] = 1;
     } else {
       distance = errorBetween(aPos.getElement(i, av), bv);
-      if (distance > positionTolerance || !attrsMatch(i, i)) return fail(`vertex ${i} position, skin or morph attributes changed`);
+      if (distance > positionTolerance || !Number.isFinite(attrsMatchScore(i, i))) {
+        return fail(`vertex ${i} position, skin or morph attributes changed`);
+      }
     }
     positionError = Math.max(positionError, distance);
   }

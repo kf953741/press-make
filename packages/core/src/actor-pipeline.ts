@@ -23,9 +23,14 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import {
+  collectGltfSceneNodes,
   DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBufferAsync, inspectGlbTextures,
-  readGlbDocument, type GlbInspectionReport,
+  readGlbDocument, resolveGlbIndexedHumanoid52BoneMap, type GlbInspectionReport,
 } from "./glb.js";
+import {
+  VOXA_ROLE_TO_PRESSMAKE_BONE,
+  type IndexedHumanoidCanonicalRole,
+} from "./voxa-humanoid-skeleton.js";
 import {
   classifyModel3dAssetTier,
   createConfiguredNodeIO,
@@ -363,6 +368,8 @@ export interface GlbRigMetadata {
   materialCount: number;
   rigStatus: ActorRigStatus;
   rigidAttachments?: RigidAttachmentBinding[];
+  /** Strict Voxa3D 52-bone (`bone_0..bone_51`) raw bone name -> canonical role map when topology matches. */
+  indexedHumanoidBoneMap?: Record<string, IndexedHumanoidCanonicalRole>;
 }
 
 function isValidWheelCount(count: number): boolean {
@@ -412,10 +419,27 @@ export function inspectGlbRigMetadata(
 ): GlbRigMetadata {
   let wheels: ReturnType<typeof findGlbWheelNodes> = [];
   let rigidAttachments: RigidAttachmentBinding[] = [];
+  let indexedHumanoidBoneMap = inspection.indexedHumanoidBoneMap;
   try {
     const { doc, binary } = readGlbDocument(bytes);
     wheels = findGlbWheelNodes(doc, binary, inspection, role === "vehicle_prop");
     rigidAttachments = extractRigidAttachmentsFromGlb(doc);
+    if (!indexedHumanoidBoneMap && Array.isArray(doc.skins) && doc.skins.length > 0) {
+      const jointIndices = new Set<number>();
+      for (const rawSkin of doc.skins) {
+        const joints = (rawSkin as { joints?: unknown[] } | null)?.joints;
+        if (!Array.isArray(joints)) continue;
+        for (const j of joints) {
+          if (typeof j === "number" && Number.isSafeInteger(j)) jointIndices.add(j);
+        }
+      }
+      if (jointIndices.size > 0) {
+        const mapped = resolveGlbIndexedHumanoid52BoneMap(collectGltfSceneNodes(doc), jointIndices);
+        if (mapped.size > 0) {
+          indexedHumanoidBoneMap = Object.fromEntries(mapped.entries()) as Record<string, IndexedHumanoidCanonicalRole>;
+        }
+      }
+    }
   } catch {
     // Derive static or skinned status from the validated GLB inspection.
   }
@@ -434,6 +458,7 @@ export function inspectGlbRigMetadata(
     materialCount: inspection.materialCount,
     rigStatus: deriveRigStatus({ role, inspection, wheelNodes }),
     ...(rigidAttachments.length > 0 ? { rigidAttachments } : {}),
+    ...(indexedHumanoidBoneMap ? { indexedHumanoidBoneMap: { ...indexedHumanoidBoneMap } } : {}),
   };
 }
 
@@ -487,6 +512,14 @@ export function buildActorContractFromInspection(params: {
       const match = inspection.jointNames.find(name => !used.has(name) && (exact
         ? cleanBoneToken(name) === canonical : patterns.some(p => cleanBoneToken(name).endsWith(p))));
       if (match) { boneMap[canonical] = match; used.add(match); }
+    }
+  }
+  if (inspection.indexedHumanoidBoneMap) {
+    for (const [rawName, role] of Object.entries(inspection.indexedHumanoidBoneMap)) {
+      const canonical = VOXA_ROLE_TO_PRESSMAKE_BONE[role as IndexedHumanoidCanonicalRole];
+      if (!canonical || boneMap[canonical] || used.has(rawName)) continue;
+      boneMap[canonical] = rawName;
+      used.add(rawName);
     }
   }
 

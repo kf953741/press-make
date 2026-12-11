@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  assessGlbRuntimeIntakeAsync,
   createConfiguredNodeIO,
   createRestrictedWorkspaceOps,
   inspectGlbBufferAsync,
@@ -11,7 +12,8 @@ import {
   readOptimizationDocument,
   runLocalHumanoidAutoRig,
 } from "@pressmake/core";
-import { buildStaticHumanoidGlb } from "@pressmake/core/test-fixtures";
+import { buildStaticHumanoidGlb, buildVoxa52BoneHumanoidGlb } from "@pressmake/core/test-fixtures";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { Model3dGenerationRequestSchema } from "@pressmake/protocol";
 import { executeUnifiedHostTool, type UnifiedHostToolContext } from "./host-tools.js";
 import { generateModel3dWithJournal, resumeModel3dWithJournal } from "./tripo-meshy.js";
@@ -20,7 +22,7 @@ import {
   resolveVoxa3dFriendlyStatus,
   VOXA_3D_PHASE_MESSAGES,
 } from "./voxa-mcp.js";
-import { resolveVoxaRequestedAnimations } from "./voxa-rig-animate.js";
+import { resolveVoxaRequestedAnimations, rigVoxaModel3dTask } from "./voxa-rig-animate.js";
 
 function mcpJsonResponse(id: unknown, result: unknown, status = 200): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
@@ -1456,5 +1458,130 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
       { url: "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_gen?include_beta=true", auth: "Bearer vx_real_key" },
       { url: "https://voxa3d.ai/openapi/v1/tasks/vx_no_beta_rig?include_beta=true", auth: "Bearer vx_real_key" },
     ]);
+  });
+
+  it("enables lockHorizontalRootMotion by default in rigVoxaModel3dTask (clamping 2.94m drift on Voxa 52-bone rigs while preserving Y bob) and honors explicit opt-out", async () => {
+    const restX = 0.002;
+    const restZ = -0.004;
+    const baseRigged52 = buildVoxa52BoneHumanoidGlb({
+      includeAnimations: false,
+      rootRestXZ: [restX, restZ],
+    });
+    const fullDrifting52 = buildVoxa52BoneHumanoidGlb({
+      includeAnimations: true,
+      horizontalDriftMeters: 2.94,
+      horizontalDriftXMeters: 0.35,
+      rootRestXZ: [restX, restZ],
+    });
+    const { io } = await createConfiguredNodeIO(false);
+    const driveDoc = await readOptimizationDocument(io, fullDrifting52);
+    for (const anim of [...driveDoc.getRoot().listAnimations()]) {
+      if (anim.getName() !== "drive") anim.dispose();
+    }
+    const driveDonorBytes = await io.writeBinary(driveDoc);
+
+    const makeFetch = () =>
+      vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+          id: number;
+          method: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (rpc.method === "tools/list") {
+          return mcpJsonResponse(rpc.id, {
+            tools: [{ name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }],
+          });
+        }
+        const name = rpc.params?.name ?? "";
+        const args = rpc.params?.arguments ?? {};
+        if (name === "rig_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_rl_1", status: "PENDING" }));
+        if (name === "animate_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_rl_1", status: "PENDING" }));
+        if (name === "get_task") {
+          if (args.task_id === "gen_rl_1") {
+            return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_rl_1", status: "SUCCEEDED", model_id: "mdl_rl_base" }));
+          }
+          if (args.task_id === "rig_rl_1") {
+            return mcpJsonResponse(rpc.id, mcpToolResult({
+              id: "rig_rl_1",
+              status: "SUCCEEDED",
+              result: { model_id: "mdl_rl_rig", model_url: "https://cdn.voxa3d.ai/voxa52-rigged.glb" },
+            }));
+          }
+          if (args.task_id === "anim_rl_1") {
+            return mcpJsonResponse(rpc.id, mcpToolResult({
+              id: "anim_rl_1",
+              status: "SUCCEEDED",
+              result: { model_url: "https://cdn.voxa3d.ai/voxa52-drive.glb" },
+            }));
+          }
+        }
+        throw new Error(`Unexpected RPC: ${rpc.method} ${name}`);
+      }) as typeof fetch;
+
+    const downloadStub = async (_cfg: unknown, url: string) => {
+      const bytes = url.includes("rigged") ? new Uint8Array(baseRigged52) : new Uint8Array(driveDonorBytes);
+      return { bytes, mediaType: "model/gltf-binary" as const, contentHash: sha256Hex(bytes) };
+    };
+
+    // 1. Default behavior: lockHorizontalRootMotion defaults to true -> 2.94m drift clamped!
+    const defaultRes = await rigVoxaModel3dTask(
+      { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_rl_key", fetchImpl: makeFetch() },
+      "gen_rl_1",
+      downloadStub,
+      {
+        animationPrompts: [{ clipName: "drive", prompt: "seated kart driver steering wheel" }],
+        sleepImpl: async () => {},
+      },
+    );
+    expect(defaultRes.rigged).toBe(true);
+    expect(defaultRes.artifact).toBeDefined();
+
+    const defaultDoc = await readOptimizationDocument(io, defaultRes.artifact!.bytes);
+    const defaultRootAcc = defaultDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!
+      .getSampler()!
+      .getOutput()!;
+    const defaultArr = defaultRootAcc.getArray()!;
+    for (let i = 0; i < defaultArr.length; i += 3) {
+      expect(Math.abs(Number(defaultArr[i]!) - restX)).toBeLessThan(1e-4);
+      expect(Math.abs(Number(defaultArr[i + 2]!) - restZ)).toBeLessThan(1e-4);
+    }
+    expect(defaultRootAcc.getMin([])[1]!).toBeCloseTo(0.84, 4);
+    expect(defaultRootAcc.getMax([])[1]!).toBeCloseTo(0.96, 4);
+
+    // Intake also admits the merged 52-bone Voxa GLB with coverage=1!
+    const intake = await assessGlbRuntimeIntakeAsync(Buffer.from(defaultRes.artifact!.bytes), {
+      profile: "animated-humanoid",
+      role: "humanoid_actor",
+      budgetTier: "hero",
+    });
+    expect(intake.status).toBe("eligible-for-scene-review");
+    expect(intake.actual.hasUsableHumanoidRig).toBe(true);
+    expect(intake.actual.mappedHumanoidCoverage).toBe(1);
+
+    // 2. Explicit opt-out: lockHorizontalRootMotion: false preserves the original 2.94m horizontal drift.
+    const unlockedRes = await rigVoxaModel3dTask(
+      { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_rl_key", fetchImpl: makeFetch() },
+      "gen_rl_1",
+      downloadStub,
+      {
+        animationPrompts: [{ clipName: "drive", prompt: "seated kart driver steering wheel" }],
+        lockHorizontalRootMotion: false,
+        sleepImpl: async () => {},
+      },
+    );
+    expect(unlockedRes.rigged).toBe(true);
+    const unlockedDoc = await readOptimizationDocument(io, unlockedRes.artifact!.bytes);
+    const unlockedRootAcc = unlockedDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!
+      .getSampler()!
+      .getOutput()!;
+    expect(unlockedRootAcc.getMax([])[2]!).toBeCloseTo(restZ + 2.94, 3);
   });
 });

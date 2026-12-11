@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { resolveIndexedHumanoid52BonesInObject3D } from "./voxa-humanoid-three.js";
 
 /**
  * Canonical 36-bone humanoid skeleton contract shared by PressMake's auto-rigging pipeline,
@@ -542,6 +543,18 @@ export function createHumanoidPoseController(
       restPositions.set(canonical, node.position.clone());
     }
   });
+
+  const voxa52 = resolveIndexedHumanoid52BonesInObject3D(actorObject);
+  if (voxa52) {
+    for (const [canonicalName, bone] of voxa52.boneByPressMakeName.entries()) {
+      const canonical = canonicalName as HumanoidBoneName;
+      if (!bones.has(canonical)) {
+        bones.set(canonical, bone);
+        restRotations.set(canonical, bone.rotation.clone());
+        restPositions.set(canonical, bone.position.clone());
+      }
+    }
+  }
 
   const backpackMount = new THREE.Group();
   backpackMount.name = "backpack_socket";

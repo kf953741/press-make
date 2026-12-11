@@ -30,6 +30,13 @@ export interface MergeGlbAnimationsOptions {
   readonly baseRiggedBytes: Uint8Array;
   readonly donors: readonly GlbAnimationClipDonor[];
   readonly replaceExistingAnimations?: boolean | undefined;
+  /**
+   * When true, locks horizontal X/Z translation on skeleton root / hips animation tracks
+   * to the base bind-pose horizontal origin `(baseRootRestX, baseRootRestZ)` after `donor -> base`
+   * Armature similarity conversion, while preserving vertical Y motion (bob/crouch/jump) and all limb rotations.
+   * Defaults to `false` for backward compatibility.
+   */
+  readonly lockHorizontalRootMotion?: boolean | undefined;
   readonly cloudRigMetadata?: CloudRigGlbMetadata | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -38,6 +45,20 @@ export interface MergeGlbAnimationsResult {
   readonly bytes: Uint8Array;
   readonly clipNames: readonly string[];
   readonly mergedCount: number;
+}
+
+const HIPS_BONE_KEYS = new Set([
+  "hips",
+  "hip",
+  "pelvis",
+  "mixamorighips",
+  "ccbasepelvis",
+  "bip01pelvis",
+  "jbipchips",
+]);
+
+function isHipsBoneName(name: string): boolean {
+  return HIPS_BONE_KEYS.has(cleanBoneKey(name));
 }
 
 function cleanBoneKey(name: string): string {
@@ -303,6 +324,7 @@ interface RootSimilarityContext {
   readonly relTrans: Vec3;
   readonly matchedRootBase: GltfNode | undefined;
   readonly baseSkeletonRoots: ReadonlySet<GltfNode>;
+  readonly baseParentMap: ReadonlyMap<GltfNode, GltfNode | null>;
 }
 
 function assertBindPoseSpatialCompatibility(
@@ -582,6 +604,7 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       relTrans,
       matchedRootBase,
       baseSkeletonRoots,
+      baseParentMap,
     };
 
     // Verify direct-parent hierarchy, ancestor consistency, and bind-pose local TRS / IBM spatial compatibility.
@@ -832,9 +855,14 @@ export async function mergeGlbAnimations(
 
         const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`, true);
         const isRootTarget = baseTarget === rootCtx.matchedRootBase || rootCtx.baseSkeletonRoots.has(baseTarget);
+        const shouldLockHorizontalRoot =
+          options.lockHorizontalRootMotion === true &&
+          targetPath === "translation" &&
+          (isRootTarget || isHipsBoneName(baseTarget.getName()));
         const needsOutputTransform =
-          rootCtx.hasRootMismatch &&
-          (targetPath === "translation" || (isRootTarget && targetPath === "rotation"));
+          shouldLockHorizontalRoot ||
+          (rootCtx.hasRootMismatch &&
+            (targetPath === "translation" || (isRootTarget && targetPath === "rotation")));
         let outputCopy: Accessor;
         if (needsOutputTransform) {
           const srcArr = srcOutput.getArray();
@@ -847,20 +875,65 @@ export async function mergeGlbAnimations(
           const transformed = new Float32Array(srcArr.length);
           const isCubic = interpolation === "CUBICSPLINE";
           if (targetPath === "translation") {
-            for (let i = 0, idx = 0; i < srcArr.length; i += 3, idx++) {
-              const sx = Number(srcArr[i]!) * rootCtx.relScale;
-              const sy = Number(srcArr[i + 1]!) * rootCtx.relScale;
-              const sz = Number(srcArr[i + 2]!) * rootCtx.relScale;
-              if (isRootTarget) {
-                const rv = rotateVecByQuat([sx, sy, sz], rootCtx.relRot);
-                const applyTrans = !isCubic || idx % 3 === 1;
-                transformed[i] = rv[0] + (applyTrans ? rootCtx.relTrans[0] : 0);
-                transformed[i + 1] = rv[1] + (applyTrans ? rootCtx.relTrans[1] : 0);
-                transformed[i + 2] = rv[2] + (applyTrans ? rootCtx.relTrans[2] : 0);
+            if (rootCtx.hasRootMismatch) {
+              for (let i = 0, idx = 0; i < srcArr.length; i += 3, idx++) {
+                const sx = Number(srcArr[i]!) * rootCtx.relScale;
+                const sy = Number(srcArr[i + 1]!) * rootCtx.relScale;
+                const sz = Number(srcArr[i + 2]!) * rootCtx.relScale;
+                if (isRootTarget) {
+                  const rv = rotateVecByQuat([sx, sy, sz], rootCtx.relRot);
+                  const applyTrans = !isCubic || idx % 3 === 1;
+                  transformed[i] = rv[0] + (applyTrans ? rootCtx.relTrans[0] : 0);
+                  transformed[i + 1] = rv[1] + (applyTrans ? rootCtx.relTrans[1] : 0);
+                  transformed[i + 2] = rv[2] + (applyTrans ? rootCtx.relTrans[2] : 0);
+                } else {
+                  transformed[i] = sx;
+                  transformed[i + 1] = sy;
+                  transformed[i + 2] = sz;
+                }
+              }
+            } else {
+              for (let i = 0; i < srcArr.length; i++) {
+                transformed[i] = Number(srcArr[i]!);
+              }
+            }
+
+            if (shouldLockHorizontalRoot) {
+              const baseRestT = baseTarget.getTranslation();
+              const baseAnc = getAncestorSimilarityTransform(
+                baseTarget,
+                rootCtx.baseParentMap as Map<GltfNode, GltfNode | null>,
+              );
+              const isWorldYUp = quatAngleDiff(baseAnc.rotation, [0, 0, 0, 1]) <= 1e-4;
+              if (isWorldYUp) {
+                for (let i = 0, idx = 0; i < transformed.length; i += 3, idx++) {
+                  const isValue = !isCubic || idx % 3 === 1;
+                  transformed[i] = isValue ? baseRestT[0]! : 0;
+                  // Preserve transformed[i + 1] (vertical Y bob / crouch / jump).
+                  transformed[i + 2] = isValue ? baseRestT[2]! : 0;
+                }
               } else {
-                transformed[i] = sx;
-                transformed[i + 1] = sy;
-                transformed[i + 2] = sz;
+                const localUp = rotateVecByQuat([0, 1, 0], quatConjugate(baseAnc.rotation));
+                for (let i = 0, idx = 0; i < transformed.length; i += 3, idx++) {
+                  const isValue = !isCubic || idx % 3 === 1;
+                  if (isValue) {
+                    const dx = transformed[i]! - baseRestT[0]!;
+                    const dy = transformed[i + 1]! - baseRestT[1]!;
+                    const dz = transformed[i + 2]! - baseRestT[2]!;
+                    const upProj = dx * localUp[0] + dy * localUp[1] + dz * localUp[2];
+                    transformed[i] = baseRestT[0]! + localUp[0] * upProj;
+                    transformed[i + 1] = baseRestT[1]! + localUp[1] * upProj;
+                    transformed[i + 2] = baseRestT[2]! + localUp[2] * upProj;
+                  } else {
+                    const upProj =
+                      transformed[i]! * localUp[0] +
+                      transformed[i + 1]! * localUp[1] +
+                      transformed[i + 2]! * localUp[2];
+                    transformed[i] = localUp[0] * upProj;
+                    transformed[i + 1] = localUp[1] * upProj;
+                    transformed[i + 2] = localUp[2] * upProj;
+                  }
+                }
               }
             }
           } else if (targetPath === "rotation" && isRootTarget) {

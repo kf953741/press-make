@@ -10,6 +10,7 @@ import {
   type CharacterAnimationMarkerEvent,
 } from "./character-controller.js";
 import { createStylizedArticulatedRig } from "./rig-ik.js";
+import { VOXA_HUMANOID_52_EXPECTED_PARENT } from "./voxa-humanoid-skeleton.js";
 
 function makeTrack(boneName: string, times: number[], xs: number[], ys?: number[]): THREE.VectorKeyframeTrack {
   const values: number[] = [];
@@ -549,5 +550,90 @@ describe("createCharacterAnimationController", () => {
     fighter.dispose();
     weapon.geometry.dispose();
     weapon.material.dispose();
+  });
+
+  it("maps Voxa 52-bone (`bone_0..bone_51`) skeletons into procedural-rig fallback and strips horizontal locomotion root motion on `bone_0`", () => {
+    const worldPos: Array<[number, number, number]> = new Array(52);
+    worldPos[0] = [0, 0.92, 0];
+    worldPos[1] = [0, 1.05, 0];
+    worldPos[2] = [0, 1.20, 0];
+    worldPos[3] = [0, 1.36, 0];
+    worldPos[4] = [0, 1.50, 0];
+    worldPos[5] = [0, 1.64, 0.01];
+    const fillArm = (base: number, sx: number) => {
+      worldPos[base] = [sx * 0.09, 1.42, 0];
+      worldPos[base + 1] = [sx * 0.20, 1.40, 0];
+      worldPos[base + 2] = [sx * 0.44, 1.38, 0];
+      worldPos[base + 3] = [sx * 0.68, 1.36, 0.01];
+      for (let f = 0; f < 5; f++) {
+        const b = base + 4 + f * 3;
+        worldPos[b] = [sx * 0.72, 1.36, 0.02 - f * 0.01];
+        worldPos[b + 1] = [sx * 0.75, 1.355, 0.02 - f * 0.01];
+        worldPos[b + 2] = [sx * 0.78, 1.35, 0.02 - f * 0.01];
+      }
+    };
+    fillArm(6, 1);
+    fillArm(25, -1);
+    const fillLeg = (base: number, sx: number) => {
+      worldPos[base] = [sx * 0.11, 0.88, 0];
+      worldPos[base + 1] = [sx * 0.11, 0.48, 0];
+      worldPos[base + 2] = [sx * 0.11, 0.08, -0.02];
+      worldPos[base + 3] = [sx * 0.11, 0.02, 0.12];
+    };
+    fillLeg(44, 1);
+    fillLeg(48, -1);
+
+    const root = new THREE.Group();
+    root.name = "Voxa52Character";
+    const bones = Array.from({ length: 52 }, (_, i) => {
+      const b = new THREE.Bone();
+      b.name = `bone_${i}`;
+      return b;
+    });
+    for (let i = 0; i < 52; i++) {
+      const p = VOXA_HUMANOID_52_EXPECTED_PARENT[i]!;
+      const [wx, wy, wz] = worldPos[i]!;
+      const [px, py, pz] = p >= 0 ? worldPos[p]! : [0, 0, 0];
+      bones[i]!.position.set(wx - px, wy - py, wz - pz);
+      if (p >= 0) bones[p]!.add(bones[i]!);
+      else root.add(bones[i]!);
+    }
+
+    const driftingRun = new THREE.AnimationClip("Run", 1.0, [
+      new THREE.VectorKeyframeTrack("bone_0.position", [0, 0.5, 1.0], [0, 0.92, 0, 0.4, 0.99, 1.5, 0.8, 0.92, 3.0]),
+    ]);
+
+    const fighter = createCharacterAnimationController({
+      visualRoot: root,
+      clips: [driftingRun],
+      strictClipBinding: true,
+    });
+    const diag = fighter.stepFixed({ tick: 1, dt: 1 / 60 });
+    expect(diag.hasRiggedBones).toBe(true);
+    expect(diag.mappedBoneCount).toBe(22);
+    expect(diag.slotSources.idle).toBe("procedural-rig");
+    expect(diag.slotSources.run).toBe("clip");
+    expect(diag.socketSources.rightHand).toBe("bone");
+    expect(diag.socketSources.leftHand).toBe("bone");
+    expect(diag.socketSources.head).toBe("bone");
+    expect(diag.socketSources.chest).toBe("bone");
+    expect(diag.socketSources.leftFoot).toBe("bone");
+    expect(diag.socketSources.rightFoot).toBe("bone");
+
+    // Procedural-rig attack rotates real Voxa right upperarm (`bone_26`)
+    expect(fighter.playAction({ kind: "light" })).toBe(true);
+    const armRestX = bones[26]!.rotation.x;
+    for (let tick = 2; tick <= 8; tick++) fighter.stepFixed({ tick, dt: 1 / 60 });
+    expect(Math.abs(bones[26]!.rotation.x - armRestX)).toBeGreaterThan(0.1);
+
+    // Locomotion root-motion stripping locks horizontal X/Z on `bone_0` while preserving Y bob
+    fighter.reset();
+    fighter.setLocomotion({ speed: 5.0 });
+    for (let tick = 0; tick <= 30; tick++) fighter.stepFixed({ tick, dt: 1 / 60 });
+    expect(Math.abs(bones[0]!.position.x)).toBeLessThan(1e-4);
+    expect(Math.abs(bones[0]!.position.z)).toBeLessThan(1e-4);
+    expect(bones[0]!.position.y).toBeGreaterThan(0.95);
+
+    fighter.dispose();
   });
 });

@@ -14,6 +14,7 @@ import {
   runLocalHumanoidAutoRig,
 } from "./index.js";
 import { buildStaticHumanoidGlb } from "./humanoid-rig/test-fixtures.js";
+import { buildVoxa52BoneHumanoidGlb } from "./humanoid-glb.fixture.js";
 
 const tempDirs: string[] = [];
 
@@ -376,5 +377,168 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
         donors: [{ clipName: "idle", bytes: badDonorBytes }],
       }),
     ).rejects.toThrow(/bind-pose rotation\/axis mismatch/i);
+  });
+
+  it("clamps horizontal X/Z root-motion drift (2.94m) to base bind-pose horizontal origin when lockHorizontalRootMotion=true while preserving vertical Y bob, limb rotations, and accurate min/max", async () => {
+    const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+    const restX = 0.003;
+    const restZ = -0.005;
+    const baseFull = buildVoxa52BoneHumanoidGlb({
+      includeAnimations: false,
+      rootRestXZ: [restX, restZ],
+    });
+    const driftingFull = buildVoxa52BoneHumanoidGlb({
+      includeAnimations: true,
+      horizontalDriftMeters: 2.94,
+      horizontalDriftXMeters: 0.42,
+      rootRestXZ: [restX, restZ],
+    });
+    const driveDonor = await makeRiggedWithSingleClip(driftingFull, "drive");
+
+    // 1. Default (lockHorizontalRootMotion omitted / false) preserves original 2.94m drift for backward compatibility.
+    const unlocked = await mergeGlbAnimations({
+      baseRiggedBytes: baseFull,
+      donors: [{ clipName: "drive", bytes: driveDonor }],
+    });
+    const unlockedDoc = await io.readBinary(unlocked.bytes);
+    const unlockedRootAcc = unlockedDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!
+      .getSampler()!
+      .getOutput()!;
+    expect(unlockedRootAcc.getMax([])[2]!).toBeCloseTo(restZ + 2.94, 3);
+    expect(unlockedRootAcc.getMax([])[0]!).toBeCloseTo(restX + 0.42, 3);
+
+    // 2. lockHorizontalRootMotion: true clamps X/Z to (restX, restZ) across all frames (< 1e-4 error),
+    //    preserves vertical Y bob (0.92 -> 0.84 -> 0.96) and bone_7 limb rotation, and updates min/max accurately.
+    const locked = await mergeGlbAnimations({
+      baseRiggedBytes: baseFull,
+      donors: [{ clipName: "drive", bytes: driveDonor }],
+      lockHorizontalRootMotion: true,
+    });
+    const lockedDoc = await io.readBinary(locked.bytes);
+    const lockedAnim = lockedDoc.getRoot().listAnimations()[0]!;
+    const lockedRootAcc = lockedAnim
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!
+      .getSampler()!
+      .getOutput()!;
+    const lockedArr = lockedRootAcc.getArray()!;
+    for (let i = 0; i < lockedArr.length; i += 3) {
+      expect(Math.abs(Number(lockedArr[i]!) - restX)).toBeLessThan(1e-4);
+      expect(Math.abs(Number(lockedArr[i + 2]!) - restZ)).toBeLessThan(1e-4);
+    }
+    // Vertical Y bob strictly preserved: [0.92, 0.84, 0.96]
+    expect(Number(lockedArr[1]!)).toBeCloseTo(0.92, 4);
+    expect(Number(lockedArr[4]!)).toBeCloseTo(0.84, 4);
+    expect(Number(lockedArr[7]!)).toBeCloseTo(0.96, 4);
+
+    // Accessor min/max accurately reflects clamped horizontal bounds and true vertical Y bounds
+    const min = lockedRootAcc.getMin([]);
+    const max = lockedRootAcc.getMax([]);
+    expect(Math.abs(min[0]! - restX)).toBeLessThan(1e-4);
+    expect(Math.abs(max[0]! - restX)).toBeLessThan(1e-4);
+    expect(min[1]!).toBeCloseTo(0.84, 4);
+    expect(max[1]!).toBeCloseTo(0.96, 4);
+    expect(Math.abs(min[2]! - restZ)).toBeLessThan(1e-4);
+    expect(Math.abs(max[2]! - restZ)).toBeLessThan(1e-4);
+
+    // Limb rotation track (bone_7) remains completely untouched!
+    const unlockedArmRot = unlockedDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_7" && c.getTargetPath() === "rotation")!
+      .getSampler()!
+      .getOutput()!
+      .getArray()!;
+    const lockedArmRot = lockedAnim
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_7" && c.getTargetPath() === "rotation")!
+      .getSampler()!
+      .getOutput()!
+      .getArray()!;
+    expect(Array.from(lockedArmRot)).toEqual(Array.from(unlockedArmRot));
+
+    // 3. Also clamps AFTER Z-up 0.1x Armature similarity conversion AND zeros CUBICSPLINE horizontal tangents!
+    const baseDoc = new Document();
+    const baseBuf = baseDoc.createBuffer("b");
+    const basePelvis = baseDoc.createNode("bone_0").setTranslation([0.01, 0.05, -0.02]);
+    const baseSpine = baseDoc.createNode("bone_1").setTranslation([0, 0.01, 0]);
+    basePelvis.addChild(baseSpine);
+    const baseArmature = baseDoc.createNode("Armature").addChild(basePelvis);
+    const baseSkin = baseDoc.createSkin("Skin").addJoint(basePelvis).addJoint(baseSpine);
+    const posAcc = baseDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, 0, 0.05, 0, 0, 0, 0.1, 0])).setBuffer(baseBuf);
+    const jntAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    const wtsAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    baseArmature.addChild(
+      baseDoc.createNode("mesh").setMesh(
+        baseDoc.createMesh("m").addPrimitive(
+          baseDoc.createPrimitive().setAttribute("POSITION", posAcc).setAttribute("JOINTS_0", jntAcc).setAttribute("WEIGHTS_0", wtsAcc),
+        ),
+      ).setSkin(baseSkin),
+    );
+    baseDoc.createScene("S").addChild(baseArmature);
+    const zUpBaseBytes = await io.writeBinary(baseDoc);
+
+    const donorDoc = new Document();
+    const dBuf = donorDoc.createBuffer("b");
+    const s = Math.SQRT1_2;
+    const dPelvis = donorDoc.createNode("bone_0").setTranslation([0, 0, -0.7]).setRotation([-s, 0, 0, s]);
+    const dSpine = donorDoc.createNode("bone_1").setTranslation([0, 0.1, 0]);
+    dPelvis.addChild(dSpine);
+    const dArmature = donorDoc.createNode("Armature").setRotation([s, 0, 0, s]).setScale([0.1, 0.1, 0.1]).addChild(dPelvis);
+    donorDoc.createSkin("Skin").addJoint(dPelvis).addJoint(dSpine);
+    donorDoc.createScene("S").addChild(dArmature);
+    // In Z-up 0.1x donor space, +29.4 on donor Y becomes +2.94m on base Z after +90deg X & 0.1x scale!
+    const tAcc = donorDoc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 2])).setBuffer(dBuf);
+    const cubicVals = new Float32Array([
+      // frame 0: inTangent, value, outTangent
+      1.5, 5.0, -0.2,   0, 0, -0.70,   1.5, 5.0, -0.2,
+      // frame 1: inTangent, value, outTangent
+      1.5, 5.0, -0.2,   4.0, 29.4, -0.82,   1.5, 5.0, -0.2,
+    ]);
+    const pTrans = donorDoc.createAccessor().setType("VEC3").setArray(cubicVals).setBuffer(dBuf);
+    const pRot = donorDoc.createAccessor().setType("VEC4").setArray(new Float32Array([-s, 0, 0, s, -s, 0, 0, s])).setBuffer(dBuf);
+    const sTrans = donorDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0.1, 0, 0, 0.1, 0])).setBuffer(dBuf);
+    const anim = donorDoc.createAnimation("drive_zup");
+    const addCh = (node: ReturnType<Document["createNode"]>, pathName: "translation" | "rotation", out: ReturnType<Document["createAccessor"]>, interp: "LINEAR" | "CUBICSPLINE" = "LINEAR") => {
+      const samp = donorDoc.createAnimationSampler().setInput(tAcc).setOutput(out).setInterpolation(interp);
+      anim.addSampler(samp).addChannel(donorDoc.createAnimationChannel().setTargetNode(node).setTargetPath(pathName).setSampler(samp));
+    };
+    addCh(dPelvis, "translation", pTrans, "CUBICSPLINE");
+    addCh(dPelvis, "rotation", pRot);
+    addCh(dSpine, "translation", sTrans);
+    const zUpDonorBytes = await io.writeBinary(donorDoc);
+
+    const zUpLocked = await mergeGlbAnimations({
+      baseRiggedBytes: zUpBaseBytes,
+      donors: [{ clipName: "drive_zup", bytes: zUpDonorBytes }],
+      lockHorizontalRootMotion: true,
+    });
+    const zUpOutDoc = await io.readBinary(zUpLocked.bytes);
+    const zUpOutAcc = zUpOutDoc
+      .getRoot()
+      .listAnimations()[0]!
+      .listChannels()
+      .find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!
+      .getSampler()!
+      .getOutput()!;
+    const zUpArr = zUpOutAcc.getArray()!;
+    // Frame 0 value (index 1 -> offsets 3,4,5): X=0.01, Y=0.070, Z=-0.02
+    expect(Number(zUpArr[3]!)).toBeCloseTo(0.01, 4);
+    expect(Number(zUpArr[4]!)).toBeCloseTo(0.07, 4);
+    expect(Number(zUpArr[5]!)).toBeCloseTo(-0.02, 4);
+    // Frame 1 value (index 4 -> offsets 12,13,14): X=0.01, Y=0.082, Z=-0.02 (2.94m Z drift completely eliminated!)
+    expect(Number(zUpArr[12]!)).toBeCloseTo(0.01, 4);
+    expect(Number(zUpArr[13]!)).toBeCloseTo(0.082, 4);
+    expect(Number(zUpArr[14]!)).toBeCloseTo(-0.02, 4);
+    // CUBICSPLINE horizontal tangents (offsets 0,2,6,8,9,11,15,17) zeroed; vertical tangents (1,7,10,16) preserved (+0.02)!
+    for (const hIdx of [0, 2, 6, 8, 9, 11, 15, 17]) {
+      expect(Math.abs(Number(zUpArr[hIdx]!))).toBeLessThan(1e-5);
+    }
+    expect(Number(zUpArr[1]!)).toBeCloseTo(0.02, 4);
   });
 });

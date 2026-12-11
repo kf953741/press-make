@@ -1,6 +1,6 @@
 import { buildFourWheelGlb, buildRealisticF1ArticulatedGlb } from "./vehicle-glb.fixture.js";
 import { NodeIO } from "@gltf-transform/core";
-import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+import { buildAnimatedSkinnedHumanoidGlb, buildSkinnedHumanoidGlb, buildVoxa52BoneHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake, resolveActorPipelineBudget } from "./glb-runtime-intake.js";
 import { buildMinimalValidGlb, readGlbDocument } from "./glb.js";
@@ -245,4 +245,38 @@ it("resolves unified 50K standard / 100K hero / 2K texture budgets without overr
   });
   expect(intake1kCap.status).toBe("source-only");
   expect(intake1kCap.issues).toContain("texture-dimension-budget");
+});
+
+it("admits valid Voxa3D 52-bone (`bone_0..bone_51`) animated humanoids with coverage=1 and rejects broken 52-bone topology", () => {
+  const voxaValid = buildVoxa52BoneHumanoidGlb({ includeAnimations: true });
+  const admitted = assessGlbRuntimeIntake(voxaValid, {
+    profile: "animated-humanoid",
+    role: "humanoid_actor",
+    budgetTier: "hero",
+  });
+  expect(admitted).toMatchObject({
+    status: "eligible-for-scene-review",
+    issues: [],
+    actual: {
+      hasUsableHumanoidRig: true,
+      mappedHumanoidCoverage: 1,
+      jointCount: 52,
+      animationClips: 2,
+      animationReadiness: "clips",
+    },
+  });
+
+  const voxaCorrupt = buildVoxa52BoneHumanoidGlb({ corruptParentEdge: true });
+  const rejected = assessGlbRuntimeIntake(voxaCorrupt, {
+    profile: "animated-humanoid",
+    role: "humanoid_actor",
+  });
+  expect(rejected).toMatchObject({
+    status: "source-only",
+    issues: ["missing-humanoid-rig"],
+    actual: {
+      hasUsableHumanoidRig: false,
+      mappedHumanoidCoverage: 0,
+    },
+  });
 });

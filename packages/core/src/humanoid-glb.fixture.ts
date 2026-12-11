@@ -1,7 +1,10 @@
-// Deterministic 36-bone skinned humanoid test meshes (height 1.75m, >100 tris).
-// Includes both the lightweight legacy fixture (`buildSkinnedHumanoidGlb`) and a genuine
-// multi-joint weighted, multi-clip TRS animated + morph-target fixture (`buildAnimatedSkinnedHumanoidGlb`).
+// Deterministic 36-bone & Voxa3D 52-bone skinned humanoid test meshes (height 1.75m, >100 tris).
+// Includes both the lightweight legacy fixture (`buildSkinnedHumanoidGlb`), a genuine
+// multi-joint weighted, multi-clip TRS animated + morph-target fixture (`buildAnimatedSkinnedHumanoidGlb`),
+// and a strict Voxa3D 52-bone (`bone_0..bone_51`) humanoid fixture (`buildVoxa52BoneHumanoidGlb`).
 // Does not depend on any shipped game, art kit, or external provider.
+
+import { VOXA_HUMANOID_52_EXPECTED_PARENT } from "./voxa-humanoid-skeleton.js";
 
 const HUMANOID_36_JOINTS = [
   "root", "hips", "spine", "spine1", "spine2", "neck", "head",
@@ -568,6 +571,322 @@ export function buildAnimatedSkinnedHumanoidGlb(opts: AnimatedSkinnedHumanoidOpt
       inverseBindMatrices: ibmAcc,
     }],
     animations,
+    buffers: [{ byteLength: bin.length }],
+    bufferViews,
+    accessors,
+  };
+
+  const jsonRaw = Buffer.from(JSON.stringify(doc), "utf8");
+  const json = Buffer.concat([jsonRaw, Buffer.alloc((4 - (jsonRaw.length % 4)) % 4, 0x20)]);
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(28 + json.length + bin.length, 8);
+  header.writeUInt32LE(json.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(bin.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, json, binHeader, bin]);
+}
+
+export interface Voxa52BoneFixtureOptions {
+  /** Swap Side A (-X) and Side B (+X) bind coordinates while keeping +Z facing. */
+  mirrorSides?: boolean;
+  /** Rotate whole Armature 180deg around Y so character faces -Z. */
+  rotateArmature180Y?: boolean;
+  /** Reparent `bone_6` under `bone_0` instead of `bone_3` to test fail-closed topology validation. */
+  corruptParentEdge?: boolean;
+  /** Include playable animations (`idle` and `drive`). Default true. */
+  includeAnimations?: boolean;
+  /** Horizontal Z drift in meters over the `drive` clip (e.g. 2.94). Default 0. */
+  horizontalDriftMeters?: number;
+  /** Horizontal X drift in meters over the `drive` clip. Default 0. */
+  horizontalDriftXMeters?: number;
+  /** Include coincident UV + TANGENT seam vertices to exercise Draco equivalence correspondence. */
+  includeUvTangentSeams?: boolean;
+  /** Rest horizontal XZ offset on `bone_0` (default `[0.002, -0.004]`). */
+  rootRestXZ?: readonly [number, number];
+}
+
+/**
+ * Builds a deterministic Voxa3D-style 52-bone (`bone_0..bone_51`) skinned humanoid GLB
+ * with exact Voxa3D parent-child hierarchy, realistic T-pose coordinates (+Y up, +Z forward),
+ * normalized multi-joint skinning weights, optional UV/tangent seam vertices, and optional clips.
+ */
+export function buildVoxa52BoneHumanoidGlb(opts: Voxa52BoneFixtureOptions = {}): Buffer {
+  const sideSign = opts.mirrorSides ? -1 : 1;
+  const [restX, restZ] = opts.rootRestXZ ?? [0.002, -0.004];
+  const worldPos: Array<[number, number, number]> = new Array(52);
+
+  // Spine / Head: 0..5
+  worldPos[0] = [restX, 0.92, restZ];
+  worldPos[1] = [restX, 1.05, restZ];
+  worldPos[2] = [restX, 1.20, restZ];
+  worldPos[3] = [restX, 1.36, restZ];
+  worldPos[4] = [restX, 1.50, restZ];
+  worldPos[5] = [restX, 1.64, restZ + 0.01];
+
+  const fillArm = (base: number, sx: number) => {
+    worldPos[base] = [restX + sx * 0.09, 1.42, restZ]; // shoulder
+    worldPos[base + 1] = [restX + sx * 0.19, 1.40, restZ]; // upperarm
+    worldPos[base + 2] = [restX + sx * 0.44, 1.38, restZ]; // lowerarm
+    worldPos[base + 3] = [restX + sx * 0.68, 1.36, restZ + 0.01]; // hand
+    for (let f = 0; f < 5; f++) {
+      const fBase = base + 4 + f * 3;
+      const fz = restZ + 0.03 - f * 0.014;
+      worldPos[fBase] = [restX + sx * 0.72, 1.36, fz];
+      worldPos[fBase + 1] = [restX + sx * 0.75, 1.355, fz];
+      worldPos[fBase + 2] = [restX + sx * 0.78, 1.35, fz];
+    }
+  };
+  fillArm(6, sideSign);
+  fillArm(25, -sideSign);
+
+  const fillLeg = (base: number, sx: number) => {
+    worldPos[base] = [restX + sx * 0.11, 0.88, restZ]; // upleg
+    worldPos[base + 1] = [restX + sx * 0.11, 0.48, restZ]; // leg
+    worldPos[base + 2] = [restX + sx * 0.11, 0.08, restZ - 0.02]; // foot
+    worldPos[base + 3] = [restX + sx * 0.11, 0.02, restZ + 0.12]; // toe (+Z forward!)
+  };
+  fillLeg(44, sideSign);
+  fillLeg(48, -sideSign);
+
+  const parents = [...VOXA_HUMANOID_52_EXPECTED_PARENT];
+  if (opts.corruptParentEdge) {
+    parents[6] = 0;
+  }
+
+  // Build skinned cylinder mesh (1.75m tall) with optional coincident UV/tangent seam vertices
+  const radial = 14;
+  const rings = 10;
+  const height = 1.75;
+  const radius = 0.20;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const tangents: number[] = [];
+  const joints0: number[] = [];
+  const weights0: number[] = [];
+  const indices: number[] = [];
+
+  const cols = opts.includeUvTangentSeams ? radial + 1 : radial;
+  for (let r = 0; r <= rings; r++) {
+    const t = r / rings;
+    const y = t * height;
+    for (let s = 0; s < cols; s++) {
+      const a = (2 * Math.PI * (s % radial)) / radial;
+      const nx = Math.cos(a);
+      const nz = Math.sin(a);
+      positions.push(restX + nx * radius, y, restZ + nz * radius);
+      normals.push(nx, 0, nz);
+      // At s === radial (coincident seam vertex), slightly different UV & tangent just like real Voxa3D meshes!
+      const u = opts.includeUvTangentSeams && s === radial ? 0.00025 : s / radial;
+      uvs.push(u, t);
+      const tx = -nz + (opts.includeUvTangentSeams && s === radial ? 0.0004 : 0);
+      const tz = nx;
+      const tLen = Math.hypot(tx, tz) || 1;
+      tangents.push(tx / tLen, 0, tz / tLen, 1);
+
+      const isSideA = nx * sideSign >= 0;
+      let j0: number, j1: number;
+      if (y < 0.45) {
+        j0 = isSideA ? 46 : 50;
+        j1 = isSideA ? 45 : 49;
+      } else if (y < 0.90) {
+        j0 = isSideA ? 44 : 48;
+        j1 = 0;
+      } else if (y < 1.35) {
+        j0 = 2;
+        j1 = 3;
+      } else if (y < 1.52) {
+        j0 = 3;
+        j1 = isSideA ? 7 : 26;
+      } else {
+        j0 = 4;
+        j1 = 5;
+      }
+      joints0.push(j0, j1, 0, 0);
+      weights0.push(0.65, 0.35, 0, 0);
+    }
+  }
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < radial; s++) {
+      const next = opts.includeUvTangentSeams ? s + 1 : (s + 1) % radial;
+      const a = r * cols + s;
+      const b = r * cols + next;
+      const c = (r + 1) * cols + s;
+      const d = (r + 1) * cols + next;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  const ibm: number[] = [];
+  for (let i = 0; i < 52; i++) {
+    const [bx, by, bz] = worldPos[i]!;
+    ibm.push(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -bx, -by, -bz, 1);
+  }
+
+  const chunks: Buffer[] = [];
+  let binOffset = 0;
+  const bufferViews: Array<{ buffer: number; byteOffset: number; byteLength: number; target?: number }> = [];
+  const accessors: Array<Record<string, unknown>> = [];
+
+  const pushView = (raw: Buffer, target?: number) => {
+    const pad = (4 - (binOffset % 4)) % 4;
+    if (pad) { chunks.push(Buffer.alloc(pad)); binOffset += pad; }
+    const bv = bufferViews.push({ buffer: 0, byteOffset: binOffset, byteLength: raw.length, ...(target ? { target } : {}) }) - 1;
+    chunks.push(raw);
+    binOffset += raw.length;
+    return bv;
+  };
+  const pushFloatAcc = (values: number[], type: "SCALAR" | "VEC2" | "VEC3" | "VEC4" | "MAT4", target?: number, withBounds = false) => {
+    const comp = type === "SCALAR" ? 1 : type === "VEC2" ? 2 : type === "VEC3" ? 3 : type === "VEC4" ? 4 : 16;
+    const count = values.length / comp;
+    const acc: Record<string, unknown> = {
+      bufferView: pushView(Buffer.from(new Float32Array(values).buffer), target),
+      componentType: 5126,
+      count,
+      type,
+    };
+    if (withBounds) {
+      const min = new Array<number>(comp).fill(Infinity);
+      const max = new Array<number>(comp).fill(-Infinity);
+      for (let i = 0; i < count; i++) {
+        for (let k = 0; k < comp; k++) {
+          const v = values[i * comp + k]!;
+          if (v < min[k]!) min[k] = v;
+          if (v > max[k]!) max[k] = v;
+        }
+      }
+      acc.min = min;
+      acc.max = max;
+    }
+    return accessors.push(acc) - 1;
+  };
+
+  const posAcc = pushFloatAcc(positions, "VEC3", 34962, true);
+  const nrmAcc = pushFloatAcc(normals, "VEC3", 34962);
+  const uvAcc = opts.includeUvTangentSeams ? pushFloatAcc(uvs, "VEC2", 34962) : undefined;
+  const tanAcc = opts.includeUvTangentSeams ? pushFloatAcc(tangents, "VEC4", 34962) : undefined;
+  const idxAcc = accessors.push({
+    bufferView: pushView(Buffer.from(new Uint16Array(indices).buffer), 34963),
+    componentType: 5123,
+    count: indices.length,
+    type: "SCALAR",
+  }) - 1;
+  const jntAcc = accessors.push({
+    bufferView: pushView(Buffer.from(new Uint16Array(joints0).buffer), 34962),
+    componentType: 5123,
+    count: positions.length / 3,
+    type: "VEC4",
+  }) - 1;
+  const wgtAcc = pushFloatAcc(weights0, "VEC4", 34962);
+  const ibmAcc = pushFloatAcc(ibm, "MAT4");
+
+  // Node layout: 0 = Armature, 1 = mesh.001, 2..53 = bone_0..bone_51
+  const jointNodeIndices = Array.from({ length: 52 }, (_, i) => i + 2);
+  const childrenByBone = Array.from({ length: 52 }, () => [] as number[]);
+  for (let b = 0; b < 52; b++) {
+    const p = parents[b]!;
+    if (p >= 0) childrenByBone[p]!.push(jointNodeIndices[b]!);
+  }
+
+  const armatureNode: Record<string, unknown> = {
+    name: "Armature",
+    children: [1, jointNodeIndices[0]!],
+    ...(opts.rotateArmature180Y ? { rotation: [0, 1, 0, 0] } : {}),
+  };
+  const nodes: Array<Record<string, unknown>> = [
+    armatureNode,
+    { name: "mesh.001", mesh: 0, skin: 0 },
+  ];
+  for (let b = 0; b < 52; b++) {
+    const p = parents[b]!;
+    const pos = worldPos[b]!;
+    const parentPos = p >= 0 ? worldPos[p]! : [0, 0, 0];
+    const tx = pos[0] - parentPos[0]!;
+    const ty = pos[1] - parentPos[1]!;
+    const tz = pos[2] - parentPos[2]!;
+    const node: Record<string, unknown> = { name: `bone_${b}` };
+    if (tx !== 0 || ty !== 0 || tz !== 0) node.translation = [tx, ty, tz];
+    if (childrenByBone[b]!.length > 0) node.children = childrenByBone[b]!;
+    nodes.push(node);
+  }
+
+  const animations: Array<Record<string, unknown>> = [];
+  if (opts.includeAnimations !== false) {
+    const driftZ = opts.horizontalDriftMeters ?? 0;
+    const driftX = opts.horizontalDriftXMeters ?? 0;
+    const times = pushFloatAcc([0, 1.0, 2.0], "SCALAR", undefined, true);
+    const driveRootTrans = pushFloatAcc([
+      restX, 0.92, restZ,
+      restX + driftX * 0.5, 0.84, restZ + driftZ * 0.5,
+      restX + driftX, 0.96, restZ + driftZ,
+    ], "VEC3", undefined, true);
+    const driveArmRot = pushFloatAcc([
+      ...axisAngleQuat(1, 0, 0, 0),
+      ...axisAngleQuat(1, 0, 0, -0.65),
+      ...axisAngleQuat(1, 0, 0, -0.25),
+    ], "VEC4");
+    const idleRootTrans = pushFloatAcc([
+      restX, 0.92, restZ,
+      restX, 0.94, restZ,
+      restX, 0.92, restZ,
+    ], "VEC3", undefined, true);
+    const idleHeadRot = pushFloatAcc([
+      ...axisAngleQuat(0, 1, 0, -0.08),
+      ...axisAngleQuat(0, 1, 0, 0.08),
+      ...axisAngleQuat(0, 1, 0, -0.08),
+    ], "VEC4");
+
+    animations.push(
+      {
+        name: "drive",
+        samplers: [
+          { input: times, output: driveRootTrans, interpolation: "LINEAR" },
+          { input: times, output: driveArmRot, interpolation: "LINEAR" },
+        ],
+        channels: [
+          { sampler: 0, target: { node: jointNodeIndices[0]!, path: "translation" } },
+          { sampler: 1, target: { node: jointNodeIndices[7]!, path: "rotation" } },
+        ],
+      },
+      {
+        name: "idle",
+        samplers: [
+          { input: times, output: idleRootTrans, interpolation: "LINEAR" },
+          { input: times, output: idleHeadRot, interpolation: "LINEAR" },
+        ],
+        channels: [
+          { sampler: 0, target: { node: jointNodeIndices[0]!, path: "translation" } },
+          { sampler: 1, target: { node: jointNodeIndices[5]!, path: "rotation" } },
+        ],
+      },
+    );
+  }
+
+  const binPad = (4 - (binOffset % 4)) % 4;
+  if (binPad) { chunks.push(Buffer.alloc(binPad)); binOffset += binPad; }
+  const bin = Buffer.concat(chunks);
+
+  const attributes: Record<string, number> = {
+    POSITION: posAcc,
+    NORMAL: nrmAcc,
+    ...(uvAcc !== undefined ? { TEXCOORD_0: uvAcc } : {}),
+    ...(tanAcc !== undefined ? { TANGENT: tanAcc } : {}),
+    JOINTS_0: jntAcc,
+    WEIGHTS_0: wgtAcc,
+  };
+
+  const doc = {
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ name: "Scene", nodes: [0] }],
+    nodes,
+    meshes: [{ name: "VoxaDriverMesh", primitives: [{ attributes, indices: idxAcc }] }],
+    skins: [{ name: "VoxaSkin52", joints: jointNodeIndices, inverseBindMatrices: ibmAcc }],
+    ...(animations.length > 0 ? { animations } : {}),
     buffers: [{ byteLength: bin.length }],
     bufferViews,
     accessors,

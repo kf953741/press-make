@@ -106,6 +106,11 @@ export interface RigModel3dOptions {
   animationPrompts?: readonly Model3dAnimationPromptItem[];
   /** Request in-place locomotion animations when supported (default true on multi-clip batches). */
   animationInPlace?: boolean;
+  /**
+   * Lock horizontal X/Z root-motion travel to the base bind-pose horizontal origin during
+   * multi-clip GLB animation merge while keeping vertical Y motion (default true for Voxa3D).
+   */
+  lockHorizontalRootMotion?: boolean;
   /** Optional external HTTPS GLB URL for Meshy v2 rigging without an input_task_id. */
   inputGlbUrl?: string;
   /** Select Meshy v2 multi-clip rigging/animation endpoints (auto-enabled when multi-clip actions or inputGlbUrl are set). */

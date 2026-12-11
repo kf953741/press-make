@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -9,6 +10,7 @@ import {
 } from "./socket-resolver.js";
 import { createStylizedArticulatedRig } from "./rig-ik.js";
 import { createVfxLabManager } from "./vfx-lab/index.js";
+import { VOXA_HUMANOID_52_EXPECTED_PARENT } from "./voxa-humanoid-skeleton.js";
 
 function buildStaticActorMesh(width = 0.6, height = 1.8, depth = 0.4): THREE.Group {
   const root = new THREE.Group();
@@ -287,5 +289,105 @@ describe("Unified Actor SocketResolver", () => {
     resolver.dispose();
     expect(inst.root.parent).toBeNull();
     vfx.dispose();
+  });
+
+  it("keeps three-runtime voxa-humanoid-skeleton in exact byte-for-byte parity with @pressmake/core", () => {
+    const runtimeSrc = readFileSync(new URL("./voxa-humanoid-skeleton.ts", import.meta.url), "utf8");
+    const coreSrc = readFileSync(new URL("../../core/src/voxa-humanoid-skeleton.ts", import.meta.url), "utf8");
+    expect(runtimeSrc.replace(/^\/\*[\s\S]*?\*\/\s*/, "")).toBe(coreSrc);
+  });
+
+  it("binds all 8 semantic sockets (hips/chest/head/leftHand/rightHand/leftFoot/rightFoot/back) to real Voxa 52-bone joints and fails closed on corrupt 52-bone topology", () => {
+    const buildVoxa52ThreeRig = (opts?: { mirrorSides?: boolean; corruptParent?: boolean }) => {
+      const side = opts?.mirrorSides ? -1 : 1;
+      const worldPos: Array<[number, number, number]> = new Array(52);
+      worldPos[0] = [0, 0.92, 0];
+      worldPos[1] = [0, 1.05, 0];
+      worldPos[2] = [0, 1.20, 0];
+      worldPos[3] = [0, 1.36, 0];
+      worldPos[4] = [0, 1.50, 0];
+      worldPos[5] = [0, 1.64, 0.01];
+      const fillArm = (base: number, sx: number) => {
+        worldPos[base] = [sx * 0.09, 1.42, 0];
+        worldPos[base + 1] = [sx * 0.20, 1.40, 0];
+        worldPos[base + 2] = [sx * 0.44, 1.38, 0];
+        worldPos[base + 3] = [sx * 0.68, 1.36, 0.01];
+        for (let f = 0; f < 5; f++) {
+          const b = base + 4 + f * 3;
+          const z = 0.03 - f * 0.014;
+          worldPos[b] = [sx * 0.72, 1.36, z];
+          worldPos[b + 1] = [sx * 0.75, 1.355, z];
+          worldPos[b + 2] = [sx * 0.78, 1.35, z];
+        }
+      };
+      fillArm(6, side);
+      fillArm(25, -side);
+      const fillLeg = (base: number, sx: number) => {
+        worldPos[base] = [sx * 0.11, 0.88, 0];
+        worldPos[base + 1] = [sx * 0.11, 0.48, 0];
+        worldPos[base + 2] = [sx * 0.11, 0.08, -0.02];
+        worldPos[base + 3] = [sx * 0.11, 0.02, 0.12];
+      };
+      fillLeg(44, side);
+      fillLeg(48, -side);
+
+      const root = new THREE.Group();
+      root.name = "Armature";
+      const bones = Array.from({ length: 52 }, (_, i) => {
+        const b = new THREE.Bone();
+        b.name = `bone_${i}`;
+        return b;
+      });
+      const parents = [...VOXA_HUMANOID_52_EXPECTED_PARENT];
+      if (opts?.corruptParent) parents[6] = 0;
+      for (let i = 0; i < 52; i++) {
+        const p = parents[i]!;
+        const [wx, wy, wz] = worldPos[i]!;
+        const [px, py, pz] = p >= 0 ? worldPos[p]! : [0, 0, 0];
+        bones[i]!.position.set(wx - px, wy - py, wz - pz);
+        if (p >= 0) bones[p]!.add(bones[i]!);
+        else root.add(bones[i]!);
+      }
+      root.updateMatrixWorld(true);
+      return { root, bones };
+    };
+
+    // 1. Standard Voxa 52-bone rig (+X = Left, -X = Right): all 8 semantic sockets hit exact bones!
+    const { root: stdRoot } = buildVoxa52ThreeRig();
+    const stdResolver = resolveActorSockets(stdRoot);
+    const expectedStd: Record<string, string> = {
+      hips: "bone_0",
+      chest: "bone_3",
+      head: "bone_5",
+      leftHand: "bone_9",
+      rightHand: "bone_28",
+      leftFoot: "bone_46",
+      rightFoot: "bone_50",
+      back: "bone_3",
+    };
+    for (const [socketName, expectedBone] of Object.entries(expectedStd)) {
+      const info = stdResolver.getSocketInfo(socketName);
+      expect(info?.source).toBe("bone");
+      expect(info?.matchedNodeName).toBe(expectedBone);
+    }
+    stdResolver.dispose();
+
+    // 2. Mirrored Voxa 52-bone rig (-X = Side A, +X = Side B): left/right swap accurately!
+    const { root: mirrorRoot } = buildVoxa52ThreeRig({ mirrorSides: true });
+    const mirrorResolver = resolveActorSockets(mirrorRoot);
+    expect(mirrorResolver.getSocketInfo("leftHand")?.matchedNodeName).toBe("bone_28");
+    expect(mirrorResolver.getSocketInfo("rightHand")?.matchedNodeName).toBe("bone_9");
+    expect(mirrorResolver.getSocketInfo("leftFoot")?.matchedNodeName).toBe("bone_50");
+    expect(mirrorResolver.getSocketInfo("rightFoot")?.matchedNodeName).toBe("bone_46");
+    mirrorResolver.dispose();
+
+    // 3. Corrupted 52-bone topology fails closed -> falls back to aabb-anchor (never guesses bone_N!)
+    const { root: corruptRoot } = buildVoxa52ThreeRig({ corruptParent: true });
+    const corruptResolver = resolveActorSockets(corruptRoot);
+    for (const name of STANDARD_ACTOR_SOCKETS) {
+      expect(corruptResolver.getSocketInfo(name)?.source).toBe("aabb-anchor");
+    }
+    expect(corruptResolver.getSocketInfo("hips")).toBeNull();
+    corruptResolver.dispose();
   });
 });
