@@ -94,6 +94,19 @@ export interface JumpPadItem {
   compressTicks: number;
 }
 
+export type JumpPadVisualState = "idle" | "compressed" | "extended";
+
+/** 4 ticks (~67ms) compression anticipation followed by 12 ticks (200ms) extended vertical launch. */
+export const SPRING_COMPRESS_TICKS = 4;
+export const SPRING_EXTEND_TICKS = 12;
+export const SPRING_TOTAL_ANIM_TICKS = SPRING_COMPRESS_TICKS + SPRING_EXTEND_TICKS;
+
+export function getJumpPadVisualState(pad: Pick<JumpPadItem, "compressTicks">): JumpPadVisualState {
+  if (pad.compressTicks > SPRING_EXTEND_TICKS) return "compressed";
+  if (pad.compressTicks > 0) return "extended";
+  return "idle";
+}
+
 export interface DashCrystalItem {
   id: string;
   x: number;
@@ -188,6 +201,7 @@ export interface DashState {
     wallJumpLockTicks: number;
     invulnTicks: number;
     flipTicksLeft: number;
+    springBoostActive: boolean;
     landSquashTicks: number;
     footstepAccum: number;
     justTeleported: boolean;
@@ -508,6 +522,7 @@ export class PixelDashSim {
         wallJumpLockTicks: 0,
         invulnTicks: 0,
         flipTicksLeft: 0,
+        springBoostActive: false,
         landSquashTicks: 0,
         footstepAccum: 0,
         justTeleported: false,
@@ -621,6 +636,7 @@ export class PixelDashSim {
     p.vx = 0;
     p.vy = 0;
     p.dashTicksLeft = 0;
+    p.springBoostActive = false;
     p.wallSlideDir = 0;
     return false;
   }
@@ -689,6 +705,7 @@ export class PixelDashSim {
         p.coyoteLeftMs = this.tuning.coyoteMs;
         p.airJumpsLeft = this.tuning.doubleJump ? 1 : 0;
         p.dashTicksLeft = 0;
+        p.springBoostActive = false;
         s.dashCooldownTicks = 0;
         p.invulnTicks = 45;
         p.wallSlideDir = 0;
@@ -748,6 +765,7 @@ export class PixelDashSim {
       p.wallSlideDir = 0;
       p.wallJumpLockTicks = 0;
       p.flipTicksLeft = 0;
+      p.springBoostActive = false;
       const ev: SimEvent = { tick: s.tick, event: "boost", cue: "dash", x: p.x, y: p.y };
       this.recordEvent(ev);
       events.push(ev);
@@ -805,6 +823,7 @@ export class PixelDashSim {
       if (p.coyoteLeftMs > 0) {
         p.vy = -jumpVelocity;
         p.grounded = false;
+        p.springBoostActive = false;
         p.coyoteLeftMs = 0;
         p.jumpBufferMs = 0;
         const ev: SimEvent = { tick: s.tick, event: "boost", cue: "jump", x: p.x, y: p.y + PLAYER_HALF_H };
@@ -816,6 +835,7 @@ export class PixelDashSim {
         p.vx = kickDir * this.tuning.runSpeed * (windStride ? 1.24 : 1.16);
         p.vy = -jumpVelocity * 0.96;
         p.facing = kickDir;
+        p.springBoostActive = false;
         p.wallSlideDir = 0;
         p.wallCoyoteMs = 0;
         p.wallCoyoteDir = 0;
@@ -834,15 +854,16 @@ export class PixelDashSim {
         p.vy = -jumpVelocity * 0.92;
         p.airJumpsLeft -= 1;
         p.jumpBufferMs = 0;
-        p.flipTicksLeft = 18;
+        p.springBoostActive = false;
+        p.flipTicksLeft = 0;
         const ev: SimEvent = { tick: s.tick, event: "boost", cue: "double_jump", x: p.x, y: p.y + 8 };
         this.recordEvent(ev);
         events.push(ev);
       }
     }
 
-    // Variable jump height cut when releasing jump early
-    if (!dashing && !input.jump && p.vy < -170) {
+    // Variable jump height cut when releasing jump early (never cut mechanical spring launches!)
+    if (!dashing && !p.springBoostActive && !input.jump && p.vy < -170) {
       p.vy *= 0.82;
     }
 
@@ -851,6 +872,9 @@ export class PixelDashSim {
       const inApex = !p.grounded && input.jump && Math.abs(p.vy) < 88;
       const gravMult = inApex ? 0.56 : p.vy > 0 ? 1.1 : 1.0;
       p.vy = Math.min(920, p.vy + this.tuning.gravity * gravMult * FIXED_DT);
+      if (p.vy >= 0) {
+        p.springBoostActive = false;
+      }
       if (p.wallSlideDir !== 0 && p.vy > 135) {
         p.vy = 135;
       }
@@ -928,6 +952,9 @@ export class PixelDashSim {
 
     const wasGrounded = p.grounded;
     p.grounded = landed;
+    if (landed) {
+      p.springBoostActive = false;
+    }
     if (!wasGrounded && landed) {
       p.landSquashTicks = 6;
       p.flipTicksLeft = 0;
@@ -983,26 +1010,30 @@ export class PixelDashSim {
       }
     }
 
-    // 6. Neon Jump Pads
+    // 6. Neon Jump Pads — immediate clean vertical launch (upright Jump pose, never flipped upside-down!)
     for (const pad of s.jumpPads) {
       if (
         p.x + PLAYER_HALF_W > pad.x - pad.w * 0.5 &&
         p.x - PLAYER_HALF_W < pad.x + pad.w * 0.5 &&
-        p.y + PLAYER_HALF_H >= pad.y - 12 &&
+        p.y + PLAYER_HALF_H >= pad.y - 24 &&
         p.y + PLAYER_HALF_H <= pad.y + 14 &&
         p.vy >= -40
       ) {
-        pad.compressTicks = 14;
-        p.y = pad.y - PLAYER_HALF_H - 4;
+        pad.compressTicks = SPRING_TOTAL_ANIM_TICKS;
+        p.y = Math.min(p.y, pad.y - PLAYER_HALF_H - 6);
         p.vy = -pad.power;
         p.grounded = false;
+        p.springBoostActive = true;
         p.coyoteLeftMs = 0;
         p.dashTicksLeft = 0;
+        p.wallSlideDir = 0;
+        p.wallJumpLockTicks = 0;
         p.airJumpsLeft = this.tuning.doubleJump ? 1 : 0;
-        p.flipTicksLeft = 20;
+        p.flipTicksLeft = 0;
         const ev: SimEvent = { tick: s.tick, event: "boost", cue: "spring", x: pad.x, y: pad.y - 6 };
         this.recordEvent(ev);
         events.push(ev);
+        break;
       }
     }
 

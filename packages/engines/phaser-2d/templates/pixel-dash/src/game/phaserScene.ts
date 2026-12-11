@@ -21,18 +21,110 @@ import {
 import {
   FIXED_DT,
   PLAYER_HALF_H,
+  getJumpPadVisualState,
   type AccentTheme,
+  type DashState,
+  type JumpPadVisualState,
   type PixelDashSim,
   type SimEvent,
   type SimInput,
 } from "./sim.js";
 
+export type HeroAnimState = "idle" | "run" | "jump" | "fall" | "dash";
+
+export interface HeroAnimResolution {
+  state: HeroAnimState;
+  textureKey: string;
+  frameIndex: number;
+  rotationRad: number;
+}
+
+export const HERO_MAX_TILT_RAD = 0.12;
+export const HERO_IDLE_FPS = 2.6;
+export const HERO_RUN_BASE_FPS = 12;
+export const HERO_RUN_FRAME_COUNT = 6;
+
+function clampTilt(rad: number): number {
+  return Math.max(-HERO_MAX_TILT_RAD, Math.min(HERO_MAX_TILT_RAD, rad));
+}
+
+/**
+ * Pure hero animation state machine:
+ * - Dash: `hero-fox-dash`
+ * - Jump (airborne rising `vy < 0`, including spring launch): upright `hero-fox-jump`
+ * - Fall (airborne descending `vy >= 0`): upright `hero-fox-fall`
+ * - Run (grounded & moving): 6-frame run cycle `hero-fox-run-0..5`
+ * - Idle (grounded & stationary): 2-frame breathing loop `hero-fox` / `hero-fox-idle-1`
+ *
+ * Rotation is strictly clamped to `±HERO_MAX_TILT_RAD` (±0.12 rad) — never flipped upside-down.
+ */
+export function resolveHeroAnimState(
+  player: Pick<DashState["player"], "vx" | "vy" | "facing" | "grounded" | "dashTicksLeft" | "dashDirY" | "wallSlideDir">,
+  animClockSec: number,
+  runPhase: number,
+): HeroAnimResolution {
+  if (player.dashTicksLeft > 0) {
+    return {
+      state: "dash",
+      textureKey: "hero-fox-dash",
+      frameIndex: 0,
+      rotationRad: clampTilt(player.dashDirY * 0.12 * player.facing),
+    };
+  }
+  if (!player.grounded) {
+    if (player.vy < 0) {
+      return {
+        state: "jump",
+        textureKey: "hero-fox-jump",
+        frameIndex: 0,
+        rotationRad: clampTilt(player.vx * 0.00022),
+      };
+    }
+    const fallTilt =
+      player.wallSlideDir !== 0 ? -player.wallSlideDir * 0.08 : player.vx * 0.0002;
+    return {
+      state: "fall",
+      textureKey: "hero-fox-fall",
+      frameIndex: 0,
+      rotationRad: clampTilt(fallTilt),
+    };
+  }
+  if (Math.abs(player.vx) > 22) {
+    const frameIndex = ((Math.floor(runPhase) % HERO_RUN_FRAME_COUNT) + HERO_RUN_FRAME_COUNT) % HERO_RUN_FRAME_COUNT;
+    return {
+      state: "run",
+      textureKey: `hero-fox-run-${frameIndex}`,
+      frameIndex,
+      rotationRad: clampTilt(player.facing * 0.035),
+    };
+  }
+  const idleFrame = Math.floor(Math.max(0, animClockSec) * HERO_IDLE_FPS) % 2;
+  return {
+    state: "idle",
+    textureKey: idleFrame === 0 ? "hero-fox" : "hero-fox-idle-1",
+    frameIndex: idleFrame,
+    rotationRad: 0,
+  };
+}
+
+export function resolveJumpPadTextureKey(state: JumpPadVisualState): string {
+  if (state === "compressed") return "jump-pad-compressed";
+  if (state === "extended") return "jump-pad-extended";
+  return "jump-pad";
+}
+
 export interface PixelDashAssetUrls {
   heroUrl?: string;
+  heroIdle1Url?: string;
+  heroRunUrls?: readonly string[];
+  heroJumpUrl?: string;
+  heroFallUrl?: string;
   heroDashUrl?: string;
   skylineUrl?: string;
   crystalUrl?: string;
   jumpPadUrl?: string;
+  jumpPadCompressedUrl?: string;
+  jumpPadExtendedUrl?: string;
   portalUrl?: string;
 }
 
@@ -55,7 +147,7 @@ export interface ProjectedObject {
 
 interface PooledParticle {
   active: boolean;
-  kind: "spark" | "pixel" | "ring" | "dash-ring" | "steam" | "shard";
+  kind: "spark" | "pixel" | "ring" | "dash-ring" | "spring-wave" | "steam" | "shard";
   x: number;
   y: number;
   vx: number;
@@ -251,6 +343,23 @@ class PooledParticleSystem {
     });
   }
 
+  /** Upward-rising kinetic vertical shockwave bar for spring launches (never concentric portal circles!). */
+  emitSpringWave(x: number, y: number, halfWidth = 24, lifetimeSec = 0.24): void {
+    this.emitOne({
+      kind: "spring-wave",
+      x,
+      y,
+      vx: 0,
+      vy: -220,
+      radius: halfWidth,
+      lifetimeSec,
+      color: 0x38f2ff,
+      alpha: 0.95,
+      gravity: 140,
+      drag: 0.94,
+    });
+  }
+
   step(dtSec: number): void {
     if (dtSec <= 0) return;
     const dragSteps = dtSec * 60;
@@ -289,6 +398,15 @@ class PooledParticleSystem {
         gfx.strokeEllipse(slot.x, slot.y, rx * 2, ry * 2);
         gfx.lineStyle(Math.max(1, 1.8 * (1 - t * 0.5)), 0xe8ffff, alpha);
         gfx.strokeEllipse(slot.x, slot.y, rx * 1.96, ry * 1.96);
+      } else if (slot.kind === "spring-wave") {
+        const halfW = slot.radius * (0.85 + 0.45 * t);
+        const lift = 6 + 5 * (1 - t);
+        gfx.lineStyle(Math.max(2, 4.5 * (1 - t * 0.5)), 0x38f2ff, alpha * 0.48);
+        gfx.lineBetween(slot.x - halfW, slot.y + lift, slot.x, slot.y);
+        gfx.lineBetween(slot.x, slot.y, slot.x + halfW, slot.y + lift);
+        gfx.lineStyle(Math.max(1.2, 2.2 * (1 - t * 0.5)), 0xe8ffff, alpha * 0.95);
+        gfx.lineBetween(slot.x - halfW * 0.72, slot.y + lift * 0.72, slot.x, slot.y);
+        gfx.lineBetween(slot.x, slot.y, slot.x + halfW * 0.72, slot.y + lift * 0.72);
       } else if (slot.kind === "ring") {
         const r = Math.max(4, slot.radius * (0.24 + 0.76 * t));
         gfx.lineStyle(Math.max(1.5, 3.2 * (1 - t * 0.65)), slot.color, alpha);
@@ -387,6 +505,12 @@ export class PixelDashScene extends Phaser.Scene {
   private renderTimeSec = 0;
   private lastFrameDtSec = FIXED_DT;
   private runAnimPhase = 0;
+  private lastHeroAnim: HeroAnimResolution = {
+    state: "idle",
+    textureKey: "hero-fox",
+    frameIndex: 0,
+    rotationRad: 0,
+  };
   private dashGhostCooldownSec = 0;
   private dashGhostColorIdx = 0;
   private steamEmitAccumSec = 0;
@@ -498,17 +622,38 @@ export class PixelDashScene extends Phaser.Scene {
 
   preload(): void {
     const heroUrl = this.assetUrls.heroUrl ?? "./assets/hero-fox.png";
+    const heroIdle1Url = this.assetUrls.heroIdle1Url ?? "./assets/hero-fox-idle-1.png";
+    const heroRunUrls = this.assetUrls.heroRunUrls ?? [
+      "./assets/hero-fox-run-0.png",
+      "./assets/hero-fox-run-1.png",
+      "./assets/hero-fox-run-2.png",
+      "./assets/hero-fox-run-3.png",
+      "./assets/hero-fox-run-4.png",
+      "./assets/hero-fox-run-5.png",
+    ];
+    const heroJumpUrl = this.assetUrls.heroJumpUrl ?? "./assets/hero-fox-jump.png";
+    const heroFallUrl = this.assetUrls.heroFallUrl ?? "./assets/hero-fox-fall.png";
     const heroDashUrl = this.assetUrls.heroDashUrl ?? "./assets/hero-fox-dash.png";
     const skylineUrl = this.assetUrls.skylineUrl ?? "./assets/skyline-bg.webp";
     const crystalUrl = this.assetUrls.crystalUrl ?? "./assets/dash-crystal.png";
-    const jumpPadUrl = this.assetUrls.jumpPadUrl ?? "./assets/jump-pad.png";
+    const jumpPadUrl = this.assetUrls.jumpPadUrl ?? "./assets/jump-pad-idle.png";
+    const jumpPadCompressedUrl = this.assetUrls.jumpPadCompressedUrl ?? "./assets/jump-pad-compressed.png";
+    const jumpPadExtendedUrl = this.assetUrls.jumpPadExtendedUrl ?? "./assets/jump-pad-extended.png";
     const portalUrl = this.assetUrls.portalUrl ?? "./assets/neon-portal.png";
 
     this.load.image("hero-fox", heroUrl);
+    this.load.image("hero-fox-idle-1", heroIdle1Url);
+    for (let i = 0; i < HERO_RUN_FRAME_COUNT; i++) {
+      this.load.image(`hero-fox-run-${i}`, heroRunUrls[i] ?? `./assets/hero-fox-run-${i}.png`);
+    }
+    this.load.image("hero-fox-jump", heroJumpUrl);
+    this.load.image("hero-fox-fall", heroFallUrl);
     this.load.image("hero-fox-dash", heroDashUrl);
     this.load.image("skyline-bg", skylineUrl);
     this.load.image("dash-crystal", crystalUrl);
     this.load.image("jump-pad", jumpPadUrl);
+    this.load.image("jump-pad-compressed", jumpPadCompressedUrl);
+    this.load.image("jump-pad-extended", jumpPadExtendedUrl);
     this.load.image("neon-portal", portalUrl);
   }
 
@@ -544,13 +689,13 @@ export class PixelDashScene extends Phaser.Scene {
     for (let i = 0; i < this.dashGhosts.length; i++) {
       const img = this.add
         .image(0, 0, defaultGhostKey)
-        .setOrigin(0.5, 0.96)
+        .setOrigin(0.5, 0.985)
         .setDepth(6.5)
         .setVisible(false);
       this.dashGhostSprites.push(img);
     }
 
-    // Hero pixel-art sprite anchored cleanly at feet (origin 0.5, 0.96)
+    // Hero pixel-art sprite anchored cleanly at feet on uniform 192x128 baseline (origin 0.5, 0.985)
     const initialHeroTex = this.textures.exists("hero-fox")
       ? "hero-fox"
       : this.textures.exists("hero-fox-dash")
@@ -559,7 +704,7 @@ export class PixelDashScene extends Phaser.Scene {
     if (initialHeroTex) {
       this.heroSprite = this.add
         .image(90, 360, initialHeroTex)
-        .setOrigin(0.5, 0.96)
+        .setOrigin(0.5, 0.985)
         .setScale(HERO_BASE_SCALE)
         .setDepth(8);
     }
@@ -639,14 +784,14 @@ export class PixelDashScene extends Phaser.Scene {
       }
     }
 
-    // 3. Curated Pixel-Art Glowing Jump Pads (`assets/jump-pad.png`)
+    // 3. Curated Pixel-Art Vertical Spring Jump Pads (`jump-pad-idle/compressed/extended.png`, bottom-center locked)
     if (this.textures.exists("jump-pad")) {
       for (const pad of s.jumpPads) {
         this.springSprites.set(
           pad.id,
           this.add
             .image(pad.x, pad.y + 1, "jump-pad")
-            .setOrigin(0.5, 0.96)
+            .setOrigin(0.5, 1.0)
             .setScale(JUMPPAD_BASE_SCALE)
             .setDepth(4.8),
         );
@@ -687,6 +832,8 @@ export class PixelDashScene extends Phaser.Scene {
 
   isSceneReady(): boolean { return this.sceneReady; }
   isHeroTextureLoaded(): boolean { return this.heroLoaded; }
+  getHeroAnimResolution(): HeroAnimResolution { return { ...this.lastHeroAnim }; }
+  getHeroRotationRad(): number { return this.lastHeroAnim.rotationRad; }
   setSelectedObjectId(id: string | null): void { this.selectedObjectId = id; }
   getJuice(): Juice2D<SimInput> { return this.juice; }
   getJuiceSnapshot(): Juice2DStepSnapshot<SimInput> | null { return this.lastJuiceSnap; }
@@ -908,23 +1055,23 @@ export class PixelDashScene extends Phaser.Scene {
       }
 
       if (ev.cue === "spring") {
-        this.juice.squash.impulse(0.76, 1.32);
+        this.juice.squash.impulse(0.84, 1.24);
         if (!reduced) {
-          this.juice.shake.addTrauma(0.16);
-          this.particlePool.emitRing(ex, ey - 10, 56, 0x38f2ff, 0.30);
-          this.particlePool.emitRing(ex, ey - 10, 34, 0xd8ffff, 0.22);
+          this.juice.shake.addTrauma(0.14);
+          this.particlePool.emitSpringWave(ex, ey - 28, 24, 0.24);
+          this.particlePool.emitSpringWave(ex, ey - 16, 18, 0.19);
         }
         const burst = createParticleBurst({
           x: ex,
-          y: ey - 8,
+          y: ey - 20,
           intensity: "medium",
           count: 14,
           directionRad: -Math.PI / 2,
-          spreadRad: 1.15,
-          speedMin: 110,
-          speedMax: 280,
-          gravity: 160,
-          colors: ["#38f2ff", "#7ef9ff", "#ffffff"],
+          spreadRad: 0.72,
+          speedMin: 160,
+          speedMax: 340,
+          gravity: 180,
+          colors: ["#38f2ff", "#7ef9ff", "#e8ffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(burst, "spark");
@@ -1107,9 +1254,12 @@ export class PixelDashScene extends Phaser.Scene {
     const p = s.player;
     const reduced = Boolean(this.sim.tuning.reducedMotion);
 
-    // Smooth 120Hz stride phase for lively ground run motion
-    if (p.grounded && Math.abs(p.vx) > 22) {
-      this.runAnimPhase += (Math.abs(p.vx) / 270) * 5.2 * dtSec;
+    // Advance 6-frame ground run cycle (~11-13 FPS at cruise speed) and reset cleanly when stopped/airborne
+    if (p.grounded && Math.abs(p.vx) > 22 && p.dashTicksLeft === 0) {
+      const fps = Math.max(9.5, Math.min(13.5, (Math.abs(p.vx) / 270) * HERO_RUN_BASE_FPS));
+      this.runAnimPhase = (this.runAnimPhase + fps * dtSec) % HERO_RUN_FRAME_COUNT;
+    } else if (!p.grounded || Math.abs(p.vx) <= 22) {
+      this.runAnimPhase = 0;
     }
 
     // Update layered cyan & coral-pink dash afterimages
@@ -1473,23 +1623,17 @@ export class PixelDashScene extends Phaser.Scene {
       }
     }
 
-    // Curated Neon Jump Pads (`assets/jump-pad.png`) with spring bounce squash & cyan rooftop glow!
+    // Curated 3-state Vertical Spring Jump Pads (compressed -> extended -> idle, baseplate locked at origin 0.5, 1.0)
     for (const pad of s.jumpPads) {
       const sp = this.springSprites.get(pad.id);
       if (sp) {
-        let sx = JUMPPAD_BASE_SCALE;
-        let sy = JUMPPAD_BASE_SCALE;
-        if (pad.compressTicks > 0) {
-          if (pad.compressTicks > 8) {
-            sx = JUMPPAD_BASE_SCALE * 1.18;
-            sy = JUMPPAD_BASE_SCALE * 0.64;
-          } else {
-            const reb = pad.compressTicks / 8;
-            sx = JUMPPAD_BASE_SCALE * (1 - 0.1 * reb);
-            sy = JUMPPAD_BASE_SCALE * (1 + 0.16 * reb);
-          }
+        const padState = getJumpPadVisualState(pad);
+        const desiredKey = resolveJumpPadTextureKey(padState);
+        const targetKey = this.textures.exists(desiredKey) ? desiredKey : "jump-pad";
+        if (sp.texture?.key !== targetKey && this.textures.exists(targetKey)) {
+          sp.setTexture(targetKey);
         }
-        sp.setScale(sx, sy);
+        sp.setScale(JUMPPAD_BASE_SCALE, JUMPPAD_BASE_SCALE);
       }
       // Subtle cyan puddle reflection pool beneath spring pad
       const glowAlpha = 0.22 + 0.12 * Math.sin(t * 6);
@@ -1499,7 +1643,7 @@ export class PixelDashScene extends Phaser.Scene {
       this.worldGfx.fillEllipse(pad.x, pad.y + 1, 36, 4);
       // Rising subtle chevron hint above pad
       const lift = (t * 26) % 16;
-      const cheY = pad.y - 44 - lift;
+      const cheY = pad.y - 48 - lift;
       this.worldGfx.lineStyle(1.8, 0x7ef9ff, Math.max(0, 0.72 - lift / 18));
       this.worldGfx.lineBetween(pad.x - 6, cheY + 4, pad.x, cheY);
       this.worldGfx.lineBetween(pad.x, cheY, pad.x + 6, cheY + 4);
@@ -1664,35 +1808,9 @@ export class PixelDashScene extends Phaser.Scene {
   }
 
   private drawScarf(): void {
+    // All multi-state hero frames (idle-0..1, run-0..5, jump, fall, dash) ship with integrated
+    // animated crimson scarves; keep scarfGfx clear so no detached ribbon ever floats in the sky.
     this.scarfGfx.clear();
-    const s = this.sim.state;
-    const p = s.player;
-    if (s.respawnTicksLeft > 0) return;
-
-    // Only extend the live dynamic wind-ribbon gracefully when running fast, airborne, or dashing!
-    const activity = p.dashTicksLeft > 0 ? 1 : !p.grounded ? 0.78 : Math.min(1, Math.abs(p.vx) / 220);
-    if (activity < 0.18) return;
-
-    const baseCol = this.scarfColorHex;
-    const darkCol = darkenHex(baseCol, 0.65);
-    const litCol = lightenHex(baseCol, 36);
-    const segCount = Math.max(3, Math.round(this.scarfNodes.length * (0.4 + 0.45 * activity)));
-
-    for (let i = 0; i < segCount - 1; i++) {
-      const a = this.scarfNodes[i]!;
-      const b = this.scarfNodes[i + 1]!;
-      const thick = Math.max(1.2, (3.0 - i * 0.42) * activity);
-      this.scarfGfx.lineStyle(thick + 1.6, 0x16111f, 0.65 * activity);
-      this.scarfGfx.lineBetween(a.x, a.y, b.x, b.y);
-    }
-    for (let i = 0; i < segCount - 1; i++) {
-      const a = this.scarfNodes[i]!;
-      const b = this.scarfNodes[i + 1]!;
-      const thick = Math.max(1.0, (2.4 - i * 0.36) * activity);
-      const segColor = i < 2 ? litCol : i < 4 ? baseCol : darkCol;
-      this.scarfGfx.lineStyle(thick, segColor, 0.85 * activity);
-      this.scarfGfx.lineBetween(a.x, a.y, b.x, b.y);
-    }
   }
 
   private drawRainAndForegroundMotes(camScrollX: number, camScrollY: number, w: number, h: number): void {
@@ -1815,53 +1933,26 @@ export class PixelDashScene extends Phaser.Scene {
         .setAlpha(alpha);
     }
 
-    // Choose curated real hero sprite & compute lively procedural stride / leap / flip transforms!
+    // Resolve multi-state hero animation (Idle / Run 6-frame / Jump / Fall / Dash) on shared 192x128 baseline
     const footY = pose.playerY + PLAYER_HALF_H;
-    const useDashSprite =
-      (p.dashTicksLeft > 0 || !p.grounded) && this.textures.exists("hero-fox-dash");
-    const baseHeroTex = useDashSprite
-      ? "hero-fox-dash"
+    const resolvedAnim = resolveHeroAnimState(p, this.renderTimeSec, this.runAnimPhase);
+    this.lastHeroAnim = resolvedAnim;
+
+    const baseHeroTex = this.textures.exists(resolvedAnim.textureKey)
+      ? resolvedAnim.textureKey
       : this.textures.exists("hero-fox")
         ? "hero-fox"
         : "hero-fox-dash";
 
-    const centerCompX = -p.facing * (useDashSprite ? 8 : 5);
-    let strideBobY = 0;
     let poseScaleX = HERO_BASE_SCALE * sq.scaleX;
     let poseScaleY = HERO_BASE_SCALE * sq.scaleY;
-    let poseRot = 0;
+    const poseRot = resolvedAnim.rotationRad;
 
-    if (p.dashTicksLeft > 0) {
-      poseScaleX *= 1.1;
-      poseScaleY *= 0.92;
-      poseRot = Math.max(-0.24, Math.min(0.24, p.dashDirY * 0.22)) * p.facing;
-    } else if (p.flipTicksLeft > 0) {
-      const flipProgress = 1 - p.flipTicksLeft / 20;
-      poseRot = flipProgress * Math.PI * 2 * p.facing;
-    } else if (p.wallSlideDir !== 0) {
-      poseRot = -p.wallSlideDir * 0.14;
-    } else if (!p.grounded) {
-      poseRot = Math.max(-0.16, Math.min(0.14, p.vy * 0.00032)) * p.facing;
-    } else if (Math.abs(p.vx) > 22) {
-      // Energetic sprint stride bob & forward lean!
-      const stride = Math.sin(this.runAnimPhase * Math.PI * 2);
-      strideBobY = -Math.abs(Math.sin(this.runAnimPhase * Math.PI)) * 4.5;
-      poseRot = p.facing * (0.045 + stride * 0.032);
-      poseScaleX *= 1 + stride * 0.032;
-      poseScaleY *= 1 - stride * 0.032;
-    } else {
-      // Subtle rooftop breathing cadence
-      const breath = Math.sin(this.renderTimeSec * 3.1);
-      poseScaleY *= 1 + breath * 0.024;
-      poseScaleX *= 1 - breath * 0.012;
+    if (resolvedAnim.state === "dash") {
+      poseScaleX *= 1.08;
+      poseScaleY *= 0.94;
     }
 
-    // Anchor delicate tapered wind-ribbon cleanly at the exact tip of the painted crimson scarf!
-    const scarfAnchorX = pose.playerX - p.facing * (useDashSprite ? 46 : 35);
-    const scarfAnchorY = footY - (useDashSprite ? 58 : 53) * sq.scaleY + strideBobY;
-    if (!this.lastJuiceSnap?.hitStop.combatFrozen) {
-      this.stepScarfPhysics(scarfAnchorX, scarfAnchorY, Math.min(0.033, Math.max(0.004, this.lastFrameDtSec)));
-    }
     this.drawScarf();
 
     const hideForRespawn = s.respawnTicksLeft > 0;
@@ -1890,7 +1981,7 @@ export class PixelDashScene extends Phaser.Scene {
         }
         this.heroSprite
           .setVisible(true)
-          .setPosition(pose.playerX + centerCompX, footY + 2 + strideBobY)
+          .setPosition(pose.playerX, footY + 1)
           .setFlipX(p.facing < 0)
           .setRotation(poseRot)
           .setScale(poseScaleX, poseScaleY)
@@ -1905,7 +1996,7 @@ export class PixelDashScene extends Phaser.Scene {
       const torsoY = footY - 38;
       this.fxGfx.lineStyle(2, 0x38f2ff, 0.72);
       this.fxGfx.lineBetween(pose.playerX - dx * 28, torsoY - dy * 28 - 10, pose.playerX - dx * 74, torsoY - dy * 74 - 10);
-      this.fxGfx.lineStyle(1.6, 0xff5c8a, 0.62);
+      this.fxGfx.lineStyle(1.6, lightenHex(this.scarfColorHex, 24), 0.62);
       this.fxGfx.lineBetween(pose.playerX - dx * 32, torsoY - dy * 32 + 10, pose.playerX - dx * 78, torsoY - dy * 78 + 10);
     }
 
