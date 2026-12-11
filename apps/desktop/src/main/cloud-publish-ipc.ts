@@ -631,6 +631,8 @@ export function registerCloudPublishIpc(
           }
         }
 
+        authManager.invalidateAuthStatusCache();
+
         return {
           ok: true,
           release: published.release,
@@ -790,6 +792,8 @@ export function registerCloudPublishIpc(
         }).catch(() => {});
       }
 
+      authManager.invalidateAuthStatusCache();
+
       return {
         ok: true,
         releaseId: unpublished.releaseId,
@@ -883,21 +887,30 @@ export function registerCloudPublishIpc(
     },
   );
 
+  let cachedPortalOriginCacheKey: string | null = null;
+  let cachedPortalOriginInfo: CloudDesktopPortalOriginInfo | null = null;
+
   params.handle(
     CLOUD_IPC_CHANNELS.getPortalOrigin,
     async (_ev, rawReq): Promise<CloudDesktopPortalOriginInfo> => {
       CloudGetPortalOriginRequestSchema.parse(rawReq);
       const baseEnv = params.env ?? process.env;
       const configuredPortalOrigin = authManager.getConfiguredPortalOrigin();
+      const cacheKey = `${configuredPortalOrigin}|${baseEnv[CLOUD_ENV_VARS.sandboxHostPattern] ?? ""}`;
+      if (cachedPortalOriginInfo && cachedPortalOriginCacheKey === cacheKey) {
+        return cachedPortalOriginInfo;
+      }
       const resolved = resolveDesktopCloudOriginConfigFromEnv({
         ...baseEnv,
         [CLOUD_ENV_VARS.desktopPortalOriginOverride]: configuredPortalOrigin,
       });
-      return {
+      cachedPortalOriginCacheKey = cacheKey;
+      cachedPortalOriginInfo = {
         portalOrigin: resolved.portalOrigin,
         sandboxHostPattern: resolved.sandboxHostPattern,
         allowLocalhostHttp: resolved.allowLocalhostHttp,
       };
+      return cachedPortalOriginInfo;
     },
   );
 

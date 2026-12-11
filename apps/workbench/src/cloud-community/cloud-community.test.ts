@@ -16,6 +16,7 @@ import type {
 import { createWorkbenchI18n, I18N_DICTIONARIES, type I18nKey } from "../i18n.js";
 import { getPreferredCommunityShareUrl } from "./community-player-modal.js";
 import {
+  COMMUNITY_FEED_CACHE_KEY,
   buildCommunityReportUrl,
   createCloudCommunityGalleryView,
   createCloudCommunityPlayerModal,
@@ -23,7 +24,10 @@ import {
   formatCompactCount,
   getAuthorAvatarColor,
   isSafeCommunityExternalUrl,
+  readCachedCommunityPublicFeed,
   renderPlayUrlQrSvg,
+  writeCachedCommunityPublicFeed,
+  type CommunityFeedCacheStorage,
 } from "./index.js";
 
 // ============================================================================
@@ -377,10 +381,26 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     vi.unstubAllGlobals();
   });
 
+  function makeMemoryStorage(): CommunityFeedCacheStorage & { readonly map: Map<string, string> } {
+    const map = new Map<string, string>();
+    return {
+      map,
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+    };
+  }
+
   function setupHarness(options?: {
     bridge?: Partial<PressMakeCloudDesktopBridge>;
     locale?: "zh-CN" | "en-US";
     searchDebounceMs?: number;
+    storage?: CommunityFeedCacheStorage | null;
+    publicFeedRevalidateMs?: number;
     onRemixImported?: (
       result: CloudDesktopImportRemixProjectResult,
       card: CloudCommunityReleaseCard,
@@ -473,6 +493,10 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       bridge,
       t: i18n.t,
       searchDebounceMs: options?.searchDebounceMs ?? 0,
+      ...(options?.storage !== undefined ? { storage: options.storage } : {}),
+      ...(options?.publicFeedRevalidateMs !== undefined
+        ? { publicFeedRevalidateMs: options.publicFeedRevalidateMs }
+        : {}),
       onSelectCard: (card) => {
         onSelectCard(card);
         playerModal.open(card);
@@ -1368,5 +1392,353 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     expect(h.playerModal.getActiveIframe()).toBeNull();
     expect(h.showToast).toHaveBeenCalled();
     expect(h.onRemixImported).toHaveBeenCalledWith(importResult, expect.objectContaining({ releaseId }));
+  });
+
+  // ============================================================================
+  // Item 145 Tests: Instant Community Open, Zero Empty Flash, Parallel Auth & SWR
+  // ============================================================================
+
+  it("shows 8 borderless skeleton cards on cold first frame without ever flashing empty state", async () => {
+    const storage = makeMemoryStorage();
+    const feedDeferred = deferred<CloudFeedResponse>();
+    const authDeferred = deferred<CloudDesktopAuthStatus>();
+
+    const h = setupHarness({
+      locale: "en-US",
+      storage,
+      bridge: {
+        cloudGetAuthStatus: vi.fn(() => authDeferred.promise),
+        cloudFetchFeed: vi.fn(() => feedDeferred.promise),
+      },
+    });
+
+    // Synchronously right after open() — BEFORE any promise settles:
+    h.gallery.open();
+    expect(h.overlay.querySelector('[data-community-loading="true"]')).not.toBeNull();
+    expect(h.overlay.querySelectorAll(".pm-community-skeleton-card")).toHaveLength(8);
+    expect(h.overlay.querySelector('[data-community-state="empty"]')).toBeNull();
+    expect(h.overlay.textContent).not.toContain("No community games yet");
+
+    // Only after the network legitimately returns 0 items should Empty state render
+    feedDeferred.resolve(makeFeedResponse([]));
+    await flushMicrotasks();
+    expect(h.overlay.querySelector('[data-community-loading="true"]')).toBeNull();
+    expect(h.overlay.querySelector('[data-community-state="empty"]')).not.toBeNull();
+    expect(h.overlay.textContent).toContain("No community games yet");
+
+    authDeferred.resolve(makeSignedOutStatus());
+    await flushMicrotasks();
+  });
+
+  it("fetches and renders public community cards immediately even when cloudGetAuthStatus hangs", async () => {
+    const storage = makeMemoryStorage();
+    const hangingAuth = deferred<CloudDesktopAuthStatus>();
+    const fetchMock = vi.fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>(async () =>
+      makeFeedResponse([
+        makeCard({ releaseId: "relfast000000001", title: "Parallel Skyway" }),
+        makeCard({ releaseId: "relfast000000002", title: "Instant Harbor", engineId: "three-3d" }),
+      ]),
+    );
+
+    const h = setupHarness({
+      locale: "en-US",
+      storage,
+      bridge: {
+        cloudGetAuthStatus: vi.fn(() => hangingAuth.promise),
+        cloudFetchFeed: fetchMock,
+      },
+    });
+
+    h.gallery.open();
+    // cloudFetchFeed MUST be kicked off synchronously/immediately without awaiting hangingAuth!
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await flushMicrotasks();
+    // Cards are already rendered while auth status is STILL pending!
+    const cards = h.overlay.querySelectorAll(".pm-community-card");
+    expect(cards).toHaveLength(2);
+    expect(h.overlay.textContent).toContain("Parallel Skyway");
+    expect(h.overlay.querySelector('[data-community-state="empty"]')).toBeNull();
+
+    // When auth eventually resolves, account slot smoothly shows avatar without disrupting cards
+    hangingAuth.resolve(makeSignedInStatus());
+    await flushMicrotasks();
+    expect(h.accountSlot.querySelector('[data-community-auth-status="signed-in"]')).not.toBeNull();
+    expect(h.overlay.querySelectorAll(".pm-community-card")).toHaveLength(2);
+  });
+
+  it("hydrates localStorage SWR cache at 0ms, revalidates silently in background, and overwrites stale cache on empty response", async () => {
+    const storage = makeMemoryStorage();
+    const cachedCard = makeCard({
+      releaseId: "relcache00000001",
+      title: "Cached Sunset",
+      likeCount: 10,
+      viewerHasLiked: true, // MUST be stripped before persisting to public cache!
+    });
+    writeCachedCommunityPublicFeed([cachedCard], undefined, storage);
+
+    // Verify viewerHasLiked was NEVER written to localStorage
+    const persistedRaw = storage.getItem(COMMUNITY_FEED_CACHE_KEY)!;
+    expect(persistedRaw).toBeTruthy();
+    expect(persistedRaw).not.toContain("viewerHasLiked");
+
+    const liveFeedDeferred = deferred<CloudFeedResponse>();
+    const h = setupHarness({
+      locale: "en-US",
+      storage,
+      bridge: {
+        cloudFetchFeed: vi.fn(() => liveFeedDeferred.promise),
+      },
+    });
+
+    // 0ms synchronous check: cached card renders immediately with NO skeleton & NO empty state!
+    h.gallery.open();
+    expect(h.overlay.querySelector('[data-community-loading="true"]')).toBeNull();
+    expect(h.overlay.querySelector('[data-community-state="empty"]')).toBeNull();
+    expect(h.overlay.querySelectorAll(".pm-community-card")).toHaveLength(1);
+    expect(h.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Cached Sunset");
+    // Private per-viewer like marker is NOT hydrated from public cache
+    expect(h.overlay.querySelector('[data-community-action="card-like"]')?.getAttribute("aria-pressed")).toBe("false");
+
+    // Background SWR response arrives -> seamlessly updates cards & persists newest version
+    const freshCard = makeCard({
+      releaseId: "relfresh00000002",
+      title: "Fresh Morning Drift",
+      likeCount: 42,
+      viewerHasLiked: true,
+    });
+    liveFeedDeferred.resolve(makeFeedResponse([freshCard]));
+    await flushMicrotasks();
+
+    expect(h.overlay.querySelectorAll(".pm-community-card")).toHaveLength(1);
+    expect(h.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Fresh Morning Drift");
+    const refreshedCache = readCachedCommunityPublicFeed(undefined, storage);
+    expect(refreshedCache.hit).toBe(true);
+    if (refreshedCache.hit) {
+      expect(refreshedCache.items.map((c) => c.releaseId)).toEqual(["relfresh00000002"]);
+      expect(refreshedCache.items[0]?.viewerHasLiked).toBeUndefined();
+    }
+
+    // Confirmed empty live response MUST update cache to empty so deleted games never resurrect
+    const h2 = setupHarness({
+      locale: "en-US",
+      storage,
+      bridge: {
+        cloudFetchFeed: vi.fn(async () => makeFeedResponse([])),
+      },
+    });
+    h2.gallery.open();
+    expect(h2.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Fresh Morning Drift");
+    await flushMicrotasks();
+    expect(h2.overlay.querySelector('[data-community-state="empty"]')).not.toBeNull();
+    const emptiedCache = readCachedCommunityPublicFeed(undefined, storage);
+    expect(emptiedCache.hit).toBe(true);
+    if (emptiedCache.hit) {
+      expect(emptiedCache.items).toEqual([]);
+    }
+  });
+
+  it("pre-warms feed & auth via prefetch() without opening overlay or flashing Checking sign-in status, and attaches/throttles cleanly", async () => {
+    const storage = makeMemoryStorage();
+    const fetchMock = vi
+      .fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>()
+      .mockResolvedValueOnce(
+        makeFeedResponse([makeCard({ releaseId: "relpre0000000001", title: "Prefetched Odyssey" })]),
+      )
+      .mockResolvedValueOnce(
+        makeFeedResponse([makeCard({ releaseId: "relpre0000000002", title: "Revalidated Odyssey" })]),
+      );
+    const authMock = vi.fn(async () => makeSignedInStatus());
+
+    const h = setupHarness({
+      locale: "en-US",
+      storage,
+      publicFeedRevalidateMs: 30_000,
+      bridge: {
+        cloudFetchFeed: fetchMock,
+        cloudGetAuthStatus: authMock,
+      },
+    });
+
+    // 1. prefetch() warms feed + auth silently while overlay stays hidden & closed
+    h.gallery.prefetch();
+    h.gallery.prefetch(); // idempotent while in-flight
+    expect(h.gallery.isOpen()).toBe(false);
+    expect(h.overlay.classList.contains("hidden")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(authMock).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+
+    // 2. open() renders prefetched cards & signed-in avatar at 0ms WITHOUT flashing Checking sign-in status or skeleton
+    h.gallery.open();
+    expect(h.overlay.querySelector('[data-community-loading="true"]')).toBeNull();
+    expect(h.overlay.querySelector('[data-community-state="empty"]')).toBeNull();
+    expect(h.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Prefetched Odyssey");
+    expect(h.accountSlot.querySelector('[data-community-auth-status="signed-in"]')).not.toBeNull();
+    expect(h.accountSlot.textContent).not.toContain("Checking sign-in status");
+
+    // Within 30s throttle window: no redundant cloudFetchFeed call!
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 3. Re-opening when signed out (cached memory authStatus) also NEVER flashes Checking sign-in status
+    const signedOutAuthDeferred = deferred<CloudDesktopAuthStatus>();
+    const signedOutAuthMock = vi
+      .fn<NonNullable<PressMakeCloudDesktopBridge["cloudGetAuthStatus"]>>()
+      .mockResolvedValueOnce(makeSignedOutStatus())
+      .mockReturnValueOnce(signedOutAuthDeferred.promise);
+    const hSignedOut = setupHarness({
+      locale: "en-US",
+      storage,
+      publicFeedRevalidateMs: 0, // force SWR revalidation on open()
+      bridge: {
+        cloudGetAuthStatus: signedOutAuthMock,
+        cloudFetchFeed: vi
+          .fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>()
+          .mockResolvedValueOnce(
+            makeFeedResponse([makeCard({ releaseId: "relpre0000000001", title: "Prefetched Odyssey" })]),
+          )
+          .mockResolvedValueOnce(
+            makeFeedResponse([makeCard({ releaseId: "relpre0000000002", title: "Updated After Reopen" })]),
+          ),
+      },
+    });
+    hSignedOut.gallery.prefetch();
+    await flushMicrotasks();
+    hSignedOut.gallery.open();
+    const signInBtn = hSignedOut.accountSlot.querySelector('[data-community-action="toggle-auth"]')!;
+    expect(signInBtn).not.toBeNull();
+    expect(signInBtn.disabled).toBe(false);
+    expect(signInBtn.textContent).toBe("Sign In");
+    expect(signInBtn.textContent).not.toContain("Checking sign-in status");
+    expect(hSignedOut.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Prefetched Odyssey");
+    await flushMicrotasks();
+    expect(hSignedOut.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Updated After Reopen");
+    signedOutAuthDeferred.resolve(makeSignedOutStatus());
+
+    // 4. In-flight prefetch attaches cleanly when open() is called before prefetch resolves (no duplicate feed call!)
+    const inFlightFeed = deferred<CloudFeedResponse>();
+    const attachFetchMock = vi.fn(() => inFlightFeed.promise);
+    const hAttach = setupHarness({
+      locale: "en-US",
+      storage: makeMemoryStorage(),
+      bridge: {
+        cloudFetchFeed: attachFetchMock,
+      },
+    });
+    hAttach.gallery.prefetch();
+    expect(attachFetchMock).toHaveBeenCalledTimes(1);
+    hAttach.gallery.open();
+    expect(hAttach.overlay.querySelector('[data-community-loading="true"]')).not.toBeNull();
+    expect(attachFetchMock).toHaveBeenCalledTimes(1); // Attached to in-flight prefetch, NOT duplicated!
+    inFlightFeed.resolve(
+      makeFeedResponse([makeCard({ releaseId: "relattach0000001", title: "Attached Flight" })]),
+    );
+    await flushMicrotasks();
+    expect(hAttach.overlay.querySelector(".pm-community-card-title")?.textContent).toBe("Attached Flight");
+  });
+
+  it("enforces privacy & security red lines: mine=true never touches public cache, isolates portalOrigin buckets, and purges corrupt/unsafe cache", async () => {
+    const storage = makeMemoryStorage();
+    const publicCard = makeCard({ releaseId: "relpubcache00001", title: "Public Square Card" });
+    const privateCard = makeCard({ releaseId: "relprivmine00001", title: "Secret Unlisted Prototype" });
+
+    const fetchMock = vi.fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>(async (req) => {
+      if (req?.mine) return makeFeedResponse([privateCard]);
+      if (req?.sort === "views") {
+        return makeFeedResponse([makeCard({ releaseId: "relviews00000001", title: "Views Only Card" })]);
+      }
+      return makeFeedResponse([publicCard]);
+    });
+
+    const h = setupHarness({ storage, bridge: { cloudFetchFeed: fetchMock } });
+    h.gallery.open();
+    await flushMicrotasks();
+
+    // Switch to mine=true -> privateCard MUST NOT be written to public cache
+    h.gallery.setMine(true);
+    await flushMicrotasks();
+    expect(h.gallery.getItems()[0]?.title).toBe("Secret Unlisted Prototype");
+    const rawAfterMine = storage.getItem(COMMUNITY_FEED_CACHE_KEY)!;
+    expect(rawAfterMine).toContain("relpubcache00001");
+    expect(rawAfterMine).not.toContain("relprivmine00001");
+    expect(rawAfterMine).not.toContain("Secret Unlisted Prototype");
+
+    // Switch back to public & filtered sort="views" -> filtered result MUST NOT overwrite default public cache
+    h.gallery.setMine(false);
+    await flushMicrotasks();
+    h.gallery.setSort("views");
+    await flushMicrotasks();
+    const rawAfterViews = storage.getItem(COMMUNITY_FEED_CACHE_KEY)!;
+    expect(rawAfterViews).toContain("relpubcache00001");
+    expect(rawAfterViews).not.toContain("relviews00000001");
+
+    // Closing while mine=true and re-opening MUST NOT hydrate public cache into mine view
+    h.gallery.setMine(true);
+    await flushMicrotasks();
+    h.gallery.close();
+    const pendingMine = deferred<CloudFeedResponse>();
+    fetchMock.mockReturnValueOnce(pendingMine.promise);
+    h.gallery.open();
+    expect(h.overlay.textContent).not.toContain("Public Square Card");
+    expect(h.overlay.querySelector('[data-community-loading="true"]')).not.toBeNull();
+    pendingMine.resolve(makeFeedResponse([privateCard]));
+    await flushMicrotasks();
+
+    // Portal origin bucketing isolates prod vs localhost
+    const localOrigin = {
+      portalOrigin: "http://localhost:8787",
+      allowLocalhostHttp: true,
+    };
+    const localCard = makeCard({
+      releaseId: "rellocal00000001",
+      title: "Local Dev Build",
+      playUrl: "http://localhost:8787/g/rellocal00000001",
+      coverUrl: "http://localhost:8787/cdn/covers/rellocal00000001.webp",
+    });
+    writeCachedCommunityPublicFeed([localCard], localOrigin, storage);
+    const prodRead = readCachedCommunityPublicFeed(undefined, storage);
+    const localRead = readCachedCommunityPublicFeed(localOrigin, storage);
+    expect(prodRead.hit && prodRead.items.map((c) => c.releaseId)).toEqual(["relpubcache00001"]);
+    expect(localRead.hit && localRead.items.map((c) => c.releaseId)).toEqual(["rellocal00000001"]);
+
+    // Corrupt / unsafe coverUrl in localStorage is rejected AND purged immediately
+    storage.setItem(
+      COMMUNITY_FEED_CACHE_KEY,
+      JSON.stringify({
+        schemaVersion: 1,
+        buckets: {
+          "https://play.bigsmart.cc": {
+            savedAt: Date.now(),
+            items: [
+              {
+                ...publicCard,
+                coverUrl: "https://evil.example/tracker.png",
+              },
+            ],
+          },
+        },
+      }),
+    );
+    expect(readCachedCommunityPublicFeed(undefined, storage)).toEqual({ hit: false });
+    expect(storage.getItem(COMMUNITY_FEED_CACHE_KEY)).toBeNull();
+
+    // Malformed JSON is also ignored and removed cleanly
+    storage.setItem(COMMUNITY_FEED_CACHE_KEY, "{not-valid-json");
+    expect(readCachedCommunityPublicFeed(undefined, storage)).toEqual({ hit: false });
+    expect(storage.getItem(COMMUNITY_FEED_CACHE_KEY)).toBeNull();
+  });
+
+  it("schedules idle communityGallery.prefetch() in main.ts only after init finishes and cleans up on beforeunload", () => {
+    const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+    expect(main).toContain("scheduleCommunityIdlePrefetch()");
+    expect(main).toContain("cancelScheduledCommunityPrefetch()");
+    expect(main).toContain("communityGallery.prefetch()");
+    expect(main).toMatch(/requestIdleCallback/);
+    // Ensure prefetch is scheduled strictly AFTER resolveInitReady() (never on critical cold-boot path)
+    const initReadyIdx = main.indexOf("resolveInitReady();");
+    const scheduleCallIdx = main.indexOf("scheduleCommunityIdlePrefetch();", initReadyIdx);
+    expect(initReadyIdx).toBeGreaterThan(-1);
+    expect(scheduleCallIdx).toBeGreaterThan(initReadyIdx);
   });
 });

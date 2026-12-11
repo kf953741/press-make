@@ -715,6 +715,41 @@ function startWorkbench(): void {
     transitionSurface("home");
   }
 
+  let communityPrefetchDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let communityPrefetchIdleId: number | null = null;
+
+  function cancelScheduledCommunityPrefetch(): void {
+    if (communityPrefetchDelayTimer !== null) {
+      clearTimeout(communityPrefetchDelayTimer);
+      communityPrefetchDelayTimer = null;
+    }
+    if (
+      communityPrefetchIdleId !== null &&
+      typeof window !== "undefined" &&
+      typeof window.cancelIdleCallback === "function"
+    ) {
+      window.cancelIdleCallback(communityPrefetchIdleId);
+      communityPrefetchIdleId = null;
+    }
+  }
+
+  function scheduleCommunityIdlePrefetch(): void {
+    cancelScheduledCommunityPrefetch();
+    communityPrefetchDelayTimer = setTimeout(() => {
+      communityPrefetchDelayTimer = null;
+      const runPrefetch = () => {
+        communityPrefetchIdleId = null;
+        if (projectState.projectSwitching || turnState.isBootstrapping) return;
+        communityGallery.prefetch();
+      };
+      if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+        communityPrefetchIdleId = window.requestIdleCallback(runPrefetch, { timeout: 2500 });
+      } else {
+        runPrefetch();
+      }
+    }, 1500);
+  }
+
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let redoRevisionStack: number[] = [];
   let trackedRedoSessionId: string | null = null;
@@ -1388,6 +1423,7 @@ function startWorkbench(): void {
   });
 
   async function init(): Promise<void> {
+    let initFailed = false;
     try {
     revisions.initializeEditor();
     assets.initializeViewers();
@@ -1499,8 +1535,14 @@ function startWorkbench(): void {
           projects.onHomeSurfaceChange("home");
         }
       }
+    } catch (err) {
+      initFailed = true;
+      throw err;
     } finally {
       resolveInitReady();
+      if (!initFailed) {
+        scheduleCommunityIdlePrefetch();
+      }
     }
   }
 
@@ -1609,6 +1651,7 @@ function startWorkbench(): void {
       preview.cancelStageRecording();
       preview.disposeWave3Tools();
       vfxWorkshop.dispose();
+      cancelScheduledCommunityPrefetch();
       communityPlayerModal.dispose();
       communityGallery.dispose();
       versionHistory.dispose();
