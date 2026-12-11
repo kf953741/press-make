@@ -11,68 +11,134 @@
   <main id="game-shell" class="game-shell" data-phase="menu">
     <div id="phaser-root" class="phaser-root" aria-label="Gate Rush 9:16 game canvas"></div>
 
+    <!-- Subtle atmospheric scrims for crisp frameless legibility (zero boxes!) -->
+    <div id="scrim-top" class="gr-scrim-top" data-pm-decorative="true" aria-hidden="true" hidden></div>
+    <div id="scrim-bottom" class="gr-scrim-bottom" data-pm-decorative="true" aria-hidden="true" hidden></div>
+
+    <!-- Editorial Title Overlay (live obsidian skybridge visible right through center!) -->
     <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
-      <div class="title-card">
-        <div class="eyebrow">GATE RUSH · 9:16 CYBER SQUAD</div>
+      <div class="title-header">
+        <div class="eyebrow">GATE RUSH · SKYBRIDGE</div>
         <h1 class="game-title">算术军团</h1>
-        <p class="game-lead">射击红门反转为增益门，引爆炸药桶清屏，集结钢铁军团决战终点巨型机甲！</p>
-        <div class="feature-tags" aria-hidden="true">
-          <span class="ftag ftag-green">射击充能反转门</span>
-          <span class="ftag ftag-amber">连锁爆桶清屏</span>
-          <span class="ftag ftag-cyan">巨型机甲 Boss</span>
-        </div>
-        <button id="btn-start" type="button" class="btn-primary">出击冲锋</button>
-        <div class="controls-hint">
-          <span>单指滑屏 / <kbd>A</kbd><kbd>D</kbd> <kbd>←</kbd><kbd>→</kbd> 变道</span>
-          <span><kbd>Space</kbd> 超载齐射</span>
-          <span><kbd>R</kbd> 重开</span>
-        </div>
+        <p class="game-lead">滑屏集结瓷甲军团 · 击穿算术门 · 决战黑曜巨神</p>
+      </div>
+      <div class="title-footer">
+        <button
+          id="btn-start"
+          type="button"
+          class="btn-primary"
+          data-pressmake-start="true"
+          data-pm-control="start"
+        >出击冲锋</button>
+        <div class="controls-hint">单指滑屏 / A D 变道 · Space 齐射</div>
       </div>
     </section>
 
+    <!-- Frameless Apple Craft Gameplay HUD (Zero Black Capsule Boxes!) -->
     <section id="hud" class="hud" aria-label="Gameplay HUD" hidden>
-      <div class="hud-top-row">
-        <div class="hud-left">
-          <div class="hud-pill hud-squad-pill">
-            <span class="ring-dot"></span>
-            <span id="hud-squad">军团 6</span>
+      <div class="gr-hud-top">
+        <div class="gr-squad-stat" data-pm-hud="squad">
+          <div class="gr-squad-row">
+            <svg class="gr-squad-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="7" r="4" />
+              <path d="M5.5 21a6.5 6.5 0 0 1 13 0" />
+            </svg>
+            <span id="hud-squad" class="gr-squad-num">6</span>
           </div>
-          <div class="hud-pill hud-score-pill">
-            <span id="hud-score">0</span>
-            <small>分</small>
+          <div class="gr-sub-row">
+            <span id="hud-score" class="gr-pts">0 PTS</span>
+            <span id="hud-weapon" class="gr-tier" hidden>LV.1</span>
           </div>
-          <div class="hud-pill hud-weapon-pill" id="hud-weapon">LV.1</div>
         </div>
-        <div class="hud-right">
-          <div class="hud-pill boost-meter">
-            <span>齐射</span>
-            <div class="bar"><div id="hud-boost-fill" class="bar-fill"></div></div>
-          </div>
-          <button id="btn-hud-mute" type="button" class="hud-icon-btn" title="静音切换 (M)" aria-label="静音切换">
-            <svg class="icon-svg icon-sound-on" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/></svg>
-            <svg class="icon-svg icon-sound-off" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>
+
+        <div class="gr-top-icons">
+          <button
+            id="btn-hud-mute"
+            type="button"
+            class="hud-icon-btn"
+            title="静音切换 (M)"
+            aria-label="静音切换"
+          >
+            <svg class="icon-svg icon-sound-on" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            </svg>
+            <svg class="icon-svg icon-sound-off" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="22" y1="9" x2="16" y2="15" />
+              <line x1="16" y1="9" x2="22" y2="15" />
+            </svg>
           </button>
-          <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="重开 (R)" aria-label="重开">↻</button>
+          <button
+            id="btn-hud-restart"
+            type="button"
+            class="hud-icon-btn"
+            data-pm-action="restart"
+            title="重开 (R)"
+            aria-label="重开"
+          >
+            <svg class="icon-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+          </button>
         </div>
       </div>
 
-      <div class="hud-progress-wrap" aria-label="Stage Progress">
-        <div class="hud-progress-track">
-          <div id="hud-progress-fill" class="hud-progress-fill"></div>
+      <!-- Minimal Center Stage Hairline + Obsidian Titan 5px Vitality Bar (120ms delayed white trail!) -->
+      <div class="gr-boss-hud" data-pm-hud="progress">
+        <span id="hud-boss-label" class="gr-boss-label" hidden>OBSIDIAN TITAN</span>
+        <div id="hud-boss-track" class="gr-hp-track" hidden>
+          <div id="hud-boss-trail" class="gr-hp-trail"></div>
+          <div id="hud-boss-fill" class="gr-hp-fill"></div>
         </div>
-        <span class="hud-boss-pin" aria-hidden="true">
-          <svg viewBox="0 0 20 20" width="13" height="13" fill="currentColor"><path d="M10 2C5.8 2 3 4.8 3 8.8c0 2.3 1.1 4.1 2.7 5.2L6 17.5h8l.3-3.5C15.9 12.9 17 11.1 17 8.8 17 4.8 14.2 2 10 2zm-2.7 8.4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5.4 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>
-        </span>
-        <span id="hud-progress" class="hud-progress-pct">0%</span>
+        <div class="gr-stage-line" aria-label="Stage Progress">
+          <div id="hud-progress-fill" class="gr-stage-fill"></div>
+        </div>
       </div>
 
-      <div id="hud-toast" class="hud-toast" hidden></div>
+      <div id="hud-toast" class="hud-toast" data-pm-decorative="true" hidden></div>
     </section>
 
-    <section id="overlay-end" class="overlay overlay-center" aria-label="Run Summary" hidden>
+    <!-- 2-Second Diegetic Whisper Gesture Hint (NO ugly arrow buttons!) -->
+    <div id="gesture-hint" class="gr-gesture-hint" data-pm-decorative="true" aria-hidden="true" hidden>
+      <div class="gr-drag-rail"><div class="gr-drag-dot"></div></div>
+      <span class="gr-drag-text">左右滑动带领军团</span>
+    </div>
+
+    <!-- Single Contextual Brass-Amber Overdrive Orb + Invisible One-Thumb Gesture Zone -->
+    <div id="touch-controls" class="touch-controls" hidden>
+      <div
+        id="touch-right"
+        class="touch-steer-zone"
+        data-pm-gesture-zone="one-thumb-drag-steer"
+        aria-label="单指滑屏走位区"
+      ></div>
+      <button
+        id="touch-boost"
+        type="button"
+        class="gr-ult-orb"
+        data-pm-control="boost"
+        data-pm-action="boost"
+        data-ready="true"
+        aria-label="齐射"
+      >
+        <svg class="gr-ult-ring" viewBox="0 0 58 58" aria-hidden="true">
+          <circle class="gr-ult-ring-bg" cx="29" cy="29" r="26" />
+          <circle id="hud-boost-ring" class="gr-ult-ring-fill" cx="29" cy="29" r="26" />
+        </svg>
+        <svg class="gr-ult-bolt" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+        </svg>
+        <span class="gr-ult-label">齐射</span>
+      </button>
+    </div>
+
+    <!-- Run Summary Modal -->
+    <section id="overlay-end" class="overlay overlay-center" role="dialog" aria-modal="true" aria-label="Run Summary" hidden>
       <div class="modal-card">
-        <div id="end-eyebrow" class="eyebrow">STAGE COMPLETE</div>
-        <h2 id="end-title">攻破巨型机甲要塞！</h2>
+        <div id="end-eyebrow" class="eyebrow">TITAN FORTRESS BREACHED</div>
+        <h2 id="end-title">击破黑曜巨神！</h2>
         <div class="end-grid">
           <div class="end-tile">
             <small>总分</small>
@@ -92,17 +158,9 @@
           </div>
         </div>
         <p id="end-stats" class="end-stats"></p>
-        <button id="btn-restart" type="button" class="btn-primary">再来一局</button>
+        <button id="btn-restart" type="button" class="btn-primary" data-pm-action="restart">再来一局</button>
       </div>
     </section>
-
-    <div id="touch-controls" class="touch-controls" hidden>
-      <div class="touch-left">
-        <button id="touch-left" type="button" class="touch-btn" aria-label="左移">◀</button>
-        <button id="touch-right" type="button" class="touch-btn" aria-label="右移">▶</button>
-      </div>
-      <button id="touch-boost" type="button" class="touch-btn touch-boost" aria-label="齐射">齐射</button>
-    </div>
   </main>
   <script type="module" src="./assets/main.js"></script>
 </body>

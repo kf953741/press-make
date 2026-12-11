@@ -20,7 +20,15 @@ import {
   type SimInput,
   type WeaponCrate,
 } from "./sim.js";
-import { bakeGateRushSprites } from "./sprites.js";
+import { bakeGateRushFxTextures } from "./sprites.js";
+
+export interface GateRushAssetUrls {
+  skybridgeBg?: string;
+  heroTrooper?: string;
+  enemyTrooper?: string;
+  titanBoss?: string;
+  tacticalBarrel?: string;
+}
 
 export interface ProjectedObject {
   sceneId: string;
@@ -78,6 +86,7 @@ interface FloatingCallout {
 
 interface TrooperVisual {
   sprite: Phaser.GameObjects.Image;
+  shadow: Phaser.GameObjects.Image;
   ox: number;
   oy: number;
   vx: number;
@@ -94,11 +103,41 @@ interface ScreenProjection {
   k: number;
 }
 
-const VIEW_DEPTH = 960;
-const PERSP_STRENGTH = 0.74;
-const K_HORIZON = 1 / (1 + PERSP_STRENGTH);
-const MAX_VISIBLE_TROOPERS = 36;
-const MAX_PARTICLES = 260;
+interface BridgeLayout {
+  cx: number;
+  bgW: number;
+  bgH: number;
+  roadHalfAtBase: number;
+  roadScale: number;
+  baseY: number;
+  vpY: number;
+  isWide: boolean;
+}
+
+const VIEW_DEPTH = 900;
+const PERSP_STRENGTH = 1.65;
+const FAR_CLIP_DZ = 820;
+const BOSS_FAR_CLIP_DZ = 1120;
+const NEAR_CLIP_DZ = -210;
+const MAX_VISIBLE_TROOPERS = 34;
+const MAX_PARTICLES = 240;
+const SKYBRIDGE_ASPECT = 720 / 1280;
+
+// Curated staggered diamond/chevron formation ranks (mirrors the approved mockup phalanx!)
+const FORMATION_SLOTS: ReadonlyArray<readonly [number, number]> = [
+  [0, -28],
+  [-20, -14], [20, -14],
+  [-38, 0], [0, 0], [38, 0],
+  [-52, 15], [-18, 15], [18, 15], [52, 15],
+  [-42, 30], [-14, 30], [14, 30], [42, 30],
+  [-28, 45], [0, 45], [28, 45],
+  [-58, 28], [58, 28],
+  [-50, 44], [50, 44],
+  [-34, 58], [-11, 58], [11, 58], [34, 58],
+  [-56, 56], [56, 56],
+  [-44, 70], [-22, 70], [0, 70], [22, 70], [44, 70],
+  [-30, 82], [30, 82],
+];
 
 function parseHexColor(hex: string | undefined, fallback: number): number {
   if (!hex) return fallback;
@@ -169,23 +208,29 @@ function blendRenderSnapshot(
 }
 
 export class GateRushScene extends Phaser.Scene {
+  private readonly assetUrls: GateRushAssetUrls;
+
+  private duskSkyImg?: Phaser.GameObjects.Image;
+  private skybridgeImg?: Phaser.GameObjects.Image;
+  private damageVignetteImg?: Phaser.GameObjects.Image;
   private bgGfx!: Phaser.GameObjects.Graphics;
+  private roadFxGfx!: Phaser.GameObjects.Graphics;
   private worldGfx!: Phaser.GameObjects.Graphics;
-  private uiGfx!: Phaser.GameObjects.Graphics;
   private fxGfx!: Phaser.GameObjects.Graphics;
+  private uiGfx!: Phaser.GameObjects.Graphics;
 
   private labels: Phaser.GameObjects.Text[] = [];
   private trooperPool: TrooperVisual[] = [];
   private enemyPool: Phaser.GameObjects.Image[] = [];
   private propPool: Phaser.GameObjects.Image[] = [];
+  private shadowPool: Phaser.GameObjects.Image[] = [];
   private boltPool: Phaser.GameObjects.Image[] = [];
   private glowPool: Phaser.GameObjects.Image[] = [];
+  private mistPool: Phaser.GameObjects.Image[] = [];
   private callouts: FloatingCallout[] = [];
 
-  private bossChassis!: Phaser.GameObjects.Image;
-  private bossArmL!: Phaser.GameObjects.Image;
-  private bossArmR!: Phaser.GameObjects.Image;
-  private squadBadge!: Phaser.GameObjects.Text;
+  private bossSprite!: Phaser.GameObjects.Image;
+  private bossShadow!: Phaser.GameObjects.Image;
 
   private readonly particles: Particle[] = Array.from({ length: MAX_PARTICLES }, () => ({
     active: false,
@@ -217,11 +262,9 @@ export class GateRushScene extends Phaser.Scene {
   private prevPlayerX = 0;
   private smoothLean = 0;
   private prevSquadCount = 0;
-  private badgePop = 0;
   private muzzleFlashAlpha = 0;
   private damageVignette = 0;
-  private bossRecoilL = 0;
-  private bossRecoilR = 0;
+  private bossRecoil = 0;
   private bossSalvoCountPrev = 0;
   private gateRipples: Array<{ x: number; y: number; color: number; age: number; life: number }> = [];
 
@@ -229,12 +272,13 @@ export class GateRushScene extends Phaser.Scene {
     private readonly sim: GateRushSim,
     private readonly readInput: () => SimInput,
     private readonly onEvents: (events: SimEvent[]) => void,
-    private readonly heroUrl?: string,
+    assets?: GateRushAssetUrls | string,
   ) {
     super("GateRushScene");
+    this.assetUrls = typeof assets === "string" ? { heroTrooper: assets } : (assets ?? {});
     this.juice = createJuice2D<SimInput>({
       reducedMotion: sim.tuning.reducedMotion,
-      shake: { maxOffsetX: 11, maxOffsetY: 9, maxAngleRad: 0.015, decayPerSec: 2.8, frequencyHz: 32 },
+      shake: { maxOffsetX: 10, maxOffsetY: 8, maxAngleRad: 0.012, decayPerSec: 3.1, frequencyHz: 30 },
     });
     this.presentation = createFixedStepPresentation(
       captureRenderSnapshot(sim),
@@ -245,38 +289,54 @@ export class GateRushScene extends Phaser.Scene {
   }
 
   preload(): void {
-    if (this.heroUrl) this.load.image("hero-trooper", this.heroUrl);
+    if (this.assetUrls.skybridgeBg) this.load.image("skybridge-bg", this.assetUrls.skybridgeBg);
+    if (this.assetUrls.heroTrooper) this.load.image("hero-trooper", this.assetUrls.heroTrooper);
+    if (this.assetUrls.enemyTrooper) this.load.image("enemy-trooper", this.assetUrls.enemyTrooper);
+    if (this.assetUrls.titanBoss) this.load.image("titan-boss", this.assetUrls.titanBoss);
+    if (this.assetUrls.tacticalBarrel) this.load.image("tactical-barrel", this.assetUrls.tacticalBarrel);
   }
 
   create(): void {
-    bakeGateRushSprites(this);
+    bakeGateRushFxTextures(this);
     if (this.textures.exists("hero-trooper")) this.heroLoaded = true;
 
     this.bgGfx = this.add.graphics().setDepth(0);
-    this.worldGfx = this.add.graphics().setDepth(4);
+    if (this.textures.exists("fx-dusk-sky")) {
+      this.duskSkyImg = this.add.image(0, 0, "fx-dusk-sky").setDepth(0.2);
+    }
+
+    if (this.textures.exists("skybridge-bg")) {
+      this.skybridgeImg = this.add.image(0, 0, "skybridge-bg").setDepth(1);
+    }
+
+    this.roadFxGfx = this.add.graphics().setDepth(2);
+    this.worldGfx = this.add.graphics().setDepth(4.5);
     this.fxGfx = this.add.graphics().setDepth(16);
     this.uiGfx = this.add.graphics().setDepth(18);
 
-    this.bossChassis = this.add.image(0, 0, "boss-chassis").setDepth(9).setVisible(false);
-    this.bossArmL = this.add.image(0, 0, "boss-arm-l").setDepth(10).setVisible(false);
-    this.bossArmR = this.add.image(0, 0, "boss-arm-r").setDepth(10).setVisible(false);
+    if (this.textures.exists("fx-damage-vignette")) {
+      this.damageVignetteImg = this.add.image(0, 0, "fx-damage-vignette").setDepth(19).setVisible(false);
+    }
 
-    this.squadBadge = this.add
-      .text(0, 0, String(this.sim.state.squad), {
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', sans-serif",
-        fontSize: "17px",
-        fontStyle: "900",
-        color: "#ffffff",
-        stroke: "#06152d",
-        strokeThickness: 4,
-      })
-      .setOrigin(0.5)
-      .setDepth(21);
+    // Subtle aerial cloud wisps flanking the skybridge
+    for (let i = 0; i < 6; i++) {
+      const mist = this.add.image(0, 0, "fx-mist").setDepth(2.5).setVisible(false);
+      this.mistPool.push(mist);
+    }
 
+    // Obsidian Titan Boss real sprite + grounded contact shadow
+    const bossTexKey = this.textures.exists("titan-boss") ? "titan-boss" : "fx-glow";
+    this.bossShadow = this.add.image(0, 0, "fx-shadow").setDepth(7.8).setVisible(false);
+    this.bossSprite = this.add.image(0, 0, bossTexKey).setOrigin(0.5, 0.92).setDepth(9.5).setVisible(false);
+
+    // Porcelain & blue armored trooper pool (real transparent sprite + soft contact shadow)
+    const heroTexKey = this.textures.exists("hero-trooper") ? "hero-trooper" : "fx-glow";
     for (let i = 0; i < MAX_VISIBLE_TROOPERS; i++) {
-      const sprite = this.add.image(0, 0, "trooper-t0-f0").setDepth(11).setVisible(false);
+      const shadow = this.add.image(0, 0, "fx-shadow").setDepth(10.5).setVisible(false);
+      const sprite = this.add.image(0, 0, heroTexKey).setOrigin(0.5, 0.88).setDepth(11).setVisible(false);
       this.trooperPool.push({
         sprite,
+        shadow,
         ox: 0,
         oy: 0,
         vx: 0,
@@ -284,11 +344,11 @@ export class GateRushScene extends Phaser.Scene {
         spawnScale: 1,
         spawnVel: 0,
         recoil: 0,
-        phaseOffset: (i * 0.73) % 4,
+        phaseOffset: (i * 1.17) % (Math.PI * 2),
       });
     }
 
-    this.cameras.main.setBackgroundColor("#070f26");
+    this.cameras.main.setBackgroundColor("#141926");
     this.sceneReady = true;
     this.resetPresentation();
   }
@@ -309,6 +369,10 @@ export class GateRushScene extends Phaser.Scene {
     return this.juice;
   }
 
+  private isWebGlRenderer(): boolean {
+    return this.game?.renderer?.type === Phaser.WEBGL;
+  }
+
   syncPresentationToSim(): void {
     this.presentation.reset(captureRenderSnapshot(this.sim));
     this.prevPlayerX = this.sim.state.player.x;
@@ -321,11 +385,9 @@ export class GateRushScene extends Phaser.Scene {
     this.prevPlayerX = this.sim.state.player.x;
     this.smoothLean = 0;
     this.prevSquadCount = this.sim.state.squad;
-    this.badgePop = 0;
     this.muzzleFlashAlpha = 0;
     this.damageVignette = 0;
-    this.bossRecoilL = 0;
-    this.bossRecoilR = 0;
+    this.bossRecoil = 0;
     this.bossSalvoCountPrev = 0;
     this.gateRipples.length = 0;
     for (const p of this.particles) p.active = false;
@@ -365,35 +427,34 @@ export class GateRushScene extends Phaser.Scene {
 
       if (ev.detail === "shot") {
         this.muzzleFlashAlpha = 1;
-        for (const t of this.trooperPool) t.recoil = 3.2;
+        for (const t of this.trooperPool) t.recoil = 2.4;
         continue;
       }
 
       if (ev.detail === "gate_charge") {
         if (!this.sim.tuning.reducedMotion) {
           if (this.gateRipples.length >= 5) this.gateRipples.shift();
-          this.gateRipples.push({ x: pt.sx, y: pt.sy, color: 0x7dd3fc, age: 0, life: 0.22 });
-          this.spawnBurst(pt.sx, pt.sy, 3, [0x7dd3fc, 0xffffff, 0xffe066], "spark", 70, 165, 0.2);
+          this.gateRipples.push({ x: pt.sx, y: pt.sy - 24 * pt.k, color: 0x7dd3fc, age: 0, life: 0.22 });
+          this.spawnBurst(pt.sx, pt.sy - 24 * pt.k, 3, [0x7dd3fc, 0xe0f2fe, 0xf5b95b], "spark", 65, 150, 0.2);
         }
         continue;
       }
 
       if (ev.detail === "gate_flip") {
-        this.juice.shake.addTrauma(0.22);
-        this.spawnRing(pt.sx, pt.sy, 68 * pt.k, 0x2ed573, 0.34);
-        this.spawnBurst(pt.sx, pt.sy, 16, [0x2ed573, 0x7dd3fc, 0xffffff, 0xffe066], "spark", 120, 290, 0.38);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 18, ev.label, ev.color ?? "#2ED573", 1.15);
+        this.juice.shake.addTrauma(0.2);
+        this.spawnRing(pt.sx, pt.sy - 26 * pt.k, 68 * pt.k, 0x34d399, 0.34);
+        this.spawnBurst(pt.sx, pt.sy - 26 * pt.k, 14, [0x5eead4, 0x7dd3fc, 0xffffff, 0xfde68a], "spark", 110, 260, 0.36);
+        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 32 * pt.k, ev.label, "#6EE7B7", 1.08);
         continue;
       }
 
       if (ev.detail === "gate_buff" || ev.detail === "gate_weapon") {
-        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(28);
-        this.juice.shake.addTrauma(ev.detail === "gate_weapon" ? 0.32 : 0.2);
-        const col = parseHexColor(ev.color, 0x2ed573);
-        this.spawnRing(pt.sx, pt.sy, 86 * pt.k, col, 0.36);
-        this.spawnBurst(pt.sx, pt.sy, 18, [col, 0xffffff, 0xbae6fd], "shard", 110, 270, 0.44);
-        this.badgePop = 1;
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 26, ev.label, ev.color ?? "#2ED573", 1.28);
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(24);
+        this.juice.shake.addTrauma(ev.detail === "gate_weapon" ? 0.28 : 0.16);
+        const col = parseHexColor(ev.color, 0x34d399);
+        this.spawnRing(pt.sx, pt.sy - 20 * pt.k, 82 * pt.k, col, 0.36);
+        this.spawnBurst(pt.sx, pt.sy - 20 * pt.k, 16, [col, 0xe0f2fe, 0xffffff], "shard", 95, 240, 0.42);
+        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label, ev.color ?? "#7DD3FC", 1.18);
         continue;
       }
 
@@ -401,114 +462,127 @@ export class GateRushScene extends Phaser.Scene {
         if (!this.sim.tuning.reducedMotion) {
           const sparkCols =
             ev.detail === "crate_hit"
-              ? [0xffe066, 0xffffff]
+              ? [0xf5b95b, 0xfff7d6]
               : ev.detail === "barrel_hit"
-                ? [0xfb923c, 0xfef08a]
-                : [0xfda4af, 0xffe066, 0xffffff];
-          this.spawnBurst(pt.sx, pt.sy, ev.detail === "boss_hit" ? 5 : 3, sparkCols, "spark", 70, 180, 0.22);
+                ? [0xf59e0b, 0xfef3c7]
+                : [0xf5b95b, 0x7dd3fc, 0xffffff];
+          this.spawnBurst(pt.sx, pt.sy - 18 * pt.k, ev.detail === "boss_hit" ? 5 : 3, sparkCols, "spark", 65, 165, 0.22);
         }
         continue;
       }
 
       if (ev.detail === "barrel_explode") {
-        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(38);
-        this.juice.shake.addTrauma(0.62);
-        this.spawnRing(pt.sx, pt.sy, 130 * pt.k, 0xff9f43, 0.38);
-        this.spawnRing(pt.sx, pt.sy, 88 * pt.k, 0xfef08a, 0.26);
-        this.spawnBurst(pt.sx, pt.sy, 26, [0xff6b35, 0xfacc15, 0xef4444, 0xffffff], "fire", 90, 310, 0.48);
-        this.spawnBurst(pt.sx, pt.sy, 18, [0xfef08a, 0xff9f43], "spark", 150, 380, 0.36);
-        this.spawnCallout(pt.sx, pt.sy - 28, ev.label ?? "BOOM!!", "#FFE066", 1.38);
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(36);
+        this.juice.shake.addTrauma(0.58);
+        this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 126 * pt.k, 0xf59e0b, 0.38);
+        this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 82 * pt.k, 0xfef3c7, 0.26);
+        this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 22, [0xe86b3a, 0xf5b95b, 0xd97706, 0xfff7ed], "fire", 85, 280, 0.46);
+        this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 16, [0xfef3c7, 0xf59e0b], "spark", 140, 340, 0.34);
+        this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, ev.label ?? "BOOM!!", "#FDE68A", 1.24);
         continue;
       }
 
       if (ev.detail === "weapon_upgrade") {
-        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(34);
-        this.juice.shake.addTrauma(0.34);
-        this.spawnRing(pt.sx, pt.sy, 96 * pt.k, 0xffe066, 0.4);
-        this.spawnBurst(pt.sx, pt.sy, 22, [0xffe066, 0x38bdf8, 0xffffff], "spark", 120, 300, 0.45);
-        this.spawnCallout(pt.sx, pt.sy - 28, ev.label ?? "火力升级!", "#FFE066", 1.32);
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(30);
+        this.juice.shake.addTrauma(0.3);
+        this.spawnRing(pt.sx, pt.sy - 18 * pt.k, 90 * pt.k, 0xf5b95b, 0.38);
+        this.spawnBurst(pt.sx, pt.sy - 18 * pt.k, 18, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 105, 270, 0.44);
+        this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label ?? "火力升级!", "#FDE68A", 1.22);
         continue;
       }
 
       if (ev.detail === "enemy_defeat") {
-        this.juice.shake.addTrauma(0.24);
-        this.spawnRing(pt.sx, pt.sy, 64 * pt.k, 0xff6374, 0.3);
-        this.spawnBurst(pt.sx, pt.sy, 18, [0xff6374, 0xfacc15, 0xffffff], "shard", 95, 250, 0.4);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 20, ev.label, "#7DD3FC", 1.08);
+        this.juice.shake.addTrauma(0.22);
+        this.spawnRing(pt.sx, pt.sy - 16 * pt.k, 58 * pt.k, 0xe86b3a, 0.3);
+        this.spawnBurst(pt.sx, pt.sy - 16 * pt.k, 14, [0xe86b3a, 0xf5b95b, 0xfff7ed], "shard", 85, 220, 0.38);
+        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 26 * pt.k, ev.label, "#BAE6FD", 1.02);
         continue;
       }
 
       if (ev.detail === "boss_shield_break") {
-        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(42);
-        this.juice.shake.addTrauma(0.55);
-        this.spawnRing(pt.sx, pt.sy, 140 * pt.k, 0x38bdf8, 0.45);
-        this.spawnBurst(pt.sx, pt.sy, 28, [0x38bdf8, 0xbae6fd, 0xffffff, 0xffe066], "shard", 130, 340, 0.56);
-        this.spawnCallout(pt.sx, pt.sy - 40, "SHIELD BREAK!", "#7DD3FC", 1.36);
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(40);
+        this.juice.shake.addTrauma(0.5);
+        this.spawnRing(pt.sx, pt.sy - 60 * pt.k, 136 * pt.k, 0x7dd3fc, 0.44);
+        this.spawnBurst(pt.sx, pt.sy - 60 * pt.k, 24, [0x7dd3fc, 0xe0f2fe, 0xffffff, 0xf5b95b], "shard", 120, 320, 0.54);
+        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "SHIELD BREAK", "#BAE6FD", 1.24);
         continue;
       }
 
       if (ev.detail === "boss_defeat") {
         if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(45);
-        this.juice.shake.addTrauma(0.85);
-        this.spawnRing(pt.sx, pt.sy, 175 * pt.k, 0xffe066, 0.52);
-        this.spawnRing(pt.sx, pt.sy, 125 * pt.k, 0xff6374, 0.4);
-        this.spawnBurst(pt.sx, pt.sy, 38, [0xff6b35, 0xfacc15, 0xef4444, 0xffffff], "fire", 100, 360, 0.65);
-        this.spawnBurst(pt.sx, pt.sy, 32, [0xffe066, 0x38bdf8, 0x2ed573, 0xff6374], "confetti", 140, 380, 0.85);
-        this.spawnCallout(pt.sx, pt.sy - 46, "BOSS 击破!!", "#FFE066", 1.52);
+        this.juice.shake.addTrauma(0.8);
+        this.spawnRing(pt.sx, pt.sy - 64 * pt.k, 170 * pt.k, 0xf5b95b, 0.52);
+        this.spawnRing(pt.sx, pt.sy - 64 * pt.k, 118 * pt.k, 0xe86b3a, 0.4);
+        this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 32, [0xe86b3a, 0xf5b95b, 0xfef3c7, 0xffffff], "fire", 90, 320, 0.62);
+        this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 26, [0xf5b95b, 0x7dd3fc, 0x5eead4, 0xffffff], "shard", 130, 340, 0.8);
+        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "巨神击破", "#FDE68A", 1.38);
         continue;
       }
 
       if (ev.event === "boost") {
-        this.juice.shake.addTrauma(0.28);
-        this.spawnRing(pt.sx, pt.sy, 110, 0xffe066, 0.36);
-        this.spawnBurst(pt.sx, pt.sy, 18, [0xffe066, 0x38bdf8, 0xffffff], "spark", 120, 310, 0.36);
-        this.spawnCallout(pt.sx, pt.sy - 42, "OVERDRIVE!!", "#FFE066", 1.35);
+        this.juice.shake.addTrauma(0.24);
+        this.spawnRing(pt.sx, pt.sy, 102, 0xf5b95b, 0.36);
+        this.spawnBurst(pt.sx, pt.sy, 16, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 110, 280, 0.36);
+        this.spawnCallout(pt.sx, pt.sy - 54, "OVERDRIVE", "#FDE68A", 1.22);
         continue;
       }
 
       if (ev.event === "hazard_hit") {
-        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(32);
-        this.juice.shake.addTrauma(0.5);
-        this.damageVignette = this.sim.tuning.reducedMotion ? 0.16 : 0.48;
-        this.badgePop = 0.85;
-        this.spawnRing(pt.sx, pt.sy, 72 * pt.k, 0xff6374, 0.32);
-        this.spawnBurst(pt.sx, pt.sy, 16, [0xff6374, 0x38bdf8, 0xffffff], "shard", 95, 250, 0.38);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 28, ev.label, "#FF6374", 1.24);
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(28);
+        this.juice.shake.addTrauma(0.45);
+        this.damageVignette = this.sim.tuning.reducedMotion ? 0.14 : 0.42;
+        this.spawnRing(pt.sx, pt.sy, 68 * pt.k, 0xe86b3a, 0.32);
+        this.spawnBurst(pt.sx, pt.sy, 14, [0xe86b3a, 0x7dd3fc, 0xffffff], "shard", 85, 220, 0.36);
+        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 36, ev.label, "#FCA5A5", 1.15);
         continue;
       }
 
       if (ev.event === "run_clear") {
-        this.spawnBurst(cam.width * 0.5, cam.height * 0.34, 44, [0xffe066, 0x38bdf8, 0x2ed573, 0xf472b6], "confetti", 120, 360, 1.1);
+        this.spawnBurst(cam.width * 0.5, cam.height * 0.34, 34, [0xf5b95b, 0x7dd3fc, 0x5eead4, 0xffffff], "confetti", 110, 320, 1.0);
         continue;
       }
     }
   }
 
-  private baseScale(): number {
+  private bridgeLayout(): BridgeLayout {
     const cam = this.cameras.main;
-    const effectiveW = Math.min(cam.width, cam.height * 0.58);
-    return Math.min(1.22, Math.max(0.84, effectiveW / 332));
+    const aspect = cam.width / Math.max(1, cam.height);
+    const isWide = aspect > SKYBRIDGE_ASPECT + 0.04;
+    const bgH = cam.height;
+    const bgW = isWide ? bgH * SKYBRIDGE_ASPECT : Math.max(cam.width, bgH * SKYBRIDGE_ASPECT);
+    const roadHalfAtBase = bgW * 0.342;
+    return {
+      cx: cam.width * 0.5,
+      bgW,
+      bgH,
+      roadHalfAtBase,
+      roadScale: roadHalfAtBase / LANE_HALF_W,
+      baseY: cam.height * 0.77,
+      vpY: -cam.height * 0.03,
+      isWide,
+    };
   }
 
+  /**
+   * True pinhole perspective aligned to the curated 9:16 skybridge stone deck
+   * (`vpY = -0.03 * H`, `baseY = 0.77 * H`, `halfW(y) = 0.342 * bgW * k`).
+   */
   private projectPoint(
     wx: number,
     wy: number,
     camY: number,
     shakeX: number,
     shakeY: number,
+    layout?: BridgeLayout,
   ): ScreenProjection {
-    const cam = this.cameras.main;
-    const cx = cam.width * 0.5;
-    const horizonY = cam.height * 0.08;
-    const baseY = cam.height * 0.77;
+    const L = layout ?? this.bridgeLayout();
     const dz = wy - camY;
     const t = dz / VIEW_DEPTH;
-    const clampedT = Math.max(-0.32, t);
+    const clampedT = Math.max(-0.22, t);
     const k = 1 / (1 + clampedT * PERSP_STRENGTH);
-    const progressY = (1 - k) / (1 - K_HORIZON);
-    const extraBehindY = t < -0.32 ? (-0.32 - t) * cam.height * 2.2 : 0;
-    const sy = baseY - (baseY - horizonY) * progressY + extraBehindY + shakeY;
-    const sx = cx + wx * this.baseScale() * k + shakeX;
+    const extraBehindY = t < -0.22 ? (-0.22 - t) * L.bgH * 1.8 : 0;
+    const sy = L.vpY + (L.baseY - L.vpY) * k + extraBehindY + shakeY;
+    const sx = L.cx + (wx / LANE_HALF_W) * L.roadHalfAtBase * k + shakeX;
     return { sx, sy, k };
   }
 
@@ -517,24 +591,29 @@ export class GateRushScene extends Phaser.Scene {
     camY: number,
     shakeX: number,
     shakeY: number,
-  ): { x: number; y: number; w: number; h: number; k: number } {
+    layout?: BridgeLayout,
+  ): { x: number; y: number; w: number; h: number; k: number; baseSy: number } {
+    const L = layout ?? this.bridgeLayout();
     const centerX = gate.side === "left" ? -74 : 74;
-    const pt = this.projectPoint(centerX, gate.y, camY, shakeX, shakeY);
-    const bounce = gate.bounceTicks > 0 ? 1 + (gate.bounceTicks / 7) * 0.085 : 1;
-    const w = 138 * this.baseScale() * pt.k * bounce;
-    const h = 58 * pt.k * bounce;
-    return { x: pt.sx - w * 0.5, y: pt.sy - h * 0.78, w, h, k: pt.k };
+    const pt = this.projectPoint(centerX, gate.y, camY, shakeX, shakeY, L);
+    const bounce = gate.bounceTicks > 0 ? 1 + (gate.bounceTicks / 7) * 0.065 : 1;
+    const w = 132 * L.roadScale * pt.k * bounce;
+    const h = 104 * L.roadScale * pt.k * bounce;
+    return { x: pt.sx - w * 0.5, y: pt.sy - h, w, h, k: pt.k, baseSy: pt.sy };
   }
 
   private formationOffset(index: number, totalSquad: number): { x: number; y: number } {
-    if (index === 0) return { x: 0, y: -4 };
+    const preset = FORMATION_SLOTS[index];
+    const compact = totalSquad > 22 ? 0.86 : totalSquad > 12 ? 0.94 : 1;
+    if (preset) {
+      return { x: preset[0] * compact, y: preset[1] * compact };
+    }
     const ring = Math.floor(Math.sqrt(index));
     const ang = index * 2.3999632;
-    const compact = totalSquad > 24 ? 0.88 : 1;
-    const r = (9 + ring * 7.8) * compact;
+    const r = (10 + ring * 8.5) * compact;
     return {
-      x: Math.cos(ang) * r * 1.12,
-      y: Math.sin(ang) * r * 0.64 + 6,
+      x: Math.cos(ang) * r * 1.15,
+      y: Math.sin(ang) * r * 0.62 + 16,
     };
   }
 
@@ -568,12 +647,12 @@ export class GateRushScene extends Phaser.Scene {
   private stepPresentationEffects(dt: number, pose: Readonly<RenderSnapshot>): void {
     const s = this.sim.state;
 
-    // Smooth lateral tilt & spring swarm formation (120Hz continuous!)
+    // 120Hz smooth lateral bank & spring phalanx settling
     const rawVx = dt > 0 ? (pose.playerX - this.prevPlayerX) / dt : 0;
     this.prevPlayerX = pose.playerX;
     const targetLean = this.sim.tuning.reducedMotion
       ? 0
-      : Math.max(-0.22, Math.min(0.22, rawVx * 0.00065));
+      : Math.max(-0.16, Math.min(0.16, rawVx * 0.00048));
     this.smoothLean += (targetLean - this.smoothLean) * Math.min(1, dt * 16);
 
     if (s.squad > this.prevSquadCount) {
@@ -582,16 +661,15 @@ export class GateRushScene extends Phaser.Scene {
       for (let i = prevShown; i < nextShown; i++) {
         const slot = this.trooperPool[i];
         if (slot) {
-          slot.spawnScale = 0.42;
-          slot.spawnVel = 8.5;
+          slot.spawnScale = 0.45;
+          slot.spawnVel = 8.2;
         }
       }
-      this.badgePop = 1;
     }
     this.prevSquadCount = s.squad;
 
     const shown = Math.min(MAX_VISIBLE_TROOPERS, s.squad);
-    const stiffness = 220;
+    const stiffness = 210;
     const damping = 18;
     const subDt = Math.min(dt, 1 / 60);
     for (let i = 0; i < shown; i++) {
@@ -604,35 +682,27 @@ export class GateRushScene extends Phaser.Scene {
       slot.ox += slot.vx * subDt;
       slot.oy += slot.vy * subDt;
 
-      // Q-bounce spawn spring
-      const sa = (1 - slot.spawnScale) * 280 - slot.spawnVel * 16;
+      const sa = (1 - slot.spawnScale) * 260 - slot.spawnVel * 16;
       slot.spawnVel += sa * subDt;
-      slot.spawnScale = Math.max(0.1, Math.min(1.55, slot.spawnScale + slot.spawnVel * subDt));
-      slot.recoil = Math.max(0, slot.recoil - dt * 26);
+      slot.spawnScale = Math.max(0.12, Math.min(1.45, slot.spawnScale + slot.spawnVel * subDt));
+      slot.recoil = Math.max(0, slot.recoil - dt * 24);
     }
 
-    // Track Boss cannon firing for recoil animation
     if (s.bossSalvos.length > this.bossSalvoCountPrev) {
-      const newest = s.bossSalvos[s.bossSalvos.length - 1];
-      if (newest && newest.x < 0) this.bossRecoilL = 1;
-      else this.bossRecoilR = 1;
+      this.bossRecoil = 1;
     }
     this.bossSalvoCountPrev = s.bossSalvos.length;
 
-    this.bossRecoilL = Math.max(0, this.bossRecoilL - dt * 5.2);
-    this.bossRecoilR = Math.max(0, this.bossRecoilR - dt * 5.2);
-    this.badgePop = Math.max(0, this.badgePop - dt * 4.5);
+    this.bossRecoil = Math.max(0, this.bossRecoil - dt * 5.2);
     this.muzzleFlashAlpha = Math.max(0, this.muzzleFlashAlpha - dt * 11);
-    this.damageVignette = Math.max(0, this.damageVignette - dt * 1.4);
+    this.damageVignette = Math.max(0, this.damageVignette - dt * 1.45);
 
-    // Step gate ripples
     for (let i = this.gateRipples.length - 1; i >= 0; i--) {
       const rip = this.gateRipples[i]!;
       rip.age += dt;
       if (rip.age >= rip.life) this.gateRipples.splice(i, 1);
     }
 
-    // Step pooled 120Hz particles
     const dragPow = dt * 60;
     for (const p of this.particles) {
       if (!p.active) continue;
@@ -651,7 +721,6 @@ export class GateRushScene extends Phaser.Scene {
       }
     }
 
-    // Step floating callouts
     for (const c of this.callouts) {
       if (!c.active) continue;
       c.age += dt;
@@ -663,7 +732,7 @@ export class GateRushScene extends Phaser.Scene {
       c.y += c.vy * dt;
       c.vy *= Math.pow(0.92, dragPow);
       const t = c.age / c.life;
-      const pop = t < 0.14 ? 0.65 + (t / 0.14) * 0.55 : 1.2 - Math.min(0.2, (t - 0.14) * 0.5);
+      const pop = t < 0.14 ? 0.72 + (t / 0.14) * 0.42 : 1.14 - Math.min(0.14, (t - 0.14) * 0.45);
       const fade = t > 0.65 ? Math.max(0, 1 - (t - 0.65) / 0.35) : 1;
       c.node.setPosition(c.x, c.y).setScale(c.baseScale * pop).setAlpha(fade).setVisible(true);
     }
@@ -672,27 +741,36 @@ export class GateRushScene extends Phaser.Scene {
   private drawWorld(pose: Readonly<RenderSnapshot>, shakeX: number, shakeY: number): void {
     const s = this.sim.state;
     const cam = this.cameras.main;
-    const cx = cam.width * 0.5;
-    const baseScale = this.baseScale();
+    const L = this.bridgeLayout();
     const camY = pose.playerY;
     const boostActive = s.boostTicksLeft > 0;
-    const pulse = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 7.5);
+    const pulse = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 6.5);
     const addBlend = Phaser?.BlendModes?.ADD ?? 1;
+    const webgl = this.isWebGlRenderer();
 
     this.bgGfx.clear();
+    this.roadFxGfx.clear();
     this.worldGfx.clear();
     this.fxGfx.clear();
     this.uiGfx.clear();
 
     for (const lbl of this.labels) lbl.setVisible(false);
-    for (const img of this.enemyPool) img.setVisible(false);
-    for (const img of this.propPool) img.setVisible(false);
+    for (const img of this.enemyPool) {
+      img.clearTint();
+      img.setVisible(false);
+    }
+    for (const img of this.propPool) {
+      img.clearTint();
+      img.setVisible(false);
+    }
+    for (const img of this.shadowPool) img.setVisible(false);
     for (const img of this.boltPool) img.setVisible(false);
     for (const img of this.glowPool) img.setVisible(false);
 
     let lblIdx = 0;
     let enemyImgIdx = 0;
     let propImgIdx = 0;
+    let shadowImgIdx = 0;
     let boltImgIdx = 0;
     let glowImgIdx = 0;
 
@@ -701,9 +779,9 @@ export class GateRushScene extends Phaser.Scene {
       y: number,
       text: string,
       color = "#ffffff",
-      fontSize = "20px",
+      fontSize = "22px",
       depth = 14,
-      strokeColor = "#061124",
+      shadowColor = "rgba(8, 12, 22, 0.88)",
     ) => {
       let node = this.labels[lblIdx++];
       if (!node) {
@@ -711,10 +789,9 @@ export class GateRushScene extends Phaser.Scene {
           .text(x, y, text, {
             fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', sans-serif",
             fontSize,
-            fontStyle: "900",
+            fontStyle: "700",
             color,
-            stroke: strokeColor,
-            strokeThickness: 4,
+            shadow: { offsetX: 0, offsetY: 2, color: shadowColor, blur: 10, fill: true, stroke: false },
           })
           .setOrigin(0.5)
           .setDepth(depth);
@@ -725,29 +802,43 @@ export class GateRushScene extends Phaser.Scene {
         .setText(text)
         .setColor(color)
         .setFontSize(fontSize)
-        .setStroke(strokeColor, 4)
+        .setShadow(0, 2, shadowColor, 10, false, true)
         .setDepth(depth)
         .setVisible(true);
       return node;
     };
 
-    const allocEnemySprite = (key: string, x: number, y: number, scale: number, depth: number) => {
-      let img = this.enemyPool[enemyImgIdx++];
+    const allocShadow = (x: number, y: number, sx: number, sy: number, alpha: number, depth: number) => {
+      let img = this.shadowPool[shadowImgIdx++];
       if (!img) {
-        img = this.add.image(x, y, key);
-        this.enemyPool.push(img);
+        img = this.add.image(x, y, "fx-shadow");
+        this.shadowPool.push(img);
       }
-      img.setTexture(key).setPosition(x, y).setScale(scale).setDepth(depth).setVisible(true);
+      img.setPosition(x, y).setScale(sx, sy).setAlpha(alpha).setDepth(depth).setVisible(true);
       return img;
     };
 
-    const allocPropSprite = (key: string, x: number, y: number, scale: number, depth: number) => {
+    const allocEnemySprite = (key: string, x: number, y: number, scaleX: number, scaleY: number, depth: number, flash: boolean) => {
+      let img = this.enemyPool[enemyImgIdx++];
+      if (!img) {
+        img = this.add.image(x, y, key).setOrigin(0.5, 0.9);
+        this.enemyPool.push(img);
+      }
+      img.setTexture(key).setOrigin(0.5, 0.9).setPosition(x, y).setScale(scaleX, scaleY).setDepth(depth).setVisible(true);
+      if (flash && webgl) img.setTint(0xffe0c4);
+      else img.clearTint();
+      return img;
+    };
+
+    const allocPropSprite = (key: string, x: number, y: number, scale: number, depth: number, originY: number, flash: boolean) => {
       let img = this.propPool[propImgIdx++];
       if (!img) {
-        img = this.add.image(x, y, key);
+        img = this.add.image(x, y, key).setOrigin(0.5, originY);
         this.propPool.push(img);
       }
-      img.setTexture(key).setPosition(x, y).setScale(scale).setDepth(depth).setVisible(true);
+      img.setTexture(key).setOrigin(0.5, originY).setPosition(x, y).setScale(scale).setDepth(depth).setVisible(true);
+      if (flash && webgl) img.setTint(0xffe8c8);
+      else img.clearTint();
       return img;
     };
 
@@ -784,358 +875,142 @@ export class GateRushScene extends Phaser.Scene {
     };
 
     // =========================================================================
-    // 1. DEEP CYBER-HORIZON SKY, VOLUMETRIC BEAMS & MEGACITY SKYLINE
+    // 1. CURATED TWILIGHT CLOUD-SEA OBSIDIAN SKYBRIDGE BACKDROP
     // =========================================================================
-    const skyBands = [
-      0x040818, 0x07102a, 0x0b193f, 0x112457,
-      0x182f6e, 0x22367c, 0x2a3b82, 0x1e2d68,
-      0x14214d, 0x0d1739, 0x081028, 0x050a1c,
-    ] as const;
-    const bandH = Math.ceil(cam.height / skyBands.length) + 2;
-    for (let i = 0; i < skyBands.length; i++) {
-      this.bgGfx.fillStyle(skyBands[i]!, 1);
-      this.bgGfx.fillRect(0, Math.floor((cam.height / skyBands.length) * i), cam.width, bandH);
+    if (this.duskSkyImg) {
+      this.duskSkyImg
+        .setPosition(cam.width * 0.5, cam.height * 0.5)
+        .setDisplaySize(cam.width, cam.height)
+        .setVisible(true);
     }
 
-    const horizonY = cam.height * 0.08 + shakeY * 0.25;
-    // Glowing cyber-horizon atmospheric bloom behind the skyway vanishing point
-    this.bgGfx.fillStyle(0x38bdf8, 0.16);
-    this.bgGfx.fillEllipse(cx + shakeX * 0.2, horizonY + 18, cam.width * 0.92, 130);
-    this.bgGfx.fillStyle(boostActive ? 0xfacc15 : 0x818cf8, boostActive ? 0.18 : 0.14);
-    this.bgGfx.fillEllipse(cx + shakeX * 0.2, horizonY + 26, cam.width * 0.56, 86);
-
-    // Sweeping volumetric cyber searchlights in background sky (smooth 120Hz!)
-    const beamPhase = this.sim.tuning.reducedMotion ? 0.3 : this.renderTime * 0.55;
-    for (let b = 0; b < 3; b++) {
-      const originX = cam.width * (0.14 + b * 0.36);
-      const sway = Math.sin(beamPhase + b * 2.1) * 0.28;
-      const tipX = originX + Math.sin(sway) * 260;
-      const beamCol = b === 1 ? 0x38bdf8 : b === 0 ? 0xa78bfa : 0x2ed573;
-      this.bgGfx.fillStyle(beamCol, 0.055);
-      this.bgGfx.beginPath();
-      this.bgGfx.moveTo(originX - 10, cam.height * 0.42);
-      this.bgGfx.lineTo(tipX - 58, 0);
-      this.bgGfx.lineTo(tipX + 58, 0);
-      this.bgGfx.lineTo(originX + 10, cam.height * 0.42);
-      this.bgGfx.closePath();
-      this.bgGfx.fillPath();
-    }
-
-    // Parallax drifting cyber clouds / atmospheric neon haze & stars
-    const starSpan = 160;
-    const starOff = ((camY * 0.18) % starSpan + starSpan) % starSpan;
-    for (let sy = -starSpan + starOff; sy <= cam.height + starSpan; sy += starSpan) {
-      for (let sx = 24; sx < cam.width; sx += 94) {
-        this.bgGfx.fillStyle(0xbae6fd, 0.48);
-        this.bgGfx.fillCircle(sx, sy + 18, 1.8);
-        this.bgGfx.fillStyle(0xfde047, 0.42);
-        this.bgGfx.fillCircle(sx + 44, sy + 92, 1.5);
+    if (this.skybridgeImg) {
+      // On wide 16:9 desktop viewports, add soft sunlit dusk atmosphere & soft flank vignette around the 9:16 skybridge
+      if (L.isWide) {
+        allocGlow(cam.width * 0.84, cam.height * 0.24, cam.height * 0.011, 0xf3cfab, 0.24, 0.6);
+        allocGlow(cam.width * 0.16, cam.height * 0.34, cam.height * 0.009, 0x7c8ea8, 0.16, 0.6);
       }
-    }
 
-    // Horizon skyline towers framing the vanishing point
-    const towerCount = Math.max(10, Math.ceil(cam.width / 72));
-    for (let i = 0; i < towerCount; i++) {
-      const tx = (i / towerCount) * cam.width;
-      const tw = cam.width / towerCount + 6;
-      const hHash = ((i * 73 + 19) % 5) * 18 + 38;
-      const distFromCenter = Math.abs(tx + tw * 0.5 - cx) / Math.max(1, cam.width * 0.5);
-      const th = hHash * (0.65 + distFromCenter * 0.65);
-      const topY = horizonY + 38 - th;
-      this.bgGfx.fillStyle(0x0b1430, 0.92);
-      this.bgGfx.fillRect(tx, topY, tw - 4, th + 50);
-      // Neon roofline & lit cyber window dots
-      const accent = [0x38bdf8, 0xf472b6, 0x2ed573, 0xfacc15, 0x818cf8][i % 5]!;
-      this.bgGfx.fillStyle(accent, 0.68);
-      this.bgGfx.fillRect(tx + 2, topY, tw - 8, 3);
-      for (let wy = topY + 10; wy < horizonY + 26; wy += 12) {
-        this.bgGfx.fillStyle(accent, 0.34);
-        this.bgGfx.fillRect(tx + 6, wy, Math.max(8, tw * 0.34), 4);
-      }
-    }
+      this.skybridgeImg
+        .setPosition(L.cx + shakeX * 0.35, cam.height * 0.5 + shakeY * 0.35)
+        .setDisplaySize(L.bgW, L.bgH)
+        .setVisible(true);
 
-    // Side Cyber-Metropolis Aerial Vista & Passing Hover-Traffic Streaks (gorgeous 3D framing on 16:9 desktop & mobile edges!)
-    const nearLeftEdge = this.projectPoint(-LANE_HALF_W, camY, camY, shakeX, shakeY).sx;
-    const flankW = nearLeftEdge;
-    if (flankW > 20) {
-      // Deep atmospheric abyss gradient bands flanking the elevated overpass
-      this.bgGfx.fillStyle(0x050b1f, 0.55);
-      this.bgGfx.fillRect(0, horizonY + 36, cam.width, cam.height);
-
-      // Perspective-receding dark megacity rooftops & glowing neon spire windows (0.34x parallax)
-      const citySpan = 210;
-      const cityOff = ((camY * 0.34) % citySpan + citySpan) % citySpan;
-      const neonAccents = [0x38bdf8, 0xf472b6, 0x2ed573, 0xfacc15, 0x818cf8] as const;
-      let blockIdx = Math.floor((camY * 0.34) / citySpan);
-
-      for (let by = -citySpan + cityOff; by <= cam.height + citySpan; by += citySpan) {
-        const idx = ((blockIdx % neonAccents.length) + neonAccents.length) % neonAccents.length;
-        const colA = neonAccents[idx]!;
-        const colB = neonAccents[(idx + 2) % neonAccents.length]!;
-        blockIdx -= 1;
-
-        for (const side of [-1, 1] as const) {
-          const usableW = Math.max(24, flankW - 22);
-          const colW = Math.min(96, usableW * 0.36);
-          const xOuter = side < 0 ? 18 : cam.width - 18 - colW;
-          const xMid = side < 0 ? 18 + colW + 18 : cam.width - 18 - colW * 2 - 18;
-          const xInner = side < 0 ? nearLeftEdge - 28 - colW * 0.78 : cam.width - nearLeftEdge + 28;
-
-          // Deep silhouette skyscraper roofs with isometric 3D bevel face & crisp window matrix
-          const drawRoof = (rx: number, ry: number, rw: number, rh: number, accent: number) => {
-            // Side extrusion shadow (3D building height dropping into fog)
-            this.bgGfx.fillStyle(0x060d20, 0.94);
-            this.bgGfx.fillRect(rx + (side < 0 ? -6 : 6), ry + 12, rw, rh + 24);
-            // Rooftop slab
-            this.bgGfx.fillStyle(0x0c1836, 0.95);
-            this.bgGfx.fillRect(rx, ry, rw, rh);
-            // Illuminated rooftop edge trim
-            this.bgGfx.fillStyle(accent, 0.72);
-            this.bgGfx.fillRect(rx, ry, rw, 3);
-            this.bgGfx.fillStyle(accent, 0.32);
-            this.bgGfx.fillRect(side < 0 ? rx + rw - 3 : rx, ry, 3, rh);
-            // Crisp vertical micro-window grid
-            const cols = Math.max(2, Math.floor((rw - 12) / 14));
-            for (let c = 0; c < cols; c++) {
-              for (let r = 0; r < 4; r++) {
-                const lit = (c + r + idx) % 3 !== 0;
-                this.bgGfx.fillStyle(lit ? accent : 0xbae6fd, lit ? 0.35 : 0.14);
-                this.bgGfx.fillRect(rx + 8 + c * 14, ry + 12 + r * 18, 7, 10);
-              }
-            }
-            // Rooftop beacon light
-            this.bgGfx.fillStyle(accent, 0.9);
-            this.bgGfx.fillCircle(rx + rw * 0.5, ry + 8, 2.2);
-          };
-
-          drawRoof(xOuter, by + 12, colW, 118, colA);
-          if (usableW > 140) {
-            drawRoof(xMid, by + 68, colW * 0.88, 92, colB);
-          }
-          if (usableW > 230) {
-            drawRoof(xInner, by + 28, colW * 0.76, 84, colA);
-          }
+      // Soft architectural feathering along the left & right edges of the 9:16 skybridge on wide viewports
+      if (L.isWide) {
+        const edgeL = L.cx - L.bgW * 0.5 + shakeX * 0.35;
+        const edgeR = L.cx + L.bgW * 0.5 + shakeX * 0.35;
+        for (let step = 0; step < 6; step++) {
+          const w = 44 - step * 6;
+          const a = 0.055 + step * 0.025;
+          this.roadFxGfx.fillStyle(0x202738, a);
+          this.roadFxGfx.fillRect(edgeL - w * 0.5, 0, w, cam.height);
+          this.roadFxGfx.fillRect(edgeR - w * 0.5, 0, w, cam.height);
         }
       }
-
-      // Passing elevated cyber hover-traffic light-trails flanking the bridge (0.62x parallax!)
-      const trafficSpan = 260;
-      const trafficOff = ((camY * 0.62 + this.renderTime * 90) % trafficSpan + trafficSpan) % trafficSpan;
-      for (let ty = -trafficSpan + trafficOff; ty <= cam.height + trafficSpan; ty += trafficSpan) {
-        const laneOff = Math.min(82, flankW * 0.32);
-        const lx = nearLeftEdge - laneOff;
-        const rx = cam.width - nearLeftEdge + laneOff;
-        // Downward cyan transit streak
-        this.bgGfx.lineStyle(3, 0x38bdf8, 0.45);
-        this.bgGfx.lineBetween(lx, ty, lx - 6, ty + 46);
-        this.bgGfx.fillStyle(0xe0f2fe, 0.88);
-        this.bgGfx.fillCircle(lx - 6, ty + 46, 2.4);
-        // Upward magenta-amber transit streak
-        this.bgGfx.lineStyle(3, 0xf43f5e, 0.42);
-        this.bgGfx.lineBetween(rx, cam.height - ty, rx + 6, cam.height - ty - 46);
-        this.bgGfx.fillStyle(0xfef08a, 0.85);
-        this.bgGfx.fillCircle(rx + 6, cam.height - ty - 46, 2.4);
-      }
-
-      // Subtle mist haze veil separating city below from foreground elevated skyway
-      this.bgGfx.fillStyle(0x162b5c, 0.16);
-      this.bgGfx.fillRect(0, horizonY + 30, cam.width, cam.height * 0.36);
     }
 
     // =========================================================================
-    // 2. TRUE 2.5D PERSPECTIVE ELEVATED CYBER SKYWAY DECK
+    // 2. PERSPECTIVE-LOCKED SCROLLING STONE SEAMS, BRASS GLINTS & CLOUD DRIFT
     // =========================================================================
-    const nearDz = -280;
-    const farDz = VIEW_DEPTH + 100;
-    const pNearL = this.projectPoint(-LANE_HALF_W, camY + nearDz, camY, shakeX, shakeY);
-    const pNearR = this.projectPoint(LANE_HALF_W, camY + nearDz, camY, shakeX, shakeY);
-    const pFarL = this.projectPoint(-LANE_HALF_W, camY + farDz, camY, shakeX, shakeY);
-    const pFarR = this.projectPoint(LANE_HALF_W, camY + farDz, camY, shakeX, shakeY);
+    const seamSpacing = 135;
+    const firstSeamY = Math.floor((camY + NEAR_CLIP_DZ) / seamSpacing) * seamSpacing;
+    for (let wy = firstSeamY; wy <= camY + BOSS_FAR_CLIP_DZ; wy += seamSpacing) {
+      const pL = this.projectPoint(-LANE_HALF_W * 0.85, wy, camY, shakeX, shakeY, L);
+      const pR = this.projectPoint(LANE_HALF_W * 0.85, wy, camY, shakeX, shakeY, L);
+      if (pL.sy < cam.height * 0.09 || pL.sy > cam.height + 24) continue;
+      const depthFade = Math.max(0, Math.min(1, (pL.k - 0.16) / 0.55));
 
-    // 2a. Outer ambient cyan under-glow beneath elevated highway
-    this.bgGfx.fillStyle(boostActive ? 0xfacc15 : 0x0ea5e9, boostActive ? 0.22 : 0.15);
-    this.bgGfx.beginPath();
-    this.bgGfx.moveTo(pFarL.sx - 18, pFarL.sy);
-    this.bgGfx.lineTo(pFarR.sx + 18, pFarR.sy);
-    this.bgGfx.lineTo(pNearR.sx + 34, pNearR.sy);
-    this.bgGfx.lineTo(pNearL.sx - 34, pNearL.sy);
-    this.bgGfx.closePath();
-    this.bgGfx.fillPath();
+      // Subtle dark obsidian flagstone joint + soft sky specular edge tucked cleanly inside the gold trim
+      this.roadFxGfx.lineStyle(Math.max(1, 1.8 * pL.k), 0x0a0e18, 0.22 * depthFade);
+      this.roadFxGfx.lineBetween(pL.sx, pL.sy, pR.sx, pL.sy);
+      this.roadFxGfx.lineStyle(Math.max(0.7, 1.0 * pL.k), 0xcbd5e1, 0.13 * depthFade);
+      this.roadFxGfx.lineBetween(pL.sx + 2 * pL.k, pL.sy + 1.3 * pL.k, pR.sx - 2 * pL.k, pL.sy + 1.3 * pL.k);
 
-    // 2b. 3D Elevated Bridge Concrete/Steel Drop Walls (gives unmistakable sky-high depth!)
-    const wallWFar = 14;
-    const wallWNear = 28;
-    this.bgGfx.fillStyle(0x0b152c, 1);
-    this.bgGfx.beginPath();
-    this.bgGfx.moveTo(pFarL.sx - wallWFar, pFarL.sy);
-    this.bgGfx.lineTo(pFarL.sx, pFarL.sy);
-    this.bgGfx.lineTo(pNearL.sx, pNearL.sy);
-    this.bgGfx.lineTo(pNearL.sx - wallWNear, pNearL.sy);
-    this.bgGfx.closePath();
-    this.bgGfx.fillPath();
+      // Subtle moving antique-brass reflections along both stone curbs (gives crisp forward motion!)
+      const pTrimL0 = this.projectPoint(-LANE_HALF_W * 0.93, wy, camY, shakeX, shakeY, L);
+      const pTrimL1 = this.projectPoint(-LANE_HALF_W * 0.93, wy + 44, camY, shakeX, shakeY, L);
+      const pTrimR0 = this.projectPoint(LANE_HALF_W * 0.93, wy, camY, shakeX, shakeY, L);
+      const pTrimR1 = this.projectPoint(LANE_HALF_W * 0.93, wy + 44, camY, shakeX, shakeY, L);
+      const glintCol = boostActive ? 0xfde68a : 0xd8b473;
+      const glintAlpha = (boostActive ? 0.5 : 0.22) * depthFade;
+      this.roadFxGfx.lineStyle(Math.max(1.1, 2.4 * pL.k), glintCol, glintAlpha);
+      this.roadFxGfx.lineBetween(pTrimL0.sx, pTrimL0.sy, pTrimL1.sx, pTrimL1.sy);
+      this.roadFxGfx.lineBetween(pTrimR0.sx, pTrimR0.sy, pTrimR1.sx, pTrimR1.sy);
 
-    this.bgGfx.beginPath();
-    this.bgGfx.moveTo(pFarR.sx, pFarR.sy);
-    this.bgGfx.lineTo(pFarR.sx + wallWFar, pFarR.sy);
-    this.bgGfx.lineTo(pNearR.sx + wallWNear, pNearR.sy);
-    this.bgGfx.lineTo(pNearR.sx, pNearR.sy);
-    this.bgGfx.closePath();
-    this.bgGfx.fillPath();
-
-    // 2c. Main Dark Carbon-Slate Asphalt Trapezoid Deck
-    this.bgGfx.fillStyle(0x13203d, 1);
-    this.bgGfx.beginPath();
-    this.bgGfx.moveTo(pFarL.sx, pFarL.sy);
-    this.bgGfx.lineTo(pFarR.sx, pFarR.sy);
-    this.bgGfx.lineTo(pNearR.sx, pNearR.sy);
-    this.bgGfx.lineTo(pNearL.sx, pNearL.sy);
-    this.bgGfx.closePath();
-    this.bgGfx.fillPath();
-
-    // Twin sleek reflective lane track surfaces (left & right corridors)
-    for (const [x1, x2] of [
-      [-LANE_HALF_W * 0.9, -6],
-      [6, LANE_HALF_W * 0.9],
-    ] as const) {
-      const f1 = this.projectPoint(x1, camY + farDz, camY, shakeX, shakeY);
-      const f2 = this.projectPoint(x2, camY + farDz, camY, shakeX, shakeY);
-      const n1 = this.projectPoint(x1, camY + nearDz, camY, shakeX, shakeY);
-      const n2 = this.projectPoint(x2, camY + nearDz, camY, shakeX, shakeY);
-      this.bgGfx.fillStyle(0x1b2c52, 0.92);
-      this.bgGfx.beginPath();
-      this.bgGfx.moveTo(f1.sx, f1.sy);
-      this.bgGfx.lineTo(f2.sx, f2.sy);
-      this.bgGfx.lineTo(n2.sx, n2.sy);
-      this.bgGfx.lineTo(n1.sx, n1.sy);
-      this.bgGfx.closePath();
-      this.bgGfx.fillPath();
+      // Delicate center stone-axis specular dash
+      const c0 = this.projectPoint(0, wy + 12, camY, shakeX, shakeY, L);
+      const c1 = this.projectPoint(0, wy + 46, camY, shakeX, shakeY, L);
+      this.roadFxGfx.lineStyle(Math.max(0.8, 1.3 * pL.k), boostActive ? 0xfde68a : 0x94a3b8, (boostActive ? 0.32 : 0.11) * depthFade);
+      this.roadFxGfx.lineBetween(c0.sx, c0.sy, c1.sx, c1.sy);
     }
 
-    // 2d. Perspective-Locked Expansion Seams, Speed Chevrons & Rushing 3D Bridge Pylons!
-    const seamSpacing = 110;
-    const firstSeamY = Math.floor((camY + nearDz) / seamSpacing) * seamSpacing;
-    for (let wy = firstSeamY; wy <= camY + farDz; wy += seamSpacing) {
-      const pL = this.projectPoint(-LANE_HALF_W, wy, camY, shakeX, shakeY);
-      const pR = this.projectPoint(LANE_HALF_W, wy, camY, shakeX, shakeY);
-      if (pL.sy < horizonY - 12 || pL.sy > cam.height + 60) continue;
-
-      // Asphalt seam line
-      this.bgGfx.lineStyle(Math.max(1, 2.5 * pL.k), 0x2d4882, 0.65);
-      this.bgGfx.lineBetween(pL.sx + 4, pL.sy, pR.sx - 4, pR.sy);
-
-      // Luminous forward speed chevrons (>>>) in both lanes
-      const chevCol = boostActive ? 0xffe066 : 0x38bdf8;
-      const chevAlpha = (boostActive ? 0.68 : 0.34) * Math.min(1, pL.k * 1.15);
-      this.bgGfx.lineStyle(Math.max(1.5, 3.2 * pL.k), chevCol, chevAlpha);
-      for (const laneCenter of [-74, 74] as const) {
-        const tip = this.projectPoint(laneCenter, wy + 46, camY, shakeX, shakeY);
-        const wL = this.projectPoint(laneCenter - 26, wy + 24, camY, shakeX, shakeY);
-        const wR = this.projectPoint(laneCenter + 26, wy + 24, camY, shakeX, shakeY);
-        this.bgGfx.lineBetween(wL.sx, wL.sy, tip.sx, tip.sy);
-        this.bgGfx.lineBetween(tip.sx, tip.sy, wR.sx, wR.sy);
-      }
-
-      // 3D Metallic Guardrail Pylons & glowing bridge beacon lamps on left & right walls!
-      const postH = 22 * pL.k;
-      const postW = 8 * pL.k;
-      for (const px of [pL.sx - postW * 0.7, pR.sx - postW * 0.3] as const) {
-        this.bgGfx.fillStyle(0x1e293b, 1);
-        this.bgGfx.fillRect(px, pL.sy - postH, postW, postH + 4);
-        this.bgGfx.fillStyle(boostActive ? 0xfef08a : 0x38bdf8, 0.95);
-        this.bgGfx.fillRect(px + 1, pL.sy - postH, postW - 2, Math.max(2, 5 * pL.k));
-      }
-      // Flank bridge truss diagonal struts extending out from elevated highway
-      if (flankW > 28) {
-        const strutLen = 58 * pL.k;
-        this.bgGfx.lineStyle(Math.max(1.2, 2.4 * pL.k), 0x38bdf8, 0.32);
-        this.bgGfx.lineBetween(pL.sx - strutLen, pL.sy + 18 * pL.k, pL.sx - 4, pL.sy);
-        this.bgGfx.lineBetween(pR.sx + 4, pR.sy, pR.sx + strutLen, pR.sy + 18 * pL.k);
-      }
+    // Gentle parallax cloud wisps gliding past the left & right flanks of the skybridge
+    const mistSpan = cam.height * 0.58;
+    const mistScroll = ((camY * 0.22 + this.renderTime * 14) % mistSpan + mistSpan) % mistSpan;
+    for (let i = 0; i < this.mistPool.length; i++) {
+      const mist = this.mistPool[i]!;
+      const side = i % 2 === 0 ? -1 : 1;
+      const laneIdx = Math.floor(i / 2);
+      const my = ((mistScroll + laneIdx * (mistSpan * 0.65)) % (cam.height + 160)) - 80;
+      const yFrac = Math.max(0.1, Math.min(1, my / Math.max(1, cam.height)));
+      const bridgeEdgeDist = L.bgW * (0.43 * (yFrac + 0.03) + 0.14);
+      const mx = L.cx + side * (bridgeEdgeDist + (L.isWide ? 90 + (laneIdx % 3) * 105 : 18));
+      mist
+        .setPosition(mx + shakeX * 0.2, my + shakeY * 0.2)
+        .setScale((1.3 + yFrac * 1.1) * (L.isWide ? 2.4 : 1.0), (0.75 + yFrac * 0.55) * (L.isWide ? 1.7 : 0.9))
+        .setTint(side > 0 ? 0xf5e6d8 : 0xd5dce8)
+        .setAlpha(L.isWide ? 0.16 + yFrac * 0.08 : 0.12 + yFrac * 0.07)
+        .setVisible(true);
     }
 
-    // 2e. Perspective Converging Center Golden Lane Dashes
-    const dashStep = 56;
-    const firstDashY = Math.floor((camY + nearDz) / dashStep) * dashStep;
-    for (let wy = firstDashY; wy <= camY + farDz; wy += dashStep) {
-      const p0 = this.projectPoint(0, wy, camY, shakeX, shakeY);
-      const p1 = this.projectPoint(0, wy + 28, camY, shakeX, shakeY);
-      if (p0.sy < horizonY - 10 || p1.sy > cam.height + 40) continue;
-      this.bgGfx.lineStyle(Math.max(2.5, 6 * p0.k), 0xffe066, 0.22);
-      this.bgGfx.lineBetween(p0.sx, p0.sy, p1.sx, p1.sy);
-      this.bgGfx.lineStyle(Math.max(1.2, 2.8 * p0.k), 0xffe066, 0.85);
-      this.bgGfx.lineBetween(p0.sx, p0.sy, p1.sx, p1.sy);
-    }
-
-    // 2f. Multi-Layered Glowing Neon Side Guardrails (Outer aura + Cyan core + White hot specular)
-    const railCol = boostActive ? 0xfacc15 : 0x38bdf8;
-    const railOuter = boostActive ? 0xf59e0b : 0x0284c7;
-    for (const [fPt, nPt] of [
-      [pFarL, pNearL],
-      [pFarR, pNearR],
-    ] as const) {
-      this.bgGfx.lineStyle(11, railOuter, 0.28);
-      this.bgGfx.lineBetween(fPt.sx, fPt.sy, nPt.sx, nPt.sy);
-      this.bgGfx.lineStyle(4, railCol, 0.96);
-      this.bgGfx.lineBetween(fPt.sx, fPt.sy, nPt.sx, nPt.sy);
-      this.bgGfx.lineStyle(1.5, 0xf0f9ff, 0.88);
-      this.bgGfx.lineBetween(fPt.sx, fPt.sy, nPt.sx, nPt.sy);
-    }
-
-    // 2g. Glowing Checkered Finish Line Strip behind Boss
-    if (s.finishY - camY < farDz && s.finishY - camY > nearDz) {
-      const fL = this.projectPoint(-LANE_HALF_W, s.finishY, camY, shakeX, shakeY);
-      const fR = this.projectPoint(LANE_HALF_W, s.finishY, camY, shakeX, shakeY);
-      const cols = 10;
-      const bandDepth = 16 * fL.k;
-      for (let c = 0; c < cols; c++) {
-        const t0 = c / cols;
-        const t1 = (c + 1) / cols;
-        const x0 = fL.sx + (fR.sx - fL.sx) * t0;
-        const x1 = fL.sx + (fR.sx - fL.sx) * t1;
-        this.bgGfx.fillStyle(c % 2 === 0 ? 0xffe066 : 0x0f172a, 0.92);
-        this.bgGfx.fillRect(x0, fL.sy - bandDepth * 0.5, x1 - x0 + 0.5, bandDepth);
-      }
+    // Subtle brass threshold strip revealed cleanly once the Obsidian Titan falls
+    const bossRef = s.barricades.find((b) => b.isBoss);
+    if (bossRef?.defeated && s.finishY - camY < FAR_CLIP_DZ && s.finishY - camY > NEAR_CLIP_DZ) {
+      const fL = this.projectPoint(-LANE_HALF_W * 0.88, s.finishY, camY, shakeX, shakeY, L);
+      const fR = this.projectPoint(LANE_HALF_W * 0.88, s.finishY, camY, shakeX, shakeY, L);
+      this.roadFxGfx.lineStyle(Math.max(2, 4 * fL.k), 0xf5b95b, 0.58);
+      this.roadFxGfx.lineBetween(fL.sx, fL.sy, fR.sx, fR.sy);
     }
 
     // =========================================================================
-    // 3. HOLOGRAPHIC 3D SHOOTABLE ARITHMETIC GATES (sorted far -> near)
+    // 3. FROSTED GLASS PRISM ARITHMETIC GATES (sorted far -> near)
     // =========================================================================
     const visibleGates = s.gates
-      .filter((g) => !g.triggered && g.y - camY < farDz && g.y - camY > -110)
+      .filter((g) => !g.triggered && g.y - camY < FAR_CLIP_DZ && g.y - camY > -120)
       .sort((a, b) => b.y - a.y);
 
     for (const gate of visibleGates) {
-      this.drawGate(gate, camY, shakeX, shakeY, putLabel);
+      this.drawGate(gate, camY, shakeX, shakeY, L, putLabel);
     }
 
-    // Gate hit energy ripples
     for (const rip of this.gateRipples) {
       const t = rip.age / rip.life;
-      this.worldGfx.lineStyle(2.5 * (1 - t), rip.color, (1 - t) * 0.85);
-      this.worldGfx.strokeCircle(rip.x, rip.y, 10 + t * 44);
+      this.worldGfx.lineStyle(2.0 * (1 - t), rip.color, (1 - t) * 0.78);
+      this.worldGfx.strokeCircle(rip.x, rip.y, 8 + t * 38);
     }
 
     // =========================================================================
-    // 4. EXPLOSIVE RED BARRELS & GOLDEN WEAPON SUPPLY CRATES
+    // 4. OBSIDIAN-BRASS TACTICAL BARRELS & WEAPON SUPPLY PODS
     // =========================================================================
     for (const barrel of s.barrels) {
       if (barrel.exploded) continue;
-      if (barrel.y - camY > farDz || barrel.y - camY < -100) continue;
-      this.drawBarrel(barrel, camY, shakeX, shakeY, allocPropSprite, allocGlow, putLabel);
+      if (barrel.y - camY > FAR_CLIP_DZ || barrel.y - camY < -100) continue;
+      this.drawBarrel(barrel, camY, shakeX, shakeY, L, allocShadow, allocPropSprite, allocGlow, putLabel);
     }
 
     for (const crate of s.crates) {
       if (crate.opened) continue;
-      if (crate.y - camY > farDz || crate.y - camY < -100) continue;
-      this.drawCrate(crate, camY, shakeX, shakeY, allocPropSprite, allocGlow, putLabel);
+      if (crate.y - camY > FAR_CLIP_DZ || crate.y - camY < -100) continue;
+      this.drawCrate(crate, camY, shakeX, shakeY, L, allocShadow, allocPropSprite, allocGlow, putLabel);
     }
 
     // =========================================================================
-    // 5. ANIMATED ENEMY FORMATIONS & GIANT CYBER-TITAN BOSS MECH
+    // 5. CRIMSON ARMORED ENEMY FORMATIONS & OBSIDIAN TITAN BOSS
     // =========================================================================
     let bossVisible = false;
     const sortedBars = s.barricades
-      .filter((b) => !b.defeated && b.y - camY < farDz + 60 && b.y - camY > -120)
+      .filter((b) => !b.defeated && b.y - camY < (b.isBoss ? BOSS_FAR_CLIP_DZ : FAR_CLIP_DZ) && b.y - camY > -120)
       .sort((a, b) => b.y - a.y);
 
     for (const bar of sortedBars) {
@@ -1144,24 +1019,23 @@ export class GateRushScene extends Phaser.Scene {
       const by = interp?.y ?? bar.y;
       if (bar.isBoss) {
         bossVisible = true;
-        this.drawBossTitan(bar, bx, by, camY, shakeX, shakeY, pose.playerX, allocGlow, putLabel);
+        this.drawBossTitan(bar, bx, by, camY, shakeX, shakeY, L, allocGlow, webgl);
       } else {
-        this.drawEnemyFormation(bar, bx, by, camY, shakeX, shakeY, allocEnemySprite, putLabel);
+        this.drawEnemyFormation(bar, bx, by, camY, shakeX, shakeY, L, allocShadow, allocEnemySprite, allocGlow, putLabel);
       }
     }
     if (!bossVisible) {
-      this.bossChassis.setVisible(false);
-      this.bossArmL.setVisible(false);
-      this.bossArmR.setVisible(false);
+      this.bossSprite.setVisible(false);
+      this.bossShadow.setVisible(false);
     }
 
     // =========================================================================
-    // 6. HIGH-ENERGY PLASMA BOLTS & BOSS SALVO ORBS
+    // 6. RAZOR-SHARP ICE-BLUE PLASMA BOLTS & BOSS MOLTEN SALVO ORBS
     // =========================================================================
     for (const b of s.bolts) {
       const interp = pose.bolts.get(b.id);
-      const pt = this.projectPoint(interp?.x ?? b.x, interp?.y ?? b.y, camY, shakeX, shakeY);
-      if (pt.sy < horizonY - 24 || pt.sy > cam.height + 24) continue;
+      const pt = this.projectPoint(interp?.x ?? b.x, interp?.y ?? b.y, camY, shakeX, shakeY, L);
+      if (pt.sy < cam.height * 0.06 || pt.sy > cam.height + 24) continue;
       const texKey = b.boosted
         ? "fx-bolt-gold"
         : b.tier >= 3
@@ -1172,89 +1046,104 @@ export class GateRushScene extends Phaser.Scene {
               ? "fx-bolt-gold"
               : "fx-bolt-cyan";
       const rot = Math.atan2(b.vx, b.vy) * 0.45;
-      allocBoltSprite(texKey, pt.sx, pt.sy, pt.k * 0.72, pt.k * (b.boosted ? 1.05 : 0.85), rot, 13);
+      allocBoltSprite(
+        texKey,
+        pt.sx,
+        pt.sy - 10 * pt.k,
+        pt.k * L.roadScale * 0.72,
+        pt.k * L.roadScale * (b.boosted ? 1.12 : 0.92),
+        rot,
+        13,
+      );
     }
 
     for (const salvo of s.bossSalvos) {
       const interp = pose.salvos.get(salvo.id);
-      const pt = this.projectPoint(interp?.x ?? salvo.x, interp?.y ?? salvo.y, camY, shakeX, shakeY);
-      if (pt.sy < horizonY - 24 || pt.sy > cam.height + 40) continue;
-      allocGlow(pt.sx, pt.sy, 1.05 * pt.k, 0xff3b5c, 0.82, 13);
-      this.fxGfx.fillStyle(0xff4d6d, 1);
-      this.fxGfx.fillCircle(pt.sx, pt.sy, 10 * pt.k);
-      this.fxGfx.fillStyle(0xfef08a, 0.96);
-      this.fxGfx.fillCircle(pt.sx, pt.sy, 5.5 * pt.k);
-      this.fxGfx.lineStyle(2, 0xffffff, 0.85);
-      this.fxGfx.strokeCircle(pt.sx, pt.sy, (11 + pulse * 1.5) * pt.k);
+      const pt = this.projectPoint(interp?.x ?? salvo.x, interp?.y ?? salvo.y, camY, shakeX, shakeY, L);
+      if (pt.sy < cam.height * 0.06 || pt.sy > cam.height + 40) continue;
+      allocGlow(pt.sx, pt.sy, 1.15 * pt.k * L.roadScale, 0xe86b3a, 0.85, 13);
+      this.fxGfx.fillStyle(0xe86b3a, 0.96);
+      this.fxGfx.fillCircle(pt.sx, pt.sy, 9.5 * pt.k * L.roadScale);
+      this.fxGfx.fillStyle(0xfef3c7, 0.98);
+      this.fxGfx.fillCircle(pt.sx, pt.sy, 5.2 * pt.k * L.roadScale);
+      this.fxGfx.lineStyle(1.6, 0xffffff, 0.82);
+      this.fxGfx.strokeCircle(pt.sx, pt.sy, (10.5 + pulse * 1.3) * pt.k * L.roadScale);
     }
 
     // =========================================================================
-    // 7. HERO ARMORED TROOPER SPRING-SWARM PHALANX & GLOWING SQUAD BADGE
+    // 7. PORCELAIN-WHITE & BLUE MINIATURE TROOPER PHALANX (REAL TRANSPARENT ART)
     // =========================================================================
-    const pPt = this.projectPoint(pose.playerX, pose.playerY, camY, shakeX, shakeY);
-    const ringRadius = (34 + Math.min(20, s.squad * 0.45) + pulse * 1.8) * baseScale;
-    const auraCol = boostActive ? 0xfacc15 : s.weaponTier >= 2 ? 0xa855f7 : 0x38bdf8;
+    const pPt = this.projectPoint(pose.playerX, pose.playerY, camY, shakeX, shakeY, L);
 
-    // Ground holographic tactical formation ring
-    this.worldGfx.fillStyle(auraCol, boostActive ? 0.24 : 0.13);
-    this.worldGfx.fillEllipse(pPt.sx, pPt.sy + 10, ringRadius * 2.15, ringRadius * 1.32);
-    this.worldGfx.lineStyle(2.4, boostActive ? 0xfef08a : 0x7dd3fc, boostActive ? 0.94 : 0.62);
-    this.worldGfx.strokeEllipse(pPt.sx, pPt.sy + 10, ringRadius * 2.15, ringRadius * 1.32);
+    // Only show a delicate amber ground resonance ring during active Overdrive volley (keep clean obsidian floor otherwise!)
+    if (boostActive) {
+      const ringR = (42 + Math.min(24, s.squad * 0.5) + pulse * 2.2) * L.roadScale;
+      this.worldGfx.fillStyle(0xf5b95b, 0.12);
+      this.worldGfx.fillEllipse(pPt.sx, pPt.sy + 14 * L.roadScale, ringR * 2.1, ringR * 1.15);
+      this.worldGfx.lineStyle(1.8, 0xfde68a, 0.65);
+      this.worldGfx.strokeEllipse(pPt.sx, pPt.sy + 14 * L.roadScale, ringR * 2.1, ringR * 1.15);
+    }
 
     const shownTroopers = Math.min(MAX_VISIBLE_TROOPERS, s.squad);
-    const visualTier = Math.min(2, s.weaponTier);
-    const runSpeedHz = s.phase === "playing" ? (boostActive ? 16 : 11.5) : 3.2;
+    const runHz = s.phase === "playing" ? (boostActive ? 16.5 : 12.0) : 2.8;
+    const baseTrooperScale = (s.squad > 22 ? 0.34 : s.squad > 12 ? 0.38 : 0.42) * L.roadScale;
 
     for (let i = 0; i < this.trooperPool.length; i++) {
       const slot = this.trooperPool[i]!;
       if (i >= shownTroopers) {
         slot.sprite.setVisible(false);
+        slot.shadow.setVisible(false);
         continue;
       }
-      const tx = pPt.sx + slot.ox * baseScale;
-      const ty = pPt.sy + slot.oy * baseScale + slot.recoil;
-      const frame = ((Math.floor(this.renderTime * runSpeedHz + slot.phaseOffset) % 4) + 4) % 4;
-      const key = `trooper-t${visualTier}-f${frame}`;
-      const sizeScale = (s.squad > 24 ? 0.52 : 0.60) * baseScale * slot.spawnScale;
 
-      slot.sprite
-        .setTexture(key)
-        .setPosition(tx, ty)
-        .setScale(sizeScale)
-        .setRotation(this.smoothLean)
-        .setDepth(11 + Math.max(0, Math.min(3, (ty - (pPt.sy - 60)) * 0.02)))
+      const stridePhase = this.renderTime * runHz + slot.phaseOffset;
+      const bounceY = this.sim.tuning.reducedMotion ? 0 : -Math.abs(Math.sin(stridePhase)) * 3.2 * L.roadScale;
+      const hipSway = this.sim.tuning.reducedMotion ? 0 : Math.sin(stridePhase) * 0.052;
+      const maxTrooperX = L.roadHalfAtBase - 18 * L.roadScale;
+      const tx = Math.max(L.cx - maxTrooperX + shakeX, Math.min(L.cx + maxTrooperX + shakeX, pPt.sx + slot.ox * L.roadScale));
+      const groundY = pPt.sy + slot.oy * L.roadScale;
+      const ty = groundY + bounceY + slot.recoil;
+      const scale = baseTrooperScale * slot.spawnScale;
+      const depth = 11 + Math.max(0, Math.min(3.5, (groundY - (pPt.sy - 80)) * 0.02));
+
+      // Soft elliptical contact shadow pinned on the obsidian flagstones
+      slot.shadow
+        .setPosition(tx, groundY + 4 * L.roadScale)
+        .setScale(scale * 1.45, scale * 0.95)
+        .setAlpha(0.76)
+        .setDepth(depth - 0.15)
         .setVisible(true);
 
-      // Crisp muzzle flash glows on front vanguard troopers when firing!
-      if (this.muzzleFlashAlpha > 0.15 && i < Math.min(6, shownTroopers)) {
-        const mfColor = boostActive ? 0xfef08a : s.weaponTier >= 2 ? 0xe879f9 : 0x7dd3fc;
-        allocGlow(tx + (visualTier === 0 ? 5 : 0), ty - 18 * baseScale, 0.45 * baseScale, mfColor, this.muzzleFlashAlpha * 0.85, 14);
+      slot.sprite
+        .setPosition(tx, ty)
+        .setScale(scale)
+        .setRotation(this.smoothLean + hipSway)
+        .setDepth(depth)
+        .setVisible(true);
+
+      // Subtle weapon-tier shoulder / backpack optical glint when upgraded
+      if (s.weaponTier >= 1 && i < Math.min(10, shownTroopers)) {
+        const tierCol = s.weaponTier >= 3 ? 0xfef08a : s.weaponTier >= 2 ? 0xa5b4fc : 0x7dd3fc;
+        allocGlow(tx, ty - 90 * scale, scale * 0.65, tierCol, 0.24 + (boostActive ? 0.18 : 0), depth + 0.02);
+      }
+
+      // Crisp ice-blue pinpoint muzzle flare on front-rank troopers firing (exact match to mockup!)
+      if (this.muzzleFlashAlpha > 0.14 && i < Math.min(8, shownTroopers)) {
+        const mfColor = boostActive ? 0xfde68a : s.weaponTier >= 2 ? 0xc4b5fd : 0x7dd3fc;
+        const muzzleX = tx + 13 * scale;
+        const muzzleY = ty - 144 * scale;
+        allocGlow(muzzleX, muzzleY, 0.52 * L.roadScale, mfColor, this.muzzleFlashAlpha * 0.88, depth + 0.4);
+        allocGlow(muzzleX, muzzleY, 0.22 * L.roadScale, 0xffffff, this.muzzleFlashAlpha * 0.95, depth + 0.45);
       }
     }
 
-    // Glowing Squad Count Pill Badge floating crisply above vanguard
-    const badgeY = pPt.sy - 48 * baseScale;
-    const badgeScale = 1 + this.badgePop * 0.24;
-    const badgeW = (s.squad >= 100 ? 64 : s.squad >= 10 ? 54 : 44) * badgeScale;
-    const badgeH = 26 * badgeScale;
-    this.uiGfx.fillStyle(0x06152d, 0.9);
-    this.uiGfx.fillRoundedRect(pPt.sx - badgeW * 0.5, badgeY - badgeH * 0.5, badgeW, badgeH, 13);
-    this.uiGfx.lineStyle(2.4, boostActive ? 0xfacc15 : 0x38bdf8, 0.98);
-    this.uiGfx.strokeRoundedRect(pPt.sx - badgeW * 0.5, badgeY - badgeH * 0.5, badgeW, badgeH, 13);
-    this.squadBadge
-      .setPosition(pPt.sx, badgeY)
-      .setText(String(s.squad))
-      .setColor(boostActive ? "#FEF08A" : "#FFFFFF")
-      .setScale(badgeScale)
-      .setVisible(s.squad > 0);
-
     if (this.selectedObjectId === "hero-squad") {
-      this.uiGfx.lineStyle(2.8, 0xffe066, 1);
-      this.uiGfx.strokeCircle(pPt.sx, pPt.sy, 48 * baseScale);
+      this.uiGfx.lineStyle(2.4, 0xf5b95b, 0.95);
+      this.uiGfx.strokeEllipse(pPt.sx, pPt.sy + 8 * L.roadScale, 118 * L.roadScale, 76 * L.roadScale);
     }
 
     // =========================================================================
-    // 8. 120HZ PARTICLES, EXPLOSIONS, GLASS SHARDS & DAMAGE VIGNETTE
+    // 8. 120HZ OPTICAL PARTICLES & SUBTLE DAMAGE VIGNETTE
     // =========================================================================
     for (const p of this.particles) {
       if (!p.active) continue;
@@ -1263,12 +1152,12 @@ export class GateRushScene extends Phaser.Scene {
       if (a <= 0.02) continue;
 
       if (p.kind === "ring") {
-        const r = Math.max(4, p.size * (0.2 + 0.8 * t));
-        this.fxGfx.lineStyle(Math.max(1.2, 4.2 * (1 - t)), p.color, a);
+        const r = Math.max(4, p.size * (0.22 + 0.78 * t));
+        this.fxGfx.lineStyle(Math.max(1.0, 3.2 * (1 - t)), p.color, a * 0.88);
         this.fxGfx.strokeCircle(p.x, p.y, r);
       } else if (p.kind === "fire") {
-        const r = Math.max(1.5, p.size * (0.55 + 0.65 * Math.sin(t * Math.PI)));
-        this.fxGfx.fillStyle(p.color, a * 0.86);
+        const r = Math.max(1.5, p.size * (0.55 + 0.55 * Math.sin(t * Math.PI)));
+        this.fxGfx.fillStyle(p.color, a * 0.82);
         this.fxGfx.fillCircle(p.x, p.y, r);
       } else if (p.kind === "shard" || p.kind === "confetti") {
         const sLen = p.size * (1 - t * 0.35);
@@ -1277,123 +1166,218 @@ export class GateRushScene extends Phaser.Scene {
         this.fxGfx.fillStyle(p.color, a);
         this.fxGfx.beginPath();
         this.fxGfx.moveTo(p.x + ca * sLen, p.y + sa * sLen);
-        this.fxGfx.lineTo(p.x - sa * sLen * 0.55, p.y + ca * sLen * 0.55);
+        this.fxGfx.lineTo(p.x - sa * sLen * 0.45, p.y + ca * sLen * 0.45);
         this.fxGfx.lineTo(p.x - ca * sLen, p.y - sa * sLen);
-        this.fxGfx.lineTo(p.x + sa * sLen * 0.55, p.y - ca * sLen * 0.55);
+        this.fxGfx.lineTo(p.x + sa * sLen * 0.45, p.y - ca * sLen * 0.45);
         this.fxGfx.closePath();
         this.fxGfx.fillPath();
       } else {
-        const r = Math.max(1.2, p.size * (1 - t * 0.5));
-        this.fxGfx.lineStyle(Math.max(1.2, r * 1.05), p.color, a * 0.85);
+        const r = Math.max(1.1, p.size * (1 - t * 0.5));
+        this.fxGfx.lineStyle(Math.max(1.1, r), p.color, a * 0.85);
         this.fxGfx.lineBetween(p.x, p.y, p.x - p.vx * 0.022, p.y - p.vy * 0.022);
-        this.fxGfx.fillStyle(0xffffff, a * 0.9);
-        this.fxGfx.fillCircle(p.x, p.y, r * 0.55);
+        this.fxGfx.fillStyle(0xffffff, a * 0.92);
+        this.fxGfx.fillCircle(p.x, p.y, r * 0.5);
       }
     }
 
-    // Subtle crimson edge damage vignette on squad loss
-    if (this.damageVignette > 0.01) {
-      const edge = 28;
-      this.fxGfx.fillStyle(0xff2e4d, this.damageVignette * 0.55);
-      this.fxGfx.fillRect(0, 0, cam.width, edge);
-      this.fxGfx.fillRect(0, cam.height - edge, cam.width, edge);
-      this.fxGfx.fillRect(0, edge, edge, cam.height - edge * 2);
-      this.fxGfx.fillRect(cam.width - edge, edge, edge, cam.height - edge * 2);
+    if (this.damageVignetteImg) {
+      if (this.damageVignette > 0.01) {
+        this.damageVignetteImg
+          .setPosition(cam.width * 0.5, cam.height * 0.5)
+          .setDisplaySize(cam.width, cam.height)
+          .setAlpha(Math.min(0.65, this.damageVignette))
+          .setVisible(true);
+      } else {
+        this.damageVignetteImg.setVisible(false);
+      }
     }
   }
 
+  /**
+   * Sculptural Brushed-Titanium & Frosted-Glass Prism Arithmetic Gate (1:1 to approved mockup):
+   * chamfered metallic side pylons, translucent sapphire/jade/amber-crimson crystal glass,
+   * delicate etched inner circuit frame, wet obsidian flagstone reflection, and crisp glowing numeral.
+   */
   private drawGate(
     gate: MathGate,
     camY: number,
     shakeX: number,
     shakeY: number,
-    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, strokeColor?: string) => Phaser.GameObjects.Text,
+    L: BridgeLayout,
+    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, shadowColor?: string) => Phaser.GameObjects.Text,
   ): void {
-    const { x, y, w, h, k } = this.gateScreenRect(gate, camY, shakeX, shakeY);
+    const { x, y, w, h, k, baseSy } = this.gateScreenRect(gate, camY, shakeX, shakeY, L);
     const cam = this.cameras.main;
-    if (y + h < -20 || y > cam.height + 20) return;
+    if (y + h < cam.height * 0.08 || y > cam.height + 24) return;
 
     const positive = isGatePositive(gate);
     const isWeapon = gate.category === "weapon";
     const isMult = gate.op === "*";
-    const mainCol = isWeapon
-      ? 0xf59e0b
-      : isMult
-        ? 0x0ea5e9
-        : positive
-          ? 0x10b981
-          : 0xef4444;
-    const brightCol = isWeapon
-      ? 0xfef08a
-      : isMult
-        ? 0x7dd3fc
-        : positive
-          ? 0x6ee7b7
-          : 0xfda4af;
     const flash = gate.hitFlashTicks > 0;
 
-    // 1. Soft drop shadow on asphalt deck
-    this.worldGfx.fillStyle(0x030816, 0.45);
-    this.worldGfx.fillRoundedRect(x + 2, y + h - 4, w - 4, 10 * k, 4);
+    // Curated prism glass palette matching mockup-gate-rush-world.jpg
+    const glassCol = isWeapon
+      ? 0xeab308
+      : isMult
+        ? 0x38bdf8
+        : positive
+          ? 0x2dd4bf
+          : 0xe85d4a;
+    const edgeCol = isWeapon
+      ? 0xfef3c7
+      : isMult
+        ? 0xbae6fd
+        : positive
+          ? 0x99f6e4
+          : 0xfca5a5;
+    const glowShadow = isWeapon
+      ? "rgba(180, 110, 18, 0.85)"
+      : isMult
+        ? "rgba(14, 90, 160, 0.88)"
+        : positive
+          ? "rgba(10, 108, 92, 0.88)"
+          : "rgba(136, 26, 22, 0.9)";
 
-    // 2. Translucent Holographic Glass Field
-    this.worldGfx.fillStyle(flash ? 0xffffff : mainCol, flash ? 0.52 : 0.34);
-    this.worldGfx.fillRoundedRect(x, y, w, h, 8 * k);
+    // 1. Wet obsidian stone floor light reflection cast directly below the gate!
+    const reflH = h * 0.58;
+    const spread = w * 0.08;
+    this.worldGfx.fillStyle(glassCol, 0.14);
+    this.worldGfx.beginPath();
+    this.worldGfx.moveTo(x + 6 * k, baseSy);
+    this.worldGfx.lineTo(x + w - 6 * k, baseSy);
+    this.worldGfx.lineTo(x + w + spread, baseSy + reflH);
+    this.worldGfx.lineTo(x - spread, baseSy + reflH);
+    this.worldGfx.closePath();
+    this.worldGfx.fillPath();
 
-    // Upper specular glass sheen
-    this.worldGfx.fillStyle(brightCol, 0.24);
-    this.worldGfx.fillRoundedRect(x + 5, y + 5, w - 10, h * 0.38, 5 * k);
+    // Brighter contact reflection strip right beneath the glass pane
+    this.worldGfx.fillStyle(edgeCol, 0.22);
+    this.worldGfx.fillRect(x + 8 * k, baseSy, w - 16 * k, Math.max(2, 6 * k));
 
-    // Subtle animated scanline shimmer across glass
-    const scanPhase = ((this.renderTime * 1.4) % 1);
-    const scanY = y + 6 + scanPhase * (h - 14);
-    this.worldGfx.fillStyle(0xffffff, 0.2);
-    this.worldGfx.fillRect(x + 5, scanY, w - 10, Math.max(1.5, 3 * k));
+    // 2. Frosted translucent crystal glass body
+    const pillarW = Math.max(5.5, 11.5 * L.roadScale * k);
+    const gx = x + pillarW * 0.45;
+    const gw = Math.max(12, w - pillarW * 0.9);
+    const rad = Math.max(2, 5 * k);
 
-    // Top & bottom glowing plasma emitter headers
-    this.worldGfx.fillStyle(0x0f172a, 0.94);
-    this.worldGfx.fillRoundedRect(x - 2, y - 5 * k, w + 4, 10 * k, 4 * k);
-    this.worldGfx.fillStyle(flash ? 0xffffff : brightCol, 0.95);
-    this.worldGfx.fillRect(x + 6, y - 2 * k, w - 12, Math.max(2, 4 * k));
-    this.worldGfx.fillStyle(mainCol, 0.92);
-    this.worldGfx.fillRect(x + 5, y + h - 4 * k, w - 10, Math.max(2, 4 * k));
+    this.worldGfx.fillStyle(flash ? 0xffffff : glassCol, flash ? 0.5 : 0.27);
+    this.worldGfx.fillRoundedRect(gx, y, gw, h, rad);
 
-    // 3D Metallic Side Emitter Pillars + Glowing Plasma Orbs
-    const postW = Math.max(6, 10 * k);
-    for (const px of [x - postW * 0.5, x + w - postW * 0.5] as const) {
-      this.worldGfx.fillStyle(0x1e293b, 1);
-      this.worldGfx.fillRoundedRect(px, y - 7 * k, postW, h + 11 * k, 3 * k);
-      this.worldGfx.fillStyle(0x475569, 0.85);
-      this.worldGfx.fillRect(px + 2, y - 4 * k, Math.max(1.5, postW * 0.32), h + 4 * k);
-      this.worldGfx.fillStyle(brightCol, 0.98);
-      this.worldGfx.fillCircle(px + postW * 0.5, y - 7 * k, Math.max(2.5, 4.5 * k));
+    // Frosted upper sky-light reflection veil inside the glass
+    this.worldGfx.fillStyle(0xffffff, 0.14);
+    this.worldGfx.fillRoundedRect(gx + 3 * k, y + 3 * k, gw - 6 * k, h * 0.34, rad * 0.7);
+
+    // Subtle frosted vertical shimmer band
+    const shimmer = ((this.renderTime * 0.65 + (gate.side === "left" ? 0 : 0.4)) % 1);
+    const shY = y + 4 * k + shimmer * (h - 10 * k);
+    this.worldGfx.fillStyle(edgeCol, 0.14);
+    this.worldGfx.fillRect(gx + 5 * k, shY, gw - 10 * k, Math.max(1.2, 2.2 * k));
+
+    // Luminous glass perimeter border
+    this.worldGfx.lineStyle(Math.max(1.2, 2.0 * k), flash ? 0xffffff : edgeCol, 0.92);
+    this.worldGfx.strokeRoundedRect(gx, y, gw, h, rad);
+
+    // 3. Signature delicate etched inner chamfered tech-frame (exact detail from approved mockup!)
+    const pad = Math.max(4, 9 * L.roadScale * k);
+    const cut = Math.max(4, 11 * L.roadScale * k);
+    const ix0 = gx + pad;
+    const iy0 = y + pad;
+    const ix1 = gx + gw - pad;
+    const iy1 = y + h - pad;
+    if (ix1 - ix0 > cut * 2.2 && iy1 - iy0 > cut * 2.2) {
+      this.worldGfx.lineStyle(Math.max(0.9, 1.35 * k), edgeCol, 0.62);
+      this.worldGfx.beginPath();
+      this.worldGfx.moveTo(ix0 + cut, iy0);
+      this.worldGfx.lineTo(ix1 - cut, iy0);
+      this.worldGfx.lineTo(ix1, iy0 + cut);
+      this.worldGfx.lineTo(ix1, iy1 - cut);
+      this.worldGfx.lineTo(ix1 - cut, iy1);
+      this.worldGfx.lineTo(ix0 + cut, iy1);
+      this.worldGfx.lineTo(ix0, iy1 - cut);
+      this.worldGfx.lineTo(ix0, iy0 + cut);
+      this.worldGfx.closePath();
+      this.worldGfx.strokePath();
+
+      // Secondary corner accent micro-brackets
+      const tick = Math.max(3, 6 * k);
+      this.worldGfx.lineStyle(Math.max(0.8, 1.2 * k), 0xffffff, 0.55);
+      this.worldGfx.lineBetween(ix0 + cut + 2, iy0 + 3 * k, ix0 + cut + tick * 2, iy0 + 3 * k);
+      this.worldGfx.lineBetween(ix1 - cut - 2, iy1 - 3 * k, ix1 - cut - tick * 2, iy1 - 3 * k);
     }
 
-    // Shoot-to-charge progress strip at bottom of shootable gates!
+    // 4. Sculpted Brushed-Titanium Chamfered Side Pillars (left & right architectural posts)
+    const drawPillar = (px: number, side: -1 | 1) => {
+      const topExtra = 4.5 * k;
+      const py = y - topExtra;
+      const ph = h + topExtra + 3 * k;
+      const chamfer = pillarW * 0.42;
+
+      // Ground dark footing plinth
+      this.worldGfx.fillStyle(0x161d2b, 0.92);
+      this.worldGfx.fillRect(px - 2 * k, baseSy - 2 * k, pillarW + 4 * k, 5.5 * k);
+
+      // Brushed slate-titanium structural post with beveled top shoulder
+      this.worldGfx.fillStyle(0x525e70, 0.98);
+      this.worldGfx.beginPath();
+      if (side < 0) {
+        this.worldGfx.moveTo(px + chamfer, py);
+        this.worldGfx.lineTo(px + pillarW, py);
+        this.worldGfx.lineTo(px + pillarW, py + ph);
+        this.worldGfx.lineTo(px, py + ph);
+        this.worldGfx.lineTo(px, py + chamfer);
+      } else {
+        this.worldGfx.moveTo(px, py);
+        this.worldGfx.lineTo(px + pillarW - chamfer, py);
+        this.worldGfx.lineTo(px + pillarW, py + chamfer);
+        this.worldGfx.lineTo(px + pillarW, py + ph);
+        this.worldGfx.lineTo(px, py + ph);
+      }
+      this.worldGfx.closePath();
+      this.worldGfx.fillPath();
+
+      // Cool specular titanium edge highlight
+      this.worldGfx.fillStyle(0xcbd5e1, 0.72);
+      const hiX = side < 0 ? px + 1.5 * k : px + pillarW - 3.5 * k;
+      this.worldGfx.fillRect(hiX, py + chamfer, Math.max(1.2, pillarW * 0.24), ph - chamfer - 2 * k);
+
+      // Subtle dark inner channel facing the glowing glass
+      this.worldGfx.fillStyle(0x1e2636, 0.85);
+      const inX = side < 0 ? px + pillarW - 2.2 * k : px;
+      this.worldGfx.fillRect(inX, py + 2 * k, Math.max(1.2, 2.2 * k), ph - 4 * k);
+    };
+
+    drawPillar(x - pillarW * 0.35, -1);
+    drawPillar(x + w - pillarW * 0.65, 1);
+
+    // 5. Hairline shoot-to-charge progress fill along bottom chamfer when charging
     if (gate.shootable && gate.charge > 0) {
       const ratio = Math.max(0.06, Math.min(1, gate.charge / Math.max(1, gate.chargeThreshold)));
-      this.worldGfx.fillStyle(0x091124, 0.85);
-      this.worldGfx.fillRoundedRect(x + 10, y + h - 10 * k, w - 20, Math.max(3, 5 * k), 2);
-      this.worldGfx.fillStyle(positive ? 0xfef08a : 0x38bdf8, 0.98);
-      this.worldGfx.fillRoundedRect(x + 10, y + h - 10 * k, (w - 20) * ratio, Math.max(3, 5 * k), 2);
+      const barW = gw - pad * 2.2;
+      const barH = Math.max(2.2, 3.6 * k);
+      const barX = gx + (gw - barW) * 0.5;
+      const barY = y + h - pad * 0.72;
+      this.worldGfx.fillStyle(0x0b101d, 0.62);
+      this.worldGfx.fillRoundedRect(barX, barY, barW, barH, barH * 0.5);
+      this.worldGfx.fillStyle(positive ? 0xfde68a : 0x7dd3fc, 0.96);
+      this.worldGfx.fillRoundedRect(barX, barY, barW * ratio, barH, barH * 0.5);
     }
 
-    // Crisp outer luminous border
-    const borderCol = this.selectedObjectId === gate.id ? 0xffe066 : flash ? 0xffffff : brightCol;
-    this.worldGfx.lineStyle(Math.max(1.8, 2.8 * k), borderCol, 0.96);
-    this.worldGfx.strokeRoundedRect(x, y, w, h, 8 * k);
+    if (this.selectedObjectId === gate.id) {
+      this.uiGfx.lineStyle(2.2, 0xf5b95b, 1);
+      this.uiGfx.strokeRoundedRect(x - 4, y - 6, w + 8, h + 10, 6);
+    }
 
-    // Giant ultra-readable gate value text
+    // 6. Clean glowing sans-serif gate numeral (zero chunky black cartoon border!)
     const display = formatGateDisplay(gate);
-    const fontPx = Math.round(Math.max(14, (isWeapon ? 18 : 26) * k));
+    const fontPx = Math.round(Math.max(14, (isWeapon ? 18 : 30) * L.roadScale * k));
     putLabel(
-      x + w * 0.5,
-      y + h * 0.48,
+      gx + gw * 0.5,
+      y + h * 0.5,
       display,
-      isWeapon ? "#FEF08A" : "#FFFFFF",
+      isWeapon ? "#FEF3C7" : "#FFFFFF",
       `${fontPx}px`,
       14,
-      positive ? "#062c22" : "#3a0714",
+      glowShadow,
     );
   }
 
@@ -1402,31 +1386,40 @@ export class GateRushScene extends Phaser.Scene {
     camY: number,
     shakeX: number,
     shakeY: number,
-    allocPropSprite: (key: string, x: number, y: number, scale: number, depth: number) => Phaser.GameObjects.Image,
+    L: BridgeLayout,
+    allocShadow: (x: number, y: number, sx: number, sy: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
+    allocPropSprite: (key: string, x: number, y: number, scale: number, depth: number, originY: number, flash: boolean) => Phaser.GameObjects.Image,
     allocGlow: (x: number, y: number, scale: number, tint: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
-    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, strokeColor?: string) => Phaser.GameObjects.Text,
+    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, shadowColor?: string) => Phaser.GameObjects.Text,
   ): void {
-    const pt = this.projectPoint(barrel.x, barrel.y, camY, shakeX, shakeY);
-    const scale = 0.72 * this.baseScale() * pt.k * (barrel.hitFlashTicks > 0 ? 1.1 : 1);
-    const key = barrel.hitFlashTicks > 0 ? "barrel-hit" : "barrel-red";
-    allocPropSprite(key, pt.sx, pt.sy - 8 * pt.k, scale, 7 + pt.k * 2);
+    const pt = this.projectPoint(barrel.x, barrel.y, camY, shakeX, shakeY, L);
+    if (pt.sy < this.cameras.main.height * 0.08) return;
+    const flash = barrel.hitFlashTicks > 0;
+    const scale = 0.56 * L.roadScale * pt.k * (flash ? 1.08 : 1);
+    const depth = 7.5 + pt.k * 2.2;
+    const texKey = this.textures.exists("tactical-barrel") ? "tactical-barrel" : "crate-brass";
 
-    // Flickering live fuse spark glow on top of barrel!
-    const flicker = 0.65 + Math.sin(this.renderTime * 28 + barrel.x) * 0.35;
-    allocGlow(pt.sx, pt.sy - 33 * this.baseScale() * pt.k, 0.34 * pt.k * flicker, 0xfb923c, 0.9, 13);
+    allocShadow(pt.sx, pt.sy + 2 * pt.k, scale * 1.4, scale * 0.9, 0.72, depth - 0.15);
+    allocPropSprite(texKey, pt.sx, pt.sy, scale, depth, 0.88, flash);
 
-    // Compact bold HP pill below/over barrel
-    const pillW = 34 * pt.k;
-    const pillH = 19 * pt.k;
-    this.uiGfx.fillStyle(0x450a0a, 0.94);
-    this.uiGfx.fillRoundedRect(pt.sx - pillW * 0.5, pt.sy + 14 * pt.k - pillH * 0.5, pillW, pillH, 6);
-    this.uiGfx.lineStyle(1.6, 0xfacc15, 0.95);
-    this.uiGfx.strokeRoundedRect(pt.sx - pillW * 0.5, pt.sy + 14 * pt.k - pillH * 0.5, pillW, pillH, 6);
-    putLabel(pt.sx, pt.sy + 14 * pt.k, String(barrel.hp), "#FEF08A", `${Math.round(Math.max(12, 14 * pt.k))}px`, 20, "#2b0505");
+    // Pulsing warm amber inner furnace glow from the barrel's grated core
+    const flicker = 0.72 + Math.sin(this.renderTime * 16 + barrel.x) * 0.28;
+    allocGlow(pt.sx, pt.sy - 52 * scale, 0.82 * scale * flicker, 0xf59e0b, 0.55, depth + 0.1);
+
+    // Clean frameless HP counter floating subtly above barrel (zero black capsule!)
+    putLabel(
+      pt.sx,
+      pt.sy - 118 * scale,
+      String(barrel.hp),
+      "#FEF3C7",
+      `${Math.round(Math.max(11, 14 * L.roadScale * pt.k))}px`,
+      20,
+      "rgba(24, 10, 4, 0.92)",
+    );
 
     if (this.selectedObjectId === barrel.id) {
-      this.uiGfx.lineStyle(2.5, 0xffe066, 1);
-      this.uiGfx.strokeCircle(pt.sx, pt.sy - 6 * pt.k, 28 * pt.k);
+      this.uiGfx.lineStyle(2.2, 0xf5b95b, 1);
+      this.uiGfx.strokeCircle(pt.sx, pt.sy - 48 * scale, 34 * L.roadScale * pt.k);
     }
   }
 
@@ -1435,24 +1428,32 @@ export class GateRushScene extends Phaser.Scene {
     camY: number,
     shakeX: number,
     shakeY: number,
-    allocPropSprite: (key: string, x: number, y: number, scale: number, depth: number) => Phaser.GameObjects.Image,
+    L: BridgeLayout,
+    allocShadow: (x: number, y: number, sx: number, sy: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
+    allocPropSprite: (key: string, x: number, y: number, scale: number, depth: number, originY: number, flash: boolean) => Phaser.GameObjects.Image,
     allocGlow: (x: number, y: number, scale: number, tint: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
-    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, strokeColor?: string) => Phaser.GameObjects.Text,
+    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, shadowColor?: string) => Phaser.GameObjects.Text,
   ): void {
-    const pt = this.projectPoint(crate.x, crate.y, camY, shakeX, shakeY);
-    const bob = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 5.2 + crate.y) * 3.5 * pt.k;
-    const scale = 0.72 * this.baseScale() * pt.k * (crate.hitFlashTicks > 0 ? 1.12 : 1);
-    const key = crate.hitFlashTicks > 0 ? "crate-hit" : "crate-gold";
-    allocGlow(pt.sx, pt.sy - 8 * pt.k + bob, 0.95 * pt.k, 0xfacc15, 0.42, 6);
-    allocPropSprite(key, pt.sx, pt.sy - 8 * pt.k + bob, scale, 7 + pt.k * 2);
+    const pt = this.projectPoint(crate.x, crate.y, camY, shakeX, shakeY, L);
+    if (pt.sy < this.cameras.main.height * 0.08) return;
+    const bob = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 4.8 + crate.y) * 3.0 * pt.k;
+    const flash = crate.hitFlashTicks > 0;
+    const scale = 0.72 * L.roadScale * pt.k * (flash ? 1.09 : 1);
+    const depth = 7.5 + pt.k * 2.2;
 
-    const pillW = 50 * pt.k;
-    const pillH = 19 * pt.k;
-    this.uiGfx.fillStyle(0x1e1b4b, 0.94);
-    this.uiGfx.fillRoundedRect(pt.sx - pillW * 0.5, pt.sy + 18 * pt.k - pillH * 0.5, pillW, pillH, 7);
-    this.uiGfx.lineStyle(1.6, 0xfacc15, 0.95);
-    this.uiGfx.strokeRoundedRect(pt.sx - pillW * 0.5, pt.sy + 18 * pt.k - pillH * 0.5, pillW, pillH, 7);
-    putLabel(pt.sx, pt.sy + 18 * pt.k, `⚡${crate.hp}`, "#FEF08A", `${Math.round(Math.max(12, 13 * pt.k))}px`, 20, "#0f172a");
+    allocShadow(pt.sx, pt.sy + 2 * pt.k, scale * 1.1, scale * 0.72, 0.65, depth - 0.15);
+    allocGlow(pt.sx, pt.sy - 30 * scale + bob, 1.05 * pt.k * L.roadScale, 0xf5b95b, 0.36, depth - 0.05);
+    allocPropSprite(flash ? "crate-hit" : "crate-brass", pt.sx, pt.sy + bob, scale, depth, 0.85, false);
+
+    putLabel(
+      pt.sx,
+      pt.sy - 72 * scale + bob,
+      String(crate.hp),
+      "#FDE68A",
+      `${Math.round(Math.max(11, 14 * L.roadScale * pt.k))}px`,
+      20,
+      "rgba(20, 12, 4, 0.92)",
+    );
   }
 
   private drawEnemyFormation(
@@ -1462,73 +1463,101 @@ export class GateRushScene extends Phaser.Scene {
     camY: number,
     shakeX: number,
     shakeY: number,
-    allocEnemySprite: (key: string, x: number, y: number, scale: number, depth: number) => Phaser.GameObjects.Image,
-    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, strokeColor?: string) => Phaser.GameObjects.Text,
+    L: BridgeLayout,
+    allocShadow: (x: number, y: number, sx: number, sy: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
+    allocEnemySprite: (key: string, x: number, y: number, scaleX: number, scaleY: number, depth: number, flash: boolean) => Phaser.GameObjects.Image,
+    allocGlow: (x: number, y: number, scale: number, tint: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
+    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, shadowColor?: string) => Phaser.GameObjects.Text,
   ): void {
-    const pt = this.projectPoint(wx, wy, camY, shakeX, shakeY);
-    const baseScale = this.baseScale();
+    const pt = this.projectPoint(wx, wy, camY, shakeX, shakeY, L);
+    if (pt.sy < this.cameras.main.height * 0.08) return;
     const hpRatio = Math.max(0, Math.min(1, bar.hp / Math.max(1, bar.maxHp)));
     const flash = bar.hitFlashTicks > 0;
-    const frame = ((Math.floor(this.renderTime * 5.6 + Math.abs(bar.homeX) * 0.1) % 2) + 2) % 2;
-
-    // Ground crimson hazard aura beneath enemy squad
-    const auraW = (bar.kind === "heavy_mech" ? 96 : 92) * baseScale * pt.k;
-    this.worldGfx.fillStyle(0xe11d48, 0.2);
-    this.worldGfx.fillEllipse(pt.sx, pt.sy + 6 * pt.k, auraW, 34 * pt.k);
-    this.worldGfx.lineStyle(1.6, 0xfb7185, 0.55);
-    this.worldGfx.strokeEllipse(pt.sx, pt.sy + 6 * pt.k, auraW, 34 * pt.k);
+    const texKey = this.textures.exists("enemy-trooper") ? "enemy-trooper" : "fx-glow";
+    const baseDepth = 7.6 + pt.k * 2.2;
 
     if (bar.kind === "heavy_mech") {
-      // 1 Heavy Juggernaut + 2 flanking crimson grunts!
-      const mechKey = flash ? "enemy-mech-hit" : `enemy-mech-f${frame}`;
-      const flankKey = flash ? "enemy-grunt-hit" : `enemy-grunt-f${(frame + 1) % 2}`;
-      const mechScale = 0.76 * baseScale * pt.k * (flash ? 1.07 : 1);
-      allocEnemySprite(mechKey, pt.sx, pt.sy - 8 * pt.k, mechScale, 8 + pt.k * 2);
+      // Elite Crimson Heavy Commander + 2 flanking troopers (all real transparent sprites!)
+      const bob = this.sim.tuning.reducedMotion ? 0 : -Math.abs(Math.sin(this.renderTime * 5.2 + bar.homeX)) * 3 * pt.k;
+      const leaderScale = 0.56 * L.roadScale * pt.k * (flash ? 1.05 : 1);
+      allocShadow(pt.sx, pt.sy + 3 * pt.k, leaderScale * 1.9, leaderScale * 1.1, 0.78, baseDepth - 0.15);
+      allocGlow(pt.sx, pt.sy - 84 * leaderScale, 0.9 * L.roadScale * pt.k, 0xe86b3a, 0.28, baseDepth - 0.05);
+      allocEnemySprite(texKey, pt.sx, pt.sy + bob, leaderScale, leaderScale, baseDepth + 0.1, flash);
+
+      const flankScale = 0.36 * L.roadScale * pt.k * (flash ? 1.04 : 1);
       if (hpRatio > 0.3) {
-        allocEnemySprite(flankKey, pt.sx - 30 * baseScale * pt.k, pt.sy + 4 * pt.k, 0.52 * baseScale * pt.k, 8.2 + pt.k * 2);
+        const fx = pt.sx - 34 * L.roadScale * pt.k;
+        const fy = pt.sy + 8 * pt.k;
+        allocShadow(fx, fy + 2 * pt.k, flankScale * 1.6, flankScale * 0.95, 0.72, baseDepth + 0.05);
+        allocEnemySprite(texKey, fx, fy - bob * 0.6, flankScale, flankScale, baseDepth + 0.2, flash);
       }
       if (hpRatio > 0.6) {
-        allocEnemySprite(flankKey, pt.sx + 30 * baseScale * pt.k, pt.sy + 4 * pt.k, 0.52 * baseScale * pt.k, 8.2 + pt.k * 2);
+        const fx = pt.sx + 34 * L.roadScale * pt.k;
+        const fy = pt.sy + 8 * pt.k;
+        allocShadow(fx, fy + 2 * pt.k, flankScale * 1.6, flankScale * 0.95, 0.72, baseDepth + 0.05);
+        allocEnemySprite(texKey, fx, fy - bob * 0.6, -flankScale, flankScale, baseDepth + 0.2, flash);
       }
     } else {
-      // Dynamic multi-unit enemy trooper/shield phalanx proportional to remaining HP!
-      const maxUnits = bar.kind === "shield_wall" ? 5 : 6;
+      const maxUnits = bar.kind === "shield_wall" ? 4 : 5;
       const units = Math.max(1, Math.ceil(hpRatio * maxUnits));
-      const variant = bar.kind === "shield_wall" ? "shield" : "grunt";
-      const spriteKey = flash ? `enemy-${variant}-hit` : `enemy-${variant}-f${frame}`;
       const offsets: ReadonlyArray<readonly [number, number]> = [
         [0, 6],
-        [-24, 4],
-        [24, 4],
-        [-13, -10],
-        [13, -10],
-        [0, -16],
+        [-25, 2],
+        [25, 2],
+        [-13, -12],
+        [13, -12],
       ];
       for (let i = units - 1; i >= 0; i--) {
         const [ox, oy] = offsets[i]!;
-        const uScale = 0.56 * baseScale * pt.k * (flash ? 1.06 : 1);
-        allocEnemySprite(
-          spriteKey,
-          pt.sx + ox * baseScale * pt.k,
-          pt.sy + oy * pt.k - 4 * pt.k,
-          uScale,
-          7.6 + pt.k * 2 + (oy + 20) * 0.01,
-        );
+        const uScale = 0.40 * L.roadScale * pt.k * (flash ? 1.05 : 1);
+        const bob = this.sim.tuning.reducedMotion ? 0 : -Math.abs(Math.sin(this.renderTime * 6.5 + i * 1.3)) * 2.6 * pt.k;
+        const ux = pt.sx + ox * L.roadScale * pt.k;
+        const uy = pt.sy + oy * pt.k;
+        const d = baseDepth + (oy + 20) * 0.01;
+        allocShadow(ux, uy + 2 * pt.k, uScale * 1.55, uScale * 0.9, 0.72, d - 0.1);
+        allocEnemySprite(texKey, ux, uy + bob, i % 2 === 1 ? -uScale : uScale, uScale, d, flash);
+      }
+
+      // Sleek curved translucent crimson-amber optical barrier for shield-wall units
+      if (bar.kind === "shield_wall") {
+        const shW = 86 * L.roadScale * pt.k;
+        const shH = 26 * L.roadScale * pt.k;
+        const shY = pt.sy - 8 * L.roadScale * pt.k;
+        this.worldGfx.fillStyle(0xe86b3a, 0.16);
+        this.worldGfx.fillRoundedRect(pt.sx - shW * 0.5, shY, shW, shH, 6 * pt.k);
+        this.worldGfx.lineStyle(Math.max(1.2, 2 * pt.k), 0xfca5a5, 0.76);
+        this.worldGfx.strokeRoundedRect(pt.sx - shW * 0.5, shY, shW, shH, 6 * pt.k);
       }
     }
 
-    // Crisp floating HP bar + bold count badge
-    const barW = 74 * baseScale * pt.k;
-    const barY = pt.sy - 36 * baseScale * pt.k;
-    this.uiGfx.fillStyle(0x1f0714, 0.94);
-    this.uiGfx.fillRoundedRect(pt.sx - barW * 0.5, barY - 9 * pt.k, barW, 18 * pt.k, 6 * pt.k);
-    this.uiGfx.fillStyle(0xf43f5e, 0.96);
-    this.uiGfx.fillRoundedRect(pt.sx - barW * 0.5 + 2, barY - 7 * pt.k, (barW - 4) * hpRatio, 14 * pt.k, 5 * pt.k);
-    this.uiGfx.lineStyle(1.5, this.selectedObjectId === bar.id ? 0xffe066 : 0xfda4af, 0.95);
-    this.uiGfx.strokeRoundedRect(pt.sx - barW * 0.5, barY - 9 * pt.k, barW, 18 * pt.k, 6 * pt.k);
-    putLabel(pt.sx, barY, String(bar.hp), "#FFFFFF", `${Math.round(Math.max(12, 14 * pt.k))}px`, 20, "#2b0510");
+    // Minimalist hairline crimson vitality bar + crisp floating number (zero dark capsule box!)
+    const barW = 54 * L.roadScale * pt.k;
+    const barH = Math.max(2.6, 3.6 * pt.k);
+    const headY = pt.sy - (bar.kind === "heavy_mech" ? 106 : 78) * L.roadScale * pt.k;
+    this.uiGfx.fillStyle(0x0c0f18, 0.62);
+    this.uiGfx.fillRoundedRect(pt.sx - barW * 0.5, headY, barW, barH, barH * 0.5);
+    this.uiGfx.fillStyle(0xe86b3a, 0.95);
+    this.uiGfx.fillRoundedRect(pt.sx - barW * 0.5, headY, barW * hpRatio, barH, barH * 0.5);
+    if (this.selectedObjectId === bar.id) {
+      this.uiGfx.lineStyle(1.8, 0xf5b95b, 1);
+      this.uiGfx.strokeRoundedRect(pt.sx - barW * 0.5 - 3, headY - 3, barW + 6, barH + 6, 4);
+    }
+    putLabel(
+      pt.sx,
+      headY - 10 * pt.k,
+      String(bar.hp),
+      "#FFF5EE",
+      `${Math.round(Math.max(11, 13.5 * L.roadScale * pt.k))}px`,
+      20,
+      "rgba(20, 6, 8, 0.92)",
+    );
   }
 
+  /**
+   * Colossal Obsidian & Brushed-Brass Titan Boss (real transparent curated sprite!)
+   * planted squarely on the perspective skybridge with breathing scale, pulsing amber eye & chest core,
+   * hit recoil/flash, and translucent hexagonal energy shield (top Boss HP bar lives in frameless DOM HUD!).
+   */
   private drawBossTitan(
     boss: EnemyBarricade,
     wx: number,
@@ -1536,100 +1565,85 @@ export class GateRushScene extends Phaser.Scene {
     camY: number,
     shakeX: number,
     shakeY: number,
-    playerX: number,
+    L: BridgeLayout,
     allocGlow: (x: number, y: number, scale: number, tint: number, alpha: number, depth: number) => Phaser.GameObjects.Image,
-    putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, strokeColor?: string) => Phaser.GameObjects.Text,
+    webgl: boolean,
   ): void {
-    const pt = this.projectPoint(wx, wy, camY, shakeX, shakeY);
-    const baseScale = this.baseScale();
-    const scale = 0.96 * baseScale * pt.k;
-    const hover = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 3.8) * 4 * pt.k;
-    const flash = boss.hitFlashTicks > 0 && Math.floor(this.renderTime * 18) % 3 === 0;
-    const hpRatio = Math.max(0, Math.min(1, boss.hp / Math.max(1, boss.maxHp)));
+    const pt = this.projectPoint(wx, wy, camY, shakeX, shakeY, L);
+    if (pt.sy < this.cameras.main.height * 0.08) return;
 
-    const bx = pt.sx;
-    const by = pt.sy - 26 * scale + hover;
+    const breathe = this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * 2.8);
+    const hitShakeX = boss.hitFlashTicks > 0 && !this.sim.tuning.reducedMotion
+      ? Math.sin(this.renderTime * 70) * 3.5 * pt.k
+      : 0;
+    const flash = boss.hitFlashTicks > 0 && Math.floor(this.renderTime * 22) % 2 === 0;
 
-    // Boss under-arena fiery danger glow
-    allocGlow(bx, by + 24 * scale, 2.8 * scale, boss.enraged ? 0xff2e4d : 0xf97316, boss.enraged ? 0.52 : 0.36, 5);
+    // Monumental stature spanning the bridge curb-to-curb (1:1 to approved mockup!)
+    const baseSpriteScale = 0.88 * L.roadScale * pt.k;
+    const scaleX = baseSpriteScale * (1 - breathe * 0.008) * (flash ? 1.02 : 1);
+    const scaleY = baseSpriteScale * (1 + breathe * 0.015) * (flash ? 1.02 : 1);
+    const bx = pt.sx + hitShakeX;
+    const by = pt.sy - this.bossRecoil * 7 * pt.k;
+    const spriteH = 400 * scaleY;
 
-    // Main Chassis & Independently Recoiling Twin Arm Cannons
-    this.bossChassis
-      .setTexture(flash ? "boss-chassis-hit" : "boss-chassis")
+    // Grounded dark architectural shadow beneath Titan's boots
+    this.bossShadow
+      .setPosition(bx, pt.sy + 4 * pt.k)
+      .setScale(baseSpriteScale * 4.4, baseSpriteScale * 2.1)
+      .setAlpha(0.84)
+      .setVisible(true);
+
+    // Subtle fiery ambient aura around Boss base when enraged
+    if (boss.enraged) {
+      allocGlow(bx, by - spriteH * 0.35, 3.2 * baseSpriteScale, 0xe86b3a, 0.32, 8.8);
+    }
+
+    this.bossSprite
       .setPosition(bx, by)
-      .setScale(scale * (flash ? 1.03 : 1))
+      .setScale(scaleX, scaleY)
       .setVisible(true);
+    // Preserve sculpted obsidian & brass artwork at all times — subtle warm specular tint + spark on impact (never flat white!)
+    if (flash && webgl) this.bossSprite.setTint(0xffdfbf);
+    else this.bossSprite.clearTint();
 
-    const armOffsetX = 96 * scale;
-    const armOffsetY = 10 * scale;
-    this.bossArmL
-      .setTexture(flash ? "boss-arm-l-hit" : "boss-arm-l")
-      .setPosition(bx - armOffsetX, by + armOffsetY - this.bossRecoilL * 14 * scale)
-      .setScale(scale)
-      .setVisible(true);
-    this.bossArmR
-      .setTexture(flash ? "boss-arm-r-hit" : "boss-arm-r")
-      .setPosition(bx + armOffsetX, by + armOffsetY - this.bossRecoilR * 14 * scale)
-      .setScale(scale)
-      .setVisible(true);
+    if (flash) {
+      allocGlow(bx, by - spriteH * 0.52, 2.2 * baseSpriteScale, 0xfff3d6, 0.32, 10.1);
+    }
 
-    // Live Player-Tracking Glowing Plasma Core Eye!
-    const eyeCx = bx;
-    const eyeCy = by + 2 * scale;
-    const lookX = Math.max(-7, Math.min(7, (playerX / LANE_HALF_W) * 8)) * scale;
-    const eyePulse = 1 + Math.sin(this.renderTime * (boss.enraged ? 14 : 6)) * 0.14;
-    allocGlow(eyeCx + lookX, eyeCy, 1.15 * scale * eyePulse, boss.enraged ? 0xff2e4d : 0xfacc15, 0.85, 11);
-    this.fxGfx.fillStyle(boss.enraged ? 0xff2e4d : 0xf97316, 1);
-    this.fxGfx.fillCircle(eyeCx + lookX, eyeCy, 11.5 * scale * eyePulse);
-    this.fxGfx.fillStyle(0xfef08a, 1);
-    this.fxGfx.fillCircle(eyeCx + lookX, eyeCy, 6.2 * scale);
-    this.fxGfx.fillStyle(0xffffff, 0.98);
-    this.fxGfx.fillCircle(eyeCx + lookX - 2 * scale, eyeCy - 2 * scale, 2.5 * scale);
+    // Pulsing molten-amber head visor & chest reactor core optical bloom (aligned to titan-boss.png!)
+    const corePulse = 1 + (this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * (boss.enraged ? 12 : 5.5)) * 0.16);
+    const coreTint = boss.enraged ? 0xff5a36 : 0xf5b95b;
+    const eyeY = by - spriteH * 0.815;
+    const chestY = by - spriteH * 0.625;
+    allocGlow(bx, eyeY, 0.72 * baseSpriteScale * corePulse, coreTint, 0.78, 10.2);
+    allocGlow(bx, eyeY, 0.28 * baseSpriteScale * corePulse, 0xffffff, 0.75, 10.3);
+    allocGlow(bx, chestY, 1.32 * baseSpriteScale * corePulse, coreTint, 0.84, 10.2);
+    allocGlow(bx, chestY, 0.45 * baseSpriteScale * corePulse, 0xfffbeb, 0.82, 10.3);
 
-    // Phase 1 Rotating Hexagonal Energy Shield Ring!
+    // Phase 1 Translucent Hexagonal Energy Shield wrapping cleanly across Titan's upper torso
     if (!boss.shieldBroken) {
-      const shieldR = 114 * scale;
-      const rot = this.renderTime * 0.9;
-      this.worldGfx.lineStyle(3.2 * pt.k, 0x38bdf8, 0.78);
-      this.worldGfx.beginPath();
+      const shieldCx = bx;
+      const shieldCy = by - spriteH * 0.56;
+      const shieldR = 132 * baseSpriteScale;
+      const rot = this.renderTime * 0.55;
+      this.fxGfx.fillStyle(0x7dd3fc, 0.055);
+      this.fxGfx.fillEllipse(shieldCx, shieldCy, shieldR * 2.02, shieldR * 1.42);
+      this.fxGfx.lineStyle(Math.max(1.2, 2.0 * pt.k), 0x7dd3fc, 0.48);
+      this.fxGfx.beginPath();
       for (let i = 0; i <= 6; i++) {
         const a = rot + (i * Math.PI) / 3;
-        const hx = bx + Math.cos(a) * shieldR;
-        const hy = by + Math.sin(a) * shieldR * 0.62;
-        if (i === 0) this.worldGfx.moveTo(hx, hy);
-        else this.worldGfx.lineTo(hx, hy);
+        const hx = shieldCx + Math.cos(a) * shieldR;
+        const hy = shieldCy + Math.sin(a) * shieldR * 0.7;
+        if (i === 0) this.fxGfx.moveTo(hx, hy);
+        else this.fxGfx.lineTo(hx, hy);
       }
-      this.worldGfx.strokePath();
-      this.worldGfx.fillStyle(0x38bdf8, 0.1);
-      this.worldGfx.fillEllipse(bx, by, shieldR * 2, shieldR * 1.24);
+      this.fxGfx.strokePath();
     }
 
-    // High-Craft Segmented Boss HP Bar Floating Cleanly Overhead (clamped below top HUD!)
-    const barW = Math.min(this.cameras.main.width - 48, 232 * baseScale * Math.max(0.76, pt.k));
-    const barH = 18 * Math.max(0.8, pt.k);
-    const barX = bx - barW * 0.5;
-    const barY = Math.max(92, by - 94 * scale);
-    this.uiGfx.fillStyle(0x090d1f, 0.94);
-    this.uiGfx.fillRoundedRect(barX - 4, barY - 4, barW + 8, barH + 8, 8);
-    this.uiGfx.fillStyle(boss.enraged ? 0xff2e4d : 0xef4444, 0.96);
-    this.uiGfx.fillRoundedRect(barX, barY, barW * hpRatio, barH, 5);
-    // Shield indicator bar overlay during Phase 1
-    if (!boss.shieldBroken) {
-      this.uiGfx.fillStyle(0x38bdf8, 0.45);
-      this.uiGfx.fillRoundedRect(barX, barY, barW * hpRatio, barH * 0.38, 4);
+    if (this.selectedObjectId === boss.id) {
+      this.uiGfx.lineStyle(2.4, 0xf5b95b, 1);
+      this.uiGfx.strokeRoundedRect(bx - 135 * baseSpriteScale, by - spriteH * 0.94, 270 * baseSpriteScale, spriteH * 0.96, 12);
     }
-    // Crisp segment ticks
-    this.uiGfx.lineStyle(1.4, 0x090d1f, 0.72);
-    for (let seg = 1; seg < 5; seg++) {
-      const sx = barX + (barW * seg) / 5;
-      this.uiGfx.lineBetween(sx, barY, sx, barY + barH);
-    }
-    this.uiGfx.lineStyle(2, this.selectedObjectId === boss.id ? 0xffe066 : boss.enraged ? 0xfacc15 : 0xfda4af, 0.96);
-    this.uiGfx.strokeRoundedRect(barX - 4, barY - 4, barW + 8, barH + 8, 8);
-
-    const statusTag = boss.enraged ? "CYBER TITAN · ENRAGED!" : "CYBER TITAN · SHIELD";
-    putLabel(bx, barY - 12 * Math.max(0.8, pt.k), statusTag, boss.enraged ? "#FEF08A" : "#7DD3FC", `${Math.round(Math.max(11, 13 * pt.k))}px`, 20, "#140410");
-    putLabel(bx, barY + barH * 0.5, `${boss.hp} / ${boss.maxHp}`, "#FFFFFF", `${Math.round(Math.max(12, 13 * pt.k))}px`, 20, "#140410");
   }
 
   private nextParticle(): Particle {
@@ -1652,7 +1666,7 @@ export class GateRushScene extends Phaser.Scene {
     p.age = 0;
     p.life = life;
     p.color = color;
-    p.alpha = 0.92;
+    p.alpha = 0.9;
     p.gravity = 0;
     p.drag = 1;
   }
@@ -1677,21 +1691,20 @@ export class GateRushScene extends Phaser.Scene {
       p.x = x;
       p.y = y;
       p.vx = Math.cos(ang) * spd;
-      p.vy = Math.sin(ang) * spd - (kind === "confetti" ? 130 : 25);
-      p.size = kind === "fire" ? 7 + Math.random() * 11 : kind === "shard" ? 5 + Math.random() * 6 : 2.5 + Math.random() * 3.5;
+      p.vy = Math.sin(ang) * spd - (kind === "confetti" ? 120 : 22);
+      p.size = kind === "fire" ? 6 + Math.random() * 9 : kind === "shard" ? 4.5 + Math.random() * 5 : 2.2 + Math.random() * 3;
       p.angle = Math.random() * Math.PI * 2;
-      p.vAngle = (Math.random() - 0.5) * 14;
+      p.vAngle = (Math.random() - 0.5) * 12;
       p.age = 0;
       p.life = life * (0.72 + Math.random() * 0.48);
       p.color = colors[i % colors.length]!;
-      p.alpha = 1;
-      p.gravity = kind === "confetti" ? 420 : kind === "shard" ? 260 : kind === "fire" ? -60 : 120;
+      p.alpha = 0.95;
+      p.gravity = kind === "confetti" ? 380 : kind === "shard" ? 240 : kind === "fire" ? -50 : 110;
       p.drag = kind === "fire" ? 0.9 : 0.93;
     }
   }
 
   private spawnCallout(x: number, y: number, text: string, color: string, baseScale = 1): void {
-    // Keep at most 3 crisp non-overlapping combat callouts on screen at once
     const activeCallouts = this.callouts.filter((c) => c.active);
     let slot: FloatingCallout | undefined;
     if (activeCallouts.length >= 3) {
@@ -1704,31 +1717,29 @@ export class GateRushScene extends Phaser.Scene {
       const node = this.add
         .text(x, y, text, {
           fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'PingFang SC', sans-serif",
-          fontSize: "20px",
-          fontStyle: "900",
+          fontSize: "16px",
+          fontStyle: "700",
           color,
-          stroke: "#071124",
-          strokeThickness: 5,
+          shadow: { offsetX: 0, offsetY: 2, color: "rgba(6, 10, 20, 0.92)", blur: 10, fill: true, stroke: false },
         })
         .setOrigin(0.5)
         .setDepth(24);
-      slot = { active: false, node, x, y, vy: -76, age: 0, life: 0.85, baseScale };
+      slot = { active: false, node, x, y, vy: -70, age: 0, life: 0.78, baseScale };
       this.callouts.push(slot);
     }
-    // Offset vertically if another active callout is very close
-    let targetY = y;
+    let targetY = y - 24;
     for (const other of activeCallouts) {
-      if (other !== slot && Math.abs(other.x - x) < 110 && Math.abs(other.y - targetY) < 28) {
-        targetY -= 30;
+      if (other !== slot && Math.abs(other.x - x) < 115 && Math.abs(other.y - targetY) < 26) {
+        targetY -= 26;
       }
     }
     slot.active = true;
-    slot.x = Math.max(64, Math.min(this.cameras.main.width - 64, x));
-    slot.y = Math.max(96, targetY);
-    slot.vy = -78;
+    slot.x = Math.max(68, Math.min(this.cameras.main.width - 68, x));
+    slot.y = Math.max(108, targetY);
+    slot.vy = -68;
     slot.age = 0;
-    slot.life = 0.82;
-    slot.baseScale = baseScale;
+    slot.life = 0.76;
+    slot.baseScale = Math.min(1.15, baseScale);
     slot.node.setText(text).setColor(color).setPosition(slot.x, slot.y).setAlpha(1).setVisible(true);
   }
 
@@ -1741,7 +1752,7 @@ export class GateRushScene extends Phaser.Scene {
     if (!cam || cam.width <= 0 || cam.height <= 0) return [];
     const s = this.sim.state;
     const camY = s.player.y;
-    const baseScale = this.baseScale();
+    const L = this.bridgeLayout();
 
     const toBounds = (x: number, y: number, w: number, h: number) => {
       const left = Math.max(0, x);
@@ -1757,8 +1768,13 @@ export class GateRushScene extends Phaser.Scene {
       };
     };
 
-    const pPt = this.projectPoint(s.player.x, s.player.y, camY, 0, 0);
-    const squadBounds = toBounds(pPt.sx - 44 * baseScale, pPt.sy - 36 * baseScale, 88 * baseScale, 72 * baseScale);
+    const pPt = this.projectPoint(s.player.x, s.player.y, camY, 0, 0, L);
+    const squadBounds = toBounds(
+      pPt.sx - 48 * L.roadScale,
+      pPt.sy - 46 * L.roadScale,
+      96 * L.roadScale,
+      88 * L.roadScale,
+    );
     const parentId = "scene-root";
 
     const sceneRoot: ProjectedObject = {
@@ -1769,6 +1785,7 @@ export class GateRushScene extends Phaser.Scene {
       worldPos: { x: 0, y: 0 },
       visible: true,
       zIndex: 0,
+      assetSlotId: "skybridge-bg",
       tuningKeys: ["forwardSpeed", "reducedMotion"],
       props: { cameraZoom: cam.zoom, weaponTier: s.weaponTier },
     };
@@ -1778,7 +1795,7 @@ export class GateRushScene extends Phaser.Scene {
       {
         sceneId: s.sceneId,
         objectId: "hero-squad",
-        label: "装甲军团",
+        label: "瓷甲枪兵军团",
         kind: "player",
         parentId,
         worldPos: { x: s.player.x, y: s.player.y },
@@ -1797,7 +1814,7 @@ export class GateRushScene extends Phaser.Scene {
 
     for (const gate of s.gates) {
       if (gate.triggered || out.length >= 128) continue;
-      const { x, y, w, h } = this.gateScreenRect(gate, camY, 0, 0);
+      const { x, y, w, h } = this.gateScreenRect(gate, camY, 0, 0, L);
       const screenBounds = toBounds(x, y, w, h);
       out.push({
         sceneId: s.sceneId,
@@ -1819,16 +1836,17 @@ export class GateRushScene extends Phaser.Scene {
 
     for (const barrel of s.barrels) {
       if (barrel.exploded || out.length >= 128) continue;
-      const pt = this.projectPoint(barrel.x, barrel.y, camY, 0, 0);
-      const bw = 46 * baseScale * pt.k;
-      const bh = 54 * baseScale * pt.k;
-      const b = toBounds(pt.sx - bw * 0.5, pt.sy - bh * 0.65, bw, bh);
+      const pt = this.projectPoint(barrel.x, barrel.y, camY, 0, 0, L);
+      const bw = 46 * L.roadScale * pt.k;
+      const bh = 68 * L.roadScale * pt.k;
+      const b = toBounds(pt.sx - bw * 0.5, pt.sy - bh * 0.88, bw, bh);
       out.push({
         sceneId: s.sceneId,
         objectId: barrel.id,
-        label: "可引爆炸药桶",
+        label: "战术炸药桶",
         kind: "hazard",
         parentId,
+        assetSlotId: "tactical-barrel",
         worldPos: { x: barrel.x, y: barrel.y },
         visible: Boolean(b),
         zIndex: 8,
@@ -1842,10 +1860,10 @@ export class GateRushScene extends Phaser.Scene {
 
     for (const crate of s.crates) {
       if (crate.opened || out.length >= 128) continue;
-      const pt = this.projectPoint(crate.x, crate.y, camY, 0, 0);
-      const cw = 52 * baseScale * pt.k;
-      const ch = 52 * baseScale * pt.k;
-      const b = toBounds(pt.sx - cw * 0.5, pt.sy - ch * 0.65, cw, ch);
+      const pt = this.projectPoint(crate.x, crate.y, camY, 0, 0, L);
+      const cw = 50 * L.roadScale * pt.k;
+      const ch = 50 * L.roadScale * pt.k;
+      const b = toBounds(pt.sx - cw * 0.5, pt.sy - ch * 0.85, cw, ch);
       out.push({
         sceneId: s.sceneId,
         objectId: crate.id,
@@ -1862,16 +1880,17 @@ export class GateRushScene extends Phaser.Scene {
 
     for (const bar of s.barricades) {
       if (bar.defeated || out.length >= 128) continue;
-      const pt = this.projectPoint(bar.x, bar.y, camY, 0, 0);
-      const w = (bar.isBoss ? 240 : 100) * baseScale * pt.k;
-      const h = (bar.isBoss ? 140 : 54) * baseScale * pt.k;
-      const b = toBounds(pt.sx - w * 0.5, pt.sy - h * 0.65, w, h);
+      const pt = this.projectPoint(bar.x, bar.y, camY, 0, 0, L);
+      const w = (bar.isBoss ? 250 : 96) * L.roadScale * pt.k;
+      const h = (bar.isBoss ? 310 : 72) * L.roadScale * pt.k;
+      const b = toBounds(pt.sx - w * 0.5, pt.sy - h * 0.9, w, h);
       out.push({
         sceneId: s.sceneId,
         objectId: bar.id,
         parentId,
-        label: bar.isBoss ? "巨型机甲 Boss" : bar.kind === "heavy_mech" ? "重装机甲卫队" : bar.kind === "shield_wall" ? "盾牌防线" : "敌方突击队",
+        label: bar.isBoss ? "黑曜巨神 Boss" : bar.kind === "heavy_mech" ? "重装红甲卫队" : bar.kind === "shield_wall" ? "盾牌防线" : "红甲突击队",
         kind: bar.isBoss ? "goal" : "hazard",
+        assetSlotId: bar.isBoss ? "titan-boss" : "enemy-trooper",
         worldPos: { x: bar.x, y: bar.y },
         visible: Boolean(b),
         zIndex: bar.isBoss ? 10 : 8,
