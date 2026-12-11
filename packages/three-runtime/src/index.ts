@@ -843,6 +843,20 @@ export {
   type PortraitAwareFovResult,
 } from "./portrait-camera.js";
 
+export {
+  VOXA_HUMANOID_52_BONE_COUNT,
+  VOXA_HUMANOID_52_EXPECTED_PARENT,
+  VOXA_ROLE_TO_PRESSMAKE_BONE,
+  resolveIndexedHumanoid52BoneMap,
+  type IndexedHumanoidBoneNodeInput,
+  type IndexedHumanoidCanonicalRole,
+} from "./voxa-humanoid-skeleton.js";
+
+export {
+  resolveIndexedHumanoid52BonesInObject3D,
+  type ResolvedThreeIndexedHumanoid52,
+} from "./voxa-humanoid-three.js";
+
 export { isSoftwareWebGlContext } from "./half-float-targets.js";
 
 export * from "./ui-kits/portrait-capture.js";

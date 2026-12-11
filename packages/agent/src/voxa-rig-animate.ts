@@ -1073,9 +1073,12 @@ export async function rigVoxaModel3dTask(
 
     // 5. Merge all single-clip animations into the rigged base GLB (zero Blender)
     const clipMap = buildSlotClipMap(plan.entries);
+    const lockHorizontalRootMotion =
+      opts?.lockHorizontalRootMotion ?? (opts?.animationInPlace !== false);
     const merged = await mergeGlbAnimations({
       baseRiggedBytes: baseRiggedArtifact.bytes,
       donors: animDonors,
+      lockHorizontalRootMotion,
       cloudRigMetadata: {
         provider: cfg.providerId ?? "voxa3d",
         rigTaskId,

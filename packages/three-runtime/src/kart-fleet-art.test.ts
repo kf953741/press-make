@@ -11,6 +11,7 @@ import {
 } from "./kart-fleet-art.js";
 
 import { mountSeatedDriver } from "./hero-presentation.js";
+import { VOXA_HUMANOID_52_EXPECTED_PARENT } from "./voxa-humanoid-skeleton.js";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -484,5 +485,84 @@ describe("skinned animated GLB kart driver support", () => {
       animatedDriver: { seatedHeightMeters: 0.95 },
     })).rejects.toThrow(/missing-animated-driver-clips/);
     expect(scene.children).toHaveLength(0);
+  });
+
+  it("automatically identifies Voxa 52-bone `bone_0` as pelvis in fitAnimatedKartDriver without pelvisBoneHint (even when skeleton.bones is reordered)", () => {
+    const root = new THREE.Group();
+    root.name = "Voxa52KartDriver";
+    const worldPos: Array<[number, number, number]> = new Array(52);
+    worldPos[0] = [0, 0.90, 0];
+    worldPos[1] = [0, 1.05, 0];
+    worldPos[2] = [0, 1.20, 0];
+    worldPos[3] = [0, 1.36, 0];
+    worldPos[4] = [0, 1.50, 0];
+    worldPos[5] = [0, 1.64, 0.01];
+    const fillArm = (base: number, sx: number) => {
+      worldPos[base] = [sx * 0.09, 1.42, 0];
+      worldPos[base + 1] = [sx * 0.20, 1.40, 0];
+      worldPos[base + 2] = [sx * 0.44, 1.38, 0];
+      worldPos[base + 3] = [sx * 0.68, 1.36, 0.01];
+      for (let f = 0; f < 5; f++) {
+        const b = base + 4 + f * 3;
+        worldPos[b] = [sx * 0.72, 1.36, 0.02 - f * 0.01];
+        worldPos[b + 1] = [sx * 0.75, 1.355, 0.02 - f * 0.01];
+        worldPos[b + 2] = [sx * 0.78, 1.35, 0.02 - f * 0.01];
+      }
+    };
+    fillArm(6, 1);
+    fillArm(25, -1);
+    const fillLeg = (base: number, sx: number) => {
+      worldPos[base] = [sx * 0.11, 0.86, 0];
+      worldPos[base + 1] = [sx * 0.11, 0.46, 0];
+      worldPos[base + 2] = [sx * 0.11, 0.08, -0.02];
+      worldPos[base + 3] = [sx * 0.11, 0.02, 0.12];
+    };
+    fillLeg(44, 1);
+    fillLeg(48, -1);
+
+    const bones = Array.from({ length: 52 }, (_, i) => {
+      const b = new THREE.Bone();
+      b.name = `bone_${i}`;
+      return b;
+    });
+    for (let i = 0; i < 52; i++) {
+      const p = VOXA_HUMANOID_52_EXPECTED_PARENT[i]!;
+      const [wx, wy, wz] = worldPos[i]!;
+      const [px, py, pz] = p >= 0 ? worldPos[p]! : [0, 0, 0];
+      bones[i]!.position.set(wx - px, wy - py, wz - pz);
+      if (p >= 0) bones[p]!.add(bones[i]!);
+      else root.add(bones[i]!);
+    }
+
+    // Reorder skeleton.bones so `bone_5` (head) is index 0 — naive fallback `skeletonBones[0]` would pick head instead of `bone_0`!
+    const reorderedBones = [bones[5]!, ...bones.slice(0, 5), ...bones.slice(6)];
+    const pelvisBoneIdx = reorderedBones.indexOf(bones[0]!);
+    const geo = new THREE.BoxGeometry(0.42, 1.75, 0.24).translate(0, 0.875, 0);
+    const count = geo.getAttribute("position").count;
+    const skinIndices = new Uint16Array(count * 4);
+    const skinWeights = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      skinIndices[i * 4] = pelvisBoneIdx;
+      skinWeights[i * 4] = 1;
+    }
+    geo.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(skinIndices, 4));
+    geo.setAttribute("skinWeight", new THREE.Float32BufferAttribute(skinWeights, 4));
+    const mesh = new THREE.SkinnedMesh(geo, new THREE.MeshStandardMaterial());
+    root.add(mesh);
+    root.updateMatrixWorld(true);
+    mesh.bind(new THREE.Skeleton(reorderedBones));
+
+    const driveClip = new THREE.AnimationClip("drive", 1.0, [
+      new THREE.QuaternionKeyframeTrack("bone_44.quaternion", [0, 1], [-0.7071, 0, 0, 0.7071, -0.7071, 0, 0, 0.7071]),
+      new THREE.QuaternionKeyframeTrack("bone_48.quaternion", [0, 1], [-0.7071, 0, 0, 0.7071, -0.7071, 0, 0, 0.7071]),
+    ]);
+
+    const fitted = fitAnimatedKartDriver(root, [driveClip], {
+      seatedHeightMeters: 0.92,
+      yawRadians: Math.PI,
+    });
+    expect(fitted.pelvisBone?.name).toBe("bone_0");
+    expect(fitted.clip.name).toBe("drive");
+    fitted.dispose();
   });
 });

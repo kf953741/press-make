@@ -1,5 +1,7 @@
 import * as THREE from "three";
 import type { ActorContract } from "./rig-ik.js";
+import type { IndexedHumanoidCanonicalRole } from "./voxa-humanoid-skeleton.js";
+import { resolveIndexedHumanoid52BonesInObject3D } from "./voxa-humanoid-three.js";
 
 /** Canonical semantic sockets exposed uniformly for every 3D actor (rigged or static). */
 export const STANDARD_ACTOR_SOCKETS = [
@@ -163,6 +165,57 @@ const CONTRACT_BONE_KEYS: Readonly<Record<StandardActorSocketName, readonly stri
   head: ["head"],
   leftFoot: ["foot_l"],
   rightFoot: ["foot_r"],
+};
+
+const EXTENDED_BONE_SOCKETS = ["hips", "back"] as const;
+type ExtendedBoneSocketName = (typeof EXTENDED_BONE_SOCKETS)[number];
+type SemanticBoneSocketName = StandardActorSocketName | ExtendedBoneSocketName;
+
+const EXTENDED_CONTRACT_BONE_KEYS: Readonly<Record<ExtendedBoneSocketName, readonly string[]>> = {
+  hips: ["hips"],
+  back: ["backpack_socket", "spine2", "spine1", "spine"],
+};
+
+const VOXA_52_SOCKET_ROLES: Readonly<Record<SemanticBoneSocketName, readonly IndexedHumanoidCanonicalRole[]>> = {
+  hips: ["hips"],
+  chest: ["spine2", "spine1", "spine"],
+  back: ["spine2", "spine1", "spine"],
+  head: ["head"],
+  leftHand: ["hand_l"],
+  rightHand: ["hand_r"],
+  leftFoot: ["foot_l"],
+  rightFoot: ["foot_r"],
+};
+
+const EXTENDED_BONE_ALIAS_TIERS: Readonly<Record<ExtendedBoneSocketName, readonly (readonly string[])[]>> = {
+  hips: [
+    [
+      "mixamorighips",
+      "hips",
+      "hip",
+      "pelvis",
+      "bip01pelvis",
+      "jbipchips",
+      "defhips",
+      "ccbasepelvis",
+    ],
+  ],
+  back: [
+    ["backpacksocket", "backpack"],
+    [
+      "mixamorigspine2",
+      "upperchest",
+      "chest",
+      "spine2",
+      "spine02",
+      "jbipcupperchest",
+      "jbipcchest",
+      "defspine002",
+      "bip01spine2",
+    ],
+    ["mixamorigspine1", "spine1", "spine01", "torso", "bip01spine1", "defspine001"],
+    ["mixamorigspine", "spine", "bip01spine"],
+  ],
 };
 
 /**
@@ -531,7 +584,16 @@ export function resolveActorSockets(
   const restBounds = computeRestLocalBounds(root, options.contract);
   const leftAxis = resolveLocalLeftAxis(options);
   const nodes = collectNodes(root);
-  const socketKey = (raw: string) => normalizeActorSocketName(raw) ?? raw.trim();
+  const voxa52 = resolveIndexedHumanoid52BonesInObject3D(root);
+  const normalizeExtendedSocketKey = (raw: string): string => {
+    const standard = normalizeActorSocketName(raw);
+    if (standard) return standard;
+    const cleaned = cleanToken(raw);
+    if (cleaned === "hips" || cleaned === "hip" || cleaned === "pelvis") return "hips";
+    if (cleaned === "back") return "back";
+    return raw.trim();
+  };
+  const socketKey = normalizeExtendedSocketKey;
   const mappedNames = new Map<string, string>();
   for (const map of [options.contract?.socketMap, options.socketMap]) {
     for (const [key, name] of Object.entries(map ?? {})) {
@@ -560,13 +622,30 @@ export function resolveActorSockets(
   };
   const mappedSocket = (name: string) => explicit.get(name) ??
     findUniqueByExactName(nodes.byExactName, mappedNames.get(name) ?? "");
+  const boneCandidates = nodes.bones.length ? nodes.bones : nodes.nonMeshRigNodes;
+  const findVoxa52Bone = (name: SemanticBoneSocketName): THREE.Object3D | null => {
+    if (!voxa52) return null;
+    for (const role of VOXA_52_SOCKET_ROLES[name]) {
+      const bone = voxa52.boneByRole.get(role);
+      if (bone) return bone;
+    }
+    return null;
+  };
   const findBone = (name: StandardActorSocketName): THREE.Object3D | null => {
     const map = options.contract?.boneMap as Record<string, string | undefined> | undefined;
     for (const key of CONTRACT_BONE_KEYS[name]) {
       const match = findUniqueByExactName(nodes.byExactName, map?.[key] ?? "");
       if (match) return match;
     }
-    return findUniqueBoneByAliases(nodes.bones.length ? nodes.bones : nodes.nonMeshRigNodes, BONE_ALIAS_TIERS[name]);
+    return findUniqueBoneByAliases(boneCandidates, BONE_ALIAS_TIERS[name]) ?? findVoxa52Bone(name);
+  };
+  const findExtendedBone = (name: ExtendedBoneSocketName): THREE.Object3D | null => {
+    const map = options.contract?.boneMap as Record<string, string | undefined> | undefined;
+    for (const key of EXTENDED_CONTRACT_BONE_KEYS[name]) {
+      const match = findUniqueByExactName(nodes.byExactName, map?.[key] ?? "");
+      if (match) return match;
+    }
+    return findUniqueBoneByAliases(boneCandidates, EXTENDED_BONE_ALIAS_TIERS[name]) ?? findVoxa52Bone(name);
   };
   const standardSockets = {} as Record<StandardActorSocketName, THREE.Object3D>;
   for (const name of STANDARD_ACTOR_SOCKETS) {
@@ -581,8 +660,19 @@ export function resolveActorSockets(
       : bone ? register(name, bone, "bone")
       : register(name, root, "aabb-anchor", computeAabbAnchorPosition(name, restBounds, leftAxis));
   }
+  for (const name of EXTENDED_BONE_SOCKETS) {
+    const mapped = mappedSocket(name);
+    const authors = nodes.authorNodes.filter((node) => normalizeExtendedSocketKey(node.name) === name);
+    const canonical = authors.filter((node) => cleanToken(node.name) === name.toLowerCase());
+    const preferred = canonical.length ? canonical : authors;
+    const author = preferred.length === 1 ? preferred[0] : undefined;
+    const bone = mapped || author ? null : findExtendedBone(name);
+    if (mapped) register(name, mapped, "socket-map");
+    else if (author) register(name, author, "author-node");
+    else if (bone) register(name, bone, "bone");
+  }
   for (const name of new Set([...mappedNames.keys(), ...explicit.keys(), ...nodes.authorNodes.map((node) => node.name)])) {
-    if (!name || entries.has(name)) continue;
+    if (!name || entries.has(name) || entries.has(socketKey(name))) continue;
     const mapped = mappedSocket(name);
     const author = findUniqueByExactName(nodes.byExactName, name);
     if (mapped) register(name, mapped, "socket-map");
@@ -602,7 +692,8 @@ export function resolveActorSockets(
 
   const lookupEntry = (name: ActorSocketName): ResolvedSocketEntry | null => {
     if (disposed || typeof name !== "string") return null;
-    return entries.get(socketKey(name)) ?? null;
+    const key = socketKey(name);
+    return entries.get(key) ?? (key === "back" ? (entries.get("chest") ?? null) : null);
   };
 
   const getSocket = (name: ActorSocketName): THREE.Object3D | null => lookupEntry(name)?.node ?? null;

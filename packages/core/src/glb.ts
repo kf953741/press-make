@@ -15,6 +15,13 @@ import {
 import { probeImageBytes } from "./image-probe.js";
 import { createAccessorReader, dequantizeAccessorComponent, dequantizeAccessorVec3, MESHOPT_EXTENSIONS, parseGltfDataUri } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
+import {
+  resolveIndexedHumanoid52BoneMap,
+  VOXA_HUMANOID_52_BONE_COUNT,
+  VOXA_ROLE_TO_PRESSMAKE_BONE,
+  type IndexedHumanoidBoneNodeInput,
+  type IndexedHumanoidCanonicalRole,
+} from "./voxa-humanoid-skeleton.js";
 
 export const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
 export const DRACO_EXTENSION = "KHR_draco_mesh_compression";
@@ -444,6 +451,8 @@ export interface GlbInspectionReport {
   skinCount: number;
   jointCount: number;
   jointNames: string[];
+  /** Strict Voxa3D 52-bone (`bone_0..bone_51`) raw bone name -> canonical role map when topology matches. */
+  indexedHumanoidBoneMap?: Record<string, IndexedHumanoidCanonicalRole>;
   hasSkinningAttributes: boolean;
   invalidSkinningAttributes?: boolean;
   unsupportedSkinningInfluences?: boolean;
@@ -548,6 +557,25 @@ export function collectGltfSceneNodes(root: Record<string, unknown>) {
     for (const child of asArray(node.children)) pending.push({ index: child, parentIndex: index });
   }
   return result;
+}
+
+export function resolveGlbIndexedHumanoid52BoneMap(
+  worlds: ReadonlyMap<number, { node: Record<string, unknown>; matrix: Mat4; parentIndex: number | null }>,
+  jointIndices: ReadonlySet<number>,
+): Map<string, IndexedHumanoidCanonicalRole> {
+  if (jointIndices.size !== VOXA_HUMANOID_52_BONE_COUNT) {
+    return new Map();
+  }
+  const ordered = Array.from(worlds.entries());
+  const indexByNodeId = new Map<number, number>();
+  ordered.forEach(([nodeId], idx) => indexByNodeId.set(nodeId, idx));
+  const inputs: IndexedHumanoidBoneNodeInput[] = ordered.map(([nodeId, entry]) => ({
+    name: typeof entry.node.name === "string" && entry.node.name.trim() ? entry.node.name.trim() : `joint_${nodeId}`,
+    parentIndex: entry.parentIndex !== null ? (indexByNodeId.get(entry.parentIndex) ?? null) : null,
+    worldMatrix: entry.matrix,
+    isJoint: jointIndices.has(nodeId),
+  }));
+  return resolveIndexedHumanoid52BoneMap(inputs);
 }
 
 export function transformGltfCoordinate(m: Mat4, x: number, y: number, z: number, axis: number): number {
@@ -1049,6 +1077,11 @@ function parseGlbJsonChunk(
     const name = typeof node?.name === "string" && node.name.trim() ? node.name.trim() : `joint_${idx}`;
     jointNames.push(name);
   }
+  const indexedBoneMap = resolveGlbIndexedHumanoid52BoneMap(worlds, jointIndices);
+  const indexedHumanoidBoneMap =
+    indexedBoneMap.size > 0
+      ? (Object.fromEntries(indexedBoneMap.entries()) as Record<string, IndexedHumanoidCanonicalRole>)
+      : undefined;
   const CORE_HUMANOID_TOKENS = [
     ["hips", "hip", "pelvis"],
     ["spine", "chest"],
@@ -1064,7 +1097,12 @@ function parseGlbJsonChunk(
     ["calf_r", "leg_lowerr", "rightleg", "rightlowerleg", "calfr", "shin_r"],
     ["foot_r", "footr", "rightfoot"],
   ];
-  const lowerJoints = jointNames.map((n) => n.toLowerCase().replace(/[^a-z0-9_]/g, ""));
+  const lowerJoints = jointNames.flatMap((n) => {
+    const raw = n.toLowerCase().replace(/[^a-z0-9_]/g, "");
+    const role = indexedBoneMap.get(n);
+    if (!role) return [raw];
+    return [raw, VOXA_ROLE_TO_PRESSMAKE_BONE[role]];
+  });
   let matchedCore = 0;
   for (const group of CORE_HUMANOID_TOKENS) {
     if (lowerJoints.some((jn) => group.some((tok) => jn.includes(tok)))) {
@@ -1104,6 +1142,7 @@ function parseGlbJsonChunk(
     skinCount: skins.length,
     jointCount: jointIndices.size,
     jointNames,
+    ...(indexedHumanoidBoneMap ? { indexedHumanoidBoneMap } : {}),
     hasSkinningAttributes: hasSkinningAttributes && !invalidSkin,
     ...(invalidSkin ? { invalidSkinningAttributes: true } : {}),
     ...(unsupportedSkinningInfluences ? { unsupportedSkinningInfluences: true } : {}),
