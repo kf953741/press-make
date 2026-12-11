@@ -1,7 +1,6 @@
 import {
   composeModel3dPromptForProfile,
   MAX_VOXA_PROMPT_CHARS,
-  MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MODEL3D_STANDARD_POLYCOUNT,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
@@ -24,10 +23,10 @@ export const DEFAULT_VOXA_MAX_WAIT_MS = 900_000;
 export const DEFAULT_VOXA_EXPORT_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const DEFAULT_VOXA_EXPORT_MAX_WAIT_MS = 600_000;
 export const VOXA_MAX_CONCURRENT_TASKS = 2;
-export const VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION = "vehicle-articulation-v1";
-export const MAX_VOXA_VEHICLE_PROMPT_CHARS = MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
+export const VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION = "vehicle-articulation-v2";
+export const MAX_VOXA_VEHICLE_PROMPT_CHARS = MAX_VOXA_PROMPT_CHARS;
 export const CANONICAL_ARTICULATED_VEHICLE_CLAUSE =
-  "Separate chassis body and four detached wheels (Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR) with clear gaps from wheel arches, each wheel centered on its local rotation pivot, front facing -Z and rear +Z, stationary brake calipers inside hubs.";
+  "Single vehicle, front facing -Z, no base or loose extra parts. Four complete wheels symmetrically mounted at axle positions, each centered on its rotation pivot with clear gaps between tire outer edges and wheel arches or chassis.";
 
 export type Voxa3dTaskPhase = "queued" | "generating" | "remeshing" | "rigging" | "animating" | "exporting";
 
@@ -868,8 +867,8 @@ function trimVehicleBaseAtBoundary(text: string, maxUnits: number): string {
 
 /**
  * Composes an articulated-vehicle prompt for Voxa3D while reserving the full structural clause
- * (independent 4 wheels, chassis, local rotation pivots, front/rear orientation, stationary calipers)
- * inside the strict 1,024 UTF-16 character budget.
+ * (single vehicle, front -Z, no base/loose parts, 4 symmetric wheels with clear arch/chassis gaps and rotation pivots)
+ * inside the strict 600 UTF-16 character budget.
  */
 export function composeVoxaArticulatedVehiclePrompt(input: {
   prompt: string;

@@ -397,6 +397,29 @@ export function decodeDracoPrimitive(
   }
 }
 
+export function tryReadDracoPrimitivePositions(
+  doc: Record<string, unknown>,
+  prim: Record<string, unknown>,
+  binary: Buffer | undefined,
+  dataUriCache = new Map<number, Buffer>(),
+): DecodedAccessorView | undefined {
+  if (!cachedDracoDecoder) return undefined;
+  const ext = asRecord(asRecord(prim.extensions)?.[DRACO_EXTENSION]);
+  if (!ext || !asArray(doc.extensionsUsed).includes(DRACO_EXTENSION)) return undefined;
+  const views = asArray(doc.bufferViews);
+  const buffers = asArray(doc.buffers);
+  const accessors = asArray(doc.accessors).map((a) => asRecord(a));
+  try {
+    const view = nonnegativeInteger(ext.bufferView, "Draco bufferView");
+    const slice = getBufferViewSlice(view, views, buffers, binary, dataUriCache);
+    if (!slice) return undefined;
+    const decoded = decodeDracoPrimitive(cachedDracoDecoder, slice, ext, prim, accessors);
+    return decoded.attributes.get("POSITION");
+  } catch {
+    return undefined;
+  }
+}
+
 export interface GlbBounds {
   min: [number, number, number];
   max: [number, number, number];
@@ -537,21 +560,22 @@ export function visitGltfPositionBounds(
   readPositions: () => ReturnType<ReturnType<typeof createAccessorReader>>,
   visit: (x: number, y: number, z: number) => void,
 ): void {
-  if (accessor?.type !== "VEC3" || typeof accessor.count !== "number" || accessor.count < 1 ||
-      !isFiniteVec3(accessor.min) || !isFiniteVec3(accessor.max)) return;
+  if (accessor?.type !== "VEC3" || typeof accessor.count !== "number" || accessor.count < 1) return;
   const point = (x: number, y: number, z: number) => visit(
     transformGltfCoordinate(matrix, x, y, z, 0),
     transformGltfCoordinate(matrix, x, y, z, 1),
     transformGltfCoordinate(matrix, x, y, z, 2),
   );
+  const hasBounds = isFiniteVec3(accessor.min) && isFiniteVec3(accessor.max);
   // A rotated or sheared local AABB can overstate a primitive's actual world bounds.
-  const positions = [1, 2, 4, 6, 8, 9].some(i => matrix[i] !== 0) ? readPositions() : undefined;
+  const positions = !hasBounds || [1, 2, 4, 6, 8, 9].some(i => matrix[i] !== 0) ? readPositions() : undefined;
   if (positions) {
     for (let v = 0; v < positions.count; v++) point(positions.read(v, 0), positions.read(v, 1), positions.read(v, 2));
     return;
   }
-  const min = dequantizeAccessorVec3(accessor.min, accessor);
-  const max = dequantizeAccessorVec3(accessor.max, accessor);
+  if (!hasBounds) return;
+  const min = dequantizeAccessorVec3(accessor.min as [number, number, number], accessor);
+  const max = dequantizeAccessorVec3(accessor.max as [number, number, number], accessor);
   for (const x of [min[0], max[0]]) {
     for (const y of [min[1], max[1]]) {
       for (const z of [min[2], max[2]]) point(x, y, z);
