@@ -1104,6 +1104,7 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
     }
     const highRigIdle = await io.writeBinary(highRigIdleDoc);
 
+    let animateCalledB = false;
     const overBudgetRigFetch: typeof fetch = vi.fn(async (input, init) => {
       const url = String(input);
       if (url === "https://cdn.voxa3d.ai/high-base.glb") return new Response(new Uint8Array(highStatic));
@@ -1123,7 +1124,10 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
       if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3b", status: "PENDING" }));
       if (name === "remesh_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3b", status: "PENDING" }));
       if (name === "rig_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1_3b", status: "PENDING" }));
-      if (name === "animate_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3b", status: "PENDING" }));
+      if (name === "animate_model") {
+        animateCalledB = true;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p1_3b", status: "PENDING" }));
+      }
       if (name === "get_task") {
         if (args.task_id === "g_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_p1_3b", status: "SUCCEEDED", model_id: "mdl_3600_b", model_urls: { glb: "https://cdn.voxa3d.ai/high-base.glb" } }));
         if (args.task_id === "rm_p1_3b") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rm_p1_3b", status: "SUCCEEDED", result: { model_id: "mdl_still_3600", model_url: "https://cdn.voxa3d.ai/high-base.glb" } }));
@@ -1175,6 +1179,7 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
         rig: true,
       },
     );
+    expect(animateCalledB).toBe(false);
     expect(hostFallbackRes.ok).toBe(true);
     expect(hostFallbackRes.details?.rigged).toBe(true);
     expect(hostFallbackRes.details?.rigRoute).toBe("local-autorig");
@@ -1184,5 +1189,151 @@ describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", 
     expect(knightInspect.triangleCount).toBeLessThanOrEqual(1_500);
     expect(knightInspect.hasSkinningAttributes).toBe(true);
     expect(knightInspect.playableAnimationCount).toBe(10);
+  });
+
+  it("replays rig_submitting without pre-remesh, upgrades legacy remesh_completed base rig keys, and treats HTTP 200 {} / mismatched RPC IDs as retryable", async () => {
+    const fx = await getRealHumanoidFixtures();
+
+    // A. HTTP 200 {} on rig_model leaves unknown_outcome + rig_submitting;
+    //    resuming rig_submitting with persisted voxaRigIdempotencyKey skips pre-remesh even when sourceTriangleCount > targetPolycount!
+    const journalA = createJournal();
+    const highStatic = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 3_600 });
+    const reqA = {
+      idempotencyKey: "op-rig-submitting-replay",
+      providerAccountId: "default",
+      prompt: "knight hero",
+      mode: "text-to-3d" as const,
+      assetProfile: "animated-humanoid" as const,
+      targetPolycount: 5_000,
+      texture: true,
+      pbr: true,
+      rig: true,
+      animationPreset: "idle",
+    };
+    const claimA = await generateModel3dWithJournal({
+      projectId: "proj-rig-replay",
+      config: {
+        protocol: "voxa-3d-mcp",
+        providerId: "voxa3d",
+        apiKey: "vx_replay",
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url === "https://cdn.voxa3d.ai/high.glb") return new Response(new Uint8Array(highStatic));
+          const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          if (rpc.method === "tools/list") return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+          const name = rpc.params?.name ?? "";
+          if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_rs", status: "PENDING" }));
+          if (name === "rig_model") return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+          if (name === "get_task") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_rs", status: "SUCCEEDED", model_id: "mdl_rs_base", model_urls: { glb: "https://cdn.voxa3d.ai/high.glb" } }));
+          throw new Error(`Unexpected RPC: ${name}`);
+        },
+      },
+      request: reqA,
+      journal: journalA,
+      sleepImpl: async () => {},
+    });
+    expect(claimA.outcome.outcome).toBe("unknown_outcome");
+    const jobA = journalA.getJob(claimA.job.jobId)!;
+    expect(jobA.checkpoint?.rigStage).toBe("rig_submitting");
+    const persistedRigKeyA = jobA.checkpoint?.voxaRigIdempotencyKey;
+    expect(persistedRigKeyA).toBe(`${jobA.jobId}:rig`);
+
+    let remeshCalledOnReplay = false;
+    let replayedRigKey: string | undefined;
+    const { rigVoxaModel3dTask } = await import("./voxa-rig-animate.js");
+    const replayedDirect = await rigVoxaModel3dTask(
+      {
+        protocol: "voxa-3d-mcp",
+        providerId: "voxa3d",
+        apiKey: "vx_replay",
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+          if (url === "https://cdn.voxa3d.ai/idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+          const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          if (rpc.method === "tools/list") return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }, { name: "remesh_model" }] });
+          const name = rpc.params?.name ?? "";
+          const args = rpc.params?.arguments ?? {};
+          if (name === "remesh_model") {
+            remeshCalledOnReplay = true;
+            throw new Error("Should not remesh while resuming rig_submitting");
+          }
+          if (name === "rig_model") {
+            replayedRigKey = String(args.idempotency_key);
+            expect(args.model_id).toBe("mdl_rs_base");
+            return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_rs_done", status: "PENDING" }));
+          }
+          if (name === "animate_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_rs_done", status: "PENDING" }));
+          if (name === "get_task") {
+            if (args.task_id === "rig_rs_done") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_rs_done", status: "SUCCEEDED", result: { model_id: "mdl_rs_rigged", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+            if (args.task_id === "anim_rs_done") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_rs_done", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/idle.glb" } }));
+          }
+          throw new Error(`Unexpected RPC: ${name}`);
+        },
+      },
+      "g_rs",
+      async (cfg, url) => {
+        const res = await (cfg.fetchImpl ?? fetch)(url);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        return { bytes: buf, mediaType: "model/gltf-binary", contentHash: "h" };
+      },
+      {
+        jobId: jobA.jobId,
+        targetPolycount: 2_200,
+        sourceTriangleCount: 3_600,
+        animationPreset: "idle",
+        resumeState: {
+          voxaModelId: "mdl_rs_base",
+          voxaRigSourceModelId: "mdl_rs_base",
+          voxaRigIdempotencyKey: persistedRigKeyA,
+          rigStage: "rig_submitting",
+        },
+        sleepImpl: async () => {},
+      },
+    );
+    expect(remeshCalledOnReplay).toBe(false);
+    expect(replayedRigKey).toBe(persistedRigKeyA);
+    expect(replayedDirect).toMatchObject({ rigged: true, rigTaskId: "rig_rs_done" });
+
+    // B. Historical remesh_completed row with voxaRigSourceModelId !== voxaModelId and legacy `:rig` key
+    //    switches to a source-ID-distinguished post-remesh key instead of reusing `:rig`.
+    let capturedPostRemeshKey: string | undefined;
+    const legacyRemeshDone = await rigVoxaModel3dTask(
+      {
+        protocol: "voxa-3d-mcp",
+        providerId: "voxa3d",
+        apiKey: "vx_legacy",
+        fetchImpl: async (_input, init) => {
+          const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          const name = rpc.params?.name ?? "";
+          const args = rpc.params?.arguments ?? {};
+          if (name === "rig_model") {
+            capturedPostRemeshKey = String(args.idempotency_key);
+            expect(args.model_id).toBe("mdl_remeshed_new");
+            return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_leg_done", status: "PENDING" }));
+          }
+          if (name === "get_task" && args.task_id === "rig_leg_done") {
+            return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_leg_done", status: "SUCCEEDED", result: { model_id: "mdl_rig_leg", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+          }
+          throw new Error(`Unexpected RPC: ${name}`);
+        },
+      },
+      "gen_leg",
+      async () => ({ bytes: fx.riggedNoAnim, mediaType: "model/gltf-binary", contentHash: "h" }),
+      {
+        jobId: "job_leg",
+        animationPreset: "none",
+        resumeState: {
+          voxaModelId: "mdl_base_old",
+          voxaRigSourceModelId: "mdl_remeshed_new",
+          voxaRemeshTaskId: "rm_leg",
+          voxaRigIdempotencyKey: "job_leg:rig",
+          rigStage: "remesh_completed",
+        },
+        sleepImpl: async () => {},
+      },
+    );
+    expect(legacyRemeshDone.rigged).toBe(true);
+    expect(capturedPostRemeshKey).toBe("job_leg:rig:remeshed:mdl_remeshed_new");
   });
 });

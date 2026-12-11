@@ -524,7 +524,11 @@ async function callVoxaMcpRpc(
   }
   if (root.id !== id) {
     throw new Model3dProviderError(`Voxa3D MCP ${operation} received a mismatched JSON-RPC response ID`, {
-      category: "protocol", confirmedNotExecuted: false, retryable: false, httpStatus: response.status,
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: true,
+      httpStatus: response.status,
+      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
   }
 
@@ -836,6 +840,7 @@ export function prepareVoxaHumanoidTextRequest(
   const composed = composeModel3dPromptForProfile({
     prompt: req.prompt, mode: req.mode, assetProfile: req.assetProfile,
     ...(req.posePreset ? { posePreset: req.posePreset } : {}),
+    ...(opts?.poseEncodingVersion ? { poseEncodingVersion: opts.poseEncodingVersion } : {}),
   });
   if (composed.conflicts.length || composed.truncatedBasePrompt) {
     const message = composed.conflicts.length
@@ -847,7 +852,7 @@ export function prepareVoxaHumanoidTextRequest(
     ...req,
     prompt: composed.prompt,
     posePreset: composed.posePreset ?? "t-pose",
-    poseEncodingVersion: opts?.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION,
+    poseEncodingVersion: composed.poseEncodingVersion ?? opts?.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION,
   };
 }
 

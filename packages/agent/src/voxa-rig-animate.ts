@@ -743,9 +743,13 @@ export async function rigVoxaModel3dTask(
     }
 
     // Proactive triangle-budget preflight BEFORE spending credits on rig_model / animate_model
+    // Never skip/override an already in-flight rig_submitting replay that has a persisted rigIdempotencyKey.
+    const resumingRigSubmit =
+      opts?.resumeState?.rigStage === "rig_submitting" && Boolean(rigIdempotencyKey);
     const needsBudgetPreRemesh =
       !rigTaskId &&
       !voxaRiggedModelId &&
+      !resumingRigSubmit &&
       opts?.resumeState?.rigStage !== "remesh_completed" &&
       opts?.sourceTriangleCount !== undefined &&
       opts?.targetPolycount !== undefined &&
@@ -769,11 +773,27 @@ export async function rigVoxaModel3dTask(
       if (!targetModelId) {
         return { rigged: false, rigFallbackReason: "Voxa3D model_id unavailable for rig_model" };
       }
-      rigIdempotencyKey =
-        rigIdempotencyKey ??
-        (voxaRigSourceModelId && voxaRigSourceModelId !== voxaModelId
-          ? `${jobKeyPrefix}:rig:remeshed`
-          : `${jobKeyPrefix}:rig`);
+      const hasLegacyBaseRigKey =
+        Boolean(rigIdempotencyKey) &&
+        !rigIdempotencyKey!.includes(":rig:remeshed") &&
+        !rigIdempotencyKey!.includes("-post-remesh") &&
+        (rigIdempotencyKey === `${jobKeyPrefix}:rig` || rigIdempotencyKey!.endsWith(":rig"));
+      if (
+        voxaRigSourceModelId &&
+        voxaModelId &&
+        voxaRigSourceModelId !== voxaModelId &&
+        (!rigIdempotencyKey ||
+          (opts?.resumeState?.rigStage === "remesh_completed" && hasLegacyBaseRigKey))
+      ) {
+        if (opts?.resumeState?.rigStage === "remesh_completed" && hasLegacyBaseRigKey) {
+          const sourceSuffix = targetModelId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+          rigIdempotencyKey = `${jobKeyPrefix}:rig:remeshed:${sourceSuffix}`.slice(0, 160);
+        } else {
+          rigIdempotencyKey = `${jobKeyPrefix}:rig:remeshed`;
+        }
+      } else if (!rigIdempotencyKey) {
+        rigIdempotencyKey = `${jobKeyPrefix}:rig`;
+      }
       emitCheckpoint({
         ...(voxaModelId ? { voxaModelId } : {}),
         voxaRigSourceModelId: targetModelId,
@@ -878,6 +898,44 @@ export async function rigVoxaModel3dTask(
       sleep,
       signal: opts?.signal,
     });
+
+    // Enforce active game triangle budget on the rigged GLB BEFORE spending credits on animate_model
+    const gameTriangleBudget = opts?.maxGameTriangles;
+    if (gameTriangleBudget !== undefined && baseRiggedArtifact.bytes.byteLength >= 20) {
+      const dv = new DataView(
+        baseRiggedArtifact.bytes.buffer,
+        baseRiggedArtifact.bytes.byteOffset,
+        baseRiggedArtifact.bytes.byteLength,
+      );
+      if (dv.getUint32(0, true) === 0x46546c67) {
+        try {
+          const rigBuf = Buffer.from(
+            baseRiggedArtifact.bytes.buffer,
+            baseRiggedArtifact.bytes.byteOffset,
+            baseRiggedArtifact.bytes.byteLength,
+          );
+          const rigInspect = await inspectGlbBufferAsync(rigBuf, opts?.signal ? { signal: opts.signal } : {});
+          if (rigInspect.valid && rigInspect.triangleCount > gameTriangleBudget) {
+            return {
+              rigged: false,
+              rigTaskId,
+              ...(remeshTaskId ? { remeshTaskId } : {}),
+              ...(voxaModelId ? { voxaModelId } : {}),
+              rigFallbackReason: `Cloud-rigged GLB (${rigInspect.triangleCount} triangles) exceeds game triangle-budget (${gameTriangleBudget}); aborted before animate_model and fell back to static base`,
+            };
+          }
+        } catch (err) {
+          opts?.signal?.throwIfAborted();
+          return {
+            rigged: false,
+            rigTaskId,
+            ...(remeshTaskId ? { remeshTaskId } : {}),
+            ...(voxaModelId ? { voxaModelId } : {}),
+            rigFallbackReason: `Cloud-rigged GLB failed pre-animation inspection (${safeErr(err, secrets)}); fell back to static base`,
+          };
+        }
+      }
+    }
 
     // Rig-only mode (0 animation clips requested)
     if (plan.uniqueActions.length === 0) {

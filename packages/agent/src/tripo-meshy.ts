@@ -3325,10 +3325,17 @@ async function continueModel3dJob(
           }
 
           const effectiveTargetPolycount = resolveEffectiveTargetPolycount();
+          const effectiveProfileForRig = settings.assetProfile ?? job.collectionOptions?.assetProfile;
+          const maxGameTrianglesForRig =
+            job.collectionOptions?.assetUsage === "source"
+              ? undefined
+              : job.collectionOptions?.maxGameTriangles ??
+                (effectiveProfileForRig === "animated-humanoid" ? effectiveTargetPolycount : undefined);
           const rigResult = await rigCloudModel3dTask(config, {
             baseTaskId: providerJobId,
             jobId: job.jobId,
             targetPolycount: effectiveTargetPolycount,
+            ...(maxGameTrianglesForRig !== undefined ? { maxGameTriangles: maxGameTrianglesForRig } : {}),
             ...(sourceTriangleCount !== undefined ? { sourceTriangleCount } : {}),
             ...animationRigOptions(settings),
             ...(resumeState ? { resumeState } : {}),
@@ -3548,7 +3555,8 @@ export function claimModel3dSubmission(
   const { config, journal } = params;
   const existing = journal.getJobByOperationId?.(params.projectId, "model3d", rawParsed.idempotencyKey);
   const existingPoseVersion = existing?.model3dResume?.poseEncodingVersion;
-  const effectiveAssetProfile = rawParsed.assetProfile ?? params.collectionOptions?.assetProfile;
+  const effectiveAssetProfile =
+    rawParsed.assetProfile ?? params.collectionOptions?.assetProfile ?? existing?.model3dResume?.assetProfile;
   const shouldApplyHumanoidPose =
     config.protocol === "voxa-3d-mcp" &&
     rawParsed.mode === "text-to-3d" &&

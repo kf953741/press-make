@@ -114,6 +114,8 @@ export interface RigModel3dOptions {
   jobId?: string;
   /** Target triangle budget (used by Voxa3D auto-remesh guardrail when source exceeds 200k faces). */
   targetPolycount?: number;
+  /** Optional strict runtime triangle cap (enforced before paid animate_model calls). */
+  maxGameTriangles?: number;
   /** Inspected triangle count of downloaded base GLB (fallback if 422 error omits actual_faces). */
   sourceTriangleCount?: number;
   /** Persisted remote task IDs for durable resume without duplicating paid POST submissions. */

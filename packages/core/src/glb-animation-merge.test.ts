@@ -195,6 +195,14 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
     [swappedJoints[idxHandL], swappedJoints[idxHandR]] = [swappedJoints[idxHandR]!, swappedJoints[idxHandL]!];
     for (const j of origJoints) skin.removeJoint(j);
     for (const j of swappedJoints) skin.addJoint(j);
+    const ibmAcc = skin.getInverseBindMatrices()!;
+    const ibmArr = new Float32Array(ibmAcc.getArray()!);
+    for (let k = 0; k < 16; k++) {
+      const a = ibmArr[idxHandL * 16 + k]!;
+      ibmArr[idxHandL * 16 + k] = ibmArr[idxHandR * 16 + k]!;
+      ibmArr[idxHandR * 16 + k] = a;
+    }
+    ibmAcc.setArray(ibmArr);
     const reorderedDonorBytes = await io.writeBinary(reorderedDoc);
 
     const merged = await mergeGlbAnimations({
@@ -243,5 +251,48 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
         donors: [{ clipName: "light_attack", bytes: badHierBytes }],
       }),
     ).rejects.toThrow(/hierarchy mismatch/i);
+
+    // 4. Donor skipping direct intermediate bone (hand_r directly under hips instead of forearm_r) -> MUST fail closed!
+    const skipParentDoc = await io.readBinary(new Uint8Array(reorderedDonorBytes));
+    const skipHandR = skipParentDoc.getRoot().listNodes().find((n) => n.getName() === "hand_r")!;
+    const skipHips = skipParentDoc.getRoot().listNodes().find((n) => n.getName() === "hips")!;
+    skipHips.addChild(skipHandR);
+    const skipParentBytes = await io.writeBinary(skipParentDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "light_attack", bytes: skipParentBytes }],
+      }),
+    ).rejects.toThrow(/hierarchy mismatch/i);
+
+    // 5. Donor with incompatible bind-pose local axis rotation on an animated bone -> MUST fail closed!
+    const badBindDoc = await io.readBinary(new Uint8Array(reorderedDonorBytes));
+    const badBindHandR = badBindDoc.getRoot().listNodes().find((n) => n.getName() === "hand_r")!;
+    badBindHandR.setRotation([0, 0.7071068, 0, 0.7071068]);
+    const badBindBytes = await io.writeBinary(badBindDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "light_attack", bytes: badBindBytes }],
+      }),
+    ).rejects.toThrow(/bind-pose rotation\/axis mismatch/i);
+
+    // 6. Donor with incompatible inverseBindMatrices space -> MUST fail closed!
+    const badIbmDoc = await io.readBinary(new Uint8Array(reorderedDonorBytes));
+    const badIbmSkin = badIbmDoc.getRoot().listSkins()[0]!;
+    const badIbmJoints = badIbmSkin.listJoints();
+    const badIbmIdx = badIbmJoints.findIndex((j) => j.getName() === "hand_r");
+    const badIbmAcc = badIbmSkin.getInverseBindMatrices()!;
+    const badIbmArr = new Float32Array(badIbmAcc.getArray()!);
+    badIbmArr[badIbmIdx * 16 + 0] = -1;
+    badIbmArr[badIbmIdx * 16 + 5] = -1;
+    badIbmAcc.setArray(badIbmArr);
+    const badIbmBytes = await io.writeBinary(badIbmDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "light_attack", bytes: badIbmBytes }],
+      }),
+    ).rejects.toThrow(/inverseBindMatrices space mismatch/i);
   });
 });

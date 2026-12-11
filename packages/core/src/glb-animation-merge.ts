@@ -88,6 +88,106 @@ function isNodeAncestor(
   return false;
 }
 
+function buildSkinIbmByNode(doc: Document): Map<GltfNode, Float32Array> {
+  const byNode = new Map<GltfNode, Float32Array>();
+  for (const skin of doc.getRoot().listSkins()) {
+    const joints = skin.listJoints();
+    const ibmArr = skin.getInverseBindMatrices()?.getArray();
+    if (!ibmArr || ibmArr.length < joints.length * 16) continue;
+    for (let i = 0; i < joints.length; i++) {
+      const joint = joints[i];
+      if (!joint || byNode.has(joint)) continue;
+      const mat = new Float32Array(16);
+      for (let k = 0; k < 16; k++) {
+        mat[k] = Number(ibmArr[i * 16 + k]);
+      }
+      byNode.set(joint, mat);
+    }
+  }
+  return byNode;
+}
+
+function quatAngleDiff(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): number {
+  const lenA = Math.hypot(a[0], a[1], a[2], a[3]) || 1;
+  const lenB = Math.hypot(b[0], b[1], b[2], b[3]) || 1;
+  const dot = Math.min(
+    1,
+    Math.abs(
+      (a[0] / lenA) * (b[0] / lenB) +
+        (a[1] / lenA) * (b[1] / lenB) +
+        (a[2] / lenA) * (b[2] / lenB) +
+        (a[3] / lenA) * (b[3] / lenB),
+    ),
+  );
+  return 2 * Math.acos(dot);
+}
+
+function assertNodeLocalRotationScaleCompatible(
+  donorNode: GltfNode,
+  baseNode: GltfNode,
+  label: string,
+  clipLabel: string,
+): void {
+  const dq = donorNode.getRotation();
+  const bq = baseNode.getRotation();
+  if (quatAngleDiff(dq, bq) > 0.05) {
+    throw new Error(
+      `Donor clip "${clipLabel}" bind-pose rotation/axis mismatch on ${label} "${donorNode.getName()}"`,
+    );
+  }
+  const ds = donorNode.getScale();
+  const bs = baseNode.getScale();
+  for (let k = 0; k < 3; k++) {
+    const dv = ds[k]!;
+    const bv = bs[k]!;
+    if (Math.abs(dv - bv) > 1e-3 * Math.max(1, Math.abs(dv), Math.abs(bv))) {
+      throw new Error(
+        `Donor clip "${clipLabel}" bind-pose scale mismatch on ${label} "${donorNode.getName()}"`,
+      );
+    }
+  }
+}
+
+function assertBindPoseSpatialCompatibility(
+  donorNode: GltfNode,
+  baseNode: GltfNode,
+  donorIbm: Float32Array | undefined,
+  baseIbm: Float32Array | undefined,
+  clipLabel: string,
+): void {
+  assertNodeLocalRotationScaleCompatible(donorNode, baseNode, "node", clipLabel);
+  const dt = donorNode.getTranslation();
+  const bt = baseNode.getTranslation();
+  const dist = Math.hypot(dt[0] - bt[0], dt[1] - bt[1], dt[2] - bt[2]);
+  const transTol = Math.max(
+    1e-3,
+    1e-2 * Math.max(Math.hypot(dt[0], dt[1], dt[2]), Math.hypot(bt[0], bt[1], bt[2])),
+  );
+  if (dist > transTol) {
+    throw new Error(
+      `Donor clip "${clipLabel}" bind-pose local translation mismatch on node "${donorNode.getName()}"`,
+    );
+  }
+  if (donorIbm && baseIbm) {
+    for (let i = 0; i < 16; i++) {
+      const a = donorIbm[i]!;
+      const b = baseIbm[i]!;
+      const isTranslationCol = i === 12 || i === 13 || i === 14;
+      const tol = isTranslationCol
+        ? Math.max(0.01, 0.02 * Math.max(Math.abs(a), Math.abs(b)))
+        : 0.02;
+      if (Math.abs(a - b) > tol) {
+        throw new Error(
+          `Donor clip "${clipLabel}" inverseBindMatrices space mismatch on node "${donorNode.getName()}"`,
+        );
+      }
+    }
+  }
+}
+
 function buildStrictBaseNodeResolver(baseDoc: Document) {
   const baseNodes = baseDoc.getRoot().listNodes();
   const baseParentMap = buildParentMap(baseDoc);
@@ -95,6 +195,7 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
   for (const skin of baseDoc.getRoot().listSkins()) {
     for (const joint of skin.listJoints()) baseSkinJointSet.add(joint);
   }
+  const baseSkinIbmByNode = buildSkinIbmByNode(baseDoc);
 
   const byExact = new Map<string, GltfNode[]>();
   const byNorm = new Map<string, GltfNode[]>();
@@ -125,6 +226,7 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
     for (const skin of donorDoc.getRoot().listSkins()) {
       for (const joint of skin.listJoints()) donorSkinJointSet.add(joint);
     }
+    const donorSkinIbmByNode = buildSkinIbmByNode(donorDoc);
 
     const map = new Map<GltfNode, GltfNode>();
     const reverseMap = new Map<GltfNode, GltfNode>();
@@ -144,10 +246,17 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
         );
       }
 
-      if (candidates.length > 1) {
+      if (donorSkinJointSet.size > 0 && baseSkinJointSet.size > 0) {
         const donorIsJoint = donorSkinJointSet.has(donorNode);
-        const byJointRole = candidates.filter((c) => baseSkinJointSet.has(c) === donorIsJoint);
-        if (byJointRole.length > 0) candidates = byJointRole;
+        candidates = candidates.filter((c) => baseSkinJointSet.has(c) === donorIsJoint);
+        if (candidates.length === 0) {
+          throw new Error(
+            `Donor clip "${clipLabel}" target node "${raw}" has incompatible joint role with base skeleton`,
+          );
+        }
+      } else if (candidates.length > 1 && baseSkinJointSet.size > 0) {
+        const jointsOnly = candidates.filter((c) => baseSkinJointSet.has(c));
+        if (jointsOnly.length > 0) candidates = jointsOnly;
       }
 
       if (candidates.length > 1) {
@@ -178,10 +287,64 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       reverseMap.set(chosen, donorNode);
     }
 
-    // Verify mapped parent-child hierarchy consistency (fail closed on structural mismatch).
+    // Verify direct-parent hierarchy, ancestor consistency, and bind-pose local TRS / IBM spatial compatibility.
     for (const [donorNode, baseNode] of map.entries()) {
+      const donorParent = donorParentMap.get(donorNode) ?? null;
+      const baseParent = baseParentMap.get(baseNode) ?? null;
+      if (donorParent && map.has(donorParent)) {
+        const mappedParent = map.get(donorParent)!;
+        if (mappedParent !== baseParent) {
+          throw new Error(
+            `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" direct parent "${donorParent.getName()}" mapped to "${mappedParent.getName()}", expected "${baseParent?.getName() ?? "(root)"}"`,
+          );
+        }
+      } else if (donorParent !== null && baseParent !== null) {
+        const donorParentNorm = cleanBoneKey(donorParent.getName().trim());
+        const baseParentNorm = cleanBoneKey(baseParent.getName().trim());
+        const parentIsBone =
+          donorSkinJointSet.has(donorParent) ||
+          baseSkinJointSet.has(baseParent) ||
+          (Boolean(donorParentNorm) && (byNorm.get(donorParentNorm)?.some((n) => baseSkinJointSet.has(n)) ?? false));
+        if (parentIsBone && donorParentNorm !== baseParentNorm) {
+          throw new Error(
+            `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" direct parent is "${donorParent.getName()}" in donor, but "${baseParent.getName()}" in base`,
+          );
+        }
+        assertNodeLocalRotationScaleCompatible(donorParent, baseParent, "parent", clipLabel);
+      } else if ((donorParent === null) !== (baseParent === null)) {
+        const nonNullParent = donorParent ?? baseParent!;
+        const nonNullNorm = cleanBoneKey(nonNullParent.getName().trim());
+        const parentIsBone =
+          (baseParent !== null && baseSkinJointSet.has(baseParent)) ||
+          (donorParent !== null && donorSkinJointSet.has(donorParent)) ||
+          (Boolean(nonNullNorm) && (byNorm.get(nonNullNorm)?.some((n) => baseSkinJointSet.has(n)) ?? false));
+        if (parentIsBone) {
+          throw new Error(
+            `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" parent "${nonNullParent.getName()}" is absent in ${donorParent === null ? "donor" : "base"}`,
+          );
+        }
+        const pq = nonNullParent.getRotation();
+        const ps = nonNullParent.getScale();
+        if (
+          quatAngleDiff(pq, [0, 0, 0, 1]) > 0.05 ||
+          ps.some((v) => Math.abs(v - 1) > 1e-3)
+        ) {
+          throw new Error(
+            `Donor clip "${clipLabel}" parent space mismatch on "${nonNullParent.getName()}" for "${donorNode.getName()}"`,
+          );
+        }
+      }
+
+      assertBindPoseSpatialCompatibility(
+        donorNode,
+        baseNode,
+        donorSkinIbmByNode.get(donorNode),
+        baseSkinIbmByNode.get(baseNode),
+        clipLabel,
+      );
+
       const baseChain = getAncestorNormChain(baseNode, baseParentMap);
-      let curDonorParent = donorParentMap.get(donorNode) ?? null;
+      let curDonorParent = donorParent;
       const seen = new Set<GltfNode>();
       while (curDonorParent && !seen.has(curDonorParent)) {
         seen.add(curDonorParent);
@@ -341,6 +504,27 @@ export async function mergeGlbAnimations(
         if (!srcInput || !srcOutput) {
           throw new Error(`Donor clip "${desiredName}" sampler is missing input or output accessor`);
         }
+        const interpolation = sampler.getInterpolation();
+        const expectedOutputType =
+          targetPath === "rotation"
+            ? "VEC4"
+            : targetPath === "translation" || targetPath === "scale"
+              ? "VEC3"
+              : "SCALAR";
+        if (srcInput.getType() !== "SCALAR" || srcOutput.getType() !== expectedOutputType) {
+          throw new Error(
+            `Donor clip "${desiredName}" sampler accessor type mismatch for "${baseTarget.getName()}:${targetPath}"`,
+          );
+        }
+        const expectedCount =
+          interpolation === "CUBICSPLINE" && targetPath !== "weights"
+            ? srcInput.getCount() * 3
+            : srcInput.getCount();
+        if (targetPath !== "weights" && srcOutput.getCount() !== expectedCount) {
+          throw new Error(
+            `Donor clip "${desiredName}" sampler keyframe count mismatch (${srcOutput.getCount()} vs ${expectedCount}) for "${baseTarget.getName()}:${targetPath}"`,
+          );
+        }
 
         const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`, true);
         const outputCopy = cloneAccessor(srcOutput, `${desiredName}_${targetPath}`, false);
@@ -349,7 +533,7 @@ export async function mergeGlbAnimations(
           .createAnimationSampler()
           .setInput(inputCopy)
           .setOutput(outputCopy)
-          .setInterpolation(sampler.getInterpolation());
+          .setInterpolation(interpolation);
         const destChannel = baseDoc
           .createAnimationChannel()
           .setTargetNode(baseTarget)

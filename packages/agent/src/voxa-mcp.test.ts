@@ -198,7 +198,18 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       const rpc = JSON.parse(String(opts?.body)) as { id: number };
       return mcpJsonResponse(rpc.id + 1, mcpToolResult({ id: "unrelated", status: "PENDING" }));
     };
-    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: wrongId }, "remote-task")).rejects.toThrow(/mismatched JSON-RPC response ID/);
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: wrongId }, "remote-task")).rejects.toMatchObject({
+      message: expect.stringMatching(/mismatched JSON-RPC response ID/),
+      confirmedNotExecuted: false,
+      retryable: true,
+    });
+    const emptyJsonObj: typeof fetch = async () =>
+      new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: emptyJsonObj }, "remote-task")).rejects.toMatchObject({
+      category: "protocol",
+      confirmedNotExecuted: false,
+      retryable: true,
+    });
   });
 
   it("submits text_to_3d with idempotency_key, handles transient missing GLB URL, and runs free create_export + get_export", async () => {

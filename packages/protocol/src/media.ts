@@ -15,6 +15,9 @@ export type HumanoidPosePreset = z.infer<typeof HumanoidPosePresetSchema>;
 export const CANONICAL_HUMANOID_APOSE_CLAUSE =
   "One full-body humanoid, upright and front-facing, symmetric A-pose. Both arms are straight and 30–45° below horizontal. Hands relaxed and empty, palms facing the thighs. Legs straight but unlocked, feet shoulder-width apart, flat and parallel. Leave clear gaps between hands, arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
 
+export const CANONICAL_HUMANOID_TPOSE_CLAUSE_V1 =
+  "One full-body humanoid, upright and front-facing, symmetric T-pose. Both arms are straight and horizontal at shoulder height. Hands relaxed and empty, palms facing down. Legs straight, feet shoulder-width apart, flat and parallel. Leave clear gaps between arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
+
 export const CANONICAL_HUMANOID_TPOSE_CLAUSE =
   "Single full-body humanoid, upright and front-facing, symmetric T-pose. Both arms are straight and horizontal at shoulder height. Hands open, relaxed and empty, palms facing down. Legs straight and slightly apart naturally, feet shoulder-width apart, flat and parallel. Leave clear gaps between arms and torso, and between both legs. Show head, hands and feet completely. Keep weapons, shields and large accessories separate from the body.";
 
@@ -23,6 +26,7 @@ export interface ComposeModel3dPromptInput {
   readonly mode?: "text-to-3d" | "image-to-3d";
   readonly assetProfile?: GlbRuntimeProfile;
   readonly posePreset?: HumanoidPosePreset;
+  readonly poseEncodingVersion?: string;
   readonly optionalStylePadding?: string;
   readonly maxChars?: number;
 }
@@ -89,15 +93,21 @@ export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput)
     };
   }
 
+  const encodingVersion = input.poseEncodingVersion ?? VOXA_HUMANOID_POSE_PROMPT_VERSION;
+  const isV1 = encodingVersion === "humanoid-pose-v1";
+  const tposeClause = isV1 ? CANONICAL_HUMANOID_TPOSE_CLAUSE_V1 : CANONICAL_HUMANOID_TPOSE_CLAUSE;
   const posePreset: HumanoidPosePreset = input.posePreset ??
-    (rawBase.includes(CANONICAL_HUMANOID_APOSE_CLAUSE) && !rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE)
-      ? "a-pose"
-      : "t-pose");
-  const clause = posePreset === "t-pose" ? CANONICAL_HUMANOID_TPOSE_CLAUSE : CANONICAL_HUMANOID_APOSE_CLAUSE;
+    (isV1
+      ? (rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE_V1) ? "t-pose" : "a-pose")
+      : (rawBase.includes(CANONICAL_HUMANOID_APOSE_CLAUSE) && !rawBase.includes(CANONICAL_HUMANOID_TPOSE_CLAUSE)
+          ? "a-pose"
+          : "t-pose"));
+  const clause = posePreset === "t-pose" ? tposeClause : CANONICAL_HUMANOID_APOSE_CLAUSE;
   if (!Number.isSafeInteger(maxChars) || maxChars < clause.length) throw new RangeError("Voxa prompt budget cannot contain the full humanoid pose clause");
   const base = rawBase
     .replaceAll(CANONICAL_HUMANOID_APOSE_CLAUSE, " ")
     .replaceAll(CANONICAL_HUMANOID_TPOSE_CLAUSE, " ")
+    .replaceAll(CANONICAL_HUMANOID_TPOSE_CLAUSE_V1, " ")
     .trim();
   const conflicts: string[] = [];
   for (const { code, re } of POSE_CONFLICT_PATTERNS) {
@@ -128,7 +138,7 @@ export function composeModel3dPromptForProfile(input: ComposeModel3dPromptInput)
     prompt: finalPrompt,
     poseClauseApplied: true,
     posePreset,
-    poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
+    poseEncodingVersion: encodingVersion,
     droppedStylePadding,
     truncatedBasePrompt,
     conflicts,
