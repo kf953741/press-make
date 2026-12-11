@@ -84,7 +84,7 @@ function collectExportStringTargets(value, out) {
   }
 }
 
-export async function stagePhaserPackage(sourceDir, destinationDir) {
+export async function stagePhaserPackage(sourceDir, destinationDir, { publicDistribution = false } = {}) {
   // Resolve the pnpm package link once. Paths inside the package must be regular.
   const canonicalRoot = await realpath(sourceDir);
   for (const file of ["package.json", "LICENSE.md"]) {
@@ -99,7 +99,11 @@ export async function stagePhaserPackage(sourceDir, destinationDir) {
       path.join(canonicalRoot, dir),
       path.join(destinationDir, dir),
       canonicalRoot,
-      (file) => path.extname(file) !== ".map",
+      (file) => {
+        const relative = path.relative(canonicalRoot, file).split(path.sep);
+        const restrictedPlugin = relative[0] === "plugins" && /^spine/i.test(relative[1]);
+        return path.extname(file) !== ".map" && !(publicDistribution && restrictedPlugin);
+      },
     );
   }
 }
@@ -694,7 +698,9 @@ if (existsSync(studioSkillsSrc)) {
 
 const engineLibsStageDir = path.join(extraRuntimeDir, "engine-libs");
 await mkdir(engineLibsStageDir, { recursive: true });
-await stagePhaserPackage(path.join(phaserPkgDir, "node_modules", "phaser"), path.join(engineLibsStageDir, "phaser"));
+await stagePhaserPackage(path.join(phaserPkgDir, "node_modules", "phaser"), path.join(engineLibsStageDir, "phaser"), {
+  publicDistribution: process.env.PRESSMAKE_PUBLIC_DISTRIBUTION === "1",
+});
 await stageThreePackage(path.join(threePkgDir, "node_modules", "three"), path.join(engineLibsStageDir, "three"));
 
 // The bundled Phaser adapter locates this game import at ../dist/ relative to either worker entry.
@@ -773,7 +779,7 @@ const stagedPkg = {
   type: "module",
   main: "./dist/main.mjs",
   author: "Press Make",
-  license: "MIT",
+  license: "Apache-2.0",
   dependencies: {},
   devDependencies: {
     electron: rootDesktopPkg.devDependencies.electron,
@@ -790,6 +796,9 @@ await writeFile(
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));
+for (const notice of ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]) {
+  await stageRegularFile(path.join(repoRoot, notice), path.join(extraRuntimeDir, "licenses", notice), repoRoot);
+}
 const buildAssetsDir = path.join(desktopDir, "build");
 if (existsSync(buildAssetsDir)) {
   await cp(buildAssetsDir, path.join(stageDir, "build"), { recursive: true });

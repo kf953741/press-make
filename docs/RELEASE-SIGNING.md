@@ -19,6 +19,8 @@ macOS 常规安装包由 electron-builder 用已配置的 Developer ID Applicati
 ```bash
 pnpm build && pnpm --filter @pressmake/desktop pack:dist
 ```
+
+为第三方分发构建时，设置 `PRESSMAKE_PUBLIC_DISTRIBUTION=1`。该模式保留 Phaser 核心及内置模板，排除需要另行授权的可选 Spine 运行时。安装包的 `pressmake-runtime/licenses/` 包含项目许可证与声明。
 签名版的 app、DMG 和 ZIP 位于 `apps/desktop/release/signed/`。为真实用户配置更新时，包括夜间 Clean-Install、普通安装候选和从同一包派生的本机新版，先完成所有资源改写再用 electron-builder 打包，复制时使用上面的签名目录。覆盖安装前，对候选本身执行下列校验。用户退出应用且没有创作任务后，按 Clean-Install 流程复制，在安装路径再次验签后启动。首次从旧 ad hoc 包切换时，macOS 可能要求一次「始终允许」访问现有的 Press Make Safe Storage 项，后续由稳定的签名身份延续授权。
 
 ```bash
