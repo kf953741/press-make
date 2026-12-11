@@ -4,6 +4,13 @@ import {
   resolveArtRecipeForPrompt,
   type ArtRecipeFamilyId,
 } from "@pressmake/protocol";
+import {
+  DEFAULT_WORKBENCH_LOCALE,
+  I18N_DICTIONARIES,
+  type I18nKey,
+  type I18nParams,
+  type WorkbenchLocale,
+} from "../i18n.js";
 import type { FastFirstPlayablePlanResponse, PressMakeDesktopBridge } from "../types.js";
 
 export interface ArtRecipeUiCopy {
@@ -11,23 +18,64 @@ export interface ArtRecipeUiCopy {
   readonly description: string;
 }
 
-export const ART_RECIPE_UI_COPY: Readonly<Record<ArtRecipeFamilyId, ArtRecipeUiCopy>> = {
+const ART_RECIPE_FAMILY_I18N_KEYS: Readonly<
+  Record<ArtRecipeFamilyId, { readonly name: I18nKey; readonly desc: I18nKey }>
+> = {
   "sunlit-craft-ceramic": {
-    shortName: "温暖粘土",
-    description: "暖阳手作、柔和陶土质感",
+    name: "artRecipe.family.sunlit-craft-ceramic.name",
+    desc: "artRecipe.family.sunlit-craft-ceramic.desc",
   },
   "kinetic-arcade-coastal": {
-    shortName: "明快卡通",
-    description: "高饱和亮色、清爽明快质感",
+    name: "artRecipe.family.kinetic-arcade-coastal.name",
+    desc: "artRecipe.family.kinetic-arcade-coastal.desc",
   },
   "tactile-clockwork-diorama": {
-    shortName: "精致微缩",
-    description: "精巧玩具盒、微缩模型质感",
+    name: "artRecipe.family.tactile-clockwork-diorama.name",
+    desc: "artRecipe.family.tactile-clockwork-diorama.desc",
   },
   "atmospheric-twilight-noir": {
-    shortName: "暮光氛围",
-    description: "日落霓虹与深色光影氛围",
+    name: "artRecipe.family.atmospheric-twilight-noir.name",
+    desc: "artRecipe.family.atmospheric-twilight-noir.desc",
   },
+};
+
+export function translateArtRecipeCopy(
+  locale: WorkbenchLocale | undefined,
+  key: I18nKey,
+  params?: I18nParams,
+): string {
+  const resolvedLocale = locale ?? DEFAULT_WORKBENCH_LOCALE;
+  const dict = I18N_DICTIONARIES[resolvedLocale] ?? I18N_DICTIONARIES[DEFAULT_WORKBENCH_LOCALE];
+  const template = dict[key] ?? I18N_DICTIONARIES[DEFAULT_WORKBENCH_LOCALE][key];
+  if (!params) return template;
+  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match,
+  );
+}
+
+export function getArtRecipeUiCopy(
+  family: ArtRecipeFamilyId,
+  locale: WorkbenchLocale = DEFAULT_WORKBENCH_LOCALE,
+): ArtRecipeUiCopy {
+  const keys = ART_RECIPE_FAMILY_I18N_KEYS[family];
+  return {
+    shortName: translateArtRecipeCopy(locale, keys.name),
+    description: translateArtRecipeCopy(locale, keys.desc),
+  };
+}
+
+export function getArtRecipeShortName(
+  family: ArtRecipeFamilyId,
+  locale: WorkbenchLocale = DEFAULT_WORKBENCH_LOCALE,
+): string {
+  return getArtRecipeUiCopy(family, locale).shortName;
+}
+
+export const ART_RECIPE_UI_COPY: Readonly<Record<ArtRecipeFamilyId, ArtRecipeUiCopy>> = {
+  "sunlit-craft-ceramic": getArtRecipeUiCopy("sunlit-craft-ceramic", DEFAULT_WORKBENCH_LOCALE),
+  "kinetic-arcade-coastal": getArtRecipeUiCopy("kinetic-arcade-coastal", DEFAULT_WORKBENCH_LOCALE),
+  "tactile-clockwork-diorama": getArtRecipeUiCopy("tactile-clockwork-diorama", DEFAULT_WORKBENCH_LOCALE),
+  "atmospheric-twilight-noir": getArtRecipeUiCopy("atmospheric-twilight-noir", DEFAULT_WORKBENCH_LOCALE),
 };
 
 export const ART_RECIPE_SHORT_NAMES: Readonly<Record<ArtRecipeFamilyId, string>> = {
@@ -43,10 +91,13 @@ export const ART_RECIPE_SHORT_NAMES: Readonly<Record<ArtRecipeFamilyId, string>>
 export function applyArtRecipePreferenceToPrompt(
   rawPrompt: string,
   family: ArtRecipeFamilyId | null,
+  locale: WorkbenchLocale = DEFAULT_WORKBENCH_LOCALE,
 ): string {
   const base = rawPrompt.trim();
   if (!base || !family) return base;
-  const preference = `；画风：${ART_RECIPE_SHORT_NAMES[family]}。`;
+  const preference = translateArtRecipeCopy(locale, "artRecipe.promptSuffix", {
+    name: getArtRecipeShortName(family, locale),
+  });
   return base.endsWith(preference) ? base : base + preference;
 }
 
@@ -56,6 +107,7 @@ export interface FastBriefBarOptions {
   readonly inputEl?: HTMLInputElement | HTMLTextAreaElement | null;
   readonly debounceMs?: number;
   readonly placement?: "composer" | "welcome";
+  readonly getLocale?: () => WorkbenchLocale;
   readonly onSelectRecipeFamily?: (family: ArtRecipeFamilyId | null) => void;
   readonly onPlanReady?: (plan: FastFirstPlayablePlanResponse) => void;
 }
@@ -183,7 +235,10 @@ export class FastBriefBarController {
   private triggerDot: HTMLElement | null = null;
   private triggerLabel: HTMLElement | null = null;
   private menuEl: HTMLElement | null = null;
+  private autoTitleEl: HTMLElement | null = null;
+  private autoDescEl: HTMLElement | null = null;
   private readonly optionButtons = new Map<string, HTMLButtonElement>();
+  private readonly optionCopyEls = new Map<ArtRecipeFamilyId, { nameEl: HTMLElement; descEl: HTMLElement }>();
   private readonly onDocumentPointerDown: (ev: Event) => void;
   private readonly onDocumentKeyDown: (ev: Event) => void;
   private docListenersAttached = false;
@@ -218,7 +273,33 @@ export class FastBriefBarController {
   }
 
   decoratePrompt(rawPrompt: string): string {
-    return applyArtRecipePreferenceToPrompt(rawPrompt, this.selectedRecipeOverride);
+    return applyArtRecipePreferenceToPrompt(rawPrompt, this.selectedRecipeOverride, this.getLocale());
+  }
+
+  private getLocale(): WorkbenchLocale {
+    return this.opts.getLocale?.() ?? DEFAULT_WORKBENCH_LOCALE;
+  }
+
+  refreshLocale(): void {
+    const locale = this.getLocale();
+    if (this.triggerBtn) {
+      this.triggerBtn.title = translateArtRecipeCopy(locale, "artRecipe.pillTriggerTitle");
+    }
+    if (this.menuEl) {
+      this.menuEl.setAttribute("aria-label", translateArtRecipeCopy(locale, "artRecipe.pillMenuAria"));
+    }
+    if (this.autoTitleEl) {
+      this.autoTitleEl.textContent = translateArtRecipeCopy(locale, "artRecipe.autoTitle");
+    }
+    if (this.autoDescEl) {
+      this.autoDescEl.textContent = translateArtRecipeCopy(locale, "artRecipe.autoDesc");
+    }
+    for (const [familyId, els] of this.optionCopyEls) {
+      const copy = getArtRecipeUiCopy(familyId, locale);
+      els.nameEl.textContent = copy.shortName;
+      els.descEl.textContent = copy.description;
+    }
+    this.syncTriggerAndOptions();
   }
 
   setMenuOpen(open: boolean): void {
@@ -303,11 +384,14 @@ export class FastBriefBarController {
       this.docListenersAttached = false;
     }
     this.optionButtons.clear();
+    this.optionCopyEls.clear();
     this.wrapEl = null;
     this.triggerBtn = null;
     this.triggerDot = null;
     this.triggerLabel = null;
     this.menuEl = null;
+    this.autoTitleEl = null;
+    this.autoDescEl = null;
     this.opts.container?.replaceChildren();
   }
 
@@ -317,7 +401,9 @@ export class FastBriefBarController {
     root.classList.remove("hidden");
     root.replaceChildren();
     this.optionButtons.clear();
+    this.optionCopyEls.clear();
 
+    const locale = this.getLocale();
     const wrap = document.createElement("div");
     wrap.className = `pm-art-pill-wrap${this.opts.placement === "welcome" ? " is-welcome" : " is-composer"}`;
     wrap.dataset.artRecipeFamily = "auto";
@@ -329,7 +415,7 @@ export class FastBriefBarController {
     trigger.dataset.artPillTrigger = "true";
     trigger.setAttribute("aria-haspopup", "menu");
     trigger.setAttribute("aria-expanded", "false");
-    trigger.title = "选择创作画风（默认按玩法自动匹配）";
+    trigger.title = translateArtRecipeCopy(locale, "artRecipe.pillTriggerTitle");
 
     const dot = document.createElement("span");
     dot.className = "pm-swatch-dot pm-art-pill-dot hidden";
@@ -337,7 +423,7 @@ export class FastBriefBarController {
 
     const label = document.createElement("span");
     label.className = "pm-art-pill-label";
-    label.textContent = "画风：自动";
+    label.textContent = translateArtRecipeCopy(locale, "artRecipe.pillTriggerAuto");
 
     const caret = document.createElement("span");
     caret.className = "pm-art-pill-caret";
@@ -358,7 +444,7 @@ export class FastBriefBarController {
     const menu = document.createElement("div");
     menu.className = "pm-art-pill-menu hidden";
     menu.setAttribute("role", "menu");
-    menu.setAttribute("aria-label", "选择画风");
+    menu.setAttribute("aria-label", translateArtRecipeCopy(locale, "artRecipe.pillMenuAria"));
     menu.addEventListener("keydown", (ev) => {
       const options = [...this.optionButtons.values()];
       const index = options.indexOf(ev.target as HTMLButtonElement);
@@ -402,9 +488,11 @@ export class FastBriefBarController {
     const autoMeta = document.createElement("span");
     autoMeta.className = "pm-art-pill-option-meta";
     const autoTitle = document.createElement("strong");
-    autoTitle.textContent = "自动匹配";
+    autoTitle.textContent = translateArtRecipeCopy(locale, "artRecipe.autoTitle");
     const autoDesc = document.createElement("span");
-    autoDesc.textContent = "按玩法自动决定画风";
+    autoDesc.textContent = translateArtRecipeCopy(locale, "artRecipe.autoDesc");
+    this.autoTitleEl = autoTitle;
+    this.autoDescEl = autoDesc;
     autoMeta.append(autoTitle, autoDesc);
 
     const autoCheck = document.createElement("span");
@@ -420,7 +508,7 @@ export class FastBriefBarController {
     // 2. Four curated plain-language art styles with 3 color swatches each
     for (const familyId of ART_RECIPE_FAMILY_IDS) {
       const preset = ART_RECIPE_PRESETS[familyId];
-      const copy = ART_RECIPE_UI_COPY[familyId];
+      const copy = getArtRecipeUiCopy(familyId, locale);
       const btn = document.createElement("button");
       btn.type = "button";
       btn.tabIndex = -1;
@@ -446,6 +534,7 @@ export class FastBriefBarController {
       name.textContent = copy.shortName;
       const desc = document.createElement("span");
       desc.textContent = copy.description;
+      this.optionCopyEls.set(familyId, { nameEl: name, descEl: desc });
       meta.append(name, desc);
 
       const check = document.createElement("span");
@@ -495,7 +584,12 @@ export class FastBriefBarController {
       }
     }
     if (this.triggerLabel) {
-      this.triggerLabel.textContent = selected ? `画风：${ART_RECIPE_SHORT_NAMES[selected]}` : "画风：自动";
+      const locale = this.getLocale();
+      this.triggerLabel.textContent = selected
+        ? translateArtRecipeCopy(locale, "artRecipe.pillTriggerSelected", {
+            name: getArtRecipeShortName(selected, locale),
+          })
+        : translateArtRecipeCopy(locale, "artRecipe.pillTriggerAuto");
     }
     const activeKey = selected ?? "auto";
     for (const [key, btn] of this.optionButtons) {

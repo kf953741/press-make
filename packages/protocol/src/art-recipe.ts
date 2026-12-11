@@ -875,16 +875,33 @@ export function projectArtRecipeToRuntimeBinding(recipe: ArtRecipe): ProjectedRu
 }
 
 const EXPLICIT_STYLE_PREF_PATTERNS: ReadonlyArray<readonly [ArtRecipeFamilyId, RegExp]> = [
-  ["sunlit-craft-ceramic", /(?:画风|视觉偏好)[：:]\s*(?:温暖粘土|温润陶艺手作)/u],
-  ["kinetic-arcade-coastal", /(?:画风|视觉偏好)[：:]\s*(?:明快卡通|明快动感街机)/u],
-  ["tactile-clockwork-diorama", /(?:画风|视觉偏好)[：:]\s*(?:精致微缩|精致微缩机关盒)/u],
-  ["atmospheric-twilight-noir", /(?:画风|视觉偏好)[：:]\s*(?:暮光氛围|氛围暮光剪影)/u],
+  [
+    "sunlit-craft-ceramic",
+    /(?:(?:画风|视觉偏好)[：:]\s*(?:温暖粘土|温润陶艺手作)|\b(?:art\s+)?style\s*:\s*(?:warm\s+clay|sunlit\s+craft\s+ceramic)\b)/iu,
+  ],
+  [
+    "kinetic-arcade-coastal",
+    /(?:(?:画风|视觉偏好)[：:]\s*(?:明快卡通|明快动感街机)|\b(?:art\s+)?style\s*:\s*(?:bright\s+arcade|kinetic\s+arcade\s+coastal)\b)/iu,
+  ],
+  [
+    "tactile-clockwork-diorama",
+    /(?:(?:画风|视觉偏好)[：:]\s*(?:精致微缩|精致微缩机关盒)|\b(?:art\s+)?style\s*:\s*(?:miniature\s+craft|tactile\s+clockwork\s+diorama)\b)/iu,
+  ],
+  [
+    "atmospheric-twilight-noir",
+    /(?:(?:画风|视觉偏好)[：:]\s*(?:暮光氛围|氛围暮光剪影)|\b(?:art\s+)?style\s*:\s*(?:twilight\s+noir|atmospheric\s+twilight\s+noir)\b)/iu,
+  ],
 ];
 
+const ART_RECIPE_PROMPT_SUFFIX_RE =
+  /(?:；(画风：[\p{Script=Han}]+)。|;\s*((?:Art\s+)?Style:\s*[A-Za-z][A-Za-z\s-]*)\.)$/iu;
+
 export function readArtRecipePromptPreference(prompt: string): { family: ArtRecipeFamilyId; brief: string } | undefined {
-  const suffix = /；(画风：[\p{Script=Han}]+)。$/u.exec(prompt.trimEnd());
+  const suffix = ART_RECIPE_PROMPT_SUFFIX_RE.exec(prompt.trimEnd());
   if (!suffix) return undefined;
-  const selected = EXPLICIT_STYLE_PREF_PATTERNS.find(([, pattern]) => pattern.exec(suffix[1]!)?.[0] === suffix[1]);
+  const label = (suffix[1] ?? suffix[2])?.trim();
+  if (!label) return undefined;
+  const selected = EXPLICIT_STYLE_PREF_PATTERNS.find(([, pattern]) => pattern.exec(label)?.[0] === label);
   if (selected) return { family: selected[0], brief: prompt.slice(0, suffix.index) };
 }
 

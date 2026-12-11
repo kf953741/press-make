@@ -3757,7 +3757,7 @@ ${reason}`, 5400);
         : opts?.draft
           ? opts.draft.style
           : observedStyle;
-      const idea = opts?.instantDraft?.decoratedPrompt ?? applyArtRecipePreferenceToPrompt(rawIdea, style);
+      const idea = opts?.instantDraft?.decoratedPrompt ?? applyArtRecipePreferenceToPrompt(rawIdea, style, currentLocale());
       const route = resolveInstantOriginalPromptStart(rawIdea);
       const homeAttachments = opts
         ? [...(opts.attachments ?? [])]

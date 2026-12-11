@@ -1145,6 +1145,7 @@ export function createSettingsModal(context: SettingsModalContext) {
     refreshInstalledPluginsUi: studioAndGodot.refreshInstalledPluginsUi,
     renderGodotUi: studioAndGodot.renderGodotUi,
     setLocale,
+    subscribeLocale: (listener: (locale: WorkbenchLocale) => void) => i18n.subscribe(listener),
     stopGodotInstallPolling: studioAndGodot.stopGodotInstallPolling,
     t: (key: I18nKey, params?: I18nParams) => i18n.t(key, params),
     updateAiFooterChrome,

@@ -16,6 +16,7 @@ import {
   projectArtRecipeToBoundThreeLookSpec,
   projectArtRecipeToLookSpec,
   projectArtRecipeToRuntimeBinding,
+  readArtRecipePromptPreference,
   resolveArtRecipeForPrompt,
 } from "./index.js";
 
@@ -97,6 +98,43 @@ describe("ArtRecipe visual family contracts & deterministic LookSpec projection"
     expect(resolveArtRecipeForPrompt("阳光赛车；画风：温暖粘土。").family).toBe("sunlit-craft-ceramic");
     expect(resolveArtRecipeForPrompt("阳光赛车；画风：精致微缩。").family).toBe("tactile-clockwork-diorama");
     expect(resolveArtRecipeForPrompt("阳光赛车；画风：暮光氛围。").family).toBe("atmospheric-twilight-noir");
+
+    // English style preference suffixes override incidental keywords and strip cleanly back to the pure brief
+    expect(resolveArtRecipeForPrompt("Rainy neon ceramic kart racer; Style: Bright Arcade.").family).toBe(
+      "kinetic-arcade-coastal",
+    );
+    expect(resolveArtRecipeForPrompt("Sunny kart racer; Style: Warm Clay.").family).toBe("sunlit-craft-ceramic");
+    expect(resolveArtRecipeForPrompt("Sunny kart racer; Style: Miniature Craft.").family).toBe(
+      "tactile-clockwork-diorama",
+    );
+    expect(resolveArtRecipeForPrompt("Sunny kart racer; Style: Twilight Noir.").family).toBe(
+      "atmospheric-twilight-noir",
+    );
+
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Warm Clay.")).toEqual({
+      family: "sunlit-craft-ceramic",
+      brief: "Make a harbor boat game",
+    });
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Bright Arcade.  ")).toEqual({
+      family: "kinetic-arcade-coastal",
+      brief: "Make a harbor boat game",
+    });
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Miniature Craft.")).toEqual({
+      family: "tactile-clockwork-diorama",
+      brief: "Make a harbor boat game",
+    });
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Twilight Noir.")).toEqual({
+      family: "atmospheric-twilight-noir",
+      brief: "Make a harbor boat game",
+    });
+    expect(
+      readArtRecipePromptPreference("Make a harbor boat game; Style: Watercolor.; Style: Twilight Noir."),
+    ).toEqual({
+      family: "atmospheric-twilight-noir",
+      brief: "Make a harbor boat game; Style: Watercolor.",
+    });
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Watercolor.")).toBeUndefined();
+    expect(readArtRecipePromptPreference("Make a harbor boat game; Style: Warm Clay Extra.")).toBeUndefined();
   });
 
   it("keeps art-recipe.ts browser-safe with zero node:* imports and exposes canonical enum catalog", async () => {
