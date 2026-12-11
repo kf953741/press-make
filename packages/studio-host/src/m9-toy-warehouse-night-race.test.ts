@@ -112,8 +112,22 @@ async function verifyVoxaHeroRuntime(artifact: Parameters<typeof startSealedArti
         process.env.CI === "true" ? 3_000 : 1_500,
       );
 
+      // Verify 3-2-1 countdown starts cleanly on the 3-lap format, then hold throttle across 1 -> GO for Rocket Start!
+      const startSnap = await page.evaluate(readGameSnapshot);
+      expect(startSnap.metrics).toMatchObject({
+        totalLaps: 3,
+        countdownDone: false,
+        raceStarted: false,
+      });
+
+      await expect
+        .poll(async () => Number((await page.evaluate(readGameSnapshot)).metrics.countdownStage), { timeout: 3_500 })
+        .toBeLessThanOrEqual(1);
       await page.keyboard.down("ArrowUp");
-      await page.waitForTimeout(450);
+      await expect
+        .poll(async () => (await page.evaluate(readGameSnapshot)).metrics.countdownDone, { timeout: 3_500 })
+        .toBe(true);
+      await page.waitForTimeout(350);
       const playPose1 = await page.evaluate(readDriverPoseSample);
       await page.waitForTimeout(300);
       const playSnap2 = await page.evaluate(readGameSnapshot);
@@ -122,6 +136,9 @@ async function verifyVoxaHeroRuntime(artifact: Parameters<typeof startSealedArti
 
       expect(playSnap2.metrics).toMatchObject({
         raceStarted: true,
+        countdownDone: true,
+        totalLaps: 3,
+        perfectStart: true,
         articulatedWheels: true,
         frontWheelCount: 2,
         rearWheelCount: 2,

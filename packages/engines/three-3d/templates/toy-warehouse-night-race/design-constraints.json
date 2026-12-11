@@ -4,7 +4,7 @@
   "engineId": "three-3d",
   "creatorRequest": "做个 3D 卡丁车游戏，晚上在玩具仓库里和三个对手跑一圈。转弯时看得清路，漂移成功能加速，终点显示名次，输了能马上重来。电脑和手机都能玩。",
   "coreFantasy": "做个 3D 卡丁车游戏，晚上在玩具仓库里和三个对手跑一圈。转弯时看得清路，漂移成功能加速，终点显示名次，输了能马上重来。电脑和手机都能玩。",
-  "coreLoop": "手动加速出发，与三辆对手车竞速。读路缘和箭头转向，入弯漂移并在出弯松开获得推进。按顺序通过三个路段检查点并冲线，以实际过线顺序结算名次，随时一键重开。",
+  "coreLoop": "3-2-1-GO 发车起步并可触发完美起步火箭喷射，在 3 圈夜赛中与三名差异化走线对手缠斗。入弯按住 Shift 进行三段漂移蓄力（蓝/橙金/紫金火花）并松开释放小喷，抢占霓虹加速带与道具箱（氮气、玩具脉冲弹、能量护盾），冲过第 3 圈终点结算名次与最快单圈。",
   "keyChoices": [
     "平稳循迹保住速度，或入弯漂移并择机释放来争取出弯加速",
     "选择加速带路线，或保留空间提前调整车头"
@@ -46,9 +46,20 @@
   "hardestInteraction": "在夜间和手机宽度下同时读到卡丁车的转向、弯道出口与漂移时机。",
   "productionMethod": "以同一闭合样条生成可见路缘、箭头、碰撞和赛段；追逐镜头用短距离切线预览来保留弯道出口。",
   "experienceProbe": {
-    "action": "踩油门从发车格出发",
-    "expected": "玩家的卡丁车离开发车格，比赛开始计时",
+    "action": "3-2-1-GO 发车后踩油门冲出起跑格",
+    "expected": "发车绿灯亮起后玩家卡丁车离开发车格，3 圈比赛开始计时",
     "desktop": [
+      {
+        "type": "wait",
+        "until": {
+          "condition": {
+            "metric": "countdownDone",
+            "operator": "eq",
+            "value": true
+          },
+          "timeoutMs": 3600
+        }
+      },
       {
         "type": "key",
         "code": "ArrowUp",
@@ -56,6 +67,17 @@
       }
     ],
     "mobile": [
+      {
+        "type": "wait",
+        "until": {
+          "condition": {
+            "metric": "countdownDone",
+            "operator": "eq",
+            "value": true
+          },
+          "timeoutMs": 3600
+        }
+      },
       {
         "type": "multiTap",
         "points": [

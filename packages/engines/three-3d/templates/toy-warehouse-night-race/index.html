@@ -11,29 +11,105 @@
 <body>
   <main id="game-shell" class="game-shell" data-phase="menu">
     <div id="three-root" class="three-root"></div>
+    <canvas id="speed-lines" class="speed-lines" aria-hidden="true"></canvas>
+
     <header class="top">
-      <div class="identity"><span class="check-mark" aria-hidden="true">▦</span><span>玩具仓库<span class="edition">夜赛</span></span></div>
-      <div class="race-readout" id="race-readout" hidden>
-        <div><small>名次</small><strong id="rank">3</strong><span> / 4</span></div>
-        <div><small>圈数</small><strong id="lap">1</strong><span> / 1</span></div>
-        <div class="time"><small>用时</small><strong id="clock">00.00</strong></div>
+      <div class="identity">
+        <span class="check-mark" aria-hidden="true">▦</span>
+        <span>玩具仓库<span class="edition">夜赛</span></span>
       </div>
-      <div class="utility"><button id="btn-mute" aria-pressed="false" aria-label="静音">♪</button><button id="btn-hud-restart" aria-label="重新比赛" title="重新比赛" hidden>↻</button></div>
+
+      <div class="race-readout" id="race-readout" hidden>
+        <div class="readout-rank">
+          <strong id="rank" data-rank="1">1</strong><sup id="rank-suffix">ST</sup>
+          <span class="readout-denom">/ 4</span>
+        </div>
+        <div class="readout-sep" aria-hidden="true"></div>
+        <div class="readout-lap" id="lap-pill">
+          <small>LAP</small>
+          <strong id="lap">1</strong><span class="readout-denom">/ 3</span>
+        </div>
+        <div class="readout-sep" aria-hidden="true"></div>
+        <div class="readout-time">
+          <strong id="clock">00.00</strong>
+          <small id="lap-clock">圈速 00.00</small>
+        </div>
+      </div>
+
+      <div class="utility">
+        <button id="btn-mute" aria-pressed="false" aria-label="静音" title="音效开关">♪</button>
+        <button id="btn-hud-restart" aria-label="重新比赛" title="重新比赛" hidden>↻</button>
+      </div>
     </header>
+
     <div class="progress" id="progress" hidden><i id="progress-fill"></i></div>
-    <section id="menu" class="panel">
-      <p class="eyebrow">TOY DEPOT / NIGHT RACE</p>
+
+    <!-- 3-2-1-GO Starting Lights -->
+    <div id="countdown-overlay" class="countdown-overlay" hidden aria-live="polite">
+      <div class="light-bar" aria-hidden="true">
+        <span class="light-dot" id="light-0" data-lit="off"></span>
+        <span class="light-dot" id="light-1" data-lit="off"></span>
+        <span class="light-dot" id="light-2" data-lit="off"></span>
+        <span class="light-dot" id="light-3" data-lit="off"></span>
+      </div>
+      <div id="countdown-num" class="countdown-num">3</div>
+      <div class="rev-track" aria-hidden="true"><i id="rev-fill"></i></div>
+      <div id="countdown-sub" class="countdown-sub"></div>
+    </div>
+
+    <!-- Event Banner (Perfect Start / Lap Split / Final Lap / Boost / Hit) -->
+    <div id="event-banner" class="event-banner" hidden aria-live="polite">
+      <div id="banner-title" class="banner-title"></div>
+      <div id="banner-sub" class="banner-sub" hidden></div>
+    </div>
+
+    <!-- Title Menu -->
+    <section id="menu" class="panel menu-panel">
+      <p class="eyebrow">TOY DEPOT · 3-LAP ARCADE GRAND PRIX</p>
       <h1>玩具仓库<br/><em>夜赛</em></h1>
-      <p class="race-format" id="race-format">Voxa3D 赛博卡丁车 · 一圈定胜负</p>
+      <p class="race-format" id="race-format">Voxa3D 赛博卡丁车 · 三圈霓虹竞速</p>
+      <ul class="menu-features" aria-label="赛道亮点">
+        <li><span>⚡</span>3-2-1 完美起步 &amp; 三段漂移火花小喷</li>
+        <li><span>◆</span>霓虹加速带 &amp; 氮气 / 脉冲弹 / 护盾道具</li>
+        <li><span>🏁</span>3 圈缠斗竞速 · 最快圈速与个人纪录</li>
+      </ul>
       <button id="btn-start" class="primary">开始比赛 <span aria-hidden="true">→</span></button>
     </section>
+
+    <!-- Bottom HUD: Minimap (Left), Item Slot (Center), Speedometer & Drift Bar (Right) -->
     <div class="race-bottom" id="race-bottom" hidden>
-      <div class="map-frame"><canvas id="map" width="196" height="148" aria-label="赛道小地图"></canvas></div>
-      <div class="speed" id="speed-panel"><strong id="speed">000</strong><span>KM/H</span><div class="energy"><i id="energy-fill"></i></div></div>
+      <div class="map-frame">
+        <canvas id="map" width="196" height="148" aria-label="赛道小地图"></canvas>
+      </div>
+
+      <div class="bottom-center">
+        <div id="race-message" class="race-message">
+          <div id="status" role="status"></div>
+          <div id="hint"></div>
+        </div>
+        <div id="item-slot" class="item-slot empty" aria-label="道具槽">
+          <span id="item-icon" class="item-icon" aria-hidden="true">◇</span>
+          <span class="item-meta">
+            <strong id="item-label">道具槽</strong>
+            <kbd id="item-key"></kbd>
+          </span>
+        </div>
+        <div id="controls-hint" class="controls-hint">
+          WASD / ↑↓←→ 驾驶 · Shift 漂移蓄力 · Space 道具
+        </div>
+      </div>
+
+      <div class="speed" id="speed-panel">
+        <div class="speed-top">
+          <span id="drift-tag" class="drift-tag"></span>
+          <span class="speed-unit">KM/H</span>
+        </div>
+        <strong id="speed">000</strong>
+        <div class="energy"><i id="energy-fill" data-mode="idle"></i></div>
+      </div>
     </div>
-    <div id="race-message" class="race-message" hidden>
-      <div id="status" role="status"></div><div id="hint"></div>
-    </div>
+
+    <!-- Mobile Touch Controls -->
     <div class="touch-controls" id="touch-controls" hidden>
       <div class="steering">
         <button data-pm-action="left" data-control="ArrowLeft" aria-label="左转">‹</button>
@@ -41,17 +117,36 @@
         <button class="brake" data-pm-action="brake" data-control="ArrowDown">刹车</button>
       </div>
       <div class="pedals">
+        <button id="touch-item" class="item-btn" data-pm-action="item" data-control="Space" hidden>道具</button>
         <button id="nitro" data-pm-action="nitro" data-control="KeyX" hidden>氮气</button>
-        <button class="drift" data-pm-action="drift" data-control="Space">漂移</button>
+        <button class="drift" data-pm-action="drift" data-control="ShiftLeft">漂移</button>
         <button class="gas" data-pm-action="move-forward" data-control="ArrowUp">油门</button>
       </div>
     </div>
+
+    <!-- Post-Race Podium & Full Results Card -->
     <section id="result" class="panel result" hidden>
-      <p class="eyebrow">TOY DEPOT / RACE RESULT</p>
-      <h2 id="result-title"></h2>
+      <div class="result-head">
+        <span id="result-badge" class="result-badge medal-1">1ST · 冠军</span>
+        <span id="result-record" class="result-record" hidden></span>
+      </div>
+      <h2 id="result-title">制霸夜赛！</h2>
+      <div class="result-stats">
+        <div>
+          <small>总用时</small>
+          <strong id="stat-total-time">00.00</strong>
+        </div>
+        <div>
+          <small>最快单圈</small>
+          <strong id="stat-best-lap">00.00</strong>
+        </div>
+      </div>
+      <p id="stat-lap-splits" class="lap-splits"></p>
       <ol id="result-order"></ol>
-      <button id="btn-restart" class="primary">再跑一圈 <span aria-hidden="true">↻</span></button>
+      <button id="btn-restart" class="primary">再来一局 <span aria-hidden="true">↻</span></button>
+      <p class="restart-kbd">按 Enter 或 R 立刻开始新赛局</p>
     </section>
+
     <p id="unavailable" class="panel" hidden>当前设备无法开启 3D。请在支持 WebGL 2 的浏览器中打开。</p>
   </main>
   <script type="module" src="./assets/main.js"></script>
