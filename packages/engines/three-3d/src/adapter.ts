@@ -70,6 +70,7 @@ const ALLOWED_SKELETONS = new Set<string>([
   "reedlight-post",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
+  "unbound-nightline",
   ...LOCAL_PLAYABLE_PILOT_SKELETON_IDS,
 ]);
 
@@ -123,6 +124,7 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "reedlight-post": "main",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
+  "unbound-nightline": "nightline",
   ...Object.fromEntries(
     LOCAL_PLAYABLE_PILOT_SKELETON_IDS.map((skeletonId) => [
       skeletonId,
@@ -894,6 +896,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
   }
 
   playtestProfile(project: ProjectMeta): PlaytestProfile {
+    const isDrivingDemo = project.skeletonId === "unbound-nightline";
     return {
       engineId: this.id,
       skeletonId: project.skeletonId,
@@ -908,6 +911,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       bootTimeoutMs: 14_000,
       requiresWebGL:
         project.skeletonId === "toy-warehouse-night-race" ||
+        isDrivingDemo ||
         isLocalPlayablePilotSkeleton(project.skeletonId),
       requiresPressMakeHook: true,
       allowSmokePromotion: false,
@@ -921,6 +925,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       ],
       ...((project.skeletonId === "blank" && project.archetypeId) ||
       project.skeletonId === "toy-warehouse-night-race" ||
+      isDrivingDemo ||
       isLocalPlayablePilotSkeleton(project.skeletonId)
         ? { gameplayMode: "generic-interactive" as const }
         : {}),

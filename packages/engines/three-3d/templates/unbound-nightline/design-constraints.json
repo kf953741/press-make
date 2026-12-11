@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "gameTitle": "Unbound Nightline",
+  "engineId": "three-3d",
+  "archetypeId": "custom-3d-runtime",
+  "coreFantasy": "驾驶原版街头超跑在湿滑的霓虹雨夜街区穿行。",
+  "coreLoop": "从追尾演示接管车辆，自由加速、转向、漂移和喷氮，也可随时切换预设。",
+  "keyChoices": [
+    "自由驾驶或使用追尾、漂移、氮气、展车四种演示预设。",
+    "选择漂移入弯时机和氮气加速时机。"
+  ],
+  "lockedRules": [
+    {
+      "id": "offline-assets",
+      "statement": "运行时从本项目加载现有车体、轮胎、街区、夜景环境贴图和沥青纹理。",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    },
+    {
+      "id": "showcase-controls",
+      "statement": "保留自由驾驶和四种演示预设，以及湿路反射、漫画漂移烟和氮气喷射。",
+      "lockedAtRevision": 1,
+      "category": "rule"
+    }
+  ],
+  "visualDirection": {
+    "palette": [
+      "#121B2D",
+      "#FA3188",
+      "#C8FF2E"
+    ],
+    "camera": "低位追尾、侧后漂移、宽角氮气、近地展车。",
+    "readabilityHierarchy": [
+      "街头超跑",
+      "反光赛道",
+      "霓虹街区",
+      "漫画特效"
+    ],
+    "uiSafeZones": "镜头选择位于顶部，控制说明和仪表位于底部。",
+    "referenceAssetHashes": [
+      "63e8eb2443cee025fcda4437752743bdfa58b54555c5ee0d553c27c24577fb09"
+    ]
+  },
+  "audioDirection": {
+    "mood": "保留原 Demo 的静音演示。",
+    "eventCues": []
+  },
+  "terminalPlaytest": {
+    "kind": "endless"
+  }
+}

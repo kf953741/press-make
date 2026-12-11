@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "playtestMode": "generic-interactive",
+  "specs": [
+    {
+      "key": "reducedMotion",
+      "label": "减少镜头抖动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "reducedMotion": false
+  }
+}
