@@ -404,6 +404,10 @@ export interface StudioHostOptions {
   driveHelperPath?: string;
   secretStore?: SecretStore;
   libraryRoots?: readonly string[];
+  /** Optional host cache directory for free CC0 ambientCG PBR textures and HDRIs. */
+  ambientCgCacheDir?: string;
+  /** Optional fetch implementation override for deterministic offline testing of ambientCG PBR ops. */
+  ambientCgFetch?: typeof fetch;
   /** Optional initial enabled optional engine plugin IDs (e.g. `["godot-4"]`). Defaults to none enabled. */
   initialEnabledEnginePlugins?: readonly string[];
   /** Optional pre-created engine plugin registry instance. */
@@ -651,6 +655,8 @@ export interface StudioHostOpsContext {
   readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];
   readonly ttsProviderFactory?: StudioHostOptions["ttsProviderFactory"];
   readonly libraryRoots: readonly string[];
+  readonly ambientCgCacheDir?: string;
+  readonly ambientCgFetch?: typeof fetch;
   readonly driveHelperPath?: string;
   readonly externalStagingBaseDir?: string;
   readonly pendingPlans: Map<string, PendingPlan>;

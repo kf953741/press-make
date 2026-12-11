@@ -6,8 +6,13 @@ import type {
 } from "@pressmake/cloud-contract";
 import type { FullShipVerificationResult, TurnExecutionResult } from "@pressmake/core";
 import {
+  AmbientCgAssetIdSchema,
+  AmbientCgFormatSchema,
+  AmbientCgResolutionSchema,
+  AMBIENTCG_SLOT_PREFIX_RE,
   ArtDirectionSchema,
   ArtRecipeFamilyIdSchema,
+  assertSafeAmbientCgOutputDir,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
   EditCommandApplyPolicySchema,
   EditCommandSchema,
@@ -29,6 +34,7 @@ import {
   Prop3DPresetIdSchema,
   SKILL_SLUG_PATTERN,
   SafeNonNegativeIntSchema,
+  SearchPbrMaterialsInputSchema,
   ShareDistributionChannelSchema,
   StableObjectRefSchema,
   TargetDeviceProfileIdSchema,
@@ -920,6 +926,42 @@ export const UseAssetFromLibraryRequestSchema = z.object({
   writeCredits: z.literal(true).optional(),
 }).strict();
 export type UseAssetFromLibraryRequest = z.input<typeof UseAssetFromLibraryRequestSchema>;
+
+export const SearchAmbientCgPbrRequestSchema = SearchPbrMaterialsInputSchema;
+export type SearchAmbientCgPbrRequest = z.input<typeof SearchAmbientCgPbrRequestSchema>;
+
+export const FetchAmbientCgPbrRequestSchema = z
+  .object({
+    ...VerifiedAssetWriteFields,
+    assetId: AmbientCgAssetIdSchema,
+    resolution: AmbientCgResolutionSchema.optional(),
+    format: AmbientCgFormatSchema.optional(),
+    outputDir: z
+      .string()
+      .trim()
+      .min(1)
+      .max(240)
+      .superRefine((val, ctx) => {
+        try {
+          assertSafeAmbientCgOutputDir(val);
+        } catch (err) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: err instanceof Error ? err.message : "Invalid outputDir under assets/",
+          });
+        }
+      })
+      .optional(),
+    updateManifest: z.boolean().optional(),
+    writeCredits: z.boolean().optional(),
+    slotPrefix: z
+      .string()
+      .trim()
+      .regex(AMBIENTCG_SLOT_PREFIX_RE, "slotPrefix must be 1..64 alphanumeric/underscore/hyphen characters")
+      .optional(),
+  })
+  .strict();
+export type FetchAmbientCgPbrRequest = z.input<typeof FetchAmbientCgPbrRequestSchema>;
 
 // Wave 4: Multi-Target Export Factory, Godot Desktop Export, Cloud Publish Bridge & Declarative Plugins
 export const ExportTargetIdSchema = z.enum([

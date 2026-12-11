@@ -1208,11 +1208,13 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(classifyLiveGrowthTool("pressmake_update_tuning_config")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_asset", "art-source/player-car.glb")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_asset", "create_vfx_recipe · src/vfx/sparks.vfx.json")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_asset", "fetch_pbr_material · Asphalt033")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("godot_export_web")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_godot", "export_web")).toBe("local_asset_write");
 
     // Read-only asset inspections do not disrupt probes
     expect(classifyLiveGrowthTool("pressmake_asset", "library_search · car")).toBe("other");
+    expect(classifyLiveGrowthTool("pressmake_asset", "search_pbr_materials · asphalt")).toBe("other");
     expect(classifyLiveGrowthTool("pressmake_asset", "inspect_glb · assets/models/car.glb")).toBe("other");
 
     // Uncoordinated shell commands remain strictly blocked

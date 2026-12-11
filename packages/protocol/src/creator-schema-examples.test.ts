@@ -25,6 +25,7 @@ import {
   formatCreatorJsonFileSchemaHint,
   formatExperienceProbeSchemaHint,
   formatGenerate3dModelSchemaHint,
+  formatPbrMaterialSchemaHint,
   isPlaceholderAssetHash,
 } from "./creator-schema-examples.js";
 
@@ -233,11 +234,30 @@ describe("creator-schema-examples (Lane E minimal schema-locked examples)", () =
     }
 
     const sensitiveKey = "USER_SECRET_THAT_IS_ALSO_A_VALID_IDENTIFIER";
+    const pbrSearchHint = formatPbrMaterialSchemaHint({
+      operation: "asset.search_pbr_materials",
+      fieldPath: "/type",
+    });
+    expect(pbrSearchHint.length).toBeLessThanOrEqual(MAX_CREATOR_SCHEMA_HINT_CHARS);
+    expect(pbrSearchHint).toContain('"action":"search_pbr_materials"');
+    expect(pbrSearchHint).toContain("material|hdri|decal|terrain");
+
+    const pbrFetchHint = formatPbrMaterialSchemaHint({
+      operation: "asset.fetch_pbr_material",
+      fieldPath: "/resolution",
+    });
+    expect(pbrFetchHint.length).toBeLessThanOrEqual(MAX_CREATOR_SCHEMA_HINT_CHARS);
+    expect(pbrFetchHint).toContain('"action":"fetch_pbr_material"');
+    expect(pbrFetchHint).toContain('"assetId":"Asphalt033"');
+    expect(pbrFetchHint).toContain("1K|2K");
+
     for (const hint of [
       formatExperienceProbeSchemaHint(["experienceProbe", "desktop", 0, sensitiveKey]),
       formatAssetsManifestSchemaHint(["slots", 0, sensitiveKey]),
       formatGenerate3dModelSchemaHint({ fieldPath: `/${sensitiveKey}` }),
       formatAudioOrMediaEnumHint({ operation: "audio.sfx", fieldPath: `/${sensitiveKey}` }),
+      formatPbrMaterialSchemaHint({ operation: "asset.search_pbr_materials", fieldPath: `/${sensitiveKey}` }),
+      formatPbrMaterialSchemaHint({ operation: "asset.fetch_pbr_material", fieldPath: `/${sensitiveKey}` }),
     ]) {
       expect(hint).not.toContain(sensitiveKey);
     }

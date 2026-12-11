@@ -22,10 +22,15 @@ export type UnifiedToolName = (typeof UNIFIED_TOOL_NAMES)[number];
 
 export type ContextToolAction = "stage_context" | "blender_status" | "art_kit_list";
 
-export type AssetReadOnlyAction = "library_search" | "check_pixel_art" | "inspect_glb";
+export type AssetReadOnlyAction =
+  | "library_search"
+  | "search_pbr_materials"
+  | "check_pixel_art"
+  | "inspect_glb";
 export type AssetWriteAction =
   | "library_use"
   | "library_import"
+  | "fetch_pbr_material"
   | "generate_image"
   | "generate_ui_skin"
   | "process_image"
@@ -52,6 +57,7 @@ export const CONTEXT_TOOL_ACTIONS: readonly ContextToolAction[] = [
 
 export const ASSET_READ_ONLY_ACTIONS: readonly AssetReadOnlyAction[] = [
   "library_search",
+  "search_pbr_materials",
   "check_pixel_art",
   "inspect_glb",
 ];
@@ -59,6 +65,7 @@ export const ASSET_READ_ONLY_ACTIONS: readonly AssetReadOnlyAction[] = [
 export const ASSET_CORE_WRITE_ACTIONS: readonly AssetWriteAction[] = [
   "library_use",
   "library_import",
+  "fetch_pbr_material",
   "process_image",
   "generate_3d_prop",
   "generate_kitbash",

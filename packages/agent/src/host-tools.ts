@@ -5,6 +5,7 @@ import {
   KITBASH_RECIPES,
   assessGlbRuntimeIntake,
   buildActorContractFromInspection,
+  fetchAmbientCgAsset,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
@@ -24,6 +25,8 @@ import {
   reconcileWrittenImages,
   resolveActorPipelineBudget,
   runLocalHumanoidAutoRigInWorker,
+  sanitizeLocalPathsForStorage,
+  searchAmbientCgAssets,
   separateVehicleWheelsZeroBlender,
   WorkspaceFileHashConflictError,
   type ActorContractFile,
@@ -38,6 +41,7 @@ import {
   type ActorBudgetTier,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
+  FetchPbrMaterialInputSchema,
   GameConfigSchema,
   GLB_RUNTIME_PROFILES,
   type GlbRuntimeProfile,
@@ -46,6 +50,7 @@ import {
   Model3dAnimationActionsSchema,
   Model3dAnimationPromptItemSchema,
   PROP_3D_PRESETS,
+  SearchPbrMaterialsInputSchema,
   SimulationScenarioSchema,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
@@ -54,6 +59,7 @@ import {
   assertTrackedSourcePath,
   buildSlotImagePrompt,
   enrichImagePrompt,
+  formatPbrMaterialSchemaHint,
   inferSlotAspectRatio,
   isOfflineArtSourcePath,
   isVoxaGenerationFeatureDisabled,
@@ -407,6 +413,10 @@ export interface UnifiedHostToolCallbacks {
   /** Drain redacted background media completion notices scoped to the active project/turn. */
   drainMediaReadyNotices?: () => readonly MediaJobReadyNotice[];
   libraryRoots?: readonly string[];
+  /** Optional host cache directory for free CC0 ambientCG PBR textures and HDRIs. */
+  ambientCgCacheDir?: string;
+  /** Optional fetch implementation override for deterministic offline testing of ambientCG PBR tools. */
+  ambientCgFetch?: typeof fetch;
   onQuestionnaire?: (q: TurnQuestionnaire) => void;
   onPlanProposed?: (p: ExecutionPlanProposal) => void;
 }
@@ -1622,6 +1632,116 @@ async function executeHostOperation(
         ...(ctx.callbacks?.libraryRoots ? { libraryRoots: ctx.callbacks.libraryRoots } : {}),
       }, abortSignal);
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
+    }
+
+    if (canonicalOperationId === "asset.search_pbr_materials") {
+      const parsed = SearchPbrMaterialsInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        const firstIssue = parsed.error.issues[0];
+        const fieldPath = firstIssue?.path.length ? `/${firstIssue.path.join("/")}` : undefined;
+        const hint = formatPbrMaterialSchemaHint({
+          operation: "asset.search_pbr_materials",
+          ...(fieldPath ? { fieldPath } : {}),
+        });
+        const msg = sanitizeLocalPathsForStorage(firstIssue?.message ?? "Invalid search_pbr_materials arguments");
+        return { ok: false, text: `Error: ${msg}. ${hint}` };
+      }
+      try {
+        const result = await searchAmbientCgAssets({
+          ...(parsed.data.query !== undefined ? { query: parsed.data.query } : {}),
+          ...(parsed.data.ids !== undefined ? { ids: parsed.data.ids } : {}),
+          ...(parsed.data.type !== undefined ? { type: parsed.data.type } : {}),
+          ...(parsed.data.sort !== undefined ? { sort: parsed.data.sort } : {}),
+          ...(parsed.data.limit !== undefined ? { limit: parsed.data.limit } : {}),
+          ...(parsed.data.offset !== undefined ? { offset: parsed.data.offset } : {}),
+          ...(abortSignal ? { signal: abortSignal } : {}),
+          ...(ctx.callbacks?.ambientCgFetch ? { fetchImpl: ctx.callbacks.ambientCgFetch } : {}),
+        });
+        const payload = {
+          provider: "ambientcg" as const,
+          license: "CC0-1.0" as const,
+          totalResults: result.totalResults,
+          count: result.assets.length,
+          limit: result.limit,
+          offset: result.offset,
+          assets: result.assets.map((asset) => ({
+            id: asset.id,
+            title: asset.title,
+            type: asset.type,
+            tags: asset.tags,
+            maps: asset.maps,
+            downloads: asset.downloads.filter((d) => d.resolution === "1K" || d.resolution === "2K"),
+            license: asset.license,
+            sourceUrl: asset.sourceUrl,
+          })),
+        };
+        return {
+          ok: true,
+          text: JSON.stringify(payload, null, 2),
+          details: { totalResults: result.totalResults, count: result.assets.length },
+        };
+      } catch (err) {
+        const safeMsg = sanitizeLocalPathsForStorage(err instanceof Error ? err.message : String(err));
+        return { ok: false, text: `Error: ${safeMsg}` };
+      }
+    }
+
+    if (canonicalOperationId === "asset.fetch_pbr_material") {
+      const parsed = FetchPbrMaterialInputSchema.safeParse(rawArgs);
+      if (!parsed.success) {
+        const firstIssue = parsed.error.issues[0];
+        const fieldPath = firstIssue?.path.length ? `/${firstIssue.path.join("/")}` : undefined;
+        const hint = formatPbrMaterialSchemaHint({
+          operation: "asset.fetch_pbr_material",
+          ...(fieldPath ? { fieldPath } : {}),
+        });
+        const msg = sanitizeLocalPathsForStorage(firstIssue?.message ?? "Invalid fetch_pbr_material arguments");
+        return { ok: false, text: `Error: ${msg}. ${hint}` };
+      }
+      try {
+        const res = await fetchAmbientCgAsset({
+          assetId: parsed.data.assetId,
+          ...(parsed.data.resolution !== undefined ? { resolution: parsed.data.resolution } : {}),
+          ...(parsed.data.format !== undefined ? { format: parsed.data.format } : {}),
+          ...(parsed.data.outputDir !== undefined ? { outputDir: parsed.data.outputDir } : {}),
+          ...(parsed.data.updateManifest !== undefined ? { updateManifest: parsed.data.updateManifest } : {}),
+          ...(parsed.data.writeCredits !== undefined ? { writeCredits: parsed.data.writeCredits } : {}),
+          ...(parsed.data.slotPrefix !== undefined ? { slotPrefix: parsed.data.slotPrefix } : {}),
+          ops: ctx.ops,
+          ...(ctx.callbacks?.ambientCgCacheDir ? { cacheDir: ctx.callbacks.ambientCgCacheDir } : {}),
+          ...(ctx.callbacks?.ambientCgFetch ? { fetchImpl: ctx.callbacks.ambientCgFetch } : {}),
+          ...(abortSignal ? { signal: abortSignal } : {}),
+        });
+        const payload = {
+          provider: "ambientcg" as const,
+          assetId: res.assetId,
+          title: res.title,
+          type: res.type,
+          resolution: res.resolution,
+          format: res.format,
+          normalConvention: res.normalConvention,
+          cacheHit: res.cacheHit,
+          license: res.license,
+          sourceUrl: res.sourceUrl,
+          outputDir: res.outputDir,
+          materialJsonPath: res.materialJsonPath,
+          maps: res.maps,
+          workspaceMaps: res.workspaceMaps,
+          sha256s: res.sha256s,
+          dimensions: res.dimensions,
+          manifestUpdated: res.manifestUpdated,
+          registeredSlots: res.registeredSlots,
+          creditsUpdated: res.creditsUpdated,
+        };
+        return {
+          ok: true,
+          text: JSON.stringify(payload, null, 2),
+          details: payload,
+        };
+      } catch (err) {
+        const safeMsg = sanitizeLocalPathsForStorage(err instanceof Error ? err.message : String(err));
+        return { ok: false, text: `Error: ${safeMsg}` };
+      }
     }
 
     if (canonicalOperationId === "audio.procedural") {

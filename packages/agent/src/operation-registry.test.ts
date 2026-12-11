@@ -30,8 +30,26 @@ import {
 describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
   it("registers all canonical operations once with permission, impactScope, idempotency, and longRunning metadata", () => {
     const all = DEFAULT_OPERATION_REGISTRY.listAll();
-    expect(all).toHaveLength(32);
+    expect(all).toHaveLength(34);
     expect(QUARANTINED_LEGACY_TOOL_NAMES).toHaveLength(30);
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.search_pbr_materials")).toMatchObject({
+      unifiedTool: "pressmake_asset",
+      action: "search_pbr_materials",
+      permission: "read_only",
+      engineConstraint: "all",
+      readOnly: true,
+      idempotent: true,
+    });
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.search_pbr_materials")?.legacyAlias).toBeUndefined();
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.fetch_pbr_material")).toMatchObject({
+      unifiedTool: "pressmake_asset",
+      action: "fetch_pbr_material",
+      permission: "workspace_write",
+      engineConstraint: "all",
+      readOnly: false,
+      idempotent: true,
+    });
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.fetch_pbr_material")?.legacyAlias).toBeUndefined();
     expect(DEFAULT_OPERATION_REGISTRY.get("asset.generate_ui_skin")).toMatchObject({
       unifiedTool: "pressmake_asset",
       action: "generate_ui_skin",
@@ -575,6 +593,36 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
         expect(badAction.result.isError).toBe(true);
         expect(badAction.result.content[0]?.text).toContain("not permitted");
         expect(badAction.result.content[0]?.text).not.toContain("SECRET_UNSUPPORTED_ACTION");
+
+        // ambientCG PBR actions return schema-locked minimal examples on invalid params over MCP
+        const badPbrSearch = await callMcp(unifiedBridge, "pressmake_asset", {
+          action: "search_pbr_materials",
+          type: "invalid_kind",
+          limit: 99,
+        });
+        expect(badPbrSearch.result.isError).toBe(true);
+        const badPbrSearchText = badPbrSearch.result.content[0]?.text ?? "";
+        expect(badPbrSearchText).toContain('"action":"search_pbr_materials"');
+        expect(badPbrSearchText).toContain("material|hdri|decal|terrain");
+        expect(badPbrSearchText).not.toContain("invalid_kind");
+
+        const badPbrFetch = await callMcp(unifiedBridge, "pressmake_asset", {
+          action: "fetch_pbr_material",
+          assetId: "Asphalt033",
+          resolution: "8K",
+        });
+        expect(badPbrFetch.result.isError).toBe(true);
+        const badPbrFetchText = badPbrFetch.result.content[0]?.text ?? "";
+        expect(badPbrFetchText).toContain('"action":"fetch_pbr_material"');
+        expect(badPbrFetchText).toContain("1K|2K");
+        expect(badPbrFetchText).not.toContain("8K");
+
+        const missingPbrAssetId = await callMcp(unifiedBridge, "pressmake_asset", {
+          action: "fetch_pbr_material",
+          resolution: "1K",
+        });
+        expect(missingPbrAssetId.result.isError).toBe(true);
+        expect(missingPbrAssetId.result.content[0]?.text ?? "").toContain('"assetId":"Asphalt033"');
       } finally {
         await unifiedBridge.close();
         await legacyBridge.close();

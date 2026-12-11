@@ -41,10 +41,12 @@ import {
   sanitizeCreatorDisplayText,
   sanitizeVisibleErrorMessage,
   saveProjectCustomSkill,
+  type AmbientCgSearchResult,
   type CasPruneResult,
   type CasStorageUsage,
   type ConvertBlendToGlbResult,
   type DiscoverPluginManifestsResult,
+  type FetchAmbientCgAssetResult,
   type LoadedSkillEntry,
   type PlaytestExecutor,
   type ProjectPrepareOriginalTelemetryLink,
@@ -253,6 +255,8 @@ import {
   type SynthesizeProceduralAudioRequest,
   type UpdateArtDirectionRequest,
   type UpdateLockedRulesRequest,
+  type FetchAmbientCgPbrRequest,
+  type SearchAmbientCgPbrRequest,
   type UseAssetFromLibraryRequest,
 } from "./rpc.js";
 import type { ExportArtifactZipResult } from "./zip-export.js";
@@ -277,6 +281,7 @@ import {
   adoptVerifiedAssetToSessionOp,
   checkWorkspacePixelArtOp,
   convertBlendToGlbOp,
+  fetchAmbientCgPbrOp,
   generateAndAdoptAssetOp,
   generateProcedural3DPropOp,
   generateTtsAssetOp,
@@ -284,6 +289,7 @@ import {
   processWorkspaceImageOp,
   produceUiSkinOp,
   readWorkspaceMediaAssetOp,
+  searchAmbientCgPbrOp,
   synthesizeProceduralAudioOp,
   useAssetFromLibraryOp,
   type AdoptVerifiedAssetToSessionRequest,
@@ -476,6 +482,8 @@ export class StudioHost {
   private readonly secretStore: SecretStore;
   private readonly enginePluginRegistry: EnginePluginRegistry;
   private readonly libraryRoots: readonly string[];
+  private readonly ambientCgCacheDir?: string;
+  private readonly ambientCgFetch?: typeof fetch;
   private readonly driveHelperPath?: string;
   private readonly engineOptions?: Phaser2DEngineOptions;
   private enginesOptions?: StudioEnginesOptions;
@@ -555,6 +563,8 @@ export class StudioHost {
     this.enginePluginRegistry =
       options.enginePluginRegistry ?? createEnginePluginRegistry(options.initialEnabledEnginePlugins);
     this.libraryRoots = [...(options.libraryRoots ?? [])];
+    if (options.ambientCgCacheDir) this.ambientCgCacheDir = options.ambientCgCacheDir;
+    if (options.ambientCgFetch) this.ambientCgFetch = options.ambientCgFetch;
     if (options.engineOptions) this.engineOptions = options.engineOptions;
     if (options.enginesOptions) this.enginesOptions = options.enginesOptions;
     if (options.driveHelperPath) this.driveHelperPath = options.driveHelperPath;
@@ -596,6 +606,8 @@ export class StudioHost {
       ...(this.mediaProviderFactory ? { mediaProviderFactory: this.mediaProviderFactory } : {}),
       ...(this.ttsProviderFactory ? { ttsProviderFactory: this.ttsProviderFactory } : {}),
       libraryRoots: this.libraryRoots,
+      ...(this.ambientCgCacheDir ? { ambientCgCacheDir: this.ambientCgCacheDir } : {}),
+      ...(this.ambientCgFetch ? { ambientCgFetch: this.ambientCgFetch } : {}),
       ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
       ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       pendingPlans: this.pendingPlans,
@@ -3216,6 +3228,19 @@ export class StudioHost {
     rawReq: UseAssetFromLibraryRequest,
   ): Promise<StudioAssetWriteResult<UseAssetFromLibraryResult>> {
     return useAssetFromLibraryOp(this.opsCtx, rawReq);
+  }
+
+  searchAmbientCgPbr(
+    rawReq: SearchAmbientCgPbrRequest,
+    signal?: AbortSignal,
+  ): Promise<AmbientCgSearchResult> {
+    return searchAmbientCgPbrOp(this.opsCtx, rawReq, signal);
+  }
+
+  fetchAmbientCgPbr(
+    rawReq: FetchAmbientCgPbrRequest,
+  ): Promise<StudioAssetWriteResult<FetchAmbientCgAssetResult>> {
+    return fetchAmbientCgPbrOp(this.opsCtx, rawReq);
   }
 
   generateProcedural3DProp(
