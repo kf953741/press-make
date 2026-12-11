@@ -497,4 +497,103 @@ describe("AudioDirector shared mixer", () => {
     expect(audio.getAudioProvenanceSnapshot().cues.hit?.assetSha256).toBeUndefined();
     await audio.dispose();
   });
+
+  it("resets per-run telemetry counters via resetMetrics() without disturbing unlock state or loaded buffers", async () => {
+    const ctx = new FakeContext();
+    const audio = createAudioDirector({ context: ctx, maxVoices: 2 });
+    audio.registerBuffer("coin", fakeBuffer(0.5), { bus: "sfx" });
+    await expect(audio.unlock()).resolves.toBe(true);
+
+    expect(audio.play("coin")).not.toBeNull();
+    expect(audio.playSynthCue("confirm", 0.6)).not.toBeNull();
+    expect(audio.play("coin")).toBeNull(); // dropped due to maxVoices: 2
+
+    expect(audio.getAudioMetrics()).toMatchObject({
+      unlocked: true,
+      contextState: "running",
+      playedCount: 2,
+      synthCueCount: 1,
+      lastCue: "synth:confirm",
+      registeredIds: ["coin"],
+    });
+    expect(audio.getAudioMetrics().droppedVoices).toBeGreaterThanOrEqual(1);
+    expect(audio.getAudioProvenanceSnapshot().cues.coin?.assetPlayCount).toBe(1);
+
+    audio.resetMetrics();
+
+    expect(audio.getAudioMetrics()).toMatchObject({
+      available: true,
+      unlocked: true,
+      contextState: "running",
+      playedCount: 0,
+      synthCueCount: 0,
+      droppedVoices: 0,
+      lastCue: null,
+      registeredIds: ["coin"],
+    });
+    expect(audio.has("coin")).toBe(true);
+    expect(audio.getAudioProvenanceSnapshot().cues.coin).toMatchObject({
+      loaded: true,
+      unlocked: true,
+      assetPlayCount: 0,
+      fallbackPlayCount: 0,
+    });
+    expect(audio.getAudioProvenanceSnapshot().cues.confirm).toBeUndefined();
+
+    // Subsequent playback still uses the loaded buffer and counts cleanly from zero.
+    audio.stopAll();
+    expect(audio.play("coin")).not.toBeNull();
+    expect(audio.getAudioMetrics()).toMatchObject({
+      unlocked: true,
+      playedCount: 1,
+      synthCueCount: 0,
+      droppedVoices: 0,
+      lastCue: "coin",
+    });
+    await audio.dispose();
+  });
+
+  it("supports optional resetMetrics on stopAll({ resetMetrics: true }) while keeping default stopAll() counters intact", async () => {
+    const ctx = new FakeContext();
+    const audio = createAudioDirector({ context: ctx, maxVoices: 1 });
+    audio.registerBuffer("boost", fakeBuffer(0.8), { bus: "sfx" });
+    await expect(audio.unlock()).resolves.toBe(true);
+
+    expect(audio.play("boost")).not.toBeNull();
+    expect(audio.play("boost")).toBeNull(); // dropped
+    const beforeStop = audio.getAudioMetrics();
+    expect(beforeStop).toMatchObject({
+      activeVoices: 1,
+      playedCount: 1,
+      lastCue: "boost",
+    });
+    expect(beforeStop.droppedVoices).toBeGreaterThanOrEqual(1);
+
+    // Default stopAll() stops active voices without clearing metrics.
+    audio.stopAll();
+    expect(audio.getAudioMetrics()).toMatchObject({
+      activeVoices: 0,
+      playedCount: 1,
+      droppedVoices: beforeStop.droppedVoices,
+      lastCue: "boost",
+    });
+
+    // stopAll({ resetMetrics: true }) stops active voices AND resets metrics while preserving unlock/buffers.
+    expect(audio.playSynthCue("hit", 0.7)).not.toBeNull();
+    expect(audio.play("boost")).toBeNull();
+    audio.stopAll({ resetMetrics: true });
+    expect(audio.getAudioMetrics()).toMatchObject({
+      available: true,
+      unlocked: true,
+      contextState: "running",
+      activeVoices: 0,
+      playedCount: 0,
+      synthCueCount: 0,
+      droppedVoices: 0,
+      lastCue: null,
+      registeredIds: ["boost"],
+    });
+    expect(audio.has("boost")).toBe(true);
+    await audio.dispose();
+  });
 });

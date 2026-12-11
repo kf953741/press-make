@@ -196,6 +196,11 @@ export interface AudioVoiceHandle {
   stop(fadeSec?: number): void;
 }
 
+export interface StopAllOptions {
+  /** Also reset per-run playback telemetry counters (playedCount, synthCueCount, droppedVoices, lastCue). */
+  readonly resetMetrics?: boolean;
+}
+
 export interface AudioMetrics {
   available: boolean;
   unlocked: boolean;
@@ -210,6 +215,7 @@ export interface AudioMetrics {
   droppedVoices: number;
   playedCount: number;
   synthCueCount: number;
+  lastCue: string | null;
   ducking: boolean;
   /** Current music duck depth (positive dB of attenuation). */
   duckDepthDb: number;
@@ -233,7 +239,9 @@ export interface AudioDirector {
   getBusVolume(bus: AudioBusId): number;
   setMuted(muted: boolean): void;
   isMuted(): boolean;
-  stopAll(): void;
+  /** Reset per-run playback telemetry counters without disrupting unlock state or loaded audio buffers. */
+  resetMetrics(): void;
+  stopAll(options?: StopAllOptions): void;
   getAudioMetrics(): AudioMetrics;
   getAudioProvenanceSnapshot(): AudioDirectorProvenanceSnapshot;
   onPlaybackFallback(listener: (event: AudioDirectorPlaybackFallbackEvent) => void): () => void;
@@ -327,6 +335,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
   let droppedVoices = 0;
   let playedCount = 0;
   let synthCueCount = 0;
+  let lastCue: string | null = null;
   let duckDepthDb = 0;
   let duckStart = 0;
   let duckHoldEnd = 0;
@@ -525,6 +534,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     }
     if (built.sources.length === 0) finishVoice(voice);
     playedCount++;
+    lastCue = id;
     if (bus === "voice" && autoDuckDb > 0 && Number.isFinite(built.durationSec)) {
       api.duckMusic(autoDuckDb, Math.max(0, built.durationSec - DUCK_ATTACK_SEC), 0.35);
     }
@@ -954,7 +964,27 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       return muted;
     },
 
-    stopAll() {
+    resetMetrics() {
+      droppedVoices = 0;
+      playedCount = 0;
+      synthCueCount = 0;
+      lastCue = null;
+      for (const [id, meta] of cueMeta) {
+        meta.assetPlayCount = 0;
+        meta.fallbackPlayCount = 0;
+        delete meta.scheduledAt;
+        if (clips.has(id)) {
+          delete meta.lastSource;
+        } else if (
+          !meta.asset?.assetPath &&
+          (!meta.failedReason || meta.failedReason === "synth_fallback" || meta.failedReason === "asset_not_loaded")
+        ) {
+          cueMeta.delete(id);
+        }
+      }
+    },
+
+    stopAll(stopOptions?: StopAllOptions) {
       for (const voice of [...voices]) {
         try {
           for (const s of voice.sources) s.stop();
@@ -962,6 +992,9 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
           /* already stopped */
         }
         finishVoice(voice);
+      }
+      if (stopOptions?.resetMetrics) {
+        api.resetMetrics();
       }
     },
 
@@ -983,6 +1016,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
         droppedVoices,
         playedCount,
         synthCueCount,
+        lastCue,
         ducking: depth > 0,
         duckDepthDb: Math.round(depth * 1000) / 1000,
         registeredIds: [...clips.keys()].sort(),
@@ -1041,6 +1075,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     async dispose() {
       if (disposed) return;
       api.stopAll();
+      lastCue = null;
       const g = graph;
       disposed = true;
       graph = null;

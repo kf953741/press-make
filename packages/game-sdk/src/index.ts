@@ -190,6 +190,7 @@ export {
   type PlayOptions,
   type RegisterBufferOptions,
   type ScheduledSourceLike,
+  type StopAllOptions,
   type SynthCueId,
   type SynthCueOptions,
 } from "./audio-director.js";
