@@ -274,6 +274,12 @@ export interface SeparateVehicleWheelsOptions {
   requireDraco?: boolean;
   /** World-space vertex welding tolerance in meters for connected-component adjacency. */
   weldTolerance?: number;
+  /**
+   * When true, inspect the separated chassis for floating/disconnected wheel gaps and
+   * automatically synthesize stationary through-axles, hub drums, brake calipers, and
+   * suspension struts extending cleanly into each wheel hub center.
+   */
+  bridgeDisconnectedAxles?: boolean;
   signal?: AbortSignal;
   /** Internal test hook for Draco encoder injection. */
   _dracoEncoderOverride?: unknown | null;
@@ -291,7 +297,53 @@ export interface SeparateVehicleWheelsResult {
   readonly texturesPreserved: boolean;
   readonly maxSurfaceDeviation: number;
   readonly dracoCoverage: GlbDracoCoverageReport;
+  readonly bridgedWheelSlots?: readonly ("FL" | "FR" | "RL" | "RR")[];
+  readonly addedBridgeTriangles?: number;
   readonly reason?: string;
+}
+
+export interface WheelAxleSpec {
+  readonly slot: "FL" | "FR" | "RL" | "RR";
+  readonly center: readonly [number, number, number];
+  readonly radius: number;
+  readonly width: number;
+}
+
+export interface WheelAxleConnectivityEntry {
+  readonly slot: "FL" | "FR" | "RL" | "RR";
+  readonly side: "left" | "right";
+  readonly axle: "front" | "rear";
+  readonly hubCenterX: number;
+  readonly innerFaceX: number;
+  readonly nearestChassisX: number | null;
+  readonly gapMeters: number;
+  readonly floating: boolean;
+}
+
+export interface VehicleAxleConnectivityReport {
+  readonly hasFloatingWheels: boolean;
+  readonly floatingSlots: readonly ("FL" | "FR" | "RL" | "RR")[];
+  readonly wheels: readonly WheelAxleConnectivityEntry[];
+}
+
+export interface AttachStationaryAxleBridgesOptions {
+  readonly wheels: readonly WheelAxleSpec[];
+  /** Force bridging both axles even when no gap is detected (default: only bridge floating axles). */
+  readonly forceAllAxles?: boolean;
+  /** Include diagonal suspension struts between the chassis core and bridged hub uprights (default: true). */
+  readonly includeSuspensionStruts?: boolean;
+  /** Material name for the stationary metallic bridge mesh (default: "Chassis_Axle_Bridge_Gunmetal"). */
+  readonly materialName?: string;
+  /** Node name for the stationary bridge mesh (default: "Chassis_Axle_Bridges"). */
+  readonly nodeName?: string;
+}
+
+export interface AttachStationaryAxleBridgesResult {
+  readonly attached: boolean;
+  readonly nodeName: string;
+  readonly materialName: string;
+  readonly addedTriangles: number;
+  readonly bridgedSlots: readonly ("FL" | "FR" | "RL" | "RR")[];
 }
 
 type Vec3 = [number, number, number];
@@ -1548,6 +1600,22 @@ export async function separateVehicleWheelsZeroBlender(
   }
 
   // Clean up orphaned accessors/meshes while keeping all materials and solid textures intact.
+  let bridgedWheelSlots: readonly ("FL" | "FR" | "RL" | "RR")[] = [];
+  let addedBridgeTriangles = 0;
+  if (options.bridgeDisconnectedAxles) {
+    const wheelSpecs: WheelAxleSpec[] = createdWheelNodes.map(({ slot, cluster }) => ({
+      slot,
+      center: cluster.center,
+      radius: cluster.radius,
+      width: cluster.width,
+    }));
+    const bridgeResult = attachStationaryAxleBridgesToDocument(doc, { wheels: wheelSpecs });
+    if (bridgeResult.attached) {
+      bridgedWheelSlots = bridgeResult.bridgedSlots;
+      addedBridgeTriangles = bridgeResult.addedTriangles;
+    }
+  }
+
   for (const name of [...MESHOPT_EXTENSIONS, DRACO_EXTENSION]) doc.disposeExtension(name);
   await doc.transform(
     prune({
@@ -1601,11 +1669,12 @@ export async function separateVehicleWheelsZeroBlender(
   }
   const maxAllowedDeviation = Math.max(0.004, Math.max(W, H, L) * 0.005);
 
+  const expectedTriangles = inputTriangles + addedBridgeTriangles;
   const fidelityOk =
     outReport.valid &&
     outReport.selfContained &&
     outReport.geometryVerified === true &&
-    outReport.triangleCount === inputTriangles &&
+    outReport.triangleCount === expectedTriangles &&
     texturesMatch &&
     maxSurfaceDeviation <= maxAllowedDeviation &&
     (!(options.requireDraco || (wantDraco && inputDracoCoverage.fullCoverage)) || outDraco.fullCoverage);
@@ -1613,7 +1682,7 @@ export async function separateVehicleWheelsZeroBlender(
   if (!fidelityOk) {
     const failReason = !texturesMatch
       ? "texture-hash-mismatch"
-      : outReport.triangleCount !== inputTriangles
+      : outReport.triangleCount !== expectedTriangles
         ? "triangle-count-mismatch"
         : maxSurfaceDeviation > maxAllowedDeviation
           ? "surface-deviation-exceeded"
@@ -1699,5 +1768,328 @@ export async function separateVehicleWheelsZeroBlender(
     texturesPreserved: texturesMatch,
     maxSurfaceDeviation: round4(maxSurfaceDeviation),
     dracoCoverage: outDraco,
+    ...(addedBridgeTriangles > 0 ? { bridgedWheelSlots, addedBridgeTriangles } : {}),
+  };
+}
+
+class StationaryAxleMeshBuilder {
+  readonly positions: number[] = [];
+  readonly normals: number[] = [];
+  readonly indices: number[] = [];
+
+  get triangleCount(): number {
+    return this.indices.length / 3;
+  }
+
+  addBox(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): void {
+    const faces: ReadonlyArray<{ n: Vec3; v: readonly [Vec3, Vec3, Vec3, Vec3] }> = [
+      { n: [1, 0, 0], v: [[maxX, minY, maxZ], [maxX, minY, minZ], [maxX, maxY, minZ], [maxX, maxY, maxZ]] },
+      { n: [-1, 0, 0], v: [[minX, minY, minZ], [minX, minY, maxZ], [minX, maxY, maxZ], [minX, maxY, minZ]] },
+      { n: [0, 1, 0], v: [[minX, maxY, maxZ], [maxX, maxY, maxZ], [maxX, maxY, minZ], [minX, maxY, minZ]] },
+      { n: [0, -1, 0], v: [[minX, minY, minZ], [maxX, minY, minZ], [maxX, minY, maxZ], [minX, minY, maxZ]] },
+      { n: [0, 0, 1], v: [[minX, minY, maxZ], [maxX, minY, maxZ], [maxX, maxY, maxZ], [minX, maxY, maxZ]] },
+      { n: [0, 0, -1], v: [[maxX, minY, minZ], [minX, minY, minZ], [minX, maxY, minZ], [maxX, maxY, minZ]] },
+    ];
+    for (const f of faces) {
+      const base = this.positions.length / 3;
+      for (const p of f.v) {
+        this.positions.push(p[0], p[1], p[2]);
+        this.normals.push(f.n[0], f.n[1], f.n[2]);
+      }
+      this.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+  }
+
+  addCylinder(a: Vec3, b: Vec3, radius: number, segs = 10): void {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const dz = b[2] - a[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-6 || radius <= 1e-6) return;
+    const ax = dx / len;
+    const ay = dy / len;
+    const az = dz / len;
+    const ref: Vec3 = Math.abs(ay) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    let ux = ay * ref[2] - az * ref[1];
+    let uy = az * ref[0] - ax * ref[2];
+    let uz = ax * ref[1] - ay * ref[0];
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    ux /= uLen;
+    uy /= uLen;
+    uz /= uLen;
+    const vx = ay * uz - az * uy;
+    const vy = az * ux - ax * uz;
+    const vz = ax * uy - ay * ux;
+
+    const sideBase = this.positions.length / 3;
+    for (let i = 0; i < segs; i++) {
+      const theta = (i / segs) * Math.PI * 2;
+      const c = Math.cos(theta);
+      const s = Math.sin(theta);
+      const rx = ux * c + vx * s;
+      const ry = uy * c + vy * s;
+      const rz = uz * c + vz * s;
+      this.positions.push(a[0] + rx * radius, a[1] + ry * radius, a[2] + rz * radius);
+      this.normals.push(rx, ry, rz);
+      this.positions.push(b[0] + rx * radius, b[1] + ry * radius, b[2] + rz * radius);
+      this.normals.push(rx, ry, rz);
+    }
+    for (let i = 0; i < segs; i++) {
+      const i0 = sideBase + i * 2;
+      const i1 = sideBase + ((i + 1) % segs) * 2;
+      this.indices.push(i0, i1, i1 + 1, i0, i1 + 1, i0 + 1);
+    }
+
+    // End caps so cylinders are solid watertight meshes
+    const addCap = (center: Vec3, nx: number, ny: number, nz: number, flip: boolean) => {
+      const cBase = this.positions.length / 3;
+      this.positions.push(center[0], center[1], center[2]);
+      this.normals.push(nx, ny, nz);
+      for (let i = 0; i < segs; i++) {
+        const theta = (i / segs) * Math.PI * 2;
+        const c = Math.cos(theta);
+        const s = Math.sin(theta);
+        const rx = ux * c + vx * s;
+        const ry = uy * c + vy * s;
+        const rz = uz * c + vz * s;
+        this.positions.push(center[0] + rx * radius, center[1] + ry * radius, center[2] + rz * radius);
+        this.normals.push(nx, ny, nz);
+      }
+      for (let i = 0; i < segs; i++) {
+        const cur = cBase + 1 + i;
+        const nxt = cBase + 1 + ((i + 1) % segs);
+        if (flip) this.indices.push(cBase, nxt, cur);
+        else this.indices.push(cBase, cur, nxt);
+      }
+    };
+    addCap(a, -ax, -ay, -az, true);
+    addCap(b, ax, ay, az, false);
+  }
+}
+
+/**
+ * Inspects whether each separated wheel has stationary chassis/axle geometry reaching its
+ * inner hub face, or whether there is an exposed air gap that makes the wheel appear floating.
+ */
+export function inspectVehicleWheelAxleConnectivity(
+  doc: Document,
+  wheels: readonly WheelAxleSpec[],
+): VehicleAxleConnectivityReport {
+  const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
+  const chassisPoints: number[] = [];
+  if (scene) {
+    const elem: Vec3 = [0, 0, 0];
+    const visit = (node: GltfNode, underWheel: boolean) => {
+      const isWheel = underWheel || isWheelNodeName(node.getName());
+      if (!isWheel) {
+        const mesh = node.getMesh();
+        if (mesh) {
+          const wm = node.getWorldMatrix();
+          for (const prim of mesh.listPrimitives()) {
+            const pos = prim.getAttribute("POSITION");
+            if (!pos) continue;
+            for (let i = 0; i < pos.getCount(); i++) {
+              pos.getElement(i, elem);
+              chassisPoints.push(
+                transformGltfCoordinate(wm, elem[0], elem[1], elem[2], 0),
+                transformGltfCoordinate(wm, elem[0], elem[1], elem[2], 1),
+                transformGltfCoordinate(wm, elem[0], elem[1], elem[2], 2),
+              );
+            }
+          }
+        }
+      }
+      for (const child of node.listChildren()) visit(child, isWheel);
+    };
+    for (const rootChild of scene.listChildren()) visit(rootChild, false);
+  }
+
+  const entries: WheelAxleConnectivityEntry[] = [];
+  const floatingSlots: ("FL" | "FR" | "RL" | "RR")[] = [];
+
+  for (const w of wheels) {
+    const side: "left" | "right" = w.slot === "FL" || w.slot === "RL" ? "left" : "right";
+    const axle: "front" | "rear" = w.slot === "FL" || w.slot === "FR" ? "front" : "rear";
+    const sign = side === "left" ? -1 : 1;
+    const hubCenterX = w.center[0];
+    const innerFaceX = hubCenterX - sign * (w.width * 0.5);
+    const bandY = Math.max(0.06, w.radius * 0.65);
+    const bandZ = Math.max(0.06, w.radius * 0.55);
+
+    let nearestChassisX: number | null = null;
+    for (let i = 0; i < chassisPoints.length; i += 3) {
+      const x = chassisPoints[i]!;
+      const y = chassisPoints[i + 1]!;
+      const z = chassisPoints[i + 2]!;
+      if (Math.abs(y - w.center[1]) > bandY || Math.abs(z - w.center[2]) > bandZ) continue;
+      if (side === "left") {
+        if (nearestChassisX === null || x < nearestChassisX) nearestChassisX = x;
+      } else {
+        if (nearestChassisX === null || x > nearestChassisX) nearestChassisX = x;
+      }
+    }
+
+    const rawGap =
+      nearestChassisX === null
+        ? Math.abs(innerFaceX)
+        : side === "left"
+          ? Math.max(0, nearestChassisX - innerFaceX)
+          : Math.max(0, innerFaceX - nearestChassisX);
+    const gapThreshold = Math.max(0.02, w.width * 0.12);
+    const floating = rawGap > gapThreshold;
+    if (floating) floatingSlots.push(w.slot);
+
+    entries.push({
+      slot: w.slot,
+      side,
+      axle,
+      hubCenterX: round4(hubCenterX),
+      innerFaceX: round4(innerFaceX),
+      nearestChassisX: nearestChassisX === null ? null : round4(nearestChassisX),
+      gapMeters: round4(rawGap),
+      floating,
+    });
+  }
+
+  return {
+    hasFloatingWheels: floatingSlots.length > 0,
+    floatingSlots,
+    wheels: entries,
+  };
+}
+
+/**
+ * Generates stationary mechanical bridge geometry (through-axles extending cleanly into each
+ * wheel hub center, stationary brake hub drums + caliper housings, and optional suspension
+ * struts) on the chassis so separated wheels never appear disconnected or floating.
+ */
+export function attachStationaryAxleBridgesToDocument(
+  doc: Document,
+  options: AttachStationaryAxleBridgesOptions,
+): AttachStationaryAxleBridgesResult {
+  const nodeName = options.nodeName ?? "Chassis_Axle_Bridges";
+  const materialName = options.materialName ?? "Chassis_Axle_Bridge_Gunmetal";
+  const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0];
+  if (!scene || options.wheels.length === 0) {
+    return { attached: false, nodeName, materialName, addedTriangles: 0, bridgedSlots: [] };
+  }
+
+  const connectivity = inspectVehicleWheelAxleConnectivity(doc, options.wheels);
+  const bySlot = new Map<WheelAxleSpec["slot"], WheelAxleSpec>(options.wheels.map((w) => [w.slot, w]));
+  const floatingSet = new Set(connectivity.floatingSlots);
+  const includeStruts = options.includeSuspensionStruts ?? true;
+
+  const axlePairs: ReadonlyArray<{
+    axle: "front" | "rear";
+    left: "FL" | "RL";
+    right: "FR" | "RR";
+  }> = [
+    { axle: "front", left: "FL", right: "FR" },
+    { axle: "rear", left: "RL", right: "RR" },
+  ];
+
+  const builder = new StationaryAxleMeshBuilder();
+  const bridgedSlots: ("FL" | "FR" | "RL" | "RR")[] = [];
+
+  for (const pair of axlePairs) {
+    const wl = bySlot.get(pair.left);
+    const wr = bySlot.get(pair.right);
+    if (!wl || !wr) continue;
+    const needBridge =
+      options.forceAllAxles === true || floatingSet.has(pair.left) || floatingSet.has(pair.right);
+    if (!needBridge) continue;
+
+    const avgY = 0.5 * (wl.center[1] + wr.center[1]);
+    const avgZ = 0.5 * (wl.center[2] + wr.center[2]);
+    const avgR = 0.5 * (wl.radius + wr.radius);
+    const axleRadius = Math.max(0.02, Math.min(avgR * 0.16, 0.06));
+    const strutRadius = Math.max(0.014, axleRadius * 0.55);
+
+    // Solid through-axle penetrating cleanly into both left and right wheel hub centers.
+    builder.addCylinder([wl.center[0], avgY, avgZ], [wr.center[0], avgY, avgZ], axleRadius, 10);
+
+    for (const [slot, w, sign] of [
+      [pair.left, wl, -1] as const,
+      [pair.right, wr, 1] as const,
+    ]) {
+      bridgedSlots.push(slot);
+      const innerX = w.center[0] - sign * (w.width * 0.5);
+      const drumOuterX = innerX + sign * Math.min(w.width * 0.28, 0.06);
+      const drumInnerX = innerX - sign * Math.min(w.width * 0.12, 0.025);
+      const drumRadius = Math.max(0.06, Math.min(w.radius * 0.48, w.radius - 0.04));
+
+      // Stationary brake rotor / hub drum seated inside the inner wheel pocket.
+      builder.addCylinder(
+        [Math.min(drumInnerX, drumOuterX), w.center[1], w.center[2]],
+        [Math.max(drumInnerX, drumOuterX), w.center[1], w.center[2]],
+        drumRadius,
+        10,
+      );
+
+      // Stationary caliper + hub upright block clamping the brake drum.
+      const calMinX = Math.min(drumInnerX, drumOuterX);
+      const calMaxX = Math.max(drumInnerX, drumOuterX);
+      const calZ = pair.axle === "rear" ? w.center[2] + drumRadius * 0.45 : w.center[2] + drumRadius * 0.35;
+      builder.addBox(
+        calMinX,
+        w.center[1] + drumRadius * 0.05,
+        calZ,
+        calMaxX,
+        w.center[1] + drumRadius * 0.85,
+        calZ + Math.max(0.04, drumRadius * 0.55),
+      );
+
+      if (includeStruts) {
+        const coreX = sign * Math.min(Math.abs(innerX) * 0.48, Math.abs(innerX) - 0.05);
+        const zShift = pair.axle === "rear" ? -w.radius * 0.85 : w.radius * 0.75;
+        // Upper wishbone + diagonal trailing arm linking chassis core to stationary hub upright.
+        builder.addCylinder(
+          [coreX, w.center[1] + w.radius * 0.45, w.center[2] + zShift * 0.35],
+          [drumInnerX, w.center[1] + drumRadius * 0.55, w.center[2]],
+          strutRadius,
+          8,
+        );
+        builder.addCylinder(
+          [coreX, Math.max(0.05, w.center[1] - w.radius * 0.32), w.center[2] + zShift],
+          [drumInnerX, Math.max(0.05, w.center[1] - drumRadius * 0.48), w.center[2]],
+          strutRadius,
+          8,
+        );
+      }
+    }
+  }
+
+  if (builder.triangleCount === 0) {
+    return { attached: false, nodeName, materialName, addedTriangles: 0, bridgedSlots: [] };
+  }
+
+  const buffer = doc.getRoot().listBuffers()[0] ?? doc.createBuffer();
+  const mat = doc
+    .createMaterial(materialName)
+    .setBaseColorFactor([0.17, 0.19, 0.22, 1.0])
+    .setMetallicFactor(0.78)
+    .setRoughnessFactor(0.42);
+  const posAcc = doc.createAccessor(`${nodeName}_POS`).setType("VEC3").setArray(new Float32Array(builder.positions)).setBuffer(buffer);
+  const normAcc = doc.createAccessor(`${nodeName}_NORM`).setType("VEC3").setArray(new Float32Array(builder.normals)).setBuffer(buffer);
+  const idxArr = builder.positions.length / 3 <= 65_535 ? new Uint16Array(builder.indices) : new Uint32Array(builder.indices);
+  const idxAcc = doc.createAccessor(`${nodeName}_IDX`).setType("SCALAR").setArray(idxArr).setBuffer(buffer);
+
+  const prim = doc
+    .createPrimitive()
+    .setMode(4)
+    .setMaterial(mat)
+    .setAttribute("POSITION", posAcc)
+    .setAttribute("NORMAL", normAcc)
+    .setIndices(idxAcc);
+  const mesh = doc.createMesh(nodeName).addPrimitive(prim);
+  const node = doc.createNode(nodeName).setMesh(mesh);
+  scene.addChild(node);
+
+  return {
+    attached: true,
+    nodeName,
+    materialName,
+    addedTriangles: builder.triangleCount,
+    bridgedSlots,
   };
 }
