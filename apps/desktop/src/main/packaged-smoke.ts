@@ -1013,53 +1013,12 @@ async function measureInstantEntryInWindow(
 
 async function openItem95PersistentWindow(params: PackagedSmokeVerificationParams): Promise<{
   win: BrowserWindow;
-  sess: Session;
   dispose: () => Promise<void>;
 }> {
-  const sess = session.fromPartition("persist:pressmake-workbench-item95");
-  params.lockWorkbenchSession(sess, () => null);
-  params.registerWorkbenchProtocol(sess, params.rendererDir);
-  // Exercise Chromium's installed Workbench compositor at the original
-  // offscreen test viewport and cadence. A virtual native display can delay
-  // acknowledging an already-rendered frame by seconds.
-  const win = new BrowserWindow({
-    show: false,
-    width: 1360,
-    height: 860,
-    useContentSize: true,
-    enableLargerThanScreen: true,
-    paintWhenInitiallyHidden: true,
-    title: "Press Make",
-    backgroundColor: "#121212",
-    webPreferences: {
-      session: sess,
-      preload: params.preloadPath,
-      offscreen: { useSharedTexture: false, deviceScaleFactor: 1 },
-      webgl: !params.forceCanvas2d,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      backgroundThrottling: false,
-    },
-  });
-  win.setContentSize(1360, 860);
-  win.webContents.setFrameRate(60);
-  win.webContents.setAudioMuted(true);
-  // The child's default window stays open without loading the Workbench.
-  // The offscreen window is the only Workbench renderer in this process.
-  params.ipc.dispose();
-  const ipc = params.registerDesktopIpc({
-    mainWindow: win,
-    worker: params.worker,
-    secretStore: params.secretStore,
-    aiRuntime: params.aiRuntime,
-    managedProjectsRoot: params.managedProjectsRoot,
-    isPackaged: params.isPackaged,
-    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
-  });
+  const win = params.win;
+  const sess = win.webContents.session;
   const dispose = async () => {
-    ipc.dispose();
+    params.ipc.dispose();
     if (!win.isDestroyed()) win.destroy();
     sess.flushStorageData();
     await new Promise((r) => setTimeout(r, 150));
@@ -1073,7 +1032,6 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   }
   return {
     win,
-    sess,
     dispose,
   };
 }
@@ -1114,7 +1072,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     throw new Error(`Unexpected keyless runAgentTurn before connected sample (attempt=${turn.request.attemptId})`);
   };
 
-  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  let persistHandle: Awaited<ReturnType<typeof openItem95PersistentWindow>> | null = null;
   try {
     persistHandle = await openItem95PersistentWindow(params);
     const win = persistHandle.win;
@@ -1553,7 +1511,7 @@ async function runItem95Phase2Smoke(params: PackagedSmokeVerificationParams): Pr
     bootAgentTurnCalls += 1;
     throw new Error("Phase 2 restart must NEVER auto-call runAgentTurn");
   };
-  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  let persistHandle: Awaited<ReturnType<typeof openItem95PersistentWindow>> | null = null;
   try {
     if (!expectPath) throw new Error("Missing PRESSMAKE_SMOKE_ITEM95_EXPECT");
     const phase1 = JSON.parse(await readFile(expectPath, "utf8")) as Item95Phase1Report;
