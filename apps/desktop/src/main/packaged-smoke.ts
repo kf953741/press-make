@@ -1672,18 +1672,39 @@ export async function runPackagedSmokeVerification(
           ? { id, w: r.width, h: r.height, inBounds: r.left >= safeLeft && r.right <= safeRight && r.top >= 0 }
           : null;
       });
-      // Open Settings -> Diagnostics to exercise the migrated theme toggle button with real native clicks.
-      document.getElementById("btn-rail-ai-settings")?.click();
-      await new Promise((r) => setTimeout(r, 120));
+      const settingsModal = document.getElementById("ai-settings-modal");
       const diagTab = document.querySelector('#ai-modal-tabs [data-settings-tab="diagnostics"]');
-      if (diagTab instanceof HTMLElement) diagTab.click();
-      await new Promise((r) => setTimeout(r, 80));
+      const diagnostics = document.getElementById("ai-panel-diagnostics");
       const button = document.getElementById("btn-theme-toggle");
-      button?.scrollIntoView?.({ block: "center", inline: "center" });
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const rect = button?.getBoundingClientRect();
-      const center = rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
-      const hit = Boolean(center && document.elementFromPoint(center.x, center.y)?.closest("#btn-theme-toggle"));
+      const settingsDeadline = performance.now() + 3000;
+      const waitFor = async (read) => {
+        let value = read();
+        while (!value && performance.now() < settingsDeadline) {
+          await new Promise((r) => setTimeout(r, 25));
+          value = read();
+        }
+        return value;
+      };
+      const settingsIsOpen = () => settingsModal?.classList.contains("open") === true &&
+        settingsModal.getAttribute("aria-hidden") === "false";
+
+      // Opening Settings awaits configuration and then selects its default tab.
+      document.getElementById("btn-rail-ai-settings")?.click();
+      const settingsOpened = await waitFor(settingsIsOpen);
+      if (settingsOpened && diagTab instanceof HTMLElement) diagTab.click();
+      const diagnosticsVisible = settingsOpened &&
+        await waitFor(() => diagnostics?.classList.contains("active") === true);
+      let center = null;
+      if (diagnosticsVisible && button) {
+        button.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        center = await waitFor(() => {
+          const rect = button.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return null;
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+        });
+      }
       if (button) {
         button.dataset.trustedClicks = "0";
         button.addEventListener("click", (event) => {
@@ -1706,7 +1727,9 @@ export async function runPackagedSmokeVerification(
         safeLeft,
         safeRight,
         buttons,
-        center: hit ? center : null,
+        settingsOpened,
+        diagnosticsVisible,
+        center,
       };
     })()`)) as {
       ok: boolean;
@@ -1716,6 +1739,8 @@ export async function runPackagedSmokeVerification(
       safeLeft: number;
       safeRight: number;
       buttons: Array<{ id: string; w: number; h: number; inBounds: boolean } | null>;
+      settingsOpened: boolean;
+      diagnosticsVisible: boolean;
       center: { x: number; y: number } | null;
     };
     const clickTheme = async (theme: "light" | "dark", trustedClicks: number) => {
