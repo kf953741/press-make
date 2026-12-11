@@ -11,6 +11,11 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      mac_installed_smoke_only:
+        description: "Run only the macOS arm64 installed DMG smoke with navigation diagnostics"
+        required: false
+        default: false
+        type: boolean
       run_all_platforms:
         description: "Run full 3-platform matrix (macOS arm64 + Windows x64 + Windows arm64)"
         required: false
@@ -34,6 +39,7 @@ concurrency:
 jobs:
   plan:
     name: Plan CI Matrix
+    if: inputs.mac_installed_smoke_only != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -181,12 +187,13 @@ jobs:
   package-and-smoke:
     name: Desktop Package & Smoke (${{ matrix.label }})
     needs: plan
+    if: ${{ !cancelled() && (inputs.mac_installed_smoke_only == true || needs.plan.result == 'success') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        include: ${{ fromJSON(inputs.mac_installed_smoke_only == true && '[{"label":"macOS arm64","os":"macos-latest","platform":"macos"}]' || needs.plan.outputs.platforms) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -217,6 +224,8 @@ jobs:
       - name: Verify installed macOS .dmg app (zero Playwright and packaged smoke)
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          PRESSMAKE_SMOKE_NAV_TRACE: ${{ inputs.mac_installed_smoke_only && '1' || '0' }}
         run: |
           set -euo pipefail
           dmg=$(ls apps/desktop/release/*.dmg | head -n 1)

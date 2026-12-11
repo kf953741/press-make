@@ -98,6 +98,7 @@ interface ElectronPlaytestPageHandle {
   sess: Session;
   cdp: Electron.Debugger;
   tag: string;
+  traceNavigation?: NavigationTrace;
   getPaintSeq(): number;
   getLatestPaintImage(): Electron.NativeImage | null;
   resetPaintCache(): void;
@@ -106,6 +107,17 @@ interface ElectronPlaytestPageHandle {
 }
 
 const TRACE_PLAYTEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+const TRACE_NAVIGATION = TRACE_PLAYTEST && process.env.PRESSMAKE_SMOKE_NAV_TRACE === "1";
+type NavigationTrace = (event: string, details?: Record<string, string | number | boolean>) => void;
+
+function navigationUrlKind(url: string): string {
+  // The smoke logs are public, so retain URL classes and match results only.
+  if (url === "about:blank") return "about:blank";
+  if (url.startsWith("about:")) return "other-about";
+  if (/^https?:/.test(url)) return "http";
+  return url === "" ? "empty" : "other";
+}
+
 function tracePt(startMs: number, tag: string, msg: string): void {
   if (!TRACE_PLAYTEST) return;
   console.log(`[playtest +${Date.now() - startMs}ms] [${tag}] ${msg}`);
@@ -1044,6 +1056,32 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         spellcheck: false,
       },
     });
+    let traceNavigation: NavigationTrace | undefined;
+    if (TRACE_NAVIGATION) {
+      const contents = win.webContents;
+      const id = contents.id;
+      let sequence = 0;
+      const trace: NavigationTrace = (event, details) => {
+        tracePt(params.startMs, params.tag, `[nav-evidence] ${JSON.stringify({ id, sequence: ++sequence, event, ...details })}`);
+      };
+      traceNavigation = trace;
+      const traceFrame = (event: string, url: string, mainFrame: boolean) => {
+        trace(event, { mainFrame, urlKind: navigationUrlKind(url), matchesBlank: url === "about:blank" });
+      };
+      contents.on("did-start-navigation", (event) => traceFrame("did-start-navigation", event.url, event.isMainFrame));
+      contents.on("did-frame-navigate", (_ev, url, _code, _status, mainFrame) => traceFrame("did-frame-navigate", url, mainFrame));
+      contents.on("did-navigate", (_ev, url) => traceFrame("did-navigate", url, true));
+      contents.on("did-frame-finish-load", (_ev, mainFrame) => trace("did-frame-finish-load", { mainFrame }));
+      contents.on("did-finish-load", () => traceFrame("did-finish-load", contents.getURL(), true));
+      contents.on("did-fail-load", (_ev, code, _reason, url, mainFrame) => {
+        trace("did-fail-load", { mainFrame, code, urlKind: navigationUrlKind(url), matchesBlank: url === "about:blank" });
+      });
+      contents.on("did-fail-provisional-load", (_ev, code, _reason, url, mainFrame) => {
+        trace("did-fail-provisional-load", { mainFrame, code, urlKind: navigationUrlKind(url), matchesBlank: url === "about:blank" });
+      });
+      contents.on("did-stop-loading", () => trace("did-stop-loading"));
+      trace("native-listeners-installed");
+    }
     win.webContents.setFrameRate(60);
     win.webContents.setAudioMuted(true);
 
@@ -1065,6 +1103,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       }
     });
     win.webContents.on("render-process-gone", (_ev, details) => {
+      traceNavigation?.("render-process-gone", { reason: details.reason, exitCode: details.exitCode });
       tracePt(params.startMs, params.tag, `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
       if (details.reason !== "clean-exit" && !params.signal?.aborted) {
         pushPageError(`Renderer exited during playtest (${details.reason}, ${details.exitCode})`);
@@ -1092,6 +1131,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       sess,
       cdp,
       tag: params.tag,
+      ...(traceNavigation ? { traceNavigation } : {}),
       getPaintSeq: () => paintSeq,
       getLatestPaintImage: () => latestPaintImage,
       resetPaintCache: () => {
@@ -1168,9 +1208,12 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await navigateWithTimeout(handle, "about:blank", 8_000, params.signal, "commit");
 
       tracePt(params.startMs, params.tag, "openIsolatedPage: cdp attach & enable");
+      traceNavigation?.("cdp-attach-start");
       cdp.attach("1.3");
+      if (traceNavigation) traceNavigation("cdp-attached", { attached: cdp.isAttached() });
       await cdpSendWithTimeout(handle, "Page.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Runtime.enable", undefined, 8_000, params.signal);
+      traceNavigation?.("cdp-page-and-runtime-enabled");
       await cdpSendWithTimeout(handle, "Log.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(
         handle,
@@ -2980,17 +3023,49 @@ async function navigateWithTimeout(
       if (err) reject(err);
       else resolve();
     };
-    const timer = setTimeout(() => finish(new Error(`Navigation timeout after ${timeoutMs}ms`)), timeoutMs);
+    const trace = handle.traceNavigation;
+    const timer = setTimeout(() => {
+      if (trace) {
+        try {
+          const currentUrl = contents.getURL();
+          const mainFrame = contents.mainFrame;
+          const frameUrl = mainFrame.url;
+          trace("navigation-deadline", {
+            ready,
+            timeoutMs,
+            matchesTarget: currentUrl === url,
+            urlKind: navigationUrlKind(currentUrl),
+            frameMatchesTarget: frameUrl === url,
+            frameUrlKind: navigationUrlKind(frameUrl),
+            frameProcessId: mainFrame.processId,
+            frameRoutingId: mainFrame.routingId,
+            loadingMainFrame: contents.isLoadingMainFrame(),
+            cdpAttached: handle.cdp.isAttached(),
+          });
+        } catch {
+          trace("navigation-deadline", { ready, timeoutMs, snapshotUnavailable: true, destroyed: contents.isDestroyed() });
+        }
+      }
+      finish(new Error(`Navigation timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
     const onAbort = () => finish(makeAbortError());
     const onCommit = (_event: Electron.Event, committedUrl: string) => {
+      trace?.("commit-listener", { matchesTarget: committedUrl === url, urlKind: navigationUrlKind(committedUrl) });
       if (committedUrl === url) finish();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     if (ready === "commit") contents.on("did-navigate", onCommit);
+    trace?.("call-load-url", { ready, urlKind: navigationUrlKind(url), commitListener: ready === "commit" });
     handle.win
       .loadURL(url)
-      .then(() => finish())
-      .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
+      .then(() => {
+        trace?.("load-url-resolved", { ready, alreadySettled: settled });
+        finish();
+      })
+      .catch((err) => {
+        trace?.("load-url-rejected", { ready, alreadySettled: settled });
+        finish(err instanceof Error ? err : new Error(String(err)));
+      });
   });
 }
 
