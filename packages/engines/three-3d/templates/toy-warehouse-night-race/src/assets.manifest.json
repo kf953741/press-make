@@ -2,6 +2,30 @@
   "schemaVersion": 1,
   "slots": [
     {
+      "slotId": "voxa-kart",
+      "kind": "model3d",
+      "label": "赛博卡丁车",
+      "adoptedHash": "adf5c2560413bd032ff085256f007b6906555334144d55ba2d8ba2d94c5da7b6",
+      "adoptedPath": "assets/models/voxa_kart.glb",
+      "provenance": {
+        "source": "generated",
+        "license": "pressmake-original",
+        "provider": "Voxa3D"
+      }
+    },
+    {
+      "slotId": "voxa-driver",
+      "kind": "model3d",
+      "label": "赛博赛车手",
+      "adoptedHash": "dc86884e836103e8c592a38a5fc06926f20ab92b99f6c122fb733873ec46b376",
+      "adoptedPath": "assets/models/voxa_driver.glb",
+      "provenance": {
+        "source": "generated",
+        "license": "pressmake-original",
+        "provider": "Voxa3D"
+      }
+    },
+    {
       "slotId": "driver-ace",
       "kind": "model3d",
       "label": "王牌车手",
