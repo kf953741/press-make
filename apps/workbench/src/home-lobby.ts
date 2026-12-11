@@ -175,8 +175,14 @@ function computeProceduralTone(proj: Pick<ManagedProjectSummary, "projectId" | "
   return String((hash >>> 0) % 6);
 }
 
-function isValidHomeCoverDataUrl(url: string | null | undefined): url is string {
-  return typeof url === "string" && /^data:image\/(?:webp|png|jpeg);base64,/i.test(url.trim());
+const BUNDLED_HOME_COVER_URL = /^\.\/media\/[a-z0-9][a-z0-9._-]*\.(?:png|jpe?g|webp)$/i;
+const RASTER_HOME_COVER_DATA_URL = /^data:image\/(?:webp|png|jpeg);base64,[a-z0-9+/=\s]+$/i;
+const MAX_HOME_COVER_URL_LENGTH = 256 * 1024 + 32;
+
+export function isValidHomeCoverDataUrl(url: string | null | undefined): url is string {
+  if (typeof url !== "string" || url.length > MAX_HOME_COVER_URL_LENGTH) return false;
+  const trimmed = url.trim();
+  return RASTER_HOME_COVER_DATA_URL.test(trimmed) || BUNDLED_HOME_COVER_URL.test(trimmed);
 }
 
 export interface HomeRecentsControllerOptions {
@@ -259,8 +265,9 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
 
   function syncCardCover(handle: RecentCardHandle, coverUrl: string | null): void {
     if (typeof document === "undefined") return;
-    if (coverUrl && isValidHomeCoverDataUrl(coverUrl)) {
-      if (handle.img && handle.imgSrc === coverUrl) return;
+    const safeUrl = isValidHomeCoverDataUrl(coverUrl) ? coverUrl.trim() : null;
+    if (safeUrl) {
+      if (handle.img && handle.imgSrc === safeUrl) return;
       if (handle.img) {
         handle.img.remove();
         handle.img = null;
@@ -285,9 +292,9 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
           handle.procedural.classList.add("hidden");
         }
       });
-      img.src = coverUrl;
+      img.src = safeUrl;
       handle.img = img;
-      handle.imgSrc = coverUrl;
+      handle.imgSrc = safeUrl;
       if (handle.art.firstChild && typeof handle.art.insertBefore === "function") {
         handle.art.insertBefore(img, handle.art.firstChild);
       } else {
@@ -393,9 +400,14 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
       const key = makeRecentKey(proj);
       activeKeys.add(key);
       const nextOrdinary = proj.coverDataUrl ?? null;
-      if (nextOrdinary !== null && lastOrdinaryCoverByKey.get(key) !== nextOrdinary &&
-          homeCoverCache.get(key)?.coverDataUrl !== nextOrdinary) {
-        // Cover capture can change the image without touching revision or timestamp.
+      const cached = homeCoverCache.get(key);
+      if (
+        nextOrdinary !== null &&
+        ((lastOrdinaryCoverByKey.get(key) !== nextOrdinary && cached?.coverDataUrl !== nextOrdinary) ||
+          cached?.coverDataUrl === null)
+      ) {
+        // Cover capture or newly available template/evidence artwork can replace an empty/older cover
+        // without touching revision or timestamp.
         homeCoverCache.delete(key);
         invalidated = true;
       }
@@ -489,7 +501,7 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
         if (!live || (live.previewRev ?? null) !== (row.previewRev ?? null) || live.updatedAt !== row.updatedAt) {
           continue;
         }
-        const coverUrl = isValidHomeCoverDataUrl(row.coverDataUrl) ? row.coverDataUrl : null;
+        const coverUrl = isValidHomeCoverDataUrl(row.coverDataUrl) ? row.coverDataUrl.trim() : null;
         homeCoverCache.set(key, {
           previewRev: live.previewRev ?? null,
           updatedAt: live.updatedAt,
@@ -568,6 +580,12 @@ export function createHomeRecentsController(options: HomeRecentsControllerOption
       cancelScheduledIdle();
       disconnectObserver();
       return;
+    }
+    // Never stay pinned on a previously empty cover when returning to Home; keep loaded covers intact.
+    for (const [key, entry] of homeCoverCache) {
+      if (entry.coverDataUrl === null) {
+        homeCoverCache.delete(key);
+      }
     }
     render();
     scheduleBackfill();

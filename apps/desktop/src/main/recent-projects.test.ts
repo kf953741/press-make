@@ -10,9 +10,13 @@ import { CANONICAL_TEMPLATE_CATALOG, PlaytestEvidenceSchema } from "@pressmake/p
 import {
   KNOWN_TEMPLATE_COVER_FILES,
   RecentProjectsStore,
+  findAsarArchiveRoot,
+  isPathInsideAsarArchive,
   listAllProjects,
+  resolveDefaultTemplateMediaDirs,
   resolveProjectCoverDataUrl,
 } from "./recent-projects.js";
+import { KNOWN_TEMPLATE_COVER_FILES as WORKBENCH_TEMPLATE_COVER_FILES } from "../../../workbench/src/rail-templates-craft/template-covers.js";
 import { RecentProjectsCache } from "./recent-projects-cache.js";
 import { writeProjectCoverFile } from "./project-cover-files.js";
 
@@ -73,10 +77,12 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it("maps every canonical built-in template to a known cover filename", () => {
+  it("maps every canonical built-in template and stays synced with workbench template covers (including harbor-post-pilot)", () => {
     for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
       expect(KNOWN_TEMPLATE_COVER_FILES[tpl.skeletonId]).toMatch(/^tpl-[a-z0-9-]+\.(png|webp)$/);
     }
+    expect(KNOWN_TEMPLATE_COVER_FILES["harbor-post-pilot"]).toBe("tpl-harbor-post-pilot.webp");
+    expect(KNOWN_TEMPLATE_COVER_FILES).toEqual(WORKBENCH_TEMPLATE_COVER_FILES);
   });
 
   it("prioritizes .pressmake/cover.png over template covers and project assets without overwriting", async () => {
@@ -246,12 +252,20 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     expect(await readdir(metaDir)).toEqual(["cover.png"]);
   });
 
-  it("decodes every bundled cover candidate, including WebP covers", async () => {
+  it("decodes every bundled cover candidate (including WebP covers and harbor-post-pilot) in both default and Home modes", async () => {
     const projectDir = path.join(root, "templates");
     await mkdir(projectDir);
-    for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
-      const url = await resolveProjectCoverDataUrl(projectDir, { skeletonId: tpl.skeletonId, persistThumbnail: false });
-      expect(url, tpl.skeletonId).toMatch(/^data:image\/(png|webp);base64,/);
+    for (const skeletonId of Object.keys(KNOWN_TEMPLATE_COVER_FILES)) {
+      const url = await resolveProjectCoverDataUrl(projectDir, { skeletonId, persistThumbnail: false });
+      expect(url, `${skeletonId} default`).toMatch(/^data:image\/(png|webp);base64,/);
+      const homeUrl = await resolveProjectCoverDataUrl(projectDir, {
+        skeletonId,
+        coverPurpose: "home",
+        projectId: `proj-${skeletonId}`,
+        previewRev: null,
+        persistThumbnail: false,
+      });
+      expect(homeUrl, `${skeletonId} home`).toBe(url);
     }
   });
 
@@ -533,16 +547,18 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     expect(readLedger).toHaveBeenCalledTimes(1);
   });
 
-  it("resolves Home covers from verified current-revision desktop evidence without faking template/generic assets or writing project files", async () => {
+  it("resolves Home covers by priority: explicit > custom assets > verified current-revision evidence > known template cover, while keeping blank projects clean and never writing files", async () => {
     const projectDir = path.join(root, "proj-home-evidence");
     const metaDir = path.join(projectDir, ".pressmake");
     const evDir = path.join(metaDir, "cas", "evidence", "att-1");
     await mkdir(evDir, { recursive: true });
     await mkdir(path.join(projectDir, "assets"), { recursive: true });
 
-    // Put a generic asset and a template cover — Home mode MUST ignore both!
+    // Generic sprite asset and built-in template cover present alongside verified evidence.
     await writeFile(path.join(projectDir, "assets", "hero-boat.png"), makeSolidPng(120, 90, 200, 100, 50));
-    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), makeSolidPng(320, 180, 10, 40, 200));
+    const templatePng = makeSolidPng(320, 180, 10, 40, 200);
+    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templatePng);
+    const expectedTemplateUrl = `data:image/png;base64,${templatePng.toString("base64")}`;
 
     const v1Action = makeSolidPng(64, 36, 30, 180, 220);
     const v1Playing = makeSolidPng(64, 36, 40, 140, 190);
@@ -587,6 +603,7 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     });
 
     const localCache = new RecentProjectsCache();
+    // 1. Verified current-revision desktop evidence takes priority over template artwork and generic assets.
     const url = await resolveProjectCoverDataUrl(projectDir, {
       skeletonId: "sunlit-cove",
       templateMediaDirs: [mediaDir],
@@ -601,10 +618,11 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     const metaFiles = await readdir(metaDir);
     expect(metaFiles).not.toContain("cover.png");
 
-    // Rollback check: asking for rev 2 when DB preview_rev is 1 must return null (no borrowing higher revision!).
+    // 2. Rollback check: asking for rev 2 when DB preview_rev is 1 must NEVER borrow rev 2 evidence or generic assets.
+    // For a blank/unmapped project it returns null; for a known template it cleanly falls back to template art (not v2Action!).
     expect(
       await resolveProjectCoverDataUrl(projectDir, {
-        skeletonId: "sunlit-cove",
+        skeletonId: "blank",
         templateMediaDirs: [mediaDir],
         coverPurpose: "home",
         projectId: "proj-ev-1",
@@ -612,8 +630,20 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
         cache: localCache,
       }),
     ).toBeNull();
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        skeletonId: "sunlit-cove",
+        templateMediaDirs: [mediaDir],
+        coverPurpose: "home",
+        projectId: "proj-ev-1",
+        previewRev: 2,
+        persistThumbnail: true,
+        cache: localCache,
+      }),
+    ).toBe(expectedTemplateUrl);
 
-    // v0 draft with no explicit/named cover must return null in Home mode (never borrow template or generic assets!).
+    // 3. v0 draft (previewRev: null) created from a built-in template falls back to its 16:9 template cover
+    //    without writing .pressmake/cover.png, while blank drafts stay null (never borrowing generic assets).
     expect(
       await resolveProjectCoverDataUrl(projectDir, {
         skeletonId: "sunlit-cove",
@@ -621,9 +651,153 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
         coverPurpose: "home",
         projectId: "proj-ev-1",
         previewRev: null,
+        persistThumbnail: true,
+        cache: localCache,
+      }),
+    ).toBe(expectedTemplateUrl);
+    expect(
+      await resolveProjectCoverDataUrl(projectDir, {
+        skeletonId: "blank",
+        templateMediaDirs: [mediaDir],
+        coverPurpose: "home",
+        projectId: "proj-ev-1",
+        previewRev: null,
         cache: localCache,
       }),
     ).toBeNull();
+    expect(await readdir(metaDir)).not.toContain("cover.png");
+  });
+
+  it("returns bundled 16:9 template covers for template Drafts in Home recent list while keeping blank projects on gradient placeholder", async () => {
+    const managedRoot = path.join(root, "managed-home");
+    await mkdir(managedRoot, { recursive: true });
+    const fixtureSpecs = [
+      { slug: "toy-warehouse", projectId: "p-toy", name: "Toy Warehouse Night Race", engineId: "three-3d", skeletonId: "toy-warehouse-night-race", updatedAt: "2026-12-11T10:04:00.000Z" },
+      { slug: "unbound-nightline", projectId: "p-unbound", name: "Unbound Nightline", engineId: "three-3d", skeletonId: "unbound-nightline", updatedAt: "2026-12-11T10:03:00.000Z" },
+      { slug: "gate-rush", projectId: "p-gate", name: "Gate Rush", engineId: "phaser-2d", skeletonId: "gate-rush", updatedAt: "2026-12-11T10:02:00.000Z", lowResBackdrop: true },
+      { slug: "harbor-post", projectId: "p-harbor", name: "Harbor Post", engineId: "three-3d", skeletonId: "harbor-post-pilot", updatedAt: "2026-12-11T10:01:00.000Z" },
+    ];
+
+    for (const spec of fixtureSpecs) {
+      const dir = path.join(managedRoot, spec.slug);
+      await mkdir(path.join(dir, ".pressmake"), { recursive: true });
+      await writeFile(
+        path.join(dir, ".pressmake", "project.json"),
+        JSON.stringify({
+          projectId: spec.projectId,
+          name: spec.name,
+          engineId: spec.engineId,
+          skeletonId: spec.skeletonId,
+          updatedAt: spec.updatedAt,
+        }),
+      );
+      if (spec.lowResBackdrop) {
+        await mkdir(path.join(dir, "assets"), { recursive: true });
+        await writeFile(path.join(dir, "assets", "title-backdrop.png"), makeSolidPng(90, 160, 20, 30, 40));
+      }
+    }
+
+    const listed = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore: new RecentProjectsStore(path.join(root, "recent-home.json")),
+      coverPurpose: "home",
+      coverLimit: 4,
+      includeDiskBytes: false,
+      cache: new RecentProjectsCache(),
+    });
+    expect(listed.projects).toHaveLength(4);
+    for (const proj of listed.projects) {
+      expect(proj.coverDataUrl, proj.skeletonId).toMatch(/^data:image\/webp;base64,/);
+      expect(proj.diskBytes).toBeUndefined();
+      // Home listing must never write .pressmake/cover.* into user projects.
+      expect(await readdir(path.join(proj.workspaceDir, ".pressmake"))).toEqual(["project.json"]);
+    }
+
+    // Adding a newer blank project with generic sprite art must still return null in Home mode.
+    const blankDir = path.join(managedRoot, "original-blank");
+    await mkdir(path.join(blankDir, ".pressmake"), { recursive: true });
+    await mkdir(path.join(blankDir, "assets"), { recursive: true });
+    await writeFile(
+      path.join(blankDir, ".pressmake", "project.json"),
+      JSON.stringify({
+        projectId: "p-blank",
+        name: "Original Blank",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        updatedAt: "2026-12-11T10:05:00.000Z",
+      }),
+    );
+    await writeFile(path.join(blankDir, "assets", "hero-boat.png"), makeSolidPng(128, 128, 90, 120, 200));
+
+    const withBlank = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore: new RecentProjectsStore(path.join(root, "recent-home.json")),
+      coverPurpose: "home",
+      coverLimit: 4,
+      includeDiskBytes: false,
+      cache: new RecentProjectsCache(),
+    });
+    expect(withBlank.projects[0]?.projectId).toBe("p-blank");
+    expect(withBlank.projects[0]?.coverDataUrl).toBeNull();
+    expect(withBlank.projects[1]?.coverDataUrl).toMatch(/^data:image\/webp;base64,/);
+    expect(withBlank.projects[2]?.coverDataUrl).toMatch(/^data:image\/webp;base64,/);
+    expect(withBlank.projects[3]?.coverDataUrl).toMatch(/^data:image\/webp;base64,/);
+  });
+
+  it("detects packaged app.asar archive paths across nested main layouts and resolves bundled renderer media dirs", () => {
+    // 1. Standard packaged macOS/Linux bundle (`app.asar/dist/main.mjs`)
+    expect(findAsarArchiveRoot("/Applications/Press Make.app/Contents/Resources/app.asar/dist", path.posix))
+      .toBe("/Applications/Press Make.app/Contents/Resources/app.asar");
+    expect(isPathInsideAsarArchive("/Applications/Press Make.app/Contents/Resources/app.asar/renderer/media/tpl-gate-rush.webp", path.posix))
+      .toBe(true);
+
+    // 2. Nested packaged main directory (`app.asar/dist/main/recent-projects.js`)
+    expect(findAsarArchiveRoot("/Applications/Press Make.app/Contents/Resources/app.asar/dist/main", path.posix))
+      .toBe("/Applications/Press Make.app/Contents/Resources/app.asar");
+    const nestedDirs = resolveDefaultTemplateMediaDirs({
+      moduleDir: "/Applications/Press Make.app/Contents/Resources/app.asar/dist/main",
+      resourcesPath: "/Applications/Press Make.app/Contents/Resources",
+      pathApi: path.posix,
+    });
+    expect(nestedDirs[0]).toBe("/Applications/Press Make.app/Contents/Resources/app.asar/renderer/media");
+    expect(nestedDirs).toContain("/Applications/Press Make.app/Contents/Resources/renderer/media");
+
+    // 3. Single-level packaged main directory (`app.asar/dist`)
+    const bundledDirs = resolveDefaultTemplateMediaDirs({
+      moduleDir: "/Applications/Press Make.app/Contents/Resources/app.asar/dist",
+      resourcesPath: "/Applications/Press Make.app/Contents/Resources",
+      pathApi: path.posix,
+    });
+    expect(bundledDirs[0]).toBe("/Applications/Press Make.app/Contents/Resources/app.asar/renderer/media");
+    expect(new Set(bundledDirs).size).toBe(bundledDirs.length);
+
+    // 4. ResourcesPath fallback even when moduleDir is outside app.asar
+    const fromResources = resolveDefaultTemplateMediaDirs({
+      moduleDir: "/Applications/Press Make.app/Contents/Resources/pressmake-runtime/worker",
+      resourcesPath: "/Applications/Press Make.app/Contents/Resources",
+      pathApi: path.posix,
+    });
+    expect(fromResources).toContain("/Applications/Press Make.app/Contents/Resources/app.asar/renderer/media");
+
+    // 5. Never confuse `app.asar.unpacked` or the archive file itself with an interior virtual ASAR path.
+    expect(findAsarArchiveRoot("/Applications/Press Make.app/Contents/Resources/app.asar.unpacked/renderer/media", path.posix))
+      .toBeNull();
+    expect(isPathInsideAsarArchive("/Applications/Press Make.app/Contents/Resources/app.asar.unpacked/renderer/media/tpl-gate-rush.webp", path.posix))
+      .toBe(false);
+    expect(isPathInsideAsarArchive("/Applications/Press Make.app/Contents/Resources/app.asar", path.posix))
+      .toBe(false);
+
+    // 6. Windows packaged paths (`resources\app.asar\dist`)
+    expect(findAsarArchiveRoot("C:\\Program Files\\Press Make\\resources\\app.asar\\dist\\main", path.win32))
+      .toBe("C:\\Program Files\\Press Make\\resources\\app.asar");
+    expect(isPathInsideAsarArchive("C:\\Program Files\\Press Make\\resources\\app.asar\\renderer\\media\\tpl-harbor-post-pilot.webp", path.win32))
+      .toBe(true);
+    const winDirs = resolveDefaultTemplateMediaDirs({
+      moduleDir: "C:\\Program Files\\Press Make\\resources\\app.asar\\dist\\main",
+      resourcesPath: "C:\\Program Files\\Press Make\\resources",
+      pathApi: path.win32,
+    });
+    expect(winDirs[0]).toBe("C:\\Program Files\\Press Make\\resources\\app.asar\\renderer\\media");
   });
 
   it("supports passed desktop assertion fallback with legacy relocated path and rejects tampered, corrupt, or escaping evidence", async () => {

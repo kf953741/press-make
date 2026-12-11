@@ -35,6 +35,7 @@ import {
 } from "./recent-projects-cache.js";
 
 export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
+  "harbor-post-pilot": "tpl-harbor-post-pilot.webp",
   "sunlit-cove": "tpl-sunlit-cove.png",
   "neon-survivor": "tpl-neon-survivor.png",
   "pixel-dash": "tpl-pixel-dash.webp",
@@ -105,21 +106,68 @@ async function runWithConcurrency<T, R>(
 }
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const BUNDLED_MEDIA_DIR = path.resolve(THIS_DIR, "../renderer/media");
-const IN_APP_ASAR = Boolean(process.versions.electron) && path.basename(path.dirname(THIS_DIR)) === "app.asar";
+
+type AsarPathApi = Pick<typeof path, "resolve" | "parse" | "join" | "sep">;
+
+export function findAsarArchiveRoot(targetPath: string, pathApi: AsarPathApi = path): string | null {
+  const resolved = pathApi.resolve(targetPath);
+  const { root } = pathApi.parse(resolved);
+  const tail = resolved.slice(root.length);
+  const segments = tail.split(pathApi.sep).filter(Boolean);
+  for (let i = 0; i < segments.length; i += 1) {
+    if (/\.asar$/i.test(segments[i]!)) {
+      return pathApi.join(root, ...segments.slice(0, i + 1));
+    }
+  }
+  return null;
+}
+
+export function isPathInsideAsarArchive(targetPath: string, pathApi: AsarPathApi = path): boolean {
+  const resolved = pathApi.resolve(targetPath);
+  const archiveRoot = findAsarArchiveRoot(resolved, pathApi);
+  return archiveRoot !== null && resolved !== archiveRoot;
+}
+
+export function resolveDefaultTemplateMediaDirs(opts?: {
+  moduleDir?: string;
+  resourcesPath?: string;
+  pathApi?: AsarPathApi;
+}): string[] {
+  const pathApi = opts?.pathApi ?? path;
+  const moduleDir = pathApi.resolve(opts?.moduleDir ?? THIS_DIR);
+  const resourcesPath =
+    opts?.resourcesPath !== undefined
+      ? opts.resourcesPath
+      : (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | null | undefined) => {
+    if (!candidate) return;
+    const resolved = pathApi.resolve(candidate);
+    const key = pathApi.sep === "\\" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(resolved);
+  };
+
+  const asarRoot = findAsarArchiveRoot(moduleDir, pathApi);
+  if (asarRoot) {
+    add(pathApi.join(asarRoot, "renderer", "media"));
+  }
+  if (typeof resourcesPath === "string" && resourcesPath.trim().length > 0) {
+    add(pathApi.join(resourcesPath, "renderer", "media"));
+    add(pathApi.join(resourcesPath, "app.asar", "renderer", "media"));
+  }
+  add(pathApi.resolve(moduleDir, "../renderer/media"));
+  add(pathApi.resolve(moduleDir, "../../renderer/media"));
+  add(pathApi.resolve(moduleDir, "../../../workbench/dist/media"));
+  add(pathApi.resolve(moduleDir, "../../../workbench/src/media"));
+  add(pathApi.resolve(moduleDir, "../../../workbench/src/rail-templates-craft/covers"));
+  return dirs;
+}
 
 function getDefaultTemplateMediaDirs(): string[] {
-  const dirs = [
-    BUNDLED_MEDIA_DIR,
-    path.resolve(THIS_DIR, "../../../workbench/dist/media"),
-    path.resolve(THIS_DIR, "../../../workbench/src/media"),
-    path.resolve(THIS_DIR, "../../../workbench/src/rail-templates-craft/covers"),
-  ];
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  if (typeof resourcesPath === "string" && resourcesPath.trim().length > 0) {
-    dirs.unshift(path.join(resourcesPath, "renderer", "media"));
-  }
-  return dirs;
+  return resolveDefaultTemplateMediaDirs();
 }
 
 function encodeCoverThumbnail(decoded: DecodedRgbaImage): Buffer | null {
@@ -296,14 +344,19 @@ async function statSafeCoverFile(
   bundledInAsar = false,
 ): Promise<CoverFileStat | null> {
   try {
-    await assertNoSymlinkPath(file, { leaf: "file" });
     if (bundledInAsar) {
-      // Electron's virtual ASAR stats do not have native BigInt file metadata.
+      // Electron's virtual ASAR entries do not have native BigInt file metadata or stable synthetic inodes.
+      // Validate the outer archive path has no symlinks without assuming the archive node itself is a directory
+      // or file across Electron versions, then stat the virtual entry inside the archive.
+      const archiveRoot = findAsarArchiveRoot(file);
+      if (!archiveRoot) return null;
+      await assertNoSymlinkPath(archiveRoot);
       const st = await lstat(file);
-      return st.isFile() && st.size > 0 && st.size <= maxBytes
+      return !st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= maxBytes
         ? { canonicalPath: path.resolve(file), mtimeKey: String(st.mtimeMs), size: st.size }
         : null;
     }
+    await assertNoSymlinkPath(file, { leaf: "file" });
     const st = await lstat(file, { bigint: true });
     if (!st.isFile() || st.size <= 0n || st.size > BigInt(maxBytes)) return null;
     const canonicalPath = await realpath(file);
@@ -361,6 +414,7 @@ async function readSafeImageCandidate(
     if (bundledInAsar) {
       // Electron's virtual ASAR entries have no matching real file-handle identity.
       buf = await readFile(file);
+      if (buf.byteLength === 0 || buf.byteLength > MAX_IMAGE_BYTES) return null;
     } else {
       buf = await readRegularFileBounded(file, MAX_IMAGE_BYTES);
       const current = await statSafeCoverFile(file, MAX_IMAGE_BYTES);
@@ -445,15 +499,17 @@ async function findTemplateCoverCandidate(
   skeletonId: string | undefined,
   templateMediaDirs: readonly string[],
   readOpts: Omit<ReadSafeImageOptions, "bundledInAsar">,
+  isElectronRuntime = Boolean(process.versions.electron),
 ): Promise<CoverCandidate | null> {
   const key = typeof skeletonId === "string" ? skeletonId.trim() : "";
   if (!Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, key)) return null;
   const filename = KNOWN_TEMPLATE_COVER_FILES[key];
   if (!filename) return null;
   for (const dir of templateMediaDirs) {
-    const candidate = await readSafeImageCandidate(path.join(dir, filename), {
+    const filePath = path.join(dir, filename);
+    const candidate = await readSafeImageCandidate(filePath, {
       ...readOpts,
-      bundledInAsar: IN_APP_ASAR && dir === BUNDLED_MEDIA_DIR,
+      bundledInAsar: isElectronRuntime && isPathInsideAsarArchive(filePath),
     });
     if (candidate) return candidate;
   }
@@ -890,13 +946,14 @@ export async function resolveProjectCoverDataUrl(
     }
   }
 
-  // Home recent cards NEVER fake a project screenshot with template art or generic asset parts.
-  // Instead they read a verified desktop playtest evidence frame for the active `previewRev`, or return null.
+  // 3. In Home mode, prefer verified desktop playtest evidence for the active `previewRev`
+  //    before falling back to built-in template artwork. Never write project files in Home mode.
   if (isHomePurpose) {
-    return resolveHomeEvidenceCoverDataUrl(canonicalProjectDir, options, readOpts);
+    const evidenceCover = await resolveHomeEvidenceCoverDataUrl(canonicalProjectDir, options, readOpts);
+    if (evidenceCover) return evidenceCover;
   }
 
-  // 3. Built-in known template 16:9 artwork matched by `skeletonId` (never applied to blank projects).
+  // 4. Built-in known template 16:9 artwork matched by `skeletonId` (never applied to blank projects).
   const mediaDirs = options.templateMediaDirs ?? getDefaultTemplateMediaDirs();
   const templateCover = await findTemplateCoverCandidate(options.skeletonId, mediaDirs, readOpts);
   if (templateCover) {
@@ -904,7 +961,13 @@ export async function resolveProjectCoverDataUrl(
     return templateCover.dataUrl;
   }
 
-  // 4. Fallback to any remaining project hero/asset cover image inside `assets/`.
+  // Home recent cards never borrow arbitrary sprite/generic asset parts; pure blank or unmapped
+  // projects without explicit/evidence covers return null to render calm procedural art.
+  if (isHomePurpose) {
+    return null;
+  }
+
+  // 5. Fallback to any remaining project hero/asset cover image inside `assets/` (non-Home modes).
   const assetFallback = assetsListing ? await findGenericAssetCover(assetsDir, assetsListing, readOpts) : null;
   if (assetFallback) {
     if (persist) await persistCoverThumbnail(canonicalProjectDir, assetFallback);
