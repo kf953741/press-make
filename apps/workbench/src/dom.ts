@@ -82,7 +82,6 @@ export function bindWorkbenchDom() {
     composerAttachmentsRow: el<HTMLDivElement>("composer-attachments-row"),
     wsAttachmentsSlot: el<HTMLDivElement>("ws-attachments-slot"),
     wsComposerToolsSlot: el<HTMLDivElement>("ws-composer-tools-slot"),
-    composerFastBriefBar: el<HTMLDivElement>("composer-fast-brief-bar"),
     composerInput: el<HTMLTextAreaElement>("composer-input"),
     inpComposerFile: el<HTMLInputElement>("inp-composer-file"),
     btnComposerAttach: el<HTMLButtonElement>("btn-composer-attach"),

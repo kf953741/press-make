@@ -57,10 +57,12 @@ describe("Workbench i18n (zh-CN default / en-US)", () => {
     i18n.setLocale("en-US");
     expect(storage.getItem(I18N_STORAGE_KEY)).toBe("en-US");
     expect(i18n.t("stage.tabGame")).toBe("Play");
-    expect(i18n.t("artRecipe.pillTriggerAuto")).toBe("Style: Auto");
-    expect(i18n.t("artRecipe.pillTriggerSelected", { name: i18n.t("artRecipe.family.sunlit-craft-ceramic.name") })).toBe(
-      "Style: Warm Clay",
-    );
+    expect(i18n.t("artRecipe.switcherTitle")).toBe("Style");
+    expect(i18n.t("artRecipe.family.sunlit-craft-ceramic.name")).toBe("Warm Clay");
+    expect(i18n.t("artRecipe.family.sunlit-craft-ceramic.desc")).toBe("Sunlit matte craft");
+    expect(i18n.t("artRecipe.family.kinetic-arcade-coastal.desc")).toBe("Crisp vibrant cel");
+    expect(i18n.t("artRecipe.family.tactile-clockwork-diorama.desc")).toBe("Brass toy diorama");
+    expect(i18n.t("artRecipe.family.atmospheric-twilight-noir.desc")).toBe("Moody neon dusk");
     expect(i18n.t("artRecipe.switcherOriginal")).toBe("Original");
     expect(i18n.t("newProj.subtitle")).toBe("Start with a blank canvas or remix a playable template in the studio");
     expect(i18n.t("newProj.modeBlank")).toBe("Blank Project");

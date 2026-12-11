@@ -783,17 +783,16 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     }
   });
 
-  it("keeps Welcome & Composer inputs 0-jump and 0-flicker while typing with a calm plain-language style pill and zero internal jargon", async () => {
+  it("keeps Welcome & Composer inputs 0-jump and 0-flicker without any style dropdown DOM, sending pure user text", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: false });
 
-    const welcomePill = p.locator("#home-composer-tools-slot #composer-fast-brief-bar");
-    await welcomePill.waitFor({ state: "visible" });
-    const welcomeTrigger = welcomePill.locator('[data-art-pill-trigger="true"]');
-    expect(await welcomeTrigger.textContent()).toContain("画风：自动");
+    // Plan A: Home input bar has zero style dropdown trigger or popover menu DOM
+    expect(await p.locator("#composer-fast-brief-bar").count()).toBe(0);
+    expect(await p.locator("[data-art-pill-trigger]").count()).toBe(0);
+    expect(await p.locator(".pm-art-pill-menu").count()).toBe(0);
 
     const welcomeInput = p.locator("#inp-welcome-hero-idea");
     const beforeWelcomeRect = await welcomeInput.boundingBox();
-    const beforeTriggerHandle = await welcomeTrigger.elementHandle();
 
     // Type, simulate IME composition, and delete characters — assert 0px jump & 0 DOM flicker
     await welcomeInput.click();
@@ -809,11 +808,6 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const afterWelcomeRect = await welcomeInput.boundingBox();
     expect(afterWelcomeRect?.y).toBe(beforeWelcomeRect?.y);
     expect(afterWelcomeRect?.height).toBe(beforeWelcomeRect?.height);
-    const sameWelcomeTrigger = await p.evaluate(
-      (prev) => document.querySelector('#home-composer-tools-slot #composer-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
-      beforeTriggerHandle,
-    );
-    expect(sameWelcomeTrigger).toBe(true);
 
     // Zero internal engineering jargon anywhere on the page
     const welcomeBodyText = await p.locator("#welcome-overlay").textContent();
@@ -822,61 +816,23 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(welcomeBodyText).not.toContain("首版范围 vs 后续扩展");
     expect(welcomeBodyText).not.toContain("创作前规划");
 
-    // Open style pill menu -> verify 4 plain-language styles + 自动匹配 -> close with Esc & outside click
-    await welcomeTrigger.click();
-    const welcomeMenu = welcomePill.locator(".pm-art-pill-menu");
-    await welcomeMenu.waitFor({ state: "visible" });
-    const menuText = await welcomeMenu.textContent();
-    expect(menuText).toContain("自动匹配");
-    expect(menuText).toContain("温暖粘土");
-    expect(menuText).toContain("暖阳手作、柔和陶土质感");
-    expect(menuText).toContain("明快卡通");
-    expect(menuText).toContain("高饱和亮色、清爽明快质感");
-    expect(menuText).toContain("精致微缩");
-    expect(menuText).toContain("精巧玩具盒、微缩模型质感");
-    expect(menuText).toContain("暮光氛围");
-    expect(menuText).toContain("日落霓虹与深色光影氛围");
-    expect(await welcomeMenu.locator(".pm-swatch-dot").count()).toBe(12);
-
-    await p.keyboard.press("Escape");
-    await welcomeMenu.waitFor({ state: "hidden" });
-    expect(await welcomeTrigger.evaluate((el) => el === document.activeElement)).toBe(true);
-    await welcomeTrigger.click();
-    await welcomeInput.click();
-    await welcomeMenu.waitFor({ state: "hidden" });
-
-    // Reopen and pick 暮光氛围 -> pill updates cleanly without disturbing user input text
-    await welcomeTrigger.focus();
-    await p.keyboard.press("ArrowDown");
-    await p.keyboard.press("End");
-    expect(await welcomeMenu.locator('[data-brief-recipe="atmospheric-twilight-noir"]')
-      .evaluate((el) => el === document.activeElement)).toBe(true);
-    await p.keyboard.press("Enter");
-    await welcomeMenu.waitFor({ state: "hidden" });
-    expect(await welcomeTrigger.textContent()).toContain("画风：暮光氛围");
-    expect(await welcomeInput.inputValue()).toBe("做一款海边卡丁车漂移");
-
-    // Submit form -> style preference cleanly attached to outgoing prompt & migrated to Workspace composer pill
+    // Submit form -> pure user prompt reaches project creation without any manual style suffix
     await p.locator("#btn-welcome-hero-create").click();
     await expect.poll(() =>
       p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects.length),
     ).toBe(1);
     const created = await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects[0]);
-    expect(created?.initialPrompt).toContain("做一款海边卡丁车漂移");
-    expect(created?.initialPrompt).toContain("画风：暮光氛围");
+    expect(created?.initialPrompt).toBe("做一款海边卡丁车漂移");
 
-    // Also verify shared Composer calm pill inside #ws-composer-tools-slot: 0px jump while typing + Esc + clean binding
+    // Workspace composer also has zero style dropdown DOM and 0px jump while typing + IME
+    expect(await p.locator("#ws-composer-tools-slot #composer-fast-brief-bar").count()).toBe(0);
+    expect(await p.locator("[data-art-pill-trigger]").count()).toBe(0);
     const composerInput = p.locator("#composer-input");
     expect(await composerInput.inputValue()).toBe("做一款海边卡丁车漂移");
     await composerInput.fill("");
-    const composerPill = p.locator("#ws-composer-tools-slot #composer-fast-brief-bar");
-    const composerTrigger = composerPill.locator('[data-art-pill-trigger="true"]');
-    await composerTrigger.waitFor({ state: "visible" });
-    expect(await composerTrigger.textContent()).toContain("画风：暮光氛围");
 
     const beforeComposerBox = await p.locator("#composer-box").boundingBox();
     const beforeComposerInputBox = await composerInput.boundingBox();
-    const beforeComposerTrigger = await composerTrigger.elementHandle();
 
     await composerInput.click();
     await p.keyboard.type("给赛道加上雨夜霓虹路灯", { delay: 15 });
@@ -894,11 +850,6 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(afterComposerBox?.height).toBe(beforeComposerBox?.height);
     expect(afterComposerInputBox?.y).toBe(beforeComposerInputBox?.y);
     expect(afterComposerInputBox?.height).toBe(beforeComposerInputBox?.height);
-    const sameComposerTrigger = await p.evaluate(
-      (prev) => document.querySelector('#composer-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
-      beforeComposerTrigger,
-    );
-    expect(sameComposerTrigger).toBe(true);
 
     const composerPaneText = await p.locator(".chat-pane").textContent();
     expect(composerPaneText).not.toContain("全新自研规则");
@@ -906,47 +857,28 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(composerPaneText).not.toContain("首版范围 vs 后续扩展");
     expect(composerPaneText).not.toContain("创作前规划");
 
-    await composerTrigger.click();
-    const composerMenu = composerPill.locator(".pm-art-pill-menu");
-    await composerMenu.waitFor({ state: "visible" });
-    await composerMenu.locator('[data-brief-recipe="kinetic-arcade-coastal"]').click();
-    await composerMenu.waitFor({ state: "hidden" });
-    expect(await composerTrigger.textContent()).toContain("画风：明快卡通");
-    expect(await composerInput.inputValue()).toBe("给赛道加上雨夜霓虹路灯");
-
-    // Click back to 自动匹配 clears selection cleanly
-    await composerTrigger.click();
-    await composerMenu.locator('[data-brief-recipe="auto"]').click();
-    expect(await composerTrigger.textContent()).toContain("画风：自动");
-
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
 
-  it("opens a named template with the chosen style kept in the Composer pill", async () => {
+  it("opens a named template and submits pure user follow-up prompts without manual style suffix", async () => {
     const { page: p } = await openStudioUxWorkbench({ hasProject: false, aiReady: true });
-    const welcome = p.locator("#home-composer-tools-slot #composer-fast-brief-bar");
     await p.locator("#inp-welcome-hero-idea").fill("reedlight-post");
-    await welcome.locator("[data-art-pill-trigger]").click();
-    await welcome.locator('[data-brief-recipe="tactile-clockwork-diorama"]').click();
     await p.locator("#inp-welcome-hero-idea").press("Enter");
     await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects[0]?.skeletonId))
       .toBe("reedlight-post");
     const composer = p.locator("#composer-input");
     await expect.poll(() => composer.inputValue()).toBe("reedlight-post");
-    const trigger = p.locator("#ws-composer-tools-slot #composer-fast-brief-bar [data-art-pill-trigger]");
-    expect(await trigger.textContent()).toContain("精致微缩");
     await composer.fill("让邮船经过木桥时响起一声铃铛");
     const height = (await composer.boundingBox())?.height;
     await composer.press("Enter");
     await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.submittedTurns[0]?.prompt))
-      .toBe("让邮船经过木桥时响起一声铃铛；画风：精致微缩。");
+      .toBe("让邮船经过木桥时响起一声铃铛");
     await expect.poll(() => composer.inputValue()).toBe("");
-    expect(await trigger.textContent()).toContain("画风：自动");
     expect((await composer.boundingBox())?.height).toBe(height);
   });
 
-  it("keeps stage presets and the Composer menu reachable at 960px and 560px in both themes", async () => {
+  it("keeps stage thumbnail presets reachable and legible at 960px and 560px in both themes", async () => {
     const { page: p } = await openStudioUxWorkbench({ hasProject: true });
 
     for (const vp of [{ width: 960, height: 720 }, { width: 560, height: 760 }]) {
@@ -968,38 +900,30 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       });
       expect(layout.dockScrollWidth).toBeLessThanOrEqual(layout.dockWidth + 1);
       expect(layout.gridWidth).toBeLessThanOrEqual(layout.dockWidth);
-      expect(layout.dockHeight).toBeLessThanOrEqual(48);
+      expect(layout.dockHeight).toBeLessThanOrEqual(64);
       expect(layout.stageHeight).toBeGreaterThan(0);
       expect(layout.composerFootOverflow).toBeLessThanOrEqual(2);
       const lastPreset = dock.locator(".pm-art-card").last();
       await lastPreset.scrollIntoViewIfNeeded();
       expect(await lastPreset.isVisible()).toBe(true);
 
-      const pill = p.locator("#composer-fast-brief-bar");
-      const trigger = pill.locator("[data-art-pill-trigger]");
-      const menu = pill.getByRole("menu");
       for (const theme of ["dark", "light"] as const) {
-        await p.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
-        await trigger.click();
-        const menuRect = await menu.boundingBox();
-        expect(menuRect?.x).toBeGreaterThanOrEqual(0);
-        expect(menuRect!.x + menuRect!.width).toBeLessThanOrEqual(vp.width);
-        expect(menuRect?.y).toBeGreaterThanOrEqual(0);
-        const option = menu.locator('[data-brief-recipe="sunlit-craft-ceramic"]');
-        const contrast = await option.evaluate((node) => {
+        await p.evaluate((value) => {
+          document.documentElement.dataset.theme = value;
+          document.getElementById("appWindow")?.setAttribute("data-theme", value);
+        }, theme);
+        const cardContrast = await dock.locator('[data-art-recipe-id="kinetic-arcade-coastal"]').evaluate((node) => {
           const rgb = (value: string) => value.match(/\d+/g)!.slice(0, 3).map(Number);
           const lumen = (values: number[]) => values.reduce((total, value, i) => {
             const channel = value / 255;
             return total + (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
               * [0.2126, 0.7152, 0.0722][i]!;
           }, 0);
-          const text = lumen(rgb(getComputedStyle(node.querySelector(".pm-art-pill-option-meta span")!).color));
-          const bg = lumen(rgb(getComputedStyle(node.closest('[role="menu"]')!).backgroundColor));
+          const text = lumen(rgb(getComputedStyle(node.querySelector(".pm-art-card-name")!).color));
+          const bg = lumen(rgb(getComputedStyle(document.getElementById("stage-art-recipe-bar")!).backgroundColor));
           return (Math.max(text, bg) + 0.05) / (Math.min(text, bg) + 0.05);
         });
-        expect(contrast).toBeGreaterThanOrEqual(4.5);
-        await option.click();
-        expect(await trigger.textContent()).toContain("温暖粘土");
+        expect(cardContrast).toBeGreaterThanOrEqual(4.5);
       }
     }
   });
@@ -1007,19 +931,74 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
   it("mounts ArtRecipe switcher, Feel A/B replay, 4-layer honest qualification, grouped exports, and share feedback reflow cleanly in Creator Mode", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true });
 
-    // 1. ArtRecipe 4-family switcher visible right below stage in Creator Mode + Undo support
+    // 1. ArtRecipe 4-family visual thumbnail switcher visible right below stage in Creator Mode + Undo support
     const artBar = p.locator("#stage-art-recipe-bar");
     await artBar.waitFor({ state: "visible" });
     const artBarText = await artBar.textContent();
     expect(artBarText).toContain("画风");
     expect(artBarText).toContain("温暖粘土");
+    expect(artBarText).toContain("暖阳手作陶土");
     expect(artBarText).toContain("明快卡通");
+    expect(artBarText).toContain("清爽亮色街机");
     expect(artBarText).toContain("精致微缩");
+    expect(artBarText).toContain("黄铜玩具盒");
     expect(artBarText).toContain("暮光氛围");
+    expect(artBarText).toContain("霓虹暮色光影");
     expect(artBarText).not.toContain("ArtRecipe");
     expect(artBarText).not.toContain("温润陶艺手作");
     expect(await artBar.locator(".pm-art-card").count()).toBe(4);
-    expect(await artBar.locator(".pm-art-swatch").count()).toBe(12);
+    expect(await artBar.locator(".pm-art-swatch").count()).toBe(0);
+
+    // All 4 real 16:9 WebP thumbnails decode cleanly (naturalWidth > 0) and zero text labels truncate with ellipsis
+    const thumbAudit = await artBar.evaluate(async (bar) => {
+      const imgs = Array.from(bar.querySelectorAll<HTMLImageElement>("img.pm-art-thumb"));
+      await Promise.all(
+        imgs.map((img) =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => {
+                img.addEventListener("load", () => resolve(), { once: true });
+                img.addEventListener("error", () => resolve(), { once: true });
+                setTimeout(resolve, 2500);
+              }),
+        ),
+      );
+      const labels = Array.from(bar.querySelectorAll<HTMLElement>(".pm-art-card-name, .pm-art-card-sub"));
+      return {
+        imgCount: imgs.length,
+        loadedCount: imgs.filter((img) => img.complete && img.naturalWidth > 0).length,
+        srcs: imgs.map((img) => img.getAttribute("src") ?? ""),
+        truncatedLabels: labels
+          .filter((el) => el.scrollWidth > el.clientWidth + 1 || getComputedStyle(el).textOverflow === "ellipsis")
+          .map((el) => el.textContent),
+      };
+    });
+    expect(thumbAudit.imgCount).toBe(4);
+    expect(thumbAudit.loadedCount).toBe(4);
+    expect(thumbAudit.srcs.every((src) => src.startsWith("./media/art-style-") && src.endsWith(".webp"))).toBe(true);
+    expect(thumbAudit.truncatedLabels).toEqual([]);
+
+    // Also verify en-US labels and subtitles render completely with zero truncation
+    await p.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setLocale("en-US"));
+    const enAudit = await artBar.evaluate((bar) => {
+      const labels = Array.from(bar.querySelectorAll<HTMLElement>(".pm-art-card-name, .pm-art-card-sub"));
+      return {
+        text: bar.textContent ?? "",
+        truncated: labels
+          .filter((el) => el.scrollWidth > el.clientWidth + 1 || getComputedStyle(el).textOverflow === "ellipsis")
+          .map((el) => el.textContent),
+      };
+    });
+    expect(enAudit.text).toContain("Warm Clay");
+    expect(enAudit.text).toContain("Sunlit matte craft");
+    expect(enAudit.text).toContain("Bright Arcade");
+    expect(enAudit.text).toContain("Crisp vibrant cel");
+    expect(enAudit.text).toContain("Miniature Craft");
+    expect(enAudit.text).toContain("Brass toy diorama");
+    expect(enAudit.text).toContain("Twilight Noir");
+    expect(enAudit.text).toContain("Moody neon dusk");
+    expect(enAudit.truncated).toEqual([]);
+    await p.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setLocale("zh-CN"));
 
     await artBar.locator('[data-art-recipe-id="sunlit-craft-ceramic"]').click();
     await expect.poll(() =>
@@ -2088,23 +2067,11 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       .toContain("tpl-reedlight-post.webp");
 
     const noHorizontalOverflow = (node: Element) => node.scrollWidth <= node.clientWidth + 1;
-    await p.setViewportSize({ width: 960, height: 620 });
-    expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
     for (const width of [960, 560]) {
       await p.setViewportSize({ width, height: 620 });
-      await p.locator("[data-art-pill-trigger]").click();
-      const menu = p.locator("#composer-fast-brief-bar .pm-art-pill-menu");
-      const bounds = await menu.boundingBox();
-      expect(bounds).not.toBeNull();
-      expect(bounds!.x).toBeGreaterThanOrEqual(12);
-      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width - 12);
-      expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(608);
-      const lastOptionIsClickable = await menu.locator("[data-brief-recipe]").last().evaluate((option) => {
-        const rect = option.getBoundingClientRect();
-        return option.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-      });
-      expect(lastOptionIsClickable).toBe(true);
-      await p.keyboard.press("Escape");
+      expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
+      expect(await p.locator("#home-composer-tools-slot [data-art-pill-trigger]").count()).toBe(0);
+      expect(await p.locator("#composer-fast-brief-bar").count()).toBe(0);
     }
     await p.setViewportSize({ width: 960, height: 620 });
 

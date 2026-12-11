@@ -31,6 +31,12 @@ const staticFiles = [
   "styles/home-lobby.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js", "vfx-webgl.js"];
+const artStyleThumbFiles = [
+  "media/art-style-sunlit-craft-ceramic.webp",
+  "media/art-style-kinetic-arcade-coastal.webp",
+  "media/art-style-tactile-clockwork-diorama.webp",
+  "media/art-style-atmospheric-twilight-noir.webp",
+];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
 const INCLUDE_INLINE_RE = /<!--\s*@include\s+([^>\s]+?)\s*-->/g;
@@ -332,7 +338,7 @@ export async function assertBuiltWorkbenchAssets(outDir) {
   const coverFiles = (await listCraftCovers()).map((name) => path.join("media", name));
   // Match actual entry names as the ASAR renderer's URLs retain their case on every platform.
   const filesByDir = new Map();
-  for (const file of [...staticFiles, ...bundleOutputs, ...coverFiles]) {
+  for (const file of [...staticFiles, ...bundleOutputs, ...coverFiles, ...artStyleThumbFiles]) {
     const missing = () => new Error(`Missing or empty Workbench asset ${file} in ${outDir}; run pnpm build first`);
     let current = outDir;
     for (const segment of path.normalize(file).split(path.sep)) {

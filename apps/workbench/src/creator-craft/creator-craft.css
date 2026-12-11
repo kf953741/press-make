@@ -861,66 +861,6 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
   background: var(--pm-craft-tonal-btn-hover);
 }
 
-.composer .pm-art-pill-btn {
-  border-color: transparent;
-  background: transparent;
-  padding: 0 8px;
-  color: var(--pm-text-2);
-}
-
-.composer .pm-art-pill-btn:hover,
-.composer .pm-art-pill-btn.open {
-  border-color: transparent;
-  background: var(--pm-craft-tonal-btn-hover);
-  color: var(--pm-text);
-}
-
-.composer .pm-art-pill-btn.is-selected {
-  border-color: transparent;
-  background: var(--pm-craft-tonal-btn-active);
-  color: var(--pm-text);
-}
-
-/* Harmonize Art Style Popover Menu with OhMyGame Frosted Dark/Light Glass */
-.pm-art-pill-menu {
-  border-radius: 13px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(24, 26, 32, 0.94);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  box-shadow:
-    0 18px 46px rgba(0, 0, 0, 0.52),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  padding: 5px;
-}
-
-.pm-art-pill-option.is-active {
-  background: rgba(255, 255, 255, 0.095);
-}
-
-.pm-art-pill-check {
-  color: rgba(255, 255, 255, 0.90);
-}
-
-[data-theme="light"] .pm-art-pill-menu,
-:root[data-theme="light"] .pm-art-pill-menu {
-  border-color: rgba(15, 20, 28, 0.10);
-  background: rgba(252, 252, 251, 0.96);
-  box-shadow:
-    0 16px 40px rgba(15, 20, 28, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.80);
-}
-
-[data-theme="light"] .pm-art-pill-option.is-active,
-:root[data-theme="light"] .pm-art-pill-option.is-active {
-  background: rgba(15, 20, 28, 0.065);
-}
-
-[data-theme="light"] .pm-art-pill-check,
-:root[data-theme="light"] .pm-art-pill-check {
-  color: #161618;
-}
-
 .composer .composer-mode-seg {
   border: 0;
   background: var(--pm-craft-tonal-btn);
@@ -1117,11 +1057,8 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
   color: #dc2626;
 }
 
-/* Frosted Stage Art Style Bar — Zero Heavy Capsule Borders & Zero Neon Blue */
+/* Frosted Stage Art Style Bar — Tactile Thumbnail Cards on Craft Glass */
 .pm-art-recipe-dock {
-  height: 36px;
-  min-height: 36px;
-  padding: 0 14px;
   border-top: 1px solid rgba(255, 255, 255, 0.045);
   background: var(--pm-craft-stage-glass);
   backdrop-filter: blur(18px) saturate(160%);
@@ -1131,42 +1068,6 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
 [data-theme="light"] .pm-art-recipe-dock,
 :root[data-theme="light"] .pm-art-recipe-dock {
   border-top-color: rgba(15, 20, 28, 0.055);
-}
-
-.pm-art-switcher-title {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--pm-text-3);
-}
-
-.pm-art-switcher-grid {
-  gap: 3px;
-}
-
-.pm-art-card {
-  height: 24px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--pm-text-2);
-  transition:
-    background 140ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.pm-art-card:hover:not(:disabled) {
-  border-color: transparent;
-  background: var(--pm-craft-tonal-btn-hover);
-  color: var(--pm-text);
-}
-
-.pm-art-card.is-active {
-  border-color: transparent;
-  background: var(--pm-craft-tonal-btn-active);
-  color: var(--pm-text);
-  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
 }
 
 .pm-art-switcher-actions .pm-ux-mini-btn {
@@ -1422,13 +1323,6 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
 
   .composer .pm-model-pill-effort {
     font-size: 10.5px;
-  }
-
-  .composer .pm-art-pill-btn {
-    height: 26px;
-    padding: 0 6px;
-    gap: 3px;
-    font-size: 11px;
   }
 
   .composer .send-circle {

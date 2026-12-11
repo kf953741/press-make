@@ -23,11 +23,14 @@ import type {
   PressMakeDesktopBridge,
   StudioProjectSnapshot,
 } from "../types.js";
-import { createArtRecipeSwitcher } from "./art-recipe-switcher.js";
+import {
+  ART_RECIPE_THUMBNAILS,
+  createArtRecipeSwitcher,
+} from "./art-recipe-switcher.js";
 import {
   applyArtRecipePreferenceToPrompt,
   buildLocalFallbackFastPlan,
-  createFastBriefBar,
+  getArtRecipeUiCopy,
 } from "./fast-brief-bar.js";
 import { createFeelABPanel } from "./feel-ab-panel.js";
 import {
@@ -352,89 +355,41 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     vi.unstubAllGlobals();
   });
 
-  it("1. Calm Art Style pill selector mounts once with plain-language options, zero typing flicker, and clean prompt binding", () => {
-    const container = new FakeElement("div");
-    const input = new FakeElement("textarea");
-    const planSpy = vi.fn();
-    const onSelect = vi.fn();
-    const pill = createFastBriefBar({
-      container: container as unknown as HTMLElement,
-      inputEl: input as unknown as HTMLTextAreaElement,
-      desktop: { planFastFirstPlayable: planSpy },
-      placement: "composer",
-      onSelectRecipeFamily: onSelect,
+  it("1. Protocol art-recipe helpers keep deterministic auto-matching and bilingual prompt suffix formatting without any Home dropdown DOM", () => {
+    expect(getArtRecipeUiCopy("sunlit-craft-ceramic", "zh-CN")).toEqual({
+      shortName: "温暖粘土",
+      description: "暖阳手作陶土",
+    });
+    expect(getArtRecipeUiCopy("kinetic-arcade-coastal", "en-US")).toEqual({
+      shortName: "Bright Arcade",
+      description: "Crisp vibrant cel",
     });
 
-    const trigger = container.findAll((n) => n.dataset.artPillTrigger === "true")[0]!;
-    const menu = container.findAll((n) => n.classList.contains("pm-art-pill-menu"))[0]!;
-    expect(trigger.allText()).toContain("画风：自动");
-    expect(menu.classList.contains("hidden")).toBe(true);
-
-    // Typing causes zero DOM rebuilds, zero planning RPCs, and zero internal engineering jargon
-    input.value = "做一个漂移赛车游戏";
-    input.dispatch("input");
-    input.value = "做一个漂移赛车游戏，不要弹窗";
-    input.dispatch("input");
-    expect(planSpy).not.toHaveBeenCalled();
-    expect(container.findAll((n) => n.dataset.artPillTrigger === "true")[0]).toBe(trigger);
-
-    const allText = container.allText();
-    expect(allText).not.toContain("全新自研规则");
-    expect(allText).not.toContain("能力包组合");
-    expect(allText).not.toContain("显式需求");
-    expect(allText).not.toContain("首版范围 vs 后续扩展");
-    expect(allText).not.toContain("创作前规划");
-    expect(allText).toContain("自动匹配");
-    expect(allText).toContain("温暖粘土");
-    expect(allText).toContain("明快卡通");
-    expect(allText).toContain("精致微缩");
-    expect(allText).toContain("暮光氛围");
-
-    // Open menu -> select 暮光氛围 -> updates pill without mutating live input text
-    trigger.click();
-    expect(pill.isMenuOpen()).toBe(true);
-    expect(menu.classList.contains("hidden")).toBe(false);
-
-    const noirBtn = container.findAll((n) => n.dataset.briefRecipe === "atmospheric-twilight-noir")[0]!;
-    noirBtn.click();
-    expect(pill.getSelectedRecipeFamily()).toBe("atmospheric-twilight-noir");
-    expect(pill.isMenuOpen()).toBe(false);
-    expect(trigger.allText()).toContain("画风：暮光氛围");
-    expect(input.value).toBe("做一个漂移赛车游戏，不要弹窗");
-    expect(onSelect).toHaveBeenLastCalledWith("atmospheric-twilight-noir");
-    expect(pill.decoratePrompt(input.value)).toBe("做一个漂移赛车游戏，不要弹窗；画风：暮光氛围。");
-
-    // Open menu and close via Escape & outside pointerdown
-    trigger.click();
-    expect(pill.isMenuOpen()).toBe(true);
-    for (const fn of docListeners.get("keydown") ?? []) fn({ key: "Escape", preventDefault: vi.fn() });
-    expect(pill.isMenuOpen()).toBe(false);
-
-    trigger.click();
-    expect(pill.isMenuOpen()).toBe(true);
-    for (const fn of docListeners.get("pointerdown") ?? []) fn({ target: new FakeElement("div") });
-    expect(pill.isMenuOpen()).toBe(false);
-
-    // Switch back to 自动匹配 clears preference
-    trigger.click();
-    const autoBtn = container.findAll((n) => n.dataset.briefRecipe === "auto")[0]!;
-    autoBtn.click();
-    expect(pill.getSelectedRecipeFamily()).toBeNull();
-    expect(trigger.allText()).toContain("画风：自动");
-    expect(pill.decoratePrompt("做一个漂移赛车游戏")).toBe("做一个漂移赛车游戏");
+    expect(applyArtRecipePreferenceToPrompt("做一个漂移赛车游戏", null)).toBe("做一个漂移赛车游戏");
+    expect(applyArtRecipePreferenceToPrompt("做一个漂移赛车游戏，不要弹窗", "atmospheric-twilight-noir"))
+      .toBe("做一个漂移赛车游戏，不要弹窗；画风：暮光氛围。");
     expect(applyArtRecipePreferenceToPrompt("旧文本；画风：手绘水彩。", null)).toBe("旧文本；画风：手绘水彩。");
     expect(applyArtRecipePreferenceToPrompt("旧文本；画风：手绘水彩。", "atmospheric-twilight-noir"))
       .toBe("旧文本；画风：手绘水彩。；画风：暮光氛围。");
 
-    // Deterministic fallback plan helper still works cleanly for silent director routing
+    const decoratedEn = applyArtRecipePreferenceToPrompt("Make a harbor boat game", "sunlit-craft-ceramic", "en-US");
+    expect(decoratedEn).toBe("Make a harbor boat game; Style: Warm Clay.");
+    expect(readArtRecipePromptPreference(decoratedEn)).toEqual({
+      family: "sunlit-craft-ceramic",
+      brief: "Make a harbor boat game",
+    });
+    expect(resolveArtRecipeForPrompt(decoratedEn).family).toBe("sunlit-craft-ceramic");
+    expect(applyArtRecipePreferenceToPrompt("Make a drift game", "kinetic-arcade-coastal", "en-US")).toBe(
+      "Make a drift game; Style: Bright Arcade.",
+    );
+
+    // Deterministic fallback plan helper auto-matches best ArtRecipe from natural language
     const fallback = buildLocalFallbackFastPlan("做一款海边卡丁车漂移竞速，包含 6 条赛道，不要微交易");
     expect(fallback.artRecipeFamily).toBe("kinetic-arcade-coastal");
     expect(fallback.intentRecord.explicitRequirements.length).toBeGreaterThanOrEqual(3);
-
-    pill.dispose();
   });
 
-  it("2. ArtRecipeSwitcher renders 4 curated visual family cards with swatches, applies via EditCommand, and supports undo", async () => {
+  it("2. ArtRecipeSwitcher renders 4 curated visual thumbnail cards, applies via EditCommand, and supports undo", async () => {
     const container = new FakeElement("section");
     let currentSnap = makeCreatorSnap();
     const projectSnap = makeProjectSnapshot();
@@ -567,13 +522,20 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     const cards = container.findAll((n) => Boolean(n.dataset.artRecipeId));
     expect(cards).toHaveLength(4);
     expect(cards.map((c) => c.dataset.artRecipeId)).toEqual([...ART_RECIPE_FAMILY_IDS]);
-    expect(container.findAll((n) => n.className === "pm-art-swatch")).toHaveLength(12);
+    expect(container.findAll((n) => n.className === "pm-art-swatch")).toHaveLength(0);
+    const thumbs = container.findAll((n) => n.tagName === "IMG" && n.classList.contains("pm-art-thumb"));
+    expect(thumbs).toHaveLength(4);
+    expect(thumbs.map((img) => img.src)).toEqual(ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_THUMBNAILS[id]));
     const barText = container.allText();
     expect(barText).toContain("画风");
     expect(barText).toContain("温暖粘土");
+    expect(barText).toContain("暖阳手作陶土");
     expect(barText).toContain("明快卡通");
+    expect(barText).toContain("清爽亮色街机");
     expect(barText).toContain("精致微缩");
+    expect(barText).toContain("黄铜玩具盒");
     expect(barText).toContain("暮光氛围");
+    expect(barText).toContain("霓虹暮色光影");
     expect(barText).not.toContain("ArtRecipe");
     expect(barText).not.toContain("温润陶艺手作");
 
@@ -598,57 +560,10 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     ]));
   });
 
-  it("2b. FastBriefBar and ArtRecipeSwitcher localize cleanly between zh-CN and en-US with English Style suffix parsing", async () => {
+  it("2b. ArtRecipeSwitcher localizes thumbnail cards cleanly between en-US and zh-CN", async () => {
     let locale: WorkbenchLocale = "en-US";
-    const pillContainer = new FakeElement("div");
-    const pill = createFastBriefBar({
-      container: pillContainer as unknown as HTMLElement,
-      placement: "welcome",
-      getLocale: () => locale,
-    });
 
-    const trigger = pillContainer.findAll((n) => n.dataset.artPillTrigger === "true")[0]!;
-    const menu = pillContainer.findAll((n) => n.classList.contains("pm-art-pill-menu"))[0]!;
-    expect(trigger.allText()).toContain("Style: Auto");
-    expect(trigger.title).toContain("Choose art style");
-    expect(menu.getAttribute("aria-label")).toBe("Select art style");
-    const enMenuText = pillContainer.allText();
-    expect(enMenuText).toContain("Auto Match");
-    expect(enMenuText).toContain("Match style to your game idea");
-    expect(enMenuText).toContain("Warm Clay");
-    expect(enMenuText).toContain("Bright Arcade");
-    expect(enMenuText).toContain("Miniature Craft");
-    expect(enMenuText).toContain("Twilight Noir");
-    expect(enMenuText).not.toMatch(/[\u4e00-\u9fff]/u);
-
-    const clayBtn = pillContainer.findAll((n) => n.dataset.briefRecipe === "sunlit-craft-ceramic")[0]!;
-    clayBtn.click();
-    expect(trigger.allText()).toContain("Style: Warm Clay");
-    const decoratedEn = pill.decoratePrompt("Make a harbor boat game");
-    expect(decoratedEn).toBe("Make a harbor boat game; Style: Warm Clay.");
-    expect(readArtRecipePromptPreference(decoratedEn)).toEqual({
-      family: "sunlit-craft-ceramic",
-      brief: "Make a harbor boat game",
-    });
-    expect(resolveArtRecipeForPrompt(decoratedEn).family).toBe("sunlit-craft-ceramic");
-    expect(applyArtRecipePreferenceToPrompt("Make a drift game", "kinetic-arcade-coastal", "en-US")).toBe(
-      "Make a drift game; Style: Bright Arcade.",
-    );
-
-    // Live locale switch en-US -> zh-CN -> en-US updates pill in place without losing selected recipe or DOM identity
-    locale = "zh-CN";
-    pill.refreshLocale();
-    expect(pillContainer.findAll((n) => n.dataset.artPillTrigger === "true")[0]).toBe(trigger);
-    expect(trigger.allText()).toContain("画风：温暖粘土");
-    expect(pillContainer.allText()).toContain("自动匹配");
-    expect(pill.decoratePrompt("做一个赛车游戏")).toBe("做一个赛车游戏；画风：温暖粘土。");
-
-    locale = "en-US";
-    pill.refreshLocale();
-    expect(trigger.allText()).toContain("Style: Warm Clay");
-    pill.dispose();
-
-    // ArtRecipeSwitcher renders localized cards, Original button, Undo/Redo, and status pill in en-US and re-renders on switch
+    // ArtRecipeSwitcher renders localized thumbnail cards, Original button, Undo/Redo, and status pill in en-US and re-renders on switch
     const switcherContainer = new FakeElement("section");
     const projectSnap = makeProjectSnapshot();
     const baseSnap = makeCreatorSnap();
@@ -774,13 +689,18 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     const enSwitcherText = switcherContainer.allText();
     expect(enSwitcherText).toContain("Style");
     expect(enSwitcherText).toContain("Warm Clay");
+    expect(enSwitcherText).toContain("Sunlit matte craft");
     expect(enSwitcherText).toContain("Bright Arcade");
+    expect(enSwitcherText).toContain("Crisp vibrant cel");
     expect(enSwitcherText).toContain("Miniature Craft");
+    expect(enSwitcherText).toContain("Brass toy diorama");
     expect(enSwitcherText).toContain("Twilight Noir");
+    expect(enSwitcherText).toContain("Moody neon dusk");
     expect(enSwitcherText).toContain("Original");
     expect(enSwitcherText).toContain("Undo");
     expect(enSwitcherText).toContain("Redo");
     expect(enSwitcherText).not.toMatch(/[\u4e00-\u9fff]/u);
+    expect(switcherContainer.findAll((n) => n.tagName === "IMG" && n.classList.contains("pm-art-thumb"))).toHaveLength(4);
 
     const noirCard = switcherContainer.findAll((n) => n.dataset.artRecipeId === "atmospheric-twilight-noir")[0]!;
     noirCard.click();

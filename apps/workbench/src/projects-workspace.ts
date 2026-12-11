@@ -10,7 +10,6 @@ import {
   type ArtRecipeFamilyId,
   type UserPromptImageAttachment,
 } from "@pressmake/protocol";
-import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { I18N_DICTIONARIES, type I18nKey, type I18nParams } from "./i18n.js";
 import {
@@ -312,32 +311,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
     cachedHostSignature = null;
     return undefined;
-  }
-
-  function restoreWelcomePromptStyle(style: ArtRecipeFamilyId | null): void {
-    if ((shell.getWelcomePromptStyle?.() ?? null) === style) return;
-    restoringWelcomeDraft = true;
-    try {
-      if (style === null) {
-        shell.clearWelcomePromptStyle?.();
-        return;
-      }
-      if (shell.setWelcomePromptStyle) {
-        shell.setWelcomePromptStyle(style, { silent: true });
-        return;
-      }
-      const option =
-        typeof document !== "undefined" && typeof document.getElementById === "function"
-          ? document
-              .getElementById("composer-fast-brief-bar")
-              ?.querySelector<HTMLButtonElement>(`[data-brief-recipe="${style}"]`)
-          : null;
-      if (option && typeof option.click === "function") {
-        option.click();
-      }
-    } finally {
-      restoringWelcomeDraft = false;
-    }
   }
 
   function normalizeRenameDirKey(workspaceDir: string): string {
@@ -738,11 +711,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     onCancelClick: () => cancelWelcomePreparation("button"),
     onRecoveryAction: handleWelcomeRecoveryAction,
     onInstantRecoveryAction: handleInstantRecoveryAction,
-    hasConflictingDraftOptions: (draft) => {
-      const style = shell.getWelcomePromptStyle?.();
-      return Boolean((style && style !== draft.style) || context.turns.getDraftAttachments?.("home").length ||
-        context.turns.isReadingDraftAttachments?.("home"));
-    },
+    hasConflictingDraftOptions: () => Boolean(
+      context.turns.getDraftAttachments?.("home").length ||
+      context.turns.isReadingDraftAttachments?.("home"),
+    ),
     onDraftCleared: (prev) => {
       if (prev.attachmentDraftKey && !isAttachmentKeyReferencedByAnyDraft(prev.attachmentDraftKey)) {
         void deleteWelcomeDraftAttachments(prev.attachmentDraftKey);
@@ -847,7 +819,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
             autoResizeWelcomeHeroInput();
           }
-          restoreWelcomePromptStyle(draft.style);
           context.turns.setDraftAttachments?.("home", restoredAttachments);
         } finally {
           restoringWelcomeDraft = false;
@@ -914,7 +885,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
           autoResizeWelcomeHeroInput();
         }
-        restoreWelcomePromptStyle(draft.style);
         context.turns.setDraftAttachments?.("home", restoredAttachments);
       } finally {
         restoringWelcomeDraft = false;
@@ -2269,7 +2239,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       resetWorkspacePanels();
       context.turns.setComposerPromptText?.("", false);
       context.turns.resetComposerAttachments();
-      shell.clearComposerPromptStyle?.();
       if (!projectState.projectSwitching) void context.skills.refreshProjectSkills(snap);
     } else if (revisionChanged || syncChanged) {
       if (revisionChanged) context.assets.invalidateImageCandidates();
@@ -2767,7 +2736,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   async function activateNewProjectSnapshot(
     snap: StudioProjectSnapshot,
     initialPrompt?: string,
-    initialComposerStyle?: ArtRecipeFamilyId | null,
+    _initialComposerStyle?: ArtRecipeFamilyId | null,
     original?: ActivateOriginalOptions,
     initialAttachments?: readonly UserPromptImageAttachment[],
     claimForeground = true,
@@ -2790,10 +2759,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const handoffNavGen = shell.getSurfaceNavGen?.() ?? 0;
     if (initialAttachments && initialAttachments.length > 0) {
       context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
-    }
-    if (initialComposerStyle !== undefined) {
-      shell.updateStatusChrome();
-      shell.setComposerPromptStyle?.(initialComposerStyle);
     }
     if (initialPrompt) {
       dom.composerInput.value = initialPrompt;
@@ -2907,9 +2872,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           context.turns.setComposerPromptText?.(original.rawPrompt, opts?.focus ?? false);
         } else if (opts?.focus) {
           dom.composerInput.focus?.();
-        }
-        if (original.style !== null) {
-          shell.setComposerPromptStyle?.(original.style);
         }
         if (initialAttachments?.length && (context.turns.getDraftAttachments?.(snap.projectSessionId)?.length ?? 0) === 0) {
           context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
@@ -3406,9 +3368,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         });
         if (instantDraft && !dom.composerInput.value.trim()) {
           context.turns.setComposerPromptText?.(instantDraft.rawPrompt, false);
-          if (instantDraft.style !== null) {
-            shell.setComposerPromptStyle?.(instantDraft.style);
-          }
           const pendingDraft = {
             projectSessionId: snap.projectSessionId,
             rawPrompt: instantDraft.rawPrompt,
@@ -3600,13 +3559,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         shell.showToast("先用一句话描述你想做的游戏，或点击下方精选模板立即试玩！", 2800);
         return;
       }
-      const observedStyle = shell.getWelcomePromptStyle?.() ?? null;
-      const style = opts?.instantDraft
+      const style: ArtRecipeFamilyId | null = opts?.instantDraft
         ? opts.instantDraft.style
         : opts?.draft
           ? opts.draft.style
-          : observedStyle;
-      const idea = opts?.instantDraft?.decoratedPrompt ?? applyArtRecipePreferenceToPrompt(rawIdea, style, currentLocale());
+          : null;
+      const idea = opts?.instantDraft?.decoratedPrompt ?? opts?.draft?.decoratedPrompt ?? rawIdea;
       const route = resolveInstantOriginalPromptStart(rawIdea);
       const homeAttachments = opts
         ? [...(opts.attachments ?? [])]
@@ -3669,9 +3627,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           welcomeOriginal.getEpoch() === activeEpoch &&
           sameProjectSelection() &&
           welcomeIsActive() &&
-          (opts?.instantDraft ||
-            ((dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput &&
-              (shell.getWelcomePromptStyle?.() ?? null) === observedStyle));
+          (opts?.instantDraft || (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput);
 
         try {
           // 1. Preserve zero-key Pilot detection (Clockwork / Harbor Post) for fresh blank ideas.
@@ -3732,7 +3688,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
                 dom.inpWelcomeHeroIdea.value = "";
                 autoResizeWelcomeHeroInput();
               }
-              shell.clearWelcomePromptStyle?.();
               context.turns.clearDraftAttachments?.("home");
             }
             context.turns.clearPromptQueueAndRetry("project_switch");
@@ -3882,7 +3837,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
               dom.inpWelcomeHeroIdea.value = "";
               autoResizeWelcomeHeroInput();
             }
-            shell.clearWelcomePromptStyle?.();
             context.turns.clearDraftAttachments?.("home");
           }
           context.turns.clearPromptQueueAndRetry("project_switch");
@@ -3952,8 +3906,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const isWelcomeRequestCurrent = () => pendingWelcomeRequest === token &&
         welcomeOriginal.getEpoch() === epoch &&
         sameProjectSelection() && welcomeIsActive() &&
-        (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput &&
-        (shell.getWelcomePromptStyle?.() ?? null) === observedStyle;
+        (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput;
       let aiFingerprint = getCurrentAiFingerprint();
       const isAiConnectionCurrent = () => !getPendingAiSettingsWrite(settingsState) &&
         getCurrentAiFingerprint() === aiFingerprint;
@@ -4200,7 +4153,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             dom.inpWelcomeHeroIdea.value = "";
             autoResizeWelcomeHeroInput();
           }
-          shell.clearWelcomePromptStyle?.();
           context.turns.clearDraftAttachments?.("home");
         }
         context.turns.clearPromptQueueAndRetry("project_switch");
@@ -4278,13 +4230,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     for (const button of [dom.btnRailAiSettings, dom.btnComposerAi, dom.btnSwitcherOpenSettings]) {
       button?.addEventListener("click", () => cancelWelcomePreparation("ai_config"));
     }
-    dom.welcomeOverlay?.addEventListener("click", (e) => {
-      if (restoringWelcomeDraft) return;
-      const option = (e.target as Element | null)?.closest<HTMLButtonElement>("[data-brief-recipe]");
-      if (option && option.dataset.briefRecipe !== (shell.getWelcomePromptStyle?.() ?? "auto")) {
-        cancelWelcomePreparation("style");
-      }
-    }, true);
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener(AI_SETTINGS_UPDATED_EVENT, () => {
         if (welcomeAiFingerprintInUse !== undefined && welcomeAiFingerprintInUse !== getCurrentAiFingerprint()) {
