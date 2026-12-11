@@ -721,27 +721,54 @@ if (isNoviceJourney) {
     };
     delete env.ELECTRON_RUN_AS_NODE;
 
+    // The CI job bounds the full run. On macOS, allow sequential real checks
+    // to keep running as long as a new check completes within the stall limit.
+    const watchCheckProgress = process.platform === "darwin" && mode === "packaged" && !isGpuProbe;
     console.log(`Running Press Make Desktop smoke (${mode}${isGpuProbe ? "/gpu-probe" : ""}${forceCanvas2d ? "/canvas2d" : ""}): ${command}`);
     const child = spawn(command, spawnArgs, {
       cwd: desktopDir,
       env,
-      stdio: "inherit",
+      stdio: watchCheckProgress ? ["inherit", "pipe", "inherit"] : "inherit",
     });
 
     const exitCode = await new Promise((resolve, reject) => {
+      const completedChecks = new Set();
+      let lastCompletedCheck;
       const timer = setTimeout(() => {
         try {
           child.kill();
         } catch {
           // ignore
         }
-        reject(new Error(`Desktop smoke verification timed out after ${timeoutMs / 1000}s`));
+        child.stdout?.destroy();
+        const reason = watchCheckProgress
+          ? `made no check progress for ${timeoutMs / 1000}s (last completed: ${lastCompletedCheck ?? "none"})`
+          : `timed out after ${timeoutMs / 1000}s`;
+        reject(new Error(`Desktop smoke verification ${reason}`));
       }, timeoutMs);
+      if (child.stdout) {
+        let partialLine = "";
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          process.stdout.write(chunk);
+          const lines = (partialLine + chunk).split("\n");
+          // An unterminated tail, even one resembling a PASS, is not progress.
+          partialLine = lines.pop();
+          for (const line of lines) {
+            const check = /^\[smoke \+\d+ms\] PASS (\w+): \S/.exec(line)?.[1];
+            if (check && !completedChecks.has(check)) {
+              completedChecks.add(check);
+              lastCompletedCheck = check;
+              timer.refresh();
+            }
+          }
+        });
+      }
       child.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
-      child.once("exit", (code) => {
+      child.once(watchCheckProgress ? "close" : "exit", (code) => {
         clearTimeout(timer);
         resolve(code ?? 1);
       });
