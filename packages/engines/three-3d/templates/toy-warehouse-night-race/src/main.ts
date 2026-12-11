@@ -112,7 +112,7 @@ async function mount(renderer:T.WebGLRenderer){
   });
   const effects=createSignatureEffects(scene,bus,{
     look:"stylized-cel",objectId:fleet[0].id,track,heroMount:hero.body,
-    wheelTrackHalf:.82,tireWidth:.23,exhaustOffsets:[[-.45,.43,1.32],[.45,.43,1.32]],
+    wheelTrackHalf:.915,tireWidth:.34,exhaustOffsets:[[-.48,.50,1.50],[.48,.50,1.50]],
     seed,reducedMotion,intensity:.55,maxShards:16,
   });
   // The puffs share a non-indexed mesh. Weld its shading normals so the ink

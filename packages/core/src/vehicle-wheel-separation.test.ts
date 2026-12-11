@@ -18,7 +18,12 @@ import {
   buildSingleMeshDiscreteWheelVehicleGlb,
   buildWheellessChassisGlb,
 } from "./vehicle-glb.fixture.js";
-import { findGlbWheelNodes, separateVehicleWheelsZeroBlender } from "./vehicle-wheel-separation.js";
+import {
+  attachStationaryAxleBridgesToDocument,
+  findGlbWheelNodes,
+  inspectVehicleWheelAxleConnectivity,
+  separateVehicleWheelsZeroBlender,
+} from "./vehicle-wheel-separation.js";
 
 describe("Zero-Blender discrete connected-component four-wheel vehicle separation", () => {
   it("separates 4 discrete wheels from a single-mesh Draco vehicle while preserving attributes, textures, triangles, and centered pivots", async () => {
@@ -286,5 +291,106 @@ describe("Zero-Blender discrete connected-component four-wheel vehicle separatio
     expect(fallbackMax[0]! - fallbackMin[0]!).toBeCloseTo(0.3, 4);
     expect(fallbackMax[1]! - fallbackMin[1]!).toBeCloseTo(0.6, 4);
     expect(fallbackMax[2]! - fallbackMin[2]!).toBeCloseTo(0.6, 4);
+  }, 30_000);
+
+  it("detects floating wheel gaps and synthesizes stationary axle + caliper bridges extending into every wheel hub center", async () => {
+    const input = await buildSingleMeshDiscreteWheelVehicleGlb({
+      draco: true,
+      includeTextures: true,
+    });
+    const { io } = await createConfiguredNodeIO(false);
+    // Narrow the chassis mesh in X so separated wheels have an exposed air gap between body and inner tire face.
+    const rawDoc = await io.readBinary(input);
+    const sepBase = await separateVehicleWheelsZeroBlender(input, { draco: false });
+    expect(sepBase.status).toBe("separated");
+
+    const narrowDoc = await io.readBinary(sepBase.bytes);
+    const wheelNameSet = new Set(sepBase.wheelNodes);
+    for (const node of narrowDoc.getRoot().listNodes()) {
+      if (wheelNameSet.has(node.getName()) || !node.getMesh()) continue;
+      for (const prim of node.getMesh()!.listPrimitives()) {
+        const pos = prim.getAttribute("POSITION");
+        if (!pos) continue;
+        const arr = pos.getArray() as Float32Array;
+        for (let i = 0; i < arr.length; i += 3) {
+          arr[i] = arr[i]! * 0.45;
+        }
+        pos.setArray(arr);
+      }
+    }
+
+    const wheelSpecs = sepBase.wheelFit.wheels.map((w) => ({
+      slot: w.slot as "FL" | "FR" | "RL" | "RR",
+      center: w.center,
+      radius: w.radius,
+      width: w.width,
+    }));
+
+    const beforeConn = inspectVehicleWheelAxleConnectivity(narrowDoc, wheelSpecs);
+    expect(beforeConn.hasFloatingWheels).toBe(true);
+    expect(beforeConn.floatingSlots).toEqual(expect.arrayContaining(["FL", "FR", "RL", "RR"]));
+    for (const entry of beforeConn.wheels) {
+      expect(entry.floating).toBe(true);
+      expect(entry.gapMeters).toBeGreaterThan(0.05);
+    }
+
+    const bridge = attachStationaryAxleBridgesToDocument(narrowDoc, { wheels: wheelSpecs });
+    expect(bridge.attached).toBe(true);
+    expect(bridge.addedTriangles).toBeGreaterThan(100);
+    expect(bridge.bridgedSlots).toEqual(expect.arrayContaining(["FL", "FR", "RL", "RR"]));
+
+    // After attaching stationary axle bridges, every wheel hub center is solidly connected with 0 air gap.
+    const afterConn = inspectVehicleWheelAxleConnectivity(narrowDoc, wheelSpecs);
+    expect(afterConn.hasFloatingWheels).toBe(false);
+    expect(afterConn.floatingSlots).toEqual([]);
+    for (const entry of afterConn.wheels) {
+      expect(entry.floating).toBe(false);
+      expect(entry.gapMeters).toBe(0);
+      // Verify the stationary through-axle reaches all the way to the wheel hub center
+      expect(Math.abs(entry.nearestChassisX!)).toBeGreaterThanOrEqual(Math.abs(entry.hubCenterX) - 0.01);
+    }
+
+    // Verify Draco round-trip and that findGlbWheelNodes still detects exactly the 4 wheel nodes (bridges stay stationary).
+    const bridgedGlb = Buffer.from(await io.writeBinary(narrowDoc));
+    const inspectBridged = await inspectGlbBufferAsync(bridgedGlb);
+    const parsedBridged = readGlbDocument(bridgedGlb);
+    const detectedWheels = findGlbWheelNodes(parsedBridged.doc, parsedBridged.binary, inspectBridged, true);
+    expect(detectedWheels).toHaveLength(4);
+    expect(new Set(detectedWheels.map((w) => w.name))).toEqual(new Set(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]));
+
+    // Also test end-to-end separateVehicleWheelsZeroBlender({ bridgeDisconnectedAxles: true }) on a narrow-chassis single-mesh vehicle.
+    const singleMeshNarrow = rawDoc;
+    const singleNode = singleMeshNarrow.getRoot().listNodes().find((n) => n.getMesh())!;
+    const singlePos = singleNode.getMesh()!.listPrimitives()[0]!.getAttribute("POSITION")!;
+    const singleArr = singlePos.getArray() as Float32Array;
+    for (let i = 0; i < singleArr.length; i += 3) {
+      // Narrow only body vertices near center (leave outer wheels untouched)
+      if (Math.abs(singleArr[i]!) < 0.72) singleArr[i] = singleArr[i]! * 0.5;
+    }
+    singlePos.setArray(singleArr);
+    singleMeshNarrow.disposeExtension("KHR_draco_mesh_compression");
+    const singleNarrowBytes = Buffer.from(await io.writeBinary(singleMeshNarrow));
+    const autoBridged = await separateVehicleWheelsZeroBlender(singleNarrowBytes, {
+      draco: true,
+      requireDraco: true,
+      bridgeDisconnectedAxles: true,
+    });
+    expect(autoBridged.status).toBe("separated");
+    expect(autoBridged.separated).toBe(true);
+    expect(autoBridged.addedBridgeTriangles ?? 0).toBeGreaterThan(100);
+    expect(autoBridged.bridgedWheelSlots).toEqual(expect.arrayContaining(["FL", "FR", "RL", "RR"]));
+    expect(autoBridged.outputTriangles).toBe(autoBridged.inputTriangles + (autoBridged.addedBridgeTriangles ?? 0));
+    expect(inspectGlbDracoCoverage(autoBridged.bytes).fullCoverage).toBe(true);
+    const finalDoc = await io.readBinary(autoBridged.bytes);
+    const finalConn = inspectVehicleWheelAxleConnectivity(
+      finalDoc,
+      autoBridged.wheelFit.wheels.map((w) => ({
+        slot: w.slot as "FL" | "FR" | "RL" | "RR",
+        center: w.center,
+        radius: w.radius,
+        width: w.width,
+      })),
+    );
+    expect(finalConn.hasFloatingWheels).toBe(false);
   }, 30_000);
 });
