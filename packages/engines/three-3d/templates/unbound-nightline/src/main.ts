@@ -604,6 +604,11 @@ async function boot() {
   const desiredCamLook = new THREE.Vector3();
   const tmpFwd = new THREE.Vector3();
   const tmpRight = new THREE.Vector3();
+  let smoothCamHeading = 0;
+  let smoothCamDist = 6.5;
+  let smoothCamHeight = 2.55;
+  let smoothCamLat = 0;
+  const smoothLookRel = new THREE.Vector3(0, 1.18, -15);
 
   const computeRaceCamera = (
     snap: boolean,
@@ -616,6 +621,10 @@ async function boot() {
     tmpRight.set(Math.cos(heading), 0, -Math.sin(heading)).normalize();
 
     let targetFov = 58;
+    let useCarRelativeChase = false;
+    let targetDist = 6.5;
+    let targetHeight = 2.55;
+    let targetLat = 0;
 
     if (raceSim.playMode === 'showroom') {
       if (activeShot === 'drift') {
@@ -653,35 +662,62 @@ async function boot() {
       desiredCamLook.copy(p.pos).add(new THREE.Vector3(0, 0.78, 0));
     } else if (cameraView === 'hood') {
       targetFov = 66 + Math.min(p.speed / 85, 1) * 7 + p.nitroAmount * 9;
-      desiredCamPos.copy(p.pos).addScaledVector(p.forward, 0.30).add(new THREE.Vector3(0, 1.12, 0));
-      desiredCamLook.copy(p.pos).addScaledVector(p.forward, 18.0).add(new THREE.Vector3(0, 0.96, 0));
+      desiredCamPos.copy(p.pos).addScaledVector(p.forward, 1.15).add(new THREE.Vector3(0, 1.04, 0));
+      desiredCamLook.copy(p.pos).addScaledVector(p.forward, 18.0).add(new THREE.Vector3(0, 0.88, 0));
     } else if (cameraView === 'close') {
+      useCarRelativeChase = true;
+      const isNarrow = window.innerWidth < 600;
+      const pullback = isNarrow ? 0.85 : 0;
       targetFov = 62 + Math.min(p.speed / 85, 1) * 7 + p.nitroAmount * 11;
-      desiredCamPos
-        .copy(p.pos)
-        .addScaledVector(tmpFwd, -4.85 - p.nitroAmount * 0.35)
-        .addScaledVector(tmpRight, 0.25 + p.steer * 0.42);
-      desiredCamPos.y = 1.42;
-      desiredCamLook.copy(p.pos).addScaledVector(tmpFwd, 10.5).add(new THREE.Vector3(0, 0.94, 0));
+      targetDist = 4.85 + pullback + p.nitroAmount * 0.40;
+      targetHeight = 2.05 + (isNarrow ? 0.20 : 0);
+      targetLat = p.steer * 0.30 - p.driftDir * p.driftAmount * 0.22;
+      desiredCamLook.copy(tmpFwd).multiplyScalar(12.0);
+      desiredCamLook.y = 1.05;
     } else {
-      // Default low aggressive Unbound chase camera + subtle corner tangent preview
+      // Mainstream arcade racing chase camera: centered straight-line tracking, elevated over-roof sightline + subtle corner look-ahead
+      useCarRelativeChase = true;
       const aheadSmp = track.sampleAtS(trackS + 18);
       const isNarrow = window.innerWidth < 600;
-      const pullback = isNarrow ? 1.15 : 0;
-      targetFov = 58 + Math.min(p.speed / 85, 1) * 7 + p.nitroAmount * 12;
-      desiredCamPos
-        .copy(p.pos)
-        .addScaledVector(tmpFwd, -6.15 - pullback - p.nitroAmount * 0.45)
-        .addScaledVector(tmpRight, 0.45 + p.steer * 0.45);
-      desiredCamPos.y = 1.72 + (isNarrow ? 0.35 : 0);
+      const pullback = isNarrow ? 1.05 : 0;
+      targetFov = 58 + Math.min(p.speed / 85, 1) * 6 + p.nitroAmount * 8;
+      targetDist = 6.50 + pullback + p.nitroAmount * 0.55;
+      targetHeight = 2.55 + (isNarrow ? 0.25 : 0);
+      targetLat = p.steer * 0.35 - p.driftDir * p.driftAmount * 0.28;
       desiredCamLook
-        .copy(p.pos)
-        .lerp(aheadSmp.pos, 0.14)
-        .addScaledVector(tmpFwd, 11.5)
-        .add(new THREE.Vector3(0, 1.05, 0));
+        .copy(aheadSmp.pos)
+        .sub(p.pos)
+        .multiplyScalar(0.14)
+        .addScaledVector(tmpFwd, 12.5);
+      desiredCamLook.y = 1.18;
     }
 
-    if (snap || cameraView === 'hood') {
+    if (useCarRelativeChase) {
+      if (snap) {
+        smoothCamHeading = heading;
+        smoothCamDist = targetDist;
+        smoothCamHeight = targetHeight;
+        smoothCamLat = targetLat;
+        smoothLookRel.copy(desiredCamLook);
+        camera.fov = targetFov;
+      } else {
+        const k = 1 - Math.exp(-dt * 9.5);
+        smoothCamHeading = lerpPresentationAngle(smoothCamHeading, heading, k);
+        smoothCamDist = THREE.MathUtils.lerp(smoothCamDist, targetDist, k);
+        smoothCamHeight = THREE.MathUtils.lerp(smoothCamHeight, targetHeight, k);
+        smoothCamLat = THREE.MathUtils.lerp(smoothCamLat, targetLat, k);
+        smoothLookRel.lerp(desiredCamLook, k);
+        camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, k);
+      }
+      tmpFwd.set(-Math.sin(smoothCamHeading), 0, -Math.cos(smoothCamHeading)).normalize();
+      tmpRight.set(Math.cos(smoothCamHeading), 0, -Math.sin(smoothCamHeading)).normalize();
+      camPos
+        .copy(p.pos)
+        .addScaledVector(tmpFwd, -smoothCamDist)
+        .addScaledVector(tmpRight, smoothCamLat);
+      camPos.y = p.pos.y + smoothCamHeight;
+      camLook.copy(p.pos).add(smoothLookRel);
+    } else if (snap || cameraView === 'hood') {
       camPos.copy(desiredCamPos);
       camLook.copy(desiredCamLook);
       camera.fov = targetFov;
