@@ -808,7 +808,7 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
     const phaserAdapter = new Phaser2DEngineAdapter();
     const gateSrc = path.join(workRoot, "gate-rush-src");
     const gateOut = path.join(workRoot, "gate-rush-dist");
-    await phaserAdapter.scaffold(gateSrc, "gate-rush", "算术门军团");
+    await phaserAdapter.scaffold(gateSrc, "gate-rush", "星门战团");
     await phaserAdapter.build(gateSrc, gateOut, DEFAULT_LIMITS);
 
     const threeAdapter = new Three3DEngineAdapter();
@@ -824,8 +824,8 @@ describe("PressMake Cloud R6-C mobile play shell & same-iframe fullscreen E2E (d
       cloud,
       outDir: gateOut,
       engineId: "phaser-2d",
-      title: "算术门军团 · 竖屏试玩",
-      description: "单手触控左右穿梭算术门，测试公网手机端大画幅试玩壳。",
+      title: "星门战团 · 竖屏战役",
+      description: "单手滑屏射击养门与三大战术技能，测试公网手机端大画幅试玩壳。",
       tags: ["2d", "mobile", "arcade"],
       visibility: "public",
       projectKey: "proj_r6c_gate_rush",

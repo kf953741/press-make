@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "gameTitle": "Gate Rush",
+  "gameTitle": "Gatefront Legion",
   "engineId": "phaser-2d",
-  "coreFantasy": "Lead a miniature porcelain-white and cobalt-armored trooper phalanx down a twilight obsidian skybridge suspended above sunlit clouds, firing ice-blue plasma volleys to charge and invert frosted-glass arithmetic portals, detonating brass-bound tactical barrels, upgrading firepower, and challenging the colossal Obsidian Titan Boss.",
-  "coreLoop": "Single-thumb slide across the obsidian skybridge -> shoot frosted crimson gates to charge and flip them into sapphire/jade buffs -> detonate obsidian-brass barrels and supply pods -> break dark-crimson enemy lines -> shatter the Obsidian Titan Boss shield and triumph",
+  "coreFantasy": "Command a miniature porcelain-white and cobalt-armored legion across a 3-stage twilight obsidian skybridge campaign, firing evolving plasma volleys to charge and unlock frosted-glass stargates, detonating fuel and cryo barrels, unleashing 3 tactical skills, drafting roguelike field upgrades, and conquering the 3-phase Obsidian Titan.",
+  "coreLoop": "Single-thumb slide across the obsidian skybridge -> shoot red and locked prism gates to flip them green -> evolve weapons across 4 visual tiers -> unleash Volley Overdrive, Orbital Strike, and Aegis Surge -> defeat stage Bosses and draft permanent Field Upgrades across 3 escalating sectors",
   "keyChoices": [
-    "Focus ice-blue plasma fire to flip a shootable crimson gate (-4 -> +4) or sweep through a guaranteed ×2 / +N crystal portal",
-    "Detonate glowing brass tactical barrels beside armored enemy squads for chain clears vs cracking golden weapon supply pods",
-    "Timing Overdrive amber volley bursts and weaving around the Obsidian Titan's molten plasma salvos during the climax"
+    "Focus plasma fire to flip shootable/locked crimson gates into sapphire/jade multipliers or sweep through golden Weapon Evolution gates",
+    "Detonate explosive fuel barrels and frost-slowing cryo barrels amid armored enemy phalanxes",
+    "Time [1] Volley Overdrive, [2] Orbital Strike (interrupts Boss lasers!), and [3] Aegis Surge, then draft synergistic post-boss Field Upgrades"
   ],
   "lockedRules": [
     {
@@ -18,7 +18,7 @@
     },
     {
       "id": "lock-gate-rush-clean-restart",
-      "statement": "Restart must cleanly reset squad size, road distance, gates, enemy blocks, score, and PRNG seed.",
+      "statement": "Restart must cleanly reset squad size, stage progress, gates, enemy blocks, upgrades, score, and PRNG seed.",
       "lockedAtRevision": 1,
       "category": "rule"
     }
@@ -27,16 +27,16 @@
     "palette": ["#141926", "#7DD3FC", "#34D399", "#E86B3A", "#F5B95B"],
     "camera": "9:16 twilight obsidian skybridge elevated perspective camera aligned to real painted architectural stonework",
     "readabilityHierarchy": [
-      "Porcelain-white & blue armored miniature trooper phalanx with soft stone contact shadows and ice-blue muzzle flashes",
-      "Brushed-titanium & translucent frosted-glass prism arithmetic gates casting wet reflections onto dark flagstones",
-      "Obsidian-brass tactical barrels, crimson armored enemy troopers, and towering Obsidian Titan Boss",
-      "Frameless Apple Craft HUD (<8% screen coverage) with delayed-trail Boss vitality bar and single sculpted amber Overdrive orb"
+      "Porcelain-white & blue armored miniature trooper phalanx with orbiting escort drones, soft stone contact shadows, and 4-tier plasma muzzle flashes",
+      "Brushed-titanium & translucent frosted-glass prism stargates (shootable, locked, moving, and weapon-evolution) casting wet reflections onto dark flagstones",
+      "Explosive brass barrels, frost-blue cryo canisters, crimson armored enemy formations, and 3 escalating multi-phase Bosses with red-zone telegraphed laser beams",
+      "Frameless Apple Craft HUD with stage header, delayed-trail Boss vitality bar, 3 compact frosted-glass tactical skill orbs, and post-boss 3-card Field Upgrade modal"
     ],
-    "uiSafeZones": "Frameless top typography + 5px Boss vitality track + 2 quiet 30px glass icon buttons; native one-thumb drag steering with 2-second whisper hint and 1 bottom-right Overdrive orb inside safe-area insets.",
+    "uiSafeZones": "Frameless top typography + 5px Boss vitality track + 2 quiet 30px glass icon buttons; 3 compact 48x48 frosted-glass skill orbs docked bottom-right inside safe-area insets; native one-thumb drag steering.",
     "referenceAssetHashes": []
   },
   "audioDirection": {
-    "mood": "Punchy rate-limited sci-fi plasma blasters, ascending pentatonic crystal gate-charge chimes, deep brass barrel explosions, and triumphant titan-breach fanfare",
+    "mood": "Punchy rate-limited sci-fi plasma blasters, ascending pentatonic crystal gate-charge chimes, orbital skybeam bass drops, emerald aegis barriers, cryo shatters, and triumphant citadel-breach fanfare",
     "eventCues": ["objective_hit", "boost", "hazard_hit", "run_clear", "run_fail"]
   },
   "accessibility": {

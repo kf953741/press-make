@@ -17,6 +17,10 @@
     "./combat-feel": {
       "types": "./dist/combat-feel-2d.d.ts",
       "import": "./dist/combat-feel-2d.js"
+    },
+    "./campaign-kit": {
+      "types": "./dist/campaign-kit.d.ts",
+      "import": "./dist/campaign-kit.js"
     }
   },
   "scripts": {
