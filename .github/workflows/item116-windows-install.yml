@@ -1,0 +1,103 @@
+name: Item 116 Windows install evidence
+
+on:
+  push:
+    branches: [validation/item116-windows-runner]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-install:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PRESSMAKE_PACKAGE_SOURCE_SHA: 24f3aee1d2a4397e5fdeffb4f8c97336cf83e0e5
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 24f3aee1d2a4397e5fdeffb4f8c97336cf83e0e5
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.3"
+          architecture: x64
+          cache: pnpm
+      - name: Build pinned open-source snapshot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected a native Windows x64 runner' }
+          if ((git rev-parse HEAD) -ne $env:PRESSMAKE_PACKAGE_SOURCE_SHA) { throw 'Source SHA mismatch' }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @pressmake/desktop pack:dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install, verify signatures, launch with a clean profile, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-Item 'apps/desktop/release/PressMake-0.1.0-win-x64.exe'
+          $install = Join-Path $env:RUNNER_TEMP 'item116-installed'
+          $env:PRESSMAKE_USER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'item116-profile'
+          $env:PRESSMAKE_MANAGED_PROJECTS_ROOT = Join-Path $env:RUNNER_TEMP 'item116-projects'
+          if (Test-Path $env:PRESSMAKE_USER_DATA_DIR) { throw 'Profile must be clean' }
+          $installerSignature = (Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status.ToString()
+          $installResult = Start-Process -FilePath $setup.FullName -ArgumentList @('/S', '/currentuser', "/D=$install") -Wait -PassThru
+          if ($installResult.ExitCode -ne 0) { throw "NSIS exited with $($installResult.ExitCode)" }
+          $app = Join-Path $install 'Press Make.exe'
+          $asar = Join-Path $install 'resources/app.asar'
+          if (!(Test-Path $app) -or !(Test-Path $asar)) { throw 'Installed app is incomplete' }
+          $appSignature = (Get-AuthenticodeSignature -LiteralPath $app).Status.ToString()
+          $unexpected = Get-ChildItem -LiteralPath $install -Recurse -Force | Where-Object {
+            $_.Name -match '^(credentials(\.enc)?\.json|recent-projects\.json|engine-settings\.json|userData|candidate-staging|\.env|\.git)$' -or
+            $_.Name -match '\.(p12|pfx|pem|keychain-db|sqlite)$'
+          } | Select-Object -First 1
+          if ($unexpected) { throw 'Unexpected user state or credentials inside package' }
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          $running = Start-Process -FilePath $app -PassThru
+          try {
+            do {
+              Start-Sleep -Milliseconds 200
+              $running.Refresh()
+              if ($running.HasExited) { throw "App exited before first window with $($running.ExitCode)" }
+            } until (($running.MainWindowHandle -ne 0 -and $running.MainWindowTitle -match 'Press Make') -or $timer.Elapsed.TotalSeconds -ge 60)
+            if ($running.MainWindowHandle -eq 0 -or $running.MainWindowTitle -notmatch 'Press Make') { throw 'No Press Make first window' }
+            if (!(Test-Path $env:PRESSMAKE_USER_DATA_DIR)) { throw 'Isolated profile was not created' }
+            $receipt = [ordered]@{
+              source_sha = $env:PRESSMAKE_PACKAGE_SOURCE_SHA
+              runner = 'Windows x64'
+              nsis_sha256 = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              app_asar_sha256 = (Get-FileHash -LiteralPath $asar -Algorithm SHA256).Hash.ToLowerInvariant()
+              installer_authenticode = $installerSignature
+              installed_app_authenticode = $appSignature
+              fresh_profile = $true
+              native_window_title = $running.MainWindowTitle
+              first_window_ms = $timer.ElapsedMilliseconds
+            }
+          } finally {
+            if (!$running.HasExited) {
+              [void]$running.CloseMainWindow()
+              if (!$running.WaitForExit(20000)) { throw 'Press Make did not close its test process' }
+            }
+          }
+          $uninstaller = Join-Path $install 'Uninstall Press Make.exe'
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "NSIS uninstall exited with $($uninstall.ExitCode)" }
+          $receipt['nsis_uninstall'] = $true
+          New-Item -ItemType Directory -Path 'item116-evidence' | Out-Null
+          $receipt | ConvertTo-Json | Set-Content 'item116-evidence/evidence.json'
+          Get-Content 'item116-evidence/evidence.json'
+          Copy-Item -LiteralPath $setup.FullName -Destination 'item116-evidence'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: item116-windows-x64-validation
+          path: item116-evidence/
+          if-no-files-found: error
+          retention-days: 2
