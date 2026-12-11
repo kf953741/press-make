@@ -569,6 +569,10 @@ async function measureInstantEntryInWindow(
   previewRev: number | null;
 }> {
   win.focus();
+  const contents = win.webContents;
+  const verifyOffscreenPaint = process.platform === "darwin" && contents.isOffscreen();
+  const verifyColdHomeBitmap = verifyOffscreenPaint && opts.label === "cold-keyless-2d";
+  const homeMarkerRect = { x: 12, y: 36, width: 24, height: 12 };
   // Retain a distinct marker location even when a sample reloads the Workbench.
   const markerLeft = nextWorkspaceMarkerLeft;
   nextWorkspaceMarkerLeft += 32;
@@ -639,7 +643,7 @@ async function measureInstantEntryInWindow(
         clearTimeout(timer);
         if (frame !== undefined) cancelAnimationFrame(frame);
         observer?.disconnect();
-        marker?.remove();
+        if (!ready || !${verifyColdHomeBitmap}) marker?.remove();
         resolve(ready);
       };
       const timer = setTimeout(() => finish(false), Math.max(0, readyDeadline - performance.now()));
@@ -648,7 +652,15 @@ async function measureInstantEntryInWindow(
         marker.setAttribute("aria-hidden", "true");
         marker.setAttribute("elementtiming", "pm-smoke-home-ready");
         marker.textContent = "PM";
-        marker.style.cssText = "position:fixed;left:12px;top:8px;pointer-events:none;z-index:2147483646;color:white;font:6px sans-serif";
+        if (${verifyColdHomeBitmap}) {
+          marker.id = "pm-smoke-home-presented";
+          marker.style.cssText = "position:fixed;left:${homeMarkerRect.x}px;top:${homeMarkerRect.y}px;" +
+            "width:${homeMarkerRect.width}px;height:${homeMarkerRect.height}px;" +
+            "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646;" +
+            "font:4px/4px sans-serif;color:#111";
+        } else {
+          marker.style.cssText = "position:fixed;left:12px;top:8px;pointer-events:none;z-index:2147483646;color:white;font:6px sans-serif";
+        }
         observer = new PerformanceObserver((list) => {
           if (list.getEntries().some((entry) => entry.element === marker && entry.presentationTime > 0)) finish(true);
         });
@@ -861,9 +873,21 @@ async function measureInstantEntryInWindow(
     return { ...clickPoint, viewportWidth: innerWidth, homePaintWaitMs };
   })()`)) as { x: number; y: number; viewportWidth: number; homePaintWaitMs: number };
 
-  const contents = win.webContents;
+  let homeBitmapWaitMs: number | undefined;
+  if (verifyColdHomeBitmap) {
+    // Start from the Home bitmap the compositor actually delivered on a fresh launch.
+    const started = performance.now();
+    try {
+      const image = await contents.capturePage(homeMarkerRect, { stayHidden: true });
+      if (!workspaceFrameHasMarker(image, homeMarkerRect.width, 0, 0)) {
+        throw new Error("Item 95 cold launch did not deliver a bitmap of the visible Home form");
+      }
+      homeBitmapWaitMs = Math.round((performance.now() - started) * 100) / 100;
+    } finally {
+      await contents.executeJavaScript('document.getElementById("pm-smoke-home-presented")?.remove()').catch(() => {});
+    }
+  }
   const devtools = contents.debugger;
-  const verifyOffscreenPaint = process.platform === "darwin" && contents.isOffscreen();
   devtools.attach("1.3");
   type WorkspaceBitmap = { timestamp: number; source: "offscreen-paint" | "offscreen-readback" };
   let paintTimeout: NodeJS.Timeout | undefined;
@@ -958,7 +982,7 @@ async function measureInstantEntryInWindow(
         throw new Error(`Item 95 ${opts.label}: offscreen Workspace bitmap preceded verified layout`);
       }
       console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify({
-        homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings,
+        homePaintWaitMs: inputPoint.homePaintWaitMs, homeBitmapWaitMs, ...result.timings,
         bitmapSource: offscreenBitmap.source, chromiumPresentationMs: result.workspaceMs,
       })}`);
       return { ...result, workspaceMs };
@@ -2384,19 +2408,32 @@ export async function runPackagedSmokeVerification(
             const deadline = Date.now() + 4000;
             let ratioOk = false;
             let zoomOk = false;
+            let layout = "";
+            let requestedProjection = false;
+            let previousProjection = null;
             window.__pmSmokeStageClick?.abort();
             window.__pmSmokeTrustedStageClick = false;
             while (Date.now() < deadline) {
-              zoomOk = Math.abs(window.devicePixelRatio - ${baseDpr * zoom}) < 0.02;
+              const dpr = window.devicePixelRatio;
+              zoomOk = Math.abs(dpr - ${baseDpr * zoom}) < 0.02;
               const rect = api.getStageBoxRect();
               const ratio = rect.height > 0 ? rect.width / rect.height : 0;
               ratioOk = Math.abs(ratio - (${mobile} ? 9 / 16 : 16 / 9)) <= 0.03;
               const proj = api.getLastProjection();
-              const viewportMatches = proj?.viewport &&
+              const nextLayout = zoomOk && ratioOk && !frameBox.getAnimations().some((a) => a.playState === "running")
+                ? JSON.stringify([rect.left, rect.top, rect.width, rect.height, frame.clientWidth, frame.clientHeight, dpr])
+                : "";
+              if (layout !== nextLayout) {
+                layout = nextLayout;
+                requestedProjection = false;
+              } else if (layout && !requestedProjection) {
+                // Matching iframe dimensions alone does not guarantee that Phaser has projected its resized canvas.
+                previousProjection = proj;
+                requestedProjection = true;
+                await api.requestStageProjection();
+              } else if (layout && proj !== previousProjection && proj?.viewport &&
                 Math.abs(proj.viewport.cssWidth - frame.clientWidth) <= 2 &&
-                Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2;
-              // Read the projection after the iframe has resized and its width transition has settled.
-              if (zoomOk && ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
+                Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2 && Math.abs(proj.viewport.dpr - dpr) < 0.02) {
                 const boat = proj.objects.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
                 if (boat) {
                   const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
