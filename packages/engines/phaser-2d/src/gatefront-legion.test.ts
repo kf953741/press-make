@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { AssetsManifestSchema } from "@pressmake/protocol";
 import { describe, expect, it } from "vitest";
 import {
   CAMPAIGN_STAGES,
+  FIELD_UPGRADE_POOL,
   GateRushSim,
   MAX_WEAPON_TIER,
   type GateRushTuningValues,
@@ -241,5 +244,41 @@ describe("Gatefront Legion (gate-rush) 3-Stage Campaign Deterministic Simulation
     sim.restart(42, true);
     expect(sim.state.campaign.currentStageIndex).toBe(0);
     expect(Object.keys(sim.state.upgrades.owned)).toHaveLength(0);
+  });
+
+  it("registers all 10 Option B tarot relic UI assets with verified SHA-256 digests and zero legacy SaaS card chrome", async () => {
+    const manifestRaw = JSON.parse(
+      await readFile(new URL("../templates/gate-rush/src/assets.manifest.json", import.meta.url), "utf8"),
+    );
+    const manifest = AssetsManifestSchema.parse(manifestRaw);
+    const requiredTarotSlots = [
+      "card-frame-emerald",
+      "card-frame-cyan",
+      "card-frame-gold",
+      "upgrade-crest",
+      "relic-overclock",
+      "relic-drones",
+      "relic-cryo",
+      "relic-arc",
+      "relic-piercing",
+      "relic-cluster",
+    ];
+    for (const slotId of requiredTarotSlots) {
+      const slot = manifest.slots.find((entry) => entry.slotId === slotId);
+      expect(slot, `missing manifest slot ${slotId}`).toBeDefined();
+      const bytes = await readFile(new URL(`../templates/gate-rush/${slot!.adoptedPath}`, import.meta.url));
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      expect(sha256).toBe(slot!.adoptedHash);
+    }
+
+    const mainTs = await readFile(new URL("../templates/gate-rush/src/main.ts", import.meta.url), "utf8");
+    const styleCss = await readFile(new URL("../templates/gate-rush/src/style.css", import.meta.url), "utf8");
+    expect(mainTs).not.toContain("upgradeSvgPath");
+    expect(mainTs).toContain("RELIC_CARD_CATALOG");
+    expect(styleCss).not.toContain(".gr-upgrade-card");
+    expect(styleCss).toContain(".gr-relic-card");
+    for (const spec of FIELD_UPGRADE_POOL) {
+      expect(mainTs).toContain(`"${spec.id}"`);
+    }
   });
 });

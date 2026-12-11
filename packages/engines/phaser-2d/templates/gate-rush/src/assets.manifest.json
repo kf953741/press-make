@@ -98,6 +98,156 @@
         "provider": "pressmake-curated",
         "license": "Apache-2.0"
       }
+    },
+    {
+      "slotId": "card-frame-emerald",
+      "kind": "sprite",
+      "label": "星门塔罗圣物卡翡翠稀有框",
+      "adoptedHash": "890f5268a499e45c02d6b49999b25b63b955af4a11a5b678a36fcc23e3d8031c",
+      "adoptedPath": "assets/card-frame-emerald.png",
+      "expectedWidth": 360,
+      "expectedHeight": 678,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "card-frame-cyan",
+      "kind": "sprite",
+      "label": "星门塔罗圣物卡冰蓝史诗框",
+      "adoptedHash": "86282e7ff47fdf8492908c825cf083b1eb56f48ebb0ba5a49f9f375ffe0baf2a",
+      "adoptedPath": "assets/card-frame-cyan.png",
+      "expectedWidth": 360,
+      "expectedHeight": 678,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "card-frame-gold",
+      "kind": "sprite",
+      "label": "星门塔罗圣物卡琥珀金传说框",
+      "adoptedHash": "71c2213159ffcb8ecc1001b6f02142176e8601526d6f54589617b75453b96214",
+      "adoptedPath": "assets/card-frame-gold.png",
+      "expectedWidth": 360,
+      "expectedHeight": 678,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "upgrade-crest",
+      "kind": "sprite",
+      "label": "战地强化顶部黑曜黄铜翼盾徽记",
+      "adoptedHash": "ec188f42745ea0c3a6e9ef936761a7f59481144b1264ba7c269d5cb299d6fd3d",
+      "adoptedPath": "assets/upgrade-crest.png",
+      "expectedWidth": 520,
+      "expectedHeight": 152,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-overclock",
+      "kind": "sprite",
+      "label": "战术超频圣物全彩插画",
+      "adoptedHash": "217cac434407c4d75abb2f273ae633676b05f8d88ae45c6a337d027d775c28ca",
+      "adoptedPath": "assets/relic-overclock.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-drones",
+      "kind": "sprite",
+      "label": "护卫无人机圣物全彩插画",
+      "adoptedHash": "d3e2f14ac1adbe9e4e2c2a0ea548f6f500c4502ba58ba37059a681f15f2d836b",
+      "adoptedPath": "assets/relic-drones.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-cryo",
+      "kind": "sprite",
+      "label": "霜冻弹头圣物全彩插画",
+      "adoptedHash": "d604ed2cf55ec9709a947337f73ccc8fd6284915be6c3ebab284c9959ffff22a",
+      "adoptedPath": "assets/relic-cryo.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-arc",
+      "kind": "sprite",
+      "label": "连锁电弧圣物全彩插画",
+      "adoptedHash": "7d4696bccdef7dd913a67553ea26dd3a78b04f2c06b39c127464f17f7ec28f31",
+      "adoptedPath": "assets/relic-arc.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-piercing",
+      "kind": "sprite",
+      "label": "穿透光束圣物全彩插画",
+      "adoptedHash": "447b239b8c9d618727fcc472adf5cc9367453bf0e20f796545cb9868f471c4ff",
+      "adoptedPath": "assets/relic-piercing.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "slotId": "relic-cluster",
+      "kind": "sprite",
+      "label": "爆裂弹幕圣物全彩插画",
+      "adoptedHash": "e2ec90e270e4a1421fada509135b96488c1a6d47a534dce9ffd7e3eb4f40d2d1",
+      "adoptedPath": "assets/relic-cluster.webp",
+      "expectedWidth": 320,
+      "expectedHeight": 426,
+      "maxAspectDelta": 0.15,
+      "provenance": {
+        "source": "generated",
+        "provider": "pressmake-curated",
+        "license": "Apache-2.0"
+      }
     }
   ]
 }

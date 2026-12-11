@@ -49,6 +49,105 @@ const assetUrls: GateRushAssetUrls = {
   tacticalBarrel: findAssetUrl("tactical-barrel"),
 };
 
+type RelicRarity = "emerald" | "cyan" | "gold";
+type RelicTextRun = string | { readonly num: string };
+interface RelicCardVisual {
+  readonly rarity: RelicRarity;
+  readonly frameSlot: "card-frame-emerald" | "card-frame-cyan" | "card-frame-gold";
+  readonly artSlot:
+    | "relic-overclock"
+    | "relic-drones"
+    | "relic-cryo"
+    | "relic-arc"
+    | "relic-piercing"
+    | "relic-cluster";
+  readonly titleZh: string;
+  readonly titleEn: string;
+  readonly linesZh: readonly [readonly RelicTextRun[], readonly RelicTextRun[]];
+  readonly linesEn: readonly [readonly RelicTextRun[], readonly RelicTextRun[]];
+}
+
+const RELIC_CARD_CATALOG: Readonly<Record<string, RelicCardVisual>> = {
+  "tactical-overclock": {
+    rarity: "emerald",
+    frameSlot: "card-frame-emerald",
+    artSlot: "relic-overclock",
+    titleZh: "战术超频",
+    titleEn: "Overclock",
+    linesZh: [["冷却 ", { num: "-28%" }], ["威力 ", { num: "+30%" }]],
+    linesEn: [[{ num: "-28%" }, " CD"], [{ num: "+30%" }, " Power"]],
+  },
+  "escort-drones": {
+    rarity: "emerald",
+    frameSlot: "card-frame-emerald",
+    artSlot: "relic-drones",
+    titleZh: "护卫无人机",
+    titleEn: "Escort Drones",
+    linesZh: [["召唤 ", { num: "+2" }, " 僚机"], ["自动环绕齐射"]],
+    linesEn: [[{ num: "+2" }, " Orbiting"], ["Auto-Drones"]],
+  },
+  "cryo-rounds": {
+    rarity: "cyan",
+    frameSlot: "card-frame-cyan",
+    artSlot: "relic-cryo",
+    titleZh: "霜冻弹头",
+    titleEn: "Cryo Rounds",
+    linesZh: [["敌潮与巨神"], ["减速 ", { num: "30%" }]],
+    linesEn: [["Slows Foes"], ["& Boss ", { num: "30%" }]],
+  },
+  "arc-lightning": {
+    rarity: "cyan",
+    frameSlot: "card-frame-cyan",
+    artSlot: "relic-arc",
+    titleZh: "连锁电弧",
+    titleEn: "Arc Chain",
+    linesZh: [["命中触发跳电"], ["连锁重创敌群"]],
+    linesEn: [["Hits Arc Bolt"], ["Chain Damage"]],
+  },
+  "piercing-bolts": {
+    rarity: "gold",
+    frameSlot: "card-frame-gold",
+    artSlot: "relic-piercing",
+    titleZh: "穿透光束",
+    titleEn: "Piercing",
+    linesZh: [["弹道穿透"], [{ num: "+1" }, " 目标"]],
+    linesEn: [["Bolts Pierce"], [{ num: "+1" }, " Target"]],
+  },
+  "cluster-salvo": {
+    rarity: "gold",
+    frameSlot: "card-frame-gold",
+    artSlot: "relic-cluster",
+    titleZh: "爆裂弹幕",
+    titleEn: "Cluster Salvo",
+    linesZh: [["每轮齐射追加"], [{ num: "+2" }, " 侧翼散弹"]],
+    linesEn: [[{ num: "+2" }, " Angled"], ["Flank Bolts"]],
+  },
+};
+
+const tarotUiSlotIds = [
+  "upgrade-crest",
+  "card-frame-emerald",
+  "card-frame-cyan",
+  "card-frame-gold",
+  "relic-overclock",
+  "relic-drones",
+  "relic-cryo",
+  "relic-arc",
+  "relic-piercing",
+  "relic-cluster",
+] as const;
+const preloadedTarotImages: HTMLImageElement[] = [];
+for (const slotId of tarotUiSlotIds) {
+  const url = findAssetUrl(slotId);
+  if (url) {
+    const img = new Image();
+    img.decoding = "async";
+    img.src = url;
+    preloadedTarotImages.push(img);
+  }
+}
+void preloadedTarotImages;
+
 const sim = new GateRushSim(initialValues, initialSeed);
 try {
   const storedUnlocked = Number.parseInt(window.localStorage.getItem(STORAGE_UNLOCK_KEY) ?? "1", 10);
@@ -128,13 +227,21 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * 23;
 const BOSS_REVEAL_DIST = 980;
 
 // Apply initial localized static text
+shellEl.setAttribute("data-locale", locale);
 document.getElementById("menu-eyebrow")!.textContent = copy.eyebrow;
 document.getElementById("menu-title")!.textContent = copy.gameTitle;
 document.getElementById("menu-lead")!.textContent = copy.gameLead;
 document.getElementById("btn-start")!.textContent = copy.deployCta;
-document.getElementById("upgrade-eyebrow")!.textContent = copy.upgradeEyebrow;
 document.getElementById("upgrade-title")!.textContent = copy.upgradeTitle;
 document.getElementById("upgrade-subtitle")!.textContent = copy.upgradeSubtitle;
+document.getElementById("upgrade-hint")!.textContent = copy.upgradeHint;
+const crestUrl = findAssetUrl("upgrade-crest");
+if (crestUrl) {
+  const upgradeCrestEl = document.getElementById("upgrade-crest") as HTMLImageElement | null;
+  if (upgradeCrestEl) upgradeCrestEl.src = crestUrl;
+  const endCrestEl = document.getElementById("end-crest") as HTMLImageElement | null;
+  if (endCrestEl) endCrestEl.src = crestUrl;
+}
 document.getElementById("end-lbl-score")!.textContent = copy.statScore;
 document.getElementById("end-lbl-squad")!.textContent = copy.statSquad;
 document.getElementById("end-lbl-peak")!.textContent = copy.statPeak;
@@ -231,21 +338,20 @@ function syncMuteButton(): void {
   muteBtnEl.setAttribute("aria-pressed", muted ? "true" : "false");
 }
 
-function upgradeSvgPath(iconKey: string): string {
-  switch (iconKey) {
-    case "pierce":
-      return '<path d="M5 19 19 5M12 5h7v7" />';
-    case "arc":
-      return '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />';
-    case "cryo":
-      return '<path d="M12 2v20M4.93 6.93l14.14 10.14M19.07 6.93 4.93 17.07" />';
-    case "drone":
-      return '<polygon points="12 3 21 12 12 21 3 12 12 3" /><circle cx="12" cy="12" r="2.2" />';
-    case "cluster":
-      return '<path d="M12 19V5M6 15l6-10 6 10" />';
-    default:
-      return '<circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" />';
+function buildPlaqueLine(runs: readonly RelicTextRun[]): HTMLSpanElement {
+  const lineEl = document.createElement("span");
+  lineEl.className = "gr-relic-line";
+  for (const run of runs) {
+    if (typeof run === "string") {
+      lineEl.appendChild(document.createTextNode(run));
+    } else {
+      const strong = document.createElement("strong");
+      strong.className = "gr-relic-num";
+      strong.textContent = run.num;
+      lineEl.appendChild(strong);
+    }
   }
+  return lineEl;
 }
 
 function renderStageSelector(): void {
@@ -291,8 +397,7 @@ function renderStageSelector(): void {
 
 function renderUpgradeCards(): void {
   const offered = sim.getOfferedUpgrades();
-  const isTouch = isTouchDeviceViewport();
-  const key = `${sim.state.phase}:${isTouch}:${offered.map((u) => `${u.id}:${sim.getUpgradeStacks(u.id)}`).join(",")}`;
+  const key = `${sim.state.phase}:${locale}:${offered.map((u) => `${u.id}:${sim.getUpgradeStacks(u.id)}`).join(",")}`;
   if (key === lastRenderedUpgradeKey) return;
   lastRenderedUpgradeKey = key;
   upgradeCardsEl.replaceChildren();
@@ -300,26 +405,64 @@ function renderUpgradeCards(): void {
 
   offered.forEach((spec, idx) => {
     const currentStack = sim.getUpgradeStacks(spec.id);
+    const visual = RELIC_CARD_CATALOG[spec.id] ?? RELIC_CARD_CATALOG["tactical-overclock"]!;
+    const title = locale === "en-US" ? visual.titleEn : visual.titleZh;
+    const descFull = locale === "en-US" ? spec.description : spec.descriptionZh;
+    const lines = locale === "en-US" ? visual.linesEn : visual.linesZh;
+
     const card = document.createElement("button");
     card.type = "button";
-    card.className = "gr-upgrade-card";
+    card.className = "gr-relic-card";
     card.dataset.upgradeId = spec.id;
+    card.dataset.rarity = visual.rarity;
+    card.dataset.featured = idx === 1 ? "true" : "false";
     card.dataset.hotkey = String(idx + 1);
-    const badgeHtml = currentStack > 0
-      ? `<span class="gr-upgrade-key">${copy.stackLabel(currentStack)} → ${copy.stackLabel(currentStack + 1)}</span>`
-      : isTouch
-        ? ""
-        : `<span class="gr-upgrade-key gr-upgrade-key-hotkey">[${idx + 1}]</span>`;
-    card.innerHTML = `
-      <div class="gr-upgrade-card-top">
-        <span class="gr-upgrade-icon" style="color:${spec.accentColor}">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${upgradeSvgPath(spec.iconKey)}</svg>
-        </span>
-        ${badgeHtml}
-      </div>
-      <div class="gr-upgrade-name">${locale === "en-US" ? spec.name : spec.nameZh}</div>
-      <div class="gr-upgrade-desc">${locale === "en-US" ? spec.description : spec.descriptionZh}</div>
-    `;
+    card.setAttribute("aria-label", `${title}: ${descFull}`);
+
+    // Layer 1: Full-color 3:4 relic illustration tucked tightly inside the arch window
+    const artWindow = document.createElement("span");
+    artWindow.className = "gr-relic-art-window";
+    artWindow.setAttribute("aria-hidden", "true");
+    const artUrl = findAssetUrl(visual.artSlot);
+    if (artUrl) {
+      const artImg = document.createElement("img");
+      artImg.className = "gr-relic-art";
+      artImg.src = artUrl;
+      artImg.alt = "";
+      artImg.decoding = "async";
+      artWindow.appendChild(artImg);
+    }
+
+    // Layer 2: Transparent sculpted tarot relic frame with hollow arch & obsidian inscription plaque
+    const frameImg = document.createElement("img");
+    frameImg.className = "gr-relic-frame";
+    const frameUrl = findAssetUrl(visual.frameSlot);
+    if (frameUrl) frameImg.src = frameUrl;
+    frameImg.alt = "";
+    frameImg.decoding = "async";
+    frameImg.setAttribute("aria-hidden", "true");
+
+    // Layer 3: Precision-aligned title ribbon + two-line inscription plaque
+    const titleBand = document.createElement("span");
+    titleBand.className = "gr-relic-title-band";
+    const titleEl = document.createElement("span");
+    titleEl.className = "gr-relic-title";
+    titleEl.textContent = title;
+    titleBand.appendChild(titleEl);
+
+    const plaque = document.createElement("span");
+    plaque.className = "gr-relic-plaque";
+    plaque.append(buildPlaqueLine(lines[0]), buildPlaqueLine(lines[1]));
+
+    card.append(artWindow, frameImg, titleBand, plaque);
+
+    if (currentStack > 0) {
+      const stackBadge = document.createElement("span");
+      stackBadge.className = "gr-relic-stack";
+      stackBadge.textContent = copy.stackLabel(currentStack + 1);
+      card.appendChild(stackBadge);
+    }
+
     card.addEventListener("click", () => {
       pickFieldUpgrade(spec.id);
     });
@@ -379,10 +522,6 @@ function syncUI(dtMs = 16): void {
   const controlsHint = document.getElementById("controls-hint");
   if (controlsHint) {
     controlsHint.textContent = isTouchDeviceViewport() ? copy.controlsHintMobile : copy.controlsHintDesktop;
-  }
-  const upgradeSubEl = document.getElementById("upgrade-subtitle");
-  if (upgradeSubEl) {
-    upgradeSubEl.textContent = isTouchDeviceViewport() ? copy.upgradeSubtitleMobile : copy.upgradeSubtitle;
   }
 
   renderStageSelector();
@@ -796,6 +935,7 @@ declare global {
       activateSkill?(skillId: "volley" | "orbital" | "aegis"): void;
       selectUpgrade?(upgradeId: string): void;
       selectStage?(stageIndex: number): boolean;
+      previewUpgradeDraft?(upgradeIds?: readonly string[]): void;
     };
   }
 }
@@ -902,6 +1042,20 @@ window.__PRESSMAKE__ = {
       syncUI(0);
     }
     return ok;
+  },
+  previewUpgradeDraft(upgradeIds?: readonly string[]) {
+    if (sim.state.phase === "menu") {
+      sim.start();
+      sim.step({ left: false, right: false, boost: false });
+    }
+    const validIds = (upgradeIds ?? ["tactical-overclock", "cryo-rounds", "piercing-bolts"]).filter((id) =>
+      FIELD_UPGRADE_POOL.some((spec) => spec.id === id),
+    );
+    sim.state.upgrades.offeredIds = validIds.length > 0 ? validIds.slice(0, 3) : ["tactical-overclock", "cryo-rounds", "piercing-bolts"];
+    sim.state.phase = "upgrade";
+    lastRenderedUpgradeKey = "";
+    phaserScene.syncPresentationToSim();
+    syncUI(0);
   },
 };
 
