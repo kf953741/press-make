@@ -23,15 +23,15 @@
     }
   ],
   "visualDirection": {
-    "palette": ["#080A1C", "#2EF8FF", "#FF2E93", "#FF6B2B", "#FFD94A"],
-    "camera": "120Hz dual-snapshot interpolated side-scrolling follow camera with forward look-ahead and 5-layer neon rain-night skyline parallax",
+    "palette": ["#121329", "#38F2FF", "#FF56A0", "#FF6B2B", "#FFD859"],
+    "camera": "120Hz dual-snapshot interpolated side-scrolling follow camera with forward look-ahead and seamless rain-night cyberpunk skyline parallax",
     "readabilityHierarchy": [
-      "Cyber red-scarf fox runner with glowing cyan visor and multi-node physics scarf trail",
-      "Spinning golden/magenta star coins, cyan dash crystals, emerald jump pads & Neon Portal goal",
-      "Rain-slicked steel-masonry rooftops with glowing neon edge trims, water towers, AC units & steam vents",
-      "5-layer depth parallax: twilight indigo-magenta sky + pixel moon, distant megatowers with hover-cars, midground neon signs, and slanted rain with rooftop splashes"
+      "Curated pixel-art cyber red-scarf fox runner with glowing cyan visor, coral-cyan translucent dash afterimages and luminous cyan shockwave ring",
+      "Curated pixel-art dash recharge crystals, glowing coil jump pads, swirling neon vortex portal & 5-pointed golden pixel stars",
+      "Weathered urban brick and wet slate rooftops with cyan neon edge trim, rain puddle reflections, AC units, whirlybird steam vents & sagging power lines",
+      "Seamless curated nocturnal cyberpunk skyline with crescent moon, rain streaks, rooftop splash ripples and subtle distant traffic glints"
     ],
-    "uiSafeZones": "Keep center 75% playfield clear; compact cyber-glass HUD top corners; ergonomic touch buttons lower corners.",
+    "uiSafeZones": "Keep >94% viewport open; Celeste-grade frameless floating top typography over soft atmospheric gradient scrim (zero black pill boxes); airy frosted-glass touch controls along lower safe edge on mobile.",
     "referenceAssetHashes": []
   },
   "audioDirection": {

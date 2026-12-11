@@ -13,56 +13,76 @@
 
     <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
       <div class="title-card">
-        <div class="eyebrow">PIXEL DASH // NEON ROOFTOP SPEEDRUN</div>
+        <div class="eyebrow">PIXEL DASH // NEON ROOFTOP</div>
         <h1 class="game-title">像素跃迁</h1>
-        <p class="game-lead">化身霓虹夜行赤狐飞越赛博雨夜天际线——衔接八向空中冲刺、充能水晶、蹬墙反跃与弹跳弹簧，冲破终点传送门！</p>
-        <button id="btn-start" type="button" class="btn-primary">跃入霓虹夜空</button>
+        <p class="game-lead">在雨夜霓虹天际线间飞跃冲刺——串联充能水晶、弹跳弹簧与蹬墙反跃，冲破终点漩涡传送门。</p>
+        <button id="btn-start" type="button" class="btn-primary" data-pressmake-start="true" data-pm-control="start">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M7 4.5v15l12.5-7.5L7 4.5Z"/>
+          </svg>
+          <span>跃入霓虹夜空</span>
+        </button>
         <div class="controls-hint">
-          <span><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> 奔跑·贴壁</span>
-          <span><kbd>Space</kbd> / <kbd>W</kbd> 跳跃·蹬墙跳</span>
-          <span><kbd>Shift</kbd> / <kbd>X</kbd> 八向冲刺</span>
-          <span><kbd>R</kbd> 极速重开</span>
+          <span><kbd>A</kbd><kbd>D</kbd> 奔跑·贴壁</span>
+          <span><kbd>Space</kbd> 跳跃·蹬墙</span>
+          <span><kbd>Shift</kbd> 八向冲刺</span>
+          <span><kbd>R</kbd> 重开</span>
         </div>
       </div>
     </section>
 
     <section id="hud" class="hud" aria-label="Gameplay HUD" hidden>
-      <div class="hud-left">
-        <div class="hud-pill hud-coins" aria-label="星币进度">
-          <span class="coin-dot"></span>
-          <span id="hud-lanterns">0 / 18</span>
+      <div class="pd-scrim-top" aria-hidden="true"></div>
+      <div class="hud-bar">
+        <div class="hud-left">
+          <div class="pd-metric" data-pm-hud="stars" aria-label="星币进度">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="#ffd859" aria-hidden="true">
+              <path d="M12 2.5 14.9 8.6l6.7.9-4.9 4.7 1.2 6.6L12 17.6 6.1 20.8l1.2-6.6-4.9-4.7 6.7-.9L12 2.5Z"/>
+            </svg>
+            <span id="hud-lanterns" class="pd-star-readout">
+              <span id="hud-lanterns-num" class="pd-val">0</span>
+              <span id="hud-lanterns-total" class="pd-val-muted">/ 18</span>
+            </span>
+          </div>
+          <span class="pd-divider" aria-hidden="true"></span>
+          <span id="hud-timer" class="pd-timer" data-pm-hud="timer" aria-label="速通计时">00:00.00</span>
+          <span id="hud-combo" class="pd-combo" data-pm-hud="combo" hidden>×2 CHAIN</span>
         </div>
-        <div class="hud-pill hud-timer" aria-label="速通计时">
-          <span id="hud-timer">00:00.00</span>
+
+        <div class="hud-right">
+          <div id="hud-hull" class="pd-hearts" data-pm-hud="hull" aria-label="生命">
+            <svg class="pd-heart" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35 10.55 20C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35Z"/></svg>
+            <svg class="pd-heart" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35 10.55 20C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35Z"/></svg>
+            <svg class="pd-heart" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21.35 10.55 20C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35Z"/></svg>
+          </div>
+          <div class="pd-dash-wrap" data-pm-hud="dash" aria-label="冲刺能量">
+            <span class="pd-dash-label">DASH</span>
+            <div class="pd-dash-bar"><div id="hud-boost-fill" class="pd-dash-fill"></div></div>
+          </div>
+          <div class="pd-top-icons">
+            <button id="btn-mute" type="button" class="hud-icon-btn" data-pm-control="mute" title="音效开关 (M)" aria-label="静音">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path id="mute-waves" d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path id="mute-slash" d="M22 9l-6 6M16 9l6 6" style="display:none"/>
+              </svg>
+            </button>
+            <button id="btn-hud-restart" type="button" class="hud-icon-btn" data-pm-control="restart" data-pm-action="restart" title="极速重开 (R)" aria-label="重开">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                <path d="M3 3v5h5"/>
+              </svg>
+            </button>
+          </div>
         </div>
-        <div class="hud-pill hud-score-pill" aria-label="得分">
-          <span id="hud-score">0</span>
-          <small>PT</small>
-          <span id="hud-combo" class="combo-badge" hidden>×2</span>
-        </div>
-        <div class="hud-pill hull" id="hud-hull" aria-label="护盾">♥♥♥</div>
-      </div>
-      <div class="hud-right">
-        <div class="hud-pill boost-meter" aria-label="冲刺能量">
-          <span class="boost-label">DASH</span>
-          <div class="bar"><div id="hud-boost-fill" class="bar-fill"></div></div>
-        </div>
-        <button id="btn-mute" type="button" class="hud-icon-btn" title="音效开关 (M)" aria-label="静音">
-          <svg class="icon-svg" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
-            <path d="M3 8h3l4-4v12l-4-4H3z" />
-            <path id="mute-waves" d="M13 7.2a4 4 0 0 1 0 5.6M15.4 5a7 7 0 0 1 0 10" />
-            <path id="mute-slash" d="M13 7l5 6M18 7l-5 6" style="display:none" />
-          </svg>
-        </button>
-        <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="极速重开 (R)" aria-label="重开">↻</button>
       </div>
       <div id="hud-toast" class="hud-toast" hidden></div>
     </section>
 
     <section id="overlay-upgrade" class="overlay overlay-center" aria-label="Choose Upgrade" hidden>
       <div class="modal-card">
-        <div class="eyebrow">SKYLINE RELAY // 选择霓虹模块</div>
-        <h2>赛博轻功芯片强化</h2>
+        <div class="eyebrow">SKYLINE RELAY // 选择强化模块</div>
+        <h2>赛博轻功芯片</h2>
         <div id="upgrade-list" class="upgrade-grid"></div>
       </div>
     </section>
@@ -82,7 +102,7 @@
             <strong id="end-time">00:00.00</strong>
           </div>
           <div class="metric-cell">
-            <span class="metric-label">数据星币</span>
+            <span class="metric-label">星光收集</span>
             <strong id="end-coins">0 / 18</strong>
           </div>
           <div class="metric-cell">
@@ -92,19 +112,44 @@
         </div>
         <p id="end-stats" class="end-stats"></p>
         <div class="end-actions">
-          <button id="btn-restart" type="button" class="btn-primary">极速刷榜 (R)</button>
+          <button id="btn-restart" type="button" class="btn-primary" data-pm-control="restart">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+              <path d="M3 3v5h5"/>
+            </svg>
+            <span>极速刷榜 (R)</span>
+          </button>
         </div>
       </div>
     </section>
 
     <div id="touch-controls" class="touch-controls" hidden>
+      <div id="touch-hint" class="touch-whisper" hidden>轻触移动 · 右侧跳跃或冲刺</div>
       <div class="touch-left">
-        <button id="touch-left" type="button" class="touch-btn" aria-label="向左">◀</button>
-        <button id="touch-right" type="button" class="touch-btn" aria-label="向右">▶</button>
+        <button id="touch-left" type="button" class="touch-btn" data-pm-control="move-left" data-pm-action="move-left" aria-label="向左">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 18l-6-6 6-6"/>
+          </svg>
+        </button>
+        <button id="touch-right" type="button" class="touch-btn" data-pm-control="move-right" data-pm-action="move-right" aria-label="向右">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18l6-6-6-6"/>
+          </svg>
+        </button>
       </div>
       <div class="touch-actions">
-        <button id="touch-dash" type="button" class="touch-btn touch-dash" aria-label="冲刺">冲刺</button>
-        <button id="touch-boost" type="button" class="touch-btn touch-boost" aria-label="跳跃">跳跃</button>
+        <button id="touch-dash" type="button" class="touch-btn touch-dash" data-pm-control="dash" data-pm-action="boost" aria-label="冲刺">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M13 2 4.5 13.5h6.2L9.5 22l9.5-12h-6.4L13 2Z"/>
+          </svg>
+          <span>冲刺</span>
+        </button>
+        <button id="touch-boost" type="button" class="touch-btn touch-boost" data-pm-control="jump" aria-label="跳跃">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 15l-6-6-6 6"/>
+          </svg>
+          <span>跳跃</span>
+        </button>
       </div>
     </div>
   </main>

@@ -2,7 +2,7 @@ import Phaser from "phaser";
 import assetsManifest from "./assets.manifest.json";
 import configFile from "./config.json";
 import { DashAudio } from "./game/audio.js";
-import { PixelDashScene } from "./game/phaserScene.js";
+import { PixelDashScene, type PixelDashAssetUrls } from "./game/phaserScene.js";
 import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBridge.js";
 import {
   DASH_UPGRADES,
@@ -23,8 +23,23 @@ if (requestedScene !== null && requestedScene !== "rooftop-run") {
   throw new Error(`Unknown Pixel Dash scene "${requestedScene}" (expected "rooftop-run")`);
 }
 
-const heroSlot = assetsManifest.slots.find((s) => s.slotId === "hero-fox");
-const backdropSlot = assetsManifest.slots.find((s) => s.slotId === "title-backdrop");
+const findSlot = (slotId: string) => assetsManifest.slots.find((s) => s.slotId === slotId);
+const heroSlot = findSlot("hero-fox");
+const heroDashSlot = findSlot("hero-fox-dash");
+const skylineSlot = findSlot("skyline-bg");
+const crystalSlot = findSlot("dash-crystal");
+const jumpPadSlot = findSlot("jump-pad");
+const portalSlot = findSlot("neon-portal");
+const backdropSlot = findSlot("title-backdrop");
+
+const sceneAssetUrls: PixelDashAssetUrls = {
+  ...(heroSlot ? { heroUrl: `./${heroSlot.adoptedPath}` } : {}),
+  ...(heroDashSlot ? { heroDashUrl: `./${heroDashSlot.adoptedPath}` } : {}),
+  ...(skylineSlot ? { skylineUrl: `./${skylineSlot.adoptedPath}` } : {}),
+  ...(crystalSlot ? { crystalUrl: `./${crystalSlot.adoptedPath}` } : {}),
+  ...(jumpPadSlot ? { jumpPadUrl: `./${jumpPadSlot.adoptedPath}` } : {}),
+  ...(portalSlot ? { portalUrl: `./${portalSlot.adoptedPath}` } : {}),
+};
 
 const sim = new PixelDashSim(initialValues, initialSeed);
 const audio = new DashAudio();
@@ -86,12 +101,13 @@ const upgradeEl = document.getElementById("overlay-upgrade")!;
 const upgradeListEl = document.getElementById("upgrade-list")!;
 const endEl = document.getElementById("overlay-end")!;
 const touchEl = document.getElementById("touch-controls")!;
+const touchHintEl = document.getElementById("touch-hint")!;
 
-const lanternsEl = document.getElementById("hud-lanterns")!;
+const lanternsNumEl = document.getElementById("hud-lanterns-num")!;
+const lanternsTotalEl = document.getElementById("hud-lanterns-total")!;
 const timerEl = document.getElementById("hud-timer")!;
-const scoreEl = document.getElementById("hud-score")!;
 const comboEl = document.getElementById("hud-combo")!;
-const hullEl = document.getElementById("hud-hull")!;
+const heartEls = Array.from(document.querySelectorAll<SVGElement>("#hud-hull .pd-heart"));
 const boostFillEl = document.getElementById("hud-boost-fill")!;
 const toastEl = document.getElementById("hud-toast")!;
 const muteBtnEl = document.getElementById("btn-mute")!;
@@ -114,6 +130,34 @@ function showToast(msg: string): void {
   toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 1400);
 }
 
+let touchHintTimer: number | undefined;
+let touchHintDismissed = false;
+function dismissTouchHint(): void {
+  touchHintDismissed = true;
+  if (touchHintTimer) {
+    window.clearTimeout(touchHintTimer);
+    touchHintTimer = undefined;
+  }
+  touchHintEl.hidden = true;
+  touchHintEl.classList.remove("is-fading");
+}
+
+function triggerTouchHint(): void {
+  const isTouchViewport = window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
+  if (!isTouchViewport) return;
+  touchHintDismissed = false;
+  touchHintEl.classList.remove("is-fading");
+  touchHintEl.hidden = false;
+  if (touchHintTimer) window.clearTimeout(touchHintTimer);
+  touchHintTimer = window.setTimeout(() => {
+    touchHintEl.classList.add("is-fading");
+    touchHintTimer = window.setTimeout(() => {
+      touchHintEl.hidden = true;
+      touchHintEl.classList.remove("is-fading");
+    }, 320);
+  }, 2000);
+}
+
 function syncMuteUI(): void {
   const muted = audio.isMuted();
   muteBtnEl.dataset.muted = String(muted);
@@ -122,25 +166,41 @@ function syncMuteUI(): void {
   if (muteSlashEl) muteSlashEl.style.display = muted ? "" : "none";
 }
 
+let lastPhase = sim.state.phase;
+
 function syncUI(): void {
   const s = sim.state;
+  const phaseChanged = s.phase !== lastPhase;
+  lastPhase = s.phase;
+
   shellEl.setAttribute("data-phase", s.phase);
   menuEl.hidden = s.phase !== "menu";
   hudEl.hidden = s.phase === "menu";
   upgradeEl.hidden = s.phase !== "upgrade";
   endEl.hidden = s.phase !== "cleared" && s.phase !== "failed";
-  touchEl.hidden = !(s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0));
+  const showTouch = s.phase === "playing" && (window.innerWidth <= 768 || navigator.maxTouchPoints > 0);
+  touchEl.hidden = !showTouch;
 
-  lanternsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
+  if (phaseChanged && s.phase === "playing") {
+    triggerTouchHint();
+  } else if (!showTouch && !touchHintDismissed) {
+    touchHintEl.hidden = true;
+  }
+
+  lanternsNumEl.textContent = String(s.lanternsCollected);
+  lanternsTotalEl.textContent = `/ ${s.totalLanterns}`;
   timerEl.textContent = formatSpeedrunTime(s.speedrunMs);
-  scoreEl.textContent = String(s.score);
+
   if (s.combo > 1) {
-    comboEl.textContent = `×${s.combo}`;
+    comboEl.textContent = `×${s.combo} CHAIN`;
     comboEl.hidden = false;
   } else {
     comboEl.hidden = true;
   }
-  hullEl.textContent = "♥".repeat(s.hull) + "♡".repeat(Math.max(0, s.maxHull - s.hull));
+
+  for (let i = 0; i < heartEls.length; i++) {
+    heartEls[i]!.classList.toggle("is-empty", i >= s.hull);
+  }
   boostFillEl.style.width = `${Math.round(sim.boostCharge * 100)}%`;
 
   if (s.phase === "cleared") {
@@ -152,7 +212,7 @@ function syncUI(): void {
     endTimeEl.textContent = formatSpeedrunTime(s.speedrunMs);
     endCoinsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
     endDeathsEl.textContent = String(s.deaths);
-    endStatsEl.textContent = `最终得分 ${s.score} · 评级 ${grade} 级 — 按 R 立即刷新个人速通纪录！`;
+    endStatsEl.textContent = `最终得分 ${s.score} · 评级 ${grade} 级 — 按 R 立即刷新个人速通纪录。`;
   } else if (s.phase === "failed") {
     endEyebrowEl.textContent = "SIGNAL LOST // RETRY";
     endTitleEl.textContent = "护盾耗尽 · 连接中断";
@@ -161,7 +221,7 @@ function syncUI(): void {
     endTimeEl.textContent = formatSpeedrunTime(s.speedrunMs);
     endCoinsEl.textContent = `${s.lanternsCollected} / ${s.totalLanterns}`;
     endDeathsEl.textContent = String(s.deaths);
-    endStatsEl.textContent = `本局得分 ${s.score} · 收集 ${s.lanternsCollected}/${s.totalLanterns} 枚数据星币，调整冲刺节奏再冲一局！`;
+    endStatsEl.textContent = `本局得分 ${s.score} · 收集 ${s.lanternsCollected}/${s.totalLanterns} 枚星光，调整冲刺节奏再冲一局。`;
   }
 }
 
@@ -198,15 +258,18 @@ const phaserScene = new PixelDashScene(
   sim,
   readInputs,
   handleEvents,
-  heroSlot ? `./${heroSlot.adoptedPath}` : undefined,
+  sceneAssetUrls,
 );
 
 if (backdropSlot) {
   menuEl.dataset.backdropHash = backdropSlot.adoptedHash;
-  // Let the live animated rain-soaked neon rooftop shine on the built-in procedural template,
-  // while immediately adopting any custom creator-generated poster from Assets Workshop.
-  if (backdropSlot.provenance?.source && backdropSlot.provenance.source !== "procedural") {
-    menuEl.style.backgroundImage = `linear-gradient(95deg, rgba(8, 10, 28, 0.88), rgba(14, 14, 42, 0.25)), url("./${backdropSlot.adoptedPath}")`;
+  // Let the live animated rain-night rooftop world shine on the curated template,
+  // while immediately adopting any custom creator-replaced poster from Assets Workshop.
+  const isBuiltInCurated =
+    backdropSlot.provenance?.source === "procedural" ||
+    backdropSlot.provenance?.provider === "pressmake-curated";
+  if (!isBuiltInCurated) {
+    menuEl.style.backgroundImage = `linear-gradient(96deg, rgba(8, 10, 24, 0.84), rgba(14, 14, 42, 0.25)), url("./${backdropSlot.adoptedPath}")`;
     menuEl.style.backgroundSize = "cover";
     menuEl.style.backgroundPosition = "center";
   }
@@ -217,7 +280,7 @@ const game = new Phaser.Game({
   parent: "phaser-root",
   width: window.innerWidth,
   height: window.innerHeight,
-  backgroundColor: "#080a1c",
+  backgroundColor: "#121329",
   pixelArt: true,
   scale: { mode: Phaser.Scale.RESIZE, autoCenter: Phaser.Scale.CENTER_BOTH },
   scene: [phaserScene],
@@ -295,8 +358,16 @@ window.addEventListener("keyup", (e) => {
 
 function bindTouch(id: string, key: "touchLeft" | "touchRight" | "touchJump"): void {
   const el = document.getElementById(id)!;
-  const on = (e: Event) => { if (e.cancelable) e.preventDefault(); audio.unlock(); keyState[key] = true; };
-  const off = (e: Event) => { if (e.cancelable) e.preventDefault(); keyState[key] = false; };
+  const on = (e: Event) => {
+    if (e.cancelable) e.preventDefault();
+    audio.unlock();
+    dismissTouchHint();
+    keyState[key] = true;
+  };
+  const off = (e: Event) => {
+    if (e.cancelable) e.preventDefault();
+    keyState[key] = false;
+  };
   el.addEventListener("pointerdown", on);
   el.addEventListener("pointerup", off);
   el.addEventListener("pointercancel", off);
@@ -312,10 +383,25 @@ bindTouch("touch-boost", "touchJump");
 document.getElementById("touch-dash")!.addEventListener("pointerdown", (e) => {
   if (e.cancelable) e.preventDefault();
   audio.unlock();
+  dismissTouchHint();
   queueDash();
 });
 
+// Clean-cover hook for Studio cover captures
+window.addEventListener("pressmake:capture-clean-cover", (ev: Event) => {
+  const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+  const active = Boolean(detail?.active);
+  if (active) {
+    shellEl.dataset.cleanCover = "true";
+  } else {
+    delete shellEl.dataset.cleanCover;
+  }
+});
+
 window.addEventListener("blur", clearInputs);
+window.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearInputs();
+});
 window.addEventListener("resize", () => syncUI());
 syncMuteUI();
 syncUI();
