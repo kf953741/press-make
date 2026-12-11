@@ -4,8 +4,8 @@
     {
       "slotId": "hero-fox",
       "kind": "sprite",
-      "label": "像素红围巾小狐狸",
-      "adoptedHash": "f4e65b34b0e0b4f33afac546f12f14492c04036759ea6a3ff33bc4d08e049983",
+      "label": "赛博红围巾像素狐狸",
+      "adoptedHash": "0f0be464cf376c663f360598100f2b41365c891aed96da153f363f223b616e37",
       "adoptedPath": "assets/hero-fox.png",
       "expectedWidth": 64,
       "expectedHeight": 64,
@@ -17,8 +17,8 @@
     {
       "slotId": "title-backdrop",
       "kind": "poster",
-      "label": "月夜飞檐主视觉海报",
-      "adoptedHash": "86a93215ef72317c1a9598f55e0cd60a5eee2c0c81fe0f9af8a77f08d93b4209",
+      "label": "霓虹赛博雨夜都市主视觉海报",
+      "adoptedHash": "a7f51bf2406ccffa484ac37e361b00dffb93e40058c240d2dfb2106cdc6da49b",
       "adoptedPath": "assets/title-backdrop.png",
       "expectedWidth": 160,
       "expectedHeight": 90,

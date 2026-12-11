@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Pixel Dash · 像素屋檐跑酷</title>
+  <title>Pixel Dash · 像素跃迁</title>
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./assets/style.css" />
 </head>
@@ -13,49 +13,87 @@
 
     <section id="overlay-menu" class="overlay overlay-menu" aria-label="Start Menu">
       <div class="title-card">
-        <div class="eyebrow">PIXEL DASH · MOONLIT ROOFTOP 3C</div>
-        <h1 class="game-title">像素屋檐跑酷</h1>
-        <p class="game-lead">操控红围巾像素狐狸飞跃月夜飞檐，利用土狼时间与二段跳连收纸灯笼，冲向终点钟楼！</p>
-        <button id="btn-start" type="button" class="btn-primary">跃上屋檐</button>
+        <div class="eyebrow">PIXEL DASH // NEON ROOFTOP SPEEDRUN</div>
+        <h1 class="game-title">像素跃迁</h1>
+        <p class="game-lead">化身霓虹夜行赤狐飞越赛博雨夜天际线——衔接八向空中冲刺、充能水晶、蹬墙反跃与弹跳弹簧，冲破终点传送门！</p>
+        <button id="btn-start" type="button" class="btn-primary">跃入霓虹夜空</button>
         <div class="controls-hint">
-          <span><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> 奔跑</span>
-          <span><kbd>Space</kbd> / <kbd>W</kbd> 跳跃·二段跳</span>
-          <span><kbd>Shift</kbd> 冲刺</span>
-          <span><kbd>R</kbd> 重开</span>
+          <span><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> 奔跑·贴壁</span>
+          <span><kbd>Space</kbd> / <kbd>W</kbd> 跳跃·蹬墙跳</span>
+          <span><kbd>Shift</kbd> / <kbd>X</kbd> 八向冲刺</span>
+          <span><kbd>R</kbd> 极速重开</span>
         </div>
       </div>
     </section>
 
     <section id="hud" class="hud" aria-label="Gameplay HUD" hidden>
       <div class="hud-left">
-        <div class="hud-pill"><span class="ring-dot"></span><span id="hud-lanterns">0 / 12</span></div>
-        <div class="hud-pill"><span id="hud-score">0</span><small>分</small></div>
-        <div class="hud-pill hull" id="hud-hull" aria-label="体力">♥♥♥</div>
+        <div class="hud-pill hud-coins" aria-label="星币进度">
+          <span class="coin-dot"></span>
+          <span id="hud-lanterns">0 / 18</span>
+        </div>
+        <div class="hud-pill hud-timer" aria-label="速通计时">
+          <span id="hud-timer">00:00.00</span>
+        </div>
+        <div class="hud-pill hud-score-pill" aria-label="得分">
+          <span id="hud-score">0</span>
+          <small>PT</small>
+          <span id="hud-combo" class="combo-badge" hidden>×2</span>
+        </div>
+        <div class="hud-pill hull" id="hud-hull" aria-label="护盾">♥♥♥</div>
       </div>
       <div class="hud-right">
-        <div class="hud-pill boost-meter">
-          <span>冲刺</span>
+        <div class="hud-pill boost-meter" aria-label="冲刺能量">
+          <span class="boost-label">DASH</span>
           <div class="bar"><div id="hud-boost-fill" class="bar-fill"></div></div>
         </div>
-        <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="重开 (R)" aria-label="重开">↻</button>
+        <button id="btn-mute" type="button" class="hud-icon-btn" title="音效开关 (M)" aria-label="静音">
+          <svg class="icon-svg" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <path d="M3 8h3l4-4v12l-4-4H3z" />
+            <path id="mute-waves" d="M13 7.2a4 4 0 0 1 0 5.6M15.4 5a7 7 0 0 1 0 10" />
+            <path id="mute-slash" d="M13 7l5 6M18 7l-5 6" style="display:none" />
+          </svg>
+        </button>
+        <button id="btn-hud-restart" type="button" class="hud-icon-btn" title="极速重开 (R)" aria-label="重开">↻</button>
       </div>
       <div id="hud-toast" class="hud-toast" hidden></div>
     </section>
 
     <section id="overlay-upgrade" class="overlay overlay-center" aria-label="Choose Upgrade" hidden>
       <div class="modal-card">
-        <div class="eyebrow">屋檐驿站 · 选择一项轻功强化</div>
-        <h2>月夜飞檐秘技</h2>
+        <div class="eyebrow">SKYLINE RELAY // 选择霓虹模块</div>
+        <h2>赛博轻功芯片强化</h2>
         <div id="upgrade-list" class="upgrade-grid"></div>
       </div>
     </section>
 
     <section id="overlay-end" class="overlay overlay-center" aria-label="Run Summary" hidden>
-      <div class="modal-card">
-        <div id="end-eyebrow" class="eyebrow">ROOFTOP COMPLETE</div>
-        <h2 id="end-title">抵达月光钟楼</h2>
+      <div class="modal-card end-card">
+        <div class="end-header">
+          <div>
+            <div id="end-eyebrow" class="eyebrow">PORTAL BREACHED</div>
+            <h2 id="end-title">冲破霓虹传送门</h2>
+          </div>
+          <div id="end-grade" class="grade-badge" data-grade="S">S</div>
+        </div>
+        <div id="end-metrics" class="end-metrics">
+          <div class="metric-cell">
+            <span class="metric-label">速通时间</span>
+            <strong id="end-time">00:00.00</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">数据星币</span>
+            <strong id="end-coins">0 / 18</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">失误次数</span>
+            <strong id="end-deaths">0</strong>
+          </div>
+        </div>
         <p id="end-stats" class="end-stats"></p>
-        <button id="btn-restart" type="button" class="btn-primary">再跑一局</button>
+        <div class="end-actions">
+          <button id="btn-restart" type="button" class="btn-primary">极速刷榜 (R)</button>
+        </div>
       </div>
     </section>
 
@@ -65,7 +103,7 @@
         <button id="touch-right" type="button" class="touch-btn" aria-label="向右">▶</button>
       </div>
       <div class="touch-actions">
-        <button id="touch-dash" type="button" class="touch-btn" aria-label="冲刺">冲刺</button>
+        <button id="touch-dash" type="button" class="touch-btn touch-dash" aria-label="冲刺">冲刺</button>
         <button id="touch-boost" type="button" class="touch-btn touch-boost" aria-label="跳跃">跳跃</button>
       </div>
     </div>

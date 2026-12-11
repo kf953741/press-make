@@ -30,6 +30,7 @@ export interface BridgeControllerDeps {
   projectObjects: () => ProjectedObject[];
   pickAtNormalized?: (normX: number, normY: number) => ProjectedObject | null;
   setSelectedObjectId: (objectId: string | null) => void;
+  onObjectPropPatch?: (objectId: string, patch: Record<string, StageEditablePropValue>) => void;
   clearInputs: () => void;
   suspendAudio: () => void;
   restartRun: (seed?: number, autoPlay?: boolean) => void;
@@ -91,6 +92,7 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     onLiveObjectPatch: (objectId, patch) => {
       const next = { ...(propOverrides.get(objectId) ?? {}), ...patch };
       propOverrides.set(objectId, next);
+      deps.onObjectPropPatch?.(objectId, next);
       return next;
     },
     onSelectObject: (objectId) => {
