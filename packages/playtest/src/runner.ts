@@ -3020,7 +3020,7 @@ export async function waitForPlaytestBootReady(
   }
 }
 
-async function waitForRecordedTick(
+export async function waitForRecordedTick(
   page: Page,
   targetTick: number,
   maxWaitMs: number,

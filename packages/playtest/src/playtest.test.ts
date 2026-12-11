@@ -2551,7 +2551,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
         durationMsPerSeed: 350,
         gameplayMode: "generic-interactive",
       });
-      expect(report.ok).toBe(true);
+      expect(report.ok, JSON.stringify({ summary: report.summary, perSeed: report.perSeed })).toBe(true);
       expect(report.seedsRun).toBe(3);
       expect(report.bootPassRate).toBe(1);
       expect(report.startPassRate).toBe(1);
