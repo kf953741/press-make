@@ -5,7 +5,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { BrowserWindow, app, session, type NativeImage, type Session } from "electron";
+import { BrowserWindow, app, nativeImage, session, type NativeImage, type Session } from "electron";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -889,7 +889,7 @@ async function measureInstantEntryInWindow(
   }
   const devtools = contents.debugger;
   devtools.attach("1.3");
-  type WorkspaceBitmap = { timestamp: number; source: "offscreen-paint" | "offscreen-readback" };
+  type WorkspaceBitmap = { timestamp: number; source: "offscreen-paint" | "offscreen-readback" | "compositor-screenshot" };
   let paintTimeout: NodeJS.Timeout | undefined;
   let finishPaint: ((bitmap: WorkspaceBitmap) => void) | undefined;
   const paintedAt = verifyOffscreenPaint ? new Promise<WorkspaceBitmap>((resolve, reject) => {
@@ -919,6 +919,17 @@ async function measureInstantEntryInWindow(
     if (params.payload === "ready") {
       // The newly laid out Workspace and its marker already invalidate the surface.
       contents.on("paint", onWorkspacePaint);
+      if (verifyColdHomeBitmap) {
+        // Observe the cold marked region directly on Chromium's surface while
+        // Electron independently delivers its full offscreen paint event.
+        void devtools.sendCommand("Page.captureScreenshot", {
+          format: "png", fromSurface: true, optimizeForSpeed: true,
+          clip: { ...markerRect, scale: 1 },
+        }).then(({ data }) => {
+          if (!finishPaint || typeof data !== "string") return;
+          observeWorkspaceBitmap(nativeImage.createFromBuffer(Buffer.from(data, "base64")), "compositor-screenshot");
+        }).catch(() => {});
+      }
     } else if (params.payload === "readback") {
       // Read only the marked region to avoid another full-surface copy. A
       // stale read still contains Home and is rejected by the pixel check.
@@ -1778,11 +1789,10 @@ export async function runPackagedSmokeVerification(
       JSON.stringify(rendererProbe),
     );
 
-    // The macOS launcher runs these phases before it starts this process so
-    // the timed renderer has its own Electron compositor. Other platforms
-    // also support launching the phases from this smoke entry point.
+    // The desktop launcher can run these phases before it starts this process
+    // so the timed renderer has its own Electron compositor.
     const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
-    const isolatedReports = process.platform === "darwin" ? process.env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR : undefined;
+    const isolatedReports = process.env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR;
     const workbenchUrl = isolatedReports ? undefined : params.win.webContents.getURL();
     const item95Root = isolatedReports ?? path.join(smokeTempRoot, "item95-e2e");
     const item95UserData = path.join(item95Root, "userData");

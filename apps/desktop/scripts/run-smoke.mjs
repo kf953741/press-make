@@ -761,7 +761,7 @@ if (isNoviceJourney) {
     const watchCheckProgress = process.platform === "darwin" && mode === "packaged" && !isGpuProbe;
     console.log(`Running Press Make Desktop smoke (${mode}${isGpuProbe ? "/gpu-probe" : ""}${forceCanvas2d ? "/canvas2d" : ""}): ${command}`);
     // Start each cold/reopen phase with no other Electron GPU process alive.
-    if (process.platform === "darwin" && !isGpuProbe) {
+    if ((process.platform === "darwin" || process.platform === "win32") && !isGpuProbe) {
       env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR = await runIsolatedItem95({ command, spawnArgs, env, tempRoot });
     }
     const child = spawn(command, spawnArgs, {
