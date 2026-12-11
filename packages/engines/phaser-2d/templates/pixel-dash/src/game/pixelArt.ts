@@ -10,8 +10,8 @@ export type HeroPoseKey =
   | "dash-0" | "dash-1"
   | "land-0";
 
-export const HERO_FRAME_W = 56;
-export const HERO_FRAME_H = 60;
+export const HERO_FRAME_W = 68;
+export const HERO_FRAME_H = 74;
 
 interface PixelCanvas {
   canvas: HTMLCanvasElement;
@@ -32,7 +32,6 @@ function makePixelCanvas(logicalW: number, logicalH: number, scale = 2): PixelCa
   if (!ctx) return null;
   ctx.imageSmoothingEnabled = false;
 
-  // Track filled logical pixels so we can generate crisp 1px pixel-art silhouettes/outlines!
   const mask = new Uint8Array(logicalW * logicalH);
 
   const setLogical = (lx: number, ly: number, color: string) => {
@@ -81,7 +80,6 @@ function makePixelCanvas(logicalW: number, logicalH: number, scale = 2): PixelCa
       }
     },
     outline(color: string) {
-      // Draw crisp 4-neighbor pixel outline around non-transparent pixels without covering interior
       const toOutline: Array<[number, number]> = [];
       for (let y = 0; y < logicalH; y++) {
         for (let x = 0; x < logicalW; x++) {
@@ -102,908 +100,546 @@ function makePixelCanvas(logicalW: number, logicalH: number, scale = 2): PixelCa
   };
 }
 
-function makeSilhouetteCanvas(src: HTMLCanvasElement, tintHex: string): HTMLCanvasElement {
-  const c = document.createElement("canvas");
-  c.width = src.width;
-  c.height = src.height;
-  const ctx = c.getContext("2d")!;
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(src, 0, 0);
-  ctx.globalCompositeOperation = "source-in";
-  ctx.fillStyle = tintHex;
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.globalCompositeOperation = "source-over";
-  return c;
-}
-
-// Cohesive Cyber-Fox Neon Palette
-const P = {
-  outline: "#100b1f",
-  furDark: "#c93f1d",
-  furMid: "#ff6b2b",
-  furLit: "#ff9b42",
-  cream: "#fff0d6",
-  creamShad: "#e3c5a8",
-  earTip: "#241638",
-  visorDark: "#0088a8",
-  visorMid: "#2ef8ff",
-  visorHot: "#e0ffff",
-  jacketDark: "#181d38",
-  jacketMid: "#28325c",
-  jacketLit: "#3d4d82",
-  trimCyan: "#2ef8ff",
-  scarfDark: "#b81434",
-  scarfMid: "#ff2e4c",
-  scarfLit: "#ff6b7a",
-  pantsDark: "#12152b",
-  pantsMid: "#20274a",
-  shoeBase: "#2b3259",
-  shoeSole: "#2ef8ff",
-  shoeMagenta: "#ff2e93",
-};
-
-interface HeroDrawSpec {
-  headX: number;
-  headY: number;
-  torsoX: number;
-  torsoY: number;
-  leanX: number;
-  earTilt: number;
-  visorGlint: number;
-  leftLeg: [number, number, number, number]; // [hipDx, hipDy, footX, footY]
-  rightLeg: [number, number, number, number];
-  frontArm: [number, number]; // hand offset from torso
-  backArm: [number, number];
-  tailLift: number;
-  dashAura?: boolean;
-  wallBrace?: boolean;
-  crouch?: boolean;
-}
-
-function drawLimb(pc: PixelCanvas, x0: number, y0: number, x1: number, y1: number, color: string, thick = 2): void {
+function drawLimb(pc: PixelCanvas, x0: number, y0: number, x1: number, y1: number, color: string, thick = 1): void {
   const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1);
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
-    const x = Math.round(x0 + (x1 - x0) * t);
-    const y = Math.round(y0 + (y1 - y0) * t);
-    pc.px(x, y, color, thick, thick);
+    pc.px(Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t), color, thick, thick);
   }
 }
 
-function paintCyberFoxFrame(spec: HeroDrawSpec): HTMLCanvasElement | null {
-  const pc = makePixelCanvas(28, 30, 2);
-  if (!pc) return null;
+export type GhostTintStyle = "pink" | "cyan" | "teal" | "white";
 
-  const hx = spec.headX;
-  const hy = spec.headY;
-  const tx = spec.torsoX;
-  const ty = spec.torsoY;
+const GHOST_RAMPS: Record<GhostTintStyle, {
+  dark: [number, number, number];
+  mid: [number, number, number];
+  light: [number, number, number];
+}> = {
+  // Matches the warm coral-magenta inner afterimage in the approved mockup
+  pink: { dark: [152, 34, 88], mid: [255, 92, 132], light: [255, 224, 232] },
+  // Matches the luminous electric-cyan trailing afterimage in the approved mockup
+  cyan: { dark: [16, 98, 146], mid: [62, 232, 255], light: [224, 252, 255] },
+  // Cool deep-aqua far ghost
+  teal: { dark: [14, 72, 118], mid: [44, 186, 236], light: [188, 244, 255] },
+  // Clean hit flash
+  white: { dark: [255, 255, 255], mid: [255, 255, 255], light: [255, 255, 255] },
+};
 
-  // 1. Fluffy cyber-fox tail behind body (fiery orange with cream tip!)
-  const tailBaseX = tx - 3;
-  const tailBaseY = ty + 5 + spec.tailLift;
-  pc.px(tailBaseX - 3, tailBaseY - 1, P.furDark, 4, 3);
-  pc.px(tailBaseX - 5, tailBaseY - 2, P.furMid, 4, 3);
-  pc.px(tailBaseX - 7, tailBaseY - 3, P.furLit, 3, 2);
-  pc.px(tailBaseX - 8, tailBaseY - 3, P.cream, 2, 2);
+/**
+ * Generates luminance-mapped translucent pixel-art ghost textures directly from
+ * a loaded sprite image (works identically in WebGL and Canvas2D!).
+ */
+function makeTintedSpriteCanvas(
+  src: HTMLImageElement | HTMLCanvasElement,
+  style: GhostTintStyle,
+): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const w = "naturalWidth" in src && src.naturalWidth ? src.naturalWidth : src.width;
+  const h = "naturalHeight" in src && src.naturalHeight ? src.naturalHeight : src.height;
+  if (!w || !h) return null;
 
-  // 2. Back arm
-  drawLimb(pc, tx + 1, ty + 2, tx + spec.backArm[0], ty + spec.backArm[1], P.jacketDark, 2);
-  pc.px(tx + spec.backArm[0], ty + spec.backArm[1], P.furDark, 2, 2);
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src, 0, 0, w, h);
 
-  // 3. Back leg + cyber sneaker
-  const [blhx, blhy, blfx, blfy] = spec.leftLeg;
-  drawLimb(pc, tx + blhx, ty + 6 + blhy, blfx, blfy - 1, P.pantsDark, 2);
-  pc.px(blfx - 1, blfy - 1, P.shoeBase, 4, 2);
-  pc.px(blfx - 1, blfy + 1, P.shoeMagenta, 4, 1);
+  const ramp = GHOST_RAMPS[style];
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
 
-  // 4. Front leg + glowing cyan sneaker
-  const [flhx, flhy, flfx, flfy] = spec.rightLeg;
-  drawLimb(pc, tx + flhx, ty + 6 + flhy, flfx, flfy - 1, P.pantsMid, 2);
-  pc.px(flfx - 1, flfy - 1, P.jacketLit, 4, 2);
-  pc.px(flfx, flfy - 1, P.cream, 1, 1);
-  pc.px(flfx - 1, flfy + 1, P.shoeSole, 4, 1);
-
-  // 5. Sleek dark tactical jacket torso with cyan zipper piping
-  const torsoH = spec.crouch ? 6 : 7;
-  pc.px(tx - 2, ty, P.jacketDark, 7, torsoH);
-  pc.px(tx - 1, ty, P.jacketMid, 6, torsoH - 1);
-  pc.px(tx + 1, ty + 1, P.jacketLit, 3, torsoH - 2);
-  // Glowing cyan tech stripe down jacket front
-  pc.px(tx + 3, ty + 1, P.trimCyan, 1, torsoH - 2);
-  // Belt buckle
-  pc.px(tx - 2, ty + torsoH - 1, P.outline, 7, 1);
-  pc.px(tx + 2, ty + torsoH - 1, P.trimCyan, 2, 1);
-
-  // 6. Iconic flame-red scarf collar (anchored where the live physics scarf connects!)
-  pc.px(tx - 3, ty - 1, P.scarfDark, 9, 2);
-  pc.px(tx - 2, ty - 1, P.scarfMid, 8, 2);
-  pc.px(tx, ty - 1, P.scarfLit, 4, 1);
-  // Short collar knot flying slightly back
-  pc.px(tx - 4, ty, P.scarfMid, 2, 2);
-
-  // 7. Fox head + pointed ears + glowing cyan visor goggles!
-  // Back ear
-  pc.px(hx + 1 - spec.earTilt, hy - 5, P.earTip, 2, 2);
-  pc.px(hx + 1, hy - 3, P.furDark, 2, 3);
-  // Front ear
-  pc.px(hx + 5 - spec.earTilt, hy - 5, P.earTip, 2, 2);
-  pc.px(hx + 5, hy - 3, P.furMid, 3, 3);
-  pc.px(hx + 6, hy - 2, P.cream, 1, 2);
-
-  // Head silhouette (warm sculpted orange fox head with cream muzzle & cheek tuft!)
-  pc.px(hx, hy, P.furDark, 9, 7);
-  pc.px(hx + 1, hy - 1, P.furMid, 8, 7);
-  pc.px(hx + 2, hy - 1, P.furLit, 5, 2);
-  // Cheek fluff
-  pc.px(hx - 1, hy + 3, P.furMid, 2, 2);
-  // Cream muzzle/jaw & cute dark nose tip
-  pc.px(hx + 5, hy + 4, P.creamShad, 5, 2);
-  pc.px(hx + 6, hy + 3, P.cream, 4, 2);
-  pc.px(hx + 9, hy + 3, P.outline, 1, 1);
-
-  // Glowing Cyan Cyber Visor Goggles (signature silhouette highlight!)
-  pc.px(hx + 1, hy + 1, P.jacketDark, 8, 3); // goggle strap & frame
-  pc.px(hx + 4, hy + 1, P.visorDark, 5, 2);
-  pc.px(hx + 5, hy + 1, P.visorMid, 4, 2);
-  const glintX = hx + 5 + (spec.visorGlint % 3);
-  pc.px(glintX, hy + 1, P.visorHot, 2, 1);
-
-  // 8. Front arm
-  drawLimb(pc, tx + 2, ty + 2, tx + spec.frontArm[0], ty + spec.frontArm[1], P.jacketMid, 2);
-  pc.px(tx + spec.frontArm[0], ty + spec.frontArm[1], P.trimCyan, 1, 1);
-  pc.px(tx + spec.frontArm[0] + 1, ty + spec.frontArm[1], P.furLit, 1, 2);
-
-  // Wall brace hand highlight
-  if (spec.wallBrace) {
-    pc.px(hx + 9, hy + 6, P.trimCyan, 2, 2);
-  }
-
-  // Dash speed energy chevrons
-  if (spec.dashAura) {
-    pc.px(tx - 7, ty + 1, P.visorMid, 4, 1);
-    pc.px(tx - 6, ty + 4, P.shoeMagenta, 4, 1);
-    pc.px(hx + 10, hy + 1, P.visorHot, 2, 2);
-  }
-
-  // Crisp 1-pixel dark outline around the entire sprite for 10/10 readability on every background!
-  pc.outline(P.outline);
-  return pc.canvas;
-}
-
-function paintFlipFrame(rotIdx: number): HTMLCanvasElement | null {
-  const pc = makePixelCanvas(28, 30, 2);
-  if (!pc) return null;
-  const cx = 14;
-  const cy = 17;
-  // Compact dynamic tucked somersault spin with cyan/red kinetic ring
-  pc.circle(cx, cy, 6.2, P.jacketDark);
-  pc.circle(cx, cy, 5.2, P.furMid);
-  pc.circle(cx, cy, 3.6, P.jacketMid);
-
-  const angles = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5];
-  const a = angles[rotIdx % 4]!;
-  const vx = Math.round(cx + Math.cos(a) * 3.5);
-  const vy = Math.round(cy + Math.sin(a) * 3.5);
-  const sx = Math.round(cx + Math.cos(a + 2.1) * 4.5);
-  const sy = Math.round(cy + Math.sin(a + 2.1) * 4.5);
-  const tx = Math.round(cx + Math.cos(a - 2.0) * 5.2);
-  const ty = Math.round(cy + Math.sin(a - 2.0) * 5.2);
-
-  pc.px(vx - 1, vy - 1, P.visorMid, 3, 2);
-  pc.px(vx, vy - 1, P.visorHot, 1, 1);
-  pc.px(sx - 1, sy - 1, P.scarfMid, 3, 2);
-  pc.px(tx - 1, ty - 1, P.cream, 2, 2);
-  pc.outline(P.outline);
-  return pc.canvas;
-}
-
-function bakeHeroSheet(scene: Phaser.Scene): void {
-  const frames: Record<HeroPoseKey, HTMLCanvasElement | null> = {
-    // 4-frame idle breathing + ear twitch + visor glint
-    "idle-0": paintCyberFoxFrame({
-      headX: 10, headY: 8, torsoX: 12, torsoY: 16, leanX: 0, earTilt: 0, visorGlint: 0,
-      leftLeg: [0, 0, 11, 27], rightLeg: [3, 0, 16, 27], frontArm: [4, 5], backArm: [-2, 5], tailLift: 0,
-    }),
-    "idle-1": paintCyberFoxFrame({
-      headX: 10, headY: 9, torsoX: 12, torsoY: 17, leanX: 0, earTilt: 0, visorGlint: 1,
-      leftLeg: [0, 0, 11, 27], rightLeg: [3, 0, 16, 27], frontArm: [4, 5], backArm: [-2, 5], tailLift: -1,
-    }),
-    "idle-2": paintCyberFoxFrame({
-      headX: 10, headY: 9, torsoX: 12, torsoY: 17, leanX: 0, earTilt: 1, visorGlint: 2,
-      leftLeg: [0, 0, 11, 27], rightLeg: [3, 0, 16, 27], frontArm: [4, 5], backArm: [-2, 5], tailLift: -1,
-    }),
-    "idle-3": paintCyberFoxFrame({
-      headX: 10, headY: 8, torsoX: 12, torsoY: 16, leanX: 0, earTilt: 0, visorGlint: 1,
-      leftLeg: [0, 0, 11, 27], rightLeg: [3, 0, 16, 27], frontArm: [4, 5], backArm: [-2, 5], tailLift: 0,
-    }),
-
-    // Expressive 8-frame high-energy neon rooftop sprint!
-    "run-0": paintCyberFoxFrame({
-      headX: 12, headY: 8, torsoX: 12, torsoY: 16, leanX: 2, earTilt: 1, visorGlint: 0,
-      leftLeg: [0, 0, 8, 26], rightLeg: [3, 0, 19, 26], frontArm: [-2, 5], backArm: [6, 3], tailLift: -1,
-    }),
-    "run-1": paintCyberFoxFrame({
-      headX: 12, headY: 9, torsoX: 12, torsoY: 17, leanX: 2, earTilt: 1, visorGlint: 1,
-      leftLeg: [0, 0, 10, 27], rightLeg: [3, 0, 17, 27], frontArm: [1, 5], backArm: [4, 4], tailLift: 0,
-    }),
-    "run-2": paintCyberFoxFrame({
-      headX: 12, headY: 10, torsoX: 12, torsoY: 18, leanX: 2, earTilt: 1, visorGlint: 2,
-      leftLeg: [1, 0, 13, 27], rightLeg: [2, 0, 14, 25], frontArm: [4, 4], backArm: [0, 5], tailLift: 0,
-    }),
-    "run-3": paintCyberFoxFrame({
-      headX: 12, headY: 8, torsoX: 12, torsoY: 16, leanX: 2, earTilt: 1, visorGlint: 0,
-      leftLeg: [2, 0, 16, 26], rightLeg: [1, 0, 10, 24], frontArm: [6, 3], backArm: [-3, 4], tailLift: -1,
-    }),
-    "run-4": paintCyberFoxFrame({
-      headX: 12, headY: 7, torsoX: 12, torsoY: 15, leanX: 2, earTilt: 1, visorGlint: 1,
-      leftLeg: [3, 0, 19, 25], rightLeg: [0, 0, 8, 25], frontArm: [6, 2], backArm: [-3, 5], tailLift: -2,
-    }),
-    "run-5": paintCyberFoxFrame({
-      headX: 12, headY: 9, torsoX: 12, torsoY: 17, leanX: 2, earTilt: 1, visorGlint: 2,
-      leftLeg: [3, 0, 17, 27], rightLeg: [0, 0, 10, 27], frontArm: [4, 4], backArm: [0, 5], tailLift: 0,
-    }),
-    "run-6": paintCyberFoxFrame({
-      headX: 12, headY: 10, torsoX: 12, torsoY: 18, leanX: 2, earTilt: 1, visorGlint: 0,
-      leftLeg: [2, 0, 14, 25], rightLeg: [1, 0, 13, 27], frontArm: [1, 5], backArm: [3, 4], tailLift: 0,
-    }),
-    "run-7": paintCyberFoxFrame({
-      headX: 12, headY: 8, torsoX: 12, torsoY: 16, leanX: 2, earTilt: 1, visorGlint: 1,
-      leftLeg: [1, 0, 10, 24], rightLeg: [2, 0, 16, 26], frontArm: [-2, 4], backArm: [6, 3], tailLift: -1,
-    }),
-
-    // Jump upward launch & tucked apex
-    "jump-0": paintCyberFoxFrame({
-      headX: 11, headY: 6, torsoX: 12, torsoY: 14, leanX: 1, earTilt: 0, visorGlint: 1,
-      leftLeg: [0, 0, 10, 27], rightLeg: [3, 0, 17, 24], frontArm: [5, -1], backArm: [-2, 2], tailLift: 1,
-    }),
-    "jump-1": paintCyberFoxFrame({
-      headX: 11, headY: 7, torsoX: 12, torsoY: 15, leanX: 1, earTilt: 1, visorGlint: 2,
-      leftLeg: [0, 0, 11, 25], rightLeg: [3, 0, 17, 23], frontArm: [5, 0], backArm: [-2, 1], tailLift: 1,
-    }),
-
-    // Airborne fall
-    "fall-0": paintCyberFoxFrame({
-      headX: 11, headY: 8, torsoX: 12, torsoY: 16, leanX: 0, earTilt: 1, visorGlint: 0,
-      leftLeg: [0, 0, 10, 26], rightLeg: [3, 0, 17, 27], frontArm: [6, 1], backArm: [-3, 0], tailLift: -2,
-    }),
-    "fall-1": paintCyberFoxFrame({
-      headX: 11, headY: 9, torsoX: 12, torsoY: 16, leanX: 0, earTilt: 1, visorGlint: 2,
-      leftLeg: [0, 0, 11, 27], rightLeg: [3, 0, 16, 26], frontArm: [6, 0], backArm: [-3, -1], tailLift: -3,
-    }),
-
-    // Midair double-jump / spring somersault flip
-    "flip-0": paintFlipFrame(0),
-    "flip-1": paintFlipFrame(1),
-    "flip-2": paintFlipFrame(2),
-    "flip-3": paintFlipFrame(3),
-
-    // Wall slide braced against rooftop building face
-    "wall-0": paintCyberFoxFrame({
-      headX: 10, headY: 8, torsoX: 12, torsoY: 16, leanX: 0, earTilt: 0, visorGlint: 1,
-      leftLeg: [2, 0, 16, 26], rightLeg: [3, 0, 17, 23], frontArm: [6, 0], backArm: [-2, 4], tailLift: -2, wallBrace: true,
-    }),
-    "wall-1": paintCyberFoxFrame({
-      headX: 10, headY: 9, torsoX: 12, torsoY: 17, leanX: 0, earTilt: 1, visorGlint: 2,
-      leftLeg: [2, 0, 16, 27], rightLeg: [3, 0, 17, 24], frontArm: [6, 1], backArm: [-2, 3], tailLift: -2, wallBrace: true,
-    }),
-
-    // Hyper-dynamic forward dash lunge
-    "dash-0": paintCyberFoxFrame({
-      headX: 14, headY: 10, torsoX: 12, torsoY: 16, leanX: 3, earTilt: 2, visorGlint: 2,
-      leftLeg: [-1, 0, 5, 24], rightLeg: [1, 0, 8, 26], frontArm: [8, 2], backArm: [-4, 4], tailLift: -1, dashAura: true,
-    }),
-    "dash-1": paintCyberFoxFrame({
-      headX: 15, headY: 10, torsoX: 13, torsoY: 16, leanX: 3, earTilt: 2, visorGlint: 1,
-      leftLeg: [-1, 0, 6, 25], rightLeg: [1, 0, 9, 23], frontArm: [9, 1], backArm: [-4, 3], tailLift: -2, dashAura: true,
-    }),
-
-    // Compressed crouch landing impact
-    "land-0": paintCyberFoxFrame({
-      headX: 11, headY: 11, torsoX: 12, torsoY: 19, leanX: 1, earTilt: 1, visorGlint: 0,
-      leftLeg: [-1, 0, 10, 27], rightLeg: [3, 0, 17, 27], frontArm: [5, 5], backArm: [-2, 5], tailLift: 0, crouch: true,
-    }),
-  };
-
-  for (const [key, canvas] of Object.entries(frames)) {
-    if (!canvas) continue;
-    const texKey = `px-hero-${key}`;
-    if (!scene.textures.exists(texKey)) {
-      scene.textures.addCanvas(texKey, canvas);
+  for (let i = 0; i < d.length; i += 4) {
+    const a = d[i + 3]!;
+    if (a < 16) {
+      d[i + 3] = 0;
+      continue;
     }
-    const ghostKey = `px-hero-ghost-${key}-ffffff`;
-    if (!scene.textures.exists(ghostKey)) {
-      scene.textures.addCanvas(ghostKey, makeSilhouetteCanvas(canvas, "#ffffff"));
+    const lum = (0.299 * d[i]! + 0.587 * d[i + 1]! + 0.114 * d[i + 2]!) / 255;
+    let r: number;
+    let g: number;
+    let b: number;
+    if (lum < 0.5) {
+      const t = lum * 2;
+      r = ramp.dark[0] + (ramp.mid[0] - ramp.dark[0]) * t;
+      g = ramp.dark[1] + (ramp.mid[1] - ramp.dark[1]) * t;
+      b = ramp.dark[2] + (ramp.mid[2] - ramp.dark[2]) * t;
+    } else {
+      const t = (lum - 0.5) * 2;
+      r = ramp.mid[0] + (ramp.light[0] - ramp.mid[0]) * t;
+      g = ramp.mid[1] + (ramp.light[1] - ramp.mid[1]) * t;
+      b = ramp.mid[2] + (ramp.light[2] - ramp.mid[2]) * t;
     }
+    d[i] = Math.round(r);
+    d[i + 1] = Math.round(g);
+    d[i + 2] = Math.round(b);
   }
+  ctx.putImageData(imgData, 0, 0);
+  return canvas;
 }
 
-export function ensureHeroGhostTexture(scene: Phaser.Scene, pose: HeroPoseKey, hexNoHash: string): string {
-  const ghostKey = `px-hero-ghost-${pose}-${hexNoHash}`;
+export function ensureRealSpriteGhostTexture(
+  scene: Phaser.Scene,
+  sourceKey: string,
+  style: GhostTintStyle,
+): string {
+  const ghostKey = `px-real-ghost-${sourceKey}-${style}`;
   if (scene.textures.exists(ghostKey)) return ghostKey;
-  const baseKey = `px-hero-${pose}`;
-  if (!scene.textures.exists(baseKey) || typeof document === "undefined") return baseKey;
-  const src = scene.textures.get(baseKey).getSourceImage() as HTMLCanvasElement | undefined;
-  if (!src || typeof src.width !== "number") return baseKey;
-  scene.textures.addCanvas(ghostKey, makeSilhouetteCanvas(src, `#${hexNoHash}`));
+  if (!scene.textures.exists(sourceKey) || typeof document === "undefined") return sourceKey;
+  const src = scene.textures.get(sourceKey).getSourceImage() as HTMLImageElement | HTMLCanvasElement | undefined;
+  if (!src) return sourceKey;
+  const tinted = makeTintedSpriteCanvas(src, style);
+  if (!tinted) return sourceKey;
+  scene.textures.addCanvas(ghostKey, tinted);
   return ghostKey;
 }
 
-function bakeMoonTexture(scene: Phaser.Scene): void {
-  if (scene.textures.exists("px-moon")) return;
-  const pc = makePixelCanvas(64, 64, 2);
-  if (!pc) return;
-  const cx = 32;
-  const cy = 32;
-  // Concentric pixel-stepped atmospheric halos
-  pc.circle(cx, cy, 30, "rgba(255, 118, 172, 0.08)");
-  pc.circle(cx, cy, 25, "rgba(122, 234, 255, 0.12)");
-  pc.circle(cx, cy, 20, "rgba(255, 240, 210, 0.20)");
-  // Crisp moon disc with crescent limb shading
-  pc.circle(cx, cy, 15.5, "#f2dca8");
-  pc.circle(cx - 1.2, cy - 1.2, 14.5, "#fff4d6");
-  pc.circle(cx - 2.5, cy - 2.5, 11.5, "#fffdf0");
-  // Subtle pixel craters
-  pc.circle(cx - 5, cy - 4, 3.2, "#e5ca97");
-  pc.circle(cx - 5.5, cy - 4.5, 2.2, "#edd8ac");
-  pc.circle(cx + 5, cy + 4, 2.6, "#dec08a");
-  pc.circle(cx + 2, cy - 7, 1.8, "#e6cb99");
-  pc.circle(cx - 2, cy + 7, 2.1, "#dec08a");
-  pc.px(cx + 7, cy - 2, "#d8b882", 2, 2);
-  // Subtle cyan rim bounce light on lower-left from city below
-  for (let y = 36; y <= 46; y++) {
-    for (let x = 20; x <= 44; x++) {
-      const d = Math.hypot(x - cx, y - cy);
-      if (d >= 13.8 && d <= 15.6) pc.px(x, y, "rgba(96, 242, 255, 0.35)");
-    }
-  }
-  scene.textures.addCanvas("px-moon", pc.canvas);
+/** Legacy export kept for full backwards compatibility */
+export function ensureHeroGhostTexture(scene: Phaser.Scene, pose: HeroPoseKey, hexNoHash: string): string {
+  const baseKey = scene.textures.exists("hero-fox-dash")
+    ? "hero-fox-dash"
+    : scene.textures.exists("hero-fox")
+      ? "hero-fox"
+      : `px-hero-${pose}`;
+  const style: GhostTintStyle =
+    hexNoHash.toLowerCase() === "ffffff"
+      ? "white"
+      : hexNoHash.toLowerCase().startsWith("ff") || hexNoHash.toLowerCase().startsWith("d9")
+        ? "pink"
+        : "cyan";
+  return ensureRealSpriteGhostTexture(scene, baseKey, style);
 }
 
-function bakeFarCityTile(scene: Phaser.Scene): void {
-  if (scene.textures.exists("px-far-city")) return;
-  const W = 256;
-  const H = 136;
-  const pc = makePixelCanvas(W, H, 2);
-  if (!pc) return;
+const OUTLINE = "#16111f";
 
-  const towers = [
-    { x: 4, w: 28, h: 72, spire: true, dome: false, neon: "#2ef8ff" },
-    { x: 30, w: 36, h: 98, spire: true, dome: false, neon: "#ff2e93" },
-    { x: 64, w: 24, h: 64, spire: false, dome: true, neon: "#ffbe3b" },
-    { x: 86, w: 42, h: 112, spire: true, dome: false, neon: "#2ef8ff" },
-    { x: 126, w: 30, h: 78, spire: false, dome: false, neon: "#a855f7" },
-    { x: 154, w: 38, h: 94, spire: true, dome: false, neon: "#ff2e93" },
-    { x: 190, w: 26, h: 68, spire: false, dome: true, neon: "#2ef8ff" },
-    { x: 214, w: 40, h: 104, spire: true, dome: false, neon: "#ff9b42" },
-  ];
-
-  // Skybridges behind main silhouettes
-  pc.rect(28, H - 56, 40, 3, "#1f1d47");
-  pc.rect(28, H - 54, 40, 1, "rgba(46, 248, 255, 0.45)");
-  pc.rect(120, H - 64, 44, 3, "#1f1d47");
-  pc.rect(120, H - 62, 44, 1, "rgba(255, 46, 147, 0.45)");
-
-  for (let i = 0; i < towers.length; i++) {
-    const t = towers[i]!;
-    const top = H - t.h;
-    // Main tower silhouette + atmospheric twilight rim highlight
-    pc.rect(t.x, top, t.w, t.h, i % 2 === 0 ? "#18183b" : "#1f1c45");
-    pc.rect(t.x, top, 2, t.h, "#2b2559"); // moonlit left edge
-    // Stepped arcology crown
-    pc.rect(t.x + 4, top - 6, t.w - 8, 6, "#211f4d");
-    pc.rect(t.x + 4, top - 6, t.w - 8, 1, t.neon);
-    if (t.spire) {
-      const sx = t.x + Math.floor(t.w / 2);
-      pc.rect(sx, top - 18, 1, 12, "#46407a");
-      pc.px(sx, top - 19, "#ff3b5c");
-    }
-    if (t.dome) {
-      pc.circle(t.x + t.w / 2, top, Math.floor(t.w * 0.34), "#262357");
-      pc.rect(t.x + 6, top - 2, t.w - 12, 1, t.neon);
-    }
-    // Fine distant lit window strips
-    for (let wy = top + 6; wy < H - 10; wy += 5) {
-      for (let wx = t.x + 4; wx < t.x + t.w - 4; wx += 4) {
-        const hash = (wx * 31 + wy * 17 + i * 13) % 19;
-        if (hash < 4) {
-          pc.px(wx, wy, hash === 0 ? t.neon : hash === 1 ? "#ffd580" : "#6c7ac9", 2, 2);
-        }
-      }
-    }
-  }
-  scene.textures.addCanvas("px-far-city", pc.canvas);
-}
-
-function bakeMidCityTile(scene: Phaser.Scene): void {
-  if (scene.textures.exists("px-mid-city")) return;
-  const W = 320;
-  const H = 148;
-  const pc = makePixelCanvas(W, H, 2);
-  if (!pc) return;
-
-  const buildings = [
-    { x: 2, w: 54, h: 102, sign: "cyan" as const, signSide: "left" as const },
-    { x: 58, w: 46, h: 80, sign: "amber" as const, signSide: "top" as const },
-    { x: 106, w: 62, h: 122, sign: "magenta" as const, signSide: "right" as const },
-    { x: 170, w: 48, h: 88, sign: "mint" as const, signSide: "top" as const },
-    { x: 220, w: 52, h: 112, sign: "cyan" as const, signSide: "left" as const },
-    { x: 274, w: 44, h: 92, sign: "magenta" as const, signSide: "top" as const },
-  ];
-
-  const signColors = {
-    cyan: { glow: "rgba(46, 248, 255, 0.22)", core: "#2ef8ff", hi: "#d8ffff" },
-    magenta: { glow: "rgba(255, 46, 147, 0.22)", core: "#ff2e93", hi: "#ffd4ec" },
-    amber: { glow: "rgba(255, 190, 59, 0.22)", core: "#ffbe3b", hi: "#fff4cc" },
-    mint: { glow: "rgba(60, 255, 181, 0.22)", core: "#3cffb5", hi: "#dcfff1" },
-  };
-
-  for (let i = 0; i < buildings.length; i++) {
-    const b = buildings[i]!;
-    const top = H - b.h;
-    const sc = signColors[b.sign];
-
-    // Building body with depth panel shading
-    pc.rect(b.x, top, b.w, b.h, i % 2 === 0 ? "#131630" : "#181a38");
-    pc.rect(b.x, top, 3, b.h, "#222750");
-    pc.rect(b.x + b.w - 3, top, 3, b.h, "#0d0f24");
-
-    // Roof cornice & glowing rim strip
-    pc.rect(b.x - 1, top, b.w + 2, 4, "#282e5c");
-    pc.rect(b.x, top, b.w, 1, sc.core);
-
-    // Rooftop antenna & red warning light
-    const antX = b.x + Math.floor(b.w * 0.72);
-    pc.rect(antX, top - 12, 1, 12, "#464d80");
-    pc.px(antX, top - 13, "#ff3b5c");
-    // Rooftop box / HVAC silhouette
-    pc.rect(b.x + 8, top - 6, 12, 6, "#1f244a");
-    pc.rect(b.x + 8, top - 6, 12, 1, "#373f75");
-
-    // Rich pixel window grid (varied cyan, warm amber, violet, and unlit blinds)
-    for (let wy = top + 10; wy < H - 8; wy += 8) {
-      for (let wx = b.x + 6; wx < b.x + b.w - 8; wx += 8) {
-        const h = (wx * 13 + wy * 29 + i * 7) % 13;
-        pc.rect(wx, wy, 5, 5, "#0d1024");
-        if (h === 0 || h === 5) {
-          pc.rect(wx + 1, wy + 1, 3, 3, "#ffbe55");
-          pc.px(wx + 1, wy + 1, "#fff2c6");
-        } else if (h === 2) {
-          pc.rect(wx + 1, wy + 1, 3, 3, "#2ef8ff");
-          pc.px(wx + 1, wy + 1, "#d8ffff");
-        } else if (h === 8) {
-          pc.rect(wx + 1, wy + 1, 3, 3, "#ff5ca8");
-        } else if (h === 4) {
-          pc.rect(wx + 1, wy + 2, 3, 2, "#3a457d");
-        }
-      }
-    }
-
-    // Glowing Pixel Neon Signs with distinct authentic cyberpunk pixel glyphs!
-    if (b.signSide === "left" || b.signSide === "right") {
-      const sx = b.signSide === "left" ? b.x + 2 : b.x + b.w - 11;
-      const sy = top + 14;
-      pc.rect(sx - 3, sy - 3, 15, 34, sc.glow);
-      pc.rect(sx, sy, 9, 28, "#0d0e22");
-      pc.rect(sx, sy, 9, 1, sc.core);
-      pc.rect(sx, sy + 27, 9, 1, sc.core);
-      pc.rect(sx, sy, 1, 28, sc.core);
-      pc.rect(sx + 8, sy, 1, 28, sc.core);
-      // 4 distinct katakana/cyber-inspired pixel glyphs per vertical sign
-      const variant = i % 3;
-      const drawGlyph = (gx: number, gy: number, gType: number) => {
-        if (gType === 0) {
-          // Katakana-like 'ネ' / cyber cross
-          pc.px(gx + 2, gy, sc.hi, 1, 1);
-          pc.rect(gx, gy + 1, 5, 1, sc.hi);
-          pc.rect(gx + 2, gy + 1, 1, 4, sc.core);
-          pc.px(gx + 1, gy + 3, sc.core);
-          pc.px(gx + 3, gy + 3, sc.core);
-        } else if (gType === 1) {
-          // Cyber 'オ' / lightning Z
-          pc.rect(gx, gy, 5, 1, sc.hi);
-          pc.px(gx + 3, gy + 1, sc.core);
-          pc.px(gx + 2, gy + 2, sc.hi);
-          pc.px(gx + 1, gy + 3, sc.core);
-          pc.rect(gx, gy + 4, 5, 1, sc.core);
-        } else if (gType === 2) {
-          // Diamond / cyber emblem
-          pc.px(gx + 2, gy, sc.hi);
-          pc.rect(gx + 1, gy + 1, 3, 1, sc.core);
-          pc.rect(gx, gy + 2, 5, 1, sc.hi);
-          pc.rect(gx + 1, gy + 3, 3, 1, sc.core);
-          pc.px(gx + 2, gy + 4, sc.core);
-        } else {
-          // Cyber '7' / arrow glyph
-          pc.rect(gx, gy, 5, 1, sc.hi);
-          pc.rect(gx + 4, gy, 1, 3, sc.core);
-          pc.rect(gx + 2, gy + 2, 2, 1, sc.core);
-          pc.rect(gx + 1, gy + 3, 1, 2, sc.hi);
-        }
-      };
-      drawGlyph(sx + 2, sy + 3, variant);
-      drawGlyph(sx + 2, sy + 10, (variant + 1) % 4);
-      drawGlyph(sx + 2, sy + 17, (variant + 2) % 4);
-      pc.rect(sx + 2, sy + 24, 5, 1, sc.hi);
-    } else {
-      // Horizontal rooftop neon billboard
-      const sx = b.x + 6;
-      const sy = top - 16;
-      pc.rect(sx + 3, sy + 11, 2, 5, "#2b325e");
-      pc.rect(sx + b.w - 17, sy + 11, 2, 5, "#2b325e");
-      pc.rect(sx - 2, sy - 2, b.w - 8, 15, sc.glow);
-      pc.rect(sx, sy, b.w - 12, 11, "#101229");
-      pc.rect(sx, sy, b.w - 12, 1, sc.core);
-      pc.rect(sx, sy + 10, b.w - 12, 1, sc.core);
-      // Crisp icon + cyber lettering bars
-      pc.rect(sx + 3, sy + 3, 4, 4, sc.hi);
-      pc.px(sx + 4, sy + 4, "#101229", 2, 2);
-      pc.rect(sx + 9, sy + 3, Math.max(6, b.w - 26), 2, sc.core);
-      pc.rect(sx + 9, sy + 6, Math.max(4, b.w - 30), 1, sc.hi);
-    }
-  }
-
-  scene.textures.addCanvas("px-mid-city", pc.canvas);
-}
-
-function bakeRoofFacadeTile(scene: Phaser.Scene): void {
-  if (scene.textures.exists("px-roof-facade")) return;
+/**
+ * Weathered urban red-brown brick masonry facade (matches the left rooftop in the approved mockup!).
+ */
+function bakeBrickFacadeTile(scene: Phaser.Scene): void {
+  if (scene.textures.exists("px-roof-facade-brick")) return;
   const W = 128;
   const H = 96;
   const pc = makePixelCanvas(W, H, 2);
   if (!pc) return;
 
-  // Deep architectural cyber concrete & dark steel cladding base
-  pc.rect(0, 0, W, H, "#161b36");
+  // Deep dark mortar base
+  pc.rect(0, 0, W, H, "#23171e");
 
-  // Horizontal steel floor-slab shadow bands & riveted panel seams
-  for (let y = 0; y < H; y += 12) {
-    pc.rect(0, y, W, 1, "#0f1329");
-    pc.rect(0, y + 1, W, 1, "#1e254a");
+  // Running-bond weathered terracotta/umber bricks
+  const brickPalette = ["#4b2d34", "#58343b", "#41262d", "#653c41", "#4f3038", "#3b2229"];
+  const brickH = 6;
+  const brickW = 14;
+  for (let row = 0; row * brickH < H; row++) {
+    const y = row * brickH;
+    const stagger = (row % 2) * 7;
+    for (let x = -stagger; x < W; x += brickW) {
+      const hash = Math.abs((row * 37 + (x + 16) * 17) % brickPalette.length);
+      const col = brickPalette[hash]!;
+      const bx = Math.max(0, x + 1);
+      const bw = Math.min(W - bx, x + brickW - bx);
+      if (bw <= 0) continue;
+      pc.rect(bx, y + 1, bw, brickH - 1, col);
+      // Subtle top highlight & bottom rain shadow on weathered bricks
+      if (hash % 2 === 0 && bw > 3) {
+        pc.rect(bx, y + 1, bw - 1, 1, "#74484d");
+      }
+      if (hash === 3 && bw > 4) {
+        pc.px(bx + 2, y + 3, "#301b22", 2, 1);
+      }
+    }
   }
-  for (let y = 0; y < H; y += 32) {
-    pc.rect(0, y, W, 3, "#11152c");
-    pc.rect(0, y + 3, W, 1, "#26305c");
+
+  // Subtle grime & rain-stain darkening band under cornice
+  pc.rect(0, 0, W, 6, "rgba(18, 12, 24, 0.45)");
+  pc.rect(0, 6, W, 4, "rgba(18, 12, 24, 0.22)");
+
+  // Weathered dark iron drainpipes & wall conduits (just like mockup!)
+  pc.rect(18, 0, 4, H, "#2c3140");
+  pc.rect(19, 0, 1, H, "#525b70");
+  pc.rect(22, 0, 1, H, "#161822");
+  for (let py = 10; py < H; py += 26) {
+    pc.rect(17, py, 6, 3, "#3e4659");
+    pc.rect(17, py, 6, 1, "#6b7691");
+  }
+  // Horizontal conduit pipe mid-wall
+  pc.rect(0, 56, W, 4, "#2a303e");
+  pc.rect(0, 56, W, 1, "#556078");
+  pc.rect(0, 60, W, 2, "rgba(12, 10, 18, 0.5)");
+
+  // Recessed urban apartment windows (warm amber lit + dark wet glass)
+  const windows: Array<{ x: number; y: number; lit: "amber" | "dim" | "dark" }> = [
+    { x: 36, y: 14, lit: "amber" },
+    { x: 76, y: 14, lit: "dark" },
+    { x: 104, y: 14, lit: "dim" },
+    { x: 36, y: 66, lit: "dark" },
+    { x: 76, y: 66, lit: "amber" },
+  ];
+
+  for (const win of windows) {
+    const ww = 18;
+    const wh = 24;
+    // Deep recessed stone frame & lintel
+    pc.rect(win.x - 2, win.y - 3, ww + 4, 3, "#494d5c");
+    pc.rect(win.x - 2, win.y - 3, ww + 4, 1, "#6d758a");
+    pc.rect(win.x - 1, win.y, ww + 2, wh, "#17141f");
+    if (win.lit === "amber") {
+      pc.rect(win.x + 1, win.y + 1, ww - 2, wh - 2, "#8f4a27");
+      pc.rect(win.x + 2, win.y + 2, ww - 4, wh - 6, "#d9823c");
+      pc.rect(win.x + 3, win.y + 3, ww - 7, 7, "#ffcb75");
+      // Crossbar mullions
+      pc.rect(win.x + 1, win.y + 11, ww - 2, 2, "#241d29");
+      pc.rect(win.x + 8, win.y + 1, 2, wh - 2, "#241d29");
+    } else if (win.lit === "dim") {
+      pc.rect(win.x + 1, win.y + 1, ww - 2, wh - 2, "#20273b");
+      pc.rect(win.x + 3, win.y + 3, 5, 6, "#323d59");
+      pc.rect(win.x + 1, win.y + 11, ww - 2, 2, "#151722");
+      pc.rect(win.x + 8, win.y + 1, 2, wh - 2, "#151722");
+    } else {
+      pc.rect(win.x + 1, win.y + 1, ww - 2, wh - 2, "#1a1f30");
+      // Diagonal wet glass reflection glint
+      pc.px(win.x + 3, win.y + 4, "#384666", 3, 1);
+      pc.px(win.x + 4, win.y + 5, "#384666", 3, 1);
+      pc.rect(win.x + 1, win.y + 11, ww - 2, 2, "#121420");
+      pc.rect(win.x + 8, win.y + 1, 2, wh - 2, "#121420");
+    }
+    // Weathered window sill
+    pc.rect(win.x - 2, win.y + wh, ww + 4, 2, "#545b6e");
+    pc.rect(win.x - 2, win.y + wh + 2, ww + 4, 2, "rgba(12, 10, 18, 0.55)");
   }
 
-  // Structural vertical concrete pilasters & external conduit pipes
-  const columns = [0, 32, 64, 96];
-  for (const cx of columns) {
-    pc.rect(cx, 0, 4, H, "#1e254a");
-    pc.rect(cx + 4, 0, 1, H, "#0d1124");
-    for (let ry = 5; ry < H; ry += 16) pc.px(cx + 1, ry, "#313d73");
+  scene.textures.addCanvas("px-roof-facade-brick", pc.canvas);
+}
+
+/**
+ * Weathered cool slate-concrete & steel industrial building facade (matches the right rooftop in the approved mockup!).
+ */
+function bakeSlateFacadeTile(scene: Phaser.Scene): void {
+  if (scene.textures.exists("px-roof-facade-slate")) return;
+  const W = 128;
+  const H = 96;
+  const pc = makePixelCanvas(W, H, 2);
+  if (!pc) return;
+
+  // Weathered cool urban slate concrete base
+  pc.rect(0, 0, W, H, "#303647");
+
+  // Concrete panel blocks & subtle weathering variation
+  for (let y = 0; y < H; y += 16) {
+    pc.rect(0, y, W, 1, "#202433");
+    pc.rect(0, y + 1, W, 1, "#3f475c");
   }
-  // External vertical steel pipe & neon power conduit along column 64
-  pc.rect(61, 0, 2, H, "#2a3466");
-  pc.rect(62, 0, 1, H, "#3d4c8c");
-  for (let py = 6; py < H; py += 24) {
-    pc.rect(60, py, 4, 2, "#46569c");
-    pc.px(61, py + 8, "#2ef8ff");
+  for (let x = 0; x < W; x += 32) {
+    pc.rect(x, 0, 1, H, "#202433");
+    pc.rect(x + 1, 0, 1, H, "#3d4559");
   }
 
-  // Varied architectural bays (mix of dark/shuttered, dimly reflected, warm-amber & cool-cyan lit rooms + wall vents)
-  const bays: Array<{ x: number; y: number; style: "amber" | "cyan" | "dim" | "dark" | "vent" | "magenta" }> = [
-    { x: 8, y: 8, style: "amber" },
-    { x: 40, y: 8, style: "dark" },
-    { x: 72, y: 8, style: "cyan" },
-    { x: 104, y: 8, style: "dim" },
+  // Subtle rust stains & rain water streaks dripping down concrete
+  const stains = [
+    { x: 10, y: 2, w: 4, h: 14, col: "#4a3335" },
+    { x: 54, y: 0, w: 6, h: 18, col: "#4c3536" },
+    { x: 96, y: 4, w: 5, h: 12, col: "#3d2f38" },
+    { x: 24, y: 34, w: 8, h: 4, col: "#272c3b" },
+    { x: 84, y: 50, w: 10, h: 5, col: "#262b3a" },
+  ];
+  for (const st of stains) {
+    pc.rect(st.x, st.y, st.w, st.h, st.col);
+  }
 
-    { x: 8, y: 40, style: "dim" },
-    { x: 40, y: 40, style: "amber" },
-    { x: 72, y: 40, style: "vent" },
-    { x: 104, y: 40, style: "magenta" },
+  // Twin vertical rusted steel conduits (like right rooftop in mockup)
+  pc.rect(94, 0, 3, H, "#252938");
+  pc.rect(95, 0, 1, H, "#556078");
+  pc.rect(101, 0, 3, H, "#252938");
+  pc.rect(102, 0, 1, H, "#4e586e");
+  for (let py = 12; py < H; py += 24) {
+    pc.rect(93, py, 12, 2, "#464f66");
+  }
 
-    { x: 8, y: 72, style: "dark" },
-    { x: 40, y: 72, style: "cyan" },
-    { x: 72, y: 72, style: "amber" },
-    { x: 104, y: 72, style: "dark" },
+  // Dark upper architectural cornice frieze & windows
+  const bays: Array<{ x: number; y: number; kind: "warm" | "cool" | "vent" | "dark" }> = [
+    { x: 10, y: 12, kind: "dark" },
+    { x: 42, y: 12, kind: "warm" },
+    { x: 70, y: 12, kind: "vent" },
+    { x: 10, y: 56, kind: "warm" },
+    { x: 42, y: 56, kind: "cool" },
+    { x: 70, y: 56, kind: "dark" },
   ];
 
   for (const bay of bays) {
-    if (bay.style === "vent") {
-      // Recessed industrial exhaust grill
-      pc.rect(bay.x, bay.y + 2, 18, 14, "#0d1124");
-      pc.rect(bay.x + 1, bay.y + 3, 16, 12, "#222b52");
-      for (let ly = bay.y + 5; ly < bay.y + 14; ly += 3) {
-        pc.rect(bay.x + 2, ly, 14, 1, "#0f1329");
+    if (bay.kind === "vent") {
+      pc.rect(bay.x, bay.y + 4, 18, 16, "#191d2b");
+      pc.rect(bay.x + 1, bay.y + 5, 16, 14, "#363e52");
+      for (let ly = bay.y + 7; ly < bay.y + 18; ly += 3) {
+        pc.rect(bay.x + 2, ly, 14, 1, "#1b2030");
       }
-      pc.px(bay.x + 15, bay.y + 4, "#ff3b5c");
       continue;
     }
-
-    // Window recess & frame
-    pc.rect(bay.x - 1, bay.y - 1, 18, 19, "#0d1124");
-    pc.rect(bay.x, bay.y, 16, 17, "#242d57");
-    if (bay.style === "amber") {
-      pc.rect(bay.x + 2, bay.y + 2, 12, 13, "#d4762c");
-      pc.rect(bay.x + 2, bay.y + 2, 12, 7, "#ffbe55");
-      pc.rect(bay.x + 3, bay.y + 3, 4, 3, "#fff4cc");
-      pc.rect(bay.x + 2, bay.y + 6, 12, 1, "#ad591f");
-      pc.rect(bay.x + 2, bay.y + 10, 12, 1, "#8c4218");
-    } else if (bay.style === "cyan") {
-      pc.rect(bay.x + 2, bay.y + 2, 12, 13, "#147294");
-      pc.rect(bay.x + 2, bay.y + 2, 12, 6, "#2ad0e6");
-      pc.rect(bay.x + 3, bay.y + 3, 4, 3, "#c4fcff");
-      pc.rect(bay.x + 2, bay.y + 8, 12, 1, "#0f546e");
-    } else if (bay.style === "magenta") {
-      pc.rect(bay.x + 2, bay.y + 2, 12, 13, "#7a1d52");
-      pc.rect(bay.x + 2, bay.y + 2, 12, 6, "#d93b88");
-      pc.rect(bay.x + 3, bay.y + 3, 4, 2, "#ffc7e4");
-    } else if (bay.style === "dim") {
-      pc.rect(bay.x + 2, bay.y + 2, 12, 13, "#141936");
-      pc.rect(bay.x + 3, bay.y + 3, 5, 4, "#232d59");
-      pc.rect(bay.x + 9, bay.y + 8, 4, 5, "#1b2347");
+    pc.rect(bay.x - 1, bay.y - 1, 20, 26, "#171a26");
+    pc.rect(bay.x, bay.y, 18, 24, "#40485e");
+    if (bay.kind === "warm") {
+      pc.rect(bay.x + 2, bay.y + 2, 14, 20, "#915332");
+      pc.rect(bay.x + 2, bay.y + 2, 14, 10, "#d98b48");
+      pc.rect(bay.x + 3, bay.y + 3, 5, 5, "#ffd085");
+    } else if (bay.kind === "cool") {
+      pc.rect(bay.x + 2, bay.y + 2, 14, 20, "#1d465e");
+      pc.rect(bay.x + 2, bay.y + 2, 14, 8, "#348aa8");
+      pc.rect(bay.x + 3, bay.y + 3, 5, 4, "#9ef2ff");
     } else {
-      pc.rect(bay.x + 2, bay.y + 2, 12, 13, "#10142b");
-      pc.rect(bay.x + 2, bay.y + 2, 12, 3, "#1a2142");
+      pc.rect(bay.x + 2, bay.y + 2, 14, 20, "#1c2233");
+      pc.px(bay.x + 4, bay.y + 5, "#33415e", 4, 2);
     }
-    // Window sill + subtle rain streak reflection
-    pc.rect(bay.x - 1, bay.y + 17, 18, 2, "#323e73");
+    // Window mullion & wet sill
+    pc.rect(bay.x + 2, bay.y + 11, 14, 2, "#212636");
+    pc.rect(bay.x - 1, bay.y + 24, 20, 2, "#58627a");
   }
 
-  scene.textures.addCanvas("px-roof-facade", pc.canvas);
+  scene.textures.addCanvas("px-roof-facade-slate", pc.canvas);
+  // Keep legacy key alias pointing to brick facade
+  if (!scene.textures.exists("px-roof-facade")) {
+    scene.textures.addCanvas("px-roof-facade", scene.textures.get("px-roof-facade-brick").getSourceImage() as HTMLCanvasElement);
+  }
 }
 
 function bakeRooftopProps(scene: Phaser.Scene): void {
-  // 1. Rooftop Water Tower (56x74)
+  // 1. Weathered Urban Water Tower (matching mockup mid-right roof)
   if (!scene.textures.exists("px-water-tower")) {
-    const pc = makePixelCanvas(28, 37, 2);
+    const pc = makePixelCanvas(30, 40, 2);
     if (pc) {
-      // Cross-braced steel legs
-      pc.rect(6, 22, 2, 15, "#232a4f");
-      pc.rect(20, 22, 2, 15, "#232a4f");
-      pc.rect(13, 22, 2, 15, "#191e3a");
-      drawLimb(pc, 7, 23, 20, 34, "#313b6e", 1);
-      drawLimb(pc, 20, 23, 7, 34, "#313b6e", 1);
+      // Steel legs & cross bracing
+      pc.rect(6, 24, 2, 16, "#2c3245");
+      pc.rect(22, 24, 2, 16, "#2c3245");
+      pc.rect(14, 24, 2, 16, "#1f2433");
+      drawLimb(pc, 7, 25, 22, 37, "#3f4861", 1);
+      drawLimb(pc, 22, 25, 7, 37, "#3f4861", 1);
       // Platform deck
-      pc.rect(3, 20, 22, 3, "#3c4882");
-      pc.rect(3, 20, 22, 1, "#5c6db0");
-      // Wooden/steel cylindrical tank
-      pc.rect(5, 8, 18, 12, "#2f335c");
-      pc.rect(7, 8, 5, 12, "#454a7d");
-      pc.rect(18, 8, 5, 12, "#1f2342");
-      // Metal bands
-      pc.rect(5, 11, 18, 1, "#6d7ab8");
-      pc.rect(5, 16, 18, 1, "#6d7ab8");
-      // Conical roof + cyan aviation beacon
-      for (let i = 0; i < 6; i++) {
-        pc.rect(3 + i * 2, 7 - i, 22 - i * 4, 1, i % 2 === 0 ? "#3c4478" : "#515b99");
+      pc.rect(3, 22, 24, 3, "#49526b");
+      pc.rect(3, 22, 24, 1, "#6b7796");
+      // Cylindrical weathered slate/wood tank
+      pc.rect(5, 9, 20, 13, "#3c3b4f");
+      pc.rect(7, 9, 6, 13, "#52526b");
+      pc.rect(19, 9, 6, 13, "#2a2a3b");
+      // Vertical timber staves
+      for (let sx = 8; sx < 23; sx += 3) {
+        pc.rect(sx, 9, 1, 13, "rgba(18, 18, 30, 0.45)");
       }
-      pc.px(13, 1, "#2ef8ff", 2, 2);
-      pc.outline(P.outline);
+      // Rust/iron hoop bands
+      pc.rect(5, 12, 20, 1, "#6b5553");
+      pc.rect(5, 18, 20, 1, "#6b5553");
+      // Conical metal cap
+      for (let i = 0; i < 6; i++) {
+        pc.rect(3 + i * 2, 8 - i, 24 - i * 4, 1, i % 2 === 0 ? "#485069" : "#616b8a");
+      }
+      pc.px(14, 1, "#ff5c7a", 2, 2);
+      pc.outline(OUTLINE);
       scene.textures.addCanvas("px-water-tower", pc.canvas);
     }
   }
 
-  // 2. AC Condenser Unit (32x24)
+  // 2. Detailed Weathered Industrial AC Condenser Unit (matching left & right rooftops in mockup!)
   if (!scene.textures.exists("px-ac-unit")) {
-    const pc = makePixelCanvas(16, 12, 2);
+    const pc = makePixelCanvas(22, 16, 2);
     if (pc) {
-      pc.rect(1, 2, 14, 9, "#2d3661");
-      pc.rect(1, 2, 14, 2, "#4b578f");
-      pc.rect(2, 4, 7, 6, "#141830");
-      pc.circle(5.5, 7, 2.6, "#263059");
-      pc.px(5, 6, "#3ef8ff", 1, 2);
-      // Louver slats
-      pc.rect(10, 4, 4, 1, "#181d38");
-      pc.rect(10, 6, 4, 1, "#181d38");
-      pc.rect(10, 8, 4, 1, "#181d38");
-      pc.px(13, 2, "#ff3b5c"); // status LED
-      pc.outline(P.outline);
+      // Main galvanized grey housing + wet top ledge
+      pc.rect(1, 2, 20, 13, "#505869");
+      pc.rect(1, 2, 20, 2, "#7d889e");
+      pc.rect(2, 4, 18, 10, "#414857");
+      // Subtle rust flecks near base
+      pc.px(2, 12, "#6b453c", 3, 2);
+      pc.px(16, 13, "#6b453c", 3, 1);
+      // Circular dark recessed fan shroud + cross grille
+      pc.circle(7, 9, 4.3, "#1b1f2b");
+      pc.circle(7, 9, 3.2, "#2b3242");
+      pc.rect(4, 9, 7, 1, "#4e576b");
+      pc.rect(7, 6, 1, 7, "#4e576b");
+      pc.px(6, 8, "#6e7a94", 2, 2);
+      // Right-hand side louver vents + service panel
+      pc.rect(14, 5, 5, 1, "#202533");
+      pc.rect(14, 7, 5, 1, "#202533");
+      pc.rect(14, 9, 5, 1, "#202533");
+      pc.rect(14, 11, 5, 1, "#202533");
+      // Mounting feet
+      pc.rect(3, 14, 3, 1, "#282d3b");
+      pc.rect(16, 14, 3, 1, "#282d3b");
+      pc.outline(OUTLINE);
       scene.textures.addCanvas("px-ac-unit", pc.canvas);
     }
   }
 
-  // 3. Steam Vent Grate (24x18)
+  // 3. Rooftop Whirlybird Turbine Steam Vent (exact match to the ribbed turbine vents in mockup!)
   if (!scene.textures.exists("px-steam-vent")) {
-    const pc = makePixelCanvas(12, 9, 2);
+    const pc = makePixelCanvas(16, 18, 2);
     if (pc) {
-      pc.rect(1, 3, 10, 5, "#323c6b");
-      pc.rect(2, 1, 8, 2, "#515f9e");
-      pc.rect(3, 4, 6, 3, "#141830");
-      pc.px(4, 4, "#2ef8ff", 1, 1);
-      pc.px(7, 4, "#2ef8ff", 1, 1);
-      pc.outline(P.outline);
+      // Flanged base collar
+      pc.rect(2, 14, 12, 3, "#495163");
+      pc.rect(3, 13, 10, 2, "#6c768c");
+      // Neck stack
+      pc.rect(4, 10, 8, 4, "#3b4252");
+      pc.rect(5, 10, 3, 4, "#5d667d");
+      // Ribbed dome turbine head
+      pc.rect(3, 4, 10, 6, "#555f75");
+      pc.rect(4, 2, 8, 2, "#7d88a1");
+      pc.rect(6, 1, 4, 1, "#9aa6bf");
+      // Vertical turbine vane louvers
+      pc.rect(4, 4, 1, 6, "#232836");
+      pc.rect(7, 4, 1, 6, "#232836");
+      pc.rect(10, 4, 1, 6, "#232836");
+      pc.rect(5, 4, 1, 5, "#8b97b0");
+      pc.rect(8, 4, 1, 5, "#8b97b0");
+      pc.outline(OUTLINE);
       scene.textures.addCanvas("px-steam-vent", pc.canvas);
     }
   }
 
-  // 4. Neon Rooftop Billboards (64x44)
-  const billboardThemes: Array<{ key: string; core: string; hi: string; accent: string }> = [
-    { key: "cyan", core: "#2ef8ff", hi: "#d8ffff", accent: "#ff2e93" },
-    { key: "magenta", core: "#ff2e93", hi: "#ffd4ec", accent: "#2ef8ff" },
-    { key: "amber", core: "#ffbe3b", hi: "#fff4cc", accent: "#ff4f6d" },
-    { key: "gold", core: "#ffd94a", hi: "#fffbe0", accent: "#2ef8ff" },
+  // 4. Sleek Vertical Hanging Cyber Neon Signs (matching mockup's glowing cyan & magenta glass tube signs!)
+  const signThemes: Array<{ key: string; core: string; hi: string; glow: string }> = [
+    { key: "cyan", core: "#38f2ff", hi: "#e6ffff", glow: "rgba(56, 242, 255, 0.24)" },
+    { key: "magenta", core: "#ff4ca8", hi: "#ffe0f2", glow: "rgba(255, 76, 168, 0.24)" },
+    { key: "amber", core: "#ffc44d", hi: "#fff6d6", glow: "rgba(255, 196, 77, 0.24)" },
+    { key: "gold", core: "#ffd859", hi: "#fffbe0", glow: "rgba(255, 216, 89, 0.24)" },
   ];
-  for (const t of billboardThemes) {
+  for (const t of signThemes) {
     const texKey = `px-billboard-${t.key}`;
     if (scene.textures.exists(texKey)) continue;
-    const pc = makePixelCanvas(32, 22, 2);
+    const pc = makePixelCanvas(15, 32, 2);
     if (!pc) continue;
-    // Steel support struts
-    pc.rect(6, 15, 2, 7, "#2a335e");
-    pc.rect(24, 15, 2, 7, "#2a335e");
-    drawLimb(pc, 7, 16, 24, 21, "#1e2547", 1);
-    // Sign cabinet
-    pc.rect(2, 2, 28, 14, "#12142b");
-    pc.rect(2, 2, 28, 1, t.core);
-    pc.rect(2, 15, 28, 1, t.core);
-    pc.rect(2, 2, 1, 14, t.core);
-    pc.rect(29, 2, 1, 14, t.core);
-    // Bold pixel-art chevron & neon bar graphics
-    pc.rect(5, 5, 6, 2, t.hi);
-    pc.rect(5, 9, 4, 2, t.core);
-    pc.rect(13, 5, 11, 2, t.core);
-    pc.rect(13, 8, 8, 1, t.hi);
-    pc.rect(13, 11, 12, 2, t.accent);
-    pc.px(26, 5, t.hi, 2, 2);
-    pc.outline(P.outline);
+    // Fine steel mounting post
+    pc.rect(6, 26, 2, 6, "#3b4357");
+    // Soft luminous outer neon halo
+    pc.rect(1, 1, 13, 26, t.glow);
+    // Dark recessed glass casing + glowing rim
+    pc.rect(2, 2, 11, 24, "#151a2e");
+    pc.rect(2, 2, 11, 1, t.core);
+    pc.rect(2, 25, 11, 1, t.core);
+    pc.rect(2, 2, 1, 24, t.core);
+    pc.rect(12, 2, 1, 24, t.core);
+    // Fine luminous katakana-inspired vertical pixel strokes
+    pc.rect(5, 5, 5, 1, t.hi);
+    pc.rect(7, 5, 1, 3, t.core);
+    pc.px(5, 7, t.core, 1, 1);
+    pc.rect(5, 10, 5, 1, t.core);
+    pc.rect(5, 11, 1, 3, t.hi);
+    pc.rect(9, 11, 1, 3, t.core);
+    pc.rect(5, 13, 5, 1, t.core);
+    pc.rect(5, 16, 5, 1, t.hi);
+    pc.rect(7, 17, 1, 3, t.core);
+    pc.rect(5, 21, 5, 1, t.hi);
+    pc.px(9, 22, t.core, 1, 1);
+    pc.outline(OUTLINE);
     scene.textures.addCanvas(texKey, pc.canvas);
   }
 
-  // 5. Checkpoint Beacon (off / on)
+  // 5. Sleek Minimal Checkpoint Beacon (off / on)
   for (const active of [false, true]) {
     const texKey = active ? "px-cp-on" : "px-cp-off";
     if (scene.textures.exists(texKey)) continue;
-    const pc = makePixelCanvas(14, 26, 2);
+    const pc = makePixelCanvas(14, 28, 2);
     if (!pc) continue;
-    pc.rect(4, 22, 6, 3, "#364175");
-    pc.rect(6, 8, 2, 14, "#4b5791");
-    pc.rect(5, 6, 4, 3, "#252d54");
-    // Glowing hologram diamond top
-    const cCore = active ? "#2ef8ff" : "#805a3a";
-    const cHi = active ? "#e0ffff" : "#ffbe55";
-    pc.px(6, 1, cHi, 2, 2);
-    pc.px(5, 2, cCore, 4, 3);
-    pc.px(6, 5, cCore, 2, 1);
-    pc.px(6, 12, active ? "#3cffb5" : "#ff4d6d", 2, 2);
-    pc.outline(P.outline);
+    pc.rect(4, 24, 6, 3, "#434c63");
+    pc.rect(6, 9, 2, 15, "#5c6782");
+    pc.rect(5, 7, 4, 3, "#2c3345");
+    const cCore = active ? "#38f2ff" : "#735840";
+    const cHi = active ? "#e0ffff" : "#f0b968";
+    pc.px(6, 2, cHi, 2, 2);
+    pc.px(5, 3, cCore, 4, 3);
+    pc.px(6, 6, cCore, 2, 1);
+    pc.px(6, 14, active ? "#3cffb5" : "#ff5a7e", 2, 2);
+    pc.outline(OUTLINE);
     scene.textures.addCanvas(texKey, pc.canvas);
   }
 }
 
-function bakeInteractiveSprites(scene: Phaser.Scene): void {
-  // 1. Neon Jump Pad (idle & compressed)
-  for (const pressed of [false, true]) {
-    const texKey = pressed ? "px-spring-pressed" : "px-spring-idle";
-    if (scene.textures.exists(texKey)) continue;
-    const pc = makePixelCanvas(22, 12, 2);
-    if (!pc) continue;
-    // Heavy metallic baseplate
-    pc.rect(2, 9, 18, 3, "#2a335e");
-    pc.rect(3, 9, 16, 1, "#5564a6");
-    // Glowing emerald-cyan coil springs
-    const topY = pressed ? 6 : 2;
-    for (let y = topY + 2; y < 9; y += 2) {
-      pc.rect(6, y, 10, 1, "#1ee8a8");
-      pc.px(8, y, "#b8fff0", 2, 1);
-    }
-    // Top neon launch bumper
-    pc.rect(1, topY, 20, 3, "#0f172e");
-    pc.rect(2, topY, 18, 2, "#2effb4");
-    pc.rect(4, topY, 14, 1, "#d8fff3");
-    // Upward chevron accent
-    pc.px(10, topY + 1, "#0f172e", 2, 1);
-    pc.outline(P.outline);
-    scene.textures.addCanvas(texKey, pc.canvas);
-  }
+/**
+ * Handcrafted chunky 5-pointed golden pixel-art stars (exact match to mockup's golden stars!).
+ */
+function bakeStarCollectibles(scene: Phaser.Scene): void {
+  // 15x15 logical 5-pointed star bitmap ('.' transparent, 'o' outline, 's' shadow, 'g' gold, 'h' highlight, 'w' white core)
+  const STAR_BASE = [
+    ".......o.......",
+    "......oho......",
+    "......hgh......",
+    ".....ohgho.....",
+    ".oooohggghoooo.",
+    "ohhhgggggggsgso",
+    ".ohwwggggggsso.",
+    "..ohwgggggsso..",
+    "...ogggggsso...",
+    "...ogggggsso...",
+    "..ogggsoggsso..",
+    "..ogsso.ogsso..",
+    ".ogsso...ogsso.",
+    ".oooo.....oooo.",
+    "...............",
+  ];
 
-  // 2. Dash Recharge Crystal (2 shimmering frames + wireframe recharging ghost)
-  for (let frame = 0; frame < 2; frame++) {
-    const texKey = `px-crystal-${frame}`;
-    if (scene.textures.exists(texKey)) continue;
-    const pc = makePixelCanvas(16, 18, 2);
-    if (!pc) continue;
-    // Diamond crystal body
-    const rows = [
-      [7, 2], [6, 4], [5, 6], [4, 8], [3, 10], [3, 10],
-      [4, 8], [5, 6], [6, 4], [7, 2],
-    ];
-    for (let i = 0; i < rows.length; i++) {
-      const [rx, rw] = rows[i]!;
-      pc.rect(rx, 4 + i, rw, 1, i < 5 ? "#2ef8ff" : "#00b4d8");
-    }
-    // Left bright facet & white core
-    pc.rect(5, 6, 3, 4, "#9efeff");
-    pc.rect(6, 7, 2, 3, "#ffffff");
-    // Right deep teal facet
-    pc.rect(9, 8, 2, 4, "#008cb0");
-    // Orbiting pixel sparkles
-    if (frame === 0) {
-      pc.px(2, 4, "#fff4b8");
-      pc.px(13, 12, "#2ef8ff");
-    } else {
-      pc.px(13, 4, "#fff4b8");
-      pc.px(2, 13, "#3cffb5");
-    }
-    pc.outline(P.outline);
-    scene.textures.addCanvas(texKey, pc.canvas);
-  }
-  if (!scene.textures.exists("px-crystal-ghost")) {
-    const pc = makePixelCanvas(16, 18, 2);
-    if (pc) {
-      pc.px(7, 4, "rgba(46, 248, 255, 0.55)", 2, 1);
-      pc.px(5, 6, "rgba(46, 248, 255, 0.5)", 1, 1);
-      pc.px(10, 6, "rgba(46, 248, 255, 0.5)", 1, 1);
-      pc.px(3, 9, "rgba(46, 248, 255, 0.55)", 1, 2);
-      pc.px(12, 9, "rgba(46, 248, 255, 0.55)", 1, 2);
-      pc.px(5, 12, "rgba(46, 248, 255, 0.5)", 1, 1);
-      pc.px(10, 12, "rgba(46, 248, 255, 0.5)", 1, 1);
-      pc.px(7, 14, "rgba(46, 248, 255, 0.55)", 2, 1);
-      scene.textures.addCanvas("px-crystal-ghost", pc.canvas);
-    }
-  }
-
-  // 3. Spinning Golden Star Coins / Cyber Data Chips (6 frames normal + 6 frames bonus)
-  const widths = [8, 7, 5, 3, 5, 7];
+  const scalesX = [1.0, 0.96, 0.88, 0.80, 0.88, 0.96];
   for (const bonus of [false, true]) {
     for (let f = 0; f < 6; f++) {
       const texKey = bonus ? `px-coin-bonus-${f}` : `px-coin-${f}`;
       if (scene.textures.exists(texKey)) continue;
-      const pc = makePixelCanvas(12, 12, 2);
+      const pc = makePixelCanvas(17, 17, 2);
       if (!pc) continue;
-      const w = widths[f]!;
-      const x0 = Math.floor((12 - w) / 2);
-      const rim = bonus ? "#ff2e93" : "#e8841c";
-      const mid = bonus ? "#ffbe3b" : "#ffd94a";
-      const hi = "#fffbe0";
-      // Octagonal/coin silhouette
-      pc.rect(x0, 2, w, 8, rim);
-      if (w >= 5) {
-        pc.rect(x0 + 1, 1, w - 2, 10, rim);
-        pc.rect(x0 + 1, 2, w - 2, 8, mid);
-        pc.rect(x0 + 1, 2, Math.max(1, Math.floor((w - 2) / 2)), 4, hi);
-        if (w >= 7) {
-          pc.px(5, 5, bonus ? "#2ef8ff" : "#fffbe0", 2, 2);
+
+      const sx = scalesX[f]!;
+      const colOutline = "#28141c";
+      const colShadow = bonus ? "#d93b78" : "#df7e1e";
+      const colGold = bonus ? "#ffbe4f" : "#ffd84a";
+      const colHi = bonus ? "#fff0b8" : "#fff5a8";
+      const colWhite = "#ffffff";
+
+      for (let y = 0; y < STAR_BASE.length; y++) {
+        const row = STAR_BASE[y]!;
+        for (let x = 0; x < row.length; x++) {
+          const ch = row[x]!;
+          if (ch === ".") continue;
+          const mappedX = Math.round(8 + (x - 7) * sx);
+          const mappedY = y + 1;
+          const c =
+            ch === "o"
+              ? colOutline
+              : ch === "s"
+                ? colShadow
+                : ch === "g"
+                  ? colGold
+                  : ch === "h"
+                    ? colHi
+                    : colWhite;
+          pc.px(mappedX, mappedY, c, 1, 1);
         }
-      } else {
-        pc.rect(x0 + 1, 1, 1, 10, mid);
-        pc.rect(x0 + 1, 2, 1, 4, hi);
       }
-      pc.outline(P.outline);
+      // Subtle twinkling sparkle pixel alternating on corners
+      if (f === 0 || f === 1) {
+        pc.px(2, 2, colWhite, 1, 1);
+        pc.px(14, 13, colHi, 1, 1);
+      } else if (f === 3 || f === 4) {
+        pc.px(14, 2, colWhite, 1, 1);
+        pc.px(2, 13, colHi, 1, 1);
+      }
       scene.textures.addCanvas(texKey, pc.canvas);
     }
-  }
-
-  // 4. Neon Portal Arch (72x116)
-  if (!scene.textures.exists("px-portal-arch")) {
-    const pc = makePixelCanvas(36, 58, 2);
-    if (!pc) return;
-    // Heavy cyber stone/steel base plinth
-    pc.rect(2, 52, 32, 6, "#22294f");
-    pc.rect(3, 52, 30, 2, "#465491");
-    pc.rect(5, 54, 26, 2, "#2ef8ff");
-    // Left & right gate pylons
-    pc.rect(4, 12, 6, 40, "#1d2447");
-    pc.rect(5, 12, 2, 40, "#38457d");
-    pc.rect(26, 12, 6, 40, "#1d2447");
-    pc.rect(29, 12, 2, 40, "#38457d");
-    // Neon vertical energy conduits inside pylons
-    for (let y = 16; y < 48; y += 6) {
-      pc.rect(8, y, 2, 3, "#2ef8ff");
-      pc.rect(26, y, 2, 3, "#ff2e93");
-    }
-    // Crown archway
-    pc.rect(2, 6, 32, 7, "#262f5c");
-    pc.rect(4, 3, 28, 4, "#38457d");
-    pc.rect(8, 1, 20, 3, "#4e5fa6");
-    // Glowing crest diamond
-    pc.rect(16, 4, 4, 4, "#ffd94a");
-    pc.rect(17, 5, 2, 2, "#fffbe0");
-    pc.rect(6, 11, 24, 2, "#2ef8ff");
-    pc.outline(P.outline);
-    scene.textures.addCanvas("px-portal-arch", pc.canvas);
   }
 }
 
 export function bakeAllPixelDashTextures(scene: Phaser.Scene): boolean {
   if (typeof document === "undefined" || !scene?.textures) return false;
-  bakeHeroSheet(scene);
-  bakeMoonTexture(scene);
-  bakeFarCityTile(scene);
-  bakeMidCityTile(scene);
-  bakeRoofFacadeTile(scene);
+  bakeBrickFacadeTile(scene);
+  bakeSlateFacadeTile(scene);
   bakeRooftopProps(scene);
-  bakeInteractiveSprites(scene);
+  bakeStarCollectibles(scene);
+
+  // Pre-warm luminance-mapped translucent dash ghost textures from real hero sprites!
+  if (scene.textures.exists("hero-fox-dash")) {
+    ensureRealSpriteGhostTexture(scene, "hero-fox-dash", "pink");
+    ensureRealSpriteGhostTexture(scene, "hero-fox-dash", "cyan");
+    ensureRealSpriteGhostTexture(scene, "hero-fox-dash", "teal");
+    ensureRealSpriteGhostTexture(scene, "hero-fox-dash", "white");
+  }
+  if (scene.textures.exists("hero-fox")) {
+    ensureRealSpriteGhostTexture(scene, "hero-fox", "white");
+    ensureRealSpriteGhostTexture(scene, "hero-fox", "pink");
+    ensureRealSpriteGhostTexture(scene, "hero-fox", "cyan");
+  }
+  if (scene.textures.exists("dash-crystal")) {
+    ensureRealSpriteGhostTexture(scene, "dash-crystal", "cyan");
+  }
   return true;
 }

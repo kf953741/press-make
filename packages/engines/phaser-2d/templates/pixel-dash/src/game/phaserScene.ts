@@ -15,18 +15,26 @@ import {
   HERO_FRAME_H,
   HERO_FRAME_W,
   bakeAllPixelDashTextures,
-  ensureHeroGhostTexture,
-  type HeroPoseKey,
+  ensureRealSpriteGhostTexture,
+  type GhostTintStyle,
 } from "./pixelArt.js";
 import {
   FIXED_DT,
   PLAYER_HALF_H,
   type AccentTheme,
   type PixelDashSim,
-  type PlatformRect,
   type SimEvent,
   type SimInput,
 } from "./sim.js";
+
+export interface PixelDashAssetUrls {
+  heroUrl?: string;
+  heroDashUrl?: string;
+  skylineUrl?: string;
+  crystalUrl?: string;
+  jumpPadUrl?: string;
+  portalUrl?: string;
+}
 
 export interface ProjectedObject {
   sceneId: string;
@@ -47,7 +55,7 @@ export interface ProjectedObject {
 
 interface PooledParticle {
   active: boolean;
-  kind: "spark" | "pixel" | "ring" | "steam" | "shard";
+  kind: "spark" | "pixel" | "ring" | "dash-ring" | "steam" | "shard";
   x: number;
   y: number;
   vx: number;
@@ -66,8 +74,9 @@ interface DashGhostSlot {
   x: number;
   y: number;
   flipX: boolean;
-  pose: HeroPoseKey;
-  colorHex: string;
+  rotation: number;
+  sourceKey: string;
+  tintStyle: GhostTintStyle;
   ageSec: number;
   lifetimeSec: number;
   scaleX: number;
@@ -80,8 +89,8 @@ interface ScarfNode {
 }
 
 interface RainDrop {
-  x: number; // normalized screen X [0..1.35]
-  y: number; // normalized screen Y [0..1]
+  x: number;
+  y: number;
   speed: number;
   len: number;
   layer: 0 | 1;
@@ -113,15 +122,20 @@ interface PresentationPose {
 }
 
 const ACCENT_HEX: Record<AccentTheme, { main: number; bright: number; dim: number }> = {
-  cyan: { main: 0x2ef8ff, bright: 0xd8ffff, dim: 0x0b5870 },
-  magenta: { main: 0xff2e93, bright: 0xffcce6, dim: 0x6e1445 },
-  amber: { main: 0xffbe3b, bright: 0xfff3c4, dim: 0x6e4710 },
+  cyan: { main: 0x38f2ff, bright: 0xd8ffff, dim: 0x0b5870 },
+  magenta: { main: 0x38f2ff, bright: 0xd8ffff, dim: 0x6e1445 },
+  amber: { main: 0xffc44d, bright: 0xfff3c4, dim: 0x6e4710 },
   mint: { main: 0x3cffb5, bright: 0xd6ffef, dim: 0x105e45 },
-  coral: { main: 0xff6b4a, bright: 0xffd7cc, dim: 0x6b2517 },
-  gold: { main: 0xffd94a, bright: 0xfffce0, dim: 0x735910 },
+  coral: { main: 0x38f2ff, bright: 0xd8ffff, dim: 0x6b2517 },
+  gold: { main: 0x38f2ff, bright: 0xe0ffff, dim: 0x735910 },
 };
 
-const DASH_RAINBOW_HEX = ["2ef8ff", "4cb4ff", "8b6bff", "d946ef", "ff2e93"] as const;
+const DASH_GHOST_SEQUENCE: readonly GhostTintStyle[] = ["pink", "cyan", "teal", "cyan"] as const;
+
+const HERO_BASE_SCALE = 0.64;
+const CRYSTAL_BASE_SCALE = 0.66;
+const JUMPPAD_BASE_SCALE = 0.58;
+const PORTAL_BASE_SCALE = 0.82;
 
 function parseHexColor(hex: string, fallback = 0xffffff): number {
   const clean = hex.startsWith("#") ? hex.slice(1) : hex;
@@ -138,7 +152,7 @@ function darkenHex(color: number, factor = 0.65): number {
   return (r << 16) | (g << 8) | b;
 }
 
-function lightenHex(color: number, add = 54): number {
+function lightenHex(color: number, add = 44): number {
   const r = Math.min(255, ((color >> 16) & 0xff) + add);
   const g = Math.min(255, ((color >> 8) & 0xff) + add);
   const b = Math.min(255, (color & 0xff) + add);
@@ -149,7 +163,7 @@ class PooledParticleSystem {
   private readonly slots: PooledParticle[];
   private cursor = 0;
 
-  constructor(capacity = 280) {
+  constructor(capacity = 300) {
     this.slots = Array.from({ length: capacity }, () => ({
       active: false,
       kind: "pixel",
@@ -220,6 +234,23 @@ class PooledParticleSystem {
     });
   }
 
+  /** Crisp luminous cyan shockwave ring matching the approved mid-air dash mockup! */
+  emitDashShockwave(x: number, y: number, maxRadius = 64, lifetimeSec = 0.34): void {
+    this.emitOne({
+      kind: "dash-ring",
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      radius: maxRadius,
+      lifetimeSec,
+      color: 0x38f2ff,
+      alpha: 0.98,
+      gravity: 0,
+      drag: 1,
+    });
+  }
+
   step(dtSec: number): void {
     if (dtSec <= 0) return;
     const dragSteps = dtSec * 60;
@@ -230,7 +261,7 @@ class PooledParticleSystem {
         slot.active = false;
         continue;
       }
-      if (slot.kind !== "ring") {
+      if (slot.kind !== "ring" && slot.kind !== "dash-ring") {
         const damp = Math.pow(slot.drag, dragSteps);
         slot.vx *= damp;
         slot.vy = slot.vy * damp + slot.gravity * dtSec;
@@ -247,14 +278,27 @@ class PooledParticleSystem {
       const alpha = (1 - t) * slot.alpha;
       if (alpha <= 0.02) continue;
 
-      if (slot.kind === "ring") {
+      if (slot.kind === "dash-ring") {
+        // Luminous elliptical cyan shockwave with bright white-cyan core (1:1 mockup look!)
+        const ease = 1 - Math.pow(1 - t, 2.2);
+        const rx = Math.max(12, slot.radius * (0.34 + 0.66 * ease) * 0.72);
+        const ry = Math.max(18, slot.radius * (0.38 + 0.62 * ease));
+        gfx.lineStyle(Math.max(3.5, 7 * (1 - t * 0.45)), 0x38f2ff, alpha * 0.36);
+        gfx.strokeEllipse(slot.x, slot.y, rx * 2, ry * 2);
+        gfx.lineStyle(Math.max(2, 3.6 * (1 - t * 0.45)), 0x5cf6ff, alpha * 0.92);
+        gfx.strokeEllipse(slot.x, slot.y, rx * 2, ry * 2);
+        gfx.lineStyle(Math.max(1, 1.8 * (1 - t * 0.5)), 0xe8ffff, alpha);
+        gfx.strokeEllipse(slot.x, slot.y, rx * 1.96, ry * 1.96);
+      } else if (slot.kind === "ring") {
         const r = Math.max(4, slot.radius * (0.24 + 0.76 * t));
         gfx.lineStyle(Math.max(1.5, 3.2 * (1 - t * 0.65)), slot.color, alpha);
         gfx.strokeCircle(slot.x, slot.y, r);
       } else if (slot.kind === "steam") {
-        const sz = Math.round(slot.radius * (0.7 + t * 1.4));
-        gfx.fillStyle(slot.color, alpha * 0.45);
-        gfx.fillRect(Math.round(slot.x - sz * 0.5), Math.round(slot.y - sz * 0.5), sz, sz);
+        const sz = Math.round(slot.radius * (0.85 + t * 1.7));
+        gfx.fillStyle(slot.color, alpha * 0.42);
+        gfx.fillCircle(Math.round(slot.x), Math.round(slot.y), Math.round(sz * 0.52));
+        gfx.fillStyle(0xffffff, alpha * 0.22);
+        gfx.fillCircle(Math.round(slot.x - 1), Math.round(slot.y - 1), Math.round(sz * 0.3));
       } else if (slot.kind === "shard") {
         const sz = Math.max(2, Math.round(slot.radius * (1 - t * 0.35)));
         gfx.fillStyle(slot.color, alpha);
@@ -263,8 +307,8 @@ class PooledParticleSystem {
         gfx.fillRect(Math.round(slot.x - sz * 0.5), Math.round(slot.y - sz * 0.5), Math.max(1, sz >> 1), Math.max(1, sz >> 1));
       } else if (slot.kind === "spark") {
         const r = Math.max(1.5, slot.radius * (1 - t * 0.5));
-        const tailX = slot.x - slot.vx * 0.024;
-        const tailY = slot.y - slot.vy * 0.024;
+        const tailX = slot.x - slot.vx * 0.022;
+        const tailY = slot.y - slot.vy * 0.022;
         gfx.lineStyle(Math.max(1.4, r), slot.color, alpha * 0.85);
         gfx.lineBetween(slot.x, slot.y, tailX, tailY);
         gfx.fillStyle(0xffffff, alpha * 0.9);
@@ -307,20 +351,21 @@ const FOX_EDITABLE_PROPS: readonly StageEditablePropSpec[] = [
   { key: "trailGlow", label: "冲刺拖尾", type: "boolean" },
 ];
 
+const BRICK_ROOF_IDS = new Set(["roof-start", "roof-2", "roof-3b", "roof-5-base", "roof-goal"]);
+
 export class PixelDashScene extends Phaser.Scene {
+  private readonly assetUrls: PixelDashAssetUrls;
+
   private farBgGfx!: Phaser.GameObjects.Graphics;
   private hoverCarGfx!: Phaser.GameObjects.Graphics;
-  private midNeonGfx!: Phaser.GameObjects.Graphics;
   private worldGfx!: Phaser.GameObjects.Graphics;
   private scarfGfx!: Phaser.GameObjects.Graphics;
   private fxGfx!: Phaser.GameObjects.Graphics;
   private rainGfx!: Phaser.GameObjects.Graphics;
 
-  private moonSprite: Phaser.GameObjects.Image | null = null;
-  private farCityTile: Phaser.GameObjects.TileSprite | null = null;
-  private midCityTile: Phaser.GameObjects.TileSprite | null = null;
+  private skylineTile: Phaser.GameObjects.TileSprite | null = null;
   private heroSprite: Phaser.GameObjects.Image | null = null;
-  private portalArchSprite: Phaser.GameObjects.Image | null = null;
+  private portalSprite: Phaser.GameObjects.Image | null = null;
 
   private roofFacades = new Map<string, Phaser.GameObjects.TileSprite>();
   private staticProps: Phaser.GameObjects.Image[] = [];
@@ -335,7 +380,7 @@ export class PixelDashScene extends Phaser.Scene {
   private heroLoaded = false;
   private sceneReady = false;
   private selectedObjectId: string | null = null;
-  private scarfColorHex = 0xff2e4c;
+  private scarfColorHex = 0xd92638;
   private trailGlowEnabled = true;
 
   private accumMs = 0;
@@ -352,7 +397,7 @@ export class PixelDashScene extends Phaser.Scene {
   private readonly presentation: FixedStepPresentation<PresentationPose>;
 
   private readonly juice: Juice2D<SimInput>;
-  private readonly particlePool = new PooledParticleSystem(280);
+  private readonly particlePool = new PooledParticleSystem(300);
   private lastJuiceSnap: Juice2DStepSnapshot<SimInput> | null = null;
 
   private readonly scarfNodes: ScarfNode[] = [];
@@ -364,19 +409,24 @@ export class PixelDashScene extends Phaser.Scene {
     private readonly sim: PixelDashSim,
     private readonly readInput: () => SimInput,
     private readonly onEvents: (events: SimEvent[]) => void,
-    private readonly heroUrl?: string,
+    assetsOrHeroUrl?: string | PixelDashAssetUrls,
   ) {
     super("PixelDashScene");
+    this.assetUrls =
+      typeof assetsOrHeroUrl === "string"
+        ? { heroUrl: assetsOrHeroUrl }
+        : { ...(assetsOrHeroUrl ?? {}) };
+
     this.juice = createJuice2D<SimInput>({
       reducedMotion: Boolean(sim.tuning.reducedMotion),
-      shake: { maxOffsetX: 14, maxOffsetY: 12, maxAngleRad: 0.025, decayPerSec: 2.5 },
+      shake: { maxOffsetX: 14, maxOffsetY: 12, maxAngleRad: 0.022, decayPerSec: 2.6 },
       squash: { stiffness: 320, damping: 16 },
       flashColor: "#ffffff",
     });
 
     const p = sim.state.player;
     this.camSmoothX = p.x + 120;
-    this.camSmoothY = 282;
+    this.camSmoothY = 278;
     this.presentation = createFixedStepPresentation<PresentationPose>(
       { playerX: p.x, playerY: p.y, camX: this.camSmoothX, camY: this.camSmoothY },
       (src) => ({ ...src }),
@@ -388,20 +438,20 @@ export class PixelDashScene extends Phaser.Scene {
       }),
     );
 
-    this.resetScarf(p.x, p.y - 6);
+    this.resetScarf(p.x - 24, p.y - 12);
     this.initAmbientSystems();
   }
 
   private initAmbientSystems(): void {
     this.rainDrops.length = 0;
-    for (let i = 0; i < 96; i++) {
-      const layer: 0 | 1 = i < 56 ? 0 : 1;
+    for (let i = 0; i < 88; i++) {
+      const layer: 0 | 1 = i < 52 ? 0 : 1;
       const hash = ((i + 1) * 2654435761) >>> 0;
       this.rainDrops.push({
         x: ((hash & 0xffff) / 65536) * 1.35,
-        y: ((hash >>> 16) / 65536),
-        speed: layer === 0 ? 0.85 + (i % 5) * 0.08 : 1.28 + (i % 4) * 0.11,
-        len: layer === 0 ? 14 : 22,
+        y: (hash >>> 16) / 65536,
+        speed: layer === 0 ? 0.78 + (i % 5) * 0.08 : 1.18 + (i % 4) * 0.1,
+        len: layer === 0 ? 15 : 23,
         layer,
       });
     }
@@ -412,30 +462,29 @@ export class PixelDashScene extends Phaser.Scene {
     }
 
     this.dashGhosts.length = 0;
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 8; i++) {
       this.dashGhosts.push({
         active: false,
         x: 0,
         y: 0,
         flipX: false,
-        pose: "dash-0",
-        colorHex: "2ef8ff",
+        rotation: 0,
+        sourceKey: "hero-fox-dash",
+        tintStyle: "cyan",
         ageSec: 0,
-        lifetimeSec: 0.24,
-        scaleX: 1,
-        scaleY: 1,
+        lifetimeSec: 0.30,
+        scaleX: HERO_BASE_SCALE,
+        scaleY: HERO_BASE_SCALE,
       });
     }
 
+    // Subtle distant flying traffic streaks gliding across the foggy cyberpunk valley
     this.hoverCars.length = 0;
     const carDefs: HoverCar[] = [
-      { laneYFrac: 0.44, speed: 58, dir: 1, offset: 0.12, length: 16, color: 0x2ef8ff, trailColor: 0x2ef8ff },
-      { laneYFrac: 0.49, speed: 74, dir: -1, offset: 0.56, length: 18, color: 0xff3b5c, trailColor: 0xff2e93 },
-      { laneYFrac: 0.53, speed: 46, dir: 1, offset: 0.78, length: 14, color: 0xffbe3b, trailColor: 0xff7b2e },
-      { laneYFrac: 0.58, speed: 92, dir: -1, offset: 0.28, length: 20, color: 0x2ef8ff, trailColor: 0x3cffb5 },
-      { laneYFrac: 0.62, speed: 64, dir: 1, offset: 0.42, length: 16, color: 0xff4d88, trailColor: 0xff2e93 },
-      { laneYFrac: 0.47, speed: 52, dir: 1, offset: 0.88, length: 13, color: 0xffd94a, trailColor: 0xffbe3b },
-      { laneYFrac: 0.55, speed: 82, dir: -1, offset: 0.04, length: 17, color: 0x2ef8ff, trailColor: 0x4cb4ff },
+      { laneYFrac: 0.56, speed: 46, dir: 1, offset: 0.14, length: 12, color: 0x38f2ff, trailColor: 0x38f2ff },
+      { laneYFrac: 0.61, speed: 62, dir: -1, offset: 0.58, length: 14, color: 0xff5a8a, trailColor: 0xff4c96 },
+      { laneYFrac: 0.65, speed: 38, dir: 1, offset: 0.80, length: 11, color: 0xffc864, trailColor: 0xff9a44 },
+      { laneYFrac: 0.59, speed: 54, dir: -1, offset: 0.32, length: 13, color: 0x38f2ff, trailColor: 0x6ce8ff },
     ];
     for (const c of carDefs) this.hoverCars.push(c);
   }
@@ -443,77 +492,79 @@ export class PixelDashScene extends Phaser.Scene {
   private resetScarf(anchorX: number, anchorY: number): void {
     this.scarfNodes.length = 0;
     for (let i = 0; i < 8; i++) {
-      this.scarfNodes.push({ x: anchorX - i * 4.5, y: anchorY + i * 0.4 });
+      this.scarfNodes.push({ x: anchorX - i * 4.2, y: anchorY + i * 0.3 });
     }
   }
 
   preload(): void {
-    if (this.heroUrl) this.load.image("hero-fox", this.heroUrl);
+    const heroUrl = this.assetUrls.heroUrl ?? "./assets/hero-fox.png";
+    const heroDashUrl = this.assetUrls.heroDashUrl ?? "./assets/hero-fox-dash.png";
+    const skylineUrl = this.assetUrls.skylineUrl ?? "./assets/skyline-bg.webp";
+    const crystalUrl = this.assetUrls.crystalUrl ?? "./assets/dash-crystal.png";
+    const jumpPadUrl = this.assetUrls.jumpPadUrl ?? "./assets/jump-pad.png";
+    const portalUrl = this.assetUrls.portalUrl ?? "./assets/neon-portal.png";
+
+    this.load.image("hero-fox", heroUrl);
+    this.load.image("hero-fox-dash", heroDashUrl);
+    this.load.image("skyline-bg", skylineUrl);
+    this.load.image("dash-crystal", crystalUrl);
+    this.load.image("jump-pad", jumpPadUrl);
+    this.load.image("neon-portal", portalUrl);
   }
 
   create(): void {
     this.pixelArtBaked = bakeAllPixelDashTextures(this);
-    this.heroLoaded = this.textures.exists("hero-fox") || this.pixelArtBaked;
+    this.heroLoaded = this.textures.exists("hero-fox") || this.textures.exists("hero-fox-dash");
 
     const w = this.cameras.main.width || 1280;
     const h = this.cameras.main.height || 720;
 
-    this.farBgGfx = this.add.graphics().setDepth(0).setScrollFactor(0);
-    if (this.textures.exists("px-moon")) {
-      this.moonSprite = this.add.image(w * 0.78, 108, "px-moon").setDepth(0.5).setScrollFactor(0);
-    }
-    if (this.textures.exists("px-far-city")) {
-      this.farCityTile = this.add
-        .tileSprite(0, h, w, 272, "px-far-city")
-        .setOrigin(0, 1)
-        .setDepth(1)
+    this.farBgGfx = this.add.graphics().setDepth(-1).setScrollFactor(0);
+
+    // Primary cinematic illustrated rain-night cyberpunk skyline parallax layer!
+    if (this.textures.exists("skyline-bg")) {
+      this.skylineTile = this.add
+        .tileSprite(0, 0, w, h, "skyline-bg")
+        .setOrigin(0, 0)
+        .setDepth(0)
         .setScrollFactor(0);
     }
-    this.hoverCarGfx = this.add.graphics().setDepth(1.5).setScrollFactor(0);
 
-    if (this.textures.exists("px-mid-city")) {
-      this.midCityTile = this.add
-        .tileSprite(0, h, w, 296, "px-mid-city")
-        .setOrigin(0, 1)
-        .setDepth(2)
-        .setScrollFactor(0);
-    }
-    this.midNeonGfx = this.add.graphics().setDepth(2.5).setScrollFactor(0);
-
+    this.hoverCarGfx = this.add.graphics().setDepth(1.2).setScrollFactor(0);
     this.worldGfx = this.add.graphics().setDepth(3.5);
-    this.scarfGfx = this.add.graphics().setDepth(7);
+    this.scarfGfx = this.add.graphics().setDepth(7.2);
     this.fxGfx = this.add.graphics().setDepth(11);
     this.rainGfx = this.add.graphics().setDepth(14).setScrollFactor(0);
 
-    // Pooled dash afterimage sprites
+    // Pooled translucent cyan/pink dash afterimage sprites using the real hero-fox-dash art!
     this.dashGhostSprites = [];
-    const defaultGhostKey = this.textures.exists("px-hero-dash-0") ? "px-hero-dash-0" : "hero-fox";
+    const defaultGhostKey = this.textures.exists("hero-fox-dash")
+      ? ensureRealSpriteGhostTexture(this, "hero-fox-dash", "cyan")
+      : "hero-fox";
     for (let i = 0; i < this.dashGhosts.length; i++) {
       const img = this.add
         .image(0, 0, defaultGhostKey)
-        .setOrigin(0.5, 0.93)
-        .setDepth(6)
+        .setOrigin(0.5, 0.96)
+        .setDepth(6.5)
         .setVisible(false);
       this.dashGhostSprites.push(img);
     }
 
-    // Hero animated pixel sprite (anchored near feet at y=0.93 so Squash & Stretch stays grounded!)
-    const initialHeroTex = this.textures.exists("px-hero-idle-0")
-      ? "px-hero-idle-0"
-      : this.textures.exists("hero-fox")
-        ? "hero-fox"
+    // Hero pixel-art sprite anchored cleanly at feet (origin 0.5, 0.96)
+    const initialHeroTex = this.textures.exists("hero-fox")
+      ? "hero-fox"
+      : this.textures.exists("hero-fox-dash")
+        ? "hero-fox-dash"
         : null;
     if (initialHeroTex) {
       this.heroSprite = this.add
         .image(90, 360, initialHeroTex)
-        .setOrigin(0.5, 0.93)
+        .setOrigin(0.5, 0.96)
+        .setScale(HERO_BASE_SCALE)
         .setDepth(8);
-      if (initialHeroTex === "hero-fox") {
-        this.heroSprite.setDisplaySize(HERO_FRAME_W, HERO_FRAME_H);
-      }
     }
 
-    this.cameras.main.setBackgroundColor("#080a1c");
+    this.cameras.main.setBackgroundColor("#121329");
     this.rebuildWorldSprites();
     this.resetPresentationToSim();
     this.sceneReady = true;
@@ -538,17 +589,23 @@ export class PixelDashScene extends Phaser.Scene {
     this.crystalSprites.clear();
     for (const sp of this.coinSprites.values()) sp.destroy();
     this.coinSprites.clear();
-    if (this.portalArchSprite) {
-      this.portalArchSprite.destroy();
-      this.portalArchSprite = null;
+    if (this.portalSprite) {
+      this.portalSprite.destroy();
+      this.portalSprite = null;
     }
 
-    // 1. Rooftop facade TileSprites & props
-    const hasFacade = this.textures.exists("px-roof-facade");
+    // 1. Weathered Brick & Slate Rooftop Facades + Props
+    const hasBrick = this.textures.exists("px-roof-facade-brick");
+    const hasSlate = this.textures.exists("px-roof-facade-slate");
     for (const plat of s.platforms) {
-      if ((plat.kind === "rooftop" || plat.kind === "wall") && hasFacade) {
+      if ((plat.kind === "rooftop" || plat.kind === "wall") && (hasBrick || hasSlate)) {
+        const facadeKey = BRICK_ROOF_IDS.has(plat.id) && hasBrick
+          ? "px-roof-facade-brick"
+          : hasSlate
+            ? "px-roof-facade-slate"
+            : "px-roof-facade-brick";
         const tile = this.add
-          .tileSprite(plat.x, plat.y + 8, plat.w, Math.max(16, plat.h - 8), "px-roof-facade")
+          .tileSprite(plat.x, plat.y + 10, plat.w, Math.max(16, plat.h - 10), facadeKey)
           .setOrigin(0, 0)
           .setDepth(3);
         this.roofFacades.set(plat.id, tile);
@@ -557,11 +614,11 @@ export class PixelDashScene extends Phaser.Scene {
         const wx = plat.x + prop.offsetX;
         const wy = plat.y;
         if (prop.kind === "water-tower" && this.textures.exists("px-water-tower")) {
-          this.staticProps.push(this.add.image(wx, wy, "px-water-tower").setOrigin(0.5, 1).setDepth(3.2));
+          this.staticProps.push(this.add.image(wx, wy, "px-water-tower").setOrigin(0.5, 1).setDepth(3.15));
         } else if (prop.kind === "ac-unit" && this.textures.exists("px-ac-unit")) {
-          this.staticProps.push(this.add.image(wx, wy, "px-ac-unit").setOrigin(0.5, 1).setDepth(3.3));
+          this.staticProps.push(this.add.image(wx, wy, "px-ac-unit").setOrigin(0.5, 1).setDepth(3.25));
         } else if (prop.kind === "steam-vent" && this.textures.exists("px-steam-vent")) {
-          this.staticProps.push(this.add.image(wx, wy, "px-steam-vent").setOrigin(0.5, 1).setDepth(3.3));
+          this.staticProps.push(this.add.image(wx, wy, "px-steam-vent").setOrigin(0.5, 1).setDepth(3.25));
         } else if (prop.kind === "billboard") {
           const key = `px-billboard-${prop.accent ?? plat.accent}`;
           const finalKey = this.textures.exists(key) ? key : "px-billboard-cyan";
@@ -582,40 +639,49 @@ export class PixelDashScene extends Phaser.Scene {
       }
     }
 
-    // 3. Jump Pads
-    if (this.textures.exists("px-spring-idle")) {
+    // 3. Curated Pixel-Art Glowing Jump Pads (`assets/jump-pad.png`)
+    if (this.textures.exists("jump-pad")) {
       for (const pad of s.jumpPads) {
         this.springSprites.set(
           pad.id,
-          this.add.image(pad.x, pad.y, "px-spring-idle").setOrigin(0.5, 1).setDepth(4.5),
+          this.add
+            .image(pad.x, pad.y + 1, "jump-pad")
+            .setOrigin(0.5, 0.96)
+            .setScale(JUMPPAD_BASE_SCALE)
+            .setDepth(4.8),
         );
       }
     }
 
-    // 4. Dash Crystals
-    if (this.textures.exists("px-crystal-0")) {
+    // 4. Curated Pixel-Art Dash Recharge Crystals (`assets/dash-crystal.png`)
+    if (this.textures.exists("dash-crystal")) {
       for (const crys of s.crystals) {
         this.crystalSprites.set(
           crys.id,
-          this.add.image(crys.x, crys.y, "px-crystal-0").setOrigin(0.5, 0.5).setDepth(5),
+          this.add
+            .image(crys.x, crys.y, "dash-crystal")
+            .setOrigin(0.5, 0.5)
+            .setScale(CRYSTAL_BASE_SCALE)
+            .setDepth(5.2),
         );
       }
     }
 
-    // 5. Star Coins
+    // 5. Handcrafted 5-Point Golden Pixel Stars
     if (this.textures.exists("px-coin-0")) {
       for (const lan of s.lanterns) {
         const key = lan.bonus && this.textures.exists("px-coin-bonus-0") ? "px-coin-bonus-0" : "px-coin-0";
-        this.coinSprites.set(lan.id, this.add.image(lan.x, lan.y, key).setOrigin(0.5, 0.5).setDepth(5));
+        this.coinSprites.set(lan.id, this.add.image(lan.x, lan.y, key).setOrigin(0.5, 0.5).setDepth(5.2));
       }
     }
 
-    // 6. Neon Portal Arch at Goal
-    if (this.textures.exists("px-portal-arch")) {
-      this.portalArchSprite = this.add
-        .image(s.goal.x, s.goal.y + 56, "px-portal-arch")
-        .setOrigin(0.5, 1)
-        .setDepth(4.2);
+    // 6. Curated Swirling Neon Vortex Portal (`assets/neon-portal.png`)
+    if (this.textures.exists("neon-portal")) {
+      this.portalSprite = this.add
+        .image(s.goal.x, s.goal.y + 2, "neon-portal")
+        .setOrigin(0.5, 0.5)
+        .setScale(PORTAL_BASE_SCALE)
+        .setDepth(5.0);
     }
   }
 
@@ -630,7 +696,7 @@ export class PixelDashScene extends Phaser.Scene {
   applyObjectPropOverride(objectId: string, patch: Record<string, unknown>): void {
     if (objectId !== "hero-fox") return;
     if (typeof patch.scarfAccent === "string") {
-      this.scarfColorHex = parseHexColor(patch.scarfAccent, 0xff2e4c);
+      this.scarfColorHex = parseHexColor(patch.scarfAccent, 0xd92638);
     }
     if (typeof patch.trailGlow === "boolean") {
       this.trailGlowEnabled = patch.trailGlow;
@@ -642,15 +708,42 @@ export class PixelDashScene extends Phaser.Scene {
     const camWidth = this.cameras?.main?.width ?? 1280;
     const isMenuDesktop = this.sim.state.phase === "menu" && camWidth >= 700;
     this.camSmoothX = isMenuDesktop ? p.x - 48 : p.x + 120;
-    this.camSmoothY = Math.max(185, Math.min(295, p.y - 45));
+    this.camSmoothY = Math.max(185, Math.min(288, p.y - 46));
     this.presentation.reset({
       playerX: p.x,
       playerY: p.y,
       camX: this.camSmoothX,
       camY: this.camSmoothY,
     });
-    this.resetScarf(p.x - p.facing * 4, p.y - 6);
+    this.resetScarf(p.x - p.facing * 24, p.y - 12);
     for (const g of this.dashGhosts) g.active = false;
+  }
+
+  private spawnDashGhost(
+    x: number,
+    y: number,
+    flipX: boolean,
+    rotation: number,
+    tintStyle: GhostTintStyle,
+    lifetimeSec = 0.30,
+  ): void {
+    let slot = this.dashGhosts.find((g) => !g.active);
+    if (!slot) {
+      // Recycle oldest active ghost
+      slot = this.dashGhosts.reduce((oldest, cur) => (cur.ageSec > oldest.ageSec ? cur : oldest), this.dashGhosts[0]!);
+    }
+    const sourceKey = this.textures?.exists("hero-fox-dash") ? "hero-fox-dash" : "hero-fox";
+    slot.active = true;
+    slot.ageSec = 0;
+    slot.lifetimeSec = lifetimeSec;
+    slot.x = x;
+    slot.y = y;
+    slot.flipX = flipX;
+    slot.rotation = rotation;
+    slot.sourceKey = sourceKey;
+    slot.tintStyle = tintStyle;
+    slot.scaleX = HERO_BASE_SCALE * 1.04;
+    slot.scaleY = HERO_BASE_SCALE * 0.96;
   }
 
   handleJuiceEvents(events: SimEvent[]): void {
@@ -674,15 +767,15 @@ export class PixelDashScene extends Phaser.Scene {
         if (!reduced) {
           this.particlePool.emitOne({
             kind: "pixel",
-            x: ex - s.player.facing * 5,
+            x: ex - s.player.facing * 6,
             y: ey - 2,
-            vx: -s.player.facing * 35,
-            vy: -26,
-            radius: 1.5,
+            vx: -s.player.facing * 38,
+            vy: -28,
+            radius: 1.6,
             lifetimeSec: 0.22,
             color: 0x7dd3fc,
             alpha: 0.65,
-            gravity: 140,
+            gravity: 160,
             drag: 0.9,
           });
         }
@@ -690,8 +783,8 @@ export class PixelDashScene extends Phaser.Scene {
       }
 
       if (ev.cue === "land") {
-        this.juice.squash.impulse(1.26, 0.78);
-        if (!reduced) this.juice.shake.addTrauma(0.06);
+        this.juice.squash.impulse(1.24, 0.8);
+        if (!reduced) this.juice.shake.addTrauma(0.055);
         const dust = createParticleBurst({
           x: ex,
           y: ey - 2,
@@ -700,9 +793,9 @@ export class PixelDashScene extends Phaser.Scene {
           directionRad: -Math.PI / 2,
           spreadRad: 2.1,
           speedMin: 45,
-          speedMax: 125,
-          gravity: 250,
-          colors: ["#2ef8ff", "#94a3b8", "#fff0d6"],
+          speedMax: 120,
+          gravity: 260,
+          colors: ["#38f2ff", "#94a3b8", "#e2e8f0"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(dust, "pixel");
@@ -719,8 +812,8 @@ export class PixelDashScene extends Phaser.Scene {
             vy: -45 - (s.tick % 3) * 15,
             radius: 2,
             lifetimeSec: 0.22,
-            color: s.tick % 24 === 0 ? 0xffbe3b : 0x2ef8ff,
-            alpha: 0.9,
+            color: s.tick % 24 === 0 ? 0xffc44d : 0x38f2ff,
+            alpha: 0.88,
             gravity: 220,
             drag: 0.92,
           });
@@ -729,41 +822,71 @@ export class PixelDashScene extends Phaser.Scene {
       }
 
       if (ev.cue === "dash") {
-        // Punchy 40ms Celeste/Katana ZERO dash burst + shockwave ring + rainbow trail!
+        // Signature Celeste-style mid-air dash: 40ms hitstop, torso-centered cyan shockwave ring & layered cyan/coral ghosts!
+        const footY = s.player.y + PLAYER_HALF_H + 2;
+        const torsoY = footY - 38;
         if (!reduced) {
           this.juice.hitStop.trigger(40);
-          this.juice.shake.addTrauma(0.24);
-          this.particlePool.emitRing(ex, ey, 54, 0x2ef8ff, 0.26);
-          this.particlePool.emitRing(ex, ey, 34, 0xff2e93, 0.2);
+          this.juice.shake.addTrauma(0.22);
+          this.particlePool.emitDashShockwave(ex - s.player.dashDirX * 18, torsoY - s.player.dashDirY * 6, 62, 0.34);
         }
-        this.juice.squash.impulse(1.32, 0.74);
-        this.dashGhostCooldownSec = 0;
+        this.juice.squash.impulse(1.24, 0.8);
+        this.dashGhostCooldownSec = 0.055;
         this.dashGhostColorIdx = 0;
-        const burst = createParticleBurst({
-          x: ex - s.player.dashDirX * 14,
-          y: ey - s.player.dashDirY * 14,
-          intensity: "medium",
-          count: 14,
-          directionRad: Math.atan2(-s.player.dashDirY, -s.player.dashDirX),
-          spreadRad: 0.85,
-          speedMin: 90,
-          speedMax: 260,
-          gravity: 30,
-          colors: ["#2ef8ff", "#a855f7", "#ff2e93", "#ffffff"],
-          reducedMotion: reduced,
-        });
-        this.particlePool.emitBurst(burst, "spark");
+
+        // Cleanly spaced pair of electric-cyan (far) + coral-pink (near) afterimages bursting through the ring!
+        if (this.trailGlowEnabled && !reduced) {
+          const dashTilt = Math.max(-0.22, Math.min(0.22, s.player.dashDirY * 0.2)) * s.player.facing;
+          this.spawnDashGhost(
+            ex - s.player.dashDirX * 48 - s.player.facing * 8,
+            footY - s.player.dashDirY * 32,
+            s.player.facing < 0,
+            dashTilt,
+            "cyan",
+            0.34,
+          );
+          this.spawnDashGhost(
+            ex - s.player.dashDirX * 22 - s.player.facing * 8,
+            footY - s.player.dashDirY * 14,
+            s.player.facing < 0,
+            dashTilt,
+            "pink",
+            0.30,
+          );
+        }
+
+        // Delicate scattered cyan & pink energy motes trailing the dash ring (matching mockup!)
+        if (!reduced) {
+          const motePalette = [0x38f2ff, 0x7ef9ff, 0xff5c8a, 0xd8ffff];
+          for (let i = 0; i < 16; i++) {
+            const spreadY = ((i % 5) - 2) * 12 + Math.sin(i * 2.1) * 6;
+            const backDist = 18 + (i % 4) * 14;
+            this.particlePool.emitOne({
+              kind: "pixel",
+              x: ex - s.player.dashDirX * backDist,
+              y: torsoY + spreadY,
+              vx: -s.player.dashDirX * (65 + (i % 5) * 28),
+              vy: -s.player.dashDirY * 45 + (i % 2 === 0 ? -18 : 22),
+              radius: i % 3 === 0 ? 1.8 : 1.3,
+              lifetimeSec: 0.24 + (i % 4) * 0.05,
+              color: motePalette[i % motePalette.length]!,
+              alpha: 0.9,
+              gravity: 28,
+              drag: 0.93,
+            });
+          }
+        }
         continue;
       }
 
       if (ev.cue === "jump" || ev.cue === "double_jump" || ev.cue === "wall_jump") {
-        this.juice.squash.impulse(0.8, 1.26);
+        this.juice.squash.impulse(0.84, 1.22);
         const colors =
           ev.cue === "double_jump"
-            ? ["#2ef8ff", "#ff2e93", "#ffffff"]
+            ? ["#38f2ff", "#ff5c8a", "#ffffff"]
             : ev.cue === "wall_jump"
-              ? ["#ffbe3b", "#2ef8ff", "#ffffff"]
-              : ["#94a3b8", "#2ef8ff", "#fff0d6"];
+              ? ["#ffc44d", "#38f2ff", "#ffffff"]
+              : ["#94a3b8", "#38f2ff", "#e2e8f0"];
         const burst = createParticleBurst({
           x: ex,
           y: ey,
@@ -779,29 +902,29 @@ export class PixelDashScene extends Phaser.Scene {
         });
         this.particlePool.emitBurst(burst, ev.cue === "jump" ? "pixel" : "spark");
         if (!reduced && ev.cue !== "jump") {
-          this.particlePool.emitRing(ex, ey, 34, ev.cue === "wall_jump" ? 0xffbe3b : 0x2ef8ff, 0.22);
+          this.particlePool.emitRing(ex, ey, 34, ev.cue === "wall_jump" ? 0xffc44d : 0x38f2ff, 0.22);
         }
         continue;
       }
 
       if (ev.cue === "spring") {
-        this.juice.squash.impulse(0.72, 1.38);
+        this.juice.squash.impulse(0.76, 1.32);
         if (!reduced) {
-          this.juice.shake.addTrauma(0.18);
-          this.particlePool.emitRing(ex, ey, 58, 0x2effb4, 0.3);
-          this.particlePool.emitRing(ex, ey, 36, 0x2ef8ff, 0.22);
+          this.juice.shake.addTrauma(0.16);
+          this.particlePool.emitRing(ex, ey - 10, 56, 0x38f2ff, 0.30);
+          this.particlePool.emitRing(ex, ey - 10, 34, 0xd8ffff, 0.22);
         }
         const burst = createParticleBurst({
           x: ex,
-          y: ey,
+          y: ey - 8,
           intensity: "medium",
           count: 14,
           directionRad: -Math.PI / 2,
           spreadRad: 1.15,
           speedMin: 110,
-          speedMax: 290,
+          speedMax: 280,
           gravity: 160,
-          colors: ["#2effb4", "#2ef8ff", "#ffffff"],
+          colors: ["#38f2ff", "#7ef9ff", "#ffffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(burst, "spark");
@@ -811,19 +934,19 @@ export class PixelDashScene extends Phaser.Scene {
       if (ev.cue === "crystal") {
         if (!reduced) {
           this.juice.hitStop.trigger(32);
-          this.juice.shake.addTrauma(0.18);
-          this.particlePool.emitRing(ex, ey, 56, 0x2ef8ff, 0.3);
+          this.juice.shake.addTrauma(0.16);
+          this.particlePool.emitRing(ex, ey, 56, 0x3cffd4, 0.30);
         }
-        this.juice.squash.impulse(1.18, 0.86);
+        this.juice.squash.impulse(1.16, 0.88);
         const burst = createParticleBurst({
           x: ex,
           y: ey,
           intensity: "medium",
           count: 16,
           speedMin: 80,
-          speedMax: 240,
+          speedMax: 230,
           gravity: 110,
-          colors: ["#2ef8ff", "#3cffb5", "#ffffff", "#fff4b8"],
+          colors: ["#38f2ff", "#3cffc8", "#ffffff", "#d8ffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(burst, "shard");
@@ -839,7 +962,7 @@ export class PixelDashScene extends Phaser.Scene {
           speedMin: 40,
           speedMax: 140,
           gravity: 420,
-          colors: ["#2ef8ff", "#9efeff", "#38bdf8", "#ffffff"],
+          colors: ["#38f2ff", "#9efeff", "#38bdf8", "#ffffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(burst, "shard");
@@ -847,7 +970,7 @@ export class PixelDashScene extends Phaser.Scene {
       }
 
       if (ev.cue === "checkpoint") {
-        if (!reduced) this.particlePool.emitRing(ex, ey, 62, 0x2ef8ff, 0.36);
+        if (!reduced) this.particlePool.emitRing(ex, ey, 62, 0x38f2ff, 0.36);
         const burst = createParticleBurst({
           x: ex,
           y: ey,
@@ -858,7 +981,7 @@ export class PixelDashScene extends Phaser.Scene {
           speedMin: 60,
           speedMax: 180,
           gravity: 90,
-          colors: ["#2ef8ff", "#3cffb5", "#ffffff"],
+          colors: ["#38f2ff", "#3cffb5", "#ffffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(burst, "spark");
@@ -869,29 +992,29 @@ export class PixelDashScene extends Phaser.Scene {
         const impact = this.juice.triggerImpact("heavy", {
           x: ex,
           y: ey,
-          colors: ["#ff2e4c", "#ff2e93", "#ffbe3b", "#ffffff"],
+          colors: ["#ff3b5c", "#ff5c8a", "#ffc44d", "#ffffff"],
         });
         this.particlePool.emitBurst(impact.burst, "shard");
-        if (!reduced) this.particlePool.emitRing(ex, ey, 66, 0xff2e4c, 0.34);
+        if (!reduced) this.particlePool.emitRing(ex, ey, 64, 0xff3b5c, 0.34);
       } else if (ev.event === "upgrade_selected") {
         const impact = this.juice.triggerImpact("medium", {
           x: ex,
           y: ey,
-          colors: ["#2ef8ff", "#ffbe3b", "#ff2e93", "#ffffff"],
+          colors: ["#38f2ff", "#ffd859", "#ff5c8a", "#ffffff"],
           flash: false,
         });
         this.particlePool.emitBurst(impact.burst, "spark");
-        if (!reduced) this.particlePool.emitRing(ex, ey, 72, 0x2ef8ff, 0.36);
+        if (!reduced) this.particlePool.emitRing(ex, ey, 72, 0x38f2ff, 0.36);
       } else if (ev.event === "objective_hit") {
         const impact = this.juice.triggerImpact("light", {
           x: ex,
           y: ey,
-          colors: ["#ffd94a", "#fffbe0", "#ff7b2e"],
+          colors: ["#ffd859", "#fffbe0", "#ff9e3b"],
           flash: false,
           squash: false,
         });
         this.particlePool.emitBurst(impact.burst, "spark");
-        if (!reduced) this.particlePool.emitRing(ex, ey, 34, 0xffd94a, 0.24);
+        if (!reduced) this.particlePool.emitRing(ex, ey, 34, 0xffd859, 0.24);
       } else if (ev.event === "run_clear") {
         this.juice.shake.addTrauma(FEEL_PRESETS.medium.trauma);
         const firework = createParticleBurst({
@@ -900,13 +1023,13 @@ export class PixelDashScene extends Phaser.Scene {
           intensity: "heavy",
           count: 34,
           gravity: 130,
-          colors: ["#2ef8ff", "#ff2e93", "#ffd94a", "#3cffb5", "#ffffff"],
+          colors: ["#38f2ff", "#ff5c8a", "#ffd859", "#3cffb5", "#ffffff"],
           reducedMotion: reduced,
         });
         this.particlePool.emitBurst(firework, "spark");
         if (!reduced) {
-          this.particlePool.emitRing(s.goal.x, s.goal.y, 118, 0x2ef8ff, 0.55);
-          this.particlePool.emitRing(s.goal.x, s.goal.y, 82, 0xff2e93, 0.45);
+          this.particlePool.emitRing(s.goal.x, s.goal.y, 118, 0x38f2ff, 0.55);
+          this.particlePool.emitRing(s.goal.x, s.goal.y, 82, 0xa855f7, 0.45);
         }
       } else if (ev.event === "run_fail") {
         this.juice.shake.addTrauma(FEEL_PRESETS.heavy.trauma);
@@ -920,9 +1043,9 @@ export class PixelDashScene extends Phaser.Scene {
     const p = s.player;
     const camWidth = this.cameras?.main?.width ?? 1280;
     const isMenuDesktop = s.phase === "menu" && camWidth >= 700;
-    const lookAheadX = isMenuDesktop ? -48 : camWidth < 540 ? p.facing * 36 + 18 : p.facing * 88 + 46;
+    const lookAheadX = isMenuDesktop ? -44 : camWidth < 540 ? p.facing * 36 + 18 : p.facing * 88 + 46;
     const targetCamX = isMenuDesktop ? p.x + lookAheadX : Math.max(120, p.x + lookAheadX);
-    const targetCamY = Math.max(168, Math.min(296, p.y - 44));
+    const targetCamY = Math.max(168, Math.min(288, p.y - 46));
 
     if (p.justTeleported) {
       this.camSmoothX = targetCamX;
@@ -933,7 +1056,8 @@ export class PixelDashScene extends Phaser.Scene {
         camX: this.camSmoothX,
         camY: this.camSmoothY,
       });
-      this.resetScarf(p.x - p.facing * 4, p.y - 6);
+      this.resetScarf(p.x - p.facing * 24, p.y - 12);
+      for (const g of this.dashGhosts) g.active = false;
       return;
     }
 
@@ -960,7 +1084,6 @@ export class PixelDashScene extends Phaser.Scene {
     while (this.accumMs >= stepMs) {
       this.accumMs -= stepMs;
       this.lastJuiceSnap = this.juice.step(stepDt);
-      // Hit-stop affects presentation. Live and headless paths consume identical simulation inputs.
       const evs = this.sim.step(this.readInput());
       if (evs.length > 0) {
         this.handleJuiceEvents(evs);
@@ -979,44 +1102,17 @@ export class PixelDashScene extends Phaser.Scene {
     this.drawWorld();
   }
 
-  private resolveHeroPose(): HeroPoseKey {
-    const p = this.sim.state.player;
-    if (p.dashTicksLeft > 0) {
-      return Math.floor(this.renderTimeSec * 24) % 2 === 0 ? "dash-0" : "dash-1";
-    }
-    if (p.wallSlideDir !== 0) {
-      return Math.floor(this.renderTimeSec * 12) % 2 === 0 ? "wall-0" : "wall-1";
-    }
-    if (p.flipTicksLeft > 0) {
-      const idx = Math.floor(this.renderTimeSec * 26) % 4;
-      return `flip-${idx}` as HeroPoseKey;
-    }
-    if (!p.grounded) {
-      if (p.vy < 45) return p.vy < -220 ? "jump-0" : "jump-1";
-      return Math.floor(this.renderTimeSec * 10) % 2 === 0 ? "fall-0" : "fall-1";
-    }
-    if (p.landSquashTicks > 0 && Math.abs(p.vx) < 95) {
-      return "land-0";
-    }
-    if (Math.abs(p.vx) > 22) {
-      const idx = Math.floor(this.runAnimPhase) % 8;
-      return `run-${idx}` as HeroPoseKey;
-    }
-    const idleIdx = Math.floor(this.renderTimeSec * 4.5) % 4;
-    return `idle-${idleIdx}` as HeroPoseKey;
-  }
-
   private stepPresentationEffects(dtSec: number): void {
     const s = this.sim.state;
     const p = s.player;
     const reduced = Boolean(this.sim.tuning.reducedMotion);
 
-    // Advance 8-frame run phase smoothly at native 120Hz rate!
+    // Smooth 120Hz stride phase for lively ground run motion
     if (p.grounded && Math.abs(p.vx) > 22) {
-      this.runAnimPhase += (Math.abs(p.vx) / 270) * 14.5 * dtSec;
+      this.runAnimPhase += (Math.abs(p.vx) / 270) * 5.2 * dtSec;
     }
 
-    // Update rainbow dash ghosts
+    // Update layered cyan & coral-pink dash afterimages
     for (const g of this.dashGhosts) {
       if (!g.active) continue;
       g.ageSec += dtSec;
@@ -1026,61 +1122,58 @@ export class PixelDashScene extends Phaser.Scene {
     if (this.trailGlowEnabled && !reduced && s.phase === "playing" && p.dashTicksLeft > 0) {
       this.dashGhostCooldownSec -= dtSec;
       if (this.dashGhostCooldownSec <= 0) {
-        this.dashGhostCooldownSec = 0.026;
-        const slot = this.dashGhosts.find((g) => !g.active) ?? this.dashGhosts[0]!;
-        const pose = this.resolveHeroPose();
-        slot.active = true;
-        slot.ageSec = 0;
-        slot.lifetimeSec = 0.24;
-        slot.x = p.x;
-        slot.y = p.y + PLAYER_HALF_H;
-        slot.flipX = p.facing < 0;
-        slot.pose = pose;
-        slot.colorHex = DASH_RAINBOW_HEX[this.dashGhostColorIdx % DASH_RAINBOW_HEX.length]!;
-        slot.scaleX = 1.08;
-        slot.scaleY = 0.92;
+        this.dashGhostCooldownSec = 0.052;
+        const tintStyle = DASH_GHOST_SEQUENCE[this.dashGhostColorIdx % DASH_GHOST_SEQUENCE.length]!;
+        const dashTilt = Math.max(-0.22, Math.min(0.22, p.dashDirY * 0.2)) * p.facing;
+        this.spawnDashGhost(
+          p.x - p.dashDirX * 22 - p.facing * 8,
+          p.y + PLAYER_HALF_H + 2 - p.dashDirY * 14,
+          p.facing < 0,
+          dashTilt,
+          tintStyle,
+          0.28,
+        );
         this.dashGhostColorIdx += 1;
 
         this.particlePool.emitOne({
-          kind: "spark",
-          x: p.x - p.dashDirX * 12,
-          y: p.y + (Math.sin(this.renderTimeSec * 45) * 6),
-          vx: -p.dashDirX * 120,
-          vy: -p.dashDirY * 90 + Math.cos(this.renderTimeSec * 33) * 35,
-          radius: 2.2,
-          lifetimeSec: 0.2,
-          color: parseHexColor(slot.colorHex, 0x2ef8ff),
-          alpha: 0.9,
-          gravity: 10,
+          kind: "pixel",
+          x: p.x - p.dashDirX * 20,
+          y: p.y - 16 + Math.sin(this.renderTimeSec * 45) * 14,
+          vx: -p.dashDirX * 95,
+          vy: -p.dashDirY * 65 + Math.cos(this.renderTimeSec * 33) * 28,
+          radius: 1.5,
+          lifetimeSec: 0.24,
+          color: tintStyle === "pink" ? 0xff5c8a : 0x38f2ff,
+          alpha: 0.88,
+          gravity: 16,
           drag: 0.92,
         });
       }
     }
 
-    // Update steam vent plumes cleanly at 120Hz!
+    // Soft pale-white curling steam puffs rising from whirlybird turbine vents (matches mockup!)
     this.steamEmitAccumSec += dtSec;
-    if (this.steamEmitAccumSec >= 0.14 && !reduced) {
+    if (this.steamEmitAccumSec >= 0.13 && !reduced) {
       this.steamEmitAccumSec = 0;
       const camX = this.camSmoothX;
       for (const plat of s.platforms) {
         for (const prop of plat.props) {
           if (prop.kind !== "steam-vent") continue;
           const vx = plat.x + prop.offsetX;
-          if (Math.abs(vx - camX) > 760) continue;
-          // Intermittent rhythmic bursts per vent
-          const cycle = (this.renderTimeSec + vx * 0.013) % 3.2;
-          if (cycle < 1.35) {
+          if (Math.abs(vx - camX) > 780) continue;
+          const cycle = (this.renderTimeSec + vx * 0.011) % 3.0;
+          if (cycle < 1.9) {
             this.particlePool.emitOne({
               kind: "steam",
-              x: vx + Math.sin(this.renderTimeSec * 12 + vx) * 3,
-              y: plat.y - 12,
-              vx: -18 + Math.sin(this.renderTimeSec * 5 + vx) * 14,
-              vy: -52 - (cycle * 16),
-              radius: 5.5,
-              lifetimeSec: 0.72,
-              color: 0xdbeafe,
-              alpha: 0.55,
-              gravity: -18,
+              x: vx + Math.sin(this.renderTimeSec * 9 + vx) * 3,
+              y: plat.y - 32,
+              vx: 10 + Math.sin(this.renderTimeSec * 4 + vx) * 12,
+              vy: -38 - cycle * 11,
+              radius: 8.5,
+              lifetimeSec: 0.95,
+              color: 0xdbe6f5,
+              alpha: 0.42,
+              gravity: -14,
               drag: 0.97,
             });
           }
@@ -1088,7 +1181,7 @@ export class PixelDashScene extends Phaser.Scene {
       }
     }
 
-    // Update rain splashes
+    // Rain splash ripples
     for (const sp of this.rainSplashes) {
       if (!sp.active) continue;
       sp.ageSec += dtSec;
@@ -1099,20 +1192,25 @@ export class PixelDashScene extends Phaser.Scene {
   private stepScarfPhysics(anchorX: number, anchorY: number, dtSec: number): void {
     const p = this.sim.state.player;
     const head = this.scarfNodes[0]!;
+    if (Math.hypot(anchorX - head.x, anchorY - head.y) > 72) {
+      this.resetScarf(anchorX, anchorY);
+      return;
+    }
     head.x = anchorX;
     head.y = anchorY;
 
-    const windX = -p.facing * (p.dashTicksLeft > 0 ? 340 : 125 + Math.abs(p.vx) * 0.55);
-    const windY = -12 + Math.sin(this.renderTimeSec * 15) * 28 - p.vy * 0.18;
-    const segLen = p.dashTicksLeft > 0 ? 6.2 : 4.8;
+    const speed = Math.abs(p.vx);
+    const windX = -p.facing * (p.dashTicksLeft > 0 ? 340 : 105 + speed * 0.55);
+    const windY = -10 + Math.sin(this.renderTimeSec * 14) * 24 - p.vy * 0.14;
+    const segLen = p.dashTicksLeft > 0 ? 4.8 : speed > 60 ? 3.8 : 2.6;
     const damp = Math.min(1, dtSec * 18);
 
     for (let i = 1; i < this.scarfNodes.length; i++) {
       const prev = this.scarfNodes[i - 1]!;
       const cur = this.scarfNodes[i]!;
-      const flutter = Math.sin(this.renderTimeSec * 18 - i * 0.85) * (1.2 + i * 0.45);
-      cur.x += (windX * dtSec * 0.65) * damp;
-      cur.y += (windY * dtSec * 0.45 + flutter * 0.35) * damp;
+      const flutter = Math.sin(this.renderTimeSec * 17 - i * 0.85) * (1.0 + i * 0.35);
+      cur.x += windX * dtSec * 0.6 * damp;
+      cur.y += (windY * dtSec * 0.42 + flutter * 0.32) * damp;
 
       const dx = cur.x - prev.x;
       const dy = cur.y - prev.y;
@@ -1125,133 +1223,46 @@ export class PixelDashScene extends Phaser.Scene {
   private drawParallaxBackdrop(camScrollX: number, camScrollY: number, w: number, h: number): void {
     this.farBgGfx.clear();
     this.hoverCarGfx.clear();
-    this.midNeonGfx.clear();
 
-    // Layer 1: Rich 14-band nocturnal indigo -> deep violet -> neon magenta/rose horizon sky!
-    const skyColors = [
-      0x080a1c, 0x0c0e26, 0x111233, 0x171640,
-      0x20184d, 0x2b1b59, 0x391f63, 0x4b226b,
-      0x63256d, 0x802a6c, 0x9e3269, 0x76295c,
-      0x391d4a, 0x16122e,
-    ] as const;
-    const bandH = Math.ceil(h / skyColors.length) + 1;
-    for (let i = 0; i < skyColors.length; i++) {
-      this.farBgGfx.fillStyle(skyColors[i]!, 1);
-      this.farBgGfx.fillRect(0, Math.floor((h / skyColors.length) * i), w, bandH);
-    }
-
-    // Pixel-art twinkling stars across upper twilight dome
-    const starSpan = 220;
-    const starOffX = ((camScrollX * 0.05) % starSpan + starSpan) % starSpan;
-    for (let sx = -starOffX; sx <= w + starSpan; sx += starSpan) {
-      const stars = [
-        { dx: 28, y: h * 0.08, c: 0xfff4d6, phase: 0.2, big: true },
-        { dx: 82, y: h * 0.16, c: 0x9efeff, phase: 1.4, big: false },
-        { dx: 136, y: h * 0.06, c: 0xffb3d9, phase: 2.6, big: true },
-        { dx: 184, y: h * 0.21, c: 0xfff4d6, phase: 3.9, big: false },
-        { dx: 54, y: h * 0.25, c: 0xc4b5fd, phase: 5.1, big: false },
-      ];
-      for (const st of stars) {
-        const twinkle = 0.45 + 0.55 * Math.sin(this.renderTimeSec * 2.6 + st.phase + sx * 0.01);
-        const px = Math.round(sx + st.dx);
-        const py = Math.round(st.y);
-        this.farBgGfx.fillStyle(st.c, twinkle);
-        if (st.big) {
-          this.farBgGfx.fillRect(px - 1, py - 1, 2, 2);
-          this.farBgGfx.fillRect(px - 3, py, 6, 1);
-          this.farBgGfx.fillRect(px, py - 3, 1, 6);
-        } else {
-          this.farBgGfx.fillRect(px, py, 2, 2);
-        }
+    if (this.skylineTile) {
+      // Scale real illustrated 1280x720 seamless skyline cleanly to fill both 1280x720 and 390x844 viewports!
+      const tileScale = Math.max(h / 720, w / 1280);
+      if (this.skylineTile.width !== w || this.skylineTile.height !== h) {
+        this.skylineTile.setSize(w, h);
       }
+      this.skylineTile.setTileScale(tileScale, tileScale);
+      this.skylineTile.tilePositionX = (camScrollX * 0.14) / tileScale;
+      this.skylineTile.tilePositionY = Math.max(0, Math.min(26, (camScrollY - 12) * 0.04));
+    } else {
+      // Headless fallback only when skyline texture isn't available
+      this.farBgGfx.fillStyle(0x13152e, 1);
+      this.farBgGfx.fillRect(0, 0, w, h);
     }
 
-    // Crisp pixel Full Moon positioned smoothly at parallax 0.03x
-    if (this.moonSprite) {
-      const moonX = w * 0.78 - ((camScrollX * 0.025) % (w * 0.25));
-      const moonY = Math.max(76, h * 0.17 - camScrollY * 0.03);
-      this.moonSprite.setPosition(Math.round(moonX), Math.round(moonY));
-    }
-
-    // Drifting billowing stepped pixel-art clouds rim-lit from city glow below (120Hz drift!)
-    const cloudSpan = 460;
-    const cloudDrift = this.renderTimeSec * 11;
-    const cloudOffX = ((camScrollX * 0.08 + cloudDrift) % cloudSpan + cloudSpan) % cloudSpan;
-    for (let cx = -cloudOffX - 80; cx <= w + cloudSpan; cx += cloudSpan) {
-      const drawCloud = (x: number, y: number, cw: number, ch: number) => {
-        const ix = Math.round(x);
-        const iy = Math.round(y);
-        // Stepped cumulus silhouette puffs
-        this.farBgGfx.fillStyle(0x2d1e54, 0.56);
-        this.farBgGfx.fillRect(ix + Math.round(cw * 0.24), iy - 12, Math.round(cw * 0.32), 12);
-        this.farBgGfx.fillRect(ix + Math.round(cw * 0.48), iy - 16, Math.round(cw * 0.28), 16);
-        this.farBgGfx.fillRect(ix + 14, iy - 6, cw - 28, ch + 4);
-        this.farBgGfx.fillRect(ix, iy, cw, ch);
-        // Soft twilight magenta/rose underglow along bottom edge
-        this.farBgGfx.fillStyle(0x6e326e, 0.48);
-        this.farBgGfx.fillRect(ix + 6, iy + ch - 6, cw - 12, 6);
-        this.farBgGfx.fillStyle(0xff74a6, 0.28);
-        this.farBgGfx.fillRect(ix + 14, iy + ch - 2, cw - 28, 2);
-      };
-      drawCloud(cx + 24, h * 0.21, 168, 16);
-      drawCloud(cx + 246, h * 0.30, 192, 18);
-    }
-
-    // Layer 2: Far cyber megatowers TileSprite (0.16x)
-    if (this.farCityTile) {
-      const farH = Math.min(272, Math.max(210, Math.round(h * 0.44)));
-      if (this.farCityTile.width !== w || this.farCityTile.height !== farH) {
-        this.farCityTile.setSize(w, farH);
-      }
-      this.farCityTile.setPosition(0, h - Math.round(h * 0.06));
-      this.farCityTile.tilePositionX = camScrollX * 0.16;
-    }
-
-    // Layer 2.5: Floating mini hover-car traffic lanes gliding continuously at 120Hz!
+    // Subtle twinkling stars over upper twilight sky + gentle distant hover-car traffic glints
     const reduced = Boolean(this.sim.tuning.reducedMotion);
-    for (const car of this.hoverCars) {
-      const span = w + 260;
-      const travel = (this.renderTimeSec * car.speed * car.dir - camScrollX * 0.24) + car.offset * span;
-      const wrapped = ((travel % span) + span) % span - 130;
-      const cy = Math.round(h * car.laneYFrac);
-      const cx = Math.round(wrapped);
-      // Soft light trail behind hover car
-      const tailX = car.dir > 0 ? cx - car.length * 2.4 : cx + car.length;
-      if (!reduced) {
-        this.hoverCarGfx.fillStyle(car.trailColor, 0.22);
-        this.hoverCarGfx.fillRect(Math.round(tailX), cy, Math.round(car.length * 2.4), 2);
+    if (!reduced) {
+      const starSpan = 280;
+      const starOffX = ((camScrollX * 0.06) % starSpan + starSpan) % starSpan;
+      for (let sx = -starOffX; sx <= w + starSpan; sx += starSpan) {
+        const twinkle = 0.25 + 0.55 * Math.abs(Math.sin(this.renderTimeSec * 2.1 + sx * 0.02));
+        this.hoverCarGfx.fillStyle(0xfff5d6, twinkle);
+        this.hoverCarGfx.fillRect(Math.round(sx + 68), Math.round(h * 0.09), 2, 2);
+        this.hoverCarGfx.fillStyle(0xbceeff, twinkle * 0.85);
+        this.hoverCarGfx.fillRect(Math.round(sx + 184), Math.round(h * 0.15), 2, 2);
       }
-      this.hoverCarGfx.fillStyle(0x161830, 0.92);
-      this.hoverCarGfx.fillRect(cx, cy - 1, car.length, 4);
-      this.hoverCarGfx.fillStyle(car.color, 0.95);
-      this.hoverCarGfx.fillRect(car.dir > 0 ? cx + car.length - 4 : cx, cy, 4, 2);
-      this.hoverCarGfx.fillStyle(0xffffff, 0.85);
-      this.hoverCarGfx.fillRect(car.dir > 0 ? cx + car.length - 2 : cx, cy, 2, 2);
-    }
 
-    // Layer 3: Midground neon city buildings TileSprite (0.42x)
-    if (this.midCityTile) {
-      const midH = Math.min(296, Math.max(220, Math.round(h * 0.46)));
-      if (this.midCityTile.width !== w || this.midCityTile.height !== midH) {
-        this.midCityTile.setSize(w, midH);
-      }
-      this.midCityTile.setPosition(0, h);
-      this.midCityTile.tilePositionX = camScrollX * 0.42;
-    }
-
-    // Blinking rooftop aviation beacons & neon ambiance synced cleanly over midground skyline
-    const midTileW = 640;
-    const midOffX = ((camScrollX * 0.42) % midTileW + midTileW) % midTileW;
-    const beaconPulse = 0.3 + 0.7 * Math.max(0, Math.sin(this.renderTimeSec * 4.2));
-    const beaconOffsets = [82, 286, 496];
-    for (let baseX = -midOffX; baseX <= w + midTileW; baseX += midTileW) {
-      for (let i = 0; i < beaconOffsets.length; i++) {
-        const bx = Math.round(baseX + beaconOffsets[i]!);
-        const by = Math.round(h - 246 + (i % 2) * 32);
-        this.midNeonGfx.fillStyle(0xff2e5c, beaconPulse * 0.35);
-        this.midNeonGfx.fillCircle(bx, by, 7);
-        this.midNeonGfx.fillStyle(0xff6b8b, beaconPulse);
-        this.midNeonGfx.fillRect(bx - 1, by - 1, 2, 2);
+      for (const car of this.hoverCars) {
+        const span = w + 240;
+        const travel = this.renderTimeSec * car.speed * car.dir - camScrollX * 0.18 + car.offset * span;
+        const wrapped = ((travel % span) + span) % span - 120;
+        const cy = Math.round(h * car.laneYFrac);
+        const cx = Math.round(wrapped);
+        const tailX = car.dir > 0 ? cx - car.length * 1.8 : cx + car.length;
+        this.hoverCarGfx.fillStyle(car.trailColor, 0.18);
+        this.hoverCarGfx.fillRect(Math.round(tailX), cy, Math.round(car.length * 1.8), 2);
+        this.hoverCarGfx.fillStyle(car.color, 0.72);
+        this.hoverCarGfx.fillRect(car.dir > 0 ? cx + car.length - 3 : cx, cy, 3, 2);
       }
     }
   }
@@ -1259,6 +1270,33 @@ export class PixelDashScene extends Phaser.Scene {
   private drawPlatformsAndStage(camLeft: number, camRight: number): void {
     const s = this.sim.state;
     const t = this.renderTimeSec;
+
+    // Draw subtle sagging overhead power wires between adjacent foreground rooftops (exact mockup detail!)
+    const solidRoofs = s.platforms.filter((pl) => pl.kind === "rooftop");
+    for (let i = 0; i < solidRoofs.length - 1; i++) {
+      const a = solidRoofs[i]!;
+      const b = solidRoofs[i + 1]!;
+      const gap = b.x - (a.x + a.w);
+      if (gap < 36 || gap > 340) continue;
+      if (b.x < camLeft - 140 || a.x + a.w > camRight + 140) continue;
+      const x0 = a.x + a.w - 4;
+      const y0 = a.y + 30;
+      const x1 = b.x + 4;
+      const y1 = b.y + 30;
+      for (const sagOffset of [26, 38]) {
+        this.worldGfx.lineStyle(1.6, 0x161421, 0.82);
+        const segs = 10;
+        for (let k = 0; k < segs; k++) {
+          const u0 = k / segs;
+          const u1 = (k + 1) / segs;
+          const px0 = x0 + (x1 - x0) * u0;
+          const py0 = y0 + (y1 - y0) * u0 + Math.sin(u0 * Math.PI) * sagOffset;
+          const px1 = x0 + (x1 - x0) * u1;
+          const py1 = y0 + (y1 - y0) * u1 + Math.sin(u1 * Math.PI) * sagOffset;
+          this.worldGfx.lineBetween(px0, py0, px1, py1);
+        }
+      }
+    }
 
     for (const plat of s.platforms) {
       const tile = this.roofFacades.get(plat.id);
@@ -1272,11 +1310,10 @@ export class PixelDashScene extends Phaser.Scene {
       // 1. Crumbling Neon Glass Platform
       if (plat.kind === "crumble") {
         if (plat.crumbleState === "broken") {
-          // Holographic dotted outline + subtle respawn fill bar
           const progress = 1 - plat.crumbleTimer / 180;
-          this.worldGfx.lineStyle(1.5, 0x2ef8ff, 0.35 + 0.2 * Math.sin(t * 8));
+          this.worldGfx.lineStyle(1.5, 0x38f2ff, 0.35 + 0.2 * Math.sin(t * 8));
           this.worldGfx.strokeRect(plat.x + 2, plat.y + 2, plat.w - 4, plat.h - 4);
-          this.worldGfx.fillStyle(0x2ef8ff, 0.22);
+          this.worldGfx.fillStyle(0x38f2ff, 0.24);
           this.worldGfx.fillRect(plat.x + 4, plat.y + plat.h - 5, Math.round((plat.w - 8) * progress), 2);
           continue;
         }
@@ -1285,20 +1322,18 @@ export class PixelDashScene extends Phaser.Scene {
         const gx = Math.round(plat.x + shakeX);
         const gy = Math.round(plat.y + shakeY);
         const warnFlash = plat.crumbleState === "shaking" && Math.floor(t * 18) % 2 === 0;
-        const borderCol = warnFlash ? 0xff4d6d : 0x2ef8ff;
+        const borderCol = warnFlash ? 0xff5a7e : 0x38f2ff;
         const bodyCol = warnFlash ? 0x6b1834 : 0x164e63;
 
         this.worldGfx.fillStyle(bodyCol, 0.72);
         this.worldGfx.fillRect(gx, gy, plat.w, plat.h);
-        // Diagonal holographic glass highlights
         this.worldGfx.fillStyle(0xd8ffff, warnFlash ? 0.45 : 0.35);
         for (let sx = gx + 10; sx < gx + plat.w - 14; sx += 26) {
           this.worldGfx.fillRect(sx, gy + 3, 10, 3);
           this.worldGfx.fillRect(sx - 4, gy + 7, 10, 3);
         }
-        // Crack lines when shaking
         if (plat.crumbleState === "shaking") {
-          this.worldGfx.lineStyle(2, 0xffbe3b, 0.95);
+          this.worldGfx.lineStyle(2, 0xffc44d, 0.95);
           this.worldGfx.lineBetween(gx + plat.w * 0.3, gy, gx + plat.w * 0.38, gy + plat.h);
           this.worldGfx.lineBetween(gx + plat.w * 0.65, gy, gx + plat.w * 0.58, gy + plat.h);
         }
@@ -1311,89 +1346,111 @@ export class PixelDashScene extends Phaser.Scene {
 
       // 2. Elevated Steel Skybridge
       if (plat.kind === "bridge") {
-        this.worldGfx.fillStyle(0x161b36, 0.96);
+        this.worldGfx.fillStyle(0x232838, 0.96);
         this.worldGfx.fillRect(plat.x, plat.y, plat.w, plat.h);
-        // Steel cross-truss pattern
-        this.worldGfx.lineStyle(2, 0x334073, 0.9);
+        this.worldGfx.lineStyle(2, 0x454f69, 0.9);
         for (let tx = plat.x + 4; tx < plat.x + plat.w - 16; tx += 18) {
           this.worldGfx.lineBetween(tx, plat.y + 4, tx + 16, plat.y + plat.h - 2);
           this.worldGfx.lineBetween(tx + 16, plat.y + 4, tx, plat.y + plat.h - 2);
         }
-        this.worldGfx.fillStyle(acc.main, 0.95);
-        this.worldGfx.fillRect(plat.x - 2, plat.y, plat.w + 4, 4);
-        this.worldGfx.fillStyle(acc.bright, 0.85);
-        this.worldGfx.fillRect(plat.x - 2, plat.y, plat.w + 4, 2);
-        this.worldGfx.fillStyle(acc.main, 0.25);
-        this.worldGfx.fillRect(plat.x, plat.y + plat.h, plat.w, 4);
+        this.worldGfx.fillStyle(acc.main, 0.92);
+        this.worldGfx.fillRect(plat.x - 2, plat.y, plat.w + 4, 3);
+        this.worldGfx.fillStyle(acc.bright, 0.8);
+        this.worldGfx.fillRect(plat.x - 2, plat.y, plat.w + 4, 1);
         continue;
       }
 
-      // 3. Solid Rooftops & Wall-Jump Tower Blocks
+      // 3. Solid Weathered Brick & Concrete Rain-Wet Rooftops (1:1 Mockup Aesthetic!)
       if (tile) {
         tile.setVisible(true);
       } else {
-        this.worldGfx.fillStyle(0x191f3d, 1);
-        this.worldGfx.fillRect(plat.x, plat.y + 8, plat.w, plat.h - 8);
+        this.worldGfx.fillStyle(0x3a2832, 1);
+        this.worldGfx.fillRect(plat.x, plat.y + 10, plat.w, plat.h - 10);
       }
 
-      // Crisp side architectural framing & dark shadow border
-      this.worldGfx.fillStyle(0x0c0f24, 0.95);
-      this.worldGfx.fillRect(plat.x, plat.y + 8, 3, plat.h - 8);
-      this.worldGfx.fillRect(plat.x + plat.w - 3, plat.y + 8, 3, plat.h - 8);
+      // Crisp dark masonry outline along left/right edges + subtle wet concrete corner trim
+      this.worldGfx.fillStyle(0x14101c, 0.96);
+      this.worldGfx.fillRect(plat.x, plat.y + 10, 3, plat.h - 10);
+      this.worldGfx.fillRect(plat.x + plat.w - 3, plat.y + 10, 3, plat.h - 10);
+      this.worldGfx.fillStyle(0x525c73, 0.45);
+      this.worldGfx.fillRect(plat.x + 3, plat.y + 10, 2, plat.h - 10);
 
-      // Rooftop wet concrete overhang & glowing neon roof trim!
-      this.worldGfx.fillStyle(0x0d1026, 1);
-      this.worldGfx.fillRect(plat.x - 5, plat.y + 7, plat.w + 10, 6);
-      this.worldGfx.fillStyle(0x28325e, 1);
-      this.worldGfx.fillRect(plat.x - 4, plat.y, plat.w + 8, 9);
+      // Stepped Rain-Slicked Concrete Parapet & Dripping Metal Cornice Overhang
+      // Deep drop shadow under cornice onto brickwork
+      this.worldGfx.fillStyle(0x110d18, 0.92);
+      this.worldGfx.fillRect(plat.x - 4, plat.y + 11, plat.w + 8, 5);
+      // Main wet concrete parapet slab
+      this.worldGfx.fillStyle(0x4b5469, 1);
+      this.worldGfx.fillRect(plat.x - 5, plat.y, plat.w + 10, 11);
+      // Darker underside concrete lip
+      this.worldGfx.fillStyle(0x2a3040, 1);
+      this.worldGfx.fillRect(plat.x - 5, plat.y + 8, plat.w + 10, 3);
+      // Subtle weathered rust patina accents along concrete parapet (just like mockup!)
+      for (let rx = plat.x + 24; rx < plat.x + plat.w - 28; rx += 74) {
+        this.worldGfx.fillStyle(0x6e4438, 0.78);
+        this.worldGfx.fillRect(rx, plat.y + 3, 18, 4);
+        this.worldGfx.fillStyle(0x4c2e28, 0.65);
+        this.worldGfx.fillRect(rx + 6, plat.y + 7, 10, 3);
+      }
+      // Crisp rain-sheened concrete top rim highlight
+      this.worldGfx.fillStyle(0x8899b5, 0.9);
+      this.worldGfx.fillRect(plat.x - 4, plat.y, plat.w + 8, 2);
+
+      // Luminous Cyan Neon Edge Trim Strip + Soft Cornice Underglow (exact mockup signature!)
+      this.worldGfx.fillStyle(acc.main, 0.24);
+      this.worldGfx.fillRect(plat.x - 6, plat.y + 8, plat.w + 12, 8);
       this.worldGfx.fillStyle(acc.main, 0.96);
-      this.worldGfx.fillRect(plat.x - 4, plat.y + 6, plat.w + 8, 3);
-      this.worldGfx.fillStyle(acc.bright, 0.82);
-      this.worldGfx.fillRect(plat.x - 2, plat.y, plat.w + 4, 2);
+      this.worldGfx.fillRect(plat.x - 5, plat.y + 6, plat.w + 10, 3);
+      this.worldGfx.fillStyle(acc.bright, 0.9);
+      this.worldGfx.fillRect(plat.x - 3, plat.y + 6, plat.w + 6, 1);
 
-      // Subtle wet rain-puddle neon reflection shimmer along rooftop top surface
-      const shimmer = 0.16 + 0.14 * Math.sin(t * 4.5 + plat.x * 0.02);
-      this.worldGfx.fillStyle(acc.main, shimmer);
-      this.worldGfx.fillRect(plat.x + 16, plat.y + 2, Math.max(12, plat.w - 32), 2);
-
-      // Subtle caution stripes near rooftop ledge edges
-      if (plat.w >= 160) {
-        this.worldGfx.fillStyle(0xffbe3b, 0.85);
-        this.worldGfx.fillRect(plat.x + plat.w - 14, plat.y + 2, 4, 3);
-        this.worldGfx.fillRect(plat.x + plat.w - 7, plat.y + 2, 4, 3);
+      // Glistening Rain Puddles reflecting cyan sky along the rooftop surface!
+      if (plat.w >= 140) {
+        const shimmer = 0.28 + 0.14 * Math.sin(t * 4.2 + plat.x * 0.015);
+        for (let px = plat.x + 28; px < plat.x + plat.w - 64; px += 126) {
+          const pw = Math.min(54, plat.x + plat.w - px - 18);
+          if (pw < 18) continue;
+          this.worldGfx.fillStyle(0x60d8ff, shimmer);
+          this.worldGfx.fillRect(px, plat.y + 1, pw, 3);
+          this.worldGfx.fillStyle(0xd8ffff, shimmer * 0.85);
+          this.worldGfx.fillRect(px + 6, plat.y + 1, Math.max(8, pw - 16), 1);
+        }
       }
 
-      // Draw crisp safety railings & antennas belonging to this platform
+      // Draw crisp safety railings, curved ladder rails & antennas belonging to this platform
       for (const prop of plat.props) {
         const px = plat.x + prop.offsetX;
         if (prop.kind === "railing") {
           const rw = prop.width ?? 80;
-          this.worldGfx.fillStyle(0x3a4880, 0.85);
+          this.worldGfx.fillStyle(0x4b556e, 0.9);
           this.worldGfx.fillRect(px, plat.y - 16, rw, 2);
           this.worldGfx.fillRect(px, plat.y - 8, rw, 2);
+          this.worldGfx.fillStyle(0x7c8aa8, 0.65);
+          this.worldGfx.fillRect(px, plat.y - 16, rw, 1);
           for (let rx = px; rx <= px + rw; rx += 16) {
+            this.worldGfx.fillStyle(0x3a4357, 0.95);
             this.worldGfx.fillRect(rx, plat.y - 16, 2, 16);
           }
         } else if (prop.kind === "antenna") {
-          this.worldGfx.fillStyle(0x4a5794, 0.9);
+          this.worldGfx.fillStyle(0x525d78, 0.92);
           this.worldGfx.fillRect(px, plat.y - 36, 2, 36);
-          this.worldGfx.fillRect(px - 6, plat.y - 24, 14, 2);
-          const blink = Math.sin(t * 5 + px) > 0 ? 1 : 0.25;
-          this.worldGfx.fillStyle(0xff2e5c, blink);
-          this.worldGfx.fillCircle(px + 1, plat.y - 37, 3);
+          this.worldGfx.fillRect(px - 7, plat.y - 24, 16, 2);
+          this.worldGfx.fillRect(px - 4, plat.y - 16, 10, 1);
+          const blink = Math.sin(t * 4.5 + px) > 0 ? 1 : 0.25;
+          this.worldGfx.fillStyle(0xff4a6e, blink);
+          this.worldGfx.fillCircle(px + 1, plat.y - 37, 2.8);
         }
       }
 
-      // Wall-jump tactile neon grip strips on the chimney walls (`roof-wall-l` & `roof-wall-r`)
+      // Wall-jump tactile neon grip strips on the chimney walls
       if (plat.id === "roof-wall-l" || plat.id === "roof-wall-r") {
         const faceX = plat.id === "roof-wall-l" ? plat.x + plat.w - 3 : plat.x;
         const glowPulse = 0.65 + 0.35 * Math.sin(t * 6);
-        this.worldGfx.fillStyle(0x2ef8ff, glowPulse);
+        this.worldGfx.fillStyle(0x38f2ff, glowPulse);
         this.worldGfx.fillRect(faceX, plat.y + 14, 3, Math.min(148, plat.h - 24));
-        // Subtle upward arrow chevrons guiding wall-jumps!
         for (let cy = plat.y + 34; cy < plat.y + 145; cy += 30) {
           const arrowX = plat.id === "roof-wall-l" ? faceX + 10 : faceX - 10;
-          this.worldGfx.lineStyle(2, 0x2ef8ff, 0.55 * glowPulse);
+          this.worldGfx.lineStyle(2, 0x38f2ff, 0.55 * glowPulse);
           this.worldGfx.lineBetween(arrowX - 4, cy + 4, arrowX, cy);
           this.worldGfx.lineBetween(arrowX, cy, arrowX + 4, cy + 4);
         }
@@ -1408,118 +1465,134 @@ export class PixelDashScene extends Phaser.Scene {
         if (sp.texture?.key !== targetTex && this.textures.exists(targetTex)) sp.setTexture(targetTex);
       }
       if (cp.activated) {
-        const pulse = 0.16 + 0.08 * Math.sin(t * 6);
-        this.worldGfx.fillStyle(0x2ef8ff, pulse);
+        const pulse = 0.14 + 0.08 * Math.sin(t * 6);
+        this.worldGfx.fillStyle(0x38f2ff, pulse);
         this.worldGfx.fillRect(cp.x - 6, cp.y - 84, 12, 84);
         this.worldGfx.fillStyle(0xd8ffff, pulse * 1.4);
         this.worldGfx.fillRect(cp.x - 2, cp.y - 84, 4, 84);
       }
     }
 
-    // Neon Jump Pads (glow aura + sprite swap)
+    // Curated Neon Jump Pads (`assets/jump-pad.png`) with spring bounce squash & cyan rooftop glow!
     for (const pad of s.jumpPads) {
       const sp = this.springSprites.get(pad.id);
-      const compressed = pad.compressTicks > 6;
       if (sp) {
-        const targetTex = compressed ? "px-spring-pressed" : "px-spring-idle";
-        if (sp.texture?.key !== targetTex && this.textures.exists(targetTex)) sp.setTexture(targetTex);
+        let sx = JUMPPAD_BASE_SCALE;
+        let sy = JUMPPAD_BASE_SCALE;
+        if (pad.compressTicks > 0) {
+          if (pad.compressTicks > 8) {
+            sx = JUMPPAD_BASE_SCALE * 1.18;
+            sy = JUMPPAD_BASE_SCALE * 0.64;
+          } else {
+            const reb = pad.compressTicks / 8;
+            sx = JUMPPAD_BASE_SCALE * (1 - 0.1 * reb);
+            sy = JUMPPAD_BASE_SCALE * (1 + 0.16 * reb);
+          }
+        }
+        sp.setScale(sx, sy);
       }
-      const glowAlpha = 0.22 + 0.14 * Math.sin(t * 7);
-      this.worldGfx.fillStyle(0x2effb4, glowAlpha);
-      this.worldGfx.fillCircle(pad.x, pad.y - 10, 24);
-      // Rising chevron indicator above pad
-      const lift = (t * 28) % 16;
-      const cheY = pad.y - 22 - lift;
-      this.worldGfx.lineStyle(2, 0x2effb4, Math.max(0, 0.8 - lift / 18));
+      // Subtle cyan puddle reflection pool beneath spring pad
+      const glowAlpha = 0.22 + 0.12 * Math.sin(t * 6);
+      this.worldGfx.fillStyle(0x38f2ff, glowAlpha);
+      this.worldGfx.fillEllipse(pad.x, pad.y + 1, 64, 10);
+      this.worldGfx.fillStyle(0x9efeff, glowAlpha * 0.7);
+      this.worldGfx.fillEllipse(pad.x, pad.y + 1, 36, 4);
+      // Rising subtle chevron hint above pad
+      const lift = (t * 26) % 16;
+      const cheY = pad.y - 44 - lift;
+      this.worldGfx.lineStyle(1.8, 0x7ef9ff, Math.max(0, 0.72 - lift / 18));
       this.worldGfx.lineBetween(pad.x - 6, cheY + 4, pad.x, cheY);
       this.worldGfx.lineBetween(pad.x, cheY, pad.x + 6, cheY + 4);
     }
 
-    // Dash Recharge Crystals (120Hz smooth float + aura + cooldown arc)
-    const crysFrame = Math.floor(t * 4) % 2;
+    // Curated Dash Recharge Crystals (`assets/dash-crystal.png`) with floating glow & pixel glints!
     for (const crys of s.crystals) {
-      const bob = Math.sin(t * 4.2 + crys.x * 0.02) * 5.5;
+      const bob = Math.sin(t * 4.0 + crys.x * 0.02) * 5.5;
       const sp = this.crystalSprites.get(crys.id);
       if (crys.active) {
-        this.worldGfx.fillStyle(0x2ef8ff, 0.18 + 0.08 * Math.sin(t * 7));
-        this.worldGfx.fillCircle(crys.x, crys.y + bob, 22);
-        this.worldGfx.lineStyle(1.5, 0x3cffb5, 0.45);
-        this.worldGfx.strokeCircle(crys.x, crys.y + bob, 16 + Math.sin(t * 6) * 2);
+        const cy = crys.y + bob;
+        this.worldGfx.fillStyle(0x38f2ff, 0.16 + 0.07 * Math.sin(t * 6));
+        this.worldGfx.fillCircle(crys.x, cy, 26);
+        this.worldGfx.fillStyle(0x5cffd6, 0.12);
+        this.worldGfx.fillCircle(crys.x, cy, 18);
+        // Tiny orbiting pixel glints matching the approved mockup!
+        const sp1 = Math.sin(t * 5 + crys.x) > 0 ? 1 : 0.35;
+        this.worldGfx.fillStyle(0xe8ffff, sp1);
+        this.worldGfx.fillRect(Math.round(crys.x - 19), Math.round(cy - 14), 3, 3);
+        this.worldGfx.fillRect(Math.round(crys.x + 17), Math.round(cy + 10), 2, 2);
+        this.worldGfx.fillStyle(0x3cffc8, 1 - sp1 * 0.5);
+        this.worldGfx.fillRect(Math.round(crys.x + 16), Math.round(cy - 16), 2, 2);
         if (sp) {
-          const tex = `px-crystal-${crysFrame}`;
-          if (sp.texture?.key !== tex && this.textures.exists(tex)) sp.setTexture(tex);
-          sp.setPosition(crys.x, crys.y + bob).setAlpha(1);
+          if (sp.texture?.key !== "dash-crystal") sp.setTexture("dash-crystal");
+          sp.setPosition(crys.x, cy).setAlpha(1).setScale(CRYSTAL_BASE_SCALE);
         }
       } else {
         const refill = 1 - crys.respawnTicks / 150;
-        this.worldGfx.lineStyle(2, 0x2ef8ff, 0.45);
-        this.worldGfx.strokeCircle(crys.x, crys.y, 14 * refill);
+        this.worldGfx.lineStyle(2, 0x38f2ff, 0.45);
+        this.worldGfx.strokeCircle(crys.x, crys.y, 16 * refill);
         if (sp) {
-          if (sp.texture?.key !== "px-crystal-ghost" && this.textures.exists("px-crystal-ghost")) {
-            sp.setTexture("px-crystal-ghost");
+          const ghostKey = ensureRealSpriteGhostTexture(this, "dash-crystal", "cyan");
+          if (sp.texture?.key !== ghostKey && this.textures.exists(ghostKey)) {
+            sp.setTexture(ghostKey);
           }
-          sp.setPosition(crys.x, crys.y).setAlpha(0.55);
+          sp.setPosition(crys.x, crys.y).setAlpha(0.36).setScale(CRYSTAL_BASE_SCALE * 0.92);
         }
       }
     }
 
-    // Spinning Golden Star Coins / Data Chips (120Hz bob + staggered wave pixel spin!)
+    // Handcrafted 5-Point Golden Pixel Stars!
     for (const lan of s.lanterns) {
       const sp = this.coinSprites.get(lan.id);
       if (lan.collected) {
         if (sp) sp.setVisible(false);
         continue;
       }
-      const coinFrame = Math.floor(t * 9 + lan.x * 0.025) % 6;
-      const bob = Math.sin(t * 4.8 + lan.x * 0.015) * 5;
+      const coinFrame = Math.floor(t * 7 + lan.x * 0.025) % 6;
+      const bob = Math.sin(t * 4.4 + lan.x * 0.015) * 4.5;
       const cy = lan.y + bob;
-      const haloColor = lan.bonus ? 0xff2e93 : 0xffbe3b;
-      this.worldGfx.fillStyle(haloColor, 0.2 + 0.08 * Math.sin(t * 6 + lan.x));
-      this.worldGfx.fillCircle(lan.x, cy, lan.bonus ? 19 : 16);
+      const haloColor = lan.bonus ? 0xff6aa2 : 0xffd859;
+      this.worldGfx.fillStyle(haloColor, 0.2 + 0.08 * Math.sin(t * 5.5 + lan.x));
+      this.worldGfx.fillCircle(lan.x, cy, lan.bonus ? 21 : 18);
       if (sp) {
         const key = lan.bonus ? `px-coin-bonus-${coinFrame}` : `px-coin-${coinFrame}`;
         if (sp.texture?.key !== key && this.textures.exists(key)) sp.setTexture(key);
         sp.setVisible(true).setPosition(lan.x, cy);
       } else {
-        this.worldGfx.fillStyle(0xffd94a, 1);
+        this.worldGfx.fillStyle(0xffd859, 1);
         this.worldGfx.fillCircle(lan.x, cy, 8);
       }
       if (this.selectedObjectId === lan.id) {
         this.worldGfx.lineStyle(2, 0xffffff, 1);
-        this.worldGfx.strokeCircle(lan.x, cy, 20);
+        this.worldGfx.strokeCircle(lan.x, cy, 22);
       }
     }
 
-    // Neon Pulse Lasers (clear 3-state telegraph!)
+    // Neon Pulse Lasers (crisp 3-state telegraph)
     for (const laser of s.lasers) {
-      // Top & bottom emitter pods
-      this.worldGfx.fillStyle(0x1d2447, 1);
+      this.worldGfx.fillStyle(0x282f42, 1);
       this.worldGfx.fillRect(laser.x - 8, laser.y1 - 8, 16, 10);
       this.worldGfx.fillRect(laser.x - 8, laser.y2 - 2, 16, 10);
-      const ledCol = laser.mode === "active" ? 0xff2e5c : laser.mode === "warn" ? 0xffbe3b : 0x2ef8ff;
+      const ledCol = laser.mode === "active" ? 0xff3b5c : laser.mode === "warn" ? 0xffc44d : 0x38f2ff;
       this.worldGfx.fillStyle(ledCol, 1);
       this.worldGfx.fillRect(laser.x - 4, laser.y1 - 4, 8, 3);
       this.worldGfx.fillRect(laser.x - 4, laser.y2 + 1, 8, 3);
 
       if (laser.mode === "safe") {
-        // Subtle dormant dashed sightline
         for (let y = laser.y1 + 6; y < laser.y2 - 4; y += 12) {
-          this.worldGfx.fillStyle(0x2ef8ff, 0.2);
+          this.worldGfx.fillStyle(0x38f2ff, 0.2);
           this.worldGfx.fillRect(laser.x - 1, y, 2, 5);
         }
       } else if (laser.mode === "warn") {
-        // Pulsing amber-magenta telegraph thickening toward ignition!
         const flash = 0.45 + 0.55 * Math.abs(Math.sin(t * 28));
         const wBeam = 2 + laser.modeProgress * 4;
-        this.worldGfx.fillStyle(0xffbe3b, flash * 0.45);
+        this.worldGfx.fillStyle(0xffc44d, flash * 0.45);
         this.worldGfx.fillRect(laser.x - wBeam, laser.y1 + 2, wBeam * 2, laser.y2 - laser.y1 - 4);
-        this.worldGfx.fillStyle(0xff2e93, flash * 0.9);
+        this.worldGfx.fillStyle(0xff4c96, flash * 0.9);
         this.worldGfx.fillRect(laser.x - 1, laser.y1 + 2, 2, laser.y2 - laser.y1 - 4);
-        this.worldGfx.fillStyle(0xffbe3b, flash);
+        this.worldGfx.fillStyle(0xffc44d, flash);
         this.worldGfx.fillCircle(laser.x, laser.y1 + 2, 4 + laser.modeProgress * 4);
         this.worldGfx.fillCircle(laser.x, laser.y2 - 2, 4 + laser.modeProgress * 4);
       } else {
-        // Active blazing neon crimson-magenta beam!
         const jitter = Math.sin(t * 90) * 1.5;
         this.worldGfx.fillStyle(0xff2e63, 0.28);
         this.worldGfx.fillRect(laser.x - 11, laser.y1 + 2, 22, laser.y2 - laser.y1 - 4);
@@ -1535,82 +1608,91 @@ export class PixelDashScene extends Phaser.Scene {
 
     // Spark Hazard Coils on rooftop surface
     for (const coil of s.hazardCoils) {
-      this.worldGfx.fillStyle(0x1f1938, 1);
+      this.worldGfx.fillStyle(0x23283b, 1);
       this.worldGfx.fillRect(coil.x, coil.y - 6, coil.w, 6);
-      this.worldGfx.fillStyle(0xff2e4c, 0.9);
+      this.worldGfx.fillStyle(0xff3b5c, 0.9);
       for (let cx = coil.x + 4; cx < coil.x + coil.w - 4; cx += 12) {
         this.worldGfx.fillRect(cx, coil.y - 9, 6, 4);
       }
-      // Crackling electric arc across the coil
-      this.worldGfx.lineStyle(2, 0xffbe3b, 0.9);
+      this.worldGfx.lineStyle(2, 0xffc44d, 0.9);
       const midY = coil.y - 11 - Math.abs(Math.sin(t * 32)) * 5;
       this.worldGfx.lineBetween(coil.x + 4, coil.y - 8, coil.x + coil.w * 0.35, midY);
       this.worldGfx.lineBetween(coil.x + coil.w * 0.35, midY, coil.x + coil.w * 0.7, coil.y - 13);
       this.worldGfx.lineBetween(coil.x + coil.w * 0.7, coil.y - 13, coil.x + coil.w - 4, coil.y - 8);
     }
 
-    // Goal: Towering Neon Cyber Portal Vortex!
+    // Goal: Curated Swirling Neon Vortex Portal (`assets/neon-portal.png`) + Rooftop Reflection Glow!
     const gx = s.goal.x;
-    const gy = s.goal.y + 8;
-    const pulse = 1 + Math.sin(t * 4.5) * 0.08;
-    // Tall soft sky-pillar glow behind arch
-    this.worldGfx.fillStyle(0x2ef8ff, 0.08 + 0.04 * Math.sin(t * 3));
-    this.worldGfx.fillRect(gx - 28, gy - 260, 56, 308);
-    this.worldGfx.fillStyle(0xff2e93, 0.06);
-    this.worldGfx.fillRect(gx - 14, gy - 260, 28, 308);
+    const gy = s.goal.y + 2;
+    const roofY = s.goal.y + 56;
+    const portalBob = Math.sin(t * 2.8) * 4.5;
+    const pulse = 1 + Math.sin(t * 4.2) * 0.04;
 
-    // Concentric rotating energy rings inside portal arch
-    this.worldGfx.fillStyle(0x2ef8ff, 0.22);
-    this.worldGfx.fillCircle(gx, gy, 32 * pulse);
-    this.worldGfx.fillStyle(0xff2e93, 0.26);
-    this.worldGfx.fillCircle(gx, gy, 22 * pulse);
-    this.worldGfx.fillStyle(0xfffbe0, 0.85);
-    this.worldGfx.fillCircle(gx, gy, 9 * pulse);
+    // Soft glowing reflection pool cast onto the wet rooftop below the portal (exact mockup detail!)
+    this.worldGfx.fillStyle(0x38f2ff, 0.24 + 0.08 * Math.sin(t * 4.5));
+    this.worldGfx.fillEllipse(gx, roofY + 2, 118, 16);
+    this.worldGfx.fillStyle(0xbcf9ff, 0.32 + 0.1 * Math.sin(t * 5.2));
+    this.worldGfx.fillEllipse(gx, roofY + 2, 62, 7);
 
-    // Orbiting pixel rune dots around portal
-    for (let i = 0; i < 6; i++) {
-      const a1 = t * 2.8 + (i * Math.PI * 2) / 6;
-      const a2 = -t * 3.6 + (i * Math.PI * 2) / 6;
-      this.worldGfx.fillStyle(0x2ef8ff, 0.92);
-      this.worldGfx.fillRect(Math.round(gx + Math.cos(a1) * 26) - 2, Math.round(gy + Math.sin(a1) * 32) - 2, 4, 4);
-      this.worldGfx.fillStyle(0xff2e93, 0.88);
-      this.worldGfx.fillRect(Math.round(gx + Math.cos(a2) * 16) - 2, Math.round(gy + Math.sin(a2) * 20) - 2, 3, 3);
+    // Subtle atmospheric sky aura behind vortex
+    this.worldGfx.fillStyle(0x38f2ff, 0.09 + 0.04 * Math.sin(t * 3));
+    this.worldGfx.fillCircle(gx, gy + portalBob, 68 * pulse);
+    this.worldGfx.fillStyle(0x7c5cff, 0.08);
+    this.worldGfx.fillCircle(gx, gy + portalBob, 50 * pulse);
+
+    if (this.portalSprite) {
+      this.portalSprite
+        .setPosition(gx, gy + portalBob)
+        .setScale(
+          PORTAL_BASE_SCALE * (1 + Math.sin(t * 3.8) * 0.045),
+          PORTAL_BASE_SCALE * (1 + Math.cos(t * 3.8) * 0.035),
+        )
+        .setRotation(Math.sin(t * 2.4) * 0.06);
+    } else {
+      this.worldGfx.lineStyle(3, 0x38f2ff, 0.85);
+      this.worldGfx.strokeEllipse(gx, gy + portalBob, 72, 108);
     }
-    this.worldGfx.lineStyle(2.5, 0x2ef8ff, 0.78);
-    this.worldGfx.strokeCircle(gx, gy, 28 * pulse);
-    this.worldGfx.lineStyle(2, 0xffd94a, 0.72);
-    this.worldGfx.strokeCircle(gx, gy, 18 / pulse);
+
+    // Orbiting bright pixel energy particles swirling smoothly around the vortex
+    for (let i = 0; i < 8; i++) {
+      const a1 = t * 2.6 + (i * Math.PI * 2) / 8;
+      const px = Math.round(gx + Math.cos(a1) * (42 + (i % 2) * 8));
+      const py = Math.round(gy + portalBob + Math.sin(a1) * (58 + (i % 2) * 6));
+      this.worldGfx.fillStyle(i % 2 === 0 ? 0x5cf6ff : 0xc4b5fd, 0.85);
+      this.worldGfx.fillRect(px - 1, py - 1, 3, 3);
+    }
   }
 
   private drawScarf(): void {
     this.scarfGfx.clear();
-    if (this.sim.state.respawnTicksLeft > 0) return;
+    const s = this.sim.state;
+    const p = s.player;
+    if (s.respawnTicksLeft > 0) return;
+
+    // Only extend the live dynamic wind-ribbon gracefully when running fast, airborne, or dashing!
+    const activity = p.dashTicksLeft > 0 ? 1 : !p.grounded ? 0.78 : Math.min(1, Math.abs(p.vx) / 220);
+    if (activity < 0.18) return;
 
     const baseCol = this.scarfColorHex;
-    const darkCol = darkenHex(baseCol, 0.62);
-    const litCol = lightenHex(baseCol, 52);
+    const darkCol = darkenHex(baseCol, 0.65);
+    const litCol = lightenHex(baseCol, 36);
+    const segCount = Math.max(3, Math.round(this.scarfNodes.length * (0.4 + 0.45 * activity)));
 
-    // Draw crisp dark outline under scarf ribbon
-    for (let i = 0; i < this.scarfNodes.length - 1; i++) {
+    for (let i = 0; i < segCount - 1; i++) {
       const a = this.scarfNodes[i]!;
       const b = this.scarfNodes[i + 1]!;
-      const thick = Math.max(3, 7 - i * 0.55);
-      this.scarfGfx.lineStyle(thick + 2.5, 0x100b1f, 0.95);
+      const thick = Math.max(1.2, (3.0 - i * 0.42) * activity);
+      this.scarfGfx.lineStyle(thick + 1.6, 0x16111f, 0.65 * activity);
       this.scarfGfx.lineBetween(a.x, a.y, b.x, b.y);
     }
-    // Draw vibrant flame-red scarf core + highlight strand
-    for (let i = 0; i < this.scarfNodes.length - 1; i++) {
+    for (let i = 0; i < segCount - 1; i++) {
       const a = this.scarfNodes[i]!;
       const b = this.scarfNodes[i + 1]!;
-      const thick = Math.max(2.5, 6.2 - i * 0.5);
-      const segColor = i < 2 ? litCol : i < 5 ? baseCol : darkCol;
-      this.scarfGfx.lineStyle(thick, segColor, 0.98);
+      const thick = Math.max(1.0, (2.4 - i * 0.36) * activity);
+      const segColor = i < 2 ? litCol : i < 4 ? baseCol : darkCol;
+      this.scarfGfx.lineStyle(thick, segColor, 0.85 * activity);
       this.scarfGfx.lineBetween(a.x, a.y, b.x, b.y);
     }
-    // Swallow-tail tip notch
-    const tail = this.scarfNodes[this.scarfNodes.length - 1]!;
-    this.scarfGfx.fillStyle(baseCol, 0.95);
-    this.scarfGfx.fillRect(Math.round(tail.x - 2), Math.round(tail.y - 2), 4, 4);
   }
 
   private drawRainAndForegroundMotes(camScrollX: number, camScrollY: number, w: number, h: number): void {
@@ -1619,8 +1701,8 @@ export class PixelDashScene extends Phaser.Scene {
     const s = this.sim.state;
     const t = this.renderTimeSec;
 
-    // 1. Slanted Cyber Rain + Real-time Rooftop Splash Impacts!
-    const dropCount = reduced ? 28 : this.rainDrops.length;
+    // 1. Crisp slanted nocturnal rain + real rooftop raindrop splash ripples!
+    const dropCount = reduced ? 24 : this.rainDrops.length;
     for (let i = 0; i < dropCount; i++) {
       const d = this.rainDrops[i]!;
       const yNorm = (d.y + t * d.speed) % 1;
@@ -1630,7 +1712,6 @@ export class PixelDashScene extends Phaser.Scene {
       const worldX = sx + camScrollX;
       const worldY = sy + camScrollY;
 
-      // Check rooftop splash impact for near-plane drops
       if (d.layer === 1 && !reduced) {
         for (const plat of s.platforms) {
           if (plat.kind === "crumble" && plat.crumbleState === "broken") continue;
@@ -1648,36 +1729,36 @@ export class PixelDashScene extends Phaser.Scene {
         }
       }
 
-      const color = d.layer === 1 ? 0x9efeff : 0x7c8cc4;
-      const alpha = d.layer === 1 ? 0.36 : 0.2;
-      this.rainGfx.lineStyle(d.layer === 1 ? 1.5 : 1, color, alpha);
+      const color = d.layer === 1 ? 0xb4ecff : 0x8ea0c9;
+      const alpha = d.layer === 1 ? 0.28 : 0.15;
+      this.rainGfx.lineStyle(d.layer === 1 ? 1.3 : 1, color, alpha);
       this.rainGfx.lineBetween(sx, sy, sx - d.len * 0.24, sy + d.len);
     }
 
-    // 2. Rooftop rain splash ripples drawn in screen-space from world hits
+    // 2. Rooftop rain splash ripples
     for (const sp of this.rainSplashes) {
       if (!sp.active) continue;
       const u = sp.ageSec / sp.lifetimeSec;
-      const alpha = (1 - u) * 0.65;
+      const alpha = (1 - u) * 0.62;
       const sx = sp.x - camScrollX;
       const sy = sp.y - camScrollY;
       const spread = 2 + u * 7;
       const lift = Math.sin(u * Math.PI) * 5;
-      this.rainGfx.fillStyle(0x9efeff, alpha);
+      this.rainGfx.fillStyle(0xaef2ff, alpha);
       this.rainGfx.fillRect(Math.round(sx - spread), Math.round(sy - lift), 2, 2);
       this.rainGfx.fillRect(Math.round(sx + spread), Math.round(sy - lift), 2, 2);
       this.rainGfx.fillRect(Math.round(sx - spread * 0.8), Math.round(sy), Math.round(spread * 1.6), 1);
     }
 
-    // 3. Soft drifting foreground neon motes
+    // 3. Delicate drifting neon ambient motes
     if (!reduced) {
-      const moteColors = [0x2ef8ff, 0xff2e93, 0xffd94a, 0x3cffb5];
-      for (let i = 0; i < 16; i++) {
-        const mx = (((i * 197 + t * (16 + (i % 4) * 7) - camScrollX * 1.18) % (w + 80)) + (w + 80)) % (w + 80) - 40;
-        const my = (((i * 97 + Math.sin(t * 1.4 + i) * 34) % h) + h) % h;
-        const alpha = 0.22 + 0.25 * Math.abs(Math.sin(t * 2.2 + i));
+      const moteColors = [0x38f2ff, 0xff6aa2, 0xffd859];
+      for (let i = 0; i < 12; i++) {
+        const mx = (((i * 211 + t * (14 + (i % 4) * 6) - camScrollX * 1.15) % (w + 80)) + (w + 80)) % (w + 80) - 40;
+        const my = (((i * 109 + Math.sin(t * 1.3 + i) * 30) % h) + h) % h;
+        const alpha = 0.16 + 0.18 * Math.abs(Math.sin(t * 2.0 + i));
         this.rainGfx.fillStyle(moteColors[i % moteColors.length]!, alpha);
-        this.rainGfx.fillRect(Math.round(mx), Math.round(my), 3, 3);
+        this.rainGfx.fillRect(Math.round(mx), Math.round(my), 2, 2);
       }
     }
   }
@@ -1691,7 +1772,7 @@ export class PixelDashScene extends Phaser.Scene {
     const sq = this.juice.squash.getState();
     const flash = this.juice.flash.getState();
 
-    // Sample 120Hz dual-snapshot interpolated pose!
+    // 120Hz dual-snapshot interpolated presentation pose!
     const pose = this.presentation.sample(this.accumMs / 1000, FIXED_DT);
     cam.centerOn(pose.camX, pose.camY);
     if (shakeSample.shake > 0) {
@@ -1710,7 +1791,7 @@ export class PixelDashScene extends Phaser.Scene {
     this.fxGfx.clear();
     this.drawPlatformsAndStage(cam.scrollX, cam.scrollX + w);
 
-    // Update & render rainbow cyber dash afterimages (Canvas2D + WebGL identical!)
+    // Render layered translucent cyan/coral dash afterimages using the real hero-fox-dash sprite!
     for (let i = 0; i < this.dashGhosts.length; i++) {
       const g = this.dashGhosts[i]!;
       const img = this.dashGhostSprites[i];
@@ -1719,8 +1800,9 @@ export class PixelDashScene extends Phaser.Scene {
         img.setVisible(false);
         continue;
       }
-      const alpha = Math.max(0, (1 - g.ageSec / g.lifetimeSec) * 0.68);
-      const texKey = ensureHeroGhostTexture(this, g.pose, g.colorHex);
+      const lifeFrac = 1 - g.ageSec / g.lifetimeSec;
+      const alpha = Math.max(0, lifeFrac * (g.tintStyle === "pink" ? 0.62 : 0.56));
+      const texKey = ensureRealSpriteGhostTexture(this, g.sourceKey, g.tintStyle);
       if (img.texture?.key !== texKey && this.textures.exists(texKey)) {
         img.setTexture(texKey);
       }
@@ -1728,71 +1810,114 @@ export class PixelDashScene extends Phaser.Scene {
         .setVisible(true)
         .setPosition(g.x, g.y)
         .setFlipX(g.flipX)
+        .setRotation(g.rotation)
         .setScale(g.scaleX, g.scaleY)
         .setAlpha(alpha);
     }
 
-    // Update & draw flowing red scarf anchored directly at the fox's collar
+    // Choose curated real hero sprite & compute lively procedural stride / leap / flip transforms!
     const footY = pose.playerY + PLAYER_HALF_H;
-    const collarX = pose.playerX - p.facing * 4;
-    const collarY = footY - 24 * sq.scaleY;
+    const useDashSprite =
+      (p.dashTicksLeft > 0 || !p.grounded) && this.textures.exists("hero-fox-dash");
+    const baseHeroTex = useDashSprite
+      ? "hero-fox-dash"
+      : this.textures.exists("hero-fox")
+        ? "hero-fox"
+        : "hero-fox-dash";
+
+    const centerCompX = -p.facing * (useDashSprite ? 8 : 5);
+    let strideBobY = 0;
+    let poseScaleX = HERO_BASE_SCALE * sq.scaleX;
+    let poseScaleY = HERO_BASE_SCALE * sq.scaleY;
+    let poseRot = 0;
+
+    if (p.dashTicksLeft > 0) {
+      poseScaleX *= 1.1;
+      poseScaleY *= 0.92;
+      poseRot = Math.max(-0.24, Math.min(0.24, p.dashDirY * 0.22)) * p.facing;
+    } else if (p.flipTicksLeft > 0) {
+      const flipProgress = 1 - p.flipTicksLeft / 20;
+      poseRot = flipProgress * Math.PI * 2 * p.facing;
+    } else if (p.wallSlideDir !== 0) {
+      poseRot = -p.wallSlideDir * 0.14;
+    } else if (!p.grounded) {
+      poseRot = Math.max(-0.16, Math.min(0.14, p.vy * 0.00032)) * p.facing;
+    } else if (Math.abs(p.vx) > 22) {
+      // Energetic sprint stride bob & forward lean!
+      const stride = Math.sin(this.runAnimPhase * Math.PI * 2);
+      strideBobY = -Math.abs(Math.sin(this.runAnimPhase * Math.PI)) * 4.5;
+      poseRot = p.facing * (0.045 + stride * 0.032);
+      poseScaleX *= 1 + stride * 0.032;
+      poseScaleY *= 1 - stride * 0.032;
+    } else {
+      // Subtle rooftop breathing cadence
+      const breath = Math.sin(this.renderTimeSec * 3.1);
+      poseScaleY *= 1 + breath * 0.024;
+      poseScaleX *= 1 - breath * 0.012;
+    }
+
+    // Anchor delicate tapered wind-ribbon cleanly at the exact tip of the painted crimson scarf!
+    const scarfAnchorX = pose.playerX - p.facing * (useDashSprite ? 46 : 35);
+    const scarfAnchorY = footY - (useDashSprite ? 58 : 53) * sq.scaleY + strideBobY;
     if (!this.lastJuiceSnap?.hitStop.combatFrozen) {
-      this.stepScarfPhysics(collarX, collarY, Math.min(0.033, Math.max(0.004, this.lastFrameDtSec)));
+      this.stepScarfPhysics(scarfAnchorX, scarfAnchorY, Math.min(0.033, Math.max(0.004, this.lastFrameDtSec)));
     }
     this.drawScarf();
 
-    // Render Hero Cyber Fox with 23 animated poses, squash/stretch, hit-flash & respawn blink!
     const hideForRespawn = s.respawnTicksLeft > 0;
     const blinkDim = p.invulnTicks > 0 && Math.floor(this.renderTimeSec * 22) % 2 === 0;
-    const heroPose = this.resolveHeroPose();
     const isHitFlashing = flash.active && flash.alpha > 0.35;
 
     if (this.heroSprite) {
       if (hideForRespawn) {
         this.heroSprite.setVisible(false);
-        // Holographic reform beacon at respawn target!
         const reformProgress = 1 - s.respawnTicksLeft / 15;
-        this.fxGfx.lineStyle(2.5, 0x2ef8ff, 0.85);
+        this.fxGfx.lineStyle(2.5, 0x38f2ff, 0.85);
         this.fxGfx.strokeCircle(s.respawnTargetX, s.respawnTargetY, 34 * (1 - reformProgress) + 6);
-        this.fxGfx.fillStyle(0x2ef8ff, 0.32);
+        this.fxGfx.fillStyle(0x38f2ff, 0.3);
         this.fxGfx.fillRect(s.respawnTargetX - 8, s.respawnTargetY - 40, 16, 60);
       } else {
-        const targetTex = this.pixelArtBaked
-          ? isHitFlashing
-            ? ensureHeroGhostTexture(this, heroPose, "ffffff")
-            : `px-hero-${heroPose}`
-          : "hero-fox";
+        const targetTex = isHitFlashing
+          ? ensureRealSpriteGhostTexture(this, baseHeroTex, "white")
+          : baseHeroTex;
         if (this.heroSprite.texture?.key !== targetTex && this.textures.exists(targetTex)) {
           this.heroSprite.setTexture(targetTex);
         }
+        // Soft grounded contact shadow on wet rooftop beneath fox's sneakers
+        if (p.grounded) {
+          this.worldGfx.fillStyle(0x090b16, 0.42);
+          this.worldGfx.fillEllipse(pose.playerX, footY + 1, 38, 7);
+        }
         this.heroSprite
           .setVisible(true)
-          .setPosition(pose.playerX, footY + 2)
+          .setPosition(pose.playerX + centerCompX, footY + 2 + strideBobY)
           .setFlipX(p.facing < 0)
-          .setScale(sq.scaleX, sq.scaleY)
+          .setRotation(poseRot)
+          .setScale(poseScaleX, poseScaleY)
           .setAlpha(blinkDim ? 0.45 : 1);
       }
     }
 
-    // Speed lines during dash
+    // Delicate kinetic speed streaks trailing cleanly behind torso during dash
     if (p.dashTicksLeft > 0 && !this.sim.tuning.reducedMotion && this.trailGlowEnabled) {
       const dx = p.dashDirX;
       const dy = p.dashDirY;
-      this.fxGfx.lineStyle(3, 0x2ef8ff, 0.85);
-      this.fxGfx.lineBetween(pose.playerX - dx * 12, pose.playerY - dy * 12 - 8, pose.playerX - dx * 56, pose.playerY - dy * 56 - 8);
-      this.fxGfx.lineStyle(2.5, 0xff2e93, 0.78);
-      this.fxGfx.lineBetween(pose.playerX - dx * 16, pose.playerY - dy * 16 + 7, pose.playerX - dx * 68, pose.playerY - dy * 68 + 7);
+      const torsoY = footY - 38;
+      this.fxGfx.lineStyle(2, 0x38f2ff, 0.72);
+      this.fxGfx.lineBetween(pose.playerX - dx * 28, torsoY - dy * 28 - 10, pose.playerX - dx * 74, torsoY - dy * 74 - 10);
+      this.fxGfx.lineStyle(1.6, 0xff5c8a, 0.62);
+      this.fxGfx.lineBetween(pose.playerX - dx * 32, torsoY - dy * 32 + 10, pose.playerX - dx * 78, torsoY - dy * 78 + 10);
     }
 
     // Subtle magnet aura ring when lantern-aura relic is active
     if (s.auraRadius > 60 && !hideForRespawn) {
-      this.fxGfx.lineStyle(1.5, 0xffbe3b, 0.2 + 0.1 * Math.sin(this.renderTimeSec * 5));
+      this.fxGfx.lineStyle(1.5, 0xffd859, 0.2 + 0.1 * Math.sin(this.renderTimeSec * 5));
       this.fxGfx.strokeCircle(pose.playerX, pose.playerY, s.auraRadius * 0.45);
     }
 
     if (this.selectedObjectId === "hero-fox") {
-      this.fxGfx.lineStyle(2, 0x2ef8ff, 1);
-      this.fxGfx.strokeCircle(pose.playerX, pose.playerY, 28);
+      this.fxGfx.lineStyle(2, 0x38f2ff, 1);
+      this.fxGfx.strokeCircle(pose.playerX, pose.playerY, 32);
     }
 
     this.particlePool.draw(this.fxGfx);
@@ -1818,7 +1943,7 @@ export class PixelDashScene extends Phaser.Scene {
       return { x: x0, y: y0, w: bw, h: bh };
     };
 
-    const playerBounds = toBounds(s.player.x, s.player.y, 24);
+    const playerBounds = toBounds(s.player.x, s.player.y, 28);
     const parentId = "scene-root";
     const sceneRoot: ProjectedObject = {
       sceneId: s.sceneId,
@@ -1879,7 +2004,7 @@ export class PixelDashScene extends Phaser.Scene {
 
     for (const pad of s.jumpPads) {
       if (out.length >= 120) break;
-      const b = toBounds(pad.x, pad.y - 8, 22);
+      const b = toBounds(pad.x, pad.y - 16, 24);
       out.push({
         sceneId: s.sceneId,
         objectId: pad.id,
@@ -1888,6 +2013,7 @@ export class PixelDashScene extends Phaser.Scene {
         kind: "prop",
         zIndex: 5,
         depth: 4,
+        assetSlotId: "jump-pad",
         worldPos: { x: pad.x, y: pad.y },
         visible: Boolean(b),
         props: { power: pad.power },
@@ -1897,7 +2023,7 @@ export class PixelDashScene extends Phaser.Scene {
 
     for (const crys of s.crystals) {
       if (out.length >= 125) break;
-      const b = toBounds(crys.x, crys.y, 18);
+      const b = toBounds(crys.x, crys.y, 20);
       out.push({
         sceneId: s.sceneId,
         objectId: crys.id,
@@ -1906,6 +2032,7 @@ export class PixelDashScene extends Phaser.Scene {
         kind: "prop",
         zIndex: 6,
         depth: 5,
+        assetSlotId: "dash-crystal",
         worldPos: { x: crys.x, y: crys.y },
         visible: Boolean(b),
         props: { active: crys.active },
@@ -1913,7 +2040,7 @@ export class PixelDashScene extends Phaser.Scene {
       });
     }
 
-    const gb = toBounds(s.goal.x, s.goal.y, 38);
+    const gb = toBounds(s.goal.x, s.goal.y, 44);
     out.push({
       sceneId: s.sceneId,
       objectId: "neon-portal",
@@ -1921,7 +2048,8 @@ export class PixelDashScene extends Phaser.Scene {
       label: "霓虹传送门",
       kind: "goal",
       zIndex: 7,
-      depth: 4,
+      depth: 5,
+      assetSlotId: "neon-portal",
       worldPos: { ...s.goal },
       visible: Boolean(gb),
       props: { lanternsCollected: s.lanternsCollected },
@@ -1931,3 +2059,5 @@ export class PixelDashScene extends Phaser.Scene {
     return out;
   }
 }
+
+export { HERO_FRAME_W, HERO_FRAME_H };
