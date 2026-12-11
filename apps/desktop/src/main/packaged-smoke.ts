@@ -1531,6 +1531,10 @@ export async function runPackagedSmokeVerification(
     await runItem95Phase2Smoke(params);
     return;
   }
+  const diagnosticFocus = process.env.PRESSMAKE_SMOKE_DIAGNOSTIC;
+  if (diagnosticFocus && diagnosticFocus !== "real-click" && diagnosticFocus !== "m4-workspace") {
+    throw new Error("Unknown installed smoke diagnostic focus");
+  }
   const outPath = process.env.PRESSMAKE_SMOKE_OUT;
   const smokeTempRoot = path.join(os.tmpdir(), `pressmake-desktop-smoke-${Date.now().toString(36)}`);
   await mkdir(smokeTempRoot, { recursive: true });
@@ -1563,8 +1567,8 @@ export async function runPackagedSmokeVerification(
     traceStep(`[worker-event] ${event.type}${detail}`);
   });
 
-  try {
-    traceStep("Starting M0 desktop smoke suite");
+  const runChecks = async () => {
+    traceStep(diagnosticFocus ? `Starting isolated diagnostic ${diagnosticFocus}` : "Starting M0 desktop smoke suite");
     // 1. UtilityProcess environment isolation & native `node:sqlite` WAL health
     const envAudit = await params.worker.call<WorkerEnvAudit>("auditEnvironment");
     record(
@@ -1598,6 +1602,13 @@ export async function runPackagedSmokeVerification(
         !rendererProbe.hasProcess,
       JSON.stringify(rendererProbe),
     );
+
+    if (diagnosticFocus === "m4-workspace") {
+      const contents = params.win.webContents;
+      await contents.executeJavaScript("window.__PM_WORKBENCH_TEST__.waitForInit()");
+      await verifyM4Workbench(contents, params.worker, startCheck, record);
+      return;
+    }
 
     // Fail a real IPC create request before it can allocate a project. The renderer
     // must retain the draft and make the still-open dialog actionable after rejection.
@@ -2039,10 +2050,27 @@ export async function runPackagedSmokeVerification(
     };
 
     const realClickMatrix: Array<{ zoom: number; mobile: boolean; clearedBefore: boolean; ratioOk: boolean; hitId: string | null }> = [];
+    const observeTrustedClick = `(() => {
+      const samples = [];
+      globalThis.__PM_SMOKE_CLICK_SAMPLES__ = samples;
+      for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click"]) {
+        addEventListener(type, (event) => {
+          if (samples.length < 12) samples.push({ type, trusted: event.isTrusted,
+            x: event.clientX, y: event.clientY, target: event.target?.tagName ?? null });
+        }, { capture: true, passive: true });
+      }
+      return true;
+    })()`;
+    const readTrustedClick = "globalThis.__PM_SMOKE_CLICK_SAMPLES__ ?? null";
     try {
       for (const zoom of [1, 1.25, 1.5]) {
         params.win.webContents.setZoomFactor(zoom);
         for (const mobile of [false, true]) {
+          const diagnoseClick = diagnosticFocus === "real-click" && zoom === 1.5 && mobile;
+          const observerStatus = diagnoseClick ? await Promise.all([
+            params.win.webContents.executeJavaScript(observeTrustedClick).catch(() => false),
+            gameFrame?.executeJavaScript(observeTrustedClick).catch(() => false),
+          ]) : null;
           // Strictly clear prior selection & assert null BEFORE sending mouseDown/mouseUp so stale hits can NEVER carry over!
           const clearedBefore = (await params.win.webContents.executeJavaScript(`(() => {
             const api = window.__PM_WORKBENCH_TEST__;
@@ -2057,6 +2085,7 @@ export async function runPackagedSmokeVerification(
             const frameBox = frame.parentElement;
             const deadline = Date.now() + 4000;
             let ratioOk = false;
+            let readiness = null;
             while (Date.now() < deadline) {
               const rect = api.getStageBoxRect();
               const ratio = rect.height > 0 ? rect.width / rect.height : 0;
@@ -2065,21 +2094,36 @@ export async function runPackagedSmokeVerification(
               const viewportMatches = proj?.viewport &&
                 Math.abs(proj.viewport.cssWidth - frame.clientWidth) <= 2 &&
                 Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2;
+              const layoutReady = ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running");
+              if (${diagnoseClick}) readiness = { viewportMatches: Boolean(viewportMatches), layoutReady: Boolean(layoutReady),
+                frameWidth: frame.clientWidth, frameHeight: frame.clientHeight,
+                projectionWidth: proj?.viewport?.cssWidth ?? null, projectionHeight: proj?.viewport?.cssHeight ?? null,
+                stageWidth: rect.width, stageHeight: rect.height };
               // Read the projection after the iframe has resized and its width transition has settled.
-              if (ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
+              if (layoutReady) {
                 const boat = proj.objects.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
                 if (boat) {
                   const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
                   const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
-                  return { ok: true, ratioOk, cssX, cssY };
+                  const hitElement = ${diagnoseClick} ? document.elementFromPoint(cssX, cssY) : null;
+                  return { ok: true, ratioOk, cssX, cssY, readiness,
+                    targetIsStageFrame: ${diagnoseClick} ? hitElement === frame : null,
+                    hitTagName: hitElement?.tagName ?? null };
                 }
               }
               await new Promise((r) => setTimeout(r, 40));
             }
-            return { ok: false, ratioOk, cssX: 0, cssY: 0 };
+            return { ok: false, ratioOk, cssX: 0, cssY: 0, readiness };
           })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
 
           let hitId: string | null = null;
+          let inputSent = false;
+          if (diagnoseClick) {
+            console.log("PRESSMAKE_CLICK_COORDINATES", JSON.stringify({ zoom, mobile, clearedBefore, ...targetCoords,
+              dipX: targetCoords.ok ? Math.round(targetCoords.cssX * zoom) : null,
+              dipY: targetCoords.ok ? Math.round(targetCoords.cssY * zoom) : null,
+            }));
+          }
           if (clearedBefore && targetCoords.ok) {
             const dipX = Math.round(targetCoords.cssX * zoom);
             const dipY = Math.round(targetCoords.cssY * zoom);
@@ -2097,6 +2141,7 @@ export async function runPackagedSmokeVerification(
               button: "left",
               clickCount: 1,
             });
+            inputSent = true;
             const pickDeadline = Date.now() + 1200;
             while (Date.now() < pickDeadline && !hitId) {
               await new Promise((r) => setTimeout(r, 60));
@@ -2104,6 +2149,13 @@ export async function runPackagedSmokeVerification(
                 `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
               )) as string | null;
             }
+          }
+          if (diagnoseClick) {
+            const [workbench, game] = await Promise.all([
+              params.win.webContents.executeJavaScript(readTrustedClick).catch(() => null),
+              gameFrame?.executeJavaScript(readTrustedClick).catch(() => null),
+            ]);
+            console.log("PRESSMAKE_CLICK_EVENTS", JSON.stringify({ observerStatus, inputSent, hitId, workbench, game }));
           }
           realClickMatrix.push({ zoom, mobile, clearedBefore, ratioOk: targetCoords.ratioOk, hitId });
         }
@@ -2131,6 +2183,7 @@ export async function runPackagedSmokeVerification(
         realClickMatrix.every((c) => c.clearedBefore && c.ratioOk && c.hitId === "hero-sailboat"),
       JSON.stringify({ ...bridgeSetup, realClickMatrix }),
     );
+    if (diagnosticFocus === "real-click") return;
 
     // 5c. M1 Real IME composition guard & held-key blur focus hygiene!
     const imeAndBlurProbe = (await params.win.webContents.executeJavaScript(`(async () => {
@@ -3370,9 +3423,13 @@ export async function runPackagedSmokeVerification(
         phase2AllOk,
       JSON.stringify(item95Summary),
     );
+  };
 
+  try {
+    await runChecks();
     const summary = {
       ok: true,
+      ...(diagnosticFocus ? { diagnosticFocus } : {}),
       platform: process.platform,
       arch: process.arch,
       electronVersion: process.versions.electron,
@@ -3383,10 +3440,11 @@ export async function runPackagedSmokeVerification(
       await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
       await writeFile(outPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
     }
-    console.log("PRESSMAKE_SMOKE_PASS", JSON.stringify(summary));
+    console.log(diagnosticFocus ? "PRESSMAKE_FOCUSED_SMOKE_PASS" : "PRESSMAKE_SMOKE_PASS", JSON.stringify(summary));
   } catch (err) {
     const summary = {
       ok: false,
+      ...(diagnosticFocus ? { diagnosticFocus } : {}),
       platform: process.platform,
       arch: process.arch,
       error: redactSmokeError(err instanceof Error ? err.stack || err.message : String(err)),
@@ -3396,7 +3454,7 @@ export async function runPackagedSmokeVerification(
       await mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
       await writeFile(outPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
     }
-    console.error("PRESSMAKE_SMOKE_FAIL", JSON.stringify(summary));
+    console.error(diagnosticFocus ? "PRESSMAKE_FOCUSED_SMOKE_FAIL" : "PRESSMAKE_SMOKE_FAIL", JSON.stringify(summary));
     process.exitCode = 1;
   } finally {
     unsubSmokeEvents();

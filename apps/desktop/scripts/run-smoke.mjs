@@ -781,10 +781,14 @@ if (isNoviceJourney) {
     if (exitCode !== 0 || !report.ok) {
       throw new Error(`Desktop smoke verification FAILED (exitCode=${exitCode}): ${JSON.stringify(report, null, 2)}`);
     }
+    const diagnosticFocus = process.env.PRESSMAKE_SMOKE_DIAGNOSTIC;
+    if ((report.diagnosticFocus ?? "") !== (diagnosticFocus ?? "")) {
+      throw new Error("Installed smoke result has an unexpected diagnostic scope");
+    }
 
     const checkNames = Object.keys(report.checks || {});
     console.log(
-      `PASS (${mode}): Electron ${report.electronVersion} (${report.platform}/${report.arch}), ${checkNames.length} checks verified: ${checkNames.join(", ")}`,
+      `PASS (${diagnosticFocus ? `focused ${diagnosticFocus}` : mode}): Electron ${report.electronVersion} (${report.platform}/${report.arch}), ${checkNames.length} checks verified: ${checkNames.join(", ")}`,
     );
   } finally {
     await rm(tempRoot, { recursive: true, force: true }).catch(() => {});

@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mac_installed_smoke_only:
-        description: "Run only the macOS arm64 installed DMG smoke with navigation diagnostics"
+        description: "Run only the two isolated macOS arm64 installed DMG diagnostics"
         required: false
         default: false
         type: boolean
@@ -222,10 +222,8 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
 
       - name: Verify installed macOS .dmg app (zero Playwright and packaged smoke)
-        if: matrix.platform == 'macos'
+        if: matrix.platform == 'macos' && inputs.mac_installed_smoke_only != true
         shell: bash
-        env:
-          PRESSMAKE_SMOKE_NAV_TRACE: ${{ inputs.mac_installed_smoke_only && '1' || '0' }}
         run: |
           set -euo pipefail
           dmg=$(ls apps/desktop/release/*.dmg | head -n 1)
@@ -241,6 +239,40 @@ jobs:
             exit 1
           fi
           node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$installed/Contents/MacOS/Press Make"
+
+      - name: Install DMG for two diagnostic processes
+        if: matrix.platform == 'macos' && inputs.mac_installed_smoke_only == true
+        id: diagnostic-install
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmgs=(apps/desktop/release/*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          test -f "${dmgs[0]}"
+          mount=$(mktemp -d "$RUNNER_TEMP/pressmake-diag-mount.XXXXXX")
+          installed="$(mktemp -d "$RUNNER_TEMP/pressmake-diag-install.XXXXXX")/Press Make.app"
+          hdiutil attach "${dmgs[0]}" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount" || true' EXIT
+          ditto "$mount/Press Make.app" "$installed"
+          hdiutil detach "$mount"
+          trap - EXIT
+          test -z "$(find "$installed" -iname '*playwright*' -print -quit)"
+          printf 'executable=%s\n' "$installed/Contents/MacOS/Press Make" >> "$GITHUB_OUTPUT"
+
+      - name: Diagnostic only · 150 percent mobile real click
+        if: ${{ !cancelled() && steps.diagnostic-install.outcome == 'success' }}
+        env:
+          INSTALLED_EXE: ${{ steps.diagnostic-install.outputs.executable }}
+          PRESSMAKE_SMOKE_DIAGNOSTIC: real-click
+        run: node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$INSTALLED_EXE"
+
+      - name: Diagnostic only · M4 Workspace B navigation
+        if: ${{ !cancelled() && steps.diagnostic-install.outcome == 'success' }}
+        env:
+          INSTALLED_EXE: ${{ steps.diagnostic-install.outputs.executable }}
+          PRESSMAKE_SMOKE_DIAGNOSTIC: m4-workspace
+          PRESSMAKE_SMOKE_NAV_TRACE: "1"
+        run: node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$INSTALLED_EXE"
 
       - name: Verify Windows NSIS silent install, packaged smoke, overwrite upgrade & silent uninstall
         if: matrix.platform == 'windows'
