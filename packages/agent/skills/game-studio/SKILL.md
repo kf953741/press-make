@@ -12,17 +12,17 @@ Read stage context and `design-constraints.json`. Keep `creatorRequest`, locked 
 - `directorSpec.progressionArc`: `beats` (onboarding → escalation → twist → climax → resolution), `difficultyCurve`, `contentInventory` (real counts), `winLoseLoop`. Ship a complete small arc, not an endless loop.
 
 ## 2. Architecture-first composition
-Compose capability packs with small deterministic modules. Build a coherent offline baseline using the active `ArtRecipe` palette, procedural materials and event-driven feedback.
+Compose capability packs with small deterministic modules using the active `ArtRecipe`, procedural materials, and event-driven feedback. Any `while (accumulator >= FIXED_DT)` loop must interpolate via `@pressmake/game-sdk` `createFixedStepPresentation` (`lerpPresentationAngle` for headings, `capture()` per step, `reset()` on spawn/restart, one `sample()` per frame for actor, rivals, camera, and VFX) and use continuous `renderTime += frameDt` for shake/ambient FX (never stepped `simTime` or variable-`dt` lerp chasing uninterpolated poses).
 
 ## 3. Visual reference → craft v1 → reversible `assetSlotId` stage slots
 List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPath` under `assets/`, `fallback`):
-1. **Authored playable v1 first**: Pair visual references with an `ArtRecipe`, procedural craft materials/sky/audio, and locked colliders so v1 feels finished immediately (no flat grayboxes).
-2. **Async Hero production**: Search `pressmake_asset` (`action: "library_search"`) before generating; queue slow media (`pressmake_asset` (`action: "generate_3d_model"`), `pressmake_audio` (`action: "music"`), or `waitSeconds: 0` batches), keep coding rules immediately, then collect via `pressmake_asset` with `action: "resume_media"` (`waitSeconds: 0`) before loading and playtesting.
-3. **Reversible stage slots**: Record valid `provenance.source` (`"generated" | "procedural" | "user-upload" | "library-cc0"`), `provenance.license`, and SHA-256 in `slots[].adoptedHash` in `src/assets.manifest.json`, binding every Hero/prop to a stable `assetSlotId` so swapping or undoing art preserves colliders, sockets, and feel. Close every item accurately at handoff.
+1. **Authored playable v1 first**: Pair references with an `ArtRecipe`, procedural materials/sky/audio, and locked colliders so v1 feels finished immediately (no flat grayboxes).
+2. **Async Hero production**: Check `pressmake_asset` (`action: "library_search"`) first; queue slow media (`generate_3d_model`, `music`, or `waitSeconds: 0` batches), keep coding immediately, then collect via `resume_media` (`waitSeconds: 0`) before loading and playtesting.
+3. **Reversible stage slots**: Record `provenance.source`, `provenance.license`, and SHA-256 in `slots[].adoptedHash` in `src/assets.manifest.json`, binding each Hero/prop to a stable `assetSlotId` so art swaps preserve colliders and feel. Close every item accurately at handoff.
 
 ## 4. Three-shot framing & 0-token real-time refinement
-- Stage `opening` → `core_action` → `climax_result` shots with 16:9 desktop and 9:16 portrait HUD safe frames so focal subjects and distinct silhouettes stay unclipped. Lightweight title over live scene; gameplay strictly player-controlled.
-- Agree on coordinates, state transitions, and single-source events up front. Declare `editableProps`, `tuningKeys`, `declaredParameters` (`applyPolicy: "live" | "next_restart"`), `assetSlotId`, and, for a `RuntimeSession`, fixed `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) so creators tune visuals, camera, layout, and feel live at 0 tokens while code edits stay inside small versioned modules with state migrations. Match the stage entity’s `assetSlotId` to the manifest’s `slots[].slotId`.
+- Stage `opening` → `core_action` → `climax_result` shots with 16:9 desktop and 9:16 portrait HUD safe frames so subjects stay unclipped. Lightweight title over live scene; gameplay player-controlled.
+- Declare `editableProps`, `tuningKeys`, `declaredParameters` (`applyPolicy: "live" | "next_restart"`), `assetSlotId`, and `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) so creators tune live at 0 tokens while edits stay in small versioned modules. Match stage `assetSlotId` to `slots[].slotId`.
 - Wire every `src/config.json` slider live (`feel`, `difficulty`, `presentation`, `accessibility`); only creator-approved protections go in `lockedRules`.
 
 ## 5. Probes, QA & regression lock

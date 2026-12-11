@@ -19,6 +19,10 @@ import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/prot
 import { Three3DEngineAdapter } from "./index.js";
 import { VoxelArenaSim, type SimInput, type VoxelTuningValues } from "../templates/voxel-arena/src/game/sim.js";
 import { VoxelArenaThreeScene } from "../templates/voxel-arena/src/game/threeScene.js";
+import { createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue } from "@pressmake/game-sdk";
+import * as THREE from "three";
+import { getCircuitTrack } from "../templates/unbound-nightline/src/track.js";
+import { StreetRaceSimulation } from "../templates/unbound-nightline/src/race.js";
 
 describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
   let root: string;
@@ -851,5 +855,156 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(manifestIssues.length).toBeGreaterThan(0);
     expect(manifestIssues.some((i) => i.message.includes('"schemaVersion":1') || i.message.includes("adoptedHash"))).toBe(true);
     expect(manifestIssues.every((i) => !i.message.includes(secretMarker))).toBe(true);
+  });
+
+  it("unbound-nightline eliminates 120Hz (8.33ms) fixed-step car/camera sawtooth jitter via createFixedStepPresentation", () => {
+    const FIXED_DT = 1 / 60;
+    const FRAME_DT_120HZ = 1 / 120;
+    const track = getCircuitTrack();
+    const tuning = {
+      laps: 2,
+      aiDifficulty: 1,
+      driftAssist: true,
+      nitroPower: 1.1,
+      roadWetness: 0.85,
+      reducedMotion: false,
+    };
+
+    const run120HzPass = (interpolate: boolean) => {
+      const sim = new StreetRaceSimulation(track, tuning, 42);
+      sim.reset(42, "cruise");
+      const readPose = () => {
+        const p = sim.player;
+        return {
+          x: p.pos.x,
+          y: p.pos.y,
+          z: p.pos.z,
+          heading: p.heading,
+          visualYaw: p.visualYaw,
+          steer: p.steer,
+          nitroAmount: p.nitroAmount,
+          s: p.s,
+        };
+      };
+      const presentation = createFixedStepPresentation(
+        readPose(),
+        (src) => ({ ...src }),
+        (a, b, alpha) => ({
+          x: lerpPresentationValue(a.x, b.x, alpha),
+          y: lerpPresentationValue(a.y, b.y, alpha),
+          z: lerpPresentationValue(a.z, b.z, alpha),
+          heading: lerpPresentationAngle(a.heading, b.heading, alpha),
+          visualYaw: lerpPresentationAngle(a.visualYaw, b.visualYaw, alpha),
+          steer: lerpPresentationValue(a.steer, b.steer, alpha),
+          nitroAmount: lerpPresentationValue(a.nitroAmount, b.nitroAmount, alpha),
+          s: track.wrapS(a.s + track.signedDeltaS(a.s, b.s) * alpha),
+        }),
+      );
+
+      const camPos = new THREE.Vector3();
+      const desiredCamPos = new THREE.Vector3();
+      const tmpFwd = new THREE.Vector3();
+      const tmpRight = new THREE.Vector3();
+      const initialPose = presentation.sample(FIXED_DT, FIXED_DT);
+      tmpFwd.set(-Math.sin(initialPose.heading), 0, -Math.cos(initialPose.heading)).normalize();
+      tmpRight.set(Math.cos(initialPose.heading), 0, -Math.sin(initialPose.heading)).normalize();
+      camPos
+        .set(initialPose.x, initialPose.y, initialPose.z)
+        .addScaledVector(tmpFwd, -6.15)
+        .addScaledVector(tmpRight, 0.45);
+      camPos.y = 1.72;
+
+      // Warm up for 3s (180 ticks = 360 frames @ 120Hz) so speed & follow-camera reach steady state
+      let accumulator = 0;
+      for (let frame = 0; frame < 360; frame++) {
+        accumulator += FRAME_DT_120HZ;
+        while (accumulator >= FIXED_DT) {
+          sim.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+          presentation.capture(readPose());
+          accumulator -= FIXED_DT;
+        }
+        const warmPose = interpolate ? presentation.sample(accumulator, FIXED_DT) : readPose();
+        tmpFwd.set(-Math.sin(warmPose.heading), 0, -Math.cos(warmPose.heading)).normalize();
+        tmpRight.set(Math.cos(warmPose.heading), 0, -Math.sin(warmPose.heading)).normalize();
+        desiredCamPos
+          .set(warmPose.x, warmPose.y, warmPose.z)
+          .addScaledVector(tmpFwd, -6.15)
+          .addScaledVector(tmpRight, 0.45 + warmPose.steer * 0.45);
+        desiredCamPos.y = 1.72;
+        camPos.lerp(desiredCamPos, 1 - Math.exp(-FRAME_DT_120HZ * 9.5));
+      }
+
+      const carPositions: THREE.Vector3[] = [];
+      const camGaps: number[] = [];
+
+      for (let frame = 0; frame < 120; frame++) {
+        accumulator += FRAME_DT_120HZ;
+        // Gently steer into a clean turn without hitting the barrier (straight + cornering)
+        const steerLeft = frame >= 60 && frame < 78;
+        while (accumulator >= FIXED_DT) {
+          sim.step(FIXED_DT, {
+            throttle: true,
+            brake: false,
+            left: steerLeft,
+            right: false,
+            drift: false,
+            nitro: false,
+          });
+          presentation.capture(readPose());
+          accumulator -= FIXED_DT;
+        }
+        const pose = interpolate
+          ? presentation.sample(accumulator, FIXED_DT)
+          : readPose();
+        tmpFwd.set(-Math.sin(pose.heading), 0, -Math.cos(pose.heading)).normalize();
+        tmpRight.set(Math.cos(pose.heading), 0, -Math.sin(pose.heading)).normalize();
+        desiredCamPos
+          .set(pose.x, pose.y, pose.z)
+          .addScaledVector(tmpFwd, -6.15)
+          .addScaledVector(tmpRight, 0.45 + pose.steer * 0.45);
+        desiredCamPos.y = 1.72;
+
+        const k = 1 - Math.exp(-FRAME_DT_120HZ * 9.5);
+        camPos.lerp(desiredCamPos, k);
+
+        const carVec = new THREE.Vector3(pose.x, pose.y, pose.z);
+        carPositions.push(carVec);
+        camGaps.push(carVec.distanceTo(camPos));
+      }
+
+      const deltaCarDist: number[] = [];
+      const deltaCamGap: number[] = [];
+      for (let i = 1; i < carPositions.length; i++) {
+        deltaCarDist.push(carPositions[i]!.distanceTo(carPositions[i - 1]!));
+        deltaCamGap.push(Math.abs(camGaps[i]! - camGaps[i - 1]!));
+      }
+      const carDeltaSawtooth = deltaCarDist.slice(1).map((d, i) => Math.abs(d - deltaCarDist[i]!));
+      const zeroAdvanceFrames = deltaCarDist.filter((d) => d < 1e-4).length;
+      return {
+        zeroAdvanceFrames,
+        minCarDelta: Math.min(...deltaCarDist),
+        maxCarDelta: Math.max(...deltaCarDist),
+        maxCarDeltaSawtooth: Math.max(...carDeltaSawtooth),
+        maxDeltaCamGap: Math.max(...deltaCamGap),
+        meanDeltaCamGap: deltaCamGap.reduce((s, v) => s + v, 0) / deltaCamGap.length,
+        sampleCarDeltas: deltaCarDist.slice(0, 8).map((v) => Number(v.toFixed(4))),
+        sampleCamGapDeltas: deltaCamGap.slice(0, 8).map((v) => Number(v.toFixed(4))),
+      };
+    };
+
+    const before = run120HzPass(false);
+    const after = run120HzPass(true);
+
+    // Before fix: every even frame has 0m advance and odd frames jump >1.1m, shaking camera gap by ~0.5-1.1m
+    expect(before.zeroAdvanceFrames).toBeGreaterThanOrEqual(55);
+    expect(before.maxCarDelta).toBeGreaterThan(1.1);
+    expect(before.maxCarDeltaSawtooth).toBeGreaterThan(1.1);
+    expect(before.maxDeltaCamGap).toBeGreaterThan(0.45);
+
+    // After fix: every single 8.33ms frame advances smoothly (~0.59m/frame) with zero sawtooth & <1cm cam-gap delta
+    expect(after.zeroAdvanceFrames).toBe(0);
+    expect(after.minCarDelta).toBeGreaterThan(0.5);
+    expect(after.maxCarDeltaSawtooth).toBeLessThan(0.01);
+    expect(after.maxDeltaCamGap).toBeLessThan(0.01);
   });
 });

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as ts from "typescript";
 import {
+  auditProjectFixedStepInterpolation,
   isOfflineArtSourcePath,
   type RunLimits,
   type ValidationIssue,
@@ -1143,8 +1144,16 @@ async function runTypecheck(options: CandidateTypecheckOptions): Promise<Candida
   const diagnostics = tsMod.getPreEmitDiagnostics(program, undefined, cancellationToken);
   cancellationToken.throwIfCancellationRequested();
   const forbiddenIssues = scanCandidateForForbiddenDirectives(tsMod, candidateRootTs, program.getSourceFiles());
+  const rootPrefixLen = candidateRootTs.endsWith("/") ? candidateRootTs.length : candidateRootTs.length + 1;
+  const relSourceFiles = new Map<string, string>();
+  for (const [absTsPath, sourceText] of candidateFiles) {
+    if (isInsideTsDir(absTsPath, candidateRootTs)) {
+      relSourceFiles.set(absTsPath.slice(rootPrefixLen), sourceText);
+    }
+  }
+  const fixedStepIssues = auditProjectFixedStepInterpolation(relSourceFiles);
 
-  const issues: ValidationIssue[] = [...forbiddenIssues];
+  const issues: ValidationIssue[] = [...forbiddenIssues, ...fixedStepIssues];
   for (const diag of diagnostics) {
     if (diag.category !== tsMod.DiagnosticCategory.Error) continue;
     const flatText = tsMod.flattenDiagnosticMessageText(diag.messageText, " ").trim();
@@ -1187,7 +1196,7 @@ async function runTypecheck(options: CandidateTypecheckOptions): Promise<Candida
       ]
     : issues;
 
-  const ok = capped.length === 0;
+  const ok = !capped.some((i) => i.severity === "error");
   if (resultCache.size >= MAX_RESULT_CACHE) {
     const oldest = resultCache.keys().next().value;
     if (oldest !== undefined) resultCache.delete(oldest);

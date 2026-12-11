@@ -1,5 +1,11 @@
 import * as THREE from "three";
-import { samplePlaytestSimulationTick } from "@pressmake/game-sdk";
+import {
+  createFixedStepPresentation,
+  lerpPresentationAngle,
+  lerpPresentationValue,
+  samplePlaytestSimulationTick,
+  type FixedStepPresentation,
+} from "@pressmake/game-sdk";
 import {
   createCombatJuicePack,
   type CombatJuicePack,
@@ -121,10 +127,21 @@ export class VoxelArenaThreeScene {
   private readonly motionPreference = typeof window.matchMedia === "function"
     ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
   private presentationTick = 0;
+  private renderTime = 0;
   private accumSec = 0;
   private lastTs: number | null = null;
   private rafId = 0;
   private readonly onResize = () => this.handleResize();
+  private readonly presentation: FixedStepPresentation<{
+    player: { x: number; z: number; facing: number };
+    enemies: ReadonlyArray<{ id: string; x: number; z: number }>;
+    bolts: ReadonlyArray<{ id: string; x: number; z: number }>;
+  }>;
+  private activeRenderPose: {
+    player: { x: number; z: number; facing: number };
+    enemies: ReadonlyArray<{ id: string; x: number; z: number }>;
+    bolts: ReadonlyArray<{ id: string; x: number; z: number }>;
+  };
 
   constructor(
     container: HTMLElement,
@@ -137,6 +154,47 @@ export class VoxelArenaThreeScene {
     this.sim = sim;
     this.readInput = readInput;
     this.onEvents = onEvents;
+    const initialPose = this.readCurrentPose();
+    this.activeRenderPose = initialPose;
+    this.presentation = createFixedStepPresentation(
+      initialPose,
+      (src) => ({
+        player: { ...src.player },
+        enemies: src.enemies.map((e) => ({ ...e })),
+        bolts: src.bolts.map((b) => ({ ...b })),
+      }),
+      (prev, next, alpha) => {
+        const prevEnemies = new Map(prev.enemies.map((e) => [e.id, e]));
+        const prevBolts = new Map(prev.bolts.map((b) => [b.id, b]));
+        return {
+          player: {
+            x: lerpPresentationValue(prev.player.x, next.player.x, alpha),
+            z: lerpPresentationValue(prev.player.z, next.player.z, alpha),
+            facing: lerpPresentationAngle(prev.player.facing, next.player.facing, alpha),
+          },
+          enemies: next.enemies.map((e) => {
+            const p = prevEnemies.get(e.id);
+            return p
+              ? {
+                  id: e.id,
+                  x: lerpPresentationValue(p.x, e.x, alpha),
+                  z: lerpPresentationValue(p.z, e.z, alpha),
+                }
+              : { ...e };
+          }),
+          bolts: next.bolts.map((b) => {
+            const p = prevBolts.get(b.id);
+            return p
+              ? {
+                  id: b.id,
+                  x: lerpPresentationValue(p.x, b.x, alpha),
+                  z: lerpPresentationValue(p.z, b.z, alpha),
+                }
+              : { ...b };
+          }),
+        };
+      },
+    );
 
     this.initRenderer();
     this.buildScene(heroAssetUrl);
@@ -147,6 +205,15 @@ export class VoxelArenaThreeScene {
     this.rafId = window.requestAnimationFrame((t) => this.loop(t));
   }
 
+  private readCurrentPose() {
+    const s = this.sim.state;
+    return {
+      player: { x: s.player.x, z: s.player.z, facing: s.player.facing },
+      enemies: s.enemies.map((e) => ({ id: e.id, x: e.x, z: e.z })),
+      bolts: s.bolts.map((b) => ({ id: b.id, x: b.x, z: b.z })),
+    };
+  }
+
   resetTiming(seed = this.sim.state.seed): void {
     this.accumSec = 0;
     this.lastTs = null;
@@ -154,6 +221,8 @@ export class VoxelArenaThreeScene {
     this.nextDroneTrack.clear();
     this.firstKillTriggered = false;
     this.presentationTick = 0;
+    this.renderTime = 0;
+    this.presentation.reset(this.readCurrentPose());
     this.combatJuice?.reset(seed);
   }
 
@@ -397,6 +466,7 @@ export class VoxelArenaThreeScene {
       ? 1 / 60
       : Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
     this.lastTs = now;
+    this.renderTime += dt;
     this.combatJuice?.setReducedMotion(this.reducedMotion);
     if (this.sim.state.phase === "playing") {
       this.accumSec += dt;
@@ -406,6 +476,7 @@ export class VoxelArenaThreeScene {
       }
     } else {
       this.accumSec = 0;
+      this.presentation.reset(this.readCurrentPose());
       this.combatJuice?.step(dt);
     }
     this.renderFrame();
@@ -420,6 +491,7 @@ export class VoxelArenaThreeScene {
     const events = this.sim.step(input);
     this.handleCombatFeedback(events);
     this.updateDroneFeedback();
+    this.presentation.capture(this.readCurrentPose());
     if (events.length > 0) this.onEvents(events);
     samplePlaytestSimulationTick();
   }
@@ -507,17 +579,22 @@ export class VoxelArenaThreeScene {
 
   private syncTransforms(): void {
     const s = this.sim.state;
-    this.mechGroup.position.set(s.player.x, 0, s.player.z);
-    this.mechGroup.rotation.y = s.player.facing;
-    this.coreGroup.rotation.y = this.reducedMotion ? 0 : this.presentationTick * 0.02;
+    const remainder = s.phase === "playing" ? this.accumSec : 1 / 60;
+    const pose = this.presentation.sample(remainder, 1 / 60);
+    this.activeRenderPose = pose;
+    const playerPose = pose.player;
+
+    this.mechGroup.position.set(playerPose.x, 0, playerPose.z);
+    this.mechGroup.rotation.y = playerPose.facing;
+    this.coreGroup.rotation.y = this.reducedMotion ? 0 : this.renderTime * 1.2;
 
     const follow = this.reducedMotion || this.camera.aspect < 1 ? 0 : 0.25;
     const shake = this.combatJuice?.cameraShake.getState();
     const shakeX = shake ? shake.offsetX : 0;
     const shakeY = shake ? shake.offsetY : 0;
     const shakeZ = shake ? shake.offsetZ : 0;
-    this.camera.position.set(s.player.x * follow + shakeX, 21.5 + shakeY, 22.5 + s.player.z * follow + shakeZ);
-    this.camera.lookAt(s.player.x * follow * 0.6, 0, s.player.z * follow * 0.6);
+    this.camera.position.set(playerPose.x * follow + shakeX, 21.5 + shakeY, 22.5 + playerPose.z * follow + shakeZ);
+    this.camera.lookAt(playerPose.x * follow * 0.6, 0, playerPose.z * follow * 0.6);
     this.camera.updateMatrixWorld(true);
     this.fitArenaInCamera();
 
@@ -525,20 +602,20 @@ export class VoxelArenaThreeScene {
       const progress = 1 - s.pulseFxTicks / 18;
       const scale = 1 + progress * this.sim.tuning.pulseRadius;
       this.pulseRing.visible = true;
-      this.pulseRing.position.set(s.player.x, 0.14, s.player.z);
+      this.pulseRing.position.set(playerPose.x, 0.14, playerPose.z);
       this.pulseRing.scale.set(scale, scale, 1);
     } else {
       this.pulseRing.visible = false;
     }
 
-    // Sync drone meshes from the current fixed-step state.
+    // Sync drone meshes from the interpolated presentation pose.
     const activeDroneIds = new Set<string>();
-    for (const e of s.enemies) {
+    for (const e of pose.enemies) {
       activeDroneIds.add(e.id);
       const mesh = this.getDroneMesh(e.id);
       const knock = this.combatJuice?.actors.getKnockbackOffset(mesh);
       mesh.position.set(e.x + (knock ? knock.x : 0), 1.05 + (knock ? knock.y * 0.35 : 0), e.z + (knock ? knock.z : 0));
-      mesh.rotation.y = this.reducedMotion ? 0 : this.presentationTick * 0.05;
+      mesh.rotation.y = this.reducedMotion ? 0 : this.renderTime * 3.0;
     }
     for (const [id, mesh] of this.droneMeshes) {
       if (!activeDroneIds.has(id)) {
@@ -555,8 +632,8 @@ export class VoxelArenaThreeScene {
       for (const p of this.sim.pylons) {
         this.contactShadows.pushShadow(p.x, p.z, 1.68, 1.68);
       }
-      this.contactShadows.pushShadow(s.player.x, s.player.z, 1.48, 1.48);
-      for (const e of s.enemies) {
+      this.contactShadows.pushShadow(playerPose.x, playerPose.z, 1.48, 1.48);
+      for (const e of pose.enemies) {
         this.contactShadows.pushShadow(e.x, e.z, 1.12, 1.12);
       }
       this.contactShadows.commit();
@@ -564,7 +641,7 @@ export class VoxelArenaThreeScene {
 
     // Sync laser bolts
     const activeBoltIds = new Set<string>();
-    for (const b of s.bolts) {
+    for (const b of pose.bolts) {
       activeBoltIds.add(b.id);
       let mesh = this.boltMeshes.get(b.id);
       if (!mesh) {
@@ -710,7 +787,7 @@ export class VoxelArenaThreeScene {
     ctx.fill();
     ctx.stroke();
 
-    for (const b of s.bolts) {
+    for (const b of this.activeRenderPose.bolts) {
       const p = this.projectPoint(new THREE.Vector3(b.x, 1.0, b.z));
       if (!p.visible) continue;
       ctx.fillStyle = "#7dd3fc";
@@ -720,8 +797,9 @@ export class VoxelArenaThreeScene {
     }
 
     if (s.pulseFxTicks > 0) {
-      const pulse = this.projectPoint(new THREE.Vector3(s.player.x, 0.14, s.player.z));
-      const edge = this.projectPoint(new THREE.Vector3(s.player.x + this.pulseRing.scale.x, 0.14, s.player.z));
+      const playerPose = this.activeRenderPose.player;
+      const pulse = this.projectPoint(new THREE.Vector3(playerPose.x, 0.14, playerPose.z));
+      const edge = this.projectPoint(new THREE.Vector3(playerPose.x + this.pulseRing.scale.x, 0.14, playerPose.z));
       if (pulse.visible && edge.visible) {
         ctx.strokeStyle = "#38bdf8";
         ctx.lineWidth = 3;

@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import { createStageDirectEditBridge } from '@pressmake/game-sdk';
+import {
+  createFixedStepPresentation,
+  createStageDirectEditBridge,
+  lerpPresentationAngle,
+  lerpPresentationValue,
+} from '@pressmake/game-sdk';
 import { createConfiguredGltfLoader } from '@pressmake/three-runtime/actor-loader';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import type { CameraViewMode, CarState, PlayMode, ShotMode, TuningValues } from './types';
@@ -249,9 +254,156 @@ async function boot() {
   let cameraView: CameraViewMode = 'chase';
   let activeShot: ShotMode = initialShotParam ?? 'chase';
   let simTime = 0;
+  let renderTime = 0;
   let tick = 0;
+  let accumulator = 0;
   let fpsSmooth = 60;
   let lastPerfUpdate = 0;
+
+  interface RacerRenderPose {
+    x: number;
+    y: number;
+    z: number;
+    heading: number;
+    visualYaw: number;
+    wheelSpin: number;
+    steer: number;
+    bodyPitch: number;
+    bodyRoll: number;
+    speed: number;
+    driftAmount: number;
+    driftDir: number;
+    nitroAmount: number;
+    nitroActive: boolean;
+    braking: boolean;
+    s: number;
+  }
+
+  const readRacerPose = (r: {
+    pos: THREE.Vector3;
+    heading: number;
+    visualYaw: number;
+    wheelSpin: number;
+    steer: number;
+    bodyPitch: number;
+    bodyRoll: number;
+    speed: number;
+    driftAmount: number;
+    driftDir: number;
+    nitroAmount: number;
+    nitroActive: boolean;
+    braking: boolean;
+    s: number;
+  }): RacerRenderPose => ({
+    x: r.pos.x,
+    y: r.pos.y,
+    z: r.pos.z,
+    heading: r.heading,
+    visualYaw: r.visualYaw,
+    wheelSpin: r.wheelSpin,
+    steer: r.steer,
+    bodyPitch: r.bodyPitch,
+    bodyRoll: r.bodyRoll,
+    speed: r.speed,
+    driftAmount: r.driftAmount,
+    driftDir: r.driftDir,
+    nitroAmount: r.nitroAmount,
+    nitroActive: r.nitroActive,
+    braking: r.braking,
+    s: r.s,
+  });
+
+  const snapshotRacerPose = (src: RacerRenderPose): RacerRenderPose => ({ ...src });
+
+  const blendRacerPose = (
+    prev: Readonly<RacerRenderPose>,
+    next: Readonly<RacerRenderPose>,
+    alpha: number,
+  ): RacerRenderPose => ({
+    x: lerpPresentationValue(prev.x, next.x, alpha),
+    y: lerpPresentationValue(prev.y, next.y, alpha),
+    z: lerpPresentationValue(prev.z, next.z, alpha),
+    heading: lerpPresentationAngle(prev.heading, next.heading, alpha),
+    visualYaw: lerpPresentationAngle(prev.visualYaw, next.visualYaw, alpha),
+    wheelSpin: lerpPresentationValue(prev.wheelSpin, next.wheelSpin, alpha),
+    steer: lerpPresentationValue(prev.steer, next.steer, alpha),
+    bodyPitch: lerpPresentationValue(prev.bodyPitch, next.bodyPitch, alpha),
+    bodyRoll: lerpPresentationValue(prev.bodyRoll, next.bodyRoll, alpha),
+    speed: lerpPresentationValue(prev.speed, next.speed, alpha),
+    driftAmount: lerpPresentationValue(prev.driftAmount, next.driftAmount, alpha),
+    driftDir: alpha >= 0.5 ? next.driftDir : prev.driftDir,
+    nitroAmount: lerpPresentationValue(prev.nitroAmount, next.nitroAmount, alpha),
+    nitroActive: alpha >= 0.5 ? next.nitroActive : prev.nitroActive,
+    braking: alpha >= 0.5 ? next.braking : prev.braking,
+    s: track.wrapS(prev.s + track.signedDeltaS(prev.s, next.s) * alpha),
+  });
+
+  const createRenderCarState = (src: CarState): CarState => ({
+    pos: src.pos.clone(),
+    heading: src.heading,
+    visualYaw: src.visualYaw,
+    speed: src.speed,
+    steer: src.steer,
+    driftAmount: src.driftAmount,
+    driftDir: src.driftDir,
+    nitroAmount: src.nitroAmount,
+    nitroActive: src.nitroActive,
+    braking: src.braking,
+    wheelSpin: src.wheelSpin,
+    bodyPitch: src.bodyPitch,
+    bodyRoll: src.bodyRoll,
+    forward: src.forward.clone(),
+    right: src.right.clone(),
+    rearLeftWorld: src.rearLeftWorld.clone(),
+    rearRightWorld: src.rearRightWorld.clone(),
+    exhaustCenterWorld: src.exhaustCenterWorld.clone(),
+    exhaustLeftWorld: src.exhaustLeftWorld.clone(),
+    exhaustRightWorld: src.exhaustRightWorld.clone(),
+    tailLeftWorld: src.tailLeftWorld.clone(),
+    tailRightWorld: src.tailRightWorld.clone(),
+  });
+
+  const applyPoseToRenderCar = (pose: Readonly<RacerRenderPose>, target: CarState) => {
+    target.pos.set(pose.x, pose.y, pose.z);
+    target.heading = pose.heading;
+    target.visualYaw = pose.visualYaw;
+    target.wheelSpin = pose.wheelSpin;
+    target.steer = pose.steer;
+    target.bodyPitch = pose.bodyPitch;
+    target.bodyRoll = pose.bodyRoll;
+    target.speed = pose.speed;
+    target.driftAmount = pose.driftAmount;
+    target.driftDir = pose.driftDir;
+    target.nitroAmount = pose.nitroAmount;
+    target.nitroActive = pose.nitroActive;
+    target.braking = pose.braking;
+  };
+
+  const renderPlayerCar = createRenderCarState(raceSim.player);
+  const renderRivalCars = raceSim.rivals.map((r) => createRenderCarState(r));
+
+  const playerPresentation = createFixedStepPresentation(
+    readRacerPose(raceSim.player),
+    snapshotRacerPose,
+    blendRacerPose,
+  );
+  const rivalPresentations = raceSim.rivals.map((r) =>
+    createFixedStepPresentation(readRacerPose(r), snapshotRacerPose, blendRacerPose),
+  );
+
+  const captureAllPresentations = () => {
+    playerPresentation.capture(readRacerPose(raceSim.player));
+    for (let i = 0; i < rivalPresentations.length; i++) {
+      rivalPresentations[i].capture(readRacerPose(raceSim.rivals[i]));
+    }
+  };
+
+  const resetAllPresentations = () => {
+    playerPresentation.reset(readRacerPose(raceSim.player));
+    for (let i = 0; i < rivalPresentations.length; i++) {
+      rivalPresentations[i].reset(readRacerPose(raceSim.rivals[i]));
+    }
+  };
 
   const keys = new Set<string>();
   const touchHeld = new Set<string>();
@@ -343,12 +495,22 @@ async function boot() {
       setShotMode('showroom', false);
     } else {
       raceSim.reset(seed, nextMode);
+      accumulator = 0;
+      resetAllPresentations();
       syncAllCarRigs();
-      vfx.clearTrails(raceSim.player);
+      vfx.clearTrails(renderPlayerCar);
       snapCamera();
       roadRig.setStartLights(nextMode === 'racing' ? 'red' : 'green');
     }
     syncModeUi();
+  };
+
+  const recoverToTrack = () => {
+    raceSim.recoverPlayerToTrack();
+    resetAllPresentations();
+    syncAllCarRigs();
+    vfx.clearTrails(renderPlayerCar);
+    snapCamera();
   };
 
   const cyclePlayMode = () => {
@@ -380,7 +542,7 @@ async function boot() {
     if (k === 'r') restart(seed);
     if (k === 'backspace' || k === 'f') {
       if (raceSim.playMode !== 'showroom') {
-        raceSim.recoverPlayerToTrack();
+        recoverToTrack();
       }
     }
     if (raceSim.playMode === 'showroom') {
@@ -398,7 +560,9 @@ async function boot() {
   btnModeEl.addEventListener('click', cyclePlayMode);
   btnMuteEl.addEventListener('click', toggleMute);
   btnRestartEl.addEventListener('click', () => restart(seed));
-  btnRecoverEl.addEventListener('click', () => raceSim.recoverPlayerToTrack());
+  btnRecoverEl.addEventListener('click', () => {
+    if (raceSim.playMode !== 'showroom') recoverToTrack();
+  });
   btnRaceAgainEl.addEventListener('click', () => restart(seed));
   btnFinishCruiseEl.addEventListener('click', () => setPlayMode('cruise'));
 
@@ -428,9 +592,9 @@ async function boot() {
   };
 
   const syncAllCarRigs = () => {
-    syncCarTransformAndAnchors(raceSim.player, fleet.player);
+    syncCarTransformAndAnchors(renderPlayerCar, fleet.player);
     for (let i = 0; i < fleet.rivals.length; i++) {
-      syncCarTransformAndAnchors(raceSim.rivals[i], fleet.rivals[i]);
+      syncCarTransformAndAnchors(renderRivalCars[i], fleet.rivals[i]);
     }
   };
 
@@ -441,8 +605,12 @@ async function boot() {
   const tmpFwd = new THREE.Vector3();
   const tmpRight = new THREE.Vector3();
 
-  const computeRaceCamera = (snap: boolean, dt: number) => {
-    const p = raceSim.player;
+  const computeRaceCamera = (
+    snap: boolean,
+    dt: number,
+    p: CarState = renderPlayerCar,
+    trackS: number = raceSim.player.s,
+  ) => {
     const heading = p.heading;
     tmpFwd.set(-Math.sin(heading), 0, -Math.cos(heading)).normalize();
     tmpRight.set(Math.cos(heading), 0, -Math.sin(heading)).normalize();
@@ -462,7 +630,7 @@ async function boot() {
         desiredCamLook.copy(p.pos).addScaledVector(tmpFwd, 11.0).add(new THREE.Vector3(0, 1.16, 0));
       } else if (activeShot === 'showroom') {
         targetFov = 42;
-        const angle = 0.64 + Math.sin(simTime * 0.25) * 0.08;
+        const angle = 0.64 + Math.sin(renderTime * 0.25) * 0.08;
         const dist = 5.15;
         desiredCamPos.copy(p.pos).addScaledVector(p.forward, Math.cos(angle) * dist).addScaledVector(p.right, -Math.sin(angle) * dist);
         desiredCamPos.y = 0.94;
@@ -476,7 +644,7 @@ async function boot() {
     } else if (raceSim.phase === 'finished') {
       // Victory slow-orbit camera around the car
       targetFov = 50;
-      const orbitAngle = simTime * 0.45;
+      const orbitAngle = renderTime * 0.45;
       desiredCamPos
         .copy(p.pos)
         .addScaledVector(tmpFwd, Math.cos(orbitAngle) * 5.8)
@@ -497,7 +665,7 @@ async function boot() {
       desiredCamLook.copy(p.pos).addScaledVector(tmpFwd, 10.5).add(new THREE.Vector3(0, 0.94, 0));
     } else {
       // Default low aggressive Unbound chase camera + subtle corner tangent preview
-      const aheadSmp = track.sampleAtS(p.s + 18);
+      const aheadSmp = track.sampleAtS(trackS + 18);
       const isNarrow = window.innerWidth < 600;
       const pullback = isNarrow ? 1.15 : 0;
       targetFov = 58 + Math.min(p.speed / 85, 1) * 7 + p.nitroAmount * 12;
@@ -530,8 +698,8 @@ async function boot() {
         : p.nitroAmount * 0.028 + p.driftAmount * 0.012;
 
     camera.position.set(
-      camPos.x + Math.sin(simTime * 47.0) * shake,
-      camPos.y + Math.cos(simTime * 53.0) * shake * 0.7,
+      camPos.x + Math.sin(renderTime * 47.0) * shake,
+      camPos.y + Math.cos(renderTime * 53.0) * shake * 0.7,
       camPos.z,
     );
     camera.lookAt(camLook);
@@ -539,7 +707,13 @@ async function boot() {
   };
 
   const snapCamera = () => {
-    computeRaceCamera(true, FIXED_DT);
+    const playerPose = playerPresentation.sample(FIXED_DT, FIXED_DT);
+    applyPoseToRenderCar(playerPose, renderPlayerCar);
+    for (let i = 0; i < rivalPresentations.length; i++) {
+      applyPoseToRenderCar(rivalPresentations[i].sample(FIXED_DT, FIXED_DT), renderRivalCars[i]);
+    }
+    syncAllCarRigs();
+    computeRaceCamera(true, FIXED_DT, renderPlayerCar, playerPose.s);
   };
 
   const setShotMode = (shot: ShotMode, deterministic = false) => {
@@ -607,18 +781,18 @@ async function boot() {
       p.bodyRoll = 0;
     }
 
-    syncAllCarRigs();
-    vfx.clearTrails(p);
-    if (shot === 'drift') vfx.seedDriftShowcase(p);
-    else if (shot === 'nitro') vfx.seedNitroShowcase(p);
-    else if (shot === 'chase') vfx.seedChaseShowcase(p);
-
+    resetAllPresentations();
     snapCamera();
+    vfx.clearTrails(renderPlayerCar);
+    if (shot === 'drift') vfx.seedDriftShowcase(renderPlayerCar);
+    else if (shot === 'nitro') vfx.seedNitroShowcase(renderPlayerCar);
+    else if (shot === 'chase') vfx.seedChaseShowcase(renderPlayerCar);
+
     syncModeUi();
 
     if (deterministic) {
       for (let i = 0; i < 8; i++) {
-        renderAndUpdateVisuals(FIXED_DT, true);
+        renderAndUpdateVisuals(FIXED_DT, true, FIXED_DT);
       }
     }
   };
@@ -626,84 +800,105 @@ async function boot() {
   const rivalPositions = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   const rivalForwards = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
 
-  const renderAndUpdateVisuals = (dt: number, freezePose = false) => {
-    const p = raceSim.player;
+  const renderAndUpdateVisuals = (dt: number, freezePose = false, sampleRemainder = FIXED_DT) => {
+    const pSim = raceSim.player;
+
+    if (!freezePose) {
+      renderTime += dt;
+    }
 
     if (raceSim.playMode === 'showroom' && !freezePose && activeShot !== 'showroom') {
-      const ds = p.speed * dt * (activeShot === 'drift' ? 0.72 : 1);
-      const nextS = track.wrapS(p.s + ds);
+      const ds = pSim.speed * dt * (activeShot === 'drift' ? 0.72 : 1);
+      const nextS = track.wrapS(pSim.s + ds);
       const smp = track.sampleAtS(nextS);
-      p.s = nextS;
-      p.pos.copy(smp.pos).addScaledVector(smp.right, -1.2);
-      p.heading = smp.heading;
-      p.visualYaw = activeShot === 'drift' ? smp.heading + 0.47 : smp.heading;
-      p.wheelSpin += (p.speed * dt) / 0.36;
+      pSim.s = nextS;
+      pSim.pos.copy(smp.pos).addScaledVector(smp.right, -1.2);
+      pSim.heading = smp.heading;
+      pSim.visualYaw = activeShot === 'drift' ? smp.heading + 0.47 : smp.heading;
+      pSim.wheelSpin += (pSim.speed * dt) / 0.36;
+      playerPresentation.reset(readRacerPose(pSim));
     }
+
+    const remainder = freezePose || raceSim.playMode === 'showroom' ? FIXED_DT : sampleRemainder;
+    const playerPose = playerPresentation.sample(remainder, FIXED_DT);
+    applyPoseToRenderCar(playerPose, renderPlayerCar);
+
+    const rivalPoses = rivalPresentations.map((pres, i) => {
+      const sampled = pres.sample(remainder, FIXED_DT);
+      applyPoseToRenderCar(sampled, renderRivalCars[i]);
+      return sampled;
+    });
 
     syncAllCarRigs();
 
     fleet.player.updateVisuals(
       dt,
-      simTime,
-      p.wheelSpin,
-      p.steer * 0.65,
-      p.bodyPitch,
-      p.bodyRoll,
-      p.nitroAmount,
-      p.braking ? 1 : 0,
+      renderTime,
+      playerPose.wheelSpin,
+      playerPose.steer * 0.65,
+      playerPose.bodyPitch,
+      playerPose.bodyRoll,
+      playerPose.nitroAmount,
+      playerPose.braking ? 1 : 0,
     );
 
     for (let i = 0; i < fleet.rivals.length; i++) {
-      const r = raceSim.rivals[i];
+      const rp = rivalPoses[i];
+      const rc = renderRivalCars[i];
       fleet.rivals[i].updateVisuals(
         dt,
-        simTime,
-        r.wheelSpin,
-        r.steer * 0.65,
-        r.bodyPitch,
-        r.bodyRoll,
-        r.nitroAmount,
-        r.braking ? 1 : 0,
+        renderTime,
+        rp.wheelSpin,
+        rp.steer * 0.65,
+        rp.bodyPitch,
+        rp.bodyRoll,
+        rp.nitroAmount,
+        rp.braking ? 1 : 0,
       );
-      rivalPositions[i].copy(r.pos);
-      rivalForwards[i].copy(r.forward);
+      rivalPositions[i].copy(rc.pos);
+      rivalForwards[i].copy(rc.forward);
     }
 
-    computeRaceCamera(freezePose, dt);
+    computeRaceCamera(freezePose, dt, renderPlayerCar, playerPose.s);
 
     roadRig.update(
-      simTime,
-      p.pos,
-      p.forward,
-      p.right,
-      p.nitroAmount,
-      p.driftAmount,
-      p.braking ? 1 : 0,
-      p.speed,
+      renderTime,
+      renderPlayerCar.pos,
+      renderPlayerCar.forward,
+      renderPlayerCar.right,
+      playerPose.nitroAmount,
+      playerPose.driftAmount,
+      playerPose.braking ? 1 : 0,
+      playerPose.speed,
       tuning.roadWetness,
       rivalPositions,
       rivalForwards,
     );
-    cityRig.update(simTime, p.pos, p.s);
-    vfx.update(dt, simTime, p, camera);
+    cityRig.update(renderTime, renderPlayerCar.pos, playerPose.s);
+    vfx.update(dt, renderTime, renderPlayerCar, camera);
 
-    const speedNorm = Math.min(p.speed / 85, 1.0);
-    postfx.update(simTime, p.nitroAmount, raceSim.playMode === 'showroom' && activeShot === 'showroom' ? 0 : speedNorm, p.driftAmount);
+    const speedNorm = Math.min(playerPose.speed / 85, 1.0);
+    postfx.update(
+      renderTime,
+      playerPose.nitroAmount,
+      raceSim.playMode === 'showroom' && activeShot === 'showroom' ? 0 : speedNorm,
+      playerPose.driftAmount,
+    );
     postfx.render();
 
     // HUD updates
-    const kmh = Math.round(p.speed * 3.6);
+    const kmh = Math.round(pSim.speed * 3.6);
     speedValEl.textContent = String(kmh);
     const gearNum = kmh < 5 ? 0 : kmh < 68 ? 1 : kmh < 120 ? 2 : kmh < 175 ? 3 : kmh < 235 ? 4 : kmh < 290 ? 5 : 6;
     gearValEl.textContent = gearNum === 0 ? 'N' : String(gearNum);
     nitroFillEl.style.width = `${Math.round((raceSim.playMode === 'showroom' && activeShot === 'nitro' ? 0.96 : raceSim.nitroGauge) * 100)}%`;
-    driftFillEl.style.width = `${Math.round(Math.max(p.driftAmount, raceSim.playMode === 'showroom' && activeShot === 'drift' ? 0.94 : 0.08) * 100)}%`;
+    driftFillEl.style.width = `${Math.round(Math.max(pSim.driftAmount, raceSim.playMode === 'showroom' && activeShot === 'drift' ? 0.94 : 0.08) * 100)}%`;
 
     if (raceSim.playMode === 'racing') {
       posValEl.textContent = String(raceSim.getPlayerPosition());
-      lapValEl.innerHTML = `LAP <b>${p.lap}/${tuning.laps}</b>`;
+      lapValEl.innerHTML = `LAP <b>${pSim.lap}/${tuning.laps}</b>`;
       timeValEl.textContent = formatRaceTime(raceSim.raceTime);
-      bestValEl.textContent = p.bestLapTime > 0 ? `BEST ${formatRaceTime(p.bestLapTime)}` : 'BEST --:--.--';
+      bestValEl.textContent = pSim.bestLapTime > 0 ? `BEST ${formatRaceTime(pSim.bestLapTime)}` : 'BEST --:--.--';
     }
 
     // Countdown overlay
@@ -730,7 +925,7 @@ async function boot() {
     } else {
       tagBannerEl.classList.remove('show');
     }
-    wrongWayEl.hidden = !p.wrongWay;
+    wrongWayEl.hidden = !pSim.wrongWay;
 
     if (raceSim.playMode !== 'showroom') {
       minimap.render(raceSim.racers);
@@ -739,8 +934,8 @@ async function boot() {
     audio.updateContinuous({
       speedKmh: kmh,
       throttle: getPlayerInput().throttle,
-      driftAmount: p.driftAmount,
-      nitroAmount: p.nitroAmount,
+      driftAmount: pSim.driftAmount,
+      nitroAmount: pSim.nitroAmount,
       gear: gearNum,
       isCountdown: raceSim.phase === 'countdown',
       revBoost: raceSim.launchRev,
@@ -751,6 +946,7 @@ async function boot() {
     tick += 1;
     simTime = tick * FIXED_DT;
     raceSim.step(FIXED_DT, getPlayerInput());
+    captureAllPresentations();
     window.__pmSampleNow?.();
   };
 
@@ -758,7 +954,7 @@ async function boot() {
   window.__stepFrames = (n: number) => {
     for (let i = 0; i < n; i++) {
       stepFixedTick();
-      renderAndUpdateVisuals(FIXED_DT, true);
+      renderAndUpdateVisuals(FIXED_DT, true, FIXED_DT);
     }
   };
 
@@ -766,6 +962,7 @@ async function boot() {
     seed = nextSeed;
     tick = 0;
     simTime = 0;
+    renderTime = 0;
     accumulator = 0;
     lastPerfUpdate = 0;
     finishShown = false;
@@ -776,12 +973,12 @@ async function boot() {
       setShotMode(initialShotParam, true);
     } else {
       raceSim.reset(seed, 'racing');
-      syncAllCarRigs();
-      vfx.clearTrails(raceSim.player);
+      resetAllPresentations();
       snapCamera();
+      vfx.clearTrails(renderPlayerCar);
       roadRig.setStartLights('red');
       syncModeUi();
-      renderAndUpdateVisuals(FIXED_DT, true);
+      renderAndUpdateVisuals(FIXED_DT, true, FIXED_DT);
     }
   };
 
@@ -888,12 +1085,12 @@ async function boot() {
   if (initialShotParam) {
     setShotMode(initialShotParam, true);
   } else {
-    syncAllCarRigs();
-    vfx.clearTrails(raceSim.player);
+    resetAllPresentations();
     snapCamera();
+    vfx.clearTrails(renderPlayerCar);
     roadRig.setStartLights('red');
     syncModeUi();
-    renderAndUpdateVisuals(FIXED_DT, true);
+    renderAndUpdateVisuals(FIXED_DT, true, FIXED_DT);
   }
 
   loadingEl.classList.add('hidden');
@@ -901,7 +1098,6 @@ async function boot() {
 
   // Fixed-step simulation + render loop
   let prevTs = performance.now();
-  let accumulator = 0;
 
   const animate = (now: number) => {
     requestAnimationFrame(animate);
@@ -923,7 +1119,7 @@ async function boot() {
         accumulator -= FIXED_DT;
       }
     }
-    renderAndUpdateVisuals(frameDt, isDeterministicUrl);
+    renderAndUpdateVisuals(frameDt, isDeterministicUrl, isDeterministicUrl ? FIXED_DT : accumulator);
   };
 
   requestAnimationFrame(animate);

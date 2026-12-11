@@ -1,6 +1,13 @@
 import { RuntimeEnvironmentInfoSchema } from "@pressmake/protocol";
 import { describe, expect, it, vi } from "vitest";
-import { armRepresentativeCadence, summarizeFrameCadence, summarizeRepresentativeCadence } from "./frame-cadence.js";
+import {
+  armRepresentativeCadence,
+  auditFixedStepPresentation,
+  inspectFixedStepInterpolationSource,
+  summarizeFixedStepMotionJitter,
+  summarizeFrameCadence,
+  summarizeRepresentativeCadence,
+} from "./frame-cadence.js";
 describe("opt-in frame cadence diagnostic", () => {
   it("reports p95 and long intervals, not an easy average FPS", () => {
     const times = [0];
@@ -69,4 +76,107 @@ describe("opt-in frame cadence diagnostic", () => {
       }
     },
   );
+});
+
+describe("fixed-step anti-pattern guard & 120Hz cadence jitter diagnostics", () => {
+  it("flags uninterpolated fixed-step rAF loops and accepts interpolated implementations", () => {
+    const uninterpolated = [
+      "const FIXED_DT = 1 / 60;",
+      "let accumulator = 0;",
+      "function animate(now: number) {",
+      "  requestAnimationFrame(animate);",
+      "  accumulator += 1 / 120;",
+      "  while (accumulator >= FIXED_DT) {",
+      "    stepFixedTick();",
+      "    accumulator -= FIXED_DT;",
+      "  }",
+      "  renderVisuals(raceSim.player.pos);",
+      "}",
+    ].join("\n");
+    const diagnostic = inspectFixedStepInterpolationSource(uninterpolated, "src/main.ts");
+    expect(diagnostic).toMatchObject({
+      severity: "warning",
+      code: "UNINTERPOLATED_FIXED_STEP_LOOP",
+      file: "src/main.ts",
+      line: 6,
+    });
+    expect(diagnostic?.message).toContain("createFixedStepPresentation");
+
+    const withSdk = uninterpolated.replace(
+      "renderVisuals(raceSim.player.pos);",
+      "const pose = presentation.sample(accumulator, FIXED_DT);\n  renderVisuals(pose);",
+    );
+    expect(inspectFixedStepInterpolationSource(`import { createFixedStepPresentation } from "@pressmake/game-sdk";\n${withSdk}`)).toBeNull();
+
+    const withAlphaRatio = uninterpolated.replace(
+      "renderVisuals(raceSim.player.pos);",
+      "const alpha = accumulator / FIXED_DT;\n  renderVisuals(lerpPose(prev, curr, alpha));",
+    );
+    expect(inspectFixedStepInterpolationSource(withAlphaRatio)).toBeNull();
+
+    const withRuntimeSession = uninterpolated.replace(
+      "renderVisuals(raceSim.player.pos);",
+      "runtimeSession.present(accumulator / FIXED_DT);",
+    );
+    expect(inspectFixedStepInterpolationSource(withRuntimeSession)).toBeNull();
+
+    // Split-file loop (loop in simLoop.ts, rAF in main.ts) with zero interpolation anywhere is also caught.
+    const splitIssues = auditFixedStepPresentation({
+      "src/main.ts": "function loop() { requestAnimationFrame(loop); render(); }\nrequestAnimationFrame(loop);",
+      "src/simLoop.ts": "const STEP = 1/60; export function tick(accumulator: number) { while (accumulator >= STEP) { accumulator -= STEP; } }",
+    });
+    expect(splitIssues).toHaveLength(1);
+    expect(splitIssues[0]).toMatchObject({ code: "UNINTERPOLATED_FIXED_STEP_LOOP", file: "src/simLoop.ts" });
+  });
+
+  it.each([
+    { label: "120Hz (8.333ms)", frameDt: 1 / 120 },
+    { label: "non-aligned 11ms (~91Hz)", frameDt: 0.011 },
+  ])("quantifies sawtooth camera-actor jitter without interpolation and zero jitter with alpha sampling at $label", ({ frameDt }) => {
+    const FIXED_DT = 1 / 60;
+    const speedMps = 70; // ~252 km/h racing speed -> ~1.167m per 60Hz tick
+    const desiredOffset = -6.15;
+    const camResponse = 9.5;
+
+    const runSimulation = (interpolate: boolean) => {
+      let simX = 0;
+      let prevSimX = 0;
+      let accumulator = 0;
+      let camX = desiredOffset;
+      const samples: Array<{ actorX: number; cameraX: number }> = [];
+
+      // Warm up camera steady-state tracking first (first 180 frames), then measure 120 frames
+      for (let frame = 0; frame < 300; frame++) {
+        accumulator += frameDt;
+        while (accumulator >= FIXED_DT) {
+          prevSimX = simX;
+          simX += speedMps * FIXED_DT;
+          accumulator -= FIXED_DT;
+        }
+        const alpha = interpolate ? accumulator / FIXED_DT : 1;
+        const renderActorX = prevSimX + (simX - prevSimX) * alpha;
+        const k = 1 - Math.exp(-frameDt * camResponse);
+        camX += (renderActorX + desiredOffset - camX) * k;
+        if (frame >= 180) {
+          samples.push({ actorX: renderActorX, cameraX: camX });
+        }
+      }
+      return summarizeFixedStepMotionJitter(samples)!;
+    };
+
+    const uninterpolated = runSimulation(false);
+    const interpolated = runSimulation(true);
+
+    // Without interpolation: alternating zero-advance frames & ~1.167m jumps cause severe sawtooth camera gap jitter.
+    expect(uninterpolated.jittery).toBe(true);
+    expect(uninterpolated.zeroAdvanceFrames).toBeGreaterThan(25);
+    expect(uninterpolated.actorStepSawtoothMeters).toBeGreaterThan(1.0);
+    expect(uninterpolated.maxCameraGapDeltaMeters).toBeGreaterThan(0.5);
+
+    // With fixed-step interpolation: every rendered frame advances smoothly with near-zero camera gap jitter.
+    expect(interpolated.jittery).toBe(false);
+    expect(interpolated.zeroAdvanceFrames).toBe(0);
+    expect(interpolated.actorStepSawtoothMeters).toBeLessThan(1e-5);
+    expect(interpolated.maxCameraGapDeltaMeters).toBeLessThan(1e-4);
+  });
 });

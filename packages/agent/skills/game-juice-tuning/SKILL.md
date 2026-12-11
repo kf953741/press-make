@@ -21,18 +21,19 @@ description: Game feel, juice, hitstop, micro screen shake, particle bursts, zer
 - Reduced motion: limit 2D shake and suppress full-screen flashes. For works using a local craft suite, call `setReducedMotion(true)` to disable camera shake while preserving hit-stop.
 
 ## 2. Motion feel
-- Acceleration curves (reach top speed in 0.08–0.2 s, brake ~60% of that); anticipation (2–4 frames) → action → follow-through (5–10% overshoot, 120–200 ms settle).
+- Acceleration curves (top speed in 0.08–0.2 s, brake ~60% of that); anticipation (2–4 frames) → action → follow-through (5–10% overshoot, 120–200 ms settle).
 - Platformers: coyote time 80–120 ms, jump buffer 100–150 ms, variable jump height (cut velocity ×0.5 on release).
-- In 2D, use `HitStopController` to freeze combatants and buffer inputs. With a craft juice controller, read `consumeFrameDt(dt)` and use `simDt` for the simulation and `vfxDt` for camera and particles.
+- In 2D, use `HitStopController` to freeze combatants and buffer inputs. With a craft juice controller, read `consumeFrameDt(dt)` and use `simDt` for simulation and `vfxDt` for camera/particles.
+- **120 Hz fixed-step smoothness**: Any `while (accumulator >= FIXED_DT)` loop must interpolate actor, rivals, camera, and VFX via one `createFixedStepPresentation` `sample()` (`lerpPresentationAngle` for angles, `capture()` per step, `reset()` on spawn/restart) and use continuous `renderTime += frameDt` for shake/ripples—never stepped `simTime` or variable-`dt` lerp chasing uninterpolated positions.
 
 ## 3. Zero-network procedural audio cues & custom SFX
-- Start every work with zero-external-file event-driven procedural synthesis covering canonical semantic cues (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) paired with pooled micro-particles, trauma shake, and selective hit-stop, with headless safety and strict AudioNode `dispose()` cleanup (zero leaks).
-- Layer custom audio with `pressmake_audio` (`action: "sfx" | "music" | "procedural"`) (if pending, keep procedural fallback active and collect via `pressmake_asset` with `action: "resume_media"` before final verify); vary pitch ±4–8% and volume ±2 dB per play. Route through `music` / `sfx` / `ui` buses into a master compressor; unlock on first input and expose mute.
+- Start with offline procedural synthesis (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) + pooled particles, trauma shake, selective hit-stop, and strict AudioNode `dispose()`.
+- Layer custom audio with `pressmake_audio` (`sfx | music | procedural`, collect via `resume_media` before final verify); vary pitch ±4–8% and volume ±2 dB. Route `music`/`sfx`/`ui` buses to a master compressor; unlock on first input and expose mute.
 
 ## 4. 0-token live sliders & `ReplayBookmark` A/B checks
-- Expose feel levers in `src/config.json` (`specs[]` + `values{}`) and declared module parameters / entity `editableProps` + `tuningKeys` (`applyPolicy: "live"` for instant feel tweaks, `"next_restart"` for structural budgets): speed, turn rate, gravity/jump, boost, hazard density, shake, hit-stop, particle density.
-- Keep `values` on the step grid with `min < max` and domain labels; wire live with zero reload (use `pressmake_tuning` with `{ patch }` for agent-side edits).
-- With `RuntimeSession`, capture fixed `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) with `session.createBookmark(milestone, label)`. Compare `session.replayFromBookmark(bookmark, inputTrace, options)` from the same trace and check the rendered result during playtesting.
+- Expose feel levers in `src/config.json` (`specs[]` + `values{}`) and declared module parameters / entity `editableProps` + `tuningKeys` (`applyPolicy: "live"` or `"next_restart"`): speed, turn rate, gravity/jump, boost, hazards, shake, hit-stop, particle density.
+- Keep `values` on the step grid (`min < max`) and wire live with zero reload (`pressmake_tuning` `{ patch }`).
+- With `RuntimeSession`, capture `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) via `session.createBookmark`, replay via `session.replayFromBookmark`, and verify rendered frames.
 
 ## 5. Verify
 Replay the representative action on desktop and 9:16: freeze + flash + particles + sound land on the same frame, HUD stays steady, nothing jitters at rest.

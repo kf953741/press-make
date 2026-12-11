@@ -1,3 +1,4 @@
+import { createFixedStepPresentation, lerpPresentationAngle, lerpPresentationValue } from "@pressmake/game-sdk";
 import { webGpuPhysicsTuning } from "./game/liveTuning.js";
 import configFile from "./config.json" with { type: "json" };
 import { createAlpineAudio } from "./game/audio.js";
@@ -12,6 +13,7 @@ import {
   type AlpineInput,
   type AlpineTuning,
   type ObjectRef,
+  type PlayerPose,
   type RiderId,
   type SimEvent,
 } from "./game/types.js";
@@ -594,6 +596,30 @@ function bootFallbackEdition(): void {
   const audio = createAlpineAudio();
   const sim = new AlpineDriftSim(initialTuning, initialSeed, initialSceneId, requestedRider);
   const view = createAlpineView(stageEl, sim, query.get("fallback") === "2d");
+  const posePresentation = createFixedStepPresentation<PlayerPose>(
+    sim.state.player,
+    (src) => ({ ...src }),
+    (a, b, alpha) => ({
+      x: lerpPresentationValue(a.x, b.x, alpha),
+      y: lerpPresentationValue(a.y, b.y, alpha),
+      z: lerpPresentationValue(a.z, b.z, alpha),
+      vx: lerpPresentationValue(a.vx, b.vx, alpha),
+      vy: lerpPresentationValue(a.vy, b.vy, alpha),
+      vz: lerpPresentationValue(a.vz, b.vz, alpha),
+      yaw: lerpPresentationAngle(a.yaw, b.yaw, alpha),
+      carveAngle: lerpPresentationValue(a.carveAngle, b.carveAngle, alpha),
+      pitch: lerpPresentationAngle(a.pitch, b.pitch, alpha),
+      speed: lerpPresentationValue(a.speed, b.speed, alpha),
+      grounded: alpha >= 0.5 ? b.grounded : a.grounded,
+      boosting: alpha >= 0.5 ? b.boosting : a.boosting,
+      airTime: lerpPresentationValue(a.airTime, b.airTime, alpha),
+      spinAngle: lerpPresentationValue(a.spinAngle, b.spinAngle, alpha),
+      landingImpact: lerpPresentationValue(a.landingImpact, b.landingImpact, alpha),
+      slopeNormalX: lerpPresentationValue(a.slopeNormalX, b.slopeNormalX, alpha),
+      slopeNormalY: lerpPresentationValue(a.slopeNormalY, b.slopeNormalY, alpha),
+      slopeNormalZ: lerpPresentationValue(a.slopeNormalZ, b.slopeNormalZ, alpha),
+    }),
+  );
   rosterUi.setActive(requestedRider);
   const pressedCodes = new Set<string>();
   const heldMoves = new Set<string>();
@@ -685,6 +711,7 @@ function bootFallbackEdition(): void {
 
   function stepOnce(input: AlpineInput): void {
     const events = sim.step(input);
+    posePresentation.capture(sim.state.player);
     handleSimEvents(events);
   }
 
@@ -702,6 +729,7 @@ function bootFallbackEdition(): void {
       void selectRider(opts.riderId, false);
     }
     accumulator = 0;
+    posePresentation.reset(sim.state.player);
     clearControls();
     view.reset(sim);
     syncUi();
@@ -712,6 +740,7 @@ function bootFallbackEdition(): void {
     if (sim.state.phase !== "playing" && sim.state.phase !== "paused") return;
     sim.togglePause();
     accumulator = 0;
+    posePresentation.reset(sim.state.player);
     clearControls();
     if (sim.state.phase === "paused") audio.suspend();
     syncUi();
@@ -737,6 +766,7 @@ function bootFallbackEdition(): void {
     audio.unlock();
     sim.start();
     accumulator = 0;
+    posePresentation.reset(sim.state.player);
     clearControls();
     syncUi();
   }
@@ -801,6 +831,7 @@ function bootFallbackEdition(): void {
     setAutomaticStep(enabled: boolean) {
       automaticStep = enabled;
       accumulator = 0;
+      posePresentation.reset(sim.state.player);
     },
     applyConfigPatch,
     setConfig: (next: Record<string, unknown>) =>
@@ -849,13 +880,14 @@ function bootFallbackEdition(): void {
       }
     }
     const p = sim.state.player;
+    const renderPose = posePresentation.sample(automaticStep && sim.state.phase === "playing" ? accumulator : STEP, STEP);
     audio.updateContinuous(
       sim.state.phase === "playing" ? p.speed : 0,
       sim.state.phase === "playing" ? Math.abs(p.carveAngle) : 0,
       sim.state.phase === "playing" && p.grounded,
       sim.state.phase === "playing" && p.boosting,
     );
-    view.render(sim, dt, sim.getTuning());
+    view.render(sim, dt, sim.getTuning(), renderPose);
     syncUi();
     requestAnimationFrame(frame);
   }
