@@ -2297,14 +2297,14 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       await p.locator("#rad-loc-custom").check();
     };
     await openCustomLocation();
-    await p.locator("#inp-new-proj-prompt").fill("Earlier project draft");
+    await p.locator("#inp-new-proj-name").fill("Earlier project draft");
     await p.locator("#btn-pick-new-proj-dir").click();
     await p.locator("#btn-close-new-proj-modal").click();
     await openCustomLocation();
-    await p.locator("#inp-new-proj-prompt").fill("Current project draft");
+    await p.locator("#inp-new-proj-name").fill("Current project draft");
     await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPicker?.());
     expect(await p.locator("#inp-new-proj-dir").inputValue()).toBe("");
-    expect(await p.locator("#inp-new-proj-prompt").inputValue()).toBe("Current project draft");
+    expect(await p.locator("#inp-new-proj-name").inputValue()).toBe("Current project draft");
     expect(pageErrors).toEqual([]);
   });
 

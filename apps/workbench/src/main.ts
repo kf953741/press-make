@@ -368,6 +368,9 @@ function startWorkbench(): void {
   });
   settings.subscribeLocale(() => {
     studioUx.refreshLocale();
+    if (controllersReady && dom.newProjectModal.classList.contains("open")) {
+      projects.refreshNewProjectModalLocale?.();
+    }
   });
   const homeSharedTools = createHomeSharedToolsController(
     {
