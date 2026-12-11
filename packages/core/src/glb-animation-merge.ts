@@ -49,6 +49,135 @@ function cleanBoneKey(name: string): string {
   return withoutNs.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+type Vec3 = [number, number, number];
+type Quat = [number, number, number, number];
+
+function quatNormalize(q: Quat): Quat {
+  const len = Math.hypot(q[0], q[1], q[2], q[3]);
+  if (len < 1e-12) return [0, 0, 0, 1];
+  return [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+}
+
+function quatMultiply(a: Quat, b: Quat): Quat {
+  return quatNormalize([
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ]);
+}
+
+function quatConjugate(q: Quat): Quat {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+function rotateVecByQuat(v: Vec3, q: Quat): Vec3 {
+  const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+  const ix = qw * v[0] + qy * v[2] - qz * v[1];
+  const iy = qw * v[1] + qz * v[0] - qx * v[2];
+  const iz = qw * v[2] + qx * v[1] - qy * v[0];
+  const iw = -qx * v[0] - qy * v[1] - qz * v[2];
+  return [
+    ix * qw + iw * -qx + iy * -qz - iz * -qy,
+    iy * qw + iw * -qy + iz * -qx - ix * -qz,
+    iz * qw + iw * -qz + ix * -qy - iy * -qx,
+  ];
+}
+
+function quatToMat4(q: Quat, t: Vec3, scale: number): Float32Array {
+  const [x, y, z, w] = quatNormalize(q);
+  const xx = x * x, yy = y * y, zz = z * z;
+  const xy = x * y, xz = x * z, yz = y * z;
+  const wx = w * x, wy = w * y, wz = w * z;
+  const m = new Float32Array(16);
+  m[0] = (1 - 2 * (yy + zz)) * scale;
+  m[1] = 2 * (xy + wz) * scale;
+  m[2] = 2 * (xz - wy) * scale;
+  m[4] = 2 * (xy - wz) * scale;
+  m[5] = (1 - 2 * (xx + zz)) * scale;
+  m[6] = 2 * (yz + wx) * scale;
+  m[8] = 2 * (xz + wy) * scale;
+  m[9] = 2 * (yz - wx) * scale;
+  m[10] = (1 - 2 * (xx + yy)) * scale;
+  m[12] = t[0];
+  m[13] = t[1];
+  m[14] = t[2];
+  m[15] = 1;
+  return m;
+}
+
+function mat4Multiply(a: Float32Array, b: Float32Array): Float32Array {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) {
+    const b0 = b[col * 4]!, b1 = b[col * 4 + 1]!, b2 = b[col * 4 + 2]!, b3 = b[col * 4 + 3]!;
+    out[col * 4] = a[0]! * b0 + a[4]! * b1 + a[8]! * b2 + a[12]! * b3;
+    out[col * 4 + 1] = a[1]! * b0 + a[5]! * b1 + a[9]! * b2 + a[13]! * b3;
+    out[col * 4 + 2] = a[2]! * b0 + a[6]! * b1 + a[10]! * b2 + a[14]! * b3;
+    out[col * 4 + 3] = a[3]! * b0 + a[7]! * b1 + a[11]! * b2 + a[15]! * b3;
+  }
+  return out;
+}
+
+function isUniformScale(s: readonly [number, number, number]): boolean {
+  const maxAbs = Math.max(Math.abs(s[0]), Math.abs(s[1]), Math.abs(s[2]));
+  const minAbs = Math.min(Math.abs(s[0]), Math.abs(s[1]), Math.abs(s[2]));
+  return (maxAbs - minAbs) <= 1e-3 * Math.max(1, maxAbs) && s[0] > 0 && s[1] > 0 && s[2] > 0;
+}
+
+interface AncestorSimilarityTransform {
+  readonly translation: Vec3;
+  readonly rotation: Quat;
+  readonly scale: number;
+  readonly uniformScale: boolean;
+}
+
+function getAncestorSimilarityTransform(
+  node: GltfNode,
+  parentMap: Map<GltfNode, GltfNode | null>,
+): AncestorSimilarityTransform {
+  const chain: GltfNode[] = [];
+  const seen = new Set<GltfNode>();
+  for (let cur = parentMap.get(node) ?? null; cur && !seen.has(cur); cur = parentMap.get(cur) ?? null) {
+    seen.add(cur);
+    chain.push(cur);
+  }
+  chain.reverse();
+  let t: Vec3 = [0, 0, 0];
+  let r: Quat = [0, 0, 0, 1];
+  let s = 1;
+  let uniformScale = true;
+  for (const anc of chain) {
+    const at = anc.getTranslation();
+    const ar = quatNormalize(anc.getRotation() as Quat);
+    const as = anc.getScale();
+    if (!isUniformScale(as)) uniformScale = false;
+    const avgScale = (Math.abs(as[0]) + Math.abs(as[1]) + Math.abs(as[2])) / 3;
+    const scaledT = rotateVecByQuat([at[0] * s, at[1] * s, at[2] * s], r);
+    t = [t[0] + scaledT[0], t[1] + scaledT[1], t[2] + scaledT[2]];
+    r = quatMultiply(r, ar);
+    s *= avgScale > 1e-8 ? avgScale : 1;
+  }
+  return { translation: t, rotation: r, scale: s, uniformScale };
+}
+
+function findSkeletonRootNodes(
+  doc: Document,
+  parentMap: Map<GltfNode, GltfNode | null>,
+): Set<GltfNode> {
+  const joints = new Set<GltfNode>();
+  for (const skin of doc.getRoot().listSkins()) {
+    for (const joint of skin.listJoints()) joints.add(joint);
+  }
+  const roots = new Set<GltfNode>();
+  for (const joint of joints) {
+    const parent = parentMap.get(joint) ?? null;
+    if (!parent || !joints.has(parent)) {
+      roots.add(joint);
+    }
+  }
+  return roots;
+}
+
 function buildParentMap(doc: Document): Map<GltfNode, GltfNode | null> {
   const parentMap = new Map<GltfNode, GltfNode | null>();
   for (const node of doc.getRoot().listNodes()) {
@@ -151,46 +280,127 @@ function assertNodeLocalRotationScaleCompatible(
   }
 }
 
+function ibmMatricesCompatible(
+  donorIbm: Float32Array,
+  expectedIbm: Float32Array,
+): boolean {
+  for (let i = 0; i < 16; i++) {
+    const a = donorIbm[i]!;
+    const b = expectedIbm[i]!;
+    const isTranslationCol = i === 12 || i === 13 || i === 14;
+    const tol = isTranslationCol
+      ? Math.max(0.01, 0.02 * Math.max(Math.abs(a), Math.abs(b)))
+      : 0.02;
+    if (Math.abs(a - b) > tol) return false;
+  }
+  return true;
+}
+
+interface RootSimilarityContext {
+  readonly hasRootMismatch: boolean;
+  readonly relRot: Quat;
+  readonly relScale: number;
+  readonly relTrans: Vec3;
+  readonly matchedRootBase: GltfNode | undefined;
+  readonly baseSkeletonRoots: ReadonlySet<GltfNode>;
+}
+
 function assertBindPoseSpatialCompatibility(
   donorNode: GltfNode,
   baseNode: GltfNode,
   donorIbm: Float32Array | undefined,
   baseIbm: Float32Array | undefined,
   clipLabel: string,
+  rootCtx: RootSimilarityContext,
+  isRootTarget: boolean,
+  hasRootTranslationChannel: boolean,
 ): void {
-  assertNodeLocalRotationScaleCompatible(donorNode, baseNode, "node", clipLabel);
-  const dt = donorNode.getTranslation();
-  const bt = baseNode.getTranslation();
-  const dist = Math.hypot(dt[0] - bt[0], dt[1] - bt[1], dt[2] - bt[2]);
-  const transTol = Math.max(
-    1e-3,
-    1e-2 * Math.max(Math.hypot(dt[0], dt[1], dt[2]), Math.hypot(bt[0], bt[1], bt[2])),
-  );
-  if (dist > transTol) {
+  if (!rootCtx.hasRootMismatch) {
+    assertNodeLocalRotationScaleCompatible(donorNode, baseNode, "node", clipLabel);
+    const dt = donorNode.getTranslation();
+    const bt = baseNode.getTranslation();
+    const dist = Math.hypot(dt[0] - bt[0], dt[1] - bt[1], dt[2] - bt[2]);
+    const transTol = Math.max(
+      1e-3,
+      1e-2 * Math.max(Math.hypot(dt[0], dt[1], dt[2]), Math.hypot(bt[0], bt[1], bt[2])),
+    );
+    if (dist > transTol) {
+      throw new Error(
+        `Donor clip "${clipLabel}" bind-pose local translation mismatch on node "${donorNode.getName()}"`,
+      );
+    }
+    if (donorIbm && baseIbm && !ibmMatricesCompatible(donorIbm, baseIbm)) {
+      throw new Error(
+        `Donor clip "${clipLabel}" inverseBindMatrices space mismatch on node "${donorNode.getName()}"`,
+      );
+    }
+    return;
+  }
+
+  const dq = donorNode.getRotation() as Quat;
+  const bq = baseNode.getRotation() as Quat;
+  const effectiveDonorRot = isRootTarget ? quatMultiply(rootCtx.relRot, dq) : dq;
+  if (quatAngleDiff(effectiveDonorRot, bq) > 0.05) {
     throw new Error(
-      `Donor clip "${clipLabel}" bind-pose local translation mismatch on node "${donorNode.getName()}"`,
+      `Donor clip "${clipLabel}" bind-pose rotation/axis mismatch on node "${donorNode.getName()}"`,
     );
   }
-  if (donorIbm && baseIbm) {
-    for (let i = 0; i < 16; i++) {
-      const a = donorIbm[i]!;
-      const b = baseIbm[i]!;
-      const isTranslationCol = i === 12 || i === 13 || i === 14;
-      const tol = isTranslationCol
-        ? Math.max(0.01, 0.02 * Math.max(Math.abs(a), Math.abs(b)))
-        : 0.02;
-      if (Math.abs(a - b) > tol) {
-        throw new Error(
-          `Donor clip "${clipLabel}" inverseBindMatrices space mismatch on node "${donorNode.getName()}"`,
-        );
-      }
+  const ds = donorNode.getScale();
+  const bs = baseNode.getScale();
+  for (let k = 0; k < 3; k++) {
+    const dv = ds[k]!;
+    const bv = bs[k]!;
+    if (Math.abs(dv - bv) > 1e-3 * Math.max(1, Math.abs(dv), Math.abs(bv))) {
+      throw new Error(
+        `Donor clip "${clipLabel}" bind-pose scale mismatch on node "${donorNode.getName()}"`,
+      );
     }
   }
+
+  if (!isRootTarget || !hasRootTranslationChannel) {
+    const dt = donorNode.getTranslation();
+    const bt = baseNode.getTranslation();
+    const scaledT: Vec3 = [dt[0] * rootCtx.relScale, dt[1] * rootCtx.relScale, dt[2] * rootCtx.relScale];
+    const mappedDt: Vec3 = isRootTarget
+      ? (() => {
+          const rv = rotateVecByQuat(scaledT, rootCtx.relRot);
+          return [rv[0] + rootCtx.relTrans[0], rv[1] + rootCtx.relTrans[1], rv[2] + rootCtx.relTrans[2]];
+        })()
+      : scaledT;
+    const dist = Math.hypot(mappedDt[0] - bt[0], mappedDt[1] - bt[1], mappedDt[2] - bt[2]);
+    const transTol = Math.max(
+      1e-3,
+      1e-2 * Math.max(Math.hypot(mappedDt[0], mappedDt[1], mappedDt[2]), Math.hypot(bt[0], bt[1], bt[2])),
+    );
+    if (dist > transTol) {
+      throw new Error(
+        `Donor clip "${clipLabel}" bind-pose local translation mismatch on node "${donorNode.getName()}"`,
+      );
+    }
+  }
+
+  if (donorIbm && baseIbm) {
+    const invScale = rootCtx.relScale > 1e-8 ? 1 / rootCtx.relScale : 1;
+    const relMat = quatToMat4(rootCtx.relRot, rootCtx.relTrans, rootCtx.relScale);
+    const invScaleMat = quatToMat4([0, 0, 0, 1], [0, 0, 0], invScale);
+    const expectedArmatureLocalIbm = mat4Multiply(invScaleMat, mat4Multiply(baseIbm, relMat));
+    if (!ibmMatricesCompatible(donorIbm, baseIbm) && !ibmMatricesCompatible(donorIbm, expectedArmatureLocalIbm)) {
+      throw new Error(
+        `Donor clip "${clipLabel}" inverseBindMatrices space mismatch on node "${donorNode.getName()}"`,
+      );
+    }
+  }
+}
+
+interface ResolvedDonorMapping {
+  readonly nodeMap: Map<GltfNode, GltfNode>;
+  readonly rootCtx: RootSimilarityContext;
 }
 
 function buildStrictBaseNodeResolver(baseDoc: Document) {
   const baseNodes = baseDoc.getRoot().listNodes();
   const baseParentMap = buildParentMap(baseDoc);
+  const baseSkeletonRoots = findSkeletonRootNodes(baseDoc, baseParentMap);
   const baseSkinJointSet = new Set<GltfNode>();
   for (const skin of baseDoc.getRoot().listSkins()) {
     for (const joint of skin.listJoints()) baseSkinJointSet.add(joint);
@@ -219,9 +429,11 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
   return (
     donorDoc: Document,
     donorTargets: ReadonlySet<GltfNode>,
+    sourceChannels: readonly ReturnType<ReturnType<Document["createAnimation"]>["listChannels"]>[number][],
     clipLabel: string,
-  ): Map<GltfNode, GltfNode> => {
+  ): ResolvedDonorMapping => {
     const donorParentMap = buildParentMap(donorDoc);
+    const donorSkeletonRoots = findSkeletonRootNodes(donorDoc, donorParentMap);
     const donorSkinJointSet = new Set<GltfNode>();
     for (const skin of donorDoc.getRoot().listSkins()) {
       for (const joint of skin.listJoints()) donorSkinJointSet.add(joint);
@@ -287,10 +499,96 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       reverseMap.set(chosen, donorNode);
     }
 
+    // Compute relative similarity transform between donor's skeleton root parent (e.g. Z-up 0.1x Armature)
+    // and baseDoc's skeleton root parent, plus fallback child bone translation length ratio.
+    let relRot: Quat = [0, 0, 0, 1];
+    let relScale = 1;
+    let relTrans: Vec3 = [0, 0, 0];
+    let hasRootMismatch = false;
+    let hasAncestorUniformTransform = false;
+    let matchedRootBase: GltfNode | undefined;
+    let matchedRootDonor: GltfNode | undefined;
+    for (const [dNode, bNode] of map) {
+      if (baseSkeletonRoots.has(bNode) || donorSkeletonRoots.has(dNode)) {
+        matchedRootBase = bNode;
+        matchedRootDonor = dNode;
+        break;
+      }
+    }
+    if (matchedRootBase && matchedRootDonor) {
+      const baseAnc = getAncestorSimilarityTransform(matchedRootBase, baseParentMap);
+      const donorAnc = getAncestorSimilarityTransform(matchedRootDonor, donorParentMap);
+      const invBaseRot = quatConjugate(baseAnc.rotation);
+      relRot = quatMultiply(invBaseRot, donorAnc.rotation);
+      relScale = donorAnc.scale / (baseAnc.scale > 1e-8 ? baseAnc.scale : 1);
+      const baseScaleSafe = baseAnc.scale > 1e-8 ? baseAnc.scale : 1;
+      const diffT: Vec3 = [
+        donorAnc.translation[0] - baseAnc.translation[0],
+        donorAnc.translation[1] - baseAnc.translation[1],
+        donorAnc.translation[2] - baseAnc.translation[2],
+      ];
+      relTrans = rotateVecByQuat(
+        [
+          diffT[0] / baseScaleSafe,
+          diffT[1] / baseScaleSafe,
+          diffT[2] / baseScaleSafe,
+        ],
+        invBaseRot,
+      );
+      const ancMismatch =
+        Math.abs(relScale - 1) > 1e-3 ||
+        quatAngleDiff(relRot, [0, 0, 0, 1]) > 1e-3 ||
+        Math.hypot(...relTrans) > 1e-4;
+      if (ancMismatch && baseAnc.uniformScale && donorAnc.uniformScale) {
+        hasRootMismatch = true;
+        hasAncestorUniformTransform = true;
+      }
+    }
+
+    // Also measure child-bone translation ratio in case donor baked Armature scale without a parent node.
+    const childScaleRatios: number[] = [];
+    let hasRootTranslationChannel = false;
+    for (const ch of sourceChannels) {
+      if (ch.getTargetPath() !== "translation") continue;
+      const dNode = ch.getTargetNode();
+      const bNode = dNode ? map.get(dNode) : undefined;
+      if (!dNode || !bNode) continue;
+      if (bNode === matchedRootBase || baseSkeletonRoots.has(bNode)) {
+        hasRootTranslationChannel = true;
+        continue;
+      }
+      const arr = ch.getSampler()?.getOutput()?.getArray();
+      if (!(arr instanceof Float32Array) || arr.length < 3) continue;
+      const bt = bNode.getTranslation();
+      const lenBase = Math.hypot(bt[0], bt[1], bt[2]);
+      const lenAnim = Math.hypot(arr[0]!, arr[1]!, arr[2]!);
+      if (lenBase > 1e-5 && lenAnim > 1e-5) {
+        childScaleRatios.push(lenBase / lenAnim);
+      }
+    }
+    if (childScaleRatios.length >= 2) {
+      childScaleRatios.sort((a, b) => a - b);
+      const medianRatio = childScaleRatios[Math.floor(childScaleRatios.length / 2)]!;
+      if (Math.abs(relScale - 1) <= 1e-3 && Math.abs(medianRatio - 1) > 0.02) {
+        relScale = medianRatio;
+        hasRootMismatch = true;
+      }
+    }
+
+    const rootCtx: RootSimilarityContext = {
+      hasRootMismatch,
+      relRot,
+      relScale,
+      relTrans,
+      matchedRootBase,
+      baseSkeletonRoots,
+    };
+
     // Verify direct-parent hierarchy, ancestor consistency, and bind-pose local TRS / IBM spatial compatibility.
     for (const [donorNode, baseNode] of map.entries()) {
       const donorParent = donorParentMap.get(donorNode) ?? null;
       const baseParent = baseParentMap.get(baseNode) ?? null;
+      const isRootTarget = baseNode === matchedRootBase || baseSkeletonRoots.has(baseNode);
       if (donorParent && map.has(donorParent)) {
         const mappedParent = map.get(donorParent)!;
         if (mappedParent !== baseParent) {
@@ -310,7 +608,9 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
             `Donor clip "${clipLabel}" hierarchy mismatch: "${donorNode.getName()}" direct parent is "${donorParent.getName()}" in donor, but "${baseParent.getName()}" in base`,
           );
         }
-        assertNodeLocalRotationScaleCompatible(donorParent, baseParent, "parent", clipLabel);
+        if (parentIsBone || !(isRootTarget && hasAncestorUniformTransform)) {
+          assertNodeLocalRotationScaleCompatible(donorParent, baseParent, "parent", clipLabel);
+        }
       } else if ((donorParent === null) !== (baseParent === null)) {
         const nonNullParent = donorParent ?? baseParent!;
         const nonNullNorm = cleanBoneKey(nonNullParent.getName().trim());
@@ -326,8 +626,9 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
         const pq = nonNullParent.getRotation();
         const ps = nonNullParent.getScale();
         if (
-          quatAngleDiff(pq, [0, 0, 0, 1]) > 0.05 ||
-          ps.some((v) => Math.abs(v - 1) > 1e-3)
+          !(isRootTarget && hasAncestorUniformTransform) &&
+          (quatAngleDiff(pq, [0, 0, 0, 1]) > 0.05 ||
+            ps.some((v) => Math.abs(v - 1) > 1e-3))
         ) {
           throw new Error(
             `Donor clip "${clipLabel}" parent space mismatch on "${nonNullParent.getName()}" for "${donorNode.getName()}"`,
@@ -341,6 +642,9 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
         donorSkinIbmByNode.get(donorNode),
         baseSkinIbmByNode.get(baseNode),
         clipLabel,
+        rootCtx,
+        isRootTarget,
+        hasRootTranslationChannel,
       );
 
       const baseChain = getAncestorNormChain(baseNode, baseParentMap);
@@ -372,7 +676,7 @@ function buildStrictBaseNodeResolver(baseDoc: Document) {
       }
     }
 
-    return map;
+    return { nodeMap: map, rootCtx };
   };
 }
 
@@ -440,7 +744,7 @@ export async function mergeGlbAnimations(
       donorTargets.add(donorTarget);
     }
 
-    const nodeMap = resolveNodeMap(donorDoc, donorTargets, desiredName);
+    const { nodeMap, rootCtx } = resolveNodeMap(donorDoc, donorTargets, channels, desiredName);
     const clonedAccessors = new Map<Accessor, Accessor>();
     const cloneAccessor = (src: Accessor, label: string, checkTimestamps = false): Accessor => {
       const cached = clonedAccessors.get(src);
@@ -527,7 +831,61 @@ export async function mergeGlbAnimations(
         }
 
         const inputCopy = cloneAccessor(srcInput, `${desiredName}_times`, true);
-        const outputCopy = cloneAccessor(srcOutput, `${desiredName}_${targetPath}`, false);
+        const isRootTarget = baseTarget === rootCtx.matchedRootBase || rootCtx.baseSkeletonRoots.has(baseTarget);
+        const needsOutputTransform =
+          rootCtx.hasRootMismatch &&
+          (targetPath === "translation" || (isRootTarget && targetPath === "rotation"));
+        let outputCopy: Accessor;
+        if (needsOutputTransform) {
+          const srcArr = srcOutput.getArray();
+          if (!srcArr || srcArr.length === 0) {
+            throw new Error(`Donor clip "${desiredName}" has empty animation accessor (${desiredName}_${targetPath})`);
+          }
+          if (srcArr instanceof Float32Array && srcArr.some((v) => !Number.isFinite(v))) {
+            throw new Error(`Donor clip "${desiredName}" has non-finite animation values (${desiredName}_${targetPath})`);
+          }
+          const transformed = new Float32Array(srcArr.length);
+          const isCubic = interpolation === "CUBICSPLINE";
+          if (targetPath === "translation") {
+            for (let i = 0, idx = 0; i < srcArr.length; i += 3, idx++) {
+              const sx = Number(srcArr[i]!) * rootCtx.relScale;
+              const sy = Number(srcArr[i + 1]!) * rootCtx.relScale;
+              const sz = Number(srcArr[i + 2]!) * rootCtx.relScale;
+              if (isRootTarget) {
+                const rv = rotateVecByQuat([sx, sy, sz], rootCtx.relRot);
+                const applyTrans = !isCubic || idx % 3 === 1;
+                transformed[i] = rv[0] + (applyTrans ? rootCtx.relTrans[0] : 0);
+                transformed[i + 1] = rv[1] + (applyTrans ? rootCtx.relTrans[1] : 0);
+                transformed[i + 2] = rv[2] + (applyTrans ? rootCtx.relTrans[2] : 0);
+              } else {
+                transformed[i] = sx;
+                transformed[i + 1] = sy;
+                transformed[i + 2] = sz;
+              }
+            }
+          } else if (targetPath === "rotation" && isRootTarget) {
+            for (let i = 0; i < srcArr.length; i += 4) {
+              const rq = quatMultiply(rootCtx.relRot, [
+                Number(srcArr[i]!),
+                Number(srcArr[i + 1]!),
+                Number(srcArr[i + 2]!),
+                Number(srcArr[i + 3]!),
+              ]);
+              transformed[i] = rq[0];
+              transformed[i + 1] = rq[1];
+              transformed[i + 2] = rq[2];
+              transformed[i + 3] = rq[3];
+            }
+          }
+          outputCopy = baseDoc
+            .createAccessor(`${desiredName}_${targetPath}`)
+            .setType(srcOutput.getType())
+            .setNormalized(srcOutput.getNormalized())
+            .setArray(transformed)
+            .setBuffer(buffer);
+        } else {
+          outputCopy = cloneAccessor(srcOutput, `${desiredName}_${targetPath}`, false);
+        }
 
         const destSampler = baseDoc
           .createAnimationSampler()

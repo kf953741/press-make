@@ -2735,6 +2735,55 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
       status: "eligible-for-scene-review",
       issues: [],
     });
+
+    // 7) Accepts and forwards rigging/animation options (rig, posePreset, animationPreset, animationPresets, animationActions, animationPrompts, animationInPlace)
+    const rigRequest = {
+      ...baseReq,
+      idempotencyKey: "op-voxa-rig",
+      prompt: "Stylized chibi racing driver",
+      assetProfile: "animated-humanoid" as const,
+      posePreset: "t-pose" as const,
+      rig: true,
+      animationPreset: "idle",
+      animationPresets: ["idle", "drive"],
+      animationActions: { idle: "idle", move: "Seated kart driving steering" },
+      animationPrompts: [{ clipName: "drive", prompt: "Seated kart driving steering wheel" }],
+      animationInPlace: true,
+    };
+    expect(model3dRequestSchema.safeParse(rigRequest).success).toBe(true);
+    expect(
+      model3dRequestSchema.safeParse({
+        ...rigRequest,
+        posePreset: "invalid-pose",
+      }).success,
+    ).toBe(false);
+    expect(
+      model3dRequestSchema.safeParse({
+        ...rigRequest,
+        unknownRigField: 123,
+      }).success,
+    ).toBe(false);
+
+    await invoke(IPC_CHANNELS.generateModel3dAsset, rigRequest);
+    expect(generateModel3d).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        projectId: "proj-i23d",
+        idempotencyKey: "op-voxa-rig",
+        assetProfile: "animated-humanoid",
+        posePreset: "t-pose",
+        rig: true,
+        animationPreset: "idle",
+        animationPresets: ["idle", "drive"],
+        animationActions: { idle: "idle", move: "Seated kart driving steering" },
+        animationPrompts: [{ clipName: "drive", prompt: "Seated kart driving steering wheel" }],
+        animationInPlace: true,
+        collectionOptions: expect.objectContaining({
+          assetProfile: "animated-humanoid",
+          posePreset: "t-pose",
+        }),
+      }),
+      expect.any(AbortSignal),
+    );
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });
