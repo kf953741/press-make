@@ -159,6 +159,7 @@ export interface StagePointEditAttachmentResult {
   readonly sample: StagePointEditSample;
   readonly captureStartedAtMs?: number;
   readonly selectionEndedAtMs?: number;
+  readonly cropMs?: number;
   readonly croppedPngDataUrl: string;
   readonly stableObjectRef?: StableObjectRef;
   readonly verifiedEntityBinding?: VerifiedPointEditEntityBinding;
@@ -1506,16 +1507,21 @@ export function createStagePointEditController(
         rejectStale(seq);
         return false;
       }
-      const after = before ? await deps.readBridgeFrame() : null;
+      let after = before ? await deps.readBridgeFrame() : null;
+      if (before && !after && isSessionStillValid(expected) && frameGeometryMatches()) {
+        // A missed reply after compositor readback does not establish a layout change.
+        // Qualify the screenshot against the next actual frame before permitting a direct pick.
+        after = await deps.readBridgeFrame();
+      }
       if (!isSessionStillValid(expected) || !frameGeometryMatches() ||
-          (reported && JSON.stringify(reported) !== JSON.stringify(after?.viewport.contentRect))) {
+          (reported && after && JSON.stringify(reported) !== JSON.stringify(after.viewport.contentRect))) {
         rejectStale(seq);
         return false;
       }
       deps.stageFrameBox.classList.remove("point-edit-capturing");
       const objectListIncomplete = (before && !hasCompleteStageObjectList(before)) || (after && !hasCompleteStageObjectList(after));
       const projection = before && after && matchesStablePointEditProjection(after, before) ? after : null;
-      const projectionChangedDuringCapture = Boolean(before && after && !projection && !objectListIncomplete);
+      const projectionChangedDuringCapture = Boolean(before && !projection && !objectListIncomplete);
       if (!capture.dataUrl || !capture.boundsCss) throw new Error("无法截取当前游戏画面");
       const bounds = capture.boundsCss;
       const captureRect = { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height };
@@ -1615,6 +1621,7 @@ export function createStagePointEditController(
     // A crop error may exit before the read is awaited.
     void firstFrameRequest?.catch(() => {});
     let croppedPngDataUrl: string;
+    const cropStartedAtMs = performance.now();
     try {
       const layout = mapNormalizedRectToImageCrop({
         normalizedRect: selection.normalizedRect,
@@ -1636,6 +1643,7 @@ export function createStagePointEditController(
       });
       return;
     }
+    const cropMs = performance.now() - cropStartedAtMs;
 
     if (firstFrameRequest && point && projection) {
       const bindHit = (hit: ProjectedStageObject | null, frame: StageProjectionSnapshot): typeof resolvedHit => {
@@ -1753,6 +1761,7 @@ export function createStagePointEditController(
       sample,
       captureStartedAtMs: activeSession.captureStartedAtMs,
       selectionEndedAtMs,
+      cropMs,
       croppedPngDataUrl,
       ...(selectedMatch ? { stableObjectRef: selectedMatch.stableObjectRef } : {}),
       ...(verifiedEntityBinding ? { verifiedEntityBinding } : {}),

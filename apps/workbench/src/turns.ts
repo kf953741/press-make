@@ -99,6 +99,7 @@ export interface LocalEditDiagnostics {
   coldProjectionSyncCount: number;
   lastColdProjectionSyncMs: number | null;
   lastPointToLabelMs: number | null;
+  lastPointPhases: { cropMs: number | null; frameAndCropMs: number; attachAndSyncMs: number } | null;
 }
 
 function extractUnappliedParamConflicts(
@@ -960,6 +961,7 @@ export function createTurnController(context: TurnControllerContext) {
     coldProjectionSyncCount: 0,
     lastColdProjectionSyncMs: null,
     lastPointToLabelMs: null,
+    lastPointPhases: null,
   };
   const getLocalEditDiagnostics = (): LocalEditDiagnostics => ({ ...localEditDiagnostics });
   const resetLocalEditDiagnostics = (): void => {
@@ -972,6 +974,7 @@ export function createTurnController(context: TurnControllerContext) {
     localEditDiagnostics.coldProjectionSyncCount = 0;
     localEditDiagnostics.lastColdProjectionSyncMs = null;
     localEditDiagnostics.lastPointToLabelMs = null;
+    localEditDiagnostics.lastPointPhases = null;
   };
   if (typeof globalThis !== "undefined") {
     (globalThis as Record<string, unknown>).__PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__ = {
@@ -4273,6 +4276,7 @@ export function createTurnController(context: TurnControllerContext) {
   function attachPointEditSample(
     result: StagePointEditAttachmentResult,
   ): { ok: true } | { ok: false; reason: string } {
+    const attachStartedAtMs = performance.now();
     const { sample } = result;
     const preview = stage.getCurrentPreview();
     if (projectState.projectSwitching || sample.projectSessionId !== projectState.snapshot?.projectSessionId ||
@@ -4339,7 +4343,13 @@ export function createTurnController(context: TurnControllerContext) {
     renderComposerAttachments();
     const recordLabelTiming = () => {
       if (result.selectionEndedAtMs !== undefined) {
-        localEditDiagnostics.lastPointToLabelMs = Math.round((performance.now() - result.selectionEndedAtMs) * 100) / 100;
+        const labelAtMs = performance.now();
+        localEditDiagnostics.lastPointToLabelMs = Math.round((labelAtMs - result.selectionEndedAtMs) * 100) / 100;
+        localEditDiagnostics.lastPointPhases = {
+          cropMs: result.cropMs === undefined ? null : Math.round(result.cropMs * 100) / 100,
+          frameAndCropMs: Math.round((attachStartedAtMs - result.selectionEndedAtMs) * 100) / 100,
+          attachAndSyncMs: Math.round((labelAtMs - attachStartedAtMs) * 100) / 100,
+        };
       }
     };
     if (

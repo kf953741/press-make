@@ -402,6 +402,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       );
       const onAttachSample = vi.fn((_result: StagePointEditAttachmentResult) => true);
       const showToast = vi.fn();
+      const readBridgeFrame = vi.fn(async () => currentProjection);
       const { createCanvas } = makeFakeCropCanvasFactory();
 
       const controller = createStagePointEditController({
@@ -418,7 +419,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         getActiveTab: () => activeTab,
         getMountGeneration: () => mountGeneration,
         getCurrentPreview: () => currentPreview,
-        readBridgeFrame: async () => currentProjection,
+        readBridgeFrame,
         pickBridgeObject,
         captureStageFrame,
         onAttachSample,
@@ -439,6 +440,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         onAttachSample,
         showToast,
         captureStageFrame,
+        readBridgeFrame,
         pickBridgeObject,
         getProjection: () => currentProjection,
         resolveCapture: async (v: string | null) => {
@@ -579,6 +581,27 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(h.pickBridgeObject).not.toHaveBeenCalled();
       expect(h.onAttachSample).not.toHaveBeenCalled();
       expect(h.showToast).toHaveBeenCalledWith("画面或项目已变化，请重新选取。", 3200);
+      h.controller.dispose();
+    });
+
+    it("checks another real projection after a missing post-capture frame and rejects a changed viewport", async () => {
+      const h = buildControllerHarness();
+      const projection = h.getProjection()!;
+      h.readBridgeFrame.mockResolvedValueOnce(projection).mockResolvedValueOnce(null);
+      const opening = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+      expect(h.readBridgeFrame).toHaveBeenCalledTimes(3);
+      h.controller.cancel();
+
+      h.readBridgeFrame.mockResolvedValueOnce(projection).mockResolvedValueOnce(null).mockResolvedValueOnce({
+        ...projection,
+        viewport: { ...projection.viewport, contentRect: { x: 0, y: 0, width: 799, height: 450 } },
+      });
+      const openingChangedViewport = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await openingChangedViewport).toBe(false);
+      expect(h.onAttachSample).not.toHaveBeenCalled();
       h.controller.dispose();
     });
 

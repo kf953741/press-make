@@ -179,6 +179,7 @@ interface LocalEditDiagnosticsLike {
   coldProjectionSyncCount: number;
   lastColdProjectionSyncMs: number | null;
   lastPointToLabelMs: number | null;
+  lastPointPhases: { cropMs: number | null; frameAndCropMs: number; attachAndSyncMs: number } | null;
 }
 
 interface WorkbenchTestApi {
@@ -2422,11 +2423,14 @@ describe("Lane R6-B: Original 2D/3D second-sentence real declaration E2E (Built 
         const cwAck = await cwHarness.submitComposerAndAwaitLiveAck("把这个改成天蓝色");
         const hostCalls = await cwHarness.page.evaluate(() =>
           (window as unknown as { __PM_E2E_COMPOSER_TIMING__: ComposerTiming }).__PM_E2E_COMPOSER_TIMING__.hostCalls);
+        const pointPhases = await cwHarness.page.evaluate(() =>
+          (window as unknown as { __PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__: { get: () => LocalEditDiagnosticsLike } })
+            .__PRESSMAKE_LOCAL_EDIT_DIAGNOSTICS__.get().lastPointPhases);
         console.info(
           `[R6-B E2E Clockwork-Regression] renderer=${timingGate.renderer} gate=${timingGate.tier} | ` +
             `gear-a clickToLabel=${cwClick.clickToVisibleLabelMs}ms (<=${timingGate.clickLabelMs}ms) | ` +
             `submitToHostAck=${cwAck.submitToHostAckMs}ms (<=${timingGate.submitAckMs}ms) | legacyUndeclaredFallback=ok | ` +
-            `hostCalls=${JSON.stringify(hostCalls)}`,
+            `pointPhases=${JSON.stringify(pointPhases)} | hostCalls=${JSON.stringify(hostCalls)}`,
         );
         expect(cwClick.clickToVisibleLabelMs).toBeLessThanOrEqual(timingGate.clickLabelMs);
         expect(cwAck.submitToHostAckMs).toBeLessThanOrEqual(timingGate.submitAckMs);
