@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<!-- this bundle carries no music: src/play.js reads this and keeps every track off -->
+<meta name="fb-music" content="off">
+<title>极雪御行 · Alpine Drift</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#f4f2eb">
+<link rel="stylesheet" href="/assets/fb/play.css">
+<link rel="stylesheet" href="./assets/style.css">
+<style id="fb-ui-css">
+#fb-ui, .fb-ui {
+  --ink: #0a0d22; --ink-rgb: 10, 13, 34;
+  --ice: #7fe9ff; --ice-hi: #dcf9ff; --ice-rgb: 127, 233, 255;
+  --ember: #ff8a3c; --ember-hi: #ffd08a; --ember-rgb: 255, 138, 60;
+  --paper: #f4f7ff; --red: #ff4658;
+  --accent: var(--ice); --accent-rgb: var(--ice-rgb);
+  --fd: "Avenir Next Condensed", "DIN Condensed", "Barlow Condensed", "Roboto Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --ft: "Avenir Next", "Helvetica Neue", "Segoe UI", system-ui, sans-serif;
+  --out: cubic-bezier(.16, 1, .3, 1);
+  --halo: 1px 0 0 rgba(var(--ink-rgb), .5), -1px 0 0 rgba(var(--ink-rgb), .5), 0 1px 0 rgba(var(--ink-rgb), .62), 0 -1px 0 rgba(var(--ink-rgb), .4), 0 0 .4em rgba(var(--ink-rgb), .8), 0 0 1.1em rgba(var(--ink-rgb), .5);
+  position: fixed; inset: 0; z-index: 20; overflow: hidden; pointer-events: none;
+  font: 500 clamp(10px, min(1.7778vh, 1.1111vw), 30px)/1.2 var(--ft);
+  color: var(--paper); user-select: none; -webkit-user-select: none;
+  -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums lining-nums;
+  contain: strict;
+}
+.fb-ui.is-desert { --accent: var(--ember); --accent-rgb: var(--ember-rgb); }
+.fb-ui * { box-sizing: border-box; margin: 0; padding: 0; }
+.fb-ui svg { display: block; overflow: visible; }
+.fb-label { font: 700 .68em/1 var(--ft); letter-spacing: .26em; text-transform: uppercase; color: rgba(244, 247, 255, .94); text-shadow: var(--halo); white-space: nowrap; }
+
+/* ------------------------------------------------------------------ full-screen layers */
+.fb-layer { position: absolute; inset: 0; }
+.fb-streaks { opacity: 0; will-change: opacity; -webkit-mask-image: radial-gradient(ellipse 62% 62% at 50% 52%, transparent 58%, #000 100%); mask-image: radial-gradient(ellipse 62% 62% at 50% 52%, transparent 58%, #000 100%); }
+.fb-streaks i { position: absolute; left: -15%; top: -15%; width: 130%; height: 130%; background-size: 100% 100%; background-position: center; will-change: transform, opacity; animation: fb-streak .5s linear infinite; }
+.fb-streaks i + i { animation-delay: -.25s; }
+@keyframes fb-streak { 0% { transform: scale(.82) rotate(.001deg); opacity: 0; } 30% { opacity: 1; } 100% { transform: scale(1.32) rotate(.001deg); opacity: 0; } }
+.fb-wash { opacity: 0; will-change: opacity, transform; background: linear-gradient(115deg, transparent 20%, rgba(var(--ice-rgb), .55) 42%, rgba(var(--ice-rgb), .2) 58%, transparent 80%); width: 220%; left: -60%; mix-blend-mode: screen; }
+.fb-wash.is-ember { background: linear-gradient(115deg, transparent 20%, rgba(var(--ember-rgb), .6) 42%, rgba(var(--ember-rgb), .22) 58%, transparent 80%); }
+.fb-tint { opacity: 0; will-change: opacity; }
+.fb-tint.is-ice { background: radial-gradient(ellipse 75% 75% at 50% 50%, transparent 55%, rgba(var(--ice-rgb), .5) 130%); }
+.fb-tint.is-ember { background: radial-gradient(ellipse 75% 75% at 50% 50%, transparent 55%, rgba(var(--ember-rgb), .55) 130%); }
+.fb-flash { opacity: 0; will-change: opacity; background: radial-gradient(ellipse 70% 46% at 50% 100%, rgba(255, 255, 255, .85), rgba(255, 255, 255, 0) 70%); }
+.fb-heatwarn { opacity: 0; will-change: opacity; background: radial-gradient(ellipse 80% 80% at 50% 50%, transparent 62%, rgba(255, 70, 88, .42) 125%); }
+
+/* ------------------------------------------------------------------------------- HUD */
+.fb-hud { position: absolute; inset: 0; opacity: 0; transition: opacity .6s var(--out); will-change: transform, opacity; }
+.fb-hud.is-on { opacity: 1; }
+.fb-objective { position: absolute; left: 50%; top: 5.9em; width: 44em; margin-left: -22em; display: flex; align-items: center; justify-content: center; gap: 1.1em; opacity: 0; will-change: transform, opacity; }
+.fb-objective span { font: 700 .98em/1 var(--ft); letter-spacing: .28em; text-indent: .28em; text-transform: uppercase; text-shadow: var(--halo); white-space: nowrap; padding: .55em 1.1em .5em; background: linear-gradient(90deg, rgba(var(--ink-rgb), 0), rgba(var(--ink-rgb), .5) 18%, rgba(var(--ink-rgb), .5) 82%, rgba(var(--ink-rgb), 0)); }
+.fb-objective i { width: 3.4em; height: 2px; background: linear-gradient(90deg, transparent, var(--accent)); }
+.fb-objective i:last-child { transform: scaleX(-1); }
+
+.fb-combo { position: absolute; right: 0; top: 17.5em; width: 24em; padding-right: 2.25em; text-align: right; opacity: 0; will-change: transform, opacity; }
+.fb-combo-total { display: flex; justify-content: flex-end; align-items: baseline; gap: .5em; padding: .35em 2.25em .1em 0; margin-right: -2.25em; background: linear-gradient(90deg, rgba(var(--ink-rgb), 0), rgba(var(--ink-rgb), .5) 45%); }
+.fb-combo-pts { font: 700 2.6em/1 var(--fd); letter-spacing: .02em; color: #fff; text-shadow: var(--halo); transform-origin: 100% 70%; will-change: transform; }
+.fb-combo-mult { font: 800 1.5em/1 var(--fd); color: var(--ink); background: var(--accent); padding: .12em .34em .06em; transform: skewX(-12deg); transform-origin: 50% 100%; box-shadow: 0 0 0 1px rgba(var(--ink-rgb), .5), 0 0 .9em rgba(var(--accent-rgb), .45); will-change: transform; }
+.fb-combo-timer { position: relative; height: 3px; background: rgba(var(--ink-rgb), .7); margin-right: -2.25em; }
+.fb-combo-timer i { position: absolute; inset: 0; background: linear-gradient(90deg, var(--ember), var(--ice)); transform-origin: 100% 50%; will-change: transform; }
+.fb-combo-lines { position: absolute; right: 0; bottom: 100%; width: 100%; height: 0; margin-bottom: .35em; }
+.fb-trick { position: absolute; right: 0; bottom: 0; white-space: nowrap; opacity: 0; transition: transform .35s var(--out), opacity .35s linear; will-change: transform, opacity; }
+.fb-trick-in { display: flex; justify-content: flex-end; align-items: center; gap: .8em; height: 1.62em; padding: .12em 2.25em 0 3em; background: linear-gradient(90deg, rgba(var(--ink-rgb), 0), rgba(var(--ink-rgb), .46) 3em); will-change: transform, opacity; }
+.fb-trick .n { font: 700 1.2em/1.1 var(--fd); letter-spacing: .1em; text-transform: uppercase; text-shadow: var(--halo); }
+.fb-trick .p { font: 700 1em/1.1 var(--fd); letter-spacing: .04em; color: rgba(244, 247, 255, .9); text-shadow: var(--halo); min-width: 3.2em; }
+.fb-trick.is-own .n { color: var(--ice-hi); }
+.fb-ui.is-desert .fb-trick.is-own .n { color: var(--ember-hi); }
+.fb-fly { position: absolute; right: .865em; top: 6.87em; /* in its own 2.6em: 2.25 / 17.85 root em */ font: 700 2.6em/1 var(--fd); letter-spacing: .02em; color: #fff; text-shadow: var(--halo), 0 0 .5em var(--accent); opacity: 0; transform-origin: 100% 50%; will-change: transform, opacity; white-space: nowrap; }
+.fb-combo.is-lost .fb-combo-pts { color: var(--red); }
+
+/* altitude ribbon (left, in flight only) */
+.fb-alt { position: absolute; left: 0; top: 50%; width: 15em; height: 21em; margin-top: -11.5em; opacity: 0; transform: translateX(-1.2em); transition: opacity .45s linear, transform .6s var(--out); will-change: transform, opacity; }
+.fb-alt::before { content: ""; position: absolute; left: 0; top: -7em; bottom: -7em; width: 100%; background: linear-gradient(90deg, rgba(var(--vig-rgb), .46), rgba(var(--vig-rgb), .26) 55%, rgba(var(--vig-rgb), 0)); -webkit-mask-image: linear-gradient(180deg, transparent, #000 30%, #000 70%, transparent); mask-image: linear-gradient(180deg, transparent, #000 30%, #000 70%, transparent); }
+.fb-alt.is-on { opacity: 1; transform: none; }
+.fb-alt-line { position: absolute; left: 6.6em; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: rgba(244, 247, 255, .92); }
+.fb-alt-ticks { position: absolute; left: 6.6em; top: 0; bottom: 0; width: .55em; background: repeating-linear-gradient(0deg, rgba(244, 247, 255, .75) 0, rgba(244, 247, 255, .75) 1px, transparent 1px, transparent 6.135%); background-position: 0 100%; }
+.fb-alt-mark { position: absolute; left: 0; width: 6.6em; display: flex; align-items: center; justify-content: flex-end; gap: .55em; height: 0; }
+.fb-alt-mark i { display: block; width: .9em; height: 2px; background: #fff; }
+.fb-alt-mark span { font: 700 .58em/1 var(--ft); letter-spacing: .26em; color: rgba(244, 247, 255, .92); text-shadow: var(--halo); }
+.fb-alt-axis { top: 0; } .fb-alt-axis i { width: .66em; height: .66em; margin-right: -.33em; border-radius: 50%; background: #fff3c4; box-shadow: 0 0 .7em #ffc84a, 0 0 0 1px rgba(var(--ink-rgb), .5); }
+.fb-alt-ceil { top: 14%; } .fb-alt-ceil i { background: repeating-linear-gradient(90deg, #fff 0, #fff 3px, transparent 3px, transparent 5px); }
+.fb-alt-gnd { bottom: 0; top: auto; }
+.fb-alt-fade { position: absolute; left: 6.6em; top: 0; height: 14%; width: .55em; background: linear-gradient(180deg, rgba(255, 200, 74, .85), rgba(255, 200, 74, 0)); }
+.fb-alt-ground { position: absolute; left: 6.6em; bottom: 0; width: .95em; height: 100%; transform-origin: 50% 100%; will-change: transform; background: repeating-linear-gradient(135deg, var(--accent) 0, var(--accent) 2px, rgba(var(--accent-rgb), .3) 2px, rgba(var(--accent-rgb), .3) 5px); border-top: 2px solid #fff; }
+.fb-alt-me { position: absolute; left: 0; top: 0; width: 100%; height: 100%; will-change: transform; }
+.fb-alt-me svg { position: absolute; left: 6.75em; top: -.6em; width: 1.2em; height: 1.2em; color: #fff; }
+.fb-alt-val { position: absolute; left: 4.9em; top: -.52em; font: 700 1.7em/1 var(--fd); letter-spacing: .03em; text-shadow: var(--halo); white-space: nowrap; }
+.fb-alt-val small { font: 700 .4em/1 var(--ft); letter-spacing: .22em; margin-left: .4em; color: rgba(244, 247, 255, .9); }
+
+.fb-heat { position: absolute; left: 50%; bottom: 1.75em; width: 30em; margin-left: -15em; }
+/* ring chain pips */
+.fb-pips { display: flex; align-items: center; justify-content: center; gap: .46em; height: 1em; margin-bottom: 1.15em; opacity: 0; transform: translateY(.4em); transition: opacity .35s linear, transform .5s var(--out); will-change: transform, opacity; }
+.fb-pips.is-on { opacity: 1; transform: none; }
+.fb-pip { width: .86em; height: .86em; border-radius: 50%; border: 2px solid #fff; background: rgba(var(--ink-rgb), .7); box-shadow: 0 0 0 1px rgba(var(--ink-rgb), .5); display: none; will-change: transform; position: relative; }
+.fb-pip.is-used { display: block; }
+.fb-pip.is-got { background: var(--ice); border-color: #fff; box-shadow: 0 0 .7em var(--ice), 0 0 0 1px rgba(var(--ink-rgb), .5); }
+.fb-pip.is-next::after { content: ""; position: absolute; inset: -.36em; border-radius: 50%; border: 1.5px solid #fff; animation: fb-pulse 1.1s var(--out) infinite; }
+@keyframes fb-pulse { 0% { transform: scale(.6); opacity: 1; } 100% { transform: scale(1.5); opacity: 0; } }
+.fb-pips.is-many .fb-pip { width: .6em; height: .6em; } .fb-pips.is-many { gap: .32em; }
+.fb-pips-n { font: 700 1.05em/1 var(--fd); letter-spacing: .08em; margin-left: .6em; text-shadow: var(--halo); }
+.fb-pips-l { margin-right: .6em; }
+
+/* key prompts */
+.fb-prompts { position: absolute; left: 50%; bottom: 7.4em; width: 40em; margin-left: -20em; display: flex; justify-content: center; gap: 1.8em; }
+.fb-prompt { display: none; align-items: center; gap: .65em; opacity: 0; will-change: transform, opacity; }
+.fb-prompt.is-used { display: flex; }
+.fb-key { font: 700 .86em/1 var(--fd); letter-spacing: .14em; color: var(--ink); background: #fff; padding: .46em .75em .32em; border-radius: .22em; box-shadow: 0 .16em 0 rgba(var(--ink-rgb), .7), 0 0 0 1px rgba(var(--ink-rgb), .5), 0 0 1em rgba(var(--ink-rgb), .5); }
+.fb-prompt span + span { font: 700 .86em/1 var(--ft); letter-spacing: .24em; text-transform: uppercase; text-shadow: var(--halo); }
+.fb-prompt.is-big { transform-origin: 50% 100%; }
+.fb-prompt.is-big .fb-key { font-size: 1.3em; background: var(--ember); box-shadow: 0 .16em 0 rgba(var(--ink-rgb), .7), 0 0 0 1px rgba(var(--ink-rgb), .5), 0 0 1.4em rgba(var(--ember-rgb), .8); }
+.fb-prompt.is-big span + span { font-size: 1.15em; }
+
+/* record toasts (left) */
+.fb-toasts { position: absolute; left: 0; top: 7.6em; width: 21em; }
+.fb-toast { position: absolute; left: 0; top: 0; min-width: 19em; padding: .7em 2.5em .6em 3.25em; opacity: 0; will-change: transform, opacity; transition: transform .45s var(--out); background: linear-gradient(90deg, rgba(var(--ink-rgb), .6), rgba(var(--ink-rgb), .42) 60%, rgba(var(--ink-rgb), 0)); }
+.fb-toast::before { content: ""; position: absolute; left: 2.25em; top: .7em; bottom: .6em; width: 3px; background: linear-gradient(180deg, var(--ember), var(--ice)); box-shadow: 0 0 .8em rgba(var(--ember-rgb), .6); }
+.fb-toast .k { font: 700 .64em/1 var(--ft); letter-spacing: .32em; color: var(--ember-hi); }
+.fb-toast .t { display: flex; align-items: baseline; gap: .7em; margin-top: .35em; white-space: nowrap; }
+.fb-toast .l { font: 700 .9em/1 var(--ft); letter-spacing: .2em; text-transform: uppercase; }
+.fb-toast .v { font: 700 2.1em/1 var(--fd); letter-spacing: .03em; color: #fff; }
+.fb-toast .s { font: 600 .68em/1 var(--ft); letter-spacing: .16em; color: rgba(244, 247, 255, .82); margin-top: .4em; text-transform: uppercase; }
+
+/* big callout (one at a time) */
+.fb-callout { position: absolute; left: 0; right: 0; top: 18.5%; text-align: center; opacity: 0; will-change: transform, opacity; }
+.fb-callout::before { content: ""; position: absolute; left: 0; right: 0; top: -.9em; bottom: -.9em; background: linear-gradient(90deg, rgba(var(--ink-rgb), 0) 21%, rgba(var(--ink-rgb), .46) 36%, rgba(var(--ink-rgb), .46) 64%, rgba(var(--ink-rgb), 0) 79%); -webkit-mask-image: linear-gradient(180deg, transparent, #000 34%, #000 66%, transparent); mask-image: linear-gradient(180deg, transparent, #000 34%, #000 66%, transparent); }
+.fb-callout > * { position: relative; }
+.fb-callout-kicker { font: 700 1.55em/1 var(--fd); letter-spacing: .3em; text-indent: .3em; text-transform: uppercase; color: #fff; text-shadow: var(--halo); will-change: transform, opacity; }
+.fb-callout-main { display: flex; align-items: center; justify-content: center; gap: 1.6em; margin-top: .45em; }
+.fb-callout-main i { width: 9em; height: 2px; background: linear-gradient(90deg, transparent, var(--c1, var(--ice))); transform-origin: 100% 50%; will-change: transform; }
+.fb-callout-main i.r { background: linear-gradient(270deg, transparent, var(--c2, var(--ice))); transform-origin: 0 50%; }
+.fb-callout-word { font: italic 800 5.6em/.95 var(--fd); letter-spacing: .05em; white-space: nowrap; padding: 0 .08em;
+  filter: drop-shadow(.03em .045em 0 rgba(var(--ink-rgb), .92)) drop-shadow(0 0 .2em rgba(var(--ink-rgb), .5)); will-change: transform; }
+.fb-callout-word b { display: inline-block; font-weight: 800; white-space: pre; background: linear-gradient(180deg, #fff 38%, var(--cl, #fff) 100%); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; padding: .06em .04em 0 0; will-change: transform, opacity; }
+.fb-callout-sub { margin-top: .65em; font: 700 1.25em/1 var(--fd); letter-spacing: .24em; text-indent: .24em; text-transform: uppercase; text-shadow: var(--halo); will-change: transform, opacity; }
+.fb-callout-sub em { font-style: normal; color: var(--c2, var(--ice)); }
+.fb-callout.is-wide .fb-callout-word { font-size: 4.6em; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fb-streaks, .fb-wash { display: none; }
+  .fb-pip.is-next::after { animation: none; }
+  .fb-trick, .fb-toast, .fb-alt, .fb-pips { transition-duration: .01s; }
+}
+</style>
+</head>
+<body>
+<canvas id="fb"></canvas>
+<div id="fb-ui" class="fb-ui" aria-hidden="true"></div>
+<div id="root"></div>
+<div id="dux" data-live="false"></div>
+
+<main id="game-shell" data-phase="menu">
+  <div id="three-root" aria-label="极雪御行游戏画面"></div>
+  <section class="lobby" id="welcome" aria-label="极雪御行 · 选择角色">
+    <header class="lobby-header">
+      <div class="wordmark"><i class="mountain" aria-hidden="true"></i><span lang="en">ALPINE<br>DRIFT<span>.</span></span></div>
+      <span class="game-title">极雪御行</span>
+      <div class="lobby-settings" data-gpu-only hidden>
+        <button type="button" data-setting="mute">声音</button>
+        <button type="button" data-setting="quality">画质</button>
+        <button type="button" data-setting="fullscreen">全屏</button>
+      </div>
+      <details class="controls">
+        <summary>操作<span aria-hidden="true">＋</span></summary>
+        <div class="control-guide">
+          <dl>
+            <div><dt>切弯</dt><dd><kbd>A</kbd> <kbd>D</kbd></dd></div>
+            <div><dt>跳跃</dt><dd><kbd data-jump-key>空格</kbd></dd></div>
+            <div><dt>喷气</dt><dd><kbd data-boost-key>Shift</kbd></dd></div>
+            <div><dt>换角色</dt><dd><kbd>1–6</kbd></dd></div>
+            <div><dt>暂停 / 重开</dt><dd><kbd>Esc</kbd> <kbd>R</kbd></dd></div>
+          </dl>
+        </div>
+      </details>
+    </header>
+
+    <div class="lobby-content">
+      <section class="rider-profile" aria-labelledby="rider-name">
+        <p class="section-label">选择滑手</p>
+        <div class="rider-identity" aria-live="polite">
+          <h1 id="rider-name">黑曜鸦影</h1>
+          <p id="rider-callsign" lang="en">CORVUS-X</p>
+        </div>
+        <dl class="loadout">
+          <div><dt>载具</dt><dd id="rider-board-name">黑曜绯红巨剑</dd></div>
+          <div><dt>推进器</dt><dd id="rider-pack-name">机械鸦翼推进器</dd></div>
+        </dl>
+        <div class="launch">
+          <button class="primary" id="btn-start" type="button" disabled>开始速降 <span aria-hidden="true">↗</span></button>
+          <p id="launch-status" role="status">正在准备赛道</p>
+        </div>
+      </section>
+      <figure class="rider-stage" aria-hidden="true">
+        <img id="rider-render" class="rider-render" alt="">
+        <img id="board-render" class="board-render" alt="">
+      </figure>
+    </div>
+
+    <nav id="title-roster-dock" class="roster-strip" aria-label="角色列表"></nav>
+  </section>
+
+  <div class="game-ui" id="playing-ui" hidden>
+    <header class="hud-top">
+      <div class="hud-route"><i class="mountain" aria-hidden="true"></i><div><b>极雪御行</b><time id="hud-clock">0:00.0</time></div></div>
+      <div class="hud-terrain" role="group" aria-label="地形"><strong id="hud-surface">雪地</strong></div>
+      <div class="hud-stats">
+        <div class="hud-score"><span>积分</span><strong id="hud-score">0</strong></div>
+        <button id="btn-pause" type="button" aria-label="暂停" title="暂停 · Esc">Ⅱ</button>
+      </div>
+    </header>
+    <div class="hud-bottom">
+      <div class="hud-speed">
+        <div><strong id="hud-speed">0</strong><span>KM/H</span></div>
+        <i id="hud-speed-track" class="speed-track" aria-hidden="true"></i>
+      </div>
+      <div class="hud-fuel">
+        <div><span>喷气燃料</span><output id="hud-fuel-value">100%</output></div>
+        <div id="hud-fuel-meter" class="fuel-track" role="meter" aria-label="喷气燃料" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i id="hud-fuel-bar"></i></div>
+      </div>
+      <button id="btn-roster-toggle" type="button" aria-haspopup="dialog" aria-controls="roster-drawer" aria-expanded="false">
+        <img id="hud-hero-avatar" alt=""><span id="hud-hero-chip">黑曜鸦影</span><span class="hud-swap">换角色</span>
+      </button>
+    </div>
+    <p class="toast" id="hud-toast" role="status" hidden></p>
+    <div class="touch-pad" id="touch-pad">
+      <div class="touch-cluster" role="group" aria-label="转向">
+        <button id="touch-left" data-move="left" type="button" aria-label="向左切弯">‹</button>
+        <button id="touch-right" data-move="right" type="button" aria-label="向右切弯">›</button>
+      </div>
+      <div class="touch-cluster" role="group" aria-label="跳跃与喷气">
+        <button id="touch-jump" data-move="jump" type="button">跳跃</button>
+        <button id="touch-boost" data-move="boost" type="button">喷气</button>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="roster-drawer" class="roster-drawer" aria-labelledby="roster-title">
+    <header><h2 id="roster-title">切换滑手</h2><button id="btn-roster-close" type="button" aria-label="关闭选人">×</button></header>
+    <div id="run-roster" class="roster-strip"></div>
+  </dialog>
+
+  <section id="end-panel" class="end" aria-labelledby="end-title" hidden>
+    <div class="panel">
+      <h2 id="end-title">已暂停</h2>
+      <dl id="run-summary" class="summary" hidden>
+        <div><dt>最高速度</dt><dd id="end-speed"></dd></div>
+        <div><dt>积分</dt><dd id="end-score"></dd></div>
+        <div><dt>用时</dt><dd id="end-time"></dd></div>
+      </dl>
+      <div class="panel-actions">
+        <button class="primary" id="btn-replay" type="button">继续速降 <span aria-hidden="true">↗</span></button>
+        <button id="btn-hud-restart" type="button">重开</button>
+        <button id="btn-back-roster" type="button">返回选人</button>
+      </div>
+      <div class="panel-settings" data-gpu-only hidden>
+        <button type="button" data-setting="mute">声音</button>
+        <button type="button" data-setting="quality">画质</button>
+        <button type="button" data-setting="fullscreen">全屏</button>
+      </div>
+    </div>
+  </section>
+  <section id="graphics-panel" class="graphics-panel" hidden>
+    <div>
+      <p id="graphics-message" role="status">正在恢复画面…</p>
+      <button id="btn-graphics-fallback" type="button" hidden>用兼容模式重新开始</button>
+    </div>
+  </section>
+</main>
+<script type="module" src="./assets/main.js"></script>
+</body>
+</html>

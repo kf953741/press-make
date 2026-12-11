@@ -1,0 +1,498 @@
+{
+ "name": "ECLIPSE-00 (\u661f\u8680\u5723\u9a91)",
+ "units": "metres",
+ "generator": "art/rider/build_pressmake_rider.py",
+ "coordinates": "glTF: Y up, rest pose faces +Z, +X is his left. Joint-local values are in the named joint's rest frame.",
+ "files": {
+  "character": "drifter.glb",
+  "board": "board.glb"
+ },
+ "mesh_nodes": {
+  "character": "PressMakeRider",
+  "board": "PressMakeBoard"
+ },
+ "joints": [
+  "Root",
+  "Hip",
+  "Leg_Upper.L",
+  "Leg_Lower.L",
+  "Leg_Upper.R",
+  "Leg_Lower.R",
+  "Spine1",
+  "Spine2",
+  "Chest",
+  "Neck",
+  "Head",
+  "Arm_Upper.L",
+  "Arm_Lower.L",
+  "Arm_IK.L",
+  "Hand_IK.L",
+  "Hand.L",
+  "Arm_Upper.R",
+  "Arm_Lower.R",
+  "Arm_IK.R",
+  "Hand_IK.R",
+  "Hand.R",
+  "Leg_IK.L",
+  "foot.L",
+  "toe.L",
+  "Leg_Target.L",
+  "Leg_IK.R",
+  "foot.R",
+  "toe.R",
+  "Leg_Target.R",
+  "Board",
+  "Deck",
+  "Front_Bend",
+  "Center_Bend",
+  "Back_Bend",
+  "Back_Axle",
+  "Front_Axle"
+ ],
+ "vertex_contract": {
+  "POSITION/NORMAL": "float; hard edges are split normals",
+  "COLOR_0": "rgb = flat base colour (linear), a = wind weight (1 = free tip of the scarf, 0 elsewhere)",
+  "TEXCOORD_0": "x = ink-outline weight 0..1, y = emissive mask 0..1",
+  "TEXCOORD_1": "x = material id / 255, y = fuel-gauge fill order (cell k of 5 holds k/5, 0 off the gauge)",
+  "_SMOOTHNORMAL": "extra attribute: crease-free normal for an inverted-hull outline",
+  "JOINTS_0/WEIGHTS_0": "up to 4 influences into the 36-joint skin"
+ },
+ "materials": {
+  "0": "suit cloth",
+  "1": "armour metal",
+  "2": "leather",
+  "3": "visor / emissive",
+  "4": "rubber, boot, glove",
+  "5": "board top",
+  "6": "board base"
+ },
+ "palette": {
+  "suit": {
+   "srgb": "#F2F4F8",
+   "linear": [
+    0.88792,
+    0.90466,
+    0.93869
+   ]
+  },
+  "suit_dark": {
+   "srgb": "#D4DAE4",
+   "linear": [
+    0.65837,
+    0.7011,
+    0.77582
+   ]
+  },
+  "scarf": {
+   "srgb": "#E6B94D",
+   "linear": [
+    0.7913,
+    0.48515,
+    0.07421
+   ]
+  },
+  "steel": {
+   "srgb": "#E8BA4C",
+   "linear": [
+    0.80695,
+    0.49102,
+    0.07227
+   ]
+  },
+  "gunmetal": {
+   "srgb": "#3E475C",
+   "linear": [
+    0.04817,
+    0.06301,
+    0.10702
+   ]
+  },
+  "steel_dark": {
+   "srgb": "#121520",
+   "linear": [
+    0.00605,
+    0.0075,
+    0.01444
+   ]
+  },
+  "blue_panel": {
+   "srgb": "#2462c4",
+   "linear": [
+    0.01764,
+    0.12214,
+    0.55201
+   ]
+  },
+  "scuff": {
+   "srgb": "#de9634",
+   "linear": [
+    0.73046,
+    0.30499,
+    0.03434
+   ]
+  },
+  "leather": {
+   "srgb": "#6E422B",
+   "linear": [
+    0.15593,
+    0.05448,
+    0.02416
+   ]
+  },
+  "leather_dark": {
+   "srgb": "#56321e",
+   "linear": [
+    0.09306,
+    0.0319,
+    0.01298
+   ]
+  },
+  "glove": {
+   "srgb": "#262E40",
+   "linear": [
+    0.01938,
+    0.02732,
+    0.05127
+   ]
+  },
+  "boot": {
+   "srgb": "#272F42",
+   "linear": [
+    0.02029,
+    0.02843,
+    0.05448
+   ]
+  },
+  "rubber": {
+   "srgb": "#191E2A",
+   "linear": [
+    0.00972,
+    0.01298,
+    0.02315
+   ]
+  },
+  "visor": {
+   "srgb": "#FFB430",
+   "linear": [
+    1.0,
+    0.45641,
+    0.02956
+   ]
+  },
+  "gauge": {
+   "srgb": "#FFBE3B",
+   "linear": [
+    1.0,
+    0.51492,
+    0.04374
+   ]
+  },
+  "nozzle": {
+   "srgb": "#FF8C24",
+   "linear": [
+    1.0,
+    0.26225,
+    0.01764
+   ]
+  },
+  "edge": {
+   "srgb": "#FFBC38",
+   "linear": [
+    1.0,
+    0.50289,
+    0.03955
+   ]
+  },
+  "jet_body": {
+   "srgb": "#1A1E2B",
+   "linear": [
+    0.01033,
+    0.01298,
+    0.02416
+   ]
+  },
+  "nozzle_metal": {
+   "srgb": "#A68438",
+   "linear": [
+    0.38133,
+    0.23074,
+    0.03955
+   ]
+  },
+  "soot": {
+   "srgb": "#151922",
+   "linear": [
+    0.0075,
+    0.00972,
+    0.016
+   ]
+  },
+  "board_ice": {
+   "srgb": "#76c8f4",
+   "linear": [
+    0.18116,
+    0.57758,
+    0.90466
+   ]
+  },
+  "board_ember": {
+   "srgb": "#f46c24",
+   "linear": [
+    0.90466,
+    0.14996,
+    0.01764
+   ]
+  },
+  "board_base": {
+   "srgb": "#141824",
+   "linear": [
+    0.007,
+    0.00913,
+    0.01764
+   ]
+  },
+  "board_white": {
+   "srgb": "#eef4fa",
+   "linear": [
+    0.85499,
+    0.90466,
+    0.95597
+   ]
+  },
+  "binding": {
+   "srgb": "#C8D0DC",
+   "linear": [
+    0.57758,
+    0.63076,
+    0.71569
+   ]
+  }
+ },
+ "emissive": {
+  "visor": "visor",
+  "gauge": "gauge",
+  "nozzle": "nozzle",
+  "edge": "edge"
+ },
+ "nozzles": {
+  "L": {
+   "parent": "Chest",
+   "position": [
+    0.2357,
+    -0.16731,
+    -0.31406
+   ],
+   "direction": [
+    0.39098,
+    -0.66045,
+    -0.64105
+   ],
+   "throat": [
+    0.2052,
+    -0.1158,
+    -0.26406
+   ],
+   "gimbal_pivot": [
+    0.188,
+    -0.08674,
+    -0.23585
+   ],
+   "exit_radius": 0.06,
+   "model_position": [
+    0.2357,
+    0.80182,
+    -0.29538
+   ],
+   "model_direction": [
+    0.39098,
+    -0.77193,
+    -0.50125
+   ],
+   "model_pod_top": [
+    0.175,
+    1.65,
+    -0.21922
+   ]
+  },
+  "R": {
+   "parent": "Chest",
+   "position": [
+    -0.2357,
+    -0.16731,
+    -0.31406
+   ],
+   "direction": [
+    -0.39098,
+    -0.66045,
+    -0.64105
+   ],
+   "throat": [
+    -0.2052,
+    -0.1158,
+    -0.26406
+   ],
+   "gimbal_pivot": [
+    -0.188,
+    -0.08674,
+    -0.23585
+   ],
+   "exit_radius": 0.06,
+   "model_position": [
+    -0.2357,
+    0.80182,
+    -0.29538
+   ],
+   "model_direction": [
+    -0.39098,
+    -0.77193,
+    -0.50125
+   ],
+   "model_pod_top": [
+    -0.175,
+    1.65,
+    -0.21922
+   ]
+  }
+ },
+ "gauge": {
+  "parent": "Chest",
+  "cells": 5,
+  "note": "TEXCOORD_1.y on each cell = (k+1)/cells, bottom to top"
+ },
+ "board": {
+  "length": 1.5,
+  "waist": 0.27,
+  "tip_width": 0.3,
+  "contact_half_span": 0.56,
+  "camber": 0.014,
+  "kick": 0.088,
+  "thickness": 0.011,
+  "centre_offset_in_deck": [
+   -0.015437300250080322,
+   0.0,
+   0.0
+  ],
+  "footbed_above_deck_origin": 0.04215000000000001,
+  "base_plane_above_deck_origin": 0.0,
+  "nose_axis_in_deck": [
+   0,
+   1,
+   0
+  ],
+  "up_axis_in_deck": [
+   0,
+   0,
+   -1
+  ],
+  "stance_width": 0.3241,
+  "bindings": {
+   "L": {
+    "joint": "foot.L",
+    "parent": "Deck",
+    "ankle_in_deck": [
+     0.0684,
+     0.1569,
+     -0.18814999999999998
+    ],
+    "toe_in_deck": [
+     -0.06913587787568302,
+     0.16820850551422284,
+     -0.10014999999999999
+    ],
+    "sole_point_in_deck": [
+     0.0684,
+     0.1569,
+     -0.04215000000000001
+    ],
+    "forward_in_deck": [
+     -0.9966367962006016,
+     0.08194569213204946,
+     -0.0
+    ],
+    "yaw_deg_toward_nose": 4.6834,
+    "measured_ankle_in_deck": [
+     0.0684,
+     0.1569,
+     -0.1892
+    ],
+    "measured_toe_in_deck": [
+     -0.0666,
+     0.168,
+     -0.0979
+    ],
+    "ankle_model_rest": [
+     0.0684002268523056,
+     -0.1569000562411898,
+     0.24317432541463876
+    ]
+   },
+   "R": {
+    "joint": "foot.R",
+    "parent": "Deck",
+    "ankle_in_deck": [
+     0.0564,
+     -0.1672,
+     -0.18814999999999998
+    ],
+    "toe_in_deck": [
+     -0.08148841531690884,
+     -0.17274841611558353,
+     -0.10014999999999999
+    ],
+    "sole_point_in_deck": [
+     0.0564,
+     -0.1672,
+     -0.04215000000000001
+    ],
+    "forward_in_deck": [
+     -0.9991914153399191,
+     -0.040205913881040084,
+     -0.0
+    ],
+    "yaw_deg_toward_nose": -2.3412,
+    "measured_ankle_in_deck": [
+     0.0564,
+     -0.1672,
+     -0.1911
+    ],
+    "measured_toe_in_deck": [
+     -0.0778,
+     -0.1726,
+     -0.0982
+    ],
+    "ankle_model_rest": [
+     0.05639999503795177,
+     0.16719992408223786,
+     0.24317448577284737
+    ]
+   }
+  },
+  "bend_weight_max": 0.38
+ },
+ "heights": {
+  "helmet_top": 1.6756,
+  "antenna_tip": 1.4331,
+  "shoulder_top": 1.1891,
+  "sole": 0.0,
+  "eye_line": 1.332,
+  "total": 1.6756,
+  "bbox_min": [
+   -0.45481,
+   -0.0,
+   -0.34847
+  ],
+  "bbox_max": [
+   0.45492,
+   1.67559,
+   0.13345
+  ]
+ },
+ "triangles": {
+  "character_glb": 105840,
+  "board_glb": 1596
+ },
+ "vertices": {
+  "character_glb": 65655,
+  "board_glb": 818
+ }
+}

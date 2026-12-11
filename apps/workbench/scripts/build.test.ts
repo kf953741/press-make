@@ -24,6 +24,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
   for (const cover of [
+    "tpl-alpine-drift.webp",
     "tpl-harbor-post-pilot.webp",
     "tpl-cozy-garden.webp",
     "tpl-forward-plus-3d.webp",

@@ -159,6 +159,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "skyward-drift",
       "voxel-arena",
       "reedlight-post",
+      "alpine-drift",
       "sand-kite-rescue",
       "toy-warehouse-night-race",
       "lantern-hopper",
@@ -172,6 +173,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     expect(inferEngineIdForSkeleton("cozy-garden")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("voxel-arena")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
+    expect(inferEngineIdForSkeleton("alpine-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("sand-kite-rescue")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
@@ -194,7 +196,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(5);
+    expect(threeCatalog?.templates.length).toBe(6);
     expect(godotCatalog?.templates.map(template => template.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);

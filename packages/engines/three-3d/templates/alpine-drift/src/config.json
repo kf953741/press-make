@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "specs": [
+    {
+      "key": "carveSpeed",
+      "label": "滑行速度",
+      "type": "number",
+      "unit": "m/s",
+      "min": 18,
+      "max": 52,
+      "step": 1,
+      "defaultValue": 32,
+      "category": "feel"
+    },
+    {
+      "key": "turnGrip",
+      "label": "切弯灵敏度",
+      "type": "number",
+      "unit": "x",
+      "min": 0.6,
+      "max": 2.0,
+      "step": 0.05,
+      "defaultValue": 1,
+      "category": "feel"
+    },
+    {
+      "key": "jetpackThrust",
+      "label": "喷气推进力",
+      "type": "number",
+      "unit": "x",
+      "min": 0.6,
+      "max": 2.2,
+      "step": 0.1,
+      "defaultValue": 1,
+      "category": "feel"
+    },
+    {
+      "key": "vfxIntensity",
+      "label": "角色粒子强度",
+      "type": "number",
+      "unit": "x",
+      "min": 0,
+      "max": 2.0,
+      "step": 0.1,
+      "defaultValue": 1.1,
+      "category": "presentation"
+    },
+    {
+      "key": "reducedMotion",
+      "label": "减弱镜头晃动",
+      "type": "boolean",
+      "defaultValue": false,
+      "category": "accessibility"
+    }
+  ],
+  "values": {
+    "carveSpeed": 32,
+    "turnGrip": 1,
+    "jetpackThrust": 1,
+    "vfxIntensity": 1.1,
+    "reducedMotion": false
+  }
+}

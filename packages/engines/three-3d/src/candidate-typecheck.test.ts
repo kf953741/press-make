@@ -17,6 +17,7 @@ const threePkgDir = path.resolve(__dirname, "..");
 const stageAppModulePath = path.join(repoRoot, "apps", "desktop", "scripts", "stage-app.mjs");
 
 const PHYSICAL_THREE_TEMPLATES = [
+  "alpine-drift",
   "blank",
   "clockwork-puzzle-pilot",
   "harbor-post-pilot",
@@ -133,7 +134,7 @@ describe("Three.js candidate semantic typecheck gate", () => {
     expect((await engine.validate(projectDir, LIMITS)).ok).toBe(true);
   });
 
-  it("validates all 8 physical Three.js templates with 0 diagnostics in dev and staged (spaces + Chinese path) layouts", async () => {
+  it("validates all 9 physical Three.js templates with 0 diagnostics in dev and staged (spaces + Chinese path) layouts", async () => {
     const diskTemplates = (await readdir(path.join(threePkgDir, "templates"), { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
