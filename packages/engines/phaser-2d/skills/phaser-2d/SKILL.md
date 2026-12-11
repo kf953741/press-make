@@ -27,7 +27,7 @@ description: Phaser 3 2D craft — deterministic sim/render split, ArtRecipe v1,
 - `Light2D` (`setPipeline("Light2D")`, `lights.enable()`) + `pressmake_asset` (`process_image`: `derive_pbr`, `make_tileable` + `tileSprite`); mood via vignette, fog, additive glows.
 
 ## 5. Audio — `AudioDirector`
-- `createAudioDirector()` (`music` -18, `sfx` -10, `ui` -12, `voice` -6 dBFS → compressor), `unlock()` on first input, `setMuted()`, `duckMusic(...)`. Use `pressmake_audio` (`sfx`/`music`, `waitSeconds: 0`) or `playSynthCue`; report `audioUnlocked`/`audioCueCount`/`audioPeakDelta`.
+- `createAudioDirector()` (`music` -18, `sfx` -10, `ui` -12, `voice` -6 dBFS → compressor), `unlock()` on first input, `setMuted()`, `duckMusic(...)`, and `audio.resetMetrics()` on restart so `audioCueCount` returns to `0`. Use `pressmake_audio` (`sfx`/`music`, `waitSeconds: 0`) or `playSynthCue`; report `audioUnlocked`/`audioCueCount`/`audioPeakDelta`.
 
 ## 6. Diegetic In-Game UI, layout & touch
 - **Dual-Track UI (Zero SaaS Cards)**: Minimal dark glass is ONLY for frameless top numeric HUDs. In-game upgrade/blessing/shop/chapter cards, skill bars & settlement plaques MUST match world materials via `pressmake_asset` (`generate_ui_skin`) 9-slice frames (`mountNineSliceSkinLayer` / `mountDiegeticCardSurface` / Phaser `add.nineslice`) + painted full-color badge `<img>`/sprites (`generate_image` → `bg_remove` + `trim`). NEVER ship dark rounded translucent SaaS boxes (`1px solid rgba(255,255,255,0.1x)`) + gray-box monochrome stroke `<svg>` icons.

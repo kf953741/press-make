@@ -6,12 +6,15 @@ import { randomUUID } from "node:crypto";
 import type { CompilationReceiptCache } from "../../session/compilation-receipt-cache.js";
 import {
   DesignConstraintsSchema,
+  GameConfigSchema,
+  formatCreatorJsonFileSchemaHint,
   type BuiltArtifact,
   type DesignConstraints,
   type MultiSeedSimulationReport,
   type PlaytestEvidence,
   type ProjectMeta,
   type UiLayoutAuditIssue,
+  type ValidationIssue,
 } from "@pressmake/protocol";
 import { copyTrackedWorkspace } from "@pressmake/core";
 import {
@@ -115,6 +118,152 @@ export function extractCandidatePlaytestUiLayoutHints(
   };
 }
 
+const MINIMAL_GAME_CONFIG_EXAMPLE = Object.freeze(
+  GameConfigSchema.parse({
+    schemaVersion: 1,
+    specs: [
+      {
+        key: "moveSpeed",
+        label: "Move Speed",
+        type: "number",
+        min: 100,
+        max: 400,
+        step: 10,
+        defaultValue: 240,
+        category: "feel",
+      },
+    ],
+    values: { moveSpeed: 240 },
+  }),
+);
+
+const MINIMAL_DESIGN_CONSTRAINTS_EXAMPLE = Object.freeze(
+  DesignConstraintsSchema.parse({
+    schemaVersion: 1,
+    gameTitle: "My Game",
+    engineId: "phaser-2d",
+    coreFantasy: "Core player fantasy",
+    coreLoop: "Core gameplay loop",
+    keyChoices: ["Primary tactical choice"],
+    lockedRules: [],
+    visualDirection: {
+      palette: ["#0D1117", "#E6EDF3"],
+      camera: "2D fixed or follow camera",
+      readabilityHierarchy: ["Hero and interactive targets"],
+      uiSafeZones: "Keep playfield unobstructed with safe-area HUD.",
+      referenceAssetHashes: [],
+    },
+    audioDirection: {
+      mood: "Upbeat arcade",
+      eventCues: [],
+    },
+  }),
+);
+
+const KNOWN_JSON_SCHEMA_FILE_RE = /(?:^|[\s("'`])((?:src\/)?(?:config\.json|assets\.manifest\.json)|design-constraints\.json)(?=$|[\s)"'`:,])/i;
+
+function normalizeSchemaFilePath(rawFile?: string, message?: string): string {
+  const explicit = rawFile?.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (explicit) return explicit;
+  const matched = message?.match(KNOWN_JSON_SCHEMA_FILE_RE)?.[1];
+  return matched ? matched.replace(/\\/g, "/").replace(/^\.\//, "") : "";
+}
+
+function parseSchemaIssuePath(message: string): (string | number)[] {
+  const colonIdx = message.indexOf(":");
+  if (colonIdx <= 0) return [];
+  const head = message.slice(0, colonIdx).trim();
+  if (!head || head === "(root)" || /\s/.test(head)) return [];
+  return head
+    .split(/[/.]/)
+    .filter(Boolean)
+    .map((part) => (/^(?:0|[1-9][0-9]{0,5})$/.test(part) ? Number(part) : part));
+}
+
+function resolveCandidateJsonSchemaHint(relPath: string, issuePath: readonly (string | number)[]): string | null {
+  if (!relPath) return null;
+  const protocolHint = formatCreatorJsonFileSchemaHint(relPath, issuePath);
+  if (protocolHint) return protocolHint;
+  if (relPath === "src/config.json" || relPath === "config.json") {
+    return (
+      `src/config.json requires schemaVersion:1, specs[], and values{} matching every declared spec key ` +
+      `(category: feel|difficulty|presentation|accessibility; number values on min+k*step within [min,max]). ` +
+      `Minimal valid JSON: ${JSON.stringify(MINIMAL_GAME_CONFIG_EXAMPLE)} (empty: {"schemaVersion":1,"specs":[],"values":{}})`
+    );
+  }
+  if (relPath === "design-constraints.json") {
+    return (
+      `design-constraints.json: keep existing valid fields; required keys include schemaVersion:1, gameTitle, engineId, ` +
+      `coreFantasy, coreLoop, keyChoices[>=1], lockedRules[], visualDirection{palette[>=2],camera,readabilityHierarchy[>=1],uiSafeZones}, ` +
+      `audioDirection{mood,eventCues[]}. Minimal valid JSON: ${JSON.stringify(MINIMAL_DESIGN_CONSTRAINTS_EXAMPLE)}`
+    );
+  }
+  return null;
+}
+
+function messageAlreadyHasSchemaHint(text: string, relPath: string, hint: string): boolean {
+  if (text.includes(hint)) return true;
+  if (relPath === "src/assets.manifest.json" || relPath === "assets.manifest.json") {
+    return text.includes('empty minimal manifest is {"schemaVersion":1,"slots":[]}');
+  }
+  if (relPath === "design-constraints.json") {
+    if (hint.includes("Minimal experienceProbe:")) {
+      return text.includes("Minimal experienceProbe:");
+    }
+    return text.includes('"visualDirection":{"palette":["#0D1117","#E6EDF3"]');
+  }
+  if (relPath === "src/config.json" || relPath === "config.json") {
+    return text.includes('{"schemaVersion":1,"specs":[],"values":{}}');
+  }
+  return false;
+}
+
+export function formatCandidateValidationErrors(issues: readonly ValidationIssue[]): string[] {
+  const errorIssues = issues.filter((i) => i.severity === "error");
+  const lines: string[] = [];
+  const seenHints = new Set<string>();
+  const hintsToAppend: string[] = [];
+
+  for (const issue of errorIssues) {
+    const fileLabel = issue.file?.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    const prefix = fileLabel ? `${issue.code} (${fileLabel})` : issue.code;
+    lines.push(`${prefix}: ${issue.message}`);
+
+    if (issue.code === "SCHEMA_INVALID") {
+      const relPath = normalizeSchemaFilePath(issue.file, issue.message);
+      const issuePath = parseSchemaIssuePath(issue.message);
+      const hint = resolveCandidateJsonSchemaHint(relPath, issuePath);
+      if (hint && !seenHints.has(hint) && !messageAlreadyHasSchemaHint(issue.message, relPath, hint)) {
+        seenHints.add(hint);
+        hintsToAppend.push(`Schema hint (${relPath}): ${hint}`);
+      }
+    }
+  }
+
+  return [...lines, ...hintsToAppend];
+}
+
+export function formatCandidateValidationFailure(errors: readonly string[]): string {
+  const enriched = [...errors];
+  const existingText = errors.join("\n");
+  const seenHints = new Set<string>();
+
+  for (const err of errors) {
+    if (!err.includes("SCHEMA_INVALID")) continue;
+    const relPath = normalizeSchemaFilePath(undefined, err);
+    if (!relPath) continue;
+    const afterCode = err.replace(/^SCHEMA_INVALID(?:\s*\([^)]*\))?:\s*/, "");
+    const issuePath = parseSchemaIssuePath(afterCode);
+    const hint = resolveCandidateJsonSchemaHint(relPath, issuePath);
+    if (hint && !seenHints.has(hint) && !messageAlreadyHasSchemaHint(existingText, relPath, hint)) {
+      seenHints.add(hint);
+      enriched.push(`Schema hint (${relPath}): ${hint}`);
+    }
+  }
+
+  return `Candidate validation failed: ${enriched.join("; ")}`;
+}
+
 export async function buildCandidateInspectionOp(
   ctx: Pick<OpenProjectSession, "engine" | "store">,
   candidateWorkspaceDir: string,
@@ -146,9 +295,7 @@ export async function buildCandidateInspectionOp(
       );
       if (!compiled.validation.ok || !compiled.artifact) {
         return {
-          errors: compiled.validation.issues
-            .filter((i) => i.severity === "error")
-            .map((i) => `${i.code}: ${i.message}`),
+          errors: formatCandidateValidationErrors(compiled.validation.issues),
         };
       }
       return {
@@ -159,7 +306,7 @@ export async function buildCandidateInspectionOp(
     const validation = await ctx.engine.validate(workCopy, { timeoutMs: 30_000, ...limits });
     if (!validation.ok) {
       return {
-        errors: validation.issues.filter((i) => i.severity === "error").map((i) => `${i.code}: ${i.message}`),
+        errors: formatCandidateValidationErrors(validation.issues),
       };
     }
     return {
@@ -228,12 +375,12 @@ export async function handlePlaySessionActionOp(
         const candidate = await buildCandidateInspectionOp(ctx, candidateWorkspaceDir, tmpBase, signal, turnContext?.beforeBuild, host.compilationCache);
         if ("errors" in candidate) {
           await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
-          const errs = candidate.errors;
+          const failureText = formatCandidateValidationFailure(candidate.errors);
           return {
             ok: false,
             action: "open",
-            errorMessage: `Candidate validation failed: ${errs.join("; ")}`,
-            summary: `Candidate validation failed: ${errs.join("; ")}`,
+            errorMessage: failureText,
+            summary: failureText,
           };
         }
         host.assertNotClosing(ctx);

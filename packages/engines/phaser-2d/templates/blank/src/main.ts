@@ -142,6 +142,7 @@ class BlankScene extends Phaser.Scene {
   private heroScale = 1;
   private heroMoveSpeed = 240;
   private cameraZoom = 1;
+  private recentEvents: string[] = [];
   onCreated: (() => void) | null = null;
 
   constructor() {
@@ -177,6 +178,8 @@ class BlankScene extends Phaser.Scene {
     const triggerConfirm = () => {
       this.score += 1;
       this.effectsSettled = false;
+      this.recentEvents.push("confirm");
+      if (this.recentEvents.length > 24) this.recentEvents.shift();
       void audio.unlock();
       audio.playSynthCue("confirm", 0.4);
       juice.triggerImpact("light", {
@@ -290,8 +293,11 @@ class BlankScene extends Phaser.Scene {
     this.tick = 0;
     this.elapsedSeconds = 0;
     this.score = 0;
+    this.recentEvents = [];
     this.renderedHeroBounds = undefined;
     juice.reset();
+    audio.stopAll();
+    audio.resetMetrics();
     this.effectsSettled = true;
     this.titleText?.setScale(1);
     if (this.heroBody) {
@@ -370,6 +376,10 @@ class BlankScene extends Phaser.Scene {
     return this.seed;
   }
 
+  getRecentEvents(): string[] {
+    return [...this.recentEvents];
+  }
+
   getRuntimeMetrics(): {
     readonly score: number;
     readonly playerX: number;
@@ -380,17 +390,21 @@ class BlankScene extends Phaser.Scene {
     readonly cameraZoom: number;
     readonly elapsedSeconds: number;
     readonly effectsSettled: boolean;
+    readonly audioCueCount: number;
   } {
+    const scaleW = this.scale?.width ?? 1280;
+    const scaleH = this.scale?.height ?? 720;
     return {
       score: this.score,
-      playerX: round4(this.heroBody?.x ?? this.scale.width / 2),
-      playerY: round4(this.heroBody?.y ?? this.scale.height / 2),
+      playerX: round4(this.heroBody?.x ?? scaleW / 2),
+      playerY: round4(this.heroBody?.y ?? scaleH / 2),
       heroColor: this.heroColor,
       heroScale: this.heroScale,
       moveSpeed: this.heroMoveSpeed,
       cameraZoom: this.cameraZoom,
       elapsedSeconds: this.elapsedSeconds,
       effectsSettled: this.effectsSettled,
+      audioCueCount: audio.getAudioMetrics().playedCount,
     };
   }
 }
@@ -449,14 +463,13 @@ const disposeBridge = stageBridge.mountPreviewBridge();
     phase: "playing",
     tick: mainScene.getTick(),
     metrics: mainScene.getRuntimeMetrics(),
+    recentEvents: mainScene.getRecentEvents(),
     objects: mainScene.getBridgeObjects().map((o) => ({
       sceneId: o.sceneId ?? "main",
       objectId: o.objectId,
       kind: o.kind,
       label: o.label,
       ...(o.screenBounds ? { screenBounds: o.screenBounds } : {}),
-      ...(o.worldPos ? { worldPos: o.worldPos } : {}),
-      ...(o.props ? { props: o.props } : {}),
     })),
   }),
   reset: (nextSeed?: number) => {
