@@ -32,10 +32,9 @@ export interface GameCopy {
   readonly skillVolley: string;
   readonly skillOrbital: string;
   readonly skillAegis: string;
-  readonly upgradeEyebrow: string;
   readonly upgradeTitle: string;
   readonly upgradeSubtitle: string;
-  readonly upgradeSubtitleMobile: string;
+  readonly upgradeHint: string;
   readonly stackLabel: (n: number) => string;
   readonly stageBanner: (num: number, total: number, name: string) => string;
   readonly bossPhase: (phase: number, total: number) => string;
@@ -74,10 +73,9 @@ const ZH_COPY: GameCopy = {
   skillVolley: "齐射超载",
   skillOrbital: "苍穹轰炸",
   skillAegis: "圣盾冲锋",
-  upgradeEyebrow: "STAGE CLEARED · FIELD UPGRADE",
   upgradeTitle: "战地强化",
-  upgradeSubtitle: "选择一项永久强化，立刻奔赴下一战区（支持按键 1 / 2 / 3）",
-  upgradeSubtitleMobile: "轻触选择一项永久强化，立刻奔赴下一战区",
+  upgradeSubtitle: "择一铭刻",
+  upgradeHint: "轻触圣物牌即可铭刻",
   stackLabel: (n) => `LV.${n}`,
   stageBanner: (num, total, name) => `STAGE ${num}/${total} · ${name}`,
   bossPhase: (phase, total) => `P${phase}/${total}`,
@@ -156,10 +154,9 @@ const EN_COPY: GameCopy = {
   skillVolley: "Volley Overdrive",
   skillOrbital: "Orbital Strike",
   skillAegis: "Aegis Surge",
-  upgradeEyebrow: "STAGE CLEARED · FIELD UPGRADE",
-  upgradeTitle: "Field Upgrade",
-  upgradeSubtitle: "Pick one permanent perk to deploy into the next sector (Keys 1 / 2 / 3)",
-  upgradeSubtitleMobile: "Tap one permanent perk to deploy into the next sector",
+  upgradeTitle: "FIELD UPGRADE",
+  upgradeSubtitle: "CHOOSE ONE RELIC",
+  upgradeHint: "Tap a relic card to forge",
   stackLabel: (n) => `LV.${n}`,
   stageBanner: (num, total, name) => `STAGE ${num}/${total} · ${name.toUpperCase()}`,
   bossPhase: (phase, total) => `P${phase}/${total}`,

@@ -191,19 +191,26 @@
       ></div>
     </div>
 
-    <!-- Post-Boss Frosted-Glass Field Upgrade 3-Card Modal -->
-    <section id="overlay-upgrade" class="overlay overlay-center" role="dialog" aria-modal="true" aria-label="Field Upgrade" hidden>
-      <div class="gr-upgrade-sheet">
-        <div id="upgrade-eyebrow" class="eyebrow">STAGE CLEARED · FIELD UPGRADE</div>
-        <h2 id="upgrade-title" class="gr-upgrade-heading">战地强化</h2>
-        <p id="upgrade-subtitle" class="gr-upgrade-sub">选择一项永久强化，立刻奔赴下一战区（支持按键 1 / 2 / 3）</p>
-        <div id="upgrade-cards" class="gr-upgrade-cards"></div>
+    <!-- Post-Boss Stargate Tarot Relic 3-Card Modal (Option B) -->
+    <section id="overlay-upgrade" class="overlay overlay-upgrade" role="dialog" aria-modal="true" aria-label="Field Upgrade" hidden>
+      <div class="gr-upgrade-stage">
+        <header class="gr-upgrade-header">
+          <img id="upgrade-crest" class="gr-upgrade-crest" src="./assets/upgrade-crest.png" alt="" aria-hidden="true" />
+          <h2 id="upgrade-title" class="gr-upgrade-heading">战地强化</h2>
+          <p id="upgrade-subtitle" class="gr-upgrade-sub">择一铭刻</p>
+        </header>
+        <div id="upgrade-cards" class="gr-relic-grid" role="group" aria-label="Relic Upgrades"></div>
+        <div id="upgrade-hint-wrap" class="gr-upgrade-hint-wrap">
+          <p id="upgrade-hint" class="gr-upgrade-hint">轻触圣物牌即可铭刻</p>
+          <span class="gr-upgrade-hint-ornament" aria-hidden="true"></span>
+        </div>
       </div>
     </section>
 
     <!-- Run Summary Modal -->
     <section id="overlay-end" class="overlay overlay-center" role="dialog" aria-modal="true" aria-label="Run Summary" hidden>
       <div class="modal-card">
+        <img id="end-crest" class="gr-end-crest" src="./assets/upgrade-crest.png" alt="" aria-hidden="true" />
         <div id="end-eyebrow" class="eyebrow">CITADEL CONQUERED</div>
         <h2 id="end-title">黑曜王座已攻破！</h2>
         <div class="end-grid">

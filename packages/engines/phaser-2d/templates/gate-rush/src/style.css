@@ -748,7 +748,7 @@ body {
   box-shadow: none;
 }
 
-/* ---------- Post-Boss Frosted-Glass Field Upgrade 3-Card Modal ---------- */
+/* ---------- Post-Boss Stargate Tarot Relic 3-Card Modal (Option B) ---------- */
 .overlay-center {
   align-items: center;
   justify-content: center;
@@ -757,142 +757,428 @@ body {
     calc(var(--safe-right) + 18px)
     calc(var(--safe-bottom) + 18px)
     calc(var(--safe-left) + 18px);
-  background: rgba(8, 12, 22, 0.72);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(12, 16, 28, 0.52) 0%,
+    rgba(6, 9, 18, 0.84) 100%
+  );
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
-.gr-upgrade-sheet {
-  width: min(560px, 100%);
+.overlay-upgrade {
+  align-items: center;
+  justify-content: center;
+  padding:
+    calc(var(--safe-top) + clamp(14px, 3vh, 28px))
+    calc(var(--safe-right) + clamp(8px, 2.6vw, 28px))
+    calc(var(--safe-bottom) + clamp(14px, 3vh, 28px))
+    calc(var(--safe-left) + clamp(8px, 2.6vw, 28px));
+  background: radial-gradient(
+    ellipse 78% 68% at 50% 50%,
+    rgba(10, 14, 26, 0.22) 0%,
+    rgba(8, 12, 22, 0.56) 62%,
+    rgba(5, 8, 16, 0.84) 100%
+  );
+  backdrop-filter: blur(3.5px);
+  -webkit-backdrop-filter: blur(3.5px);
+}
+
+.gr-upgrade-stage {
+  width: 100%;
+  max-width: 720px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+  gap: clamp(14px, 3vh, 30px);
   text-align: center;
+}
+
+.gr-upgrade-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(2px, 0.6vh, 6px);
+}
+
+.gr-upgrade-crest {
+  display: block;
+  width: clamp(210px, 56vw, 310px);
+  height: auto;
+  aspect-ratio: 520 / 152;
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 6px 18px rgba(0, 0, 0, 0.72));
+  margin-bottom: clamp(-4px, -0.5vh, -2px);
 }
 
 .gr-upgrade-heading {
-  font-size: clamp(22px, 5vw, 28px);
+  font-size: clamp(28px, 8.2vw, 44px);
+  line-height: 1.08;
   font-weight: 800;
-  letter-spacing: 0.04em;
-  color: #ffffff;
-  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.65);
+  letter-spacing: 0.08em;
+  background: linear-gradient(180deg, #fff6d9 0%, #f1ca78 48%, #b98234 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 3px 10px rgba(4, 7, 16, 0.92)) drop-shadow(0 0 18px rgba(240, 198, 114, 0.28));
+}
+
+.game-shell[data-locale="en-US"] .gr-upgrade-heading {
+  font-size: clamp(22px, 6vw, 36px);
+  letter-spacing: 0.14em;
 }
 
 .gr-upgrade-sub {
-  font-size: 12px;
-  color: rgba(232, 240, 255, 0.78);
-  margin-bottom: 6px;
+  font-size: clamp(13px, 3.6vw, 17px);
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  padding-left: 0.24em;
+  color: rgba(255, 236, 204, 0.92);
+  text-shadow: 0 2px 10px rgba(4, 7, 16, 0.95);
 }
 
-.gr-upgrade-cards {
-  width: 100%;
+.game-shell[data-locale="en-US"] .gr-upgrade-sub {
+  font-size: clamp(11px, 2.7vw, 14px);
+  letter-spacing: 0.22em;
+}
+
+.gr-relic-grid {
+  width: min(100%, 636px, calc((100vh - 240px) * 1.66));
+  min-width: min(100%, 312px);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@media (max-width: 520px) {
-  .gr-upgrade-cards {
-    grid-template-columns: 1fr;
-    gap: 9px;
-  }
-}
-
-.gr-upgrade-card {
-  position: relative;
-  text-align: left;
-  padding: 14px 14px 14px 14px;
-  border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(16, 22, 38, 0.78);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  color: #ffffff;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  cursor: pointer;
-  min-height: 76px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-  transition: transform 120ms ease, border-color 140ms ease, background 140ms ease;
-}
-
-.gr-upgrade-card:hover {
-  transform: translateY(-2px);
-  border-color: rgba(245, 185, 91, 0.72);
-  background: rgba(24, 32, 54, 0.88);
-}
-
-.gr-upgrade-card:active {
-  transform: scale(0.97);
-}
-
-.gr-upgrade-card-top {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: clamp(6px, 2vw, 22px);
+  padding: 10px 2px 6px;
 }
 
-.gr-upgrade-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  display: inline-flex;
+.gr-relic-card {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 360 / 678;
+  container-type: inline-size;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+  color: inherit;
+  font: inherit;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), filter 180ms ease;
+  will-change: transform, filter;
+}
+
+.gr-relic-card[data-rarity="emerald"] {
+  filter:
+    drop-shadow(0 12px 22px rgba(0, 0, 0, 0.68))
+    drop-shadow(0 0 12px rgba(52, 211, 153, 0.34));
+}
+
+.gr-relic-card[data-rarity="cyan"] {
+  filter:
+    drop-shadow(0 14px 26px rgba(0, 0, 0, 0.74))
+    drop-shadow(0 0 16px rgba(96, 206, 255, 0.44));
+}
+
+.gr-relic-card[data-rarity="gold"] {
+  filter:
+    drop-shadow(0 12px 22px rgba(0, 0, 0, 0.68))
+    drop-shadow(0 0 14px rgba(245, 185, 91, 0.38));
+}
+
+.gr-relic-card[data-featured="true"] {
+  transform: translateY(-8px) scale(1.035);
+  z-index: 3;
+}
+
+.gr-relic-card:hover,
+.gr-relic-card:focus-visible {
+  transform: translateY(-6px) scale(1.03);
+  z-index: 5;
+}
+
+.gr-relic-card[data-featured="true"]:hover,
+.gr-relic-card[data-featured="true"]:focus-visible {
+  transform: translateY(-13px) scale(1.06);
+}
+
+.gr-relic-card[data-rarity="emerald"]:hover,
+.gr-relic-card[data-rarity="emerald"]:focus-visible {
+  filter:
+    drop-shadow(0 16px 28px rgba(0, 0, 0, 0.74))
+    drop-shadow(0 0 22px rgba(52, 211, 153, 0.62));
+}
+
+.gr-relic-card[data-rarity="cyan"]:hover,
+.gr-relic-card[data-rarity="cyan"]:focus-visible {
+  filter:
+    drop-shadow(0 18px 30px rgba(0, 0, 0, 0.78))
+    drop-shadow(0 0 24px rgba(103, 222, 255, 0.72));
+}
+
+.gr-relic-card[data-rarity="gold"]:hover,
+.gr-relic-card[data-rarity="gold"]:focus-visible {
+  filter:
+    drop-shadow(0 16px 28px rgba(0, 0, 0, 0.74))
+    drop-shadow(0 0 22px rgba(251, 198, 96, 0.66));
+}
+
+.gr-relic-card:active {
+  transform: translateY(-2px) scale(0.975);
+}
+
+.gr-relic-card[data-featured="true"]:active {
+  transform: translateY(-6px) scale(0.99);
+}
+
+/* Layer 1: Full-color 3:4 relic illustration clipped cleanly behind the sculpted arch */
+.gr-relic-art-window {
+  position: absolute;
+  left: 11%;
+  right: 11%;
+  top: 11%;
+  bottom: 36%;
+  overflow: hidden;
+  border-radius: 36% 36% 3px 3px / 22% 22% 3px 3px;
+  background: #0d1320;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.gr-relic-art-window::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 14px rgba(4, 8, 18, 0.52);
+  pointer-events: none;
+}
+
+.gr-relic-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 44%;
+}
+
+/* Layer 2: Sculpted tarot frame PNG (100% transparent exterior & hollow arch) */
+.gr-relic-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Layer 3A: Title ribbon aligned strictly inside the metallic middle band */
+.gr-relic-title-band {
+  position: absolute;
+  left: 13.5%;
+  right: 13.5%;
+  top: 65.1%;
+  height: 7.2%;
+  display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+  z-index: 3;
 }
 
-.gr-upgrade-key {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 2px 7px;
+.gr-relic-title {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+  font-size: clamp(9.5px, 11.4cqw, 20px);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  text-shadow: 0 1px 4px rgba(2, 6, 14, 0.96), 0 0 8px rgba(0, 0, 0, 0.72);
+}
+
+.game-shell[data-locale="en-US"] .gr-relic-title {
+  font-size: clamp(8.5px, 9.2cqw, 17px);
+  letter-spacing: 0.01em;
+}
+
+.gr-relic-card[data-rarity="emerald"] .gr-relic-title {
+  color: #dcffea;
+  text-shadow: 0 1px 4px rgba(2, 10, 8, 0.98), 0 0 10px rgba(52, 211, 153, 0.45);
+}
+
+.gr-relic-card[data-rarity="cyan"] .gr-relic-title {
+  color: #e4f8ff;
+  text-shadow: 0 1px 4px rgba(2, 10, 18, 0.98), 0 0 10px rgba(96, 206, 255, 0.5);
+}
+
+.gr-relic-card[data-rarity="gold"] .gr-relic-title {
+  color: #fff2cc;
+  text-shadow: 0 1px 4px rgba(16, 8, 2, 0.98), 0 0 10px rgba(245, 185, 91, 0.48);
+}
+
+/* Layer 3B: Two-line concise inscription plaque inside the obsidian lower tablet */
+.gr-relic-plaque {
+  position: absolute;
+  left: 13%;
+  right: 13%;
+  top: 75.2%;
+  height: 14.8%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.gr-relic-line {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  font-size: clamp(8.2px, 8.6cqw, 15px);
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: 0.01em;
+  color: rgba(246, 238, 224, 0.94);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+}
+
+.game-shell[data-locale="en-US"] .gr-relic-line {
+  font-size: clamp(7.6px, 8cqw, 14px);
+  letter-spacing: 0;
+}
+
+.gr-relic-num {
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.gr-relic-card[data-rarity="emerald"] .gr-relic-num {
+  color: #6ee7b7;
+}
+
+.gr-relic-card[data-rarity="cyan"] .gr-relic-num {
+  color: #7dd3fc;
+}
+
+.gr-relic-card[data-rarity="gold"] .gr-relic-num {
+  color: #fcd34d;
+}
+
+/* Upgrade stack pill (shown only when stacking an already-owned relic) */
+.gr-relic-stack {
+  position: absolute;
+  top: 4.5%;
+  right: 7.5%;
+  z-index: 4;
+  padding: 1px 5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.85);
+  background: rgba(12, 16, 26, 0.88);
+  border: 1px solid rgba(241, 202, 120, 0.65);
+  color: #fde68a;
+  font-size: clamp(7.5px, 7.2cqw, 11px);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.72);
 }
 
-@media (max-width: 768px), (hover: none) and (pointer: coarse) {
-  .gr-upgrade-key-hotkey {
-    display: none;
+/* Atmospheric bottom prompt (clean filigree divider, zero box) */
+.gr-upgrade-hint-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.gr-upgrade-hint {
+  font-size: clamp(12.5px, 3.4vw, 15px);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  padding-left: 0.14em;
+  color: rgba(255, 240, 214, 0.9);
+  text-shadow: 0 2px 12px rgba(4, 7, 16, 0.96);
+}
+
+.game-shell[data-locale="en-US"] .gr-upgrade-hint {
+  font-size: clamp(11.5px, 2.8vw, 14px);
+  letter-spacing: 0.1em;
+}
+
+.gr-upgrade-hint-ornament {
+  position: relative;
+  display: block;
+  width: clamp(136px, 42vw, 220px);
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, rgba(235, 194, 116, 0.65) 50%, transparent 100%);
+}
+
+.gr-upgrade-hint-ornament::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: #f1ca78;
+  box-shadow: 0 0 8px rgba(241, 202, 120, 0.72);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gr-relic-card {
+    transition: none;
   }
 }
 
-.gr-upgrade-name {
-  font-size: 14.5px;
-  font-weight: 800;
-  letter-spacing: 0.02em;
-  color: #ffffff;
-}
-
-.gr-upgrade-desc {
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: rgba(226, 236, 252, 0.82);
-}
-
-/* ---------- Refined Run Summary Modal ---------- */
+/* ---------- Refined Obsidian-Brass Run Summary Modal ---------- */
 .modal-card {
-  width: min(356px, 100%);
-  background: rgba(14, 18, 30, 0.88);
-  border: 1px solid rgba(255, 232, 198, 0.16);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62);
-  border-radius: 20px;
-  padding: 24px 20px 22px;
+  width: min(364px, 100%);
+  background: linear-gradient(180deg, rgba(16, 22, 36, 0.94) 0%, rgba(10, 14, 24, 0.96) 100%);
+  border: 1px solid rgba(226, 186, 114, 0.36);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 232, 184, 0.2),
+    inset 0 0 0 3px rgba(10, 14, 24, 0.72),
+    inset 0 0 0 4px rgba(226, 186, 114, 0.14);
+  border-radius: 18px;
+  padding: 20px 20px 22px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   text-align: center;
   align-items: center;
+}
+
+.gr-end-crest {
+  display: block;
+  width: 176px;
+  height: auto;
+  aspect-ratio: 520 / 152;
+  object-fit: contain;
+  margin-top: -4px;
+  margin-bottom: -2px;
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.7));
+  pointer-events: none;
 }
 
 .modal-card h2 {
   font-size: 22px;
   font-weight: 800;
-  letter-spacing: 0.02em;
-  color: #ffffff;
+  letter-spacing: 0.04em;
+  background: linear-gradient(180deg, #fff6d9 0%, #f1ca78 55%, #c5903c 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
 }
 
 .end-grid {
