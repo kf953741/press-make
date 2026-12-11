@@ -1163,9 +1163,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       // display work area on Windows. Restore the OSR surface before loading a page.
       win.setContentSize(vp.width, vp.height);
       tracePt(params.startMs, params.tag, "openIsolatedPage: load about:blank");
-      // Commit an initial blank document first (with bounded timeout) so the sandboxed
-      // RenderFrameHost exists before attaching CDP and enabling domains!
-      await navigateWithTimeout(handle, "about:blank", 8_000, params.signal);
+      // CDP needs the committed sandboxed frame. The initial blank document's
+      // load event can lag behind the commit, and no game code has loaded yet.
+      await navigateWithTimeout(handle, "about:blank", 8_000, params.signal, "commit");
 
       tracePt(params.startMs, params.tag, "openIsolatedPage: cdp attach & enable");
       cdp.attach("1.3");
@@ -2963,8 +2963,10 @@ async function navigateWithTimeout(
   url: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  ready: "commit" | "load" = "load",
 ): Promise<void> {
   if (signal?.aborted) throw makeAbortError();
+  const contents = handle.win.webContents;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const finish = (err?: Error) => {
@@ -2972,12 +2974,19 @@ async function navigateWithTimeout(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
+      if (ready === "commit" && !handle.win.isDestroyed()) {
+        contents.removeListener("did-navigate", onCommit);
+      }
       if (err) reject(err);
       else resolve();
     };
     const timer = setTimeout(() => finish(new Error(`Navigation timeout after ${timeoutMs}ms`)), timeoutMs);
     const onAbort = () => finish(makeAbortError());
+    const onCommit = (_event: Electron.Event, committedUrl: string) => {
+      if (committedUrl === url) finish();
+    };
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (ready === "commit") contents.on("did-navigate", onCommit);
     handle.win
       .loadURL(url)
       .then(() => finish())

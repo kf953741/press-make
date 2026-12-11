@@ -1,7 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import type { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalCasStore,
   LocalLedger,
@@ -46,6 +47,7 @@ const mockBehavior = vi.hoisted(() => ({
     cdp?: (method: string, params: Record<string, unknown> | undefined, win: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) => void;
     paintOverride?: (win: { id: number; url: string; width: number; height: number; state: Record<string, unknown> }) => Buffer | null | undefined;
     onWindowCreated?: (win: { id: number; width: number; height: number }) => void;
+    navigate?: (url: string, contents: Pick<EventEmitter, "emit" | "listenerCount">) => Promise<void>;
   },
 }));
 const mockWebRequestListeners = vi.hoisted(() => ({
@@ -141,7 +143,14 @@ vi.mock("electron", async () => {
     setWebRTCIPHandlingPolicy() {}
     setWindowOpenHandler() {}
     async loadURL(targetUrl?: string) {
-      if (targetUrl) this.owner.url = targetUrl;
+      if (targetUrl) {
+        this.owner.url = targetUrl;
+        if (mockBehavior.customHarness?.navigate) {
+          await mockBehavior.customHarness.navigate(targetUrl, this);
+        } else {
+          this.emit("did-navigate", {}, targetUrl);
+        }
+      }
       if (targetUrl && targetUrl !== "about:blank") {
         let origin = "http://127.0.0.1:40000";
         try {
@@ -255,6 +264,105 @@ function makeRichPng(width = 64, height = 64): Buffer {
   }
   return encodePngRgba({ width, height, rgba });
 }
+
+describe("ElectronPlaytestRunner initial navigation", () => {
+  let root: string;
+  let artifact: BuiltArtifact;
+  let manager: ReturnType<ElectronPlaytestRunner["createPlaySessionManager"]>;
+
+  beforeEach(async () => {
+    manager = new ElectronPlaytestRunner().createPlaySessionManager();
+    root = await mkdtemp(path.join(os.tmpdir(), "pressmake-electron-navigation-"));
+    const html = Buffer.from("<!doctype html><html><body><canvas></canvas></body></html>");
+    await writeFile(path.join(root, "index.html"), html);
+    const { canonicalManifest, artifactDigestHex, artifactDigestLabel } = normalizeAndHashManifest({
+      schemaVersion: 1,
+      engineId: "phaser-2d",
+      entry: "index.html",
+      servingProfile: "standard-static",
+      files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha256Hex(html), contentType: "text/html" }],
+      totalBytes: html.byteLength,
+    });
+    artifact = { manifest: canonicalManifest, artifactDigestHex, artifactDigestLabel, outDir: root, durationMs: 1, warnings: [] };
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    mockBehavior.customHarness = null;
+    await manager.closeAll();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("attaches CDP at blank commit and still waits for the game document to finish loading", async () => {
+    const blankLoad = Promise.withResolvers<void>();
+    const gameNavigationStarted = Promise.withResolvers<void>();
+    const gameLoad = Promise.withResolvers<void>();
+    let offlineGuardInstalled = false;
+    const evaluated = vi.fn();
+    mockBehavior.customHarness = {
+      navigate: async (url, contents) => {
+        contents.emit("did-navigate", {}, url);
+        if (url === "about:blank") return blankLoad.promise;
+        expect(contents.listenerCount("did-navigate")).toBe(0);
+        expect(offlineGuardInstalled).toBe(true);
+        gameNavigationStarted.resolve();
+        return gameLoad.promise;
+      },
+      cdp(method, params) {
+        if (method === "Page.addScriptToEvaluateOnNewDocument" &&
+            String(params?.source).includes("Blocked external WebRTC peer connection")) {
+          offlineGuardInstalled = true;
+        }
+        if (method === "Runtime.evaluate") evaluated();
+      },
+    };
+    const opened = manager.open({ artifact });
+    try {
+      await Promise.race([gameNavigationStarted.promise, opened]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(evaluated).not.toHaveBeenCalled();
+      gameLoad.resolve();
+      await expect(opened).resolves.toMatchObject({ viewport: "desktop" });
+      expect(evaluated).toHaveBeenCalled();
+    } finally {
+      blankLoad.resolve();
+      gameLoad.resolve();
+      await opened.catch(() => {});
+    }
+  }, 12_000);
+
+  it("keeps the eight-second deadline when only an iframe or the wrong URL commits", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const abort = new AbortController();
+    const cdp = vi.fn();
+    const blankNavigationStarted = Promise.withResolvers<Pick<EventEmitter, "listenerCount">>();
+    const blankLoad = Promise.withResolvers<void>();
+    mockBehavior.customHarness = {
+      cdp,
+      navigate: async (_url, contents) => {
+        contents.emit("did-frame-navigate", {}, "about:blank", -1, "", false);
+        contents.emit("did-navigate", {}, "about:blank#other");
+        blankNavigationStarted.resolve(contents);
+        return blankLoad.promise;
+      },
+    };
+    const opened = manager.open({ artifact, signal: abort.signal });
+    const error = opened.then(() => null, (reason: Error) => reason);
+    try {
+      const contents = await blankNavigationStarted.promise;
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(cdp).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await error)?.message).toBe("Navigation timeout after 8000ms");
+      expect(cdp).not.toHaveBeenCalled();
+      expect(contents.listenerCount("did-navigate")).toBe(0);
+    } finally {
+      abort.abort();
+      blankLoad.resolve();
+      await opened.catch(() => {});
+    }
+  });
+});
 
 describe("ElectronPlaytestRunner fastSmoke mode", () => {
   it("assesses blank vs rendered canvas frames accurately", () => {
