@@ -21,6 +21,7 @@ export default defineConfig({
       "apps/**/*.test.ts",
       "cli/**/*.test.ts",
       "evals/**/*.test.ts",
+      ".github/scripts/**/*.test.ts",
     ],
     environment: "node",
     testTimeout: 30_000,
