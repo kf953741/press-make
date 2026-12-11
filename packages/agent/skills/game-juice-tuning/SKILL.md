@@ -24,7 +24,7 @@ description: Game feel, juice, hitstop, micro screen shake, particle bursts, zer
 - Acceleration curves (top speed in 0.08–0.2 s, brake ~60% of that); anticipation (2–4 frames) → action → follow-through (5–10% overshoot, 120–200 ms settle).
 - Platformers: coyote time 80–120 ms, jump buffer 100–150 ms, variable jump height (cut velocity ×0.5 on release).
 - In 2D, use `HitStopController` to freeze combatants and buffer inputs. With a craft juice controller, read `consumeFrameDt(dt)` and use `simDt` for simulation and `vfxDt` for camera/particles.
-- **120 Hz fixed-step smoothness**: Any `while (accumulator >= FIXED_DT)` loop must interpolate actor, rivals, camera, and VFX via one `createFixedStepPresentation` `sample()` (`lerpPresentationAngle` for angles, `capture()` per step, `reset()` on spawn/restart) and use continuous `renderTime += frameDt` for shake/ripples—never stepped `simTime` or variable-`dt` lerp chasing uninterpolated positions.
+- **120 Hz smoothness**: Interpolate `while (accumulator >= FIXED_DT)` loops via `createFixedStepPresentation` (`lerpPresentationAngle`, `capture()`/step, `reset()` on spawn/restart, one `sample()`/frame for actor, rivals, camera & VFX) + continuous `renderTime += frameDt` for shake/ripples (never stepped `simTime` or variable-`dt` lerp on uninterpolated poses).
 
 ## 3. Zero-network procedural audio cues & custom SFX
 - Start with offline procedural synthesis (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) + pooled particles, trauma shake, selective hit-stop, and strict AudioNode `dispose()`.
