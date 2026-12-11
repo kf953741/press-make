@@ -534,10 +534,10 @@ async function dispatchTrustedClick(win: BrowserWindow, x: number, y: number): P
   });
 }
 
-function workspaceFrameHasMarker(image: NativeImage, viewportWidth: number, markerLeft: number): boolean {
-  const scale = image.getSize().width / viewportWidth;
+function workspaceFrameHasMarker(image: NativeImage, cssWidth: number, markerLeft: number, markerTop = 8): boolean {
+  const scale = image.getSize().width / cssWidth;
   if (image.isEmpty() || scale <= 0) return false;
-  const y = Math.floor(14 * scale);
+  const y = Math.floor((markerTop + 6) * scale);
   const magenta = image.crop({ x: Math.floor((markerLeft + 6) * scale), y, width: 1, height: 1 }).toBitmap();
   const green = image.crop({ x: Math.floor((markerLeft + 18) * scale), y, width: 1, height: 1 }).toBitmap();
   // Accept the display profile's conversion of the two marker colors.
@@ -814,6 +814,8 @@ async function measureInstantEntryInWindow(
                   fail("Workspace presentation preceded verified layout:");
                   return;
                 }
+                // The first read can reach the compositor before this frame.
+                window.__pmRequestSmokeWorkspaceFrame?.("readback");
                 succeed({ presentedMs, paintMs: entry.paintTime > 0 ? entry.paintTime - t0 : null,
                   domReadyMs, inputAtMs: performance.timeOrigin + t0,
                   identity, rafCount, longestFrameGapMs });
@@ -823,9 +825,9 @@ async function measureInstantEntryInWindow(
               const requestSmokeFrame = window.__pmRequestSmokeWorkspaceFrame;
               if (requestSmokeFrame) {
                 requestSmokeFrame("ready");
-                requestAnimationFrame(() => requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
                   if (marker.isConnected) requestSmokeFrame("readback");
-                }));
+                });
               }
               return;
             }
@@ -871,9 +873,14 @@ async function measureInstantEntryInWindow(
     paintTimeout = setTimeout(() => reject(new Error("No verified offscreen Workspace bitmap within the smoke deadline")), 5000);
   }) : undefined;
   void paintedAt?.catch(() => {});
+  const markerRect = { x: markerLeft, y: 8, width: 24, height: 12 };
   const observeWorkspaceBitmap = (image: NativeImage, source: WorkspaceBitmap["source"]) => {
     const timestamp = performance.timeOrigin + performance.now();
-    if (!finishPaint || !workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)) return;
+    if (!finishPaint) return;
+    const hasMarker = source === "offscreen-paint"
+      ? workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)
+      : workspaceFrameHasMarker(image, markerRect.width, 0, 0);
+    if (!hasMarker) return;
     contents.off("paint", onWorkspacePaint);
     clearTimeout(paintTimeout);
     finishPaint({ timestamp, source });
@@ -886,13 +893,12 @@ async function measureInstantEntryInWindow(
     if (method !== "Runtime.bindingCalled" || params.name !== "__pmRequestSmokeWorkspaceFrame" ||
         win.isDestroyed() || !finishPaint) return;
     if (params.payload === "ready") {
-      // Observe the first bitmap from the offscreen widget after the Workbench layout.
+      // The newly laid out Workspace and its marker already invalidate the surface.
       contents.on("paint", onWorkspacePaint);
-      contents.invalidate();
     } else if (params.payload === "readback") {
-      // Give the renderer an opportunity to submit the marked frame. An early
-      // readback can still contain Home, which the pixel check rejects.
-      void contents.capturePage(undefined, { stayHidden: true })
+      // Read only the marked region to avoid another full-surface copy. A
+      // stale read still contains Home and is rejected by the pixel check.
+      void contents.capturePage(markerRect, { stayHidden: true })
         .then((image) => observeWorkspaceBitmap(image, "offscreen-readback"), () => {});
     }
   };
