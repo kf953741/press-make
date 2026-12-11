@@ -36,6 +36,7 @@ export type AssetWriteAction =
   | "process_image"
   | "generate_3d_model"
   | "generate_3d_prop"
+  | "inflate_image_to_3d"
   | "generate_kitbash"
   | "materialize_art_kit"
   | "process_3d_actor"
@@ -68,6 +69,7 @@ export const ASSET_CORE_WRITE_ACTIONS: readonly AssetWriteAction[] = [
   "fetch_pbr_material",
   "process_image",
   "generate_3d_prop",
+  "inflate_image_to_3d",
   "generate_kitbash",
   "materialize_art_kit",
   "process_3d_actor",

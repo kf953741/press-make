@@ -26,6 +26,13 @@ import {
   type GlbRuntimeProfile,
   type MediaOperationKind,
 } from "./media.js";
+import {
+  INFLATE_3D_BACKGROUND_MODES,
+  INFLATE_3D_BACK_MODES,
+  INFLATE_3D_ORIENTATIONS,
+  INFLATE_3D_PRESETS,
+  INFLATE_3D_PROFILES,
+} from "./glb-inflate.js";
 
 /**
  * Budget-capped, schema-verified minimal examples attached ONLY at actual validation boundaries
@@ -119,6 +126,16 @@ export const CREATOR_FETCH_PBR_MATERIAL_MINIMAL_ARGS = Object.freeze(
     format: "JPG",
   }),
 );
+
+/**
+ * 2b. Minimal valid inner arguments for `inflate_image_to_3d`.
+ * Wrap with `{ action: "inflate_image_to_3d", ... }` on the unified `pressmake_asset` tool.
+ */
+export const CREATOR_INFLATE_IMAGE_TO_3D_MINIMAL_ARGS = Object.freeze({
+  inputPath: "assets/props/neon-sign.png",
+  outputPath: "assets/models/neon-sign.glb",
+  preset: "sign",
+});
 
 /**
  * 3. Minimal valid body for a new `src/assets.manifest.json`.
@@ -215,6 +232,14 @@ export function buildGenerate3dModelToolCallPayload(
     : { ...inner };
 }
 
+export function buildInflateImageTo3dToolCallPayload(
+  surface: CreatorToolSurface = "unified",
+): Record<string, unknown> {
+  return surface === "unified"
+    ? { action: "inflate_image_to_3d", ...CREATOR_INFLATE_IMAGE_TO_3D_MINIMAL_ARGS }
+    : { ...CREATOR_INFLATE_IMAGE_TO_3D_MINIMAL_ARGS };
+}
+
 function capSchemaHint(hint: string): string {
   if (hint.length <= MAX_CREATOR_SCHEMA_HINT_CHARS) return hint;
   return `${hint.slice(0, MAX_CREATOR_SCHEMA_HINT_CHARS - 1)}…`;
@@ -232,6 +257,8 @@ const HINT_FIELDS = new Set([
   "animationActions", "animationPrompts", "animationInPlace", "stylePreset", "preset", "durationSec",
   "query", "limit", "inputPath", "role", "budgetTier",
   "assetId", "ids", "sort", "offset", "resolution", "format", "outputDir", "updateManifest", "writeCredits", "slotPrefix",
+  "widthMeters", "heightMeters", "maxTriangles", "profile", "thicknessMeters", "relativeThickness",
+  "back", "backColorHex", "backScale", "orient", "backgroundMode", "textureSize",
 ]);
 
 function normalizeIssuePath(issuePath?: readonly (string | number)[] | string): string {
@@ -284,6 +311,31 @@ export function formatGenerate3dModelSchemaHint(options?: {
   const toolLabel = surface === "unified" ? 'pressmake_asset (action: "generate_3d_model")' : "pressmake_generate_3d_model";
   return capSchemaHint(
     `${toolLabel}${pathNote}: ${notes.join("; ")}. Minimal valid call: ${JSON.stringify(payload)}`,
+  );
+}
+
+/**
+ * Field-scoped hint for `inflate_image_to_3d` argument validation failures.
+ * Never echoes raw caller values and emits a schema-locked minimal valid call.
+ */
+export function formatInflateImageTo3dSchemaHint(options?: {
+  readonly surface?: CreatorToolSurface;
+  readonly fieldPath?: string;
+}): string {
+  const surface: CreatorToolSurface = options?.surface ?? "unified";
+  const payload = buildInflateImageTo3dToolCallPayload(surface);
+  const issuePath = normalizeIssuePath(options?.fieldPath);
+  const pathNote = issuePath ? ` (path: ${issuePath})` : "";
+  const notes = [
+    `preset: ${INFLATE_3D_PRESETS.join("|")}`,
+    `profile: ${INFLATE_3D_PROFILES.join("|")}`,
+    `orient: ${INFLATE_3D_ORIENTATIONS.join("|")}`,
+    `back: ${INFLATE_3D_BACK_MODES.join("|")}`,
+    `backgroundMode: ${INFLATE_3D_BACKGROUND_MODES.join("|")}`,
+    "outputPath must be under assets/models/*.glb; pass at most one of widthMeters/heightMeters",
+  ];
+  return capSchemaHint(
+    `pressmake_asset (action: "inflate_image_to_3d")${pathNote}: ${notes.join("; ")}. Minimal valid call: ${JSON.stringify(payload)}`,
   );
 }
 

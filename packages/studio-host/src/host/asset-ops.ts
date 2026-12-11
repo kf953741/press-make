@@ -12,9 +12,12 @@ import {
 import {
   AUDIO_ASSET_EXTENSIONS,
   AssetsManifestSchema,
+  INFLATE_3D_LIMITS,
+  MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   TtsGenerationResultSchema,
   VFX_RECIPE_LIMITS,
+  assertInflate3DModelsOutputPath,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   buildSlotImagePrompt,
@@ -26,6 +29,8 @@ import {
   type BuiltArtifact,
   type CodingSession,
   type DispatchEditCommandResponse,
+  type Inflate3DPresetId,
+  type InflateImageTo3DConfig,
   type MediaReferenceImage,
   type PixelArtCheckReport,
   type Prop3DPresetId,
@@ -47,6 +52,7 @@ import {
   generateCandidateAsset,
   generateProceduralGlbBuffer,
   importLocalCandidateAsset,
+  inflateImageToGlb,
   inspectGlbBufferAsync,
   inspectGlbInWorkspace,
   inspectGlbRigMetadata,
@@ -63,11 +69,13 @@ import {
   useAssetFromLibrary,
   upsertCreditsMarkdown,
   validateActorContractFile,
+  writeInflated3DPropToWorkspace,
   type ActorContractFile,
   type AmbientCgSearchResult,
   type AssetGenerationInput,
   type ConvertBlendToGlbResult,
   type FetchAmbientCgAssetResult,
+  type InflateImageTo3DResult,
   type TurnExecutionResult,
   type UseAssetFromLibraryResult,
 } from "@pressmake/core";
@@ -83,6 +91,7 @@ import {
   GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
   ImportLocalAssetRequestSchema,
+  InflateImageTo3DRequestSchema,
   MAX_MANUAL_EDIT_BYTES,
   ProcessWorkspaceImageRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
@@ -98,6 +107,7 @@ import {
   type GenerateProcedural3DPropRequest,
   type GenerateTtsAssetRequest,
   type ImportLocalAssetRequest,
+  type InflateImageTo3DRequest,
   type ProcessWorkspaceImageRequest,
   type ReadWorkspaceMediaAssetRequest,
   type SearchAmbientCgPbrRequest,
@@ -131,6 +141,7 @@ import {
   type StudioAssetWriteResult,
   type StudioHostOpsContext,
   type StudioImageProcessResult,
+  type StudioInflateImageTo3DResult,
   type StudioProcedural3DPropResult,
   type StudioProceduralAudioResult,
   type StudioTtsAssetResult,
@@ -356,6 +367,28 @@ export function resolveSafeProcedural3DPropOutputPath(
     return assertTrackedSourcePath(withExt);
   }
   return assertTrackedSourcePath(`assets/models/prop-${preset}.glb`);
+}
+
+export function resolveSafeInflate3DOutputPath(
+  requestedPath: string | undefined,
+  inputPath: string,
+  preset: Inflate3DPresetId = INFLATE_3D_LIMITS.defaultPreset,
+): string {
+  if (requestedPath && requestedPath.trim()) {
+    const cleaned = requestedPath.trim();
+    const ext = path.posix.extname(cleaned).toLowerCase();
+    if (ext && ext !== ".glb") {
+      throw new Error(`Inflated 3D outputPath must end with .glb (got "${cleaned}")`);
+    }
+    const withExt = ext === ".glb" ? cleaned : `${cleaned}.glb`;
+    return assertTrackedSourcePath(assertInflate3DModelsOutputPath(withExt));
+  }
+  const stem = path.posix
+    .basename(inputPath.trim().replace(/\\/g, "/"), path.posix.extname(inputPath.trim()))
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return assertTrackedSourcePath(assertInflate3DModelsOutputPath(`assets/models/${stem || `inflated-${preset}`}.glb`));
 }
 
 export async function runVerifiedAssetWriteOp<T>(
@@ -1920,6 +1953,228 @@ export async function generateProcedural3DPropOp(
       bytes: prop.bytes,
       report: prop.report,
       outputPath: adoptedSlotPath ?? outputPath,
+      committed: turnResult.committed,
+      ...(turnResult.revision ? { revision: turnResult.revision } : {}),
+      ...(turnResult.workspaceSyncPending ? { workspaceSyncPending: true } : {}),
+      turnResult,
+      ...(turnResult.errorMessage ? { errorMessage: turnResult.errorMessage } : {}),
+    };
+  });
+}
+
+export async function inflateImageTo3DOp(
+  host: StudioHostOpsContext,
+  rawReq: InflateImageTo3DRequest,
+  turnOpts?: { turnToken?: string },
+): Promise<StudioInflateImageTo3DResult> {
+  const req = InflateImageTo3DRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const safeInputPath = assertSafeRelativePosixPath(req.inputPath);
+  const preset = req.preset ?? INFLATE_3D_LIMITS.defaultPreset;
+  const inflateConfig: InflateImageTo3DConfig = {
+    preset,
+    ...(req.widthMeters !== undefined ? { widthMeters: req.widthMeters } : {}),
+    ...(req.heightMeters !== undefined ? { heightMeters: req.heightMeters } : {}),
+    ...(req.maxTriangles !== undefined ? { maxTriangles: req.maxTriangles } : {}),
+    ...(req.profile !== undefined ? { profile: req.profile } : {}),
+    ...(req.thicknessMeters !== undefined ? { thicknessMeters: req.thicknessMeters } : {}),
+    ...(req.relativeThickness !== undefined ? { relativeThickness: req.relativeThickness } : {}),
+    ...(req.back !== undefined ? { back: req.back } : {}),
+    ...(req.backColorHex !== undefined ? { backColorHex: req.backColorHex } : {}),
+    ...(req.backScale !== undefined ? { backScale: req.backScale } : {}),
+    ...(req.orient !== undefined ? { orient: req.orient } : {}),
+    ...(req.backgroundMode !== undefined ? { backgroundMode: req.backgroundMode } : {}),
+    ...(req.textureSize !== undefined ? { textureSize: req.textureSize } : {}),
+    ...(req.name !== undefined ? { name: req.name } : {}),
+  };
+
+  if (!req.adoptIntoProject) {
+    return host.trackMaintenanceOp(ctx, async (abortController) => {
+      abortController.signal.throwIfAborted();
+      const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+      const imageBytes = await ops.readBytes(safeInputPath, {
+        maxFileBytes: MAX_MEDIA_FILE_BYTES,
+        signal: abortController.signal,
+      });
+      const inflated = await inflateImageToGlb(imageBytes, {
+        ...inflateConfig,
+        signal: abortController.signal,
+      });
+      return {
+        glbDataUrl: `data:model/gltf-binary;base64,${inflated.glbBuffer.toString("base64")}`,
+        inputPath: safeInputPath,
+        preset: inflated.preset,
+        profile: inflated.profile,
+        orient: inflated.orient,
+        back: inflated.back,
+        backScale: inflated.backScale,
+        backgroundModeResolved: inflated.backgroundModeResolved,
+        dimensionsMeters: inflated.dimensionsMeters,
+        triangleCount: inflated.triangleCount,
+        vertexCount: inflated.vertexCount,
+        bytes: inflated.bytes,
+        adoptedHash: sha256Hex(inflated.glbBuffer),
+        report: inflated.report,
+        intake: inflated.intake,
+      };
+    });
+  }
+
+  if (ctx.needsRepair) {
+    throw new Error(`Project needs repair before adopting inflated 3D prop: ${ctx.repairReason ?? "unknown"}`);
+  }
+  const { expectedRevision, expectedCasVersion } = req;
+  if (expectedRevision === undefined || expectedCasVersion === undefined) {
+    throw new Error("Inflated 3D prop adoption requires expectedRevision and expectedCasVersion");
+  }
+  const outputPath = resolveSafeInflate3DOutputPath(req.outputPath, safeInputPath, preset);
+  const turnToken = req.turnToken ?? turnOpts?.turnToken;
+
+  return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
+    const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!latestProj) throw new Error("Project missing from ledger");
+    const currentRev = latestProj.pointers.previewRev;
+    const currentCas = latestProj.pointers.casVersion;
+    if ((currentRev ?? 0) !== expectedRevision) {
+      throw new LedgerConflictError(
+        `Stale revision before inflated 3D prop adoption (expected rev=${req.expectedRevision}, current rev=${String(currentRev)})`,
+      );
+    }
+    if (currentCas !== expectedCasVersion) {
+      throw new LedgerConflictError(
+        `Stale CAS version before inflated 3D prop adoption (expected cas=${req.expectedCasVersion}, current cas=${currentCas})`,
+      );
+    }
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const preservedSnap =
+      (sync && sync.previewRev !== null
+        ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+        : null) ?? makeInitialEmptySessionSnapshot();
+
+    let inflatedResult: InflateImageTo3DResult | undefined;
+    let writtenPath = outputPath;
+    let writtenHash = "";
+    let writtenSlotId: string | undefined;
+    let manifestUpdated = false;
+    let glbDataUrl = "";
+
+    const inflateSession: CodingSession = {
+      adapterKind: preservedSnap.adapterKind,
+      async run(runReq) {
+        const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+        abortController.signal.throwIfAborted();
+        const imageBytes = await ops.readBytes(safeInputPath, {
+          maxFileBytes: MAX_MEDIA_FILE_BYTES,
+          signal: abortController.signal,
+        });
+        const inputSha256 = sha256Hex(imageBytes);
+        const inflated = await inflateImageToGlb(imageBytes, {
+          ...inflateConfig,
+          signal: abortController.signal,
+        });
+        const written = await writeInflated3DPropToWorkspace(ops, inflated, {
+          outputPath,
+          inputPath: safeInputPath,
+          inputSha256,
+          ...(req.slotId ? { slotId: req.slotId } : {}),
+          ...(req.label ? { label: req.label } : {}),
+          updateManifest: req.updateManifest,
+          signal: abortController.signal,
+        });
+        inflatedResult = inflated;
+        writtenPath = written.outputPath;
+        writtenHash = written.adoptedHash;
+        writtenSlotId = written.slotId;
+        manifestUpdated = written.manifestUpdated;
+        glbDataUrl = `data:model/gltf-binary;base64,${inflated.glbBuffer.toString("base64")}`;
+
+        return {
+          attemptId: runReq.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: `从 2D 图片 ${safeInputPath} 膨胀生成 3D 道具 ${writtenPath} (${inflated.preset}, ${inflated.triangleCount} tris)`,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: preservedSnap.provider,
+          modelId: preservedSnap.modelId,
+          snapshot: preservedSnap,
+        };
+      },
+      async cancel() {},
+      async awaitSettled() {},
+      async exportSnapshot() {
+        return preservedSnap;
+      },
+      async restore() {},
+    };
+
+    const isInitialCreate = expectedRevision === 0;
+    const summary = `从 2D 图片 ${safeInputPath} 膨胀生成 3D 道具 ${outputPath} (${preset})`;
+    const turnResult = await host.runOrchestratedTurn({
+      ctx,
+      kind: isInitialCreate ? "create" : "edit",
+      turnToken,
+      abortController,
+      sessionOverride: inflateSession,
+      verifyCandidateArtifact: (artifact) => {
+        if (!writtenHash) return;
+        const candidateFile = artifact.manifest.files.find((file) => file.path === writtenPath);
+        if (candidateFile?.sha256Hex !== writtenHash) {
+          throw new Error(`Inflated 3D model "${writtenPath}" must be present with the generated bytes in the built candidate artifact`);
+        }
+      },
+      maxAiRepairRounds: 0,
+      command: isInitialCreate
+        ? {
+            commandId: `studio-inflate-3d-${randomUUID().slice(0, 8)}`,
+            projectId: ctx.project.projectId,
+            expectedRevision: 0,
+            expectedCasVersion,
+            workerEpoch: latestProj.pointers.workerEpoch,
+            kind: "create",
+            prompt: summary,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+          }
+        : {
+            commandId: `studio-inflate-3d-${randomUUID().slice(0, 8)}`,
+            projectId: ctx.project.projectId,
+            expectedRevision,
+            expectedCasVersion,
+            workerEpoch: latestProj.pointers.workerEpoch,
+            kind: "edit",
+            prompt: summary,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+          },
+    });
+    if (!inflatedResult) {
+      throw new Error(turnResult.errorMessage ?? "Inflated 3D prop session did not produce an artifact");
+    }
+    return {
+      glbDataUrl,
+      inputPath: safeInputPath,
+      preset: inflatedResult.preset,
+      profile: inflatedResult.profile,
+      orient: inflatedResult.orient,
+      back: inflatedResult.back,
+      backScale: inflatedResult.backScale,
+      backgroundModeResolved: inflatedResult.backgroundModeResolved,
+      dimensionsMeters: inflatedResult.dimensionsMeters,
+      triangleCount: inflatedResult.triangleCount,
+      vertexCount: inflatedResult.vertexCount,
+      bytes: inflatedResult.bytes,
+      adoptedHash: writtenHash,
+      report: inflatedResult.report,
+      intake: inflatedResult.intake,
+      outputPath: writtenPath,
+      ...(writtenSlotId ? { slotId: writtenSlotId } : {}),
+      manifestUpdated,
       committed: turnResult.committed,
       ...(turnResult.revision ? { revision: turnResult.revision } : {}),
       ...(turnResult.workspaceSyncPending ? { workspaceSyncPending: true } : {}),

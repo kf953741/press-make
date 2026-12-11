@@ -9,6 +9,7 @@ export * from "./glb-animation-merge.js";
 export * from "./glb-wasm-optimizer.js";
 export * from "./glb-runtime-intake.js";
 export * from "./glb-generator.js";
+export * from "./glb-inflate.js";
 export * from "./actor-pipeline.js";
 export * from "./voxa-humanoid-skeleton.js";
 export * from "./humanoid-rig/index.js";

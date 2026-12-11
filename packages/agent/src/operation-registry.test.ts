@@ -6,8 +6,10 @@ import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
   AUDIO_PRESETS,
   GLB_RUNTIME_PROFILES,
+  INFLATE_3D_PRESETS,
   MediaOperationKindSchema,
   buildGenerate3dModelToolCallPayload,
+  buildInflateImageTo3dToolCallPayload,
   formatAudioOrMediaEnumHint,
 } from "@pressmake/protocol";
 import {
@@ -30,7 +32,7 @@ import {
 describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
   it("registers all canonical operations once with permission, impactScope, idempotency, and longRunning metadata", () => {
     const all = DEFAULT_OPERATION_REGISTRY.listAll();
-    expect(all).toHaveLength(34);
+    expect(all).toHaveLength(35);
     expect(QUARANTINED_LEGACY_TOOL_NAMES).toHaveLength(30);
     expect(DEFAULT_OPERATION_REGISTRY.get("asset.search_pbr_materials")).toMatchObject({
       unifiedTool: "pressmake_asset",
@@ -50,6 +52,16 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
       idempotent: true,
     });
     expect(DEFAULT_OPERATION_REGISTRY.get("asset.fetch_pbr_material")?.legacyAlias).toBeUndefined();
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.inflate_image_to_3d")).toMatchObject({
+      unifiedTool: "pressmake_asset",
+      action: "inflate_image_to_3d",
+      permission: "workspace_write",
+      engineConstraint: "all",
+      readOnly: false,
+      idempotent: true,
+      longRunning: false,
+    });
+    expect(DEFAULT_OPERATION_REGISTRY.get("asset.inflate_image_to_3d")?.legacyAlias).toBeUndefined();
     expect(DEFAULT_OPERATION_REGISTRY.get("asset.generate_ui_skin")).toMatchObject({
       unifiedTool: "pressmake_asset",
       action: "generate_ui_skin",
@@ -489,7 +501,52 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
         }
       }
 
-      // 6. validateHostMcpToolArguments delegates through the exact same strict transport boundary
+      // 6. inflate_image_to_3d strict validation & schema-locked minimal valid call examples
+      expect(
+        DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(
+          unifiedAssetSpec,
+          "execute",
+          buildInflateImageTo3dToolCallPayload("unified"),
+        ),
+      ).toBeNull();
+
+      const badInflatePreset = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "inflate_image_to_3d",
+        inputPath: "assets/props/SECRET_IMG.png",
+        outputPath: "assets/models/sign.glb",
+        preset: "SECRET_BAD_INFLATE_PRESET",
+      });
+      expect(badInflatePreset).not.toBeNull();
+      expect(badInflatePreset).toContain("/preset");
+      expect(badInflatePreset).toContain('"action":"inflate_image_to_3d"');
+      for (const preset of INFLATE_3D_PRESETS) {
+        expect(badInflatePreset).toContain(preset);
+      }
+      expect(badInflatePreset).not.toContain("SECRET_BAD_INFLATE_PRESET");
+      expect(badInflatePreset).not.toContain("SECRET_IMG");
+
+      const badInflateDims = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "inflate_image_to_3d",
+        inputPath: "assets/props/sign.png",
+        outputPath: "assets/models/sign.glb",
+        widthMeters: 1.5,
+        heightMeters: 1.0,
+      });
+      expect(badInflateDims).not.toBeNull();
+      expect(badInflateDims).toContain("/widthMeters");
+      expect(badInflateDims).toContain('"action":"inflate_image_to_3d"');
+
+      const badInflatePath = DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(unifiedAssetSpec, "execute", {
+        action: "inflate_image_to_3d",
+        inputPath: "assets/props/sign.png",
+        outputPath: "src/SECRET_OUTSIDE.glb",
+      });
+      expect(badInflatePath).not.toBeNull();
+      expect(badInflatePath).toContain("/outputPath");
+      expect(badInflatePath).toContain("assets/models/");
+      expect(badInflatePath).not.toContain("SECRET_OUTSIDE");
+
+      // 7. validateHostMcpToolArguments delegates through the exact same strict transport boundary
       expect(
         validateHostMcpToolArguments(unifiedAssetSpec, {
           action: "generate_3d_model",

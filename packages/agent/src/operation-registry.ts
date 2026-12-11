@@ -8,13 +8,21 @@ import {
   AMBIENTCG_RESOLUTIONS,
   AMBIENTCG_SORT_MODES,
   GLB_RUNTIME_PROFILES,
+  INFLATE_3D_BACKGROUND_MODES,
+  INFLATE_3D_BACK_MODES,
+  INFLATE_3D_LIMITS,
+  INFLATE_3D_ORIENTATIONS,
+  INFLATE_3D_PRESETS,
+  INFLATE_3D_PROFILES,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MediaOperationKindSchema,
   PROP_3D_PRESETS,
   SimulationStrategySchema,
   ViewportIdSchema,
+  assertInflate3DModelsOutputPath,
   formatAudioOrMediaEnumHint,
   formatGenerate3dModelSchemaHint,
+  formatInflateImageTo3dSchemaHint,
   formatPbrMaterialSchemaHint,
   type CreatorToolSurface,
   type EditImpactScope,
@@ -335,6 +343,11 @@ function formatOperationValidationHint(
         ...(fieldPath ? { fieldPath } : {}),
         mentionsStylePreset: unknown.includes("stylePreset"),
         mentionsAssetProfile: details.field === "assetProfile" || unknown.includes("assetProfile"),
+      });
+    case "asset.inflate_image_to_3d":
+      return formatInflateImageTo3dSchemaHint({
+        surface,
+        ...(fieldPath ? { fieldPath } : {}),
       });
     case "asset.process_3d_actor": {
       const payload =
@@ -827,6 +840,30 @@ export class OperationRegistry {
         const base =
           "Conflicting triangle limits for process_3d_actor (path: /maxTriangles, /maxGameTriangles): maxTriangles and maxGameTriangles must be equal when both are provided";
         return hint ? `${base}. ${hint}` : base;
+      }
+      if (operation.operationId === "asset.inflate_image_to_3d") {
+        if (normalizedArgs.widthMeters !== undefined && normalizedArgs.heightMeters !== undefined) {
+          const hint = formatOperationValidationHint(invocation, { path: "/widthMeters" });
+          const base =
+            "Conflicting dimensions for inflate_image_to_3d (path: /widthMeters, /heightMeters): specify at most one of widthMeters or heightMeters";
+          return hint ? `${base}. ${hint}` : base;
+        }
+        if (normalizedArgs.thicknessMeters !== undefined && normalizedArgs.relativeThickness !== undefined) {
+          const hint = formatOperationValidationHint(invocation, { path: "/thicknessMeters" });
+          const base =
+            "Conflicting thickness options for inflate_image_to_3d (path: /thicknessMeters, /relativeThickness): specify at most one of thicknessMeters or relativeThickness";
+          return hint ? `${base}. ${hint}` : base;
+        }
+        if (typeof normalizedArgs.outputPath === "string") {
+          try {
+            assertInflate3DModelsOutputPath(normalizedArgs.outputPath);
+          } catch {
+            const hint = formatOperationValidationHint(invocation, { path: "/outputPath" });
+            const base =
+              "Invalid outputPath for inflate_image_to_3d (path: /outputPath): outputPath must be a safe workspace-relative .glb path under assets/models/";
+            return hint ? `${base}. ${hint}` : base;
+          }
+        }
       }
     }
     return null;
@@ -1694,6 +1731,139 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       required: ["preset", "outputPath"],
     },
     resultSchema: makeResultSchema("JSON receipt of procedural GLB outputPath, sha256, triangles, and bounds."),
+  },
+  {
+    operationId: "asset.inflate_image_to_3d",
+    unifiedTool: "pressmake_asset",
+    action: "inflate_image_to_3d",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: false,
+    description:
+      "Instantly inflate a 2D workspace PNG/WebP/JPEG image into a self-contained, grounded 3D .glb prop (zero cloud wait, zero Blender) and register it in src/assets.manifest.json.",
+    unifiedActionDoc:
+      "`inflate_image_to_3d` (zero-cost instant pure-TS 2D image -> 3D inflated .glb prop: sign/sticker/plush/food/pillow)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        inputPath: {
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+          description: "inflate_image_to_3d: workspace-relative source PNG/WebP/JPEG image path.",
+        },
+        outputPath: {
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+          description: "inflate_image_to_3d: workspace-relative .glb destination strictly under assets/models/ (e.g. assets/models/neon-sign.glb).",
+        },
+        preset: {
+          type: "string",
+          enum: [...INFLATE_3D_PRESETS],
+          description: 'inflate_image_to_3d: 3D inflation preset ("sign"|"sticker"|"plush"|"food"|"pillow"; default "plush").',
+          validationMessage: `Unsupported inflate_image_to_3d preset (expected ${INFLATE_3D_PRESETS.join("|")})`,
+        },
+        widthMeters: {
+          type: "number",
+          minimum: INFLATE_3D_LIMITS.minDimensionMeters,
+          maximum: INFLATE_3D_LIMITS.maxDimensionMeters,
+          description: "inflate_image_to_3d: target physical width in meters (mutually exclusive with heightMeters).",
+        },
+        heightMeters: {
+          type: "number",
+          minimum: INFLATE_3D_LIMITS.minDimensionMeters,
+          maximum: INFLATE_3D_LIMITS.maxDimensionMeters,
+          description: "inflate_image_to_3d: target physical height in meters (default 1.0 when neither widthMeters nor heightMeters is set).",
+        },
+        maxTriangles: {
+          type: "integer",
+          minimum: INFLATE_3D_LIMITS.minTriangles,
+          maximum: INFLATE_3D_LIMITS.maxTriangles,
+          description: `inflate_image_to_3d: strict upper triangle budget (default ${INFLATE_3D_LIMITS.defaultMaxTriangles}).`,
+        },
+        profile: {
+          type: "string",
+          enum: [...INFLATE_3D_PROFILES],
+          description: "inflate_image_to_3d: optional height profile override (round|soft|pillow|flat|cone).",
+        },
+        thicknessMeters: {
+          type: "number",
+          minimum: INFLATE_3D_LIMITS.minThicknessMeters,
+          maximum: INFLATE_3D_LIMITS.maxThicknessMeters,
+          description: "inflate_image_to_3d: optional explicit symmetric depth in meters (mutually exclusive with relativeThickness).",
+        },
+        relativeThickness: {
+          type: "number",
+          minimum: INFLATE_3D_LIMITS.minRelativeThickness,
+          maximum: INFLATE_3D_LIMITS.maxRelativeThickness,
+          description: "inflate_image_to_3d: optional thickness relative to inscribed diameter (mutually exclusive with thicknessMeters).",
+        },
+        back: {
+          type: "string",
+          enum: [...INFLATE_3D_BACK_MODES],
+          description: 'inflate_image_to_3d: back face finish ("mirror" artwork or solid "color").',
+        },
+        backColorHex: {
+          type: "string",
+          pattern: "^#?[0-9a-fA-F]{6}$",
+          description: 'inflate_image_to_3d: optional #RRGGBB solid back color when back="color" (defaults to dominant foreground color).',
+        },
+        backScale: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "inflate_image_to_3d: back inflation multiplier in [0, 1] (0 = flat back, 1 = symmetric front/back).",
+        },
+        orient: {
+          type: "string",
+          enum: [...INFLATE_3D_ORIENTATIONS],
+          description: 'inflate_image_to_3d: grounded orientation ("upright" faces +Z with +Y up; "flat" lies on ground facing +Y).',
+        },
+        backgroundMode: {
+          type: "string",
+          enum: [...INFLATE_3D_BACKGROUND_MODES],
+          description: 'inflate_image_to_3d: foreground segmentation mode ("auto"|"alpha"|"corner"|"none"; default "auto").',
+        },
+        textureSize: {
+          type: "integer",
+          minimum: INFLATE_3D_LIMITS.minTextureSize,
+          maximum: INFLATE_3D_LIMITS.maxTextureSize,
+          description: "inflate_image_to_3d: max embedded albedo texture dimension in px (default 512; 1024 for sign; <= 2048).",
+        },
+        slotId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "inflate_image_to_3d: optional src/assets.manifest.json model3d slotId (defaults to filename slug).",
+        },
+        label: {
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+          description: "inflate_image_to_3d: optional human-readable manifest slot label.",
+        },
+        updateManifest: {
+          type: "boolean",
+          description: "inflate_image_to_3d: register/update model3d slot in src/assets.manifest.json (default true).",
+        },
+      },
+      required: ["inputPath", "outputPath"],
+    },
+    resultSchema: makeResultSchema(
+      "JSON receipt with inflated GLB outputPath, adoptedHash, dimensionsMeters, triangleCount, runtime intake status, and manifest slotId.",
+      {
+        outputPath: { type: "string" },
+        adoptedHash: { type: "string" },
+        slotId: { type: "string" },
+        triangleCount: { type: "integer" },
+        manifestUpdated: { type: "boolean" },
+      },
+    ),
   },
   {
     operationId: "asset.generate_kitbash",

@@ -3,10 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
+import {
+  assessGlbRuntimeIntake,
+  createRestrictedWorkspaceOps,
+  generateProceduralGlbBuffer,
+  inspectGlbBuffer,
+} from "@pressmake/core";
 import {
   AmbientCgMaterialManifestSchema,
   AssetsManifestSchema,
+  INFLATE_3D_PROVIDER,
   VFX_RECIPE_LIMITS,
   type ExecutionPlanProposal,
   type TurnQuestionnaire,
@@ -923,6 +929,7 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
       ["pressmake_asset", { action: "fetch_pbr_material", assetId: "Asphalt033" }],
       ["pressmake_asset", { action: "generate_image", prompt: "x", outputPath: "assets/x.png" }],
       ["pressmake_asset", { action: "generate_3d_prop", preset: "crate", outputPath: "assets/c.glb" }],
+      ["pressmake_asset", { action: "inflate_image_to_3d", inputPath: "assets/x.png", outputPath: "assets/models/x.glb" }],
       ["pressmake_audio", { action: "procedural", preset: "coin", outputPath: "assets/c.wav" }],
       ["pressmake_tuning", { patch: { speed: 12 } }],
       ["pressmake_verify", { action: "playtest_candidate" }],
@@ -962,6 +969,99 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     const piOut = await contextPiTool.execute("call-1", { action: "stage_context" }, undefined, undefined, {} as never);
     expect(piOut.details).toMatchObject({ ok: true });
     expect(piOut.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("\"speed\": 11") });
+  });
+
+  it("executes pressmake_asset(action='inflate_image_to_3d'), validates intake, registers src/assets.manifest.json, and enforces assets/models sandbox", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const { callbacks } = makeAllMockCallbacks();
+    const ctx = { workspaceDir, ops, mode: "execute" as const, engineId: "three-3d", callbacks };
+
+    // Write a clean 64x64 RGBA badge PNG into workspace assets/props/
+    const size = 64;
+    const rgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (Math.hypot(x - 32, y - 32) <= 22) {
+          const i = (y * size + x) * 4;
+          rgba[i] = 244;
+          rgba[i + 1] = 63;
+          rgba[i + 2] = 94;
+          rgba[i + 3] = 255;
+        }
+      }
+    }
+    const pngBuf = encodePngRgba({ width: size, height: size, rgba });
+    await ops.writeBytes("assets/props/neon-badge.png", pngBuf, { maxFileBytes: 1024 * 1024 });
+
+    // Rejects outputPath outside assets/models/ with schema-locked minimal example
+    const badPath = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "inflate_image_to_3d",
+      inputPath: "assets/props/neon-badge.png",
+      outputPath: "assets/neon-badge.glb",
+      preset: "sign",
+    });
+    expect(badPath.ok).toBe(false);
+    expect(badPath.text).toContain("assets/models/");
+    expect(badPath.text).toContain('"action":"inflate_image_to_3d"');
+
+    // Rejects conflicting widthMeters + heightMeters
+    const badDims = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "inflate_image_to_3d",
+      inputPath: "assets/props/neon-badge.png",
+      outputPath: "assets/models/neon-badge.glb",
+      widthMeters: 1.0,
+      heightMeters: 1.0,
+    });
+    expect(badDims.ok).toBe(false);
+    expect(badDims.text).toContain("widthMeters");
+
+    // Happy path: inflates PNG to assets/models/neon-badge.glb and registers manifest slot
+    const okRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "inflate_image_to_3d",
+      inputPath: "assets/props/neon-badge.png",
+      outputPath: "assets/models/neon-badge.glb",
+      preset: "sign",
+      widthMeters: 1.4,
+      orient: "upright",
+    });
+    expect(okRes.ok, okRes.text).toBe(true);
+    const details = okRes.details as {
+      outputPath: string;
+      adoptedHash: string;
+      slotId: string;
+      manifestUpdated: boolean;
+      preset: string;
+      intake: { status: string; issues: string[] };
+      dimensionsMeters: { x: number; y: number; z: number };
+    };
+    expect(details.outputPath).toBe("assets/models/neon-badge.glb");
+    expect(details.slotId).toBe("neon-badge");
+    expect(details.manifestUpdated).toBe(true);
+    expect(details.preset).toBe("sign");
+    expect(details.intake.status).toBe("eligible-for-scene-review");
+    expect(details.intake.issues).toEqual([]);
+    expect(details.dimensionsMeters.x).toBeCloseTo(1.4, 1);
+
+    const writtenGlb = await readFile(path.join(workspaceDir, "assets/models/neon-badge.glb"));
+    expect(sha256Hex(writtenGlb)).toBe(details.adoptedHash);
+    expect(inspectGlbBuffer(writtenGlb).valid).toBe(true);
+    expect(assessGlbRuntimeIntake(writtenGlb).status).toBe("eligible-for-scene-review");
+
+    const manifest = AssetsManifestSchema.parse(
+      JSON.parse(await readFile(path.join(workspaceDir, "src/assets.manifest.json"), "utf8")),
+    );
+    const slot = manifest.slots.find((s) => s.slotId === "neon-badge");
+    expect(slot).toMatchObject({
+      slotId: "neon-badge",
+      kind: "model3d",
+      adoptedPath: "assets/models/neon-badge.glb",
+      adoptedHash: details.adoptedHash,
+      provenance: {
+        source: "procedural",
+        provider: INFLATE_3D_PROVIDER,
+        referenceHash: sha256Hex(pngBuf),
+      },
+    });
   });
 
   it("formats dynamic unified tool guidance strictly matching registered tools/actions and honors callbacks.toolSurface without env mutation", () => {

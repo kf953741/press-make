@@ -1209,6 +1209,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(classifyLiveGrowthTool("pressmake_asset", "art-source/player-car.glb")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_asset", "create_vfx_recipe · src/vfx/sparks.vfx.json")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_asset", "fetch_pbr_material · Asphalt033")).toBe("local_asset_write");
+    expect(classifyLiveGrowthTool("pressmake_asset", "inflate_image_to_3d · assets/models/neon-sign.glb")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("godot_export_web")).toBe("local_asset_write");
     expect(classifyLiveGrowthTool("pressmake_godot", "export_web")).toBe("local_asset_write");
 

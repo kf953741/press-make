@@ -11,7 +11,7 @@ import {
   type PlaytestExecutor,
 } from "@pressmake/core";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
-import { AssetsManifestSchema, PROP_3D_PRESETS, PlaytestEvidenceSchema } from "@pressmake/protocol";
+import { AssetsManifestSchema, INFLATE_3D_PROVIDER, PROP_3D_PRESETS, PlaytestEvidenceSchema } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
   PLAYABLE_AD_STANDARD_GZIP_BYTES,
@@ -561,6 +561,101 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
         }),
       ).rejects.toThrow(/protocol/i);
     } finally {
+      await host.closeProject();
+    }
+  });
+
+  it("inflates a workspace 2D PNG into a grounded 3D GLB prop (preview + adopted manifest registration)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-m11-inflate-3d-"));
+    dirs.push(root);
+    const projectDir = path.join(root, "game");
+    const size = 64;
+    const rgba = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (Math.hypot(x - 32, y - 32) <= 22) {
+          const i = (y * size + x) * 4;
+          rgba[i] = 56;
+          rgba[i + 1] = 189;
+          rgba[i + 2] = 248;
+          rgba[i + 3] = 255;
+        }
+      }
+    }
+    const pngBytes = encodePngRgba({ width: size, height: size, rgba });
+    const scaffold = Three3DEngineAdapter.prototype.scaffold;
+    const seedPng = vi.spyOn(Three3DEngineAdapter.prototype, "scaffold").mockImplementationOnce(async function (
+      this: Three3DEngineAdapter, dir, skeleton, name, options,
+    ) {
+      await scaffold.call(this, dir, skeleton, name, options);
+      await mkdir(path.join(dir, "assets/props"), { recursive: true });
+      await writeFile(path.join(dir, "assets/props/logo-sign.png"), pngBytes);
+    });
+
+    const host = new StudioHost({ playtest: makePassingPlaytest() });
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Inflate 3D Demo",
+        engineId: "three-3d",
+        skeletonId: "voxel-arena",
+        autoBootstrapV1: false,
+      });
+      expect((await host.ensureV1Bootstrapped({ projectId: created.project.projectId }))?.committed).toBe(true);
+      const v1 = await host.getProjectState();
+
+      // 1. Preview mode (no project mutation)
+      const preview = await host.inflateImageTo3D({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        inputPath: "assets/props/logo-sign.png",
+        preset: "plush",
+        heightMeters: 0.8,
+        adoptIntoProject: false,
+      });
+      expect(preview.glbDataUrl.startsWith("data:model/gltf-binary;base64,")).toBe(true);
+      expect(preview.preset).toBe("plush");
+      expect(preview.intake.status).toBe("eligible-for-scene-review");
+      expect(preview.intake.issues).toEqual([]);
+      expect(preview.dimensionsMeters.y).toBeCloseTo(0.8, 1);
+
+      // 2. Adoption mode writes GLB strictly under assets/models/ and registers src/assets.manifest.json
+      const adopted = await host.inflateImageTo3D({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        inputPath: "assets/props/logo-sign.png",
+        outputPath: "assets/models/logo-sign.glb",
+        preset: "sign",
+        widthMeters: 1.5,
+        orient: "upright",
+        adoptIntoProject: true,
+        expectedRevision: 1,
+        expectedCasVersion: v1.pointers.casVersion,
+      });
+      expect(adopted.committed).toBe(true);
+      expect(adopted.outputPath).toBe("assets/models/logo-sign.glb");
+      expect(adopted.manifestUpdated).toBe(true);
+      expect(adopted.intake.status).toBe("eligible-for-scene-review");
+
+      const glbOnDisk = await readFile(path.join(projectDir, "assets/models/logo-sign.glb"));
+      expect(sha256Hex(glbOnDisk)).toBe(adopted.adoptedHash);
+      expect(inspectGlbBuffer(glbOnDisk).valid).toBe(true);
+
+      const stateAfter = await host.getProjectState();
+      const slot = stateAfter.assetsManifest?.slots.find((s) => s.slotId === "logo-sign");
+      expect(slot).toMatchObject({
+        slotId: "logo-sign",
+        kind: "model3d",
+        adoptedPath: "assets/models/logo-sign.glb",
+        adoptedHash: adopted.adoptedHash,
+        provenance: {
+          source: "procedural",
+          provider: INFLATE_3D_PROVIDER,
+          referenceHash: sha256Hex(pngBytes),
+        },
+      });
+    } finally {
+      seedPng.mockRestore();
       await host.closeProject();
     }
   });

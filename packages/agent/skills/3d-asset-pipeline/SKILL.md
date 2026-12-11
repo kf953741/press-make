@@ -7,6 +7,7 @@ description: Normalize, rig, light and verify 3D actors and props using ArtRecip
 
 ## 0. Visual Reference → Local Craft v1 → Reversible `assetSlotId` Slots
 - **Authored v1 before waiting on 3D gen**: Pick an `ArtRecipe` (`sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`) with zero-network procedural materials (micro-grain, roughness variation, rim accent, sky backdrop, software fallback) instead of flat grayboxes.
+- **Instant 2D→3D props (`inflate_image_to_3d`) vs. Cloud 360° (`generate_3d_model`)**: Prefer `pressmake_asset` (`action: "inflate_image_to_3d"`, `preset: "sign"|"sticker"|"plush"|"food"|"pillow"`, `outputPath: "assets/models/*.glb"`, optional `widthMeters`/`heightMeters`, `orient: "upright"|"flat"`) FIRST for zero-wait, zero-cost, zero-Blender 2D-to-3D props (neon/road signs, logo boards, stickers, badges, plushies, food; auto-registers `src/assets.manifest.json`). Reserve Voxa3D `generate_3d_model` for full 360° hero characters, articulated vehicles, and complex multi-angle sculptures.
 - **Async Hero adoption**: Queue `pressmake_asset` (`action: "generate_3d_model"`, `waitSeconds: 0`), collect via `resume_media` (`waitSeconds: 0`), run `inspect_glb` → `process_3d_actor`, and bind to a stable `assetSlotId` in `src/assets.manifest.json` without changing colliders, physics, sockets, or feel.
 
 ## 1. Never Drop Unrigged Statues as Hero Characters
