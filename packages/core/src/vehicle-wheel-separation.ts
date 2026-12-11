@@ -15,6 +15,7 @@ import {
   inspectGlbBufferAsync,
   readGlbDocument,
   transformGltfCoordinate,
+  tryReadDracoPrimitivePositions,
   visitGltfPositionBounds,
   type GlbInspectionReport,
 } from "./glb.js";
@@ -57,6 +58,23 @@ export function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer |
   const indices = new Set(Array.isArray(hints?.wheelNodeIndices) ? hints.wheelNodeIndices : []);
 
   const emptyBox = (): WheelBounds => ({ min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+  const dracoPositionCache = new WeakMap<object, ReturnType<typeof tryReadDracoPrimitivePositions>>();
+  const dracoDataUriCache = new Map<number, Buffer>();
+  const readPrimitivePositions = (prim: Record<string, unknown>, position: number) => {
+    const hasDraco = Boolean(
+      prim.extensions &&
+      typeof prim.extensions === "object" &&
+      !Array.isArray(prim.extensions) &&
+      (prim.extensions as Record<string, unknown>)[DRACO_EXTENSION] !== undefined,
+    );
+    if (hasDraco) {
+      if (!dracoPositionCache.has(prim)) {
+        dracoPositionCache.set(prim, tryReadDracoPrimitivePositions(doc, prim, binary, dracoDataUriCache));
+      }
+      return dracoPositionCache.get(prim);
+    }
+    return readAccessor(position, "VEC3");
+  };
   // Assemble subtree bounds bottom-up, including ancestor scale and orientation.
   for (const [index, { node, matrix, parentIndex }] of [...nodes].reverse()) {
     const box = meshBounds.get(index) ?? emptyBox();
@@ -64,7 +82,7 @@ export function findGlbWheelNodes(doc: Record<string, unknown>, binary: Buffer |
     for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
       const position = prim?.attributes?.POSITION;
       if (typeof position !== "number") continue;
-      visitGltfPositionBounds(accessors[position], matrix, () => readAccessor(position, "VEC3"), (x, y, z) => {
+      visitGltfPositionBounds(accessors[position], matrix, () => readPrimitivePositions(prim, position), (x, y, z) => {
         const point = [x, y, z];
         for (const axis of [0, 1, 2] as const) {
           box.min[axis] = Math.min(box.min[axis], point[axis]!);

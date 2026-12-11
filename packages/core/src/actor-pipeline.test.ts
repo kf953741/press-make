@@ -5,7 +5,7 @@ import {
   buildSingleMeshDiscreteWheelVehicleGlb,
   buildWheellessChassisGlb,
 } from "./vehicle-glb.fixture.js";
-import { extractGlbBinSha256, inspectGlbDracoCoverage, inspectGlbTextureAudit, optimizeGlbZeroBlender } from "./glb-wasm-optimizer.js";
+import { createConfiguredNodeIO, extractGlbBinSha256, inspectGlbDracoCoverage, inspectGlbTextureAudit, optimizeGlbZeroBlender, scopeDracoEncoder } from "./glb-wasm-optimizer.js";
 import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { withGlbFixtureDocument as withDocument } from "./test-fixtures.js";
 import { execFile } from "node:child_process";
@@ -1649,3 +1649,50 @@ it("enforces honest readyForAnimation=false on fused/wheel-less vehicles and aut
     discovery.mockRestore();
   }
 }, 45_000);
+
+it("preserves articulated 4-wheel detection on Draco GLBs whose parent or wheel nodes carry a 180-degree Y rotation", async () => {
+  const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-draco-rot180-"));
+  tempDirs.push(ws);
+  await mkdir(path.join(ws, "art-source"), { recursive: true });
+  const baseDraco = await buildRealisticF1ArticulatedGlb({ draco: true, includeTextures: false });
+  const { io, dracoEncoder } = await createConfiguredNodeIO(true);
+  const encScope = scopeDracoEncoder(dracoEncoder as object);
+  io.registerDependencies({ "draco3d.encoder": encScope.binding });
+  let rotatedDracoBytes: Buffer;
+  try {
+    const doc = await io.readBinary(baseDraco);
+    const scene = doc.getRoot().getDefaultScene() ?? doc.getRoot().listScenes()[0]!;
+    const rotY180: [number, number, number, number] = [0, Math.sin(Math.PI / 2), 0, Math.cos(Math.PI / 2)];
+    const rotParent = doc.createNode("Turn180Root").setRotation(rotY180);
+    for (const child of [...scene.listChildren()]) {
+      scene.removeChild(child);
+      rotParent.addChild(child);
+    }
+    scene.addChild(rotParent);
+    for (const wheelName of ["Wheel_FL", "Wheel_RL"]) {
+      const wheelNode = doc.getRoot().listNodes().find((n) => n.getName() === wheelName)!;
+      wheelNode.setRotation(rotY180);
+    }
+    rotatedDracoBytes = Buffer.from(await io.writeBinary(doc));
+  } finally {
+    encScope.release();
+  }
+  await writeFile(path.join(ws, "art-source/draco_rot180.glb"), rotatedDracoBytes);
+
+  const res = await processActorGlbInWorkspace({
+    workspaceDir: ws,
+    inputRelPath: "art-source/draco_rot180.glb",
+    outputRelPath: "assets/models/draco_rot180.glb",
+    role: "vehicle_prop",
+    budgetTier: "hero",
+    targetHeightMeters: 1.15,
+  });
+  expect(res.readyForAnimation).toBe(true);
+  expect(res.contract.readyForAnimation).toBe(true);
+  expect(res.contract.rigStatus).toBe("articulated-wheels");
+  expect(res.contract.wheelNodes).toHaveLength(4);
+  expect(new Set(res.contract.wheelNodes)).toEqual(new Set(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]));
+  expect(res.contract.wheelFit?.articulated).toBe(true);
+  expect(res.contract.wheelFit?.source).toBe("glb-wheel-nodes");
+  expect(res.metrics.dracoCoverage.fullCoverage).toBe(true);
+}, 30_000);

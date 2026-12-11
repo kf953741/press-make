@@ -1244,33 +1244,41 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     }
   });
 
-  it("composes articulated-vehicle prompts with 4-wheel/chassis/pivot/direction/caliper cues within 1,024 chars across text and image-to-3d", async () => {
+  it("composes articulated-vehicle prompts with symmetric 4-wheel/arch-gap/pivot/-Z/no-loose-parts cues within 600 chars across text and image-to-3d", async () => {
+    expect(MAX_VOXA_VEHICLE_PROMPT_CHARS).toBe(MAX_VOXA_PROMPT_CHARS);
     const composed = composeVoxaArticulatedVehiclePrompt({
       prompt: "Formula 1 racing car in scarlet livery with carbon wings",
     });
     expect(composed.vehicleClauseApplied).toBe(true);
     expect(composed.vehiclePromptVersion).toBe(VOXA_VEHICLE_ARTICULATION_PROMPT_VERSION);
     expect(composed.truncatedBasePrompt).toBe(false);
-    expect(composed.codeUnits).toBeLessThanOrEqual(MAX_VOXA_VEHICLE_PROMPT_CHARS);
-    expect(composed.prompt).toContain("Wheel_FL");
-    expect(composed.prompt).toContain("Wheel_FR");
-    expect(composed.prompt).toContain("Wheel_RL");
-    expect(composed.prompt).toContain("Wheel_RR");
+    expect(composed.codeUnits).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
+    expect(composed.prompt.toLowerCase()).not.toContain("detached");
+    expect(composed.prompt).toContain("Four complete wheels");
+    expect(composed.prompt).toContain("symmetrically mounted");
     expect(composed.prompt).toContain("chassis");
-    expect(composed.prompt).toContain("local rotation pivot");
+    expect(composed.prompt).toContain("rotation pivot");
     expect(composed.prompt).toContain("front facing -Z");
-    expect(composed.prompt).toContain("stationary brake calipers");
+    expect(composed.prompt).toContain("no base or loose extra parts");
 
     // Idempotent when called twice
     const twice = composeVoxaArticulatedVehiclePrompt({ prompt: composed.prompt });
     expect(twice.prompt).toBe(composed.prompt);
 
-    // Long description > 1,024 chars is trimmed cleanly while keeping the entire canonical clause intact
-    const longDesc = "Red Formula 1 racing car with detailed aero bargeboards, ".repeat(30);
+    // Long description > 600 chars is trimmed cleanly while keeping the entire canonical clause intact
+    const longDesc = "Red Formula 1 racing car with detailed aero bargeboards, ".repeat(20);
     const bounded = composeVoxaArticulatedVehiclePrompt({ prompt: longDesc });
     expect(bounded.truncatedBasePrompt).toBe(true);
-    expect(bounded.prompt.length).toBeLessThanOrEqual(1024);
+    expect(bounded.prompt.length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
     expect(bounded.prompt.endsWith(CANONICAL_ARTICULATED_VEHICLE_CLAUSE)).toBe(true);
+
+    // Surrogate pairs are never split during truncation within 600 UTF-16 code units
+    const emojiDesc = "🏎️ ".repeat(260);
+    const emojiBounded = composeVoxaArticulatedVehiclePrompt({ prompt: emojiDesc });
+    expect(emojiBounded.truncatedBasePrompt).toBe(true);
+    expect(emojiBounded.prompt.length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
+    expect(emojiBounded.prompt.endsWith(CANONICAL_ARTICULATED_VEHICLE_CLAUSE)).toBe(true);
+    expect(Buffer.from(emojiBounded.prompt).toString("utf8")).toBe(emojiBounded.prompt);
 
     // Non-vehicle requests are returned untouched by prepareVoxaVehicleRequest
     const staticReq = {
@@ -1316,7 +1324,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     );
     const textCall = seenCalls.find((c) => c.name === "text_to_3d")!;
     expect(typeof textCall.args.prompt).toBe("string");
-    expect((textCall.args.prompt as string).length).toBeLessThanOrEqual(1024);
+    expect((textCall.args.prompt as string).length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
     expect(textCall.args.prompt as string).toContain(CANONICAL_ARTICULATED_VEHICLE_CLAUSE);
 
     const png1x1 = Buffer.from(
@@ -1342,7 +1350,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     const imgCall = seenCalls.find((c) => c.name === "image_to_3d")!;
     expect(imgCall.args.image_id).toBe("img_f1_ref");
     expect(typeof imgCall.args.prompt).toBe("string");
-    expect((imgCall.args.prompt as string).length).toBeLessThanOrEqual(1024);
+    expect((imgCall.args.prompt as string).length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
     expect(imgCall.args.prompt as string).toContain(CANONICAL_ARTICULATED_VEHICLE_CLAUSE);
   });
 });

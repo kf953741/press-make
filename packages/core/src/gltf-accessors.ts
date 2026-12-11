@@ -103,6 +103,7 @@ export function createAccessorReader(accessors: (JsonObject | undefined)[], view
     const base = layout(acc.bufferView, acc.byteOffset, count, components, component);
     if (!base && acc.bufferView !== undefined) return;
     const sparse = acc.sparse as JsonObject | undefined;
+    if (!base && !sparse) return;
     let read = base ?? (() => 0);
     if (sparse) {
       const n = Number(sparse.count), ids = sparse.indices as JsonObject, values = sparse.values as JsonObject;

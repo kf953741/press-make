@@ -2,20 +2,23 @@ import { NodeIO } from "@gltf-transform/core";
 import { KHRDracoMeshCompression } from "@gltf-transform/extensions";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { describe, expect, it } from "vitest";
-import { inspectGlbBufferAsync } from "./glb.js";
+import { inspectGlbBufferAsync, readGlbDocument, visitGltfPositionBounds } from "./glb.js";
+import { createAccessorReader } from "./gltf-accessors.js";
 import {
   createConfiguredNodeIO,
   inspectGlbDracoCoverage,
   inspectGlbTextureAudit,
+  scopeDracoEncoder,
 } from "./glb-wasm-optimizer.js";
 import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import {
   buildFourWheelGlb,
   buildFusedWeldedVehicleGlb,
+  buildRealisticF1ArticulatedGlb,
   buildSingleMeshDiscreteWheelVehicleGlb,
   buildWheellessChassisGlb,
 } from "./vehicle-glb.fixture.js";
-import { separateVehicleWheelsZeroBlender } from "./vehicle-wheel-separation.js";
+import { findGlbWheelNodes, separateVehicleWheelsZeroBlender } from "./vehicle-wheel-separation.js";
 
 describe("Zero-Blender discrete connected-component four-wheel vehicle separation", () => {
   it("separates 4 discrete wheels from a single-mesh Draco vehicle while preserving attributes, textures, triangles, and centered pivots", async () => {
@@ -203,4 +206,85 @@ describe("Zero-Blender discrete connected-component four-wheel vehicle separatio
     const io = new NodeIO().registerExtensions([KHRDracoMeshCompression]);
     expect(io).toBeDefined();
   });
+
+  it("finds non-collapsed wheel bounds on Draco-compressed vehicles with 180-degree Y rotation on parent or wheel nodes", async () => {
+    const dracoGlb = await buildRealisticF1ArticulatedGlb({
+      draco: true,
+      includeTextures: false,
+    });
+    expect(inspectGlbDracoCoverage(dracoGlb).fullCoverage).toBe(true);
+
+    const { io, dracoEncoder } = await createConfiguredNodeIO(true);
+    const encScope = scopeDracoEncoder(dracoEncoder as object);
+    io.registerDependencies({ "draco3d.encoder": encScope.binding });
+    try {
+      // Quaternion with realistic Math.sin(Math.PI/2) / Math.cos(Math.PI/2) float residual (~6.12e-17)
+      // that triggers rotated-matrix handling in visitGltfPositionBounds.
+      const rotY180: [number, number, number, number] = [0, Math.sin(Math.PI / 2), 0, Math.cos(Math.PI / 2)];
+
+      // Case A: Parent wrapper node rotated 180 deg around Y (facing normalization)
+      const parentDoc = await io.readBinary(dracoGlb);
+      const parentScene = parentDoc.getRoot().getDefaultScene() ?? parentDoc.getRoot().listScenes()[0]!;
+      const rotRoot = parentDoc.createNode("VehicleTurn180").setRotation(rotY180);
+      for (const child of [...parentScene.listChildren()]) {
+        parentScene.removeChild(child);
+        rotRoot.addChild(child);
+      }
+      parentScene.addChild(rotRoot);
+      const parentRotBytes = Buffer.from(await io.writeBinary(parentDoc));
+      expect(inspectGlbDracoCoverage(parentRotBytes).fullCoverage).toBe(true);
+      const parentInspect = await inspectGlbBufferAsync(parentRotBytes);
+      expect(parentInspect.geometryVerified).toBe(true);
+      const parentParsed = readGlbDocument(parentRotBytes);
+      const parentWheels = findGlbWheelNodes(parentParsed.doc, parentParsed.binary, parentInspect, true);
+      expect(parentWheels).toHaveLength(4);
+      expect(new Set(parentWheels.map((w) => w.name))).toEqual(new Set(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]));
+      for (const w of parentWheels) {
+        expect(w.box.max[0] - w.box.min[0]).toBeGreaterThan(0.15);
+        expect(w.box.max[1] - w.box.min[1]).toBeGreaterThan(0.25);
+        expect(w.box.max[2] - w.box.min[2]).toBeGreaterThan(0.25);
+      }
+
+      // Case B: Individual wheel nodes rotated 180 deg around Y (e.g. mirrored hubcaps)
+      const wheelDoc = await io.readBinary(dracoGlb);
+      for (const name of ["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]) {
+        const node = wheelDoc.getRoot().listNodes().find((n) => n.getName() === name)!;
+        node.setRotation(rotY180);
+      }
+      const wheelRotBytes = Buffer.from(await io.writeBinary(wheelDoc));
+      expect(inspectGlbDracoCoverage(wheelRotBytes).fullCoverage).toBe(true);
+      const wheelInspect = await inspectGlbBufferAsync(wheelRotBytes);
+      expect(wheelInspect.geometryVerified).toBe(true);
+      const wheelParsed = readGlbDocument(wheelRotBytes);
+      const rotatedWheels = findGlbWheelNodes(wheelParsed.doc, wheelParsed.binary, wheelInspect, true);
+      expect(rotatedWheels.map((w) => w.name)).toEqual(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]);
+      for (const w of rotatedWheels) {
+        expect(w.box.max[0] - w.box.min[0]).toBeGreaterThan(0.15);
+        expect(w.box.max[1] - w.box.min[1]).toBeGreaterThan(0.25);
+        expect(w.box.max[2] - w.box.min[2]).toBeGreaterThan(0.25);
+      }
+    } finally {
+      encScope.release();
+    }
+
+    // Case C: createAccessorReader returns undefined for bufferView-less non-sparse (Draco) accessors,
+    // and visitGltfPositionBounds falls back to transforming the 8 accessor min/max corners cleanly.
+    const dracoOnlyAcc = { type: "VEC3", componentType: 5126, count: 8, min: [-0.15, -0.3, -0.3], max: [0.15, 0.3, 0.3] };
+    const reader = createAccessorReader([dracoOnlyAcc], [], [], undefined);
+    expect(reader(0, "VEC3")).toBeUndefined();
+    const fallbackMin = [Infinity, Infinity, Infinity];
+    const fallbackMax = [-Infinity, -Infinity, -Infinity];
+    const rotMatrixWithResidual = [-1, 0, -1.2246467991473532e-16, 0, 0, 1, 0, 0, 1.2246467991473532e-16, 0, -1, 0, -0.8, 0.3, -1.2, 1];
+    visitGltfPositionBounds(dracoOnlyAcc, rotMatrixWithResidual, () => reader(0, "VEC3"), (x, y, z) => {
+      fallbackMin[0] = Math.min(fallbackMin[0]!, x);
+      fallbackMin[1] = Math.min(fallbackMin[1]!, y);
+      fallbackMin[2] = Math.min(fallbackMin[2]!, z);
+      fallbackMax[0] = Math.max(fallbackMax[0]!, x);
+      fallbackMax[1] = Math.max(fallbackMax[1]!, y);
+      fallbackMax[2] = Math.max(fallbackMax[2]!, z);
+    });
+    expect(fallbackMax[0]! - fallbackMin[0]!).toBeCloseTo(0.3, 4);
+    expect(fallbackMax[1]! - fallbackMin[1]!).toBeCloseTo(0.6, 4);
+    expect(fallbackMax[2]! - fallbackMin[2]!).toBeCloseTo(0.6, 4);
+  }, 30_000);
 });
