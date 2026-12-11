@@ -18,6 +18,7 @@ import {
   type SimEvent,
 } from "./game/types.js";
 import { createAlpineView } from "./game/view.js";
+import { runWebGpuBootFlow, type AlpineBootGuard } from "./game/webgpuBootGuard.js";
 
 interface FbLiveState {
   renderer?: string;
@@ -87,6 +88,8 @@ interface FbRuntime {
 declare global {
   interface Window {
     __fb?: FbRuntime;
+    __PM_ALPINE_BOOT__?: AlpineBootGuard;
+    __PM_ALPINE_BOOT_ABORT__?: boolean;
     __PRESSMAKE__?: Record<string, unknown>;
   }
 }
@@ -180,14 +183,36 @@ function hasSyncHardwareGpu(): boolean {
   }
 }
 
-function loadModuleScript(src: string): Promise<void> {
+function loadModuleScript(src: string, signal?: AbortSignal): Promise<HTMLScriptElement> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error(`Aborted loading module script: ${src}`));
+      return;
+    }
     const script = document.createElement("script");
     script.type = "module";
     script.crossOrigin = "";
     script.src = src;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Failed to load module script: ${src}`));
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      script.onload = null;
+      script.onerror = null;
+      script.remove();
+      reject(new Error(`Aborted loading module script: ${src}`));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    script.onload = () => {
+      cleanup();
+      resolve(script);
+    };
+    script.onerror = () => {
+      cleanup();
+      script.remove();
+      reject(new Error(`Failed to load module script: ${src}`));
+    };
     document.body.appendChild(script);
   });
 }
@@ -526,7 +551,11 @@ function bootWebGpuEdition(): void {
     restartRun: resetWebGpuRun,
   });
 
-  window.addEventListener("pagehide", disposeBridge, { once: true });
+  const onGpuPageHide = () => {
+    window.__PM_ALPINE_BOOT__?.abort("pagehide");
+    disposeBridge();
+  };
+  window.addEventListener("pagehide", onGpuPageHide, { once: true });
 
   window.__PRESSMAKE__ = {
     schemaVersion: 1,
@@ -555,37 +584,36 @@ function bootWebGpuEdition(): void {
     },
   };
 
-  void (async () => {
-    try {
+  void runWebGpuBootFlow<FbRuntime>({
+    host: window,
+    requestAdapter: async () => {
       const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
-      const adapter = gpu ? await Promise.race([gpu.requestAdapter(), new Promise((r) => setTimeout(() => r(null), 2500))]) : null;
-      if (!adapter) {
-        disposeBridge();
-        bootFallbackEdition();
-        return;
-      }
-
-      await loadModuleScript("/assets/fb/play.js");
-
-      const deadline = performance.now() + 12_000;
-      while (!window.__fb?.ready && !window.__fb?.error && performance.now() < deadline) {
-        await new Promise((resolve) => window.setTimeout(resolve, 100));
-      }
-      if (!window.__fb?.ready) throw new Error(window.__fb?.error ?? "WebGPU renderer did not become ready");
+      return gpu ? gpu.requestAdapter() : null;
+    },
+    loadScript: (signal) => loadModuleScript("/assets/fb/play.js", signal),
+    onReady: (fb) => {
       applyTuningToWebGpu(sim.getTuning());
-      mountGpuUi(window.__fb);
-    } catch (err) {
-      console.error("[alpine-drift] WebGPU boot failed, falling back to Canvas2D:", err);
+      mountGpuUi(fb);
+    },
+    onFallback: (reason, err) => {
+      if (err) {
+        console.error("[alpine-drift] WebGPU boot failed, falling back to Canvas2D:", err);
+      } else if (reason !== "webgpu-adapter-unavailable") {
+        console.warn(`[alpine-drift] WebGPU boot cancelled (${reason}), falling back to Canvas2D.`);
+      }
+      window.removeEventListener("pagehide", onGpuPageHide);
       disposeBridge();
       bootFallbackEdition();
-    }
-  })();
+    },
+  });
 }
 
 // ============================================================================
 // PATH B: Deterministic Headless / No-GPU Fallback (CI Playtest & Low-Spec)
 // ============================================================================
 function bootFallbackEdition(): void {
+  window.__PM_ALPINE_BOOT__?.abort("fallback-edition-active");
+  window.__PM_ALPINE_BOOT_ABORT__ = true;
   document.getElementById("fb")?.remove();
   document.getElementById("fb-ui")?.remove();
   document.getElementById("fb-ui-css")?.remove();

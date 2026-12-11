@@ -44,6 +44,7 @@ export interface AnimatedKartDriverHandle {
 }
 
 const clonedAnimatedDriverNodeIds = new WeakMap<THREE.Object3D, ReadonlyMap<string, string>>();
+const clonedAnimatedDriverOwnedSkeletons = new WeakMap<THREE.Object3D, ReadonlySet<THREE.Skeleton>>();
 
 const isDescendantOf = (node: THREE.Object3D, ancestor: THREE.Object3D): boolean => {
   for (let cur: THREE.Object3D | null = node; cur; cur = cur.parent) {
@@ -63,12 +64,21 @@ export function cloneAnimatedKartDriver(source: THREE.Object3D): THREE.Group {
   if (skinnedMeshes.some((mesh) => !mesh.skeleton || mesh.skeleton.bones.some((bone) => !members.has(bone)))) {
     throw new Error("Clone the animated driver hierarchy containing both the skinned mesh and its skeleton");
   }
+  const sourceSkeletons = new Set<THREE.Skeleton>();
+  for (const mesh of skinnedMeshes) {
+    if (mesh.skeleton) sourceSkeletons.add(mesh.skeleton);
+  }
   const cloned = skinnedMeshes.length ? SkeletonUtils.clone(source) : source.clone(true);
+  const ownedSkeletons = new Set<THREE.Skeleton>();
   const ids = new Map<string, string>();
   let index = 0;
   cloned.traverse((node) => {
     const orig = originals[index++];
     if (orig) ids.set(orig.uuid, node.uuid);
+    const skinned = node as THREE.SkinnedMesh;
+    if (skinned.isSkinnedMesh && skinned.skeleton && !sourceSkeletons.has(skinned.skeleton)) {
+      ownedSkeletons.add(skinned.skeleton);
+    }
   });
   for (const [originalUuid, intermediateUuid] of clonedAnimatedDriverNodeIds.get(source) ?? []) {
     const mapped = ids.get(intermediateUuid);
@@ -76,12 +86,14 @@ export function cloneAnimatedKartDriver(source: THREE.Object3D): THREE.Group {
   }
   if ((cloned as THREE.Group).isGroup) {
     clonedAnimatedDriverNodeIds.set(cloned, ids);
+    if (ownedSkeletons.size > 0) clonedAnimatedDriverOwnedSkeletons.set(cloned, ownedSkeletons);
     return cloned as THREE.Group;
   }
   const wrapper = new THREE.Group();
   wrapper.name = cloned.name ? `${cloned.name}_Root` : "AnimatedKartDriverSource";
   wrapper.add(cloned);
   clonedAnimatedDriverNodeIds.set(wrapper, ids);
+  if (ownedSkeletons.size > 0) clonedAnimatedDriverOwnedSkeletons.set(wrapper, ownedSkeletons);
   return wrapper;
 }
 
@@ -293,14 +305,90 @@ function findAnimatedDriverPelvisBone(
   );
 }
 
-function updateAnimatedSkinnedMeshes(driver: THREE.Object3D): void {
+function updateAnimatedSkeletons(driver: THREE.Object3D): void {
+  const updatedSkeletons = new Set<THREE.Skeleton>();
   driver.traverseVisible((obj) => {
     const skinned = obj as THREE.SkinnedMesh;
-    if (skinned.isSkinnedMesh && skinned.skeleton) {
+    if (skinned.isSkinnedMesh && skinned.skeleton && !updatedSkeletons.has(skinned.skeleton)) {
+      updatedSkeletons.add(skinned.skeleton);
       skinned.skeleton.update();
-      skinned.computeBoundingBox();
     }
   });
+}
+
+const CONSERVATIVE_BOUNDS_SAMPLE_FRACTIONS = [0.2, 0.4, 0.6, 0.8] as const;
+
+/**
+ * Precompute a conservative local boundingBox + boundingSphere once at fit time so Three.js
+ * frustum culling never triggers per-frame CPU full-vertex skinning scans during `update()`.
+ */
+function precomputeConservativeSkinnedBounds(
+  driver: THREE.Object3D,
+  mixer: THREE.AnimationMixer,
+  clip: THREE.AnimationClip,
+  pivot: THREE.Group,
+): void {
+  const entries: Array<{
+    skinned: THREE.SkinnedMesh;
+    baseBonePositions: THREE.Vector3[];
+    maxBoneShift: number;
+  }> = [];
+  const invMeshMatrix = new THREE.Matrix4();
+  const bonePos = new THREE.Vector3();
+
+  driver.traverseVisible((obj) => {
+    const skinned = obj as THREE.SkinnedMesh;
+    if (!skinned.isSkinnedMesh || !skinned.skeleton) return;
+    skinned.computeBoundingBox();
+    invMeshMatrix.copy(skinned.matrixWorld).invert();
+    const baseBonePositions = skinned.skeleton.bones.map((bone) => {
+      const p = new THREE.Vector3();
+      bone.getWorldPosition(p);
+      p.applyMatrix4(invMeshMatrix);
+      return p;
+    });
+    entries.push({ skinned, baseBonePositions, maxBoneShift: 0 });
+  });
+
+  if (entries.length === 0) return;
+
+  if (clip.duration > 0) {
+    for (const fraction of CONSERVATIVE_BOUNDS_SAMPLE_FRACTIONS) {
+      mixer.setTime(clip.duration * fraction);
+      pivot.updateMatrixWorld(true);
+      for (const entry of entries) {
+        const { skinned, baseBonePositions } = entry;
+        invMeshMatrix.copy(skinned.matrixWorld).invert();
+        const bones = skinned.skeleton.bones;
+        for (let i = 0; i < bones.length; i++) {
+          bones[i]!.getWorldPosition(bonePos);
+          bonePos.applyMatrix4(invMeshMatrix);
+          if (skinned.boundingBox && !skinned.boundingBox.isEmpty()) {
+            skinned.boundingBox.expandByPoint(bonePos);
+          }
+          const shift = bonePos.distanceTo(baseBonePositions[i]!);
+          if (shift > entry.maxBoneShift) entry.maxBoneShift = shift;
+        }
+      }
+    }
+    mixer.setTime(0);
+    pivot.updateMatrixWorld(true);
+    updateAnimatedSkeletons(driver);
+  }
+
+  const size = new THREE.Vector3();
+  for (const { skinned, maxBoneShift } of entries) {
+    if (skinned.boundingBox && !skinned.boundingBox.isEmpty()) {
+      skinned.boundingBox.getSize(size);
+      const margin = Math.max(maxBoneShift * 1.25, size.length() * 0.35, 0.25);
+      skinned.boundingBox.expandByScalar(margin);
+      skinned.boundingSphere = skinned.boundingBox.getBoundingSphere(
+        skinned.boundingSphere ?? new THREE.Sphere(),
+      );
+    } else {
+      skinned.computeBoundingSphere();
+    }
+  }
 }
 
 function computeAnimatedPelvisAnchor(
@@ -440,7 +528,7 @@ export function fitAnimatedKartDriver(
   mixer.update(0);
 
   pivot.updateMatrixWorld(true);
-  updateAnimatedSkinnedMeshes(driver);
+  updateAnimatedSkeletons(driver);
 
   const bounds = new THREE.Box3().setFromObject(fitRoot, true);
   const height = bounds.max.y - bounds.min.y;
@@ -464,8 +552,10 @@ export function fitAnimatedKartDriver(
     -anchor.z * scale + oz,
   );
   pivot.updateMatrixWorld(true);
-  updateAnimatedSkinnedMeshes(driver);
+  updateAnimatedSkeletons(driver);
+  precomputeConservativeSkinnedBounds(driver, mixer, boundClip, pivot);
 
+  const ownedSkeletons = clonedAnimatedDriverOwnedSkeletons.get(driver);
   let disposed = false;
   return {
     root: pivot,
@@ -480,7 +570,7 @@ export function fitAnimatedKartDriver(
       const clampedDt = Number.isFinite(dt) ? Math.max(0, Math.min(0.1, dt)) : 0;
       mixer.update(reducedMotion ? 0 : clampedDt);
       (driver.parent ?? driver).updateMatrixWorld(true);
-      updateAnimatedSkinnedMeshes(driver);
+      updateAnimatedSkeletons(driver);
     },
     dispose(): void {
       if (disposed) return;
@@ -488,6 +578,11 @@ export function fitAnimatedKartDriver(
       mixer.stopAllAction();
       mixer.uncacheClip(boundClip);
       mixer.uncacheRoot(driver);
+      if (ownedSkeletons) {
+        for (const skeleton of ownedSkeletons) {
+          skeleton.dispose();
+        }
+      }
       pivot.removeFromParent();
     },
   };

@@ -130,6 +130,7 @@ export class VoxelArenaThreeScene {
   private renderTime = 0;
   private accumSec = 0;
   private lastTs: number | null = null;
+  private lastObservedSimTick = 0;
   private rafId = 0;
   private readonly onResize = () => this.handleResize();
   private readonly presentation: FixedStepPresentation<{
@@ -156,6 +157,7 @@ export class VoxelArenaThreeScene {
     this.onEvents = onEvents;
     const initialPose = this.readCurrentPose();
     this.activeRenderPose = initialPose;
+    this.lastObservedSimTick = sim.state.tick;
     this.presentation = createFixedStepPresentation(
       initialPose,
       (src) => ({
@@ -222,7 +224,10 @@ export class VoxelArenaThreeScene {
     this.firstKillTriggered = false;
     this.presentationTick = 0;
     this.renderTime = 0;
-    this.presentation.reset(this.readCurrentPose());
+    const pose = this.readCurrentPose();
+    this.activeRenderPose = pose;
+    this.presentation.reset(pose);
+    this.lastObservedSimTick = this.sim.state.tick;
     this.combatJuice?.reset(seed);
   }
 
@@ -469,6 +474,12 @@ export class VoxelArenaThreeScene {
     this.renderTime += dt;
     this.combatJuice?.setReducedMotion(this.reducedMotion);
     if (this.sim.state.phase === "playing") {
+      if (this.sim.state.tick < this.lastObservedSimTick) {
+        const freshPose = this.readCurrentPose();
+        this.activeRenderPose = freshPose;
+        this.presentation.reset(freshPose);
+        this.lastObservedSimTick = this.sim.state.tick;
+      }
       this.accumSec += dt;
       while (this.accumSec >= 1 / 60 && this.sim.state.phase === "playing") {
         this.accumSec -= 1 / 60;
@@ -476,7 +487,10 @@ export class VoxelArenaThreeScene {
       }
     } else {
       this.accumSec = 0;
-      this.presentation.reset(this.readCurrentPose());
+      const freshPose = this.readCurrentPose();
+      this.activeRenderPose = freshPose;
+      this.presentation.reset(freshPose);
+      this.lastObservedSimTick = this.sim.state.tick;
       this.combatJuice?.step(dt);
     }
     this.renderFrame();
@@ -489,6 +503,7 @@ export class VoxelArenaThreeScene {
     // Preserve a pose during impact without skipping simulation ticks or replay inputs.
     if (!presentation?.frozen) this.presentationTick += 1;
     const events = this.sim.step(input);
+    this.lastObservedSimTick = this.sim.state.tick;
     this.handleCombatFeedback(events);
     this.updateDroneFeedback();
     this.presentation.capture(this.readCurrentPose());
@@ -579,6 +594,12 @@ export class VoxelArenaThreeScene {
 
   private syncTransforms(): void {
     const s = this.sim.state;
+    if (s.tick < this.lastObservedSimTick) {
+      const freshPose = this.readCurrentPose();
+      this.activeRenderPose = freshPose;
+      this.presentation.reset(freshPose);
+      this.lastObservedSimTick = s.tick;
+    }
     const remainder = s.phase === "playing" ? this.accumSec : 1 / 60;
     const pose = this.presentation.sample(remainder, 1 / 60);
     this.activeRenderPose = pose;

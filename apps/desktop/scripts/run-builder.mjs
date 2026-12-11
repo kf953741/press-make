@@ -4,6 +4,7 @@ import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { isTruthyEnvFlag, resolveMacNotarizationConfig } from "./notarize-mac.mjs";
 import { resolveMacSigning } from "./verify-mac-app.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -30,7 +31,12 @@ export function createBuilderInvocation({
   const builderArgs = ["--config", "electron-builder.yml", "--publish", "never"];
   const nextEnv = { ...env };
   const stageDir = path.join(desktopDir, signing ? "build-stage-signed" : "build-stage");
-  const requireMacTimestamp = !isDirOnly || nextEnv.PRESSMAKE_MAC_TIMESTAMP?.trim() === "1";
+  const notarization = resolveMacNotarizationConfig(nextEnv);
+  const shouldNotarize = Boolean(platform === "darwin" && signing && notarization.shouldNotarize);
+  const requireMacTimestamp =
+    !isDirOnly ||
+    shouldNotarize ||
+    isTruthyEnvFlag(nextEnv.PRESSMAKE_MAC_TIMESTAMP);
 
   if (platform === "darwin") {
     if (signing) {
@@ -74,6 +80,7 @@ export function createBuilderInvocation({
     builderArgs,
     builderEnv,
     requireMacTimestamp,
+    shouldNotarize,
   };
 }
 

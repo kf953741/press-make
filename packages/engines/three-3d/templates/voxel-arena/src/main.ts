@@ -94,8 +94,9 @@ function renderUpgradeChoices(): void {
     btn.innerHTML = `<strong>${up.title}</strong><span>${up.desc}</span>`;
     btn.addEventListener("click", () => {
       audio.unlock();
+      const events = sim.selectUpgrade(up.id);
       threeScene.resetTiming();
-      handleEvents(sim.selectUpgrade(up.id));
+      handleEvents(events);
     });
     upgradeListEl.appendChild(btn);
   }
@@ -142,8 +143,9 @@ function clearInputs(): void {
 document.getElementById("btn-start")!.addEventListener("click", (e) => {
   (e.currentTarget as HTMLElement | null)?.blur();
   audio.unlock();
+  const events = sim.start();
   threeScene.resetTiming();
-  handleEvents(sim.start());
+  handleEvents(events);
   samplePlaytestSimulationTick();
 });
 
@@ -151,8 +153,9 @@ const doRestart = () => {
   (document.activeElement as HTMLElement | null)?.blur?.();
   audio.unlock();
   clearInputs();
-  threeScene.resetTiming();
-  handleEvents(sim.restart(sim.state.seed, true));
+  const events = sim.restart(sim.state.seed, true);
+  threeScene.resetTiming(sim.state.seed);
+  handleEvents(events);
   samplePlaytestSimulationTick();
 };
 document.getElementById("btn-restart")!.addEventListener("click", doRestart);
@@ -168,20 +171,23 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     input.boost = true;
     if (sim.state.phase === "menu") {
+      const events = sim.start();
       threeScene.resetTiming();
-      handleEvents(sim.start());
+      handleEvents(events);
       samplePlaytestSimulationTick();
     }
   }
   if (e.code === "KeyR" && sim.state.phase !== "menu") doRestart();
   if (sim.state.phase === "upgrade") {
     if (e.key === "1" && sim.upgrades[0]) {
+      const events = sim.selectUpgrade(sim.upgrades[0].id);
       threeScene.resetTiming();
-      handleEvents(sim.selectUpgrade(sim.upgrades[0].id));
+      handleEvents(events);
     }
     if (e.key === "2" && sim.upgrades[1]) {
+      const events = sim.selectUpgrade(sim.upgrades[1].id);
       threeScene.resetTiming();
-      handleEvents(sim.selectUpgrade(sim.upgrades[1].id));
+      handleEvents(events);
     }
   }
 });
@@ -235,8 +241,10 @@ const disposePreviewBridge = initDormantPreviewBridge({
   suspendAudio: () => audio.suspendAll(),
   restartRun: (seed, autoPlay = true) => {
     clearInputs();
-    threeScene.resetTiming(seed ?? sim.state.seed);
-    handleEvents(sim.restart(seed ?? sim.state.seed, autoPlay));
+    const targetSeed = seed ?? sim.state.seed;
+    const events = sim.restart(targetSeed, autoPlay);
+    threeScene.resetTiming(targetSeed);
+    handleEvents(events);
     if (autoPlay) samplePlaytestSimulationTick();
   },
 });
@@ -310,8 +318,10 @@ window.__PRESSMAKE__ = {
   reset(seed?: number) {
     clearInputs();
     audio.suspendAll();
-    threeScene.resetTiming(seed ?? initialSeed);
-    handleEvents(sim.restart(seed ?? initialSeed, false));
+    const targetSeed = seed ?? initialSeed;
+    const events = sim.restart(targetSeed, false);
+    threeScene.resetTiming(targetSeed);
+    handleEvents(events);
   },
   step(ticks: number, simInput?: Partial<SimInput>) {
     const merged: SimInput = {

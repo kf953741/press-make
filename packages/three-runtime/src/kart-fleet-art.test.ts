@@ -457,8 +457,99 @@ describe("skinned animated GLB kart driver support", () => {
     hero.dispose(); // Idempotent dispose
     expect(stopAllSpy).toHaveBeenCalled();
     expect(uncacheRootSpy).toHaveBeenCalled();
-    expect(disposeSkeletonSpy).toHaveBeenCalled();
+    expect(disposeSkeletonSpy).toHaveBeenCalledTimes(1);
     expect(scene.children).toHaveLength(0);
+  });
+
+  it("precomputes conservative bounds once and performs zero per-frame vertex bounding scans in update()", () => {
+    const { root, skinnedMesh, drivingClip } = buildSkinnedTPoseDriverFixture();
+    const fit = fitAnimatedKartDriver(root, [drivingClip], { seatedHeightMeters: 0.95 });
+
+    // Precomputed conservative local boundingBox and boundingSphere must already exist.
+    expect(skinnedMesh.boundingBox).not.toBeNull();
+    expect(skinnedMesh.boundingBox!.isEmpty()).toBe(false);
+    expect(skinnedMesh.boundingSphere).not.toBeNull();
+    expect(skinnedMesh.boundingSphere!.radius).toBeGreaterThan(0);
+
+    const computeBoxSpy = vi.spyOn(THREE.SkinnedMesh.prototype, "computeBoundingBox");
+    const computeSphereSpy = vi.spyOn(THREE.SkinnedMesh.prototype, "computeBoundingSphere");
+    const getVertexSpy = vi.spyOn(THREE.SkinnedMesh.prototype, "getVertexPosition");
+
+    const matricesAtStart = skinnedMesh.skeleton.boneMatrices.slice();
+    // Advance 30 frames (0.5s -> peak arm swing) and confirm 0 CPU vertex scans happen inside update().
+    for (let i = 0; i < 30; i++) {
+      fit.update(1 / 60);
+    }
+
+    expect(computeBoxSpy).not.toHaveBeenCalled();
+    expect(computeSphereSpy).not.toHaveBeenCalled();
+    expect(getVertexSpy).not.toHaveBeenCalled();
+    expect(Array.from(skinnedMesh.skeleton.boneMatrices)).not.toEqual(Array.from(matricesAtStart));
+
+    // Verify all deformed vertices at peak swing remain inside the precomputed conservative boundingBox/Sphere.
+    getVertexSpy.mockRestore();
+    const posAttr = skinnedMesh.geometry.getAttribute("position");
+    const v = new THREE.Vector3();
+    for (let i = 0; i < posAttr.count; i++) {
+      skinnedMesh.getVertexPosition(i, v);
+      expect(skinnedMesh.boundingBox!.containsPoint(v)).toBe(true);
+      expect(skinnedMesh.boundingSphere!.containsPoint(v)).toBe(true);
+    }
+
+    fit.dispose();
+  });
+
+  it("disposes standalone cloned skeleton boneTextures on dispose() without touching shared source skeletons", () => {
+    const { root, skeleton: sourceSkeleton, drivingClip } = buildSkinnedTPoseDriverFixture();
+    sourceSkeleton.computeBoneTexture();
+    expect(sourceSkeleton.boneTexture).not.toBeNull();
+    const sourceSkeletonDisposeSpy = vi.spyOn(sourceSkeleton, "dispose");
+    const sourceBoneTextureDisposeSpy = vi.spyOn(sourceSkeleton.boneTexture!, "dispose");
+
+    const clones = Array.from({ length: 4 }, () => cloneAnimatedKartDriver(root));
+    const fits = clones.map((clone) => fitAnimatedKartDriver(clone, [drivingClip], { seatedHeightMeters: 1.0 }));
+    const cloneEntries = clones.map((clone) => {
+      let clonedMesh: THREE.SkinnedMesh | undefined;
+      clone.traverse((obj) => {
+        if ((obj as THREE.SkinnedMesh).isSkinnedMesh) clonedMesh = obj as THREE.SkinnedMesh;
+      });
+      expect(clonedMesh).toBeDefined();
+      const clonedSkeleton = clonedMesh!.skeleton;
+      expect(clonedSkeleton).not.toBe(sourceSkeleton);
+      // Simulate WebGLRenderer allocating each clone's boneTexture.
+      clonedSkeleton.computeBoneTexture();
+      expect(clonedSkeleton.boneTexture).not.toBeNull();
+      return {
+        skeleton: clonedSkeleton,
+        skeletonDisposeSpy: vi.spyOn(clonedSkeleton, "dispose"),
+        boneTextureDisposeSpy: vi.spyOn(clonedSkeleton.boneTexture!, "dispose"),
+      };
+    });
+
+    for (const fit of fits) {
+      fit.dispose();
+      fit.dispose(); // Idempotent
+    }
+
+    for (const entry of cloneEntries) {
+      expect(entry.skeletonDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(entry.boneTextureDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(entry.skeleton.boneTexture).toBeNull();
+    }
+
+    // Shared source skeleton & boneTexture must remain untouched.
+    expect(sourceSkeletonDisposeSpy).not.toHaveBeenCalled();
+    expect(sourceBoneTextureDisposeSpy).not.toHaveBeenCalled();
+    expect(sourceSkeleton.boneTexture).not.toBeNull();
+
+    // Direct non-cloned fitAnimatedKartDriver must NOT dispose caller/loader-owned skeleton either.
+    const directFit = fitAnimatedKartDriver(root, [drivingClip], { seatedHeightMeters: 1.0 });
+    directFit.dispose();
+    expect(sourceSkeletonDisposeSpy).not.toHaveBeenCalled();
+    expect(sourceBoneTextureDisposeSpy).not.toHaveBeenCalled();
+
+    // Clean up source fixture texture at end of test.
+    sourceSkeleton.dispose();
   });
 
   it("rejects animated driver when GLB lacks clips in loadKartFleetRacer", async () => {
