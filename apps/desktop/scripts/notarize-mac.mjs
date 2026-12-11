@@ -2,11 +2,12 @@ import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { verifyMacApp } from "./verify-mac-app.mjs";
 
 function scrubSecrets(text, secrets) {
   let out = String(text ?? "");
   for (const s of secrets) {
-    if (s && s.length >= 4) {
+    if (s) {
       out = out.split(s).join("[REDACTED_SECRET]");
     }
   }
@@ -55,7 +56,7 @@ function runRedactedCommand(command, args, opts = {}) {
         resolve({ stdout: scrubSecrets(stdout, secrets), stderr: scrubSecrets(stderr, secrets) });
         return;
       }
-      const tail = scrubSecrets(`${stderr}\n${stdout}`.trim().slice(-600), secrets);
+      const tail = scrubSecrets(`${stderr}\n${stdout}`, secrets).trim().slice(-600);
       const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
       reject(
         new Error(
@@ -77,6 +78,16 @@ function runRedactedCommand(command, args, opts = {}) {
  */
 export default async function notarizeMacApp(context) {
   if (context.electronPlatformName !== "darwin") return;
+  // electron-builder 26 can call afterSign even when macOS signing was skipped.
+  const isUnsignedSmoke = !context.packager.forceCodeSigning &&
+    process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false" &&
+    !process.env.CSC_LINK && !process.env.CSC_NAME;
+  if (isUnsignedSmoke) return;
+
+  const appName = context.packager.appInfo.productFilename;
+  const appPath = path.join(context.appOutDir, `${appName}.app`);
+  await verifyMacApp(appPath, process.env.PRESSMAKE_MAC_EXPECTED_TEAM);
+  console.log("[macOS signing] Verified Developer ID signature and designated requirement");
 
   const keychainProfile = process.env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim();
   const appleId = process.env.APPLE_ID?.trim();
@@ -90,9 +101,7 @@ export default async function notarizeMacApp(context) {
     return;
   }
 
-  const secrets = [password, appleId].filter(Boolean);
-  const appName = context.packager.appInfo.productFilename;
-  const appPath = path.join(context.appOutDir, `${appName}.app`);
+  const secrets = [password, appleId, teamId, keychainProfile].filter(Boolean);
   const tmpZip = path.join(os.tmpdir(), `${appName}-${Date.now()}.notarize.zip`);
   try {
     console.log(`[notarize] Archiving ${appPath} for Apple notarization...`);
@@ -114,11 +123,7 @@ export default async function notarizeMacApp(context) {
           teamId,
           "--wait",
         ];
-    console.log(
-      keychainProfile
-        ? `[notarize] Submitting to Apple notarytool (keychain-profile=${keychainProfile})...`
-        : `[notarize] Submitting to Apple notarytool (team=${teamId})...`,
-    );
+    console.log("[notarize] Submitting to Apple notarytool...");
     await runRedactedCommand("xcrun", notaryArgs, {
       timeoutMs: 900_000,
       secrets,
