@@ -4,6 +4,8 @@ import {
   ArtRecipeSchema,
   DeclaredParameterSpecSchema,
   LOCAL_PLAYABLE_PILOTS,
+  resolvePromptStart,
+  routePromptToArchetype,
 } from "@pressmake/protocol";
 import {
   CAPABILITY_PACK_CATALOG,
@@ -577,5 +579,64 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
         artDirectionHint: "rainy twilight neon noir",
       }).localPlayable,
     ).toBeUndefined();
+  });
+
+  it("maintains 100% 2D/3D engine routing parity with protocol catalog across bilingual natural-3D and classic-2D prompts", () => {
+    const parityCases: ReadonlyArray<readonly [prompt: string, expectedEngineId: "three-3d" | "phaser-2d" | "godot-4", expectedDimension: "2d" | "3d"]> = [
+      // Core natural 3D & Rocket League regression cases
+      ["帮我做一个类似《火箭联盟》的游戏。", "three-3d", "3d"],
+      ["Make a Rocket League car soccer arena game", "three-3d", "3d"],
+      ["做一个汽车足球游戏", "three-3d", "3d"],
+      ["做一个赛车足球游戏", "three-3d", "3d"],
+      ["做一个碰碰车竞技场", "three-3d", "3d"],
+      ["做一个载具对战游戏", "three-3d", "3d"],
+      ["做一个地铁跑酷", "three-3d", "3d"],
+      ["做一个神庙逃亡", "three-3d", "3d"],
+      ["做一个空战飞行游戏", "three-3d", "3d"],
+      ["做一个太空战机游戏", "three-3d", "3d"],
+      ["做一个3D MOBA", "three-3d", "3d"],
+      ["做一个王者荣耀", "three-3d", "3d"],
+      ["做一个吃鸡大逃杀", "three-3d", "3d"],
+      ["做一个机甲对战游戏", "three-3d", "3d"],
+      ["做一个篮球投篮游戏", "three-3d", "3d"],
+      ["做一个台球游戏", "three-3d", "3d"],
+      ["做一个我的世界", "three-3d", "3d"],
+      ["Make a Minecraft voxel sandbox builder", "three-3d", "3d"],
+      ["做一个摩托车越野竞速", "three-3d", "3d"],
+      ["做一个 3D 像素沙盒", "three-3d", "3d"],
+      // Explicit 2D / style overrides & classic 2D protection
+      ["帮我做一个2D像素火箭联盟", "phaser-2d", "2d"],
+      ["做一个2D俯视汽车足球", "phaser-2d", "2d"],
+      ["做一个像素横版平台跳跃", "phaser-2d", "2d"],
+      ["做一个肉鸽卡牌地牢", "phaser-2d", "2d"],
+      ["做一个消消乐", "phaser-2d", "2d"],
+      ["做一个俄罗斯方块", "phaser-2d", "2d"],
+      ["做一个贪吃蛇", "phaser-2d", "2d"],
+      ["做一个推箱子", "phaser-2d", "2d"],
+      ["做一个扫雷", "phaser-2d", "2d"],
+      ["做一个弹幕射击像素游戏", "phaser-2d", "2d"],
+      ["做一个吸血鬼幸存者", "phaser-2d", "2d"],
+      ["做一个塔防2D", "phaser-2d", "2d"],
+      ["做一个文字冒险", "phaser-2d", "2d"],
+      ["做一个拼图", "phaser-2d", "2d"],
+      ["做一个飞行棋", "phaser-2d", "2d"],
+      ["不要 3D，做一个火箭联盟游戏", "phaser-2d", "2d"],
+      ["用 Phaser 做一个汽车足球游戏", "phaser-2d", "2d"],
+      ["A card game with three lanes", "phaser-2d", "2d"],
+      // Explicit Godot 4 override
+      ["用 Godot 4 做一个火箭联盟车球游戏", "godot-4", "3d"],
+    ];
+
+    for (const [prompt, expectedEngineId, expectedDimension] of parityCases) {
+      const directorPlan = planFastFirstPlayable({ prompt });
+      const catalogRoute = routePromptToArchetype(prompt);
+      const promptStart = resolvePromptStart(prompt);
+
+      expect(directorPlan.engineId, `director engineId for: ${prompt}`).toBe(expectedEngineId);
+      expect(directorPlan.dimension, `director dimension for: ${prompt}`).toBe(expectedDimension);
+      expect(catalogRoute.engineId, `catalog engineId for: ${prompt}`).toBe(expectedEngineId);
+      expect(promptStart.engineId, `promptStart engineId for: ${prompt}`).toBe(expectedEngineId);
+      expect(directorPlan.engineId, `parity director vs catalog for: ${prompt}`).toBe(catalogRoute.engineId);
+    }
   });
 });

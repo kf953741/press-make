@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { CANONICAL_TEMPLATE_CATALOG, STUDIO_ENGINE_CATALOG, findStudioTemplate, resolveArchetypeSkills, resolvePromptStart, routePromptToArchetype } from "./catalog.js";
+import {
+  CANONICAL_TEMPLATE_CATALOG,
+  STUDIO_ENGINE_CATALOG,
+  classifyPromptEngineAndDimension,
+  findStudioTemplate,
+  resolveArchetypeSkills,
+  resolvePromptStart,
+  routePromptToArchetype,
+} from "./catalog.js";
 
 describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", () => {
   it("exposes unique skeletons with complete runtime, skill, and English subtitle metadata", () => {
@@ -187,4 +195,118 @@ it("routes both Chinese and English KartRider / kart racing prompts to three-3d 
     expect(routed.archetypeId, prompt).toBe("street-racer-3d");
     expect(routed.lookPreset, prompt).toBe("stylized-cel");
   }
+});
+
+describe("Unified 2D/3D engine routing — natural 3D genres/IPs vs explicit & classic 2D protection", () => {
+  it.each([
+    "帮我做一个类似《火箭联盟》的游戏。",
+    "Make a Rocket League car soccer arena game",
+    "做一个车球竞技场游戏",
+    "做一个汽车足球游戏",
+    "做一个赛车足球游戏",
+    "做一个撞车大赛",
+    "做一个载具对战游戏",
+    "做一个坦克大战3D",
+    "做一个碰碰车竞技场",
+    "做一个足球射门游戏",
+    "做一个篮球投篮游戏",
+    "做一个网球比赛",
+    "做一个高尔夫球场游戏",
+    "做一个保龄球游戏",
+    "做一个台球游戏",
+    "做一个体育场竞技游戏",
+    "做一个吃鸡大逃杀",
+    "做一个第一人称射击游戏",
+    "做一个第三人称射击游戏",
+    "Make an FPS tactical shooter",
+    "Make a TPS hero shooter",
+    "做一个机甲对战游戏",
+    "做一个空战飞行游戏",
+    "做一个飞行模拟游戏",
+    "做一个太空战机游戏",
+    "做一个无人机竞速游戏",
+    "做一个跑酷3D",
+    "做一个神庙逃亡",
+    "做一个地铁跑酷",
+    "Make a Subway Surfers endless runner",
+    "做一个王者荣耀",
+    "做一个3D MOBA",
+    "Make a MOBA battle arena",
+    "做一个原神风格开放世界",
+    "做一个魂类动作游戏",
+    "做一个沙盒建造游戏",
+    "做一个我的世界",
+    "Make a Minecraft voxel sandbox builder",
+    "做一个摩托车越野竞速",
+    "做一个快艇漂移竞速",
+    "做一个 3D 像素沙盒",
+    "做一个 Three.js 棋盘游戏",
+  ])("routes natural 3D / explicit 3D prompt to three-3d: %s", (prompt) => {
+    const intent = classifyPromptEngineAndDimension(prompt);
+    expect(intent.engineId, prompt).toBe("three-3d");
+    expect(intent.dimension, prompt).toBe("3d");
+
+    const routed = routePromptToArchetype(prompt);
+    expect(routed.engineId, prompt).toBe("three-3d");
+
+    const started = resolvePromptStart(prompt);
+    expect(started.engineId, prompt).toBe("three-3d");
+    expect(started.skeletonId, prompt).toBe("blank");
+  });
+
+  it("routes car-soccer arena prompts to custom-3d-runtime instead of closed-circuit street-racer-3d", () => {
+    for (const prompt of [
+      "帮我做一个类似《火箭联盟》的游戏。",
+      "Make a Rocket League car soccer arena game",
+      "做一个赛车足球游戏",
+      "做一个汽车足球游戏",
+    ]) {
+      const routed = routePromptToArchetype(prompt);
+      expect(routed.engineId, prompt).toBe("three-3d");
+      expect(routed.skeletonId, prompt).toBe("blank");
+      expect(routed.archetypeId, prompt).toBe("custom-3d-runtime");
+    }
+  });
+
+  it.each([
+    "帮我做一个2D像素火箭联盟",
+    "做一个2D俯视汽车足球",
+    "做一个像素版火箭联盟",
+    "做一个俯视视角的汽车足球",
+    "A 2D top-down Rocket League soccer game",
+    "做一个像素横版平台跳跃",
+    "做一个肉鸽卡牌地牢",
+    "做一个消消乐",
+    "做一个俄罗斯方块",
+    "做一个贪吃蛇",
+    "做一个推箱子",
+    "做一个扫雷",
+    "做一个弹幕射击像素游戏",
+    "做一个横版跳跃",
+    "做一个吸血鬼幸存者",
+    "做一个塔防2D",
+    "做一个文字冒险",
+    "做一个拼图",
+    "做一个飞行棋",
+    "用 Phaser 做一个汽车足球游戏",
+    "不要 3D，做一个火箭联盟游戏",
+    "A card game with three lanes",
+  ])("keeps explicit 2D / implicit 2D / classic 2D prompt on phaser-2d: %s", (prompt) => {
+    const intent = classifyPromptEngineAndDimension(prompt);
+    expect(intent.engineId, prompt).toBe("phaser-2d");
+    expect(intent.dimension, prompt).toBe("2d");
+
+    const routed = routePromptToArchetype(prompt);
+    expect(routed.engineId, prompt).toBe("phaser-2d");
+
+    const started = resolvePromptStart(prompt);
+    expect(started.engineId, prompt).toBe("phaser-2d");
+    expect(started.skeletonId, prompt).toBe("blank");
+  });
+
+  it("honors explicit Godot 4 engine intent even on natural 3D IPs", () => {
+    const routed = routePromptToArchetype("用 Godot 4 做一个火箭联盟车球游戏");
+    expect(routed.engineId).toBe("godot-4");
+    expect(resolvePromptStart("用 Godot 4 做一个火箭联盟车球游戏").engineId).toBe("godot-4");
+  });
 });

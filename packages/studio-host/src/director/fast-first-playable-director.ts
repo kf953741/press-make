@@ -9,6 +9,8 @@ import {
   DirectorSpecSchema,
   LOCAL_HARBOR_POST_SKELETON_ID,
   LOCAL_PLAYABLE_PILOTS,
+  classifyPromptEngineAndDimension,
+  detectPromptExplicitEngine,
   getArtRecipePreset,
   projectArtRecipeToLookSpec,
   projectArtRecipeToRuntimeBinding,
@@ -361,15 +363,8 @@ const NEGATION_RE =
 const BACKGROUND_REFERENCE_RE =
   /(?:墙上|海报|挂画|贴着|背景里|类似.*但不是|只是比喻|\b(?:poster|wallpaper|on the wall|metaphor)\b)/iu;
 
-const EXPLICIT_ENGINE_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readonly engineId: FastDirectorEngineId }> = [
-  { pattern: /(?:使用|用|选用|基于|引擎\s*[:：]|use\b|build\s+(?:it\s+)?(?:with|in)\b)\s*godot\b/iu, engineId: "godot-4" },
-  { pattern: /\bgodot\s*4(?:\.\d+)?\b/iu, engineId: "godot-4" },
-  { pattern: /(?:使用|用|选用|基于|引擎\s*[:：]|use\b|build\s+(?:it\s+)?(?:with|in)\b)\s*phaser\b/iu, engineId: "phaser-2d" },
-  { pattern: /(?:使用|用|选用|基于|引擎\s*[:：]|use\b|build\s+(?:it\s+)?(?:with|in)\b)\s*three(?:\.js)?\b/iu, engineId: "three-3d" },
-];
-
-const THREE_D_CUE = /(?:\b3d\b|三维|第一人称|第三人称|座钟|陶轮|陶艺|黏土|粘土|金缮|高架|屋顶|月面|星轨|卡丁车|折纸.*小岛|机关盒)/iu;
-const TWO_D_EXPLICIT_CUE = /(?:\b2d\b|二维|横版|竖屏|俯视|侧视|像素|版画|水墨|剪纸|图像小说|棋盘|书信)/iu;
+// Engine & 2D/3D dimension classification is shared with `@pressmake/protocol`
+// via `detectPromptExplicitEngine` and `classifyPromptEngineAndDimension`.
 
 // Pure capability pack cues
 const DRIVING_CORE_CUE =
@@ -422,7 +417,6 @@ const QUOTED_ZH_TITLE_RE = /《([^》]{1,40})》/u;
 const QUOTED_EN_TITLE_RE = /"([^"]{2,40})"/u;
 const TITLE_STRIP_ZH_RE = /^(?:请|帮我)?(?:做|制作|开发|创建|我想要)(?:一款|一个|个)?(?:真正可玩(?:的)?|原创(?:的)?)?/u;
 const TITLE_STRIP_EN_RE = /^(?:make|build|create)\s+(?:a|an)\s+/iu;
-const THREE_D_EXPLICIT_RE = /\b3d\b|三维/iu;
 const COMPOSITION_VOCABULARY_RE =
   /(?:3d|2d|q版|一键|一个|一款|小游戏|游戏|做|制作|原创|卡通|微缩|黄铜|海滨|海边|海岸|海岛|雨夜|雨后|暮光|高架|公路|赛璐璐|画风|阳光|工作室|手作|青瓷|茶杯|陶轮|陶艺|黏土|粘土|陶器|瓷器|转盘|展示台|工作台|固定|前|拖动|拖拽|坯体|改变|花瓶|轮廓|选择|釉色|入窑|烧制|观察|出窑|成品|再做|下一件|旋转|上釉|塑形|上|推塑|杯壁|弧度|切换|哑光|釉面|质感|细看|卡丁车|竞速|赛车|漂移|积攒|攒|氮气|松漂|后|触发|小喷|加速|键盘|和|手机|触屏|都能|跑完|完成|一圈|立即|重开|重来|赛道|计时赛|计时|单圈|支持|湿滑|反光|路面|与|琥珀|路灯|引导|弯道|冲过|终点|座钟|机关盒|修复|修钟|第一人称|点击|耦合|齿轮|棘轮|杠杆|限定|步数|内|对齐|所有|齿位|解锁|钟声|啮合|检验|连动|撤销|恢复|上釉|拉坯|在|并|的|有|用|为|能|让|把|从|到|将|三维|3|d|a|make|game|kart|racing|pottery|ceramic|clay|clockwork|drift|and|with|the|one|lap|restart)/giu;
 const STRIP_PUNCT_NUM_RE = /[\s\p{P}\p{N}]/gu;
@@ -497,10 +491,9 @@ function positiveGameplayText(prompt: string): string {
 
 function detectExplicitEngine(prompt: string): FastDirectorEngineId | undefined {
   for (const clause of splitClauses(prompt)) {
-    if (NEGATION_RE.test(clause)) continue;
-    for (const { pattern, engineId } of EXPLICIT_ENGINE_PATTERNS) {
-      if (pattern.test(clause)) return engineId;
-    }
+    if (NEGATION_RE.test(clause) || BACKGROUND_REFERENCE_RE.test(clause)) continue;
+    const detected = detectPromptExplicitEngine(clause);
+    if (detected) return detected;
   }
   return undefined;
 }
@@ -931,15 +924,13 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   const classificationBrief = localClockworkMatch?.preset.canonicalPlanningBrief ?? gameplayBrief;
   const positiveText = positiveGameplayText(classificationBrief);
   const explicitEngine = input.engineId ?? detectExplicitEngine(rawPrompt);
-  const inferredDimension: "2d" | "3d" = (() => {
-    if (explicitEngine === "phaser-2d") return "2d";
-    if (explicitEngine === "three-3d") return "3d";
-    if (localPilotMatch) return "3d";
-    if (TWO_D_EXPLICIT_CUE.test(positiveText) && !THREE_D_EXPLICIT_RE.test(positiveText)) return "2d";
-    if (THREE_D_CUE.test(positiveText)) return "3d";
-    return "2d";
-  })();
-  const engineId: FastDirectorEngineId = explicitEngine ?? (inferredDimension === "3d" ? "three-3d" : "phaser-2d");
+  const engineIntent = classifyPromptEngineAndDimension(positiveText, {
+    rawPrompt: classificationBrief,
+    ...(explicitEngine ? { explicitEngine } : {}),
+    ...(localPilotMatch ? { force3D: true } : {}),
+  });
+  const inferredDimension: "2d" | "3d" = engineIntent.dimension;
+  const engineId: FastDirectorEngineId = engineIntent.engineId;
 
   const normalizedTitle = localPilotMatch && !input.projectName?.trim()
     ? (localPilotMatch.language === "en"
