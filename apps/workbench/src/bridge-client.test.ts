@@ -70,7 +70,7 @@ describe("Preview bridge object identity and layers", () => {
     }
   });
 
-  it("blocks the real SDK's ID-based setter when an exact frame reveals an indistinguishable second layer", async () => {
+  it.each([false, true])("blocks ambiguous edits and verifies the real SDK's runtime values (inline projection: %s)", async (patchProjection) => {
     const background = { ...actor, zIndex: 0 };
     let objects = [actor];
     const onLiveObjectPatch = vi.fn<NonNullable<StageDirectEditBridgeOptions["onLiveObjectPatch"]>>((id, patch, { object }) => {
@@ -86,7 +86,7 @@ describe("Preview bridge object identity and layers", () => {
       postMessage({ nonce }: { nonce: string }, _origin: string, [port]: [MessagePort]) {
         stagePort = port;
         runtime.attachPort(port);
-        port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, nonce, pointEditFrame: true });
+        port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, nonce, pointEditFrame: true, patchProjection });
         port.postMessage(runtime.buildProjection());
       },
     } as unknown as Window;
@@ -95,12 +95,30 @@ describe("Preview bridge object identity and layers", () => {
       expect(await bridge.connect({ targetWindow, targetOrigin: "http://127.0.0.1", nonce: "review-proof" }))
         .toMatchObject({ mode: "connected" });
       await vi.waitFor(() => expect(bridge.getLastProjection()?.objects[0]?.zIndex).toBe(10));
+      const sameFrameHit = await bridge.readPointEditFrameWithHit({ normX: 0.5, normY: 0.5 });
+      expect(sameFrameHit?.hit).toEqual(sameFrameHit?.frame.objects[0]);
+      expect(sameFrameHit?.hit).toMatchObject({ objectId: "hero", zIndex: 10 });
+
+      const receive = stagePort!.onmessage!;
+      const dropPointReads = (event: MessageEvent) => {
+        if (event.data?.type !== "pm:bridge:point_edit_frame") receive.call(stagePort!, event);
+      };
+      stagePort!.onmessage = dropPointReads;
+      await expect(bridge.readPointEditFrame()).resolves.toBeNull();
+      expect(bridge.hasIncompleteObjectList()).toBe(false);
+      stagePort!.onmessage = receive;
 
       objects = [background, actor];
       expect(runtime.pickAt(0.5, 0.5)?.zIndex).toBe(10);
       const frame = await bridge.readPointEditFrame();
       expect(frame?.objects[0]?.zIndex).toBe(0);
       expect(frame?.objectListIncomplete).toBe(true);
+      stagePort!.onmessage = dropPointReads;
+      await expect(bridge.readPointEditFrame()).resolves.toBeNull();
+      expect(bridge.hasIncompleteObjectList()).toBe(true);
+      stagePort!.onmessage = receive;
+      await expect(bridge.readPointEditFrameWithHit({ normX: 0.5, normY: 0.5 }))
+        .resolves.toMatchObject({ frame: { objectListIncomplete: true }, hit: null });
       // The last broadcast still describes the earlier, unambiguous frame.
       expect(bridge.getLastProjection()?.objectListIncomplete).toBeUndefined();
       const patch = { color: "#ef4444" };
@@ -119,7 +137,13 @@ describe("Preview bridge object identity and layers", () => {
       const recoveredFrame = await bridge.readPointEditFrame();
       expect(recoveredFrame?.objectListIncomplete).toBeUndefined();
       await expect(bridge.pick(0.5, 0.5, recoveredFrame!)).resolves.toMatchObject({ zIndex: 10, depth: 2.5 });
-      await expect(bridge.patchObject("hero", patch, meta)).resolves.toMatchObject({ ok: true, ack: { ok: true } });
+      const readFrame = vi.spyOn(bridge, "readPointEditFrame");
+      await expect(bridge.patchObject("hero", patch, { ...meta, verifyProjection: true })).resolves.toMatchObject({
+        ok: true,
+        ack: { ok: true },
+        projection: { appliedRevision: 1, objects: [{ objectId: "hero", props: patch }] },
+      });
+      expect(readFrame).toHaveBeenCalledTimes(patchProjection ? 0 : 1);
       expect(onLiveObjectPatch).toHaveBeenCalledOnce();
       expect(objects[0]?.props?.color).toBe("#ef4444");
 

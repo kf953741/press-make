@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +31,53 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
 
   const cliBin = fileURLToPath(new URL("../dist/index.js", import.meta.url));
   const runCli = (args: string[]) => spawnSync(process.execPath, [cliBin, ...args], { encoding: "utf8", timeout: 45_000 });
+  const runPlaytestCli = (args: string[]) => new Promise<{
+    status: number | null; stdout: string; stderr: string; childError: string | undefined;
+  }>((resolve) => {
+    const startedAt = performance.now();
+    const watchBrowserProgress = process.platform === "darwin" && process.env.CI === "true";
+    let stalled = false;
+    const child = execFile(process.execPath, [cliBin, "playtest", ...args], {
+      encoding: "utf8", maxBuffer: 1024 * 1024,
+      ...(watchBrowserProgress
+        ? { env: { ...process.env, DEBUG: "pw:api" } }
+        : { timeout: 45_000 }),
+    }, (error, stdout, stderr) => {
+      clearTimeout(watchdog);
+      resolve({
+        status: !error ? 0 : typeof error.code === "number" ? error.code : null,
+        stdout,
+        stderr,
+        childError: error
+          ? `${error.message} (elapsed=${Math.round(performance.now() - startedAt)}ms, killed=${error.killed}, signal=${error.signal ?? "none"}, stalled=${stalled})`
+          : undefined,
+      });
+    });
+    // Each viewport has its own bounded operations. On the Mac CI renderer a
+    // completed desktop session plus mobile screenshots can take over 45s.
+    // Preserve a 45s watchdog for loss of progress and the enclosing test limit.
+    const watchdog = watchBrowserProgress && child.stderr
+      ? setTimeout(() => { stalled = true; child.kill(); }, 45_000)
+      : undefined;
+    if (watchdog && child.stderr) {
+      const lines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      lines.on("line", line => {
+        if (!stalled && /pw:api <= (?:browserType\.launch|browser\.newContext|browserContext\.close|page\.goto|page\.screenshot|page\.waitForFunction) succeeded$/.test(line)) {
+          watchdog.refresh();
+        }
+      });
+    }
+  });
+
+  async function prepareEditedCove(projDir: string) {
+    const init = await runCliCommand(["init", projDir, "--name", "My Sunlit Cove"]);
+    expect(init.exitCode).toBe(0);
+    expect(init.stdout).toContain("My Sunlit Cove");
+    const htmlPath = path.join(projDir, "index.html");
+    const editedHtml = (await readFile(htmlPath, "utf8")).replace("日落海湾", "用户自定义日落海湾");
+    await writeFile(htmlPath, editedHtml, "utf8");
+    return { htmlPath, editedHtml };
+  }
 
   it("rejects malformed prompt, quality, and JSON options before accessing a workspace", async () => {
     const absent = path.join(tmpDir, "absent");
@@ -104,18 +152,36 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     await expect(openLocalProject(workspace)).rejects.toThrow(/symlink\/junction/i);
   });
 
-  it("runs init, repeat-init rejection, build, standalone playtest, commit, tune, rollback, safe publish, and symlink bin", async () => {
+  it.each([
+    { label: "verifies JSON playtest evidence", requireDeliverable: false, muted: false },
+    { label: "accepts the deliverable quality floor", requireDeliverable: true, muted: false },
+    { label: "rejects muted audio at the deliverable quality floor", requireDeliverable: true, muted: true },
+  ])("standalone CLI $label with native Chromium", async ({ requireDeliverable, muted }) => {
     const projDir = path.join(tmpDir, "my-cove");
+    await prepareEditedCove(projDir);
+    const build = await runCliCommand(["build", projDir]);
+    expect(build.exitCode).toBe(0);
 
-    const initRes = await runCliCommand(["init", projDir, "--name", "My Sunlit Cove"]);
-    expect(initRes.exitCode).toBe(0);
-    expect(initRes.stdout).toContain("My Sunlit Cove");
+    if (muted) {
+      const audioPath = path.join(projDir, "src/game/audio.ts");
+      const audio = await readFile(audioPath, "utf8");
+      await writeFile(audioPath, audio.replace("private muted = false;", "private muted = true;"), "utf8");
+    }
+    const args = [projDir, "--seed", "0", "--json", ...(requireDeliverable ? ["--require-quality=deliverable"] : [])];
+    const json = await runPlaytestCli(args);
+    expect(json.status, `playtest failed: ${json.childError ?? ""}\nSTDOUT:\n${json.stdout}\nSTDERR:\n${json.stderr}`).toBe(muted ? 1 : 0);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      ok: !muted,
+      promotable: true,
+      verificationLevel: "gameplay_verified",
+      ...(!muted ? { qualityAssessment: { tier: "deliverable" } } : {}),
+    });
+  }, 300_000);
 
+  it("runs init, repeat-init rejection, build, playtest, commit, tune, rollback, safe publish, and symlink bin", async () => {
+    const projDir = path.join(tmpDir, "my-cove");
+    const { htmlPath, editedHtml } = await prepareEditedCove(projDir);
     const projectJsonBefore = await readFile(path.join(projDir, ".pressmake/project.json"), "utf8");
-    const htmlPath = path.join(projDir, "index.html");
-    const origHtml = await readFile(htmlPath, "utf8");
-    const editedHtml = origHtml.replace("日落海湾", "用户自定义日落海湾");
-    await writeFile(htmlPath, editedHtml, "utf8");
 
     // P0-7: Repeated `init` MUST fail WITHOUT overwriting index.html or changing projectId!
     const repeatInit = await runCliCommand(["init", projDir, "--name", "Hijack"]);
@@ -134,35 +200,9 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     expect(statusRes.exitCode).toBe(0);
     expect(statusRes.stdout).toContain("My Sunlit Cove");
 
-    // P1-4: Standalone `pressmake playtest` command with seed=0!
     const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
     expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
-    for (const extra of [[], ["--require-quality=deliverable"]] as const) {
-      const json = runCli(["playtest", projDir, "--seed", "0", "--json", ...extra]);
-      expect(json.status, json.stderr).toBe(0);
-      expect(JSON.parse(json.stdout)).toMatchObject({
-        ok: true,
-        promotable: true,
-        verificationLevel: "gameplay_verified",
-        qualityAssessment: { tier: "deliverable" },
-      });
-    }
-    // Verify --require-quality=deliverable still exits 1 when a playable build lacks deliverable quality (e.g., muted audio -> unverified)
-    const audioPath = path.join(projDir, "src/game/audio.ts");
-    const origAudio = await readFile(audioPath, "utf8");
-    try {
-      await writeFile(audioPath, origAudio.replace("private muted = false;", "private muted = true;"), "utf8");
-      const unverifiedJson = runCli(["playtest", projDir, "--seed", "0", "--json", "--require-quality=deliverable"]);
-      expect(unverifiedJson.status, unverifiedJson.stderr).toBe(1);
-      expect(JSON.parse(unverifiedJson.stdout)).toMatchObject({
-        ok: false,
-        promotable: true,
-        verificationLevel: "gameplay_verified",
-      });
-    } finally {
-      await writeFile(audioPath, origAudio, "utf8");
-    }
 
     // Commit verified v1 (picks up user's edited index.html!)
     const commitRes = await runCliCommand(["commit", projDir, "--message", "Initial Sunlit Cove"]);

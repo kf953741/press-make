@@ -529,7 +529,7 @@ export class LocalLedger {
   }
 
   private migrate(): void {
-    this.db.exec(`
+    const schema = `
       CREATE TABLE IF NOT EXISTS projects (
         project_id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -724,18 +724,19 @@ export class LocalLedger {
       CREATE INDEX IF NOT EXISTS idx_attempts_project ON attempts(project_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_attempts_committed_command ON attempts(project_id, command_id)
         WHERE status = 'committed' AND committed_revision IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_proj_attempt ON attempts(project_id, attempt_id);
       CREATE INDEX IF NOT EXISTS idx_revisions_project ON revisions(project_id, revision DESC);
       CREATE INDEX IF NOT EXISTS idx_cost_project ON cost_ledger(project_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_prepare_telemetry_project ON prepare_original_telemetry(project_id, linked_at_utc DESC);
-    `);
+    `;
 
-    const cols = this.db
-      .prepare(`PRAGMA table_info(asset_candidates)`)
-      .all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === "fetch_owner_pid")) {
-      this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
-    }
     this.runTransaction(() => {
+      // Batch durable schema writes instead of syncing the WAL for every table and index.
+      this.db.exec(schema);
+      const assetCols = this.db.prepare(`PRAGMA table_info(asset_candidates)`).all();
+      if (!assetCols.some((column) => column.name === "fetch_owner_pid")) {
+        this.db.exec(`ALTER TABLE asset_candidates ADD COLUMN fetch_owner_pid INTEGER`);
+      }
       const projectCols = this.db.prepare(`PRAGMA table_info(projects)`).all();
       if (!projectCols.some((column) => column.name === "archetype_id")) {
         this.db.exec(`ALTER TABLE projects ADD COLUMN archetype_id TEXT`);
@@ -776,9 +777,6 @@ export class LocalLedger {
     });
 
     // Upgrade pre-M2 databases so `cost_ledger` also enforces composite FK `(project_id, attempt_id)`!
-    this.db.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_proj_attempt ON attempts(project_id, attempt_id)`,
-    );
     const fkRows = this.db
       .prepare(`PRAGMA foreign_key_list(cost_ledger)`)
       .all() as Array<{ table: string; from: string; to: string }>;
@@ -921,7 +919,11 @@ export class LocalLedger {
     }
   }
 
-  createProject(meta: ProjectMeta, initialPolicy?: ProjectPlaytestPolicy): ProjectPointers {
+  createProject(
+    meta: ProjectMeta,
+    initialPolicy?: ProjectPlaytestPolicy,
+    initializationLeaseId?: string,
+  ): ProjectPointers {
     const now = meta.createdAt;
     this.db
       .prepare(
@@ -931,7 +933,7 @@ export class LocalLedger {
           active_attempt_id, active_owner_pid, baseline_source_rev, baseline_session_json,
           playtest_profile_json, expected_suite_version,
           published_rev, published_digest_label, worker_epoch, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, ?, ?, NULL, NULL, ?, ?, NULL, NULL, 1, ?, ?)`,
       )
       .run(
         meta.projectId,
@@ -943,6 +945,8 @@ export class LocalLedger {
         meta.worldTheme ?? null,
         meta.sceneAuditPolicy ? JSON.stringify(SceneAuditPolicySchema.parse(meta.sceneAuditPolicy)) : null,
         meta.servingProfile,
+        initializationLeaseId ?? null,
+        initializationLeaseId === undefined ? null : process.pid,
         initialPolicy ? JSON.stringify(withExplicitGameplayMode(initialPolicy.profile)) : null,
         initialPolicy ? initialPolicy.expectedSuiteVersion : null,
         now,
@@ -1646,6 +1650,26 @@ export class LocalLedger {
         )
         .run(sourceRev, JSON.stringify(parsedSnap), now, projectId);
     });
+  }
+
+  /** Saves the durable source baseline and releases the unpublished project's initialization lease atomically. */
+  completeProjectInitialization(
+    projectId: string,
+    leaseId: string,
+    sourceRev: string,
+    sessionSnapshot: SessionSnapshot,
+  ): void {
+    const snapshot = sanitizeSessionSnapshotVisibleText(SessionSnapshotSchema.parse(sessionSnapshot), "storage");
+    const updated = this.db.prepare(`
+      UPDATE projects
+      SET baseline_source_rev = ?, baseline_session_json = ?, active_attempt_id = NULL,
+          active_owner_pid = NULL, updated_at = ?
+      WHERE project_id = ? AND active_attempt_id = ? AND active_owner_pid = ? AND cas_version = 0
+        AND preview_rev IS NULL AND baseline_source_rev IS NULL AND baseline_session_json IS NULL
+    `).run(sourceRev, JSON.stringify(snapshot), new Date().toISOString(), projectId, leaseId, process.pid);
+    if (updated.changes !== 1) {
+      throw new LedgerConflictError(`Project "${projectId}" lost its initialization lease before saving the baseline`);
+    }
   }
 
   /** Advances an uninitialized project's source baseline under a maintenance lease. */

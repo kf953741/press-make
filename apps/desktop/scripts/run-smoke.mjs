@@ -6,6 +6,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { createInterface } from "node:readline";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
@@ -224,6 +225,40 @@ function spawnElectronProcess({ command, spawnArgs, env, stepTimeoutMs, captureR
       });
     });
   });
+}
+
+async function runIsolatedItem95({ command, spawnArgs, env, tempRoot }) {
+  const root = path.join(tempRoot, "item95-e2e");
+  const userData = path.join(root, "userData");
+  const projects = path.join(root, "projects");
+  await Promise.all([mkdir(userData, { recursive: true }), mkdir(projects, { recursive: true })]);
+
+  const runPhase = async (phase, expectPath) => {
+    const reportPath = path.join(root, `${phase}-report.json`);
+    console.log(`Starting standalone Item 95 smoke process (${phase})`);
+    const { exitCode } = await spawnElectronProcess({
+      command,
+      spawnArgs,
+      stepTimeoutMs: 60_000,
+      env: {
+        ...env,
+        PRESSMAKE_SMOKE_ITEM95_PHASE: phase,
+        PRESSMAKE_USER_DATA_DIR: userData,
+        PRESSMAKE_MANAGED_PROJECTS_ROOT: projects,
+        PRESSMAKE_SMOKE_OUT: reportPath,
+        ...(expectPath ? { PRESSMAKE_SMOKE_ITEM95_EXPECT: expectPath } : {}),
+      },
+    });
+    const report = JSON.parse(await readFile(reportPath, "utf8"));
+    if (exitCode !== 0 || report.ok !== true) {
+      throw new Error(`Item 95 ${phase} failed (exit=${exitCode}): ${report.error ?? "unknown"}`);
+    }
+    return reportPath;
+  };
+
+  const phase1 = await runPhase("phase1");
+  await runPhase("phase2", phase1);
+  return root;
 }
 
 async function runNoviceJourneySuite() {
@@ -721,27 +756,52 @@ if (isNoviceJourney) {
     };
     delete env.ELECTRON_RUN_AS_NODE;
 
+    // macOS packaged smoke runs several real dual-viewport workloads in sequence.
+    // Bound time without a completed check, independently of the CI job's total deadline.
+    const watchCheckProgress = process.platform === "darwin" && mode === "packaged" && !isGpuProbe;
     console.log(`Running Press Make Desktop smoke (${mode}${isGpuProbe ? "/gpu-probe" : ""}${forceCanvas2d ? "/canvas2d" : ""}): ${command}`);
+    // Start each cold/reopen phase with no other Electron GPU process alive.
+    if ((process.platform === "darwin" || process.platform === "win32") && !isGpuProbe) {
+      env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR = await runIsolatedItem95({ command, spawnArgs, env, tempRoot });
+    }
     const child = spawn(command, spawnArgs, {
       cwd: desktopDir,
       env,
-      stdio: "inherit",
+      stdio: watchCheckProgress ? ["inherit", "pipe", "inherit"] : "inherit",
     });
 
     const exitCode = await new Promise((resolve, reject) => {
+      const completedChecks = new Set();
+      let lastCompletedCheck;
       const timer = setTimeout(() => {
         try {
           child.kill();
         } catch {
           // ignore
         }
-        reject(new Error(`Desktop smoke verification timed out after ${timeoutMs / 1000}s`));
+        child.stdout?.destroy();
+        const reason = watchCheckProgress
+          ? `made no check progress for ${timeoutMs / 1000}s (last completed: ${lastCompletedCheck ?? "none"})`
+          : `timed out after ${timeoutMs / 1000}s`;
+        reject(new Error(`Desktop smoke verification ${reason}`));
       }, timeoutMs);
+      if (child.stdout) {
+        const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+        lines.on("line", (line) => {
+          console.log(line);
+          const checkName = /^\[smoke \+\d+ms\] PASS (\w+):/.exec(line)?.[1];
+          if (checkName && !completedChecks.has(checkName)) {
+            completedChecks.add(checkName);
+            lastCompletedCheck = checkName;
+            timer.refresh();
+          }
+        });
+      }
       child.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
-      child.once("exit", (code) => {
+      child.once("close", (code) => {
         clearTimeout(timer);
         resolve(code ?? 1);
       });

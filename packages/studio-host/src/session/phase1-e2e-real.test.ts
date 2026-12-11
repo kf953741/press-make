@@ -1655,7 +1655,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
 
     const measureCanvasPixels = async (
       pngDataUrl: string,
-      region: { x: number; y: number; w: number; h: number },
+      region: { x: number; y: number; w: number; h: number; ring?: { x: number; y: number; inner: number; outer: number } },
     ): Promise<{ r: number; g: number; b: number; nonBgCount: number; totalCount: number }> => {
       return page.evaluate(
         ({ dataUrl, rect }) =>
@@ -1677,8 +1677,16 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
               let gSum = 0;
               let bSum = 0;
               let nonBgCount = 0;
-              const totalCount = sw * sh;
+              let totalCount = 0;
               for (let i = 0; i < data.length; i += 4) {
+                if (rect.ring) {
+                  const pixel = i / 4;
+                  const dx = ((sx + pixel % sw + 0.5) * 960) / canvas.width - rect.ring.x;
+                  const dy = ((sy + Math.floor(pixel / sw) + 0.5) * 540) / canvas.height - rect.ring.y;
+                  const distanceSquared = dx * dx + dy * dy;
+                  if (distanceSquared < rect.ring.inner ** 2 || distanceSquared > rect.ring.outer ** 2) continue;
+                }
+                totalCount += 1;
                 const r = data[i]!;
                 const g = data[i + 1]!;
                 const b = data[i + 2]!;
@@ -1690,6 +1698,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
                 const distGrid = Math.abs(r - 51) + Math.abs(g - 65) + Math.abs(b - 85);
                 if (distBg > 45 && distGrid > 45) nonBgCount += 1;
               }
+              if (totalCount === 0) return reject(new Error("The evidence region contains no pixels"));
               resolve({
                 r: Math.round(rSum / totalCount),
                 g: Math.round(gSum / totalCount),
@@ -1895,9 +1904,10 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         await mountWorkbenchSession(host1, projectSnap, preview);
         await waitTwoFrames();
 
-        // Capture baseline pixels of master-gear rim (320, 225) & area + exit-gate (760, 270)
+        // Sample a full ring of fill inside the teeth and stroke so the rotating spoke cannot dominate.
+        const gearRim = { x: 273, y: 213, w: 94, h: 94, ring: { x: 320, y: 260, inner: 42, outer: 47 } };
         const basePng = await captureCanvasPngDataUrl();
-        const baseGearRim = await measureCanvasPixels(basePng, { x: 312, y: 218, w: 16, h: 14 });
+        const baseGearRim = await measureCanvasPixels(basePng, gearRim);
         const baseGearArea = await measureCanvasPixels(basePng, { x: 200, y: 140, w: 240, h: 240 });
         const baseGate = await measureCanvasPixels(basePng, { x: 748, y: 258, w: 24, h: 24 });
         // Brass #d4a24c -> warm yellow-orange; Gate #22c55e -> green
@@ -1927,7 +1937,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         await waitTwoFrames();
 
         const afterColorPng = await captureCanvasPngDataUrl();
-        const afterColorRim = await measureCanvasPixels(afterColorPng, { x: 312, y: 218, w: 16, h: 14 });
+        const afterColorRim = await measureCanvasPixels(afterColorPng, gearRim);
         const afterColorGate = await measureCanvasPixels(afterColorPng, { x: 748, y: 258, w: 24, h: 24 });
         expect(afterColorRim.r).toBeGreaterThan(200);
         expect(afterColorRim.g).toBeLessThan(100);

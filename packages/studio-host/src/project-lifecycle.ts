@@ -323,6 +323,7 @@ export interface InitStudioProjectParams {
   enginesOptions?: StudioEnginesOptions;
   playtestSuiteVersion: string;
   driveHelperPath?: string;
+  tracePhase?: (phase: string) => void;
 }
 
 /**
@@ -373,6 +374,7 @@ export async function initStudioProject(
   const workspaceDir = await assertLocalNonNetworkRootAsync(params.targetDir, {
     ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
   });
+  params.tracePhase?.("driveAuthorizedMs");
   await assertNoSymlinkPath(workspaceDir, { leaf: "directory", allowMissing: true });
 
   const metaDir = path.join(workspaceDir, META_DIR_NAME);
@@ -416,6 +418,7 @@ export async function initStudioProject(
     }
     throw err;
   }
+  params.tracePhase?.("workspaceClaimedMs");
 
   const prompt = params.initialPrompt?.trim();
   const preferred = params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
@@ -594,6 +597,7 @@ export async function initStudioProject(
 
     await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
     await rm(scaffoldTmp, { recursive: true, force: true });
+    params.tracePhase?.("scaffoldPublishedMs");
     const project: ProjectMeta = {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,
@@ -614,28 +618,30 @@ export async function initStudioProject(
     assertLocalNonNetworkRoot(canonicalWorkspaceDir);
     const canonicalMetaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
     const ledger = new LocalLedger(path.join(canonicalMetaDir, "ledger.sqlite"));
+    params.tracePhase?.("ledgerOpenedMs");
     const store = new LocalCasStore(path.join(canonicalMetaDir, "cas"));
     try {
       await store.init();
+      params.tracePhase?.("casInitializedMs");
       const policy = {
         profile: engine.playtestProfile(project),
         expectedSuiteVersion: params.playtestSuiteVersion,
       };
-      ledger.createProject(project, policy);
-      const initLease = ledger.acquireMaintenanceLease(project.projectId, `maint-init-${randomUUID()}`);
-      try {
-        const snap = await store.snapshotSource(workspaceDir);
-        ledger.setProjectBaseline(
-          project.projectId,
-          snap.sourceRev,
-          makeInitialEmptySessionSnapshot(),
-        );
-      } finally {
-        ledger.releaseMaintenanceLease(project.projectId, initLease.leaseId);
-      }
+      const initLeaseId = `maint-init-${randomUUID()}`;
+      ledger.createProject(project, policy, initLeaseId);
+      params.tracePhase?.("initializationLeasedMs");
+      const snap = await store.snapshotSource(workspaceDir);
+      params.tracePhase?.("sourceSnapshotSavedMs");
+      ledger.completeProjectInitialization(
+        project.projectId,
+        initLeaseId,
+        snap.sourceRev,
+        makeInitialEmptySessionSnapshot(),
+      );
     } finally {
       ledger.close();
     }
+    params.tracePhase?.("baselineSavedMs");
 
     // Publish `.pressmake/project.json` LAST as the atomic readiness marker!
     const projectJsonPath = path.join(canonicalMetaDir, PROJECT_JSON);

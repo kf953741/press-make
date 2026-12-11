@@ -638,6 +638,13 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     return appliedCount;
   };
 
+  const readStateSummary = () => options.getStateSummary?.() ?? {
+    sceneId: "main",
+    seed: 0,
+    phase: "playing" as const,
+    tick: 0,
+  };
+
   const api: StageDirectEditBridge = {
     getObjects() {
       runInitialHydration();
@@ -1001,12 +1008,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     },
 
     buildProjection() {
-      const summary = options.getStateSummary?.() ?? {
-        sceneId: "main",
-        seed: 0,
-        phase: "playing",
-        tick: 0,
-      };
+      const summary = readStateSummary();
       const win = globalThis as unknown as { innerWidth?: number; innerHeight?: number; devicePixelRatio?: number };
       const viewport = summary.viewport ?? {
         cssWidth: typeof win.innerWidth === "number" && win.innerWidth > 0 ? win.innerWidth : 1280,
@@ -1080,6 +1082,9 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             ...(operationId ? { operationId } : {}),
             ...(applyPolicy ? { applyPolicy } : {}),
           });
+          // Read the running game once after the edit. The ACK alone contains the
+          // requested fields and cannot establish that the game applied them.
+          const projection = msg.verifyProjection === true ? api.buildProjection() : undefined;
           port.postMessage({
             type: "pm:bridge:object_patched",
             ...withReq,
@@ -1093,18 +1098,23 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             ...(res.operationId ? { operationId: res.operationId } : {}),
             ...(res.error ? { error: res.error } : {}),
             ack: res.ack,
+            ...(projection ? { projection } : {}),
           });
-          emitProjection();
+          if (projection) port.postMessage(projection);
+          else emitProjection();
           return;
         }
         if (msg.type === "pm:bridge:pick") {
           const normX = typeof msg.normX === "number" ? msg.normX : -1;
           const normY = typeof msg.normY === "number" ? msg.normY : -1;
           const expected = msg.expectedFrame as Partial<StageProjectionPayload> | undefined;
-          const projection = expected ? api.buildProjection() : undefined;
-          const frame = projection && {
-            sceneId: projection.sceneId, seed: projection.seed, tick: projection.tick,
-            phase: projection.phase, appliedRevision: projection.appliedRevision,
+          if (expected) runInitialHydration();
+          const summary = expected ? readStateSummary() : undefined;
+          // Frame-qualified requests often target an adjacent tick. Check the identity
+          // before projecting any objects, then project once for a matching pick.
+          const frame = summary && {
+            sceneId: summary.sceneId, seed: summary.seed, tick: summary.tick,
+            phase: summary.phase, appliedRevision: lastAppliedRevision,
           };
           const sameFrame = !expected || (frame &&
             frame.sceneId === expected.sceneId && frame.seed === expected.seed && frame.tick === expected.tick &&
@@ -1125,11 +1135,22 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         if (msg.type === "pm:bridge:point_edit_frame") {
           const projection = api.buildProjection();
           const contentRect = readGameCanvasRect(projection.viewport);
+          // Derive the hit from these exact objects, before the next simulation tick.
+          const { normX, normY } = msg;
+          const pointHit = typeof normX === "number" && typeof normY === "number" ? {
+            normX,
+            normY,
+            object: pickStageObjectsAt(projection.objects, normX, normY, {
+              hitPadding: defaultHitPadding,
+              depthOrder: defaultDepthOrder,
+            })[0] ?? null,
+          } : undefined;
           port.postMessage({
             ...projection,
             viewport: { ...projection.viewport, ...(contentRect ? { contentRect } : {}) },
             type: "pm:bridge:point_edit_frame",
             ...withReq,
+            ...(pointHit ? { pointHit } : {}),
           });
           return;
         }
@@ -1296,6 +1317,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
                 seed: summary.seed,
                 phase: summary.phase,
                 pointEditFrame: Boolean(options.getStateSummary),
+                patchProjection: Boolean(options.getStateSummary),
                 tuning: options.getTuning?.() ?? {},
               });
               emitIfChanged(true);

@@ -139,24 +139,30 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
     const autoWin = ${mode === "auto-win" ? "true" : "false"};
     const state = {
       phase: "menu", tick: 0, seed, sceneId,
-      score: 0, hull: 3, playerX: 100, boosts: 0, recentEvents: [],
+      score: 0, hull: 3, playerX: 100, boostCharge: 1, boosts: 0, recentEvents: [],
     };
     const keys = { right: false, space: false };
+    const stepMs = 1000 / 30;
+    let simulationTime = 0;
+    let boostPressed = false;
     document.getElementById("btn-start").addEventListener("click", () => {
       state.phase = "playing";
       state.tick = 1;
+      simulationTime = performance.now();
       document.getElementById("btn-start").hidden = true;
+      window.__pmSampleNow?.();
     });
     window.addEventListener("keydown", (e) => {
+      advanceSimulation();
       if (state.phase !== "playing") return;
       if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = true;
       if (e.code === "Space") {
         keys.space = true;
-        state.boosts += 1;
-        state.recentEvents.push("boost");
+        boostPressed = true;
       }
     });
     window.addEventListener("keyup", (e) => {
+      advanceSimulation();
       if (e.code === "ArrowRight" || e.code === "KeyD") keys.right = false;
       if (e.code === "Space") keys.space = false;
     });
@@ -174,7 +180,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
             maxHull: 3,
             ringsPassed: 0,
             upgradeCount: 0,
-            boostCharge: keys.space ? 0.5 : 1,
+            boostCharge: state.boostCharge,
             playerX: Math.round(state.playerX * 10) / 10,
             playerY: 180,
             boosts: state.boosts,
@@ -190,9 +196,19 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
         };
       },
     };
-    function loop() {
-      if (state.phase === "playing") {
+    function advanceSimulation() {
+      const now = performance.now();
+      while (state.phase === "playing" && now - simulationTime >= stepMs) {
+        simulationTime += stepMs;
         state.tick += 1;
+        // The trusted key event can arrive between frames. Publish its gameplay effects
+        // on the next simulation tick so the delivery tick remains a valid baseline.
+        state.boostCharge = keys.space ? 0.5 : 1;
+        if (boostPressed) {
+          state.boosts += 1;
+          state.recentEvents.push("boost");
+          boostPressed = false;
+        }
         if (autoWin) {
           state.score += 10;
           if (state.tick >= 6) state.phase = "cleared";
@@ -207,12 +223,16 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
             state.hull = 0;
             state.phase = "failed";
           }
-          if (state.score >= 90) state.phase = "cleared";
+          // Even with immediate reference input, leave ticks 8–10 in playing phase
+          // for the same-tick verifier to observe the response before the win screen.
+          if (state.score >= 90 && state.tick >= 11) state.phase = "cleared";
         }
+        window.__pmSampleNow?.();
       }
-      requestAnimationFrame(loop);
     }
-    requestAnimationFrame(loop);
+    // The browser's display cadence varied between passes on the Mac runner.
+    // Advance the actual simulated rules at a fixed rate and publish each exact tick.
+    setInterval(advanceSimulation, stepMs / 2);
   </script>
 </body>
 </html>`;
@@ -242,11 +262,12 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       artifact: balanced,
       seeds: [1, 7],
       sceneId: "arena",
-      durationMsPerSeed: 450,
+      // The idle pass sees its loss after 15 steps at 30 Hz.
+      durationMsPerSeed: 900,
       gameplayMode: "action",
       strategies: ["reference", "weak", "idle"],
     });
-    expect(balancedReport.ok).toBe(true);
+    expect(balancedReport.ok, JSON.stringify(balancedReport.perSeed, null, 2)).toBe(true);
     expect(balancedReport.firstFeedbackTick).not.toBeNull();
     expect(balancedReport.firstFeedbackTick!).toBeGreaterThanOrEqual(1);
     expect(balancedReport.idleDegradedOrFailed).toBe(true);
@@ -259,6 +280,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
     });
     const seed1 = balancedReport.perSeed[0]!;
     expect(seed1.strategies?.idle?.finalPhase).toBe("failed");
+    expect(balancedReport.perSeed[1]?.strategies?.idle?.finalPhase).toBe("failed");
     expect(seed1.strategies?.reference?.score!).toBeGreaterThan(seed1.strategies?.weak?.score ?? 0);
 
     const idleOnly = await runMultiSeedSimulation({
@@ -278,6 +300,7 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
       gameplayMode: "action",
       strategies: ["reference", "weak", "idle"],
     });
+    expect(autoWinReport.perSeed[0]?.strategies?.idle?.finalPhase).toBe("cleared");
     expect(autoWinReport.idleDegradedOrFailed).toBe(false);
     expect(autoWinReport.referenceOutperformsIdle).toBe(false);
     expect(autoWinReport.balance?.idleDegradedOrFailed).toBe(false);

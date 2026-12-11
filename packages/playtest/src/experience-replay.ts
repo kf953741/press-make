@@ -383,6 +383,39 @@ export async function runMobileGestureProbe(
         touchPoints: [],
       }),
     ]);
+  } else if (spec.gestureType === "swipe" || spec.gestureType === "cancel") {
+    const steps = Math.max(2, Math.min(32, Math.round(spec.steps ?? 8)));
+    const durationMs = Math.min(800, Math.max(32, Math.round(spec.durationMs ?? 140)));
+    const stepPause = Math.max(4, Math.round(durationMs / steps));
+    const timestamp = Date.now() / 1000;
+    const pending: Promise<PromiseSettledResult<unknown>[]>[] = [];
+    const queueTouch = (...args: QualityInputCommand) => pending.push(Promise.allSettled([driver.send(...args)]));
+
+    // Keep the intended movement cadence while Chromium acknowledges prior
+    // events. Waiting for each round trip can turn a swipe into a hold.
+    queueTouch("Input.dispatchTouchEvent", { type: "touchStart", timestamp, touchPoints: [{ ...start, id: 1 }] });
+    try {
+      for (let i = 1; i <= steps; i++) {
+        queueTouch("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          timestamp: timestamp + ((i - 1) * stepPause) / 1000,
+          touchPoints: [{
+            x: start.x + ((end.x - start.x) * i) / steps,
+            y: start.y + ((end.y - start.y) * i) / steps,
+            id: 1,
+          }],
+        });
+        await driver.pause(stepPause);
+      }
+    } finally {
+      queueTouch("Input.dispatchTouchEvent", {
+        type: spec.gestureType === "cancel" ? "touchCancel" : "touchEnd",
+        timestamp: timestamp + steps * stepPause / 1000,
+        touchPoints: [],
+      });
+      const failed = (await Promise.all(pending)).flat().find(result => result.status === "rejected");
+      if (failed) throw failed.reason;
+    }
   } else {
     await driver.send("Input.dispatchTouchEvent", {
       type: "touchStart",
@@ -392,27 +425,12 @@ export async function runMobileGestureProbe(
     try {
       if (spec.gestureType === "hold") {
         await driver.pause(Math.min(1500, Math.max(160, spec.holdMs ?? 200)));
-      } else if (spec.gestureType === "swipe" || spec.gestureType === "cancel") {
-        const steps = Math.max(2, Math.min(32, Math.round(spec.steps ?? 8)));
-        const durationMs = Math.min(800, Math.max(32, Math.round(spec.durationMs ?? 140)));
-        const stepPause = Math.max(4, Math.round(durationMs / steps));
-        for (let i = 1; i <= steps; i++) {
-          const pos = {
-            x: start.x + ((end.x - start.x) * i) / steps,
-            y: start.y + ((end.y - start.y) * i) / steps,
-          };
-          await driver.send("Input.dispatchTouchEvent", {
-            type: "touchMove",
-            touchPoints: [{ ...pos, id: 1 }],
-          });
-          await driver.pause(stepPause);
-        }
       } else if (spec.holdMs && spec.holdMs > 0) {
         await driver.pause(spec.holdMs);
       }
     } finally {
       await driver.send("Input.dispatchTouchEvent", {
-        type: spec.gestureType === "cancel" ? "touchCancel" : "touchEnd",
+        type: "touchEnd",
         touchPoints: [],
       });
     }

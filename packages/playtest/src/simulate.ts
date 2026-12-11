@@ -19,12 +19,14 @@ import {
   inPageInstallRecorder,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
   evaluateSameTickDifferential,
+  GENERIC_IDLE_REPLAY_BUDGET_MS,
   parseDrainedTrajectory,
+  recoverGenericControlCoverage,
   type DrainedTrajectory,
   type GameplayVerificationMode,
   type InputDeliveryBoundary,
 } from "./core-assertions.js";
-import { PlaytestInfraError } from "./runner.js";
+import { PlaytestInfraError, waitForRecordedTick } from "./runner.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
 
 export interface MultiSeedSimulationParams {
@@ -429,28 +431,76 @@ async function performWeakAction(
   await page.waitForTimeout(Math.max(60, activeTailMs));
 }
 
-async function runActiveStrategyPass(params: {
+interface SimulationPageParams {
   browser: Browser;
   url: string;
   allowedOrigin: string;
   seedLabel: string;
-  strategy: "reference" | "weak";
   gameplayMode: GameplayVerificationMode;
-  activeKeyMs: number;
-  activeTailMs: number;
   expectedSeed: number;
   expectedScene: string | undefined;
+  consoleErrors: string[];
+  pageErrors: string[];
+  signal?: AbortSignal;
+}
+
+async function collectSimulationIdleCoverage(
+  params: SimulationPageParams,
+  targetTick: number,
+): Promise<{ start: GameSnapshot; control: DrainedTrajectory } | null> {
+  const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
+  const signal = params.signal ? AbortSignal.any([params.signal, budget]) : budget;
+  const seedLabel = `${params.seedLabel}:idle-coverage`;
+  const context = await createHardenedSimContext({
+    browser: params.browser, allowedOrigin: params.allowedOrigin, consoleErrors: params.consoleErrors, seedLabel,
+  });
+  const onAbort = () => { void context.close().catch(() => {}); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const page = await openObservedSimPage({
+      context, allowedOrigin: params.allowedOrigin, consoleErrors: params.consoleErrors, pageErrors: params.pageErrors, seedLabel,
+    });
+    await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: GENERIC_IDLE_REPLAY_BUDGET_MS });
+    await page.waitForFunction(
+      () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
+      undefined,
+      { timeout: GENERIC_IDLE_REPLAY_BUDGET_MS },
+    );
+    await page.evaluate(inPageInstallRecorder(params.gameplayMode));
+    await triggerSimStart(page);
+    const first = await readSnapshotSafe(page);
+    if (!first.ok) return null;
+    await waitForRecordedTick(page, targetTick, GENERIC_IDLE_REPLAY_BUDGET_MS);
+    const control = await drainSimTrajectory(page, params.gameplayMode);
+    const last = await readSnapshotSafe(page);
+    if (!last.ok || checkObservedScenario("Independent idle pass", params.expectedSeed, params.expectedScene,
+      first.snapshot, last.snapshot, control)) return null;
+    return { start: first.snapshot, control };
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    return null;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    await context.close().catch(() => {});
+  }
+}
+
+async function runActiveStrategyPass(params: SimulationPageParams & {
+  strategy: "reference" | "weak";
+  activeKeyMs: number;
+  activeTailMs: number;
   idleDrained: DrainedTrajectory;
   snapIdleStart: GameSnapshot | null;
   snapIdleEnd: GameSnapshot | null;
-  consoleErrors: string[];
-  pageErrors: string[];
 }): Promise<{
   start: GameSnapshot | null;
   end: GameSnapshot | null;
   drained: DrainedTrajectory;
   delivery: InputDeliveryBoundary | null;
   interactionError: string | undefined;
+  comparison: { ok: boolean; reason?: string } | undefined;
+  recoveredIdle: DrainedTrajectory | undefined;
   result: StrategySimulationResult;
 }> {
   const passStartMs = Date.now();
@@ -546,7 +596,7 @@ async function runActiveStrategyPass(params: {
     drained,
   );
   const scenarioErrors = scenarioError ? [scenarioError] : [];
-  let inputDiverged = false;
+  let comparison: { ok: boolean; reason?: string; recoveredControl?: DrainedTrajectory } | undefined;
   if (!interactionError && scenarioErrors.length === 0 && start?.phase === "playing") {
     const diff = evaluateSameTickDifferential(
       params.idleDrained,
@@ -556,13 +606,17 @@ async function runActiveStrategyPass(params: {
       delivery,
       params.gameplayMode,
     );
-    inputDiverged = diff.ok;
+    comparison = await recoverGenericControlCoverage(
+      diff, params.gameplayMode, params.idleDrained, drained, params.snapIdleStart, start, delivery,
+      targetTick => collectSimulationIdleCoverage(params, targetTick),
+    );
   }
+  const recoveredIdle = comparison?.recoveredControl;
   const metrics = extractNumericMetrics(scenarioErrors.length === 0 ? end ?? start : null);
   const score = typeof metrics.score === "number" ? metrics.score : null;
   const firstFeedbackTick = computeFirstFeedbackTick(
     drained.points,
-    params.idleDrained.points,
+    (recoveredIdle ?? params.idleDrained).points,
     start,
     delivery?.tick,
     end,
@@ -575,6 +629,8 @@ async function runActiveStrategyPass(params: {
     drained,
     delivery,
     interactionError,
+    comparison,
+    recoveredIdle,
     result: {
       strategy: params.strategy,
       finalTick: end?.tick ?? start?.tick ?? 0,
@@ -582,7 +638,7 @@ async function runActiveStrategyPass(params: {
       score,
       numericMetrics: metrics,
       firstFeedbackTick,
-      inputDiverged,
+      inputDiverged: comparison?.ok ?? false,
       scenarioErrors,
       durationMs: Math.max(0, Date.now() - passStartMs),
     },
@@ -740,6 +796,7 @@ async function runSingleSeed(params: {
   let activeDrained: DrainedTrajectory = { points: [], violations: [] };
   let inputDelivery: InputDeliveryBoundary | null = null;
   let activeInteractionError: string | undefined;
+  let activeComparison: { ok: boolean; reason?: string } | undefined;
   let referenceResult: StrategySimulationResult | undefined;
   let weakResult: StrategySimulationResult | undefined;
 
@@ -760,12 +817,15 @@ async function runSingleSeed(params: {
       snapIdleEnd,
       consoleErrors,
       pageErrors,
+      ...(params.signal ? { signal: params.signal } : {}),
     });
     snapActiveStart = refPass.start;
     snapActiveEnd = refPass.end;
     activeDrained = refPass.drained;
     inputDelivery = refPass.delivery;
     activeInteractionError = refPass.interactionError;
+    activeComparison = refPass.comparison;
+    idleDrained = refPass.recoveredIdle ?? idleDrained;
     referenceResult = refPass.result;
   }
 
@@ -787,6 +847,7 @@ async function runSingleSeed(params: {
       snapIdleEnd,
       consoleErrors,
       pageErrors,
+      ...(params.signal ? { signal: params.signal } : {}),
     });
     weakResult = weakPass.result;
     if (!wantReference) {
@@ -795,6 +856,8 @@ async function runSingleSeed(params: {
       activeDrained = weakPass.drained;
       inputDelivery = weakPass.delivery;
       activeInteractionError = weakPass.interactionError;
+      activeComparison = weakPass.comparison;
+      idleDrained = weakPass.recoveredIdle ?? idleDrained;
     }
   }
 
@@ -824,18 +887,8 @@ async function runSingleSeed(params: {
   } else if (scenarioErrors.length > 0) {
     divergenceReason = scenarioErrors.join("; ");
   } else {
-    const diff = evaluateSameTickDifferential(
-      idleDrained,
-      activeDrained,
-      snapIdleStart,
-      snapActiveStart,
-      inputDelivery,
-      params.gameplayMode,
-    );
-    inputDiverged = diff.ok;
-    if (!diff.ok) {
-      divergenceReason = diff.reason;
-    }
+    inputDiverged = activeComparison?.ok ?? false;
+    if (!inputDiverged) divergenceReason = activeComparison?.reason;
   }
 
   const finalSnap = snapActiveEnd ?? snapIdleEnd ?? snapActiveStart ?? snapIdleStart;

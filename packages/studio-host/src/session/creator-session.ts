@@ -2116,12 +2116,21 @@ export class CreatorSession {
       ack.appliedRevision !== this.lastStageAckRevision ||
       (ack.applyPolicy === "live" && ack.appliedRevision !== this.activeRuntimeRevision);
 
+    const previousAckRevision = this.lastStageAckRevision;
+    const previousRuntimeRevision = this.activeRuntimeRevision;
     this.lastStageAckRevision = ack.appliedRevision;
     if (ack.applyPolicy === "live") {
       this.activeRuntimeRevision = ack.appliedRevision;
     }
     if (changed) {
-      await this.persistAtomic();
+      // Dispatch already persisted the draft files. The ACK only advances journal revisions.
+      try {
+        await this.persistAtomic({ journalOnly: true });
+      } catch (error) {
+        this.lastStageAckRevision = previousAckRevision;
+        this.activeRuntimeRevision = previousRuntimeRevision;
+        throw error;
+      }
       this.emitSnapshot();
     }
     return { accepted: true, ack, snapshot: this.getSnapshot() };
@@ -2218,7 +2227,7 @@ export class CreatorSession {
     return next;
   }
 
-  private async writeJournalFilesLocked(): Promise<void> {
+  private async writeJournalFilesLocked(options?: { journalOnly?: boolean }): Promise<void> {
     const journal: PersistedCreatorSessionJournal = {
       schemaVersion: 1,
       projectId: this.projectId,
@@ -2238,23 +2247,25 @@ export class CreatorSession {
       processedOpFingerprints: [...this.processedOpFingerprints],
       updatedAt: new Date().toISOString(),
     };
-    const configDraft = this.getConfigDraft();
-    // Derived files are not recovery authority. Commit the complete journal last so
-    // a failed auxiliary write cannot leave a durable command that was reported failed.
-    const derivedWrites = await Promise.allSettled([
-      atomicWriteJson(path.join(this.sessionDir, CONFIG_DRAFT_FILE), configDraft),
-      atomicWriteJson(path.join(this.sessionDir, ENTITY_PATCHES_FILE), this.entityPatchOverlay),
-      ...(this.syncWorkspaceConfig
-        ? [atomicWriteJson(path.join(this.workspaceDir, "src", "config.json"), configDraft)]
-        : []),
-    ]);
-    for (const write of derivedWrites) {
-      if (write.status === "rejected") throw write.reason;
+    if (!options?.journalOnly) {
+      const configDraft = this.getConfigDraft();
+      // Commit the journal last so a failed derived write cannot leave a durable
+      // command that was reported failed.
+      const derivedWrites = await Promise.allSettled([
+        atomicWriteJson(path.join(this.sessionDir, CONFIG_DRAFT_FILE), configDraft),
+        atomicWriteJson(path.join(this.sessionDir, ENTITY_PATCHES_FILE), this.entityPatchOverlay),
+        ...(this.syncWorkspaceConfig
+          ? [atomicWriteJson(path.join(this.workspaceDir, "src", "config.json"), configDraft)]
+          : []),
+      ]);
+      for (const write of derivedWrites) {
+        if (write.status === "rejected") throw write.reason;
+      }
     }
     await atomicWriteJson(path.join(this.sessionDir, JOURNAL_FILE), journal);
   }
 
-  private persistAtomic(): Promise<void> {
-    return this.enqueuePersist(() => this.writeJournalFilesLocked());
+  private persistAtomic(options?: { journalOnly?: boolean }): Promise<void> {
+    return this.enqueuePersist(() => this.writeJournalFilesLocked(options));
   }
 }

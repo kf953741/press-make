@@ -39,6 +39,8 @@ jobs:
     outputs:
       platforms: ${{ steps.matrix.outputs.platforms }}
       browser_shards: ${{ steps.matrix.outputs.browser_shards }}
+      macos_browser_shards: ${{ steps.matrix.outputs.macos_browser_shards }}
+      macos_enabled: ${{ steps.matrix.outputs.macos_enabled }}
     steps:
       - name: Compute platform and browser-shard matrices
         id: matrix
@@ -74,12 +76,8 @@ jobs:
               { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
             ];
             const browserShards = [
-              ...platforms.flatMap((p) => {
-                const shardsForPlatform = p.platform === "macos"
-                  ? [...platformShards, ...heavyWebglShards]
-                  : platformShards;
-                return shardsForPlatform.map((s) => ({ ...p, ...s }));
-              }),
+              ...platforms.filter((p) => p.platform !== "macos")
+                .flatMap((p) => platformShards.map((s) => ({ ...p, ...s }))),
               ...heavyWebglShards.map((s) => ({
                 label: "Linux x64",
                 os: "ubuntu-latest",
@@ -87,9 +85,17 @@ jobs:
                 ...s,
               })),
             ];
+            const macosBrowserShards = platforms.filter((p) => p.platform === "macos")
+              .flatMap((p) => [
+                ...platformShards,
+                ...heavyWebglShards,
+                { shard: "stage-live-edit", script: "test:ci:stage-live-edit" },
+              ].map((s) => ({ ...p, ...s })));
 
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `macos_browser_shards=${JSON.stringify(macosBrowserShards)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `macos_enabled=${incMac}\n`);
           '
 
   unit-and-typecheck:
@@ -128,6 +134,9 @@ jobs:
 
       - name: Run fast unit, core, agent, desktop & script tests
         run: pnpm test:unit
+        env:
+          # The macOS rig gate times a real Draco worker against a fixed budget.
+          PRESSMAKE_VITEST_MAX_WORKERS: ${{ matrix.platform == 'macos' && '1' || '' }}
 
   browser-gates:
     name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
@@ -138,7 +147,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.browser_shards) }}
-    steps:
+    steps: &browser-gate-steps
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -161,6 +170,20 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Linux" ]; then
+            . /etc/os-release
+            ubuntu_indexes=$(apt-get indextargets --no-release-info --format '$(URI)' 'Identifier: Packages')
+            if [ "$ID" = "ubuntu" ] && ! grep -Fq "/dists/$VERSION_CODENAME/universe/binary-$(dpkg --print-architecture)/Packages" <<< "$ubuntu_indexes"; then
+              # Some runner images expose only third-party APT sources. Restore the
+              # signed archive for the runner's existing release before Playwright installs fonts.
+              test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
+              sudo tee /etc/apt/sources.list.d/pressmake-ubuntu.sources >/dev/null <<EOF
+          Types: deb
+          URIs: https://archive.ubuntu.com/ubuntu/
+          Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security
+          Components: main restricted universe multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+            fi
             pnpm --filter @pressmake/playtest exec playwright-core install --with-deps chromium
             if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
               sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -176,11 +199,39 @@ jobs:
         run: pnpm build
 
       - name: Run browser gate shard (${{ matrix.shard }})
-        run: pnpm run ${{ matrix.script }}
+        shell: bash
+        run: |
+          # Host files share a busy runner while exercising multiple real project builds.
+          # On macOS also isolate each file's Chromium frame and tick measurements.
+          shard="${{ matrix.shard }}"
+          if [ "$shard" = "host-core" ] || { [ "$RUNNER_OS" = "macOS" ] && [[ "$shard" =~ ^(playtest-core|workbench-cli)$ ]]; }; then
+            pnpm run ${{ matrix.script }} --no-file-parallelism
+          elif [ "$RUNNER_OS" = "macOS" ] && [ "$shard" = "playtest-pilots" ]; then
+            # A dedicated Mac runner executes the same Stage browser file and its latency gates.
+            pnpm run ${{ matrix.script }} --exclude packages/playtest/src/original-stage-second-sentence.test.ts
+          else
+            pnpm run ${{ matrix.script }}
+          fi
+
+  macos-browser-gates:
+    name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
+    needs: plan
+    if: needs.plan.outputs.macos_enabled == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      # Limit competing Chromium workloads on the Mac hosted pool.
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.macos_browser_shards) }}
+    steps: *browser-gate-steps
 
   package-and-smoke:
     name: Desktop Package & Smoke (${{ matrix.label }})
-    needs: [plan, unit-and-typecheck, browser-gates]
+    # Packaging builds its own checkout. Run install smoke independently so a failed
+    # browser shard cannot hide its result. All jobs still determine workflow status.
+    needs: plan
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -219,18 +270,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dmg=$(ls apps/desktop/release/*.dmg | head -n 1)
+          sw_vers
+          test "$(uname -m)" = arm64
+          installers=(apps/desktop/release/*.dmg)
+          test "${#installers[@]}" -eq 1
+          dmg="${installers[0]}"
           test -f "$dmg"
           mount="$RUNNER_TEMP/pressmake-dmg"
           installed="$RUNNER_TEMP/pressmake-installed/Press Make.app"
           mkdir -p "$mount" "$(dirname "$installed")"
+          echo "Mounting $dmg"
           hdiutil attach "$dmg" -mountpoint "$mount" -nobrowse -readonly
           trap 'hdiutil detach "$mount" || true' EXIT
           ditto "$mount/Press Make.app" "$installed"
-          if find "$installed" -iname "*playwright*" | grep -q .; then
+          echo "Copied Press Make.app to $installed"
+          hdiutil detach "$mount"
+          trap - EXIT
+          playwright_files=$(find "$installed" -iname "*playwright*" -print -quit)
+          if [ -n "$playwright_files" ]; then
             echo "ERROR: playwright leaked into macOS .app bundle!"
             exit 1
           fi
+          echo "Launching the installed app with a new userData directory"
           node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$installed/Contents/MacOS/Press Make"
 
       - name: Verify Windows NSIS silent install, packaged smoke, overwrite upgrade & silent uninstall

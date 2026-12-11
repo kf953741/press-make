@@ -32,6 +32,7 @@ const mockBehavior = vi.hoisted(() => ({
   phase: "playing" as "menu" | "playing",
   bootReady: true,
   startVisible: false,
+  stallBlankLoad: false,
   webglContextLost: false,
   completedRequests: [] as Array<{ url: string; statusCode: number; contentType?: string }>,
   cdpException: null as null | {
@@ -140,8 +141,15 @@ vi.mock("electron", async () => {
     setAudioMuted() {}
     setWebRTCIPHandlingPolicy() {}
     setWindowOpenHandler() {}
+    isDestroyed() { return this.owner.state.destroyed === true; }
     async loadURL(targetUrl?: string) {
-      if (targetUrl) this.owner.url = targetUrl;
+      if (targetUrl) {
+        this.owner.url = targetUrl;
+        this.emit("did-navigate", {}, targetUrl);
+      }
+      if (targetUrl === "about:blank" && mockBehavior.stallBlankLoad) {
+        return new Promise<void>(() => {});
+      }
       if (targetUrl && targetUrl !== "about:blank") {
         let origin = "http://127.0.0.1:40000";
         try {
@@ -214,6 +222,7 @@ vi.mock("electron", async () => {
     destroy() {
       if (!this.destroyed) {
         this.destroyed = true;
+        this.owner.state.destroyed = true;
         browserWindowInstances.destroyedCount += 1;
       }
     }
@@ -294,6 +303,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
     const outDir = path.join(root, "artifact");
     const evidenceDir = path.join(root, "evidence");
     try {
+      mockBehavior.stallBlankLoad = true;
       const html = "<!doctype html><html><body><canvas></canvas></body></html>";
       const htmlBytes = Buffer.from(html, "utf8");
       const fileHash = sha256Hex(htmlBytes);
@@ -385,6 +395,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(clipped.contactSheetPaths).toEqual([]);
       expect(clipped.pageErrors.join("\n")).toContain("PNG dimensions 1024x720 do not match 1280x720");
     } finally {
+      mockBehavior.stallBlankLoad = false;
       mockPngBytes.clamped = undefined;
       await rm(root, { recursive: true, force: true });
     }

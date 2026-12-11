@@ -1,6 +1,6 @@
 import path from "node:path";
 import { readFile } from "node:fs/promises";
-import { chromium, type Page } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { ExperienceProbeSchema, MOBILE_LANDSCAPE_VIEWPORT_PRESET, MOBILE_PORTRAIT_VIEWPORT_PRESET, type GameSnapshot, type PlaytestProfile } from "@pressmake/protocol";
@@ -281,7 +281,7 @@ describe("Browser-bound game UI evidence", () => {
     await cdp.detach();
   }));
 
-  it("measures real Three.js skinned fighter body height (excluding weapons/VFX/declared boxes) and mobile first-action hint non-overlap with single same-tick hide-hint pixel diff", async () => withChromium(async browser => {
+  async function loadSkinnedFighterFixture(browser: Browser) {
     const root = path.resolve(import.meta.dirname, "../../three-runtime");
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await page.route("http://fighter-3d.test/**", async route => {
@@ -398,9 +398,11 @@ describe("Browser-bound game UI evidence", () => {
       let tick = 0, hp = 100, trail = 100, damageTick = 0, phase = 'menu', attack = false;
       const renderAll = () => {
         const w = window.innerWidth, h = window.innerHeight;
-        renderer.setSize(w, h);
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
+        if (renderer.domElement.width !== w || renderer.domElement.height !== h) {
+          renderer.setSize(w, h);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+        }
         document.querySelector('#btn-start').hidden = phase !== 'menu';
         document.querySelector('#hud').hidden = phase !== 'playing';
         barrier.visible = phase === 'playing' && Boolean(window.__pmCoverFighters);
@@ -424,12 +426,14 @@ describe("Browser-bound game UI evidence", () => {
         setAutomaticStep() {},
         restart,
         step(count) {
+          const previousHp = hp, previousTrail = trail;
           for (let i = 0; i < count; i++) {
             tick++;
             if (attack) { hp = 62; damageTick = tick; attack = false; }
             if (hp < 100 && tick - damageTick >= 12) trail = hp;
-            renderAll();
           }
+          // These are the only simulated state changes that affect the fixture's pixels.
+          if (hp !== previousHp || trail !== previousTrail) renderAll();
         },
         getSnapshot() {
           // Intentionally report BOGUS oversized declared screenBounds (0.60 height) to prove 3D body check ignores declared boxes!
@@ -494,6 +498,12 @@ describe("Browser-bound game UI evidence", () => {
       return { capture, report };
     };
 
+    return { page, cdp, runFor };
+  }
+
+  it("measures real Three.js skinned fighter body height (excluding weapons/VFX/declared boxes) and mobile first-action hint non-overlap with single same-tick hide-hint pixel diff", async () => withChromium(async browser => {
+    const { page, cdp, runFor } = await loadSkinnedFighterFixture(browser);
+
     // 1. Mobile portrait at z=9.5 (~23% body height) + hint clear at 78% -> PASS with 0 before-hit-no-hint frames!
     await page.evaluate("window.__pmCamZ = 9.5");
     const portraitPass = await runFor(MOBILE_PORTRAIT_VIEWPORT_PRESET);
@@ -520,7 +530,11 @@ describe("Browser-bound game UI evidence", () => {
     expect(portraitHintCovered.capture.frames.filter(f => f.role === "before-hit-no-hint")).toHaveLength(1);
     expect(portraitHintCovered.report.viewports.find(v => v.phase === "playing")?.measurements)
       .toContainEqual(expect.objectContaining({ id: "first_action_hint_non_overlap", status: "missing" }));
-    await page.evaluate("document.querySelector('#occluder').hidden = true");
+    await cdp.detach();
+  }));
+
+  it("rejects undersized Three.js portrait fighters and overlapping or missing first-action hints", async () => withChromium(async browser => {
+    const { page, cdp, runFor } = await loadSkinnedFighterFixture(browser);
 
     // 2. Pull camera back to z=16.5 (~13-14% body height) -> FAILS PORTRAIT_FIGHTER_TOO_SMALL despite giant weapon & declared box!
     await page.evaluate("window.__pmCamZ = 16.5");
@@ -546,8 +560,13 @@ describe("Browser-bound game UI evidence", () => {
     expect(
       portraitMissingHint.report.viewports.find(v => v.phase === "playing")?.measurements?.find(m => m.id === "first_action_hint_non_overlap")?.status,
     ).toBe("missing");
+    await cdp.detach();
+  }));
 
-    // 5. Mobile landscape: restore hint clear at bottom (82%) -> PASS; overlapping at 50% -> FAIL!
+  it("measures clear and overlapping Three.js landscape action hints using the same-tick pixel diff", async () => withChromium(async browser => {
+    const { page, cdp, runFor } = await loadSkinnedFighterFixture(browser);
+
+    // Mobile landscape: a clear hint at the bottom passes, and an overlapping one fails.
     await page.evaluate("const h = document.querySelector('#hint'); h.style.display = ''; h.style.top = '86%'");
     const landscapePass = await runFor(MOBILE_LANDSCAPE_VIEWPORT_PRESET);
     expect(landscapePass.report).toMatchObject({ policyVersion: "ui-craft-v2", status: "measured", verdict: "pass", findings: [] });

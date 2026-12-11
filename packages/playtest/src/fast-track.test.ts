@@ -325,116 +325,110 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
     ).toEqual({ promotable: true, reasons: [] });
   }, 30_000);
 
-  it("rejects broken tweaks: pageError, unwaived console.error, blank canvas, missing hook, and seed mismatch", async () => {
-    const runner = new PlaywrightPlaytestRunner();
-    const cases: Array<{
-      name: string;
-      html: string;
-      seed?: number;
-      verify: (ev: Awaited<ReturnType<PlaywrightPlaytestRunner["run"]>>) => void;
-    }> = [
-      {
-        name: "boot pageError",
-        html: makeFastSmokeGameHtml({ throwOnBoot: true }),
-        verify: (ev) => {
-          expect(ev.pageErrors.length).toBeGreaterThan(0);
-        },
+  it.each<{
+    name: string;
+    html: string;
+    seed?: number;
+    verify: (ev: Awaited<ReturnType<PlaywrightPlaytestRunner["run"]>>) => void;
+  }>([
+    {
+      name: "boot pageError",
+      html: makeFastSmokeGameHtml({ throwOnBoot: true }),
+      verify: (ev) => {
+        expect(ev.pageErrors.length).toBeGreaterThan(0);
       },
-      {
-        name: "smoke input crash",
-        html: makeFastSmokeGameHtml({ throwOnInput: true }),
-        verify: (ev) => {
-          expect(ev.pageErrors.length).toBeGreaterThan(0);
-        },
+    },
+    {
+      name: "smoke input crash",
+      html: makeFastSmokeGameHtml({ throwOnInput: true }),
+      verify: (ev) => {
+        expect(ev.pageErrors.length).toBeGreaterThan(0);
       },
-      {
-        name: "unwaived console.error",
-        html: makeFastSmokeGameHtml({ logConsoleError: true }),
-        verify: (ev) => {
-          expect(ev.consoleErrors.length).toBeGreaterThan(0);
-        },
+    },
+    {
+      name: "unwaived console.error",
+      html: makeFastSmokeGameHtml({ logConsoleError: true }),
+      verify: (ev) => {
+        expect(ev.consoleErrors.length).toBeGreaterThan(0);
       },
-      {
-        name: "blank solid-black canvas",
-        html: makeFastSmokeGameHtml({ blankCanvas: true }),
-        verify: (ev) => {
-          const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
-          expect(canvasAssertion?.passed).toBe(false);
-          expect(canvasAssertion?.message).toMatch(/BLANK_BLACK/i);
-        },
+    },
+    {
+      name: "blank solid-black canvas",
+      html: makeFastSmokeGameHtml({ blankCanvas: true }),
+      verify: (ev) => {
+        const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
+        expect(canvasAssertion?.passed).toBe(false);
+        expect(canvasAssertion?.message).toMatch(/BLANK_BLACK/i);
       },
-      {
-        name: "blank solid-white canvas",
-        html: makeFastSmokeGameHtml({ blankWhiteCanvas: true }),
-        verify: (ev) => {
-          const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
-          expect(canvasAssertion?.passed).toBe(false);
-          expect(canvasAssertion?.message).toMatch(/BLANK_WHITE/i);
-        },
+    },
+    {
+      name: "blank solid-white canvas",
+      html: makeFastSmokeGameHtml({ blankWhiteCanvas: true }),
+      verify: (ev) => {
+        const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
+        expect(canvasAssertion?.passed).toBe(false);
+        expect(canvasAssertion?.message).toMatch(/BLANK_WHITE/i);
       },
-      {
-        name: "unhandled promise rejection",
-        html: makeFastSmokeGameHtml({ unhandledRejection: true }),
-        verify: (ev) => {
-          expect(ev.pageErrors.length).toBeGreaterThan(0);
-          expect(ev.pageErrors.join("\n")).toContain("Unhandled spawn hero failure");
-        },
+    },
+    {
+      name: "unhandled promise rejection",
+      html: makeFastSmokeGameHtml({ unhandledRejection: true }),
+      verify: (ev) => {
+        expect(ev.pageErrors.length).toBeGreaterThan(0);
+        expect(ev.pageErrors.join("\n")).toContain("Unhandled spawn hero failure");
       },
-      {
-        name: "missing 404 texture asset",
-        html: makeFastSmokeGameHtml({ missingTexture404: true }),
-        verify: (ev) => {
-          expect(ev.consoleErrors.join("\n")).toContain("/assets/missing-hero.png");
-        },
+    },
+    {
+      name: "missing 404 texture asset",
+      html: makeFastSmokeGameHtml({ missingTexture404: true }),
+      verify: (ev) => {
+        expect(ev.consoleErrors.join("\n")).toContain("/assets/missing-hero.png");
       },
-      {
-        name: "inert Start button with a working keyboard shortcut",
-        html: makeFastSmokeGameHtml({ inertStartButton: true }),
-        verify: (ev) => {
-          const bootAssertion = ev.assertions.find((a) => a.id === "boot_no_errors");
-          expect(bootAssertion?.passed).toBe(false);
-          expect(bootAssertion?.message).toMatch(/did not transition game out of 'menu'/i);
-        },
+    },
+    {
+      name: "inert Start button with a working keyboard shortcut",
+      html: makeFastSmokeGameHtml({ inertStartButton: true }),
+      verify: (ev) => {
+        const bootAssertion = ev.assertions.find((a) => a.id === "boot_no_errors");
+        expect(bootAssertion?.passed).toBe(false);
+        expect(bootAssertion?.message).toMatch(/did not transition game out of 'menu'/i);
       },
-      {
-        name: "missing __PRESSMAKE__ hook",
-        html: makeFastSmokeGameHtml({ includeHook: false }),
-        verify: (ev) => {
-          expect(ev.hookDetected).toBe(false);
-        },
+    },
+    {
+      name: "missing __PRESSMAKE__ hook",
+      html: makeFastSmokeGameHtml({ includeHook: false }),
+      verify: (ev) => {
+        expect(ev.hookDetected).toBe(false);
       },
-      {
-        name: "seed=0 mismatch",
-        html: makeFastSmokeGameHtml({ ignoreSeedZero: true }),
-        seed: 0,
-        verify: (ev) => {
-          const bootAssertion = ev.assertions.find((a) => a.id === "boot_no_errors");
-          expect(bootAssertion?.passed).toBe(false);
-          expect(bootAssertion?.message).toMatch(/Seed\/scene mismatch/);
-        },
+    },
+    {
+      name: "seed=0 mismatch",
+      html: makeFastSmokeGameHtml({ ignoreSeedZero: true }),
+      seed: 0,
+      verify: (ev) => {
+        const bootAssertion = ev.assertions.find((a) => a.id === "boot_no_errors");
+        expect(bootAssertion?.passed).toBe(false);
+        expect(bootAssertion?.message).toMatch(/Seed\/scene mismatch/);
       },
-    ];
-
-    for (const c of cases) {
-      const root = await mkdtemp(path.join(os.tmpdir(), "pm-fast-smoke-fail-"));
-      tempDirs.push(root);
-      const artifact = await buildSealedTestArtifact(root, c.html);
-      const evidenceDir = path.join(root, "evidence");
-      const ev = await runner.run({
-        artifact,
-        profile: STRICT_DUAL_VIEWPORT_PROFILE,
-        seed: c.seed ?? 42,
-        startSceneId: "cove-main",
-        evidenceOutputDir: evidenceDir,
-        fastSmoke: true,
-      });
-      expect(ev.promotable, c.name).toBe(false);
-      expect(ev.verificationLevel, c.name).toBe("failed");
-      expect(ev.verificationTrack, c.name).toBe("fast_tweak");
-      expect(ev.needsFullShipCheck, c.name).toBe(true);
-      c.verify(ev);
-    }
-  }, 60_000);
+    },
+  ])("rejects broken tweaks: $name", async (c) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-fast-smoke-fail-"));
+    tempDirs.push(root);
+    const artifact = await buildSealedTestArtifact(root, c.html);
+    const ev = await new PlaywrightPlaytestRunner().run({
+      artifact,
+      profile: STRICT_DUAL_VIEWPORT_PROFILE,
+      seed: c.seed ?? 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(root, "evidence"),
+      fastSmoke: true,
+    });
+    expect(ev.promotable).toBe(false);
+    expect(ev.verificationLevel).toBe("failed");
+    expect(ev.verificationTrack).toBe("fast_tweak");
+    expect(ev.needsFullShipCheck).toBe(true);
+    c.verify(ev);
+  }, 30_000);
 
   it("selects mobile viewport and dispatches real CDP touch events for 9:16 portrait templates (gate-rush)", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pm-fast-smoke-portrait-"));

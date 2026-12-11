@@ -184,8 +184,6 @@ function projectObjectBounds(
   camera: THREE.PerspectiveCamera,
   object: THREE.Object3D,
 ): StageNormalizedRect | undefined {
-  camera.updateMatrixWorld();
-  object.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(object);
   if (box.isEmpty()) return undefined;
   const corner = new THREE.Vector3();
@@ -227,6 +225,14 @@ function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`Missing required DOM node #${id}`);
   return node as T;
+}
+
+function updateText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function updateHidden(node: HTMLElement, hidden: boolean): void {
+  if (node.hidden !== hidden) node.hidden = hidden;
 }
 
 function bootClockworkPilot(): void {
@@ -1220,46 +1226,49 @@ function bootClockworkPilot(): void {
   function syncHud(): void {
     const mech = getMechState();
     const turn = getTurnState();
-    shellEl.dataset.phase = phase;
+    if (shellEl.dataset.phase !== phase) shellEl.dataset.phase = phase;
 
-    menuEl.hidden = phase !== "menu";
-    dialReadoutEl.hidden = phase === "menu";
-    btnHudRestart.hidden = phase !== "playing";
-    controlBarEl.hidden = phase !== "playing";
-    resultEl.hidden = phase !== "cleared" && phase !== "failed";
+    const menuHidden = phase !== "menu";
+    updateHidden(menuEl, menuHidden);
+    updateHidden(dialReadoutEl, !menuHidden);
+    const playControlsHidden = phase !== "playing";
+    updateHidden(btnHudRestart, playControlsHidden);
+    updateHidden(controlBarEl, playControlsHidden);
+    updateHidden(resultEl, phase !== "cleared" && phase !== "failed");
 
-    hudMovesEl.textContent = `${turn.movesUsed}/${turn.moveBudget}`;
+    updateText(hudMovesEl, `${turn.movesUsed}/${turn.moveBudget}`);
     const stepA = mech.steps["gear-a"] ?? 0;
     const stepB = mech.steps["gear-b"] ?? 0;
     const stepL = mech.steps["lock-l"] ?? 0;
-    hudStepsEl.textContent = `${stepA}·${stepB}·${stepL}`;
+    updateText(hudStepsEl, `${stepA}·${stepB}·${stepL}`);
 
     const onCooldown = mech.cooldownTicksRemaining > 0;
     btnGearA.classList.toggle("is-cooldown", onCooldown);
     btnGearB.classList.toggle("is-cooldown", onCooldown);
     btnUndo.classList.toggle("is-urgent", mech.jammed);
-    btnUndo.setAttribute("aria-disabled", String(mech.undoHistory.length === 0));
+    const undoDisabled = String(mech.undoHistory.length === 0);
+    if (btnUndo.getAttribute("aria-disabled") !== undoDisabled) btnUndo.setAttribute("aria-disabled", undoDisabled);
 
     if (phase === "playing" && mech.jammed) {
-      statusBannerEl.hidden = false;
+      updateHidden(statusBannerEl, false);
       statusBannerEl.className = "status-banner is-jammed";
-      statusTextEl.textContent = PRESET.jammedBanner;
+      updateText(statusTextEl, PRESET.jammedBanner);
     } else if (phase === "playing" && mech.recoveryCount > 0 && mech.moveCount > 0 && !mech.jammed) {
-      statusBannerEl.hidden = false;
+      updateHidden(statusBannerEl, false);
       statusBannerEl.className = "status-banner";
-      statusTextEl.textContent = `已撤回解除卡死 · 剩余 ${turn.movesRemaining} 步，对齐目标 (${targetSummary})`;
+      updateText(statusTextEl, `已撤回解除卡死 · 剩余 ${turn.movesRemaining} 步，对齐目标 (${targetSummary})`);
     } else if (phase === "cleared") {
-      statusBannerEl.hidden = false;
+      updateHidden(statusBannerEl, false);
       statusBannerEl.className = "status-banner is-cleared";
-      statusTextEl.textContent = `${PRESET.solvedHeadline} · 用步 ${turn.movesUsed}/${turn.moveBudget}`;
-      resultTitleEl.textContent = PRESET.solvedHeadline;
-      resultDetailEl.textContent = `${PRESET.solvedDetail}（${turn.movesUsed} 步 · ${"★".repeat(turn.starsEarned)}）`;
+      updateText(statusTextEl, `${PRESET.solvedHeadline} · 用步 ${turn.movesUsed}/${turn.moveBudget}`);
+      updateText(resultTitleEl, PRESET.solvedHeadline);
+      updateText(resultDetailEl, `${PRESET.solvedDetail}（${turn.movesUsed} 步 · ${"★".repeat(turn.starsEarned)}）`);
     } else if (phase === "failed") {
-      statusBannerEl.hidden = true;
-      resultTitleEl.textContent = PRESET.failedHeadline;
-      resultDetailEl.textContent = PRESET.failedDetail;
+      updateHidden(statusBannerEl, true);
+      updateText(resultTitleEl, PRESET.failedHeadline);
+      updateText(resultDetailEl, PRESET.failedDetail);
     } else {
-      statusBannerEl.hidden = true;
+      updateHidden(statusBannerEl, true);
     }
   }
 
@@ -1377,6 +1386,7 @@ function bootClockworkPilot(): void {
 
   function buildSceneObjects(includeCamera: boolean): StageDirectEditObject[] {
     syncCameraToViewport();
+    camera.updateMatrixWorld();
     const out: StageDirectEditObject[] = [];
     for (const rec of entityMap.values()) {
       if (!includeCamera && rec.kind === "camera") continue;
@@ -1496,6 +1506,10 @@ function bootClockworkPilot(): void {
     };
   }
 
+  function scoreForRun(solved: boolean, movesRemaining: number, alignedRatio: number): number {
+    return solved ? 100 + movesRemaining * 25 : Math.round(alignedRatio * 60);
+  }
+
   function getSnapshot() {
     const mech = getMechState();
     const turn = getTurnState();
@@ -1528,7 +1542,7 @@ function bootClockworkPilot(): void {
         solved: mech.solved,
         alignedRatio,
         starsEarned: turn.starsEarned,
-        score: mech.solved ? 100 + turn.movesRemaining * 25 : Math.round(alignedRatio * 60),
+        score: scoreForRun(mech.solved, turn.movesRemaining, alignedRatio),
         cameraZoom,
         rendererBackend: "webgl2",
         degraded: false,
@@ -1578,13 +1592,14 @@ function bootClockworkPilot(): void {
       resetRun(seed, autoPlay ?? true);
     },
     getStateSummary: () => {
-      const snap = getSnapshot();
+      const mech = getMechState();
+      const turn = getTurnState();
       return {
-        sceneId: snap.sceneId,
-        seed: snap.seed,
-        phase: snap.phase,
-        tick: snap.tick,
-        score: snap.metrics.score,
+        sceneId: currentSceneId,
+        seed: currentSeed,
+        phase,
+        tick: simTick,
+        score: scoreForRun(mech.solved, turn.movesRemaining, mechCap.computeAlignedRatio(mech)),
         viewport: {
           cssWidth: renderer.domElement.clientWidth || window.innerWidth || 1280,
           cssHeight: renderer.domElement.clientHeight || window.innerHeight || 720,

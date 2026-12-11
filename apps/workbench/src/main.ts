@@ -1359,6 +1359,7 @@ function startWorkbench(): void {
       tuneLive: (patch: Record<string, number | boolean>) => stage.bridge.tune(patch),
       pickAtNormalized: (nx: number, ny: number) => preview.handlePickAtNormalized(nx, ny),
       getLastProjection: () => stage.getLastProjection(),
+      requestStageProjection: () => stage.bridge.requestProjection(),
       getStageBoxRect: () => {
         const r = dom.stageFrameBox.getBoundingClientRect();
         return { left: r.left, top: r.top, width: r.width, height: r.height };

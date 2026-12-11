@@ -1389,6 +1389,9 @@ export async function collectViewportQuality(options: {
     const hasStep = (isCustom3D || isCustom2DOrGodot) && await evaluate("typeof " + hook + ".step === 'function'") === true;
     const hasAuditCapturer = profile.engineId === "three-3d" &&
       await evaluate("typeof window.__pmCaptureGameplayAuditFrame === 'function'") === true;
+    const probe = profile.experienceProbe;
+    const usePuzzleGesture = profile.skeletonId === "clockwork-puzzle-pilot" && hasAuditCapturer &&
+      Boolean(probe?.metric && options.replayRepresentativeAction);
     let automaticStepDisabled = false;
     // Capture playing frame before disabling automatic stepping so live-rAF games render naturally,
     // and fall back to a 1-tick armed step for step-driven renderers that only draw inside step().
@@ -1513,7 +1516,9 @@ export async function collectViewportQuality(options: {
 
     await evaluate("(" + recordQualityWindow.toString() + ")()");
     try {
-      if (replay || hasStep) {
+      // Clockwork's step hook takes a named action. The generic steering object
+      // only advances idle ticks there, so capture its declared gesture below.
+      if ((replay || hasStep) && !usePuzzleGesture) {
         let stepped = 0;
         const target = replay ? 34 : 28;
         while (stepped < target) {
@@ -1534,7 +1539,7 @@ export async function collectViewportQuality(options: {
           await waitFrame();
         }
       }
-      if (!frames.inputExercised && options.withGameplayInput) {
+      if (!usePuzzleGesture && !frames.inputExercised && options.withGameplayInput) {
         if (automaticStepDisabled) {
           await evaluate(hook + ".setAutomaticStep(true)");
           automaticStepDisabled = false;
@@ -1594,10 +1599,10 @@ export async function collectViewportQuality(options: {
       });
       refreshUiLayoutAudit();
     }
-    const probe = profile.experienceProbe;
     if (isCustom3D && hasAuditCapturer && probe?.metric && options.replayRepresentativeAction &&
         (profile.gameplayMode === "generic-interactive" || profile.gameplayMode === "sandbox-pointer") &&
         (!frames.playingPng || !frames.actionPng || !hasGameplayMotion(computeViewportFrameMotionStats(frames.playingPng, frames.actionPng)))) {
+      const canStepPuzzleIdle = usePuzzleGesture && automaticStepDisabled;
       if (automaticStepDisabled) await evaluate(hook + ".setAutomaticStep(true)");
       await evaluate(reset);
       const before = await captureAuditFrame(false);
@@ -1611,21 +1616,33 @@ export async function collectViewportQuality(options: {
             const normalMotion = hasGameplayMotion(computeViewportFrameMotionStats(before.png, action.png));
             let localizedMotion = false;
             if (!normalMotion) {
-              await evaluate(reset);
-              // Sample the same seeded playing state with no input, near the action frame's tick.
-              const targetTick = Math.max(0, action.tick - 2);
-              const reached = await evaluate(`new Promise(resolve => {
-                const deadline = performance.now() + 3500;
-                function check() {
-                  const state = window.__PRESSMAKE__?.getSnapshot?.();
-                  if (!state || state.phase !== "playing" || performance.now() > deadline) return resolve(false);
-                  if (state.tick >= ${targetTick}) return resolve(true);
-                  requestAnimationFrame(check);
+              let idle: AtomicCapture;
+              if (canStepPuzzleIdle) {
+                // Clockwork can render its no-input counterfactual at the exact
+                // live action tick. An rAF poll can skip that tick on a busy GPU.
+                await evaluate(hook + ".setAutomaticStep(false);" + reset);
+                try {
+                  idle = await captureAuditFrame(false, hook + ".step(" + action.tick + ");");
+                } finally {
+                  await evaluate(hook + ".setAutomaticStep(true)");
                 }
-                check();
-              })`);
-              const idle = reached === true ? await captureAuditFrame(false) : undefined;
-              if (idle && idle.seed === action.seed && idle.sceneId === action.sceneId && Math.abs(idle.tick - action.tick) <= 5) {
+              } else {
+                await evaluate(reset);
+                const targetTick = Math.max(0, action.tick - 2);
+                const reached = await evaluate(`new Promise(resolve => {
+                  const deadline = performance.now() + 3500;
+                  function check() {
+                    const state = window.__PRESSMAKE__?.getSnapshot?.();
+                    if (!state || state.phase !== "playing" || performance.now() > deadline) return resolve(false);
+                    if (state.tick >= ${targetTick}) return resolve(true);
+                    requestAnimationFrame(check);
+                  }
+                  check();
+                })`);
+                idle = reached === true ? await captureAuditFrame(false) : undefined;
+              }
+              const maxIdleTickGap = canStepPuzzleIdle ? 0 : 5;
+              if (idle && idle.seed === action.seed && idle.sceneId === action.sceneId && Math.abs(idle.tick - action.tick) <= maxIdleTickGap) {
                 const motionStats = measureMotionAgainstIdle(before.png, action.png, idle.png);
                 localizedMotion = motionStats !== undefined && isFocusedLocalizedInteraction({
                   inputExercised: true,

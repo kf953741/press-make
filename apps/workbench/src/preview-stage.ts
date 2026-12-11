@@ -474,6 +474,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     getMountGeneration: () => stage.getMountGeneration(),
     getCurrentPreview: () => stage.getCurrentPreview(),
     readBridgeFrame: () => stage.bridge.readPointEditFrame(),
+    readBridgeFrameWithHit: (normX, normY) => stage.bridge.readPointEditFrameWithHit({ normX, normY }),
     pickBridgeObject: (normX, normY, frame) => stage.bridge.pick(normX, normY, frame),
     captureStageFrame: async (rect) => {
       // Allow the stage-only visibility change to reach the compositor.

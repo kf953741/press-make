@@ -26,6 +26,7 @@ import {
   validatePointEditResolutionScope,
   type PointEditCropCanvasLike,
   type StagePointEditAttachmentResult,
+  type StagePointEditControllerDeps,
 } from "./stage-point-edit.js";
 import { CreatorSessionClient } from "./session/creator-session-client.js";
 import type { SingleStageController } from "./stage-controller.js";
@@ -362,7 +363,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
   // RED-TEAM #1: Stale generation / project switch mid-drag
   // =========================================================================
   describe("Red-Team #1: stale mountGeneration & project switch mid-drag discard", () => {
-    function buildControllerHarness() {
+    function buildControllerHarness(readBridgeFrameWithHit?: StagePointEditControllerDeps["readBridgeFrameWithHit"]) {
       const overlay = new FakeElement();
       overlay.classList.add("hidden");
       const frameCanvas = new FakeElement();
@@ -402,6 +403,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       );
       const onAttachSample = vi.fn((_result: StagePointEditAttachmentResult) => true);
       const showToast = vi.fn();
+      const readBridgeFrame = vi.fn(async () => currentProjection);
       const { createCanvas } = makeFakeCropCanvasFactory();
 
       const controller = createStagePointEditController({
@@ -418,7 +420,8 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         getActiveTab: () => activeTab,
         getMountGeneration: () => mountGeneration,
         getCurrentPreview: () => currentPreview,
-        readBridgeFrame: async () => currentProjection,
+        readBridgeFrame,
+        ...(readBridgeFrameWithHit ? { readBridgeFrameWithHit } : {}),
         pickBridgeObject,
         captureStageFrame,
         onAttachSample,
@@ -439,6 +442,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         onAttachSample,
         showToast,
         captureStageFrame,
+        readBridgeFrame,
         pickBridgeObject,
         getProjection: () => currentProjection,
         resolveCapture: async (v: string | null) => {
@@ -579,6 +583,45 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
       expect(h.pickBridgeObject).not.toHaveBeenCalled();
       expect(h.onAttachSample).not.toHaveBeenCalled();
       expect(h.showToast).toHaveBeenCalledWith("画面或项目已变化，请重新选取。", 3200);
+      h.controller.dispose();
+    });
+
+    it("checks another real projection after a missing post-capture frame and rejects a changed viewport", async () => {
+      const h = buildControllerHarness();
+      const projection = h.getProjection()!;
+      h.readBridgeFrame.mockResolvedValueOnce(projection).mockResolvedValueOnce(null);
+      const opening = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+      expect(h.readBridgeFrame).toHaveBeenCalledTimes(3);
+      h.controller.cancel();
+
+      h.readBridgeFrame.mockResolvedValueOnce(projection).mockResolvedValueOnce(null).mockResolvedValueOnce({
+        ...projection,
+        viewport: { ...projection.viewport, contentRect: { x: 0, y: 0, width: 799, height: 450 } },
+      });
+      const openingChangedViewport = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await openingChangedViewport).toBe(false);
+      expect(h.onAttachSample).not.toHaveBeenCalled();
+      h.controller.dispose();
+    });
+
+    it("recovers an unanswered point hit using a fresh frame without sending legacy tick probes", async () => {
+      const readHit = vi.fn<NonNullable<StagePointEditControllerDeps["readBridgeFrameWithHit"]>>();
+      const h = buildControllerHarness(readHit);
+      const projected = h.getProjection()!;
+      readHit.mockResolvedValueOnce(null).mockResolvedValueOnce({ frame: projected, hit: projected.objects[0]! });
+      const opening = h.controller.open();
+      await h.resolveCapture(VALID_PNG_DATA_URL);
+      expect(await opening).toBe(true);
+
+      h.overlay.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 500, clientY: 285 });
+      h.overlay.dispatch("pointerup", { pointerId: 1, clientX: 500, clientY: 285 });
+      await vi.waitFor(() => expect(h.onAttachSample).toHaveBeenCalledTimes(1));
+      expect(readHit.mock.calls).toEqual([[0.5, 0.5], [0.5, 0.5]]);
+      expect(h.pickBridgeObject).not.toHaveBeenCalled();
+      expect(h.onAttachSample.mock.calls[0]![0].verifiedEntityBinding?.entityId).toBe("hero_mech");
       h.controller.dispose();
     });
 
@@ -1611,7 +1654,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
         async (
           objectId: string,
           patch: Record<string, EditPatchValue>,
-          meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+          meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart"; verifyProjection?: boolean },
         ) => {
           if (ackFault === "missing") return null;
           if (ackFault === "stage_patch_throws") throw new Error("IPC bridge disconnected");
@@ -1625,6 +1668,7 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
             props: patch,
             appliedRevision: meta.documentRevision,
             applyPolicy: meta.applyPolicy,
+            ...(meta.verifyProjection ? { projection: buildFrame() } : {}),
             ack: {
               ok: true,
               operationId: ackFault === "forged" ? "forged-op" : meta.operationId,
@@ -2561,26 +2605,27 @@ describe("Batch 1A Stage Point-and-Edit ('指哪改哪')", () => {
           async (
             objectId: string,
             patch: Record<string, EditPatchValue>,
-            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart" },
+            meta: { documentRevision: number; operationId: string; applyPolicy: "live" | "next_restart"; verifyProjection?: boolean },
           ) => {
             runtimeFrame = { ...runtimeFrame, appliedRevision: meta.documentRevision,
               objects: [{ ...heroStageObj, props: { ...heroStageObj.props, ...patch } }] };
             return {
-            ok: true,
-            objectId,
-            appliedKeys: Object.keys(patch),
-            rejectedKeys: [],
-            props: patch,
-            appliedRevision: meta.documentRevision,
-            applyPolicy: meta.applyPolicy,
-            ack: {
               ok: true,
-              operationId: meta.operationId,
+              objectId,
+              appliedKeys: Object.keys(patch),
+              rejectedKeys: [],
+              props: patch,
               appliedRevision: meta.documentRevision,
-              entityId: objectId,
-              appliedProps: patch,
               applyPolicy: meta.applyPolicy,
-            },
+              ...(meta.verifyProjection ? { projection: runtimeFrame } : {}),
+              ack: {
+                ok: true,
+                operationId: meta.operationId,
+                appliedRevision: meta.documentRevision,
+                entityId: objectId,
+                appliedProps: patch,
+                applyPolicy: meta.applyPolicy,
+              },
             };
           },
         ),

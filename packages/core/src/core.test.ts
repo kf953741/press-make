@@ -614,6 +614,31 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it("keeps a new project leased until its durable baseline and session are registered together", async () => {
+    const projectId = "initializing-project";
+    const leaseId = "maint-init-test";
+    ledger.createProject({ ...project, projectId }, undefined, leaseId);
+    await writeFile(path.join(workspaceDir, "index.html"), "<html>Baseline</html>");
+    const { sourceRev } = await store.snapshotSource(workspaceDir);
+    const baseline = await makeFakeSession().exportSnapshot();
+    const observer = new LocalLedger(path.join(tempRoot, "ledger.sqlite"));
+    try {
+      expect(() => observer.acquireMaintenanceLease(projectId)).toThrow(LedgerConflictError);
+      expect(() => ledger.completeProjectInitialization(projectId, "stale-lease", sourceRev, baseline)).toThrow(LedgerConflictError);
+      expect(observer.getProjectSyncState(projectId)).toMatchObject({
+        activeAttemptId: leaseId, baselineSourceRev: null, baselineSessionSnapshot: null,
+      });
+
+      ledger.completeProjectInitialization(projectId, leaseId, sourceRev, baseline);
+      expect(observer.getProjectSyncState(projectId)).toMatchObject({
+        activeAttemptId: null, activeOwnerPid: null, baselineSourceRev: sourceRev, baselineSessionSnapshot: baseline,
+      });
+      expect(() => ledger.completeProjectInitialization(projectId, leaseId, sourceRev, baseline)).toThrow(LedgerConflictError);
+    } finally {
+      observer.close();
+    }
+  });
+
   it.each(["three-3d", "godot-4", "phaser-2d"] as const)("scopes model production to 3D-capable execution prompts (%s)", async (engineId) => {
     const meta: ProjectMeta = { ...project, engineId, projectId: "prompt-test", skeletonId: "blank" };
     ledger.createProject(meta);

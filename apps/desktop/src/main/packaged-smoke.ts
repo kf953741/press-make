@@ -5,7 +5,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
-import { BrowserWindow, app, session, type Session } from "electron";
+import { BrowserWindow, app, nativeImage, session, type NativeImage, type Session } from "electron";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -523,6 +523,30 @@ async function readMarkerProjectJson(workspaceDir: string): Promise<{ projectId?
   }
 }
 
+async function dispatchTrustedClick(win: BrowserWindow, x: number, y: number): Promise<void> {
+  const devtools = win.webContents.debugger;
+  await devtools.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await devtools.sendCommand("Input.dispatchMouseEvent", {
+    type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1,
+  });
+  await devtools.sendCommand("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1,
+  });
+}
+
+function workspaceFrameHasMarker(image: NativeImage, cssWidth: number, markerLeft: number, markerTop = 8): boolean {
+  const scale = image.getSize().width / cssWidth;
+  if (image.isEmpty() || scale <= 0) return false;
+  const y = Math.floor((markerTop + 6) * scale);
+  const magenta = image.crop({ x: Math.floor((markerLeft + 6) * scale), y, width: 1, height: 1 }).toBitmap();
+  const green = image.crop({ x: Math.floor((markerLeft + 18) * scale), y, width: 1, height: 1 }).toBitmap();
+  // Accept the display profile's conversion of the two marker colors.
+  return magenta[0]! > 150 && magenta[1]! < 120 && magenta[2]! > 150 &&
+    green[0]! < 130 && green[1]! > 160 && green[2]! < 150;
+}
+
+let nextWorkspaceMarkerLeft = 8;
+
 async function measureInstantEntryInWindow(
   win: BrowserWindow,
   opts: {
@@ -545,8 +569,16 @@ async function measureInstantEntryInWindow(
   previewRev: number | null;
 }> {
   win.focus();
+  const contents = win.webContents;
+  const verifyOffscreenPaint = process.platform === "darwin" && contents.isOffscreen();
+  const verifyColdHomeBitmap = verifyOffscreenPaint && opts.label === "cold-keyless-2d";
+  const homeMarkerRect = { x: 12, y: 36, width: 24, height: 12 };
+  // Retain a distinct marker location even when a sample reloads the Workbench.
+  const markerLeft = nextWorkspaceMarkerLeft;
+  nextWorkspaceMarkerLeft += 32;
   const inputPoint = (await win.webContents.executeJavaScript(`(async () => {
     const opts = ${JSON.stringify(opts)};
+    const markerLeft = ${markerLeft};
     const appWin = document.getElementById("appWindow");
     if (opts.returnHomeFirst && appWin?.getAttribute("data-surface") !== "home") {
       document.getElementById("btn-rail-home")?.click();
@@ -599,6 +631,51 @@ async function measureInstantEntryInWindow(
         appWin?.getAttribute("data-surface") + " buttonDisabled=" + createBtn.disabled);
     }
     targetEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    if (opts.submitWithEnter) input.focus();
+    // Start with a presented Home form. On macOS two rAF callbacks can run
+    // before the offscreen compositor has delivered its first frame.
+    const homePaintStartedAt = performance.now();
+    const homePainted = await new Promise((resolve) => {
+      let frame;
+      let observer;
+      let marker;
+      const finish = (ready) => {
+        clearTimeout(timer);
+        if (frame !== undefined) cancelAnimationFrame(frame);
+        observer?.disconnect();
+        if (!ready || !${verifyColdHomeBitmap}) marker?.remove();
+        resolve(ready);
+      };
+      const timer = setTimeout(() => finish(false), Math.max(0, readyDeadline - performance.now()));
+      if (${process.platform === "darwin"}) {
+        marker = document.createElement("span");
+        marker.setAttribute("aria-hidden", "true");
+        marker.setAttribute("elementtiming", "pm-smoke-home-ready");
+        marker.textContent = "PM";
+        if (${verifyColdHomeBitmap}) {
+          marker.id = "pm-smoke-home-presented";
+          marker.style.cssText = "position:fixed;left:${homeMarkerRect.x}px;top:${homeMarkerRect.y}px;" +
+            "width:${homeMarkerRect.width}px;height:${homeMarkerRect.height}px;" +
+            "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646;" +
+            "font:4px/4px sans-serif;color:#111";
+        } else {
+          marker.style.cssText = "position:fixed;left:12px;top:8px;pointer-events:none;z-index:2147483646;color:white;font:6px sans-serif";
+        }
+        observer = new PerformanceObserver((list) => {
+          if (list.getEntries().some((entry) => entry.element === marker && entry.presentationTime > 0)) finish(true);
+        });
+        observer.observe({ type: "element" });
+        document.body.append(marker);
+      } else {
+        frame = requestAnimationFrame(() => {
+          frame = requestAnimationFrame(() => finish(true));
+        });
+      }
+    });
+    if (!homePainted || !isHomeSubmitReady()) {
+      throw new Error("Item 95 " + opts.label + ": Home form did not paint before the trusted input");
+    }
+    const homePaintWaitMs = Math.round((performance.now() - homePaintStartedAt) * 100) / 100;
     const previous = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
     const rect = createBtn.getBoundingClientRect();
     const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -615,6 +692,9 @@ async function measureInstantEntryInWindow(
       let settled = false;
       let workspacePaintTimeout = null;
       let workspaceFrame = null;
+      let workspaceObserver = null;
+      let elementObserver = null;
+      let marker = null;
       const onError = (ev) => {
         lastError = String(ev?.error?.message || ev?.message || "window error");
       };
@@ -671,6 +751,8 @@ async function measureInstantEntryInWindow(
         clearTimeout(trustedInputTimeout);
         if (workspacePaintTimeout !== null) clearTimeout(workspacePaintTimeout);
         if (workspaceFrame !== null) cancelAnimationFrame(workspaceFrame);
+        workspaceObserver?.disconnect();
+        elementObserver?.disconnect();
         trigger.removeEventListener(triggerType, start, true);
         heroForm?.removeEventListener("submit", onFormSubmit, true);
         window.removeEventListener("error", onError);
@@ -696,38 +778,90 @@ async function measureInstantEntryInWindow(
         clearTimeout(trustedInputTimeout);
         trigger.removeEventListener(triggerType, start, true);
         t0 = performance.now();
+        let lastFrameAtMs = t0;
+        let longestFrameGapMs = 0;
         const deadline = t0 + 5000;
         workspacePaintTimeout = setTimeout(() => fail("Timed out waiting for instant workspace paint:"), 5000);
-        const pollFrame = () => {
-          if (settled) return;
-          rafCount += 1;
+        const inspectWorkspace = () => {
+          if (settled || marker) return;
           const ws = document.getElementById("creator-workspace");
           const topName = document.getElementById("top-project-name")?.textContent?.trim();
-          const chatRect = document.querySelector("#creator-workspace .chat-pane")?.getBoundingClientRect();
-          const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
-          const identity = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
           if (
             appWin?.getAttribute("data-surface") === "workspace" &&
             ws &&
             !ws.hidden &&
             !ws.hasAttribute("inert") &&
-            topName === opts.expectedTitle &&
-            identity?.id && identity.id !== previous?.id &&
-            identity.name === opts.expectedTitle && identity.previewRev === null &&
-            (chatRect?.width ?? 0) > 100 &&
-            (chatRect?.height ?? 0) > 100 &&
-            (stageRect?.width ?? 0) > 100 &&
-            (stageRect?.height ?? 0) > 100
+            topName === opts.expectedTitle
           ) {
-            succeed({ ms: Math.round((performance.now() - t0) * 100) / 100, identity });
-            return;
+            // Avoid forcing layout or cloning the Workbench state while the form
+            // is still creating the project. Check both panes on the candidate frame.
+            const chatRect = ws.querySelector(".chat-pane")?.getBoundingClientRect();
+            const stageRect = document.getElementById("stage-pane")?.getBoundingClientRect();
+            const identity = window.__PM_WORKBENCH_TEST__?.getState()?.projectIdentity;
+            if (
+              identity?.id && identity.id !== previous?.id &&
+              identity.name === opts.expectedTitle && identity.previewRev === null &&
+              (chatRect?.width ?? 0) > 100 &&
+              (chatRect?.height ?? 0) > 100 &&
+              (stageRect?.width ?? 0) > 100 &&
+              (stageRect?.height ?? 0) > 100
+            ) {
+              // Only a frame of the verified workspace can display this marker.
+              const domReadyMs = performance.now() - t0;
+              marker = document.createElement("div");
+              marker.id = "pm-smoke-workspace-presented";
+              marker.setAttribute("aria-hidden", "true");
+              marker.setAttribute("elementtiming", "pm-workspace-" + markerLeft);
+              marker.textContent = "PM";
+              marker.style.cssText = "position:fixed;left:" + markerLeft + "px;top:8px;width:24px;height:12px;" +
+                "background:linear-gradient(90deg,#ff00ff 50%,#00ff00 50%);pointer-events:none;z-index:2147483646;" +
+                "font:4px/4px sans-serif;color:#111";
+              // Chromium timestamps the presentation itself. Read the raster
+              // afterward to avoid copying every compositor frame during the gate.
+              elementObserver = new PerformanceObserver((list) => {
+                const entry = list.getEntries().find((item) => item.element === marker);
+                if (!entry || !(entry.presentationTime > 0)) return;
+                const presentedMs = entry.presentationTime - t0;
+                if (presentedMs + 1 < domReadyMs) {
+                  fail("Workspace presentation preceded verified layout:");
+                  return;
+                }
+                // The first read can reach the compositor before this frame.
+                window.__pmRequestSmokeWorkspaceFrame?.("readback");
+                succeed({ presentedMs, paintMs: entry.paintTime > 0 ? entry.paintTime - t0 : null,
+                  domReadyMs, inputAtMs: performance.timeOrigin + t0,
+                  identity, rafCount, longestFrameGapMs });
+              });
+              elementObserver.observe({ type: "element" });
+              document.body.append(marker);
+              const requestSmokeFrame = window.__pmRequestSmokeWorkspaceFrame;
+              if (requestSmokeFrame) {
+                requestSmokeFrame("ready");
+                requestAnimationFrame(() => {
+                  if (marker.isConnected) requestSmokeFrame("readback");
+                });
+              }
+              return;
+            }
           }
           if (performance.now() > deadline) {
             fail("Timed out waiting for instant workspace paint:");
             return;
           }
-          workspaceFrame = requestAnimationFrame(pollFrame);
         };
+        const pollFrame = () => {
+          if (settled) return;
+          rafCount += 1;
+          const now = performance.now();
+          longestFrameGapMs = Math.max(longestFrameGapMs, now - lastFrameAtMs);
+          lastFrameAtMs = now;
+          inspectWorkspace();
+          if (!settled && !marker) workspaceFrame = requestAnimationFrame(pollFrame);
+        };
+        if (appWin) {
+          workspaceObserver = new MutationObserver(inspectWorkspace);
+          workspaceObserver.observe(appWin, { attributes: true, childList: true, characterData: true, subtree: true });
+        }
         workspaceFrame = requestAnimationFrame(pollFrame);
       };
       window.addEventListener("error", onError);
@@ -736,43 +870,91 @@ async function measureInstantEntryInWindow(
       trigger.addEventListener(triggerType, start, true);
     });
     window.__pmItem95WorkspaceFrame.catch(() => {});
-    if (opts.submitWithEnter) input.focus();
-    return clickPoint;
-  })()`)) as { x: number; y: number };
+    return { ...clickPoint, viewportWidth: innerWidth, homePaintWaitMs };
+  })()`)) as { x: number; y: number; viewportWidth: number; homePaintWaitMs: number };
 
-  const devtools = win.webContents.debugger;
+  let homeBitmapWaitMs: number | undefined;
+  if (verifyColdHomeBitmap) {
+    // Start from the Home bitmap the compositor actually delivered on a fresh launch.
+    const started = performance.now();
+    try {
+      const image = await contents.capturePage(homeMarkerRect, { stayHidden: true });
+      if (!workspaceFrameHasMarker(image, homeMarkerRect.width, 0, 0)) {
+        throw new Error("Item 95 cold launch did not deliver a bitmap of the visible Home form");
+      }
+      homeBitmapWaitMs = Math.round((performance.now() - started) * 100) / 100;
+    } finally {
+      await contents.executeJavaScript('document.getElementById("pm-smoke-home-presented")?.remove()').catch(() => {});
+    }
+  }
+  const devtools = contents.debugger;
   devtools.attach("1.3");
+  type WorkspaceBitmap = { timestamp: number; source: "offscreen-paint" | "offscreen-readback" | "compositor-screenshot" };
+  let paintTimeout: NodeJS.Timeout | undefined;
+  let finishPaint: ((bitmap: WorkspaceBitmap) => void) | undefined;
+  const paintedAt = verifyOffscreenPaint ? new Promise<WorkspaceBitmap>((resolve, reject) => {
+    finishPaint = resolve;
+    paintTimeout = setTimeout(() => reject(new Error("No verified offscreen Workspace bitmap within the smoke deadline")), 5000);
+  }) : undefined;
+  void paintedAt?.catch(() => {});
+  const markerRect = { x: markerLeft, y: 8, width: 24, height: 12 };
+  const observeWorkspaceBitmap = (image: NativeImage, source: WorkspaceBitmap["source"]) => {
+    const timestamp = performance.timeOrigin + performance.now();
+    if (!finishPaint) return;
+    const hasMarker = source === "offscreen-paint"
+      ? workspaceFrameHasMarker(image, inputPoint.viewportWidth, markerLeft)
+      : workspaceFrameHasMarker(image, markerRect.width, 0, 0);
+    if (!hasMarker) return;
+    contents.off("paint", onWorkspacePaint);
+    clearTimeout(paintTimeout);
+    finishPaint({ timestamp, source });
+    finishPaint = undefined;
+  };
+  const onWorkspacePaint = (_event: unknown, _dirty: unknown, image: NativeImage) => {
+    observeWorkspaceBitmap(image, "offscreen-paint");
+  };
+  const requestWorkspaceFrame = (_event: unknown, method: string, params: { name?: string; payload?: string }) => {
+    if (method !== "Runtime.bindingCalled" || params.name !== "__pmRequestSmokeWorkspaceFrame" ||
+        win.isDestroyed() || !finishPaint) return;
+    if (params.payload === "ready") {
+      // The newly laid out Workspace and its marker already invalidate the surface.
+      contents.on("paint", onWorkspacePaint);
+      if (verifyColdHomeBitmap) {
+        // Observe the cold marked region directly on Chromium's surface while
+        // Electron independently delivers its full offscreen paint event.
+        void devtools.sendCommand("Page.captureScreenshot", {
+          format: "png", fromSurface: true, optimizeForSpeed: true,
+          clip: { ...markerRect, scale: 1 },
+        }).then(({ data }) => {
+          if (!finishPaint || typeof data !== "string") return;
+          observeWorkspaceBitmap(nativeImage.createFromBuffer(Buffer.from(data, "base64")), "compositor-screenshot");
+        }).catch(() => {});
+      }
+    } else if (params.payload === "readback") {
+      // Read only the marked region to avoid another full-surface copy. A
+      // stale read still contains Home and is rejected by the pixel check.
+      void contents.capturePage(markerRect, { stayHidden: true })
+        .then((image) => observeWorkspaceBitmap(image, "offscreen-readback"), () => {});
+    }
+  };
   try {
+    if (verifyOffscreenPaint) {
+      devtools.on("message", requestWorkspaceFrame);
+      await devtools.sendCommand("Runtime.addBinding", { name: "__pmRequestSmokeWorkspaceFrame" });
+    }
     await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
     if (opts.submitWithEnter) {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
       await devtools.sendCommand("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
     } else {
-      const x = Math.round(inputPoint.x);
-      const y = Math.round(inputPoint.y);
-      await devtools.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-      await devtools.sendCommand("Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x,
-        y,
-        button: "left",
-        buttons: 1,
-        clickCount: 1,
-      });
-      await devtools.sendCommand("Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x,
-        y,
-        button: "left",
-        buttons: 0,
-        clickCount: 1,
-      });
+      await dispatchTrustedClick(win, Math.round(inputPoint.x), Math.round(inputPoint.y));
     }
-    return await win.webContents.executeJavaScript(`(async () => {
+    const resultPromise = win.webContents.executeJavaScript(`(async () => {
       const pendingFrame = window.__pmItem95WorkspaceFrame;
       delete window.__pmItem95WorkspaceFrame;
-      const { ms: workspaceMs, identity } = await pendingFrame;
+      const { presentedMs, paintMs, domReadyMs, inputAtMs, identity, rafCount, longestFrameGapMs } = await pendingFrame;
+      const phases = window.__PM_WORKBENCH_TEST__?.getState()?.instantCreateTimings?.latest;
       const snap = await window.pressmakeDesktop.getProjectState();
       if (!snap) throw new Error("Expected active project snapshot after instant workspace paint");
       if (snap.project.projectId !== identity.id || snap.projectSessionId !== identity.sessionId ||
@@ -780,7 +962,12 @@ async function measureInstantEntryInWindow(
         throw new Error("Active project does not match the v0 shown in the first Workspace frame");
       }
       return {
-        workspaceMs,
+        workspaceMs: Math.round(presentedMs * 100) / 100,
+        inputAtMs,
+        timings: { plannerMs: phases?.plannerMs, createIpcMs: phases?.createIpcMs,
+          paintMs: paintMs === null ? null : Math.round(paintMs * 100) / 100,
+          rafCount, longestFrameGapMs: Math.round(longestFrameGapMs * 100) / 100,
+          domReadyMs: Math.round(domReadyMs * 100) / 100 },
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
         workspaceDir: snap.workspaceDir,
@@ -788,8 +975,46 @@ async function measureInstantEntryInWindow(
         name: snap.project.name,
         previewRev: snap.pointers.previewRev,
       };
-    })()`);
+    })()`) as Promise<{
+      workspaceMs: number;
+      inputAtMs: number;
+      projectId: string;
+      projectSessionId: string;
+      workspaceDir: string;
+      engineId: string;
+      name: string;
+      previewRev: number | null;
+      timings: { plannerMs?: number; createIpcMs?: number; paintMs: number | null; rafCount: number; longestFrameGapMs: number; domReadyMs: number };
+    }>;
+    const [{ inputAtMs, ...result }, offscreenBitmap] = await Promise.all([resultPromise, paintedAt]);
+    if (offscreenBitmap !== undefined) {
+      const workspaceMs = Math.round((offscreenBitmap.timestamp - inputAtMs) * 100) / 100;
+      if (workspaceMs + 1 < result.timings.domReadyMs) {
+        throw new Error(`Item 95 ${opts.label}: offscreen Workspace bitmap preceded verified layout`);
+      }
+      console.log(`[item95] ${opts.label}: ${workspaceMs}ms ${JSON.stringify({
+        homePaintWaitMs: inputPoint.homePaintWaitMs, homeBitmapWaitMs, ...result.timings,
+        bitmapSource: offscreenBitmap.source, chromiumPresentationMs: result.workspaceMs,
+      })}`);
+      return { ...result, workspaceMs };
+    }
+    const bitmap = await win.webContents.capturePage(undefined, { stayHidden: true });
+    if (!workspaceFrameHasMarker(bitmap, inputPoint.viewportWidth, markerLeft)) {
+      throw new Error(`Item 95 ${opts.label}: the presented workspace marker was missing from the renderer bitmap`);
+    }
+    const bitmapAtMs = Math.round((performance.timeOrigin + performance.now() - inputAtMs) * 100) / 100;
+    console.log(`[item95] ${opts.label}: ${result.workspaceMs}ms ${JSON.stringify({
+      homePaintWaitMs: inputPoint.homePaintWaitMs, ...result.timings, bitmapAtMs,
+    })}`);
+    return result;
   } finally {
+    finishPaint = undefined;
+    clearTimeout(paintTimeout);
+    if (!contents.isDestroyed()) contents.off("paint", onWorkspacePaint);
+    devtools.removeListener("message", requestWorkspaceFrame);
+    if (!win.isDestroyed()) {
+      await win.webContents.executeJavaScript('document.getElementById("pm-smoke-workspace-presented")?.remove()').catch(() => {});
+    }
     if (devtools.isAttached()) {
       await devtools.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
       if (devtools.isAttached()) devtools.detach();
@@ -799,54 +1024,12 @@ async function measureInstantEntryInWindow(
 
 async function openItem95PersistentWindow(params: PackagedSmokeVerificationParams): Promise<{
   win: BrowserWindow;
-  sess: Session;
   dispose: () => Promise<void>;
 }> {
-  // Keep the hidden bootstrap window alive until app.exit; closing the last window quits on Windows.
-  params.ipc.dispose();
-  const sess = session.fromPartition("persist:pressmake-workbench-item95");
-  params.lockWorkbenchSession(sess, () => null);
-  params.registerWorkbenchProtocol(sess, params.rendererDir);
-  // Offscreen rendering (OSR) with 60Hz frame pacing prevents Windows hidden-HWND 1Hz rAF
-  // throttling and 1024x768 work-area viewport clamping while staying invisible (`show: false`).
-  const win = new BrowserWindow({
-    show: false,
-    width: 1360,
-    height: 860,
-    useContentSize: true,
-    enableLargerThanScreen: true,
-    paintWhenInitiallyHidden: true,
-    title: "Press Make",
-    backgroundColor: "#121212",
-    webPreferences: {
-      session: sess,
-      preload: params.preloadPath,
-      offscreen: {
-        useSharedTexture: false,
-        deviceScaleFactor: 1,
-      },
-      webgl: !params.forceCanvas2d,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      backgroundThrottling: false,
-    },
-  });
-  win.setContentSize(1360, 860);
-  win.webContents.setFrameRate(60);
-  win.webContents.setAudioMuted(true);
-  const ipc = params.registerDesktopIpc({
-    mainWindow: win,
-    worker: params.worker,
-    secretStore: params.secretStore,
-    aiRuntime: params.aiRuntime,
-    managedProjectsRoot: params.managedProjectsRoot,
-    isPackaged: params.isPackaged,
-    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
-  });
+  const win = params.win;
+  const sess = win.webContents.session;
   const dispose = async () => {
-    ipc.dispose();
+    params.ipc.dispose();
     if (!win.isDestroyed()) win.destroy();
     sess.flushStorageData();
     await new Promise((r) => setTimeout(r, 150));
@@ -860,7 +1043,6 @@ async function openItem95PersistentWindow(params: PackagedSmokeVerificationParam
   }
   return {
     win,
-    sess,
     dispose,
   };
 }
@@ -886,6 +1068,14 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
       enhancePromptCalls += 1;
       throw new Error("Item 95 instant original must NEVER call enhancePrompt");
     }
+    if (method === "createProject") {
+      const startedAt = performance.now();
+      try {
+        return await origWorkerCall<T>(method, reqParams, timeoutMs);
+      } finally {
+        console.log(`[item95] project creation worker: ${Math.round((performance.now() - startedAt) * 100) / 100}ms`);
+      }
+    }
     return origWorkerCall<T>(method, reqParams, timeoutMs);
   }) as typeof params.worker.call;
   params.aiRuntime.runAgentTurn = async (turn) => {
@@ -893,7 +1083,7 @@ async function runItem95Phase1Smoke(params: PackagedSmokeVerificationParams): Pr
     throw new Error(`Unexpected keyless runAgentTurn before connected sample (attempt=${turn.request.attemptId})`);
   };
 
-  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  let persistHandle: Awaited<ReturnType<typeof openItem95PersistentWindow>> | null = null;
   try {
     persistHandle = await openItem95PersistentWindow(params);
     const win = persistHandle.win;
@@ -1332,7 +1522,7 @@ async function runItem95Phase2Smoke(params: PackagedSmokeVerificationParams): Pr
     bootAgentTurnCalls += 1;
     throw new Error("Phase 2 restart must NEVER auto-call runAgentTurn");
   };
-  let persistHandle: { win: BrowserWindow; sess: Session; dispose: () => Promise<void> } | null = null;
+  let persistHandle: Awaited<ReturnType<typeof openItem95PersistentWindow>> | null = null;
   try {
     if (!expectPath) throw new Error("Missing PRESSMAKE_SMOKE_ITEM95_EXPECT");
     const phase1 = JSON.parse(await readFile(expectPath, "utf8")) as Item95Phase1Report;
@@ -1548,10 +1738,10 @@ export async function runPackagedSmokeVerification(
   const redactSmokeError = (message: string) => params.redactSensitiveText(message, smokeSecrets);
 
   const checks: Record<string, { ok: boolean; detail: string }> = {};
-  const record = (name: string, ok: boolean, detail: string) => {
+  const record = (name: string, ok: boolean, detail: string, abortOnFailure = true) => {
     checks[name] = { ok, detail };
     traceStep(`${ok ? "PASS" : "FAIL"} ${name}: ${detail}`);
-    if (!ok) {
+    if (!ok && abortOnFailure) {
       throw new Error(`Smoke check "${name}" failed: ${detail}`);
     }
   };
@@ -1598,6 +1788,114 @@ export async function runPackagedSmokeVerification(
         !rendererProbe.hasProcess,
       JSON.stringify(rendererProbe),
     );
+
+    // The desktop launcher can run these phases before it starts this process
+    // so the timed renderer has its own Electron compositor.
+    const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
+    const isolatedReports = process.env.PRESSMAKE_SMOKE_ITEM95_REPORT_DIR;
+    const workbenchUrl = isolatedReports ? undefined : params.win.webContents.getURL();
+    const item95Root = isolatedReports ?? path.join(smokeTempRoot, "item95-e2e");
+    const item95UserData = path.join(item95Root, "userData");
+    const item95Projects = path.join(item95Root, "projects");
+    const phase1Out = path.join(item95Root, "phase1-report.json");
+    const phase2Out = path.join(item95Root, "phase2-report.json");
+    let phase1Exit = 0;
+    if (!isolatedReports) {
+      await params.win.loadURL("about:blank");
+      await Promise.all([
+        mkdir(item95UserData, { recursive: true }),
+        mkdir(item95Projects, { recursive: true }),
+      ]);
+      phase1Exit = await spawnItem95SmokeChild({
+        isPackaged: params.isPackaged,
+        phase: "phase1",
+        userDataDir: item95UserData,
+        projectsRoot: item95Projects,
+        reportPath: phase1Out,
+      });
+    }
+    const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
+    if (phase1Exit !== 0 || !phase1Report.ok) {
+      throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
+    }
+    const phase2Exit = isolatedReports ? 0 : await spawnItem95SmokeChild({
+      isPackaged: params.isPackaged,
+      phase: "phase2",
+      userDataDir: item95UserData,
+      projectsRoot: item95Projects,
+      reportPath: phase2Out,
+      expectPath: phase1Out,
+    });
+    const phase2Report = JSON.parse(await readFile(phase2Out, "utf8")) as Item95Phase2Report;
+    if (phase2Exit !== 0 || !phase2Report.ok) {
+      throw new Error(`Item 95 phase2 failed (exit=${phase2Exit}): ${phase2Report.error ?? "unknown"}`);
+    }
+    const rawMs = phase1Report.samples.map((s) => s.workspaceMs);
+    const sortedMs = [...rawMs].sort((a, b) => a - b);
+    const maxMs = sortedMs.at(-1) ?? Infinity;
+    const p50Ms = computeSmokePercentile(sortedMs, 0.5);
+    const p95Ms = computeSmokePercentile(sortedMs, 0.95);
+    const allUnder1000ms = rawMs.length >= 6 && rawMs.every((ms) => ms > 0 && ms < 1000);
+    const f1Samples = phase1Report.samples.filter((s) => s.label.includes("f1"));
+    const f1RoutingOk = f1Samples.length >= 2 && f1Samples.every((s) => s.engineId === "three-3d" && s.name === "写实 F1 赛车游戏");
+    const activeRenameAllOk = Object.values(phase1Report.activeRenameChecks).every(Boolean);
+    const inactiveRenameAllOk = Object.values(phase1Report.inactiveRenameChecks).every(Boolean);
+    const phase2AllOk =
+      phase2Report.bootEnhanceCalls === 0 &&
+      phase2Report.bootAgentTurnCalls === 0 &&
+      phase2Report.ledgerNameMatches &&
+      phase2Report.markerNameMatches &&
+      phase2Report.sameDevIno &&
+      phase2Report.recentListsRenamedActive &&
+      phase2Report.recentListsRenamedInactive &&
+      phase2Report.hubActiveNameMatches &&
+      phase2Report.hubActiveLiteralImgZeroNodes &&
+      phase2Report.hubInactiveNameMatches &&
+      phase2Report.reopenedSameIdentity &&
+      phase2Report.reopenedTopNameMatches &&
+      phase2Report.reopenedDocumentTitleMatches &&
+      phase2Report.reopenedNativeTitleMatches &&
+      phase2Report.keylessImageRestoredAcrossRestart &&
+      phase2Report.keylessPromptRestoredAcrossRestart &&
+      phase2Report.zeroAutoAiCallsAfterReopen;
+    const item95Summary = {
+      samples: phase1Report.samples.map((s) => ({
+        label: s.label,
+        tier: s.tier,
+        connected: s.connected,
+        hasImage: s.hasImage,
+        engineId: s.engineId,
+        workspaceMs: s.workspaceMs,
+      })),
+      maxMs,
+      p50Ms,
+      p95Ms,
+      enhancePromptCalls: phase1Report.enhancePromptCalls,
+      agentTurnCalls: phase1Report.agentTurnCalls,
+      receivedAttachmentNames: phase1Report.receivedAttachmentNames,
+      f1RoutingOk,
+      keylessPhase1Ok: phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1,
+      activeRenameChecks: phase1Report.activeRenameChecks,
+      inactiveRenameChecks: phase1Report.inactiveRenameChecks,
+      phase2Report,
+    };
+    record(
+      item95Check,
+      allUnder1000ms &&
+        f1RoutingOk &&
+        phase1Report.enhancePromptCalls === 0 &&
+        phase1Report.agentTurnCalls === 1 &&
+        phase1Report.receivedAttachmentNames.includes("item95-connected-ref.png") &&
+        phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1 &&
+        activeRenameAllOk &&
+        inactiveRenameAllOk &&
+        phase2AllOk,
+      JSON.stringify(item95Summary),
+      // Keep the performance failure and collect the remaining installation evidence.
+      false,
+    );
+    if (workbenchUrl) await params.win.loadURL(workbenchUrl);
+    await waitForWorkbenchReady(params.win);
 
     // Fail a real IPC create request before it can allocate a project. The renderer
     // must retain the draft and make the still-open dialog actionable after rejection.
@@ -1719,28 +2017,65 @@ export async function runPackagedSmokeVerification(
       center: { x: number; y: number } | null;
     };
     const clickTheme = async (theme: "light" | "dark", trustedClicks: number) => {
-      if (!uiThemeProbe.center) return false;
-      const zoom = contents.getZoomFactor();
-      const x = Math.round(uiThemeProbe.center.x * zoom);
-      const y = Math.round(uiThemeProbe.center.y * zoom);
-      contents.sendInputEvent({ type: "mouseMove", x, y });
-      contents.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
-      contents.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
-      return (await contents.executeJavaScript(`(async () => {
-        const api = window.__PM_WORKBENCH_TEST__;
+      if (!uiThemeProbe.center) return { ok: false, theme: null, trustedClicks: 0 };
+      const center = (await contents.executeJavaScript(`(() => {
         const button = document.getElementById("btn-theme-toggle");
-        const deadline = Date.now() + 1500;
-        while (Date.now() < deadline) {
-          if (api.getState().theme === ${JSON.stringify(theme)} && Number(button.dataset.trustedClicks) === ${trustedClicks}) return true;
-          await new Promise((r) => setTimeout(r, 40));
-        }
-        return false;
-      })()`)) as boolean;
+        const appWindow = document.getElementById("appWindow");
+        if (!button || !appWindow) return null;
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        if (!document.elementFromPoint(x, y)?.closest("#btn-theme-toggle")) return null;
+        // Register before input. Renderer timer polling can lag behind the
+        // native theme IPC when the compositor and the main thread are busy.
+        window.__pmSmokeThemeChange = new Promise((resolve) => {
+          const read = () => ({
+            theme: window.__PM_WORKBENCH_TEST__?.getState().theme ?? null,
+            trustedClicks: Number(button.dataset.trustedClicks),
+          });
+          const finish = (ok) => {
+            clearTimeout(timer);
+            observer.disconnect();
+            resolve({ ok, ...read() });
+          };
+          const observer = new MutationObserver(() => {
+            const current = read();
+            if (current.theme === ${JSON.stringify(theme)} && current.trustedClicks === ${trustedClicks}) finish(true);
+          });
+          observer.observe(appWindow, { attributes: true, attributeFilter: ["data-theme"] });
+          observer.observe(button, { attributes: true, attributeFilter: ["data-trusted-clicks"] });
+          const timer = setTimeout(() => finish(false), 1500);
+        });
+        return { x, y };
+      })()`)) as { x: number; y: number } | null;
+      if (!center) return { ok: false, theme: null, trustedClicks: 0 };
+      await dispatchTrustedClick(params.win, center.x, center.y);
+      return await contents.executeJavaScript(`(() => {
+        const transition = window.__pmSmokeThemeChange;
+        delete window.__pmSmokeThemeChange;
+        return transition;
+      })()`) as { ok: boolean; theme: string | null; trustedClicks: number };
     };
-    const lightClicked = await clickTheme("light", 1);
-    const nativeLightBg = params.win.getBackgroundColor().toLowerCase();
-    const darkClicked = lightClicked && await clickTheme("dark", 2);
-    const nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
+    const debuggerSession = contents.debugger;
+    debuggerSession.attach("1.3");
+    let lightTransition: Awaited<ReturnType<typeof clickTheme>>;
+    let darkTransition: Awaited<ReturnType<typeof clickTheme>> | null;
+    let nativeLightBg: string;
+    let nativeDarkBg: string;
+    try {
+      await debuggerSession.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+      lightTransition = await clickTheme("light", 1);
+      nativeLightBg = params.win.getBackgroundColor().toLowerCase();
+      darkTransition = lightTransition.ok ? await clickTheme("dark", 2) : null;
+      nativeDarkBg = params.win.getBackgroundColor().toLowerCase();
+    } finally {
+      if (debuggerSession.isAttached()) {
+        await debuggerSession.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+        if (debuggerSession.isAttached()) debuggerSession.detach();
+      }
+    }
+    const lightClicked = lightTransition.ok;
+    const darkClicked = darkTransition?.ok === true;
     await contents.executeJavaScript(`window.__PM_WORKBENCH_TEST__?.closeAiSettings?.()`);
     record(
       "quiet_workbench_ui_and_theme_switch",
@@ -1753,7 +2088,7 @@ export async function runPackagedSmokeVerification(
         darkClicked &&
         nativeDarkBg === "#121212" &&
         uiThemeProbe.buttons.every((b) => Boolean(b && b.w > 10 && b.h > 10 && b.inBounds)),
-      JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, nativeLightBg, nativeDarkBg }),
+      JSON.stringify({ ...uiThemeProbe, lightClicked, darkClicked, lightTransition, darkTransition, nativeLightBg, nativeDarkBg }),
     );
 
     // 4. Zero-key managed Sunlit Cove creation -> instant draft preview BEFORE v1 -> v1 bootstrap via REAL ElectronPlaytestRunner!
@@ -2013,8 +2348,15 @@ export async function runPackagedSmokeVerification(
       iframeCount: number;
     };
 
-    const realClickMatrix: Array<{ zoom: number; mobile: boolean; clearedBefore: boolean; ratioOk: boolean; hitId: string | null }> = [];
+    const realClickMatrix: Array<{
+      zoom: number; mobile: boolean; clearedBefore: boolean; hitId: string | null; trustedClick: boolean;
+      target: { ok: boolean; ratioOk: boolean; zoomOk: boolean; cssX: number; cssY: number };
+    }> = [];
+    const baseDpr = (await params.win.webContents.executeJavaScript("window.devicePixelRatio")) as number;
+    const pickDebugger = params.win.webContents.debugger;
+    pickDebugger.attach("1.3");
     try {
+      await pickDebugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
       for (const zoom of [1, 1.25, 1.5]) {
         params.win.webContents.setZoomFactor(zoom);
         for (const mobile of [false, true]) {
@@ -2030,63 +2372,83 @@ export async function runPackagedSmokeVerification(
             const api = window.__PM_WORKBENCH_TEST__;
             const frame = document.getElementById("stage-frame");
             const frameBox = frame.parentElement;
+            const overlay = document.getElementById("pick-overlay");
             const deadline = Date.now() + 4000;
             let ratioOk = false;
+            let zoomOk = false;
+            let layout = "";
+            let requestedProjection = false;
+            let previousProjection = null;
+            window.__pmSmokeStageClick?.abort();
+            window.__pmSmokeTrustedStageClick = false;
             while (Date.now() < deadline) {
+              const dpr = window.devicePixelRatio;
+              zoomOk = Math.abs(dpr - ${baseDpr * zoom}) < 0.02;
               const rect = api.getStageBoxRect();
               const ratio = rect.height > 0 ? rect.width / rect.height : 0;
               ratioOk = Math.abs(ratio - (${mobile} ? 9 / 16 : 16 / 9)) <= 0.03;
               const proj = api.getLastProjection();
-              const viewportMatches = proj?.viewport &&
+              const nextLayout = zoomOk && ratioOk && !frameBox.getAnimations().some((a) => a.playState === "running")
+                ? JSON.stringify([rect.left, rect.top, rect.width, rect.height, frame.clientWidth, frame.clientHeight, dpr])
+                : "";
+              if (layout !== nextLayout) {
+                layout = nextLayout;
+                requestedProjection = false;
+              } else if (layout && !requestedProjection) {
+                // Matching iframe dimensions alone does not guarantee that Phaser has projected its resized canvas.
+                previousProjection = proj;
+                requestedProjection = true;
+                await api.requestStageProjection();
+              } else if (layout && proj !== previousProjection && proj?.viewport &&
                 Math.abs(proj.viewport.cssWidth - frame.clientWidth) <= 2 &&
-                Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2;
-              // Read the projection after the iframe has resized and its width transition has settled.
-              if (ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
+                Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2 && Math.abs(proj.viewport.dpr - dpr) < 0.02) {
                 const boat = proj.objects.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
                 if (boat) {
                   const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
                   const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
-                  return { ok: true, ratioOk, cssX, cssY };
+                  if (document.elementFromPoint(cssX, cssY) === overlay) {
+                    const click = new AbortController();
+                    window.__pmSmokeStageClick = click;
+                    overlay.addEventListener("click", (event) => {
+                      window.__pmSmokeTrustedStageClick = event.isTrusted;
+                    }, { once: true, signal: click.signal });
+                    return { ok: true, ratioOk, zoomOk, cssX, cssY };
+                  }
                 }
               }
               await new Promise((r) => setTimeout(r, 40));
             }
-            return { ok: false, ratioOk, cssX: 0, cssY: 0 };
-          })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
+            return { ok: false, ratioOk, zoomOk, cssX: 0, cssY: 0 };
+          })()`)) as (typeof realClickMatrix)[number]["target"];
 
           let hitId: string | null = null;
+          let trustedClick = false;
           if (clearedBefore && targetCoords.ok) {
-            const dipX = Math.round(targetCoords.cssX * zoom);
-            const dipY = Math.round(targetCoords.cssY * zoom);
-            params.win.webContents.sendInputEvent({
-              type: "mouseDown",
-              x: dipX,
-              y: dipY,
-              button: "left",
-              clickCount: 1,
-            });
-            params.win.webContents.sendInputEvent({
-              type: "mouseUp",
-              x: dipX,
-              y: dipY,
-              button: "left",
-              clickCount: 1,
-            });
+            // CDP takes CSS viewport coordinates and acknowledges each input event.
+            await dispatchTrustedClick(params.win, targetCoords.cssX, targetCoords.cssY);
             const pickDeadline = Date.now() + 1200;
             while (Date.now() < pickDeadline && !hitId) {
               await new Promise((r) => setTimeout(r, 60));
-              hitId = (await params.win.webContents.executeJavaScript(
-                `window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null`,
-              )) as string | null;
+              ({ hitId, trustedClick } = (await params.win.webContents.executeJavaScript(`({
+                hitId: window.__PM_WORKBENCH_TEST__.getState().selectedObject?.objectId ?? null,
+                trustedClick: window.__pmSmokeTrustedStageClick === true,
+              })`)) as { hitId: string | null; trustedClick: boolean });
             }
           }
-          realClickMatrix.push({ zoom, mobile, clearedBefore, ratioOk: targetCoords.ratioOk, hitId });
+          realClickMatrix.push({ zoom, mobile, clearedBefore, target: targetCoords, hitId, trustedClick });
         }
       }
     } finally {
+      if (pickDebugger.isAttached()) {
+        await pickDebugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+        if (pickDebugger.isAttached()) pickDebugger.detach();
+      }
       params.win.webContents.setZoomFactor(1);
       await params.win.webContents.executeJavaScript(`(() => {
         const api = window.__PM_WORKBENCH_TEST__;
+        window.__pmSmokeStageClick?.abort();
+        delete window.__pmSmokeStageClick;
+        delete window.__pmSmokeTrustedStageClick;
         api.clearSelection();
         api.setMobileAspect(false);
         api.setPickMode(false);
@@ -2103,7 +2465,8 @@ export async function runPackagedSmokeVerification(
         bridgeSetup.tunedBoost === 2.05 &&
         bridgeSetup.iframeCount === 1 &&
         realClickMatrix.length === 6 &&
-        realClickMatrix.every((c) => c.clearedBefore && c.ratioOk && c.hitId === "hero-sailboat"),
+        realClickMatrix.every((c) => c.clearedBefore && c.target.ok && c.target.ratioOk && c.target.zoomOk &&
+          c.trustedClick && c.hitId === "hero-sailboat"),
       JSON.stringify({ ...bridgeSetup, realClickMatrix }),
     );
 
@@ -3248,103 +3611,8 @@ export async function runPackagedSmokeVerification(
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
     record(sharedShipCheck, true, sharedShip);
 
-    // 25. Item 95: Real Electron instant workspace entry (< 1000ms rAF across cold/warm/after-previous/image/F1),
-    // live active-turn titlebar rename + inactive Hub rename + genuine 2nd Electron process persistence verification!
-    const item95Check = startCheck("item95_instant_workspace_and_rename_persistence");
-    const item95Root = path.join(smokeTempRoot, "item95-e2e");
-    const item95UserData = path.join(item95Root, "userData");
-    const item95Projects = path.join(item95Root, "projects");
-    const phase1Out = path.join(item95Root, "phase1-report.json");
-    const phase2Out = path.join(item95Root, "phase2-report.json");
-    await Promise.all([
-      mkdir(item95UserData, { recursive: true }),
-      mkdir(item95Projects, { recursive: true }),
-    ]);
-    const phase1Exit = await spawnItem95SmokeChild({
-      isPackaged: params.isPackaged,
-      phase: "phase1",
-      userDataDir: item95UserData,
-      projectsRoot: item95Projects,
-      reportPath: phase1Out,
-    });
-    const phase1Report = JSON.parse(await readFile(phase1Out, "utf8")) as Item95Phase1Report;
-    if (phase1Exit !== 0 || !phase1Report.ok) {
-      throw new Error(`Item 95 phase1 failed (exit=${phase1Exit}): ${phase1Report.error ?? "unknown"}`);
-    }
-    const phase2Exit = await spawnItem95SmokeChild({
-      isPackaged: params.isPackaged,
-      phase: "phase2",
-      userDataDir: item95UserData,
-      projectsRoot: item95Projects,
-      reportPath: phase2Out,
-      expectPath: phase1Out,
-    });
-    const phase2Report = JSON.parse(await readFile(phase2Out, "utf8")) as Item95Phase2Report;
-    if (phase2Exit !== 0 || !phase2Report.ok) {
-      throw new Error(`Item 95 phase2 failed (exit=${phase2Exit}): ${phase2Report.error ?? "unknown"}`);
-    }
-    const rawMs = phase1Report.samples.map((s) => s.workspaceMs);
-    const sortedMs = [...rawMs].sort((a, b) => a - b);
-    const maxMs = sortedMs.at(-1) ?? Infinity;
-    const p50Ms = computeSmokePercentile(sortedMs, 0.5);
-    const p95Ms = computeSmokePercentile(sortedMs, 0.95);
-    const allUnder1000ms = rawMs.length >= 6 && rawMs.every((ms) => ms > 0 && ms < 1000);
-    const f1Samples = phase1Report.samples.filter((s) => s.label.includes("f1"));
-    const f1RoutingOk = f1Samples.length >= 2 && f1Samples.every((s) => s.engineId === "three-3d" && s.name === "写实 F1 赛车游戏");
-    const activeRenameAllOk = Object.values(phase1Report.activeRenameChecks).every(Boolean);
-    const inactiveRenameAllOk = Object.values(phase1Report.inactiveRenameChecks).every(Boolean);
-    const phase2AllOk =
-      phase2Report.bootEnhanceCalls === 0 &&
-      phase2Report.bootAgentTurnCalls === 0 &&
-      phase2Report.ledgerNameMatches &&
-      phase2Report.markerNameMatches &&
-      phase2Report.sameDevIno &&
-      phase2Report.recentListsRenamedActive &&
-      phase2Report.recentListsRenamedInactive &&
-      phase2Report.hubActiveNameMatches &&
-      phase2Report.hubActiveLiteralImgZeroNodes &&
-      phase2Report.hubInactiveNameMatches &&
-      phase2Report.reopenedSameIdentity &&
-      phase2Report.reopenedTopNameMatches &&
-      phase2Report.reopenedDocumentTitleMatches &&
-      phase2Report.reopenedNativeTitleMatches &&
-      phase2Report.keylessImageRestoredAcrossRestart &&
-      phase2Report.keylessPromptRestoredAcrossRestart &&
-      phase2Report.zeroAutoAiCallsAfterReopen;
-    const item95Summary = {
-      samples: phase1Report.samples.map((s) => ({
-        label: s.label,
-        tier: s.tier,
-        connected: s.connected,
-        hasImage: s.hasImage,
-        engineId: s.engineId,
-        workspaceMs: s.workspaceMs,
-      })),
-      maxMs,
-      p50Ms,
-      p95Ms,
-      enhancePromptCalls: phase1Report.enhancePromptCalls,
-      agentTurnCalls: phase1Report.agentTurnCalls,
-      receivedAttachmentNames: phase1Report.receivedAttachmentNames,
-      f1RoutingOk,
-      keylessPhase1Ok: phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1,
-      activeRenameChecks: phase1Report.activeRenameChecks,
-      inactiveRenameChecks: phase1Report.inactiveRenameChecks,
-      phase2Report,
-    };
-    record(
-      item95Check,
-      allUnder1000ms &&
-        f1RoutingOk &&
-        phase1Report.enhancePromptCalls === 0 &&
-        phase1Report.agentTurnCalls === 1 &&
-        phase1Report.receivedAttachmentNames.includes("item95-connected-ref.png") &&
-        phase1Report.keylessWithImageProject.composerAttachmentRestoredInPhase1 &&
-        activeRenameAllOk &&
-        inactiveRenameAllOk &&
-        phase2AllOk,
-      JSON.stringify(item95Summary),
-    );
+    const failedCheck = Object.entries(checks).find(([, check]) => !check.ok);
+    if (failedCheck) throw new Error(`Smoke check "${failedCheck[0]}" failed: ${failedCheck[1].detail}`);
 
     const summary = {
       ok: true,

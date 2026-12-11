@@ -98,7 +98,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
 
     for (const s of samples) {
       const plan = planFastFirstPlayable({ prompt: s.prompt });
-      expect(plan.routingDurationMs).toBeLessThan(25);
+      expect(plan.routingDurationMs, s.prompt).toBeLessThan(25);
       expect(plan.planningMode).toBe("local_deterministic");
       expect(plan.creationLane).toBe(s.lane);
       expect(plan.matchedCapabilityPacks).toEqual(s.packs);

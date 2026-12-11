@@ -44,6 +44,8 @@ const APP_USER_MODEL_ID = "com.pressmake.desktop";
   process.env.TMP = healthy;
 })();
 const IS_SMOKE_TEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
+const ITEM95_SMOKE_PHASE = process.env.PRESSMAKE_SMOKE_ITEM95_PHASE;
+const IS_ITEM95_SMOKE_CHILD = IS_SMOKE_TEST && (ITEM95_SMOKE_PHASE === "phase1" || ITEM95_SMOKE_PHASE === "phase2");
 const IS_GPU_PROBE_SMOKE = process.env.PRESSMAKE_SMOKE_GPU_PROBE === "1";
 const HAS_NOVICE_RUNNER = !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE && app.commandLine.hasSwitch("pressmake-novice-smoke");
 const IS_NOVICE_JOURNEY = HAS_NOVICE_RUNNER && process.env.PRESSMAKE_NOVICE_JOURNEY === "1";
@@ -341,7 +343,7 @@ function createWorkbenchWindow(params: {
   cloudOrigins?: NormalizedCloudOriginConfig;
 }): { win: BrowserWindow; titleBarOverlayEnabled: boolean } {
   const cloudOrigins = params.cloudOrigins ?? DESKTOP_CLOUD_ORIGINS;
-  const platformChrome =
+  const platformChrome = IS_ITEM95_SMOKE_CHILD ? {} :
     process.platform === "darwin"
       ? {
           titleBarStyle: "hiddenInset" as const,
@@ -361,8 +363,9 @@ function createWorkbenchWindow(params: {
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 960,
-    minHeight: 620,
+    ...(IS_ITEM95_SMOKE_CHILD
+      ? { useContentSize: true, enableLargerThanScreen: true, paintWhenInitiallyHidden: true }
+      : { minWidth: 960, minHeight: 620 }),
     show: params.showWindow,
     title: "Press Make",
     backgroundColor: "#121212",
@@ -380,8 +383,14 @@ function createWorkbenchWindow(params: {
       allowRunningInsecureContent: false,
       spellcheck: false,
       ...(IS_ISOLATED_SMOKE ? { backgroundThrottling: false } : {}),
+      ...(IS_ITEM95_SMOKE_CHILD ? { offscreen: { useSharedTexture: false, deviceScaleFactor: 1 } } : {}),
     },
   });
+  if (IS_ITEM95_SMOKE_CHILD) {
+    win.setContentSize(1360, 860);
+    win.webContents.setFrameRate(60);
+    win.webContents.setAudioMuted(true);
+  }
 
   // Strict popup, webview, navigation, and WebRTC IP handling lockdown
   win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
@@ -449,10 +458,9 @@ async function bootstrapDesktopApp(): Promise<void> {
     process.env.PRESSMAKE_KITBASH_SCRIPT = paths.kitbashScriptPath;
   }
 
-  const workbenchPartition = IS_ISOLATED_SMOKE
-    ? "pressmake-workbench-smoke"
-    : "persist:pressmake-workbench";
-  const workbench = session.fromPartition(workbenchPartition, { cache: false });
+  const workbenchPartition = IS_ITEM95_SMOKE_CHILD ? "persist:pressmake-workbench-item95" :
+    IS_ISOLATED_SMOKE ? "pressmake-workbench-smoke" : "persist:pressmake-workbench";
+  const workbench = session.fromPartition(workbenchPartition, IS_ITEM95_SMOKE_CHILD ? undefined : { cache: false });
   const cloudOrigins = resolveDesktopCloudOriginConfigFromEnv(process.env);
   const blockedWorkbenchRequests = new Set<string>();
   lockWorkbenchSession(
@@ -615,7 +623,8 @@ async function bootstrapDesktopApp(): Promise<void> {
     getGameServicesBroker: getOrStartGameServicesBroker,
   });
 
-  await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+  // The Item 95 process installs its test hooks before loading its only Workbench.
+  if (!IS_ITEM95_SMOKE_CHILD) await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
 
   if (!IS_ISOLATED_SMOKE) {
     void ipcController.probeGodotOnStartup().catch(() => {});
@@ -763,7 +772,7 @@ app.on("will-quit", () => {
 });
 
 app.on("window-all-closed", () => {
-  if (IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE) return;
+  if (IS_ITEM95_SMOKE_CHILD || IS_NOVICE_JOURNEY || IS_NOVICE_STARTUP_PROBE) return;
   void stopGameServicesBroker();
   if (process.platform !== "darwin") {
     app.quit();

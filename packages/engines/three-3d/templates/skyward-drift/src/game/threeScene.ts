@@ -300,6 +300,8 @@ export class SkywardThreeScene {
         this.accumSec -= 1 / 60;
         const evs = this.sim.step(this.readInput());
         if (evs.length > 0) this.onEvents(evs);
+        // Catch-up frames can contain several real simulation ticks.
+        (window as Window & { __pmSampleNow?: () => void }).__pmSampleNow?.();
       }
     }
     this.renderFrame();

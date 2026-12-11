@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -64,9 +64,26 @@ describe("Phase 1 architecture review regressions", () => {
       { operationId: "same-op", appliedProps: {} },
       { operationId: "same-op", appliedProps: { topSpeed: 41 } },
     ]) expect((await session.ackStageRevision({ projectSessionEpoch: 1, appliedRevision: 1, ok: true, ...ack })).accepted).toBe(false);
-    const valid = await session.ackStageRevision({ projectSessionEpoch: 1, appliedRevision: 1, ok: true,
-      operationId: "same-op", appliedProps: { topSpeed: 42 } });
+    const validAck = { projectSessionEpoch: 1, appliedRevision: 1, ok: true,
+      operationId: "same-op", appliedProps: { topSpeed: 42 } };
+    const sessionDir = path.join(dir, ".pressmake/creator-session");
+    const journalPath = path.join(sessionDir, "journal.json");
+    const draftPath = path.join(sessionDir, "config.draft.json");
+    const originalDraft = await stat(draftPath);
+    const beforeAck = session.getSnapshot();
+    await rename(journalPath, journalPath + ".backup");
+    await mkdir(journalPath);
+    await expect(session.ackStageRevision(validAck)).rejects.toThrow();
+    expect(session.getSnapshot()).toMatchObject({
+      lastStageAckRevision: beforeAck.lastStageAckRevision,
+      activeRuntimeRevision: beforeAck.activeRuntimeRevision,
+    });
+    await rm(journalPath, { recursive: true });
+    await rename(journalPath + ".backup", journalPath);
+    const valid = await session.ackStageRevision(validAck);
     expect(valid.accepted).toBe(true);
+    expect(JSON.parse(await readFile(journalPath, "utf8"))).toMatchObject({ lastStageAckRevision: 1, activeRuntimeRevision: 1 });
+    expect(await stat(draftPath)).toMatchObject({ ino: originalDraft.ino, mtimeMs: originalDraft.mtimeMs });
     session.close();
     const reopened = await CreatorSession.open({ workspaceDir: dir, projectId: "review", projectSessionEpoch: 2, engineId: "three-3d" });
     expect((await edit(reopened, "same-op", 42)).result.documentRevision).toBe(1);
