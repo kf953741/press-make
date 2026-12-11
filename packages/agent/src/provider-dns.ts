@@ -455,6 +455,20 @@ async function queryBuiltinHostViaDoh(params: {
   return { status: "unreachable" };
 }
 
+export async function queryPublicDohAddresses(
+  hostname: string,
+  signal?: AbortSignal,
+): Promise<LookupAddress[]> {
+  const normalizedHost = normalizeProviderHostname(hostname);
+  if (!normalizedHost || isIP(normalizedHost) !== 0) return [];
+  const outcome = await queryBuiltinHostViaDoh({
+    normalizedHost,
+    ...(signal ? { signal } : {}),
+  });
+  if (outcome.status !== "resolved") return [];
+  return outcome.addresses.filter((entry) => isPublicIpAddress(entry.address, entry.family));
+}
+
 export type ProviderOsLookupFn = (
   hostname: string,
   options: LookupAllOptions,

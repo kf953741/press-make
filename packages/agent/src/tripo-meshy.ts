@@ -34,6 +34,13 @@ import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
 import {
+  BUILTIN_IMAGE_PROVIDER_HOSTS,
+  isTunFakeIpAddress,
+  normalizeProviderHostname,
+  queryPublicDohAddresses,
+  resolveProviderHostAddresses,
+} from "./provider-dns.js";
+import {
   Model3dProviderError,
   type DownloadedModel3dArtifact,
   type Model3dErrorCategory,
@@ -68,7 +75,6 @@ const DEFAULT_POLL_INTERVAL_MS = 2_500;
 const DEFAULT_MAX_WAIT_MS = 300_000;
 const DEFAULT_MAX_POLL_ATTEMPTS = 120;
 const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
-const VOXA_ARTIFACT_CDN = "cdn.voxa3d.ai";
 const VOXA_CAPACITY_RETRY_LIMIT = 24;
 
 export {
@@ -2561,49 +2567,51 @@ function assertValidDownloadUrl(rawUrl: string, loopbackOrigin?: string): URL {
   return url;
 }
 
-async function resolveBuiltinVoxaCdn(signal: AbortSignal): Promise<{ address: string; family: number }[]> {
-  const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${VOXA_ARTIFACT_CDN}&type=A`, {
-    headers: { Accept: "application/dns-json" },
-    redirect: "error",
-    signal: combineSignal(signal, 5_000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error("Public DNS lookup for the Voxa3D CDN failed");
-  }
-  const payload = JSON.parse((await readBoundedResponseBytes(response, 16_384)).toString("utf8")) as {
-    Answer?: { data?: unknown; name?: unknown; type?: unknown }[];
-  };
-  return (Array.isArray(payload.Answer) ? payload.Answer : [])
-    .filter((answer): answer is { data: string; name: string; type: 1 } =>
-      answer?.type === 1 && typeof answer.name === "string" &&
-      answer.name.toLowerCase().replace(/\.$/, "") === VOXA_ARTIFACT_CDN &&
-      typeof answer.data === "string" && isIP(answer.data) === 4,
-    )
-    .map((answer) => ({ address: answer.data, family: 4 }));
-}
-
 async function requestPublicArtifact(
   url: URL, signal: AbortSignal, allowLoopback: boolean, allowVoxaCdnDnsRecovery: boolean,
 ): Promise<Response> {
   const hostname = downloadHostname(url);
+  const normalizedHost = normalizeProviderHostname(hostname);
   const family = isIP(hostname);
   signal.throwIfAborted();
-  const addresses = family ? [{ address: hostname, family }] : await new Promise<{ address: string; family: number }[]>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    void lookup(hostname, { all: true }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-  const isLoopback = (address: string) => address === "127.0.0.1" || address === "::1";
-  let reachable = addresses.filter((entry) =>
-    allowLoopback ? isLoopback(entry.address) : isPublicDownloadAddress(entry.address, entry.family));
-  // Split DNS can hand the CDN a proxy-only address. Resolve this one built-in
-  // origin again and still pin the HTTPS connection to a checked public IP.
-  if (!reachable.length && allowVoxaCdnDnsRecovery && url.origin === `https://${VOXA_ARTIFACT_CDN}`) {
-    reachable = (await resolveBuiltinVoxaCdn(signal).catch(() => []))
-      .filter((entry) => isPublicDownloadAddress(entry.address, entry.family));
+  let reachable: { address: string; family: number }[] = [];
+  if (!family && !allowLoopback && allowVoxaCdnDnsRecovery && BUILTIN_IMAGE_PROVIDER_HOSTS.has(normalizedHost)) {
+    const resolved = await resolveProviderHostAddresses({
+      url,
+      loopback: false,
+      allowedFakeIpHosts: BUILTIN_IMAGE_PROVIDER_HOSTS,
+      signal,
+      errorLabel: "3D artifact download host",
+    }).catch(() => null);
+    if (resolved?.addresses.length) {
+      reachable = resolved.addresses.filter((entry) =>
+        resolved.source === "fake_ip_tls_fallback"
+          ? isTunFakeIpAddress(entry.address, entry.family)
+          : isPublicDownloadAddress(entry.address, entry.family),
+      );
+    }
   }
-  if (!reachable.length) throw new Error("3D artifact download host did not resolve to a public address");
+  if (!reachable.length) {
+    const addresses = family ? [{ address: hostname, family }] : await new Promise<{ address: string; family: number }[]>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      void lookup(hostname, { all: true }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+    const isLoopback = (address: string) => address === "127.0.0.1" || address === "::1";
+    reachable = addresses.filter((entry) =>
+      allowLoopback ? isLoopback(entry.address) : isPublicDownloadAddress(entry.address, entry.family));
+    // Split DNS (TUN Fake-IP) can hand a CDN host a 192.0.2.0/24 or 198.18.0.0/15 proxy IP.
+    // Query DoH with CNAME chasing and strict public-IP verification before connecting.
+    const allFakeIp =
+      !allowLoopback &&
+      addresses.length > 0 &&
+      addresses.every((entry) => isTunFakeIpAddress(entry.address, entry.family));
+    if (!reachable.length && allowVoxaCdnDnsRecovery && allFakeIp && url.protocol === "https:" && (!url.port || url.port === "443")) {
+      reachable = (await queryPublicDohAddresses(hostname, signal).catch(() => []))
+        .filter((entry) => isPublicDownloadAddress(entry.address, entry.family));
+    }
+  }
+  if (!reachable.length) throw new Error(`3D artifact download host did not resolve to a public address (${hostname})`);
   signal.throwIfAborted();
   // Use the checked IPs for this connection while preserving the original hostname for TLS and Host.
   return new Promise<Response>((resolve, reject) => {
@@ -2611,6 +2619,7 @@ async function requestPublicArtifact(
     const request = get(url, {
       agent: false,
       signal,
+      ...(url.protocol === "https:" ? { rejectUnauthorized: true, servername: hostname } : {}),
       headers: { "Accept-Encoding": "identity" },
       lookup: (_host, options, callback) => {
         const candidates = options.family ? reachable.filter((entry) => entry.family === options.family) : reachable;
@@ -2669,8 +2678,8 @@ export async function downloadModel3dArtifact(
         ? await cfg.fetchImpl(url.href, { method: "GET", redirect: "manual", signal })
         : await requestPublicArtifact(url, signal, url.origin === loopbackOrigin, builtinVoxa);
     } catch (err) {
-      const detail = err instanceof Error && err.message === "3D artifact download host did not resolve to a public address"
-        ? "CDN DNS returned no usable public address"
+      const detail = err instanceof Error && err.message.startsWith("3D artifact download host did not resolve to a public address")
+        ? `CDN DNS returned no usable public address (${url.hostname})`
         : "Network connection to the artifact host failed";
       throw makeRedactedError(`Failed to download 3D GLB artifact: ${detail}`, cfg.apiKey, err);
     }

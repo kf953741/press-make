@@ -295,4 +295,86 @@ describe("Zero-Blender multi-clip GLB animation merging & Draco equivalence", ()
       }),
     ).rejects.toThrow(/inverseBindMatrices space mismatch/i);
   });
+
+  it("compensates for donor Armature parent scale and rotation mismatch (Voxa3D Z-up 0.1x donor -> Y-up 1x base) while still rejecting uncompensated mismatches", async () => {
+    const io = new NodeIO().registerExtensions(ALL_EXTENSIONS);
+    const baseDoc = new Document();
+    const baseBuf = baseDoc.createBuffer("b");
+    const basePelvis = baseDoc.createNode("bone_0").setTranslation([0, 0.05, 0]);
+    const baseSpine = baseDoc.createNode("bone_1").setTranslation([0, 0.01, 0]);
+    basePelvis.addChild(baseSpine);
+    const baseArmature = baseDoc.createNode("Armature").addChild(basePelvis);
+    const baseSkin = baseDoc.createSkin("Skin").addJoint(basePelvis).addJoint(baseSpine);
+    const posAcc = baseDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, 0, 0.05, 0, 0, 0, 0.1, 0])).setBuffer(baseBuf);
+    const jntAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Uint16Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    const wtsAcc = baseDoc.createAccessor().setType("VEC4").setArray(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])).setBuffer(baseBuf);
+    const meshNode = baseDoc.createNode("mesh").setMesh(
+      baseDoc.createMesh("m").addPrimitive(
+        baseDoc.createPrimitive().setAttribute("POSITION", posAcc).setAttribute("JOINTS_0", jntAcc).setAttribute("WEIGHTS_0", wtsAcc),
+      ),
+    ).setSkin(baseSkin);
+    baseArmature.addChild(meshNode);
+    baseDoc.createScene("S").addChild(baseArmature);
+    const baseRiggedBytes = await io.writeBinary(baseDoc);
+
+    // Donor has Armature with +90deg X rotation and 0.1x scale, so bone_0 anim has -90deg X rotation and z=-0.70, and bone_1 has 10x translation [0, 0.1, 0].
+    const donorDoc = new Document();
+    const dBuf = donorDoc.createBuffer("b");
+    const s = Math.SQRT1_2;
+    const dPelvis = donorDoc.createNode("bone_0").setTranslation([0, 0, -0.7]).setRotation([-s, 0, 0, s]);
+    const dSpine = donorDoc.createNode("bone_1").setTranslation([0, 0.1, 0]);
+    dPelvis.addChild(dSpine);
+    const dArmature = donorDoc.createNode("Armature").setRotation([s, 0, 0, s]).setScale([0.1, 0.1, 0.1]).addChild(dPelvis);
+    donorDoc.createSkin("Skin").addJoint(dPelvis).addJoint(dSpine);
+    donorDoc.createScene("S").addChild(dArmature);
+    const tAcc = donorDoc.createAccessor().setType("SCALAR").setArray(new Float32Array([0, 1])).setBuffer(dBuf);
+    const pTrans = donorDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0, -0.7, 0, 0, -0.7])).setBuffer(dBuf);
+    const pRot = donorDoc.createAccessor().setType("VEC4").setArray(new Float32Array([-s, 0, 0, s, -s, 0, 0, s])).setBuffer(dBuf);
+    const sTrans = donorDoc.createAccessor().setType("VEC3").setArray(new Float32Array([0, 0.1, 0, 0, 0.1, 0])).setBuffer(dBuf);
+    const anim = donorDoc.createAnimation("idle");
+    const addCh = (node: ReturnType<Document["createNode"]>, pathName: "translation" | "rotation", out: ReturnType<Document["createAccessor"]>) => {
+      const samp = donorDoc.createAnimationSampler().setInput(tAcc).setOutput(out);
+      anim.addSampler(samp).addChannel(donorDoc.createAnimationChannel().setTargetNode(node).setTargetPath(pathName).setSampler(samp));
+    };
+    addCh(dPelvis, "translation", pTrans);
+    addCh(dPelvis, "rotation", pRot);
+    addCh(dSpine, "translation", sTrans);
+    const donorBytes = await io.writeBinary(donorDoc);
+
+    const merged = await mergeGlbAnimations({
+      baseRiggedBytes,
+      donors: [{ clipName: "idle", bytes: donorBytes }],
+    });
+    const outDoc = await io.readBinary(merged.bytes);
+    const outAnim = outDoc.getRoot().listAnimations()[0]!;
+    const outPelvisT = outAnim.listChannels().find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "translation")!.getSampler()!.getOutput()!.getArray()!;
+    const outPelvisR = outAnim.listChannels().find((c) => c.getTargetNode()?.getName() === "bone_0" && c.getTargetPath() === "rotation")!.getSampler()!.getOutput()!.getArray()!;
+    const outSpineT = outAnim.listChannels().find((c) => c.getTargetNode()?.getName() === "bone_1" && c.getTargetPath() === "translation")!.getSampler()!.getOutput()!.getArray()!;
+
+    // bone_0 translation rotated +90X & scaled 0.1 -> [0, +0.07, 0]
+    expect(outPelvisT[0]).toBeCloseTo(0, 4);
+    expect(outPelvisT[1]).toBeCloseTo(0.07, 4);
+    expect(outPelvisT[2]).toBeCloseTo(0, 4);
+    // bone_0 rotation multiplied by +90X -> identity [0, 0, 0, 1]
+    expect(outPelvisR[0]).toBeCloseTo(0, 4);
+    expect(outPelvisR[1]).toBeCloseTo(0, 4);
+    expect(outPelvisR[2]).toBeCloseTo(0, 4);
+    expect(outPelvisR[3]).toBeCloseTo(1, 4);
+    // bone_1 translation scaled 0.1 -> [0, 0.01, 0]
+    expect(outSpineT[0]).toBeCloseTo(0, 4);
+    expect(outSpineT[1]).toBeCloseTo(0.01, 4);
+    expect(outSpineT[2]).toBeCloseTo(0, 4);
+
+    // Uncompensated parent rotation (Armature +90X, bone_0 stays identity instead of -90X) -> MUST fail closed!
+    const badDonorDoc = await io.readBinary(donorBytes);
+    const badPelvis = badDonorDoc.getRoot().listNodes().find((n) => n.getName() === "bone_0")!;
+    badPelvis.setRotation([0, 0, 0, 1]);
+    const badDonorBytes = await io.writeBinary(badDonorDoc);
+    await expect(
+      mergeGlbAnimations({
+        baseRiggedBytes,
+        donors: [{ clipName: "idle", bytes: badDonorBytes }],
+      }),
+    ).rejects.toThrow(/bind-pose rotation\/axis mismatch/i);
+  });
 });

@@ -130,12 +130,16 @@ import {
   ByokPresetIdSchema,
   CancelEnhancePromptRequestSchema,
   EnhancePromptRequestSchema,
+  HumanoidPosePresetSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MediaOperationIdSchema,
+  Model3dAnimationActionsSchema,
+  Model3dAnimationPromptItemSchema,
   Model3dAssetTierSchema,
   GLB_RUNTIME_PROFILES,
+  VOXA_MAX_ANIMATION_CLIPS,
   type GlbRuntimeProfile,
   MediaOperationKindSchema,
   MusicGenerationRequestSchema,
@@ -518,10 +522,17 @@ export const model3dRequestSchema = z
     mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
     referenceImage: Model3dReferenceImageIpcSchema.optional(),
     assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+    posePreset: HumanoidPosePresetSchema.optional(),
     assetTier: Model3dAssetTierSchema.optional(),
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
     texture: z.boolean().optional(),
     pbr: z.boolean().optional(),
+    rig: z.boolean().optional(),
+    animationPreset: z.string().trim().min(1).max(128).optional(),
+    animationPresets: z.array(z.string().trim().min(1).max(128)).min(1).max(10).optional(),
+    animationActions: Model3dAnimationActionsSchema.optional(),
+    animationPrompts: z.array(Model3dAnimationPromptItemSchema).min(1).max(VOXA_MAX_ANIMATION_CLIPS).optional(),
+    animationInPlace: z.boolean().optional(),
     waitSeconds: ipcMediaWaitSeconds,
   })
   .strict()
@@ -1774,11 +1785,26 @@ export function registerDesktopIpc(params: {
       }
       throw new Error("3D 生成请求无效，请检查模型描述和参考图格式（PNG、JPG 或 WebP，最大 10 MB）");
     }
-    const { projectSessionId, assetProfile, assetTier, waitSeconds, referenceImage, ...req } = parsed.data;
+    const {
+      projectSessionId,
+      assetProfile,
+      posePreset,
+      assetTier,
+      waitSeconds,
+      referenceImage,
+      rig,
+      animationPreset,
+      animationPresets,
+      animationActions,
+      animationPrompts,
+      animationInPlace,
+      ...req
+    } = parsed.data;
     const collectionOptions =
-      assetProfile || assetTier
+      assetProfile || posePreset || assetTier
         ? {
             ...(assetProfile ? { assetProfile } : {}),
+            ...(posePreset ? { posePreset } : {}),
             ...(assetTier ? { assetTier } : {}),
           }
         : undefined;
@@ -1791,6 +1817,14 @@ export function registerDesktopIpc(params: {
         {
           ...req,
           prompt: effectivePrompt,
+          ...(assetProfile !== undefined ? { assetProfile } : {}),
+          ...(posePreset !== undefined ? { posePreset } : {}),
+          ...(rig !== undefined ? { rig } : {}),
+          ...(animationPreset !== undefined ? { animationPreset } : {}),
+          ...(animationPresets !== undefined ? { animationPresets } : {}),
+          ...(animationActions !== undefined ? { animationActions } : {}),
+          ...(animationPrompts !== undefined ? { animationPrompts } : {}),
+          ...(animationInPlace !== undefined ? { animationInPlace } : {}),
           ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
           ...(resolvedReferenceImage ? { referenceImage: resolvedReferenceImage } : {}),
           ...(collectionOptions ? { collectionOptions } : {}),
