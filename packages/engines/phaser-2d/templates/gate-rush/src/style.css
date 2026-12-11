@@ -854,6 +854,12 @@ body {
   color: rgba(255, 255, 255, 0.85);
 }
 
+@media (max-width: 768px), (hover: none) and (pointer: coarse) {
+  .gr-upgrade-key-hotkey {
+    display: none;
+  }
+}
+
 .gr-upgrade-name {
   font-size: 14.5px;
   font-weight: 800;

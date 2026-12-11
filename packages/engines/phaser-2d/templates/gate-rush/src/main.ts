@@ -291,7 +291,8 @@ function renderStageSelector(): void {
 
 function renderUpgradeCards(): void {
   const offered = sim.getOfferedUpgrades();
-  const key = `${sim.state.phase}:${offered.map((u) => `${u.id}:${sim.getUpgradeStacks(u.id)}`).join(",")}`;
+  const isTouch = isTouchDeviceViewport();
+  const key = `${sim.state.phase}:${isTouch}:${offered.map((u) => `${u.id}:${sim.getUpgradeStacks(u.id)}`).join(",")}`;
   if (key === lastRenderedUpgradeKey) return;
   lastRenderedUpgradeKey = key;
   upgradeCardsEl.replaceChildren();
@@ -304,12 +305,17 @@ function renderUpgradeCards(): void {
     card.className = "gr-upgrade-card";
     card.dataset.upgradeId = spec.id;
     card.dataset.hotkey = String(idx + 1);
+    const badgeHtml = currentStack > 0
+      ? `<span class="gr-upgrade-key">${copy.stackLabel(currentStack)} → ${copy.stackLabel(currentStack + 1)}</span>`
+      : isTouch
+        ? ""
+        : `<span class="gr-upgrade-key gr-upgrade-key-hotkey">[${idx + 1}]</span>`;
     card.innerHTML = `
       <div class="gr-upgrade-card-top">
         <span class="gr-upgrade-icon" style="color:${spec.accentColor}">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${upgradeSvgPath(spec.iconKey)}</svg>
         </span>
-        <span class="gr-upgrade-key">${currentStack > 0 ? `${copy.stackLabel(currentStack)} → ${copy.stackLabel(currentStack + 1)}` : `[${idx + 1}]`}</span>
+        ${badgeHtml}
       </div>
       <div class="gr-upgrade-name">${locale === "en-US" ? spec.name : spec.nameZh}</div>
       <div class="gr-upgrade-desc">${locale === "en-US" ? spec.description : spec.descriptionZh}</div>
@@ -373,6 +379,10 @@ function syncUI(dtMs = 16): void {
   const controlsHint = document.getElementById("controls-hint");
   if (controlsHint) {
     controlsHint.textContent = isTouchDeviceViewport() ? copy.controlsHintMobile : copy.controlsHintDesktop;
+  }
+  const upgradeSubEl = document.getElementById("upgrade-subtitle");
+  if (upgradeSubEl) {
+    upgradeSubEl.textContent = isTouchDeviceViewport() ? copy.upgradeSubtitleMobile : copy.upgradeSubtitle;
   }
 
   renderStageSelector();
@@ -494,7 +504,7 @@ function handleEvents(events: SimEvent[]): void {
   syncUI(0);
 }
 
-const phaserScene = new GateRushScene(sim, () => input, handleEvents, assetUrls);
+const phaserScene = new GateRushScene(sim, () => input, handleEvents, assetUrls, locale);
 
 const minRenderSize = 2;
 const game = new Phaser.Game({

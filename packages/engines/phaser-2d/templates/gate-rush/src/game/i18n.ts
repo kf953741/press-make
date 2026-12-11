@@ -35,6 +35,7 @@ export interface GameCopy {
   readonly upgradeEyebrow: string;
   readonly upgradeTitle: string;
   readonly upgradeSubtitle: string;
+  readonly upgradeSubtitleMobile: string;
   readonly stackLabel: (n: number) => string;
   readonly stageBanner: (num: number, total: number, name: string) => string;
   readonly bossPhase: (phase: number, total: number) => string;
@@ -55,6 +56,7 @@ export interface GameCopy {
   readonly defeatSummary: string;
   readonly stageLockedToast: string;
   readonly eventToast: (detail: string | undefined, event: string, fallback?: string) => string | undefined;
+  readonly calloutLabel: (detail: string | undefined, event: string, fallback?: string, value?: number) => string | undefined;
 }
 
 const ZH_COPY: GameCopy = {
@@ -75,6 +77,7 @@ const ZH_COPY: GameCopy = {
   upgradeEyebrow: "STAGE CLEARED · FIELD UPGRADE",
   upgradeTitle: "战地强化",
   upgradeSubtitle: "选择一项永久强化，立刻奔赴下一战区（支持按键 1 / 2 / 3）",
+  upgradeSubtitleMobile: "轻触选择一项永久强化，立刻奔赴下一战区",
   stackLabel: (n) => `LV.${n}`,
   stageBanner: (num, total, name) => `STAGE ${num}/${total} · ${name}`,
   bossPhase: (phase, total) => `P${phase}/${total}`,
@@ -96,6 +99,46 @@ const ZH_COPY: GameCopy = {
   defeatSummary: "持续射击红门与锁门可翻转增益；用 [2] 苍穹轰炸打断 Boss 激光，[3] 圣盾稳吃爆发！",
   stageLockedToast: "通关前置战区解锁",
   eventToast: (_detail, _event, fallback) => fallback,
+  calloutLabel: (detail, event, fallback, value) => {
+    switch (detail) {
+      case "barrel_explode":
+        return "爆燃!!";
+      case "cryo_explode":
+        return "寒冰冻结!";
+      case "skill_orbital":
+        return "苍穹轰炸!";
+      case "skill_volley":
+        return "齐射超载!";
+      case "skill_aegis":
+        return typeof value === "number" && value > 0 ? `圣盾增援 +${value}!` : "圣盾冲锋!";
+      case "aegis_block":
+        return "圣盾格挡!";
+      case "boss_interrupt":
+        return "激光打断!";
+      case "boss_shield_break":
+        return "护盾击破!";
+      case "boss_laser_warn":
+        return "激光预警!";
+      case "boss_laser_fire":
+        return "激光扫射!";
+      case "boss_summon":
+        return "敌军增援!";
+      case "boss_phase_shift":
+        if (fallback?.includes("PHASE 3")) return "三阶段 · 核心过载!";
+        if (fallback?.includes("PHASE 2")) return "二阶段 · 裂隙激光!";
+        return "阶段转换!";
+      case "boss_defeat":
+        return fallback ?? "Boss 击破!!";
+      case "weapon_upgrade":
+        return fallback ?? "武器进化!";
+      case "stage_clear":
+        return "战区攻克!";
+      default:
+        if (event === "boost") return "齐射超载!";
+        if (event === "run_clear") return "战役凯旋!!";
+        return fallback;
+    }
+  },
 };
 
 const EN_COPY: GameCopy = {
@@ -116,6 +159,7 @@ const EN_COPY: GameCopy = {
   upgradeEyebrow: "STAGE CLEARED · FIELD UPGRADE",
   upgradeTitle: "Field Upgrade",
   upgradeSubtitle: "Pick one permanent perk to deploy into the next sector (Keys 1 / 2 / 3)",
+  upgradeSubtitleMobile: "Tap one permanent perk to deploy into the next sector",
   stackLabel: (n) => `LV.${n}`,
   stageBanner: (num, total, name) => `STAGE ${num}/${total} · ${name.toUpperCase()}`,
   bossPhase: (phase, total) => `P${phase}/${total}`,
@@ -173,6 +217,51 @@ const EN_COPY: GameCopy = {
         return "Enemy line breached!";
       default:
         if (event === "run_clear") return "Obsidian Citadel conquered!";
+        return fallback && /^[\x20-\x7E]+$/.test(fallback) ? fallback : undefined;
+    }
+  },
+  calloutLabel: (detail, event, fallback, value) => {
+    switch (detail) {
+      case "barrel_explode":
+        return "BOOM!!";
+      case "cryo_explode":
+        return "CRYO FREEZE!";
+      case "skill_orbital":
+        return "ORBITAL STRIKE!";
+      case "skill_volley":
+        return "OVERDRIVE!";
+      case "skill_aegis":
+        return typeof value === "number" && value > 0 ? `AEGIS +${value}!` : "AEGIS SURGE!";
+      case "aegis_block":
+        return "BLOCKED!";
+      case "boss_interrupt":
+        return "INTERRUPT!";
+      case "boss_shield_break":
+        return "SHIELD BREAK!";
+      case "boss_laser_warn":
+        return "WARNING!";
+      case "boss_laser_fire":
+        return "LASER!";
+      case "boss_summon":
+        return "REINFORCEMENTS!";
+      case "boss_phase_shift":
+        return fallback ?? "PHASE SHIFT!";
+      case "boss_defeat":
+        return "BOSS DEFEATED!!";
+      case "weapon_upgrade":
+      case "gate_weapon":
+        return "WEAPON EVOLVED!";
+      case "gate_unlock":
+        return "UNLOCKED!";
+      case "gate_flip":
+        return "CHARGED!";
+      case "gate_buff":
+        return typeof value === "number" && value > 0 ? `+${value}` : "SURGE!";
+      case "stage_clear":
+        return "STAGE CLEAR!";
+      default:
+        if (event === "boost") return "OVERDRIVE!";
+        if (event === "run_clear") return "VICTORY!!";
         return fallback && /^[\x20-\x7E]+$/.test(fallback) ? fallback : undefined;
     }
   },

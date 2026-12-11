@@ -20,6 +20,7 @@ import {
   type SimInput,
   type WeaponCrate,
 } from "./sim.js";
+import { getGameCopy, type GameCopy, type GameLocale } from "./i18n.js";
 import { bakeGateRushFxTextures } from "./sprites.js";
 
 export interface GateRushAssetUrls {
@@ -219,6 +220,7 @@ function blendRenderSnapshot(
 
 export class GateRushScene extends Phaser.Scene {
   private readonly assetUrls: GateRushAssetUrls;
+  private readonly copy: GameCopy;
 
   private duskSkyImg?: Phaser.GameObjects.Image;
   private skybridgeImg?: Phaser.GameObjects.Image;
@@ -283,9 +285,11 @@ export class GateRushScene extends Phaser.Scene {
     private readonly readInput: () => SimInput,
     private readonly onEvents: (events: SimEvent[]) => void,
     assets?: GateRushAssetUrls | string,
+    locale: GameLocale = "zh-CN",
   ) {
     super("GateRushScene");
     this.assetUrls = typeof assets === "string" ? { heroTrooper: assets } : (assets ?? {});
+    this.copy = getGameCopy(locale);
     this.juice = createJuice2D<SimInput>({
       reducedMotion: sim.tuning.reducedMotion,
       shake: { maxOffsetX: 10, maxOffsetY: 8, maxAngleRad: 0.012, decayPerSec: 3.1, frequencyHz: 30 },
@@ -450,11 +454,14 @@ export class GateRushScene extends Phaser.Scene {
         continue;
       }
 
+      const callout = (fallback?: string) => this.copy.calloutLabel(ev.detail, ev.event, ev.label ?? fallback, ev.value);
+
       if (ev.detail === "gate_flip" || ev.detail === "gate_unlock") {
         this.juice.shake.addTrauma(ev.detail === "gate_unlock" ? 0.28 : 0.2);
         this.spawnRing(pt.sx, pt.sy - 26 * pt.k, 74 * pt.k, 0x34d399, 0.36);
         this.spawnBurst(pt.sx, pt.sy - 26 * pt.k, 16, [0x5eead4, 0x7dd3fc, 0xffffff, 0xfde68a], "spark", 110, 270, 0.38);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 32 * pt.k, ev.label, "#6EE7B7", 1.12);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 32 * pt.k, text, "#6EE7B7", 1.12);
         continue;
       }
 
@@ -464,7 +471,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 134 * pt.k, 0x67e8f9, 0.42);
         this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 86 * pt.k, 0xe0f2fe, 0.28);
         this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 24, [0x67e8f9, 0x38bdf8, 0xe0f2fe, 0xffffff], "shard", 95, 290, 0.48);
-        this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, ev.label ?? "CRYO FREEZE!", "#67E8F9", 1.2);
+        const text = callout("CRYO FREEZE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, text, "#67E8F9", 1.2);
         continue;
       }
 
@@ -474,7 +482,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy, 168 * pt.k, 0x38bdf8, 0.48);
         this.spawnRing(pt.sx, pt.sy, 110 * pt.k, 0xe0f2fe, 0.34);
         this.spawnBurst(pt.sx, pt.sy, 30, [0x38bdf8, 0x7dd3fc, 0xe0f2fe, 0xffffff], "spark", 130, 360, 0.56);
-        this.spawnCallout(pt.sx, pt.sy - 46 * pt.k, ev.label ?? "ORBITAL STRIKE!", "#7DD3FC", 1.28);
+        const text = callout("ORBITAL STRIKE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 46 * pt.k, text, "#7DD3FC", 1.28);
         continue;
       }
 
@@ -482,14 +491,23 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.24);
         this.spawnRing(pt.sx, pt.sy, 118, 0x34d399, 0.4);
         this.spawnBurst(pt.sx, pt.sy, 20, [0x34d399, 0xa7f3d0, 0xffffff], "spark", 95, 250, 0.42);
-        this.spawnCallout(pt.sx, pt.sy - 56, ev.label ?? "AEGIS SURGE!", "#6EE7B7", 1.22);
+        const text = callout("AEGIS SURGE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 56, text, "#6EE7B7", 1.22);
         continue;
       }
 
       if (ev.detail === "aegis_block") {
         this.spawnRing(pt.sx, pt.sy, 72, 0x34d399, 0.28);
         this.spawnBurst(pt.sx, pt.sy, 10, [0x34d399, 0xffffff], "spark", 80, 180, 0.28);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 36, ev.label, "#6EE7B7", 1.05);
+        const text = callout("BLOCKED!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36, text, "#6EE7B7", 1.05);
+        continue;
+      }
+
+      if (ev.detail === "boss_laser_warn") {
+        this.juice.shake.addTrauma(0.14);
+        const text = callout("WARNING!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 72 * pt.k, text, "#FDA4AF", 1.24);
         continue;
       }
 
@@ -499,7 +517,8 @@ export class GateRushScene extends Phaser.Scene {
         const col = parseHexColor(ev.color, 0x38bdf8);
         this.spawnRing(pt.sx, pt.sy - 54 * pt.k, 146 * pt.k, col, 0.46);
         this.spawnBurst(pt.sx, pt.sy - 54 * pt.k, 26, [col, 0xfde68a, 0xffffff], "shard", 110, 320, 0.54);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 90 * pt.k, ev.label, ev.color ?? "#7DD3FC", 1.24);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 90 * pt.k, text, ev.color ?? "#7DD3FC", 1.24);
         continue;
       }
 
@@ -514,7 +533,8 @@ export class GateRushScene extends Phaser.Scene {
         const col = parseHexColor(ev.color, 0x34d399);
         this.spawnRing(pt.sx, pt.sy - 20 * pt.k, 82 * pt.k, col, 0.36);
         this.spawnBurst(pt.sx, pt.sy - 20 * pt.k, 16, [col, 0xe0f2fe, 0xffffff], "shard", 95, 240, 0.42);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label, ev.color ?? "#7DD3FC", 1.18);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, text, ev.color ?? "#7DD3FC", 1.18);
         continue;
       }
 
@@ -538,7 +558,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 82 * pt.k, 0xfef3c7, 0.26);
         this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 22, [0xe86b3a, 0xf5b95b, 0xd97706, 0xfff7ed], "fire", 85, 280, 0.46);
         this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 16, [0xfef3c7, 0xf59e0b], "spark", 140, 340, 0.34);
-        this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, ev.label ?? "BOOM!!", "#FDE68A", 1.24);
+        const text = callout("BOOM!!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, text, "#FDE68A", 1.24);
         continue;
       }
 
@@ -547,7 +568,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.3);
         this.spawnRing(pt.sx, pt.sy - 18 * pt.k, 90 * pt.k, 0xf5b95b, 0.38);
         this.spawnBurst(pt.sx, pt.sy - 18 * pt.k, 18, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 105, 270, 0.44);
-        this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label ?? "火力升级!", "#FDE68A", 1.22);
+        const text = callout("火力升级!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, text, "#FDE68A", 1.22);
         continue;
       }
 
@@ -555,7 +577,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.22);
         this.spawnRing(pt.sx, pt.sy - 16 * pt.k, 58 * pt.k, 0xe86b3a, 0.3);
         this.spawnBurst(pt.sx, pt.sy - 16 * pt.k, 14, [0xe86b3a, 0xf5b95b, 0xfff7ed], "shard", 85, 220, 0.38);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 26 * pt.k, ev.label, "#BAE6FD", 1.02);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 26 * pt.k, text, "#BAE6FD", 1.02);
         continue;
       }
 
@@ -564,7 +587,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.5);
         this.spawnRing(pt.sx, pt.sy - 60 * pt.k, 136 * pt.k, 0x7dd3fc, 0.44);
         this.spawnBurst(pt.sx, pt.sy - 60 * pt.k, 24, [0x7dd3fc, 0xe0f2fe, 0xffffff, 0xf5b95b], "shard", 120, 320, 0.54);
-        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "SHIELD BREAK", "#BAE6FD", 1.24);
+        const text = callout("SHIELD BREAK");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, text, "#BAE6FD", 1.24);
         continue;
       }
 
@@ -575,7 +599,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy - 64 * pt.k, 118 * pt.k, 0xe86b3a, 0.4);
         this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 32, [0xe86b3a, 0xf5b95b, 0xfef3c7, 0xffffff], "fire", 90, 320, 0.62);
         this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 26, [0xf5b95b, 0x7dd3fc, 0x5eead4, 0xffffff], "shard", 130, 340, 0.8);
-        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "巨神击破", "#FDE68A", 1.38);
+        const text = callout("Boss 击破!!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, text, "#FDE68A", 1.38);
         continue;
       }
 
@@ -583,7 +608,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.24);
         this.spawnRing(pt.sx, pt.sy, 102, 0xf5b95b, 0.36);
         this.spawnBurst(pt.sx, pt.sy, 16, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 110, 280, 0.36);
-        this.spawnCallout(pt.sx, pt.sy - 54, "OVERDRIVE", "#FDE68A", 1.22);
+        const text = callout("OVERDRIVE");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 54, text, "#FDE68A", 1.22);
         continue;
       }
 
@@ -593,7 +619,8 @@ export class GateRushScene extends Phaser.Scene {
         this.damageVignette = this.sim.tuning.reducedMotion ? 0.14 : 0.42;
         this.spawnRing(pt.sx, pt.sy, 68 * pt.k, 0xe86b3a, 0.32);
         this.spawnBurst(pt.sx, pt.sy, 14, [0xe86b3a, 0x7dd3fc, 0xffffff], "shard", 85, 220, 0.36);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 36, ev.label, "#FCA5A5", 1.15);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36, text, "#FCA5A5", 1.15);
         continue;
       }
 
@@ -1057,8 +1084,9 @@ export class GateRushScene extends Phaser.Scene {
 
       if (beam.warningTicks > 0) {
         const progress = 1 - beam.warningTicks / Math.max(1, beam.maxWarningTicks);
-        const blink = 0.45 + 0.55 * Math.abs(Math.sin(this.renderTime * (12 + progress * 16)));
-        this.roadFxGfx.fillStyle(0xef4444, (0.14 + progress * 0.22) * blink);
+        const blink = 0.58 + 0.42 * Math.abs(Math.sin(this.renderTime * (12 + progress * 16)));
+        // High-contrast crimson danger corridor against dark obsidian flagstones
+        this.roadFxGfx.fillStyle(0xf43f5e, (0.28 + progress * 0.28) * blink);
         this.roadFxGfx.beginPath();
         this.roadFxGfx.moveTo(pFarL.sx, pFarL.sy);
         this.roadFxGfx.lineTo(pFarR.sx, pFarR.sy);
@@ -1067,17 +1095,38 @@ export class GateRushScene extends Phaser.Scene {
         this.roadFxGfx.closePath();
         this.roadFxGfx.fillPath();
 
-        const inset = (1 - progress) * 0.35;
+        // Brighter inner crimson warning core + marching hazard chevrons
+        const inset = (1 - progress) * 0.34;
         const innerFarL = pFarL.sx + (pFarR.sx - pFarL.sx) * inset;
         const innerFarR = pFarR.sx - (pFarR.sx - pFarL.sx) * inset;
         const innerNearL = pNearL.sx + (pNearR.sx - pNearL.sx) * inset;
         const innerNearR = pNearR.sx - (pNearR.sx - pNearL.sx) * inset;
-        this.roadFxGfx.lineStyle(2.2, 0xfca5a5, 0.85 * blink);
+        this.roadFxGfx.fillStyle(0xff2a4b, (0.2 + progress * 0.24) * blink);
+        this.roadFxGfx.beginPath();
+        this.roadFxGfx.moveTo(innerFarL, pFarL.sy);
+        this.roadFxGfx.lineTo(innerFarR, pFarR.sy);
+        this.roadFxGfx.lineTo(innerNearR, pNearR.sy);
+        this.roadFxGfx.lineTo(innerNearL, pNearL.sy);
+        this.roadFxGfx.closePath();
+        this.roadFxGfx.fillPath();
+
+        this.roadFxGfx.lineStyle(3.2, 0xfda4af, 0.96 * blink);
         this.roadFxGfx.lineBetween(pFarL.sx, pFarL.sy, pNearL.sx, pNearL.sy);
         this.roadFxGfx.lineBetween(pFarR.sx, pFarR.sy, pNearR.sx, pNearR.sy);
-        this.roadFxGfx.lineStyle(1.4, 0xffffff, 0.72 * blink);
+        this.roadFxGfx.lineStyle(1.8, 0xffffff, 0.88 * blink);
         this.roadFxGfx.lineBetween(innerFarL, pFarL.sy, innerNearL, pNearL.sy);
         this.roadFxGfx.lineBetween(innerFarR, pFarR.sy, innerNearR, pNearR.sy);
+
+        // Crisp horizontal warning pulse bars sweeping along the danger lane
+        const bandPhase = (this.renderTime * 2.6) % 1;
+        for (let step = 0; step < 4; step++) {
+          const frac = (step * 0.25 + bandPhase) % 1;
+          const by = startY + (endY - startY) * frac;
+          const bL = this.projectPoint(beam.laneX - beam.halfWidth * 0.88, by, camY, shakeX, shakeY, L);
+          const bR = this.projectPoint(beam.laneX + beam.halfWidth * 0.88, by, camY, shakeX, shakeY, L);
+          this.roadFxGfx.lineStyle(Math.max(1.6, 2.8 * bL.k), 0xffe4e6, 0.72 * blink);
+          this.roadFxGfx.lineBetween(bL.sx, bL.sy, bR.sx, bR.sy);
+        }
       } else {
         const fireAlpha = Math.min(1, beam.fireTicks / Math.max(1, beam.maxFireTicks) + 0.35);
         this.fxGfx.fillStyle(0xf43f5e, 0.68 * fireAlpha);
