@@ -189,18 +189,6 @@ function startWorkbench(): void {
     isSyncPendingSnapshot,
     copyTextWithToast,
     writeClipboardText,
-    getWelcomePromptStyle: () => (controllersReady ? studioUx.getDraftStyle("home") : null),
-    setWelcomePromptStyle: (family, opts) => {
-      if (controllersReady) studioUx.setDraftStyle("home", family, opts);
-    },
-    decorateComposerPrompt: (prompt) => (controllersReady ? studioUx.decorateComposerPrompt(prompt) : prompt),
-    setComposerPromptStyle: (family, opts) => {
-      if (!controllersReady) return;
-      const owner = projectState.snapshot?.projectSessionId ?? "home";
-      studioUx.setDraftStyle(owner, family, opts);
-    },
-    clearWelcomePromptStyle: () => { if (controllersReady) studioUx.clearWelcomePromptStyle(); },
-    clearComposerPromptStyle: () => { if (controllersReady) studioUx.clearComposerPromptStyle(); },
   };
 
   // Controllers are constructed synchronously. Cross-panel calls begin after event wiring.
@@ -358,16 +346,14 @@ function startWorkbench(): void {
     onQualificationDirty: () => {
       exporter.refreshStudioUxPublishSurfaces();
     },
-    onDraftStyleChange: (owner) => {
-      if (owner === "home" && controllersReady) {
-        projects.cancelWelcomePreparation("style");
-      }
-    },
     copyText: (text) => writeClipboardText(text),
     showToast,
   });
   settings.subscribeLocale(() => {
     studioUx.refreshLocale();
+    if (controllersReady && dom.newProjectModal.classList.contains("open")) {
+      projects.refreshNewProjectModalLocale?.();
+    }
   });
   const homeSharedTools = createHomeSharedToolsController(
     {
@@ -383,14 +369,12 @@ function startWorkbench(): void {
       inpComposerFile: dom.inpComposerFile,
       btnComposerAttach: dom.btnComposerAttach,
       btnComposerAi: dom.btnComposerAi,
-      composerFastBriefBar: dom.composerFastBriefBar,
       modelSwitcherPopover: dom.modelSwitcherPopover,
       btnRailAiSettings: dom.btnRailAiSettings,
     },
     {
       closePopoversBeforeMove: () => {
         dismissModelSwitcherPopover();
-        studioUx.composerBrief.setMenuOpen(false);
       },
     },
   );
@@ -590,7 +574,6 @@ function startWorkbench(): void {
     versionHistory.closePopover();
     liveGrowth.closeMilestonePopover();
     dismissModelSwitcherPopover();
-    studioUx.composerBrief.setMenuOpen(false);
     skills.closeSkillMentionPopover();
     dom.bridgePopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
@@ -671,7 +654,6 @@ function startWorkbench(): void {
       // Reparent shared composer tools & settings button before entering target surface
       homeSharedTools.mountForSurface(next);
       const draftOwner = onWorkspace && projectState.snapshot ? projectState.snapshot.projectSessionId : "home";
-      studioUx.setActiveDraftOwner(draftOwner, onWorkspace ? "composer" : "welcome");
       turns.setAttachmentOwner(draftOwner);
 
       if (prev === "community" && !onCommunity && communityGallery.isOpen()) {
@@ -1433,7 +1415,6 @@ function startWorkbench(): void {
     assets.initializeViewers();
       wireEvents();
       homeSharedTools.mountForSurface("home");
-      studioUx.setActiveDraftOwner("home", "welcome");
       turns.setAttachmentOwner("home");
       settings.applySavedLocale();
       studioUx.refreshLocale();

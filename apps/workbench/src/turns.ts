@@ -645,9 +645,6 @@ export function createTurnController(context: TurnControllerContext) {
       dom.btnComposerAutoEnhance.setAttribute("aria-pressed", String(localState.autoEnhanceFirstTurn));
       dom.btnComposerAutoEnhance.textContent = t("composer.autoEnhance");
     }
-    if (dom.chkNewProjAutoEnhance) {
-      dom.chkNewProjAutoEnhance.checked = localState.autoEnhanceFirstTurn;
-    }
   }
 
   function syncComposerEffortUi(): void {
@@ -2936,11 +2933,7 @@ export function createTurnController(context: TurnControllerContext) {
       return;
     }
     const basePrompt = rawInput || "请参考我附上的参考图片来调整当前游戏。";
-    const decorate = () => shell.decorateComposerPrompt?.(basePrompt) ?? basePrompt;
-    const raw = decorate();
-    const clearStyleIfConsumed = () => {
-      if (decorate() === raw) shell.clearComposerPromptStyle?.();
-    };
+    const raw = basePrompt;
     retryAfter.cancel("user_submit");
 
     // If a write/turn is currently running for the active project, enqueue into PromptQueueController
@@ -3002,7 +2995,6 @@ export function createTurnController(context: TurnControllerContext) {
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
-        clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       renderComposerAttachments();
@@ -3066,7 +3058,6 @@ export function createTurnController(context: TurnControllerContext) {
             autoResizeComposerInput();
             clearComposerEnhanceUndo();
             context.skills.closeSkillMentionPopover();
-            clearStyleIfConsumed();
           }
           localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
           renderComposerAttachments();
@@ -3175,7 +3166,6 @@ export function createTurnController(context: TurnControllerContext) {
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
-        clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       if (consumePointEditSamples) {
@@ -3768,7 +3758,6 @@ export function createTurnController(context: TurnControllerContext) {
       ) {
         const totalChars = typeof ev.totalChars === "number" ? ev.totalChars : ev.delta.length;
         handleComposerEnhanceDelta(ev.requestId, ev.delta, totalChars);
-        context.projects.handleNewProjectEnhanceDelta?.(ev.requestId, ev.delta, totalChars);
         context.projects.handleWelcomeOriginalEnhanceDelta?.(ev.requestId, ev.delta, totalChars);
         return;
       }

@@ -285,6 +285,66 @@ export class GateAudio {
         { bus: "music", gainDb: 2.2, pitchJitter: 0 },
       );
 
+      // Orbital Strike skybeam drop (deep orbital sub-boom + harmonic plasma shimmer)
+      this.director.registerBuffer(
+        "orbital_strike",
+        [
+          synthGateBuffer(ctx, 0.56, (t, p, n) => {
+            const env = Math.min(1, t / 0.01) * Math.pow(1 - p, 1.25);
+            const dropHz = 260 * Math.pow(0.18, p);
+            const sub = Math.sin(2 * Math.PI * dropHz * t) * 0.68;
+            const beam = Math.sin(2 * Math.PI * (640 - p * 220) * t) * 0.28;
+            const roar = n * Math.pow(1 - p, 1.1) * 0.42;
+            return (sub + beam + roar) * env * 0.88;
+          }),
+        ],
+        { bus: "sfx", gainDb: 3.2, pitchJitter: 0.08 },
+      );
+
+      // Aegis Surge emerald shield barrier chime
+      this.director.registerBuffer(
+        "aegis_surge",
+        [
+          synthGateBuffer(ctx, 0.36, (t, p) => {
+            const env = Math.min(1, t / 0.012) * Math.pow(1 - p, 1.3);
+            const f1 = Math.sin(2 * Math.PI * 392 * t) * 0.42;
+            const f2 = Math.sin(2 * Math.PI * 587.33 * t) * 0.38;
+            const f3 = Math.sin(2 * Math.PI * 783.99 * t) * (t > 0.04 ? 0.35 : 0.1);
+            return (f1 + f2 + f3) * env * 0.78;
+          }),
+        ],
+        { bus: "sfx", gainDb: 2.0, pitchJitter: 0.08 },
+      );
+
+      // Cryo Barrel frost shatter
+      this.director.registerBuffer(
+        "cryo_explode",
+        [
+          synthGateBuffer(ctx, 0.34, (t, p, n) => {
+            const env = Math.min(1, t / 0.004) * Math.pow(1 - p, 1.45);
+            const glass = Math.sin(2 * Math.PI * (1680 - p * 740) * t) * 0.45;
+            const chime = Math.sin(2 * Math.PI * 2349 * t) * Math.exp(-t * 14) * 0.35;
+            const frost = n * Math.pow(1 - p, 1.5) * 0.36;
+            return (glass + chime + frost) * env * 0.82;
+          }),
+        ],
+        { bus: "sfx", gainDb: 2.4, pitchJitter: 0.18 },
+      );
+
+      // Boss laser telegraph warning siren
+      this.director.registerBuffer(
+        "boss_laser_warn",
+        [
+          synthGateBuffer(ctx, 0.28, (t, p) => {
+            const env = Math.min(1, t / 0.01) * Math.pow(1 - p, 1.15);
+            const pulse = 0.65 + 0.35 * Math.sin(2 * Math.PI * 16 * t);
+            const hz = 520 + p * 340;
+            return Math.sin(2 * Math.PI * hz * t) * pulse * env * 0.56;
+          }),
+        ],
+        { bus: "ui", gainDb: 0.8, pitchJitter: 0 },
+      );
+
       // Defeat power-down
       this.director.registerBuffer(
         "run_fail",
@@ -366,7 +426,73 @@ export class GateAudio {
       return;
     }
 
-    if (ev.detail === "boss_shield_break") {
+    if (ev.detail === "skill_orbital") {
+      this.director.duckMusic(10, 0.22, 0.42);
+      if (this.director.has("orbital_strike")) {
+        this.director.play("orbital_strike");
+      } else {
+        this.director.playSynthCue("explosion", 0.95, { bus: "sfx" });
+      }
+      return;
+    }
+
+    if (ev.detail === "skill_aegis" || ev.detail === "aegis_block") {
+      if (this.director.has("aegis_surge")) {
+        this.director.play("aegis_surge", { playbackRate: ev.detail === "aegis_block" ? 1.24 : 1.0 });
+      } else {
+        this.director.playSynthCue("confirm", 0.8, { bus: "sfx" });
+      }
+      return;
+    }
+
+    if (ev.detail === "cryo_explode") {
+      this.director.duckMusic(7, 0.16, 0.28);
+      if (this.director.has("cryo_explode")) {
+        this.director.play("cryo_explode");
+      } else {
+        this.director.playSynthCue("explosion", 0.85, { bus: "sfx" });
+      }
+      return;
+    }
+
+    if (ev.detail === "boss_laser_warn") {
+      if (this.director.has("boss_laser_warn")) {
+        this.director.play("boss_laser_warn");
+      } else {
+        this.director.playSynthCue("alarm", 0.6, { bus: "ui" });
+      }
+      return;
+    }
+
+    if (ev.detail === "boss_laser_fire") {
+      if (this.director.has("orbital_strike")) {
+        this.director.play("orbital_strike", { playbackRate: 1.35 });
+      } else {
+        this.director.playSynthCue("hit", 0.85, { bus: "sfx" });
+      }
+      return;
+    }
+
+    if (ev.detail === "boss_interrupt" || ev.detail === "gate_unlock") {
+      if (this.director.has("gate_flip")) {
+        this.director.play("gate_flip", { playbackRate: 1.16 });
+      } else {
+        this.director.playSynthCue("confirm", 0.9, { bus: "sfx" });
+      }
+      return;
+    }
+
+    if (ev.detail === "stage_clear" || ev.detail === "upgrade_pick") {
+      this.director.duckMusic(6, 0.2, 0.35);
+      if (this.director.has("weapon_upgrade")) {
+        this.director.play("weapon_upgrade", { bus: "ui", playbackRate: ev.detail === "stage_clear" ? 1.08 : 1.2 });
+      } else {
+        this.director.playSynthCue("confirm", 0.95, { bus: "ui" });
+      }
+      return;
+    }
+
+    if (ev.detail === "boss_shield_break" || ev.detail === "boss_phase_shift") {
       this.director.duckMusic(8, 0.18, 0.3);
       if (this.director.has("boss_shield_break")) {
         this.director.play("boss_shield_break");

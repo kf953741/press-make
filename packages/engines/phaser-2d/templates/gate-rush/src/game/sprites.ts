@@ -248,9 +248,75 @@ function drawDamageVignette(ctx: CanvasRenderingContext2D, w: number, h: number)
   ctx.fillRect(0, 0, w, h);
 }
 
+/** Frosted obsidian & glowing cryo-cyan tactical freeze canister for Stage 2 & 3. */
+function drawCryoBarrel(ctx: CanvasRenderingContext2D, w: number, h: number, flashWhite: boolean): void {
+  const cx = w * 0.5;
+  const topY = 18;
+  const bodyW = 46;
+  const bodyH = 84;
+  const x0 = cx - bodyW * 0.5;
+
+  // Cold frosty cyan ambient aura
+  const aura = ctx.createRadialGradient(cx, topY + bodyH * 0.5, 6, cx, topY + bodyH * 0.5, 42);
+  aura.addColorStop(0, "rgba(103, 232, 249, 0.42)");
+  aura.addColorStop(1, "rgba(56, 189, 248, 0)");
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(cx, topY + bodyH * 0.5, 42, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Slate-ice metallic canister body
+  const grad = ctx.createLinearGradient(x0, topY, x0 + bodyW, topY);
+  grad.addColorStop(0, "#1e293b");
+  grad.addColorStop(0.32, "#475569");
+  grad.addColorStop(0.7, "#1e3a5f");
+  grad.addColorStop(1, "#0f172a");
+  ctx.fillStyle = grad;
+  ctx.strokeStyle = "#7dd3fc";
+  ctx.lineWidth = 2.4;
+  roundRectPath(ctx, x0, topY, bodyW, bodyH, 11);
+  ctx.fill();
+  ctx.stroke();
+
+  // Brushed silver-titanium bands
+  ctx.fillStyle = "#cbd5e1";
+  ctx.fillRect(x0 - 2, topY + 12, bodyW + 4, 6);
+  ctx.fillRect(x0 - 2, topY + bodyH - 18, bodyW + 4, 6);
+
+  // Glowing liquid-cryo core chamber
+  const core = ctx.createRadialGradient(cx, topY + bodyH * 0.5, 2, cx, topY + bodyH * 0.5, 22);
+  core.addColorStop(0, "#ffffff");
+  core.addColorStop(0.38, "#67e8f9");
+  core.addColorStop(0.8, "#0284c7");
+  core.addColorStop(1, "#0c4a6e");
+  ctx.fillStyle = core;
+  roundRectPath(ctx, x0 + 8, topY + 24, bodyW - 16, bodyH - 48, 6);
+  ctx.fill();
+
+  // Crisp snowflake/diamond frost emblem
+  ctx.strokeStyle = "#ecfeff";
+  ctx.lineWidth = 2;
+  const cy = topY + bodyH * 0.5;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 11);
+  ctx.lineTo(cx, cy + 11);
+  ctx.moveTo(cx - 9.5, cy - 5.5);
+  ctx.lineTo(cx + 9.5, cy + 5.5);
+  ctx.moveTo(cx + 9.5, cy - 5.5);
+  ctx.lineTo(cx - 9.5, cy + 5.5);
+  ctx.stroke();
+
+  if (flashWhite) {
+    ctx.globalCompositeOperation = "source-atop";
+    ctx.fillStyle = "rgba(236, 254, 255, 0.8)";
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = "source-over";
+  }
+}
+
 /**
- * Bakes lightweight optical FX textures (glows, shadows, mist wisps, sky gradient, vignette, plasma needles, supply pod).
- * All characters, enemies, Titan Boss, barrels, and the skybridge world use real curated art assets.
+ * Bakes lightweight optical FX textures (glows, shadows, mist wisps, sky gradient, vignette, plasma needles, supply pod, cryo barrel).
+ * All characters, enemies, Titan Boss, fuel barrels, and the skybridge world use real curated art assets.
  */
 export function bakeGateRushFxTextures(scene: Phaser.Scene): void {
   bakeTexture(scene, "fx-glow", 64, 64, drawGlowOrb);
@@ -262,8 +328,12 @@ export function bakeGateRushFxTextures(scene: Phaser.Scene): void {
   bakeTexture(scene, "fx-bolt-cyan", 16, 58, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "125, 211, 252", "#bae6fd"));
   bakeTexture(scene, "fx-bolt-gold", 18, 62, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "245, 185, 91", "#fef08a"));
   bakeTexture(scene, "fx-bolt-plasma", 18, 66, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "129, 140, 248", "#e0e7ff"));
-  bakeTexture(scene, "fx-bolt-pierce", 20, 72, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "251, 191, 36", "#ffffff"));
+  bakeTexture(scene, "fx-bolt-pierce", 24, 80, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "251, 191, 36", "#ffffff"));
+  bakeTexture(scene, "fx-bolt-cryo", 18, 62, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "103, 232, 249", "#ecfeff"));
+  bakeTexture(scene, "fx-bolt-drone", 14, 46, (ctx, w, h) => drawPlasmaLance(ctx, w, h, "167, 139, 250", "#ede9fe"));
 
   bakeTexture(scene, "crate-brass", 84, 84, (ctx, w, h) => drawBrassSupplyPod(ctx, w, h, false));
   bakeTexture(scene, "crate-hit", 84, 84, (ctx, w, h) => drawBrassSupplyPod(ctx, w, h, true));
+  bakeTexture(scene, "barrel-cryo", 80, 128, (ctx, w, h) => drawCryoBarrel(ctx, w, h, false));
+  bakeTexture(scene, "barrel-cryo-hit", 80, 128, (ctx, w, h) => drawCryoBarrel(ctx, w, h, true));
 }

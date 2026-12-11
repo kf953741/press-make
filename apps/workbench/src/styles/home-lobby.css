@@ -629,66 +629,6 @@ html[data-ui-mode="creator"] #appWindow[data-surface="workspace"][data-active-ta
   flex-shrink: 0;
 }
 
-/* Shared Style Pill (FastBriefBar) Inside Home Composer */
-#appWindow #home-composer-tools-slot #composer-fast-brief-bar.pm-art-pill-host {
-  position: relative;
-}
-
-#appWindow #home-composer-tools-slot .pm-art-pill-wrap {
-  position: relative;
-}
-
-#appWindow #home-composer-tools-slot .pm-art-pill-btn {
-  height: 30px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--hl-ink-2);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-#appWindow #home-composer-tools-slot .pm-art-pill-btn:hover,
-#appWindow #home-composer-tools-slot .pm-art-pill-btn.open {
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--hl-ink);
-}
-
-#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn:hover,
-#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn.open {
-  background: rgba(18, 22, 30, 0.06);
-}
-
-#appWindow #home-composer-tools-slot .pm-art-pill-btn.is-selected {
-  background: rgba(255, 255, 255, 0.09);
-  color: var(--hl-ink);
-}
-
-#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-btn.is-selected {
-  background: rgba(18, 22, 30, 0.08);
-  color: var(--hl-ink);
-}
-
-/* Style popover drops cleanly BELOW button on Home */
-#appWindow #home-composer-tools-slot .pm-art-pill-wrap .pm-art-pill-menu {
-  position: fixed;
-  transform: none;
-  width: min(268px, calc(100vw - 24px));
-  box-sizing: border-box;
-  overflow-y: auto;
-  background: var(--hl-glass);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border: 1px solid var(--hl-line-strong);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.48);
-  z-index: 80;
-}
-
-#appWindow[data-theme="light"] #home-composer-tools-slot .pm-art-pill-wrap .pm-art-pill-menu {
-  box-shadow: 0 14px 32px rgba(18, 22, 30, 0.14);
-}
-
 /* Sole High-Emphasis White CTA on Home */
 #appWindow #welcome-overlay #btn-welcome-hero-create.pm-send-btn {
   border: 0;

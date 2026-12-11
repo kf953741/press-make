@@ -20,6 +20,7 @@ import {
   type SimInput,
   type WeaponCrate,
 } from "./sim.js";
+import { getGameCopy, type GameCopy, type GameLocale } from "./i18n.js";
 import { bakeGateRushFxTextures } from "./sprites.js";
 
 export interface GateRushAssetUrls {
@@ -53,6 +54,7 @@ interface RenderSnapshot {
   bolts: ReadonlyMap<number, { x: number; y: number }>;
   salvos: ReadonlyMap<number, { x: number; y: number }>;
   barricades: ReadonlyMap<string, { x: number; y: number }>;
+  gates: ReadonlyMap<string, number>;
 }
 
 interface Particle {
@@ -154,12 +156,15 @@ function captureRenderSnapshot(sim: GateRushSim): RenderSnapshot {
   for (const sv of s.bossSalvos) salvos.set(sv.id, { x: sv.x, y: sv.y });
   const barricades = new Map<string, { x: number; y: number }>();
   for (const bar of s.barricades) barricades.set(bar.id, { x: bar.x, y: bar.y });
+  const gates = new Map<string, number>();
+  for (const gate of s.gates) gates.set(gate.id, gate.x);
   return {
     playerX: s.player.x,
     playerY: s.player.y,
     bolts,
     salvos,
     barricades,
+    gates,
   };
 }
 
@@ -198,17 +203,24 @@ function blendRenderSnapshot(
         : pos,
     );
   }
+  const gates = new Map<string, number>();
+  for (const [id, gx] of curr.gates) {
+    const p = prev.gates.get(id);
+    gates.set(id, p !== undefined ? lerpPresentationValue(p, gx, alpha) : gx);
+  }
   return {
     playerX: lerpPresentationValue(prev.playerX, curr.playerX, alpha),
     playerY: lerpPresentationValue(prev.playerY, curr.playerY, alpha),
     bolts,
     salvos,
     barricades,
+    gates,
   };
 }
 
 export class GateRushScene extends Phaser.Scene {
   private readonly assetUrls: GateRushAssetUrls;
+  private readonly copy: GameCopy;
 
   private duskSkyImg?: Phaser.GameObjects.Image;
   private skybridgeImg?: Phaser.GameObjects.Image;
@@ -273,9 +285,11 @@ export class GateRushScene extends Phaser.Scene {
     private readonly readInput: () => SimInput,
     private readonly onEvents: (events: SimEvent[]) => void,
     assets?: GateRushAssetUrls | string,
+    locale: GameLocale = "zh-CN",
   ) {
     super("GateRushScene");
     this.assetUrls = typeof assets === "string" ? { heroTrooper: assets } : (assets ?? {});
+    this.copy = getGameCopy(locale);
     this.juice = createJuice2D<SimInput>({
       reducedMotion: sim.tuning.reducedMotion,
       shake: { maxOffsetX: 10, maxOffsetY: 8, maxAngleRad: 0.012, decayPerSec: 3.1, frequencyHz: 30 },
@@ -440,11 +454,76 @@ export class GateRushScene extends Phaser.Scene {
         continue;
       }
 
-      if (ev.detail === "gate_flip") {
-        this.juice.shake.addTrauma(0.2);
-        this.spawnRing(pt.sx, pt.sy - 26 * pt.k, 68 * pt.k, 0x34d399, 0.34);
-        this.spawnBurst(pt.sx, pt.sy - 26 * pt.k, 14, [0x5eead4, 0x7dd3fc, 0xffffff, 0xfde68a], "spark", 110, 260, 0.36);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 32 * pt.k, ev.label, "#6EE7B7", 1.08);
+      const callout = (fallback?: string) => this.copy.calloutLabel(ev.detail, ev.event, ev.label ?? fallback, ev.value);
+
+      if (ev.detail === "gate_flip" || ev.detail === "gate_unlock") {
+        this.juice.shake.addTrauma(ev.detail === "gate_unlock" ? 0.28 : 0.2);
+        this.spawnRing(pt.sx, pt.sy - 26 * pt.k, 74 * pt.k, 0x34d399, 0.36);
+        this.spawnBurst(pt.sx, pt.sy - 26 * pt.k, 16, [0x5eead4, 0x7dd3fc, 0xffffff, 0xfde68a], "spark", 110, 270, 0.38);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 32 * pt.k, text, "#6EE7B7", 1.12);
+        continue;
+      }
+
+      if (ev.detail === "cryo_explode") {
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(30);
+        this.juice.shake.addTrauma(0.46);
+        this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 134 * pt.k, 0x67e8f9, 0.42);
+        this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 86 * pt.k, 0xe0f2fe, 0.28);
+        this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 24, [0x67e8f9, 0x38bdf8, 0xe0f2fe, 0xffffff], "shard", 95, 290, 0.48);
+        const text = callout("CRYO FREEZE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, text, "#67E8F9", 1.2);
+        continue;
+      }
+
+      if (ev.detail === "skill_orbital") {
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(42);
+        this.juice.shake.addTrauma(0.74);
+        this.spawnRing(pt.sx, pt.sy, 168 * pt.k, 0x38bdf8, 0.48);
+        this.spawnRing(pt.sx, pt.sy, 110 * pt.k, 0xe0f2fe, 0.34);
+        this.spawnBurst(pt.sx, pt.sy, 30, [0x38bdf8, 0x7dd3fc, 0xe0f2fe, 0xffffff], "spark", 130, 360, 0.56);
+        const text = callout("ORBITAL STRIKE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 46 * pt.k, text, "#7DD3FC", 1.28);
+        continue;
+      }
+
+      if (ev.detail === "skill_aegis") {
+        this.juice.shake.addTrauma(0.24);
+        this.spawnRing(pt.sx, pt.sy, 118, 0x34d399, 0.4);
+        this.spawnBurst(pt.sx, pt.sy, 20, [0x34d399, 0xa7f3d0, 0xffffff], "spark", 95, 250, 0.42);
+        const text = callout("AEGIS SURGE!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 56, text, "#6EE7B7", 1.22);
+        continue;
+      }
+
+      if (ev.detail === "aegis_block") {
+        this.spawnRing(pt.sx, pt.sy, 72, 0x34d399, 0.28);
+        this.spawnBurst(pt.sx, pt.sy, 10, [0x34d399, 0xffffff], "spark", 80, 180, 0.28);
+        const text = callout("BLOCKED!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36, text, "#6EE7B7", 1.05);
+        continue;
+      }
+
+      if (ev.detail === "boss_laser_warn") {
+        this.juice.shake.addTrauma(0.14);
+        const text = callout("WARNING!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 72 * pt.k, text, "#FDA4AF", 1.24);
+        continue;
+      }
+
+      if (ev.detail === "boss_interrupt" || ev.detail === "boss_phase_shift") {
+        if (!this.sim.tuning.reducedMotion) this.juice.hitStop.trigger(38);
+        this.juice.shake.addTrauma(0.55);
+        const col = parseHexColor(ev.color, 0x38bdf8);
+        this.spawnRing(pt.sx, pt.sy - 54 * pt.k, 146 * pt.k, col, 0.46);
+        this.spawnBurst(pt.sx, pt.sy - 54 * pt.k, 26, [col, 0xfde68a, 0xffffff], "shard", 110, 320, 0.54);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 90 * pt.k, text, ev.color ?? "#7DD3FC", 1.24);
+        continue;
+      }
+
+      if (ev.detail === "stage_clear") {
+        this.spawnBurst(cam.width * 0.5, cam.height * 0.34, 28, [0xf5b95b, 0x7dd3fc, 0x34d399, 0xffffff], "confetti", 110, 290, 0.9);
         continue;
       }
 
@@ -454,7 +533,8 @@ export class GateRushScene extends Phaser.Scene {
         const col = parseHexColor(ev.color, 0x34d399);
         this.spawnRing(pt.sx, pt.sy - 20 * pt.k, 82 * pt.k, col, 0.36);
         this.spawnBurst(pt.sx, pt.sy - 20 * pt.k, 16, [col, 0xe0f2fe, 0xffffff], "shard", 95, 240, 0.42);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label, ev.color ?? "#7DD3FC", 1.18);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, text, ev.color ?? "#7DD3FC", 1.18);
         continue;
       }
 
@@ -478,7 +558,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy - 12 * pt.k, 82 * pt.k, 0xfef3c7, 0.26);
         this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 22, [0xe86b3a, 0xf5b95b, 0xd97706, 0xfff7ed], "fire", 85, 280, 0.46);
         this.spawnBurst(pt.sx, pt.sy - 12 * pt.k, 16, [0xfef3c7, 0xf59e0b], "spark", 140, 340, 0.34);
-        this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, ev.label ?? "BOOM!!", "#FDE68A", 1.24);
+        const text = callout("BOOM!!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36 * pt.k, text, "#FDE68A", 1.24);
         continue;
       }
 
@@ -487,7 +568,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.3);
         this.spawnRing(pt.sx, pt.sy - 18 * pt.k, 90 * pt.k, 0xf5b95b, 0.38);
         this.spawnBurst(pt.sx, pt.sy - 18 * pt.k, 18, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 105, 270, 0.44);
-        this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, ev.label ?? "火力升级!", "#FDE68A", 1.22);
+        const text = callout("火力升级!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 34 * pt.k, text, "#FDE68A", 1.22);
         continue;
       }
 
@@ -495,7 +577,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.22);
         this.spawnRing(pt.sx, pt.sy - 16 * pt.k, 58 * pt.k, 0xe86b3a, 0.3);
         this.spawnBurst(pt.sx, pt.sy - 16 * pt.k, 14, [0xe86b3a, 0xf5b95b, 0xfff7ed], "shard", 85, 220, 0.38);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 26 * pt.k, ev.label, "#BAE6FD", 1.02);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 26 * pt.k, text, "#BAE6FD", 1.02);
         continue;
       }
 
@@ -504,7 +587,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.5);
         this.spawnRing(pt.sx, pt.sy - 60 * pt.k, 136 * pt.k, 0x7dd3fc, 0.44);
         this.spawnBurst(pt.sx, pt.sy - 60 * pt.k, 24, [0x7dd3fc, 0xe0f2fe, 0xffffff, 0xf5b95b], "shard", 120, 320, 0.54);
-        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "SHIELD BREAK", "#BAE6FD", 1.24);
+        const text = callout("SHIELD BREAK");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, text, "#BAE6FD", 1.24);
         continue;
       }
 
@@ -515,7 +599,8 @@ export class GateRushScene extends Phaser.Scene {
         this.spawnRing(pt.sx, pt.sy - 64 * pt.k, 118 * pt.k, 0xe86b3a, 0.4);
         this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 32, [0xe86b3a, 0xf5b95b, 0xfef3c7, 0xffffff], "fire", 90, 320, 0.62);
         this.spawnBurst(pt.sx, pt.sy - 64 * pt.k, 26, [0xf5b95b, 0x7dd3fc, 0x5eead4, 0xffffff], "shard", 130, 340, 0.8);
-        this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, "巨神击破", "#FDE68A", 1.38);
+        const text = callout("Boss 击破!!");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 96 * pt.k, text, "#FDE68A", 1.38);
         continue;
       }
 
@@ -523,7 +608,8 @@ export class GateRushScene extends Phaser.Scene {
         this.juice.shake.addTrauma(0.24);
         this.spawnRing(pt.sx, pt.sy, 102, 0xf5b95b, 0.36);
         this.spawnBurst(pt.sx, pt.sy, 16, [0xf5b95b, 0x7dd3fc, 0xffffff], "spark", 110, 280, 0.36);
-        this.spawnCallout(pt.sx, pt.sy - 54, "OVERDRIVE", "#FDE68A", 1.22);
+        const text = callout("OVERDRIVE");
+        if (text) this.spawnCallout(pt.sx, pt.sy - 54, text, "#FDE68A", 1.22);
         continue;
       }
 
@@ -533,7 +619,8 @@ export class GateRushScene extends Phaser.Scene {
         this.damageVignette = this.sim.tuning.reducedMotion ? 0.14 : 0.42;
         this.spawnRing(pt.sx, pt.sy, 68 * pt.k, 0xe86b3a, 0.32);
         this.spawnBurst(pt.sx, pt.sy, 14, [0xe86b3a, 0x7dd3fc, 0xffffff], "shard", 85, 220, 0.36);
-        if (ev.label) this.spawnCallout(pt.sx, pt.sy - 36, ev.label, "#FCA5A5", 1.15);
+        const text = callout();
+        if (text) this.spawnCallout(pt.sx, pt.sy - 36, text, "#FCA5A5", 1.15);
         continue;
       }
 
@@ -592,9 +679,10 @@ export class GateRushScene extends Phaser.Scene {
     shakeX: number,
     shakeY: number,
     layout?: BridgeLayout,
+    overrideX?: number,
   ): { x: number; y: number; w: number; h: number; k: number; baseSy: number } {
     const L = layout ?? this.bridgeLayout();
-    const centerX = gate.side === "left" ? -74 : 74;
+    const centerX = overrideX ?? gate.x;
     const pt = this.projectPoint(centerX, gate.y, camY, shakeX, shakeY, L);
     const bounce = gate.bounceTicks > 0 ? 1 + (gate.bounceTicks / 7) * 0.065 : 1;
     const w = 132 * L.roadScale * pt.k * bounce;
@@ -895,6 +983,12 @@ export class GateRushScene extends Phaser.Scene {
         .setPosition(L.cx + shakeX * 0.35, cam.height * 0.5 + shakeY * 0.35)
         .setDisplaySize(L.bgW, L.bgH)
         .setVisible(true);
+      if (webgl) {
+        const stageIdx = s.campaign.currentStageIndex;
+        if (stageIdx === 1) this.skybridgeImg.setTint(0xdbeafe);
+        else if (stageIdx >= 2) this.skybridgeImg.setTint(0xffedd5);
+        else this.skybridgeImg.clearTint();
+      }
 
       // Soft architectural feathering along the left & right edges of the 9:16 skybridge on wide viewports
       if (L.isWide) {
@@ -932,8 +1026,10 @@ export class GateRushScene extends Phaser.Scene {
       const pTrimL1 = this.projectPoint(-LANE_HALF_W * 0.93, wy + 44, camY, shakeX, shakeY, L);
       const pTrimR0 = this.projectPoint(LANE_HALF_W * 0.93, wy, camY, shakeX, shakeY, L);
       const pTrimR1 = this.projectPoint(LANE_HALF_W * 0.93, wy + 44, camY, shakeX, shakeY, L);
-      const glintCol = boostActive ? 0xfde68a : 0xd8b473;
-      const glintAlpha = (boostActive ? 0.5 : 0.22) * depthFade;
+      const stageIdx = s.campaign.currentStageIndex;
+      const stageGlint = stageIdx === 1 ? 0x7dd3fc : stageIdx >= 2 ? 0xf59e0b : 0xd8b473;
+      const glintCol = boostActive ? 0xfde68a : stageGlint;
+      const glintAlpha = (boostActive ? 0.5 : 0.25) * depthFade;
       this.roadFxGfx.lineStyle(Math.max(1.1, 2.4 * pL.k), glintCol, glintAlpha);
       this.roadFxGfx.lineBetween(pTrimL0.sx, pTrimL0.sy, pTrimL1.sx, pTrimL1.sy);
       this.roadFxGfx.lineBetween(pTrimR0.sx, pTrimR0.sy, pTrimR1.sx, pTrimR1.sy);
@@ -974,6 +1070,110 @@ export class GateRushScene extends Phaser.Scene {
     }
 
     // =========================================================================
+    // 2b. BOSS RED-ZONE TELEGRAPHED LASER BEAMS & ORBITAL STRIKE SKYBEAM
+    // =========================================================================
+    for (const beam of s.bossBeams) {
+      if (beam.interrupted) continue;
+      const bossEntity = s.barricades.find((b) => b.id === beam.bossId);
+      const startY = bossEntity ? bossEntity.y - 24 : camY + 340;
+      const endY = camY - 80;
+      const pFarL = this.projectPoint(beam.laneX - beam.halfWidth, startY, camY, shakeX, shakeY, L);
+      const pFarR = this.projectPoint(beam.laneX + beam.halfWidth, startY, camY, shakeX, shakeY, L);
+      const pNearL = this.projectPoint(beam.laneX - beam.halfWidth, endY, camY, shakeX, shakeY, L);
+      const pNearR = this.projectPoint(beam.laneX + beam.halfWidth, endY, camY, shakeX, shakeY, L);
+
+      if (beam.warningTicks > 0) {
+        const progress = 1 - beam.warningTicks / Math.max(1, beam.maxWarningTicks);
+        const blink = 0.58 + 0.42 * Math.abs(Math.sin(this.renderTime * (12 + progress * 16)));
+        // High-contrast crimson danger corridor against dark obsidian flagstones
+        this.roadFxGfx.fillStyle(0xf43f5e, (0.28 + progress * 0.28) * blink);
+        this.roadFxGfx.beginPath();
+        this.roadFxGfx.moveTo(pFarL.sx, pFarL.sy);
+        this.roadFxGfx.lineTo(pFarR.sx, pFarR.sy);
+        this.roadFxGfx.lineTo(pNearR.sx, pNearR.sy);
+        this.roadFxGfx.lineTo(pNearL.sx, pNearL.sy);
+        this.roadFxGfx.closePath();
+        this.roadFxGfx.fillPath();
+
+        // Brighter inner crimson warning core + marching hazard chevrons
+        const inset = (1 - progress) * 0.34;
+        const innerFarL = pFarL.sx + (pFarR.sx - pFarL.sx) * inset;
+        const innerFarR = pFarR.sx - (pFarR.sx - pFarL.sx) * inset;
+        const innerNearL = pNearL.sx + (pNearR.sx - pNearL.sx) * inset;
+        const innerNearR = pNearR.sx - (pNearR.sx - pNearL.sx) * inset;
+        this.roadFxGfx.fillStyle(0xff2a4b, (0.2 + progress * 0.24) * blink);
+        this.roadFxGfx.beginPath();
+        this.roadFxGfx.moveTo(innerFarL, pFarL.sy);
+        this.roadFxGfx.lineTo(innerFarR, pFarR.sy);
+        this.roadFxGfx.lineTo(innerNearR, pNearR.sy);
+        this.roadFxGfx.lineTo(innerNearL, pNearL.sy);
+        this.roadFxGfx.closePath();
+        this.roadFxGfx.fillPath();
+
+        this.roadFxGfx.lineStyle(3.2, 0xfda4af, 0.96 * blink);
+        this.roadFxGfx.lineBetween(pFarL.sx, pFarL.sy, pNearL.sx, pNearL.sy);
+        this.roadFxGfx.lineBetween(pFarR.sx, pFarR.sy, pNearR.sx, pNearR.sy);
+        this.roadFxGfx.lineStyle(1.8, 0xffffff, 0.88 * blink);
+        this.roadFxGfx.lineBetween(innerFarL, pFarL.sy, innerNearL, pNearL.sy);
+        this.roadFxGfx.lineBetween(innerFarR, pFarR.sy, innerNearR, pNearR.sy);
+
+        // Crisp horizontal warning pulse bars sweeping along the danger lane
+        const bandPhase = (this.renderTime * 2.6) % 1;
+        for (let step = 0; step < 4; step++) {
+          const frac = (step * 0.25 + bandPhase) % 1;
+          const by = startY + (endY - startY) * frac;
+          const bL = this.projectPoint(beam.laneX - beam.halfWidth * 0.88, by, camY, shakeX, shakeY, L);
+          const bR = this.projectPoint(beam.laneX + beam.halfWidth * 0.88, by, camY, shakeX, shakeY, L);
+          this.roadFxGfx.lineStyle(Math.max(1.6, 2.8 * bL.k), 0xffe4e6, 0.72 * blink);
+          this.roadFxGfx.lineBetween(bL.sx, bL.sy, bR.sx, bR.sy);
+        }
+      } else {
+        const fireAlpha = Math.min(1, beam.fireTicks / Math.max(1, beam.maxFireTicks) + 0.35);
+        this.fxGfx.fillStyle(0xf43f5e, 0.68 * fireAlpha);
+        this.fxGfx.beginPath();
+        this.fxGfx.moveTo(pFarL.sx, pFarL.sy);
+        this.fxGfx.lineTo(pFarR.sx, pFarR.sy);
+        this.fxGfx.lineTo(pNearR.sx, pNearR.sy);
+        this.fxGfx.lineTo(pNearL.sx, pNearL.sy);
+        this.fxGfx.closePath();
+        this.fxGfx.fillPath();
+
+        const coreFarL = pFarL.sx + (pFarR.sx - pFarL.sx) * 0.28;
+        const coreFarR = pFarR.sx - (pFarR.sx - pFarL.sx) * 0.28;
+        const coreNearL = pNearL.sx + (pNearR.sx - pNearL.sx) * 0.28;
+        const coreNearR = pNearR.sx - (pNearR.sx - pNearL.sx) * 0.28;
+        this.fxGfx.fillStyle(0xfff1f2, 0.94 * fireAlpha);
+        this.fxGfx.beginPath();
+        this.fxGfx.moveTo(coreFarL, pFarL.sy);
+        this.fxGfx.lineTo(coreFarR, pFarR.sy);
+        this.fxGfx.lineTo(coreNearR, pNearR.sy);
+        this.fxGfx.lineTo(coreNearL, pNearL.sy);
+        this.fxGfx.closePath();
+        this.fxGfx.fillPath();
+      }
+    }
+
+    for (const strike of s.orbitalStrikes) {
+      const pt = this.projectPoint(strike.x, strike.y, camY, shakeX, shakeY, L);
+      const t = 1 - strike.ticksLeft / Math.max(1, strike.maxTicks);
+      const fade = Math.max(0, 1 - t * t);
+      const pillarW = (118 - t * 32) * L.roadScale * pt.k;
+      const coreW = pillarW * 0.42;
+
+      this.fxGfx.fillStyle(0x38bdf8, 0.48 * fade);
+      this.fxGfx.fillRect(pt.sx - pillarW * 0.5, 0, pillarW, pt.sy);
+      this.fxGfx.fillStyle(0xe0f2fe, 0.9 * fade);
+      this.fxGfx.fillRect(pt.sx - coreW * 0.5, 0, coreW, pt.sy);
+
+      const waveR = (45 + t * 185) * L.roadScale * pt.k;
+      this.fxGfx.lineStyle(Math.max(1.8, 4.5 * fade), 0x7dd3fc, 0.9 * fade);
+      this.fxGfx.strokeEllipse(pt.sx, pt.sy, waveR * 2, waveR * 0.92);
+      this.fxGfx.lineStyle(Math.max(1.2, 2.5 * fade), 0xffffff, 0.85 * fade);
+      this.fxGfx.strokeEllipse(pt.sx, pt.sy, waveR * 1.35, waveR * 0.62);
+      allocGlow(pt.sx, pt.sy, 3.6 * L.roadScale * pt.k * (0.6 + fade * 0.6), 0x38bdf8, 0.8 * fade, 15.5);
+    }
+
+    // =========================================================================
     // 3. FROSTED GLASS PRISM ARITHMETIC GATES (sorted far -> near)
     // =========================================================================
     const visibleGates = s.gates
@@ -981,7 +1181,8 @@ export class GateRushScene extends Phaser.Scene {
       .sort((a, b) => b.y - a.y);
 
     for (const gate of visibleGates) {
-      this.drawGate(gate, camY, shakeX, shakeY, L, putLabel);
+      const gx = pose.gates.get(gate.id) ?? gate.x;
+      this.drawGate(gate, gx, camY, shakeX, shakeY, L, putLabel);
     }
 
     for (const rip of this.gateRipples) {
@@ -1036,25 +1237,45 @@ export class GateRushScene extends Phaser.Scene {
       const interp = pose.bolts.get(b.id);
       const pt = this.projectPoint(interp?.x ?? b.x, interp?.y ?? b.y, camY, shakeX, shakeY, L);
       if (pt.sy < cam.height * 0.06 || pt.sy > cam.height + 24) continue;
-      const texKey = b.boosted
-        ? "fx-bolt-gold"
-        : b.tier >= 3
-          ? "fx-bolt-pierce"
-          : b.tier >= 2
-            ? "fx-bolt-plasma"
-            : b.tier === 1
-              ? "fx-bolt-gold"
-              : "fx-bolt-cyan";
+      const texKey = b.fromDrone
+        ? "fx-bolt-drone"
+        : b.boosted
+          ? "fx-bolt-gold"
+          : b.tier >= 3
+            ? "fx-bolt-pierce"
+            : b.cryo
+              ? "fx-bolt-cryo"
+              : b.tier >= 2
+                ? "fx-bolt-plasma"
+                : b.tier === 1
+                  ? "fx-bolt-gold"
+                  : "fx-bolt-cyan";
       const rot = Math.atan2(b.vx, b.vy) * 0.45;
+      const tierWidthBoost = b.tier >= 3 ? 1.15 : b.fromDrone ? 0.62 : 0.76;
       allocBoltSprite(
         texKey,
         pt.sx,
         pt.sy - 10 * pt.k,
-        pt.k * L.roadScale * 0.72,
-        pt.k * L.roadScale * (b.boosted ? 1.12 : 0.92),
+        pt.k * L.roadScale * tierWidthBoost,
+        pt.k * L.roadScale * (b.boosted ? 1.18 : b.tier >= 3 ? 1.14 : 0.94),
         rot,
         13,
       );
+    }
+
+    // Arc Lightning Chains (from Arc Lightning Field Upgrade)
+    for (const arc of s.arcChains) {
+      const p0 = this.projectPoint(arc.fromX, arc.fromY, camY, shakeX, shakeY, L);
+      const p1 = this.projectPoint(arc.toX, arc.toY, camY, shakeX, shakeY, L);
+      const alpha = Math.min(1, arc.ticksLeft / 8);
+      const midX = (p0.sx + p1.sx) * 0.5 + Math.sin(this.renderTime * 55 + arc.fromX) * 14;
+      const midY = (p0.sy + p1.sy) * 0.5 - 18;
+      this.fxGfx.lineStyle(3.2, 0x38bdf8, 0.72 * alpha);
+      this.fxGfx.lineBetween(p0.sx, p0.sy - 20 * p0.k, midX, midY);
+      this.fxGfx.lineBetween(midX, midY, p1.sx, p1.sy - 20 * p1.k);
+      this.fxGfx.lineStyle(1.4, 0xffffff, 0.95 * alpha);
+      this.fxGfx.lineBetween(p0.sx, p0.sy - 20 * p0.k, midX, midY);
+      this.fxGfx.lineBetween(midX, midY, p1.sx, p1.sy - 20 * p1.k);
     }
 
     for (const salvo of s.bossSalvos) {
@@ -1075,13 +1296,55 @@ export class GateRushScene extends Phaser.Scene {
     // =========================================================================
     const pPt = this.projectPoint(pose.playerX, pose.playerY, camY, shakeX, shakeY, L);
 
-    // Only show a delicate amber ground resonance ring during active Overdrive volley (keep clean obsidian floor otherwise!)
+    // Subtle amber resonance ring during Volley Overdrive, emerald hexagonal dome during Aegis Surge!
     if (boostActive) {
       const ringR = (42 + Math.min(24, s.squad * 0.5) + pulse * 2.2) * L.roadScale;
-      this.worldGfx.fillStyle(0xf5b95b, 0.12);
+      this.worldGfx.fillStyle(0xf5b95b, 0.14);
       this.worldGfx.fillEllipse(pPt.sx, pPt.sy + 14 * L.roadScale, ringR * 2.1, ringR * 1.15);
-      this.worldGfx.lineStyle(1.8, 0xfde68a, 0.65);
+      this.worldGfx.lineStyle(1.8, 0xfde68a, 0.7);
       this.worldGfx.strokeEllipse(pPt.sx, pPt.sy + 14 * L.roadScale, ringR * 2.1, ringR * 1.15);
+    }
+
+    if (s.aegisTicksLeft > 0) {
+      const shieldR = (54 + Math.min(26, s.squad * 0.45) + pulse * 2.4) * L.roadScale;
+      const domeY = pPt.sy - 6 * L.roadScale;
+      this.fxGfx.fillStyle(0x34d399, 0.14);
+      this.fxGfx.fillEllipse(pPt.sx, domeY, shieldR * 2.15, shieldR * 1.5);
+      this.fxGfx.lineStyle(2.4, 0x6ee7b7, 0.88);
+      this.fxGfx.strokeEllipse(pPt.sx, domeY, shieldR * 2.15, shieldR * 1.5);
+      this.fxGfx.lineStyle(1.2, 0xffffff, 0.65);
+      const rot = this.renderTime * 1.1;
+      this.fxGfx.beginPath();
+      for (let i = 0; i <= 6; i++) {
+        const a = rot + (i * Math.PI) / 3;
+        const hx = pPt.sx + Math.cos(a) * shieldR * 0.92;
+        const hy = domeY + Math.sin(a) * shieldR * 0.64;
+        if (i === 0) this.fxGfx.moveTo(hx, hy);
+        else this.fxGfx.lineTo(hx, hy);
+      }
+      this.fxGfx.strokePath();
+    }
+
+    // Orbiting Escort Drones (visible when player has Escort Drones Field Upgrade!)
+    const droneStacks = s.upgrades.owned["escort-drones"] ?? 0;
+    if (droneStacks > 0) {
+      const droneCount = droneStacks * 2;
+      for (let d = 0; d < droneCount; d++) {
+        const angle = this.renderTime * 3.9 + (d * Math.PI * 2) / droneCount;
+        const dx = pPt.sx + Math.cos(angle) * 56 * L.roadScale;
+        const dy = pPt.sy - 34 * L.roadScale + Math.sin(angle) * 20 * L.roadScale;
+        allocGlow(dx, dy, 0.56 * L.roadScale, 0xa78bfa, 0.72, 14.2);
+        this.fxGfx.fillStyle(0xe0e7ff, 0.96);
+        this.fxGfx.beginPath();
+        this.fxGfx.moveTo(dx, dy - 7 * L.roadScale);
+        this.fxGfx.lineTo(dx + 6 * L.roadScale, dy + 2 * L.roadScale);
+        this.fxGfx.lineTo(dx, dy + 6 * L.roadScale);
+        this.fxGfx.lineTo(dx - 6 * L.roadScale, dy + 2 * L.roadScale);
+        this.fxGfx.closePath();
+        this.fxGfx.fillPath();
+        this.fxGfx.lineStyle(1.4, 0x7dd3fc, 0.9);
+        this.fxGfx.strokePath();
+      }
     }
 
     const shownTroopers = Math.min(MAX_VISIBLE_TROOPERS, s.squad);
@@ -1200,43 +1463,51 @@ export class GateRushScene extends Phaser.Scene {
    */
   private drawGate(
     gate: MathGate,
+    gateWorldX: number,
     camY: number,
     shakeX: number,
     shakeY: number,
     L: BridgeLayout,
     putLabel: (x: number, y: number, text: string, color?: string, fontSize?: string, depth?: number, shadowColor?: string) => Phaser.GameObjects.Text,
   ): void {
-    const { x, y, w, h, k, baseSy } = this.gateScreenRect(gate, camY, shakeX, shakeY, L);
+    const { x, y, w, h, k, baseSy } = this.gateScreenRect(gate, camY, shakeX, shakeY, L, gateWorldX);
     const cam = this.cameras.main;
     if (y + h < cam.height * 0.08 || y > cam.height + 24) return;
 
     const positive = isGatePositive(gate);
     const isWeapon = gate.category === "weapon";
+    const isLocked = gate.locked && gate.lockHp > 0;
     const isMult = gate.op === "*";
     const flash = gate.hitFlashTicks > 0;
 
-    // Curated prism glass palette matching mockup-gate-rush-world.jpg
-    const glassCol = isWeapon
-      ? 0xeab308
-      : isMult
-        ? 0x38bdf8
-        : positive
-          ? 0x2dd4bf
-          : 0xe85d4a;
-    const edgeCol = isWeapon
-      ? 0xfef3c7
-      : isMult
-        ? 0xbae6fd
-        : positive
-          ? 0x99f6e4
-          : 0xfca5a5;
-    const glowShadow = isWeapon
-      ? "rgba(180, 110, 18, 0.85)"
-      : isMult
-        ? "rgba(14, 90, 160, 0.88)"
-        : positive
-          ? "rgba(10, 108, 92, 0.88)"
-          : "rgba(136, 26, 22, 0.9)";
+    // Curated prism glass palette
+    const glassCol = isLocked
+      ? 0xb91c1c
+      : isWeapon
+        ? 0xeab308
+        : isMult
+          ? 0x38bdf8
+          : positive
+            ? 0x2dd4bf
+            : 0xe85d4a;
+    const edgeCol = isLocked
+      ? 0xfca5a5
+      : isWeapon
+        ? 0xfef3c7
+        : isMult
+          ? 0xbae6fd
+          : positive
+            ? 0x99f6e4
+            : 0xfca5a5;
+    const glowShadow = isLocked
+      ? "rgba(120, 14, 24, 0.94)"
+      : isWeapon
+        ? "rgba(180, 110, 18, 0.85)"
+        : isMult
+          ? "rgba(14, 90, 160, 0.88)"
+          : positive
+            ? "rgba(10, 108, 92, 0.88)"
+            : "rgba(136, 26, 22, 0.9)";
 
     // 1. Wet obsidian stone floor light reflection cast directly below the gate!
     const reflH = h * 0.58;
@@ -1349,16 +1620,18 @@ export class GateRushScene extends Phaser.Scene {
     drawPillar(x - pillarW * 0.35, -1);
     drawPillar(x + w - pillarW * 0.65, 1);
 
-    // 5. Hairline shoot-to-charge progress fill along bottom chamfer when charging
-    if (gate.shootable && gate.charge > 0) {
-      const ratio = Math.max(0.06, Math.min(1, gate.charge / Math.max(1, gate.chargeThreshold)));
+    // 5. Hairline shoot-to-charge or lock-shatter progress fill along bottom chamfer
+    if ((gate.shootable || isLocked) && (gate.charge > 0 || isLocked)) {
+      const ratio = isLocked
+        ? Math.max(0.06, Math.min(1, 1 - gate.lockHp / Math.max(1, gate.maxLockHp)))
+        : Math.max(0.06, Math.min(1, gate.charge / Math.max(1, gate.chargeThreshold)));
       const barW = gw - pad * 2.2;
-      const barH = Math.max(2.2, 3.6 * k);
+      const barH = Math.max(2.4, 3.8 * k);
       const barX = gx + (gw - barW) * 0.5;
       const barY = y + h - pad * 0.72;
-      this.worldGfx.fillStyle(0x0b101d, 0.62);
+      this.worldGfx.fillStyle(0x0b101d, 0.68);
       this.worldGfx.fillRoundedRect(barX, barY, barW, barH, barH * 0.5);
-      this.worldGfx.fillStyle(positive ? 0xfde68a : 0x7dd3fc, 0.96);
+      this.worldGfx.fillStyle(isLocked ? 0xf5b95b : positive ? 0xfde68a : 0x7dd3fc, 0.96);
       this.worldGfx.fillRoundedRect(barX, barY, barW * ratio, barH, barH * 0.5);
     }
 
@@ -1369,12 +1642,12 @@ export class GateRushScene extends Phaser.Scene {
 
     // 6. Clean glowing sans-serif gate numeral (zero chunky black cartoon border!)
     const display = formatGateDisplay(gate);
-    const fontPx = Math.round(Math.max(14, (isWeapon ? 18 : 30) * L.roadScale * k));
+    const fontPx = Math.round(Math.max(14, (isWeapon || isLocked ? 18 : 30) * L.roadScale * k));
     putLabel(
       gx + gw * 0.5,
       y + h * 0.5,
       display,
-      isWeapon ? "#FEF3C7" : "#FFFFFF",
+      isLocked ? "#FECACA" : isWeapon ? "#FEF3C7" : "#FFFFFF",
       `${fontPx}px`,
       14,
       glowShadow,
@@ -1395,26 +1668,29 @@ export class GateRushScene extends Phaser.Scene {
     const pt = this.projectPoint(barrel.x, barrel.y, camY, shakeX, shakeY, L);
     if (pt.sy < this.cameras.main.height * 0.08) return;
     const flash = barrel.hitFlashTicks > 0;
+    const isCryo = barrel.kind === "cryo";
     const scale = 0.56 * L.roadScale * pt.k * (flash ? 1.08 : 1);
     const depth = 7.5 + pt.k * 2.2;
-    const texKey = this.textures.exists("tactical-barrel") ? "tactical-barrel" : "crate-brass";
+    const texKey = isCryo
+      ? (flash ? "barrel-cryo-hit" : "barrel-cryo")
+      : (this.textures.exists("tactical-barrel") ? "tactical-barrel" : "crate-brass");
 
     allocShadow(pt.sx, pt.sy + 2 * pt.k, scale * 1.4, scale * 0.9, 0.72, depth - 0.15);
-    allocPropSprite(texKey, pt.sx, pt.sy, scale, depth, 0.88, flash);
+    allocPropSprite(texKey, pt.sx, pt.sy, scale, depth, 0.88, !isCryo && flash);
 
-    // Pulsing warm amber inner furnace glow from the barrel's grated core
+    // Pulsing warm amber (explosive) or frosty cyan (cryo) core glow
     const flicker = 0.72 + Math.sin(this.renderTime * 16 + barrel.x) * 0.28;
-    allocGlow(pt.sx, pt.sy - 52 * scale, 0.82 * scale * flicker, 0xf59e0b, 0.55, depth + 0.1);
+    allocGlow(pt.sx, pt.sy - 52 * scale, 0.82 * scale * flicker, isCryo ? 0x67e8f9 : 0xf59e0b, 0.58, depth + 0.1);
 
     // Clean frameless HP counter floating subtly above barrel (zero black capsule!)
     putLabel(
       pt.sx,
       pt.sy - 118 * scale,
       String(barrel.hp),
-      "#FEF3C7",
+      isCryo ? "#CFFAFE" : "#FEF3C7",
       `${Math.round(Math.max(11, 14 * L.roadScale * pt.k))}px`,
       20,
-      "rgba(24, 10, 4, 0.92)",
+      isCryo ? "rgba(6, 26, 40, 0.92)" : "rgba(24, 10, 4, 0.92)",
     );
 
     if (this.selectedObjectId === barrel.id) {
@@ -1530,6 +1806,12 @@ export class GateRushScene extends Phaser.Scene {
       }
     }
 
+    // Subtle cryo frost halo around chilled enemy formations
+    if (bar.cryoSlowTicks > 0) {
+      this.worldGfx.lineStyle(Math.max(1.2, 2.2 * pt.k), 0x67e8f9, 0.76);
+      this.worldGfx.strokeEllipse(pt.sx, pt.sy + 2 * pt.k, 78 * L.roadScale * pt.k, 34 * L.roadScale * pt.k);
+    }
+
     // Minimalist hairline crimson vitality bar + crisp floating number (zero dark capsule box!)
     const barW = 54 * L.roadScale * pt.k;
     const barH = Math.max(2.6, 3.6 * pt.k);
@@ -1593,42 +1875,57 @@ export class GateRushScene extends Phaser.Scene {
       .setAlpha(0.84)
       .setVisible(true);
 
-    // Subtle fiery ambient aura around Boss base when enraged
-    if (boss.enraged) {
-      allocGlow(bx, by - spriteH * 0.35, 3.2 * baseSpriteScale, 0xe86b3a, 0.32, 8.8);
+    // Boss-specific visual aura (Brass Sentinel amber, Twin-Core Arbiter cyan/violet, Obsidian Titan crimson overheat)
+    const arch = boss.bossArchetype ?? "brass_sentinel";
+    if (boss.vulnerableTicksLeft > 0) {
+      allocGlow(bx, by - spriteH * 0.45, 3.4 * baseSpriteScale, 0x38bdf8, 0.36, 8.8);
+    } else if (boss.enraged || boss.bossPhase >= 3) {
+      allocGlow(bx, by - spriteH * 0.38, 3.4 * baseSpriteScale, 0xe86b3a, 0.36, 8.8);
+    } else if (arch === "twin_arbiter") {
+      allocGlow(bx - 56 * baseSpriteScale, by - spriteH * 0.54, 1.8 * baseSpriteScale, 0x38bdf8, 0.42, 8.9);
+      allocGlow(bx + 56 * baseSpriteScale, by - spriteH * 0.54, 1.8 * baseSpriteScale, 0xa78bfa, 0.42, 8.9);
     }
 
     this.bossSprite
       .setPosition(bx, by)
       .setScale(scaleX, scaleY)
       .setVisible(true);
-    // Preserve sculpted obsidian & brass artwork at all times — subtle warm specular tint + spark on impact (never flat white!)
     if (flash && webgl) this.bossSprite.setTint(0xffdfbf);
+    else if (boss.cryoSlowTicks > 0 && webgl) this.bossSprite.setTint(0xbae6fd);
+    else if (arch === "twin_arbiter" && webgl) this.bossSprite.setTint(0xdbeafe);
+    else if (arch === "brass_sentinel" && webgl) this.bossSprite.setTint(0xfef3c7);
     else this.bossSprite.clearTint();
 
     if (flash) {
       allocGlow(bx, by - spriteH * 0.52, 2.2 * baseSpriteScale, 0xfff3d6, 0.32, 10.1);
     }
 
-    // Pulsing molten-amber head visor & chest reactor core optical bloom (aligned to titan-boss.png!)
-    const corePulse = 1 + (this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * (boss.enraged ? 12 : 5.5)) * 0.16);
-    const coreTint = boss.enraged ? 0xff5a36 : 0xf5b95b;
+    // Pulsing head visor & chest reactor core optical bloom (evolves across Boss archetypes & phases!)
+    const corePulse = 1 + (this.sim.tuning.reducedMotion ? 0 : Math.sin(this.renderTime * (boss.enraged || boss.bossPhase >= 3 ? 14 : 5.5)) * 0.18);
+    const coreTint =
+      boss.vulnerableTicksLeft > 0
+        ? 0x38bdf8
+        : boss.enraged || boss.bossPhase >= 3
+          ? 0xff4d36
+          : arch === "twin_arbiter"
+            ? 0x7dd3fc
+            : 0xf5b95b;
     const eyeY = by - spriteH * 0.815;
     const chestY = by - spriteH * 0.625;
     allocGlow(bx, eyeY, 0.72 * baseSpriteScale * corePulse, coreTint, 0.78, 10.2);
     allocGlow(bx, eyeY, 0.28 * baseSpriteScale * corePulse, 0xffffff, 0.75, 10.3);
-    allocGlow(bx, chestY, 1.32 * baseSpriteScale * corePulse, coreTint, 0.84, 10.2);
-    allocGlow(bx, chestY, 0.45 * baseSpriteScale * corePulse, 0xfffbeb, 0.82, 10.3);
+    allocGlow(bx, chestY, (boss.bossPhase >= 3 ? 1.75 : 1.32) * baseSpriteScale * corePulse, coreTint, 0.88, 10.2);
+    allocGlow(bx, chestY, 0.48 * baseSpriteScale * corePulse, 0xfffbeb, 0.84, 10.3);
 
-    // Phase 1 Translucent Hexagonal Energy Shield wrapping cleanly across Titan's upper torso
-    if (!boss.shieldBroken) {
+    // Translucent Hexagonal Energy Shield when Boss shieldHp > 0 or Phase 1 unbroken
+    if (boss.shieldHp > 0 || (!boss.shieldBroken && arch === "obsidian_titan")) {
       const shieldCx = bx;
       const shieldCy = by - spriteH * 0.56;
-      const shieldR = 132 * baseSpriteScale;
-      const rot = this.renderTime * 0.55;
-      this.fxGfx.fillStyle(0x7dd3fc, 0.055);
+      const shieldR = 134 * baseSpriteScale;
+      const rot = this.renderTime * 0.65;
+      this.fxGfx.fillStyle(0x7dd3fc, 0.08);
       this.fxGfx.fillEllipse(shieldCx, shieldCy, shieldR * 2.02, shieldR * 1.42);
-      this.fxGfx.lineStyle(Math.max(1.2, 2.0 * pt.k), 0x7dd3fc, 0.48);
+      this.fxGfx.lineStyle(Math.max(1.4, 2.4 * pt.k), 0x7dd3fc, 0.62);
       this.fxGfx.beginPath();
       for (let i = 0; i <= 6; i++) {
         const a = rot + (i * Math.PI) / 3;
@@ -1781,13 +2078,13 @@ export class GateRushScene extends Phaser.Scene {
       sceneId: s.sceneId,
       objectId: parentId,
       kind: "scene",
-      label: "Gate Rush",
+      label: "Gatefront Legion",
       worldPos: { x: 0, y: 0 },
       visible: true,
       zIndex: 0,
       assetSlotId: "skybridge-bg",
       tuningKeys: ["forwardSpeed", "reducedMotion"],
-      props: { cameraZoom: cam.zoom, weaponTier: s.weaponTier },
+      props: { cameraZoom: cam.zoom, weaponTier: s.weaponTier, stage: s.campaign.currentStageIndex + 1 },
     };
 
     const out: ProjectedObject[] = [
@@ -1819,10 +2116,10 @@ export class GateRushScene extends Phaser.Scene {
       out.push({
         sceneId: s.sceneId,
         objectId: gate.id,
-        label: `算术门 ${formatGateDisplay(gate)}`,
+        label: `星门 ${formatGateDisplay(gate)}`,
         kind: isGatePositive(gate) ? "prop" : "hazard",
         parentId,
-        worldPos: { x: gate.side === "left" ? -74 : 74, y: gate.y },
+        worldPos: { x: gate.x, y: gate.y },
         visible: Boolean(screenBounds),
         zIndex: 6,
         editableProps: [
@@ -1888,7 +2185,13 @@ export class GateRushScene extends Phaser.Scene {
         sceneId: s.sceneId,
         objectId: bar.id,
         parentId,
-        label: bar.isBoss ? "黑曜巨神 Boss" : bar.kind === "heavy_mech" ? "重装红甲卫队" : bar.kind === "shield_wall" ? "盾牌防线" : "红甲突击队",
+        label: bar.isBoss
+          ? `${this.sim.getCurrentStageDef().bossNameZh} Boss`
+          : bar.kind === "heavy_mech"
+            ? "重装红甲卫队"
+            : bar.kind === "shield_wall"
+              ? "盾牌防线"
+              : "红甲突击队",
         kind: bar.isBoss ? "goal" : "hazard",
         assetSlotId: bar.isBoss ? "titan-boss" : "enemy-trooper",
         worldPos: { x: bar.x, y: bar.y },

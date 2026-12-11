@@ -104,8 +104,11 @@ async function cachedWorkspaceTreeSha256(rootDir: string): Promise<string> {
 const GAME_SDK_IMPORTS = new Set([
   GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`, `${GAME_SDK_PACKAGE}/ui-surface`,
 ]);
-const ENGINE_RUNTIME_IMPORTS = new Set(["@pressmake/engine-phaser-2d/combat-feel"]);
-const COMBAT_FEEL_DIST_REL = path.join("dist", "combat-feel-2d.js");
+const ENGINE_RUNTIME_DIST_BY_IMPORT: Readonly<Record<string, string>> = {
+  "@pressmake/engine-phaser-2d/combat-feel": path.join("dist", "combat-feel-2d.js"),
+  "@pressmake/engine-phaser-2d/campaign-kit": path.join("dist", "campaign-kit.js"),
+};
+const ENGINE_RUNTIME_IMPORTS = new Set(Object.keys(ENGINE_RUNTIME_DIST_BY_IMPORT));
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 const PHASER_SHIM_NAMESPACE = "pressmake-phaser-shim";
 const PHASER_RAW_IMPORT = "__pressmake_raw_phaser__";
@@ -176,7 +179,7 @@ function createConstrainedResolverPlugin(
   canonicalPhaserRoot: string,
   engineNodeModulesDir: string,
   canonicalSdkRoot: string | null,
-  canonicalCombatFeelFile: string | null,
+  canonicalRuntimeFiles: ReadonlyMap<string, string>,
   resolveBaseDir: string,
   immutableSourceFiles?: ReadonlyMap<string, BuildSourceEntry>,
 ): esbuild.Plugin {
@@ -270,12 +273,13 @@ function createConstrainedResolverPlugin(
           }
         }
 
-        // Bare package import: ONLY allow explicit engine package whitelist (`phaser`, `@pressmake/game-sdk`, `@pressmake/engine-phaser-2d/combat-feel`)
+        // Bare package import: ONLY allow explicit engine package whitelist (`phaser`, `@pressmake/game-sdk`, `@pressmake/engine-phaser-2d/*`)
         if (ENGINE_RUNTIME_IMPORTS.has(args.path)) {
-          if (!canonicalCombatFeelFile) {
-            return { errors: [{ text: `Engine combat-feel module unavailable: ${args.path}` }] };
+          const runtimeFile = canonicalRuntimeFiles.get(args.path);
+          if (!runtimeFile) {
+            return { errors: [{ text: `Engine runtime module unavailable: ${args.path}` }] };
           }
-          return { path: canonicalCombatFeelFile };
+          return { path: runtimeFile };
         }
         const isPhaserImport = args.path.split("/")[0] === "phaser";
         const allowedRoot = GAME_SDK_IMPORTS.has(args.path)
@@ -380,17 +384,33 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     const phaserRoot = path.join(this.engineNodeModules, "phaser");
     const phaserDist = path.join(phaserRoot, "dist");
     const gameSdkRoot = path.join(this.engineNodeModules, "@pressmake/game-sdk");
-    const combatFeelPath = path.join(PKG_ROOT, COMBAT_FEEL_DIST_REL);
-    const hasCombatFeel = await stat(combatFeelPath).then((st) => st.isFile(), () => false);
+    const runtimeDigests = await Promise.all(
+      Object.entries(ENGINE_RUNTIME_DIST_BY_IMPORT).map(async ([spec, rel]) => {
+        const abs = path.join(PKG_ROOT, rel);
+        const exists = await stat(abs).then((st) => st.isFile(), () => false);
+        return exists ? cachedFileSha256(abs) : `missing:${spec}`;
+      }),
+    );
     const entries = await Promise.all([
       cachedFileSha256(fileURLToPath(import.meta.url)),
-      hasCombatFeel ? cachedFileSha256(combatFeelPath) : Promise.resolve("no-combat-feel"),
+      ...runtimeDigests,
       cachedFileSha256(path.join(phaserRoot, "package.json")),
       cachedImmutableTreeSha256(phaserDist, [path.join(phaserRoot, "package.json"), phaserDist]),
       cachedFileSha256(path.join(gameSdkRoot, "package.json")),
       cachedWorkspaceTreeSha256(path.join(gameSdkRoot, "dist")),
     ]);
     return sha256Hex(JSON.stringify(entries));
+  }
+
+  private async resolveCanonicalEngineRuntimeFiles(): Promise<Map<string, string>> {
+    const map = new Map<string, string>();
+    await Promise.all(
+      Object.entries(ENGINE_RUNTIME_DIST_BY_IMPORT).map(async ([spec, rel]) => {
+        const resolved = await realpath(path.join(PKG_ROOT, rel)).catch(() => null);
+        if (resolved) map.set(spec, resolved);
+      }),
+    );
+    return map;
   }
 
   async detectEnvironment(): Promise<EngineEnvironmentStatus> {
@@ -542,7 +562,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       const canonicalRoot = await realpath(workspaceDir);
       const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
       const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
-      const canonicalCombatFeelFile = await realpath(path.join(PKG_ROOT, COMBAT_FEEL_DIST_REL)).catch(() => null);
+      const canonicalRuntimeFiles = await this.resolveCanonicalEngineRuntimeFiles();
       await runEsbuildCancellable(
         {
           absWorkingDir: canonicalRoot,
@@ -559,7 +579,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
               canonicalPhaser,
               this.engineNodeModules,
               canonicalSdkRoot,
-              canonicalCombatFeelFile,
+              canonicalRuntimeFiles,
               this.resolveBaseDir,
             ),
           ],
@@ -606,7 +626,8 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     const canonicalOutDir = await realpath(outDir);
     const canonicalPhaser = await realpath(path.join(this.engineNodeModules, "phaser"));
     const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
-    const canonicalCombatFeelFile = await realpath(path.join(PKG_ROOT, COMBAT_FEEL_DIST_REL)).catch(() => null);
+    const canonicalRuntimeFiles = await this.resolveCanonicalEngineRuntimeFiles();
+    const allowedRuntimeFileSet = new Set(canonicalRuntimeFiles.values());
 
     const {
       entries: immutableSourceFiles,
@@ -653,7 +674,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
             canonicalPhaser,
             this.engineNodeModules,
             canonicalSdkRoot,
-            canonicalCombatFeelFile,
+            canonicalRuntimeFiles,
             this.resolveBaseDir,
             immutableSourceFiles,
           ),
@@ -681,7 +702,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
             !isInsideDir(realInput, canonicalStaging) &&
             !isInsideDir(realInput, canonicalPhaser) &&
             (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot)) &&
-            (!canonicalCombatFeelFile || realInput !== canonicalCombatFeelFile)
+            !allowedRuntimeFileSet.has(realInput)
           ) {
             throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
           }

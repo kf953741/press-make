@@ -40,107 +40,63 @@
   <div class="modal-card modal-card-new-proj" role="dialog" aria-modal="true" aria-labelledby="new-proj-modal-title">
     <div class="modal-head">
       <div>
-        <h3 id="new-proj-modal-title">新建游戏项目</h3>
-        <p class="modal-sub">从空白画布说出你的想法，或选一套可玩模板立即开始</p>
+        <h3 id="new-proj-modal-title" data-i18n="newProj.title">新建游戏项目</h3>
+        <p class="modal-sub" data-i18n="newProj.subtitle">创建空白画布，或选一套可玩模板直接进入工作台</p>
       </div>
-      <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
+      <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭" data-i18n-title="newProj.close">×</button>
     </div>
 
     <div class="modal-body" id="new-proj-modal-body">
       <label class="field-label">
-        <span>项目名称</span>
-        <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：深夜修表铺" />
+        <span data-i18n="newProj.nameLabel">项目名称</span>
+        <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
       </label>
-      <div class="field-label">
-        <div class="new-proj-prompt-head">
-          <label for="inp-new-proj-prompt" data-i18n="newProj.ideaLabel">你的游戏创意（可选）</label>
-          <div class="new-proj-prompt-actions" data-dev-only="true">
-            <label
-              class="new-proj-auto-enhance-toggle"
-              data-dev-only="true"
-              title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
-              data-i18n-title="composer.autoEnhanceTitle"
-            >
-              <input id="chk-new-proj-auto-enhance" type="checkbox" checked />
-              <span data-i18n="newProj.autoEnhance">首轮短句自动扩写</span>
-            </label>
-            <button
-              class="quiet-btn new-proj-enhance-btn"
-              id="btn-new-proj-enhance"
-              data-dev-only="true"
-              type="button"
-              title="把一句话创意扩写为可直接生成的完整导演级 Prompt（首帧镜头、配色、地标、角色、手感与自检清单），生成前可自由修改"
-              data-i18n="newProj.enhance"
-              data-i18n-title="newProj.enhanceTitle"
-            >
-              AI 扩写导演级 Prompt
-            </button>
-            <button
-              class="quiet-btn new-proj-enhance-undo-btn hidden"
-              id="btn-new-proj-enhance-undo"
-              data-dev-only="true"
-              type="button"
-              title="一键还原扩写前的原始文本"
-              data-i18n="newProj.enhanceUndo"
-              data-i18n-title="composer.enhanceUndoTitle"
-            >
-              撤销
-            </button>
-          </div>
-        </div>
-        <textarea
-          id="inp-new-proj-prompt"
-          class="text-field new-proj-prompt-textarea"
-          rows="3"
-          placeholder="例如：经营一家深夜修表铺，转动齿轮找出故障，听见怀表重新走动"
-        ></textarea>
-      </div>
 
       <div class="field-label">
-        <span>起始方式</span>
-        <div class="starter-mode-grid starter-mode-seg" id="new-proj-starter-grid" role="tablist" aria-label="起始方式">
+        <span data-i18n="newProj.starterModeLabel">起始方式</span>
+        <div class="starter-mode-grid starter-mode-seg" id="new-proj-starter-grid" role="tablist" aria-label="起始方式" data-i18n-aria-label="newProj.starterModeLabel">
           <button class="starter-seg-btn selected" type="button" data-starter-mode="blank" aria-pressed="true">
-            <span class="starter-seg-label">一句话从零做</span>
+            <span class="starter-seg-label" data-i18n="newProj.modeBlank">空白项目</span>
           </button>
           <button class="starter-seg-btn" type="button" data-starter-mode="template" aria-pressed="false">
-            <span class="starter-seg-label">从模板改编</span>
-            <span class="secret-badge starter-seg-badge hidden" id="new-proj-template-badge">可试玩</span>
+            <span class="starter-seg-label" data-i18n="newProj.modeTemplate">从模板改编</span>
+            <span class="secret-badge starter-seg-badge hidden" id="new-proj-template-badge" data-i18n="newProj.badgePlayable">可试玩</span>
           </button>
         </div>
       </div>
 
       <div class="field-label">
-        <span id="new-proj-engine-label">选择游戏引擎</span>
+        <span id="new-proj-engine-label" data-i18n="newProj.chooseEngine">选择游戏引擎</span>
         <div class="engine-card-grid" id="new-proj-engine-grid"></div>
       </div>
 
       <div class="field-label hidden" id="new-proj-template-section">
         <div class="template-section-head">
-          <span>选择可玩演示模板</span>
-          <span class="agent-muted" id="new-proj-template-count">开箱即玩 · 支持实时调手感与 AI 改编</span>
+          <span data-i18n="newProj.chooseTemplate">选择可玩演示模板</span>
+          <span class="agent-muted" id="new-proj-template-count" data-i18n="newProj.templateCountDefault">开箱即玩 · 支持实时调手感与 AI 改编</span>
         </div>
         <div class="template-gallery-grid" id="new-proj-template-grid"></div>
       </div>
 
       <details class="advanced-loc-details" id="new-proj-loc-details" data-dev-only="true">
         <summary>
-          <span>保存位置</span>
-          <span class="agent-muted" id="new-proj-loc-summary">默认项目目录（点击可修改）</span>
+          <span data-i18n="newProj.saveLocation">保存位置</span>
+          <span class="agent-muted" id="new-proj-loc-summary" data-i18n="newProj.locDefaultSummary">默认项目目录（点击可修改）</span>
         </summary>
         <div class="field-label">
           <div class="location-choice">
             <label class="toggle-row">
               <input type="radio" name="new-proj-loc" id="rad-loc-managed" value="managed" checked />
-              <span>默认项目目录</span>
+              <span data-i18n="newProj.locManaged">默认项目目录</span>
             </label>
             <label class="toggle-row">
               <input type="radio" name="new-proj-loc" id="rad-loc-custom" value="custom" />
-              <span>自定义空文件夹</span>
+              <span data-i18n="newProj.locCustom">自定义空文件夹</span>
             </label>
           </div>
           <div class="secret-row" id="new-proj-custom-dir-row">
-            <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" />
-            <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button">选择文件夹…</button>
+            <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" data-i18n-placeholder="newProj.locManagedPlaceholder" />
+            <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button" data-i18n="newProj.pickDir">选择文件夹…</button>
           </div>
         </div>
       </details>
@@ -148,10 +104,10 @@
 
     <p class="new-proj-create-error hidden" id="new-proj-create-error" role="alert" tabindex="-1"></p>
     <div class="modal-foot">
-      <span class="agent-muted" id="new-proj-foot-hint" role="status">创建后直接说出你的想法，和 AI 一起做出这款游戏</span>
+      <span class="agent-muted" id="new-proj-foot-hint" role="status" data-i18n="newProj.footBlankReady">进入工作台后即可用对话继续创作。</span>
       <div style="display:flex;gap:8px;">
-        <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
-        <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建空白项目</button>
+        <button class="outline-btn" id="btn-cancel-new-proj" type="button" data-i18n="newProj.cancel">取消</button>
+        <button class="primary-btn" id="btn-confirm-new-proj" type="button" data-i18n="newProj.confirmBlank">创建空白项目</button>
       </div>
     </div>
   </div>

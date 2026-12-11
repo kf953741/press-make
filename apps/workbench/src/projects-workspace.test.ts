@@ -259,12 +259,6 @@ function makeDom() {
     bridgeCasSize: new FakeNode("span"),
     bridgeCasDetail: new FakeNode("span"),
     btnBridgePruneCache: new FakeNode("button"),
-    inpNewProjPrompt: new FakeNode("textarea"),
-    btnNewProjEnhance: new FakeNode("button"),
-    btnNewProjEnhanceUndo: new FakeNode("button"),
-    newProjEnhanceStatus: new FakeNode("div"),
-    newProjEnhanceChars: new FakeNode("span"),
-    chkNewProjAutoEnhance: new FakeNode("input"),
   };
 }
 
@@ -1049,9 +1043,9 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
       "做个转动齿轮修好黄铜座钟的游戏；画风：温暖粘土。",
     ];
 
-    // Disconnected: keeps prompt + style in composer and never creates clockwork-puzzle-pilot
+    // Disconnected: keeps pure user prompt in composer and never creates clockwork-puzzle-pilot
     for (const prompt of negativePrompts) {
-      const h = createWelcomeHarness({ aiReady: false, initialStyle: "sunlit-craft-ceramic" });
+      const h = createWelcomeHarness({ aiReady: false });
       h.dom.inpWelcomeHeroIdea.value = prompt;
       await h.submitWelcome();
 
@@ -1059,7 +1053,6 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
       expect(h.createdRequests[0]!.skeletonId).not.toBe("clockwork-puzzle-pilot");
       expect(h.ensureV1Calls).toHaveLength(0);
       expect(h.dom.composerInput.value).toBe(prompt);
-      expect(h.getComposerStyle()).toBe("sunlit-craft-ceramic");
       h.dom.btnBlankStartAi.dispatchEvent({ type: "click" });
       expect(h.openAiSettingsSpy).toHaveBeenCalledWith("agent");
     }
@@ -1128,21 +1121,6 @@ describe("Welcome-Page Offline Fast-First-Playable Channel (Clockwork Rule-Puzzl
     latePlan2.resolve(await runRealFastPlanner({ prompt: "做个旋转齿轮打开机关盒的游戏" }));
     await new Promise<void>((resolve) => setTimeout(resolve, 15));
     expect(h2.createdRequests).toHaveLength(0);
-
-    // 2b. Late response after switching welcome style -> MUST be discarded
-    const latePlanStyle = deferred<FastFirstPlayablePlanResponse>();
-    const hStyle = createWelcomeHarness({
-      aiReady: false,
-      initialStyle: "tactile-clockwork-diorama",
-      planImpl: () => latePlanStyle.promise,
-    });
-    hStyle.dom.inpWelcomeHeroIdea.value = "做个旋转齿轮打开机关盒的游戏";
-    hStyle.dom.welcomeHeroForm.dispatchEvent({ type: "submit", preventDefault: () => {} });
-    hStyle.setWelcomeStyle("sunlit-craft-ceramic");
-    hStyle.setWelcomeStyle("tactile-clockwork-diorama");
-    latePlanStyle.resolve(await runRealFastPlanner({ prompt: "做个旋转齿轮打开机关盒的游戏" }));
-    await new Promise<void>((resolve) => setTimeout(resolve, 15));
-    expect(hStyle.createdRequests).toHaveLength(0);
 
     // 3. Double-click & IME composing duplicate submits -> strictly 1 project & 1 v1!
     const delayedPlan = deferred<FastFirstPlayablePlanResponse>();
@@ -2532,8 +2510,8 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
       ),
     ).toMatchObject({ status: "missing_or_ambiguous", reason: "ambiguous_attempt", expectedCount: 2 });
 
-    // 4. Keyless ordinary original enters workspace immediately with 0 outbound calls and keeps prompt+style
-    const hKeyless = makeR5AHarness({ aiReady: false, initialStyle: "sunlit-craft-ceramic" });
+    // 4. Keyless ordinary original enters workspace immediately with 0 outbound calls and keeps pure prompt
+    const hKeyless = makeR5AHarness({ aiReady: false });
     hKeyless.dom.inpWelcomeHeroIdea.value = "帮我做个写实f1赛车游戏";
     hKeyless.submitSync();
     await vi.waitFor(() => expect(hKeyless.createCalls).toHaveLength(1));
@@ -2541,7 +2519,6 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(hKeyless.composerSubmitSpy).toHaveBeenCalledTimes(0);
     expect(hKeyless.createCalls[0]!.name).toBe("写实 F1 赛车游戏");
     expect(hKeyless.dom.composerInput.value).toBe("帮我做个写实f1赛车游戏");
-    expect(hKeyless.setComposerPromptStyleSpy).toHaveBeenCalledWith("sunlit-craft-ceramic");
     expect(hKeyless.dom.welcomeOverlay.classList.contains("hidden")).toBe(true);
 
     // 5. Returning to Home before async stage.unmount settles must NOT steal focus back to workspace composer
@@ -2734,7 +2711,7 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
     expect(h.state.project.managedProjects.find((p) => p.projectId === "proj-inactive")?.name).toBe("未打开新名");
   });
 
-  it("preserves Welcome prompt draft and chosen art style in Composer when opening a named template or offline blank idea even if snapshot has previewRev", async () => {
+  it("preserves Welcome prompt draft in Composer when opening a named template or offline blank idea even if snapshot has previewRev", async () => {
     const templateSnap = makePilotSnapshot({
       projectId: "proj-reedlight",
       projectSessionId: "sess-reedlight",
@@ -2748,11 +2725,9 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
       createImpl: async () => templateSnap,
     });
     hTpl.dom.inpWelcomeHeroIdea.value = "reedlight-post";
-    hTpl.setWelcomeStyle("tactile-clockwork-diorama");
     hTpl.submitSync();
     await vi.waitFor(() => expect(hTpl.mountCalls).toHaveLength(1));
     expect(hTpl.dom.composerInput.value).toBe("reedlight-post");
-    expect(hTpl.setComposerPromptStyleSpy).toHaveBeenCalledWith("tactile-clockwork-diorama");
     expect(hTpl.composerSubmitSpy).toHaveBeenCalledTimes(0);
 
     const offlineSnap = makePilotSnapshot({
@@ -2768,11 +2743,9 @@ describe("Lane R5-A: Welcome Original Immediate Feedback, True Cancel & Epoch Fe
       createImpl: async () => offlineSnap,
     });
     hOffline.dom.inpWelcomeHeroIdea.value = "做一款海边卡丁车漂移";
-    hOffline.setWelcomeStyle("atmospheric-twilight-noir");
     hOffline.submitSync();
     await vi.waitFor(() => expect(hOffline.mountCalls).toHaveLength(1));
     expect(hOffline.dom.composerInput.value).toBe("做一款海边卡丁车漂移");
-    expect(hOffline.setComposerPromptStyleSpy).toHaveBeenCalledWith("atmospheric-twilight-noir");
     expect(hOffline.composerSubmitSpy).toHaveBeenCalledTimes(0);
   });
 });
@@ -2898,16 +2871,15 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
         style: null,
       },
       {
-        prompt: "做个开小艇穿过浮标把信送到码头的游戏",
+        prompt: "做个开小艇穿过浮标把信送到码头的游戏；画风：明快卡通。",
         expectedInitialPrompt: "做个开小艇穿过浮标把信送到码头的游戏；画风：明快卡通。",
         expectedTitle: "港湾送信",
         aiReady: true,
-        style: "kinetic-arcade-coastal" as ArtRecipeFamilyId,
       },
     ];
 
     for (const tc of cases) {
-      const h = createWelcomeHarness({ aiReady: tc.aiReady, initialStyle: tc.style });
+      const h = createWelcomeHarness({ aiReady: tc.aiReady });
       h.dom.inpWelcomeHeroIdea.value = tc.prompt;
       await h.submitWelcome();
 
@@ -2952,9 +2924,9 @@ describe("Lane R6-A: Shared Offline Playable Pilots & Harbor Post Welcome Channe
       expect(h.dom.composerInput.value).toBe(prompt);
     }
 
-    // Connected user with Harbor prompt + incompatible picker style falls through to Item 95 instant blank original (0 enhancePrompt)
-    const wrongStyle = createWelcomeHarness({ aiReady: true, initialStyle: "tactile-clockwork-diorama" });
-    wrongStyle.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏";
+    // Connected user with Harbor prompt + explicit incompatible style suffix in text falls through to Item 95 instant blank original (0 enhancePrompt)
+    const wrongStyle = createWelcomeHarness({ aiReady: true });
+    wrongStyle.dom.inpWelcomeHeroIdea.value = "做个开小艇穿过浮标把信送到码头的游戏；画风：精致微缩。";
     await wrongStyle.submitWelcome();
     expect(wrongStyle.enhanceCalls).toHaveLength(0);
     expect(wrongStyle.createdRequests[0]!.skeletonId).toBe("blank");

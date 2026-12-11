@@ -7,12 +7,11 @@ import {
   meetsGodotMinimumVersion,
   minimumGodotVersionForTemplate,
   parseLocalPlayablePlanMetadata,
-  resolvePromptStart,
   type ArtRecipeFamilyId,
   type UserPromptImageAttachment,
 } from "@pressmake/protocol";
-import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
+import { I18N_DICTIONARIES, type I18nKey, type I18nParams } from "./i18n.js";
 import {
   createWelcomeAttachmentDraftKey,
   deleteWelcomeDraftAttachments,
@@ -136,22 +135,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       isActive: boolean;
     } | null,
     newProjStarterMode: "blank" as "blank" | "template",
-    newProjStarterModeUserLocked: false,
-    newProjTemplatePicked: false,
-    newProjEnginePicked: false,
     newProjEngineId: "phaser-2d" as "phaser-2d" | "three-3d" | "godot-4",
     newProjTemplateFilter: "all" as "all" | StudioEngineCatalogItem["engineId"],
     newProjSkeletonId: "pixel-dash",
     newProjNameEdited: false,
     newProjUseCustomDir: false,
     newProjCustomDir: "",
-    newProjEnhancing: false,
-    newProjEnhanceSeq: 0,
-    newProjEnhanceRequestId: null as string | null,
-    newProjEnhanceOriginalDraft: null as string | null,
-    newProjEnhanceStreamText: "",
-    newProjEnhanceChars: 0,
-    newProjEnhanceUndoOriginal: null as string | null,
     welcomeRemixFilter: "all" as WelcomeRemixFilter,
   };
 
@@ -236,6 +225,25 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     return /^en/i.test(context.settings?.getLocale?.() ?? "zh-CN") ? "en-US" : "zh-CN";
   }
 
+  function tNewProj(key: I18nKey, params?: I18nParams): string {
+    if (context.settings?.t) return context.settings.t(key, params);
+    const dict = I18N_DICTIONARIES[currentLocale()];
+    let text = dict[key];
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return text;
+  }
+
+  function getNewProjectEngineBlankDescription(item: StudioEngineCatalogItem): string {
+    if (item.engineId === "phaser-2d") return tNewProj("newProj.engineDescPhaser2d");
+    if (item.engineId === "three-3d") return tNewProj("newProj.engineDescThree3d");
+    if (item.engineId === "godot-4") return tNewProj("newProj.engineDescGodot4");
+    return item.blankTagline ?? item.tagline;
+  }
+
   function autoResizeWelcomeHeroInput(): void {
     const input = dom.inpWelcomeHeroIdea;
     if (!input || !input.style) return;
@@ -303,32 +311,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
     cachedHostSignature = null;
     return undefined;
-  }
-
-  function restoreWelcomePromptStyle(style: ArtRecipeFamilyId | null): void {
-    if ((shell.getWelcomePromptStyle?.() ?? null) === style) return;
-    restoringWelcomeDraft = true;
-    try {
-      if (style === null) {
-        shell.clearWelcomePromptStyle?.();
-        return;
-      }
-      if (shell.setWelcomePromptStyle) {
-        shell.setWelcomePromptStyle(style, { silent: true });
-        return;
-      }
-      const option =
-        typeof document !== "undefined" && typeof document.getElementById === "function"
-          ? document
-              .getElementById("composer-fast-brief-bar")
-              ?.querySelector<HTMLButtonElement>(`[data-brief-recipe="${style}"]`)
-          : null;
-      if (option && typeof option.click === "function") {
-        option.click();
-      }
-    } finally {
-      restoringWelcomeDraft = false;
-    }
   }
 
   function normalizeRenameDirKey(workspaceDir: string): string {
@@ -729,11 +711,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     onCancelClick: () => cancelWelcomePreparation("button"),
     onRecoveryAction: handleWelcomeRecoveryAction,
     onInstantRecoveryAction: handleInstantRecoveryAction,
-    hasConflictingDraftOptions: (draft) => {
-      const style = shell.getWelcomePromptStyle?.();
-      return Boolean((style && style !== draft.style) || context.turns.getDraftAttachments?.("home").length ||
-        context.turns.isReadingDraftAttachments?.("home"));
-    },
+    hasConflictingDraftOptions: () => Boolean(
+      context.turns.getDraftAttachments?.("home").length ||
+      context.turns.isReadingDraftAttachments?.("home"),
+    ),
     onDraftCleared: (prev) => {
       if (prev.attachmentDraftKey && !isAttachmentKeyReferencedByAnyDraft(prev.attachmentDraftKey)) {
         void deleteWelcomeDraftAttachments(prev.attachmentDraftKey);
@@ -838,7 +819,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
             dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
             autoResizeWelcomeHeroInput();
           }
-          restoreWelcomePromptStyle(draft.style);
           context.turns.setDraftAttachments?.("home", restoredAttachments);
         } finally {
           restoringWelcomeDraft = false;
@@ -905,7 +885,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           dom.inpWelcomeHeroIdea.value = draft.rawPrompt;
           autoResizeWelcomeHeroInput();
         }
-        restoreWelcomePromptStyle(draft.style);
         context.turns.setDraftAttachments?.("home", restoredAttachments);
       } finally {
         restoringWelcomeDraft = false;
@@ -1829,16 +1808,24 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
     }
 
-    dom.inpNewProjName.placeholder = `例如：${getDefaultNewProjectName(localState.newProjEngineId, localState.newProjStarterMode, localState.newProjSkeletonId)}`;
-    el("new-proj-template-badge").textContent = context.settings.isAiReady() ? "可试玩" : "推荐入门";
-    el("new-proj-engine-label").textContent = isBlank ? "选择游戏引擎" : "按引擎筛选";
+    const locale = currentLocale();
+    const isEn = locale === "en-US";
+    dom.inpNewProjName.placeholder = tNewProj("newProj.namePlaceholder", {
+      name: getDefaultNewProjectName(localState.newProjEngineId, localState.newProjStarterMode, localState.newProjSkeletonId),
+    });
+    el("new-proj-template-badge").textContent = context.settings.isAiReady()
+      ? tNewProj("newProj.badgePlayable")
+      : tNewProj("newProj.badgeRecommended");
+    el("new-proj-engine-label").textContent = isBlank
+      ? tNewProj("newProj.chooseEngine")
+      : tNewProj("newProj.filterByEngine");
 
     clearElementChildren(dom.newProjEngineGrid);
     dom.newProjEngineGrid.classList.toggle("template-engine-filters", !isBlank);
     const templates = catalog.flatMap((item) => selectableTemplatesForEngine(catalog, item.engineId));
     if (!isBlank) {
       const filters = [
-        { id: "all" as const, label: `全部 (${templates.length})` },
+        { id: "all" as const, label: tNewProj("newProj.filterAll", { count: templates.length }) },
         ...catalog.map((item) => ({
           id: item.engineId,
           label: `${item.displayName} (${selectableTemplatesForEngine(catalog, item.engineId).length})`,
@@ -1858,7 +1845,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           if (id !== "all" && localState.newProjEngineId !== id) {
             localState.newProjEngineId = id;
             localState.newProjSkeletonId = defaultSkeleton(id);
-            localState.newProjTemplatePicked = false;
             if (!localState.newProjNameEdited) {
               dom.inpNewProjName.value = getDefaultNewProjectName(id, "template", localState.newProjSkeletonId);
             }
@@ -1873,11 +1859,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `engine-card${localState.newProjEngineId === item.engineId ? " selected" : ""}`;
-      let badgeText = "零依赖";
+      let badgeText = tNewProj("newProj.badgeZeroDeps");
       if (item.engineId === "godot-4") {
-        if (settingsState.godotStatus?.available) badgeText = `Godot ${settingsState.godotStatus.version ?? "4"} 已就绪`;
-        else if (settingsState.godotStatus?.found && settingsState.godotStatus.problem === null) badgeText = "缺 17MB 模板";
-        else badgeText = "需本机 Godot 4.3+";
+        if (settingsState.godotStatus?.available) {
+          badgeText = tNewProj("newProj.badgeGodotReady", { version: settingsState.godotStatus.version ?? "4" });
+        } else if (settingsState.godotStatus?.found && settingsState.godotStatus.problem === null) {
+          badgeText = tNewProj("newProj.badgeGodotMissingTpl");
+        } else {
+          badgeText = tNewProj("newProj.badgeGodotNeeded");
+        }
       }
       const head = document.createElement("div");
       head.className = "engine-card-head";
@@ -1890,10 +1880,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       head.append(nameSpan, badgeSpan);
       const descSpan = document.createElement("span");
       descSpan.className = "engine-card-desc";
-      descSpan.textContent = item.blankTagline ?? item.tagline;
+      descSpan.textContent = getNewProjectEngineBlankDescription(item);
       btn.append(head, descSpan);
       btn.addEventListener("click", () => {
-        localState.newProjEnginePicked = true;
         if (localState.newProjEngineId === item.engineId) return;
         localState.newProjEngineId = item.engineId;
         localState.newProjSkeletonId = item.defaultSkeletonId;
@@ -1912,11 +1901,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.newProjTemplateSection.classList.toggle("hidden", isBlank);
     clearElementChildren(dom.newProjTemplateGrid);
     if (!isBlank) {
-      const locale = context.settings.getLocale?.() ?? "zh-CN";
-      const isEn = locale === "en-US";
       const filter = localState.newProjTemplateFilter;
       const visibleTemplates = filter === "all" ? templates : selectableTemplatesForEngine(catalog, filter);
-      el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
+      el("new-proj-template-count").textContent = tNewProj("newProj.templateCount", { count: visibleTemplates.length });
       for (const tpl of visibleTemplates) {
         const isSelected = localState.newProjSkeletonId === tpl.skeletonId;
         const tile = document.createElement("div");
@@ -2020,7 +2007,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         engineTag.textContent =
           tpl.engineId === "godot-4" &&
           (!godotStatus?.available || !meetsGodotMinimumVersion(godotStatus.version, minimum))
-            ? `需本机 Godot ${minimum}+ 与 Web 模板`
+            ? tNewProj("newProj.godotTemplateNeeds", { version: minimum })
             : engineDisplayName(tpl.engineId);
         metaRow2.append(genreSpan, dot, engineTag);
 
@@ -2030,7 +2017,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         card.addEventListener("click", () => {
           localState.newProjEngineId = tpl.engineId;
           localState.newProjSkeletonId = tpl.skeletonId;
-          localState.newProjTemplatePicked = true;
           if (!localState.newProjNameEdited) {
             dom.inpNewProjName.value = tpl.name;
           }
@@ -2040,7 +2026,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         card.addEventListener("dblclick", () => {
           localState.newProjEngineId = tpl.engineId;
           localState.newProjSkeletonId = tpl.skeletonId;
-          localState.newProjTemplatePicked = true;
           if (!localState.newProjNameEdited) {
             dom.inpNewProjName.value = tpl.name;
           }
@@ -2055,8 +2040,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           locale,
           onClick: () => {
             localState.newProjStarterMode = "blank";
-            localState.newProjStarterModeUserLocked = true;
-            localState.newProjTemplatePicked = false;
             if (!localState.newProjNameEdited) {
               dom.inpNewProjName.value = getDefaultNewProjectName(
                 localState.newProjEngineId,
@@ -2065,33 +2048,35 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
               );
             }
             renderNewProjectEngineCards();
-            dom.inpNewProjPrompt.focus();
+            dom.inpNewProjName.focus();
           },
         }),
       );
     }
 
-    const hasIdea = Boolean(dom.inpNewProjPrompt.value.trim());
     dom.btnConfirmNewProj.textContent = newProjectCreatePending
-      ? "正在创建…"
+      ? tNewProj("newProj.creating")
       : isBlank
-        ? (hasIdea ? "创建并开始生成" : "创建空白项目")
-        : "用模板创建项目";
+        ? tNewProj("newProj.confirmBlank")
+        : tNewProj("newProj.confirmTemplate");
     const activeTpl = engineTemplates.find((t) => t.skeletonId === localState.newProjSkeletonId);
+    const activeTplLabel = isEn
+      ? (activeTpl?.name ?? tNewProj("newProj.templateFallbackName"))
+      : (activeTpl?.nameZh ?? tNewProj("newProj.templateFallbackName"));
     dom.newProjFootHint.textContent = isBlank
       ? localState.newProjEngineId === "godot-4"
-        ? "从本机 Godot 4.3+ 编辑器或已连接的 AI 开始创作。"
+        ? tNewProj("newProj.footBlankGodot")
         : context.settings.isAiReady()
-          ? "用对话或代码从零创作。"
-          : "空白项目可用代码编辑。首次体验推荐选择演示模板，开玩和调参都无需连接 AI。"
+          ? tNewProj("newProj.footBlankReady")
+          : tNewProj("newProj.footBlankNoAi")
       : localState.newProjEngineId === "godot-4"
-        ? `${activeTpl?.name ?? "此模板"}需要本机 Godot ${minimumGodotVersionForTemplate(activeTpl?.skeletonId)}+。创建后可在应用内下载 Web 模板。`
+        ? tNewProj("newProj.footTemplateGodot", {
+            name: activeTpl?.name ?? tNewProj("newProj.templateFallbackName"),
+            version: minimumGodotVersionForTemplate(activeTpl?.skeletonId),
+          })
         : activeTpl?.aspect === "9:16"
-          ? `已选「${activeTpl.nameZh}」（9:16 竖屏），创建后自动切换竖屏舞台并支持单文件试玩导出`
-          : `已选「${activeTpl?.nameZh ?? "演示模板"}」，创建后即可立刻开玩并实时调手感`;
-    if (!isBlank && hasIdea) {
-      dom.newProjFootHint.textContent += "。创意会填入对话框，不会自动改造模板；准备好后点击「发送」。";
-    }
+          ? tNewProj("newProj.footTemplatePortrait", { name: activeTplLabel })
+          : tNewProj("newProj.footTemplateReady", { name: activeTplLabel });
   }
 
   function updateNewProjectLocationUi(): void {
@@ -2100,13 +2085,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.btnPickNewProjDir.classList.toggle("hidden", !localState.newProjUseCustomDir);
     if (localState.newProjUseCustomDir) {
       dom.inpNewProjDir.value = localState.newProjCustomDir;
-      dom.inpNewProjDir.placeholder = "点击右侧选择一个空文件夹（可在系统弹窗内新建目录）";
+      dom.inpNewProjDir.placeholder = tNewProj("newProj.locCustomPlaceholder");
       dom.newProjLocSummary.textContent = localState.newProjCustomDir
-        ? `自定义目录：${localState.newProjCustomDir}`
-        : "自定义目录（待选择）";
+        ? tNewProj("newProj.locCustomSummary", { path: localState.newProjCustomDir })
+        : tNewProj("newProj.locCustomPending");
     } else {
       dom.inpNewProjDir.value = shellState.desktopInfo?.managedProjectsRoot ?? "Documents/PressMakeProjects";
-      dom.newProjLocSummary.textContent = "默认项目目录（点击可修改）";
+      dom.inpNewProjDir.placeholder = tNewProj("newProj.locManagedPlaceholder");
+      dom.newProjLocSummary.textContent = tNewProj("newProj.locDefaultSummary");
     }
   }
 
@@ -2119,169 +2105,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.newProjCreateError.textContent = message ?? "";
   }
 
-  function autoResizeNewProjPrompt(): void {
-    const input = dom.inpNewProjPrompt;
-    input.style.height = "auto";
-    if (!input.value) {
-      input.style.height = "";
-      return;
-    }
-    const scrollH = input.scrollHeight;
-    if (scrollH > 0) {
-      input.style.height = `${Math.min(260, Math.max(72, scrollH))}px`;
-    }
-  }
-
-  function syncNewProjEnhanceUi(): void {
-    const t = context.settings.t;
-    const busy = localState.newProjEnhancing;
-    dom.btnNewProjEnhance.disabled = newProjectCreatePending;
-    dom.btnNewProjEnhance.classList.toggle("is-busy", busy);
-    dom.btnNewProjEnhance.textContent = busy
-      ? localState.newProjEnhanceChars > 0
-        ? t("newProj.enhanceStreaming", { chars: localState.newProjEnhanceChars })
-        : t("newProj.enhanceCancel")
-      : t("newProj.enhance").replace(/^✨\s*/, "");
-    const hasUndo = !busy && localState.newProjEnhanceUndoOriginal !== null;
-    dom.btnNewProjEnhanceUndo.classList.toggle("hidden", !hasUndo);
-    dom.btnNewProjEnhanceUndo.disabled = busy || newProjectCreatePending;
-    if (dom.chkNewProjAutoEnhance) {
-      dom.chkNewProjAutoEnhance.checked = context.turns.getAutoEnhanceFirstTurn?.() ?? true;
-      dom.chkNewProjAutoEnhance.disabled = newProjectCreatePending;
-    }
-  }
-
-  function cancelNewProjectEnhance(showToastMessage = true, restoreDraft = true): void {
-    if (!localState.newProjEnhancing) return;
-    const reqId = localState.newProjEnhanceRequestId;
-    const original = localState.newProjEnhanceOriginalDraft;
-    localState.newProjEnhanceSeq += 1;
-    localState.newProjEnhancing = false;
-    localState.newProjEnhanceRequestId = null;
-    localState.newProjEnhanceOriginalDraft = null;
-    localState.newProjEnhanceStreamText = "";
-    localState.newProjEnhanceChars = 0;
-    if (reqId) {
-      void desktop.cancelEnhancePrompt?.({ requestId: reqId }).catch(() => {});
-    }
-    if (restoreDraft && original !== null) {
-      dom.inpNewProjPrompt.value = original;
-      autoResizeNewProjPrompt();
-      renderNewProjectEngineCards();
-    }
-    syncNewProjEnhanceUi();
-    if (showToastMessage) {
-      shell.showToast(context.settings.t("composer.enhanceCancelled"));
-    }
-  }
-
-  function handleNewProjectEnhanceDelta(requestId: string, delta: string, totalChars: number): void {
-    if (!localState.newProjEnhancing || requestId !== localState.newProjEnhanceRequestId) return;
-    localState.newProjEnhanceStreamText += delta;
-    localState.newProjEnhanceChars = Math.max(totalChars, localState.newProjEnhanceStreamText.length);
-    dom.inpNewProjPrompt.value = localState.newProjEnhanceStreamText.replace(/^```[a-zA-Z0-9_-]*\r?\n/, "");
-    autoResizeNewProjPrompt();
-    if (typeof dom.inpNewProjPrompt.scrollTop === "number" && typeof dom.inpNewProjPrompt.scrollHeight === "number") {
-      dom.inpNewProjPrompt.scrollTop = dom.inpNewProjPrompt.scrollHeight;
-    }
-    syncNewProjEnhanceUi();
-  }
-
-  async function handleNewProjectEnhance(): Promise<void> {
-    if (newProjectCreatePending) return;
-    if (localState.newProjEnhancing) {
-      cancelNewProjectEnhance(true);
-      return;
-    }
-    const t = context.settings.t;
-    const rawDraft = dom.inpNewProjPrompt.value;
-    const trimmed = rawDraft.trim();
-    if (!trimmed) {
-      shell.showToast(t("composer.enhanceEmpty"));
-      dom.inpNewProjPrompt.focus();
-      return;
-    }
-    if (!context.settings.isAiReady()) {
-      shell.showToast(t("composer.enhanceNeedAi"), 3600);
-      void context.settings.openAiSettingsModal("agent");
-      return;
-    }
-    if (typeof desktop.enhancePrompt !== "function") {
-      shell.showToast(t("composer.enhanceUnavailable"));
-      return;
-    }
-    const reqSeq = ++localState.newProjEnhanceSeq;
-    const modalReq = newProjectModalRequest;
-    const requestId = `newproj-enh-${Date.now()}-${reqSeq}`;
-    localState.newProjEnhancing = true;
-    localState.newProjEnhanceRequestId = requestId;
-    localState.newProjEnhanceOriginalDraft = rawDraft;
-    localState.newProjEnhanceStreamText = "";
-    localState.newProjEnhanceChars = 0;
-    syncNewProjEnhanceUi();
-    try {
-      const projectName = dom.inpNewProjName.value.trim();
-      const res = await desktop.enhancePrompt({
-        prompt: trimmed,
-        requestId,
-        engineId: localState.newProjEngineId,
-        ...(projectName ? { projectName } : {}),
-      });
-      if (reqSeq !== localState.newProjEnhanceSeq || modalReq !== newProjectModalRequest) return;
-      localState.newProjEnhanceUndoOriginal = rawDraft;
-      dom.inpNewProjPrompt.value = res.enhancedPrompt;
-      autoResizeNewProjPrompt();
-      renderNewProjectEngineCards();
-      dom.inpNewProjPrompt.focus();
-      dom.inpNewProjPrompt.setSelectionRange(res.enhancedPrompt.length, res.enhancedPrompt.length);
-      shell.showToast(t("composer.enhanceSuccess"), 3200);
-    } catch (err) {
-      if (reqSeq !== localState.newProjEnhanceSeq || modalReq !== newProjectModalRequest) return;
-      if (localState.newProjEnhanceOriginalDraft !== null) {
-        dom.inpNewProjPrompt.value = localState.newProjEnhanceOriginalDraft;
-        autoResizeNewProjPrompt();
-      }
-      const isAbort = err instanceof Error && (err.name === "AbortError" || /已取消/.test(err.message));
-      if (!isAbort) {
-        const msg = err instanceof Error ? err.message : String(err);
-        shell.showToast(`扩写失败：${msg}`, 4200);
-      }
-    } finally {
-      if (reqSeq === localState.newProjEnhanceSeq) {
-        localState.newProjEnhancing = false;
-        localState.newProjEnhanceRequestId = null;
-        localState.newProjEnhanceOriginalDraft = null;
-        localState.newProjEnhanceStreamText = "";
-        localState.newProjEnhanceChars = 0;
-        syncNewProjEnhanceUi();
-      }
-    }
-  }
-
-  function handleNewProjectEnhanceUndo(): void {
-    if (localState.newProjEnhancing || newProjectCreatePending || localState.newProjEnhanceUndoOriginal === null) {
-      return;
-    }
-    const original = localState.newProjEnhanceUndoOriginal;
-    localState.newProjEnhanceUndoOriginal = null;
-    dom.inpNewProjPrompt.value = original;
-    autoResizeNewProjPrompt();
-    renderNewProjectEngineCards();
-    syncNewProjEnhanceUi();
-    dom.inpNewProjPrompt.focus();
-    dom.inpNewProjPrompt.setSelectionRange(original.length, original.length);
-    shell.showToast(context.settings.t("composer.enhanceUndone"));
-  }
-
   function setNewProjectCreatePending(pending: boolean): void {
     newProjectCreatePending = pending;
     dom.newProjModalBody.inert = pending;
     dom.btnCloseNewProjModal.disabled = pending;
     dom.btnCancelNewProj.disabled = pending;
     dom.btnConfirmNewProj.disabled = pending;
-    syncNewProjEnhanceUi();
     if (pending) {
-      dom.btnConfirmNewProj.textContent = "正在创建…";
+      dom.btnConfirmNewProj.textContent = tNewProj("newProj.creating");
     } else {
       renderNewProjectEngineCards();
     }
@@ -2290,29 +2121,18 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   async function openNewProjectModal(
     initialEngine?: "phaser-2d" | "three-3d" | "godot-4",
     initialMode: "blank" | "template" = context.settings.isAiReady() ? "blank" : "template",
-    lockStarterMode = false,
   ): Promise<void> {
     if (newProjectCreatePending) return;
     cancelWelcomePreparation();
-    cancelNewProjectEnhance(false);
     const request = ++newProjectModalRequest;
     closeProjectsHub();
     showNewProjectCreateError(null);
     localState.newProjStarterMode = initialMode;
-    localState.newProjStarterModeUserLocked = lockStarterMode;
-    localState.newProjTemplatePicked = false;
     const effectiveInitialEngine =
       initialEngine === "godot-4" && !isGodotVisible() ? "phaser-2d" : initialEngine;
-    localState.newProjEnginePicked = effectiveInitialEngine !== undefined;
     localState.newProjEngineId = effectiveInitialEngine ?? "phaser-2d";
     localState.newProjTemplateFilter = effectiveInitialEngine ?? "all";
     localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
-    dom.inpNewProjPrompt.value = "";
-    dom.inpNewProjPrompt.style.height = "";
-    localState.newProjEnhanceSeq += 1;
-    localState.newProjEnhancing = false;
-    localState.newProjEnhanceUndoOriginal = null;
-    syncNewProjEnhanceUi();
     localState.newProjNameEdited = false;
     localState.newProjUseCustomDir = false;
     localState.newProjCustomDir = "";
@@ -2340,13 +2160,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function closeNewProjectModal(): void {
     if (newProjectCreatePending) return;
     newProjectModalRequest += 1;
-    cancelNewProjectEnhance(false);
-    localState.newProjEnhanceSeq += 1;
-    localState.newProjEnhancing = false;
-    localState.newProjEnhanceUndoOriginal = null;
-    syncNewProjEnhanceUi();
     dom.newProjectModal.classList.remove("open");
     dom.newProjectModal.setAttribute("aria-hidden", "true");
+  }
+
+  function refreshNewProjectModalLocale(): void {
+    updateNewProjectLocationUi();
+    renderNewProjectEngineCards();
   }
 
   function renderBlankStageBanner(): void {
@@ -2420,7 +2240,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       resetWorkspacePanels();
       context.turns.setComposerPromptText?.("", false);
       context.turns.resetComposerAttachments();
-      shell.clearComposerPromptStyle?.();
       if (!projectState.projectSwitching) void context.skills.refreshProjectSkills(snap);
     } else if (revisionChanged || syncChanged) {
       if (revisionChanged) context.assets.invalidateImageCandidates();
@@ -2918,7 +2737,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   async function activateNewProjectSnapshot(
     snap: StudioProjectSnapshot,
     initialPrompt?: string,
-    initialComposerStyle?: ArtRecipeFamilyId | null,
+    _initialComposerStyle?: ArtRecipeFamilyId | null,
     original?: ActivateOriginalOptions,
     initialAttachments?: readonly UserPromptImageAttachment[],
     claimForeground = true,
@@ -2941,10 +2760,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const handoffNavGen = shell.getSurfaceNavGen?.() ?? 0;
     if (initialAttachments && initialAttachments.length > 0) {
       context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
-    }
-    if (initialComposerStyle !== undefined) {
-      shell.updateStatusChrome();
-      shell.setComposerPromptStyle?.(initialComposerStyle);
     }
     if (initialPrompt) {
       dom.composerInput.value = initialPrompt;
@@ -3058,9 +2873,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           context.turns.setComposerPromptText?.(original.rawPrompt, opts?.focus ?? false);
         } else if (opts?.focus) {
           dom.composerInput.focus?.();
-        }
-        if (original.style !== null) {
-          shell.setComposerPromptStyle?.(original.style);
         }
         if (initialAttachments?.length && (context.turns.getDraftAttachments?.(snap.projectSessionId)?.length ?? 0) === 0) {
           context.turns.setDraftAttachments?.(snap.projectSessionId, initialAttachments);
@@ -3311,7 +3123,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       snap.project.skeletonId === "pixel-dash"
         ? `${snap.project.name}（横版跳跃跑酷模板）已启动！A/D 移动、W/↑/空格跳跃（含土狼时间与缓冲）、Shift 空中冲刺，拖动下方滑条实时调 3C 手感。`
         : snap.project.skeletonId === "gate-rush"
-          ? `${snap.project.name}（9:16 竖屏算术门试玩模板）已启动！已自动切到 9:16 竖屏比例，左右移动穿过蓝色增益门壮大军团，拖动下方滑条可实时调节奏。`
+          ? `${snap.project.name}（星门战团 · 3 关战役模板）已启动！已自动切到 9:16 竖屏比例，滑屏或 A/D 走位射击养门进化武器，按 1 / 2 / 3 释放三大战术技能，击败 Boss 解锁战地强化三选一。`
           : snap.project.skeletonId === "reedlight-post"
             ? `${snap.project.name}（苇灯邮航）已启动。按 ↑ 或空格划桨，← / → 转向，↓ 倒划。触屏可用画面下方的按钮。`
             : snap.project.skeletonId === "alpine-drift"
@@ -3389,7 +3201,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     showNewProjectCreateError(null);
     const name = playTemplate?.name ?? dom.inpNewProjName.value.trim();
     if (!name) {
-      showNewProjectCreateError("请填写项目名称。");
+      showNewProjectCreateError(tNewProj("newProj.errNameRequired"));
       dom.inpNewProjName.focus();
       return;
     }
@@ -3400,13 +3212,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       localState.newProjStarterMode === "blank"
         ? "blank"
         : selectedTemplate?.skeletonId ?? defaultSkeleton(engineId));
-    const initialPrompt = playTemplate ? "" : dom.inpNewProjPrompt.value.trim();
     const createInitialPrompt =
       skeletonId === LOCAL_HARBOR_POST_SKELETON_ID
         ? getHarborPilotInitialPrompt(currentLocale())
-        : initialPrompt && skeletonId === "blank"
-          ? initialPrompt
-          : undefined;
+        : undefined;
     const selection = {
       engineId,
       skeletonId,
@@ -3414,7 +3223,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     };
     const useCustomDir = !playTemplate && localState.newProjUseCustomDir;
     if (useCustomDir && !localState.newProjCustomDir) {
-      showNewProjectCreateError("请先选择一个空文件夹，或改用默认项目目录。");
+      showNewProjectCreateError(tNewProj("newProj.errCustomDirRequired"));
       dom.newProjLocDetails.open = true;
       dom.btnPickNewProjDir.focus();
       return;
@@ -3450,7 +3259,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.preview.closeClipStudioModal();
       context.skills.resetProjectSkillContext();
       projectState.projectSwitching = false;
-      await activateNewProjectSnapshot(snap, initialPrompt, undefined, undefined, undefined, shell.getSurfaceNavGen?.() === navGen);
+      await activateNewProjectSnapshot(snap, undefined, undefined, undefined, undefined, shell.getSurfaceNavGen?.() === navGen);
     } catch (err) {
       projectState.projectSwitching = false;
       turnState.isBootstrapping = false;
@@ -3460,13 +3269,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const reason = err instanceof Error ? err.message : String(err);
       if (!created) {
         setNewProjectCreatePending(false);
-        showNewProjectCreateError(`无法创建项目。名称、游戏创意和设置仍在，检查后可重试。
-${reason}`);
+        showNewProjectCreateError(tNewProj("newProj.errCreateFailed", { reason }));
         dom.newProjCreateError.focus();
       } else {
         // The project already exists; do not invite a retry that would create a duplicate.
-        shell.showToast(`项目已创建，但未能打开。请从「全部项目」打开。
-${reason}`, 5400);
+        shell.showToast(tNewProj("newProj.errOpenAfterCreate", { reason }), 5400);
         void refreshManagedProjects();
       }
       void context.skills.refreshProjectSkills(await refreshSnapshot());
@@ -3558,9 +3365,6 @@ ${reason}`, 5400);
         });
         if (instantDraft && !dom.composerInput.value.trim()) {
           context.turns.setComposerPromptText?.(instantDraft.rawPrompt, false);
-          if (instantDraft.style !== null) {
-            shell.setComposerPromptStyle?.(instantDraft.style);
-          }
           const pendingDraft = {
             projectSessionId: snap.projectSessionId,
             rawPrompt: instantDraft.rawPrompt,
@@ -3752,13 +3556,12 @@ ${reason}`, 5400);
         shell.showToast("先用一句话描述你想做的游戏，或点击下方精选模板立即试玩！", 2800);
         return;
       }
-      const observedStyle = shell.getWelcomePromptStyle?.() ?? null;
-      const style = opts?.instantDraft
+      const style: ArtRecipeFamilyId | null = opts?.instantDraft
         ? opts.instantDraft.style
         : opts?.draft
           ? opts.draft.style
-          : observedStyle;
-      const idea = opts?.instantDraft?.decoratedPrompt ?? applyArtRecipePreferenceToPrompt(rawIdea, style, currentLocale());
+          : null;
+      const idea = opts?.instantDraft?.decoratedPrompt ?? opts?.draft?.decoratedPrompt ?? rawIdea;
       const route = resolveInstantOriginalPromptStart(rawIdea);
       const homeAttachments = opts
         ? [...(opts.attachments ?? [])]
@@ -3821,9 +3624,7 @@ ${reason}`, 5400);
           welcomeOriginal.getEpoch() === activeEpoch &&
           sameProjectSelection() &&
           welcomeIsActive() &&
-          (opts?.instantDraft ||
-            ((dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput &&
-              (shell.getWelcomePromptStyle?.() ?? null) === observedStyle));
+          (opts?.instantDraft || (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput);
 
         try {
           // 1. Preserve zero-key Pilot detection (Clockwork / Harbor Post) for fresh blank ideas.
@@ -3884,7 +3685,6 @@ ${reason}`, 5400);
                 dom.inpWelcomeHeroIdea.value = "";
                 autoResizeWelcomeHeroInput();
               }
-              shell.clearWelcomePromptStyle?.();
               context.turns.clearDraftAttachments?.("home");
             }
             context.turns.clearPromptQueueAndRetry("project_switch");
@@ -4034,7 +3834,6 @@ ${reason}`, 5400);
               dom.inpWelcomeHeroIdea.value = "";
               autoResizeWelcomeHeroInput();
             }
-            shell.clearWelcomePromptStyle?.();
             context.turns.clearDraftAttachments?.("home");
           }
           context.turns.clearPromptQueueAndRetry("project_switch");
@@ -4104,8 +3903,7 @@ ${reason}`, 5400);
       const isWelcomeRequestCurrent = () => pendingWelcomeRequest === token &&
         welcomeOriginal.getEpoch() === epoch &&
         sameProjectSelection() && welcomeIsActive() &&
-        (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput &&
-        (shell.getWelcomePromptStyle?.() ?? null) === observedStyle;
+        (dom.inpWelcomeHeroIdea?.value.trim() ?? "") === observedInput;
       let aiFingerprint = getCurrentAiFingerprint();
       const isAiConnectionCurrent = () => !getPendingAiSettingsWrite(settingsState) &&
         getCurrentAiFingerprint() === aiFingerprint;
@@ -4352,7 +4150,6 @@ ${reason}`, 5400);
             dom.inpWelcomeHeroIdea.value = "";
             autoResizeWelcomeHeroInput();
           }
-          shell.clearWelcomePromptStyle?.();
           context.turns.clearDraftAttachments?.("home");
         }
         context.turns.clearPromptQueueAndRetry("project_switch");
@@ -4430,13 +4227,6 @@ ${reason}`, 5400);
     for (const button of [dom.btnRailAiSettings, dom.btnComposerAi, dom.btnSwitcherOpenSettings]) {
       button?.addEventListener("click", () => cancelWelcomePreparation("ai_config"));
     }
-    dom.welcomeOverlay?.addEventListener("click", (e) => {
-      if (restoringWelcomeDraft) return;
-      const option = (e.target as Element | null)?.closest<HTMLButtonElement>("[data-brief-recipe]");
-      if (option && option.dataset.briefRecipe !== (shell.getWelcomePromptStyle?.() ?? "auto")) {
-        cancelWelcomePreparation("style");
-      }
-    }, true);
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener(AI_SETTINGS_UPDATED_EVENT, () => {
         if (welcomeAiFingerprintInUse !== undefined && welcomeAiFingerprintInUse !== getCurrentAiFingerprint()) {
@@ -4634,34 +4424,6 @@ ${reason}`, 5400);
     dom.newProjectModal.addEventListener("click", (e) => {
       if (e.target === dom.newProjectModal) closeNewProjectModal();
     });
-    dom.btnNewProjEnhance.addEventListener("click", () => void handleNewProjectEnhance());
-    dom.btnNewProjEnhanceUndo.addEventListener("click", () => handleNewProjectEnhanceUndo());
-    dom.chkNewProjAutoEnhance?.addEventListener("change", () => {
-      context.turns.setAutoEnhanceFirstTurn?.(Boolean(dom.chkNewProjAutoEnhance?.checked), false);
-    });
-    dom.inpNewProjPrompt.addEventListener("input", () => {
-      cancelNewProjectEnhance(false, false);
-      autoResizeNewProjPrompt();
-      const prompt = dom.inpNewProjPrompt.value.trim();
-      if (!prompt || localState.newProjTemplatePicked ||
-          (localState.newProjStarterModeUserLocked && localState.newProjStarterMode === "template")) {
-        renderNewProjectEngineCards();
-        return;
-      }
-      const rawRoute = resolvePromptStart(prompt, localState.newProjEnginePicked ? localState.newProjEngineId : undefined);
-      const route = rawRoute.engineId === "godot-4" && !isGodotVisible()
-        ? { engineId: "three-3d" as const, skeletonId: "blank" }
-        : rawRoute;
-      if (!localState.newProjStarterModeUserLocked) {
-        localState.newProjStarterMode = route.skeletonId === "blank" ? "blank" : "template";
-      }
-      localState.newProjEngineId = route.engineId;
-      localState.newProjSkeletonId = localState.newProjStarterMode === "blank" ? "blank" : route.skeletonId;
-      if (!localState.newProjNameEdited) {
-        dom.inpNewProjName.value = getDefaultNewProjectName(route.engineId, localState.newProjStarterMode, route.skeletonId);
-      }
-      renderNewProjectEngineCards();
-    });
     dom.inpNewProjName.addEventListener("input", () => {
       localState.newProjNameEdited = true;
     });
@@ -4669,8 +4431,6 @@ ${reason}`, 5400);
       btn.addEventListener("click", () => {
         const mode = btn.dataset.starterMode === "template" ? "template" : "blank";
         localState.newProjStarterMode = mode;
-        localState.newProjStarterModeUserLocked = true;
-        localState.newProjTemplatePicked = false;
         if (mode === "template") localState.newProjTemplateFilter = "all";
         if (!localState.newProjNameEdited) {
           dom.inpNewProjName.value = getDefaultNewProjectName(
@@ -4753,9 +4513,7 @@ ${reason}`, 5400);
     onHomeSurfaceChange: (surface: WorkbenchSurface) => homeRecents.onSurfaceChange(surface),
     invalidateHomeCover: (workspaceDir: string, projectId?: string) => homeRecents.invalidateProjectCover(workspaceDir, projectId),
     closeNewProjectModal,
-    handleNewProjectEnhance,
-    handleNewProjectEnhanceDelta,
-    handleNewProjectEnhanceUndo,
+    refreshNewProjectModalLocale,
     handleWelcomeOriginalEnhanceDelta: (requestId: string, delta: string, totalChars: number) =>
       welcomeOriginal.handleEnhanceDelta(requestId, delta, totalChars),
     getWelcomeOriginalState: () => welcomeOriginal.getState(),

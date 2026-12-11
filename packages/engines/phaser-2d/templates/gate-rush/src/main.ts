@@ -1,19 +1,25 @@
 import Phaser from "phaser";
 import { createVitalityBarController } from "@pressmake/game-sdk/ui-surface";
+import { getSkillChargeRatio, listOwnedUpgrades } from "@pressmake/engine-phaser-2d/campaign-kit";
 import assetsManifest from "./assets.manifest.json";
 import configFile from "./config.json";
 import { GateAudio } from "./game/audio.js";
+import { detectGameLocale, getGameCopy } from "./game/i18n.js";
 import { GateRushScene, type GateRushAssetUrls } from "./game/phaserScene.js";
 import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBridge.js";
 import {
+  CAMPAIGN_STAGES,
+  FIELD_UPGRADE_POOL,
   GateRushSim,
   PLAYER_CLAMP_X,
   WEAPON_TIER_NAMES,
+  WEAPON_TIER_NAMES_EN,
   type GateRushTuningValues,
   type SimEvent,
   type SimInput,
 } from "./game/sim.js";
 
+const STORAGE_UNLOCK_KEY = "pressmake:gatefront-legion:unlocked-stages";
 const initialValues = configFile.values as GateRushTuningValues;
 const params = new URLSearchParams(window.location.search);
 const rawSeed = params.get("seed");
@@ -22,8 +28,13 @@ const initialSeed = Number.isSafeInteger(parsedSeed) ? parsedSeed : 42;
 
 const requestedScene = params.get("scene");
 if (requestedScene !== null && requestedScene !== "gate-highway") {
-  throw new Error(`Unknown Gate Rush scene "${requestedScene}" (expected "gate-highway")`);
+  throw new Error(`Unknown Gatefront Legion scene "${requestedScene}" (expected "gate-highway")`);
 }
+
+const locale = detectGameLocale();
+const copy = getGameCopy(locale);
+document.documentElement.lang = locale;
+document.title = copy.docTitle;
 
 const findAssetUrl = (slotId: string): string | undefined => {
   const slot = assetsManifest.slots.find((s) => s.slotId === slotId);
@@ -39,13 +50,34 @@ const assetUrls: GateRushAssetUrls = {
 };
 
 const sim = new GateRushSim(initialValues, initialSeed);
+try {
+  const storedUnlocked = Number.parseInt(window.localStorage.getItem(STORAGE_UNLOCK_KEY) ?? "1", 10);
+  if (Number.isFinite(storedUnlocked) && storedUnlocked > 1) {
+    sim.setUnlockedStageCount(storedUnlocked);
+  }
+} catch {
+  // sandboxed iframe without localStorage
+}
+
 const audio = new GateAudio();
-const input: SimInput = { left: false, right: false, boost: false, dragTargetX: null };
+const input: SimInput = {
+  left: false,
+  right: false,
+  boost: false,
+  skill1: false,
+  skill2: false,
+  skill3: false,
+  dragTargetX: null,
+};
 
 const shellEl = document.getElementById("game-shell")!;
 const menuEl = document.getElementById("overlay-menu")!;
 const hudEl = document.getElementById("hud")!;
 const endEl = document.getElementById("overlay-end")!;
+const upgradeEl = document.getElementById("overlay-upgrade")!;
+const upgradeCardsEl = document.getElementById("upgrade-cards")!;
+const stageSelectorEl = document.getElementById("stage-selector")!;
+const skillDockEl = document.getElementById("skill-dock")!;
 const touchEl = document.getElementById("touch-controls")!;
 const scrimTopEl = document.getElementById("scrim-top")!;
 const scrimBottomEl = document.getElementById("scrim-bottom")!;
@@ -54,36 +86,94 @@ const gestureHintEl = document.getElementById("gesture-hint")!;
 const squadEl = document.getElementById("hud-squad")!;
 const scoreEl = document.getElementById("hud-score")!;
 const weaponEl = document.getElementById("hud-weapon")!;
+const upgradesStripEl = document.getElementById("hud-upgrades")!;
+const stageLabelEl = document.getElementById("hud-stage")!;
 const progressFillEl = document.getElementById("hud-progress-fill")!;
 const bossLabelEl = document.getElementById("hud-boss-label")!;
 const bossTrackEl = document.getElementById("hud-boss-track")!;
 const bossTrailEl = document.getElementById("hud-boss-trail")!;
 const bossFillEl = document.getElementById("hud-boss-fill")!;
-const boostBtnEl = document.getElementById("touch-boost")!;
-const boostRingEl = document.getElementById("hud-boost-ring") as unknown as SVGCircleElement;
 const muteBtnEl = document.getElementById("btn-hud-mute")!;
+const restartHudBtnEl = document.getElementById("btn-hud-restart")!;
 const toastEl = document.getElementById("hud-toast")!;
 const endEyebrowEl = document.getElementById("end-eyebrow")!;
 const endTitleEl = document.getElementById("end-title")!;
 const endStatScoreEl = document.getElementById("end-stat-score")!;
 const endStatSquadEl = document.getElementById("end-stat-squad")!;
 const endStatPeakEl = document.getElementById("end-stat-peak")!;
-const endStatWeaponEl = document.getElementById("end-stat-weapon")!;
+const endStatStageEl = document.getElementById("end-stat-stage")!;
 const endStatsEl = document.getElementById("end-stats")!;
+const retryStageBtnEl = document.getElementById("btn-retry-stage")!;
+const restartEndBtnEl = document.getElementById("btn-restart")!;
 
-const RING_CIRCUMFERENCE = 2 * Math.PI * 26;
-const BOSS_REVEAL_DIST = 960;
+const skillEls = {
+  volley: {
+    btn: document.getElementById("skill-volley")!,
+    ring: document.getElementById("ring-volley") as unknown as SVGCircleElement,
+    cd: document.getElementById("cd-volley")!,
+  },
+  orbital: {
+    btn: document.getElementById("skill-orbital")!,
+    ring: document.getElementById("ring-orbital") as unknown as SVGCircleElement,
+    cd: document.getElementById("cd-orbital")!,
+  },
+  aegis: {
+    btn: document.getElementById("skill-aegis")!,
+    ring: document.getElementById("ring-aegis") as unknown as SVGCircleElement,
+    cd: document.getElementById("cd-aegis")!,
+  },
+} as const;
 
-// Official 120ms-hold + 300ms-ease delayed damage trail controller for Obsidian Titan vitality bar
+const RING_CIRCUMFERENCE = 2 * Math.PI * 23;
+const BOSS_REVEAL_DIST = 980;
+
+// Apply initial localized static text
+document.getElementById("menu-eyebrow")!.textContent = copy.eyebrow;
+document.getElementById("menu-title")!.textContent = copy.gameTitle;
+document.getElementById("menu-lead")!.textContent = copy.gameLead;
+document.getElementById("btn-start")!.textContent = copy.deployCta;
+document.getElementById("upgrade-eyebrow")!.textContent = copy.upgradeEyebrow;
+document.getElementById("upgrade-title")!.textContent = copy.upgradeTitle;
+document.getElementById("upgrade-subtitle")!.textContent = copy.upgradeSubtitle;
+document.getElementById("end-lbl-score")!.textContent = copy.statScore;
+document.getElementById("end-lbl-squad")!.textContent = copy.statSquad;
+document.getElementById("end-lbl-peak")!.textContent = copy.statPeak;
+document.getElementById("end-lbl-stage")!.textContent = copy.statStage;
+retryStageBtnEl.textContent = copy.retryStageCta;
+restartEndBtnEl.textContent = copy.restartCampaignCta;
+muteBtnEl.title = copy.muteTitle;
+restartHudBtnEl.title = copy.restartTitle;
+skillEls.volley.btn.title = `${copy.skillVolley} [1]`;
+skillEls.volley.btn.setAttribute("aria-label", copy.skillVolley);
+skillEls.orbital.btn.title = `${copy.skillOrbital} [2]`;
+skillEls.orbital.btn.setAttribute("aria-label", copy.skillOrbital);
+skillEls.aegis.btn.title = `${copy.skillAegis} [3]`;
+skillEls.aegis.btn.setAttribute("aria-label", copy.skillAegis);
+
+// Official 120ms-hold + 300ms-ease delayed damage trail controller for Boss vitality bar
 let bossBarMaxHp = Math.max(1, initialValues.bossHp);
 let bossBarCtrl = createVitalityBarController({ maxHp: bossBarMaxHp, initialHp: bossBarMaxHp, holdMs: 120, easeMs: 300 });
 let lastHudRafMs = performance.now();
 
-// 2-second whisper first-action drag hint lifecycle
 let hintDismissed = false;
 let hintAutoTimer: number | undefined;
 let hintHideTimer: number | undefined;
 let cleanCoverActive = false;
+let lastRenderedUpgradeKey = "";
+let lastRenderedStageSelectorKey = "";
+let lastRenderedPerkKey = "";
+
+function persistUnlockedStages(): void {
+  try {
+    window.localStorage.setItem(STORAGE_UNLOCK_KEY, String(sim.state.campaign.unlockedStageCount));
+  } catch {
+    // ignore
+  }
+}
+
+function isTouchDeviceViewport(): boolean {
+  return window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
+}
 
 function armGestureHint(): void {
   hintDismissed = false;
@@ -92,7 +182,7 @@ function armGestureHint(): void {
   gestureHintEl.removeAttribute("data-fading");
   const label = gestureHintEl.querySelector<HTMLElement>(".gr-drag-text");
   if (label) {
-    label.textContent = isTouchDeviceViewport() ? "左右滑动带领军团" : "A D / 拖动带领军团 · Space 齐射";
+    label.textContent = isTouchDeviceViewport() ? copy.dragHintMobile : copy.dragHintDesktop;
   }
   gestureHintEl.hidden = cleanCoverActive || sim.state.phase !== "playing";
   hintAutoTimer = window.setTimeout(() => dismissGestureHint(), 2100);
@@ -129,7 +219,7 @@ function showToast(msg: string): void {
   toastEl.textContent = msg;
   toastEl.hidden = false;
   if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 1350);
+  toastTimer = window.setTimeout(() => { toastEl.hidden = true; }, 1450);
 }
 
 function syncMuteButton(): void {
@@ -141,8 +231,132 @@ function syncMuteButton(): void {
   muteBtnEl.setAttribute("aria-pressed", muted ? "true" : "false");
 }
 
-function isTouchDeviceViewport(): boolean {
-  return window.innerWidth <= 768 || navigator.maxTouchPoints > 0;
+function upgradeSvgPath(iconKey: string): string {
+  switch (iconKey) {
+    case "pierce":
+      return '<path d="M5 19 19 5M12 5h7v7" />';
+    case "arc":
+      return '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />';
+    case "cryo":
+      return '<path d="M12 2v20M4.93 6.93l14.14 10.14M19.07 6.93 4.93 17.07" />';
+    case "drone":
+      return '<polygon points="12 3 21 12 12 21 3 12 12 3" /><circle cx="12" cy="12" r="2.2" />';
+    case "cluster":
+      return '<path d="M12 19V5M6 15l6-10 6 10" />';
+    default:
+      return '<circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" />';
+  }
+}
+
+function renderStageSelector(): void {
+  const key = `${sim.state.campaign.currentStageIndex}:${sim.state.campaign.unlockedStageCount}:${locale}`;
+  if (key === lastRenderedStageSelectorKey) return;
+  lastRenderedStageSelectorKey = key;
+  stageSelectorEl.replaceChildren();
+
+  for (const stage of CAMPAIGN_STAGES) {
+    const unlocked = stage.index < sim.state.campaign.unlockedStageCount;
+    const selected = stage.index === sim.state.campaign.currentStageIndex;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "gr-stage-pill";
+    btn.dataset.stage = String(stage.index);
+    btn.dataset.selected = selected ? "true" : "false";
+    btn.dataset.locked = unlocked ? "false" : "true";
+    btn.disabled = !unlocked;
+
+    const num = document.createElement("span");
+    num.className = "gr-stage-num";
+    num.textContent = unlocked ? `0${stage.index + 1}` : `🔒 0${stage.index + 1}`;
+    const name = document.createElement("span");
+    name.className = "gr-stage-name";
+    name.textContent = locale === "en-US" ? stage.name : stage.nameZh;
+
+    btn.append(num, name);
+    btn.addEventListener("click", (e) => {
+      (e.currentTarget as HTMLElement | null)?.blur();
+      if (!unlocked) {
+        showToast(copy.stageLockedToast);
+        return;
+      }
+      if (sim.selectStage(stage.index)) {
+        phaserScene.resetPresentation();
+        resetBossVitalityBar();
+        syncUI(0);
+      }
+    });
+    stageSelectorEl.appendChild(btn);
+  }
+}
+
+function renderUpgradeCards(): void {
+  const offered = sim.getOfferedUpgrades();
+  const isTouch = isTouchDeviceViewport();
+  const key = `${sim.state.phase}:${isTouch}:${offered.map((u) => `${u.id}:${sim.getUpgradeStacks(u.id)}`).join(",")}`;
+  if (key === lastRenderedUpgradeKey) return;
+  lastRenderedUpgradeKey = key;
+  upgradeCardsEl.replaceChildren();
+  if (sim.state.phase !== "upgrade") return;
+
+  offered.forEach((spec, idx) => {
+    const currentStack = sim.getUpgradeStacks(spec.id);
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "gr-upgrade-card";
+    card.dataset.upgradeId = spec.id;
+    card.dataset.hotkey = String(idx + 1);
+    const badgeHtml = currentStack > 0
+      ? `<span class="gr-upgrade-key">${copy.stackLabel(currentStack)} → ${copy.stackLabel(currentStack + 1)}</span>`
+      : isTouch
+        ? ""
+        : `<span class="gr-upgrade-key gr-upgrade-key-hotkey">[${idx + 1}]</span>`;
+    card.innerHTML = `
+      <div class="gr-upgrade-card-top">
+        <span class="gr-upgrade-icon" style="color:${spec.accentColor}">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${upgradeSvgPath(spec.iconKey)}</svg>
+        </span>
+        ${badgeHtml}
+      </div>
+      <div class="gr-upgrade-name">${locale === "en-US" ? spec.name : spec.nameZh}</div>
+      <div class="gr-upgrade-desc">${locale === "en-US" ? spec.description : spec.descriptionZh}</div>
+    `;
+    card.addEventListener("click", () => {
+      pickFieldUpgrade(spec.id);
+    });
+    upgradeCardsEl.appendChild(card);
+  });
+}
+
+function renderOwnedPerksStrip(): void {
+  const owned = listOwnedUpgrades(sim.state.upgrades, FIELD_UPGRADE_POOL);
+  const key = owned.map((entry) => `${entry.spec.id}:${entry.stacks}`).join(",");
+  if (key === lastRenderedPerkKey) return;
+  lastRenderedPerkKey = key;
+  upgradesStripEl.replaceChildren();
+  for (const { spec, stacks } of owned) {
+    const chip = document.createElement("span");
+    chip.className = "gr-perk-chip";
+    chip.title = locale === "en-US" ? spec.name : spec.nameZh;
+    const dot = document.createElement("span");
+    dot.className = "gr-perk-dot";
+    dot.style.background = spec.accentColor;
+    const txt = document.createElement("span");
+    const shortName = locale === "en-US" ? spec.name.slice(0, 3).toUpperCase() : spec.nameZh.slice(0, 2);
+    txt.textContent = stacks > 1 ? `${shortName}×${stacks}` : shortName;
+    chip.append(dot, txt);
+    upgradesStripEl.appendChild(chip);
+  }
+}
+
+function pickFieldUpgrade(upgradeId: string): void {
+  void audio.unlock();
+  const evs = sim.selectUpgrade(upgradeId);
+  if (evs.length > 0) {
+    resetBossVitalityBar();
+    phaserScene.resetPresentation();
+    phaserScene.handleJuiceEvents(evs);
+    handleEvents(evs);
+  }
 }
 
 function syncUI(dtMs = 16): void {
@@ -154,23 +368,44 @@ function syncUI(dtMs = 16): void {
   hudEl.hidden = !showHud;
   scrimTopEl.hidden = !showHud;
   scrimBottomEl.hidden = !showHud;
+  upgradeEl.hidden = cleanCoverActive || s.phase !== "upgrade";
   endEl.hidden = cleanCoverActive || (s.phase !== "cleared" && s.phase !== "failed");
+  skillDockEl.hidden = cleanCoverActive || !playing;
   touchEl.hidden = cleanCoverActive || !(playing && isTouchDeviceViewport());
   if (!playing || cleanCoverActive) {
     gestureHintEl.hidden = true;
   }
 
-  // Frameless left metrics (pure tabular numerals, zero capsule boxes!)
+  const controlsHint = document.getElementById("controls-hint");
+  if (controlsHint) {
+    controlsHint.textContent = isTouchDeviceViewport() ? copy.controlsHintMobile : copy.controlsHintDesktop;
+  }
+  const upgradeSubEl = document.getElementById("upgrade-subtitle");
+  if (upgradeSubEl) {
+    upgradeSubEl.textContent = isTouchDeviceViewport() ? copy.upgradeSubtitleMobile : copy.upgradeSubtitle;
+  }
+
+  renderStageSelector();
+  renderUpgradeCards();
+  renderOwnedPerksStrip();
+
+  // Frameless left metrics
   squadEl.textContent = String(s.squad);
   scoreEl.textContent = `${s.score.toLocaleString("en-US")} PTS`;
-  weaponEl.textContent = `LV.${s.weaponTier + 1}`;
-  weaponEl.hidden = s.weaponTier <= 0;
+  const weaponNames = locale === "en-US" ? WEAPON_TIER_NAMES_EN : WEAPON_TIER_NAMES;
+  weaponEl.textContent = `T${s.weaponTier + 1} · ${weaponNames[s.weaponTier] ?? weaponNames[0]}`;
 
-  // Stage hairline progress
+  // Stage banner & hairline progress
+  const stageDef = sim.getCurrentStageDef();
+  stageLabelEl.textContent = copy.stageBanner(
+    stageDef.index + 1,
+    CAMPAIGN_STAGES.length,
+    locale === "en-US" ? stageDef.name : stageDef.nameZh,
+  );
   const pct = Math.min(100, Math.max(0, (s.player.y / s.finishY) * 100));
   progressFillEl.style.width = `${pct.toFixed(1)}%`;
 
-  // Minimal Obsidian Titan 5px vitality track with 120ms delayed white damage trail
+  // Boss 5px vitality bar with 120ms delayed white trail
   const boss = s.barricades.find((b) => b.isBoss);
   const bossInSight = Boolean(
     boss &&
@@ -194,55 +429,83 @@ function syncUI(dtMs = 16): void {
   bossLabelEl.hidden = !bossInSight;
   bossTrackEl.hidden = !bossInSight;
   if (bossInSight && boss) {
-    bossLabelEl.textContent = boss.enraged ? "OBSIDIAN TITAN · ENRAGED" : "OBSIDIAN TITAN";
-    bossTrackEl.setAttribute("data-enraged", boss.enraged ? "true" : "false");
+    const bossTitle = locale === "en-US" ? stageDef.bossName.toUpperCase() : stageDef.bossNameZh;
+    const statusTag = boss.vulnerableTicksLeft > 0
+      ? ` · ${copy.bossVulnerable}`
+      : boss.enraged || boss.bossPhase >= 3
+        ? ` · ${copy.bossEnraged}`
+        : boss.bossMaxPhases > 1
+          ? ` · ${copy.bossPhase(boss.bossPhase, boss.bossMaxPhases)}`
+          : "";
+    bossLabelEl.textContent = `${bossTitle}${statusTag}`;
+    bossTrackEl.setAttribute("data-enraged", boss.enraged || boss.bossPhase >= 3 ? "true" : "false");
+    bossTrackEl.setAttribute("data-vulnerable", boss.vulnerableTicksLeft > 0 ? "true" : "false");
     bossFillEl.style.width = `${(barSnap.currentRatio * 100).toFixed(2)}%`;
     bossTrailEl.style.width = `${(barSnap.trailRatio * 100).toFixed(2)}%`;
   }
 
-  // Contextual sculpted brass-amber Overdrive orb state + circular charge ring
-  const boostReady = s.boostCharge >= 0.45 && s.boostTicksLeft === 0;
-  boostBtnEl.setAttribute("data-ready", boostReady ? "true" : "false");
-  const chargeClamped = Math.max(0, Math.min(1, s.boostCharge));
-  boostRingEl.style.strokeDashoffset = (RING_CIRCUMFERENCE * (1 - chargeClamped)).toFixed(2);
+  // 3-Slot Tactical Skill Orbs cooldown ring & ready/active styling
+  for (const id of ["volley", "orbital", "aegis"] as const) {
+    const slot = s.skills.find((sl) => sl.id === id);
+    const ui = skillEls[id];
+    if (!slot) continue;
+    const active = slot.activeTicksLeft > 0;
+    const ready = slot.cooldownRemaining <= 0 && !active;
+    const ratio = getSkillChargeRatio(slot);
+    ui.btn.setAttribute("data-ready", ready ? "true" : "false");
+    ui.btn.setAttribute("data-active", active ? "true" : "false");
+    ui.ring.style.strokeDashoffset = (RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2);
+    if (!ready && !active) {
+      ui.cd.hidden = false;
+      ui.cd.textContent = String(Math.max(1, Math.ceil(slot.cooldownRemaining / 60)));
+    } else {
+      ui.cd.hidden = true;
+    }
+  }
 
   if (s.phase === "cleared") {
-    const tierName = WEAPON_TIER_NAMES[s.weaponTier] ?? "超载激光";
-    endEyebrowEl.textContent = "TITAN FORTRESS BREACHED";
-    endTitleEl.textContent = "击破黑曜巨神！";
+    const tierName = weaponNames[s.weaponTier] ?? weaponNames[weaponNames.length - 1]!;
+    endEyebrowEl.textContent = copy.victoryEyebrow;
+    endTitleEl.textContent = copy.victoryTitle;
     endStatScoreEl.textContent = s.score.toLocaleString("en-US");
-    endStatSquadEl.textContent = `${s.squad} 人`;
-    endStatPeakEl.textContent = `${s.maxSquadSeen} 人`;
-    endStatWeaponEl.textContent = `LV.${s.weaponTier + 1}`;
-    endStatsEl.textContent = `武器 ${tierName} · 爆破 ${s.barrelsDestroyed} 个炸药桶 · 充能算术门 ${s.gatesCharged} 次`;
+    endStatSquadEl.textContent = copy.unitTroopers(s.squad);
+    endStatPeakEl.textContent = copy.unitTroopers(s.maxSquadSeen);
+    endStatStageEl.textContent = `${CAMPAIGN_STAGES.length}/${CAMPAIGN_STAGES.length}`;
+    endStatsEl.textContent = copy.victorySummary(tierName, s.barrelsDestroyed, s.gatesCharged, s.skillsUsed);
+    retryStageBtnEl.hidden = true;
+    restartEndBtnEl.className = "btn-primary";
   } else if (s.phase === "failed") {
-    endEyebrowEl.textContent = "SQUAD ELIMINATED";
-    endTitleEl.textContent = "军团全员阵亡";
+    endEyebrowEl.textContent = copy.defeatEyebrow;
+    endTitleEl.textContent = copy.defeatTitle;
     endStatScoreEl.textContent = s.score.toLocaleString("en-US");
-    endStatSquadEl.textContent = "0 人";
-    endStatPeakEl.textContent = `${s.maxSquadSeen} 人`;
-    endStatWeaponEl.textContent = `LV.${s.weaponTier + 1}`;
-    endStatsEl.textContent = "射击红色减员门可将其反转充能为蓝绿增益门，抢占 ×2 与补给箱再来！";
+    endStatSquadEl.textContent = copy.unitTroopers(0);
+    endStatPeakEl.textContent = copy.unitTroopers(s.maxSquadSeen);
+    endStatStageEl.textContent = `${stageDef.index + 1}/${CAMPAIGN_STAGES.length}`;
+    endStatsEl.textContent = copy.defeatSummary;
+    retryStageBtnEl.hidden = false;
+    restartEndBtnEl.className = "btn-secondary";
   }
 }
 
 function handleEvents(events: SimEvent[]): void {
   for (const ev of events) {
     audio.playEvent(ev);
+    if (ev.detail === "stage_clear" || ev.event === "run_clear") {
+      persistUnlockedStages();
+    }
     if (ev.event === "game_start" || ev.event === "game_restart") {
       resetBossVitalityBar();
       if (sim.state.phase === "playing") armGestureHint();
     } else if (ev.message) {
-      showToast(ev.message);
+      const msg = copy.eventToast(ev.detail, ev.event, ev.message);
+      if (msg) showToast(msg);
     }
   }
   syncUI(0);
 }
 
-const phaserScene = new GateRushScene(sim, () => input, handleEvents, assetUrls);
+const phaserScene = new GateRushScene(sim, () => input, handleEvents, assetUrls, locale);
 
-// An embedded game can boot before its frame is laid out. Phaser allocates
-// both full- and half-size WebGL render targets during boot and resize.
 const minRenderSize = 2;
 const game = new Phaser.Game({
   type: Phaser.AUTO,
@@ -282,8 +545,19 @@ const doRestart = () => {
   phaserScene.handleJuiceEvents(evs);
   handleEvents(evs);
 };
-document.getElementById("btn-restart")!.addEventListener("click", doRestart);
-document.getElementById("btn-hud-restart")!.addEventListener("click", doRestart);
+
+const doRetryStage = () => {
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  void audio.unlock();
+  clearInputs();
+  const evs = sim.retryStage();
+  phaserScene.handleJuiceEvents(evs);
+  handleEvents(evs);
+};
+
+restartEndBtnEl.addEventListener("click", doRestart);
+restartHudBtnEl.addEventListener("click", doRestart);
+retryStageBtnEl.addEventListener("click", doRetryStage);
 muteBtnEl.addEventListener("click", (e) => {
   (e.currentTarget as HTMLElement | null)?.blur();
   void audio.unlock();
@@ -312,6 +586,9 @@ function clearInputs(): void {
   input.left = false;
   input.right = false;
   input.boost = false;
+  input.skill1 = false;
+  input.skill2 = false;
+  input.skill3 = false;
   clearDrag();
 }
 
@@ -340,8 +617,6 @@ phaserRoot.addEventListener("pointerdown", (e) => {
   input.dragTargetX = dragAnchorPlayerX;
 });
 
-// Invisible right-side one-thumb gesture zone:
-// Dragging seamlessly steers 1:1 relative; stationary hold steers right & stops with zero drift on release.
 const startSteerZone = (clientX: number, pointerId: number | null) => {
   if (sim.state.phase !== "playing") return;
   void audio.unlock();
@@ -400,8 +675,23 @@ function finishDrag(e: PointerEvent): void {
 window.addEventListener("pointerup", finishDrag);
 window.addEventListener("pointercancel", finishDrag);
 
+function triggerSkillImmediate(skillId: "volley" | "orbital" | "aegis"): void {
+  void audio.unlock();
+  const evs = sim.activateSkill(skillId);
+  if (evs.length > 0) {
+    phaserScene.handleJuiceEvents(evs);
+    handleEvents(evs);
+  }
+}
+
 window.addEventListener("keydown", (e) => {
   void audio.unlock();
+  if (sim.state.phase === "upgrade") {
+    const offered = sim.getOfferedUpgrades();
+    if (e.code === "Digit1" && offered[0]) { e.preventDefault(); pickFieldUpgrade(offered[0].id); return; }
+    if (e.code === "Digit2" && offered[1]) { e.preventDefault(); pickFieldUpgrade(offered[1].id); return; }
+    if (e.code === "Digit3" && offered[2]) { e.preventDefault(); pickFieldUpgrade(offered[2].id); return; }
+  }
   if (e.code === "ArrowLeft" || e.code === "KeyA") {
     e.preventDefault();
     input.left = true;
@@ -412,14 +702,27 @@ window.addEventListener("keydown", (e) => {
     input.right = true;
     dismissGestureHint();
   }
-  if (e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") {
+  if (e.code === "Digit1" || e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") {
     e.preventDefault();
-    input.boost = true;
-    if (sim.state.phase === "menu") {
+    if (sim.state.phase === "menu" && e.code === "Space") {
       const evs = sim.start();
       phaserScene.handleJuiceEvents(evs);
       handleEvents(evs);
+    } else if (sim.state.phase === "playing") {
+      input.boost = true;
+      input.skill1 = true;
+      triggerSkillImmediate("volley");
     }
+  }
+  if (e.code === "Digit2" && sim.state.phase === "playing") {
+    e.preventDefault();
+    input.skill2 = true;
+    triggerSkillImmediate("orbital");
+  }
+  if (e.code === "Digit3" && sim.state.phase === "playing") {
+    e.preventDefault();
+    input.skill3 = true;
+    triggerSkillImmediate("aegis");
   }
   if (e.code === "KeyR" && sim.state.phase !== "menu") doRestart();
   if (e.code === "KeyM") {
@@ -430,28 +733,26 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("keyup", (e) => {
   if (e.code === "ArrowLeft" || e.code === "KeyA") input.left = false;
   if (e.code === "ArrowRight" || e.code === "KeyD") input.right = false;
-  if (e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") input.boost = false;
+  if (e.code === "Digit1" || e.code === "Space" || e.code === "ShiftLeft" || e.code === "ShiftRight") {
+    input.boost = false;
+    input.skill1 = false;
+  }
+  if (e.code === "Digit2") input.skill2 = false;
+  if (e.code === "Digit3") input.skill3 = false;
 });
 
-function bindBoostOrb(): void {
-  const on = (e: Event) => {
+function bindSkillOrb(el: HTMLElement, skillId: "volley" | "orbital" | "aegis"): void {
+  const trigger = (e: Event) => {
     if (e.cancelable) e.preventDefault();
-    void audio.unlock();
-    input.boost = true;
+    (e.currentTarget as HTMLElement | null)?.blur();
+    triggerSkillImmediate(skillId);
   };
-  const off = (e: Event) => {
-    if (e.cancelable) e.preventDefault();
-    input.boost = false;
-  };
-  boostBtnEl.addEventListener("pointerdown", on);
-  boostBtnEl.addEventListener("pointerup", off);
-  boostBtnEl.addEventListener("pointercancel", off);
-  boostBtnEl.addEventListener("pointerleave", off);
-  boostBtnEl.addEventListener("touchstart", on, { passive: false });
-  boostBtnEl.addEventListener("touchend", off, { passive: false });
-  boostBtnEl.addEventListener("touchcancel", off, { passive: false });
+  el.addEventListener("pointerdown", trigger);
+  el.addEventListener("touchstart", trigger, { passive: false });
 }
-bindBoostOrb();
+bindSkillOrb(skillEls.volley.btn, "volley");
+bindSkillOrb(skillEls.orbital.btn, "orbital");
+bindSkillOrb(skillEls.aegis.btn, "aegis");
 
 window.addEventListener("pressmake:capture-clean-cover", (ev: Event) => {
   const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
@@ -492,6 +793,9 @@ declare global {
       reset(seed?: number): void;
       step(ticks: number, simInput?: Partial<SimInput>): void;
       applyConfigPatch(patch: Partial<GateRushTuningValues>): void;
+      activateSkill?(skillId: "volley" | "orbital" | "aegis"): void;
+      selectUpgrade?(upgradeId: string): void;
+      selectStage?(stageIndex: number): boolean;
     };
   }
 }
@@ -503,6 +807,7 @@ window.__PRESSMAKE__ = {
   },
   getSnapshot() {
     const s = sim.state;
+    const boss = s.barricades.find((b) => b.isBoss);
     return {
       schemaVersion: 1,
       phase: s.phase,
@@ -517,11 +822,17 @@ window.__PRESSMAKE__ = {
         maxHull: s.maxSquadSeen,
         playerX: Math.round(s.player.x * 10) / 10,
         playerY: Math.round(s.player.y * 10) / 10,
-        upgradeCount: s.weaponTier,
+        upgradeCount: Object.values(s.upgrades.owned).reduce((a, b) => a + b, 0) + s.weaponTier,
         weaponTier: s.weaponTier,
+        stageIndex: s.campaign.currentStageIndex,
+        unlockedStages: s.campaign.unlockedStageCount,
         barrelsDestroyed: s.barrelsDestroyed,
         gatesCharged: s.gatesCharged,
+        skillsUsed: s.skillsUsed,
         boostCharge: Math.round(s.boostCharge * 100) / 100,
+        bossHp: boss ? boss.hp : 0,
+        bossPhase: boss ? boss.bossPhase : 0,
+        activeBeams: s.bossBeams.length,
         heroTextureLoaded: phaserScene.isHeroTextureLoaded(),
         rendererType: game.renderer?.type === Phaser.WEBGL ? "webgl" : "canvas",
       },
@@ -558,6 +869,9 @@ window.__PRESSMAKE__ = {
       left: simInput?.left ?? input.left,
       right: simInput?.right ?? input.right,
       boost: simInput?.boost ?? input.boost,
+      skill1: simInput?.skill1 ?? input.skill1,
+      skill2: simInput?.skill2 ?? input.skill2,
+      skill3: simInput?.skill3 ?? input.skill3,
       dragTargetX: simInput?.dragTargetX ?? input.dragTargetX,
     };
     const count = Math.max(0, Math.min(600, Math.floor(ticks)));
@@ -573,6 +887,21 @@ window.__PRESSMAKE__ = {
   },
   applyConfigPatch(patch: Partial<GateRushTuningValues>) {
     sim.applyTuningPatch(patch);
+  },
+  activateSkill(skillId: "volley" | "orbital" | "aegis") {
+    triggerSkillImmediate(skillId);
+  },
+  selectUpgrade(upgradeId: string) {
+    pickFieldUpgrade(upgradeId);
+  },
+  selectStage(stageIndex: number) {
+    const ok = sim.selectStage(stageIndex);
+    if (ok) {
+      phaserScene.resetPresentation();
+      resetBossVitalityBar();
+      syncUI(0);
+    }
+    return ok;
   },
 };
 

@@ -43,7 +43,6 @@ export interface SharedComposerNodes {
   readonly inpComposerFile: HTMLInputElement;
   readonly btnComposerAttach: HTMLButtonElement;
   readonly btnComposerAi: HTMLButtonElement;
-  readonly composerFastBriefBar: HTMLElement;
   readonly modelSwitcherPopover: HTMLElement;
   readonly btnRailAiSettings: HTMLButtonElement;
 }
@@ -71,7 +70,6 @@ export function createHomeSharedToolsController(
     hooks.closePopoversBeforeMove();
     blurIfInside(nodes.btnComposerAi);
     blurIfInside(nodes.btnComposerAttach);
-    blurIfInside(nodes.composerFastBriefBar);
     blurIfInside(nodes.modelSwitcherPopover);
 
     if (surface === "home") {
@@ -79,7 +77,6 @@ export function createHomeSharedToolsController(
       appendIfNotChild(nodes.homeComposerToolsSlot, nodes.inpComposerFile);
       appendIfNotChild(nodes.homeComposerToolsSlot, nodes.btnComposerAttach);
       appendIfNotChild(nodes.homeComposerToolsSlot, nodes.btnComposerAi);
-      appendIfNotChild(nodes.homeComposerToolsSlot, nodes.composerFastBriefBar);
       appendIfNotChild(nodes.welcomeHeroForm, nodes.modelSwitcherPopover);
       appendIfNotChild(nodes.tbSettingsSlot, nodes.btnRailAiSettings);
       nodes.btnComposerAi.setAttribute("aria-controls", "model-switcher-popover");
@@ -96,7 +93,6 @@ export function createHomeSharedToolsController(
     appendIfNotChild(nodes.wsComposerToolsSlot, nodes.inpComposerFile);
     appendIfNotChild(nodes.wsComposerToolsSlot, nodes.btnComposerAttach);
     appendIfNotChild(nodes.wsComposerToolsSlot, nodes.btnComposerAi);
-    appendIfNotChild(nodes.wsComposerToolsSlot, nodes.composerFastBriefBar);
     appendIfNotChild(nodes.composerWrap, nodes.modelSwitcherPopover);
     appendIfNotChild(nodes.stageMoreSettingsSlot, nodes.btnRailAiSettings);
     nodes.btnComposerAi.setAttribute("aria-controls", "model-switcher-popover");

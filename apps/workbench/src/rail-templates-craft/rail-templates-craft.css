@@ -1083,14 +1083,6 @@
   gap: 11px;
 }
 
-#new-project-modal .modal-card-new-proj[data-modal-starter-mode="template"] .new-proj-prompt-textarea {
-  height: 38px;
-  min-height: 38px;
-  max-height: 84px;
-  padding-top: 8px;
-  padding-bottom: 8px;
-}
-
 /* Clean macOS Segmented Starter Switch */
 #new-project-modal .starter-mode-seg {
   border: 0;

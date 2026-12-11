@@ -57,14 +57,38 @@ describe("Workbench i18n (zh-CN default / en-US)", () => {
     i18n.setLocale("en-US");
     expect(storage.getItem(I18N_STORAGE_KEY)).toBe("en-US");
     expect(i18n.t("stage.tabGame")).toBe("Play");
-    expect(i18n.t("artRecipe.pillTriggerAuto")).toBe("Style: Auto");
-    expect(i18n.t("artRecipe.pillTriggerSelected", { name: i18n.t("artRecipe.family.sunlit-craft-ceramic.name") })).toBe(
-      "Style: Warm Clay",
-    );
+    expect(i18n.t("artRecipe.switcherTitle")).toBe("Style");
+    expect(i18n.t("artRecipe.family.sunlit-craft-ceramic.name")).toBe("Warm Clay");
+    expect(i18n.t("artRecipe.family.sunlit-craft-ceramic.desc")).toBe("Sunlit matte craft");
+    expect(i18n.t("artRecipe.family.kinetic-arcade-coastal.desc")).toBe("Crisp vibrant cel");
+    expect(i18n.t("artRecipe.family.tactile-clockwork-diorama.desc")).toBe("Brass toy diorama");
+    expect(i18n.t("artRecipe.family.atmospheric-twilight-noir.desc")).toBe("Moody neon dusk");
     expect(i18n.t("artRecipe.switcherOriginal")).toBe("Original");
+    expect(i18n.t("newProj.subtitle")).toBe("Start with a blank canvas or remix a playable template in the studio");
+    expect(i18n.t("newProj.modeBlank")).toBe("Blank Project");
+    expect(i18n.t("newProj.modeTemplate")).toBe("From Template");
+    expect(i18n.t("newProj.footBlankReady")).toBe("Create and iterate via chat once inside the studio.");
+    expect(i18n.t("newProj.engineDescPhaser2d")).toBe(
+      "Clean 2D blank canvas for crisp platformers, arcade, and pixel games",
+    );
+    expect(i18n.t("newProj.engineDescThree3d")).toBe(
+      "Clean 3D spatial scene ready out of the box for racing, action, and worlds",
+    );
+    expect(i18n.t("newProj.engineDescThree3d")).not.toContain("@pressmake/three-runtime");
 
     const reloaded = createWorkbenchI18n({ storage });
     expect(reloaded.getLocale()).toBe("en-US");
+  });
+
+  it("provides plain-language zh-CN copy for the simplified New Project Modal without internal package names", () => {
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    expect(i18n.t("newProj.subtitle")).toBe("创建空白画布，或选一套可玩模板直接进入工作台");
+    expect(i18n.t("newProj.modeBlank")).toBe("空白项目");
+    expect(i18n.t("newProj.modeTemplate")).toBe("从模板改编");
+    expect(i18n.t("newProj.footBlankReady")).toBe("进入工作台后即可用对话继续创作。");
+    expect(i18n.t("newProj.engineDescPhaser2d")).toBe("纯净 2D 空白画布，轻快流畅，适合横竖屏与像素游戏");
+    expect(i18n.t("newProj.engineDescThree3d")).toBe("纯净 3D 立体场景，开箱即用，适合赛车、探索与动作游戏");
+    expect(i18n.t("newProj.engineDescThree3d")).not.toContain("@pressmake/three-runtime");
   });
 
   it("matches every protected zh-CN E2E string from wave2-4-contracts.md character-for-character", () => {

@@ -24,6 +24,10 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
   for (const cover of [
+    "art-style-sunlit-craft-ceramic.webp",
+    "art-style-kinetic-arcade-coastal.webp",
+    "art-style-tactile-clockwork-diorama.webp",
+    "art-style-atmospheric-twilight-noir.webp",
     "tpl-alpine-drift.webp",
     "tpl-harbor-post-pilot.webp",
     "tpl-forward-plus-3d.webp",
@@ -101,6 +105,10 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await rm(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-harbor-post-pilot\.webp/);
   await writeFile(path.join(outDir, "media", "tpl-harbor-post-pilot.webp"), harborCoverBuf);
+  const artThumbBuf = await readFile(path.join(outDir, "media", "art-style-sunlit-craft-ceramic.webp"));
+  await rm(path.join(outDir, "media", "art-style-sunlit-craft-ceramic.webp"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/art-style-sunlit-craft-ceramic\.webp/);
+  await writeFile(path.join(outDir, "media", "art-style-sunlit-craft-ceramic.webp"), artThumbBuf);
   const homeLobbyCss = await readFile(path.join(outDir, "styles", "home-lobby.css"));
   await rm(path.join(outDir, "styles", "home-lobby.css"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/home-lobby\.css/);

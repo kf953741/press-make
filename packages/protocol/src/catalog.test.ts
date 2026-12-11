@@ -48,6 +48,11 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
     expect(ad.engineId).toBe("phaser-2d");
     expect(ad.skeletonId).toBe("gate-rush");
 
+    const legion = findStudioTemplate("gate-rush");
+    expect(legion).toMatchObject({ name: "Gatefront Legion", nameZh: "星门战团" });
+    expect(routePromptToArchetype("做一个星门战团 3 关战役").skeletonId).toBe("gate-rush");
+    expect(routePromptToArchetype("Build a Gatefront Legion skybridge campaign").skeletonId).toBe("gate-rush");
+
     const platformer = routePromptToArchetype("做一个赛博雨夜像素横版跳跃跑酷");
     expect(platformer.skeletonId).toBe("pixel-dash");
 

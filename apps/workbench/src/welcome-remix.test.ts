@@ -274,7 +274,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
       "3D · Kart Drift Racing",
       "3D · Alpine Ski Action",
       "2D · Side-Scrolling Platformer",
-      "2D · 9:16 Vertical Runner",
+      "2D · 9:16 Legion Campaign",
     ]);
 
     const zhContainer = new FakeNode("div");
@@ -292,7 +292,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
       "3D · 卡丁车漂移竞速",
       "3D · 雪山滑雪动作",
       "2D · 横版跳跃",
-      "2D · 9:16 竖屏试玩",
+      "2D · 9:16 战团战役",
     ]);
   });
 });

@@ -933,10 +933,16 @@ export class Three3DEngineAdapter implements EngineAdapter {
         ? { gameplayMode: "generic-interactive" as const }
         : {}),
       ...(project.skeletonId === "toy-warehouse-night-race" ? { experienceProbe: {
-        action: "踩油门从发车格出发",
-        expected: "玩家的卡丁车离开发车格，比赛开始计时",
-        desktop: [{ type: "key" as const, code: "ArrowUp", holdMs: 850 }],
-        mobile: [{ type: "multiTap" as const, points: [{ target: "move-forward" }], holdMs: 850 }],
+        action: "3-2-1-GO 发车后踩油门冲出起跑格",
+        expected: "发车绿灯亮起后玩家卡丁车离开发车格，3 圈比赛开始计时",
+        desktop: [
+          { type: "wait" as const, until: { condition: { metric: "countdownDone", operator: "eq" as const, value: true }, timeoutMs: 3600 } },
+          { type: "key" as const, code: "ArrowUp", holdMs: 850 },
+        ],
+        mobile: [
+          { type: "wait" as const, until: { condition: { metric: "countdownDone", operator: "eq" as const, value: true }, timeoutMs: 3600 } },
+          { type: "multiTap" as const, points: [{ target: "move-forward" }], holdMs: 850 },
+        ],
         metric: { name: "raceStarted", equals: true },
         settleMs: 100,
       } } : {}),
