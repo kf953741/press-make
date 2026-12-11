@@ -705,3 +705,263 @@ it("auto-infers assetUsage='source' when writing 3D models under art-source/ wit
     await rm(root, { recursive: true, force: true });
   }
 });
+
+function makeMp3Fixture(payloadBytes = 4170): Buffer {
+  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
+  const frameHeader = Buffer.from([0xff, 0xfb, 0x90, 0x00]);
+  const frameBytes = 417;
+  const bytes = Buffer.alloc(id3.length + Math.max(1, Math.round(payloadBytes / frameBytes)) * frameBytes);
+  bytes.set(id3);
+  for (let offset = id3.length; offset < bytes.length; offset += frameBytes) bytes.set(frameHeader, offset);
+  return bytes;
+}
+
+it("aligns ready notice outputPath to mediaType and auto-normalizes mismatched resume_media audio extensions safely", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-audio-ext-align-"));
+  try {
+    const mp3Bytes = makeMp3Fixture();
+    const ops = createRestrictedWorkspaceOps(root);
+    const notices = [
+      {
+        jobId: "job-sfx-mp3",
+        projectId: "proj-align",
+        kind: "sfx" as const,
+        operationId: "op-sfx-mp3",
+        outputPath: "assets/audio/boost.wav",
+        mediaType: "audio/mpeg",
+        outcome: "completed" as const,
+        provider: "elevenlabs",
+        model: "sound_generation",
+        settledAt: new Date().toISOString(),
+        version: 1,
+      },
+      {
+        jobId: "job-img-webp",
+        projectId: "proj-align",
+        kind: "image" as const,
+        operationId: "op-img-webp",
+        outputPath: "assets/ui/icon.png",
+        mediaType: "image/webp",
+        outcome: "completed" as const,
+        provider: "gemini",
+        model: "imagen",
+        settledAt: new Date().toISOString(),
+        version: 2,
+      },
+    ];
+    const resumeMediaOperation = vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(
+      async (_kind, operationId) => ({
+        kind: "sfx",
+        operationId,
+        result: {
+          outcome: "completed",
+          provider: "elevenlabs",
+          model: "sound_generation",
+          bytesBase64: mp3Bytes.toString("base64"),
+          mediaType: "audio/mpeg",
+          sampleRate: 44100,
+          durationSec: 1.2,
+          costUsd: 0.01,
+        },
+      }),
+    );
+    const ctx = {
+      workspaceDir: root,
+      ops,
+      mode: "execute" as const,
+      toolSurface: "unified" as const,
+      callbacks: {
+        drainMediaReadyNotices: () => notices.splice(0),
+        resumeMediaOperation,
+      },
+    };
+
+    // 1. Piggyback ready notice automatically aligns .wav -> .mp3 and .png -> .webp
+    const peek = await executeUnifiedHostTool(ctx, "pressmake_asset", { action: "library_search" });
+    expect(peek.ok).toBe(true);
+    const noticeText = peek.notices?.join("\n") ?? "";
+    expect(noticeText).toContain('outputPath: "assets/audio/boost.mp3"');
+    expect(noticeText).not.toContain('outputPath: "assets/audio/boost.wav"');
+    expect(noticeText).toContain('outputPath: "assets/ui/icon.webp"');
+    expect(noticeText).not.toContain('outputPath: "assets/ui/icon.png"');
+
+    // 2. Even if caller passes .wav to resume_media for audio/mpeg, auto-normalize to .mp3 and write safely
+    const resumed = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "sfx",
+      operationId: "op-sfx-mp3",
+      outputPath: "assets/audio/boost.wav",
+    });
+    expect(resumed.ok, resumed.text).toBe(true);
+    expect(resumed.details).toMatchObject({
+      outcome: "completed",
+      kind: "sfx",
+      mediaType: "audio/mpeg",
+      outputPath: "assets/audio/boost.mp3",
+      normalizedFrom: "assets/audio/boost.wav",
+      note: expect.stringContaining("assets/audio/boost.mp3"),
+    });
+    expect(await readFile(path.join(root, "assets/audio/boost.mp3"))).toEqual(mp3Bytes);
+    await expect(readFile(path.join(root, "assets/audio/boost.wav"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 3. Guard: never silently overwrite an existing file at the normalized .mp3 target
+    const existingBytes = Buffer.from("user-authored-track");
+    await ops.writeBytes("assets/audio/existing.mp3", existingBytes);
+    const conflict = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "sfx",
+      operationId: "op-sfx-mp3",
+      outputPath: "assets/audio/existing.wav",
+    });
+    expect(conflict).toMatchObject({
+      ok: false,
+      details: {
+        outcome: "destination_modified_conflict",
+        outputPath: "assets/audio/existing.mp3",
+        workspaceFileWritten: false,
+      },
+    });
+    expect(await readFile(path.join(root, "assets/audio/existing.mp3"))).toEqual(existingBytes);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("surfaces plan-restricted HTTP 402 music degradation guidance in failure notices and resume_media without retry loops", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-music-402-"));
+  try {
+    const ops = createRestrictedWorkspaceOps(root);
+    const failureMessage = "ElevenLabs music generation failed (HTTP 402): subscription_required";
+    const notices = [
+      {
+        jobId: "job-bgm-402",
+        projectId: "proj-402",
+        kind: "music" as const,
+        operationId: "op-bgm-402",
+        outputPath: "assets/audio/arena.mp3",
+        outcome: "failed" as const,
+        provider: "elevenlabs",
+        model: "music_v1",
+        errorMessage: failureMessage,
+        settledAt: new Date().toISOString(),
+        version: 1,
+      },
+    ];
+    const failedOutcome = {
+      outcome: "failed" as const,
+      provider: "elevenlabs",
+      model: "music_v1",
+      retryable: false,
+      errorMessage: failureMessage,
+    };
+    const ctx = {
+      workspaceDir: root,
+      ops,
+      mode: "execute" as const,
+      toolSurface: "unified" as const,
+      callbacks: {
+        drainMediaReadyNotices: () => notices.splice(0),
+        generateMusic: vi.fn(async () => failedOutcome),
+        resumeMediaOperation: vi.fn(async (_kind: unknown, operationId: string) => ({
+          kind: "music" as const,
+          operationId,
+          result: failedOutcome,
+        })),
+      },
+    };
+
+    // 1. Failure notice explicitly tells the model NOT to call resume_media and to use procedural BGM / WebAudio
+    const peek = await executeUnifiedHostTool(ctx, "pressmake_asset", { action: "library_search" });
+    const noticeText = peek.notices?.join("\n") ?? "";
+    expect(noticeText).toContain("provider_plan_restricted");
+    expect(noticeText).toContain("Do NOT call resume_media");
+    expect(noticeText).toContain("procedural");
+
+    // 2. Direct music submit still reports ok: false with structured degradation guidance
+    const direct = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "music",
+      prompt: "Energetic stadium synthwave loop",
+      outputPath: "assets/audio/arena.mp3",
+      operationId: "op-bgm-402",
+    });
+    expect(direct).toMatchObject({
+      ok: false,
+      details: {
+        outcome: "failed",
+        workspaceFileWritten: false,
+        blockedBy: "provider_plan_restricted",
+        retryable: false,
+        capabilityDegraded: true,
+        fallbackAction: "procedural_bgm_or_webaudio",
+        nextStep: expect.stringContaining("Do NOT call resume_media"),
+      },
+    });
+
+    // 3. Mistakenly calling resume_media on the already 402-failed music task returns structured degradation cleanly
+    const resumed = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "music",
+      operationId: "op-bgm-402",
+      outputPath: "assets/audio/arena.mp3",
+    });
+    expect(resumed).toMatchObject({
+      ok: true,
+      details: {
+        outcome: "failed",
+        workspaceFileWritten: false,
+        blockedBy: "provider_plan_restricted",
+        retryable: false,
+        capabilityDegraded: true,
+        fallbackAction: "procedural_bgm_or_webaudio",
+        nextStep: expect.stringContaining("procedural"),
+      },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("supports optional limit on asset.library_search and enforces 1..50 bounds", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-lib-limit-"));
+  try {
+    const ops = createRestrictedWorkspaceOps(root);
+    const wav = makeWavFixture("sfx");
+    for (let i = 1; i <= 5; i++) {
+      await ops.writeBytes(`assets/audio/sfx-${i}.wav`, wav);
+    }
+    const ctx = { workspaceDir: root, ops, mode: "execute" as const, toolSurface: "unified" as const };
+
+    const allRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_search",
+      kind: "audio",
+    });
+    expect(allRes.ok).toBe(true);
+    expect(JSON.parse(allRes.text).count).toBe(5);
+
+    const limitedRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_search",
+      kind: "audio",
+      limit: 2,
+    });
+    expect(limitedRes.ok, limitedRes.text).toBe(true);
+    const limitedJson = JSON.parse(limitedRes.text) as { count: number; items: unknown[] };
+    expect(limitedJson.count).toBe(2);
+    expect(limitedJson.items).toHaveLength(2);
+
+    const zeroRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_search",
+      limit: 0,
+    });
+    expect(zeroRes.ok).toBe(false);
+    expect(zeroRes.text).toContain("/limit");
+
+    const hugeRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_search",
+      limit: 51,
+    });
+    expect(hugeRes.ok).toBe(false);
+    expect(hugeRes.text).toContain("/limit");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

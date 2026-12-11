@@ -761,23 +761,104 @@ function normalizeSpeechCallbackOutcome(
   return { outcome: "completed", ...raw };
 }
 
+const MEDIA_TYPE_EXTENSIONS: Readonly<Record<string, string>> = {
+  ...AUDIO_ASSET_EXTENSIONS,
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "model/gltf-binary": ".glb",
+};
+
+function alignMediaOutputPathExtension(outputPath: string, mediaType: string | undefined): string {
+  const normalizedMediaType = mediaType?.trim().toLowerCase().split(";")[0]?.trim();
+  if (!normalizedMediaType) return outputPath;
+  const expectedExt = MEDIA_TYPE_EXTENSIONS[normalizedMediaType];
+  if (!expectedExt) return outputPath;
+  if (normalizedMediaType === "image/jpeg" && /\.jpe?g$/i.test(outputPath)) {
+    return outputPath;
+  }
+  if (outputPath.toLowerCase().endsWith(expectedExt)) {
+    return outputPath;
+  }
+  const lastDot = outputPath.lastIndexOf(".");
+  const lastSlash = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\"));
+  if (lastDot > lastSlash) {
+    return outputPath.slice(0, lastDot) + expectedExt;
+  }
+  return outputPath + expectedExt;
+}
+
+function isDeterministicPlanOrAuthMediaFailure(errorMessage: string | undefined): boolean {
+  if (!errorMessage) return false;
+  return /\b(?:subscription_required|paid_plan_required|payment_required|feature_not_available|insufficient_credits|quota_exceeded)\b|\bHTTP\s*402\b|\(402\)|only_for_creator\+|subscription upgrade required|需要更高订阅套餐|未开放此.*功能/i.test(
+    errorMessage,
+  );
+}
+
+function buildPlanRestrictedAudioGuidance(kind: MediaOperationKind): {
+  readonly fallbackAction: string;
+  readonly nextStep: string;
+} {
+  if (kind === "music") {
+    return {
+      fallbackAction: "procedural_bgm_or_webaudio",
+      nextStep:
+        'External music generation failed due to provider subscription/plan limits (HTTP 402). Do NOT call resume_media or retry external music for this operationId; treat external AI music as unavailable in this session and fall back to built-in procedural BGM (pressmake_audio action "procedural") or WebAudio synthesis.',
+    };
+  }
+  if (kind === "sfx") {
+    return {
+      fallbackAction: "procedural_sfx_or_webaudio",
+      nextStep:
+        'External SFX generation failed due to provider subscription/plan limits. Do NOT call resume_media or retry external SFX for this operationId; fall back to built-in procedural SFX (pressmake_audio action "procedural") or WebAudio synthesis.',
+    };
+  }
+  return {
+    fallbackAction: "skip_external_provider",
+    nextStep:
+      "External audio capability failed due to provider subscription/plan limits. Do NOT call resume_media or retry this operationId in this session.",
+  };
+}
+
 function formatMediaReadyNoticeText(
   notices: readonly MediaJobReadyNotice[],
   toolSurface: HostToolSurface | undefined,
 ): string {
   const lines = ["[Background media update]"];
   for (const item of notices) {
-    const target = item.outputPath ? JSON.stringify(item.outputPath) : `operationId=${JSON.stringify(item.operationId)}`;
     if (item.outcome === "completed") {
-      const output = item.outputPath ? JSON.stringify(item.outputPath) : "<new workspace path matching the media format>";
+      const alignedOutputPath = item.outputPath
+        ? alignMediaOutputPathExtension(item.outputPath, item.mediaType)
+        : undefined;
+      const target = alignedOutputPath
+        ? JSON.stringify(alignedOutputPath)
+        : `operationId=${JSON.stringify(item.operationId)}`;
+      const output = alignedOutputPath
+        ? JSON.stringify(alignedOutputPath)
+        : "<new workspace path matching the media format>";
       const collectCall =
         toolSurface === "legacy"
           ? `pressmake_resume_media_operation(kind: "${item.kind}", operationId: "${item.operationId}", outputPath: ${output}, waitSeconds: 0)`
           : `pressmake_asset(action: "resume_media", kind: "${item.kind}", operationId: "${item.operationId}", outputPath: ${output}, waitSeconds: 0)`;
+      const extNote =
+        alignedOutputPath && item.outputPath && alignedOutputPath !== item.outputPath && item.mediaType
+          ? ` (format ${item.mediaType}; aligned from ${JSON.stringify(item.outputPath)})`
+          : "";
       lines.push(
-        `- READY ${item.kind} ${target} (${item.provider}/${item.model}). Collect immediately with ${collectCall}.`,
+        `- READY ${item.kind} ${target} (${item.provider}/${item.model})${extNote}. Collect immediately with ${collectCall}.`,
+      );
+    } else if (item.outcome === "failed" && isDeterministicPlanOrAuthMediaFailure(item.errorMessage)) {
+      const target = item.outputPath
+        ? JSON.stringify(item.outputPath)
+        : `operationId=${JSON.stringify(item.operationId)}`;
+      const guidance = buildPlanRestrictedAudioGuidance(item.kind);
+      lines.push(
+        `- FAILED ${item.kind} ${target} (operationId: "${item.operationId}", blockedBy: "provider_plan_restricted"): ${item.errorMessage ?? "Provider plan/subscription limit."} ${guidance.nextStep}`,
       );
     } else {
+      const target = item.outputPath
+        ? JSON.stringify(item.outputPath)
+        : `operationId=${JSON.stringify(item.operationId)}`;
       lines.push(
         `- ${item.outcome.toUpperCase()} ${item.kind} ${target} (operationId: "${item.operationId}"): ${item.errorMessage ?? "Check with resume_media."}`,
       );
@@ -857,6 +938,7 @@ async function finishMediaTool(
   },
 ): Promise<UnifiedHostToolResult> {
   let kind: MediaOperationKind | undefined;
+  let resolvedOutputPath = outputPath;
   try {
     const result = await run();
     kind = result.kind;
@@ -927,6 +1009,11 @@ async function finishMediaTool(
         result.result.retryable && message?.includes("no_more_concurrent_tasks");
       const downloadFailed = result.kind === "model3d" && result.result.outcome === "unknown_outcome" &&
         message?.startsWith("Failed to download 3D GLB artifact");
+      const planRestrictedAudio =
+        (result.kind === "music" || result.kind === "sfx" || result.kind === "speech") &&
+        result.result.outcome === "failed" &&
+        isDeterministicPlanOrAuthMediaFailure(message);
+      const planGuidance = planRestrictedAudio ? buildPlanRestrictedAudioGuidance(result.kind) : undefined;
       const summary = {
         operationId, outputPath, kind: result.kind, outcome: result.result.outcome,
         ...(voxaDisabled ? {
@@ -941,20 +1028,36 @@ async function finishMediaTool(
           blockedBy: "artifact_download",
           nextStep: "The remote model is already available. Recover the same operation with resume_media after the download connection is available. Do not submit a new generation.",
         } : {}),
+        ...(planGuidance ? {
+          workspaceFileWritten: false,
+          blockedBy: "provider_plan_restricted",
+          retryable: false,
+          capabilityDegraded: true,
+          fallbackAction: planGuidance.fallbackAction,
+          nextStep: planGuidance.nextStep,
+        } : {}),
         ...(message ? { errorMessage: redactMediaProviderText(message) } : {}),
       };
-      return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
+      // When resuming an already plan-restricted audio job, return structured degradation guidance cleanly
+      // instead of triggering a redundant red error retry loop.
+      const degradedResume = Boolean(planRestrictedAudio && opts?.isResume);
+      return { ok: degradedResume, text: JSON.stringify(summary, null, 2), details: summary };
     }
 
     const expectedBaseHash = persistedOpts?.outputPath?.toLowerCase() === outputPath.toLowerCase()
       ? persistedOpts.expectedOutputBaseHash ?? null
       : null;
-    const writeMediaBytes = (bytes: Buffer, maxFileBytes = MAX_MEDIA_FILE_BYTES) =>
-      ctx.ops.writeBytes(outputPath, bytes, {
+    const writeMediaBytes = (bytes: Buffer, maxFileBytes = MAX_MEDIA_FILE_BYTES, targetPath = outputPath) => {
+      resolvedOutputPath = targetPath;
+      const targetExpectedBaseHash = persistedOpts?.outputPath?.toLowerCase() === targetPath.toLowerCase()
+        ? persistedOpts.expectedOutputBaseHash ?? null
+        : null;
+      return ctx.ops.writeBytes(targetPath, bytes, {
         maxFileBytes,
-        expectedBaseHash,
+        expectedBaseHash: targetExpectedBaseHash,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
+    };
 
     if (result.kind === "image") {
       const generated = result.result;
@@ -962,8 +1065,19 @@ async function finishMediaTool(
       if (!rawBytes.byteLength) throw new Error("Image generator returned empty bytes");
       const extension = generated.mediaType === "image/jpeg" ? /\.jpe?g$/i
         : generated.mediaType === "image/webp" ? /\.webp$/i : /\.png$/i;
+      let finalOutputPath = outputPath;
+      let normalizedFrom: string | undefined;
       if (!extension.test(outputPath)) {
-        throw new Error(`Image provider returned ${generated.mediaType}; collect with a matching outputPath via resume_media`);
+        if (opts?.isResume) {
+          const suggestedPath = mediaToolOutputPath(
+            alignMediaOutputPathExtension(outputPath, generated.mediaType),
+            "image",
+          );
+          finalOutputPath = suggestedPath;
+          normalizedFrom = outputPath;
+        } else {
+          throw new Error(`Image provider returned ${generated.mediaType}; collect with a matching outputPath via resume_media`);
+        }
       }
       const transparentBackground =
         persistedOpts?.transparentBackground ??
@@ -988,14 +1102,20 @@ async function finishMediaTool(
           backgroundRemoved = prepared.backgroundRemoved;
         }
       }
-      await writeMediaBytes(finalBuf);
-      await reconcileWrittenImages(ctx.ops, [outputPath], ctx.signal).catch(() => {});
+      await writeMediaBytes(finalBuf, MAX_MEDIA_FILE_BYTES, finalOutputPath);
+      await reconcileWrittenImages(ctx.ops, [finalOutputPath], ctx.signal).catch(() => {});
       const rawDataUrl = `data:${generated.mediaType};base64,${finalBuf.toString("base64")}`;
       const compactUrl = downscalePngDataUrlForAi(rawDataUrl, 512);
       const parsedPreview = parseImageDataUrl(compactUrl);
       const summary = {
         operationId,
-        outputPath,
+        outputPath: finalOutputPath,
+        ...(normalizedFrom
+          ? {
+              normalizedFrom,
+              note: `Output path extension auto-aligned to match provider ${generated.mediaType} format; reference ${finalOutputPath} in code and manifests.`,
+            }
+          : {}),
         kind: "image" as const,
         outcome: "completed" as const,
         mediaType: generated.mediaType,
@@ -1025,20 +1145,33 @@ async function finishMediaTool(
         throw new Error("Generated audio bytes do not match the provider's declared format");
       }
       const extension = AUDIO_ASSET_EXTENSIONS[mediaType];
+      let finalOutputPath = outputPath;
+      let normalizedFrom: string | undefined;
       if (!outputPath.toLowerCase().endsWith(extension)) {
-        const suggestedPath = outputPath.slice(0, outputPath.lastIndexOf(".")) + extension;
-        const args = "kind: " + JSON.stringify(result.kind) + ", operationId: " + JSON.stringify(operationId) +
-          ", outputPath: " + JSON.stringify(suggestedPath);
-        const resume = ctx.toolSurface === "legacy"
-          ? "pressmake_resume_media_operation(" + args + ")"
-          : 'pressmake_asset(action: "resume_media", ' + args + ")";
-        const recovery = localAudio ? "generate again with " + JSON.stringify(suggestedPath) : "collect via " + resume;
-        throw new Error("Provider returned " + mediaType + ", so outputPath must end with " + extension + ". To continue, " + recovery);
+        const suggestedPath = alignMediaOutputPathExtension(outputPath, mediaType);
+        if (opts?.isResume && !localAudio) {
+          finalOutputPath = mediaToolOutputPath(suggestedPath, result.kind);
+          normalizedFrom = outputPath;
+        } else {
+          const args = "kind: " + JSON.stringify(result.kind) + ", operationId: " + JSON.stringify(operationId) +
+            ", outputPath: " + JSON.stringify(suggestedPath);
+          const resume = ctx.toolSurface === "legacy"
+            ? "pressmake_resume_media_operation(" + args + ")"
+            : 'pressmake_asset(action: "resume_media", ' + args + ")";
+          const recovery = localAudio ? "generate again with " + JSON.stringify(suggestedPath) : "collect via " + resume;
+          throw new Error("Provider returned " + mediaType + ", so outputPath must end with " + extension + ". To continue, " + recovery);
+        }
       }
-      await writeMediaBytes(bytes, MAX_EXTERNAL_AUDIO_BYTES);
+      await writeMediaBytes(bytes, MAX_EXTERNAL_AUDIO_BYTES, finalOutputPath);
       const summary = {
         operationId,
-        outputPath,
+        outputPath: finalOutputPath,
+        ...(normalizedFrom
+          ? {
+              normalizedFrom,
+              note: `Output path extension auto-aligned to ${extension} to match provider ${mediaType} format; reference ${finalOutputPath} in code and manifests.`,
+            }
+          : {}),
         kind: result.kind,
         outcome: "completed" as const,
         mediaType,
@@ -1310,7 +1443,7 @@ async function finishMediaTool(
     if (err instanceof WorkspaceFileHashConflictError) {
       const conflict = {
         operationId,
-        outputPath,
+        outputPath: resolvedOutputPath,
         kind,
         outcome: "destination_modified_conflict",
         providerResultRetained: true,
@@ -1615,14 +1748,24 @@ async function executeHostOperation(
     }
 
     if (canonicalOperationId === "asset.library_search") {
+      const limit =
+        typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit)
+          ? Math.max(1, Math.min(50, Math.floor(rawArgs.limit)))
+          : undefined;
       const items = await searchAssetLibrary(ctx.ops, {
         ...(typeof rawArgs.query === "string" ? { query: rawArgs.query } : {}),
         ...(rawArgs.kind === "image" || rawArgs.kind === "audio" || rawArgs.kind === "model3d"
           ? { kind: rawArgs.kind }
           : { kind: "all" }),
+        ...(limit !== undefined ? { limit } : {}),
         ...(ctx.callbacks?.libraryRoots ? { libraryRoots: ctx.callbacks.libraryRoots } : {}),
       });
-      return { ok: true, text: JSON.stringify({ count: items.length, items }, null, 2), details: { count: items.length } };
+      const boundedItems = limit !== undefined ? items.slice(0, limit) : items;
+      return {
+        ok: true,
+        text: JSON.stringify({ count: boundedItems.length, items: boundedItems }, null, 2),
+        details: { count: boundedItems.length },
+      };
     }
 
     if (canonicalOperationId === "asset.library_use" || canonicalOperationId === "asset.library_import") {

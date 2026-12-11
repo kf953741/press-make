@@ -1313,6 +1313,10 @@ export class CodexCodingSession implements CodingSession {
       const candidateFinalCall = isUnifiedSurface
         ? 'pressmake_verify({ action: "playtest_candidate" })'
         : 'pressmake_playtest_candidate({})';
+      const nonGitWorkspaceNote =
+        mode !== "text"
+          ? "This candidate workspace is an isolated project directory, not a Git repository; do not run `git` commands (`git status`, `git diff`, etc.)."
+          : "";
       const codexEfficiencyNote = mode === "execute"
         ? [
             "[Execution Efficiency]",
@@ -1322,7 +1326,14 @@ export class CodexCodingSession implements CodingSession {
             ] : []),
           ].join("\n")
         : "";
-      const developerInstructions = [request.systemPrompt, untrustedSearchNote, planModeNote, macosRuntimeNote, codexEfficiencyNote]
+      const developerInstructions = [
+        request.systemPrompt,
+        untrustedSearchNote,
+        planModeNote,
+        nonGitWorkspaceNote,
+        macosRuntimeNote,
+        codexEfficiencyNote,
+      ]
         .filter(Boolean)
         .join("\n\n");
 

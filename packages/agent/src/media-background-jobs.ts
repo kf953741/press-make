@@ -25,6 +25,7 @@ export interface BackgroundMediaJobStartContext {
 
 export interface MediaJobSettledClassification {
   outcome: "completed" | "failed" | "unknown_outcome";
+  mediaType?: string;
   errorMessage?: string;
 }
 
@@ -34,6 +35,7 @@ export interface MediaJobReadyNotice {
   readonly kind: MediaOperationKind;
   readonly operationId: string;
   readonly outputPath?: string;
+  readonly mediaType?: string;
   readonly outcome: "completed" | "failed" | "unknown_outcome";
   readonly provider: string;
   readonly model: string;
@@ -121,12 +123,20 @@ function makeAbortError(reason?: unknown): Error {
   return err;
 }
 
+function extractOutcomeMediaType(outcome: unknown): string | undefined {
+  if (!outcome || typeof outcome !== "object") return undefined;
+  const raw = (outcome as { mediaType?: unknown }).mediaType;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
 function classifyDefaultMediaOutcome(outcome: unknown): MediaJobSettledClassification | null {
   if (!outcome || typeof outcome !== "object") return null;
   const obj = outcome as { outcome?: unknown; errorMessage?: unknown };
   if (obj.outcome === "completed" || obj.outcome === "failed" || obj.outcome === "unknown_outcome") {
+    const mediaType = obj.outcome === "completed" ? extractOutcomeMediaType(outcome) : undefined;
     return {
       outcome: obj.outcome,
+      ...(mediaType ? { mediaType } : {}),
       ...(typeof obj.errorMessage === "string" && obj.errorMessage.trim()
         ? { errorMessage: obj.errorMessage.trim() }
         : {}),
@@ -305,7 +315,10 @@ export class BackgroundMediaJobManager {
             ? params.classifyOutcome(outcome)
             : classifyDefaultMediaOutcome(outcome);
           if (classified) {
-            this.publishNotice(entry, classified);
+            const mediaType =
+              classified.mediaType ??
+              (classified.outcome === "completed" ? extractOutcomeMediaType(outcome) : undefined);
+            this.publishNotice(entry, mediaType ? { ...classified, mediaType } : classified);
           }
         }
         return outcome;
@@ -381,6 +394,7 @@ export class BackgroundMediaJobManager {
       kind: entry.kind,
       operationId: entry.operationId,
       ...(entry.outputPath ? { outputPath: entry.outputPath } : {}),
+      ...(classified.mediaType ? { mediaType: redactMediaProviderText(classified.mediaType) } : {}),
       outcome: classified.outcome,
       provider: redactMediaProviderText(entry.provider),
       model: redactMediaProviderText(entry.model),

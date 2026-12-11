@@ -1618,6 +1618,8 @@ rl.on("line", (line) => {
       const m1 = meta(r1);
       expect(m1.method).toBe("thread/start");
       const shellLaunchRule = "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot";
+      expect(m1.developerInstructions).toContain("not a Git repository");
+      expect(m1.developerInstructions).toContain("git status");
       expect(m1.developerInstructions.includes(shellLaunchRule)).toBe(process.platform === "darwin");
       expect(m1.developerInstructions.includes("zsh ties it to PATH")).toBe(process.platform === "darwin");
       if (process.platform === "darwin") {
@@ -1755,6 +1757,7 @@ rl.on("line", (line) => {
       expect(Object.values(planned.filesystem)).not.toContain("write");
       expect(planned.filesystem[path.join(projectDir, ".pressmake")]).toBe("none");
       expect(planned.toolNames).not.toContain("pressmake_playtest_candidate");
+      expect(planned.developerInstructions).toContain("not a Git repository");
       expect(planned.developerInstructions).not.toContain(shellLaunchRule);
 
       const rP = await makeSession(r2.snapshot).run({
