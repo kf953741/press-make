@@ -1,8 +1,21 @@
 import * as THREE from "three";
-import { describe, expect, it } from "vitest";
-import { fitPosedKartDriver, inspectKartFleetPair, loadKartFleetRacer, mountKartShell } from "./kart-fleet-art.js";
+import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  cloneAnimatedKartDriver,
+  fitAnimatedKartDriver,
+  fitPosedKartDriver,
+  inspectKartFleetPair,
+  loadKartFleetRacer,
+  mountKartShell,
+} from "./kart-fleet-art.js";
 
 import { mountSeatedDriver } from "./hero-presentation.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function pair() {
   const body = new THREE.Group(), driver = new THREE.Group();
@@ -91,4 +104,385 @@ it("requires explicit opt-in for posed art and keeps the original geometry with 
   expect(driver.torsoPivot.rotation.z).not.toBe(0);
   driver.dispose();
   expect(fit.parent).toBeNull();
+});
+
+function buildSkinnedTPoseDriverFixture() {
+  const root = new THREE.Group();
+  root.name = "VoxaRiggedDriverScene";
+
+  const hips = new THREE.Bone();
+  hips.name = "Hips";
+  hips.position.set(0, 0.9, 0);
+
+  const spine = new THREE.Bone();
+  spine.name = "Spine";
+  spine.position.set(0, 0.25, 0);
+  hips.add(spine);
+
+  const head = new THREE.Bone();
+  head.name = "Head";
+  head.position.set(0, 0.25, 0);
+  spine.add(head);
+
+  const thighL = new THREE.Bone();
+  thighL.name = "Thigh_L";
+  thighL.position.set(-0.11, -0.05, 0);
+  hips.add(thighL);
+
+  const thighR = new THREE.Bone();
+  thighR.name = "Thigh_R";
+  thighR.position.set(0.11, -0.05, 0);
+  hips.add(thighR);
+
+  const armR = new THREE.Bone();
+  armR.name = "Arm_R";
+  armR.position.set(0.2, 0.15, 0);
+  spine.add(armR);
+
+  const bones = [hips, spine, head, thighL, thighR, armR];
+
+  // Merge 5 weighted sub-boxes into one SkinnedMesh in standing T-Pose (y = 0.0 .. 1.80).
+  const parts: Array<{ geo: THREE.BufferGeometry; boneIndex: number }> = [
+    { geo: new THREE.BoxGeometry(0.4, 0.6, 0.24).translate(0, 1.1, 0), boneIndex: 0 }, // Pelvis/torso: y = 0.80..1.40
+    { geo: new THREE.BoxGeometry(0.24, 0.4, 0.24).translate(0, 1.6, 0), boneIndex: 2 }, // Head: y = 1.40..1.80
+    { geo: new THREE.BoxGeometry(0.14, 0.85, 0.16).translate(-0.11, 0.425, 0), boneIndex: 3 }, // Thigh_L: y = 0.0..0.85
+    { geo: new THREE.BoxGeometry(0.14, 0.85, 0.16).translate(0.11, 0.425, 0), boneIndex: 4 }, // Thigh_R: y = 0.0..0.85
+    { geo: new THREE.BoxGeometry(0.4, 0.15, 0.12).translate(0.4, 1.275, 0), boneIndex: 5 }, // Arm_R: x = 0.2..0.6
+  ];
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const skinIndices: number[] = [];
+  const skinWeights: number[] = [];
+
+  for (const part of parts) {
+    const nonIdx = part.geo.index ? part.geo.toNonIndexed() : part.geo;
+    const pos = nonIdx.getAttribute("position");
+    const norm = nonIdx.getAttribute("normal");
+    for (let i = 0; i < pos.count; i++) {
+      positions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+      normals.push(norm.getX(i), norm.getY(i), norm.getZ(i));
+      skinIndices.push(part.boneIndex, 0, 0, 0);
+      skinWeights.push(1, 0, 0, 0);
+    }
+    if (nonIdx !== part.geo) nonIdx.dispose();
+    part.geo.dispose();
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(skinIndices, 4));
+  geo.setAttribute("skinWeight", new THREE.Float32BufferAttribute(skinWeights, 4));
+  geo.computeBoundingBox();
+
+  const mat = new THREE.MeshStandardMaterial({ name: "driver_suit", color: 0x3b82f6 });
+  const skinnedMesh = new THREE.SkinnedMesh(geo, mat);
+  skinnedMesh.name = "Driver_Body_Skinned";
+
+  root.add(hips);
+  root.add(skinnedMesh);
+  root.updateMatrixWorld(true);
+
+  const skeleton = new THREE.Skeleton(bones);
+  skinnedMesh.bind(skeleton);
+
+  // Seated driving clip: thighs swing forward -90deg (min.y = 0.77, seated height = 1.03m vs T-pose 1.80m),
+  // and Arm_R steers over t = 0..1s.
+  const sitQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+  const armStart = new THREE.Quaternion();
+  const armMid = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 3);
+  const sitValues = [sitQuat.x, sitQuat.y, sitQuat.z, sitQuat.w, sitQuat.x, sitQuat.y, sitQuat.z, sitQuat.w];
+
+  const drivingClip = new THREE.AnimationClip("Driving_Seated", 1.0, [
+    new THREE.QuaternionKeyframeTrack("Thigh_L.quaternion", [0, 1], sitValues),
+    new THREE.QuaternionKeyframeTrack("Thigh_R.quaternion", [0, 1], sitValues),
+    new THREE.QuaternionKeyframeTrack(
+      "Arm_R.quaternion",
+      [0, 0.5, 1],
+      [
+        armStart.x, armStart.y, armStart.z, armStart.w,
+        armMid.x, armMid.y, armMid.z, armMid.w,
+        armStart.x, armStart.y, armStart.z, armStart.w,
+      ],
+    ),
+  ]);
+
+  const idleClip = new THREE.AnimationClip("Idle_Standing", 1.0, [
+    new THREE.QuaternionKeyframeTrack(
+      "Spine.quaternion",
+      [0, 0.5, 1],
+      [0, 0, 0, 1, 0.05, 0, 0, 1, 0, 0, 0, 1],
+    ),
+  ]);
+
+  return { root, skinnedMesh, skeleton, bones, drivingClip, idleClip };
+}
+
+function buildKartBodyFixture() {
+  const body = new THREE.Group();
+  body.name = "KartDonorScene";
+  const seat = new THREE.Object3D();
+  seat.name = "Socket_Seat";
+  seat.position.set(0, 0.42, 0.08);
+  body.add(seat);
+
+  const chassis = new THREE.Mesh(
+    new THREE.BoxGeometry(1.4, 0.65, 2.4),
+    new THREE.MeshStandardMaterial({ name: "body_paint", color: 0xdc2626 }),
+  );
+  chassis.position.set(0, 0.55, 0);
+  body.add(chassis);
+
+  const wheelDefs: readonly [string, number, number][] = [
+    ["wheel_FL", -0.75, -0.82],
+    ["wheel_FR", 0.75, -0.82],
+    ["wheel_RL", -0.78, 0.84],
+    ["wheel_RR", 0.78, 0.84],
+  ];
+  for (const [name, x, z] of wheelDefs) {
+    const wheel = new THREE.Group();
+    wheel.name = name;
+    wheel.position.set(x, 0.25, z);
+    wheel.add(new THREE.Mesh(
+      new THREE.CylinderGeometry(0.25, 0.25, 0.2, 12).rotateZ(Math.PI / 2),
+      new THREE.MeshStandardMaterial({ name: "tire_rubber", color: 0x18181b }),
+    ));
+    body.add(wheel);
+  }
+  return { body, seat };
+}
+
+describe("skinned animated GLB kart driver support", () => {
+  it("validates skinned mesh, skeleton, and animation clips in inspectKartFleetPair", () => {
+    const { body } = buildKartBodyFixture();
+    const { root, skinnedMesh, drivingClip } = buildSkinnedTPoseDriverFixture();
+
+    // Valid animated driver passes.
+    expect(inspectKartFleetPair(body, root, "animated", [drivingClip])).toEqual([]);
+
+    // Missing clips fails with explicit diagnostic.
+    expect(inspectKartFleetPair(body, root, "animated", [])).toEqual(["missing-animated-driver-clips"]);
+
+    // Empty tracks clip fails.
+    const emptyClip = new THREE.AnimationClip("Empty", 1, []);
+    expect(inspectKartFleetPair(body, root, "animated", [emptyClip])).toEqual(["missing-animated-driver-clips"]);
+
+    // Static non-skinned mesh fails.
+    const staticDriver = new THREE.Group();
+    staticDriver.add(new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial()));
+    expect(inspectKartFleetPair(body, staticDriver, "animated", [drivingClip])).toEqual([
+      "missing-animated-driver-skinned-mesh",
+    ]);
+
+    // Invisible SkinnedMesh fails.
+    skinnedMesh.visible = false;
+    expect(inspectKartFleetPair(body, root, "animated", [drivingClip])).toEqual([
+      "missing-animated-driver-skinned-mesh",
+    ]);
+    skinnedMesh.visible = true;
+
+    // SkinnedMesh without skeleton bones fails.
+    skinnedMesh.skeleton = new THREE.Skeleton([]);
+    expect(inspectKartFleetPair(body, root, "animated", [drivingClip])).toEqual([
+      "missing-animated-driver-skeleton",
+    ]);
+  });
+
+  it("measures seated animation bounds rather than T-pose bind bounds and seats pelvis on Socket_Seat", () => {
+    const { body, seat } = buildKartBodyFixture();
+    const { root, skinnedMesh, drivingClip, idleClip } = buildSkinnedTPoseDriverFixture();
+
+    // Standing T-pose bind height is 1.80m; seated height in Driving_Seated frame 0 is 1.03m.
+    const bindBounds = new THREE.Box3().setFromObject(root, true);
+    expect(bindBounds.max.y - bindBounds.min.y).toBeCloseTo(1.8, 3);
+
+    // Should auto-select Driving_Seated over Idle_Standing, scale to 0.90m seated height,
+    // and place the pelvis bottom (y = 0.80 in bind coords) at y = 0 (seat surface).
+    const fit = fitAnimatedKartDriver(root, [idleClip, drivingClip], {
+      seatedHeightMeters: 0.9,
+      yawRadians: Math.PI,
+      seatOffset: [0, 0.02, -0.03],
+    });
+    expect(fit.clip.name).toBe("Driving_Seated");
+    expect(fit.pelvisBone?.name).toBe("Hips");
+    // Scale must come from seated height (1.03m), NOT T-pose height (1.80m).
+    expect(fit.scale).toBeCloseTo(0.9 / 1.03, 3);
+
+    const seatedBounds = new THREE.Box3().setFromObject(fit.root, true);
+    expect(seatedBounds.max.y - seatedBounds.min.y).toBeCloseTo(0.9, 3);
+    // Pelvis bottom (0.80) sits at seatOffset.y (0.02), while thigh bottom (0.77) sits at -0.03*scale + 0.02.
+    expect(seatedBounds.min.y).toBeCloseTo(0.02 - 0.03 * fit.scale, 3);
+
+    // Mount into kart body and verify pelvis lands on Socket_Seat + seatOffset.
+    const mounted = mountSeatedDriver(body, fit.root, { scale: 1, baseLean: 0, rigPolicy: "whole-body" });
+    body.updateMatrixWorld(true);
+    const seatWorld = seat.getWorldPosition(new THREE.Vector3());
+    const mountedBounds = new THREE.Box3().setFromObject(fit.root, true);
+    // Head top must be ~seatedHeight above seat minus pelvis-to-thigh margin, never floating at T-pose offset.
+    expect(mountedBounds.max.y).toBeCloseTo(seatWorld.y + 0.02 + (1.8 - 0.8) * fit.scale, 2);
+
+    // Verify advancing animation updates skeleton bone matrices and deforms vertices.
+    const armBefore = skinnedMesh.skeleton.boneMatrices.slice();
+    const posAttr = skinnedMesh.geometry.getAttribute("position");
+    let handTipIdx = posAttr.count - 1;
+    let maxArmX = -Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      if (posAttr.getX(i) > maxArmX) {
+        maxArmX = posAttr.getX(i);
+        handTipIdx = i;
+      }
+    }
+    const posBefore = new THREE.Vector3();
+    skinnedMesh.getVertexPosition(handTipIdx, posBefore);
+
+    fit.update(0.1);
+    const armAfter = skinnedMesh.skeleton.boneMatrices;
+    const posAfter = new THREE.Vector3();
+    skinnedMesh.getVertexPosition(handTipIdx, posAfter);
+
+    expect(Array.from(armAfter)).not.toEqual(Array.from(armBefore));
+    expect(posAfter.distanceTo(posBefore)).toBeGreaterThan(0.05);
+
+    // Reduced motion holds pose without advancing mixer time.
+    const timeBeforeReduced = fit.mixer.time;
+    fit.update(0.1, true);
+    expect(fit.mixer.time).toBe(timeBeforeReduced);
+
+    // dt is clamped to [0, 0.1].
+    fit.update(5.0, false);
+    expect(fit.mixer.time).toBeCloseTo(timeBeforeReduced + 0.1, 5);
+
+    fit.dispose();
+    mounted.dispose();
+  });
+
+  it("clones skinned drivers safely with independent skeletons and AnimationMixers", () => {
+    const { root, drivingClip } = buildSkinnedTPoseDriverFixture();
+    const cloneA = cloneAnimatedKartDriver(root);
+    const cloneB = cloneAnimatedKartDriver(root);
+
+    const fitA = fitAnimatedKartDriver(cloneA, [drivingClip], { seatedHeightMeters: 1.0 });
+    const fitB = fitAnimatedKartDriver(cloneB, [drivingClip], { seatedHeightMeters: 1.0 });
+
+    fitA.update(0.1);
+    for (let i = 0; i < 5; i++) fitB.update(0.08);
+
+    const armA = cloneA.getObjectByName("Arm_R")!;
+    const armB = cloneB.getObjectByName("Arm_R")!;
+    expect(armA).not.toBe(armB);
+    expect(armA.quaternion.angleTo(armB.quaternion)).toBeGreaterThan(0.4);
+
+    fitA.dispose();
+    // Disposing A must leave B intact and functional.
+    expect(() => fitB.update(0.05)).not.toThrow();
+    fitB.dispose();
+  });
+
+  it("supports explicit clipName selection and rejects invalid animatedDriver fits", () => {
+    const { root, drivingClip, idleClip } = buildSkinnedTPoseDriverFixture();
+    const sitClip = new THREE.AnimationClip("Cockpit_Sit", 1.0, drivingClip.tracks);
+    const clone = cloneAnimatedKartDriver(root);
+
+    const fitExplicit = fitAnimatedKartDriver(clone, [drivingClip, sitClip, idleClip], {
+      seatedHeightMeters: 1.0,
+      clipName: "Cockpit_Sit",
+    });
+    expect(fitExplicit.clip.name).toBe("Cockpit_Sit");
+    fitExplicit.dispose();
+
+    const cloneBad = cloneAnimatedKartDriver(root);
+    expect(() =>
+      fitAnimatedKartDriver(cloneBad, [drivingClip], { seatedHeightMeters: 1.0, clipName: "Missing_Clip" }),
+    ).toThrow(/not found/);
+    expect(() =>
+      fitAnimatedKartDriver(cloneBad, [drivingClip], { seatedHeightMeters: 0.05 }),
+    ).toThrow(/Invalid animated kart driver fit/);
+    expect(() =>
+      fitAnimatedKartDriver(cloneBad, [drivingClip], { seatedHeightMeters: 3.0 }),
+    ).toThrow(/Invalid animated kart driver fit/);
+  });
+
+  it("loads an animated GLB driver end-to-end via loadKartFleetRacer, updates mixer on setMotion, and disposes cleanly", async () => {
+    vi.stubGlobal("window", {});
+    const { body } = buildKartBodyFixture();
+    const { root: driverRoot, skinnedMesh, skeleton, drivingClip } = buildSkinnedTPoseDriverFixture();
+
+    const bodyGltf: GLTF = {
+      scene: body, scenes: [body], animations: [], cameras: [], asset: { version: "2.0" },
+      parser: {} as GLTF["parser"], userData: {},
+    };
+    const driverGltf: GLTF = {
+      scene: driverRoot, scenes: [driverRoot], animations: [drivingClip], cameras: [], asset: { version: "2.0" },
+      parser: {} as GLTF["parser"], userData: {},
+    };
+
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockImplementation(async (url: string) => {
+      if (url.includes("kart")) return bodyGltf;
+      return driverGltf;
+    });
+    const stopAllSpy = vi.spyOn(THREE.AnimationMixer.prototype, "stopAllAction");
+    const uncacheRootSpy = vi.spyOn(THREE.AnimationMixer.prototype, "uncacheRoot");
+    const disposeSkeletonSpy = vi.spyOn(skeleton, "dispose");
+
+    const scene = new THREE.Scene();
+    const hero = await loadKartFleetRacer(scene, {
+      bodyUrl: "./kart_body.glb",
+      driverUrl: "./voxa_driver.glb",
+      objectId: "hero-kart",
+      role: "player",
+      look: "stylized-cel",
+      outline: false,
+      vehicleLights: false,
+      animatedDriver: {
+        seatedHeightMeters: 0.95,
+        pelvisBoneHint: "Hips",
+        yawRadians: Math.PI,
+      },
+    });
+
+    expect(hero.root.userData.pressmakeRole).toBe("player");
+    expect(hero.root.userData.pressmakeDriverArticulation).toBe("skinned-animated-driver");
+    expect(hero.wheelRig.articulated).toBe(true);
+    expect(hero.driverHandle).not.toBeNull();
+
+    const matricesBefore = skinnedMesh.skeleton.boneMatrices.slice();
+    hero.setMotion({ dt: 0.1, speed: 18, steer: 0.5, slip: 0, brake: 0, boost: 0 });
+    expect(Array.from(skinnedMesh.skeleton.boneMatrices)).not.toEqual(Array.from(matricesBefore));
+    // Whole-body lean/roll still responds to steering!
+    expect(hero.driverHandle!.torsoPivot.rotation.z).not.toBe(0);
+
+    hero.dispose();
+    hero.dispose(); // Idempotent dispose
+    expect(stopAllSpy).toHaveBeenCalled();
+    expect(uncacheRootSpy).toHaveBeenCalled();
+    expect(disposeSkeletonSpy).toHaveBeenCalled();
+    expect(scene.children).toHaveLength(0);
+  });
+
+  it("rejects animated driver when GLB lacks clips in loadKartFleetRacer", async () => {
+    vi.stubGlobal("window", {});
+    const { body } = buildKartBodyFixture();
+    const { root: driverRoot } = buildSkinnedTPoseDriverFixture();
+
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockImplementation(async (url: string) => ({
+      scene: url.includes("kart") ? body : driverRoot,
+      scenes: [url.includes("kart") ? body : driverRoot],
+      animations: [],
+      cameras: [],
+      asset: { version: "2.0" },
+      parser: {} as GLTF["parser"],
+      userData: {},
+    }));
+
+    const scene = new THREE.Scene();
+    await expect(loadKartFleetRacer(scene, {
+      bodyUrl: "./kart_body.glb",
+      driverUrl: "./driver_no_clips.glb",
+      objectId: "hero-kart",
+      role: "player",
+      animatedDriver: { seatedHeightMeters: 0.95 },
+    })).rejects.toThrow(/missing-animated-driver-clips/);
+    expect(scene.children).toHaveLength(0);
+  });
 });

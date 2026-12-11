@@ -566,7 +566,19 @@ export {
   type WaterStyle,
 } from "./reactive-water.js";
 
-export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";
+export {
+  cloneAnimatedKartDriver,
+  fitAnimatedKartDriver,
+  fitPosedKartDriver,
+  inspectKartFleetPair,
+  loadKartFleetRacer,
+  mountKartShell,
+  type AnimatedKartDriverFit,
+  type AnimatedKartDriverHandle,
+  type KartFleetDriverPolicy,
+  type KartFleetRacerOptions,
+  type PosedKartDriverFit,
+} from "./kart-fleet-art.js";
 
 export {
   BOUND_ART_MEDIUM_IDS,
