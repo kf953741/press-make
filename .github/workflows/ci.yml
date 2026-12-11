@@ -86,7 +86,11 @@ jobs:
               })),
             ];
             const macosBrowserShards = platforms.filter((p) => p.platform === "macos")
-              .flatMap((p) => [...platformShards, ...heavyWebglShards].map((s) => ({ ...p, ...s })));
+              .flatMap((p) => [
+                ...platformShards,
+                ...heavyWebglShards,
+                { shard: "stage-live-edit", script: "test:ci:stage-live-edit" },
+              ].map((s) => ({ ...p, ...s })));
 
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
@@ -202,6 +206,9 @@ jobs:
           shard="${{ matrix.shard }}"
           if [ "$shard" = "host-core" ] || { [ "$RUNNER_OS" = "macOS" ] && [[ "$shard" =~ ^(playtest-core|workbench-cli)$ ]]; }; then
             pnpm run ${{ matrix.script }} --no-file-parallelism
+          elif [ "$RUNNER_OS" = "macOS" ] && [ "$shard" = "playtest-pilots" ]; then
+            # A dedicated Mac runner executes the same Stage browser file and its latency gates.
+            pnpm run ${{ matrix.script }} --exclude packages/playtest/src/original-stage-second-sentence.test.ts
           else
             pnpm run ${{ matrix.script }}
           fi
