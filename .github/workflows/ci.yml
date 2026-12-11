@@ -11,6 +11,11 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      full_ci:
+        description: "Run full 9/9 CI gate + desktop package & smoke"
+        required: false
+        default: false
+        type: boolean
       run_all_platforms:
         description: "Run full 3-platform matrix (macOS arm64 + Windows x64 + Windows arm64)"
         required: false
@@ -28,8 +33,8 @@ on:
         type: boolean
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -37,64 +42,44 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      tier: ${{ steps.matrix.outputs.tier }}
+      reason: ${{ steps.matrix.outputs.reason }}
+      run_unit_and_typecheck: ${{ steps.matrix.outputs.run_unit_and_typecheck }}
+      run_browser_gates: ${{ steps.matrix.outputs.run_browser_gates }}
+      run_package_and_smoke: ${{ steps.matrix.outputs.run_package_and_smoke }}
       platforms: ${{ steps.matrix.outputs.platforms }}
       browser_shards: ${{ steps.matrix.outputs.browser_shards }}
     steps:
-      - name: Compute platform and browser-shard matrices
+      - name: Checkout repository history for diff planning
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.3"
+
+      - name: Compute smart-pruned CI matrix
         id: matrix
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_STR: ${{ github.ref }}
+          FULL_CI: ${{ inputs.full_ci == true }}
           RUN_ALL: ${{ inputs.run_all_platforms == true }}
           INC_MAC: ${{ inputs.include_macos == true }}
           INC_WIN_ARM64: ${{ inputs.include_win_arm64 == true }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const ref = process.env.GITHUB_REF_STR || "";
-            const isDispatch = process.env.EVENT_NAME === "workflow_dispatch";
-            const runAll = isDispatch && process.env.RUN_ALL === "true";
-            const incMac = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/mac") || runAll || (isDispatch && process.env.INC_MAC === "true");
-            const incWinArm64 = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/win-arm64") || runAll || (isDispatch && process.env.INC_WIN_ARM64 === "true");
-
-            const platforms = [];
-            if (incMac) platforms.push({ label: "macOS arm64", os: "macos-latest", platform: "macos" });
-            platforms.push({ label: "Windows x64", os: "windows-latest", platform: "windows" });
-            if (incWinArm64) platforms.push({ label: "Windows arm64", os: "windows-11-arm", platform: "windows" });
-
-            const platformShards = [
-              { shard: "host-core", script: "test:ci:host-core" },
-              { shard: "playtest-core", script: "test:ci:playtest-core" },
-              { shard: "workbench-cli", script: "test:ci:workbench-cli" },
-            ];
-            const heavyWebglShards = [
-              { shard: "host-templates", script: "test:ci:host-templates" },
-              { shard: "host-warehouse", script: "test:ci:host-warehouse" },
-              { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
-            ];
-            const browserShards = [
-              ...platforms.flatMap((p) => {
-                const shardsForPlatform = p.platform === "macos"
-                  ? [...platformShards, ...heavyWebglShards]
-                  : platformShards;
-                return shardsForPlatform.map((s) => ({ ...p, ...s }));
-              }),
-              ...heavyWebglShards.map((s) => ({
-                label: "Linux x64",
-                os: "ubuntu-latest",
-                platform: "linux",
-                ...s,
-              })),
-            ];
-
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
-          '
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after || github.sha }}
+        run: node .github/scripts/plan-ci-matrix.mjs
 
   unit-and-typecheck:
     name: Build, Typecheck & Unit (${{ matrix.label }})
     needs: plan
+    if: needs.plan.outputs.run_unit_and_typecheck == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -132,6 +117,7 @@ jobs:
   browser-gates:
     name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
     needs: plan
+    if: needs.plan.outputs.run_browser_gates == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -181,6 +167,12 @@ jobs:
   package-and-smoke:
     name: Desktop Package & Smoke (${{ matrix.label }})
     needs: [plan, unit-and-typecheck, browser-gates]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.run_package_and_smoke == 'true' &&
+      (needs.unit-and-typecheck.result == 'success' || needs.unit-and-typecheck.result == 'skipped') &&
+      (needs.browser-gates.result == 'success' || needs.browser-gates.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
