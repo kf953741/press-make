@@ -215,6 +215,7 @@ import {
   type GetRevisionSummaryRequest,
   type GetShareSummaryRequest,
   type ImportLocalAssetRequest,
+  type InflateImageTo3DRequest,
   type LanPreviewSessionInfo,
   type ListInstalledPluginsRequest,
   type ListProjectSkillsRequest,
@@ -286,6 +287,7 @@ import {
   generateProcedural3DPropOp,
   generateTtsAssetOp,
   importAndAdoptLocalAssetOp,
+  inflateImageTo3DOp,
   processWorkspaceImageOp,
   produceUiSkinOp,
   readWorkspaceMediaAssetOp,
@@ -350,6 +352,7 @@ import type {
   StudioHostOpsContext,
   StudioHostOptions,
   StudioImageProcessResult,
+  StudioInflateImageTo3DResult,
   StudioMediaProviderHandle,
   StudioPlanTurnResult,
   StudioPlaySessionActionRequest,
@@ -391,6 +394,7 @@ export type {
   StudioTtsAssetResult,
   StudioAssetWriteResult,
   StudioImageProcessResult,
+  StudioInflateImageTo3DResult,
   StudioProceduralAudioResult,
   StudioProcedural3DPropResult,
   StudioHostOptions,
@@ -3248,6 +3252,13 @@ export class StudioHost {
     turnOpts?: { turnToken?: string },
   ): Promise<StudioProcedural3DPropResult> {
     return generateProcedural3DPropOp(this.opsCtx, rawReq, turnOpts);
+  }
+
+  inflateImageTo3D(
+    rawReq: InflateImageTo3DRequest,
+    turnOpts?: { turnToken?: string },
+  ): Promise<StudioInflateImageTo3DResult> {
+    return inflateImageTo3DOp(this.opsCtx, rawReq, turnOpts);
   }
 
   generateAndAdoptAsset(

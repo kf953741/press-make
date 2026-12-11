@@ -11,6 +11,11 @@ import type {
   ExecutionPlanProposal,
   FailedCandidateBaseline,
   GameConfig,
+  GlbRuntimeIntake,
+  Inflate3DBackMode,
+  Inflate3DOrientation,
+  Inflate3DPresetId,
+  Inflate3DProfile,
   LiveGrowthEvent,
   LiveGrowthMediaRef,
   MediaProvider,
@@ -363,6 +368,32 @@ export interface StudioProcedural3DPropResult {
   bytes: number;
   report: GlbInspectionReport;
   outputPath?: string;
+  committed?: boolean;
+  revision?: RevisionRecord;
+  workspaceSyncPending?: boolean;
+  turnResult?: TurnExecutionResult;
+  errorMessage?: string;
+}
+
+export interface StudioInflateImageTo3DResult {
+  glbDataUrl: string;
+  inputPath: string;
+  preset: Inflate3DPresetId;
+  profile: Inflate3DProfile;
+  orient: Inflate3DOrientation;
+  back: Inflate3DBackMode;
+  backScale: number;
+  backgroundModeResolved: "alpha" | "corner" | "none";
+  dimensionsMeters: { readonly x: number; readonly y: number; readonly z: number };
+  triangleCount: number;
+  vertexCount: number;
+  bytes: number;
+  adoptedHash: string;
+  report: GlbInspectionReport;
+  intake: GlbRuntimeIntake;
+  outputPath?: string;
+  slotId?: string;
+  manifestUpdated?: boolean;
   committed?: boolean;
   revision?: RevisionRecord;
   workspaceSyncPending?: boolean;

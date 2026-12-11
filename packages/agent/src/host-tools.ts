@@ -11,6 +11,7 @@ import {
   findModel3dSlotsAtPath,
   generateParametricKitbash,
   generateProceduralGlbBuffer,
+  inflateImageToGlb,
   inspectGlbInWorkspace,
   inspectGlbBufferAsync,
   inspectGlbDracoCoverage,
@@ -28,6 +29,7 @@ import {
   sanitizeLocalPathsForStorage,
   searchAmbientCgAssets,
   separateVehicleWheelsZeroBlender,
+  writeInflated3DPropToWorkspace,
   WorkspaceFileHashConflictError,
   type ActorContractFile,
   type KitbashRecipe,
@@ -55,8 +57,10 @@ import {
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   ViewportIdSchema,
+  assertInflate3DModelsOutputPath,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
+  InflateImageTo3DConfigSchema,
   buildSlotImagePrompt,
   enrichImagePrompt,
   formatPbrMaterialSchemaHint,
@@ -2240,6 +2244,79 @@ async function executeHostOperation(
         seed: prop.seed,
         bytes: prop.bytes,
         report: prop.report,
+      };
+      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
+    }
+
+    if (canonicalOperationId === "asset.inflate_image_to_3d") {
+      const rawInputPath = String(rawArgs.inputPath ?? "").trim();
+      const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
+      if (!rawInputPath) throw new Error("inputPath is required");
+      if (!rawOutputPath) throw new Error("outputPath is required");
+      const safeInputPath = assertSafeRelativePosixPath(rawInputPath);
+      const safeOutputPath = assertTrackedSourcePath(assertInflate3DModelsOutputPath(rawOutputPath));
+
+      const config = InflateImageTo3DConfigSchema.parse({
+        ...(rawArgs.preset !== undefined ? { preset: rawArgs.preset } : {}),
+        ...(rawArgs.widthMeters !== undefined ? { widthMeters: rawArgs.widthMeters } : {}),
+        ...(rawArgs.heightMeters !== undefined ? { heightMeters: rawArgs.heightMeters } : {}),
+        ...(rawArgs.maxTriangles !== undefined ? { maxTriangles: rawArgs.maxTriangles } : {}),
+        ...(rawArgs.profile !== undefined ? { profile: rawArgs.profile } : {}),
+        ...(rawArgs.thicknessMeters !== undefined ? { thicknessMeters: rawArgs.thicknessMeters } : {}),
+        ...(rawArgs.relativeThickness !== undefined ? { relativeThickness: rawArgs.relativeThickness } : {}),
+        ...(rawArgs.back !== undefined ? { back: rawArgs.back } : {}),
+        ...(rawArgs.backColorHex !== undefined ? { backColorHex: rawArgs.backColorHex } : {}),
+        ...(rawArgs.backScale !== undefined ? { backScale: rawArgs.backScale } : {}),
+        ...(rawArgs.orient !== undefined ? { orient: rawArgs.orient } : {}),
+        ...(rawArgs.backgroundMode !== undefined ? { backgroundMode: rawArgs.backgroundMode } : {}),
+        ...(rawArgs.textureSize !== undefined ? { textureSize: rawArgs.textureSize } : {}),
+      });
+
+      const slotId = typeof rawArgs.slotId === "string" && rawArgs.slotId.trim() ? rawArgs.slotId.trim() : undefined;
+      const label = typeof rawArgs.label === "string" && rawArgs.label.trim() ? rawArgs.label.trim() : undefined;
+      const updateManifest = rawArgs.updateManifest !== false;
+
+      abortSignal?.throwIfAborted();
+      const inputBytes = await ctx.ops.readBytes(safeInputPath, {
+        maxFileBytes: MAX_MEDIA_FILE_BYTES,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+      const inputSha256 = sha256Hex(inputBytes);
+      const inflated = await inflateImageToGlb(inputBytes, {
+        ...config,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+      const written = await writeInflated3DPropToWorkspace(ctx.ops, inflated, {
+        outputPath: safeOutputPath,
+        inputPath: safeInputPath,
+        inputSha256,
+        ...(slotId ? { slotId } : {}),
+        ...(label ? { label } : {}),
+        updateManifest,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+
+      const summary = {
+        outputPath: written.outputPath,
+        inputPath: safeInputPath,
+        adoptedHash: written.adoptedHash,
+        slotId: written.slotId,
+        label: written.label,
+        manifestUpdated: written.manifestUpdated,
+        preset: inflated.preset,
+        profile: inflated.profile,
+        orient: inflated.orient,
+        back: inflated.back,
+        backScale: inflated.backScale,
+        backgroundModeResolved: inflated.backgroundModeResolved,
+        dimensionsMeters: inflated.dimensionsMeters,
+        triangleCount: inflated.triangleCount,
+        vertexCount: inflated.vertexCount,
+        textureDimensions: inflated.textureDimensions,
+        bytes: inflated.bytes,
+        provenance: written.provenance,
+        intake: written.intake,
+        report: inflated.report,
       };
       return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
     }

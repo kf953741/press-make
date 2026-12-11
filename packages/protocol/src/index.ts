@@ -23,3 +23,4 @@ export * from "./local-playable-pilots.js";
 export * from "./creator-schema-examples.js";
 export * from "./ambientcg.js";
 export * from "./fixed-step-guard.js";
+export * from "./glb-inflate.js";

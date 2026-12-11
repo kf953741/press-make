@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyWorkspaceFileKind,
+  resolveSafeInflate3DOutputPath,
   resolveSafeProcedural3DPropOutputPath,
   resolveSafeProceduralAudioOutputPath,
   resolveSafeTtsOutputPath,
@@ -42,6 +43,14 @@ describe("decomposed host domain helpers", () => {
     );
     expect(resolveSafeProceduralAudioOutputPath(undefined, "jump")).toBe("assets/audio/sfx-jump.wav");
     expect(resolveSafeProcedural3DPropOutputPath(undefined, "crate")).toBe("assets/models/prop-crate.glb");
+    expect(resolveSafeInflate3DOutputPath(undefined, "assets/props/neon-sign.png", "sign")).toBe(
+      "assets/models/neon-sign.glb",
+    );
+    expect(resolveSafeInflate3DOutputPath("assets/models/custom-plush.glb", "assets/a.png", "plush")).toBe(
+      "assets/models/custom-plush.glb",
+    );
+    expect(() => resolveSafeInflate3DOutputPath("assets/outside.glb", "assets/a.png", "sign")).toThrow(/assets\/models\//);
+    expect(() => resolveSafeInflate3DOutputPath("assets/models/bad.png", "assets/a.png", "sign")).toThrow(/\.glb/);
   });
 
   it("strips matching authorizedExportRoot and updates Godot engine options cleanly", () => {

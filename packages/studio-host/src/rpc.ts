@@ -24,6 +24,7 @@ import {
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
   FailedCandidateBaselineSchema,
+  InflateImageTo3DFieldsShape,
   LiveGrowthMediaRefSchema,
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
@@ -901,6 +902,50 @@ export const GenerateProcedural3DPropRequestSchema = z
     }
   });
 export type GenerateProcedural3DPropRequest = z.input<typeof GenerateProcedural3DPropRequestSchema>;
+
+// Item 137: Pure-TS 2D Image -> 3D Inflated GLB Prop Workshop
+export const InflateImageTo3DRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    inputPath: z.string().trim().min(1).max(512),
+    ...InflateImageTo3DFieldsShape,
+    slotId: z.string().trim().min(1).max(128).optional(),
+    label: z.string().trim().min(1).max(160).optional(),
+    outputPath: z.string().trim().min(1).max(512).optional(),
+    updateManifest: z.boolean().default(true),
+    adoptIntoProject: z.boolean().default(false),
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedCasVersion: SafeNonNegativeIntSchema.optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .superRefine((req, ctx) => {
+    if (req.widthMeters !== undefined && req.heightMeters !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["widthMeters"],
+        message: "Specify at most one of widthMeters or heightMeters",
+      });
+    }
+    if (req.thicknessMeters !== undefined && req.relativeThickness !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["thicknessMeters"],
+        message: "Specify at most one of thicknessMeters or relativeThickness",
+      });
+    }
+    if (!req.adoptIntoProject) return;
+    for (const field of ["expectedRevision", "expectedCasVersion"] as const) {
+      if (req[field] === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} is required for inflated 3D prop adoption`,
+        });
+      }
+    }
+  });
+export type InflateImageTo3DRequest = z.input<typeof InflateImageTo3DRequestSchema>;
 
 
 const VerifiedAssetWriteFields = {

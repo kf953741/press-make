@@ -7,7 +7,10 @@ import {
   DesignConstraintsSchema,
   ExperienceProbeSchema,
   GLB_RUNTIME_PROFILES,
+  INFLATE_3D_PRESETS,
+  InflateImageTo3DConfigSchema,
   MediaOperationKindSchema,
+  assertInflate3DModelsOutputPath,
 } from "./index.js";
 import {
   CREATOR_ASSETS_MANIFEST_MINIMAL_EXAMPLE,
@@ -18,6 +21,7 @@ import {
   CREATOR_MEDIA_OPERATION_KINDS,
   MAX_CREATOR_SCHEMA_HINT_CHARS,
   buildGenerate3dModelToolCallPayload,
+  buildInflateImageTo3dToolCallPayload,
   createAudioSfxManifestSlotExample,
   createModel3dManifestSlotExample,
   formatAssetsManifestSchemaHint,
@@ -25,6 +29,7 @@ import {
   formatCreatorJsonFileSchemaHint,
   formatExperienceProbeSchemaHint,
   formatGenerate3dModelSchemaHint,
+  formatInflateImageTo3dSchemaHint,
   formatPbrMaterialSchemaHint,
   isPlaceholderAssetHash,
 } from "./creator-schema-examples.js";
@@ -272,5 +277,40 @@ describe("creator-schema-examples (Lane E minimal schema-locked examples)", () =
     expect(formatCreatorJsonFileSchemaHint("design-constraints.json", ["gameTitle"])).toBeNull();
     expect(formatCreatorJsonFileSchemaHint("src/assets.manifest.json", ["slots", 0, "kind"])).toBe(manifestHint);
     expect(formatCreatorJsonFileSchemaHint("src/config.json", ["values", "speed"])).toBeNull();
+  });
+
+  it("validates inflate_image_to_3d config schema, outputPath sandbox, and budget-capped schema hint", () => {
+    expect(InflateImageTo3DConfigSchema.parse({ preset: "sign", widthMeters: 1.5, orient: "upright" })).toMatchObject({
+      preset: "sign",
+      widthMeters: 1.5,
+      orient: "upright",
+    });
+    expect(InflateImageTo3DConfigSchema.safeParse({ widthMeters: 1, heightMeters: 1 }).success).toBe(false);
+    expect(InflateImageTo3DConfigSchema.safeParse({ thicknessMeters: 0.03, relativeThickness: 0.5 }).success).toBe(false);
+    expect(InflateImageTo3DConfigSchema.safeParse({ widthMeters: 0 }).success).toBe(false);
+    expect(InflateImageTo3DConfigSchema.safeParse({ preset: "unknown" }).success).toBe(false);
+
+    expect(assertInflate3DModelsOutputPath("assets/models/neon-sign.glb")).toBe("assets/models/neon-sign.glb");
+    expect(() => assertInflate3DModelsOutputPath("assets/neon-sign.glb")).toThrow(/assets\/models\//);
+    expect(() => assertInflate3DModelsOutputPath("assets/models/neon-sign.png")).toThrow(/\.glb/);
+    expect(() => assertInflate3DModelsOutputPath("../assets/models/neon-sign.glb")).toThrow();
+
+    const payload = buildInflateImageTo3dToolCallPayload("unified");
+    expect(payload).toEqual({
+      action: "inflate_image_to_3d",
+      inputPath: "assets/props/neon-sign.png",
+      outputPath: "assets/models/neon-sign.glb",
+      preset: "sign",
+    });
+
+    const sensitiveKey = "TOP_SECRET_INFLATE_FIELD";
+    const hint = formatInflateImageTo3dSchemaHint({ fieldPath: `/${sensitiveKey}` });
+    expect(hint.length).toBeLessThanOrEqual(MAX_CREATOR_SCHEMA_HINT_CHARS);
+    expect(hint).toContain('"action":"inflate_image_to_3d"');
+    expect(hint).toContain("assets/models/neon-sign.glb");
+    for (const preset of INFLATE_3D_PRESETS) {
+      expect(hint).toContain(preset);
+    }
+    expect(hint).not.toContain(sensitiveKey);
   });
 });

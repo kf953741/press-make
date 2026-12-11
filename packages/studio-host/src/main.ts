@@ -52,6 +52,7 @@ export type {
   SequencedStudioEvent,
   StudioAssetWriteResult,
   StudioImageProcessResult,
+  StudioInflateImageTo3DResult,
   StudioProcedural3DPropResult,
   StudioProceduralAudioResult,
   StudioProjectSnapshot,
