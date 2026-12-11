@@ -18,6 +18,7 @@ export interface RaceEvents {
   onCheckpoint?: (index: number, label: string) => void;
   onLapComplete?: (lap: number, totalLaps: number, lapTime: number) => void;
   onFinish?: (playerRank: number) => void;
+  onRacerFinish?: (racer: RacerState, standings: RacerState[]) => void;
   onDriftCashout?: (nitroGainPct: number) => void;
   onCollision?: (pos: THREE.Vector3, awayDir: THREE.Vector3, strength: number) => void;
   onGearShift?: (newGear: number) => void;
@@ -114,6 +115,7 @@ export class StreetRaceSimulation {
   public countdownTimer = 2.1;
   public countdownStep: 3 | 2 | 1 | 0 = 3;
   public raceTime = 0;
+  public elapsedRaceTime = 0;
   public nitroGauge = 0.65;
   public launchRev = 0;
   public perfectLaunchTriggered = false;
@@ -150,6 +152,7 @@ export class StreetRaceSimulation {
     this.seed = seed;
     this.playMode = mode;
     this.raceTime = 0;
+    this.elapsedRaceTime = 0;
     this.nitroGauge = mode === 'cruise' ? 0.90 : 0.65;
     this.launchRev = 0;
     this.perfectLaunchTriggered = false;
@@ -239,7 +242,11 @@ export class StreetRaceSimulation {
 
   public getStandings(): RacerState[] {
     return [...this.racers].sort((a, b) => {
-      if (a.finished && b.finished) return a.finishTime - b.finishTime;
+      if (a.finished && b.finished) {
+        const dtFinish = a.finishTime - b.finishTime;
+        if (Math.abs(dtFinish) > 1e-9) return dtFinish;
+        return b.totalProgress - a.totalProgress;
+      }
       if (a.finished !== b.finished) return a.finished ? -1 : 1;
       return b.totalProgress - a.totalProgress;
     });
@@ -307,9 +314,15 @@ export class StreetRaceSimulation {
       return;
     }
 
-    if (this.phase === 'racing') {
-      this.raceTime += dt;
+    const prevElapsed = this.elapsedRaceTime;
+    if (this.playMode === 'racing') {
+      this.elapsedRaceTime += dt;
+      if (this.phase === 'racing') {
+        this.raceTime = this.elapsedRaceTime;
+      }
     }
+
+    const prevProgress = this.racers.map((r) => r.totalProgress);
 
     // Step Player (manual control during racing & cruise; gentle autopilot after finish!)
     if (this.phase === 'finished') {
@@ -328,11 +341,9 @@ export class StreetRaceSimulation {
       this.resolveCarCollisions(dt);
     }
 
-    // Update lap & checkpoint progress for all racers
+    // Update lap & checkpoint progress for all racers (same-tick finishers ordered by exact crossing fraction)
     if (this.playMode === 'racing') {
-      for (const r of this.racers) {
-        this.updateRacerProgress(r);
-      }
+      this.updateRacersProgress(prevProgress, prevElapsed, dt);
     } else {
       // Keep track projection fresh in cruise mode
       const proj = this.track.projectWorld(this.player.pos.x, this.player.pos.z, this.player.s);
@@ -706,50 +717,93 @@ export class StreetRaceSimulation {
     }
   }
 
-  private updateRacerProgress(r: RacerState) {
-    if (r.finished) return;
+  private updateRacersProgress(prevProgress: number[], prevElapsed: number, dt: number) {
+    const tickFinishers: Array<{ racer: RacerState; crossFraction: number; finishTime: number }> = [];
 
-    // Ordered checkpoints: 0 (25%), 1 (50%), 2 (75%)
-    if (r.nextCheckpoint < this.track.checkpoints.length) {
-      const cp = this.track.checkpoints[r.nextCheckpoint];
-      const ds = this.track.signedDeltaS(cp.s, r.s);
-      if (ds >= 0 && ds < 42) {
-        if (r.isPlayer) {
-          this.events.onCheckpoint?.(cp.index, cp.label);
+    for (let i = 0; i < this.racers.length; i++) {
+      const r = this.racers[i];
+      if (r.finished) continue;
+
+      // Ordered checkpoints: 0 (25%), 1 (50%), 2 (75%)
+      if (r.nextCheckpoint < this.track.checkpoints.length) {
+        const cp = this.track.checkpoints[r.nextCheckpoint];
+        const ds = this.track.signedDeltaS(cp.s, r.s);
+        if (ds >= 0 && ds < 42) {
+          if (r.isPlayer) {
+            this.events.onCheckpoint?.(cp.index, cp.label);
+          }
+          r.nextCheckpoint += 1;
         }
-        r.nextCheckpoint += 1;
       }
-    }
 
-    // Lap completion when all 3 checkpoints cleared and totalProgress passes lap * trackLength
-    const targetFinishDist = r.lap * this.track.totalLength;
-    if (r.nextCheckpoint >= this.track.checkpoints.length && r.totalProgress >= targetFinishDist) {
-      const lapTime = this.raceTime - r.lapStartTime;
-      if (r.bestLapTime === 0 || lapTime < r.bestLapTime) {
-        r.bestLapTime = lapTime;
-      }
-      r.lapStartTime = this.raceTime;
-      r.nextCheckpoint = 0;
+      // Lap completion when all 3 checkpoints cleared and totalProgress passes lap * trackLength
+      const targetFinishDist = r.lap * this.track.totalLength;
+      if (r.nextCheckpoint >= this.track.checkpoints.length && r.totalProgress >= targetFinishDist) {
+        const prevProg = prevProgress[i];
+        const deltaProg = r.totalProgress - prevProg;
+        const crossFraction =
+          deltaProg > 1e-6
+            ? THREE.MathUtils.clamp((targetFinishDist - prevProg) / deltaProg, 0, 1)
+            : 0;
+        const crossTime = prevElapsed + crossFraction * dt;
 
-      if (r.lap >= this.tuning.laps) {
-        r.finished = true;
-        r.finishTime = this.raceTime;
-        if (r.isPlayer) {
-          this.phase = 'finished';
-          const rank = this.getPlayerPosition();
-          this.events.onFinish?.(rank);
-        }
-      } else {
-        r.lap += 1;
-        if (r.isPlayer) {
-          this.events.onLapComplete?.(r.lap, this.tuning.laps, lapTime);
-          if (r.lap === this.tuning.laps) {
-            this.showBanner(`FINAL LAP // LAP ${r.lap}/${this.tuning.laps}`, 2.0);
-          } else {
-            this.showBanner(`LAP ${r.lap}/${this.tuning.laps}`, 1.6);
+        if (r.lap >= this.tuning.laps) {
+          tickFinishers.push({ racer: r, crossFraction, finishTime: crossTime });
+        } else {
+          const lapTime = crossTime - r.lapStartTime;
+          if (r.bestLapTime === 0 || lapTime < r.bestLapTime) {
+            r.bestLapTime = lapTime;
+          }
+          r.lapStartTime = crossTime;
+          r.nextCheckpoint = 0;
+          r.lap += 1;
+          if (r.isPlayer) {
+            this.events.onLapComplete?.(r.lap, this.tuning.laps, lapTime);
+            if (r.lap === this.tuning.laps) {
+              this.showBanner(`FINAL LAP // LAP ${r.lap}/${this.tuning.laps}`, 2.0);
+            } else {
+              this.showBanner(`LAP ${r.lap}/${this.tuning.laps}`, 1.6);
+            }
           }
         }
       }
+    }
+
+    if (tickFinishers.length === 0) return;
+
+    // Sort same-tick finishers by exact sub-tick crossing fraction (independent of racers array order)
+    tickFinishers.sort((a, b) => {
+      const df = a.crossFraction - b.crossFraction;
+      if (Math.abs(df) > 1e-9) return df;
+      return b.racer.totalProgress - a.racer.totalProgress;
+    });
+
+    // Commit all same-tick finish states first so standings & player rank reflect exact crossing order
+    let playerFinishedThisTick = false;
+    for (const fin of tickFinishers) {
+      const r = fin.racer;
+      const lapTime = fin.finishTime - r.lapStartTime;
+      if (r.bestLapTime === 0 || lapTime < r.bestLapTime) {
+        r.bestLapTime = lapTime;
+      }
+      r.lapStartTime = fin.finishTime;
+      r.nextCheckpoint = 0;
+      r.finished = true;
+      r.finishTime = fin.finishTime;
+      if (r.isPlayer) {
+        this.phase = 'finished';
+        this.raceTime = fin.finishTime;
+        playerFinishedThisTick = true;
+      }
+    }
+
+    const standings = this.getStandings();
+    for (const fin of tickFinishers) {
+      this.events.onRacerFinish?.(fin.racer, standings);
+    }
+    if (playerFinishedThisTick) {
+      const rank = this.getPlayerPosition();
+      this.events.onFinish?.(rank);
     }
   }
 }

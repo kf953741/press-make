@@ -23,6 +23,7 @@ import { createFixedStepPresentation, lerpPresentationAngle, lerpPresentationVal
 import * as THREE from "three";
 import { getCircuitTrack } from "../templates/unbound-nightline/src/track.js";
 import { StreetRaceSimulation } from "../templates/unbound-nightline/src/race.js";
+import { createRaceCameraController } from "../templates/unbound-nightline/src/camera.js";
 
 describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
   let root: string;
@@ -1242,5 +1243,309 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     }
     expect(maxAiYawDelta).toBeLessThanOrEqual(0.08);
     expect(maxAiDirDelta).toBeLessThanOrEqual(0.25);
+  });
+
+  it("unbound-nightline snaps chase/close camera immediately behind the car when returning from hood after a 180-degree turnaround", () => {
+    const FIXED_DT = 1 / 60;
+    const track = getCircuitTrack();
+    const camera = new THREE.PerspectiveCamera(58, 16 / 9, 0.15, 760);
+    const controller = createRaceCameraController(camera, track);
+    const tuning = {
+      laps: 2,
+      aiDifficulty: 1,
+      driftAssist: true,
+      nitroPower: 1.1,
+      roadWetness: 0.85,
+      reducedMotion: true,
+    };
+    const sim = new StreetRaceSimulation(track, tuning, 42);
+    sim.reset(42, "cruise");
+    const car = sim.player;
+
+    const syncCarDirs = () => {
+      car.forward.set(-Math.sin(car.visualYaw), 0, -Math.cos(car.visualYaw)).normalize();
+      car.right.set(Math.cos(car.visualYaw), 0, -Math.sin(car.visualYaw)).normalize();
+    };
+    syncCarDirs();
+
+    // 1. Settle in chase mode facing heading = 0 (-Z)
+    let t = 0;
+    for (let i = 0; i < 20; i++) {
+      t += FIXED_DT;
+      controller.update({
+        snap: i === 0,
+        dt: FIXED_DT,
+        renderTime: t,
+        car,
+        trackS: car.s,
+        playMode: "cruise",
+        racePhase: "cruise",
+        cameraView: "chase",
+        activeShot: "chase",
+        viewportWidth: 1280,
+        reducedMotion: true,
+      });
+    }
+    expect(camera.position.z - car.pos.z).toBeGreaterThan(5.5);
+
+    // 2. Switch to hood camera and turn car 180 degrees (now facing +Z, heading = Math.PI)
+    car.heading = Math.PI;
+    car.visualYaw = Math.PI;
+    syncCarDirs();
+    for (let i = 0; i < 15; i++) {
+      t += FIXED_DT;
+      controller.update({
+        snap: false,
+        dt: FIXED_DT,
+        renderTime: t,
+        car,
+        trackS: car.s,
+        playMode: "cruise",
+        racePhase: "cruise",
+        cameraView: "hood",
+        activeShot: "chase",
+        viewportWidth: 1280,
+        reducedMotion: true,
+      });
+    }
+
+    // 3. Switch back from hood -> chase (snap: false) and verify frame 0 + following frames stay strictly behind the tail looking forward
+    const carFwd = new THREE.Vector3(-Math.sin(car.heading), 0, -Math.cos(car.heading)).normalize();
+    const relPos = new THREE.Vector3();
+    const viewDir = new THREE.Vector3();
+    for (let frame = 0; frame < 10; frame++) {
+      t += FIXED_DT;
+      controller.update({
+        snap: false,
+        dt: FIXED_DT,
+        renderTime: t,
+        car,
+        trackS: car.s,
+        playMode: "cruise",
+        racePhase: "cruise",
+        cameraView: "chase",
+        activeShot: "chase",
+        viewportWidth: 1280,
+        reducedMotion: true,
+      });
+      relPos.subVectors(camera.position, car.pos);
+      viewDir.subVectors(controller.getLookTarget(), camera.position);
+      // Camera MUST be behind the car (~-6.5m along carFwd), NEVER in front of the nose!
+      expect(relPos.dot(carFwd)).toBeLessThan(-5.5);
+      expect(camera.position.y).toBeCloseTo(car.pos.y + 2.55, 2);
+      // Camera MUST look forward along carFwd, NEVER backward at the car's nose!
+      expect(viewDir.dot(carFwd)).toBeGreaterThan(10);
+    }
+
+    // 4. Normal chase -> close transition still interpolates smoothly (no hard snap between car-relative views)
+    t += FIXED_DT;
+    controller.update({
+      snap: false,
+      dt: FIXED_DT,
+      renderTime: t,
+      car,
+      trackS: car.s,
+      playMode: "cruise",
+      racePhase: "cruise",
+      cameraView: "close",
+      activeShot: "chase",
+      viewportWidth: 1280,
+      reducedMotion: true,
+    });
+    expect(camera.position.y).toBeLessThan(car.pos.y + 2.54);
+    expect(camera.position.y).toBeGreaterThan(car.pos.y + 2.15);
+
+    // 5. Switch to hood, flip 180 degrees back to heading = 0, then enter close camera -> immediately behind car on frame 0
+    car.heading = 0;
+    car.visualYaw = 0;
+    syncCarDirs();
+    t += FIXED_DT;
+    controller.update({
+      snap: false,
+      dt: FIXED_DT,
+      renderTime: t,
+      car,
+      trackS: car.s,
+      playMode: "cruise",
+      racePhase: "cruise",
+      cameraView: "hood",
+      activeShot: "chase",
+      viewportWidth: 1280,
+      reducedMotion: true,
+    });
+    t += FIXED_DT;
+    controller.update({
+      snap: false,
+      dt: FIXED_DT,
+      renderTime: t,
+      car,
+      trackS: car.s,
+      playMode: "cruise",
+      racePhase: "cruise",
+      cameraView: "close",
+      activeShot: "chase",
+      viewportWidth: 1280,
+      reducedMotion: true,
+    });
+    carFwd.set(-Math.sin(car.heading), 0, -Math.cos(car.heading)).normalize();
+    relPos.subVectors(camera.position, car.pos);
+    viewDir.subVectors(controller.getLookTarget(), camera.position);
+    expect(relPos.dot(carFwd)).toBeLessThan(-4.2);
+    expect(camera.position.y).toBeCloseTo(car.pos.y + 2.05, 2);
+    expect(viewDir.dot(carFwd)).toBeGreaterThan(10);
+
+    // 6. Returning from victory-orbit (finished) back to chase after heading change also snaps cleanly behind car
+    car.heading = Math.PI * 0.75;
+    car.visualYaw = car.heading;
+    syncCarDirs();
+    t += FIXED_DT;
+    controller.update({
+      snap: false,
+      dt: FIXED_DT,
+      renderTime: t,
+      car,
+      trackS: car.s,
+      playMode: "racing",
+      racePhase: "finished",
+      cameraView: "chase",
+      activeShot: "chase",
+      viewportWidth: 1280,
+      reducedMotion: true,
+    });
+    t += FIXED_DT;
+    controller.update({
+      snap: false,
+      dt: FIXED_DT,
+      renderTime: t,
+      car,
+      trackS: car.s,
+      playMode: "racing",
+      racePhase: "racing",
+      cameraView: "chase",
+      activeShot: "chase",
+      viewportWidth: 1280,
+      reducedMotion: true,
+    });
+    carFwd.set(-Math.sin(car.heading), 0, -Math.cos(car.heading)).normalize();
+    relPos.subVectors(camera.position, car.pos);
+    viewDir.subVectors(controller.getLookTarget(), camera.position);
+    expect(relPos.dot(carFwd)).toBeLessThan(-5.5);
+    expect(viewDir.dot(carFwd)).toBeGreaterThan(10);
+  });
+
+  it("unbound-nightline records accurate later finish times for trailing AI and orders same-tick finishers by exact crossing fraction", () => {
+    const FIXED_DT = 1 / 60;
+    const track = getCircuitTrack();
+    const tuning = {
+      laps: 1,
+      aiDifficulty: 1,
+      driftAssist: true,
+      nitroPower: 1.1,
+      roadWetness: 0.85,
+      reducedMotion: false,
+    };
+
+    const placeRacerNearFinish = (
+      r: StreetRaceSimulation["player"],
+      distBehindFinish: number,
+      lateral: number,
+      speed: number,
+    ) => {
+      const targetDist = tuning.laps * track.totalLength;
+      const s = track.wrapS(track.totalLength - distBehindFinish);
+      const smp = track.sampleAtS(s);
+      r.s = s;
+      r.lateral = lateral;
+      r.aiTargetLateral = lateral;
+      r.pos.copy(smp.pos).addScaledVector(smp.right, lateral);
+      r.heading = smp.heading;
+      r.visualYaw = smp.heading;
+      r.speed = speed;
+      r.lap = 1;
+      r.nextCheckpoint = track.checkpoints.length;
+      r.totalProgress = targetDist - distBehindFinish;
+      r.finished = false;
+      r.finishTime = 0;
+    };
+
+    // Part A: Player finishes first, trailing 3 AI finish later and must each record distinct strictly later finish times
+    const finishedIds: string[] = [];
+    let reportedPlayerRank = -1;
+    const simA = new StreetRaceSimulation(track, tuning, 42, {
+      onFinish(rank) {
+        reportedPlayerRank = rank;
+      },
+      onRacerFinish(racer) {
+        finishedIds.push(racer.id);
+      },
+    });
+    // Advance past 2.1s countdown into active racing
+    for (let i = 0; i < 140; i++) {
+      simA.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    }
+    expect(simA.phase).toBe("racing");
+
+    placeRacerNearFinish(simA.player, 6, 0, 62);
+    placeRacerNearFinish(simA.rivals[0]!, 45, -3.5, 58);
+    placeRacerNearFinish(simA.rivals[1]!, 95, 3.5, 56);
+    placeRacerNearFinish(simA.rivals[2]!, 150, -3.5, 54);
+
+    let playerFinishSnapshotTime = 0;
+    for (let i = 0; i < 360; i++) {
+      simA.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+      if (simA.player.finished && playerFinishSnapshotTime === 0) {
+        playerFinishSnapshotTime = simA.raceTime;
+      }
+      if (simA.racers.every((r) => r.finished)) break;
+    }
+
+    expect(reportedPlayerRank).toBe(1);
+    expect(simA.phase).toBe("finished");
+    expect(simA.racers.every((r) => r.finished)).toBe(true);
+    // Player HUD clock stays frozen at player's exact finishTime while internal elapsedRaceTime keeps ticking for AI
+    expect(simA.raceTime).toBe(simA.player.finishTime);
+    expect(simA.raceTime).toBe(playerFinishSnapshotTime);
+    expect(simA.elapsedRaceTime).toBeGreaterThan(simA.player.finishTime + 1.5);
+    // Every trailing AI gets its own strictly later finish time (never clamped to player's finishTime!)
+    expect(simA.rivals[0]!.finishTime).toBeGreaterThan(simA.player.finishTime + 0.3);
+    expect(simA.rivals[1]!.finishTime).toBeGreaterThan(simA.rivals[0]!.finishTime + 0.3);
+    expect(simA.rivals[2]!.finishTime).toBeGreaterThan(simA.rivals[1]!.finishTime + 0.3);
+    expect(finishedIds).toEqual(["player", "rival-0", "rival-1", "rival-2"]);
+
+    // Part B: Same-tick finish must rank by exact crossing fraction, independent of racers[] array order (player is index 0!)
+    let photoFinishPlayerRank = -1;
+    const photoFinishOrder: string[] = [];
+    const simB = new StreetRaceSimulation(track, tuning, 42, {
+      onFinish(rank) {
+        photoFinishPlayerRank = rank;
+      },
+      onRacerFinish(racer) {
+        photoFinishOrder.push(racer.id);
+      },
+    });
+    for (let i = 0; i < 140; i++) {
+      simB.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    }
+    expect(simB.racers[0]!.isPlayer).toBe(true);
+    expect(simB.racers[1]!.id).toBe("rival-0");
+
+    // Place rival-0 much closer to the line (0.15m behind @ 66m/s -> ~1.10m/tick -> crossFraction ~0.14)
+    // Place player further back (0.85m behind @ 60m/s -> ~1.00m/tick -> crossFraction ~0.85)
+    // Both cross on the EXACT SAME 60Hz tick, but rival-0 crosses earlier!
+    placeRacerNearFinish(simB.player, 0.85, 3.6, 60);
+    placeRacerNearFinish(simB.rivals[0]!, 0.15, -3.6, 66);
+    placeRacerNearFinish(simB.rivals[1]!, 80, -3.6, 55);
+    placeRacerNearFinish(simB.rivals[2]!, 120, 3.6, 55);
+
+    simB.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+
+    expect(simB.player.finished).toBe(true);
+    expect(simB.rivals[0]!.finished).toBe(true);
+    expect(simB.rivals[0]!.finishTime).toBeLessThan(simB.player.finishTime);
+    expect(photoFinishOrder).toEqual(["rival-0", "player"]);
+    expect(photoFinishPlayerRank).toBe(2);
+    expect(simB.getPlayerPosition()).toBe(2);
+    expect(simB.getStandings().slice(0, 2).map((r) => r.id)).toEqual(["rival-0", "player"]);
+    expect(simB.raceTime).toBe(simB.player.finishTime);
   });
 });
