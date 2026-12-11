@@ -380,6 +380,146 @@ const PROMPT_ROUTE_RULES: readonly RouteRule[] = [
   },
 ];
 
+const ROUTING_BACKGROUND_REF_RE =
+  /(?:墙上|海报|挂画|贴着|背景里|类似.*但不是|只是比喻|\b(?:poster|wallpaper|on the wall|metaphor)\b)/iu;
+
+const NEGATED_ENGINE_OR_DIM_CUE_RE =
+  /(?:不要|不用|不是|别用|别做|无需|不需|不想要|非)\s*(?:做?成?|用)?\s*(?:2d|3d|二维|三维|立体|phaser(?:\s*2d)?|three(?:\.?js)?(?:\s*3d)?|godot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?)|\b(?:not|no|without|avoid|instead\s+of|rather\s+than|don't\s+use|do\s+not\s+use|never\s+use)\s+(?:a\s+|an\s+|in\s+)?(?:2d|3d|phaser(?:\s*2d)?|three(?:\.?js)?(?:\s*3d)?|godot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?)\b/giu;
+
+const NEGATED_3D_CUE_RE =
+  /(?:不要|不用|不是|别用|别做|无需|不需|不想要|非)\s*(?:做?成?|用)?\s*(?:3d|三维|立体)|\b(?:not|no|without|avoid|instead\s+of|rather\s+than)\s+(?:a\s+|an\s+|in\s+)?3d\b/iu;
+
+const EXPLICIT_GODOT_ENGINE_RE = /\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?\b|\bgdscript\b/iu;
+const EXPLICIT_PHASER_ENGINE_RE = /\bphaser(?:\s*2d)?\b/iu;
+const EXPLICIT_THREE_ENGINE_RE =
+  /\bthree\.js\b|\bthreejs\b|\bthree-3d\b|\bwebgpu\b|(?:使用|用|选用|基于|引擎\s*[:：])\s*three\b|\b(?:use|using|build\s+(?:it\s+)?(?:with|in))\s+three\b(?:\s*3d\b|\s*engine\b|$)/iu;
+
+export const EXPLICIT_2D_DIMENSION_RE = /\b(?:godot4?\s*)?2d\b|二维/iu;
+export const EXPLICIT_3D_DIMENSION_RE = /\b(?:godot4?\s*)?3d\b|三维|立体/iu;
+
+/**
+ * Style, perspective, and classic 2D gameplay cues that strongly imply 2D (`phaser-2d`)
+ * whenever the creator did not explicitly ask for 3D or another engine.
+ */
+export const IMPLICIT_2D_STYLE_OR_GENRE_RE =
+  /像素|横版|竖屏|俯视|侧视|平面(?:游戏|视角|风格|卡通|插画|矢量)|版画|水墨|剪纸|绘本|图像小说|视觉小说|文字冒险|互动小说|书信|账簿|账册|平台跳跃|横版跳跃|肉鸽|卡牌|牌组构筑|构筑卡牌|吸血鬼幸存者|幸存者割草|弹幕|清版动作|银河恶魔城|俄罗斯方块|贪吃蛇|推箱子|消消乐|三消|连连看|扫雷|拼图|数独|华容道|合成大西瓜|棋盘|战棋|象棋|围棋|五子棋|跳棋|井字棋|国际象棋|飞行棋|桌游|大富翁|纸牌|扑克|麻将|斗地主|打砖块|弹球|接水果|找茬|塔防|放置挂机|点击放置|下落式音游|试玩广告|星门战团|\b2048\b|\bpixel(?:[ -]art)?\b|\bside[ -]?scroll(?:er|ing)?\b|\btop[ -]?down\b|\bvisual\s+novels?\b|\btext\s+adventures?\b|\binteractive\s+fiction\b|\bwatercolor\b|\bpaper[- ]cut\b|\bwoodblock\b|\bplatformer\b|\bmetroidvania\b|\broguelike\b|\broguelite\b|\bdeck[- ]?builder\b|\bcard\s+(?:games?|battlers?|roguelikes?)\b|\bbullet\s*(?:heaven|hell)\b|\bvampire\s+survivors?\b|\bsurvivors?[- ]like\b|\bshmup\b|\btetris\b|\bsnake\s+game\b|\bsokoban\b|\bmatch[- ]?3\b|\bminesweeper\b|\bjigsaw\b|\bsudoku\b|\bchess\b|\bcheckers\b|\bboard\s+games?\b|\btabletop\b|\btic[- ]?tac[- ]?toe\b|\bbreakout\b|\barkanoid\b|\bpong\b|\bpinball\b|\bsolitaire\b|\bmahjong\b|\btower\s+defense\b|\bidle\s+(?:clicker|games?)\b|\bclicker\b|\bplayable\s+ad\b|\bgatefront\s+legion\b/iu;
+
+/** Car-soccer & vehicular arena combat cues (3D arena, never closed-circuit road track). */
+const VEHICLE_ARENA_3D_RE =
+  /火箭联盟|车球|汽车足球|赛车足球|战车足球|足球赛车|撞车大赛|碰碰车(?:竞技场|大赛|对战)|载具(?:对战|竞技|格斗|战斗)|战车对战|坦克对战|坦克世界|装甲车对战|(?:汽车|赛车|载具|竞速)竞技场|\brocket\s+league\b|\bcar\s+(?:soccer|football)\b|\bsoccer\s+cars?\b|\bvehic(?:le|ular)\s+(?:combat|arena|battle|soccer)\b|\bdemolition\s+derby\b|\bbumper\s+cars?\s+arena\b|\btank\s+(?:battle|arena|combat)\b|\bworld\s+of\s+tanks\b|\bbattle\s+cars?\b|\barena\s+(?:racer|racing|soccer|derby|combat)\b/iu;
+
+/**
+ * Authoritative bilingual natural-3D genre, perspective, and iconic 3D IP cues shared by BOTH
+ * `routePromptToArchetype` (`@pressmake/protocol`) and `planFastFirstPlayable` (`@pressmake/studio-host`).
+ */
+export const NATURAL_3D_CUE_PATTERNS: readonly RegExp[] = [
+  // Camera / 3D perspective
+  /第一人称|第三人称|追尾视角|越肩视角|驾驶舱视角|环绕视角|\b(?:first|third|1st|3rd)[- ]person\b|\bover[- ]the[- ]shoulder\b|\bchase\s*cam(?:era)?\b|\bcockpit\s*view\b|\bfree[- ]cam\b/iu,
+  // Car soccer & vehicular arena combat
+  VEHICLE_ARENA_3D_RE,
+  // Racing, driving, extreme snow/skate, and watercraft
+  /滑雪|滑沙|滑翔|单板|雪山速降|速降|翼装飞行|极限滑板|滑板公园|赛车|飙车|超跑|极品飞车|跑跑卡丁车|马里奥赛车|卡丁车|卡丁|极限竞速|地平线.*(?:赛车|竞速)|方程式赛车|拉力赛|越野(?:车|赛|竞速|驾驶)?|漂移|摩托车|机车竞速|摩托竞速|竞速|计时赛|公路赛|街头赛|驾驶模拟|模拟驾驶|卡车模拟|公交模拟|水翼(?:艇|竞速)?|快艇|摩托艇|赛艇|皮划艇|冲浪|划船|摆渡|小艇|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b|\bneed\s+for\s+speed\b|\bforza\b|\bgran\s+turismo\b|\bformula\s*1\b|\b(?:street|drift|car|circuit|rally|arcade|off[- ]?road|moto|motorcycle|bike|boat|jet[- ]?ski|speed[- ]?boat)\s*rac(?:e[rs]?|ing)\b|\brace\s*cars?\b|\bdrifting\b|\bdrift\s+(?:game|challenge|king|arena)\b|\boff[- ]?road\s+(?:driving|truck|jeep|sim(?:ulator)?)\b|\bmotorcycle\b|\bmotocross\b|\bsuperbike\b|\bdriving\s+sim(?:ulator)?\b|\btruck\s+sim(?:ulator)?\b|\bsnowboard(?:ing|s)?\b|\bski(?:ing|s)?\b|\bdownhill\b|\bskateboard(?:ing)?\s+(?:park|sim|game)\b|\bhydrofoils?\b|\bspeedboats?\b|\bjet[- ]?skis?\b|\bpowerboats?\b|\bocean\s+surf(?:ing)?\b/iu,
+  // Ball sports & stadium / arena venues
+  /足球|篮球|网球|羽毛球|乒乓球|排球|棒球|橄榄球|冰球|高尔夫|保龄球|台球|桌球|斯诺克|点球大战|街头篮球|球场|体育场|体育馆|竞技场|角斗场|\bsoccer\b|\bfootball\b|\bbasketball\b|\btennis\b|\bbadminton\b|\bping[- ]?pong\b|\btable\s+tennis\b|\bvolleyball\b|\bbaseball\b|\brugby\b|\bhockey\b|\bgolf\b|\bbowling\b|\bbilliards?\b|\bsnooker\b|\bpool\s+(?:table|hall|game|cue)\b|\bstadium\b|\bballpark\b|\bsports?\s+arena\b|\bcolosseum\b|\bgladiator\s+arena\b|\bfifa\b|\bnba\b/iu,
+  // Shooters (FPS/TPS/Battle Royale), mecha, flight & air/space combat
+  /吃鸡|大逃杀|绝地求生|和平精英|第一人称射击|第三人称射击|战术射击|英雄射击|枪战|狙击手|狙击精英|反恐精英|穿越火线|守望先锋|无畏契约|使命召唤|彩虹六号|逃离塔科夫|暗区突围|三角洲行动|喷射战士|斯普拉遁|堡垒之夜|机甲|高达|装甲核心|泰坦陨落|空战|飞行模拟|模拟飞行|飞行(?:游戏|竞速|特技|驾驶)|战斗机|战机空战|太空战机|星际战机|太空狗斗|无人机竞速|穿越机|直升机|开飞机|驾驶飞机|皇牌空战|战争雷霆|\bfps\b|\btps\b|\bfirst[- ]person\s+shoot(?:er|ing)\b|\bthird[- ]person\s+shoot(?:er|ing)\b|\btactical\s+shoot(?:er|ing)\b|\bhero\s+shoot(?:er|ing)\b|\bbattle\s+royale\b|\bpubg\b|\bfortnite\b|\bapex\s+legends\b|\bvalorant\b|\boverwatch\b|\bcounter[- ]?strike\b|\bcs2\b|\bcsgo\b|\bcall\s+of\s+duty\b|\bdoom\b|\bhalo\b|\bquake\b|\bsplatoon\b|\bsniper\s+(?:game|sim(?:ulator)?|elite|mission|shooter)\b|\bextraction\s+shooter\b|\bmecha?\b|\bgundam\b|\barmored\s+core\b|\btitanfall\b|\bdogfight(?:ing|s)?\b|\bair\s+combat\b|\baerial\s+combat\b|\bflight\s+sim(?:ulator|ulation)?\b|\bfighter\s+jet\b|\bspace\s+(?:fighter|combat|dogfight|sim(?:ulator)?)\b|\bstarfighter\b|\bdrone\s+rac(?:e[rs]?|ing)\b|\bfpv\s+drone\b|\bace\s+combat\b|\bhelicopter\s+(?:sim(?:ulator)?|combat|flight)\b/iu,
+  // 3D runners, MOBA, action RPG / soulslike, open-world & voxel sandbox IPs
+  /地铁跑酷|神庙逃亡|镜之边缘|糖豆人|蛋仔派对|人类一败涂地|猛兽派对|动物派对|王者荣耀|英雄联盟|刀塔|原神|鸣潮|塞尔达|旷野之息|王国之泪|黑神话|艾尔登法环|黑暗之魂|黑魂|只狼|魂类|类魂|怪物猎人|鬼泣|战神|刺客信条|侠盗猎车|赛博朋克\s*2077|荒野大镖客|开放世界|沙盒建造|方块建造|体素(?:世界|沙盒|建造|竞技场)|我的世界|迷你世界|罗布乐思|乐高世界|生存建造|无人深空|深海迷航|幻兽帕鲁|太空工程师|城市天际线|\bsubway\s+surfers?\b|\btemple\s+run\b|\bmirror'?s\s+edge\b|\bfall\s+guys\b|\bhuman\s+fall\s+flat\b|\bparty\s+animals\b|\bgang\s+beasts\b|\bmoba\b|\bleague\s+of\s+legends\b|\bdota\s*2?\b|\bhonor\s+of\s+kings\b|\barena\s+of\s+valor\b|\bgenshin(?:\s+impact)?\b|\bzelda\b|\bsouls[- ]?like\b|\bdark\s+souls\b|\belden\s+ring\b|\bsekiro\b|\bmonster\s+hunter\b|\bcyberpunk\s*2077\b|\bopen[- ]world\b|\bminecraft\b|\broblox\b|\bvoxel\s+(?:sandbox|world|builder|craft(?:ing)?|arena|game)\b|\bsandbox\s+(?:builder|building|survival|world)\b|\bsubnautica\b|\bpalworld\b|\bgta\b|\bgrand\s+theft\s+auto\b|\bcities\s+skylines\b/iu,
+  // Tactile 3D craft & miniature diorama genres (parity with FastFirstPlayableDirector)
+  /座钟|陶轮|陶艺|黏土|粘土|金缮|高架|屋顶.*送信|月面|星轨|折纸.*小岛|机关盒|\bpottery\b|\bclay\s+wheel\b|\bkintsugi\b|\bclockwork\b|\bpuzzle\s+box\b|\bmoon\s+rover\b/iu,
+];
+
+export function matchesNatural3DCue(text: string): boolean {
+  return NATURAL_3D_CUE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export function detectPromptExplicitEngine(text: string): StudioEngineId | undefined {
+  if (EXPLICIT_GODOT_ENGINE_RE.test(text)) return "godot-4";
+  if (EXPLICIT_PHASER_ENGINE_RE.test(text)) return "phaser-2d";
+  if (EXPLICIT_THREE_ENGINE_RE.test(text)) return "three-3d";
+  return undefined;
+}
+
+function extractPositiveRoutingText(prompt: string): string {
+  return prompt
+    .replace(NEGATED_ENGINE_OR_DIM_CUE_RE, " ")
+    .split(/[，。；！？,;!?\n]+/u)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length > 0 && !ROUTING_BACKGROUND_REF_RE.test(clause))
+    .join("，");
+}
+
+export interface PromptEngineDimensionIntent {
+  readonly explicitEngine?: StudioEngineId;
+  readonly explicitDimension?: "2d" | "3d";
+  readonly implicit2D: boolean;
+  readonly natural3D: boolean;
+  readonly dimension: "2d" | "3d";
+  readonly engineId: StudioEngineId;
+}
+
+/**
+ * Single authoritative 2D/3D engine & dimension classifier shared by both
+ * `routePromptToArchetype` (`@pressmake/protocol`) and `planFastFirstPlayable` (`@pressmake/studio-host`).
+ *
+ * Priority:
+ * 1. Explicit engine (`preferredEngineId` / `explicitEngine` / Godot / Phaser / Three.js)
+ * 2. Explicit dimension (`2D`/`二维` vs `3D`/`三维`/`立体`, honoring explicit 3D negation)
+ * 3. `force3D` (e.g. verified 3D offline pilot match)
+ * 4. Implicit 2D style, perspective, or classic 2D genre (`像素`, `横版`, `俯视`, `卡牌`, `消消乐`, ...)
+ * 5. Natural 3D genre, perspective, or iconic 3D IP (`火箭联盟`, `Rocket League`, `地铁跑酷`, `空战`, `MOBA`, ...)
+ * 6. Fallback `"2d"` / `"phaser-2d"` for unspecified abstract/UI/2D prompts
+ */
+export function classifyPromptEngineAndDimension(
+  prompt: string,
+  opts?: {
+    readonly preferredEngineId?: StudioEngineId;
+    readonly explicitEngine?: StudioEngineId;
+    readonly rawPrompt?: string;
+    readonly force3D?: boolean;
+  },
+): PromptEngineDimensionIntent {
+  const rawSource = opts?.rawPrompt ?? prompt;
+  const effectiveText = opts?.rawPrompt !== undefined ? prompt.trim() : extractPositiveRoutingText(prompt);
+
+  const detectedEngine = detectPromptExplicitEngine(effectiveText);
+  const explicitEngine = opts?.preferredEngineId ?? opts?.explicitEngine ?? detectedEngine;
+
+  const hasExplicit2D = EXPLICIT_2D_DIMENSION_RE.test(effectiveText);
+  const hasExplicit3D = EXPLICIT_3D_DIMENSION_RE.test(effectiveText);
+  const negated3D = NEGATED_3D_CUE_RE.test(rawSource);
+  const explicitDimension: "2d" | "3d" | undefined =
+    hasExplicit2D && !hasExplicit3D ? "2d"
+    : hasExplicit3D && !hasExplicit2D ? "3d"
+    : hasExplicit2D ? "2d"
+    : undefined;
+
+  const implicit2D = IMPLICIT_2D_STYLE_OR_GENRE_RE.test(effectiveText);
+  const natural3D = matchesNatural3DCue(effectiveText);
+
+  const dimension: "2d" | "3d" = (() => {
+    if (explicitEngine === "phaser-2d") return "2d";
+    if (explicitEngine === "three-3d") return "3d";
+    if (explicitDimension) return explicitDimension;
+    if (negated3D && !hasExplicit3D) return "2d";
+    if (opts?.force3D) return "3d";
+    if (implicit2D) return "2d";
+    if (natural3D) return "3d";
+    return "2d";
+  })();
+
+  const engineId: StudioEngineId = explicitEngine ?? (dimension === "3d" ? "three-3d" : "phaser-2d");
+
+  return {
+    ...(explicitEngine ? { explicitEngine } : {}),
+    ...(explicitDimension ? { explicitDimension } : {}),
+    implicit2D,
+    natural3D,
+    dimension,
+    engineId,
+  };
+}
+
 /**
  * Deterministic one-sentence prompt router: maps a creator's natural-language prompt
  * to a potentially useful mechanic and engine. Project initialization independently resolves original versus remix.
@@ -389,15 +529,17 @@ export function routePromptToArchetype(
   opts?: { preferredEngineId?: StudioEngineId; preferIndependent3DRuntime?: boolean; preferThreeRuntime?: boolean },
 ): PromptRouteDecision {
   const text = prompt.trim();
-  const dimension = /\b(?:godot4?\s*)?2d\b|二维/i.test(text) ? 2 : /\b(?:godot4?\s*)?3d\b|三维|立体/i.test(text) ? 3 : undefined;
-  const implicit2D = /像素|横版|肉鸽|文字冒险|图像小说|卡牌|棋盘|账簿|解谜绘本|\b(?:visual novels?|card games?|text adventures?|board games?)\b|\bpixel(?:[ -]art)?\b|\bplatformer\b|\bside[ -]?scroll|\broguelike\b|\bbullet\s*heaven\b/i.test(text);
-  const engine = opts?.preferredEngineId ?? (/\bgodot(?:\s*4(?:\.\d+)?)?(?:\s*[23]d)?\b|\bgdscript\b/i.test(text) ? "godot-4"
-    : /\bphaser\b/i.test(text) ? "phaser-2d" : /\bthree(?:\.js)?\b|\bwebgpu\b/i.test(text) ? "three-3d"
-    : dimension === 3 ? "three-3d" : dimension === 2 || implicit2D ? "phaser-2d" : undefined);
-  const wants3D = dimension === 3 || /滑雪|滑沙|滑翔|赛车|飙车|超跑|极品飞车|水翼竞速|卡丁|跑跑卡丁车|马里奥赛车|第一人称|第三人称|开放世界|追尾视角|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\b/i.test(text);
+  const intent = classifyPromptEngineAndDimension(text, {
+    ...(opts?.preferredEngineId ? { preferredEngineId: opts.preferredEngineId } : {}),
+  });
+  const dimension = intent.explicitDimension === "2d" ? 2 : intent.explicitDimension === "3d" ? 3 : undefined;
+  const engine =
+    intent.explicitEngine ??
+    (intent.dimension === "3d" ? "three-3d" : intent.explicitDimension === "2d" || intent.implicit2D ? "phaser-2d" : undefined);
+  const wants3D = intent.dimension === "3d";
   const wantsPortrait = /9:16|竖屏|试玩广告|单指/i.test(text);
 
-  if ((!engine || engine === "three-3d") && dimension !== 2) {
+  if ((!engine || engine === "three-3d") && dimension !== 2 && !VEHICLE_ARENA_3D_RE.test(text)) {
     const street = text.match(/跑跑卡丁车|卡丁车|马里奥赛车|极品飞车|赛车|飙车|漂移.*氮气|氮气.*漂移|\bkart\s*rider\b|\bkartrider\b|\bmario\s*kart\b|\bgo[- ]?karts?\b|\bkart(?:ing|s)?\s*(?:rac(?:e[rs]?|ing)|drift|game)?\b|\bneed\s*for\s*speed\b|\b(?:street|drift|car)\s*rac(?:e[rs]?|ing)\b|\brace\s*cars?\b/gi) ?? [];
     const streetDetails = text.match(/超跑|卡丁|\bnfs\b|\bsupercars?\b|\bnitro\b|\basphalt\b|\bkarts?\b/gi) ?? [];
     const ocean = text.match(/水翼(?:艇|竞速)?|海上.*冲浪|\bhydrofoils?\b|\btidebreaker\b|\bocean\s*surf(?:ing)?\b|\bwave[ -]rid(?:e[rs]?|ing)\b/gi) ?? [];
