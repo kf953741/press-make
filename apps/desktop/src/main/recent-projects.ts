@@ -45,6 +45,7 @@ export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
   "reedlight-post": "tpl-reedlight-post.webp",
   "sand-kite-rescue": "tpl-sand-kite-rescue.webp",
   "toy-warehouse-night-race": "tpl-toy-warehouse-night-race.webp",
+  "unbound-nightline": "tpl-unbound-nightline.webp",
   "lantern-hopper": "tpl-lantern-hopper.webp",
   "puzzle-room-3d": "tpl-puzzle-room-3d.webp",
   "forward-plus-3d": "tpl-forward-plus-3d.webp",
