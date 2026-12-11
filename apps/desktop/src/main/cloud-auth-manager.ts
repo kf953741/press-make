@@ -28,6 +28,7 @@ export const CLOUD_SESSION_STORAGE_FILENAME = "cloud-session.enc.json" as const;
 export const CLOUD_SESSION_SECRET_KEY = "pressmake-cloud-session" as const;
 
 const DEFAULT_LOGIN_TTL_MS = 5 * 60_000;
+const DEFAULT_AUTH_STATUS_CACHE_TTL_MS = 15_000;
 const LOOPBACK_HOST = "127.0.0.1";
 const LOOPBACK_CALLBACK_PATH = "/auth/callback";
 
@@ -66,6 +67,7 @@ export interface CloudAuthManagerOptions {
   readonly openExternal?: (url: string) => Promise<void>;
   readonly fetchImpl?: typeof fetch;
   readonly loginTtlMs?: number;
+  readonly authStatusCacheTtlMs?: number;
   readonly bindLoopback?: boolean;
   readonly onAuthStatusChanged?: (status: CloudDesktopAuthStatus) => void;
 }
@@ -204,11 +206,29 @@ export class CloudAuthManager {
   private readonly openExternal: (url: string) => Promise<void>;
   private readonly fetchImpl?: typeof fetch;
   private readonly loginTtlMs: number;
+  private readonly authStatusCacheTtlMs: number;
   private readonly bindLoopback: boolean;
   private readonly onAuthStatusChanged?: (status: CloudDesktopAuthStatus) => void;
 
   private pendingLogin: PendingDesktopLogin | null = null;
   private cachedAccessToken: string | null = null;
+  private cachedSession: StoredCloudSessionRecord | null = null;
+  private inFlightSessionRead: {
+    readonly version: number;
+    readonly promise: Promise<StoredCloudSessionRecord | null>;
+  } | null = null;
+  private verifiedStatusCache: {
+    readonly status: CloudDesktopAuthStatus;
+    readonly portalOrigin: string;
+    readonly accessToken: string;
+    readonly sessionVersion: number;
+    readonly verifiedAtMs: number;
+  } | null = null;
+  private inFlightAuthStatus: {
+    readonly sessionVersion: number;
+    readonly portalOrigin: string;
+    readonly promise: Promise<CloudDesktopAuthStatus>;
+  } | null = null;
   private explicitPortalOrigin: string | null = null;
 
   constructor(options: CloudAuthManagerOptions) {
@@ -219,10 +239,19 @@ export class CloudAuthManager {
       this.fetchImpl = options.fetchImpl;
     }
     this.loginTtlMs = Math.max(5_000, options.loginTtlMs ?? DEFAULT_LOGIN_TTL_MS);
+    this.authStatusCacheTtlMs = Math.max(
+      0,
+      options.authStatusCacheTtlMs ?? DEFAULT_AUTH_STATUS_CACHE_TTL_MS,
+    );
     this.bindLoopback = options.bindLoopback !== false;
     if (options.onAuthStatusChanged) {
       this.onAuthStatusChanged = options.onAuthStatusChanged;
     }
+  }
+
+  invalidateAuthStatusCache(): void {
+    this.verifiedStatusCache = null;
+    this.inFlightAuthStatus = null;
   }
 
   getConfiguredPortalOrigin(override?: string): string {
@@ -234,25 +263,54 @@ export class CloudAuthManager {
   }
 
   private async readStoredSession(requireReadable = false): Promise<StoredCloudSessionRecord | null> {
-    try {
-      const available = await this.secretStore.isEncryptionAvailable();
-      if (!available) {
-        if (requireReadable) throw new Error("Cloud secure storage unavailable");
-        return null;
-      }
-      const raw = await this.secretStore.getSecret(CLOUD_SESSION_SECRET_KEY);
-      if (!raw) return null;
-      const parsed = parseStoredSessionRecord(raw);
-      if (!parsed) {
-        if (requireReadable) throw new Error("Stored cloud session is unreadable");
-        return null;
-      }
-      this.cachedAccessToken = parsed.accessToken;
-      return parsed;
-    } catch (error) {
-      if (requireReadable) throw error;
-      return null;
+    if (!requireReadable && this.cachedSession !== null) {
+      return this.cachedSession;
     }
+    if (
+      !requireReadable &&
+      this.inFlightSessionRead !== null &&
+      this.inFlightSessionRead.version === this.sessionVersion
+    ) {
+      return this.inFlightSessionRead.promise;
+    }
+
+    const startVersion = this.sessionVersion;
+    const runRead = async (): Promise<StoredCloudSessionRecord | null> => {
+      try {
+        const available = await this.secretStore.isEncryptionAvailable();
+        if (!available) {
+          if (requireReadable) throw new Error("Cloud secure storage unavailable");
+          return null;
+        }
+        const raw = await this.secretStore.getSecret(CLOUD_SESSION_SECRET_KEY);
+        if (!raw) return null;
+        const parsed = parseStoredSessionRecord(raw);
+        if (!parsed) {
+          if (requireReadable) throw new Error("Stored cloud session is unreadable");
+          return null;
+        }
+        this.cachedAccessToken = parsed.accessToken;
+        if (this.sessionVersion === startVersion) {
+          this.cachedSession = parsed;
+        }
+        return parsed;
+      } catch (error) {
+        if (requireReadable) throw error;
+        return null;
+      }
+    };
+
+    if (requireReadable) {
+      return runRead();
+    }
+
+    const promise = runRead().finally(() => {
+      if (this.inFlightSessionRead?.promise === promise) {
+        this.inFlightSessionRead = null;
+      }
+    });
+    this.inFlightSessionRead = { version: startVersion, promise };
+    return promise;
   }
 
   private sessionWrite: Promise<unknown> = Promise.resolve();
@@ -268,9 +326,15 @@ export class CloudAuthManager {
   private async saveStoredSession(record: StoredCloudSessionRecord, isCurrent: () => boolean, replace = true): Promise<boolean> {
     return this.queueSessionWrite(async () => {
       if (!isCurrent()) return false;
-      if (replace) this.sessionVersion += 1;
+      if (replace) {
+        this.sessionVersion += 1;
+        this.verifiedStatusCache = null;
+        this.inFlightAuthStatus = null;
+        this.inFlightSessionRead = null;
+      }
       await this.secretStore.setSecret(CLOUD_SESSION_SECRET_KEY, JSON.stringify(record));
       this.cachedAccessToken = record.accessToken;
+      this.cachedSession = record;
       return true;
     });
   }
@@ -279,6 +343,10 @@ export class CloudAuthManager {
     await this.queueSessionWrite(async () => {
       if (this.sessionVersion !== version) return;
       this.sessionVersion += 1;
+      this.cachedSession = null;
+      this.verifiedStatusCache = null;
+      this.inFlightAuthStatus = null;
+      this.inFlightSessionRead = null;
       await this.secretStore.deleteSecret(CLOUD_SESSION_SECRET_KEY);
     });
   }
@@ -616,6 +684,15 @@ export class CloudAuthManager {
           quotas: record.quotas,
           expiresAt: record.expiresAt,
         };
+        if (this.authStatusCacheTtlMs > 0) {
+          this.verifiedStatusCache = {
+            status,
+            portalOrigin: record.portalOrigin,
+            accessToken: record.accessToken,
+            sessionVersion: this.sessionVersion,
+            verifiedAtMs: Date.now(),
+          };
+        }
         this.onAuthStatusChanged?.(status);
         return status;
       } catch (err) {
@@ -635,7 +712,10 @@ export class CloudAuthManager {
     return runExchange;
   }
 
-  async getAuthStatus(opts?: { readonly verifyRemote?: boolean }): Promise<CloudDesktopAuthStatus> {
+  async getAuthStatus(opts?: {
+    readonly verifyRemote?: boolean;
+    readonly forceRemote?: boolean;
+  }): Promise<CloudDesktopAuthStatus> {
     await this.sessionWrite;
     const version = this.sessionVersion;
     const activePortalOrigin = this.getConfiguredPortalOrigin();
@@ -647,75 +727,135 @@ export class CloudAuthManager {
       expiresAt: null,
     };
 
-    const stored = await this.readStoredSession();
-    if (!stored) {
-      return signedOut;
+    if (
+      !opts?.forceRemote &&
+      this.authStatusCacheTtlMs > 0 &&
+      this.verifiedStatusCache !== null &&
+      this.verifiedStatusCache.sessionVersion === version &&
+      this.verifiedStatusCache.portalOrigin === activePortalOrigin &&
+      this.cachedSession?.accessToken === this.verifiedStatusCache.accessToken &&
+      Date.now() - this.verifiedStatusCache.verifiedAtMs < this.authStatusCacheTtlMs &&
+      this.verifiedStatusCache.status.expiresAt !== null &&
+      !isIsoExpired(this.verifiedStatusCache.status.expiresAt)
+    ) {
+      return this.verifiedStatusCache.status;
     }
-    if (stored.portalOrigin !== activePortalOrigin) {
-      return signedOut;
+
+    if (
+      opts?.verifyRemote !== false &&
+      !opts?.forceRemote &&
+      this.inFlightAuthStatus !== null &&
+      this.inFlightAuthStatus.sessionVersion === version &&
+      this.inFlightAuthStatus.portalOrigin === activePortalOrigin
+    ) {
+      return this.inFlightAuthStatus.promise;
     }
-    if (isIsoExpired(stored.expiresAt)) {
-      await this.clearStoredSession(version);
-      return signedOut;
-    }
+
+    const resolveStatus = async (): Promise<CloudDesktopAuthStatus> => {
+      const stored = await this.readStoredSession();
+      if (!stored) {
+        return signedOut;
+      }
+      if (stored.portalOrigin !== activePortalOrigin) {
+        return signedOut;
+      }
+      if (isIsoExpired(stored.expiresAt)) {
+        await this.clearStoredSession(version);
+        return signedOut;
+      }
+
+      if (opts?.verifyRemote === false) {
+        return {
+          signedIn: true,
+          portalOrigin: stored.portalOrigin,
+          user: stored.user,
+          quotas: stored.quotas,
+          expiresAt: stored.expiresAt,
+        };
+      }
+
+      try {
+        const me = await verifySession({
+          portalOrigin: stored.portalOrigin,
+          accessToken: stored.accessToken,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
+        if (!me.authenticated) {
+          await this.clearStoredSession(version);
+          return signedOut;
+        }
+        const metadataUnchanged =
+          stored.expiresAt === me.expiresAt &&
+          JSON.stringify(stored.user) === JSON.stringify(me.user) &&
+          JSON.stringify(stored.quotas) === JSON.stringify(me.quotas);
+        const updatedRecord: StoredCloudSessionRecord = metadataUnchanged
+          ? stored
+          : {
+              ...stored,
+              user: me.user,
+              quotas: me.quotas,
+              expiresAt: me.expiresAt,
+              updatedAt: new Date().toISOString(),
+            };
+        if (!metadataUnchanged) {
+          const saved = await this.saveStoredSession(
+            updatedRecord,
+            () => version === this.sessionVersion,
+            false,
+          ).catch(() => true);
+          if (!saved) return this.getAuthStatus({ verifyRemote: false });
+        }
+        const verifiedStatus: CloudDesktopAuthStatus = {
+          signedIn: true,
+          portalOrigin: updatedRecord.portalOrigin,
+          user: updatedRecord.user,
+          quotas: updatedRecord.quotas,
+          expiresAt: updatedRecord.expiresAt,
+        };
+        if (version === this.sessionVersion && this.authStatusCacheTtlMs > 0) {
+          this.verifiedStatusCache = {
+            status: verifiedStatus,
+            portalOrigin: updatedRecord.portalOrigin,
+            accessToken: updatedRecord.accessToken,
+            sessionVersion: version,
+            verifiedAtMs: Date.now(),
+          };
+        }
+        return verifiedStatus;
+      } catch (err) {
+        if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
+        if (
+          err instanceof PressMakeCloudApiError &&
+          (err.code === "UNAUTHORIZED" ||
+            err.code === "SESSION_EXPIRED" ||
+            err.code === "ACCOUNT_SUSPENDED")
+        ) {
+          await this.clearStoredSession(version);
+          return signedOut;
+        }
+        // Preserve local session across transient offline/network blips.
+        return {
+          signedIn: true,
+          portalOrigin: stored.portalOrigin,
+          user: stored.user,
+          quotas: stored.quotas,
+          expiresAt: stored.expiresAt,
+        };
+      }
+    };
 
     if (opts?.verifyRemote === false) {
-      return {
-        signedIn: true,
-        portalOrigin: stored.portalOrigin,
-        user: stored.user,
-        quotas: stored.quotas,
-        expiresAt: stored.expiresAt,
-      };
+      return resolveStatus();
     }
 
-    try {
-      const me = await verifySession({
-        portalOrigin: stored.portalOrigin,
-        accessToken: stored.accessToken,
-        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-      });
-      if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
-      if (!me.authenticated) {
-        await this.clearStoredSession(version);
-        return signedOut;
+    const promise = resolveStatus().finally(() => {
+      if (this.inFlightAuthStatus?.promise === promise) {
+        this.inFlightAuthStatus = null;
       }
-      const updatedRecord: StoredCloudSessionRecord = {
-        ...stored,
-        user: me.user,
-        quotas: me.quotas,
-        expiresAt: me.expiresAt,
-        updatedAt: new Date().toISOString(),
-      };
-      const saved = await this.saveStoredSession(updatedRecord, () => version === this.sessionVersion, false).catch(() => true);
-      if (!saved) return this.getAuthStatus({ verifyRemote: false });
-      return {
-        signedIn: true,
-        portalOrigin: updatedRecord.portalOrigin,
-        user: updatedRecord.user,
-        quotas: updatedRecord.quotas,
-        expiresAt: updatedRecord.expiresAt,
-      };
-    } catch (err) {
-      if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
-      if (
-        err instanceof PressMakeCloudApiError &&
-        (err.code === "UNAUTHORIZED" ||
-          err.code === "SESSION_EXPIRED" ||
-          err.code === "ACCOUNT_SUSPENDED")
-      ) {
-        await this.clearStoredSession(version);
-        return signedOut;
-      }
-      // Preserve local session across transient offline/network blips.
-      return {
-        signedIn: true,
-        portalOrigin: stored.portalOrigin,
-        user: stored.user,
-        quotas: stored.quotas,
-        expiresAt: stored.expiresAt,
-      };
-    }
+    });
+    this.inFlightAuthStatus = { sessionVersion: version, portalOrigin: activePortalOrigin, promise };
+    return promise;
   }
 
   /**
@@ -751,12 +891,18 @@ export class CloudAuthManager {
   }
 
   async logout(): Promise<{ readonly ok: true }> {
+    const prevCached = this.cachedSession;
     this.loginGeneration += 1;
     this.sessionVersion += 1;
+    this.cachedSession = null;
+    this.verifiedStatusCache = null;
+    this.inFlightAuthStatus = null;
+    this.inFlightSessionRead = null;
     this.teardownPendingLogin();
     const stored = await this.queueSessionWrite(async () => {
-      const current = await this.readStoredSession();
+      const current = prevCached ?? (await this.readStoredSession());
       await this.secretStore.deleteSecret(CLOUD_SESSION_SECRET_KEY);
+      this.cachedSession = null;
       return current;
     });
     if (stored) {
@@ -781,5 +927,9 @@ export class CloudAuthManager {
     this.loginGeneration += 1;
     this.teardownPendingLogin();
     this.cachedAccessToken = null;
+    this.cachedSession = null;
+    this.verifiedStatusCache = null;
+    this.inFlightAuthStatus = null;
+    this.inFlightSessionRead = null;
   }
 }

@@ -2092,4 +2092,99 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       controller.dispose();
     }
   });
+
+  it("coalesces parallel secret reads, caches verified auth status within TTL, skips unchanged writes, and invalidates on logout/publish", async () => {
+    const accessToken = "pm_cache_perf_bearer_token_1234567890ab";
+    let authMeCount = 0;
+    const authMeGate = Promise.withResolvers<void>();
+    let holdAuthMe = true;
+
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const urlStr = String(input);
+      if (urlStr.endsWith(CLOUD_API_ROUTES.authMe)) {
+        authMeCount += 1;
+        if (holdAuthMe) {
+          await authMeGate.promise;
+        }
+        return Response.json(
+          cloudOk({
+            authenticated: true as const,
+            user: SAMPLE_USER,
+            quotas: SAMPLE_QUOTAS,
+            expiresAt: "2027-12-06T00:00:00.000Z",
+          }),
+        );
+      }
+      if (urlStr.endsWith(CLOUD_API_ROUTES.authLogout)) {
+        return Response.json(cloudOk({ loggedOut: true as const }));
+      }
+      return Response.json(cloudFail("INVALID_REQUEST", "Unexpected route"), { status: 404 });
+    });
+
+    const baseStore = new InMemorySecretStore();
+    await baseStore.setSecret(
+      "pressmake-cloud-session",
+      JSON.stringify({
+        schemaVersion: 1,
+        portalOrigin: "https://play.bigsmart.cc",
+        accessToken,
+        expiresAt: "2027-12-06T00:00:00.000Z",
+        user: SAMPLE_USER,
+        quotas: SAMPLE_QUOTAS,
+        updatedAt: "2026-12-06T12:00:00.000Z",
+      }),
+    );
+
+    const getSecretSpy = vi.spyOn(baseStore, "getSecret");
+    const setSecretSpy = vi.spyOn(baseStore, "setSecret");
+
+    const manager = new CloudAuthManager({
+      secretStore: baseStore,
+      env: { PRESSMAKE_CLOUD_PORTAL_ORIGIN: "https://play.bigsmart.cc" },
+      fetchImpl,
+      bindLoopback: false,
+      authStatusCacheTtlMs: 30_000,
+    });
+
+    try {
+      // 1. Concurrent getAuthStatus + getAuthStatus + getActiveCredentials coalesce into 1 secret read + 1 /auth/me call
+      const pAuth1 = manager.getAuthStatus();
+      const pAuth2 = manager.getAuthStatus();
+      const pCreds = manager.getActiveCredentials();
+      const creds = await pCreds;
+      expect(creds?.accessToken).toBe(accessToken);
+      expect(getSecretSpy).toHaveBeenCalledTimes(1);
+
+      holdAuthMe = false;
+      authMeGate.resolve();
+      const [status1, status2] = await Promise.all([pAuth1, pAuth2]);
+      expect(status1.signedIn).toBe(true);
+      expect(status2.signedIn).toBe(true);
+      expect(authMeCount).toBe(1);
+      // Unchanged user/quotas/expiresAt MUST NOT trigger redundant Keychain re-encryption + fsync
+      expect(setSecretSpy).toHaveBeenCalledTimes(0);
+
+      // 2. Subsequent getAuthStatus & getActiveCredentials within TTL use memory caches (0 extra secret reads, 0 extra /auth/me)
+      const cachedStatus = await manager.getAuthStatus();
+      const cachedCreds = await manager.getActiveCredentials();
+      expect(cachedStatus.signedIn).toBe(true);
+      expect(cachedCreds?.accessToken).toBe(accessToken);
+      expect(getSecretSpy).toHaveBeenCalledTimes(1);
+      expect(authMeCount).toBe(1);
+
+      // 3. Explicit cache invalidation (e.g. after publish/unpublish) triggers a fresh remote check
+      manager.invalidateAuthStatusCache();
+      await manager.getAuthStatus();
+      expect(authMeCount).toBe(2);
+      expect(getSecretSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Logout clears both decrypted session cache and verified status cache immediately
+      await manager.logout();
+      const afterLogout = await manager.getAuthStatus();
+      expect(afterLogout.signedIn).toBe(false);
+      expect(await manager.getActiveCredentials()).toBeNull();
+    } finally {
+      manager.dispose();
+    }
+  });
 });

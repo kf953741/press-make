@@ -9,12 +9,18 @@ import {
   type CloudDesktopFetchFeedRequest,
   type CloudDesktopPortalOriginInfo,
   type CloudFeedPrimarySort,
+  type CloudFeedResponse,
   type CloudFeedTimeRange,
   type CloudOriginConfigInput,
   type CloudSupportedEngineId,
   type PressMakeCloudDesktopBridge,
 } from "@pressmake/cloud-contract";
 import type { I18nKey, I18nParams } from "../i18n.js";
+import {
+  readCachedCommunityPublicFeed,
+  writeCachedCommunityPublicFeed,
+  type CommunityFeedCacheStorage,
+} from "./community-feed-cache.js";
 import {
   createEyeIcon,
   createHeartIcon,
@@ -27,6 +33,8 @@ import {
   lockCommunityLike,
   type CloudCommunityEngagementPatch,
 } from "./community-player-modal.js";
+
+const DEFAULT_PUBLIC_FEED_REVALIDATE_MS = 30_000;
 
 export interface CloudCommunityGalleryViewOptions {
   readonly container: HTMLElement | null;
@@ -43,6 +51,8 @@ export interface CloudCommunityGalleryViewOptions {
   readonly showToast?: (message: string, durationMs?: number) => void;
   readonly openExternalUrl?: (url: string) => Promise<void> | void;
   readonly searchDebounceMs?: number;
+  readonly storage?: CommunityFeedCacheStorage | null;
+  readonly publicFeedRevalidateMs?: number;
 }
 
 export interface CloudCommunityGalleryStateSnapshot {
@@ -98,6 +108,7 @@ function createCheckIcon(size = 12): Element {
 
 export class CloudCommunityGalleryView {
   private opened = false;
+  private disposed = false;
   private shellMounted = false;
 
   // Generation counters (strict async fencing)
@@ -121,6 +132,9 @@ export class CloudCommunityGalleryView {
   private loadingMore = false;
   private loadError = "";
   private hasLoadedOnce = false;
+  private lastPublicFeedFetchedAtMs = 0;
+  private hydratedCachePortalOrigin: string | null = null;
+  private inFlightPrefetchFeed: Promise<CloudFeedResponse> | null = null;
 
   // Auth, popovers & portal origin state
   private authStatus: CloudDesktopAuthStatus | null = null;
@@ -132,6 +146,11 @@ export class CloudCommunityGalleryView {
   private manualCodeOpen = false;
   private manualCodeDraft = "";
   private originInfo: CloudDesktopPortalOriginInfo | null = null;
+  private inFlightAuthRefresh: {
+    readonly seq: number;
+    readonly promise: Promise<CloudDesktopAuthStatus | null>;
+  } | null = null;
+  private inFlightOriginRefresh: Promise<CloudDesktopPortalOriginInfo | null> | null = null;
   private acctPopoverOpen = false;
   private openFilterMenu: OpenFilterMenu = null;
 
@@ -214,15 +233,115 @@ export class CloudCommunityGalleryView {
     };
   }
 
+  /**
+   * Silently pre-warms the default public community feed, portal origin policy, and memory auth status
+   * during app idle without opening the overlay, touching focus/DOM, or surfacing errors/toasts.
+   * Safe to call multiple times (idempotent & throttled).
+   */
+  prefetch(): void {
+    if (this.disposed || this.opened || !this.isDefaultPublicQuery()) return;
+
+    // 1. Synchronously hydrate public SWR cache if memory is empty
+    if (this.items.length === 0) {
+      this.hydrateDefaultPublicFeedFromCache();
+    }
+
+    // 2. Resolve portal origin once in background
+    if (!this.originInfo) {
+      void this.refreshPortalOrigin();
+    }
+
+    // 3. Silently warm auth status in memory (never flashes loading / error)
+    if (
+      this.authStatus === null &&
+      !this.authBusy &&
+      typeof this.opts.bridge.cloudGetAuthStatus === "function"
+    ) {
+      void this.refreshAuthStatus({ silent: true });
+    }
+
+    // 4. Silently pre-warm default public feed if not already fresh or in-flight
+    if (
+      typeof this.opts.bridge.cloudFetchFeed !== "function" ||
+      this.inFlightPrefetchFeed !== null
+    ) {
+      return;
+    }
+    const revalidateMs = this.getPublicFeedRevalidateMs();
+    if (
+      this.hasLoadedOnce &&
+      this.items.length > 0 &&
+      this.lastPublicFeedFetchedAtMs > 0 &&
+      Date.now() - this.lastPublicFeedFetchedAtMs < revalidateMs
+    ) {
+      return;
+    }
+
+    const req: CloudDesktopFetchFeedRequest = {
+      sort: "latest",
+      range: "all",
+      limit: CLOUD_LIMITS.defaultFeedPageSize,
+    };
+    let promise: Promise<CloudFeedResponse>;
+    try {
+      promise = this.opts.bridge.cloudFetchFeed(req);
+    } catch {
+      return;
+    }
+    this.inFlightPrefetchFeed = promise;
+    void promise.then(
+      (res) => {
+        if (this.inFlightPrefetchFeed === promise) {
+          this.inFlightPrefetchFeed = null;
+        }
+        if (this.disposed) return;
+        // If open() attached to this in-flight promise, attachToInFlightPrefetch owns state/render.
+        if (!this.opened && this.isDefaultPublicQuery()) {
+          this.hasLoadedOnce = true;
+          this.items = [...res.items];
+          this.nextCursor = res.nextCursor;
+          this.loadError = "";
+          this.lastPublicFeedFetchedAtMs = Date.now();
+          this.hydratedCachePortalOrigin = null;
+          this.persistDefaultPublicFeedToCache(this.items);
+        }
+      },
+      () => {
+        if (this.inFlightPrefetchFeed === promise) {
+          this.inFlightPrefetchFeed = null;
+        }
+        // Swallow silently during background prefetch (no toast, no error banner).
+      },
+    );
+  }
+
   open(): void {
     const container = this.opts.container;
-    if (!container) return;
+    if (!container || this.disposed) return;
     this.opened = true;
     this.acctPopoverOpen = false;
     this.openFilterMenu = null;
     container.classList.remove("hidden");
     container.setAttribute("aria-hidden", "false");
     this.ensureShellDom();
+
+    // Synchronously hydrate default public square from localStorage SWR cache (0ms cards!)
+    if (this.items.length === 0 && this.isDefaultPublicQuery()) {
+      this.hydrateDefaultPublicFeedFromCache();
+    }
+
+    // Enter skeleton loading state BEFORE the very first render whenever no cards are cached yet
+    // and a feed request is about to run — guarantees zero "No community games yet / Retry" flash!
+    const canFetchFeed = typeof this.opts.bridge.cloudFetchFeed === "function";
+    const blockedBySignedOutMine = this.mine && !this.isSignedIn();
+    if (canFetchFeed && !blockedBySignedOutMine && this.items.length === 0) {
+      this.loading = true;
+      this.loadError = "";
+    } else if (this.items.length > 0) {
+      this.loading = false;
+      this.loadError = "";
+    }
+
     this.render();
     void this.refreshPortalOrigin();
     void this.openAndSync();
@@ -398,6 +517,7 @@ export class CloudCommunityGalleryView {
   async logout(): Promise<void> {
     if (this.authBusy || typeof this.opts.bridge.cloudLogout !== "function") return;
     const seq = ++this.authSeq;
+    this.inFlightAuthRefresh = null;
     this.authBusy = true;
     this.acctPopoverOpen = false;
     this.authError = "";
@@ -412,6 +532,7 @@ export class CloudCommunityGalleryView {
         quotas: null,
         expiresAt: null,
       };
+      this.lastPublicFeedFetchedAtMs = 0;
       this.pendingLogin = null;
       this.manualCodeOpen = false;
       this.manualCodeDraft = "";
@@ -420,6 +541,11 @@ export class CloudCommunityGalleryView {
         this.mine = false;
         this.items = [];
         this.nextCursor = null;
+      } else if (this.items.length > 0) {
+        // Strip viewer-specific like markers immediately upon sign-out
+        this.items = this.items.map((item) =>
+          item.viewerHasLiked ? { ...item, viewerHasLiked: false } : item,
+        );
       }
       this.opts.showToast?.(this.opts.t("pmCommunity.auth.signedOutToast"), 2400);
       if (this.opened) {
@@ -439,16 +565,23 @@ export class CloudCommunityGalleryView {
   }
 
   async refresh(): Promise<void> {
-    await this.refreshAuthStatus();
-    if (!this.opened) return;
-    if (this.mine && !this.isSignedIn()) {
-      this.items = [];
-      this.nextCursor = null;
-      this.loading = false;
-      this.renderContent();
+    if (this.mine) {
+      await this.refreshAuthStatus({ silent: this.authStatus !== null });
+      if (!this.opened) return;
+      if (this.mine && !this.isSignedIn()) {
+        this.items = [];
+        this.nextCursor = null;
+        this.loading = false;
+        this.renderContent();
+        return;
+      }
+      await this.fetchFeed({ reset: true });
       return;
     }
-    await this.fetchFeed({ reset: true });
+    // Public square: refresh auth and feed in parallel so Retry / Refresh is never blocked by auth.
+    const authTask = this.refreshAuthStatus({ silent: this.authStatus !== null });
+    const feedTask = this.fetchFeed({ reset: true });
+    await Promise.all([authTask, feedTask]);
   }
 
   async loadMore(): Promise<void> {
@@ -468,8 +601,13 @@ export class CloudCommunityGalleryView {
         ...(patch.viewerHasLiked !== undefined ? { viewerHasLiked: patch.viewerHasLiked } : {}),
       };
     });
-    if (changed && this.opened) {
-      this.renderContent();
+    if (changed) {
+      if (this.isDefaultPublicQuery() && this.hasLoadedOnce && this.items.length > 0) {
+        this.persistDefaultPublicFeedToCache(this.items);
+      }
+      if (this.opened) {
+        this.renderContent();
+      }
     }
   }
 
@@ -493,9 +631,13 @@ export class CloudCommunityGalleryView {
 
   dispose(): void {
     this.clearSearchTimer();
+    this.disposed = true;
     this.feedSeq += 1;
     this.authSeq += 1;
     this.originSeq += 1;
+    this.inFlightPrefetchFeed = null;
+    this.inFlightAuthRefresh = null;
+    this.inFlightOriginRefresh = null;
     this.opened = false;
     this.shellMounted = false;
     this.acctPopoverOpen = false;
@@ -515,6 +657,29 @@ export class CloudCommunityGalleryView {
     return this.opts.accountSlot ?? this.standaloneAccountHostEl;
   }
 
+  private getPublicFeedRevalidateMs(): number {
+    const raw = this.opts.publicFeedRevalidateMs;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return raw;
+    }
+    return DEFAULT_PUBLIC_FEED_REVALIDATE_MS;
+  }
+
+  private isDefaultPublicQuery(): boolean {
+    return (
+      !this.mine &&
+      this.sort === "latest" &&
+      this.range === "all" &&
+      this.engineId === null &&
+      this.tag === null &&
+      this.appliedSearch === ""
+    );
+  }
+
+  private getEffectivePortalOrigin(): string {
+    return this.originInfo?.portalOrigin ?? DEFAULT_PORTAL_ORIGIN;
+  }
+
   private getOriginConfig(): CloudOriginConfigInput {
     return this.originInfo
       ? {
@@ -529,89 +694,306 @@ export class CloudCommunityGalleryView {
         };
   }
 
-  private async openAndSync(): Promise<void> {
-    if (typeof this.opts.bridge.cloudGetAuthStatus === "function") {
-      await this.refreshAuthStatus();
-      if (!this.opened) return;
+  private hydrateDefaultPublicFeedFromCache(): boolean {
+    if (!this.isDefaultPublicQuery() || this.items.length > 0) return false;
+    const cached = readCachedCommunityPublicFeed(this.getOriginConfig(), this.opts.storage);
+    if (!cached.hit || cached.items.length === 0) return false;
+    this.items = [...cached.items];
+    this.nextCursor = null;
+    this.loadError = "";
+    this.hydratedCachePortalOrigin = this.getEffectivePortalOrigin();
+    return true;
+  }
+
+  private persistDefaultPublicFeedToCache(items: readonly CloudCommunityReleaseCard[]): void {
+    if (!this.isDefaultPublicQuery() || this.mine) return;
+    writeCachedCommunityPublicFeed(items, this.getOriginConfig(), this.opts.storage);
+  }
+
+  private areCardsVisuallyEqual(
+    prev: readonly CloudCommunityReleaseCard[],
+    next: readonly CloudCommunityReleaseCard[],
+  ): boolean {
+    if (prev.length !== next.length) return false;
+    for (let i = 0; i < prev.length; i++) {
+      const a = prev[i]!;
+      const b = next[i]!;
+      if (
+        a.releaseId !== b.releaseId ||
+        a.title !== b.title ||
+        a.description !== b.description ||
+        a.engineId !== b.engineId ||
+        a.playUrl !== b.playUrl ||
+        a.coverUrl !== b.coverUrl ||
+        a.projectSlug !== b.projectSlug ||
+        a.projectUrl !== b.projectUrl ||
+        a.viewCount !== b.viewCount ||
+        a.likeCount !== b.likeCount ||
+        Boolean(a.viewerHasLiked) !== Boolean(b.viewerHasLiked) ||
+        a.allowRemix !== b.allowRemix ||
+        a.remixedFromAuthorHandle !== b.remixedFromAuthorHandle ||
+        a.remixedFromTitle !== b.remixedFromTitle ||
+        a.author.id !== b.author.id ||
+        a.author.handle !== b.author.handle ||
+        a.author.displayName !== b.author.displayName ||
+        a.author.avatarUrl !== b.author.avatarUrl ||
+        a.authorAvatarUrl !== b.authorAvatarUrl ||
+        a.tags.length !== b.tags.length
+      ) {
+        return false;
+      }
+      for (let j = 0; j < a.tags.length; j++) {
+        if (a.tags[j] !== b.tags[j]) return false;
+      }
     }
-    if (this.mine && !this.isSignedIn()) {
-      this.items = [];
-      this.nextCursor = null;
-      this.loading = false;
+    return true;
+  }
+
+  private async attachToInFlightPrefetch(promise: Promise<CloudFeedResponse>): Promise<void> {
+    const seq = ++this.feedSeq;
+    const hadItems = this.items.length > 0;
+    const prevItems = this.items;
+    const prevCursor = this.nextCursor;
+    const prevError = this.loadError;
+    const wasLoading = this.loading;
+    if (!hadItems) {
+      this.loading = true;
+      this.loadingMore = false;
+      this.loadError = "";
       this.renderContent();
+    }
+    try {
+      const res = await promise;
+      if (seq !== this.feedSeq || !this.opened || !this.isDefaultPublicQuery()) return;
+      this.hasLoadedOnce = true;
+      this.items = [...res.items];
+      this.nextCursor = res.nextCursor;
+      this.loadError = "";
+      this.lastPublicFeedFetchedAtMs = Date.now();
+      this.hydratedCachePortalOrigin = null;
+      this.persistDefaultPublicFeedToCache(this.items);
+      this.loading = false;
+      this.loadingMore = false;
+      if (
+        !hadItems ||
+        wasLoading ||
+        prevError !== "" ||
+        prevCursor !== this.nextCursor ||
+        !this.areCardsVisuallyEqual(prevItems, this.items)
+      ) {
+        this.renderContent();
+      }
+    } catch (err) {
+      if (seq !== this.feedSeq || !this.opened) return;
+      this.loading = false;
+      this.loadingMore = false;
+      if (this.items.length === 0) {
+        this.loadError = this.opts.t("pmCommunity.error.loadFailed", {
+          error: errorToMessage(err),
+        });
+        this.renderContent();
+      }
+    }
+  }
+
+  private async openAndSync(): Promise<void> {
+    const hasAuthBridge = typeof this.opts.bridge.cloudGetAuthStatus === "function";
+
+    // "My Releases" requires confirmed sign-in before calling mine=true feed.
+    if (this.mine) {
+      if (!this.isSignedIn()) {
+        if (hasAuthBridge) {
+          await this.refreshAuthStatus({ silent: this.authStatus !== null });
+          if (!this.opened || !this.mine) return;
+        }
+        if (!this.isSignedIn()) {
+          this.items = [];
+          this.nextCursor = null;
+          this.loading = false;
+          this.renderContent();
+          return;
+        }
+        await this.fetchFeed({ reset: true });
+        return;
+      }
+      if (hasAuthBridge) {
+        void this.refreshAuthStatus({ silent: true });
+      }
+      await this.fetchFeed({ reset: true });
       return;
     }
-    await this.fetchFeed({ reset: true });
+
+    // Public community square (!this.mine): NEVER serialize feed behind auth check!
+    // Fire auth status check (silent when cached in memory) in parallel with feed hydration/SWR.
+    if (hasAuthBridge) {
+      void this.refreshAuthStatus({ silent: this.authStatus !== null });
+    }
+
+    if (this.isDefaultPublicQuery() && this.inFlightPrefetchFeed !== null) {
+      await this.attachToInFlightPrefetch(this.inFlightPrefetchFeed);
+      return;
+    }
+
+    const revalidateMs = this.getPublicFeedRevalidateMs();
+    const isFreshMemoryDefaultPublic =
+      this.isDefaultPublicQuery() &&
+      this.hasLoadedOnce &&
+      this.items.length > 0 &&
+      this.lastPublicFeedFetchedAtMs > 0 &&
+      Date.now() - this.lastPublicFeedFetchedAtMs < revalidateMs;
+    if (isFreshMemoryDefaultPublic) {
+      if (this.loading) {
+        this.loading = false;
+        this.renderContent();
+      }
+      return;
+    }
+
+    await this.fetchFeed({ reset: true, background: this.items.length > 0 });
   }
 
   private async refreshPortalOrigin(): Promise<void> {
-    if (typeof this.opts.bridge.cloudGetPortalOrigin !== "function") return;
+    if (this.originInfo || typeof this.opts.bridge.cloudGetPortalOrigin !== "function") return;
+    if (this.inFlightOriginRefresh) {
+      await this.inFlightOriginRefresh;
+      return;
+    }
     const seq = ++this.originSeq;
-    try {
-      const info = await this.opts.bridge.cloudGetPortalOrigin();
-      if (seq !== this.originSeq || !info) return;
-      this.originInfo = info;
-      this.opts.onPortalOriginResolved?.(info);
-      if (this.opened) {
-        this.renderAccountSlot();
-        if (this.items.length > 0) {
-          this.renderContent();
+    const task = (async (): Promise<CloudDesktopPortalOriginInfo | null> => {
+      try {
+        const info = await this.opts.bridge.cloudGetPortalOrigin!();
+        if (seq !== this.originSeq || this.disposed || !info) return null;
+        const prevConfig = this.getOriginConfig();
+        this.originInfo = info;
+        this.opts.onPortalOriginResolved?.(info);
+
+        const originChanged =
+          prevConfig.portalOrigin !== info.portalOrigin ||
+          prevConfig.sandboxHostPattern !== info.sandboxHostPattern ||
+          prevConfig.allowLocalhostHttp !== info.allowLocalhostHttp;
+        if (originChanged) {
+          // If localStorage cache was hydrated under default origin before custom origin resolved,
+          // clear cross-origin entries and re-hydrate from the resolved portal origin bucket.
+          if (
+            this.hydratedCachePortalOrigin !== null &&
+            this.hydratedCachePortalOrigin !== info.portalOrigin &&
+            !this.hasLoadedOnce &&
+            this.isDefaultPublicQuery()
+          ) {
+            this.items = [];
+            this.nextCursor = null;
+            this.hydratedCachePortalOrigin = null;
+            this.hydrateDefaultPublicFeedFromCache();
+            if (this.opened && this.items.length === 0 && typeof this.opts.bridge.cloudFetchFeed === "function") {
+              this.loading = true;
+            }
+          } else if (this.hasLoadedOnce && this.isDefaultPublicQuery() && !this.mine) {
+            this.persistDefaultPublicFeedToCache(this.items);
+          }
+
+          if (this.opened) {
+            this.renderAccountSlot();
+            this.renderContent();
+          }
         }
+        return info;
+      } catch {
+        // Keep default origin policy fallback
+        return null;
       }
-    } catch {
-      // Keep default origin policy fallback
+    })();
+    this.inFlightOriginRefresh = task;
+    try {
+      await task;
+    } finally {
+      if (this.inFlightOriginRefresh === task) {
+        this.inFlightOriginRefresh = null;
+      }
     }
   }
 
-  async refreshAuthStatus(): Promise<CloudDesktopAuthStatus | null> {
+  async refreshAuthStatus(opts?: { readonly silent?: boolean }): Promise<CloudDesktopAuthStatus | null> {
     if (this.authBusy) return this.authStatus;
     if (typeof this.opts.bridge.cloudGetAuthStatus !== "function") {
       return null;
     }
-    const seq = ++this.authSeq;
-    this.authLoading = true;
-    this.authError = "";
-    if (this.opened) {
-      this.renderAccountSlot();
-      this.renderAuthBanner();
-    }
-    try {
-      const status = await this.opts.bridge.cloudGetAuthStatus();
-      if (seq !== this.authSeq) return null;
-      if (this.mine && status.user?.id !== this.authStatus?.user?.id) {
-        this.feedSeq += 1;
-        this.items = [];
-        this.nextCursor = null;
-        this.loading = false;
-        this.loadingMore = false;
-      }
-      this.authStatus = status;
-      if (status.signedIn) {
-        this.pendingLogin = null;
-        this.manualCodeOpen = false;
-        this.manualCodeDraft = "";
-        this.authDrawerOpen = false;
-      }
-      return status;
-    } catch (err) {
-      if (seq !== this.authSeq) return null;
-      this.authError = this.opts.t("pmCloud.auth.error", { error: errorToMessage(err) });
-      return null;
-    } finally {
-      if (seq === this.authSeq) {
-        this.authLoading = false;
+    const silent = Boolean(opts?.silent || this.authStatus !== null);
+
+    // Coalesce concurrent in-flight auth checks (e.g., prefetch overlapping with open())
+    if (this.inFlightAuthRefresh && this.inFlightAuthRefresh.seq === this.authSeq) {
+      if (!silent && !this.authLoading) {
+        this.authLoading = true;
         if (this.opened) {
           this.renderAccountSlot();
           this.renderAuthBanner();
-          if (this.mine) this.renderContent();
         }
       }
+      return this.inFlightAuthRefresh.promise;
     }
+
+    const seq = ++this.authSeq;
+    if (!silent) {
+      this.authLoading = true;
+      this.authError = "";
+      if (this.opened) {
+        this.renderAccountSlot();
+        this.renderAuthBanner();
+      }
+    }
+
+    const promise = (async (): Promise<CloudDesktopAuthStatus | null> => {
+      try {
+        const status = await this.opts.bridge.cloudGetAuthStatus!();
+        if (seq !== this.authSeq || this.disposed) return null;
+        const prevUserId = this.authStatus?.user?.id;
+        const nextUserId = status.user?.id;
+        if (prevUserId !== nextUserId) {
+          this.lastPublicFeedFetchedAtMs = 0;
+          if (this.mine) {
+            this.feedSeq += 1;
+            this.items = [];
+            this.nextCursor = null;
+            this.loading = false;
+            this.loadingMore = false;
+          }
+        }
+        this.authStatus = status;
+        if (status.signedIn) {
+          this.pendingLogin = null;
+          this.manualCodeOpen = false;
+          this.manualCodeDraft = "";
+          this.authDrawerOpen = false;
+        }
+        return status;
+      } catch (err) {
+        if (seq !== this.authSeq || this.disposed) return null;
+        if (!silent) {
+          this.authError = this.opts.t("pmCloud.auth.error", { error: errorToMessage(err) });
+        }
+        return null;
+      } finally {
+        if (this.inFlightAuthRefresh?.seq === seq) {
+          this.inFlightAuthRefresh = null;
+        }
+        if (seq === this.authSeq && !this.disposed) {
+          this.authLoading = false;
+          if (this.opened) {
+            this.renderAccountSlot();
+            this.renderAuthBanner();
+            if (this.mine) this.renderContent();
+          }
+        }
+      }
+    })();
+
+    this.inFlightAuthRefresh = { seq, promise };
+    return promise;
   }
 
   async startBrowserLogin(provider: CloudAuthProvider): Promise<CloudBeginBrowserLoginResult | null> {
     if (this.authBusy || typeof this.opts.bridge.cloudBeginBrowserLogin !== "function") return null;
     const seq = ++this.authSeq;
+    this.inFlightAuthRefresh = null;
     this.authBusy = true;
     this.authLoading = false;
     this.authError = "";
@@ -652,6 +1034,7 @@ export class CloudCommunityGalleryView {
       return null;
     }
     const seq = ++this.authSeq;
+    this.inFlightAuthRefresh = null;
     const state = this.pendingLogin.result.state;
     this.authBusy = true;
     this.authLoading = false;
@@ -663,6 +1046,7 @@ export class CloudCommunityGalleryView {
       if (seq !== this.authSeq) return null;
       this.authStatus = status;
       if (status.signedIn) {
+        this.lastPublicFeedFetchedAtMs = 0;
         this.pendingLogin = null;
         this.manualCodeOpen = false;
         this.manualCodeDraft = "";
@@ -685,7 +1069,7 @@ export class CloudCommunityGalleryView {
     }
   }
 
-  async fetchFeed(options: { readonly reset: boolean }): Promise<void> {
+  async fetchFeed(options: { readonly reset: boolean; readonly background?: boolean }): Promise<void> {
     if (typeof this.opts.bridge.cloudFetchFeed !== "function") {
       this.loading = false;
       this.loadingMore = false;
@@ -705,6 +1089,13 @@ export class CloudCommunityGalleryView {
     }
 
     const seq = ++this.feedSeq;
+    const isDefaultPublic = this.isDefaultPublicQuery();
+    const isSilentBackground = Boolean(options.reset && options.background && this.items.length > 0);
+    const prevItems = this.items;
+    const prevCursor = this.nextCursor;
+    const prevError = this.loadError;
+    const wasLoading = this.loading;
+
     const req: CloudDesktopFetchFeedRequest = {
       sort: this.sort,
       range: this.range,
@@ -717,13 +1108,21 @@ export class CloudCommunityGalleryView {
     };
 
     if (options.reset) {
-      this.loading = true;
-      this.loadingMore = false;
-      this.loadError = "";
+      if (isSilentBackground) {
+        this.loading = false;
+        this.loadingMore = false;
+      } else {
+        this.loading = true;
+        this.loadingMore = false;
+        this.loadError = "";
+        this.renderContent();
+      }
     } else {
       this.loadingMore = true;
+      this.renderContent();
     }
-    this.renderContent();
+
+    let shouldRender = !isSilentBackground;
 
     try {
       const res = await this.opts.bridge.cloudFetchFeed(req);
@@ -731,6 +1130,11 @@ export class CloudCommunityGalleryView {
       this.hasLoadedOnce = true;
       if (options.reset) {
         this.items = [...res.items];
+        if (isDefaultPublic && this.isDefaultPublicQuery()) {
+          this.lastPublicFeedFetchedAtMs = Date.now();
+          this.hydratedCachePortalOrigin = null;
+          this.persistDefaultPublicFeedToCache(this.items);
+        }
       } else {
         const seen = new Set(this.items.map((it) => it.releaseId));
         const appended = res.items.filter((it) => !seen.has(it.releaseId));
@@ -738,6 +1142,15 @@ export class CloudCommunityGalleryView {
       }
       this.nextCursor = res.nextCursor;
       this.loadError = "";
+      if (
+        isSilentBackground &&
+        (wasLoading ||
+          prevError !== "" ||
+          prevCursor !== this.nextCursor ||
+          !this.areCardsVisuallyEqual(prevItems, this.items))
+      ) {
+        shouldRender = true;
+      }
     } catch (err) {
       if (seq !== this.feedSeq || !this.opened) return;
       if (this.mine && isUnauthorizedCloudError(err)) {
@@ -752,16 +1165,23 @@ export class CloudCommunityGalleryView {
         this.nextCursor = null;
         this.loadError = "";
         this.renderAccountSlot();
+        shouldRender = true;
+      } else if (isSilentBackground && this.items.length > 0) {
+        // Keep cached cards intact seamlessly on background SWR network hiccup.
+        shouldRender = false;
       } else {
         this.loadError = this.opts.t("pmCommunity.error.loadFailed", {
           error: errorToMessage(err),
         });
+        shouldRender = true;
       }
     } finally {
       if (seq === this.feedSeq && this.opened) {
         this.loading = false;
         this.loadingMore = false;
-        this.renderContent();
+        if (shouldRender) {
+          this.renderContent();
+        }
       }
     }
   }
@@ -1099,8 +1519,9 @@ export class CloudCommunityGalleryView {
       signInBtn.type = "button";
       signInBtn.className = `pm-community-signin-btn${this.authDrawerOpen ? " is-active" : ""}`;
       signInBtn.dataset.communityAction = "toggle-auth";
-      signInBtn.disabled = this.authLoading;
-      signInBtn.textContent = this.authLoading
+      const showAuthChecking = this.authLoading && this.authStatus === null;
+      signInBtn.disabled = showAuthChecking;
+      signInBtn.textContent = showAuthChecking
         ? t("pmCloud.auth.loading")
         : t("pmCommunity.auth.signInBtn");
       signInBtn.addEventListener("click", (ev) => {
@@ -1495,7 +1916,8 @@ export class CloudCommunityGalleryView {
     }
 
     // 3. Initial loading skeleton (borderless 16:9 poster placeholders)
-    if (this.loading && this.items.length === 0) {
+    // Never fall through to Empty state while loading or before the first response returns.
+    if ((this.loading || (!this.hasLoadedOnce && !this.loadError)) && this.items.length === 0) {
       const grid = document.createElement("div");
       grid.className = "pm-community-grid";
       grid.dataset.communityLoading = "true";
