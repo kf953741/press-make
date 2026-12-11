@@ -268,6 +268,7 @@ async function boot() {
     visualYaw: number;
     wheelSpin: number;
     steer: number;
+    slipAngle: number;
     bodyPitch: number;
     bodyRoll: number;
     speed: number;
@@ -285,6 +286,7 @@ async function boot() {
     visualYaw: number;
     wheelSpin: number;
     steer: number;
+    slipAngle: number;
     bodyPitch: number;
     bodyRoll: number;
     speed: number;
@@ -302,6 +304,7 @@ async function boot() {
     visualYaw: r.visualYaw,
     wheelSpin: r.wheelSpin,
     steer: r.steer,
+    slipAngle: r.slipAngle,
     bodyPitch: r.bodyPitch,
     bodyRoll: r.bodyRoll,
     speed: r.speed,
@@ -327,11 +330,12 @@ async function boot() {
     visualYaw: lerpPresentationAngle(prev.visualYaw, next.visualYaw, alpha),
     wheelSpin: lerpPresentationValue(prev.wheelSpin, next.wheelSpin, alpha),
     steer: lerpPresentationValue(prev.steer, next.steer, alpha),
+    slipAngle: lerpPresentationValue(prev.slipAngle, next.slipAngle, alpha),
     bodyPitch: lerpPresentationValue(prev.bodyPitch, next.bodyPitch, alpha),
     bodyRoll: lerpPresentationValue(prev.bodyRoll, next.bodyRoll, alpha),
     speed: lerpPresentationValue(prev.speed, next.speed, alpha),
     driftAmount: lerpPresentationValue(prev.driftAmount, next.driftAmount, alpha),
-    driftDir: alpha >= 0.5 ? next.driftDir : prev.driftDir,
+    driftDir: lerpPresentationValue(prev.driftDir, next.driftDir, alpha),
     nitroAmount: lerpPresentationValue(prev.nitroAmount, next.nitroAmount, alpha),
     nitroActive: alpha >= 0.5 ? next.nitroActive : prev.nitroActive,
     braking: alpha >= 0.5 ? next.braking : prev.braking,
@@ -344,6 +348,7 @@ async function boot() {
     visualYaw: src.visualYaw,
     speed: src.speed,
     steer: src.steer,
+    slipAngle: src.slipAngle,
     driftAmount: src.driftAmount,
     driftDir: src.driftDir,
     nitroAmount: src.nitroAmount,
@@ -369,6 +374,7 @@ async function boot() {
     target.visualYaw = pose.visualYaw;
     target.wheelSpin = pose.wheelSpin;
     target.steer = pose.steer;
+    target.slipAngle = pose.slipAngle;
     target.bodyPitch = pose.bodyPitch;
     target.bodyRoll = pose.bodyRoll;
     target.speed = pose.speed;
@@ -775,6 +781,8 @@ async function boot() {
     p.heading = smp.heading;
 
     if (shot === 'chase') {
+      p.slipAngle = 0;
+      p.driftDir = 0;
       p.visualYaw = smp.heading;
       p.speed = 61;
       p.steer = 0.06;
@@ -786,6 +794,7 @@ async function boot() {
       p.bodyRoll = 0.015;
     } else if (shot === 'drift') {
       p.driftDir = 1;
+      p.slipAngle = 0.49;
       p.visualYaw = smp.heading + 0.49;
       p.speed = 48;
       p.steer = -0.78;
@@ -796,6 +805,8 @@ async function boot() {
       p.bodyPitch = 0.024;
       p.bodyRoll = 0.062;
     } else if (shot === 'nitro') {
+      p.slipAngle = 0;
+      p.driftDir = 0;
       p.visualYaw = smp.heading;
       p.speed = 88.5;
       p.steer = 0;
@@ -806,6 +817,8 @@ async function boot() {
       p.bodyPitch = -0.032;
       p.bodyRoll = 0;
     } else {
+      p.slipAngle = 0.14;
+      p.driftDir = 0;
       p.visualYaw = smp.heading + 0.14;
       p.speed = 0;
       p.steer = -0.34;
@@ -850,7 +863,8 @@ async function boot() {
       pSim.s = nextS;
       pSim.pos.copy(smp.pos).addScaledVector(smp.right, -1.2);
       pSim.heading = smp.heading;
-      pSim.visualYaw = activeShot === 'drift' ? smp.heading + 0.47 : smp.heading;
+      pSim.slipAngle = activeShot === 'drift' ? 0.47 : 0;
+      pSim.visualYaw = smp.heading + pSim.slipAngle;
       pSim.wheelSpin += (pSim.speed * dt) / 0.36;
       playerPresentation.reset(readRacerPose(pSim));
     }

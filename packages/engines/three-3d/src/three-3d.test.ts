@@ -1007,4 +1007,240 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(after.maxCarDeltaSawtooth).toBeLessThan(0.01);
     expect(after.maxDeltaCamGap).toBeLessThan(0.01);
   });
+
+  it("unbound-nightline maintains smooth visualYaw, driftDir, and body roll continuity across full countersteer, release, braking, and AI cornering", () => {
+    const FIXED_DT = 1 / 60;
+    const track = getCircuitTrack();
+    const tuning = {
+      laps: 2,
+      aiDifficulty: 1,
+      driftAssist: true,
+      nitroPower: 1.1,
+      roadWetness: 0.85,
+      reducedMotion: false,
+    };
+
+    const wrapAngleDelta = (a: number): number => {
+      let d = a % (Math.PI * 2);
+      if (d > Math.PI) d -= Math.PI * 2;
+      if (d < -Math.PI) d += Math.PI * 2;
+      return d;
+    };
+
+    const sim = new StreetRaceSimulation(track, tuning, 42);
+    sim.reset(42, "cruise");
+
+    // Warm up straight for 1.0s so the car reaches high speed (~200+ km/h)
+    for (let i = 0; i < 60; i++) {
+      sim.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    }
+    expect(sim.player.speed).toBeGreaterThan(45);
+
+    let maxVisualYawDelta = 0;
+    let maxHeadingDelta = 0;
+    let maxDriftDirDelta = 0;
+    let maxBodyRollDelta = 0;
+    let maxCamTargetLatDelta = 0;
+
+    const computeChaseTargetLat = (s: StreetRaceSimulation) =>
+      s.player.steer * 0.35 - s.player.driftDir * s.player.driftAmount * 0.28;
+
+    const runPhase = (
+      targetSim: StreetRaceSimulation,
+      ticks: number,
+      input: { throttle: boolean; brake: boolean; left: boolean; right: boolean; drift: boolean; nitro: boolean },
+    ) => {
+      let phaseMaxYawDelta = 0;
+      let phaseMaxDriftDirDelta = 0;
+      let prevVisualYaw = targetSim.player.visualYaw;
+      let prevHeading = targetSim.player.heading;
+      let prevDriftDir = targetSim.player.driftDir;
+      let prevBodyRoll = targetSim.player.bodyRoll;
+      let prevTargetLat = computeChaseTargetLat(targetSim);
+
+      for (let i = 0; i < ticks; i++) {
+        targetSim.step(FIXED_DT, input);
+        const yawDelta = Math.abs(wrapAngleDelta(targetSim.player.visualYaw - prevVisualYaw));
+        const headingDelta = Math.abs(wrapAngleDelta(targetSim.player.heading - prevHeading));
+        const driftDirDelta = Math.abs(targetSim.player.driftDir - prevDriftDir);
+        const rollDelta = Math.abs(targetSim.player.bodyRoll - prevBodyRoll);
+        const targetLat = computeChaseTargetLat(targetSim);
+        const targetLatDelta = Math.abs(targetLat - prevTargetLat);
+
+        phaseMaxYawDelta = Math.max(phaseMaxYawDelta, yawDelta);
+        phaseMaxDriftDirDelta = Math.max(phaseMaxDriftDirDelta, driftDirDelta);
+        maxVisualYawDelta = Math.max(maxVisualYawDelta, yawDelta);
+        maxHeadingDelta = Math.max(maxHeadingDelta, headingDelta);
+        maxDriftDirDelta = Math.max(maxDriftDirDelta, driftDirDelta);
+        maxBodyRollDelta = Math.max(maxBodyRollDelta, rollDelta);
+        maxCamTargetLatDelta = Math.max(maxCamTargetLatDelta, targetLatDelta);
+
+        expect(Number.isFinite(targetSim.player.visualYaw)).toBe(true);
+        expect(Number.isFinite(targetSim.player.slipAngle)).toBe(true);
+        expect(Number.isFinite(targetSim.player.driftDir)).toBe(true);
+        expect(targetSim.player.speed).toBeGreaterThanOrEqual(0);
+
+        prevVisualYaw = targetSim.player.visualYaw;
+        prevHeading = targetSim.player.heading;
+        prevDriftDir = targetSim.player.driftDir;
+        prevBodyRoll = targetSim.player.bodyRoll;
+        prevTargetLat = targetLat;
+      }
+      return { phaseMaxYawDelta, phaseMaxDriftDirDelta };
+    };
+
+    // 1. High-speed left drift for 1.5s (90 ticks)
+    const leftDrift = runPhase(sim, 90, {
+      throttle: true,
+      brake: false,
+      left: true,
+      right: false,
+      drift: true,
+      nitro: false,
+    });
+    expect(sim.player.slipAngle).toBeGreaterThan(0.32);
+    expect(sim.player.driftDir).toBeLessThan(-0.7);
+    expect(sim.player.driftAmount).toBeGreaterThan(0.8);
+
+    // 2. Instant full countersteer right + drift for 1.5s (90 ticks)
+    const countersteerRight = runPhase(sim, 90, {
+      throttle: true,
+      brake: false,
+      left: false,
+      right: true,
+      drift: true,
+      nitro: false,
+    });
+    expect(sim.player.slipAngle).toBeLessThan(-0.32);
+    expect(sim.player.driftDir).toBeGreaterThan(0.7);
+    expect(sim.player.driftAmount).toBeGreaterThan(0.8);
+    expect(sim.player.steer).toBeLessThan(-0.4);
+
+    // 3. Instant full key release from right drift for 1.0s (60 ticks) — previously snapped +48 deg when steer -> 0!
+    const releaseFromRight = runPhase(sim, 60, {
+      throttle: true,
+      brake: false,
+      left: false,
+      right: false,
+      drift: false,
+      nitro: false,
+    });
+    expect(Math.abs(sim.player.slipAngle)).toBeLessThan(0.03);
+    expect(Math.abs(sim.player.driftDir)).toBeLessThan(0.08);
+    expect(sim.player.driftAmount).toBeLessThan(0.08);
+    expect(Math.abs(wrapAngleDelta(sim.player.visualYaw - sim.player.heading))).toBeLessThan(0.03);
+
+    // 3b. Dedicated fresh right drift (1.5s) -> instant release (1.0s) verifying driftDir never flips sign on release
+    const releaseSim = new StreetRaceSimulation(track, tuning, 42);
+    releaseSim.reset(42, "cruise");
+    runPhase(releaseSim, 60, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    const freshRightDrift = runPhase(releaseSim, 90, {
+      throttle: true,
+      brake: false,
+      left: false,
+      right: true,
+      drift: true,
+      nitro: false,
+    });
+    expect(releaseSim.player.slipAngle).toBeLessThan(-0.32);
+    expect(releaseSim.player.driftDir).toBeGreaterThan(0.7);
+    let minDriftDirOnRelease = releaseSim.player.driftDir;
+    let prevReleaseYaw = releaseSim.player.visualYaw;
+    for (let i = 0; i < 60; i++) {
+      releaseSim.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+      const dYaw = Math.abs(wrapAngleDelta(releaseSim.player.visualYaw - prevReleaseYaw));
+      expect(dYaw).toBeLessThanOrEqual(0.08);
+      maxVisualYawDelta = Math.max(maxVisualYawDelta, dYaw);
+      minDriftDirOnRelease = Math.min(minDriftDirOnRelease, releaseSim.player.driftDir);
+      prevReleaseYaw = releaseSim.player.visualYaw;
+    }
+    expect(minDriftDirOnRelease).toBeGreaterThanOrEqual(-0.01);
+    expect(Math.abs(releaseSim.player.slipAngle)).toBeLessThan(0.03);
+    expect(Math.abs(releaseSim.player.driftDir)).toBeLessThan(0.08);
+
+    // 3c. High-speed open-road S-bend countersteer (left -> right) confirms car smoothly turns into target right direction
+    const sBendSim = new StreetRaceSimulation(track, tuning, 42);
+    sBendSim.reset(42, "cruise");
+    runPhase(sBendSim, 60, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    runPhase(sBendSim, 21, { throttle: true, brake: false, left: true, right: false, drift: true, nitro: false });
+    const headingBeforeCountersteer = sBendSim.player.heading;
+    const sBendRight = runPhase(sBendSim, 30, {
+      throttle: true,
+      brake: false,
+      left: false,
+      right: true,
+      drift: true,
+      nitro: false,
+    });
+    expect(wrapAngleDelta(sBendSim.player.heading - headingBeforeCountersteer)).toBeLessThan(-0.15);
+    expect(sBendSim.player.slipAngle).toBeLessThan(-0.25);
+
+    // 4. High-speed left drift followed by sudden full braking (S / ArrowDown) + right countersteer to stop
+    runPhase(sim, 60, {
+      throttle: true,
+      brake: false,
+      left: true,
+      right: false,
+      drift: true,
+      nitro: false,
+    });
+    const brakeCountersteer = runPhase(sim, 120, {
+      throttle: false,
+      brake: true,
+      left: false,
+      right: true,
+      drift: false,
+      nitro: false,
+    });
+    expect(sim.player.speed).toBeGreaterThanOrEqual(0);
+    expect(sim.player.speed).toBeLessThan(5);
+    expect(Math.abs(sim.player.slipAngle)).toBeLessThan(0.02);
+    expect(Math.abs(sim.player.bodyRoll)).toBeLessThan(0.02);
+
+    // Strict per-tick angular velocity & driftDir continuity invariants (eliminates 0.845 rad / 48.4 deg snap & +-2 driftDir flip)
+    expect(leftDrift.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(countersteerRight.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(releaseFromRight.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(freshRightDrift.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(sBendRight.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(brakeCountersteer.phaseMaxYawDelta).toBeLessThanOrEqual(0.08);
+    expect(maxVisualYawDelta).toBeLessThanOrEqual(0.08);
+    expect(maxHeadingDelta).toBeLessThanOrEqual(0.08);
+    expect(maxDriftDirDelta).toBeLessThanOrEqual(0.25);
+    expect(maxBodyRollDelta).toBeLessThanOrEqual(0.05);
+    expect(maxCamTargetLatDelta).toBeLessThanOrEqual(0.1);
+
+    // 5. Track recovery resets continuous drift/slip state cleanly
+    sim.player.slipAngle = 0.4;
+    sim.player.driftDir = -0.9;
+    sim.player.driftAmount = 0.9;
+    sim.recoverPlayerToTrack();
+    expect(sim.player.slipAngle).toBe(0);
+    expect(sim.player.driftDir).toBe(0);
+    expect(sim.player.driftAmount).toBe(0);
+    expect(sim.player.visualYaw).toBe(sim.player.heading);
+
+    // 6. AI rivals also exhibit smooth continuous yaw & driftDir through corners (no Math.sign snaps)
+    const raceSim = new StreetRaceSimulation(track, tuning, 42);
+    // Advance past countdown (2.1s = 126 ticks) + 12s of racing into corners
+    for (let i = 0; i < 140; i++) {
+      raceSim.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+    }
+    const prevAiYaws = raceSim.rivals.map((r) => r.visualYaw);
+    const prevAiDirs = raceSim.rivals.map((r) => r.driftDir);
+    let maxAiYawDelta = 0;
+    let maxAiDirDelta = 0;
+    for (let i = 0; i < 600; i++) {
+      raceSim.step(FIXED_DT, { throttle: true, brake: false, left: false, right: false, drift: false, nitro: false });
+      for (let r = 0; r < raceSim.rivals.length; r++) {
+        const ai = raceSim.rivals[r]!;
+        maxAiYawDelta = Math.max(maxAiYawDelta, Math.abs(wrapAngleDelta(ai.visualYaw - prevAiYaws[r]!)));
+        maxAiDirDelta = Math.max(maxAiDirDelta, Math.abs(ai.driftDir - prevAiDirs[r]!));
+        prevAiYaws[r] = ai.visualYaw;
+        prevAiDirs[r] = ai.driftDir;
+      }
+    }
+    expect(maxAiYawDelta).toBeLessThanOrEqual(0.08);
+    expect(maxAiDirDelta).toBeLessThanOrEqual(0.25);
+  });
 });

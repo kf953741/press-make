@@ -1286,7 +1286,7 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
   const seedDriftShowcase = (car: CarState) => {
     clearTrails(car);
     tempBack.copy(car.forward).negate();
-    const slipSide = car.driftDir >= 0 ? 1 : -1;
+    const slipSide = Math.abs(car.driftDir) > 0.05 ? THREE.MathUtils.clamp(car.driftDir, -1, 1) : 1;
 
     // Bold dark wet rubber skid ribbons curving cleanly out of BOTH rear tires!
     skidL.seedSkid(car.rearLeftWorld, tempBack, car.right, 0.38, slipSide * 2.5);
@@ -1435,7 +1435,7 @@ export function createUnboundVfxSystem(speedLinesCanvas: HTMLCanvasElement): Unb
     // 4. Emit Opaque 2D Cel Drift Smoke & Gravity Sparks dynamically
     if (car.driftAmount > 0.16 && car.speed > 8) {
       smokeSpawnAccum += safeDt * (20 + car.driftAmount * 28);
-      const slipSide = car.driftDir >= 0 ? 1 : -1;
+      const slipSide = THREE.MathUtils.clamp(car.driftDir, -1, 1);
       while (smokeSpawnAccum >= 1) {
         smokeSpawnAccum -= 1;
         for (const tire of [car.rearLeftWorld, car.rearRightWorld]) {

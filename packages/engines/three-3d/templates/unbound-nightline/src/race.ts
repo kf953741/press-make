@@ -47,8 +47,9 @@ function makeInitialRacer(
     visualYaw: smp.heading,
     speed: 0,
     steer: 0,
+    slipAngle: 0,
     driftAmount: 0,
-    driftDir: 1,
+    driftDir: 0,
     nitroAmount: 0,
     nitroActive: false,
     braking: false,
@@ -225,7 +226,13 @@ export class StreetRaceSimulation {
     this.player.lateral = 0;
     this.player.lateralVel = 0;
     this.player.speed = Math.max(16, Math.min(this.player.speed, 32));
+    this.player.steer = 0;
+    this.player.slipAngle = 0;
     this.player.driftAmount = 0;
+    this.player.driftDir = 0;
+    this.player.driftChainCharge = 0;
+    this.player.bodyPitch = 0;
+    this.player.bodyRoll = 0;
     this.player.wrongWay = false;
     this.showBanner('TRACK RECOVERY', 1.1);
   }
@@ -376,19 +383,33 @@ export class StreetRaceSimulation {
     p.braking = brake > 0.1 || (input.drift && p.speed > 20);
 
     // Responsive arcade steering
-    p.steer = THREE.MathUtils.lerp(p.steer, steerIn * 0.54, Math.min(1, dt * 11));
+    const maxSteer = 0.54;
+    const maxSlipAngle = 0.44;
+    p.steer = THREE.MathUtils.lerp(p.steer, steerIn * maxSteer, 1 - Math.exp(-dt * 11));
+    const steerNorm = THREE.MathUtils.clamp(p.steer / maxSteer, -1, 1);
+
+    // Smooth continuous signed powerslide slip angle + drift direction (no Math.sign snap on countersteer/release)
+    const targetSlip = wantDrift ? steerNorm * maxSlipAngle : 0;
+    const slipRate = wantDrift ? 5.2 : 5.0;
+    p.slipAngle = THREE.MathUtils.lerp(p.slipAngle, targetSlip, 1 - Math.exp(-dt * slipRate));
+
+    const slipNorm = THREE.MathUtils.clamp(p.slipAngle / maxSlipAngle, -1, 1);
+    const slipIntensity = Math.min(1, Math.abs(p.slipAngle) / 0.36);
+    const targetDrift = wantDrift ? Math.max(0.96 * Math.abs(steerNorm), slipIntensity) : slipIntensity;
+    const prevDrift = p.driftAmount;
+    p.driftAmount = THREE.MathUtils.lerp(
+      p.driftAmount,
+      targetDrift,
+      1 - Math.exp(-dt * (wantDrift ? 7.0 : 5.5)),
+    );
+
+    const targetDriftDir = wantDrift ? -steerNorm : -slipNorm;
+    p.driftDir = THREE.MathUtils.lerp(p.driftDir, targetDriftDir, 1 - Math.exp(-dt * 6.0));
+
     const speedSteerFactor = Math.min(p.speed / 18, 1.32);
-    const driftTurnBoost = wantDrift ? 1.52 : 1.05;
+    const driftTurnBoost = THREE.MathUtils.lerp(1.05, 1.52, p.driftAmount);
     const turnRate = p.steer * speedSteerFactor * driftTurnBoost;
     p.heading += turnRate * dt;
-
-    // Smooth controlled powerslide slip angle + drift-to-nitro charging
-    const targetDrift = wantDrift ? 0.96 : 0;
-    const prevDrift = p.driftAmount;
-    p.driftAmount = THREE.MathUtils.lerp(p.driftAmount, targetDrift, Math.min(1, dt * (wantDrift ? 7.5 : 5.5)));
-    if (Math.abs(steerIn) > 0.05) {
-      p.driftDir = -Math.sign(steerIn);
-    }
 
     if (p.driftAmount > 0.35 && p.speed > 18) {
       p.driftChainCharge += dt;
@@ -404,8 +425,6 @@ export class StreetRaceSimulation {
       p.driftChainCharge = 0;
     }
 
-    const slipAngle = p.driftAmount * 0.44 * Math.sign(p.steer || 1);
-
     // Move car in world XZ
     p.pos.x += -Math.sin(p.heading) * p.speed * dt;
     p.pos.z += -Math.cos(p.heading) * p.speed * dt;
@@ -419,18 +438,18 @@ export class StreetRaceSimulation {
       const fwdX = -Math.sin(p.heading);
       const fwdZ = -Math.cos(p.heading);
       const outwardDot = (fwdX * proj.right.x + fwdZ * proj.right.z) * sign;
+      const fwdTrackDot = fwdX * proj.tangent.x + fwdZ * proj.tangent.z;
 
       p.pos.x = proj.pos.x + proj.right.x * sign * maxLat;
       p.pos.z = proj.pos.z + proj.right.z * sign * maxLat;
 
-      // Smoothly damp outward velocity & align heading parallel to barrier (no harsh per-tick snap)
-      const headingErr = wrapAngleDelta(proj.heading - p.heading);
-      if (outwardDot > 0.015 || Math.abs(headingErr) > 0.22) {
-        const alignRate =
-          outwardDot > 0.015
-            ? Math.min(0.42, dt * (9 + outwardDot * 14))
-            : Math.min(0.28, dt * 7);
-        p.heading += headingErr * alignRate;
+      // Smoothly damp outward heading parallel to barrier (rate-limited so wall contact never snaps)
+      if (outwardDot > 0.015) {
+        const barrierHeading = fwdTrackDot >= 0 ? proj.heading : proj.heading + Math.PI;
+        const headingErr = wrapAngleDelta(barrierHeading - p.heading);
+        const alignRate = 1 - Math.exp(-dt * (5.5 + outwardDot * 6.0));
+        const maxAlignStep = dt * 2.4;
+        p.heading += THREE.MathUtils.clamp(headingErr * alignRate, -maxAlignStep, maxAlignStep);
       }
       if (p.speed > 20 && outwardDot > 0.08 && this.impactSoundCooldown <= 0) {
         this.wallHitCount += 1;
@@ -445,7 +464,7 @@ export class StreetRaceSimulation {
     } else {
       p.lateral = proj.lateral;
     }
-    p.visualYaw = p.heading + slipAngle;
+    p.visualYaw = p.heading + p.slipAngle;
 
     const deltaS = this.track.signedDeltaS(prevS, proj.s);
     p.s = proj.s;
@@ -482,12 +501,15 @@ export class StreetRaceSimulation {
     this.lastGear = gear;
 
     p.wheelSpin += (p.speed * dt) / 0.36;
+    const bodyK = 1 - Math.exp(-dt * 8);
     p.bodyPitch = THREE.MathUtils.lerp(
       p.bodyPitch,
       brake * 0.032 - throttle * 0.015 - p.nitroAmount * 0.028,
-      Math.min(1, dt * 8),
+      bodyK,
     );
-    p.bodyRoll = THREE.MathUtils.lerp(p.bodyRoll, -p.steer * 0.08, Math.min(1, dt * 8));
+    const lateralRollFactor = Math.min(1, p.speed / 14);
+    const targetRoll = (-p.steer * 0.075 - p.slipAngle * 0.055) * lateralRollFactor;
+    p.bodyRoll = THREE.MathUtils.lerp(p.bodyRoll, targetRoll, bodyK);
   }
 
   private stepAutopilotCruiser(r: RacerState, dt: number, targetSpeed: number) {
@@ -498,14 +520,17 @@ export class StreetRaceSimulation {
     const desiredHeading = Math.atan2(-dx, -dz);
     const err = wrapAngleDelta(desiredHeading - r.heading);
 
-    r.steer = THREE.MathUtils.lerp(r.steer, THREE.MathUtils.clamp(err * 1.8, -0.5, 0.5), Math.min(1, dt * 8));
+    const settleK = 1 - Math.exp(-dt * 6);
+    r.steer = THREE.MathUtils.lerp(r.steer, THREE.MathUtils.clamp(err * 1.8, -0.5, 0.5), 1 - Math.exp(-dt * 8));
     r.heading += err * Math.min(1, dt * 5.2);
-    r.speed = THREE.MathUtils.lerp(r.speed, targetSpeed, Math.min(1, dt * 2.5));
-    r.driftAmount = THREE.MathUtils.lerp(r.driftAmount, 0, dt * 5);
+    r.speed = THREE.MathUtils.lerp(r.speed, targetSpeed, 1 - Math.exp(-dt * 2.5));
+    r.slipAngle = THREE.MathUtils.lerp(r.slipAngle, 0, settleK);
+    r.driftAmount = THREE.MathUtils.lerp(r.driftAmount, 0, settleK);
+    r.driftDir = THREE.MathUtils.lerp(r.driftDir, 0, settleK);
     r.nitroActive = false;
-    r.nitroAmount = THREE.MathUtils.lerp(r.nitroAmount, 0, dt * 6);
+    r.nitroAmount = THREE.MathUtils.lerp(r.nitroAmount, 0, settleK);
     r.braking = false;
-    r.visualYaw = r.heading;
+    r.visualYaw = r.heading + r.slipAngle;
 
     r.pos.x += -Math.sin(r.heading) * r.speed * dt;
     r.pos.z += -Math.cos(r.heading) * r.speed * dt;
@@ -513,8 +538,8 @@ export class StreetRaceSimulation {
     r.s = proj.s;
     r.lateral = proj.lateral;
     r.wheelSpin += (r.speed * dt) / 0.36;
-    r.bodyPitch = THREE.MathUtils.lerp(r.bodyPitch, 0, dt * 6);
-    r.bodyRoll = THREE.MathUtils.lerp(r.bodyRoll, -r.steer * 0.06, dt * 6);
+    r.bodyPitch = THREE.MathUtils.lerp(r.bodyPitch, 0, settleK);
+    r.bodyRoll = THREE.MathUtils.lerp(r.bodyRoll, -r.steer * 0.06, settleK);
   }
 
   private stepAiRival(ai: RacerState, dt: number) {
@@ -564,14 +589,33 @@ export class StreetRaceSimulation {
     ai.speed = THREE.MathUtils.lerp(ai.speed, targetSpeed, Math.min(1, (accel * dt) / 22));
     ai.braking = targetSpeed < ai.speed - 4;
 
-    ai.steer = THREE.MathUtils.lerp(ai.steer, THREE.MathUtils.clamp(err * 1.9, -0.52, 0.52), Math.min(1, dt * 10));
+    const maxAiSteer = 0.52;
+    const maxAiSlip = 0.28;
+    ai.steer = THREE.MathUtils.lerp(
+      ai.steer,
+      THREE.MathUtils.clamp(err * 1.9, -maxAiSteer, maxAiSteer),
+      1 - Math.exp(-dt * 10),
+    );
     ai.heading += err * Math.min(1, dt * 6.4);
 
-    // Subtle visual drift in sharp corners
+    // Subtle continuous visual drift in sharp corners (zero Math.sign snap)
+    const aiSteerNorm = THREE.MathUtils.clamp(ai.steer / maxAiSteer, -1, 1);
     const aiWantDrift = Math.abs(err) > 0.22 && ai.speed > 32;
-    ai.driftAmount = THREE.MathUtils.lerp(ai.driftAmount, aiWantDrift ? 0.65 : 0, dt * 6);
-    if (Math.abs(err) > 0.05) ai.driftDir = -Math.sign(err);
-    ai.visualYaw = ai.heading + ai.driftAmount * 0.28 * Math.sign(ai.steer || 1);
+    const aiTargetSlip = aiWantDrift ? aiSteerNorm * maxAiSlip : 0;
+    ai.slipAngle = THREE.MathUtils.lerp(
+      ai.slipAngle,
+      aiTargetSlip,
+      1 - Math.exp(-dt * (aiWantDrift ? 5.5 : 5.0)),
+    );
+    const aiSlipNorm = THREE.MathUtils.clamp(ai.slipAngle / maxAiSlip, -1, 1);
+    const aiSlipIntensity = Math.min(1, Math.abs(ai.slipAngle) / 0.24);
+    const aiTargetDrift = aiWantDrift
+      ? Math.max(0.65 * Math.abs(aiSteerNorm), aiSlipIntensity)
+      : aiSlipIntensity;
+    ai.driftAmount = THREE.MathUtils.lerp(ai.driftAmount, aiTargetDrift, 1 - Math.exp(-dt * 6.0));
+    const aiTargetDriftDir = aiWantDrift ? -aiSteerNorm : -aiSlipNorm;
+    ai.driftDir = THREE.MathUtils.lerp(ai.driftDir, aiTargetDriftDir, 1 - Math.exp(-dt * 6.0));
+    ai.visualYaw = ai.heading + ai.slipAngle;
 
     ai.pos.x += -Math.sin(ai.heading) * ai.speed * dt;
     ai.pos.z += -Math.cos(ai.heading) * ai.speed * dt;
