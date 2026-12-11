@@ -10,10 +10,22 @@ import type { SingleStageController } from "../stage-controller.js";
 import type { PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
 import { getArtRecipeUiCopy, translateArtRecipeCopy } from "./fast-brief-bar.js";
 
+export const ART_RECIPE_THUMBNAILS: Readonly<Record<ArtRecipeFamilyId, string>> = {
+  "sunlit-craft-ceramic": "./media/art-style-sunlit-craft-ceramic.webp",
+  "kinetic-arcade-coastal": "./media/art-style-kinetic-arcade-coastal.webp",
+  "tactile-clockwork-diorama": "./media/art-style-tactile-clockwork-diorama.webp",
+  "atmospheric-twilight-noir": "./media/art-style-atmospheric-twilight-noir.webp",
+};
+
+export function getArtRecipeThumbnailUrl(family: ArtRecipeFamilyId): string {
+  return ART_RECIPE_THUMBNAILS[family];
+}
+
 export interface ArtRecipeCardMeta {
   readonly id: ArtRecipeFamilyId;
   readonly shortName: string;
   readonly subtitle: string;
+  readonly thumbnailUrl: string;
   readonly swatches: readonly [string, string, string];
   readonly recipe: ArtRecipe;
 }
@@ -44,6 +56,7 @@ export function buildDefaultArtRecipeCards(
       id: recipe.family,
       shortName: copy?.shortName ?? recipe.displayName,
       subtitle: copy?.description ?? recipe.summary,
+      thumbnailUrl: getArtRecipeThumbnailUrl(recipe.family),
       swatches: [recipe.palette.primary, recipe.palette.secondary, recipe.palette.accent] as const,
       recipe,
     };
@@ -289,24 +302,32 @@ export class ArtRecipeSwitcherPanel {
       btn.disabled = this.busy || !canSwitch;
       btn.title = `${shortName} · ${subtitle}`;
 
-      const swatches = document.createElement("span");
-      swatches.className = "pm-art-swatches";
-      swatches.setAttribute("aria-hidden", "true");
-      for (const hex of card.swatches) {
-        const sw = document.createElement("span");
-        sw.className = "pm-art-swatch";
-        sw.style.backgroundColor = hex;
-        sw.dataset.hex = hex;
-        swatches.appendChild(sw);
-      }
+      const thumbWrap = document.createElement("span");
+      thumbWrap.className = "pm-art-thumb-wrap";
+      thumbWrap.setAttribute("aria-hidden", "true");
+      thumbWrap.style.background = `linear-gradient(135deg, ${card.swatches[0]}, ${card.swatches[1]})`;
+
+      const thumb = document.createElement("img");
+      thumb.className = "pm-art-thumb";
+      thumb.src = card.thumbnailUrl;
+      thumb.alt = "";
+      thumb.width = 64;
+      thumb.height = 36;
+      thumb.decoding = "async";
+      thumb.dataset.artThumb = card.id;
+      thumbWrap.appendChild(thumb);
 
       const meta = document.createElement("span");
       meta.className = "pm-art-card-meta";
       const name = document.createElement("strong");
+      name.className = "pm-art-card-name";
       name.textContent = shortName;
-      meta.append(name);
+      const sub = document.createElement("span");
+      sub.className = "pm-art-card-sub";
+      sub.textContent = subtitle;
+      meta.append(name, sub);
 
-      btn.append(swatches, meta);
+      btn.append(thumbWrap, meta);
       btn.addEventListener("click", () => {
         void this.applyRecipe(card.id);
       });
