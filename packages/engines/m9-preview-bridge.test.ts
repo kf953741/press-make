@@ -186,7 +186,9 @@ describe("M9 simulation regressions", () => {
       sim.step({ ...idle, jump: true });
       expect(sim.state.player.grounded).toBe(false);
       const before = { ...sim.state.player };
-      expect(sim.step({ ...idle, left: true, dash: true })).toContainEqual({ tick: 2, event: "boost" });
+      expect(sim.step({ ...idle, left: true, dash: true })).toContainEqual(
+        expect.objectContaining({ tick: 2, event: "boost" }),
+      );
       expect(sim.state.player.x).toBeLessThan(before.x - pixelConfig.values.runSpeed / 60);
       expect(sim.state.player.y).toBe(before.y);
       expect(sim.boostCharge).toBe(0);
@@ -200,7 +202,9 @@ describe("M9 simulation regressions", () => {
     };
     expect(airDash()).toEqual(airDash());
     sim.restart(42);
-    expect(sim.step({ ...idle, dash: true })).toContainEqual({ tick: 1, event: "boost" });
+    expect(sim.step({ ...idle, dash: true })).toContainEqual(
+      expect.objectContaining({ tick: 1, event: "boost" }),
+    );
     expect(sim.state.player.grounded).toBe(true);
     expect(sim.state.player.x).toBeGreaterThan(90 + pixelConfig.values.runSpeed / 60);
   });

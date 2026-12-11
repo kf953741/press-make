@@ -7,6 +7,7 @@ import { initDormantPreviewBridge, type TuningSpecLike } from "./game/previewBri
 import {
   DASH_UPGRADES,
   PixelDashSim,
+  getJumpPadVisualState,
   type DashTuningValues,
   type SimEvent,
   type SimInput,
@@ -25,19 +26,33 @@ if (requestedScene !== null && requestedScene !== "rooftop-run") {
 
 const findSlot = (slotId: string) => assetsManifest.slots.find((s) => s.slotId === slotId);
 const heroSlot = findSlot("hero-fox");
+const heroIdle1Slot = findSlot("hero-fox-idle-1");
+const heroRunSlots = [0, 1, 2, 3, 4, 5].map((i) => findSlot(`hero-fox-run-${i}`));
+const heroJumpSlot = findSlot("hero-fox-jump");
+const heroFallSlot = findSlot("hero-fox-fall");
 const heroDashSlot = findSlot("hero-fox-dash");
 const skylineSlot = findSlot("skyline-bg");
 const crystalSlot = findSlot("dash-crystal");
 const jumpPadSlot = findSlot("jump-pad");
+const jumpPadCompressedSlot = findSlot("jump-pad-compressed");
+const jumpPadExtendedSlot = findSlot("jump-pad-extended");
 const portalSlot = findSlot("neon-portal");
 const backdropSlot = findSlot("title-backdrop");
 
 const sceneAssetUrls: PixelDashAssetUrls = {
   ...(heroSlot ? { heroUrl: `./${heroSlot.adoptedPath}` } : {}),
+  ...(heroIdle1Slot ? { heroIdle1Url: `./${heroIdle1Slot.adoptedPath}` } : {}),
+  ...(heroRunSlots.every(Boolean)
+    ? { heroRunUrls: heroRunSlots.map((slot) => `./${slot!.adoptedPath}`) }
+    : {}),
+  ...(heroJumpSlot ? { heroJumpUrl: `./${heroJumpSlot.adoptedPath}` } : {}),
+  ...(heroFallSlot ? { heroFallUrl: `./${heroFallSlot.adoptedPath}` } : {}),
   ...(heroDashSlot ? { heroDashUrl: `./${heroDashSlot.adoptedPath}` } : {}),
   ...(skylineSlot ? { skylineUrl: `./${skylineSlot.adoptedPath}` } : {}),
   ...(crystalSlot ? { crystalUrl: `./${crystalSlot.adoptedPath}` } : {}),
   ...(jumpPadSlot ? { jumpPadUrl: `./${jumpPadSlot.adoptedPath}` } : {}),
+  ...(jumpPadCompressedSlot ? { jumpPadCompressedUrl: `./${jumpPadCompressedSlot.adoptedPath}` } : {}),
+  ...(jumpPadExtendedSlot ? { jumpPadExtendedUrl: `./${jumpPadExtendedSlot.adoptedPath}` } : {}),
   ...(portalSlot ? { portalUrl: `./${portalSlot.adoptedPath}` } : {}),
 };
 
@@ -438,6 +453,8 @@ window.__PRESSMAKE__ = {
   schemaVersion: 1,
   getSnapshot() {
     const s = sim.state;
+    const heroAnim = phaserScene.getHeroAnimResolution();
+    const activePad = s.jumpPads.find((pad) => pad.compressTicks > 0);
     return {
       schemaVersion: 1,
       phase: s.phase,
@@ -453,12 +470,17 @@ window.__PRESSMAKE__ = {
         maxHull: s.maxHull,
         playerX: Math.round(s.player.x * 10) / 10,
         playerY: Math.round(s.player.y * 10) / 10,
+        playerVy: Math.round(s.player.vy * 10) / 10,
         upgradeCount: s.activeUpgradeIds.length,
         boostCharge: sim.boostCharge,
         speedrunMs: s.speedrunMs,
         deaths: s.deaths,
         wallSliding: s.player.wallSlideDir !== 0,
         heroTextureLoaded: phaserScene.isHeroTextureLoaded(),
+        heroAnimState: heroAnim.state,
+        heroTextureKey: heroAnim.textureKey,
+        heroRotationRad: Math.round(heroAnim.rotationRad * 1000) / 1000,
+        activeSpringState: activePad ? getJumpPadVisualState(activePad) : "idle",
         backdropAssetHash: backdropSlot?.adoptedHash ?? "",
         rendererType: game.renderer?.type === Phaser.WEBGL ? "webgl" : "canvas",
       },

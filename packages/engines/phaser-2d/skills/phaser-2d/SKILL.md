@@ -21,8 +21,10 @@ Aim for playable `src/main.ts` in ~60s before slow assets (`references/live-grow
 ## 2. Visual layering (back → front)
 1. Sky/far parallax (0.1–0.3, low contrast). 2. Mid parallax/dressing (0.4–0.7). 3. Playfield tiles/props (1.0, high contrast). 4. Actors (hero brightest; enemies distinct hue + rim). 5. VFX → 6. HUD (`setScrollFactor(0)`, own camera on shake). Use `setDepth` constants; verify grayscale silhouettes.
 
-## 3. Sprite animation
-- Run `pressmake_asset` (`action: "process_image"`, `op: "normalize_frames"`, union bbox, `bottom-center`) before `this.anims.create({ key, frames, frameRate: 10–14, repeat })`.
+## 3. Sprite animation & platformer interactables
+- **Mandatory multi-state hero animation**: Never drive a 2D platformer protagonist with a single static running pose across all states. Ship distinct grounded `Idle` (≥2-frame breathing, feet planted), `Run` (≥4-frame stride cycle, 10–14 fps), `Jump` (rising `vy < 0`), and `Fall` (descending `vy >= 0`) frames—plus `Dash` when applicable—normalized onto one uniform canvas with an identical bottom-center baseline (`origin(0.5, 1)`) so state transitions never pop in height or horizontal pivot.
+- **Hole-aware cutout + connected-component denoise**: Chroma-key sprite extraction MUST clear both exterior border background and enclosed interior holes (between limbs, scarves, and spring coils) with hue-safe despill, then filter disconnected debris components (`<1.5%` of primary component area) using `chromaKeyCutoutRgba`, `removeDisconnectedDebrisRgba`, and `normalizeSpriteFrameRgba` from `@pressmake/engine-phaser-2d` (or `pressmake_asset` `bg_remove` + `normalize_frames`).
+- **Vertical spring / jump-pad contract**: Anchor spring pads at bottom-center (`origin(0.5, 1.0)`) with uniform-width `idle` → `compressed` (~55–70 ms) → `extended` (~200 ms) → `idle` frames so the baseplate stays locked while coils rebound purely vertically. Launching off a spring must immediately leave `grounded`, grant an uncut upward velocity impulse (exempt from variable-jump-release velocity cuts), and keep the hero upright in `Jump` pose (`|rotation| <= 0.12 rad`)—never flip/invert the character upside-down or trap them in spinning concentric portal rings.
 - Origin `(0.5, 1)` for grounded actors; flip via `setFlipX`, never negative scale.
 - Pixel art: `pixelArt: true`, integer zoom, `roundPixels: true`, `interpolation: "nearest"`; add squash/stretch (0.85↔1.15, 80–120 ms) + anticipation.
 
