@@ -3,23 +3,23 @@
   "gameTitle": "Unbound Nightline",
   "engineId": "three-3d",
   "archetypeId": "custom-3d-runtime",
-  "coreFantasy": "驾驶原版街头超跑在湿滑的霓虹雨夜街区穿行。",
-  "coreLoop": "从追尾演示接管车辆，自由加速、转向、漂移和喷氮，也可随时切换预设。",
+  "coreFantasy": "在霓虹雨夜闭合街道赛道与三辆对手超跑同场竞速，漂移蓄氮气、喷射超车并冲线夺冠。",
+  "coreLoop": "发车格 3-2-1-GO 起步，随弯道指引牌高速入弯漂移积攒氮气，踩过加速垫与释放氮气反超三辆 AI 对手，按检查点完成两圈冲线结算，并可随时切换自由巡航与展车视角。",
   "keyChoices": [
-    "自由驾驶或使用追尾、漂移、氮气、展车四种演示预设。",
-    "选择漂移入弯时机和氮气加速时机。"
+    "选择贴近弯心的常规走线保速，或按空格触发漫画烟雾漂移以快速充能氮气。",
+    "决定在直道还是出弯超车窗口释放氮气爆裂，并抢占赛道上的霓虹加速垫。"
   ],
   "lockedRules": [
     {
       "id": "offline-assets",
-      "statement": "运行时从本项目加载现有车体、轮胎、街区、夜景环境贴图和沥青纹理。",
+      "statement": "运行时从本项目加载现有超跑、霓虹街区、外滩夜景环境贴图与沥青 PBR 纹理。",
       "lockedAtRevision": 1,
       "category": "rule"
     },
     {
-      "id": "showcase-controls",
-      "statement": "保留自由驾驶和四种演示预设，以及湿路反射、漫画漂移烟和氮气喷射。",
-      "lockedAtRevision": 1,
+      "id": "racing-and-vfx-signature",
+      "statement": "完整保留 1024p 湿路镜面反射、雨滴涟漪、2D 漫画漂移烟火花与爆裂氮气光翼，并保持闭合赛道与四车同场竞速。",
+      "lockedAtRevision": 2,
       "category": "rule"
     }
   ],
@@ -29,21 +29,25 @@
       "#FA3188",
       "#C8FF2E"
     ],
-    "camera": "低位追尾、侧后漂移、宽角氮气、近地展车。",
+    "camera": "默认低机位竞速追尾视角，C 键切换近距追尾与引擎盖第一人称视角，V 键可切自由巡航或展车欣赏。",
     "readabilityHierarchy": [
-      "街头超跑",
-      "反光赛道",
-      "霓虹街区",
-      "漫画特效"
+      "玩家超跑与三辆霓虹涂装对手车",
+      "反光湿路、弯道方向光箭与加速垫",
+      "霓虹摩天楼街区与光影隧道"
     ],
-    "uiSafeZones": "镜头选择位于顶部，控制说明和仪表位于底部。",
+    "uiSafeZones": "名次/圈数/计时位于左上，小地图与快捷开关位于右上，时速表与氮气条位于右下，中央路面完全通透。",
     "referenceAssetHashes": [
       "63e8eb2443cee025fcda4437752743bdfa58b54555c5ee0d553c27c24577fb09"
     ]
   },
   "audioDirection": {
-    "mood": "保留原 Demo 的静音演示。",
-    "eventCues": []
+    "mood": "WebAudio 合成超跑六档声浪、换挡放炮、漂移胎噪、氮气爆燃与发车/冲线提示音。",
+    "eventCues": [
+      "发车倒计时",
+      "加速垫",
+      "检查点",
+      "冲线结算"
+    ]
   },
   "terminalPlaytest": {
     "kind": "endless"

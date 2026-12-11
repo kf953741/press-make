@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <link rel="icon" href="data:," />
   <title>UNBOUND // NIGHTLINE</title>
   <link rel="stylesheet" href="./assets/style.css" />
@@ -16,50 +16,112 @@
   <div id="loading">
     <div class="load-box">
       <div class="load-title">UNBOUND // NIGHTLINE</div>
-      <div class="load-sub" id="load-status">Loading HDRI, Wet PBR Asphalt &amp; Hero Assets...</div>
+      <div class="load-sub" id="load-status">Loading Circuit, Wet Asphalt &amp; Supercar Fleet...</div>
     </div>
   </div>
 
-  <div class="status-banner" id="tag-banner"><span id="tag-text">BURST NITROUS // +300%</span></div>
-
   <div class="hud" id="hud">
     <div class="hud-top">
-      <div class="brand-tag">
-        <div>
-          <div class="brand-title">UNBOUND // NIGHTLINE</div>
-          <div class="brand-sub">Three.js PBR Clearcoat • Planar Mirror Wet Asphalt • 2D Comic VFX</div>
+      <!-- Top-Left: Position, Lap, Timer -->
+      <div class="race-cluster" id="race-cluster">
+        <div class="pos-card">
+          <div class="pos-num" id="pos-val">4</div>
+          <div class="pos-total">/4</div>
+        </div>
+        <div class="race-meta">
+          <div class="lap-line" id="lap-val">LAP <b>1/2</b></div>
+          <div class="time-line" id="time-val">00:00.00</div>
+          <div class="best-line" id="best-val">BEST --:--.--</div>
         </div>
       </div>
-      <div class="mode-bar">
-        <button id="btn-start" class="mode-btn active" data-shot="chase"><span>[1] Chase</span></button>
-        <button class="mode-btn" data-shot="drift"><span>[2] Drift VFX</span></button>
-        <button class="mode-btn" data-shot="nitro"><span>[3] Nitro Wings</span></button>
-        <button class="mode-btn" data-shot="showroom"><span>[4] Showroom</span></button>
+
+      <!-- Top-Center: Lightweight Countdown & Status Banners -->
+      <div class="hud-center-stack">
+        <div class="countdown-pill" id="countdown-pill" hidden>
+          <span id="countdown-num">3</span>
+        </div>
+        <div class="status-banner" id="tag-banner"><span id="tag-text">GO!</span></div>
+        <div class="wrong-way-pill" id="wrong-way-pill" hidden>
+          <span>WRONG WAY</span>
+          <button type="button" id="btn-recover" class="recover-btn">RESET [BACKSPACE]</button>
+        </div>
+      </div>
+
+      <!-- Top-Right: Minimap & Compact Quick Controls -->
+      <div class="top-right-cluster">
+        <div class="minimap-card" id="minimap-card">
+          <canvas id="minimap" width="132" height="132"></canvas>
+        </div>
+        <div class="quick-actions">
+          <button type="button" id="btn-cam" class="hud-btn" title="Switch Camera (C)"><span>CAM: CHASE</span></button>
+          <button type="button" id="btn-mode" class="hud-btn" title="Switch Mode (V)"><span>RACE</span></button>
+          <button type="button" id="btn-mute" class="hud-btn" title="Toggle Sound (M)"><span>SFX: ON</span></button>
+          <button type="button" id="btn-restart" class="hud-btn accent" title="Restart Race (R)"><span>RESTART</span></button>
+        </div>
+        <div class="showroom-bar" id="showroom-bar" hidden>
+          <button type="button" class="mode-btn active" data-shot="chase"><span>[1] Chase</span></button>
+          <button type="button" class="mode-btn" data-shot="drift"><span>[2] Drift</span></button>
+          <button type="button" class="mode-btn" data-shot="nitro"><span>[3] Nitro</span></button>
+          <button type="button" class="mode-btn" data-shot="showroom"><span>[4] Studio</span></button>
+        </div>
       </div>
     </div>
 
+    <!-- Bottom HUD: Controls Hint + Touch Controls + Speedometer -->
     <div class="hud-bottom">
-      <div class="controls-hint">
-        <div><b>WASD / ARROWS</b> Drive &nbsp;•&nbsp; <b>SPACE</b> Comic Drift &nbsp;•&nbsp; <b>SHIFT</b> Burst Nitrous &nbsp;•&nbsp; <b>1–4</b> Presets</div>
-        <div class="stat-line" id="perf-line">FPS <em>60</em> • MODE <em>HERO CHASE</em> • REFLECTOR <em>1024P HDR</em></div>
+      <div class="controls-hint" id="controls-hint">
+        <div><b>WASD / ARROWS</b> Drive &nbsp;•&nbsp; <b>SPACE</b> Drift &nbsp;•&nbsp; <b>SHIFT</b> Nitro &nbsp;•&nbsp; <b>C</b> Cam &nbsp;•&nbsp; <b>V</b> Cruise &nbsp;•&nbsp; <b>R</b> Restart</div>
+        <div class="stat-line" id="perf-line">FPS <em>60</em> • CAM <em>CHASE</em> • REFLECTOR <em>1024P HDR</em></div>
       </div>
 
-      <div class="speed-cluster">
-        <div class="speed-card">
-          <div class="gear-badge" id="gear-val">4</div>
-          <div class="speed-num" id="speed-val">218</div>
-          <div class="speed-unit">KM/H</div>
+      <div class="touch-left" id="touch-left-pad" hidden>
+        <button type="button" id="touch-left" class="touch-btn steer-btn" data-pm-action="steer-left" aria-label="Steer Left">◀</button>
+        <button type="button" id="touch-right" class="touch-btn steer-btn" data-pm-action="steer-right" aria-label="Steer Right">▶</button>
+      </div>
+
+      <div class="bottom-right-group">
+        <div class="touch-right" id="touch-right-pad" hidden>
+          <button type="button" id="touch-drift" class="touch-btn action-btn drift-btn" data-pm-action="drift">DRIFT</button>
+          <button type="button" id="touch-boost" class="touch-btn action-btn nitro-btn" data-pm-action="boost">NITRO</button>
+          <button type="button" id="touch-forward" class="touch-btn action-btn gas-btn" data-pm-action="move-forward">GAS</button>
         </div>
-        <div class="bars-wrap">
-          <div class="bar-row">
-            <div class="bar-lbl">NITRO</div>
-            <div class="bar-track"><div class="bar-fill" id="nitro-fill"></div></div>
+
+        <div class="speed-cluster">
+          <div class="speed-card">
+            <div class="gear-badge" id="gear-val">N</div>
+            <div class="speed-num" id="speed-val">0</div>
+            <div class="speed-unit">KM/H</div>
           </div>
-          <div class="bar-row">
-            <div class="bar-lbl">DRIFT</div>
-            <div class="bar-track"><div class="bar-fill" id="drift-fill"></div></div>
+          <div class="bars-wrap">
+            <div class="bar-row">
+              <div class="bar-lbl">NITRO</div>
+              <div class="bar-track"><div class="bar-fill" id="nitro-fill"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-lbl">DRIFT</div>
+              <div class="bar-track"><div class="bar-fill" id="drift-fill"></div></div>
+            </div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Finish Results Overlay -->
+  <div class="finish-overlay" id="finish-overlay" hidden>
+    <div class="finish-card">
+      <div class="finish-kicker">UNBOUND // NIGHTLINE CIRCUIT</div>
+      <div class="finish-rank" id="finish-rank-text">1ST PLACE</div>
+      <div class="finish-stats">
+        <div class="stat-box"><span class="stat-k">TOTAL TIME</span><span class="stat-v" id="fin-time">01:08.42</span></div>
+        <div class="stat-box"><span class="stat-k">BEST LAP</span><span class="stat-v" id="fin-best">00:33.90</span></div>
+        <div class="stat-box"><span class="stat-k">TOP SPEED</span><span class="stat-v" id="fin-speed">338 KM/H</span></div>
+        <div class="stat-box"><span class="stat-k">DRIFT DIST</span><span class="stat-v" id="fin-drift">245 M</span></div>
+      </div>
+      <div class="standings-list" id="standings-list"></div>
+      <div class="finish-actions">
+        <button type="button" id="btn-race-again" class="finish-btn primary"><span>RACE AGAIN [R]</span></button>
+        <button type="button" id="btn-finish-cruise" class="finish-btn"><span>FREE CRUISE [V]</span></button>
       </div>
     </div>
   </div>
