@@ -30,6 +30,7 @@ afterSign: scripts/notarize-mac.mjs
 mac:
   category: public.app-category.developer-tools
   icon: build/icon.icns
+  type: distribution
   hardenedRuntime: true
   gatekeeperAssess: false
   notarize: false

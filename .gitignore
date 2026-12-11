@@ -6,6 +6,7 @@ build/
 !apps/desktop/build/icon.png
 out/
 build-stage/
+build-stage-signed/
 release/
 .pressmake/
 *.tsbuildinfo

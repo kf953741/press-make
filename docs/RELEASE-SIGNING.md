@@ -1,28 +1,38 @@
 # Press Make — 正式发布代码签名、公证与 Authenticode 指南
 
-Press Make 的桌面打包脚本（`apps/desktop/scripts/run-builder.mjs`、`apps/desktop/electron-builder.yml`、`apps/desktop/scripts/notarize-mac.mjs`）采用**环境变量按需启用**机制：
-- 日常开发与普通 CI 未配置签名环境变量时自动跳过签名/公证，保持构建零阻塞；
-- 发布正式版本（`v*` Tag 或签名发布机）注入下列机密环境变量后，自动执行 Hardened Runtime 签名、Apple 公证装订（Stapling）以及 Windows Authenticode 签名。
+macOS 常规安装包由 electron-builder 用已配置的 Developer ID Application 签名，应用标识固定为 `com.pressmake.desktop`。签名在资源写入后执行，产物生成前验签。没有签名身份时，常规打包会报错。无证书的 CI 用 `CSC_IDENTITY_AUTO_DISCOVERY=false` 构建烟测包，继续输出到 `apps/desktop/release/`。
 
 ---
 
 ## 1. macOS Developer ID 签名与 Apple 公证
 
-在打包前配置以下环境变量（严禁写入仓库或日志）：
+本机安装构建从当前用户的钥匙串选取证书。将 Press Make 获准使用的 Developer ID Application 证书 SHA-1 指纹保存在 `~/.config/pressmake-signing/certificate-sha1`。证书轮换时更新指纹，并继续使用原 Apple Developer Team ID。指定要求绑定团队和应用标识，允许同团队换证书。
+
+签名发布机可以通过 `CSC_NAME` 选择已安装的证书，或用下列变量导入证书。使用显式证书配置且没有本机指纹时，设置可信的 `PRESSMAKE_MAC_EXPECTED_TEAM`。只需验签的主机也可以只提供该团队 ID，无需安装签名私钥。签名和公证凭据保存在签名主机或 CI 的 secret 配置中。
+
 - `CSC_LINK`：Base64 编码的 Developer ID Application `.p12` 证书（或文件路径）
 - `CSC_KEY_PASSWORD`：`.p12` 证书密码
-- **推荐公证方式（Keychain Profile，命令行零密码暴露）**：先通过 `xcrun notarytool store-credentials "pressmake-notary" --apple-id ... --team-id ... --password ...` 存入系统钥匙串，再配置 `APPLE_NOTARY_KEYCHAIN_PROFILE=pressmake-notary`
+- **推荐公证方式（Keychain Profile）**：先通过 `xcrun notarytool store-credentials "pressmake-notary" --apple-id ... --team-id ...` 按安全提示录入，再配置 `APPLE_NOTARY_KEYCHAIN_PROFILE=pressmake-notary`
 - **CI 备用方式**：配置 `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`（`apps/desktop/electron-builder.yml` 已设 `mac.notarize: false` 确保仅走 `afterSign` 单通道，且失败日志自动脱敏）
 
 权限声明文件位于 `apps/desktop/packaging/entitlements.mac.plist`（已启用 `hardenedRuntime: true`）。构建命令：
 ```bash
 pnpm build && pnpm --filter @pressmake/desktop pack:dist
 ```
-验证签章与 Gatekeeper（公证后）：
+签名版的 app、DMG 和 ZIP 位于 `apps/desktop/release/signed/`。为真实用户配置更新时，包括夜间 Clean-Install、普通安装候选和从同一包派生的本机新版，先完成所有资源改写再用 electron-builder 打包，复制时使用上面的签名目录。覆盖安装前，对候选本身执行下列校验。用户退出应用且没有创作任务后，按 Clean-Install 流程复制，在安装路径再次验签后启动。首次从旧 ad hoc 包切换时，macOS 可能要求一次「始终允许」访问现有的 Press Make Safe Storage 项，后续由稳定的签名身份延续授权。
+
 ```bash
-codesign --verify --deep --strict --verbose=2 "apps/desktop/release/mac-arm64/Press Make.app"
-spctl --assess --type execute --verbose=4 "apps/desktop/release/mac-arm64/Press Make.app"
-xcrun stapler validate "apps/desktop/release/mac-arm64/Press Make.app"
+node apps/desktop/scripts/verify-mac-app.mjs "apps/desktop/release/signed/mac-arm64/Press Make.app"
+node apps/desktop/scripts/verify-mac-app.mjs "$HOME/Applications/Press Make.app"
+```
+
+在测试环境运行签名版打包烟测时，通过 `smoke:packaged --executable` 指定 `release/signed/` 下 app 的 `Contents/MacOS/Press Make`。烟测的默认搜索路径仍供无证书 CI 使用。
+
+公证完成后验证 Gatekeeper 和装订票据。
+
+```bash
+spctl --assess --type execute --verbose=4 "apps/desktop/release/signed/mac-arm64/Press Make.app"
+xcrun stapler validate "apps/desktop/release/signed/mac-arm64/Press Make.app"
 ```
 
 ---

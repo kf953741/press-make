@@ -21,7 +21,7 @@
     "smoke:dev": "node scripts/run-smoke.mjs --mode dev",
     "smoke:packaged": "node scripts/run-smoke.mjs --mode packaged",
     "start": "electron .",
-    "clean": "rm -rf dist build-stage release"
+    "clean": "rm -rf dist build-stage build-stage-signed release"
   },
   "dependencies": {
     "@pressmake/agent": "workspace:*",
