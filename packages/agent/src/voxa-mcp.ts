@@ -29,11 +29,14 @@ export const MAX_VOXA_VEHICLE_PROMPT_CHARS = MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
 export const CANONICAL_ARTICULATED_VEHICLE_CLAUSE =
   "Separate chassis body and four detached wheels (Wheel_FL, Wheel_FR, Wheel_RL, Wheel_RR) with clear gaps from wheel arches, each wheel centered on its local rotation pivot, front facing -Z and rear +Z, stationary brake calipers inside hubs.";
 
-export type Voxa3dTaskPhase = "queued" | "generating" | "exporting";
+export type Voxa3dTaskPhase = "queued" | "generating" | "remeshing" | "rigging" | "animating" | "exporting";
 
 export const VOXA_3D_PHASE_MESSAGES: Readonly<Record<Voxa3dTaskPhase, string>> = {
   queued: "排队等待空位，请稍候（最多同时生成 2 个 3D 模型）",
   generating: "正在建模与贴图",
+  remeshing: "正在优化模型面数",
+  rigging: "正在自动绑定骨骼",
+  animating: "正在生成角色动作",
   exporting: "正在导出模型",
 };
 
@@ -49,10 +52,14 @@ export function formatVoxa3dConcurrencyQueueHint(maxConcurrent = VOXA_MAX_CONCUR
 
 export function isVoxaConcurrencyLimitError(input: unknown): boolean {
   if (input instanceof Model3dProviderError) {
-    return input.waitingForCapacity || (input.httpStatus === 429 && /no_more_concurrent_tasks/i.test(input.message));
+    return (
+      input.waitingForCapacity ||
+      (input.httpStatus === 429 &&
+        /no_more_concurrent_tasks|concurrency_limit/i.test(`${input.providerErrorCode ?? ""} ${input.message}`))
+    );
   }
   const text = typeof input === "string" ? input : input instanceof Error ? input.message : "";
-  return /no_more_concurrent_tasks|active-task limit|当前 3D 生成通道已满/i.test(text);
+  return /no_more_concurrent_tasks|concurrency_limit|active-task limit|当前 3D 生成通道已满/i.test(text);
 }
 
 export function resolveVoxa3dFriendlyStatus(params: {
@@ -74,6 +81,27 @@ export function resolveVoxa3dFriendlyStatus(params: {
   const pct = typeof params.progressPct === "number" && Number.isFinite(params.progressPct)
     ? ` (${Math.max(0, Math.min(100, Math.round(params.progressPct)))}%)`
     : "";
+  if (/正在优化模型面数|remesh_model/i.test(warningText)) {
+    return {
+      phase: "remeshing",
+      label: "正在优化模型面数",
+      hint: `正在优化模型面数${pct}`,
+    };
+  }
+  if (/正在自动绑定骨骼|rig_model/i.test(warningText)) {
+    return {
+      phase: "rigging",
+      label: "正在自动绑定骨骼",
+      hint: `正在自动绑定骨骼${pct}`,
+    };
+  }
+  if (/正在生成角色动作|animate_model/i.test(warningText)) {
+    return {
+      phase: "animating",
+      label: "正在生成角色动作",
+      hint: `正在生成角色动作${pct}`,
+    };
+  }
   if (
     params.hasExportStarted ||
     /正在导出|get_export|create_export|optimized export/i.test(warningText)
@@ -139,6 +167,7 @@ export interface PollVoxaMcpOptions {
   beforeExportCreate?: () => boolean;
   onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
   onExportFallback?: (reason: string) => void;
+  onModelId?: (modelId: string) => void;
   nowImpl?: () => number;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
@@ -174,18 +203,19 @@ function isRetryableExportError(err: unknown): boolean {
   return false;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
+export function asVoxaRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 }
+const asRecord = asVoxaRecord;
 
 function combineSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
-function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function defaultVoxaSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
   }
@@ -201,10 +231,12 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+const defaultSleep = defaultVoxaSleep;
 
-function allSecrets(cfg: Pick<Model3dProviderConfig, "apiKey" | "diagnosticSecrets">): string[] {
+export function allVoxaSecrets(cfg: Pick<Model3dProviderConfig, "apiKey" | "diagnosticSecrets">): string[] {
   return [...(cfg.apiKey ? [cfg.apiKey] : []), ...(cfg.diagnosticSecrets ?? [])];
 }
+const allSecrets = allVoxaSecrets;
 
 function normalizeVoxaEndpoint(rawUrl?: string): string {
   try {
@@ -233,18 +265,19 @@ function resolveVoxaAuthHeader(
   return { Authorization: `Bearer ${trimmedKey}` };
 }
 
-function safeVoxaId(value: unknown, secrets: readonly string[]): string | undefined {
+export function safeVoxaId(value: unknown, secrets: readonly string[]): string | undefined {
   const id = typeof value === "string" ? value.trim() : "";
   return /^[A-Za-z0-9_-]{1,128}$/.test(id) && redactMediaProviderText(id, secrets) === id
     ? id
     : undefined;
 }
 
-function pickUrlString(value: unknown): string | undefined {
+export function pickVoxaUrlString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return /^https?:\/\//i.test(trimmed) ? trimmed : undefined;
 }
+const pickUrlString = pickVoxaUrlString;
 
 function clampProgressPct(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
@@ -321,7 +354,7 @@ function parseSseOrJson(rawBody: string, contentType: string, requestId: number)
   return undefined;
 }
 
-function extractMessageFromErrorRecord(errObj: unknown, fallback: string): string {
+export function extractMessageFromVoxaErrorRecord(errObj: unknown, fallback: string): string {
   const rec = asRecord(errObj);
   if (!rec) return typeof errObj === "string" && errObj.trim() ? errObj.trim() : fallback;
   const parts: string[] = [];
@@ -329,6 +362,7 @@ function extractMessageFromErrorRecord(errObj: unknown, fallback: string): strin
   if (typeof rec.message === "string" && rec.message.trim()) parts.push(rec.message.trim());
   return parts.length > 0 ? parts.join(": ") : fallback;
 }
+const extractMessageFromErrorRecord = extractMessageFromVoxaErrorRecord;
 
 function throwVoxaHttpStatusError(
   status: number,
@@ -336,28 +370,39 @@ function throwVoxaHttpStatusError(
   operation: string,
   apiKey?: string,
   errorCode?: unknown,
+  errorDetails?: Record<string, unknown>,
 ): never {
+  const normalizedCode = typeof errorCode === "string" && errorCode.trim() ? errorCode.trim() : undefined;
+  const extraOpts = {
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(normalizedCode ? { providerErrorCode: normalizedCode } : {}),
+    ...(errorDetails ? { errorDetails } : {}),
+  };
   if (status === 401 || status === 403) {
     throw new Model3dProviderError(`Voxa3D MCP ${operation} authentication failed (${status}): ${detail}`, {
       category: "auth",
       confirmedNotExecuted: true,
       retryable: false,
       httpStatus: status,
-      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...extraOpts,
     });
   }
   if (status === 429) {
-    const waitingForCapacity = errorCode === "no_more_concurrent_tasks";
+    const isDailyQuota = normalizedCode === "daily_quota_exceeded";
+    const waitingForCapacity =
+      normalizedCode === "no_more_concurrent_tasks" || normalizedCode === "concurrency_limit";
     throw new Model3dProviderError(`Voxa3D MCP ${operation} rate-limited (${status}): ${detail}`, {
       category: "rate_limit",
       confirmedNotExecuted: true,
-      retryable: true,
+      retryable: !isDailyQuota,
       waitingForCapacity,
-      userMessage: waitingForCapacity
-        ? formatVoxa3dConcurrencyQueueHint()
-        : "当前 3D 生成请求较频繁，正在稍候重试",
+      userMessage: isDailyQuota
+        ? "今日 3D 生成配额已达上限"
+        : waitingForCapacity
+          ? formatVoxa3dConcurrencyQueueHint()
+          : "当前 3D 生成请求较频繁，正在稍候重试",
       httpStatus: status,
-      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...extraOpts,
     });
   }
   if (status === 400 || status === 402 || status === 404 || status === 409 || status === 413 || status === 422) {
@@ -366,15 +411,15 @@ function throwVoxaHttpStatusError(
       confirmedNotExecuted: true,
       retryable: false,
       httpStatus: status,
-      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...extraOpts,
     });
   }
   throw new Model3dProviderError(`Voxa3D MCP ${operation} server error (${status}): ${detail}`, {
     category: "server",
-    confirmedNotExecuted: status === 503 && errorCode === "service_maintenance",
-    retryable: (status >= 500 || status === 408) && errorCode !== "feature_disabled",
+    confirmedNotExecuted: status === 503 && normalizedCode === "service_maintenance",
+    retryable: (status >= 500 || status === 408) && normalizedCode !== "feature_disabled",
     httpStatus: status,
-    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...extraOpts,
   });
 }
 
@@ -453,11 +498,19 @@ async function callVoxaMcpRpc(
 
   if (!response.ok) {
     const error = root?.error ?? root;
+    const errorRec = asRecord(error);
     const detail = redactMediaProviderText(
       extractMessageFromErrorRecord(error, rawBody.trim() || `HTTP ${response.status}`),
       secrets,
     ).slice(0, 400);
-    throwVoxaHttpStatusError(response.status, detail, operation, cfg.apiKey, asRecord(error)?.code);
+    throwVoxaHttpStatusError(
+      response.status,
+      detail,
+      operation,
+      cfg.apiKey,
+      errorRec?.code,
+      asRecord(errorRec?.details),
+    );
   }
 
   if (!root) {
@@ -525,7 +578,7 @@ function extractToolPayload(result: Record<string, unknown>): Record<string, unk
   return undefined;
 }
 
-async function callVoxaMcpTool(
+export async function callVoxaMcpTool(
   cfg: Model3dProviderConfig,
   toolName: string,
   args: Record<string, unknown>,
@@ -543,8 +596,10 @@ async function callVoxaMcpTool(
 
   if (result.isError === true) {
     const httpStatus = typeof payload?.http_status === "number" ? payload.http_status : undefined;
-    const errRec = asRecord(payload?.error);
+    const errRec = asRecord(payload?.error) ?? payload;
     const errType = typeof errRec?.type === "string" ? errRec.type : "";
+    const errCode = typeof errRec?.code === "string" ? errRec.code : undefined;
+    const errDetails = asRecord(errRec?.details) ?? asRecord(payload?.details);
     const textFallback = Array.isArray(result.content)
       ? result.content
           .map((item) => {
@@ -559,9 +614,11 @@ async function callVoxaMcpTool(
       secrets,
     ).slice(0, 400);
 
-    if (errRec?.code === "feature_disabled") {
+    if (errCode === "feature_disabled") {
       throw new Model3dProviderError(`Voxa3D MCP ${toolName} feature unavailable: ${detail}`, {
         category: "server", confirmedNotExecuted: false, retryable: false,
+        providerErrorCode: "feature_disabled",
+        ...(errDetails ? { errorDetails: errDetails } : {}),
         ...(httpStatus !== undefined ? { httpStatus } : {}),
         ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
       });
@@ -571,21 +628,25 @@ async function callVoxaMcpTool(
         category: "server",
         confirmedNotExecuted: false,
         retryable: true,
+        ...(errCode ? { providerErrorCode: errCode } : {}),
+        ...(errDetails ? { errorDetails: errDetails } : {}),
         ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
       });
     }
     if (httpStatus !== undefined) {
-      throwVoxaHttpStatusError(httpStatus, detail, toolName, cfg.apiKey, errRec?.code);
+      throwVoxaHttpStatusError(httpStatus, detail, toolName, cfg.apiKey, errCode, errDetails);
     }
     const isInputReject =
       errType === "invalid_request_error" ||
-      errRec?.code === "missing_parameter" ||
-      errRec?.code === "invalid_parameter" ||
-      errRec?.code === "file_too_large";
+      errCode === "missing_parameter" ||
+      errCode === "invalid_parameter" ||
+      errCode === "file_too_large";
     throw new Model3dProviderError(`Voxa3D MCP ${toolName} failed: ${detail}`, {
       category: isInputReject ? "bad_request" : "server",
       confirmedNotExecuted: isInputReject,
       retryable: !isInputReject,
+      ...(errCode ? { providerErrorCode: errCode } : {}),
+      ...(errDetails ? { errorDetails: errDetails } : {}),
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
     });
   }
@@ -599,6 +660,27 @@ async function callVoxaMcpTool(
     });
   }
   return payload;
+}
+
+export async function listVoxaMcpTools(
+  cfg: Model3dProviderConfig,
+  signal?: AbortSignal,
+): Promise<string[] | null> {
+  try {
+    const listRes = await callVoxaMcpRpc(cfg, "tools/list", {}, "tools/list", signal);
+    const rawTools = Array.isArray(listRes.tools) ? listRes.tools : [];
+    return rawTools
+      .map((item) => {
+        const rec = asRecord(item);
+        return typeof rec?.name === "string" ? rec.name : "";
+      })
+      .filter(Boolean);
+  } catch (err) {
+    if (err instanceof Model3dProviderError && err.providerCode === -32601) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function testVoxaMcpConnection(
@@ -761,7 +843,7 @@ export function prepareVoxaHumanoidTextRequest(req: Model3dGenerationRequest): M
   return {
     ...req,
     prompt: composed.prompt,
-    posePreset: composed.posePreset ?? "a-pose",
+    posePreset: composed.posePreset ?? "t-pose",
     poseEncodingVersion: VOXA_HUMANOID_POSE_PROMPT_VERSION,
   };
 }
@@ -1124,7 +1206,7 @@ export async function pollVoxaMcpModel3dJob(
       opts.onExportFallback?.(fallbackReason);
     }
   }
-  const getTaskArgs: Record<string, unknown> = { task_id: taskId };
+  const getTaskArgs: Record<string, unknown> = { task_id: taskId, include_beta: true };
   if (!opts?.existingExportId && opts?.waitSeconds !== undefined && opts.waitSeconds >= 1 && opts.waitSeconds <= 20) {
     getTaskArgs.wait_seconds = Math.round(opts.waitSeconds);
   }
@@ -1135,6 +1217,13 @@ export async function pollVoxaMcpModel3dJob(
   if (statusUpper === "SUCCEEDED" || statusUpper === "COMPLETED") {
     const modelUrls = asRecord(task.model_urls);
     const resultRec = asRecord(task.result);
+    const betaModelId = safeVoxaId(
+      task.model_id ?? resultRec?.model_id ?? asRecord(task.output)?.model_id,
+      secrets,
+    );
+    if (betaModelId) {
+      opts?.onModelId?.(betaModelId);
+    }
     const rawGlbUrl =
       pickUrlString(modelUrls?.glb) ??
       pickUrlString(resultRec?.model_url) ??

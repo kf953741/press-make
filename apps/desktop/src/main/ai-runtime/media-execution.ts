@@ -436,10 +436,17 @@ export class DesktopMediaExecutor {
     try {
       const job = this.host.getOrOpenMediaJobJournal().getJob(snapshot.jobId);
       if (job?.model3dResume?.protocol !== "voxa-3d-mcp" && job?.providerId !== "voxa3d") return base;
+      const rigStage = job?.checkpoint?.rigStage;
+      const stageWarning =
+        rigStage?.startsWith("remesh_") ? "正在优化模型面数" :
+        rigStage?.startsWith("rig_") ? "正在自动绑定骨骼" :
+        rigStage?.startsWith("animation_") ? "正在生成角色动作" :
+        undefined;
       const hasExportStarted = Boolean(job?.checkpoint?.voxaExportId || job?.checkpoint?.voxaExportStarted);
       const inferred = resolveVoxa3dFriendlyStatus({
         status: job?.status === "queued" ? "queued" : snapshot.providerJobId ? "running" : "pending",
         hasExportStarted,
+        ...(stageWarning ? { warning: stageWarning } : {}),
         ...(snapshot.progressPct !== undefined ? { progressPct: snapshot.progressPct } : {}),
       });
       return Object.assign({}, base, {
@@ -2837,9 +2844,24 @@ export class DesktopMediaExecutor {
           } : {}),
           targetPolycount: resolvedTargetPolycount,
           assetTier: resolvedAssetTier,
+          ...(params.assetProfile !== undefined
+            ? { assetProfile: params.assetProfile }
+            : params.collectionOptions?.assetProfile !== undefined
+              ? { assetProfile: params.collectionOptions.assetProfile }
+              : {}),
+          ...(params.posePreset !== undefined
+            ? { posePreset: params.posePreset }
+            : params.collectionOptions?.posePreset !== undefined
+              ? { posePreset: params.collectionOptions.posePreset }
+              : {}),
           texture: params.texture ?? true,
           pbr: params.pbr ?? true,
           rig: params.rig ?? false,
+          ...(params.animationPreset !== undefined ? { animationPreset: params.animationPreset } : {}),
+          ...(params.animationPresets !== undefined ? { animationPresets: params.animationPresets } : {}),
+          ...(params.animationActions !== undefined ? { animationActions: params.animationActions } : {}),
+          ...(params.animationPrompts !== undefined ? { animationPrompts: params.animationPrompts } : {}),
+          ...(params.animationInPlace !== undefined ? { animationInPlace: params.animationInPlace } : {}),
         });
 
         signal.throwIfAborted();

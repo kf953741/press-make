@@ -43,6 +43,8 @@ import {
   type GlbRuntimeProfile,
   MediaOperationIdSchema,
   MediaOperationKindSchema,
+  Model3dAnimationActionsSchema,
+  Model3dAnimationPromptItemSchema,
   PROP_3D_PRESETS,
   SimulationScenarioSchema,
   TurnQuestionnaireSchema,
@@ -64,6 +66,8 @@ import {
   type MediaAssetOperationResult,
   type MediaJobCollectionOptions,
   type MediaOperationKind,
+  type Model3dAnimationActions,
+  type Model3dAnimationPromptItem,
   type ExecutionPlanProposal,
   type Model3dGenerationOutcome,
   type MultiSeedSimulationReport,
@@ -329,6 +333,11 @@ export interface UnifiedHostGenerateModel3dArgs {
   texture?: boolean;
   pbr?: boolean;
   rig?: boolean;
+  animationPreset?: string;
+  animationPresets?: string[];
+  animationActions?: Model3dAnimationActions;
+  animationPrompts?: Model3dAnimationPromptItem[];
+  animationInPlace?: boolean;
   collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
   waitBudgetMs?: number;
@@ -1217,6 +1226,7 @@ async function finishMediaTool(
     if (localRigContract) {
       await publishCollectedActor(ctx.workspaceDir, outputPath, finalBytes, localRigContract, expectedBaseHash, ctx.signal);
     } else await writeMediaBytes(finalBytes, MAX_MODEL3D_FILE_BYTES);
+    const cloudRigged = !localRigged && generated.rigged === true;
     const summary = {
       operationId,
       outputPath,
@@ -1234,6 +1244,15 @@ async function finishMediaTool(
         originalSourceGlbSha256,
         ...(localRigClipMap ? { clipMap: localRigClipMap } : {}),
         ...(localRigSocketMap ? { socketMap: localRigSocketMap } : {}),
+      } : cloudRigged ? {
+        rigged: true,
+        rigRoute: "cloud-rig" as const,
+        rigOutcome: finalReadiness.status === "eligible-for-scene-review" ? "verified" as const : "source-only" as const,
+        ...(generated.animationClipMap ? { clipMap: generated.animationClipMap } : {}),
+        ...(generated.animationPresetApplied ? { animationPresetApplied: generated.animationPresetApplied } : {}),
+      } : {}),
+      ...(generated.rigFallbackReason ? {
+        cloudRigFallbackReason: redactMediaProviderText(generated.rigFallbackReason),
       } : {}),
       readiness: finalReadiness,
       ...(generated.providerJobId ? { providerJobId: redactMediaProviderText(generated.providerJobId) } : {}),
@@ -1918,6 +1937,23 @@ async function executeHostOperation(
       const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, outputPath);
       const posePreset = !referenceImage && rawArgs.mode !== "image-to-3d" && intake.profile === "animated-humanoid" &&
         (rawArgs.posePreset === "a-pose" || rawArgs.posePreset === "t-pose") ? rawArgs.posePreset : undefined;
+      const animationPreset =
+        typeof rawArgs.animationPreset === "string" && rawArgs.animationPreset.trim()
+          ? rawArgs.animationPreset.trim()
+          : undefined;
+      const animationPresets = Array.isArray(rawArgs.animationPresets)
+        ? rawArgs.animationPresets
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .map((item) => item.trim())
+        : undefined;
+      const animationActions =
+        rawArgs.animationActions !== undefined
+          ? Model3dAnimationActionsSchema.parse(rawArgs.animationActions)
+          : undefined;
+      const animationPrompts = Array.isArray(rawArgs.animationPrompts)
+        ? rawArgs.animationPrompts.map((item) => Model3dAnimationPromptItemSchema.parse(item))
+        : undefined;
+      const animationInPlace = typeof rawArgs.animationInPlace === "boolean" ? rawArgs.animationInPlace : undefined;
       const collectionOptions: MediaJobCollectionOptions = {
         outputPath,
         assetProfile: intake.profile,
@@ -1949,6 +1985,11 @@ async function executeHostOperation(
             ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
             ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
             ...(typeof rawArgs.rig === "boolean" ? { rig: rawArgs.rig } : {}),
+            ...(animationPreset ? { animationPreset } : {}),
+            ...(animationPresets && animationPresets.length > 0 ? { animationPresets } : {}),
+            ...(animationActions ? { animationActions } : {}),
+            ...(animationPrompts && animationPrompts.length > 0 ? { animationPrompts } : {}),
+            ...(animationInPlace !== undefined ? { animationInPlace } : {}),
             collectionOptions,
             ...(ctx.signal ? { signal: ctx.signal } : {}),
             ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),

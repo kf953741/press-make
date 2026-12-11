@@ -395,7 +395,7 @@ export const AI3D_PROMPT_PRESET_CHIPS: readonly Ai3dPromptPresetChip[] = [
     id: "natural-pose",
     label: "自然站姿",
     defaultActive: false,
-    promptClause: "natural upright A-pose facing forward",
+    promptClause: "natural upright T-pose facing forward",
     matchRe: /\b(?:a-?pose|t-?pose|natural\s+(?:standing|upright)\s+pose)\b|自然站姿/i,
   },
   {

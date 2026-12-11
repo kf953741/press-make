@@ -33,9 +33,13 @@ import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
 import {
   Model3dProviderError,
+  type DownloadedModel3dArtifact,
   type Model3dErrorCategory,
   type Model3dProviderConfig,
   type Model3dSubmitResult,
+  type RigModel3dOptions,
+  type RigModel3dResult,
+  type RigResumeState,
 } from "./model3d-shared.js";
 import {
   DEFAULT_VOXA_MAX_WAIT_MS,
@@ -47,6 +51,7 @@ import {
   resolveVoxaMode,
   submitVoxaMcpModel3dJob,
 } from "./voxa-mcp.js";
+import { rigVoxaModel3dTask } from "./voxa-rig-animate.js";
 
 export const DEFAULT_TRIPO_BASE_URL = "https://openapi.tripo3d.ai/v3";
 export const DEFAULT_TRIPO_MODEL = "v3.0-20250812";
@@ -69,6 +74,10 @@ export {
   type Model3dErrorCategory,
   type Model3dProviderConfig,
   type Model3dSubmitResult,
+  type DownloadedModel3dArtifact,
+  type RigResumeState,
+  type RigModel3dOptions,
+  type RigModel3dResult,
 };
 
 export interface MediaJobClaimInputLike {
@@ -155,12 +164,6 @@ export interface DownloadModel3dOptions {
   maxBytes?: number;
   signal?: AbortSignal;
   timeoutMs?: number;
-}
-
-export interface DownloadedModel3dArtifact {
-  bytes: Uint8Array;
-  mediaType: "model/gltf-binary";
-  contentHash: string;
 }
 
 export interface GenerateModel3dWithJournalParams {
@@ -560,16 +563,22 @@ export function computeAnimationActionSetFingerprint(params: {
   animationPreset?: string | undefined;
   animationPresets?: readonly string[] | undefined;
   animationActions?: Readonly<Record<string, string | number>> | undefined;
+  animationPrompts?: ReadonlyArray<{ clipName: string; prompt: string }> | undefined;
   animationInPlace?: boolean | undefined;
 }): string {
   const normalizedActions = params.animationActions
     ? Object.entries(params.animationActions).map(([k, v]) => [k.trim(), typeof v === "string" ? v.trim() : v])
     : undefined;
   const normalizedPresets = params.animationPresets?.map((p) => p.trim()).filter(Boolean);
+  const normalizedPrompts = params.animationPrompts?.map((p) => ({
+    clipName: p.clipName.trim(),
+    prompt: p.prompt.trim(),
+  }));
   return computeCanonicalFingerprint({
     animationPreset: params.animationPreset?.trim() ?? null,
     animationPresets: normalizedPresets && normalizedPresets.length > 0 ? normalizedPresets : null,
     animationActions: normalizedActions?.length ? normalizedActions : null,
+    ...(normalizedPrompts && normalizedPrompts.length > 0 ? { animationPrompts: normalizedPrompts } : {}),
     animationInPlace: params.animationInPlace ?? null,
   });
 }
@@ -603,6 +612,9 @@ export function computeModel3dRequestFingerprint(params: {
   if (req.animationActions !== undefined) {
     // Slot order defines which requests fit into a limited provider batch.
     semantic.animationActions = Object.entries(req.animationActions);
+  }
+  if (req.animationPrompts !== undefined) {
+    semantic.animationPrompts = req.animationPrompts;
   }
   if (req.animationInPlace !== undefined) {
     semantic.animationInPlace = req.animationInPlace;
@@ -1169,54 +1181,6 @@ export async function pollMeshyModel3dJob(
   });
 }
 
-export interface RigResumeState {
-  readonly checkTaskId?: string | undefined;
-  readonly rigTaskId?: string | undefined;
-  readonly animationTaskId?: string | undefined;
-  readonly rigType?: string | undefined;
-  readonly rigStage?: MediaJobCheckpoint["rigStage"] | undefined;
-  readonly rigSettledResultHash?: string | undefined;
-}
-
-export interface RigModel3dOptions {
-  animationPreset?: string;
-  /** Multi-clip batch list (Meshy v2 up to 10 action IDs; Tripo v3 up to 5 presets). */
-  animationPresets?: readonly string[];
-  /** Explicit semantic slot -> provider action ID / preset map for single multi-clip GLB output. */
-  animationActions?: Readonly<Record<string, string | number>>;
-  /** Request in-place locomotion animations when supported (default true on multi-clip batches). */
-  animationInPlace?: boolean;
-  /** Optional external HTTPS GLB URL for Meshy v2 rigging without an input_task_id. */
-  inputGlbUrl?: string;
-  /** Select Meshy v2 multi-clip rigging/animation endpoints (auto-enabled when multi-clip actions or inputGlbUrl are set). */
-  meshyRigVersion?: "v1" | "v2";
-  /** Persisted remote task IDs for durable resume without duplicating paid POST submissions. */
-  resumeState?: RigResumeState;
-  /** Invoked immediately as remote task IDs and settled hashes are obtained. */
-  onCheckpoint?: (patch: Partial<MediaJobCheckpoint>) => void;
-  /** When true, transient network/timeout errors AFTER a task ID is persisted are rethrown so the journal can resume polling. */
-  rethrowTransientAfterSubmit?: boolean;
-  pollIntervalMs?: number;
-  maxPollAttempts?: number;
-  maxWaitMs?: number;
-  maxBytes?: number;
-  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  signal?: AbortSignal;
-}
-
-export interface RigModel3dResult {
-  rigged: boolean;
-  artifact?: DownloadedModel3dArtifact;
-  checkTaskId?: string;
-  rigTaskId?: string;
-  animationTaskId?: string;
-  rigFallbackReason?: string;
-  animationPresetApplied?: string;
-  animationClipMap?: Record<string, string>;
-  appliedActions?: readonly (string | number)[];
-  warning?: string;
-}
-
 function stripMeshyTaskPrefix(taskId: string): string {
   return taskId.replace(/^(?:preview|refine|image):/, "");
 }
@@ -1236,15 +1200,25 @@ function rigResumeState(checkpoint: MediaJobCheckpoint | null | undefined, confi
     rigType: checkpoint.rigType,
     rigStage: checkpoint.rigStage,
     rigSettledResultHash: checkpoint.rigSettledResultHash,
+    ...(checkpoint.voxaModelId !== undefined ? { voxaModelId: checkpoint.voxaModelId } : {}),
+    ...(checkpoint.voxaRigSourceModelId !== undefined ? { voxaRigSourceModelId: checkpoint.voxaRigSourceModelId } : {}),
+    ...(checkpoint.voxaRemeshTaskId !== undefined ? { voxaRemeshTaskId: checkpoint.voxaRemeshTaskId } : {}),
+    ...(checkpoint.voxaRemeshIdempotencyKey !== undefined ? { voxaRemeshIdempotencyKey: checkpoint.voxaRemeshIdempotencyKey } : {}),
+    ...(checkpoint.voxaRemeshTargetFaces !== undefined ? { voxaRemeshTargetFaces: checkpoint.voxaRemeshTargetFaces } : {}),
+    ...(checkpoint.voxaRigIdempotencyKey !== undefined ? { voxaRigIdempotencyKey: checkpoint.voxaRigIdempotencyKey } : {}),
+    ...(checkpoint.voxaRiggedModelId !== undefined ? { voxaRiggedModelId: checkpoint.voxaRiggedModelId } : {}),
+    ...(checkpoint.voxaRigVersionId !== undefined ? { voxaRigVersionId: checkpoint.voxaRigVersionId } : {}),
+    ...(checkpoint.voxaAnimationSubtasks !== undefined ? { voxaAnimationSubtasks: checkpoint.voxaAnimationSubtasks } : {}),
   } : undefined;
 }
 
 function animationRigOptions(settings?: Pick<Model3dResumeSettings,
-  "animationPreset" | "animationPresets" | "animationActions" | "animationInPlace"> | null): RigModel3dOptions {
+  "animationPreset" | "animationPresets" | "animationActions" | "animationPrompts" | "animationInPlace"> | null): RigModel3dOptions {
   return {
     ...(settings?.animationPreset !== undefined ? { animationPreset: settings.animationPreset } : {}),
     ...(settings?.animationPresets !== undefined ? { animationPresets: settings.animationPresets } : {}),
     ...(settings?.animationActions !== undefined ? { animationActions: settings.animationActions } : {}),
+    ...(settings?.animationPrompts !== undefined ? { animationPrompts: settings.animationPrompts } : {}),
     ...(settings?.animationInPlace !== undefined ? { animationInPlace: settings.animationInPlace } : {}),
   };
 }
@@ -2326,6 +2300,9 @@ export async function rigCloudModel3dTask(
   params: { baseTaskId: string } & RigModel3dOptions,
 ): Promise<RigModel3dResult> {
   const { baseTaskId, ...opts } = params;
+  if (cfg.protocol === "voxa-3d-mcp") {
+    return rigVoxaModel3dTask(cfg, baseTaskId, downloadModel3dArtifact, opts);
+  }
   if (cfg.protocol === "meshy-3d") {
     return rigMeshyModel3dTask(cfg, baseTaskId, opts);
   }
@@ -2369,6 +2346,7 @@ export async function pollModel3dJob(
     beforeExportCreate?: () => boolean;
     onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
     onExportFallback?: (reason: string) => void;
+    onModelId?: (modelId: string) => void;
     nowImpl?: () => number;
     sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
     signal?: AbortSignal;
@@ -2388,6 +2366,7 @@ export async function pollModel3dJob(
       ...(opts?.beforeExportCreate !== undefined ? { beforeExportCreate: opts.beforeExportCreate } : {}),
       ...(opts?.onExportCreated !== undefined ? { onExportCreated: opts.onExportCreated } : {}),
       ...(opts?.onExportFallback !== undefined ? { onExportFallback: opts.onExportFallback } : {}),
+      ...(opts?.onModelId !== undefined ? { onModelId: opts.onModelId } : {}),
       ...(opts?.nowImpl !== undefined ? { nowImpl: opts.nowImpl } : {}),
       ...(opts?.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
       ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
@@ -2838,6 +2817,8 @@ function extractPersistedRigMeta(
   checkTaskId?: string;
   rigTaskId?: string;
   animationTaskId?: string;
+  remeshTaskId?: string;
+  voxaModelId?: string;
   rigInputGlbHash?: string;
   rigActionSetFingerprint?: string;
   rigSettledResultHash?: string;
@@ -2856,6 +2837,8 @@ function extractPersistedRigMeta(
       checkTaskId?: string;
       rigTaskId?: string;
       animationTaskId?: string;
+      remeshTaskId?: string;
+      voxaModelId?: string;
       rigInputGlbHash?: string;
       rigActionSetFingerprint?: string;
       rigSettledResultHash?: string;
@@ -2876,7 +2859,7 @@ function extractPersistedRigMeta(
         safeErrorMessage(name, config?.apiKey, config?.diagnosticSecrets) === name ? [[key, name] as const] : []);
       if (entries.length) out.animationClipMap = Object.fromEntries(entries);
     }
-    for (const key of ["checkTaskId", "rigTaskId", "animationTaskId"] as const) {
+    for (const key of ["checkTaskId", "rigTaskId", "animationTaskId", "remeshTaskId", "voxaModelId"] as const) {
       const id = safeRigTaskId(parsed[key], config);
       if (id) out[key] = id;
     }
@@ -3003,6 +2986,7 @@ async function continueModel3dJob(
     | "animationPreset"
     | "animationPresets"
     | "animationActions"
+    | "animationPrompts"
     | "animationInPlace"
   >,
 ): Promise<GenerateModel3dWithJournalResult> {
@@ -3069,6 +3053,14 @@ async function continueModel3dJob(
                 checkpoint: { voxaExportFallbackReason: reason },
                 expectedVersion: job.version,
               });
+            },
+            onModelId: (modelId: string) => {
+              if (job.checkpoint?.voxaModelId !== modelId) {
+                job = journal.recordCheckpoint(job.jobId, {
+                  checkpoint: { voxaModelId: modelId },
+                  expectedVersion: job.version,
+                });
+              }
             },
           }
         : {}),
@@ -3210,6 +3202,8 @@ async function continueModel3dJob(
         checkTaskId?: string;
         rigTaskId?: string;
         animationTaskId?: string;
+        remeshTaskId?: string;
+        voxaModelId?: string;
         rigInputGlbHash?: string;
         rigActionSetFingerprint?: string;
         rigSettledResultHash?: string;
@@ -3221,13 +3215,24 @@ async function continueModel3dJob(
           animationPreset: settings.animationPreset,
           animationPresets: settings.animationPresets,
           animationActions: settings.animationActions,
+          animationPrompts: settings.animationPrompts,
           animationInPlace: settings.animationInPlace,
         });
         const checkpoint = job.checkpoint;
         const resumeState = rigResumeState(checkpoint, config);
         const persistedTaskIdPresent = Boolean(
-          resumeState?.checkTaskId || resumeState?.rigTaskId || resumeState?.animationTaskId,
+          resumeState?.checkTaskId ||
+          resumeState?.rigTaskId ||
+          resumeState?.animationTaskId ||
+          resumeState?.voxaRemeshTaskId,
         );
+        const hasPersistedVoxaRigState =
+          config.protocol === "voxa-3d-mcp" &&
+          Boolean(
+            checkpoint?.voxaRemeshIdempotencyKey ||
+            checkpoint?.voxaRigIdempotencyKey ||
+            (checkpoint?.voxaAnimationSubtasks && checkpoint.voxaAnimationSubtasks.length > 0),
+          );
         const fingerprintMatches =
           checkpoint?.rigActionSetFingerprint === actionSetFingerprint;
         const inputHashMatches =
@@ -3243,6 +3248,15 @@ async function continueModel3dJob(
           if (patch.rigSettledResultHash !== undefined) cleanPatch.rigSettledResultHash = patch.rigSettledResultHash;
           if (patch.rigStage !== undefined) cleanPatch.rigStage = patch.rigStage;
           if (patch.rigType !== undefined) cleanPatch.rigType = patch.rigType;
+          if (patch.voxaModelId !== undefined) cleanPatch.voxaModelId = patch.voxaModelId;
+          if (patch.voxaRigSourceModelId !== undefined) cleanPatch.voxaRigSourceModelId = patch.voxaRigSourceModelId;
+          if (patch.voxaRemeshTaskId !== undefined) cleanPatch.voxaRemeshTaskId = patch.voxaRemeshTaskId;
+          if (patch.voxaRemeshIdempotencyKey !== undefined) cleanPatch.voxaRemeshIdempotencyKey = patch.voxaRemeshIdempotencyKey;
+          if (patch.voxaRemeshTargetFaces !== undefined) cleanPatch.voxaRemeshTargetFaces = patch.voxaRemeshTargetFaces;
+          if (patch.voxaRigIdempotencyKey !== undefined) cleanPatch.voxaRigIdempotencyKey = patch.voxaRigIdempotencyKey;
+          if (patch.voxaRiggedModelId !== undefined) cleanPatch.voxaRiggedModelId = patch.voxaRiggedModelId;
+          if (patch.voxaRigVersionId !== undefined) cleanPatch.voxaRigVersionId = patch.voxaRigVersionId;
+          if (patch.voxaAnimationSubtasks !== undefined) cleanPatch.voxaAnimationSubtasks = patch.voxaAnimationSubtasks;
           if (Object.keys(cleanPatch).length === 0) return;
           job = journal.recordCheckpoint(job.jobId, {
             checkpoint: cleanPatch,
@@ -3250,12 +3264,14 @@ async function continueModel3dJob(
           });
         };
 
-        const unconfirmed = hasUnconfirmedRigSubmission(resumeState);
+        const unconfirmed = config.protocol === "voxa-3d-mcp"
+          ? (!persistedTaskIdPresent && !hasPersistedVoxaRigState)
+          : (hasUnconfirmedRigSubmission(resumeState) || !persistedTaskIdPresent);
         if (job.model3dResume?.rigAttemptStarted && (unconfirmed || checkpoint?.rigStage === "fallback_base" ||
-            !persistedTaskIdPresent || !fingerprintMatches || !inputHashMatches)) {
+            !fingerprintMatches || !inputHashMatches)) {
           rigMeta = {
             rigged: false,
-            rigFallbackReason: unconfirmed || !persistedTaskIdPresent
+            rigFallbackReason: unconfirmed
               ? "An earlier cloud rigging attempt was interrupted before a provider task ID was recorded; recovered the original GLB without resubmitting it"
               : checkpoint?.rigStage === "fallback_base"
                 ? "Recovered the original GLB after an earlier cloud rigging fallback"
@@ -3263,6 +3279,8 @@ async function continueModel3dJob(
             ...(resumeState?.checkTaskId ? { checkTaskId: resumeState.checkTaskId } : {}),
             ...(resumeState?.rigTaskId ? { rigTaskId: resumeState.rigTaskId } : {}),
             ...(resumeState?.animationTaskId ? { animationTaskId: resumeState.animationTaskId } : {}),
+            ...(resumeState?.voxaRemeshTaskId ? { remeshTaskId: resumeState.voxaRemeshTaskId } : {}),
+            ...(resumeState?.voxaModelId ? { voxaModelId: resumeState.voxaModelId } : {}),
             rigInputGlbHash: checkpoint?.rigInputGlbHash ?? inputGlbHash,
             rigActionSetFingerprint: checkpoint?.rigActionSetFingerprint ?? actionSetFingerprint,
           };
@@ -3281,16 +3299,48 @@ async function continueModel3dJob(
             });
           }
 
+          let sourceTriangleCount: number | undefined;
+          if (config.protocol === "voxa-3d-mcp" && isFullGlbDocument(finalArtifact.bytes)) {
+            try {
+              const baseBuf = Buffer.from(
+                finalArtifact.bytes.buffer,
+                finalArtifact.bytes.byteOffset,
+                finalArtifact.bytes.byteLength,
+              );
+              const baseInspection = await inspectGlbBufferAsync(baseBuf, signal ? { signal } : {});
+              if (baseInspection.triangleCount > 0) {
+                sourceTriangleCount = baseInspection.triangleCount;
+              }
+            } catch {
+              signal?.throwIfAborted();
+            }
+          }
+
           const rigResult = await rigCloudModel3dTask(config, {
             baseTaskId: providerJobId,
+            jobId: job.jobId,
+            targetPolycount: resolveEffectiveTargetPolycount(),
+            ...(sourceTriangleCount !== undefined ? { sourceTriangleCount } : {}),
             ...animationRigOptions(settings),
             ...(resumeState ? { resumeState } : {}),
             onCheckpoint: recordRigCheckpoint,
+            onProgress: (rigUpdate) => {
+              opts.onProgress?.({
+                job,
+                poll: {
+                  status: rigUpdate.status,
+                  providerJobId,
+                  ...(rigUpdate.progressPct !== undefined ? { progressPct: rigUpdate.progressPct } : {}),
+                  ...(rigUpdate.warning !== undefined ? { warning: rigUpdate.warning } : {}),
+                },
+              });
+            },
             rethrowTransientAfterSubmit: true,
             ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
             ...(opts.maxPollAttempts !== undefined ? { maxPollAttempts: opts.maxPollAttempts } : {}),
             ...(opts.maxWaitMs !== undefined ? { maxWaitMs: opts.maxWaitMs } : {}),
             ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+            ...(opts.nowImpl !== undefined ? { nowImpl: opts.nowImpl } : {}),
             ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
             ...(signal ? { signal } : {}),
           });
@@ -3304,6 +3354,8 @@ async function continueModel3dJob(
               ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
               ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
               ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+              ...(rigResult.remeshTaskId ? { remeshTaskId: rigResult.remeshTaskId } : {}),
+              ...(rigResult.voxaModelId ? { voxaModelId: rigResult.voxaModelId } : {}),
               rigInputGlbHash: inputGlbHash,
               rigActionSetFingerprint: actionSetFingerprint,
               rigSettledResultHash: rigResult.artifact.contentHash,
@@ -3315,6 +3367,8 @@ async function continueModel3dJob(
               ...(rigResult.checkTaskId ? { checkTaskId: rigResult.checkTaskId } : {}),
               ...(rigResult.rigTaskId ? { rigTaskId: rigResult.rigTaskId } : {}),
               ...(rigResult.animationTaskId ? { animationTaskId: rigResult.animationTaskId } : {}),
+              ...(rigResult.remeshTaskId ? { remeshTaskId: rigResult.remeshTaskId } : {}),
+              ...(rigResult.voxaModelId ? { voxaModelId: rigResult.voxaModelId } : {}),
               rigInputGlbHash: inputGlbHash,
               rigActionSetFingerprint: actionSetFingerprint,
             };
@@ -3436,8 +3490,12 @@ export function claimModel3dSubmission(
         ...(posePreset ? { posePreset } : {}),
       })
     : { ...rawParsed, poseEncodingVersion: undefined };
-  const animationInputs = [req.animationPreset, ...(req.animationPresets ?? []),
-    ...Object.entries(req.animationActions ?? {}).flat()];
+  const animationInputs = [
+    req.animationPreset,
+    ...(req.animationPresets ?? []),
+    ...Object.entries(req.animationActions ?? {}).flat(),
+    ...(req.animationPrompts ?? []).flatMap((p) => [p.clipName, p.prompt]),
+  ];
   if (animationInputs.some((value) => typeof value === "string" &&
       safeErrorMessage(value, config.apiKey, config.diagnosticSecrets) !== value)) {
     throw new Error("Animation slots and presets must contain public identifiers");
@@ -3486,6 +3544,7 @@ export function claimModel3dSubmission(
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
     ...(req.animationPresets !== undefined ? { animationPresets: req.animationPresets } : {}),
     ...(req.animationActions !== undefined ? { animationActions: req.animationActions } : {}),
+    ...(req.animationPrompts !== undefined ? { animationPrompts: req.animationPrompts } : {}),
     ...(req.animationInPlace !== undefined ? { animationInPlace: req.animationInPlace } : {}),
   };
   // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.

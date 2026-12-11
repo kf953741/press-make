@@ -1,0 +1,833 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createConfiguredNodeIO,
+  createRestrictedWorkspaceOps,
+  inspectGlbBufferAsync,
+  MediaJobJournal,
+  readGlbDocument,
+  readOptimizationDocument,
+  runLocalHumanoidAutoRig,
+} from "@pressmake/core";
+import { buildStaticHumanoidGlb } from "@pressmake/core/test-fixtures";
+import { Model3dGenerationRequestSchema } from "@pressmake/protocol";
+import { executeUnifiedHostTool, type UnifiedHostToolContext } from "./host-tools.js";
+import { generateModel3dWithJournal, resumeModel3dWithJournal } from "./tripo-meshy.js";
+import {
+  DEFAULT_VOXA_MCP_URL,
+  resolveVoxa3dFriendlyStatus,
+  VOXA_3D_PHASE_MESSAGES,
+} from "./voxa-mcp.js";
+import { resolveVoxaRequestedAnimations } from "./voxa-rig-animate.js";
+
+function mcpJsonResponse(id: unknown, result: unknown, status = 200): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function mcpToolResult(payload: unknown, isError = false): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+interface RealHumanoidRigFixtures {
+  staticTPose: Buffer;
+  riggedNoAnim: Uint8Array;
+  singleClips: Record<string, Uint8Array>;
+}
+
+let cachedFixtures: Promise<RealHumanoidRigFixtures> | null = null;
+
+async function getRealHumanoidFixtures(): Promise<RealHumanoidRigFixtures> {
+  if (!cachedFixtures) {
+    cachedFixtures = (async () => {
+      const staticTPose = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 1_800 });
+      const rigged = await runLocalHumanoidAutoRig(staticTPose, { posePreset: "t-pose" });
+      if (rigged.status !== "verified" || !rigged.bytes) {
+        throw new Error(`Fixture autorig failed: ${rigged.reasonCodes.join(",")}`);
+      }
+      const { io } = await createConfiguredNodeIO(false);
+      const stripExcept = async (keep?: string): Promise<Uint8Array> => {
+        const doc = await readOptimizationDocument(io, new Uint8Array(rigged.bytes!));
+        for (const anim of [...doc.getRoot().listAnimations()]) {
+          if (!keep || anim.getName() !== keep) anim.dispose();
+        }
+        return io.writeBinary(doc);
+      };
+      return {
+        staticTPose,
+        riggedNoAnim: await stripExcept(undefined),
+        singleClips: {
+          idle: await stripExcept("idle"),
+          walk: await stripExcept("walk"),
+          run: await stripExcept("run"),
+          wave: await stripExcept("guard"),
+          combat_idle: await stripExcept("guard"),
+          light_attack: await stripExcept("light_attack"),
+          heavy_attack: await stripExcept("heavy_attack"),
+        },
+      };
+    })();
+  }
+  return cachedFixtures;
+}
+
+const openJournals: MediaJobJournal[] = [];
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  for (const j of openJournals.splice(0)) j.close();
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function createJournal(): MediaJobJournal {
+  const journal = new MediaJobJournal(":memory:");
+  openJournals.push(journal);
+  return journal;
+}
+
+describe("Item 121 · Voxa3D cloud auto-rigging, animation, remesh & fallback", () => {
+  it("runs text_to_3d -> get_task(include_beta) -> rig_model -> default 3-clip animate_model -> merge -> Draco equivalence gate", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const rpcCalls: Array<{ method: string; tool?: string | undefined; args?: Record<string, unknown> | undefined }> = [];
+    const progressWarnings: string[] = [];
+    let animSeq = 0;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+      if (url === "https://cdn.voxa3d.ai/anim-walk.glb") return new Response(new Uint8Array(fx.singleClips.walk!));
+      if (url === "https://cdn.voxa3d.ai/anim-run.glb") return new Response(new Uint8Array(fx.singleClips.run!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      rpcCalls.push({ method: rpc.method, tool: rpc.params?.name, args: rpc.params?.arguments });
+
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, {
+          tools: [
+            { name: "text_to_3d" },
+            { name: "get_task" },
+            { name: "rig_model" },
+            { name: "animate_model" },
+            { name: "remesh_model" },
+          ],
+        });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") {
+        expect(String(args.prompt)).toContain("symmetric T-pose");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_gen_1", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        expect(args.include_beta).toBe(true);
+        if (args.task_id === "vx_gen_1") {
+          return mcpJsonResponse(
+            rpc.id,
+            mcpToolResult({
+              id: "vx_gen_1",
+              status: "SUCCEEDED",
+              model_id: "mdl_base_100",
+              model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" },
+            }),
+          );
+        }
+        if (args.task_id === "vx_rig_1") {
+          return mcpJsonResponse(
+            rpc.id,
+            mcpToolResult({
+              id: "vx_rig_1",
+              status: "SUCCEEDED",
+              result: {
+                model_id: "mdl_rigged_100",
+                rig_version_id: "7",
+                model_url: "https://cdn.voxa3d.ai/rigged.glb",
+              },
+            }),
+          );
+        }
+        if (args.task_id === "vx_anim_1") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_anim_1", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+        }
+        if (args.task_id === "vx_anim_2") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_anim_2", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-walk.glb" } }));
+        }
+        if (args.task_id === "vx_anim_3") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_anim_3", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-run.glb" } }));
+        }
+      }
+      if (name === "rig_model") {
+        expect(args.model_id).toBe("mdl_base_100");
+        expect(typeof args.idempotency_key).toBe("string");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "vx_rig_1", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        expect(args.model_id).toBe("mdl_rigged_100");
+        expect(typeof args.idempotency_key).toBe("string");
+        animSeq += 1;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: `vx_anim_${animSeq}`, status: "PENDING" }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const res = await generateModel3dWithJournal({
+      projectId: "proj-voxa-rig",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_test_rig", fetchImpl },
+      request: {
+        idempotencyKey: "hero-voxa-rig-1",
+        providerAccountId: "default",
+        prompt: "cyberpunk ranger hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+      },
+      journal,
+      sleepImpl: async () => {},
+      onProgress: ({ poll }) => {
+        if (poll.warning) progressWarnings.push(poll.warning);
+      },
+    });
+
+    expect(res.outcome.outcome).toBe("completed");
+    if (res.outcome.outcome === "completed") {
+      expect(res.outcome.rigged).toBe(true);
+      expect(res.outcome.rigTaskId).toBe("vx_rig_1");
+      expect(res.outcome.voxaModelId).toBe("mdl_base_100");
+      expect(res.outcome.animationClipMap).toEqual({
+        idle: "idle",
+        move: "walk",
+        run: "run",
+      });
+      const inspected = await inspectGlbBufferAsync(res.outcome.bytes);
+      expect(inspected.valid).toBe(true);
+      expect(inspected.hasSkinningAttributes).toBe(true);
+      expect(inspected.playableAnimationCount).toBe(3);
+      expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
+      const { doc } = readGlbDocument(Buffer.from(res.outcome.bytes));
+      expect((doc.animations as Array<{ name: string }>).map((a) => a.name)).toEqual(["idle", "walk", "run"]);
+    }
+
+    // Friendly Chinese stage messages (no raw technical terms leaked)
+    expect(progressWarnings).toContain(VOXA_3D_PHASE_MESSAGES.rigging);
+    expect(progressWarnings).toContain(VOXA_3D_PHASE_MESSAGES.animating);
+    expect(resolveVoxa3dFriendlyStatus({ status: "running", warning: VOXA_3D_PHASE_MESSAGES.rigging })).toMatchObject({
+      phase: "rigging",
+      label: "正在自动绑定骨骼",
+    });
+    expect(resolveVoxa3dFriendlyStatus({ status: "running", warning: VOXA_3D_PHASE_MESSAGES.animating })).toMatchObject({
+      phase: "animating",
+      label: "正在生成角色动作",
+    });
+    expect(resolveVoxa3dFriendlyStatus({ status: "running", warning: VOXA_3D_PHASE_MESSAGES.remeshing })).toMatchObject({
+      phase: "remeshing",
+      label: "正在优化模型面数",
+    });
+  });
+
+  it("supports custom natural-language prompt animations, clip naming, and 5-clip cost cap protection", async () => {
+    // 1. Schema rejects > 5 animationPrompts upfront
+    expect(() =>
+      Model3dGenerationRequestSchema.parse({
+        idempotencyKey: "k-over",
+        prompt: "hero",
+        rig: true,
+        animationPrompts: [
+          { clipName: "a", prompt: "one" },
+          { clipName: "b", prompt: "two" },
+          { clipName: "c", prompt: "three" },
+          { clipName: "d", prompt: "four" },
+          { clipName: "e", prompt: "five" },
+          { clipName: "f", prompt: "six" },
+        ],
+      }),
+    ).toThrow();
+
+    // 2. Plan caps > 5 animationActions to 5 clips with warning
+    const capped = resolveVoxaRequestedAnimations({
+      animationActions: {
+        idle: "idle",
+        move: "walk",
+        run: "run",
+        light: "prompt:rapid horizontal sword slash",
+        heavy: "prompt:leaping overhead slam",
+        special: "prompt:spinning whirlwind slash",
+      },
+    });
+    expect(capped.plan?.uniqueActions).toHaveLength(5);
+    expect(capped.plan?.warning).toMatch(/capped at 5 clips.*special/);
+
+    // 3. End-to-end natural-language prompt submission to animate_model
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const animatePayloads: Array<Record<string, unknown>> = [];
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-slash.glb") return new Response(new Uint8Array(fx.singleClips.light_attack!));
+      if (url === "https://cdn.voxa3d.ai/anim-smash.glb") return new Response(new Uint8Array(fx.singleClips.heavy_attack!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1", status: "PENDING" }));
+      if (name === "rig_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1", status: "PENDING" }));
+      if (name === "animate_model") {
+        animatePayloads.push(args);
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: `anim_p_${animatePayloads.length}`, status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "gen_p1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_p1", status: "SUCCEEDED", model_id: "mdl_p1", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "rig_p1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_p1", status: "SUCCEEDED", result: { model_id: "mdl_rig_p1", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        if (args.task_id === "anim_p_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p_1", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-slash.glb" } }));
+        if (args.task_id === "anim_p_2") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_p_2", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-smash.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const res = await generateModel3dWithJournal({
+      projectId: "proj-voxa-prompts",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_prompt_key", fetchImpl },
+      request: {
+        idempotencyKey: "hero-prompts-1",
+        providerAccountId: "default",
+        prompt: "blade master hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPrompts: [
+          { clipName: "light_attack", prompt: "Fast horizontal katana slash with quick recovery" },
+          { clipName: "heavy_attack", prompt: "Power overhead jump smash" },
+        ],
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+
+    expect(res.outcome.outcome).toBe("completed");
+    expect(animatePayloads).toHaveLength(2);
+    expect(animatePayloads[0]).toMatchObject({
+      model_id: "mdl_rig_p1",
+      prompt: "Fast horizontal katana slash with quick recovery",
+    });
+    expect(animatePayloads[1]).toMatchObject({
+      model_id: "mdl_rig_p1",
+      prompt: "Power overhead jump smash",
+    });
+    if (res.outcome.outcome === "completed") {
+      expect(res.outcome.rigged).toBe(true);
+      expect(res.outcome.animationClipMap).toEqual({
+        light_attack: "light_attack",
+        heavy_attack: "heavy_attack",
+      });
+    }
+  });
+
+  it("runs remesh_model guardrail when rig_model rejects with 422 too_many_faces (>200k), then retries rig_model with new model_id and distinct idempotency_key", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const rigCalls: Array<{ model_id: unknown; idempotency_key: unknown }> = [];
+    const remeshCalls: Array<Record<string, unknown>> = [];
+    const progressWarnings: string[] = [];
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }, { name: "remesh_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_hp", status: "PENDING" }));
+      if (name === "rig_model") {
+        rigCalls.push({ model_id: args.model_id, idempotency_key: args.idempotency_key });
+        if (args.model_id === "mdl_highpoly_260k") {
+          return mcpJsonResponse(
+            rpc.id,
+            mcpToolResult({
+              http_status: 422,
+              error: {
+                code: "too_many_faces",
+                message: "Model exceeds 200000 face limit",
+                details: { actual_faces: 260_000, face_limit: 200_000 },
+              },
+            }, true),
+          );
+        }
+        expect(args.model_id).toBe("mdl_remeshed_100k");
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_after_remesh", status: "PENDING" }));
+      }
+      if (name === "remesh_model") {
+        remeshCalls.push(args);
+        expect(args.model_id).toBe("mdl_highpoly_260k");
+        expect(Number(args.target_faces)).toBeLessThanOrEqual(100_000);
+        expect(Number(args.target_faces)).toBeLessThan(260_000);
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "remesh_1", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_hp_1", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "gen_hp") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_hp", status: "SUCCEEDED", model_id: "mdl_highpoly_260k", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "remesh_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "remesh_1", status: "SUCCEEDED", result: { model_id: "mdl_remeshed_100k", model_url: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "rig_after_remesh") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_after_remesh", status: "SUCCEEDED", result: { model_id: "mdl_rigged_hp", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        if (args.task_id === "anim_hp_1") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_hp_1", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const res = await generateModel3dWithJournal({
+      projectId: "proj-voxa-remesh",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_remesh_key", fetchImpl },
+      request: {
+        idempotencyKey: "hero-highpoly-1",
+        providerAccountId: "default",
+        prompt: "paladin hero knight",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        assetTier: "hero",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "idle",
+      },
+      journal,
+      sleepImpl: async () => {},
+      onProgress: ({ poll }) => {
+        if (poll.warning) progressWarnings.push(poll.warning);
+      },
+    });
+
+    expect(res.outcome.outcome).toBe("completed");
+    expect(remeshCalls).toHaveLength(1);
+    expect(rigCalls).toHaveLength(2);
+    expect(rigCalls[0]!.idempotency_key).not.toBe(rigCalls[1]!.idempotency_key);
+    expect(progressWarnings).toContain(VOXA_3D_PHASE_MESSAGES.remeshing);
+    if (res.outcome.outcome === "completed") {
+      expect(res.outcome.rigged).toBe(true);
+      expect(res.outcome.remeshTaskId).toBe("remesh_1");
+      expect(res.outcome.rigTaskId).toBe("rig_after_remesh");
+    }
+  });
+
+  it("recovers cleanly after mid-animation network crash with zero duplicate charges and refreshes expired 1h signed URLs", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+
+    let rigPosts = 0;
+    const animKeysByValue: Array<{ value: unknown; key: unknown }> = [];
+    let failSecondAnimPollsRemaining = 5;
+    let expireRigUrlOnce = true;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged-expired.glb") {
+        if (expireRigUrlOnce) {
+          expireRigUrlOnce = false;
+          return new Response("Signature expired", { status: 403 });
+        }
+        return new Response(new Uint8Array(fx.riggedNoAnim));
+      }
+      if (url === "https://cdn.voxa3d.ai/rigged-fresh.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+      if (url === "https://cdn.voxa3d.ai/anim-walk.glb") return new Response(new Uint8Array(fx.singleClips.walk!));
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_rec", status: "PENDING" }));
+      if (name === "rig_model") {
+        rigPosts += 1;
+        // First rig_model attempt hits transient 429 concurrency_limit -> must retry with identical idempotency_key
+        if (rigPosts === 1) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({
+            http_status: 429,
+            error: { code: "concurrency_limit", message: "too many concurrent tasks" },
+          }, true));
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "rig_rec", status: "PENDING" }));
+      }
+      if (name === "animate_model") {
+        animKeysByValue.push({ value: args.preset, key: args.idempotency_key });
+        const idx = animKeysByValue.length;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: `anim_rec_${idx}`, status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "gen_rec") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_rec", status: "SUCCEEDED", model_id: "mdl_rec", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "rig_rec") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({
+            id: "rig_rec",
+            status: "SUCCEEDED",
+            result: {
+              model_id: "mdl_rig_rec",
+              model_url: expireRigUrlOnce ? "https://cdn.voxa3d.ai/rigged-expired.glb" : "https://cdn.voxa3d.ai/rigged-fresh.glb",
+            },
+          }));
+        }
+        if (args.task_id === "anim_rec_1") {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_rec_1", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+        }
+        if (args.task_id === "anim_rec_2") {
+          if (failSecondAnimPollsRemaining > 0) {
+            failSecondAnimPollsRemaining -= 1;
+            throw new Error("socket hang up network disconnect");
+          }
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "anim_rec_2", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-walk.glb" } }));
+        }
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_rec_key", fetchImpl };
+    const first = await generateModel3dWithJournal({
+      projectId: "proj-voxa-rec",
+      config: cfg,
+      request: {
+        idempotencyKey: "hero-rec-1",
+        providerAccountId: "default",
+        prompt: "astral fighter",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPresets: ["idle", "walk"],
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+
+    expect(first.outcome.outcome).toBe("unknown_outcome");
+    expect(rigPosts).toBe(2); // 1 rejected with 429 concurrency_limit + 1 retried with same key
+    expect(animKeysByValue).toHaveLength(2);
+
+    const checkpoint = journal.getJob(first.job.jobId)!.checkpoint!;
+    expect(checkpoint.rigTaskId).toBe("rig_rec");
+    expect(checkpoint.voxaAnimationSubtasks).toHaveLength(2);
+    expect(checkpoint.voxaAnimationSubtasks![0]!.status).toBe("completed");
+    expect(checkpoint.voxaAnimationSubtasks![1]!.taskId).toBe("anim_rec_2");
+
+    // Resume after reconnect: ZERO new rig_model or animate_model POSTs! Refreshes expired rigged URL too!
+    const resumed = await resumeModel3dWithJournal(
+      { journal, sleepImpl: async () => {} },
+      first.job.jobId,
+      cfg,
+    );
+    expect(rigPosts).toBe(2);
+    expect(animKeysByValue).toHaveLength(2);
+    expect(resumed.outcome.outcome).toBe("completed");
+    if (resumed.outcome.outcome === "completed") {
+      expect(resumed.outcome.rigged).toBe(true);
+      expect(resumed.outcome.animationClipMap).toEqual({ idle: "idle", move: "walk" });
+    }
+  });
+
+  it.each([
+    { code: "insufficient_credits", httpStatus: 402, missingTool: false },
+    { code: "daily_quota_exceeded", httpStatus: 429, missingTool: false },
+    { code: "feature_disabled", httpStatus: 503, missingTool: false },
+    { code: "model_not_riggable", httpStatus: 400, missingTool: false },
+    { code: "missing_rig_tool", httpStatus: 200, missingTool: true },
+  ])("honestly falls back to zero-Blender local auto-rigging on Voxa3D %s without stalling creation", async ({ code, httpStatus, missingTool }) => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-voxa-fallback-"));
+    tempDirs.push(ws);
+    const ops = createRestrictedWorkspaceOps(ws);
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, {
+          tools: missingTool
+            ? [{ name: "text_to_3d" }, { name: "get_task" }]
+            : [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }],
+        });
+      }
+      const name = rpc.params?.name;
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "gen_fb", status: "PENDING" }));
+      if (name === "get_task") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({
+          id: "gen_fb",
+          status: "SUCCEEDED",
+          model_id: "mdl_fb_1",
+          model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" },
+        }));
+      }
+      if (name === "rig_model") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ http_status: httpStatus, error: { code, message: `Rejected: ${code}` } }, true));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+
+    const ctx: UnifiedHostToolContext = {
+      workspaceDir: ws,
+      ops,
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateModel3d: async (args) => {
+          const out = await generateModel3dWithJournal({
+            projectId: `proj-fb-${code}`,
+            config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_fb_key", fetchImpl },
+            request: {
+              idempotencyKey: args.operationId,
+              providerAccountId: "default",
+              prompt: args.prompt,
+              mode: "text-to-3d",
+              assetProfile: args.assetProfile,
+              texture: true,
+              pbr: true,
+              rig: args.rig ?? false,
+            },
+            journal,
+            sleepImpl: async () => {},
+            ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
+          });
+          return out.outcome;
+        },
+      },
+    };
+
+    const res = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "T-pose cyber fighter hero",
+      outputPath: "assets/models/hero.glb",
+      assetProfile: "animated-humanoid",
+      assetUsage: "realtime",
+      rig: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.details?.rigged).toBe(true);
+    expect(res.details?.rigRoute).toBe("local-autorig");
+    expect(res.details?.cloudRigFallbackReason).toBeTruthy();
+
+    const written = await readFile(path.join(ws, "assets/models/hero.glb"));
+    const inspected = await inspectGlbBufferAsync(written);
+    expect(inspected.hasSkinningAttributes).toBe(true);
+    expect(inspected.jointCount).toBe(22);
+    expect(inspected.playableAnimationCount).toBe(10);
+  });
+
+  it("falls back when tools/list omits animate_model, replays persisted rig_model idempotency_key after pre-taskId crash, and emits cloud-rig receipt via pressmake_asset", async () => {
+    const fx = await getRealHumanoidFixtures();
+    const journal = createJournal();
+
+    // 1. tools/list has rig_model but lacks animate_model -> fallback cleanly before spending rig credits
+    let rigCalled = false;
+    const noAnimToolFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params?: { name?: string } };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }] });
+      }
+      if (rpc.params?.name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_noanim", status: "PENDING" }));
+      if (rpc.params?.name === "get_task") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_noanim", status: "SUCCEEDED", model_id: "mdl_noanim", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+      }
+      if (rpc.params?.name === "rig_model") {
+        rigCalled = true;
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${rpc.params?.name ?? ""}`);
+    });
+    const noAnimRes = await generateModel3dWithJournal({
+      projectId: "proj-noanim",
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_noanim", fetchImpl: noAnimToolFetch },
+      request: {
+        idempotencyKey: "noanim-1",
+        providerAccountId: "default",
+        prompt: "knight hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+    expect(rigCalled).toBe(false);
+    expect(noAnimRes.outcome).toMatchObject({ outcome: "completed", rigged: false });
+
+    // 2. Network timeout BEFORE rig_model returns taskId -> resume replays exact same idempotency_key!
+    const seenRigKeys: string[] = [];
+    const crashPreRigFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_prerig", status: "PENDING" }));
+      if (name === "rig_model") {
+        seenRigKeys.push(String(args.idempotency_key));
+        if (seenRigKeys.length <= 7) {
+          throw new Error("network socket timeout");
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "r_prerig", status: "PENDING" }));
+      }
+      if (name === "get_task") {
+        if (args.task_id === "g_prerig") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_prerig", status: "SUCCEEDED", model_id: "mdl_prerig", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "r_prerig") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "r_prerig", status: "SUCCEEDED", result: { model_id: "mdl_r_prerig", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+    const cfgPreRig = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_prerig", fetchImpl: crashPreRigFetch };
+    const preCrash = await generateModel3dWithJournal({
+      projectId: "proj-prerig",
+      config: cfgPreRig,
+      request: {
+        idempotencyKey: "prerig-1",
+        providerAccountId: "default",
+        prompt: "ranger hero",
+        mode: "text-to-3d",
+        assetProfile: "animated-humanoid",
+        texture: true,
+        pbr: true,
+        rig: true,
+        animationPreset: "none",
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+    expect(preCrash.outcome.outcome).toBe("unknown_outcome");
+    expect(new Set(seenRigKeys).size).toBe(1);
+    const recoveredPreRig = await resumeModel3dWithJournal({ journal, sleepImpl: async () => {} }, preCrash.job.jobId, cfgPreRig);
+    expect(recoveredPreRig.outcome).toMatchObject({ outcome: "completed", rigged: true, rigTaskId: "r_prerig" });
+    expect(new Set(seenRigKeys).size).toBe(1);
+
+    // 3. pressmake_asset (generate_3d_model) cloud-rig success emits rigRoute: "cloud-rig" + clipMap
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-voxa-cloud-asset-"));
+    tempDirs.push(ws);
+    const ops = createRestrictedWorkspaceOps(ws);
+    const cloudSuccessFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "https://cdn.voxa3d.ai/base.glb") return new Response(new Uint8Array(fx.staticTPose));
+      if (url === "https://cdn.voxa3d.ai/rigged.glb") return new Response(new Uint8Array(fx.riggedNoAnim));
+      if (url === "https://cdn.voxa3d.ai/anim-idle.glb") return new Response(new Uint8Array(fx.singleClips.idle!));
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (rpc.method === "tools/list") {
+        return mcpJsonResponse(rpc.id, { tools: [{ name: "text_to_3d" }, { name: "get_task" }, { name: "rig_model" }, { name: "animate_model" }] });
+      }
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      if (name === "text_to_3d") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_cloud", status: "PENDING" }));
+      if (name === "rig_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "r_cloud", status: "PENDING" }));
+      if (name === "animate_model") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "a_cloud", status: "PENDING" }));
+      if (name === "get_task") {
+        if (args.task_id === "g_cloud") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "g_cloud", status: "SUCCEEDED", model_id: "mdl_cloud", model_urls: { glb: "https://cdn.voxa3d.ai/base.glb" } }));
+        if (args.task_id === "r_cloud") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "r_cloud", status: "SUCCEEDED", result: { model_id: "mdl_r_cloud", model_url: "https://cdn.voxa3d.ai/rigged.glb" } }));
+        if (args.task_id === "a_cloud") return mcpJsonResponse(rpc.id, mcpToolResult({ id: "a_cloud", status: "SUCCEEDED", result: { model_url: "https://cdn.voxa3d.ai/anim-idle.glb" } }));
+      }
+      throw new Error(`Unexpected RPC: ${rpc.method} ${name ?? ""}`);
+    });
+    const hostRes = await executeUnifiedHostTool(
+      {
+        workspaceDir: ws,
+        ops,
+        mode: "execute",
+        engineId: "three-3d",
+        callbacks: {
+          generateModel3d: async (args) => {
+            const out = await generateModel3dWithJournal({
+              projectId: "proj-cloud-tool",
+              config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_cloud", fetchImpl: cloudSuccessFetch },
+              request: {
+                idempotencyKey: args.operationId,
+                providerAccountId: "default",
+                prompt: args.prompt,
+                mode: "text-to-3d",
+                assetProfile: args.assetProfile,
+                texture: true,
+                pbr: true,
+                rig: args.rig ?? false,
+                ...(args.animationPrompts ? { animationPrompts: args.animationPrompts } : {}),
+              },
+              journal,
+              sleepImpl: async () => {},
+              ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
+            });
+            return out.outcome;
+          },
+        },
+      },
+      "pressmake_asset",
+      {
+        action: "generate_3d_model",
+        prompt: "cyber ninja hero",
+        outputPath: "assets/models/ninja.glb",
+        assetProfile: "animated-humanoid",
+        assetUsage: "realtime",
+        rig: true,
+        animationPrompts: [{ clipName: "idle", prompt: "relaxed breathing martial stance" }],
+      },
+    );
+    expect(hostRes.ok).toBe(true);
+    expect(hostRes.details?.rigged).toBe(true);
+    expect(hostRes.details?.rigRoute).toBe("cloud-rig");
+    expect(hostRes.details?.clipMap).toEqual({ idle: "idle" });
+  });
+});

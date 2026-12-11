@@ -69,7 +69,7 @@ Wire `createStageDirectEditBridge` with `getObjects: () => game.getProjectionObj
 ```
 
 ## 4. Assets, Batching, Clean Cover & Verification
-- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, optional `assetProfile: "animated-humanoid" | "articulated-vehicle"`) → `resume_media` → `process_3d_actor` (`stylePreset` belongs here).
+- `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`, `assetProfile: "animated-humanoid"|"articulated-vehicle"`; humanoids default to T-pose and support `rig: true` with `animationPresets`/`animationActions`/`animationPrompts`, max 5 clips) → `resume_media` → `process_3d_actor` (`stylePreset` belongs here).
 - Batch static props via `mergeStaticProps` (`/scene-dressing`, avoids `PRIMITIVE_DRESSING_SPAM`); use `shellOptions.lightingPreset` instead of a 2nd rig. `createOriginalThreeGame` handles `pressmake:capture-clean-cover` & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
 - **3D Audio**: `pressmake_audio` + `resume_media` → `assets/audio/`, wire `createThreeAudioBridge` + telemetry (`starterAudio: true`, `configuredAudioTracks`, `ctx.triggerAudioEvent`; `references/combat-and-telemetry.md`). For racing engine loops, loudness, and starter cues, see `references/racing-audio.md`.
 - **GPU VFX**: `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` (`/vfx-presets`): built-in presets, custom `pressmake_asset` (`create_vfx_recipe`) → `src/vfx/<slug>.vfx.json` + `vfx.registerRecipe` (`references/custom-vfx-authoring.md`), step `vfx.update(ctx.tick / 60)`, `vfx.reset()` in `onReset`.

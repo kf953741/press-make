@@ -330,17 +330,17 @@ const CANONICAL_BONE_MATCHERS: ReadonlyArray<{ canonical: string; patterns: read
   { canonical: "spine2", patterns: ["spine2", "spine_02", "chest", "upperchest"] },
   { canonical: "neck", patterns: ["neck"] },
   { canonical: "head", patterns: ["head"] },
-  { canonical: "upperarm_l", patterns: ["upperarm_l", "arm_upperl", "leftarm", "arm_l", "shoulder_l"] },
-  { canonical: "lowerarm_l", patterns: ["lowerarm_l", "arm_lowerl", "leftforearm", "forearm_l"] },
+  { canonical: "upperarm_l", patterns: ["upperarm_l", "arm_upperl", "leftarm", "leftupperarm", "upperarml", "arm_l", "shoulder_l"] },
+  { canonical: "lowerarm_l", patterns: ["lowerarm_l", "arm_lowerl", "leftforearm", "leftlowerarm", "lowerarml", "forearm_l"] },
   { canonical: "hand_l", patterns: ["hand_l", "handl", "lefthand"] },
-  { canonical: "upperarm_r", patterns: ["upperarm_r", "arm_upperr", "rightarm", "arm_r", "shoulder_r"] },
-  { canonical: "lowerarm_r", patterns: ["lowerarm_r", "arm_lowerr", "rightforearm", "forearm_r"] },
+  { canonical: "upperarm_r", patterns: ["upperarm_r", "arm_upperr", "rightarm", "rightupperarm", "upperarmr", "arm_r", "shoulder_r"] },
+  { canonical: "lowerarm_r", patterns: ["lowerarm_r", "arm_lowerr", "rightforearm", "rightlowerarm", "lowerarmr", "forearm_r"] },
   { canonical: "hand_r", patterns: ["hand_r", "handr", "righthand"] },
-  { canonical: "thigh_l", patterns: ["thigh_l", "leg_upperl", "leftupleg", "upleg_l"] },
-  { canonical: "calf_l", patterns: ["calf_l", "leg_lowerl", "leftleg", "shin_l", "lowerleg_l"] },
+  { canonical: "thigh_l", patterns: ["thigh_l", "leg_upperl", "leftupleg", "leftupperleg", "thighl", "upleg_l"] },
+  { canonical: "calf_l", patterns: ["calf_l", "leg_lowerl", "leftleg", "leftlowerleg", "calfl", "shin_l", "lowerleg_l"] },
   { canonical: "foot_l", patterns: ["foot_l", "footl", "leftfoot"] },
-  { canonical: "thigh_r", patterns: ["thigh_r", "leg_upperr", "rightupleg", "upleg_r"] },
-  { canonical: "calf_r", patterns: ["calf_r", "leg_lowerr", "rightleg", "shin_r", "lowerleg_r"] },
+  { canonical: "thigh_r", patterns: ["thigh_r", "leg_upperr", "rightupleg", "rightupperleg", "thighr", "upleg_r"] },
+  { canonical: "calf_r", patterns: ["calf_r", "leg_lowerr", "rightleg", "rightlowerleg", "calfr", "shin_r", "lowerleg_r"] },
   { canonical: "foot_r", patterns: ["foot_r", "footr", "rightfoot"] },
 ];
 
@@ -1071,7 +1071,26 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const inputHasDraco = inputDracoCoverage.compressedPrimitives > 0 || inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
   const inputFullDraco = inputDracoCoverage.fullCoverage;
   let previousLocalRig: ActorContractFile | undefined;
+  let embeddedCloudRig: { clipMap?: Record<string, string> } | undefined;
   if (inspection.hasSkinningAttributes) {
+    try {
+      const { doc } = readGlbDocument(input);
+      const pm = (doc.asset as { extras?: { pressmake?: { cloudRig?: { clipMap?: unknown } } } } | undefined)?.extras?.pressmake;
+      if (pm?.cloudRig && typeof pm.cloudRig === "object" && !Array.isArray(pm.cloudRig)) {
+        const rawClipMap = pm.cloudRig.clipMap;
+        const clipMap =
+          rawClipMap && typeof rawClipMap === "object" && !Array.isArray(rawClipMap)
+            ? Object.fromEntries(
+                Object.entries(rawClipMap as Record<string, unknown>).filter(
+                  ([k, v]) => k.trim() && typeof v === "string" && v.trim(),
+                ) as Array<[string, string]>,
+              )
+            : undefined;
+        embeddedCloudRig = clipMap && Object.keys(clipMap).length > 0 ? { clipMap } : {};
+      }
+    } catch {
+      // ignore non-critical extras probe
+    }
     const inputContractPath = inputPath.replace(/\.glb$/i, ".actor.json");
     try {
       const previousPath = await resolveWorkspacePath(root, inputContractPath, { allowMissingLeaf: true });
@@ -1237,7 +1256,9 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   };
 
   let localRigSummary: Omit<LocalHumanoidRigResult, "bytes"> | undefined;
-  let rigRoute: ActorRigRoute | undefined = previousLocalRig?.rigRoute ?? (inspection.hasSkinningAttributes ? "existing-rig" : undefined);
+  let rigRoute: ActorRigRoute | undefined =
+    previousLocalRig?.rigRoute ??
+    (embeddedCloudRig ? "cloud-rig" : inspection.hasSkinningAttributes ? "existing-rig" : undefined);
 
   const wantsLocalAutoRig = Boolean(
     role === "humanoid_actor" &&
@@ -1630,6 +1651,9 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     ...(previousLocalRig.clipMap ? { clipMap: previousLocalRig.clipMap } : {}),
     ...(previousLocalRig.socketMap ? { socketMap: previousLocalRig.socketMap } : {}),
     ...(previousLocalRig.perSlotClipSource ? { perSlotClipSource: previousLocalRig.perSlotClipSource } : {}),
+  } : embeddedCloudRig ? {
+    rigOutcome: "verified" as const,
+    ...(embeddedCloudRig.clipMap ? { clipMap: embeddedCloudRig.clipMap } : {}),
   } : {};
   const contract = buildActorContractFromInspection({
     actorId,

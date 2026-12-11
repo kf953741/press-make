@@ -1,6 +1,7 @@
 /**
- * Item 66 · Agent Voxa A-Pose prompt composition, fingerprint versioning, host-tools staged
- * local auto-rigging, zero playwright-core leakage, and skill prompt budget verification.
+ * Item 66 & Item 121 · Agent Voxa T-Pose default prompt composition (with explicit A-pose support),
+ * fingerprint versioning, host-tools staged local auto-rigging, zero playwright-core leakage,
+ * and skill prompt budget verification.
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -14,6 +15,7 @@ import {
   MAX_SKILL_FILE_BYTES,
   MediaJobJournal,
 } from "@pressmake/core";
+import { buildStaticHumanoidGlb } from "@pressmake/core/test-fixtures";
 
 /** Compact zero-dep static humanoid GLB builder for agent collection tests (A-pose vs fused-hands). */
 function buildAgentTestHumanoidGlb(fusedHands: boolean): Buffer {
@@ -125,8 +127,8 @@ function mcpJsonResponse(id: number, result: Record<string, unknown>): Response 
   });
 }
 
-describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
-  it("injects canonical A-pose clause for humanoid text requests within <= 600 UTF-16 code units, drops optional style first, and surfaces pose/weapon conflicts", () => {
+describe("Item 66 & Item 121 · Voxa T-pose default prompt composition & fingerprinting", () => {
+  it("injects canonical T-pose clause by default for humanoid text requests within <= 600 UTF-16 code units, drops optional style first, and surfaces pose/weapon conflicts", () => {
     const res = composeModel3dPromptForProfile({
       prompt: "Crimson armored martial artist warrior holding sword in dynamic combat pose, jade pauldrons, silk sash, ornate boots",
       mode: "text-to-3d",
@@ -135,8 +137,10 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
       maxChars: MAX_VOXA_PROMPT_CHARS,
     });
     expect(res.poseClauseApplied).toBe(true);
+    expect(res.posePreset).toBe("t-pose");
     expect(res.poseEncodingVersion).toBe(VOXA_HUMANOID_POSE_PROMPT_VERSION);
-    expect(res.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(res.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
+    expect(res.prompt).not.toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
     expect(res.codeUnits).toBe(res.prompt.length);
     expect(res.codeUnits).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
     expect(res.droppedStylePadding).toBe(true);
@@ -150,31 +154,32 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
       assetProfile: "animated-humanoid",
     });
     expect(again.prompt).toBe(res.prompt);
-    expect(again.prompt.split(CANONICAL_HUMANOID_APOSE_CLAUSE).length - 1).toBe(1);
+    expect(again.prompt.split(CANONICAL_HUMANOID_TPOSE_CLAUSE).length - 1).toBe(1);
 
-    // Explicit T-pose preset supported
-    const tpose = composeModel3dPromptForProfile({
+    // Explicit A-pose preset still supported for backward compatibility
+    const apose = composeModel3dPromptForProfile({
       prompt: "Cyberpunk boxer hero with glowing visor",
       mode: "text-to-3d",
       assetProfile: "animated-humanoid",
-      posePreset: "t-pose",
+      posePreset: "a-pose",
     });
-    expect(tpose.poseClauseApplied).toBe(true);
-    expect(tpose.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
-    expect(tpose.codeUnits).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
+    expect(apose.poseClauseApplied).toBe(true);
+    expect(apose.posePreset).toBe("a-pose");
+    expect(apose.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(apose.codeUnits).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
 
-    // Extremely long base prompt still strictly fits <= 600 UTF-16 code units with full pose clause preserved!
+    // Extremely long base prompt still strictly fits <= 600 UTF-16 code units with full T-pose clause preserved!
     const longBase = "Armored samurai fighter with gilded plates and dragon motif ".repeat(20);
     const clamped = composeModel3dPromptForProfile({
       prompt: longBase,
       mode: "text-to-3d",
       assetProfile: "animated-humanoid",
     });
-    expect(clamped.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(clamped.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
     expect(clamped.truncatedBasePrompt).toBe(true);
     expect(clamped.codeUnits).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
 
-    // Image mode, static props, and vehicles MUST NEVER receive A-pose injection!
+    // Image mode, static props, and vehicles MUST NEVER receive T-pose/A-pose injection!
     const imgMode = composeModel3dPromptForProfile({
       prompt: "Martial hero",
       mode: "image-to-3d",
@@ -200,7 +205,7 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
     expect(vehicleMode.prompt).toBe("Neon racing kart with four wheels");
   });
 
-  it("applies A-pose composition before fingerprinting in claimModel3dSubmission and sends <= 600 chars in submitVoxaMcpModel3dJob", async () => {
+  it("applies T-pose composition before fingerprinting in claimModel3dSubmission and sends <= 600 chars in submitVoxaMcpModel3dJob", async () => {
     const journal = new MediaJobJournal(":memory:");
     let sentPrompt = "";
     const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
@@ -212,11 +217,11 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
       if (rpc.method === "initialize") return mcpJsonResponse(rpc.id, { protocolVersion: "2025-03-26" });
       if (rpc.method === "tools/call" && rpc.params?.name === "text_to_3d") {
         sentPrompt = String(rpc.params.arguments?.prompt ?? "");
-        return mcpJsonResponse(rpc.id, { content: [{ type: "text", text: JSON.stringify({ id: "task_apose_1" }) }] });
+        return mcpJsonResponse(rpc.id, { content: [{ type: "text", text: JSON.stringify({ id: "task_tpose_1" }) }] });
       }
       throw new Error(`Unexpected RPC: ${rpc.method}`);
     });
-    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_test_apose", fetchImpl };
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_test_tpose", fetchImpl };
 
     const claimed = claimModel3dSubmission({
       projectId: "proj-1",
@@ -233,7 +238,8 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
         rig: false,
       },
     });
-    expect(claimed.request.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(claimed.request.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
+    expect(claimed.request.posePreset).toBe("t-pose");
     expect(claimed.request.prompt.length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
     expect(claimed.request.poseEncodingVersion).toBe(VOXA_HUMANOID_POSE_PROMPT_VERSION);
 
@@ -262,12 +268,12 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
 
     // Direct submitVoxaMcpModel3dJob also enforces idempotent single injection within 600 chars
     const submitted = await submitVoxaMcpModel3dJob(cfg, claimed.request);
-    expect(submitted.providerJobId).toBe("task_apose_1");
+    expect(submitted.providerJobId).toBe("task_tpose_1");
     expect(sentPrompt).toBe(claimed.request.prompt);
     expect(sentPrompt.length).toBeLessThanOrEqual(MAX_VOXA_PROMPT_CHARS);
   });
 
-  it("keeps legacy claims stable and carries an explicit T-pose through desktop collection options", async () => {
+  it("keeps legacy claims stable and carries explicit A-pose or T-pose through desktop collection options", async () => {
     const journal = new MediaJobJournal(":memory:");
     const config = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_fixture" };
     const request = {
@@ -286,11 +292,11 @@ describe("Item 66 · Voxa A-pose prompt composition & fingerprinting", () => {
     expect(retried.model3dResume.poseEncodingVersion).toBeUndefined();
     const next = claimModel3dSubmission({
       projectId: "new", config, journal, request,
-      collectionOptions: { assetProfile: "animated-humanoid", posePreset: "t-pose" },
+      collectionOptions: { assetProfile: "animated-humanoid", posePreset: "a-pose" },
     });
-    expect(next.request.prompt).toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
-    expect(next.model3dResume.posePreset).toBe("t-pose");
-    expect(next.request.prompt).not.toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(next.request.prompt).toContain(CANONICAL_HUMANOID_APOSE_CLAUSE);
+    expect(next.model3dResume.posePreset).toBe("a-pose");
+    expect(next.request.prompt).not.toContain(CANONICAL_HUMANOID_TPOSE_CLAUSE);
 
     const fetchImpl: typeof fetch = vi.fn(async () => { throw new Error("Provider should be untouched"); });
     const conflicting = { ...request, assetProfile: "animated-humanoid" as const, prompt: "fighter holding a sword" };
@@ -364,7 +370,25 @@ describe("Item 66 · host-tools staged local auto-rigging & package boundaries",
     await expect(ops.statFile("assets/models/conflict.glb")).rejects.toMatchObject({ code: "ENOENT" });
     expect(await ops.readText("assets/models/conflict.actor.json")).toBe(sidecar);
 
-    // 2. Fused static Voxa output -> rejected cleanly WITHOUT writing workspace file, retaining provider receipt!
+    // 2. Clean T-pose static Voxa output -> auto-rigged locally without regression!
+    const tposeHumanoid = await buildStaticHumanoidGlb({ variant: "t-pose", targetTriangles: 1_800 });
+    const tposeRes = await executeUnifiedHostTool(makeCtx(tposeHumanoid), "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "T-pose cyber hero",
+      outputPath: "assets/models/tpose-hero.glb",
+      assetProfile: "animated-humanoid",
+      assetUsage: "realtime",
+    });
+    expect(tposeRes.ok).toBe(true);
+    expect(tposeRes.details?.rigged).toBe(true);
+    expect(tposeRes.details?.rigRoute).toBe("local-autorig");
+    const tposeWritten = await readFile(path.join(ws, "assets/models/tpose-hero.glb"));
+    const tposeInspect = await inspectGlbBufferAsync(tposeWritten);
+    expect(tposeInspect.hasSkinningAttributes).toBe(true);
+    expect(tposeInspect.jointCount).toBe(22);
+    expect(tposeInspect.playableAnimationCount).toBe(10);
+
+    // 3. Fused static Voxa output -> rejected cleanly WITHOUT writing workspace file, retaining provider receipt!
     const failRes = await executeUnifiedHostTool(makeCtx(fusedHumanoid), "pressmake_asset", {
       action: "generate_3d_model",
       prompt: "Fused statue hero",

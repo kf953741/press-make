@@ -5,6 +5,7 @@ export * from "./store.js";
 export * from "./ledger.js";
 export * from "./assets.js";
 export * from "./glb.js";
+export * from "./glb-animation-merge.js";
 export * from "./glb-wasm-optimizer.js";
 export * from "./glb-runtime-intake.js";
 export * from "./glb-generator.js";

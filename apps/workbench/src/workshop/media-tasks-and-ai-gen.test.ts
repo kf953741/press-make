@@ -166,11 +166,11 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(withDefaults).toContain(basePrompt);
     expect(withDefaults).toContain("no base");
     expect(withDefaults).toContain("game-ready");
-    expect(withDefaults).not.toContain("A-pose");
+    expect(withDefaults).not.toContain("T-pose");
 
     const withAll = composeAi3dPrompt(basePrompt, ["no-base", "natural-pose", "game-poly"]);
     expect(withAll).toContain("no base");
-    expect(withAll).toContain("A-pose");
+    expect(withAll).toContain("T-pose");
     expect(withAll).toContain("game-ready");
 
     const withNone = composeAi3dPrompt(basePrompt, []);
@@ -488,7 +488,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(secondCall.referenceImage).toBeUndefined();
     expect(secondCall.targetPolycount).toBe(100_000);
     expect(secondCall.assetTier).toBe("hero");
-    expect(secondCall.prompt).toContain("A-pose");
+    expect(secondCall.prompt).toContain("T-pose");
     expect(secondCall.prompt).not.toContain("no base");
     expect(secondCall.prompt).not.toContain("game-ready");
     expect(promptTextarea.value).toBe("绯红战姬双刃角色");
