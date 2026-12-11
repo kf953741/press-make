@@ -73,6 +73,33 @@ async function mount(renderer:T.WebGLRenderer){
     }))),
   ]);
   const hero=actors[0];
+  const heroSkinnedMeshes:T.SkinnedMesh[]=[];
+  hero.root.traverse(obj=>{
+    const skinned=obj as T.SkinnedMesh;
+    if(skinned.isSkinnedMesh&&skinned.skeleton) heroSkinnedMeshes.push(skinned);
+  });
+  const heroSkinned=heroSkinnedMeshes[0]??null;
+  const initialDriverQuats=heroSkinned
+    ? heroSkinned.skeleton.bones.map(bone=>bone.quaternion.toArray() as [number,number,number,number])
+    : [];
+  function getDriverPoseSample(){
+    const bones=heroSkinned?.skeleton.bones??[];
+    let poseDelta=0;
+    let poseChecksum=0;
+    for(let i=0;i<bones.length;i++){
+      const q=bones[i]!.quaternion;
+      const init=initialDriverQuats[i];
+      if(init){
+        poseDelta+=Math.abs(q.x-init[0])+Math.abs(q.y-init[1])+Math.abs(q.z-init[2])+Math.abs(q.w-init[3]);
+      }
+      poseChecksum+=(q.x*1.3+q.y*2.1+q.z*3.7+q.w*5.3)*((i%13)+1);
+    }
+    return {
+      boneCount:bones.length,
+      poseDelta:Number(poseDelta.toFixed(4)),
+      poseChecksum:Number(poseChecksum.toFixed(4)),
+    };
+  }
   if (lowCore) {
     for (let i = 1; i < actors.length; i++) {
       actors[i].root.traverse(obj => { if ((obj as T.Mesh).isMesh) obj.castShadow = false; });
@@ -474,11 +501,15 @@ async function mount(renderer:T.WebGLRenderer){
         driftSuccess:player.miniBoostCount>0,driftAttempts,drifting:player.drifting,
         padBoosted:player.padBoostCount>0,boostSource:player.boostSource,wallHits:player.wallImpactCount,
         turn:displayedTurn,contactEventsCount:contacts,articulatedWheels:hero.getHeroInfo().articulatedWheels,
+        frontWheelCount:hero.wheelRig.frontWheelCount,rearWheelCount:hero.wheelRig.rearWheelCount,
+        driverArticulation:String(hero.root.userData.pressmakeDriverArticulation??"unknown"),
+        driverBoneCount:heroSkinned?.skeleton.bones.length??0,
         surfaceTrailPoints:effects.getStats().skidPoints,...audio.getTelemetry()},
       recentEvents:[...recentEvents],
       objects:getSceneObjects(),
     };
   },
+  getDriverPoseSample,
   getProjectionObjects,
   applyObjectPatch(objectId: string, patch: Record<string, unknown>, meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" }) {
     return liveArt.applyObjectPatch(objectId, patch, meta) ?? {
